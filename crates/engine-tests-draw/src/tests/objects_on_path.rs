@@ -73,6 +73,22 @@ fn attach_spreads_the_objects_evenly_along_an_open_path_from_left_to_right() {
     assert!((b.width() - 20.0).abs() < 1e-9 && (b.height() - 20.0).abs() < 1e-9, "upright on a level path: {b:?}");
 }
 
+/// Objects at one place on the canvas attach in their stacking order, each once, whatever order `ids` has.
+#[test]
+fn attach_with_ids_takes_objects_at_one_place_in_their_stacking_order() {
+    for picked in [&[0, 1][..], &[1, 0], &[1, 0, 1]] {
+        let mut s = session();
+        let below = rect(&mut s, 20.0, 20.0, 20.0, 20.0);
+        let above = rect(&mut s, 20.0, 20.0, 20.0, 20.0);
+        let path = line(&mut s, (50.0, 300.0), (350.0, 300.0));
+        let ids: Vec<u64> = picked.iter().map(|&i: &usize| [below, above][i].0).collect();
+        let g = id_of(&s.execute("object.objectsOnPath.attach", &json!({"path": path.0, "ids": ids})).unwrap());
+        let rec = s.doc().unwrap().doc.node(g).unwrap().extras().objects_on_path.clone().unwrap();
+        assert_eq!(rec.members.iter().map(|m| m.id).collect::<Vec<_>>(), [below, above], "ids {ids:?}");
+        assert_eq!((center(&s, below), center(&s, above)), (Point::new(50.0, 300.0), Point::new(350.0, 300.0)), "ids {ids:?}");
+    }
+}
+
 #[test]
 fn page_bounds_warn_when_placing_attached_art_snaps_it() {
     let mut s = session();

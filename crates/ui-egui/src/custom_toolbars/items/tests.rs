@@ -11,23 +11,14 @@ use crate::state::{CustomToolbar, UiState};
 use crate::tests::panel_harness::Panel;
 use crate::tests::picks::open_dialogs;
 
+include!("../../tests/support/custom_toolbars/items/tests.rs");
+
 const ALIGN_LEFT: &str = r#"object.align {"horizontal":"left"}"#;
 const CMYK: &str = r#"file.documentColorMode {"mode":"cmyk"}"#;
 const RGB: &str = r#"file.documentColorMode {"mode":"rgb"}"#;
 const SETTINGS: &str = r#"edit.preferences {"category":"General"}"#;
 /// The id Object › Group has if it is saved while it is not built.
 const GROUP_BY_PATH: &str = "menu:Object › Group";
-
-/// An app with two rectangles, neither selected, and a blank toolbar called Mine.
-fn app() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
-    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 10, "height": 10})).unwrap();
-    app.run("shape.rectangle", json!({"x": 80, "y": 50, "width": 30, "height": 30})).unwrap();
-    app.run("select.none", json!({})).unwrap();
-    app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
-    crate::testing::windowed(app)
-}
 
 /// The commands of the toolbar called Mine, and the dialogs.
 fn draw(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
@@ -41,7 +32,8 @@ fn draw_two(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
 
 fn footer(app: &mut VectorcraftApp, ui: &mut egui::Ui, columns: usize) {
     if let Some(id) = app.ui.custom_toolbars.first().map(|bar| bar.id) {
-        crate::custom_toolbars::add_menu(app, ui, id, columns, false, None);
+        let looks = crate::custom_toolbars::command_looks(app, ui, id);
+        crate::custom_toolbars::add_menu(app, ui, id, &looks, columns, false, None);
     }
     crate::tests::picks::dialogs(app, ui);
 }
@@ -56,10 +48,6 @@ fn shown(ids: &[&str], draw: fn(&mut VectorcraftApp, &mut egui::Ui)) -> Panel {
     panel.room(vec2(1200.0, 5000.0));
     panel.frame();
     panel
-}
-
-fn commands(app: &VectorcraftApp) -> Vec<String> {
-    app.ui.custom_toolbars[0].commands.clone()
 }
 
 /// The left edges of the selected objects, smallest first.
@@ -560,20 +548,6 @@ fn menu_items_are_saved_with_their_toolbar() {
     assert!(panel.enabled("Group") && panel.enabled("Horizontal Align Left"));
 }
 
-/// A toolbar saved with a Select Slices or Highlight Variable button loads without the button and
-/// its label, and keeps its other buttons in order.
-#[test]
-fn a_saved_button_that_cleared_a_choice_is_dropped() {
-    let mut app = app();
-    let mut saved = serde_json::to_value(&app.ui).unwrap();
-    let held = ["object.group", "object.slice.select", "no.such", "variable.highlight", "object.lock"];
-    let labels = json!({"object.slice.select": "Slices", "object.lock": "Keep"});
-    saved["custom_toolbars"] = json!([{"id": 1, "name": "Mine", "slots": [["pen"]], "commands": held, "labels": labels}]);
-    app.ui = serde_json::from_value::<UiState>(saved).unwrap().sanitized();
-    assert_eq!(commands(&app), ["object.group", "no.such", "object.lock"]);
-    assert_eq!(app.ui.custom_toolbars[0].labels, [("object.lock".to_string(), "Keep".to_string())].into());
-}
-
 /// A saved button whose click did nothing does not load as it was: a query's and the one for the
 /// read-only Custom row of the snapping presets go, with their labels, and one for a setting that a
 /// click gives no value loads as the button of the panel, drawer or dialog that has the setting. No
@@ -652,6 +626,7 @@ fn rows_that_list_the_users_own_things_are_left_out() {
     }
     let families = [
         "file.openRecent",
+        "file.reopenClosed",
         "type.recentFont",
         "select.recall",
         "view.goto",

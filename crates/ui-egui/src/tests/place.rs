@@ -14,64 +14,12 @@ use crate::VectorcraftApp;
 use crate::place::{DropAt, DropSpot, DropTarget};
 use crate::tests_folder::Folder;
 
+include!("../tests/support/tests/place.rs");
+
 /// The keys of the import dialogs the Place flow opens.
 const TEXT_IMPORT: &str = "textImport";
 const DXF_IMPORT: &str = "dxfImport";
 const PDF_IMPORT: &str = "importPdf";
-
-/// A `w`×`h` red PNG declaring `ppi`.
-fn png(w: u32, h: u32, ppi: f64) -> Vec<u8> {
-    let mut out = vec![];
-    {
-        let __dyn: image::DynamicImage = (image::RgbaImage::from_pixel(w, h, image::Rgba([255, 0, 0, 255]))).into();
-        let (__w, __h) = (__dyn.width(), __dyn.height());
-        let (__layout, __sample, __raw) = match __dyn {
-            image::DynamicImage::ImageLuma8(b) => (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, b.into_raw()),
-            image::DynamicImage::ImageLumaA8(b) => (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8, b.into_raw()),
-            image::DynamicImage::ImageRgb8(b) => (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, b.into_raw()),
-            image::DynamicImage::ImageRgba8(b) => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, b.into_raw()),
-            image::DynamicImage::ImageLuma16(b) => (
-                craft_image_codecs::ChannelLayout::Gray,
-                craft_image_codecs::SampleType::U16,
-                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
-            ),
-            image::DynamicImage::ImageLumaA16(b) => (
-                craft_image_codecs::ChannelLayout::GrayA,
-                craft_image_codecs::SampleType::U16,
-                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
-            ),
-            image::DynamicImage::ImageRgb16(b) => (
-                craft_image_codecs::ChannelLayout::Rgb,
-                craft_image_codecs::SampleType::U16,
-                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
-            ),
-            image::DynamicImage::ImageRgba16(b) => (
-                craft_image_codecs::ChannelLayout::Rgba,
-                craft_image_codecs::SampleType::U16,
-                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
-            ),
-            other => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, other.into_rgba8().into_raw()),
-        };
-        let __cimg = craft_image_codecs::Image::from_raw(__w, __h, __layout, __sample, __raw).unwrap();
-        craft_image_codecs::encode(&__cimg, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
-            .map(|__b| out.extend_from_slice(&__b))
-    }
-    .unwrap();
-    vectorcraft_engine::cmd::fileio::ppi::with_png_resolution(&out, (ppi, ppi))
-}
-
-/// An app reading files from disk, as the desktop host's does, in a window with no document.
-fn reading() -> VectorcraftApp {
-    let services = crate::Services { read: Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string()))), ..Default::default() };
-    crate::testing::windowed(VectorcraftApp::new(Session::new(), services))
-}
-
-/// [`reading`] with a 400×300 document.
-fn app() -> VectorcraftApp {
-    let mut app = reading();
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    app
-}
 
 /// The context of `app`'s window, which every frame of a test runs on.
 fn window(app: &VectorcraftApp) -> egui::Context {
@@ -91,11 +39,6 @@ fn place_picked(app: &mut VectorcraftApp, ctx: &egui::Context, path: &str) {
     place_picked_all(app, ctx, &[path]);
 }
 
-/// The top open dialog's key, if a dialog is open.
-fn dialog_kind(app: &VectorcraftApp) -> Option<String> {
-    open_dialogs(app).pop().and_then(|d| d.key)
-}
-
 /// The values of the top open dialog.
 fn fields(app: &VectorcraftApp) -> Value {
     open_dialogs(app).pop().and_then(|d| d.fields).expect("a dialog with values is open")
@@ -104,12 +47,6 @@ fn fields(app: &VectorcraftApp) -> Value {
 /// Whether boolean `key` of the top dialog is on.
 fn flag(app: &VectorcraftApp, key: &str) -> bool {
     fields(app)[key].as_bool().unwrap_or(false)
-}
-
-/// Sets `values` on the top dialog and presses OK.
-fn answer(app: &mut VectorcraftApp, values: &[(&str, Value)]) {
-    let id = open_dialogs(app).pop().expect("a dialog is open").id;
-    answer_dialog(app, id, values, true);
 }
 
 /// Cancels every open dialog.
@@ -317,13 +254,6 @@ fn pass(app: &mut VectorcraftApp, ctx: &egui::Context, raw: egui::RawInput) {
     crate::testing::app_frame(app, ctx, raw);
 }
 
-fn selected_image(app: &VectorcraftApp) -> vectorcraft_doc::Node {
-    let st = app.session.active().unwrap();
-    let n = st.doc.node(st.selection.objects[0]).unwrap().clone();
-    assert!(matches!(n.kind, NodeKind::Image(_)), "{:?}", n.kind);
-    n
-}
-
 /// Browser file names are labels, not unique source identities. Both the bytes and the cursor
 /// thumbnail must follow each selection through cycling, placement and discarding another file.
 #[test]
@@ -390,26 +320,6 @@ fn browser_place_keeps_same_named_file_bytes_in_order() {
         let node = selected_image(&app);
         assert_eq!(node.name.as_deref(), Some("same.png"));
         let NodeKind::Image(image) = node.kind else { panic!("Place selects the raster just placed") };
-        assert_eq!((image.width, image.height), size);
-    }
-}
-
-/// Automation already supplies each file's bytes directly; the same names retain their order too.
-#[test]
-fn an_automated_place_queue_keeps_same_named_file_bytes_in_order() {
-    let mut app = app();
-    let (a, b) = (png(8, 5, 72.0), png(3, 2, 72.0));
-    app.run(
-        "file.place.queue",
-        json!({"link": false, "files": [
-            {"name": "same.png", "dataBase64": vectorcraft_format::base64_encode(&a)},
-            {"name": "same.png", "dataBase64": vectorcraft_format::base64_encode(&b)}
-        ]}),
-    )
-    .unwrap();
-    for size in [(8, 5), (3, 2)] {
-        click(&mut app);
-        let NodeKind::Image(image) = selected_image(&app).kind else { panic!("Place selects the raster just placed") };
         assert_eq!((image.width, image.height), size);
     }
 }
@@ -1029,30 +939,6 @@ fn the_control_bar_shows_the_image_file_link_colour_mode_and_ppi() {
     assert!(info["link"].as_str().is_none(), "embedded");
 }
 
-/// The Control bar's label is read from the first selected object each frame, so it follows an
-/// edit, Undo, a switch to another document and back, and a selection change.
-#[test]
-fn the_control_bar_label_follows_edits_undo_documents_and_selection() {
-    let mut app = app();
-    let dir = Folder::new("ui-place-label");
-    let path = dir.file("label.png", &png(30, 30, 72.0));
-    app.run("file.place", json!({"path": path})).unwrap();
-    let text = |app: &mut VectorcraftApp| crate::tests_labels::painted_text(app, crate::chrome::control_bar);
-    assert!(text(&mut app).contains("Linked File"));
-    app.run("links.embed", json!({})).unwrap();
-    let embedded = text(&mut app);
-    assert!(embedded.contains("Embedded") && !embedded.contains("Linked File"), "{embedded}");
-    app.run("edit.undo", json!({})).unwrap();
-    assert!(text(&mut app).contains("Linked File"));
-    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-    assert!(!text(&mut app).contains("Linked File"), "the new document has nothing selected");
-    app.session.set_active(0);
-    assert!(text(&mut app).contains("Linked File"));
-    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 30})).unwrap();
-    let rect = text(&mut app);
-    assert!(!rect.contains("Linked File") && !rect.contains("Embedded"), "{rect}");
-}
-
 /// Where the Control bar draws `label`; menu items are drawn after the space a check mark takes.
 fn label_at(app: &mut VectorcraftApp, ctx: &egui::Context, label: &str) -> egui::Pos2 {
     let texts = crate::tests_removeanchors::control_frame(app, ctx, vec![]);
@@ -1486,28 +1372,6 @@ fn placed_clip_group_notes_keep_release_guidance_and_hover_details() {
     }
 }
 
-/// Tool key `key` as the Control bar's Apply (Enter) and Cancel (Escape) send it.
-fn tool_key(app: &mut VectorcraftApp, key: vectorcraft_tools::ToolKey) {
-    let view = app.view_info();
-    let r = app.session.tool_key(key, vectorcraft_tools::Mods::default(), view);
-    crate::canvas::apply_requests(app, r);
-}
-
-/// A press at (10, 10) of the place cursor, dragged and released at `to` (document points), as
-/// the canvas sends it to the tool; what the tool asks for is acted on as the canvas acts on it.
-fn cursor_gesture(app: &mut VectorcraftApp, mods: vectorcraft_tools::Mods, to: (f64, f64)) {
-    use vectorcraft_tools::{PointerEvent, PointerKind};
-    let view = app.view_info();
-    for (kind, (x, y)) in [(PointerKind::Down, (10.0, 10.0)), (PointerKind::Drag, to), (PointerKind::Up, to)] {
-        crate::canvas::dispatch(app, &PointerEvent::new(kind, x, y).with_mods(mods), view);
-    }
-}
-
-/// A click of the place cursor at (10, 10).
-fn click(app: &mut VectorcraftApp) {
-    cursor_gesture(app, vectorcraft_tools::Mods::default(), (10.0, 10.0));
-}
-
 /// Holding Escape with the place cursor loaded discards one file for the press. The repeats discard
 /// no more and run no command bound to Escape.
 #[test]
@@ -1562,39 +1426,6 @@ fn holding_a_chord_bound_to_a_command_repeats_it_with_the_place_cursor_loaded() 
     }
 }
 
-/// #734: Crop Image shows a crop box on the image instead of cropping to the artboard at once (an
-/// image inside the artboard had nothing to cut); Apply crops to the box in one undo step, Cancel
-/// leaves the image whole, and both go back to the Selection tool.
-#[test]
-fn crop_image_shows_a_box_that_apply_crops_to() {
-    use vectorcraft_tools::ToolKey;
-    let mut app = app();
-    let dir = Folder::new("ui-place-crop");
-    app.run("file.place", json!({"path": dir.file("crop.png", &png(100, 50, 72.0)), "link": false})).unwrap();
-    let whole = selected_image(&app).geometric_bounds().unwrap();
-    assert!(crate::menus::enabled(&app, "ui.cropImage"));
-    app.run("ui.cropImage", json!({})).unwrap();
-    assert_eq!(app.session.tool_id(), "cropImage");
-    tool_key(&mut app, ToolKey::Escape);
-    assert_eq!(app.session.tool_id(), "selection");
-    assert_eq!(selected_image(&app).geometric_bounds(), Some(whole), "Cancel leaves it whole");
-    // The box set to the image's left half, as the Control bar's fields set it, then Apply.
-    app.run("ui.cropImage", json!({})).unwrap();
-    app.run("tool.setOption", json!({"key": "rect", "value": [whole.x0, whole.y0, whole.width() / 2.0, whole.height()]})).unwrap();
-    tool_key(&mut app, ToolKey::Enter);
-    assert_eq!(app.session.tool_id(), "selection");
-    let b = selected_image(&app).geometric_bounds().unwrap();
-    assert!(
-        (b.x0 - whole.x0).abs() < 1e-6 && (b.width() - whole.width() / 2.0).abs() < 1e-6 && (b.height() - whole.height()).abs() < 1e-6,
-        "{b:?} of {whole:?}"
-    );
-    app.run("edit.undo", json!({})).unwrap();
-    assert_eq!(selected_image(&app).geometric_bounds(), Some(whole), "one undo step");
-    // Without an image selected there's nothing to crop.
-    app.run("select.none", json!({})).unwrap();
-    assert!(!crate::menus::enabled(&app, "ui.cropImage") && app.run("ui.cropImage", json!({})).is_err());
-}
-
 /// With Crop Image in use and room to spare, the Control bar shows the cropping options: the
 /// resolution, the box's position and size, and Apply and Cancel.
 #[test]
@@ -1609,27 +1440,6 @@ fn the_control_bar_shows_crop_image_s_options_with_apply_and_cancel() {
     for s in ["PPI", "X", "Y", "W", "H", "Apply", "Cancel"] {
         assert!(has(&bar, s), "Crop Image: {s} missing from {:?}", bar.iter().map(|(t, _)| t).collect::<Vec<_>>());
     }
-}
-
-/// Crop Image's Apply and Object › Rasterize say in the status bar when the image couldn't be
-/// decoded, as raster exports do.
-#[test]
-fn crop_and_rasterize_say_in_the_status_bar_when_an_image_could_not_be_decoded() {
-    const WARNING: &str = "an image couldn't be decoded and is missing from the picture";
-    // A PNG whose header reads but whose pixel data is cut short.
-    let mut app = app();
-    vectorcraft_testkit::fixtures::place_cut_png(&mut app.session, &png(100, 50, 72.0), json!({}));
-    let whole = selected_image(&app).geometric_bounds().unwrap();
-    app.run("ui.cropImage", json!({})).unwrap();
-    app.run("tool.setOption", json!({"key": "rect", "value": [whole.x0, whole.y0, whole.width() / 2.0, whole.height()]})).unwrap();
-    app.status("");
-    tool_key(&mut app, vectorcraft_tools::ToolKey::Enter);
-    assert_eq!(app.ui.status, WARNING, "Crop Image's Apply");
-    // Undo puts the image back as placed; then Rasterize runs on it.
-    app.run("edit.undo", json!({})).unwrap();
-    app.status("");
-    app.run("object.rasterize", json!({"ppi": 72})).unwrap();
-    assert_eq!(app.ui.status, WARNING, "Rasterize");
 }
 
 /// One headless frame of the whole window at `time` → how long the app asked to wait before the
@@ -1667,13 +1477,6 @@ fn idle(app: &mut VectorcraftApp, ctx: &egui::Context, time: &mut f64, secs: f64
     }
 }
 
-/// The text of the one selected type object.
-fn selected_text(app: &VectorcraftApp) -> String {
-    let st = app.session.active().unwrap();
-    let NodeKind::Text(t) = &st.doc.node(st.selection.objects[0]).unwrap().kind else { panic!("not type") };
-    t.plain_text()
-}
-
 /// The undo steps of the active document.
 fn undo_steps(app: &VectorcraftApp) -> usize {
     app.session.active().unwrap().history.undo.len()
@@ -1684,8 +1487,6 @@ fn selected_width(app: &VectorcraftApp) -> f64 {
     let st = app.session.active().unwrap();
     st.doc.node(st.selection.objects[0]).unwrap().geometric_bounds().unwrap().width()
 }
-
-const NOTES: &[u8] = b"one\r\ntwo\r\n\r\nthree\r\n";
 
 /// A DXF drawing of one 100 × 50 line.
 const LINE_DXF: &[u8] = b"0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n100\n21\n50\n0\nENDSEC\n0\nEOF\n";
@@ -2064,27 +1865,6 @@ fn an_encrypted_pdf_in_the_place_cursor_asks_for_its_password_when_clicked() {
     let misnamed = dir.file("locked.dat", &pdf(&pages, Some("pw")));
     let r = app.run("file.place.queue", json!({"paths": [a, misnamed]})).unwrap();
     assert_eq!((&r["count"], &r["skipped"][0]["name"]), (&json!(1), &json!("locked.dat")), "{r}");
-}
-
-/// A cursor loaded again after the Place dialog loaded it with Show Import Options on (a queue set
-/// on the Place tool) places its files at once.
-#[test]
-fn a_place_cursor_loaded_again_no_longer_asks_for_import_options() {
-    let mut app = app();
-    let dir = Folder::new("ui-place-cursor-reloaded");
-    let a = dir.file("a.png", &png(10, 10, 72.0));
-    let notes = dir.file("notes.txt", NOTES);
-    app.run("file.place", json!({"paths": [notes, a]})).unwrap();
-    answer(&mut app, &[]);
-    let entries: Vec<Value> = [(&notes, "notes.txt"), (&a, "a.png")]
-        .iter()
-        .map(|(path, name)| json!({"params": {"path": path}, "name": name, "width": 190, "height": 90}))
-        .collect();
-    assert_eq!(app.session.tool_id(), "place");
-    app.run("tool.setOption", json!({"values": {"queue": {"entries": entries}}})).unwrap();
-    click(&mut app);
-    assert_eq!(dialog_kind(&app), None);
-    assert!(selected_text(&app).contains("three"));
 }
 
 /// The import options a click of a cursor loaded within automation roots asks for place within

@@ -25,7 +25,9 @@ use vectorcraft_render::{AntiAlias, RenderOptions, effects};
 use vectorcraft_text::{FontDb, decorations, layout};
 
 use super::fileio::pdf::pdf_error;
-use super::flatten::{FlattenOptions, FlattenedArt, FlattenerPreset, OverWhite, flatten_document_noting_undecoded, mask_drops_on};
+use super::flatten::{
+    FlattenOptions, FlattenedArt, FlattenerPreset, OverWhite, flatten_document_noting_undecoded, live_instance_warning, mask_drops_on,
+};
 use super::menucmds::{MAX_PIXELS, unique_key};
 use super::{EngineError, Result, bad};
 
@@ -92,7 +94,8 @@ pub(crate) struct PreparedNotes {
 /// added to `output.notes`. `output.losses` takes what the printed copy lost
 /// ([`vectorcraft_pdf::printed_document_noting`]), and the note on an image that couldn't be
 /// decoded and is missing from an image Print as Bitmap or the flattener makes where it shows on
-/// the printed sheets. When the sheets can't be laid out, a decode failure anywhere counts.
+/// the printed sheets, and the one on type and strokes the preset's outline options leave there.
+/// When the sheets can't be laid out, a decode failure or such art anywhere counts.
 pub(crate) fn prepare_noting(
     cmd: &str,
     doc: &Document,
@@ -139,29 +142,32 @@ pub(crate) fn prepare_noting(
     // Level 3 masks fully clear pixels out; Level 2 writes them white too.
     o.over_white = format.level().map(|level| OverWhite::of(&printed, level == Level::Three)).transpose()?;
     // Ignoring artboards or skipping blank ones makes the sheets depend on the art. When flattening
-    // changes the sheets, check damaged images and flattened PostScript art on the new sheets.
+    // changes the sheets, check damaged images, art that stays live and flattened PostScript art on
+    // the new sheets.
     let pages = vectorcraft_pdf::preview(&printed, set).ok().map(|pv| super::print::areas(&pv));
     let postscript = format.level().is_some();
     let follows_art = set.skip_blank || matches!(set.artboards, vectorcraft_pdf::PrintArtboards::Ignore);
     let mut art = (postscript && follows_art).then(FlattenedArt::default);
-    let (flat, mut output_notes) = flatten_document_noting_undecoded(&printed, &o, pages.as_deref(), art.as_mut())?;
-    if follows_art && (output_notes.undecoded_anywhere || art.is_some() && output_notes.flattened) {
+    let (flat, mut notes) = flatten_document_noting_undecoded(&printed, &o, pages.as_deref(), art.as_mut())?;
+    let missed = notes.undecoded_anywhere || notes.live_anywhere;
+    if follows_art && (missed || art.is_some() && notes.flattened) {
         let after = vectorcraft_pdf::preview(flat.as_ref().unwrap_or(&printed), set).ok().map(|pv| super::print::areas(&pv));
         if sheets_changed(pages.as_deref(), after.as_deref()) {
-            if let Some(art) = art {
-                output_notes.flattened_on_pages = art.shows_on(after.as_deref());
+            if missed {
+                notes = flatten_document_noting_undecoded(&printed, &o, after.as_deref(), None)?.1;
             }
-            if output_notes.undecoded_anywhere {
-                output_notes.undecoded = flatten_document_noting_undecoded(&printed, &o, after.as_deref(), None)?.1.undecoded;
+            if let Some(art) = art {
+                notes.flattened_on_pages = art.shows_on(after.as_deref());
             }
         }
     }
     // See-through images over bare paper are not flattened, and neither is a pattern fill that is
     // not expanded when nothing else is flattened.
-    output.transparency_flattened = postscript && output_notes.flattened_on_pages;
-    if output_notes.undecoded {
+    output.transparency_flattened = postscript && notes.flattened_on_pages;
+    if notes.undecoded {
         output.losses.push(super::rasterfx::UNDECODED.to_owned());
     }
+    output.losses.extend(live_instance_warning(notes.live_text, notes.live_strokes));
     Ok(Some(flat.unwrap_or_else(|| printed.into_owned())))
 }
 
@@ -499,10 +505,14 @@ impl<'a> CharacterOutlines<'a> {
         if let Some(error) = failure.into_inner() {
             return Err(error);
         }
-        // Match the live expansion, including its knockout rule for opaque steps. The group
-        // keeps the Blend's object effects, as the flattener's own expansion does.
+        // Match the live expansion, including its knockout rules for opaque steps and for the solids
+        // of a 3D effect. The group keeps the Blend's object effects, as the flattener's own
+        // expansion does.
         let mut group = live::expanded_group_with_children(node, steps);
         group.take_effects_as_group(node);
+        if effects::builds_solid(node) {
+            group.knockout = Knockout::Off;
+        }
         Ok(Some(group))
     }
 

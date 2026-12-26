@@ -23,7 +23,7 @@
 use craft_geom::Point;
 use craft_geom::kurbo::{CubicBez, ParamCurveNearest};
 use serde_json::json;
-use vectorcraft_doc::hit::hits_without_own_effects;
+use vectorcraft_doc::hit::{HitOptions, hit_test, hit_test_visible, hits_without_own_effects};
 use vectorcraft_doc::{NodeId, NodeKind};
 
 use crate::blendwidget::{self, BlendWidgetDrag};
@@ -42,7 +42,7 @@ pub fn create(id: &str) -> Option<Box<dyn Tool>> {
 }
 
 fn hit_top(cx: &ToolContext, p: Point) -> Option<(NodeId, NodeId)> {
-    let h = vectorcraft_doc::hit::hit_test(cx.doc, p, cx.hit_options())?;
+    let h = hit_test(cx.doc, p, cx.hit_options())?;
     Some((h.top_object(cx.isolation), h.leaf))
 }
 
@@ -472,8 +472,21 @@ impl MeshTool {
         v
     }
 
-    fn grab_at(&self, cx: &ToolContext, p: Point) -> Option<crate::meshedit::MeshGrab> {
-        self.edit.hit(cx, &Self::meshes(cx), p)
+    /// The point or handle under `p` among `meshes` ([`Self::meshes`]). The points of an unselected mesh
+    /// that effects of its own reshape count only where the mesh is the object drawn under `p`: away from
+    /// there nothing shows them.
+    fn grab_at(&self, cx: &ToolContext, meshes: &[NodeId], p: Point) -> Option<MeshGrab> {
+        // Object Selection by Path Only does not keep the points inside a mesh from being picked.
+        let opt = HitOptions { path_only: false, ..cx.hit_options() };
+        // Found once for all the meshes with a point there. A locked object in front covers them too, but
+        // in isolation mode the art outside the isolated object does not.
+        let drawn_at = if cx.isolation.is_some() { hit_test } else { hit_test_visible };
+        let drawn = std::cell::OnceCell::new();
+        self.edit.hit_shown(cx, meshes, p, &|id| {
+            cx.selection.contains(id)
+                || hits_without_own_effects(cx.doc, id, p, opt).is_none()
+                || *drawn.get_or_init(|| drawn_at(cx.doc, p, opt).map(|h| h.leaf)) == Some(id)
+        })
     }
 
     /// An arrow key's nudge of the picked points.
@@ -491,7 +504,7 @@ impl Tool for MeshTool {
         match ev.kind {
             PointerKind::Down => {
                 let meshes = Self::meshes(cx);
-                if let Some(g) = self.edit.hit(cx, &meshes, p) {
+                if let Some(g) = self.grab_at(cx, &meshes, p) {
                     if ev.mods.alt && g.handle.is_none() {
                         self.edit.unfocus();
                         return vec![Action::Exec("object.mesh.deletePoint".into(), json!({"id": g.id.0, "index": g.index}))];
@@ -600,7 +613,7 @@ impl Tool for MeshTool {
         out
     }
     fn cursor(&self, cx: &ToolContext, p: Point, mods: Mods) -> Cursor {
-        match self.grab_at(cx, p) {
+        match self.grab_at(cx, &Self::meshes(cx), p) {
             Some(g) if mods.alt && g.handle.is_none() => Cursor::PenDelete,
             Some(_) => Cursor::Move,
             None => Cursor::MeshAdd,

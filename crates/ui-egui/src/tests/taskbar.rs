@@ -24,6 +24,8 @@ use crate::{VectorcraftApp, canvas};
 
 mod replay;
 
+include!("../tests/support/tests/taskbar.rs");
+
 /// The bar's access name, as the framework's `TaskBar` gives it.
 pub(crate) const BAR: &str = "Contextual Task Bar";
 
@@ -200,12 +202,6 @@ pub(crate) fn on_canvas<R>(app: &mut VectorcraftApp, f: impl FnOnce(&mut Rig) ->
     )
 }
 
-fn app() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    app
-}
-
 fn id(v: serde_json::Value) -> u64 {
     v["id"].as_u64().unwrap()
 }
@@ -243,12 +239,6 @@ fn offers(o: &Offer, what: &str) -> bool {
 
 fn names_of(o: &Offer) -> Vec<&str> {
     o.actions.iter().map(|a| a.0).chain(o.chips.iter().map(|c| c.id(o.shape.is_some()))).chain(o.listed.iter().filter_map(|l| l.1)).collect()
-}
-
-/// Turns the bar's action or chip `action` on or off (`window.taskBar.actions`).
-fn show_action(app: &mut VectorcraftApp, action: &str, visible: bool) {
-    let r = app.run("window.taskBar.actions", json!({"action": action, "visible": visible})).unwrap();
-    assert_eq!(r, json!({"action": action, "visible": visible}));
 }
 
 /// A table row: a setup, and what the bar then offers (`None`: no bar).
@@ -2820,42 +2810,6 @@ fn bar_action_ids_are_distinct() {
     assert_eq!(set.len(), ids.len(), "{ids:?}");
     let runs: std::collections::BTreeSet<(&str, Option<&str>)> = canvas::TASK_BAR_ACTIONS.iter().map(|a| (a.1, a.2)).collect();
     assert_eq!(runs.len(), canvas::TASK_BAR_ACTIONS.len());
-}
-
-/// An action the bar does not have, a missing one, or a `visible` that is not true, false or null is an
-/// error and changes nothing.
-#[test]
-fn bar_actions_refuse_bad_params() {
-    let mut app = app();
-    show_action(&mut app, "group", false);
-    for p in [json!({"action": "teleport"}), json!({}), json!({"action": 3}), json!({"action": "unite", "visible": "yes"})] {
-        assert!(app.run("window.taskBar.actions", p.clone()).is_err(), "{p}");
-    }
-    let err = app.run("window.taskBar.actions", json!({"action": "teleport"})).unwrap_err();
-    assert!(err.contains("imageTrace") && err.contains("shapeProperties"), "{err}");
-    assert_eq!(app.ui.task_bar_hidden_actions.iter().map(String::as_str).collect::<Vec<_>>(), ["group"]);
-    assert_eq!(crate::menus::checked(&app, "window.taskBar.actions", &json!({"action": "teleport"})), Some(false));
-}
-
-/// The actions that are off are kept with the preferences. Ids the bar does not have are dropped, a
-/// value that is not a list turns none off, and older preferences without it show every action.
-#[test]
-fn bar_actions_are_kept_with_the_preferences() {
-    let mut app = app();
-    show_action(&mut app, "unite", false);
-    show_action(&mut app, "recolor", false);
-    let mut prefs = serde_json::to_value(&app.ui).unwrap();
-    let back: crate::state::UiState = serde_json::from_value(prefs.clone()).unwrap();
-    let ids = |ui: &crate::state::UiState| ui.task_bar_hidden_actions.iter().cloned().collect::<Vec<_>>();
-    assert_eq!(ids(&back), ["recolor", "unite"]);
-    prefs["task_bar_hidden_actions"] = json!(["unite", "teleport", 7, "fill"]);
-    assert_eq!(ids(&serde_json::from_value(prefs.clone()).unwrap()), ["fill", "unite"], "ids the bar does not have are dropped");
-    prefs["task_bar_hidden_actions"] = json!("unite");
-    assert!(ids(&serde_json::from_value(prefs.clone()).unwrap()).is_empty(), "a value that is not a list turns none off");
-    prefs.as_object_mut().unwrap().remove("task_bar_hidden_actions");
-    assert!(ids(&serde_json::from_value(prefs).unwrap()).is_empty(), "older preferences show every action");
-    app.run("window.taskBar.resetActions", json!({})).unwrap();
-    assert_eq!(serde_json::to_value(&app.ui).unwrap()["task_bar_hidden_actions"], json!([]), "none off");
 }
 
 /// More › Bar Actions and Reset Bar Actions are rows of the bar's More menu; Reset Bar Actions shows

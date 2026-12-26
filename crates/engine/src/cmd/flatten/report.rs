@@ -7,9 +7,9 @@ use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobe
 
 use super::analysis::{has_effects, painted};
 use super::apply::{
-    Plan, apply_with_repeat_placement, flattens_own_look, group_clip_layers, group_flattened_layers, holds_visible_objects, knocks_out_nothing,
-    needs_selected_repeat_placement, normalize_own_transparency, opaque, overprints, place_selected_repeat_sources, plan, plan_placed_sources,
-    see_through_clip_layers, stroked,
+    LeftArt, Plan, apply_with_repeat_placement, flattens_own_look, group_clip_layers, group_flattened_layers, holds_visible_objects,
+    knocks_out_nothing, needs_selected_repeat_placement, normalize_own_transparency, opaque, overprints, place_selected_repeat_sources, plan,
+    plan_placed_sources, see_through_clip_layers, stroked,
 };
 use super::files::Files;
 use super::options::FlattenOptions;
@@ -635,7 +635,7 @@ fn report_with_plan(
             if o.in_layers {
                 group_flattened_layers(&mut d, &mut plan, o)?;
             }
-            apply_with_repeat_placement(&mut d, &mut Selection::default(), plan, o, expansion, &mut 0)?;
+            apply_with_repeat_placement(&mut d, &mut Selection::default(), plan, o, expansion, &mut LeftArt::default())?;
         }
         Ok(r)
     });
