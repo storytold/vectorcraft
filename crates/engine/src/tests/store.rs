@@ -630,6 +630,84 @@ fn a_deleted_preset_saved_again_in_another_case_goes_back_to_its_first_name() {
     }
 }
 
+/// A delete, a save in another case, and a rename over a second file can be taken back in any order.
+#[cfg(not(any(windows, target_vendor = "apple")))]
+#[test]
+fn a_rename_over_another_preset_keeps_both_original_files_on_rollback() {
+    use crate::cmd::prefscmds::SavedPrefs;
+
+    for order in [[1, 0, 2], [0, 1, 2], [0, 2, 1], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        let root = fresh_dir("rollback-case-save-over");
+        let dir = root.join("PDF Presets");
+        let (mut a, mut b, mut c) = (Session::new(), Session::new(), Session::new());
+        for session in [&mut a, &mut b, &mut c] {
+            session.attach_pdf_preset_store(dir.clone());
+        }
+        a.execute("pdf.preset.save", &json!({"name": "Web", "description": "first"})).unwrap();
+        c.execute("pdf.preset.save", &json!({"name": "web", "description": "second"})).unwrap();
+        let files = ["Web", "web"].map(|name| dir.join(format!("{}.vcpdfpresets", file_stem(name))));
+        let before = files.each_ref().map(|path| std::fs::read(path).unwrap());
+
+        let saved_a = SavedPrefs::of(&a);
+        a.execute("pdf.preset.delete", &json!({"name": "Web"})).unwrap();
+        let saved_b = SavedPrefs::of(&b);
+        b.execute("pdf.preset.save", &json!({"name": "WEB", "description": "new"})).unwrap();
+        let saved_c = SavedPrefs::of(&c);
+        let mut preset = b.prefs.pdf_presets[0].clone();
+        preset.name = "web".into();
+        c.store_pdf_preset(Some("WEB"), &preset);
+        assert_eq!(file_names(&dir).len(), 1);
+
+        let mut batches = [Some((saved_a, a)), Some((saved_b, b)), Some((saved_c, c))];
+        for i in order {
+            let (saved, mut session) = batches[i].take().unwrap();
+            saved.restore(&mut session);
+        }
+        assert_eq!(file_names(&dir).len(), 2, "rollback order {order:?}");
+        assert_eq!(files.map(|path| std::fs::read(path).unwrap()), before, "rollback order {order:?}");
+    }
+}
+
+/// Both rollbacks restore the first file, whether the folder shares the two spellings or keeps them apart.
+#[test]
+fn a_delete_and_save_in_different_unicode_case_can_both_be_taken_back() {
+    use crate::cmd::prefscmds::SavedPrefs;
+
+    for delete_first in [true, false] {
+        let root = fresh_dir("rollback-unicode-case");
+        let dir = root.join("PDF Presets");
+        let (mut a, mut b) = (Session::new(), Session::new());
+        a.attach_pdf_preset_store(dir.clone());
+        b.attach_pdf_preset_store(dir.clone());
+        let [upper, lower] = ["Étage", "étage"].map(|name| dir.join(format!("{}.vcpdfpresets", file_stem(name))));
+        a.execute("pdf.preset.save", &json!({"name": "Étage"})).unwrap();
+        let first = file_names(&dir);
+        assert_eq!(first.len(), 1);
+        let before = std::fs::read(&upper).unwrap();
+
+        let saved_a = SavedPrefs::of(&a);
+        let saved_b = SavedPrefs::of(&b);
+        a.execute("pdf.preset.delete", &json!({"name": "Étage"})).unwrap();
+        b.execute("pdf.preset.save", &json!({"name": "étage"})).unwrap();
+
+        if delete_first {
+            let shared = upper.exists();
+            let added = std::fs::read(&lower).unwrap();
+            saved_a.restore(&mut a);
+            assert_eq!(std::fs::read(&lower).unwrap(), added);
+            if !shared {
+                assert_eq!(std::fs::read(&upper).unwrap(), before);
+            }
+            saved_b.restore(&mut b);
+        } else {
+            saved_b.restore(&mut b);
+            saved_a.restore(&mut a);
+        }
+        assert_eq!(file_names(&dir), first);
+        assert_eq!(std::fs::read(&upper).unwrap(), before);
+    }
+}
+
 /// Where file names keep case apart, a file that a case rename replaced is back once that rename and a
 /// later one of the same file are both taken back, in either order.
 #[cfg(not(any(windows, target_vendor = "apple")))]
@@ -663,6 +741,36 @@ fn a_file_a_case_rename_replaced_is_back_after_two_renames_are_taken_back() {
         assert_eq!(file_names(&dir).len(), 2);
         assert_eq!(files.map(|file| std::fs::read(dir.join(file)).unwrap()), before);
     }
+}
+
+/// A file created by another program just before rollback restores a freed name keeps its bytes.
+#[cfg(not(any(windows, target_vendor = "apple")))]
+#[test]
+fn restoring_a_freed_preset_name_leaves_a_file_created_in_between() {
+    use crate::cmd::prefscmds::SavedPrefs;
+
+    let root = fresh_dir("rollback-case-outside-create");
+    let dir = root.join("PDF Presets");
+    let (mut a, mut b) = (Session::new(), Session::new());
+    a.attach_pdf_preset_store(dir.clone());
+    b.attach_pdf_preset_store(dir.clone());
+    a.execute("pdf.preset.save", &json!({"name": "Web"})).unwrap();
+    b.execute("pdf.preset.save", &json!({"name": "WEB"})).unwrap();
+    let saved_a = SavedPrefs::of(&a);
+    let saved_b = SavedPrefs::of(&b);
+    a.execute("pdf.preset.save", &json!({"name": "Web", "newName": "WEB"})).unwrap();
+    b.execute("pdf.preset.save", &json!({"name": "WEB", "newName": "web"})).unwrap();
+
+    let freed = dir.join(format!("{}.vcpdfpresets", file_stem("WEB")));
+    let created = freed.clone();
+    crate::store::BEFORE_PRESET_RESTORE.set(Some(Box::new(move || {
+        assert!(!created.exists());
+        std::fs::write(created, b"another program").unwrap();
+    })));
+    saved_a.restore(&mut a);
+    assert_eq!(std::fs::read(&freed).unwrap(), b"another program");
+    saved_b.restore(&mut b);
+    assert_eq!(std::fs::read(freed).unwrap(), b"another program");
 }
 
 #[cfg(not(any(windows, target_vendor = "apple")))]

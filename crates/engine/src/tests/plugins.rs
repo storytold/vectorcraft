@@ -1195,6 +1195,30 @@ fn a_reload_older_than_a_folder_set_and_cleared_is_not_listed() {
     assert_eq!(listed["folder"], json!(null), "{listed}");
 }
 
+/// A failed reload leaves nothing that can hide a pending reload when an older folder record is cleared.
+#[test]
+fn a_failed_reload_does_not_keep_an_earlier_pending_reload_from_being_listed() {
+    if !in_own_process("a_failed_reload_does_not_keep_an_earlier_pending_reload_from_being_listed") {
+        return;
+    }
+    let (old, reloaded) = ("test.engine.reloadfailed.old", "test.engine.reloadfailed.reloaded");
+    let (old_folder, _) = store_with("plugin-reload-failed-old", old);
+    let (reload_folder, _) = store_with("plugin-reload-failed-reloaded", reloaded);
+    let missing = old_folder.0.join("missing");
+    let mut other = session();
+    run(&mut other, "prefs.set", json!({"values": {"pluginsFolder": old_folder.0.display().to_string()}}));
+    crate::cmd::plugin::BEFORE_RELOAD_INSTALLS.set(Some(Box::new(move || {
+        other.execute("plugin.reload", &json!({"path": missing})).unwrap_err();
+        run(&mut other, "prefs.set", json!({"values": {"pluginsFolder": ""}}));
+    })));
+
+    let mut s = session();
+    run(&mut s, "plugin.reload", json!({"path": reload_folder.0.display().to_string()}));
+    let listed = run(&mut s, "plugin.list", json!({}));
+    assert!(vectorcraft_plugins::registry::remove(old) && vectorcraft_plugins::registry::remove(reloaded));
+    assert_eq!(listed["folder"]["loaded"], json!([reloaded]), "{listed}");
+}
+
 /// A folder set by a batch that is taken back only after the reload ended: until then its own folder is the one
 /// listed.
 #[test]

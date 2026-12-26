@@ -707,18 +707,35 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(not(target_arch = "wasm32"))]
 fn put_beside(dir: &Path, file: &str, bytes: &[u8]) -> Option<String> {
     let mut names = std::iter::once(format!("{file}.new")).chain((2..100).map(|n| format!("{file}.{n}.new")));
-    names.find_map(|name| match vectorcraft_format::write_new_with(&dir.join(&name), |f| std::io::Write::write_all(f, bytes)) {
-        Ok(()) => Some(Some(name)),
+    names.find_map(|name| match put_new(&dir.join(&name), bytes) {
+        Some(true) => Some(Some(name)),
+        Some(false) => None,
+        None => Some(None),
+    })?
+}
+
+/// Creates a file without replacing an entry. Returns `Some(false)` if the name is taken, or
+/// `None` if the write failed before the bytes were installed.
+#[cfg(not(target_arch = "wasm32"))]
+fn put_new(path: &Path, bytes: &[u8]) -> Option<bool> {
+    match vectorcraft_format::write_new_with(path, |f| std::io::Write::write_all(f, bytes)) {
+        Ok(()) => Some(true),
         Err(e) if vectorcraft_format::put_in_place(&e) => {
             log::warn!("{e}");
-            Some(Some(name))
+            Some(true)
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Some(false),
         Err(e) => {
-            log::warn!("can't save {}: {e}", dir.join(&name).display());
-            Some(None)
+            log::warn!("can't save {}: {e}", path.display());
+            None
         }
-    })?
+    }
+}
+
+/// See [`write_atomic`] on the web.
+#[cfg(target_arch = "wasm32")]
+fn put_new(_: &Path, _: &[u8]) -> Option<bool> {
+    None
 }
 
 /// See [`write_atomic`] on the web.
@@ -930,6 +947,8 @@ pub(crate) struct SavedPdfPresets {
 struct PdfPresetChange {
     /// The store's folder, spelled one way for every path to it ([`plugin_store_key`]).
     dir: PathBuf,
+    /// The preset's name before making it safe for the file system.
+    name: String,
     file: String,
     /// The file's bytes before the change; `None`: there was no file.
     before: Option<Vec<u8>>,
@@ -1048,7 +1067,11 @@ impl SavedPdfPresets {
                     if let Some(next) = journal.next_of(number, &dir, &file) {
                         next.start_from(bytes);
                     } else if dir.is_dir() && std::fs::symlink_metadata(dir.join(&file)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-                        put_preset(&dir, &file, &bytes);
+                        #[cfg(test)]
+                        if let Some(check) = BEFORE_PRESET_RESTORE.take() {
+                            check();
+                        }
+                        put_new(&dir.join(&file), &bytes);
                     }
                 }
                 continue;
@@ -1113,6 +1136,15 @@ fn preset_spellings(dir: &Path, file: &str) -> Vec<String> {
     names.filter(|name| ending(name) == ending(file)).collect()
 }
 
+/// Whether `file` resolves to a preset entry the folder lists under another spelling.
+fn preset_path_is_alias(dir: &Path, file: &str) -> bool {
+    if std::fs::symlink_metadata(dir.join(file)).is_err() {
+        return false;
+    }
+    let names = preset_spellings(dir, file);
+    !names.is_empty() && !names.iter().any(|name| name == file)
+}
+
 /// Renames `dir/from` to `to` → whether it did. A failure is logged.
 fn rename_preset(dir: &Path, from: &str, to: &str) -> bool {
     if let Err(e) = std::fs::rename(dir.join(from), dir.join(to)) {
@@ -1135,12 +1167,20 @@ impl PdfPresetChange {
 
     /// Whether this change was made to the file that `earlier`, the change with the number `number`,
     /// left. Names that differ only in case can be one file. Where they are two, each holds its own
-    /// name, so their bytes differ. A file renamed before `earlier` is another one than the file
-    /// `earlier` changed under the old name.
+    /// name, so their bytes differ. With no bytes to compare, check the preset name and the folder.
+    /// A rename before `earlier` frees the old name for a different file.
     fn follows(&self, number: u64, earlier: &Self) -> bool {
+        if !self.is_of(&earlier.dir, &earlier.file) {
+            return false;
+        }
+        if self.file == earlier.file {
+            return true;
+        }
         let renamed_before = self.moved_from.as_ref().is_some_and(|rename| rename.number < number);
-        let from_old_name = !renamed_before && (self.old_name() == earlier.file || self.before == earlier.after);
-        self.is_of(&earlier.dir, &earlier.file) && (self.file == earlier.file || from_old_name)
+        !renamed_before
+            && (self.old_name() == earlier.file
+                || (self.before == earlier.after
+                    && (self.before.is_some() || self.name.eq_ignore_ascii_case(&earlier.name) || preset_path_is_alias(&earlier.dir, &earlier.file))))
     }
 
     /// There was a file with this change's name before it, which held `bytes`, unless one is known.
@@ -1193,7 +1233,8 @@ impl PdfPresetChange {
             }
         } else if deleted && self.file != earlier.file {
             // A file made in another case after `earlier` deleted the preset goes back to the first name.
-            self.moved_from = Some(CaseRename { from: earlier.file, replaced: None, number, replaced_at: own_number });
+            let (replaced, replaced_at) = self.moved_from.take().map_or((None, own_number), |own| (own.replaced, own.replaced_at));
+            self.moved_from = Some(CaseRename { from: earlier.file, replaced, number, replaced_at });
         }
         freed
     }
@@ -1202,7 +1243,7 @@ impl PdfPresetChange {
     /// step worked. With `old_changed`, the name a rename took the file from was changed since, so
     /// the file does not go back to it.
     fn restore(self, old_changed: bool) -> bool {
-        let Self { dir, file, before, after, moved_from } = self;
+        let Self { dir, file, before, after, moved_from, .. } = self;
         let path = dir.join(&file);
         let current = match &after {
             Some(bytes) => match std::fs::symlink_metadata(&path) {
@@ -1261,7 +1302,7 @@ impl PdfPresetChange {
 /// Writes `after` to `dir/file`, or removes the file when `after` is `None`. Returns true if the file
 /// matched, the write was flushed, or the removal succeeded. Installed bytes go to the journal
 /// even if the flush fails. A file that can't be read counts as none in the journal.
-fn change_preset_file(dir: &Path, file: String, after: Option<Vec<u8>>, journal: &mut PdfPresetJournal, setter: Setter) -> bool {
+fn change_preset_file(dir: &Path, name: &str, file: String, after: Option<Vec<u8>>, journal: &mut PdfPresetJournal, setter: Setter) -> bool {
     let before = (!journal.open.is_empty()).then(|| preset_before(dir, &file).unwrap_or_default());
     let saved = match &after {
         Some(bytes) => put_file(dir, &file, bytes),
@@ -1273,7 +1314,7 @@ fn change_preset_file(dir: &Path, file: String, after: Option<Vec<u8>>, journal:
         && dir.is_dir()
     {
         // The first save made the folder, so its one spelling is known only now.
-        journal.record(setter, PdfPresetChange { dir: plugin_store_key(dir), file, before, after, moved_from: None });
+        journal.record(setter, PdfPresetChange { dir: plugin_store_key(dir), name: name.to_string(), file, before, after, moved_from: None });
     }
     saved == Some(true)
 }
@@ -1283,9 +1324,9 @@ fn change_preset_file(dir: &Path, file: String, after: Option<Vec<u8>>, journal:
 ///
 /// Names equal in any case get file names that differ only in case. A file system that ignores case
 /// holds them as one file, which removing the old name would delete.
-fn change_preset_case(dir: &Path, old: &str, file: String, bytes: Vec<u8>, journal: &mut PdfPresetJournal, setter: Setter) {
+fn change_preset_case(dir: &Path, name: &str, old: &str, file: String, bytes: Vec<u8>, journal: &mut PdfPresetJournal, setter: Setter) {
     let Ok(Some(before)) = preset_before(dir, old) else {
-        change_preset_file(dir, file, Some(bytes), journal, setter);
+        change_preset_file(dir, name, file, Some(bytes), journal, setter);
         return;
     };
     let store = plugin_store_key(dir);
@@ -1318,7 +1359,7 @@ fn change_preset_case(dir: &Path, old: &str, file: String, bytes: Vec<u8>, journ
         return;
     }
     if recorded {
-        journal.record(setter, PdfPresetChange { dir: store, file, before: Some(before), after: Some(bytes), moved_from });
+        journal.record(setter, PdfPresetChange { dir: store, name: name.to_string(), file, before: Some(before), after: Some(bytes), moved_from });
     }
 }
 
@@ -1342,8 +1383,8 @@ impl Session {
     }
 
     /// Write the saved preset `preset` to the store, which held it as `old_name` when that is set
-    /// (a rename). A rename removes the old file only if the new file already matches or the write
-    /// was flushed. A rename that only changes the case goes through [`change_preset_case`].
+    /// (a rename). When the rename changes more than case, it removes the old file only if the new
+    /// file already matches or the write was flushed. Case-only renames use [`change_preset_case`].
     /// Without a store, nothing happens.
     pub(crate) fn store_pdf_preset(&self, old_name: Option<&str>, preset: &PdfPreset) {
         let Some(dir) = &self.pdf_preset_dir else { return };
@@ -1354,14 +1395,14 @@ impl Session {
                 return;
             }
         };
-        let old = old_name.map(|o| format!("{}.{PRESET_FORMAT}", file_stem(o))).filter(|old| *old != file);
+        let old = old_name.map(|name| (name, format!("{}.{PRESET_FORMAT}", file_stem(name)))).filter(|(_, old)| *old != file);
         let mut journal = PDF_PRESET_FILES.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(old) = old.as_ref().filter(|old| old.to_lowercase() == file.to_lowercase()) {
-            change_preset_case(dir, old, file, bytes, &mut journal, self.setter);
-        } else if change_preset_file(dir, file, Some(bytes), &mut journal, self.setter)
-            && let Some(old) = old
+        if let Some((_, old)) = old.as_ref().filter(|(_, old)| old.to_lowercase() == file.to_lowercase()) {
+            change_preset_case(dir, &preset.name, old, file, bytes, &mut journal, self.setter);
+        } else if change_preset_file(dir, &preset.name, file, Some(bytes), &mut journal, self.setter)
+            && let Some((name, old)) = old
         {
-            change_preset_file(dir, old, None, &mut journal, self.setter);
+            change_preset_file(dir, name, old, None, &mut journal, self.setter);
         }
     }
 
@@ -1369,7 +1410,7 @@ impl Session {
     pub(crate) fn unstore_pdf_preset(&self, name: &str) {
         if let Some(dir) = &self.pdf_preset_dir {
             let mut journal = PDF_PRESET_FILES.lock().unwrap_or_else(|e| e.into_inner());
-            change_preset_file(dir, format!("{}.{PRESET_FORMAT}", file_stem(name)), None, &mut journal, self.setter);
+            change_preset_file(dir, name, format!("{}.{PRESET_FORMAT}", file_stem(name)), None, &mut journal, self.setter);
         }
     }
 

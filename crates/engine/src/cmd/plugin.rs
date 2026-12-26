@@ -2304,8 +2304,8 @@ fn locked(report: &Arc<Mutex<FolderReport>>) -> std::sync::MutexGuard<'_, Folder
     report.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The plug-in folder last loaded, or none once it was forgotten or its load was canceled, with the number of
-/// the last load started by the time it was set ([`FOLDER_LOADS`]).
+/// The number of the last load recorded here ([`FOLDER_LOADS`]) and its folder report, if the
+/// record has one. Forgetting the folder or canceling its load clears the report.
 type LastFolder = (u64, Option<FolderRecord>);
 
 /// The [`LastFolder`] of the process.
@@ -2321,9 +2321,10 @@ fn folder_records(last: &mut ProcessSetting<LastFolder>) -> impl Iterator<Item =
     last.values_mut().filter_map(|(_, record)| record.as_mut())
 }
 
-/// Forgets the plug-in folder last loaded for `s`, so that applying the preference loads it.
+/// Forgets the plug-in folder for `s` so applying the preference loads it again. Keeps the
+/// number of the record it clears so later recorded loads still take precedence over older reloads.
 fn forget_last_folder(last: &mut ProcessSetting<LastFolder>, s: &Session) {
-    last.set((FOLDER_LOADS.load(std::sync::atomic::Ordering::Relaxed), None), Some(s.setter));
+    last.set((last.get().0, None), Some(s.setter));
 }
 
 /// Publishes the report with pending retries and clears, or removes the records of `token`.
