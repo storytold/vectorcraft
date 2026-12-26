@@ -301,8 +301,9 @@ fn vp8_partition_at_limit(file: &[u8]) -> bool {
 /// without effects of its own by the art it shows. Type, in groups, symbols and live objects too, is
 /// measured by the outlines of its letters and their strokes instead of its layout box, so blank
 /// type adds nothing. A layer's own fills, strokes and effects are measured without its template
-/// sublayers ([`Document::without_template_sublayers`]). A brushed stroke is measured by its width:
-/// [`output_bounds`] holds the brush art too. `None` when nothing would be drawn.
+/// sublayers ([`Document::without_template_sublayers`]). A brushed stroke is measured by its width,
+/// and in a blend, envelope or repeat by its brush art too: [`output_bounds`] holds all brush art.
+/// `None` when nothing would be drawn.
 pub fn art_bounds(doc: &Document) -> Option<Rect> {
     art_bounds_as_held(&doc.without_template_sublayers())
 }
@@ -312,7 +313,7 @@ pub fn art_bounds(doc: &Document) -> Option<Rect> {
 pub fn art_bounds_as_held(doc: &Document) -> Option<Rect> {
     let drawn = doc.with_open_fills_hidden();
     let symbols = drawn.symbol_boxes();
-    drawn.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, drawn_bounds(&symbols, l)))
+    fx::sharing_live_brushes(|| drawn.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, drawn_bounds(&symbols, l))))
 }
 
 /// [`art_bounds`] grown to the brush art that brushed strokes draw: the page of an export that is
@@ -663,7 +664,7 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
                     },
                 };
                 let mut measure = |p: &Node| {
-                    if fx::export_measures_letters(symbols, p) { fx::export_cull_bounds(symbols, p) } else { fx::cull_bounds(symbols, p) }
+                    if fx::export_measures_paint(symbols, p) { fx::export_cull_bounds(symbols, p) } else { fx::cull_bounds(symbols, p) }
                 };
                 crate::bounds::container_result_pieces(n, &items)
                     .filter(|c| crate::bounds::result_piece_paints(c))
@@ -718,7 +719,8 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
     }
     let symbols = doc.symbol_boxes();
     let mut keep = |b: Rect| (b.x0 < rect.x1 && b.x1 > rect.x0 && b.y0 < rect.y1 && b.y1 > rect.y0).then_some(b);
-    doc.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, on(&symbols, l, &mut keep, renderer.as_deref_mut())))
+    let layers = || doc.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, on(&symbols, l, &mut keep, renderer.as_deref_mut())));
+    fx::sharing_live_brushes(layers)
 }
 
 /// Bounds of the parts of `c`, an object in a Pathfinder effect's result, that `keep` keeps, each part
@@ -777,8 +779,9 @@ pub fn drawn_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 }
 
 /// [`drawn_bounds`] of `n` with type measured by its layout box, with room for the miters of its
-/// strokes: the frame of a placed file. A placed file keeps the size it had when it was placed, and
-/// its art is scaled from this frame to that size each time it is read.
+/// strokes, and with room for the brush art in live objects: the frame of a placed file. A placed file
+/// keeps the size it had when it was placed, and its art is scaled from this frame to that size each
+/// time it is read.
 pub fn drawn_layout_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     drawn_bounds_as(symbols, n, None, None, false)
 }
@@ -789,7 +792,8 @@ fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node, held: Option<&Arc<Node>>, 
     drawn_bounds_as(symbols, n, held, renderer, true)
 }
 
-/// [`drawn_bounds_with`], with type measured by its letters or else by its layout box.
+/// [`drawn_bounds_with`], with type measured by its letters and the brush art in live objects by what
+/// it paints, or else both with the room culling leaves.
 fn drawn_bounds_as(
     symbols: &SymbolBoxes,
     n: &Node,
@@ -840,14 +844,15 @@ fn drawn_bounds_as(
         }
         _ => {
             let kept = without_undrawn(n);
-            // The renderer keeps the room it leaves for type to cull by. An export's box ends where the
-            // letters and their strokes do.
-            let letters = letters && fx::export_measures_letters(symbols, kept.as_ref().unwrap_or(n));
+            // The renderer keeps the room it leaves for type and for the brush art in live objects to
+            // cull by. An export's box ends where the letters and their strokes do, and that brush art.
+            let letters = letters && fx::export_measures_paint(symbols, kept.as_ref().unwrap_or(n));
             let measure = |kept: Option<&Node>, held: Option<&Arc<Node>>, renderer: Option<&mut crate::Renderer>| match kept.unwrap_or(n) {
                 drawn if letters => fx::export_cull_bounds(symbols, drawn),
                 drawn => crate::bounds::effect_bounds_with(symbols, drawn, held.filter(|_| kept.is_none()), renderer),
             };
-            // A new object, and type, measured once a pass by the object held in the document.
+            // A new object, type and brushed live art, measured once a pass by the object held in the
+            // document.
             if let (Some(a), Some(r)) = (held, renderer.as_deref_mut())
                 && (letters || kept.is_some())
             {

@@ -351,6 +351,11 @@ pub(crate) fn without_brush_art<T>(measure: impl FnOnce() -> T) -> T {
     leaving_brush_art_out(true, measure)
 }
 
+/// Is [`without_brush_art`] measuring on this thread?
+pub(crate) fn leaves_brush_art_out() -> bool {
+    BRUSH_ART_LEFT_OUT.get()
+}
+
 /// What `make` returns with brush art in every measure, also when [`without_brush_art`] measures: for
 /// art that is kept for drawing.
 pub(crate) fn with_brush_art<T>(make: impl FnOnce() -> T) -> T {

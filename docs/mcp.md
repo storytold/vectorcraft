@@ -3054,7 +3054,11 @@ keeps hidden art (`hiddenLayers: true`) is large enough for that art too, except
 and Pathfinder effects, which the file does not hold. One written as SVG Tiny has no room for the shadows, glows, blurs
 and feathers that the file leaves out. An SVG of an artboard keeps the artboard's size.
 `artboard.fitToArt` measures the art on its artboard the same way, except that it measures a brushed stroke by the
-stroke's width. It leaves room for the brush art of the brushed strokes in a blend, envelope or repeat.
+stroke's width. It holds the brush art of the brushed strokes in a blend, envelope or repeat. When a group, layer or
+symbol instance with effects holds one of those, it holds the brush art of every brushed stroke in that object. It
+leaves more room for that art when the object holds a placed file, or an object with Rasterize, an SVG filter, Radial
+Blur or an inverted Vector Halftone without Clip to Art, and past the 4,096 copies and other placements that one
+measurement evaluates.
 `document.exportPdf {useArtboards: false}` writes that one page as well, and ignores `artboard`, `artboards` and
 `range`. A PDF or `.ai` page of the art's bounds is measured without the non-printing layers that the file leaves out
 (unless `includeNonPrinting` or `createLayers` keeps them; a `.ai` file keeps layers by default). An HP-GL plot of the
@@ -3094,8 +3098,8 @@ art of those symbols, so the page can be larger than the plot.
 A document whose only visible art is left out is refused, and Export As refuses an HP-GL plot of it before the save
 dialog. An HP-GL plot follows the paths of brushed strokes. DXF and DWG use the region to set the drawing's origin;
 only with `useArtboards: true` do they omit the objects wholly outside the artboard. All three measure the art or
-selection by its plain paths and strokes, except that they leave room for the brush art of the brushed strokes in a
-blend, envelope or repeat.
+selection by its plain paths and strokes, except that they hold the brush art of the brushed strokes in a blend,
+envelope or repeat.
 A PDF of that page, from either command, carries no Preserve Editing data; when Preserve Editing is on (as it
 is in VectorCraft Default), the export comes back with a warning that says so. A `.ai` export with
 `useArtboards: false` writes that one page too, without the native document and without the editing copy for other
@@ -16799,7 +16803,7 @@ inner lobes, so a crop can have empty space where a lobe was left out. The crop 
 of a brushed stroke, except in HP-GL, DXF and DWG. One measurement evaluates the brush art of up to 4,096 symbol
 instances, inline graphics, placed files, blends, envelopes and repeats. It estimates the brush art of the rest from
 their sources, so a brush with random variation can paint past the crop there. Fit to Artwork Bounds measures a
-brushed stroke by its width, and leaves room for the brush art of the brushed strokes in a blend, envelope or repeat.
+brushed stroke by its width, and holds the brush art of the brushed strokes in a blend, envelope or repeat.
 When Direct Selection includes both anchors and whole objects, the selection bounds combine the anchor positions
 with the bounds of the whole objects, measured according to this preference.
 

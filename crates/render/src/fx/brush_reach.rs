@@ -22,7 +22,7 @@ use super::{Affine, AppearanceItem, GeomContext, Node, NodeKind, Rect, Shape, Sy
 /// Budget for evaluating symbol instances, inline graphics, placed documents and live objects in one measurement.
 /// Later placements use cached source brush bounds, per-stroke reach and cull bounds. For brushes
 /// with random variation, the estimate includes the variation the source draws.
-const PLACEMENTS: usize = 4096;
+pub(super) const PLACEMENTS: usize = 4096;
 
 /// The bounds of the brush art that the painted brushed strokes of `n` and of the objects in it draw,
 /// with the raster effects on that art. The art is made along the path the stroke draws, after its
@@ -58,13 +58,32 @@ pub(super) fn path_brush_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect>
     measured(symbols, |m| m.strokes(n, &bare, &path))
 }
 
+/// [`brush_art_bounds`] of `n`, its placements and live objects taken from `left`. `None` when some
+/// of its brush art is estimated instead of made: past `left`, or where a live object is not evaluated.
+pub(super) fn made_brush_art_bounds(symbols: &SymbolBoxes, n: &Node, left: &Cell<usize>) -> Option<Option<Rect>> {
+    let estimated = Cell::new(false);
+    let b = measured_with(symbols, left, Some(&estimated), |m| m.object(n));
+    (!estimated.get()).then_some(b)
+}
+
 /// What `f` measures with a new [`Measure`] of the document of `symbols`.
 fn measured<'d>(symbols: &SymbolBoxes<'d>, f: impl FnOnce(&Measure<'_, 'd>) -> Option<Rect>) -> Option<Rect> {
-    let left = Cell::new(PLACEMENTS);
+    measured_with(symbols, &Cell::new(PLACEMENTS), None, f)
+}
+
+/// [`measured`] with the budget `left`, and with `estimated` for a measure of made brush art only
+/// ([`Measure::estimated`]).
+fn measured_with<'d>(
+    symbols: &SymbolBoxes<'d>,
+    left: &Cell<usize>,
+    estimated: Option<&Cell<bool>>,
+    f: impl FnOnce(&Measure<'_, 'd>) -> Option<Rect>,
+) -> Option<Rect> {
     f(&Measure {
         symbols,
         brushes: Default::default(),
-        left: &left,
+        left,
+        estimated,
         reach: Cell::new(0.0),
         depth: 0,
         inline_depth: Cell::new(0),
@@ -96,6 +115,9 @@ struct Measure<'a, 'd> {
     brushes: vectorcraft_brush::BrushLookup,
     /// The remaining budget for evaluating placements and live art.
     left: &'a Cell<usize>,
+    /// In a measure of made brush art only ([`made_brush_art_bounds`]): set when an estimate stands in
+    /// for some of it.
+    estimated: Option<&'a Cell<bool>>,
     /// The largest reach of a measured brush past the path it follows.
     reach: Cell<f64>,
     /// How many placed documents the measured art is in.
@@ -148,7 +170,7 @@ impl Measure<'_, '_> {
                 if has_object_fx(n)
                     && let Some(art) = effects::reshape(Some(doc), n, None)
                 {
-                    return self.art(&art);
+                    return self.reshaped(&art);
                 }
                 let mut left = self.left.get();
                 let art = effects::expanded_live_group_charged(Some(doc), n, &mut left);
@@ -200,8 +222,7 @@ impl Measure<'_, '_> {
             return self.fallback(n, None, reach, scale * std::f64::consts::SQRT_2);
         }
         if effects::has_container_appearance(n) {
-            let art = effects::evaluate_container(Some(doc), n);
-            return self.members(art.as_ref().unwrap_or(n)).map(|b| with_own_raster_reach(self.symbols, n, b));
+            return self.container(n);
         }
         if let Some(art) = painted_art(self.symbols, n) {
             // `art` carries the raster effects of `n`, which `with_raster_reach` adds once.
@@ -400,6 +421,7 @@ impl Measure<'_, '_> {
             symbols: &symbols,
             brushes: Default::default(),
             left: self.left,
+            estimated: self.estimated,
             reach: Cell::new(0.0),
             depth: self.depth + 1,
             inline_depth: Cell::new(self.inline_depth.get()),
@@ -417,6 +439,7 @@ impl Measure<'_, '_> {
         if placed.is_none() && reach <= 0.0 {
             return None;
         }
+        self.estimate();
         let reach = reach * n.art_stroke_scale().max(scale) * self.effect_scale(n);
         self.reach.set(self.reach.get().max(reach));
         union_opt(crate::brush_fx::cull_bounds(self.symbols, n).map(|b| b.inflate(reach, reach)), placed)
@@ -557,8 +580,47 @@ impl Measure<'_, '_> {
     /// Takes one evaluation from the placement budget; false when it is exhausted.
     fn take_placement(&self) -> bool {
         let left = self.left.get();
+        if left == 0 {
+            self.estimate();
+        }
         self.left.set(left.saturating_sub(1));
         left > 0
+    }
+
+    /// Notes that an estimate stands in for brush art.
+    fn estimate(&self) {
+        if let Some(estimated) = self.estimated {
+            estimated.set(true);
+        }
+    }
+
+    /// The bounds of the brush art in `art`, made by the geometry effects of a live object.
+    fn reshaped(&self, art: &Node) -> Option<Rect> {
+        if self.makes(art) { self.art(art) } else { None }
+    }
+
+    /// [`Self::object`] of `n`, a group or layer with fills, strokes or effects of its own.
+    fn container(&self, n: &Node) -> Option<Rect> {
+        let art = effects::evaluate_container(Some(self.symbols.document()), n);
+        if art.as_ref().is_some_and(|art| !self.makes(art)) {
+            return None;
+        }
+        self.members(art.as_ref().unwrap_or(n)).map(|b| with_own_raster_reach(self.symbols, n, b))
+    }
+
+    /// Is the brush art of `art`, made by the effects of an object, to be measured? A measure of made
+    /// brush art only takes the objects in `art` from the budget, and leaves out art that holds more
+    /// than are left.
+    fn makes(&self, art: &Node) -> bool {
+        if self.estimated.is_none() {
+            return true;
+        }
+        let Some(left) = self.left.get().checked_sub(art.count_with_masks()) else {
+            self.estimate();
+            return false;
+        };
+        self.left.set(left);
+        true
     }
 }
 
@@ -862,6 +924,7 @@ mod tests {
             symbols: &symbols,
             brushes: Default::default(),
             left: &Cell::new(0),
+            estimated: None,
             reach: Cell::new(0.0),
             depth: 0,
             inline_depth: Cell::new(vectorcraft_doc::MAX_INLINE_DEPTH),
@@ -890,6 +953,7 @@ mod tests {
             symbols: &symbols,
             brushes: Default::default(),
             left: &Cell::new(0),
+            estimated: None,
             reach: Cell::new(0.0),
             depth: 0,
             inline_depth: Cell::new(0),
