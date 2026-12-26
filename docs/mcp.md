@@ -20817,6 +20817,10 @@ documents every field:
   composite page, with a note, and converts brush art as it does the other art. The images of an opacity mask keep their
   colors. A freeform or contour gradient set to overprint knocks out the process inks
   below it, and the spot plates of a placed DCS file print in process colors, each with a warning. `print.preview` and `file.print` count one page a sheet.
+  The art of placed VectorCraft files prints as the document's own art does, also that of files placed in them: on the
+  plates of its own inks in separations, in CMYK on an In-RIP page, and with `overprintBlack` and
+  `settings.advanced.overprints` applied. The files do not change, and an opacity mask that places one keeps its
+  colors on a plate.
 - `output.inks[].convertToProcess` (default false) prints one spot ink as process inks: it gets no plate of its own,
   and its color prints on the Cyan, Magenta, Yellow and Black plates, while other spot inks keep their plates. The
   Print dialog's Document Ink Options list shows an icon before each spot ink's name, and a click on it switches that
