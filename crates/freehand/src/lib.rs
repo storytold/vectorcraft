@@ -13,6 +13,7 @@ mod cursor;
 mod mac;
 mod macbinary;
 mod model;
+mod perspective;
 mod records;
 #[cfg(any(test, feature = "synth"))]
 pub mod synth;

@@ -22,6 +22,7 @@ per inch, with every transform composed. It does not write FreeHand files.
 | Text blocks (`TextColumn`, `TextInPath`) | text, best effort: string, font name, size, box, orientation, scale and colour |
 | Text on a path (`TFOnPath`) | type on a path, from the start of the path its property `0x13D1` names, with the same text attributes. The path is taken through the text's own transform |
 | Blends of two objects (`NewBlend`) or two groups (`MultiBlend`) with 1 to 1000 evenly spaced steps | live blends with that number of steps. The file does not store the art of the steps. VectorCraft draws them by its own rules, so a step can differ from the one FreeHand draws. As in a new VectorCraft blend, translucent steps do not show through each other |
+| Art in a perspective envelope (`PerspectiveEnvelope`) | plain paths, projected so that the corners of the art's box are at the four corners of the envelope. Text stays text, images stay images and gradients stay gradients. Each is slanted and scaled by the projection at the center of its box, with a warning when that is not exact |
 | Symbol instances | the symbol's artwork, with the instance matrix |
 | Placed images whose file is stored in the drawing (`ImageImport`) | embedded images, with their size, scale, rotation, skew and reflection. The picture keeps its own colors: a color given to a black-and-white or gray image is left off, with a warning. A photo's orientation tag does not turn it in its box, which is VectorCraft's own rule |
 
@@ -47,18 +48,33 @@ When the referenced art is missing or empty, the shape stays and one warning is 
 zero id is no paint. A blend opens as the objects it blends, without its steps and with a warning,
 when it has more than two objects, when its objects are not made of the same paths, compound paths
 and groups in the same order, when a compound path has more subpaths in one object than in the
-other, when an object holds text, an image or a blend, when its first or last step is not spaced
-like the others, when it has more than 1000 steps, when it is nested deeper than a VectorCraft
-document allows, or when its steps are past the safety limit.
+other, when an object holds text, an image or a blend, when a part of an object was left out or has
+nothing to draw (a path with one point, a shape without a size, text without letters) and the rest
+was kept, when its first or last step is not spaced like the others, when it has more than
+1000 steps, when it is nested deeper than a VectorCraft document allows, or when its steps are past
+the safety limit.
 Arrowheads drawn as an outline (`ArrowPath` kinds 2 and 6) are left off, because an arrowhead in
 VectorCraft is a filled shape. So are heads of an unknown kind, heads larger than 64 line widths
 and heads of more than 4096 points. A head that is left off does not count toward the steps of a blend.
 Heads are drawn no smaller than on a line of 0.25 pt, with a warning, and a head whose outline
 crosses itself is filled whole. Heads take their size and direction from the finished line, as the
-stroke's width does, so a group or a symbol that is scaled or mirrored does not scale or mirror them.
+stroke's width does, so a group, a symbol or a perspective envelope that scales or mirrors a line
+does not scale or mirror them.
 A closed path has no arrowheads. A compound path has them only at the start of its first path and at
-the end of its last, with a warning. Brushes, envelopes, perspective, extrusion, shadows, glows and
-other filters are not applied. Guides are not drawn.
+the end of its last, with a warning. Brushes, other envelopes (`Envelope`), extrusion, shadows,
+glows and other filters are not applied. Guides are not drawn.
+In a perspective envelope, strokes keep one width, and the steps of a blend are spaced evenly
+between its projected objects. A blend opens without its steps when a part of an object was left
+out or has nothing to draw, or when its two objects hold envelopes that cut curves in pieces. A clip group is
+measured by its clipping path. A path that reaches too far outside the envelope to be projected is
+left out whole, also when a clipping path would hide that part. A radial gradient is drawn in circles,
+also when the envelope stretches or slants it. Text whose path cannot be read, and
+that has no stored position, is placed at the top left of the first page. A clip group that holds it still
+clips it there. A content fill does not: text of a drawn fill shows there whole. A fill or stroke of the envelope
+itself is not drawn. When some of the art was left out, has nothing to draw, or is text on a path or
+without a stored size, the art can be too large. An envelope with bent sides, or with more than four
+nodes, is drawn from its four corners. Art stays as it was drawn when its box has no area, or when
+the four corners do not go around a convex shape. Each of these cases gives a warning.
 Text on a path is laid out again from the start of its path with its baseline on the path, and a
 warning says so. The letter positions the file stores and the other placement properties of
 `TFOnPath` are not used, and letters past the end of the path are hidden. In the one FreeHand 9
@@ -193,6 +209,13 @@ checked by inspecting existing files locally. All fixtures checked into this rep
   holds for each of the six numbers in the files: 1, 6, 13, 18, 20 and 25. The number is used only
   when the percentages agree with it. Every blend that was checked has evenly spaced steps between
   two paths, or between two groups with the same number of paths.
+* **Perspective envelopes.** The reference gives the size of the record and does not say what its
+  fields mean. They come from 108 records in FreeHand 9 and 10 files, which all have four nodes.
+  The 47 envelopes that four of those files draw have straight sides and no paint of their own. The
+  projection was compared with a picture stored in one of the FreeHand 10 files. The art's box is
+  measured without stroke widths, and no file shows whether FreeHand counts them. Four bytes of the
+  record are skipped, because their meaning is not known. No version 8 or MX file with a
+  perspective envelope was available to check.
 
 ## Validation
 
@@ -240,8 +263,16 @@ Arrowheads have a budget of their own, as large as the geometry budget, and each
 one spends its segments. The nodes of arrowhead art are counted apart from those of paths, with the same
 limit. A head past either limit is left off with a warning.
 A compound path's children spend the same object budget and the same geometry budget
-as any other path, before their points are allocated. The blends of one
-drawing may make 100_000 steps in all. Their art has an allowance as large as the segment limit.
+as any other path, before their points are allocated. The art in perspective envelopes has object,
+segment and attribute byte budgets of its own, each a quarter of that of the other art. An envelope
+that needs more than is left of them is left out with its text, with a warning. The nodes of its outline do not
+count in the node limit. A curve in a perspective envelope is cut in
+at most 64 pieces. One that needs more is approximated, with a warning. The added pieces have an
+allowance as large as the segment limit. When it is spent, curves are not cut further, with a warning. Each
+envelope also counts the objects, subpaths and segments of its art. Together the envelopes may
+project twice as many as the object and segment limits allow. The art of an envelope past that is
+left out, with a warning. The blends of one drawing may make 100_000 steps in all. Their art has an
+allowance as large as the segment limit.
 Each step counts its objects, the subpaths, segments, gradient stops, dash lengths and arrowhead
 segments of the two objects it goes between, and the work of giving two paths the same number of segments and of
 choosing where two closed ones start. Layer names, gradient stops and dash arrays share an additional attribute byte budget of 256 MiB. The text budget covers expanded text,
