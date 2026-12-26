@@ -856,6 +856,15 @@ impl CharStyle {
             }
         }
     }
+
+    /// Whether a Horizontal Scale draws these characters as a stretch of their type object along its
+    /// lines does. It is applied before the Character Rotation, so on turned letters it is another
+    /// shape, except upside down. And the most that Optical kerning moves a letter is measured in
+    /// the size, which a Horizontal Scale doesn't change.
+    pub(super) fn takes_stretch(&self) -> bool {
+        self.rotation % 180.0 == 0.0 && !self.optical_kerning
+    }
+
     /// Do the characters draw a stroke (a paint and a positive weight)?
     pub fn has_stroke(&self) -> bool {
         !self.stroke.is_none() && self.stroke_width > 0.0
