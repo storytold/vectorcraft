@@ -475,6 +475,28 @@ mod tests {
         assert!(connector_of(&s, wire).is_some());
     }
 
+    /// Two artboards copied together, by Duplicate Artboards or an Alt-drag, with a box on each: the
+    /// connector between the boxes is copied bound to their copies.
+    #[test]
+    fn copying_two_artboards_keeps_the_connector_between_them_bound() {
+        for (command, params, key) in [
+            ("artboard.duplicate", json!({"indices": [0, 1], "art": true}), "ids"),
+            ("artboard.move", json!({"indices": [0, 1], "dx": 0, "dy": 1000, "copy": true, "moveArt": true}), "moved"),
+        ] {
+            let mut s = Session::new();
+            let (_, right, _) = joined_boxes(&mut s);
+            s.execute("artboard.new", &json!({"x": 1000, "y": 0, "width": 500, "height": 400})).unwrap();
+            s.execute("select.set", &json!({"ids": [right.0]})).unwrap();
+            s.execute("object.move", &json!({"dx": 1000, "dy": 0})).unwrap();
+            let ids = ids_of(&s.execute(command, &params).unwrap()[key]);
+            assert_eq!(ids.len(), 3, "{command}: {ids:?}");
+            let copy = ids.iter().copied().find(|i| connector_of(&s, *i).is_some()).expect("a copy is a connector");
+            let c = connector_of(&s, copy).unwrap();
+            let ends = [c.start, c.end].map(|b| b.map(|b| b.object));
+            assert!(ends[0] != ends[1] && ends.iter().all(|e| e.is_some_and(|e| ids.contains(&e))), "{command}: {ends:?} in {ids:?}");
+        }
+    }
+
     /// A connector duplicated with only one of its boxes stays bound to the copied box and lets
     /// go of the box left behind.
     #[test]

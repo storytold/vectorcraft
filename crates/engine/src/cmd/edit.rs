@@ -2486,7 +2486,8 @@ pub(crate) fn duplicate_beside(
 /// document, each original and its copy before the copy goes in, and must leave the document's
 /// tree as it is. The copies take new ids in the order of `roots`, the first copies of every root
 /// before the second copies of roots listed twice. Roots inside another root are copied one at a
-/// time: each copy is made from the document as the copies before it left it. Copied type whose layout caches [`Document::reid`] dropped has them again.
+/// time: each copy is made from the document as the copies before it left it. Copied type whose
+/// layout caches [`Document::reid`] dropped has them again.
 pub(crate) fn copy_above(d: &mut Document, roots: &[NodeId], change: impl FnMut(&mut Document, &Node, &mut Node)) -> Result<Vec<NodeId>> {
     copy_beside(d, roots, false, change)
 }
