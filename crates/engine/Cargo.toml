@@ -36,10 +36,7 @@ craft-codepage = { workspace = true }
 # Which paths stored in documents may be opened.
 craft-docpath = { workspace = true }
 craft-font-store = { workspace = true }
-craft-font-features = { workspace = true }
-craft-font-cff2 = { workspace = true }
 craft-font-cmap = { workspace = true }
-craft-font-color = { workspace = true }
 craft-font-metrics = { workspace = true }
 craft-proof = { workspace = true }
 craft-geom = { workspace = true }
@@ -52,24 +49,27 @@ craft-objects = { workspace = true, optional = true }
 write-fonts = "0.48.1"
 brotli = { version = "9.1", default-features = false, features = ["std"] }
 ttf-parser = "0.25.1"
-url = "2.5.8"
 harfrust = { workspace = true }
 skrifa = { workspace = true }
 unicode-bidi = "0.3.18"
 unicode-script = "0.5"
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "png-format"] }
-web-time = "1"
 vectorcraft-color = { workspace = true }
 vectorcraft-doc = { workspace = true }
 vectorcraft-tools = { workspace = true }
+vectorcraft-font = { workspace = true }
 vectorcraft-text = { workspace = true }
 vectorcraft-render = { workspace = true }
+vectorcraft-engine-art = { workspace = true }
+vectorcraft-engine-base = { workspace = true }
+vectorcraft-graph = { workspace = true }
 craft-pathops = { workspace = true }
 # The panels and hinges of a packaging blank (Packaging Tools' Check Fold Lines).
 vectorcraft-three-d = { workspace = true }
 vectorcraft-brush = { workspace = true }
 vectorcraft-trace = { workspace = true }
 vectorcraft-svg = { workspace = true }
+vectorcraft-zip = { workspace = true }
 vectorcraft-format = { workspace = true }
 vectorcraft-pdf = { workspace = true }
 vectorcraft-cad = { workspace = true }
@@ -101,8 +101,10 @@ chrono = { workspace = true }
 craft-xml = { workspace = true }
 # The compound file that holds a Word 97-2003 document placed as type (place/doc.rs).
 craft-cfb = { workspace = true }
+# The code pages of an RTF file's 8-bit text (place/rtf.rs).
+craft-rtf = { workspace = true }
 # The Text Import Options character sets other than Unicode and ANSI (place/text.rs). Already in
-# Cargo.lock (vectorcraft-eps), so this adds no new crate.
+# Cargo.lock (vectorcraft-eps-read), so this adds no new crate.
 encoding_rs = { workspace = true }
 kurbo = { workspace = true }
 # The ICC profile IDs craft-objects payloads name their colour profiles by. Already in Cargo.lock
@@ -138,8 +140,12 @@ windows-native-keyring-store = "1.1"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 craft-zip = { workspace = true, optional = true }
+# The browser's time zone (script/local_time.rs). MIT OR Apache-2.0; already in Cargo.lock (vectorcraft-web).
+js-sys = "0.3"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The computer's time zone (script/local_time.rs). Already in Cargo.lock with the crates `clock` uses.
+chrono = { workspace = true, features = ["clock"] }
 # `lenient` reads the plug-in archives of cmd/plugin.rs, with each entry's Unix file type.
 craft-zip = { workspace = true, features = ["lenient"] }
 # The tiles of a HEIC photo decode in parallel on native; wasm stays single-threaded.
@@ -188,19 +194,29 @@ proptest = { workspace = true }
 vectorcraft-text = { workspace = true, features = ["test-fonts"] }
 # Holds the installed plug-ins steady while a test counts what a cache keeps.
 vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
+# Glyphs from a list, and the archive reader of the tests.
+vectorcraft-font = { workspace = true, features = ["test-access"] }
+vectorcraft-zip = { workspace = true, features = ["test-access"] }
+# The layouts that a type refresh runs, and what the graph tests read of vectorcraft-graph.
+vectorcraft-engine-art = { workspace = true, features = ["test-counts"] }
+vectorcraft-graph = { workspace = true, features = ["test-access"] }
 # How many times an open reads a PDF, and the work its import takes.
 vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 # The work `.ai` blends take to be checked and made live, and how many included EPS open checks
 # an open performs.
 vectorcraft-eps = { workspace = true, features = ["work-count"] }
-# How many times the symbol list is read to find symbols by name, and how many objects are
-# measured against locked artboards.
-vectorcraft-doc = { workspace = true, features = ["symbol-read-count", "locked-artboard-count"] }
+# How many times the symbol list is read to find symbols by name, how many objects are measured
+# against locked artboards, and images read with little memory.
+vectorcraft-doc = { workspace = true, features = ["symbol-read-count", "locked-artboard-count", "image-room"] }
 wat = { workspace = true }
 # Zstandard streams for the Illustrator editing data fuzz tests.
 ruzstd = { workspace = true }
 # The JavaScript parser's lexer, compared with the script checker's on the same scripts.
 vectorcraft-js = { workspace = true }
+
+# The time the process has spent on the processor, which `cargo xtask reader-growth` compares.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+rustix = { workspace = true, features = ["time"] }
 
 # The files of other crates that this crate compiles or its tests read, for CI's test selection.
 [package.metadata.craft]

@@ -129,6 +129,7 @@ fn mirror_axis_tracks_selection_options_and_view_without_editing_art() {
     let revision = app.session.active().unwrap().revision;
     let l = layout(&mut app, ALL);
     let (ends, centre) = l.mirror.unwrap();
+    // test-lint: allow all-unguarded an axis always has two ends
     assert!(ends.iter().all(|e| e.distance(centre) > 10.0));
     app.view_mut().unwrap().zoom *= 2.0;
     let zoomed = layout(&mut app, ALL).mirror.unwrap();

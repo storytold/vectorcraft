@@ -8,7 +8,10 @@ mod layers;
 mod profile;
 mod stroke_style;
 
-pub use layers::{Effect, FillLayer, StrokeGradientMode, StrokeLayer, normalize_profile_start, stroke_paint_bounds};
+pub(crate) use layers::read_miter_limit;
+pub use layers::{
+    Effect, FillLayer, StrokeGradientMode, StrokeLayer, miter_limit_in_range, normalize_profile_start, stroke_paint_bounds, stroke_width_in_range,
+};
 pub use profile::{AngleProfile, PressureProfile, ProfilePreset, SavedProfile, StepClusters, WidthProfile};
 pub use stroke_style::{ArrowAlign, Arrowhead, CustomArrowhead, Dash, LineCap, LineJoin, StrokeAlign};
 
@@ -62,6 +65,19 @@ impl AppearanceItem {
             AppearanceItem::Fill(f) => f.blend,
             AppearanceItem::Stroke(s) => s.blend,
         }
+    }
+    /// Whether [`Self::blend`] is Darken in place of Normal because the item overprints
+    /// ([`FillLayer::darkened`]).
+    pub fn darkened(&self) -> bool {
+        match self {
+            AppearanceItem::Fill(f) => f.darkened,
+            AppearanceItem::Stroke(s) => s.darkened,
+        }
+    }
+    /// The blend mode the document gives the item: Normal for a [`Self::darkened`] one. Art made
+    /// from the item's paint that does not overprint, such as the faces of a 3D effect, takes it.
+    pub fn knockout_blend(&self) -> BlendMode {
+        if self.darkened() { BlendMode::Normal } else { self.blend() }
     }
     /// The item's own live effects (applied to this fill or stroke only).
     pub fn effects(&self) -> &Vec<Effect> {
@@ -358,6 +374,14 @@ impl Appearance {
             }
         }
     }
+    /// Keeps the numbers of every stroke within their ranges ([`StrokeLayer::keep_in_range`]).
+    pub fn keep_strokes_in_range(&mut self) {
+        for i in &mut self.items {
+            if let AppearanceItem::Stroke(st) = i {
+                st.keep_in_range();
+            }
+        }
+    }
     /// Scale the distance parameters of every effect (the object's and each fill's and stroke's)
     /// by `s` with `scale` (the effects catalogue knows which parameters are distances).
     pub fn scale_effects(&mut self, s: f64, scale: fn(&mut Effect, f64)) {
@@ -449,6 +473,24 @@ impl Appearance {
             snap_gradient(g, o);
         }
         a == *other
+    }
+    /// Is this appearance, a graphic style's, the one of `object`, as [`Self::approx_eq`] compares
+    /// them? A gradient of the object that is fitted to its bounds may also name a swatch where the
+    /// style's names none.
+    pub fn is_style_of(&self, object: &Appearance) -> bool {
+        if self.approx_eq(object) {
+            return true;
+        }
+        let mut style = self.clone();
+        for (from, on) in style.items.iter_mut().zip(&object.items) {
+            if let (Paint::Gradient(from), Paint::Gradient(on)) = (from.paint_mut(), on.paint())
+                && from.swatch.is_none()
+                && !on.is_placed()
+            {
+                from.swatch.clone_from(&on.swatch);
+            }
+        }
+        style.approx_eq(object)
     }
     /// Does a fill or stroke carry a gradient whose placement `placed` is (some: placed in document
     /// space; none: fitted to the bounds on each render)?
@@ -605,6 +647,12 @@ impl Appearance {
             show(i.effects_mut());
         }
         had
+    }
+
+    /// The effects that the group of the art of an object with this appearance carries, for an object
+    /// that is no group or layer ([`Effect::goes_on_art`]).
+    pub fn effects_on_art(&self) -> Vec<Effect> {
+        self.effects.iter().filter(|e| e.goes_on_art()).cloned().collect()
     }
 }
 

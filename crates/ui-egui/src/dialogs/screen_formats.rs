@@ -18,7 +18,7 @@ use craft::host::PickRequest;
 use craft::theme::Srgba;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::overlay::Trigger;
-use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Entry, Props, Show as _, ShowContainer as _, TooltipSpec};
 use craft::ui::dialog::DrawnColors;
 use craft::ui::display::{Shade, Text};
 use craft::ui::form::Field;
@@ -122,24 +122,22 @@ pub(crate) enum PresetPick {
 }
 
 /// The format presets (the ☰ by iOS and Android) over `presets` (the rows of
-/// `document.exportPresets.list`): the built-in and saved ones to apply, Save Preset… (which sets
-/// `__savePreset`, shown by [`save_preset_row`]) and Delete Preset (the saved one applied last) → the
-/// pick to act on with [`preset_pick`].
+/// `document.exportPresets.list`): Custom (checked while no preset is applied), the built-in and saved
+/// ones to apply, Save Preset… (which sets `__savePreset`, shown by [`save_preset_row`]) and Delete
+/// Preset (the saved one applied last) → the pick to act on with [`preset_pick`]. Custom, and the
+/// checked preset picked again, clear `exportPreset` and leave the settings as they are.
 pub(crate) fn preset_menu_of(presets: &[Value], ui: &mut Ui, fields: &mut Map<String, Value>) -> Option<PresetPick> {
     let current = text(fields, "exportPreset").to_string();
     let saved = presets.iter().any(|p| p["name"] == current.as_str() && p["builtIn"] == false);
     let name = Label::from(tl!("Format Presets"));
     let opener = IconButton::new(IconId::new("menu")).label(name.clone()).tooltip(name.clone()).id_salt("efs-presets").show(ui);
-    let mut entries: Vec<Entry<usize>> = presets
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let n = p["name"].as_str().unwrap_or_default();
-            Entry::new(i, n.to_string()).checked(n == current)
-        })
-        .collect();
-    // The rows after the presets: Save Preset… and Delete Preset, by their place past the presets.
-    let (save_at, delete_at) = (presets.len(), presets.len() + 1);
+    let applied = presets.iter().position(|p| p["name"] == current.as_str());
+    // The rows that are no preset's, numbered past the presets.
+    let (save_at, delete_at, custom_at) = (presets.len(), presets.len() + 1, presets.len() + 2);
+    let mut entries = vec![Entry::new(custom_at, tl!("Custom")).checked(applied.is_none())];
+    entries.extend(
+        presets.iter().enumerate().map(|(i, p)| Entry::new(i, p["name"].as_str().unwrap_or_default().to_string()).checked(applied == Some(i))),
+    );
     entries.push(Entry::separator());
     entries.push(Entry::new(save_at, tl!("Save Preset…")));
     entries.push(Entry::new(delete_at, tl!("Delete Preset")).enabled(saved));
@@ -149,6 +147,9 @@ pub(crate) fn preset_menu_of(presets: &[Value], ui: &mut Ui, fields: &mut Map<St
         None
     } else if picked == delete_at {
         Some(PresetPick::Delete(current))
+    } else if picked == custom_at || applied == Some(picked) {
+        fields.insert("exportPreset".into(), json!(""));
+        None
     } else {
         presets.get(picked).cloned().map(PresetPick::Apply)
     }
@@ -377,12 +378,21 @@ pub(crate) fn apply_preset(fields: &mut Map<String, Value>, preset: &Value) -> R
 /// The dialog's format presets menu, drawn in the Formats row over the dialog's fields.
 pub(crate) type FormatMenu<'a> = &'a mut dyn FnMut(&mut Ui, &mut Map<String, Value>);
 
+/// `widget`, disabled with a tooltip that says why when there is a reason in `off`.
+pub(crate) fn off_for<W: Props>(widget: W, off: Option<&'static str>) -> W {
+    match off {
+        Some(why) => widget.enabled(false).tooltip(TooltipSpec::new(why).disabled_text(why)),
+        None => widget,
+    }
+}
+
 /// Formats: the iOS and Android buttons (each sets the rows that platform uses), `menu` (the
 /// dialog's format presets), the Format Settings gear (which sets `__settings`), the format rows
 /// (scale, suffix, format) and Add Scale, as wide as `ui` allows: the dialog's and the Asset Export
-/// panel's rows. A row edit makes `preset` "". Nothing is kept between passes: the rows are built
-/// over `fields` each pass.
-pub(crate) fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Option<FormatMenu<'_>>) -> Response {
+/// panel's rows. A row edit makes `preset` "". With `off`, everything but `menu` is disabled and its
+/// tooltip gives that reason. Nothing is kept between passes: the rows are built over `fields` each
+/// pass.
+pub(crate) fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Option<FormatMenu<'_>>, off: Option<&'static str>) -> Response {
     let mut rows: Vec<Value> = fields.get("formats").and_then(Value::as_array).cloned().unwrap_or_default();
     let preset = text(fields, "preset").to_string();
     let sizes: Vec<Entry<String>> = SIZES.iter().map(|s| Entry::new((*s).to_string(), *s)).collect();
@@ -408,7 +418,7 @@ pub(crate) fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Optio
         Field::new(tl!("Formats:")).id_salt("efs-formats").show(ui, |ui, _| {
             Row::new().fill_width().wrap(true).align(RowAlign::End).show(ui, |ui, _| {
                 for (id, label) in PLATFORMS {
-                    if Button::new(tl!(label)).selected(preset == id).id_salt(id).show(ui).clicked() {
+                    if off_for(Button::new(tl!(label)).selected(preset == id).id_salt(id), off).show(ui).clicked() {
                         platform = Some(id);
                     }
                 }
@@ -416,7 +426,8 @@ pub(crate) fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Optio
                     menu(ui, fields);
                 }
                 let name = Label::from(tl!("Format Settings"));
-                open_settings |= IconButton::new(IconId::new("settings")).label(name.clone()).tooltip(name).id_salt("efs-gear").show(ui).clicked();
+                let gear = IconButton::new(IconId::new("settings")).label(name.clone()).tooltip(name).id_salt("efs-gear");
+                open_settings |= off_for(gear, off).show(ui).clicked();
             });
         });
         Grid::new(COLUMNS).show(ui, |ui, _| {
@@ -427,7 +438,11 @@ pub(crate) fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Optio
             for (i, row) in rows.iter_mut().enumerate() {
                 let raster = row["format"].as_str().and_then(fileio::format).is_none_or(|f| f.raster);
                 let scale = row["scale"].as_str().unwrap_or("1x").to_string();
-                let typed = ComboBox::new(tl!("Scale"), Bind::given(scale.clone()), &sizes).id_salt(("efs-scale", i)).enabled(raster).show(ui);
+                let field = ComboBox::new(tl!("Scale"), Bind::given(scale.clone()), &sizes)
+                    .tooltip(tl!("A factor (2x), a width (512w), a height (512h) or a resolution (300ppi)"))
+                    .id_salt(("efs-scale", i))
+                    .enabled(raster);
+                let typed = off_for(field, off).show(ui);
                 if let Some(s) = typed.edit.events.committed().filter(|s| **s != scale) {
                     // The suffix follows the size while it is the automatic one.
                     let auto = |text: &str| ScreenSize::parse(text).map(ScreenSize::suffix);
@@ -440,7 +455,7 @@ pub(crate) fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Optio
                     edited = true;
                 }
                 let suffix = row["suffix"].as_str().unwrap_or_default().to_string();
-                let typed = TextField::new(tl!("Suffix"), Bind::given(suffix.clone())).id_salt(("efs-suffix", i)).show(ui);
+                let typed = off_for(TextField::new(tl!("Suffix"), Bind::given(suffix.clone())).id_salt(("efs-suffix", i)), off).show(ui);
                 if let Some(s) = typed.events.committed().filter(|s| **s != suffix) {
                     put(row, "suffix", json!(s));
                     edited = true;
@@ -449,10 +464,10 @@ pub(crate) fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Optio
                 let marked = row.get("marks").is_some_and(|m| !m.is_null());
                 let current =
                     FORMATS.iter().position(|(_, f, q, print)| *f == format && *print == marked && q.is_none_or(|q| Some(u64::from(q)) == quality));
-                let picked = Select::new(tl!("Format"), Bind::given(current.unwrap_or(usize::MAX)), &formats)
+                let choice = Select::new(tl!("Format"), Bind::given(current.unwrap_or(usize::MAX)), &formats)
                     .placeholder(format.to_uppercase())
-                    .id_salt(("efs-fmt", i))
-                    .show(ui);
+                    .id_salt(("efs-fmt", i));
+                let picked = off_for(choice, off).show(ui);
                 if let Some((_, f, q, print)) = picked.events.committed().and_then(|at| FORMATS.get(*at)) {
                     put(row, "format", json!(f));
                     if let Some(o) = row.as_object_mut() {
@@ -473,12 +488,13 @@ pub(crate) fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Optio
                     edited = true;
                 }
                 let name = Label::from(tl!("Remove"));
-                if IconButton::new(IconId::new("x")).label(name.clone()).tooltip(name).enabled(!one).id_salt(("efs-remove", i)).show(ui).clicked() {
+                let button = IconButton::new(IconId::new("x")).label(name.clone()).tooltip(name).enabled(!one).id_salt(("efs-remove", i));
+                if off_for(button, off).show(ui).clicked() {
                     remove = Some(i);
                 }
             }
         });
-        add |= Button::new(tl!("+ Add Scale")).show(ui).clicked();
+        add |= off_for(Button::new(tl!("+ Add Scale")), off).show(ui).clicked();
     });
     if open_settings {
         fields.insert("__settings".into(), json!(first));
@@ -774,6 +790,20 @@ mod tests {
         answer_picker(&mut panel, picker, Some("#204060"), true);
         expected["gif"]["matte"] = json!("#204060");
         assert_eq!(fields_of_screens(&panel)["settings"], expected);
+    }
+
+    /// The Scale of a format row sets the resolution, so Format Settings has no Resolution row beside it.
+    #[test]
+    fn format_settings_have_no_resolution_row() {
+        let mut panel = export_panel();
+        for format in ["png", "jpg", "tiff"] {
+            show_settings(&mut panel, format, &[]);
+            // The form names a choice row without its label's colon. A custom row's control keeps the colon.
+            assert!(panel.shows_role("Anti-aliasing", Role::COMBO_BOX), "{format}: its raster options show");
+            for name in ["Resolution:", "Resolution"] {
+                assert!(!panel.shows_role(name, Role::COMBO_BOX), "{format}: {name}");
+            }
+        }
     }
 
     /// Either word for no color shows as the row's own word for it, without a swatch.

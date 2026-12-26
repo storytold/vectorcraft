@@ -1,0 +1,13 @@
+[package]
+name = "vectorcraft-engine-base"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "VectorCraft engine: the error that the engine and the crates below it share"
+
+[lints]
+workspace = true
+
+[dependencies]
+vectorcraft-doc = { workspace = true }
+thiserror = { workspace = true }

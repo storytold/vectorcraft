@@ -20,13 +20,13 @@ use craft::ui::contract::{
 use craft::ui::display::Divider;
 use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::{Grid, Row, Stack};
-use craft::ui::list::ThumbAspect;
+use craft::ui::list::{ChosenOption, ThumbAspect, ThumbSize};
 use craft::ui::menu::PanelRow;
 use craft::ui::pickers::Select;
 use craft::ui::popover::Popover;
 use craft::ui::primitives::{ContentPainterCx, Revision, ThumbPaint, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails};
 use craft::ui::runtime::commands::{CommandState, CommandStates};
-use craft::ui::runtime::env::{LengthUnits, UnitKind};
+use craft::ui::runtime::env::{LengthUnits, UnitKind, with_values};
 use craft::ui::style::DataColor;
 use craft::ui::text::{LinkMode, LinkedFields};
 use craft::ui::text::{NumberField, NumberOutput, NumberPick, StepArrows};
@@ -709,8 +709,7 @@ pub(super) fn properties_link_field(app: &mut VectorcraftApp, ui: &mut Ui, label
 fn link_field_for(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, weight: Option<f64>, properties: bool) -> bool {
     let side = SideLabel::new().scrub(true).link().role(FieldLabelRole::Describes).tooltip(TooltipSpec::new(tl!("Stroke options")));
     let field = weight_row(app, ui, label, side, weight);
-    let open_id = field.output.id.with("stroke_popover_open");
-    let mut open = if properties { app.ui.properties_panel.stroke_popover_open } else { ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false)) };
+    let mut open = if properties { app.ui.properties_panel.stroke_popover_open } else { app.ui.bar_popovers.stroke };
     if let Some(out) = field.inner {
         open ^= out.link;
     }
@@ -718,7 +717,8 @@ fn link_field_for(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, we
         Stack::new().width(LeastWidth::DockColumn).show(ui, |ui, _| super::popup_view::show(app, ui, show));
     });
     if !properties {
-        ui.data_mut(|d| d.insert_temp(open_id, open));
+        app.ui.bar_popovers.stroke = open;
+        crate::chrome::note_popover_opener(app, ui, crate::chrome::BarOpener::Stroke);
     }
     open
 }
@@ -848,10 +848,24 @@ fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, t
                 let select = Select::new(*label, Bind::given(head.clone()), &entries)
                     .picture(move |a, cx, rect| arrow_thumb(cx, rect, a.as_ref(), start))
                     .picture_only()
-                    .picture_aspect(ThumbAspect::new(ARROWHEAD_ASPECT.0, ARROWHEAD_ASPECT.1));
+                    .picture_aspect(ThumbAspect::new(ARROWHEAD_ASPECT.0, ARROWHEAD_ASPECT.1))
+                    // The rows' pictures are a size up from a picker's usual, so the heads are told apart at a glance (#13762).
+                    .decorate(move |a, row| {
+                        let head = a.clone();
+                        row.thumb_aspect(ThumbSize::Medium, ThumbAspect::new(ARROWHEAD_ASPECT.0, ARROWHEAD_ASPECT.1), move |cx, rect| {
+                            arrow_thumb(cx, rect, head.as_ref(), start)
+                        })
+                    });
                 // A head outside the list (one an opened file brought) is drawn and named on the face, not listed.
                 let listed = entries.iter().any(|entry| entry.value() == Some(head));
-                let out = if listed { select } else { select.unlisted_label(unlisted_arrow_name(head.as_ref())) }.show(ui);
+                let select = if listed { select } else { select.unlisted_label(unlisted_arrow_name(head.as_ref())) };
+                let out = with_values(
+                    ui,
+                    |values| {
+                        values.set(ChosenOption::Accent);
+                    },
+                    |ui| select.show(ui),
+                );
                 // A custom head goes with its art, as document.inspect reports it.
                 apply_select(app, key, &out, |app, a| set(app, json!({ key: a })));
                 updated |= out.events.iter().next().is_some();
@@ -1600,6 +1614,34 @@ mod tests {
         assert_eq!(face(&panel, tl!("Start arrowhead")).as_deref(), Some(tl!("Custom")), "a head with a blank name reads Custom");
     }
 
+    /// A click on an arrowhead row's picture picks the head, as a click on its name does (#13762).
+    #[test]
+    fn clicking_an_arrowheads_picture_picks_it() {
+        use craft::ui::list::ThumbTarget;
+        let (app, _) = profiled_line(None);
+        let mut panel = Panel::new(app, show);
+        panel.click(tl!("Start arrowhead"));
+        panel.click_part("Barbed", ThumbTarget::First.part(), egui::Modifiers::NONE);
+        panel.click(tl!("End arrowhead"));
+        panel.click_part("Chevron", ThumbTarget::First.part(), egui::Modifiers::NONE);
+        let st = current_stroke(&panel.app()).unwrap();
+        assert_eq!(st.start_arrow, Some(Arrowhead::Barbed), "the picture's head is the stroke's start head");
+        assert_eq!(st.end_arrow, Some(Arrowhead::Chevron), "the picture's head is the stroke's end head");
+    }
+
+    /// The arrowhead rows' pictures are a size up from a picker's usual small thumbnail (18 points in both size
+    /// sets), so the heads read apart (#13762).
+    #[test]
+    fn arrowhead_pictures_are_larger_than_a_small_thumbnail() {
+        use craft::ui::contract::Role;
+        use craft::ui::list::ThumbTarget;
+        let (app, _) = profiled_line(None);
+        let mut panel = Panel::new(app, show);
+        panel.click(tl!("Start arrowhead"));
+        let thumb = panel.part_rect_role("Barbed", Role::LIST_BOX_OPTION, ThumbTarget::First.part()).expect("the Barbed row has a picture");
+        assert!(thumb.height() > 18.0, "the picture {thumb:?} stands taller than a small thumbnail");
+    }
+
     /// Whether the latest frame paints the Profile select's tooltip.
     fn shows_profile_tip(panel: &Panel) -> bool {
         let tip = crate::i18n::fmt(tl!("Variable Width Profile: {profile}"), &[("profile", tl!("Uniform"))]);
@@ -1823,7 +1865,7 @@ mod tests {
     fn a_brushed_stroke_takes_uniform_from_the_keyboard() {
         for (end, kept) in [(egui::Key::Enter, false), (egui::Key::Escape, true)] {
             let (mut app, path) = profiled_line(Some(json!("lens")));
-            app.run("brush.apply", json!({"ids": [path["id"]], "name": "3 pt. Round"})).unwrap();
+            app.run("brush.apply", json!({"ids": [path["id"]], "name": "Bristle Round"})).unwrap();
             let before = current_stroke(&app).unwrap();
             let mut panel = Panel::new(app, show);
             panel.focus(tl!("Profile"));
@@ -1887,7 +1929,7 @@ mod tests {
         app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
         let path = app.run("shape.line", json!({"x1": 10, "y1": 50, "x2": 90, "y2": 50})).unwrap();
         app.run("stroke.set", json!({"weight": 4, "profile": "lens"})).unwrap();
-        app.run("brush.apply", json!({"ids": [path["id"]], "name": "3 pt. Round"})).unwrap();
+        app.run("brush.apply", json!({"ids": [path["id"]], "name": "Bristle Round"})).unwrap();
 
         let mut panel = Panel::new(app, show);
         assert_eq!(panel.value_role(tl!("Profile"), Role::COMBO_BOX).as_deref(), Some(tl!("Lens")), "the face names the profile");
@@ -1989,6 +2031,7 @@ mod tests {
         let endpoints = [(0.0, 100.0, 100.0), (0.0, 1.0, 1.0), (1.0, 1.0, 1.0), (1.0, 100.0, 100.0)];
         let (top, bottom) = profile_outline(r, 1.0, Some(&endpoints));
         assert!(top.iter().all(|p| (p.y - (r.top() + 1.0)).abs() < 1e-3));
+        assert!(!bottom.is_empty());
         assert!(bottom.iter().all(|p| (p.y - (r.bottom() - 1.0)).abs() < 1e-3));
 
         let cluster = [(0.0, 1.0, 1.0), (0.48, 1.0, 1.0), (0.48 + 2e-10, 100.0, 100.0), (0.48 + 5e-10, 1.0, 1.0), (1.0, 1.0, 1.0)];
@@ -2189,5 +2232,47 @@ mod tests {
         panel.key(egui::Key::Escape, egui::Modifiers::NONE);
         assert_eq!(panel.app().session.paint, was, "the new document's defaults are as they were");
         assert!(!select_running(&panel.app(), "profile"), "no profile gesture runs in the new document");
+    }
+
+    /// Both Arrowheads pull-down menus omit the leading checkmark column: the chosen row keeps its
+    /// selected state, draws no checkmark stroke before its thumbnail, and starts its thumbnail at
+    /// the same left inset as the Profile menu beside it (#15447).
+    #[test]
+    fn arrowhead_lists_omit_the_checkmark_column() {
+        use craft::ui::contract::Role;
+        use craft::ui::list::ThumbTarget;
+
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run("shape.line", json!({"x1": 10, "y1": 50, "x2": 90, "y2": 50})).unwrap();
+        app.run("stroke.set", json!({"weight": 4, "startArrow": "Barbed", "endArrow": "Chevron"})).unwrap();
+
+        let mut panel = Panel::new(app, show);
+        panel.click(tl!("Profile"));
+        let profile_row = panel.rect_role(tl!("Uniform"), Role::LIST_BOX_OPTION);
+        let profile_thumb =
+            panel.part_rect_role(tl!("Uniform"), Role::LIST_BOX_OPTION, ThumbTarget::First.part()).expect("profile row has a thumbnail");
+        let profile_inset = profile_thumb.left() - profile_row.left();
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+
+        for (combo, chosen) in [(tl!("Start arrowhead"), "Barbed"), (tl!("End arrowhead"), "Chevron")] {
+            panel.click(combo);
+            assert_eq!(panel.selected_role(chosen, Role::LIST_BOX_OPTION), Some(true), "{combo}: {chosen} stays selected");
+            let row = panel.rect_role(chosen, Role::LIST_BOX_OPTION);
+            let thumb = panel.part_rect_role(chosen, Role::LIST_BOX_OPTION, ThumbTarget::First.part()).expect("arrowhead row has a thumbnail");
+            let inset = thumb.left() - row.left();
+            assert!(
+                (inset - profile_inset).abs() < 1.0,
+                "{combo}: thumbnail inset {inset:.1} matches checkmark-free Profile inset {profile_inset:.1}"
+            );
+            let gutter = Rect::from_min_max(row.min, pos2(thumb.left(), row.bottom()));
+            let (shapes, _) = panel.paint_at(1.0);
+            let has_check_stroke = shapes.iter().any(|shape| match shape {
+                egui::Shape::Path(path) => !path.points.is_empty() && path.points.iter().all(|pt| gutter.contains(*pt)),
+                _ => false,
+            });
+            assert!(!has_check_stroke, "{combo}: chosen row draws no checkmark stroke left of its thumbnail");
+            panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+        }
     }
 }

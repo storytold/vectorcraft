@@ -17,6 +17,28 @@ fn app_with_a_document() -> VectorcraftApp {
     app
 }
 
+/// The app's state can lie on the stack, once for each window a test makes, so a file that waits for
+/// its profile question is kept behind a pointer, and a read file holds one document by value: the
+/// copies it keeps to apply Color Settings' policies again lie on the heap.
+#[test]
+fn a_file_that_waits_for_its_question_adds_no_document_to_the_app_state() {
+    use std::mem::{size_of, size_of_val};
+    let app = app_with_a_document();
+    assert_eq!(size_of_val(&app.pending_profile_open), size_of::<usize>(), "the waiting file lies in the app's state");
+    let (file, document) = (size_of::<vectorcraft_engine::cmd::fileio::ReadFile>(), size_of::<vectorcraft_doc::Document>());
+    assert!(file < 2 * document, "a read file of {file} bytes holds more than one document of {document} bytes");
+}
+
+/// The app's state is at most 96 KB. A debug build gives every window a test makes its own room on a
+/// test thread's 2 MB stack, so a large part of the state is kept behind a pointer: what the canvas
+/// keeps between frames, the renderer of the Flattener Preview panel, and in the session the
+/// interaction a command set aside and the filter run that calls commands.
+#[test]
+fn the_app_state_stays_small_enough_for_the_stack() {
+    let size = std::mem::size_of::<VectorcraftApp>();
+    assert!(size <= 96 << 10, "the app's state is {size} bytes: box the large field that was added");
+}
+
 /// The smoke trial: a debug assert or a panic anywhere in the whole frame (the shell, the dock,
 /// the canvas, the dialogs and the messages) shows only when the whole window runs, which no
 /// component trial does.

@@ -769,6 +769,19 @@ fn delete_removes_the_point() {
     assert!(app.run("ui.widthPointEdit", json!({"id": id, "index": 9})).is_err());
 }
 
+/// A refused batch leaves no Delete answer behind: OK after it keeps the point.
+#[test]
+fn a_refused_batch_does_not_leave_delete_chosen() {
+    let (mut app, id) = app();
+    let before = points(&app, id).len();
+    app.run("ui.widthPointEdit", json!({"id": id, "index": 1})).unwrap();
+    crate::dialogs::batch::refused_in::<WidthPointDialog>(&app, &[("choice", json!("delete")), ("side1", json!(true))]);
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, dialog_id(KIND)));
+    crate::dialogs::host::pump(&mut app, &ctx);
+    assert_eq!(points(&app, id).len(), before);
+}
+
 const CONTROL_DELETE: &str = r#"ui.dialog.set {field: "choice", value: "delete"}"#;
 
 /// The Delete requests docs/control-protocol.md gives for Width Point Edit, sent as an agent sends them, remove
