@@ -582,7 +582,7 @@ fn a_part_past_the_sweep_limit_ends_at_its_face_beside_a_cut_neighbor() {
     // More than the square root of the limit, inside the face and wound as the page around it.
     let mut teeth = vec![Point::new(2.0, 0.2), Point::new(9.0, 0.2)];
     teeth.extend((0..8200).map(|k| Point::new(9.0 - 7.0 * f64::from(k) / 8200.0, if k % 2 == 0 { 0.5 } else { 1.0 })));
-    doc.symbols.push(contours_symbol("Plain", &[page.clone()]));
+    doc.symbols.push(contours_symbol("Plain", std::slice::from_ref(&page)));
     doc.symbols.push(contours_symbol("Teeth", &[page, teeth]));
     let square = |x: f64| [(x, 0.0), (x + 10.0, 0.0), (x + 10.0, 10.0), (x, 10.0)].map(Point::from);
     let cut = PathData::from_bezpath(&Rect::new(10.0, 0.0, 20.0, 2.0).to_path(0.1));
@@ -688,7 +688,7 @@ fn surface_cells_use_their_outlines_and_valid_lapped_windows() {
 
 #[test]
 fn no_edge_of_a_ring_crosses_its_hole() {
-    use craft_geom::kurbo::ParamCurve;
+    use craft_geom::kurbo::{ParamCurve, Shape};
     let square = |a: f64, b: f64| vec![Point::new(a, a), Point::new(b, a), Point::new(b, b), Point::new(a, b)];
     let mut hole = square(8.0, 32.0);
     hole.reverse();
@@ -698,9 +698,17 @@ fn no_edge_of_a_ring_crosses_its_hole() {
     let art = revolve_art_in(Some(&d), &revolved(&ribbed(), json!({"graphics": [{"symbol": "Ring"}]}))).unwrap();
     let ring = parts(&art, false);
     assert!(near(reach(&ring).width(), 2.0 * 50.0 * 0.4f64.sin(), 0.1));
-    let hole = Rect::from_center_size(reach(&ring).center(), (16.0, 16.0));
-    let inside = |s: craft_geom::PathSeg| (0..=20).any(|k| hole.contains(s.eval(f64::from(k) / 20.0)));
-    assert!(!ring.iter().any(|(p, _)| p.to_bezpath().segments().any(inside)));
+    let middle = Rect::from_center_size(reach(&ring).center(), (16.0, 16.0));
+    let inside = |s: craft_geom::PathSeg| (0..=20).any(|k| middle.contains(s.eval(f64::from(k) / 20.0)));
+    let ring: Vec<_> = ring.iter().map(|(p, _)| p.to_bezpath()).collect();
+    assert!(!ring.iter().any(|p| p.segments().any(inside)));
+    // The whole hole is 24 high and, round the side of radius 50, 100 · sin(0.24) wide. No part of
+    // the ring fills any of it, up to 0.1 inside its own edges.
+    let hole = Rect::from_center_size(middle.center(), (100.0 * 0.24f64.sin(), 24.0)).inset(-0.1);
+    for (i, j) in (0..=60).flat_map(|i| (0..=60).map(move |j| (i, j))) {
+        let p = Point::new(hole.x0 + hole.width() * f64::from(i) / 60.0, hole.y0 + hole.height() * f64::from(j) / 60.0);
+        assert!(!ring.iter().any(|path| path.winding(p) != 0), "the ring fills its hole at {p:?}");
+    }
 }
 
 #[test]

@@ -2466,9 +2466,10 @@ fn solid_art_on_a_rounded_bevel_covers_its_curved_seams() {
     let options = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
     let img = Renderer::new().render(&d, 100 * scale, 100 * scale, Affine::scale(f64::from(scale)), &options);
     // The bevel runs from radius 24 to 44. This patch crosses several bands at radii about 28 to 40.
-    let least = (12 * scale..23 * scale).flat_map(|y| (58 * scale..61 * scale).map(move |x| (x, y))).map(|(x, y)| img.pixel(x, y)[0]).min().unwrap();
-    assert!(least >= 225, "least red on the bevel: {least}");
-    assert!(img.pixel(59 * scale, 17 * scale)[2] < 30);
+    // Less red there is the surface showing through, and more green is the background.
+    let patch = (12 * scale..23 * scale).flat_map(|y| (58 * scale..61 * scale).map(move |x| (x, y)));
+    let bad: Vec<_> = patch.map(|(x, y)| (x, y, img.pixel(x, y))).filter(|(_, _, p)| p[0] < 225 || p[1] >= 30 || p[2] >= 30).collect();
+    assert!(bad.is_empty(), "{} pixels on the bevel are not the red art: {:?}", bad.len(), &bad[..bad.len().min(8)]);
 }
 
 /// Each copy of the Transform effect of a symbol instance in perspective draws the drop shadow
