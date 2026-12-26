@@ -375,11 +375,27 @@ fn a_drawn_path_that_joins_another_has_the_current_gradient_on_both() {
             let connect = json!({"id": other.0, "end": "start"});
             run(&mut s, "path.quickPen", json!({"id": id.0, "pieces": [], "connect": connect}));
         } else {
-            run(&mut s, "path.join", json!({"ids": [id.0, other.0], "ends": ["last", "first"], "subpaths": [0, 0]}));
+            run(&mut s, "path.join", json!({"ids": [id.0, other.0], "ends": ["last", "first"], "subpaths": [0, 0], "drawing": true}));
         }
         assert!(s.doc().unwrap().doc.node(other).is_none(), "{tool}: one path");
         assert_glows(&paint_of(&s, id, true), Point::new(250.0, 100.0), 150.0, tool);
     }
+}
+
+#[test]
+fn joining_finished_paths_with_explicit_ends_keeps_the_gradient() {
+    let mut s = glow();
+    let other = made(&run(&mut s, "path.create", json!({"anchors": [{"x": 300, "y": 100}, {"x": 400, "y": 100}]})));
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "paint.setFill", json!({"swatch": "Glow"}));
+    let id = made(&run(&mut s, "path.create", json!({"anchors": [{"x": 100, "y": 100}, {"x": 200, "y": 100}]})));
+    let paint = paint_of(&s, id, true);
+    assert_glows(&paint, Point::new(150.0, 100.0), 50.0, "the finished path");
+    let error = s.execute("path.join", &json!({"ids": [id.0, other.0], "ends": ["last", "first"], "drawing": true})).unwrap_err();
+    assert!(error.to_string().contains("`drawing` needs two `ids` and `subpaths`"), "{error}");
+    run(&mut s, "path.join", json!({"ids": [id.0, other.0], "ends": ["last", "first"], "subpaths": [0, 0]}));
+    assert!(s.doc().unwrap().doc.node(other).is_none());
+    assert_eq!(paint_of(&s, id, true), paint);
 }
 
 /// `PathItem.stroked = true` in a script fits the current stroke to the box of the 1 pt stroke it
