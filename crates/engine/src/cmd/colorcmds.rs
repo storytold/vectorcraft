@@ -43,7 +43,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Invert Colors",
             ["Edit", "Edit Colors"],
             None,
-            "{fill?: true, stroke?: true, includeImages?: true, includePatterns?: true, ids?} replace each colour by its RGB inverse (keeps the colour model) in fills, strokes, text, gradient meshes (with fills), colorized image fills (their pixels stay unchanged), other embedded images (a recoloured copy) and pattern tiles (a new pattern swatch; the original stays), as one undo step (none when nothing changes). On a path directly in a graph series, the graph also stores the new paint of the topmost visible fill and stroke, and on a graph label the new paint of its characters and rows for every label of its kind, and on a graph's axis line, tick mark or radar ring its rows for every line of its kind (docs/mcp.md) → {changed, notChanged: {locked, hidden} (when the selection is everything select.all takes: the locked and hidden objects it left out whose colors would have changed; an object both hidden and locked counts as hidden), warning?: set when notChanged counts any object}",
+            "{fill?: true, stroke?: true, includeImages?: true, includePatterns?: true, ids?} replace each colour by its RGB inverse (keeps the colour model; a CMYK color takes the inks of its inverse through the document's CMYK profile, and black ink alone at k becomes black ink alone at 1 - k) in fills, strokes, text, gradient meshes (with fills), colorized image fills (their pixels stay unchanged), other embedded images (a recoloured copy) and pattern tiles (a new pattern swatch; the original stays), as one undo step (none when nothing changes). On a path directly in a graph series, the graph also stores the new paint of the topmost visible fill and stroke, and on a graph label the new paint of its characters and rows for every label of its kind, and on a graph's axis line, tick mark or radar ring its rows for every line of its kind (docs/mcp.md) → {changed, notChanged: {locked, hidden} (when the selection is everything select.all takes: the locked and hidden objects it left out whose colors would have changed; an object both hidden and locked counts as hidden), warning?: set when notChanged counts any object}",
             has_selection,
             |s, p| recolor(s, p, "edit.colors.invert", "Invert Colors", &invert)
         ),
@@ -97,7 +97,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Saturate…",
             ["Edit", "Edit Colors"],
             None,
-            "{intensity: -100..100 (%; a number outside the range counts as its nearest end), fill?, stroke?, includeImages?, includePatterns?, ids?} scale saturation by (1 + intensity/100), reaching what edit.colors.invert does → {changed, notChanged, warning?} (as edit.colors.invert)",
+            "{intensity: -100..100 (%; a number outside the range counts as its nearest end), fill?, stroke?, includeImages?, includePatterns?, ids?} scale saturation by (1 + intensity/100) (a CMYK color takes its new inks through the document's CMYK profile, and black ink alone stays as it is), reaching what edit.colors.invert does → {changed, notChanged, warning?} (as edit.colors.invert)",
             has_selection,
             saturate
         ),
@@ -277,7 +277,23 @@ fn gray_level(c: Color) -> f32 {
 pub(crate) type LinkMap<'a> = dyn Fn(&mut Color, &mut Option<String>, &mut f32) -> bool + 'a;
 
 /// What a pass that remakes whole images makes of one: its new copy, `None` when it stays as it is.
-type Remake<'a> = dyn Fn(&ImageBlob) -> Option<ImageBlob> + 'a;
+/// The flag says that a CMYK image shows its inks through the profile it embeds. [`TooLarge`] when
+/// there isn't enough memory for those inks.
+type Remake<'a> = dyn Fn(&ImageBlob, bool) -> std::result::Result<Option<ImageBlob>, TooLarge> + 'a;
+
+/// The width, the height and the pixels, straight RGBA in sRGB, that the image of `blob` shows on the
+/// canvas: a CMYK image's inks through the profile it embeds with `use_embedded_profile`, else through
+/// the document's. One whose inks can't be read has the colors its file decodes to. `None` when the
+/// image can't be decoded, [`TooLarge`] when there isn't enough memory for its inks.
+fn shown_rgba(blob: &ImageBlob, use_embedded_profile: bool) -> std::result::Result<Option<(u32, u32, Vec<u8>)>, TooLarge> {
+    if blob.is_cmyk() {
+        if let Some(shown) = vectorcraft_render::cmyk_rgba(blob, use_embedded_profile) {
+            return Ok(Some(shown));
+        }
+        blob.try_cmyk()?;
+    }
+    Ok(blob.rgba())
+}
 
 /// How a pass stores images only as CMYK images.
 #[derive(Clone, Copy)]
@@ -557,7 +573,8 @@ impl<'a> Recolor<'a> {
     /// The key of image `key` recoloured (one copy per pass), `None` when no pixel changes. An image
     /// with pixels a color mask hides (`masked`) isn't stored as CMYK, which can't be masked.
     fn image(&mut self, d: &Document, key: &str, embedded_profile: bool, masked: bool) -> Option<String> {
-        let use_embedded_profile = embedded_profile && self.remake.is_none() && !self.gray_images;
+        // A CMYK document shows every image's inks through its own profile.
+        let use_embedded_profile = embedded_profile && d.color_mode != vectorcraft_doc::ColorMode::Cmyk;
         let cache_key = (key.to_owned(), use_embedded_profile, masked);
         let new = if let Some(done) = self.images.get(&cache_key) {
             done.clone()
@@ -602,10 +619,11 @@ impl<'a> Recolor<'a> {
     fn recoloured(&self, blob: &ImageBlob, use_embedded_profile: bool, masked: bool) -> std::result::Result<Option<ImageBlob>, TooLarge> {
         let f = self.ink_images.map_or(self.f, |images| images.pixel);
         if let Some(remake) = self.remake {
-            Ok(remake(blob))
+            remake(blob, use_embedded_profile)
         } else if self.gray_images {
             // The pass makes grays, so it takes each pixel as the gray of the display color it is.
-            Ok(blob.map_gray(|rgb| f(Color::from_display_rgb_in(rgb.map(|v| f32::from(v) / 255.0), Model::Gray)).to_rgba8(1.0)[0]))
+            let gray = |rgb: [u8; 3]| f(Color::from_display_rgb_in(rgb.map(|v| f32::from(v) / 255.0), Model::Gray)).to_rgba8(1.0)[0];
+            Ok(shown_rgba(blob, use_embedded_profile)?.and_then(|shown| blob.map_gray(shown, gray)))
         } else {
             let f = |c| match f(c) {
                 ink @ Color::Cmyk { .. } if masked => ink.in_model(Model::Rgb),
@@ -666,7 +684,7 @@ impl<'a> Recolor<'a> {
     /// with ICC profile `icc`, `gray` or not.
     fn mask_colors(&self, colors: &[[u8; 3]], icc: Option<&[u8]>, gray: bool) -> Vec<[u8; 3]> {
         // Every pass reads the image's pixels through its profile ([`ImageBlob::map_colors`],
-        // [`ImageBlob::map_gray`], [`ImageBlob::rgba`]).
+        // [`shown_rgba`]).
         let profile = source_icc::source_profile(icc, !gray);
         let mut colors = colors.to_vec();
         for c in &mut colors {
@@ -999,12 +1017,12 @@ fn pass_targets(s: &Session, p: &Value, cmd: &str) -> Result<Targets> {
 fn to_indexed(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "edit.colors.toIndexed";
     let indexing = Indexing::of(s, p)?;
-    let remake = |b: &ImageBlob| indexing.convert(b);
+    let remake = |b: &ImageBlob, use_embedded_profile: bool| indexing.convert(b, use_embedded_profile);
     let images = Scope { fill: false, stroke: false, images: true, patterns: false };
     let pass = Recolor { remake: Some(&remake), ..Recolor::new(images, &same) };
     // A left-out image counts as one the pass would change when it is an image that is not an
     // indexed PNG yet; it is not converted to find out. The empty PNG only gives it a new key.
-    let would = |b: &ImageBlob| (!b.indexed_png() && b.pixel_size().is_some()).then(|| ImageBlob::png(vec![]));
+    let would = |b: &ImageBlob, _: bool| Ok((!b.indexed_png() && b.pixel_size().is_some()).then(|| ImageBlob::png(vec![])));
     let (ids, left) = pass_targets(s, p, C)?;
     let (n, not_changed) = edit_if_changed(s, "Convert to Indexed Color", |now, doc| {
         let colorized_ok = super::paint::check_colorized(now).is_ok();
@@ -1123,26 +1141,28 @@ impl Indexing {
         })
     }
 
-    /// Image `b` as an indexed-color PNG at the resolution its file declares; `None` when it can't
-    /// be decoded, when it has more than [`Self::MAX_PIXELS`] pixels (noted in `too_large`), or when
-    /// it is an indexed PNG already and every pixel would show as it does.
-    fn convert(&self, b: &ImageBlob) -> Option<ImageBlob> {
-        let (w, h) = b.pixel_size()?;
+    /// Image `b`, as it shows on the canvas ([`shown_rgba`]), as an indexed-color PNG at the
+    /// resolution its file declares; `None` when it can't be decoded, when it has more than
+    /// [`Self::MAX_PIXELS`] pixels (noted in `too_large`), or when it is an indexed PNG already and
+    /// every pixel would show as it does. [`TooLarge`] when there isn't enough memory for the inks of
+    /// a CMYK image.
+    fn convert(&self, b: &ImageBlob, use_embedded_profile: bool) -> std::result::Result<Option<ImageBlob>, TooLarge> {
+        let Some((w, h)) = b.pixel_size() else { return Ok(None) };
         if u64::from(w) * u64::from(h) > Self::MAX_PIXELS {
             self.too_large.set(Some((w, h)));
-            return None;
+            return Ok(None);
         }
-        let (w, h, rgba) = b.rgba()?;
+        let Some((w, h, rgba)) = shown_rgba(b, use_embedded_profile)? else { return Ok(None) };
         let ix = match &self.fixed {
             Some(palette) => quantize_to(&rgba, w, h, &self.options, palette),
             None => quantize(&rgba, w, h, &self.options),
         };
         if b.indexed_png() && shows_same(&ix, &rgba) {
-            return None;
+            return Ok(None);
         }
         // The PNG writer's buffers take the place of the pixels.
         drop(rgba);
-        Some(b.png_at_own_resolution(encode_indexed(&ix, &PngOptions::default()).ok()?))
+        Ok(encode_indexed(&ix, &PngOptions::default()).ok().map(|png| b.png_at_own_resolution(png)))
     }
 }
 
@@ -1167,7 +1187,8 @@ fn saturate(s: &mut Session, p: &Value) -> Result<Value> {
         if sat <= 0.0 || to == sat {
             return c;
         }
-        Color::from_display_rgb_in(hsb_to_rgb([h, to, v]), c.model())
+        // Black ink alone is a gray: what saturation it shows is a trace of its profile's black.
+        c.inked_gray_or(c, || c.changed_to(hsb_to_rgb([h, to, v])))
     })
 }
 

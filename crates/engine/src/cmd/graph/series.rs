@@ -1,15 +1,16 @@
+use std::borrow::Cow;
 use std::cell::LazyCell;
 use std::collections::HashSet;
 
 use craft_geom::Shape;
-use vectorcraft_color::BlendMode;
+use vectorcraft_color::{BlendMode, GradientGeom, GradientKind};
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{SERIES_GRAYS, SeriesStrokeStyle};
 pub(super) use vectorcraft_doc::{default_gray, default_series_color};
 
 use super::axis::radar_axis;
 use super::generate::is_dark;
-use super::labels::{Line, Role, filled_lines_on, kept_line_rows, label_para, label_size, label_style, line_slot};
+use super::labels::{Line, Role, filled_lines_on, kept_line_rows, label_para, label_size, label_style, line_slot, type_stretch};
 use super::{
     Affine, Arc, CharStyle, Color, ColorMode, Document, GraphKind, GraphSpec, HashMap, Node, NodeId, NodeKind, Paint, Rect, Result, Session, Value,
     bad, default_black, default_white, refresh_bounds,
@@ -265,9 +266,10 @@ pub(crate) fn shown_stroke_style(node: &Node) -> Option<SeriesStrokeStyle> {
 /// limit and dashes, of generated series art just edited (`edited`: each object with the kind of row, later entries
 /// replacing earlier ones) into that series' fill or stroke; art left without such a row keeps no paint. Gradients,
 /// patterns and swatch links are kept as [`Paint`], not reduced to a solid color. A series that draws Filled Lines bands
-/// stores no stroke: its bands keep their own outline. Called inside the same document edit, so both undo together.
-/// Returns whether a series' captured fill or stroke changed.
-pub(crate) fn capture_series_top_paints(doc: &mut Document, edited: &[(NodeId, bool)]) -> bool {
+/// stores no stroke: its bands keep their own outline. An edit that leaves a gradient where it was (`before`: the document
+/// before the edit) leaves the placement the series keeps ([`keep_unmoved_placement`]). Called inside the same document
+/// edit, so both undo together. Returns whether a series' captured fill or stroke changed.
+pub(crate) fn capture_series_top_paints(before: &Document, doc: &mut Document, edited: &[(NodeId, bool)]) -> bool {
     if edited.is_empty() {
         return false;
     }
@@ -286,19 +288,12 @@ pub(crate) fn capture_series_top_paints(doc: &mut Document, edited: &[(NodeId, b
         if !*fill && *bands.entry((r.graph, r.index)).or_insert_with(drawn) {
             continue;
         }
-        // The graph draws its marks along its own axes and then turns them with it, so a gradient is kept as it stands
-        // on the mark along those axes.
-        let to_frame = doc.node(r.graph).map_or(craft_geom::Affine::IDENTITY, super::edit::own_frame);
-        let framed;
-        let node = if to_frame == craft_geom::Affine::IDENTITY {
-            node
-        } else {
-            let mut n = node.clone();
-            n.transform(to_frame, false);
-            framed = n;
-            &framed
-        };
-        let (paint, width) = shown_paint(node, *fill);
+        let framed = along_axes(doc, r.graph, node);
+        let (on_page, _) = shown_paint(node, *fill);
+        let node: &Node = &framed;
+        let (mut paint, width) = shown_paint(node, *fill);
+        keep_fitted(&mut paint, &on_page, to_axes(doc, r.graph));
+        keep_unmoved_placement(before, r, *id, *fill, &mut paint);
         let width = (!*fill).then_some(width);
         let style = if *fill { None } else { shown_stroke_style(node) };
         let row = node.appearance.items.iter().rev().find(|it| it.is_fill() == *fill && it.visible());
@@ -306,6 +301,73 @@ pub(crate) fn capture_series_top_paints(doc: &mut Document, edited: &[(NodeId, b
         captures.push(Capture { graph: r.graph, index: r.index, fill: *fill, paint, overprint, width, style, from: paint_box(node, width) });
     }
     store_series_paints(doc, captures)
+}
+
+/// The transform from the page to graph `graph`'s own axes ([`super::edit::own_frame`]).
+fn to_axes(doc: &Document, graph: NodeId) -> Affine {
+    doc.node(graph).map_or(Affine::IDENTITY, super::edit::own_frame)
+}
+
+/// `node`, a mark of graph `graph`, along the graph's own axes. The graph draws its marks along them and then turns and
+/// slants them with it, so a gradient is kept as it stands on the mark along those axes. One fitted to the mark is placed
+/// there ([`keep_fitted`]).
+fn along_axes<'a>(doc: &Document, graph: NodeId, node: &'a Node) -> Cow<'a, Node> {
+    let to_frame = to_axes(doc, graph);
+    if to_frame == Affine::IDENTITY {
+        return Cow::Borrowed(node);
+    }
+    let mut n = node.clone();
+    n.transform(to_frame, false);
+    Cow::Owned(n)
+}
+
+/// Take back the placement [`along_axes`] gave `paint` when the mark shows it fitted to its box on the page (`on_page`),
+/// so the series fits it to each mark's own box. `to_frame` ([`to_axes`]) turns its angle, so a linear one runs the same way
+/// on the page when the graph is drawn again.
+fn keep_fitted(paint: &mut Paint, on_page: &Paint, to_frame: Affine) {
+    let (Paint::Gradient(paint), Paint::Gradient(on_page)) = (paint, on_page) else { return };
+    // Freeform points of its own are positioned, and move with the mark.
+    if on_page.geom.is_some() || on_page.has_freeform_points() || paint.geom.is_none() {
+        return;
+    }
+    let kind = on_page.gradient.kind;
+    let mut vector = GradientGeom::fit(kind, UNIT_BOX, on_page.angle);
+    vector.transform(to_frame, kind);
+    let angle = vector.angle_deg();
+    paint.clone_from(on_page);
+    if angle.is_finite() {
+        paint.angle = angle;
+    }
+}
+
+/// Give `paint`, what an edit left on the fill (`fill`) or stroke of mark `id` (along the graph's axes), the placement the
+/// series kept before the edit, when the mark showed that placement and the edit did not move the gradient (`before`: the
+/// document before the edit). Transforms of the graph since it was drawn, such as a shear and its inverse, can leave a
+/// radial gradient the same ellipse with its vector along another direction, and one fitted to the mark placed there.
+fn keep_unmoved_placement(before: &Document, r: &SeriesRef, id: NodeId, fill: bool, paint: &mut Paint) {
+    let Paint::Gradient(now) = &*paint else { return };
+    let (Some(geom), Some(mark)) = (now.geom, before.node(id)) else { return };
+    let Some(spec) = before.node(r.graph).and_then(|n| n.extras().graph.as_deref()) else { return };
+    let Some(slot) = spec.series_paints.get(r.index) else { return };
+    let mark = along_axes(before, r.graph, mark);
+    let (shown, width) = shown_paint(&mark, fill);
+    let Paint::Gradient(was) = &shown else { return };
+    if !was.geom.is_some_and(|was| same_placement(&was, &geom, false)) {
+        return;
+    }
+    let on = paint_box(&mark, (!fill).then_some(width));
+    if let Some(kept) = kept_on(slot, fill, on) {
+        let fitted = fitted_on(&kept, on, true);
+        // A freeform gradient kept without points got them where the mark was drawn. It takes them for its own only when
+        // the edit changed the gradient, and not when it changed, say, the stroke's weight.
+        let automatic =
+            matches!(&kept, Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform && g.geom.is_none() && !g.has_freeform_points());
+        if automatic && same_paint_placed(&shown, &fitted) && same_paint_placed(paint, &shown) {
+            *paint = kept;
+        } else {
+            take_kept_placement(paint, &kept, &fitted, true);
+        }
+    }
 }
 
 /// Does series `i` draw any Filled Lines band? A line needs two neighboring values, a scatter series two neighboring points
@@ -408,6 +470,63 @@ fn same_paint_placed(a: &Paint, b: &Paint) -> bool {
     a == **b
 }
 
+/// Give `paint` the placement of the gradient `kept` (both on one box, along the graph's axes) when it shows it. The
+/// drawing of a rotated graph and the way back to its axes leave the vector, its aspect and the focal point within 1e-6 pt.
+/// With `by_ellipse`, a radial gradient shows it when it is the same ellipse, whatever direction its vector runs along.
+/// `fitted` is `kept` as the graph draws it ([`fitted_on`]): a gradient that `kept` fits to each mark's box stays so.
+fn take_kept_placement(paint: &mut Paint, kept: &Paint, fitted: &Paint, by_ellipse: bool) {
+    let (Paint::Gradient(paint), Paint::Gradient(kept), Paint::Gradient(fitted)) = (paint, kept, fitted) else { return };
+    if paint.gradient.kind != kept.gradient.kind {
+        return;
+    }
+    let (Some(geom), Some(kept_geom)) = (&mut paint.geom, &fitted.geom) else { return };
+    if same_placement(geom, kept_geom, by_ellipse && kept.gradient.kind == GradientKind::Radial) {
+        *geom = *kept_geom;
+        // A freeform gradient's points go with its placement.
+        // One fitted to the box is drawn at its angle along the graph's axes, not at the vector's angle on the page.
+        if kept.geom.is_none() && kept.gradient.kind != GradientKind::Freeform {
+            (paint.geom, paint.angle) = (None, kept.angle);
+        }
+    }
+}
+
+/// Whether `a` and `b` place a gradient alike, each point within 1e-6 pt: the start, the focal point, and the end with the
+/// extent across the vector, or with `by_ellipse` the ellipse they reach ([`same_ellipse`]).
+fn same_placement(a: &GradientGeom, b: &GradientGeom, by_ellipse: bool) -> bool {
+    let near = |p: craft_geom::Point, q: craft_geom::Point| (p - q).hypot() <= 1e-6;
+    let across = |g: &GradientGeom| (g.end - g.start) * g.aspect;
+    let same_extent = if by_ellipse {
+        same_ellipse(a, b)
+    } else {
+        near(a.end, b.end) && (across(a) - across(b)).hypot() <= 1e-6 && a.aspect.is_sign_negative() == b.aspect.is_sign_negative()
+    };
+    same_extent && near(a.start, b.start) && near(a.focal_point(), b.focal_point())
+}
+
+/// `kept` as the graph draws it on box `on`: on a graph turned or slanted on the page (`framed`), a gradient fitted to the
+/// box is placed there before it is drawn on the page.
+fn fitted_on(kept: &Paint, on: Option<Rect>, framed: bool) -> Paint {
+    let mut paint = kept.clone();
+    if framed && let (Paint::Gradient(g), Some(on)) = (&mut paint, on) {
+        g.pin(on);
+    }
+    paint
+}
+
+/// Whether two radial gradients reach as far in every direction, to about 1e-6 pt, whatever axis of that ellipse their
+/// vectors run along.
+fn same_ellipse(a: &GradientGeom, b: &GradientGeom) -> bool {
+    // M·Mᵀ of the ellipse's two axes M: its squares and its product.
+    let extent = |g: &GradientGeom| {
+        let u = g.end - g.start;
+        let w = craft_geom::Vec2::new(-u.y, u.x) * g.aspect;
+        [u.x * u.x + w.x * w.x, u.y * u.y + w.y * w.y, u.x * u.y + w.x * w.y]
+    };
+    let (a, b) = (extent(a), extent(b));
+    let size = (b[0] + b[1]).sqrt();
+    a.iter().zip(&b).all(|(a, b)| (a - b).abs() <= 1e-6 * size)
+}
+
 /// The box a gradient on `node`'s fill (`width` None) or on its stroke of `width` is placed on: the geometric bounds, grown
 /// by half the weight for a stroke. The box can have no width or no height.
 fn paint_box(node: &Node, width: Option<f64>) -> Option<Rect> {
@@ -494,8 +613,9 @@ fn keeps_none(slot: &vectorcraft_doc::SeriesPaint, fill: bool) -> bool {
 /// series' captured fill or stroke differs from what the graph stored before the first capture.
 fn store_series_paints(doc: &mut Document, captures: Vec<Capture>) -> bool {
     let mut before = SeriesPaintsBefore::new();
-    for Capture { graph, index, fill, paint, overprint, width, style, from } in captures {
+    for Capture { graph, index, fill, mut paint, overprint, width, style, from } in captures {
         let Some(spec) = doc.node_mut(graph).and_then(|n| n.extras_if_any().and_then(|e| e.graph.as_deref_mut())) else { continue };
+        let framed = spec.shear != 0.0 || spec.angle != 0.0;
         let was = before.entry(graph).or_insert_with(|| spec.series_paints.clone());
         let was_none = was.get(index).is_some_and(|slot| keeps_none(slot, fill));
         // `index` is below the graph's series count (`series_members`).
@@ -503,8 +623,13 @@ fn store_series_paints(doc: &mut Document, captures: Vec<Capture>) -> bool {
             spec.series_paints.resize(index + 1, vectorcraft_doc::SeriesPaint::default());
         }
         let Some(slot) = spec.series_paints.get_mut(index) else { continue };
-        // A mark that shows the kept gradient as it was drawn leaves the kept gradient as it is.
-        let drawn = kept_on(slot, fill, from).is_some_and(|kept| same_paint_placed(&kept, &paint));
+        // A mark that shows the kept gradient as it was drawn leaves the kept gradient as it is, and one whose gradient
+        // changed only its colors leaves the kept placement as it is.
+        let drawn = kept_on(slot, fill, from).is_some_and(|kept| {
+            let fitted = fitted_on(&kept, from, framed);
+            take_kept_placement(&mut paint, &kept, &fitted, false);
+            same_paint_placed(&kept, &paint) || same_paint_placed(&fitted, &paint)
+        });
         let (paint, unit) = unit_box_paint(paint, from);
         // A fill or stroke set to None takes its overprint with it, and the mark that gives the series its paint again
         // brings its own overprint along, in place of one set in between on a mark that still showed paint.
@@ -802,6 +927,29 @@ pub(crate) fn kept_label_para_styles(doc: &Document, ids: impl Iterator<Item = N
     .collect()
 }
 
+/// `characters`, the styles to give type objects in their own sizes, as the graph keeps them for the kinds of the generated
+/// labels among those objects: along its own axes and unscaled. A label still has the scale of a graph that was scaled, or
+/// sheared along another axis than its own, until the graph is drawn again. Other type is left out.
+pub(crate) fn kept_label_characters(doc: &Document, characters: &HashMap<NodeId, CharStyle>) -> HashMap<NodeId, CharStyle> {
+    let mut own = HashMap::new();
+    let mut out = HashMap::new();
+    for (id, style) in characters {
+        let Some((graph, _)) = graph_label_of(doc, *id, &mut own) else { continue };
+        let Some(NodeKind::Text(t)) = doc.node(*id).map(|n| &n.kind) else { continue };
+        let mut style = style.clone();
+        if let Some(scale) = t.style_scale() {
+            let stretch = label_stretch(doc, graph);
+            // Rounding alone leaves the sizes exactly as they are.
+            let unit = |v: f64| if (v - 1.0).abs() <= 1e-9 { 1.0 } else { v };
+            let (points, horizontal) = (unit(scale.points / stretch), unit(scale.horizontal * stretch));
+            lengths(&mut style).into_iter().flatten().for_each(|v| *v *= points);
+            style.h_scale *= horizontal;
+        }
+        out.insert(*id, style);
+    }
+    out
+}
+
 /// The graph and kind of generated label `id`, as [`graph_labels`] finds it. Only the graphs among its parent and
 /// grandparent are read, with no pass over the document; `own` keeps each graph's labels read so far.
 fn graph_label_of(doc: &Document, id: NodeId, own: &mut HashMap<NodeId, HashMap<NodeId, Role>>) -> Option<(NodeId, Role)> {
@@ -853,8 +1001,8 @@ fn own_labels(n: &Node, g: &GraphSpec) -> Vec<(NodeId, Role)> {
 
 /// Set the labels of graph node `n` (a copy outside any document) in a new graph's label formats: the character and
 /// paragraph formats the graph keeps for them are dropped, with the mark that its legend labels' fill is their own, and
-/// each label takes its kind's default character style, unscaled (keeping its rotation), and default paragraph
-/// attributes, keeping its alignment and where it starts. A pie's legend label on a dark wedge is white, as a redraw
+/// each label takes its kind's default character style, unscaled (keeping its rotation and the graph's slant), and default
+/// paragraph attributes, keeping its alignment and where it starts. A pie's legend label on a dark wedge is white, as a redraw
 /// sets it. The labels are RGB black and white until [`plain_label_colors`] gives them those of the document they go
 /// into. Every other object in the graph goes to `other`. The rest of the graph's art, and what its labels say, stay
 /// as they are.
@@ -877,25 +1025,28 @@ pub(crate) fn plain_labels(n: &mut Node, other: &dyn Fn(&mut Node)) {
     plain(&mut g.label_styles);
     let Some(g) = n.extras().graph.as_deref() else { return };
     let roles: HashMap<NodeId, Role> = own_labels(n, g).into_iter().collect();
+    // A label of a slanted graph is measured along the graph's own axes, where its slant is no part of it.
+    let axes = if g.shear == 0.0 { Affine::IDENTITY } else { g.axes() };
     struct Plain<'a> {
         roles: HashMap<NodeId, Role>,
+        axes: Affine,
         other: &'a dyn Fn(&mut Node),
     }
     fn visit(c: &mut Node, p: &Plain) {
         let role = p.roles.get(&c.id).copied();
         if let (Some(role), NodeKind::Text(t)) = (role, &mut c.kind) {
-            let plain = vectorcraft_doc::LabelStyles::default();
+            let plain = GraphSpec::default();
             let justify = t.para_at(0).justify;
             let text = t.plain_text();
             t.runs = vec![vectorcraft_doc::TextRun { text, style: label_style(&plain, role, ColorMode::Rgb), inline: None }];
-            let mut para = label_para(&plain, role);
+            let mut para = label_para(&plain.label_styles, role);
             para.justify = justify;
             t.set_all_paras(para);
-            // The label loses its scale and keeps its rotation (and a reflection), so it stays turned with the
-            // rest of a rotated graph's art.
-            let [a, b, c, d, _, _] = t.xf.as_coeffs();
+            // The label loses its scale and keeps its rotation (and a reflection) and the graph's slant, so it stays
+            // turned and slanted with the rest of the graph's art.
+            let [a, b, c, d, _, _] = (p.axes.inverse() * t.xf).as_coeffs();
             let flip = if a * d - b * c < 0.0 { Affine::scale_non_uniform(1.0, -1.0) } else { Affine::IDENTITY };
-            t.xf = Affine::translate(t.xf.translation()) * Affine::rotate(b.atan2(a)) * flip;
+            t.xf = Affine::translate(t.xf.translation()) * p.axes * Affine::rotate(b.atan2(a)) * flip;
             refresh_bounds(t);
             return;
         }
@@ -908,7 +1059,7 @@ pub(crate) fn plain_labels(n: &mut Node, other: &dyn Fn(&mut Node)) {
         }
         (p.other)(c);
     }
-    let p = Plain { roles, other };
+    let p = Plain { roles, axes, other };
     for c in n.children_mut().into_iter().flatten() {
         visit(Arc::make_mut(c), &p);
     }
@@ -946,7 +1097,7 @@ fn set_legend_fills(n: &mut Node, on_dark: &HashMap<NodeId, bool>, mode: ColorMo
     if on_dark.is_empty() {
         return;
     }
-    let overprint = n.extras().graph.as_deref().is_some_and(|g| label_style(&g.label_styles, Role::Legend, mode).overprint_fill);
+    let overprint = n.extras().graph.as_deref().is_some_and(|g| label_style(g, Role::Legend, mode).overprint_fill);
     // The legend labels are in the graph's Legend group.
     for c in n.children_mut().into_iter().flatten() {
         if !c.children().into_iter().flatten().any(|t| on_dark.contains_key(&t.id)) {
@@ -1271,7 +1422,7 @@ fn redrawn_on_dark(n: &Node, g: &GraphSpec) -> Option<HashMap<NodeId, bool>> {
     // place does not matter.
     let uniform: HashMap<u32, Option<bool>> =
         by_series.iter().map(|(s, ws)| (*s, ws.first().map(|w| w.dark).filter(|d| ws.iter().all(|w| w.dark == *d)))).collect();
-    let ls = label_size(&g.label_styles, Role::Legend);
+    let ls = label_size(g, Role::Legend);
     let mut out = HashMap::new();
     for (t, j) in legend.iter().zip(matched) {
         let (Some(r), Some((s, name))) = (redrawn.get(j), series.get(j).copied()) else { return None };
@@ -1388,7 +1539,7 @@ fn wedge_contrast(legend: &[&Node], wedges: &[Wedge], g: &GraphSpec) -> HashMap<
     for name in &g.series {
         series_names.entry(name.replace('|', "\n")).or_insert(name.as_str());
     }
-    let ls = label_size(&g.label_styles, Role::Legend);
+    let ls = label_size(g, Role::Legend);
     // The search for the nearest wedge looks at this many wedges in all; past it, a label takes the contrast most of the
     // wedges of its series show.
     let mut budget = wedge_budget();
@@ -1468,11 +1619,13 @@ pub(crate) fn capture_label_anti_alias(doc: &mut Document, ids: &[NodeId], metho
 /// picked with Group Selection) for every label of their kind: `change` is applied to the kind's kept style (or
 /// the default one), so the labels look the same when the graph is drawn again. Called inside the same edit, so
 /// they undo together. A kind that keeps no style and that `change` leaves at the default style keeps none, unless
-/// `change` sets the legend fill. Returns whether a kept style changed.
+/// `change` sets the legend fill. `change` sets sizes as the labels show them ([`change_shown_sizes`]). Returns whether a
+/// kept style changed.
 pub(crate) fn capture_label_styles(doc: &mut Document, ids: &[NodeId], change: &dyn Fn(&mut CharStyle)) -> bool {
     let mut changed = false;
     for (graph, role) in label_kinds(doc, ids) {
-        changed |= store_label_style(doc, graph, role, change, true);
+        let change = change_shown_sizes(label_stretch(doc, graph), change);
+        changed |= store_label_style(doc, graph, role, &change, true);
     }
     changed
 }
@@ -1482,9 +1635,51 @@ pub(crate) fn capture_label_styles(doc: &mut Document, ids: &[NodeId], change: &
 pub(crate) fn capture_label_styles_given(doc: &mut Document, ids: &[NodeId], change: &dyn Fn(&mut CharStyle)) -> bool {
     let mut changed = false;
     for (graph, role) in label_kinds(doc, ids) {
-        changed |= store_label_style(doc, graph, role, change, false);
+        let change = change_shown_sizes(label_stretch(doc, graph), change);
+        changed |= store_label_style(doc, graph, role, &change, false);
     }
     changed
+}
+
+/// The attributes of `style` in points along the height of its type, which a transform of the type scales alike. Auto
+/// leading has none.
+fn lengths(style: &mut CharStyle) -> [Option<&mut f64>; 6] {
+    [
+        Some(&mut style.size),
+        style.leading.as_mut(),
+        Some(&mut style.baseline_shift),
+        Some(&mut style.tcy_up_down),
+        Some(&mut style.tcy_left_right),
+        Some(&mut style.warichu_gap),
+    ]
+}
+
+/// The [`type_stretch`] of graph `graph`.
+fn label_stretch(doc: &Document, graph: NodeId) -> f64 {
+    doc.node(graph).and_then(|n| n.extras().graph.as_deref()).map_or(1.0, type_stretch)
+}
+
+/// `change`, which sets sizes as a graph's labels show them, as a change to a style the graph keeps along its own axes,
+/// where the type is `points` times shorter ([`label_stretch`]). A size `change` leaves alone stays exactly as it was.
+fn change_shown_sizes(points: f64, change: &dyn Fn(&mut CharStyle)) -> impl Fn(&mut CharStyle) {
+    move |style: &mut CharStyle| {
+        if points == 1.0 {
+            return change(style);
+        }
+        let mut was = style.clone();
+        lengths(style).into_iter().flatten().for_each(|v| *v *= points);
+        style.h_scale /= points;
+        let mut shown = style.clone();
+        change(style);
+        for ((now, shown), was) in lengths(style).into_iter().zip(lengths(&mut shown)).zip(lengths(&mut was)) {
+            let Some(now) = now else { continue };
+            *now = match (shown, was) {
+                (Some(shown), Some(was)) if *shown == *now => *was,
+                _ => *now / points,
+            };
+        }
+        style.h_scale = if style.h_scale == shown.h_scale { was.h_scale } else { style.h_scale * points };
+    }
 }
 
 /// Apply `change` to the style graph `graph` keeps for its labels of kind `role` (or the default one). A `change` that
@@ -1494,7 +1689,7 @@ pub(crate) fn capture_label_styles_given(doc: &mut Document, ids: &[NodeId], cha
 fn store_label_style(doc: &mut Document, graph: NodeId, role: Role, change: &dyn Fn(&mut CharStyle), unless_default: bool) -> bool {
     let mode = doc.color_mode;
     let Some(spec) = doc.node_mut(graph).and_then(|n| n.extras_if_any().and_then(|e| e.graph.as_deref_mut())) else { return false };
-    let was = label_style(&spec.label_styles, role, mode);
+    let was = label_style(spec, role, mode);
     let mut style = was.clone();
     // The kept fill can already be the one `change` sets (black, the default): `change` sets the fill when it gives one
     // of two different fills something else.
@@ -2156,7 +2351,7 @@ fn stale_paints(doc: &Document, id: NodeId, own: &mut HashMap<NodeId, HashMap<No
         Role::Category => &l.categories_rows,
         Role::Legend => &l.legend_rows,
     };
-    let style = label_style(l, role, doc.color_mode);
+    let style = label_style(g, role, doc.color_mode);
     // White in any color mode: Document Color Mode converts the white the graph gave them.
     let white = |fill: &Paint| vectorcraft_doc::overprint::is_paper_white(fill, &std::collections::BTreeSet::new());
     let whitens = role == Role::Legend && picks_legend_fill(g);
@@ -2297,9 +2492,10 @@ pub(crate) fn capture_label_text(
         }
     }
     let mut changed = false;
-    for id in last.iter().rev().map(|(_, id)| id) {
+    for ((graph, role), id) in last.iter().rev() {
         if let Some(change) = change {
-            changed |= capture_label_styles(doc, &[*id], &|st| change(*id, st));
+            // It sets sizes along the graph's axes, as the graph keeps them ([`kept_label_characters`]).
+            changed |= store_label_style(doc, *graph, *role, &|st| change(*id, st), true);
         }
         if let Some(para) = para {
             changed |= capture_label_paragraphs(doc, &[*id], &|p| {

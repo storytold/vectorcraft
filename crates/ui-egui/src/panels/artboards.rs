@@ -70,15 +70,50 @@ struct RowPress {
     time: f64,
 }
 
-/// The Artboard tool's Move Artwork with Artboard and Scale Artwork with Artboard options (#602) as
-/// check boxes: the Control bar ([`control_bar`]) and Properties show them while the tool is in use.
+/// The Artboard tool's Move Artwork with Artboard and Scale Artwork with Artboard options (#602), with Include
+/// Locked and Hidden after the first, as the check boxes Properties shows while the tool is in use. The Control
+/// bar ([`control_bar`]) shows the same three.
 pub(crate) fn art_options(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let opts = app.session.tool_options();
-    for (key, label, default) in [("moveArt", tl!("Move Artwork with Artboard"), true), ("scaleArt", tl!("Scale Artwork with Artboard"), false)] {
-        let on = opts[key].as_bool().unwrap_or(default);
-        if let Some(next) = Checkbox::new(Bind::given(on)).label(label).show(ui).events.landed().cloned().filter(|next| *next != on) {
-            app.run("tool.setOption", json!({ "key": key, "value": next })).ok();
-        }
+    move_art_option(app, ui);
+    locked_art_option(app, ui);
+    scale_art_option(app, ui);
+}
+
+/// Move Artwork with Artboard, on by default.
+fn move_art_option(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let on = move_art(app);
+    tool_check(app, ui, "moveArt", tl!("Move Artwork with Artboard"), on);
+}
+
+/// Scale Artwork with Artboard, off by default.
+fn scale_art_option(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let on = scale_art(app);
+    tool_check(app, ui, "scaleArt", tl!("Scale Artwork with Artboard"), on);
+}
+
+/// A check box of the Artboard tool's option `key`, which is `on`; a click sets the other value.
+fn tool_check(app: &mut VectorcraftApp, ui: &mut Ui, key: &str, label: &'static str, on: bool) {
+    if let Some(next) = Checkbox::new(Bind::given(on)).label(label).show(ui).events.landed().cloned().filter(|next| *next != on) {
+        app.run("tool.setOption", json!({ "key": key, "value": next })).ok();
+    }
+}
+
+/// Include Locked and Hidden: the preference `moveLockedWithArtboard`, which Preferences › General also has.
+/// Move Artwork with Artboard and Scale Artwork with Artboard both follow it. While both are off it is dimmed,
+/// showing the preference's value, and its tooltip gives the reason.
+fn locked_art_option(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let on = app.session.prefs.move_locked_with_artboard;
+    let name = tl!("Include Locked and Hidden");
+    let unused =
+        (!move_art(app) && !scale_art(app)).then(|| tl!("Turn on Move Artwork with Artboard or Scale Artwork with Artboard to use this option."));
+    let check = Checkbox::new(Bind::given(on))
+        .label(name)
+        .tooltip(tl!("Locked and hidden artwork inside an artboard moves, scales and is copied with the artboard, as the other artwork does."));
+    let check = super::repeater::dimmed_for(check, name, unused);
+    if let Some(next) = check.show(ui).events.landed().cloned().filter(|next| *next != on)
+        && let Err(e) = app.run("prefs.set", json!({ "key": "moveLockedWithArtboard", "value": next }))
+    {
+        app.status(e);
     }
 }
 
@@ -108,9 +143,9 @@ fn name_field(ui: &mut Ui, name: &str, target: egui::IdSalt) -> Option<String> {
 /// The Control bar while the Artboard tool is in use, in place of the object controls, one row per group so
 /// that each group leaves the bar on its own rank: the active artboard's preset and orientation, New
 /// Artboard, Delete Artboard and its name; Artboard Options and Rearrange All Artboards; the Transform link
-/// (the Transform panel in a popover); Move and Scale Artwork with Artboard; and the reference point with the
-/// artboard's X, Y, W and H. Each control runs the command its Properties panel or Transform panel
-/// counterpart runs. With `options` false (the bar's panel menu has its Artboard Options group off), the
+/// (the Transform panel in a popover); Move and Scale Artwork with Artboard, with Include Locked and Hidden
+/// between them while there is room for it; and the reference point with the artboard's X, Y, W and H.
+/// Each control runs the command its Properties panel or Transform panel counterpart runs. With `options` false (the bar's panel menu has its Artboard Options group off), the
 /// groups other than the Transform link and the fields are left out; with `transform` false (its Transform
 /// group off), the link and the fields are. Returns false, and draws nothing, while another tool is in use.
 pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui, options: bool, transform: bool) -> bool {
@@ -155,7 +190,9 @@ pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui, options: bool, 
     if options {
         Row::new().fit_rank(rank::DETAIL).show(ui, |ui, _| {
             Divider::vertical().show(ui);
-            art_options(app, ui);
+            move_art_option(app, ui);
+            Row::new().fit_rank(rank::LOCKED_ART).show(ui, |ui, _| locked_art_option(app, ui));
+            scale_art_option(app, ui);
         });
     }
     if transform {

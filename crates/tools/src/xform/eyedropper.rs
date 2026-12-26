@@ -1217,18 +1217,18 @@ fn sample_image_blob(s: &mut Sampler, blob: &ImageBlob, px: Point, object: (u32,
     Some(Color::rgb(r, g, b))
 }
 
-/// The selected, editable gradient mesh and its points that an Eyedropper click at `p` recolors
-/// ([`crate::meshedit::color_points`]): the topmost visible object within reach of `p` (locked art
-/// included, clipping applied) must be that mesh, or `p` lies on the grid that the mesh's own effects
-/// draw it away from ([`crate::meshedit::moved_grid_at`]), and the points are its point within reach
-/// of `p`, else the four points around its patch under `p`.
+/// The selected gradient mesh, editable and in isolation mode inside the isolated object, and its
+/// points that an Eyedropper click at `p` recolors ([`crate::meshedit::color_points`]): the topmost
+/// visible object within reach of `p` (locked art included, clipping applied) must be that mesh, or `p`
+/// lies on the grid that the mesh's own effects draw it away from ([`crate::meshedit::moved_grid_at`]),
+/// and the points are its point within reach of `p`, else the four points around its patch under `p`.
 fn selected_mesh_points(cx: &ToolContext, p: Point) -> Option<(NodeId, Vec<usize>)> {
     let tol = cx.tol(5.0);
     let opt = sample_options(cx);
     let opt = HitOptions { tol: opt.tol.max(tol), ..opt };
     let hit = hit_test_visible(cx.doc, p, opt).map(|h| h.leaf);
     let leaf = crate::meshedit::moved_grid_at(cx.doc, cx.selection, p, opt, hit, crate::meshedit::is_gradient_mesh).or(hit)?;
-    if !cx.selection.contains(leaf) || !cx.doc.editable()(leaf) {
+    if !cx.selection.contains(leaf) || !cx.editable_in_isolation()(leaf) {
         return None;
     }
     Some((leaf, crate::meshedit::color_points(cx.doc, leaf, p, tol)?))
@@ -4535,6 +4535,19 @@ mod tests {
             matches!(&a[..], [Action::Exec(cmd, v)] if cmd == "object.mesh.setPointColor" && v["id"] == json!(id.0) && v["points"] == json!([0, 1, 3, 4])),
             "{a:?}"
         );
+        // While another object is isolated the mesh takes no color, moved by effects or not.
+        let other = d.alloc_id();
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 10.0, 30.0, 30.0));
+        d.insert(Some(l), 0, Node::path(other, square, vectorcraft_doc::Appearance::default_art())).unwrap();
+        for moved in [true, false] {
+            if !moved {
+                d.node_mut(id).unwrap().appearance.effects.clear();
+            }
+            let points = |isolation| selected_mesh_points(&ToolContext { isolation, ..cx(&d, &s, &p) }, Point::new(125.0, 125.0));
+            assert_eq!(points(None), Some((id, vec![0, 1, 3, 4])), "moved {moved}");
+            assert_eq!(points(Some(id)), Some((id, vec![0, 1, 3, 4])), "isolated itself, moved {moved}");
+            assert_eq!(points(Some(other)), None, "outside the isolated object, moved {moved}");
+        }
     }
 
     /// A selected mesh that is the key of a blend, which draws it a quarter turn from where it is
