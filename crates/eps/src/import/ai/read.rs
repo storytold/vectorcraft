@@ -999,6 +999,9 @@ struct Reader<'a> {
     typed_blends: Vec<super::blend::TypedBlend>,
     /// [`Structure::drawn_steps`].
     drawn_steps: super::blend::DrawnSteps,
+    /// Those of the blends in symbols that a symbol's art can't have ([`Reader::define_symbol`]), until the
+    /// symbols are checked: the scale the file declares may still come.
+    barred_steps: super::blend::DrawnSteps,
     /// The document's names of the symbols read that hold a blend that kept its drawn steps.
     symbol_blends_drawn: std::collections::HashSet<String>,
     /// What was found out about the groups that blend records were read after.
@@ -1499,6 +1502,7 @@ impl<'a> Reader<'a> {
             blend_budget: BLEND_BUDGET,
             typed_blends: Vec::new(),
             drawn_steps: Default::default(),
+            barred_steps: Default::default(),
             symbol_blends_drawn: Default::default(),
             blend_art: BlendArt::default(),
             envelope_art: None,

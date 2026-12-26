@@ -842,15 +842,25 @@ impl<'a> Reader<'a> {
         if self.symbols_own_size { 1.0 } else { self.canvas_scale }
     }
 
-    /// Takes out the symbols read whose art holds type that a large canvas scale leaves unscaled
+    /// Takes out the symbols read whose art holds type that a large canvas scale leaves unscaled, or a
+    /// blend that becomes steps a symbol's art can't have at the scale the file declares
     /// ([`Self::define_symbol`]), when the file gives that scale after their definitions. Their art's
     /// boxes are kept, as of the other symbols left out.
-    pub(super) fn leave_out_scaled_type(&mut self) {
-        if !self.scales_symbol_type() {
+    pub(super) fn leave_out_scaled(&mut self) {
+        let barred = std::mem::take(&mut self.barred_steps);
+        let typed = self.scales_symbol_type();
+        if !typed && barred.is_empty() {
             return;
         }
+        let declared = self.declared_symbol_scale();
+        // A blend in the steps of another one may be the one with such steps.
+        let becomes_barred = |art: &Node| {
+            let drawn = self.drawn_steps.at_scale(art, declared);
+            barred.at_scale(drawn.as_deref().unwrap_or(art), declared).is_some()
+        };
         let boxes = self.doc.symbol_boxes();
-        let left: HashMap<String, Option<Rect>> = (self.doc.symbols.iter().filter(|s| holds_text_slot(&s.art, 0)))
+        let left: HashMap<String, Option<Rect>> = (self.doc.symbols.iter())
+            .filter(|s| (typed && holds_text_slot(&s.art, 0)) || becomes_barred(&s.art))
             .map(|s| (s.name.clone(), s.art.visual_bounds_with(&boxes).filter(|b| sane(*b) && b.area() > 0.0)))
             .collect();
         drop(boxes);
@@ -871,7 +881,7 @@ impl<'a> Reader<'a> {
     /// Keeps a symbol's text slot names and frames, the frames' paint, its type that lost its look, the
     /// drawn steps of its live blends and its graphic style links under their ids in the document. Drawn
     /// steps that a symbol's art couldn't have ([`Self::define_symbol`]: a text slot, or a pattern without
-    /// `pattern_space`) aren't kept.
+    /// `pattern_space`) are kept apart, for [`Self::leave_out_scaled`] alone.
     fn remap_symbol_ids(&mut self, read_art: &Node, art: &Node, sub: &mut Reader<'_>, pattern_space: bool) {
         if sub.style_links.is_empty()
             && sub.slot_names.is_empty()
@@ -886,7 +896,16 @@ impl<'a> Reader<'a> {
         pair_ids(read_art, art, &mut ids, 0);
         for (blend, steps) in std::mem::take(&mut sub.drawn_steps).into_last_read_first() {
             let Some(blends) = ids.get(&blend).cloned() else { continue };
-            if steps.iter().any(|n| holds_text_slot(n, 0) || masks_with_text_slot(n, 0) || (!pattern_space && paints_pattern(n, 0))) {
+            let typed = steps.iter().any(|n| holds_text_slot(n, 0));
+            let barred = steps.iter().any(|n| masks_with_text_slot(n, 0) || (!pattern_space && paints_pattern(n, 0)));
+            if barred || typed {
+                // Type in the steps alone bars them, not beside type of the art.
+                if barred || !holds_text_slot(art, 0) {
+                    for blend in blends {
+                        let copies = steps.iter().map(|step| Arc::new(self.doc.reid(step))).collect();
+                        self.barred_steps.insert(blend, copies);
+                    }
+                }
                 continue;
             }
             // Each copy of the blend has steps of its own.
