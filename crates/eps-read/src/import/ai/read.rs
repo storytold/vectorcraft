@@ -209,6 +209,7 @@ pub(crate) use ops::{show_look_members, take_attributes};
 pub(crate) use perspective::{scale_perspective, take_plane};
 #[cfg(test)]
 pub(crate) use raster::with_image_limits;
+pub use types::MAX_SIDE as MAX_AI_ART_COORD;
 pub(crate) use types::default_black;
 pub use types::{BLEND_BUDGET, MAX_NODES, MAX_PATTERNS};
 use types::{

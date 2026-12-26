@@ -775,20 +775,20 @@ impl Writer<'_> {
         let (before, bound, assets) = (self.charges(), self.bound.len(), self.asset_order.len());
         let Some(def) = doc.pattern(name) else { return Err(super::PATTERNS) };
         let period = self.tile_form(name).is_some_and(|(form, _)| form == TileForm::Period);
-        // The reader needs area between the tile's written sides.
-        let has_area = |cell: Rect| {
+        // The reader needs positive area and coordinates within its limit.
+        let tile_reads = |cell: Rect| {
             let tile = Affine::FLIP_Y.transform_rect_bbox(cell);
-            let height = ps::written(tile.y1) - ps::written(tile.y0);
-            let width = ps::written(tile.x1) - ps::written(tile.x0);
-            width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0
+            let edges = [tile.x0, tile.y0, tile.x1, tile.y1].map(ps::written);
+            let [x0, y0, x1, y1] = edges;
+            edges.iter().all(|v| v.abs() <= crate::import::MAX_AI_ART_COORD) && x1 > x0 && y1 > y0
         };
         // Checked before the art of a period is gathered, which takes long for a large pattern.
-        if period && !has_area(def.swatch_bounds()) {
+        if period && !tile_reads(def.swatch_bounds()) {
             return Err(super::PATTERN_UNDEFINED);
         }
         let fold = if period { Fold::of(def, doc) } else { None };
         let cell = fold.as_ref().map_or(def.tile, |fold| fold.cell);
-        if !has_area(cell) {
+        if !tile_reads(cell) {
             return Err(super::PATTERN_UNDEFINED);
         }
         let tile = Affine::FLIP_Y.transform_rect_bbox(cell);

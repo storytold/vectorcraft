@@ -53,17 +53,21 @@ struct ColorOp {
 impl ColorOp {
     /// Keeps an unreadable pattern with empty operands so the reader can warn if the graph uses the style.
     fn read(op: &'static str, vals: &[V]) -> Option<Rc<Self>> {
+        let pattern = Self::is_pattern(op);
         let number = |v: &V| matches!(v, V::Num(n) if n.is_finite());
         let sound = |v: &V| match v {
             V::Str(s) => s.len() <= MAX_ENCODED_NAME,
             V::Name(n) => n.len() <= MAX_ENCODED_NAME,
-            V::Arr(a) => Self::is_pattern(op) && a.len() == MATRIX_NUMBERS && a.iter().all(number),
+            V::Arr(a) => pattern && a.len() == MATRIX_NUMBERS && a.iter().all(number),
             v => number(v),
         };
-        if vals.len() <= MAX_COLOR_OPERANDS && vals.iter().all(sound) {
+        if vals.len() <= MAX_COLOR_OPERANDS
+            && vals.iter().all(sound)
+            && (!pattern || matches!(vals, [V::Str(_), controls @ .., V::Arr(_)] if controls.iter().all(number)))
+        {
             Some(Rc::new(ColorOp { op, vals: vals.to_vec() }))
         } else {
-            Self::is_pattern(op).then(|| Rc::new(ColorOp { op, vals: vec![] }))
+            pattern.then(|| Rc::new(ColorOp { op, vals: vec![] }))
         }
     }
 

@@ -51,8 +51,8 @@ pub(super) const IMAGE_TOO_LARGE: &str = "an image too large to read from the ed
 /// that art (#1479).
 pub(super) const LARGE_IMAGES: &str = "very large images";
 
-/// Largest side of the document and its artboards (points).
-pub(super) const MAX_SIDE: f64 = 1e6;
+/// Largest side of the document and its artboards, and the limit on pattern tile coordinates (points).
+pub const MAX_SIDE: f64 = 1e6;
 
 /// Art space (y up) → a pattern's space in the document's terms (y down).
 pub(crate) const FLIP: Affine = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]);
