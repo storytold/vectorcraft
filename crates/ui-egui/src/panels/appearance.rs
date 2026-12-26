@@ -1422,6 +1422,7 @@ fn type_path_node(n: &Node) -> Option<Node> {
 /// The selection as the Control bar and the object row name it: "No Selection", the kind ("Path",
 /// "Type", "Layer"…) of the object, or targeted layer, the panel lists, or of every selected
 /// object when they are all of one kind, else "Mixed Objects".
+#[cfg(test)]
 pub(crate) fn object_label(app: &VectorcraftApp) -> &'static str {
     object_label_and_count(app).0
 }
@@ -1486,6 +1487,56 @@ struct Mixed {
     effect_targets_match: bool,
 }
 
+/// Path geometry counts across the outermost selected objects, cached on [`Summary`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PathCounts {
+    pub anchors: usize,
+    pub closed_paths: usize,
+    pub open_paths: usize,
+}
+
+fn count_path_geometry(n: &Node, counts: &mut PathCounts) {
+    match &n.kind {
+        vectorcraft_doc::NodeKind::Path { path, guide: false, .. } => {
+            for sp in &path.subpaths {
+                if sp.anchors.is_empty() {
+                    continue;
+                }
+                counts.anchors += sp.anchors.len();
+                if sp.closed {
+                    counts.closed_paths += 1;
+                } else {
+                    counts.open_paths += 1;
+                }
+            }
+        }
+        vectorcraft_doc::NodeKind::Compound { children, .. }
+        | vectorcraft_doc::NodeKind::Group { children, .. }
+        | vectorcraft_doc::NodeKind::Layer { children, .. } => {
+            for c in children {
+                count_path_geometry(c, counts);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn path_counts(app: &VectorcraftApp) -> PathCounts {
+    let mut counts = PathCounts::default();
+    if type_paths_selected(app) {
+        for n in app.session.appearance_selection() {
+            if let Some(tp) = type_path_node(n) {
+                count_path_geometry(&tp, &mut counts);
+            }
+        }
+        return counts;
+    }
+    for n in app.session.appearance_selection() {
+        count_path_geometry(n, &mut counts);
+    }
+    counts
+}
+
 /// The selection's [`object_label`] and [`mixed`] summary for the active document as of one
 /// revision and one list of appearance subjects ([`vectorcraft_doc::Selection::subjects`]), shared by
 /// the Control bar and the Appearance panel ([`summary`]).
@@ -1504,12 +1555,19 @@ pub(crate) struct Summary {
     pub(crate) count: usize,
     /// [`mixed`] of these subjects, worked out the first time the Appearance panel asks for it.
     mixed: OnceLock<Option<Mixed>>,
+    /// [`PathCounts`] of these subjects, worked out lazily when the Control bar tooltip asks for it.
+    path_counts: OnceLock<PathCounts>,
 }
 
 impl Summary {
     /// [`mixed`] of the subjects this summary was made for.
     fn mixed<'a>(&'a self, app: &VectorcraftApp) -> Option<&'a Mixed> {
         self.mixed.get_or_init(|| mixed(app)).as_ref()
+    }
+
+    /// Anchor point, closed path, and open path counts across these subjects.
+    pub(crate) fn path_counts(&self, app: &VectorcraftApp) -> PathCounts {
+        *self.path_counts.get_or_init(|| path_counts(app))
     }
 }
 
@@ -1539,6 +1597,7 @@ pub(crate) fn summary(app: &mut VectorcraftApp) -> Option<Arc<Summary>> {
         label,
         count,
         mixed: OnceLock::new(),
+        path_counts: OnceLock::new(),
     });
     app.canvas.appearance_summary = Some(s.clone());
     Some(s)

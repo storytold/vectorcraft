@@ -3715,6 +3715,75 @@ fn the_control_bar_shows_selected_object_count_only_when_enabled_for_multiple_ob
     assert!(has(&bar, "(2) Mixed Objects"), "{bar:?}");
 }
 
+/// Hovering the Control bar's object label with `showSelectionCountInControlBar` enabled shows
+/// the selection's anchor point, closed path, and open path counts (omitting zero counts), and
+/// shows nothing when the preference is off or when no path geometry is selected (#15449).
+#[test]
+fn the_control_bar_object_label_shows_path_counts_on_hover_when_enabled() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = |v: serde_json::Value| vectorcraft_doc::NodeId(v["id"].as_u64().unwrap());
+    let r1 = id(app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap());
+    let r2 = id(app.run("shape.rectangle", json!({"x": 50, "y": 10, "width": 30, "height": 20})).unwrap());
+    let open = id(app.run("path.create", json!({"d": "M10 60 L40 60 L60 90"})).unwrap());
+    let text = id(app.run("text.create", json!({"x": 10, "y": 130, "text": "Hi"})).unwrap());
+    let mut bar = control_shown(app);
+
+    let hover_tip = |bar: &mut Shown, label: &str| -> (Option<String>, Vec<String>) {
+        bar.settle();
+        let at = bar.find(label).unwrap_or_else(|| panic!("missing `{label}` in {:?}", bar.names())).rect.center();
+        let described = bar.find(label).and_then(|t| bar.tree().description_of(t.node).map(str::to_owned));
+        bar.frame(vec![egui::Event::PointerMoved(at)]);
+        bar.advance(2.0).frame(Vec::new()).frame(Vec::new());
+        let shown: Vec<String> = bar
+            .texts()
+            .into_iter()
+            .filter(|t| t.text.contains("Anchor Points:") || t.text.contains("Closed Paths:") || t.text.contains("Open Paths:"))
+            .map(|t| t.text)
+            .collect();
+        bar.frame(vec![egui::Event::PointerGone]).frame(Vec::new());
+        (described, shown)
+    };
+
+    // Preference off: hovering "Mixed Objects" shows no path counts tooltip.
+    bar.app().run("select.set", json!({ "ids": [r1, open] })).unwrap();
+    let (described, shown) = hover_tip(&mut bar, "Mixed Objects");
+    assert!(described.is_none() && shown.is_empty(), "off by default: described={described:?}, shown={shown:?}");
+
+    // Turn preference on.
+    bar.app().run("prefs.set", json!({"key": "showSelectionCountInControlBar", "value": true})).unwrap();
+
+    // Single closed rectangle: Anchor Points + Closed Paths only (no Open Paths).
+    bar.app().run("select.set", json!({ "ids": [r1] })).unwrap();
+    let (described, shown) = hover_tip(&mut bar, "Rectangle");
+    let expected = "Anchor Points: 4\nClosed Paths: 1";
+    assert_eq!(described.as_deref(), Some(expected));
+    assert!(shown.iter().any(|t| t == expected), "{shown:?}");
+
+    // Single open 3-point path: Anchor Points + Open Paths only (no Closed Paths).
+    bar.app().run("select.set", json!({ "ids": [open] })).unwrap();
+    let (described, shown) = hover_tip(&mut bar, "Path");
+    let expected = "Anchor Points: 3\nOpen Paths: 1";
+    assert_eq!(described.as_deref(), Some(expected));
+    assert!(shown.iter().any(|t| t == expected), "{shown:?}");
+
+    // Group of 2 rectangles (plus duplicate child in selection) + open path + text:
+    // 8 + 3 = 11 anchors, 2 closed paths, 1 open path; child is not double-counted.
+    bar.app().run("select.set", json!({ "ids": [r1, r2] })).unwrap();
+    let group_id = id(bar.app().run("object.group", json!({})).unwrap());
+    bar.app().session.active_mut().unwrap().selection.objects = vec![group_id, r1, open, text];
+    let (described, shown) = hover_tip(&mut bar, "(3) Mixed Objects");
+    let expected = "Anchor Points: 11\nClosed Paths: 2\nOpen Paths: 1";
+    assert_eq!(described.as_deref(), Some(expected));
+    assert!(shown.iter().any(|t| t == expected), "{shown:?}");
+
+    // Single text object (no paths): no path counts tooltip.
+    bar.app().run("select.set", json!({ "ids": [text] })).unwrap();
+    let (described, shown) = hover_tip(&mut bar, "Type");
+    assert!(described.is_none() && shown.is_empty(), "text has no paths: described={described:?}, shown={shown:?}");
+}
+
 /// A group of options that is off takes no room in the Control bar: with Fill and Stroke, Opacity
 /// and Graphic Style off, or Transform off, the Align buttons fit a narrower window, and the panel
 /// menu button still shows there.
