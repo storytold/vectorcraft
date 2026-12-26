@@ -4771,9 +4771,10 @@ fn supplies_point_paint(shape: &Node) -> bool {
 /// steps draw, or the pair contributes nothing when that reach is zero. When neither object is a
 /// point, the pair counts only when its interpolated strokes, or those of an enclosing group, can
 /// reach past both keys' own, as a narrow stroke against a wide one with a thin width profile does
-/// halfway.
+/// halfway, or when the steps can draw a wider group stroke round one of the objects than its own key
+/// does, past what both keys paint ([`GroupPaint::reach_round_copies`]).
 pub(crate) fn point_pair_reach(a: &Arc<Node>, b: &Arc<Node>, symbols: Option<&crate::SymbolBoxes>) -> Option<Rect> {
-    point_pair_reach_with(a, b, &pair_outset(symbols), (0.0, false), &Node::geometric_bounds).0
+    point_pair_reach_with(a, b, &paint_outset(symbols), GroupPaint::default(), &Node::geometric_bounds).0
 }
 
 /// How far a stroke interpolated between `x` and `y` by [`lerp_stroke`] can paint from its path,
@@ -4854,22 +4855,29 @@ fn never_paints(x: &StrokeLayer, y: &StrokeLayer) -> bool {
 /// amount by which [`point_pair_reach`] grows a box. Content whose reach misses the clipping masks'
 /// bounds contributes no padding. 0 when there is no such pair.
 pub(crate) fn point_pair_pad(a: &Arc<Node>, b: &Arc<Node>, symbols: Option<&crate::SymbolBoxes>) -> f64 {
-    point_pair_reach_with(a, b, &pair_outset(symbols), (0.0, false), &Node::geometric_bounds).1
+    point_pair_reach_with(a, b, &paint_outset(symbols), GroupPaint::default(), &Node::geometric_bounds).1
 }
 
-/// How far the paint in two keys reaches from its paths ([`crate::live::max_outset`]).
-fn pair_outset(symbols: Option<&crate::SymbolBoxes>) -> impl Fn(&Arc<Node>, &Arc<Node>) -> f64 {
-    move |a, b| crate::live::max_outset(&[a.clone(), b.clone()], symbols)
+/// How far the paint in an object reaches from its paths when the paint of the groups it is in reaches
+/// a given distance ([`crate::live::max_outset`]).
+fn paint_outset(symbols: Option<&crate::SymbolBoxes>) -> impl Fn(&Arc<Node>, f64) -> f64 {
+    move |n, group| crate::live::max_outset(std::slice::from_ref(n), symbols, group)
 }
 
 /// The farthest the strokes of the steps between `keys` paint from their paths, for the pairs that
 /// [`point_pair_pad`] is not 0 for: the most it can be wherever the keys lie. The paint in the keys
-/// reaches `inner` at most.
-pub(crate) fn steps_outset(keys: &[Arc<Node>], inner: f64) -> f64 {
-    let inner = |_: &Arc<Node>, _: &Arc<Node>| inner;
+/// reaches `held` at most, and `paint` measures it for one object, as `inner` does in
+/// [`point_pair_reach_with`].
+pub(crate) fn steps_outset(keys: &[Arc<Node>], held: f64, paint: &impl Fn(&Arc<Node>, f64) -> f64) -> f64 {
+    use std::ops::ControlFlow::{Break, Continue};
+    let holds_blend = |n: &Node| n.try_walk(&mut |c| if matches!(c.kind, NodeKind::Blend { .. }) { Break(()) } else { Continue(()) }).is_break();
+    // An object that holds a blend is not measured again, which would double the work at each depth of
+    // blends in blends.
+    let inner = |n: &Arc<Node>, group: f64| if holds_blend(n) { group + held } else { paint(n, group) };
     // All objects lie in one place, so art counts whether or not a clipping path cuts it.
     let one_place = |_: &Node| Some(Rect::ZERO);
-    keys.windows(2).map(|pair| point_pair_reach_with(&pair[0], &pair[1], &inner, (0.0, false), &one_place).1).fold(0.0, f64::max)
+    let around = GroupPaint { held: Some(held), ..GroupPaint::default() };
+    keys.windows(2).map(|pair| point_pair_reach_with(&pair[0], &pair[1], &inner, around, &one_place).1).fold(0.0, f64::max)
 }
 
 /// Combine measured keys, interpolated point strokes, and a spine in the same measuring frame. The paint
@@ -4882,11 +4890,11 @@ pub(crate) fn visual_bounds(
     symbols: Option<&crate::SymbolBoxes>,
     measure: impl Fn(&Node) -> Option<Rect>,
 ) -> Option<Rect> {
-    let inner = pair_outset(symbols);
+    let inner = paint_outset(symbols);
     let steps = crate::live::blend_step_room(keys, symbols);
     outset += steps;
     let bounds = keys.windows(2).fold(bounds, |acc, pair| {
-        let (reach, pad) = point_pair_reach_with(&pair[0], &pair[1], &inner, (0.0, false), &measure);
+        let (reach, pad) = point_pair_reach_with(&pair[0], &pair[1], &inner, GroupPaint::default(), &measure);
         outset = outset.max(pad);
         craft_geom::union_opt(acc, reach)
     });
@@ -4894,55 +4902,119 @@ pub(crate) fn visual_bounds(
     craft_geom::union_opt(bounds, spine.map(|r| r.inflate(outset, outset)))
 }
 
-/// For a pair whose enclosing paired groups' strokes reach `extra`, return the step bounds and the
-/// largest amount it grows a box by ([`point_pair_pad`]). `outgrown` says whether the strokes of
-/// one of those groups reach past both its keys' own, or paint steps of a hidden member
-/// or a guide. `inner` measures how far the paint in two objects reaches from its paths.
+/// The fills and strokes of the paired groups round a pair of members, for [`point_pair_reach_with`].
+#[derive(Clone, Copy, Debug, Default)]
+struct GroupPaint {
+    /// How far the strokes that the steps of the groups draw reach, added up.
+    extra: f64,
+    /// Whether the strokes of one of the groups reach past both its keys' own, or paint steps of a
+    /// hidden member or a guide.
+    outgrown: bool,
+    /// The farthest the paint of one of the groups reaches in a step.
+    step: f64,
+    /// The farthest the paint of one of the groups reaches in each key.
+    keys: (f64, f64),
+    /// Whether the members are clipping paths, or in one: the paint then goes round their own strokes.
+    masks: bool,
+    /// The farthest the paint of the blend's keys reaches, when it is measured already.
+    held: Option<f64>,
+}
+
+impl GroupPaint {
+    /// The paint round the members of groups with the appearances `ga` and `gb`, which are in these
+    /// groups. The own paint of clip groups, which `clip` says they are, is not drawn round them.
+    fn round_members(self, ga: &Appearance, gb: &Appearance, clip: bool) -> Self {
+        let step = step_stroke_reach(ga, gb);
+        let inside = Self { extra: self.extra + step, outgrown: self.outgrown || outgrows(step, ga, gb), ..self };
+        if clip {
+            return inside;
+        }
+        // The paint of nested groups goes along the same shapes, so the widest counts.
+        let fills = ga.fill_outset().max(gb.fill_outset());
+        Self { step: self.step.max(step).max(fills), keys: (self.keys.0.max(ga.outset()), self.keys.1.max(gb.outset())), ..inside }
+    }
+
+    /// The paint round members that a clipping path cuts: these groups paint round the clipping path.
+    fn round_clipped(self) -> Self {
+        Self { step: 0.0, keys: (0.0, 0.0), ..self }
+    }
+
+    /// How far the steps between members `x` and `y` paint when they are copies of the nearer one, with
+    /// all of its paint, inside a group stroke that is between those of the keys. `None` when that is
+    /// not past what the keys paint. A member without a counterpart is copied for all the steps.
+    /// `inner` is as in [`point_pair_reach_with`].
+    fn reach_round_copies(self, x: Option<&Arc<Node>>, y: Option<&Arc<Node>>, inner: &impl Fn(&Arc<Node>, f64) -> f64) -> Option<f64> {
+        let sides = [(x, self.keys.0), (y, self.keys.1)];
+        if sides.iter().all(|(_, own)| *own >= self.step) {
+            return None;
+        }
+        let reach = |n: &Arc<Node>, group: f64| if self.masks { group + inner(n, 0.0) } else { inner(n, group) };
+        let widened = sides.iter().filter(|(_, own)| *own < self.step);
+        let copies = widened.filter_map(|(n, _)| Some(reach((*n)?, self.step))).fold(0.0, f64::max);
+        let held = self.held.unwrap_or_else(|| sides.iter().map(|(n, own)| n.map_or(*own, |n| reach(n, *own))).fold(0.0, f64::max));
+        (copies > held).then_some(copies)
+    }
+}
+
+/// Whether the strokes of steps between `x` and `y`, which reach `step`, reach past both their own.
+fn outgrows(step: f64, x: &Appearance, y: &Appearance) -> bool {
+    // An inside stroke may reach as far as an open stroke in the conservative
+    // estimate, but its closed key's measured bounds have no outside stroke.
+    // A step with the other key's alignment can therefore exceed both key boxes.
+    let strokes = || x.painted_strokes().chain(y.painted_strokes());
+    step > painted_stroke_reach(x).max(painted_stroke_reach(y))
+        || (strokes().any(|s| s.align == crate::StrokeAlign::Inside) && strokes().any(|s| s.align != crate::StrokeAlign::Inside))
+}
+
+/// The step bounds of a pair inside the paired groups that paint `around` it, and the largest amount
+/// it grows a box by ([`point_pair_pad`]). `inner` measures how far the paint in an object reaches from
+/// its paths when the paint of the groups it is in reaches a given distance.
 fn point_pair_reach_with(
     a: &Arc<Node>,
     b: &Arc<Node>,
-    inner: &impl Fn(&Arc<Node>, &Arc<Node>) -> f64,
-    (extra, outgrown): (f64, bool),
+    inner: &impl Fn(&Arc<Node>, f64) -> f64,
+    around: GroupPaint,
     measure: &impl Fn(&Node) -> Option<Rect>,
 ) -> (Option<Rect>, f64) {
-    // Whether the strokes of steps between `x` and `y`, which reach `step`, reach past both their own.
-    let outgrows = |step: f64, x: &Appearance, y: &Appearance| {
-        // An inside stroke may reach as far as an open stroke in the conservative
-        // estimate, but its closed key's measured bounds have no outside stroke.
-        // A step with the other key's alignment can therefore exceed both key boxes.
-        let strokes = || x.painted_strokes().chain(y.painted_strokes());
-        step > painted_stroke_reach(x).max(painted_stroke_reach(y))
-            || (strokes().any(|s| s.align == crate::StrokeAlign::Inside) && strokes().any(|s| s.align != crate::StrokeAlign::Inside))
-    };
+    let both = || craft_geom::union_opt(measure(a), measure(b));
     match member_pairing(a, b) {
         Some((clip, pairs)) => {
-            let (ga, gb) = (group_appearance(a), group_appearance(b));
-            let step = step_stroke_reach(ga, gb);
-            let extra = (extra + step, outgrown || outgrows(step, ga, gb));
-            let reach = |skip: usize| {
-                pairs.iter().skip(skip).fold((None, 0.0f64), |(acc, pad), pair| {
-                    let (Some(x), Some(y)) = (pair.0.and_then(|i| member_of(a, i)), pair.1.and_then(|i| member_of(b, i))) else {
+            let inside = around.round_members(group_appearance(a), group_appearance(b), clip);
+            let reach = |skip: usize, inside: GroupPaint| {
+                let mut unpaired: Option<f64> = None;
+                let (paired, pad) = pairs.iter().skip(skip).fold((None, 0.0f64), |(acc, pad), pair| {
+                    let (x, y) = (pair.0.and_then(|i| member_of(a, i)), pair.1.and_then(|i| member_of(b, i)));
+                    let (Some(x), Some(y)) = (x, y) else {
+                        if let Some(o) = inside.reach_round_copies(x, y, inner) {
+                            unpaired = Some(unpaired.map_or(o, |widest| widest.max(o)));
+                        }
                         return (acc, pad);
                     };
                     // The strokes of these groups paint the steps of a hidden member or a guide, not
                     // the member.
-                    let shown = extra.0 > 0.0 && [x, y].iter().any(|n| !n.visible || n.is_guide());
-                    let (r, p) = point_pair_reach_with(x, y, inner, (extra.0, extra.1 || shown), measure);
+                    let shown = inside.extra > 0.0 && [x, y].iter().any(|n| !n.visible || n.is_guide());
+                    let around = GroupPaint { outgrown: inside.outgrown || shown, ..inside };
+                    let (r, p) = point_pair_reach_with(x, y, inner, around, measure);
                     (craft_geom::union_opt(acc, r), pad.max(p))
-                })
+                });
+                // The steps shrink a member without a counterpart into the middle of the other group.
+                let Some(o) = unpaired else { return (paired, pad) };
+                (craft_geom::union_opt(paired, both().map(|r| r.inflate(o, o))), pad.max(o))
             };
             if !clip {
-                return reach(0);
+                return reach(0, inside);
             }
             let (Some(ma), Some(mb)) = (member_of(a, 0), member_of(b, 0)) else { return (None, 0.0) };
             let masks = craft_geom::union_opt(measure(ma), measure(mb));
-            let (content, content_pad) = reach(1);
+            let (content, content_pad) = reach(1, inside.round_clipped());
             let content = content.zip(masks).map(|(r, m)| Rect::new(r.x0.max(m.x0), r.y0.max(m.y0), r.x1.min(m.x1), r.y1.min(m.y1)));
             let content = content.filter(|r| r.x0 <= r.x1 && r.y0 <= r.y1);
-            let (mask, mask_pad) = point_pair_reach_with(ma, mb, inner, extra, measure);
+            let (mask, mask_pad) = point_pair_reach_with(ma, mb, inner, GroupPaint { masks: true, ..inside }, measure);
             (craft_geom::union_opt(mask, content), content.map_or(mask_pad, |_| mask_pad.max(content_pad)))
         }
         _ => {
+            let extra = around.extra;
+            let widest = || inner(a, 0.0).max(inner(b, 0.0));
             let reach = |point: &Node, shape: &Node| {
                 if supplies_point_paint(shape) {
                     let mut painted = (*point.appearance).clone();
@@ -4950,10 +5022,9 @@ fn point_pair_reach_with(
                     step_stroke_reach(&painted, &shape.appearance)
                 } else {
                     let own = step_stroke_reach(&point.appearance, &shape.appearance);
-                    own + inner(a, b)
+                    own + widest()
                 }
             };
-            let both = || craft_geom::union_opt(measure(a), measure(b));
             match (is_point_key(a), is_point_key(b)) {
                 (true, false) => {
                     let o = extra + reach(a, b);
@@ -4969,11 +5040,14 @@ fn point_pair_reach_with(
                 }
                 (false, false) => {
                     let step = step_stroke_reach(&a.appearance, &b.appearance);
-                    if !outgrown && !outgrows(step, &a.appearance, &b.appearance) {
-                        return (None, 0.0);
-                    }
                     let paths = supplies_point_paint(a) && supplies_point_paint(b);
-                    let o = extra + step + if paths { 0.0 } else { inner(a, b) };
+                    let o = if around.outgrown || outgrows(step, &a.appearance, &b.appearance) {
+                        extra + step + if paths { 0.0 } else { widest() }
+                    } else if !paths && let Some(o) = around.reach_round_copies(Some(a), Some(b), inner) {
+                        o
+                    } else {
+                        return (None, 0.0);
+                    };
                     (both().map(|r| r.inflate(o, o)), o)
                 }
             }
@@ -17937,7 +18011,7 @@ mod tests {
             n.appearance = Appearance { items: vec![AppearanceItem::Stroke(s)], ..Appearance::default() }.into();
             n
         };
-        let outset = |n: &Node| crate::live::max_outset(&[Arc::new(n.clone())], None);
+        let outset = |n: &Node| crate::live::max_outset(&[Arc::new(n.clone())], None, 0.0);
         let (heavy, light) = (key(0.0, 40.0, 1.0), key(100.0, 2.0, 20.0));
         assert_eq!((outset(&heavy), outset(&light)), (20.0, 20.0));
         let widest = widest_step_outset(&heavy, &light);
@@ -17952,6 +18026,62 @@ mod tests {
         assert!(painted.x0 <= paths.x0 - widest && painted.y1 >= paths.y1 + widest, "{painted:?} round {paths:?}");
         // Steps whose strokes only change weight take no more room than the keys.
         assert_eq!(outset(&blend_of(key(0.0, 40.0, 1.0), key(100.0, 2.0, 1.0), BlendSpacing::Steps(3))), 20.0);
+    }
+
+    /// A step between groups of live objects copies the object of the nearer key, with its whole stroke,
+    /// inside a group stroke that is between those of the keys. Between a group with a wide stroke and a
+    /// group whose object has a wide one, the step paints farther than either key.
+    #[test]
+    fn reach_covers_a_group_stroke_round_copies_of_the_other_keys_member() {
+        let stroked = |n: &mut Node, width: f64| {
+            let mut appearance = (*n.appearance).clone();
+            appearance.items.push(round_stroke(Paint::solid(Color::BLACK), width, None));
+            n.appearance = appearance.into();
+        };
+        // A group of an Intertwine group for each width in `members`, which strokes the square in it.
+        let key = |x: f64, group: f64, members: &[f64]| {
+            let live = |&width: &f64| {
+                let mut square = filled_square(x, 0.0, 10.0);
+                stroked(&mut square, width);
+                Node::new(NodeId(2), NodeKind::Intertwine { children: vec![Arc::new(square)] })
+            };
+            let mut n = group_of(members.iter().map(live).collect());
+            stroked(&mut n, group);
+            Arc::new(n)
+        };
+        let outset = |n: &Node| crate::live::max_outset(&[Arc::new(n.clone())], None, 0.0);
+        let wide = key(0.0, 40.0, &[0.0]);
+        // In the second key, the stroked object has no counterpart in the wide one.
+        let paired = (key(100.0, 2.0, &[40.0]), vec![(Some(0), Some(0))]);
+        let unpaired = (key(100.0, 2.0, &[0.0, 40.0]), vec![(Some(0), Some(0)), (None, Some(1))]);
+        for (light, pairs) in [paired, unpaired] {
+            assert_eq!((outset(&wide), outset(&light)), (20.0, 21.0));
+            assert_eq!(member_pairing(&wide, &light), Some((false, pairs)));
+            for (a, b, t) in [(&wide, &light, 0.55), (&light, &wide, 0.45)] {
+                let step = Lerp::new(a, b, (None, None)).at(t).visual_bounds().expect("the step has bounds");
+                assert!(step.y0 < -25.0, "the step paints past the 21 pt of the keys: {step:?}");
+                let reach = point_pair_reach(a, b, None).expect("the steps paint past the keys");
+                assert_steps_within(a, b, reach);
+                // Colors eased apart from the shapes can give the copy nearly the whole wide stroke.
+                let eased = Lerp::new(a, b, (None, None)).at_eased(t, if t > 0.5 { 0.05 } else { 0.95 }).visual_bounds();
+                assert!(eased.is_some_and(|eased| reach.contains_rect(eased)), "{eased:?} lies in {reach:?}");
+                let blend = blend_of((**a).clone(), (**b).clone(), BlendSpacing::Steps(3));
+                let bounds = blend.visual_bounds().expect("the blend has bounds");
+                assert!(bounds.contains_rect(step), "{step:?} lies in {bounds:?}");
+                let nested = blend_of(blend.clone(), filled_square(300.0, 0.0, 10.0), BlendSpacing::Steps(1));
+                for n in [&blend, &group_of(vec![blend.clone()]), &nested] {
+                    assert!(outset(n) >= -step.y0, "{} holds {step:?}", outset(n));
+                }
+            }
+        }
+        // Steps that paint no farther than the keys take no more room: the group strokes are as wide, or
+        // the key with the wider one has the wider object too.
+        for (a, b) in [(key(0.0, 40.0, &[40.0]), key(100.0, 40.0, &[0.0])), (key(0.0, 40.0, &[40.0]), key(100.0, 2.0, &[2.0]))] {
+            for (a, b) in [(&a, &b), (&b, &a)] {
+                assert_eq!((point_pair_reach(a, b, None), point_pair_pad(a, b, None)), (None, 0.0));
+                assert_eq!(outset(&blend_of((**a).clone(), (**b).clone(), BlendSpacing::Steps(3))), 40.0);
+            }
+        }
     }
 
     /// Early steps from a group with a long width profile on its own stroke hold a copy of that

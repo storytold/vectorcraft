@@ -2301,10 +2301,10 @@ fn subtree_has_drawn_live(n: &Node) -> bool {
 /// does. The strokes of a blend's steps count where they reach past those of its keys
 /// ([`crate::blend::steps_outset`]). The paint of a group or layer adds to that of the type, compound
 /// shapes, clip groups and live objects in it, which it goes round, and not to that of paths, images
-/// and symbol instances ([`Node::visual_of_measured_members`]). Unpainted Repeater boundary subtrees
-/// are excluded.
-pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>) -> f64 {
-    outset_of(nodes, symbols, Some(false), 0.0, Reshaping::Keeps)
+/// and symbol instances ([`Node::visual_of_measured_members`]). The paint of the groups that `nodes` are
+/// in reaches `outer`. Unpainted Repeater boundary subtrees are excluded.
+pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, outer: f64) -> f64 {
+    outset_of(nodes, symbols, Some(false), outer, Reshaping::Keeps)
 }
 
 /// [`max_outset`] where the nodes, when `turned`, can also be drawn at any angle and smaller: as a
@@ -2350,7 +2350,8 @@ fn outset_of(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: 
         let inner = outset_of(art, symbols, art_turned, if container { own } else { 0.0 }, art_around);
         let mut reach = own.max(inner).max(content_outset(c, symbols, turned, around));
         if let NodeKind::Blend { children, .. } = &c.kind {
-            reach = reach.max(crate::blend::steps_outset(children, inner));
+            let paint = |n: &Arc<Node>, group: f64| outset_of(std::slice::from_ref(n), symbols, art_turned, group, art_around);
+            reach = reach.max(crate::blend::steps_outset(children, inner, &paint));
         }
         o = o.max(match c.kind {
             NodeKind::Path { .. } | NodeKind::Compound { .. } => reach.max(outer),
