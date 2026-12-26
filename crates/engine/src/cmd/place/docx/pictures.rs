@@ -196,13 +196,13 @@ fn add(counts: &mut LeftOutCounts, more: LeftOutCounts) {
 
 /// What the drawing and the groups around a shape do to it.
 #[derive(Clone, Copy)]
-struct Space {
+pub(in crate::cmd::place) struct Space {
     /// The points in one unit of a width and of a height: a point of DrawingML, or a number without
     /// a unit in VML.
     scale: (f64, f64),
     /// The clockwise turn, in degrees, and the flips before it.
-    turn: f64,
-    flip: (bool, bool),
+    pub(in crate::cmd::place) turn: f64,
+    pub(in crate::cmd::place) flip: (bool, bool),
     /// The size the drawing gives the one thing it holds, in points.
     extent: Option<(f64, f64)>,
     /// A picture fills the group, and the shapes in it that take the group's fill show parts of it.
@@ -210,14 +210,14 @@ struct Space {
 }
 
 impl Space {
-    const DRAWING: Self = Self { scale: (1.0, 1.0), turn: 0.0, flip: (false, false), extent: None, group_fill: false };
+    pub(in crate::cmd::place) const DRAWING: Self = Self { scale: (1.0, 1.0), turn: 0.0, flip: (false, false), extent: None, group_fill: false };
     /// A VML length without a unit is in pixels, 96 to an inch.
     const VML: Self = Self { scale: (0.75, 0.75), ..Self::DRAWING };
 
     /// The space of the sides of a shape in this one with a `turn` and `flip` of its own. A turned
     /// shape in a stretched group is stretched along its own sides, not skewed (ECMA-376 Part 1
     /// §L.4.7.5).
-    fn turned(self, turn: f64, flip: (bool, bool)) -> Self {
+    pub(in crate::cmd::place) fn turned(self, turn: f64, flip: (bool, bool)) -> Self {
         // A shape nearer to a quarter turn than to none has its width along the group's height.
         let quarter = (turn.rem_euclid(180.0) - 90.0).abs() < 45.0;
         let (x, y) = self.scale;
@@ -232,14 +232,22 @@ impl Space {
     }
 
     /// Is what is in it drawn as if it were neither turned nor flipped? Both flips are half a turn.
-    fn upright(self) -> bool {
+    pub(in crate::cmd::place) fn upright(self) -> bool {
         let turn = self.turn.rem_euclid(360.0);
         (turn == 0.0 && self.flip == (false, false)) || (turn == 180.0 && self.flip == (true, true))
     }
 
     /// A width and height of this space in points.
-    fn scaled(self, (w, h): (f64, f64)) -> Option<(f64, f64)> {
+    pub(in crate::cmd::place) fn scaled(self, (w, h): (f64, f64)) -> Option<(f64, f64)> {
         Some((w * self.scale.0, h * self.scale.1)).filter(usable)
+    }
+
+    /// The space of what is in a group of a `.doc` document `size` points large, whose sides are in this
+    /// one, and which is `units` of its own coordinate system across and down. Without either, what is in
+    /// it has no size.
+    pub(in crate::cmd::place) fn of_group(self, size: Option<(f64, f64)>, units: Option<(f64, f64)>) -> Self {
+        let scale = size.zip(units).map_or((0.0, 0.0), |((w, h), (across, down))| (w / across, h / down));
+        Self { scale, ..self }
     }
 }
 

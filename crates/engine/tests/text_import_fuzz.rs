@@ -952,8 +952,10 @@ fn drawing_record(instance: u16, kind: u16, body: &[u8]) -> Vec<u8> {
 /// A property of a shape and its value, in or out of range.
 fn arb_doc_property() -> impl Strategy<Value = (u16, i32)> {
     (
-        prop::sample::select(vec![0x4104u16, 0x4104, 0x4104, 0x0004, 0x0100, 0x0101, 0x0102, 0x0103, 0x0106, 0x03BF, 0x4186, 0x410F]),
-        prop::sample::select(vec![0, 1, 0x4000, 0x1_0000, 0x5A_0000, -0x8000, 0x2_0002, i32::MAX, i32::MIN]),
+        prop::sample::select(vec![
+            0x4104u16, 0x4104, 0x4104, 0x0004, 0x0100, 0x0101, 0x0102, 0x0103, 0x0106, 0x03BF, 0x4186, 0x410F, 0x0180, 0x0182, 0x0195, 0x01BF,
+        ]),
+        prop::sample::select(vec![0, 1, 3, 0x4000, 0x1_0000, 0x5A_0000, -0x8000, 0x2_0002, 0x30_0030, i32::MAX, i32::MIN]),
     )
 }
 
@@ -980,13 +982,16 @@ fn arb_doc_file() -> impl Strategy<Value = Vec<u8>> {
 }
 
 /// The shape with the identifier `id`, the flags `flags` and `properties`, and a file it holds itself.
+/// Its flags are also the width of its rectangle in a group and of the group it stands for.
 fn doc_shape(id: u32, flags: u8, properties: &[(u16, i32)], held: Option<&[u8]>) -> Vec<u8> {
     let held_property = held.map(|file| (0xC104u16, file.len() as i32));
     let all = properties.iter().copied().chain(held_property);
     let entries: Vec<u8> = all.flat_map(|(id, op)| [&id.to_le_bytes()[..], &op.to_le_bytes()].concat()).collect();
     let table = [&entries[..], held.unwrap_or_default()].concat();
     let shape = drawing_record(75, 0xF00A, &[id, u32::from(flags)].map(u32::to_le_bytes).concat());
-    drawing_record(0, 0xF004, &[shape, drawing_record((entries.len() / 6) as u16, 0xF00B, &table)].concat())
+    let rect = [0, 0, i32::from(flags), 2].map(i32::to_le_bytes).concat();
+    let (units, anchor) = (drawing_record(0, 0xF009, &rect), drawing_record(0, 0xF00F, &rect));
+    drawing_record(0, 0xF004, &[units, shape, drawing_record((entries.len() / 6) as u16, 0xF00B, &table), anchor].concat())
 }
 
 /// The drawing of a [`word97`] document's main text.
@@ -1040,7 +1045,9 @@ fn arb_doc_drawing() -> impl Strategy<Value = DocDrawing> {
     let held = prop::option::weighted(0.2, arb_doc_file());
     let shape = (0u32..4, any::<u8>(), properties, held, prop::bool::weighted(0.2)).prop_map(|(id, flags, properties, held, group)| {
         let shape = doc_shape(id, flags, &properties, held.as_deref());
-        if group { drawing_record(0, 0xF003, &shape) } else { shape }
+        // A group of the shape and a group, both of whose own shapes are the same one.
+        let of = |members: &[u8]| drawing_record(0, 0xF003, &[&shape[..], &shape, members].concat());
+        if group { of(&of(&[])) } else { shape }
     });
     (
         prop::collection::vec(arb_doc_file(), 0..3),
