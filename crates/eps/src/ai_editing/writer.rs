@@ -56,7 +56,7 @@ pub(super) use meshes::{MESH_RECORDS, MESHES, REGIONS_CUT};
 #[cfg(test)]
 pub(super) use on_path::ON_PATH;
 pub(super) use on_path::unbaked_on_path;
-pub(super) use styles::{LARGE_CANVAS_STYLES, StyledMap, applied_groups, style_links, styled_definitions, styled_layer_type, styled_objects};
+pub(super) use styles::{LARGE_CANVAS_STYLES, StyledMap, applied_groups, style_links, styled_definitions, styled_objects};
 #[cfg(test)]
 pub(super) use styles::{OUTLINES_READ, PANEL_EMPTY, PANEL_STYLES, REPARSE, STYLE_LINKS, TYPE_STYLES_TRIED, WARPED_IMAGES, same_appearance};
 pub(super) use texts::{CHARACTER_STYLES, PARAGRAPH_STYLES, in_styles, wraps_held};
@@ -1464,16 +1464,8 @@ impl<'a> Writer<'a> {
         if n.extras().graph.is_some() && !self.in_look && graph.is_none() {
             self.warn(GRAPHS);
         }
-        // On the layers or in an opacity mask's art (a symbol's and a pattern tile's included),
-        // outside art cut to a clipping object: with its art style, when it has one (type on the
-        // layers only, and nothing of a graph written as a graph but its opacity masks' art). So is
-        // type of its own in a symbol's art.
-        if !self.in_look && self.clip.is_none() {
-            let placed = (self.hidden == 0 && self.nest == 0 && !self.in_symbol) || self.mask_level == Some((self.hidden, self.nest));
-            let drawn_graph = graph.is_some() || (self.in_graph && self.mask_level.is_none());
-            if (placed && self.with_any_style(n, drawn_graph)) || self.styled_symbol_type(n) {
-                return;
-            }
+        if !self.in_look && self.placed_with_style(n, graph.is_some()) {
+            return;
         }
         self.effects(n);
         // A gradient mesh the reader reads as it is; else it is written as its drawn look.

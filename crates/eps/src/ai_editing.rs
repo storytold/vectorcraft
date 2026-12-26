@@ -178,8 +178,9 @@
 //!   follows with its pixels, or as a placed file with its link.
 //!   Type on the layers, or in a symbol's art outside its opacity masks, with fills, strokes or live
 //!   effects of its own, or linked to a graphic style, is written the same way: its outlines as the
-//!   drawn look, then its text object on `%_` lines. On a large canvas only type on the layers has
-//!   an art style, its strokes and effects at the canvas's scale. The styles are written in a
+//!   drawn look, then its text object on `%_` lines. On a large canvas the objects on the layers and in
+//!   their opacity masks have art styles, their strokes and effects at the canvas's scale, but the
+//!   objects in the definitions of symbols and patterns have none. The styles are written in a
 //!   non-printing block after the symbols
 //!   (`%AI9_BeginArtStyles`, each `/KnownStyle :` with its name and a filter tree: a chain of the
 //!   stack of fills and strokes with the contents among them, the effects and the blend filter; an
@@ -287,8 +288,8 @@
 //! tiles and the placement of pattern swatches that flatten their pattern or whose numbers are too
 //! large or too small, opacity masks on layers and opacity masks nested too deep, and, on
 //! objects written without an art style, live effects other than geometry effects left out; graphic styles the reader wouldn't read, links to
-//! graphic styles on objects not written with them, brushes the reader wouldn't read back, and every
-//! art style (but those of type on the layers) and brush on a large canvas, are left out; art past
+//! graphic styles on objects not written with them, brushes the reader wouldn't read back, and, on
+//! a large canvas, every brush and the art styles in symbols and patterns, are left out; art past
 //! [`crate::import::MAX_EDITING_OBJECTS`] objects in all (the most the reader reads), counted as the
 //! reader counts them, is left out, and so are copies of the art of symbols, brushes and patterns
 //! (written for an instance, a brushed stroke or a fill that isn't written live) and the copies that
@@ -547,13 +548,16 @@ fn export_held_inner(
     // Artboards that don't fit on the canvas are written on a large canvas, at 1/scale.
     let scale = canvas_scale(doc);
     // The objects that may keep their effects in an art style, as they are before baking. On a large
-    // canvas only the type on the layers (`large_type`) does, at the canvas's scale, beside the
-    // styles of type's paints: swatch links, which hold no lengths, and patterns, whose matrices
-    // come from the document at that scale.
-    let applied_groups = writer::applied_groups(doc);
+    // canvas those of the layers and of their opacity masks do, at the canvas's scale; those in the
+    // definitions of symbols and patterns don't.
+    let applied_groups = writer::applied_groups(doc, scale == 1.0);
     let mut styled = writer::styled_objects(doc);
-    let mut large_type = if scale == 1.0 { writer::StyledMap::new() } else { writer::styled_layer_type(doc) };
     let (mut symbol_styled, mut pattern_styled) = writer::styled_definitions(doc);
+    let definition_styles = !symbol_styled.is_empty() || !pattern_styled.is_empty();
+    if scale != 1.0 {
+        symbol_styled.clear();
+        pattern_styled.clear();
+    }
     let own_styles = doc.graphic_styles != Document::new(1.0, 1.0).graphic_styles;
     // The blends baking leaves as they are, which may be written live.
     let unbaked_blends = writer::unbaked_blends(doc);
@@ -565,12 +569,8 @@ fn export_held_inner(
     // Live geometry effects as their result, as the PDF part draws them, in the masks of the objects
     // with art styles too. The copies they make have the room that the writer has for copies.
     let ((mask_images, mut baked), copies) = vectorcraft_effects::with_copied_anchor_limit(writer::copied_anchor_limit(), || {
-        let mask_images = if scale == 1.0 {
-            bake_styled_masks(doc, std::iter::once(&mut styled).chain(symbol_styled.values_mut()).chain(pattern_styled.values_mut()))
-        } else {
-            bake_styled_masks(doc, std::iter::once(&mut large_type))
-        };
-        (mask_images, baked(doc))
+        let kept = std::iter::once(&mut styled).chain(symbol_styled.values_mut()).chain(pattern_styled.values_mut());
+        (bake_styled_masks(doc, kept), baked(doc))
     });
     if !mask_images.is_empty() {
         baked.get_or_insert_with(|| doc.clone()).images.extend(mask_images);
@@ -579,7 +579,7 @@ fn export_held_inner(
     let mut unbaked = Cow::Borrowed(doc);
     if let Some((_, copies)) = &apart {
         use read_symbols::Tree;
-        let on_layers = styled.values_mut().chain(large_type.values_mut()).map(|n| (Tree::Layers, n));
+        let on_layers = styled.values_mut().map(|n| (Tree::Layers, n));
         let in_symbols = symbol_styled.iter_mut().flat_map(|(name, m)| m.values_mut().map(move |n| (Tree::Symbol(name), n)));
         let in_patterns = pattern_styled.iter_mut().flat_map(|(name, m)| m.values_mut().map(move |n| (Tree::Pattern(name), n)));
         let kept = on_layers.chain(in_symbols).chain(in_patterns);
@@ -599,11 +599,12 @@ fn export_held_inner(
         for n in d.layers.iter_mut().chain(d.symbols.iter_mut().map(|s| &mut s.art)) {
             unmark_design_copies(n);
         }
-        crate::import::scale_document(&mut d, 1.0 / scale, true);
-        // The type's strokes and effects before baking, by the same scale as on the layers.
-        for n in large_type.values_mut() {
+        crate::import::scale_document(&mut d, 1.0 / scale, true, true);
+        // The objects as they are before baking, by the same scale as on the layers. Those in an
+        // unlinked mask's art too: the writer brings that art to this scale as it writes it.
+        for n in styled.values_mut() {
             unmark_design_copies(n);
-            crate::import::scale_object(Arc::make_mut(n), 1.0 / scale);
+            crate::import::scale_object(Arc::make_mut(n), 1.0 / scale, true);
         }
         // Symbol and pattern art is placed without scaling its strokes, so its strokes and effects
         // are scaled here.
@@ -651,23 +652,23 @@ fn export_held_inner(
     w.max_objects = max_objects;
     w.image_effects = image_effects;
     w.reserve_swatch_gradients();
-    if scale == 1.0 {
-        w.applied_groups = applied_groups;
-        w.styled = styled.clone();
-        (w.symbol_styled, w.pattern_styled) = (symbol_styled, pattern_styled);
-        w.panel_styles();
-    } else {
-        // The type on the layers is among the objects in `styled`.
-        if styled.len() > large_type.len() || !symbol_styled.is_empty() || !pattern_styled.is_empty() || own_styles || links > 0 {
-            w.warnings.push(writer::LARGE_CANVAS_STYLES.to_string());
-        }
-        w.styled = large_type;
+    w.applied_groups = applied_groups;
+    w.styled = styled.clone();
+    (w.symbol_styled, w.pattern_styled) = (symbol_styled, pattern_styled);
+    w.panel_styles(own_styles);
+    if scale != 1.0 && definition_styles {
+        w.warnings.push(writer::LARGE_CANVAS_STYLES.to_string());
     }
     if keep_wraps {
         // The document before baking, which leaves the wrap objects that may be written as they are
         // unchanged. A wrap object's art style is made here as it is made when the object is written:
-        // solid fills and strokes have the same style both times.
-        let held = writer::wraps_held(source, &styled, &mut |n| scale == 1.0 && w.object_style(n, n).is_some());
+        // solid fills and strokes have the same style both times. On a large canvas it is that of the
+        // object at the canvas's scale.
+        let held = writer::wraps_held(source, &styled, &mut |n| {
+            let reduced = if scale == 1.0 { None } else { w.styled.get(&n.id).cloned() };
+            let n = reduced.as_deref().unwrap_or(n);
+            w.object_style(n, n).is_some()
+        });
         w.wraps_held = held;
     }
     w.link_type_paints(&[&writer::in_styles(&doc.char_styles)]);
@@ -717,9 +718,7 @@ fn export_held_inner(
         return export_held_inner(source, o, max_objects, (keep_wraps, designs_live, fewer), eps_page);
     }
     // Once every definition is written: their opacity masks' art keeps links too.
-    if scale == 1.0 {
-        w.lost_links(links);
-    }
+    w.lost_links(links);
     let library = w.variable_library() + &w.asset_collection() + &w.constraint_data();
     w.lost_type_options();
     let first = to_art.transform_rect_bbox(board);

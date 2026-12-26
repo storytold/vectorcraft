@@ -797,6 +797,8 @@ pub struct GraphicStyles {
     /// The named inks the kept styles and patterns paint with.
     pub swatches: Vec<Swatch>,
     pub canvas_scale: f64,
+    /// [`Structure::symbols_own_size`].
+    pub own_size: bool,
     pub warning: Option<String>,
 }
 
@@ -907,7 +909,7 @@ pub fn graphic_styles(
         .chain(pattern_names_read(&shown.patterns, &renamed))
         .collect();
     names.absorb_among(std::mem::take(&mut r.names), &used);
-    GraphicStyles { styles, patterns: shown.patterns, images, swatches, canvas_scale: r.canvas_scale, warning }
+    GraphicStyles { styles, patterns: shown.patterns, images, swatches, canvas_scale: r.canvas_scale, own_size: r.symbols_own_size, warning }
 }
 
 /// Does the style-list section contain something other than white space?
@@ -1916,7 +1918,7 @@ impl<'a> Reader<'a> {
             // A Large Canvas copy's styles are at its art's scale ([`Self::ensure_space`]).
             if let Some(s) = self.large_canvas.filter(|s| *s != 1.0) {
                 appearance.scale_strokes(s);
-                appearance.scale_effects(s, vectorcraft_effects::scale_effect);
+                appearance.scale_effects(s, crate::import::data_effect_scaling(self.symbols_own_size));
             }
             appearance.keep_strokes_in_range();
             let id = u32::try_from(styles.len() + 1).unwrap_or(u32::MAX);
