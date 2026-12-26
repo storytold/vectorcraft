@@ -1300,11 +1300,7 @@ fn guide_instances(
         let at = local_to_guide * place.at;
         let center = frame * at;
         let (scale, tone_turn, color) = backdrop_at(grid, center);
-        let tangent = if p.rotate_by_path && !grid.geometry.is_scatter() {
-            art_turn + handedness * place.angle.to_degrees()
-        } else {
-            0.0
-        };
+        let tangent = if p.rotate_by_path && !grid.geometry.is_scatter() { art_turn + handedness * place.angle.to_degrees() } else { 0.0 };
         // The tone and copy turns follow the grid axes' stretch, as in the Grid layout.
         let placed = |rotation: f64| {
             let turn = grid_axes
