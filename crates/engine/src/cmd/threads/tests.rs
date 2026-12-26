@@ -2,6 +2,40 @@ use super::*;
 
 include!("../../tests/support/cmd/threads/tests.rs");
 
+/// Duplicate copies a thread as a thread when every frame of it is copied, as Paste does: the
+/// copies are linked in the same order, and typing in the first copy flows on into the second.
+/// A copy of one frame alone is in no thread. Undo takes the copied thread away again.
+#[test]
+fn duplicating_every_frame_of_a_thread_threads_the_copies() {
+    let (mut s, a, b) = setup();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [a]})).unwrap();
+    s.execute("edit.duplicate", &json!({"dx": 0, "dy": 100})).unwrap();
+    assert_eq!(threads(&s), [[a, b]], "a copy of one frame is in no thread");
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    let ids = s.execute("edit.duplicate", &json!({"dx": 0, "dy": 100})).unwrap()["ids"].clone();
+    let copies: Vec<u64> = ids.as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+    assert_eq!(threads(&s), [vec![a, b], copies.clone()]);
+    assert_eq!(first_line(&s, copies[1]), first_line(&s, b), "the second copy continues the paragraph as the second frame does");
+    let before = text(&s, copies[1]);
+    s.execute("text.editRange", &json!({"id": copies[0], "start": 0, "end": 0, "insert": "NEW WORDS HERE "})).unwrap();
+    assert_ne!(text(&s, copies[1]), before, "typing in the first copy flows on into the second");
+    assert_eq!(text(&s, b), before, "the original thread is left as it was");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(threads(&s), [[a, b]]);
+}
+
+/// Duplicate Artboard copies the frames of a thread on the artboard as a thread of their own.
+#[test]
+fn duplicating_an_artboard_threads_its_copied_frames() {
+    let (mut s, a, b) = setup();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    let r = s.execute("artboard.duplicate", &json!({"index": 0})).unwrap();
+    let copies: Vec<u64> = r["ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+    assert_eq!(threads(&s), [vec![a, b], copies]);
+}
+
 /// A file that lists a frame more than once, in its own thread or in another, flows the story
 /// through each frame once: repeated places would copy its text again and again.
 #[test]

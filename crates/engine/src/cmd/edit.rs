@@ -2216,8 +2216,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                     new_ids.push(d.insert(par, idx, c)?);
                 }
             }
-            d.text_threads
-                .extend(clip.text_threads.iter().filter_map(|thread| thread.iter().map(|id| frames.get(id).copied()).collect::<Option<Vec<_>>>()));
+            d.text_threads.extend(copied_threads(&clip.text_threads, &frames));
         }
         super::intertwine::check_placed(d, &new_ids, mode.label())?;
         for id in &new_ids {
@@ -2282,6 +2281,12 @@ pub(super) fn pasted_frame_ids(source: &Node, pasted: &Node, frames: &mut HashMa
             pasted_frame_ids(source, pasted, frames);
         }
     }
+}
+
+/// The threads of `threads` whose every frame `frames` maps to a copy, as threads of the copies
+/// in the same order. A thread with a frame left behind has no copy: its copied frames stand alone.
+fn copied_threads(threads: &[Vec<NodeId>], frames: &HashMap<NodeId, NodeId>) -> Vec<Vec<NodeId>> {
+    threads.iter().filter_map(|thread| thread.iter().map(|id| frames.get(id).copied()).collect()).collect()
 }
 
 /// What pasted art goes beside: `id`, or the compound path holding it when the art cannot enter
@@ -2500,18 +2505,23 @@ pub(crate) fn copy_beside(
     found.sort_unstable();
     // The bottom child of a parent that clips is its clipping path.
     let clips_at = |d: &Document, up: &[usize], i: usize| i == 0 && !up.is_empty() && d.node_at(up).is_some_and(Node::clips);
+    // The copies of the text frames, by original: a thread whose every frame is copied is copied too.
+    let mut frames = HashMap::new();
     let out = if found.windows(2).all(|w| !w[1].starts_with(w[0])) {
         let (mut copies, mut above) = (Vec::with_capacity(roots.len()), vec![]);
         let mut out = Vec::with_capacity(roots.len());
-        for id in roots {
-            let Some(p) = paths.get(id) else { continue };
-            let Some(n) = d.node_at(p).cloned() else { continue };
-            let mut c = d.reid(&n);
+        let sources: Vec<(NodeId, &Vec<usize>, Arc<Node>)> =
+            roots.iter().filter_map(|id| paths.get(id).and_then(|p| Some((*id, p, Arc::new(d.node_at(p)?.clone()))))).collect();
+        // Copied together, so a connector stays bound to the objects copied with it.
+        let parts: Vec<Arc<Node>> = sources.iter().map(|(.., n)| Arc::clone(n)).collect();
+        let made = d.reid_connector_parts(&parts);
+        for ((id, p, n), mut c) in sources.into_iter().zip(made) {
+            pasted_frame_ids(&n, &c, &mut frames);
             c.set_clipping_path(false);
             change(d, &n, &mut c);
             out.push(c.id);
             let on_floor = below && p.split_last().is_some_and(|(i, up)| clips_at(d, up, *i));
-            if !below || on_floor { above.push((*id, vec![c])) } else { copies.push((*id, vec![c])) }
+            if !below || on_floor { above.push((id, vec![c])) } else { copies.push((id, vec![c])) }
         }
         if !copies.is_empty() {
             d.insert_below(copies)?;
@@ -2525,7 +2535,8 @@ pub(crate) fn copy_beside(
         for id in roots {
             let Some((par, idx, _)) = d.position(*id) else { continue };
             let Some(n) = d.node(*id).cloned() else { continue };
-            let mut c = d.reid(&n);
+            let mut c = d.reid_with_connectors(&n);
+            pasted_frame_ids(&n, &c, &mut frames);
             c.set_clipping_path(false);
             change(d, &n, &mut c);
             let floor = usize::from(par.and_then(|p| d.node(p)).is_some_and(Node::clips));
@@ -2533,6 +2544,9 @@ pub(crate) fn copy_beside(
         }
         out
     };
+    // The edit re-flows the new thread, which marks the copied frames that continue a paragraph.
+    let threads = copied_threads(&d.text_threads, &frames);
+    d.text_threads.extend(threads);
     super::typecmd::refresh_bounds_of(d, &out);
     Ok(out)
 }
