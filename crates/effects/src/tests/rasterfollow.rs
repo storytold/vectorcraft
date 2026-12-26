@@ -4058,6 +4058,22 @@ fn each_copy_of_a_live_object_carries_the_shadow_listed_before_it() {
     }
 }
 
+/// Each copy that a Transform effect makes of a live object carries the SVG filter listed before it,
+/// its user space moved with that copy, and none paints around all the copies.
+#[test]
+fn each_copy_of_a_live_object_carries_the_svg_filter_listed_before_it() {
+    let effects = [placed_filter(), transform(json!({"moveH": 100, "copies": 1}))];
+    let want = [(2.0, [110.0, 10.0], UPRIGHT), (2.0, [10.0, 10.0], UPRIGHT)];
+    for (kind, n) in live_objects("each-copy-filters", &effects) {
+        assert!(crate::outer_effects(&n).iter().all(|e| e.id != crate::SVG_FILTER), "{kind}");
+        for (how, art) in [("drawn", crate::reshape(None, &n, None)), ("expanded", expand_outlined(None, &n, None))] {
+            let art = art.unwrap_or_else(|| panic!("{kind}: {how}"));
+            assert!(has_spaces(&art, &want), "{kind}: {how} {:?}", filters_in(&art));
+            assert!(filters_in(&art).iter().all(|e| e.visible), "{kind}: {how} {:?}", filters_in(&art));
+        }
+    }
+}
+
 /// Copies of copies of a live object each carry the shadows listed before the Transform effects that
 /// made them, as those of the plain group it expands to do.
 #[test]
@@ -4131,9 +4147,9 @@ fn a_live_objects_copies_past_the_budget_each_keep_their_shadow() {
 
 /// A live object without a raster effect before its copies draws them as the plain group does, with a
 /// shadow listed after the Transform effect once around them. One whose Transform effect makes no
-/// copies, or that has a linked opacity mask, visible Crop Marks or Vector Halftone, or a visible
-/// Rasterize effect or color adjustment before the copies, keeps its shadow around all of its art.
-/// Hidden ones do not count.
+/// copies, or that has a linked opacity mask, visible Crop Marks or Vector Halftone, a visible
+/// Rasterize effect or color adjustment before the copies, or a visible 3D effect after them, keeps
+/// its shadow around all of its art. Hidden ones do not count.
 #[test]
 fn a_live_object_without_raster_effects_before_its_copies_keeps_the_others_around_them() {
     let copied = || transform(json!({"moveH": 100, "copies": 1}));
@@ -4152,6 +4168,14 @@ fn a_live_object_without_raster_effects_before_its_copies_keeps_the_others_aroun
             let other = Effect { visible, ..fx(id, json!({})) };
             for (kind, n) in live_objects("without-raster-effects", &[shadow(10.0, 0.0, 0.0), other, copied()]) {
                 assert_eq!(crate::copies_carry_raster(&n), !visible, "{kind}, {id}, visible {visible}");
+            }
+        }
+    }
+    for id in [crate::EXTRUDE, crate::REVOLVE] {
+        for visible in [true, false] {
+            let solid = Effect { visible, ..fx(id, json!({})) };
+            for (kind, n) in live_objects("without-raster-effects", &[shadow(10.0, 0.0, 0.0), copied(), solid]) {
+                assert_eq!(crate::copies_carry_raster(&n), !visible, "{kind}, {id} after the copies, visible {visible}");
             }
         }
     }

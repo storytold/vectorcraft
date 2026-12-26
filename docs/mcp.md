@@ -8603,7 +8603,8 @@ opacity masks and inline graphics in type do not change the areas.
 A geometry effect on an Intertwine group itself reshapes the objects and the parts drawn over others together, as it does
 in the plain group Object › Expand makes. The group's raster effects draw around all of that art, but each copy that a
 Transform effect makes carries the ones listed before that effect, unless the group has a linked opacity mask, visible
-Crop Marks, a visible Vector Halftone or a visible live-effect plug-in that paints, or a visible Rasterize effect or
+Crop Marks, a visible Vector Halftone or a visible live-effect plug-in that paints, a visible 3D effect listed after that
+Transform effect, or a visible Rasterize effect or
 color adjustment, such as Brightness/Contrast, also listed before that Transform effect. Expand Appearance and vector
 exports apply color adjustments first, so an adjustment alone does not keep those effects around all the copies there. The
 overlap areas are found before the group's own effects, so `at` and `area`, and the
@@ -14390,10 +14391,10 @@ with the copy; one listed after it is drawn once around all the copies. A copy's
 1000, so a filter with `scale` 600 on a 200% copy runs at 1000. One filter runs around all the copies instead when the
 object has a linked opacity mask, a 3D effect on a fill or stroke or listed after the Transform effect, Crop Marks,
 Vector Halftone, or a painted fill or stroke with
-geometry effects of its own; when a path, group or layer has a live-effect plug-in that paints; when an effect that copies
-do not carry, such as a color adjustment, is also listed before the Transform effect; on a Shaper Group with a
-painted fill or stroke of its own and a geometry effect listed after the copies; and on any object other than a path,
-compound path, compound shape, type, image, symbol instance, group or layer, such as a blend. The copies of the solids
+geometry effects of its own; when a path, group, layer, blend, envelope, repeat, gradient mesh, Intertwine group or
+placed document has a live-effect plug-in that paints; when an effect that copies
+do not carry, such as a color adjustment, is also listed before the Transform effect; and on a Shaper Group with a
+painted fill or stroke of its own and a geometry effect listed after the copies. The copies of the solids
 that an object's 3D effect listed before the Transform effect draws carry the filter too. The copies of type and of
 a symbol instance in perspective are made flat, each with its own filter, and then projected. When each copy places the
 image that a Rasterize effect made, as the description of Effect › Rasterize below says, the image includes a filter

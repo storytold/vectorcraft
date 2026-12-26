@@ -567,6 +567,7 @@ fn each_copy_of_a_live_object_is_measured_with_its_own_shadow() {
 /// the group too.
 #[test]
 fn an_image_on_white_around_a_live_objects_copies_holds_its_members_shadows_once() {
+    type Member<'a> = (&'a str, &'a dyn Fn(&mut Document, f64) -> Node);
     let copies = [shadow(40.0, 0.0), effect("distort.transform", json!({"moveV": 60, "copies": 1}))];
     let image: Vec<Effect> = copies.iter().cloned().chain([rasterize(true, false, 0.0)]).collect();
     let below = [shadow(0.0, 60.0)];
@@ -575,7 +576,7 @@ fn an_image_on_white_around_a_live_objects_copies_holds_its_members_shadows_once
         with(instance(d, art, Affine::IDENTITY), &below)
     };
     let on_square = member_square(&below);
-    let members: [(&str, &dyn Fn(&mut Document, f64) -> Node); 2] = [("a square", &on_square), ("an instance", &of_instance)];
+    let members: [Member; _] = [("a square", &on_square), ("an instance", &of_instance)];
     for (held, member) in members {
         for kind in ["blend", "grid", "envelope"] {
             let what = format!("{held} in a {kind}");
