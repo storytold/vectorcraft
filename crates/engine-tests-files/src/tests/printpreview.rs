@@ -360,6 +360,242 @@ fn a_brushed_stroke_prints_the_type_of_its_brush() {
     assert_eq!(preview_fallback(&mut s, json!({})).len(), 1);
 }
 
+/// Type "Hi" in a font that is available, on a path or in a frame, whose path or frame has a 1 pt
+/// stroke with `brush`.
+fn type_on_brushed_path(s: &mut Session, on_path: bool, brush: &str) -> NodeId {
+    let made = if on_path {
+        let path = s.execute("path.create", &json!({"d": "M20 100 L280 100"})).unwrap()["id"].clone();
+        s.execute("text.createInPath", &json!({"path": path, "mode": "onPath", "text": "Hi"})).unwrap()
+    } else {
+        s.execute("text.create", &json!({"x": 40, "y": 40, "text": "Hi", "size": 12, "area": {"width": 200, "height": 100}})).unwrap()
+    };
+    let id = NodeId(made["id"].as_u64().unwrap());
+    let font = json!({"ids": [id.0], "font": vectorcraft_text::FALLBACK_FAMILY, "style": "Regular"});
+    s.execute("text.setStyle", &font).unwrap();
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 1})).unwrap();
+    s.execute("stroke.setAdvanced", &json!({"brush": brush})).unwrap();
+    id
+}
+
+/// The type path of `id`, its own fills and strokes.
+fn type_path_paint(d: &mut Document, id: NodeId) -> &mut vectorcraft_doc::Appearance {
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("not type") };
+    t.type_path_paint.as_deref_mut().unwrap()
+}
+
+/// A stroke without a width draws none of its brush's type, also beside one that draws.
+#[test]
+fn a_stroke_without_a_width_prints_no_type_of_its_brush() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    for (name, font) in [("First", "Nonexistent Sans Probe"), ("Second", "Nonexistent Serif Probe")] {
+        let label = type_in(&mut s, 0.0, 15.0, font);
+        s.execute("brush.new", &json!({"type": "scatter", "name": name, "ids": [label]})).unwrap();
+        s.execute("edit.clear", &json!({"ids": [label]})).unwrap();
+    }
+    let shape = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 200, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    s.execute("brush.apply", &json!({"name": "First", "ids": [shape]})).unwrap();
+    s.edit("Add a stroke without a width", |d, _| {
+        let paint = &mut d.node_mut(NodeId(shape)).unwrap().appearance;
+        let mut second = paint.stroke().unwrap().clone();
+        second.brush = Some("Second".into());
+        second.width = 0.0;
+        paint.items.push(vectorcraft_doc::AppearanceItem::Stroke(second));
+        Ok(())
+    })
+    .unwrap();
+    let warnings = preview_fallback(&mut s, json!({}));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("Nonexistent Sans Probe") && !warnings[0].contains("Nonexistent Serif Probe"), "{}", warnings[0]);
+}
+
+/// The frame of area type and the path of type on a path print the type of their brushes, but not
+/// one of a stroke that is hidden or has no width. Type in perspective draws neither.
+#[test]
+fn a_brushed_type_path_prints_the_type_of_its_brush() {
+    for on_path in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+        let label = type_in(&mut s, 0.0, 15.0, "Nonexistent Sans Probe");
+        s.execute("brush.new", &json!({"type": "scatter", "name": "Words", "ids": [label]})).unwrap();
+        s.execute("brush.new", &json!({"type": "art", "name": "Bent", "ids": [label]})).unwrap();
+        s.execute("edit.clear", &json!({"ids": [label]})).unwrap();
+        // An art brush bends paths and leaves type out.
+        let id = type_on_brushed_path(&mut s, on_path, "Bent");
+        assert_eq!(preview_fallback(&mut s, json!({})), Vec::<String>::new(), "on a path: {on_path}");
+        s.execute("stroke.setAdvanced", &json!({"brush": "Words"})).unwrap();
+        assert_eq!(preview_fallback(&mut s, json!({})).len(), 1, "on a path: {on_path}");
+        for (visible, width, warnings) in [(false, 1.0, 0), (true, 0.0, 0), (true, 1.0, 1)] {
+            s.edit("Change the stroke", |d, _| {
+                let stroke = type_path_paint(d, id).stroke_mut().unwrap();
+                (stroke.visible, stroke.width) = (visible, width);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(preview_fallback(&mut s, json!({})).len(), warnings, "on a path: {on_path}, visible: {visible}, width: {width}");
+        }
+        s.edit("Put the type in perspective", |d, _| {
+            d.node_mut(id).unwrap().extras_mut().perspective = Some(Box::new(vectorcraft_doc::PerspectiveAttachment::new("left", 0.0)));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(preview_fallback(&mut s, json!({})), Vec::<String>::new(), "on a path: {on_path}, in perspective");
+    }
+}
+
+/// The type of a brush is named only on a page that shows one of its copies, not on one inside the
+/// outline they follow, unless an effect moves the outline.
+#[test]
+fn scatter_brush_type_warns_on_the_page_that_shows_it() {
+    for area_type in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 200, "artboards": 2})).unwrap();
+        let label = type_in(&mut s, 0.0, 15.0, "Nonexistent Sans Probe");
+        s.execute("brush.new", &json!({"type": "scatter", "name": "Words", "ids": [label]})).unwrap();
+        s.execute("edit.clear", &json!({"ids": [label]})).unwrap();
+        let id = if area_type {
+            type_on_brushed_path(&mut s, false, "Words")
+        } else {
+            let shape = s.execute("shape.rectangle", &json!({"x": 40, "y": 40, "width": 200, "height": 100})).unwrap();
+            let id = NodeId(shape["id"].as_u64().unwrap());
+            s.execute("paint.setFill", &json!({"ids": [id.0], "color": "#ffffff"})).unwrap();
+            s.execute("brush.apply", &json!({"name": "Words", "ids": [id.0]})).unwrap();
+            id
+        };
+        let d = &s.doc().unwrap().doc;
+        let n = d.node(id).unwrap();
+        let frame = n.type_path_shape();
+        let path = frame.as_ref().unwrap_or(n);
+        let inside = path.geometric_bounds().unwrap().center();
+        let pieces = vectorcraft_brush::node_pieces(d, path).unwrap();
+        let piece = vectorcraft_render::painted_bounds(d, &pieces[0]).unwrap();
+        let on_border = piece.center();
+        let (width, height) = (piece.width(), piece.height());
+
+        // One sheet is inside the outline, and the other is centered on a scatter copy.
+        for (index, center) in [inside, on_border].into_iter().enumerate() {
+            let board = json!({"index": index, "x": center.x - width / 2.0, "y": center.y - height / 2.0, "width": width, "height": height});
+            s.execute("artboard.setProps", &board).unwrap();
+        }
+        let preview = |s: &mut Session, range| preview_fallback(s, json!({"artboards": "range", "range": range}));
+        assert_eq!(preview(&mut s, "1").len(), 0, "area type: {area_type}, inside the outline");
+        assert_eq!(preview(&mut s, "2").len(), 1, "area type: {area_type}, on a scatter copy");
+
+        // Transform moves a scatter copy onto the interior sheet, with or without the original.
+        let shift = inside - on_border;
+        for copies in [0, 1] {
+            let params = json!({"moveH": shift.x, "moveV": shift.y, "copies": copies});
+            s.execute("effect.apply", &json!({"effect": "distort.transform", "ids": [id.0], "item": null, "params": params})).unwrap();
+            assert_eq!(preview(&mut s, "1").len(), 1, "area type: {area_type}, Transform copies: {copies}");
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+
+        if !area_type {
+            let n = s.doc().unwrap().doc.node(id).unwrap();
+            let fill = n.appearance.items.iter().position(|i| i.is_fill()).unwrap();
+            let params = json!({"moveH": 5});
+            s.execute("effect.apply", &json!({"effect": "distort.transform", "ids": [id.0], "item": fill, "params": params})).unwrap();
+            assert_eq!(preview(&mut s, "1").len(), 0, "inside the outline with a fill effect");
+        }
+    }
+}
+
+/// Production Preflight and Print find the missing font, the overset type and the image in the brush
+/// on a type path, once each however many copies the brush draws, and Preflight lists the type.
+#[test]
+fn the_art_of_a_type_paths_brush_is_checked_once() {
+    for on_path in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+        let area = json!({"width": 50, "height": 20});
+        let label = json!({"x": 10, "y": 10, "text": "Ab\nCd\nEf\nGh", "font": "Nonexistent Sans Probe", "size": 12, "area": area});
+        let label = s.execute("text.create", &label).unwrap()["id"].clone();
+        let image = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 16, 8);
+        move_to(&mut s, image, 10.0, 32.0);
+        s.execute("brush.new", &json!({"type": "scatter", "name": "Labels", "ids": [label, image.0]})).unwrap();
+        s.execute("edit.clear", &json!({"ids": [label, image.0]})).unwrap();
+        let id = type_on_brushed_path(&mut s, on_path, "Labels");
+        for output in ["print", "pdf"] {
+            let report = s.execute("document.preflight", &json!({"output": output})).unwrap();
+            let found: Vec<_> = report["findings"].as_array().unwrap().iter().map(|f| (f["code"].clone(), f["ids"].clone())).collect();
+            let expected = [(json!("missingFont"), json!([id.0])), (json!("overflow"), json!([id.0]))];
+            assert_eq!(found, expected, "on a path: {on_path}, {output}");
+            let resolution = report["checks"].as_array().unwrap().iter().find(|c| c["kind"] == "resolution").unwrap();
+            assert_eq!(resolution["notChecked"], 1, "on a path: {on_path}, {output}: {report}");
+        }
+        assert_eq!(preview_and_print_notes(&mut s, &json!({"format": "pdf"}), &json!({})), [1, 1], "on a path: {on_path}");
+        s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+        s.execute("stroke.setAdvanced", &json!({"brush": null})).unwrap();
+        let report = s.execute("document.preflight", &json!({"output": "print"})).unwrap();
+        assert_eq!(report["findings"], json!([]), "on a path: {on_path}, without the brush");
+        assert_eq!(preview_and_print_notes(&mut s, &json!({"format": "pdf"}), &json!({})), [0, 0], "on a path: {on_path}, without the brush");
+    }
+}
+
+/// A PDF that keeps overprints draws no paper white image that overprints, also in the brush on a
+/// type frame, so a damaged one is noted only when it knocks out or Discard White Overprint is on.
+#[test]
+fn a_paper_white_image_in_a_type_frames_brush_is_named_only_where_it_paints() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let image = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 16, 8);
+    let [live, ..] = print_jobs();
+    let brushes = [("Overprints", true), ("Knocks Out", false)];
+    for (name, overprint) in brushes {
+        s.edit("Colorize the image", |d, _| {
+            let mut extras = d.node_mut(image).unwrap().extras_mut();
+            extras.colorize = Some(Box::new(Paint::solid(Color::rgb8(255, 255, 255))));
+            extras.colorize_overprint = overprint;
+            Ok(())
+        })
+        .unwrap();
+        s.execute("brush.new", &json!({"type": "scatter", "name": name, "ids": [image.0]})).unwrap();
+    }
+    s.execute("edit.clear", &json!({"ids": [image.0]})).unwrap();
+    let id = type_on_brushed_path(&mut s, false, "Overprints");
+    for (name, overprint) in brushes {
+        s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+        s.execute("stroke.setAdvanced", &json!({"brush": name})).unwrap();
+        for discard in [false, true] {
+            s.edit("Set Discard White Overprint", |d, _| {
+                d.setup.discard_white_overprint = discard;
+                Ok(())
+            })
+            .unwrap();
+            let notes = usize::from(discard || !overprint);
+            assert_eq!(preview_and_print_notes(&mut s, &live, &json!({})), [notes; 2], "{name}, discard: {discard}");
+        }
+    }
+}
+
+/// An export that turns type into an image says once that its frame's brush left ruby out.
+#[test]
+fn exports_report_ruby_left_out_in_a_type_frames_brush() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let label = s.execute("text.create", &json!({"x": 10, "y": 20, "text": "A\nB\nC\nD"})).unwrap()["id"].as_u64().unwrap();
+    s.edit("Add more ruby than a layout sets", |d, _| {
+        let NodeKind::Text(t) = &mut d.node_mut(NodeId(label)).unwrap().kind else { panic!("not type") };
+        t.ruby = vec![vectorcraft_doc::RubySpan::new(0, 7, "abcd"); 18];
+        assert!(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).ruby_omitted);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("brush.new", &json!({"type": "scatter", "name": "Readings", "ids": [label]})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [label]})).unwrap();
+    let id = type_on_brushed_path(&mut s, false, "Readings");
+    let blur = json!({"ids": [id.0], "item": null, "effect": "blur.radial", "params": {"amount": 4, "quality": "draft"}});
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("effect.apply", &blur).unwrap();
+    for format in ["svg", "pdf", "eps"] {
+        let v = s.execute("document.export", &json!({"format": format})).unwrap();
+        let ruby = v["warnings"].as_array().unwrap().iter().filter(|w| w.as_str().unwrap().contains("Ruby readings were omitted")).count();
+        assert_eq!(ruby, 1, "{format}: {}", v["warnings"]);
+    }
+}
+
 #[test]
 fn type_in_an_opacity_mask_prints_and_type_clipped_away_does_not() {
     let mut s = Session::new();
