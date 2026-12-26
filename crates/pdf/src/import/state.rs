@@ -779,9 +779,12 @@ pub(super) struct Builder<'p> {
     /// Some groups are hidden or don't print: art in marked content whose group can't be told
     /// (once the scan and the interpreter part) is [`UNSORTED`] rather than the page's.
     pub(super) unsure: bool,
-    /// The marked-content sequences open: the group each marks, and the innermost group marked
-    /// at or around it (kept per level, so art drawn deep in sequences finds its group at once).
+    /// The marked-content sequences open, and the forms and images with a group of their own: the
+    /// group each marks, and the innermost group marked at or around it (kept per level, so art
+    /// drawn deep in sequences finds its group at once).
     pub(super) marked: Vec<(Option<usize>, Option<usize>)>,
+    /// For each of those forms and images, how many of [`Self::marked`] are around it.
+    pub(super) marked_round: Vec<usize>,
     pub(super) nested: u32,
     /// The active resource scope for diagnostics while importing nested artwork.
     pub(super) image_scope: Option<ImageScope>,

@@ -3629,6 +3629,8 @@ or a view state that is off), print state and lock, nested as sublayers the way 
 (layers with no art come in empty); art that is off comes in as a hidden layer. Art that shows or prints while its group is
 listed under one that is off, or that doesn't print, comes in on a layer of that group outside the other one's layer.
 Art that a group draws inside content that doesn't print comes in on a layer of that group that doesn't print.
+Art of a form or image whose own group (or membership dictionary) doesn't print comes in the same way, also when nothing
+round it is marked; one whose own group leaves it as the art round it shows and prints stays on that art's layer.
 A clip around the art of several layers comes in as a clip group on each of them. When the layers cannot keep that art
 hidden and the other art showing, for example when a visible layer's group draws inside art that is off or a transparency
 group holds both, the art that is off is left out and the import warns

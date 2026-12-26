@@ -6,7 +6,8 @@
 //! groups that are off. So each page's content is walked here in the interpreter's order (page
 //! content, then form XObjects as they are drawn, skipping what it skips): the k-th `BDC`/`BMC` it
 //! reports is the k-th one found here (its tag checks that), and the k-th path it fills or strokes
-//! is the k-th one painted here (the page's count checks that). To import content that is off as
+//! is the k-th one painted here (the page's count checks that). It reports a form or image with a
+//! group of its own by its dictionary, unless it can't read it. To import content that is off as
 //! hidden layers, [`all_on`] gives the file an update that turns every group on.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -107,8 +108,8 @@ pub(crate) struct Ocgs {
     view_overrides: HashMap<ObjectIdentifier, bool>,
     /// The groups placed in the layer order.
     placed: HashSet<usize>,
-    /// A group doesn't print, or is listed under one that is off: the layer of a group can show or
-    /// print its art where the file doesn't, or the other way round.
+    /// A group is off or doesn't print: a layer can show or print art where the file doesn't, or the
+    /// other way round.
     withholds: bool,
     /// The layers added at the end of [`Self::list`] for art that its group's own layer would show or
     /// print wrongly ([`Self::layer_for`]), by the group, the layer they are nested in, and whether
@@ -163,7 +164,6 @@ impl Ocgs {
         if let Some(order) = config.get::<Array<'_>>(b"Order") {
             o.nest(&order, None, 0, xref, &mut 0);
         }
-        o.withholds |= o.list.iter().any(|g| g.parent.and_then(|p| o.list.get(p)).is_some_and(|p| !p.on));
         o
     }
 
@@ -287,10 +287,10 @@ impl Ocgs {
         }
         let name = d.get::<craft::pdf::syntax::object::String<'_>>(b"Name").map(|s| text_string(s.as_bytes())).unwrap_or_default();
         let print = usage(d, b"Print", b"PrintState") != Some(false);
-        self.withholds |= !print;
         // A view state applies when the configuration says so on opening; an off one hides the
         // group all the same (it says how the group is meant to be seen).
         let on = usage(d, b"View", b"ViewState") != Some(false) && !self.off.contains(&id);
+        self.withholds |= !on || !print;
         let name = if name.is_empty() { format!("Layer {}", self.list.len() + 1) } else { name };
         self.list.push(Ocg { name, on, print, locked, parent: None });
         self.index.insert(id, self.list.len() - 1);
@@ -318,14 +318,27 @@ impl Ocgs {
     }
 
     /// The group content marked with `/OC` (`d`: the group or membership dictionary, `id` its
-    /// object) belongs to: a membership dictionary's first group.
-    fn group_of(&mut self, d: &Dict<'_>, id: ObjectIdentifier, xref: &craft::pdf::syntax::xref::XRef) -> Option<usize> {
-        if d.get::<Name<'_>>(b"Type").is_some_and(|t| t.as_ref() == b"OCMD") {
+    /// object, `None` for a membership dictionary in place) belongs to: a membership dictionary's
+    /// first group.
+    fn group_of(&mut self, d: &Dict<'_>, id: Option<ObjectIdentifier>, xref: &craft::pdf::syntax::xref::XRef) -> Option<usize> {
+        let Some(id) = id.filter(|_| !is_membership(d, id)) else {
             let first = d.get::<Array<'_>>(b"OCGs").and_then(|a| a.raw_iter().find_map(|i| i.as_obj_ref())).or_else(|| d.get_ref(b"OCGs"))?;
             let id = ObjectIdentifier::from(first);
             return self.note(id, &xref.get::<Dict<'_>>(id)?);
-        }
+        };
         self.note(id, d)
+    }
+
+    /// The first group that is on of those the membership dictionary `d` (`id`) names, `first` when
+    /// there is none or `d` is a group. The layer of one that is off can't show the content.
+    fn first_on(&self, d: &Dict<'_>, id: Option<ObjectIdentifier>, first: usize) -> usize {
+        let on = |g: &usize| self.list.get(*g).is_some_and(|group| group.on);
+        if on(&first) || !is_membership(d, id) {
+            return first;
+        }
+        let groups = d.get::<Array<'_>>(b"OCGs");
+        let mut groups = groups.iter().flat_map(|a| a.raw_iter()).filter_map(|i| i.as_obj_ref());
+        groups.find_map(|id| self.index.get(&ObjectIdentifier::from(id)).copied().filter(on)).unwrap_or(first)
     }
 
     /// Reports the routed layer's visibility without recording new groups.
@@ -353,16 +366,37 @@ impl Ocgs {
         }
     }
 
-    fn layer_visible(&self, mut group: Option<usize>) -> bool {
+    /// Whether the layer of `group` and those it is nested in are all visible.
+    fn layer_visible(&self, group: Option<usize>) -> bool {
+        self.every_layer(group, |layer| layer.on)
+    }
+
+    /// Whether the layer of `group` and those it is nested in are all visible and all print.
+    fn layer_prints(&self, group: Option<usize>) -> bool {
+        self.every_layer(group, |layer| layer.on && layer.print)
+    }
+
+    /// Whether `is` holds for the layer of `group` and each layer it is nested in.
+    fn every_layer(&self, mut group: Option<usize>, is: impl Fn(&Ocg) -> bool) -> bool {
         for _ in 0..=MAX_NESTING {
             let Some(layer) = group.and_then(|index| self.list.get(index)) else { return true };
-            if !layer.on {
+            if !is(layer) {
                 return false;
             }
             group = layer.parent;
         }
         true
     }
+
+    /// Whether art on the layer of `group` (`None`: a page's) shows and prints as `seen` says.
+    fn layer_shows_as(&self, group: Option<usize>, seen: Seen) -> bool {
+        self.layer_visible(group) == seen.shows && self.layer_prints(group) == seen.prints
+    }
+}
+
+/// Is `d` a membership dictionary? `id`: its object, `None` for one in place.
+fn is_membership(d: &Dict<'_>, id: Option<ObjectIdentifier>) -> bool {
+    id.is_none() || d.get::<Name<'_>>(b"Type").as_deref() == Some(b"OCMD")
 }
 
 /// Read recommendations for the View event and View category. Keep the pinned interpreter's
@@ -451,8 +485,31 @@ pub(crate) fn hash128<T: std::hash::Hash + ?Sized>(value: &T) -> u128 {
 /// An image's dictionary and object identity. Separate XObjects may have byte-identical
 /// dictionaries while holding different samples. Inline samples are added by the caller.
 pub(crate) fn image_key(st: &Stream<'_>) -> u128 {
-    let key = st.cache_key();
-    st.dict().obj_id().map_or(key, |id| hash128(&(key, id)))
+    xobject_key(st.dict())
+}
+
+/// [`image_key`] of the form or image whose dictionary is `dict`.
+pub(crate) fn xobject_key(dict: &Dict<'_>) -> u128 {
+    let key = dict.cache_key();
+    dict.obj_id().map_or(key, |id| hash128(&(key, id)))
+}
+
+/// Where the interpreter tells the device that art of an optional content group can begin.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Mark {
+    /// A marked-content sequence ([`tag_key`]).
+    Tag(u64),
+    /// A form or image with a group of its own that is drawn ([`xobject_key`], cut to 64 bits). The
+    /// interpreter doesn't tell the device of one that it can't read.
+    XObject(u64),
+}
+
+impl Mark {
+    /// The mark of the form or image whose dictionary is `dict`.
+    pub fn xobject(dict: &Dict<'_>) -> Self {
+        let key = xobject_key(dict);
+        Self::XObject((key ^ (key >> 64)) as u64)
+    }
 }
 
 /// Named mixed-ink images found in a pattern cell, and the shallowest scan depth.
@@ -550,14 +607,20 @@ struct Type3ImageFont<'p> {
 /// One page as the interpreter walks it.
 #[derive(Default)]
 pub(crate) struct Scan<'p> {
-    /// Each marked-content sequence: its tag ([`tag_key`]) and the group (index into
-    /// [`Ocgs::list`]) it marks.
-    pub tags: Vec<(u64, Option<usize>)>,
+    /// Each marked-content sequence, and each form and image drawn with a group of its own, in order:
+    /// its mark and the layer (index into [`Ocgs::list`]) its art goes to. `None`: the layer of the
+    /// art round it.
+    pub tags: Vec<(Mark, Option<usize>)>,
     /// The groups of [`Self::tags`] on hidden layers, in a file read with them off: none of their
     /// art is drawn.
     pub undrawn: HashSet<usize>,
     /// The groups of [`Self::tags`] on hidden layers, whether their art is drawn or not.
     pub hidden: HashSet<usize>,
+    /// The groups of [`Self::hidden`], and those on layers that don't print.
+    pub withheld: HashSet<usize>,
+    /// Those of [`Self::withheld`] that a form or image with a group of its own goes to. Art outside
+    /// the groups beside it isn't put on them.
+    pub withheld_xobjects: HashSet<usize>,
     /// Content was incomplete or a scan limit was reached. No document may be returned from
     /// this scan, since its routing no longer describes every object the interpreter draws.
     pub cut: bool,
@@ -1481,6 +1544,8 @@ pub(crate) struct Walker<'w, 'p> {
     /// How a viewer treats the content of each level of [`Self::visible`]. Told only where that
     /// can differ from how the groups' layers do ([`Ocgs::withholds`]).
     seen: Vec<Seen>,
+    /// The layer the art of each level of [`Self::visible`] goes to (`None`: the page's).
+    layers: Vec<Option<usize>>,
     /// The operators and form bytes read in forms drawn inside hidden content, which only the
     /// reopen check reads ([`Self::reopen_hidden_form`]).
     hidden_ops: usize,
@@ -1590,12 +1655,19 @@ impl<'p> Walker<'_, 'p> {
         self.visible.push(v);
         self.reopen.push(self.reopen_level());
         self.seen.push(self.seen.last().copied().unwrap_or(Seen { shows: true, prints: true }));
+        self.layers.push(self.layers.last().copied().flatten());
     }
 
     fn end(&mut self) {
-        self.visible.pop();
-        self.reopen.pop();
-        self.seen.pop();
+        self.end_past(self.visible.len().saturating_sub(1));
+    }
+
+    /// End the levels past the first `levels`.
+    fn end_past(&mut self, levels: usize) {
+        self.visible.truncate(levels);
+        self.reopen.truncate(levels);
+        self.seen.truncate(levels);
+        self.layers.truncate(levels);
     }
 
     /// The current level is content marked with `dict` (`id`) → how a viewer treats it. A group whose
@@ -1625,8 +1697,8 @@ impl<'p> Walker<'_, 'p> {
     /// The current level is content tagged with `dict` (`id`). In an all-on copy it is drawn
     /// when its enclosing content is and the tag is on, on the layer `layer_on` says is visible
     /// (`None`: the enclosing content's layer).
-    fn reopen_route(&mut self, dict: &Dict<'_>, id: ObjectIdentifier, layer_on: Option<bool>) {
-        let drawn = self.content_visible(dict, Some(id), true);
+    fn reopen_route(&mut self, dict: &Dict<'_>, id: Option<ObjectIdentifier>, layer_on: Option<bool>) {
+        let drawn = self.content_visible(dict, id, true);
         if let Some(top) = self.reopen.last_mut() {
             top.0 &= drawn;
             top.1 = layer_on.or(top.1);
@@ -1719,9 +1791,8 @@ impl<'p> Walker<'_, 'p> {
     /// Whether content marked with the group or membership dictionary `d` (`id`) is on where `on`
     /// tells the groups that are. `expressions`: a membership's visibility expression decides first.
     fn marked_on(&self, d: &Dict<'_>, id: Option<ObjectIdentifier>, on: &dyn Fn(&ObjectIdentifier) -> bool, expressions: bool) -> bool {
-        let membership = id.is_none() || d.get::<Name<'_>>(b"Type").is_some_and(|t| t.as_ref() == b"OCMD");
         match id {
-            Some(id) if !membership => on(&id),
+            Some(id) if !is_membership(d, Some(id)) => on(&id),
             _ => {
                 if expressions && let Some(on) = d.get::<Array<'_>>(b"VE").and_then(|expr| self.visibility_expression(&expr, on, 0)) {
                     return on;
@@ -1744,7 +1815,7 @@ impl<'p> Walker<'_, 'p> {
     fn begin_tagged_content(&mut self, dict: &Dict<'_>, id: ObjectIdentifier) -> Option<usize> {
         let on = self.optional_content_visible(dict, Some(id));
         self.begin(on);
-        let group = self.ocgs.group_of(dict, id, self.xref);
+        let group = self.ocgs.group_of(dict, Some(id), self.xref);
         let seen = self.see(dict, Some(id));
         let group = group.map(|g| seen.map_or(g, |seen| self.ocgs.layer_for(g, seen)));
         // An all-on copy routes every tag to its first group, which claims an open clip or form
@@ -1761,21 +1832,68 @@ impl<'p> Walker<'_, 'p> {
             if self.is_visible() && !routed_on {
                 // Visible membership artwork inherits its enclosing route when the first
                 // member's layer would hide it in the original configuration.
-                self.reopen_route(dict, id, None);
+                self.reopen_route(dict, Some(id), None);
                 return None;
             }
+        }
+        self.route_content(dict, Some(id), group);
+        group
+    }
+
+    /// The art of the current level, marked with `dict` (`id`), goes to the layer of `group`.
+    fn route_content(&mut self, dict: &Dict<'_>, id: Option<ObjectIdentifier>, group: Option<usize>) {
+        if let Some(layer) = self.layers.last_mut() {
+            *layer = group.or(*layer);
         }
         // Art hidden by an enclosing tag can reopen onto this group's visible layer. That is
         // checked where art is drawn, so a tag that draws nothing does not block the reopen.
         let layer_on = self.ocgs.layer_visible(group);
         self.reopen_route(dict, id, Some(layer_on));
+        if !self.ocgs.layer_prints(group) {
+            self.out.withheld.extend(group);
+        }
         if !layer_on {
             self.out.hidden.extend(group);
             if !self.all_on {
                 self.out.undrawn.extend(group);
             }
         }
-        group
+    }
+
+    /// A form or image (its dictionary: `xobject`) that is visible begins here. When it has a group or
+    /// membership dictionary of its own (ISO 32000-1, 8.11.3.3), it is a level: → how many levels are
+    /// round it, for [`Self::end_past`].
+    ///
+    /// Its art stays on the layer of the art round it when that shows and prints as the file does.
+    /// Otherwise it goes to the layer that a tag of its group would put it on, if that one does.
+    fn begin_xobject(&mut self, xobject: &Dict<'_>) -> Option<usize> {
+        let oc = xobject.get::<Dict<'_>>(b"OC")?;
+        let id = xobject.get_ref(b"OC").map(ObjectIdentifier::from);
+        let levels = self.visible.len();
+        self.begin(true);
+        let group = self.ocgs.group_of(&oc, id, self.xref).map(|g| self.ocgs.first_on(&oc, id, g));
+        let layer = group.zip(self.see(&oc, id)).and_then(|(g, seen)| self.xobject_layer(g, seen, is_membership(&oc, id)));
+        if layer.is_some() {
+            self.reopen_claim(self.ocgs.layer_visible(layer));
+            self.route_content(&oc, id, layer);
+            if !self.ocgs.layer_prints(layer) {
+                self.out.withheld_xobjects.extend(layer);
+            }
+        }
+        self.out.tags.push((Mark::xobject(xobject), layer));
+        Some(levels)
+    }
+
+    /// The layer for a form or image of group `g` that is `seen` so, `None` to keep it on the layer of
+    /// the art round it. `membership`: a membership dictionary names the group. Its art stays there
+    /// when only the group's view state would hide it, as tagged art does.
+    fn xobject_layer(&mut self, g: usize, seen: Seen, membership: bool) -> Option<usize> {
+        let round = self.layers.last().copied().flatten();
+        if self.ocgs.layer_shows_as(round, seen) || (membership && !seen.shows) {
+            return None;
+        }
+        let layer = Some(self.ocgs.layer_for(g, seen));
+        layer.filter(|_| self.ocgs.layer_shows_as(layer, seen))
     }
 
     /// Walk a form drawn inside hidden content, which the interpreter leaves out, for art an
@@ -1796,9 +1914,7 @@ impl<'p> Walker<'_, 'p> {
             self.reopen_unsafe |= !complete;
         }
         self.close_frames(frames);
-        self.visible.truncate(levels);
-        self.reopen.truncate(levels);
-        self.seen.truncate(levels);
+        self.end_past(levels);
     }
 
     /// [`Self::reopen_hidden_form`]'s walk: `false` when the form could not be read whole.
@@ -1853,7 +1969,7 @@ impl<'p> Walker<'_, 'p> {
                         if let Some(layer_on) = layer_on {
                             self.reopen_claim(layer_on);
                         }
-                        self.reopen_route(&dict, id, layer_on);
+                        self.reopen_route(&dict, Some(id), layer_on);
                     }
                 }
                 TypedInstruction::BeginMarkedContent(_) => self.begin(true),
@@ -2868,9 +2984,7 @@ impl<'p> Walker<'_, 'p> {
         let d = s.dict();
         if d.get::<Name<'_>>(b"Subtype").as_deref() == Some(b"Image") {
             if self.note_xobject_visibility(d, (true, true)) {
-                self.reopen_drawn();
-                self.paint_image_mask(d, self.state().images.mask);
-                self.drawn_image(s, res);
+                self.walk_image(s, res);
             }
             return;
         }
@@ -2902,11 +3016,7 @@ impl<'p> Walker<'_, 'p> {
         // A form with no resources uses the resources of the enclosing scope.
         let own = d.contains_key(b"Resources").then(|| d.get::<Dict<'_>>(b"Resources").unwrap_or_default());
         let inner = Resources::from_scope(own, res.clone());
-        let mark = d.get::<Dict<'_>>(b"OC");
-        if let Some(oc) = &mark {
-            self.begin(true);
-            self.see(oc, d.get_ref(b"OC").map(ObjectIdentifier::from));
-        }
+        let levels = self.begin_xobject(d);
         let doubted = usize::from(!self.draws_forms());
         self.forms += 1;
         self.save();
@@ -2916,8 +3026,19 @@ impl<'p> Walker<'_, 'p> {
         self.walk_form(data.as_ref(), &inner, d, depth + 1);
         self.doubted_forms -= doubted;
         self.restore();
-        if mark.is_some() {
-            self.end();
+        if let Some(levels) = levels {
+            self.end_past(levels);
+        }
+    }
+
+    /// Follow the image `st`, which is drawn here.
+    fn walk_image(&mut self, st: &Stream<'p>, res: &Resources<'p>) {
+        let levels = self.begin_xobject(st.dict());
+        self.reopen_drawn();
+        self.paint_image_mask(st.dict(), self.state().images.mask);
+        self.drawn_image(st, res);
+        if let Some(levels) = levels {
+            self.end_past(levels);
         }
     }
 
@@ -2956,11 +3077,11 @@ impl<'p> Walker<'_, 'p> {
                         self.begin(true);
                         None
                     };
-                    self.out.tags.push((tag_key(bdc.0.as_ref()), group));
+                    self.out.tags.push((Mark::Tag(tag_key(bdc.0.as_ref())), group));
                 }
                 TypedInstruction::BeginMarkedContent(bmc) => {
                     self.begin(true);
-                    self.out.tags.push((tag_key(bmc.0.as_ref()), None));
+                    self.out.tags.push((Mark::Tag(tag_key(bmc.0.as_ref())), None));
                 }
                 TypedInstruction::EndMarkedContent(_) => self.end(),
                 TypedInstruction::DashPattern(_) | TypedInstruction::ClipNonZero(_) | TypedInstruction::ClipEvenOdd(_) => {
@@ -3074,9 +3195,7 @@ impl<'p> Walker<'_, 'p> {
                 | TypedInstruction::NextLineAndShowText(_)
                 | TypedInstruction::ShowTextWithParameters(_) => self.shown(&op, res, depth, text_clip),
                 TypedInstruction::InlineImage(i) if self.is_visible() && self.note_xobject_visibility(i.0.dict(), (true, true)) => {
-                    self.reopen_drawn();
-                    self.paint_image_mask(i.0.dict(), self.state().images.mask);
-                    self.drawn_image(i.0, res);
+                    self.walk_image(i.0, res);
                 }
                 TypedInstruction::InlineImage(i) => self.reopen_drawn_xobject(i.0.dict()),
                 TypedInstruction::XObject(x) => {
@@ -3450,6 +3569,7 @@ pub(crate) fn walk_page<'w, 'p>(
         visible: vec![],
         reopen: vec![],
         seen: vec![],
+        layers: vec![],
         hidden_ops: 0,
         hidden_content: 0,
         check_reopen,

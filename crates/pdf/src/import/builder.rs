@@ -177,6 +177,7 @@ impl<'p> Builder<'p> {
             route,
             unsure: false,
             marked: vec![],
+            marked_round: vec![],
             nested: 0,
             image_scope: None,
             white_images: false,
@@ -291,6 +292,7 @@ impl<'p> Builder<'p> {
         self.mask = None;
         self.masked = Default::default();
         self.marked.clear();
+        self.marked_round.clear();
         self.actual = Default::default();
         (self.scan, self.tag_at, self.aligned, self.paint_at) = (scan, 0, true, 0);
         if self.scan.incomplete_indexed_images {
@@ -403,9 +405,24 @@ impl<'p> Builder<'p> {
 
     /// The layer that art drawn in no optional content group goes to when the clip or form round it
     /// ends: that of `group`, the frame's own, or the current one, so that it keeps its place among
-    /// the art there. Not a hidden one, which would hide it: then it stays outside the groups.
+    /// the art there. Not a hidden one, which would hide it, nor one of [`Scan::withheld_xobjects`]:
+    /// then it stays outside the groups.
     fn shown_group(&self, group: Option<usize>) -> Option<usize> {
-        group.or_else(|| self.current_group()).filter(|g| !self.hides(*g))
+        group.or_else(|| self.current_group()).filter(|g| !self.hides(*g) && !self.scan.withheld_xobjects.contains(g))
+    }
+
+    /// The group that art kept in one object goes to, drawn in the groups `drawn`: `group`, the
+    /// frame's own, or the current one unless it is hidden. When that is one of
+    /// [`Scan::withheld_xobjects`], it is the first one that shows and prints, if there is one, so a
+    /// form or image that doesn't print keeps no art beside it out of prints.
+    fn whole_group(&self, group: Option<usize>, drawn: &[Option<usize>]) -> Option<usize> {
+        let group = group.or_else(|| self.current_group().filter(|g| !self.hides(*g)));
+        if group.is_some_and(|g| self.scan.withheld_xobjects.contains(&g))
+            && let Some(printed) = drawn.iter().find(|g| g.is_none_or(|g| g != UNSORTED && !self.scan.withheld.contains(&g)))
+        {
+            return *printed;
+        }
+        group
     }
 
     /// Does the layer of `group` hide its art? Art whose group can't be told goes to a hidden layer.
@@ -732,6 +749,7 @@ impl<'p> Builder<'p> {
         let group = f.group;
         // Where art that no group marks goes, on its own or as the frame.
         let rest = self.shown_group(group);
+        let whole = self.whole_group(group, &f.child_groups);
         let node = match f.kind {
             FrameKind::Root => None,
             FrameKind::Skip => {
@@ -760,7 +778,7 @@ impl<'p> Builder<'p> {
                     // A rectangle around all of its art (a form's box) clips nothing.
                     art.for_each(|(c, g)| self.emit_in(c, g));
                 } else {
-                    self.pop_clip(*clip, art.collect(), group.or(rest));
+                    self.pop_clip(*clip, art.collect(), whole);
                 }
                 None
             }
@@ -885,7 +903,7 @@ impl<'p> Builder<'p> {
             }
         };
         if let Some(n) = node {
-            self.emit_in(Arc::new(n), group.or(rest));
+            self.emit_in(Arc::new(n), whole);
         }
     }
 
@@ -914,8 +932,10 @@ impl<'p> Builder<'p> {
             self.warn(LAYERS_CLIPPED_TOGETHER);
             let (hidden, shown): (Vec<_>, Vec<_>) = art.into_iter().partition(|(_, g)| g.is_some_and(|g| self.hides(g)));
             hidden.into_iter().for_each(|(n, g)| self.emit_in(n, g));
-            if let Some(&(_, group)) = shown.first() {
-                let node = self.clipped_art(clip, shown.into_iter().map(|(n, _)| n).collect());
+            let (shown, groups): (Vec<_>, Vec<_>) = shown.into_iter().unzip();
+            if let Some(&first) = groups.first() {
+                let group = first.and_then(|g| self.whole_group(Some(g), &groups));
+                let node = self.clipped_art(clip, shown);
                 self.emit_in(node, group);
             }
             return;
