@@ -1,0 +1,5 @@
+# Transform after Rasterize of type and of nested images in groups
+
+In a group or layer with geometry effects of its own, a Transform effect listed after a Rasterize effect of type turns and scales the image that Rasterize makes, as it does for a path. This holds for type whose characters are one run. The characters can have a fill and a stroke, and the object can add fills when nothing in the type draws a stroke. It also holds for a path or type whose image holds another placed image, as in Rasterize, Transform, Rasterize, Transform, when the inner Transform effects make no copies and do not cancel out.
+
+These still make the image from the reshaped outlines: type with several runs, a stroke that the object adds to painted characters, a stroke around letters with overlapping contours, inline graphics, color glyphs or a painted frame, and type in a group with a Pathfinder effect. So do placed images, live objects, and strokes whose own effects are cut to their outline, as with Create Clipping Mask.

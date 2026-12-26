@@ -5,8 +5,9 @@
 //! path before that Transform effect, on a pixel grid that the Transform effect turns and scales with it
 //! ([`crate::rasterize_stage`]). [`drawn_container`] keeps that map with each such path while the
 //! group's effects run, and then gives the path back in the coordinates of its image, with the map as
-//! Transform effects after the Rasterize effect. If those places cannot be applied, it evaluates
-//! the container again without places.
+//! Transform effects after the Rasterize effect. Type whose outlines make one path is such a path too
+//! ([`place_type_members`]). If those places cannot be applied, it evaluates the container again
+//! without places.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -15,7 +16,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Vec2};
 use serde_json::json;
-use vectorcraft_doc::color::Paint;
+use vectorcraft_doc::color::{BlendMode, Paint};
 use vectorcraft_doc::live::undoing_failed_work;
 use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeId, NodeKind};
 
@@ -23,8 +24,9 @@ use crate::GeomContext;
 use crate::distort::TransformOptions;
 use crate::geometry::Budget;
 use crate::reshape::{
-    applied_own_effects, art_cost, has_own_effects_art, has_transform_art, image_alone, keep_outlined_stroke, leaf_geometry, only_path,
-    places_no_image, places_own_image, reshape_path_alone,
+    applied_own_effects, art_cost, art_stage_maps_within, as_art, copied_container_raster_at, has_own_effects_art, has_painted_type_frame,
+    has_transform_art, image_alone, keep_outlined_stroke, later_effects_of, leaf_geometry, only_path, places_no_image, places_own_image,
+    reshape_path_alone,
 };
 
 /// The hidden effect that holds a path's image map and the index of its image in [`Placement`]. No pass
@@ -44,8 +46,36 @@ struct Place {
 
 /// The raster effects and the fills and strokes of a path in the coordinates of its image.
 struct Look {
+    /// The images inside this one, the innermost first: the raster effects of each, and the map from
+    /// its coordinates to those of the next.
+    inner: Vec<(Vec<Effect>, Affine)>,
     effects: Vec<Effect>,
     items: Vec<AppearanceItem>,
+}
+
+impl Look {
+    /// The map from the coordinates of the innermost image to those of the outermost one.
+    fn inside(&self) -> Affine {
+        self.inner.iter().fold(Affine::IDENTITY, |map, (_, next)| *next * map)
+    }
+
+    /// The raster effects of all the images, in the order they are listed.
+    fn raster_effects(&self) -> Vec<Effect> {
+        self.inner.iter().flat_map(|(effects, _)| effects).chain(&self.effects).cloned().collect()
+    }
+
+    /// The effects that make the images and take the outermost one to its place, where `map` takes the
+    /// path of the innermost one. `None` when a map cannot be applied.
+    fn placed_effects(&self, map: Affine) -> Option<Vec<Effect>> {
+        let mut effects = vec![];
+        for (own, next) in &self.inner {
+            effects.extend(own.iter().cloned());
+            effects.extend(crate::distort::pinned_transforms(*next, false)?);
+        }
+        effects.extend(self.effects.iter().cloned());
+        effects.extend(crate::distort::pinned_transforms(map * self.inside().inverse(), false)?);
+        Some(effects)
+    }
 }
 
 /// The images shared by placed paths and their copies during container evaluation.
@@ -55,6 +85,8 @@ struct Placement {
     list: Vec<(NodeId, Rc<Look>)>,
     /// How many placed paths each object has, including copies.
     counts: HashMap<NodeId, usize>,
+    /// How many objects [`place_type_members`] has made of type, each type it tried counted as one more.
+    type_objects: u64,
     refused: bool,
 }
 
@@ -136,11 +168,13 @@ pub(crate) fn without_places<T>(f: impl FnOnce() -> T) -> T {
 /// the Rasterize effect makes, as it does for the path outside the group. The Transform effects of the
 /// groups around the path then move that image too, and their other geometry effects reshape the path that
 /// the image is made of, on the pixel grid of its place. In the art such a path is the one the image is
-/// made of, with Transform effects after its raster effects that take it to its place. Text, images, live
-/// objects, the pieces of a Pathfinder effect and opacity masks are as in [`crate::evaluate_container`],
-/// and so are paths with a geometry effect on a fill or stroke that they do not place an image of, paths
-/// whose image holds another placed image, strokes whose own effects are cut to their outline, and objects
-/// whose own placement flattens a path or exceeds [`MAX_IMAGES`].
+/// made of, with Transform effects after its raster effects that take it to its place. When that image is
+/// made of one that an earlier Transform effect places once, the path has the effects of both. Type whose
+/// outlines make one path ([`type_path`]) is drawn as that path. Other type, images, live objects, the
+/// pieces of a Pathfinder effect and opacity masks are as in [`crate::evaluate_container`], and so are
+/// paths with a geometry effect on a fill or stroke that they do not place an image of, paths whose image
+/// holds several others, strokes whose own effects are cut to their outline, and objects whose own
+/// placement flattens a path or exceeds [`MAX_IMAGES`].
 /// The whole container is evaluated without places if its effects prevent a placement, a place is
 /// missing, or any object ends up with more than [`MAX_IMAGES`] placed paths.
 pub fn drawn_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
@@ -320,8 +354,7 @@ pub(crate) fn follow(n: &mut Node, map: Affine) {
 fn put_in_place(leaf: &mut Node) -> bool {
     let Some(effect) = leaf.appearance.effects.iter().find(|e| e.id == PLACED) else { return false };
     let Some(place) = place_of(leaf.id, effect) else { return false };
-    let Some(transforms) = crate::distort::pinned_transforms(place.map, false) else { return false };
-    leaf.appearance.effects.retain(|e| e.id != PLACED);
+    let Some(effects) = place.look.placed_effects(place.map) else { return false };
     leaf.transform(place.map.inverse(), true);
     let items = &mut leaf.appearance.items;
     let made = &place.look.items;
@@ -342,7 +375,7 @@ fn put_in_place(leaf: &mut Node) -> bool {
             }
         }
     }
-    leaf.appearance.effects = place.look.effects.iter().cloned().chain(transforms).collect();
+    leaf.appearance.effects = effects;
     true
 }
 
@@ -351,14 +384,152 @@ fn put_in_place(leaf: &mut Node) -> bool {
 /// images and of what else `n` draws ([`crate::placed_image_group`]), each image a path that names its
 /// place. `None` when they place none, or one of an object that [`drawn_container`] leaves out.
 pub(crate) fn placed_images_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    let leaf = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
-    if !leaf || !keeps_places() || n.projection().is_some() {
+    if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+        return None;
+    }
+    counted_images(n, |left| images_in(doc, n, left))
+}
+
+/// What `make` makes of the images of `n` with the room it is given, those images counted. `None`, with
+/// the work of `make` taken back, when places are not kept, for an object in perspective, and when
+/// `make` gives nothing.
+fn counted_images(n: &Node, make: impl FnOnce(&mut Room) -> Option<Node>) -> Option<Node> {
+    if !keeps_places() || n.projection().is_some() {
         return None;
     }
     let mut left = Room { images: MAX_IMAGES, geometry: Budget::EFFECTS };
-    let art = try_placement(|| images_in(doc, n, &mut left).ok_or(())).ok()?;
+    let art = try_placement(|| make(&mut left).ok_or(())).ok()?;
     count_places([(n.id, MAX_IMAGES - left.images)]);
     Some(art)
+}
+
+/// Can type `n` place an image: does it list a Rasterize effect and have one run of characters, without
+/// inline graphics or a painted frame, which are drawn beside its characters?
+fn may_place_type(n: &Node) -> bool {
+    let NodeKind::Text(t) = &n.kind else { return false };
+    n.appearance.effects.iter().any(|e| e.visible && e.id == crate::RASTERIZE)
+        && t.runs.iter().all(|r| r.inline.is_none())
+        && t.runs.iter().filter(|r| !r.text.is_empty()).count() == 1
+        && !has_painted_type_frame(n)
+}
+
+/// Is the group or layer `n` evaluated as a whole, so that [`place_type_members`] leaves it as it is:
+/// live objects, 3D effects, Pathfinder effects, compound shapes, Shaper groups, and containers whose
+/// copies carry raster effects?
+fn drawn_whole(n: &Node) -> bool {
+    vectorcraft_doc::live::is_live(n)
+        || crate::has_solid(n)
+        || crate::has_revolve(n)
+        || crate::has_pathfinder(n)
+        || n.extras().compound_shape
+        || n.extras().shaper.is_some()
+        || copied_container_raster_at(n).is_some()
+}
+
+/// Make the type among the members of `n`, a container being evaluated for [`drawn_container`], and of the
+/// groups and layers in it the paths of the images that its Transform effects place ([`type_images_art`]),
+/// before the other type is outlined. A clipping path stays as it is, and so does the type left once
+/// [`crate::SYMBOL_ART_MAX_NODES`] objects are made.
+pub(crate) fn place_type_members(doc: Option<&Document>, n: &mut Node) {
+    if !keeps_places() {
+        return;
+    }
+    if let (Some(members), Some(children)) = (members_with_placed_type(doc, n), n.children_mut()) {
+        *children = members;
+    }
+}
+
+/// The members of `n` with the type that [`place_type_members`] replaces, `None` when there is none.
+fn members_with_placed_type(doc: Option<&Document>, n: &Node) -> Option<Vec<Arc<Node>>> {
+    let children = n.children()?;
+    let mut members = None;
+    for (i, c) in children.iter().enumerate().skip(usize::from(n.clips())) {
+        if let Some(art) = with_placed_type(doc, c) {
+            members.get_or_insert_with(|| children.clone())[i] = Arc::new(art);
+        }
+    }
+    members
+}
+
+/// The member `n` as [`place_type_members`] draws it, `None` when it stays as it is.
+fn with_placed_type(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    if !n.visible {
+        return None;
+    }
+    if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+        if !may_place_type(n) || !has_type_room() {
+            return None;
+        }
+        let art = type_images_art(doc, n);
+        let made = art.as_ref().map_or(0, Node::count_with_masks);
+        PLACES.with_borrow_mut(|places| {
+            if let Some(places) = places {
+                places.type_objects = places.type_objects.saturating_add(made as u64 + 1);
+            }
+        });
+        return art;
+    }
+    if drawn_whole(n) {
+        return None;
+    }
+    let _later = later_effects_of(n);
+    let members = members_with_placed_type(doc, n)?;
+    let mut n = n.clone();
+    *n.children_mut()? = members;
+    Some(n)
+}
+
+/// Can [`place_type_members`] make more objects?
+fn has_type_room() -> bool {
+    PLACES.with_borrow(|places| places.as_ref().is_some_and(|places| places.type_objects < crate::SYMBOL_ART_MAX_NODES))
+}
+
+/// [`placed_images_art`] for type `n`, a group marked as its outlines. Also `None` when its outlines do
+/// not make one path ([`type_path`]).
+fn type_images_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    let mut art = counted_images(n, |left| {
+        if !vectorcraft_doc::live::counts_work() {
+            return images_in(doc, n, left);
+        }
+        let added = |art: &Option<Node>| art.as_ref().map_or(0, |art| art.count_with_masks().saturating_sub(n.count_with_masks()));
+        vectorcraft_doc::live::charging_unreserved(|| images_in(doc, n, left), added).flatten()
+    })?;
+    {
+        let mut extras = art.extras_mut();
+        extras.type_outlines = true;
+        // An object in an Intertwine group is raised with its art.
+        (extras.intertwine, extras.intertwine_tiers) = (n.extras().intertwine.clone(), n.extras().intertwine_tiers.clone());
+    }
+    Some(art)
+}
+
+/// The art of type, a group whose pieces all have one outline, as one path. One drawn piece keeps its
+/// fills and strokes. The fills of several drawn pieces are in their paint order, and `None` when one
+/// of them draws a stroke. Pieces that draw nothing are left out. `None` for other art, such as that of
+/// several runs, which group effects reshape one by one.
+fn type_path(art: &Node) -> Option<Node> {
+    let mut pieces = art.children()?.iter();
+    let first = pieces.next()?;
+    let shape = leaf_geometry(first)?;
+    if !pieces.all(|c| leaf_geometry(c).is_some_and(|other| other == shape)) {
+        return None;
+    }
+    let mut drawn = vec![];
+    for c in art.children()? {
+        if c.extras().mask.is_some() || !c.appearance.effects.is_empty() || c.opacity < 1.0 || c.blend != BlendMode::Normal {
+            return None;
+        }
+        if c.appearance.items.iter().any(crate::draws) {
+            drawn.push(c);
+        }
+    }
+    let (first, rest) = drawn.split_first()?;
+    if !rest.is_empty() && drawn.iter().any(|c| c.appearance.items.iter().any(|i| !i.is_fill() && crate::draws(i))) {
+        return None;
+    }
+    let mut leaf = Node::clone(first);
+    leaf.appearance.items.extend(rest.iter().flat_map(|c| c.appearance.items.iter().cloned()));
+    Some(leaf)
 }
 
 /// What is left for the images of all the fills and strokes of one path.
@@ -404,6 +575,8 @@ fn images_in(doc: Option<&Document>, n: &Node, left: &mut Room) -> Option<Node> 
             made.push(Arc::new(images_in(doc, c, left)?));
         } else if has_own_effects_art(c) {
             made.push(Arc::new(applied_own_effects(doc, c)?));
+        } else if matches!(c.kind, NodeKind::Text(_)) {
+            return None;
         } else {
             made.push(c.clone());
         }
@@ -415,35 +588,25 @@ fn images_in(doc: Option<&Document>, n: &Node, left: &mut Room) -> Option<Node> 
 
 /// `n`, whose Transform effects at `at` place an image of it ([`crate::rasterize_stage`]), as a path in
 /// each place, the lowest first. `None` when any placement flattens the path, so the group takes the
-/// object's art with its flattened geometry. Also `None` when the image is not of one path, when it
-/// holds other placed images, and past `left`.
+/// object's art with its flattened geometry. Also `None` when the image is not of one path
+/// ([`image_art`]), and past `left`.
 fn images_of(doc: Option<&Document>, n: &Node, at: &[usize], left: &mut Room) -> Option<Vec<Arc<Node>>> {
     if left.images == 0 {
         return None;
     }
     let stage = crate::staged(n, at);
-    let nested = crate::rasterize_stage(&stage).is_some() || crate::placed_image_group(&stage).is_some();
-    let reshaped_items = stage.appearance.items.iter().any(|i| crate::draws(i) && crate::has_geometry(i.effects()));
-    if nested || reshaped_items || places_no_image(&stage) || has_transform_art(&stage) {
+    if !may_place(&stage) {
         return None;
     }
-    let (path, _) = leaf_geometry(&stage)?;
-    let ctx = GeomContext { doc, ..GeomContext::of(&stage) };
-    let geometry = |fx: &[Effect]| crate::apply_geometry_carrying(fx, &path, path.bounds().unwrap_or_default(), &ctx);
-    let maps = crate::raster::stage_maps_within(n, at, &geometry, left.images)?;
-    if maps.iter().any(|m| m.determinant().abs() <= 1e-12) {
-        return None;
-    }
+    let maps = image_maps(doc, &stage, n, at, left.images)?;
     if !places_fit([(n.id, MAX_IMAGES - left.images + maps.len())]) {
         return None;
     }
 
-    let mut art = applied_own_effects(doc, &stage)?;
+    let ImageArt { path: mut leaf, inner, effects } = image_art(doc, &stage)?;
     // Reshaping raises the budget to fit the input path.
-    let budget = left.take(maps.len(), art_cost(&art))?;
+    let budget = left.take(maps.len(), art_cost(&leaf))?;
     let one = maps.len() == 1;
-    let effects = std::mem::take(&mut art.appearance.effects);
-    let mut leaf = only_path(art)?;
     // Placement maps the current outline without rebuilding live shapes.
     match &mut leaf.kind {
         NodeKind::Path { live, .. } => *live = None,
@@ -457,16 +620,18 @@ fn images_of(doc: Option<&Document>, n: &Node, at: &[usize], left: &mut Room) ->
         _ => {}
     }
     leaf.extras_mut().image_marks = None;
-    let look = Rc::new(Look { effects, items: leaf.appearance.items.clone() });
+    let look = Rc::new(Look { inner, effects, items: leaf.appearance.items.clone() });
+    let inside = look.inside();
     let place = |map: Affine| {
         if !keeps_places() {
             return None;
         }
+        let map = map * inside;
         // The strokes of the image scale with it.
         let transforms = crate::distort::pinned_transforms(map, true)?;
         let mut placed = reshape_path_alone(leaf.clone(), &transforms, budget, doc)?;
         left.spend(art_cost(&placed))?;
-        placed.appearance.effects = look.effects.clone();
+        placed.appearance.effects = look.raster_effects();
         if one {
             let turn = map.with_translation(Vec2::ZERO);
             crate::raster::follow_contents(&mut placed.appearance.effects, turn, Affine::IDENTITY, n.id.0);
@@ -475,6 +640,90 @@ fn images_of(doc: Option<&Document>, n: &Node, at: &[usize], left: &mut Room) ->
         Some(Arc::new(placed))
     };
     maps.into_iter().map(place).collect()
+}
+
+/// The path that an image is made of and the images inside that image ([`Look`]).
+struct ImageArt {
+    path: Node,
+    inner: Vec<(Vec<Effect>, Affine)>,
+    effects: Vec<Effect>,
+}
+
+/// Can `stage`, an object without the Transform effects that place its image ([`crate::staged`]), give
+/// the one path of [`image_art`]? Checked before anything is made of it.
+fn may_place(stage: &Node) -> bool {
+    if crate::placed_image_group(stage).is_some() {
+        return true;
+    }
+    let reshaped_items = stage.appearance.items.iter().any(|i| crate::draws(i) && crate::has_geometry(i.effects()));
+    crate::rasterize_stage(stage).is_none() && !reshaped_items && !places_no_image(stage) && !has_transform_art(stage)
+}
+
+/// Does an object or character stroke need a glyph boundary different from its fill path?
+fn type_stroke_differs(stage: &Node, text: &vectorcraft_doc::TextObject) -> bool {
+    let object_stroke = stage.appearance.has_drawn_stroke();
+    let run_strokes = text.runs.iter().any(|r| r.style.has_stroke());
+    if !object_stroke && !run_strokes {
+        return false;
+    }
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), text);
+    layout.glyphs.iter().filter(|g| !g.off_path).chain(&layout.ruby).any(|g| {
+        (object_stroke || text.runs.get(g.run).is_some_and(|r| r.style.has_stroke()))
+            && g.outline.iter().filter(|el| matches!(el, kurbo::PathEl::MoveTo(_))).nth(1).is_some()
+            && crate::stroke_boundary(&g.outline).is_some_and(|boundary| boundary != g.outline)
+    })
+}
+
+/// The art of `stage`, an object without the Transform effects that place its image, as one path with
+/// the raster effects of the image. When `stage` places another image inside that one, once and alone,
+/// the path is in the coordinates of the innermost image. `None` for other art or when an inner map
+/// is identity and cannot separate the raster stages.
+fn image_art(doc: Option<&Document>, stage: &Node) -> Option<ImageArt> {
+    if let Some(group) = crate::placed_image_group(stage) {
+        let [image] = &group.children()?[..] else { return None };
+        let at = crate::rasterize_stage(image)?;
+        let inside = crate::staged(image, &at);
+        let maps = image_maps(doc, &inside, image, &at, 1)?;
+        let [map] = maps[..] else { return None };
+        // An identity Transform does not separate raster stages.
+        if map == Affine::IDENTITY {
+            return None;
+        }
+        let mut art = image_art(doc, &inside)?;
+        let own = std::mem::replace(&mut art.effects, group.appearance.effects.clone());
+        art.inner.push((own, map));
+        return Some(art);
+    }
+    if !may_place(stage) {
+        return None;
+    }
+    let (path, effects) = if let NodeKind::Text(text) = &stage.kind {
+        if type_stroke_differs(stage, text) {
+            return None;
+        }
+        let art = as_art(doc, stage, None)?;
+        (type_path(&art)?, art.appearance.effects.clone())
+    } else {
+        let mut art = applied_own_effects(doc, stage)?;
+        let effects = std::mem::take(&mut art.appearance.effects);
+        (only_path(art)?, effects)
+    };
+    Some(ImageArt { path, inner: vec![], effects })
+}
+
+/// The maps by which the Transform effects at `at` of `n` place its image, at most `most`, the lowest
+/// first. `stage` is `n` without them. `None` past `most`, when a map flattens the image, and for an
+/// object that is neither a path nor type.
+fn image_maps(doc: Option<&Document>, stage: &Node, n: &Node, at: &[usize], most: usize) -> Option<Vec<Affine>> {
+    let maps = if matches!(stage.kind, NodeKind::Text(_)) {
+        art_stage_maps_within(doc, stage, n, at, most)?
+    } else {
+        let (path, _) = leaf_geometry(stage)?;
+        let ctx = GeomContext { doc, ..GeomContext::of(stage) };
+        let geometry = |fx: &[Effect]| crate::apply_geometry_carrying(fx, &path, path.bounds().unwrap_or_default(), &ctx);
+        crate::raster::stage_maps_within(n, at, &geometry, most)?
+    };
+    maps.iter().all(|m| m.determinant().abs() > 1e-12).then_some(maps)
 }
 
 #[cfg(test)]
@@ -918,6 +1167,166 @@ mod tests {
                 assert_near(placed(top, (30.0, 18.0)), (30.0, 18.0), "the original");
             }
         }
+    }
+
+    /// The image that a Transform effect makes of a placed image keeps both pixel grids in a group: the path
+    /// has the effects of both images, and the Transform effects take it to its place together.
+    #[test]
+    fn an_image_of_a_placed_image_keeps_the_place_of_both() {
+        let shadow = fx("stylize.dropShadow", json!({"x": 0, "y": 0, "blur": 2}));
+        let list = |copies: usize| {
+            let turn = transform(json!({"rotate": 90, "copies": copies}));
+            vec![fx(crate::RASTERIZE, json!({})), turn, shadow.clone(), fx(crate::RASTERIZE, json!({})), transform(json!({"scaleH": 200}))]
+        };
+        for (what, own, on_item) in [("the object's", list(0), vec![]), ("its own", vec![], list(0))] {
+            let g = group(json!({"moveH": 5}), own, fill(), on_item);
+            let art = drawn_container(None, &g).unwrap();
+            let made = paths(&art);
+            let [image] = made.as_slice() else { panic!("{what}: {} paths", made.len()) };
+            let want = [crate::RASTERIZE, "distort.transform", "stylize.dropShadow", crate::RASTERIZE, "distort.transform"];
+            assert_eq!(ids(image), want, "{what}");
+            assert_near(image.geometric_bounds().unwrap().origin(), (10.0, 10.0), what);
+            // The right side of the path is its top once turned, and its top its left side, which the second
+            // Transform effect takes twice as far from the center.
+            assert_near(placed(image, (30.0, 18.0)), (25.0, 8.0), what);
+            assert_near(placed(image, (20.0, 10.0)), (9.0, 18.0), what);
+        }
+        // An image that holds several places of another one is made of the reshaped path.
+        let art = drawn_container(None, &group(json!({"moveH": 5}), list(1), fill(), vec![])).unwrap();
+        assert_eq!(images_placed(&art), 0);
+        assert!(!paths(&art).is_empty());
+    }
+
+    #[test]
+    fn canceling_inner_transforms_decline_nested_image_placement() {
+        for (second_move, can_place) in [(-20, false), (-10, true)] {
+            let effects = vec![
+                fx(crate::RASTERIZE, json!({})),
+                transform(json!({"moveH": 20})),
+                transform(json!({"moveH": second_move})),
+                fx(crate::RASTERIZE, json!({})),
+            ];
+            let g = group(json!({"moveH": 5}), effects, fill(), vec![]);
+            let stage = &g.children().unwrap()[0];
+            assert!(crate::placed_image_group(stage).is_some());
+            assert_eq!(image_art(None, stage).is_some(), can_place, "{second_move}");
+        }
+    }
+
+    /// Type with the effects `effects` whose runs are the letters `runs` with their fills.
+    fn typed(runs: &[(&str, Paint)], effects: Vec<Effect>) -> Node {
+        use vectorcraft_doc::{CharStyle, TextObject, TextRun};
+
+        let style = |fill: &Paint| CharStyle { size: 40.0, fill: fill.clone(), stroke: Paint::None, ..Default::default() };
+        let mut t = TextObject::point(craft_geom::Point::new(10.0, 60.0), "", CharStyle::default());
+        t.runs = runs.iter().map(|(text, fill)| TextRun::new(*text, style(fill))).collect();
+        let mut n = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+        n.appearance.effects = effects;
+        n
+    }
+
+    /// Type whose characters make one path keeps the place of its image, in a group in the group too: the
+    /// path has the outline of the type, its fills and its Rasterize effect.
+    #[test]
+    fn type_with_one_look_keeps_the_place_of_its_image() {
+        let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let list = || vec![fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 90}))];
+        let one = typed(&[("HI", red)], list());
+        let mut filled = one.clone();
+        filled.appearance.items = vec![AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0))))];
+        let cases = [("one run", one, 1), ("a fill of its own", filled, 2)];
+        for (what, n, fills) in cases {
+            let outlines = crate::outline_text(&n).unwrap();
+            let b = outlines.geometric_bounds().unwrap();
+            for nested in [false, true] {
+                let member = if nested { Node::group(NodeId(3), vec![Arc::new(n.clone())]) } else { n.clone() };
+                let mut g = Node::group(NodeId(2), vec![Arc::new(member)]);
+                g.appearance.effects = vec![transform(json!({"moveH": 5}))];
+                let art = drawn_container(None, &g).unwrap();
+                let made = paths(&art);
+                let [image] = made.as_slice() else { panic!("{what}: {} paths", made.len()) };
+                assert_eq!(ids(image), [crate::RASTERIZE, "distort.transform"], "{what}");
+                assert_eq!(image.appearance.items.iter().filter(|i| crate::draws(i)).count(), fills, "{what}");
+                let made = image.geometric_bounds().unwrap();
+                assert_near(made.origin(), (b.x0, b.y0), what);
+                assert_near((made.x1, made.y1).into(), (b.x1, b.y1), what);
+                let center = b.center();
+                assert_near(placed(image, (center.x, center.y)), (center.x + 5.0, center.y), what);
+                // Its right side is above the center once turned.
+                assert_near(placed(image, (b.x1, center.y)), (center.x + 5.0, center.y - b.width() / 2.0), what);
+            }
+        }
+    }
+
+    /// Type whose outlines do not make one path, and type past the image limit, rasterizes its reshaped
+    /// outlines, and a path beside it keeps the place of its image.
+    #[test]
+    fn type_with_several_looks_rasterizes_its_reshaped_outlines() {
+        let [red, blue] = [(1.0, 0.0), (0.0, 1.0)].map(|(r, b)| Paint::solid(Color::rgb(r, 0.0, b)));
+        let list = |copies: usize| vec![fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 90, "copies": copies}))];
+        let cases = [
+            ("two fills", typed(&[("H", red.clone()), ("I", blue)], list(0))),
+            ("two runs with one fill", typed(&[("H", red.clone()), ("I", red.clone())], list(0))),
+            ("an unpainted letter between two", typed(&[("H", red.clone()), ("I", Paint::None), ("H", red.clone())], list(0))),
+            ("too many copies", typed(&[("H", red)], list(MAX_IMAGES))),
+        ];
+        for (what, n) in cases {
+            let mut g = group(json!({"moveH": 5}), list(0), fill(), vec![]);
+            Arc::make_mut(&mut g.children_mut().unwrap()[0]).id = NodeId(4);
+            g.children_mut().unwrap().push(Arc::new(n));
+            let art = drawn_container(None, &g).unwrap();
+            let images = carrying(&art, crate::RASTERIZE);
+            let [path, letters] = images.as_slice() else { panic!("{what}: {} images", images.len()) };
+            assert_eq!((path.id, ids(path)), (NodeId(4), vec![crate::RASTERIZE, "distort.transform"]), "{what}");
+            assert_eq!((letters.id, ids(letters)), (NodeId(1), vec![crate::RASTERIZE]), "{what}");
+        }
+    }
+
+    #[test]
+    fn type_pieces_with_a_drawn_stroke_do_not_merge() {
+        let mut run = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        run.appearance.items = vec![fill()];
+        let object_fill = Arc::new(run.clone());
+        run.appearance.items.push(stroke());
+        let run = Arc::new(run);
+        let art = Node::group(NodeId(2), vec![run.clone()]);
+        assert_eq!(type_path(&art).unwrap().appearance.items, run.appearance.items);
+        for pieces in [vec![run.clone(), object_fill.clone()], vec![object_fill, run]] {
+            assert!(type_path(&Node::group(NodeId(2), pieces)).is_none());
+        }
+    }
+
+    #[test]
+    fn type_with_a_separate_stroke_boundary_declines_image_placement() {
+        use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
+
+        let family = "Member Image Stroke Boundary";
+        let mut glyph = shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 600.0));
+        glyph.subpaths.extend(shapes::rectangle(Rect::new(200.0, 200.0, 600.0, 500.0)).subpaths);
+        let info = FileFontInfo {
+            family: family.into(),
+            style: "Regular".into(),
+            postscript: "MemberImageStrokeBoundary-Regular".into(),
+            ascent: 800.0,
+            descent: -200.0,
+            ..Default::default()
+        };
+        let font = build_file_font(&info, &[FileGlyph { ch: 'H', outline: glyph.to_bezpath(), advance: 700.0 }]).unwrap();
+        assert!(FontDb::global().add_font(font) > 0);
+
+        let mut stage = typed(&[("H", Paint::solid(Color::BLACK))], vec![]);
+        let NodeKind::Text(text) = &mut stage.kind else { panic!("type") };
+        text.runs[0].style.font_family = family.into();
+        assert!(image_art(None, &stage).is_some());
+
+        let mut object_stroke = stage.clone();
+        object_stroke.appearance.items.push(stroke());
+        assert!(image_art(None, &object_stroke).is_none());
+
+        let NodeKind::Text(text) = &mut stage.kind else { panic!("type") };
+        text.runs[0].style.stroke = Paint::solid(Color::BLACK);
+        text.runs[0].style.stroke_width = 2.0;
+        assert!(image_art(None, &stage).is_none());
     }
 
     /// The images under `n` that a Transform effect places.

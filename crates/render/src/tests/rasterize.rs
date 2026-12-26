@@ -1840,7 +1840,11 @@ fn a_transform_after_rasterize_moves_the_image_in_a_group_with_geometry_effects(
     ];
     let list = |params: Value| vec![white_raster(), ("distort.transform", params)];
     let turn = list(json!({"rotate": 90}));
+    // The image of a turned image, stretched.
+    let nested: Vec<_> = turn.iter().cloned().chain(list(json!({"scaleH": 150}))).collect();
     let cases = [
+        ("a nested image", doc(triangle(), &nested, 72.0), (5.0, 10.0)),
+        ("a fill's nested image", on_item(doc(triangle(), &nested, 72.0), &[]), (5.0, 10.0)),
         ("a fill", on_item(doc(triangle(), &turn, 72.0), &[]), (10.0, 10.0)),
         ("a stroke", on_item(stroked(&turn), &[]), (12.0, 8.0)),
         ("an object", doc(triangle(), &turn, 72.0), (10.0, 10.0)),
@@ -1862,6 +1866,46 @@ fn a_transform_after_rasterize_moves_the_image_in_a_group_with_geometry_effects(
                 assert!(off < 1e-6, "{name}, {params}: {b:?}, not {want:?}");
             }
         }
+    }
+}
+
+/// The image that a Rasterize effect makes of type turns with the Transform effect after it in a group
+/// with geometry effects as the image of a path of the type's outline does, and Use Preview Bounds
+/// measures it where it is drawn. In a group that only moves it, it is the picture drawn without the
+/// group, moved.
+#[test]
+fn a_transform_after_rasterize_moves_the_image_of_type_in_a_group_with_geometry_effects() {
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    let typed = art_doc(Art::Type, &[vec![white_raster(), ("distort.transform", json!({"rotate": 30}))]]);
+    let l = typed.layers[0].id;
+    let outlines = crate::effects::outline_text(&first(&typed)).unwrap();
+    let Some([outline]) = outlines.children().map(Vec::as_slice) else { panic!("one run") };
+    let mut outlined = typed.clone();
+    let path = Arc::make_mut(&mut outlined.children_mut(Some(l)).unwrap()[0]);
+    path.kind = outline.kind.clone();
+    path.appearance.items = outline.appearance.items.clone();
+    let groups = [
+        ("moved", vec![("distort.transform", json!({"moveH": 5}))]),
+        ("offset", vec![("path.offsetPath", json!({"offset": 2}))]),
+        ("offset and turned", vec![("path.offsetPath", json!({"offset": 2})), ("distort.transform", json!({"rotate": 45}))]),
+    ];
+    for (name, effects) in groups {
+        let grouped = |d: &Document| {
+            let (mut d, id) = in_transform_group(d.clone(), json!({}));
+            d.node_mut(id).unwrap().appearance.effects =
+                effects.iter().map(|(id, params)| Effect { id: (*id).into(), params: params.clone(), visible: true }).collect();
+            (d, id)
+        };
+        let ((typed, id), (outlined_group, _)) = (grouped(&typed), grouped(&outlined));
+        let drawn = draw(&typed, 5.0, 300);
+        assert_same_picture(&drawn, &draw(&outlined_group, 5.0, 300), name);
+        if name == "moved" {
+            let want = Renderer::new().render(&outlined, 300, 300, Affine::scale(5.0) * Affine::translate((5.0, 0.0)), &opts);
+            assert_same_picture(&drawn, &want, "moved, beside the path without a group");
+        }
+        let [b, want] = [&typed, &outlined_group].map(|d| crate::effects::preview::bounds_of(d, &[id], true).unwrap());
+        let off = [b.x0 - want.x0, b.y0 - want.y0, b.x1 - want.x1, b.y1 - want.y1].into_iter().map(f64::abs).fold(0.0, f64::max);
+        assert!(off < 1e-6, "{name}: {b:?}, not {want:?}");
     }
 }
 

@@ -2514,7 +2514,11 @@ fn prepare_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem)
             let _later = crate::raster::LaterGroups::enter(n);
             // What the live members draw and the other members share one total of placed art.
             let _total = PlacedTotal::enter();
-            // The live members with their own effects, then the other members with theirs.
+            // The type that places its image, the live members with their own effects, then the other
+            // members with theirs.
+            if !pathfinder {
+                crate::member_images::place_type_members(doc, &mut m);
+            }
             m = crate::member_images::without_places(|| crate::reshape::outlined_members(doc, &m));
             members_as_drawn(doc, &mut m);
         }
