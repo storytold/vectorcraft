@@ -529,7 +529,9 @@ impl Exporter<'_> {
             let mut v = [0.0; 4];
             match spot_of(doc, s) {
                 _ if !d => {}
-                Some(n) if process_ink(n).is_some() => {
+                // Not at a tint of 0 without plates: a swatch without a solid color would add its
+                // stored color's inks.
+                Some(n) if process_ink(n).is_some() && self.printed_spot(s, d).is_some() => {
                     v = vectorcraft_doc::inks::stop_inks(doc, &cms, &s.color, Some((n, s.tint)), s.plates, self.intent).cmyk;
                 }
                 Some(_) => {

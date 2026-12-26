@@ -428,6 +428,19 @@ fn a_gradient_of_a_plate_named_swatch_without_a_solid_color_keeps_its_stored_col
     }
 }
 
+/// A stop at a tint of 0 on such a swatch adds none of the ink of the color it stores.
+#[test]
+fn a_clear_stop_of_a_plate_named_swatch_without_a_solid_color_adds_no_ink() {
+    let clear = GradientStop { color: ORANGE, ..named_stop("Cyan", 0.5, 0.0) };
+    let stops = vec![gold_stop(0.0, 1.0), clear, GradientStop::new(1.0, Color::cmyk(0.5, 0.25, 0.0, 0.0))];
+    let mut d = named_inks_doc(&["Cyan"], stops, false);
+    let Some(swatch) = d.swatches.iter_mut().find(|w| w.name == "Cyan") else { panic!("the Cyan swatch") };
+    swatch.paint = Paint::None;
+    let text = String::from_utf8_lossy(&pdf(&d, json!({})).bytes).into_owned();
+    assert!(text.contains("[/DeviceN[/Cyan/Magenta/Gold]"), "{text}");
+    assert!(has_tints(&text, "/C1", &[0.0, 0.0, 0.0]), "{text}");
+}
+
 /// Only a process plate's exact name is that plate: a name in another case, and one of every plate or
 /// of none, keep a plate of their own.
 #[test]
