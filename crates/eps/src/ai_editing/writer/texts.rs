@@ -696,10 +696,23 @@ fn end_read_as_none(t: &TextObject) -> bool {
     !closed(&segs) && end < 1.0 - 1e-9 && place_held(place_on(&segs, end)) >= segs.len() as f64 - 0.02
 }
 
-/// The place `v` on a path, a segment's index plus the place in it, as the text document holds it: to
-/// four decimals.
+/// The number `v`, a place on a path (a segment's index plus the place in it) or a point's coordinate
+/// on the canvas, as the text document holds it: to four decimals.
 fn place_held(v: f64) -> f64 {
     (v * 1e4).round() / 1e4
+}
+
+/// Move the points of `path` to where the text document holds them, to four decimals on the canvas,
+/// `placed` taking the path there.
+fn points_as_written(path: &mut PathData, placed: Affine) {
+    let back = placed.inverse();
+    let held = |p: &mut Point| {
+        let at = placed * *p;
+        *p = back * Point::new(place_held(at.x), place_held(at.y));
+    };
+    for a in path.subpaths.iter_mut().flat_map(|sp| sp.anchors.iter_mut()) {
+        [&mut a.p, &mut a.h_in, &mut a.h_out].into_iter().for_each(held);
+    }
 }
 
 /// The places on `segments`, the path of type on a path of kind `kind`, where its start and end
@@ -1607,18 +1620,24 @@ impl TextDoc {
         loses(t, &mut self.resolved, &self.links, self.scripts, styles, self.canvas_scale)
     }
 
-    /// Type `t` as the reader places and spaces it on its path: between its brackets at the places
-    /// written ([`place_held`]), and by the whole number the text document holds for its spacing
-    /// ([`spacing_number`]). Other type, and brackets or spacing that aren't held, as they are.
-    pub(in crate::ai_editing) fn spaced_as_read(&self, t: &TextObject) -> TextObject {
+    /// Type `t` as the reader places and spaces it on its path: the path with its points as written
+    /// on the canvas, to four decimals, `canvas` taking the document there, its brackets at the
+    /// places written ([`place_held`]), and spaced by the whole number the text document holds for
+    /// its spacing ([`spacing_number`]). Area type has its frame's points as written. Point type, and
+    /// brackets or spacing that aren't held, are as they are.
+    pub(in crate::ai_editing) fn spaced_as_read(&self, t: &TextObject, canvas: Affine) -> TextObject {
         let mut read = t.clone();
-        let segs = shape(t).as_ref().and_then(segments);
+        let placed = shape(t).as_ref().and_then(segments);
+        if let (Some(_), TextKind::Area { frame: path } | TextKind::OnPath { path, .. }) = (&placed, &mut read.kind) {
+            points_as_written(path, canvas * t.xf);
+        }
+        let segs = shape(&read).as_ref().and_then(segments);
         if let TextKind::OnPath { start, end, .. } = &mut read.kind {
-            if let Some(segs) = segs {
+            if let (Some(placed), Some(segs)) = (placed, segs) {
                 // Round a closed path a place past the last segment is one on the first turn.
                 let turn = |v: f64| if closed(&segs) { v.rem_euclid(segs.len() as f64) } else { v };
                 let at = |v| crate::import::length_fraction(&segs, turn(place_held(v)), (0.0, 0.0), Affine::IDENTITY);
-                let [from, to] = brackets(&t.kind, &segs).map(at);
+                let [from, to] = brackets(&t.kind, &placed).map(at);
                 *start = from;
                 *end = end.map(|_| to);
             }
@@ -2578,9 +2597,16 @@ mod tests {
         let mut t = TextObject::point(Point::ZERO, "Level", CharStyle::default());
         t.kind = TextKind::OnPath { path, start: 0.100_04, end: Some(0.500_06) };
         t.xf = Affine::IDENTITY;
-        let held = TextDoc::for_setup(&DocSetup::default()).spaced_as_read(&t);
+        let held = TextDoc::for_setup(&DocSetup::default()).spaced_as_read(&t, Affine::IDENTITY);
         let TextKind::OnPath { start, end: Some(end), .. } = held.kind else { panic!("{:?}", held.kind) };
         assert!((start - 0.1).abs() < 1e-5 && (end - 0.500_1).abs() < 1e-5, "{start} {end}");
+        // The path has its points as written on the canvas, here turned up and a tenth of the size.
+        let mut off = t.clone();
+        off.xf = Affine::translate((0.000_4, 0.0));
+        let held = TextDoc::for_setup(&DocSetup::default()).spaced_as_read(&off, Affine::scale_non_uniform(0.1, -0.1));
+        let TextKind::OnPath { path, .. } = held.kind else { panic!("{:?}", held.kind) };
+        let first = off.xf * path.subpaths[0].anchors[0].p;
+        assert!((first.x - 20.0).abs() < 1e-9 && (first.y - 50.0).abs() < 1e-9, "{first:?}");
         // Between brackets, the number is read by the way the path turns there.
         let bent = |far: f64| {
             let mut t = t.clone();
@@ -2594,7 +2620,7 @@ mod tests {
         // A full turn round a closed path, its end bracket at its start, stays one.
         let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(20.0, 20.0, 120.0, 120.0));
         t.kind = TextKind::OnPath { path: square, start: 0.999_95, end: Some(0.999_95) };
-        let held = TextDoc::for_setup(&DocSetup::default()).spaced_as_read(&t);
+        let held = TextDoc::for_setup(&DocSetup::default()).spaced_as_read(&t, Affine::IDENTITY);
         let (from, to) = held.kind.path_span().unwrap();
         assert!((from - 0.999_95).abs() < 1e-3 && to - from > 0.999, "{from} {to}");
     }
@@ -2644,7 +2670,7 @@ mod tests {
             let mut t = TextObject::point(Point::ZERO, "Round", CharStyle { size: 12.0, ..CharStyle::default() });
             t.kind = TextKind::OnPath { path: curve(radius, inside), start: 0.1, end: Some(0.9) };
             (t.path_spacing, t.xf) = (spacing, Affine::scale(scale));
-            let held = TextDoc::for_setup(&DocSetup::default()).spaced_as_read(&t);
+            let held = TextDoc::for_setup(&DocSetup::default()).spaced_as_read(&t, Affine::IDENTITY);
             assert!((held.path_spacing - spacing).abs() > 0.01, "{what}: a whole number moves it: {}", held.path_spacing);
             let (read, _) = saved(&t, Appearance::default());
             let [NodeKind::Text(read)] = read.iter().map(|n| &n.kind).collect::<Vec<_>>()[..] else { panic!("{what}: type: {read:?}") };

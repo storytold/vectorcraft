@@ -1588,12 +1588,16 @@ impl Writer<'_> {
     /// reader makes that comparison once the type is laid out, for as many objects as
     /// [`crate::import::MAX_DASH_CHECKS`], and leaves the drawn look where it fails or none is left. Of the
     /// objects written, only type takes one of those checks: no other object is written with such a
-    /// stroke in its style ([`object_reads`]).
+    /// stroke in its style ([`object_reads`]). Type without room for its look's group and itself isn't
+    /// compared: [`Self::styled_object`] leaves it out.
     fn dashes_read(&mut self, n: &Node, orig: &Node, t: &TextObject) -> bool {
         if !self.may_compare_dashes(orig) {
             return false;
         }
-        let mut live = Node { kind: NodeKind::Text(Box::new(self.texts.spaced_as_read(t))), ..orig.clone() };
+        if !self.has_room(1 + texts::stub_objects(t)) {
+            return true;
+        }
+        let mut live = Node { kind: NodeKind::Text(Box::new(self.texts.spaced_as_read(t, self.canvas))), ..orig.clone() };
         lines_as_written(&mut live);
         let look = || match n.kind {
             NodeKind::Text(_) => vectorcraft_effects::outline_text(n).map(|n| strokes_as_written(&n)),
