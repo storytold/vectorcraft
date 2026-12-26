@@ -1,6 +1,6 @@
 //! Images with dark and light lettering, built here.
 
-use kurbo::{Affine, BezPath, Rect, Shape as _};
+use kurbo::{Affine, BezPath, Point, Rect, Shape as _};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, NodeId};
@@ -249,6 +249,110 @@ fn a_solid_shape_fills_its_convex_hull() {
     ring.extend(kurbo::Circle::new((50.0, 50.0), 10.0).to_path(0.01));
     let corner = BezPath::from_svg("M0 0H60V20H20V60H0Z").unwrap();
     assert_eq!([&disc, &bar, &ring, &corner].map(inks::is_solid_shape), [true, true, false, false]);
+}
+
+#[test]
+fn a_search_for_the_parts_around_letters_that_hits_its_limit_is_reported() {
+    let letter = |x: u32, y: u32| within(20..26, 10..48)(x, y) || within(20..44, 42..48)(x, y);
+    let raster = Raster::from_fn(60, 60, |x, y| if letter(x, y) { WHITE } else { BLACK });
+    let (parts, first) = ink_parts(&raster, 128, false).unwrap();
+    assert_eq!(first, Ink::dark(128));
+    let first_parts = outlines(parts);
+    let read = |work| inks::letters_within(&raster, first, &first_parts, |_| (true, false), work).unwrap();
+    let whole = read(usize::MAX);
+    assert_eq!((whole.groups.len(), whole.limited), (1, false));
+    let cut = read(0);
+    assert_eq!((cut.groups.len(), cut.limited), (0, true));
+}
+
+/// The outline of `text`, `size` points high, with the middle of its box at `at`.
+fn letter_at(s: &mut Session, text: &str, size: f64, at: (f64, f64)) -> BezPath {
+    let g = outlined(s, json!({"x": 40, "y": 100, "text": text, "size": size, "font": "Source Sans 3", "style": "Regular"}));
+    let path = outline_of(s, g);
+    Affine::translate(Point::from(at) - path.bounding_box().center()) * path
+}
+
+/// What is read of `others`, one group of the other ink, beside `first` in the first ink, each with
+/// whether it matches a glyph. Only exact outlines of Source Sans 3 Regular match.
+fn settled(s: &mut Session, first: &[(&BezPath, bool)], others: &[&BezPath]) -> inks::OtherInk {
+    let (img, _) = placed_image(s, &Raster::from_fn(16, 16, |_, _| WHITE).encode_png());
+    let d = &s.doc().unwrap().doc;
+    let n = d.node(NodeId(img)).unwrap();
+    let pieces = |paths: Vec<BezPath>| inks::pieces_of(n, None, 0, paths.into_iter(), &Appearance::default());
+    let mut around = pieces(first.iter().map(|(path, _)| (*path).clone()).collect());
+    for pc in &mut around {
+        pc.other = None;
+    }
+    let read: Vec<bool> = first.iter().map(|(_, read)| *read).collect();
+    let db = FontDb::global();
+    let search = inks::Search { db, d, first: &around, read: &read, script: None, tolerance: 0.0, area: None };
+    let faces = || vec![db.face("Source Sans 3", "Regular").unwrap()];
+    let others = pieces(others.iter().map(|path| (*path).clone()).collect());
+    inks::read(&search, others, inks::Near::left(&[], &[]), touching::Room::new(0), faces).unwrap()
+}
+
+#[test]
+fn nothing_else_is_read_inside_a_matched_letter_of_the_first_ink() {
+    let mut s = session();
+    let around = letter_at(&mut s, "O", 144.0, (300.0, 300.0));
+    let inside = letter_at(&mut s, "T", 36.0, (300.0, 300.0));
+    assert!(!inks::is_solid_shape(&inside));
+    assert_eq!(settled(&mut s, &[(&around, true)], &[&inside]).pieces.len(), 0);
+    assert_eq!(settled(&mut s, &[(&around, false)], &[&inside]).pieces.len(), 1, "the shape around it is no letter");
+    // A badge in the letter holds lettering of its own.
+    let badge = Rect::new(280.0, 280.0, 320.0, 320.0).to_path(0.1);
+    assert_eq!(settled(&mut s, &[(&around, true), (&badge, false)], &[&inside]).pieces.len(), 1);
+}
+
+#[test]
+fn a_matched_letter_inside_one_of_the_other_ink_is_read_instead_of_it() {
+    let mut s = session();
+    let around = letter_at(&mut s, "O", 144.0, (300.0, 300.0));
+    let inside = letter_at(&mut s, "T", 36.0, (300.0, 300.0));
+    let r = settled(&mut s, &[(&inside, true)], &[&around]);
+    assert_eq!((r.pieces.len(), r.hidden.len()), (0, 0));
+    let r = settled(&mut s, &[(&inside, false)], &[&around]);
+    assert_eq!((r.pieces.len(), r.hidden.len()), (1, 0), "the shape in it is no letter");
+    // A solid shape in it is its counter, whether or not it matches a glyph.
+    let counter = Rect::new(290.0, 270.0, 310.0, 330.0).to_path(0.1);
+    for read in [false, true] {
+        let r = settled(&mut s, &[(&counter, read)], &[&around]);
+        assert_eq!((r.pieces.len(), r.hidden.contains(&0)), (1, true), "matched: {read}");
+    }
+}
+
+/// A shape that is no glyph, its box from `x` on.
+fn odd_shape(x: f64) -> BezPath {
+    Affine::translate((x, 300.0)) * BezPath::from_svg("M0 0L50 10L20 20L60 50L10 40Z").unwrap()
+}
+
+#[test]
+fn a_group_is_read_when_half_of_its_letters_match() {
+    let mut s = session();
+    let letter = letter_at(&mut s, "T", 36.0, (300.0, 300.0));
+    let (one, two) = (odd_shape(400.0), odd_shape(500.0));
+    let half = settled(&mut s, &[], &[&letter, &one]);
+    assert_eq!(half.from, [0, 1]);
+    assert!(half.found[1].is_empty(), "no glyph has the shape");
+    assert_eq!(settled(&mut s, &[], &[&letter, &one, &two]).pieces.len(), 0, "one of three matches");
+}
+
+#[test]
+fn a_group_of_bars_or_signs_alone_is_not_read() {
+    let mut s = session();
+    let letter = letter_at(&mut s, "T", 36.0, (300.0, 300.0));
+    let odd = odd_shape(400.0);
+    for (text, solid) in [("I", true), ("&", false)] {
+        let sign = letter_at(&mut s, text, 36.0, (200.0, 300.0));
+        assert_eq!(inks::is_solid_shape(&sign), solid);
+        // Beside a letter it is read, so it does match a glyph.
+        let beside = settled(&mut s, &[], &[&sign, &letter]);
+        assert_eq!(beside.from, [0, 1]);
+        assert!(beside.found[0].iter().flatten().any(|m| text.contains(m.ch)), "{text}");
+        for others in [vec![&sign], vec![&sign, &odd]] {
+            assert_eq!(settled(&mut s, &[], &others).pieces.len(), 0, "{text} and {} more", others.len() - 1);
+        }
+    }
 }
 
 /// The anchors of the first ink leave none for the other, which is then reported and not traced.

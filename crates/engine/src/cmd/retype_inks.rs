@@ -190,6 +190,17 @@ fn parts_in_other_ink(raster: &tr::Raster, ink: Ink, first: &[BezPath]) -> Resul
 /// solid shape ([`is_solid_shape`]), so dots and stems join before this check. `keep` takes whole
 /// parts and reports those that can continue into a wider crop.
 pub(super) fn letters(raster: &tr::Raster, ink: Ink, first: &[BezPath], keep: impl Fn(Rect) -> (bool, bool)) -> Result<Groups> {
+    letters_within(raster, ink, first, keep, AROUND_WORK)
+}
+
+/// [`letters`], with at most `work` steps to find the part around each part ([`around`]).
+pub(super) fn letters_within(
+    raster: &tr::Raster,
+    ink: Ink,
+    first: &[BezPath],
+    keep: impl Fn(Rect) -> (bool, bool),
+    mut work: usize,
+) -> Result<Groups> {
     let limited = || Ok(Groups { limited: true, ..Groups::default() });
     let Some(others) = parts_in_other_ink(raster, ink, first)? else { return limited() };
     if others.is_empty() {
@@ -197,7 +208,6 @@ pub(super) fn letters(raster: &tr::Raster, ink: Ink, first: &[BezPath], keep: im
     }
     let others: Vec<Part> = others.into_iter().map(Part::new).collect();
     let first: Vec<Part> = first.iter().cloned().map(Part::new).collect();
-    let mut work = AROUND_WORK;
     let (Some(held), Some(grounds)) = (around(&first, &others, &mut work)?, around(&others, &first, &mut work)?) else { return limited() };
     let lettered = |part: &Part| part.bounds.height() >= LEAST_HEIGHT && !is_solid_shape(&part.path);
     // One such shape may be an uneven counter: whether the part around it is a glyph tells.
