@@ -239,7 +239,7 @@ fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown,
                 NodeKind::PlacedDocument(p) => {
                     // A prepared document draws the reads it holds.
                     if !doc.prepared_placement(&p.key) {
-                        vectorcraft_doc::placed_document::read_in_active_colors(p);
+                        vectorcraft_doc::placed_document::read_in_active_colors(p, doc.images.get(&p.key));
                     }
                     let (read, scoped_brushes) = p.art_read(Some(doc));
                     read.as_ref().map(|r| (Arc::as_ptr(r) as usize, scoped_brushes)).hash(h);

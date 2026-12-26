@@ -427,6 +427,87 @@ fn a_placed_file_is_read_once_for_each_colors_of_its_inks() {
     }
 }
 
+/// A caller confined to some folders and the person at the keyboard each get reads of their own of a
+/// placed file, in each color settings and whoever placed and drew it first: a linked image outside the
+/// folders shows its stored preview to the confined caller alone.
+#[test]
+fn a_placed_file_is_read_apart_for_callers_that_may_read_different_files() {
+    use vectorcraft_color::cms;
+    use vectorcraft_doc::placed_document::{read, read_cached, read_in_active_colors, unread_links};
+    use vectorcraft_doc::{LinkInfo, PageBox};
+
+    let (dir, other) = (Folder::new("placed-ink-scope"), Folder::new("placed-ink-scope-other"));
+    let (card, outside) = (dir.file("card.vectorcraft"), other.file("outside.png"));
+    card_with_image(&dir, &card, true);
+    write(&outside, &crate::tests_links::png(600, 300, RED));
+    let mut s = session();
+    open(&mut s, &card);
+    crate::tests_links::place(&mut s, &outside);
+    save(&mut s, &card);
+
+    let root = std::path::Path::new(&card).parent().unwrap();
+    let roots = crate::file_access::AutomationRoots::new(&[root], &[]).unwrap().unwrap();
+    let all = [cms::DEVICE_CMYK, cms::GENERIC_CMYK, cms::FOGRA51_CMYK].map(|cmyk| cms::for_document(None, Some(cmyk)));
+    let bytes = std::fs::read(&card).unwrap();
+    let source = || cmd::place::document::source(&card, &bytes, Some(&card), 1, false, PageBox::Crop, "file.place").unwrap();
+    let place = || cms::with_active(all[0].clone(), source);
+    let placed = |source: &cmd::place::document::Source| PlacedDocument {
+        link: LinkInfo { page: Some(1), ..LinkInfo::new(&card) },
+        key: source.key.clone(),
+        bounding: false,
+        page_box: source.page_box,
+        width: source.frame.width(),
+        height: source.frame.height(),
+        xf: craft_geom::Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let unread = |source: &cmd::place::document::Source, i: usize| {
+        cms::with_active(all[i].clone(), || unread_links(&read(&placed(source), &source.blob.bytes).unwrap().doc))
+    };
+    let within = |source: &cmd::place::document::Source, i: usize| crate::file_access::confine(Some(&roots), || unread(source, i));
+
+    let confined = crate::file_access::confine(Some(&roots), place);
+    assert_eq!(within(&confined, 0), 1, "placed by a confined caller");
+    assert_eq!(unread(&confined, 1), 0, "read again by the person");
+    assert_eq!(within(&confined, 1), 1, "and by the confined caller after that");
+
+    let own = place();
+    assert_eq!(unread(&own, 0), 0, "placed by the person");
+    assert_eq!(within(&own, 2), 1, "read again by the confined caller");
+    assert_eq!(unread(&own, 2), 0, "and by the person after that");
+    assert_eq!(within(&own, 0), 1, "the person's read is not the confined caller's");
+
+    // A caller that may not read the file itself is given its art only when its document holds the
+    // file's bytes.
+    let outer = std::path::Path::new(&outside).parent().unwrap();
+    let elsewhere = crate::file_access::AutomationRoots::new(&[outer], &[]).unwrap().unwrap();
+    let p = placed(&own);
+    let shown = |roots, blob| {
+        crate::file_access::confine(Some(roots), || {
+            read_in_active_colors(&p, blob);
+            read_cached(&p).is_some()
+        })
+    };
+    assert!(shown(&roots, None), "its file may be read");
+    assert!(!shown(&elsewhere, None), "its file may not be read");
+    assert!(shown(&elsewhere, Some(&own.blob)), "its document holds the file");
+
+    // The commands of a script that may read the folder alone, each with a gate of its own.
+    let gate = || crate::file_access::ScriptGate {
+        read: crate::file_access::ScriptScope::of_folder(root),
+        write: Default::default(),
+        documents: vec![],
+        held: vec![],
+        linked: Default::default(),
+        also: None,
+    };
+    let script = || crate::file_access::with_script_gate(gate(), place);
+    let [first, again, person] = [script(), script(), place()].map(|source| source.blob.bytes);
+    assert!(!std::sync::Arc::ptr_eq(&first, &own.blob.bytes), "a script's command is not given the person's read");
+    assert!(std::sync::Arc::ptr_eq(&again, &first), "the script's next command is given the script's");
+    assert!(std::sync::Arc::ptr_eq(&person, &own.blob.bytes), "and the person the person's");
+}
+
 #[test]
 fn a_canceled_placement_does_not_cache_art_with_an_unresolved_pdf() {
     use vectorcraft_doc::cancel::{self, CancelToken};

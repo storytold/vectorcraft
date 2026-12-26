@@ -756,8 +756,9 @@ impl<'a> SymbolBoxes<'a> {
 
     /// A copy of the document with the symbols, patterns, images and swatches of its placed files
     /// that are read already, under the names the art of a placed document asks for once an effect
-    /// or a live object expands it. Files are not read for it. `None` when the document holds all of
-    /// them, and while placed documents show as crossed boxes ([`crate::placed_document::Crossed`]).
+    /// or a live object expands it. Only files whose kept reads are all another caller's are read for
+    /// it ([`crate::placed_document::set_read_scope`]). `None` when the document holds all of them,
+    /// and while placed documents show as crossed boxes ([`crate::placed_document::Crossed`]).
     /// Made once, and again after a file is read or a read is let go
     /// ([`crate::placed_document::reads_revision`]), or when the brushed strokes in the symbols and
     /// patterns start or stop naming their file ([`crate::placed_document::BrushOwners`]).

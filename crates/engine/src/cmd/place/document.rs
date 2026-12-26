@@ -32,6 +32,7 @@ use vectorcraft_pdf::CropTo;
 use super::super::fileio;
 use super::super::links::{AlternatePaths, LinkBase, OutputSearch};
 use super::super::{EngineError, NodeId, Result, bad};
+use crate::file_access::ScopeHandle;
 
 /// The largest file placed (bytes).
 pub(crate) const MAX_FILE: usize = 256 << 20;
@@ -442,9 +443,11 @@ fn read_source(
     let shared = shared.map(|f| f.bytes);
     let key = document_key(name, bytes, hash, page, bounding, page_box);
     // Resolving its links depends on where the file is and on what the caller may read, so a hit
-    // needs the same path, and nothing is shared with or from a confined (automation) caller.
+    // needs the same path, nothing is shared with or from a confined (automation) caller, and a
+    // script's command and the person share nothing either (`Remembered::scope`).
     let confined = crate::file_access::current().is_some();
-    let kept = if confined { None } else { lock_memo().iter().find(|m| m.is_of(&key, path)).cloned() };
+    let scope = ScopeHandle::capture_now();
+    let kept = if confined { None } else { lock_memo().iter().find(|m| m.is_of(&key, path, &scope)).cloned() };
     // The same bytes, which the documents that place the file go on sharing.
     let kept_bytes = kept.as_ref().map(|m| m.source.blob.bytes.clone());
     let kept_unread = kept.as_ref().map(|m| m.unread);
@@ -503,11 +506,11 @@ fn read_source(
     if !confined && kept_unread.is_none_or(|kept| unread <= kept) {
         let mut m = lock_memo();
         vectorcraft_doc::cancel::check()?;
-        m.retain(|m| !m.is_of(&s.key, path));
+        m.retain(|m| !m.is_of(&s.key, path, &scope));
         if m.len() >= MEMO_SIZE {
             m.remove(0);
         }
-        m.push(Remembered { path: path.map(str::to_string), inks, unread, source: s.clone() });
+        m.push(Remembered { path: path.map(str::to_string), scope, inks, unread, source: s.clone() });
     }
     Ok(s)
 }
@@ -520,6 +523,8 @@ const MEMO_SIZE: usize = 32;
 struct Remembered {
     /// Where the file is: its links are found from there.
     path: Option<String>,
+    /// What the caller that placed it may read: its linked files were read, or not, by that.
+    scope: ScopeHandle,
     /// The color settings that inks became RGB through, in its art or its preview ([`watch_inks`]).
     inks: Option<InkSource>,
     /// How many of its linked files show their stored previews ([`unread_links`]).
@@ -528,12 +533,13 @@ struct Remembered {
 }
 
 impl Remembered {
-    fn is_of(&self, key: &str, path: Option<&str>) -> bool {
-        self.source.key == key && self.path.as_deref() == path
+    fn is_of(&self, key: &str, path: Option<&str>, scope: &ScopeHandle) -> bool {
+        self.source.key == key && self.path.as_deref() == path && self.scope.same_reads(scope)
     }
 }
 
-/// Files read lately for placing, at most one read of each key and path.
+/// Files read lately for placing, at most one read of each key and path for callers that may read the
+/// same files.
 static MEMO: std::sync::Mutex<Vec<Remembered>> = std::sync::Mutex::new(Vec::new());
 
 fn lock_memo() -> std::sync::MutexGuard<'static, Vec<Remembered>> {

@@ -436,15 +436,12 @@ impl ScopeHandle {
         self.2 == other.2 && self.covers(other) && other.covers(self)
     }
 
-    /// Whether this scope and `other` let the same files be read: the same script gates, reads
-    /// exempt from them in both or in neither, and read roots that each lie inside the other's
-    /// ([`AutomationRoots::same_reads`]). Write roots are not compared.
+    /// Whether this scope and `other` let the same files be read: script gates that let the same
+    /// files be read ([`ScriptGate::same_reads`]), reads exempt from them in both or in neither, and
+    /// read roots that each lie inside the other's ([`AutomationRoots::same_reads`]). Write roots are
+    /// not compared.
     pub fn same_reads(&self, other: &Self) -> bool {
-        let gates = match (&self.1, &other.1) {
-            (None, None) => true,
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            _ => false,
-        };
+        let gates = same_gate_reads(self.1.as_ref(), other.1.as_ref());
         let roots = match (self.roots(), other.roots()) {
             (None, None) => true,
             (Some(a), Some(b)) => Arc::ptr_eq(&a, &b) || a.same_reads(&b),
@@ -490,6 +487,22 @@ impl ScopeHandle {
     }
 }
 
+/// Whether two scopes with these gates (`None`: no gate) let the same files be read, as far as the
+/// gates go ([`ScriptGate::same_reads`]).
+fn same_gate_reads(a: Option<&Arc<ScriptGate>>, b: Option<&Arc<ScriptGate>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.same_reads(b),
+        _ => false,
+    }
+}
+
+impl vectorcraft_doc::placed_document::ReadScope for ScopeHandle {
+    fn same_here(&self) -> bool {
+        self.same_reads(&Self::capture_now())
+    }
+}
+
 /// What a command a running script runs (`vc.run`) may read and write: the places the script's
 /// `File` and `Folder` objects may ([`ScriptScope`]), and the files the documents open in the app
 /// were opened from or saved to by the person ([`crate::DocState::as_person_left`]). Reading, and
@@ -515,7 +528,7 @@ pub(crate) struct ScriptGate {
 
 /// The files the commands a script runs may only read because the documents open when the run
 /// began link to them as the person left them ([`ScriptGate::linked`]).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LinkedFiles {
     /// The real paths of the files, as they were when the run's first command was run, sorted. A
     /// path that leads to another file now is not one of them.
@@ -562,6 +575,16 @@ impl ScriptGate {
             Some(also) => Arc::new(also.followed_by(next)),
         };
         ScriptGate { also: Some(also), ..self.clone() }
+    }
+
+    /// Whether this gate and `other` let the same files be read: they are made from the same places,
+    /// documents and linked files, as those of two commands of one script are while it changes none.
+    fn same_reads(&self, other: &Self) -> bool {
+        self.read == other.read
+            && self.write == other.write
+            && self.documents == other.documents
+            && self.linked == other.linked
+            && same_gate_reads(self.also.as_ref(), other.also.as_ref())
     }
 
     /// May `path` be read (or written) through this gate?
@@ -1210,7 +1233,7 @@ fn windows_name_refusal(path: &str) -> Option<&'static str> {
 /// ([`ScriptScope::add_file`]), and folders it keeps out even inside a granted folder
 /// ([`ScriptScope::fence`]), each but the places inside it that stay open. A granted file grants its
 /// own path only, also when a folder later takes its place.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ScriptScope {
     /// The granted folders, made absolute with their links followed.
     roots: Vec<PathBuf>,
@@ -1680,6 +1703,34 @@ mod tests {
         assert_eq!(reads(&third), (true, false), "the second gate is kept after a third narrowing");
         let fourth = narrow(third, gate(&base));
         assert_eq!(reads(&fourth), (true, false), "and after a fourth");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// Two commands of one script may read the same files, also while it holds a file open for writing.
+    /// A gate for another folder, one more linked file or one more document lets other files be read.
+    #[test]
+    fn gates_made_from_the_same_places_let_the_same_files_be_read() {
+        let (base, _) = folders("gate-reads");
+        let gate = || ScriptGate {
+            read: ScriptScope::of_folder(&base.join("in")),
+            write: ScriptScope::default(),
+            documents: vec![s(base.join("in/a.svg"))],
+            held: vec![],
+            linked: LinkedFiles::default(),
+            also: None,
+        };
+        let secret = s(base.join("outside/secret.svg"));
+        let same = |other: Option<ScriptGate>| {
+            let scope = |gate: Option<ScriptGate>| ScopeHandle(Some(Scope::Unconfined), gate.map(Arc::new), false);
+            scope(Some(gate())).same_reads(&scope(other))
+        };
+        assert!(same(Some(gate())));
+        assert!(same(Some(ScriptGate { held: vec![base.join("in/a.svg")], ..gate() })));
+        assert!(!same(None), "the person");
+        assert!(!same(Some(ScriptGate { read: ScriptScope::of_folder(&base.join("outside")), ..gate() })), "another folder");
+        assert!(!same(Some(ScriptGate { linked: ScriptGate::real_files([secret.clone()]), ..gate() })), "a linked file");
+        assert!(!same(Some(ScriptGate { documents: vec![secret], ..gate() })), "another document");
+        assert!(!same(Some(ScriptGate { also: Some(Arc::new(gate())), ..gate() })), "another gate as well");
         let _ = std::fs::remove_dir_all(base);
     }
 
