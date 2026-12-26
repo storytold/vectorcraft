@@ -13301,7 +13301,10 @@ its rectangle, the centering and the default position are VectorCraft's own rule
 whose uid is `sourceDocument` to the active document, with its swatch and the resources its art uses, in one undo step,
 and returns `{name, swatch, added}`: the pattern's and its swatch's names there, and whether anything was added. With
 `swatch` in place of `name`, it adds that pattern swatch, which keeps the scale, rotation and offset it paints with. The
-same pattern already there, under its name or a numbered copy of it, is used with no edit. A pattern with the same name
+same pattern already there, under its name or a numbered copy of it, is used. When it also has a swatch there that paints
+it with the same transform (scale, rotation, shear and offset), there is no edit (`added: false`); otherwise that swatch is added in an undo
+step (`added: true`). A pattern swatch with a name other than its pattern's needs a swatch of its own name, or of a
+numbered copy of it ("Dots 2"), there. A pattern with the same name
 but other art or options, and a global or spot color of its art with the same name but another color, get a number
 ("Dots 2"). Its colors convert as `edit.dropSelection` converts them by default, so RGB colors become CMYK in a CMYK
 document. With the active document's own uid, a pattern that has no swatch gets one. It returns an error, changing

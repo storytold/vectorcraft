@@ -22,7 +22,7 @@ pub enum PanelDrag {
     /// `source`: the uid and the revert count of the document whose swatches the paint's links name, when it has
     /// any; in another document the paint drops with its colors and without those links, and a pattern is added
     /// there ([`run_with_pattern`]).
-    Paint { paint: Paint, params: serde_json::Value, rows: Option<SwatchRows>, library: Option<(String, String)>, source: Option<(u64, u64)> },
+    Paint { paint: Paint, params: serde_json::Value, rows: Option<SwatchRows>, library: Option<Box<(String, String)>>, source: Option<(u64, u64)> },
     /// The Appearance panel's thumbnail: art it is dropped on takes object `0`'s appearance
     /// (`appearance.copyFrom`); the Graphic Styles panel makes a style of it, or with Alt held
     /// replaces the style it is dropped on with it (`graphicStyle.redefine`). `document` is the uid of the
