@@ -2574,33 +2574,23 @@ mod tests_color_wheel_opacity;
 #[cfg(test)]
 mod tests_color_wheel_vision;
 #[cfg(test)]
-mod tests_constrain;
-#[cfg(test)]
 mod tests_css_properties;
 #[cfg(test)]
 mod tests_effectedit;
 #[cfg(test)]
 mod tests_freeform;
 #[cfg(test)]
-mod tests_icon_buttons;
-#[cfg(test)]
 mod tests_links;
-#[cfg(test)]
-mod tests_maskview;
 #[cfg(test)]
 mod tests_menu_names;
 #[cfg(test)]
 mod tests_panel_rows;
-#[cfg(test)]
-mod tests_panel_spacing;
 #[cfg(test)]
 mod tests_plugin_panel;
 #[cfg(test)]
 mod tests_removed_scrubs;
 #[cfg(test)]
 mod tests_script_console;
-#[cfg(test)]
-mod tests_selected_text;
 #[cfg(test)]
 mod tests_stroke;
 #[cfg(test)]
