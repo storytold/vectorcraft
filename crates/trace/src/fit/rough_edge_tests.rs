@@ -80,6 +80,7 @@ fn paths_below_100_smooth_the_bumps_of_a_rough_edge() {
     let traced = |paths: f64| {
         let res = trace(&img, &TraceParams { paths, ..TraceParams::default() });
         let outline = ink(&res);
+        assert!(outline.segment_count() > 0, "Paths {paths}: the outline has no segments");
         let off = off_circle(outline, c, 240.0);
         assert!(off < 3.0, "Paths {paths}: the outline is {off:.2} px off the disc");
         turning(outline)

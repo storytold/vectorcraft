@@ -75,6 +75,7 @@ pub(super) fn encode_flattening(
     enc.warnings.extend(super::export::uncut_strokes_warning_over(doc, &rects, hidden, uncut_before).map(str::to_owned));
     for (b, out) in boards.into_iter().zip(outs) {
         enc.files.push((Some(b), out.bytes));
+        enc.metafile_changes_look |= out.changes_look;
         for w in out.warnings {
             if !enc.warnings.contains(&w) {
                 enc.warnings.push(w);
