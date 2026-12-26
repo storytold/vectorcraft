@@ -47,6 +47,7 @@ use vectorcraft_doc::setup::LANGUAGES;
 use vectorcraft_doc::{CharStyle, Dash, Justify, LineCap, LineJoin, ParaDirection, ParaStyle, StrokeLayer, TextKind, TextObject, TextRun};
 use vectorcraft_text::{FontDb, PositionedGlyph, TextLayout, css_style_name, spacing_scale};
 
+use super::convert::made_up;
 use super::css::{Styles, XNode};
 use super::{DEFAULT_FONT_SIZE, PT_PER_IN, href, vector_effect};
 use crate::xml_escape;
@@ -546,7 +547,7 @@ pub(super) fn prepare<'s>(
     let mut slot_of = HashMap::new();
     let mut inst = Instances::default();
     for (t, style_t) in xml.descendants().filter(is_text).zip(style_xml.descendants().filter(is_text)) {
-        let label = t.attribute("id").map_or_else(|| "a text".to_string(), |id| format!("text '{id}'"));
+        let label = text_label(t);
         // CSS Masking Module Level 1 §6.1 (https://www.w3.org/TR/css-masking-1/#ClipPathElement):
         // text is clip path content only as a child of the `<clipPath>`.
         let clip_child = in_clip_path(t);
@@ -602,6 +603,11 @@ pub(super) fn prepare<'s>(
     (Cow::Owned(out), slots)
 }
 
+/// What warnings call text element `t`: by its id, unless that is made up.
+fn text_label(t: XNode) -> String {
+    t.attribute("id").filter(|id| !made_up(id)).map_or_else(|| "a text".to_string(), |id| format!("text '{id}'"))
+}
+
 /// Is `n` a child of a `<clipPath>`?
 fn in_clip_path(n: XNode) -> bool {
     n.parent_element().is_some_and(|p| p.tag_name().name() == "clipPath" && p.tag_name().namespace() == Some(SVG_NS))
@@ -610,7 +616,7 @@ fn in_clip_path(n: XNode) -> bool {
 /// The namespace prefix of element `n` as the source writes it (empty, or `svg:` and the like), so
 /// what replaces it lands in the same namespace. `None` when its source range isn't the element
 /// itself (entity expansions).
-fn qualifier<'s>(svg: &'s str, n: XNode) -> Option<&'s str> {
+pub(super) fn qualifier<'s>(svg: &'s str, n: XNode) -> Option<&'s str> {
     let r = n.range();
     let qname = svg
         .get(r.start..r.end)
@@ -783,7 +789,7 @@ fn use_slot(
     if let Some(slot) = inst.memo.get(&key) {
         return slot.unwrap_or(shared);
     }
-    let label = style_t.attribute("id").map_or_else(|| "a text".to_string(), |id| format!("text '{id}'"));
+    let label = text_label(style_t);
     let work = if inst.work < MAX_INSTANCE_WORK {
         // Each build lays the text out along the path its `<textPath>` follows, so the path counts too.
         style_t

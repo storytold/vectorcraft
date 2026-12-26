@@ -761,10 +761,13 @@ fn clip_path_child_with_empty_linked_clip_clips_everything() {
 
 #[test]
 fn undisplayed_objects_import_hidden() {
-    let body = r##"<rect width="10" height="10" display="none"/><g style="display:none"><circle cx="50" cy="50" r="5"/></g>
-        <path id="p" d="M0 0H5V5Z" style="display: none"/><image width="4" height="4" display="none" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg=="/>
-        <defs><rect id="t" width="3" height="3" display="none"/></defs><rect x="20" width="10" height="10"/>"##;
-    let (d, w) = import_with_report(&svg(body)).unwrap();
+    let png = vectorcraft_svg::base64_encode(&png(1, 1));
+    let body = format!(
+        r##"<rect width="10" height="10" display="none"/><g style="display:none"><circle cx="50" cy="50" r="5"/></g>
+        <path id="p" d="M0 0H5V5Z" style="display: none"/><image width="4" height="4" display="none" href="data:image/png;base64,{png}"/>
+        <defs><rect id="t" width="3" height="3" display="none"/></defs><rect x="20" width="10" height="10"/>"##
+    );
+    let (d, w) = import_with_report(&svg(&body)).unwrap();
     assert!(w.is_empty(), "{w:?}");
     let top = d.layers[0].children().unwrap();
     let hidden: Vec<bool> = top.iter().map(|n| !n.visible).collect();
@@ -1329,7 +1332,7 @@ fn nested_svg_images_past_count_cap_are_left_out() {
 /// image shown at each use.
 #[test]
 fn data_url_images_shown_by_uses_import_at_each_use() {
-    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg==";
+    let png = vectorcraft_svg::base64_encode(&png(1, 1));
     let image = format!(r#"<image id="p" href="data:image/png;base64,{png}" width="4" height="4"/>"#);
     let uses = r##"<use href="#p" x="5"/>"##.repeat(3);
     let inner = format!(r#"<svg {SVG_NS} width="20" height="10"><defs>{image}</defs>{uses}</svg>"#);
@@ -1360,7 +1363,7 @@ fn broken_nested_svg_images_do_not_use_up_the_image_allowance() {
     let allowance = |w: &[String]| w.iter().any(|w| w.contains(&format!("more than {MAX_NESTED_SVG_IMAGES} nested SVG images")));
     let (d, w) = import_with(&broken_then_good(MAX_NESTED_SVG_IMAGES + 10, 1), &ImportOptions::default()).unwrap();
     assert_eq!(rects(&d), 1, "{w:?}");
-    assert!(!w.iter().any(|w| w.contains("left out")), "{w:?}");
+    assert_eq!(left_out(&w), [NOT_SVG, NO_SIZE]);
     let (d, w) = import_with(&broken_then_good(10, MAX_NESTED_SVG_IMAGES + 1), &ImportOptions::default()).unwrap();
     assert_eq!(rects(&d), MAX_NESTED_SVG_IMAGES, "{w:?}");
     assert!(allowance(&w), "{w:?}");
@@ -1380,8 +1383,284 @@ fn broken_nested_svg_images_do_not_use_up_the_image_allowance() {
     let folder = dir.to_string_lossy();
     let (d, w) = import_with(&svg(&body), &ImportOptions { folder: Some(&folder), read: Some(&counted) }).unwrap();
     assert_eq!(rects(&d), 1, "{w:?}");
-    assert!(!w.iter().any(|w| w.contains("left out")), "{w:?}");
+    assert_eq!(left_out(&w), [NOT_SVG]);
     assert_eq!(reads.into_inner(), 2, "each file is read once");
+}
+
+const UNREADABLE: &str = "images were left out: their data URLs are damaged, or hold no image VectorCraft reads";
+const NOT_SVG: &str = "SVG images were left out: they aren't well-formed SVG, or their entities expand to too much text";
+const NO_SIZE: &str = "SVG images were left out: their width or height is 0 or can't be used";
+const NOT_HELD: &str = "images linked from embedded SVG images were left out: an embedded SVG image shows only the images it holds";
+
+/// The warnings in `w` about images left out.
+fn left_out(w: &[String]) -> Vec<&str> {
+    w.iter().map(String::as_str).filter(|w| w.contains("left out")).collect()
+}
+
+/// An image from a data URL that can't be read, shown twice, is left out with one warning that
+/// says why, and the rectangle after it is imported.
+#[test]
+fn images_from_data_urls_that_cannot_be_read_are_left_out_with_a_warning() {
+    let base64 = |mime: &str, bytes: &[u8]| format!("data:{mime};base64,{}", vectorcraft_svg::base64_encode(bytes));
+    let svg_image = |text: &str| base64("image/svg+xml", text.as_bytes());
+    let header = &png(2, 2)[..8];
+    for (what, href, expected) in [
+        ("not base64", "data:image/png;base64,!!!!".to_string(), UNREADABLE),
+        ("no comma", "data:image/png;base64".to_string(), UNREADABLE),
+        ("a type that isn't read", base64("image/x-unknown", b"abc"), UNREADABLE),
+        ("a PNG of its signature alone", base64("image/png", header), UNREADABLE),
+        ("a TIFF of its signature alone", base64("image/tiff", b"II*\0"), UNREADABLE),
+        ("SVG cut short", svg_image(BROKEN_SVG_IMAGES[0]), NOT_SVG),
+        ("XML that isn't SVG", svg_image(r#"<html xmlns="http://www.w3.org/1999/xhtml"/>"#), NOT_SVG),
+        ("SVGZ cut short", base64("image/svg+xml", &[0x1f, 0x8b, 8, 0]), NOT_SVG),
+        ("an SVG of size 0", svg_image(BROKEN_SVG_IMAGES[1]), NO_SIZE),
+        ("no comma, after a no-break space", "\u{a0}data:image/png;base64".to_string(), UNREADABLE),
+        ("no comma, a tab in the scheme", "da&#9;ta:image/png;base64".to_string(), UNREADABLE),
+        ("no comma, a line break in the scheme", "data&#10;:image/png;base64".to_string(), UNREADABLE),
+        ("a link in embedded SVG", svg_image(&svg(r#"<image href="a.png" width="9" height="9"/>"#)), NOT_HELD),
+    ] {
+        let image = format!(r#"<image href="{href}" width="20" height="10"/>"#);
+        let (d, w) = import_with_report(&svg(&format!(r#"{image}{image}<rect width="5" height="5"/>"#))).unwrap();
+        assert_eq!(left_out(&w), [expected], "{what}");
+        assert_eq!((images(&d).len(), rects(&d)), (0, 1), "{what}");
+    }
+}
+
+/// An image with a size whose pixels can't be read keeps its place, with one warning however many
+/// images there are, embedded or linked.
+#[test]
+fn images_whose_pixels_cannot_be_read_are_kept_with_a_warning() {
+    // The signature and the header of a PNG file, without its pixels.
+    let (one, two) = (png(2, 2), png(3, 3));
+    let (one, two) = (&one[..33], &two[..33]);
+    let dir = folder("headersalone");
+    std::fs::write(dir.join("img").join("cut.png"), two).unwrap();
+    let image = |href: &str| format!(r#"<image href="{href}" width="9" height="9"/>"#);
+    let embedded = [one, two].map(|png| image(&format!("data:image/png;base64,{}", vectorcraft_svg::base64_encode(png)))).concat();
+    let linked = image("img/cut.png");
+    let both = format!("{embedded}{linked}");
+    for (what, shown, count) in [("embedded", embedded, 2), ("linked", linked, 1), ("both", both, 3)] {
+        let (d, w) = open_in(&dir, &format!(r#"{shown}<rect width="5" height="5"/>"#));
+        assert_eq!((images(&d).len(), rects(&d)), (count, 1), "{what}: {w:?}");
+        assert_eq!(w, ["images can't be shown: their pixels can't be read, and the files may be damaged"], "{what}");
+    }
+}
+
+/// An image with `visibility="hidden"` whose pixels can't be read gives the warning of a shown one,
+/// embedded or linked, and is not imported. One that is read gives none.
+#[test]
+fn hidden_images_whose_pixels_cannot_be_read_give_a_warning() {
+    let whole = png(2, 2);
+    let dir = folder("hiddenheadersalone");
+    std::fs::write(dir.join("img").join("cut.png"), &whole[..33]).unwrap();
+    std::fs::write(dir.join("img").join("whole.png"), &whole).unwrap();
+    let data = |png: &[u8]| format!("data:image/png;base64,{}", vectorcraft_svg::base64_encode(png));
+    for (what, href, read) in [
+        ("embedded", data(&whole[..33]), false),
+        ("linked", "img/cut.png".to_string(), false),
+        ("embedded and read", data(&whole), true),
+        ("linked and read", "img/whole.png".to_string(), true),
+    ] {
+        let image = format!(r#"<image href="{href}" width="9" height="9" visibility="hidden"/>"#);
+        let (d, w) = open_in(&dir, &format!(r#"{image}{image}<rect width="5" height="5"/>"#));
+        assert_eq!((images(&d).len(), d.images.len(), rects(&d)), (0, 0, 1), "{what}: {w:?}");
+        let expected: &[&str] = if read { &[] } else { &["images can't be shown: their pixels can't be read, and the files may be damaged"] };
+        assert_eq!(w, expected, "{what}");
+    }
+}
+
+/// Images that are read give no warning, nor does a broken one that isn't shown. A data URL whose
+/// scheme is in capitals, or has a tab in it, is one too, not the name of a file.
+#[test]
+fn images_that_are_read_or_not_shown_give_no_warning_that_they_are_left_out() {
+    let data = vectorcraft_svg::base64_encode(&png(2, 2));
+    let shown = ["data", "DATA", "da&#9;ta"].map(|scheme| format!(r#"<image href="{scheme}:image/png;base64,{data}" width="9" height="9"/>"#));
+    let body =
+        format!("<defs>{}</defs>{}{}", image_of("image/svg+xml", BROKEN_SVG_IMAGES[0]), shown.concat(), image_of("image/svg+xml", SMALL_SVG_IMAGE));
+    let (d, w) = open_in(&folder("readimages"), &body);
+    assert_eq!((images(&d).len(), rects(&d)), (3, 1), "{w:?}");
+    assert!(w.is_empty(), "{w:?}");
+}
+
+/// The `<use>`s that link to art in another file are left out with one warning that counts them,
+/// each once however often the art or the SVG image it is in is shown or read. Distinct linked SVG
+/// files count separately. One in hidden art that comes in as hidden objects counts, but not one in other
+/// hidden art, such as art that a link names or art in an SVG image. Those of art in the same SVG and those
+/// in art that isn't imported give none.
+#[test]
+fn use_elements_linking_to_other_files_are_left_out_with_one_warning() {
+    let one = "1 use element was left out: only links to art in the same SVG (href=\"#id\") are read";
+    let two = "2 use elements were left out: only links to art in the same SVG (href=\"#id\") are read";
+    let outside = r##"<use href="other.svg#a"/><use xlink:href="other.svg"/>"##;
+    let embedded = image_of("image/svg+xml", &svg(r##"<use href="other.svg#a"/>"##));
+    let hidden = r##"<g display="none"><use href="other.svg#a"/></g>"##;
+    let cases = [
+        ("two", outside.to_string(), vec![two]),
+        ("in a hidden group", hidden.to_string(), vec![one]),
+        ("hidden itself", r##"<use display="none" href="other.svg#a"/>"##.to_string(), vec![one]),
+        ("hidden by a style", r##"<use style="display:none" href="other.svg#a"/>"##.to_string(), vec![one]),
+        ("in hidden art that a link names", format!(r##"<g id="h" display="none">{outside}</g><use href="#h"/>"##), vec![]),
+        ("in hidden art of a nested svg", format!("<svg>{hidden}</svg>"), vec![one]),
+        ("in a hidden nested svg", format!(r#"<svg display="none">{outside}</svg>"#), vec![two]),
+        ("in a hidden switch", format!(r#"<switch display="none"><g>{outside}</g>{hidden}</switch>"#), vec![two]),
+        ("in hidden art of an SVG image", image_of("image/svg+xml", &svg(hidden)), vec![]),
+        ("in art shown twice", format!(r##"<defs><g id="g">{outside}</g></defs><use href="#g"/><use href="#g"/>"##), vec![two]),
+        ("in an SVG image shown twice", embedded.repeat(2), vec![one]),
+        ("the art of a switch", r#"<switch><use href="other.svg"/><g/></switch>"#.to_string(), vec![one]),
+        ("after an unknown switch child", r#"<switch><video/><use href="other.svg"/></switch>"#.to_string(), vec![one]),
+        ("both links, the plain one in the SVG", r##"<rect id="r"/><use xlink:href="other.svg#a" href="#r"/>"##.to_string(), vec![]),
+        ("in the SVG", r##"<g id="g"/><use href="#g"/><use href=" #g"/>"##.to_string(), vec![]),
+        ("no link", r#"<use/><use href=""/>"#.to_string(), vec![]),
+        ("not shown", format!(r#"<defs>{outside}</defs><symbol id="s">{outside}</symbol>"#), vec![]),
+        ("in a mask that only art not shown has", format!(r##"<mask id="m">{outside}</mask><defs><g mask="url(#m)"/></defs>"##), vec![]),
+        (
+            "in a pattern that no shape takes",
+            format!(r##"<pattern id="p" width="9" height="9">{outside}</pattern><g fill="url(#p)"><path d="M0 0" fill="red"/></g>"##),
+            vec![],
+        ),
+        ("not the art of a switch", r#"<switch><g/><use href="other.svg"/></switch>"#.to_string(), vec![]),
+        ("in a language not read", r#"<use systemLanguage="ja" href="other.svg"/>"#.to_string(), vec![]),
+    ];
+    for (what, body, expected) in cases {
+        let (d, w) = import_with_report(&svg(&format!(r#"{body}<rect width="5" height="5"/>"#))).unwrap();
+        assert_eq!(left_out(&w), expected, "{what}");
+        assert_eq!(rects(&d), 1, "{what}");
+    }
+
+    let dir = folder("externaluses");
+    let linked = svg_file(r#"<use href="other.svg#a"/>"#);
+    for name in ["a.svg", "b.svg"] {
+        std::fs::write(dir.join("img").join(name), linked.as_bytes()).unwrap();
+    }
+    let a = r#"<image href="img/a.svg" width="20" height="20"/>"#;
+    let b = r#"<image href="img/b.svg" width="20" height="20"/>"#;
+    let (d, w) = open_in(&dir, &format!("{a}{a}{b}"));
+    assert_eq!(rects(&d), 3, "{w:?}");
+    assert_eq!(left_out(&w), [two]);
+
+    let linked = svg_file(r#"<image href="self.svg" width="10" height="10"/><use href="other.svg#a"/>"#);
+    std::fs::write(dir.join("img").join("self.svg"), linked.as_bytes()).unwrap();
+    let body = r#"<image href="img/self.svg" width="20" height="20"/><image href="./img/self.svg" x="50" width="20" height="20"/>"#;
+    let (d, w) = open_in(&dir, body);
+    assert_eq!(rects(&d), 2, "{w:?}");
+    assert_eq!(left_out(&w), [one]);
+
+    for (name, other) in [("a.svg", "b.svg"), ("b.svg", "a.svg")] {
+        let linked = svg_file(&format!(r#"<image href="{other}" width="10" height="10"/><use href="{other}#a"/>"#));
+        std::fs::write(dir.join("img").join(name), linked.as_bytes()).unwrap();
+    }
+    let (_, w) = open_in(&dir, &format!("{a}{b}"));
+    assert_eq!(left_out(&w), [two]);
+}
+
+/// Such a `<use>` in what a mask, a pattern, a clip path or a filter shows counts too, and so does each
+/// one that an XML entity makes or a symbol holds when a local `<use>` shows it. Hidden ones there don't.
+#[test]
+fn use_elements_linking_to_other_files_count_in_resources_and_entities() {
+    let outside = r##"<use href="other.svg#a"/>"##;
+    let hidden = r##"<use display="none" href="other.svg#a"/>"##;
+    let resources = format!(
+        r##"<defs><g id="g">{outside}</g><pattern id="p" width="9" height="9">{outside}{hidden}</pattern></defs>
+        <mask id="m">{hidden}<g fill="url(#p)"><rect width="9" height="9"/></g></mask><clipPath id="c">{outside}{hidden}</clipPath>
+        <filter id="f"><feImage href="#g"/></filter><g mask="url(#m)" clip-path="url(#c)" filter="url(#f)"><rect width="9" height="9"/></g>"##
+    );
+    let entity = format!("<!DOCTYPE svg [<!ENTITY u '{outside}'>]>{}", svg("&u;<g>&u;</g>"));
+    let context_fill = format!(
+        r##"<defs><pattern id="p" width="9" height="9">{outside}{outside}</pattern>
+        <rect id="r" width="9" height="9" fill="context-fill"/></defs><use href="#r" fill="url(#p)"/>"##
+    );
+    let symbol = format!(r##"<symbol id="s" systemLanguage="ja">{outside}{outside}{hidden}</symbol><use href="#s"/>"##);
+    let cases = [("resources", svg(&resources), 3), ("entities", entity, 2), ("context fill", svg(&context_fill), 2), ("symbol", svg(&symbol), 2)];
+    for (what, text, count) in cases {
+        let (_, w) = import_with_report(&text).unwrap();
+        let expected = format!("{count} use elements were left out: only links to art in the same SVG (href=\"#id\") are read");
+        assert_eq!(left_out(&w), [expected], "{what}");
+    }
+}
+
+/// `count` rectangles, each with a filter that shows `<feImage>` `image` where the rectangle is.
+fn filtered_by_image(image: &str, count: usize) -> String {
+    let rects = r#"<rect width="50" height="50" filter="url(#f)"/>"#.repeat(count);
+    format!(r#"<filter id="f">{image}<feComposite in2="SourceGraphic" operator="in"/></filter>{rects}"#)
+}
+
+/// An image that a filter kept as an effect holds and whose pixels can't be read gives one warning,
+/// the one it gives outside a filter, and the effect is kept. An image that can be read gives none,
+/// nor does one in a filter that nothing uses.
+#[test]
+fn filter_images_whose_pixels_cannot_be_read_give_a_warning() {
+    let whole = png(2, 2);
+    let image = |png: &[u8]| format!(r#"<feImage href="data:image/png;base64,{}"/>"#, vectorcraft_svg::base64_encode(png));
+    // The signature and the header of a PNG file, without its pixels.
+    let cut = image(&whole[..33]);
+    let damaged = "images can't be shown: their pixels can't be read, and the files may be damaged";
+    for (what, body, count, expected) in [
+        ("damaged", filtered_by_image(&cut, 2), 2, vec![damaged]),
+        ("whole", filtered_by_image(&image(&whole), 2), 2, vec![]),
+        ("unused", format!(r#"{}<rect width="5" height="5"/>"#, filtered_by_image(&cut, 0)), 0, vec![]),
+    ] {
+        let (d, w) = import_with_report(&svg(&body)).unwrap();
+        assert_eq!(w, expected, "{what}");
+        let kept = art(&d).iter().flat_map(|n| &n.appearance.effects).filter(|e| e.id == vectorcraft_effects::SVG_FILTER).count();
+        assert_eq!(kept, count, "{what}");
+    }
+}
+
+/// A file that a filter links to is left out with one warning. A filter that nothing uses gives none,
+/// and one whose file an image of the SVG shows gives the one of a filter that can't be kept.
+#[test]
+fn images_linked_from_filters_are_left_out_with_one_warning() {
+    let dir = folder("filterlink");
+    std::fs::write(dir.join("img").join("a.png"), png(2, 2)).unwrap();
+    let linked = "images linked from filters were left out: a filter shows only the images it holds";
+    let fe = r#"<feImage href="img/a.png"/>"#;
+    let image = r#"<image href="img/a.png" width="9" height="9"/>"#;
+    let embedded = image_of("image/svg+xml", &svg(&filtered_by_image(fe, 1)));
+    let damaged = filtered_by_image(r#"<feImage href="da&#9;ta:image/png;base64"/>"#, 1);
+    // A name that starts as the keys that stand for data URLs do.
+    let key = r#"<feImage href="vectorcraft-data-url-0.png"/>"#;
+    for (what, body, shown, expected) in [
+        ("linked", filtered_by_image(fe, 2), 0, vec![linked]),
+        ("named like a key", filtered_by_image(key, 1), 0, vec![linked]),
+        ("beside an image of another file", format!("{image}{}", filtered_by_image(key, 1)), 1, vec![linked]),
+        ("unused", filtered_by_image(fe, 0), 0, vec![]),
+        ("in an embedded SVG", embedded, 0, vec![NOT_HELD]),
+        ("missing ID in an embedded SVG", image_of("image/svg+xml", &svg(&filtered_by_image(r##"<feImage href="#missing"/>"##, 1))), 0, vec![]),
+        (
+            "blank image links in an embedded SVG",
+            image_of("image/svg+xml", &svg(r#"<image href="" width="9" height="9"/><image href=" " width="9" height="9"/>"#)),
+            0,
+            vec![],
+        ),
+        ("a damaged data URL", damaged, 0, vec![UNREADABLE]),
+    ] {
+        let (d, w) = open_in(&dir, &body);
+        assert_eq!(left_out(&w), expected, "{what}");
+        assert_eq!(images(&d).len(), shown, "{what}");
+    }
+    let (d, w) = open_in(&dir, &format!("{image}{}", filtered_by_image(fe, 1)));
+    assert_eq!(images(&d).len(), 1);
+    let [one] = &w[..] else { panic!("{w:?}") };
+    assert!(one.starts_with("filter ") && one.contains("isn't supported"), "{one}");
+}
+
+/// A linked SVG file that isn't well-formed is left out with one warning however often it is
+/// shown, and a linked PNG without a size is a placeholder with one.
+#[test]
+fn linked_images_that_cannot_be_read_give_one_warning_each() {
+    let dir = folder("unreadablelinks");
+    std::fs::write(dir.join("img").join("broken.svg"), BROKEN_SVG_IMAGES[0]).unwrap();
+    std::fs::write(dir.join("img").join("cut.png"), &png(2, 2)[..8]).unwrap();
+    let uses = r##"<use href="#broken"/>"##.repeat(3);
+    let body = format!(
+        r#"<image id="broken" href="img/broken.svg" width="10" height="10"/>{uses}<image href="img/cut.png" width="10" height="10"/><rect width="5" height="5"/>"#
+    );
+    let (d, w) = open_in(&dir, &body);
+    assert_eq!(left_out(&w), [NOT_SVG]);
+    assert_eq!(w.iter().filter(|w| w.contains("cut.png") && w.contains("is not an image VectorCraft reads")).count(), 1, "{w:?}");
+    let [(_, im)] = images(&d)[..] else { panic!("{} images: {w:?}", images(&d).len()) };
+    assert!(d.images[&im.key].is_proxy(), "a placeholder");
+    assert_eq!(rects(&d), 1, "{w:?}");
 }
 
 /// Every nested SVG image read, decoded or not, counts toward `MAX_NESTED_SVG_READS`: past it,
