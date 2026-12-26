@@ -1596,6 +1596,35 @@ mod tests {
         }
     }
 
+    /// The runs of a repeating gradient that loses its spot inks (in PDF/A) each have the stops the
+    /// canvas shows between two inks, without swatch links. One that keeps its inks repeats its own
+    /// stops.
+    #[test]
+    fn a_repeating_gradient_without_its_spot_inks_repeats_the_shown_stops() {
+        use craft_geom::Point;
+        use vectorcraft_color::{Gradient, GradientGeom, GradientSpread, GradientStop, Swatch};
+        let mut doc = vectorcraft_doc::Document::new(100.0, 100.0);
+        let mut stops = vec![];
+        for (offset, name, color) in [(0.0, "Gold", Color::cmyk(0.0, 0.2, 0.8, 0.1)), (1.0, "Leaf", Color::cmyk(1.0, 0.0, 1.0, 0.0))] {
+            doc.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
+            stops.push(GradientStop { swatch: Some(name.into()), ..GradientStop::new(offset, color) });
+        }
+        let g = Gradient { spread: GradientSpread::Repeat, repeats: 2, ..Gradient::new(GradientKind::Linear, stops) };
+        let geom = GradientGeom { start: Point::new(0.0, 0.0), end: Point::new(100.0, 0.0), aspect: 1.0, focal: None };
+        let area = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let own = g.padded_over(&geom, area).unwrap();
+        let one_run = vectorcraft_doc::inks::shown_gradient(&doc, &g).unwrap().stops.len();
+        assert!(own.runs > 1 && one_run > 2, "{} runs of {one_run} stops", own.runs);
+
+        let settings = crate::PdfSettings::default();
+        assert_eq!(Exporter::new(&doc, &settings).repeated(&g, &geom, area), Some(own.clone()));
+        let settings = crate::PdfSettings { standard: crate::Standard::PdfA2b, ..Default::default() };
+        let shown = Exporter::new(&doc, &settings).repeated(&g, &geom, area).unwrap();
+        assert_eq!((shown.runs, shown.gradient.stops.len()), (own.runs, own.runs * one_run));
+        let linked: Vec<_> = shown.gradient.stops.iter().filter(|s| s.swatch.is_some()).collect();
+        assert!(linked.is_empty(), "{linked:?}");
+    }
+
     /// Stops past what a sweep shading holds lose the ones nearest the line between the others, and
     /// the ends and a corner stay. Other shadings hold them all.
     #[test]

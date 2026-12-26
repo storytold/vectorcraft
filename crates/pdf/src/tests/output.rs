@@ -801,6 +801,30 @@ fn a_shading_without_its_spot_inks_shows_them_printed_over_each_other() {
     assert!(!kept.warnings.iter().any(|w| w.contains("spot")), "{:?}", kept.warnings);
 }
 
+/// The overlaps of seventeen spot inks need more stops than a conic shading holds. The ones left out
+/// lie between the inks, so the shading still turns a corner at every ink's own stop.
+#[test]
+fn a_conic_shading_without_its_spot_inks_keeps_the_stop_of_every_ink() {
+    let inks: Vec<_> = (0..17).map(|i| (format!("Spot{i}"), ORANGE)).collect();
+    let mut d = spot_ramp_doc(ColorMode::Cmyk, &inks, None);
+    let n = &mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0];
+    let Paint::Gradient(g) = Arc::make_mut(n).appearance.items[0].paint_mut() else { panic!("a gradient fill") };
+    g.gradient.kind = GradientKind::Conic;
+    let ramp = g.gradient.clone();
+    let shown = vectorcraft_doc::inks::shown_gradient(&d, &ramp).unwrap();
+    assert!(shown.stops.len() > 97, "more stops than a conic shading holds: {}", shown.stops.len());
+
+    let report = pdf(&d, json!({"compatibility": "1.4"}));
+    let text = String::from_utf8_lossy(&report.bytes);
+    assert!(text.contains("/ShadingType 1") && !text.contains("/DeviceN") && !text.contains("/Subtype/Image"), "{text}");
+    assert!(report.warnings.iter().any(|w| w.contains("can't share a DeviceN color space")), "{:?}", report.warnings);
+    // The shading's function takes the angle where an interval starts from the angle it is given.
+    for i in 1..16 {
+        let angle = 22.5 * i as f32;
+        assert!(text.contains(&format!(" {angle:?} sub ")), "an interval starts at {angle} degrees: {text}");
+    }
+}
+
 /// The canvas takes an opacity mask from the colors on screen, so in the mask art of a CMYK document
 /// two RGB spot inks overlap in display RGB, and the mix is separated after that.
 #[test]
