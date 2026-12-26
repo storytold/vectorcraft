@@ -167,6 +167,46 @@ fn menu_command(app: &VectorcraftApp, command: &str) -> CommandRef {
     row.expect("the panel menu has the command")
 }
 
+#[test]
+fn layers_footer_collapses_mixed_rows_and_expands_every_level() {
+    use crate::tests::panel_harness::Panel;
+
+    let (mut app, [layer, sub, group, b, _, _]) = nested();
+    let other = app.run("layer.new", json!({"top": true})).unwrap()["id"].as_u64().unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 120, "width": 20, "height": 20})).unwrap();
+    app.run("ui.layersExpand", json!({"ids": [other], "open": false})).unwrap();
+    app.run("select.set", json!({"ids": [b.0]})).unwrap();
+    let steps = undo_len(&app);
+    let mut panel = Panel::new(app, show);
+    panel.exact_window(vec2(300.0, 600.0)).frame();
+    panel.click("Collapse All Layers");
+    let containers = [layer, sub, group, NodeId(other)];
+    assert!(containers.iter().all(|&id| !is_open(&panel.app(), id)));
+    assert_eq!(listed_ids(&panel.app()).len(), 2);
+    panel.focus("Expand All Layers");
+    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(containers.iter().all(|&id| is_open(&panel.app(), id)));
+    assert!(listed_ids(&panel.app()).iter().any(|(id, _)| *id == b));
+    assert_eq!(undo_len(&panel.app()), steps);
+    assert!(panel.app().session.active().unwrap().selection.objects.contains(&b));
+}
+
+#[test]
+fn layer_tree_commands_leave_restricted_views_alone() {
+    let (mut app, [layer, sub, group, ..]) = nested();
+    let collapse = json!({"open": false});
+    options(&mut app).layers_only = true;
+    assert!(menu_run(&mut app, "ui.layersExpand", collapse.clone()).is_err());
+    options(&mut app).layers_only = false;
+    app.run("ui.layersFilter", json!({"objects": ["paths"]})).unwrap();
+    assert!(menu_run(&mut app, "ui.layersExpand", collapse.clone()).is_err());
+    app.run("ui.layersFilter", json!({"objects": []})).unwrap();
+    menu_run(&mut app, "ui.layersExpand", collapse).unwrap();
+    assert!([layer, sub, group].iter().all(|&id| !is_open(&app, id)));
+    app.run("object.isolate", json!({"id": sub.0})).unwrap();
+    assert!(!enabled(&app, "ui.layersExpand"));
+}
+
 /// Presses the footer's Locate: runs the command its pick gives.
 fn footer_locate(app: &mut VectorcraftApp) {
     let (id, params) = controls::footer_pick(&doc_layers(app), controls::LOCATE, Mods::NONE).expect("Locate runs a command");

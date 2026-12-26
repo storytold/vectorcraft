@@ -318,7 +318,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             |row, shown| cells::output(&mut picks, &mut target_click, &mut art_click, row.layer(), shown),
         )
         .row_menu(|target| controls::row_menu(&tree, target))
-        .footer(LayersFooter::Host(Box::new(|ui| controls::footer(&tree, ui, &mut footer))))
+        .footer(LayersFooter::Host(Box::new(|ui| controls::footer(&tree, app.ui.layers_ui.filter.active(), ui, &mut footer))))
         // Revert keeps the UID but replaces the drawing that the row edits belonged to.
         .document((uid, st.reverts));
     // The lock cells are no focus stops: this key locks and unlocks rows from the keyboard.
