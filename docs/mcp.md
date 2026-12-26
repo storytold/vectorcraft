@@ -414,6 +414,45 @@ holds no spaces, line breaks or control characters. Omitting `characterSets`
 clears the saved sets. Click **Replace character set** to save new characters
 under a custom set's name.
 
+**Add Selection as Characters** turns drawn letters into characters. Select
+the art, one object or group for each character, and click the button on the
+**Glyphs** tab, choose **Type > Add Selection as Characters**, or drag the art
+from the canvas onto the window. The dialog shows the objects in reading
+order: rows from top to bottom, and from left to right in a row. Type one
+character for each. **Move** takes the art to the new artboards and **Copy**
+leaves it and places copies. **Fit the glyph artboards** picks the scale;
+clear it to enter one.
+`type.addSelectionAsCharacters` with `{}` opens the dialog.
+`document.addSelectionAsCharacters` accepts `characters`, the optional `ids`
+in the order of the characters, `art` (`move`, the default, or `copy`),
+`scale` (1 to 10,000 percent), `baseline`, `margin` and `autoSpace`, and
+changes the document in one undo step. For example,
+`{"characters":"ABC","art":"copy"}`. Whitespace in `characters` is skipped.
+Each character gets an artboard named by its `U+` code, with the margin on
+both sides. An omitted `baseline`, `margin` or `autoSpace` uses the saved font
+setting; the dialog uses the values the window shows. The art of a row stands
+on one baseline, and all of it takes one scale. **Align to Pixel Grid** is
+turned off for the placed art, and the ends of smart connectors in it are unlinked from their shapes.
+In a drawing without characters, the art keeps its size
+unless `scale` is given and the artboards fit the art; when no object has a height,
+as with a single dash, their height is the width of the widest one. Otherwise the artboards
+have the height of the first mapped character's artboard, and art that is too
+tall for them is made smaller when `scale` is omitted. It returns
+`characters` (each with `character`, the artboard's zero-based `index` and the
+art's `id`), the `scale` in percent, and `issues`, what
+`document.auditFontOutlines` finds in the new characters with the saved font
+features. When all or a part of that check could not run, `warning` says why. When the characters can be added, typing in
+progress ends first, as an undo step of its own, and they are checked again: the
+typing stays when the finished text then makes the command report an error. The
+command reports an error, adds no character and moves no art when the counts
+differ, a character is given twice, is unsupported or already has an artboard, an object is locked, hidden, a guide, a layer or part
+of a clipping group, masked art, a template layer or a live object, the art does not fit at the given scale,
+Global Edit is active, or the font uses a saved character sequence. It adds at most 1,000 characters
+at a time.
+`document.selectionCharacterOrder` accepts the optional `ids` and returns
+`objects` in reading order, each with its `id`, `name`, `row` and `bounds`,
+without changing the document.
+
 Use **Assign glyph artboards** to map selected artboards to characters in
 document order. Enter one character per artboard. If the drawing has a
 saved character sequence, choose to convert it to artboard names.
