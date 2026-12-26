@@ -2239,7 +2239,7 @@ fn expanded_parts(
             }
             // Frame and fill paint precede these members; reserve the remaining paint.
             for c in n.children()?.iter().skip(1) {
-                let at = trial_remaining.get(&c.id).copied().unwrap_or(budget);
+                let at = trial_remaining.get(&c.id).copied().unwrap_or((budget.0, budget.1));
                 let used = (at.0.saturating_sub(remaining.0), at.1.saturating_sub(remaining.1));
                 let previous = skip.clip_reservations.insert(c.id, used);
                 reserved.push((c.id, previous));
