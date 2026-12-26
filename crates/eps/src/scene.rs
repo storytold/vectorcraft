@@ -16,10 +16,12 @@ use vectorcraft_doc::pattern::{NESTED_OFF_PLATE_WARNING, NESTED_WARNING};
 use vectorcraft_doc::separated::{InkPlate, Separated};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, Document, ImageBlob, LineCap, LineJoin, Node, NodeId, NodeKind, PatternDef, StrokeAlign, StrokeLayer,
-    SymbolBoxes, TextObject,
+    SymbolBoxes, TextObject, TextRun,
 };
 use vectorcraft_effects::stroke::{self, WrittenShape};
+use vectorcraft_effects::{TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWork, TileWriter, TypeStrokes, type_beside_text};
 use vectorcraft_pdf::CmykImages;
+use vectorcraft_text::PositionedGlyph;
 
 use crate::print::HALFTONE_KEYS;
 use crate::print::fonts::{FontJob, UsedGlyphs, font_name};
@@ -33,15 +35,9 @@ const MAX_FIELD_PX: f64 = 512.0;
 /// Most bands a stepped gradient is drawn with.
 const MAX_STEPS: usize = 1024;
 /// Thinnest band of a stepped gradient (points).
-const MIN_BAND: f64 = 0.25;
+const MIN_BAND: f64 = vectorcraft_effects::MIN_GRADIENT_BAND;
 /// Largest image written (pixels).
 const MAX_IMAGE_PIXELS: u64 = 1 << 26;
-/// Most pairs of contours compared to tell whether a shape's contours overlap.
-const MAX_CONTOUR_PAIRS: usize = 1 << 22;
-/// Most pairs of lines compared to tell whether a shape's contours cross themselves.
-const MAX_LINE_PAIRS: usize = 1 << 26;
-/// Smallest longer side a shape is united at (points).
-const UNITED_SIZE: f64 = 1000.0;
 
 const TRANSPARENCY: &str =
     "transparency (opacity, blending modes, opacity masks, see-through gradients) is written opaque: EPS has none, flatten it first";
@@ -338,6 +334,11 @@ fn invertible(a: Affine) -> bool {
     det.is_finite() && det.abs() > 1e-12
 }
 
+/// Can glyph `g` be shown through a font: is it an outline that is not bent along a path?
+fn fits_a_font(g: &PositionedGlyph) -> bool {
+    !g.outline.elements().is_empty() && g.bend.is_none() && g.image.is_none() && g.colour.is_none() && invertible(g.xf)
+}
+
 /// Is a stroke in `p` painted over its area, as a pattern's tiles or a gradient's image?
 fn paints_area(p: &Paint) -> bool {
     match p {
@@ -349,115 +350,6 @@ fn paints_area(p: &Paint) -> bool {
 
 fn overlaps(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
-}
-
-/// The path that clips, by the even-odd rule, to what of `frame` lies outside `shape` filled by
-/// `rule`: the frame plus the shape. Where contours of a nonzero shape overlap (a strikethrough
-/// over a letter) or one crosses itself (the middle of a five-pointed star drawn in one stroke),
-/// even-odd would count what is covered twice as outside, so such a shape is united first.
-/// The flag is false when the union could not be made or verified; the clip then takes the
-/// unverified union, or without one the shape as it is. `stretch` is how many times as large as here
-/// the clip is drawn.
-pub(crate) fn outside_clip(shape: &BezPath, rule: FillRule, frame: Rect, stretch: f64) -> (BezPath, bool) {
-    let mut outside = frame.to_path(0.1);
-    if rule != FillRule::NonZero || !(contours_overlap(shape, MAX_CONTOUR_PAIRS) || crosses_itself(shape, MAX_LINE_PAIRS)) {
-        outside.extend(shape.iter());
-        return (outside, true);
-    }
-    let united = united(shape, stretch);
-    outside.extend(united.as_ref().map_or(shape, |(path, _)| path).iter());
-    (outside, united.is_some_and(|(_, verified)| verified))
-}
-
-/// The outline of `shape` filled by the nonzero rule, and whether it was verified. Uniting drops
-/// contours thinner than a fixed width, so a small shape (type of a small size in a scaled text
-/// object) is united enlarged, and one drawn `stretch` times as large at that size or larger.
-fn united(shape: &BezPath, stretch: f64) -> Option<(BezPath, bool)> {
-    let b = shape.bounding_box();
-    let scale = (UNITED_SIZE / b.width().max(b.height())).max(stretch).max(1.0);
-    if !scale.is_finite() {
-        return None;
-    }
-    let large = PathData::from_bezpath(&(Affine::scale(scale) * shape));
-    let (rule, precision) = (FillRule::NonZero, craft_pathops::DEFAULT_PRECISION);
-    let checked = craft_pathops::try_boolean_checked(&large, rule, &PathData::default(), rule, craft_pathops::BoolOp::Union, precision).ok();
-    let verified = checked.is_some();
-    let mut out = checked.or_else(|| craft_pathops::try_normalize(&large, rule).ok())?.to_bezpath();
-    out.apply_affine(Affine::scale(1.0 / scale));
-    (!out.elements().is_empty()).then_some((out, verified))
-}
-
-/// Do the boxes of two contours of `shape` that run in the same direction overlap? (A counter
-/// runs against the contour it is in.) Past `max_pairs` compared pairs they are taken to overlap.
-pub(crate) fn contours_overlap(shape: &BezPath, max_pairs: usize) -> bool {
-    let mut contours: Vec<(f64, Rect)> = PathData::from_bezpath(shape)
-        .subpaths
-        .into_iter()
-        .map(|sp| {
-            let contour = PathData::new(vec![sp]).to_bezpath();
-            (contour.area(), contour.bounding_box())
-        })
-        .collect();
-    contours.sort_unstable_by(|(_, a), (_, b)| a.x0.total_cmp(&b.x0));
-    let mut pairs = 0;
-    contours.iter().enumerate().any(|(i, (area, a))| {
-        contours.iter().skip(i + 1).take_while(|(_, b)| b.x0 < a.x1).any(|(other, b)| {
-            pairs += 1;
-            pairs > max_pairs || (area * other > 0.0 && a.intersect(*b).area() > 0.0)
-        })
-    })
-}
-
-/// Does a contour of `shape`, closed as a fill closes it, cross or touch itself? Its curves are
-/// compared as lines that keep to within 1/10,000 of the shape's size. Past `max_pairs` compared
-/// pairs of lines it is taken to.
-pub(crate) fn crosses_itself(shape: &BezPath, max_pairs: usize) -> bool {
-    let b = shape.bounding_box();
-    let tolerance = b.width().max(b.height()) * 1e-4;
-    if !(tolerance > 0.0 && tolerance.is_finite()) {
-        return false;
-    }
-    let mut contours: Vec<Vec<Point>> = vec![];
-    kurbo::flatten(shape, tolerance, |el| match el {
-        kurbo::PathEl::MoveTo(p) => contours.push(vec![p]),
-        kurbo::PathEl::LineTo(p) => {
-            if let Some(contour) = contours.last_mut()
-                && contour.last() != Some(&p)
-            {
-                contour.push(p);
-            }
-        }
-        _ => {}
-    });
-    let mut pairs = 0;
-    contours.iter_mut().any(|points| {
-        while points.len() > 1 && points.first() == points.last() {
-            points.pop();
-        }
-        let count = points.len();
-        let ends = points.iter().zip(points.iter().cycle().skip(1));
-        let mut lines: Vec<(usize, kurbo::Line)> = ends.map(|(a, b)| kurbo::Line::new(*a, *b)).enumerate().collect();
-        lines.sort_unstable_by(|(_, a), (_, b)| a.p0.x.min(a.p1.x).total_cmp(&b.p0.x.min(b.p1.x)));
-        lines.iter().enumerate().any(|(k, (i, a))| {
-            let right = a.p0.x.max(a.p1.x);
-            lines.iter().skip(k + 1).take_while(|(_, b)| b.p0.x.min(b.p1.x) <= right).any(|(j, b)| {
-                pairs += 1;
-                let apart = i.abs_diff(*j);
-                // Neighbors meet at the point they share.
-                pairs > max_pairs || (apart > 1 && apart + 1 < count && lines_meet(*a, *b))
-            })
-        })
-    })
-}
-
-/// Do lines `a` and `b` cross or touch?
-fn lines_meet(a: kurbo::Line, b: kurbo::Line) -> bool {
-    // Whether both ends of `line` lie strictly on one side of the line through `through`.
-    let beside = |through: kurbo::Line, line: kurbo::Line| {
-        let side = |p: Point| (through.p1 - through.p0).cross(p - through.p0);
-        side(line.p0) * side(line.p1) > 0.0
-    };
-    overlaps(a.bounding_box(), b.bounding_box()) && !beside(a, b) && !beside(b, a)
 }
 
 /// The colorant name spot swatch `name` of `doc` is written under: its own name, except that `All`
@@ -532,6 +424,8 @@ pub(crate) struct Scene<'a> {
     placements: Vec<(usize, usize)>,
     /// What the placements in `placements` add to `body`'s length when the page is finished.
     pending: usize,
+    /// What the tiles of the page's pattern fills may still hold.
+    tile_work: TileWork,
     /// The most the page body may grow to ([`MAX_BODY`]).
     max_body: usize,
     /// Symbols and brush art being written inside one another.
@@ -607,6 +501,7 @@ impl<'a> Scene<'a> {
             codes: vec![],
             placements: vec![],
             pending: 0,
+            tile_work: TileWork::default(),
             max_body: MAX_BODY,
             nest: 0,
             pattern_depth: 0,
@@ -638,6 +533,13 @@ impl<'a> Scene<'a> {
     /// none down is drawn as nothing on it.
     pub fn on_plate(mut self, plate: bool) -> Self {
         self.plate = plate;
+        self
+    }
+
+    /// This scene with pattern tiles of at most `limit` objects and points.
+    #[cfg(test)]
+    pub fn with_tile_work(mut self, limit: usize) -> Self {
+        self.tile_work = TileWork::with_limit(limit);
         self
     }
 
@@ -1309,8 +1211,17 @@ impl<'a> Scene<'a> {
                     let offsets = def.offsets_placed(*xf, area);
                     if offsets.is_empty() && def.exceeds_tile_limit(*xf, area) {
                         self.one_paint_pattern(def, bounds, area, [PATTERN_TILES, PATTERN_OFF_PLATE]);
+                    } else if self.tiles_fit(def, *xf, offsets.len()) {
+                        self.tiles(def, *xf, &offsets);
+                    } else {
+                        // The tiles that reach the page can fit where all of them don't.
+                        let on_page = def.offsets_placed(*xf, area.intersect(self.region));
+                        if on_page.len() < offsets.len() && self.tiles_fit(def, *xf, on_page.len()) {
+                            self.tiles(def, *xf, &on_page);
+                        } else {
+                            self.one_paint_pattern(def, bounds, area, [TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE]);
+                        }
                     }
-                    self.tiles(def, *xf, &offsets);
                 }
                 None if self.plate => self.warn(MISSING_PATTERN_OFF_PLATE),
                 None => {
@@ -1321,6 +1232,46 @@ impl<'a> Scene<'a> {
             Paint::Solid { .. } => self.draw_solid(p, |s| s.rect_fill(area)),
             Paint::None => {}
         }
+    }
+
+    /// Whether the page has room for `count` tiles of `def`, placed by `paint_xf`
+    /// ([`TileWork::reserve_typed`]). Type that a print job's fonts show counts by its text, with the
+    /// outlines that are drawn beside it ([`type_beside_text`]). Where gradients are stepped fills, each
+    /// of their bands counts ([`Self::bands`]). On a page that the output device separates, overprinting
+    /// art counts once for each ink it is drawn in alone ([`Self::gradient`], [`Self::overprint_passes`]),
+    /// and all of a tile's art overprints where the fill does.
+    fn tiles_fit(&mut self, def: &PatternDef, paint_xf: Affine, count: usize) -> bool {
+        let doc = self.doc;
+        let by_ink = self.in_rip && self.o.overprint == Overprint::Preserve;
+        let writer = TileWriter {
+            type_outlines: self.fonts.is_none(),
+            type_strokes: TypeStrokes::InType,
+            trimmed_outlines: true,
+            clipped_strokes: true,
+            conic_wedges: CONIC_WEDGE_COUNT,
+            diamond_quadrants: true,
+            gradient_bands: if self.smooth_gradients() { 0 } else { MAX_STEPS },
+            gradients_by_ink: by_ink,
+            solids_by_ink: by_ink && self.o.level != Level::Three,
+            overprinting: by_ink && self.overprinting,
+            ..TileWriter::default()
+        }
+        .drawn_under(self.placed * paint_xf);
+        let brushes = &self.brushes;
+        let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| {
+            let (brush, path) = (brushes.stroke(doc, st)?, path?);
+            Some(vectorcraft_brush::stroke_pieces_within(doc, &brush, path, st, left))
+        };
+        let fonts = self.fonts;
+        let mut type_art = |n: &Node, t: &TextObject| {
+            let fonts = fonts?.borrow();
+            let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+            let mut shown = |run: &TextRun, _, g: &PositionedGlyph| {
+                matches!(run.style.fill, Paint::Solid { .. }) && fits_a_font(g) && fonts.shows(g.font_id, g.gid, g.outline.elements().len())
+            };
+            Some(type_beside_text(n, t, &layout, &n.appearance.items, &mut shown))
+        };
+        self.tile_work.reserve_typed(doc, def, count, writer, &mut art, &mut type_art)
     }
 
     /// Draw the tiles of `def`, placed by `paint_xf`, at `offsets`
@@ -1358,9 +1309,9 @@ impl<'a> Scene<'a> {
         (self.region, self.placed) = (region, placed);
     }
 
-    /// Fill `area` with one paint for pattern `def`, whose tiles aren't written: it is nested too deep
-    /// or needs more tiles than a fill places. The first of the warnings is for the paint, and the
-    /// second for a fill left out of a plate.
+    /// Fill `area` with one paint for pattern `def`, whose tiles aren't written: it is nested too
+    /// deep, needs more tiles than a fill places, or its tiles hold too much. The first of the warnings
+    /// is for the paint, and the second for a fill left out of a plate.
     fn one_paint_pattern(&mut self, def: &PatternDef, bounds: Rect, area: Rect, [written, left_out]: [&str; 2]) {
         let doc = self.doc;
         match def.stand_in_paint(self.plate, &|st| self.brushes.stroke(doc, st).is_some()) {
@@ -1431,9 +1382,9 @@ impl<'a> Scene<'a> {
             }
             Some(StrokeAlign::Outside) => {
                 // Everything outside the path, in a frame around all the stroke reaches.
-                let (outside, exact) = outside_clip(bp, rule, reach.inflate(1.0, 1.0), max_stretch(self.placed));
+                let (outside, exact) = stroke::outside_clip(bp, rule, reach.inflate(1.0, 1.0), max_stretch(self.placed));
                 if !exact {
-                    self.warn("an outside stroke may cover its fill, or stop short, where parts of a complex path overlap");
+                    self.warn(stroke::OUTSIDE_CLIP_INEXACT);
                 }
                 self.line("q");
                 self.push_path(&outside);
@@ -1488,13 +1439,14 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// Paint character stroke `st` of the glyphs `bp` in text space, which `xf` places. A stroke
+    /// Paint character stroke `st` of the glyphs `bp` in text space ([`Self::placed`]). A stroke
     /// written as its outline is drawn in a space enlarged to about the size it is shown at
     /// ([`stroke::enlarged_for_writer`]), whose coordinates keep their precision in the decimals a
     /// number is written with.
-    fn char_stroke(&mut self, bp: &BezPath, st: &StrokeLayer, bounds: Rect, xf: Affine) {
+    fn char_stroke(&mut self, bp: &BezPath, st: &StrokeLayer, bounds: Rect) {
         let clear = matches!(&st.paint, Paint::Gradient(g) if g.contour().is_some() && g.has_only_transparent_stops());
-        let enlarged = if clear { None } else { stroke::enlarged_for_writer(bp, FillRule::NonZero, st, xf, paints_area(&st.paint)) };
+        let area_paint = paints_area(&st.paint);
+        let enlarged = if clear { None } else { stroke::enlarged_for_writer(bp, FillRule::NonZero, st, self.placed, area_paint) };
         let Some((enlarged, area)) = enlarged else {
             self.stroke(bp, FillRule::NonZero, st, bounds);
             return;
@@ -1508,8 +1460,8 @@ impl<'a> Scene<'a> {
         self.region = larger.transform_rect_bbox(region);
         self.placed = placed * larger.inverse();
         match area {
-            // In a tile drawn larger than its art, the area is outlined as fine as the tile shows it.
-            Some(area) if max_stretch(placed) <= max_stretch(xf) * (1.0 + 1e-6) => {
+            // Where the enlarged space is still drawn larger, the area is outlined as fine as it is shown.
+            Some(area) if max_stretch(self.placed) <= 1.0 + 1e-6 => {
                 self.note_item(st.opacity, st.blend);
                 let overprint = self.overprints(st.overprint, &st.paint);
                 self.fill(&area.to_bezpath(), FillRule::NonZero, &st.paint.stroke_as_fill(), st.paint_bounds(bounds), overprint);
@@ -1673,7 +1625,7 @@ impl<'a> Scene<'a> {
             }
             if run.style.has_stroke() {
                 // Character strokes are drawn in text space, with their cap, join and dashes.
-                self.char_stroke(&bp, &run.style.stroke_layer(), layout.bounds, t.xf);
+                self.char_stroke(&bp, &run.style.stroke_layer(), layout.bounds);
             }
         }
         (self.region, self.placed) = (region, placed);
@@ -1705,7 +1657,7 @@ impl<'a> Scene<'a> {
     /// the job's fonts `fonts` (recorded in `used`); `None` when it is drawn as an outline: a glyph
     /// with no outline, a color glyph, one bent along a path, or one its face's fonts don't show.
     fn font_of(&mut self, fonts: &RefCell<FontJob>, g: &vectorcraft_text::PositionedGlyph) -> Option<(usize, f64)> {
-        if g.outline.elements().is_empty() || g.bend.is_some() || g.image.is_some() || g.colour.is_some() || !invertible(g.xf) {
+        if !fits_a_font(g) {
             return None;
         }
         let (face, upem) = fonts.borrow_mut().glyph(g.font_id, g.gid, g.outline.elements().len())?;
@@ -2088,6 +2040,11 @@ impl<'a> Scene<'a> {
         self.keep_below = keep;
     }
 
+    /// Whether linear, radial and diamond gradients are written as smooth shadings, else as stepped fills.
+    fn smooth_gradients(&self) -> bool {
+        self.o.level == Level::Three && !self.o.compatible_gradients
+    }
+
     /// [`Self::gradient`] placed as `geom`, with its stops `stops` in `space`.
     fn gradient_in(
         &mut self,
@@ -2104,7 +2061,7 @@ impl<'a> Scene<'a> {
             }
             return;
         }
-        let smooth = self.o.level == Level::Three && !self.o.compatible_gradients;
+        let smooth = self.smooth_gradients();
         let spans = if g.gradient.kind == GradientKind::Conic { None } else { self.inked_spans(space, stops, smooth) };
         match g.gradient.kind {
             GradientKind::Conic => self.conic_steps(geom, area, space, stops, &g.gradient),

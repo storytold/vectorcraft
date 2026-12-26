@@ -504,6 +504,9 @@ pub fn switch(app: &mut VectorcraftApp, key: &str) -> Result<String, String> {
     apply_record(ui, &w);
     crate::panel_docking::reconcile(&mut ui.dock_workspace);
     close_stale_flyout(ui);
+    if id != current {
+        crate::panel_docking::end_float_growth(app);
+    }
     sync_units(app);
     crate::panel_docking::show_panels(app);
     Ok(name)
@@ -531,6 +534,7 @@ pub fn reset(app: &mut VectorcraftApp) -> String {
     ui.custom_toolbars = toolbars;
     crate::panel_docking::reconcile(&mut ui.dock_workspace);
     close_stale_flyout(ui);
+    crate::panel_docking::end_float_growth(app);
     sync_units(app);
     crate::panel_docking::show_panels(app);
     current_name(&app.ui).to_string()

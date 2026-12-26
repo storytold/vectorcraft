@@ -129,3 +129,32 @@ fn the_other_edits_by_the_box_go_by_the_drawn_key() {
     let turn = app.run("view.rotateToSelection", json!({})).unwrap()["angle"].as_f64().unwrap();
     assert!((turn.abs() - 90.0).abs() < 1e-6, "the drawn box is a quarter turn round: {turn}");
 }
+
+/// Rotate View to Selection turns the view to the angle of the box the canvas draws: that of the
+/// blend with the blend and its key selected, also when the key has an angle of its own, and none
+/// with anchors selected, whose box is square to the page.
+#[test]
+fn rotate_view_to_selection_goes_by_the_box_of_a_blend_with_its_key() {
+    let (mut app, _) = canvas_app();
+    let (blend, bar) = turned_bar(&mut app);
+    app.run("select.set", json!({"ids": [bar.0]})).unwrap();
+    app.run("object.rotateBoundingBox", json!({"angle": 15})).unwrap();
+    app.run("select.set", json!({"ids": [blend.0]})).unwrap();
+    app.run("object.rotate", json!({"angle": 30})).unwrap();
+    app.run("select.set", json!({"ids": [blend.0, bar.0]})).unwrap();
+    let to_selection = |app: &mut VectorcraftApp| {
+        let turn = app.run("view.rotateToSelection", json!({})).unwrap()["angle"].as_f64().unwrap();
+        assert_eq!(app.view().unwrap().rotation, turn);
+        turn
+    };
+    let (turn, boxed) = (to_selection(&mut app), app.selection_box().unwrap().angle);
+    assert!((turn - 30.0).abs() < 1e-6 && (turn - boxed).abs() < 1e-6, "the view at {turn}, the box at {boxed}");
+
+    let pick = |mode: &str| json!({"items": [{"id": bar.0, "anchors": [[0, 1], [0, 2]]}], "mode": mode});
+    app.run("select.set", json!({"ids": [blend.0]})).unwrap();
+    app.run("select.anchorsMany", pick("add")).unwrap();
+    assert_eq!(app.session.active().unwrap().selection.objects, [blend, bar]);
+    assert_eq!((to_selection(&mut app), app.selection_box().unwrap().angle), (0.0, 0.0), "the blend and anchors of its key");
+    app.run("select.anchorsMany", pick("set")).unwrap();
+    assert_eq!((to_selection(&mut app), app.selection_box().unwrap().angle), (0.0, 0.0), "anchors of the key alone");
+}
