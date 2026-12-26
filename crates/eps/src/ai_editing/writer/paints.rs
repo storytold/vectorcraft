@@ -645,7 +645,8 @@ impl Writer<'_> {
         s.push_str("BD\n%AI5_EndGradient\n");
     }
 
-    /// A stop's color and its style: gray `lightness 0`, CMYK `c m y k 1`, RGB (and Lab, as RGB)
+    /// A stop's color, in the document's color model ([`ai_ops::in_mode`]), and its style: gray
+    /// `lightness 0`, CMYK `c m y k 1`, RGB (and Lab, as RGB) in an RGB document
     /// `c m y k r g b 2` with its CMYK equivalent; a spot color its full color's CMYK equivalent,
     /// then its RGB values when it isn't CMYK, its name and how much lighter than the full color,
     /// then `3` (CMYK), or `1 4` (RGB, and Lab as RGB). RGB values are in the working RGB space: an
@@ -678,7 +679,7 @@ impl Writer<'_> {
                 self.warn(STOP_LINKS);
             }
         }
-        match stop.color {
+        match ai_ops::in_mode(stop.color, doc.color_mode) {
             Color::Gray { k } => {
                 ps::push_num(s, f64::from(1.0 - unit(k)));
                 s.push_str(" 0 ");
