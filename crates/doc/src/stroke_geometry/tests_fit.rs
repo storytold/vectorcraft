@@ -108,8 +108,13 @@ fn runs_that_differ_by_rounding_hold_as_many_periods() {
         let d = dash(&line(run), &fitted(&[6.0, 4.0], 0.0)).unwrap();
         assert_eq!(moves(&d.path), 4, "{run}");
     }
-    let d = dash(&line(24.99), &fitted(&[6.0, 4.0], 0.0)).unwrap();
-    assert_eq!(moves(&d.path), 3);
+    // A line and its dashes scaled together hold as many.
+    for scale in [0.1, 1.0, 2.0, 50.0] {
+        for (run, count) in [(24.9995, 4), (24.99, 3)] {
+            let d = dash(&line(run * scale), &fitted(&[6.0 * scale, 4.0 * scale], 0.0)).unwrap();
+            assert_eq!(moves(&d.path), count, "{run} at {scale}");
+        }
+    }
     // The vertical sides measure 24.999999999999996 from these corners.
     let square = Rect::new(10.0, 7.3, 35.0, 32.3).to_path(0.1);
     let d = dash(&square, &fitted(&[6.0, 4.0], 0.0)).unwrap();

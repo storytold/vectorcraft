@@ -1885,10 +1885,10 @@ fn image_shapes(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool 
 /// with drawn looks put back in it) draw as `look`, its drawn look, compared over all that it draws,
 /// effects included ([`crate::import::ai::envelope::warped_alike`], or for copies
 /// [`crate::import::ai::envelope::copied_alike`], which compares with no page), on `layer`, a layer
-/// id no other node has? Both are drawn shown, opaque and in the Normal mode, and the object without
-/// its opacity mask when its look has none, as in a file that holds it on the object alone; a hidden
-/// look and its object are drawn with what they hold shown as it is once they are ([`show_look_members`], after
-/// [`hide_copies`] for the look, by `own` and `joined`). With `varied`, the differences are weighed
+/// id no other node has? Both are drawn shown, opaque and in the Normal mode, and an object
+/// with aligned dashes without its opacity mask when its look has none, as a save writes it; a hidden
+/// look and its object are drawn with what they hold shown as it is once they are
+/// ([`show_look_members`], after [`hide_copies`] for the look, by `own` and `joined`). With `varied`, the differences are weighed
 /// against the pixels where it shows: the stroke with a centered width array, or the looks put back
 /// in the group. Unless the look is on `%_` lines itself (`hidden`), the copies in it that are on
 /// `%_` lines (`hidden_ids`) are left out, but not the text slots of `kept_type` ([`strip`]).
@@ -1915,8 +1915,8 @@ fn look_alike(
     hide_copies(&mut plain, object, &appearance.effects, own, joined);
     show_look_members(&mut plain, own, joined);
     show_look_members(&mut live, own, joined);
-    // A file holds the object's opacity mask on the object, so a look without one is compared without it.
-    if live.extras().mask.is_some() && plain.extras().mask.is_none() {
+    // A save writes the opacity mask of an object with aligned dashes on the object alone.
+    if crate::import::ai::aligns_dashes(appearance) && live.extras().mask.is_some() && plain.extras().mask.is_none() {
         live.extras_mut().mask = None;
     }
     for n in [&mut live, &mut plain] {

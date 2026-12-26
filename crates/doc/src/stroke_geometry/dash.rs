@@ -24,10 +24,11 @@ const MAX_STEPS: f64 = 20_000_000.0;
 pub const MIN_ENTRY: f64 = 1e-6;
 /// A run between corners shorter than this keeps the pattern's own lengths (too short to fit).
 const MIN_RUN: f64 = 1e-6;
-/// A run this much shorter than halfway between two counts of periods still takes the larger count, as
-/// the halfway run does: lengths that differ only by how coordinates are rounded, in memory or in a
-/// file with four decimals, are fitted alike.
-const TIE: f64 = 5e-4;
+/// A run shorter than halfway between two counts of periods by this part of a period still takes the
+/// larger count, as the halfway run does: lengths that differ only by how coordinates are rounded, in
+/// memory or in a file with four decimals, are fitted alike, for periods of a few points or more. As a
+/// part of the period it leaves the count alone when a path and its dashes are scaled together.
+const TIE: f64 = 1e-4;
 /// Arc-length tolerance of the generator.
 const EPS: f64 = 1e-9;
 
@@ -190,8 +191,7 @@ impl Plan {
             let j = (i + 1..n).find(|&j| restart[j]).unwrap_or(n);
             let run: f64 = lens[i..j].iter().sum();
             if run > MIN_RUN {
-                // For a period too short for that, the margin is a small part of the period.
-                let k = ((run + TIE.min(period * 1e-3)) / period).round().max(1.0);
+                let k = (run / period + TIE).round().max(1.0);
                 scale[i..j].fill(run / (k * period));
                 periods += k;
             } else {

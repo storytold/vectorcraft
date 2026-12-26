@@ -14319,8 +14319,8 @@ fn fine_aligned_dashes_on_a_path_warn_only_when_they_are_lost() {
 #[test]
 fn a_path_that_rounding_gives_other_aligned_dashes_is_written_as_its_outline() {
     let mut doc = one_swatch_document(200.0, 100.0);
-    // One period of 10.0001 along the line as it is, two along it from 60 to 74.9997.
-    let line = PathData::single(craft_geom::SubPath::polyline(&[(60.00004, 50.0).into(), (74.99968, 50.0).into()], false));
+    // One period of 10.0001 along the line as it is, two along it from 60 to 74.9992.
+    let line = PathData::single(craft_geom::SubPath::polyline(&[(60.00004, 50.0).into(), (74.99918, 50.0).into()], false));
     let n = Node::path(doc.alloc_id(), line, dashed_alone(2.0, &[6.0, 4.0001]));
     put(&mut doc, n);
     let out = export_ai_editing(&doc, &opts()).unwrap();
