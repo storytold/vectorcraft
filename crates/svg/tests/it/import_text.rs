@@ -3,7 +3,7 @@
 
 use craft_geom::{Point, Rect};
 use vectorcraft_color::{GradientKind, Paint};
-use vectorcraft_doc::{CharStyle, Document, Justify, Node, NodeKind, TextKind, TextObject};
+use vectorcraft_doc::{CharStyle, Document, GlyphForm, Justify, Node, NodeKind, TextKind, TextObject};
 use vectorcraft_svg::{import, import_with_report};
 use vectorcraft_text::{FontDb, layout, spacing_scale};
 
@@ -1607,6 +1607,255 @@ fn font_variation_settings_become_variable_font_settings() {
     for c in ['c', 'f'] {
         assert!(axes(c).is_empty(), "{c}: {:?}", axes(c));
     }
+}
+
+/// `font-feature-settings` becomes the characters' OpenType settings, inherited as CSS inherits it.
+/// Capital forms (`case`) are those of All Caps, which would turn other letters to capitals, so they
+/// are read where an element's characters are all capitals.
+#[test]
+fn font_feature_settings_become_opentype_settings() {
+    let d = open(
+        r#"<text y="20" style="font-feature-settings: 'case', &quot;dlig&quot; 2, 'salt' 2, 'zzzz' 1">A<tspan>b</tspan><tspan style="font-feature-settings: normal">C</tspan><tspan style="font-feature-settings: 'dlig' maybe">D</tspan><tspan style="font-feature-settings: unset">E</tspan><tspan style="font-feature-settings: 'liga' 0, 'calt' off, 'fwid', 'palt'">F</tspan></text>"#,
+    );
+    let t = only_text(&d);
+    let settings = |c: char| {
+        let st = &t.runs.iter().find(|r| r.text.contains(c)).unwrap().style;
+        (st.features.join(" "), st.all_caps, st.glyph_form, st.proportional_metrics)
+    };
+    let default = GlyphForm::Default;
+    for c in ['A', 'D', 'E'] {
+        assert_eq!(settings(c), ("dlig salt=2".to_string(), true, default, false), "{c}");
+    }
+    assert_eq!(settings('b'), ("dlig salt=2".to_string(), false, default, false));
+    assert_eq!(settings('C'), (String::new(), false, default, false));
+    assert_eq!(settings('F'), ("-calt -liga".to_string(), false, GlyphForm::FullWidth, true));
+}
+
+/// A declaration of font settings that CSS ignores leaves the ones it follows, on the element, in a rule
+/// or in an attribute. One that a variable makes invalid counts as not set: the inherited settings
+/// apply, and not those it follows.
+#[test]
+fn ignored_font_settings_leave_the_ones_they_follow() {
+    // Longer than the values that are read.
+    let long = format!("{}1", " ".repeat(5000));
+    let d = open(&format!(
+        r#"<style>.r {{ font-feature-settings: 'dlig'; font-variation-settings: 'wght' 300 }} .s {{ font-feature-settings: 'dlig' maybe; font-variation-settings: 'wght' }}</style>
+        <text y="20" style="--bad: nope; font-feature-settings: 'liga' 0; font-variation-settings: 'wght' 650">a<tspan style="font-feature-settings: 'dlig'; font-feature-settings: 'liga' nope; font-variation-settings: 'wght' 300; font-variation-settings: 'wght' heavy">b</tspan><tspan class="r s">c</tspan><tspan class="r" style="font-feature-settings: {long}; font-variation-settings: 'wdth' 80{long}">d</tspan><tspan class="r" style="font-feature-settings: var(--bad); font-variation-settings: var(--bad)">e</tspan><tspan class="r" style="font-feature-settings: unset; font-variation-settings: inherit">f</tspan><tspan font-feature-settings="{long}" font-variation-settings="{long}">g</tspan><tspan style="font-feature-settings: 'dlig'; font-feature-settings: 'var(' -1; font-variation-settings: 'wght' 300; font-variation-settings: 'var(' heavy">h</tspan></text>"#
+    ));
+    let t = only_text(&d);
+    for (c, features, weight) in [
+        ('a', "-liga", 650.0),
+        ('b', "dlig", 300.0),
+        ('c', "dlig", 300.0),
+        ('d', "dlig", 300.0),
+        ('e', "-liga", 650.0),
+        ('f', "-liga", 650.0),
+        ('g', "-liga", 650.0),
+        // A `var(` in quotes is no variable.
+        ('h', "dlig", 300.0),
+    ] {
+        let st = &t.runs.iter().find(|r| r.text.contains(c)).unwrap().style;
+        assert_eq!((st.features.join(" ").as_str(), st.font_axes.get("wght")), (features, Some(&weight)), "{c}");
+    }
+}
+
+/// The `font` shorthand sets the font features and variation settings back to none, with a variable
+/// in it too, and settings after it are kept.
+#[test]
+fn the_font_shorthand_clears_inherited_font_settings() {
+    let d = open(
+        r#"<text y="20" style="--size: 12px; font-feature-settings: 'smcp', 'liga' 0; font-variation-settings: 'wght' 650">a<tspan style="font: 12px Inter">b</tspan><tspan style="font: var(--size) Inter">c</tspan><tspan style="font: 12px Inter; font-feature-settings: 'dlig'">d</tspan><tspan style="font-feature-settings: 'dlig'; font: 12px 'var(x'">e</tspan></text>"#,
+    );
+    let t = only_text(&d);
+    for (c, features, axes) in [('a', "-liga smcp", 1), ('b', "", 0), ('c', "", 0), ('d', "dlig", 0), ('e', "", 0)] {
+        let st = &t.runs.iter().find(|r| r.text.contains(c)).unwrap().style;
+        assert_eq!((st.features.join(" ").as_str(), st.font_axes.len()), (features, axes), "{c}");
+    }
+}
+
+/// A `font` shorthand that names a keyword of CSS as a family, without quotes, is ignored with all it
+/// sets, as in CSS (https://www.w3.org/TR/css-fonts-4/#family-name-syntax). In quotes or with another
+/// word it is a name.
+#[test]
+fn a_font_shorthand_with_a_keyword_for_a_family_is_ignored() {
+    let open_with = |font: &str| {
+        open(&format!(
+            r#"<text y="20" font-size="30" style="font-feature-settings: 'dlig'; font-variation-settings: 'wght' 650"><tspan style="font: {font}">a</tspan></text>"#
+        ))
+    };
+    for (font, ignored) in [
+        ("12px inherit", true),
+        ("bold 12px/1.5 Initial", true),
+        ("12px Inter, unset", true),
+        ("12px revert-layer, Inter", true),
+        ("12px default", true),
+        ("12px 'inherit'", false),
+        ("12px Inherit Sans", false),
+        ("12px 'One, unset, two'", false),
+    ] {
+        let d = open_with(font);
+        let st = &only_text(&d).runs[0].style;
+        let around = (st.size, st.features.join(" "), st.font_axes.len());
+        let expected = if ignored { (30.0, "dlig".to_string(), 1) } else { (12.0, String::new(), 0) };
+        assert_eq!(around, expected, "{font}");
+    }
+}
+
+/// A value from a variable keeps the `!important` of its declaration, over another important one of the
+/// element or of a rule.
+#[test]
+fn a_value_from_a_variable_keeps_its_importance() {
+    let d = open(
+        r#"<style>.off { font-feature-settings: 'dlig' !important; font-weight: 400 !important; fill: #00f !important }
+        #c { font-feature-settings: var(--f) !important; font-weight: var(--w) !important; fill: var(--p) !important }</style>
+        <text y="20" style="--f: 'smcp'; --w: 700; --p: #f00"><tspan style="font-feature-settings: 'dlig' !important; font-feature-settings: var(--f) !important; font-weight: 400 !important; font-weight: var(--w) !important; fill: #00f !important; fill: var(--p) !important">a</tspan><tspan class="off" style="font-feature-settings: var(--f) !important; font-weight: var(--w) !important; fill: var(--p) !important">b</tspan><tspan class="off" id="c">c</tspan><tspan class="off" style="font-feature-settings: var(--f); font-weight: var(--w); fill: var(--p)">d</tspan></text>"#,
+    );
+    let t = only_text(&d);
+    for (c, features, weight, fill) in [
+        ('a', "smcp", "Bold", (255, 0, 0)),
+        ('b', "smcp", "Bold", (255, 0, 0)),
+        ('c', "smcp", "Bold", (255, 0, 0)),
+        // Without it, the important one of the rule stays.
+        ('d', "dlig", "Regular", (0, 0, 255)),
+    ] {
+        let st = &t.runs.iter().find(|r| r.text.contains(c)).unwrap().style;
+        assert_eq!((st.features.join(" ").as_str(), st.font_style.as_str()), (features, weight), "{c}");
+        assert_eq!(st.fill, Paint::solid(vectorcraft_color::Color::rgb8(fill.0, fill.1, fill.2)), "{c}");
+    }
+    // An object it hides opens hidden.
+    let d = open(r#"<rect width="9" height="9" style="--d: none; display: var(--d) !important"/>"#);
+    assert_eq!(art(&d).iter().map(|n| n.visible).collect::<Vec<_>>(), [false]);
+}
+
+/// A `font` that is a keyword sets the size and the settings too: `initial` to the ones type starts
+/// with, and the others to the ones around the element, over those that the element sets before.
+#[test]
+fn a_font_keyword_sets_the_size_and_the_font_settings() {
+    for (font, inherits) in [
+        ("initial", false),
+        ("Initial", false),
+        ("var(--missing, initial)", false),
+        ("inherit", true),
+        ("unset", true),
+        ("revert", true),
+        ("var(--missing, inherit)", true),
+    ] {
+        let d = open(&format!(
+            r#"<text y="20" style="font-size: 30px; font-feature-settings: 'smcp'; font-variation-settings: 'wght' 650">a<tspan style="font-size: 20px; font-feature-settings: 'dlig'; font-variation-settings: 'wght' 300; font: {font}">b</tspan></text>"#
+        ));
+        let t = only_text(&d);
+        let style = |c: char| &t.runs.iter().find(|r| r.text.contains(c)).unwrap().style;
+        let (around, st) = (style('a'), style('b'));
+        assert_eq!((around.features.join(" ").as_str(), around.font_axes.get("wght")), ("smcp", Some(&650.0)), "{font}");
+        if inherits {
+            assert_eq!((&st.features, &st.font_axes, st.size), (&around.features, &around.font_axes, around.size), "{font}");
+        } else {
+            assert!(st.features.is_empty() && st.font_axes.is_empty(), "{font}: {:?} {:?}", st.features, st.font_axes);
+            assert!((st.size - 12.0).abs() < 1e-9, "{font}: {}", st.size);
+        }
+    }
+}
+
+/// The optical size setting of the characters of `t` that hold `c`.
+fn optical_size(t: &TextObject, c: char) -> Option<f64> {
+    t.runs.iter().find(|r| r.text.contains(c)).unwrap().style.font_axes.get("opsz").copied()
+}
+
+/// Type in a font with an optical size axis takes the font size as its optical size, within the axis,
+/// unless `font-optical-sizing` is `none` or the variation settings hold one
+/// (https://www.w3.org/TR/css-fonts-4/#font-optical-sizing-def). The font's axis runs from 6 to 144
+/// and is 12 by default.
+#[test]
+fn type_takes_its_optical_size_from_the_font_size() {
+    use vectorcraft_text::test_fonts::{OPTICAL_SIZE_FAMILY, optical_size_font};
+    FontDb::global().add_font(optical_size_font().unwrap());
+    let font = format!("'{OPTICAL_SIZE_FAMILY}'");
+    let d = open(&format!(
+        r#"<text y="20" font-family="{font}" font-size="30" style="--size: 40px; --auto: auto">a
+        <tspan font-size="2">b</tspan><tspan font-size="500">c</tspan><tspan font-size="12">d</tspan>
+        <tspan font-optical-sizing="none">e</tspan>
+        <tspan style="font-variation-settings: 'wght' 650">f</tspan><tspan style="font-variation-settings: 'opsz' 20">g</tspan>
+        <tspan font-family="No Such Font">h</tspan><tspan font-family="Source Sans 3">i</tspan>
+        <tspan style="font-optical-sizing: none">j
+        <tspan style="font-optical-sizing: inherit">k</tspan><tspan style="font-optical-sizing: small">l</tspan>
+        <tspan style="font-variation-settings: 'opsz' 20">m</tspan><tspan style="font-optical-sizing: AUTO">n</tspan>
+        <tspan style="font-optical-sizing: initial">o</tspan><tspan style="font-optical-sizing: var(--auto)">p</tspan>
+        <tspan style="font-optical-sizing: var(--missing, initial)">q</tspan><tspan style="font: 40px {font}">r</tspan>
+        <tspan style="font: var(--size) {font}">s</tspan><tspan style="font: initial; font-size: 50px">t</tspan>
+        </tspan><tspan style="font-optical-sizing: none; font-optical-sizing: small">u</tspan>
+        <tspan style="font-optical-sizing: none !important; font-optical-sizing: var(--auto) !important">v</tspan>
+        <tspan style="font-variation-settings: 'opsz' 12">w</tspan>
+        <tspan style="font-variation-settings: 'opsz' 12; font-optical-sizing: none">x</tspan></text>"#
+    ));
+    let t = only_text(&d);
+    for (c, size) in [
+        ('a', Some(30.0)),
+        ('b', Some(6.0)),
+        ('c', Some(144.0)),
+        // The size the font has by default is no setting.
+        ('d', None),
+        // No presentation attribute.
+        ('e', Some(30.0)),
+        ('f', Some(30.0)),
+        ('g', Some(20.0)),
+        ('h', None),
+        ('i', None),
+        ('j', None),
+        ('k', None),
+        ('l', None),
+        ('m', Some(20.0)),
+        ('n', Some(30.0)),
+        ('o', Some(30.0)),
+        ('p', Some(30.0)),
+        ('q', Some(30.0)),
+        ('r', Some(40.0)),
+        ('s', Some(40.0)),
+        ('t', Some(50.0)),
+        ('u', None),
+        // The variable's value keeps the importance of its declaration.
+        ('v', Some(30.0)),
+        // The file sets the font's own size: with `none` the type draws at it without a setting.
+        ('w', Some(12.0)),
+        ('x', None),
+    ] {
+        assert_eq!(optical_size(t, c), size, "{c}");
+    }
+    let weight = t.runs.iter().find(|r| r.text.contains('f')).unwrap().style.font_axes.get("wght");
+    assert_eq!(weight, Some(&650.0));
+}
+
+/// The font size that gives the optical size is the one in the text's user units: a transform and the
+/// size of the drawing don't change it, and a `<use>` with another font size does. Saved as SVG, the
+/// type opens with the same one.
+#[test]
+fn the_optical_size_follows_the_font_size_in_user_units() {
+    use vectorcraft_text::test_fonts::{OPTICAL_SIZE_FAMILY, optical_size_font};
+    FontDb::global().add_font(optical_size_font().unwrap());
+    let sizes = |d: &Document| texts(d).into_iter().map(|t| optical_size(t, 'a')).collect::<Vec<_>>();
+    let family = format!(r#"font-family="{OPTICAL_SIZE_FAMILY}""#);
+    let scaled = open(&format!(r#"<g transform="scale(3)"><text y="20" {family} font-size="30">a</text></g>"#));
+    assert_eq!(sizes(&scaled), [Some(30.0)]);
+    let uses = r##"<use href="#t" font-size="20"/><use href="#t" font-size="60"/>"##;
+    let used = open(&format!(r#"<defs><text id="t" y="50" {family}>a</text></defs>{uses}"#));
+    assert_eq!(sizes(&used), [Some(20.0), Some(60.0)]);
+    // 12 points are 16 pixels in a drawing with a physical size.
+    let text = format!(r#"<text y="50" {family} font-size="12pt">a</text>"#);
+    let physical = import(&format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="4in" height="3in">{text}</svg>"#)).unwrap();
+    assert_eq!(sizes(&physical), [Some(16.0)]);
+    let saved = vectorcraft_svg::export(&physical, &vectorcraft_svg::ExportOptions::default());
+    assert!(saved.contains("&quot;opsz&quot; 16") && !saved.contains("font-optical-sizing"), "{saved}");
+    assert_eq!(sizes(&import(&saved).unwrap()), [Some(16.0)]);
+}
+
+/// Flowed text takes one style, that of its first paragraph, so its capitals there aren't All Caps.
+#[test]
+fn flowed_text_with_capital_forms_keeps_its_letters() {
+    let d = open(
+        r#"<flowRoot style="font-feature-settings: 'case', 'dlig'"><flowRegion><rect width="200" height="100"/></flowRegion><flowPara>TITLE</flowPara><flowPara>body</flowPara></flowRoot>"#,
+    );
+    let t = only_text(&d);
+    assert_eq!(t.plain_text(), "TITLE\nbody");
+    assert!(t.runs.iter().map(|r| (r.style.all_caps, r.style.features.join(" "))).eq([(false, "dlig".to_string())]), "{:?}", t.runs);
 }
 
 #[test]

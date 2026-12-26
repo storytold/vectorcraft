@@ -44,8 +44,8 @@ use craft_geom::{Affine, BezPath, PathData, Point, Rect};
 use craft_svg::tree::usvg::roxmltree;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::setup::LANGUAGES;
-use vectorcraft_doc::{CharStyle, Dash, Justify, LineCap, LineJoin, ParaDirection, ParaStyle, StrokeLayer, TextKind, TextObject, TextRun};
-use vectorcraft_text::{FontDb, PositionedGlyph, TextLayout, css_style_name, spacing_scale};
+use vectorcraft_doc::{CharStyle, Dash, GlyphForm, Justify, LineCap, LineJoin, ParaDirection, ParaStyle, StrokeLayer, TextKind, TextObject, TextRun};
+use vectorcraft_text::{FontDb, FontMatch, OtFeatures, PositionedGlyph, TextLayout, css_style_name, ligatures_suppressed_by, spacing_scale};
 
 use super::css::{Styles, XNode};
 use super::{DEFAULT_FONT_SIZE, PT_PER_IN, href, vector_effect};
@@ -65,7 +65,8 @@ fn list(v: &str) -> impl Iterator<Item = &str> {
     v.split(|c: char| c.is_whitespace() || c == ',').filter(|t| !t.is_empty())
 }
 
-/// A quoted family name and the rest of the list, with CSS string escapes decoded.
+/// The CSS string (a family name, a font feature's tag) that `v` starts with, its escapes decoded, and
+/// what follows it.
 fn quoted_family(v: &str) -> Option<(String, &str)> {
     let mut chars = v.char_indices().peekable();
     let (_, quote) = chars.next().filter(|(_, c)| matches!(c, '\'' | '"'))?;
@@ -180,7 +181,7 @@ fn postscript_style<'a>(postscript: &'a str, family: &str) -> Option<&'a str> {
 fn listed_family(v: &str, face: Option<ExportedFace>) -> Option<(String, Option<String>)> {
     let mut families = Vec::new();
     let mut rest = v;
-    for _ in 0..3 {
+    for _ in 0..4 {
         if let Some((name, tail)) = quoted_family(rest.trim_start()) {
             let tail = tail.trim_start();
             if tail.is_empty() || tail.starts_with(',') {
@@ -241,25 +242,152 @@ fn baseline_height(keyword: &str) -> Option<[f64; 3]> {
     })
 }
 
-/// The axis settings of a `font-variation-settings` value (`"wght" 650, "wdth" 87.5`), by tag:
-/// none for `normal` and `initial`. `None` when an item isn't a quoted tag of four printable ASCII
-/// characters and a finite number, as CSS then ignores the declaration.
-fn variation_settings(v: &str) -> Option<std::collections::BTreeMap<String, f64>> {
+/// Longest `font-feature-settings` or `font-variation-settings` value read, in bytes: every element
+/// that inherits it reads it again.
+const MAX_SETTINGS_LEN: usize = 4096;
+
+/// The settings of a `font-feature-settings` or `font-variation-settings` value, by tag, each value
+/// read by `read`: none for `normal` and `initial`, and the last one of a tag given twice. `None` for
+/// one longer than [`MAX_SETTINGS_LEN`] and when an item isn't a CSS string of four printable ASCII
+/// characters with a value that `read` takes after it, as CSS then ignores the declaration.
+fn settings<T>(v: &str, read: impl Fn(&str) -> Option<T>) -> Option<std::collections::BTreeMap<String, T>> {
     let mut out = std::collections::BTreeMap::new();
+    if v.len() > MAX_SETTINGS_LEN {
+        return None;
+    }
     if ["normal", "initial"].iter().any(|k| v.trim().eq_ignore_ascii_case(k)) {
         return Some(out);
     }
-    for item in v.split(',') {
-        let item = item.trim();
-        let quote = item.chars().next().filter(|c| *c == '"' || *c == '\'')?;
-        let (tag, value) = item.get(1..)?.split_once(quote)?;
-        let value = value.trim().parse::<f64>().ok().filter(|v| v.is_finite())?;
+    let mut rest = Some(v);
+    while let Some(item) = rest {
+        let (tag, after) = quoted_family(item.trim_start())?;
+        let (value, next) = after.split_once(',').map_or((after, None), |(value, next)| (value, Some(next)));
+        let value = read(value.trim())?;
         if tag.len() != 4 || !tag.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
             return None;
         }
-        out.insert(tag.to_string(), value);
+        out.insert(tag, value);
+        rest = next;
     }
     Some(out)
+}
+
+/// The axis settings of a `font-variation-settings` value (`"wght" 650, "wdth" 87.5`), by tag, each a
+/// finite number ([`settings`]).
+fn variation_settings(v: &str) -> Option<std::collections::BTreeMap<String, f64>> {
+    settings(v, |value| value.parse::<f64>().ok().filter(|v| v.is_finite()))
+}
+
+/// Whether `v` is a keyword that leaves an inherited property the value it inherits.
+fn inherits(v: &str) -> bool {
+    ["inherit", "unset", "revert", "revert-layer"].iter().any(|k| v.trim().eq_ignore_ascii_case(k))
+}
+
+/// Whether CSS reads `v` as a value of `property`. Only `font-feature-settings`,
+/// `font-variation-settings` and `font-optical-sizing` are checked: any value of another property is
+/// taken to be one.
+pub(super) fn is_value(property: &str, v: &str) -> bool {
+    let is_settings = match property {
+        "font-feature-settings" => feature_settings(v).is_some(),
+        "font-variation-settings" => variation_settings(v).is_some(),
+        "font-optical-sizing" => optical_sizing(v).is_some(),
+        _ => return true,
+    };
+    is_settings || (v.len() <= MAX_SETTINGS_LEN && inherits(v))
+}
+
+/// Whether a `font-optical-sizing` value asks for the optical size that suits the font size: `auto` and
+/// `initial` do, and `none` doesn't. `None` for a value that is none of them.
+fn optical_sizing(v: &str) -> Option<bool> {
+    let is = |keyword: &str| v.trim().eq_ignore_ascii_case(keyword);
+    if is("none") { Some(false) } else { (is("auto") || is("initial")).then_some(true) }
+}
+
+/// The optical size axis (`opsz`) of an installed font.
+#[derive(Clone, Copy)]
+struct OpticalAxis {
+    min: f64,
+    max: f64,
+    /// The size the face draws at without a setting: that of its named instance (`10pt Bold`), else
+    /// the font's default one.
+    own: f64,
+}
+
+impl OpticalAxis {
+    /// The axis of the font of `st`. `None` for a font without one and for one that isn't installed.
+    fn of(st: &CharStyle) -> Option<Self> {
+        let (face, _) = FontDb::global().resolve(&st.font_family, &st.font_style).filter(|(_, found)| *found != FontMatch::Missing)?;
+        let axis = face.axes().into_iter().find(|a| a.tag == *b"opsz")?;
+        let own = face.axis_value(*b"opsz")?;
+        Some(Self { min: axis.min.min(axis.max).into(), max: axis.max.max(axis.min).into(), own: own.into() })
+    }
+}
+
+/// The features of a `font-feature-settings` value (`"liga" 0, "salt" 2`), by tag, 0 for one that is
+/// off: each has nothing, `on`, `off` or a whole number from 0 after its tag ([`settings`],
+/// <https://www.w3.org/TR/css-fonts-4/#font-feature-settings-prop>).
+fn feature_settings(v: &str) -> Option<std::collections::BTreeMap<String, u32>> {
+    settings(v, |value| match value {
+        "" => Some(1),
+        on if on.eq_ignore_ascii_case("on") => Some(1),
+        off if off.eq_ignore_ascii_case("off") => Some(0),
+        n => n.parse::<u32>().ok(),
+    })
+}
+
+/// Whether element `n` has characters of its own, spaces aside, and All Caps would show all of them
+/// as they are.
+fn all_capitals(n: XNode) -> bool {
+    let mut any = false;
+    for c in n.children().filter(XNode::is_text).filter_map(|t| t.text()).flat_map(str::chars) {
+        if !c.to_uppercase().eq([c]) {
+            return false;
+        }
+        any |= !c.is_whitespace();
+    }
+    any
+}
+
+/// Whether the font of `st` is installed and has no standard ligatures (`liga`).
+fn lacks_standard_ligatures(st: &CharStyle) -> bool {
+    let face = FontDb::global().resolve(&st.font_family, &st.font_style).filter(|(_, found)| *found != FontMatch::Missing);
+    face.is_some_and(|(face, _)| !crate::css::has_feature(&face, "liga"))
+}
+
+/// Give `st`, whose font and tracking are known, the settings of a file's font features (`settings`)
+/// that type has: its OpenType features, Proportional Metrics, an East Asian glyph form and, for the capital
+/// forms (`case`) of characters that are all capitals (`capitals`), All Caps. A ligature or
+/// alternates setting that type has without asking is left out, and so is a feature type has no
+/// setting for. Type has one setting for the standard ligatures (`liga`) and the contextual ones
+/// (`clig`), so one for `clig` alone is read in a font that only has those.
+fn set_features(st: &mut CharStyle, settings: &std::collections::BTreeMap<String, u32>, capitals: impl Fn() -> bool) {
+    for (tag, value) in settings {
+        let on = *value != 0;
+        match tag.as_str() {
+            "liga" if on == ligatures_suppressed_by(st.tracking) => st.features.push(String::from(if on { "liga" } else { "-liga" })),
+            "liga" => {}
+            "clig" if on == ligatures_suppressed_by(st.tracking) && !settings.contains_key("liga") && lacks_standard_ligatures(st) => {
+                st.features.push(String::from(if on { "liga" } else { "-liga" }));
+            }
+            "clig" => {}
+            "calt" if !on => st.features.push("-calt".into()),
+            "calt" => {}
+            "case" => st.all_caps = on && capitals(),
+            "palt" => st.proportional_metrics = on,
+            _ if !on => {}
+            _ => {
+                let form = GlyphForm::ALL.into_iter().find(|f| f.feature().is_some_and(|t| t.as_slice() == tag.as_bytes()));
+                // A feature without alternates is on with any value from 1.
+                let numbered = *value > 1 && OtFeatures::known_tag(&format!("{tag}=1"));
+                let listed = if numbered { format!("{tag}={value}") } else { tag.clone() };
+                if let Some(form) = form {
+                    st.glyph_form = form;
+                } else if OtFeatures::known_tag(&listed) {
+                    st.features.push(listed);
+                }
+            }
+        }
+    }
 }
 
 fn solid(c: svgtypes::Color) -> Paint {
@@ -1050,11 +1178,17 @@ struct Ctx {
     /// The family and style of the face each name asked for so far is one of
     /// ([`Self::named_face`]). The styles of a `<use>` instance share it.
     named_faces: Rc<RefCell<NamedFaces>>,
+    /// The optical size axis of each font asked for so far, by family and style
+    /// ([`Self::set_optical_size`]). The styles of a `<use>` instance share it.
+    optical_axes: Rc<RefCell<OpticalAxes>>,
 }
 
 /// Font names with the weight, slant and Variable Font settings asked of each, their values as bits,
 /// and the family and style of the face each is one of.
 type NamedFaces = HashMap<(String, u16, bool, Vec<(String, u64)>), Option<(String, String)>>;
+
+/// The optical size axis of fonts, by family and style; `None` for one without it.
+type OpticalAxes = HashMap<(String, String), Option<OpticalAxis>>;
 
 /// The path a `<textPath>` follows ([`Ctx::text_path`]).
 struct FollowedPath {
@@ -1096,6 +1230,7 @@ impl Ctx {
             paths: Rc::default(),
             ids: Rc::default(),
             named_faces: Rc::default(),
+            optical_axes: Rc::default(),
         };
         let root = xml.root_element();
         let dim = |a: &str| root.attribute(a).and_then(|v| cx.length(v, DEFAULT_FONT_SIZE, 0.0)).filter(|v| *v > 0.0);
@@ -1121,6 +1256,7 @@ impl Ctx {
             paths: self.paths.clone(),
             ids: self.ids.clone(),
             named_faces: self.named_faces.clone(),
+            optical_axes: self.optical_axes.clone(),
         }
     }
 
@@ -1135,6 +1271,40 @@ impl Ctx {
             FontDb::global().css_named_face(&st.font_family, weight, italic, &st.font_axes)
         });
         face.clone()
+    }
+
+    /// Give `st`, the font, size and Variable Font settings of element `n`'s characters, the optical size
+    /// a browser draws them at, where the font has that axis: the one the settings hold, else, unless
+    /// `font-optical-sizing` is `none`, the font size within the axis
+    /// (<https://www.w3.org/TR/css-fonts-4/#font-optical-sizing-def>). The font size is the one in the
+    /// text's user units, whatever its transform. One that is the size the face has by itself is no setting,
+    /// and neither is a setting of that size beside `font-optical-sizing: none`, which export writes for a
+    /// named instance (`10pt Bold`). A size set on the type is written without `none`, and stays a setting.
+    fn set_optical_size(&self, n: XNode, st: &mut CharStyle) {
+        let known = self.optical_axes.borrow().get(&(st.font_family.clone(), st.font_style.clone())).copied();
+        let axis = known.unwrap_or_else(|| {
+            let axis = OpticalAxis::of(st);
+            self.optical_axes.borrow_mut().insert((st.font_family.clone(), st.font_style.clone()), axis);
+            axis
+        });
+        let Some(axis) = axis else { return };
+        // It is no presentation attribute.
+        let sizing = |a: XNode| self.css.declared(a).get("font-optical-sizing").and_then(|v| optical_sizing(v));
+        let follows = self.lineage(n).find_map(sizing).unwrap_or(true);
+        // Export writes three decimals.
+        let is_own = |size: f64| (size - axis.own).abs() < 1e-3;
+        match st.font_axes.get("opsz").copied() {
+            Some(set) if !follows && is_own(set) => {
+                st.font_axes.remove("opsz");
+            }
+            None if follows => {
+                let size = st.size.clamp(axis.min, axis.max);
+                if !is_own(size) {
+                    st.font_axes.insert("opsz".into(), size);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The element `n` inherits from: its parent, or the `<use>` for the element it shows.
@@ -1268,14 +1438,14 @@ impl Ctx {
         let style_known = listed_style.is_some();
         st.font_style = listed_style.unwrap_or_else(|| css_style_name(weight, italic));
         // Inherited: `inherit`, `unset`, `revert` and a value CSS ignores leave the one inherited.
-        let inherits = |v: &String| ["inherit", "unset", "revert", "revert-layer"].iter().any(|k| v.trim().eq_ignore_ascii_case(k));
-        let own = |a: XNode| css.own(a, "font-variation-settings").filter(|v| !inherits(v)).and_then(|v| variation_settings(&v));
+        let own = |a: XNode| css.own_as(a, "font-variation-settings", variation_settings);
         st.font_axes = self.lineage(n).find_map(own).unwrap_or_default();
         // A name of one face (its PostScript name or legacy family name), as export writes for a
         // style the weight and slant don't lead to: that face's own family and style.
         if !style_known && let Some((family, style)) = self.named_face(&st, weight, italic) {
             (st.font_family, st.font_style) = (family, style);
         }
+        self.set_optical_size(n, &mut st);
         let (fill, mut fill_url) = self.paint(n, "fill");
         st.fill = fill;
         let (stroke, mut stroke_url) = self.paint(n, "stroke");
@@ -1308,6 +1478,10 @@ impl Ctx {
             && size > 0.0
         {
             st.kerning = Some(v / size * 1000.0);
+        }
+        let own = |a: XNode| css.own_as(a, "font-feature-settings", feature_settings);
+        if let Some(settings) = self.lineage(n).find_map(own) {
+            set_features(&mut st, &settings, || all_capitals(n));
         }
         if let Some(d) = self.prop(n, "text-decoration") {
             st.underline = d.contains("underline");
@@ -1743,8 +1917,9 @@ impl Ctx {
         };
         let origin = Affine::translate((size(r, "x", vw).unwrap_or(0.0), size(r, "y", vh).unwrap_or(0.0)));
         let paras: Vec<XNode> = t.descendants().filter(|n| n.is_element() && n.tag_name().name() == "flowPara").collect();
-        // Every run takes the first paragraph's style, with the language of its own characters.
-        let style = self.elem(paras.first().copied().unwrap_or(t)).style.clone();
+        // Every run takes the first paragraph's style, with the language of its own characters. That
+        // paragraph's characters can be all capitals where the others' aren't.
+        let style = CharStyle { all_caps: false, ..self.elem(paras.first().copied().unwrap_or(t)).style.clone() };
         let mut runs = vec![TextRun::new("", style)];
         let mut blank = true;
         for (i, p) in paras.iter().enumerate() {

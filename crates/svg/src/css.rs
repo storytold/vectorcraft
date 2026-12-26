@@ -109,11 +109,46 @@ pub(crate) struct FaceNames {
     /// does when a face's own name is listed, which says neither once the face isn't installed, and
     /// when only the family is listed and import would read another of its styles.
     pub(crate) recorded: bool,
+    /// The width written beside the names ([`font_stretch`]), as bits; `None` for the normal width.
+    pub(crate) stretch: Option<u64>,
+    /// The font that draws the type, by its id; `None` without one.
+    face: Option<u32>,
+    /// Which of [`OWN_FEATURES`] that font has.
+    features: Vec<&'static str>,
+    /// The optical size that font draws at and the one it draws at by default, when it has an
+    /// optical size axis that the type doesn't set.
+    optical_size: Option<(f32, f32)>,
+}
+
+/// The features that a reader turns on or off by its own rules, or the layout by the type's settings.
+const OWN_FEATURES: [&str; 4] = ["liga", "clig", "calt", "case"];
+
+/// Whether font `face` has feature `tag`, as substitutions or as positions.
+pub(crate) fn has_feature(face: &vectorcraft_text::FontFace, tag: &str) -> bool {
+    <[u8; 4]>::try_from(tag.as_bytes()).is_ok_and(|tag| face.has_substitution_feature(tag) || face.has_positioning_feature(tag))
+}
+
+/// Whether a reader takes `a` and `b` for one font family: their case doesn't tell them apart
+/// (<https://www.w3.org/TR/css-fonts-4/#font-family-casing>).
+pub(crate) fn same_family(a: &str, b: &str) -> bool {
+    folded_family(a).eq(folded_family(b))
+}
+
+/// The letters of a font family's name without their case, the same for every name [`same_family`]
+/// takes for one family.
+pub(crate) fn folded_family(name: &str) -> impl Iterator<Item = char> {
+    // Letters with several lowercase forms (`σ`, `ς`) and those written as two (`ß`) have one each this way.
+    name.chars().flat_map(char::to_lowercase).flat_map(char::to_uppercase).flat_map(char::to_lowercase)
 }
 
 impl FaceNames {
     /// The names of the face style `st` asks for.
     pub(crate) fn of(st: &CharStyle) -> Self {
+        Self::drawn_in(st, vectorcraft_text::FontDb::global().style_face(st))
+    }
+
+    /// The names of the face style `st` asks for, whose type the font `drawn` draws.
+    pub(crate) fn drawn_in(st: &CharStyle, drawn: Option<std::sync::Arc<vectorcraft_text::FontFace>>) -> Self {
         let style = st.font_style.to_ascii_lowercase();
         let weight =
             st.font_axes.get("wght").copied().filter(|w| w.is_finite()).unwrap_or_else(|| f64::from(vectorcraft_text::style_weight(&st.font_style)));
@@ -138,12 +173,37 @@ impl FaceNames {
             }
         });
         let recorded = families.len() > 1 || face.style_unsaid;
-        Self { weight, italic: face.italic, families, warning, recorded }
+        let features = drawn.as_ref().map_or_else(Vec::new, |f| OWN_FEATURES.into_iter().filter(|tag| has_feature(f, tag)).collect());
+        let unset = !st.font_axes.get("opsz").is_some_and(|v| v.is_finite());
+        let optical_size = drawn.as_ref().filter(|_| unset).and_then(|f| {
+            let default = f.axes().into_iter().find(|axis| axis.tag == *b"opsz")?.default;
+            Some((f.axis_value(*b"opsz")?, default))
+        });
+        let stretch = font_stretch(st).map(f64::to_bits);
+        Self { weight, italic: face.italic, families, warning, recorded, stretch, face: drawn.map(|f| f.id()), features, optical_size }
     }
 
     /// The first family listed: the name an embedded copy of the face goes by.
     pub(crate) fn first(&self) -> &str {
         self.families.first().map_or("", String::as_str)
+    }
+
+    /// What an embedded copy of the face is found by: its family, weight, slant and width.
+    pub(crate) fn description(&self) -> (&str, u16, bool, Option<u64>) {
+        (self.first(), self.weight, self.italic, self.stretch)
+    }
+
+    /// Whether `other` would name another font by the same description if its first family were `first`.
+    pub(crate) fn clashes(&self, other: &Self, first: &str) -> bool {
+        self.face != other.face
+            && (self.weight, self.italic, self.stretch) == (other.weight, other.italic, other.stretch)
+            && same_family(self.first(), first)
+    }
+
+    /// List `own`, a name for an embedded copy of the face alone, before the others.
+    pub(crate) fn go_by(&mut self, own: String) {
+        self.families.insert(0, own);
+        self.recorded = true;
     }
 }
 
@@ -171,14 +231,20 @@ fn generic_fallback(family: &str, own: Option<&str>) -> &'static str {
     }
 }
 
+/// Whether `word` is a keyword that CSS keeps for itself, so that a name written bare can't be it: one that
+/// every property takes, or `default` (<https://www.w3.org/TR/css-values-4/#custom-idents>).
+pub(crate) fn is_css_wide(word: &str) -> bool {
+    const CSS_WIDE: [&str; 7] = ["inherit", "initial", "unset", "revert", "revert-layer", "revert-rule", "default"];
+    CSS_WIDE.iter().any(|w| word.eq_ignore_ascii_case(w))
+}
+
 /// A family name in a `font-family` list. Only a plain identifier (no leading digit) can be written
 /// bare; anything else is quoted, with `\`, `'` and line breaks, which would otherwise end the
 /// string early, escaped. A name that CSS gives a meaning of its own (`initial`) is quoted too: bare,
 /// it would make the list invalid. So is a generic family's (`serif`) unless type asks for that
 /// generic family (`generic`), as a face's own name can read the same.
 fn family_css(family: &str, generic: bool) -> String {
-    const CSS_WIDE: [&str; 7] = ["inherit", "initial", "unset", "revert", "revert-layer", "revert-rule", "default"];
-    let reserved = CSS_WIDE.iter().any(|word| family.eq_ignore_ascii_case(word)) || (!generic && vectorcraft_text::is_generic_family(family));
+    let reserved = is_css_wide(family) || (!generic && vectorcraft_text::is_generic_family(family));
     let bare = !reserved
         && family.chars().next().is_some_and(|c| !c.is_ascii_digit() && c != '-')
         && family.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'));
@@ -190,6 +256,13 @@ fn family_css(family: &str, generic: bool) -> String {
 /// written by `len`. The weight is the style's number (600 for Semibold, 300 for Light) or the
 /// `wght` setting, `bold` for 700 and left out for 400. The settings are `font-variation-settings`
 /// (`"wght" 650`), and the `wdth` setting is `font-stretch` too ([`font_stretch`]).
+///
+/// A reader takes an optical size that isn't set from the font size
+/// (<https://www.w3.org/TR/css-fonts-4/#font-optical-sizing-def>), and the layout draws the font at
+/// its default one, which `font-optical-sizing: none` asks for, or at the one of the font's named
+/// instance, written as a setting beside it. A setting takes precedence
+/// (<https://www.w3.org/TR/css-fonts-4/#feature-variation-precedence>), and import takes one without
+/// `font-optical-sizing: none` for the type's own.
 pub(crate) fn font_props(st: &CharStyle, face: &FaceNames, len: &dyn Fn(f64) -> String) -> Props {
     let mut p = Props::new();
     let generic = vectorcraft_text::is_generic_family(&st.font_family);
@@ -213,17 +286,23 @@ pub(crate) fn font_props(st: &CharStyle, face: &FaceNames, len: &dyn Fn(f64) -> 
     if let Some(w) = font_stretch(st) {
         p.push(("font-stretch", format!("{}%", fmt_num(w, 3))));
     }
-    let axes: Vec<String> =
+    let mut axes: Vec<String> =
         st.font_axes.iter().filter(|(_, v)| v.is_finite()).map(|(tag, v)| format!("{} {}", css_string(tag), fmt_num(*v, 3))).collect();
+    if let Some((size, default)) = face.optical_size {
+        p.push(("font-optical-sizing", "none".into()));
+        if size != default {
+            axes.push(format!("\"opsz\" {}", fmt_num(f64::from(size), 3)));
+        }
+    }
     if !axes.is_empty() {
         p.push(("font-variation-settings", axes.join(", ")));
     }
     p
 }
 
-/// The spacing, kerning, OpenType features and decorations of character style `st`, lengths
-/// written by `len`.
-pub(crate) fn type_props(st: &CharStyle, len: &dyn Fn(f64) -> String) -> Props {
+/// The spacing, kerning, OpenType features and decorations of character style `st`, whose face
+/// `face` names, lengths written by `len`.
+pub(crate) fn type_props(st: &CharStyle, face: &FaceNames, len: &dyn Fn(f64) -> String) -> Props {
     let mut p = Props::new();
     // Tracking and manual kerning both add space after every character, in thousandths of the em
     // of the font size written (the vertical scale, see `font_props`). The canvas spaces them by
@@ -237,7 +316,31 @@ pub(crate) fn type_props(st: &CharStyle, len: &dyn Fn(f64) -> String) -> Props {
         // Manual kerning replaces the font's pair kerning, and a monospaced width form turns it off.
         p.push(("font-kerning", "none".into()));
     }
-    let mut v: Vec<String> = st
+    let mut listed = listed_features(st);
+    let differing = differing_features(st, &listed);
+    listed.extend(differing.into_iter().filter(|(tag, _)| face.features.contains(tag)));
+    if !listed.is_empty() {
+        let settings: Vec<String> = listed.iter().map(|(tag, value)| format!("\"{tag}\" {value}")).collect();
+        p.push(("font-feature-settings", settings.join(", ")));
+    }
+    match (st.underline, st.strikethrough) {
+        (true, true) => p.push(("text-decoration", "underline line-through".into())),
+        (true, false) => p.push(("text-decoration", "underline".into())),
+        (false, true) => p.push(("text-decoration", "line-through".into())),
+        _ => {}
+    }
+    if st.underline {
+        // The canvas draws the underline through the letters that cross it, where a reader breaks it
+        // (https://www.w3.org/TR/css-text-decor-4/#text-decoration-skip-ink-property).
+        p.push(("text-decoration-skip-ink", "none".into()));
+    }
+    p
+}
+
+/// The feature settings that character style `st` has by its OpenType features, Proportional Metrics
+/// and East Asian glyph form, the last one of a tag deciding.
+fn listed_features(st: &CharStyle) -> Vec<(&str, u32)> {
+    let mut listed: Vec<(&str, u32)> = st
         .features
         .iter()
         .map(|t| match t.strip_prefix('-') {
@@ -253,27 +356,76 @@ pub(crate) fn type_props(st: &CharStyle, len: &dyn Fn(f64) -> String) -> Props {
         })
         // A feature tag is four letters or digits: anything else could end the CSS string.
         .filter(|(tag, _)| tag.len() == 4 && tag.bytes().all(|b| b.is_ascii_alphanumeric()))
-        .map(|(tag, value)| format!("\"{tag}\" {value}"))
         .collect();
     // Proportional Metrics: `palt` (SVG writes vertical type as outlines), not with a monospaced
     // width form, which sets the characters on a fixed width.
     if st.proportional_metrics && !st.glyph_form.is_width() {
-        v.push("\"palt\" 1".into());
+        listed.push(("palt", 1));
     }
     // The East Asian glyph form: its one feature.
     if let Some(tag) = st.glyph_form.feature().and_then(|t| std::str::from_utf8(t).ok()) {
-        v.push(format!("\"{tag}\" 1"));
+        listed.push((tag, 1));
     }
-    if !v.is_empty() {
-        p.push(("font-feature-settings", v.join(", ")));
+    listed
+}
+
+/// The settings of [`OWN_FEATURES`] that type in style `st` needs beside its own (`listed`), in a font
+/// that has them: those of the features a reader would otherwise turn on or off differently from the
+/// layout.
+///
+/// The layout turns on the capital forms of All Caps (`case`), which a reader only does when asked.
+/// Standard ligatures and contextual alternates are on by default. A reader turns them off in
+/// letter-spaced type, and the layout only turns off the ligatures, past a tracking of its own
+/// ([`vectorcraft_text::ligatures_suppressed_by`]). A setting takes precedence over the reader's rule
+/// (<https://www.w3.org/TR/css-fonts-4/#feature-variation-precedence>).
+fn differing_features(st: &CharStyle, listed: &[(&str, u32)]) -> Vec<(&'static str, u32)> {
+    let spaced = st.tracking + st.kerning.unwrap_or(0.0) != 0.0;
+    let (own, explicit) = vectorcraft_text::OtFeatures::for_style(st, false);
+    let ligatures = own.ligatures && (explicit || !vectorcraft_text::ligatures_suppressed_by(st.tracking));
+    let drawn = [ligatures, ligatures, own.contextual, st.all_caps];
+    let default = [!spaced, !spaced, !spaced, false];
+    let features = OWN_FEATURES.into_iter().zip(drawn).zip(default);
+    let differing = features.filter_map(|((tag, drawn), default)| {
+        let read = listed.iter().rev().find(|(t, _)| *t == tag).map_or(default, |(_, value)| *value != 0);
+        (read != drawn).then_some((tag, u32::from(drawn)))
+    });
+    differing.collect()
+}
+
+/// Whether the settings written for type in style `st`, whose own font is `own`, are also those that
+/// font `other`, which the file holds whole, needs for the characters it draws of the type: `other` has
+/// no feature that needs a setting and that `own` lacks, and a reader draws it at its default axis values
+/// ([`axes_suit`]).
+pub(crate) fn settings_suit(st: &CharStyle, own: Option<&std::sync::Arc<vectorcraft_text::FontFace>>, other: &vectorcraft_text::FontFace) -> bool {
+    let needed = differing_features(st, &listed_features(st));
+    needed.into_iter().all(|(tag, _)| own.is_some_and(|own| has_feature(own, tag)) || !has_feature(other, tag)) && axes_suit(st, own, other)
+}
+
+/// Whether a reader draws font `other` at the default values of its axes, as the layout does, in type in
+/// style `st`, whose own font is `own`. The type's axis settings apply to `other` too. Without one, a
+/// reader takes the weight, width and slant from those of the type, upright type having a slant of 0
+/// (<https://www.w3.org/TR/css-fonts-4/#feature-variation-precedence>). Unless `font-optical-sizing: none`
+/// is written for `own`, it takes an optical size near the font size, and may count the pixel density of
+/// the screen too, so that no size suits
+/// (<https://www.w3.org/TR/css-fonts-4/#font-optical-sizing-def>).
+fn axes_suit(st: &CharStyle, own: Option<&std::sync::Arc<vectorcraft_text::FontFace>>, other: &vectorcraft_text::FontFace) -> bool {
+    let axes = other.axes();
+    if axes.is_empty() {
+        return true;
     }
-    match (st.underline, st.strikethrough) {
-        (true, true) => p.push(("text-decoration", "underline line-through".into())),
-        (true, false) => p.push(("text-decoration", "underline".into())),
-        (false, true) => p.push(("text-decoration", "line-through".into())),
-        _ => {}
-    }
-    p
+    let names = FaceNames::drawn_in(st, own.cloned());
+    axes.iter().all(|axis| {
+        let default = f64::from(axis.default);
+        let set = std::str::from_utf8(&axis.tag).ok().and_then(|tag| st.font_axes.get(tag)).copied().filter(|v| v.is_finite());
+        let read = set.or_else(|| match &axis.tag {
+            b"wght" => Some(f64::from(names.weight)),
+            b"wdth" => Some(100.0),
+            b"opsz" => names.optical_size.map(|(size, own)| if size == own { default } else { f64::from(size) }),
+            b"ital" | b"slnt" => (!names.italic).then_some(0.0),
+            _ => Some(default),
+        });
+        read.is_some_and(|v| (v.max(f64::from(axis.min)).min(f64::from(axis.max)) - default).abs() < 1e-3)
+    })
 }
 
 /// The decimals, at least `least` and at most 12, for numbers that place a period of length
@@ -818,7 +970,7 @@ impl Rules<'_> {
                 _ => art.unsupported("type painted with a gradient or a pattern"),
             }
         }
-        art.props.extend(type_props(&st, &len));
+        art.props.extend(type_props(&st, &face, &len));
         if let Some(l) = st.leading {
             art.props.push(("line-height", self.len(l)));
         }
@@ -950,6 +1102,88 @@ mod tests {
         p.into_iter().find(|(k, _)| *k == "font-family").unwrap().1
     }
 
+    /// Case alone doesn't tell family names apart, in letters with more than one lowercase form too.
+    #[test]
+    fn family_names_match_in_any_case() {
+        for (a, b) in [("Uppertest Sans", "UPPERTEST sans"), ("ΟΔΟΣ", "οδος"), ("Straße", "STRASSE"), ("STRAẞE", "straße")] {
+            assert!(same_family(a, b), "{a}, {b}");
+        }
+        assert!(!same_family("Uppertest Sans", "Uppertest Sans 2") && !same_family("Cafe", "Café"));
+    }
+
+    /// An embedded copy's own name goes before the names an installed copy of the face is found by.
+    #[test]
+    fn an_embedded_copy_keeps_the_names_of_its_face() {
+        let mut names = FaceNames::of(&CharStyle::default());
+        names.families = vec!["Sample Display".into(), "Sample-Display".into(), "Sample".into()];
+        names.recorded = false;
+        names.go_by("Sample Display 2".into());
+        assert_eq!(names.families, ["Sample Display 2", "Sample Display", "Sample-Display", "Sample"]);
+        assert!(names.recorded && names.first() == "Sample Display 2");
+    }
+
+    /// A whole variable font that draws some of the characters is drawn at its default axis values, and a
+    /// reader does the same only when the type's weight and settings lead there.
+    #[test]
+    fn axis_settings_suit_another_variable_font_at_its_defaults_alone() {
+        use vectorcraft_text::test_fonts::{OPTICAL_SIZE_FAMILY, optical_size_font};
+        let db = vectorcraft_text::FontDb::global();
+        db.add_font(optical_size_font().unwrap());
+        let style = |family: &str, style: &str, axes: &[(&str, f64)]| CharStyle {
+            font_family: family.into(),
+            font_style: style.into(),
+            font_axes: axes.iter().map(|(tag, v)| (tag.to_string(), *v)).collect(),
+            ..CharStyle::default()
+        };
+        // Weight 400 to 700, 400 by default, and optical size 6 to 144, 12 by default.
+        let variable = db.style_face(&style(OPTICAL_SIZE_FAMILY, "Regular", &[])).unwrap();
+        let fixed = db.style_face(&style("Source Sans 3", "Regular", &[])).unwrap();
+        assert!(variable.axes().len() == 2 && variable.variations().is_empty() && fixed.axes().is_empty());
+        // The type's family, style and axis settings, and whether they suit.
+        type Case = (&'static str, &'static str, &'static [(&'static str, f64)], bool);
+        let cases: [Case; _] = [
+            // `font-optical-sizing: none`.
+            (OPTICAL_SIZE_FAMILY, "Regular", &[], true),
+            // The named instance's size and weight.
+            (OPTICAL_SIZE_FAMILY, "10pt Bold", &[], false),
+            // A reader takes the optical size from the font size.
+            ("Source Sans 3", "Regular", &[], false),
+            ("Source Sans 3", "Regular", &[("opsz", 12.0)], true),
+            ("Source Sans 3", "Regular", &[("opsz", 20.0)], false),
+            ("Source Sans 3", "Bold", &[("opsz", 12.0)], false),
+            ("Source Sans 3", "Bold", &[("opsz", 12.0), ("wght", 400.0)], true),
+            // Below the axis's lowest weight.
+            ("Source Sans 3", "Regular", &[("opsz", 12.0), ("wght", 300.0)], true),
+        ];
+        for (family, name, axes, suits) in cases {
+            let st = style(family, name, axes);
+            let own = db.style_face(&st);
+            assert_eq!(axes_suit(&st, own.as_ref(), &variable), suits, "{family} {name}, {axes:?}");
+            assert!(axes_suit(&st, own.as_ref(), &fixed), "{family} {name}, {axes:?}");
+        }
+        // The same font with a slant axis in place of the optical size, in families of their own: one slanted by
+        // 12 by default (6 to 144), and one upright (-20 to 144).
+        let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+        let axis = |tag: &[u8; 4], least: i32, default: i32| [&tag[..], &(least << 16).to_be_bytes(), &(default << 16).to_be_bytes()].concat();
+        for (family, least, default) in [("Slnttest", 6, 12), ("Slntzero", -20, 0)] {
+            let mut slanted = optical_size_font().unwrap();
+            for (from, to) in [(axis(b"opsz", 6, 12), axis(b"slnt", least, default)), (utf16("Opsztest"), utf16(family))] {
+                while let Some(at) = slanted.windows(from.len()).position(|w| w == from) {
+                    slanted[at..at + to.len()].copy_from_slice(&to);
+                }
+            }
+            db.add_font(slanted);
+            let slanted = db.style_face(&style(&format!("{family} Sans"), "Regular", &[])).unwrap();
+            assert!(slanted.axes().iter().any(|axis| axis.tag == *b"slnt" && f64::from(axis.default) == f64::from(default)));
+            // A reader draws upright type at a slant of 0, and italic type at one of its own.
+            let set = Some(("slnt", f64::from(default)));
+            for (name, axes, suits) in [("Regular", None, default == 0), ("Regular", set, true), ("Italic", None, false), ("Italic", set, true)] {
+                let st = style("Source Sans 3", name, axes.as_slice());
+                assert_eq!(axes_suit(&st, db.style_face(&st).as_ref(), &slanted), suits, "{family} {name}, {axes:?}");
+            }
+        }
+    }
+
     #[test]
     fn font_family_quoted_unless_plain_identifier() {
         assert!(family("04b03").starts_with("'04b03'"), "{}", family("04b03"));
@@ -1022,7 +1256,7 @@ mod tests {
         use vectorcraft_doc::GlyphForm;
         let prop = |form, key: &str| {
             let st = CharStyle { proportional_metrics: true, glyph_form: form, ..CharStyle::default() };
-            type_props(&st, &|v| format!("{v}px")).into_iter().find(|(k, _)| *k == key).map(|(_, v)| v)
+            type_props(&st, &FaceNames::of(&st), &|v| format!("{v}px")).into_iter().find(|(k, _)| *k == key).map(|(_, v)| v)
         };
         assert_eq!(prop(GlyphForm::Default, "font-feature-settings").as_deref(), Some("\"palt\" 1"));
         assert_eq!(prop(GlyphForm::Jis78, "font-feature-settings").as_deref(), Some("\"palt\" 1, \"jp78\" 1"));
