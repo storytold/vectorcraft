@@ -586,6 +586,8 @@ impl From<NodeWire> for Node {
             placed_around: None,
             slicing_box: None,
             layout_box: None,
+            gradient_box: None,
+            gradient_art: None,
             pixelated: w.pixelated,
             shaper: w.shaper,
             graphic_style: w.graphic_style,

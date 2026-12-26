@@ -2,14 +2,17 @@
 //! with the gradients and patterns that paint them.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Rect};
 use vectorcraft_doc::color::{GradientKind, Paint};
+use vectorcraft_doc::live::PlacementCharges;
 use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeKind};
 
 use super::{Profile, union_bounds};
 use crate::distort::{TransformOptions, drop_empty_subpaths, transform_affine, transform_map, within_reach};
 use crate::geometry::{Budget, apply_one, fixes_fit, offsets_first, optimize_geometry_effects};
+use crate::reshape::is_similarity;
 use crate::{Carry, GeomContext, is_geometry};
 
 /// The most shapes a Transform effect with copies leaves apart, each with its own place for its
@@ -84,6 +87,11 @@ pub(crate) struct Adrift {
 }
 
 impl Adrift {
+    /// Are the freeform gradients?
+    pub(super) fn freeform(self) -> bool {
+        self.freeform
+    }
+
     /// Is `paint` one of them?
     pub(crate) fn takes(self, paint: &Paint) -> bool {
         match paint {
@@ -104,16 +112,6 @@ impl Adrift {
     /// These and those of `other`.
     fn and(self, other: Self) -> Self {
         Self { gradients: self.gradients || other.gradients, freeform: self.freeform || other.freeform, patterns: self.patterns || other.patterns }
-    }
-
-    /// It with every gradient but the freeform ones.
-    pub(super) fn with_gradients(self) -> Self {
-        Self { gradients: true, ..self }
-    }
-
-    /// It with the freeform gradients.
-    pub(super) fn with_freeform(self) -> Self {
-        Self { freeform: true, ..self }
     }
 
     /// `piece`, a part of a shape in a clipping path, marked to show its paints among these in one
@@ -153,11 +151,11 @@ impl Move {
 /// The profile of object `n` with outline `path`, filled under `rule` and painted with `items`.
 pub(super) fn profile_of(n: &Node, path: PathData, rule: FillRule, items: Vec<AppearanceItem>) -> Profile {
     // The gradients of type's characters are placed on the layout with its outlines.
-    let layout = match &n.kind {
-        NodeKind::Text(t) if items.iter().any(|i| matches!(i.paint(), Paint::Gradient(_))) => Some(super::mesh_paint::layout_bounds(t)),
-        _ => None,
+    let fit = match &n.kind {
+        NodeKind::Text(t) if items.iter().any(|i| matches!(i.paint(), Paint::Gradient(_))) => Some(super::mesh_paint::type_box(n, t)),
+        _ => n.extras().gradient_box,
     };
-    Profile { one_color: Adrift::of(n), layout, ..Profile::new(path, rule, items) }
+    Profile { one_color: Adrift::of(n), fit, whole: n.extras().gradient_art.clone(), ..Profile::new(path, rule, items) }
 }
 
 /// The shapes Revolve on object `n` itself builds from its outline `path`, filled under `rule` and
@@ -185,9 +183,20 @@ pub(crate) fn solid_shapes(
         reshape(before, &mut shapes, &GeomContext::of(n), room);
         shapes
     };
-    let room = Room::of(n, fx.0);
-    let shapes = build(room);
-    if shapes.len() > 1 && past_limits(fx, &shapes) { build(room.none()) } else { shapes }
+    apart_or_whole(Room::of(n, fx.0), build, |shapes| shapes.len() > 1 && past_limits(fx, shapes))
+}
+
+/// What `build` makes with `room` for copies as shapes of their own or, when that is `past` a limit,
+/// with the copies as one outline. The shapes that are not kept take nothing from a limit on the
+/// objects of the result ([`PlacementCharges`]).
+pub(super) fn apart_or_whole<T>(room: Room, build: impl Fn(Room) -> T, past: impl FnOnce(&T) -> bool) -> T {
+    let charges = PlacementCharges::now();
+    let apart = build(room);
+    if !past(&apart) {
+        return apart;
+    }
+    charges.take_back();
+    build(room.none())
 }
 
 /// The shapes 3D effect `fx`, its id and parameters, builds from the members of group or layer `n`,
@@ -199,9 +208,7 @@ pub(crate) fn solid_members(n: &Node, label: &str, before: &[Effect], fx: (&str,
         reshape(before, &mut shapes, &GeomContext::of(n), room);
         Ok(shapes)
     };
-    let room = Room::of(n, fx.0);
-    let shapes = build(room)?;
-    if shapes.iter().any(|s| s.share > 1) && past_limits(fx, &shapes) { build(room.none()) } else { Ok(shapes) }
+    apart_or_whole(Room::of(n, fx.0), build, |made| made.as_ref().is_ok_and(|shapes| shapes.iter().any(|s| s.share > 1) && past_limits(fx, shapes)))
 }
 
 /// Do the solids that Extrude & Bevel or Inflate `fx`, its id and parameters, builds from `shapes`
@@ -245,7 +252,8 @@ impl Own<'_> {
         let mut shapes = vec![Profile {
             adrift: self.shape.adrift,
             one_color: self.shape.one_color,
-            layout: self.shape.layout,
+            fit: self.shape.fit,
+            whole: self.shape.whole.clone(),
             ..Profile::new(self.shape.path.clone(), self.shape.rule, vec![item.clone()])
         }];
         reshape(before, &mut shapes, &self.ctx.item(source), Room { most: 0, drawn: Drawn::Every });
@@ -258,8 +266,13 @@ impl Own<'_> {
 /// art:
 ///
 /// * A gradient follows Transform, Free Distort and the Warp effects ([`Carry`]). A freeform one
-///   that an effect moves is [`Adrift`]: its points spread by the size of a box the outline alone
-///   does not give.
+///   that an effect moves is [`Adrift`]: its points spread by the size of a box the moved outline
+///   does not give. So is one on type or on a piece that a clipping path cut ([`Profile::fit`]) after
+///   any of the effects: flat art then spreads its points by the box of the outlines of the type, or
+///   of the whole shape, as the effect leaves them. A gradient that follows an outline (a contour
+///   gradient, or one along or across a stroke) follows the outline the effects leave, and on a
+///   piece that a clipping path cut the whole art it was cut from, which only a Transform that moves,
+///   turns or scales evenly moves ([`Profile::move_whole`]).
 /// * A pattern follows Transform with Transform Patterns on.
 /// * Each copy a Transform effect makes becomes a shape of its own when gradients or patterns that
 ///   the 3D effect draws move with it, up to `room` shapes in all ([`copies_apart`]). Otherwise the
@@ -297,9 +310,13 @@ pub(super) fn reshape(fx: &[Effect], shapes: &mut Vec<Profile>, ctx: &GeomContex
                 skipped = true;
                 continue;
             };
+            s.adrift.freeform |= s.fit.is_some();
             s.carry(&Carry::of(&e.id, &p, b, s.path.bounds(), next.bounds(), ctx.seed));
             if let Some(step) = step {
                 s.follow(step);
+            }
+            if next != s.path {
+                s.move_whole(step.filter(|step| step.copies == 0).map(|step| step.map));
             }
             s.path = next;
         }
@@ -329,10 +346,10 @@ impl Profile {
             return;
         }
         self.adrift.freeform = true;
-        let layout = self.layout.take();
+        let fit = self.fit.take();
         self.paints(|ap| {
-            if let Some(layout) = layout {
-                ap.pin_gradients(layout);
+            if let Some(fit) = fit {
+                ap.pin_gradients(fit);
             }
             carry.apply(ap);
         });
@@ -349,12 +366,25 @@ impl Profile {
         }
     }
 
-    /// It with the gradients of type placed on its layout, where those of its copies are.
+    /// Move the whole art that its gradient follows ([`Self::whole`]) along `map`, by which an effect
+    /// moved its outline. Without a map, or with one that flips or stretches, nothing gives the art as
+    /// the effect would leave it: its gradients have no place then.
+    fn move_whole(&mut self, map: Option<Affine>) {
+        let Some(whole) = &mut self.whole else { return };
+        if let Some(map) = map.filter(|m| is_similarity(*m) && m.determinant() > 0.0) {
+            Arc::make_mut(whole).transform(map, true);
+        } else {
+            self.whole = None;
+            self.one_color.gradients = true;
+        }
+    }
+
+    /// It with its gradients placed on the box they fit ([`Self::fit`]), where those of its copies are.
     fn settled(&self) -> Self {
         let mut s = self.clone();
-        if let Some(layout) = s.layout.take() {
+        if let Some(fit) = s.fit {
             s.adrift.freeform = true;
-            s.paints(|ap| ap.pin_gradients(layout));
+            s.paints(|ap| ap.pin_gradients(fit));
         }
         s
     }
@@ -362,7 +392,7 @@ impl Profile {
     /// The copy of it that `map` places, with its gradients, and with `patterns` its patterns.
     fn copied(&self, map: Affine, patterns: bool) -> Self {
         let mut copy = self.clone();
-        let fit = copy.layout.take().or_else(|| self.path.bounds().filter(|_| fixes_fit(map)));
+        let fit = copy.fit.take().or_else(|| self.path.bounds().filter(|_| fixes_fit(map)));
         copy.adrift.freeform = true;
         copy.paints(|ap| {
             if let Some(fit) = fit {
@@ -373,6 +403,7 @@ impl Profile {
         if patterns {
             vectorcraft_doc::pattern::move_pattern_tiles(copy.items.iter_mut(), map);
         }
+        copy.move_whole(Some(map));
         copy.path = self.path.transformed(map);
         copy
     }
@@ -385,14 +416,15 @@ impl Profile {
     }
 
     /// Does one of its paints that the 3D effect draws and a mesh shows as a picture move with each
-    /// copy of a Transform effect, `patterns` for Transform Patterns?
+    /// copy of a Transform effect, `patterns` for Transform Patterns? A freeform gradient does not,
+    /// also as the contour gradient over no distance that [`super::mesh_paint::settled`] makes of it.
     fn differs_by_copy(&self, patterns: bool, drawn: Drawn) -> bool {
         drawn.items(self).into_iter().any(|item| match item.paint() {
             Paint::Gradient(g) => {
                 !self.adrift.gradients
                     && !g.gradient.stops.is_empty()
-                    && !matches!(g.gradient.kind, GradientKind::Contour | GradientKind::Freeform)
-                    && !matches!(item, AppearanceItem::Stroke(s) if s.path_gradient().is_some())
+                    && g.gradient.kind != GradientKind::Freeform
+                    && g.contour().is_none_or(|c| c.distance != 0.0)
             }
             Paint::Pattern { .. } => patterns && !self.adrift.patterns,
             _ => false,
@@ -402,9 +434,10 @@ impl Profile {
 
 /// `shapes` and the copies of them that Transform effect `step` makes as shapes of their own, the
 /// last copy lowest and all without empty subpaths ([`drop_empty_subpaths`]), as flat art draws them.
-/// `None` when no paint differs from copy to copy, when a copy would be too far off to draw
-/// ([`within_reach`]), and when the shapes would pass `room` or the budget of geometry effects
-/// together.
+/// Without room for the anchors of the copies ([`vectorcraft_doc::live::with_copy_room`]), `shapes`
+/// alone, which keep the places of their gradients and patterns. `None` when no paint differs from copy
+/// to copy, when a copy would be too far off to draw ([`within_reach`]), and when the shapes would pass
+/// `room` or the budget of geometry effects together.
 fn copies_apart(shapes: &[Profile], step: Move, room: Room) -> Option<Vec<Profile>> {
     if step.copies == 0 || room.most == 0 || !shapes.iter().any(|s| s.differs_by_copy(step.patterns, room.drawn)) {
         return None;
@@ -432,6 +465,15 @@ fn copies_apart(shapes: &[Profile], step: Move, room: Room) -> Option<Vec<Profil
         }
         layers.push(layer);
         map = step.map * map;
+    }
+    let held = shapes.iter().map(|s| s.path.anchor_count()).fold(0usize, usize::saturating_add);
+    if !vectorcraft_doc::live::copies_fit(held.saturating_mul(step.copies)) {
+        let alone = |s: &Profile| {
+            let mut one = s.settled();
+            drop_empty_subpaths(&mut one.path);
+            one
+        };
+        return Some(shapes.iter().map(alone).collect());
     }
     // Only when every copy passed: copies that end up in one outline take nothing from the limit.
     if !vectorcraft_doc::live::reserve_placement_work(|| count) {

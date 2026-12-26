@@ -330,11 +330,17 @@ mod tests {
     use super::*;
     use craft_geom::{PathData, SubPath};
 
-    /// The box round the surface at `n` + 1 even places each way over `us` and `vs`.
+    /// The box round the surface at `n` + 1 even places each way over `us` and `vs`, and at the sixths of
+    /// the whole side among them. The lines between the patches of a mesh of 2 by 3 are at sixths, and
+    /// handles can give the surface a peak with a corner there, which even places miss.
     fn sampled(kind: &EnvelopeKind, src: Rect, us: [f64; 2], vs: [f64; 2], n: usize) -> Rect {
         let surface = surface_of(kind, src, Affine::IDENTITY);
-        let at = |[from, to]: [f64; 2], i: usize| from + (to - from) * (i as f64 / n as f64);
-        box_of((0..=n).flat_map(|j| (0..=n).map(move |i| (i, j))).map(|(i, j)| surface(at(us, i), at(vs, j))))
+        let places = |[from, to]: [f64; 2]| -> Vec<f64> {
+            let sixths = (0..=6).map(|k| f64::from(k) / 6.0).filter(|x| (from..=to).contains(x));
+            (0..=n).map(|i| from + (to - from) * (i as f64 / n as f64)).chain(sixths).collect()
+        };
+        let (across, down) = (places(us), places(vs));
+        box_of(down.iter().flat_map(|v| across.iter().map(|u| surface(*u, *v))))
     }
 
     /// The extent of `kind` over `us` and `vs` holds a fine sampling of its surface, and reaches at

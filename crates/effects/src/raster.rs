@@ -1,6 +1,7 @@
 //! Raster (painted) effects: descriptions for the renderer.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::color::{BlendMode, Color};
@@ -1173,6 +1174,21 @@ pub fn placed_outline((outline, rule): &(BezPath, FillRule), maps: &[Affine]) ->
     }
 }
 
+/// The outline, with its fill rule, of the images and paths of several fills and strokes in `group`
+/// ([`crate::placed_image_group`]) as one area. `outline` gives that of each of them: the image it
+/// places, else its art. `None` when none has an outline.
+pub fn members_outline(group: &Node, outline: &dyn Fn(&Node) -> Option<(BezPath, FillRule)>) -> Option<(BezPath, FillRule)> {
+    let shape = |c: &Arc<Node>| {
+        let (path, of) = outline(c)?;
+        let mut n = Node::path(c.id, PathData::from_bezpath(&path), vectorcraft_doc::Appearance::default());
+        if let NodeKind::Path { rule, .. } = &mut n.kind {
+            *rule = of;
+        }
+        Some(Arc::new(n))
+    };
+    crate::geometric_clip_outline(&Node::group(group.id, group.children()?.iter().filter_map(shape).collect()))
+}
+
 /// The places of `maps`, the top one, their last, first, that the outline of an image holds: those
 /// that do not flatten it, until `outline` in all of them would pass the anchors or the lines that
 /// geometry effects may make of a path ([`Budget::EFFECTS`]). A place left out fails an evaluation
@@ -1437,7 +1453,7 @@ fn placed_art(
             art.transform(m);
         } else {
             let made = art.copy(&p, b, (m, copies), seed);
-            if made < copies {
+            if made < copies && !vectorcraft_doc::live::copies_left_out() {
                 crate::note_incomplete_effect();
             }
             let placed = maps.clone();

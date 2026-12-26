@@ -559,7 +559,7 @@ The rule knows the gates listed in `GATES` of `xtask/src/test_lint/held_wait.rs`
 
 ### Comparisons that a test does not hold
 
-A save in place compares the document's file on a thread. In a UI test, `app.saves.hold_answers = true` keeps the thread's answer to the next save or pick until the test calls `wait_for_checks`. With `app.saves.hold_answers = false`, the thread can answer before the test reads `io::save::checking(&app, uid)`, so a test that asserts that the comparison is still pending fails on some runs. The lint also fails on a hit of `unheld-answer`, which reports such an assertion. Set `hold_answers = true` before each save or pick whose comparison has to stay pending, and call `wait_for_checks` after the assertion.
+A save in place compares the document's file on a thread. In a UI test, `app.saves.hold_answers = true` keeps an answer that comes while the next save or pick starts, so that the save is still pending when the command returns. The next frame of the app takes the answer, and so does `wait_for_checks`. With `app.saves.hold_answers = false`, the thread can answer before the test reads `io::save::checking(&app, uid)`, so a test that asserts that the comparison is still pending fails on some runs. The lint also fails on a hit of `unheld-answer`, which reports such an assertion. Set `hold_answers = true` before each save or pick whose comparison has to be pending, make the assertion before the app draws a frame or calls `io::save::pump`, and call `wait_for_checks` after it.
 
 The rule reads the block that turns `hold_answers` off, up to the next assignment of it or the next `wait_for_checks` or `wait_for_answers`, and only the reads that come after another call there. It does not report a read that has to be false, as in `assert!(!pending)`, a test that never sets `hold_answers`, or a block that sets it to another value earlier. When the comparison cannot answer early for another reason, write `// test-lint: allow unheld-answer <reason>` on the line above the read.
 
@@ -671,6 +671,16 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   composed options again; explicit options win in both synchronous and background opens.
   `opening::tests::synchronous_and_background_pdf_open_honor_embedded_font_preferences_and_overrides`
   exercises both paths with a generated embedded font and checks rendered font ownership (#9286).
+- The library tests of `vectorcraft-engine` that use only its public API are in four crates:
+  `crates/engine-tests-draw` (paths, shapes, tools, transforms, snapping, blends, repeats and
+  perspective), `-paint` (color, strokes, brushes, symbols, styles, effects and Expand), `-files`
+  (opening, saving, placing, exporting, links, color management, print and type) and `-session`
+  (commands in general, selection, layers, history, preferences, libraries, plug-ins and scripts).
+  Add a new test to the crate of its area. A test that needs a private item of the engine, or a
+  counter that only the engine's test build has, goes in `crates/engine/src/tests`. Helpers that more
+  than one of the four crates uses are in `crates/engine-test-support`. After a change to the engine,
+  run its own tests and those of the four crates; `cargo nextest run -p vectorcraft-engine-tests-draw`
+  runs one of them.
 - Each crate has one integration-test binary: its test files are modules of `tests/it/main.rs`. Run
   one file's tests with `cargo nextest run -p vectorcraft-svg --test it roundtrip::` (or `cargo test`
   with the same arguments). A new test file gets a `mod` line in `main.rs`.
