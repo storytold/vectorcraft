@@ -106,6 +106,16 @@ fn overlaps(b: Rect, r: Rect) -> bool {
     b.intersect(r).area() > 0.0 || r.contains_rect(b)
 }
 
+/// Is a visible effect on `n` or on an object in it, or on one of their fills and strokes?
+fn has_effects(n: &Node) -> bool {
+    let mut any = false;
+    n.walk(&mut |n| {
+        let items = n.appearance.items.iter().flat_map(|item| item.effects());
+        any |= n.appearance.effects.iter().chain(items).any(|e| e.visible);
+    });
+    any
+}
+
 /// Is there art that prints in `r`? The box of a symbol instance whose art holds brushed strokes
 /// grows by as far as their brush art can paint ([`SymbolBoxes::with_brush_art`]).
 pub(crate) fn has_art(doc: &Document, r: Rect) -> bool {
@@ -148,6 +158,11 @@ impl<'a> Blanks<'a> {
         let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &n.kind else {
             return self.covers(n, r) && self.art_draws(n);
         };
+        // Effects can spread clipped art past the boxes of the members, so art that they are on
+        // draws anywhere in the box of the layer or group.
+        if n.clips() && has_effects(n) {
+            return self.covers(n, r) && self.art_draws(n);
+        }
         // The fills and strokes of the layer or group paint the shapes of its members, or of its
         // clipping path, where those draw nothing themselves, and strokes reach past the shapes.
         if n.appearance.paints_members() {

@@ -1035,8 +1035,10 @@ mod tests {
 
     #[test]
     fn an_overprinting_freeform_gradient_clears_the_paper_of_a_postscript_plate() {
-        // A tint of 0.1%, including 20% ink at 0.5% opacity, rounds to no ink.
-        for (faint, opacity, clears) in [(0.0, 1.0, true), (0.001, 1.0, true), (0.2, 1.0, false), (0.2, 0.005, true)] {
+        // A tint of 0.1%, including 20% ink at 0.5% opacity, rounds to no ink, and so does the one
+        // level that 0.58% ink rounds to at 48% opacity.
+        let cases = [(0.0, 1.0, true), (0.001, 1.0, true), (0.2, 1.0, false), (0.2, 0.005, true), (0.0058, 0.48, true)];
+        for (faint, opacity, clears) in cases {
             let point = |x: f64, k, opacity| vectorcraft_color::FreeformPoint {
                 opacity,
                 ..vectorcraft_color::FreeformPoint::new(Point::new(x, 0.0), Color::Gray { k })

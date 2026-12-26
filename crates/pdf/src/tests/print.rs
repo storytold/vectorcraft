@@ -610,6 +610,22 @@ fn skip_blank_looks_at_the_members_of_groups_and_clipping_layers_on_the_artboard
         *children = vec![Arc::new(square(101, clip, Paint::None)), Arc::new(square(102, on.union(off), rgb(1.0, 0.0, 0.0)))];
         assert_eq!(preview(&d, &set).is_ok(), prints, "clipped to {clip:?}");
     }
+    // A blur on a clipping group brings its square from beside the artboard onto it.
+    for (blur, prints) in [(false, false), (true, true)] {
+        let members = vec![
+            Arc::new(square(101, Rect::new(80.0, 10.0, 120.0, 20.0), Paint::None)),
+            Arc::new(square(102, Rect::new(101.0, 10.0, 120.0, 20.0), rgb(1.0, 0.0, 0.0))),
+        ];
+        let mut group = Node::group(vectorcraft_doc::NodeId(100), members);
+        let NodeKind::Group { clip, .. } = &mut group.kind else { panic!("a group") };
+        *clip = true;
+        if blur {
+            group.appearance.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: json!({"radius": 5}), visible: true });
+        }
+        let mut d = doc(100.0, 100.0, &[]);
+        *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = vec![Arc::new(group)];
+        assert_eq!(preview(&d, &set).is_ok(), prints, "a clipping group, blurred: {blur}");
+    }
     // The clipping shapes share no region, and the filled shape does not paint as a clip.
     let mut d = doc(100.0, 100.0, &[]);
     let shapes = vec![Arc::new(square(101, on, rgb(0.0, 0.0, 1.0))), Arc::new(square(102, off, Paint::None))];

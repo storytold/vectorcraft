@@ -91,12 +91,13 @@ pub struct Freeform {
 /// cells ([`Freeform::clears_paper`]). For RGB and Lab, ink is measured as the distance from full
 /// light in each display RGB channel.
 pub fn is_paper(c: &Color, opacity: f32) -> bool {
-    let opacity = opacity.clamp(0.0, 1.0);
-    let no_ink = |v: f32| (v.clamp(0.0, 1.0) * opacity * 255.0).round() as u8 == 0;
+    let level = |v: f32| u32::from((v.clamp(0.0, 1.0) * 255.0).round() as u8);
+    // The PostScript writer rounds the color and the opacity by themselves, then the ink they leave.
+    let no_ink = |ink: u32| (ink * level(opacity) + 127) / 255 == 0;
     match *c {
-        Color::Gray { k } => no_ink(k),
-        Color::Cmyk { c, m, y, k } => [c, m, y, k].into_iter().all(no_ink),
-        Color::Rgb { .. } | Color::Lab { .. } => c.to_rgb().into_iter().all(|v| no_ink(1.0 - v)),
+        Color::Gray { k } => no_ink(level(k)),
+        Color::Cmyk { c, m, y, k } => [c, m, y, k].into_iter().all(|v| no_ink(level(v))),
+        Color::Rgb { .. } | Color::Lab { .. } => c.to_rgb().into_iter().all(|v| no_ink(255 - level(v))),
     }
 }
 
