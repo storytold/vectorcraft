@@ -215,7 +215,8 @@ impl Measure<'_, '_> {
             }
             for c in n.children().into_iter().flatten() {
                 source(c);
-                if let NodeKind::Repeat(r) = &n.kind
+                if !self.has_estimate()
+                    && let NodeKind::Repeat(r) = &n.kind
                     && let vectorcraft_doc::RepeatKind::Repeater(grid) = &r.kind
                     && grid.geometry == vectorcraft_doc::repeater::RepeaterGeometry::Grid
                     && let Some(frame) = c.bounds_in_frame(self.symbols, grid.source_frame(), false)
@@ -271,6 +272,9 @@ impl Measure<'_, '_> {
                 // The type path is painted below the characters, and type's own strokes along the
                 // glyphs' outlines.
                 let below = n.type_path_shape().and_then(|shape| self.object(&shape));
+                if self.has_estimate() {
+                    return None;
+                }
                 let own = vectorcraft_brush::has_brush(n)
                     .then(|| {
                         let mut path = crate::text_geom::text_geom(t).stroke(None).into_owned();
@@ -299,6 +303,9 @@ impl Measure<'_, '_> {
                 let read = p.art_read(Some(doc)).0?;
                 let place = p.art_xf(read.frame)?;
                 let exact = self.take_placement();
+                if self.has_estimate() {
+                    return None;
+                }
                 let (b, reach) = if exact {
                     self.file_brush_bounds(&read)
                 } else {
@@ -341,7 +348,13 @@ impl Measure<'_, '_> {
 
     /// Measures a symbol placement: an instance, or an inline graphic whose strokes scale by `inline`.
     fn symbol_instance(&self, n: &Node, symbol: &str, xf: Affine, inline: Option<f64>) -> Option<Rect> {
+        if self.has_estimate() {
+            return None;
+        }
         if !self.take_placement() {
+            if self.has_estimate() {
+                return None;
+            }
             let (bounds, reach) = self.symbol_brush_bounds(symbol, n);
             let b = bounds.map(|b| {
                 let slice = if inline.is_some() { None } else { self.symbols.slice_map(symbol, xf) };
@@ -456,11 +469,15 @@ impl Measure<'_, '_> {
 
     /// Leaves room for the brush reach around the object's cull box, including its placement and effects.
     /// Returns `None` when there are no placed brush bounds and the reach is zero or less.
+    /// In a measure of made brush art, records an estimate and skips the cull bounds.
     fn fallback(&self, n: &Node, placed: Option<Rect>, reach: f64, scale: f64) -> Option<Rect> {
         if placed.is_none() && reach <= 0.0 {
             return None;
         }
         self.estimate();
+        if self.has_estimate() {
+            return None;
+        }
         let reach = reach * n.art_stroke_scale().max(scale) * self.effect_scale(n);
         self.reach.set(self.reach.get().max(reach));
         union_opt(crate::brush_fx::cull_bounds(self.symbols, n).map(|b| b.inflate(reach, reach)), placed)
@@ -976,6 +993,27 @@ mod tests {
         assert_eq!(made_brush_art_bounds(&symbols, &first, &alone), None);
         let group = Node::group(NodeId(4), vec![first, second]);
         assert_eq!(made_brush_art_bounds(&symbols, &group, &together), None);
+        assert!(alone.get() > 0);
+        assert_eq!(together.get(), alone.get());
+    }
+
+    /// A second inline graphic takes nothing from the budget after the first graphic's repeat is refused.
+    #[test]
+    fn an_inline_repeat_past_the_budget_stops_measurement_of_later_graphics() {
+        let mut doc = dots_doc();
+        doc.symbols.push(Symbol { dynamic: false, name: "Grid".into(), art: Arc::new(dots_grid(1.0)) });
+        let symbols = doc.symbol_boxes();
+        let style = CharStyle { size: 20.0, ..Default::default() };
+        let inline = TextRun::inline(InlineArt::new("Grid"), style.clone());
+        let mut text = TextObject::point(Point::new(20.0, 50.0), "", style);
+        text.runs.push(inline.clone());
+        let (alone, together) = (Cell::new(7), Cell::new(7));
+
+        let one = Node::new(NodeId(4), NodeKind::Text(Box::new(text.clone())));
+        assert_eq!(made_brush_art_bounds(&symbols, &one, &alone), None);
+        text.runs.push(inline);
+        let two = Node::new(NodeId(4), NodeKind::Text(Box::new(text)));
+        assert_eq!(made_brush_art_bounds(&symbols, &two, &together), None);
         assert!(alone.get() > 0);
         assert_eq!(together.get(), alone.get());
     }
