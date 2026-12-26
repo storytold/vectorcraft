@@ -856,11 +856,11 @@ fn take(dir: &Path, file: &str) -> bool {
 /// and puts it back.
 pub(crate) static PDF_PRESET_FILES: Mutex<PdfPresetJournal> = Mutex::new(PdfPresetJournal { changes: Vec::new(), last: 0, open: Vec::new() });
 
-/// The changes that sessions made to PDF preset files, each while its session keeps a
-/// [`SavedPdfPresets`].
+/// The changes of PDF preset files that a session can take back with a [`SavedPdfPresets`], and the
+/// ones made to the same files after them.
 pub(crate) struct PdfPresetJournal {
-    /// Each change with its number and who made it, the oldest first.
-    changes: Vec<(u64, Setter, PdfPresetChange)>,
+    /// Each change with its number and who can take it back (`None`: nobody), the oldest first.
+    changes: Vec<(u64, Option<Setter>, PdfPresetChange)>,
     /// The number of the last change.
     last: u64,
     /// Whose each [`SavedPdfPresets`] kept is.
@@ -888,10 +888,46 @@ struct PdfPresetChange {
 }
 
 impl PdfPresetJournal {
-    /// Adds a change to the end of the open journal.
+    /// Whether it holds a change of `dir/file`, in any case.
+    fn changed(&self, dir: &Path, file: &str) -> bool {
+        self.changes.iter().any(|(_, _, change)| change.is_of(dir, file))
+    }
+
+    /// Whether it needs `setter`'s next change of `dir/file`.
+    fn needs(&self, setter: Setter, dir: &Path, file: &str) -> bool {
+        self.open.contains(&setter) || self.changed(dir, file)
+    }
+
+    /// Adds the change `setter` made. One that left the file as it was counts only after another one: it
+    /// keeps that one from being taken back.
     fn record(&mut self, setter: Setter, change: PdfPresetChange) {
+        if change.before == change.after && change.moved_from.is_none() && !self.changed(&change.dir, &change.file) {
+            return;
+        }
+        let by = self.open.contains(&setter).then_some(setter);
         self.last += 1;
-        self.changes.push((self.last, setter, change));
+        self.changes.push((self.last, by, change));
+        if by.is_none() {
+            self.prune();
+        }
+    }
+
+    /// Drops the changes that nobody can take back and that no earlier one needs: the first change of a
+    /// file, and one that follows another such change of the file.
+    fn prune(&mut self) {
+        let mut kept: Vec<(u64, Option<Setter>, PdfPresetChange)> = vec![];
+        for (number, by, change) in std::mem::take(&mut self.changes) {
+            let needed = by.is_some()
+                || match kept.iter().rev().find(|(_, _, earlier)| earlier.is_of(&change.dir, &change.file)) {
+                    None => false,
+                    Some((_, None, earlier)) => earlier.file != change.file || change.moved_from.is_some(),
+                    Some(_) => true,
+                };
+            if needed {
+                kept.push((number, by, change));
+            }
+        }
+        self.changes = kept;
     }
 }
 
@@ -903,56 +939,41 @@ impl SavedPdfPresets {
         Self { setter, last: journal.last }
     }
 
-    /// Takes back this session's changes since the snapshot, the last one first. A later change
-    /// that started from one of them now starts from what came before it.
+    /// Takes back this session's changes since the snapshot, the last one first. The file of one that
+    /// another change followed stays as it is, and the change that followed now starts from what came
+    /// before the one taken back.
     pub(crate) fn restore(self) {
         let mut journal = PDF_PRESET_FILES.lock().unwrap_or_else(|e| e.into_inner());
         let first = journal.changes.partition_point(|(number, _, _)| *number <= self.last);
         for i in (first..journal.changes.len()).rev() {
-            if journal.changes[i].1 != self.setter {
+            if journal.changes[i].1 != Some(self.setter) {
                 continue;
             }
             let (_, _, change) = journal.changes.remove(i);
-            // A rename that replaced the file this change left replaces what came before it instead.
-            for (_, _, next) in &mut journal.changes[i..] {
-                if next.dir == change.dir
-                    && next.file == change.file
-                    && let Some((_, replaced)) = &mut next.moved_from
-                    && replaced.is_some()
-                    && *replaced == change.after
-                {
-                    replaced.clone_from(&change.before);
-                }
-            }
-            // Names that differ only in case can be one file. Two files hold their own names, so their
-            // bytes differ.
-            let name = change.file.to_lowercase();
-            if let Some((_, _, next)) = journal.changes[i..].iter_mut().find(|(_, _, next)| {
-                let from = next.moved_from.as_ref().map_or(&next.file, |(old, _)| old);
-                next.dir == change.dir && from.to_lowercase() == name && next.before == change.after
-            }) {
-                next.before = change.before;
-                if let Some((from, replaced)) = change.moved_from {
-                    let replaced = next.moved_from.take().map_or(replaced, |(_, replaced)| replaced);
-                    next.moved_from = (from != next.file).then_some((from, replaced));
-                }
-            } else {
-                change.restore();
+            match journal.changes[i..].iter_mut().find(|(_, _, next)| next.follows(&change)) {
+                Some((_, _, next)) => next.start_before(change),
+                None => change.restore(),
             }
         }
     }
 }
 
 impl Drop for SavedPdfPresets {
-    /// The changes of a session that keeps no other one can't be taken back any more.
+    /// The changes of a session that keeps no other one stay.
     fn drop(&mut self) {
         let mut journal = PDF_PRESET_FILES.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(i) = journal.open.iter().position(|setter| *setter == self.setter) {
             journal.open.swap_remove(i);
         }
-        if !journal.open.contains(&self.setter) {
-            journal.changes.retain(|(_, setter, _)| *setter != self.setter);
+        if journal.open.contains(&self.setter) {
+            return;
         }
+        for (_, by, _) in &mut journal.changes {
+            if *by == Some(self.setter) {
+                *by = None;
+            }
+        }
+        journal.prune();
     }
 }
 
@@ -993,6 +1014,41 @@ fn rename_preset(dir: &Path, from: &str, to: &str) -> bool {
 }
 
 impl PdfPresetChange {
+    /// Whether it changed `dir/file`, in any case.
+    fn is_of(&self, dir: &Path, file: &str) -> bool {
+        self.dir == dir && self.file.to_lowercase() == file.to_lowercase()
+    }
+
+    /// The name the file had before the change.
+    fn from(&self) -> &str {
+        self.moved_from.as_ref().map_or(&self.file, |(from, _)| from)
+    }
+
+    /// Whether this change was made to the file that `earlier` left. Names that differ only in case can
+    /// be one file. Where they are two, each holds its own name, so their bytes differ.
+    fn follows(&self, earlier: &Self) -> bool {
+        self.is_of(&earlier.dir, &earlier.file) && (self.from() == earlier.file || self.file == earlier.file || self.before == earlier.after)
+    }
+
+    /// `earlier`, the change this one follows, is taken back: this one starts from what came before
+    /// `earlier`, unless another program changed the file in between.
+    fn start_before(&mut self, earlier: Self) {
+        if self.from() != earlier.file && self.file == earlier.file {
+            // This one moved another file over the one `earlier` left.
+            if let Some((_, replaced)) = &mut self.moved_from
+                && *replaced == earlier.after
+            {
+                *replaced = earlier.before;
+            }
+        } else if self.before == earlier.after {
+            self.before = earlier.before;
+            if let Some((from, replaced)) = earlier.moved_from {
+                let replaced = self.moved_from.take().map_or(replaced, |(_, replaced)| replaced);
+                self.moved_from = (from != self.file).then_some((from, replaced));
+            }
+        }
+    }
+
     /// Takes the change back when the file still holds what it left.
     fn restore(self) {
         let Self { dir, file, before, after, moved_from } = self;
@@ -1056,18 +1112,15 @@ impl PdfPresetChange {
 }
 
 /// Writes `after` to `dir/file`, or removes the file when `after` is `None` → whether it did. The
-/// change goes to the open journal. A file that can't be read counts as none there: the store holds no
-/// preset in it.
+/// change goes to the journal when that needs it. A file that can't be read counts as none there: the
+/// store holds no preset in it.
 fn change_preset_file(dir: &Path, file: String, after: Option<Vec<u8>>, journal: &mut PdfPresetJournal, setter: Setter) -> bool {
-    let before = journal.open.contains(&setter).then(|| preset_before(dir, &file).unwrap_or_default());
+    let before = journal.needs(setter, dir, &file).then(|| preset_before(dir, &file).unwrap_or_default());
     let saved = match &after {
         Some(bytes) => put(dir, &file, bytes),
         None => take(dir, &file),
     };
-    if saved
-        && let Some(before) = before
-        && before != after
-    {
+    if saved && let Some(before) = before {
         journal.record(setter, PdfPresetChange { dir: dir.to_path_buf(), file, before, after, moved_from: None });
     }
     saved
@@ -1083,7 +1136,7 @@ fn change_preset_case(dir: &Path, old: &str, file: String, bytes: Vec<u8>, journ
         change_preset_file(dir, file, Some(bytes), journal, setter);
         return;
     };
-    let recorded = journal.open.contains(&setter);
+    let recorded = journal.needs(setter, dir, &file);
     let mut moved_from = None;
     if recorded {
         let names = preset_spellings(dir, &file);

@@ -180,6 +180,122 @@ fn preset_rollback_keeps_a_write_between_two_of_its_own() {
     assert_eq!(std::fs::read(path).unwrap(), theirs);
 }
 
+/// A preset that another session deleted too stays deleted when the first delete is taken back, whether
+/// the other one ran on its own or in a batch that succeeded.
+#[test]
+fn preset_rollback_keeps_the_same_delete_of_another_session() {
+    for in_batch in [false, true] {
+        let root = fresh_dir("rollback-same-delete");
+        let dir = root.join("PDF Presets");
+        let (mut a, mut b) = (Session::new(), Session::new());
+        a.attach_pdf_preset_store(dir.clone());
+        save_proof(&mut a, "original");
+        b.attach_pdf_preset_store(dir.clone());
+        let saved = crate::cmd::prefscmds::SavedPrefs::of(&a);
+        a.execute("pdf.preset.delete", &json!({"name": "Proof"})).unwrap();
+        let theirs = in_batch.then(|| crate::cmd::prefscmds::SavedPrefs::of(&b));
+        b.execute("pdf.preset.delete", &json!({"name": "Proof"})).unwrap();
+        drop(theirs);
+
+        saved.restore(&mut a);
+        assert!(file_names(&dir).is_empty(), "in a batch: {in_batch}");
+    }
+}
+
+/// Both sessions delete the preset and both take it back: the preset is there again.
+#[test]
+fn preset_rollbacks_of_the_same_delete_bring_the_preset_back() {
+    let root = fresh_dir("rollback-both-delete");
+    let dir = root.join("PDF Presets");
+    let (mut a, mut b) = (Session::new(), Session::new());
+    a.attach_pdf_preset_store(dir.clone());
+    save_proof(&mut a, "original");
+    b.attach_pdf_preset_store(dir.clone());
+    let path = dir.join(format!("{}.vcpdfpresets", file_stem("Proof")));
+    let original = std::fs::read(&path).unwrap();
+    let saved_a = crate::cmd::prefscmds::SavedPrefs::of(&a);
+    let saved_b = crate::cmd::prefscmds::SavedPrefs::of(&b);
+    a.execute("pdf.preset.delete", &json!({"name": "Proof"})).unwrap();
+    b.execute("pdf.preset.delete", &json!({"name": "Proof"})).unwrap();
+
+    saved_a.restore(&mut a);
+    assert!(!path.exists());
+    saved_b.restore(&mut b);
+    assert_eq!(std::fs::read(path).unwrap(), original);
+}
+
+/// A batch that succeeds keeps the last content it gave a file. Another session's later change that left
+/// the content the batch gave it first can still be taken back.
+#[test]
+fn preset_rollback_after_a_kept_batch_goes_back_to_its_last_save() {
+    let root = fresh_dir("rollback-after-kept");
+    let dir = root.join("PDF Presets");
+    let (mut a, mut b) = (Session::new(), Session::new());
+    a.attach_pdf_preset_store(dir.clone());
+    save_proof(&mut a, "original");
+    b.attach_pdf_preset_store(dir.clone());
+    let path = dir.join(format!("{}.vcpdfpresets", file_stem("Proof")));
+    let saved = crate::cmd::prefscmds::SavedPrefs::of(&a);
+    let kept = crate::cmd::prefscmds::SavedPrefs::of(&b);
+    save_proof(&mut b, "first");
+    save_proof(&mut b, "second");
+    let second = std::fs::read(&path).unwrap();
+    save_proof(&mut a, "first");
+    drop(kept);
+
+    saved.restore(&mut a);
+    assert_eq!(std::fs::read(path).unwrap(), second);
+}
+
+/// Taking back saves that repeat an earlier content does not touch the file once another session saved it
+/// since, whatever it holds, and that session's own save goes back to the last one that was kept.
+#[test]
+fn preset_rollback_tells_equal_saves_apart() {
+    let root = fresh_dir("rollback-equal-saves");
+    let dir = root.join("PDF Presets");
+    let (mut a, mut b, mut c) = (Session::new(), Session::new(), Session::new());
+    a.attach_pdf_preset_store(dir.clone());
+    save_proof(&mut a, "original");
+    b.attach_pdf_preset_store(dir.clone());
+    c.attach_pdf_preset_store(dir.clone());
+    let path = dir.join(format!("{}.vcpdfpresets", file_stem("Proof")));
+    let saved_a = crate::cmd::prefscmds::SavedPrefs::of(&a);
+    let saved_b = crate::cmd::prefscmds::SavedPrefs::of(&b);
+    save_proof(&mut a, "first");
+    let first = std::fs::read(&path).unwrap();
+    save_proof(&mut c, "second");
+    let second = std::fs::read(&path).unwrap();
+    save_proof(&mut a, "first");
+    save_proof(&mut b, "first");
+
+    saved_a.restore(&mut a);
+    assert_eq!(std::fs::read(&path).unwrap(), first);
+    saved_b.restore(&mut b);
+    assert_eq!(std::fs::read(path).unwrap(), second);
+}
+
+/// A preset at the store's size limit is imported under its own name. When the number its taken name
+/// gets takes it over the limit, it is refused, and nothing of the file is imported.
+#[test]
+fn an_import_checks_the_size_under_the_name_a_preset_gets() {
+    let mut a = Session::new();
+    save_proof(&mut a, "original");
+    let mut preset = a.prefs.pdf_presets[0].clone();
+    let limit = usize::try_from(MAX_PRESET_FILE).unwrap();
+    preset.description.clear();
+    preset.description = "x".repeat(limit - crate::store::preset_file(&preset).unwrap().1.len());
+    assert_eq!(crate::store::preset_file(&preset).unwrap().1.len(), limit);
+    let mut other = preset.clone();
+    (other.name, other.description) = ("Other".into(), String::new());
+    let data = json!({"format": "vcpdfpresets", "presets": [other, preset]}).to_string();
+
+    a.execute("pdf.preset.import", &json!({ "data": data })).unwrap_err();
+    assert_eq!(saved_names(&mut a), ["Proof"]);
+    let mut fresh = Session::new();
+    fresh.execute("pdf.preset.import", &json!({ "data": data })).unwrap();
+    assert_eq!(saved_names(&mut fresh), ["Other", "Proof"]);
+}
+
 #[test]
 fn dropping_a_nested_snapshot_keeps_its_writes_for_outer_rollback() {
     let root = fresh_dir("rollback-nested-presets");

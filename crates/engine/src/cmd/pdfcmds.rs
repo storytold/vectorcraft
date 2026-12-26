@@ -228,7 +228,6 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     // Values a hand-edited file may carry are refused as the export options refuse them.
     for q in &file.presets {
         q.settings.check_values().map_err(|e| bad(C, format!("`{}`: {e}", q.name)))?;
-        preset_file(q).map_err(|e| bad(C, format!("`{}` can't be kept: {e}", q.name)))?;
     }
     if file.presets.len() > super::MAX_IMPORTED_PRESETS {
         return Err(bad(C, format!("a PDF presets file with over {} presets", super::MAX_IMPORTED_PRESETS)));
@@ -238,27 +237,36 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let mut next = std::collections::HashMap::new();
     // Compared one preset at a time: a file can name a preset twice and leave it as it was.
     let mut changed = false;
+    let before = s.prefs.pdf_presets.clone();
+    let mut stored = vec![];
     for mut preset in file.presets {
         preset.settings.clear_passwords();
         let base = Some(preset.name.trim()).filter(|n| !n.is_empty()).unwrap_or("PDF Preset").to_string();
-        match s.pdf_saved_index(&base).filter(|_| replace) {
-            Some(i) => {
-                if let Some(slot) = s.prefs.pdf_presets.get_mut(i) {
-                    preset.name = slot.name.clone();
-                    imported.push(preset.name.clone());
-                    changed |= *slot != preset;
-                    *slot = preset.clone();
-                    s.store_pdf_preset(Some(&preset.name), &preset);
-                }
+        let at = s.pdf_saved_index(&base).filter(|_| replace);
+        preset.name = match at.and_then(|i| s.prefs.pdf_presets.get(i)) {
+            Some(slot) => slot.name.clone(),
+            None => super::unique_name_from(&base, &mut next, |n| s.pdf_preset_taken(n, None)),
+        };
+        // The name it gets counts too, so the size is checked here, before any file is written.
+        if let Err(e) = preset_file(&preset) {
+            s.prefs.pdf_presets = before;
+            return Err(bad(C, format!("`{}` can't be kept: {e}", preset.name)));
+        }
+        imported.push(preset.name.clone());
+        stored.push(at.unwrap_or(s.prefs.pdf_presets.len()));
+        match at.and_then(|i| s.prefs.pdf_presets.get_mut(i)) {
+            Some(slot) => {
+                changed |= *slot != preset;
+                *slot = preset;
             }
             None => {
-                preset.name = super::unique_name_from(&base, &mut next, |n| s.pdf_preset_taken(n, None));
-                imported.push(preset.name.clone());
-                s.store_pdf_preset(None, &preset);
                 s.prefs.pdf_presets.push(preset);
                 changed = true;
             }
         }
+    }
+    for preset in stored.iter().filter_map(|i| s.prefs.pdf_presets.get(*i)) {
+        s.store_pdf_preset(None, preset);
     }
     if changed {
         s.export_presets_changed();
