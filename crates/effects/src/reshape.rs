@@ -2857,10 +2857,15 @@ fn live_members_as_art(
             return None;
         }
         let art = art.children_mut()?.pop()?;
-        if !vectorcraft_doc::live::is_live(c) {
+        let image = is_plain_distorted_image(c);
+        if !image && !vectorcraft_doc::live::is_live(c) {
             return Some(art);
         }
         let mut art = Arc::unwrap_or_clone(art);
+        // The groups in the art of a distorted image are copies of it that have its attributes too.
+        if image && c.extras().attrs.is_some() {
+            clear_attributes(&mut art);
+        }
         // A live object's own geometry effects can supply its attributes, and its clipping region can supply its text wrap.
         if art.extras().attrs != c.extras().attrs {
             art = with_attributes(art, c);
@@ -4638,6 +4643,16 @@ fn with_attributes(mut art: Node, n: &Node) -> Node {
         art.extras_mut().attrs = n.extras().attrs.clone();
     }
     art
+}
+
+/// Take the attributes off `n` and everything in it.
+fn clear_attributes(n: &mut Node) {
+    if n.extras().attrs.is_some() {
+        n.extras_mut().attrs = None;
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        clear_attributes(Arc::make_mut(c));
+    }
 }
 
 /// Leaves `stroke`, the strokes of a clipping path ([`Node::clip_paint`]), only the link of its

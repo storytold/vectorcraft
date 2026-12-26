@@ -3367,6 +3367,57 @@ fn other_distorted_images_stay_images_under_an_instances_effect() {
     assert!(outer_clip(&refused).is_distorted_image());
 }
 
+/// Under an instance's Offset Path, a distorted image that is a clipping path, or a member of one, keeps
+/// its URL and text wrap options once, on the art that takes its place.
+#[test]
+fn a_distorted_image_that_clips_keeps_its_url_and_text_wrap_once() {
+    let url = "https://example.com/";
+    let wrap = vectorcraft_doc::TextWrap { offset: 9.0, invert: true };
+    let mut image = distorted_image(30);
+    image.edit_attrs(|a| a.url = url.into());
+    image.extras_mut().wrap = Some(wrap);
+    let member = Node::group(NodeId(23), vec![Arc::new(image.clone())]);
+    let instance = with_effect(instance_of(6, "s"), offset_10());
+    for (what, grouped, clip) in [("a clipping path", false, image), ("a member of one", true, member)] {
+        let art = drawn_instance_of(&clipped_by(clip), &instance);
+        let mut images = 0;
+        let mut urls = vec![];
+        let mut wraps = vec![];
+        art.walk(&mut |c| {
+            images += usize::from(c.is_distorted_image());
+            urls.extend(c.url().map(str::to_owned));
+            wraps.extend(c.extras().wrap);
+        });
+        assert_eq!(images, 0, "{what}");
+        assert_eq!(urls, [url], "{what}");
+        assert_eq!(wraps, [wrap], "{what}");
+        let clip = outer_clip(&art);
+        let place: &Node = if grouped { &clip.children().unwrap()[0] } else { &clip };
+        assert_eq!(place.url(), Some(url), "{what}");
+        assert_eq!(place.extras().wrap, Some(wrap), "{what}");
+    }
+}
+
+/// A group with an Offset Path of its own in a symbol stays whole when the generation budget refuses the
+/// distorted image that clips in it.
+#[test]
+fn a_groups_own_effect_in_a_symbol_keeps_a_refused_distorted_image() {
+    use vectorcraft_doc::live::{MAX_GENERATED, with_generation_budget};
+
+    let offset = with_effect(Node::group(NodeId(21), vec![Arc::new(clipped_by(distorted_image(30)))]), offset_10());
+    let symbol = Node::group(NodeId(22), vec![Arc::new(offset)]);
+    let instance = with_effect(instance_of(6, "s"), offset_10());
+    for (limit, kept) in [(0, 1), (MAX_GENERATED, 0)] {
+        let art = with_generation_budget(limit, || drawn_instance_of(&symbol, &instance));
+        let (mut images, mut effects) = (0, 0);
+        art.walk(&mut |c| {
+            images += usize::from(c.is_distorted_image());
+            effects += c.appearance.effects.len();
+        });
+        assert_eq!((images, effects), (kept, kept), "a limit of {limit} objects");
+    }
+}
+
 /// A blend inside a nested clip group takes the instance's Offset Path with either clipping shape.
 #[test]
 fn a_blend_inside_a_nested_clip_group_takes_an_instances_effect() {
