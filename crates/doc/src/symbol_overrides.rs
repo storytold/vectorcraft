@@ -593,9 +593,10 @@ pub fn repaints(inst: &Node) -> bool {
 pub fn keep_plate_paints(n: &mut Node, blend_key: bool) {
     let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
     // A fill that is too faint to stain mixes too.
-    let fill = n.appearance.fill_paint();
-    if (instance || blend_key) && fill.color().is_some() {
-        n.extras_mut().plate_stain = Some(Box::new(fill));
+    if (instance || blend_key)
+        && let Some(fill) = n.appearance.fill().filter(|f| f.paint.color().is_some())
+    {
+        n.extras_mut().plate_stain = Some(Box::new(fill.paint.clone()));
     }
     if !instance {
         return;

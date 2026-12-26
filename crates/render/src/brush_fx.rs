@@ -22,6 +22,7 @@ use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, StrokeLayer, Sym
 use vello_cpu::RenderContext;
 
 use crate::lru::{self, FrameCache};
+use crate::node_checks::HeldThreeD;
 use crate::proof::Separation;
 use crate::{Frame, Renderer};
 
@@ -501,13 +502,15 @@ impl Renderer {
         let own = st.plate_source.as_deref().filter(|_| separation.is_some()).map(|paint| StrokeLayer { paint: paint.clone(), ..st.clone() });
         let made = vectorcraft_brush::stroke_pieces(f.doc, &brush, bp, own.as_ref().unwrap_or(st));
         let mut pieces: Vec<Arc<Node>> = made.into_iter().map(Arc::new).collect();
+        let definitions = shows_definitions(&brush, st).then(|| definitions.clone());
         // A stroke whose paint is still its own is separated once an effect has used its whole color.
         if own.is_some() {
-            crate::proof::separate_generated(f.doc, f.opts, &mut pieces);
+            let inputs = pieces.iter().any(|art| HeldThreeD::of(art).reads_definitions()).then(|| self.doc_inputs(f.doc));
+            let three_d = inputs.as_ref().map(|inputs| inputs.three_d(f.doc));
+            crate::proof::separate_generated(f.doc, f.opts, &mut pieces, three_d);
         }
         let pieces = Arc::new(pieces);
         let bytes = size_of::<Entry>() + lru::path_bytes(bp) + pieces.iter().map(|p| lru::node_bytes(p)).sum::<usize>();
-        let definitions = shows_definitions(&brush, st).then(|| definitions.clone());
         let entry = Entry { path: bp.clone(), stroke: st.clone(), brush, pieces: pieces.clone(), definitions, separation };
         let kept = self.brushes.entries.insert(key, entry, bytes, stamp);
         Some((pieces, kept))

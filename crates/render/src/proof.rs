@@ -310,16 +310,19 @@ pub(crate) fn effect_color(doc: &Document, opts: &RenderOptions, color: Color) -
 /// Separate vector colors generated after the document was prepared, such as COLR glyph layers.
 pub(crate) fn generated_colors(doc: &Document, opts: &RenderOptions, art: &Arc<Node>) -> Arc<Node> {
     let mut art = vec![art.clone()];
-    separate_generated(doc, opts, &mut art);
+    separate_generated(doc, opts, &mut art, None);
     art.swap_remove(0)
 }
 
 /// [`generated_colors`] for each of `arts`, which are all made in the colors of `doc`.
-pub(crate) fn separate_generated(doc: &Document, opts: &RenderOptions, arts: &mut [Arc<Node>]) {
+pub(crate) fn separate_generated(doc: &Document, opts: &RenderOptions, arts: &mut [Arc<Node>], definitions: Option<&ThreeDDefinitions>) {
     let Some((proof, visible)) = opts.proof.as_ref().and_then(|p| p.separations.as_deref().map(|s| (p, s))) else { return };
     let c = cms::active();
     let discard_white = DiscardWhite::of(doc);
     let how = How::separating(doc, &discard_white, (&c, proof, visible));
+    if let Some(definitions) = definitions {
+        let _ = how.three_d.set(Cow::Borrowed(definitions));
+    }
     for art in arts {
         *art = prepare_node(art, None, &how);
     }
@@ -1029,8 +1032,9 @@ impl How<'_> {
 
     /// Keep the paints of `node`'s brushed strokes beside those the visible plates give them, as the
     /// plates that separations print do: a brush makes its art from the stroke's own color, and that
-    /// art is separated ([`separate_generated`]). In a blend that can hold a brushed stroke, the plain
-    /// strokes and solid fills keep their source paints too, since the steps mix the paints of both keys.
+    /// art is separated ([`separate_generated`]). In a blend that can hold a brushed stroke, plain
+    /// strokes keep their source paint too. Each key keeps its top fill when it is a solid color, as
+    /// the stain it contributes to the steps of a blend with an instance.
     fn keep_brush_paints(&self, node: &mut Node) {
         let frame = match &mut node.kind {
             NodeKind::Text(t) => {

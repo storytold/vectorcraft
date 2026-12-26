@@ -3,6 +3,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use crate::addons::halftone::{add_uncut_strokes, uncut_strokes};
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
 use crate::frame::FxArtWarnings;
+use crate::node_checks::HeldThreeD;
 use crate::pattern::with_nesting;
 use crate::view_items::ViewItems;
 
@@ -1158,7 +1159,9 @@ impl Renderer {
                     let placed = crate::placed_document::shown_resources(symbols, a);
                     let doc = placed.as_deref().unwrap_or(f.doc);
                     let discard_white = vectorcraft_doc::overprint::DiscardWhite::of(doc);
-                    crate::proof::generated_three_d(doc, &discard_white, f.opts, &art, true, None)
+                    let inputs = (std::ptr::eq(doc, f.doc) && HeldThreeD::of(&art).reads_definitions()).then(|| self.doc_inputs(doc));
+                    let definitions = inputs.as_ref().map(|inputs| inputs.three_d(doc));
+                    crate::proof::generated_three_d(doc, &discard_white, f.opts, &art, true, definitions)
                 }
                 None if draws_from_whole_color(&a.appearance.effects) => crate::proof::generated_colors(f.doc, f.opts, &art),
                 None => crate::proof::generated_black(f.doc, proof, &art),

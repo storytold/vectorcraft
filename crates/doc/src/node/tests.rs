@@ -1926,6 +1926,38 @@ fn the_fills_of_a_clipping_object_keep_the_strokes_that_outline_stroke_takes() {
     assert!(!text.clip_paint().fill.unwrap().extras().hidden_text_strokes, "type placed unevenly");
 }
 
+#[test]
+fn clipping_type_parts_keep_only_their_own_source_paints() {
+    let fill = Paint::solid(Color::WHITE);
+    let stroke = Paint::solid(Color::BLACK);
+    let style = crate::CharStyle {
+        fill: fill.clone(),
+        stroke: stroke.clone(),
+        stroke_width: 4.0,
+        fill_plate_source: Some(Box::new(fill.clone())),
+        stroke_plate_source: Some(Box::new(stroke.clone())),
+        ..Default::default()
+    };
+    let mut node = Node::new(NodeId(1), NodeKind::Text(Box::new(crate::TextObject::point(Point::ZERO, "H", style))));
+    node.appearance = Appearance::basic(fill.clone(), stroke.clone(), 4.0).into();
+    node.appearance.stroke_mut().unwrap().plate_source = Some(Box::new(stroke.clone()));
+    node.appearance.effects.push(crate::Effect { id: "path.outlineStroke".into(), params: serde_json::json!({}), visible: true });
+
+    let parts = node.clip_paint();
+    let fills = parts.fill.unwrap();
+    let strokes = parts.stroke.unwrap();
+    assert!(fills.appearance.stroke().unwrap().plate_source.is_none());
+    assert_eq!(strokes.appearance.stroke().unwrap().plate_source.as_deref(), Some(&stroke));
+    let NodeKind::Text(fills) = &fills.kind else { panic!("expected text") };
+    let NodeKind::Text(strokes) = &strokes.kind else { panic!("expected text") };
+    let filled = &fills.runs[0].style;
+    let stroked = &strokes.runs[0].style;
+    assert!(filled.stroke.is_none() && filled.stroke_plate_source.is_none());
+    assert!(stroked.fill.is_none() && stroked.fill_plate_source.is_none());
+    assert_eq!(filled.fill_plate_source.as_deref(), Some(&fill));
+    assert_eq!(stroked.stroke_plate_source.as_deref(), Some(&stroke));
+}
+
 /// The groups made of type's frame, as a clipping path's background and apart from the characters,
 /// carry the type's effects but for its visible Pathfinder effects, which do nothing on type without
 /// 3D faces.
