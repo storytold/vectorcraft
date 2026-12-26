@@ -819,6 +819,14 @@ impl Studio {
         self.install.changed();
     }
 
+    /// Stops the kerning run and the automatic update of the installed font, as their drawing was closed. Dropping the
+    /// settings is not enough, because the saved preferences can hold a copy of them.
+    fn document_closed(&mut self) {
+        self.auto_kern.cancel();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.install.cancel_update();
+    }
+
     /// Drops everything made from the settings before the user changed them.
     fn settings_changed(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
@@ -2369,6 +2377,7 @@ fn window_closed(app: &mut VectorcraftApp) {
     app.ui.font_import_pick = None;
     app.ui.font_import_collection = None;
     app.ui.font_import_coverage = None;
+    app.ui.font_studio_view.auto_kern.clear();
     for studio in app.ui.font_studio.iter_mut().chain(app.ui.font_drafts.values_mut()) {
         studio.auto_kern.cancel();
     }
@@ -2376,13 +2385,15 @@ fn window_closed(app: &mut VectorcraftApp) {
     install::window_closed(app);
 }
 
-/// Drops the drafts and export warnings of closed documents, and stops their kerning runs.
+/// Drops the drafts, export warnings and requested kerning runs of closed documents, and stops the kerning runs and
+/// automatic font updates of the drafts.
 fn forget_closed_documents(app: &mut VectorcraftApp) {
+    app.ui.font_studio_view.auto_kern.retain(|uid| app.session.documents().iter().any(|doc| doc.uid == *uid));
     if !app.ui.font_drafts.is_empty() {
         app.ui.font_drafts.retain(|uid, studio| {
             let open = app.session.documents().iter().any(|doc| doc.uid == *uid);
             if !open {
-                studio.auto_kern.cancel();
+                studio.document_closed();
             }
             open
         });
@@ -2413,6 +2424,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             s.drop_preview();
             s.live.leave();
             app.ui.font_drafts.insert(uid, s);
+        } else {
+            s.document_closed();
         }
         s = uid.and_then(|uid| app.ui.font_drafts.remove(&uid)).unwrap_or_default();
     }
@@ -2613,8 +2626,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     if open {
         auto_kern::save_result(&mut s, app, &ctx);
     }
-    let kern_asked = std::mem::take(&mut app.ui.font_studio_view.auto_kern) && uid.is_some() && open;
-    if let Some(ext) = action.or(kern_asked.then_some("auto-kern")) {
+    // One action runs in a frame, so a run that the command asked for waits for the next frame after another action.
+    let mut kern_asked = || open && uid.is_some_and(|uid| app.ui.font_studio_view.auto_kern.remove(&uid));
+    if let Some(ext) = action.or_else(|| kern_asked().then_some("auto-kern")) {
         s.perform_action(app, ext);
     }
     apply_collection_action(app, &ctx, collection, open);
