@@ -233,13 +233,7 @@ pub(super) fn letters(raster: &tr::Raster, ink: Ink, first: &[BezPath], keep: im
 }
 
 /// [`letters`], with at most `work` steps to find the part around each part ([`around`]).
-pub(super) fn letters_within(
-    raster: &tr::Raster,
-    ink: Ink,
-    first: &[BezPath],
-    keep: impl Fn(Rect) -> (bool, bool),
-    work: usize,
-) -> Result<Groups> {
+pub(super) fn letters_within(raster: &tr::Raster, ink: Ink, first: &[BezPath], keep: impl Fn(Rect) -> (bool, bool), work: usize) -> Result<Groups> {
     letters_inner(raster, ink, first, None, keep, work)
 }
 
