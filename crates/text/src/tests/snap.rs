@@ -36,4 +36,8 @@ fn rotated_text_is_left_alone() {
     let before: Vec<Point> = l.glyphs.iter().map(|g| g.origin).collect();
     assert!(!l.snap_to_pixels(Affine::rotate(0.3) * t.xf));
     assert_eq!(l.glyphs.iter().map(|g| g.origin).collect::<Vec<_>>(), before);
+    assert!(!snaps_to_pixels(&t, Affine::rotate(0.3) * t.xf));
+    assert!(snaps_to_pixels(&t, t.xf));
+    let vertical = TextObject { vertical: true, ..t };
+    assert!(!snaps_to_pixels(&vertical, vertical.xf));
 }

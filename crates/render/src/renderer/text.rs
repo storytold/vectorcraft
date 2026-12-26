@@ -39,7 +39,10 @@ impl Renderer {
     pub(crate) fn draw_outlined_type_highlights(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
         let NodeKind::Text(t) = &a.kind else { return };
         let t = &*f.doc.inline_resolved(t);
-        let g = self.text_geom_of(a, t).0;
+        let g = match f.text_snap(t) {
+            Some(xf) => Arc::new(text_geom_snapped(t, Some(xf))),
+            None => self.text_geom_of(a, t).0,
+        };
         draw_highlights(ctx, f, t, &g);
     }
 

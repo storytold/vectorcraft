@@ -1685,11 +1685,21 @@ pub(crate) fn outline_text_with_frame(n: &Node, drawn: bool) -> Option<Node> {
     outline_text_with_paint(n, drawn, OutlinePaint::Standard)
 }
 
+/// How type is laid out when it is drawn as its outlines for the raster effects on its own fills and
+/// strokes ([`has_type_row_raster`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TypeRowLayout {
+    /// Color glyphs keep their links to the inks of the characters' own paints.
+    pub ink_links: bool,
+    /// The map from the document to device pixels when the glyphs go on whole pixels, as those of
+    /// type without such effects do ([`vectorcraft_text::TextLayout::snap_to_pixels`]).
+    pub snap: Option<Affine>,
+}
+
 #[derive(Clone, Copy)]
 enum OutlinePaint {
     Standard,
-    RowRaster,
-    RowRasterProof,
+    RowRaster(TypeRowLayout),
 }
 
 fn outline_text_with_paint(n: &Node, drawn: bool, paint: OutlinePaint) -> Option<Node> {
@@ -1719,7 +1729,7 @@ fn outline_text_with_graphics_and_paint(doc: &Document, n: &Node, paint: Outline
         return outline_text_with_paint(n, true, paint);
     }
     let Some(frame) = InlineFrame::enter() else {
-        if matches!(paint, OutlinePaint::RowRaster) {
+        if matches!(paint, OutlinePaint::RowRaster(TypeRowLayout { ink_links: false, .. })) {
             note_inlines_past_depth(doc, t);
         }
         return outline_text_with_paint(n, true, paint);
@@ -2480,10 +2490,14 @@ fn outline_text_art<E>(
     reserve(1)?;
     let doc = symbols.map(SymbolBoxes::document);
     let db = vectorcraft_text::FontDb::global();
-    let layout =
-        if matches!(paint, OutlinePaint::RowRasterProof) { vectorcraft_text::layout_for_proof(db, t) } else { vectorcraft_text::layout(db, t) };
+    let rows_as = if let OutlinePaint::RowRaster(rows_as) = paint { Some(rows_as) } else { None };
+    let ink_links = rows_as.is_some_and(|rows| rows.ink_links);
+    let mut layout = if ink_links { vectorcraft_text::layout_for_proof(db, t) } else { vectorcraft_text::layout(db, t) };
+    if let Some(view) = rows_as.and_then(|rows| rows.snap) {
+        layout.snap_to_pixels(view * t.xf);
+    }
     let (runs, all) = collect_glyph_outlines(t, db, &layout, false, &reserve)?;
-    let row_raster = !matches!(paint, OutlinePaint::Standard);
+    let row_raster = rows_as.is_some();
     let strokes = if row_raster && (n.appearance.painted_strokes().next().is_some() || t.runs.iter().any(|r| r.style.has_stroke())) {
         Some(collect_glyph_outlines(t, db, &layout, true, &|_| Ok::<_, E>(()))?)
     } else {
@@ -3955,14 +3969,16 @@ pub fn reshape(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> O
         return as_art(doc, n, symbol_art);
     }
     if !own {
-        return reshape_type_rows(doc, n, symbol_art, OutlinePaint::RowRaster);
+        return reshape_type_rows(doc, n, symbol_art, OutlinePaint::RowRaster(TypeRowLayout::default()));
     }
-    as_art_opts(doc, doc, n, symbol_art, &outline_text, (&SymbolNodes::default(), &[], None), (false, None, OutlinePaint::RowRaster))
+    let flags = (false, None, OutlinePaint::RowRaster(TypeRowLayout::default()));
+    as_art_opts(doc, doc, n, symbol_art, &outline_text, (&SymbolNodes::default(), &[], None), flags)
 }
 
-/// Outline type for its own fill and stroke effects, retaining foreground ink links in color glyphs.
-pub fn reshape_type_rows_for_proof(doc: &Document, n: &Node) -> Option<Node> {
-    reshape_type_rows(Some(doc), n, None, OutlinePaint::RowRasterProof)
+/// [`reshape`] of type drawn as its outlines only for the raster effects on its own fills and strokes
+/// ([`has_type_row_raster`]), laid out as `rows` says.
+pub fn reshape_type_rows_as(doc: &Document, n: &Node, rows: TypeRowLayout) -> Option<Node> {
+    reshape_type_rows(Some(doc), n, None, OutlinePaint::RowRaster(rows))
 }
 
 fn reshape_type_rows(doc: Option<&Document>, n: &Node, outlines: Option<&Node>, paint: OutlinePaint) -> Option<Node> {
@@ -4103,7 +4119,7 @@ pub fn expand_outlined(doc: Option<&Document>, n: &Node, symbol_art: Option<&Nod
 
 /// Expand outlined art using the type row raster state before raster effects were removed.
 pub fn expand_outlined_with_type_row_raster(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>, type_row_raster: bool) -> Option<Node> {
-    let paint = if type_row_raster { OutlinePaint::RowRaster } else { OutlinePaint::Standard };
+    let paint = if type_row_raster { OutlinePaint::RowRaster(TypeRowLayout::default()) } else { OutlinePaint::Standard };
     with_complete_inlines(|| expanded_art(doc, n, symbol_art, paint))
 }
 
@@ -4136,7 +4152,7 @@ fn expanded_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>, pai
         if !needs_outline(n) || (geometry_effects(n).is_empty() && !own_paint) {
             return None;
         }
-        if matches!(paint, OutlinePaint::RowRaster) && !has_item_geometry(n) && geometry_effects(n).is_empty() && n.projection().is_none() {
+        if matches!(paint, OutlinePaint::RowRaster(_)) && !has_item_geometry(n) && geometry_effects(n).is_empty() && n.projection().is_none() {
             reshape_type_rows(doc, n, symbol_art, paint)?
         } else {
             as_art_opts(doc, doc, n, symbol_art, &outline_text, (&SymbolNodes::default(), &[], None), (false, None, paint))?
