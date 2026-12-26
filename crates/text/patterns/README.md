@@ -47,10 +47,12 @@ VectorCraft uses these under their **MIT** license option; the full copyright
 and permission notice is preserved at the top of each file. The alternative
 LGPL/GPL licenses are not selected.
 
-Sanskrit remains selectable for shaping, but automatic hyphenation is pending
-an allowlisted source (#4947). The hyph-utf8 Sanskrit file's custom grant is
-outside the repository's license allowlist, as is the LPPL license of CTAN's
-older `sanhyph` package. Neither file is bundled. No language silently falls
+Sanskrit, Nepali, Konkani, Maithili, Bhojpuri and Kashmiri, written in
+Devanagari, have no pattern file here. They break between orthographic syllables
+(aksharas) by craft-proof's rules, which read no pattern file
+(`src/hyphen/proof.rs`). The hyph-utf8 Sanskrit file's custom grant is outside
+the repository's license allowlist, as is the LPPL license of CTAN's older
+`sanhyph` package (#4947). Neither file is bundled. No language silently falls
 back to Hindi or English rules; explicit user exceptions remain available.
 
 The matcher (`src/hyphen/indic.rs`) reads only the contents of the TeX `\patterns{…}` block after

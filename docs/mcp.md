@@ -18004,7 +18004,8 @@ Guides off, this drag leaves a 70 × 50 and a 90 × 50 copy and the 110 × 70 re
   and recovery uses the recovered document's original folder. It is VectorCraft's own option. The web version does not
   show it, because a document there has no folder next to it.
 - `hyphenationExceptions` (empty by default): Preferences › Hyphenation › Exceptions. A comma-separated list of words,
-  matched without regard to case: a word with no hyphens is never hyphenated (`typography`), and a word with hyphens
+  matched without regard to case and in either Unicode spelling (`é` as one character, or as `e` and a combining
+  accent): a word with no hyphens is never hyphenated (`typography`), and a word with hyphens
   breaks only where they are (`hap-pen`). `prefs.set` pushes the list into the hyphenator and reflows open documents.
 - `highlightAlternateGlyphs` (off by default): Preferences › Type › Highlight Alternate Glyphs. On, the canvas paints
   pink behind OpenType substitutions (ligatures, contextual forms). Document Setup's Highlight Substituted Glyphs
@@ -23697,8 +23698,9 @@ Hunspell dictionary, hyphenation patterns and licence texts, published by storyt
 the Craft apps share, so a pack installed in another Craft app is used here too. A language's dictionary is looked up
 in an installed pack, then in the system's Hunspell dictionaries. Text also hyphenates from its language's installed
 pack, except in English, in French, Spanish, Dutch, Danish, Finnish and the eleven Indian languages with bundled
-patterns, which hyphenate without a pack and do not read a pack's patterns, and in the six languages listed under
-`proof.installPack`. The desktop app and `vectorcraft-cli` read the installed packs; the web app has none, and no
+patterns, which hyphenate without a pack and do not read a pack's patterns, and in Sanskrit, Nepali, Konkani, Maithili,
+Bhojpuri and Kashmiri, written in Devanagari, which break between orthographic syllables without a pack and take only
+a pack's exception words. The desktop app and `vectorcraft-cli` read the installed packs; the web app has none, and no
 `proof.*` commands.
 
 - `proof.packs {refresh?}` lists the packs of the index fetched last (`packs`, each with `locale`, `name`, `size` in
@@ -23722,9 +23724,16 @@ patterns, which hyphenate without a pack and do not read a pack's patterns, and 
   VectorCraft's own rules apply to it in Bulgarian, Turkish and Russian, and its own patterns in German, Italian, Polish
   and Portuguese in builds that embed them; in the other languages that read a pack it stays whole. English,
   French, Spanish, Dutch, Danish, Finnish, Hindi, Marathi, Gujarati, Bengali, Punjabi, Tamil, Telugu, Kannada,
-  Malayalam, Odia and Assamese keep the break points VectorCraft has for them, with or without a pack. A pack adds
-  no break points in Sanskrit, Nepali, Konkani, Maithili, Bhojpuri and Kashmiri, written in Devanagari. `locale` is
-  the pack's tag, like `nl` or `pt-br` (`pt_BR` reads as `pt-br`). Text in linked frames flows between them again, and the
+  Malayalam, Odia and Assamese keep the break points VectorCraft has for them, with or without a pack. So do
+  Sanskrit, Nepali, Konkani, Maithili, Bhojpuri and Kashmiri, written in Devanagari, except in a word that the pack
+  lists as an exception: it breaks only where the pack marks it. A pack's exception words are read only when its
+  pattern file has at least one pattern. A tag that names the script its language is written in by default goes on to
+  the packs without that script (`sa-Deva` reads `sa` after `sa-deva`, and `sr-Cyrl` reads `sr` after `sr-cyrl`), but
+  `ks-Deva` never reads `ks`, which is for Arabic letters. The script may follow an extended language
+  (`kok-gom-Deva` reads `kok` after `kok-gom-deva`). The Preferences exceptions come first in every language:
+  a word listed there breaks only where that list marks it, whatever the pack says, and in either Unicode spelling of its
+  letters (precomposed or decomposed). `locale` is the pack's tag, like `nl` or `pt-br` (`pt_BR` reads as `pt-br`). Text
+  in linked frames flows between them again, and the
   Type tool's caret or selected characters are followed into the frame they moved to. When the characters cannot be
   selected there, because they are split between two frames or moved into a locked or hidden one, nothing stays selected.
   An install that ends before the command returns (`{installed: true}`) first keeps typing in progress as its own undo

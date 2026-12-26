@@ -117,6 +117,47 @@ fn a_word_at_a_frame_boundary_moves_when_its_pack_changes() {
     assert_eq!(frames(&s, [first, second]), ["Het huizen", "blok"], "after a layout that failed");
 }
 
+/// A Sanskrit word breaks between two linked frames with no pack. A pack that lists the word as one
+/// that never breaks moves it whole into the second frame, until the pack is removed.
+#[test]
+fn a_sanskrit_word_moves_between_frames_when_a_pack_lists_it_as_an_exception() {
+    use vectorcraft_doc::{CharStyle, TextObject};
+
+    let _turn = packs_lock();
+    let root = folder("thread-exception");
+    let _reset = Reset(root.clone());
+    let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
+    let store = packs::font_store_in(root.clone());
+    packs::set_backend(Some(store.clone()));
+    let word = "किकिकिकि";
+    let text = format!("Het {word}");
+    // The first frame takes one line with half of the word and its hyphen, in whichever font has the letters.
+    let width = |text: &str| {
+        let style = CharStyle { size: 24.0, ..CharStyle::default() };
+        let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &TextObject::point(craft_geom::Point::ZERO, text, style));
+        laid.glyphs.iter().map(|g| g.advance).sum::<f64>()
+    };
+    let (half, whole) = (width("Het किकि"), width(&text));
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 200})).unwrap();
+    let area = json!({"width": (half + whole) / 2.0, "height": 40});
+    let first = s.execute("text.create", &json!({"x": 10, "y": 10, "text": text, "size": 24, "area": area})).unwrap()["id"].as_u64().unwrap();
+    s.execute("text.setFormat", &json!({"ids": [first], "language": "Sanskrit", "hyphenate": true, "composer": "singleLine"})).unwrap();
+    let second = s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": whole, "height": 150})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [first, second]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    assert_eq!(frames(&s, [first, second]), ["Het किकि", "किकि"], "no pack");
+    let dir = store.packs_dir().join("sa");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("pack.toml"), "locale = \"sa\"\nname = \"Sanskrit (test)\"\nlicence = \"MIT\"\n").unwrap();
+    std::fs::write(dir.join("hyphenation.pat"), format!("\\hyphenation{{{word}}}\nक1ख\n")).unwrap();
+    packs::set_backend(Some(store));
+    s.poll_language_packs();
+    assert_eq!(frames(&s, [first, second]), ["Het", word], "the pack's exception");
+    s.execute("proof.removePack", &json!({"locale": "sa"})).unwrap();
+    assert_eq!(frames(&s, [first, second]), ["Het किकि", "किकि"], "the pack removed");
+}
+
 /// A copy the fonts change under while it is laid out to be written is not marked as laid out in the
 /// new ones, so it is laid out again.
 #[test]

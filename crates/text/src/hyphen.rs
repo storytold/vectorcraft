@@ -10,17 +10,20 @@
 //!
 //! Each run hyphenates in its own language ([`vectorcraft_doc::CharStyle::language`]). English
 //! uses the rules above; eleven Indian languages and French, Spanish, Dutch, Danish and Finnish use
-//! bundled hyph-utf8 patterns. Any other language uses the break points of its installed Language
-//! pack. Without them, German, Polish, Portuguese, Italian, Bulgarian, Turkish and Russian use
-//! craft-proof's patterns and rules (German, Polish, Portuguese and Italian only in builds that
-//! embed their patterns), and the rest only break at user exceptions. Breaks in every language but
-//! English preserve Unicode grapheme boundaries.
+//! bundled hyph-utf8 patterns. Sanskrit, Nepali, Konkani, Maithili, Bhojpuri and Kashmiri, written
+//! in Devanagari, break between orthographic syllables (aksharas) by craft-proof's rules, except in
+//! the exception words of their pack. Any other language uses the break points of its installed
+//! Language pack. Without them, German, Polish, Portuguese, Italian, Bulgarian, Turkish and Russian
+//! use craft-proof's patterns and rules (German, Polish, Portuguese and Italian only in builds that
+//! embed their patterns), and the rest only break at user exceptions. Breaks at exceptions and in
+//! every language but English preserve Unicode grapheme boundaries.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use craft_proof::ProofLang;
+use unicode_normalization::UnicodeNormalization;
 use vectorcraft_doc::HyphenationOptions;
 
 mod bundled;
@@ -86,11 +89,16 @@ enum Exception {
 }
 
 impl Exception {
-    /// The break points in `word`, the word as it is written in the text.
+    /// The break points in `word`, the word as it is written in the text. None falls inside a
+    /// grapheme, as between a letter and its combining accent.
     fn points_in(&self, word: &str) -> Vec<usize> {
         match self {
             Self::Never => vec![],
-            Self::Only(points) => lowercase_points_to_word(word, points),
+            Self::Only(points) => {
+                let mut points = normalized_points_to_word(word, points);
+                indic::retain_boundaries(word, &mut points);
+                points
+            }
         }
     }
 }
@@ -124,7 +132,8 @@ fn parse_list(source: &str) -> Exceptions {
 
 /// Preferences › Hyphenation › Exceptions: comma-separated words. A word with no hyphens is never
 /// hyphenated; hyphens mark the only allowed break points (`ty-pog-ra-phy`). Matching is
-/// case-insensitive. Empty clears the list. With the `test-fonts` feature, the change waits while
+/// case-insensitive, and a word matches in each Unicode spelling of its letters (`é` as one character
+/// or as `e` and U+0301). Empty clears the list. With the `test-fonts` feature, the change waits while
 /// another thread holds `test_fonts::steady_fonts`.
 pub fn set_hyphenation_exceptions(source: &str) {
     let list = parse_list(source);
@@ -165,47 +174,50 @@ fn parse_exception(entry: &str) -> (String, Exception) {
     }
     let mut word = String::new();
     let mut points = Vec::new();
+    let mut n = 0;
     for ch in entry.chars() {
         if ch == '-' {
-            let at = word.chars().count();
-            if at > 0 {
-                points.push(at);
-            }
+            points.push(n);
         } else {
-            for c in ch.to_lowercase() {
-                word.push(c);
-            }
+            word.push(ch);
+            n += normalized(ch).count();
         }
     }
-    let n = word.chars().count();
     points.retain(|&p| p > 0 && p < n);
-    points.sort_unstable();
     points.dedup();
-    (word, Exception::Only(points))
+    (normalize_word(&word), Exception::Only(points))
 }
 
-/// Exception points count chars of the lowercased word; lowercasing can add chars ('İ' becomes
-/// 'i' + U+0307), so map each point back to the char index in `word` it falls before. Points
-/// inside one char's lowercase expansion are dropped; a point at the end of the word is kept.
-fn lowercase_points_to_word(word: &str, pts: &[usize]) -> Vec<usize> {
+/// Exception points count chars of the normalized word ([`normalize_word`]), which can have more
+/// chars ('İ' becomes 'i' + U+0307, and 'é' becomes 'e' + U+0301), so map each point back to the
+/// char index in `word` it falls before. Points inside the chars that one char becomes are dropped;
+/// a point at the end of the word is kept.
+fn normalized_points_to_word(word: &str, pts: &[usize]) -> Vec<usize> {
     let mut out = Vec::with_capacity(pts.len());
-    let mut lower = 0;
+    let mut at = 0;
     let mut len = 0;
     for (i, ch) in word.chars().enumerate() {
-        if pts.contains(&lower) {
+        if pts.contains(&at) {
             out.push(i);
         }
-        lower += ch.to_lowercase().count();
+        at += normalized(ch).count();
         len = i + 1;
     }
-    if pts.contains(&lower) {
+    if pts.contains(&at) {
         out.push(len);
     }
     out
 }
 
+/// The chars that `c` becomes in a [`normalize_word`]: lowercase and decomposed (NFD).
+fn normalized(c: char) -> impl Iterator<Item = char> {
+    c.to_lowercase().nfd()
+}
+
+/// `word` as the exceptions are looked up: lowercase and decomposed (NFD), so that every Unicode
+/// spelling of its letters is the same word.
 fn normalize_word(word: &str) -> String {
-    word.chars().flat_map(|c| c.to_lowercase()).collect()
+    word.chars().flat_map(char::to_lowercase).nfd().collect()
 }
 
 /// Look the word up under the preferences lock. Only the matched [`Exception`] is cloned, never
@@ -239,10 +251,18 @@ fn onset_pair(a: char, b: char) -> bool {
 }
 
 /// Whether text in `language` (as in [`language_has_patterns`]) breaks at the hyphenation patterns
-/// of an installed Language pack. In a language where this is false (English, those with patterns
-/// bundled here, and the others broken between aksharas), a pack adds no break points.
+/// of an installed Language pack. In a language where this is false, a pack changes nothing (English
+/// and those with patterns bundled here) or only the words it lists as exceptions (the others broken
+/// between aksharas: [`language_breaks_change_with_a_pack`]).
 pub fn language_reads_pack_patterns(language: Option<&str>) -> bool {
     matches!(Language::from_tag(language), Language::Proof(lang) if proof::reads_pack_patterns(lang))
+}
+
+/// Whether installing or removing a Language pack can change where text in `language` (as in
+/// [`language_has_patterns`]) breaks: by the pack's patterns ([`language_reads_pack_patterns`]) or
+/// by its exception words.
+pub fn language_breaks_change_with_a_pack(language: Option<&str>) -> bool {
+    matches!(Language::from_tag(language), Language::Proof(_))
 }
 
 /// Whether the Language pack for `language` is known to have hyphenation patterns before the pack
@@ -261,8 +281,8 @@ pub fn language_has_patterns(language: Option<&str>) -> bool {
     }
 }
 
-/// Language-specific break points as character indices. In every language but English, points and
-/// exceptions are filtered to whole graphemes; the paragraph's length options count Unicode
+/// Language-specific break points as character indices. Exceptions, and the points of every language
+/// but English, are filtered to whole graphemes; the paragraph's length options count Unicode
 /// characters.
 pub fn hyphen_points_for_language(word: &str, opts: &HyphenationOptions, language: Option<&str>) -> Vec<usize> {
     points_for(word, opts, Language::from_tag(language))
@@ -292,15 +312,11 @@ pub fn hyphen_points_in(word: &str, opts: &HyphenationOptions, patterns: bool) -
 }
 
 /// Apply exceptions first, then language rules and paragraph limits, protecting the clusters of
-/// every language but English.
+/// exceptions and of every language but English.
 pub(crate) fn points_for(word: &str, opts: &HyphenationOptions, language: Language) -> Vec<usize> {
     let whole_graphemes = matches!(language, Language::Indic(_) | Language::Bundled(_) | Language::Proof(_));
     if let Some(ex) = exception_for(word) {
-        let mut points = ex.points_in(word);
-        if whole_graphemes {
-            indic::retain_boundaries(word, &mut points);
-        }
-        return points;
+        return ex.points_in(word);
     }
     // Apostrophes around a word are quotation marks: neither the rules nor the limits count them.
     let inner = word.trim_matches(is_apostrophe);
@@ -808,18 +824,116 @@ mod tests {
         assert_eq!(hyphen_points_for_language("Ankara’dan", &open(), Some("tr")), vec![2, 4]);
     }
 
-    /// Sanskrit stays selectable but has no automatic rules until allowlisted patterns exist.
+    /// Sanskrit, Nepali, Konkani, Maithili, Bhojpuri and Kashmiri, written in Devanagari, break
+    /// between aksharas with no pack, in any region.
     #[test]
-    fn sanskrit_without_allowlisted_patterns_uses_only_exceptions() {
-        let opts = HyphenationOptions { words_longer_than: 0, after_first: 1, before_last: 1, ..Default::default() };
-        for tag in ["sa", "SA-IN", "sa-Deva", "sa-Latn"] {
-            assert!(!language_has_patterns(Some(tag)), "{tag}");
-            assert!(hyphen_points_for_language("किकिकिकि", &opts, Some(tag)).is_empty());
-            assert!(hyphen_points_for_language("typography", &opts, Some(tag)).is_empty(), "no English fallback");
+    fn devanagari_languages_without_patterns_break_between_aksharas() {
+        for (tags, word, points) in [
+            (["sa", "SA-IN"], "धर्मक्षेत्रे", vec![1, 4, 8]),
+            // The last letter has no vowel, so it stays with the syllable before it.
+            (["sa", "sa-Deva"], "संस्कृतम्", vec![2, 6]),
+            (["ne", "ne_NP"], "नेपाली", vec![2, 4]),
+            // Vowels written as letters of their own.
+            (["ne", "ne-IN"], "आउनु", vec![1, 2]),
+            (["kok", "kok-IN"], "कोंकणी", vec![3, 4]),
+            (["mai", "mai-IN"], "मैथिली", vec![2, 4]),
+            (["bho", "bho-IN"], "भोजपुरी", vec![2, 3, 5]),
+            (["ks-Deva", "ks-Deva-IN"], "कॉशुर", vec![2, 4]),
+        ] {
+            for tag in tags {
+                assert!(language_has_patterns(Some(tag)), "{tag}");
+                assert_eq!(hyphen_points_for_language(word, &open(), Some(tag)), points, "{tag}: {word}");
+            }
         }
-        with_exceptions("कि-किकिकि", || {
-            assert_eq!(hyphen_points_for_language("किकिकिकि", &opts, Some("sa")), vec![2]);
+        // Three-letter codes of languages whose bundled patterns only the two-letter code selects.
+        for tag in ["hin", "hin-IN", "hin-Deva-IN", "hin-IN-u-nu-latn", "guj-IN", "mar-IN"] {
+            assert!(language_has_patterns(Some(tag)), "{tag}");
+            assert!(!language_reads_pack_patterns(Some(tag)), "{tag}");
+        }
+        for tag in ["hin-Latn", "guj-Latn-IN"] {
+            assert!(!language_has_patterns(Some(tag)), "{tag}");
+            assert!(language_reads_pack_patterns(Some(tag)), "{tag}");
+        }
+        assert_eq!(hyphen_points_for_language("किकिकिकि", &open(), Some("hin-IN")), vec![2, 4, 6]);
+    }
+
+    /// No break falls inside an akshara or next to a joiner, and a word with a letter of another
+    /// script stays whole.
+    #[test]
+    fn aksharas_and_words_of_other_scripts_stay_whole() {
+        for (word, points) in [
+            // A conjunct as it is, with a non-joiner and with a joiner.
+            ("क्षकि", vec![3]),
+            ("क्\u{200c}षकि", vec![4]),
+            ("क्\u{200d}षकि", vec![4]),
+            // The same non-joiner after a consonant that closes a syllable: it takes no break before it.
+            ("श्रीमान्\u{200c}को", vec![4]),
+            // At the end of the word it stays with the syllable before it, which keeps its break.
+            ("श्रीमान्\u{200c}", vec![4]),
+            // In a conjunct of three, with a nukta and a joiner.
+            ("किक\u{93c}्\u{200d}त्\u{200c}रकि", vec![10]),
+            // A non-joiner between two aksharas.
+            ("कि\u{200c}किकि", vec![5]),
+            // A stored nukta, and the letters that hold one.
+            ("क\u{93c}िक\u{93c}ि", vec![3]),
+            ("\u{958}ि\u{958}ि", vec![2]),
+            // The letters on each side of an apostrophe break by themselves.
+            ("किकि’किकि", vec![2, 7]),
+            ("वाक्", vec![]),
+            ("", vec![]),
+            ("क", vec![]),
+        ] {
+            for tag in ["sa", "ne", "kok"] {
+                assert_eq!(hyphen_points_for_language(word, &open(), Some(tag)), points, "{tag}: {word:?}");
+            }
+        }
+        // The virama of another script, in a language that only its three-letter code brings here.
+        assert_eq!(hyphen_points_for_language("উদ্\u{200c}যাপন", &open(), Some("ben")), vec![6, 7]);
+        for word in ["typography", "किकिकिabc", "कিকিকি", "ॐकिकिकि", "родина"] {
+            for tag in ["sa", "ne", "kok", "mai", "bho", "ks-Deva"] {
+                assert!(hyphen_points_for_language(word, &open(), Some(tag)).is_empty(), "{tag}: {word}");
+            }
+        }
+        // Another script in the tag, and Kashmiri with none, which is written in Arabic letters.
+        for tag in ["sa-Latn", "kok-Latn", "ne-Latn", "hin-Latn", "guj-Latn-IN", "ks", "ks-Arab"] {
+            assert!(!language_has_patterns(Some(tag)), "{tag}");
+            for word in ["किकिकिकि", "typography"] {
+                assert!(hyphen_points_for_language(word, &open(), Some(tag)).is_empty(), "{tag}: {word}");
+            }
+        }
+    }
+
+    /// The paragraph's limits and the Preferences exceptions apply between aksharas.
+    #[test]
+    fn limits_and_exceptions_apply_between_aksharas() {
+        let d = HyphenationOptions::default();
+        let word = "धर्मक्षेत्रे";
+        assert_eq!(hyphen_points_for_language(word, &d, Some("sa")), vec![4, 8]);
+        assert!(hyphen_points_for_language(word, &HyphenationOptions { words_longer_than: 12, ..d.clone() }, Some("sa")).is_empty());
+        assert_eq!(hyphen_points_for_language(word, &HyphenationOptions { after_first: 5, ..d.clone() }, Some("sa")), vec![8]);
+        assert_eq!(hyphen_points_for_language(word, &HyphenationOptions { before_last: 5, ..d.clone() }, Some("sa")), vec![4]);
+        assert!(hyphen_points_for_language("नेपाली", &d, Some("ne")).is_empty(), "two letters on a side");
+        with_exceptions("धर्म-क्षेत्रे, नेपाली", || {
+            assert_eq!(hyphen_points_for_language(word, &d, Some("sa")), vec![4]);
+            assert!(hyphen_points_for_language("नेपाली", &open(), Some("ne")).is_empty());
         });
+        // Points marked after a virama and before a vowel sign.
+        with_exceptions("धर्-मक्षेत्रे, न-ेपाली", || {
+            assert!(hyphen_points_for_language(word, &d, Some("sa")).is_empty());
+            assert!(hyphen_points_for_language("नेपाली", &open(), Some("ne")).is_empty());
+        });
+    }
+
+    /// A pack changes where type breaks in every language but English and those with patterns
+    /// bundled here.
+    #[test]
+    fn a_pack_changes_the_breaks_of_languages_without_bundled_patterns() {
+        for tag in ["de", "tr", "sv", "ks", "sa", "ne-NP", "kok", "ks-Deva"] {
+            assert!(language_breaks_change_with_a_pack(Some(tag)), "{tag}");
+        }
+        for tag in [None, Some("en-GB"), Some("hi"), Some("mr-IN"), Some("fr"), Some("x-none"), Some("")] {
+            assert!(!language_breaks_change_with_a_pack(tag), "{tag:?}");
+        }
     }
 
     /// #394: a language without break points leaves words whole, but the Exceptions list is the
@@ -871,6 +985,38 @@ mod tests {
             assert_eq!(hyphen_points("İstanbul"), vec![2, 5]);
             assert_eq!(hyphenate_word("İstanbul"), "İs-tan-bul");
             assert_eq!(hyphenate_word("İSTANBUL"), "İS-TAN-BUL");
+        });
+    }
+
+    /// An exception applies to its word in either Unicode spelling, with its marks at the same
+    /// letters: qa as U+0958, which normalization always writes as two characters, or as ka and a
+    /// nukta, and é as one character or as e and U+0301.
+    #[test]
+    fn exceptions_match_every_unicode_spelling_of_a_word() {
+        let (one, two) = ("\u{958}ि\u{958}ि\u{958}ि", "क\u{93c}िक\u{93c}िक\u{93c}ि");
+        for listed in ["\u{958}ि\u{958}ि-\u{958}ि", "क\u{93c}िक\u{93c}ि-क\u{93c}ि"] {
+            with_exceptions(listed, || {
+                for tag in ["sa", "hi"] {
+                    assert_eq!(hyphen_points_for_language(one, &open(), Some(tag)), vec![4], "{tag}: {listed}");
+                    assert_eq!(hyphen_points_for_language(two, &open(), Some(tag)), vec![6], "{tag}: {listed}");
+                }
+            });
+        }
+        for listed in ["ré-sumé", "re\u{301}-sume\u{301}"] {
+            with_exceptions(listed, || {
+                assert_eq!(hyphen_points("Résumé"), vec![2], "{listed}");
+                assert_eq!(hyphen_points("Re\u{301}sume\u{301}"), vec![3], "{listed}");
+            });
+        }
+        // A point marked between a letter and its accent is dropped, also where only one of the accents is composed.
+        with_exceptions("re-\u{301}sumé", || {
+            for word in ["résumé", "re\u{301}sumé", "re\u{301}sume\u{301}"] {
+                assert!(hyphen_points(word).is_empty(), "{word:?}");
+            }
+        });
+        // Without a mark the word never breaks, whatever the order of the marks on a letter.
+        with_exceptions("typogr\u{1ea1}\u{308}phy", || {
+            assert!(hyphen_points("typogra\u{308}\u{323}phy").is_empty());
         });
     }
 

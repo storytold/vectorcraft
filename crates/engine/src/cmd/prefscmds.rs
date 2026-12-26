@@ -477,7 +477,11 @@ pub const PREF_SPECS: &[PrefSpec] = &[
             ("ur", "Urdu"),
             ("ne", "Nepali"),
             ("kok", "Konkani"),
-            ("sd", "Sindhi")
+            ("sd", "Sindhi"),
+            ("mai", "Maithili"),
+            ("bho", "Bhojpuri"),
+            ("ks", "Kashmiri: Arabic"),
+            ("ks-Deva", "Kashmiri: Devanagari")
         ])
     ),
     p!("hyphenationExceptions", "Hyphenation", "", "Exceptions", text),
