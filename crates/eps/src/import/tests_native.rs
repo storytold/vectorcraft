@@ -7250,6 +7250,16 @@ fn type_on_a_path_keeps_its_type_on_a_path_options() {
     assert!(from.abs() < 1e-3 && (to - 0.75).abs() < 1e-3, "{from} {to}");
 }
 
+/// `text` in Source Sans 3 of an em `em` wide, shown with each letter placed as the font kerns it:
+/// a page draws type with automatic kerning so, as `show` alone doesn't kern.
+fn kerned_show(text: &str, em: f64) -> String {
+    let style = vectorcraft_doc::CharStyle { font_family: "Source Sans 3".into(), size: em, ..Default::default() };
+    let t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, text, style);
+    let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    let moves: Vec<String> = laid.glyphs.iter().map(|g| g.advance.to_string()).collect();
+    format!("({text}) [{}] xshow", moves.join(" "))
+}
+
 /// Type on a path is matched with the page's type where its glyphs draw: they stand on the path, so
 /// they lie above the box of a path that turns down after them, and the page's type there is
 /// theirs. Nothing is noted as left out. (By the path's box, which holds the glyphs' feet only, the
@@ -7268,8 +7278,8 @@ fn type_on_a_path_takes_the_pages_type_where_its_glyphs_draw() {
     let doc = document_of(&[path], &[story("TOP\\r", &[0], "/0 0", "/0 0 /1 30.0")]).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
     let art = native_with_text(&layer("Art", true, &text_object(0)), &doc);
     // The page draws the word where the glyphs stand.
-    let page = "0 0 0 1 setcmykcolor /SourceSans3-Regular findfont 30 scalefont setfont 10 70 moveto (TOP) show";
-    let r = import(&eps(page, &art)).unwrap();
+    let page = format!("0 0 0 1 setcmykcolor /SourceSans3-Regular findfont 30 scalefont setfont 10 70 moveto {}", kerned_show("TOP", 30.0));
+    let r = import(&eps(&page, &art)).unwrap();
     assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
     let texts = text_of(&r.document.layers[0]);
     assert_eq!(texts.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["TOP"], "{:?}", r.warnings);
@@ -7754,9 +7764,10 @@ fn stretched_type_on_a_path_comes_in_without_a_page() {
 #[test]
 fn stretched_type_on_a_path_draws_as_its_page_does() {
     // The canvas is y down and the page y up, so a slant changes sign.
-    for (m, font) in [([1.2, 0.0, 0.0, 1.0], "28.8 0 0 24"), ([1.0, 0.0, 0.4, 1.0], "24 0 -9.6 24")] {
+    for (m, font, width) in [([1.2, 0.0, 0.0, 1.0], "28.8 0 0 24", 28.8), ([1.0, 0.0, 0.4, 1.0], "24 0 -9.6 24", 24.0)] {
+        let show = kerned_show("TOP", width);
         let page =
-            format!("{}\n0 0 0 setrgbcolor /SourceSans3-Regular findfont [{font} 0 0] makefont setfont 10 70 moveto (TOP) show", page_square(10, 10));
+            format!("{}\n0 0 0 setrgbcolor /SourceSans3-Regular findfont [{font} 0 0] makefont setfont 10 70 moveto {show}", page_square(10, 10));
         let r = import(&eps(&page, &type_on_a_path_with_matrix(m))).unwrap();
         assert_eq!(names(&r.document), ["Art"], "{m:?}: {:?}", r.warnings);
         assert_eq!(text_kinds(&r.document), [("TOP".to_string(), "path")], "{m:?}: {:?}", r.warnings);
@@ -7812,8 +7823,9 @@ fn mirrored_type_comes_in_without_a_page() {
 fn mirrored_type_on_a_path_draws_as_its_page_does() {
     // Mirrored top to bottom about the path's start: the type hangs upside down under its path,
     // which rises from (60, 70) to (70, 82) on the page.
+    let show = kerned_show("TOP", 24.0);
     let page =
-        format!("{}\n0 0 0 setrgbcolor /SourceSans3-Regular findfont [24 0 0 -24 0 0] makefont setfont 10 70 moveto (TOP) show", page_square(10, 10));
+        format!("{}\n0 0 0 setrgbcolor /SourceSans3-Regular findfont [24 0 0 -24 0 0] makefont setfont 10 70 moveto {show}", page_square(10, 10));
     let r = import(&eps(&page, &type_on_a_path_with_matrix([1.0, 0.0, 0.0, -1.0]))).unwrap();
     assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
     assert_eq!(text_kinds(&r.document), [("TOP".to_string(), "path")], "{:?}", r.warnings);

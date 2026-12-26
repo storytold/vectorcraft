@@ -951,10 +951,7 @@ impl Interp<'_> {
     /// width across and 880 units of 1000 above its origin 0 (PDF Reference 1.7, §5.6.3 "Glyph
     /// Metrics in CIDFonts", `DW2`).
     fn set_text_in(&mut self, text: &str, at: Point, vertical: bool) -> Res<(TextObject, TextLayout, Vec2)> {
-        // Laying out type costs about as much as 300 operations, and 64 more a character
-        // (measured), so `{ (a) stringwidth pop pop } loop` or `cshow` on a long string ends
-        // within the budget like any other loop instead of running for minutes.
-        self.spend((text.len() as u64).saturating_mul(64).saturating_add(300))?;
+        self.spend(layout_work(text.len()))?;
         self.spend_bytes(super::graphics::paint_bytes(&self.g.paint))?;
         let (name, f1) = self.font()?;
         // Text space (y down, `size` points an em) onto the document.
@@ -967,12 +964,28 @@ impl Interp<'_> {
         let style = CharStyle { font_family, font_style, font_version, font_postscript, size, fill, stroke: Paint::None, ..CharStyle::default() };
         let mut t = TextObject::point(Point::ZERO, text, style);
         t.vertical = vertical;
-        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+        let layout = self.lay_out(&mut t)?;
         t.xf = m * Affine::scale_non_uniform(1.0 / size, -1.0 / size);
         t.cached_bounds = Some(layout.bounds);
         let adv: f64 = layout.glyphs.iter().map(|g| g.advance).sum();
         let moved = if vertical { Point::new(0.0, -adv / size) } else { Point::new(adv / size, 0.0) };
         Ok((t, layout, f1 * moved - f1 * Point::ZERO))
+    }
+
+    /// The layout of point type `t` with each character as wide as its font says: a font program's
+    /// widths, which `show` and `stringwidth` move by, never kern (PLRM 3rd ed., §5.4 "Glyph Metric
+    /// Information"). `t` takes a Kerning of 0 when its font would kern any of it, and stays
+    /// automatic otherwise, as PDF import leaves type. Down a column every character moves an em.
+    fn lay_out(&mut self, t: &mut TextObject) -> Res<TextLayout> {
+        let db = vectorcraft_text::FontDb::global();
+        let layout = vectorcraft_text::layout(db, t);
+        if t.vertical || t.runs.iter().any(|r| r.style.kerning.is_some()) || !kerned(&layout, t) {
+            return Ok(layout);
+        }
+        // Laid out twice: paid for again.
+        self.spend(layout_work(t.runs.iter().map(|r| r.text.len()).sum()))?;
+        set_kerning(t, Some(0.0));
+        Ok(vectorcraft_text::layout(db, t))
     }
 
     /// [`Self::set_text_in`] for characters the file places one by one: where the layout joins
@@ -985,7 +998,7 @@ impl Interp<'_> {
             for run in &mut t.runs {
                 run.style.features.push("-liga".into());
             }
-            layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+            layout = self.lay_out(&mut t)?;
             t.cached_bounds = Some(layout.bounds);
         }
         Ok((t, layout))
@@ -1133,7 +1146,11 @@ impl Interp<'_> {
         let (_, f1) = self.font()?;
         let text = &codes.text;
         let xf = self.xf();
-        let (t, layout) = self.set_placed_text(text, at, vertical)?;
+        let (mut t, layout) = self.set_placed_text(text, at, vertical)?;
+        if kept {
+            // The font kept from the file has its glyphs' widths and no kerning.
+            set_kerning(&mut t, None);
+        }
         let size = t.runs.first().map_or(1.0, |r| r.style.size);
         let kept_widths = widths.filter(|_| kept);
         let natural = advances(text, &layout, &codes.codes, kept_widths, size);
@@ -1225,8 +1242,7 @@ impl Interp<'_> {
                 let (mut t, natural) = match (whole.take(), &blank) {
                     (Some(set), _) => set,
                     (None, Some(blank)) => {
-                        // Charged as `set_text_in` charges laying out type.
-                        self.spend((part.len() as u64).saturating_mul(64).saturating_add(300))?;
+                        self.spend(layout_work(part.len()))?;
                         self.spend_bytes(copied)?;
                         let mut t = blank.clone();
                         if let Some(run) = t.runs.first_mut() {
@@ -1425,6 +1441,58 @@ impl Interp<'_> {
         self.g.cur = Some(self.xf() * (at + adv));
         Ok(())
     }
+}
+
+/// The operations laying out type of `len` bytes counts as. It costs about as much as 300, and 64
+/// more a character (measured), so `{ (a) stringwidth pop pop } loop` or `cshow` on a long string
+/// ends within the budget like any other loop instead of running for minutes.
+fn layout_work(len: usize) -> u64 {
+    (len as u64).saturating_mul(64).saturating_add(300)
+}
+
+/// Is any glyph of `layout`, type `t` laid out, wider or narrower than its font says: did the font
+/// kern it? Glyphs that take no room (combining marks) and stand-ins for missing ones aren't kerned.
+fn kerned(layout: &TextLayout, t: &TextObject) -> bool {
+    let db = vectorcraft_text::FontDb::global();
+    let mut face: Option<Arc<vectorcraft_text::FontFace>> = None;
+    layout.glyphs.iter().any(|g| {
+        if g.gid == 0 || g.advance == 0.0 {
+            return false;
+        }
+        if face.as_ref().is_none_or(|f| f.id() != g.font_id) {
+            face = db.face_by_id(g.font_id);
+        }
+        let (Some(f), Some(run)) = (&face, t.runs.get(g.run)) else { return false };
+        let size = run.style.size;
+        (f.advance(g.gid) * size / f.units_per_em().max(1e-9) - g.advance).abs() > size * 1e-6
+    })
+}
+
+/// Gives every run of `t` the Kerning `kerning` (automatic when `None`).
+fn set_kerning(t: &mut TextObject, kerning: Option<f64>) {
+    for run in &mut t.runs {
+        run.style.kerning = kerning;
+    }
+}
+
+/// Do letters with `tracking` (thousandths of an em) after each stand evenly apart, give or take
+/// the rounding of the file's numbers? What follows the last moves none of them.
+fn even(tracking: &[f64]) -> bool {
+    let between = tracking.split_last().map_or(tracking, |(_, b)| b);
+    let (min, max) = between.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), t| (lo.min(*t), hi.max(*t)));
+    between.is_empty() || max - min <= 4.0
+}
+
+/// Do letters with `tracking` after each stand as if they had none, give or take the rounding of
+/// the file's numbers?
+fn untracked(tracking: &[f64]) -> bool {
+    tracking.split_last().is_none_or(|(_, between)| between.iter().all(|t| t.abs() <= 2.0))
+}
+
+/// How often `tracking` changes from one letter to the next, but for what follows the last.
+fn changes(tracking: &[f64]) -> usize {
+    let between = tracking.split_last().map_or(tracking, |(_, b)| b);
+    between.windows(2).filter(|w| w[0] != w[1]).count()
 }
 
 /// How a show operator spaces its glyphs (Type 3 fonts; type in other fonts is laid out as point
@@ -2452,11 +2520,31 @@ fn track(
             lead += d;
         }
     }
-    let mut tracks: Vec<f64> = target.iter().zip(natural).map(|(want, has)| tracking(want - has, size)).collect();
-    if let Some(last) = tracks.last_mut()
-        && !TRACKING.contains(last)
-    {
-        *last = 0.0;
+    let tracks_over = |natural: &[f64]| -> Vec<f64> {
+        let mut tracks: Vec<f64> = target.iter().zip(natural).map(|(want, has)| tracking(want - has, size)).collect();
+        if let Some(last) = tracks.last_mut()
+            && !TRACKING.contains(last)
+        {
+            *last = 0.0;
+        }
+        tracks
+    };
+    let mut tracks = tracks_over(natural);
+    // Letters the file placed as the font kerns them keep the font's kerning, as in PDF import, when
+    // that takes less tracking than their plain widths do.
+    if !untracked(&tracks) && t.runs.iter().any(|r| r.style.kerning.is_some()) {
+        let text = t.plain_text();
+        it.spend(layout_work(text.len()))?;
+        set_kerning(t, None);
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let over = tracks_over(&advances(&text, &layout, codes, None, size));
+        let fewer = untracked(&over) || (!even(&tracks) && (even(&over) || changes(&over) < changes(&tracks)));
+        if fewer && over.iter().all(|t| TRACKING.contains(t)) {
+            tracks = over;
+            t.cached_bounds = Some(layout.bounds);
+        } else {
+            set_kerning(t, Some(0.0));
+        }
     }
     if tracks.iter().any(|t| *t != 0.0)
         && let Some(run) = t.runs.first().cloned()
