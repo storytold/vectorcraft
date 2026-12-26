@@ -200,7 +200,9 @@ pub(crate) use on_path::on_path_measured;
 #[cfg(test)]
 pub(crate) use ops::array_slots;
 pub(crate) use ops::show_look_members;
-pub(crate) use ops::{ParsedStyle, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, read_parsed_style, read_style_list};
+pub(crate) use ops::{
+    ParsedStyle, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, puckers_outline, read_parsed_style, read_style_list,
+};
 pub(crate) use perspective::{scale_perspective, take_plane};
 #[cfg(test)]
 pub(crate) use raster::with_image_limits;
@@ -262,17 +264,18 @@ pub struct Structure {
     /// clips the group ([`clip_by_type`]).
     pub type_clips: HashMap<NodeId, NodeId>,
     /// Where the drawn looks lay that objects read with their art style took the place of (the
-    /// document's coordinates): the page draws Illustrator's rendering of those styles there. Each is
-    /// cut to the clipping objects round the object, and one in a hidden layer isn't here.
-    pub restyled: Vec<Rect>,
+    /// document's coordinates), by the object: the page draws Illustrator's rendering of those styles
+    /// there. Each is cut to the clipping objects round the object, and one in a hidden layer or group
+    /// isn't here.
+    pub restyled: Vec<(NodeId, Rect)>,
     /// The visible symbol instances, and groups that show one, read with their art style, whose drawn
     /// look shows an instance too: their boxes, measured once their symbols' type is made and cut in
     /// the same way, are left out as [`Self::restyled`] is.
     pub restyled_instances: Vec<NodeId>,
     /// Where linked images whose pixels the data doesn't keep (`XF`) show a placeholder (the
-    /// document's coordinates). A PostScript page doesn't draw them there; a PDF part draws the
-    /// image's pixels.
-    pub placeholders: Vec<Rect>,
+    /// document's coordinates), by the image. A PostScript page doesn't draw them there; a PDF part
+    /// draws the image's pixels.
+    pub placeholders: Vec<(NodeId, Rect)>,
     /// Placed files whose pixels the file puts at another point too: their image's id and the
     /// move, in its pixels, that places them there (the corner of the box they are written with,
     /// in place of the canvas point of art space's origin).
@@ -1144,7 +1147,7 @@ struct Reader<'a> {
     /// See [`Structure::restyled_instances`].
     restyled_instances: Vec<NodeId>,
     /// See [`Structure::placeholders`].
-    placeholders: Vec<Rect>,
+    placeholders: Vec<(NodeId, Rect)>,
     /// See [`Structure::placed_elsewhere`].
     placed_elsewhere: Vec<(NodeId, Affine)>,
     /// See [`Structure::placed_pages`].

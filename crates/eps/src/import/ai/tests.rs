@@ -13166,13 +13166,15 @@ fn a_symbol_instance_takes_a_style_of_effects() {
     assert_eq!((effects, a[0].opacity), (vec!["stylize.dropShadow"], 0.6));
     // Its look holds the instance, whose area is left out of the comparison with the page.
     assert_eq!(r.restyled_instances, [a[0].id]);
+    // GUARDS: the look left out a box of a size that no art has: it was measured without the symbol's.
+    assert_eq!(r.restyled, []);
 
     // GUARDS: the instance's own box was left out beside a look of paths, which hid an instance drawn elsewhere.
     let r = read_ok(&(styles.clone() + &symbols(&symbol("Dot", &dot(), 5)) + &layer(&styled_instance("Shadow", false))));
     let a = art(&r.doc);
     assert!(matches!(a.as_slice(), [n] if matches!(n.kind, NodeKind::SymbolInstance { .. })), "{a:#?}");
-    let [look] = r.restyled[..] else { panic!("{:?}", r.restyled) };
-    assert_eq!((look.width(), look.height()), (8.0, 8.0));
+    let [(id, look)] = r.restyled[..] else { panic!("a look drawn as a path has its box: {:?}", r.restyled) };
+    assert_eq!((id, look.width(), look.height()), (a[0].id, 8.0, 8.0));
     assert!(r.restyled_instances.is_empty(), "{:?}", r.restyled_instances);
 
     let r = read_ok(&(styles.clone() + &symbols(&symbol("Dot", &dot(), 5)) + &layer(&styled_instance("Blue", false))));
@@ -13187,6 +13189,14 @@ fn a_symbol_instance_takes_a_style_of_effects() {
     let mut live = 0;
     vectorcraft_doc::swatches::walk_with_masks(&outer.art, &mut |n| live += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
     assert_eq!(live, 0, "{:#?}", outer.art);
+}
+
+/// What `r` leaves out of the comparison with the page: the boxes of drawn looks, and the instances and
+/// groups whose own box is, without the objects that draw nothing on it.
+fn left_out_of_page(r: &Structure) -> (Vec<Rect>, Vec<vectorcraft_doc::NodeId>) {
+    let undrawn = undrawn(&r.doc);
+    let looks = r.restyled.iter().filter(|(id, _)| !undrawn.contains(id)).map(|(_, b)| *b).collect();
+    (looks, r.restyled_instances.iter().filter(|id| !undrawn.contains(id)).copied().collect())
 }
 
 /// A group with a style of effects whose drawn look holds a symbol instance comes in as the group with
@@ -13213,7 +13223,48 @@ fn a_styled_group_showing_an_instance_is_left_out_of_the_page_check() {
         let noted = if shown { vec![n.id] } else { vec![] };
         assert_eq!(r.restyled_instances, noted, "shown: {shown}");
         if !shown {
-            assert_eq!(r.restyled, [red.visual_bounds().unwrap()], "the hidden instance's box isn't left out");
+            assert_eq!(r.restyled, [(n.id, red.visual_bounds().unwrap())], "the hidden instance's box isn't left out");
+        }
+    }
+}
+
+/// Objects read with their art style in a hidden layer leave nothing out of the comparison with the
+/// page, which doesn't draw them.
+#[test]
+fn styled_objects_in_a_hidden_layer_leave_no_area_out() {
+    // GUARDS: an instance or a path in a hidden layer left its box out of the comparison.
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let art_of = styled_instance("Shadow", true) + &styled_square("Shadow");
+    let shown = layer(&art_of);
+    let hidden = shown.replacen("\n1 1 1 1 0 0 1", "\n0 1 1 1 0 0 1", 1);
+    assert_ne!(shown, hidden);
+    for (layer, visible, left_out) in [(shown, true, (1, 1)), (hidden, false, (0, 0))] {
+        let r = read_ok(&(styles.clone() + &symbols(&symbol("Dot", &dot(), 5)) + &layer));
+        assert_eq!(r.doc.layers[0].visible, visible);
+        let effects: Vec<usize> = art(&r.doc).iter().map(|n| n.appearance.effects.len()).collect();
+        assert_eq!(effects, [1, 1], "visible: {visible}");
+        assert_eq!((r.restyled_instances.len(), r.restyled.len()), left_out, "visible: {visible}");
+    }
+}
+
+/// Objects read with their art style in a hidden group leave nothing out of the comparison with the
+/// page either, though they are set to show there.
+#[test]
+fn styled_objects_in_a_hidden_group_leave_no_area_out() {
+    // GUARDS: a path, a group or an instance in a hidden group left its look's box out of the comparison.
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let grouped = format!("0 Ae\nu\n{square}U\n{}1 (Shadow) XW\n", on_hidden_lines(&format!("0 Ae\nu\n{square}U\n")));
+    let art_of = styled_instance("Shadow", true) + &styled_square("Shadow") + &grouped;
+    for (open, close) in [("u\n", "U\n"), ("q\n", "Q\n"), ("u\nu\n", "U\nU\n")] {
+        for (hide, visible, left_out) in [("0 Xw\n", true, (1, 2)), ("1 Xw\n", false, (0, 0))] {
+            let body = layer(&format!("0 Ae\n{hide}{open}0 Xw\n{art_of}{close}"));
+            let r = read_ok(&(styles.clone() + &symbols(&symbol("Dot", &dot(), 5)) + &body));
+            assert_eq!(art(&r.doc)[0].visible, visible, "{hide}{open}");
+            let mut effects = 0;
+            vectorcraft_doc::swatches::walk_with_masks(&r.doc.layers[0], &mut |n| effects += n.appearance.effects.len());
+            assert_eq!(effects, 3, "{hide}{open}");
+            assert_eq!((r.restyled_instances.len(), r.restyled.len()), left_out, "{hide}{open}");
         }
     }
 }
@@ -13230,10 +13281,10 @@ fn the_box_of_a_drawn_look_is_what_shows_of_it() {
     let clipped = format!("q\n{group}{}h\nW\nn\nQ\n", rect_path(10.0, 0.0, 20.0, 40.0));
     let on = |art: &str| read_ok(&(styles.clone() + art));
     let whole = on(&layer(&group));
-    let [all] = whole.restyled[..] else { panic!("{:?}", whole.restyled) };
+    let [(_, all)] = whole.restyled[..] else { panic!("{:?}", whole.restyled) };
     assert_eq!((all.width(), all.height()), (40.0, 40.0));
     let r = on(&layer(&clipped));
-    let [cut] = r.restyled[..] else { panic!("{:?}", r.restyled) };
+    let [(_, cut)] = r.restyled[..] else { panic!("{:?}", r.restyled) };
     assert_eq!(cut, Rect::new(all.x0 + 10.0, all.y0, all.x0 + 20.0, all.y1));
     let r = on(&layer(&group).replacen("1 1 1 1", "0 1 1 1", 1));
     assert!(!r.doc.layers[0].visible);
@@ -13242,7 +13293,8 @@ fn the_box_of_a_drawn_look_is_what_shows_of_it() {
     let r = on(&layer(&format!("0 Ae\nu\n{group}U\n1 0 0 2 0 Xy\n0 0 Xd\n6 () XW\n")));
     let a = art(&r.doc);
     assert_eq!(a.iter().map(|n| n.opacity).collect::<Vec<_>>(), [0.0], "{a:#?}");
-    assert!(r.restyled.is_empty(), "{:?}", r.restyled);
+    assert_eq!(left_out_of_page(&r), (vec![], vec![]), "{:?}", r.restyled);
+    assert_eq!(left_out_of_page(&whole), (vec![all], vec![]));
 }
 
 /// An object whose drawn look is at 0% opacity shows nothing: neither the box of its look nor, for a
@@ -13263,7 +13315,7 @@ fn a_look_at_no_opacity_is_not_left_out_of_the_page_check() {
             let a = art(&r.doc);
             let [n] = a.as_slice() else { panic!("{what} at {opacity}: {a:#?}") };
             assert_eq!((n.appearance.effects.len(), n.opacity > 0.0), (1, shows), "{what} at {opacity}: {n:#?}");
-            assert_eq!(!r.restyled.is_empty() || !r.restyled_instances.is_empty(), shows, "{what} at {opacity}");
+            assert_eq!(left_out_of_page(&r) != (vec![], vec![]), shows, "{what} at {opacity}");
         }
     }
 }
@@ -13302,6 +13354,28 @@ fn an_envelope_takes_a_style_of_effects_live_or_as_its_drawn_art() {
         assert_eq!(look(&a[0]), (vec!["stylize.dropShadow".to_string()], 0.6, BlendMode::Multiply), "live: {live}");
         let kept: Vec<_> = r.envelopes_drawn.iter().map(|(id, n)| (*id, look(n))).collect();
         assert_eq!(kept, if live { vec![(a[0].id, look(&a[0]))] } else { vec![] });
+    }
+}
+
+/// A group's opacity follows its end, after the objects in it are read with their art style: at 0% the
+/// areas they leave out of the comparison with the page, each by its object's id in the document, are
+/// those of objects that draw nothing, and so is a linked image's placeholder there.
+#[test]
+fn objects_in_a_group_at_0_percent_opacity_draw_nothing() {
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let grouped = format!("0 Ae\nu\n{square}U\n{}1 (Shadow) XW\n", on_hidden_lines(&format!("0 Ae\nu\n{square}U\n")));
+    let image = raster7("(a.tif) 0 XG\n", "[ 1 0 0 1 0 0 ]", (2, 2), "XF", "");
+    let art_of = styled_instance("Shadow", true) + &styled_square("Shadow") + &grouped + &image;
+    for (opacity, drawn) in [("0", 0), ("0.5", 4)] {
+        let body = layer(&format!("0 Ae\nu\n{art_of}U\n0 {opacity} 0 2 0 Xy\n0 0 Xd\n6 () XW\n"));
+        let r = read_ok(&(styles.clone() + &symbols(&symbol("Dot", &dot(), 5)) + &body));
+        let areas = r.restyled.iter().chain(&r.placeholders).map(|(id, _)| *id);
+        let ids: Vec<_> = areas.chain(r.restyled_instances.iter().copied()).collect();
+        assert_eq!((r.restyled.len(), r.placeholders.len(), r.restyled_instances.len()), (2, 1, 1), "{opacity}");
+        assert!(ids.iter().all(|id| r.doc.node(*id).is_some()), "{opacity}: {ids:?}");
+        let undrawn = undrawn(&r.doc);
+        assert_eq!(ids.iter().filter(|id| !undrawn.contains(id)).count(), drawn, "{opacity}");
     }
 }
 
@@ -16227,6 +16301,23 @@ fn warped_type_doc(n: usize) -> (Document, Vec<super::envelope::WarpedLook>) {
     }
     doc.layers = vec![Arc::new(layer)];
     (doc, looks)
+}
+
+/// Warped type at 0% opacity left no box out of the comparison with the page: when its look takes its
+/// place, an equal box of an object that draws stays left out.
+#[test]
+fn transparent_warped_type_keeps_the_box_of_another_object() {
+    let left_out = Rect::new(1.0, 2.0, 3.0, 4.0);
+    for (opacity, boxes) in [(1.0, 0), (0.0, 1)] {
+        let (mut doc, mut looks) = warped_type_doc(2);
+        looks.remove(0);
+        looks[0].left_out = Some(left_out);
+        doc.node_mut(looks[0].slot).unwrap().opacity = opacity;
+        let warped = super::envelope::WarpedType { looks, checks: 0, ..Default::default() };
+        let mut restyled = vec![left_out];
+        assert_eq!(warped.settle(&mut doc, Some, &Default::default(), &mut restyled), 1, "{opacity}");
+        assert_eq!(restyled.len(), boxes, "{opacity}");
+    }
 }
 
 /// Warped text objects share the import's budget of checks. One past it keeps its drawn art with its

@@ -244,8 +244,8 @@ private editing data. VectorCraft:
   group's effects change its members' outlines, a member's strokes are plain lines, its fills are not pattern
   fills written as tiles or gradients that fit their object, its instances have no appearance changes (such as another fill on a part of a dynamic symbol), the art of their symbols is paths, compound paths and groups of them that follow the same rule, and it holds no mesh, blend or envelope. Clipping groups clipped by a path or compound path keep them
   as groups do when no member has a brush, several fills or strokes, a fill or stroke with an opacity or a blending mode of its own, or a link to a graphic style, and so do symbol instances
-  outside symbols' art that are otherwise written as instances, both outside graphs and without Pathfinder effects, Transform,
-  Twist or Free Distort. An instance's effects that change its art's outlines ask of that art what a group's ask of its members. Gradient meshes, blends and envelopes without type that are
+  outside symbols' art that are otherwise written as instances and whose style holds effects only, without fills or strokes, both outside graphs and without Pathfinder effects, Transform,
+  Twist, Free Distort, Pucker & Bloat or Zig Zag. An instance's effects that change its art's outlines ask of that art what a group's ask of its members. Gradient meshes, blends and envelopes without type that are
   otherwise written live keep effects other than geometry effects the same way, outside graphs, except blends with type in their key objects. A group, symbol instance, gradient mesh, blend or envelope that passes the most objects VectorCraft's reader reads only
   when it is written with its style is written without it, with a warning. The look holds the object's vector art, without the shadow, glow or feather.
   This holds for objects on the layers and in opacity masks' art, the masks' art in a symbol's art and in a pattern's tile

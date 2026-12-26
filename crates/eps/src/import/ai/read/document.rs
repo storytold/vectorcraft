@@ -2292,7 +2292,7 @@ impl<'a> Reader<'a> {
             slot_names: self.slot_names,
             slot_frames: self.slot_frames,
             type_clips: self.type_clips.clone(),
-            restyled: self.restyled.iter().filter_map(|(id, _)| looks.get(id).copied()).collect(),
+            restyled: self.restyled.iter().filter_map(|(id, _)| Some((*id, *looks.get(id)?))).collect(),
             restyled_instances: self.restyled_instances,
             placeholders: self.placeholders,
             placed_elsewhere: self.placed_elsewhere,

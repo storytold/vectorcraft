@@ -495,6 +495,8 @@ pub(super) struct Writer<'a> {
     in_piece: bool,
     /// The type just written was written as type, not as its outlines.
     typed: bool,
+    /// The group just written is a graph's art, which its records go with ([`Self::graph_end`]).
+    graphed: bool,
     /// The `%_` lines and nesting ([`Self::hidden`], [`Self::nest`]) at which an object of the
     /// document's own tree, or its copy in a layer of its own ([`Self::layered`]), is being written
     /// after its art style's drawn look ([`Self::styled_object`]).
@@ -507,8 +509,6 @@ pub(super) struct Writer<'a> {
     /// A member of that group, a gradient mesh, blend, envelope or symbol instance, isn't written
     /// live: the group is written without the style.
     member_lost: bool,
-    /// The group just written is a graph's art, which its records go with ([`Self::graph_end`]).
-    graphed: bool,
     /// The object at the top level that is being written in a layer of its own ([`Self::layer`]):
     /// the layer has its visibility variables, and its copy in the layer the others
     /// ([`Self::bound_variables`]).
@@ -766,10 +766,10 @@ impl<'a> Writer<'a> {
             images_fit: false,
             in_piece: false,
             typed: false,
+            graphed: false,
             own_level: None,
             group_level: None,
             member_lost: false,
-            graphed: false,
             layered: None,
             bound: vec![],
             marked: HashMap::new(),
@@ -1447,7 +1447,13 @@ impl<'a> Writer<'a> {
         }
         self.copied += 1;
         if self.made_art_left_out(n) {
+            // An art style's drawn look would be empty.
+            let entry = self.styled.remove(&n.id);
             self.object(&copies::emptied(n), around);
+            // As in [`Self::with_style`]: what is around it may be written once more, with more room.
+            if self.nest <= styles::MAX_RETRY_NEST {
+                self.styled.extend(entry.map(|e| (n.id, e)));
+            }
         } else {
             self.object(n, around);
         }
