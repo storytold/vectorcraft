@@ -2062,10 +2062,10 @@ fn apart(offsets: &[Vec2], b: Rect) -> bool {
 }
 
 /// Type `n` whose own geometry effects only move it ([`transform_moves`]) as a group of the moved
-/// type ([`moved_type`]). The group keeps `n`'s id, name, visibility, transparency, opacity mask and
-/// remaining (raster) effects, and the type in it has none of them. `None` otherwise, and for type
-/// whose copies each carry the raster effects listed before their Transform effect
-/// ([`crate::outer_effects`]), which is baked through its outlines as the canvas draws it.
+/// type ([`moved_type`]). The group keeps `n`'s id, name, visibility, transparency, opacity mask,
+/// attributes and remaining (raster) effects, and the type in it has only the name of these. `None`
+/// otherwise, and for type whose copies each carry the raster effects listed before their Transform
+/// effect ([`crate::outer_effects`]), which is baked through its outlines as the canvas draws it.
 fn moved_type_group(n: &Node) -> Option<Node> {
     if !matches!(n.kind, NodeKind::Text(_)) || crate::reshape::copied_raster_at(n).is_some() {
         return None;
@@ -2079,15 +2079,12 @@ fn moved_type_group(n: &Node) -> Option<Node> {
     plain.knockout_shape = false;
     plain.extras_mut().mask = None;
     plain.appearance.effects.clear();
-    let copies = moved_type(&plain, &moves)?;
-    let mut g = Node::group(n.id, copies.into_iter().map(Arc::new).collect());
+    let mut g = group_of_type(n.id, moved_type(&plain, &moves)?);
     g.name = n.name.clone();
     g.visible = n.visible;
     g.opacity = n.opacity;
     g.blend = n.blend;
     g.isolate = n.isolate;
-    // One element: its pieces never knock each other out.
-    g.knockout = Knockout::Off;
     g.knockout_shape = n.knockout_shape;
     g.extras_mut().mask = n.extras().mask.clone();
     if n.extras().graph_design_art {
@@ -2095,6 +2092,23 @@ fn moved_type_group(n: &Node) -> Option<Node> {
     }
     g.appearance.effects = crate::raster::on_art(&n.appearance.effects, n.id.0);
     Some(g)
+}
+
+/// The `copies` of one type object ([`moved_type`]) as a group with id `id`. The group has the
+/// object's attributes (its link, data, events and classes), which the copies don't repeat. It is one
+/// element of a knockout group around it, as the type is: the copies never knock each other out.
+fn group_of_type(id: NodeId, mut copies: Vec<Node>) -> Node {
+    let mut attrs = None;
+    for c in copies.iter_mut().filter(|c| c.extras().attrs.is_some()) {
+        let own = c.extras_mut().attrs.take();
+        attrs = attrs.or(own);
+    }
+    let mut g = Node::group(id, copies.into_iter().map(Arc::new).collect());
+    g.knockout = Knockout::Off;
+    if attrs.is_some() {
+        g.extras_mut().attrs = attrs;
+    }
+    g
 }
 
 /// Does `n` hold type, itself included? Type in a placed document is not seen.
@@ -2122,7 +2136,7 @@ fn may_keep_type(n: &Node, moves: &[serde_json::Value]) -> bool {
 
 /// `n`, a group or layer without Pathfinder effects or fills and strokes that paint, whose geometry
 /// effects only move its members ([`transform_moves`]), as plain art in which the type it holds
-/// stays type: each type object moved, or replaced by a group of its copies ([`moved_type`]).
+/// stays type: each type object moved, or replaced by a group of its copies ([`group_of_type`]).
 /// Type in a clipping path, other type that [`moved_type`] doesn't copy, and type inside live
 /// objects or inside groups with Pathfinder or geometry effects or fills and strokes that paint, is
 /// outlined as [`evaluate_container`] outlines it, and the other members become what it makes of
@@ -2152,10 +2166,7 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
             let art = match copies {
                 Some(mut copies) => {
                     *kept = true;
-                    match copies.pop() {
-                        Some(only) if copies.is_empty() => Some(only),
-                        last => Some(Node::group(c.id, copies.into_iter().chain(last).map(Arc::new).collect())),
-                    }
+                    if copies.len() == 1 { copies.pop() } else { Some(group_of_type(c.id, copies)) }
                 }
                 None if clipping => clipping_text_outline(c),
                 None => as_art(Some(d), c, None),

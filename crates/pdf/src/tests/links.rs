@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use craft::pdf::syntax::Pdf;
 use craft::pdf::syntax::object::{Array, Dict, Name};
-use craft_geom::{Affine, Rect, shapes};
+use craft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_color::Color;
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::{CharStyle, Document, Knockout, Node, NodeId, NodeKind, TextObject};
 
 use super::{add, doc, rect_node};
 use crate::*;
@@ -59,6 +59,51 @@ fn a_linked_object_exports_a_link_over_its_bounds() {
         // y up from the page's bottom edge: 100 − 30 to 100 − 10.
         assert!(near(*rect, [10.0, 70.0, 50.0, 90.0]), "{rect:?}");
     }
+}
+
+/// Linked type that a Transform effect copies has a link over each copy, none over the space between.
+#[test]
+fn type_copied_by_a_transform_effect_exports_one_link_per_copy() {
+    if vectorcraft_text::CRAFT_FONTS.is_empty() {
+        eprintln!("skipped: built without craft-fonts (set CRAFT_FONTS_DIR to a craft-fonts checkout to run it)");
+        return;
+    }
+
+    let mut d = doc(200.0, 200.0);
+    let style = CharStyle { size: 24.0, ..Default::default() };
+    let mut n = Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 40.0), "Hello", style))));
+    let url = "https://example.com/type";
+    n.edit_attrs(|a| a.url = url.into());
+    n.appearance.effects.push(vectorcraft_doc::Effect {
+        id: "distort.transform".into(),
+        params: serde_json::json!({"moveV": 50, "copies": 2}),
+        visible: true,
+    });
+    add(&mut d, n);
+
+    let mut pages = links(&export(&d, &PdfOptions::default()).unwrap());
+    let page = &mut pages[0];
+    assert_eq!(page.len(), 3, "{page:?}");
+    assert!(page.iter().all(|(uri, _)| uri == url), "{page:?}");
+    page.sort_by(|a, b| a.1[1].total_cmp(&b.1[1]));
+    assert!(page.windows(2).all(|pair| pair[0].1[3] <= pair[1].1[1]), "{page:?}");
+}
+
+#[test]
+fn a_linked_group_of_different_text_objects_exports_one_link() {
+    let mut d = doc(200.0, 200.0);
+    let mut text = |y, label| {
+        let style = CharStyle { size: 24.0, ..Default::default() };
+        Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, y), label, style)))))
+    };
+    let mut group = Node::group(NodeId(0), vec![text(40.0, "First"), text(100.0, "Second")]);
+    group.knockout = Knockout::Off;
+    group.edit_attrs(|a| a.url = "https://example.com/group".into());
+    add(&mut d, group);
+
+    let pages = links(&export(&d, &PdfOptions::default()).unwrap());
+    let [(uri, _)] = pages[0].as_slice() else { panic!("one link: {pages:?}") };
+    assert_eq!(uri, "https://example.com/group");
 }
 
 #[test]

@@ -1,0 +1,328 @@
+//! Links (`<a xlink:href>`, <https://www.w3.org/TR/SVG2/linking.html#Links>) in exported SVG: none is
+//! inside another, each object leads to the innermost link around it, and type copied by a Transform
+//! effect has its attributes once.
+
+use std::sync::Arc;
+
+use craft_geom::{Affine, Point, Rect, shapes};
+use craft_svg::tree::draw::resvg;
+use craft_svg::tree::usvg::roxmltree;
+use serde_json::json;
+use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, Knockout, LayerColor, Node, NodeKind, RepeatSpec, Symbol, TextObject};
+use vectorcraft_svg::{ExportOptions, Output, export, export_full, import};
+
+const OUTER: &str = "https://example.com/outer";
+const INNER: &str = "https://example.com/inner";
+
+/// Without craft-fonts the type has no glyphs to copy.
+fn skip_without_craft_fonts() -> bool {
+    let skip = vectorcraft_text::CRAFT_FONTS.is_empty();
+    if skip {
+        eprintln!("skipped: built without craft-fonts (set CRAFT_FONTS_DIR to a craft-fonts checkout to run it)");
+    }
+    skip
+}
+
+/// A 20 pt square at `x` that links to `url`, unless that is empty.
+fn square(d: &mut Document, x: f64, url: &str) -> Arc<Node> {
+    let look = Appearance::basic(Paint::solid(Color::rgb8(x as u8, 90, 220)), Paint::None, 0.0);
+    let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 10.0, x + 20.0, 30.0)), look);
+    link(&mut n, url);
+    Arc::new(n)
+}
+
+fn link(n: &mut Node, url: &str) {
+    if !url.is_empty() {
+        n.edit_attrs(|a| a.url = url.into());
+    }
+}
+
+fn add(d: &mut Document, n: Node) {
+    let l = d.layers[0].id;
+    d.insert(Some(l), usize::MAX, n).unwrap();
+}
+
+/// The element's `xlink:href`.
+fn href<'a>(n: roxmltree::Node<'a, '_>) -> Option<&'a str> {
+    n.attribute(("http://www.w3.org/1999/xlink", "href"))
+}
+
+/// Where each shape, `<use>` and `<text>` drawn by `svg` leads, in paint order: the links around it, from
+/// the innermost.
+fn leads(svg: &str) -> Vec<Vec<String>> {
+    let xml = roxmltree::Document::parse(svg).unwrap();
+    let drawn = |n: &roxmltree::Node| {
+        matches!(n.tag_name().name(), "rect" | "path" | "polygon" | "use" | "text") && !n.ancestors().any(|a| a.tag_name().name() == "defs")
+    };
+    let around = |n: roxmltree::Node| n.ancestors().filter(|a| a.tag_name().name() == "a").filter_map(href).map(str::to_string).collect();
+    xml.descendants().filter(drawn).map(around).collect()
+}
+
+/// The URLs of the objects of `d` that have one, in paint order.
+fn urls(d: &Document) -> Vec<String> {
+    let mut out = vec![];
+    d.walk(|n| out.extend(n.url().map(str::to_string)));
+    out
+}
+
+fn resvg_render(svg: &str) -> Vec<u8> {
+    let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).expect("parse");
+    let mut pm = resvg::tiny_skia::Pixmap::new(100, 40).unwrap();
+    resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pm.as_mut());
+    pm.data().to_vec()
+}
+
+/// In a linked group or layer, a member's own link wins and the other members have the outer one, at
+/// any depth and with the art in the same order.
+#[test]
+fn a_linked_member_of_a_linked_group_or_layer_keeps_its_own_link() {
+    for in_layer in [false, true] {
+        let mut d = Document::new(100.0, 40.0);
+        let nested = vec![square(&mut d, 25.0, INNER), square(&mut d, 45.0, "")];
+        let nested = Arc::new(Node::group(d.alloc_id(), nested));
+        let members = vec![square(&mut d, 5.0, ""), nested, square(&mut d, 65.0, "")];
+        if in_layer {
+            for m in members {
+                add(&mut d, Arc::unwrap_or_clone(m));
+            }
+            link(Arc::make_mut(&mut d.layers[0]), OUTER);
+        } else {
+            let mut g = Node::group(d.alloc_id(), members);
+            link(&mut g, OUTER);
+            add(&mut d, g);
+        }
+        let out = export_full(&d, &ExportOptions::default(), None);
+        assert_eq!(leads(&out.svg), [[OUTER], [INNER], [OUTER], [OUTER]], "layer {in_layer}: {}", out.svg);
+        assert_eq!(out.warnings, Vec::<String>::new(), "layer {in_layer}");
+        // Import gives each square its link back.
+        assert_eq!(urls(&import(&out.svg).unwrap()), [OUTER, INNER, OUTER, OUTER], "layer {in_layer}: {}", out.svg);
+    }
+}
+
+/// The opacity of a linked group applies to the group as a whole, also with a link of its own in it.
+#[test]
+fn a_translucent_linked_group_with_a_linked_member_looks_the_same() {
+    let picture = |outer: &str, inner: &str| {
+        let mut d = Document::new(100.0, 40.0);
+        // The squares overlap: faded one by one, the lower one would show through.
+        let members = vec![square(&mut d, 5.0, ""), square(&mut d, 15.0, inner), square(&mut d, 25.0, "")];
+        let mut g = Node::group(d.alloc_id(), members);
+        g.opacity = 0.5;
+        link(&mut g, outer);
+        add(&mut d, g);
+        export(&d, &ExportOptions::default())
+    };
+    let (plain, linked) = (picture("", ""), picture(OUTER, INNER));
+    assert_eq!(leads(&linked), [[OUTER], [INNER], [OUTER]], "{linked}");
+    assert!(resvg_render(&plain) == resvg_render(&linked), "{linked}");
+}
+
+/// Linked objects whose members link nowhere else keep one link around them.
+#[test]
+fn a_linked_group_without_other_links_has_one_link() {
+    for inner in ["", OUTER] {
+        let mut d = Document::new(100.0, 40.0);
+        let members = vec![square(&mut d, 5.0, inner), square(&mut d, 45.0, "")];
+        let mut g = Node::group(d.alloc_id(), members);
+        link(&mut g, OUTER);
+        add(&mut d, g);
+        let svg = export(&d, &ExportOptions::default());
+        assert_eq!(svg.matches("<a ").count(), 1, "{svg}");
+        assert_eq!(leads(&svg), [[OUTER], [OUTER]], "{svg}");
+    }
+}
+
+/// A link in a template sublayer leaves one link around the exported layer.
+#[test]
+fn a_linked_template_member_does_not_split_the_layer_link() {
+    let mut d = Document::new(100.0, 40.0);
+    let mut sublayer = Node::layer(d.alloc_id(), "Template", LayerColor::Preset(0));
+    let NodeKind::Layer { template, children, .. } = &mut sublayer.kind else { unreachable!() };
+    *template = true;
+    children.push(square(&mut d, 25.0, INNER));
+    link(&mut sublayer, INNER);
+    add(&mut d, sublayer);
+    for x in [5.0, 45.0] {
+        let member = square(&mut d, x, "");
+        add(&mut d, Arc::unwrap_or_clone(member));
+    }
+    link(Arc::make_mut(&mut d.layers[0]), OUTER);
+    let Output { svg, warnings, .. } = export_full(&d, &ExportOptions::default(), None);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(svg.matches("<a ").count(), 1, "{svg}");
+    assert_eq!(leads(&svg), [[OUTER], [OUTER]], "{svg}");
+}
+
+/// A knockout group writes the members of a plain group in it as its own elements: they keep that
+/// group's link, with masks between translucent elements and without.
+#[test]
+fn a_plain_group_in_a_knockout_group_keeps_its_link() {
+    for (outer, opacity) in [("", 1.0), (OUTER, 1.0), (OUTER, 0.5)] {
+        let mut d = Document::new(100.0, 40.0);
+        let mut last = square(&mut d, 25.0, "");
+        Arc::make_mut(&mut last).opacity = opacity;
+        let members = vec![square(&mut d, 15.0, ""), last];
+        let mut nested = Node::group(d.alloc_id(), members);
+        link(&mut nested, INNER);
+        let members = vec![square(&mut d, 5.0, ""), Arc::new(nested)];
+        let mut g = Node::group(d.alloc_id(), members);
+        g.knockout = Knockout::On;
+        link(&mut g, outer);
+        add(&mut d, g);
+        let svg = export(&d, &ExportOptions::default());
+        let first = if outer.is_empty() { vec![] } else { vec![outer.to_string()] };
+        assert_eq!(leads(&svg), [first, vec![INNER.into()], vec![INNER.into()]], "{outer:?} at {opacity}: {svg}");
+    }
+}
+
+/// The link of a clipping path without a fill or stroke is not written, so the group keeps one link.
+#[test]
+fn an_unpainted_clipping_path_does_not_split_the_link_of_its_group() {
+    for painted in [false, true] {
+        let mut d = Document::new(100.0, 40.0);
+        let mut clip = square(&mut d, 5.0, INNER);
+        if !painted {
+            Arc::make_mut(&mut clip).appearance = Appearance::default().into();
+        }
+        let members = vec![clip, square(&mut d, 5.0, ""), square(&mut d, 15.0, "")];
+        let mut g = Node::group(d.alloc_id(), members);
+        g.set_clips(true);
+        link(&mut g, OUTER);
+        add(&mut d, g);
+        let svg = export(&d, &ExportOptions::default());
+        let want: &[&[&str]] = if painted { &[&[INNER], &[OUTER], &[OUTER]] } else { &[&[OUTER], &[OUTER]] };
+        assert_eq!(leads(&svg), want, "painted {painted}: {svg}");
+        assert_eq!(svg.matches("<a ").count(), if painted { 3 } else { 1 }, "painted {painted}: {svg}");
+    }
+}
+
+/// The copies that a linked repeat makes of a linked object lead where the object does, and those of
+/// the others where the repeat does.
+#[test]
+fn the_copies_in_a_linked_repeat_keep_the_links_of_their_objects() {
+    let mut d = Document::new(200.0, 200.0);
+    let source = vec![square(&mut d, 5.0, INNER), square(&mut d, 45.0, "")];
+    let mut n = Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec::radial(source, 3, Some(40.0))));
+    link(&mut n, OUTER);
+    add(&mut d, n);
+    let svg = export(&d, &ExportOptions::default());
+    let mut leads = leads(&svg);
+    leads.sort();
+    assert_eq!(leads, [[INNER], [INNER], [INNER], [OUTER], [OUTER], [OUTER]], "{svg}");
+}
+
+/// An instance's link covers the links in its symbol's art, which other instances keep: each kind has
+/// a definition of its own, whichever is written first.
+#[test]
+fn a_linked_instance_shows_its_symbol_without_the_links_in_it() {
+    for links in [[OUTER, "", OUTER, ""], ["", OUTER, "", OUTER]] {
+        let mut d = Document::new(100.0, 40.0);
+        let art = vec![square(&mut d, 0.0, INNER), square(&mut d, 5.0, "")];
+        let art = Arc::new(Node::group(d.alloc_id(), art));
+        d.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art });
+        for (i, url) in links.into_iter().enumerate() {
+            let xf = Affine::translate((20.0 * i as f64, 0.0));
+            let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf });
+            link(&mut n, url);
+            add(&mut d, n);
+        }
+        let Output { svg, warnings, .. } = export_full(&d, &ExportOptions::default(), None);
+        let xml = roxmltree::Document::parse(&svg).unwrap();
+        let links_in = |id: &str| {
+            let def = xml.descendants().find(|n| n.tag_name().name() == "symbol" && n.attribute("id") == Some(id)).unwrap();
+            def.descendants().filter(|n| n.tag_name().name() == "a").filter_map(href).map(str::to_string).collect::<Vec<_>>()
+        };
+        let uses = xml.descendants().filter(|n| n.tag_name().name() == "use");
+        let inside: Vec<Vec<String>> = uses.map(|n| links_in(href(n).unwrap().trim_start_matches('#'))).collect();
+        let want = links.map(|url| if url.is_empty() { vec![INNER.to_string()] } else { vec![] });
+        assert_eq!(inside, want, "{svg}");
+        let around = links.map(|url| if url.is_empty() { vec![] } else { vec![url.to_string()] });
+        assert_eq!(leads(&svg), around, "{svg}");
+        assert_eq!(svg.matches("<symbol ").count(), 2, "{svg}");
+        assert_eq!(warnings.iter().filter(|w| w.starts_with("links inside linked symbols")).count(), 1, "{warnings:?}");
+    }
+}
+
+/// A flattened group's link can be lost only if a knockout element inherits it.
+#[test]
+fn a_linked_instance_warns_only_about_flattened_group_links_its_elements_inherit() {
+    for own in [OUTER, ""] {
+        let mut d = Document::new(100.0, 40.0);
+        let member = square(&mut d, 25.0, own);
+        let mut nested = Node::group(d.alloc_id(), vec![member]);
+        link(&mut nested, INNER);
+        let members = vec![square(&mut d, 5.0, ""), Arc::new(nested)];
+        let mut art = Node::group(d.alloc_id(), members);
+        art.knockout = Knockout::On;
+        d.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(art) });
+        let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+        link(&mut n, OUTER);
+        add(&mut d, n);
+        let Output { svg, warnings, .. } = export_full(&d, &ExportOptions::default(), None);
+        assert_eq!(leads(&svg), [[OUTER]], "{svg}");
+        assert_eq!(warnings.iter().any(|w| w.starts_with("links inside linked symbols")), own.is_empty(), "{own:?}: {warnings:?}");
+    }
+}
+
+/// A link in a symbol's art is left out with a warning when an instance leads elsewhere, also when the
+/// definition was written for an instance that leads to the same place.
+#[test]
+fn a_shared_definition_warns_about_the_links_it_leaves_out() {
+    for (links, warns) in [(vec![INNER], false), (vec![INNER, INNER], false), (vec![INNER, OUTER], true)] {
+        let mut d = Document::new(100.0, 40.0);
+        let art = square(&mut d, 0.0, INNER);
+        d.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art });
+        for (i, url) in links.iter().enumerate() {
+            let xf = Affine::translate((30.0 * i as f64, 0.0));
+            let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf });
+            link(&mut n, url);
+            add(&mut d, n);
+        }
+        let out = export_full(&d, &ExportOptions::default(), None);
+        assert_eq!(out.svg.matches("<symbol ").count(), 1, "{links:?}: {}", out.svg);
+        assert_eq!(out.warnings.iter().any(|w| w.starts_with("links inside linked symbols")), warns, "{links:?}: {:?}", out.warnings);
+    }
+}
+
+/// Type that its own Transform effect or that of its group copies is written as one linked group: its
+/// link, data, event and class are in the file once, and import gives them to one object. The same in a
+/// knockout group.
+#[test]
+fn type_copied_by_a_transform_effect_has_its_attributes_once() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let copies = || Effect { id: "distort.transform".into(), params: json!({"moveV": 50, "copies": 2}), visible: true };
+    for (in_group, knockout) in [(false, Knockout::Neutral), (true, Knockout::Neutral), (true, Knockout::On)] {
+        let mut d = Document::new(200.0, 200.0);
+        let style = CharStyle { size: 24.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+        let text = TextObject::point(Point::new(20.0, 40.0), "Type", style);
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        n.edit_attrs(|a| {
+            a.url = OUTER.into();
+            a.data.push(("role".into(), "label".into()));
+            a.events.push(("onclick".into(), "go()".into()));
+            a.classes.push("caption".into());
+        });
+        if in_group {
+            let mut g = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+            g.knockout = knockout;
+            g.appearance.effects.push(copies());
+            add(&mut d, g);
+        } else {
+            n.appearance.effects.push(copies());
+            add(&mut d, n);
+        }
+        let svg = export(&d, &ExportOptions::default());
+        assert_eq!(leads(&svg), [[OUTER], [OUTER], [OUTER]], "in a group {in_group}: {svg}");
+        for once in ["<a ", "data-role=\"label\"", "onclick=\"go()\"", "class=\"caption"] {
+            assert_eq!(svg.matches(once).count(), 1, "{once} in a group {in_group}: {svg}");
+        }
+        let back = import(&svg).unwrap();
+        assert_eq!(urls(&back), [OUTER], "in a group {in_group}: {svg}");
+        let mut data = vec![];
+        back.walk(|n| data.extend(n.extras().attrs.iter().flat_map(|a| a.data.clone())));
+        assert_eq!(data, [("role".to_string(), "label".to_string())], "in a group {in_group}: {svg}");
+    }
+}

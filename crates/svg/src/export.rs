@@ -34,7 +34,7 @@ mod variables;
 
 pub(crate) use images::SHARED_IMAGE;
 use images::{ImageLog, ImageTag};
-use nodes::{BlendSearch, BlendsInside, MaskLog, SharedMasks, ShownArt, SymbolDef, SymbolKey};
+use nodes::{BlendSearch, BlendsInside, Links, MaskLog, SharedMasks, ShownArt, SymbolDef, SymbolKey};
 pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse, UNPAINTED};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
@@ -258,6 +258,7 @@ fn write(
         inline_runs: Default::default(),
         anonymous: false,
         suppress_identity: false,
+        links: Links::default(),
         knockout_filters: HashMap::new(),
         masks: MaskLog::default(),
         shared_masks: SharedMasks::new(),
@@ -617,6 +618,9 @@ struct Writer<'a> {
     anonymous: bool,
     /// Suppress duplicate object identity while retaining character links.
     suppress_identity: bool,
+    /// The links around the object being written. Opacity masks, knockout shapes and pattern tiles
+    /// are pictures of their own and start without any.
+    links: Links,
     /// The filters that paint knockout shapes black (knockout masks), by the region attributes
     /// they were defined with and the opacity they were made for.
     knockout_filters: HashMap<String, String>,

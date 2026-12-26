@@ -444,6 +444,7 @@ impl Writer<'_> {
         self.pattern_nest += 1;
         // The tile is its own picture: no knockout mask is around its art.
         let saved_levels = std::mem::take(&mut self.knockout_levels);
+        let links = std::mem::take(&mut self.links);
         self.shared_art(&id, true, |w| {
             let offsets = def.offsets_covering(Rect::new(0.0, 0.0, pw, ph));
             // Another object or copy in the tile can be below the art.
@@ -455,6 +456,7 @@ impl Writer<'_> {
                 }
             }
         });
+        self.links = links;
         self.knockout_levels = saved_levels;
         self.pattern_nest -= 1;
         let nesting = PatternNesting { at: nest, levels: self.pattern_reach - nest };
