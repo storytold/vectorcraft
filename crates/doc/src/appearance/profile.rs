@@ -412,8 +412,8 @@ impl WidthProfile {
         Self::clusters_of(&self.points)
     }
     /// The (left, right) factors just before and just after `u` as the stroke's outline of an open path
-    /// draws them: the limits of the step [`Self::step_clusters`] has at `u`, or the width there. Only the
-    /// points around `u` are read.
+    /// draws them: the limits of the step [`Self::step_clusters`] has at `u`, or the width there. Unlike
+    /// [`Self::around`] it does not count a step near `u`. Only the points around `u` are read.
     pub fn drawn_around(&self, u: f64) -> ((f64, f64), (f64, f64)) {
         let p = &self.points;
         let mut from = p.partition_point(|q| q.0 < u).saturating_sub(1);
@@ -1121,6 +1121,14 @@ mod tests {
         // 0.4999999 == 0.5 - 1e-7, yet its distance from 0.5 rounds above 1e-7: it is not part of the step.
         let near = WidthProfile { points: vec![(0.4999999, 2.0, 2.0), (0.5, 1.0, 1.0), (0.5, 0.5, 0.25)] };
         assert_eq!(near.around(0.5), ((1.0, 1.0), (0.5, 0.25)));
+        // A step at the position asked for counts, however near another one is, and one just beside it does not.
+        assert_eq!(p.drawn_around(0.5), ((1.0, 1.0), (0.5, 0.25)));
+        assert_eq!(p.drawn_around(0.25), ((0.5, 0.5), (0.5, 0.5)));
+        assert_eq!(many.drawn_around(0.5), ((0.0, 0.0), (999.0, 999.0)));
+        let mut beside = WidthProfile { points: vec![(0.0, 0.0, 0.0), (0.99999995, 0.0, 0.0), (0.99999995, 1.0, 1.0), (1.0, 1.0, 1.0)] };
+        assert_eq!(beside.drawn_around(1.0), ((1.0, 1.0), (1.0, 1.0)));
+        beside.points.push((1.0, 0.5, 0.25));
+        assert_eq!(beside.drawn_around(1.0), ((1.0, 1.0), (0.5, 0.25)));
     }
 
     /// The slope of one side of `p` just before and just after `t`.
