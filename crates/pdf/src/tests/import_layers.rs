@@ -293,7 +293,7 @@ fn a_clip_round_a_layer_that_does_not_print_is_split_by_layer() {
     };
     let clips =
         |d: &Document, name: &str| d.layers.iter().filter(|l| l.name.as_deref() == Some(name)).flat_map(|l| clip_groups(l)).collect::<Vec<_>>();
-    // The four objects drawn, and the two more clip groups that a split can take.
+    // The four objects drawn, and the clip group and clipping path that the split adds.
     let (split, warned) = read(6);
     assert!(!warned);
     assert_eq!(clips(&split, "Hidden"), [((40.0, 40.0), 2)]);

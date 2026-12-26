@@ -7,9 +7,8 @@ use super::entry::{
 };
 use super::reshaped;
 use super::state::{
-    Builder, Cover, Frame, FrameKind, GlyphRun, GlyphText, HeldStroke, KeptGlyphs, MORE_WAYS_TO_SHOW, MaskCopy, MixedClip, OfText, Painted,
-    PatternReading, Saved, Shows, TextElement, bounds, gray_png, grouped, may_overlap, mean_scale, opacity_in_range, paints, round3, stroke_layer,
-    touches, type_stroke,
+    Builder, Cover, Frame, FrameKind, GlyphRun, GlyphText, HeldStroke, KeptGlyphs, MaskCopy, MixedClip, OfText, Painted, PatternReading, Saved,
+    Shows, TextElement, bounds, gray_png, grouped, may_overlap, mean_scale, opacity_in_range, paints, round3, stroke_layer, touches, type_stroke,
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BfString, BlendMode, BottomCover, CacheKey, CellBlends, Color, Colors, Families, FillLayer,
@@ -425,7 +424,11 @@ impl<'p> Builder<'p> {
             self.keep_whole(art, &drawn);
             return;
         }
-        self.mixed.insert(n.id, MixedClip { drawn, depth });
+        let nested = art.iter().filter_map(|c| self.mixed.get(&c.id)).flat_map(|m| m.ways.iter().copied());
+        let mut ways: Vec<Shows> = drawn.iter().map(|g| self.shows(*g)).chain(nested).collect();
+        ways.sort_unstable();
+        ways.dedup();
+        self.mixed.insert(n.id, MixedClip { drawn, depth, ways });
     }
 
     /// Keep `art`, each drawn in its group of `drawn`, in one object on the layer of
@@ -457,14 +460,16 @@ impl<'p> Builder<'p> {
     /// group for each way its art shows ([`Self::shows`]), in the order each is first drawn. Each
     /// comes with the group whose layer it goes to. Any other group noted stays one object.
     fn split_mixed(&mut self, mut n: Arc<Node>, group: Option<usize>) -> Vec<(Arc<Node>, Option<usize>)> {
-        let Some(MixedClip { drawn, .. }) = self.mixed.remove(&n.id) else { return vec![(n, group)] };
+        let Some(MixedClip { drawn, ways, .. }) = self.mixed.remove(&n.id) else { return vec![(n, group)] };
+        // The most groups there can be after the first.
+        let more = ways.len().saturating_sub(1);
         let path = if let NodeKind::Group { children, clip: true } = &n.kind { children.first() } else { None };
         let anchors = path.map(|path| path.path_data().map_or(0, PathData::anchor_count));
-        // The groups after the first are ones the file doesn't draw, so each counts as an object too, and
-        // the anchors of its copy of the clipping path count.
+        // The groups after the first are ones the file doesn't draw, so each counts as two objects, the
+        // group and its copy of the clipping path, and the anchors of that copy count.
         let left = anchors.and_then(|anchors| {
-            let anchors = self.clip_anchors_left.checked_sub(anchors.checked_mul(MORE_WAYS_TO_SHOW)?)?;
-            Some((self.objects_left.checked_sub(MORE_WAYS_TO_SHOW)?, anchors))
+            let anchors = self.clip_anchors_left.checked_sub(anchors.checked_mul(more)?)?;
+            Some((self.objects_left.checked_sub(2 * more)?, anchors))
         });
         let Some(left) = left else {
             self.keep_whole(art_of(Arc::make_mut(&mut n)), &drawn);
@@ -484,8 +489,8 @@ impl<'p> Builder<'p> {
                 }
             }
         }
-        let unused = (MORE_WAYS_TO_SHOW + 1).saturating_sub(parts.len());
-        self.objects_left += unused;
+        let unused = (more + 1).saturating_sub(parts.len());
+        self.objects_left += 2 * unused;
         self.clip_anchors_left += unused * anchors.unwrap_or_default();
         let mut split = Vec::with_capacity(parts.len());
         for (i, (_, group, art)) in parts.into_iter().enumerate() {
@@ -3858,18 +3863,22 @@ mod tests {
         });
     }
 
-    /// A clip group splits by the layers of its art while there is room for the anchors of the copies of
-    /// its clipping path. Only the copies made count.
+    /// A clip group splits by the layers of its art while there is room for the clip groups that this adds:
+    /// two objects and the anchors of the clipping path for each. The art is hidden, in no layer and, as a
+    /// third object, in a layer that doesn't print.
     #[test]
-    fn the_copies_of_a_clip_split_by_layer_stay_within_the_anchors_left() {
-        for (anchors, groups, left) in [(6, 2, 3), (5, 1, 5)] {
-            with_builder(9, usize::MAX, |b| {
+    fn the_copies_of_a_clip_split_by_layer_stay_within_the_objects_and_anchors_left() {
+        let cases = [(2, 3, 4, 2, (1, 1)), (2, 1, 4, 1, (1, 4)), (2, 2, 2, 1, (2, 2)), (3, 4, 6, 3, (0, 0)), (3, 3, 6, 1, (3, 6))];
+        for (art, objects, anchors, groups, left) in cases {
+            with_builder(objects, usize::MAX, |b| {
+                b.scan.withheld.insert(7);
                 b.clip_anchors_left = anchors;
-                let mut clip = clip_group(b, &[(1.0, BlendMode::Normal); 2]);
-                b.note_mixed(&mut clip, vec![Some(UNSORTED), None]);
+                let mut clip = clip_group(b, &vec![(1.0, BlendMode::Normal); art]);
+                b.note_mixed(&mut clip, [Some(UNSORTED), None, Some(7)][..art].to_vec());
                 let split = b.split_mixed(Arc::new(clip), None);
                 let hidden = split.iter().flat_map(|(n, _)| n.children().unwrap()).filter(|n| !n.visible).count();
-                assert_eq!((split.len(), hidden, b.clip_anchors_left), (groups, 2 - groups, left), "{anchors} anchors");
+                let found = (split.len(), hidden, (b.objects_left, b.clip_anchors_left));
+                assert_eq!(found, (groups, usize::from(groups == 1), left), "{art} in the clip, {objects} objects, {anchors} anchors");
             });
         }
     }

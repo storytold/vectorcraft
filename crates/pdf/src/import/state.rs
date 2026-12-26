@@ -266,6 +266,8 @@ pub(super) struct MixedClip {
     pub(super) drawn: Vec<Option<usize>>,
     /// How many such clip groups are nested in it.
     pub(super) depth: usize,
+    /// Every way its art shows, also inside the groups nested in it, each once.
+    pub(super) ways: Vec<Shows>,
 }
 
 /// Where the art of a layer shows, the most first.
@@ -278,9 +280,6 @@ pub(super) enum Shows {
     /// The layer is hidden.
     Nowhere,
 }
-
-/// How many more ways to show than one there are ([`Shows`]).
-pub(super) const MORE_WAYS_TO_SHOW: usize = 2;
 
 /// A dissolving frame's `children`, each with the group it was drawn in (`groups`, else the
 /// `group` of [`Builder::shown_group`]).
