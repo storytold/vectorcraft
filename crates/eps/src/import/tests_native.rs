@@ -1376,26 +1376,30 @@ fn eps_unread_group_uses_printed_page_art() {
 }
 
 /// An unread object whose page art is an image mask in a spot ink takes that art colorized by the
-/// ink, and the ink's swatch comes with it: the layers have no swatch of it of their own.
+/// ink, and the ink's swatch comes with it: the layers have no swatch of it of their own, or only
+/// the default one of its name, whose place it takes.
 #[test]
 fn eps_unread_object_takes_a_page_image_mask_with_its_ink() {
     let art = native(&(layer("Live", true, &square(10, 10)) + &layer("Mixed", true, &os1_group(&format!("{}\nZZ", square(50, 10))))));
-    let page = format!(
-        "{}\n[/Separation (Spot Red) /DeviceCMYK {{0 exch dup 0}}] setcolorspace 1 setcolor true setoverprint\n\
-         gsave 50 10 translate 4 4 scale 4 4 true [4 0 0 4 0 0] <f0f0f0f0> imagemask grestore",
-        page_square(10, 10)
-    );
-    let result = import(&eps(&page, &art)).unwrap();
-    assert_eq!(names(&result.document), ["Live", "Mixed"], "{:?}", result.warnings);
-    let mut found = vec![];
-    result.document.walk(|n| {
-        if matches!(n.kind, NodeKind::Image(_)) {
-            found.push((n.extras().colorize.as_deref().cloned(), n.extras().colorize_overprint));
-        }
-    });
-    let ink = |p: &Option<vectorcraft_color::Paint>| matches!(p, Some(vectorcraft_color::Paint::Solid { swatch: Some(s), .. }) if s == "Spot Red");
-    assert!(matches!(found.as_slice(), [(p, true)] if ink(p)), "{found:?}");
-    assert!(result.document.swatch("Spot Red").is_some_and(|s| s.spot), "the ink's swatch comes with the page art");
+    for name in ["Spot Red", "Red"] {
+        let page = format!(
+            "{}\n[/Separation ({name}) /DeviceCMYK {{0 exch dup 0}}] setcolorspace 1 setcolor true setoverprint\n\
+             gsave 50 10 translate 4 4 scale 4 4 true [4 0 0 4 0 0] <f0f0f0f0> imagemask grestore",
+            page_square(10, 10)
+        );
+        let result = import(&eps(&page, &art)).unwrap();
+        assert_eq!(names(&result.document), ["Live", "Mixed"], "{name}: {:?}", result.warnings);
+        let mut found = vec![];
+        result.document.walk(|n| {
+            if matches!(n.kind, NodeKind::Image(_)) {
+                found.push((n.extras().colorize.as_deref().cloned(), n.extras().colorize_overprint));
+            }
+        });
+        let ink = |p: &Option<vectorcraft_color::Paint>| matches!(p, Some(vectorcraft_color::Paint::Solid { swatch: Some(s), .. }) if s == name);
+        assert!(matches!(found.as_slice(), [(p, true)] if ink(p)), "{name}: {found:?}");
+        let swatches: Vec<bool> = result.document.swatches_iter().filter(|s| s.name == name).map(|s| s.spot).collect();
+        assert_eq!(swatches, [true], "{name}: the ink's swatch comes with the page art");
+    }
 }
 
 /// The page art an unread object takes when it is an image mask in a spot ink at a tint prints as
@@ -1679,14 +1683,17 @@ fn an_ai_file_that_comes_in_as_its_pdf_part_keeps_the_swatches_of_its_palette() 
     let art = native(&format!("{PALETTE}{}", layer("Texture", true, &format!("{}\n{image}", square(10, 10)))));
     let mut part = pdf_part(10.0, 86.0);
     let gold = vectorcraft_color::Paint::solid(vectorcraft_color::Color::cmyk(0.0, 0.2, 0.9, 0.1));
-    part.swatches.push(vectorcraft_color::swatch::Swatch { name: "Gold ink".into(), paint: gold, global: true, spot: true });
+    let ink = |name: &str| vectorcraft_color::swatch::Swatch { name: name.into(), paint: gold.clone(), global: true, spot: true };
+    part.swatches.push(ink("Gold ink"));
+    // An ink in the place of a default swatch of a color group.
+    *part.swatch_mut("Bright Red").unwrap() = ink("Bright Red");
     // An image past 2^25 pixels isn't read here, and the page has no art of its own in its box.
     let (d, warnings, read) = crate::import::ai::with_image_limits(1 << 26, 1 << 25, 512 << 20, || {
         crate::layered_ai(&private(&art), part, vec![], false, true, 1.0).unwrap()
     });
     assert!(!read, "the PDF part is used: {warnings:?}");
     let swatches: Vec<&str> = d.swatches.iter().map(|s| s.name.as_str()).collect();
-    assert_eq!(swatches, ["[None]", "White", "Gold ink"], "{warnings:?}");
+    assert_eq!(swatches, ["[None]", "White", "Gold ink", "Bright Red"], "{warnings:?}");
     let groups: Vec<&str> = d.swatch_groups.iter().map(|g| g.name.as_str()).collect();
     assert_eq!(groups, ["Inks"]);
     assert!(d.swatch("Red ink").is_some_and(|s| s.spot));
@@ -7898,6 +7905,56 @@ fn blank_stories_without_a_page() {
     assert!(!notes.iter().any(|w| w.contains("left out")), "{notes:?}");
 }
 
+/// The paragraph settings left out of area type are noted once for the file, whether its text object
+/// is on a layer, in an opacity mask or in a symbol (however many instances it has), and whether it is
+/// a blank frame or has characters. Blank point type is left out whole, with no note on its settings.
+#[test]
+fn a_blank_frame_names_the_paragraph_settings_left_out_wherever_it_is() {
+    use crate::import::ate::{KINSOKU_SETS_LEFT_OUT, MAX_TABS, MOJIKUMI_SETS_LEFT_OUT, TABS_LEFT_OUT};
+    // One tab stop more than a paragraph is read with.
+    let stops: String = (0..=MAX_TABS).map(|i| format!("<< /0 {i} >> ")).collect();
+    let tabs = format!("/30 << /0 [ {stops}] >>");
+    // The file's first Kinsoku and Mojikumi sets are its own.
+    let settings = [
+        (String::new(), vec![]),
+        (tabs.clone(), vec![TABS_LEFT_OUT]),
+        ("/27 0".to_string(), vec![KINSOKU_SETS_LEFT_OUT]),
+        ("/28 0".to_string(), vec![MOJIKUMI_SETS_LEFT_OUT]),
+        (format!("/27 0 /28 0 {tabs}"), vec![TABS_LEFT_OUT, KINSOKU_SETS_LEFT_OUT, MOJIKUMI_SETS_LEFT_OUT]),
+    ];
+    let area = area_frame(10.0, 50.0, 90.0, 90.0);
+    let point = point_frame(30.0, 30.0);
+    let instance = "/SymbolInstance :\n(S0) /SymbolRef ,\n1 0 0 -1 20 50 /RTransformMatrix\n;\n9 () XW\n";
+    let own_sets = "/0 << /3 << /0 [ << /0 << /0 (House) >> >> ] >> /4 << /0 [ << /0 << /0 (House) >> >> ] >> ";
+    for (setting, noted) in &settings {
+        for (frame, text, kept) in [(&area, "\\r", 1), (&area, "Type\\r", 1), (&point, "\\r", 0)] {
+            let doc = document_of(std::slice::from_ref(frame), &[story(text, &[0], &format!("/0 0 {setting}"), "/1 6.0")]);
+            let doc = doc.replacen("/0 << ", own_sets, 1);
+            assert_eq!(doc.matches("(House)").count(), 2);
+            // How many text objects are on the layer and in masks, and how many symbols hold one.
+            for (on_layer, in_masks, in_symbols, instances) in [(1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 1, 2), (1, 2, 2, 2)] {
+                let what = format!("{noted:?}, {text:?}: {on_layer} on the layer, {in_masks} masks, {in_symbols} symbols, {instances} instances");
+                let object = text_object(0);
+                let defs: String = (0..in_symbols).map(|i| symbol_def(&format!("S{i}"), &object, 5)).collect();
+                let body = [square(10, 10) + "\n", masked_by(&object).repeat(in_masks), instance.repeat(instances), object.repeat(on_layer)].concat();
+                let layers = format!("%AI5_Begin_NonPrinting\n{defs}%AI5_End_NonPrinting--\n{}", layer("Art", true, &body));
+                let (d, notes) = crate::ai_alone(&private(&native_with_text(&layers, &doc))).unwrap();
+
+                let mut made_in_symbols = vec![];
+                d.symbols.iter().for_each(|s| symbol_texts(&s.art, &mut made_in_symbols));
+                let mut made_on_layer = vec![];
+                symbol_texts(&d.layers[0], &mut made_on_layer);
+                let made = (made_on_layer.len(), mask_texts(&d).len(), made_in_symbols.len());
+                assert_eq!(made, (on_layer * kept, in_masks * kept, in_symbols * kept), "{what}: {notes:?}");
+                let left_out: Vec<&str> =
+                    notes.iter().map(String::as_str).filter(|n| [TABS_LEFT_OUT, KINSOKU_SETS_LEFT_OUT, MOJIKUMI_SETS_LEFT_OUT].contains(n)).collect();
+                let want: &[&str] = if kept == 0 { &[] } else { noted };
+                assert_eq!(left_out, want, "{what}");
+            }
+        }
+    }
+}
+
 /// The page's spare type goes to a shown text object the text document can't make, not to a blank
 /// story beside it, whichever the page paints first: the blank area story comes in as its empty
 /// frame. A blank slot takes the page's type only where every other shown text object is made.
@@ -12865,6 +12922,177 @@ fn a_group_that_only_moves_keeps_its_members_stroke_live() {
     assert_eq!(d.layers[0].children().unwrap()[0].appearance.effects.len(), 1, "{notes:?}");
 }
 
+/// `object` with a black box of `width` × `height` points in the corner of the page added to its drawn
+/// look, which the object's appearance doesn't draw.
+fn with_corner_box(object: &str, width: f64, height: f64) -> String {
+    let (right, top) = (2.0 + width, 2.0 + height);
+    object.replacen("u\n", &format!("u\n0 0 0 1 0 0 0 Xa\n2 2 m\n{right} 2 L\n{right} {top} L\n2 {top} L\nf\n"), 1)
+}
+
+/// The art of each opacity mask in the document of a file with the styles `styles` and a layer of `art`,
+/// and the note on the objects in masks that came in as their drawn looks.
+fn object_masks(styles: &str, art: &str) -> (Vec<Arc<Node>>, Vec<String>) {
+    let (d, mut notes) = crate::ai_alone(&private(&native(&(styles.to_string() + &layer("Art", true, art))))).unwrap();
+    let mut masks = vec![];
+    for l in &d.layers {
+        vectorcraft_doc::swatches::walk_with_masks(l, &mut |n| masks.extend(n.extras().mask.as_deref().map(|m| m.art.clone())));
+    }
+    notes.retain(|n| n.starts_with(crate::import::ai::MASKED_LOOKS_DRAWN));
+    (masks, notes)
+}
+
+/// Is mask art `art` an object with its appearance (a path with its stroke, or a group with its effect)?
+/// A drawn look is a plain group.
+fn has_appearance(art: &Node) -> bool {
+    matches!(art.kind, NodeKind::Path { .. }) || !art.appearance.effects.is_empty()
+}
+
+/// The note that `n` objects in masks came in as their drawn looks.
+fn masked_looks_noted(n: usize) -> Vec<String> {
+    if n == 0 { vec![] } else { vec![format!("{}: {n}", crate::import::ai::MASKED_LOOKS_DRAWN)] }
+}
+
+/// An art style section with style `Dashed`: a black stroke 2 units wide without dashes, under a Transform
+/// that makes a copy 10 points to the right, and what it draws along [`aligned_dash_path`], as look
+/// operators.
+fn copied_stroke() -> (String, String) {
+    let chain = "(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n";
+    let transform = "/BasicFilter :\n(Adobe Transform) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n\
+         10 /Real (moveH_Pts) ,\n1 /Int (numCopies) ,\n0 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n; /Dict ;\n /Part ,\n";
+    let solid = aligned_dash_style().replace("1 /Bool (BSDashAdj)", "0 /Bool (BSDashAdj)").replace("[6 4 ]0 d", "[]0 d");
+    let style = solid.replace(chain, &format!("{chain}{transform}"));
+    let mut stroke = vectorcraft_doc::StrokeLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), 2.0);
+    (stroke.cap, stroke.join, stroke.miter_limit) = (vectorcraft_doc::LineCap::Butt, vectorcraft_doc::LineJoin::Miter, 10.0);
+    let outline = vectorcraft_effects::stroke::line_outline(&aligned_dash_path(), &stroke, 2.0, 0.01);
+    // The copy, under the path.
+    let drawn = [10.0, 0.0].map(|x| drawn_as_operators(&(kurbo::Affine::translate((x, 0.0)) * outline.clone())));
+    (style, drawn.concat().replace("0 1 1 0 1 0 0 Xa", "0 0 0 1 0 0 0 Xa"))
+}
+
+/// Objects in masks that show share what they may differ from their drawn looks by on the page: each look
+/// here has a box of 4 × 18 pixels more, 32 to 34 of which have neighbors that differ too, where the page
+/// allows 80, so the third object comes in as its look, with the note. On a hidden object or in a disabled
+/// mask the page doesn't show the difference, and all of them keep their appearance.
+#[test]
+fn objects_in_opacity_masks_share_what_the_page_allows() {
+    let dashed = |look: &str| format!("u\n{look}\nU\n9 () XW\n0 0 0 1 0 0 0 XA\n2 w\n20 80 m\n80 80 L\n80 30 L\nS\n1 (Dashed) XW\n");
+    let keys = "0.5 /Real (scaleH_Factor) ,\n0.5 /Real (scaleV_Factor) ,\n1 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n";
+    let outline = tapered_outline();
+    let (copying, copied) = copied_stroke();
+    for (what, styles, object) in [
+        ("aligned dashes", aligned_dash_style(), dashed(&aligned_dash_look(true))),
+        ("a Transform's copies", copying, dashed(&copied)),
+        ("widths", tapered_style(8.0, &TAPER, None), tapered_object(&tapered_look(8.0, &TAPER))),
+        ("a group's effect", tapered_and_bent_styles("Adobe Transform", keys), bent_group(&about_center(&outline, &outline, 0.5, 0.0))),
+    ] {
+        let masked = masked_by(&with_corner_box(&object.replace("%_", ""), 1.0, 4.5));
+        let hidden = format!("1 Xw\n{masked}0 Xw\n");
+        let disabled = masked.replace("(Clipping) ,\n", "(Clipping) ,\n%_1 /Bool (Disabled) ,\n");
+        assert_ne!(disabled, masked);
+        for (mask, one, live) in [("shown", &masked, [true, true, false]), ("hidden", &hidden, [true; 3]), ("disabled", &disabled, [true; 3])] {
+            let (masks, notes) = object_masks(&styles, &one.repeat(3));
+            assert_eq!(masks.iter().map(|m| has_appearance(m)).collect::<Vec<_>>(), live, "{what} {mask}: {masks:#?}");
+            assert_eq!(notes, masked_looks_noted(live.iter().filter(|l| !**l).count()), "{what} {mask}");
+        }
+    }
+}
+
+/// An object in a mask whose drawn look can't be kept aside, as the import has no room left for such looks,
+/// comes in as that look, and the note on drawn looks counts it.
+#[test]
+fn an_object_in_an_opacity_mask_without_room_for_its_look_comes_in_as_the_look() {
+    let limit = &crate::import::ai::LOOKS_LIMIT;
+    let art = masked_by(&tapered_object(&tapered_look(8.0, &TAPER)).replace("%_", ""));
+    let file = private(&native(&(tapered_style(8.0, &TAPER, None) + &layer("Art", true, &art))));
+    for (room, live) in [(limit.get(), true), (1, false)] {
+        let was = limit.replace(room);
+        let (d, notes) = crate::ai_alone(&file).unwrap();
+        limit.set(was);
+        let mask = &d.layers[0].children().unwrap()[0].extras().mask.as_ref().unwrap().art;
+        assert_eq!(has_appearance(mask), live, "{room}: {mask:#?}");
+        assert_eq!(notes.iter().any(|n| n.contains("came in as their drawn look (1)")), !live, "{room}: {notes:?}");
+    }
+}
+
+/// An envelope is compared with its drawn art with the masks of what it bends in, so the objects in those
+/// take nothing more of the page's share: three envelopes stay live with a stroke with aligned dashes in the
+/// mask of what each bends, under a white square that hides what the stroke differs from its look by.
+#[test]
+fn objects_in_opacity_masks_in_an_envelope_are_compared_with_the_envelope() {
+    let hidden = |s: &str| -> String { s.lines().map(|l| format!("%_{l}\n")).collect() };
+    let rect = "20 5 m\n20 95 L\n80 95 L\n80 5 L\n20 5 L\n";
+    let corner = |x: f64, y: f64, nx: f64, ny: f64, px: f64, py: f64| format!("[0.8 1 {x} {y} {nx} {ny} 1 {px} {py} 1] /N X#\n");
+    let mesh = format!(
+        "/Mesh X!\n2 /Version X#\n/Cartesian /Type X#\n[1 1] /Size X#\n/Data X#\n/DeviceGray /CS X#\n[0 0] /P X#\n{}{}{}{}/E X#\n/End X!\n",
+        corner(20.0, 5.0, 20.0, 35.0, 40.0, 5.0),
+        corner(20.0, 95.0, 40.0, 95.0, 20.0, 65.0),
+        corner(80.0, 95.0, 80.0, 65.0, 60.0, 95.0),
+        corner(80.0, 5.0, 60.0, 5.0, 80.0, 35.0),
+    );
+    let red = "0 1 1 0 1 0 0 Xa\n";
+    let look = aligned_dash_look(true);
+    let dashed = format!("u\n{look}\nU\n9 () XW\n0 0 0 1 0 0 0 XA\n2 w\n20 80 m\n80 80 L\n80 30 L\nS\n1 (Dashed) XW\n");
+    let masked = masked_by(&format!("u\n{}1 g\n0 0 m\n0 100 L\n100 100 L\n100 0 L\n0 0 L\nf\nU\n", with_corner_box(&dashed, 1.0, 4.5)));
+    let mask = masked.strip_prefix(&square(20, 20)).unwrap().trim_start().replace("%_", "");
+    let envelope = format!(
+        "{}%_/ArtDictionary :\n%_131073 /Int (AIDeformOptionsKey) ,\n%_50 /Int (AIDeformFidelityKey) ,\n%_0 /Bool (AIDeformEditModeKey) ,\n%_X=\n{}%_X+\n%_ (AIDeformArtKey) ,\n%_2 /Int (AIDeformStyle) ,\n%_;\n%_\nu\n{red}{rect}f\nU\n(Adobe Deform Plugin) 1 0 0 XP\n",
+        hidden(&format!("u\n{mesh}U\n")),
+        hidden(&format!("u\n{red}{rect}f\n{mask}U\n")),
+    );
+    let (masks, notes) = object_masks(&aligned_dash_style(), &envelope.repeat(3));
+    let dashes = |art: &Arc<Node>| {
+        let mut count = 0;
+        art.walk(&mut |n| {
+            let aligned = |i: &vectorcraft_doc::AppearanceItem| matches!(i, vectorcraft_doc::AppearanceItem::Stroke(s) if s.dash.is_some());
+            count += n.appearance.items.iter().filter(|i| aligned(i)).count();
+        });
+        count
+    };
+    assert_eq!(masks.iter().map(dashes).collect::<Vec<_>>(), [1; 3], "{notes:?}: {masks:#?}");
+    assert_eq!(notes, masked_looks_noted(0));
+}
+
+/// The masks in a symbol's art aren't compared with the page, so an object in one needs no room for its drawn
+/// look and keeps its appearance.
+#[test]
+fn an_object_in_an_opacity_mask_of_a_symbol_needs_no_room_for_its_look() {
+    let limit = &crate::import::ai::LOOKS_LIMIT;
+    let art = masked_by(&tapered_object(&tapered_look(8.0, &TAPER)).replace("%_", ""));
+    let defs = format!("%AI5_Begin_NonPrinting\n{}%AI5_End_NonPrinting--\n", symbol_def("Tag", &art, 5));
+    let file = private(&native(&(tapered_style(8.0, &TAPER, None) + &defs + &layer("Art", true, &square(10, 10)))));
+    let was = limit.replace(1);
+    let (d, notes) = crate::ai_alone(&file).unwrap();
+    limit.set(was);
+    let symbol = d.symbols.iter().find(|s| s.name == "Tag").unwrap_or_else(|| panic!("{notes:?}"));
+    let mut masks = vec![];
+    vectorcraft_doc::swatches::walk_with_masks(&symbol.art, &mut |n| masks.extend(n.extras().mask.as_deref().map(|m| m.art.clone())));
+    assert_eq!(masks.iter().map(|m| has_appearance(m)).collect::<Vec<_>>(), [true], "{masks:#?}");
+}
+
+/// The fills of a compound clipping path whose subpaths paint differently are a compound path of their
+/// own, with a copy of a subpath's mask that has ids of its own. Neither mask shows, as each compound path
+/// is drawn as one path: an object in them stays however much it differs from its look.
+#[test]
+fn an_object_in_the_opacity_mask_of_a_compound_paths_part_takes_none_of_the_share() {
+    let object = tapered_object(&tapered_look(8.0, &TAPER)).replace("%_", "");
+    let (a, b) = ("20 20 m\n20 60 L\n60 60 L\n60 20 L\n", "25 25 m\n25 55 L\n70 55 L\n70 25 L\n");
+    let (red, blue) = ("0 1 1 0 1 0 0 Xa\n", "1 1 0 0 0 0 1 Xa\n");
+    for object in [object.clone(), with_corner_box(&object, 3.0, 3.0)] {
+        let masked = masked_by(&object);
+        let mask = masked.strip_prefix(&format!("{}\n", square(20, 20))).unwrap();
+        let art = format!("0 Ae\nq\n*u\n{red}{a}h\nW\nf\n{mask}{blue}{b}h\nW\nf\n*U\n{red}{a}f\nQ\n");
+        let (masks, notes) = object_masks(&tapered_style(8.0, &TAPER, None), &art);
+        assert_eq!(masks.iter().map(|m| has_appearance(m)).collect::<Vec<_>>(), [true; 2], "{masks:#?}");
+        assert_eq!(notes, masked_looks_noted(0));
+        let mut ids = vec![];
+        masks.iter().for_each(|m| vectorcraft_doc::swatches::walk_with_masks(m, &mut |n| ids.push(n.id)));
+        let count = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), count, "{masks:#?}");
+    }
+}
+
 /// A hidden group whose Transform makes a copy, with all its members hidden, comes in with the effect
 /// over a member's drawn look where its own look holds the group and the copy in groups written as
 /// shown, whatever the look has on `%_` lines beside them. A look without the copy stays.
@@ -13148,6 +13376,20 @@ fn type_with_aligned_dashes_in_an_opacity_mask_keeps_its_knockout() {
             assert_eq!(checks, 1, "{state} {live}");
         }
     }
+}
+
+/// Type whose own state block sets a knockout, over a half opaque look whose block sets none, has none once
+/// it is live as the mask's art: the transparency is the look's.
+#[test]
+fn type_with_aligned_dashes_takes_the_knockout_of_its_half_opaque_look() {
+    let art = dashed_in_mask(0, &dashed_type_look(2.0, aligned_dashes()), false, "");
+    let faded = art.replacen("9 () XW\n", "0 0.5 0 2 0 Xy\n0 0 Xd\n6 () XW\n", 1);
+    let object = faded.replacen(&text_object(0), &format!("{}0 1 0 1 0 Xy\n", text_object(0)), 1);
+    assert!(object.contains("0 0.5 0 2 0 Xy\n") && object.contains(";\n0 1 0 1 0 Xy\n"), "{object}");
+    let (masks, _) = dashed_masks(&masked_by(&object));
+    let [mask] = masks.as_slice() else { panic!("{masks:#?}") };
+    assert_dashed_mask(mask, true, 0.5);
+    assert_eq!(mask.knockout, vectorcraft_doc::Knockout::Neutral);
 }
 
 /// Locked type in a mask opens live and locked as the mask's art, and stays locked over a look that it

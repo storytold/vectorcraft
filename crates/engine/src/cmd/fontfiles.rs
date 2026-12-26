@@ -50,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Missing Fonts",
             [],
             None,
-            "{} → {fonts: [{family, style, status: missing|substitute, resolved: {family, style}}] (sorted by name; at most 1000), count, fontsNextToDocument?} the fonts the active document's type uses, in its layers, its symbols and its patterns, opacity masks included (for type in a composite font, the fonts of the parts its characters are drawn in), that aren't available as named: missing (the family is unknown and the fallback family stands in) or substitute (the family is there but not the style; resolved names the stand-in), as text.fonts says. CSS generic families such as sans-serif and names longer than 256 bytes are left out. fontsNextToDocument: the Fonts folder next to the saved document (File › Package writes it), when there is one and a search may start there (not in another app's folders, such as a mail app's attachments)",
+            "{} → {fonts: [{family, style, status: missing|substitute, resolved: {family, style}}] (sorted by name; at most 1000), count, fontsNextToDocument?} the fonts the active document's type uses, in its layers, its symbols, its patterns and its graph designs, opacity masks included (for type in a composite font, the fonts of the parts its characters are drawn in), that aren't available as named: missing (the family is unknown and the fallback family stands in) or substitute (the family is there but not the style; resolved names the stand-in), as text.fonts says. CSS generic families such as sans-serif and names longer than 256 bytes are left out. fontsNextToDocument: the Fonts folder next to the saved document (File › Package writes it), when there is one and a search may start there (not in another app's folders, such as a mail app's attachments)",
             has_doc,
             missing
         ),
@@ -115,7 +115,7 @@ pub(crate) fn may_copy(face: &FontFace) -> bool {
     }
 }
 
-/// The fonts the type of `d` uses, in its layers, symbols and patterns, opacity masks included (a composite font's parts, those
+/// The fonts the type of `d` uses, in its layers, symbols, patterns and graph designs, opacity masks included (a composite font's parts, those
 /// its characters are drawn in, in place of its name), that aren't available as named (sorted by family and style, each once whatever version its type names; at most 1000). CSS generic families such as `sans-serif`
 /// ([`vectorcraft_text::GENERIC_FAMILIES`]) and names longer than 256 bytes are left out. The composite fonts are those of `d`,
 /// also when another document is in front.
@@ -141,7 +141,7 @@ pub fn missing_fonts(d: &Document) -> Vec<MissingFont> {
         .collect()
 }
 
-/// Whether type of `d` is set in one of the `styles` of `family`, in its layers, symbols and patterns, opacity masks and
+/// Whether type of `d` is set in one of the `styles` of `family`, in its layers, symbols, patterns and graph designs, opacity masks and
 /// the parts of composite fonts included. Letter case makes no difference. Type can name the font by any name that gives
 /// exactly that font, such as its PostScript name. Type of another style that the font stands in for is not counted.
 pub fn uses_font(d: &Document, family: &str, styles: &[impl AsRef<str>]) -> bool {

@@ -389,7 +389,7 @@ fn the_dialogs_own_rows_and_settings_get_no_unused_option_notes() {
     })
     .collect();
     set(&mut app, "formats", json!(rows));
-    let p = export_for_screens::params(&app, &values(&app)).unwrap();
+    let p = export_for_screens::params(&app, &values(&app)).unwrap().pictures.unwrap();
     let r = app.session.execute("document.exportForScreens", &p).unwrap();
     let unused: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("was not used")).collect();
     assert!(unused.is_empty(), "{unused:?}");
@@ -1378,7 +1378,7 @@ impl Window {
     }
 
     /// Clicks the control of `role` named `label`.
-    fn press(&mut self, app: &mut VectorcraftApp, label: &str, role: Role) {
+    pub(super) fn press(&mut self, app: &mut VectorcraftApp, label: &str, role: Role) {
         let at = self.at(app, label, role);
         self.click(app, at);
         self.run(app, vec![]);
@@ -1706,7 +1706,7 @@ fn saved_keys_no_longer_read_are_left_out_of_the_dialog_s_export() {
     std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().doc).export_settings = saved;
     let folder = temp_folder("stale");
     let check = |app: &VectorcraftApp, fields: &Map<String, Value>| {
-        let p = export_for_screens::params(app, fields).unwrap();
+        let p = export_for_screens::params(app, fields).unwrap().pictures.unwrap();
         app.session.check_params("document.exportForScreens", &p).unwrap_or_else(|e| panic!("{e}: {p}"));
         p
     };
@@ -1734,7 +1734,7 @@ fn an_applied_preset_keeps_its_item_folders() {
         let mut f = values(&app);
         screen_formats::apply_preset(&mut f, &preset(&mut app, "Items")).unwrap();
         f.insert("folder".into(), json!("out"));
-        let p = export_for_screens::params(&app, &f).unwrap();
+        let p = export_for_screens::params(&app, &f).unwrap().pictures.unwrap();
         assert_eq!(p["folders"], json!(mode), "exported");
         screen_formats::preset_pick(&mut app, &mut f, PresetPick::Save("Items".into()));
         let saved = app.session.prefs.screen_export_presets.iter().find(|p| p.name == "Items").unwrap_or_else(|| panic!("{}", app.ui.status));

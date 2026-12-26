@@ -7,9 +7,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData};
+use vectorcraft_color::Paint;
 use vectorcraft_doc::{Document, Effect, Knockout, Node, NodeId, NodeKind};
 use vectorcraft_render::effects;
-use vectorcraft_render::effects::trap::{TrapFailure, TrapOptions, TrapPiece, TrapSource, trap_appearance, try_traps_between};
+use vectorcraft_render::effects::trap::{TrapFailure, TrapOptions, TrapPiece, TrapSource, can_trap, top_fill, trap_appearance, try_traps_between};
 
 use super::{
     Clip, EngineError, Result, UNITE_RUN_PRECISION, add_clip_paint, changes_members_look, clip_region, clipped, leaves, node_path,
@@ -64,6 +65,27 @@ fn stay_outside(n: &Node) -> bool {
         || n.knockout == Knockout::On
         || (!n.clips() && n.appearance.items.iter().any(effects::paints))
         || n.appearance.effects.iter().any(reshapes)
+}
+
+/// The fill of shape `n` as Trap takes it: its [`top_fill`], in document space (type keeps the
+/// place of its gradients and patterns in its own). A gradient is fixed to its place on the whole
+/// shape, whose outline is `path`, so it stays there where a clipping path cuts the shape.
+fn trap_fill(n: &Node, path: &PathData) -> Paint {
+    let mut paint = top_fill(&style_of(n).appearance);
+    match (&n.kind, &mut paint) {
+        (NodeKind::Text(t), Paint::Gradient(g)) => {
+            g.pin(t.local_bounds());
+            g.transform(t.xf);
+        }
+        (NodeKind::Text(t), Paint::Pattern { xf, .. }) => *xf = t.xf * *xf,
+        (_, Paint::Gradient(g)) => {
+            if let Some(bounds) = path.bounds() {
+                g.pin(bounds);
+            }
+        }
+        _ => {}
+    }
+    paint
 }
 
 /// An object that gives shapes to trap, or that lies among those that do.
@@ -253,13 +275,14 @@ impl TrapArt {
         let mut regions = Regions::new();
         for (i, (shape, _)) in self.shapes.iter().enumerate() {
             let Some(whole) = node_path(shape) else { continue };
+            let fill = trap_fill(shape, &whole.0);
             let place = self.place(i);
             let clips = place.iter().enumerate().map(|(depth, s)| (Some(*s), depth + 1));
             for (clip, below) in [(None, 0)].into_iter().chain(clips) {
                 let Some(scope) = scopes.get_mut(&clip) else { continue };
                 let (path, rule) = self.cut(whole.clone(), place.get(below..).unwrap_or_default(), &mut regions)?;
                 if !path.is_empty() {
-                    scope.sources.push(TrapSource { path, rule, fill: style_of(shape).appearance.fill_paint() });
+                    scope.sources.push(TrapSource { path, rule, fill: fill.clone() });
                     scope.shapes.push(i);
                 }
             }
@@ -287,10 +310,10 @@ impl TrapArt {
         }
     }
 
-    /// How many of the shapes in `scopes` have a solid color.
-    pub(super) fn solid(scopes: &[Scope]) -> usize {
-        let solid = |s: &Scope| s.shapes.iter().zip(&s.sources).filter(|(_, s)| s.fill.color().is_some()).map(|(i, _)| *i).collect::<Vec<_>>();
-        scopes.iter().flat_map(solid).collect::<BTreeSet<_>>().len()
+    /// How many of the shapes in `scopes` have a fill that [`can_trap`].
+    pub(super) fn able(scopes: &[Scope]) -> usize {
+        let able = |s: &Scope| s.shapes.iter().zip(&s.sources).filter(|(_, s)| can_trap(&s.fill)).map(|(i, _)| *i).collect::<Vec<_>>();
+        scopes.iter().flat_map(able).collect::<BTreeSet<_>>().len()
     }
 
     /// The traps between the shapes in `scopes`, `from` and `into` being places in `shapes`. One
@@ -341,7 +364,7 @@ impl TrapArt {
             let opacity: f64 = outside.iter().filter_map(|s| self.steps.get(*s)).map(|s| s.opacity).product();
             paint_holders.extend(around.iter().filter_map(|s| self.steps.get(*s)).filter(|s| s.clip_paint).map(|s| s.id));
             let mut n = shape_node(d, piece.path, None);
-            n.appearance = trap_appearance(piece.paint).into();
+            n.appearance = trap_appearance(piece.paint, piece.opacity).into();
             n.opacity = opacity as f32;
             above.entry(Reverse(around.len())).or_default().entry(anchor).or_default().push(Arc::new(n));
         }
