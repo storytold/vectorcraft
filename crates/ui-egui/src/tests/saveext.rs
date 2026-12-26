@@ -465,6 +465,9 @@ fn assert_asks_about_a_file_created_meanwhile(tag: &str, cmd: &str, typed: &str,
         let path = dialog_path(&app).expect("the options dialog is open");
         std::fs::write(&path, b"another program's file").unwrap();
         answer_top(&mut app, &[], true);
+        // An export asks while its options dialog closes, so the question opens in the next frame.
+        let ctx = app.ui_ctx.clone().expect("a window context");
+        picks::draw_dialogs(&mut app, &ctx);
         assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(vec![path.clone()]), "{cmd} {typed}");
         assert_eq!(std::fs::read(&path).unwrap(), b"another program's file", "{cmd} {typed}: nothing is written while it asks");
         answer_replace(&mut app, proceed);

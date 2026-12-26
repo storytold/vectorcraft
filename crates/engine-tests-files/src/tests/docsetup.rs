@@ -311,6 +311,8 @@ fn smart_punctuation_uses_the_document_quotes() {
 #[test]
 fn an_apostrophe_between_letters_is_set_as_one_in_every_document_language() {
     let mut s = session();
+    // New type starts empty, so Undo of the typing leaves no text.
+    s.prefs.placeholder_text = false;
     s.execute("document.setup", &json!({"language": "Ukrainian"})).unwrap();
     let id = type_at(&mut s, 50.0, 50.0, &["'", "б", "у", "р", "'", "я", "н", "'"]);
     assert_eq!(text(&s, id).plain_text(), "„бур’ян“");

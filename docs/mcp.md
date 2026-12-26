@@ -453,7 +453,8 @@ Global Edit is active, or the font uses a saved character sequence. It adds at m
 at a time.
 `document.selectionCharacterOrder` accepts the optional `ids` and returns
 `objects` in reading order, each with its `id`, `name`, `row` and `bounds`,
-without changing the document.
+without changing the document. An object listed with a group that holds it is
+part of the group's character.
 
 Use **Assign glyph artboards** to map selected artboards to characters in
 document order. Enter one character per artboard. If the drawing has a

@@ -2832,7 +2832,9 @@ fn recovering_updates_a_link_and_reports_its_unusable_cmyk_profile() {
     use vectorcraft_engine::cmd::recovery::MemoryStore;
     let _g = settings();
     let _reset = ColorSettingsReset { profile: None, paths: vec![] };
-    let image = fresh_dir("unusable-cmyk-recovered").join("magenta.tif");
+    // The folder is removed when `dir` is dropped.
+    let dir = fresh_dir("unusable-cmyk-recovered");
+    let image = dir.join("magenta.tif");
     let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
     std::fs::write(&image, cmyk_tiff(300, [0, 255, 0, 0], Some(&icc))).unwrap();
     let store = std::sync::Arc::new(MemoryStore::default());

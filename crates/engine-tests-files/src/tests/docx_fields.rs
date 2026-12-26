@@ -154,12 +154,13 @@ fn a_field_begins_in_a_cell_that_is_left_out() {
     assert_left_out(&read, &around, &after, ("a", "result after"));
 }
 
-/// A field without an end has no part in how another field, which begins in a merged cell, is read.
+/// A field without an end has no part in how another field, which begins in a merged cell, is read. It is no
+/// field, so its own text, the word `code`, is placed.
 #[test]
 fn a_field_without_an_end_changes_no_field_of_a_cell_that_is_left_out() {
     let left = paragraph(&begin());
-    let after = [words("co"), result("de"), words(" after"), begin(), words(" more")].concat();
-    assert_merged(&words("a"), &left, &after, ("a", "de after more"));
+    let after = [words("co"), result("de"), words(" after "), begin(), words(" more")].concat();
+    assert_merged(&words("a"), &left, &after, ("a", "de after code more"));
 }
 
 /// The characters of a field that is in two deleted rows are its own where as many fields are open as are

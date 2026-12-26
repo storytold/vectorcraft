@@ -1826,7 +1826,10 @@ fn a_location_gesture_keeps_a_neighbor_changed_while_it_runs() {
 /// The Color chip opens the stop a Location scrub is moving, even when it is activated before the scrub ends.
 #[test]
 fn the_color_chip_opens_the_stop_a_location_scrub_moves() {
-    let mut rig = rig_with_stop(&four_stops(), 1);
+    // The popover opens, and selects its stop, only in an app with a window.
+    let mut app = crate::testing::windowed(app(json!({"gradient": {"stops": four_stops()}})));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let mut rig = Rig::new(app);
     let at = rig.at("Location");
     rig.fixture.drag_hold_at(at, vec2(40.0, 0.0));
     let chip = rig.target("Edit the stop");

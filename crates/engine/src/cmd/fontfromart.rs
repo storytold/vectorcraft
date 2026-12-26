@@ -40,7 +40,7 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             "Order of Selected Characters",
             [],
             None,
-            "{ids?} lists the objects document.addSelectionAsCharacters would make into characters, in reading order: rows from top to bottom, and from left to right in a row. Without ids it reads the selected objects. A group is one character. It refuses the same objects as that command and leaves the document as it was → {objects: [{id, name, row, bounds: [x, y, width, height]}]}",
+            "{ids?} lists the objects document.addSelectionAsCharacters would make into characters, in reading order: rows from top to bottom, and from left to right in a row. Without ids it reads the selected objects. A group is one character, and an object listed with a group that holds it is part of that character. It refuses the same objects as that command and leaves the document as it was → {objects: [{id, name, row, bounds: [x, y, width, height]}]}",
             has_doc,
             order_command
         ),
@@ -312,12 +312,16 @@ fn check_characters(characters: &[char], objects: usize, mapped: &[(char, usize)
 }
 
 /// The objects `p` gives as `ids`, else the selected ones, in reading order. Every one can become a character.
+/// [`ORDER`] reads `ids` as it reads those objects selected: one inside another one belongs to that one's
+/// character. [`ADD`] gives each of them the character at its place in the list, so it refuses such a list.
 fn art(session: &Session, p: &Value, cmd: &str) -> Result<Vec<ArtItem>> {
     if given(p, "ids").is_none() {
         return characters_of(session, edit::selected_roots(session)?, cmd);
     }
     let ids = checked_ids_param(session, p, "ids", cmd)?;
-    if edit::outermost_once(&session.doc()?.doc, ids.clone()).len() != ids.len() {
+    let listed = ids.len();
+    let ids = edit::outermost_once(&session.doc()?.doc, ids);
+    if cmd == ADD && ids.len() != listed {
         return Err(bad(cmd, "List each object once, and no object inside another one."));
     }
     characters_of(session, ids, cmd)

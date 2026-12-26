@@ -360,6 +360,8 @@ fn the_panes_follow_the_page_view() {
     let dir = vectorcraft_testkit::TempDir::new("sfw-output-panes");
     let (mut app, _) = app(&dir, false);
     app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 60, "height": 40})).unwrap();
+    // Slices are cut at the 60-point artboard until Clip to Artboard is off.
+    app.run("object.slice.clipToArtboard", json!({"on": false})).unwrap();
     app.run("object.slice.create", json!({"x": 0, "y": 0, "width": 200, "height": 40})).unwrap();
     app.run("webExport.settings", json!({"output": "html", "clipToArtboard": false})).unwrap();
     app.run("file.saveForWeb", json!({})).unwrap();
