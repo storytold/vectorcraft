@@ -1511,7 +1511,8 @@ fn a_graph_saves_its_fold_angles_and_band_appearance() {
 fn a_kept_fold_angle_out_of_range_is_not_drawn() {
     let (mut s, id) = creased("column");
     s.edit("angles", |d, _| {
-        let g = d.node_mut(id).unwrap().extras_mut().graph.as_deref_mut().unwrap();
+        let mut extras = d.node_mut(id).unwrap().extras_mut();
+        let g = extras.graph.as_deref_mut().unwrap();
         g.series_paints[0].fold_angle = Some(500.0);
         g.label_styles.axis_fold_angle = Some(-400.0);
         Ok(())
