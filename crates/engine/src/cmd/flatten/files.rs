@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use vectorcraft_doc::MAX_INLINE_DEPTH;
 use vectorcraft_doc::placed_document::MAX_DEPTH;
 use vectorcraft_doc::symbol_overrides::dynamic_art;
 
@@ -43,21 +44,26 @@ pub(super) struct Holds {
     pub(super) live_strokes_with_text: bool,
 }
 
-/// What the symbols of one document hold, by name. An instance that changes strokes of its symbol
-/// has an entry of its own, with its id.
-type Symbols = HashMap<(String, Option<NodeId>), Holds>;
+/// What the symbols of one document hold, by name and by how many inline graphics they are shown
+/// inside ([`Files::inline`]). An instance that changes strokes of its symbol has an entry of its
+/// own, with its id.
+type Symbols = HashMap<(String, Option<NodeId>, u32), Holds>;
 
 /// The placed documents one flattening looks at and replaces by their art.
 pub(super) struct Files {
     /// What each file read holds, by its key, its path (one copy of a file can be missing where
-    /// another is there) and by how many files it was looked at inside: at [`MAX_DEPTH`], the files
-    /// in it are not looked at.
-    placed: HashMap<(String, String, usize), Holds>,
+    /// another is there) and by how many files and inline graphics it was looked at inside: at
+    /// [`MAX_DEPTH`], the files in it are not looked at, and at [`MAX_INLINE_DEPTH`], the inline
+    /// graphics in it are not.
+    placed: HashMap<(String, String, usize, u32), Holds>,
     /// What each of the document's symbols that a file's art shows holds, by how many files that art
     /// is in.
     symbols: HashMap<usize, Symbols>,
     /// How many files are being looked at inside one another.
     depth: usize,
+    /// How many inline graphics are being looked at inside one another, those of the files around
+    /// included: at [`MAX_INLINE_DEPTH`], those in them do not draw and are not looked at.
+    inline: u32,
     /// The placed documents replaced by their art, each with the keys of the files it was in and
     /// its own.
     opened: HashMap<NodeId, Vec<String>>,
@@ -73,6 +79,7 @@ impl Files {
             placed: HashMap::new(),
             symbols: HashMap::new(),
             depth: 0,
+            inline: 0,
             opened: HashMap::new(),
             stay: HashSet::new(),
             left: MAX_EXPAND_NODES as u64,
@@ -112,7 +119,7 @@ impl Files {
         if self.depth >= MAX_DEPTH || p.art_xf(p.natural()).is_none() {
             return Holds::default();
         }
-        let at = (p.key.clone(), p.link.path.clone(), self.depth);
+        let at = (p.key.clone(), p.link.path.clone(), self.depth, self.inline);
         if let Some(h) = self.placed.get(&at) {
             return *h;
         }
@@ -158,7 +165,7 @@ impl Files {
     /// hold. Such an instance stays as it is.
     fn instance_in(&mut self, d: &Document, n: &Node, name: &str, known: &mut Symbols) -> Holds {
         let h = self.symbol_in(d, n, name, known);
-        if h != Holds::default() && expands_as_drawn(n) && places_files(d, n, &mut HashSet::new()) {
+        if h != Holds::default() && expands_as_drawn(n) && places_files(d, n) {
             // The type and strokes can also be the symbol's own: then the warning still says that
             // art stays.
             let unread = self.files_with_art(d, n, false, &mut HashMap::new()).max(1);
@@ -179,7 +186,7 @@ impl Files {
     /// instance adds to it or takes from it.
     fn symbol_in(&mut self, d: &Document, n: &Node, name: &str, known: &mut Symbols) -> Holds {
         let restroked = n.extras().symbol_overrides.iter().any(|o| o.stroke.is_some());
-        let key = (name.to_owned(), restroked.then_some(n.id));
+        let key = (name.to_owned(), restroked.then_some(n.id), self.inline);
         if let Some(h) = known.get(&key) {
             return *h;
         }
@@ -200,15 +207,19 @@ impl Files {
     /// How many placed documents whose files hold type or strokes, or can't be read, are in `n`, art
     /// of `d`, with those in its symbols, its opacity masks and the inline graphics of its type.
     /// Hidden ones count, as they do outside symbols, and those in a clipping path (`clipping`: `n`
-    /// is in one) do not. `known`: how many are in the symbols of `d`, by name.
-    fn files_with_art(&mut self, d: &Document, n: &Node, clipping: bool, known: &mut HashMap<String, usize>) -> usize {
+    /// is in one) do not. `known`: how many are in the symbols of `d`, by name and by how many inline
+    /// graphics they are shown inside.
+    fn files_with_art(&mut self, d: &Document, n: &Node, clipping: bool, known: &mut HashMap<(String, u32), usize>) -> usize {
         let clipping = clipping || n.is_clipping_path();
         let mut count = match &n.kind {
             NodeKind::PlacedDocument(p) if !clipping => usize::from(self.placed(d, p) != Holds::default()),
             NodeKind::SymbolInstance { symbol, .. } if !clipping => self.files_in_symbol(d, symbol, known),
-            NodeKind::Text(t) if !clipping => {
+            NodeKind::Text(t) if !clipping && self.inline < MAX_INLINE_DEPTH => {
+                self.inline += 1;
                 let inline = t.runs.iter().filter_map(|r| r.inline.as_ref());
-                inline.fold(0, |sum: usize, i| sum.saturating_add(self.files_in_symbol(d, &i.symbol, known)))
+                let count = inline.fold(0, |sum: usize, i| sum.saturating_add(self.files_in_symbol(d, &i.symbol, known)));
+                self.inline -= 1;
+                count
             }
             _ => 0,
         };
@@ -221,13 +232,14 @@ impl Files {
         count
     }
 
-    fn files_in_symbol(&mut self, d: &Document, name: &str, known: &mut HashMap<String, usize>) -> usize {
-        if let Some(count) = known.get(name) {
+    fn files_in_symbol(&mut self, d: &Document, name: &str, known: &mut HashMap<(String, u32), usize>) -> usize {
+        let key = (name.to_owned(), self.inline);
+        if let Some(count) = known.get(&key) {
             return *count;
         }
-        known.insert(name.to_owned(), 0);
+        known.insert(key.clone(), 0);
         let count = d.symbols.iter().find(|s| s.name == name).map_or(0, |s| self.files_with_art(d, &s.art, false, known));
-        known.insert(name.to_owned(), count);
+        known.insert(key, count);
         count
     }
 
@@ -246,9 +258,13 @@ impl Files {
                 (h.text, h.any_text) = (true, true);
                 let frame = t.type_path_appearance().is_some_and(paints_stroke);
                 h.text_strokes |= frame || paints_stroke(&n.appearance) || t.runs.iter().any(|r| r.style.has_stroke());
-                for inline in t.runs.iter().filter_map(|r| r.inline.as_ref()) {
-                    let graphic = self.symbol_in(d, n, &inline.symbol, symbols);
-                    h.text_strokes |= graphic.any_strokes || graphic.text_strokes || graphic.live_strokes_with_text;
+                if self.inline < MAX_INLINE_DEPTH {
+                    self.inline += 1;
+                    for inline in t.runs.iter().filter_map(|r| r.inline.as_ref()) {
+                        let graphic = self.symbol_in(d, n, &inline.symbol, symbols);
+                        h.text_strokes |= graphic.any_strokes || graphic.text_strokes || graphic.live_strokes_with_text;
+                    }
+                    self.inline -= 1;
                 }
                 return;
             }
@@ -315,23 +331,28 @@ impl Files {
     }
 }
 
-/// Whether `art` of `d`, or a symbol in it that is not in `seen`, holds a placed document, in its
-/// opacity masks and the inline graphics of its type too.
-fn places_files(d: &Document, art: &Node, seen: &mut HashSet<String>) -> bool {
-    fn in_symbol(d: &Document, name: &str, seen: &mut HashSet<String>) -> bool {
-        seen.insert(name.to_owned()) && d.symbols.iter().find(|s| s.name == name).is_some_and(|s| places_files(d, &s.art, seen))
+/// Whether `art` of `d`, or a symbol in it, holds a placed document, in its opacity masks and the
+/// inline graphics of its type too. Without recursion through the symbols: nothing limits how many
+/// inline graphics a document has inside one another.
+fn places_files(d: &Document, art: &Node) -> bool {
+    let (mut seen, mut names, mut next) = (HashSet::new(), vec![], Some(art));
+    while let Some(art) = next {
+        let (mut found, mut used) = (false, vec![]);
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| match &n.kind {
+            NodeKind::PlacedDocument(_) => found = true,
+            NodeKind::SymbolInstance { symbol, .. } => used.push(symbol.as_str()),
+            NodeKind::Text(t) => used.extend(t.runs.iter().filter_map(|r| Some(r.inline.as_ref()?.symbol.as_str()))),
+            _ => {}
+        });
+        if found {
+            return true;
+        }
+        // The first symbol used is looked into first, with all it uses.
+        names.extend(used.into_iter().rev());
+        let mut unseen = std::iter::from_fn(|| names.pop()).filter(|name| seen.insert(*name));
+        next = unseen.find_map(|name| d.symbols.iter().find(|s| s.name == name)).map(|s| &*s.art);
     }
-    let mut found = false;
-    vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
-        found = found
-            || match &n.kind {
-                NodeKind::PlacedDocument(_) => true,
-                NodeKind::SymbolInstance { symbol, .. } => in_symbol(d, symbol, seen),
-                NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|i| in_symbol(d, &i.symbol, seen)),
-                _ => false,
-            };
-    });
-    found
+    false
 }
 
 /// Whether the box of object `id` of `d` is measured, and no object on the way would draw an
@@ -401,10 +422,10 @@ pub(crate) fn live_instance_warning(text: bool, strokes: bool) -> Option<String>
 mod tests {
     use std::sync::Arc;
 
-    use craft_geom::{Affine, Rect, shapes};
+    use craft_geom::{Affine, Point, Rect, shapes};
     use serde_json::json;
     use vectorcraft_color::Paint;
-    use vectorcraft_doc::{Appearance, Effect, Symbol};
+    use vectorcraft_doc::{Appearance, CharStyle, Effect, InlineArt, Symbol, TextObject, TextRun};
 
     use super::super::FlattenOptions;
     use super::super::apply::{LeftArt, apply, plan};
@@ -653,6 +674,41 @@ mod tests {
         assert!(files.placed_within(d, p, None).text, "the deepest file read");
         files.opened.insert(NodeId(1), vec!["around".into()]);
         assert!(!files.placed_within(d, p, Some(NodeId(1))).text, "too deep in an opened file");
+    }
+
+    /// Inline graphics are looked into as deep as they draw, also in type whose graphics go so deep
+    /// that looking at them all would run out of stack.
+    #[test]
+    fn inline_graphics_are_looked_into_as_deep_as_they_draw() {
+        let dir = Folder::new("flatten-files-inline");
+        let (mut linked, id) = linked_frame(&dir.file("frame.vectorcraft"), "flatten-files-inline");
+        let link = linked.remove(id).unwrap();
+        let type_with = |d: &mut Document, graphic: usize| {
+            let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+            t.runs = vec![TextRun::inline(InlineArt::new(graphic.to_string()), CharStyle::default())];
+            Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))
+        };
+        let drawn = MAX_INLINE_DEPTH as usize;
+        for (graphics, looked_at) in [(1, true), (drawn, true), (drawn + 1, false), (10_000, false)] {
+            // Each graphic holds type with the next one, and the last one is the link.
+            let mut d = linked.clone();
+            let mut symbols = vec![];
+            for i in 1..graphics {
+                let art = Arc::new(type_with(&mut d, i));
+                symbols.push(Symbol { dynamic: false, name: (i - 1).to_string(), art });
+            }
+            symbols.push(Symbol { dynamic: false, name: (graphics - 1).to_string(), art: link.clone() });
+            d.symbols.extend(symbols);
+            let n = type_with(&mut d, 0);
+
+            let (mut files, mut holds) = (Files::new(), Holds::default());
+            files.art(&d, &n, (true, false), &mut HashMap::new(), &mut holds);
+            assert_eq!(holds.text_strokes, looked_at, "the strokes of the link in {graphics} graphics");
+            let count = files.files_with_art(&d, &n, false, &mut HashMap::new());
+            assert_eq!(count, usize::from(looked_at), "the links in {graphics} graphics");
+            assert_eq!(files.inline, 0);
+            assert!(places_files(&d, &n), "{graphics} graphics");
+        }
     }
 
     #[test]
