@@ -7248,12 +7248,15 @@ change anything outside the documents: `script.*` except `script.check`, `plugin
 ([object filters in scripts](plugins.md#object-filters-in-scripts)), `prefs.*`, `actionSet.*`,
 `shortcutSet.*`, `help.*`, `print.*`, `library.*`, `importMatches.*`, `edit.undoGroup.*`, `file.recovery.*`,
 `stroke.widthProfile.*`, `proof.*` (Language packs), `history.*` (History panel bookmarks), saving, importing or deleting a preset, `text.addFontFiles`, `text.findFontFiles`,
-`text.rescanFonts`, `text.useDocumentFonts`, `document.installFont`, `document.removeInstalledFont`, `links.findFiles`, `file.place.queue`,
+`text.rescanFonts`, `text.useDocumentFonts`, `text.spelling.addWord`, `text.spelling.removeWord`, `text.spelling.changeWord`,
+`text.spelling.editDictionary`, `text.spelling.importDictionary` without `preview: true`, `material.library.save`, `material.library.remove`,
+`document.installFont`, `document.removeInstalledFont`, `links.findFiles`, `file.place.queue`,
 `color.loadProfile`, `color.removeProfile`, `file.print`, `view.proofSetup`, `view.proofSetup.save`, `view.proofSetup.load`, `view.proofColors`, `view.overprintPreview` and
 `view.separationsPreview`. It also cannot run
 `edit.clearHistory`: a run keeps each document's undo steps from before it and adds one. It cannot ask `swatch.new`
-for a library with `addToLibrary` or `newLibrary`, since that changes the library. Calling one of these throws
-an error. With Data Recovery off for complex documents, a run in the web build does not start while a complex document
+for a library with `addToLibrary` or `newLibrary`, since that changes the library, and it can read the color settings
+with `edit.colorSettings` but not change them. Calling one of these throws an error.
+With Data Recovery off for complex documents, a run in the web build does not start while a complex document
 has unsaved changes.
 
 #### Create a numbered grid

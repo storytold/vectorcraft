@@ -201,6 +201,12 @@ pub fn refused_to_scripts(id: &str) -> bool {
         "text.findFontFiles",
         "text.rescanFonts",
         "text.useDocumentFonts",
+        "text.spelling.addWord",
+        "text.spelling.removeWord",
+        "text.spelling.changeWord",
+        "text.spelling.editDictionary",
+        "material.library.save",
+        "material.library.remove",
         "document.installFont",
         "document.removeInstalledFont",
         "links.findFiles",
@@ -220,7 +226,22 @@ pub fn refused_to_scripts(id: &str) -> bool {
     !ALLOWED.contains(&id) && (saved_preset || PREFIXES.iter().any(|p| id.starts_with(p)) || IDS.contains(&id))
 }
 
-/// The error for a script's command that [`refused_to_scripts`] names.
+/// Whether a script may not run the command `id` with `params`: one [`refused_to_scripts`] names, or
+/// one that only reads what is outside the documents with some params and changes it with these:
+/// `edit.colorSettings` given a setting, and `text.spelling.importDictionary` without `preview`. A
+/// null setting changes nothing: a saved step reads it as left out, and other calls refuse it. The
+/// same goes for a key that the command's params description does not name.
+pub(crate) fn refused_call(id: &str, params: &Value) -> bool {
+    let is_setting = |key: &str| crate::find_command(id).is_some_and(|spec| cmd::params::takes_key(spec.params, key));
+    refused_to_scripts(id)
+        || match id {
+            "edit.colorSettings" => params.as_object().is_some_and(|p| p.iter().any(|(key, v)| !v.is_null() && is_setting(key))),
+            "text.spelling.importDictionary" => params["preview"] != true,
+            _ => false,
+        }
+}
+
+/// The error for a script's command that [`refused_call`] refuses.
 pub(crate) fn refused_text(id: &str) -> String {
     format!("a script cannot run `{id}`")
 }
