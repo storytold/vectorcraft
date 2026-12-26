@@ -14954,6 +14954,10 @@ member makes stay joined, so a straight drag through that hole can leave the who
 still cut the member where they split off a piece of their own.
 Splitting the isolated root path into sibling pieces ends that path’s isolation so all selected pieces remain editable.
 
+`path.lineCut` and `path.rectCut` keep the pieces of earlier cuts apart in a key of a blend and in a compound clipping
+path, which hold all their pieces in one object. A Line Cut along the edge of an earlier cut can still split
+other selected art that it crosses. When the line splits nothing, the command changes nothing and adds no undo step.
+
 `path.freehand`, `brush.freehand`, `path.knife`, `path.eraseRegion`, `path.eraseSegments`, `path.smoothRegion`,
 `path.joinScrub` and `path.blob` refuse a pen `pressure` outside 0 to 1, a `tiltX` or `tiltY` outside -90 to 90, a
 `rotation` outside 0 to 360 and a stylus `wheel` outside 0 to 1 with an error such as
