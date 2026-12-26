@@ -175,6 +175,12 @@ fn a_tint_swatch_and_a_long_named_ink_keep_their_names_and_plates() {
     }
 }
 
+/// The page's ink of a default swatch's name is in that swatch's color group, and keeps its plate too.
+#[test]
+fn a_tint_swatch_named_like_a_default_swatch_in_a_group_keeps_its_plate() {
+    a_tint_swatch_and_a_long_named_ink_come_back("Bright Red", "Leaf Ink");
+}
+
 /// `tint` is the name of the spot swatch that tints another one.
 fn a_tint_swatch_and_a_long_named_ink_come_back(tint: &str, long: &str) {
     let read = page_with_a_tint_swatch(tint, long, 0);
@@ -207,6 +213,9 @@ fn page_with_a_tint_swatch(tint: &str, other: &str, more: usize) -> Imported {
     });
     let base = Paint::Solid { color: GOLD.tinted(0.5), swatch: Some("Gold Ink".into()), tint: 0.5 };
     let tint_swatch = Swatch { name: tint.into(), paint: base, global: true, spot: true };
+    for group in d.swatch_groups.iter_mut() {
+        group.swatches.retain(|s| s.name != tint);
+    }
     d.swatches.extend((0..more).map(|i| spot_swatch(&format!("Unused {i}"), LEAF)));
     d.swatches.extend([spot_swatch("Gold Ink", GOLD), tint_swatch, spot_swatch(other, LEAF)]);
     let options = opts(&d);

@@ -1281,6 +1281,9 @@ fn shortened_inks_returns_none_for_our_header_with_an_unreadable_custom_color_na
     let full = "v".repeat(128);
     let header = format!("%!PS-Adobe-3.0\n%%Creator: {creator}\n%%CMYKCustomColor: 1 0 0 0 ({unreadable})\n%%+ 0 1 0 0 ({full})\n%%EndComments\n");
     assert!(super::shortened_inks(header.as_bytes(), NameEncoding::default(), NameLimit::POSTSCRIPT).is_none());
+    // The file ends in the name, after a full line.
+    let cut = format!("%!PS-Adobe-3.0\n%%Creator: {creator}\n%%CMYKCustomColor: 1 0 0 0 ({}", "v".repeat(227));
+    assert_eq!(super::shortened_inks(cut.as_bytes(), NameEncoding::default(), NameLimit::POSTSCRIPT), None);
 }
 
 /// Gradient and pattern names past 1,024 bytes are shortened in the definitions, the palette and the
@@ -4071,6 +4074,10 @@ fn header_strings_without_an_end_are_left_out() {
         let read: Vec<&str> = r.doc.swatches.iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect();
         assert_eq!(read, ["Ink C", "Ink D"], "{} bytes", header.len());
     }
+    // Another comment ends the colors: the line after it is not one of them.
+    let header = format!("{open}%%Title: (Art)\n%%+ 0 0 1 0 (Of the title)\n");
+    let r = read(stream_with_header(&header, &square).as_bytes()).unwrap();
+    assert_eq!(r.doc.swatch("Of the title"), None);
     // The next color of a full line, whether the line's string ends or not.
     let closed = format!("%%CMYKCustomColor: 0 1 0 0 ({})\n", "n".repeat(226));
     for line in [closed, open] {

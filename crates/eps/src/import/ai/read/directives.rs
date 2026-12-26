@@ -1488,6 +1488,22 @@ pub(super) fn symbol_registration(v: f64) -> Option<SymbolRegistration> {
 mod tests {
     use super::*;
 
+    /// A header string that no line ends takes [`MAX_OPEN`] bytes at most, however many lines go on
+    /// with it.
+    #[test]
+    fn an_open_header_string_keeps_a_limited_length() {
+        let mut reader = Reader::new(b"");
+        reader.string_comment(format!("%CMYKCustomColor: 0 1 0 0 ({}", "n".repeat(227)).as_bytes(), None);
+        let more = format!("%+ {}", "n".repeat(251));
+        let kept = |reader: &Reader<'_>| reader.open_comment.as_ref().map(|open| open.text.len());
+        reader.string_comment(more.as_bytes(), None);
+        assert_eq!(kept(&reader), Some(" 0 1 0 0 (".len() + 227 + 251), "within the limit");
+        for _ in 0..100 {
+            reader.string_comment(more.as_bytes(), None);
+        }
+        assert_eq!(kept(&reader), Some(MAX_OPEN));
+    }
+
     #[test]
     fn postscript_strings_read_their_escapes_and_end_on_the_line() {
         assert_eq!(ps_string(b" (Ann \\(R\\) (x) \\101\\0618) (Org)").as_deref(), Some("Ann (R) (x) A18"));
