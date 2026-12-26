@@ -83,12 +83,13 @@ fn lines(outline: &BezPath, near: Rect) -> Vec<Line> {
     lines
 }
 
-/// Where the parts of `outline` start, those within `near`.
+/// Where the parts of `outline` start, those in or at the edge of `near`.
 fn starts(outline: &BezPath, near: Rect) -> Vec<Point> {
     let mut starts = vec![];
     for el in outline.elements() {
         if let PathEl::MoveTo(p) = el
-            && near.contains(*p)
+            && (near.x0..=near.x1).contains(&p.x)
+            && (near.y0..=near.y1).contains(&p.y)
         {
             starts.push(*p);
         }
@@ -141,6 +142,11 @@ mod tests {
             (left.clone(), square(8.0, 8.0, 10.0), true),
             (colon.clone(), square(0.0, 20.0, 25.0), true),
             (colon, square(0.0, 10.0, 15.0), false),
+            // Inside the other, with its outline starting at each of its corners.
+            (polygon(&[(8.0, 8.0), (12.0, 8.0), (12.0, 12.0), (8.0, 12.0)]), square(0.0, 0.0, 20.0), true),
+            (polygon(&[(12.0, 8.0), (12.0, 12.0), (8.0, 12.0), (8.0, 8.0)]), square(0.0, 0.0, 20.0), true),
+            (polygon(&[(12.0, 12.0), (8.0, 12.0), (8.0, 8.0), (12.0, 8.0)]), square(0.0, 0.0, 20.0), true),
+            (polygon(&[(8.0, 12.0), (8.0, 8.0), (12.0, 8.0), (12.0, 12.0)]), square(0.0, 0.0, 20.0), true),
         ];
         for (i, (a, b, meets)) in cases.into_iter().enumerate() {
             let (a, b) = (ink(a), ink(b));

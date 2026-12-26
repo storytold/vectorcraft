@@ -336,8 +336,9 @@ pub(crate) struct TextLine {
     /// ([`note_stroke`](Self::note_stroke)).
     strokes_over: Vec<GlyphInk>,
     /// The strokes over some characters of another line: how many characters that line has before
-    /// the first of them, without the spaces read from its gaps ([`LineStrokes::finish`]).
-    over_from: usize,
+    /// the first of them, without the spaces read from its gaps ([`LineStrokes::finish`]). `None` for
+    /// a line with all the text of its own.
+    over_from: Option<usize>,
     /// The [`letter_spacing`] of that line, so that the same gaps read as spaces here.
     letter_spacing: Option<f64>,
     /// The first of [`filled`](Self::filled) a stroke may still be drawn over: a stroke matches
@@ -495,6 +496,8 @@ impl Piece {
         if !taken {
             return false;
         }
+        // A column takes a wider step than one glyph set vertically does.
+        self.line.column = of.column;
         // The first glyph with text places the line, whatever came before it.
         if self.line.baseline.len() == 1 {
             self.glyphs.clear();
@@ -521,7 +524,7 @@ impl Piece {
         let starts = of.actual_starts.iter().skip(first).take_while(|(index, _)| *index < to);
         self.line.actual_starts = starts.filter_map(|&(index, at)| Some((index.saturating_sub(self.from), glyph(at)?))).collect();
         (self.line.file_font, self.line.has_type3) = (of.file_font, of.has_type3);
-        self.line.over_from = self.from;
+        self.line.over_from = Some(self.from);
         self.line
     }
 }
@@ -767,7 +770,11 @@ impl LineStrokes {
             if last.0 != Some(layer) {
                 last = (Some(layer), finished.len());
             }
-            let (from, opacity) = (stroke.over_from, stroke.opacity);
+            let opacity = stroke.opacity;
+            let Some(from) = stroke.over_from else {
+                finished.extend(stroke.finish());
+                continue;
+            };
             let Some((mut stroke, _, mut told)) = stroke.finish() else { continue };
             if let Some(back) = line.place(&mut stroke, from) {
                 if let Some(spacing) = &mut told.respace {
@@ -931,7 +938,7 @@ impl TextLine {
             pens: vec![],
             spans: 0,
             strokes_over: vec![],
-            over_from: 0,
+            over_from: None,
             letter_spacing: None,
             stroked: 0,
             pending: None,
@@ -1387,7 +1394,8 @@ impl TextLine {
     /// that text in the same places: [`crate::import_lines`] makes one object of the two where that
     /// looks the same. Any other has only the characters it goes over, a line for those next to each
     /// other ([`stroked_pieces`](Self::stroked_pieces)), where they can be set as this line is
-    /// ([`LineStrokes::finish`]).
+    /// ([`LineStrokes::finish`]). See-through strokes of one layer that touch across characters
+    /// without them are one object with all the text.
     ///
     /// Strokes that may touch stay in the order the file draws them: a stroke goes on the first layer
     /// at its opacity that isn't below a stroke it may reach ([`TypeStroke::reach`]). So does a stroke
@@ -1454,7 +1462,7 @@ impl TextLine {
         let first = shown_on.next().flatten();
         let strokes = match first.filter(|_| shown_on.all(|on| on == first)) {
             Some(layer) => LineStrokes { lines: vec![(layer, self.stroked_whole(&layers, layer))], of: None },
-            None => LineStrokes { lines: self.stroked_pieces(&layers), of: Some(Box::new((self.clone(), layers.clone()))) },
+            None => LineStrokes { lines: self.stroked_pieces(&layers, &inks), of: Some(Box::new((self.clone(), layers.clone()))) },
         };
         for ((look, ..), on) in self.runs.iter_mut().zip(&layers.runs) {
             if on.is_some() {
@@ -1566,22 +1574,52 @@ impl TextLine {
         line
     }
 
+    /// Which of `layers` are see-through and have strokes that touch though they aren't next to each
+    /// other: objects of their own would show through each other there. `inks` is what each run paints
+    /// ([`run_inks`](Self::run_inks)), with half the width of its stroke around it. One whose ink isn't
+    /// known counts as clear of the others.
+    fn layers_that_touch(&self, layers: &StrokeLayers, inks: &[Rect]) -> Vec<bool> {
+        let mut touch = vec![false; layers.opacities.len()];
+        // What the strokes of each layer before this run paint.
+        let mut all = vec![NOWHERE; layers.opacities.len()];
+        let painted = |look: &Look, ink: Rect| match &look.stroke {
+            Some(stroke) if ink != EVERYWHERE && ink != NOWHERE => ink.inflate(stroke.width / 2.0, stroke.width / 2.0),
+            _ => NOWHERE,
+        };
+        let runs = self.runs.iter().zip(&layers.runs).zip(inks).filter(|(((.., text), _), _)| !text.is_empty());
+        let runs: Vec<(Option<usize>, Rect)> = runs.map(|(((look, ..), on), ink)| (*on, painted(look, *ink))).collect();
+        for piece in runs.chunk_by(|a, b| a.0 == b.0) {
+            let Some(layer) = piece.first().and_then(|(on, _)| *on) else { continue };
+            let paint = piece.iter().fold(NOWHERE, |paint, (_, run)| paint.union(*run));
+            if let (Some(touch), Some(all), Some(opacity)) = (touch.get_mut(layer), all.get_mut(layer), layers.opacities.get(layer)) {
+                *touch |= *opacity < 0.999 && all.overlaps(paint);
+                *all = all.union(paint);
+            }
+        }
+        touch
+    }
+
     /// The characters next to each other whose strokes are on the same one of `layers`, as lines of
     /// those characters and those strokes alone ([`split_strokes`](Self::split_strokes)), each with its
-    /// layer, the lowest layer first. The work is in proportion to the length of the line. Whitespace
-    /// alone makes no line.
-    fn stroked_pieces(&self, layers: &StrokeLayers) -> Vec<(usize, Self)> {
+    /// layer, the lowest layer first. A layer whose strokes would show through each other so
+    /// ([`layers_that_touch`](Self::layers_that_touch)) is one line with all the text. The work is in
+    /// proportion to the length of the line. Whitespace alone makes no line.
+    fn stroked_pieces(&self, layers: &StrokeLayers, inks: &[Rect]) -> Vec<(usize, Self)> {
+        let touch = self.layers_that_touch(layers, inks);
+        let whole = |layer: usize| touch.get(layer).copied().unwrap_or(false);
         let runs = self.runs.iter().zip(&layers.runs).filter(|((.., text), _)| !text.is_empty());
         let runs: Vec<(Option<usize>, &Look, &str)> = runs.map(|((look, _, text), on)| (*on, look, text.as_str())).collect();
         let text: String = runs.iter().map(|(.., text)| *text).collect();
         let common = letter_spacing(&self.gaps, !self.drawn_spaces.is_empty(), &text);
-        let (mut lines, mut to): (Vec<(usize, Self)>, usize) = (vec![], 0);
+        let one_line = (0..layers.opacities.len()).filter(|layer| whole(*layer));
+        let mut lines: Vec<(usize, Self)> = one_line.map(|layer| (layer, self.stroked_whole(layers, layer))).collect();
+        let mut to = 0usize;
         for piece in runs.chunk_by(|a, b| a.0 == b.0) {
             let from = to;
             to = to.saturating_add(piece.iter().map(|(.., text)| text.chars().count()).sum());
             let Some(layer) = piece.first().and_then(|(on, ..)| *on) else { continue };
             let Some(opacity) = layers.opacities.get(layer).copied() else { continue };
-            if piece.iter().any(|(.., text)| !text.trim().is_empty()) {
+            if !whole(layer) && piece.iter().any(|(.., text)| !text.trim().is_empty()) {
                 let piece = self.stroked_piece(opacity, from..to, piece.iter().map(|&(_, look, text)| (look, text)));
                 lines.extend(piece.into_iter().map(|line| (layer, line)));
             }
@@ -2452,27 +2490,55 @@ pub(crate) fn keep_file_fonts(
     set_strokes_on_lines(nodes, lines);
 }
 
+/// The object `n` is, or the one it clips: type that reaches past its page is in a clip group.
+fn unclipped(n: &Node) -> &Node {
+    match &n.kind {
+        NodeKind::Group { children, clip: true } if children.len() == 2 => children.last().map_or(n, Arc::as_ref),
+        _ => n,
+    }
+}
+
+/// The type `n` is, or the type it clips ([`unclipped`]).
+fn unclipped_type(n: &mut Node) -> Option<&mut TextObject> {
+    match &mut n.kind {
+        NodeKind::Text(t) => Some(t),
+        NodeKind::Group { children, clip: true } if children.len() == 2 => match &mut Arc::make_mut(children.last_mut()?).kind {
+            NodeKind::Text(t) => Some(t),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Set the strokes over some characters of a line among `nodes`, which come right after it, where the
-/// line draws those characters now that the fonts of either are the file's ([`keep_file_fonts`]). One
-/// that can't be set so stays where the file put its glyphs.
+/// line draws those characters now that the fonts of either are the file's ([`keep_file_fonts`]),
+/// also where the line or a stroke is clipped to its page. One that can't be set so goes where the
+/// file put its glyphs.
 fn set_strokes_on_lines(nodes: &mut [Arc<Node>], lines: &HashMap<NodeId, LineFacts>) {
     let in_file_fonts = |n: &Node| matches!(&n.kind, NodeKind::Text(t) if t.file_fonts.is_some());
     let mut rest = nodes;
     while let Some((line, after)) = std::mem::take(&mut rest).split_first_mut() {
-        let count = after.iter().take_while(|n| lines.get(&n.id).is_some_and(|f| f.over == Some(line.id))).count();
+        let line = unclipped(line);
+        let count = after.iter().take_while(|n| lines.get(&unclipped(n).id).is_some_and(|f| f.over == Some(line.id))).count();
         let (strokes, others) = after.split_at_mut(count);
         rest = others;
-        if !in_file_fonts(line) && !strokes.iter().any(|n| in_file_fonts(n)) {
+        if !in_file_fonts(line) && !strokes.iter().any(|n| in_file_fonts(unclipped(n))) {
             continue;
         }
         let (NodeKind::Text(t), Some(facts), false) = (&line.kind, lines.get(&line.id), strokes.is_empty()) else { continue };
         let drawn = DrawnLine::of(t, facts);
         for n in strokes {
-            let Some(from) = lines.get(&n.id).and_then(|f| f.over_from) else { continue };
-            if let NodeKind::Text(stroke) = &mut Arc::make_mut(n).kind {
+            let Some((from, told)) = lines.get(&unclipped(n).id).and_then(|f| Some((f.over_from?, f))) else { continue };
+            if let Some(stroke) = unclipped_type(Arc::make_mut(n)) {
                 let mut set = stroke.clone();
                 if drawn.place(&mut set, from).is_some() {
                     *stroke = set;
+                } else if stroke.file_fonts.is_none()
+                    && let Some(s) = told.respace.as_deref()
+                {
+                    // It was set on the line before the line was spaced again.
+                    stroke.xf *= s.back;
+                    space_line(stroke, s);
                 }
             }
         }
@@ -3241,7 +3307,8 @@ mod tests {
     }
 
     /// Strokes over some characters of a line go where the line draws those once one of the two is in
-    /// the file's font, also past a stroke over all its characters, and only on their own line.
+    /// the file's font, also past a stroke over all its characters, where they are clipped to their
+    /// page, and only on their own line.
     #[test]
     fn strokes_are_set_on_a_line_spaced_again() {
         let style = CharStyle { tracking: 200.0, ..CharStyle::default() };
@@ -3251,12 +3318,17 @@ mod tests {
             laid.glyphs.iter().map(|g| t.xf * g.xf * Point::ORIGIN).collect()
         };
         let there = origins(&line);
-        for kept in [true, false] {
+        for (kept, clipped) in [(true, false), (true, true), (false, false)] {
             let mut line = line.clone();
             line.file_fonts = kept.then(|| Box::new(FileFonts::new(vec![], "ABC")));
             let whole = TextObject::point(Point::new(20.0, 100.0), "ABC", style.clone());
             let own = TextObject::point(Point::new(300.0, 100.0), "C", CharStyle::default());
-            let node = |id, t: &TextObject| Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t.clone()))));
+            let node = |id: u64, t: &TextObject| {
+                let of = |id: u64| Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t.clone()))));
+                // The clipping object, then the type.
+                let group = NodeKind::Group { children: vec![of(id + 20), of(id)], clip: true };
+                if clipped { Arc::new(Node::new(NodeId(id + 10), group)) } else { of(id) }
+            };
             let mut nodes = vec![node(1, &line), node(2, &whole), node(3, &own), node(4, &own)];
             let over = |over, over_from| LineFacts { over, over_from, ..LineFacts::default() };
             let lines = HashMap::from([
@@ -3266,9 +3338,10 @@ mod tests {
                 (NodeId(4), over(Some(NodeId(9)), Some(2))),
             ]);
             set_strokes_on_lines(&mut nodes, &lines);
-            let first = |n: &Arc<Node>| if let NodeKind::Text(t) = &n.kind { origins(t)[0] } else { panic!("{:?}", n.kind) };
+            let first = |n: &Arc<Node>| if let NodeKind::Text(t) = &unclipped(n).kind { origins(t)[0] } else { panic!("{:?}", n.kind) };
             let apart = first(&nodes[2]).distance(there[2]);
-            assert!(if kept { apart < 0.01 } else { apart > 1.0 }, "{apart} points from the C of the line, kept: {kept}");
+            let near = if kept { apart < 0.01 } else { apart > 1.0 };
+            assert!(near, "{apart} points from the C of the line, kept: {kept}, clipped: {clipped}");
             assert_eq!(first(&nodes[1]), there[0]);
             assert!(first(&nodes[3]).distance(there[2]) > 1.0, "the stroke of another line");
         }

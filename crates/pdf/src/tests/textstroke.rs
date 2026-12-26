@@ -850,12 +850,42 @@ fn a_see_through_stroke_over_letter_spaced_type_reads_no_more_spaces() {
     assert_eq!(texts, ["AB CDEFGH", "EFGH"], "{content}");
 }
 
+/// See-through strokes at one opacity that touch across a glyph without one are one object, so neither
+/// shows through the other: it has the text of the line, with paint where the file strokes it. Apart,
+/// each has the text it goes over alone, also where a mitered corner could reach the other.
+#[test]
+fn see_through_strokes_that_touch_across_a_glyph_are_one_object() {
+    const HALF: f32 = 128.0 / 255.0;
+    let stroke = |text: &str, width| drawn(text, false, Some((false, width)));
+    for (width, over) in [
+        (20.0, vec![(HALF, vec![stroke("A", 20.0), drawn("i", false, None), stroke("B", 20.0)])]),
+        (3.0, vec![(HALF, vec![stroke("A", 3.0)]), (HALF, vec![stroke("B", 3.0)])]),
+    ] {
+        let content = in_span("AiB", &format!("/G gs {width} w 2 Tr (A) Tj 0 Tr (i) Tj 2 Tr (B) Tj"));
+        let want: Vec<_> = std::iter::once((1.0, vec![drawn("AiB", true, None)])).chain(over).collect();
+        assert_eq!(drawn_types(&with_states("/G << /ca 1 /CA 0.5 >>", &content)), want, "{content}");
+    }
+}
+
+/// The strokes over the start of a line, which end in a space, are no line of the paragraph below:
+/// its lines are one object.
+#[test]
+fn strokes_over_part_of_a_line_leave_the_paragraph_after_it_whole() {
+    let span = "/F gs /Span << /ActualText (one two) >> BDC 2 Tr (A) Tj 0 Tr (B) Tj EMC";
+    let content = format!("0.5 w BT /F1 24 Tf 20 150 Td {span} /N gs 0 -30 Td (CC) Tj 0 -30 Td (DDD) Tj 0 -30 Td (EE) Tj ET");
+    let types = drawn_types(&with_states("/F << /ca 0.5 /CA 1 >> /N << /ca 1 /CA 1 >>", &content));
+    let texts: Vec<(f32, String)> = types.into_iter().map(|(opacity, runs)| (opacity, runs.into_iter().map(|run| run.0).collect())).collect();
+    let want = [(128.0 / 255.0, "one two"), (1.0, "one "), (1.0, "CC\nDDD\nEE")].map(|(opacity, text)| (opacity, text.to_string()));
+    assert_eq!(texts, want, "{content}");
+}
+
 /// See-through strokes over every other glyph of a long line have as much text as they stroke.
 #[test]
 fn many_see_through_strokes_on_a_line_have_the_text_of_their_glyphs() {
     const PAIRS: usize = 150;
     let show = "2 Tr (A) Tj 0 Tr (B) Tj ".repeat(PAIRS);
-    let content = format!("/G gs BT /F1 1 Tf 20 80 Td /Span << /ActualText ({}) >> BDC {show} EMC ET", "AB".repeat(PAIRS));
+    // Thin enough that no stroke touches the next one.
+    let content = format!("/G gs 0.5 w BT /F1 1 Tf 20 80 Td /Span << /ActualText ({}) >> BDC {show} EMC ET", "AB".repeat(PAIRS));
     let types = type_looks(&with_states("/G << /ca 1 /CA 0.5 >>", &content));
     let texts: Vec<&str> = types.iter().map(|look| look.0.as_str()).collect();
     let line = "AB".repeat(PAIRS);
