@@ -80,22 +80,28 @@ pub(super) type LentStyles = Vec<(NodeId, Option<Arc<Node>>)>;
 /// The type in each of `doc`'s symbols' art, by symbol name, and the objects of the opacity masks' art
 /// there and in each of its patterns' tile art, by pattern name, that may be written with an art
 /// style, as [`styled_objects`] finds them on the layers. A definition's other objects outside its
-/// masks' art are not among them, and definitions without such objects are left out. Neither is type
-/// whose id another object of the symbol's art has, as the writer finds an object's style by its id. A
-/// symbol's objects are as its definition holds them ([`crate::symbol_guides::definition_art`]), its
-/// art's root shown.
+/// masks' art are not among them, and definitions without such objects are left out. A symbol's
+/// objects are as its definition holds them ([`crate::symbol_guides::definition_art`]), its art's root
+/// shown. Objects whose id another object that would look for a style has are left out, because the id
+/// doesn't tell which of them is being written: any object of the masks' art looks for one, and in a
+/// symbol an object outside them does for type ([`Writer::styled_symbol_type`]).
 pub(in crate::ai_editing) fn styled_definitions(doc: &Document) -> (BTreeMap<String, StyledMap>, BTreeMap<String, StyledMap>) {
-    let in_symbol = |s| {
-        let art = [shown(&crate::symbol_guides::definition_art(doc, s))];
-        let mut styled = styled_in(&art, is_type, true);
-        if !styled.is_empty() {
-            let times = id_counts(&art[0]);
-            styled.retain(|id, n| !is_type(n) || times.get(id).is_none_or(|t| *t == 1));
+    let styled = |art: &[Arc<Node>], own: fn(&Node) -> bool| {
+        let mut out = styled_in(art, own, true);
+        if !out.is_empty() {
+            // How many objects have each of the ids, and how many of them are outside the masks' art.
+            let mut times: HashMap<NodeId, (usize, usize)> = out.keys().map(|id| (*id, (0, 0))).collect();
+            for n in art {
+                vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| times.get_mut(&n.id).into_iter().for_each(|t| t.0 += 1));
+                n.walk(&mut |n| times.get_mut(&n.id).into_iter().for_each(|t| t.1 += 1));
+            }
+            out.retain(|id, n| times.get(id).is_some_and(|(all, outside)| if own(n) { *all == 1 } else { all - outside == 1 }));
         }
-        styled
+        out
     };
-    let symbols = doc.symbols.iter().map(|s| (s.name.clone(), in_symbol(s)));
-    let patterns = doc.patterns.iter().map(|p| (p.name.clone(), styled_in(&p.art, |_| false, true)));
+    let art = |s| shown(&crate::symbol_guides::definition_art(doc, s));
+    let symbols = doc.symbols.iter().map(|s| (s.name.clone(), styled(&[art(s)], is_type)));
+    let patterns = doc.patterns.iter().map(|p| (p.name.clone(), styled(&p.art, |_| false)));
     let kept = |(_, m): &(String, StyledMap)| !m.is_empty();
     (symbols.filter(kept).collect(), patterns.filter(kept).collect())
 }

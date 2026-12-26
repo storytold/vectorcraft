@@ -415,10 +415,11 @@ private editing data. VectorCraft:
   type on a path, threads whose frames differ in orientation, type and stories past the sizes VectorCraft's reader reads, and
   type with inline graphics, ruby or gradient paint, type painted
   with a pattern that isn't written as a pattern, type with fills, strokes or effects of its own that
-  is in perspective, a blend or an opacity mask, that is threaded or in an instance's art in a graph, that has
-  geometry effects and is a clipping path in a symbol's art, that is in the definition of a symbol where another object
-  has the type's id, that is in the art of an instance in perspective, with geometry effects other than Transforms that
-  move it without copies, or with effects on a fill or stroke of its own, that has
+  is in perspective, a blend or an opacity mask, that is threaded or in an instance's art in a graph, that is in the
+  definition of a symbol where another object has the type's id (objects of a symbol's or a pattern's opacity masks that share an id with each other have no art
+  style either: their geometry effects are applied, without a warning), that has
+  geometry effects and is a clipping path in a symbol's art, that is in the art of an instance in perspective, with
+  geometry effects other than Transforms that move it without copies, or with effects on a fill or stroke of its own, that has
   effects, gradients or patterns in an envelope, or whose fills, strokes or effects an art style doesn't hold (gradients, patterns,
   brushes, dashes aligned to corners and Warps among them) or that has attributes the text document leaves out (underlines and a painted
   type path among them), every frame of a thread with such a frame, other patterns, other clipping objects and other live
