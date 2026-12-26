@@ -298,6 +298,27 @@ fn a_tiff_after_a_reduced_copy_with_alpha_places_as_the_full_image() {
     assert_eq!(rgba, [0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255], "opaque, turned by half");
 }
 
+/// A BigTIFF opens and places the way the orientation of the image it shows turns it, not that of
+/// the reduced copy before it.
+#[test]
+fn a_bigtiff_places_as_its_orientation_turns_it() {
+    use tiff::encoder::{TiffEncoder, colortype::RGB8};
+    use tiff::tags::Tag;
+    let mut out = std::io::Cursor::new(Vec::new());
+    let mut enc = TiffEncoder::new_big(&mut out).unwrap();
+    let mut copy = enc.new_image::<RGB8>(1, 1).unwrap();
+    copy.encoder().write_tag(Tag::NewSubfileType, 1u32).unwrap();
+    copy.encoder().write_tag(Tag::Orientation, 3u16).unwrap();
+    copy.write_data(&[9, 9, 9]).unwrap();
+    let mut full = enc.new_image::<RGB8>(3, 1).unwrap();
+    full.encoder().write_tag(Tag::Orientation, 8u16).unwrap();
+    full.write_data(&[255, 0, 0, 0, 255, 0, 0, 0, 255]).unwrap();
+    let img = raster_image(&out.into_inner()).unwrap();
+    assert_eq!((img.width, img.height), (1, 3));
+    let rgb = image::load_from_memory(&img.blob.bytes).unwrap().to_rgb8().into_raw();
+    assert_eq!(rgb, [0, 0, 255, 0, 255, 0, 255, 0, 0], "a quarter turn counterclockwise");
+}
+
 /// A planar TIFF whose header claims more strips than the decoder can count (here 2^31 + 1 rows
 /// a strip each, times 5 planes) is refused as too large to draw, without a panic.
 #[test]

@@ -24,7 +24,7 @@ pub fn resolution(bytes: &[u8]) -> Option<(f64, f64)> {
     } else if bytes.starts_with(&[0xff, 0xd8]) {
         jpeg(bytes)
     } else if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
-        match crate::cmyk::later_shown_page(bytes) {
+        match crate::tiff_page::later_shown_page(bytes) {
             Some(shown) => directory(bytes, shown.ifd),
             None => tiff(bytes),
         }

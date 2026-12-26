@@ -475,18 +475,16 @@ fn is_gray(file: &[u8]) -> bool {
 /// Whether every entry of a TIFF's ColorMap is a gray, on the page that is shown. `None` when it
 /// has no ColorMap that can be read.
 fn tiff_color_map_is_gray(file: &[u8]) -> Option<bool> {
-    use tiff::tags::{IfdPointer, Tag};
-    let info = craft_image_codecs::tiff_info(file).ok()?;
-    let page = info.pages.get(info.default_page()?)?;
+    use tiff::tags::Tag;
     let mut decoder = tiff::decoder::Decoder::new(vectorcraft_doc::cmyk::shown_image(file)?).ok()?;
-    let directory = decoder.read_directory(IfdPointer(page.ifd_offset)).ok()?;
+    let mut directory = decoder.image_ifd();
     // Three values for each index of at most 16 bits; a longer map is not read.
-    let values = directory.get(Tag::ColorMap)?.count();
+    let values = directory.find_entry(Tag::ColorMap)?.count();
     if values == 0 || !values.is_multiple_of(3) || values > 3 << 16 {
         return None;
     }
     // All the reds, then the greens, then the blues.
-    let map = decoder.read_directory_tags(&directory).find_tag_unsigned_vec::<u16>(Tag::ColorMap).ok()??;
+    let map = directory.find_tag_unsigned_vec::<u16>(Tag::ColorMap).ok()??;
     let (reds, others) = map.split_at_checked(map.len() / 3)?;
     let (greens, blues) = others.split_at_checked(reds.len())?;
     Some(reds == greens && greens == blues)

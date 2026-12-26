@@ -10,6 +10,7 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use crate::ImageBlob;
+use crate::tiff_page::{ShownPage, later_shown_page, shown_page};
 
 /// Most pixels a CMYK image is decoded with: as many as [`crate::MAX_RASTER_ALLOC`] holds at four
 /// bytes a pixel (536,870,912 on the desktop, 134,217,728 in the web app), the most an image's
@@ -201,33 +202,6 @@ fn jpeg_frames(parts: [&[u8]; 2], steps: &mut u64, fits: impl Fn(u16, u16) -> bo
     }
 }
 
-/// The image of a TIFF that the file is shown as ([`shown_page`]).
-pub(crate) struct ShownPage {
-    /// Its index among the pages [`craft_image_codecs::tiff_info`] lists: 0 for the first directory.
-    page: usize,
-    /// The offset of its directory.
-    pub(crate) ifd: usize,
-}
-
-/// The image TIFF or BigTIFF `bytes` are shown as. Selects the first image in the main directory
-/// chain that has a width and height and is neither a reduced copy nor a mask. Falls back to the
-/// first directory's image when no image meets those conditions.
-/// Reads only the directories; `None` for other bytes and a first directory that can't be read.
-pub(crate) fn shown_page(bytes: &[u8]) -> Option<ShownPage> {
-    if !bytes.starts_with(b"II") && !bytes.starts_with(b"MM") {
-        return None;
-    }
-    let info = craft_image_codecs::tiff_info(bytes).ok()?;
-    let page = info.default_page()?;
-    let ifd = usize::try_from(info.pages.get(page)?.ifd_offset).ok()?;
-    Some(ShownPage { page, ifd })
-}
-
-/// [`shown_page`] when it is not the first directory, the one a decoder opens.
-pub(crate) fn later_shown_page(bytes: &[u8]) -> Option<ShownPage> {
-    shown_page(bytes).filter(|p| p.page > 0)
-}
-
 /// Most strips or tiles an image of a TIFF may have: VectorCraft's own limit, 1/1024 of
 /// [`crate::MAX_RASTER_ALLOC`] (524,288 in the web app, 2,097,152 on the desktop). The decoder
 /// reads an offset and a byte count of 8 bytes each for every one into memory before anything else.
@@ -267,6 +241,12 @@ const MAX_JPEG_HEADER_STEPS: u64 = 1 << 24;
 /// the last entry of a field type the decoder knows, as the decoder does. `None` for other images
 /// and for bytes that aren't a TIFF.
 pub fn oversized_tiff(bytes: &[u8]) -> Option<(u32, u32)> {
+    oversized_page(bytes, shown_page(bytes))
+}
+
+/// [`oversized_tiff`] of the image `shown`, the one [`shown_page`] gives for `bytes`; of the first
+/// directory's image without one.
+fn oversized_page(bytes: &[u8], shown: Option<ShownPage>) -> Option<(u32, u32)> {
     let le = bytes.starts_with(b"II");
     let head = bytes.get(..4)?;
     // A BigTIFF counts and points with 8 bytes where a TIFF uses 4, so its entries are 20 bytes.
@@ -301,7 +281,7 @@ pub fn oversized_tiff(bytes: &[u8]) -> Option<(u32, u32)> {
             _ => 0,
         }
     };
-    let ifd = match shown_page(bytes) {
+    let ifd = match shown {
         Some(page) => page.ifd,
         None => usize::try_from(word(if big { 8 } else { 4 })?).ok()?,
     };
@@ -455,10 +435,19 @@ pub(crate) type ShownDecoder<'a> = tiff::decoder::Decoder<Patched<'a>>;
 /// with it is about the image whose pixels show; `None` for other bytes and [`oversized_tiff`]
 /// images.
 fn tiff_decoder(bytes: &[u8]) -> Option<ShownDecoder<'_>> {
-    if !is_tiff(bytes) || oversized_tiff(bytes).is_some() {
+    if !is_tiff(bytes) {
         return None;
     }
-    tiff::decoder::Decoder::new(shown_first(bytes)?).ok()
+    page_decoder(bytes)
+}
+
+/// [`tiff_decoder`] of a TIFF or a BigTIFF.
+fn page_decoder(bytes: &[u8]) -> Option<ShownDecoder<'_>> {
+    let page = shown_page(bytes)?;
+    if oversized_page(bytes, Some(page)).is_some() {
+        return None;
+    }
+    tiff::decoder::Decoder::new(shown_first(bytes, page)?).ok()
 }
 
 /// The color type of TIFF `bytes` and its decoder; `None` for [`oversized_tiff`] images too.
@@ -467,16 +456,16 @@ pub(crate) fn tiff(bytes: &[u8]) -> Option<(tiff::ColorType, ShownDecoder<'_>)> 
     Some((d.colortype().ok()?, d))
 }
 
-/// The Orientation tag of the image TIFF `bytes` are shown as, of any unsigned type; `None` for
-/// other images and TIFFs without one. Reads only its header, for any color type.
+/// The Orientation tag of the image TIFF or BigTIFF `bytes` are shown as, of any unsigned type;
+/// `None` for other images and files without one. Reads only its header, for any color type.
 pub fn tiff_orientation(bytes: &[u8]) -> Option<u16> {
-    tiff_decoder(bytes)?.find_tag_unsigned::<u16>(tiff::tags::Tag::Orientation).ok().flatten()
+    page_decoder(bytes)?.find_tag_unsigned::<u16>(tiff::tags::Tag::Orientation).ok().flatten()
 }
 
 /// The EXIF orientation of encoded image `bytes` when it turns or flips the pixels; `None` when
 /// it leaves them as stored, or the image has none. A TIFF the image decoder can't open (one with
-/// extra samples) has its Orientation tag read by [`tiff_orientation`]. Reads only the image's
-/// header and metadata; `None` for an [`oversized_tiff`], which no decoder opens.
+/// extra samples, or a BigTIFF) has its Orientation tag read by [`tiff_orientation`]. Reads only
+/// the image's header and metadata; `None` for an [`oversized_tiff`], which no decoder opens.
 pub fn exif_orientation(bytes: &[u8]) -> Option<image::metadata::Orientation> {
     use image::ImageDecoder as _;
     use image::metadata::Orientation;
@@ -559,23 +548,22 @@ impl std::io::Seek for Patched<'_> {
     }
 }
 
-/// TIFF or BigTIFF `bytes` read with the shown image ([`shown_page`]) first. The header's first
-/// directory offset is replaced with that image's directory offset. Returns `None` for other
-/// formats or when the directory can't be read.
-fn shown_first(bytes: &[u8]) -> Option<Patched<'_>> {
+/// TIFF or BigTIFF `bytes` read with `page`, the image [`shown_page`] gives for them, first. The
+/// header's first directory offset is replaced with that image's directory offset. Returns `None`
+/// for other formats.
+fn shown_first(bytes: &[u8], page: ShownPage) -> Option<Patched<'_>> {
     let big = match bytes.get(..4) {
         Some(b"II*\0" | b"MM\0*") => false,
         Some(b"II+\0" | b"MM\0+") => true,
         _ => return None,
     };
     let le = bytes.starts_with(b"II");
-    let ifd = shown_page(bytes)?.ifd;
     let patches = if big {
-        let ifd = ifd as u64;
+        let ifd = page.ifd as u64;
         let offset = if le { ifd.to_le_bytes() } else { ifd.to_be_bytes() };
         vec![(8, offset[..4].to_vec()), (12, offset[4..].to_vec())]
     } else {
-        let ifd = u32::try_from(ifd).ok()?;
+        let ifd = u32::try_from(page.ifd).ok()?;
         let offset = if le { ifd.to_le_bytes() } else { ifd.to_be_bytes() };
         vec![(4, offset.to_vec())]
     };
@@ -586,10 +574,11 @@ fn shown_first(bytes: &[u8]) -> Option<Patched<'_>> {
 /// first. Other formats and TIFF files whose directory can't be read are given as they are.
 /// Returns `None` for an [`oversized_tiff`].
 pub fn shown_image(bytes: &[u8]) -> Option<Patched<'_>> {
-    if oversized_tiff(bytes).is_some() {
+    let page = shown_page(bytes);
+    if oversized_page(bytes, page).is_some() {
         return None;
     }
-    Some(shown_first(bytes).unwrap_or(Patched { bytes: Cursor::new(bytes), patches: Vec::new() }))
+    Some(page.and_then(|page| shown_first(bytes, page)).unwrap_or(Patched { bytes: Cursor::new(bytes), patches: Vec::new() }))
 }
 
 /// TIFF `bytes` read as [`shown_first`] reads them, with the PhotometricInterpretation (tag 262)
@@ -611,8 +600,9 @@ fn as_black_is_zero(bytes: &[u8]) -> Option<Patched<'_>> {
         let b: [u8; 4] = bytes.get(at..at.checked_add(4)?)?.try_into().ok()?;
         Some(if le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) })
     };
-    let ifd = shown_page(bytes)?.ifd;
-    let mut patched = shown_first(bytes)?;
+    let page = shown_page(bytes)?;
+    let ifd = page.ifd;
+    let mut patched = shown_first(bytes, page)?;
     let header = patched.patches.len();
     for i in 0..usize::from(u16_at(ifd)?) {
         let e = ifd.checked_add(i.checked_mul(12)?.checked_add(2)?)?;
@@ -1167,11 +1157,12 @@ struct CmykSource {
     icc: Option<Vec<u8>>,
 }
 
-/// Does any directory in TIFF `bytes` declare an ICC, XMP, Photoshop or descriptive text tag
-/// whose payload exceeds [`MAX_TIFF_ICC`] (individually or combined)? Checked before
-/// `craft_image_codecs` opens the file so its metadata reader cannot allocate oversized payloads
-/// for a small raster.
-fn oversized_tiff_metadata(bytes: &[u8]) -> bool {
+/// Do the ICC, XMP, Photoshop and descriptive text tags in the directory at `ifd` of TIFF `bytes`
+/// declare more than [`MAX_TIFF_ICC`] bytes together, or does the directory have more than 4,096
+/// entries? Checked for the image that is decoded before `craft_image_codecs` opens the file, so
+/// its metadata reader, which copies the tags of that image alone, cannot allocate oversized
+/// payloads for a small raster.
+fn oversized_tiff_metadata(bytes: &[u8], ifd: usize) -> bool {
     let le = bytes.starts_with(b"II");
     let big = match bytes.get(..4) {
         Some(b"II*\0" | b"MM\0*") => false,
@@ -1201,54 +1192,33 @@ fn oversized_tiff_metadata(bytes: &[u8]) -> bool {
             _ => 1,
         }
     };
-    let Some(mut ifd) = word(if big { 8 } else { 4 }).and_then(|o| usize::try_from(o).ok()) else {
+    const MAX_ENTRIES: usize = 4096;
+    let Some(entries) = (if big { u64_at(ifd) } else { u16_at(ifd).map(u64::from) }) else {
         return false;
     };
-    const MAX_IFD_SCAN: usize = 4096;
-    let mut seen = Vec::new();
+    let Some(count) = usize::try_from(entries).ok().filter(|&count| count <= MAX_ENTRIES) else {
+        return true;
+    };
+    let Some(first) = ifd.checked_add(if big { 8 } else { 2 }) else {
+        return false;
+    };
+    let entry_len = 4 + 2 * word_len;
     let mut total = 0u64;
-    for _ in 0..MAX_IFD_SCAN {
-        if ifd == 0 || seen.contains(&ifd) {
-            return false;
-        }
-        seen.push(ifd);
-        let Some(entries) = (if big { u64_at(ifd) } else { u16_at(ifd).map(u64::from) }) else {
+    for i in 0..count {
+        let Some(e) = i.checked_mul(entry_len).and_then(|d| first.checked_add(d)) else {
             return false;
         };
-        let Ok(count) = usize::try_from(entries) else {
-            return true;
-        };
-        if count > MAX_IFD_SCAN {
-            return true;
-        }
-        let Some(first) = ifd.checked_add(if big { 8 } else { 2 }) else {
+        let (Some(tag), Some(ty), Some(tag_count)) = (u16_at(e), e.checked_add(2).and_then(u16_at), e.checked_add(4).and_then(word)) else {
             return false;
         };
-        let entry_len = 4 + 2 * word_len;
-        for i in 0..count {
-            let Some(e) = i.checked_mul(entry_len).and_then(|d| first.checked_add(d)) else {
-                return false;
-            };
-            let (Some(tag), Some(ty), Some(tag_count)) = (u16_at(e), e.checked_add(2).and_then(u16_at), e.checked_add(4).and_then(word)) else {
-                return false;
-            };
-            if matches!(tag, 270 | 271 | 272 | 305 | 306 | 315 | 700 | 33432 | 34377 | 34675 | 37724) {
-                let payload = tag_count.saturating_mul(width_of(ty));
-                total = total.saturating_add(payload);
-                if payload > MAX_TIFF_ICC || total > MAX_TIFF_ICC {
-                    return true;
-                }
+        if matches!(tag, 270 | 271 | 272 | 305 | 306 | 315 | 700 | 33432 | 34377 | 34675 | 37724) {
+            total = total.saturating_add(tag_count.saturating_mul(width_of(ty)));
+            if total > MAX_TIFF_ICC {
+                return true;
             }
         }
-        let Some(next_at) = count.checked_mul(entry_len).and_then(|d| first.checked_add(d)) else {
-            return false;
-        };
-        let Some(next) = word(next_at).and_then(|o| usize::try_from(o).ok()) else {
-            return false;
-        };
-        ifd = next;
     }
-    ifd != 0 && !seen.contains(&ifd)
+    false
 }
 
 #[cfg(test)]
@@ -1261,10 +1231,15 @@ thread_local! {
 /// [`MAX_CMYK_PIXELS`], truncated ones, and ones whose samples take more than
 /// [`crate::MAX_RASTER_ALLOC`]. An error when there isn't enough memory for them.
 fn tiff_source(bytes: &[u8]) -> Option<Result<CmykSource, TooLarge>> {
-    if !is_tiff(bytes) || oversized_tiff(bytes).is_some() || oversized_tiff_metadata(bytes) {
+    if !is_tiff(bytes) {
         return None;
     }
-    let mut header = tiff::decoder::Decoder::new(shown_first(bytes)?).ok();
+    // Header and metadata readers use the shown page; keep samples on the same page.
+    let page = shown_page(bytes)?;
+    if oversized_page(bytes, Some(page)).is_some() || oversized_tiff_metadata(bytes, page.ifd) {
+        return None;
+    }
+    let mut header = tiff::decoder::Decoder::new(shown_first(bytes, page)?).ok();
     let photometric = header.as_mut().and_then(|header| header.find_tag_unsigned::<u16>(tiff::tags::Tag::PhotometricInterpretation).ok().flatten());
     // Keep the codec fallback for unfamiliar headers, but don't decompress known non-CMYK images.
     if photometric.is_some_and(|value| value != tiff::tags::PhotometricInterpretation::CMYK as u16) {
@@ -1279,11 +1254,14 @@ fn tiff_source(bytes: &[u8]) -> Option<Result<CmykSource, TooLarge>> {
     let limits =
         craft_image_codecs::Limits { max_pixels: MAX_CMYK_PIXELS, max_alloc: crate::MAX_RASTER_ALLOC, ..craft_image_codecs::Limits::default() };
     let opts = craft_image_codecs::DecodeOptions { limits, keep_orientation: true };
-    // Header and metadata readers use the shown page; keep samples on the same page.
-    let page = shown_page(bytes)?.page;
+    // The decoder takes the page's index in its own list, so that entry must be the directory
+    // checked above.
+    if craft_image_codecs::tiff_info(bytes).ok()?.pages.get(page.page)?.ifd_offset != page.ifd as u64 {
+        return None;
+    }
     #[cfg(test)]
     CMYK_TIFF_PIXELS_STARTED.with(|count| count.set(count.get() + 1));
-    let mut img = match craft_image_codecs::decode_tiff_page(bytes, page, &opts) {
+    let mut img = match craft_image_codecs::decode_tiff_page(bytes, page.page, &opts) {
         Ok(img) => img,
         Err(e) if refused_memory(&e) => return Some(Err(TooLarge)),
         Err(_) => return None,
@@ -3111,16 +3089,16 @@ mod tests {
         });
         // The copy's PhotometricInterpretation becomes one that no specification names.
         let ifd = u32::from_le_bytes(file[4..8].try_into().unwrap()) as usize;
-        let entries = usize::from(u16::from_le_bytes([file[ifd], file[ifd + 1]]));
-        let entry = (0..entries).map(|i| ifd + 2 + 12 * i).find(|&e| file[e..e + 2] == 262u16.to_le_bytes()).unwrap();
-        file[entry + 8..entry + 10].copy_from_slice(&999u16.to_le_bytes());
+        let photometric = value_at(&file, ifd, 262);
+        file[photometric..photometric + 2].copy_from_slice(&999u16.to_le_bytes());
         assert!(tiff::decoder::Decoder::new(Cursor::new(&file[..])).is_err(), "the decoder can't open the copy");
         let px = extra_samples_tiff_rgba(&file, |_| [0.0; 3]).expect("reads");
         assert_eq!(px.into_raw(), [20, 20, 20, 255, 30, 30, 30, 64]);
         assert_eq!(tiff_icc_profile(&file), Some(vec![2; 9]));
     }
 
-    /// A BigTIFF is read with the image after a reduced copy first.
+    /// A BigTIFF is read with the image after a reduced copy first, and turned as that image's
+    /// orientation says.
     #[test]
     fn a_bigtiff_is_read_from_the_image_after_a_reduced_copy() {
         use tiff::encoder::colortype::Gray8;
@@ -3131,12 +3109,17 @@ mod tests {
             let mut enc = tiff::encoder::TiffEncoder::new_big(&mut file).unwrap();
             let mut copy = enc.new_image::<Gray8>(1, 1).unwrap();
             copy.encoder().write_tag(Tag::NewSubfileType, 1u32).unwrap();
+            copy.encoder().write_tag(Tag::Orientation, 3u16).unwrap();
             copy.write_data(&[10]).unwrap();
-            enc.write_image::<Gray8>(2, 1, &[20, 30]).unwrap();
+            let mut full = enc.new_image::<Gray8>(2, 1).unwrap();
+            full.encoder().write_tag(Tag::Orientation, 6u16).unwrap();
+            full.write_data(&[20, 30]).unwrap();
         }
         let file = file.into_inner();
         let mut d = tiff::decoder::Decoder::new(shown_image(&file).unwrap()).unwrap();
         assert_eq!(d.dimensions().unwrap(), (2, 1));
+        assert_eq!(tiff_orientation(&file), Some(6));
+        assert_eq!(exif_orientation(&file), Some(image::metadata::Orientation::Rotate90));
     }
 
     /// The image after a reduced copy is held to the decoder's limits before the decoder opens it.
@@ -3148,9 +3131,8 @@ mod tests {
         });
         assert_eq!(oversized_tiff(&file), None);
         // ImageLength at its most, in strips of one row each.
-        let (first, entries) = shown_tiff_entries(&file).unwrap();
-        let at = |tag: u16| first + 12 * entries.iter().position(|e| e[..2] == tag.to_le_bytes()).unwrap() + 8;
-        let (height, rows) = (at(257), at(278));
+        let ifd = shown_page(&file).unwrap().ifd;
+        let (height, rows) = (value_at(&file, ifd, 257), value_at(&file, ifd, 278));
         file[height..height + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         file[rows..rows + 4].copy_from_slice(&1u32.to_le_bytes());
         assert_eq!(oversized_tiff(&file), Some((2, u32::MAX)));
@@ -3168,9 +3150,7 @@ mod tests {
         });
         // Give the first directory u32::MAX rows, with one row per strip.
         let ifd = u32::from_le_bytes(file[4..8].try_into().unwrap()) as usize;
-        let entries = usize::from(u16::from_le_bytes([file[ifd], file[ifd + 1]]));
-        let at = |tag: u16| (0..entries).map(|i| ifd + 2 + 12 * i).find(|&e| file[e..e + 2] == tag.to_le_bytes()).unwrap() + 8;
-        let (height, rows) = (at(257), at(278));
+        let (height, rows) = (value_at(&file, ifd, 257), value_at(&file, ifd, 278));
         file[height..height + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         file[rows..rows + 4].copy_from_slice(&1u32.to_le_bytes());
         assert_eq!(oversized_tiff(&file), None);
@@ -3359,6 +3339,48 @@ mod tests {
         assert_eq!(oversized_tiff(&file(17)), Some((1, 17)), "about 17 million steps");
     }
 
+    /// [`oversized_tiff_metadata`] of the image TIFF `file` is shown as.
+    fn oversized_shown_metadata(file: &[u8]) -> bool {
+        oversized_tiff_metadata(file, shown_page(file).unwrap().ifd)
+    }
+
+    /// The offset of the value of `tag` in the little-endian directory at `ifd` of TIFF `file`.
+    fn value_at(file: &[u8], ifd: usize, tag: u16) -> usize {
+        let entries = usize::from(u16::from_le_bytes([file[ifd], file[ifd + 1]]));
+        (0..entries).map(|i| ifd + 2 + 12 * i).find(|&e| file[e..e + 2] == tag.to_le_bytes()).unwrap() + 8
+    }
+
+    /// Only the metadata of the image shown counts towards the limit: a reduced copy whose profile
+    /// fits by itself leaves the inks of the image after it, and one past the limit does too.
+    #[test]
+    fn the_metadata_of_a_reduced_copy_does_not_count_for_the_image_after_it() {
+        use tiff::encoder::colortype::CMYK8;
+        let data = [255, 0, 7, 0, 0, 34, 0, 78];
+        let file = pages(|enc| {
+            add_page::<CMYK8>(enc, &PageTags { subfile: 1, icc: Some(&[1; 5]), ..PageTags::default() }, &[0, 200, 0, 0]);
+            add_page::<CMYK8>(enc, &PageTags { icc: Some(&[2; 9]), ..PageTags::default() }, &data);
+        });
+        let copy = u32::from_le_bytes(file[4..8].try_into().unwrap()) as usize;
+        let full = shown_page(&file).unwrap().ifd;
+        assert_ne!(copy, full);
+        let declaring = |ifd: usize, bytes: u64| {
+            let mut file = file.clone();
+            let count = value_at(&file, ifd, 34675) - 4;
+            file[count..count + 4].copy_from_slice(&u32::try_from(bytes).unwrap().to_le_bytes());
+            file
+        };
+        // With the nine bytes of the full image's profile, the first is past the limit too.
+        for bytes in [MAX_TIFF_ICC, MAX_TIFF_ICC + 1] {
+            let file = declaring(copy, bytes);
+            assert!(!oversized_shown_metadata(&file), "the copy declares {bytes} bytes");
+            assert_eq!(ImageBlob::new("image/tiff", file.clone()).cmyk(), Inks::new(2, 1, data.to_vec()), "the copy declares {bytes} bytes");
+            assert!(stored_cmyk_tiff(&file, None).is_some(), "the copy declares {bytes} bytes");
+        }
+        let file = declaring(full, MAX_TIFF_ICC + 1);
+        assert!(oversized_shown_metadata(&file));
+        assert!(tiff_source(&file).is_none());
+    }
+
     /// A tiny CMYK raster with an oversized metadata payload (ICC, XMP, Photoshop resources or
     /// layers) is rejected before `craft_image_codecs` opens it and allocates the metadata.
     #[test]
@@ -3375,7 +3397,7 @@ mod tests {
             (279, 4, vec![4]),
         ];
         let baseline = tiff_file(false, &base_entries, &[10, 20, 30, 40]);
-        assert!(!oversized_tiff_metadata(&baseline));
+        assert!(!oversized_shown_metadata(&baseline));
         assert!(stored_cmyk_tiff(&baseline, None).is_some());
 
         let over = usize::try_from(MAX_TIFF_ICC + 1).unwrap();
@@ -3395,7 +3417,7 @@ mod tests {
             file[entry_at + 4..entry_at + 8].copy_from_slice(&u32::try_from(over).unwrap().to_le_bytes());
             file[entry_at + 8..entry_at + 12].copy_from_slice(&12u32.to_le_bytes());
 
-            assert!(oversized_tiff_metadata(&file), "tag {tag}");
+            assert!(oversized_shown_metadata(&file), "tag {tag}");
             assert!(tiff_source(&file).is_none(), "tag {tag}");
             assert!(stored_cmyk_tiff(&file, None).is_none(), "tag {tag}");
         }
@@ -3418,7 +3440,7 @@ mod tests {
         let icc_entry = many_ifd + 2 + icc_idx * 12;
         many_file[icc_entry + 4..icc_entry + 8].copy_from_slice(&u32::try_from(over).unwrap().to_le_bytes());
         many_file[icc_entry + 8..icc_entry + 12].copy_from_slice(&12u32.to_le_bytes());
-        assert!(oversized_tiff_metadata(&many_file));
+        assert!(oversized_shown_metadata(&many_file));
         assert!(tiff_source(&many_file).is_none());
         assert!(stored_cmyk_tiff(&many_file, None).is_none());
     }
@@ -3710,7 +3732,7 @@ mod tests {
         // Declare an oversized ICC payload. The legacy decoder only reads the pixel tags.
         let count_at = 8 + data.len() + 2 + (entries.len() - 1) * 12 + 4;
         tiff[count_at..count_at + 4].copy_from_slice(&((MAX_TIFF_ICC + 1) as u32).to_le_bytes());
-        assert!(oversized_tiff_metadata(&tiff));
+        assert!(oversized_shown_metadata(&tiff));
         assert!(tiff_source(&tiff).is_none());
         let fallback = ImageBlob::new("image/tiff", tiff);
         assert_eq!(fallback.grid_cmyk_samples(1, 2).unwrap().unwrap(), grid);
