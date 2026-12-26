@@ -323,8 +323,9 @@ mod tests {
         let settings = |cmyk: &str, bpc| Arc::new(Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), bpc, ..Default::default() }).unwrap());
         let own = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
         let (untagged, tagged) = (None, Some(&own[..]));
-        // Whether the inks change with the compensation, and with the CMYK space.
-        let cases: [(&[Option<&[u8]>], [bool; 2]); 4] =
+        /// The profiles of the files, and whether their inks change with the compensation and with the CMYK space.
+        type Case<'a> = (&'a [Option<&'a [u8]>], [bool; 2]);
+        let cases: [Case; 4] =
             [(&[untagged], [false, true]), (&[tagged], [true, false]), (&[untagged, tagged], [true, true]), (&[tagged, untagged], [true, true])];
         for (files, changes) in cases {
             let read = || files.iter().for_each(|icc| drop(cmyk_source(*icc)));
