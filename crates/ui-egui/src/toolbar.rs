@@ -992,7 +992,7 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
 }
 
 /// The Width tool's id.
-const WIDTH: &str = "width";
+pub(crate) const WIDTH: &str = "width";
 
 /// Why the Control bar can't show the Width tool's option: it shows a tool's options only with a document in view, and
 /// Presentation Mode hides the bar.

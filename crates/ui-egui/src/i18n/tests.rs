@@ -857,25 +857,57 @@ pub fn tl_literals() -> std::collections::BTreeSet<String> {
             } else if name.ends_with(".rs") && name != "lib.rs" && !name.starts_with("tests") {
                 let text = std::fs::read_to_string(&path).unwrap_or_default();
                 let code = without_test_module(&text);
-                for marker in ["tl!(\"", "tl_later!(\""] {
-                    let mut rest = code;
-                    while let Some(at) = rest.find(marker) {
-                        rest = &rest[at + marker.len()..];
-                        let mut end = 0;
-                        let bytes = rest.as_bytes();
-                        while end < bytes.len() && !(bytes[end] == b'"' && (end == 0 || bytes[end - 1] != b'\\')) {
-                            end += 1;
-                        }
-                        let lit = rest.get(..end).unwrap_or("").replace("\\\"", "\"");
-                        if rest.get(end + 1..end + 2) == Some(")") {
-                            literals.insert(lit);
-                        }
-                    }
-                }
+                literals.extend(tl_literals_in(code));
             }
         }
     }
     literals
+}
+
+/// The text of each `tl!("…")` and `tl_later!("…")` literal in `code`, escapes resolved ([`string_literal`]). The
+/// literal may be on a line of its own, where rustfmt puts one that is too long for the macro's line.
+fn tl_literals_in(code: &str) -> Vec<String> {
+    let calls = ["tl!(", "tl_later!("].into_iter().flat_map(|marker| code.match_indices(marker));
+    calls
+        .filter_map(|(at, marker)| {
+            let rest = code[at + marker.len()..].trim_start();
+            if !rest.starts_with('"') {
+                return None;
+            }
+            let (_, end, text) = literal_at(rest, 0)?;
+            let after = rest[end..].trim_start();
+            after.strip_prefix(',').unwrap_or(after).trim_start().starts_with(')').then_some(text).flatten()
+        })
+        .collect()
+}
+
+/// A literal is read on the macro's line or on its own, with or without a comma after it. An argument that only starts
+/// with a literal is no literal.
+#[test]
+fn the_tl_scan_reads_a_literal_on_its_own_line() {
+    let code = r#"
+        tl!("One line");
+        let tip = tl!(
+            "Wrapped \"quote\""
+        );
+        tl_later!(
+            "Later, with a comma",
+        );
+        tl!("Names tl!( in its text");
+        tl!("Not only " + rest);
+        tl!(label);
+    "#;
+    assert_eq!(tl_literals_in(code), ["One line", "Wrapped \"quote\"", "Names tl!( in its text", "Later, with a comma"]);
+}
+
+/// The report lists the tooltips of the Start Arrow switch and of the Point Options rows, which are too long for one line.
+#[test]
+fn untranslated_report_checks_the_control_bar_switches() {
+    let literals = tl_literals();
+    let start_arrow = "With the Width tool, shows an arrow beside a selected or hovered closed path whose stroke has a width profile; drag it to move where the profile starts.";
+    assert!(literals.contains(start_arrow));
+    let missing: Vec<&str> = crate::menus::point_options::OPTIONS.iter().map(|option| option.tip).filter(|tip| !literals.contains(*tip)).collect();
+    assert!(missing.is_empty(), "{missing:?}");
 }
 
 /// Crates whose undo steps the History panel lists.

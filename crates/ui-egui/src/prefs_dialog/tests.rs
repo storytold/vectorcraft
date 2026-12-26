@@ -3720,6 +3720,15 @@ fn a_search_leads_to_the_start_arrow_switch_in_the_control_bar() {
     }
 }
 
+/// Translators get the help of a setting that is in the Control bar from the scan of the sources.
+#[test]
+fn the_help_of_a_setting_elsewhere_is_listed_for_translation() {
+    let literals = crate::i18n::tests::tl_literals();
+    let help = model::ELSEWHERE.iter().flat_map(|elsewhere| [elsewhere.place, elsewhere.off, elsewhere.unapplied]);
+    let missing: Vec<&str> = help.filter(|text| !literals.contains(*text)).collect();
+    assert!(missing.is_empty(), "{missing:?}");
+}
+
 /// With no document, the Control bar can't show the switch: the search still finds it, and its button is disabled.
 #[test]
 fn the_start_arrow_button_is_disabled_with_no_document() {

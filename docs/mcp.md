@@ -17087,7 +17087,7 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   stays unselected. Playback restores recorded anchor picks by index, including picks on an object targeted in the
   Layers panel, and leaves additional anchors unselected.
 - `widthToolStartArrow` (Show a Start Arrow with the Width Tool, off by default; the Start Arrow switch in the Control
-  bar while the Width tool is active, which `tool.options {tool: "width"}` shows): when on, the Width tool shows a triangle outside the stroke's edge on each closed subpath of a selected or hovered stroke with a
+  bar while the Width tool is active, which `tool.options {tool: "width"}` and its result in Help › Search Commands… show): when on, the Width tool shows a triangle outside the stroke's edge on each closed subpath of a selected or hovered stroke with a
   width profile, and dragging it moves where the profile starts (`stroke.widthProfile.setStart`). When off, the triangle
   is not drawn and takes no clicks or drags: a press there does what it does elsewhere on the canvas, such as adding a
   width point where the stroke is in reach. A start already set keeps its effect, and `stroke.widthProfile.setStart`

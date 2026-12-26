@@ -80,11 +80,11 @@ pub(super) struct Elsewhere {
     /// The tool whose options hold it (`tool.options`).
     tool: &'static str,
     /// Where it is, in English.
-    place: &'static str,
+    pub(super) place: &'static str,
     /// What it needs while the Control bar can't show it, in English.
-    off: &'static str,
+    pub(super) off: &'static str,
     /// What to do first while the window holds changes to apply, in English.
-    unapplied: &'static str,
+    pub(super) unapplied: &'static str,
 }
 
 /// The settings a search of the window finds in the Control bar.
@@ -93,9 +93,13 @@ pub(super) const ELSEWHERE: &[Elsewhere] = &[Elsewhere {
     setting: "widthToolStartArrow",
     page: "Selection & Anchor Display",
     tool: "width",
-    place: "This switch is in the Control bar while the Width tool is active.",
-    off: "This switch is in the Control bar while the Width tool is active. The bar shows it with a document in view, outside Presentation Mode.",
-    unapplied: "This switch is in the Control bar while the Width tool is active. Before you go there, choose Apply to keep the changes in this window or Cancel to discard them.",
+    place: tl_later!("This switch is in the Control bar while the Width tool is active."),
+    off: tl_later!(
+        "This switch is in the Control bar while the Width tool is active. The bar shows it with a document in view, outside Presentation Mode."
+    ),
+    unapplied: tl_later!(
+        "This switch is in the Control bar while the Width tool is active. Before you go there, choose Apply to keep the changes in this window or Cancel to discard them."
+    ),
 }];
 
 /// The options dialog a row's button opened over the window.
