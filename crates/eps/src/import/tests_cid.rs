@@ -1589,3 +1589,259 @@ fn usecmap_copies_count_against_the_memory_budget() {
     .unwrap();
     assert!(r.warnings.iter().any(|w| w.contains("too much memory")), "{:?}", r.warnings);
 }
+
+/// A CMap `/name` the file defines that extends CMap `parent` with `usecmap` and has `mappings`
+/// (CMap operators and entries) of its own. It gives no character collection.
+fn extending_cmap(name: &str, parent: &str, mappings: &str) -> String {
+    format!(
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /{parent} usecmap\n\
+         /CMapName /{name} def /CMapType 1 def {mappings}\n\
+         endcmap CMapName currentdict /CMap defineresource pop end end\n"
+    )
+}
+
+/// What an import gives for `<hex>` shown in a CIDFont the file only names, over the CMap `/Own-H`
+/// that `cmaps` defines.
+fn shown_over(cmaps: &str, hex: &str) -> crate::Imported {
+    super::tests::read(&format!("{cmaps}/X /Own-H [/NotInFile] composefont 20 scalefont setfont 10 20 moveto <{hex}> show"))
+}
+
+/// A CMap of the file that extends a predefined CMap the file doesn't define (`usecmap`: Adobe
+/// Technical Note #5014, chapter 7) reads the codes it has no mapping for by the predefined CMap,
+/// with its code lengths and its character collection; its own mappings go first.
+#[test]
+fn cmaps_over_predefined_cmaps_keep_their_characters() {
+    let own = "1 begincidchar <42> 3722 endcidchar";
+    type Case = (&'static str, &'static str, &'static str, &'static str, &'static [&'static str]);
+    let cases: [Case; 15] = [
+        // One-byte and two-byte codes, and B as CID 3722 of Adobe-Japan1 (本).
+        ("90msp-RKSJ-H", own, "93fa4142", "日A本", &[]),
+        // Without a mapping of its own.
+        ("GB-EUC-H", "", "d6d041", "中A", &[]),
+        // VectorCraft has no CIDs for GBT-H, but its character collection reads the CMap's own.
+        ("GBT-H", "1 begincidchar <2121> 4559 endcidchar", "2121", "中", &[]),
+        ("ETen-B5-H", "", "a4a4", "中", &[]),
+        ("KSCms-UHC-H", "", "c7d1", "한", &[]),
+        ("H", "", "467c", "日", &[]),
+        // Read with the nearest CMap VectorCraft carries.
+        ("78-RKSJ-H", "", "93fa", "日", &[super::text::NEAR_CMAP]),
+        ("78-RKSJ-H", own, "42", "本", &[]),
+        ("GB-H", "", "5650", "中", &[]),
+        // Unicode CMaps in UTF-16, with a surrogate pair, UTF-8 and UTF-32.
+        ("UniJIS-UTF16-H", "", "65e50041d842dfb7", "日A𠮷", &[]),
+        ("UniJIS-UTF16-H", "", "2329", "\u{2329}", &[]),
+        ("UniJIS-UTF16-H", "1 begincidchar <0042> 3722 endcidchar", "00410042", "A本", &[]),
+        ("UniJIS-UTF8-H", "", "e697a541", "日A", &[]),
+        ("UniGB-UTF32-H", "", "00004e2d", "中", &[]),
+        ("UniJIS2004-UTF16-H", "", "65e5", "日", &[]),
+    ];
+    for (parent, mappings, hex, want, warnings) in cases {
+        let r = shown_over(&extending_cmap("Own-H", parent, mappings), hex);
+        assert_eq!(plain_texts(&r), [want], "{parent}: {:?}", r.warnings);
+        assert_eq!(super::tests::program_warnings(&r.warnings).as_slice(), warnings, "{parent}: {:?}", r.warnings);
+        assert!(!texts(&r)[0].vertical, "{parent}");
+    }
+}
+
+/// A CMap over a CMap of the file that extends a predefined one reads its codes through both, the
+/// nearest mapping first. A CMap that has the name of the predefined CMap it extends takes the
+/// predefined one's mappings, and one of that name after it takes those of the first.
+#[test]
+fn cmaps_over_predefined_cmaps_nest() {
+    let middle = extending_cmap("Middle-H", "90msp-RKSJ-H", "2 begincidchar <42> 34 <43> 3284 endcidchar");
+    let r = shown_over(&(middle + &extending_cmap("Own-H", "Middle-H", "1 begincidchar <42> 3722 endcidchar")), "41424393fa");
+    assert_eq!(plain_texts(&r), ["A本日日"], "{:?}", r.warnings);
+    let named = |mappings: &str| extending_cmap("90msp-RKSJ-H", "90msp-RKSJ-H", mappings);
+    let first = named("1 begincidchar <42> 3722 endcidchar");
+    let second = named("1 begincidchar <43> 3284 endcidchar");
+    for (cmaps, want) in [(first.clone(), "日A本C"), (first + &second, "日A本日")] {
+        let r = shown_over(&(cmaps + &extending_cmap("Own-H", "90msp-RKSJ-H", "")), "93fa414243");
+        assert_eq!(plain_texts(&r), [want], "{:?}", r.warnings);
+    }
+}
+
+/// Type over a CMap that extends a vertical predefined CMap runs down a column, as does type over
+/// one that extends a horizontal CMap and has `WMode` 1; the CMap's own `WMode` goes first.
+#[test]
+fn cmaps_over_vertical_predefined_cmaps_set_vertical_type() {
+    let cases = [("90msp-RKSJ-V", "", true), ("90msp-RKSJ-H", "/WMode 1 def", true), ("90msp-RKSJ-V", "/WMode 0 def", false)];
+    for (parent, mappings, vertical) in cases {
+        let r = shown_over(&extending_cmap("Own-H", parent, mappings), "93fa8141");
+        assert_eq!(plain_texts(&r), ["日、"], "{parent} {mappings}: {:?}", r.warnings);
+        assert_eq!(texts(&r)[0].vertical, vertical, "{parent} {mappings}");
+    }
+}
+
+/// In a CIDFont the file carries, the codes of a predefined CMap that a CMap extends draw the glyphs
+/// of their CIDs: 0x20 and 0x21 are CIDs 1 and 2 in 90msp-RKSJ-H, and the codes below 0x20 take the
+/// notdef CID 1 unless the CMap has a notdef mapping of its own.
+#[test]
+fn cmaps_over_predefined_cmaps_draw_the_glyphs_a_cidfont_carries() {
+    let font = |parent: &str, mappings: &str| {
+        let cid_font = String::from_utf8(cid_font(true)).unwrap();
+        format!("{cid_font}{}/T /Own-H [/TestCID] composefont 50 scalefont setfont", extending_cmap("Own-H", parent, mappings))
+    };
+    let r = super::tests::read(&format!("{} 10 20 moveto <2021> show", font("90msp-RKSJ-H", "")));
+    let p = paths(&r);
+    assert_eq!(p.len(), 2, "{p:?} {:?}", r.warnings);
+    assert!((p[1].x0 - 40.0).abs() < 0.01 && (p[1].height() - 20.0).abs() < 0.01, "{p:?}");
+    let width = |set: &str, hex: &str, w: f64| check(&format!("{set} <{hex}> stringwidth pop {w} sub abs 0.01 lt"));
+    width(&font("90msp-RKSJ-H", ""), "01", 30.0);
+    width(&font("90msp-RKSJ-H", "1 beginnotdefrange <00> <1f> 2 endnotdefrange"), "01", 25.0);
+    // A missing glyph in font 1 takes the predefined CMap's notdef CID 1 of font 0.
+    let two = "/T /Own-H [/TestCID /TestCID] composefont 50 scalefont setfont";
+    width(&format!("{} {two}", font("90msp-RKSJ-H", "1 usefont 1 begincidchar <01> 9 endcidchar")), "01", 30.0);
+    // VectorCraft has no CIDs for GBT-H: two codes of two bytes, each CID 0, with a warning.
+    let gbt = font("GBT-H", "1 begincidchar <2121> 1 endcidchar");
+    let r = super::tests::read(&format!("{gbt} 10 20 moveto <2122212221222121> show"));
+    assert_eq!(super::tests::program_warnings(&r.warnings), [super::text::UNMAPPED_CMAP], "{:?}", r.warnings);
+    let p = paths(&r);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert!((p[0].x0 - 90.0).abs() < 0.01, "{p:?}");
+    let r = super::tests::read(&format!("{gbt} 10 20 moveto <2121> show"));
+    assert!(super::tests::program_warnings(&r.warnings).is_empty(), "{:?}", r.warnings);
+    // Also where a notdef mapping of the CMap gives the code a CID.
+    let r = super::tests::read(&format!("{} 10 20 moveto <2122> show", font("GBT-H", "1 beginnotdefrange <2121> <217e> 1 endnotdefrange")));
+    assert_eq!(super::tests::program_warnings(&r.warnings), [super::text::UNMAPPED_CMAP], "{:?}", r.warnings);
+    assert_eq!(paths(&r).len(), 1, "{:?}", r.warnings);
+    // 78-RKSJ-H is read by 90ms-RKSJ-H, which has other forms of some characters: a warning where
+    // the font's own glyphs are drawn, but not for a code the CMap maps itself.
+    let near = font("78-RKSJ-H", "1 begincidchar <42> 1 endcidchar");
+    for (hex, warnings) in [("41", vec![super::text::NEAR_CMAP]), ("42", vec![])] {
+        let r = super::tests::read(&format!("{near} 10 20 moveto <{hex}> show"));
+        assert_eq!(super::tests::program_warnings(&r.warnings), warnings, "{hex}: {:?}", r.warnings);
+    }
+    // An unknown CMap is an error, as it is elsewhere.
+    check("/CIDInit /ProcSet findresource begin 12 dict begin begincmap { /Nowhere-H usecmap } stopped endcmap end end");
+}
+
+/// A notdef mapping can select a base font for an unmapped code or a missing CID glyph.
+#[test]
+fn notdef_mappings_can_select_base_fonts() {
+    let primary = cid_font_in_a_directory(false);
+    let base = format!(
+        "10 dict begin /FontName /Plain42 def /FontType 42 def /FontMatrix [1 0 0 1 0 0] def /FontBBox [0 0 1 1] def /PaintType 0 def\n\
+         /Encoding 256 array def 0 1 255 {{ Encoding exch /.notdef put }} for\n\
+         /CharStrings 1 dict def CharStrings begin /.notdef 0 def end\n\
+         /sfnts [\n{}] def FontName currentdict end definefont pop\n",
+        sfnts()
+    );
+    let cmap = coded_cmap("[null null]", "2 begincidchar <42> 9 <43> 1 endcidchar 1 usefont 1 beginnotdefrange <41> <43> 1 endnotdefrange");
+    check(&format!(
+        "{primary}{base}{cmap}/Plain42 50 selectfont <00> stringwidth pop /baseWidth exch def\n\
+         /X /Coded-H [/TestCID /Plain42] composefont 50 scalefont setfont\n\
+         (A) stringwidth pop baseWidth sub abs 0.01 lt\n\
+         (B) stringwidth pop baseWidth sub abs 0.01 lt and\n\
+         (C) stringwidth pop 30 sub abs 0.01 lt and"
+    ));
+}
+
+/// A missing glyph takes its notdef descendant's outline, width and matrix.
+#[test]
+fn notdef_glyphs_use_the_selected_descendants_metrics() {
+    let primary = String::from_utf8(cid_font(true)).unwrap();
+    let fallback = cid_font_in_a_directory(false)
+        .replace("/TestCID", "/FallbackCID")
+        .replace("/FontMatrix [1 0 0 1 0 0] def", "/FontMatrix [2 0 0 0.5 0 0] def");
+    let cmap = coded_cmap(
+        "[null null]",
+        "2 begincidchar <41> 9 <42> 9 endcidchar \
+         1 usefont 1 beginnotdefchar <41> 1 endnotdefchar 2 usefont 1 beginnotdefchar <42> 1 endnotdefchar",
+    );
+    let set = format!("{primary}{fallback}{cmap}/X /Coded-H [/TestCID /FallbackCID] composefont 50 scalefont setfont");
+    check(&format!("{set} (A) stringwidth pop 60 sub abs 0.01 lt (B) stringwidth pop 25 sub abs 0.01 lt and"));
+    check(&format!("{set} {{pop 60 sub abs 0.01 lt exch 65 eq and currentfont /CIDFontName get /FallbackCID eq and}} (A) cshow"));
+    for op in ["(A) show", "(A) false charpath fill", "{pop pop (A) show} (A) cshow"] {
+        let r = super::tests::read(&format!("{set} 10 20 moveto {op}"));
+        let p = paths(&r);
+        assert_eq!(p.len(), 1, "{op}: {:?}", r.warnings);
+        assert!((p[0].width() - 40.0).abs() < 0.01 && (p[0].height() - 12.5).abs() < 0.01, "{op}: {p:?}");
+    }
+    let vertical = set.replace("/WMode 0 def", "/WMode 1 def");
+    check(&format!("{vertical} (A) stringwidth 25 add abs 0.01 lt exch abs 0.01 lt and"));
+}
+
+/// A named fallback descendant interprets its own notdef CID in its character collection.
+#[test]
+fn notdef_glyphs_take_the_characters_of_the_selected_descendant() {
+    let cmap = coded_cmap(
+        &format!("[ {} {} ]", system_info("Identity"), system_info("Japan1")),
+        "2 begincidchar <41> 9 <42> 1 endcidchar 1 usefont 1 beginnotdefrange <41> <42> 3284 endnotdefrange",
+    );
+    let primary = String::from_utf8(cid_font(true)).unwrap();
+    let set = format!("{primary}{cmap}/X /Coded-H [/TestCID /NotInFile] composefont 20 scalefont setfont");
+    let r = super::tests::read(&format!("{set} 10 20 moveto (AB) show"));
+    assert_eq!(plain_texts(&r), ["日"], "{:?}", r.warnings);
+    assert_eq!(paths(&r).len(), 1);
+    let r = super::tests::read(&format!("{set} 10 20 moveto {{pop pop (A) show}} (A) cshow"));
+    assert_eq!(plain_texts(&r), ["日"], "{:?}", r.warnings);
+    check(&format!(
+        "gsave nulldevice {set} 10 20 moveto (A) false charpath currentpoint pop 10 sub (A) stringwidth pop sub grestore abs 0.01 lt"
+    ));
+}
+
+/// Text from a notdef descendant keeps the warning for a Unicode stand-in.
+#[test]
+fn unicode_cmap_stand_ins_warn_for_notdef_text() {
+    let primary = String::from_utf8(cid_font(true)).unwrap();
+    let mappings = format!(
+        "/CIDSystemInfo [ {} {} ] def 1 usefont 1 beginnotdefchar <65e5> 3722 endnotdefchar",
+        system_info("Identity"),
+        system_info("Japan1")
+    );
+    let cmap = extending_cmap("Own-H", "UniJIS2004-UTF16-H", &mappings);
+    let set = format!("{primary}{cmap}/X /Own-H [/TestCID /NotInFile] composefont 20 scalefont setfont");
+    let r = super::tests::read(&format!("{set} 10 20 moveto <65e5> show"));
+    assert_eq!(plain_texts(&r), ["本"], "{:?}", r.warnings);
+    assert_eq!(super::tests::program_warnings(&r.warnings), [super::text::NEAR_CMAP], "{:?}", r.warnings);
+}
+
+/// A code missing from an approximate parent warns unless the child maps it.
+#[test]
+fn approximate_predefined_cmap_misses_warn() {
+    let cid_font = String::from_utf8(cid_font(true)).unwrap();
+    let cases = [
+        ("78-RKSJ-H", "", vec![super::text::UNMAPPED_CMAP]),
+        ("78-RKSJ-H", "1 begincidchar <8540> 1 endcidchar", vec![]),
+        ("90ms-RKSJ-H", "", vec![]),
+    ];
+    for (parent, own, warnings) in cases {
+        let cmap = extending_cmap("Own-H", parent, own);
+        let set = format!("{cid_font}{cmap}/X /Own-H [/TestCID] composefont 50 scalefont setfont");
+        let r = super::tests::read(&format!("{set} 0 0 5 5 rectfill 10 20 moveto <8540> show"));
+        assert_eq!(super::tests::program_warnings(&r.warnings), warnings, "{parent} {own}: {:?}", r.warnings);
+    }
+}
+
+/// The CIDs a [`ParentCMap`](super::predefined_cmap::ParentCMap) gives the codes of a predefined
+/// CMap: a vertical one's glyph forms, also through its stand-in, those of the UTF-16 form of a
+/// Unicode code, and none for a code it doesn't map, for a CMap VectorCraft has no CIDs for, or for
+/// bytes that are no character.
+#[test]
+fn predefined_parents_give_the_cids_of_their_codes() {
+    let read = |name: &str| super::predefined_cmap::read_carried(name).map(std::rc::Rc::new);
+    let cases = [
+        ("90ms-RKSJ-H", 0x8141, 2, Some(634)),
+        ("90ms-RKSJ-V", 0x8141, 2, Some(7887)),
+        ("78-RKSJ-V", 0x8141, 2, Some(7887)),
+        ("90ms-RKSJ-V", 0x93fa, 2, Some(3284)),
+        ("90ms-RKSJ-H", 0x0d, 1, Some(231)),
+        ("90ms-RKSJ-H", 0x8540, 2, None),
+        ("GB-V", 0x5650, 2, Some(4559)),
+        // Not a code of GB-H, whose codes are two bytes of 0x21 to 0x7E.
+        ("GB-H", 0xd6d0, 2, None),
+        ("UniJIS-UTF8-H", 0xe697a5, 3, Some(3284)),
+        ("UniJIS-UTF8-H", 0x4142, 2, None),
+        ("UniJIS-UTF32-V", 0x3001, 4, Some(7887)),
+        ("UniJIS-UTF32-H", 0xd800, 4, None),
+        ("UniHojo-UTF16-H", 0x65e5, 2, None),
+        ("GBT-H", 0x2121, 2, None),
+    ];
+    for (cmap, code, len, cid) in cases {
+        let parent = super::predefined_cmap::ParentCMap::new(cmap, read).unwrap();
+        assert_eq!(parent.cid(code, len), cid, "{cmap} {code:x}");
+    }
+    for name in ["Nowhere-H", "Identity-H", "Adobe-Japan1-UCS2"] {
+        assert!(super::predefined_cmap::ParentCMap::new(name, read).is_none(), "{name}");
+    }
+}

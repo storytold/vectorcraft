@@ -11,7 +11,7 @@ use craft_geom::{Affine, Point, Vec2};
 use vectorcraft_doc::{CharStyle, Node, NodeId, NodeKind, TextObject};
 use vectorcraft_text::{FileFontInfo, FileGlyph, TextLayout};
 
-use super::cid::Base;
+use super::cid::{Base, Known};
 use super::graphics::MAX_APART;
 use super::interp::{Interp, matrix_obj, matrix_of};
 use super::obj::{Dict, DictRef, Key, Obj, Op, PsError, Res, ps_err};
@@ -1477,10 +1477,10 @@ struct Mapped {
     code: u8,
     /// The glyph name a CMap maps the character to, when the font's encoding has no code for it.
     name: Option<Rc<str>>,
-    cid: Option<(u32, Option<u32>)>,
-    /// The characters its CID stands for in a CIDFont the file only names, when it stands for any
+    cid: Option<(u32, Option<(DictRef, u32)>)>,
+    /// The characters shown in a CIDFont the file only names, with the fallback font if used
     /// ([`Interp::missing_cid_unicode`]).
-    text: Option<String>,
+    text: Option<(Option<DictRef>, String)>,
     outer: Affine,
     vertical: bool,
     /// The value of the character's code in the shown string (what `kshow` gives its procedure).
@@ -1488,6 +1488,16 @@ struct Mapped {
 }
 
 impl Mapped {
+    /// The descendant whose name and metrics are used when setting this character as type.
+    fn text_font(&self) -> &DictRef {
+        self.text.as_ref().and_then(|(font, _)| font.as_ref()).unwrap_or(&self.font)
+    }
+
+    /// Whether named type uses a different descendant from the character's own.
+    fn uses_fallback_text(&self) -> bool {
+        !self.text_font().same(&self.font)
+    }
+
     /// The last byte of the character's code in the shown string (what `cshow` gives its procedure).
     fn last(&self) -> u8 {
         (self.value & 0xff) as u8
@@ -1555,7 +1565,10 @@ fn type_size(m: Affine) -> Option<f64> {
 /// characters to set, as type, and how many they are.
 fn missing_cid_run(glyphs: &[Mapped]) -> Option<(NamedCid, usize)> {
     let first = glyphs.first()?;
-    let n = glyphs.iter().take_while(|g| g.text.is_some() && g.font.same(&first.font)).count();
+    let n = glyphs
+        .iter()
+        .take_while(|g| g.text.is_some() && g.text_font().same(first.text_font()) && g.uses_fallback_text() == first.uses_fallback_text())
+        .count();
     Some((missing_cid_text(glyphs.get(..n)?)?, n))
 }
 
@@ -1563,9 +1576,10 @@ fn missing_cid_run(glyphs: &[Mapped]) -> Option<(NamedCid, usize)> {
 /// font's matrix; `None` when there are none.
 fn missing_cid_text(glyphs: &[Mapped]) -> Option<NamedCid> {
     let g = glyphs.first()?;
+    let descendant = g.text_font();
     let mut font = Dict::new();
     {
-        let f = g.font.borrow();
+        let f = descendant.borrow();
         if let Some(name) = f.get(&Key::name("CIDFontName")).or_else(|| f.get(&Key::name("FontName"))) {
             font.insert(Key::name("FontName"), name.clone());
         }
@@ -1573,11 +1587,11 @@ fn missing_cid_text(glyphs: &[Mapped]) -> Option<NamedCid> {
     font.insert(Key::name("FontType"), Obj::Int(0));
     font.insert(Key::name("FMapType"), Obj::Int(9));
     font.insert(Key::name("FontMatrix"), matrix_obj(g.outer));
-    font.insert(Key::name("FDepVector"), Obj::array(vec![Obj::Dict(g.font.clone())]));
+    font.insert(Key::name("FDepVector"), Obj::array(vec![Obj::Dict(descendant.clone())]));
     let ems = if g.vertical { Ems::All } else { Ems::Blank };
     let mut codes = Decoded::default();
     for g in glyphs {
-        codes.push(g.value, g.text.iter().flat_map(|t| t.chars()));
+        codes.push(g.value, g.text.iter().flat_map(|(_, t)| t.chars()));
     }
     Some(NamedCid { codes, font: DictRef::new(font), vertical: g.vertical, ems })
 }
@@ -1637,6 +1651,12 @@ fn cid_units(f: &Dict) -> f64 {
 fn em_matrix(f: &Dict) -> Affine {
     let units = units(f);
     font_matrix(f, if units == 1.0 { 1.0 } else { 0.001 }) * Affine::scale(units)
+}
+
+/// A descendant that can provide a CID glyph.
+fn cid_descendant(font: &Obj) -> Option<&DictRef> {
+    let Obj::Dict(d) = font else { return None };
+    d.borrow().contains_key(&Key::name("CIDFontType")).then_some(d)
 }
 
 impl Interp<'_> {
@@ -1718,32 +1738,50 @@ impl Interp<'_> {
         let vertical = wmode.or_else(|| cmap.borrow().get(&Key::name("WMode")).and_then(Obj::as_num)) == Some(1.0);
         let map = self.cmap(&cmap)?;
         // Decoding stops when it would pass the budget left, which `spend` then reports.
-        let (chars, work) = map.decode(s, self.ops_left().saturating_mul(64));
+        let (mut chars, work) = map.decode(s, self.ops_left().saturating_mul(64));
         // Each code is compared with the CMap's ranges and mappings until one matches.
         self.spend((s.len() as u64).saturating_add(work / 64))?;
-        // The glyph names among them are looked up in their fonts' encodings.
-        for c in &chars {
+        if chars.iter().any(|c| c.known == Known::Not) {
+            self.out.warn(UNMAPPED_CMAP);
+        }
+        for c in &mut chars {
             if let Some(Base::Name(name)) = &c.base {
                 self.spend_encoding(name)?;
+            }
+            if c.cid.is_none()
+                && let Some((number, cid)) = c.notdef.take()
+                && matches!(fonts.get(number), Some(Obj::Dict(_)))
+            {
+                c.font = number;
+                c.cid = Some(cid);
             }
         }
         // The CID → Unicode CMap of each descendant the string uses that the file only names.
         let mut tables = std::collections::BTreeMap::new();
-        for c in chars.iter().filter(|c| c.base.is_none()) {
-            if let std::collections::btree_map::Entry::Vacant(slot) = tables.entry(c.font)
-                && let Some(Obj::Dict(d)) = fonts.get(c.font)
+        let used = chars.iter().filter(|c| c.base.is_none()).flat_map(|c| std::iter::once(c.font).chain(c.notdef.map(|(font, _)| font)));
+        for number in used {
+            if let std::collections::btree_map::Entry::Vacant(slot) = tables.entry(number)
+                && let Some(Obj::Dict(d)) = fonts.get(number)
             {
                 // At a size type isn't set at (0, say), its characters are left out.
                 let sets = {
                     let d = d.borrow();
                     type_size(self.xf() * outer * em_matrix(&d)).is_some()
                 };
-                slot.insert(if sets { self.missing_cid_unicode(d, &cmap, c.font)? } else { None });
+                slot.insert(if sets { self.missing_cid_unicode(d, &cmap, number)? } else { None });
             }
         }
-        Ok(chars
-            .into_iter()
-            .filter_map(|c| match (fonts.get(c.font), c.base) {
+        let text_for = |font: usize, cid: u32, source: Option<char>| {
+            let unicode = tables.get(&font)?.as_ref()?;
+            match source {
+                Some(c) => (!c.is_control()).then(|| c.to_string()),
+                None => super::predefined_cmap::cid_text(unicode, cid),
+            }
+        };
+        let mut glyphs = Vec::with_capacity(chars.len());
+        let mut warn_near = false;
+        for c in chars {
+            let glyph = match (fonts.get(c.font), c.base) {
                 // A base font's code, or its glyph name (at the code its encoding gives it, if any).
                 (Some(Obj::Dict(d)), Some(Base::Code(code))) => {
                     Some(Mapped { font: d.clone(), pick: 0, code, name: None, cid: None, text: None, outer, vertical, value: c.value })
@@ -1758,23 +1796,55 @@ impl Interp<'_> {
                 (Some(Obj::Dict(d)), None) if !d.borrow().contains_key(&Key::name("CIDFontType")) => {
                     Some(Mapped { font: d.clone(), pick: 0, code: 0, name: None, cid: None, text: None, outer, vertical, value: c.value })
                 }
-                (Some(Obj::Dict(d)), None) => Some(Mapped {
-                    font: d.clone(),
-                    pick: 0,
-                    code: (c.cid & 0xff) as u8,
-                    name: None,
-                    cid: Some((c.cid, c.notdef)),
-                    text: tables.get(&c.font).and_then(Option::as_ref).and_then(|unicode| {
-                        let text = |cid| super::predefined_cmap::cid_text(unicode, cid);
-                        text(c.cid).or_else(|| text(c.notdef?))
-                    }),
-                    outer,
-                    vertical,
-                    value: c.value,
-                }),
+                (Some(Obj::Dict(d)), None) => {
+                    let notdef = c.notdef.and_then(|(number, cid)| Some((cid_descendant(fonts.get(number)?)?.clone(), cid)));
+                    let cid = c.cid.unwrap_or(0);
+                    let text = text_for(c.font, cid, c.unicode).map(|t| (None, t)).or_else(|| {
+                        let (number, cid) = c.notdef?;
+                        Some((Some(notdef.as_ref()?.0.clone()), text_for(number, cid, None)?))
+                    });
+                    Some(Mapped {
+                        font: d.clone(),
+                        pick: 0,
+                        code: (cid & 0xff) as u8,
+                        name: None,
+                        cid: Some((cid, notdef)),
+                        text,
+                        outer,
+                        vertical,
+                        value: c.value,
+                    })
+                }
                 _ => None,
-            })
-            .collect())
+            };
+            let Some(mut g) = glyph else { continue };
+            self.resolve_cid_notdef(&mut g, c.notdef.and_then(|(number, _)| fonts.get(number)))?;
+            // Text from a notdef descendant still needs the stand-in warning.
+            let own_unicode = c.unicode.is_some() && matches!(&g.text, Some((None, _)));
+            warn_near |= c.known == Known::Nearly && !own_unicode;
+            glyphs.push(g);
+        }
+        if warn_near {
+            self.out.warn(NEAR_CMAP);
+        }
+        Ok(glyphs)
+    }
+
+    /// A missing CID can use named fallback text or a base font's code 0.
+    fn resolve_cid_notdef(&mut self, g: &mut Mapped, notdef_font: Option<&Obj>) -> Res<()> {
+        let Some((cid, _)) = &g.cid else { return Ok(()) };
+        if matches!(&g.text, Some((Some(_), _))) && self.cid_glyph(&g.font, *cid)?.is_some() {
+            g.text = None;
+        } else if g.text.is_none()
+            && let Some(Obj::Dict(d)) = notdef_font
+            && !d.borrow().contains_key(&Key::name("CIDFontType"))
+            && self.cid_glyph(&g.font, *cid)?.is_none()
+        {
+            g.font = d.clone();
+            g.code = 0;
+            g.cid = None;
+        }
+        Ok(())
     }
 
     /// The codes of `s` with the characters each stands for, the font to set them in and whether
@@ -1854,7 +1924,9 @@ impl Interp<'_> {
         }
         let glyphs = self.cid_chars(&font, s)?;
         let Some(first) = glyphs.first() else { return Ok(None) };
-        if !glyphs.iter().any(|g| g.text.is_some()) || !glyphs.iter().all(|g| g.cid.is_some() && g.font.same(&first.font)) {
+        if !glyphs.iter().any(|g| g.text.is_some())
+            || !glyphs.iter().all(|g| g.cid.is_some() && g.font.same(&first.font) && !g.uses_fallback_text())
+        {
             return Ok(None);
         }
         if glyphs.iter().any(|g| g.text.is_none()) {
@@ -2002,11 +2074,14 @@ impl Interp<'_> {
     fn composite_cshow(&mut self, glyphs: &[Mapped], proc: &Obj, root: Option<DictRef>) -> Res {
         let Some(composite) = root.clone() else { return Ok(()) };
         for g in glyphs {
-            let v = self.composite_glyph(g, Point::ZERO, Draw::No)?;
+            let (v, descendant) = match &g.cid {
+                Some((cid, notdef)) if g.text.is_none() => self.cid_glyph_at(g, *cid, notdef.as_ref(), Point::ZERO, Draw::No)?,
+                _ => (self.composite_glyph(g, Point::ZERO, Draw::No)?, g.text_font()),
+            };
             self.push(Obj::Int(i64::from(g.last())))?;
             self.push_num(v.x)?;
             self.push_num(v.y)?;
-            let selected = self.transformed(&g.font, g.outer)?;
+            let selected = self.transformed(descendant, g.outer)?;
             self.cshow = Some(CShowFont { selected: selected.clone(), root: composite.clone(), code: None, mapped: Some(g.clone()) });
             self.g.font = Some(selected);
             let go = self.body(proc);
@@ -2103,7 +2178,7 @@ impl Interp<'_> {
             if self.out.drawn.len() > before {
                 kerned.push(before..self.out.drawn.len());
             }
-            if let Some(t) = &g.text {
+            if let Some((_, t)) = &g.text {
                 text.push_str(t);
                 continue;
             }
@@ -2146,8 +2221,8 @@ impl Interp<'_> {
             self.show_named_cid(&named, &Spacing::Plain, paint)?;
             return Ok(self.user_point()? - at);
         }
-        if let Some((cid, notdef)) = g.cid {
-            return self.cid_glyph_at(g, cid, notdef, at, paint);
+        if let Some((cid, notdef)) = &g.cid {
+            return self.cid_glyph_at(g, *cid, notdef.as_ref(), at, paint).map(|(width, _)| width);
         }
         if builds {
             let glyph = g.name.clone().map_or(Glyph::Code(g.code), Glyph::Name);
@@ -2187,22 +2262,28 @@ impl Interp<'_> {
     }
 
     /// Glyph `cid` of CIDFont `g.font` at user point `at` (else the notdef mapping's glyph, else
-    /// CID 0's) → its width (user space), or its vertical displacement in writing mode 1 (the
-    /// glyph's origin then half its width left of the point and 0.88 em above it, and the next
-    /// one an em below it, the defaults ISO 32000-1 §9.7.4.3 gives CIDFonts without vertical
-    /// metrics). In a CIDFont the file doesn't carry, a CID that stands for no known character
-    /// draws nothing, an em wide.
-    fn cid_glyph_at(&mut self, g: &Mapped, cid: u32, notdef: Option<u32>, at: Point, paint: Draw) -> Res<Vec2> {
-        let (em, fm) = {
-            let f = g.font.borrow();
-            (cid_units(&f), g.outer * cid_matrix(&f))
-        };
-        let mut glyph = self.cid_glyph(&g.font, cid)?;
-        for other in [notdef, Some(0)].into_iter().flatten() {
-            if glyph.is_none() {
-                glyph = self.cid_glyph(&g.font, other)?;
+    /// CID 0's). Returns its displacement in user space and the descendant that supplies the
+    /// glyph. In writing mode 1, the glyph's origin is half its width left of the point and 0.88 em
+    /// above it, and the next point is an em below it (the defaults in ISO 32000-1 §9.7.4.3).
+    /// A CID with no glyph or known character draws nothing, an em wide.
+    fn cid_glyph_at<'a>(&mut self, g: &'a Mapped, cid: u32, notdef: Option<&'a (DictRef, u32)>, at: Point, paint: Draw) -> Res<(Vec2, &'a DictRef)> {
+        let mut font = &g.font;
+        let mut glyph = self.cid_glyph(font, cid)?;
+        if glyph.is_none()
+            && let Some((other, cid)) = notdef
+        {
+            glyph = self.cid_glyph(other, *cid)?;
+            if glyph.is_some() {
+                font = other;
             }
         }
+        if glyph.is_none() {
+            glyph = self.cid_glyph(font, 0)?;
+        }
+        let (em, fm) = {
+            let f = font.borrow();
+            (cid_units(&f), g.outer * cid_matrix(&f))
+        };
         let (outline, w) = match glyph {
             Some(g) => g,
             None => {
@@ -2212,10 +2293,10 @@ impl Interp<'_> {
         };
         if g.vertical {
             self.type42_paint(outline, at, fm * Affine::translate((-w / 2.0, -0.88 * em)), paint)?;
-            return Ok(fm * Point::new(0.0, -em) - fm * Point::ZERO);
+            return Ok((fm * Point::new(0.0, -em) - fm * Point::ZERO, font));
         }
         self.type42_paint(outline, at, fm, paint)?;
-        Ok(fm * Point::new(w, 0.0) - fm * Point::ZERO)
+        Ok((fm * Point::new(w, 0.0) - fm * Point::ZERO, font))
     }
 
     /// Glyph `code` (or the glyph named `name`) of font `font` from the font program it carries
@@ -2625,6 +2706,12 @@ const SHOWN_BYTES: usize = 128;
 
 /// The warning for type in a predefined CMap whose mappings VectorCraft doesn't have.
 pub(super) const UNREAD_CMAP: &str = "type in a CMap that couldn't be read was left out";
+
+/// The warning when a stand-in for a predefined CMap may change a character or its glyph form.
+pub(super) const NEAR_CMAP: &str = "type in a CMap that VectorCraft doesn't have may show other characters, or other forms of them";
+
+/// The warning for codes of a predefined CMap whose CIDs VectorCraft doesn't have, shown as the notdef glyph.
+pub(super) const UNMAPPED_CMAP: &str = "characters in a CMap that VectorCraft doesn't have are shown as missing glyphs";
 
 /// Most Type 42 fonts whose TrueType data is kept between glyphs.
 const MAX_TYPE42: usize = 16;
