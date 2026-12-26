@@ -998,6 +998,9 @@ fn color_plates_reports_an_unreadable_placed_file() {
         assert_eq!(reply.get("incomplete"), expected.as_ref(), "missing {missing}: {reply}");
         let sample = s.execute("color.samplePlate", &json!({"x": 200, "y": 150, "plate": "Magenta"})).unwrap();
         assert_eq!(sample.get("incomplete"), reply.get("incomplete"), "missing {missing}: {sample}");
+        let err = s.execute("view.separationsPreview", &json!({"only": "Unknown Ink"})).unwrap_err().to_string();
+        assert!(err.contains("unknown plate `Unknown Ink`"), "missing {missing}: {err}");
+        assert_eq!(err.contains("unknown plate `Unknown Ink` (a placed file could not be read)"), missing, "{err}");
     }
 }
 

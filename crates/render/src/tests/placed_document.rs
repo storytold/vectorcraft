@@ -593,6 +593,45 @@ fn a_placed_files_ink_follows_the_documents_swatch_of_its_name() {
     }
 }
 
+/// A file on a regular layer defines the shared ink for listing and sampling plates.
+/// A file on a template layer still contributes a swatch when it alone defines the name.
+#[test]
+fn a_file_on_a_template_layer_does_not_define_an_ink_that_prints() {
+    let _serial = serial();
+    let mut doc = cmyk_host("sample-plate-regular-ink", spot_page("Template Ink"));
+    let process = ink_swatch("Template Ink", Color::cmyk(0.0, 1.0, 0.0, 0.0), false);
+    let mut read = spot_page("Template Ink");
+    *read.0.swatch_mut("Template Ink").unwrap() = process.clone();
+    let key = "sample-plate-template-ink";
+    let placed = placed_node(51, key, 40.0, 20.0, Affine::translate((10.0, 70.0)));
+    keep_file(&mut doc, key, &placed, read);
+
+    let mut layer = Node::layer(NodeId(52), "Template", vectorcraft_doc::LayerColor::Preset(1));
+    if let NodeKind::Layer { template, children, .. } = &mut layer.kind {
+        *template = true;
+        children.push(Arc::new(placed));
+    }
+
+    for child in [layer.clone(), Node::group(NodeId(53), vec![Arc::new(layer)])] {
+        let mut doc = doc.clone();
+        let parent = doc.layers[0].id;
+        doc.insert(Some(parent), 1, child).unwrap();
+        let found = doc.placed_swatches(proof::PlacedFiles::Drawn);
+        assert_eq!(found.swatches, [ink_swatch("Template Ink", Color::cmyk(0.0, 1.0, 1.0, 0.0), true)]);
+        assert_eq!(plate_names(&doc), ["Cyan", "Magenta", "Yellow", "Black", "Template Ink"]);
+
+        let _reads = doc.use_prepared_placed_reads();
+        let mut renderer = Renderer::new();
+        let setup = proof::ProofSetup::default();
+        let at = craft_geom::Point::new(30.0, 30.0);
+        assert!(proof::sample_plate(&mut renderer, &doc, &setup, "Template Ink", at).unwrap() > 90.0);
+        assert!(proof::sample_plate(&mut renderer, &doc, &setup, "Magenta", at).unwrap() < 1.0);
+
+        doc.remove(NodeId(50)).unwrap();
+        assert_eq!(doc.placed_swatches(proof::PlacedFiles::Drawn).swatches, [process.clone()]);
+    }
+}
+
 /// Removing the placed file that defines an ink draws the whole preview again, since the other file
 /// that uses the ink takes its color from its own swatch now; removing the other one does not.
 #[test]

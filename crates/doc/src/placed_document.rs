@@ -20,7 +20,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -1675,22 +1675,24 @@ impl PlacedFile {
     }
 }
 
-/// Take the hidden layers out of `nodes`, and out of the layers kept.
-fn drop_hidden_layers(nodes: &mut Vec<Arc<Node>>) {
-    fn holds_hidden(n: &Node) -> bool {
-        n.children().into_iter().flatten().any(|c| matches!(c.kind, NodeKind::Layer { .. }) && (!c.visible || holds_hidden(c)))
-    }
+/// A matching layer can be reached through the holders selected by `enters`.
+fn holds_layer(n: &Node, matches: &dyn Fn(&Node) -> bool, enters: &dyn Fn(&Node) -> bool) -> bool {
+    (n.is_layer() && matches(n)) || (enters(n) && n.children().into_iter().flatten().any(|c| holds_layer(c, matches, enters)))
+}
+
+/// Drop matching layers through the same holders, cloning only nodes that contain a match.
+fn drop_layers(nodes: &mut Vec<Arc<Node>>, drops: &dyn Fn(&Node) -> bool, enters: &dyn Fn(&Node) -> bool) {
     nodes.retain_mut(|n| {
-        if !matches!(n.kind, NodeKind::Layer { .. }) {
-            return true;
+        if n.is_layer() && drops(n) {
+            return false;
         }
-        if n.visible
-            && holds_hidden(n)
+        if enters(n)
+            && n.children().into_iter().flatten().any(|c| holds_layer(c, drops, enters))
             && let Some(children) = Arc::make_mut(n).children_mut()
         {
-            drop_hidden_layers(children);
+            drop_layers(children, drops, enters);
         }
-        n.visible
+        true
     });
 }
 
@@ -1706,8 +1708,8 @@ impl Document {
     /// before theirs has. The files placed in those files count too, with the depth and the number of
     /// nested reads limited as there. The hidden layers of this document bring none, as in print,
     /// which leaves them out; a file placed on one and elsewhere too can be read by either path.
-    /// Other hidden objects count, as they do there. [`Self::scope_placed_brushes`] adds the files
-    /// that brushes place.
+    /// Other hidden objects count, as they do there. Files on template layers, which do not print,
+    /// come last. [`Self::scope_placed_brushes`] adds the files that brushes place.
     pub fn placed_swatches(&self, files: PlacedFiles) -> PlacedSwatches {
         let mut found = PlacedSwatches { complete: true, ..PlacedSwatches::default() };
         if self.images.is_empty() {
@@ -1721,9 +1723,30 @@ impl Document {
         let mut left = Vec::new();
         {
             let mut layers = self.layers.clone();
-            drop_hidden_layers(&mut layers);
-            let shown: Vec<&Node> = layers.iter().chain(roots(self).skip(self.layers.len())).map(Arc::as_ref).collect();
-            PlacedFile::push_all(self, &shown, dependencies, 0, &mut left);
+            drop_layers(&mut layers, &|n| !n.visible, &Node::is_layer);
+            let printing = layers.iter().any(|n| holds_layer(n, &Node::is_template, &|_| true)).then(|| {
+                let mut printing = layers.clone();
+                drop_layers(&mut printing, &Node::is_template, &|_| true);
+                printing
+            });
+            let art: Vec<&Node> = printing.as_ref().unwrap_or(&layers).iter().chain(roots(self).skip(self.layers.len())).map(Arc::as_ref).collect();
+            PlacedFile::push_all(self, &art, dependencies, 0, &mut left);
+            if printing.is_some() {
+                let shown: Vec<&Node> = layers.iter().map(Arc::as_ref).collect();
+                let mut templates = Vec::new();
+                PlacedFile::push_all(self, &shown, dependencies, 0, &mut templates);
+                let at: HashMap<String, usize> = left.iter().enumerate().map(|(i, file)| (file.links[0].key.clone(), i)).collect();
+                templates.retain(|file| {
+                    let Some(&i) = at.get(&file.links[0].key) else { return true };
+                    for link in &file.links {
+                        left[i].add_link(link);
+                    }
+                    false
+                });
+                // The scan pops files from the end, so files on template layers go first here.
+                templates.append(&mut left);
+                left = templates;
+            }
             let at: BTreeMap<String, usize> = left.iter().enumerate().map(|(i, file)| (file.links[0].key.clone(), i)).collect();
             self.visit_placed(|_, p| {
                 if let Some(&i) = at.get(&p.key) {

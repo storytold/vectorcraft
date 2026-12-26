@@ -216,7 +216,7 @@ pub fn specs() -> Vec<CommandSpec> {
              or had only its preview available after the scan)}",
             always,
             |s, _| {
-                let (plates, complete) = separation_plates(s, proof::PlacedFiles::Every);
+                let (plates, complete, _) = separation_plates(s, proof::PlacedFiles::Every);
                 Ok(plates_json(&plates, !complete))
             }
         ),
@@ -1810,14 +1810,14 @@ fn placed_plates_complete(found: &proof::PlacedPlates) -> bool {
     found.complete && found.has_full_bytes()
 }
 
-/// The active document's plates and whether the scan read every placed file with its full bytes still available.
-fn separation_plates(s: &Session, files: proof::PlacedFiles) -> (Vec<proof::Plate>, bool) {
+/// The active document's plates, whether the scan completed with full bytes still available, and whether the scan itself completed.
+fn separation_plates(s: &Session, files: proof::PlacedFiles) -> (Vec<proof::Plate>, bool, bool) {
     s.active().map_or_else(
-        || (Vec::new(), true),
+        || (Vec::new(), true, true),
         |d| {
             let found = proof::placed_plates(&d.doc, files);
             let complete = placed_plates_complete(&found);
-            (found.plates, complete)
+            (found.plates, complete, found.complete)
         },
     )
 }
@@ -1875,12 +1875,19 @@ fn separations(s: &mut Session, p: &Value) -> Result<Value> {
     // changed while it is off, reads no file.
     let named = ["plates", "only", "soloToggle", "toggle"].iter().any(|key| p.get(*key).is_some_and(|v| !v.is_null()));
     let shows = named || on.unwrap_or(v.separations.is_some());
-    let (plates, complete) = separation_plates(s, if shows { proof::PlacedFiles::Every } else { proof::PlacedFiles::Read });
+    let (plates, complete, scan_complete) = separation_plates(s, if shows { proof::PlacedFiles::Every } else { proof::PlacedFiles::Read });
     let all: Vec<String> = match s.active() {
         Some(_) => plates.iter().map(|p| p.name.clone()).collect(),
         None => cms::PROCESS_PLATES.iter().map(|s| s.to_string()).collect(),
     };
-    let check = |n: &str| if all.iter().any(|a| a == n) { Ok(n.to_string()) } else { Err(bad(C, format!("unknown plate `{n}`"))) };
+    let check = |n: &str| {
+        if all.iter().any(|a| a == n) {
+            Ok(n.to_string())
+        } else {
+            let note = if scan_complete { "" } else { " (a placed file could not be read)" };
+            Err(bad(C, format!("unknown plate `{n}`{note}")))
+        }
+    };
     if let Some(on) = on {
         v.separations = if on { Some(v.separations.take().unwrap_or_else(|| all.clone())) } else { None };
     }

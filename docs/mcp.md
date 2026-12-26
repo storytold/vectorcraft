@@ -2961,7 +2961,8 @@ process plates, and an image's own plate of that ink prints there in the swatch'
 `color.plates`, `color.samplePlate`, and `view.separationsPreview` return `"incomplete": true` when they scan every placed file
 and a file could not be read, exceeded nesting limits, or had only its preview available after the scan.
 The key is omitted otherwise, including when `view.separationsPreview` lists only placed files that are already cached.
-If `color.samplePlate` rejects an unknown plate and a placed file could not be read, the error also mentions the read failure.
+If `color.samplePlate` or `view.separationsPreview` rejects an unknown plate and a placed file could not be read,
+the error also mentions the read failure.
 
 `view.separationsPreview {soloToggle: plate}` is the Separations panel's Alt-click on a plate's eye: it shows that
 plate alone, and when that plate is already the only one of the active document's plates shown, it shows every
