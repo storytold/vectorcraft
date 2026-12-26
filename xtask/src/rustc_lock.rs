@@ -23,6 +23,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{File, TryLockError};
 use std::path::Path;
 use std::process::{Command, ExitCode};
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 
 /// The folder of the lock files of a build that runs through [`wrap`]; set only on that build's
@@ -109,12 +110,13 @@ fn crate_name(args: &[OsString]) -> Option<&OsString> {
 /// Cargo runs `xtask <rustc> <args>...` as `RUSTC_WRAPPER`: runs rustc (through the wrapper that
 /// was set before, if any) with its memory reserved in the folder `lock`, and exits with its status.
 pub fn wrap(lock: &Path, argv: &[OsString]) -> ExitCode {
+    let cargo = parent();
     let Some((rustc, args)) = argv.split_first() else {
         eprintln!("xtask: {LOCK_ENV} is set, and cargo passed no rustc to wrap");
         return ExitCode::from(2);
     };
     // The reservation ends when `_held` drops, after rustc exits.
-    let _held = match weight(args).map(|gib| reserve(lock, gib, LIMIT, JobServer::from_env)) {
+    let _held = match weight(args).map(|gib| reserve(lock, gib, LIMIT, || JobServer::from_env(cargo))) {
         Some(Err(e)) => {
             eprintln!("xtask: rustc locks in {}: {e}", lock.display());
             return ExitCode::from(2);
@@ -230,28 +232,31 @@ impl Drop for Returned {
 struct JobServer {
     read: File,
     write: File,
+    /// The id of the Cargo process that started this one.
+    cargo: u32,
 }
 
 impl JobServer {
     /// The job server rustc finds in the environment; `None` when there is none, or when it is not a
-    /// pipe (it is a semaphore on Windows).
-    fn from_env() -> Option<JobServer> {
+    /// pipe (it is a semaphore on Windows). `cargo` is the [`parent`] this process started with.
+    fn from_env(cargo: u32) -> Option<JobServer> {
         let flags = ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"].iter().find_map(std::env::var_os)?;
-        JobServer::from_flags(flags.to_str()?)
+        JobServer::from_flags(flags.to_str()?, cargo)
     }
 
     /// The job server that the last `--jobserver-auth=` of `flags` names: `fifo:<path>`, or the
     /// numbers of the pipe's two descriptors, which this process inherited.
-    fn from_flags(flags: &str) -> Option<JobServer> {
+    fn from_flags(flags: &str, cargo: u32) -> Option<JobServer> {
         let auth = flags.split_whitespace().filter_map(|f| f.strip_prefix("--jobserver-auth=")).next_back()?;
         if let Some(path) = auth.strip_prefix("fifo:") {
             // Opening a fifo only to read or only to write waits for the other side.
             let open = || File::options().read(true).write(true).open(path).ok();
-            return Some(JobServer { read: open()?, write: open()? });
+            return Some(JobServer { read: open()?, write: open()?, cargo });
         }
         let (read, write) = auth.split_once(',')?;
         let path = |fd: &str| fd.parse::<u32>().ok().map(|fd| format!("/dev/fd/{fd}"));
-        Some(JobServer { read: File::open(path(read)?).ok()?, write: File::options().write(true).open(path(write)?).ok()? })
+        let write = File::options().write(true).open(path(write)?).ok()?;
+        Some(JobServer { read: File::open(path(read)?).ok()?, write, cargo })
     }
 
     /// Returns this process's token to the pipe; `false` when the pipe does not take it.
@@ -260,14 +265,38 @@ impl JobServer {
         (&self.write).write_all(b"|").is_ok()
     }
 
-    /// Waits for a token. When the pipe fails or has ended, the compile goes on without one.
+    /// Waits for a token. The compile goes on without one when the pipe fails or has ended, and when
+    /// Cargo has ended: the tokens it held are then lost, and this process keeps the pipe open. The
+    /// pipe serves only that Cargo, which `ci archive` starts outside any other build, so a token
+    /// that the thread below reads after that is missed by nobody.
     fn acquire(&self) {
         use std::io::{ErrorKind, Read};
-        // The pipe is in non-blocking mode when a process that shares it has set that.
-        while (&self.read).read_exact(&mut [0]).is_err_and(|e| e.kind() == ErrorKind::WouldBlock) {
-            std::thread::sleep(Duration::from_millis(50));
+        let Ok(mut read) = self.read.try_clone() else { return };
+        let (done, token) = std::sync::mpsc::channel();
+        // The read has no time limit, so a thread waits in it.
+        let reader = std::thread::Builder::new().spawn(move || {
+            // The pipe is in non-blocking mode when a process that shares it has set that.
+            while read.read_exact(&mut [0]).is_err_and(|e| e.kind() == ErrorKind::WouldBlock) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = done.send(());
+        });
+        while reader.is_ok() && token.recv_timeout(Duration::from_millis(200)) == Err(RecvTimeoutError::Timeout) {
+            if parent() != self.cargo {
+                return;
+            }
         }
     }
+}
+
+/// The id of the process that started this one, which another process takes over when that one ends;
+/// 0 on Windows, where there is no pipe to wait for.
+fn parent() -> u32 {
+    #[cfg(unix)]
+    let id = std::os::unix::process::parent_id();
+    #[cfg(not(unix))]
+    let id = 0;
+    id
 }
 
 #[cfg(test)]
@@ -372,7 +401,7 @@ mod tests {
     fn server((read, write): &(std::io::PipeReader, std::io::PipeWriter)) -> JobServer {
         use std::os::fd::AsRawFd;
         let (read, write) = (read.as_raw_fd(), write.as_raw_fd());
-        JobServer::from_flags(&format!("-j --jobserver-fds={read},{write} --jobserver-auth={read},{write}")).unwrap()
+        JobServer::from_flags(&format!("-j --jobserver-fds={read},{write} --jobserver-auth={read},{write}"), parent()).unwrap()
     }
 
     #[test]
@@ -401,13 +430,31 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn a_compile_whose_cargo_has_ended_stops_waiting_for_a_token() {
+        // No token is free, and the open write end keeps the pipe from ending.
+        let pipe = std::io::pipe().unwrap();
+        let mut orphan = server(&pipe);
+        // Another process is the parent now, as after the end of Cargo.
+        orphan.cargo += 1;
+        let (done, went_on) = mpsc::channel();
+        std::thread::spawn(move || {
+            orphan.acquire();
+            done.send(()).unwrap();
+        });
+        // The limit only ends the test when it still waits for a token.
+        assert_eq!(went_on.recv_timeout(Duration::from_secs(60)), Ok(()));
+        drop(pipe);
+    }
+
+    #[test]
     #[cfg(unix)]
     fn a_fifo_job_server_gives_and_takes_tokens() {
         // The flags are split at spaces, which a `TMPDIR` can hold.
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let fifo = dir.path().join("jobs");
         assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
-        let server = JobServer::from_flags(&format!("-j --jobserver-auth=3,4 --jobserver-auth=fifo:{}", fifo.display())).unwrap();
+        let server = JobServer::from_flags(&format!("-j --jobserver-auth=3,4 --jobserver-auth=fifo:{}", fifo.display()), parent()).unwrap();
         assert!(server.release());
         server.acquire();
     }
@@ -415,7 +462,7 @@ mod tests {
     #[test]
     fn flags_that_name_no_pipe_give_no_job_server() {
         for flags in ["", "-j", "--jobserver-auth=__rust_jobserver_semaphore_1", "--jobserver-auth=-2,-2", "--jobserver-auth=fifo:/no/such/fifo"] {
-            assert!(JobServer::from_flags(flags).is_none(), "{flags}");
+            assert!(JobServer::from_flags(flags, parent()).is_none(), "{flags}");
         }
     }
 
