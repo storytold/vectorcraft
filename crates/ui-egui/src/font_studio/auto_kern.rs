@@ -12,7 +12,6 @@ use super::*;
 
 const LABEL: &str = tl_later!("Auto Space and Kern");
 const CHANGED: &str = tl_later!("The drawing or the font changed before the kerning was ready. Choose Auto Space and Kern again.");
-
 /// The settings that the spacing and the kerning do not depend on.
 const FREE: [&str; 3] = ["family", "sample", "characterSets"];
 
@@ -55,11 +54,12 @@ impl AutoKern {
     }
 }
 
-/// Opens the Kerning tab of Create Font and starts a run, as the command does without parameters.
+/// Opens the Kerning tab of Create Font and asks for a run for the active drawing, as the command does without
+/// parameters.
 pub(crate) fn open(app: &mut VectorcraftApp) {
     app.ui.font_studio.get_or_insert_with(Default::default).open = true;
     app.ui.font_studio_view.tab = window::Tab::Kerning;
-    app.ui.font_studio_view.auto_kern = true;
+    app.ui.font_studio_view.auto_kern.extend(app.session.active().map(|state| state.uid));
 }
 
 /// Shows the controls. → whether a setting changed.
@@ -481,6 +481,83 @@ mod tests {
         panel.frame();
         panel.frame();
         assert!(saved_pairs(&panel).contains("AV -"), "{}", studio(&panel).error);
+    }
+
+    /// Closing the drawing stops its run, whether the window shows that drawing or another one.
+    #[test]
+    fn closing_the_drawing_stops_its_run() {
+        for shown in [true, false] {
+            let jobs = Arc::new(ManualJobs::new());
+            let mut panel = kerning_tab(&jobs);
+            panel.click(LABEL);
+            panel.frame();
+            let progress = studio(&panel).auto_kern.running.unwrap().progress;
+            let font = panel.app().session.active_index().unwrap();
+            panel.app().session.add_document(Document::new(300., 300.), None);
+            panel.frame();
+            if shown {
+                panel.app().session.set_active(font);
+                panel.frame();
+            }
+            assert!(!progress.cancelled(), "another active drawing leaves the run alone");
+
+            assert!(panel.app().session.close_document(font));
+            panel.frame();
+            assert!(progress.cancelled(), "the closed drawing was shown: {shown}");
+            finish_jobs(&mut panel, &jobs);
+            assert!(studio(&panel).auto_kern.running.is_none());
+            assert_eq!((saved_pairs(&panel), studio(&panel).error), (String::new(), String::new()));
+        }
+    }
+
+    /// Create Font after the command was chosen in the first of two drawings, with the second one active. The second has the
+    /// same letters and font settings, so a run could start on it. → the panel and the tab of the first drawing.
+    fn command_before_another_drawing(jobs: &Arc<ManualJobs>) -> (Panel, usize) {
+        let mut app = app_with_letters(jobs);
+        app.run("document.setFontSettings", serde_json::json!({"family": "Proof"})).unwrap();
+        let mut panel = clean_glyph_panel(app);
+        crate::menus::invoke(&mut panel.app(), vectorcraft_engine::font_auto_kern::COMMAND, serde_json::json!({}));
+        let first = panel.app().session.active_index().unwrap();
+        let copy = panel.app().session.active().unwrap().doc.as_ref().clone();
+        panel.app().session.add_document(copy, None);
+        panel.frame();
+        panel.frame();
+        assert!(studio(&panel).auto_kern.running.is_none(), "the run is not for the second drawing");
+        (panel, first)
+    }
+
+    #[test]
+    fn a_run_waits_for_the_drawing_the_command_was_chosen_in() {
+        let jobs = Arc::new(ManualJobs::new());
+        let (mut panel, first) = command_before_another_drawing(&jobs);
+        finish_jobs(&mut panel, &jobs);
+        assert_eq!(saved_pairs(&panel), "");
+
+        panel.app().session.set_active(first);
+        panel.frame();
+        assert!(studio(&panel).auto_kern.running.is_some());
+        finish_jobs(&mut panel, &jobs);
+        assert!(saved_pairs(&panel).contains("AV -"), "{}", studio(&panel).error);
+    }
+
+    #[test]
+    fn closing_the_window_or_the_drawing_drops_a_run_that_waits() {
+        let jobs = Arc::new(ManualJobs::new());
+        let (mut panel, first) = command_before_another_drawing(&jobs);
+        panel.app().ui.font_studio.as_mut().unwrap().open = false;
+        panel.frame();
+        panel.app().ui.font_studio.as_mut().unwrap().open = true;
+        panel.app().session.set_active(first);
+        panel.frame();
+        panel.frame();
+        assert!(studio(&panel).auto_kern.running.is_none());
+
+        let (mut panel, first) = command_before_another_drawing(&jobs);
+        assert!(!panel.app().ui.font_studio_view.auto_kern.is_empty());
+        assert!(panel.app().session.close_document(first));
+        panel.frame();
+        assert!(panel.app().ui.font_studio_view.auto_kern.is_empty());
+        assert!(studio(&panel).auto_kern.running.is_none());
     }
 
     #[test]
