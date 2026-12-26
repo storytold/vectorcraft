@@ -23,6 +23,7 @@ pub(crate) const ICONS: &[(&str, &str)] = &[
     ("file.reveal", "dc-show-in-folder"),
     ("file.close", "dc-close-document"),
     ("file.closeAll", "dc-close-all"),
+    ("file.reopenClosed", "dc-reopen-closed"),
     ("file.save", "save"),
     ("file.saveAs", "dc-save-as"),
     ("file.saveCopy", "dc-save-copy"),
@@ -398,6 +399,7 @@ pub(crate) const ICONS: &[(&str, &str)] = &[
     ("text.thread.remove", "dc-thread-remove"),
     ("text.fitHeadline", "dc-fit-headline"),
     ("type.createFont", "dc-create-font"),
+    ("type.addSelectionAsCharacters", "dc-add-selection-as-characters"),
     ("type.findFont", "dc-find-font"),
     ("type.compareFonts", "dc-compare-fonts"),
     ("type.addSessionFonts", "dc-add-font-files"),
@@ -1050,6 +1052,7 @@ pub(crate) const ICONS: &[(&str, &str)] = &[
 pub(crate) const SLOT_ICONS: &[(&str, usize, &str)] = &[
     // File
     ("file.openRecent", crate::io::MAX_RECENT_FILES, "dc-open-recent"),
+    (crate::closed_docs::LAST, vectorcraft_engine::MAX_CLOSED, "dc-reopen-closed-slot"),
     // Type
     ("type.recentFont", crate::MAX_RECENT_FONTS, "dc-recent-font"),
     // Select
@@ -1099,6 +1102,7 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-actual-size", include_bytes!("../../../../assets/icons/dc-actual-size.svg")),
     ("dc-add-font-files", include_bytes!("../../../../assets/icons/dc-add-font-files.svg")),
     ("dc-add-points-crossings", include_bytes!("../../../../assets/icons/dc-add-points-crossings.svg")),
+    ("dc-add-selection-as-characters", include_bytes!("../../../../assets/icons/dc-add-selection-as-characters.svg")),
     ("dc-align-to-pixel-grid", include_bytes!("../../../../assets/icons/dc-align-to-pixel-grid.svg")),
     ("dc-appearance-reduce-basic", include_bytes!("../../../../assets/icons/dc-appearance-reduce-basic.svg")),
     ("dc-appearance-show-hidden", include_bytes!("../../../../assets/icons/dc-appearance-show-hidden.svg")),
@@ -1703,6 +1707,8 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-remove-paragraph-breaks", include_bytes!("../../../../assets/icons/dc-remove-paragraph-breaks.svg")),
     ("dc-remove-tags", include_bytes!("../../../../assets/icons/dc-remove-tags.svg")),
     ("dc-rename", include_bytes!("../../../../assets/icons/dc-rename.svg")),
+    ("dc-reopen-closed", include_bytes!("../../../../assets/icons/dc-reopen-closed.svg")),
+    ("dc-reopen-closed-slot", include_bytes!("../../../../assets/icons/dc-reopen-closed-slot.svg")),
     ("dc-repeat-grid", include_bytes!("../../../../assets/icons/dc-repeat-grid.svg")),
     ("dc-repeat-mirror", include_bytes!("../../../../assets/icons/dc-repeat-mirror.svg")),
     ("dc-repeat-radial", include_bytes!("../../../../assets/icons/dc-repeat-radial.svg")),

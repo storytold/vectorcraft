@@ -2296,6 +2296,29 @@ fn a_separations_preview_separates_raster_effects() {
     assert_eq!(render(None).pixels, composite.pixels, "plate rendering does not change composite state");
 }
 
+/// The picture of a spot ink's plate shows the ink of an object whose Inner Glow in Difference makes
+/// it an image, unless the ink prints as process.
+#[test]
+fn a_separations_preview_keeps_the_spot_ink_under_a_glow_in_difference() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100, "colorMode": "cmyk"})).unwrap();
+    s.execute("document.rasterEffectsSettings", &json!({"resolution": 72})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#cc0066", "spot": true})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 80, "height": 80})).unwrap()["id"].clone();
+    s.execute("paint.setFill", &json!({"ids": [id], "swatch": "Ink"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [id], "none": true})).unwrap();
+    let glow = json!({"mode": "difference", "color": "#ffffff", "blur": 5});
+    s.execute("effect.apply", &json!({"ids": [id], "effect": "stylize.innerGlow", "params": glow})).unwrap();
+    let area = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
+    for (to_process, inked) in [(false, true), (true, false)] {
+        let output = json!({"output": {"mode": "separations", "spotsToProcess": to_process}});
+        let set: vectorcraft_pdf::PrintSettings = serde_json::from_value(output).unwrap();
+        let image = super::print::art_image(&s.active().unwrap().doc, set.print_layers, area, Some((&set, "Ink")), false);
+        let center = image.pixels[image.size[1] / 2 * image.size[0] + image.size[0] / 2];
+        assert_eq!(center.r() < 20, inked, "Convert All Spot Colors to Process {to_process}: {center:?}");
+    }
+}
+
 #[test]
 fn a_separations_preview_preserves_character_overprints() {
     for stroke in [false, true] {

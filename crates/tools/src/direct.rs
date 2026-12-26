@@ -670,12 +670,31 @@ pub(crate) fn selected_spines(cx: &ToolContext) -> Vec<(NodeId, PathData)> {
     v
 }
 
-/// The spine point under `p`: (blend, anchor, where it is).
+/// The spine point under `p`: (blend, anchor, where it is). The spine stays at the blend's own place,
+/// also where geometry effects draw the blend elsewhere ([`drawn_by_effects`]). The canvas shows only
+/// the spine of a blend that is selected or has a selected key, so any other blend that such effects
+/// draw takes the press only where its art is drawn frontmost under `p`, whatever the preferences for
+/// selecting objects are.
 fn hit_spine_point(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, Point)> {
+    let under = std::cell::LazyCell::new(|| {
+        let drawn = vectorcraft_doc::hit::HitOptions { path_only: false, type_path_only: false, painted_live_art_only: true, ..cx.hit_options() };
+        hit_test(cx.doc, p, drawn)
+    });
+    let shows_spine = |id: NodeId| cx.selection.contains(id) || cx.selection.objects.iter().any(|key| cx.doc.parent_of(*key) == Some(id));
+    let takes =
+        |id: NodeId| shows_spine(id) || !drawn_by_effects(cx, id) || under.as_ref().is_some_and(|hit| hit.leaf == id || hit.ancestry.contains(&id));
     spines(cx).into_iter().find_map(|(id, path)| {
         let (_, ai, a) = path.anchors().find(|(_, _, a)| a.p.distance(p) <= tol)?;
-        Some((id, ai, a.p))
+        takes(id).then_some((id, ai, a.p))
     })
+}
+
+/// Do geometry effects of object `id`, or of a group or layer that holds it, reshape or move it on the
+/// canvas? Outline view draws no effects, nor does a layer whose Preview is off, on itself or inside it.
+fn drawn_by_effects(cx: &ToolContext, id: NodeId) -> bool {
+    let Some(chain) = cx.doc.ancestry(id).filter(|_| !cx.outline) else { return false };
+    let nodes = chain.iter().filter_map(|a| cx.doc.node(*a));
+    nodes.take_while(|n| !matches!(n.kind, NodeKind::Layer { preview: false, .. })).any(|n| vectorcraft_effects::has_geometry(&n.appearance.effects))
 }
 
 /// The segment of a selected blend's spine passing within `tol` of `p`: (blend, segment, t, whether

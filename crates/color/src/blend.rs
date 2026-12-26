@@ -80,6 +80,12 @@ impl BlendMode {
     pub fn is_separable(self) -> bool {
         self.group() != 5
     }
+    /// The mode that spot inks blend with where art uses this one: the mode itself when it is
+    /// separable and leaves white over white white, else Normal (ISO 32000-1, 11.7.4.2).
+    /// Difference and Exclusion turn white over white, no ink over no ink, into solid ink.
+    pub fn on_spot_ink(self) -> Self {
+        if self.is_separable() && !matches!(self, BlendMode::Difference | BlendMode::Exclusion) { self } else { BlendMode::Normal }
+    }
     /// Parse a label or identifier, case/space-insensitively.
     pub fn parse(s: &str) -> Option<Self> {
         let norm = |x: &str| x.to_ascii_lowercase().replace([' ', '_', '-'], "");
@@ -306,6 +312,16 @@ mod tests {
         assert!((blend(BlendMode::Luminosity, b, s)[3] - s[3]).abs() < 1e-6);
         let back = planes_cmyk(cmyk_planes(b)[0], cmyk_planes(b)[1][0]);
         assert!(back.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6), "{back:?}");
+    }
+
+    #[test]
+    fn spot_inks_take_the_separable_modes_that_leave_white_over_white() {
+        assert_eq!(BlendMode::Multiply.on_spot_ink(), BlendMode::Multiply);
+        // Separable, but white over white is black.
+        assert_eq!(BlendMode::Difference.on_spot_ink(), BlendMode::Normal);
+        assert_eq!(BlendMode::Exclusion.on_spot_ink(), BlendMode::Normal);
+        // Not separable.
+        assert_eq!(BlendMode::Luminosity.on_spot_ink(), BlendMode::Normal);
     }
 
     #[test]
