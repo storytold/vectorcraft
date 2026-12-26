@@ -2149,9 +2149,11 @@ impl Writer<'_> {
         let art = self.eps_page.or_else(drawn);
         let reach = |n: &Node| craft_geom::union_opt(n.visual_bounds_with(&symbols), vectorcraft_render::effect_bounds(&symbols, n));
         let no_page = Some(Rect::new(f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::INFINITY));
-        // Images written as their drawn look take no check ([`Self::check_left`]).
+        // Images written as their drawn look take no check ([`Self::check_left`]), nor do those with too
+        // many Transforms to compare.
         let shapes = self.image_effects == ImageEffects::All;
-        let compared_image = |n: &&Arc<Node>| (warped_image(n) || (shapes && shaped_image(n))) && !n.appearance.effects.iter().any(warp_map_changes);
+        let compared_shape = |n: &Node| shapes && shaped_image(n) && !crate::import::stores_too_many(&n.appearance);
+        let compared_image = |n: &&Arc<Node>| (warped_image(n) || compared_shape(n)) && !n.appearance.effects.iter().any(warp_map_changes);
         let on_no_page = |n: &Node| crate::import::transform_copies(&n.appearance) > 0;
         // Nor does a path or an image on the layers that is in a graph written as a graph or in art cut
         // to a clipping object.
@@ -3612,6 +3614,17 @@ mod tests {
         w.checks_left = 1;
         assert!(w.object_style(&at(220.0), &orig).is_none());
         assert_eq!(w.checks_left, 1);
+        // Nor is a check kept from type with a Warp for such an image, on the layers or in a symbol. One
+        // is for each image with fewer Transforms.
+        let all = crate::import::ENVELOPE_CHECKS;
+        for (kept, transforms) in [(0, 200), (2, 3)] {
+            orig.appearance.effects.truncate(1 + transforms);
+            let image = HashMap::from([(orig.id, Arc::new(orig.clone()))]);
+            let mut w = Writer::new(&doc, kurbo::Affine::IDENTITY, (0.0, 0.0));
+            w.symbol_styled.insert("Held".into(), image.clone());
+            w.styled = image;
+            assert_eq!(w.warped_type_save().room(), all - kept, "{transforms} Transforms");
+        }
     }
 
     /// Art taken out gives back the image data counted for the images with Transforms in it, except

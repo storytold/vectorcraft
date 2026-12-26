@@ -48,13 +48,19 @@ fn stored_effects(effects: &[Effect]) -> usize {
     stored
 }
 
+/// Do the Transform effects of `appearance` store more than [`MAX_STORED_EFFECTS`]? An image with it is
+/// then compared with no drawn look and takes no check.
+pub(crate) fn stores_too_many(appearance: &Appearance) -> bool {
+    stored_effects(&appearance.effects) > MAX_STORED_EFFECTS
+}
+
 /// May the image of drawn look `look` be compared with it under `appearance`? The look holds an image
 /// for each one that the Transform effects make of an image, the image itself and its copies: one that
 /// holds fewer isn't what they draw, which is told here before any copy is made. Without copies, a
 /// look of any art may be what they draw. The Transforms also store no more than
 /// [`MAX_STORED_EFFECTS`] of the effects before them, which is told before any is stored.
 pub(super) fn can_compare(appearance: &Appearance, look: &Node) -> bool {
-    if stored_effects(&appearance.effects) > MAX_STORED_EFFECTS {
+    if stores_too_many(appearance) {
         return false;
     }
     let copying = appearance.effects.iter().filter(|e| e.visible && e.id == "distort.transform" && e.params["objects"].as_bool() != Some(false));
