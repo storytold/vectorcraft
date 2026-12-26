@@ -8243,8 +8243,8 @@ mod tests {
     }
 
     /// The placed copies of a Template take no work for centering its sources, however dense they are,
-    /// and none for laying out a Repeat in a source that no area names. A Repeater that draws one source in each cell takes work for each of them, and none when it
-    /// places no copies.
+    /// and none for laying out a Repeat in a source that no area names. A Repeater that draws one source
+    /// in each cell takes work for each of them, and none when it places no copies.
     #[test]
     fn placed_copies_take_centering_work_only_where_sources_are_centered() {
         use crate::repeater_template::{RepeaterTemplate, TemplateArea};

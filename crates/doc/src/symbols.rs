@@ -384,8 +384,8 @@ pub struct SymbolBoxes<'a> {
     measured_placements: RefCell<HashMap<PlacementMeasure, Option<Rect>>>,
     /// Remaining measurement work, including live Repeat layout and cache misses.
     geometric_work: Cell<Option<u64>>,
-    /// Set while boxes that lay out copies spend the measurement work of the boxes that measure the
-    /// Repeat ([`Self::charging_layout`]).
+    /// Set while boxes that lay out copies charge for measuring Repeats, as the boxes whose work they
+    /// spend do ([`Self::charging_layout`]).
     layout_charged: Cell<bool>,
     /// How many more objects and Repeat copies [`Self::placed_in_cells`] may place to estimate boxes.
     estimate_work: Cell<u64>,
@@ -1951,18 +1951,17 @@ impl<'a> SymbolBoxes<'a> {
         self.charges_repeats() && !self.quick.get()
     }
 
-    /// Runs `measure`, which measures Repeats with `layout`, with the work these boxes have left, and
-    /// takes what it used from them. `layout` keeps its own work. It gives the same boxes as without
-    /// this until the work runs out, which [`Self::geometric_work_limit_hit`] then tells. Boxes that
-    /// do not charge for measuring Repeats only run `measure`.
+    /// Runs `measure`, which measures the sources of a Repeat with `layout`, with the work these boxes
+    /// have left, and takes what it used from them: the art of turned symbol instances, and the
+    /// Repeats in the sources when these boxes charge for measuring Repeats. These boxes count as
+    /// reading what `layout` read. `layout` keeps its own work. It gives the same boxes as without
+    /// this until the work runs out, which [`Self::geometric_work_limit_hit`] then tells.
     pub(crate) fn charging_layout<R>(&self, layout: &SymbolBoxes<'_>, measure: impl FnOnce() -> R) -> R {
-        if !self.charges_repeats() {
-            return measure();
-        }
         let start = self.geometric_work.get();
         let own = layout.geometric_work.replace(start);
-        let charged = layout.layout_charged.replace(true);
-        let r = measure();
+        let charged = layout.layout_charged.replace(self.charges_repeats());
+        let (r, reads) = layout.reading(measure);
+        self.note(reads);
         layout.layout_charged.set(charged);
         match start.zip(layout.geometric_work.replace(own)) {
             // `measure` can also have charged these boxes.
@@ -6733,6 +6732,38 @@ mod tests {
 
         let frame = boxes.measuring_frames(|| inner.geometric_bounds_with(&boxes)).unwrap();
         assert!(near(frame, expected), "inner frame {frame:?}, expected {expected:?}");
+    }
+
+    /// A Repeater centers a turned symbol instance by placing its art. The boxes that ask for that pay
+    /// for it, whether or not they measure exactly, and their box depends on the work they share.
+    #[test]
+    fn centering_a_turned_symbol_instance_takes_the_work_of_the_boxes_that_ask() {
+        let mut d = Document::new(200.0, 200.0);
+        let members: Vec<_> = (0..100).map(|i| Arc::new(rect(&mut d, Rect::new(f64::from(i), 0.0, f64::from(i) + 5.0, 5.0), 0.0))).collect();
+        let art = Arc::new(Node::group(d.alloc_id(), members));
+        d.symbols.push(Symbol { dynamic: false, name: "Row".into(), art });
+        let source = instance(&mut d, "Row", Affine::IDENTITY);
+        let turned = Affine::rotate(0.5);
+        for exact in [false, true] {
+            let boxes = || if exact { d.symbol_boxes().with_exact_geometry() } else { d.symbol_boxes() };
+            let measure = |symbols: &SymbolBoxes<'_>, layout: &SymbolBoxes<'_>| {
+                symbols.reading(|| symbols.charging_layout(layout, || source.bounds_in_frame(layout, turned, false)))
+            };
+            let symbols = boxes();
+            let layout = symbols.own_layout_boxes();
+            let own = layout.geometric_work.get();
+            let (bounds, reads) = measure(&symbols, &layout);
+            assert!(bounds.is_some());
+            assert_eq!(reads, Reads::SharedWork, "exact: {exact}");
+            assert_eq!(layout.geometric_work.get(), own, "the layout keeps its own work");
+            let used = MAX_SYMBOL_NODES - symbols.geometric_work.get().unwrap();
+            assert!(used >= 100, "{used} for 100 objects, exact: {exact}");
+
+            let limited = boxes();
+            limited.geometric_work.set(Some(used - 1));
+            measure(&limited, &limited.own_layout_boxes());
+            assert!(limited.geometric_work_limit_hit(), "exact: {exact}");
+        }
     }
 
     /// Repeats measured apart with the same sources are kept beside each other, except that a Template

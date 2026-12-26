@@ -2788,14 +2788,19 @@ fn evaluated_reach(symbols: &SymbolBoxes, n: &Node, type_art: TypeArt) -> Option
         let grid_of_ways = grid(ways(*flip_rows, *rows), ways(*flip_cols, *cols));
         // The box of a grid holds the first copy's box moved to each cell, and turned over there. When
         // it turns over a copy that holds a repeat, which then lays its own copies out again, the box
-        // holds that copy's own box.
+        // holds each copy as a grid of that copy alone measures it. The copy's own box can be larger:
+        // it holds what an envelope in the art of a symbol draws past its surface.
         let cells = grid_of_ways.transforms(Some(symbols.document()));
         let first = node(grid(1, 1)).visual_bounds_with(symbols);
         let turned = node(grid_of_ways);
         let laid_out_again = lays_repeats_out_again(symbols, &turned);
+        let alone = |c: &Node| {
+            let one = vectorcraft_doc::RepeatSpec { source: vec![std::sync::Arc::new(c.clone())], ..grid(1, 1) };
+            node(one).visual_bounds_with(symbols)
+        };
         let copies = expand_to_measure(symbols, &turned)?;
         Some(copies.iter().zip(&cells).filter(|(c, _)| c.visible).fold([0.0; 4], |acc, (c, cell)| {
-            let own = if laid_out_again { c.visual_bounds_with(symbols) } else { first.map(|b| cell.transform_rect_bbox(b)) };
+            let own = if laid_out_again { alone(c) } else { first.map(|b| cell.transform_rect_bbox(b)) };
             let sides = sides_past(shown(c), own);
             [0, 1, 2, 3].map(|i| f64::max(acc[i], sides[i]))
         }))
@@ -5301,6 +5306,50 @@ mod tests {
         let ((plain, width), (flipped, flipped_width)) = (measure(false), measure(true));
         assert!(plain < pitch && flipped < pitch, "{plain}, and {flipped} with Flip Columns, tiles {pitch} apart");
         assert!(flipped_width > width + 1.5 * pitch, "{flipped_width} across with Flip Columns, {width} without");
+    }
+
+    /// A symbol holds a grid and an envelope that draws symbol art past its surface. The box of a grid
+    /// that flips an instance of it leaves that art out, so the reach past the box counts it.
+    #[test]
+    fn a_grid_that_flips_a_grid_in_a_symbol_is_measured_with_the_envelope_beside_it() {
+        use vectorcraft_color::{Color, Paint};
+        let mut doc = Document::new(400.0, 400.0);
+        let square = |id: u64, x: f64, y: f64| {
+            let path = shapes::rectangle(Rect::new(x, y, x + 20.0, y + 20.0));
+            Node::path(NodeId(id), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+        };
+        let instance = |id: u64, symbol: &str| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        let row = |art: Node, columns: u32, flip: bool| {
+            let mut row = in_grid(art);
+            let NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Grid { rows, cols, flip_cols, .. }, .. }) = &mut row.kind else { panic!("a grid") };
+            (*rows, *cols, *flip_cols) = (1, columns, flip);
+            row
+        };
+        // The envelope maps the 20 pt square round the origin to 0..40, and the art past that square to
+        // 60..100 across and 70..110 down.
+        let points = vectorcraft_doc::live::grid_points(Rect::new(0.0, 0.0, 40.0, 40.0), 1, 1);
+        let envelope = NodeKind::Envelope {
+            content: vec![Arc::new(instance(2, "Far"))],
+            kind: Box::new(vectorcraft_doc::EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] }),
+            fidelity: 50.0,
+            editing: false,
+            options: Default::default(),
+            frame: Box::new(Affine::IDENTITY),
+        };
+        let both = vec![Arc::new(row(square(3, 0.0, 0.0), 3, false)), Arc::new(Node::new(NodeId(4), envelope))];
+        for (name, art) in [("Far", square(1, 20.0, 25.0)), ("Both", Node::group(NodeId(5), both))] {
+            doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        }
+        let symbols = doc.symbol_boxes();
+        let flipped = row(instance(6, "Both"), 2, true);
+        let measured = evaluated_bounds(&symbols, &flipped, TypeArt::Live).unwrap();
+        let copies = expand_to_measure(&symbols, &flipped).unwrap();
+        assert_eq!(copies.len(), 2);
+        for copy in &copies {
+            let drawn = evaluated_bounds(&symbols, copy, TypeArt::Live).unwrap();
+            assert!(drawn.y1 > 109.0, "{drawn:?} holds the art that the envelope draws");
+            assert!(measured.inflate(1e-6, 1e-6).contains_rect(drawn), "{measured:?} does not hold {drawn:?}");
+        }
     }
 
     /// With no objects left to measure with, the box of a blend that aligns to its path still holds
