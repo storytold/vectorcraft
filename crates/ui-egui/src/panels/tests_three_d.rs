@@ -209,6 +209,23 @@ fn switching_types_after_a_mapped_symbol_is_deleted() {
     assert_eq!(graphics(&app).as_array().map(Vec::len), Some(0), "the deleted graphic is not seeded back");
 }
 
+/// #14013: removing a converted 3D effect and adding a new one at the same position does not seed
+/// the replacement with the removed effect's remembered settings.
+#[test]
+fn removing_and_replacing_a_3d_effect_does_not_seed_removed_settings() {
+    let mut app = app();
+    set_type(&mut app, "extrude").unwrap();
+    app.run("effect.setParams", json!({"index": 0, "item": null, "params": {"depth": 70.0}})).unwrap();
+    set_type(&mut app, "plane").unwrap();
+    app.run("effect.remove", json!({"index": 0, "item": null})).unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.rotate", "item": null})).unwrap();
+    set_type(&mut app, "extrude").unwrap();
+    let (id, params) = effect(&app);
+    assert_eq!(id, "threeD.extrude");
+    let merged = vectorcraft_effects::merged_params(&id, &params);
+    assert_eq!(merged["depth"], json!(50.0), "replacement effect takes default depth, not removed effect's 70");
+}
+
 /// In a panel too narrow for the four object types, the More tabs menu applies the type that does not fit.
 #[test]
 fn the_more_tabs_menu_applies_an_object_type_that_does_not_fit() {

@@ -10,7 +10,7 @@
 //! as 3D assets (`assets.add3D`) and shows that panel with their assets selected.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use craft::behavior::EditEvents;
@@ -69,6 +69,14 @@ const LIGHT_COLOR: &str = "lightColor";
 /// One converted 3D effect: (document uid, object id, appearance item, effect index).
 type RememberedSlot = (u64, u64, Option<usize>, usize);
 
+/// Remembered per-type settings for one 3D effect slot, tagged with the active type and revert
+/// generation so removing, replacing, reverting, or rearranging the effect invalidates it.
+struct RememberedEntry {
+    reverts: u64,
+    active_type: String,
+    by_type: HashMap<String, Map<String, Value>>,
+}
+
 /// The panel's view state and the edit in progress, kept on the app between passes.
 #[derive(Default)]
 pub(crate) struct Model {
@@ -99,9 +107,13 @@ pub(crate) struct Model {
     began_sets: u64,
     /// Each 3D type's last settings for each converted object, keyed by [`RememberedSlot`]
     /// and then by type (`plane`, `extrude`, …): switching types drops the settings the new
-    /// type doesn't take, so switching back seeds them again (#14013). Entries are pruned to
-    /// the open documents on the next switch.
-    remembered: HashMap<RememberedSlot, HashMap<String, Map<String, Value>>>,
+    /// type doesn't take, so switching back seeds them again (#14013). Entries are invalidated
+    /// whenever the document closes or reverts, or the effect at the slot is removed, replaced,
+    /// or moved ([`prune_remembered`]).
+    remembered: HashMap<RememberedSlot, RememberedEntry>,
+    /// True while [`set_type`] is running its `effect.setParams` commands so [`prune_remembered`]
+    /// does not drop the slot mid-switch.
+    switching: bool,
 }
 
 /// Whether a drag of one of the panel's controls is previewing a change: the canvas then draws
@@ -161,11 +173,7 @@ pub(crate) fn set_type(app: &mut VectorcraftApp, kind: &str) -> Result<(), Strin
         let key = "threeDType";
         return Err(format!("`{key}` must be one of {}", THREE_D_TYPES.map(|(k, _)| k).join(", ")));
     };
-    // Drop the entries of closed documents: the cache is keyed by document.
-    {
-        let open: HashSet<u64> = app.session.documents().iter().map(|d| d.uid).collect();
-        app.three_d.remembered.retain(|slot, _| open.contains(&slot.0));
-    }
+    prune_remembered(app);
     // Only the settings the new type takes seed the switch, and only those the outgoing type
     // could not keep: the conversion carries the settings both types take (rotation, lights,
     // graphics, …), so seeding them would bring back older values (#14013). A custom bevel's
@@ -173,10 +181,9 @@ pub(crate) fn set_type(app: &mut VectorcraftApp, kind: &str) -> Result<(), Strin
     let takes = default_params(effect).and_then(|v| v.as_object().cloned()).unwrap_or_default();
     let takes_bevel = takes.contains_key("bevel");
     // The active document and each selected object's 3D effect, with its object id.
-    let (uid, found): (u64, Vec<(u64, Option<Target>)>) = app.session.active().map_or((0, Vec::new()), |st| {
-        let uid = st.uid;
+    let (uid, reverts, found): (u64, u64, Vec<(u64, Option<Target>)>) = app.session.active().map_or((0, 0, Vec::new()), |st| {
         let found = st.selection.objects.iter().filter_map(|id| st.doc.node(*id).map(|n| (id.0, find(n)))).collect();
-        (uid, found)
+        (st.uid, st.reverts, found)
     });
     // What each converted object leaves behind, and the seed each one takes: stored only once
     // the switch succeeds, so a refused switch leaves the cache as it was.
@@ -198,7 +205,7 @@ pub(crate) fn set_type(app: &mut VectorcraftApp, kind: &str) -> Result<(), Strin
             .three_d
             .remembered
             .get(&slot)
-            .and_then(|by_type| by_type.get(kind))
+            .and_then(|entry| entry.by_type.get(kind))
             .cloned()
             .unwrap_or_default()
             .into_iter()
@@ -230,27 +237,61 @@ pub(crate) fn set_type(app: &mut VectorcraftApp, kind: &str) -> Result<(), Strin
             None => ("effect.apply", json!({"ids": [id], "effect": effect, "item": null})),
         })
         .collect();
-    let result = match steps.as_slice() {
-        // Without a selection, `effect.apply` says why nothing changed.
-        [] => app.run("effect.apply", json!({"effect": effect, "item": null})).map(|_| ()),
-        [(id, p)] => app.run(id, p.clone()).map(|_| ()),
-        _ => {
-            app.run("edit.undoGroup.begin", json!({"label": LABEL}))?;
-            for (id, p) in &steps {
-                if let Err(e) = app.run(id, p.clone()) {
-                    app.run("edit.undoGroup.end", json!({"cancel": true})).ok();
-                    return Err(e);
+    app.three_d.switching = true;
+    let result = (|| -> Result<(), String> {
+        match steps.as_slice() {
+            // Without a selection, `effect.apply` says why nothing changed.
+            [] => app.run("effect.apply", json!({"effect": effect, "item": null})).map(|_| ()),
+            [(id, p)] => app.run(id, p.clone()).map(|_| ()),
+            _ => {
+                app.run("edit.undoGroup.begin", json!({"label": LABEL}))?;
+                for (id, p) in &steps {
+                    if let Err(e) = app.run(id, p.clone()) {
+                        app.run("edit.undoGroup.end", json!({"cancel": true})).ok();
+                        return Err(e);
+                    }
                 }
+                app.run("edit.undoGroup.end", json!({})).map(|_| ())
             }
-            app.run("edit.undoGroup.end", json!({})).map(|_| ())
         }
-    };
+    })();
+    app.three_d.switching = false;
     if result.is_ok() {
         for (slot, from, merged) in outgoing {
-            app.three_d.remembered.entry(slot).or_default().insert(from, merged);
+            let entry =
+                app.three_d.remembered.entry(slot).or_insert_with(|| RememberedEntry { reverts, active_type: kind.into(), by_type: HashMap::new() });
+            entry.reverts = reverts;
+            entry.active_type = kind.into();
+            entry.by_type.insert(from, merged);
         }
     }
+    prune_remembered(app);
     result
+}
+
+/// The 3D object type at `(id, item, index)` in `doc`, or `None` when the object, item, or 3D
+/// effect is no longer there.
+fn slot_effect_type(doc: &vectorcraft_doc::Document, id: u64, item: Option<usize>, index: usize) -> Option<&'static str> {
+    let n = doc.node(NodeId(id))?;
+    let fx = match item {
+        None => n.appearance.effects.get(index)?,
+        Some(k) => n.appearance.items.get(k)?.effects().get(index)?,
+    };
+    type_of(&fx.id)
+}
+
+/// Drops remembered 3D settings whose document closed or reverted, or whose effect was removed,
+/// replaced with another type, or shifted to another slot.
+fn prune_remembered(app: &mut VectorcraftApp) {
+    if app.three_d.switching || app.three_d.remembered.is_empty() {
+        return;
+    }
+    let docs = app.session.documents();
+    app.three_d.remembered.retain(|&(uid, id, item, index), entry| {
+        docs.iter()
+            .find(|d| d.uid == uid)
+            .is_some_and(|st| st.reverts == entry.reverts && slot_effect_type(&st.doc, id, item, index) == Some(entry.active_type.as_str()))
+    });
 }
 
 /// Commits the gesture in progress, when the panel has one.
@@ -809,6 +850,7 @@ pub(crate) fn drop_stale_pick(app: &mut VectorcraftApp) {
     if app.three_d.picked.is_some() && picked_graphic(app).is_empty() {
         app.three_d.picked = None;
     }
+    prune_remembered(app);
 }
 
 /// Keeps `name` as the graphic selected among the active document's thumbnails; none for an empty name.
