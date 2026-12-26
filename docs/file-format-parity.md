@@ -413,7 +413,7 @@ private editing data. VectorCraft:
   that can't be written as patterns or placed, lie at more than one place or are moved by an effect,
   Art, Scatter, Pattern and Bristle brushes, brushes the document doesn't have, Calligraphic brushes the Brushes panel
   is written without or that a stroke has other settings for, gradients, patterns, dashes, arrowheads, width profiles
-  and alignments inside or outside the path on brushed strokes, dashes aligned to corners (`BSDashAdj`) that are
+  the brush follows and alignments inside or outside the path on brushed strokes, dashes aligned to corners (`BSDashAdj`) that are
   on several strokes, on a hidden stroke alone, on a frame of a thread, too fine to compare with the outlines, of five
   or more than six lengths, beside a brushed stroke, shadow, glow or feather, in version 14 data or past 256 such type
   objects, Warps, gradients on strokes in version 14 and 15 data, and gradients that are freeform or

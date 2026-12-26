@@ -13711,14 +13711,14 @@ fn type_with_an_effect_keeps_its_variable() {
 /// placed by hand, a pattern that isn't in the document, can't be written as a pattern or placed,
 /// lies at two places or is moved by an effect, a Warp, an Art, Scatter or Pattern brush, a brush that
 /// isn't in the document, a Calligraphic brush at settings of the stroke's own, on a stroke with a
-/// gradient, a pattern, dashes, an arrowhead, a width profile or an alignment inside the path, or on a
-/// large canvas, dashes aligned to corners on two strokes, on a hidden stroke alone, too fine to compare
-/// with the outlines, beside a brushed stroke, of more lengths than a style holds, under a drop shadow,
-/// which the outlines leave out, or with an arrowhead), its story leaves out what it paints (an
-/// underline, its type path's fill, a character's pattern that can't be written as a pattern: bricks,
-/// one repeat of them past the object limit), it is in a thread with a frame whose appearance is one of
-/// these, or it is somewhere a style isn't written on type (in perspective, an opacity mask's art, a
-/// symbol, a large canvas, a clipping object). Neither its story
+/// gradient, a pattern, dashes, an arrowhead, a width profile it follows or an alignment inside the
+/// path, or on a large canvas, dashes aligned to corners on two strokes, on a hidden stroke alone, too
+/// fine to compare with the outlines, beside a brushed stroke, of more lengths than a style holds, under
+/// a drop shadow, which the outlines leave out, or with an arrowhead), its story leaves out what it
+/// paints (an underline, its type path's fill, a character's pattern that can't be written as a pattern:
+/// bricks, one repeat of them past the object limit), it is in a thread with a frame whose appearance is
+/// one of these, or it is somewhere a style isn't written on type (in perspective, an opacity mask's
+/// art, a symbol, a large canvas, a clipping object). Neither its story
 /// nor a style of its own is left behind.
 #[test]
 fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
@@ -13900,9 +13900,9 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
             let start_arrow = Some(vectorcraft_doc::Arrowhead::Triangle);
             with_brush(doc, &brush_library(), StrokeLayer { start_arrow, ..brush_line("Nib", 1.0) });
         }),
-        ("a Calligraphic brush with a width profile", |doc| {
+        ("a Calligraphic brush that follows a width profile", |doc| {
             let profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 0.5), (1.0, 0.0, 1.0)] });
-            with_brush(doc, &brush_library(), StrokeLayer { profile, ..brush_line("Nib", 1.0) });
+            with_brush(doc, &brush_library(), StrokeLayer { profile, brush_uses_width_profile: true, ..brush_line("Nib", 1.0) });
         }),
         ("a Calligraphic brush aligned inside the path", |doc| {
             with_brush(doc, &brush_library(), StrokeLayer { align: vectorcraft_doc::StrokeAlign::Inside, ..brush_line("Nib", 1.0) });
