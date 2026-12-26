@@ -1069,10 +1069,10 @@ pub(super) fn shown_in_other_parts(doc: &El) -> bool {
 /// a field character ([`super::alternate`]), is read? One in a form can when the text box, reference or
 /// field character is in a later form and no form up to the picture's is sure to have one: the text
 /// boxes of the first form that has any are placed whatever its pictures are, and a form with a
-/// reference or a field character is taken whatever they are. One in alternate content of a run in that
-/// form isn't sure to be read. A picture that fills a shape decides on these two, but not on a
-/// text box ([`Found::settles_boxes`]). What a text box holds is in drawings of its own. The forms of a
-/// run that are never taken decide on nothing; those in a drawing are all read.
+/// reference or a field character is taken whatever they are. One in another element of that form, such
+/// as alternate content, isn't sure to be read. A picture that fills a shape decides on these two, but
+/// not on a text box ([`Found::settles_boxes`]). What a text box holds is in drawings of its own. The
+/// forms of a run that are never taken decide on nothing; those in a drawing are all read.
 pub(super) fn decide_references(body: &El) -> bool {
     #[derive(Clone, Copy, Default)]
     struct Holds {
@@ -1083,7 +1083,7 @@ pub(super) fn decide_references(body: &El) -> bool {
         text_box: bool,
         /// A reference to a note or a field character, in a run of the text.
         reference: bool,
-        /// One of these last two is read whichever form of alternate content in a run is taken.
+        /// One of these last two is sure to be read where the element is.
         settled: bool,
     }
     /// What `n`, which is in a drawing or not (`drawing`), holds; None: a picture in it decides on such
@@ -1126,9 +1126,11 @@ pub(super) fn decide_references(body: &El) -> bool {
             "w:footnoteReference" | "w:endnoteReference" | "w:fldChar" => Some(Holds { reference: true, settled: true, ..Holds::default() }),
             // Its forms aren't in the order of its children.
             "w:object" if all.picture && all.text_box => None,
-            // Another form can be the one taken.
-            "mc:AlternateContent" if !drawing => Some(Holds { settled: false, ..all }),
-            _ => Some(all),
+            // The forms of a drawing are all read, unless they are hidden, and so is what a form of a run holds itself.
+            _ if drawing && !hidden(n) && !shown_frame(n).is_some_and(hidden) => Some(all),
+            "mc:Choice" | "mc:Fallback" if !drawing => Some(all),
+            // Another form can be the one taken, and an element that isn't read can hold others.
+            _ => Some(Holds { settled: false, ..all }),
         }
     }
     held(body, false).is_none()

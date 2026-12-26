@@ -73,9 +73,14 @@ fn is_read(form: &El) -> bool {
     form.name == "mc:Fallback" || form.attr("Requires") == Some(READ)
 }
 
+/// Is `form`, a form of what is inside a run, a Choice of other namespaces?
+fn is_other(form: &El) -> bool {
+    form.attr("Requires") == Some(OTHER)
+}
+
 /// Is `form`, a form of what is inside a run, a Choice of other namespaces that holds only drawings?
 fn is_drawn(form: &El) -> bool {
-    form.attr("Requires") == Some(OTHER) && drawings(form).is_some_and(|n| n > 0)
+    is_other(form) && drawings(form).is_some_and(|n| n > 0)
 }
 
 /// Can `form`, a form of what is inside a run, be taken?
@@ -83,34 +88,14 @@ pub(super) fn can_be_taken(form: &El) -> bool {
     is_read(form) || is_drawn(form)
 }
 
-/// Is `form`, one that can be taken, a form of the drawing that the ones next to it are forms of? It
-/// holds drawings, and nothing else can be placed of it. A form whose namespaces are read and that
-/// holds alternate content with something else is read for itself, since that can be placed.
-fn is_one_drawing(form: &El) -> bool {
-    is_drawn(form) || (only_drawings(form) && drawings(form).is_some_and(|n| n > 0))
-}
-
-/// Can nothing other than drawings be placed of `form`, whose namespaces are read, or of the forms of
-/// alternate content in it that can be taken?
-fn only_drawings(form: &El) -> bool {
-    form.elements().all(|c| match c.name.as_str() {
-        "mc:AlternateContent" => {
-            let mut found = 0;
-            for form in forms(c).filter(|form| can_be_taken(form)) {
-                if is_read(form) && !only_drawings(form) {
-                    return false;
-                }
-                found += drawings(form).unwrap_or_default();
-                // An empty form is taken when it is the first.
-                if found == 0 {
-                    break;
-                }
-            }
-            true
-        }
-        "w:sym" | "w16se:symEx" => false,
-        _ => !always_read(c),
-    })
+/// Is `form`, a form of what is inside a run, a form of the drawing that the ones next to it are forms
+/// of? It holds drawings, and nothing else can be placed of it. A form whose namespaces are read and
+/// that holds alternate content with something else is read for itself, since that can be placed. None
+/// when `form` can't be taken.
+fn is_one_drawing(form: &El) -> Option<bool> {
+    let (drawings, only) = held(form);
+    let drawn = drawings.is_some_and(|n| n > 0);
+    if is_read(form) { Some(drawn && only) } else { (is_other(form) && drawn).then_some(true) }
 }
 
 /// The forms of the alternate content `n`, in a form of a drawing, that are read: those that hold
@@ -119,7 +104,7 @@ pub(super) fn drawn_forms(n: &El) -> Vec<&El> {
     let mut drawn = vec![];
     for form in forms(n) {
         let read = is_read(form);
-        if !read && form.attr("Requires") != Some(OTHER) {
+        if !read && !is_other(form) {
             continue;
         }
         match drawings(form) {
@@ -170,12 +155,14 @@ impl<'a> Reader<'a> {
         let (mut held, mut first) = (Held::Nothing, None);
         // The drawings of text that isn't shown aren't read.
         let shown = !self.skipped(&chars);
-        let mut forms = forms(n).filter(|form| if shown { can_be_taken(form) } else { is_read(form) }).peekable();
-        while let Some(form) = forms.next() {
+        // The forms that can be taken, and whether each is a form of one drawing.
+        let one_drawing = |form: &El| if shown { is_one_drawing(form) } else { is_read(form).then_some(false) };
+        let mut forms = forms(n).filter_map(|form| Some((form, one_drawing(form)?))).peekable();
+        while let Some((form, one)) = forms.next() {
             // Tells a symbol left out of this form from one before it.
             self.symbols.left_out = false;
-            let read = if shown && is_one_drawing(form) {
-                let rest = std::iter::from_fn(|| forms.next_if(|form| is_one_drawing(form)));
+            let read = if one {
+                let rest = std::iter::from_fn(|| forms.next_if(|(_, one)| *one)).map(|(form, _)| form);
                 let found = self.pictures.read_forms(std::iter::once(form).chain(rest).collect());
                 self.found(found, chars)
             } else {
@@ -213,37 +200,53 @@ impl<'a> Reader<'a> {
 /// How many drawings `form` holds, those of alternate content in it included; None when it holds
 /// anything else that [`Reader::run_content`] reads.
 fn drawings(form: &El) -> Option<usize> {
-    form.elements().try_fold(0, |n, c| match c.name.as_str() {
-        "w:drawing" | "w:pict" | "w:object" => Some(n + 1),
-        "mc:AlternateContent" => Some(n + alternate_drawings(c)?),
-        "w:sym" | "w16se:symEx" => None,
-        _ => (!always_read(c)).then_some(n),
-    })
+    held(form).0
+}
+
+/// The [`drawings`] of `form`, and whether nothing else can be placed of it or of the forms of
+/// alternate content in it that can be taken. Each element is looked at once.
+fn held(form: &El) -> (Option<usize>, bool) {
+    let (mut found, mut only) = (0, true);
+    for c in form.elements() {
+        let held = match c.name.as_str() {
+            "w:drawing" | "w:pict" | "w:object" => (Some(1), true),
+            "mc:AlternateContent" => alternate_held(c),
+            "w:sym" | "w16se:symEx" => (None, false),
+            _ => ((!always_read(c)).then_some(0), true),
+        };
+        let (Some(n), all) = held else { return (None, false) };
+        found += n;
+        only &= all;
+    }
+    (Some(found), only)
 }
 
 /// How many drawings the forms of the alternate content `n` hold that can be taken before one that
-/// holds anything else; None when that one is the first that can be.
-fn alternate_drawings(n: &El) -> Option<usize> {
-    let mut found = 0;
+/// holds anything else, None when that one is the first that can be; and whether nothing else can be
+/// placed of the forms that can be taken.
+fn alternate_held(n: &El) -> (Option<usize>, bool) {
+    let (mut found, mut only) = (0, true);
     for form in forms(n) {
         let read = is_read(form);
-        if !read && form.attr("Requires") != Some(OTHER) {
+        if !read && !is_other(form) {
             continue;
         }
-        match drawings(form) {
-            Some(n) => {
+        match held(form) {
+            (Some(n), all) => {
                 found += n;
+                // Only the drawings of a Choice of other namespaces are placed.
+                only &= all || !read;
                 // An empty form is taken when it is the first.
                 if read && found == 0 {
                     break;
                 }
             }
-            None if read => return (found > 0).then_some(found),
+            (None, _) if read => return ((found > 0).then_some(found), false),
             // A Choice of other namespaces with anything else isn't taken.
-            None => {}
+            (None, _) => {}
         }
     }
-    Some(found)
+    (Some(found), only)
 }
 
 /// Is `c`, an element of a run, one that [`Reader::run_content`] reads whatever it holds, unlike a

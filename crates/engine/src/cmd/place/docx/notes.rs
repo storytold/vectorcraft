@@ -580,10 +580,12 @@ mod tests {
         for image in [&image[..], b"damaged"] {
             assert_eq!(referred_when(false, &field, image), ([false, true], true));
         }
-        // So does one next to a form with a reference that isn't taken.
-        let nested = field.replacen(picture, &format!("{picture}{}", forms("", reference)), 1);
-        assert_eq!(referred(&nested, &image), ([false, true], true));
-        assert_eq!(referred(&nested, b"damaged"), ([false, false], true));
+        // So does one next to a reference that isn't read: in a form that isn't taken, or in ruby text.
+        for unread in [forms("", reference), format!("<w:ruby><w:rt><w:r>{reference}</w:r></w:rt></w:ruby>")] {
+            let next_to = field.replacen(picture, &format!("{picture}{unread}"), 1);
+            assert_eq!(referred(&next_to, &image), ([false, true], true), "{unread}");
+            assert_eq!(referred(&next_to, b"damaged"), ([false, false], true), "{unread}");
+        }
         // The pictures of the theme or of picture bullets could keep that picture out.
         assert_eq!(referred_when(false, &forms(picture, boxed), &image), ([true, false], true));
         // A picture that fills a shape shows with the text boxes of the next form.
