@@ -40,21 +40,24 @@ use crate::latin;
 /// Most characters of type read in one file.
 const MAX_CHARS: usize = 1 << 22;
 /// Largest type size and indent read (points).
-const MAX_SIZE: f64 = 1e4;
+pub(crate) const MAX_SIZE: f64 = 1e4;
 /// Most re-encoded fonts read in one file, for their names and for their encodings each.
 const MAX_FONTS: usize = 4096;
 /// Most bytes read of a font's name, since each run of type in the font holds a copy of it. A
 /// PostScript name has up to 127. Longer names of re-encoded fonts stay apart ([`font_alias`]).
 const MAX_FONT_NAME: usize = 256;
 /// Most tab stops read in one tab definition.
-const MAX_TABS: usize = 1024;
+pub(crate) const MAX_TABS: usize = 1024;
 /// Largest tab stop position read (points), as `text.tabs.set` takes it.
-const MAX_TAB_POSITION: f64 = 100_000.0;
+pub(crate) const MAX_TAB_POSITION: f64 = 100_000.0;
+/// The language tags of the hyphenation languages 1 to 11 of `XL` (§22.6), in order; 0 is U.S.
+/// English, the default language.
+pub(crate) const HYPHENATION_LANGUAGES: [&str; 11] = ["en-GB", "fr", "de", "es", "nl", "it", "sv", "nb", "fi", "da", "hu"];
 /// Most tab stops copied in one text object into its runs of paragraphs with the same attributes
 /// while it is read, and again, counted apart, into each of its paragraphs when it has more than one
 /// run and into the frames of its linked areas after the first. The runs, paragraphs and frames past
 /// it take the default stops, with a warning.
-const MAX_STORY_TABS: usize = 1 << 20;
+pub(crate) const MAX_STORY_TABS: usize = 1 << 20;
 /// The warning when [`MAX_STORY_TABS`] leaves tab stops out.
 const TABS_LEFT_OUT: &str = "tab stops past VectorCraft's limits were left out";
 /// A pattern on the frame or path of type that isn't read: that fill or stroke is left out.
@@ -1375,16 +1378,13 @@ impl Reader<'_> {
             // `languageID XL` (§22.6), the hyphenation language: 0 U.S. English (the default
             // language, none), then U.K. English, French, German, Spanish, Dutch, Italian, Swedish,
             // Norwegian, Finnish, Danish and Hungarian, as the Character panel's language tags.
-            "XL" => {
-                const TAGS: [&str; 11] = ["en-GB", "fr", "de", "es", "nl", "it", "sv", "nb", "fi", "da", "hu"];
-                match n0 {
-                    Some(0.0) => st.style.language = None,
-                    Some(id) if id.fract() == 0.0 && (1.0..=11.0).contains(&id) => {
-                        st.style.language = TAGS.get(id as usize - 1).map(|t| t.to_string());
-                    }
-                    _ => {}
+            "XL" => match n0 {
+                Some(0.0) => st.style.language = None,
+                Some(id) if id.fract() == 0.0 && (1.0..=11.0).contains(&id) => {
+                    st.style.language = HYPHENATION_LANGUAGES.get(id as usize - 1).map(|t| t.to_string());
                 }
-            }
+                _ => {}
+            },
             // `linebreak TG` and `prop cjkLayout cjkRoman cjkCjk Xu` (`Tu` the same, §22.6). Either
             // one is set only when its operands are numbers.
             "TG" => st.line_breaking |= n0.is_some(),

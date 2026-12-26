@@ -491,7 +491,9 @@ private editing data. VectorCraft:
   under them, clipped to where they show, along a smooth outline traced at the image's own resolution; that art stays) or omitted (Transparent Images,
   `transparentImages: "flatten"|"omit"`). Type is written as editable text objects (point type, area type and type
   on a path, with their fonts' PostScript names, sizes, colours, alignment, indents, leading, tracking and
-  scaling, and the Standard Vertical Roman Alignment and Tate-chu-yoko marks as `Tv` and `TY`), which the reading
+  scaling, the Standard Vertical Roman Alignment and Tate-chu-yoko marks as `Tv` and `TY`, word and letter spacing
+  as `TW` and `TC`, Roman Hanging Punctuation as `Tq`, hyphenation as `Th`, tab stops as `Xb`, `Xe` and `XB`, and
+  the hyphenation language as `XL`), which the reading
   app sets in those fonts. Horizontal Japanese type is text too, in the font's `83pv-RKSJ-H` form (specification
   §15.4.12), without its mojikumi, kinsoku and Regular burasagari settings (each paragraph's Force burasagari and
   Kurikaeshi Moji Shori are written as `Tg`, §15.3.4); an installed font must have kana and the type's

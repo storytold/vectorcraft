@@ -3586,10 +3586,17 @@ fn read_bind_repeat(bytes: &[u8]) -> Vec<Vec<Bound>> {
     read.iter().map(|(_, t)| t.paragraph_styles().iter().map(|p| (p.burasagari, p.kurikaeshi_moji_shori)).collect()).collect()
 }
 
-/// A document of type in a font that isn't installed: point type, area type and type on a path in
-/// turn, one object for each text, with the settings of its paragraphs.
+/// [`para_type`] of paragraphs with these settings.
 fn bound_type(objects: &[(&str, &[Bound])]) -> Document {
-    use vectorcraft_doc::{CharStyle, ParaStyle, TextKind, TextObject};
+    let style = |&(burasagari, repeat): &Bound| ParaStyle { burasagari, kurikaeshi_moji_shori: repeat, ..ParaStyle::default() };
+    let objects: Vec<_> = objects.iter().map(|(text, paras)| (*text, paras.iter().map(style).collect())).collect();
+    para_type(&objects)
+}
+
+/// A document of type in a font that isn't installed: point type, area type and type on a path in
+/// turn, one object for each text, with the attributes of its paragraphs.
+fn para_type(objects: &[(&str, Vec<ParaStyle>)]) -> Document {
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
     let mut doc = Document::new(300.0, 300.0);
     let layer = doc.layers[0].id;
     for (i, (text, paras)) in objects.iter().enumerate() {
@@ -3609,8 +3616,7 @@ fn bound_type(objects: &[(&str, &[Bound])]) -> Document {
             }
             _ => {}
         }
-        let styles = paras.iter().map(|&(burasagari, repeat)| ParaStyle { burasagari, kurikaeshi_moji_shori: repeat, ..ParaStyle::default() });
-        t.set_paragraph_styles(styles.collect());
+        t.set_paragraph_styles(paras.clone());
         let n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
         doc.insert(Some(layer), usize::MAX, n).unwrap();
     }
@@ -3685,6 +3691,284 @@ fn regular_burasagari_is_written_without_binding_punctuation() {
     let out = write(&bound_type(&[("Latin", &[(Standard, false)])]));
     assert!(!out.warnings.iter().any(|w| w == TYPE_ATTRIBUTES), "{:?}", out.warnings);
     assert_eq!(bind_repeat_lines(&out.bytes), Vec::<String>::new());
+}
+
+/// The lines of a file that end with one of the operators of spacing, hanging quotations,
+/// hyphenation, tab stops and languages, in order.
+fn setting_lines(bytes: &[u8]) -> Vec<String> {
+    let set = |l: &&str| matches!(l.split(' ').next_back(), Some("TC" | "TW" | "Tq" | "Th" | "Xb" | "Xe" | "XB" | "XL"));
+    String::from_utf8_lossy(bytes).lines().filter(set).map(str::to_string).collect()
+}
+
+/// A paragraph's letter and word spacing, Roman Hanging Punctuation, hyphenation (on, letters after
+/// the first and before the last, hyphen limit) and tab stops.
+type Settings = ([f64; 3], [f64; 3], bool, (bool, u32, u32, u32), Vec<vectorcraft_doc::TabStop>);
+
+fn settings(p: &ParaStyle) -> Settings {
+    let (j, h) = (&p.justification, &p.hyphenation);
+    let hyphens = (p.hyphenate, h.after_first, h.before_last, h.hyphen_limit);
+    (j.letter_spacing, j.word_spacing, p.roman_hanging, hyphens, p.tabs.clone())
+}
+
+fn tab(position: f64, align: vectorcraft_doc::TabAlign) -> vectorcraft_doc::TabStop {
+    vectorcraft_doc::TabStop { position, align, leader: String::new(), align_on: '.' }
+}
+
+/// A paragraph hyphenated with these letters after the first and before the last and this limit.
+fn hyphenated(after_first: u32, before_last: u32, hyphen_limit: u32) -> ParaStyle {
+    let mut p = ParaStyle { hyphenate: true, ..ParaStyle::default() };
+    (p.hyphenation.after_first, p.hyphenation.before_last, p.hyphenation.hyphen_limit) = (after_first, before_last, hyphen_limit);
+    p
+}
+
+/// Each paragraph's letter spacing (`TC`), word spacing (`TW`), Roman Hanging Punctuation (`Tq`),
+/// hyphenation (`Th`) and tab stops (`Xb`, `Xe`, `XB`) are written and read back, in point type, area
+/// type and type on a path. The operators last into later paragraphs and text objects: each is
+/// written where its value changes, its default sets it back, and type with the defaults has none.
+#[test]
+fn paragraph_settings_are_written_and_read_back() {
+    use vectorcraft_doc::TabAlign::{Center, Decimal, Left, Right};
+    let plain = ParaStyle::default;
+    let mut spaced = plain();
+    spaced.justification.letter_spacing = [-5.0, 2.5, 10.0];
+    spaced.justification.word_spacing = [70.0, 90.5, 150.0];
+    let stops = ParaStyle { tabs: vec![tab(36.0, Left), tab(72.5, Center), tab(108.0, Right), tab(144.0, Decimal)], ..plain() };
+    let hanging = ParaStyle { roman_hanging: true, ..plain() };
+    let objects = [
+        ("One\nTwo", vec![spaced, plain()]),
+        ("a\tb\nThree", vec![stops, hanging]),
+        ("Hyphenated", vec![hyphenated(4, 2, 3)]),
+        ("No limit\nPlain", vec![hyphenated(4, 2, 0), plain()]),
+        ("Last\n", vec![plain(), ParaStyle { tabs: vec![tab(0.0, Left)], ..plain() }]),
+        ("Plain", vec![plain()]),
+    ];
+    let out = write(&para_type(&objects));
+    assert!(!out.warnings.iter().any(|w| w == TYPE || w == TYPE_ATTRIBUTES), "{:?}", out.warnings);
+    let want = [
+        "-5 2.5 10 TC",
+        "70 90.5 150 TW",
+        "0 0 0 TC",
+        "80 100 133 TW",
+        "36 4 Xb",
+        "0 0 1 36 Xe",
+        "0 0 2 72.5 Xe",
+        "0 0 3 108 Xe",
+        "0 0 4 144 Xe",
+        "XB",
+        "1 Tq",
+        "36 0 Xb",
+        "XB",
+        "0 Tq",
+        "1 1 4 2 3 Th",
+        "1 0 4 2 0 Th",
+        "0 0 3 3 0 Th",
+        "36 1 Xb",
+        "0 0 1 0 Xe",
+        "XB",
+        "36 0 Xb",
+        "XB",
+    ];
+    assert_eq!(setting_lines(&out.bytes), want);
+    // With the paragraph's other attributes, before its characters.
+    let text = String::from_utf8_lossy(&out.bytes);
+    assert!(text.contains("0 Ta\n0 0 0 Ti\n-5 2.5 10 TC\n70 90.5 150 TW\n0 Tr\n"), "{text}");
+
+    let want: Vec<Vec<Settings>> = objects.iter().map(|(_, paras)| paras.iter().map(settings).collect()).collect();
+    let read = texts(&crate::import(&out.bytes).unwrap().document);
+    let got: Vec<Vec<Settings>> = read.iter().map(|(_, t)| t.paragraph_styles().iter().map(settings).collect()).collect();
+    assert_eq!(got, want);
+
+    assert_eq!(setting_lines(&write(&typed()).bytes), Vec::<String>::new());
+}
+
+/// The language of characters is written as the number `XL` has for it, where it changes and 0 for
+/// the default one, in a line that starts with `%_`, and read back. U.S. English named by its tag is
+/// the default. A language without a number is written as the default, with the warning.
+#[test]
+fn the_hyphenation_language_is_written_and_read_back() {
+    use vectorcraft_doc::TextRun;
+    let in_languages = |tags: &[Option<&str>]| {
+        typed_in("Missingmincho", "", |t| {
+            let base = t.runs.first().map_or_else(|| style(12.0, red()), |r| r.style.clone());
+            let run = |tag: &Option<&str>| TextRun::new("word ", CharStyle { language: tag.map(str::to_string), ..base.clone() });
+            t.runs = tags.iter().map(run).collect();
+        })
+    };
+    let warned = |out: &LegacyAiOutput| out.warnings.iter().any(|w| w == TYPE_ATTRIBUTES);
+    let read = |out: &LegacyAiOutput| -> Vec<Option<String>> {
+        let doc = crate::import(&out.bytes).unwrap().document;
+        texts(&doc)[0].1.runs.iter().map(|r| r.style.language.clone()).collect()
+    };
+
+    let tags = ["en-GB", "fr", "de", "es", "nl", "it", "sv", "nb", "fi", "da", "hu"].map(Some);
+    let out = write(&in_languages(&tags));
+    assert!(!warned(&out), "{:?}", out.warnings);
+    assert_eq!(
+        setting_lines(&out.bytes),
+        ["%_ 1 XL", "%_ 2 XL", "%_ 3 XL", "%_ 4 XL", "%_ 5 XL", "%_ 6 XL", "%_ 7 XL", "%_ 8 XL", "%_ 9 XL", "%_ 10 XL", "%_ 11 XL"]
+    );
+    assert_eq!(read(&out), tags.map(|t| t.map(str::to_string)));
+
+    let out = write(&in_languages(&[Some("en-US"), Some("DE"), None]));
+    assert!(!warned(&out), "{:?}", out.warnings);
+    assert_eq!(setting_lines(&out.bytes), ["%_ 3 XL", "%_ 0 XL"]);
+    assert_eq!(read(&out), [None, Some("de".to_string()), None]);
+
+    let out = write(&in_languages(&[Some("fr"), Some("ja")]));
+    assert!(warned(&out), "{:?}", out.warnings);
+    assert_eq!(setting_lines(&out.bytes), ["%_ 2 XL", "%_ 0 XL"]);
+    assert_eq!(read(&out), [Some("fr".to_string()), None]);
+
+    // The language lasts into the next text object, which sets its own.
+    let mut doc = in_languages(&[Some("de")]);
+    let layer = doc.layers[0].id;
+    let mut next = texts(&doc)[0].0.clone();
+    next.id = doc.alloc_id();
+    if let NodeKind::Text(t) = &mut next.kind {
+        t.runs[0].style.language = None;
+    }
+    doc.insert(Some(layer), usize::MAX, next).unwrap();
+    assert_eq!(setting_lines(&write(&doc).bytes), ["%_ 3 XL", "%_ 0 XL"]);
+}
+
+/// What the operators of paragraph settings can't hold gives the warning that it is left out: a value
+/// outside its range is written as the default, not as the value before it, and a tab stop without
+/// its leader or its own decimal character. A setting that changes nothing gives none.
+#[test]
+fn paragraph_settings_that_do_not_fit_are_left_out_with_a_warning() {
+    use vectorcraft_doc::TabAlign::{Decimal, Left};
+    use vectorcraft_doc::{Justify, SingleWordJustify, TabStop};
+    let save = |text: &str, p: &ParaStyle| {
+        let out = write(&typed_in("Missingmincho", text, |t| t.set_all_paras(p.clone())));
+        (out.warnings.iter().any(|w| w == TYPE_ATTRIBUTES), setting_lines(&out.bytes))
+    };
+    let none = Vec::<String>::new();
+    let changed = |change: &dyn Fn(&mut ParaStyle)| {
+        let mut p = ParaStyle::default();
+        change(&mut p);
+        p
+    };
+    for (p, want) in [
+        (changed(&|p| p.justification.letter_spacing = [0.0, 0.0, 501.0]), vec![]),
+        (changed(&|p| p.justification.word_spacing = [120.0, 100.0, 133.0]), vec![]),
+        (changed(&|p| p.justification.word_spacing = [80.0, 100.0, 1001.0]), vec![]),
+        (changed(&|p| p.justification.glyph_scaling = [90.0, 100.0, 110.0]), vec![]),
+        (hyphenated(16, 2, 26), vec!["1 0 3 2 0 Th"]),
+        (changed(&|p| (p.hyphenate, p.hyphenation.zone) = (true, 36.0)), vec!["1 0 3 3 0 Th"]),
+        (changed(&|p| p.tabs = vec![TabStop { leader: ".".into(), ..tab(36.0, Left) }]), vec!["36 1 Xb", "0 0 1 36 Xe", "XB"]),
+        (changed(&|p| p.tabs = vec![TabStop { align_on: ',', ..tab(36.0, Decimal) }]), vec!["36 1 Xb", "0 0 4 36 Xe", "XB"]),
+        (changed(&|p| p.tabs = vec![tab(36.0, Left), tab(100_001.0, Left), tab(-1.0, Left)]), vec!["36 1 Xb", "0 0 1 36 Xe", "XB"]),
+        (changed(&|p| p.tabs = vec![tab(36.0, Left), tab(36.0, Decimal)]), vec!["36 1 Xb", "0 0 1 36 Xe", "XB"]),
+        (changed(&|p| p.tabs = vec![tab(100.0, Left), tab(50.0, Left)]), vec!["36 2 Xb", "0 0 1 50 Xe", "0 0 1 100 Xe", "XB"]),
+        (changed(&|p| p.default_tab_interval = Some(20.0)), vec![]),
+        (changed(&|p| (p.justify, p.justification.single_word) = (Justify::JustifyAll, SingleWordJustify::AlignLeft)), vec![]),
+    ] {
+        let (warned, lines) = save("a\tb", &p);
+        assert!(warned, "{p:?}");
+        assert_eq!(lines, want, "{p:?}");
+    }
+
+    // Hyphenation options of a paragraph that isn't hyphenated, Single Word Justification of one that
+    // isn't justified and the default tab stops of type without a tab change nothing.
+    for p in [
+        changed(&|p| p.hyphenation.zone = 36.0),
+        changed(&|p| p.hyphenation.after_first = 16),
+        changed(&|p| p.justification.single_word = SingleWordJustify::AlignLeft),
+        changed(&|p| p.default_tab_interval = Some(20.0)),
+    ] {
+        assert_eq!(save("ab", &p), (false, none.clone()), "{p:?}");
+    }
+
+    // The default tab stops of a paragraph without a tab change nothing in type with a tab in another
+    // paragraph, also where the text is in several runs. Those of the paragraph with the tab do.
+    let interval = changed(&|p| p.default_tab_interval = Some(20.0));
+    for (texts, styles, want) in [
+        (["plain", "\nx\ty"], [interval.clone(), ParaStyle::default()], false),
+        (["plain\n", "x\ty"], [ParaStyle::default(), interval.clone()], true),
+        (["x\ty\n", "plain"], [ParaStyle::default(), interval.clone()], false),
+        (["x\ty", "\nplain"], [interval, ParaStyle::default()], true),
+    ] {
+        let out = write(&typed_in("Missingmincho", texts[0], |t| {
+            let style = t.runs[0].style.clone();
+            t.runs.push(vectorcraft_doc::TextRun::new(texts[1], style));
+            t.set_paragraph_styles(styles.to_vec());
+        }));
+        assert_eq!(out.warnings.iter().any(|w| w == TYPE_ATTRIBUTES), want, "{texts:?} {styles:?}");
+    }
+
+    // After a paragraph with a value, one whose value is out of range has the default.
+    let wide = |v: f64| changed(&|p| p.justification.letter_spacing = [v; 3]);
+    let out = write(&typed_in("Missingmincho", "One\nTwo", |t| t.set_paragraph_styles(vec![wide(10.0), wide(600.0)])));
+    assert_eq!(setting_lines(&out.bytes), ["10 10 10 TC", "0 0 0 TC"]);
+}
+
+/// Area type with Dynamic Text (Block) on is written with the word spacing it is drawn with, its word
+/// gap, in place of its paragraphs' own, with the warning that Dynamic Text itself is lost.
+#[test]
+fn the_word_gap_of_block_type_is_written_as_its_word_spacing() {
+    use vectorcraft_doc::TextKind;
+    let mut own = ParaStyle::default();
+    own.justification.word_spacing = [260.0, 270.0, 280.0];
+    let doc = typed_in("Missingmincho", "One two\nthree four", |t| {
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 150.0, 40.0)) };
+        t.set_paragraph_styles(vec![ParaStyle::default(), own]);
+        (t.dynamic_text, t.area.word_gap) = (true, 250.0);
+    });
+    let out = write(&doc);
+    assert!(out.warnings.iter().any(|w| w == DYNAMIC_TEXT), "{:?}", out.warnings);
+    assert_eq!(setting_lines(&out.bytes), ["80 250 250 TW", "250 250 280 TW"]);
+}
+
+/// A paragraph's first 1,024 tab stops, the most the reader reads in one definition, are written, the
+/// later ones with the warning.
+#[test]
+fn a_tab_definition_has_at_most_the_stops_the_reader_reads() {
+    let save = |count: usize| {
+        let tabs = (1..=count).map(|i| tab(i as f64, vectorcraft_doc::TabAlign::Left)).collect();
+        write(&typed_in("Missingmincho", "a\tb", |t| t.set_all_paras(ParaStyle { tabs, ..ParaStyle::default() })))
+    };
+    for (count, warned) in [(1024, false), (1025, true)] {
+        let out = save(count);
+        assert_eq!(out.warnings.iter().any(|w| w == TYPE_ATTRIBUTES), warned, "{count}");
+        let read = texts(&crate::import(&out.bytes).unwrap().document);
+        let tabs = &read[0].1.para_at(0).tabs;
+        assert_eq!((tabs.len(), tabs.last().map(|t| t.position)), (1024, Some(1024.0)), "{count}");
+    }
+}
+
+/// Paragraphs that differ in the file and have more tab stops together than the reader keeps in one text
+/// object are saved with a warning: the last one opens with the default stops in place of all of its own.
+/// Paragraphs that are the same in the file share theirs and lose none, also when they differ in the
+/// document. The last stored attributes are those of the paragraphs after them, and count for each.
+#[test]
+fn more_tab_stops_than_the_reader_keeps_in_a_text_object_are_saved_with_the_warning() {
+    use vectorcraft_doc::Justify;
+    let tabs: Vec<_> = (1..=1024).map(|i| tab(i as f64, vectorcraft_doc::TabAlign::Left)).collect();
+    // Every other paragraph has the alignment and left indent `others`.
+    let save = |count: usize, stored: usize, others: (Justify, f64)| {
+        let para = |i: usize| {
+            let (justify, left_indent) = if i % 2 == 1 { others } else { (Justify::Left, 10_000.0) };
+            ParaStyle { tabs: tabs.clone(), justify, left_indent, ..ParaStyle::default() }
+        };
+        write(&typed_in("Missingmincho", &vec!["a"; count].join("\n"), |t| t.paras = (0..stored).map(para).collect()))
+    };
+    for (count, stored, others, last) in [
+        (1024, 1024, (Justify::Center, 10_000.0), 1024),
+        (1025, 1025, (Justify::Center, 10_000.0), 0),
+        (1025, 1025, (Justify::Left, 9_999.0), 0),
+        (1025, 2, (Justify::Center, 10_000.0), 0),
+        (1025, 1025, (Justify::Left, 10_000.0), 1024),
+        (1025, 1025, (Justify::Auto, 10_000.0), 1024),
+        // The reader keeps indents to 10,000 pt.
+        (1025, 1025, (Justify::Left, 10_001.0), 1024),
+    ] {
+        let what = format!("{count} paragraphs, {stored} stored, {others:?}");
+        let out = save(count, stored, others);
+        assert_eq!(out.warnings.iter().any(|w| w == STORY_TABS), last == 0, "{what}");
+        assert!(!out.warnings.iter().any(|w| w == TYPE_ATTRIBUTES), "{what}");
+        let read = texts(&crate::import(&out.bytes).unwrap().document);
+        assert_eq!(read[0].1.para_at(count - 1).tabs.len(), last, "{what}");
+    }
 }
 
 /// A legacy `.ai` text object has no character rotation: point type and area type with a rotated
