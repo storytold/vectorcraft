@@ -1203,9 +1203,11 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
         let threaded = super::threads::frames(d);
         let mut selected: HashSet<NodeId> = roots.iter().copied().collect();
         let mut pieces: HashSet<NodeId> = HashSet::new();
+        let mut queued: HashSet<NodeId> = texts.iter().copied().collect();
         let mut queue: VecDeque<_> = texts.into_iter().map(|id| (id, id, None)).collect();
         let mut live_clips = super::flatten::LiveClipWork::default();
         while let Some((tid, seed, preserved_runs)) = queue.pop_front() {
+            queued.remove(&tid);
             let Some(n) = d.node_mut(tid) else { continue };
             let on_plane = outline_on_plane(n);
             let mut n = n.clone();
@@ -1228,7 +1230,7 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
             }
             // What the type to outline in a group of clipping type paints becomes art of its own. The
             // copies of the type there are outlined too.
-            let outlined = |id: NodeId| id == tid || queue.iter().any(|(waiting, ..)| *waiting == id);
+            let outlined = |id: NodeId| id == tid || queued.contains(&id);
             if let Some(parts) = super::flatten::separate_clipping_pieces(d, tid, &outlined)
                 .map_err(|error| clipping_piece_error(error, on_plane))?
             {
@@ -1242,11 +1244,13 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
                         }
                     }
                 }
+                queued.insert(tid);
                 queue.push_front((tid, seed, preserved_runs));
                 for (source, copy) in parts.copies {
                     if selected.contains(&source) {
                         selected.insert(copy);
                     }
+                    queued.insert(copy);
                     queue.push_front((copy, source, None));
                 }
                 continue;
@@ -1282,6 +1286,7 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
                     pieces.insert(id);
                     let piece = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
                     if matches!(piece.kind, NodeKind::Text(_)) {
+                        queued.insert(id);
                         queue.push_front((id, seed, if id == parts.id { runs.take() } else { None }));
                     } else {
                         // Already outlined, where the plane shows it.
