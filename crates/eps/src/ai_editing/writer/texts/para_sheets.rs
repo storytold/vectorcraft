@@ -61,7 +61,12 @@ impl ParaSheets {
             let at = scale(&d.name);
             let (mut style, mut set, mut held) = defined(&normal, &d.attrs, at);
             if style.tabs.len() > stops && set.remove("tabs").is_some() {
-                (style.tabs, held) = (normal.tabs.clone(), false);
+                held = false;
+            }
+            // A sheet without stops of its own has all of Normal's, also those past the positions read
+            // at the style's scale.
+            if !set.contains_key("tabs") {
+                style.tabs.clone_from(&normal.tabs);
             }
             let left = stops.checked_sub(style.tabs.len())?;
             let mut own = attributes(&style, &style.tabs, at);

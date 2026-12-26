@@ -3019,6 +3019,28 @@ mod tests {
         assert_eq!((w.add(&t, Affine::IDENTITY), w.take_lost()), (Some(2), true));
     }
 
+    /// A paragraph style without tab stops of its own counts with all of Normal's, as the reader counts
+    /// it, also where their positions are past those read at the style's scale: on a large canvas a
+    /// style can be at the document's size and Normal at the canvas's.
+    #[test]
+    fn styles_with_normals_tab_stops_count_them_at_another_scale() {
+        use crate::import::{MAX_PARA_STYLE_TABS, MAX_TAB_POSITION, MAX_TABS, NORMAL_PARA_STYLE};
+        use serde_json::json;
+        use vectorcraft_doc::TextStyleDef;
+        let def = |name: &str, attrs: serde_json::Value| TextStyleDef::new(name, attrs.as_object().unwrap().clone());
+        let stop = |i: usize| TabStop { position: 2.0 * MAX_TAB_POSITION + i as f64, align: TabAlign::Left, leader: String::new(), align_on: '.' };
+        let stops: Vec<TabStop> = (0..MAX_TABS).map(stop).collect();
+        assert_eq!([10.0, 1.0].map(|scale| held_tabs(&stops, scale).len()), [MAX_TABS, 0]);
+        // Normal's stops and those of the named styles but the last fill the reader's number.
+        let names: Vec<String> = (0..MAX_PARA_STYLE_TABS / MAX_TABS).map(|i| format!("S{i}")).collect();
+        let mut defs = vec![def(NORMAL_PARA_STYLE, json!({"tabs": stops}))];
+        defs.extend(names.iter().map(|name| def(name, json!({"left_indent": 5.0}))));
+        defs.push(def("No tabs", json!({"tabs": []})));
+        let sheets = ParaSheets::of(&defs, |name| if name == NORMAL_PARA_STYLE { 10.0 } else { 1.0 }, |_| true).0;
+        let left_out: Vec<&str> = defs[1..].iter().map(|d| d.name.as_str()).filter(|name| !sheets.holds(name)).collect();
+        assert_eq!((left_out, sheets.lost), (vec![names[names.len() - 1].as_str()], true));
+    }
+
     /// Type in no style keeps the values it shares with the Normal styles, and the defaults it has over
     /// theirs, without a loss, where the stories are written without their options.
     #[test]
