@@ -770,7 +770,7 @@ panic, fix the code and add the input as a regular test.
 
 ### Time and memory in proportion to the file
 
-`crates/engine/tests/reader_growth/cases.rs` lists, for each file reader, files made of repeated parts:
+`crates/engine/tests/reader_growth/cases.rs` lists files made of repeated parts for the file readers:
 long lists, many small records, one long value, nested groups, long names, one shape used many times.
 
 - The engine's `reader_growth` test reads each file at two sizes and fails when a file with four times

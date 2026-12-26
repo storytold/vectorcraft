@@ -5,9 +5,10 @@
 //! each file with a number of parts and with four times as many, raising the number until the
 //! larger file takes [`ENOUGH_MS`] or the next one would be larger than [`MOST_BYTES`]. Each read
 //! runs in a process of its own, which makes the file first and has [`SET_UP`] for that, and is
-//! stopped [`STOP`] after the read starts. The time of a size is the best of [`RUNS`] reads; it is
-//! the time the process spent on the processor, so other programs on the machine change it little. A
-//! case fails when
+//! stopped [`STOP`] after the read starts. The time of the two sizes that count is the best of
+//! [`RUNS`] reads; a smaller size on the way there is read once unless it fails. It is the time the
+//! process spent on the processor, so other programs on the machine change it little. A case fails
+//! when
 //!
 //! - the larger file takes more than [`MOST_GROWTH`] times as long, what a file of one part takes
 //!   left out: in proportion is 4, a square 16;
@@ -24,8 +25,8 @@
 //! A reader may refuse the larger file at the limit its case names, or read the start of it. The time
 //! it takes to do that is compared the same way, and so are the sizes read on the way there. Cases run
 //! side by side, and one that fails runs again by itself before it counts; when it passes then, the
-//! table says why it failed before. Times depend on the machine, so this isn't part of `cargo xtask ci`; `.github/workflows/reader-growth.yml` runs it on
-//! a schedule.
+//! table says why it failed before. Times depend on the machine, so this isn't part of
+//! `cargo xtask ci`; `.github/workflows/reader-growth.yml` runs it on a schedule.
 
 use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
@@ -555,7 +556,7 @@ mod tests {
 
     #[test]
     fn a_reader_that_stops_at_a_limit_hides_no_square_below_it() {
-        // 160 parts take 128 ms and 640 take 2048; a file of more parts than 400 is read up to there.
+        // 160 parts take 128 ms and 640 take 800; a file of more parts than 400 is read up to there.
         let e = check(&case(), &mut reader(|n| n.min(400.0).powi(2) / 200.0, 1)).unwrap_err();
         assert!(e.contains("16000 bytes 128 ms, 16.0 times as long"), "{e}");
     }

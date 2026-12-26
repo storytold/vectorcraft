@@ -126,9 +126,9 @@ fn problem(case: &Case) -> Option<String> {
     // What the process makes once isn't part of a read.
     drop(read(case, 2));
     let (one, small, large) = (read(case, 1), read(case, case.start), read(case, case.start * 4));
-    let (less, more) = match (&small.output, &large.output) {
-        (Ok(a), Ok(b)) => (a.size(), b.size()),
-        (Err(e), _) | (_, Err(e)) => return Some(format!("not read: {e}")),
+    let (less, more) = match (&one.output, &small.output, &large.output) {
+        (Ok(_), Ok(a), Ok(b)) => (a.size(), b.size()),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return Some(format!("not read: {e}")),
     };
     if more <= less {
         return Some(format!("the smaller file gave {less} bytes and the larger one {more}"));
