@@ -113,6 +113,11 @@ fn a_drawing_laid_out_again_takes_no_other_drawing_of_the_same_name() {
         assert_eq!(symbols(&s), ["Plan"], "{case}: {r}");
         let notes = r["warnings"].as_array().map_or(0, |w| w.iter().filter(|w| *w == vectorcraft_engine::cmd::place::KEPT_FILES).count());
         assert_eq!(notes, kept, "{case}: {r}");
+        // The first drawing is a level line and fits the width; the other one fits the height.
+        let doc = &s.doc().unwrap().doc;
+        let placed = doc.node(vectorcraft_doc::NodeId(r["ids"][0].as_u64().unwrap())).unwrap();
+        let b = placed.geometric_bounds_with(&doc.symbol_boxes()).unwrap();
+        assert!((b.width() - 1200.0).abs() < 1.0 && b.height() < 1.0, "{case}: {b:?}");
     }
 }
 

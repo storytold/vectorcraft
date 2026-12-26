@@ -692,8 +692,21 @@ fn note_once(merged: bool, left_out: bool, warnings: &mut Vec<String>) {
 
 #[cfg(test)]
 mod tests {
+    use vectorcraft_color::cms;
+
     use super::*;
     use crate::{CharStyle, InlineArt, NodeId, OpacityMask, TextObject, TextRun};
+
+    /// A thread with a deep stack converts colors as the thread that asked for it does.
+    #[test]
+    fn a_deep_stack_thread_keeps_the_color_settings() {
+        let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+        let green = vectorcraft_color::Color::rgb(0.2, 0.7, 0.3);
+        let usual = with_deep_stack(|| green.to_rgb());
+        let (here, there) = cms::with_active(Arc::new(cms::Cms::new(&settings).unwrap()), || (green.to_rgb(), with_deep_stack(|| green.to_rgb())));
+        assert_ne!(here, usual);
+        assert_eq!(there, here);
+    }
 
     /// One path in `levels` groups, each holding a second path beside the next group.
     fn nested(levels: usize) -> Arc<Node> {

@@ -1942,6 +1942,12 @@ pub fn active() -> Arc<Cms> {
     installed()
 }
 
+/// The settings [`with_active`] has in effect on this thread, to carry to another thread that does
+/// part of the work; `None` outside it.
+pub fn scoped() -> Option<Arc<Cms>> {
+    SCOPED.with(|s| s.borrow().clone())
+}
+
 /// The active settings of the process, as [`use_document_profiles`] or [`set_active`] last put them
 /// in place.
 fn installed() -> Arc<Cms> {
@@ -2156,12 +2162,6 @@ pub fn with_active<R>(cms: Arc<Cms>, f: impl FnOnce() -> R) -> R {
     let before = SCOPED.with(|s| s.borrow_mut().replace(cms));
     let _restore = Restore(before, SCOPED_FLAGS.with(|c| c.replace(flags)));
     f()
-}
-
-/// The settings [`with_active`] has in effect on this thread, to run part of its work under them on
-/// another thread. `None` outside it, where a thread has the active settings of the process.
-pub fn scoped() -> Option<Arc<Cms>> {
-    SCOPED.with(|s| s.borrow().clone())
 }
 
 fn install(cms: Arc<Cms>, requested: [Option<String>; 2]) {

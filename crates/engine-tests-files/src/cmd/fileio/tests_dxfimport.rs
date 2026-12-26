@@ -356,6 +356,25 @@ fn placing_a_drawing_laid_out_again_takes_no_other_image_of_the_same_name() {
     assert_eq!(warnings.iter().filter(|w| **w == vectorcraft_engine::cmd::place::KEPT_FILES).count(), 1, "{warnings:?}");
 }
 
+/// Two images of one file name in different folders have the same note when their files are missing. When
+/// one was read first and is kept, the note of the one that was missing from the start stays.
+#[test]
+fn placing_a_drawing_laid_out_again_keeps_the_note_of_a_missing_image_of_the_same_name() {
+    let dir = Linked::new("laid-out-again-two-of-the-name");
+    let text = std::fs::read_to_string(dir.0.join("plan.dxf")).unwrap();
+    assert!(text.contains("gone.png"));
+    std::fs::write(dir.0.join("plan.dxf"), text.replace("gone.png", r"lost\photo.png")).unwrap();
+    let mut s = page();
+    let read = s.prepare_place(&json!({"path": dir.drawing(), "dxf": {"fit": true}})).unwrap().read().unwrap();
+    s.execute("artboard.setProps", &json!({"index": 0, "width": 1200, "height": 800})).unwrap();
+    std::fs::remove_file(dir.0.join("img/photo.png")).unwrap();
+    let r = s.place_read(read).unwrap();
+    assert_eq!(images(&s), [("photo.png".to_string(), (30, 20), true), ("photo.png".to_string(), (30, 20), false)], "{r}");
+    let warnings: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert_eq!(warnings.iter().filter(|w| w.contains("'photo.png' wasn't found")).count(), 1, "{warnings:?}");
+    assert_eq!(warnings.iter().filter(|w| **w == vectorcraft_engine::cmd::place::KEPT_FILES).count(), 1, "{warnings:?}");
+}
+
 /// A drawing that names another file for its image when it is laid out again, one of the same name in a
 /// folder where it isn't, shows a placeholder for that file, not the image of the file it named before.
 /// Another spelling of the same path names the same file. A hidden copy does not block the visible image.

@@ -909,6 +909,7 @@ pub fn cmyk_rgba(blob: &ImageBlob, embedded: bool) -> Option<(u32, u32, Vec<u8>)
         return None;
     }
     let source = embedded.then(|| source_profile(blob, &images::blob_id(blob).content)).flatten();
+    let own = source.is_some();
     if let Some(source) = &source {
         keep_source(source);
     }
@@ -937,6 +938,7 @@ pub fn cmyk_rgba(blob: &ImageBlob, embedded: bool) -> Option<(u32, u32, Vec<u8>)
             *px = [r, g, b, alpha.as_ref().map_or(255, |a| a.get(at / 4 + i).copied().unwrap_or(255))];
         }
     });
+    vectorcraft_doc::source_icc::note_ink_preview(own);
     Some((width, height, data))
 }
 

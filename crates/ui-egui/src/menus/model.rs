@@ -167,6 +167,7 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
         (d.uid, revision, previewing, d.history.undo.len(), d.history.redo.len(), d.transparency_grid, d.print_tiling).hash(&mut h);
     }
     (app.system_paste, app.last_effect.is_some(), app.ui.recent_files.len(), app.ui.recent_files.first(), app.recent_fonts()).hash(&mut h);
+    crate::closed_docs::menu_key(app).for_each(|closed| closed.hash(&mut h));
     // Apply Last Filter and Last Filter… are named after the filter that ran last.
     app.last_filters.last_id().hash(&mut h);
     app.file_dialog_open().hash(&mut h);

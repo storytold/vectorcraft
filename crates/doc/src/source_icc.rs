@@ -59,21 +59,30 @@ fn read_profile(icc: Option<&[u8]>, color: bool) -> Option<(&[u8], IccProfile)> 
 pub fn cmyk_source(icc: Option<&[u8]>) -> Arc<Cms> {
     let active = vectorcraft_color::cms::active();
     let own = icc.filter(|icc| crate::cmyk::valid_icc(icc, *b"CMYK")).and_then(|icc| active.with_cmyk_icc(icc).ok());
-    let own_bpc = own.is_some().then_some(active.settings().bpc);
-    note(InkSource { settings: own.is_none().then(|| Arc::clone(&active)), own_bpc });
+    note(Noted { inks: Some(InkSource::of(&active, own.is_some())), previews: None });
     own.map_or(active, Arc::new)
 }
 
-/// Adds `inks` to what [`watch_inks`] notes on this thread, if it does. One read can turn the inks of
-/// several files into RGB, each through a space of its own: the first of each kind is kept.
-fn note(inks: InkSource) {
+/// Notes, for [`watch_inks_and_previews`], that a CMYK image's inks were converted to the colors shown
+/// with the active settings, through the profile its file embeds with `own`.
+pub fn note_ink_preview(own: bool) {
+    note(Noted { inks: None, previews: Some(InkSource::of(&vectorcraft_color::cms::active(), own)) });
+}
+
+/// Adds `more` to what the read watched on this thread noted, if one is.
+fn note(more: Noted) {
     WATCHED.with(|watched| {
         if let Some(noted) = watched.borrow_mut().as_mut() {
-            let noted = noted.get_or_insert_default();
-            noted.settings = noted.settings.take().or(inks.settings);
-            noted.own_bpc = noted.own_bpc.or(inks.own_bpc);
+            add(&mut noted.inks, more.inks);
+            add(&mut noted.previews, more.previews);
         }
     });
+}
+
+fn add(inks: &mut Option<InkSource>, more: Option<InkSource>) {
+    if let Some(more) = more {
+        inks.get_or_insert_default().add(more);
+    }
 }
 
 /// The color settings a read turned ink amounts into RGB with ([`watch_inks`]).
@@ -87,6 +96,19 @@ pub struct InkSource {
 }
 
 impl InkSource {
+    /// Inks that went through the CMYK space of the settings `active`, or with `own` through a profile
+    /// their file embeds.
+    fn of(active: &Arc<Cms>, own: bool) -> Self {
+        Self { settings: (!own).then(|| Arc::clone(active)), own_bpc: own.then_some(active.settings().bpc) }
+    }
+
+    /// Adds the inks of `more`. One read can turn the inks of several files into RGB, each through a space
+    /// of its own: the first of each kind is kept.
+    pub fn add(&mut self, more: Self) {
+        self.settings = self.settings.take().or(more.settings);
+        self.own_bpc = self.own_bpc.or(more.own_bpc);
+    }
+
     /// Would some of the inks become other colors in the color settings `now`? For those that went
     /// through their file's own profile, only black-point compensation counts.
     pub fn changed(&self, now: &Cms) -> bool {
@@ -94,36 +116,56 @@ impl InkSource {
     }
 }
 
+/// What a watched read noted so far.
+#[derive(Default)]
+struct Noted {
+    /// The color settings of the inks it turned into RGB.
+    inks: Option<InkSource>,
+    /// The color settings of the previews it made of CMYK images, which keep their inks.
+    previews: Option<InkSource>,
+}
+
 std::thread_local! {
-    /// What [`watch_inks`] noted so far on this thread. `None` outside it.
-    static WATCHED: RefCell<Option<Option<InkSource>>> = const { RefCell::new(None) };
+    /// `None` when no read is watched.
+    static WATCHED: RefCell<Option<Noted>> = const { RefCell::new(None) };
 }
 
 /// Runs `read` → its result, and the color settings [`cmyk_source`] gave it on this thread: `None`
 /// when it turned no inks into RGB. When it used both the CMYK space of the settings and a profile
 /// of a file, both are noted.
 pub fn watch_inks<R>(read: impl FnOnce() -> R) -> (R, Option<InkSource>) {
+    let (r, noted) = watch(read);
+    (r, noted.inks)
+}
+
+/// Like [`watch_inks`], with the settings used for linked image previews also counted.
+pub fn watch_inks_and_previews<R>(read: impl FnOnce() -> R) -> (R, Option<InkSource>) {
+    let (r, Noted { mut inks, previews }) = watch(read);
+    add(&mut inks, previews);
+    (r, inks)
+}
+
+fn watch<R>(read: impl FnOnce() -> R) -> (R, Noted) {
     /// Puts back what was noted around this call, when it returns or unwinds.
-    struct Restore(Option<Option<InkSource>>);
+    struct Restore(Option<Noted>);
     impl Drop for Restore {
         fn drop(&mut self) {
             WATCHED.with(|watched| *watched.borrow_mut() = self.0.take());
         }
     }
-    let _restore = Restore(WATCHED.with(|watched| watched.borrow_mut().replace(None)));
+    let _restore = Restore(WATCHED.with(|watched| watched.borrow_mut().replace(Noted::default())));
     let r = read();
-    let noted = WATCHED.with(|watched| watched.borrow_mut().take()).flatten();
+    let noted = WATCHED.with(|watched| watched.borrow_mut().take()).unwrap_or_default();
     (r, noted)
 }
 
-/// [`watch_inks`] for one file of a larger read: what it notes counts for a [`watch_inks`] around this
-/// call too.
+/// [`watch_inks`] for one file of a larger read: what it notes, the previews included, counts for a watch
+/// around this call too.
 pub fn watch_inks_within<R>(read: impl FnOnce() -> R) -> (R, Option<InkSource>) {
-    let (r, noted) = watch_inks(read);
-    if let Some(inks) = &noted {
-        note(inks.clone());
-    }
-    (r, noted)
+    let (r, noted) = watch(read);
+    let inks = noted.inks.clone();
+    note(noted);
+    (r, inks)
 }
 
 /// The color settings in effect on a thread that hands work over to another one
@@ -142,23 +184,26 @@ impl Handed {
         Self { settings: vectorcraft_color::cms::scoped(), watched: WATCHED.with(|watched| watched.borrow().is_some()) }
     }
 
-    /// Runs `work` on the other thread under them → its result, and the inks noted there for
+    /// Runs `work` on the other thread under them → its result, and the [`HandedInks`] noted there for
     /// [`Self::take_back`].
-    pub(crate) fn run<R>(self, work: impl FnOnce() -> R) -> (R, Option<InkSource>) {
+    pub(crate) fn run<R>(self, work: impl FnOnce() -> R) -> (R, HandedInks) {
         let work = || match self.settings {
             Some(settings) => vectorcraft_color::cms::with_active(settings, work),
             None => work(),
         };
-        if self.watched { watch_inks(work) } else { (work(), None) }
+        let (r, noted) = if self.watched { watch(work) } else { (work(), Noted::default()) };
+        (r, HandedInks(noted))
     }
 
     /// Notes, on the thread that handed the work over, the inks [`Self::run`] noted.
-    pub(crate) fn take_back(inks: Option<InkSource>) {
-        if let Some(inks) = inks {
-            note(inks);
-        }
+    pub(crate) fn take_back(HandedInks(noted): HandedInks) {
+        note(noted);
     }
 }
+
+/// What [`Handed::run`] noted on the other thread.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct HandedInks(Noted);
 
 /// How image-derived artwork reads RGB or gray samples in the active document. A matching
 /// working RGB profile keeps its own components. Other profiles use the same display conversion
@@ -293,6 +338,11 @@ pub fn rgba16_in_srgb(rgba: &mut [[u16; 4]], p: &IccProfile, gray: bool, scratch
     scratch.convert(rgba.as_flattened_mut(), [n, 4, 3], p, 65_535.0, |v| v.round() as u16)
 }
 
+/// The mean of the sRGB channels, used to keep a converted gray sample neutral.
+pub fn neutral_srgb(rgb: &[f32; 3]) -> f32 {
+    rgb.iter().sum::<f32>() / 3.0
+}
+
 /// Convert the first `n` samples (1: gray, 3: RGB) of each pixel of `samples`, `stride` samples a
 /// pixel, from ICC profile `p` to sRGB with the relative colorimetric intent, a run of pixels at a
 /// time. The sRGB values go into the first `out` samples of each pixel: a gray pixel takes the mean
@@ -337,7 +387,7 @@ impl Scratch {
             let rgb = self.dst.get_mut(..self.src.len() / n * 3)?;
             p.to_srgb_pixels(&self.src, rgb, Intent::RelativeColorimetric)?;
             for (px, rgb) in run.chunks_exact_mut(stride).zip(rgb.as_chunks::<3>().0) {
-                let gray = rgb.iter().sum::<f32>() / 3.0;
+                let gray = neutral_srgb(rgb);
                 for (i, v) in px.iter_mut().take(out).enumerate() {
                     let c = if n == 1 { gray } else { rgb.get(i).copied().unwrap_or(gray) };
                     *v = back(c.clamp(0.0, 1.0) * max);
@@ -398,6 +448,21 @@ mod tests {
         assert!(!noted.changed(&settings(cms::DEVICE_CMYK)) && noted.changed(&settings(cms::GENERIC_CMYK)));
         let (read, noted) = watch_inks(|| crate::depth::with_deep_stack(|| 1));
         assert!(read == 1 && noted.is_none(), "no inks became RGB");
+    }
+
+    /// The watch of one file gives the inks that became RGB, not those of a preview, and a watch around it
+    /// counts both, also when the preview is made on a thread with a deep stack.
+    #[test]
+    fn a_watch_within_another_passes_the_previews_on() {
+        let settings = |cmyk: &str| Arc::new(Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap());
+        let preview = || crate::depth::with_deep_stack(|| note_ink_preview(false));
+        let one_file = || watch_inks_within(preview).1;
+        let (within, noted) = cms::with_active(settings(cms::DEVICE_CMYK), || watch_inks_and_previews(one_file));
+        assert!(within.is_none(), "the image keeps its inks");
+        let noted = noted.expect("the preview counts around it");
+        assert!(!noted.changed(&settings(cms::DEVICE_CMYK)) && noted.changed(&settings(cms::GENERIC_CMYK)));
+        let (_, noted) = watch_inks(one_file);
+        assert!(noted.is_none(), "a watch of the inks alone leaves previews out");
     }
 
     /// Only a well-formed RGB profile is stored beside RGB samples.
