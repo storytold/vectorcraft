@@ -42,6 +42,7 @@ pub mod ai_enlarge;
 pub mod apple_events;
 pub mod application_frame;
 pub mod artcraft_account;
+pub mod artcraft_generate;
 pub mod autosave;
 pub mod background;
 mod brand;
@@ -345,6 +346,9 @@ pub struct VectorcraftApp {
     /// The ArtCraft account's page in Preferences ([`artcraft_account`]). The web has none.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) artcraft_account: artcraft_account::Runtime,
+    /// The Generate Image panel ([`artcraft_generate`]). The web has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) artcraft_generate: artcraft_generate::Runtime,
     /// The font list and the font download running ([`font_downloads`]). The web has none.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) font_downloads: font_downloads::Runtime,

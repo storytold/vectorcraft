@@ -1,15 +1,15 @@
 //! Preferences › ArtCraft Account, over a stand-in for the account service and one for the shared sign-in. Nothing here
 //! asks the live service, the browser or this computer's password storage.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
 
 use craft::artcraft_account::{Account as Person, Clock};
 use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, Flavor, MemoryClipboard};
-use egui::accesskit::{Action, NodeId, TreeUpdate};
+use egui::accesskit::{Action, NodeId, Role, TreeUpdate};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect};
 use serde_json::{Value, json};
 use vectorcraft_engine::Session as Engine;
@@ -17,6 +17,18 @@ use vectorcraft_engine::Session as Engine;
 use super::super::PAGE;
 use super::*;
 use crate::Services;
+
+mod library;
+
+impl Runtime {
+    /// Shows the listed account before its sign-in is read.
+    pub(crate) fn show_listed(app: &mut VectorcraftApp, ctx: &Context, id: &str, name: &str) {
+        let job = app.artcraft_account.last_job;
+        app.artcraft_account.read = Some(Reading { job, cancel: CancelToken::new(), asked: false });
+        take(app, None, ctx, Update { job, news: News::Listed(Who::new(id.to_owned(), name).unwrap()) });
+        app.artcraft_account.read = None;
+    }
+}
 
 include!("../../tests/support/artcraft_account/desktop/tests.rs");
 
@@ -32,10 +44,14 @@ const CREDITS: &str = "/v1/credits/namespace/artcraft";
 const GIVE_UP: Duration = Duration::from_secs(20);
 
 /// An answer: its status and its body. `None` cuts the connection.
-type Reply = Option<(u16, String)>;
+type Reply = Option<(u16, Vec<u8>)>;
 
 fn ok(body: Value) -> Reply {
-    Some((200, body.to_string()))
+    status(200, body)
+}
+
+fn status(status: u16, body: Value) -> Reply {
+    Some((status, body.to_string().into_bytes()))
 }
 
 fn approved() -> Reply {
@@ -47,7 +63,7 @@ fn declined() -> Reply {
 }
 
 fn broken() -> Reply {
-    Some((500, json!({"success": false}).to_string()))
+    status(500, json!({"success": false}))
 }
 
 /// The stand-in service on a free port of this computer.
@@ -59,9 +75,26 @@ struct Service {
     next: Mutex<VecDeque<(&'static str, Reply)>>,
     /// The next request for this path waits for its answer here.
     held: Mutex<Option<(&'static str, Receiver<Reply>)>>,
+    /// What it answers for other paths, every time. One that ends in `/` stands for every path under it.
+    also: Mutex<HashMap<&'static str, Reply>>,
+    /// Requests for the paths that start with this wait until it is open again.
+    shut: Mutex<Option<&'static str>>,
+    opens: Condvar,
+    /// Its address, without a path.
+    address: Mutex<String>,
 }
 
 impl Service {
+    fn always(&self, path: &'static str, reply: Reply) {
+        self.also.lock().unwrap().insert(path, reply);
+    }
+
+    /// Keeps every request for a path that starts with `paths` waiting, until the next call. `None` answers them all.
+    fn shut(&self, paths: Option<&'static str>) {
+        *self.shut.lock().unwrap() = paths;
+        self.opens.notify_all();
+    }
+
     fn then(&self, path: &'static str, reply: Reply) {
         self.next.lock().unwrap().push_back((path, reply));
     }
@@ -92,6 +125,7 @@ impl Service {
     }
 
     fn answer(&self, path: &str, session: &str) -> Reply {
+        drop(self.opens.wait_while(self.shut.lock().unwrap(), |shut| shut.is_some_and(|paths| path.starts_with(paths))).unwrap());
         let held = self.held.lock().unwrap().take_if(|(at, _)| *at == path);
         if let Some((_, held)) = held {
             return held.recv().unwrap_or(None);
@@ -101,6 +135,10 @@ impl Service {
             return next.remove(at).and_then(|(_, reply)| reply);
         }
         drop(next);
+        let known = |at: &str| at == path || (at.ends_with('/') && path.starts_with(at));
+        if let Some((_, reply)) = self.also.lock().unwrap().iter().find(|(at, _)| known(at)) {
+            return reply.clone();
+        }
         match path {
             CREATE => ok(json!({
                 "success": true, "device_token": DEVICE, "verification_url": LINK, "confirmation_code": "BCDFGHJK",
@@ -112,7 +150,7 @@ impl Service {
             CREDITS if session == SESSION => {
                 ok(json!({"success": true, "free_credits": 0, "monthly_credits": 312, "banked_credits": 200, "sum_total_credits": 512}))
             }
-            _ => Some((401, json!({"success": false, "error_code": 401, "error_code_str": null}).to_string())),
+            _ => status(401, json!({"success": false, "error_code": 401, "error_code_str": null})),
         }
     }
 
@@ -137,7 +175,8 @@ impl Service {
         self.asked.lock().unwrap().push((path.clone(), session.clone()));
         let (status, body) = self.answer(&path, &session)?;
         let head = format!("HTTP/1.1 {status} X\r\nDate: Wed, 23 Dec 2026 10:00:00 GMT\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
-        stream.write_all(format!("{head}\r\n{body}").as_bytes()).ok()
+        stream.write_all(format!("{head}\r\n").as_bytes()).ok()?;
+        stream.write_all(&body).ok()
     }
 }
 
@@ -262,8 +301,12 @@ impl Rig {
     fn with_clipboard(clipboard: Box<dyn ClipboardBackend>) -> Self {
         let service = Arc::new(Service::default());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut config = AccountConfig::new(format!("http://{}", listener.local_addr().unwrap()));
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        address.clone_into(&mut service.address.lock().unwrap());
+        let mut config = AccountConfig::new(address);
         config.clock = Arc::new(TestClock::default());
+        // An answer that a test holds back never comes too late, also on a slow computer.
+        config.request_timeout = Duration::from_secs(3600);
         let answers = Arc::clone(&service);
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
@@ -281,6 +324,7 @@ impl Rig {
                 opens.load(Ordering::SeqCst)
             }),
             installation: Installation::Shared,
+            folders: None,
         };
         let services = Services { artcraft: Some(artcraft), clipboard: Some(clipboard), ..Default::default() };
         let app = crate::testing::windowed(VectorcraftApp::new(Engine::new(), services));
@@ -371,10 +415,16 @@ impl Rig {
         }
     }
 
-    /// `tree` with only the nodes of the dialog that takes the input, which leaves out what the dialog covers.
+    /// `tree` with only the nodes of the dialog or menu that takes the input, which leaves out what it covers.
     fn on_top(&self, mut tree: TreeUpdate) -> TreeUpdate {
         let ctx = self.app.ui_ctx.as_ref().expect("a window context");
         let dialog = craft::ui::runtime::overlay::top(ctx).expect("a dialog is open");
+        // An open menu has no node of its own, so these are the options and buttons at its place.
+        if let Some((.., place)) = craft::ui::runtime::overlay::open_popups(ctx).into_iter().find(|(id, ..)| *id == dialog) {
+            let options = |node: &egui::accesskit::Node| [Role::ListBoxOption, Role::Button].contains(&node.role());
+            tree.nodes.retain(|(_, node)| options(node) && node.bounds().is_some_and(|bounds| place.contains(center(&bounds))));
+            return tree;
+        }
         let mut inside = vec![NodeId(dialog.value())];
         let mut next = 0;
         while let Some(id) = inside.get(next) {
@@ -389,6 +439,23 @@ impl Rig {
     /// The person's own click on the control named `name` of the dialog on top.
     #[track_caller]
     fn click(&mut self, name: &str) {
+        let mut at = self.place_of(name);
+        for _ in 0..20 {
+            // Past the moment in which a new dialog's buttons take no press.
+            self.frame(2.0, true, vec![Event::PointerMoved(at)]);
+            // News of a thread can move a control under the pointer.
+            let now = self.place_of(name);
+            if now == at {
+                return self.click_at(at);
+            }
+            at = now;
+        }
+        panic!("`{name}` never held still");
+    }
+
+    /// Where the one control on top that is named `name` is.
+    #[track_caller]
+    fn place_of(&mut self, name: &str) -> Pos2 {
         let tree = self.settle();
         let mut dialog = self.on_top(tree);
         // The text beside a checkbox has the checkbox's name.
@@ -396,7 +463,11 @@ impl Rig {
         let shown = named(&dialog);
         let found: Vec<Pos2> = shown.iter().filter(|(label, _)| label == name).map(|(_, at)| *at).collect();
         assert_eq!(found.len(), 1, "one control on top is named `{name}`: {shown:?}");
-        let at = found[0];
+        found[0]
+    }
+
+    /// The person's own click at the place `at`.
+    fn click_at(&mut self, at: Pos2) {
         // Past the moment in which a new dialog's buttons take no press.
         self.frame(2.0, true, vec![Event::PointerMoved(at)]);
         self.settle();
@@ -470,9 +541,13 @@ fn named(tree: &TreeUpdate) -> Vec<(String, Pos2)> {
     let of = |node: &egui::accesskit::Node| {
         let bounds = node.bounds()?;
         let name = node.label().or_else(|| node.value())?.trim().to_owned();
-        Some((name, Pos2::new((bounds.x0 + bounds.x1) as f32 * 0.5, (bounds.y0 + bounds.y1) as f32 * 0.5)))
+        Some((name, center(&bounds)))
     };
     tree.nodes.iter().filter_map(|(_, node)| of(node)).collect()
+}
+
+fn center(bounds: &egui::accesskit::Rect) -> Pos2 {
+    Pos2::new((bounds.x0 + bounds.x1) as f32 * 0.5, (bounds.y0 + bounds.y1) as f32 * 0.5)
 }
 
 #[test]
@@ -618,7 +693,7 @@ fn a_declined_sign_in_says_so_and_can_be_tried_again() {
 
 #[test]
 fn a_failed_request_says_why() {
-    for (reply, says) in [(broken(), "ArtCraft is not responding right now."), (Some((429, "{}".into())), "Too many sign-in attempts")] {
+    for (reply, says) in [(broken(), "ArtCraft is not responding right now."), (status(429, json!({})), "Too many sign-in attempts")] {
         let mut rig = Rig::open();
         // A server that stays busy is asked more than once.
         for _ in 0..10 {
@@ -767,7 +842,7 @@ fn preferences_opened_again_reads_again_and_offers_the_open_session_again() {
     rig.jobs_end();
     assert!(rig.app.ui.status.contains("could not be ended"), "{}", rig.app.ui.status);
     // As the closed window left it, had it drawn the page many times.
-    rig.app.artcraft_account.drawn = Some(u64::MAX - 1);
+    rig.app.artcraft_account.page.drawn = Some(u64::MAX - 1);
     rig.settle();
     prefs_dialog::open(&mut rig.app, Some(PAGE));
     rig.see("it could not be ended");
@@ -827,7 +902,7 @@ fn an_unread_balance_is_unknown_and_never_zero() {
 fn a_session_the_service_ended_asks_for_a_new_sign_in() {
     let mut rig = Rig::new();
     rig.kept.sign_in_as("user_1", "mira");
-    rig.service.then(CREDITS, Some((401, json!({"success": false, "error_code": 401}).to_string())));
+    rig.service.then(CREDITS, status(401, json!({"success": false, "error_code": 401})));
     rig.open_page();
     assert!(rig.says("You were signed out of ArtCraft."));
     assert!(rig.says("Sign In"));
@@ -929,6 +1004,90 @@ fn a_sign_in_just_after_a_sign_out_counts() {
     assert!(matches!(rig.app.artcraft_account.account, Some(Account::SignedOut(_))));
     let Access::Ask(ask) = access(&rig.app) else { panic!("the list is asked") };
     assert!(ask());
+}
+
+/// The panel pays with the sign-in, which goes with an account that left the shared list.
+#[test]
+fn an_account_that_left_the_list_pays_for_nothing() {
+    let mut rig = Rig::signed_in();
+    forget_if_changed(&mut rig.app);
+    assert!(rig.app.artcraft_account.login.is_some(), "the list still has the account");
+    rig.kept.sign_in_as("user_2", "ana");
+    forget_if_changed(&mut rig.app);
+    assert!(rig.app.artcraft_account.login.is_none());
+}
+
+/// The reading loaded the first account before another Craft app signed someone else in.
+#[test]
+fn an_account_that_left_the_list_during_a_reading_is_replaced_after_it() {
+    let mut rig = Rig::signed_in();
+    let reply = rig.service.hold_at(CREDITS);
+    rig.app.artcraft_account.login = None;
+    rig.click("Refresh");
+    rig.until(|rig| rig.app.artcraft_account.login.is_some());
+    rig.kept.sign_in_as("user_2", "ana");
+    rig.frame(0.1, true, vec![Event::WindowFocused(true)]);
+    assert!(rig.app.artcraft_account.read.is_some());
+    reply.send(broken()).unwrap();
+    rig.until(|rig| rig.app.artcraft_account.shown.as_deref() == Some("user_2") && rig.app.artcraft_account.read.is_none());
+    let pays = rig.app.artcraft_account.login.as_ref().map(|login| login.person.id.as_str());
+    assert_eq!(pays, Some("user_2"));
+}
+
+#[test]
+fn a_sign_out_that_removes_the_descriptions_clears_the_one_in_the_panel() {
+    for (forget, left) in [(false, "A red fox"), (true, "")] {
+        let mut rig = Rig::signed_in();
+        *rig.app.artcraft_generate.description() = "A red fox".to_owned();
+        rig.click("Sign Out...");
+        if forget {
+            rig.click("Also remove this account's descriptions and picture list from this computer");
+        }
+        assert_eq!(rig.app.artcraft_generate.description(), "A red fox", "not before the person confirms");
+        rig.click("Sign Out");
+        rig.jobs_end();
+        assert!(!rig.kept.holds_session());
+        assert_eq!(rig.app.artcraft_generate.description(), left);
+    }
+}
+
+#[test]
+fn use_another_account_asks_first_while_a_picture_is_being_made() {
+    let mut rig = Rig::signed_in();
+    let _approval = rig.service.hold();
+    rig.app.artcraft_generate.set_sending();
+    rig.click("Use Another Account...");
+    assert!(rig.says("A picture is still being made."));
+    rig.escape();
+    assert!(!rig.says("A picture is still being made."));
+    assert!(rig.app.artcraft_account.sign_in.is_none() && rig.app.artcraft_account.switching.is_none());
+
+    rig.click("Use Another Account...");
+    rig.agent_click("Continue");
+    assert!(rig.app.artcraft_account.sign_in.is_none(), "automation starts no sign-in");
+    assert_eq!(rig.service.count(CREATE), 0);
+
+    if rig.app.artcraft_account.switching.is_none() {
+        rig.click("Use Another Account...");
+    }
+    rig.click("Continue");
+    rig.see("Waiting for your approval...");
+    assert_eq!(rig.service.count(CREATE), 1);
+}
+
+#[test]
+fn confirming_a_sign_out_stops_a_request_that_has_not_gone_out() {
+    let mut rig = Rig::signed_in();
+    // The sign-out does not succeed, so the account stays open.
+    for _ in 0..3 {
+        rig.service.then(LOGOUT, None);
+    }
+    let unsent = rig.app.artcraft_generate.unsent();
+    rig.click("Sign Out...");
+    assert!(!unsent.is_cancelled(), "not before the person confirms");
+    rig.click("Sign Out");
+    rig.see("ArtCraft could not be reached.");
+    assert!(unsent.is_cancelled() && rig.kept.holds_session());
 }
 
 #[test]
@@ -1060,6 +1219,68 @@ fn turning_artcraft_off_stops_a_reading_before_its_next_request() {
     reply.send(broken()).unwrap();
     rig.last_job_ends();
     assert_eq!(rig.service.count(CHECK), 0);
+}
+
+#[test]
+fn a_charge_during_a_sign_in_is_read_once_the_sign_in_is_given_up() {
+    let mut rig = Rig::signed_in();
+    let _approval = rig.service.hold();
+    rig.click("Use Another Account...");
+    rig.see("Waiting for your approval...");
+    let read = rig.service.count(CREDITS);
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    read_after_charge(&mut rig.app, &ctx);
+    rig.settle();
+    assert_eq!(rig.service.count(CREDITS), read);
+    assert!(!rig.app.artcraft_account.balance_is_current(), "the balance shown is from before the charge");
+
+    rig.escape();
+    rig.until(|rig| rig.app.artcraft_account.balance_is_current());
+    assert_eq!(rig.service.count(CREDITS), read + 1);
+}
+
+#[test]
+fn the_account_before_is_not_signed_in_while_another_ones_sign_in_is_saved() {
+    let mut runtime = Runtime::default();
+    assert!(!runtime.is_not("user_1"), "nothing is known before the first reading");
+    runtime.account = Some(Account::Locked(AccountName::new("mira").unwrap()));
+    runtime.shown = Some("user_1".to_owned());
+    assert!(!runtime.is_not("user_1"));
+    assert!(runtime.is_not("user_2"));
+
+    runtime.sign_in = Some(SignIn {
+        job: 1,
+        cancel: CancelToken::new(),
+        answer: None,
+        link: None,
+        dialog: None,
+        name: None,
+        no_browser: false,
+        interrupted: false,
+        stopped: false,
+    });
+    assert!(runtime.is_not("user_1"));
+}
+
+#[test]
+fn the_previous_account_is_hidden_while_a_replacement_sign_in_is_saved() {
+    let account = |name| Some(Account::SignedIn(SignedIn::new(AccountName::new(name).unwrap(), Balance::Loading)));
+    let mut runtime = Runtime { shown: Some("user_1".to_owned()), account: account("mira"), ..Runtime::default() };
+    assert!(runtime.shows("user_1"));
+
+    runtime.sign_in = Some(SignIn {
+        job: 1,
+        cancel: CancelToken::new(),
+        answer: None,
+        link: None,
+        dialog: None,
+        name: None,
+        no_browser: false,
+        interrupted: false,
+        stopped: false,
+    });
+    runtime.account = account("noor");
+    assert!(!runtime.shows("user_1"));
 }
 
 #[test]
@@ -1262,6 +1483,8 @@ fn a_balance_is_shown_with_the_account_whose_session_was_asked() {
     rig.open_page();
     assert!(rig.says("512 credits"));
     assert!(rig.says("@noor") && !rig.says("@mira"));
+    forget_if_changed(&mut rig.app);
+    assert!(rig.app.artcraft_account.login.is_some(), "the list has this account now");
 }
 
 /// The person can turn ArtCraft off while the sign-in they confirmed is being saved.

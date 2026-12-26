@@ -58,6 +58,7 @@ pub(crate) fn unread(app: &mut VectorcraftApp, listed: bool) {
         store: Arc::new(Listed(listed)),
         open_page: Arc::new(|_| panic!("no test opens the browser")),
         installation: Installation::Shared,
+        folders: None,
     });
     app.artcraft_account.account = None;
 }

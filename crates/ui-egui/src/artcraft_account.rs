@@ -3,12 +3,15 @@
 //! to.
 //!
 //! The page starts with the one setting, Use ArtCraft in This App ([`UiState::artcraft`](crate::state::UiState)), which
-//! is on at first and applies at once. While it is off nothing is read or sent. While it is on, nothing is sent before
-//! the person presses Sign In with Browser. AI Enlarge in Image Trace ([`crate::ai_enlarge`]) asks here whether somebody
-//! is signed in, and its Sign In button opens this page.
+//! is on by default and applies at once. When enabled, opening the page or Generate Image panel reads the balance
+//! for a sign-in saved by this or another Craft app. Startup resumes paid pictures even with ArtCraft off. AI Enlarge in
+//! Image Trace ([`crate::ai_enlarge`]) asks here whether somebody is signed in, and its Sign In button opens this page.
+//!
+//! Window › ArtCraft Library shows the pictures of the signed-in account and places one in the document.
 //!
 //! Only the person at the keyboard acts here. No command, script, action, plug-in or control request signs anyone in or
-//! out, opens ArtCraft's website or changes the setting, and a press that automation injected does nothing.
+//! out, opens ArtCraft's website, changes the setting or opens the library, and a press that automation injected does
+//! nothing.
 //!
 //! The web build has no sign-in: its page leads to the desktop app.
 
@@ -23,12 +26,16 @@ use crate::VectorcraftApp;
 #[cfg(not(target_arch = "wasm32"))]
 mod desktop;
 
-#[cfg(test)]
-pub(crate) use desktop::stand_in;
 #[cfg(not(target_arch = "wasm32"))]
 pub use desktop::{ArtCraftHost, OpenPage, Runtime, SharedSignIn, SharedStore};
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use desktop::{access, answers, ask_sign_in, in_use, signed_out, tick};
+pub(crate) use desktop::{
+    Login, Place, Reach, access, act_from_panel, answers, ask_sign_in, by_person, host, in_use, led_by, library_comes_by_automation,
+    library_context_replaced, library_reach, not_read, opened_by_person, panels_begin, panels_drawn, read_after_charge, read_anew, read_when_due,
+    relays, saved_login, show_library, signed_out, start_reading, tick,
+};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use desktop::{stand_in, turn};
 
 /// The Preferences page's id (its English title), beside the categories of the engine's preference table.
 pub const PAGE: &str = "ArtCraft Account";
@@ -67,6 +74,12 @@ pub(crate) fn available(app: &VectorcraftApp) -> bool {
         let _ = app;
         true
     }
+}
+
+/// Whether the ArtCraft Library panel can show pictures here: the host keeps a sign-in, and the person has ArtCraft on.
+/// Never on the web.
+pub(crate) fn library_in_use(app: &VectorcraftApp) -> bool {
+    cfg!(not(target_arch = "wasm32")) && available(app) && app.ui.artcraft.on
 }
 
 /// The page's settings, in English, for the command search. The web's page has none.
@@ -126,9 +139,9 @@ pub(crate) fn page(app: &mut VectorcraftApp, nested: &mut DialogHost, ui: &mut U
     go_to
 }
 
-/// The web's page: a link to the desktop app.
+/// The web's page, and what the Generate Image panel shows there: a link to the desktop app.
 #[cfg(target_arch = "wasm32")]
-fn web_page(app: &mut VectorcraftApp, ui: &mut Ui) {
+pub(crate) fn web_page(app: &mut VectorcraftApp, ui: &mut Ui) {
     use craft::artcraft_ui::{Account, AccountAction, AccountNotices, AccountPage, Installation, SignedOut, WebPage};
 
     let account = Account::SignedOut(SignedOut::ByChoice);
