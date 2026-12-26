@@ -17,6 +17,8 @@ pub(super) struct FlattenReport {
     pub shadow_cache: Option<ShadowCache>,
     requested_ppi: f64,
     reductions: Vec<Reduction>,
+    /// The keys of the images made at the resolution of an object's own Rasterize effect.
+    own_resolution: BTreeSet<String>,
     /// The images that failed to decode in the raster effects of each object that lost any.
     pub lost: Vec<(NodeId, DecodeFailures)>,
     /// The images that staging makes for later effects to draw.
@@ -98,6 +100,7 @@ impl FlattenReport {
             shadow_cache: None,
             requested_ppi: super::effects_scale(doc) * 72.0,
             reductions: vec![],
+            own_resolution: Default::default(),
             lost: vec![],
             staged_images: vec![],
             first_new_id: doc.peek_next_id(),
@@ -142,14 +145,27 @@ impl FlattenReport {
         }
     }
 
+    /// Note that the images in `image` have the resolution their Rasterize effect asks for, so that
+    /// [`Self::record`] does not take a lower one for the cap's.
+    pub fn keep_resolution(&mut self, image: &Node) {
+        image.walk(&mut |n| {
+            if let NodeKind::Image(im) = &n.kind {
+                self.own_resolution.insert(im.key.clone());
+            }
+        });
+    }
+
     /// Note `image` (made for the raster effects of `original`) when the cap lowered its resolution:
-    /// an image, or a group of images of one resolution.
+    /// an image, or a group of images of one resolution. One that [`Self::keep_resolution`] noted
+    /// has the resolution it was asked for.
     pub fn record(&mut self, original: &Node, image: &Node) {
         if let NodeKind::Group { children, clip: false } = &image.kind {
             if let Some(first) = children.first() {
                 self.record(original, first);
             }
-        } else if let NodeKind::Image(image) = &image.kind {
+        } else if let NodeKind::Image(image) = &image.kind
+            && !self.own_resolution.contains(&image.key)
+        {
             let [pixel_size, ..] = image.xf.as_coeffs();
             let achieved_ppi = 72.0 / pixel_size;
             if achieved_ppi + 1e-6 < self.requested_ppi {

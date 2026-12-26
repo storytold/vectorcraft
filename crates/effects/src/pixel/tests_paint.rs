@@ -113,6 +113,7 @@ fn smudge_stick_smudges_the_dark_and_lightens_the_light() {
     });
     let out = run("artistic.smudgeStick", json!({}), &src, w, h);
     assert_eq!(out, run("artistic.smudgeStick", json!({}), &src, w, h), "draws the same twice");
+    assert_eq!(out.as_chunks::<4>().0.len(), w * h);
     assert!(out.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0).all(|(o, s)| o[3] == s[3]), "coverage kept");
     // The dark detail is smudged away, the light areas brighter.
     assert!(roughness(&out, w, 4, 28) < 0.5 * roughness(&src, w, 4, 28));
@@ -137,6 +138,7 @@ fn sponge_dabs_contrasting_blobs_and_keeps_the_hue() {
     let flat = image(w, h, |_, y| if y < 50 { [200, 90, 60, 255] } else { [100, 45, 30, 128] });
     let out = run("artistic.sponge", json!({"definition": 25}), &flat, w, h);
     assert_eq!(out, run("artistic.sponge", json!({"definition": 25}), &flat, w, h), "draws the same twice");
+    assert_eq!(out.as_chunks::<4>().0.len(), w * h);
     assert!(out.as_chunks::<4>().0.iter().zip(flat.as_chunks::<4>().0).all(|(o, s)| o[3] == s[3]), "coverage kept");
     // A flat colour breaks up into lighter and darker blobs of the same hue.
     let top = &out[..w * 50 * 4];

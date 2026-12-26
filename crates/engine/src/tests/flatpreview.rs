@@ -88,6 +88,37 @@ fn a_layer_flattens_the_art_in_its_sublayers() {
     assert_eq!(d.children(Some(held)).map(|c| c.len()), Some(2), "the flat art is in the sublayer");
 }
 
+/// A layer with opacity or a blend mode of its own counts as one transparent object, in a report on
+/// the whole document and in one on the layer, though its art has no transparency. An effect of the
+/// layer that only reshapes its art does not count.
+#[test]
+fn a_layer_with_its_own_transparency_counts_as_one_object() {
+    for look in [json!({"opacity": 50}), json!({"blend": "Multiply"})] {
+        let mut s = session();
+        let layer = s.doc().unwrap().doc.layers[0].id.0;
+        rect(&mut s, 10.0, 10.0, 40.0, 40.0, "#ff0000");
+        rect(&mut s, 30.0, 30.0, 40.0, 40.0, "#0000ff");
+        let mut set = look.clone();
+        set["ids"] = json!([layer]);
+        run(&mut s, "transparency.set", set);
+        for p in [json!({}), json!({"ids": [layer]})] {
+            for highlight in ["transparentObjects", "allAffected"] {
+                let mut p = p.clone();
+                p["highlight"] = json!(highlight);
+                let v = preview(&mut s, p);
+                assert_eq!((ids(&v), &v["counts"][highlight]), (vec![layer], &json!(1)), "{look}, {highlight}");
+                let b = &v["regions"][0]["bounds"];
+                assert_eq!(*b, json!({"x": 10.0, "y": 10.0, "width": 60.0, "height": 60.0}), "{look}, {highlight}");
+            }
+        }
+    }
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    rect(&mut s, 10.0, 10.0, 40.0, 40.0, "#ff0000");
+    run(&mut s, "effect.apply", json!({"ids": [layer], "effect": "distort.transform", "params": {"moveH": 20}}));
+    assert_eq!(preview(&mut s, json!({}))["counts"]["transparentObjects"], 0);
+}
+
 #[test]
 fn an_opaque_document_reports_nothing() {
     let mut s = session();

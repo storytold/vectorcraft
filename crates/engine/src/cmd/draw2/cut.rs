@@ -1,9 +1,10 @@
 use super::common::{
-    PenRecord, SIZE_VARIATIONS, SIZES, Sample, center_strokes, dist_to_polyline, fill_targets, has_fill, has_painted_ancestor_stroke,
-    has_painted_stroke, ids_json, path_mut, path_of, points_param, poly_bounds, pressure_disk, pressure_region, ranged, replace_cut_pieces,
-    samples_param, sibling_with, size_profile, target_paths, usize_opt,
+    PenRecord, SIZES, Sample, center_strokes, dist_to_polyline, fill_targets, has_fill, has_painted_ancestor_stroke, has_painted_stroke, ids_json,
+    path_mut, path_of, points_param, poly_bounds, pressure_disk, pressure_region, ranged, replace_cut_pieces, samples_param, sibling_with,
+    size_profile, target_paths, usize_opt,
 };
 use super::freehand::fit_freehand;
+use super::tip::{Variations, tip_variations};
 use super::{
     Anchor, AnchorKind, Beside, BezPath, BoolOp, Cap, Document, EngineError, FillRule, Join, NodeId, NodeKind, Paint, ParamCurve, PathData, Point,
     Rect, Result, Session, SubPath, Value, Vec2, bad, eraser_area, eraser_tip, f64_or, fill_contains, json, number_or, object_param, po, switch_or,
@@ -486,11 +487,11 @@ pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
     if !(1.0..=100.0).contains(&roundness) {
         return Err(bad(C, "`roundness` must be from 1 to 100%"));
     }
-    let vary = eraser_variations(p, C)?;
+    let vary = tip_variations(p, C)?;
     if varies_beyond_size_pressure(&vary) {
         return erase_varied(s, &samples, [angle, roundness, size], vary);
     }
-    let pressure = if vary[2].0 == Variation::Pressure { size_profile(p, &samples, C)? } else { None };
+    let pressure = size_profile(vary[2], &samples);
     let pts: Vec<Point> = samples.into_iter().map(|s| s.pt).collect();
     let r = size / 2.0;
     // The tip's short axis (its narrowest with Pressure) sets the desired open-path sample spacing.
@@ -515,7 +516,7 @@ pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
     let mut target_area = poly_bounds(&pts, reach);
     let sampled_region = pressed.clone().unwrap_or_else(|| eraser_area(&pts, size, angle, roundness));
     let fitted = fidelity
-        .filter(|_| vary.iter().all(|(mode, variation)| *mode == Variation::Fixed || *variation == 0.0))
+        .filter(|_| vary.iter().all(|(mode, _)| *mode == Variation::Fixed))
         // A drag fitted much farther off than a narrow tip is wide would erase beside the drag.
         .map(|tol| tol.min(short / 4.0))
         .and_then(|tol| fit_cut_spine(&pts, tol).map(|spine| (spine, tol)))
@@ -863,54 +864,18 @@ fn erase_rect(s: &mut Session, r: Rect) -> Result<Value> {
     apply_plan(s, "Eraser", plan)
 }
 
-/// The variation modes `path.eraseRegion` takes for each of `angleMode`, `roundnessMode` and
-/// `sizeMode`.
-const ERASER_MODES: &str = "\"fixed\", \"random\", \"pressure\", \"tilt\", \"bearing\", \"rotation\" or \"stylusWheel\"";
-
-/// Eraser Tool Options' Angle, Roundness and Size variations: for each of angle (`angleMode` with
-/// `angleVariation` in degrees, at most 180), roundness (`roundnessMode` with `roundnessVariation`
-/// in percent, at most 100) and size (`sizeMode` with `sizeVariation` in points, at most 1000), its
-/// mode and how far it varies either way. A mode left out or null is Fixed, and a variation left
-/// out or null is 0; any other mode, or a variation that is negative or past its most, is refused,
-/// in every mode.
-fn eraser_variations(p: &Value, cmd: &str) -> Result<[(Variation, f64); 3]> {
-    const KEYS: [(&str, &str, f64); 3] =
-        [("angleMode", "angleVariation", 180.0), ("roundnessMode", "roundnessVariation", 100.0), ("sizeMode", "sizeVariation", SIZE_VARIATIONS.1)];
-    let mut out = [(Variation::Fixed, 0.0); 3];
-    for (slot, (mode_key, var_key, most)) in out.iter_mut().zip(KEYS) {
-        let mode = match p.get(mode_key).filter(|v| !v.is_null()) {
-            None => Variation::Fixed,
-            Some(Value::String(id)) => Variation::parse(id).ok_or_else(|| bad(cmd, format!("{mode_key} is one of {ERASER_MODES}, not `{id}`")))?,
-            Some(other) => return Err(bad(cmd, format!("{mode_key} is one of {ERASER_MODES}, not {other}"))),
-        };
-        let variation = number_or(p, var_key, 0.0, cmd)?;
-        if !(variation.is_finite() && variation >= 0.0) {
-            return Err(bad(cmd, format!("{var_key} must be 0 or more")));
-        }
-        if variation > most {
-            // Size Variation is refused as path.blob refuses it.
-            return Err(match var_key {
-                "sizeVariation" => bad(cmd, format!("`{var_key}` must be from {} to {most}", SIZE_VARIATIONS.0)),
-                _ => bad(cmd, format!("{var_key} must be at most {most}")),
-            });
-        }
-        *slot = (mode, variation);
-    }
-    Ok(out)
-}
-
 /// Does any of the Eraser's Angle, Roundness and Size vary with something other than Size on
-/// Pressure? A mode whose variation is 0 does not vary.
-fn varies_beyond_size_pressure(vary: &[(Variation, f64); 3]) -> bool {
-    vary.iter().enumerate().any(|(i, (mode, v))| *v > 0.0 && *mode != Variation::Fixed && !(i == 2 && *mode == Variation::Pressure))
+/// Pressure?
+fn varies_beyond_size_pressure(vary: &Variations) -> bool {
+    vary.iter().enumerate().any(|(i, (mode, _))| *mode != Variation::Fixed && !(i == 2 && *mode == Variation::Pressure))
 }
 
-/// `path.eraseRegion` with its tip varying along the drag ([`eraser_variations`]): the area the
+/// `path.eraseRegion` with its tip varying along the drag ([`tip_variations`]): the area the
 /// tip covers is swept as a Calligraphic brush nib of the same angle, roundness, size, modes and
 /// variations, with what the pen recorded along the drag. Random draws one value for the drag
 /// and the pen modes follow the pen at each point; a drag without that recording (a mouse) takes
 /// the value itself. `tip`: the angle, roundness and size.
-fn erase_varied(s: &mut Session, samples: &[Sample], tip: [f64; 3], vary: [(Variation, f64); 3]) -> Result<Value> {
+fn erase_varied(s: &mut Session, samples: &[Sample], tip: [f64; 3], vary: Variations) -> Result<Value> {
     let [angle, roundness, size] = tip;
     let mut pts: Vec<Point> = samples.iter().map(|s| s.pt).collect();
     // A press without a drag is a dab: a sweep needs some length.
@@ -920,7 +885,6 @@ fn erase_varied(s: &mut Session, samples: &[Sample], tip: [f64; 3], vary: [(Vari
     // A nib's size is kept within 1296 pt and the stroke's width scales it: a larger tip is swept
     // at a fraction of its size on a stroke as many times wider.
     let [(am, av), (rm, rv), (sm, sv)] = vary;
-    let sv = if sm == Variation::Fixed { 0.0 } else { sv };
     let scale = ((size + sv) / Calligraphic::RANGES[2].1).max(1.0);
     let nib = Calligraphic {
         angle,

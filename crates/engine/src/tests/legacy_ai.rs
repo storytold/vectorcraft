@@ -139,25 +139,48 @@ fn version_14_is_a_pdf_with_the_older_editing_copy() {
     assert!(!is_14(&base64(&r)));
 }
 
-/// Version 14 is the form of the editing copy: options that leave the copy out are refused, and so
-/// are templates and versions that aren't written.
+/// `aiVersion: "15"` and `16` write the editing copy in the form of that version, which holds the
+/// artboards' names; a save that names no version writes the last one again.
 #[test]
-fn version_14_needs_the_editing_copy() {
+fn versions_15_and_16_keep_the_artboard_names() {
+    let dir = Folder::new("ai15");
+    let mut s = three_boards();
+    let version_of = |bytes: &[u8]| {
+        let (copy, program) = editing_copy(bytes);
+        let names: Vec<&str> = copy.artboards.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["A", "B", "C"]);
+        program.lines().find_map(|l| l.strip_prefix("%%AI8_CreatorVersion: ")).unwrap().to_string()
+    };
+    let path = dir.file("Poster.ai");
+    let r = s.execute("file.saveAs", &json!({"path": path, "format": "ai", "aiVersion": "15"})).unwrap();
+    assert!(!warnings(&r).iter().any(|w| w.contains("artboard names")), "{r}");
+    assert_eq!(version_of(&std::fs::read(&path).unwrap()), "15.0.0");
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 50, "width": 30, "height": 30})).unwrap();
+    s.execute("document.save", &json!({})).unwrap();
+    assert_eq!(version_of(&std::fs::read(&path).unwrap()), "15.0.0");
+    let r = s.execute("file.saveCopy", &json!({"format": "ai", "aiVersion": 16})).unwrap();
+    assert_eq!(version_of(&base64(&r)), "16.0.0");
+}
+
+/// An older version is the form of the editing copy: options that leave the copy out are refused,
+/// and so are templates and versions that aren't written. The errors name the version asked for.
+#[test]
+fn older_versions_need_the_editing_copy() {
     let mut s = three_boards();
     for (p, why) in [
-        (json!({"editingData": false}), "editingData can't be false"),
-        (json!({"useArtboards": false}), "needs the artboards"),
-        (json!({"range": "2"}), "needs every artboard"),
+        (json!({"aiVersion": "14", "editingData": false}), "aiVersion 14 is the form of the editing data: editingData can't be false"),
+        (json!({"aiVersion": "15", "useArtboards": false}), "aiVersion 15 needs the artboards"),
+        (json!({"aiVersion": "16", "range": "2"}), "aiVersion 16 needs every artboard"),
     ] {
-        let mut params = json!({"format": "ai", "aiVersion": "14"});
+        let mut params = json!({"format": "ai"});
         params.as_object_mut().unwrap().extend(p.as_object().unwrap().clone());
         let e = s.execute("document.export", &params).unwrap_err().to_string();
         assert!(e.contains(why), "{params}: {e}");
     }
-    let e = s.execute("file.saveAsTemplate", &json!({"format": "ait", "aiVersion": "14"})).unwrap_err().to_string();
-    assert!(e.contains("aiVersion 14 writes .ai files"), "{e}");
+    let e = s.execute("file.saveAsTemplate", &json!({"format": "ait", "aiVersion": "15"})).unwrap_err().to_string();
+    assert!(e.contains("aiVersion 15 writes .ai files"), "{e}");
     let e = s.execute("file.saveCopy", &json!({"format": "ai", "aiVersion": "13"})).unwrap_err().to_string();
-    assert!(e.contains("\"14\"") && e.contains("\"7\""), "{e}");
+    assert!(e.contains("\"16\", \"15\" or \"14\"") && e.contains("\"7\""), "{e}");
 }
 
 /// Artboards that version 14 can't hold are refused with the save's options, before its job starts.
@@ -217,6 +240,7 @@ fn transparency_and_appearances_are_written_as_plain_art_and_type_as_text() {
     assert!(!text.contains(" Xy\n"), "{text}");
     s.execute("document.open", &json!({"name": "t.ai", "dataBase64": r["dataBase64"]})).unwrap();
     let d = &s.doc().unwrap().doc;
+    assert_eq!(d.layers.len(), 1);
     assert!(d.layers.iter().all(|l| l.children().is_some_and(|c| !c.is_empty())));
     let mut opaque = true;
     d.walk(|n| opaque &= n.opacity == 1.0);
@@ -293,6 +317,7 @@ fn art_under_transparent_art_stays_in_its_own_layer() {
     s.execute("document.open", &json!({"name": "t.ai", "dataBase64": r["dataBase64"]})).unwrap();
     let d = &s.doc().unwrap().doc;
     assert_eq!(layer_names(d), ["Layer 1", "Shade"]);
+    // test-lint: allow all-unguarded the names of the two layers are asserted above
     assert!(d.layers.iter().all(|l| l.children().is_some_and(|c| c.len() == 1)), "{:?}", d.layers);
 }
 
@@ -879,6 +904,7 @@ fn a_clipped_or_flattened_image_is_written_as_the_specification_shows_it() {
         assert!(lines[at].starts_with("[ ") && lines[at].contains(" ] 0 0 "), "{}", lines[at]);
         let end = at + lines[at..].iter().position(|l| *l == "%AI5_EndRaster").unwrap();
         let (last, full) = lines[at + 1..end].split_last().unwrap();
+        assert!(!full.is_empty(), "{layer}");
         assert!(full.iter().all(|l| l.len() == 61) && (2..=61).contains(&last.len()), "{layer}");
         assert_eq!(lines[end + 1], "F", "{layer}");
         assert!(text.contains("\nW\nn\n%AI5_File:\n") && text.contains("\n%AI5_EndRaster\nF\nQ\nLB\n%AI5_EndLayer--\n"), "{text}");
@@ -1096,6 +1122,7 @@ fn colorized_grayscale_image_pattern_keeps_its_colors_in_legacy_ai() {
     s.execute("document.open", &json!({"name": "t.ai", "dataBase64": r["dataBase64"]})).unwrap();
     let after: Vec<[u8; 3]> = points.iter().map(|&(x, y)| colour_at(&s.doc().unwrap().doc, x, y)).collect();
     for (a, b) in before.iter().zip(&after) {
+        // test-lint: allow all-unguarded `colour_at` gives a `[u8; 3]`, never empty
         assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 3), "before {before:?} after {after:?}");
     }
     // The tile's pixels are black or white: its images are written as image masks, not flattened.
@@ -1140,6 +1167,7 @@ fn an_opaque_image_pattern_is_written_as_its_tiles() {
     s.execute("document.open", &json!({"name": "t.ai", "dataBase64": r["dataBase64"]})).unwrap();
     let after: Vec<[u8; 3]> = points.iter().map(|&(x, y)| colour_at(&s.doc().unwrap().doc, x, y)).collect();
     for (a, b) in before.iter().zip(&after) {
+        // test-lint: allow all-unguarded `colour_at` gives a `[u8; 3]`, never empty
         assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 3), "before {before:?} after {after:?}");
     }
 }
@@ -1183,6 +1211,7 @@ fn only_the_transparent_image_pattern_fill_of_a_shape_is_flattened() {
     s.execute("document.open", &json!({"name": "t.ai", "dataBase64": r["dataBase64"]})).unwrap();
     let after: Vec<[u8; 3]> = points.iter().map(|&(x, y)| colour_at(&s.doc().unwrap().doc, x, y)).collect();
     for (a, b) in before.iter().zip(&after) {
+        // test-lint: allow all-unguarded `colour_at` gives a `[u8; 3]`, never empty
         assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 3), "before {before:?} after {after:?}");
     }
 }
@@ -1290,6 +1319,7 @@ fn pdf13_flattens_see_through_pattern_tile_images() {
     let page = vectorcraft_pdf::import(&bytes).unwrap();
     let after = [colour_at(&page, 72.0, 72.0), colour_at(&page, 88.0, 72.0)];
     for (a, b) in before.iter().zip(after) {
+        // test-lint: allow all-unguarded `colour_at` gives a `[u8; 3]`, never empty
         assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 4), "before {before:?} after {after:?}");
     }
 }
@@ -1303,6 +1333,7 @@ fn pdf13_flattens_colorized_pattern_tile_images() {
     let page = vectorcraft_pdf::import(&bytes).unwrap();
     let after = [colour_at(&page, 72.0, 72.0), colour_at(&page, 88.0, 72.0)];
     for (a, b) in before.iter().zip(after) {
+        // test-lint: allow all-unguarded `colour_at` gives a `[u8; 3]`, never empty
         assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 4), "before {before:?} after {after:?}");
     }
 }
@@ -1316,6 +1347,7 @@ fn eps_level3_writes_see_through_pattern_tile_images() {
     let page = &s.doc().unwrap().doc;
     let after = [colour_at(page, 72.0, 72.0), colour_at(page, 88.0, 72.0)];
     for (a, b) in before.iter().zip(after) {
+        // test-lint: allow all-unguarded `colour_at` gives a `[u8; 3]`, never empty
         assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 4), "before {before:?} after {after:?}");
     }
 }
@@ -1328,6 +1360,7 @@ fn eps_writes_colorized_pattern_tile_images_in_their_colors() {
     s.execute("document.open", &json!({"name": "p.eps", "dataBase64": r["dataBase64"], "editingData": false})).unwrap();
     let after = [colour_at(&s.doc().unwrap().doc, 72.0, 72.0), colour_at(&s.doc().unwrap().doc, 88.0, 72.0)];
     for (a, b) in before.iter().zip(after) {
+        // test-lint: allow all-unguarded `colour_at` gives a `[u8; 3]`, never empty
         assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 4), "before {before:?} after {after:?}");
     }
 }
@@ -1339,6 +1372,22 @@ fn flattening_that_keeps_colorize_leaves_colorized_pattern_tile_images_alone() {
     assert!(crate::cmd::flatten::flatten_document(d, &crate::cmd::FlattenOptions::default()).unwrap().is_some());
     let o = crate::cmd::FlattenOptions { keeps_colorize: true, ..Default::default() };
     assert!(crate::cmd::flatten::flatten_document(d, &o).unwrap().is_none(), "the pattern isn't expanded for a colorize paint alone");
+}
+
+/// A colorized grayscale tile image that fades out stays in its pattern too: EPS writes it in its
+/// ink. Without the color it is expanded.
+#[test]
+fn flattening_over_white_leaves_fading_colorized_pattern_tile_images_alone() {
+    let layout = craft_image_codecs::ChannelLayout::GrayA;
+    let half = craft_image_codecs::Image::from_raw(32, 32, layout, craft_image_codecs::SampleType::U8, [0, 128].repeat(32 * 32)).unwrap();
+    let half = craft_image_codecs::encode(&half, craft_image_codecs::Format::Png, &Default::default()).unwrap();
+    for (mut s, expands) in [(colorized_pattern_over_blue(), false), (pattern_over_blue(&half, 1.0), true)] {
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        d.images.values_mut().for_each(|b| *b = vectorcraft_doc::ImageBlob::png(half.clone()));
+        let over_white = Some(crate::cmd::flatten::OverWhite::of(d, true).unwrap());
+        let o = crate::cmd::FlattenOptions { keeps_colorize: true, over_white, ..Default::default() };
+        assert_eq!(crate::cmd::flatten::has_transparent_tile_images(d, &o), expands);
+    }
 }
 
 /// EPS export expands pattern tile images once: flattening the expanded

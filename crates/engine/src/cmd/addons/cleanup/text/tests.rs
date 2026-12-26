@@ -434,6 +434,7 @@ fn remove_breaks_goes_through_a_partly_named_story_once() {
         assert_eq!(f.len(), 5);
         let named = [f[4], f[1], f[3]];
         let breaks: Vec<usize> = named.iter().map(|id| obj(&s, *id).plain_text().matches(brk).count()).collect();
+        assert_eq!(breaks.len(), 3, "{kind}");
         assert!(breaks.iter().all(|n| *n > 0), "{kind}: each named frame holds breaks: {breaks:?}");
         let before = doc_json(&s);
         let steps = undo_steps(&s);

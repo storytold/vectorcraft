@@ -43,6 +43,21 @@ fn smart_pen_labels_a_visible_direction_handle() {
     assert!(!label(&t, &c));
 }
 
+/// With Snap to Pixel on, Smart Guides label the anchor that a press takes, not what the whole pixel
+/// beside it lines up with.
+#[test]
+fn a_hover_on_an_anchor_labels_it_with_snap_to_pixel() {
+    let (d, _, s) = doc(line());
+    let p = paint();
+    let c = ToolContext { snap_to_pixel: true, ..cx(&d, &s, &p) };
+    let mut t = SmartPenTool::default();
+    for kind in [PointerKind::Move, PointerKind::Down] {
+        t.pointer(&c, &ev(kind, 201.6, 100.1, NO));
+        let guides = t.snap.guides();
+        assert!(matches!(guides, [Overlay::Label { p, text, .. }] if *p == Point::new(200.0, 100.0) && text == "anchor"), "{kind:?}: {guides:?}");
+    }
+}
+
 fn ev(kind: PointerKind, x: f64, y: f64, m: Mods) -> PointerEvent {
     PointerEvent::new(kind, x, y).with_mods(m)
 }
@@ -137,6 +152,61 @@ fn a_drag_makes_a_smooth_point_and_alt_breaks_the_outgoing_handle() {
     let (_, params) = preview(&acts);
     assert_eq!((params["x"].as_f64(), params["y"].as_f64()), (Some(310.0), Some(210.0)));
     assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 350.0, 215.0, NO)), vec![Action::Commit]);
+}
+
+/// Cmd/Ctrl pressed during the drag keeps the incoming handle, and only the length of the outgoing
+/// one follows the pointer, down to none on the incoming side.
+#[test]
+fn cmd_pressed_mid_drag_changes_the_length_of_the_outgoing_handle_alone() {
+    let (d, _, s) = doc(line());
+    let p = paint();
+    let cx = plain(&d, &s, &p);
+    let mut t = drawing(&cx, Point::new(200.0, 100.0));
+    let cmd = Mods { cmd: true, ..NO };
+    t.pointer(&cx, &ev(PointerKind::Down, 300.0, 200.0, NO));
+    let mut handles = |x: f64, y: f64, m: Mods| {
+        let (_, params) = preview(&t.pointer(&cx, &ev(PointerKind::Drag, x, y, m)));
+        (params["in"].clone(), params["out"].clone())
+    };
+    assert_eq!(handles(340.0, 200.0, NO), (json!([260.0, 200.0]), json!([340.0, 200.0])));
+    assert_eq!(handles(380.0, 230.0, cmd), (json!([260.0, 200.0]), json!([380.0, 200.0])));
+    assert_eq!(handles(280.0, 230.0, cmd), (json!([260.0, 200.0]), json!([300.0, 200.0])));
+    assert_eq!(handles(300.0, 230.0, NO), (json!([300.0, 170.0]), json!([300.0, 230.0])));
+}
+
+/// Cmd/Ctrl let go and pressed again with no drag in between keeps the handles shaped by then.
+#[test]
+fn cmd_pressed_again_between_two_drags_keeps_the_incoming_handle() {
+    let (d, _, s) = doc(line());
+    let p = paint();
+    let cx = plain(&d, &s, &p);
+    let mut t = drawing(&cx, Point::new(200.0, 100.0));
+    let cmd = Mods { cmd: true, ..NO };
+    t.pointer(&cx, &ev(PointerKind::Down, 300.0, 200.0, NO));
+    let (_, params) = preview(&t.pointer(&cx, &ev(PointerKind::Drag, 320.0, 200.0, cmd)));
+    assert_eq!(params["in"], json!([280.0, 200.0]), "no handle was out: mirrored");
+    t.pointer_cmd_released();
+    let (_, params) = preview(&t.pointer(&cx, &ev(PointerKind::Drag, 360.0, 200.0, cmd)));
+    assert_eq!((params["in"].clone(), params["out"].clone()), (json!([280.0, 200.0]), json!([360.0, 200.0])));
+}
+
+/// Alt pressed and let go while Cmd/Ctrl stays down is no new press of Cmd/Ctrl: the handles that
+/// mirrored each other because none was out go on doing so.
+#[test]
+fn alt_let_go_while_cmd_stays_down_keeps_the_handles_mirrored() {
+    let (d, _, s) = doc(line());
+    let p = paint();
+    let cx = plain(&d, &s, &p);
+    let mut t = drawing(&cx, Point::new(200.0, 100.0));
+    let cmd = Mods { cmd: true, ..NO };
+    t.pointer(&cx, &ev(PointerKind::Down, 300.0, 200.0, NO));
+    let mut handles = |x: f64, y: f64, m: Mods| {
+        let (_, params) = preview(&t.pointer(&cx, &ev(PointerKind::Drag, x, y, m)));
+        (params["in"].clone(), params["out"].clone())
+    };
+    assert_eq!(handles(320.0, 200.0, cmd), (json!([280.0, 200.0]), json!([320.0, 200.0])));
+    assert_eq!(handles(300.0, 240.0, Mods { alt: true, ..cmd }), (json!([280.0, 200.0]), json!([300.0, 240.0])));
+    assert_eq!(handles(300.0, 260.0, cmd), (json!([300.0, 140.0]), json!([300.0, 260.0])), "still mirrored");
 }
 
 #[test]

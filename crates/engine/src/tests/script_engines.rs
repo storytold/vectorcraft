@@ -90,6 +90,49 @@ fn engine_names_and_places_are_checked_before_anything_runs() {
 }
 
 #[test]
+fn an_engine_line_names_the_engine_as_targetengine_does() {
+    let mut s = Session::new();
+    assert_eq!(log(&mut s, "#engine library\nvar n = 41;\nfunction f() { return n + 1; }\nvc.log($.engineName);"), json!(["library"]));
+    assert_eq!(log(&mut s, "//@engine \"library\"\nvc.log(f()); n = 1;"), json!([42]), "a later run finds what the first left");
+    assert_eq!(log(&mut s, "#targetengine library\nvc.log(n);"), json!([1]), "both lines name the same engine");
+    assert_eq!(log(&mut s, "#engine '$lib'\nvc.log($.engineName);\nvc.log(typeof n); var q = 3;"), json!(["$lib", "undefined"]));
+    assert_eq!(log(&mut s, "#engine $lib\nvc.log(q);"), json!([3]), "the quotes are optional");
+    log(&mut s, "#engine main\nvar m = 1;");
+    assert_eq!(log(&mut s, "#engine main\nvc.log(typeof m);"), json!(["undefined"]), "main is new for each run");
+    // A letter of any script, and a combining mark after it.
+    assert_eq!(log(&mut s, "#engine größe\u{301}\nvc.log($.engineName);"), json!(["größe\u{301}"]));
+    assert_eq!(names(&mut s), ["library", "$lib", "größe\u{301}"]);
+}
+
+#[test]
+fn an_engine_line_is_checked_before_anything_runs() {
+    let mut s = Session::new();
+    let identifier = "#engine needs a name of letters, digits, _ and $ that does not start with a digit";
+    for (source, message, line) in [
+        ("#engine", "#engine needs a name", 1),
+        ("#engine \"\"", "#engine needs a name", 1),
+        ("#engine my lib", identifier, 1),
+        ("#engine \"my lib\"", identifier, 1),
+        ("#engine \"9a\"", identifier, 1),
+        ("#engine a\u{BD}", identifier, 1),
+        ("#engine \\u0061", identifier, 1),
+        ("#engine \"\\u0061\"", identifier, 1),
+        ("#engine \"a.b\"", identifier, 1),
+        ("#engine \"../lib\"", identifier, 1),
+        ("#engine a\n#engine a", "the script has more than one #engine line", 2),
+        ("#engine a\n#targetengine a", "#targetengine names the script's engine, which an earlier line has named", 2),
+        ("#targetengine a\n//@engine a", "//@engine names the script's engine, which an earlier line has named", 2),
+        ("var x;\n#engine a", "#engine must come before the script's code and #include lines", 2),
+    ] {
+        let e = run(&mut s, &format!("{source}\nvc.log(1);")).unwrap_err().to_string();
+        assert!(e.contains(message), "{source}: {e}");
+        assert_eq!(s.script_report().unwrap()["line"], line, "{source}");
+        assert_eq!(s.script_report().unwrap()["log"], json!([]), "{source}");
+    }
+    assert!(names(&mut s).is_empty(), "no failed line made an engine");
+}
+
+#[test]
 fn only_the_script_itself_names_its_engine() {
     let base: PathBuf = std::env::temp_dir().join(format!("vc-script-engines-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
@@ -102,6 +145,14 @@ fn only_the_script_itself_names_its_engine() {
         let e = s.execute("script.run", &json!({"path": main.to_string_lossy()})).unwrap_err().to_string();
         assert!(e.contains("#targetengine may only be in the script itself, not in a file it runs"), "{text}: {e}");
         assert!(s.script_report().unwrap()["file"].as_str().unwrap().ends_with("lib.jsxinc"), "{text}");
+    }
+    for label in ["#engine", "//@engine"] {
+        std::fs::write(base.join("named.jsxinc"), format!("{label} lib\nvar a = 1;")).unwrap();
+        for text in ["#include \"named.jsxinc\"\n", "$.evalFile('named.jsxinc');\n"] {
+            std::fs::write(&main, text).unwrap();
+            let e = s.execute("script.run", &json!({"path": main.to_string_lossy()})).unwrap_err().to_string();
+            assert!(e.contains(&format!("{label} may only be in the script itself, not in a file it runs")), "{text}: {e}");
+        }
     }
     std::fs::write(base.join("ok.jsxinc"), "var a = 1;").unwrap();
     std::fs::write(&main, "#include \"ok.jsxinc\"\n#targetengine e\n").unwrap();

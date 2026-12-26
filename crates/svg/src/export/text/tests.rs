@@ -90,6 +90,33 @@ fn empty_and_one_character_type() {
     assert_eq!(again, 0, "{svg}");
 }
 
+/// An empty paragraph set right to left draws nothing: the type before it stays live text.
+#[test]
+fn an_empty_right_to_left_paragraph_leaves_the_type_live() {
+    let mut t = point("Hello\n");
+    let rtl = vectorcraft_doc::ParaStyle { direction: Some(vectorcraft_doc::ParaDirection::RightToLeft), ..t.para.clone() };
+    t.set_paragraph_styles(vec![t.para.clone(), rtl]);
+    let lay = vectorcraft_text::layout(FontDb::global(), &t);
+    assert!(lay.lines.last().is_some_and(|line| line.rtl), "the empty line runs right to left");
+    let (svg, _) = export_layouts_again(vec![t]);
+    assert!(svg.contains(">Hello</tspan>"), "{svg}");
+}
+
+/// Right-to-left type on a path too short for its first character shows nothing: the export does
+/// not write the characters as live text, which a reader could show.
+#[test]
+fn right_to_left_type_that_does_not_fit_its_path_is_not_live() {
+    let mut t = on_path("שלום", style());
+    let mut short = BezPath::new();
+    short.move_to((20.0, 100.0));
+    short.line_to((20.5, 100.0));
+    t.kind = TextKind::OnPath { path: PathData::from_bezpath(&short), start: 0.0, end: None };
+    let lay = vectorcraft_text::layout(FontDb::global(), &t);
+    assert!(lay.overflow && lay.glyphs.is_empty() && lay.lines.iter().any(|line| line.rtl), "no character fits the path");
+    let (svg, _) = export_layouts_again(vec![t]);
+    assert!(!svg.contains("<text"), "{svg}");
+}
+
 #[test]
 fn japanese_type_with_mojikumi_is_laid_out_again() {
     for text in ["「かな」、漢字とLatin。", "雅", "、"] {
@@ -238,13 +265,16 @@ fn writer_cases() -> Vec<(&'static str, Document, crate::ExportOptions, u64, u64
     inside.runs.push(TextRun::new(" plain", style()));
     inside.runs[0].style = CharStyle { underline: true, ..stroked(StrokeAlign::Inside) };
     let outside = TextObject::point(Point::new(20.0, 20.0), "Outside", stroked(StrokeAlign::Outside));
+    let mut unpainted = point("Filled type");
+    unpainted.runs[0].style.fill = Paint::None;
     vec![
+        ("unpainted point type with a fill", doc_of(unpainted, red_fill()), opts(), 1, 1),
         ("point type", doc_of(point("Plain type"), vec![]), opts(), 1, 1),
         ("point type with a fill", doc_of(point("Filled type"), red_fill()), opts(), 1, 2),
         ("type on a path", doc_of(on_path("Type on a path", style()), vec![]), opts(), 1, 2),
         ("type on a path with a fill", doc_of(on_path("Filled path type", style()), red_fill()), opts(), 1, 3),
-        ("bidirectional type", doc_of(point("abc \u{5D0}\u{5D1}\u{5D2} def"), vec![]), opts(), 1, 2),
-        ("a run set right to left", doc_of(rtl_run, vec![]), opts(), 1, 2),
+        ("bidirectional type", doc_of(point("abc \u{5D0}\u{5D1}\u{5D2} def"), vec![]), opts(), 1, 1),
+        ("a run set right to left", doc_of(rtl_run, vec![]), opts(), 1, 1),
         ("bidirectional type on a path", doc_of(on_path("abc \u{5D0}\u{5D1}\u{5D2}", style()), vec![]), opts(), 1, 2),
         ("type on a path with Skew", doc_of(skewed, vec![]), opts(), 1, 2),
         ("type on a path that may hang", doc_of(hanging, vec![]), opts(), 2, 3),
@@ -505,6 +535,157 @@ fn svg_source_does_not_mark_synthetic_text_paths_as_editable() {
     let source = crate::source::project(&doc).source;
     assert_eq!(source.matches("<path ").count(), 2, "{source}");
     assert!(!source.contains(crate::source::PATH_KEY), "{source}");
+}
+
+/// The element SVG Source marks for a type object shows the object's own opacity, and the text
+/// inside it that of the object's fill.
+#[test]
+fn svg_source_keeps_the_opacity_of_an_own_fill_off_the_object() {
+    let mut t = point("A");
+    t.runs[0].style.fill = Paint::None;
+    let mut items = red_fill();
+    if let Some(AppearanceItem::Fill(f)) = items.first_mut() {
+        f.opacity = 0.5;
+    }
+    let mut doc = doc_of(t, items);
+    doc.node_mut_at(&[0, 0]).unwrap().opacity = 0.75;
+
+    let source = crate::source::project(&doc).source;
+    let tag = |name: &str| {
+        let tag = source.split(name).nth(1).unwrap_or_else(|| panic!("no {name}: {source}"));
+        &tag[..tag.find('>').unwrap()]
+    };
+    let text = tag("<text ");
+    assert!(text.contains("opacity=\"0.5\"") && text.contains("fill=\"#ff0000\"") && !text.contains("data-vc-source-node"), "{source}");
+    let object = source.lines().rfind(|l| l.contains("data-vc-source-node")).unwrap();
+    assert!(object.contains("<g ") && object.contains(" opacity=\"0.75\""), "{source}");
+    assert!(!source.contains("<path "), "{source}");
+}
+
+/// A line end or the start of a run splits a joined word where Arabic letters stand on both sides of
+/// it, marks and invisible format characters between them included, and not at a space, a line break,
+/// a zero width non-joiner or in Hebrew.
+#[test]
+fn a_wrap_or_a_run_between_arabic_letters_splits_a_joined_word() {
+    let t = TextObject::point(Point::ZERO, "\u{628}\u{628}", CharStyle::default());
+    let line = vectorcraft_text::layout(FontDb::global(), &t).lines.remove(0);
+    let inside = |before: &str, after: &str| {
+        let plain = format!("{before}{after}");
+        let splits = |end: usize, starts: &[usize]| {
+            let line = vectorcraft_text::LineInfo { start: 0, end, ..line.clone() };
+            splits_joined_word(&plain, &line, starts)
+        };
+        assert!(!splits(plain.len(), &[0]), "one run on one line: {plain:?}");
+        let wraps = splits(before.len(), &[0]);
+        assert_eq!(splits(plain.len(), &[0, before.len()]), wraps, "{before:?} {after:?}");
+        wraps
+    };
+    for before in ["\u{628}", "\u{628}\u{64E}", "\u{628}\u{200B}", "\u{628}\u{200D}", "\u{628}\u{200F}"] {
+        assert!(inside(before, "\u{628}"), "{before:?}");
+    }
+    assert!(inside("\u{628}", "\u{200D}\u{628}"));
+    for (before, after) in [
+        ("\u{628} ", "\u{628}"),
+        ("\u{628}", "\n\u{628}"),
+        ("\u{628}\u{200C}", "\u{628}"),
+        ("\u{628}", "\u{200C}\u{628}"),
+        ("\u{628}-", "\u{628}"),
+        ("\u{628}", "abc"),
+        ("\u{628}", ""),
+        ("\u{5D0}", "\u{5D0}"),
+    ] {
+        assert!(!inside(before, after), "{before:?} {after:?}");
+    }
+}
+
+/// An embedded subset draws right-to-left characters that are set as their own glyphs at their own
+/// widths, and not kerned, moved or replaced ones.
+#[test]
+fn embedded_fonts_draw_only_plain_right_to_left_glyphs() {
+    use vectorcraft_text::test_fonts::{RIGHT_TO_LEFT_OPTICAL_FAMILY, right_to_left_optical_font};
+    let db = FontDb::global();
+    db.add_font(right_to_left_optical_font().unwrap());
+    let style = CharStyle { font_family: RIGHT_TO_LEFT_OPTICAL_FAMILY.into(), ..CharStyle::default() };
+    let t = TextObject::point(Point::new(20.0, 20.0), "\u{5D0}\u{5D1}", style);
+    let lay = vectorcraft_text::layout(db, &t);
+    assert!(lay.glyphs.len() == 2 && lay.glyphs.iter().all(|g| g.rtl));
+    assert!(embedded_fonts_draw_bidi(&t, &lay));
+    for (name, advance, placement, gid) in [("kerned", -0.5, 0.0, 0), ("placed", 0.0, 0.5, 0), ("replaced", 0.0, 0.0, 1)] {
+        let mut lay = lay.clone();
+        let g = &mut lay.glyphs[0];
+        g.advance += advance;
+        g.width_start += placement;
+        g.gid += gid;
+        assert!(!embedded_fonts_draw_bidi(&t, &lay), "{name}");
+    }
+    // A mark that the font moves up or down alone: its advance and its place along the line stay.
+    let mut raised = lay.clone();
+    raised.glyphs[0].pivot.y += 100.0;
+    assert!(!embedded_fonts_draw_bidi(&t, &raised), "raised");
+    // A character the font has no glyph for (gimel), drawn as the font's glyph 0.
+    let mut other = t.clone();
+    other.runs[0].text = "\u{5D0}\u{5D2}".into();
+    let mut missing = lay.clone();
+    missing.glyphs.iter_mut().find(|g| g.byte == 2).unwrap().gid = 0;
+    assert!(!embedded_fonts_draw_bidi(&other, &missing), "missing");
+}
+
+/// An embedded subset doesn't draw left-to-right characters the font kerns, whose other width would
+/// move the right-to-left characters and the other runs of their line. Tracking and manual kerning are
+/// written as `letter-spacing`, and All Caps as capitals, so a subset draws them. Characters without ink
+/// or room and left-to-right lines of one run are not checked.
+#[test]
+fn embedded_fonts_draw_only_unkerned_left_to_right_glyphs() {
+    use vectorcraft_text::test_fonts::{PAIR_KERNING_FAMILY, RIGHT_TO_LEFT_OPTICAL_FAMILY, pair_kerning_font, right_to_left_optical_font};
+    let db = FontDb::global();
+    db.add_font(pair_kerning_font().unwrap());
+    db.add_font(right_to_left_optical_font().unwrap());
+    // `text` in a right-to-left paragraph, before a full stop, which is drawn right to left.
+    let drawn = |text: &str, edit: fn(&mut CharStyle)| {
+        let plain = CharStyle { font_family: PAIR_KERNING_FAMILY.into(), ..CharStyle::default() };
+        let mut t = TextObject::point(Point::new(20.0, 20.0), text, plain.clone());
+        t.para.direction = Some(vectorcraft_doc::ParaDirection::RightToLeft);
+        edit(&mut t.runs[0].style);
+        t.runs.push(TextRun::new(".", plain));
+        let lay = vectorcraft_text::layout(db, &t);
+        assert!(lay.glyphs.iter().any(|g| g.rtl), "{text}");
+        embedded_fonts_draw_bidi(&t, &lay)
+    };
+    // The font kerns A followed by V and no other of these pairs.
+    assert!(!drawn("AV", |_| {}));
+    assert!(drawn("VA", |_| {}));
+    assert!(drawn("va", |st| st.all_caps = true));
+    assert!(drawn("VA", |st| st.tracking = 100.0));
+    // Manual kerning takes the place of the font's.
+    assert!(drawn("AV", |st| st.kerning = Some(50.0)));
+    // One character that All Caps shows as two, F and I.
+    assert!(drawn("\u{FB01}", |st| st.all_caps = true));
+    // A direction mark and a soft return.
+    assert!(drawn("VA\u{200E}", |_| {}));
+    assert!(drawn("\u{2028}VA", |_| {}));
+    // The kerned pair is on a line of its own.
+    assert!(drawn("AV\nVA", |_| {}));
+    // Also where that line wraps at a space drawn right to left, which isn't written.
+    let style = CharStyle { font_family: PAIR_KERNING_FAMILY.into(), ..CharStyle::default() };
+    let mut t = TextObject::point(Point::new(20.0, 20.0), "AV ", style.clone());
+    let hebrew = CharStyle { font_family: RIGHT_TO_LEFT_OPTICAL_FAMILY.into(), ..CharStyle::default() };
+    t.runs.push(TextRun::new("\u{5D0}\u{5D1}", hebrew));
+    t.para.direction = Some(vectorcraft_doc::ParaDirection::RightToLeft);
+    let advance: f64 = vectorcraft_text::layout(db, &t).glyphs.iter().map(|g| g.advance).sum();
+    t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, advance * 0.75, 100.0)) };
+    let lay = vectorcraft_text::layout(db, &t);
+    assert!(lay.lines.len() == 2 && lay.glyphs.iter().any(|g| g.line == 0 && g.rtl), "{:?}", lay.lines);
+    assert!(embedded_fonts_draw_bidi(&t, &lay));
+    // A run after the kerned pair on its line has no position of its own: the pair moves it.
+    for (pair, live) in [("AV", false), ("VA", true)] {
+        let mut t = TextObject::point(Point::new(20.0, 20.0), pair, style.clone());
+        t.runs.push(TextRun::new("i\nVA.", CharStyle { size: style.size * 2.0, ..style.clone() }));
+        t.para.direction = Some(vectorcraft_doc::ParaDirection::RightToLeft);
+        let lay = vectorcraft_text::layout(db, &t);
+        // Only the full stop on the second line is drawn right to left.
+        assert!(lay.glyphs.iter().any(|g| g.rtl) && lay.glyphs.iter().filter(|g| g.byte < 3).all(|g| !g.rtl), "{pair}");
+        assert_eq!(embedded_fonts_draw_bidi(&t, &lay), live, "{pair}");
+    }
 }
 
 /// Pattern definitions keep independent artwork attributes when first used by a frame.

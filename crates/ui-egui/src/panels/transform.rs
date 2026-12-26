@@ -380,9 +380,31 @@ pub(crate) fn panel_groups() -> TransformGroups {
     groups
 }
 
-/// The corners of `bx` on the page, clockwise from the top left, with the reference as the pivot.
-fn box_state(app: &VectorcraftApp, bx: &OrientedBox) -> BoxState {
-    BoxState::new([bx.reference_point(0), bx.reference_point(2), bx.reference_point(8), bx.reference_point(6)], panel_reference(app, bx).point)
+/// The length, in points, that [`field_box`] gives a side with none. The fields show it as 0.
+const THINNEST: f64 = 1e-5;
+
+/// The box the transform fields edit for `bx`, its corners clockwise from the top left with the reference as the pivot,
+/// and the box they measure its scale from. The fields cannot scale a box that has a side with no length, such as the
+/// height of a horizontal line, along either side. Here that side is [`THINNEST`], laid out so that the reference point
+/// stays where it is.
+fn field_box(app: &VectorcraftApp, bx: &OrientedBox) -> (BoxState, Rect) {
+    let r = bx.rect;
+    let flat = |length: f64| length.abs() < THINNEST;
+    let reference = panel_reference(app, bx);
+    let (column, row) = (reference.index % 3, reference.index / 3);
+    let side = |from: f64, to: f64, place: usize| {
+        if !flat(to - from) {
+            return (from, to);
+        }
+        let start = from - THINNEST * place as f64 / 2.0;
+        (start, start + THINNEST)
+    };
+    let ((x0, x1), (y0, y1)) = (side(r.x0, r.x1, column), side(r.y0, r.y1, row));
+    let thin = OrientedBox { rect: Rect::new(x0, y0, x1, y1), ..*bx };
+    let corners = [0, 2, 8, 6].map(|index| thin.reference_point(index));
+    // A scale measured from a side this short would leave a typed length no room below its limit.
+    let start = |length: f64| if flat(length) { 100.0 } else { length };
+    (BoxState::new(corners, reference.point), Rect::from_origin_size(r.origin(), (start(r.width()), start(r.height()))))
 }
 
 /// The transform fields over `state` (none: every field blank and disabled) measured in the document's general unit.
@@ -545,9 +567,8 @@ fn set_object_bounds(app: &mut VectorcraftApp, source: TransformSource, row: &Tr
 /// picks the cells shown.
 pub(crate) fn object_fields(app: &mut VectorcraftApp, ui: &mut Ui, groups: TransformGroups) {
     let measured = app.selection_page_readout();
-    let bx = measured.map(|readout| OrientedBox::aligned(readout.rect));
-    let state = bx.as_ref().map(|b| box_state(app, b));
-    let start = bx.map_or(Rect::ZERO, |b| b.rect);
+    let shown = measured.map(|readout| field_box(app, &OrientedBox::aligned(readout.rect)));
+    let (state, start) = shown.map_or((None, Rect::ZERO), |(state, start)| (Some(state), start));
     let target = selection_target(app);
     let out = fields(app, state, start, groups, false, target).show(ui);
     show_bounds_quality(&out.response, measured.is_some_and(|result| result.approximate));
@@ -564,10 +585,9 @@ fn show_bounds_quality(response: &egui::Response, approximate: bool) {
 /// absent with nothing selected and records the modifiers held when Enter applied a value.
 pub(crate) fn object_bar_fields(app: &mut VectorcraftApp, ui: &mut Ui, groups: TransformGroups) -> Option<TransformFieldsOutput> {
     let measured = app.selection_page_readout()?;
-    let bx = OrientedBox::aligned(measured.rect);
-    let state = box_state(app, &bx);
+    let (state, start) = field_box(app, &OrientedBox::aligned(measured.rect));
     let target = selection_target(app);
-    let out = fields(app, Some(state), bx.rect, groups, true, target).caption_press(LabelPress::Link).show(ui);
+    let out = fields(app, Some(state), start, groups, true, target).caption_press(LabelPress::Link).show(ui);
     show_bounds_quality(&out.response, measured.approximate);
     apply_fields(app, &out, EditPath::Preview, set_object_bounds);
     // A click on a caption opens the Transform popover as the Transform link does, or closes it.

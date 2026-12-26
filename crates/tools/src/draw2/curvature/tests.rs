@@ -287,6 +287,7 @@ fn moving_a_corner_without_handles_keeps_its_sides_straight() {
     let (d, id) = doc_with_rect();
     let mut sp = d.node(id).unwrap().path_data().unwrap().subpaths[0].clone();
     assert!(curvature_move(&mut sp, 0, pt(80.0, 70.0)));
+    assert_eq!((sp.anchors.len(), sp.segment_count()), (4, 4));
     assert!((0..sp.segment_count()).all(|i| sp.segment_is_line(i)));
     assert_eq!(sp.anchors[0], Anchor::corner(pt(80.0, 70.0)));
 }
@@ -467,6 +468,7 @@ fn a_point_inserted_on_a_line_takes_the_chord_rule_and_drags_smooth() {
     assert!(curvature_move(&mut sp, i, q));
     let m = sp.anchors[i];
     assert_eq!(Some((m.h_in, m.h_out)), smooth_handles(prev, q, next));
+    assert_eq!((sp.anchors.len(), sp.segment_count()), (5, 5));
     assert!((2..sp.segment_count()).all(|s| sp.segment_is_line(s)));
 }
 
@@ -636,6 +638,25 @@ fn press(t: &mut CurvatureTool, cx: &ToolContext, x: f64, y: f64, alt: bool) -> 
     let mut a = t.pointer(cx, &ev);
     a.extend(t.pointer(cx, &PointerEvent::new(PointerKind::Up, x, y)));
     a
+}
+
+/// With Snap to Pixel on, Smart Guides label the point that a press takes, of the path being drawn or
+/// of a selected one, not what the whole pixel beside it lines up with.
+#[test]
+fn a_hover_on_a_point_labels_it_with_snap_to_pixel() {
+    let points = [pt(100.0, 100.0), pt(200.0, 150.0)];
+    let (d, id) = doc_with(SubPath::polyline(&points, false));
+    let (s, p) = (selected(id, None), paint());
+    let c = ToolContext { snap_to_pixel: true, ..cx(&d, &s, &p) };
+    let drawing = CurvatureTool { id: Some(id), pts: points.map(|p| (p, false)).to_vec(), ..CurvatureTool::default() };
+    for (mut t, active) in [(drawing, true), (CurvatureTool::default(), false)] {
+        assert_eq!(t.active(&c).is_some(), active);
+        for at in points {
+            t.pointer(&c, &PointerEvent::new(PointerKind::Move, at.x + 3.2, at.y + 0.1));
+            let guides = t.snap.guides();
+            assert!(matches!(guides, [Overlay::Label { p, text, .. }] if *p == at && text == "anchor"), "active {active}, {at:?}: {guides:?}");
+        }
+    }
 }
 
 /// The op and params of a `path.curvatureEdit` action.

@@ -258,7 +258,7 @@ fn a_fills_walls_are_drawn_before_the_stroke_faces_over_them() {
 /// from and whether it is a stroke's.
 fn drawn_parts(n: &Node, id: &str, params: &Value) -> Vec<(Facet, usize, bool)> {
     let (path, rule) = profile(n).unwrap();
-    let shapes = [Profile { path, rule, items: solid_paints(n), opacity: 1.0, scopes: vec![] }];
+    let shapes = [Profile::new(path, rule, solid_paints(n))];
     let p = crate::merged_params(id, params);
     let (parts, bounds) = solid_parts(&shapes, union_bounds(&shapes).unwrap());
     let mut solids = vec![];
@@ -1488,6 +1488,7 @@ fn a_stroked_open_path_builds_a_ribbon() {
         n.appearance.effects.push(fx(id, json!({"rotationX": 0, "rotationY": 0, "rotationZ": 0, "volume": 0})));
         let art = solid_art(&n).unwrap();
         let faces = faces(&art);
+        assert!(!faces.is_empty(), "{id}");
         assert!(faces.iter().all(|f| blue(f)), "{id}");
         assert_rect(extent(&faces), 100.0, 97.0, 203.0, 200.0);
         let area: f64 = faces.iter().map(|f| f.path_data().unwrap().to_bezpath().area().abs()).sum();
@@ -1520,7 +1521,7 @@ fn a_stroke_past_the_limits_is_left_out() {
 /// Each solid [`built_solids`] gives for effect `id` on `n` within `limit` faces together, as its
 /// face count (`None` for a stroke left out) or the error, every result the iterator gives.
 fn solid_faces(id: &str, n: &Node, limit: usize) -> Vec<Result<Option<usize>, String>> {
-    let shapes = [Profile { path: profile(n).unwrap().0, rule: FillRule::NonZero, items: solid_paints(n), opacity: 1.0, scopes: vec![] }];
+    let shapes = [Profile::new(profile(n).unwrap().0, FillRule::NonZero, solid_paints(n))];
     let p = crate::merged_params(id, &json!({}));
     let (parts, bounds) = solid_parts(&shapes, union_bounds(&shapes).unwrap());
     built_solids(id, &p, &parts, bounds, limit).map(|r| r.map(|f| f.map(|f| f.len()))).collect()
@@ -1538,6 +1539,7 @@ fn an_objects_solids_count_their_faces_together() {
         let counts: Vec<usize> = solid_faces(id, &n, MAX_OBJECT_FACES).into_iter().map(|c| c.unwrap().unwrap()).collect();
         assert!(counts.len() == 3 && counts.iter().all(|c| *c > 0), "{id}: {counts:?}");
         let total: usize = counts.iter().sum();
+        assert_eq!(solid_faces(id, &n, total).len(), 3, "{id}: at the limit");
         assert!(solid_faces(id, &n, total).iter().all(Result::is_ok), "{id}: at the limit");
         let past = solid_faces(id, &n, total - 1);
         assert_eq!(past.last(), Some(&Err(vectorcraft_three_d::TOO_COMPLEX_SOLID.to_string())), "{id}");
@@ -1649,10 +1651,10 @@ fn polygon_node(id: u64, corners: usize) -> Node {
 /// Sets the faces the solids of one object keep together ([`OBJECT_FACE_LIMIT`]) to a lower limit
 /// on this thread, and sets [`MAX_OBJECT_FACES`] again when dropped, so that a test of the limit
 /// builds small solids.
-struct FaceLimit(usize);
+pub(super) struct FaceLimit(usize);
 
 impl FaceLimit {
-    fn set(limit: usize) -> Self {
+    pub(super) fn set(limit: usize) -> Self {
         Self(OBJECT_FACE_LIMIT.with(|l| l.replace(limit)))
     }
 }
@@ -2068,6 +2070,7 @@ fn an_earlier_light_direction_shades_as_its_rotation_and_height() {
             let new = with(json!({"lightRotation": r, "lightHeight": h, "lightBehind": behind}));
             assert!(!old.is_empty() && old.len() == new.len(), "{id}");
             for (a, b) in old.iter().zip(&new) {
+                // test-lint: allow all-unguarded a color is always three channels
                 assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6), "{id} {azimuth} {elevation}: {a:?} against {b:?}");
             }
         }
@@ -2267,7 +2270,7 @@ fn colored_solids_past_the_face_limit_draw_as_composites() {
     base.appearance.effects.push(fx(INFLATE, lights.clone()));
     let stroke = base.appearance.items.iter().find(|i| matches!(i, AppearanceItem::Stroke(_))).cloned().unwrap();
     // The facets each solid draws under these lights. Strokes alike each build the same solid.
-    let shapes = [Profile { path: profile(&base).unwrap().0, rule: FillRule::NonZero, items: solid_paints(&base), opacity: 1.0, scopes: vec![] }];
+    let shapes = [Profile::new(profile(&base).unwrap().0, FillRule::NonZero, solid_paints(&base))];
     let (parts, bounds) = solid_parts(&shapes, union_bounds(&shapes).unwrap());
     let counts: Vec<usize> = built_solids(INFLATE, &crate::merged_params(INFLATE, &lights), &parts, bounds, MAX_OBJECT_FACES)
         .map(|f| f.unwrap().map_or(0, |f| f.len()))
@@ -2407,14 +2410,22 @@ fn a_3d_effect_on_a_group_turns_every_member_about_one_shared_axis() {
     // Hidden members and guides are left out; a group holding what can't become a solid is
     // refused with what to do.
     let mut g = group(EXTRUDE, json!({}));
-    let mut woven = Node::group(NodeId(5), vec![Arc::new(square_at(6, 0.0, RED))]);
-    woven.kind = NodeKind::Intertwine { children: woven.children().unwrap().clone() };
+    let placed = vectorcraft_doc::PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("/art/solid-member.vectorcraft"),
+        key: "solid-member".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 10.0,
+        height: 10.0,
+        xf: craft_geom::Affine::IDENTITY,
+        placement: Default::default(),
+    };
     if let NodeKind::Group { children, .. } = &mut g.kind {
-        children.push(Arc::new(woven));
+        children.push(Arc::new(Node::new(NodeId(5), NodeKind::PlacedDocument(Box::new(placed)))));
     }
     let err = validate_solid(&g, EXTRUDE, &json!({})).unwrap_err();
-    assert!(err.contains("release or expand its other objects"), "{err}");
-    assert!(err.contains("type, groups, clipping groups, blends and symbol instances"), "{err}");
+    assert!(err.contains("release or expand its placed documents"), "{err}");
+    assert!(err.contains("blends, envelopes, repeats, gradient meshes, Intertwine groups and symbol instances"), "{err}");
     assert!(solid_art(&g).is_none(), "drawn as the group it is");
 }
 

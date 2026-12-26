@@ -251,6 +251,40 @@ fn a_button_is_pressed_while_its_menu_item_is_checked() {
     assert_eq!(pressed(&panel), [on, off], "the button ran its item");
 }
 
+/// A click on Snapping Preset opens the presets View › Snapping › Presets lists, with the one in use checked and Custom
+/// dimmed, and a click on one turns its switches on. The button does so with its icon and with a label of its own.
+#[test]
+fn the_snapping_preset_button_lists_the_presets() {
+    const BUTTON: &str = "Snapping Preset";
+    let mut panel = shown(&["view.snappingPreset"], draw);
+    let in_use = |panel: &Panel| panel.app().run("view.snappingPreset", json!({})).unwrap()["preset"].clone();
+    let checked = |panel: &Panel| ["Default", "Grid", "Pixel", "Glyph", "Custom"].map(|name| panel.toggled(name) == Some(Mixed::Same(true)));
+    assert_eq!(in_use(&panel), "default");
+    assert!(!panel.shows("Grid"), "the list is closed");
+
+    panel.click(BUTTON);
+    panel.frame();
+    assert_eq!(checked(&panel), [true, false, false, false, false]);
+    assert!(panel.menu_item_enabled("Grid") && !panel.menu_item_enabled("Custom"));
+    panel.click_menu_item("Grid");
+    assert_eq!(in_use(&panel), "grid");
+    let view = panel.app().ui.view.clone();
+    assert!(view.snap_to_grid && !view.smart_guides);
+    panel.frame();
+    assert!(!panel.shows("Grid"), "a pick closes the list");
+
+    panel.app().run("toolbar.renameCommand", json!({"command": "view.snappingPreset", "toolbar": "Mine", "label": "Snap"})).unwrap();
+    panel.app().run("view.snapToPixel", json!({})).unwrap();
+    assert_eq!(in_use(&panel), "custom", "Grid with Snap to Pixel on is no preset");
+    panel.frame();
+    panel.click("Snap, Snapping Preset");
+    panel.frame();
+    assert_eq!(checked(&panel), [false, false, false, false, true]);
+    panel.click_menu_item("Pixel");
+    assert_eq!(in_use(&panel), "pixel");
+    assert!(open_dialogs(&panel.app()).is_empty());
+}
+
 /// The button of a Window menu panel hides a docked panel and shows it again, as its menu item does.
 #[test]
 fn a_panel_button_hides_the_panel_it_shows() {

@@ -1425,9 +1425,15 @@ fn model_param_chooses_the_model_of_the_new_colour() {
     assert_eq!(fill(&s, art), Color::cmyk(0.0, 0.0, 0.0, 1.0));
     assert!(r.get("note").is_none(), "no note when the model follows the new colour: {r}");
     run(&mut s, "edit.undo", json!({}));
-    // "document" converts a new RGB colour into the document's CMYK.
+    // "document" converts a new RGB colour into the document's CMYK, through its color settings.
+    let red = Color::rgb8(255, 0, 0);
+    assert_ne!(red.separated(), red.in_model(vectorcraft_color::cms::Model::Cmyk), "not by the profile-free formula");
     run(&mut s, "recolor.apply", json!({"map": {"#1a1a1a": "#ff0000"}, "model": "document"}));
-    assert_eq!(fill(&s, art).model(), vectorcraft_color::cms::Model::Cmyk);
+    assert_eq!(fill(&s, art), red.separated());
+    // So does "keep" where the art is CMYK.
+    run(&mut s, "paint.setFill", json!({"ids": [art.0], "color": "cmyk 10 20 30 40"}));
+    run(&mut s, "recolor.apply", json!({"map": {"cmyk 10 20 30 40": "#53aadf"}}));
+    assert_eq!(fill(&s, art), Color::rgb8(83, 170, 223).separated());
     assert!(s.execute("recolor.apply", &json!({"map": map, "model": "nope"})).is_err());
 }
 
@@ -1544,6 +1550,24 @@ fn keep_in_group_colors_leaves_that_swatch_as_it_is() {
     assert_eq!(g.len(), 2, "{g:?}");
     assert_eq!(g[0], "#2878f0", "the kept swatch takes no Global Adjust");
     assert_ne!(g[1], "#00ff00", "the other new color takes it");
+}
+
+/// "keep" leaves a tint swatch its color when the same rewrite gives its spot base another one,
+/// and leaves its link when the base keeps its color too.
+#[test]
+fn keep_in_group_colors_leaves_a_tint_swatch_its_color() {
+    let mut s = session();
+    run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#ff0000", "spot": true}));
+    run(&mut s, "swatch.new", json!({"swatch": "Ink", "tint": 40}));
+    run(&mut s, "swatch.newGroup", json!({"name": "Inks", "swatches": ["Ink", "Ink 40%"]}));
+    let paint = |s: &Session, name: &str| s.doc().unwrap().doc.swatch(name).unwrap().paint.clone();
+    let tint = paint(&s, "Ink 40%");
+    assert!(matches!(&tint, vectorcraft_color::Paint::Solid { swatch: Some(base), .. } if base == "Ink"), "{tint:?}");
+    run(&mut s, "recolor.apply", json!({"map": [], "group": "Inks", "groupColors": ["keep", "keep", "#00ff00"]}));
+    assert_eq!(paint(&s, "Ink 40%"), tint, "the base keeps its color, so the tint keeps its link");
+    run(&mut s, "recolor.apply", json!({"map": [], "group": "Inks", "groupColors": ["#0000ff", "keep", "keep"]}));
+    assert_eq!(paint(&s, "Ink").color(), Color::from_hex("#0000ff"));
+    assert_eq!(paint(&s, "Ink 40%"), vectorcraft_color::Paint::solid(tint.color().unwrap()));
 }
 
 /// A gradient or pattern swatch of the group keeps its place and its paint when `recolor.apply`

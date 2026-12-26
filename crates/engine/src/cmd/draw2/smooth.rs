@@ -1908,6 +1908,7 @@ mod tests {
         });
         assert!(measured >= segments && measured <= segments + MAX_REACH_PIECES, "{measured} pieces measured for {segments} segments");
         assert_eq!((measured, shared), (segments + 2 * in_reach, MAX_REACH_PIECES - 2 * in_reach), "every segment in reach is halved once");
+        assert_eq!(marks[0].len(), 21_846, "one anchor more than its segments");
         assert!(marks[0].iter().all(|m| *m), "the first path's anchors are all on the drag");
     }
 

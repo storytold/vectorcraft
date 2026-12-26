@@ -3150,6 +3150,20 @@ mod tests {
         assert!(q.distance(Point::new(360.0, 130.0)) > 0.5 && !labeled(&t, "perpendicular"), "{q:?}");
     }
 
+    /// A pick on an anchor is labeled with Snap to Pixel on too, as other points on whole pixels are.
+    #[test]
+    fn a_pick_on_an_anchor_is_labeled_with_snap_to_pixel() {
+        let (d, _) = doc_with_rect();
+        let (s, p) = (Selection::default(), paint());
+        let c = ToolContext { snap_to_pixel: true, ..cx(&d, &s, &p) };
+        let mut t = DimensionTool::default();
+        let corner = Point::new(200.0, 200.0);
+        let (q, reference) = t.snap_linear(&c, Point::new(201.2, 200.9));
+        assert!(q == corner && reference.is_some(), "{q:?}");
+        let guides = t.snap.guides();
+        assert!(matches!(guides, [Overlay::Label { p, text, .. }] if *p == corner && text == "anchor"), "{guides:?}");
+    }
+
     /// After a first point picked on an anchor, the second point still lands on the construction
     /// guides through it.
     #[test]

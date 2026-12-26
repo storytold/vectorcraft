@@ -95,11 +95,12 @@ pub enum Cursor {
     /// Over the type widget of selected type (a double-click converts point type to area type and
     /// back): the arrow with a type badge.
     TypeWidget,
-    /// The Selection tool loaded with the text of area type or type on a path by a click on its out
-    /// or in port (a click threads it into a path or a new frame, a drag draws the new frame).
+    /// The Selection tool or a Type tool loaded with the text of area type or type on a path by a
+    /// click on its out or in port (a click threads it into a path or a new frame, a drag draws the
+    /// new frame).
     LoadedText,
-    /// The same loaded Selection tool over a closed path, area type or type on a path that a click
-    /// threads the text into: the loaded text with a link badge.
+    /// The same loaded tool over a closed path, area type or type on a path that a click threads the
+    /// text into: the loaded text with a link badge.
     LoadedTextLink,
     /// The Shape Builder: a crosshair with a plus (merge mode)...
     ShapeBuilder,
@@ -224,6 +225,18 @@ pub enum Cursor {
     /// The Smart Pen Tool (Smart Pen add-on) away from paths, where a click starts a new path (over
     /// a path or while drawing it shows the Pen's and Direct Selection's cursors).
     SmartPen,
+    /// The Line Segment tool: the crosshair with a slanted line.
+    LineSegment,
+    /// The Arc tool: the crosshair with a curve.
+    Arc,
+    /// The Three-Point Arc tool: the crosshair with a curve through three rings.
+    ThreePointArc,
+    /// The Spiral tool: the crosshair with a spiral.
+    Spiral,
+    /// The Rectangular Grid tool: the crosshair with a grid of nine squares.
+    RectangularGrid,
+    /// The Polar Grid tool: the crosshair with two rings and a cross.
+    PolarGrid,
 }
 
 impl Cursor {
@@ -266,7 +279,8 @@ impl Cursor {
 
     /// General › Use Precise Cursors: the drawing tools' pointers (the Pen's in every state, the
     /// Anchor Point and Curvature tools', the Eyedropper's, the Slice and Blend tools', the Objects
-    /// on Path tool's, the Live Paint tools') become a plain crosshair at the hotspot.
+    /// on Path tool's, the Live Paint tools', the line, arc, spiral and grid tools') become a plain
+    /// crosshair at the hotspot.
     pub fn precise(self) -> Self {
         match self {
             Cursor::Pen
@@ -329,7 +343,13 @@ impl Cursor {
             | Cursor::CornerTool
             | Cursor::SlideAnchor
             | Cursor::SharedEdge
-            | Cursor::SmartPen => Cursor::Crosshair,
+            | Cursor::SmartPen
+            | Cursor::LineSegment
+            | Cursor::Arc
+            | Cursor::ThreePointArc
+            | Cursor::Spiral
+            | Cursor::RectangularGrid
+            | Cursor::PolarGrid => Cursor::Crosshair,
             c => c,
         }
     }

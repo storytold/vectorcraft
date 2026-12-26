@@ -1612,6 +1612,7 @@ fn hue_segments_expand_into_stops_on_the_curve() {
             g.stops[1].opacity = 0.5;
             let ex: Vec<_> = g.expanded().collect();
             assert!((3..=600).contains(&ex.len()), "{method:?} {a:?} → {b:?}: {} stops", ex.len());
+            // test-lint: allow all-unguarded the line above asserts at least 3 stops
             assert!(ex.windows(2).all(|w| w[0].0 < w[1].0), "in order");
             assert!(ex.iter().any(|s| s.3 == Some(0.3) && (s.0 - 0.3).abs() < 1e-6), "a stop stands for the midpoint");
             let ramp = Ramp::new(&g, &Color::to_rgb);
@@ -2072,6 +2073,7 @@ fn a_conic_with_no_extent_or_bad_numbers_still_sweeps() {
         conic_at(c, f64::INFINITY, 1.0),
         GradientGeom { end: Point::new(f64::NAN, 3.0), ..conic_at(c, 30.0, 1.0) },
     ] {
+        // test-lint: allow all-unguarded an affine transform has 6 coefficients
         assert!(g.conic_frame().as_coeffs().iter().all(|v| v.is_finite()), "{g:?}");
         let t = |x: f64, y: f64| g.param_at(GradientKind::Conic, Point::new(x, y));
         assert!(t(90.0, 50.0).abs() < 1e-12, "{g:?}");

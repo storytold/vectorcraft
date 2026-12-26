@@ -189,6 +189,7 @@ fn an_asset_exports_its_art_alone() {
         .unwrap()
         .to_rgba8();
     assert_eq!(img.dimensions(), (40, 40));
+    // test-lint: allow all-unguarded the dimensions asserted above give 1,600 pixels
     assert!(img.pixels().all(|p| p.0 == [255, 0, 0, 255]), "only the red square");
     // Vector formats crop to it too.
     let svg = files(&run(&mut s, "assets.export", json!({"formats": [{"format": "svg"}]})));

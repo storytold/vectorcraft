@@ -96,9 +96,9 @@ pub(crate) fn language_name(tag: &str, own: Option<&str>) -> String {
     }
 }
 
-/// What a pack provides, as the list says it.
+/// What a pack gives the documents, as the list says it: hyphenation only where they read its patterns.
 fn provides(p: &Pack) -> String {
-    match (p.spelling, p.hyphenation) {
+    match (p.spelling, p.hyphenates()) {
         (true, true) => tl!("Spelling and hyphenation").to_string(),
         (true, false) => tl!("Spelling").to_string(),
         (false, true) => tl!("Hyphenation").to_string(),
@@ -384,15 +384,21 @@ fn shown_offer(app: &mut VectorcraftApp, ctx: &egui::Context) -> Option<Missing>
     })
 }
 
-/// The missing-pack bar at the foot of the canvas `area`: "<Language> spelling and hyphenation need a Language
-/// pack.", with Install (and the size) when the list has the pack, else Get Language Pack, which fetches the list
-/// and then installs it. Closing it hides it for that language in this document.
+/// The missing-pack bar at the foot of the canvas `area`: "<Language> spelling needs a Language pack.", or
+/// "<Language> spelling and hyphenation need a Language pack." where hyphenation needs it too, with Install (and the
+/// size) when the list has the pack, else Get Language Pack, which fetches the list and then installs it. Closing it
+/// hides it for that language in this document.
 pub(crate) fn bar(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rect) {
     let Some(offer) = shown_offer(app, &ui.ctx().clone()) else { return };
     let Some(document) = app.session.active().map(|st| st.uid) else { return };
     let status = packs::status();
     let name = language_name(&offer.tag, offer.pack.as_ref().map(|p| p.name.as_str()));
-    let message = crate::i18n::fmt(tl!("{language} spelling and hyphenation need a Language pack."), &[("language", &name)]);
+    let needs = if offer.hyphenation {
+        tl!("{language} spelling and hyphenation need a Language pack.")
+    } else {
+        tl!("{language} spelling needs a Language pack.")
+    };
+    let message = crate::i18n::fmt(needs, &[("language", &name)]);
     let key = offer_key(&offer);
     let running = status.installing.iter().find(|(l, _, _)| *l == key).map(|(_, d, t)| (*d, *t));
     let fetching = offer.pack.is_none() && (status.refreshing || app.language_packs.wanted.is_some());

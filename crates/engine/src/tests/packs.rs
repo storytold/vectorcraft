@@ -332,6 +332,48 @@ fn the_languages_with_no_dictionary_are_offered_their_pack() {
     assert_eq!(missing(&mut s), [("kok".to_string(), json!("kok"))], "the pack the index lists");
     packs::set_backend(listing(vec![pack("nl")]));
     assert!(missing(&mut s).is_empty(), "the index has no pack for it");
+    packs::set_backend(listing(vec![Pack { spelling: false, ..pack("kok") }]));
+    assert!(missing(&mut s).is_empty(), "the index has no dictionary for it");
+}
+
+/// `proof.packs` says whether hyphenation needs the missing pack: not in Konkani, whose text takes
+/// no break points from a pack, whether or not the index is fetched.
+#[test]
+fn a_missing_language_says_whether_hyphenation_needs_its_pack() {
+    let _turn = packs_lock();
+    let root = folder("missing-hyphenation");
+    let _reset = Reset(root.clone());
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let id = s.execute("text.create", &json!({"x": 10, "y": 90, "text": "घर"})).unwrap()["id"].clone();
+    s.execute("text.setFormat", &json!({"ids": [id], "language": "Konkani"})).unwrap();
+    for (packs, locale) in [(vec![], Value::Null), (vec![pack("kok")], json!("kok"))] {
+        packs::set_backend(Some(Arc::new(Listing { dir: root.clone(), packs })));
+        let listed = s.execute("proof.packs", &json!({})).unwrap();
+        assert_eq!(listed["missing"], json!([{"lang": "kok", "locale": locale, "hyphenation": false}]));
+    }
+}
+
+/// Hyphenation needs a pack where the language has no break points of its own and the pack's
+/// patterns are read: German, Polish, Portuguese and Italian in a build without their patterns. It
+/// needs none where bundled patterns or rules break the text, or where a pack's patterns aren't read.
+#[test]
+fn hyphenation_needs_a_pack_only_where_the_pack_gives_it() {
+    for tag in ["de", "de-AT", "pl", "pt-BR", "it"] {
+        let without = !vectorcraft_text::hyphen::language_has_patterns(Some(tag));
+        let both = pack(&tag.to_ascii_lowercase());
+        assert!(both.hyphenates(), "{tag}: its patterns are read");
+        assert_eq!(packs::needs_pack_to_hyphenate(tag, None), without, "{tag}: no index yet");
+        assert_eq!(packs::needs_pack_to_hyphenate(tag, Some(&both)), without, "{tag}");
+        let spelling_only = Pack { hyphenation: false, ..both };
+        assert!(!spelling_only.hyphenates(), "{tag}: a pack without patterns");
+        assert!(!packs::needs_pack_to_hyphenate(tag, Some(&spelling_only)), "{tag}: a pack without patterns");
+    }
+    for tag in ["hi", "bg", "tr", "ru", "kok"] {
+        assert!(!pack(tag).hyphenates(), "{tag}: its patterns aren't read");
+        assert!(!packs::needs_pack_to_hyphenate(tag, None), "{tag}: no index yet");
+        assert!(!packs::needs_pack_to_hyphenate(tag, Some(&pack(tag))), "{tag}");
+    }
 }
 
 /// A pack is found for a tag's region and variant forms (`sr-Latn-RS` is `sr-latn`'s, `nl-BE`
@@ -346,6 +388,9 @@ fn a_tag_finds_its_pack_without_its_region() {
     assert_eq!(found("pt_PT").as_deref(), Some("pt-pt"));
     assert_eq!(found("en-NL"), None);
     assert_eq!(found("fy"), None);
+    // A pack without a dictionary gives way to the language's own.
+    let index = [Pack { spelling: false, ..pack("nl-be") }, pack("nl")];
+    assert_eq!(packs::pack_for_tag("nl-BE", &index).map(|p| p.locale.as_str()), Some("nl"));
 }
 
 /// Downloading is turned on in the shared store only by the app for the person's click

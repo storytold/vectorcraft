@@ -8,7 +8,7 @@ use std::path::PathBuf;
 #[cfg(not(target_arch = "wasm32"))]
 use craft::dialogs::ui::UnavailableWords;
 use craft::host::{FileFilter, Files, Host, PickId, PickKind, PickRequest, Picked};
-use craft::ui::dialog::{DialogId, DialogResult, PromptChoice, StandardPrompt};
+use craft::ui::dialog::{DialogId, DialogResult, PromptAnswer, PromptChoice, StandardPrompt};
 // PLAN: assumed re-export paths for `HostedParamDialog`, `PathRequest` and `Env`.
 use craft::ui::patterns::form_dialogs::HostedParamDialog;
 #[cfg(not(target_arch = "wasm32"))]
@@ -121,9 +121,16 @@ pub(crate) fn closed() -> &'static str {
 /// Run `f` as the continuation of a dialog automation opened (`automated`), or as a person's.
 pub(crate) fn as_automated<R>(app: &mut VectorcraftApp, automated: bool, f: impl FnOnce(&mut VectorcraftApp) -> R) -> R {
     let before = std::mem::replace(&mut app.file_asks.automated, automated);
-    let r = f(app);
+    // A panic caught further up still turns the flag back.
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(app)));
     app.file_asks.automated = before;
-    r
+    r.unwrap_or_else(|e| std::panic::resume_unwind(e))
+}
+
+/// Run `f`, which waited for an answer, under the `scope` and `automated` it was asked with and in the scope of the caller
+/// that answers: what a person asked for keeps to the automation roots when a control request answers it.
+pub(crate) fn as_answered<R>(app: &mut VectorcraftApp, scope: ScopeHandle, automated: bool, f: impl FnOnce(&mut VectorcraftApp) -> R) -> R {
+    scope.within_current().run(|| as_automated(app, automated, f))
 }
 
 /// Whether a dialog for `kind` can open: every kind on the desktop, only the opening ones on the web,
@@ -444,7 +451,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let mut proceed = Vec::new();
     let mut open = Vec::new();
     let previous = std::mem::take(&mut app.file_asks.replacing);
-    let files = dialogs.with(|host| {
+    let shows_modal = dialogs.with(|host| {
         for r in previous {
             match host.take_by_id::<StandardPrompt>(r.dialog) {
                 Some(DialogResult::Ok(answer)) if answer.choice == PromptChoice::Proceed => proceed.push(r),
@@ -454,13 +461,40 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
                 None => {}
             }
         }
-        host.take::<ReplaceFilesPrompt>()
+        host.shows_modal()
     });
+    let files = take_replace_answer(app);
+    let new = std::mem::take(&mut app.saves.replace_asked);
+    // The frame has opened a question asked before it, unless a modal dialog is open: with none, a question left
+    // without an answer went with a window's replaced graphics context.
+    if files.is_none() && !shows_modal && !new {
+        app.saves.replace_unanswered.clear();
+    }
     app.file_asks.replacing.extend(open);
     for Replacing { scope, automated, then, .. } in proceed {
-        let result = scope.run(|| as_automated(app, automated, then));
+        let result = as_answered(app, scope, automated, then);
         report(app, result);
     }
+    run_replace_answer(app, files);
+}
+
+/// The answer of the replace-files question, once; that question then no longer counts as unanswered.
+fn take_replace_answer(app: &mut VectorcraftApp) -> Option<DialogResult<PromptAnswer>> {
+    let files = app.dialogs()?.with(|host| host.take::<ReplaceFilesPrompt>())?;
+    let unanswered = &mut app.saves.replace_unanswered;
+    unanswered.drain(..1.min(unanswered.len()));
+    Some(files)
+}
+
+/// Settles the replace-files question that was answered since the last frame, for a command that reads
+/// whether one is open before the next frame does.
+pub(crate) fn settle_replace_answer(app: &mut VectorcraftApp) {
+    let files = take_replace_answer(app);
+    run_replace_answer(app, files);
+}
+
+/// Runs the replace-files question's command when `files` allows it.
+fn run_replace_answer(app: &mut VectorcraftApp, files: Option<DialogResult<PromptAnswer>>) {
     if let Some(DialogResult::Ok(mut answer)) = files
         && answer.choice == PromptChoice::Proceed
         && let Some(r) = answer.take_tag::<ReplaceFiles>()
@@ -469,7 +503,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         let all: Vec<String> = r.files.iter().chain(&r.allowed).cloned().collect();
         crate::io::save::allow_replacing(app, &all);
         let ReplaceFiles { scope, automated, then, .. } = r;
-        let result = scope.run(|| as_automated(app, automated, then));
+        let result = as_answered(app, scope, automated, then);
         report(app, result);
     }
 }

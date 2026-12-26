@@ -684,6 +684,8 @@ pub struct PlaneDrag {
     anchor: Point,
     press: Point,
     offset: f64,
+    /// The last preview copied the objects on the plane ([`ToolContext::drag_copies`]).
+    copies: bool,
 }
 
 impl PlaneDrag {
@@ -693,14 +695,15 @@ impl PlaneDrag {
             return None;
         }
         let (plane, anchor) = g.plane_widgets().into_iter().find(|(_, q)| q.distance(p) <= tol)?;
-        Some(Self { plane, anchor, press: p, offset: g.offset(plane) })
+        Some(Self { plane, anchor, press: p, offset: g.offset(plane), copies: false })
     }
 
     /// The preview for the pointer at `p`: Shift moves the objects on the plane with it, Alt copies
     /// them.
-    pub fn preview(&self, g: &PerspectiveGrid, p: Point, m: Mods) -> Option<Action> {
+    pub fn preview(&mut self, cx: &ToolContext, g: &PerspectiveGrid, p: Point, m: Mods) -> Option<Action> {
         let offset = g.depth_at(self.plane, self.offset, self.anchor, self.anchor + (p - self.press))?;
-        let objects = if m.alt {
+        self.copies = cx.drag_copies(m.alt, self.copies);
+        let objects = if self.copies {
             "copy"
         } else if m.shift {
             "move"
@@ -1227,7 +1230,38 @@ mod tests {
         assert_eq!(cmd, "perspective.grid.set");
         assert_eq!(v["vpLeft"], json!(g.vp_left - 40.0));
         assert_eq!(v["horizon"], json!(g.horizon + 10.0));
+        assert_eq!((&v["visible"], v.get("plane")), (&json!(true), None), "the active plane is not the handle's to set");
         assert!(!grid_overlays(&d, 1.0).is_empty());
+    }
+
+    /// A release where the last move was, with its keys, only commits the drag. One with another
+    /// Alt previews the drag again first, and one after no move at all is a click.
+    #[test]
+    fn a_release_previews_a_plane_drag_again_only_when_it_differs_from_the_last_move() {
+        let mut d = Document::new(800.0, 600.0);
+        grid(2).store(&mut d);
+        let (s, p) = (Selection::default(), paint());
+        let c = cx(&d, &s, &p);
+        let (_, w) = PerspectiveGrid::effective(&d).plane_widgets().into_iter().find(|(pl, _)| *pl == Plane::Right).unwrap();
+        let to = w + Vec2::new(-12.0, 0.0);
+        let alt = Mods { alt: true, ..Default::default() };
+        let tools: [Box<dyn Tool>; 2] = [Box::new(PerspectiveGridTool::default()), Box::new(PerspectiveSelectionTool::default())];
+        for mut t in tools {
+            let mut send = |kind, at: Point, mods| t.pointer(&c, &PointerEvent::new(kind, at.x, at.y).with_mods(mods));
+            send(PointerKind::Down, w, Mods::default());
+            send(PointerKind::Drag, to, Mods::default());
+            assert_eq!(send(PointerKind::Up, to, Mods::default()), vec![Action::Commit]);
+
+            send(PointerKind::Down, w, Mods::default());
+            send(PointerKind::Drag, to, Mods::default());
+            let acts = send(PointerKind::Up, to, alt);
+            let [Action::Preview(cmd, v), Action::Commit] = acts.as_slice() else { panic!("{acts:?}") };
+            assert_eq!((cmd.as_str(), &v["objects"]), ("perspective.plane.move", &json!("copy")));
+
+            // The next press starts afresh: its release elsewhere, with no move before it, moves nothing.
+            send(PointerKind::Down, w, Mods::default());
+            assert_eq!(send(PointerKind::Up, to, Mods::default()), vec![Action::Commit]);
+        }
     }
 
     #[test]
@@ -1595,6 +1629,44 @@ mod tests {
         let Some(Action::Preview(_, raw_again)) = released.last() else { panic!("{released:?}") };
         assert_eq!(raw_again["to"], raw["to"]);
         assert!(raw_again.get("constrain").is_none());
+    }
+
+    /// A move on the plane and a drag of a plane widget, with either perspective tool, keep the
+    /// copy they have shown once Alt is let go only with [`ToolContext::alt_drag_keeps_copy`] on;
+    /// the next drag starts afresh. An Alt-press let go before the drag starts has shown no copy.
+    #[test]
+    fn perspective_drags_keep_their_copies_with_the_preference_on() {
+        let (mut d, id) = doc_with_rect();
+        grid(2).store(&mut d);
+        set_attachment(d.node_mut(id).unwrap(), Plane::Right, 0.0);
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let mid = d.node(id).unwrap().geometric_bounds().unwrap().center();
+        let widget = PerspectiveGrid::current(&d).plane_widgets()[0].1;
+        let alt = Mods { alt: true, ..Default::default() };
+        for keeps in [false, true] {
+            let c = ToolContext { alt_drag_keeps_copy: keeps, ..cx(&d, &s, &p) };
+            for (selection_tool, at) in [(true, mid), (true, widget), (false, widget)] {
+                let mut t: Box<dyn Tool> =
+                    if selection_tool { Box::<PerspectiveSelectionTool>::default() } else { Box::<PerspectiveGridTool>::default() };
+                let mut copied = |kind, dx: f64, m: Mods| {
+                    let a = t.pointer(&c, &PointerEvent::new(kind, at.x + dx, at.y).with_mods(m));
+                    a.iter().find_map(|a| match a {
+                        Action::Preview(_, v) => Some(v["copy"] == true || v["objects"] == "copy"),
+                        _ => None,
+                    })
+                };
+                let what = format!("keeps: {keeps}, Selection tool: {selection_tool}, from {at:?}");
+                copied(PointerKind::Down, 0.0, alt);
+                assert_eq!(copied(PointerKind::Drag, 10.0, Mods::default()), Some(false), "{what}: let go before the drag");
+                assert_eq!(copied(PointerKind::Drag, 12.0, alt), Some(true), "{what}");
+                assert_eq!(copied(PointerKind::Drag, 14.0, Mods::default()), Some(keeps), "{what}: Alt let go");
+                copied(PointerKind::Up, 14.0, Mods::default());
+                copied(PointerKind::Down, 0.0, Mods::default());
+                assert_eq!(copied(PointerKind::Drag, 10.0, Mods::default()), Some(false), "{what}: the next drag");
+            }
+        }
     }
 
     #[test]

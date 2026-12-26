@@ -115,6 +115,14 @@ impl Writer<'_> {
         self.opts.profile == Profile::Tiny12
     }
 
+    /// The id of a new `<clipPath>`. The SVG Tiny 1.2 profile keeps clipping paths, with a warning.
+    pub(super) fn clip_path_id(&mut self) -> String {
+        if self.tiny() {
+            self.warn("SVG Tiny 1.2 has no clipping paths: viewers limited to it draw clipped art whole");
+        }
+        self.fresh_id("clip-path")
+    }
+
     pub(super) fn num(&self, v: f64) -> String {
         fmt_num(v, self.decimals)
     }
@@ -375,9 +383,13 @@ impl Writer<'_> {
         }
     }
 
+    /// `m` as an SVG `matrix(…)`. Its scale and skew multiply coordinates (an image's pixels among
+    /// them), so they take four more decimals than a coordinate: art up to 10,000 units wide keeps
+    /// its size within the rounding of one.
     pub(super) fn matrix(&self, m: Affine) -> String {
-        let c = m.as_coeffs();
-        format!("matrix({} {} {} {} {} {})", self.num(c[0]), self.num(c[1]), self.num(c[2]), self.num(c[3]), self.num(c[4]), self.num(c[5]))
+        let [a, b, c, d, e, f] = m.as_coeffs();
+        let [a, b, c, d] = [a, b, c, d].map(|v| fmt_num(v, self.decimals.saturating_add(4)));
+        format!("matrix({a} {b} {c} {d} {} {})", self.num(e), self.num(f))
     }
 
     /// How style properties are written: the styling option, but SVG Tiny has presentation

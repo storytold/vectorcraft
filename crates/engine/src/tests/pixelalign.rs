@@ -1225,6 +1225,7 @@ fn align_new_objects_makes_new_paths_pixel_aligned() {
     let line = s.execute("path.create", &json!({"anchors": [{"x": 50.3, "y": 60.2}, {"x": 90.6, "y": 60.2}]})).unwrap()["id"].as_u64().unwrap();
     assert!(aligned(&s, line));
     // Its horizontal segment goes to a whole point.
+    assert_eq!(points(&s, line).len(), 2);
     assert!(points(&s, line).iter().all(|(_, y)| *y == 60.0), "{:?}", points(&s, line));
     // Type cannot be pixel-aligned.
     let text = s.execute("text.create", &json!({"x": 10.3, "y": 200.6, "text": "Hi"})).unwrap()["id"].as_u64().unwrap();
@@ -1247,6 +1248,7 @@ fn align_new_objects_makes_new_paths_pixel_aligned() {
     let plain = s.execute("shape.rectangle", &json!({"x": 10.3, "y": 20.6, "width": 30.4, "height": 9.7})).unwrap()["id"].as_u64().unwrap();
     assert!(!aligned(&s, plain));
     let drawn = [(10.3, 20.6), (40.7, 20.6), (40.7, 30.3), (10.3, 30.3)];
+    assert_eq!(points(&s, plain).len(), drawn.len());
     assert!(points(&s, plain).iter().zip(drawn).all(|(a, b)| close(*a, b)), "{:?}", points(&s, plain));
     assert!(aligned(&s, line));
     // A value that is not true or false changes nothing.
@@ -1276,8 +1278,10 @@ fn align_new_objects_reaches_grids_flares_and_add_on_shapes() {
         |p: &[(f64, f64)]| halves(p) || (p.iter().all(|q| q.1 == p[0].1) && half(p[0].1)) || (p.iter().all(|q| q.0 == p[0].0) && half(p[0].0));
     assert!(lines.iter().all(|id| snapped(&points(&s, *id))), "{:?}", lines.iter().map(|id| points(&s, *id)).collect::<Vec<_>>());
     let polar = s.execute("shape.polarGrid", &json!({"x": 200.3, "y": 20.6, "width": 80.4, "height": 80.7})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(children(&s, polar).len(), 11, "the outer ellipse, five rings and five spokes");
     assert!(!aligned(&s, polar) && children(&s, polar).iter().all(|id| aligned(&s, *id)));
     let flare = s.execute("shape.flare", &json!({"cx": 100.3, "cy": 200.6})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(children(&s, flare).len(), 13, "the halo, the rays, the center and ten rings");
     assert!(!aligned(&s, flare) && children(&s, flare).iter().all(|id| aligned(&s, *id)));
     // Seen straight on, the box's front face has horizontal and vertical edges to snap.
     let params = json!({"x": 20.3, "y": 300.6, "width": 60.4, "height": 40.7, "angleX": 0, "angleY": 0, "angleZ": 0});
@@ -2053,6 +2057,7 @@ fn turning_it_on_in_symbol_editing_mode_snaps_the_editing_layer() {
     let art = &d.symbols.iter().find(|x| x.name == "Px").unwrap().art;
     let stored: Vec<_> = art.path_data().unwrap().anchors().map(|(_, _, a)| xf * a.p).map(|p| (p.x, p.y)).collect();
     let shown = points(&s, part);
+    assert_eq!((shown.len(), stored.len()), (4, 4));
     assert!(shown.iter().zip(&stored).all(|(a, b)| close(*a, *b)) && shown != before, "{shown:?} != {stored:?}");
     s.execute("symbol.exitEditing", &json!({})).unwrap();
     let pts = placed_points(&s, inst);

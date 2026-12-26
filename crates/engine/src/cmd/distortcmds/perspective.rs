@@ -18,12 +18,14 @@ pub(crate) fn store_grid(d: &mut Document, g: &PerspectiveGrid) {
     g.store(d);
 }
 
-/// Whether `d` holds `g` as [`store_grid`] writes it (with `attached` cleared): then storing `g`
-/// leaves `d` as it is.
+/// Whether `d` holds `g` (with `attached` cleared, as [`store_grid`] writes it): then storing `g`
+/// changes nothing. A stored grid that leaves out a default or spells one out, as an imported one
+/// may, is the same grid; one that lists attachments of its own is not.
 pub(crate) fn grid_kept(d: &Document, g: &PerspectiveGrid) -> bool {
     let mut g = g.clone();
     g.attached.clear();
-    serde_json::to_value(&g).is_ok_and(|v| d.unknown.get(persp::DOC_KEY) == Some(&v))
+    let stored = d.unknown.get(persp::DOC_KEY).and_then(|v| serde_json::from_value::<PerspectiveGrid>(v.clone()).ok());
+    stored.is_some_and(|stored| stored == g)
 }
 
 /// Whether `now` differs from `before` only in the view state of its perspective grid (whether it

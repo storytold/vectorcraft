@@ -82,7 +82,7 @@ fn tool_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let made: Vec<NodeId> = ids.iter().copied().filter(|id| d.node(*id).is_some_and(objects::selectable)).collect();
     if super::plugin::same_art(&d.layers, &before.layers) {
         let mut sel = s.doc()?.selection.clone();
-        sel.set(made);
+        sel.set_keeping_picks(made, &before, &before);
         if sel != s.doc()?.selection {
             s.select(|_, selection| *selection = sel)?;
         }
@@ -90,8 +90,9 @@ fn tool_edit(s: &mut Session, p: &Value) -> Result<Value> {
         let label = vectorcraft_plugins::safe_mode::display_name(&m.name);
         drop::<Arc<Document>>(before);
         s.edit(&label, |doc, sel| {
+            // The next gesture is given the picks again.
+            sel.set_keeping_picks(made, doc, &d);
             *doc = d;
-            sel.set(made);
             Ok(())
         })?;
         if let (Some(target), Some(group)) = (inside, group) {

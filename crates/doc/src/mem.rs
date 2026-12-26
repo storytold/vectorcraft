@@ -101,7 +101,9 @@ impl Document {
             vec_bytes(g) + g.iter().map(|g: &GraphicStyle| g.name.capacity() + appearance_heap_bytes(&g.appearance)).sum::<usize>()
         });
         n += shared(&self.materials, &newer.materials, |m| vec_bytes(m) + m.iter().map(crate::MaterialPreset::heap_bytes).sum::<usize>());
-        let styles = |s: &Vec<TextStyleDef>| vec_bytes(s) + s.iter().map(|s| s.name.capacity() + map_bytes(&s.attrs)).sum::<usize>();
+        let styles = |s: &Vec<TextStyleDef>| {
+            vec_bytes(s) + s.iter().map(|s| s.name.capacity() + map_bytes(&s.attrs) + map_bytes(&s.char_attrs)).sum::<usize>()
+        };
         n += shared(&self.char_styles, &newer.char_styles, styles);
         n += shared(&self.para_styles, &newer.para_styles, styles);
         n += shared(&self.composite_fonts, &newer.composite_fonts, |c| {
@@ -286,7 +288,7 @@ fn node_bytes(n: &Node, other: Option<&Node>, counted: &mut HashSet<usize>) -> u
         b += ALLOC + size_of::<NodeExtras>();
         b += boxed(&e.mask) + boxed(&e.graph) + boxed(&e.shaper) + boxed(&e.attrs) + boxed(&e.slice) + boxed(&e.perspective);
         b += e.attrs.as_deref().map_or(0, attrs_bytes);
-        b += boxed(&e.dimension) + boxed(&e.live_paint_gaps) + boxed(&e.colorize);
+        b += boxed(&e.dimension) + boxed(&e.live_paint_gaps) + boxed(&e.colorize) + boxed(&e.placed_around);
         b += e
             .color_mask
             .as_deref()

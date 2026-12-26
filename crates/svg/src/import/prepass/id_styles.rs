@@ -1,6 +1,9 @@
 use super::{Edits, UNCLIPPED, XNode, css_transform, roxmltree};
 use crate::SvgError;
 
+/// The most bytes of declarations written in `style` attributes in place of the style sheets of one SVG.
+pub(in crate::import) const MAX_STYLES: usize = crate::MAX_SVGZ as usize;
+
 struct Element<'a, 'input>(XNode<'a, 'input>);
 
 impl simplecss::Element for Element<'_, '_> {
@@ -35,7 +38,11 @@ fn append(out: &mut String, declaration: &simplecss::Declaration<'_>, remaining:
 fn append_resolved(out: &mut String, declaration: &simplecss::Declaration<'_>, remaining: &mut usize) -> Result<(), SvgError> {
     let important = if declaration.important { "!important" } else { "" };
     let text = crate::xml_escape(&format!("{}:{}{important};", declaration.name, declaration.value));
-    *remaining = remaining.checked_sub(text.len()).ok_or_else(|| SvgError::TooBig("expanded SVG styles exceed the import size limit".into()))?;
+    let Some(left) = remaining.checked_sub(text.len()) else {
+        *remaining = 0;
+        return Err(SvgError::TooBig("expanded SVG styles exceed the import size limit".into()));
+    };
+    *remaining = left;
     out.push_str(&text);
     Ok(())
 }
@@ -53,7 +60,7 @@ pub(in crate::import) fn root_geometry_style(xml: &roxmltree::Document) -> Resul
     }
     let root = xml.root_element();
     let mut out = String::new();
-    let mut remaining = usize::try_from(crate::MAX_SVGZ).unwrap_or(usize::MAX);
+    let mut remaining = MAX_STYLES;
     let relevant = |name: &str| matches!(name, "transform" | "transform-origin" | "font" | "font-size");
     for rule in sheet.rules.iter().filter(|r| r.selector.matches(&Element(root))) {
         for declaration in rule.declarations.iter().filter(|d| relevant(d.name)) {
@@ -66,16 +73,21 @@ pub(in crate::import) fn root_geometry_style(xml: &roxmltree::Document) -> Resul
     Ok(out)
 }
 
+/// [`preserve_within`] for the imported SVG itself: up to [`MAX_STYLES`].
 pub(super) fn preserve_matches(svg: &str, xml: &roxmltree::Document, edits: &mut Edits, warnings: &mut Vec<String>) -> Result<(), SvgError> {
-    preserve_with_limit(svg, xml, edits, warnings, usize::try_from(crate::MAX_SVGZ).unwrap_or(usize::MAX))
+    let mut remaining = MAX_STYLES;
+    preserve_within(svg, xml, edits, warnings, &mut remaining)
 }
 
-fn preserve_with_limit(
+/// Write what the style sheets of `xml` (the text `svg`) set in the `style` attributes of the elements
+/// they match, and empty the sheets. The declarations written take their bytes from `remaining`: an
+/// error, with none left, when there are too few.
+pub(super) fn preserve_within(
     svg: &str,
     xml: &roxmltree::Document,
     edits: &mut Edits,
     warnings: &mut Vec<String>,
-    mut remaining: usize,
+    remaining: &mut usize,
 ) -> Result<(), SvgError> {
     let styles: Vec<_> = xml.descendants().filter(|n| n.has_tag_name("style") && n.attribute("type").is_none_or(|t| t == "text/css")).collect();
     let texts: Vec<String> = styles.iter().map(|n| n.children().filter(XNode::is_text).filter_map(|n| n.text()).collect()).collect();
@@ -97,14 +109,14 @@ fn preserve_with_limit(
         let style = node.attribute("style").unwrap_or_default();
         for rule in sheet.rules.iter().filter(|r| r.selector.matches(&Element(node))) {
             for declaration in rule.declarations.iter().filter(|d| is_kept(d)) {
-                append(&mut declarations, declaration, &mut remaining)?;
+                append(&mut declarations, declaration, remaining)?;
             }
         }
         if declarations.is_empty() && !(is_marked && style.contains("important")) {
             continue;
         }
         for declaration in simplecss::DeclarationTokenizer::from(style).filter(is_kept) {
-            append(&mut declarations, &declaration, &mut remaining)?;
+            append(&mut declarations, &declaration, remaining)?;
         }
         if let Some((_, _, previous)) = edits.styles.remove(&node.id()) {
             declarations.push_str(previous.strip_prefix(';').unwrap_or(&previous));
@@ -129,8 +141,14 @@ mod tests {
     fn expanded_styles_are_bounded() {
         let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><style>circle {fill:red}</style><circle/><circle/></svg>"#;
         let xml = roxmltree::Document::parse(svg).unwrap();
-        assert!(matches!(preserve_with_limit(svg, &xml, &mut Edits::default(), &mut vec![], 1), Err(SvgError::TooBig(_))));
-        assert!(preserve_with_limit(svg, &xml, &mut Edits::default(), &mut vec![], 64).is_ok());
+        // `fill:red;` for each circle.
+        let preserve = |mut remaining: usize| {
+            let result = preserve_within(svg, &xml, &mut Edits::default(), &mut vec![], &mut remaining);
+            (matches!(result, Err(SvgError::TooBig(_))), remaining)
+        };
+        assert_eq!(preserve(64), (false, 64 - 2 * "fill:red;".len()));
+        assert_eq!(preserve(2 * "fill:red;".len()), (false, 0));
+        assert_eq!(preserve(2 * "fill:red;".len() - 1), (true, 0));
     }
 
     #[test]

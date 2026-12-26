@@ -4856,6 +4856,7 @@ fn pdf_fill_colours(s: &mut Session) -> (Vec<Vec<f32>>, Vec<String>) {
 fn cmyk_mesh_keeps_its_inks_in_pdf() {
     for app in ["flat", "center", "edge"] {
         let (mut s, a) = cmyk_mesh(json!({"appearance": app, "highlight": 0}));
+        assert_eq!(mesh_of(&s, a).points.len(), 25, "{app}");
         assert!(mesh_of(&s, a).points.iter().all(|p| p.color == Color::cmyk(0.0, 0.4, 0.6, 0.1)), "{app}");
         let (fills, warnings) = pdf_fill_colours(&mut s);
         assert!(!fills.is_empty() && warnings.is_empty(), "{app}: {warnings:?}");

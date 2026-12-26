@@ -78,6 +78,45 @@ fn create_outlines_turns_svg_glyphs_into_groups() {
     assert!(matches!(ch[1].kind, NodeKind::Path { .. } | NodeKind::Compound { .. }), "the `F` an outline");
 }
 
+/// Create Outlines of a struck-through letter in a font with `CFF2` outlines, which run against
+/// `glyf` ones: the letter's own path keeps the font's direction, and the path the type object's
+/// fill paints, letter and bar together, has no hole where they cross.
+#[test]
+fn create_outlines_of_struck_cff_type_keeps_letters_and_fills_the_crossing() {
+    use craft_geom::Shape;
+    use vectorcraft_color::Paint;
+    use vectorcraft_text::test_fonts::{VARIABLE_LIGATURE_CARET_FAMILY, VARIED_VERTICAL_GLYPH, cff2_vertical_metrics_font};
+    let _fonts = crate::adding_fonts();
+    vectorcraft_text::FontDb::global().add_font(cff2_vertical_metrics_font(0, 0, false).unwrap());
+    let mut s = session();
+    let made = s
+        .execute(
+            "text.create",
+            &json!({"x": 10, "y": 50, "text": VARIED_VERTICAL_GLYPH.to_string(), "size": 32, "font": VARIABLE_LIGATURE_CARET_FAMILY}),
+        )
+        .unwrap();
+    s.execute("text.setFormat", &json!({"strikethrough": true})).unwrap();
+    let id = NodeId(made["id"].as_u64().unwrap());
+    s.edit("test", |d, _| {
+        let red = Paint::solid(vectorcraft_color::Color::rgb8(255, 0, 0));
+        d.node_mut(id).unwrap().appearance = vectorcraft_doc::Appearance::basic(red, Paint::None, 1.0).into();
+        Ok(())
+    })
+    .unwrap();
+    let r = ids(&s.execute("type.createOutlines", &json!({})).unwrap());
+    // The path of the object's own fill has two contours; the letter and the bar in their
+    // characters' paint have one each, in that order.
+    let group = node(&s, r[0]);
+    let (whole, single): (Vec<_>, Vec<_>) = group.children().unwrap().iter().map(|n| n.path_data().unwrap()).partition(|p| p.subpaths.len() == 2);
+    let ([whole], [letter, bar]) = (&whole[..], &single[..]) else { panic!("one whole path, a letter and a bar: {}", single.len()) };
+    let [whole, letter, bar] = [whole, letter, bar].map(|p| p.to_bezpath());
+    assert!(letter.area() < 0.0, "the font's own direction: {}", letter.area());
+    // The letter is wider than its advance, which the bar ends at.
+    let crossing = letter.bounding_box().intersect(bar.bounding_box()).center();
+    assert!(letter.winding(crossing) != 0 && bar.winding(crossing) != 0, "the bar crosses the letter");
+    assert_ne!(whole.winding(crossing), 0, "no hole where they cross");
+}
+
 /// In a PDF with real text, an SVG glyph is text like any other (selectable, searchable), which
 /// draws nothing itself, and its art is drawn where it sits: no outline of the font's covers it.
 #[test]

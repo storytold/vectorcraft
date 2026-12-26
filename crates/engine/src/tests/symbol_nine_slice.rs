@@ -56,11 +56,12 @@ fn stroke_widths(n: &Node) -> Vec<f64> {
     out
 }
 
-/// The geometric boxes of the paths under `n`, in paint order.
+/// The geometric boxes of the paths under `n`, in paint order. Each of them has to draw.
 fn path_boxes(n: &Node) -> Vec<Rect> {
     let mut out = vec![];
     n.walk(&mut |c| {
         if let NodeKind::Path { path, .. } = &c.kind {
+            assert!(c.appearance.has_drawn_fill() || c.appearance.has_drawn_stroke(), "a path draws nothing: {:?}", path.bounds());
             out.extend(path.bounds());
         }
     });
@@ -400,6 +401,7 @@ fn break_link_turns_the_cells_of_a_sliced_instance_with_its_box() {
         let (angles, clips) = expanded_angles(&s, NodeId(r["ids"][0].as_u64().unwrap()));
         assert!(clips, "the frame is drawn in clip groups");
         let want = if reset { 0.0 } else { 20.0 };
+        assert!(angles.len() > 1, "the art and the cells in it");
         assert!(angles.iter().all(|a| (a - want).abs() < 1e-6), "reset {reset}: {angles:?}");
     }
 }

@@ -67,6 +67,7 @@ use vectorcraft_text::FontDb;
 
 use crate::VectorcraftApp;
 use crate::file_asks::{Owner, ask_while, open_params, save};
+use crate::font_library::LibraryFonts;
 use crate::font_menu::{PickerHold, family_picker_with_store, family_sets};
 use crate::preset_keys::PresetKeys;
 
@@ -183,6 +184,9 @@ enum PartEdit {
     ScaleAtCenter(bool),
 }
 
+/// The families of one of the font picker's filters.
+type Families = Arc<[String]>;
+
 /// The preferences last read from the app, and what the dialog's pickers have changed since.
 struct PickerDraft {
     hold: PickerHold,
@@ -215,8 +219,9 @@ impl PickerStore {
         f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
-    fn sets(&self) -> (Option<Arc<[String]>>, Arc<[String]>) {
-        self.with(|d| (d.hold.document.clone(), Arc::clone(&d.hold.recently_added)))
+    /// The families of the Document and Recently Added filters, and the font library.
+    fn sets(&self) -> (Option<Families>, Families, Arc<LibraryFonts>) {
+        self.with(|d| (d.hold.document.clone(), Arc::clone(&d.hold.recently_added), Arc::clone(&d.hold.library)))
     }
 
     /// Store only the changes made here, then refresh the family sets and preferences for the next pass.
@@ -915,14 +920,14 @@ impl CompositeFontsDialog {
         let keys: Vec<usize> = (0..rows.len()).collect();
         let edits: RefCell<Vec<(usize, PartEdit)>> = RefCell::new(Vec::new());
         let store = self.hold.clone();
-        let (document, recently_added) = store.sets();
+        let (document, recently_added, library) = store.sets();
         let size = Percent { column: SIZE, label: tl!("Size"), range: &COMPOSITE_SIZE, edit: PartEdit::Size };
         let baseline = Percent { column: BASELINE, label: tl!("Baseline"), range: &COMPOSITE_BASELINE, edit: PartEdit::Baseline };
         let h_scale = Percent { column: H_SCALE, label: tl!("Horizontal Scale"), range: &COMPOSITE_SCALE, edit: PartEdit::HScale };
         let v_scale = Percent { column: V_SCALE, label: tl!("Vertical Scale"), range: &COMPOSITE_SCALE, edit: PartEdit::VScale };
         let units = self.units;
         {
-            let sets = family_sets(document.as_deref(), &recently_added);
+            let sets = family_sets(document.as_deref(), &recently_added, &library);
             let edits = &edits;
             Table::<usize>::new(tl!("Composite Font"), columns)
                 .select(SelectMode::None)

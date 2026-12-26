@@ -112,6 +112,18 @@ fn rows() -> Vec<(&'static str, &'static str, &'static str, Value)> {
     ]
 }
 
+/// In a dialog too narrow for all the pages, the More tabs menu opens the page that does not fit.
+#[test]
+fn the_more_tabs_menu_opens_the_lighting_page() {
+    let fields = std::rc::Rc::new(std::cell::RefCell::new(super::DialogFields::new()));
+    let drawn = std::rc::Rc::clone(&fields);
+    let pages = super::pages(REVOLVE, super::Place::Dialog);
+    let app = VectorcraftApp::new(Session::new(), Default::default());
+    let mut panel = crate::tests::panel_harness::Panel::showing(app, move |_, ui| super::page_tabs(ui, &mut drawn.borrow_mut(), &pages));
+    panel.pick_hidden_tab("Lighting");
+    assert_eq!(fields.borrow().text("__page"), Some("lighting"));
+}
+
 #[test]
 fn a_3d_row_sets_its_param_previews_and_applies_in_one_step() {
     // One window serves every row: Cancel, and OK followed by Undo, leave the drawing as the dialog found it, and each
@@ -1192,6 +1204,45 @@ fn lighting_presets_preview_custom_edits_reset_and_commit_as_one_undo_step() {
     h.ok();
     undo(&h);
     assert_eq!(doc(&h), before);
+}
+
+/// The Lighting page's Environment, Environment Rotation and Environment Intensity set the effect's environment, which a
+/// lighting preset leaves as it is, Reset all puts back and Shading off turns off.
+#[test]
+fn the_lighting_page_sets_the_environment() {
+    for effect in [REVOLVE, EXTRUDE, INFLATE, ROTATE] {
+        let mut h = drawn(SQUARE, effect);
+        let before = source(&h);
+        h.set("__page", json!("lighting"));
+        assert_eq!(h.shown("Environment").as_deref(), Some("Studio"), "{effect}");
+        h.set("environment", json!("sunset"));
+        assert_eq!(h.shown("Environment").as_deref(), Some("Sunset"), "{effect}");
+        h.set("environmentRotation", json!(90.0));
+        h.set("environmentIntensity", json!(150.0));
+        // A dialog stores a whole number as an integer (`form::typed_number`), so the settings are read as numbers.
+        let environment = |h: &ThreeD| {
+            let params = stored(h, effect);
+            (params["environment"].clone(), params["environmentRotation"].as_f64(), params["environmentIntensity"].as_f64())
+        };
+        assert_eq!(environment(&h), (json!("sunset"), Some(90.0), Some(150.0)), "{effect}");
+        assert_eq!(h.shown("Presets").as_deref(), Some("Standard"), "{effect}: the environment is no part of a preset");
+        h.choose("Presets", "Standard", "Right");
+        assert_eq!(environment(&h), (json!("sunset"), Some(90.0), Some(150.0)), "{effect}: a preset keeps the environment");
+        let enabled = |h: &ThreeD, label: &str| !h.fixture.tree().is_disabled_key(h.target(label).node);
+        for (shade, available) in [(false, false), (true, true)] {
+            h.set("shade", json!(shade));
+            for label in ["Environment", "Environment Rotation", "Environment Intensity"] {
+                assert_eq!(enabled(&h, label), available, "{effect}: {label} with Shading {shade}");
+            }
+        }
+        h.press("Reset all");
+        assert_eq!(environment(&h), (json!("studio"), Some(0.0), Some(100.0)), "{effect}");
+        h.set("environment", json!("night"));
+        h.ok();
+        assert_eq!(stored(&h, effect)["environment"], json!("night"), "{effect}");
+        undo(&h);
+        assert_eq!(doc(&h), before, "{effect}: one undo step");
+    }
 }
 
 #[test]

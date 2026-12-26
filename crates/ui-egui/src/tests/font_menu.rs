@@ -7,7 +7,9 @@ use vectorcraft_engine::Session;
 use vectorcraft_text::FontDb;
 
 use crate::VectorcraftApp;
-use crate::font_menu::{PickerHold, apply_family, apply_preview, end_previews, family_picker, family_sets, hold, picker_settings, sample_text};
+use crate::font_menu::{
+    PickerHold, apply_family, apply_preview, end_previews, family_picker, family_sets, hold, picker_settings, sample_text, selected_text,
+};
 
 /// The owner every test preview is made by.
 fn owner() -> egui::Id {
@@ -46,6 +48,105 @@ fn recent_fonts_follow_committed_choices_and_the_count_preference() {
     assert_eq!(picker_settings(&app).recent, ["Source Serif 4"]);
     let restored: crate::state::UiState = serde_json::from_str(&serde_json::to_string(&app.ui).unwrap()).unwrap();
     assert_eq!(restored.recent_fonts, ["Source Serif 4", "Inter"]);
+}
+
+/// A font that no character takes is not a recent font: the text has it already, or Missing Glyph Protection keeps
+/// every letter in its font. A font chosen for empty text is one, since the text is then typed in it, and so is one
+/// that draws the capitals of All Caps. New type records a font when its family changes.
+#[test]
+fn a_font_no_character_takes_is_not_recent() {
+    const SHORT: &str = "Recent Fonts Without Letters 5207";
+    let outline = craft_geom::Shape::to_path(&craft_geom::Rect::new(50.0, 0.0, 450.0, 700.0), 0.1);
+    let info = vectorcraft_text::FileFontInfo { family: SHORT.into(), style: "Regular".into(), ..Default::default() };
+    let glyphs = ['7', 'Q', ' '].map(|ch| vectorcraft_text::FileGlyph { ch, outline: outline.clone(), advance: 500.0 });
+    FontDb::global().add_font(vectorcraft_text::build_file_font(&info, &glyphs).expect("the test font builds"));
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({})).unwrap();
+    // A private use character that neither font has, and a zero-width space.
+    let text = "no letters\nhere\u{200b} \u{f8a7}";
+    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": text, "font": "Inter"})).unwrap()["id"].clone();
+    let empty = app.run("text.create", json!({"x": 20, "y": 150, "text": "a", "font": "Inter"})).unwrap()["id"].clone();
+    app.run("text.setText", json!({"ids": [empty], "text": ""})).unwrap();
+    for (command, params) in [
+        ("text.setStyle", json!({"ids": [id], "font": SHORT})),
+        ("text.setStyle", json!({"ids": [id, empty], "font": SHORT})),
+        ("text.setRangeStyle", json!({"id": id, "font": SHORT})),
+        ("text.keepFont", json!({"id": id, "font": SHORT})),
+        ("text.setStyle", json!({"ids": [id], "font": "Inter"})),
+        ("text.setStyle", json!({"ids": [id], "font": "Inter", "style": "Bold"})),
+        ("text.setRangeStyle", json!({"id": id, "font": "Inter"})),
+        ("text.keepFont", json!({"id": id, "font": "Inter"})),
+    ] {
+        // Protection leaves the spaces in the new font, so each command starts from text all in Inter.
+        app.session.execute("text.setStyle", &json!({"ids": [id, empty], "font": "Inter", "style": "Regular"})).unwrap();
+        assert_eq!(app.run(command, params.clone()).unwrap()["fontChanged"], false, "{command} {params}");
+        assert!(app.recent_fonts().is_empty(), "{command} {params}: {:?}", app.recent_fonts());
+    }
+
+    app.run("text.editRange", json!({"id": id, "start": 0, "end": 0, "insert": "7"})).unwrap();
+    assert_eq!(app.run("text.setStyle", json!({"ids": [id], "font": SHORT})).unwrap()["fontChanged"], true);
+    assert_eq!(app.recent_fonts(), [SHORT], "one character took it");
+    app.run("text.setText", json!({"ids": [id], "text": ""})).unwrap();
+    assert_eq!(app.run("text.setRangeStyle", json!({"id": id, "font": "Source Serif 4"})).unwrap()["fontChanged"], true);
+    assert_eq!(app.recent_fonts(), ["Source Serif 4", SHORT]);
+    assert!(app.run("text.setStyle", json!({"ids": [id], "size": 20})).unwrap().get("fontChanged").is_none(), "no font given");
+
+    app.run("text.setText", json!({"ids": [id], "text": "q-"})).unwrap();
+    app.run("text.setRangeStyle", json!({"id": id, "allCaps": true})).unwrap();
+    assert_eq!(app.run("text.setStyle", json!({"ids": [id], "font": SHORT})).unwrap()["fontChanged"], true, "the font draws the capital");
+    assert_eq!(app.recent_fonts(), [SHORT, "Source Serif 4"]);
+
+    app.run("select.none", json!({})).unwrap();
+    assert_eq!(app.run("text.newTypeStyle", json!({"font": "Inter"})).unwrap()["fontChanged"], true);
+    assert_eq!(app.recent_fonts(), ["Inter", SHORT, "Source Serif 4"]);
+    app.run("text.newTypeStyle", json!({"font": "JetBrains Mono"})).unwrap();
+    app.ui.recent_fonts.clear();
+    assert_eq!(app.run("text.newTypeStyle", json!({"font": "JetBrains Mono", "style": "Bold"})).unwrap()["fontChanged"], false);
+    assert!(app.recent_fonts().is_empty(), "another style of the same family");
+}
+
+/// The steps of a batch, which is also how an action plays, list the fonts that text took, the last step's first. A
+/// discarded batch lists none.
+#[test]
+fn a_batch_lists_the_fonts_its_steps_applied() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({})).unwrap();
+    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "Batch", "font": "Inter"})).unwrap()["id"].clone();
+
+    let discarded = json!({"discard": true, "commands": [{"command": "text.setStyle", "params": {"ids": [id], "font": "Source Serif 4"}}]});
+    assert_eq!(app.run("command.batch", discarded).unwrap()["results"][0]["fontChanged"], true);
+    assert_eq!(font_of(&app, id.as_u64().unwrap()), "Inter");
+    assert!(app.recent_fonts().is_empty(), "{:?}", app.recent_fonts());
+
+    let steps = json!({"commands": [
+        {"command": "text.setStyle", "params": {"ids": [id], "font": "Source Serif 4"}},
+        {"command": "text.keepFont", "params": {"id": id, "font": "JetBrains Mono"}},
+        {"command": "text.setRangeStyle", "params": {"id": id, "font": "Inter"}},
+        {"command": "text.setStyle", "params": {"ids": [id], "font": "Inter", "style": "Bold"}},
+        {"command": "select.none"},
+        {"command": "text.newTypeStyle", "params": {"font": "Source Serif 4"}},
+    ]});
+    let reply = app.run("command.batch", steps).unwrap();
+    assert_eq!(reply["results"][3]["fontChanged"], false, "{reply}");
+    assert_eq!(app.recent_fonts(), ["Source Serif 4", "Inter", "JetBrains Mono"]);
+
+    app.ui.recent_fonts.clear();
+    let unchanged = json!({"commands": [{"command": "text.setStyle", "params": {"ids": [id], "font": "Inter"}}]});
+    app.run("command.batch", unchanged).unwrap();
+    assert!(app.recent_fonts().is_empty(), "the text is in that font already");
+
+    // A composite font is available only while its document is in front.
+    const COMPOSITE: &str = "Recent Fonts Composite 5207";
+    let parts = json!({"name": COMPOSITE, "parts": {"kanji": {"font": "Source Sans 3"}, "roman": {"font": "JetBrains Mono"}}});
+    app.run("type.compositeFonts.set", json!({"fonts": [parts]})).unwrap();
+    let switches = json!({"commands": [
+        {"command": "text.replaceFont", "params": {"from": {"family": "Inter"}, "to": {"family": COMPOSITE}}},
+        {"command": "file.new"},
+    ]});
+    app.run("command.batch", switches).unwrap();
+    assert_eq!(FontDb::global().stored_family(COMPOSITE, "Regular"), None);
+    assert_eq!(app.recent_fonts(), [COMPOSITE]);
 }
 
 #[test]
@@ -269,6 +370,25 @@ fn a_face_without_hinting_instructions_draws_its_sample() {
     assert!(nonempty_glyph, "the sample is one rasterized glyph for U+05D1");
 }
 
+/// The text samples are drawn from is the selected type's, in a group too, and never a whole long story.
+#[test]
+fn the_selected_text_reads_into_a_group_and_stops_after_a_sample() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "Grouped"})).unwrap()["id"].as_u64().unwrap();
+    app.run("text.setRangeStyle", json!({"id": id, "start": 2, "end": 4, "tracking": 40})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    app.run("object.group", json!({})).unwrap();
+    assert_eq!(selected_text(&app).as_deref(), Some("Grouped"));
+
+    let long = "é".repeat(10_000);
+    let id = app.run("text.create", json!({"x": 20, "y": 80, "text": long})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let sample = selected_text(&app).unwrap();
+    assert!(!sample.is_empty() && sample.len() < long.len() && long.starts_with(&sample));
+}
+
 #[test]
 fn preview_changes_the_text_live_and_only_a_choice_is_a_step() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
@@ -441,13 +561,13 @@ fn picked_id() -> egui::Id {
 }
 
 /// A picker that only picks, as Composite Fonts uses it: over the app's picker settings, which it writes back.
-fn pick_only(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+pub(crate) fn pick_only(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     use craft::ui::contract::{Bind, Show as _};
     let mut held = hold(app);
     let before = held.settings.clone();
     let out = {
-        let PickerHold { settings, filters, document, recently_added } = &mut held;
-        let sets = family_sets(document.as_deref(), recently_added);
+        let PickerHold { settings, filters, document, recently_added, library } = &mut held;
+        let sets = family_sets(document.as_deref(), recently_added, library);
         family_picker("Font", Bind::given("Inter".to_owned()), Bind::bound(settings), Bind::bound(filters), &sets).show(ui)
     };
     held.store(app, &before);
@@ -483,6 +603,85 @@ fn menus_that_only_pick_a_font_leave_the_document_alone() {
     panel.click("Favorite Source Serif 4");
     assert_eq!(panel.app().ui.favorite_fonts, ["Source Serif 4"], "a star is still toggled");
     assert_eq!(steps(&panel.app()), before);
+}
+
+/// A collection of the font library is chosen from the open list's Font Library dropdown and leaves its fonts, also
+/// after the library changed. One without an installed font can't be chosen, and without a library there is no
+/// dropdown.
+#[test]
+fn the_font_list_is_filtered_by_a_collection_of_the_font_library() {
+    use super::panel_harness::Panel;
+    use crate::font_library::library_of;
+    let mut panel = Panel::new(VectorcraftApp::new(Session::new(), Default::default()), pick_only);
+    panel.click("Font");
+    assert!(!panel.shows("Font Library"), "no library");
+
+    let library = |headings: &str| library_of(Some(&["Inter"]), &[("Headings", &[headings]), ("Lost", &[])], &[("Client", &["Inter"])]);
+    panel.app().font_library.set_fonts(library("Source Serif 4"));
+    panel.click("Font Library");
+    panel.click("Lost");
+    assert!(panel.app().ui.font_filters.sets.is_empty(), "none of its fonts are installed");
+    panel.click("Headings");
+    assert_eq!(panel.app().ui.font_filters.sets, ["library-collection:0"]);
+    let listed = |panel: &Panel| ["Inter", "Source Serif 4"].map(|family| panel.shows(&format!("Favorite {family}")));
+    assert_eq!(listed(&panel), [false, true]);
+
+    panel.app().font_library.set_fonts(library("Inter"));
+    panel.frame();
+    assert_eq!(listed(&panel), [true, false], "the open list follows the library");
+    assert!(panel.app().ui.favorite_fonts.is_empty(), "the library's favorites are not the app's stars");
+}
+
+/// In the Font Library dropdown, a collection the library holds no font in gives another reason than favorites whose
+/// fonts are not installed.
+#[test]
+fn an_empty_collection_of_the_font_library_gives_its_own_reason() {
+    use super::panel_harness::Panel;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.font_library.set_fonts(crate::font_library::library_of(Some(&[]), &[("New", &[])], &[]));
+    let mut panel = Panel::new(app, pick_only);
+    panel.click("Font");
+    panel.click("Font Library");
+    assert_eq!(panel.description("New").as_deref(), Some("It has no fonts"));
+    assert_eq!(panel.description("Library Favorites").as_deref(), Some("None of its fonts are installed"));
+}
+
+/// The font lists of Compare Fonts and of the Dimension Tool Options offer the library's filters too, also those of a
+/// library that was read after the dialog opened. The filter of a collection the library no longer has is turned off.
+#[test]
+fn the_font_lists_of_the_dialogs_offer_the_font_library() {
+    use super::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    let dialogs = [("Font 1", "type.compareFonts", json!({})), ("Font Family", "tool.options", json!({"tool": "dimension"}))];
+    for (field, command, params) in dialogs {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+        let text = json!({"x": 20, "y": 60, "text": "Compare", "font": "Source Sans 3"});
+        let id = app.run("text.create", text).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        let mut panel = Panel::new(app, super::picks::dialogs);
+        panel.room(egui::vec2(1280.0, 1600.0));
+        panel.app().run(command, params).unwrap();
+        panel.frame();
+        panel.click_role(field, Role::COMBO_BOX);
+        assert!(!panel.shows("Font Library"), "{command}: no library");
+        let library = || crate::font_library::library_of(None, &[("Headings", &["Source Serif 4"])], &[]);
+        panel.app().font_library.set_fonts(library());
+        panel.frame();
+        panel.click("Font Library");
+        panel.click("Headings");
+        let listed = ["Inter", "Source Serif 4"].map(|family| panel.shows(&format!("Favorite {family}")));
+        assert_eq!(listed, [false, true], "{command}");
+        let chosen = |panel: &Panel| panel.value_role("Font Library", Role::COMBO_BOX);
+        assert_eq!(chosen(&panel).as_deref(), Some("Headings"), "{command}");
+        // The collection is deleted, and one with its key comes later: the filter does not come back with it.
+        for fonts in [crate::font_library::library_of(None, &[], &[("Client", &["Inter"])]), library()] {
+            panel.app().font_library.set_fonts(fonts);
+            panel.frame();
+            panel.frame();
+            assert_ne!(chosen(&panel).as_deref(), Some("Headings"), "{command}: the filter is off");
+        }
+    }
 }
 
 /// A document with a story in Source Sans 3 threaded from area type `a` (`width` points wide) into a second

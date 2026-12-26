@@ -86,7 +86,7 @@ fn fast_web_view_through_every_pdf_path() {
     let (pdf, warnings) = export(&mut s, json!({"fastWebView": true, "thumbnails": true}));
     assert!(linearised(&pdf) && warnings.is_empty(), "{warnings:?}");
     // Reopened: the pages, and the document the editing data carries.
-    s.execute("document.close", &json!({"force": true})).ok();
+    s.execute("file.close", &json!({})).unwrap();
     let v = s.execute("document.open", &json!({"dataBase64": vectorcraft_format::base64_encode(&pdf), "name": "web.pdf"})).unwrap();
     assert!(v.is_object());
     assert_eq!(s.doc().unwrap().doc.artboards.len(), 3);

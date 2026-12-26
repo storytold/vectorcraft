@@ -248,6 +248,25 @@ fn letters_go_into_the_text_while_a_panel_shows_in_its_flyout() {
     assert_eq!(w.app.ui.open_panel.as_deref(), Some("stroke"), "typing leaves the panel open");
 }
 
+/// The Character panel starts with selects, which read typed letters. A click on its icon gives them no focus, so F goes
+/// on through the screen modes and V picks its tool while the panel shows.
+#[test]
+fn letter_shortcuts_run_while_the_character_panel_shows_in_its_flyout() {
+    let mut w = Win::new();
+    w.app.select_tool("rectangle");
+    w.click_control(Role::Button, "Character");
+    assert_eq!(w.app.ui.open_panel.as_deref(), Some("character"), "the panel is open");
+    let mut letter = |k: Key, t: &str| {
+        w.frame(vec![key(k, true), Event::Text(t.into())]);
+        w.frame(vec![key(k, false)]);
+        w.settle();
+        (w.app.ui.screen_mode, w.app.session.tool_id().to_owned())
+    };
+    assert_eq!(letter(Key::V, "v"), (0, "selection".to_owned()), "V picks the Selection tool");
+    assert_eq!(letter(Key::F, "f").0, 1, "the first F shows full screen with the menu bar");
+    assert_eq!(letter(Key::F, "f").0, 2, "the second F shows full screen");
+}
+
 /// A list opened in a panel's flyout and closed with Escape gives the letters back while the panel stays open.
 #[test]
 fn letters_go_into_the_text_after_a_list_in_a_flyout_closes() {

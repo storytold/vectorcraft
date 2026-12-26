@@ -3,8 +3,8 @@ use crate::cmd::{
     newdoc::{side_error, side_in_range},
 };
 pub use crate::font_audit::{GlyphFilter, MasterCompatibility, MasterOutline, NamedOutlineIssue, OutlineAudit, OutlineIssue, outline_audit};
-use crate::font_design::GLYPH_LIMIT_ERROR;
-pub use crate::font_design::{Letters, MAX_MAPPED_GLYPHS};
+use crate::font_design::{GLYPH_LIMIT_ERROR, empty_glyph};
+pub use crate::font_design::{Letters, MAX_MAPPED_GLYPHS, error_subject};
 pub use crate::font_import::MAX_FONT_IMPORT_BYTES;
 pub use crate::font_metadata::FontMetadata;
 pub use crate::font_opentype::{Features, GlyphMetrics, Style, VariationSequence};
@@ -957,6 +957,9 @@ pub(crate) fn proof_instance(
 /// its color.
 pub(crate) type Placed = (ttf_parser::GlyphId, f32, f32, vectorcraft_color::Paint);
 
+/// A glyph [`shape_glyphs`] places: a [`Placed`] glyph with a color only where the font gives it one.
+pub(crate) type Shaped = (ttf_parser::GlyphId, f32, f32, Option<vectorcraft_color::Paint>);
+
 type ProofLayers<'a> = BTreeMap<u16, (char, &'a [(char, [u8; 3])])>;
 
 /// The font-wide data shared by the shapers for a face's instances.
@@ -982,10 +985,8 @@ impl<'a> ShapeData<'a> {
     }
 }
 
-/// The glyphs in `line` shaped by `shaper`, in visual order, with each
-/// color glyph replaced by its layers in the preview palette, and the line's advance in font units.
-/// `bidi` holds the paragraph analysis of the text that contains the line.
-/// An error names the part of the text the font has no glyph for.
+/// The glyphs [`shape_glyphs`] places, with the glyphs the font gives no color in black, and the line's advance in font
+/// units.
 pub(crate) fn shape_line(
     face: &ttf_parser::Face<'_>,
     shaper: &harfrust::Shaper<'_>,
@@ -995,21 +996,46 @@ pub(crate) fn shape_line(
     letters: &Letters,
     features: &Features,
 ) -> Result<(Vec<Placed>, f32), String> {
+    let (glyphs, advance, _) = shape_glyphs(face, shaper, data, bidi, line, letters, features)?;
+    let black = || vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+    Ok((glyphs.into_iter().map(|(glyph, x, y, paint)| (glyph, x, y, paint.unwrap_or_else(black))).collect(), advance))
+}
+
+/// The glyphs in `line` shaped by `shaper`, in visual order, with each
+/// color glyph replaced by its layers in the preview palette, and the line's advance in font units.
+/// `bidi` holds the paragraph analysis of the text that contains the line.
+/// An error names the part of the text the font has no glyph for. In a preview those parts take the font's box and are
+/// the last value.
+pub(crate) fn shape_glyphs(
+    face: &ttf_parser::Face<'_>,
+    shaper: &harfrust::Shaper<'_>,
+    data: &ShapeData<'_>,
+    bidi: &unicode_bidi::BidiInfo<'_>,
+    line: std::ops::Range<usize>,
+    letters: &Letters,
+    features: &Features,
+) -> Result<(Vec<Shaped>, f32, String), String> {
     let mut positions = Vec::new();
+    let mut missing = String::new();
     let x = shape_runs(face, shaper, bidi, line, features, |placement| {
+        if letters.stand_ins.is_none() {
+            placement.check()?;
+        } else if placement.glyph.0 == 0 {
+            missing.push_str(placement.cluster);
+        }
         let origin = placement.x as f32;
         let offset = placement.y as f32;
         if let Some((base, colors)) = data.layers.get(&placement.glyph.0) {
             for (index, &(layer, color)) in colors.iter().enumerate() {
                 let paint = crate::font_gradients::proof_paint(letters, features.preview_palette, *base, index, layer, color);
-                positions.push((face.glyph_index(layer).ok_or("A color layer is missing.")?, origin, offset, paint));
+                positions.push((face.glyph_index(layer).ok_or("A color layer is missing.")?, origin, offset, Some(paint)));
             }
         } else {
-            positions.push((placement.glyph, origin, offset, vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK)));
+            positions.push((placement.glyph, origin, offset, None));
         }
         Ok(())
     })?;
-    Ok((positions, x as f32))
+    Ok((positions, x as f32, missing))
 }
 
 struct Placement<'a> {
@@ -1020,6 +1046,16 @@ struct Placement<'a> {
     advance: i32,
     nominal_advance: u16,
     gap_before: i16,
+}
+
+impl Placement<'_> {
+    /// An error names the part of the text the font has no glyph for.
+    fn check(&self) -> Result<(), String> {
+        if self.glyph.0 == 0 {
+            return Err(format!("The font cannot display this part of the sample.\n{}", self.cluster));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -1043,18 +1079,21 @@ fn shape_proof(
     sample: &str,
     face: &ttf_parser::Face<'_>,
     features: &Features,
-    visit: impl FnMut(Placement<'_>) -> Result<(), String>,
+    mut visit: impl FnMut(Placement<'_>) -> Result<(), String>,
 ) -> Result<(), String> {
     let data = harfrust::ShaperData::new(hb);
     let shaper = data.shaper(hb).instance(Some(instance)).build();
     let text: String = sample.chars().take(80).collect();
     let bidi = unicode_bidi::BidiInfo::new(&text, None);
+    let visit = |placement: Placement<'_>| {
+        placement.check()?;
+        visit(placement)
+    };
     shape_runs(face, &shaper, &bidi, 0..text.len(), features, visit).map(|_| ())
 }
 
 /// Shape `line` of the text `bidi` analyzes with `shaper`, passing each glyph to `visit` in visual
-/// order → the line's advance in font units. An error names the part of the text the font has no
-/// glyph for.
+/// order → the line's advance in font units. Glyph 0 is a part of the text the font has no glyph for.
 fn shape_runs<'t>(
     face: &ttf_parser::Face<'_>,
     shaper: &harfrust::Shaper<'_>,
@@ -1112,9 +1151,6 @@ fn shape_runs<'t>(
                 let id = ttf_parser::GlyphId(info.glyph_id as u16);
                 let end = shaped.glyph_infos().iter().map(|g| g.cluster).filter(|&offset| offset > info.cluster).min();
                 let cluster = run.get(info.cluster as usize..end.map_or(run.len(), |n| n as usize)).unwrap_or(run);
-                if id.0 == 0 {
-                    return Err(format!("The font cannot display this part of the sample.\n{cluster}"));
-                }
                 let nominal_advance = metrics
                     .0
                     .get(&info.glyph_id)
@@ -1314,7 +1350,7 @@ pub fn spacing_csv(rows: &[SpacingGlyph]) -> Vec<u8> {
     output.into_bytes()
 }
 
-fn proof_lines(sample: &str, truncate_single_line: bool) -> Result<Vec<&str>, String> {
+pub(crate) fn proof_lines(sample: &str, truncate_single_line: bool) -> Result<Vec<&str>, String> {
     let lines: Vec<_> = sample.split('\n').take(21).map(|line| line.trim_end_matches('\r')).collect();
     if truncate_single_line && lines.len() == 1 {
         return Ok(lines);
@@ -2000,11 +2036,33 @@ pub fn collect_for_metric_defaults(
     collect_outlines(doc, sequence, baseline, auto_space, margin, OutlineUse::MetricDefaults(character), features)
 }
 
+/// Collects outlines for a preview: a mapped glyph that is not drawn yet gets a box in place of its drawing
+/// ([`Letters::drawn`]). Artwork that an export cannot use is an error here too.
+pub fn collect_for_preview(
+    doc: &Document,
+    sequence: &str,
+    baseline: u16,
+    auto_space: bool,
+    margin: u16,
+    features: &Features,
+) -> Result<Letters, String> {
+    collect_outlines(doc, sequence, baseline, auto_space, margin, OutlineUse::Preview, features)
+}
+
 #[derive(Clone, Copy)]
 enum OutlineUse<'a> {
     Output(&'a str),
+    /// A TrueType font that glyphs may still be missing from.
+    Preview,
     Kerning(&'a str),
     MetricDefaults(char),
+}
+
+impl OutlineUse<'_> {
+    /// Whether every mapped glyph goes into the font, and not only those of a sample or a single one.
+    fn whole_font(self) -> bool {
+        matches!(self, Self::Output(_) | Self::Preview)
+    }
 }
 
 type GlyphBoard<K = char> = (K, craft_geom::Rect, Affine);
@@ -2105,6 +2163,7 @@ fn map_artboards(
         named_glyphs: Default::default(),
         plan: Default::default(),
         fitted_offsets: Default::default(),
+        stand_ins: matches!(use_for, OutlineUse::Preview).then(Default::default),
     };
     let mut boards = Vec::new();
     let mut mapped = glyph_artboards(doc, sequence)?;
@@ -2127,7 +2186,7 @@ fn map_artboards(
         boards.push((ch, r, artboard_to_font(r, baseline, scale)));
     }
     let mut named_boards = Vec::new();
-    if matches!(use_for, OutlineUse::Output(_)) {
+    if use_for.whole_font() {
         let named = named_glyph_artboards(doc)?;
         if letters.len() + named.len() > MAX_MAPPED_GLYPHS {
             return Err(GLYPH_LIMIT_ERROR.into());
@@ -2748,22 +2807,17 @@ fn collect_named_and_nominal_shapes(
     letters: &mut Letters,
     boards: &[GlyphBoard],
     named: &[GlyphBoard<String>],
-    required: impl Fn(char) -> bool,
     auto_space: bool,
     margin: u16,
 ) -> Result<GlyphShapes, String> {
     if named.is_empty() {
-        return collect_glyph_shapes(doc, boards, required, false);
+        return collect_glyph_shapes(doc, boards, |_| true, false);
     }
     let mut all_boards: Vec<_> = boards.iter().map(|&(character, rect, matrix)| (GlyphIdentity::Nominal(character), rect, matrix)).collect();
     all_boards.extend(named.iter().map(|(name, rect, matrix)| (GlyphIdentity::Named(name.as_str()), *rect, *matrix)));
-    let mut remaining: BTreeSet<_> = named.iter().map(|(name, _, _)| name.as_str()).collect();
-    let required_identity = |identity| match identity {
-        GlyphIdentity::Nominal(character) => required(character),
-        GlyphIdentity::Named(_) => true,
-    };
-    let shapes = collect_glyph_shapes(doc, &all_boards, required_identity, false)?;
+    let shapes = collect_glyph_shapes(doc, &all_boards, |_| true, false)?;
     let mut nominal = GlyphShapes::new();
+    let mut drawn = BTreeMap::new();
     for (identity, paths) in shapes {
         match identity {
             GlyphIdentity::Nominal(character) => {
@@ -2771,25 +2825,62 @@ fn collect_named_and_nominal_shapes(
             }
             GlyphIdentity::Named(name) => {
                 let outline = resolved_fill(name, &paths)?;
-                if outline.is_empty() || !crate::font_design::has_fill(&outline).map_err(|error| format!("{error}\n{name}"))? {
-                    return Err(format!("Draw a closed path with a nonzero fill area on each mapped artboard.\n{name}"));
+                if !outline.is_empty() && crate::font_design::has_fill(&outline).map_err(|error| format!("{error}\n{name}"))? {
+                    drawn.insert(name, outline);
                 }
-                let target = letters.named_glyphs.get_mut(name).ok_or_else(|| format!("Missing glyph artboard.\n{name}"))?;
-                remaining.remove(name);
-                let glyph = if auto_space {
-                    crate::font_spacing::spacing_from_visible(&outline, &outline, margin).map_err(|error| format!("{error}\n{name}"))?
-                } else {
-                    (outline, target.1)
-                };
-                *target = glyph;
             }
         }
     }
-    if let Some(name) = remaining.first() {
-        return Err(format!("Draw a closed path with a nonzero fill area on each mapped artboard.\n{name}"));
+    for (name, rect, _) in named {
+        let outline = match (drawn.remove(name.as_str()), &mut letters.stand_ins) {
+            (Some(outline), _) => outline,
+            (None, Some(stand_ins)) => {
+                stand_ins.named.insert(name.clone());
+                stand_in(*rect, letters.baseline)
+            }
+            (None, None) => return Err(empty_glyph(name)),
+        };
+        let target = letters.named_glyphs.get_mut(name).ok_or_else(|| format!("Missing glyph artboard.\n{name}"))?;
+        *target = if auto_space {
+            crate::font_spacing::spacing_from_visible(&outline, &outline, margin).map_err(|error| format!("{error}\n{name}"))?
+        } else {
+            (outline, target.1)
+        };
     }
     Ok(nominal)
 }
+
+/// The box that takes the place of a glyph that is not drawn yet on the artboard `rect`, in font units: about as high as
+/// a capital letter, in the middle of the glyph's advance.
+fn stand_in(rect: craft_geom::Rect, baseline: i16) -> BezPath {
+    let advance = rounded_advance(rect.width(), rect.height());
+    let half = (advance * 0.4).clamp(10., 500.);
+    let top = f64::from(baseline.max(100)) * 0.875;
+    Rect::new(advance / 2. - half, 0., advance / 2. + half, top).to_path(0.1)
+}
+
+/// Whether `paths` fill any area. Paths that cannot be combined count, so that the font reports them.
+fn fills_area(paths: &[(PathData, FillRule)]) -> bool {
+    paths.iter().any(|(path, rule)| *rule == FillRule::NonZero && path.to_bezpath().area().abs() > 0.001)
+        || resolved_fill("", paths).map_or(true, |fill| !fill.is_empty() && crate::font_design::has_fill(&fill).unwrap_or(true))
+}
+
+/// Gives each glyph of a preview that is neither drawn nor built from others an outline in place of its drawing, and
+/// notes every glyph that is missing for lack of a drawing.
+fn fill_in_undrawn(letters: &mut Letters, shapes: &mut GlyphShapes, boards: &[GlyphBoard], features: &Features) -> Result<(), String> {
+    let Some(stand_ins) = &mut letters.stand_ins else { return Ok(()) };
+    let composed = crate::font_components::targets(&features.components)?;
+    shapes.retain(|_, paths| fills_area(paths));
+    let drawn: BTreeSet<char> = shapes.keys().copied().collect();
+    for (ch, rect, _) in boards.iter().filter(|(ch, _, _)| !drawn.contains(ch) && !composed.contains(ch)) {
+        shapes.insert(*ch, vec![(PathData::from_bezpath(&stand_in(*rect, letters.baseline)), FillRule::NonZero)]);
+    }
+    let mapped: Vec<_> = letters.glyphs.keys().map(|ch| (*ch, 0)).collect();
+    let built = crate::font_components::built(&features.components, &mapped, drawn)?;
+    stand_ins.characters = letters.glyphs.keys().copied().filter(|ch| !built.contains(ch)).collect();
+    Ok(())
+}
+
 fn collect_outlines(
     doc: &Document,
     sequence: &str,
@@ -2805,19 +2896,26 @@ fn collect_outlines(
     let only = if let OutlineUse::MetricDefaults(character) = use_for { Some(character) } else { None };
     features.check_composed_metrics(only)?;
     let doc = &*doc.without_edit_modes();
-    let ArtboardMapping { mut letters, boards, named_boards, sampled, families, master_boards } =
+    let ArtboardMapping { mut letters, boards, named_boards, sampled, mut families, master_boards } =
         map_artboards(doc, sequence, baseline, auto_space, use_for, features)?;
     let sample = sampled.as_deref();
     let required_helpers = required_shared_glyphs(&families, sample, auto_space, features);
     let required = |ch| sample.is_none_or(|sample| sample.contains(ch)) || required_helpers.contains(&ch);
-    let shapes = if matches!(use_for, OutlineUse::Output(_)) {
-        collect_named_and_nominal_shapes(doc, &mut letters, &boards, &named_boards, required, auto_space, margin)?
+    let mut shapes = if use_for.whole_font() {
+        collect_named_and_nominal_shapes(doc, &mut letters, &boards, &named_boards, auto_space, margin)?
     } else {
         collect_glyph_shapes(doc, &boards, required, false)?
     };
-    if matches!(use_for, OutlineUse::Output(_)) {
+    fill_in_undrawn(&mut letters, &mut shapes, &boards, features)?;
+    if use_for.whole_font() {
         let wanted = crate::font_gradients::sources(&features.layers)?;
         letters.plan.gradient_sources = crate::font_gradients::collect(doc, &boards, &wanted)?;
+    }
+    if let Some(stand_ins) = &letters.stand_ins {
+        // A color layer without a drawing has no gradient either. The sample shows a box in its place.
+        for ch in &stand_ins.characters {
+            letters.plan.gradient_sources.entry(*ch).or_insert_with(crate::font_gradients::stand_in);
+        }
     }
     let preserve_metric_contours = if features.glyph_metrics.is_empty() || only.is_some() {
         BTreeSet::new()
@@ -2826,7 +2924,11 @@ fn collect_outlines(
         features.metric_contour_glyphs(allow_incomplete)?
     };
     // Weight masters export one contour structure for the whole family, whatever the metrics and spacing.
-    let weight_families = features.weight_master_families();
+    let mut weight_families = features.weight_master_families();
+    // The stand-ins of a preview match no drawn contours.
+    let complete = |family: &Vec<char>| !family.iter().any(|&ch| letters.stands_in(ch));
+    weight_families.retain(complete);
+    families.retain(complete);
     // Drawings that the sample does not need cannot stop the suggestion, so their errors only skip the family.
     let master_shapes = if master_boards.is_empty() { None } else { Some(collect_glyph_shapes(doc, &master_boards, |_| false, false)?) };
     let build =

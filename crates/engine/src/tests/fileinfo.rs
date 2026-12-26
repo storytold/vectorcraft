@@ -487,6 +487,99 @@ fn the_files_own_title_is_kept_by_saves_and_written_by_exports() {
     assert_eq!(crate::cmd::fileio::default_name(&s.doc().unwrap().doc, "pdf"), "box.pdf");
 }
 
+/// The XMP packet of the raster file `file`: a PSD's image resource 1060.
+fn xmp(file: &[u8]) -> Option<String> {
+    if file.starts_with(b"8BPS") {
+        let psd = craft_psd::PsdFile::from_bytes(file).unwrap();
+        return psd.resource(1060).map(|r| String::from_utf8(r.data.clone()).unwrap());
+    }
+    craft_image_codecs::decode(file).unwrap().meta.xmp
+}
+
+/// The File Info in the XMP packet of the raster file `file`.
+fn packet(file: &[u8]) -> Option<vectorcraft_pdf::FileInfo> {
+    Some(vectorcraft_pdf::read_template(xmp(file)?.as_bytes()).unwrap())
+}
+
+#[test]
+fn jpeg_tiff_webp_and_psd_exports_carry_file_info_as_xmp() {
+    let mut s = session();
+    s.execute("file.info", &info()).unwrap();
+    let written = vectorcraft_pdf::FileInfo {
+        title: Some("Poster".into()),
+        author: Some("Ada Lovelace".into()),
+        author_title: Some("Designer".into()),
+        description: Some("A poster\nfor the fair".into()),
+        keywords: Some(vec!["fair".into(), "Poster".into(), "print".into()]),
+        rating: Some(4),
+        copyrighted: Some(true),
+        copyright_notice: Some("(c) 2026 Ada".into()),
+        copyright_url: Some("https://example.com/rights".into()),
+        ..Default::default()
+    };
+    for p in [
+        json!({"format": "jpg"}),
+        json!({"format": "jpg", "colorModel": "cmyk"}),
+        json!({"format": "tiff"}),
+        json!({"format": "tiff", "colorModel": "cmyk"}),
+        json!({"format": "webp"}),
+        json!({"format": "psd"}),
+        json!({"format": "psd", "layers": false, "colorModel": "cmyk"}),
+    ] {
+        let r = s.execute("document.export", &p).unwrap();
+        assert_eq!(packet(&b64(&r)), Some(written.clone()), "{p}");
+    }
+}
+
+/// An untitled document without File Info gives a file without an XMP packet.
+#[test]
+fn an_export_without_file_info_has_no_xmp_packet() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
+    for format in ["jpg", "tiff", "webp", "psd"] {
+        let r = s.execute("document.export", &json!({"format": format})).unwrap();
+        assert_eq!(xmp(&b64(&r)), None, "{format}");
+    }
+}
+
+/// The XMP packet of a document with a file and only an Untitled-N title, from New or from File
+/// Info, holds the file's name as its title. A file named Untitled-N gives no title, and no packet.
+#[test]
+fn a_saved_untitled_documents_xmp_packet_is_titled_after_its_file() {
+    let dir = vectorcraft_testkit::TempDir::new("fileinfo-packet-title");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
+    let titled = vectorcraft_pdf::FileInfo { title: Some("Document C".into()), ..Default::default() };
+    for (file, written) in [("Document C.vectorcraft", Some(titled)), ("Untitled-3.vectorcraft", None)] {
+        s.execute("document.save", &json!({"path": dir.join(file).to_str().unwrap()})).unwrap();
+        for title in ["Untitled-1", "Untitled-7"] {
+            s.execute("file.info", &json!({"title": title})).unwrap();
+            for format in ["jpg", "tiff", "webp", "psd"] {
+                let r = s.execute("document.export", &json!({"format": format})).unwrap();
+                assert_eq!(packet(&b64(&r)), written, "{file}, {title}: {format}");
+            }
+        }
+    }
+}
+
+/// File Info too long for a JPEG's packet leaves it out with a warning; a TIFF, a WebP and a PSD
+/// hold it.
+#[test]
+fn file_info_too_long_for_a_jpeg_is_left_out_with_a_warning() {
+    let mut s = session();
+    let description = "d".repeat(65_536);
+    s.execute("file.info", &json!({"description": description})).unwrap();
+    let warned = |r: &Value| r["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().unwrap().contains("too long for the XMP packet")));
+    let r = s.execute("document.export", &json!({"format": "jpg"})).unwrap();
+    assert!(warned(&r), "{}", r["warnings"]);
+    assert_eq!(packet(&b64(&r)), None);
+    for format in ["tiff", "webp", "psd"] {
+        let r = s.execute("document.export", &json!({"format": format})).unwrap();
+        assert!(!warned(&r), "{format}: {}", r["warnings"]);
+        assert_eq!(packet(&b64(&r)).and_then(|f| f.description), Some(description.clone()), "{format}");
+    }
+}
+
 #[test]
 fn png_exports_carry_text_chunks() {
     let mut s = session();

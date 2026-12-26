@@ -55,9 +55,10 @@ pub fn painted_area(symbols: &SymbolBoxes, n: &Node) -> Option<PathData> {
                 _ => return None,
             }
         }
-        NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Intertwine { .. } => {
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => {
             return members_area(symbols, effects::evaluate_container(doc, n).as_ref().unwrap_or(n));
         }
+        NodeKind::Intertwine { .. } => return members_area(symbols, effects::reshape(doc, n, None).as_ref().unwrap_or(n)),
         // `reshape` gives none for type without geometry effects outside perspective.
         NodeKind::Text(_) => return members_area(symbols, &effects::reshape(doc, n, None).or_else(|| effects::outline_text(n))?),
         _ => return effects::preview::visual_bounds(symbols, n).map(shapes::rectangle),
@@ -218,16 +219,19 @@ pub fn is_intertwine(n: &Node) -> bool {
 /// Repeat, a graph or a Live Paint group (the help page's limits).
 pub fn refused_member(n: &Node) -> Option<&'static str> {
     let mut why = None;
-    n.walk(&mut |c| {
-        why = why.or(match &c.kind {
-            NodeKind::Intertwine { .. } => Some("an Intertwine group"),
-            NodeKind::Repeat(_) => Some("a Repeat"),
-            NodeKind::Group { .. } if c.extras().graph.is_some() => Some("a graph"),
-            NodeKind::Group { .. } if crate::builder::is_live_paint(c) => Some("a Live Paint group"),
-            _ => None,
-        });
-    });
+    n.walk(&mut |c| why = why.or_else(|| refused_kind(c)));
     why
+}
+
+/// What `n` itself is, without the objects in it, when it can't be in an Intertwine group.
+pub fn refused_kind(n: &Node) -> Option<&'static str> {
+    match &n.kind {
+        NodeKind::Intertwine { .. } => Some("an Intertwine group"),
+        NodeKind::Repeat(_) => Some("a Repeat"),
+        NodeKind::Group { .. } if n.extras().graph.is_some() => Some("a graph"),
+        NodeKind::Group { .. } if crate::builder::is_live_paint(n) => Some("a Live Paint group"),
+        _ => None,
+    }
 }
 
 /// Whether `id` is an Intertwine group or lies inside one.
@@ -542,6 +546,10 @@ mod tests {
         let mut moved = Node::group(NodeId(3), vec![Arc::new(bar(1, 0.0, 10.0)), Arc::new(bar(2, 5.0, 20.0))]);
         moved.appearance.effects.push(moved_by(30.0));
         assert!(close(painted_bounds(&d, &moved), Rect::new(30.0, 0.0, 50.0, 10.0)), "{:?}", painted_bounds(&d, &moved));
+        let mut woven = Node::new(NodeId(4), NodeKind::Intertwine { children: vec![Arc::new(bar(1, 0.0, 10.0)), Arc::new(bar(2, 5.0, 20.0))] });
+        assert!(close(painted_bounds(&d, &woven), Rect::new(0.0, 0.0, 20.0, 10.0)), "{:?}", painted_bounds(&d, &woven));
+        woven.appearance.effects.push(moved_by(30.0));
+        assert!(close(painted_bounds(&d, &woven), Rect::new(30.0, 0.0, 50.0, 10.0)), "{:?}", painted_bounds(&d, &woven));
 
         // A path without paint of its own, painted by its group's fill.
         let mut bare = bar(1, 0.0, 10.0);

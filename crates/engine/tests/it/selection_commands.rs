@@ -83,6 +83,28 @@ fn selection_commands_report_the_resulting_selection() {
     }
 }
 
+/// `select.add` leaves a partly selected path as it is, and with `whole` it selects it whole.
+#[test]
+fn add_with_whole_clears_the_picks_of_a_listed_path() {
+    let (mut s, a, b) = session();
+    s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 0]]})).unwrap();
+    s.execute("select.segments", &json!({"id": b.0, "segments": [[0, 1]], "mode": "add"})).unwrap();
+    let before = s.active().unwrap().selection.clone();
+    assert_eq!((before.anchors.len(), before.segments.len()), (2, 1));
+    for params in [json!({"ids": [a.0, b.0]}), json!({"ids": [a.0, b.0], "whole": false}), json!({"ids": [], "whole": true})] {
+        s.execute("select.add", &params).unwrap();
+        assert_eq!(s.active().unwrap().selection, before, "{params}");
+    }
+    let error = s.execute("select.add", &json!({"ids": [a.0], "whole": 1})).unwrap_err().to_string();
+    assert!(error.contains("`whole` must be true or false"), "{error}");
+    assert_eq!(s.active().unwrap().selection, before);
+    let result = s.execute("select.add", &json!({"ids": [b.0], "whole": true})).unwrap();
+    assert_eq!(result, json!({"count": 2, "ids": [a.0, b.0]}));
+    let sel = &s.active().unwrap().selection;
+    assert_eq!(sel.anchors.get(&a), before.anchors.get(&a));
+    assert!(!sel.anchors.contains_key(&b) && sel.segments.is_empty());
+}
+
 #[test]
 fn toggle_and_add_handle_each_listed_id_in_order() {
     let (mut s, a, b) = session();
@@ -228,6 +250,32 @@ fn anchors_taken_out_of_a_selected_group_stay_in_place() {
         s.execute("select.anchorsMany", &json!({"items": items, "mode": mode, "openGroups": false})).unwrap();
         assert!(s.active().unwrap().selection.contains(group), "{mode}");
     }
+}
+
+/// An item of `select.anchorsMany` with mode replace takes `segments`, which it selects with their endpoints on a
+/// selected path. A segment the path does not have, a value that is not a list of pairs, and another mode are errors that
+/// change nothing.
+#[test]
+fn replacing_picked_anchors_takes_segments_too() {
+    let (mut s, a, b) = session();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    let many = |s: &mut Session, segments: Value, mode: &str| {
+        let items = json!([{"id": a.0, "anchors": [[0, 0]], "segments": segments}, {"id": b.0, "anchors": [[0, 0]], "segments": [[0, 0]]}]);
+        s.execute("select.anchorsMany", &json!({"items": items, "mode": mode}))
+    };
+    many(&mut s, json!([[0, 1]]), "replace").unwrap();
+    let picked = s.active().unwrap().selection.clone();
+    assert_eq!(picked.objects, [a], "a path that is not selected stays so");
+    assert_eq!(picked.partial(a), Some(&[(0, 0), (0, 1), (0, 2)].into()));
+    assert_eq!(picked.segments, [(a, [(0, 1)].into())].into());
+    for (segments, mode) in [(json!([[0, 9]]), "replace"), (json!([0]), "replace"), (Value::Null, "replace"), (json!([[0, 1]]), "add")] {
+        let error = many(&mut s, segments.clone(), mode).unwrap_err();
+        assert!(matches!(error, EngineError::BadParams { .. }), "{segments} with {mode}: {error}");
+        assert_eq!(s.active().unwrap().selection, picked, "{segments} with {mode}");
+    }
+    many(&mut s, json!([]), "replace").unwrap();
+    let selection = &s.active().unwrap().selection;
+    assert_eq!((selection.partial(a), selection.segments.is_empty()), (Some(&[(0, 0)].into()), true), "the anchors alone");
 }
 
 #[test]

@@ -251,6 +251,26 @@ fn only_twirl_pucker_and_bloat_keep_going() {
     assert_eq!(warp(json!([[300, 200], [300, 200], [320, 200]])), warp(json!([[300, 200], [320, 200]])));
 }
 
+/// With Use Pressure Pen on, a pen held still works at the pressure it has now, not at the one it landed with.
+#[test]
+fn a_held_pen_works_at_its_pressure_now() {
+    let mut s = session();
+    rect(&mut s, 100.0, 100.0, 200.0, 200.0);
+    let v = ViewInfo::default();
+    s.select_tool("bloat", v).unwrap();
+    s.set_tool_option("usePressure", &json!(true));
+    let mut pen = |kind, pressure| {
+        s.pointer(&PointerEvent { pressure, ..ev(kind, 300.0, 200.0) }, v).unwrap();
+        s.tool_tick(0.2, v).unwrap();
+    };
+    pen(PointerKind::Down, 0.25);
+    pen(PointerKind::Drag, 0.75);
+    pen(PointerKind::Up, 0.0);
+    let (_, p) = last_journal(&s);
+    let pressures: Vec<f64> = p["points"].as_array().unwrap().iter().map(|q| q[2].as_f64().unwrap()).collect();
+    assert_eq!(pressures, [0.25, 0.25, 0.25, 0.75, 0.75], "the press, then two repeats at each pressure");
+}
+
 // ---------- what Liquify leaves alone ----------
 
 fn node_json(s: &Session, id: u64) -> Value {

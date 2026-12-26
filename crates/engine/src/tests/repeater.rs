@@ -453,6 +453,45 @@ fn backdrop_recolors_symbol_copies_when_the_boundarys_pattern_changes() {
     assert!(pixel[0] > 220 && pixel[2] < 50 && pixel[3] > 235, "undo restores the old definition and color: {pixel:?}");
 }
 
+/// The boundary's sample leaves out a template layer in the art of the pattern that fills it.
+#[test]
+fn backdrop_leaves_out_the_template_layers_of_the_boundarys_pattern() {
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, LayerColor, Node};
+
+    for on_template in [true, false] {
+        let mut s = session();
+        let (boundary, square) = shapes(&mut s);
+        let tile = rect(&mut s, 120.0, 0.0, 20.0, 20.0);
+        s.execute("paint.setFill", &json!({"ids": [tile.0], "color": "#ff0000"})).unwrap();
+        s.execute("paint.setStroke", &json!({"ids": [square.0, tile.0], "none": true})).unwrap();
+        s.execute("object.pattern.make", &json!({"ids": [tile.0], "name": "Backdrop", "edit": false})).unwrap();
+        s.edit("Add a layer to the tile", |d, _| {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(120.0, 0.0, 140.0, 20.0));
+            let blue = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+            let cover = Arc::new(Node::path(d.alloc_id(), path, blue));
+            let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+            if let NodeKind::Layer { children, template, .. } = &mut notes.kind {
+                *template = on_template;
+                children.push(cover);
+            }
+            d.pattern_mut("Backdrop").unwrap().art.push(Arc::new(notes));
+            Ok(())
+        })
+        .unwrap();
+        s.execute("paint.setFill", &json!({"ids": [boundary.0], "swatch": "Backdrop"})).unwrap();
+        select(&mut s, &[boundary, square]);
+        s.execute("object.repeater.make", &json!({"colorizer": "backdropContent", "spaceX": 0, "spaceY": 0, "fixedTileCount": true})).unwrap();
+        let pixel = render(&s).pixel(5, 5);
+        if on_template {
+            assert!(pixel[0] > 220 && pixel[2] < 50 && pixel[3] > 235, "the copy takes the red below the template: {pixel:?}");
+        } else {
+            assert!(pixel[0] < 50 && pixel[2] > 220 && pixel[3] > 235, "an ordinary layer is sampled: {pixel:?}");
+        }
+    }
+}
+
 /// A boundary filled with a pattern of a filled layer is sampled without the shapes of the layer's
 /// template sublayer.
 #[test]

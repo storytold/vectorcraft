@@ -875,6 +875,67 @@ fn assigning_an_automatic_layer_name_makes_it_authored() {
     assert_eq!(undo_steps(&s), before);
 }
 
+/// A layer's `blendingMode` and `artworkKnockout` read and set the layer's own blend mode and
+/// Knockout Group state, and the value the layer already has adds no undo step.
+#[test]
+fn a_layers_blending_mode_and_artwork_knockout_are_the_layers_own() {
+    let (mut s, a, _) = doc();
+    let lid = s.active().unwrap().doc.layer_containing(a).unwrap();
+    let state = |s: &Session, id: NodeId| {
+        let d = &s.active().unwrap().doc;
+        let n = d.node(id).unwrap();
+        (n.blend.label().to_string(), n.knockout.label().to_string())
+    };
+    let pair = |blend: &str, knockout: &str| (blend.to_string(), knockout.to_string());
+    let steps = undo_steps(&s);
+    let out = log(
+        &mut s,
+        "var l = app.activeDocument.layers[0]; vc.log([l.blendingMode, l.artworkKnockout]);\
+         l.blendingMode = BlendModes.MULTIPLY; l.artworkKnockout = KnockoutState.ENABLED; vc.log([l.blendingMode, l.artworkKnockout]);",
+    );
+    assert_eq!(out, [json!(["BlendModes.NORMAL", "KnockoutState.INHERITED"]), json!(["BlendModes.MULTIPLY", "KnockoutState.ENABLED"])]);
+    assert_eq!(state(&s, lid), pair("Multiply", "on"));
+    assert_eq!(state(&s, a), pair("Normal", "neutral"), "the art in the layer keeps its own");
+    assert_eq!(undo_steps(&s), steps + 1, "one undo step for the run");
+    log(&mut s, "var l = app.activeDocument.layers[0]; l.blendingMode = BlendModes.MULTIPLY; l.artworkKnockout = l.artworkKnockout;");
+    assert_eq!(undo_steps(&s), steps + 1, "the values the layer has add no step");
+    for (value, stored) in [("DISABLED", "off"), ("INHERITED", "neutral")] {
+        let out =
+            log(&mut s, &format!("var l = app.activeDocument.layers[0]; l.artworkKnockout = KnockoutState.{value}; vc.log(l.artworkKnockout);"));
+        assert_eq!(out, [json!(format!("KnockoutState.{value}"))]);
+        assert_eq!(state(&s, lid), pair("Multiply", stored), "{value}");
+    }
+}
+
+/// A value that names no blend mode or no Knockout Group state throws and leaves the layer as it
+/// was, `KnockoutState.Unknown` included.
+#[test]
+fn a_layer_refuses_other_blending_modes_and_knockout_states() {
+    let (mut s, ..) = doc();
+    log(&mut s, "var l = app.activeDocument.layers[0]; l.blendingMode = BlendModes.SCREEN; l.artworkKnockout = KnockoutState.DISABLED;");
+    let steps = undo_steps(&s);
+    for (assign, says) in [
+        ("l.artworkKnockout = KnockoutState.Unknown", "artworkKnockout needs KnockoutState.ENABLED, DISABLED or INHERITED"),
+        ("l.artworkKnockout = 'ENABLED'", "artworkKnockout needs KnockoutState.ENABLED, DISABLED or INHERITED"),
+        ("l.artworkKnockout = true", "artworkKnockout needs KnockoutState.ENABLED, DISABLED or INHERITED"),
+        ("l.blendingMode = 'BlendModes.NOPE'", "blendingMode needs a BlendModes value"),
+        ("l.blendingMode = 5", "blendingMode needs a BlendModes value"),
+    ] {
+        // The error is caught in the script, so the run does not roll back and the values read
+        // after it are the ones the setter left.
+        let out = log(
+            &mut s,
+            &format!(
+                "var l = app.activeDocument.layers[0], e = ''; try {{ {assign}; }} catch (x) {{ e = String(x); }}\
+                 vc.log(e); vc.log([l.blendingMode, l.artworkKnockout]);"
+            ),
+        );
+        assert!(out[0].as_str().is_some_and(|e| e.contains(says)), "{assign}: {out:?}");
+        assert_eq!(out[1], json!(["BlendModes.SCREEN", "KnockoutState.DISABLED"]), "{assign}");
+        assert_eq!(undo_steps(&s), steps, "{assign}");
+    }
+}
+
 /// A layer opacity near the one the layer has, but not the one it reports, is set.
 #[test]
 fn a_layer_opacity_close_to_the_current_one_is_set() {
@@ -1889,16 +1950,14 @@ fn a_film_and_video_startup_preset_shows_the_transparency_grid() {
 #[test]
 fn page_item_members_not_built_yet_throw_on_read_and_assignment() {
     let (mut s, _, _) = doc();
-    for source in [
-        "app.activeDocument.pageItems[0].isIsolated;",
-        "app.activeDocument.pageItems[0].uuid = 'x';",
-        "app.activeDocument.pageItems[0].bringInPerspective(0, 0);",
-    ] {
-        assert!(failure(&mut s, source).contains("is not available yet"), "{source}");
+    for source in ["app.activeDocument.pageItems[0].resolution;", "app.activeDocument.pageItems[0].resolution = 72;"] {
+        assert!(failure(&mut s, source).contains("PathItem.resolution is not available yet"), "{source}");
     }
-    assert!(failure(&mut s, "app.activeDocument.gradients = 1;").contains("Document.gradients is not available yet"));
+    assert!(failure(&mut s, "app.activeDocument.patterns = 1;").contains("Document.patterns is not available yet"));
     // A deleted item or an earlier run's document is stale first.
-    let e = failure(&mut s, "var i = app.activeDocument.pageItems[0]; i.remove(); i.isIsolated;");
+    let e = failure(&mut s, "var i = app.activeDocument.pageItems[0]; i.remove(); i.resolution;");
+    assert!(e.contains("Stale page item"), "{e}");
+    let e = failure(&mut s, "var i = app.activeDocument.pageItems[0]; i.remove(); i.sliced;");
     assert!(e.contains("Stale page item"), "{e}");
     run(&mut s, "#targetengine keep\nvar d = app.activeDocument;").unwrap();
     let e = failure(&mut s, "#targetengine keep\nd.layers;");
@@ -2348,6 +2407,163 @@ fn setting_selected_keeps_how_the_other_objects_are_selected() {
     let sel = &s.active().unwrap().selection;
     assert_eq!(sel.objects, vec![a, c]);
     assert_eq!(sel.anchors.get(&a).cloned(), anchors, "the direct-selected anchors stay");
+}
+
+/// How many times the run ran each selection command.
+fn select_calls(report: &Value) -> Vec<(String, u64)> {
+    let commands = report["slowestCommands"].as_array().unwrap();
+    commands
+        .iter()
+        .map(|c| (c["id"].as_str().unwrap().to_string(), c["calls"].as_u64().unwrap()))
+        .filter(|(id, _)| id.starts_with("select."))
+        .collect()
+}
+
+/// `[a, b, c]`: `a` and `b` in "Layer 1" and `c` in a layer above it. The selection is `b`, the key
+/// object, then `a` by one anchor or one `segment`, then `c` by its first anchor, and a guide.
+fn partly_selected(segment: bool) -> (Session, [NodeId; 3]) {
+    let (mut s, a, b) = doc();
+    s.execute("layer.new", &json!({})).unwrap();
+    let c = rect(&mut s, 200.0, 100.0, 50.0, 50.0);
+    s.execute("object.setProps", &json!({"ids": [a.0], "name": "a"})).unwrap();
+    s.execute("guide.add", &json!({"vertical": true, "pos": 300})).unwrap();
+    s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    if segment {
+        s.execute("select.segments", &json!({"id": a.0, "segments": [[0, 1]], "mode": "add"})).unwrap();
+    } else {
+        s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 1]], "mode": "add"})).unwrap();
+    }
+    s.execute("select.anchors", &json!({"id": c.0, "anchors": [[0, 0]], "mode": "add"})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0], "toggle": true})).unwrap();
+    s.execute("select.key", &json!({"id": b.0})).unwrap();
+    let sel = &s.active().unwrap().selection;
+    assert_eq!((sel.objects.as_slice(), sel.key, sel.guides.len()), ([b, a, c].as_slice(), Some(b), 1));
+    assert!(sel.anchors.contains_key(&a) && sel.anchors.contains_key(&c));
+    assert_eq!(sel.segments.contains_key(&a), segment);
+    (s, [a, b, c])
+}
+
+/// `selected = true` and `hasSelectedArtwork = true` select a path that has only an anchor or a
+/// segment selected whole, in its place in the selection, and `false` deselects it with its picks.
+/// The other partly selected path, the key object and the guide stay.
+#[test]
+fn selecting_a_partly_selected_path_selects_it_whole() {
+    let item = "app.activeDocument.pageItems.getByName('a').selected";
+    let layer = "app.activeDocument.layers.getByName('Layer 1').hasSelectedArtwork";
+    for segment in [false, true] {
+        for member in [item, layer] {
+            let setup = || partly_selected(segment);
+            let what = format!("segment: {segment}, {member}");
+            let (mut s, [a, b, c]) = setup();
+            let before = s.active().unwrap().selection.clone();
+            let (steps, start) = (undo_steps(&s), s.journal.len());
+            assert_eq!(log(&mut s, &format!("vc.log({member});")), [json!(true)], "{what}: a part reads as selected");
+            let r = run(&mut s, &format!("{member} = true;")).unwrap();
+            assert_eq!(select_calls(&r), [("select.add".to_string(), 1)], "{what}");
+            let whole = s.active().unwrap().selection.clone();
+            assert_eq!(whole.objects, [b, a, c], "{what}");
+            assert!(!whole.anchors.contains_key(&a) && whole.segments.is_empty(), "{what}: {whole:?}");
+            assert_eq!(whole.anchors.get(&c), before.anchors.get(&c), "{what}");
+            assert_eq!((whole.key, &whole.guides), (Some(b), &before.guides), "{what}");
+            let r = run(&mut s, &format!("{member} = true;")).unwrap();
+            assert!(select_calls(&r).is_empty(), "{what}: it is whole already: {r}");
+            assert_eq!(s.active().unwrap().selection, whole, "{what}");
+            assert_eq!(undo_steps(&s), steps, "{what}: selecting is no undo step");
+            // The recorded commands give the same selection.
+            let (mut replay, _) = setup();
+            for (id, params) in s.journal.since(start) {
+                replay.replay(id, params).unwrap();
+            }
+            assert_eq!(replay.active().unwrap().selection, whole, "{what}");
+            // Undoing a later edit brings the whole path back selected.
+            s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+            s.execute("select.none", &json!({})).unwrap();
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(s.active().unwrap().selection, whole, "{what}");
+
+            let (mut s, _) = setup();
+            run(&mut s, &format!("{member} = false;")).unwrap();
+            let sel = &s.active().unwrap().selection;
+            // The layer holds `b` too.
+            assert_eq!(sel.objects, if member == item { vec![b, c] } else { vec![c] }, "{what}");
+            assert!(!sel.anchors.contains_key(&a) && sel.segments.is_empty(), "{what}: {sel:?}");
+            assert_eq!((sel.anchors.get(&c), &sel.guides), (before.anchors.get(&c), &before.guides), "{what}");
+            let r = run(&mut s, &format!("{member} = false;")).unwrap();
+            assert!(select_calls(&r).is_empty(), "{what}: {r}");
+        }
+    }
+}
+
+/// A group or compound path is selected whole with a path in it that has only an anchor selected.
+/// It reads as selected only when it is selected itself.
+#[test]
+fn selecting_a_group_selects_a_partly_selected_path_in_it_whole() {
+    for (make, item) in [("object.group", "groupItems[0]"), ("object.compoundPath.make", "compoundPathItems[0]")] {
+        let selected = format!("app.activeDocument.{item}.selected");
+        for member in [selected.as_str(), "app.activeDocument.layers[0].hasSelectedArtwork"] {
+            for held in [false, true] {
+                let what = format!("{member}, held: {held}");
+                let (mut s, a, b) = doc();
+                s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+                s.execute(make, &json!({})).unwrap();
+                let holder = &s.active().unwrap().doc.layers[0].children().unwrap()[0];
+                let (holder, path) = (holder.id, holder.children().unwrap()[0].id);
+                s.execute("select.set", &json!({"ids": if held { vec![holder.0] } else { vec![] }})).unwrap();
+                s.execute("select.anchors", &json!({"id": path.0, "anchors": [[0, 1]], "mode": "add"})).unwrap();
+                let sel = &s.active().unwrap().selection;
+                assert_eq!((sel.contains(holder), sel.anchors.len()), (held, 1), "{what}");
+                assert_eq!(log(&mut s, &format!("vc.log({selected});")), [json!(held)], "{what}");
+                let r = run(&mut s, &format!("{member} = true;")).unwrap();
+                assert_eq!(select_calls(&r), [("select.add".to_string(), 1)], "{what}");
+                let sel = &s.active().unwrap().selection;
+                assert_eq!(sel.objects, if held { [holder, path] } else { [path, holder] }, "{what}");
+                assert!(sel.anchors.is_empty(), "{what}: {sel:?}");
+                let r = run(&mut s, &format!("{member} = true;")).unwrap();
+                assert!(select_calls(&r).is_empty(), "{what}: {r}");
+            }
+        }
+    }
+}
+
+/// `selected = true` on a dynamic symbol instance selects the instance itself when only an object
+/// of its symbol's art is chosen in it.
+#[test]
+fn selecting_a_symbol_instance_ends_the_choice_of_an_object_in_it() {
+    for assign in ["app.activeDocument.pageItems[0].selected = true;", "app.activeDocument.layers[0].hasSelectedArtwork = true;"] {
+        let (mut s, a, b) = doc();
+        let made = s.execute("symbol.new", &json!({"name": "Pair", "ids": [a.0, b.0], "type": "dynamic"})).unwrap();
+        let id = NodeId(made["id"].as_u64().unwrap());
+        s.execute("symbol.instance.selectPart", &json!({"id": id.0, "path": [1]})).unwrap();
+        assert!(s.active().unwrap().selection.symbol_part.is_some());
+        run(&mut s, assign).unwrap();
+        let sel = &s.active().unwrap().selection;
+        assert_eq!((sel.objects.as_slice(), &sel.symbol_part), ([id].as_slice(), &None), "{assign}");
+    }
+}
+
+/// Assigning `true` to a selected group's `selected` is charged for the partly selected paths it
+/// looks through.
+#[test]
+fn selecting_a_group_again_charges_the_picked_paths_it_checks() {
+    let repeated = |mode: &str| {
+        let (mut s, a, b) = doc();
+        let ids: Vec<u64> = (0..200).map(|i| rect(&mut s, f64::from(i), 200.0, 1.0, 1.0).0).collect();
+        let group = s.execute("object.group", &json!({"ids": [a.0, b.0]})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [group]})).unwrap();
+        let anchors = if mode == "picked" { json!([[0, 0]]) } else { json!([[0, 0], [0, 1], [0, 2], [0, 3]]) };
+        let items: Vec<Value> = ids.iter().map(|id| json!({"id": id, "anchors": anchors})).collect();
+        s.execute("select.anchorsMany", &json!({"items": items, "mode": "add"})).unwrap();
+        let picks = s.active().unwrap().selection.anchors.len();
+        assert_eq!(picks, if mode == "picked" { 200 } else { 0 });
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 15)));
+        let r = run(&mut s, "var g = app.activeDocument.groupItems[0]; for (var i = 0; i < 150; i++) g.selected = true;");
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+        assert_eq!(s.active().unwrap().selection.anchors.len(), picks);
+        r
+    };
+    repeated("whole").unwrap();
+    let error = repeated("picked").unwrap_err().to_string();
+    assert!(error.contains("passed more data"), "{error}");
 }
 
 #[test]
@@ -3285,7 +3501,7 @@ fn select_tool_makes_the_named_tool_current_when_the_run_ends() {
 #[test]
 fn unsupported_members_say_so() {
     let (mut s, _, _) = doc();
-    assert!(failure(&mut s, "app.activeDocument.gradients;").contains("Document.gradients is not available yet"));
+    assert!(failure(&mut s, "app.activeDocument.patterns;").contains("Document.patterns is not available yet"));
 }
 
 fn layer_names(s: &Session) -> Vec<String> {
@@ -3893,6 +4109,72 @@ fn collections_of_a_live_paint_group_make_nothing() {
     assert_eq!(refused.len(), 4, "{out:?}");
     assert!(refused.iter().all(|m| m.contains(REFUSED)), "{out:?}");
     assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), before);
+}
+
+/// A Live Paint group renamed by a script stays one: its collections make nothing in it and the
+/// Live Paint commands take it, also after an object in it was sent to the back. Ungroup takes it
+/// apart, and the group it was in does not become a Live Paint group.
+#[test]
+fn a_renamed_live_paint_group_stays_one() {
+    use vectorcraft_tools::builder::is_live_paint;
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let g = s.execute("livePaint.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let live = |s: &Session, id: u64| is_live_paint(s.active().unwrap().doc.node(NodeId(id)).unwrap());
+    for name in ["Badge", ""] {
+        let out = log(
+            &mut s,
+            &format!(
+                "var d = app.activeDocument, g = d.pageItems[0], m = []; g.name = {}; vc.log(g.name);\
+                 var makes = [function () {{ g.pathItems.add(); }}, function () {{ g.pathItems.rectangle(10, 10, 5, 5); }},\
+                              function () {{ g.groupItems.add(); }}, function () {{ g.compoundPathItems.add(); }},\
+                              function () {{ g.placedItems.add(); }}];\
+                 for (var i = 0; i < makes.length; i++) {{ try {{ makes[i](); m.push('made'); }} catch (e) {{ m.push(e.message); }} }}\
+                 vc.log(m);",
+                json!(name)
+            ),
+        );
+        assert_eq!(out[0], json!(name));
+        assert_eq!(out[1], json!(vec!["Cannot add an object to a Live Paint group"; 5]), "{name}");
+        assert!(live(&s, g), "{name}");
+    }
+    let r = s.execute("livePaint.fill", &json!({"group": g, "point": [25, 40], "color": "#00ff00"}));
+    assert!(r.is_ok(), "{r:?}");
+    // Type drawn in the group and sent to the back, below the group's sources.
+    s.execute("object.isolate", &json!({"id": g})).unwrap();
+    let t = s.execute("text.create", &json!({"x": 20, "y": 20, "text": "Hi"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [t]})).unwrap();
+    s.execute("object.arrange.sendToBack", &json!({})).unwrap();
+    s.execute("object.exitIsolation", &json!({})).unwrap();
+    assert!(live(&s, g));
+    // Back to the default Gap Options, and renamed by either command from the default name.
+    for command in ["object.setProps", "layer.setProps"] {
+        s.execute("livePaint.gapOptions", &json!({"id": g, "detect": true})).unwrap();
+        s.execute("livePaint.gapOptions", &json!({"id": g, "detect": false})).unwrap();
+        assert!(live(&s, g), "{command}");
+        s.edit("default name", |d, _| {
+            let n = d.node_mut(NodeId(g)).unwrap();
+            n.name = Some("Live Paint Group".into());
+            n.extras_mut().live_paint_gaps = None;
+            Ok(())
+        })
+        .unwrap();
+        s.execute(command, &json!({"id": g, "name": "Badge"})).unwrap();
+        assert!(live(&s, g), "{command}");
+    }
+    // Expand keeps the name it was given.
+    s.execute("livePaint.expand", &json!({"ids": [g]})).unwrap();
+    assert!(!live(&s, g));
+    assert_eq!(s.active().unwrap().doc.node(NodeId(g)).unwrap().name.as_deref(), Some("Badge"));
+    s.execute("edit.undo", &json!({})).unwrap();
+    // Ungrouped inside a plain group.
+    let c = rect(&mut s, 300.0, 10.0, 5.0, 5.0);
+    s.execute("select.set", &json!({"ids": [g, c.0]})).unwrap();
+    let outer = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [g]})).unwrap();
+    s.execute("object.ungroup", &json!({})).unwrap();
+    assert!(s.active().unwrap().doc.node(NodeId(g)).is_none());
+    assert!(!live(&s, outer), "the group around it is a plain group");
 }
 
 #[test]
@@ -5801,6 +6083,20 @@ fn has_selected_artwork_checks_the_limit_only_for_art_it_adds() {
     assert!(e.contains("at most 10000"), "{e}");
 }
 
+/// Selecting a partly selected path whole adds no object, so a selection at the limit takes it.
+#[test]
+fn has_selected_artwork_completes_a_partly_selected_path_at_the_limit() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let a = rect(&mut s, 10.0, 20.0, 30.0, 40.0);
+    s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 1]]})).unwrap();
+    let n = crate::script::dom::MAX_LISTED;
+    s.active_mut().unwrap().selection.objects = vec![a; n];
+    run(&mut s, "app.activeDocument.layers[0].hasSelectedArtwork = true;").unwrap_or_else(|e| panic!("{e}"));
+    let sel = &s.active().unwrap().selection;
+    assert_eq!((sel.objects.len(), sel.anchors.len()), (n, 0));
+}
+
 #[test]
 fn has_selected_artwork_on_an_empty_layer_passes_a_full_selection() {
     let (mut s, a, _) = doc();
@@ -5874,16 +6170,17 @@ fn every_page_item_has_its_layer_and_members_check_this() {
 }
 
 /// A script that names each visible selected object after its place in `app.selection`, testing
-/// the members it uses with `hasOwnProperty` and `propertyIsEnumerable` first. A member that is not
-/// available yet, such as `isIsolated`, is read only when `hasOwnProperty` reports it, so it is
-/// never read.
+/// the members it uses with `hasOwnProperty` and `propertyIsEnumerable` first. The members of
+/// `later`, which a path and type do not have available yet, are read only when `hasOwnProperty`
+/// reports them, so they are never read.
 const NAME_PICKED: &str = "\
-    var picked = app.selection, k = picked.length, named = 0;\
+    var picked = app.selection, k = picked.length, named = 0, later = ['resolution', 'textSelection'];\
     if (!k) alert('Select something first.');\
     while (k--) {\
         var obj = picked[k];\
         var usable = obj.propertyIsEnumerable('name') && obj.hasOwnProperty('hidden') && !obj.hidden;\
-        if (obj.hasOwnProperty('isIsolated') && obj.isIsolated) usable = false;\
+        if (obj.hasOwnProperty('sliced') && obj.sliced) usable = false;\
+        for (var m = 0; m < later.length; m++) if (obj.hasOwnProperty(later[m]) && obj[later[m]]) usable = false;\
         if (usable) { obj.name = 'picked ' + k; named += 1; }\
     }\
     if (picked.length && named < picked.length) alert('Some objects were skipped.');";
@@ -5962,9 +6259,9 @@ fn page_items_report_their_available_members_as_their_own() {
          vc.log([p.hasOwnProperty('opacity'), p.hasOwnProperty('typename'), p.hasOwnProperty('duplicate'),\
            Object.prototype.hasOwnProperty.call(p, 'name'), p.propertyIsEnumerable('opacity'), d.hasOwnProperty('selection'),\
            app.hasOwnProperty('activeDocument')]);\
-         vc.log([p.hasOwnProperty('isIsolated'), p.hasOwnProperty('bringInPerspective'), d.hasOwnProperty('gradients'),\
+         vc.log([p.hasOwnProperty('resolution'), p.propertyIsEnumerable('resolution'), d.hasOwnProperty('patterns'),\
            p.hasOwnProperty('nosuch'), p.hasOwnProperty('hasOwnProperty'), p.hasOwnProperty('constructor')]);\
-         vc.log([keys.indexOf('opacity') >= 0, keys.indexOf('typename') >= 0, keys.indexOf('duplicate'), keys.indexOf('isIsolated')]);",
+         vc.log([keys.indexOf('opacity') >= 0, keys.indexOf('typename') >= 0, keys.indexOf('duplicate'), keys.indexOf('resolution')]);",
     );
     assert_eq!(out[0], json!([true, true, true, true, true, true, true]));
     // Members that are not available yet, unknown names and inherited ones are not the object's own.

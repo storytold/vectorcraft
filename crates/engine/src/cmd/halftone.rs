@@ -87,7 +87,7 @@ pub(crate) fn inks_param(id: &str, p: &Value) -> Result<[Ink; 4]> {
 fn own_nodes(d: &mut Document, nodes: Vec<Node>) -> Vec<Arc<Node>> {
     let mut out = vec![];
     for mut n in nodes {
-        n.id = d.alloc_id();
+        d.set_fresh_id(&mut n);
         if let Some(ch) = n.children_mut() {
             let members = std::mem::take(ch).into_iter().map(Arc::unwrap_or_clone).collect();
             *ch = own_nodes(d, members);

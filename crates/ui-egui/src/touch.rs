@@ -2,7 +2,8 @@
 //! two fingers undoes, one with three redoes. In the Touch workspace a tap with two fingers
 //! switches between selection and drawing modes instead ([`TOGGLE_MODE`]).
 //!
-//! The canvas recognizes the taps (`CanvasOutput::multi_tap`); [`tap_command`] names the command.
+//! The canvas recognizes the taps (`CanvasOutput::multi_tap`); [`tap_command`] names the command. A finger or pen
+//! held still opens the Context widget or the context menu (`canvas::context_widget`).
 //!
 //! Where the platform tells a pen from a finger (the web shell reads Pointer Events: an iPad with
 //! an Apple Pencil), it says which drives the pointer ([`set_source`]). Once a pen has been seen in this session,

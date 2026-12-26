@@ -5,7 +5,8 @@
 //! artboard first), deletes, or opens Rearrange All Artboards; a row dropped on New Artboard duplicates its
 //! artboard (with its art when the Artboard tool's Move/Copy Artwork with Artboard is on). The highlighted
 //! row is the active artboard, the one the status bar's navigator shows and Fit Artboard in Window fits:
-//! clicking a row makes it active, double-clicking its number also fits it in the window. Shift-click selects
+//! clicking a row makes it active, double-clicking its number also fits it in the window. With the preference
+//! `artboardsPanelSelectsTool` on, a plain click also chooses the Artboard tool (#14251). Shift-click selects
 //! a range of artboards and Ctrl/Cmd-click adds or removes one, with any tool: another tool gives way to the
 //! Artboard tool first (#5698). The options icon at a row's right end opens Artboard Options: a click on the
 //! active artboard's icon, or a double-click on another row's icon. The lock left of it shows on a locked
@@ -15,7 +16,8 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use craft::behavior::{EditEvent, IconId, Selection, SelectionChange};
+use craft::behavior::press::MAX_CLICK_TIME;
+use craft::behavior::{EditEvent, IconId, PointerButton, Selection, SelectionChange};
 use craft::pages::ui::list::{PageList, PageListEvent, PageListRow};
 use craft::ui::buttons::IconButton;
 use craft::ui::choice::Checkbox;
@@ -23,8 +25,10 @@ use craft::ui::contract::{Bind, Entry, Outcome as _, Props as _, Show as _, Show
 use craft::ui::display::Divider;
 use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
+use craft::ui::list::TrailingPart;
 use craft::ui::menu::{Menu, PanelRow};
 use craft::ui::runtime::commands::{CommandState, CommandStates};
+use craft::ui::runtime::{keys, pointer};
 use craft::ui::text::TextField;
 use craft_geom::Rect;
 use egui::Ui;
@@ -49,6 +53,21 @@ pub struct ArtboardsUi {
     pub focused_pass: Option<(egui::ViewportId, u64)>,
     /// The row whose context menu is open.
     pub menu: Option<usize>,
+    /// The row a plain press landed on, until its release: with the preference
+    /// `artboardsPanelSelectsTool` on, the click then chooses the Artboard tool ([`clicked_row`]).
+    pressed: Option<RowPress>,
+}
+
+/// A press on a row of the list ([`ArtboardsUi::pressed`]).
+#[derive(Clone, Copy, Debug)]
+struct RowPress {
+    /// The uid of the document the row belongs to.
+    uid: u64,
+    row: usize,
+    /// Where the press started, in screen points.
+    origin: egui::Pos2,
+    /// When the press started, in seconds of the pass clock.
+    time: f64,
 }
 
 /// The Artboard tool's Move Artwork with Artboard and Scale Artwork with Artboard options (#602) as
@@ -576,9 +595,81 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         app.ui.artboards_ui.anchor = Some((uid, row));
     }
     let response = output.response;
+    let clicked = clicked_row(app, ui.ctx(), response.id, uid, &output.events);
     apply(app, output.events);
+    if let Some(row) = clicked {
+        choose_tool_for(app, row);
+    }
     if app.ui.artboards_ui.menu.is_some() {
         row_menu(app, ui, &response);
+    }
+}
+
+/// The row of document `uid` whose plain click ended in this pass, with the preference
+/// `artboardsPanelSelectsTool` on. A press makes its row active at once ([`PageListEvent::Go`]), as an arrow
+/// key, a right-click and a press on a row's icons do, so the click is told apart here: a primary press with no
+/// modifier on the row and not on its lock or options icon, released where it went down before the list starts to drag
+/// a held row, that opened no menu and that Escape did not cancel. `list` is the id of the list's panel.
+fn clicked_row(app: &mut VectorcraftApp, ctx: &egui::Context, list: egui::Id, uid: u64, events: &[PageListEvent]) -> Option<usize> {
+    if !app.session.prefs.artboards_panel_selects_tool {
+        app.ui.artboards_ui.pressed = None;
+        return None;
+    }
+    // A measuring run of the panel reports no events and must not end the press.
+    if craft::ui::runtime::measure::active(ctx) {
+        return None;
+    }
+    let starts = pointer::press_state(ctx).press.is_some();
+    if !starts && app.ui.artboards_ui.pressed.is_none() {
+        return None;
+    }
+    let frame = pointer::frame(ctx);
+    // A press is the last button event of its pass, so a release in this pass ends the press before it.
+    let up = frame.release == Some(PointerButton::Primary);
+    let held = pointer::held_press_in(ctx, list).is_some();
+    let menu = events.iter().any(|event| matches!(event, PageListEvent::ContextMenu(_)));
+    // Escape or the window losing focus ends the press without a click, also in the frame that brings its release. The
+    // key stage takes an Escape out of egui's events, so it is read from there.
+    let canceled = !keys::escape_places(ctx).is_empty() || ctx.input(|i| i.raw.events.contains(&egui::Event::WindowFocused(false)));
+    // Where the pointer went while the button was down, and where the button came up: a pointer that moves away and back
+    // drags the row, and it may move on after the release.
+    let mut path: Vec<egui::Pos2> = ctx.input(|i| {
+        let ends = |event: &egui::Event| matches!(event, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. });
+        let moved = |event: &egui::Event| if let egui::Event::PointerMoved(at) = event { Some(*at) } else { None };
+        i.raw.events.iter().take_while(|event| !ends(event)).filter_map(moved).collect()
+    });
+    path.extend(if up { frame.pick_pos } else { frame.pos });
+    let open = app.ui.artboards_ui.pressed.take().filter(|press| {
+        // The list starts dragging a row held this long, moved or not.
+        let brief = frame.time - press.time <= MAX_CLICK_TIME;
+        let still = path.iter().all(|at| at.distance(press.origin) <= frame.slop);
+        press.uid == uid && brief && still && !menu && !canceled
+    });
+    if starts {
+        // Every icon at a row's end is a trailing part, whatever its number.
+        let icon = TrailingPart::new(0).part().key;
+        let plain = frame.press.filter(|press| {
+            press.button == PointerButton::Primary
+                && frame.press_mods.is_none_or(|mods| mods.is_none())
+                && pointer::press_winner_at(ctx, press.origin).is_none_or(|(_, part)| part.is_none_or(|part| part.key != icon))
+        });
+        let row = events.iter().find_map(|event| if let PageListEvent::Go(row) = event { Some(*row) } else { None });
+        app.ui.artboards_ui.pressed =
+            plain.filter(|_| held).zip(row).map(|(press, row)| RowPress { uid, row, origin: press.origin, time: press.time });
+    } else if !up && held {
+        app.ui.artboards_ui.pressed = open;
+    }
+    open.filter(|_| up).map(|press| press.row)
+}
+
+/// Choose the Artboard tool on the active artboard `row`, whose row was clicked. A locked artboard keeps the tool in
+/// use, as a click on its name on the canvas does.
+fn choose_tool_for(app: &mut VectorcraftApp, row: usize) {
+    let Some(boards) = app.session.active().map(|st| &st.doc.artboards) else { return };
+    let unlocked = boards.get(row).is_some_and(|board| !board.locked);
+    let n = boards.len();
+    if unlocked && selected(app, n) == row {
+        use_artboard_tool(app);
     }
 }
 

@@ -161,6 +161,11 @@ pub(crate) struct ColorOut {
     tagged_pixels: OnceLock<Option<Pixels>>,
     /// The CMYK image transform, built when the first CMYK image needs it.
     cmyk_pixels: OnceLock<Option<CmykPixels>>,
+    /// CMYK images without a profile, or with the destination's, are separated again although CMYK
+    /// numbers are kept ([`Self::separate_images`]).
+    separates_cmyk_images: bool,
+    /// The transform of those images ([`Self::separated_cmyk_pixels`]).
+    separated_cmyk_pixels: OnceLock<Option<CmykPixels>>,
     /// What the CMYK profiles that images carry make of their inks, for a CMYK destination whose
     /// numbers are kept ([`Self::recode_cmyk_image`]). Each result is made on demand.
     own_cmyk_pixels: ByProfile<OwnCmyk>,
@@ -214,6 +219,8 @@ impl Default for ColorOut {
             pixels: OnceLock::new(),
             tagged_pixels: OnceLock::new(),
             cmyk_pixels: OnceLock::new(),
+            separates_cmyk_images: false,
+            separated_cmyk_pixels: OnceLock::new(),
             own_cmyk_pixels: Mutex::default(),
             intent_press: Mutex::default(),
             intent,
@@ -451,6 +458,12 @@ impl ColorOut {
         }
     }
 
+    /// Color `c` in the inks of the document's CMYK space (a gray is black ink).
+    pub(crate) fn in_inks(&self, c: &Color, intent: Intent) -> Color {
+        let [c, m, y, k] = self.source.to_cmyk(c, intent);
+        Color::Cmyk { c, m, y, k }
+    }
+
     /// Color `c`, as [`Self::color`] gives it (with the same `convert`), in the RGB that writes
     /// among the RGB colors beside it: sRGB when those are tagged with it, else the destination's
     /// or the source's own numbers.
@@ -558,9 +571,26 @@ impl ColorOut {
             .as_ref()
     }
 
+    /// Convert images as a separations job does whose other colors are in its inks already: with its
+    /// intent, and with `cmyk` (no Preserve CMYK Numbers) CMYK images without a profile, or with the
+    /// destination's, too.
+    pub(crate) fn separate_images(&mut self, intent: Intent, cmyk: bool) {
+        self.intent = intent;
+        self.separates_cmyk_images = cmyk;
+    }
+
+    /// Whether CMYK images are separated again although CMYK numbers are kept
+    /// ([`Self::separate_images`]).
+    pub(crate) fn separates_cmyk_images(&self) -> bool {
+        self.separates_cmyk_images
+    }
+
     /// Recode both plain and masked CMYK images. When the destination keeps CMYK numbers, convert
-    /// images with a different embedded profile using the selected intent. A failed transform or
-    /// invalid profile keeps the samples and adds a warning if the image is written.
+    /// images with a different embedded profile using the selected intent, and separate the others
+    /// again after [`Self::separate_images`] asked for it, except those that hold the plates of
+    /// their file and, with `keep_inks`, those of opacity mask art. A failed transform or invalid
+    /// profile keeps the samples and adds a warning if the image is written. An image to convert
+    /// whose inks can't be read is left out ([`crate::images::Recoded::unconverted`]).
     pub(crate) fn recode_cmyk_image(
         &self,
         blob: &vectorcraft_doc::ImageBlob,
@@ -568,6 +598,7 @@ impl ColorOut {
         compression: &crate::CompressionSettings,
         interpolate: bool,
         alpha: Option<Vec<u8>>,
+        keep_inks: bool,
     ) -> crate::images::Recoded {
         use crate::images::{CmykTag, SourceProfiles};
         let preserve = self.dest.as_ref().filter(|d| d.keep && d.model == Model::Cmyk);
@@ -578,7 +609,9 @@ impl ColorOut {
             (Some(d), Some(icc)) => self.profile_cmyk_pixels(d, icc),
             _ => Ok(None),
         };
-        let cmyk = shared.or(own.as_ref().ok().and_then(Option::as_deref));
+        let separate = self.separates_cmyk_images && !keep_inks && own.is_ok() && !malformed && !blob.is_separated();
+        let separated = if separate { self.separated_cmyk_pixels() } else { None };
+        let cmyk = shared.or(own.as_ref().ok().and_then(Option::as_deref)).or(separated);
         let tag = self.cmyk_tag(icc.as_deref());
         let profile_lost = own.is_err() && matches!(tag, CmykTag::Profile(icc) if !supports_image_icc(self.compatibility, icc));
         let tag = if malformed || profile_lost { CmykTag::Removed } else { tag };
@@ -651,32 +684,21 @@ impl ColorOut {
             .as_ref()
     }
 
-    /// The embedded profile's transform to the destination, through ProPhoto RGB. Cache available
-    /// transforms, failures, and profiles of the destination's press, which need no transform.
-    fn profile_cmyk_pixels(&self, d: &Dest, icc: &[u8]) -> Result<Option<Arc<CmykPixels>>, &'static str> {
-        let dest_icc = d.cms.cmyk_icc_bytes().map_err(|_| CMYK_PROFILE_UNUSED)?;
-        if &*dest_icc == icc {
-            return Ok(None);
-        }
-        // Each table uses about 1.3 MiB.
-        let own = by_profile(&self.own_cmyk_pixels, icc, || {
-            if cms::same_cmyk_profile(icc, &dest_icc) {
-                return OwnCmyk::SamePress;
-            }
-            self.build_profile_cmyk_pixels(icc, &dest_icc).map_or(OwnCmyk::Failed, OwnCmyk::Converted)
-        });
-        match own {
-            OwnCmyk::SamePress => Ok(None),
-            OwnCmyk::Converted(pixels) => Ok(Some(pixels)),
-            OwnCmyk::Failed => Err(CMYK_PROFILE_UNUSED),
-        }
+    /// How ink amounts are separated again for the CMYK destination, from their appearance in its
+    /// profile, as a CMYK color of a separations job without Preserve CMYK Numbers is; `None`
+    /// without a CMYK destination.
+    fn separated_cmyk_pixels(&self) -> Option<&CmykPixels> {
+        self.separated_cmyk_pixels
+            .get_or_init(|| {
+                let d = self.dest.as_ref().filter(|d| d.model == Model::Cmyk)?;
+                Some(separated_again(&d.cms, self.intent))
+            })
+            .as_ref()
     }
 
-    fn build_profile_cmyk_pixels(&self, source: &[u8], dest: &[u8]) -> Option<Arc<CmykPixels>> {
-        let from = self.source.with_cmyk_icc(source).ok()?;
-        let to = self.source.with_cmyk_icc(dest).ok()?;
-        let lut = from.cmyk_icc_lut(&to, self.intent)?;
-        Some(Arc::new(CmykPixels { lut, cmyk: true }))
+    /// [`from_own_profile`] to the destination.
+    fn profile_cmyk_pixels(&self, d: &Dest, icc: &[u8]) -> Result<Option<Arc<CmykPixels>>, &'static str> {
+        from_own_profile(&self.own_cmyk_pixels, &self.source, &d.cms, icc, self.intent)
     }
 
     /// `pdf` with the output intent and Trapped entries, and a PDF/X file's identification
@@ -932,6 +954,87 @@ impl CmykPixels {
             out.extend_from_slice(v.get(..n).unwrap_or_default());
         }
         (out, if self.cmyk { ImageColorspace::Cmyk } else { ImageColorspace::Rgb })
+    }
+}
+
+/// Ink amounts separated again in the CMYK space of `cms`, from their appearance in it.
+fn separated_again(cms: &Cms, intent: Intent) -> CmykPixels {
+    let lut = CmykLut::build(|[c, m, y, k]| cms.lab_to_cmyk(cms.lab(&Color::Cmyk { c, m, y, k }), intent));
+    CmykPixels { lut, cmyk: true }
+}
+
+/// The transform from the CMYK profile `icc` of an image to the CMYK space of `dest`, through
+/// ProPhoto RGB with the settings of `source`; `None` when `icc` is the profile of the same press.
+/// `cache` keeps transforms, failures and profiles that need no transform.
+fn from_own_profile(
+    cache: &ByProfile<OwnCmyk>,
+    source: &Cms,
+    dest: &Cms,
+    icc: &[u8],
+    intent: Intent,
+) -> Result<Option<Arc<CmykPixels>>, &'static str> {
+    let dest_icc = dest.cmyk_icc_bytes().map_err(|_| CMYK_PROFILE_UNUSED)?;
+    if &*dest_icc == icc {
+        return Ok(None);
+    }
+    let build = || {
+        let from = source.with_cmyk_icc(icc).ok()?;
+        let to = source.with_cmyk_icc(&dest_icc).ok()?;
+        Some(Arc::new(CmykPixels { lut: from.cmyk_icc_lut(&to, intent)?, cmyk: true }))
+    };
+    // Each table uses about 1.3 MiB.
+    let own = by_profile(cache, icc, || {
+        if cms::same_cmyk_profile(icc, &dest_icc) { OwnCmyk::SamePress } else { build().map_or(OwnCmyk::Failed, OwnCmyk::Converted) }
+    });
+    match own {
+        OwnCmyk::SamePress => Ok(None),
+        OwnCmyk::Converted(pixels) => Ok(Some(pixels)),
+        OwnCmyk::Failed => Err(CMYK_PROFILE_UNUSED),
+    }
+}
+
+/// The ink amounts that a separations job prints CMYK images in: those the images hold, converted
+/// from another CMYK profile that an image carries, and without Preserve CMYK Numbers separated
+/// again as a CMYK color is.
+pub struct CmykImages {
+    cms: Arc<Cms>,
+    intent: Intent,
+    /// Preserve CMYK Numbers is off.
+    separate: bool,
+    separated: OnceLock<CmykPixels>,
+    own: ByProfile<OwnCmyk>,
+}
+
+impl CmykImages {
+    /// Images printed in the CMYK space of `cms`, separated again when `separate` is true.
+    pub fn new(cms: Arc<Cms>, intent: Intent, separate: bool) -> Self {
+        Self { cms, intent, separate, separated: OnceLock::new(), own: Mutex::default() }
+    }
+
+    /// The inks that `blob` prints in, and the warning ([`CMYK_PROFILE_UNUSED`]) when it holds a
+    /// profile that can't be used, which keeps its amounts. So does an image that holds the plates
+    /// of its file. `None` for an image that holds no ink amounts or whose amounts can't be read
+    /// ([`vectorcraft_doc::ImageBlob::cmyk`]), and for one with transparency.
+    pub fn read(&self, blob: &vectorcraft_doc::ImageBlob) -> Option<(vectorcraft_doc::cmyk::Inks, Option<&'static str>)> {
+        // A TIFF can name its alpha after other extra samples, which `is_cmyk` doesn't look at.
+        if !blob.is_cmyk() || !matches!(vectorcraft_doc::cmyk::extra_samples_tiff_inks(&blob.bytes), Ok(None)) {
+            return None;
+        }
+        let mut inks = blob.cmyk()?;
+        let own = match crate::images::cmyk_icc(blob) {
+            Some(icc) => from_own_profile(&self.own, &self.cms, &self.cms, &icc, self.intent),
+            None if crate::images::declares_icc(blob) => Err(CMYK_PROFILE_UNUSED),
+            None => Ok(None),
+        };
+        let pixels = match &own {
+            Ok(Some(pixels)) => Some(&**pixels),
+            Ok(None) if self.separate && !blob.is_separated() => Some(self.separated.get_or_init(|| separated_again(&self.cms, self.intent))),
+            _ => None,
+        };
+        if let Some(pixels) = pixels {
+            (inks.data, _) = pixels.convert(&inks.data);
+        }
+        Some((inks, own.err()))
     }
 }
 

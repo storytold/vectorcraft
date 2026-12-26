@@ -693,6 +693,7 @@ fn export_selection_keeps_the_effects_in_the_crop() {
         // 2 pt past the square's stroke, on the right.
         assert!(img.get_pixel((122.5 - b[0]) as u32, h / 2)[3] > 0, "{effect}: the effect is in the image");
         let edge = (0..w).flat_map(|x| [(x, 0), (x, h - 1)]).chain((0..h).flat_map(|y| [(0, y), (w - 1, y)]));
+        // test-lint: allow all-unguarded the pixel read above shows the image has an edge
         assert!(edge.into_iter().all(|(x, y)| img.get_pixel(x, y)[3] == 0), "{effect}: nothing is cut off at the image's edge");
         let art = s.execute("document.export", &json!({"format": "png", "useArtboards": false, "background": "transparent"})).unwrap();
         assert!(png(&art) == img, "{effect}: the same image as the art's bounds");
@@ -787,7 +788,7 @@ fn the_arts_bounds_take_in_the_shadow_of_a_group_and_of_type() {
         } else {
             s.execute("text.create", &json!({"x": 100, "y": 120, "text": "Hill"})).unwrap()["id"].as_u64().unwrap()
         };
-        let plain = s.doc().unwrap().doc.node(NodeId(id)).unwrap().visual_bounds().unwrap();
+        let plain = vectorcraft_render::encode::art_bounds(&s.doc().unwrap().doc).unwrap();
         s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "ids": [id], "params": {"x": 8, "y": 0, "blur": 0}})).unwrap();
         s.execute("select.set", &json!({"ids": [id]})).unwrap();
         let png = |v: &serde_json::Value| {
@@ -823,15 +824,20 @@ fn the_arts_bounds_take_in_the_shadow_of_a_group_and_of_type() {
     }
 }
 
-/// The crop of a brushed path is its visual bounds, with no room added for brush art.
+/// The crop of a brushed path is the brush art it draws: the 3 pt nib paints 1.5 pt past the path of
+/// a 1 pt stroke.
 #[test]
-fn export_selection_crops_a_brushed_path_to_its_visual_bounds() {
+fn export_selection_crops_a_brushed_path_to_its_brush_art() {
     let mut s = session();
-    let id = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
-    s.execute("brush.apply", &json!({"name": "Charcoal"})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 20, "height": 20})).unwrap()["id"].clone();
+    s.execute("brush.apply", &json!({"name": "3 pt. Round"})).unwrap();
+    s.execute("stroke.set", &json!({"ids": [id], "weight": 1})).unwrap();
     let v = s.execute("document.exportSelection", &json!({"format": "png"})).unwrap();
-    let b = s.doc().unwrap().doc.node(NodeId(id)).unwrap().visual_bounds().unwrap();
-    assert_eq!(v["bounds"], json!([b.x0, b.y0, b.width(), b.height()]), "{v}");
+    let b: Vec<f64> = v["bounds"].as_array().unwrap().iter().map(|n| n.as_f64().unwrap()).collect();
+    assert_eq!(b.len(), 4, "{v}");
+    for (got, want) in b.iter().zip([98.5, 98.5, 23.0, 23.0]) {
+        assert!((got - want).abs() < 0.1, "{v}");
+    }
 }
 
 /// A selection export reports the encoder's warnings like a whole-document export, and an empty

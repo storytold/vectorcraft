@@ -3,8 +3,10 @@
 //! CMYK images are drawn from their inks, and an image without a usable gray or RGB profile keeps
 //! its samples as they are.
 
+use std::sync::Arc;
+
 use image::DynamicImage;
-use vectorcraft_color::cms::{IccProfile, Intent};
+use vectorcraft_color::cms::{Cms, IccProfile, Intent};
 
 /// The converter processes this many pixels at a time.
 const RUN: usize = 4096;
@@ -31,10 +33,32 @@ pub fn source_profile(icc: Option<&[u8]>, color: bool) -> Option<IccProfile> {
     (!is_srgb(icc, &profile, color)).then_some(profile)
 }
 
+/// The profile gray (`color` false) or RGB samples are in: `icc` when it is one [`source_profile`]
+/// can read, an sRGB one included.
+pub fn sample_profile(icc: Option<&[u8]>, color: bool) -> Option<IccProfile> {
+    read_profile(icc, color).map(|(_, profile)| profile)
+}
+
+/// Whether RGB samples can be stored as they are beside `icc`, which `profile` was read from: a
+/// well-formed RGB profile an image can be tagged with ([`crate::cmyk::valid_icc`]) that converts
+/// with the relative colorimetric intent, as the image's readers convert it.
+pub fn carries_rgb(icc: &[u8], profile: &IccProfile) -> bool {
+    crate::cmyk::valid_icc(icc, *b"RGB ") && profile.to_srgb(&[1.0; 3], Intent::RelativeColorimetric).is_some()
+}
+
 fn read_profile(icc: Option<&[u8]>, color: bool) -> Option<(&[u8], IccProfile)> {
     let space = if color { *b"RGB " } else { *b"GRAY" };
     let icc = icc.filter(|icc| crate::cmyk::valid_icc(icc, space))?;
     Some((icc, IccProfile::from_bytes(None, icc).ok()?))
+}
+
+/// The color settings that turn the inks of a file into RGB: the active ones, with `icc`, the
+/// profile the file embeds, as their CMYK space when it is a well-formed CMYK profile
+/// ([`crate::cmyk::valid_icc`]) with a usable transform. The active ones alone otherwise.
+pub fn cmyk_source(icc: Option<&[u8]>) -> Arc<Cms> {
+    let active = vectorcraft_color::cms::active();
+    let own = icc.filter(|icc| crate::cmyk::valid_icc(icc, *b"CMYK")).and_then(|icc| active.with_cmyk_icc(icc).ok());
+    own.map_or(active, Arc::new)
 }
 
 /// How image-derived artwork reads RGB or gray samples in the active document. A matching
@@ -60,6 +84,11 @@ impl SampleProfile {
     /// Whether the source has a nonmatching profile that needs display conversion.
     pub fn needs_conversion(&self) -> bool {
         self.source.is_some()
+    }
+
+    /// The profile the samples are converted from to sRGB, when they need it.
+    pub fn into_source(self) -> Option<IccProfile> {
+        self.source
     }
 
     /// Convert a bounded run in place, keeping its alpha. If no transform is available, the
@@ -116,6 +145,20 @@ pub fn in_srgb(mut img: DynamicImage, icc: Option<&[u8]>) -> DynamicImage {
         convert_image(&mut img, &profile);
     }
     img
+}
+
+/// Decoded image `img` as straight 8-bit RGBA in sRGB, its gray or RGB samples converted from the
+/// ICC profile it carries by the rules of [`in_srgb`].
+pub fn shown_rgba8(img: &craft_image_codecs::Image) -> Vec<u8> {
+    use craft_image_codecs::ChannelLayout;
+
+    let gray = matches!(img.layout(), ChannelLayout::Gray | ChannelLayout::GrayA);
+    let mut rgba = img.to_rgba8();
+    if let Some(profile) = source_profile(img.icc.as_deref(), !gray) {
+        // A failed conversion fails on its first run, before any sample changed.
+        let _converted = rgba_in_srgb(rgba.as_chunks_mut::<4>().0, &profile, gray, &mut Scratch::default());
+    }
+    rgba
 }
 
 /// Converts an image in place using the same rules as [`in_srgb`].
@@ -218,6 +261,33 @@ mod tests {
         assert!(source_profile(Some(&srgb), true).is_none(), "sRGB");
         let wide = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
         assert!(source_profile(Some(&wide), true).is_some(), "wide-gamut RGB");
+    }
+
+    /// Only a well-formed RGB profile is stored beside RGB samples.
+    #[test]
+    fn rgb_samples_are_stored_beside_an_rgb_profile_alone() {
+        let carried = |icc: &[u8]| carries_rgb(icc, &IccProfile::from_bytes(None, icc).unwrap());
+        let wide = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+        assert!(carried(&wide) && carried(&cms::icc_bytes(cms::SRGB).unwrap()));
+        assert!(!carried(&cms::icc_bytes(cms::GRAY).unwrap()), "gray");
+        // Bytes past the size the header declares.
+        assert!(!carries_rgb(&[&wide[..], &[0; 4]].concat(), &IccProfile::from_bytes(None, &wide).unwrap()), "padded");
+    }
+
+    /// The pixels an image shows are converted from its profile, their alpha kept, and are its
+    /// numbers without one.
+    #[test]
+    fn shown_pixels_are_converted_from_the_embedded_profile() {
+        use craft_image_codecs::{ChannelLayout, Image};
+        let numbers = vec![200u8, 40, 90, 128, 255, 255, 255, 0];
+        let img = Image::from_u8(2, 1, ChannelLayout::Rgba, numbers.clone()).unwrap();
+        assert_eq!(shown_rgba8(&img), numbers);
+        let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+        let shown = shown_rgba8(&img.with_icc(Some(icc.clone())));
+        let rgba = image::RgbaImage::from_raw(2, 1, numbers.clone()).unwrap();
+        assert_eq!(shown, in_srgb(DynamicImage::ImageRgba8(rgba), Some(&icc)).into_bytes());
+        assert_ne!(shown[..3], numbers[..3]);
+        assert_eq!((shown[3], shown[7]), (128, 0));
     }
 
     /// A profile with a lookup-table tag is not taken as sRGB, though its curves match sRGB's.

@@ -1,7 +1,8 @@
 //! Dynamic symbols (#4938): an instance changes the appearance of objects in its symbol's art and
 //! stays linked; editing the symbol keeps those changes, Reset and Break Link handle them. Direct
 //! Selection picks one path, compound path or type object of an instance's art, and Fill, Stroke,
-//! opacity and blend change it for that instance.
+//! opacity and blend change it for that instance. Replace Symbol replaces a symbol nested in the art
+//! for one instance.
 
 use craft_geom::Rect;
 use serde_json::{Value, json};
@@ -1036,7 +1037,7 @@ fn image_symbol(s: &mut Session) -> (NodeId, Value) {
 }
 
 #[test]
-fn only_paths_compound_paths_and_type_of_the_art_are_picked() {
+fn only_paths_compound_paths_type_and_nested_instances_of_the_art_are_picked() {
     let mut s = session();
     // A compound path, type, a blend and a static symbol's instance beside a path, in a group.
     let (a, b) = (square(&mut s, 10.0), square(&mut s, 20.0));
@@ -1064,11 +1065,17 @@ fn only_paths_compound_paths_and_type_of_the_art_are_picked() {
     assert_eq!(overrides(&s, inst), 3);
     let undo = undo_steps(&s);
     s.execute("select.none", &json!({})).unwrap();
-    for path in [json!([]), json!([group]), json!([blend]), json!([inner])] {
+    for path in [json!([]), json!([group]), json!([blend])] {
         let e = s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": path})).unwrap_err().to_string();
         assert!(e.contains(REFUSED), "{path}: {e}");
     }
     assert!(s.doc().unwrap().selection.symbol_part.is_none(), "nothing is picked");
+    // The nested instance is picked for Replace Symbol, and takes no fill or stroke.
+    s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": [inner]})).unwrap();
+    for cmd in ["paint.setFill", "paint.setStroke"] {
+        let e = s.execute(cmd, &json!({"color": "#ff0000"})).unwrap_err().to_string();
+        assert!(e.contains(REFUSED), "{cmd}: {e}");
+    }
     assert_eq!((overrides(&s, inst), undo_steps(&s)), (3, undo), "nothing changes");
 }
 
@@ -1825,4 +1832,730 @@ fn a_replace_that_finishes_after_an_object_was_picked_selects_the_instance_again
     assert!(s.doc().unwrap().doc.node(inst).is_none());
     let last: Vec<_> = s.journal.iter().rev().take(2).rev().map(|(id, _)| id.clone()).collect();
     assert_eq!(last, ["select.set", "file.place"]);
+}
+
+/// Dynamic symbol "Card" of an instance of "Dot" (a blue 40 pt square, x 10..50) and a blue square
+/// (x 60..100), with an unplaced symbol "Star" (a red 20 pt square): Card's instance in place, y
+/// 10..50, and a second one below it, y 60..100. The nested Dot is at path `[0]`.
+fn card(s: &mut Session) -> (NodeId, NodeId) {
+    let star = id(&s.execute("shape.rectangle", &json!({"x": 150, "y": 10, "width": 20, "height": 20})).unwrap());
+    s.execute("paint.setFill", &json!({"ids": [star.0], "color": "#ff0000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [star.0], "none": true})).unwrap();
+    let star = id(&s.execute("symbol.new", &json!({"name": "Star", "ids": [star.0]})).unwrap());
+    s.execute("edit.clear", &json!({"ids": [star.0]})).unwrap();
+    let a = square(s, 10.0);
+    let dot = id(&s.execute("symbol.new", &json!({"name": "Dot", "ids": [a.0]})).unwrap());
+    let b = square(s, 60.0);
+    let inst = id(&s.execute("symbol.new", &json!({"name": "Card", "ids": [dot.0, b.0], "type": "dynamic"})).unwrap());
+    let other = id(&s.execute("symbol.place", &json!({"name": "Card", "x": 55, "y": 80})).unwrap());
+    (inst, other)
+}
+
+/// The names `symbol.list` lists, and how many instances it counts for Card.
+fn listed(s: &mut Session) -> (Vec<String>, Value) {
+    let list = s.execute("symbol.list", &json!({})).unwrap()["symbols"].as_array().unwrap().clone();
+    let card = list.iter().find(|y| y["type"] == "dynamic").map_or(Value::Null, |y| y["instances"].clone());
+    (list.iter().map(|y| y["name"].as_str().unwrap().to_string()).collect(), card)
+}
+
+/// The names of the document's symbols, the variants that the Symbols panel leaves out included.
+fn symbols(s: &Session) -> Vec<String> {
+    s.doc().unwrap().doc.symbols.iter().map(|y| y.name.clone()).collect()
+}
+
+/// Replace Symbol with a path replaces the symbol nested in one instance's art, at the new symbol's
+/// own size in the same place: the other instance, the symbol and the Symbols panel's list stay as
+/// they are, the SVG export and the bounds follow, and Reset and Undo bring the nested symbol back.
+#[test]
+fn a_nested_symbol_is_replaced_for_one_instance_alone_and_reset_brings_it_back() {
+    let mut s = session();
+    let (inst, other) = card(&mut s);
+    let before = page(&s);
+    let bounds = |s: &Session| s.doc().unwrap().doc.bounds_of(&[inst], true).unwrap();
+    assert_eq!((pixel(&s, 30, 30), pixel(&s, 30, 80)), (BLUE, BLUE));
+    assert!((bounds(&s).x0 - 10.0).abs() < 1e-6);
+    let undo = undo_steps(&s);
+    s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
+    assert_eq!(undo_steps(&s), undo + 1, "one undo step");
+    assert!(matches!(node(&s, inst).kind, NodeKind::SymbolInstance { .. }), "still an instance");
+    assert_eq!(pixel(&s, 30, 30), RED, "Star in Dot's place");
+    assert_ne!(pixel(&s, 13, 30), BLUE, "at Star's own size");
+    assert_eq!(pixel(&s, 80, 30), BLUE, "the rest of the art stays");
+    assert_eq!(pixel(&s, 30, 80), BLUE, "the other instance keeps Dot");
+    assert!((bounds(&s).x0 - 20.0).abs() < 1e-6, "the bounds are the replacement's: {:?}", bounds(&s));
+    assert_eq!(listed(&mut s), (["Star", "Dot", "Card"].map(String::from).to_vec(), json!(2)));
+    assert_eq!(s.execute("symbol.unused", &json!({})).unwrap()["names"], json!([]), "Star is used now");
+    let svg = s.execute("document.export", &json!({"format": "svg"})).unwrap();
+    let svg = String::from_utf8(vectorcraft_format::base64_decode(svg["dataBase64"].as_str().unwrap()).unwrap()).unwrap();
+    assert!(svg.to_ascii_lowercase().contains("#ff0000") || svg.contains("rgb(255,0,0)"), "{svg}");
+    // The same replacement again records nothing, for this instance or a second one with it.
+    let undo = undo_steps(&s);
+    s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
+    assert_eq!(undo_steps(&s), undo, "no undo step");
+    s.execute("symbol.replace", &json!({"name": "Star", "ids": [other.0], "path": [0]})).unwrap();
+    assert_eq!(pixel(&s, 30, 80), RED);
+    assert_eq!(s.doc().unwrap().doc.symbols.len(), 4, "both instances share one variant of Card");
+    // A saved document keeps the replacement and the list.
+    let doc = &s.doc().unwrap().doc;
+    let back = vectorcraft_format::load(&vectorcraft_format::save(doc, false)).unwrap();
+    assert_eq!(back.symbol_variants(), doc.symbol_variants());
+    assert_eq!(back.listed_symbols().count(), 3);
+    let r = s.execute("symbol.instance.reset", &json!({"ids": [inst.0, other.0]})).unwrap();
+    assert_eq!(r["ids"], json!([inst.0, other.0]));
+    assert_eq!(page(&s), before);
+    assert_eq!(s.doc().unwrap().doc.symbols.len(), 3, "the variant goes with its last instance");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((pixel(&s, 30, 30), pixel(&s, 30, 80)), (RED, RED));
+}
+
+/// A Direct Selection click selects the nested instance, and Replace Symbol without `ids`, `id` or
+/// `path` then replaces it alone; the nested instance's own symbol takes the replacement back. An
+/// appearance change of another object of the art stays through both.
+#[test]
+fn replace_symbol_replaces_the_nested_instance_selected_with_direct_selection() {
+    let mut s = session();
+    let (inst, _) = card(&mut s);
+    s.execute("symbol.instance.setAppearance", &json!({"id": inst.0, "path": [1], "fill": "#ff0000"})).unwrap();
+    direct(&mut s, (30.0, 30.0), (30.0, 30.0), Mods::default());
+    let picked = |s: &Session| {
+        let st = s.doc().unwrap();
+        crate::cmd::picked_nested_symbol(&st.doc, &st.selection)
+    };
+    assert_eq!(picked(&s).as_deref(), Some("Dot"));
+    s.execute("symbol.replace", &json!({"name": "Star"})).unwrap();
+    assert_eq!(picked(&s).as_deref(), Some("Star"), "the replacement stays selected");
+    assert_eq!((pixel(&s, 30, 30), pixel(&s, 80, 30), pixel(&s, 30, 80)), (RED, RED, BLUE));
+    s.execute("symbol.replace", &json!({"name": "Dot"})).unwrap();
+    assert_eq!(picked(&s).as_deref(), Some("Dot"));
+    assert_eq!((pixel(&s, 30, 30), pixel(&s, 80, 30)), (BLUE, RED), "Dot again, and the change of the square stays");
+    let name = |s: &Session| match node(s, inst).kind {
+        NodeKind::SymbolInstance { symbol, .. } => symbol,
+        _ => panic!("an instance"),
+    };
+    assert_eq!(name(&s), "Card");
+    // With `ids`, the instance itself is replaced.
+    s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0]})).unwrap();
+    assert_eq!(name(&s), "Star");
+}
+
+#[test]
+fn replacing_a_nested_symbol_refuses_a_static_symbol_a_bad_path_and_a_cycle() {
+    let mut s = session();
+    let (inst, _) = card(&mut s);
+    let undo = undo_steps(&s);
+    for (p, why) in [
+        (json!({"name": "Star", "ids": [inst.0], "path": [1]}), "not a symbol instance"),
+        (json!({"name": "Star", "ids": [inst.0], "path": []}), "not a symbol instance"),
+        (json!({"name": "Star", "ids": [inst.0], "path": [2]}), "no object at path"),
+        (json!({"name": "Star", "ids": [inst.0], "path": [-1]}), "path"),
+        (json!({"name": "Star", "ids": [inst.0], "path": "0"}), "path"),
+        (json!({"name": "Moon", "ids": [inst.0], "path": [0]}), "Moon"),
+        (json!({"name": "Card", "ids": [inst.0], "path": [0]}), "itself"),
+    ] {
+        let e = s.execute("symbol.replace", &p).unwrap_err().to_string();
+        assert!(e.contains(why), "{p}: {e}");
+        assert_eq!((undo_steps(&s), s.doc().unwrap().doc.symbols.len()), (undo, 3), "{p}");
+    }
+    s.execute("symbol.options", &json!({"name": "Card", "type": "static"})).unwrap();
+    let e = s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap_err().to_string();
+    assert!(e.contains("static"), "{e}");
+}
+
+/// An instance with a replaced nested symbol stays linked: an edit of the dynamic symbol's art, of
+/// the replacement's art and a rename reach it. Making the symbol static and deleting the
+/// replacement show the symbol's own nested symbol again.
+#[test]
+fn an_instance_with_a_replaced_nested_symbol_follows_its_symbols() {
+    const GREEN: [u8; 4] = [0, 255, 0, 255];
+    let mut s = session();
+    let (inst, _) = card(&mut s);
+    s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
+    let paint = |s: &mut Session, name: &str, to: Color| {
+        s.edit("paint", |d, _| {
+            let sym = d.symbols.iter_mut().find(|y| y.name == name).ok_or(EngineError::Other("no symbol".into()))?;
+            let n = vectorcraft_doc::swatches::map_shared_solid_paints(&mut sym.art, &mut |c, _, _| {
+                *c = to;
+                true
+            });
+            assert!(n > 0);
+            Ok(())
+        })
+        .unwrap();
+    };
+    paint(&mut s, "Card", Color::rgb(0.0, 1.0, 0.0));
+    assert_eq!((pixel(&s, 30, 30), pixel(&s, 80, 30)), (RED, GREEN), "the symbol's edit, with the replacement");
+    s.execute("symbol.options", &json!({"name": "Star", "newName": "Sun"})).unwrap();
+    s.execute("symbol.options", &json!({"name": "Card", "newName": "Badge"})).unwrap();
+    assert_eq!(pixel(&s, 30, 30), RED);
+    assert_eq!(listed(&mut s), (["Sun", "Dot", "Badge"].map(String::from).to_vec(), json!(2)));
+    assert_eq!(symbols(&s), ["Sun", "Dot", "Badge", "Badge [0: Sun]"], "the variant is named after both");
+    paint(&mut s, "Sun", Color::rgb(0.0, 1.0, 0.0));
+    assert_eq!(pixel(&s, 30, 30), GREEN, "the replacement's own edit");
+    s.execute("symbol.options", &json!({"name": "Badge", "type": "static"})).unwrap();
+    assert_eq!(pixel(&s, 30, 30), BLUE, "a static symbol's instances show its own art");
+    assert_eq!(s.doc().unwrap().doc.symbols.len(), 3);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(pixel(&s, 30, 30), GREEN);
+    s.execute("symbol.delete", &json!({"name": "Sun"})).unwrap();
+    assert_eq!(pixel(&s, 30, 30), BLUE, "without the replacement's symbol");
+    assert_eq!(listed(&mut s), (["Dot", "Badge"].map(String::from).to_vec(), json!(2)));
+}
+
+/// Select › Same › Symbol Instance takes an instance with a replaced nested symbol as one of its
+/// dynamic symbol's, and Align to Pixel Grid moves it as it moves the others.
+#[test]
+fn an_instance_with_a_replaced_nested_symbol_counts_as_one_of_its_symbol() {
+    let mut s = session();
+    let (inst, other) = card(&mut s);
+    let near = id(&s.execute("symbol.place", &json!({"name": "Card", "x": 55.3, "y": 30})).unwrap());
+    let own = id(&s.execute("symbol.place", &json!({"name": "Card", "x": 55.3, "y": 80})).unwrap());
+    s.execute("symbol.replace", &json!({"name": "Star", "ids": [own.0], "path": [0]})).unwrap();
+    for picked in [inst, own] {
+        s.execute("select.set", &json!({"ids": [picked.0]})).unwrap();
+        let mut ids = [inst.0, other.0, near.0, own.0];
+        ids.sort_unstable();
+        assert_eq!(s.execute("select.same.symbolInstance", &json!({})).unwrap()["count"], 4);
+        let mut got: Vec<u64> = s.doc().unwrap().selection.objects.iter().map(|id| id.0).collect();
+        got.sort_unstable();
+        assert_eq!(got, ids);
+    }
+    let x = |s: &Session, id: NodeId| match node(s, id).kind {
+        NodeKind::SymbolInstance { xf, .. } => xf.as_coeffs()[4],
+        _ => panic!("an instance"),
+    };
+    let was = x(&s, near);
+    s.execute("symbol.options", &json!({"name": "Card", "alignToPixelGrid": true})).unwrap();
+    assert!((x(&s, near) - was).abs() > 0.1, "the plain instance goes on the grid");
+    assert!((x(&s, near) - x(&s, own)).abs() < 1e-9, "and so does the changed one: {} vs {}", x(&s, near), x(&s, own));
+}
+
+/// Cut drops the variant with its last instance, and Paste in the same document links the instance
+/// again: it follows its symbol's name, and Reset brings the nested symbol back.
+#[test]
+fn a_cut_instance_with_a_replaced_nested_symbol_is_pasted_linked() {
+    let mut s = session();
+    let (inst, _) = card(&mut s);
+    s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
+    s.execute("select.set", &json!({"ids": [inst.0]})).unwrap();
+    s.execute("edit.cut", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.symbols.len(), 3, "the variant goes with its instance");
+    s.execute("edit.pasteInPlace", &json!({})).unwrap();
+    assert_eq!(pixel(&s, 30, 30), RED);
+    assert_eq!(listed(&mut s), (["Star", "Dot", "Card"].map(String::from).to_vec(), json!(2)));
+    s.execute("symbol.instance.reset", &json!({})).unwrap();
+    assert_eq!(pixel(&s, 30, 30), BLUE);
+    assert_eq!(s.doc().unwrap().doc.symbols.len(), 3);
+}
+
+/// A cut instance pasted after its replacement symbol was renamed to a numbered copy of its name, which
+/// the paste uses, stays linked with the renamed symbol as its replacement.
+#[test]
+fn a_cut_instance_is_pasted_linked_after_its_replacement_symbol_was_numbered() {
+    let mut s = session();
+    let (inst, _) = card(&mut s);
+    s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
+    s.execute("select.set", &json!({"ids": [inst.0]})).unwrap();
+    s.execute("edit.cut", &json!({})).unwrap();
+    s.execute("symbol.options", &json!({"name": "Star", "newName": "Star 2"})).unwrap();
+    s.execute("edit.pasteInPlace", &json!({})).unwrap();
+    assert_eq!((pixel(&s, 30, 30), pixel(&s, 80, 30)), (RED, BLUE));
+    assert_eq!(listed(&mut s), (["Star 2", "Dot", "Card"].map(String::from).to_vec(), json!(2)));
+    let variants = s.doc().unwrap().doc.symbol_variants();
+    assert_eq!(variants.iter().map(|(_, v)| v.swaps[0].symbol.as_str()).collect::<Vec<_>>(), ["Star 2"]);
+}
+
+/// Area type in a dynamic symbol's art flows around the new symbol where a nested wrap object is
+/// replaced for one instance, also after a later edit of the symbols, and around the symbol's own
+/// nested one in the symbol. Type that already flows around its replacement is not laid out again.
+#[test]
+fn area_type_flows_around_a_replaced_nested_wrap_object() {
+    let mut s = session();
+    card(&mut s);
+    let area = json!({"x": 0, "y": 0, "text": "word ".repeat(20), "size": 6, "area": {"width": 100, "height": 60}});
+    let text = id(&s.execute("text.create", &area).unwrap());
+    let dot = id(&s.execute("symbol.place", &json!({"name": "Dot", "x": 50, "y": 30})).unwrap());
+    s.execute("object.textWrap.make", &json!({"ids": [dot.0]})).unwrap();
+    let inst = id(&s.execute("symbol.new", &json!({"name": "Note", "ids": [text.0, dot.0], "type": "dynamic"})).unwrap());
+    s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [1]})).unwrap();
+    // The widths of what the type of a symbol's art keeps out of, in points.
+    let widths = |s: &Session, name: &str| {
+        let d = &s.doc().unwrap().doc;
+        let art = &d.symbols.iter().find(|y| y.name == name).unwrap().art;
+        let NodeKind::Text(t) = &art.children().unwrap()[0].kind else { panic!("the area type") };
+        t.wrap.iter().map(|w| w.path.bounds().unwrap().width().round()).collect::<Vec<_>>()
+    };
+    assert_eq!((widths(&s, "Note"), widths(&s, "Note [1: Star]")), (vec![40.0], vec![20.0]));
+    // Compared with an empty document, every symbol is new.
+    let (empty, mut same) = (Document::new(1.0, 1.0), s.doc().unwrap().doc.clone());
+    crate::cmd::refresh_symbol_variants(&empty, &mut same, &mut crate::cmd::textwrap::WrapRefreshBudget::spent()).unwrap();
+    assert_eq!(same.symbols, s.doc().unwrap().doc.symbols);
+    let other = square(&mut s, 150.0);
+    s.execute("symbol.update", &json!({"name": "Dot", "ids": [other.0]})).unwrap();
+    assert_eq!((widths(&s, "Note"), widths(&s, "Note [1: Star]")), (vec![40.0], vec![20.0]));
+}
+
+/// Pasting a cut instance after its symbol's art was put in another order keeps what the instance
+/// showed, as an instance of an ordinary symbol.
+#[test]
+fn a_cut_instance_keeps_its_look_when_its_symbols_objects_moved() {
+    let mut s = session();
+    let (inst, _) = card(&mut s);
+    s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
+    s.execute("select.set", &json!({"ids": [inst.0]})).unwrap();
+    s.execute("edit.cut", &json!({})).unwrap();
+    s.edit("Reorder", |d, _| {
+        let sym = d.symbols.iter_mut().find(|y| y.name == "Card").ok_or(EngineError::Other("no symbol".into()))?;
+        std::sync::Arc::make_mut(&mut sym.art).children_mut().unwrap().reverse();
+        Ok(())
+    })
+    .unwrap();
+    s.execute("edit.pasteInPlace", &json!({})).unwrap();
+    assert_eq!((pixel(&s, 30, 30), pixel(&s, 80, 30)), (RED, BLUE));
+    let d = &s.doc().unwrap().doc;
+    assert!(d.symbol_variants().is_empty());
+    assert_eq!(d.listed_symbols().count(), 4);
+}
+
+/// Pasting a cut instance after its symbol was made static, or after the replacement symbol was
+/// redefined to hold it, keeps what the instance showed, as an instance of an ordinary symbol.
+#[test]
+fn a_cut_instance_keeps_its_look_when_its_symbol_cannot_have_the_replacement_any_more() {
+    for held in [false, true] {
+        let mut s = session();
+        let (inst, other) = card(&mut s);
+        s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
+        s.execute("select.set", &json!({"ids": [inst.0]})).unwrap();
+        s.execute("edit.cut", &json!({})).unwrap();
+        if held {
+            s.execute("symbol.update", &json!({"name": "Star", "ids": [other.0]})).unwrap();
+        } else {
+            s.execute("symbol.options", &json!({"name": "Card", "type": "static"})).unwrap();
+        }
+        s.execute("edit.pasteInPlace", &json!({})).unwrap();
+        let pasted = s.doc().unwrap().selection.objects[0];
+        let NodeKind::SymbolInstance { symbol, .. } = node(&s, pasted).kind else { panic!("an instance") };
+        let d = &s.doc().unwrap().doc;
+        assert!(d.symbol_variants().is_empty(), "held: {held}");
+        let art = d.listed_symbols().find(|y| y.name == symbol).unwrap().art.clone();
+        assert!(matches!(&art.children().unwrap()[0].kind, NodeKind::SymbolInstance { symbol, .. } if symbol.starts_with("Star")), "held: {held}");
+    }
+}
+
+/// A changed instance's symbol that only a graphic on a type path's 3D effect or an inline graphic of
+/// type still draws stays in the document, and so do the symbols it is made of.
+#[test]
+fn a_variant_that_only_type_draws_stays() {
+    for on_path in [true, false] {
+        let mut s = session();
+        let (inst, _) = card(&mut s);
+        s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
+        let area = json!({"x": 100, "y": 50, "area": {"width": 60, "height": 40}, "text": "Ink"});
+        let text = id(&s.execute("text.create", &area).unwrap());
+        s.execute("text.insertInline", &json!({"id": text.0, "at": 1, "symbol": "Dot"})).unwrap();
+        let solid = square(&mut s, 150.0);
+        s.execute("select.set", &json!({"ids": [solid.0]})).unwrap();
+        s.execute("effect.apply", &json!({"effect": "threeD.extrude", "item": null})).unwrap();
+        s.execute("threeD.mapGraphic", &json!({"symbol": "Card [0: Star]", "ids": [solid.0]})).unwrap();
+        let extruded = (*node(&s, solid).appearance).clone();
+        let NodeKind::Text(t) = &mut std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(text).unwrap().kind else { panic!("type") };
+        if on_path {
+            t.type_path_paint = Some(Box::new(extruded));
+        } else {
+            t.runs.iter_mut().find_map(|r| r.inline.as_mut()).unwrap().symbol = "Card [0: Star]".into();
+        }
+        s.execute("edit.clear", &json!({"ids": [solid.0]})).unwrap();
+        s.execute("edit.clear", &json!({"ids": [inst.0]})).unwrap();
+        assert_eq!(symbols(&s), ["Star", "Dot", "Card", "Card [0: Star]"], "on a type path: {on_path}");
+        assert!(!s.execute("symbol.unused", &json!({})).unwrap()["names"].as_array().unwrap().contains(&json!("Star")));
+        s.execute("edit.clear", &json!({"ids": [text.0]})).unwrap();
+        assert_eq!(symbols(&s), ["Star", "Dot", "Card"], "on a type path: {on_path}");
+    }
+}
+
+/// A Template Repeater of [`card`]'s first instance, with Star in Dot's place there, in an area named
+/// Card.
+fn template_of_a_changed_instance(s: &mut Session) -> NodeId {
+    let (inst, other) = card(s);
+    s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [other.0]})).unwrap();
+    let (area, boundary) = (square(s, 110.0), square(s, 150.0));
+    let group = id(&s.execute("object.group", &json!({"ids": [area.0]})).unwrap());
+    s.edit("Name", |d, _| {
+        d.node_mut(area).ok_or(EngineError::NoNode(area))?.name = Some("Card".into());
+        Ok(())
+    })
+    .unwrap();
+    let make = json!({"ids": [boundary.0, inst.0, group.0], "boundary": boundary.0, "geometry": "template", "templateId": group.0});
+    id(&s.execute("object.repeater.make", &make).unwrap())
+}
+
+/// How many copies Repeater `id` draws, and the source of it that draws a symbol of a name starting
+/// with "Card".
+fn copies_and_source(s: &Session, id: NodeId) -> (usize, Node) {
+    let NodeKind::Repeat(spec) = node(s, id).kind else { panic!("a Repeater") };
+    let drawn = |n: &&std::sync::Arc<Node>| matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if symbol.starts_with("Card"));
+    let source = spec.source.iter().find(drawn).unwrap();
+    (spec.transforms(Some(&s.doc().unwrap().doc)).len(), (**source).clone())
+}
+
+/// A Template Repeater pasted into its own document keeps the name its source has, so an unnamed
+/// source with a replaced nested symbol follows its dynamic symbol's name like the copied one.
+#[test]
+fn a_pasted_template_repeaters_source_keeps_its_own_name() {
+    for own in [None, Some("Card")] {
+        for (take, through_the_system) in [("edit.copy", false), ("edit.cut", false), ("edit.copy", true)] {
+            let mut s = session();
+            let repeater = template_of_a_changed_instance(&mut s);
+            s.edit("Name", |d, _| {
+                let n = d.node_mut(repeater).ok_or(EngineError::NoNode(repeater))?;
+                let NodeKind::Repeat(spec) = &mut n.kind else { panic!("a Repeater") };
+                for source in spec.source.iter_mut().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })) {
+                    std::sync::Arc::make_mut(source).name = own.map(str::to_string);
+                }
+                Ok(())
+            })
+            .unwrap();
+            let (copies, _) = copies_and_source(&s, repeater);
+            assert_ne!(copies, 0);
+            s.execute("select.set", &json!({"ids": [repeater.0]})).unwrap();
+            s.execute(take, &json!({})).unwrap();
+            if through_the_system {
+                s.clipboard = Clipboard::from_private(&s.clipboard.to_private()).unwrap();
+            }
+            s.execute("edit.pasteInPlace", &json!({})).unwrap();
+            let pasted = s.doc().unwrap().selection.objects[0];
+            assert_ne!(pasted, repeater);
+            let what = format!("{own:?} {take} {through_the_system}");
+            let (count, source) = copies_and_source(&s, pasted);
+            assert_eq!((count, source.name.as_deref()), (copies, own), "{what}");
+            s.execute("symbol.options", &json!({"name": "Card", "newName": "Badge"})).unwrap();
+            let NodeKind::Repeat(spec) = node(&s, pasted).kind else { panic!("a Repeater") };
+            let doc = &s.doc().unwrap().doc;
+            let name = |n: &std::sync::Arc<Node>| vectorcraft_doc::repeater_template::template_name_in(n, Some(doc)) == Some(own.unwrap_or("Badge"));
+            assert!(spec.source.iter().any(name), "{what}");
+            // The area takes the new name with the source that fills it by its symbol's.
+            assert_eq!(spec.transforms(Some(doc)).len(), copies, "{what}");
+        }
+    }
+}
+
+/// Copied type is measured again after the fonts change. The unnamed source of a Template Repeater
+/// copied with it stays unnamed and linked, and the clipboard holds no other symbols than before.
+#[test]
+fn a_copied_template_source_stays_unnamed_when_copied_type_is_measured_again() {
+    let mut s = session();
+    let repeater = template_of_a_changed_instance(&mut s);
+    let (copies, _) = copies_and_source(&s, repeater);
+    let text = id(&s.execute("text.create", &json!({"x": 10, "y": 90, "text": "Ink"})).unwrap());
+    s.execute("select.set", &json!({"ids": [repeater.0, text.0]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let names = |s: &Session| s.clipboard.symbols.iter().map(|y| y.name.clone()).collect::<Vec<_>>();
+    let held = names(&s);
+    let copied = |s: &mut Session| match s.clipboard.nodes.iter_mut().find_map(|n| if let NodeKind::Text(t) = &mut n.kind { Some(t) } else { None }) {
+        Some(t) => t.cached_bounds.replace(Rect::new(0.0, 0.0, 1.0, 1.0)),
+        None => panic!("type was copied"),
+    };
+    let bounds = copied(&mut s);
+    s.clipboard.type_measured.set(u64::MAX);
+    assert!(!s.poll_fonts(), "nothing waits");
+    let widths = [bounds, copied(&mut s)].map(|b| b.expect("measured").width());
+    assert!((widths[0] - widths[1]).abs() < 1e-6, "the copied type was measured: {widths:?}");
+    assert_eq!(names(&s), held);
+    s.execute("edit.pasteInPlace", &json!({})).unwrap();
+    let repeats = |id: &NodeId| matches!(node(&s, *id).kind, NodeKind::Repeat(_));
+    let pasted = s.doc().unwrap().selection.objects.iter().copied().find(repeats).unwrap();
+    let (count, source) = copies_and_source(&s, pasted);
+    assert_eq!((count, source.name), (copies, None));
+}
+
+/// Pasted after its symbol's objects moved, the source draws an ordinary symbol and takes the dynamic
+/// symbol's name, which keeps its copies.
+#[test]
+fn a_template_source_pasted_without_its_link_is_named_after_its_symbol() {
+    let mut s = session();
+    let repeater = template_of_a_changed_instance(&mut s);
+    let (copies, _) = copies_and_source(&s, repeater);
+    s.execute("select.set", &json!({"ids": [repeater.0]})).unwrap();
+    s.execute("edit.cut", &json!({})).unwrap();
+    s.edit("Reorder", |d, _| {
+        let sym = d.symbols.iter_mut().find(|y| y.name == "Card").ok_or(EngineError::Other("no symbol".into()))?;
+        std::sync::Arc::make_mut(&mut sym.art).children_mut().unwrap().reverse();
+        Ok(())
+    })
+    .unwrap();
+    s.execute("edit.pasteInPlace", &json!({})).unwrap();
+    let pasted = s.doc().unwrap().selection.objects[0];
+    let (count, source) = copies_and_source(&s, pasted);
+    assert_eq!((count, source.name.as_deref()), (copies, Some("Card")));
+    assert!(s.doc().unwrap().doc.symbol_variants().is_empty());
+}
+
+/// An unnamed instance with a replaced nested symbol is a Template Repeater's source for the area
+/// named after its dynamic symbol.
+#[test]
+fn a_changed_instance_fills_the_template_area_of_its_symbol() {
+    let mut s = session();
+    let repeater = template_of_a_changed_instance(&mut s);
+    let (copies, _) = copies_and_source(&s, repeater);
+    assert_ne!(copies, 0);
+    // The copied Repeater keeps its copies in a document without the variant's link.
+    let clip = Clipboard::gather(&s.doc().unwrap().doc, vec![node(&s, repeater)]);
+    let boxes = s.doc().unwrap().doc.symbol_boxes();
+    assert_eq!(clip.bounds(), node(&s, repeater).visual_bounds_with(&boxes));
+    let count = |d: &Document| {
+        let mut counts = vec![];
+        d.layers[0].walk(&mut |n| {
+            if let NodeKind::Repeat(spec) = &n.kind {
+                counts.push(spec.transforms(Some(d)).len());
+            }
+        });
+        counts
+    };
+    assert_eq!(count(&clip.to_document()), [copies]);
+    // So does the one an SVG is checked with, whose symbols leave out the unplaced dynamic symbol.
+    let written = crate::cmd::links::svg_written_art(&s.doc().unwrap().doc, false, false);
+    assert!(written.symbols.iter().all(|y| y.name != "Card"));
+    assert_eq!(count(&written.to_document()), [copies]);
+
+    // So does one in the art of a copied pattern.
+    let mut src = (*s.doc().unwrap().doc).clone();
+    src.patterns.push(vectorcraft_doc::PatternDef::new("Tiles", vec![std::sync::Arc::new(node(&s, repeater))]));
+    let fill = Paint::Pattern { pattern: "Tiles".into(), xf: Default::default() };
+    let path = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0));
+    let filled = Node::path(NodeId(9_000), path, vectorcraft_doc::Appearance::basic(fill, Paint::None, 0.0));
+    let clip = Clipboard::gather(&src, vec![filled]);
+    let d = clip.to_document();
+    let NodeKind::Repeat(spec) = &d.pattern("Tiles").unwrap().art[0].kind else { panic!("the pattern's Repeater") };
+    assert_eq!(spec.transforms(Some(&d)).len(), copies);
+
+    // A paste into another copy of the document uses the pattern and the symbols it has.
+    let count = src.symbols.len();
+    clip.import_into(&mut src, &Default::default(), false).unwrap();
+    assert_eq!(src.patterns.iter().filter(|p| p.name.starts_with("Tiles")).count(), 1);
+    assert_eq!(src.symbols.len(), count);
+}
+
+/// Placed as editable art, a file's Template Repeater keeps the copies of an unnamed changed instance,
+/// on the layer, in a symbol and in a pattern: the source takes the name of its dynamic symbol.
+#[test]
+fn a_placed_template_repeater_keeps_the_copies_of_a_changed_instance() {
+    let mut s = session();
+    let repeater = template_of_a_changed_instance(&mut s);
+    let (copies, _) = copies_and_source(&s, repeater);
+    assert_ne!(copies, 0);
+    let mut d = (*s.doc().unwrap().doc).clone();
+    let art = d.node(repeater).unwrap().clone();
+    let held = std::sync::Arc::new(d.reid(&art));
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Holder".into(), art: held, dynamic: false });
+    let tile = std::sync::Arc::new(d.reid(&art));
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Tiles", vec![tile]));
+    let fill = Paint::Pattern { pattern: "Tiles".into(), xf: Default::default() };
+    let path = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0));
+    let filled = Node::path(d.alloc_id(), path, vectorcraft_doc::Appearance::basic(fill, Paint::None, 0.0));
+    let holder = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Holder".into(), xf: Default::default() });
+    let layer = d.layers[0].id;
+    for n in [filled, holder] {
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    let data = vectorcraft_format::base64_encode(&vectorcraft_format::save_file(&d));
+    let place = json!({"name": "changed.vectorcraft", "dataBase64": data, "at": [100, 50], "link": false});
+    // Placed into the document the file was saved from, the art shares its symbols and pattern.
+    s.edit("Hold", |doc, _| {
+        *doc = d.clone();
+        Ok(())
+    })
+    .unwrap();
+    let held = |s: &Session| (symbols(s), s.doc().unwrap().doc.patterns.iter().map(|p| p.name.clone()).collect::<Vec<_>>());
+    let own = held(&s);
+    s.execute("file.place", &place).unwrap();
+    assert_eq!(held(&s), own);
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    s.execute("file.place", &place).unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert!(d.symbol_variants().is_empty());
+    let mut counts = vec![];
+    let mut count = |n: &Node| {
+        if let NodeKind::Repeat(spec) = &n.kind {
+            counts.push(spec.transforms(Some(d)).len());
+        }
+    };
+    d.layers[0].walk(&mut count);
+    d.symbols.iter().find(|y| y.name == "Holder").unwrap().art.walk(&mut count);
+    d.pattern("Tiles").unwrap().art.iter().for_each(|n| n.walk(&mut count));
+    assert_eq!(counts, [copies; 3]);
+}
+
+/// A graphic on a 3D object that draws a variant follows the variant's name when a symbol of it is
+/// renamed.
+#[test]
+fn a_mapped_graphic_follows_a_renamed_variant() {
+    let mut s = session();
+    let (inst, _) = card(&mut s);
+    s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
+    let solid = square(&mut s, 150.0);
+    s.execute("select.set", &json!({"ids": [solid.0]})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "threeD.extrude", "item": null})).unwrap();
+    s.execute("threeD.mapGraphic", &json!({"symbol": "Card [0: Star]", "ids": [solid.0]})).unwrap();
+    s.execute("symbol.options", &json!({"name": "Star", "newName": "Sun"})).unwrap();
+    assert_eq!(symbols(&s), ["Sun", "Dot", "Card", "Card [0: Sun]"]);
+    assert_eq!(node(&s, solid).appearance.effects[0].params["graphics"][0]["symbol"], "Card [0: Sun]");
+}
+
+/// The variant goes with its last instance, whichever command removes that, and Undo brings both back.
+#[test]
+fn a_variant_nothing_draws_is_deleted() {
+    let mut s = session();
+    let (inst, _) = card(&mut s);
+    let layer = id(&s.execute("layer.new", &json!({})).unwrap());
+    let own = id(&s.execute("symbol.place", &json!({"name": "Card", "x": 145, "y": 30})).unwrap());
+    for (instance, command, target) in [(inst, "object.expand", inst), (own, "layer.delete", layer)] {
+        s.execute("symbol.replace", &json!({"name": "Star", "ids": [instance.0], "path": [0]})).unwrap();
+        assert_eq!(symbols(&s), ["Star", "Dot", "Card", "Card [0: Star]"], "{command}");
+        // Expand takes the selection.
+        s.execute("select.set", &json!({"ids": [instance.0]})).unwrap();
+        s.execute(command, &json!({"ids": [target.0]})).unwrap();
+        assert_eq!(symbols(&s), ["Star", "Dot", "Card"], "{command}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(symbols(&s).len(), 4, "{command}: undone");
+        s.execute("edit.redo", &json!({})).unwrap();
+    }
+}
+
+/// The image linked in a dynamic symbol's art is one row of the Links panel, the symbol's, when an
+/// instance has a replaced nested symbol: Relink, Preflight and Embed act on that image, and the
+/// instance draws it as they leave it.
+#[test]
+fn a_linked_image_in_a_changed_instances_symbol_is_one_link() {
+    use crate::tests_links::{Folder, png, write};
+    use vectorcraft_doc::StoredRoot;
+
+    let dir = Folder::new("symbol-variant");
+    let (photo, other) = (dir.file("photo.png"), dir.file("other.png"));
+    write(&photo, &png(40, 40, [230, 20, 20]));
+    write(&other, &png(40, 40, [20, 230, 20]));
+    let mut s = session();
+    let star = square(&mut s, 10.0);
+    s.execute("symbol.new", &json!({"name": "Star", "ids": [star.0]})).unwrap();
+    let dot = square(&mut s, 60.0);
+    let dot = id(&s.execute("symbol.new", &json!({"name": "Dot", "ids": [dot.0]})).unwrap());
+    let image = s.execute("file.place", &json!({"path": photo, "at": [130, 30]})).unwrap()["ids"][0].clone();
+    let inst = id(&s.execute("symbol.new", &json!({"name": "Card", "ids": [dot.0, image], "type": "dynamic"})).unwrap());
+    s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
+    // The images the document stores: where, and the file each links to.
+    let images = |s: &Session| {
+        let mut found = vec![];
+        s.doc().unwrap().doc.visit_stored(|n, place| {
+            if let NodeKind::Image(im) = &n.kind {
+                found.push((place.root, im.link.as_ref().map(|l| l.path.clone())));
+            }
+        });
+        found
+    };
+    let both = |link: Option<&str>| [2, 3].map(|i| (StoredRoot::Symbol(i), link.map(String::from)));
+    assert_eq!(images(&s), both(Some(&photo)), "the symbol's image and the variant's");
+
+    let list = s.execute("links.list", &json!({})).unwrap();
+    assert_eq!(list["links"].as_array().unwrap().len(), 1, "{list}");
+    assert_eq!(list["links"][0]["owner"], json!({"kind": "symbol", "name": "Card"}));
+    let row = list["links"][0]["id"].clone();
+    let check = s.execute("links.check", &json!({})).unwrap();
+    assert_eq!(check["links"][0]["ids"], json!([row]), "{check}");
+
+    let r = s.execute("links.relink", &json!({"ids": [row], "path": other, "scope": "all"})).unwrap();
+    assert_eq!(r["relinked"], json!([row]), "{r}");
+    assert_eq!(images(&s), both(Some(&other)));
+
+    std::fs::remove_file(&other).unwrap();
+    let report = s.execute("document.preflight", &json!({})).unwrap();
+    let found: Vec<&Value> = report["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "links").collect();
+    assert_eq!(found.len(), 1, "{report}");
+    assert_eq!((&found[0]["code"], &found[0]["ids"], &found[0]["sourceId"]), (&json!("missingLink"), &json!([inst.0]), &row));
+
+    let r = s.execute("links.embed", &json!({"ids": [row]})).unwrap();
+    assert_eq!(r["embedded"], json!([row]), "{r}");
+    assert_eq!(images(&s), both(None));
+    let list = s.execute("links.list", &json!({"show": "embedded"})).unwrap();
+    assert_eq!(list["links"].as_array().unwrap().len(), 1, "{list}");
+}
+
+/// Redefining the replaced nested symbol at another size leaves the replacement as it is, and so does
+/// replacing with the same symbol again.
+#[test]
+fn a_replacement_keeps_its_size_when_the_replaced_symbol_is_redefined() {
+    let mut s = session();
+    let (inst, _) = card(&mut s);
+    s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
+    let variant = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        let NodeKind::SymbolInstance { symbol, .. } = &d.node(inst).unwrap().kind else { panic!("an instance") };
+        let art = &d.symbols.iter().find(|y| y.name == *symbol).unwrap().art;
+        let NodeKind::SymbolInstance { symbol: nested, xf } = &art.children().unwrap()[0].kind else { panic!("a nested instance") };
+        (symbol.clone(), nested.clone(), xf.as_coeffs())
+    };
+    let was = variant(&s);
+    assert_eq!(was.1, "Star");
+    let big = id(&s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 90, "height": 60})).unwrap());
+    s.execute("symbol.update", &json!({"name": "Dot", "ids": [big.0]})).unwrap();
+    assert_eq!(variant(&s), was);
+    s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
+    assert_eq!(variant(&s), was);
+}
+
+/// A connector to an instance with a replaced nested symbol follows it in the same edit of its
+/// symbol's art in symbol editing mode.
+#[test]
+fn a_connector_follows_an_instance_with_a_replaced_nested_symbol_while_its_symbol_is_edited() {
+    use vectorcraft_doc::connector::{Binding, Port};
+    let mut s = session();
+    let (inst, other) = card(&mut s);
+    s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
+    let binding = Binding { object: inst, port: Port::Right };
+    let line = s.execute("connector.create", &json!({"start": [180, 30], "end": binding})).unwrap()["id"].clone();
+    let end = |s: &mut Session| s.execute("connector.get", &json!({"id": line})).unwrap()["points"][1].clone();
+    let before = end(&mut s);
+    s.execute("symbol.edit", &json!({"id": other.0})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let square = d.node(d.symbol_edit.as_ref().unwrap().layer).unwrap().children().unwrap()[1].id;
+    s.execute("object.scale", &json!({"ids": [square.0], "sx": 200, "sy": 100})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let (port, _) = binding.resolve(d, &d.symbol_boxes()).unwrap();
+    let port = json!([port.x, port.y]);
+    assert_ne!(port, before, "the wider art moves the port");
+    assert_eq!(end(&mut s), port);
+}
+
+/// An instance in another symbol's art keeps its replacement there, and shows its symbol's own
+/// nested symbol when the replacement's symbol is deleted.
+#[test]
+fn a_replacement_in_another_symbols_art_ends_with_its_symbol() {
+    let mut s = session();
+    let (inst, other) = card(&mut s);
+    s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Badge", "ids": [inst.0]})).unwrap();
+    s.execute("symbol.instance.reset", &json!({"ids": [other.0]})).unwrap();
+    assert_eq!(pixel(&s, 30, 30), RED, "Badge draws the replacement");
+    s.execute("symbol.delete", &json!({"name": "Star"})).unwrap();
+    assert_eq!(pixel(&s, 30, 30), BLUE);
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(d.symbols.iter().map(|y| y.name.as_str()).collect::<Vec<_>>(), ["Dot", "Card", "Badge"]);
+    let mut nested = vec![];
+    d.symbols[2].art.walk(&mut |n| {
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+            nested.push(symbol.clone());
+        }
+    });
+    assert_eq!(nested, ["Card"]);
+}
+
+/// Break Link leaves the replacement in the plain art, and the page draws as before.
+#[test]
+fn break_link_keeps_a_replaced_nested_symbol() {
+    let mut s = session();
+    let (inst, _) = card(&mut s);
+    s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
+    let before = page(&s);
+    s.execute("symbol.breakLink", &json!({"ids": [inst.0]})).unwrap();
+    assert!(s.doc().unwrap().doc.node(inst).is_none_or(|n| !matches!(n.kind, NodeKind::SymbolInstance { .. })));
+    assert_eq!(pixel(&s, 30, 30), RED);
+    assert_eq!(page(&s), before);
 }

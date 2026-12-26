@@ -110,6 +110,99 @@ fn appearance_commands_target_the_object_or_its_contents() {
     assert!(s.execute("appearance.targetContents", &json!({})).is_err(), "paths have no members");
 }
 
+/// `transparency.set {target: "contents"}` changes the members of a selected or given group, without a row or
+/// with one, and the group keeps its own values. `target: "object"` changes the group. One Undo takes each back.
+#[test]
+fn transparency_goes_to_the_group_or_its_contents() {
+    for given in [false, true] {
+        for (item, target) in [(None, "contents"), (Some(Value::Null), "contents"), (Some(json!(0)), "contents"), (None, "object")] {
+            let mut s = session();
+            let (g, [a, b]) = group(&mut s);
+            let mut p = json!({"target": target, "opacity": 40, "isolate": true});
+            if let Some(item) = &item {
+                p["item"] = item.clone();
+            }
+            if given {
+                run(&mut s, "select.none", json!({}));
+                p["ids"] = json!([g.0]);
+            }
+            let before = s.doc().unwrap().doc.clone();
+            let steps = s.doc().unwrap().history.undo.len();
+            run(&mut s, "transparency.set", p.clone());
+            let values = |id| {
+                let n = node(&s, id);
+                (n.opacity, n.appearance.items.first().map_or(1.0, |it| it.opacity()), n.isolate)
+            };
+            let kept = (1.0, 1.0, false);
+            let set = if item == Some(json!(0)) { (1.0, 0.4, true) } else { (0.4, 1.0, true) };
+            let (group, members) = if target == "contents" { (kept, set) } else { (set, kept) };
+            assert_eq!([values(g), values(a), values(b)], [group, members, members], "{p}");
+            assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "{p}");
+            run(&mut s, "edit.undo", json!({}));
+            assert!(s.doc().unwrap().doc == before, "{p}");
+        }
+    }
+}
+
+/// While the opacity mask of a group is edited, `transparency.set {target: "contents"}` without `ids` changes the
+/// members of the masked group, not the group and not the mask's art. A bad `target` is refused then too.
+#[test]
+fn transparency_of_contents_goes_into_the_masked_group() {
+    let mut s = session();
+    let (g, [a, b]) = group(&mut s);
+    assert_eq!(run(&mut s, "transparency.makeOpacityMask", json!({}))["editing"], true);
+    let art = id_of(&run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 40, "height": 40})));
+    run(&mut s, "transparency.set", json!({"target": "contents", "opacity": 40}));
+    assert_eq!([g, a, b, art].map(|id| node(&s, id).opacity), [1.0, 0.4, 0.4, 1.0]);
+    let before = s.doc().unwrap().doc.clone();
+    assert!(s.execute("transparency.set", &json!({"target": "inside", "opacity": 30})).is_err());
+    assert!(s.doc().unwrap().doc == before);
+}
+
+/// The contents of a targeted layer are its visible, unlocked objects, also while the layer's opacity mask is
+/// edited. A layer given by id changes its locked and hidden objects too.
+#[test]
+fn transparency_of_a_layers_contents_leaves_locked_objects() {
+    for (masked, given, flag, value) in [
+        (false, false, "locked", true),
+        (false, false, "visible", false),
+        (true, false, "locked", true),
+        (true, false, "visible", false),
+        (false, true, "locked", true),
+        (false, true, "visible", false),
+        (true, true, "locked", true),
+    ] {
+        let mut s = session();
+        let (_, [a, b]) = group(&mut s);
+        run(&mut s, "object.setProps", json!({"ids": [b.0], flag: value}));
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        run(&mut s, "layer.target", json!({"id": layer.0}));
+        if masked {
+            assert_eq!(run(&mut s, "transparency.makeOpacityMask", json!({}))["editing"], true);
+        }
+        let mut p = json!({"target": "contents", "opacity": 40});
+        if given {
+            p["ids"] = json!([layer.0]);
+        }
+        run(&mut s, "transparency.set", p);
+        let kept = if given { 0.4 } else { 1.0 };
+        assert_eq!([layer, a, b].map(|id| node(&s, id).opacity), [1.0, 0.4, kept], "masked: {masked}, given: {given}, {flag}");
+    }
+}
+
+/// `transparency.set` refuses an id that is not in the document with `target: "contents"` too, and changes nothing.
+#[test]
+fn transparency_of_contents_refuses_an_unknown_id() {
+    let mut s = session();
+    let (g, _) = group(&mut s);
+    let before = s.doc().unwrap().doc.clone();
+    for ids in [json!([g.0, 9999]), json!([9999])] {
+        let e = s.execute("transparency.set", &json!({"ids": ids, "target": "contents", "opacity": 40})).unwrap_err();
+        assert!(matches!(e, EngineError::NoNode(NodeId(9999))), "{ids}: {e}");
+        assert!(s.doc().unwrap().doc == before, "{ids}");
+    }
+}
+
 #[test]
 fn effects_and_fills_apply_to_layers_by_id() {
     let mut s = session();

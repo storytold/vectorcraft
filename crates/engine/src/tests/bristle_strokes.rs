@@ -225,6 +225,20 @@ fn saves_and_print_jobs_return_the_warning_and_go_ahead() {
     }
 }
 
+/// The status bar shows the first warning: an effect amount that a file's version can't hold comes
+/// before the strokes, which lose nothing, in a file at a path and in one that comes back.
+#[test]
+fn what_an_older_version_loses_comes_before_the_strokes() {
+    let dir = vectorcraft_testkit::TempDir::new("bristle-strokes-older");
+    let (mut s, ids) = brushed(LIMIT + 1, BRISTLE);
+    s.execute("effect.apply", &json!({"effect": "distort.puckerBloat", "params": {"amount": 150}, "item": null, "ids": [ids[0].0]})).unwrap();
+    for p in [json!({"version": 4}), json!({"version": 4, "path": dir.join("older.vectorcraft")})] {
+        let r = s.execute("file.saveCopy", &p).unwrap();
+        assert!(r["warnings"][0].as_str().is_some_and(|w| w.contains("Pucker & Bloat")), "{p}: {}", r["warnings"]);
+        assert!(listed(&r, "warnings"), "{p}: {}", r["warnings"]);
+    }
+}
+
 /// The strokes of the whole document count, also those left out of the flattening; flattening that
 /// changes nothing gives no warning.
 #[test]

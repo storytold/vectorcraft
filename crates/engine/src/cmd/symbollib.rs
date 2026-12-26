@@ -77,7 +77,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Other Library…",
             ["Window", "Symbol Libraries"],
             None,
-            "{path? | data?: file text | dataBase64?, name?: file name (default: the path's)} load the symbols of any document VectorCraft opens (see document.formats), a saved symbol library included, for the library panel (Window → Symbol Libraries lists it until the app quits; a file of the user library folder, or a file with the same bytes as one there, opens as that User Defined library) → {library: id, name, count}",
+            "{path? | data?: file text | dataBase64?, name?: file name (default: the path's)} load the symbols of any document VectorCraft opens (see document.formats), a saved symbol library included, for the library panel (Window → Symbol Libraries lists it until the app quits; a file of the user library folder, or a file with the same bytes as one there, opens as that User Defined library) → {library: id, name, count, warnings: [the document's import notes, those of what was left out first; path finds the files an SVG, DXF or DWG links to]}",
             always,
             load
         ),
@@ -109,9 +109,9 @@ impl SymbolLibrary {
         self.doc.symbols.iter().find(|s| s.name == name)
     }
 
-    /// Document `src`'s symbols `names` (empty: all of them, in panel order) as a library named
-    /// `name`: the symbols, the symbols they nest and every other resource they use, with their
-    /// Symbol Options.
+    /// Document `src`'s symbols `names` (empty: all the Symbols panel lists, in panel order) as a
+    /// library named `name`: the symbols, the symbols they nest and every other resource they use,
+    /// with their Symbol Options.
     pub fn from_document(src: &Document, names: &[String], name: String) -> std::result::Result<Self, String> {
         // Each name's first place in the panel, looked up rather than scanned for: scanning the
         // symbols for each one made a library of N symbols cost N² comparisons.
@@ -123,7 +123,10 @@ impl SymbolLibrary {
             return Err(format!("no symbol `{n}`"));
         }
         let wanted: HashSet<&str> = names.iter().map(String::as_str).collect();
-        let picked = src.symbols.iter().filter(|s| names.is_empty() || wanted.contains(s.name.as_str()));
+        let picked = src.symbols.iter().filter(|s| match names.is_empty() {
+            true => src.variant_base(&s.name).is_none(),
+            false => wanted.contains(s.name.as_str()),
+        });
         let clip = Clipboard::gather(src, picked.map(|s| instance(&s.name)).collect());
         let mut doc = clip.to_document();
         for l in &mut doc.layers {
@@ -1315,7 +1318,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Where the symbols land, worked out on a copy: nothing to add and nothing to place is no edit.
     let mut probe = (*st.doc).clone();
-    let imported = clip.import_into(&mut probe, &choices, false)?;
+    let imported = clip.try_import_into(&mut probe, &choices, false)?;
     let doc_names: Vec<String> = picked.iter().map(|n| target(&imported.renamed, n)).collect();
     let centre = st.doc.artboards.first().map(|a| a.rect.center()).unwrap_or(Point::ZERO);
     let at = if place { Some(Point::new(number_or(p, "x", centre.x, C)?, number_or(p, "y", centre.y, C)?)) } else { None };
@@ -1370,6 +1373,7 @@ fn place_from_document(s: &mut Session, p: &Value) -> Result<Value> {
     if !src.symbols.iter().any(|sym| sym.name == name) {
         return Err(bad(C, format!("no symbol named `{name}` in the document it came from")));
     }
+    let name = src.base_symbol(name);
     // A symbol of the active document itself is placed as it is.
     let clip = (!same).then(|| Clipboard::gather(&src, vec![instance(name)]));
     // The source's colors are kept even where the active document has swatches of the same names.
@@ -1409,14 +1413,16 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn load(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "symbol.loadLibrary";
+    let mut warnings = vec![];
     let (info, lib) = s.symbol_libraries.load(p, C, |bytes, file| {
-        let loaded = super::fileio::load(file, bytes).map_err(|e| bad(C, e.to_string()))?;
+        let mut loaded = super::fileio::load_library_document(file, bytes, p).map_err(|e| bad(C, e.to_string()))?;
         if loaded.preview_only {
             return Err(bad(C, "only this Affinity file's embedded preview could be read; use File › Open to see it with its warning"));
         }
+        warnings = loaded.take_library_notes();
         SymbolLibrary::from_document(&loaded.doc, &[], stem(file).to_string()).map_err(|e| bad(C, e))
     })?;
-    Ok(json!({"library": shown_library_id(s, &info.id), "name": info.name, "count": lib.len()}))
+    Ok(json!({"library": shown_library_id(s, &info.id), "name": info.name, "count": lib.len(), "warnings": warnings}))
 }
 
 #[cfg(test)]

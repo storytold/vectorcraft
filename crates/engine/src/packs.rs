@@ -21,6 +21,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
 pub use craft_font_store::Cancel;
+use vectorcraft_text::hyphen;
 
 /// One pack the pack index lists.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,6 +40,13 @@ pub struct Pack {
     pub spelling: bool,
     /// Whether it has hyphenation patterns.
     pub hyphenation: bool,
+}
+
+impl Pack {
+    /// Whether type in its language breaks at its hyphenation patterns once it is installed.
+    pub fn hyphenates(&self) -> bool {
+        self.hyphenation && hyphen::language_reads_pack_patterns(Some(&self.locale))
+    }
 }
 
 /// Where packs come from and go to: the font store ([`use_font_store`]), or a stand-in in tests.
@@ -299,7 +307,8 @@ pub fn refresh() -> Result<Outcome, String> {
 }
 
 /// Installs the pack for `locale` (fetching the index first when it doesn't list it). Needs
-/// downloads on. Spelling and hyphenation in that language use it once it is installed.
+/// downloads on. Spelling in that language uses it once it is installed, and so does hyphenation
+/// where [`Pack::hyphenates`] says so.
 pub fn install(locale: &str) -> Result<Outcome, String> {
     let b = backend().ok_or_else(no_backend)?;
     if !b.downloads_on() {
@@ -380,8 +389,8 @@ pub fn remove(locale: &str) -> Result<(), String> {
 /// Most languages [`missing`] reports for one document.
 const MAX_MISSING: usize = 16;
 
-/// A language the document's type is in that spelling (and hyphenation) can't check yet: what
-/// the missing-pack bar offers.
+/// A language the document's type is in that has no spelling dictionary yet: what the missing-pack
+/// bar offers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Missing {
     /// The type's language tag (`hi`, `sr-Latn`).
@@ -389,6 +398,15 @@ pub struct Missing {
     /// The pack the index lists for it; `None` before the index is first fetched, when whether
     /// there is one isn't known yet.
     pub pack: Option<Pack>,
+    /// Whether hyphenation needs the pack too ([`needs_pack_to_hyphenate`]), not only spelling.
+    pub hyphenation: bool,
+}
+
+/// Whether type in the language `tag` hyphenates only once its Language pack is installed: it has
+/// no break points of its own in this build, and `pack` gives it some. With no `pack`, before the
+/// index is first fetched, whether a pack's patterns would be read decides.
+pub fn needs_pack_to_hyphenate(tag: &str, pack: Option<&Pack>) -> bool {
+    !hyphen::language_has_patterns(Some(tag)) && pack.map_or_else(|| hyphen::language_reads_pack_patterns(Some(tag)), Pack::hyphenates)
 }
 
 /// Of the language tags `tags` (a document's type's, in order, repeats allowed), those with no
@@ -420,7 +438,8 @@ pub fn missing_of<'a>(tags: impl IntoIterator<Item = &'a str>) -> Vec<Missing> {
         if pack.is_some() && out.iter().any(|m| m.pack == pack) {
             continue;
         }
-        out.push(Missing { tag: tag.to_string(), pack });
+        let hyphenation = needs_pack_to_hyphenate(tag, pack.as_ref());
+        out.push(Missing { tag: tag.to_string(), pack, hyphenation });
         if out.len() >= MAX_MISSING {
             break;
         }
@@ -428,12 +447,12 @@ pub fn missing_of<'a>(tags: impl IntoIterator<Item = &'a str>) -> Vec<Missing> {
     out
 }
 
-/// The pack for a language tag: the whole tag's (`pt-pt`), else each shorter prefix's
+/// The pack that spell-checks a language tag: the whole tag's (`pt-pt`), else each shorter prefix's
 /// (`sr-latn` for `sr-Latn-RS`, `nl` for `nl-NL`), the first `packs` lists. A variant after the
 /// region is tried without the region before the region alone (`ca-ES-valencia` is the
-/// `ca-valencia` pack's). `None` for English and for a tag no pack is for.
+/// `ca-valencia` pack's). `None` for English and for a tag no pack with a dictionary is for.
 pub fn pack_for_tag<'a>(tag: &str, packs: &'a [Pack]) -> Option<&'a Pack> {
-    pack_candidates(tag).iter().find_map(|c| packs.iter().find(|p| &p.locale == c))
+    pack_candidates(tag).iter().find_map(|c| packs.iter().find(|p| p.spelling && &p.locale == c))
 }
 
 /// Whether `subtag`, after a tag's language (and script), is a region: two letters or three digits.

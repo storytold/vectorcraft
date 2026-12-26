@@ -855,6 +855,66 @@ fn slice_commands_check_their_params() {
     assert_eq!(run(&mut s, "object.slice.select", json!({}))["selected"], json!([]));
 }
 
+/// A slice moved or resized to where it already is, by a command or by a drag that comes back to
+/// where it began, records no undo step.
+#[test]
+fn a_slice_left_where_it_was_records_no_undo_step() {
+    use vectorcraft_tools::{PointerEvent, PointerKind as K};
+    let mut s = session();
+    let r = [10.0, 10.0, 100.0, 50.0];
+    let id = user_slice(&mut s, r);
+    run(&mut s, "object.slice.select", json!({"slices": [id]}));
+    let undo = |s: &Session| s.doc().unwrap().history.undo.len();
+    let n = undo(&s);
+    assert_eq!(run(&mut s, "object.slice.move", json!({"dx": 0, "dy": 0}))["ids"], json!([id]));
+    assert_eq!(run(&mut s, "object.slice.setRect", json!({"id": id, "x": 10, "y": 10, "width": 100, "height": 50}))["id"], id);
+    assert_eq!(undo(&s), n, "commands");
+    let view = ViewInfo { smart_guides: false, snap_to_point: false, ..Default::default() };
+    s.select_tool("sliceSelection", view).unwrap();
+    // A move pressed inside the slice, and a resize by its bottom-right handle.
+    for (x, y) in [(30.0, 30.0), (110.0, 60.0)] {
+        for (k, dx) in [(K::Down, 0.0), (K::Drag, 20.0), (K::Drag, 0.0), (K::Up, 0.0)] {
+            s.pointer(&PointerEvent::new(k, x + dx, y), view).unwrap();
+        }
+        assert_eq!(rect_of(&mut s, id), r);
+        assert_eq!(undo(&s), n, "a drag from ({x}, {y})");
+    }
+    run(&mut s, "object.slice.move", json!({"dx": 5, "dy": 0}));
+    assert_eq!(undo(&s), n + 1, "a real move is a step");
+}
+
+/// Object slices inside one another (a path, its group and the group around that) each move by the
+/// offset once, whatever the order of the ids and however often one is listed, given or selected.
+#[test]
+fn object_slices_inside_one_another_move_once() {
+    let mut s = session();
+    let group = |s: &mut Session, ids: [u64; 2]| {
+        run(s, "select.set", json!({"ids": ids}));
+        run(s, "object.group", json!({}))["id"].as_u64().unwrap()
+    };
+    let [a, b, c] = [10.0, 40.0, 70.0].map(|x| rect(&mut s, x, 10.0, 20.0, 20.0));
+    let inner = group(&mut s, [a, b]);
+    let outer = group(&mut s, [inner, c]);
+    let user = user_slice(&mut s, [10.0, 100.0, 50.0, 50.0]);
+    for id in [a, inner, outer] {
+        run(&mut s, "object.slice.make", json!({"ids": [id]}));
+    }
+    let lefts = |s: &Session, ids: &[u64]| ids.iter().map(|id| s.doc().unwrap().doc.slice_bounds(NodeId(*id)).unwrap().x0).collect::<Vec<_>>();
+    let all = [a, inner, outer, user];
+    assert_eq!(lefts(&s, &all), [10.0; 4]);
+    for ids in [vec![outer, inner, a, user], vec![a, user, inner, outer], vec![a, outer, a, user, outer, inner]] {
+        let moved = run(&mut s, "object.slice.move", json!({"slices": ids, "dx": 10, "dy": 0}));
+        assert_eq!(moved["ids"].as_array().unwrap().len(), 4, "{ids:?}");
+        assert_eq!(lefts(&s, &all), [20.0; 4], "{ids:?}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(lefts(&s, &all), [10.0; 4], "{ids:?} undone");
+    }
+    // With the outer group left out, the path and its group still move once.
+    run(&mut s, "object.slice.select", json!({"slices": [a, inner]}));
+    run(&mut s, "object.slice.move", json!({"dx": 10, "dy": 0}));
+    assert_eq!(lefts(&s, &[a, inner, user]), [20.0, 20.0, 10.0], "the selected slices");
+}
+
 #[test]
 fn invalid_slice_toggle_flags_do_not_change_state_or_selection() {
     for (command, params) in [

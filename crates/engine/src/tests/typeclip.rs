@@ -537,8 +537,9 @@ fn creating_outlines_of_a_clipping_repeat_checks_ruby_on_every_text() {
 }
 
 /// Create Outlines and Flatten Transparency leave a clipping repeat as it was when it makes more
-/// objects than live evaluation allows, since the region it clips to would miss some of them. A
-/// hidden one does not stop the flattening.
+/// objects than live evaluation allows, since the region it clips to would miss some of them. The
+/// Flattener Preview gives the error of Flatten Transparency. A hidden one does not stop the
+/// flattening or its preview.
 #[test]
 fn outlining_type_in_a_clipping_repeat_refuses_too_many_objects() {
     use vectorcraft_doc::live::with_generation_budget;
@@ -556,6 +557,7 @@ fn outlining_type_in_a_clipping_repeat_refuses_too_many_objects() {
     for (command, params, message) in [
         ("type.createOutlines", json!({}), "Create Outlines: the clipping path makes too many objects; text was left editable"),
         ("object.flattenTransparency", flatten.clone(), "Flatten Transparency: the blends, envelopes and repeats make too many objects"),
+        ("flattener.preview", flatten, "Flatten Transparency: the blends, envelopes and repeats make too many objects"),
     ] {
         let error = with_generation_budget(1, || s.execute(command, &params)).unwrap_err();
         assert_eq!(error.to_string(), message);
@@ -570,7 +572,9 @@ fn outlining_type_in_a_clipping_repeat_refuses_too_many_objects() {
         Ok(())
     })
     .unwrap();
-    with_generation_budget(1, || s.execute("object.flattenTransparency", &json!({"ids": [group], "textToOutlines": true}))).unwrap();
+    for command in ["flattener.preview", "object.flattenTransparency"] {
+        with_generation_budget(1, || s.execute(command, &json!({"ids": [group], "textToOutlines": true}))).unwrap();
+    }
     assert!(s.doc().unwrap().doc.node(text).is_some(), "the hidden repeat keeps its type");
 
     // A visible one that clips nothing that shows gives no error in the preview or the command.
@@ -832,6 +836,27 @@ fn offsets_of_separated_clipping_paint_keep_the_reference_bounds() {
         let measured: Vec<_> = beside.iter().filter(|c| !bounds.excludes_node(c)).map(|c| c.id).collect();
         assert_eq!(measured, [], "{name}");
     }
+}
+
+/// Traps of the separated paint of clipping type go above it, and stay outside the bounds the group's
+/// effect measures as that paint does. The strokes of type scaled unevenly are filled shapes, whose
+/// edges meet the clipped art; those of other type make no traps, and the art covers its fill.
+#[test]
+fn traps_of_separated_clipping_paint_keep_the_reference_bounds() {
+    let _fonts = adding_fonts();
+    let (mut s, holder) = type_clip(uneven, false, None, false);
+    let text = the_type(&s.doc().unwrap().doc);
+    let params = json!({"moveV": 15.0, "scaleV": 120.0});
+    s.execute("effect.apply", &json!({"ids": [holder.0], "effect": "distort.transform", "params": params, "item": null})).unwrap();
+    create_outlines(&mut s, text, "outlined clipping paint");
+    s.execute("select.set", &json!({"ids": [holder.0]})).unwrap();
+    s.execute("object.pathfinder.trap", &json!({"thickness": 2})).unwrap();
+    let st = s.doc().unwrap();
+    let node = st.doc.node(holder).unwrap();
+    let bounds = node.clip_paint_bounds().unwrap();
+    let top = node.children().unwrap().last().unwrap();
+    assert_eq!(st.selection.objects, [top.id], "the traps are the group's topmost member");
+    assert!(bounds.excludes_node(top));
 }
 
 /// Roughen on a union mask keeps using the contour order of each text run after outlining.

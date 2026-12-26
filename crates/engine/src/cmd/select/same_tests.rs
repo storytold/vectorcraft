@@ -615,6 +615,7 @@ fn the_walk_hands_each_object_the_node_that_holds_it() {
     }
     // Every face, member path and the sublayer's art were visited somewhere above.
     let st = s.doc().unwrap();
+    assert_eq!((r.faces.len(), r.members.len()), (3, 3));
     assert!(r.faces.iter().chain(&r.members).all(|f| st.doc.node(*f).is_some()));
     assert!(st.doc.node(r.sublayer).is_some_and(|n| n.is_layer()));
 }

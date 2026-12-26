@@ -15,7 +15,7 @@ fn bounds(node: &egui::accesskit::Node) -> Option<Rect> {
 }
 
 /// The bounds of every node of `role` named `label` in the last frame.
-fn all_named(h: &Harness, label: &str, role: Role) -> Vec<Rect> {
+pub(super) fn all_named(h: &Harness, label: &str, role: Role) -> Vec<Rect> {
     h.nodes.iter().filter(|(_, n)| n.role() == role && n.label() == Some(label)).filter_map(|(_, n)| bounds(n)).collect()
 }
 

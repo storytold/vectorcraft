@@ -15,6 +15,20 @@ fn node(s: &Session, id: NodeId) -> vectorcraft_doc::Node {
     s.doc().unwrap().doc.node(id).cloned().unwrap()
 }
 
+/// Give symbol instance `id` a linked opacity mask that hides nothing: its art is another instance of
+/// the symbol, off the artboard, and it does not clip. With that art in its mask, the instance keeps its
+/// own effects live in the art of the group around it.
+pub(crate) fn mask_with_an_instance(s: &mut Session, id: NodeId) {
+    s.edit("Mask the instance", |d, _| {
+        let NodeKind::SymbolInstance { symbol, .. } = &d.node(id).unwrap().kind else { panic!("a symbol instance") };
+        let kind = NodeKind::SymbolInstance { symbol: symbol.clone(), xf: craft_geom::Affine::translate((-5000.0, 0.0)) };
+        let art = vectorcraft_doc::Node::new(d.alloc_id(), kind);
+        d.node_mut(id).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, false)));
+        Ok(())
+    })
+    .unwrap();
+}
+
 /// A path whose stroke names a brush the document lacks, so Expand Appearance outlines it, and is
 /// too complex to outline.
 pub(crate) fn path_with_a_missing_brush() -> (Session, NodeId) {
@@ -1221,6 +1235,41 @@ fn move_takes_several_effects_that_land_together_in_order() {
     assert_eq!(node(&s, id).appearance, before);
 }
 
+/// A 3D effect's environment is set with `effect.setParams` in one undo step and saved in the native
+/// file; an unknown environment and a value out of range are refused without an undo step.
+#[test]
+fn a_3d_environment_is_one_undo_step_and_saved() {
+    let (mut s, id) = session_with_rect();
+    s.execute("effect.apply", &json!({"effect": effects::EXTRUDE, "ids": [id.0], "item": null})).unwrap();
+    let undo = s.doc().unwrap().history.undo.len();
+    for (params, why) in [
+        (json!({"environment": "beach"}), "environment must be one of studio"),
+        (json!({"environmentRotation": 181}), "environmentRotation must be a number from -180 to 180"),
+        (json!({"environmentIntensity": 201}), "environmentIntensity must be a number from 0 to 200"),
+    ] {
+        let before = s.doc().unwrap().doc.clone();
+        let e = s.execute("effect.setParams", &json!({"ids": [id.0], "index": 0, "item": null, "params": params})).unwrap_err().to_string();
+        assert!(e.contains(why), "{params}: {e}");
+        assert_eq!(s.doc().unwrap().doc, before);
+    }
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    let plain = effects::solid_art(&node(&s, id)).unwrap();
+    let params = json!({"environment": "warehouse", "environmentRotation": -45, "environmentIntensity": 150});
+    s.execute("effect.setParams", &json!({"ids": [id.0], "index": 0, "item": null, "params": params})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    let art = effects::solid_art(&node(&s, id)).unwrap();
+    assert_ne!(art, plain);
+    // Saved and opened again, the effect keeps its environment and draws the same.
+    let restored = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    let fx = &restored.node(id).unwrap().appearance.effects[0];
+    for (key, value) in params.as_object().unwrap() {
+        assert_eq!(fx.params.get(key), Some(value), "{key}");
+    }
+    assert_eq!(effects::solid_art(restored.node(id).unwrap()).unwrap(), art);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(effects::solid_art(&node(&s, id)).unwrap(), plain);
+}
+
 /// A 3D effect's shadow is set with `effect.setParams` in one undo step, saved in the native file,
 /// drawn in exports and kept as a path by Expand Appearance; settings out of range are refused
 /// without an undo step.
@@ -1489,16 +1538,17 @@ fn the_images_of_spot_inks_count_toward_the_raster_budget() {
 }
 
 /// A group whose Transform effect's copies each carry the drop shadow listed before it, with a
-/// symbol instance whose random Transform effect takes its seed from the instance's id, stays as it
-/// is when the raster budget has no image left for a copy's shadow, with none left or with one for
-/// the first copy's: the copies keep the ids their random moves are drawn with, the group draws as
-/// before, and the document holds no image the first copy's expansion made, nor the budget its
-/// charge.
+/// symbol instance whose random Transform effect takes its seed from the instance's id and stays live
+/// for its mask, stays as it is when the raster budget has no image left for a copy's shadow, with none
+/// left or with one for the first copy's: the copies keep the ids their random moves are drawn with, the
+/// group draws as before, and the document holds no image the first copy's expansion made, nor the
+/// budget its charge.
 #[test]
 fn copies_the_raster_budget_leaves_keep_their_random_moves() {
     let (mut s, id) = session_with_rect();
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     let id = NodeId(s.execute("symbol.new", &json!({"name": "Box"})).unwrap()["id"].as_u64().unwrap());
+    mask_with_an_instance(&mut s, id);
     let random = json!({"moveH": 40, "moveV": 40, "random": true});
     s.execute("effect.apply", &json!({"ids": [id.0], "effect": "distort.transform", "params": random})).unwrap();
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
@@ -1528,17 +1578,18 @@ fn copies_the_raster_budget_leaves_keep_their_random_moves() {
 }
 
 /// A group whose Transform effect copies its symbol instance, which has a drop shadow and a random
-/// Transform effect that takes its seed from the instance's id: each copy's instance has that id.
-/// When the raster budget has no image left for a copy's shadow, with none left or with one for the
-/// first copy's, the group stays as it is: the copies keep the ids their random moves are drawn
-/// with, the group draws as before, and the document holds no image the first copy's expansion
-/// made, nor the budget its charge. With the whole budget, the group expands and each object gets
-/// an id of its own.
+/// Transform effect that takes its seed from the instance's id and stays live for the instance's mask:
+/// each copy's instance has that id. When the raster budget has no image left for a copy's shadow, with
+/// none left or with one for the first copy's, the group stays as it is: the copies keep the ids their
+/// random moves are drawn with, the group draws as before, and the document holds no image the first
+/// copy's expansion made, nor the budget its charge. With the whole budget, the group expands and each
+/// object gets an id of its own.
 #[test]
 fn a_member_the_raster_budget_leaves_keeps_its_random_move() {
     let (mut s, id) = session_with_rect();
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     let id = NodeId(s.execute("symbol.new", &json!({"name": "Box"})).unwrap()["id"].as_u64().unwrap());
+    mask_with_an_instance(&mut s, id);
     let shadow = json!({"x": 10, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
     s.execute("effect.apply", &json!({"ids": [id.0], "effect": "stylize.dropShadow", "params": shadow})).unwrap();
     let random = json!({"moveH": 40, "moveV": 40, "random": true});
@@ -1762,6 +1813,43 @@ fn type_path_review_expansion_budget_preserves_seeded_frame() {
     assert_eq!(d.node(id), before.node(id), "the original IDs and effects stay intact");
     assert_eq!(d.images, before.images);
     assert_eq!((raster.images, raster.pixels), (0, u64::MAX));
+}
+
+/// Expand Appearance of area type with a 3D effect, a Pathfinder effect and a frame that has an
+/// effect of its own makes the faces the canvas draws: those of the frame and the characters
+/// together, combined.
+#[test]
+fn type_with_a_framed_solid_expands_to_its_combined_faces() {
+    use vectorcraft_doc::{Appearance, Effect, Node};
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let result = s.execute("text.create", &json!({"text": "Hi", "x": 20, "y": 20, "area": {"width": 100, "height": 80}})).unwrap();
+    let id = NodeId(result["id"].as_u64().unwrap());
+    let mut d = s.doc().unwrap().doc.as_ref().clone();
+    let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+    let n = d.node_mut(id).unwrap();
+    n.appearance.effects = vec![effect("threeD.extrude", json!({"depth": 20, "position": "isometricTop"})), effect("pathfinder.add", json!({}))];
+    let NodeKind::Text(t) = &mut n.kind else { panic!("text") };
+    let mut frame = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+    frame.effects.push(effect("path.offsetPath", json!({"offset": 10})));
+    t.type_path_paint = Some(Box::new(frame));
+
+    let shapes = |n: &Node| {
+        let mut count = 0;
+        n.walk(&mut |c| count += usize::from(c.path_data().is_some()));
+        count
+    };
+    let faces = effects::solid_art_drawn_in(Some(&d), d.node(id).unwrap()).unwrap();
+    let drawn = effects::evaluate_container(Some(&d), &faces).unwrap();
+    assert!(shapes(&drawn) < shapes(&faces), "{} and {}", shapes(&drawn), shapes(&faces));
+
+    let mut raster = super::RasterBudget::new();
+    let mut out = vec![];
+    super::expand_node(&mut d, id, &[], &mut out, &mut raster);
+    let expanded = d.node(id).unwrap();
+    assert_eq!(shapes(expanded), shapes(&drawn));
+    let (got, want) = (expanded.geometric_bounds().unwrap(), drawn.geometric_bounds().unwrap());
+    assert!((got.width() - want.width()).abs() < 1e-6 && (got.height() - want.height()).abs() < 1e-6, "{got:?} and {want:?}");
 }
 
 /// Frame effects and nested frame effects both prevent unsafe renumbering after partial expansion.
