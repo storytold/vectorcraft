@@ -475,6 +475,46 @@ fn a_language_and_alignment_set_by_hand_are_overrides() {
     }
 }
 
+/// The language and the alignment chosen for new type with no type selected are overrides, also when
+/// new type has the same ones from the preferences and the interface. They stay when another setting
+/// is chosen. A setting chosen alone leaves them to the styles, and `reset` does again.
+#[test]
+fn a_language_and_alignment_chosen_for_new_type_are_overrides() {
+    let (mut s, _) = german_japanese_session();
+    let choose = |s: &mut Session, p: Value| s.execute("text.newTypeStyle", &p).unwrap()["attrs"].clone();
+    // New type on a path and as point type, made with `attrs`, once Body is applied to it.
+    let styled = |s: &mut Session, attrs: &Value, clear: bool| {
+        let path = s.execute("path.create", &json!({"d": "M 10 200 L 400 200"})).unwrap()["id"].clone();
+        let on_path = json!({"path": path, "mode": "onPath", "text": "Along", "attrs": attrs});
+        let point = json!({"x": 10, "y": 90, "text": "Point", "attrs": attrs});
+        [("text.createInPath", on_path), ("text.create", point)].map(|(command, p)| {
+            let id = s.execute(command, &p).unwrap()["id"].as_u64().unwrap();
+            assert_eq!(language_and_align(s, id), made_with(), "{command}");
+            s.execute("paraStyle.apply", &json!({"name": "Body", "id": id, "clearOverrides": clear})).unwrap();
+            language_and_align(s, id)
+        })
+    };
+    let tracking = choose(&mut s, json!({"tracking": 50}));
+    assert_eq!(tracking, json!({"tracking": 50.0}));
+    assert_eq!(styled(&mut s, &tracking, false), [body_gives(), body_gives()]);
+
+    let chosen = json!({"language": "de", "charAlign": "emBoxCenter"});
+    assert_eq!(choose(&mut s, json!({"reset": true, "language": "German", "charAlign": "emBoxCenter"})), chosen);
+    assert_eq!(choose(&mut s, json!({"tracking": 50})), json!({"language": "de", "charAlign": "emBoxCenter", "tracking": 50.0}));
+    assert_eq!(styled(&mut s, &chosen, false), [made_with(), made_with()]);
+    assert_eq!(styled(&mut s, &chosen, true), [body_gives(), body_gives()]);
+    // One of them alone leaves the other to the style.
+    let language = choose(&mut s, json!({"reset": true, "language": "de"}));
+    assert_eq!(language, json!({"language": "de"}));
+    let mixed = (made_with().0, body_gives().1);
+    assert_eq!(styled(&mut s, &language, false), [mixed.clone(), mixed]);
+    assert_eq!(choose(&mut s, json!({"reset": true})), json!({}));
+
+    // What [Normal Paragraph Style] gives is a style's own, so choosing it keeps nothing.
+    s.execute("paraStyle.setAttrs", &json!({"name": NORMAL_PARA, "charAttrs": chosen})).unwrap();
+    assert_eq!(choose(&mut s, chosen), json!({}));
+}
+
 /// A language set on a part of the type, then on all of it, leaves one run: nothing keeps the parts
 /// apart anymore. So does a size set on all of the type. Setting on all of it what it has joins
 /// nothing and is no undo step.

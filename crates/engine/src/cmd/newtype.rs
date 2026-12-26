@@ -5,8 +5,10 @@
 //! [Formatting type](https://web.archive.org/web/20250805212800/https://helpx.adobe.com/illustrator/using/formatting-type.html)).
 //!
 //! A document keeps them while it is open ([`crate::DocState::new_type_attrs`]) as the attributes
-//! that differed from what new type has without them when they were chosen. They are no part of the document: not saved, no
-//! undo step, and the revision stays. A canceled preview or undo scope puts them back.
+//! that differed from what new type has without them when they were chosen, and a language or
+//! Character Alignment chosen that new type has from the preferences or a Japanese interface. They
+//! are no part of the document: not saved, no undo step, and the revision stays. A canceled preview
+//! or undo scope puts them back.
 
 use std::sync::Arc;
 
@@ -35,7 +37,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         "Character Settings for New Type",
         [],
         None,
-        "{reset?: bool = false (first go back to [Normal Character Style] with the charAttrs of [Normal Paragraph Style] over it), …character settings of text.setRangeStyle} choose the character settings the Type tools give new type in the active document, what the Character and OpenType panels, the Control panel and the font menus do with no type selected; settings left out stay as chosen, and with none given nothing changes. id, start, end, story, keepLineGap, fill, stroke, keepModel, strokeWidth, strokeOptions, kerningBefore and glyphAlternate are refused. Kept until the document closes: not saved, not undoable. text.create takes them only from its own `attrs` → {attrs: {name: value} (the settings chosen, less a value that those two styles gave already when it was chosen; a setting stays when a style later gives the same value, until another value is chosen for it or `reset`; as text.create and charStyle.new take them), fontChanged?: bool (with font: whether new type was set in another family before), warning?: text (the font or style set isn't available: new type is drawn in the fallback font or the family's closest style)}",
+        "{reset?: bool = false (first go back to [Normal Character Style] with the charAttrs of [Normal Paragraph Style] over it), …character settings of text.setRangeStyle} choose the character settings the Type tools give new type in the active document, what the Character and OpenType panels, the Control panel and the font menus do with no type selected; settings left out stay as chosen, and with none given nothing changes. id, start, end, story, keepLineGap, fill, stroke, keepModel, strokeWidth, strokeOptions, kerningBefore and glyphAlternate are refused. Kept until the document closes: not saved, not undoable. text.create takes them only from its own `attrs` → {attrs: {name: value} (the settings chosen, less a value that new type had already when it was chosen, except a `language` that it had from the Hyphenation preferences and a `charAlign` that it had from a Japanese interface; a setting stays when a style later gives the same value, until another value is chosen for it or `reset`; as text.create and charStyle.new take them), fontChanged?: bool (with font: whether new type was set in another family before), warning?: text (the font or style set isn't available: new type is drawn in the fallback font or the family's closest style)}",
         has_doc,
         set
     )]
@@ -70,11 +72,22 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let plain = plain(s)?;
     let before = with_stored_char_attrs(&plain, &chosen, ID)?;
-    let kept = if reset { Arc::default() } else { chosen.clone() };
+    let mut kept = if reset { Arc::default() } else { chosen.clone() };
     let mut style = if reset { plain.clone() } else { before.clone() };
     // New type is made at its own size: its points are the document's.
     change.localize(&TextObject::point(Point::ZERO, "", style.clone()), ID)?;
     change.apply(&mut style);
+    // The language of the preference and the alignment of a Japanese interface follow a style applied
+    // later. Chosen here, the same value is the type's own ([`CharStyle::new_type`]).
+    let from_interface = s.japanese_interface() && !super::create::normal_sets_char_align(s);
+    for (key, nobody_set) in [("language", plain.new_type.language.is_some()), ("charAlign", from_interface)] {
+        if nobody_set
+            && given(p, key).is_some()
+            && let Some(v) = char_attrs(&style).remove(key)
+        {
+            Arc::make_mut(&mut kept).insert(key.to_string(), v);
+        }
+    }
     let attrs = settings(&style, &plain, &kept);
     let mut out = json!({ "attrs": attrs });
     if given(p, "font").is_some() {

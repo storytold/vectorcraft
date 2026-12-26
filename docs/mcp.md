@@ -24760,10 +24760,11 @@ back to `[Normal Character Style]` with the `charAttrs` of `[Normal Paragraph St
 `glyphAlternate` are refused, naming the key.
 
 It returns `{attrs, warning?}`: `attrs` holds the settings chosen, by the names `charStyle.new` takes, without a value that
-those two styles gave already when it was chosen. A setting in it stays when one of the styles later gives the same value
-and other settings are chosen, until another value is chosen for it or `reset` clears it. `warning` names a font or style
-that is not available. Each document keeps its own settings until it closes. They are not saved and record no undo step.
-A plug-in may not call the command.
+new type had already when it was chosen. A `language` that new type had from Preferences › Hyphenation, and a `charAlign`
+that it had from a Japanese interface, are kept when chosen, and are overrides of the type made with them. A setting in
+it stays when one of the styles later gives the same value and other settings are chosen, until another value is chosen
+for it or `reset` clears it. `warning` names a font or style that is not available. Each document keeps its own
+settings until it closes. They are not saved and record no undo step. A plug-in may not call the command.
 
 `text.create` and `text.createInPath` take such an object as `attrs`, checked as `charStyle.new` checks its own; `size`,
 `font`, `style` and `color` win over it. The Type tools fill it with the settings chosen. Without `attrs`, the two
