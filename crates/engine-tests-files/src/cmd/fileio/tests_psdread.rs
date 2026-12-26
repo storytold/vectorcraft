@@ -315,6 +315,219 @@ fn transparency_comes_back_straight_and_extra_channels_without_it_stay_out() {
     assert!(r == 255 && g <= 1 && a == 128, "{:?}", pixels(&deep));
 }
 
+/// The merged image of a 32-bit file with transparency is stored on white in linear light: half
+/// transparent, a linear 0.5 is stored as 0.75, and comes back as 188, sRGB's number for 0.5.
+#[test]
+fn thirty_two_bit_transparency_comes_back_straight() {
+    let [three_quarters, half] = [0.75f32, 0.5].map(f32::to_be_bytes);
+    let gray = psd(1, 2, (1, 1), 32, 1, &[], &[], &layer_count(-1, false), &raw(&[&three_quarters, &half]));
+    assert_eq!(pixels(&gray), [[188, 188, 188, 128]]);
+    let planes: [&[u8]; 4] = [&three_quarters, &three_quarters, &half, &half];
+    let rgb = psd(1, 4, (1, 1), 32, 3, &[], &[], &layer_count(-1, false), &raw(&planes));
+    assert_eq!(pixels(&rgb), [[188, 188, 0, 128]]);
+}
+
+#[test]
+fn a_tag_marks_the_transparency_of_files_with_a_positive_layer_count() {
+    let planes = red_and_selections(57);
+    let bim: &[u8; 4] = b"8BIM";
+    let one: &[u8] = &[0, 1];
+    // The mark after a 5-byte block padded to `pad` bytes more, not to 4 bytes.
+    let after_pad = |pad: usize| {
+        let mut s = tagged_layers(1, &[], false);
+        s.extend(b"8BIMPatt\0\0\0\x05\x07\x07\x07\x07\x07");
+        s.resize(s.len() + pad, 0);
+        s.extend(b"8BIMMt32\0\0\0\0");
+        s
+    };
+    let files = [
+        ("after a block padded to 2 bytes", 1, 57, after_pad(1)),
+        ("after a block without padding", 1, 57, after_pad(0)),
+        ("Mt32", 1, 57, tagged_layers(1, &[(bim, b"Mt32", &[])], false)),
+        ("Mtrn, 4 channels", 1, 4, tagged_layers(1, &[(bim, b"Mtrn", &[])], false)),
+        ("no layer info", 1, 57, tagged_layers(0, &[(bim, b"Mt16", &[])], false)),
+        ("after layers in a block", 1, 57, tagged_layers(0, &[(bim, b"Lr16", one), (bim, b"Mt16", &[])], false)),
+        // The layers, and their negative count, in a block after a layer info that has none.
+        ("Layr", 1, 57, tagged_layers(0, &[(bim, b"Layr", &[0xff, 0xff])], false)),
+        ("PSB", 2, 57, tagged_layers(1, &[(b"8B64", b"Mt32", &[])], true)),
+        ("PSB, MTrn", 2, 57, tagged_layers(1, &[(bim, b"MTrn", &[])], true)),
+        // Linked files, whose length takes 8 bytes in a PSB too, stored before the mark.
+        ("PSB, after linked files", 2, 57, tagged_layers(1, &[(bim, b"lnkE", &[7; 5]), (bim, b"Mt32", &[])], true)),
+        ("PSB, after a pattern", 2, 57, tagged_layers(1, &[(bim, b"Patt", &[7; 5]), (bim, b"Mt32", &[])], true)),
+    ];
+    for (name, version, channels, layers) in files {
+        let f = psd(version, channels, (1, 1), 8, 3, &[], &[], &layers, &raw(&planes[..usize::from(channels)]));
+        let [r, g, b, a] = pixels(&f)[0];
+        assert!(r == 255 && g <= 1 && b <= 1 && a == 128, "{name}: {:?}", [r, g, b, a]);
+    }
+}
+
+#[test]
+fn a_transparency_tag_without_an_extra_channel_reads_as_opaque() {
+    let layers = tagged_layers(0, &[(b"8BIM", b"Mtrn", &[])], false);
+    let raw = raw(&[&[200], &[100], &[50]]);
+    // PackBits stores three row lengths, then three one-byte literals.
+    let packed = [0, 1, 0, 2, 0, 2, 0, 2, 0, 200, 0, 100, 0, 50];
+    for (compression, data) in [("raw", raw.as_slice()), ("PackBits", packed.as_slice())] {
+        let f = psd(1, 3, (1, 1), 8, 3, &[], &[], &layers, data);
+        assert_eq!(pixels(&f), [[200, 100, 50, 255]], "{compression}");
+    }
+}
+
+/// The alpha channel names of an RGB file with 57 channels, as Unicode names (resource 1045) or
+/// Pascal strings (1006): `first`, then a name for each of `rest` saved selections.
+fn channel_names(unicode: bool, first: &str, rest: usize) -> Vec<u8> {
+    let mut data = vec![];
+    for name in std::iter::once(first).chain(std::iter::repeat_n("Alpha", rest)) {
+        if unicode {
+            data.extend((name.len() as u32).to_be_bytes());
+            data.extend(name.encode_utf16().flat_map(u16::to_be_bytes));
+        } else {
+            data.push(name.len() as u8);
+            data.extend(name.bytes());
+        }
+    }
+    resource(if unicode { 1045 } else { 1006 }, b"", &data)
+}
+
+#[test]
+fn channel_names_mark_the_transparency_of_files_with_their_layers_in_a_block() {
+    // The planes of `red_and_selections`, in 16 bits.
+    let wide: Vec<[u8; 2]> = red_and_selections(57).iter().map(|p| [p[0], p[0]]).collect();
+    let image = raw(&wide.iter().map(|p| &p[..]).collect::<Vec<_>>());
+    let in_block = tagged_layers(0, &[(b"8BIM", b"Lr16", &[0, 1])], true);
+    let with_section = tagged_layers(1, &[(b"8BIM", b"Lr16", &[0, 1])], true);
+    let file = |names: &[u8], layers: &[u8]| psd(2, 57, (1, 1), 16, 3, &[], names, layers, &image);
+    for (unicode, layers) in [(true, &in_block), (false, &in_block), (true, &with_section)] {
+        // 57 channels less the 3 color ones: the transparency and 53 saved selections.
+        let [r, g, b, a] = pixels(&file(&channel_names(unicode, "Transparency", 53), layers))[0];
+        assert!(r == 255 && g <= 1 && b <= 1 && a == 128, "Unicode {unicode}: {:?}", [r, g, b, a]);
+    }
+    let named = channel_names(true, "Transparency", 53);
+    // Only the first `Lr16` block's count matters: not those of the layer info and other blocks.
+    let unused = tagged_layers(-1, &[(b"8BIM", b"Lr16", &[0, 1]), (b"8BIM", b"Lr32", &[0xff, 0xff]), (b"8BIM", b"Lr16", &[0xff, 0xff])], true);
+    // An empty `Lr16` block and one with a count of 0 replace the layer info's count too.
+    let empty = tagged_layers(-1, &[(b"8BIM", b"Lr16", &[])], true);
+    let zero = tagged_layers(-1, &[(b"8BIM", b"Lr16", &[0, 0])], true);
+    let pascal = channel_names(false, "Transparency", 53);
+    // The Pascal names take 13 + 53 * 6 bytes, followed by one pad byte.
+    let [r, g, b, a] = pixels(&file(&pascal[..pascal.len() - 1], &in_block))[0];
+    assert!(r == 255 && g <= 1 && b <= 1 && a == 128, "Pascal names without the final pad: {:?}", [r, g, b, a]);
+    // Unicode names take precedence even when they are too long to read.
+    let both = [channel_names(true, "Alpha 1", 53), pascal.clone()].concat();
+    let too_long = [resource(1045, b"", &[0; (1 << 16) + 2]), pascal].concat();
+    for (what, f) in [
+        ("other Unicode names", file(&both, &in_block)),
+        ("Unicode names too long to be read", file(&too_long, &in_block)),
+        ("no names", file(&[], &in_block)),
+        ("no names, and unused negative counts", file(&[], &unused)),
+        ("a negative count and an empty block", file(&[], &empty)),
+        ("a negative count and a block with a count of 0", file(&[], &zero)),
+        ("another first name", file(&channel_names(true, "Alpha 1", 53), &in_block)),
+        ("a channel without a name", file(&channel_names(true, "Transparency", 52), &in_block)),
+        ("layers outside a block", file(&named, &layer_count(1, true))),
+        ("no layers", file(&named, &[])),
+    ] {
+        let e = decode(&f, 1 << 30, naive).unwrap_err();
+        assert!(e.contains("header is damaged"), "{what}: {e}");
+    }
+}
+
+#[test]
+fn a_32_bit_file_marks_its_transparency_in_its_layer_block() {
+    // Half-transparent white, then saved selections.
+    let [one, half] = [1.0f32, 0.5].map(f32::to_be_bytes);
+    let mut planes: Vec<&[u8]> = vec![&one, &one, &one, &half];
+    planes.resize(57, &one);
+    let file = |names: &[u8], count: &[u8]| {
+        let layers = tagged_layers(1, &[(b"8BIM", b"Lr32", count)], false);
+        psd(1, 57, (1, 1), 32, 3, &[], names, &layers, &raw(&planes))
+    };
+    let named = channel_names(true, "Transparency", 53);
+    assert_eq!(pixels(&file(&[], &[0xff, 0xff])), [[255, 255, 255, 128]], "a negative count");
+    assert_eq!(pixels(&file(&named, &[0, 1])), [[255, 255, 255, 128]], "channel names");
+    // An empty block and one with a count of 0 hold no layers.
+    for count in [vec![], vec![0, 0]] {
+        let e = decode(&file(&named, &count), 1 << 30, naive).unwrap_err();
+        assert!(e.contains("header is damaged"), "{count:?}: {e}");
+    }
+    // Without a block of its depth, a file keeps its layers in one of another key.
+    let layers = tagged_layers(0, &[(b"8BIM", b"Layr", &[0xff, 0xff])], false);
+    let other = psd(1, 57, (1, 1), 32, 3, &[], &[], &layers, &raw(&planes));
+    assert_eq!(pixels(&other), [[255, 255, 255, 128]], "Layr");
+}
+
+/// The one-pixel, 8-bit planes of an RGB file with `channels` channels (4 or more): half-transparent
+/// red stored on white, its transparency, then saved selections.
+fn red_and_selections(channels: usize) -> Vec<&'static [u8]> {
+    let mut planes: Vec<&[u8]> = vec![&[255], &[127], &[127], &[128]];
+    planes.resize(channels, &[9]);
+    planes
+}
+
+#[test]
+fn a_document_with_56_channels_keeps_its_transparency_in_a_57th() {
+    let planes = red_and_selections(57);
+    // PackBits: every row's byte count, then each row as one literal byte.
+    let packed = |count_bytes: usize| {
+        let mut d: Vec<u8> = vec![0, 1];
+        planes.iter().for_each(|_| d.extend(&2u32.to_be_bytes()[4 - count_bytes..]));
+        planes.iter().for_each(|p| d.extend([0, p[0]]));
+        d
+    };
+    let files = [
+        ("raw", psd(1, 57, (1, 1), 8, 3, &[], &[], &layer_count(-1, false), &raw(&planes))),
+        ("PackBits", psd(1, 57, (1, 1), 8, 3, &[], &[], &layer_count(-1, false), &packed(2))),
+        ("PSB", psd(2, 57, (1, 1), 8, 3, &[], &[], &layer_count(-1, true), &packed(4))),
+    ];
+    for (name, f) in files {
+        let [r, g, b, a] = pixels(&f)[0];
+        assert!(r == 255 && g <= 1 && b <= 1 && a == 128, "{name}: {:?}", [r, g, b, a]);
+        let params = json!({"name": "full.psd", "dataBase64": vectorcraft_format::base64_encode(&f)});
+        let alpha = |doc: &Document, id: NodeId| {
+            let NodeKind::Image(im) = &doc.node(id).unwrap().kind else { panic!("the merged image") };
+            craft_image_codecs::decode(&doc.images.get(&im.key).unwrap().bytes).unwrap().to_rgba8().as_chunks::<4>().0[0][3]
+        };
+        let mut s = Session::new();
+        s.execute("document.open", &params).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        assert_eq!(alpha(doc, doc.layers[0].children().unwrap()[0].id), 128, "{name}: opened");
+        s.execute("file.new", &json!({"width": 20, "height": 20})).unwrap();
+        let r = s.execute("file.place", &params).unwrap();
+        assert_eq!(alpha(&s.doc().unwrap().doc, NodeId(r["ids"][0].as_u64().unwrap())), 128, "{name}: placed");
+    }
+}
+
+#[test]
+fn a_57th_channel_that_is_not_transparency_and_a_58th_are_refused() {
+    let planes = red_and_selections(57);
+    let transparent = layer_count(-1, false);
+    let tagged = tagged_layers(1, &[(b"8BIM", b"Mt32", &[])], false);
+    // A tag that says it holds 4 bytes, at the end of the section.
+    let cut = [&tagged_layers(1, &[], false)[..], b"8BIMMt32\0\0\0\x04"].concat();
+    let files = [
+        ("a tag cut short", psd(1, 57, (1, 1), 8, 3, &[], &[], &cut, &raw(&planes))),
+        ("no layers", psd(1, 57, (1, 1), 8, 3, &[], &[], &[], &raw(&planes))),
+        ("a positive layer count", psd(1, 57, (1, 1), 8, 3, &[], &[], &layer_count(1, false), &raw(&planes))),
+        // An 8-bit file whose layer info has layers doesn't keep them in a block.
+        ("an unused block", psd(1, 57, (1, 1), 8, 3, &[], &[], &tagged_layers(1, &[(b"8BIM", b"Layr", &[0xff, 0xff])], false), &raw(&planes))),
+        ("another tag", psd(1, 57, (1, 1), 8, 3, &[], &[], &tagged_layers(1, &[(b"8BIM", b"Patt", &[])], false), &raw(&planes))),
+        ("a damaged tag", psd(1, 57, (1, 1), 8, 3, &[], &[], &tagged_layers(1, &[(b"JUNK", b"Mt32", &[])], false), &raw(&planes))),
+        // Multichannel mode has no transparency.
+        ("Multichannel", psd(1, 57, (1, 1), 8, 7, &[], &[], &transparent, &raw(&planes))),
+        ("Multichannel with a tag", psd(1, 57, (1, 1), 8, 7, &[], &[], &tagged, &raw(&planes))),
+        ("58 channels", psd(1, 58, (1, 1), 8, 3, &[], &[], &transparent, &raw(&red_and_selections(58)))),
+        ("58 channels with a tag", psd(1, 58, (1, 1), 8, 3, &[], &[], &tagged, &raw(&red_and_selections(58)))),
+    ];
+    for (name, f) in files {
+        let e = decode(&f, 1 << 30, naive).unwrap_err();
+        assert!(e.contains("header is damaged"), "{name}: {e}");
+    }
+    // 56 channels need no transparency.
+    let full = psd(1, 56, (1, 1), 8, 3, &[], &[], &[], &raw(&planes[..56]));
+    assert_eq!(pixels(&full), [[255, 127, 127, 255]]);
+}
+
 #[test]
 fn packbits_zip_and_psb_files_read() {
     // PackBits in a PSB: 4-byte row counts, transparency from a negative layer count.

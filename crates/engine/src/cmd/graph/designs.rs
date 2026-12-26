@@ -229,9 +229,20 @@ pub(crate) fn redraw_symbols_with_designs(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many subtrees [`holds`] walked on this thread.
+    pub(super) static DESIGN_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether `n`'s subtree, the art of opacity masks included, holds a graph that draws a series
-/// with one of the designs `names`.
+/// with one of the designs `names`. The subtree is not walked when `names` is empty.
 fn holds(n: &Node, names: &std::collections::BTreeSet<String>) -> bool {
+    if names.is_empty() {
+        return false;
+    }
+    #[cfg(test)]
+    DESIGN_WALKS.set(DESIGN_WALKS.get() + 1);
     let mut found = false;
     vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
         found |= m.extras().graph.as_deref().is_some_and(|g| names.iter().any(|name| draws_with(g, name)));

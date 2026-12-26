@@ -306,11 +306,18 @@ fn relinking_all_instances_keeps_apart_files_of_one_name_from_different_folders(
     let here = place.to_string_lossy().into_owned();
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
-    // Three files, each in two drawings. One is written in another case the second time. The last one
-    // is beside the drawings, named with its path and without. Each drawing shows its file twice.
-    let mut files = [const { std::collections::BTreeSet::new() }; 3];
+    // Each file is in two drawings, and each drawing shows its file twice. Two files are written in
+    // another case the second time. The third one is beside the drawings, named with its path and without.
+    let mut first = vec!["Disk:one:logo.png", "Disk:two:logo.png", here.as_str()];
+    let mut second = vec!["disk:One:logo.png", "Disk:two:logo.png", ""];
+    // These are places of their own on Windows.
+    if !cfg!(windows) {
+        first.extend([r"C:\one\logo.png", "C:/two/logo.png"]);
+        second.extend([r"c:\One\logo.png", "c:/Two/logo.png"]);
+    }
+    let mut files = vec![std::collections::BTreeSet::new(); first.len()];
     let mut placed = std::collections::BTreeSet::new();
-    for (file, path) in ["Disk:one:logo.png", "Disk:two:logo.png", here.as_str(), "disk:One:logo.png", "Disk:two:logo.png", ""].iter().enumerate() {
+    for (file, path) in first.iter().chain(&second).enumerate() {
         let drawing = dir.join("mark.fh9");
         std::fs::write(&drawing, vectorcraft_freehand::synth::linked_image("logo.png", path.as_bytes(), 9)).unwrap();
         s.execute("file.place", &json!({"path": drawing.to_string_lossy()})).unwrap();
@@ -319,7 +326,7 @@ fn relinking_all_instances_keeps_apart_files_of_one_name_from_different_folders(
                 && placed.insert(n.id.0)
             {
                 assert_eq!(std::path::Path::new(&image.link.as_ref().unwrap().path), place);
-                files[file % 3].insert(n.id.0);
+                files[file % first.len()].insert(n.id.0);
             }
         });
     }
