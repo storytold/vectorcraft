@@ -65,9 +65,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use craft_geom::{Affine, Homography, Point, Rect, Size, Vec2, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Appearance, Document, ImageObject, Knockout, LinkInfo, Node, NodeId, NodeKind, PageBox, Scaling, SliceOptions, SymbolBoxes};
+use vectorcraft_doc::{Appearance, Document, ImageObject, Knockout, LinkInfo, Node, NodeId, NodeKind, PageBox, SliceOptions, SymbolBoxes};
+pub(crate) use vectorcraft_engine_art::placed;
 use vectorcraft_pdf::CropTo;
 
+pub(crate) use super::fileio::ppi::pt_per_px;
 use super::fileio::{self, Format, RasterImage};
 use super::{
     CommandSpec, Result, Session, always, bad, bool_or, check_numbers, check_switches, cmd, finite_numbers, has_doc, object_param, str_param,
@@ -183,12 +185,6 @@ pub const DCS_HEAD_BYTES: usize = dcs::HEAD_BYTES;
 /// document. `None` when `head` can't tell.
 pub fn head_is_dcs(head: &[u8], size: u64) -> Option<bool> {
     dcs::head_is_dcs(head, size)
-}
-
-/// Points per pixel of a raster image at the resolution it declares (72 ppi when none).
-pub(crate) fn pt_per_px(ppi: Option<(f64, f64)>) -> (f64, f64) {
-    let (x, y) = ppi.unwrap_or((72.0, 72.0));
-    (72.0 / x, 72.0 / y)
 }
 
 /// [`load_sliced`] without the slices.
@@ -1190,19 +1186,6 @@ fn vector_group(d: &mut Document, mut src: Document, mut nodes: Vec<Node>, clip:
 fn story_node(d: &mut Document, mut story: text::Story, frame: Rect) -> Result<Node> {
     std::mem::take(&mut story.pictures).place(d, &mut story.runs, &story.paras, frame)?;
     Ok(Node::new(d.alloc_id(), NodeKind::Text(Box::new(text::area_text(story, frame, &d.setup)))))
-}
-
-/// `node` moved and scaled by `m` as placed art: strokes, effects, pattern tiles and unlinked
-/// opacity masks go along, and so do the strokes in the art of its symbol instances and the pattern
-/// tiles the instances put on that art. The rest of the symbols' art is placed by [`symbols::fit`].
-pub(crate) fn placed(mut node: Node, m: Affine) -> Node {
-    let scaling = Scaling { strokes: true, effects: Some(vectorcraft_render::effects::scale_effect), symbol_art_strokes: true, ..Default::default() };
-    vectorcraft_doc::pattern::place_art(&mut node, m, scaling);
-    adopt::each_mut(&mut node, &mut |n| {
-        vectorcraft_doc::pattern::transform_pattern_paints(n, m);
-        symbols::place_override_tiles(n, m);
-    });
-    node
 }
 
 // ---------- file.place ----------

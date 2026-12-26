@@ -39,6 +39,7 @@ use vectorcraft_doc::{
     Appearance, ColorMode, DataValue, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeId, NodeKind, PageBox, PlacedDocument, PlacementOptions,
     StoredPlace, StoredRoot,
 };
+pub(crate) use vectorcraft_import::load::{kept_unread, readable, readable_and_kept};
 
 use super::fileio::{self, RasterImage, absolute_path, file_created, file_stamp, read_file, write_file};
 use super::place::dcs::{PlateComparison, PlateFingerprints, compare_plate_files, compare_plate_files_with};
@@ -1754,42 +1755,6 @@ pub(crate) fn store_image(d: &mut Document, key: &str, full: ImageBlob, linked: 
     };
     let blob = if linked { fileio::preview_with_metadata(blob, kept_preview) } else { blob };
     d.images.insert(key.to_string(), blob);
-}
-
-/// Whether `bytes` are a PNG, JPEG, GIF or WebP file, the formats [`fileio::raster_image`] keeps
-/// as they are after reading only their header, or a `.pcraft` document, whose full-size composite
-/// or preview it keeps the same way.
-pub(crate) fn kept_unread(bytes: &[u8]) -> bool {
-    use craft_image_codecs::Format as F;
-    matches!(craft_image_codecs::detect(bytes), Some(F::Png | F::Jpeg | F::Gif | F::WebP)) || fileio::is_pcraft(bytes)
-}
-
-/// `blob`, an image [`fileio::raster_image`] read from a file, ready to keep. When `unread` (the
-/// file is one [`kept_unread`] names), its pixels are decoded once to check that they can be read,
-/// and a `linked` image's preview is made from that decode ([`ImageBlob::checked_with_proxy`]);
-/// otherwise a `linked` image gets its preview ([`ImageBlob::with_proxy`]). The preview keeps the
-/// clipping path the image keeps ([`fileio::preview_with_clip`]). An error when the pixels can't
-/// be read.
-pub(crate) fn readable(blob: ImageBlob, unread: bool, linked: bool) -> Result<ImageBlob> {
-    if !unread {
-        return Ok(if linked { fileio::preview_with_clip(blob.with_proxy()) } else { blob });
-    }
-    blob.checked_with_proxy(linked).map(fileio::preview_with_clip).ok_or_else(|| EngineError::Other("the image's pixels can't be read".into()))
-}
-
-/// [`readable`], and the pixels it decoded are kept in the image store the renderers share
-/// ([`vectorcraft_render::keep_decoded_image`]), so the first frame that draws the image finds
-/// them there and does not decode the file again.
-pub(crate) fn readable_and_kept(blob: ImageBlob, unread: bool, linked: bool) -> Result<ImageBlob> {
-    if !unread {
-        return readable(blob, unread, linked);
-    }
-    let (blob, pixels) = blob.checked_with_pixels(linked).ok_or_else(|| EngineError::Other("the image's pixels can't be read".into()))?;
-    let blob = fileio::preview_with_clip(blob);
-    if let Some(pixels) = pixels {
-        vectorcraft_render::keep_decoded_image(&blob, pixels);
-    }
-    Ok(blob)
 }
 
 /// Keeps the pixels of `blob`, an image Color Settings' policies wrote again, in the renderers'
