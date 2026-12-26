@@ -6195,7 +6195,10 @@ fn a_stroke_of_no_weight_draws_when_its_effects_in_order_leave_pixels() {
     let white_under = |count: usize| -> Vec<Effect> {
         std::iter::once(image("white", false)).chain(std::iter::repeat_n(image("transparent", false), count)).collect()
     };
+    let mut moved_under = white_under(16);
+    moved_under.insert(1, effect("distort.transform", serde_json::json!({"moveH": 20})));
     let cases = [
+        ("a white image that a Transform effect places under 16 clear ones", moved_under, true),
         ("a white image", vec![image("white", false)], true),
         ("a clear image", vec![image("transparent", false)], false),
         ("a flood filter", vec![filter(flood)], true),

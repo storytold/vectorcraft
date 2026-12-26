@@ -162,8 +162,8 @@ fn a_weightless_strokes_svg_filter_needs_a_primitive_that_creates_pixels() {
 fn a_clipping_mask_keeps_a_white_image_where_the_outline_has_an_area() {
     let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
     let masked = [effect("rasterize", serde_json::json!({"background": "white", "clippingMask": true}))];
-    assert!(effects_paint_without_input(&masked, true, |_| true));
-    assert!(!effects_paint_without_input(&masked, false, |_| true));
+    assert!(effects_paint_without_input(&masked, true, |_| true, |_| false));
+    assert!(!effects_paint_without_input(&masked, false, |_| true, |_| false));
     let black = Paint::solid(Color::BLACK);
     let fill = AppearanceItem::Fill(FillLayer { opacity: 0.0, ..FillLayer::new(black.clone()) });
     let stroke = |width| AppearanceItem::Stroke(StrokeLayer { opacity: 0.0, ..StrokeLayer::new(black.clone(), width) });
@@ -173,8 +173,29 @@ fn a_clipping_mask_keeps_a_white_image_where_the_outline_has_an_area() {
         assert_eq!(appearance.paints_members(), paints);
     }
     let filter = [effect("svg.filter", serde_json::json!({}))];
-    assert!(effects_paint_without_input(&filter, false, |_| true));
-    assert!(!effects_paint_without_input(&filter, false, |_| false));
+    assert!(effects_paint_without_input(&filter, false, |_| true, |_| false));
+    assert!(!effects_paint_without_input(&filter, false, |_| false, |_| false));
+}
+
+/// Rasterize effects count apart across a Transform effect that places their image. With Transform
+/// Objects off they share one limit. They also share one limit when a Rasterize clips art without
+/// an area, so a clip past the limit leaves the filter's pixels.
+#[test]
+fn rasterize_effects_after_a_transform_count_apart() {
+    let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    let clear = vec![effect("rasterize", serde_json::json!({})); MAX_RASTERIZE];
+    let moved = effect("distort.transform", serde_json::json!({"moveH": 10}));
+    let white = [vec![effect("rasterize", serde_json::json!({"background": "white"})), moved.clone()], clear.clone()].concat();
+    let clip = effect("rasterize", serde_json::json!({"clippingMask": true}));
+    let clipped = [vec![effect("svg.filter", serde_json::json!({})), clip, moved], clear].concat();
+    for area in [true, false] {
+        assert!(effects_paint_without_input(&white, area, |_| true, |_| true), "a white image, area {area}");
+        assert!(effects_paint_without_input(&clipped, area, |_| true, |_| true), "a clip past the limit, area {area}");
+    }
+    let mut fill = AppearanceItem::Fill(FillLayer { opacity: 0.0, effects: white, ..FillLayer::new(Paint::solid(Color::BLACK)) });
+    assert!(fill.paints_without_input());
+    fill.effects_mut()[1].params = serde_json::json!({"objects": false, "moveH": 10});
+    assert!(!fill.paints_without_input());
 }
 
 #[test]

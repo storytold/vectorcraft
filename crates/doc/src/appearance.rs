@@ -85,10 +85,12 @@ impl AppearanceItem {
     /// Whether this visible fill or stroke with a paint has effects of its own that can create pixels
     /// without painted input ([`Effect::paints_without_input`]). A fill or a stroke with weight
     /// provides an area for clipping ([`effects_paint_without_input`]). An SVG filter must have a
-    /// primitive that can create pixels. The effect evaluator validates its XML.
+    /// primitive that can create pixels. This check treats Transform Objects on as placing the image.
+    /// The effect evaluator validates the filter XML and checks the actual movement and copies.
     pub fn paints_without_input(&self) -> bool {
         let weightless = matches!(self, AppearanceItem::Stroke(s) if s.width <= 0.0);
-        self.visible() && !self.paint().is_none() && effects_paint_without_input(self.effects(), !weightless, may_create_pixels)
+        let places = |e: &Effect| crate::random_transform::flag(&e.params, "objects", true);
+        self.visible() && !self.paint().is_none() && effects_paint_without_input(self.effects(), !weightless, may_create_pixels, places)
     }
     /// Whether this fill or stroke overprints.
     pub fn overprint(&self) -> bool {
@@ -129,23 +131,27 @@ fn may_create_pixels(effect: &Effect) -> bool {
 /// ([`Effect::paints_without_input`]). `area` says whether the outline of the art has an area, as
 /// that of a stroke of no weight has not: a Rasterize with Create Clipping Mask clips to that
 /// outline, which leaves nothing where it has no area, unless an earlier Rasterize on white drew an
-/// image for it to clip to. Only the last [`MAX_RASTERIZE`] visible Rasterize effects count. An
-/// effect that paints without input and that `reads` refuses, such as an SVG filter without a filter
-/// in it, draws nothing.
-pub fn effects_paint_without_input(effects: &[Effect], area: bool, reads: impl Fn(&Effect) -> bool) -> bool {
-    let visible = effects.iter().filter(|e| e.visible);
-    let mut left_out = visible.clone().filter(|e| e.id == "rasterize").count().saturating_sub(MAX_RASTERIZE);
+/// image for it to clip to. Each stage counts only its last [`MAX_RASTERIZE`] visible Rasterize
+/// effects. A visible Transform effect that `places` accepts places the image of the effects before
+/// it and starts a new stage. If any Rasterize clips art without an area, all effects share one
+/// stage. An effect that paints without input and that `reads` refuses draws nothing.
+pub fn effects_paint_without_input(effects: &[Effect], area: bool, reads: impl Fn(&Effect) -> bool, places: impl Fn(&Effect) -> bool) -> bool {
+    let can_place = area || !effects.iter().any(Effect::clips_to_outline);
     let (mut drawn, mut image) = (false, area);
-    for e in visible {
-        if e.id == "rasterize" && left_out > 0 {
-            left_out -= 1;
-            continue;
-        }
-        if e.clips_to_outline() && !image {
-            drawn = false;
-        } else if e.paints_without_input() && reads(e) {
-            drawn = true;
-            image |= e.id == "rasterize";
+    for stage in effects.split(|e| can_place && e.visible && e.id == "distort.transform" && places(e)) {
+        let visible = stage.iter().filter(|e| e.visible);
+        let mut left_out = visible.clone().filter(|e| e.id == "rasterize").count().saturating_sub(MAX_RASTERIZE);
+        for e in visible {
+            if e.id == "rasterize" && left_out > 0 {
+                left_out -= 1;
+                continue;
+            }
+            if e.clips_to_outline() && !image {
+                drawn = false;
+            } else if e.paints_without_input() && reads(e) {
+                drawn = true;
+                image |= e.id == "rasterize";
+            }
         }
     }
     drawn

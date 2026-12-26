@@ -629,14 +629,9 @@ pub fn has_raster_effects(n: &Node) -> bool {
 
 /// Whether `effects`, those of an object whose art paints nothing, leave pixels: a Rasterize on
 /// white or an SVG filter that can create pixels ([`effects_paint_without_input`]). The outline
-/// of the object is taken to have an area. A Transform effect can place the image of the effects
-/// before it ([`rasterize_stage`]), which the limit on Rasterize effects then counts apart, so with
-/// a visible one any effect that can create pixels counts.
-pub(crate) fn paints_without_input(effects: &[Effect]) -> bool {
-    if effects.iter().any(|e| e.visible && e.id == "distort.transform") {
-        return effects.iter().any(|e| e.paints_without_input() && can_create_pixels(e));
-    }
-    effects_paint_without_input(effects, true, can_create_pixels)
+/// of the object is taken to have an area.
+pub fn paints_without_input(effects: &[Effect]) -> bool {
+    paints_without_input_with(effects, true, can_create_pixels)
 }
 
 /// Do the effects of `item` itself, whether it is visible or not, leave pixels where its paint gives
@@ -644,7 +639,7 @@ pub(crate) fn paints_without_input(effects: &[Effect]) -> bool {
 /// Clipping Mask to clip to.
 pub fn item_paints_without_input(item: &AppearanceItem) -> bool {
     let weightless = matches!(item, AppearanceItem::Stroke(s) if s.width <= 0.0);
-    effects_paint_without_input(item.effects(), !weightless, can_create_pixels)
+    paints_without_input_with(item.effects(), !weightless, can_create_pixels)
 }
 
 /// Do the opacity and blend mode of `item` act on its paint alone, under pixels that its effects
@@ -652,7 +647,24 @@ pub fn item_paints_without_input(item: &AppearanceItem) -> bool {
 /// and on a stroke of no weight, which has no paint for them to act on, when its effects draw.
 pub(crate) fn fades_only_paint(item: &AppearanceItem) -> bool {
     let weightless = matches!(item, AppearanceItem::Stroke(s) if s.width <= 0.0);
-    effects_paint_without_input(item.effects(), !weightless, |e| (weightless || e.id == crate::RASTERIZE) && can_create_pixels(e))
+    let reads = |e: &Effect| (weightless || e.id == crate::RASTERIZE) && can_create_pixels(e);
+    paints_without_input_with(item.effects(), !weightless, reads)
+}
+
+/// [`effects_paint_without_input`] where a Transform effect places the image of the effects before it
+/// as [`rasterize_stage`] and [`placed_image_end`] read the list: only Transform effects after the
+/// last visible effect that is neither a raster effect nor a Transform effect do.
+fn paints_without_input_with(effects: &[Effect], area: bool, reads: impl Fn(&Effect) -> bool) -> bool {
+    let start = effects.iter().rposition(|e| e.visible && !crate::is_raster(&e.id) && e.id != "distort.transform").map_or(0, |i| i + 1);
+    let reshaped = |e: &Effect| effects.iter().take(start).any(|earlier| std::ptr::eq(earlier, e));
+    effects_paint_without_input(effects, area, reads, |e| !reshaped(e) && may_place_image(e))
+}
+
+/// Whether a Transform effect can place an image when the object's id is unknown. With Random on,
+/// the movement depends on the object's share of each value.
+fn may_place_image(e: &Effect) -> bool {
+    let p = merged_params(&e.id, &e.params);
+    flag(&p, "objects", true) && (flag(&p, "random", false) || transform_image_places(&p, 0).is_some())
 }
 
 /// An SVG filter can create pixels when it is readable and may draw without painted input.
@@ -1010,6 +1022,12 @@ impl ImageDraws {
     }
 }
 
+/// The number of image placements made by a Transform effect that moves or copies the image.
+fn transform_image_places(p: &Value, seed: u64) -> Option<usize> {
+    let (map, copies) = crate::distort::transform_map(Rect::ZERO, p, seed);
+    (copies > 0 || map != Affine::IDENTITY).then_some(copies + 1)
+}
+
 /// The visible effects of `effects`, those of the object `seed` names, after its first visible
 /// Rasterize effect, without the Transform effects that leave the art where it is (Transform Objects
 /// off, or no move and no copies). Those at `moves_art` ([`within_image_limits`]) move the art that a
@@ -1030,8 +1048,7 @@ fn image_steps(effects: &[Effect], moves_art: &[usize], seed: u64) -> Option<Vec
         if moves_art.binary_search(&i).is_ok() {
             return Some(ImageStep::Other);
         }
-        let (map, copies) = crate::distort::transform_map(Rect::ZERO, &p, seed);
-        (copies > 0 || map != Affine::IDENTITY).then_some(ImageStep::Move(copies + 1))
+        transform_image_places(&p, seed).map(ImageStep::Move)
     };
     Some(effects.iter().enumerate().skip(first + 1).filter(|(_, e)| e.visible).filter_map(|(i, e)| Some((i, step(i, e)?))).collect())
 }
