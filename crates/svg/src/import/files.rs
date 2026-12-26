@@ -21,8 +21,9 @@
 //!
 //! A filter kept as an effect shows only the images it holds, so the raster files the `<feImage>`s
 //! of the imported SVG's filters link to are read as the ones its `<image>`s link to are, and written
-//! into the filters as data URLs ([`Files::hold_filter_files`]). No file is read for the link of an
-//! `<feImage>` in an SVG image, whose filters aren't kept.
+//! into the filters as data URLs ([`Files::hold_filter_files`]). Only files in the SVG's own folder
+//! are, and a warning names them: their bytes go where the document goes. No file is read for the link
+//! of an `<feImage>` in an SVG image, whose filters aren't kept.
 //!
 //! An image usvg asks for that comes in as nothing gives a warning, one for each reason however many
 //! images it leaves out ([`Files::left_out`]). So do the `<use>`s that link to art outside the SVG they
@@ -31,9 +32,9 @@
 
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -63,10 +64,16 @@ pub const MAX_NESTED_SVG_TEXT: u64 = 512 << 20;
 /// included, all together; each URL is decoded once, however often it is shown.
 pub const MAX_DATA_URL_BYTES: u64 = 512 << 20;
 
-/// Most bytes the data URLs of the files that an imported SVG's filters link to may take: those of the
-/// files read, those written into the filters in use, once for each `<feImage>` that links to the
-/// file, and those in the objects' effects, once for each object that has the filter.
+/// Most bytes for the files that an imported SVG's filters link to: the bytes read, whether or not a
+/// filter can hold the file, the data URLs written into the filters in use, once for each `<feImage>`
+/// that links to the file, and those in the objects' effects, once for each object that has the filter.
 const MAX_FILTER_FILES: usize = 64 << 20;
+
+/// Most paths looked for because an imported SVG's filters link to them, found or not.
+const MAX_FILTER_PATHS: usize = 1024;
+
+/// Most files that the warning about the files embedded in filters names.
+const MAX_NAMED: usize = 10;
 
 /// The warning for files linked from filters that the filters can't hold.
 pub(in crate::import) const LINKED_FROM_FILTER: &str = "images linked from filters were left out: a filter shows only the images it holds";
@@ -150,6 +157,8 @@ pub(in crate::import) struct Files {
     held_by_filters: AtomicUsize,
     /// The bytes of them that the effects of the objects made so far hold, each object's its own.
     held_by_objects: AtomicUsize,
+    /// The names of those files.
+    embedded: Mutex<BTreeSet<Arc<str>>>,
     /// The largest count of `<use>`s that link to art outside each SVG.
     outside: Mutex<HashMap<Holder, usize>>,
     /// What usvg makes of the SVG and of the SVG images read so far, all together ([`budget`]):
@@ -231,16 +240,19 @@ struct FilterFile {
     kind: RasterKind,
     bytes: Bytes,
     mime: &'static str,
+    /// Its path in the SVG's folder.
+    name: Arc<str>,
     /// Its data URL, once a filter can hold it.
     url: Option<Arc<str>>,
 }
 
 impl FilterFile {
-    /// The file whose bytes usvg gets as `bytes`; `None` when its data URL is longer than a filter may be.
-    fn of(kind: RasterKind, bytes: Bytes) -> Option<Self> {
+    /// File `name`, whose bytes usvg gets as `bytes`; `None` when its data URL is longer than a filter
+    /// may be.
+    fn of(kind: RasterKind, bytes: Bytes, name: Arc<str>) -> Option<Self> {
         let image = kind(bytes.clone());
         let (_, mime) = super::importer::raster(&image)?;
-        let file = FilterFile { kind, bytes, mime, url: None };
+        let file = FilterFile { kind, bytes, mime, name, url: None };
         (file.length() <= SvgFilter::MAX_XML).then_some(file)
     }
 
@@ -257,21 +269,58 @@ impl FilterFile {
     }
 }
 
-/// The files that filters link to, by path, as they are read.
+/// The files that filters link to, as they are read.
 struct FilterFiles {
-    /// `None` for one that no filter can hold.
-    read: HashMap<String, Option<FilterFile>>,
-    /// How long the data URLs of the files still to be read may be, all together.
+    /// The SVG's folder, with its links and `..` resolved; `None` when there is none to read from.
+    folder: Option<PathBuf>,
+    /// The file at each path looked for, with links and `..` resolved; `None` when there is none in the
+    /// SVG's folder.
+    found: HashMap<String, Option<PathBuf>>,
+    /// Each file found; `None` for one that no filter can hold.
+    read: HashMap<PathBuf, Option<FilterFile>>,
+    /// How many more bytes may be read.
     left: usize,
+}
+
+impl FilterFiles {
+    /// Those of an SVG in `folder`, none read yet.
+    fn of(folder: Option<&str>) -> Self {
+        let folder = folder.and_then(|folder| std::fs::canonicalize(folder).ok());
+        FilterFiles { folder, found: HashMap::new(), read: HashMap::new(), left: MAX_FILTER_FILES }
+    }
+
+    /// The file at `path`, and its path in the SVG's folder; `None` when it isn't a file in that folder or
+    /// its subfolders, or when more than [`MAX_FILTER_PATHS`] paths are looked for.
+    fn find(&mut self, path: &str) -> Option<(PathBuf, Arc<str>)> {
+        let folder = self.folder.as_deref()?;
+        let looked_for = self.found.len();
+        let file = match self.found.entry(path.to_string()) {
+            Entry::Occupied(file) => file.into_mut(),
+            Entry::Vacant(_) if looked_for >= MAX_FILTER_PATHS => return None,
+            Entry::Vacant(place) => place.insert(std::fs::canonicalize(path).ok().filter(|f| f.starts_with(folder) && f.is_file())),
+        };
+        let file = file.clone()?;
+        let steps: Vec<_> = file.strip_prefix(folder).ok()?.iter().map(|step| step.to_string_lossy()).collect();
+        let name = Arc::from(steps.join("/"));
+        Some((file, name))
+    }
+}
+
+/// Does the header of raster `bytes` give more pixels than the images of a filter may have
+/// ([`vectorcraft_effects::svg_filter::MAX_IMAGE_PIXELS`])?
+fn too_many_pixels(bytes: &[u8]) -> bool {
+    let layout = craft_image_codecs::detect(bytes).and_then(|kind| vectorcraft_doc::decode::decoded_layout(bytes, kind));
+    layout.is_some_and(|(w, h, _)| u64::from(w) * u64::from(h) > vectorcraft_effects::svg_filter::MAX_IMAGE_PIXELS)
 }
 
 enum DataUrl {
     Encoded(Arc<str>),
     Decoded(Decoded),
-    /// The file that an `<feImage>` links to, and whether usvg asked for it, as it does for the
-    /// filters that something uses.
+    /// The file that an `<feImage>` links to, its path in the SVG's folder, and whether usvg asked for
+    /// it, as it does for the filters that something uses.
     File {
         image: Decoded,
+        name: Arc<str>,
         asked: bool,
     },
     /// A link that starts as a key does, looked up as it is.
@@ -504,23 +553,24 @@ impl Files {
     /// value starts in `svg`.
     ///
     /// A filter gets all its files or none: with a link left in it, it isn't kept. It gets none when one
-    /// can't be read or isn't a raster image, or when it would be longer than a filter may be
-    /// ([`SvgFilter::MAX_XML`]). Once the data URLs of the files read pass [`MAX_FILTER_FILES`]
-    /// together, no more files are read for filters.
+    /// isn't in the SVG's folder ([`FilterFiles::find`]), can't be read or isn't a raster image, or when
+    /// it would be longer than a filter may be ([`SvgFilter::MAX_XML`]). The files read for filters are
+    /// at most [`MAX_FILTER_FILES`] long together.
     fn hold_filter_files(&self, svg: &str, xml: &roxmltree::Document, reading: &Reading<'_, '_>) -> HashMap<usize, usize> {
         let mut held = HashMap::new();
-        let mut files = FilterFiles { read: HashMap::new(), left: MAX_FILTER_FILES };
+        let mut files = FilterFiles::of(reading.opts.folder);
         // The number of [`NO_IMAGE`], once a filter holds it.
         let mut nothing = None;
         // A filter without an id applies to nothing.
         for filter in xml.descendants().filter(|n| n.has_tag_name((super::SVG_NS, "filter")) && n.has_attribute("id")) {
             let links: Vec<FilterLink> = filter.children().filter_map(FilterLink::of).collect();
-            let Some(paths) = self.read_filter_files(svg, filter, &links, reading, &mut files) else { continue };
+            let Some(found) = self.read_filter_files(svg, filter, &links, reading, &mut files) else { continue };
             let Ok(mut data) = self.data.lock() else { break };
-            for (link, path) in links.iter().zip(&paths) {
-                let Some(Some(file)) = files.read.get_mut(path) else { continue };
+            for (link, file) in links.iter().zip(&found) {
+                let Some(Some(file)) = files.read.get_mut(file) else { continue };
                 let image = Decoded::Raster(file.kind, file.bytes.clone());
-                let n = data.add(file.data_url(), DataUrl::File { image, asked: false });
+                let name = file.name.clone();
+                let n = data.add(file.data_url(), DataUrl::File { image, name, asked: false });
                 held.insert(link.range.start, n);
                 for unread in &link.unread {
                     let n = *nothing.get_or_insert_with(|| data.add(Arc::from(NO_IMAGE), DataUrl::Decoded(Decoded::Nothing)));
@@ -531,8 +581,8 @@ impl Files {
         held
     }
 
-    /// The paths of the files that `links`, those of `filter` in the text `svg`, link to; the files read
-    /// are added to `files`. `None` when `filter` has no links or can't hold all the files.
+    /// The files that `links`, those of `filter` in the text `svg`, link to ([`FilterFiles::find`]); those
+    /// read are added to `files`. `None` when `filter` has no links or can't hold all the files.
     fn read_filter_files(
         &self,
         svg: &str,
@@ -540,7 +590,7 @@ impl Files {
         links: &[FilterLink],
         reading: &Reading<'_, '_>,
         files: &mut FilterFiles,
-    ) -> Option<Vec<String>> {
+    ) -> Option<Vec<PathBuf>> {
         let text = filter.range();
         // The value of a link in an entity isn't in the filter's own text, which the effect keeps.
         let inside = |link: &FilterLink| text.start < link.range.start && link.range.end < text.end;
@@ -552,39 +602,48 @@ impl Files {
         let unread: usize = links.iter().map(|l| l.unread.len() * NO_IMAGE.len()).sum();
         let whole = vectorcraft_effects::svg_filter::element_xml(filter, svg)?.len();
         let mut length = whole.saturating_sub(replaced).saturating_add(unread);
-        let mut paths = Vec::with_capacity(links.len());
+        let mut found = Vec::with_capacity(links.len());
         for link in links {
             let path = target(link.href, reading.opts.folder).1?;
-            let file = match files.read.entry(path.clone()) {
-                Entry::Occupied(file) => file.into_mut(),
+            let (file, name) = files.find(&path)?;
+            let held = match files.read.entry(file.clone()) {
+                Entry::Occupied(held) => held.into_mut(),
                 Entry::Vacant(place) => {
-                    let file = if files.left > 0 { self.filter_file(&path, reading) } else { None };
-                    let left = files.left.checked_sub(file.as_ref().map_or(0, FilterFile::length));
-                    files.left = left.unwrap_or(0);
-                    place.insert(file.filter(|_| left.is_some()))
+                    let held = self.filter_file(&path, &file, name, reading, &mut files.left);
+                    place.insert(held)
                 }
             };
-            length = length.saturating_add(file.as_ref()?.length());
+            length = length.saturating_add(held.as_ref()?.length());
             if length > SvgFilter::MAX_XML {
                 return None;
             }
-            paths.push(path);
+            found.push(file);
         }
-        Some(paths)
+        Some(found)
     }
 
-    /// Linked file `file` for a filter to hold, read as one an `<image>` links to is ([`shown`]), or
-    /// taken from `reading` when one does; `None` when it can't be read, isn't a raster image, or is
-    /// longer as a data URL than a filter may be.
-    fn filter_file(&self, file: &str, reading: &Reading<'_, '_>) -> Option<FilterFile> {
-        match reading.by_file.get(file).map(|outcome| &outcome.source) {
-            Some(Ok(Source::Raster(kind, bytes))) => FilterFile::of(*kind, bytes.clone()),
+    /// Linked file `file`, called `name` and linked to by `path`, for a filter to hold, read as one an
+    /// `<image>` links to is ([`shown`]), or taken from `reading` when one links to that path. `None` when
+    /// it can't be read, is longer than the `left` bytes that may be read, isn't a raster image, has more
+    /// pixels than a filter's images may have, or is longer as a data URL than a filter may be. What is
+    /// read is taken off `left`, whether or not a filter can hold it.
+    fn filter_file(&self, path: &str, file: &Path, name: Arc<str>, reading: &Reading<'_, '_>, left: &mut usize) -> Option<FilterFile> {
+        match reading.by_file.get(path).map(|outcome| &outcome.source) {
+            Some(Ok(Source::Raster(kind, bytes))) => FilterFile::of(*kind, bytes.clone(), name),
             Some(_) => None,
             None => {
-                let (bytes, _) = reading.opts.read.and_then(|read| read(file))?;
+                let size = std::fs::metadata(file).ok()?.len();
+                if size > *left as u64 {
+                    return None;
+                }
+                let (bytes, _) = reading.opts.read.and_then(|read| read(path))?;
+                *left = left.saturating_sub(bytes.len());
                 let format = image::guess_format(&bytes).ok()?;
+                if too_many_pixels(&bytes) {
+                    return None;
+                }
                 let shown = shown(Arc::new(bytes), format).ok().flatten()?;
-                let file = FilterFile::of(shown.kind, shown.bytes.clone())?;
+                let file = FilterFile::of(shown.kind, shown.bytes.clone(), name)?;
                 self.keep(Shown { cmyk: None, ..shown });
                 Some(file)
             }
@@ -971,11 +1030,32 @@ impl Files {
         if self.linked_from_filter.load(Ordering::Relaxed) {
             notes.push(LINKED_FROM_FILTER.into());
         }
+        notes.extend(self.embedded_note());
         notes.extend(self.outside_note());
         if let Ok(warnings) = self.changes.lock() {
             notes.extend(warnings.iter().cloned());
         }
         notes
+    }
+
+    /// The warning that names the files embedded in the filters of the objects.
+    fn embedded_note(&self) -> Option<String> {
+        let names = self.embedded.lock().ok()?;
+        if names.is_empty() {
+            return None;
+        }
+        let mut list = names.iter().take(MAX_NAMED).map(|name| &**name).collect::<Vec<&str>>().join(", ");
+        if let Some(more) = names.len().checked_sub(MAX_NAMED).filter(|more| *more > 0) {
+            list.push_str(&format!(" and {more} more"));
+        }
+        Some(format!("images linked from filters are embedded in the document: {list}"))
+    }
+
+    /// Notes that an object's effects hold the files `names`.
+    pub(in crate::import) fn embed(&self, names: impl Iterator<Item = Arc<str>>) {
+        if let Ok(mut embedded) = self.embedded.lock() {
+            embedded.extend(names);
+        }
     }
 
     /// The warning about the `<use>`s that link to art outside the SVG they are in.
@@ -1099,18 +1179,18 @@ impl Files {
         (known && h.len() == DATA_URL_KEY.len() + n.to_string().len()).then_some(n)
     }
 
-    /// The href whose key is `h`, as it was written, or the data URL of the file it links to, and
-    /// whether it is that of a file: a filter kept as an effect holds it for its `<feImage>`s, not
-    /// their keys ([`super::fx::sources`]). `None` for a file in a filter that nothing uses, and for
-    /// one that would take the filters past [`MAX_FILTER_FILES`], noted.
-    pub(in crate::import) fn data_href(&self, h: &str) -> Option<(Arc<str>, bool)> {
+    /// The href whose key is `h`, as it was written, or the data URL of the file it links to with that
+    /// file's name: a filter kept as an effect holds it for its `<feImage>`s, not their keys
+    /// ([`super::fx::sources`]). `None` for a file in a filter that nothing uses, and for one that would
+    /// take the filters past [`MAX_FILTER_FILES`], noted.
+    pub(in crate::import) fn data_href(&self, h: &str) -> Option<(Arc<str>, Option<Arc<str>>)> {
         let n = self.data_number(h)?;
         let data = self.data.lock().ok()?;
         let href = data.hrefs.get(n)?;
         match data.urls.get(n)? {
             DataUrl::File { asked: false, .. } => None,
-            DataUrl::File { .. } => self.fits(&self.held_by_filters, href.len()).then(|| (href.clone(), true)),
-            _ => Some((href.clone(), false)),
+            DataUrl::File { name, .. } => self.fits(&self.held_by_filters, href.len()).then(|| (href.clone(), Some(name.clone()))),
+            _ => Some((href.clone(), None)),
         }
     }
 
@@ -1154,7 +1234,7 @@ impl Files {
         // The lock is let go before the image is shown: an SVG image takes it again.
         let state = match self.data.lock().ok().as_deref_mut().and_then(|d| d.urls.get_mut(n)) {
             Some(DataUrl::Decoded(decoded)) => Ok(decoded.clone()),
-            Some(DataUrl::File { image, asked }) => {
+            Some(DataUrl::File { image, asked, .. }) => {
                 *asked = true;
                 Ok(image.clone())
             }
@@ -2350,22 +2430,34 @@ mod tests {
         out
     }
 
-    /// `svg` read as the import reads it, with the files `served` by name: the names of the files
+    /// A new folder with the files `served` in it.
+    fn folder_of(served: &[(&str, Vec<u8>)]) -> PathBuf {
+        static MADE: AtomicUsize = AtomicUsize::new(0);
+        let made = MADE.fetch_add(1, Ordering::Relaxed);
+        let folder = std::env::temp_dir().join(format!("vectorcraft-svg-filter-files-{}-{made}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        for (name, bytes) in served {
+            std::fs::write(folder.join(name), bytes).unwrap();
+        }
+        folder
+    }
+
+    /// `svg` read as the import reads it, with the files `served` in its folder: the names of the files
     /// read, in order, the files, and the text usvg gets.
     fn read_filters(svg: &str, served: &[(&str, Vec<u8>)]) -> (Vec<String>, Files, String) {
         let log = Mutex::new(vec![]);
         let read = |path: &str| {
-            let name = Path::new(path).file_name()?.to_string_lossy().into_owned();
-            log.lock().ok()?.push(name.clone());
-            served.iter().find(|(n, _)| *n == name).map(|(_, bytes)| (bytes.clone(), LinkInfo::new(path)))
+            log.lock().ok()?.push(Path::new(path).file_name()?.to_string_lossy().into_owned());
+            Some((std::fs::read(path).ok()?, LinkInfo::new(path)))
         };
-        let folder = std::env::temp_dir().join("vectorcraft-svg-filter-files");
-        let folder = folder.to_string_lossy();
+        let dir = folder_of(served);
+        let folder = dir.to_string_lossy();
         let opts = ImportOptions { folder: Some(&folder), read: Some(&read) };
         let xml = super::super::parse(svg).unwrap();
         let mut edits = Edits::default();
         let files = Files::read(svg, &xml, &opts, &mut edits, &mut vec![]);
         let text = edits.apply(svg).into_owned();
+        std::fs::remove_dir_all(&dir).unwrap();
         (log.into_inner().unwrap(), files, text)
     }
 
@@ -2420,10 +2512,20 @@ mod tests {
 
     /// A filter holds all the files it links to or none: none when one is missing, isn't a raster image
     /// or would make the filter too long, and when the link is where the filter's own text doesn't hold
-    /// it. An SVG file's own links aren't read, nor is a file on another computer.
+    /// it. An SVG file's own links aren't read, nor is a file on another computer. An image with more
+    /// pixels than a filter's images may have isn't held, however short its file is.
     #[test]
     fn a_filter_holds_all_its_files_or_none() {
-        let served = [("a.png", png()), ("half.png", noise(90, 50)), ("big.png", noise(130, 130)), ("b.svg", linking(&["a.png"]))];
+        let mut wide = std::io::Cursor::new(vec![]);
+        image::GrayImage::new(4097, 4096).write_to(&mut wide, image::ImageFormat::Png).unwrap();
+        let served = [
+            ("a.png", png()),
+            ("half.png", noise(90, 50)),
+            ("big.png", noise(130, 130)),
+            ("wide.png", wide.into_inner()),
+            ("b.svg", linking(&["a.png"])),
+        ];
+        assert!(data("image/png", &served[3].1).len() < SvgFilter::MAX_XML - 100, "only its pixels are too many");
         let fe = |hrefs: &[&str]| -> String { hrefs.iter().map(|h| format!(r#"<feImage href="{h}"/>"#)).collect() };
         let filter = |hrefs: &[&str]| doc(&format!(r#"<filter id="f">{}</filter>"#, fe(hrefs)));
         let entity = format!(r#"<!DOCTYPE svg [<!ENTITY img "<feImage href='a.png'/>">]>{}"#, doc(r#"<filter id="f">&img;</filter>"#));
@@ -2432,7 +2534,8 @@ mod tests {
             ("one file twice", filter(&["half.png", "half.png"]), 2, vec!["half.png"]),
             ("too long together", filter(&["half.png", "half.png", "half.png"]), 0, vec!["half.png"]),
             ("too long alone", filter(&["big.png"]), 0, vec!["big.png"]),
-            ("one missing", filter(&["a.png", "none.png"]), 0, vec!["a.png", "none.png"]),
+            ("too many pixels", filter(&["wide.png"]), 0, vec!["wide.png"]),
+            ("one missing", filter(&["a.png", "none.png"]), 0, vec!["a.png"]),
             ("an SVG file", filter(&["b.svg"]), 0, vec!["b.svg"]),
             ("another computer's", filter(&["https://example.com/a.png"]), 0, vec![]),
             ("in an entity", entity, 0, vec![]),
@@ -2456,17 +2559,20 @@ mod tests {
         assert_eq!(text, doc(&format!(r#"<filter id="f"><feImage href="{DATA_URL_KEY}0" xlink:href="{DATA_URL_KEY}1"/></filter>"#)));
     }
 
-    /// The files read for filters may be [`MAX_FILTER_FILES`] long together as data URLs. The file that
-    /// passes that isn't held, and no more files are read.
+    /// Every file read for a filter counts toward how much may be read for filters, one that no filter can
+    /// hold too, and a file longer than what is left isn't read. A file is read once by whatever path. Once
+    /// [`MAX_FILTER_PATHS`] paths are looked for, no other is.
     #[test]
     fn files_read_for_filters_share_a_limit() {
         let log = Mutex::new(vec![]);
         let read = |path: &str| {
             log.lock().ok()?.push(Path::new(path).file_name()?.to_string_lossy().into_owned());
-            Some((png(), LinkInfo::new(path)))
+            Some((std::fs::read(path).ok()?, LinkInfo::new(path)))
         };
-        let folder = std::env::temp_dir().join("vectorcraft-svg-filter-files");
-        let folder = folder.to_string_lossy();
+        let text = b"not an image".to_vec();
+        let left = text.len() + 2 * png().len() - 1;
+        let dir = folder_of(&[("text.png", text), ("a.png", png()), ("b.png", png()), ("c.png", png())]);
+        let folder = dir.to_string_lossy();
         let opts = ImportOptions { folder: Some(&folder), read: Some(&read) };
         let mut warnings = vec![];
         let reading = Reading {
@@ -2480,16 +2586,34 @@ mod tests {
             svg_text: 0,
             measured: budget::Cost::default(),
         };
-        let mut held = FilterFiles { read: HashMap::new(), left: 2 * data("image/png", &png()).len() - 1 };
-        let mut holds = |href: &str| {
+        let holds = |href: &str, held: &mut FilterFiles| {
             let svg = doc(&format!(r#"<filter id="f"><feImage href="{href}"/></filter>"#));
             let xml = super::super::parse(&svg).unwrap();
             let filter = xml.descendants().find(|n| n.has_tag_name((super::super::SVG_NS, "filter"))).unwrap();
             let links: Vec<FilterLink> = filter.children().filter_map(FilterLink::of).collect();
-            Files::default().read_filter_files(&svg, filter, &links, &reading, &mut held).is_some()
+            Files::default().read_filter_files(&svg, filter, &links, &reading, held).is_some()
         };
-        assert_eq!(["a.png", "b.png", "c.png", "a.png"].map(&mut holds), [true, false, false, true]);
-        assert_eq!(log.into_inner().unwrap(), ["a.png", "b.png"]);
+        let mut held = FilterFiles { left, ..FilterFiles::of(Some(&folder)) };
+        let linked = ["text.png", "a.png", "b.png", "./a.png", "text.png"];
+        assert_eq!(linked.map(|href| holds(href, &mut held)), [false, true, false, true, false]);
+        assert_eq!(held.left, png().len() - 1);
+        let looked_for = (0..MAX_FILTER_PATHS).map(|i| (i.to_string(), None)).collect();
+        let mut held = FilterFiles { found: looked_for, ..FilterFiles::of(Some(&folder)) };
+        assert!(!holds("c.png", &mut held));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(log.into_inner().unwrap(), ["text.png", "a.png"]);
+    }
+
+    /// The warning about the files embedded in filters names each once, and no more than [`MAX_NAMED`].
+    #[test]
+    fn the_files_embedded_in_filters_are_named() {
+        let files = Files::default();
+        assert!(files.left_out().is_empty());
+        files.embed(["b.png", "a.png", "b.png"].into_iter().map(Arc::from));
+        assert_eq!(files.left_out(), ["images linked from filters are embedded in the document: a.png, b.png"]);
+        files.embed((0..MAX_NAMED).map(|i| Arc::from(format!("c{i}.png"))));
+        let [note] = &files.left_out()[..] else { panic!("one warning") };
+        assert!(note.ends_with("c7.png and 2 more"), "{note}");
     }
 
     /// The files that the filters in use hold, and the files that the objects hold, take at most

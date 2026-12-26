@@ -774,8 +774,12 @@ impl Importer {
             self.warn(super::files::LINKED_FROM_FILTER.into());
         }
         let imported = fits.then(|| fx::imported(filters, ts, &self.blends, &self.filter_sources)).flatten();
-        if held > 0 && fits && !matches!(imported, Some((_, false))) {
-            self.files.set_held_by_objects(held_before);
+        if held > 0 && fits {
+            if matches!(imported, Some((_, false))) {
+                self.files.embed(fx::files(filters, &self.filter_sources));
+            } else {
+                self.files.set_held_by_objects(held_before);
+            }
         }
         let Some((effects, live)) = imported else {
             // usvg wraps a filtered element in a group of its own: name the element then.

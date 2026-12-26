@@ -48,6 +48,8 @@ pub(crate) struct Source {
     styled: bool,
     /// The bytes of its XML that are the data URLs of files it links to.
     held: usize,
+    /// The names of those files.
+    files: Vec<Arc<str>>,
     name: std::cell::OnceCell<Option<String>>,
     forms: std::cell::OnceCell<Option<Vec<String>>>,
 }
@@ -68,9 +70,13 @@ impl Source {
 /// once for all of them. A source is checked and read by usvg only when art uses it, once.
 /// `markers` is the text with its data URLs left out ([`super::depth::prescan`]). `href` gives the
 /// href of each key the prepass wrote in place of an `<feImage>` href, as written or as the data URL
-/// of the file it links to, and whether it is a file's ([`super::files::Files::data_href`]): the
-/// source holds that href.
-pub(super) fn sources(xml: &roxmltree::Document, markers: &str, href: impl Fn(&str) -> Option<(Arc<str>, bool)>) -> HashMap<String, Source> {
+/// of the file it links to, with that file's name ([`super::files::Files::data_href`]): the source
+/// holds that href.
+pub(super) fn sources(
+    xml: &roxmltree::Document,
+    markers: &str,
+    href: impl Fn(&str) -> Option<(Arc<str>, Option<Arc<str>>)>,
+) -> HashMap<String, Source> {
     if !markers.contains("<filter") && !markers.contains(":filter") {
         return HashMap::new();
     }
@@ -82,21 +88,26 @@ pub(super) fn sources(xml: &roxmltree::Document, markers: &str, href: impl Fn(&s
         .filter_map(|(order, n)| {
             let id = n.attribute("id")?.to_string();
             let primitives = n.children().filter(roxmltree::Node::is_element).map(|p| p.tag_name().name().to_string()).collect();
-            let (xml, held) = hrefs_as_written(n, vectorcraft_effects::svg_filter::element_xml(n, text)?, &href);
+            let (xml, held, files) = hrefs_as_written(n, vectorcraft_effects::svg_filter::element_xml(n, text)?, &href);
             let styled = vectorcraft_effects::svg_filter::depends_on_styles(n, &styles);
-            Some((id, Source { xml, primitives, order, styled, held, ..Default::default() }))
+            Some((id, Source { xml, primitives, order, styled, held, files, ..Default::default() }))
         })
         .collect()
 }
 
 /// `xml`, the text of filter `n` ([`vectorcraft_effects::svg_filter::element_xml`]), with each
 /// `<feImage>` href that is a key replaced by the href that `href` gives for it, XML-escaped, and the
-/// bytes of those that are files'.
-fn hrefs_as_written(n: roxmltree::Node, mut xml: String, href: &impl Fn(&str) -> Option<(Arc<str>, bool)>) -> (String, usize) {
+/// bytes and the names of those that are files'.
+fn hrefs_as_written(
+    n: roxmltree::Node,
+    mut xml: String,
+    href: &impl Fn(&str) -> Option<(Arc<str>, Option<Arc<str>>)>,
+) -> (String, usize, Vec<Arc<str>>) {
     let mut held = 0;
+    let mut files = vec![];
     // `element_xml` adds namespace declarations to the start tag only, ahead of every child.
     let (start, end) = (n.range().start, n.range().end);
-    let Some(shift) = xml.len().checked_sub(end - start) else { return (xml, held) };
+    let Some(shift) = xml.len().checked_sub(end - start) else { return (xml, held, files) };
     let mut written: Vec<_> = n
         .descendants()
         .filter(|p| p.is_element() && p.tag_name().name() == "feImage")
@@ -113,10 +124,13 @@ fn hrefs_as_written(n: roxmltree::Node, mut xml: String, href: &impl Fn(&str) ->
     for (r, key, (h, file)) in written {
         if xml.get(r.clone()) == Some(key) {
             xml.replace_range(r, &crate::xml_escape(&h));
-            held += if file { h.len() } else { 0 };
+            if let Some(file) = file {
+                held += h.len();
+                files.push(file);
+            }
         }
     }
-    (xml, held)
+    (xml, held, files)
 }
 
 /// The element name of primitive `k` (`feGaussianBlur`).
@@ -175,6 +189,11 @@ pub(super) fn kept(filters: &[Arc<Filter>], ts: Affine, sources: &HashMap<String
 /// The bytes of the data URLs of files that the effects [`kept`] makes of `filters` hold.
 pub(super) fn held(filters: &[Arc<Filter>], sources: &HashMap<String, Source>) -> usize {
     filters.iter().filter_map(|filter| source_of(filter, sources)).map(|source| source.held).fold(0, usize::saturating_add)
+}
+
+/// The names of the files that the effects [`kept`] makes of `filters` hold.
+pub(super) fn files(filters: &[Arc<Filter>], sources: &HashMap<String, Source>) -> impl Iterator<Item = Arc<str>> {
+    filters.iter().filter_map(|filter| source_of(filter, sources)).flat_map(|source| source.files.iter().cloned())
 }
 
 /// The images the `<feImage>`s of `filters` show.
