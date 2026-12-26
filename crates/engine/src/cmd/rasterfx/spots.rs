@@ -235,7 +235,7 @@ impl Spots {
             (*swatch, *tint, *plates) = (None, 1.0, None);
         });
         match ink {
-            Some(ink) => uncolor(d, n, Some(ink).filter(|_| self.image_plates), images),
+            Some(ink) => uncolor(d, n, self.image_plates.then_some(ink), images),
             None if self.image_plates => self.leave_plates_out(d, n, images),
             None => {}
         }
