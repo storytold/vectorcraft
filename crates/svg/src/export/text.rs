@@ -768,7 +768,10 @@ impl Writer<'_> {
         let saved_stroke_space = std::mem::replace(&mut self.stroke_space, StrokeSpace::Text);
         let path = PathData::from_bezpath(path);
         let glyphs = Node::path(NodeId(u64::MAX), path.clone(), appearance);
+        let around = self.around_stretch;
+        self.around_stretch *= scale.map_or(1.0, |s| s.stretch);
         self.glyph_shape(&glyphs, &path, bounds, scale.and_then(|s| s.outline_scale));
+        self.around_stretch = around;
         self.stroke_space = saved_stroke_space;
         self.suppress_identity = suppressed;
     }
@@ -1104,6 +1107,8 @@ fn aligned(st: &CharStyle) -> bool {
 
 #[derive(Clone, Copy)]
 struct StrokeScale {
+    /// How much the group's transform enlarges what is in it.
+    stretch: f64,
     /// How strokes on glyph outlines are outlined. `None` for type scaled evenly to a smaller size,
     /// whose strokes are planned as any others.
     outline_scale: Option<OutlineScale>,
@@ -1127,7 +1132,7 @@ fn stroke_scale(xf: Affine) -> Option<StrokeScale> {
     let scale = a.hypot(c).max(b.hypot(d));
     let scale = if scale.is_finite() { scale } else { 1.0 };
     let outline_scale = (!even || scale > 1.0).then_some(OutlineScale { scale, even });
-    Some(StrokeScale { outline_scale, extra_decimals })
+    Some(StrokeScale { stretch: vectorcraft_doc::image_quad::max_stretch(xf), outline_scale, extra_decimals })
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@
 //! - [`for_writer`] and [`outline_region`]: strokes for the SVG/PDF writers and Outline Stroke.
 //!   An Outline Stroke body that exceeds the union limit retries with its lobes, with a
 //!   fallback report for commands that bake the outline;
+//! - [`outside_clip`]: the clip of an outside stroke, for file formats without masks;
 //! - [`enlarged_for_writer`]: a stroke shown larger than its own space, outlined at about the size
 //!   it is shown at;
 //! - [`gradient_slices`] and [`gradient_meshes`]: gradients laid along or across a stroke;
@@ -22,6 +23,7 @@ mod enlarged;
 mod expand;
 mod gradient;
 mod outline;
+mod outside;
 pub mod stretched;
 mod width;
 
@@ -56,6 +58,7 @@ pub use outline::{
 };
 #[cfg(test)]
 pub(crate) use outline::{PROBE_SPLITS, WINDING_EDGES, WINDING_STRETCHES};
+pub use outside::{OUTSIDE_CLIP_INEXACT, even_odd_shape, outside_clip};
 pub(crate) use width::end_cap;
 pub use width::round_cap_support;
 
@@ -723,6 +726,8 @@ mod tests_enlarged;
 mod tests_fit;
 #[cfg(test)]
 mod tests_gradient;
+#[cfg(test)]
+mod tests_outside;
 #[cfg(test)]
 mod tests_reach;
 #[cfg(test)]
