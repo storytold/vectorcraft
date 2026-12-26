@@ -1828,12 +1828,8 @@ fn a_gradient_of_one_spot_ink_named_for_a_process_plate_keeps_the_color_of_the_i
     assert!(!ps.contains("/Separation") && !ps.contains("/DeviceN"), "{ps}");
     assert!(checked_page(&ps).contains("/C0 [1 0 0 0] /C1 [0.75 0 0 0]"), "{ps}");
     // At 0% with empty process plates it prints no ink, whatever color the stops store.
-    let bare = |offset: f32, name: &str| GradientStop {
-        swatch: Some(name.into()),
-        tint: 0.0,
-        plates: Some([0.0; 4]),
-        ..GradientStop::new(offset, LEAF)
-    };
+    let bare =
+        |offset: f32, name: &str| GradientStop { swatch: Some(name.into()), tint: 0.0, plates: Some([0.0; 4]), ..GradientStop::new(offset, LEAF) };
     let d = plate_named_doc("Cyan", vec![bare(0.0, "Cyan"), bare(1.0, "Cyan")]);
     let ps = text(&export(&d, &opts(&d), None, None).unwrap());
     assert!(checked_page(&ps).contains("/C0 [0 0 0 0] /C1 [0 0 0 0]"), "{ps}");

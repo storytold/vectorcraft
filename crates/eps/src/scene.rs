@@ -49,8 +49,7 @@ const IMAGE_PARTLY: &str = "partly transparent image pixels are written over whi
 /// (`vectorcraft-engine`'s `rasterfx::undecoded_warning`).
 const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
 const LARGE_IMAGE: &str = "an image that is too large for EPS was left out";
-const SPOT_GRADIENTS_RGB: &str =
-    "gradients mixing a spot color with RGB or Lab colors, or with a spot color named for a process ink, are written without the spot ink along or across strokes and in composite print jobs";
+const SPOT_GRADIENTS_RGB: &str = "gradients mixing a spot color with RGB or Lab colors, or with a spot color named for a process ink, are written without the spot ink along or across strokes and in composite print jobs";
 const SPOT_GRADIENTS_CMYK: &str = "RGB and Lab colors in gradients with a spot color are written in CMYK, so the spot ink keeps its plate";
 const SPOT_GRADIENTS_L2: &str =
     "gradients mixing a spot color with other inks are written in process colors at PostScript Level 2 (Level 3 keeps the spot inks)";
