@@ -842,7 +842,11 @@ impl<'a> Device<'a> for Builder<'_> {
         if self.marked.iter().skip(round).any(|(group, _)| group.is_some()) {
             self.flush();
         }
-        self.marked.truncate(round);
+        // One level ends with it. The sequences still open past that one end with their `EMC`, and the
+        // art after it is on the layer of the art round it.
+        self.marked.truncate(self.marked.len().saturating_sub(1).max(round));
+        let current = round.checked_sub(1).and_then(|i| self.marked.get(i)).and_then(|(_, current)| *current);
+        self.marked.iter_mut().skip(round).for_each(|open| *open = (None, current));
     }
 
     fn actual_text(&mut self, text: &[u8]) {

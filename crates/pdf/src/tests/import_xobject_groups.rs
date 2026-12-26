@@ -9,6 +9,7 @@ use crate::tests_import_fidelity::stream;
 use crate::*;
 
 const NO_PRINT: &str = "/Usage << /Print << /PrintState /OFF >> >>";
+const VIEW_OFF: &str = "/Usage << /View << /ViewState /OFF >> >>";
 /// A group that doesn't print and one that does.
 const NOTES_AND_CHILD: [(&str, &str); 2] = [("Notes", NO_PRINT), ("Child", "")];
 
@@ -71,6 +72,19 @@ fn art_of_a_group_that_does_not_print_opens_on_its_layer() {
         let in_a_tag = opened(&file(&NOTES_AND_CHILD, &xobjects, &format!("/OC /G1 BDC {RED} {drawn} EMC"), ""));
         assert_eq!(in_a_tag, ["0 Child", "1 red", "0 Notes withheld", row]);
     }
+}
+
+/// No configuration turns the group off, so its art is drawn. Its layer opens hidden, as it does for a tag.
+#[test]
+fn art_of_a_group_whose_view_state_is_off_opens_on_its_hidden_layer() {
+    let groups = [("Draft", VIEW_OFF)];
+    let opened = |xobject: String, drawn: &str| opened(&file(&groups, &[xobject], &format!("{RED} {drawn}"), ""));
+    assert_eq!(opened(form("/OC {0}", BLUE), DRAWN), ["0 Page 1", "1 red", "0 Draft hidden", "1 blue"]);
+    assert_eq!(opened(image("/OC {0}"), DRAWN_IMAGE), ["0 Page 1", "1 red", "0 Draft hidden", "1 other"]);
+    // With a membership dictionary it stays on the layer of the art round it.
+    let member = "/OC << /Type /OCMD /OCGs {0} >>";
+    assert_eq!(opened(form(member, BLUE), DRAWN), ["0 Page 1", "1 red", "1 blue"]);
+    assert_eq!(opened(image(member), DRAWN_IMAGE), ["0 Page 1", "1 red", "1 other"]);
 }
 
 /// The tag's group is listed under the one that doesn't print, and its art outside the form prints.
@@ -145,6 +159,20 @@ fn an_open_sequence_ends_with_its_form() {
     let xobjects = [form("/OC {0}", &format!("/Span BMC {BLUE}"))];
     let rows = opened(&file(&NOTES_AND_CHILD, &xobjects, &format!("{DRAWN} {RED}"), ""));
     assert_eq!(rows, ["0 Notes withheld", "1 blue", "0 Page 1", "1 red"]);
+}
+
+/// The form leaves two sequences of a group that is off open. One ends with the form, and the other
+/// hides what follows up to its `EMC`.
+#[test]
+fn a_sequence_left_open_by_a_form_hides_art_up_to_its_end() {
+    let groups = [("Draft", ""), ("Notes", NO_PRINT)];
+    let xobjects = [form("/OC {1}", &format!("/OC /G0 BDC /OC /G0 BDC {BLUE}"))];
+    let bytes = file(&groups, &xobjects, &format!("{DRAWN} {RED} EMC {GREEN}"), "/OFF [{0}]");
+    let r = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+    assert!(r.warnings.iter().any(|w| w.contains("the art of hidden layers was left out")), "{:?}", r.warnings);
+    let rows = rows(&r.document);
+    assert!(rows.windows(2).any(|pair| *pair == ["0 Page 1", "1 green"]), "{rows:?}");
+    assert!(!rows.iter().any(|row| row.ends_with("red") || row.ends_with("blue")), "{rows:?}");
 }
 
 /// An image without a width draws nothing. The art of the tags after it keeps its layers.

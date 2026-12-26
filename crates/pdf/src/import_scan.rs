@@ -1862,7 +1862,7 @@ impl<'p> Walker<'_, 'p> {
 
     /// A form or image (its dictionary: `xobject`) that is visible begins here. When it has a group or
     /// membership dictionary of its own (ISO 32000-1, 8.11.3.3), it is a level: → how many levels are
-    /// round it, for [`Self::end_past`].
+    /// round it, for [`Self::end_xobject`].
     ///
     /// Its art stays on the layer of the art round it when that shows and prints as the file does.
     /// Otherwise it goes to the layer that a tag of its group would put it on, if that one does.
@@ -1882,6 +1882,25 @@ impl<'p> Walker<'_, 'p> {
         }
         self.out.tags.push((Mark::xobject(xobject), layer));
         Some(levels)
+    }
+
+    /// The form or image that [`Self::begin_xobject`] began in `levels` levels ends. The interpreter ends
+    /// one level with it. Those that its content leaves open beyond that one hide the art after it as
+    /// they did, up to their `EMC`, but that art goes to the layer of the art round the form.
+    fn end_xobject(&mut self, levels: usize) {
+        if self.visible.len() <= levels {
+            return;
+        }
+        self.end();
+        let round = levels.checked_sub(1);
+        let seen = round.and_then(|i| self.seen.get(i)).copied().unwrap_or(Seen { shows: true, prints: true });
+        let layer = round.and_then(|i| self.layers.get(i)).copied().flatten();
+        let route = round.and_then(|i| self.reopen.get(i)).and_then(|(_, route)| *route);
+        for (open, &on) in self.seen.iter_mut().skip(levels).zip(self.visible.iter().skip(levels)) {
+            *open = Seen { shows: seen.shows && on, prints: seen.prints && on };
+        }
+        self.layers.iter_mut().skip(levels).for_each(|open| *open = layer);
+        self.reopen.iter_mut().skip(levels).for_each(|open| open.1 = route);
     }
 
     /// The layer for a form or image of group `g` that is `seen` so, `None` to keep it on the layer of
@@ -3027,7 +3046,7 @@ impl<'p> Walker<'_, 'p> {
         self.doubted_forms -= doubted;
         self.restore();
         if let Some(levels) = levels {
-            self.end_past(levels);
+            self.end_xobject(levels);
         }
     }
 
@@ -3038,7 +3057,7 @@ impl<'p> Walker<'_, 'p> {
         self.paint_image_mask(st.dict(), self.state().images.mask);
         self.drawn_image(st, res);
         if let Some(levels) = levels {
-            self.end_past(levels);
+            self.end_xobject(levels);
         }
     }
 
