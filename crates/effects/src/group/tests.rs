@@ -29,12 +29,11 @@ fn group_with(effect: &str) -> Node {
 #[test]
 fn the_listed_pathfinder_operations_are_those_that_replace_members() {
     use vectorcraft_doc::open_fills::PATHFINDER_OPERATIONS;
-    for (id, ..) in PATHFINDER_EFFECTS {
-        assert!(PATHFINDER_OPERATIONS.contains(&id), "{id} is not listed");
-    }
-    for id in PATHFINDER_OPERATIONS {
-        assert!(cuts_members(&group_with(id)), "{id} replaces no members");
-    }
+    let mut replacing: Vec<&str> = PATHFINDER_EFFECTS.iter().map(|(id, ..)| *id).filter(|id| cuts_members(&group_with(id))).collect();
+    let mut listed = PATHFINDER_OPERATIONS.to_vec();
+    replacing.sort_unstable();
+    listed.sort_unstable();
+    assert_eq!(replacing, listed);
     assert!(!cuts_members(&group_with(crate::TRAP)) && !PATHFINDER_OPERATIONS.contains(&crate::TRAP), "Trap keeps the members");
 }
 
