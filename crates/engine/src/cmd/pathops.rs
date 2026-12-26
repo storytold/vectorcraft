@@ -697,13 +697,24 @@ pub(crate) fn shown_pf_leaves(d: &Document, n: &Node, out: &mut Vec<Node>) {
 /// Do the Pathfinder and geometry effects of `n`, or of a group, layer or compound shape in it, leave
 /// nothing of the shapes shown there?
 pub(crate) fn effect_leaves_nothing(d: &Document, n: &Node) -> bool {
+    leaves_nothing(d, n, &|n| reshaped_leaves(d, n).or_else(|| operated_leaves(d, n)))
+}
+
+/// [`effect_leaves_nothing`] for Trap, which takes the shapes without the geometry effects.
+fn pathfinder_leaves_nothing(d: &Document, n: &Node) -> bool {
+    leaves_nothing(d, n, &|n| operated_leaves(d, n))
+}
+
+/// Are the shapes that `left` gives for the effects of `n`, or of a group, layer or compound shape in
+/// it, nothing where shapes are shown? `left` gives `None` for an object without such effects.
+fn leaves_nothing(d: &Document, n: &Node, left: &dyn Fn(&Node) -> Option<Vec<Node>>) -> bool {
     if !n.visible {
         return false;
     }
-    match (reshaped_leaves(d, n).or_else(|| operated_leaves(d, n)), &n.kind) {
+    match (left(n), &n.kind) {
         (Some(lv), _) => lv.is_empty() && shows_shape(d, n),
         (None, NodeKind::Group { .. } | NodeKind::Layer { .. }) if !n.is_compound_shape() => {
-            unclipping_members(n).iter().any(|c| effect_leaves_nothing(d, c))
+            unclipping_members(n).iter().any(|c| leaves_nothing(d, c, left))
         }
         _ => false,
     }
@@ -2225,7 +2236,7 @@ fn trap_with_trim(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = s.edit(TRAP_LABEL, |d, sel| {
         let art = trap::TrapArt::of(d, &roots)?;
         let scopes = art.scopes()?;
-        if scopes.iter().all(|s| s.sources.is_empty()) && roots.iter().any(|id| d.node(*id).is_some_and(|n| effect_leaves_nothing(d, n))) {
+        if scopes.iter().all(|s| s.sources.is_empty()) && roots.iter().any(|id| d.node(*id).is_some_and(|n| pathfinder_leaves_nothing(d, n))) {
             let label = "Trap";
             return Err(EngineError::Other(format!("{label}: the effects of the selected art leave nothing")));
         }

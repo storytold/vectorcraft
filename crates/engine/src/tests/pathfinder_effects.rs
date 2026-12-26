@@ -704,6 +704,49 @@ fn a_group_its_offset_path_leaves_nothing_of_is_an_operand_without_area() {
     assert_eq!(node(&s, NodeId(made["id"].as_u64().unwrap())).appearance.fill_paint(), blue());
 }
 
+/// Stencil Bridges replaces the art, so it cuts a group where the group's own geometry effects show it,
+/// and a group that they leave nothing of is an error.
+#[test]
+fn stencil_bridges_cut_a_group_as_its_own_effects_show_it() {
+    let mut s = session();
+    let (outer, hole) = frame(&mut s);
+    let ring = group(&mut s, &[outer, hole], "pathfinder.subtract");
+    add_effect_with(&mut s, ring, "distort.transform", json!({"moveH": 200.0}));
+    select(&mut s, &[ring]);
+    let r = s.execute("addon.cutting.bridges", &json!({"width": 4})).unwrap();
+    assert_eq!((r["islands"].clone(), r["bridges"].clone()), (json!(1), json!(1)), "{r}");
+    // The ring from 200 to 300 without a bridge 4 pt wide across its 25 pt bar.
+    let made = node(&s, NodeId(r["id"].as_u64().unwrap()));
+    assert_area(Ok(area(&made)), 7_400.0);
+    let bounds = made.geometric_bounds().unwrap();
+    assert!((bounds.x0 - 200.0).abs() < 0.01 && (bounds.x1 - 300.0).abs() < 0.01, "{bounds:?}");
+
+    let mut s = session();
+    let members = [bar(&mut s, 0.0, 100.0, red()), bar(&mut s, 50.0, 150.0, blue())];
+    let g = plain_group(&mut s, &members);
+    add_effect_with(&mut s, g, "path.offsetPath", json!({"offset": -80.0}));
+    select(&mut s, &[g]);
+    let before = s.doc().unwrap().doc.clone();
+    let e = s.execute("addon.cutting.bridges", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("effects of the selected art leave nothing"), "{e}");
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
+/// Trap takes a group without its Offset Path, so where the group's clipping path hides everything the
+/// error does not name the effects, although they would leave nothing of the members.
+#[test]
+fn trap_does_not_blame_a_geometry_effect_it_leaves_out() {
+    let mut s = session();
+    let mask = bar(&mut s, 200.0, 300.0, yellow());
+    let members = [mask, bar(&mut s, 0.0, 100.0, red()), bar(&mut s, 50.0, 150.0, blue())];
+    let g = plain_group(&mut s, &members);
+    clip_by_back_member(&mut s, g);
+    add_effect_with(&mut s, g, "path.offsetPath", json!({"offset": -80.0}));
+    select(&mut s, &[g]);
+    let e = s.execute("object.pathfinder.trap", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("select two or more objects"), "{e}");
+}
+
 /// In a group with a Transform effect, a member stays one shape when one of its strokes has a geometry
 /// effect, which its shape keeps, a path that has no points takes no part, and a member that its own
 /// Pathfinder effect leaves nothing of is an operand without area.
