@@ -165,7 +165,7 @@ pub use type_reach::{
 pub use util::flag;
 pub use vectorcraft_three_d::PlanarFace;
 pub use vectorcraft_three_d::{BevelProfile, Mesh, MeshPart};
-pub use warp::{WARP_NET, WarpNet, WarpStyle, bends as warp_bends, map_version, warp_point, warp_version};
+pub use warp::{WARP_NET, WarpNet, WarpStyle, bends as warp_bends, map_version, takes_map_version, warp_point, warp_version};
 
 mod catalog;
 mod geometry;

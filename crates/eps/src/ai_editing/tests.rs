@@ -13046,6 +13046,47 @@ fn type_keeps_its_link_to_a_graphic_style() {
     }
 }
 
+/// Type with a Free Distort to no parallelogram, of its own or from its graphic style, stays type
+/// with the effect and the link. It reopens with the map that moves each point by itself (`version`
+/// 1), so one that bends the whole outline (`version` 0 or none), a hidden one included, warns that
+/// it can draw another outline.
+#[test]
+fn type_keeps_a_free_distort_and_warns_when_it_reopens_with_another_outline() {
+    let corners = serde_json::json!([[0.2, 0.0], [1.2, 0.3], [1.0, 1.0], [0.0, 1.0]]);
+    let bent = |params: serde_json::Value| fx("distort.freeDistort", params);
+    let bends = || bent(serde_json::json!({"corners": corners}));
+    for (effect, warns) in [
+        (bent(serde_json::json!({"corners": corners, "version": 1})), false),
+        (bent(serde_json::json!({"corners": corners, "version": 0})), true),
+        (bends(), true),
+        (vectorcraft_doc::Effect { visible: false, ..bends() }, true),
+    ] {
+        for linked in [false, true] {
+            let what = format!("{effect:?}, linked {linked}");
+            let (got, warnings, _) = read_one(|doc| {
+                let fill = AppearanceItem::Fill(FillLayer::new(solid(SKY)));
+                let ap = Appearance { items: vec![fill], effects: vec![effect.clone()], contents_index: Some(1) };
+                let mut n = label(doc, 10.0, 60.0, "Bent");
+                if linked {
+                    let mut style = vectorcraft_doc::GraphicStyle::new("Bent", ap.clone());
+                    style.id = 7;
+                    doc.graphic_styles.push(style);
+                    n.extras_mut().graphic_style = Some(7);
+                }
+                n.appearance = ap.into();
+                n
+            });
+            assert!(matches!(got.kind, NodeKind::Text(_)), "{what}: {got:?}");
+            assert_eq!(got.extras().graphic_style.is_some(), linked, "{what}");
+            assert_eq!(warnings.iter().any(|w| w == writer::TYPE_DISTORTS), warns, "{what}: {warnings:?}");
+            assert!(!warnings.iter().any(|w| w == writer::TYPE || w == writer::STYLE_LINKS), "{what}: {warnings:?}");
+            let [read] = got.appearance.effects.as_slice() else { panic!("{what}: {:?}", got.appearance) };
+            assert_eq!((read.id.as_str(), read.visible), ("distort.freeDistort", effect.visible), "{what}");
+            assert_eq!(read.params["version"], serde_json::json!(1), "{what}");
+        }
+    }
+}
+
 /// Type whose characters are painted with a pattern and that has a stroke and a shadow of its own
 /// keeps both: the pattern where it was in the document, and the appearance. So does type painted
 /// with a pattern whose tiles are bricks, which is defined by one repeat of its tiling.
@@ -13417,6 +13458,25 @@ fn threaded_type_keeps_its_links_to_a_graphic_style() {
     let back = read_back(&doc);
     let [thread] = back.text_threads.as_slice() else { panic!("one thread: {:?}", back.text_threads) };
     assert_eq!(thread.iter().filter(|id| back.node(**id).unwrap().extras().graphic_style.is_some()).count(), 2);
+}
+
+/// A frame with a Free Distort to no parallelogram stays in its thread with the effect, and warns when
+/// it bends the whole outline, as type outside a thread does.
+#[test]
+fn a_frame_with_a_free_distort_that_reopens_with_another_outline_warns() {
+    for (version, warns) in [(0, true), (1, false)] {
+        let (mut doc, ids) = threaded_slices(&["One story ", "in two"]);
+        let corners = [[0.2, 0.0], [1.2, 0.3], [1.0, 1.0], [0.0, 1.0]];
+        let bent = fx("distort.freeDistort", serde_json::json!({"corners": corners, "version": version}));
+        doc.node_mut(ids[0]).unwrap().appearance.effects = vec![bent];
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::TYPE_DISTORTS), warns, "version {version}: {:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "version {version}: {:?}", out.warnings);
+        let back = read_back(&doc);
+        let [thread] = back.text_threads.as_slice() else { panic!("one thread: {:?}", back.text_threads) };
+        let [e] = back.node(thread[0]).unwrap().appearance.effects.as_slice() else { panic!("version {version}: one effect") };
+        assert_eq!((e.id.as_str(), &e.params["version"]), ("distort.freeDistort", &serde_json::json!(1)), "version {version}");
+    }
 }
 
 /// A thread with one frame that can't be written as type with its appearance is written as its
@@ -17896,6 +17956,8 @@ fn every_effect_a_graphic_style_holds_is_read_back() {
             json!({"scaleH": 50.0, "scaleV": 150.0, "moveH": 12.5, "moveV": -7.5, "rotate": 30.0, "copies": 2, "reference": 8, "reflectX": true, "objects": false, "strokes": true, "patterns": true}),
         ),
         ("distort.freeDistort", json!({"corners": [[0.1, 0.05], [0.9, 0.1], [1.0, 1.0], [0.0, 0.8]]})),
+        ("distort.freeDistort", json!({"corners": [[0.1, 0.05], [0.9, 0.1], [1.0, 1.0], [0.0, 0.8]], "version": 1})),
+        ("distort.freeDistort", json!({"corners": [[0.2, 0.0], [1.2, 0.0], [1.0, 1.0], [0.0, 1.0]]})),
         ("distort.puckerBloat", json!({"amount": -40.0})),
         ("distort.puckerBloat", json!({"amount": 60.0})),
         ("distort.twist", json!({"angle": -45.0})),
@@ -17937,12 +17999,15 @@ fn every_effect_a_graphic_style_holds_is_read_back() {
         *doc.graphic_styles = vec![g];
         let out = export_ai_editing(&doc, &opts()).unwrap();
         assert!(!out.warnings.iter().any(|w| w == writer::PANEL_STYLES), "{id} {params}: {:?}", out.warnings);
+        // A Free Distort to no parallelogram that bends the whole outline reads back drawing another way.
+        let apart = params["corners"][1] == json!([0.9, 0.1]) && params["version"].is_null();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::PANEL_DISTORTS), apart, "{id} {params}: {:?}", out.warnings);
         let back = read_back(&doc);
         let got = &back.graphic_styles[0].appearance.effects;
         assert_eq!(got.len(), 1, "{id} {params}");
         assert_eq!(got[0].id, effect.id);
-        // A warp read from a file bends as its style's Bézier net.
-        if id.starts_with("warp.") {
+        // A warp read from a file bends as its style's Bézier net, and a Free Distort moves each point.
+        if vectorcraft_effects::takes_map_version(id) {
             assert_eq!(got[0].params["version"], json!(vectorcraft_doc::live::WARP_NET), "{id} {params}");
         }
         let (g, w) = (vectorcraft_effects::merged_params(&got[0].id, &got[0].params), vectorcraft_effects::merged_params(&effect.id, &effect.params));
@@ -17978,6 +18043,49 @@ fn every_effect_a_graphic_style_holds_is_read_back() {
     let [warp] = back.graphic_styles[0].appearance.effects.as_slice() else { panic!("{:?}", back.graphic_styles) };
     assert_eq!((warp.id.as_str(), &warp.params["bend"], &warp.params["horizontal"]), ("warp.flag", &json!(40.0), &json!(10.0)));
     assert_eq!(warp.params["version"], json!(vectorcraft_doc::live::WARP_NET));
+    // A slanting Free Distort that bends the outline splits it into pieces, which a Pucker & Bloat,
+    // Round Corners or a Free Distort of each point after it changes one by one; one that moves each
+    // point, or comes last, warns of nothing, and so does one before a Pucker & Bloat or Round Corners
+    // at 0. Zig Zag at 0 draws a curve through its ridges, and a hidden effect can be shown again. A
+    // Warp or Twist maps the outline itself, whatever its pieces, so one after it warns of nothing. A
+    // Convert to Shape between the two effects still warns, as it can be hidden.
+    let slant = |version: u32| fx("distort.freeDistort", json!({"corners": [[0.2, 0.0], [1.2, 0.0], [1.0, 1.0], [0.0, 1.0]], "version": version}));
+    let bloat = |amount: f64| fx("distort.puckerBloat", json!({"amount": amount}));
+    let round = |radius: f64| fx("stylize.roundCorners", json!({"radius": radius}));
+    let shape = || fx("convertToShape.rectangle", json!({"relative": true, "extraW": 6.0, "extraH": 4.0}));
+    let corner = || fx("distort.freeDistort", json!({"corners": [[0.0, 0.0], [1.0, 0.3], [1.0, 1.0], [0.0, 1.0]], "version": 1}));
+    for (effects, apart) in [
+        (vec![slant(0), bloat(50.0)], true),
+        (vec![slant(0), bloat(-50.0)], true),
+        (vec![slant(0), bloat(0.0)], false),
+        (vec![slant(0), round(10.0)], true),
+        (vec![slant(0), round(0.0)], false),
+        (vec![slant(0), fx("distort.zigZag", json!({"size": 0.0}))], true),
+        (vec![slant(0), vectorcraft_doc::Effect { visible: false, ..bloat(50.0) }], true),
+        (vec![slant(0), corner()], true),
+        (vec![slant(0), bloat(0.0), corner()], true),
+        (vec![slant(0), shape(), round(10.0)], true),
+        (vec![slant(0), shape()], false),
+        (vec![slant(0), fx("warp.flag", json!({"bend": 50.0, "version": 1}))], false),
+        (vec![slant(0), fx("distort.twist", json!({"angle": 45.0}))], false),
+        (vec![slant(1), bloat(50.0)], false),
+        (vec![slant(1), corner()], false),
+        (vec![bloat(50.0), slant(0)], false),
+    ] {
+        // A fill's own effects are drawn after the whole style's, so a style warns alike with its
+        // last effect on the fill.
+        let (last, first) = effects.split_last().unwrap();
+        for (whole, own) in [(effects.clone(), vec![]), (first.to_vec(), vec![last.clone()])] {
+            let what = format!("{whole:?}, on the fill {own:?}");
+            let mut doc = Document::new(200.0, 100.0);
+            let fill = AppearanceItem::Fill(FillLayer { effects: own, ..FillLayer::new(black_fill()) });
+            let ap = Appearance { items: vec![fill], effects: whole, ..Appearance::default() };
+            *doc.graphic_styles = vec![vectorcraft_doc::GraphicStyle::new("Two", ap)];
+            let out = export_ai_editing(&doc, &opts()).unwrap();
+            assert!(!out.warnings.iter().any(|w| w == writer::PANEL_STYLES), "{what}: {:?}", out.warnings);
+            assert_eq!(out.warnings.iter().any(|w| w == writer::PANEL_DISTORTS), apart, "{what}: {:?}", out.warnings);
+        }
+    }
     // A Zig Zag with its 0 to 1 settings written under the size's own key, and a turn in radians.
     let mut doc = Document::new(200.0, 100.0);
     let effects = vec![
@@ -20854,7 +20962,9 @@ fn a_link_to_a_twist_style_is_kept_where_the_reader_reads_it() {
 /// effect. On a compound path of a square and a guide: Transform with the guide inside the square,
 /// moving only, or with Transform Objects off (Transform Patterns on or off), and Free Distort. On a
 /// group holding such a compound path: Transform with the guide inside. Transform that scales where
-/// the guide reaches past the square is written without the link and warns.
+/// the guide reaches past the square is written without the link and warns, and so is a Free Distort
+/// to no parallelogram that bends the whole outline (map `version` 0 or none), which the reader
+/// would draw point by point.
 #[test]
 fn a_link_to_a_transform_or_free_distort_style_with_a_guide_is_kept_where_the_reader_reads_it() {
     // A compound path of a filled square and a guide from `a` to `b`, with appearance `ap`.
@@ -20892,6 +21002,13 @@ fn a_link_to_a_transform_or_free_distort_style_with_a_guide_is_kept_where_the_re
     let in_place = || fx("distort.transform", serde_json::json!({"copies": 0, "scaleH": 50.0, "objects": false, "patterns": false}));
     let patterns_only = || fx("distort.transform", serde_json::json!({"copies": 0, "scaleH": 50.0, "objects": false, "patterns": true}));
     let slant = || fx("distort.freeDistort", serde_json::json!({"corners": [[0.2, 0.0], [1.2, 0.0], [1.0, 1.0], [0.0, 1.0]]}));
+    let bent = |map: serde_json::Value| {
+        let mut params = serde_json::json!({"corners": [[0.2, 0.0], [1.2, 0.3], [1.0, 1.0], [0.0, 1.0]]});
+        if !map.is_null() {
+            params["version"] = map;
+        }
+        fx("distort.freeDistort", params)
+    };
     let (inside, past) = (((20.0, 20.0), (30.0, 30.0)), ((20.0, 20.0), (90.0, 30.0)));
     for (what, doc, id, kept) in [
         ("a compound path scaled, its guide inside", make(scale(), false, inside.0, inside.1), "distort.transform", true),
@@ -20904,6 +21021,30 @@ fn a_link_to_a_transform_or_free_distort_style_with_a_guide_is_kept_where_the_re
             true,
         ),
         ("a compound path distorted, its guide past", make(slant(), false, past.0, past.1), "distort.freeDistort", true),
+        (
+            "a compound path distorted point by point to no parallelogram",
+            make(bent(serde_json::json!(1)), false, inside.0, inside.1),
+            "distort.freeDistort",
+            true,
+        ),
+        (
+            "a group distorted point by point to no parallelogram",
+            make(bent(serde_json::json!(1)), true, inside.0, inside.1),
+            "distort.freeDistort",
+            true,
+        ),
+        (
+            "a compound path whose outline bends to no parallelogram",
+            make(bent(serde_json::json!(0)), false, inside.0, inside.1),
+            "distort.freeDistort",
+            false,
+        ),
+        (
+            "a compound path whose outline bends to no parallelogram, with no map named",
+            make(bent(serde_json::Value::Null), false, inside.0, inside.1),
+            "distort.freeDistort",
+            false,
+        ),
         ("a group scaled, its guide inside", make(scale(), true, inside.0, inside.1), "distort.transform", true),
         ("a compound path scaled, its guide past", make(scale(), false, past.0, past.1), "distort.transform", false),
         ("a group scaled, its guide past", make(scale(), true, past.0, past.1), "distort.transform", false),
@@ -20915,6 +21056,33 @@ fn a_link_to_a_transform_or_free_distort_style_with_a_guide_is_kept_where_the_re
         let style = n.extras().graphic_style.and_then(|id| back.graphic_style_by_id(id)).map(|g| g.name.as_str());
         assert_eq!(style, kept.then_some("Moved"), "{what}: {n:?}");
         assert_eq!(n.appearance.effects.iter().any(|e| e.id == id), kept, "{what}: {n:?}");
+    }
+}
+
+/// A Free Distort to no parallelogram that bends the whole outline, on a fill of its own: a fill that
+/// paints nothing is left out of the style with its effect, so the style is written without a warning
+/// and a path linked to it keeps its link. On a fill that paints, the style warns.
+#[test]
+fn a_free_distort_on_a_fill_that_paints_nothing_warns_of_nothing() {
+    for (paint, warns) in [(Paint::None, false), (solid(Color::WHITE), true)] {
+        let bent = fx("distort.freeDistort", serde_json::json!({"corners": [[0.2, 0.0], [1.2, 0.3], [1.0, 1.0], [0.0, 1.0]]}));
+        let own = FillLayer { effects: vec![bent], ..FillLayer::new(paint) };
+        let ap = Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(black_fill())), AppearanceItem::Fill(own)], ..Appearance::default() };
+        let mut doc = Document::new(200.0, 100.0);
+        let mut g = vectorcraft_doc::GraphicStyle::new("Two Fills", ap.clone());
+        g.id = 9;
+        *doc.graphic_styles = vec![g];
+        let mut n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 50.0)), ap);
+        n.extras_mut().graphic_style = Some(9);
+        put(&mut doc, n);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::PANEL_STYLES), "{:?}", out.warnings);
+        assert_eq!(out.warnings.iter().any(|w| w == writer::PANEL_DISTORTS), warns, "{:?}", out.warnings);
+        assert_eq!(out.warnings.iter().any(|w| w == writer::STYLE_LINKS), warns, "{:?}", out.warnings);
+        let back = read_back(&doc);
+        assert_eq!(back.graphic_styles.len(), 1);
+        let linked = back.layers[0].children().unwrap()[0].extras().graphic_style;
+        assert_eq!(linked, (!warns).then_some(back.graphic_styles[0].id));
     }
 }
 

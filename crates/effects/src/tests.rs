@@ -2998,6 +2998,46 @@ fn free_distort_identity_and_corner_move() {
     assert!(close(b.x1, 150.0, 1e-6), "{b:?}");
 }
 
+/// Free Distort with map `version` 1 moves each anchor and each handle to its place on the bilinear
+/// map of the corners and adds no anchor, on straight sides and curves, in every subpath; without a
+/// version the whole outline follows the map, in pieces.
+#[test]
+fn free_distort_moves_each_point_by_itself_with_map_version_1() {
+    let mut path = shapes::ellipse(Rect::new(0.0, 0.0, 100.0, 50.0));
+    path.subpaths.push(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(100.0, 50.0), Point::new(0.0, 50.0)], true));
+    let corners = json!([[0.1, 0.0], [1.0, -0.2], [1.4, 1.0], [0.0, 1.2]]);
+    let map = |q: Point| {
+        let (u, v) = (q.x / 100.0, q.y / 50.0);
+        let at = |tl: f64, tr: f64, br: f64, bl: f64| (1.0 - v) * ((1.0 - u) * tl + u * tr) + v * ((1.0 - u) * bl + u * br);
+        Point::new(100.0 * at(0.1, 1.0, 1.4, 0.0), 50.0 * at(0.0, -0.2, 1.0, 1.2))
+    };
+    let out = run("distort.freeDistort", json!({"corners": corners, "version": 1}), &path);
+    assert_eq!(out.subpaths.len(), 2);
+    for (got, from) in out.subpaths.iter().zip(&path.subpaths) {
+        assert_eq!((got.anchors.len(), got.closed), (from.anchors.len(), from.closed));
+        for (g, f) in got.anchors.iter().zip(&from.anchors) {
+            for (g, f) in [(g.p, f.p), (g.h_in, f.h_in), (g.h_out, f.h_out)] {
+                assert!(g.distance(map(f)) < 1e-9, "{f:?}: {g:?}, not {:?}", map(f));
+            }
+        }
+    }
+    // The triangle's long side stays a line.
+    assert!(out.subpaths[1].segment_is_line(0));
+    for version in [json!(null), json!(0)] {
+        let bent = run("distort.freeDistort", json!({"corners": corners, "version": version}), &path);
+        assert!(bent.anchor_count() > path.anchor_count(), "version {version}");
+    }
+}
+
+/// A new Free Distort names no map unless one is given, and a map given as a whole float is stored
+/// as the integer.
+#[test]
+fn a_new_free_distort_keeps_the_map_it_is_given() {
+    let version = |p: Value| new_effect("distort.freeDistort", &p).unwrap().params.get("version").cloned();
+    assert_eq!(version(json!({})), None);
+    assert_eq!(version(json!({"version": 1.0})), Some(json!(1)));
+}
+
 #[test]
 fn bad_params_fall_back_to_defaults() {
     let out = run("distort.roughen", json!({"size": "abc", "detail": null, "points": 7}), &square());

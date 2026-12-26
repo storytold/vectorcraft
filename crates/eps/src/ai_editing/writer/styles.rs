@@ -31,6 +31,8 @@ pub(in crate::ai_editing) const LARGE_CANVAS_STYLES: &str = "on a large canvas, 
 pub(in crate::ai_editing) const PANEL_STYLES: &str = "graphic styles with gradient or pattern fills, with fills, strokes or effects the editing data can't hold as a graphic style, with a name another style has, with names over 1,024 bytes, or past 4,096 styles, are left out of the editing data for other apps";
 pub(in crate::ai_editing) const PANEL_EMPTY: &str =
     "a Graphic Styles panel with no style written opens from the editing data with a new document's styles";
+pub(in crate::ai_editing) const PANEL_DISTORTS: &str = "graphic styles with a Free Distort that bends the whole outline open from the editing data with one that moves each anchor and handle by itself, so they can draw another outline";
+pub(in crate::ai_editing) const TYPE_DISTORTS: &str = "type with a Free Distort that bends the whole outline opens from the editing data with one that moves each anchor and handle by itself, so it can draw another outline";
 pub(in crate::ai_editing) const WARPED_IMAGES: &str = "images with a Warp or a Transform after the first 256 envelopes and such images are written as their drawn look, without that Warp or Transform, in the editing data for other apps";
 pub(in crate::ai_editing) const STYLE_LINKS: &str = "links to graphic styles are left out of the editing data for other apps on type written as its outlines, images, symbol instances, knockout shapes and other objects that aren't written with their graphic style";
 
@@ -1153,7 +1155,9 @@ impl Writer<'_> {
     }
 
     /// The Graphic Styles panel's styles that the reader reads as they are: each checked, and
-    /// the others left out with a warning. Their names are taken before the art's styles are.
+    /// the others left out with a warning. One whose Free Distort would draw another outline once
+    /// reopened ([`distorts_apart`]) is written with a warning. Their names are taken before the
+    /// art's styles are.
     pub(in crate::ai_editing) fn panel_styles(&mut self) {
         let doc = self.doc;
         // A new document's styles are what the reader gives a file without a style list; they are
@@ -1189,6 +1193,9 @@ impl Writer<'_> {
             if !listed.contains(&g.name) {
                 self.warn(PANEL_STYLES);
                 continue;
+            }
+            if distorts_apart(&g.appearance) {
+                self.warn(PANEL_DISTORTS);
             }
             if g.id != 0 {
                 self.styles.panel.insert(g.id, self.styles.known.len());
@@ -1488,9 +1495,10 @@ impl Writer<'_> {
     /// art, opacity masks and the art of a graph written as a graph, and only when the text document
     /// holds its story ([`Self::styled_type`]), which is taken out again when it isn't written with a
     /// style, or that of its thread ([`Self::styled_frame`]). A style is looked for once: the outlines
-    /// the type is written as without one have its id. Type that baking made into its outlines warns
-    /// here when it is written as them. Other objects of a graph written as a graph have no style
-    /// either, outside its opacity masks' art.
+    /// the type is written as without one have its id. Type written with a Free Distort that would draw
+    /// another outline once reopened ([`distorts_apart`]) warns ([`TYPE_DISTORTS`]). Type that baking
+    /// made into its outlines warns here when it is written as them. Other objects of a graph written
+    /// as a graph have no style either, outside its opacity masks' art.
     pub(super) fn with_style(&mut self, n: &Node, orig: &Node) -> bool {
         let NodeKind::Text(t) = &orig.kind else {
             if self.in_graph && self.hidden == 0 {
@@ -1550,6 +1558,8 @@ impl Writer<'_> {
             };
             if styling != Some(Styling::Written) {
                 self.texts_back(before, definitions);
+            } else if distorts_apart(&orig.appearance) {
+                self.warn(TYPE_DISTORTS);
             }
             if styling == Some(Styling::Cut) {
                 name = None;
@@ -1569,7 +1579,7 @@ impl Writer<'_> {
     /// out, and the story written for it is taken out again: the thread is looked at for the next
     /// frame, [`MAX_TRIES`] times at most. False when the frame has no style: its thread is written
     /// as its outlines, or the frame has nothing to draw but its characters and [`Self::text`]
-    /// writes it.
+    /// writes it. A Free Distort warns as in [`Self::with_style`].
     fn styled_frame(&mut self, n: &Node, orig: &Node, t: &TextObject, thread: &[NodeId]) -> bool {
         // As for the objects of [`Self::with_style`].
         self.define_mask_symbols(orig);
@@ -1611,6 +1621,8 @@ impl Writer<'_> {
             if first && self.typed_definitions == definitions {
                 self.texts.thread_back(thread, before);
             }
+        } else if distorts_apart(&orig.appearance) {
+            self.warn(TYPE_DISTORTS);
         }
         true
     }
@@ -2173,8 +2185,13 @@ fn may_lose_strokes(n: &Node) -> bool {
 /// ([`may_lose_strokes`]): Divide and Outline can leave out the pieces of art with no fill, as the
 /// filter's `ExtractUnpainted` is on, the value the reader reads. Type takes any style without
 /// Pathfinder effects that has a fill, a stroke or an effect, with its characters where the style
-/// has them. `parsed` holds the texts already parsed.
+/// has them. A Free Distort that would draw another outline once reopened ([`distorts_apart`]) is
+/// read as it is on type only, which stays type with a warning ([`Writer::with_style`]). `parsed`
+/// holds the texts already parsed.
 fn object_reads(doc: &Document, n: &Node, text: &str, parsed: &mut Parsed) -> bool {
+    if !matches!(n.kind, NodeKind::Text(_)) && distorts_apart(&n.appearance) {
+        return false;
+    }
     let Some(st) = parsed.get(text) else { return false };
     // The object is painted with its gradient fill, wherever in the stack it is ([`Writer::styled_outline`]).
     let own = n.appearance.items.iter().filter(|i| i.is_fill()).map(AppearanceItem::paint).find(|p| matches!(p, Paint::Gradient(_)));
@@ -2203,6 +2220,37 @@ fn object_reads(doc: &Document, n: &Node, text: &str, parsed: &mut Parsed) -> bo
     let colors = in_document_colors(doc, &n.appearance);
     let expected = appearance_in_path_coords(&colors, node_closure(n));
     same_appearance(&read.appearance, &expected)
+}
+
+/// Does `ap` hold a Free Distort that bends the whole outline (map `version` 0 or none) and draws
+/// another outline with `version` 1, which the reader gives every Free Distort: one onto corners
+/// that make no parallelogram, or any with a later effect that works from each anchor or segment,
+/// as only `version` 0 splits the outline into pieces? Pucker & Bloat at 0 and Round Corners at 0
+/// leave the outline as it is; Zig Zag at 0 still draws a curve through its ridges. A Warp or Twist
+/// moves every point of the outline by one map, in pieces of its own, so it draws the same outline
+/// but for the rounding of those pieces, and doesn't count. A hidden effect counts, as it can be
+/// shown again, and so does one after a Convert to Shape, whose shape has none of the pieces, as
+/// the Convert to Shape can be hidden. A fill's or stroke's own effects come after the whole object's, as they are drawn.
+/// Those of a fill or stroke whose paint is None don't count: its style text leaves it out
+/// ([`Writer::style_text`]).
+fn distorts_apart(ap: &Appearance) -> bool {
+    let apart = |own: &[Effect]| {
+        let mut split = false;
+        ap.effects.iter().chain(own).any(|e| {
+            let params = || vectorcraft_effects::merged_params(&e.id, &e.params);
+            match e.id.as_str() {
+                "distort.freeDistort" => {
+                    split |= vectorcraft_effects::map_version(&e.params) == 0;
+                    split && !crate::import::affine_corners(&params())
+                }
+                "distort.puckerBloat" => split && num(&params(), "amount") != Some(0.0),
+                "stylize.roundCorners" => split && num(&params(), "radius").is_none_or(|r| r > 0.0),
+                "distort.roughen" | "distort.tweak" | "distort.zigZag" => split,
+                _ => false,
+            }
+        })
+    };
+    apart(&[]) || ap.items.iter().any(|i| !i.paint().is_none() && apart(i.effects()))
 }
 
 /// Whether every subpath of `bp` is closed (`Some(true)`), every subpath is open (`Some(false)`),
@@ -2321,12 +2369,13 @@ pub(in crate::ai_editing) fn same_appearance(a: &Appearance, b: &Appearance) -> 
 }
 
 /// Effect `e`'s settings with its defaults filled in, its blending mode in lower case and its color as
-/// `#rrggbb`. A Warp's map `version` is left out: the file holds the warp's settings, and the reader
-/// gives every warp it reads the newest map, so a warp saved before the version existed is written
-/// with its settings as before. A Pathfinder effect's Pathfinder Options are the ones it draws with,
-/// the defaults where it holds none, and its precision is text of 9 decimals, which [`near`] compares
-/// exactly: precisions a few thousandths of a point apart are different settings, and one scaled and
-/// scaled back is the same.
+/// `#rrggbb`. A Warp's or Free Distort's map `version` is left out: the file holds the effect's
+/// settings, and the reader gives every one it reads the newest map, so a warp saved before the
+/// version existed is written with its settings as before. An object whose Free Distort would draw
+/// another way is told apart by [`distorts_apart`]. A Pathfinder effect's Pathfinder Options are the
+/// ones it draws with, the defaults where it holds none, and its precision is text of 9 decimals,
+/// which [`near`] compares exactly: precisions a few thousandths of a point apart are different
+/// settings, and one scaled and scaled back is the same.
 fn normalized_params(e: &Effect) -> Value {
     let mut p = vectorcraft_effects::merged_params(&e.id, &e.params);
     if vectorcraft_effects::takes_pathfinder_options(&e.id) {
@@ -2336,7 +2385,7 @@ fn normalized_params(e: &Effect) -> Value {
         }
         p["precision"] = Value::String(format!("{:.9}", options.precision));
     }
-    if e.id.starts_with("warp.")
+    if vectorcraft_effects::takes_map_version(&e.id)
         && let Value::Object(m) = &mut p
     {
         m.remove("version");

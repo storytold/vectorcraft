@@ -1135,6 +1135,7 @@ fn free_distort_measures_its_corners_in_its_own_frame() {
     let p = read_effect("Adobe Free Distort", &corners([[195.0, 305.0], [305.0, 305.0], [195.0, 245.0], [305.0, 245.0]], dst)).unwrap();
     let want = [[-15.0 / 110.0, -5.0 / 60.0], [125.0 / 110.0, 5.0 / 60.0], [0.5, 0.75], [15.0 / 110.0, 65.0 / 60.0]];
     assert!(corners_near(&unit_corners(&p), &want), "{p}");
+    assert_eq!(p["version"], json!(1), "each anchor and handle moves by itself");
     // A unit frame: the same corners measured in it, far outside the unit box.
     let p = read_effect("Adobe Free Distort", &corners([[0.0, 0.0], [1.0, 0.0], [0.0, -1.0], [1.0, -1.0]], dst)).unwrap();
     assert!(corners_near(&unit_corners(&p), &[[180.0, -310.0], [320.0, -300.0], [250.0, -260.0], [210.0, -240.0]]), "{p}");
@@ -1187,10 +1188,10 @@ fn any_object_takes_the_distort_effects_that_draw_as_its_drawn_look() {
     assert!(simple("Adobe Scribble and Tweak", ""));
     assert!(simple("Adobe Punk and Bloat", ""));
     assert!(simple("Adobe Free Distort", ""));
-    // A slant: the bottom edge moved as far as the top one.
+    // A slant, and corners that make no parallelogram.
     let src = [[0.0, 0.0], [1.0, 0.0], [0.0, -1.0], [1.0, -1.0]];
     assert!(simple("Adobe Free Distort", &corners(src, [[0.2, 0.0], [1.2, 0.0], [0.0, -1.0], [1.0, -1.0]])));
-    assert!(!simple("Adobe Free Distort", &corners(src, [[0.2, 0.0], [1.2, 0.1], [0.0, -1.0], [1.0, -1.0]])));
+    assert!(simple("Adobe Free Distort", &corners(src, [[0.2, 0.0], [1.2, 0.1], [0.0, -1.0], [1.0, -1.0]])));
     // Pucker & Bloat and Zig Zag: objects other than type check them against their drawn look (`read::ops`).
     assert!(simple("Adobe Punk and Bloat", "-35 /Real (d_factor) ,\n"));
     assert!(simple("Adobe Zigzag", ""));
@@ -1213,7 +1214,7 @@ fn affine_corners_are_a_parallelogram_however_far_they_reach() {
     // GUARDS: a slant written in rounded decimals, in a frame of 33.333 pt, missed by a hair.
     let src = [[0.0, 0.0], [33.333, 0.0], [0.0, -33.333], [33.333, -33.333]];
     let slant = distort_effect_style("Adobe Free Distort", &corners(src, [[6.6667, 0.0], [40.0, 0.0], [0.0, -33.333], [33.333, -33.333]]));
-    assert!(slant.plain && slant.simple, "{slant:?}");
+    assert!(slant.plain && slant.simple && affine(&slant.effects[0].params), "{slant:?}");
     assert!(!affine(&json!({"corners": [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]})));
     assert!(!affine(&json!({})));
 }

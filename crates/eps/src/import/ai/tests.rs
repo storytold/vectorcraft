@@ -14373,17 +14373,56 @@ fn an_object_with_a_distort_effect_that_draws_alike_comes_in_as_itself_with_it_l
     }
 }
 
+/// Free Distort whose corners make no parallelogram, on a path with straight and curved sides, a
+/// stroked path, a compound path and a group: each comes in as itself with it live, and the path is
+/// drawn with each anchor and handle at its place between the moved corners.
+#[test]
+fn an_object_with_a_free_distort_to_any_corners_comes_in_as_itself_with_it_live() {
+    // GUARDS: only corners that make a parallelogram were read, and any others left the drawn look.
+    let keys = free_distort_keys([[25.0, 50.0], [65.0, 56.0], [20.0, 20.0], [56.0, 20.0]]);
+    let object = |hidden: &str| {
+        format!("0 Ae\nu\n{RED}{}f\nU\n%_Bb\n%_{}0 BB\n1 (Bent) XW\n", rect_path(16.0, 16.0, 64.0, 58.0), hidden.replace('\n', "\n%_"))
+    };
+    let shape = "20 20 m\n20 50 L\n60 50 L\n60 30 50 20 40 20 C\n20 20 L\nf\n";
+    let frame = format!("*u\n{}f\n{}f\n*U\n", rect_path(20.0, 20.0, 60.0, 50.0), rect_path(30.0, 30.0, 50.0, 40.0));
+    let filled = distort_styles("Adobe Free Distort", &keys, BLUE_FILL);
+    for (what, styles, art_, members) in [
+        ("a path", filled.clone(), object(shape), None),
+        ("a stroked path", with_red_stroke(&filled), object(shape), None),
+        ("a compound path", filled, object(&frame), Some(2)),
+        ("a group", distort_styles("Adobe Free Distort", &keys, None), distort_group(), Some(2)),
+    ] {
+        let r = read_ok(&format!("{styles}{}", layer(&art_)));
+        assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "{what}: {:?}", r.warnings);
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{what}: {a:#?}");
+        assert_eq!(a[0].children().map(|c| c.len()), members, "{what}: the object, not its look: {a:#?}");
+        let [e] = a[0].appearance.effects.as_slice() else { panic!("{what}: {:?}", a[0].appearance) };
+        assert_eq!((e.id.as_str(), &e.params["version"]), ("distort.freeDistort", &serde_json::json!(1)), "{what}");
+        let NodeKind::Path { path, .. } = &a[0].kind else { continue };
+        // The object's box in the file is 20 to 60 across and 20 to 50 up.
+        let b = path.bounds().unwrap();
+        let place = |h: f64, v: f64| Point::new(b.x0 + h - 20.0, b.y0 + 50.0 - v);
+        let drawn = vectorcraft_effects::apply_geometry(std::slice::from_ref(e), path, b);
+        let [sp] = drawn.subpaths.as_slice() else { panic!("{what}: {drawn:?}") };
+        let want = [place(20.0, 20.0), place(25.0, 50.0), place(65.0, 56.0), place(38.0, 20.0)];
+        assert_eq!(sp.anchors.len(), want.len(), "{what}: {sp:?}");
+        for (an, want) in sp.anchors.iter().zip(want) {
+            assert!(an.p.distance(want) < 1e-6, "{what}: {want:?}: {sp:?}");
+        }
+        assert!(sp.anchors[2].h_out.distance(place(59.0, 32.0)) < 1e-6, "{what}: {sp:?}");
+        assert!(sp.anchors[3].h_in.distance(place(47.0, 20.0)) < 1e-6, "{what}: {sp:?}");
+    }
+}
+
 #[test]
 fn an_object_with_a_distort_effect_drawn_another_way_keeps_its_drawn_look() {
-    // The look isn't the outline Pucker & Bloat or Zig Zag draws, a Free Distort whose corners
-    // aren't a parallelogram bends the curves differently, and Transform's copies lie elsewhere.
+    // The look isn't the outline Pucker & Bloat or Zig Zag draws, and Transform's copies lie elsewhere.
     let hidden_rect = rect_path(20.0, 20.0, 60.0, 50.0).replace('\n', "\n%_");
     let art_ = format!("0 Ae\nu\n{RED}{}f\nU\n%_Bb\n%_{hidden_rect}f\n%_0 BB\n1 (Bent) XW\n", rect_path(16.0, 16.0, 64.0, 54.0));
-    let bent = free_distort_keys([[25.0, 50.0], [65.0, 52.0], [20.0, 20.0], [60.0, 20.0]]);
     for (name, keys) in [
         ("Adobe Punk and Bloat", "-50 /Real (d_factor) ,\n"),
         ("Adobe Zigzag", "3 /Real (amount) ,\n1 /Real (absoluteness) ,\n"),
-        ("Adobe Free Distort", bent.as_str()),
         ("Adobe Scribble and Tweak", "30 /Real (horz) ,\n"),
         ("Adobe Transform", "1 /Bool (randomize) ,\n0 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n"),
         ("Adobe Transform", "5 /Real (moveH_Pts) ,\n2 /Int (numCopies) ,\n0 /Bool (transformPatterns) ,\n"),
@@ -15077,6 +15116,7 @@ fn transform_and_free_distort_keep_the_drawn_look_where_a_guide_reaches_past_the
     // Transform Objects off and Transform Patterns on: only a pattern moves, and a solid fill has none.
     let scale_patterns = "0.5 /Real (scaleH_Factor) ,\n0 /Bool (scaleLines) ,\n0 /Bool (transformObjects) ,\n1 /Bool (transformPatterns) ,\n";
     let slanted = free_distort_keys([[25.0, 50.0], [65.0, 50.0], [20.0, 20.0], [60.0, 20.0]]);
+    let bent = free_distort_keys([[25.0, 50.0], [65.0, 56.0], [20.0, 20.0], [60.0, 20.0]]);
     let read = |name: &str, keys: &str, paint, art_: &str| read_ok(&format!("{}{}", distort_styles(name, keys, paint), layer(art_)));
     let tr = "Adobe Transform";
     let fd = "Adobe Free Distort";
@@ -15115,6 +15155,7 @@ fn transform_and_free_distort_keep_the_drawn_look_where_a_guide_reaches_past_the
         ("a group scaled, its guide past", read(tr, &scale, None, &group(&past))),
         ("a group turned, its guide past", read(tr, &turn, None, &group(&past))),
         ("a group distorted, its guide past", read(fd, &slanted, None, &group(&past))),
+        ("a group distorted to no parallelogram, its guide past", read(fd, &bent, None, &group(&past))),
         ("a group scaled, its guide past in a group in it", read(tr, &scale, None, &group(&nested))),
         (
             "a group scaled, its guide past in a compound path in it",
