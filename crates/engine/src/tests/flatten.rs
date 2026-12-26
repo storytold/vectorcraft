@@ -341,6 +341,43 @@ fn only_a_top_layer_that_shows_its_own_transparency_flattens_as_one_object() {
     }
 }
 
+/// Type stays type beside see-through art in a clipping layer with Isolate Blending when only a guide
+/// blends or only a hidden fill has a pattern. With a pattern fill that shows, the layer is flattened
+/// as one object.
+#[test]
+fn a_guide_or_a_hidden_fill_leaves_type_in_an_isolated_clipping_layer() {
+    use vectorcraft_color::BlendMode;
+    use vectorcraft_doc::Appearance;
+    let _settings = settings_lock();
+    for (kind, kept) in [("guide", true), ("hidden pattern", true), ("pattern", false)] {
+        let mut s = session();
+        let window = rect(&mut s, 0.0, 0.0, 200.0, 200.0, "#ffffff");
+        let half = rect(&mut s, 120.0, 20.0, 50.0, 50.0, "#ff0000");
+        let other = rect(&mut s, 20.0, 20.0, 30.0, 30.0, "#00ff00");
+        run(&mut s, "transparency.set", json!({"ids": [half], "opacity": 50}));
+        run(&mut s, "text.create", json!({"x": 10, "y": 150, "text": "Hi", "size": 24}));
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let clip = doc.node_mut(NodeId(window)).unwrap();
+        clip.appearance = Appearance::default().into();
+        clip.set_clipping_path(true);
+        let other = doc.node_mut(NodeId(other)).unwrap();
+        if kind == "guide" {
+            other.blend = BlendMode::Multiply;
+            let NodeKind::Path { guide, .. } = &mut other.kind else { panic!("a path") };
+            *guide = true;
+        } else {
+            let mut look = Appearance::basic(Paint::Pattern { pattern: "Tile".into(), xf: Default::default() }, Paint::None, 0.0);
+            look.fill_mut().unwrap().visible = kind == "pattern";
+            other.appearance = look.into();
+        }
+        let layer = std::sync::Arc::make_mut(&mut doc.layers[0]);
+        layer.set_clips(true);
+        layer.isolate = true;
+        let flat = crate::cmd::flatten::flatten_document(doc, &Default::default()).unwrap().expect("the red square is flattened");
+        assert_eq!(flat.any_node(|n| matches!(n.kind, NodeKind::Text(_))), kept, "{kind}");
+    }
+}
+
 /// A hidden layer, a template layer or a layer at 0% opacity over opaque art leaves nothing to flatten,
 /// the last also when an object in it is see-through or the layer has a fill of its own.
 #[test]

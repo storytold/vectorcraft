@@ -771,16 +771,20 @@ fn run_bounds_seen() {
 fn run_bounds_seen() {}
 
 /// Whether `n` paints something in a blend mode other than Normal over the art below it, its
-/// shadows and outer glows included.
+/// shadows and outer glows included. Guides and groups or layers that contain only guides paint
+/// nothing on their own. Blend steps can use the blend modes of hidden keys and guide paths.
 fn reads_backdrop(n: &Node) -> bool {
+    if !n.visible || n.is_guide() {
+        return false;
+    }
     let blends = |fx: &[Effect]| effects::raster_effects(fx).iter().any(|fx| fx.is_below() && fx.mode().is_some_and(|m| m != BlendMode::Normal));
     // The pieces of a compound path don't paint.
-    let members = n.children().filter(|_| !matches!(n.kind, NodeKind::Compound { .. })).into_iter().flatten();
-    n.visible
-        && (n.blend != BlendMode::Normal
-            || blends(&n.appearance.effects)
-            || n.appearance.items.iter().any(|i| effects::draws_effects(n, i) && blends(i.effects()))
-            || (!n.isolate && (n.blends_through_with(&mut |_| false) || members.into_iter().any(|c| reads_backdrop(c)))))
+    let walks_members = n.children().is_some() && !matches!(n.kind, NodeKind::Compound { .. });
+    let blends_here = n.blend != BlendMode::Normal
+        || blends(&n.appearance.effects)
+        || n.appearance.items.iter().any(|i| effects::draws_effects(n, i) && blends(i.effects()))
+        || (!n.isolate && !walks_members && n.blends_through_with(&mut |_| false));
+    (blends_here && holds_visible_objects(n)) || (!n.isolate && walks_members && any_drawn_member(n, reads_backdrop))
 }
 
 /// Consecutive selected roots can be combined across containers. Unselected artwork in
@@ -3695,33 +3699,77 @@ pub(super) fn flattens_own_look(n: &Node, o: &FlattenOptions, top: bool) -> bool
 /// the layer blends with the art below, or shows transparency. Art kept elsewhere
 /// ([`draws_other_art`]) can do so unseen. The see-through pixels of an image show the objects below
 /// it in a knockout group too, so an image alone does not count, but a piece of a warped image removes
-/// what is below all of its outline ([`Node::knockout_outline`]).
+/// what is below all of its outline ([`Node::knockout_outline`]). Guides, and groups and layers that
+/// hold only guides, do not count, but the keys of a blend do when they are hidden or guides: its
+/// steps draw with their opacity and blend modes.
 fn setting_changes_art(n: &Node) -> bool {
     let members = || n.children().into_iter().flatten();
-    let holds = |counts: &dyn Fn(&Node) -> bool| members().any(|c| any_shown(c, counts));
+    let holds = |counts: &dyn Fn(&Node) -> bool| members().any(|c| any_shown(c, &|m| counts(m) && holds_visible_objects(m)));
     (n.isolate && (members().any(|c| reads_backdrop(c)) || holds(&draws_other_art)))
-        || (n.knockout == Knockout::On
-            && (members().any(|c| c.shows_transparency()) || holds(&|m| m.knockout_outline().is_some() || draws_other_art(m))))
+        || (n.knockout == Knockout::On && holds(&|m| m.shows_own_transparency() || m.knockout_outline().is_some() || draws_other_art(m)))
 }
 
-/// Whether `counts` holds for `n` or an object in it, without a look at hidden objects and guides.
+/// Whether `counts` holds for `n` or an object it draws. The walk skips hidden objects and guides,
+/// except where a blend uses them in its steps.
 fn any_shown(n: &Node, counts: &dyn Fn(&Node) -> bool) -> bool {
-    n.visible && !n.is_guide() && (counts(n) || n.children().into_iter().flatten().any(|c| any_shown(c, counts)))
+    n.visible && !n.is_guide() && (counts(n) || any_drawn_member(n, |c| any_shown(c, counts)))
+}
+
+/// Whether `counts` holds for a member of `n`. The keys of a blend are given as its steps draw them
+/// ([`blend_key_as_drawn`]).
+fn any_drawn_member(n: &Node, counts: impl Fn(&Node) -> bool) -> bool {
+    let blend = matches!(n.kind, NodeKind::Blend { .. });
+    n.children().into_iter().flatten().any(|member| match blend.then(|| blend_key_as_drawn(member)).flatten() {
+        Some(step_key) => counts(&step_key),
+        None => counts(member),
+    })
+}
+
+/// Copies a key when a blend step changes its visibility or draws its guide path as an ordinary
+/// path. Group steps apply the same rules to their members.
+fn blend_key_as_drawn(key: &Node) -> Option<Node> {
+    let mut copy = (!key.visible || matches!(key.kind, NodeKind::Path { guide: true, .. })).then(|| key.clone());
+    if let Some(copy) = &mut copy {
+        copy.visible = true;
+        if let NodeKind::Path { guide, .. } = &mut copy.kind {
+            *guide = false;
+        }
+    }
+    if let NodeKind::Group { children, .. } = &key.kind {
+        for (index, child) in children.iter().enumerate() {
+            if let Some(step_child) = blend_key_as_drawn(child)
+                && let NodeKind::Group { children, .. } = &mut copy.get_or_insert_with(|| key.clone()).kind
+            {
+                children[index] = Arc::new(step_child);
+            }
+        }
+    }
+    copy
 }
 
 /// Whether object `n` draws art kept elsewhere: that of a symbol (in type too, as an inline graphic), a
 /// placed file, a brush or a pattern. The fills and strokes of characters and of the frame or path
-/// of type count.
+/// of type count. Hidden fills and strokes, and strokes without a width, do not.
 fn draws_other_art(n: &Node) -> bool {
+    let pattern = |p: &Paint| matches!(p, Paint::Pattern { .. });
     matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_))
-        || stored_items(n).any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()))
-        || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
-        || vectorcraft_doc::swatches::node_paints(n).any(|p| matches!(p, Paint::Pattern { .. }))
+        || stored_items(n).filter(|i| effects::paints(i)).any(|i| pattern(i.paint()) || matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()))
+        || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| {
+            r.inline.is_some() || pattern(&r.style.fill) || (r.style.stroke_width > 0.0 && pattern(&r.style.stroke))
+        }))
+        || n.extras().colorize.as_deref().is_some_and(pattern)
 }
 
 /// Whether `n` is a visible object or holds one: an empty layer or group and a guide draw nothing.
+/// Compound paths, blends, envelopes and repeats draw art made from the objects in them, which can
+/// show when those are hidden or guides.
 fn holds_visible_objects(n: &Node) -> bool {
-    any_shown(n, &|m| m.children().is_none())
+    fn has_object(n: &Node) -> bool {
+        n.children().is_none_or(|members| members.iter().any(|c| has_object(c)))
+    }
+
+    let makes_art = |m: &Node| !matches!(m.kind, NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Intertwine { .. });
+    any_shown(n, &|m| makes_art(m) && has_object(m))
 }
 
 pub(super) fn clear_transparency(n: &mut Node) {
@@ -4783,7 +4831,8 @@ mod tests {
 
     /// Isolate Blending and Knockout Group of a layer count when an object in it draws art kept
     /// elsewhere, which can be see-through or blend. An opaque object and an image do not count. A
-    /// piece of a warped image counts for Knockout Group. Hidden art does not count.
+    /// piece of a warped image counts for Knockout Group. Hidden art and guides count when a blend
+    /// draws steps from them. Hidden fills and strokes do not count.
     #[test]
     fn a_layers_settings_count_with_art_from_a_symbol_pattern_or_brush() {
         let pattern = || Paint::Pattern { pattern: "Tile".into(), xf: Default::default() };
@@ -4802,6 +4851,35 @@ mod tests {
         let mut piece = Node::group(NodeId(4), vec![Arc::new(clip), Arc::new(image.clone())]);
         piece.set_clips(true);
         piece.extras_mut().warp_piece = true;
+        let mut hidden_fill = Appearance::basic(pattern(), Paint::None, 0.0);
+        hidden_fill.fill_mut().unwrap().visible = false;
+        let mut hidden_brush = brushed.clone();
+        hidden_brush.stroke_mut().unwrap().visible = false;
+        let blending = |guide_path: bool| {
+            let mut n = square(Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            n.blend = BlendMode::Multiply;
+            let NodeKind::Path { guide, .. } = &mut n.kind else { panic!("a path") };
+            *guide = guide_path;
+            n
+        };
+        let mut guides = Node::group(NodeId(5), vec![Arc::new(blending(true))]);
+        guides.blend = BlendMode::Multiply;
+        let mut compound = Node::new(NodeId(6), NodeKind::Compound { children: vec![Arc::new(blending(true))], rule: FillRule::NonZero });
+        compound.blend = BlendMode::Multiply;
+        let mut empty_compound = Node::new(NodeId(7), NodeKind::Compound { children: vec![], rule: FillRule::NonZero });
+        empty_compound.blend = BlendMode::Multiply;
+        // A blend shows its steps between hidden keys too.
+        let mut key = blending(false);
+        key.visible = false;
+        let steps = NodeKind::Blend { children: vec![Arc::new(key.clone()), Arc::new(key)], spec: Default::default() };
+        let mut hidden_keys = Node::new(NodeId(8), steps);
+        let normal_with_hidden_keys = hidden_keys.clone();
+        hidden_keys.blend = BlendMode::Multiply;
+        let empty_group = Arc::new(Node::group(NodeId(9), vec![]));
+        let mut empty_blend = Node::new(NodeId(10), NodeKind::Blend { children: vec![empty_group], spec: Default::default() });
+        empty_blend.blend = BlendMode::Multiply;
+        let guide_keys = NodeKind::Blend { children: vec![Arc::new(blending(true)), Arc::new(blending(true))], spec: Default::default() };
+        let normal_with_guide_keys = Node::new(NodeId(11), guide_keys);
         // Whether Isolate Blending and Knockout Group count.
         let cases = [
             ("a plain square", square(Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)), (false, false)),
@@ -4811,6 +4889,18 @@ mod tests {
             ("a symbol", Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY }), (true, true)),
             ("a pattern", square(Appearance::basic(pattern(), Paint::None, 0.0)), (true, true)),
             ("a brush", square(brushed.clone()), (true, true)),
+            ("a hidden pattern", square(hidden_fill), (false, false)),
+            ("a hidden brush", square(hidden_brush.clone()), (false, false)),
+            ("a hidden brush on a type path", text(&|t| t.type_path_paint = Some(Box::new(hidden_brush.clone()))), (false, false)),
+            ("a blending square", blending(false), (true, true)),
+            ("a blending guide", blending(true), (false, false)),
+            ("a blending group of guides", guides, (false, false)),
+            ("a blending compound path of guides", compound, (true, true)),
+            ("a blending compound path without pieces", empty_compound, (false, false)),
+            ("a blending blend with hidden keys", hidden_keys, (true, true)),
+            ("a blending blend containing an empty group", empty_blend, (false, false)),
+            ("a Normal blend with hidden Multiply keys", normal_with_hidden_keys, (true, true)),
+            ("a Normal blend with Multiply guide keys", normal_with_guide_keys, (true, true)),
             ("a brush on a type path", text(&|t| t.type_path_paint = Some(Box::new(brushed.clone()))), (true, true)),
             ("characters with a pattern", text(&|t| t.runs[0].style.fill = pattern()), (true, true)),
             ("an inline graphic", text(&|t| t.runs[0].inline = Some(vectorcraft_doc::InlineArt::new("Dot"))), (true, true)),
