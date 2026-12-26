@@ -489,6 +489,19 @@ mod tests {
         assert!(c.end.is_none_or(|b| b.object != right), "the copy is not bound to the box left behind: {c:?}");
     }
 
+    /// A box listed twice is copied twice; the connector copied with both boxes is still bound to
+    /// their first copies.
+    #[test]
+    fn copying_a_box_listed_twice_keeps_the_copied_connector_bound() {
+        let mut s = Session::new();
+        let (left, right, wire) = joined_boxes(&mut s);
+        let ids = [left.0, right.0, wire.0, left.0];
+        let copies = ids_of(&s.execute("object.transform", &json!({"ids": ids, "matrix": [1, 0, 0, 1, 0, 150], "copy": true})).unwrap()["ids"]);
+        assert_eq!(copies.len(), 4, "{copies:?}");
+        let c = connector_of(&s, copies[2]).expect("the third copy is the connector");
+        assert_eq!((c.start.map(|b| b.object), c.end.map(|b| b.object)), (Some(copies[0]), Some(copies[1])));
+    }
+
     #[test]
     fn mask_copy_keeps_the_route_after_dropping_an_external_link() {
         for reenter in [false, true] {

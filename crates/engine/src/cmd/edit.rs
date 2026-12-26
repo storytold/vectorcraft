@@ -2484,9 +2484,9 @@ pub(crate) fn duplicate_beside(
 
 /// Copy `roots` directly above each original and return the copies' ids. `change` gets the
 /// document, each original and its copy before the copy goes in, and must leave the document's
-/// tree as it is. The copies take new ids in the order of `roots`. Roots listed twice, or inside
-/// another root, are copied one at a time: each copy is made from the document as the copies
-/// before it left it. Copied type whose layout caches [`Document::reid`] dropped has them again.
+/// tree as it is. The copies take new ids in the order of `roots`, the first copies of every root
+/// before the second copies of roots listed twice. Roots inside another root are copied one at a
+/// time: each copy is made from the document as the copies before it left it. Copied type whose layout caches [`Document::reid`] dropped has them again.
 pub(crate) fn copy_above(d: &mut Document, roots: &[NodeId], change: impl FnMut(&mut Document, &Node, &mut Node)) -> Result<Vec<NodeId>> {
     copy_beside(d, roots, false, change)
 }
@@ -2500,6 +2500,37 @@ pub(crate) fn copy_beside(
     below: bool,
     mut change: impl FnMut(&mut Document, &Node, &mut Node),
 ) -> Result<Vec<NodeId>> {
+    let paths = d.index_paths(roots.iter().copied());
+    let mut found: Vec<_> = roots.iter().filter_map(|id| paths.get(id)).collect();
+    found.sort_unstable();
+    let twice = found.windows(2).any(|w| w[1] == w[0]);
+    if !twice || found.windows(2).any(|w| w[1] != w[0] && w[1].starts_with(w[0])) {
+        return copy_round(d, roots, below, &mut change);
+    }
+    // Every root once, then the roots listed again, and so on: each round is a whole set of copies,
+    // with its own threads and connectors.
+    let mut seen: HashMap<NodeId, usize> = HashMap::new();
+    let mut rounds: Vec<Vec<(usize, NodeId)>> = vec![];
+    for (at, id) in roots.iter().enumerate().filter(|(_, id)| paths.contains_key(id)) {
+        let n = seen.entry(*id).or_default();
+        if rounds.len() == *n {
+            rounds.push(vec![]);
+        }
+        rounds[*n].push((at, *id));
+        *n += 1;
+    }
+    let mut out = vec![];
+    for round in rounds {
+        let ids: Vec<NodeId> = round.iter().map(|(_, id)| *id).collect();
+        out.extend(round.iter().map(|(at, _)| *at).zip(copy_round(d, &ids, below, &mut change)?));
+    }
+    out.sort_unstable_by_key(|(at, _)| *at);
+    Ok(out.into_iter().map(|(_, id)| id).collect())
+}
+
+/// One set of [`copy_beside`]'s copies, in which a thread or a connector can only join copies of
+/// the same set.
+fn copy_round(d: &mut Document, roots: &[NodeId], below: bool, change: &mut impl FnMut(&mut Document, &Node, &mut Node)) -> Result<Vec<NodeId>> {
     let paths = d.index_paths(roots.iter().copied());
     let mut found: Vec<_> = roots.iter().filter_map(|id| paths.get(id)).collect();
     found.sort_unstable();

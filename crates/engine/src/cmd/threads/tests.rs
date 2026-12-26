@@ -1998,3 +1998,20 @@ fn review_settled_thread_does_not_rewrite_its_opacity_mask() {
     assert!(doc.mask_edit.is_some());
     assert!([a, b].into_iter().all(|id| std::ptr::eq(editing.node(id).unwrap(), doc.node(id).unwrap())));
 }
+
+/// A group listed twice is copied twice, and the thread inside each copy is a thread of its own.
+#[test]
+fn copying_a_threaded_group_listed_twice_threads_both_copies() {
+    let (mut s, a, b) = setup();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let r = s.execute("object.transform", &json!({"ids": [group, group], "matrix": [1, 0, 0, 1, 0, 100], "copy": true})).unwrap();
+    let mut want = vec![vec![a, b]];
+    for id in r["ids"].as_array().unwrap() {
+        let copy = s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap();
+        want.push(copy.children().unwrap().iter().map(|k| k.id.0).collect());
+    }
+    assert_eq!(want.len(), 3, "two copies");
+    assert_eq!(threads(&s), want);
+}
