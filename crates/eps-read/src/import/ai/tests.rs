@@ -9863,6 +9863,90 @@ fn the_transparency_after_a_compound_path_is_over_that_of_type_beside_its_paths(
     }
 }
 
+/// The transparency after a container in a compound path, which holds type that clips and a compound clipping path with type
+/// beside its paths, is over that type's own and over the paths' own. The type doesn't get the paths' own with it, also
+/// where the two are the same, and one written again for the same container replaces the one before.
+#[test]
+fn the_transparency_after_a_group_is_over_that_of_type_beside_the_paths_in_it() {
+    use BlendMode::{Multiply, Normal};
+    /// The opacity and blending mode of the type and of the paths' own fill.
+    type Looks = [(f32, BlendMode); 2];
+    let (mask, beside) = (point_type("7 Tr", "Mask"), point_type("0 Tr", "Hi"));
+    // With the letters, so that nothing cuts them.
+    let filled = clip_rect([5.0, 45.0, 60.0, 55.0], true).replace("W\nn\n", "W\nf\n");
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let (half, quarter, multiply) = ("0 0.5 0 0 0 Xy\n", "0 0.25 0 0 0 Xy\n", "1 1 0 0 0 Xy\n");
+    let inner = |own: &str| format!("{mask}*u\n{beside}{own}{filled}*U\n");
+    let looks = |art: &[Arc<Node>]| -> Vec<(bool, f32, BlendMode)> {
+        art.iter().map(|n| (matches!(n.kind, NodeKind::Text(_)), n.opacity, n.blend)).collect()
+    };
+    // Between the start and the end of the outer compound path.
+    let cases: [(&str, String, Looks); 9] = [
+        ("none", format!("u\n{}U\n", inner(half)), [(1.0, Normal), (0.5, Normal)]),
+        ("equal blending", format!("u\n{}U\n{multiply}", inner(multiply)), [(1.0, Multiply), (1.0, Multiply)]),
+        ("equal opacity", format!("u\n{}U\n{half}", inner(half)), [(0.5, Normal), (0.25, Normal)]),
+        ("in a compound path", format!("*u\n{}*U\n{half}", inner(half)), [(0.5, Normal), (0.25, Normal)]),
+        ("written again", format!("u\n{}U\n{quarter}{half}", inner(half)), [(0.5, Normal), (0.25, Normal)]),
+        ("one of the paths too", format!("u\n{}{quarter}U\n{half}", inner(half)), [(0.125, Normal), (0.125, Normal)]),
+        ("two groups", format!("u\nu\n{}U\n{half}U\n{quarter}", inner(half)), [(0.125, Normal), (0.0625, Normal)]),
+        ("two groups, the outer one's again", format!("u\nu\n{}U\n{half}U\n{quarter}{half}", inner(half)), [(0.25, Normal), (0.125, Normal)]),
+        ("two groups, the outer one's alone", format!("u\nu\n{}U\nU\n{half}", inner(half)), [(0.5, Normal), (0.25, Normal)]),
+    ];
+    for (name, parts, [text, fill]) in cases {
+        let doc = legacy_read(&format!("q\n*u\n{parts}*U\n6 () XW\n0 1 0 0 0 Xy\n{square}Q\n")).doc;
+        let a = art(&doc);
+        let expected = [(true, text.0, text.1), (false, fill.0, fill.1), (false, 1.0, Normal)];
+        assert_eq!(looks(clip_and_art(&a[0]).1), expected, "{name}");
+    }
+    // The fill keeps the transparency of the path it is of, where the last path that paints, a stroked one, has another.
+    let stroked = clip_rect([5.0, 45.0, 60.0, 55.0], true).replace("W\nn\n", "W\nS\n");
+    let paths = format!("{beside}{half}{filled}0 1 0 0 0 Xy\n0 0 1 XA\n1 w\n{stroked}");
+    let doc = legacy_read(&format!("q\n*u\nu\n{mask}*u\n{paths}*U\nU\n{half}*U\n6 () XW\n0 1 0 0 0 Xy\n{square}Q\n")).doc;
+    let a = art(&doc);
+    let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+    let [group, stroke] = children.as_slice() else { panic!("{children:?}") };
+    assert_eq!(looks(clip_and_art(group).1), [(true, 0.5, Normal), (false, 0.25, Normal), (false, 1.0, Normal)]);
+    assert_eq!((stroke.opacity, stroke.blend), (0.5, Normal));
+    // One after the outer compound path is over all that, and one written for the layer is the layer's alone.
+    let group = format!("u\n{}U\n{half}", inner(half));
+    for (state, [text, fill], layer_opacity) in [("6 () XW\n", [0.125, 0.0625], 1.0), ("7 () XW\n", [0.5, 0.25], 0.25)] {
+        let doc = legacy_read(&format!("{square}*u\n{group}*U\n{quarter}{state}")).doc;
+        let NodeKind::Layer { children, clip: true, .. } = &doc.layers[0].kind else { panic!("{state}: {:?}", doc.layers[0].kind) };
+        let expected = [(true, text, Normal), (false, fill, Normal), (false, 1.0, Normal)];
+        assert_eq!((looks(&children[1..]), doc.layers[0].opacity), (expected.to_vec(), layer_opacity), "{state}");
+    }
+}
+
+/// A compound clipping path with type beside its path, in a compound path that type clips with, paints the path's fill and
+/// stroke once each: the fill over that type and under the clipped art, and the stroke over the art.
+#[test]
+fn a_path_with_type_beside_it_paints_once_where_other_type_clips_with_it() {
+    let rect = format!("0 1 0 Xa\n0 0 1 XA\n2 w\n{}", clip_rect([5.0, 45.0, 60.0, 55.0], true).replace("W\nn\n", "W\nB\n"));
+    let square = format!("1 1 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let (mask, beside) = (point_type("7 Tr", "Mask"), point_type("0 Tr", "Hi"));
+    let doc = legacy_read(&format!("q\n*u\n{mask}*u\n{beside}{rect}*U\n*U\n{square}Q\n")).doc;
+    let a = art(&doc);
+    let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+    let [group, stroke] = children.as_slice() else { panic!("{children:?}") };
+    let under = clip_and_art(group).1;
+    let [text, path, clipped] = under else { panic!("{under:?}") };
+    assert!(matches!(text.kind, NodeKind::Text(_)), "{text:?}");
+    let (green, blue, yellow) = (Color::rgb(0.0, 1.0, 0.0), Color::rgb(0.0, 0.0, 1.0), Color::rgb(1.0, 1.0, 0.0));
+    assert_eq!((fill(path).color(), path.appearance.stroke().is_none(), fill(clipped).color()), (Some(green), true, Some(yellow)));
+    assert_eq!((fill(stroke), stroke.appearance.stroke().map(|s| s.paint.color())), (Paint::None, Some(Some(blue))));
+    // The fills of a compound path in it, whose paths paint differently, stay where a stroked path after that one paints last.
+    let filled = |ink: &str, rect| format!("{ink} Xa\n{}", clip_rect(rect, true).replace("W\nn\n", "W\nf\n"));
+    let nested = format!("*u\n{}{}*U\n", filled("1 0 0", [5.0, 5.0, 20.0, 20.0]), filled("0 1 0", [30.0, 5.0, 45.0, 20.0]));
+    let stroked = rect.replace("W\nB\n", "W\nS\n");
+    let doc = legacy_read(&format!("q\n*u\n{mask}*u\n{nested}{stroked}*U\n*U\n{square}Q\n")).doc;
+    let a = art(&doc);
+    let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{:?}", a[0].kind) };
+    let [group, stroke] = children.as_slice() else { panic!("{children:?}") };
+    let colors: Vec<_> = clip_and_art(group).1.iter().map(|n| fill(n).color()).collect();
+    assert_eq!(colors, [Some(green), Some(yellow)]);
+    assert_eq!((fill(stroke), stroke.appearance.stroke().map(|s| s.paint.color())), (Paint::None, Some(Some(blue))));
+}
+
 /// Type in a group with a path in a compound path keeps the opacity mask of that group, and of each group around it, where
 /// it doesn't clip and goes beside the paths. Type outside the group has none of them.
 #[test]

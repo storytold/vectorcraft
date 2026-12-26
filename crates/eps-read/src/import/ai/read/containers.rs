@@ -333,7 +333,8 @@ impl<'a> Reader<'a> {
 
     /// Give the parts of the container that ended last ([`Self::last_parts`]) the current transparency, which is its own,
     /// over theirs. False, with nothing done, when there are none. Transparency written again for the same container
-    /// replaces what they have from it and counts toward [`Reader::type_cut_work`]. Past that they keep what they have.
+    /// replaces what they have from it and counts toward [`Reader::type_cut_work`]. Past that they keep what they have. What
+    /// compound clipping paths among them paint apart ([`Reader::type_paints`]) keeps it too, for [`Self::type_paint_of`].
     pub(super) fn parts_transparency(&mut self) -> bool {
         let Some((parts, added)) = self.last_parts() else { return false };
         let again = if added.set { parts.len() } else { 0 };
@@ -342,12 +343,21 @@ impl<'a> Reader<'a> {
         }
         let gs = &self.gs;
         let state = (gs.opacity, gs.blend, gs.isolate, gs.knockout_shape);
+        let (mut ids, mut again) = (vec![], false);
         if let Some((parts, added)) = self.last_parts() {
-            added.set = true;
+            again = std::mem::replace(&mut added.set, true);
             for (n, own) in parts.iter_mut().zip(&added.own) {
                 (n.opacity, n.blend, n.isolate, n.knockout_shape) = *own;
                 take_transparency(n, state);
+                ids.push(n.id);
             }
+        }
+        for id in ids {
+            let Some(paint) = self.type_paints.get_mut(&id) else { continue };
+            if again {
+                paint.containers.pop();
+            }
+            paint.containers.push(state);
         }
         true
     }
@@ -1134,8 +1144,13 @@ impl<'a> Reader<'a> {
     pub(super) fn type_paint_of(&mut self, shape: &Node) -> Result<TypePaint, String> {
         let Some(mut paint) = self.type_paints.remove(&shape.id) else { return Ok(TypePaint::default()) };
         let transparency = (paint.before != Some(transparency_of(shape))).then(|| transparency_of(shape));
+        // The clipping path's has that of its last path in it, unless one written after it took its place. Each object gets
+        // those of the containers over its own, without the path's.
+        let containers = paint.containers.iter().copied().reduce(with_transparency).filter(|_| paint.before.is_some());
         for n in paint.behind.iter_mut().chain(&mut paint.under).chain(&mut paint.over) {
-            if let Some(transparency) = transparency {
+            if let Some(containers) = containers {
+                take_transparency(n, containers);
+            } else if let Some(transparency) = transparency {
                 if paint.own_fill == Some(n.id) {
                     // The new one replaces the clipping path's own.
                     (n.opacity, n.blend, n.isolate, n.knockout_shape) = transparency;
@@ -3240,6 +3255,9 @@ pub(super) struct TypePaint {
     /// The transparency the clipping path took from its last path, when it has any of that: not one written after it, which
     /// is also theirs.
     before: Option<PartState>,
+    /// The transparencies of the containers around the clipping path that it is a part of, from the innermost out
+    /// ([`Reader::parts_transparency`]). Its own has them over it already.
+    containers: Vec<PartState>,
     /// The clipping path's own fill in `under`, where it is with type that doesn't clip: its transparency is the path's.
     own_fill: Option<NodeId>,
 }
@@ -3377,13 +3395,14 @@ fn set_child_transparency(group: &mut Node, i: usize, state: PartState) {
 
 /// Give `n`, taken out of an object, that object's transparency over its own: its opacity, blending mode, isolation and
 /// knockout shape.
-fn take_transparency(n: &mut Node, (opacity, blend, isolate, knockout_shape): PartState) {
-    n.opacity *= opacity;
-    if blend != BlendMode::Normal {
-        n.blend = blend;
-    }
-    n.isolate |= isolate;
-    n.knockout_shape |= knockout_shape;
+fn take_transparency(n: &mut Node, around: PartState) {
+    (n.opacity, n.blend, n.isolate, n.knockout_shape) = with_transparency(transparency_of(n), around);
+}
+
+/// The transparency `own` of an object with that of an object around it, `around`, over it.
+fn with_transparency(own: PartState, around: PartState) -> PartState {
+    let blend = if around.1 == BlendMode::Normal { own.1 } else { around.1 };
+    (own.0 * around.0, blend, own.2 || around.2, own.3 || around.3)
 }
 
 /// Does `n`, a member of a compound path with type, only hold paths of it: a compound path in it, or a clipping group with
@@ -3418,6 +3437,16 @@ fn parted(kids: Vec<Node>, clip_fills: &HashSet<NodeId>, fills: &mut Vec<Node>) 
         // First, so that a group or a compound path among them passes it on to its paths.
         for c in &mut children {
             take_transparency(c, transparency_of(&k));
+        }
+        // A compound path paints its paths as its own appearance says: a fill read apart from it isn't theirs either. Those
+        // read apart from a compound path in it stay.
+        let is_fill = |i: &AppearanceItem| matches!(i, AppearanceItem::Fill(_));
+        if matches!(k.kind, NodeKind::Compound { .. }) && !k.appearance.items.iter().any(is_fill) {
+            for c in children.iter_mut().filter(|c| !clip_fills.contains(&c.id) && c.appearance.items.iter().any(is_fill)) {
+                let mut own = (*c.appearance).clone();
+                own.items.retain(|i| !is_fill(i));
+                c.appearance = own.into();
+            }
         }
         let children = parted(children, clip_fills, fills);
         if holds_parts {
