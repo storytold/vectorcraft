@@ -114,7 +114,7 @@ fn an_image_map_follows_the_outlines_of_expanded_pieces() {
 fn an_image_map_area_covers_a_path_with_a_line_and_a_square() {
     use craft_geom::{Point, Rect, shapes};
     use vectorcraft_color::{Color, Paint};
-    use vectorcraft_doc::{Appearance, ImageMap, Node};
+    use vectorcraft_doc::{Appearance, ImageMap, Node, StrokeAlign};
 
     let areas = |line_y, appearance| {
         let mut s = session();
@@ -147,6 +147,16 @@ fn an_image_map_area_covers_a_path_with_a_line_and_a_square() {
     let map = areas(42.0, Appearance::basic(red.clone(), red.clone(), 8.0));
     assert_eq!(map.matches("rect https://example.com/path ").count(), 1, "{map}");
     assert!(!map.contains("poly "), "{map}");
+
+    // A 3 pt stroke ends 0.5 pt below the artboard. Aligned outside it is drawn twice as wide along the
+    // line too, because the path ends with a closed subpath, and reaches 1 pt into the image.
+    for (align, shape) in [(StrokeAlign::Center, "poly"), (StrokeAlign::Outside, "rect")] {
+        let mut look = Appearance::basic(red.clone(), red.clone(), 3.0);
+        look.stroke_mut().unwrap().align = align;
+        let map = areas(42.0, look);
+        assert_eq!(map.matches(&format!("{shape} https://example.com/path ")).count(), 1, "{align:?}: {map}");
+        assert_eq!(map.matches("https://example.com/path ").count(), 1, "{align:?}: {map}");
+    }
 
     // A line has no corner for a miter to reach out of, so this stroke ends 1.5 pt below the artboard.
     let map = areas(42.0, Appearance::default_art());

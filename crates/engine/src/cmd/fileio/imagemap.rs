@@ -6,7 +6,8 @@ use std::fmt::Write as _;
 
 use craft_geom::Rect;
 use kurbo::{PathEl, Shape};
-use vectorcraft_doc::{Document, ImageMap, Node, NodeKind, StrokeLayer, SymbolBoxes};
+use vectorcraft_doc::stroke_geometry::{aligned_width, is_closed};
+use vectorcraft_doc::{Document, ImageMap, Node, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes};
 
 /// Where the image map goes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -157,15 +158,26 @@ const MAX_POLYGONS: usize = 64;
 
 /// Adds the distinct polygon outlines in `region` from a path, the paths in a compound path or group,
 /// or the clipping path of a clip group. `around` holds the strokes of the enclosing objects that draw
-/// along these paths. Subpaths without an area are skipped unless stroked. Returns `false` for one of
-/// them whose stroke `region` shows, a path without a drawn subpath, an unsupported object, or more
-/// than [`MAX_POLYGONS`] outlines. The caller uses bounds on failure or when no outlines are added.
-fn polygons<'a>(n: &'a Node, region: Rect, tolerance: f64, around: &[&'a StrokeLayer], all: &mut Vec<Vec<kurbo::Point>>) -> bool {
+/// along these paths, and whether the path they draw along is closed when that is not each of these on
+/// its own (a compound path's strokes draw along all of its paths as one). Subpaths without an area are
+/// skipped unless stroked. Returns `false` for one of them whose stroke `region` shows, a path without
+/// a drawn subpath, an unsupported object, or more than [`MAX_POLYGONS`] outlines. The caller uses
+/// bounds on failure or when no outlines are added.
+fn polygons<'a>(n: &'a Node, region: Rect, tolerance: f64, around: &[(&'a StrokeLayer, Option<bool>)], all: &mut Vec<Vec<kurbo::Point>>) -> bool {
     let own = n.appearance.painted_strokes().filter(|s| s.width > 0.0 && s.opacity > 0.0);
-    let strokes: Vec<&StrokeLayer> = around.iter().copied().chain(own).collect();
+    let compound = match &n.kind {
+        // Its last drawn path ends the whole.
+        NodeKind::Compound { children, .. } => {
+            let mut paths = children.iter().rev().filter_map(|c| Some(c.path_data()?.to_bezpath()));
+            paths.find(|path| !path.elements().is_empty()).map(|path| is_closed(&path))
+        }
+        _ => None,
+    };
+    let strokes: Vec<(&StrokeLayer, Option<bool>)> = around.iter().copied().chain(own.map(|s| (s, compound))).collect();
     match &n.kind {
         NodeKind::Path { path, .. } => {
-            let outlines = subpaths(&path.to_bezpath(), tolerance);
+            let path = path.to_bezpath();
+            let outlines = subpaths(&path, tolerance);
             if outlines.is_empty() {
                 return false;
             }
@@ -175,7 +187,7 @@ fn polygons<'a>(n: &'a Node, region: Rect, tolerance: f64, around: &[&'a StrokeL
                     if !strokes.is_empty() {
                         let line = polyline(&pts, closed);
                         // Overlap includes bounds with zero width or height.
-                        if strokes.iter().any(|s| stroke_box(s, &line, b).overlaps(region)) {
+                        if strokes.iter().any(|(s, whole)| stroke_box(s, &line, b, whole.unwrap_or_else(|| is_closed(&path))).overlaps(region)) {
                             return false;
                         }
                     }
@@ -212,14 +224,17 @@ fn on_a_line(pts: &[kurbo::Point]) -> bool {
 
 /// The box that stroke `s` paints along `line`, one subpath of a path, with bounds `b`. Which ends have
 /// arrowheads depends on the whole path, so with an arrowhead the box covers one at any end, and the
-/// line at its whole length.
-fn stroke_box(s: &StrokeLayer, line: &kurbo::BezPath, b: Rect) -> Rect {
-    let painted = if s.start_arrow.is_none() && s.end_arrow.is_none() {
-        s.bounds_on(line, b)
-    } else {
-        let plain = StrokeLayer { start_arrow: None, end_arrow: None, ..s.clone() };
-        plain.bounds_on(line, b).union(b.inflate(s.arrow_reach(), s.arrow_reach()))
-    };
+/// line at its whole length. So does the side of an outside stroke: when the whole path is `closed`, it
+/// is drawn twice as wide along every subpath, open ones too, and cut to the outside of the path.
+fn stroke_box(s: &StrokeLayer, line: &kurbo::BezPath, b: Rect, closed: bool) -> Rect {
+    let mut plain = StrokeLayer { start_arrow: None, end_arrow: None, ..s.clone() };
+    if s.align == StrokeAlign::Outside {
+        (plain.width, plain.align) = (aligned_width(s, closed), StrokeAlign::Center);
+    }
+    let mut painted = plain.bounds_on(line, b);
+    if s.start_arrow.is_some() || s.end_arrow.is_some() {
+        painted = painted.union(b.inflate(s.arrow_reach(), s.arrow_reach()));
+    }
     painted.inflate(s.paint.contour_outset(), s.paint.contour_outset())
 }
 
