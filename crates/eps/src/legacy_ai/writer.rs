@@ -1,6 +1,6 @@
 use super::encoding::{
-    Ink, SpotColor, average, direct_fill, direct_stroke, draws_nothing, finite, font_of, holds_as_text, in_japanese, invertible, latin_string,
-    lost_attributes, near_color, plain_line, rotated, segment_point, shown_text, unit, writable,
+    Ink, SpotColor, average, bind_repeat, direct_fill, direct_stroke, draws_nothing, finite, font_of, holds_as_text, in_japanese, invertible,
+    latin_string, lost_attributes, near_color, plain_line, rotated, segment_point, shown_text, unit, writable,
 };
 use super::{
     Affine, AppearanceItem, Arc, BezPath, BlendMode, CharStyle, Cms, Color, ColorMode, DYNAMIC_TEXT, Document, ELLIPTICAL, FREEFORM, FillLayer,
@@ -9,7 +9,9 @@ use super::{
     ParaStyle, PathData, ROTATED_TYPE, Rect, STROKES, SUBLAYERS, Shape, StrokeLayer, SubPath, TITLE_AND_COLOR_NAMES, TRANSPARENCY, TYPE,
     TYPE_ATTRIBUTES, TextKind, TextObject, UNDECODED, Vec2, Write, ai_ops, japanese_code, latin, ps, stroke, with_selectors,
 };
-use super::{CONIC, CONIC_WEDGES, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, PERCEPTUAL_STOPS, SPREAD, SPREAD_CAPPED, TYPE_STROKES};
+use super::{
+    CONIC, CONIC_WEDGES, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, PERCEPTUAL_STOPS, SERIES_PAINT, SPREAD, SPREAD_CAPPED, TYPE_STROKES,
+};
 use crate::gradient_key::gradient_key;
 use crate::scene::{PATTERN_TILES, colorized_coverage};
 use vectorcraft_doc::PatternDef;
@@ -136,6 +138,8 @@ pub(super) struct Writer<'a> {
     pub(super) fonts: Vec<Font>,
     /// The Standard Vertical Roman Alignment the last `Tv` set (it lasts into later text objects).
     roman: bool,
+    /// The operand of the last `Tg` ([`bind_repeat`]), 0 before one (it lasts into later text objects).
+    bound: u8,
     /// Inside a Kumi block `1 TY` began (Tate-chu-yoko in horizontal type).
     kumi: bool,
     /// The outlines of the clipping groups the art being written is in, in art space.
@@ -153,6 +157,11 @@ pub(super) struct Writer<'a> {
     whole_images: std::collections::HashMap<usize, Arc<Vec<u8>>>,
     /// Writing a graph's art with its records: a graph inside it is written as its art.
     in_graph: bool,
+    /// The document's graph designs, and the definitions of those graphs use, by name.
+    designs: crate::ai_graph::Designs<'a>,
+    /// Whether graphs drawn with graph designs keep their records; off, they are written as their art.
+    pub(super) designs_live: bool,
+    pub(super) design_definitions: std::collections::BTreeMap<String, String>,
     /// The names of [`Self::gradients`].
     gradient_names: Numbered,
     /// The names spot colors are written with ([`Self::spot`]).
@@ -187,6 +196,7 @@ impl<'a> Writer<'a> {
             in_hidden: false,
             fonts: vec![],
             roman: false,
+            bound: 0,
             kumi: false,
             clips: vec![],
             last_image: None,
@@ -194,6 +204,9 @@ impl<'a> Writer<'a> {
             last_alpha: None,
             whole_images: std::collections::HashMap::new(),
             in_graph: false,
+            designs: crate::ai_graph::Designs::new(doc),
+            designs_live: true,
+            design_definitions: std::collections::BTreeMap::new(),
             gradient_names: Numbered::default(),
             spot_written: Numbered::default(),
             spot_set: std::collections::HashSet::new(),
@@ -401,7 +414,7 @@ impl<'a> Writer<'a> {
         // drawn at that size is written as its art.
         let stored_size = self.to_art.as_coeffs().iter().zip([1.0, 0.0, 0.0, -1.0]).all(|(v, stored)| (v - stored).abs() < 1e-9);
         let graph = match n.extras().graph.is_some() {
-            true if self.nest == 0 && !self.in_graph && stored_size => crate::ai_graph::records(n, self.to_art),
+            true if self.nest == 0 && !self.in_graph && stored_size => self.graph_records(n),
             _ => None,
         };
         if n.extras().graph.is_some() && graph.is_none() {
@@ -508,6 +521,58 @@ impl<'a> Writer<'a> {
             self.lock(locked);
             self.line("U");
         }
+    }
+
+    /// The records of graph `n`, with the definitions of the graph designs it uses made
+    /// ([`crate::ai_graph::definition`]). `None` when it is written as its art.
+    fn graph_records(&mut self, n: &Node) -> Option<crate::ai_graph::Records> {
+        let mut records = crate::ai_graph::records(n, self.to_art, &mut self.designs, None)?;
+        if !records.labels_as_text(n, &|_, t| !self.outline_text && writable(self.doc, t)) {
+            self.designs.give_back(&records);
+            return None;
+        }
+        records.paint_axes(|p| {
+            let body = std::mem::take(&mut self.body);
+            self.color(p, true);
+            std::mem::replace(&mut self.body, body)
+        });
+        records.style_labels(|st| {
+            let body = std::mem::take(&mut self.body);
+            self.color(&st.fill, false);
+            (std::mem::replace(&mut self.body, body), super::font_line(st))
+        });
+        let Some(made) = self.design_texts(&records.designs) else {
+            self.designs.give_back(&records);
+            return None;
+        };
+        self.design_definitions.extend(made);
+        if records.paint_left_out {
+            self.warn(SERIES_PAINT);
+        }
+        Some(records)
+    }
+
+    /// The definitions of the graph designs `names` that have none yet, each with its name; `None` when
+    /// one can't be made or would be past the count the reader reads, or designs are off
+    /// ([`Self::designs_live`]).
+    fn design_texts(&mut self, names: &[String]) -> Option<Vec<(String, String)>> {
+        (names.is_empty() || self.designs_live).then_some(())?;
+        let mut made = vec![];
+        for name in names {
+            if self.design_definitions.contains_key(name) {
+                continue;
+            }
+            let art = self.designs.art(name)?;
+            let text = crate::ai_graph::definition(name, &art, false, |p, stroke| {
+                let body = std::mem::take(&mut self.body);
+                self.color(p, stroke);
+                std::mem::replace(&mut self.body, body)
+            })?;
+            made.push((name.clone(), text));
+            // The reader reads no pattern definition past its limit.
+            (self.design_definitions.len() + made.len() <= crate::import::MAX_PATTERNS).then_some(())?;
+        }
+        Some(made)
     }
 
     /// A graph's group (`u` … `U`) between its records (§17): `%_Gs` and its functional records
@@ -1222,6 +1287,16 @@ impl<'a> Writer<'a> {
                 self.text_string(&mut bytes);
             }
         }
+        // An empty last paragraph has no characters: its attributes, and the space before it (`Tl`)
+        // with the style of the paragraph break it follows, are written before the end.
+        if para_start
+            && para > 0
+            && let Some(run) = t.runs.iter().rfind(|r| !r.text.is_empty())
+        {
+            let p = t.para_at(para);
+            self.paragraph(p);
+            self.char_style(&run.style, p, &font_of(&run.style), in_japanese(&shown_text(run)));
+        }
         if self.kumi {
             self.line("0 TY");
             self.kumi = false;
@@ -1245,7 +1320,8 @@ impl<'a> Writer<'a> {
         self.line(" Tk");
     }
 
-    /// A paragraph's attributes: alignment `Ta` and indents `Ti` (first line's, left, right).
+    /// A paragraph's attributes: alignment `Ta` and indents `Ti` (first line's, left, right); then
+    /// `Tg` ([`bind_repeat`]) where binding punctuation or the repeat character changes.
     fn paragraph(&mut self, p: &ParaStyle) {
         let align = match p.justify {
             Justify::Auto if p.direction == Some(ParaDirection::RightToLeft) => 2,
@@ -1258,6 +1334,11 @@ impl<'a> Writer<'a> {
         let _ = writeln!(self.body, "{align} Ta");
         ps::push_nums(&mut self.body, &[p.first_line_indent, p.left_indent, p.right_indent]);
         self.line("Ti");
+        let bound = bind_repeat(p);
+        if bound != self.bound {
+            self.bound = bound;
+            let _ = writeln!(self.body, "{bound} Tg");
+        }
     }
 
     /// The font `font` of style `st` ([`font_of`]) with its size, ascent and descent, `Tf`: in its

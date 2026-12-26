@@ -22,6 +22,7 @@ mod blend;
 mod brush;
 mod envelope;
 mod frames;
+mod image_look;
 mod lex;
 mod masked_type;
 mod mesh;
@@ -60,6 +61,7 @@ pub(crate) use envelope::{TypedSettled, WARPED_TYPE_DRAWN, WARPED_TYPE_KEPT, War
 #[cfg(test)]
 pub(crate) use frames::TEXT_FRAME_SCANS;
 pub(crate) use frames::text_frames;
+pub(crate) use image_look::image_draws_as;
 pub(crate) use mesh::{MAX_SIDE as MAX_MESH_SIDE, mesh_reads};
 pub use obj::{NameEncoding, Names};
 pub(crate) use obj::{SWATCH_NAMES_SHORTENED, short_swatch_name};
@@ -72,9 +74,9 @@ pub use read::read;
 pub(crate) use read::with_image_limits;
 pub(crate) use read::{
     BLEND_BUDGET, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_NODES as MAX_EDITING_OBJECTS, MAX_ON_PATH_IDS,
-    MAX_ON_PATH_RECORDS, MAX_ON_PATH_TAGGED, MAX_SYMBOLS, ON_PATH_NAME, ParsedStyle, default_black, join_and, parse_art_style, parsed_moves_with,
-    parsed_type_color, parsed_type_pattern, read_locks, read_over_page, read_parsed_style, read_program, read_style_list, scale_perspective,
-    slot_frame, slot_of, symbol_art_member, take_plane,
+    MAX_ON_PATH_RECORDS, MAX_ON_PATH_TAGGED, MAX_PATTERNS, MAX_SYMBOLS, ON_PATH_NAME, ParsedStyle, default_black, designs_read_within, join_and,
+    parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, read_locks, read_over_page, read_parsed_style, read_program,
+    read_style_list, scale_perspective, slot_frame, slot_of, symbol_art_member, take_plane,
 };
 pub use read::{
     BindingRef, Brushes, GraphicStyles, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PaletteSwatches, PlacedEps, PlacedPage, STYLES_UNREAD, Structure,
@@ -83,8 +85,9 @@ pub use read::{
 pub(crate) use read::{INSTANCE_CHANGES_LEFT_OUT, TYPE_STYLE_UNREAD};
 #[cfg(test)]
 pub(crate) use style::ART_STYLE_PARSES;
+pub(crate) use style::RASTER_EFFECTS as IMAGE_RASTER_EFFECTS;
 
-pub(crate) use read::{clip_by_type, is_look_slot, with_parts};
+pub(crate) use read::{clip_by_type, is_look_slot, settle_label_styles, with_parts};
 pub(crate) use style::{MAX_LISTED, MAX_LISTED_NAME, pathfinder_command, warp_number};
 
 #[cfg(test)]
