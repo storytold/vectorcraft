@@ -67,7 +67,7 @@ fn listed_pack(locale: &str) -> Pack {
 /// of Liechtenstein. A pack listed under the tag itself comes first.
 #[test]
 fn a_tag_finds_the_pack_that_its_spelling_is_read_from() {
-    let index = ["de", "de-at", "de-ch", "es", "es-mx", "pt-br", "pt-pt", "sr", "sr-latn"].map(listed_pack);
+    let index = ["de", "de-at", "de-ch", "es", "es-ar", "es-mx", "pt-br", "pt-pt", "sr", "sr-latn"].map(listed_pack);
     let found = |tag: &str| packs::pack_for_tag(tag, &index).map(|p| p.locale.as_str());
     for (tag, locale) in [
         ("pt", "pt-br"),
@@ -96,6 +96,10 @@ fn a_tag_finds_the_pack_that_its_spelling_is_read_from() {
         ("spa-Latn-MX", "es-mx"),
         ("spa_MX.UTF-8", "es-mx"),
         ("es-Latn-MX", "es-mx"),
+        ("es-Latn-AR", "es-ar"),
+        ("spa-Latn-AR", "es-ar"),
+        ("de-Latn-AT", "de-at"),
+        ("de-x-at", "de"),
         ("es-UY", "es"),
         ("spa", "es"),
         ("sr-RS", "sr"),
@@ -109,6 +113,14 @@ fn a_tag_finds_the_pack_that_its_spelling_is_read_from() {
     let own = ["pt", "pt-ao", "pt-br", "pt-pt"].map(listed_pack);
     for (tag, locale) in [("pt", "pt"), ("pt-AO", "pt-ao"), ("pt-BR", "pt-br"), ("pt-PT", "pt-pt")] {
         assert_eq!(packs::pack_for_tag(tag, &own).map(|p| p.locale.as_str()), Some(locale), "{tag}: a pack of its own");
+    }
+    let script = ["es-latn", "es-mx", "es-uy"].map(listed_pack);
+    for (tag, locale) in [("es-Latn-MX", "es-mx"), ("spa-Latn-UY", "es-uy"), ("es-Latn-AR", "es-latn")] {
+        assert_eq!(packs::pack_for_tag(tag, &script).map(|p| p.locale.as_str()), Some(locale), "{tag}: the region before the script");
+    }
+    let portugal_only = [listed_pack("pt-pt")];
+    for (tag, locale) in [("pt", Some("pt-pt")), ("por", Some("pt-pt")), ("pt-BR", None)] {
+        assert_eq!(packs::pack_for_tag(tag, &portugal_only).map(|p| p.locale.as_str()), locale, "{tag}: Brazil's pack is not listed");
     }
 }
 
