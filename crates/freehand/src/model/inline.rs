@@ -102,16 +102,29 @@ impl Builder<'_> {
         let (Some(width), Some(height), Some(Rec::Group { .. })) = (side(WIDTH), side(HEIGHT), raw.get(group)) else {
             return Ok(Err(UNREADABLE));
         };
-        // Build the shared shape independently of the text's depth and mask context.
+        // Build the shared shape independently of what is around the text: its depth, a mask, a tile, an
+        // envelope or a content fill. What the shape lacks does not count for them either.
         let stack = std::mem::take(&mut self.stack);
         let mask_only = std::mem::replace(&mut self.mask_only, false);
-        (self.in_shape, self.shape_text) = (true, false);
+        let held = self.held.take();
+        let corner = self.corner.take();
+        let base = self.base.replace(UPRIGHT);
+        let cuts = (self.deepest, self.cut_at);
+        (self.deepest, self.cut_at) = (0, usize::MAX);
+        let counted = (self.lost, self.blends, self.added);
+        let texts = self.texts;
+        self.in_shape = true;
         let items = self.one(group, UPRIGHT);
         self.in_shape = false;
+        (self.lost, self.blends, self.added) = counted;
+        (self.deepest, self.cut_at) = cuts;
+        self.base = base;
+        self.corner = corner;
+        self.held = held;
         self.mask_only = mask_only;
         self.stack = stack;
         let items = items?;
-        Ok(if self.shape_text {
+        Ok(if self.texts != texts {
             Err(HOLDS_TEXT)
         } else if has_drawable(&items) {
             let size = step_size(&items, &items).unwrap_or_else(|| shape_size(&items)).max(1);
@@ -167,10 +180,10 @@ pub(super) fn start_with(runs: &mut Vec<TextRun>, breaks: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::join_lines;
+    use super::super::{Fill, join_lines};
     use super::*;
     use crate::container::Limits;
-    use crate::records::{ColorRec, FillRec, Node3, ParaRec, Prop, RawFile};
+    use crate::records::{ColorRec, FillRec, Node3, ParaRec, Prop, RawFile, TextRec, TileRec};
 
     /// Record 9 is a story of an empty paragraph and two paragraphs with one shape each, both in the
     /// character style 5. The shape is a closed path of three segments.
@@ -258,8 +271,43 @@ mod tests {
         builder.mask_only = true;
         // Record 14 and up do not exist, so none of these is part of the shape.
         builder.stack = (14..14 + u32::from(builder.depth_cap)).collect();
+        (builder.deepest, builder.cut_at) = (5, 4);
+        builder.corner = Some([300.0, 50.0]);
         let shapes = builder.runs(9, 0).unwrap().iter().filter(|run| run.shape.is_some()).count();
         assert_eq!(shapes, 2);
         assert!(builder.mask_only && builder.stack.len() == usize::from(builder.depth_cap) && !builder.in_shape);
+        assert_eq!((builder.deepest, builder.cut_at, builder.corner), (5, 4, Some([300.0, 50.0])));
+    }
+
+    /// The text in the tile is not read for the shape, which is left out, but the shapes on the page
+    /// that share the tile show it.
+    #[test]
+    fn a_shape_filled_with_a_tile_that_has_text_is_left_out_and_the_tile_keeps_the_text() {
+        let size = |id, value: u32| Prop { kind: 0, id, num: value << 16 };
+        let tile = || TileRec { xform: 0, art: 19, unknown: false, scale: [1.0; 2], offset: [0.0; 2], turn: 0.0 };
+        let mut file = story();
+        file.recs[11] = Rec::Fill(FillRec::Tile(tile()));
+        file.recs.extend([
+            Rec::Str("Ink".into()),
+            Rec::Paragraph(ParaRec { block: 14, runs: vec![] }),
+            Rec::Story { paras: vec![15] },
+            Rec::Text(TextRec { xform: 0, text: 16, attrs: 0, props: vec![size(0x140C, 60), size(0x131C, 20)] }),
+            Rec::List { ids: vec![17] },
+            Rec::Group { style: 0, elements: 18, xform: 0, clip: false },
+        ]);
+        for tile_first in [true, false] {
+            let mut builder = Builder::new(&file, &Limits::default());
+            let fill = |builder: &mut Builder<'_>| match builder.tile_fill(tile(), UPRIGHT, false).unwrap() {
+                Fill::Tile { tile, .. } => tile,
+                other => panic!("{tile_first}: {other:?}"),
+            };
+            if tile_first {
+                fill(&mut builder);
+            }
+            let shapes = builder.runs(9, 0).unwrap().iter().filter(|run| run.shape.is_some()).count();
+            assert_eq!((shapes, builder.notes.get(HOLDS_TEXT)), (0, Some(&2)), "{tile_first}");
+            let art = format!("{:?}", fill(&mut builder).items);
+            assert!(art.contains("Ink"), "{tile_first}: {art}");
+        }
     }
 }

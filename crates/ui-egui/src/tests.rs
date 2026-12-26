@@ -50,6 +50,7 @@ mod quickpenwheel;
 mod recolor;
 mod recovery;
 pub(super) mod removeanchors;
+mod reopen_closed;
 mod retype_runs;
 mod rotateview;
 mod ruler_origin;

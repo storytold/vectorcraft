@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, GradientPaint, Paint};
 use vectorcraft_doc::appearance::{FillLayer, StrokeLayer};
+use vectorcraft_doc::swatches::colorizes_transparency;
 use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, GraySource, Node, NodeId, NodeKind, TextRun};
 use vectorcraft_tools::builder::{edges, faces, is_live_paint};
 use vectorcraft_tools::xform::{annotatable_gradient_source, gradient_source};
@@ -1270,7 +1271,11 @@ pub(crate) fn object_only(s: &mut Session, p: &Value, cmd: &str, run: impl FnOnc
         return Err(bad(cmd, "objectOnly needs ids or id and cannot be combined with defaultsOnly"));
     }
     let kept = (s.paint.clone(), s.fill_active, s.last_solid, s.last_gradient.clone(), s.recent_colors.clone(), s.pending_paint.clone());
+    let steps = s.weight_steps_mut().map(|steps| *steps);
     let result = run(s);
+    if let (Some(steps), Some(now)) = (steps, s.weight_steps_mut()) {
+        *now = steps;
+    }
     (s.paint, s.fill_active, s.last_solid, s.last_gradient, s.recent_colors, s.pending_paint) = kept;
     if result.is_ok() {
         s.note_defaults_only();
@@ -2047,15 +2052,6 @@ pub(crate) fn colorized_images(d: &Document, ids: &[NodeId], paint: &Paint) -> s
 pub(super) const PROCESS_ON_TRANSPARENCY: &str =
     "a process color can't colorize a grayscale image with transparency: use a spot color, black or white";
 
-/// Can `paint` colorize a grayscale image with an alpha channel: a color linked to a spot swatch
-/// of `d`, black or white?
-fn colorizes_transparency(d: &Document, paint: &Paint) -> bool {
-    match paint {
-        Paint::Solid { color, swatch, .. } => swatch.as_deref().and_then(|name| d.swatch(name)).is_some_and(|w| w.spot) || black_or_white(color),
-        _ => true,
-    }
-}
-
 /// An error when an image with an alpha channel in `d` (its art, opacity masks, symbols, graph
 /// designs and pattern tiles) is colorized with a color that [`colorizes_transparency`] refuses,
 /// as a swatch edit that turns a spot color into a process color or recolors a process swatch
@@ -2100,17 +2096,6 @@ pub(super) fn gray_colorized_with_process(d: &Document, n: &Node) -> Option<Gray
 /// Is `e` the refusal of [`check_colorized`]?
 pub(super) fn is_colorize_refusal(e: &EngineError) -> bool {
     e.to_string().contains(PROCESS_ON_TRANSPARENCY)
-}
-
-/// Is `c` black or white (white, or black alone at 100%)?
-fn black_or_white(c: &Color) -> bool {
-    let (none, full) = (|v: f32| v <= 0.0, |v: f32| v >= 1.0);
-    match *c {
-        Color::Gray { k } => none(k) || full(k),
-        Color::Cmyk { c, m, y, k } => none(c) && none(m) && none(y) && (none(k) || full(k)),
-        Color::Rgb { r, g, b } => [r, g, b].into_iter().all(none) || [r, g, b].into_iter().all(full),
-        Color::Lab { .. } => false,
-    }
 }
 
 /// The active tool's picked points on the gradient meshes among `ids`, in range and ordered by mesh and point index.
@@ -2447,9 +2432,9 @@ fn default_paint(s: &mut Session, p: &Value) -> Result<Value> {
             patterns: std::mem::take(&mut s.paint.patterns),
             fill: Paint::None,
             stroke: black,
-            stroke_width: LIVE_PAINT_DEFAULT_WEIGHT,
             ..Default::default()
         };
+        s.choose_new_art_weight(LIVE_PAINT_DEFAULT_WEIGHT);
     } else {
         super::newart::reset(s);
     }

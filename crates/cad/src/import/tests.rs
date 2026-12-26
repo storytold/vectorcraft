@@ -1211,6 +1211,47 @@ fn text_and_multiline_text() {
     assert!((leading - 3.5 * 5.0 / 3.0).abs() < 1e-9, "{leading}");
 }
 
+#[test]
+fn multiline_text_wider_than_its_column_is_reported() {
+    // Two words 3.5 high are over 10 wide: in a column as wide (41), in one of two columns (75, 48),
+    // and in a block.
+    let columns: &[(i32, &str)] = &[(75, "1"), (76, "2"), (48, "10"), (49, "5")];
+    let none: &[(i32, &str)] = &[];
+    for (width, columns, over) in [("10", none, true), ("500", none, false), ("0", none, false), ("500", columns, true)] {
+        let mut e = vec![(0, "MTEXT"), (10, "100"), (20, "100"), (40, "3.5"), (41, width), (1, "First words")];
+        e.extend(columns);
+        let insert = [(0, "INSERT"), (2, "Note"), (10, "0"), (20, "0")];
+        let mut block = vec![(0, "BLOCK"), (2, "Note"), (70, "0"), (10, "0"), (20, "0")];
+        block.extend(&e);
+        block.push((0, "ENDBLK"));
+        for r in [open(&entities(&e), &points()), open(&drawing(&[], &[], &block, &insert), &points())] {
+            assert_eq!(r.warnings.iter().any(|w| w.contains("its own line breaks")), over, "{width}, {columns:?}: {:?}", r.warnings);
+        }
+    }
+}
+
+#[test]
+fn multiline_text_with_a_tab_is_measured_at_its_own_size() {
+    // At 5 pt (3.5 / 0.7), the 36 pt tab stop alone exceeds 30 units. At 10 pt scaled
+    // back by half, the stop would be at 18 units and leave room for the b.
+    let e = [(0, "MTEXT"), (10, "0"), (20, "0"), (40, "3.5"), (41, "30"), (1, "a^Ib")];
+    let r = open(&entities(&e), &points());
+    assert!(r.warnings.iter().any(|w| w.contains("its own line breaks")), "{:?}", r.warnings);
+}
+
+#[test]
+fn multiline_text_past_the_measuring_limit_is_reported() {
+    // Texts of 1,000 bytes that fit their column: the fifth goes past the 4 KB that tests allow.
+    let words = "word ".repeat(200);
+    let one = [(0, "MTEXT"), (10, "0"), (20, "0"), (40, "1"), (41, "100000"), (1, words.as_str())];
+    for (texts, over) in [(4, false), (5, true)] {
+        let r = open(&entities(&one.repeat(texts)), &points());
+        assert_eq!(leaves(&r.document).len(), texts);
+        assert_eq!(r.warnings.iter().any(|w| w.contains("only 1 MB in all")), over, "{:?}", r.warnings);
+        assert!(!r.warnings.iter().any(|w| w.contains("its own line breaks")), "{:?}", r.warnings);
+    }
+}
+
 /// Where the first line's baseline starts and ends, in document coordinates.
 fn baseline_ends(t: &TextObject) -> (Point, Point) {
     let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);

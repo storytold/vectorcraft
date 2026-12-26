@@ -12,19 +12,22 @@ per inch, with every transform composed. It does not write FreeHand files.
 | Pages (`VMpObj` on the document `pages` list), or the trailer page size when no page is stored | artboards, keeping their relative positions |
 | Layers, back to front. Visibility 3 is shown | layers. Any other visibility is hidden, and still holds its objects. The file has no documented lock bit, so layers are not locked |
 | Groups, including a group whose child list is empty, and their transforms | groups. Transforms are baked into absolute coordinates |
-| Clip groups whose first child is a path or compound path | clip groups |
+| Clip groups whose first child is a path or compound path | clip groups. The shape keeps its own fill under the art inside it and its own stroke over that art. A shape with nothing left inside, or only empty groups, opens as a path or compound path with its paint |
 | Composite paths | compound paths (even-odd when a child says so). The paths of a composite path inside another join the outer compound path |
 | Paths (cubic nodes, closed, even-odd) | paths |
 | Rectangles, including a corner radius, ovals (full ellipses; version 11 arcs as polylines), polygons and stars | closed paths |
 | Solid fills and strokes, dash patterns | solid paints and dash arrays. Caps stay butt and joins stay miter: the file stores a miter-like number and a 4-byte tail, and neither is a confirmed cap or join |
 | Arrowheads (`ArrowPath` kinds 1 and 5) at either end of a stroke | custom arrowheads in the color of the stroke. The line keeps its full length, and the head's own origin sits on the end of the line. One unit of the art is drawn 4 line widths long, which is an estimate, so a warning says that the size can differ a little |
 | Linear gradients (`TaperedFillX` with a stop list) and radial gradients (`RadialFillX`) | linear and radial gradients, when a shown object uses them |
+| Tile fills (`TileFill`) | pattern fills, with a pattern swatch for each tile. The tile is the box of the art's outlines without the width of its strokes. Its lower left corner goes to the origin, then the fill's scale, turn, offset and transform apply. Where the art leaves the tile empty, the shape is clear |
 | Text blocks (`TextColumn`, `TextInPath`) | text, best effort: string, font name, size, box, orientation, scale and colour. A box as wide as the only line in it opens as type at a point, on the stored baseline of that line, because such a box is too low for the lines of many fonts. A box with any other text keeps its frame |
 | Shapes in a line of text (character `F005`, property `0x16C9` of its character style) | graphics in the line, in a box or on a path, at the size and with the room that the type size gives them. Shapes that are the same share one symbol |
 | Text on a path (`TFOnPath`) | type on a path, from the start of the path its property `0x13D1` names, with the same text attributes. The path is taken through the text's own transform |
 | Blends of two objects (`NewBlend`) or two groups (`MultiBlend`) with 1 to 1000 evenly spaced steps | live blends with that number of steps. The file does not store the art of the steps. VectorCraft draws them by its own rules, so a step can differ from the one FreeHand draws. As in a new VectorCraft blend, translucent steps do not show through each other |
+| Art in a perspective envelope (`PerspectiveEnvelope`) | plain paths, projected so that the corners of the art's box are at the four corners of the envelope. Text stays text, images stay images, and gradients and tile fills stay what they are. Each is slanted and scaled by the projection at the center of its box, with a warning when that is not exact |
 | Symbol instances | the symbol's artwork, with the instance matrix |
-| Placed images whose file is stored in the drawing (`ImageImport`) | embedded images, with their size, scale, rotation, skew and reflection. The picture keeps its own colors: a color given to a black-and-white or gray image is left off, with a warning. A photo's orientation tag does not turn it in its box, which is VectorCraft's own rule |
+| Placed images whose file the drawing only names (`ImageImport` with a `FileDescriptor`) | linked images in the same place. The file is looked for at its stored path, unless that path is on another computer, and by its name in the drawing's folder. A file that is not found shows a see-through placeholder, a frame with a cross, and is listed as a missing link, which can be relinked. A shape with such an image inside keeps its own fill under it. A color or see-through white given to the image is left off, with a warning. As for any linked image, a photo's orientation tag turns it |
+| Placed images whose file is stored in the drawing (`ImageImport`) | embedded images, with their size, scale, rotation, skew and reflection. A black-and-white or gray picture takes the color the drawing gives it, black included, and Fill can change it. Its white is see-through when the lowest bit of the 16-bit number after the picture's size (Transparent) is set, and solid otherwise. A see-through picture without a color is black. A color other than black or white is left off, with a warning, when the picture has an alpha channel. An animated picture with a palette of grays keeps its file and its own look, with a warning when the drawing gives it a color other than black or a see-through white. Other pictures keep their own colors. A photo's orientation tag does not turn it in its box, which is VectorCraft's own rule |
 
 Y-up page space is flipped so each page's top-left is the artboard's origin.
 
@@ -35,31 +38,52 @@ These are skipped or approximated. Each kind is named once in the warnings, with
 Files with text effects (`TextEffs`) are refused, because the size of that record is not confirmed.
 A contour gradient is read from a FreeHand 10 file as `ContourFill` (24 bytes) and from a version
 11 file as `NewContourFill` (36 bytes). A file with either record in another version is refused.
-Placed images are left out when the drawing only links to them, when they have no size, or when
-they are damaged or in a format VectorCraft does not read. A shape filled with such an image shows
-its own fill. Placed Flash movies (`SwfImport`) are left out. Tile fills are left unfilled. Pattern
+Placed images are left out when the drawing neither holds nor names their file, when they have no size, or when
+the file in the drawing is damaged or in a format VectorCraft does not read. A shape with such an image inside shows
+its own fill and stroke. Placed Flash movies (`SwfImport`) are left out. A tile fill is left unfilled, with a
+warning, when its art is missing, draws nothing or has no size, when its scale is not above 0, when
+it is inside its own art or nested past the depth limit, or when the drawing already has 10,000 patterns. Tile fills nested more
+than 4 deep show the innermost ones in one color, with a warning. A tile that is turned, or that fills a
+shape with a transform of its own or in a group or symbol with one, opens with a warning (see Provenance). So does one with text in
+it, whose size comes from the text's frame. Text on a path that has no usable path and no stored
+place is left out of a tile, with a warning. Art left out of a tile does not change a blend or a
+perspective envelope around a shape filled with it. Pattern
 fills and pattern strokes become their solid colour. Procedure (custom) paints and PostScript
 paints become a solid colour. Lens fills become a flat colour (or nothing, for magnify and
 invert). Conic gradients become linear. Contour gradients become radial, with the
 color of the outline on the outside and the color of the middle at the center. Tapered gradients
-without a stop list become linear. A content fill (the `contents` paint, a drawing used as a
-fill) becomes a clip group: the shape clips that drawing, and a stroke on the shape is kept.
-When the referenced art is missing or empty, the shape stays and one warning is recorded. A
-zero id is no paint. A blend opens as the objects it blends, without its steps and with a warning,
+without a stop list become linear. A content fill (the `contents` property, a drawing pasted
+inside a shape) becomes a clip group: the shape clips that drawing and keeps its own fill under it
+and its own stroke over it. When the referenced art is missing or empty, the shape stays and a
+warning is recorded. A zero id is no paint. A blend opens as the objects it blends, without its steps and with a warning,
 when it has more than two objects, when its objects are not made of the same paths, compound paths
 and groups in the same order, when a compound path has more subpaths in one object than in the
-other, when an object holds text, an image or a blend, when its first or last step is not spaced
-like the others, when it has more than 1000 steps, when it is nested deeper than a VectorCraft
-document allows, or when its steps are past the safety limit.
+other, when an object holds text, an image or a blend, when a part of an object was left out or has
+nothing to draw (a path with one point, a shape without a size, text without letters) and the rest
+was kept, when its first or last step is not spaced like the others, when it has more than
+1000 steps, when it is nested deeper than a VectorCraft document allows, or when its steps are past
+the safety limit.
 Arrowheads drawn as an outline (`ArrowPath` kinds 2 and 6) are left off, because an arrowhead in
 VectorCraft is a filled shape. So are heads of an unknown kind, heads larger than 64 line widths
 and heads of more than 4096 points. A head that is left off does not count toward the steps of a blend.
 Heads are drawn no smaller than on a line of 0.25 pt, with a warning, and a head whose outline
 crosses itself is filled whole. Heads take their size and direction from the finished line, as the
-stroke's width does, so a group or a symbol that is scaled or mirrored does not scale or mirror them.
+stroke's width does, so a group, a symbol or a perspective envelope that scales or mirrors a line
+does not scale or mirror them.
 A closed path has no arrowheads. A compound path has them only at the start of its first path and at
-the end of its last, with a warning. Brushes, envelopes, perspective, extrusion, shadows, glows and
-other filters are not applied. Guides are not drawn.
+the end of its last, with a warning. Brushes, other envelopes (`Envelope`), extrusion, shadows,
+glows and other filters are not applied. Guides are not drawn.
+In a perspective envelope, strokes keep one width, and the steps of a blend are spaced evenly
+between its projected objects. A blend opens without its steps when a part of an object was left
+out or has nothing to draw, or when its two objects hold envelopes that cut curves in pieces. A clip group is
+measured by its clipping path, also when nothing is left in it and there is other art in the
+envelope. A path that reaches too far outside the envelope to be projected is
+left out whole, also when a clipping path would hide that part. A radial gradient is drawn in circles,
+also when the envelope stretches or slants it. A fill or stroke of the envelope
+itself is not drawn. When some of the art was left out, has nothing to draw, or is text on a path or
+without a stored size, the art can be too large. An envelope with bent sides, or with more than four
+nodes, is drawn from its four corners. Art stays as it was drawn when its box has no area, or when
+the four corners do not go around a convex shape. Each of these cases gives a warning.
 Text on a path is laid out again from the start of its path with its baseline on the path, and a
 warning says so. The letter positions the file stores and the other placement properties of
 `TFOnPath` are not used, and letters past the end of the path are hidden. In the one FreeHand 9
@@ -68,7 +92,10 @@ the left of its direction. Several lines of text on one path are joined into one
 warning. The path itself is not drawn. When the record names no path, names a shape that is not a
 plain path, or names a path with no length, the text is placed at the frame the record stores,
 and a missing left or top counts as 0. A record with neither a left nor a top is placed at the
-top left of the first page. Both cases give a warning.
+top left of the first page. Both cases give a warning. A clip group in a perspective envelope or a
+content fill still clips the text it holds there. Text that goes to the top left of the page is
+not part of a content fill that holds it: a shape filled with nothing else keeps its own fill, and
+the text is left out. When the fill is drawn, the shape does not clip that text.
 A shape in a line of text is left out, with a warning, when its record is missing or is not a group,
 when it has no width, height or art, when it holds text of its own, or when it would be drawn more
 than 100 times the type size in height or more than 1000 times the type size in width or horizontal
@@ -186,6 +213,17 @@ checked by inspecting existing files locally. All fixtures checked into this rep
 * **Placed images.** The record layout, version 8 included, is in the same reference. It was
   checked against placed bitmaps in FreeHand 9, 10 and MX files. Version 8 drawings with placed
   images open, but the place of the pictures was not checked.
+* **Paint of clipping shapes.** The first child of a `ClipGroup` has a style of its own. In version 8,
+  9, 10 and MX drawings with a fill or a stroke there, the art inside leaves gaps that only that
+  fill covers. The preview picture stored in a version 8 drawing shows both the fill and the whole
+  stroke. No drawing with a `contents` property was available to check. That the fill stays there
+  too comes from a public tutorial for FreeHand MX
+  (<https://www.adobe.com/support/freehand/learning/fhmx_tutorial02/fhmx_tutorial0211.html>), where
+  the art pasted inside a shape is its Contents property, listed beside its fill. The order of
+  that list is not read: the fill always goes under the art and the stroke over it.
+* **Linked images.** The reference gives the sizes in the `FileDescriptor` record and does not say what its
+  text holds. Read from stored records, it is the name of a platform and the full path, each ended by a zero. The first id is the file name in Unicode. The path is used only when it is
+  plain ASCII and ends in that name, because its code page is not stored.
 * **Blends of groups.** The reference gives `MultiBlend` no parent id and does not say what its
   lists hold. Both come from a FreeHand 9 file with two such blends: the parent is the layer they
   are on, and the record after each blend lines up only with that id. In those blends and in the
@@ -193,6 +231,14 @@ checked by inspecting existing files locally. All fixtures checked into this rep
   repeat the paths of the first and the last object, with the same boxes and paint. Version 8 drawings
   with `NewBlend` records open. No version 8 file with a `MultiBlend` and no MX file with a blend was
   available to check.
+* **Tile fills.** The size of the record, its fields and the place of the tile come from inspecting real
+  drawings of versions 3 to 11 that are not in this repository. The two numbers after the art were 0 in all
+  of them; another value gives a warning. The counterclockwise turn rests on one drawing, whose
+  preview picture supports it but is too coarse to prove it. The offset rests on one other drawing.
+  No drawing had both on a shown object, so applying the turn before the offset is this reader's
+  choice. In the version 8 to 11 drawings no shown object with a tile fill had a transform of its
+  own or was in a transformed group. This reader applies the transforms of the groups to the tile and
+  leaves out the shape's own. Both cases give a warning.
 * **Arrowheads.** The reference gives the size of `ArrowPath` and does not say how its art is
   placed. That comes from real drawings: the art points along +x and its 0, 0 is the end of the
   line. The line ends that could be measured put one unit of art at 3.5 to 4 line widths. Kinds 1
@@ -215,6 +261,13 @@ checked by inspecting existing files locally. All fixtures checked into this rep
   holds for each of the six numbers in the files: 1, 6, 13, 18, 20 and 25. The number is used only
   when the percentages agree with it. Every blend that was checked has evenly spaced steps between
   two paths, or between two groups with the same number of paths.
+* **Perspective envelopes.** The reference gives the size of the record and does not say what its
+  fields mean. They come from 108 records in FreeHand 9 and 10 files, which all have four nodes.
+  The 47 envelopes that four of those files draw have straight sides and no paint of their own. The
+  projection was compared with a picture stored in one of the FreeHand 10 files. The art's box is
+  measured without stroke widths, and no file shows whether FreeHand counts them. Four bytes of the
+  record are skipped, because their meaning is not known. No version 8 or MX file with a
+  perspective envelope was available to check.
 
 ## Validation
 
@@ -264,13 +317,21 @@ Arrowheads have a budget of their own, as large as the geometry budget, and each
 one spends its segments. The nodes of arrowhead art are counted apart from those of paths, with the same
 limit. A head past either limit is left off with a warning.
 A compound path's children spend the same object budget and the same geometry budget
-as any other path, before their points are allocated. The blends of one
-drawing may make 100_000 steps in all. Their art has an allowance as large as the segment limit.
+as any other path, before their points are allocated. The art in perspective envelopes has object,
+segment and attribute byte budgets of its own, each a quarter of that of the other art. An envelope
+that needs more than is left of them is left out with its text, with a warning. The nodes of its outline do not
+count in the node limit. A curve in a perspective envelope is cut in
+at most 64 pieces. One that needs more is approximated, with a warning. The added pieces have an
+allowance as large as the segment limit. When it is spent, curves are not cut further, with a warning. Each
+envelope also counts the objects, subpaths and segments of its art. Together the envelopes may
+project twice as many as the object and segment limits allow. The art of an envelope past that is
+left out, with a warning. The blends of one drawing may make 100_000 steps in all. Their art has an
+allowance as large as the segment limit.
 Each step counts its objects, the subpaths, segments, gradient stops, dash lengths and arrowhead
 segments of the two objects it goes between, and the work of giving two paths the same number of segments and of
 choosing where two closed ones start. Layer names, gradient stops and dash arrays share an additional attribute byte budget of 256 MiB. The text budget covers expanded text,
-run metadata and storage needed to resolve UTF-16 offsets. A spent budget keeps the runs
-already read. A shape in a line of text is built once for each holder and spends the same
+run metadata, storage needed to resolve UTF-16 offsets, and the name and path of the file of each
+linked image. A spent budget keeps the runs already read. A shape in a line of text is built once for each holder and spends the same
 budgets as other art. Each place it stands in spends text budget and counts its art against an
 allowance as large as the segment limit. Shapes past that allowance are left out with a warning.
 The files of placed images share 256 MiB when they are joined from their pieces, or the

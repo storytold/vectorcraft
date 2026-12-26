@@ -838,12 +838,14 @@ fn text_in_a_box_drawn_around_its_one_line_stands_on_its_stored_baseline() {
     for version in 8..=11 {
         let doc = read(&synth::one_line_box("One line", 9, version), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
         let text = only_text(&doc);
-        assert_eq!([text.x, text.y, text.width, text.height], [100.0, 116.0, 0.0, 0.0], "v{version}");
+        assert_eq!([text.x, text.y, text.width, text.height], [100.0, 100.0, 58.0, 21.0], "v{version}");
+        assert_eq!(text.baseline, Some([0.0, 16.0]), "v{version}");
     }
     // The stored line ends before the text does, so the box hides the rest of it.
     let doc = read(&synth::one_line_box("One line", 3, 9), Limits::default()).expect("opens");
     let text = only_text(&doc);
     assert_eq!([text.x, text.y, text.width, text.height], [100.0, 100.0, 58.0, 21.0]);
+    assert_eq!(text.baseline, None);
 }
 
 fn run_texts(text: &Text) -> Vec<&str> {
@@ -910,13 +912,98 @@ fn a_placed_image_keeps_its_file_and_its_place_in_every_version() {
         let [Item::Image(image), Item::Group(kids), Item::Path(triangle)] = doc.layers[0].items.as_slice() else {
             panic!("v{version}: {:?}", doc.layers)
         };
-        assert_eq!(*image.file, *file, "v{version}: the pieces are joined in the order of the list");
+        let ImageFile::Stored(joined) = &image.file else { panic!("v{version}: {:?}", image.file) };
+        assert_eq!(**joined, *file, "v{version}: the pieces are joined in the order of the list");
         let corners = |image: &Image| [image.origin, image.right, image.down];
         assert_eq!(corners(image), [[50.0, 170.0], [0.0, -40.0], [30.0, 0.0]], "v{version}");
         let [Item::Image(again)] = kids.as_slice() else { panic!("v{version}: {kids:?}") };
         assert_eq!(corners(again), [[110.0, 170.0], [0.0, -40.0], [30.0, 0.0]], "v{version}");
-        assert!(std::sync::Arc::ptr_eq(&image.file, &again.file), "v{version}: both share the file");
+        let ImageFile::Stored(again) = &again.file else { panic!("v{version}: {:?}", again.file) };
+        assert!(std::sync::Arc::ptr_eq(joined, again), "v{version}: both share the file");
         assert_eq!(triangle.subpaths[0].start, [0.0, 200.0], "v{version}");
+    }
+}
+
+/// The triangle is stored after the records that name the file, so it only comes back right when the
+/// reader took each of them whole.
+#[test]
+fn a_linked_image_names_its_file_and_keeps_its_place_in_every_version() {
+    for version in 8..=11u8 {
+        let bytes = synth::linked_image("logo.tif", br"C:\art\logo.tif", version);
+        let doc = read(&bytes, Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        assert!(doc.warnings.is_empty(), "v{version}: {:?}", doc.warnings);
+        let [Item::Image(image), Item::Group(kids), Item::Path(triangle)] = doc.layers[0].items.as_slice() else {
+            panic!("v{version}: {:?}", doc.layers)
+        };
+        let [Item::Image(again)] = kids.as_slice() else { panic!("v{version}: {kids:?}") };
+        for (image, x) in [(image, 50.0), (again, 110.0)] {
+            assert_eq!([image.origin, image.right, image.down], [[x, 170.0], [0.0, -40.0], [30.0, 0.0]], "v{version}");
+            let ImageFile::Linked(file) = &image.file else { panic!("v{version}: {:?}", image.file) };
+            assert_eq!((file.name.as_str(), file.path.as_deref()), ("logo.tif", Some(r"C:\art\logo.tif")), "v{version}");
+        }
+        assert_eq!(triangle.subpaths[0].start, [0.0, 200.0], "v{version}");
+    }
+}
+
+/// The name decides which file is looked for, so it never holds a folder, and a path that ends in
+/// another name or cannot be read is not used.
+#[test]
+fn a_linked_image_keeps_only_a_plain_file_name_and_a_path_that_ends_in_it() {
+    let linked = |name: &str, path: &[u8]| {
+        let doc = read(&synth::linked_image(name, path, 9), Limits::default()).unwrap();
+        match doc.layers[0].items.first() {
+            Some(Item::Image(Image { file: ImageFile::Linked(file), .. })) => Some((file.name.clone(), file.path.clone())),
+            _ => {
+                assert_eq!(doc.warnings, ["placed images that name no file were left out (2)"], "{name:?}");
+                None
+            }
+        }
+    };
+    let found = |name: &str, path: Option<&str>| Some((name.to_string(), path.map(str::to_string)));
+    assert_eq!(linked("Logo.TIF", b"/art/logo.tif"), found("Logo.TIF", Some("/art/logo.tif")));
+    assert_eq!(linked("logo.tif", b"Disk:art:logo.tif"), found("logo.tif", Some("Disk:art:logo.tif")));
+    assert_eq!(linked("logo.tif", b"C:\\art\\other.tif"), found("logo.tif", None));
+    assert_eq!(linked("logo.tif", b""), found("logo.tif", None));
+    // The code page of the path is not known. The name is stored in Unicode.
+    assert_eq!(linked("caf\u{e9}.tif", b"C:\\art\\caf\xe9.tif"), found("caf\u{e9}.tif", None));
+    assert_eq!(linked(r"..\..\secret.tif", br"C:\art\secret.tif"), found("secret.tif", Some(r"C:\art\secret.tif")));
+    for name in ["", "..", r"C:\art\", "a\nb.tif"] {
+        assert_eq!(linked(name, b""), None, "{name:?}");
+    }
+}
+
+#[test]
+fn a_placed_image_says_whether_its_white_is_see_through() {
+    for version in 8..=11u8 {
+        for transparent in [false, true] {
+            let file = synth::placed_image_with(&[1, 2, 3], version, transparent);
+            let doc = read(&file, Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+            let [Item::Image(image), Item::Group(_), Item::Path(_)] = doc.layers[0].items.as_slice() else { panic!("v{version}: {:?}", doc.layers) };
+            assert_eq!(image.transparent, transparent, "v{version}");
+        }
+    }
+}
+
+/// The triangle is stored after the tile fill, so it only comes back right when the reader took the
+/// whole record.
+#[test]
+fn a_tile_fill_keeps_its_art_and_its_place_in_every_version() {
+    let tiling = synth::Tiling { matrix: [2.0, 2.0, 5.0, 6.0], scale: [0.5, 1.0], offset: [10.0, 0.0], ..Default::default() };
+    for version in 8..=11u8 {
+        for unknown in [[0, 0], [1, 0], [0, 1]] {
+            let what = format!("v{version} {unknown:?}");
+            let bytes = synth::tile_fill(synth::Tiling { unknown, ..tiling }, version);
+            let doc = read(&bytes, Limits::default()).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(doc.warnings.len(), usize::from(unknown != [0, 0]), "{what}: {:?}", doc.warnings);
+            let [Item::Path(filled), Item::Path(triangle)] = doc.layers[0].items.as_slice() else { panic!("{what}: {:?}", doc.layers) };
+            assert_eq!(triangle.subpaths[0].start, [1.0, 78.0], "{what}");
+            let Fill::Tile { tile, xf } = &filled.fill else { panic!("{what}: {:?}", filled.fill) };
+            assert_eq!(tile.bounds, [10.0, -40.0, 20.0, -20.0], "{what}");
+            assert_eq!(count_paths(&tile.items), 2, "{what}");
+            // The upper left corner is 20 up in the tile. It goes to (10, 20), then to (25, 46) on
+            // the page, which is 80 high.
+            assert_eq!(*xf, [1.0, 0.0, 0.0, 2.0, 25.0, 34.0], "{what}");
+        }
     }
 }
 
@@ -929,7 +1016,8 @@ fn a_synthetic_drawing_keeps_a_placed_file_of_more_pieces_than_a_list_can_count(
         let [Item::Image(image), Item::Group(_), Item::Path(_)] = doc.layers[0].items.as_slice() else {
             panic!("{size}: {} items, {:?}", doc.layers[0].items.len(), doc.warnings)
         };
-        assert!(*image.file == file, "{size}: {} bytes came back", image.file.len());
+        let ImageFile::Stored(joined) = &image.file else { panic!("{size}: a stored file") };
+        assert!(**joined == file, "{size}: {} bytes came back", joined.len());
     }
 }
 
@@ -966,6 +1054,79 @@ fn a_blend_of_groups_opens_with_the_art_stored_after_it() {
         assert_eq!(start(triangle), [0.0, 100.0], "v{version}");
         assert!(doc.warnings.is_empty(), "v{version}: {:?}", doc.warnings);
     }
+}
+
+/// The triangle is stored after the envelope, so it only comes back right when the reader took the
+/// whole envelope record.
+#[test]
+fn art_in_a_perspective_envelope_fills_its_corners() {
+    for version in 8..=11u8 {
+        let doc = read(&synth::perspective_envelope(version), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        let [Item::Group(squares), Item::Path(triangle)] = doc.layers[0].items.as_slice() else { panic!("v{version}: {:?}", doc.layers) };
+        let corners: Vec<[[f64; 2]; 4]> = squares
+            .iter()
+            .map(|item| {
+                let Item::Path(path) = item else { panic!("v{version}: {item:?}") };
+                let sub = &path.subpaths[0];
+                [sub.start, sub.cubics[0][2], sub.cubics[1][2], sub.cubics[2][2]]
+            })
+            .collect();
+        let at =
+            |found: [f64; 2], wanted: [f64; 2]| assert!(near(found[0], wanted[0]) && near(found[1], wanted[1]), "v{version}: {found:?} {wanted:?}");
+        let [low, low_right, high, high_right] = corners.as_slice() else { panic!("v{version}: {corners:?}") };
+        at(low[0], [50.0, 90.0]);
+        at(low_right[1], [150.0, 70.0]);
+        at(high_right[2], [150.0, 30.0]);
+        at(high[3], [50.0, 10.0]);
+        // The squares meet where the lines between opposite corners of the envelope cross.
+        let middle = [50.0 + 200.0 / 3.0, 50.0];
+        for corner in [low[2], low_right[3], high[1], high_right[0]] {
+            at(corner, middle);
+        }
+        at(triangle.subpaths[0].start, [0.0, 100.0]);
+        assert!(doc.warnings.is_empty(), "v{version}: {:?}", doc.warnings);
+    }
+}
+
+#[test]
+fn an_envelope_that_cannot_be_used_shows_its_art_where_it_was_drawn() {
+    // Two sides of this outline cross.
+    let crossed = [[50.0, 10.0], [150.0, 70.0], [150.0, 30.0], [50.0, 90.0]];
+    let square = || ("Path", synth::perspective_test_square());
+    let doc = read(&synth::in_perspective(&[square()], crossed, 9), Limits::default()).expect("a drawing");
+    let [Item::Group(kids), Item::Path(_)] = doc.layers[0].items.as_slice() else { panic!("{:?}", doc.layers) };
+    let [Item::Path(path)] = kids.as_slice() else { panic!("{kids:?}") };
+    assert_eq!(path.subpaths[0].start, [5.0, 95.0]);
+    assert_eq!(path.subpaths[0].cubics[1][2], [25.0, 75.0]);
+    assert_eq!(doc.warnings, ["art was drawn without its perspective, because its envelope could not be used (1)"]);
+
+    let doc = read(&synth::in_perspective(&[], crossed, 9), Limits::default()).expect("a drawing");
+    assert!(matches!(doc.layers[0].items.as_slice(), [Item::Path(_)]), "{:?}", doc.layers);
+    assert_eq!(doc.warnings, ["perspective envelopes without art were left out (1)"]);
+}
+
+#[test]
+fn an_envelope_that_holds_itself_or_another_one_is_read_once() {
+    let inner = [[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]];
+    let outer = [[50.0, 10.0], [150.0, 30.0], [150.0, 70.0], [50.0, 90.0]];
+    // Record 3 is a square, and record 4 an envelope around it. The outer envelope holds both.
+    let art = [("Path", synth::perspective_test_square()), ("PerspectiveEnvelope", synth::perspective(0, 3, &inner, [0, 1, 2, 3]))];
+    let doc = read(&synth::in_perspective(&art, outer, 9), Limits::default()).expect("a drawing");
+    let [Item::Group(kids), Item::Path(_)] = doc.layers[0].items.as_slice() else { panic!("{:?}", doc.layers) };
+    let [Item::Path(alone), Item::Path(nested)] = kids.as_slice() else { panic!("{kids:?}") };
+    let end = |path: &Path| path.subpaths[0].cubics[1][2];
+    // The inner envelope makes the square 100 pt wide, so it fills the outer one by itself.
+    assert!(near(nested.subpaths[0].start[0], 50.0) && near(nested.subpaths[0].start[1], 90.0), "{nested:?}");
+    assert!(near(end(nested)[0], 150.0) && near(end(nested)[1], 30.0), "{nested:?}");
+    assert!(end(alone)[0] < 150.0, "{alone:?}");
+    assert!(doc.warnings.is_empty(), "{:?}", doc.warnings);
+
+    // Record 6 is the group the outer envelope holds, so this envelope holds its own group.
+    let cycle = [("Path", synth::perspective_test_square()), ("PerspectiveEnvelope", synth::perspective(0, 6, &inner, [0, 1, 2, 3]))];
+    let doc = read(&synth::in_perspective(&cycle, outer, 9), Limits::default()).expect("a drawing");
+    let [Item::Group(kids), Item::Path(_)] = doc.layers[0].items.as_slice() else { panic!("{:?}", doc.layers) };
+    assert!(matches!(kids.as_slice(), [Item::Path(_)]), "{kids:?}");
+    assert!(doc.warnings.iter().any(|w| w.contains("cyclic")), "{:?}", doc.warnings);
 }
 
 /// The strokes of [`synth::arrow_lines`] in order. The unpainted triangle after them only comes back
@@ -1073,6 +1234,20 @@ fn path_nodes_do_not_spend_the_object_budget() {
     assert_eq!(count_cubics(&doc.layers[0].items), 128);
     let err = read(&bytes, Limits { max_nodes: 127, ..limits }).expect_err("one node past the limit");
     assert_eq!(err.to_string(), "the FreeHand file claims more path nodes than can be read");
+}
+
+/// The square and the triangle have 7 nodes, and the outline of the envelope has 4 more.
+#[test]
+fn the_outline_of_an_envelope_does_not_spend_the_nodes_of_the_paths() {
+    let corners = [[50.0, 10.0], [150.0, 30.0], [150.0, 70.0], [50.0, 90.0]];
+    for version in 8..=11u8 {
+        let bytes = synth::in_perspective(&[("Path", synth::perspective_test_square())], corners, version);
+        let limits = Limits { max_nodes: 7, ..Limits::default() };
+        let doc = read(&bytes, limits).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        assert!(matches!(doc.layers[0].items.as_slice(), [Item::Group(_), Item::Path(_)]), "v{version}: {:?}", doc.layers);
+        let err = read(&bytes, Limits { max_nodes: 6, ..limits }).expect_err("one node past the limit");
+        assert_eq!(err.to_string(), "the FreeHand file claims more path nodes than can be read", "v{version}");
+    }
 }
 
 #[test]

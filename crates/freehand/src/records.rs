@@ -71,11 +71,27 @@ pub(crate) enum FillRec {
         mode: u8,
     },
     Pattern(u32),
-    Tile,
+    Tile(TileRec),
     Custom {
         color: u32,
         width: Option<f64>,
     },
+}
+
+/// A fill that repeats the art of a group.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TileRec {
+    pub xform: u32,
+    /// The group that holds the art of one tile.
+    pub art: u32,
+    /// Whether one of the two numbers whose meaning is not known differs from 0.
+    pub unknown: bool,
+    /// Across and up.
+    pub scale: [f64; 2],
+    /// Across and up, in points.
+    pub offset: [f64; 2],
+    /// Degrees counterclockwise.
+    pub turn: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -124,14 +140,29 @@ pub(crate) struct LineRec {
 }
 
 /// A placed image. `data` names the list that holds the image file, and is 0 when the drawing
-/// only links to it.
+/// only links to it. `link` then names the [`Rec::LinkedFile`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ImageRec {
     pub style: u32,
     pub data: u32,
+    pub link: u32,
     pub xform: u32,
     /// Left, bottom, width and height before `xform`, in y-up points.
     pub b: [f64; 4],
+    /// The Transparent setting: the white of a black-and-white or gray picture is see-through.
+    pub transparent: bool,
+}
+
+/// Art drawn in perspective. `art` is the object as it was drawn before.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PerspectiveRec {
+    pub style: u32,
+    pub art: u32,
+    /// Where the corners of the art's box go: lower left, lower right, upper right and upper left,
+    /// in y-up points. `None` when the record names a node it does not have.
+    pub corners: Option<[[f64; 2]; 4]>,
+    /// The outline is those four corners with straight sides between them.
+    pub plain: bool,
 }
 
 #[derive(Debug)]
@@ -211,12 +242,19 @@ pub(crate) enum Rec {
     /// The stored layout of a text that has one line.
     OnlyLine(LineRec),
     Image(ImageRec),
+    Perspective(PerspectiveRec),
     /// A placed Flash movie.
     Movie,
     /// One piece of an embedded file.
     Data(Piece),
     /// The pieces of one embedded file, in order.
     DataList(Vec<u32>),
+    /// A file outside the drawing. `name` is the id of its file name. `path` is its full path, when
+    /// that is plain ASCII: the record stores it in a code page it does not name.
+    LinkedFile {
+        name: u32,
+        path: Option<String>,
+    },
 }
 
 pub(crate) struct RawFile {
@@ -371,7 +409,7 @@ fn read_one(x: &mut Ctx<'_, '_>, name: &str) -> Result<Rec, Error> {
         "MDict" => mdict(x),
         "MQuickDict" => mquick(x),
         "Envelope" => envelope(x),
-        "PerspectiveEnvelope" => skip_rec(x, 177),
+        "PerspectiveEnvelope" => perspective_envelope(x),
         "EPSImport" => skip_rec(x, 38),
         "Import" => skip_rec(x, 34),
         "MasterPageElement" | "MasterPageLayerElement" => skip_rec(x, 14),
@@ -778,7 +816,7 @@ fn read_nodes(x: &mut Ctx<'_, '_>, count: u32) -> Result<Vec<Node3>, Error> {
     node_list(x, n)
 }
 
-/// `n` path nodes. The caller has checked them against a limit.
+/// `n` path nodes. The caller has checked them against a limit, or drops them after its record.
 fn node_list(x: &mut Ctx<'_, '_>, n: usize) -> Result<Vec<Node3>, Error> {
     let mut nodes = Vec::new();
     nodes.try_reserve(n).map_err(|_| Error::new("the FreeHand file claims more path nodes than can be read"))?;
@@ -1033,13 +1071,13 @@ fn lens(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
 }
 
 fn tile(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
-    let _ = x.c.id()?;
-    let _ = x.c.id()?;
-    x.c.skip(8)?;
-    for _ in 0..5 {
-        let _ = x.c.fixed()?;
-    }
-    Ok(Rec::Fill(FillRec::Tile))
+    let xform = x.c.id()?;
+    let art = x.c.id()?;
+    let unknown = (x.c.u32()? | x.c.u32()?) != 0;
+    let scale = [x.c.fixed()?, x.c.fixed()?];
+    let offset = [x.c.fixed()?, x.c.fixed()?];
+    let turn = x.c.fixed()?;
+    Ok(Rec::Fill(FillRec::Tile(TileRec { xform, art, unknown, scale, offset, turn })))
 }
 
 fn custom(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
@@ -1233,17 +1271,19 @@ fn image_import(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
         let _format = x.c.id()?;
     }
     let data = x.c.id()?;
-    let _file = x.c.id()?;
+    let link = x.c.id()?;
     let xform = x.c.id()?;
     let b = [x.c.fixed()?, x.c.fixed()?, x.c.fixed()?, x.c.fixed()?];
-    x.c.skip(18)?;
+    // The lowest bit is Transparent. The meaning of the other bits is not known.
+    let transparent = x.c.u16()? & 1 != 0;
+    x.c.skip(16)?;
     if x.version > 8 {
         let _format = x.c.cstr(1024)?;
     }
     if x.version >= 11 {
         x.c.skip(2)?;
     }
-    Ok(Rec::Image(ImageRec { style, data, xform, b }))
+    Ok(Rec::Image(ImageRec { style, data, link, xform, b, transparent }))
 }
 
 fn swf_import(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
@@ -1379,13 +1419,20 @@ fn perspective_grid(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     Ok(Rec::None)
 }
 
+/// The bytes at the end are the name of a platform, the full path, each ended by a zero, and bytes
+/// that mean nothing.
 fn file_descriptor(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
-    let _ = x.c.id()?;
+    let name = x.c.id()?;
     let _ = x.c.id()?;
     x.c.skip(5)?;
     let n = usize::from(x.c.u16()?);
-    x.c.skip(n)?;
-    Ok(Rec::None)
+    let mut parts = x.c.bytes(n)?.split(|b| *b == 0);
+    let _platform = parts.next();
+    // The last part has no zero after it.
+    let path = parts.next().filter(|_| parts.next().is_some());
+    let path = path.filter(|p| !p.is_empty() && p.iter().all(|b| (0x20..0x7F).contains(b)));
+    let path = path.and_then(|p| std::str::from_utf8(p).ok()).map(str::to_string);
+    Ok(Rec::LinkedFile { name, path })
 }
 
 fn fw_shadow(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
@@ -1446,6 +1493,35 @@ fn envelope(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     let b = mul_size(count1, 27, x.limits.max_decompressed)?;
     x.c.skip(a.saturating_add(b))?;
     Ok(Rec::None)
+}
+
+/// An [`envelope`] record with four more bytes before its nodes.
+fn perspective_envelope(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
+    let capacity = x.c.u16()?;
+    let style = x.c.id()?;
+    let _parent = x.c.id()?;
+    x.c.skip(14)?;
+    let count = x.c.u16()?;
+    let art = x.c.id()?;
+    let at = [x.c.u32()?, x.c.u32()?, x.c.u32()?, x.c.u32()?];
+    x.c.skip(3)?;
+    // How much of its side each piece of the outline covers. The corners are enough to place the art.
+    let shares = u32::from(x.c.u16()?);
+    x.c.skip(mul_size(shares, 4, x.limits.max_decompressed)?)?;
+    x.c.skip(4)?;
+    // Only the four corners are kept, so these nodes do not count in the limit for those of paths.
+    let nodes = node_list(x, usize::from(count))?;
+    // As in a path, version 8 also stores the room left for more nodes.
+    if x.version <= 8 {
+        x.c.skip(mul_size(u32::from(capacity.saturating_sub(count)), 27, x.limits.max_decompressed)?)?;
+    }
+    let node = |i: u32| nodes.get(usize::try_from(i).ok()?).map(|node| node.a);
+    let corners = match at.map(node) {
+        [Some(a), Some(b), Some(c), Some(d)] => Some([a, b, c, d]),
+        _ => None,
+    };
+    let plain = nodes.len() == 4 && nodes.iter().all(|node| node.cin == node.a && node.cout == node.a);
+    Ok(Rec::Perspective(PerspectiveRec { style, art, corners, plain }))
 }
 
 fn master_matrix(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
@@ -1769,6 +1845,53 @@ mod tests {
         let mut ctx = Ctx { c: &mut cursor, version: 8, limits: &Limits::default(), nodes: 0, arrow_nodes: 0, items: 0 };
         let error = read_one(&mut ctx, "ElemPropLst").unwrap_err().to_string();
         assert_eq!(error, "the FreeHand file is cut off in a record");
+    }
+
+    #[test]
+    fn a_perspective_envelope_names_its_art_and_leaves_the_next_record_aligned() {
+        let square = [[0.0, 0.0], [90.0, 10.0], [90.0, 70.0], [0.0, 80.0]];
+        let five = [[0.0, 0.0], [50.0, -5.0], [90.0, 10.0], [90.0, 70.0], [0.0, 80.0]];
+        for (parent, art) in [(5, 6), (0x1_0F00, 6), (0x1_0F00, 0x1_0F01)] {
+            for (nodes, at, corners, plain) in [
+                (&square[..], [0, 1, 2, 3], Some(square), true),
+                (&five[..], [0, 2, 3, 4], Some(square), false),
+                (&square[..], [0, 1, 2, 4], None, true),
+                (&square[..], [u32::MAX, 1, 2, 3], None, true),
+                (&square[..0], [0, 1, 2, 3], None, false),
+            ] {
+                let mut bytes = crate::synth::perspective(parent, art, nodes, at);
+                bytes.extend_from_slice(&[0, 0, 0, 7]);
+                let mut cursor = Cur::new(&bytes);
+                let mut ctx = Ctx { c: &mut cursor, version: 9, limits: &Limits::default(), nodes: 0, arrow_nodes: 0, items: 0 };
+                let Ok(Rec::Perspective(read)) = read_one(&mut ctx, "PerspectiveEnvelope") else { panic!("{parent} {at:?}") };
+                assert_eq!((read.art, read.corners, read.plain), (art, corners, plain), "{parent} {at:?}");
+                assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })), "{parent} {at:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_version_8_perspective_envelope_ends_after_the_room_for_more_nodes() {
+        let mut bytes = crate::synth::perspective(5, 6, &[[0.0, 0.0], [90.0, 10.0], [90.0, 70.0], [0.0, 80.0]], [0, 1, 2, 3]);
+        // The first number says how many nodes there is room for: two more than the four.
+        bytes[1] += 2;
+        bytes.extend_from_slice(&[0x5A; 2 * 27]);
+        bytes.extend_from_slice(&[0, 0, 0, 7]);
+        let mut cursor = Cur::new(&bytes);
+        let mut ctx = Ctx { c: &mut cursor, version: 8, limits: &Limits::default(), nodes: 0, arrow_nodes: 0, items: 0 };
+        assert!(matches!(read_one(&mut ctx, "PerspectiveEnvelope"), Ok(Rec::Perspective(read)) if read.plain && read.corners.is_some()));
+        assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })));
+    }
+
+    #[test]
+    fn a_perspective_envelope_with_a_bent_side_is_not_plain() {
+        let mut bytes = crate::synth::perspective(5, 6, &[[0.0, 0.0], [90.0, 10.0], [90.0, 70.0], [0.0, 80.0]], [0, 1, 2, 3]);
+        // The last eight bytes are the outgoing handle of the last node. It moves 20 pt to the right.
+        let at = bytes.len() - 8;
+        bytes[at + 1] = 20;
+        let mut cursor = Cur::new(&bytes);
+        let mut ctx = Ctx { c: &mut cursor, version: 9, limits: &Limits::default(), nodes: 0, arrow_nodes: 0, items: 0 };
+        assert!(matches!(read_one(&mut ctx, "PerspectiveEnvelope"), Ok(Rec::Perspective(read)) if !read.plain && read.corners.is_some()));
     }
 
     #[test]

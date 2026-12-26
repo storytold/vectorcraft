@@ -1,0 +1,81 @@
+[package]
+name = "vectorcraft-import"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "VectorCraft readers of images, PSD layers, .pcraft, Affinity, FreeHand and CDR files as images and documents"
+
+[lints]
+workspace = true
+
+[features]
+default = ["heif", "avif"]
+# HEIC and HEIF images are decoded by heic-rs (an HEVC decoder). A build without this feature still
+# recognizes the files and refuses them with a message. vectorcraft-engine's feature of this name
+# turns it on.
+heif = ["dep:heic-rs", "dep:rayon"]
+# AVIF images are decoded by craft-image-codecs's `avif-decode` (craft-video's pure-Rust AV1
+# decoder), on native targets only: a build without it refuses them with a message.
+avif = ["craft-image-codecs/avif-decode"]
+# The counters and private items of the readers that vectorcraft-engine's own tests use. Its
+# dev-dependencies turn it on.
+test-access = []
+
+[dependencies]
+craft-cdr = { workspace = true }
+# The Mac Roman layer names of a PSD file.
+craft-codepage = { workspace = true }
+# `.pcraft` documents opened and placed as images (pcraftread.rs).
+craft-doc = { workspace = true }
+craft-docpath = { workspace = true }
+craft-geom = { workspace = true }
+craft-image-codecs = { workspace = true }
+craft-pathops = { workspace = true }
+craft-psd = { workspace = true }
+vectorcraft-affinity = { workspace = true }
+vectorcraft-color = { workspace = true }
+vectorcraft-doc = { workspace = true }
+vectorcraft-engine-base = { workspace = true }
+vectorcraft-freehand = { workspace = true }
+vectorcraft-render = { workspace = true }
+vectorcraft-text = { workspace = true }
+vectorcraft-zip = { workspace = true }
+flate2 = { workspace = true }
+image = { workspace = true }
+jxl-color = { workspace = true }
+jxl-grid = { workspace = true }
+jxl-oxide = { workspace = true }
+kurbo = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tiff = { workspace = true }
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "png-format"] }
+# Pure Rust, no unsafe; pinned at the version photocraft-heif uses.
+heic-rs = { version = "=0.1.4", default-features = false, features = ["std"], optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The tiles of a HEIC photo decode in parallel on native; wasm stays single-threaded.
+heic-rs = { version = "=0.1.4", default-features = false, features = ["std", "parallel"], optional = true }
+rayon = { version = "1.12", optional = true }
+
+[dev-dependencies]
+vectorcraft-affinity = { workspace = true, features = ["synth"] }
+# Reads images with little memory.
+vectorcraft-doc = { workspace = true, features = ["image-room"] }
+vectorcraft-freehand = { workspace = true, features = ["synth"] }
+# The feature the engine's tests turn on, so that this crate's test build is the workspace's
+# (`cargo xtask shards`).
+vectorcraft-import = { path = ".", default-features = false, features = ["test-access"] }
+vectorcraft-text = { workspace = true, features = ["bundled-fonts", "test-fonts"] }
+# The archive reader of the `.pcraft` tests.
+vectorcraft-zip = { workspace = true, features = ["test-access"] }
+craft-cdr = { workspace = true, features = ["synth"] }
+# The PNG files of the FreeHand tests.
+crc32fast = { workspace = true }
+# JPEG XL files for the `.jxl` tests.
+zune-core = { workspace = true }
+zune-jpegxl = { workspace = true }
+
+# The files of other crates that this crate's tests compile, for CI's test selection.
+[package.metadata.craft]
+reads = ["crates/engine/src/tests/support/cmd/fileio", "crates/engine/tests/fixtures"]
