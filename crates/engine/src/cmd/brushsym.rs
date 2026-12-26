@@ -61,7 +61,7 @@ use symbols::selected_instances;
 pub(crate) use symbols::{
     DEFAULT_SPRAY_DENSITY, InstanceClip, MAX_EXPAND_NODES, Placement, SYMBOL_SET, expand_colored_instance, expand_drawn_instance,
     expand_instances_under, expandable_instances, expands_as_drawn, instance_in_place, natural_size, normalize, place_xf,
-    sampled_instance_stays_linked, sampling_makes_art, set_natural_size, set_symbol, store_symbol, stored_natural_size,
+    sampled_instance_stays_linked, sampling_makes_art, set_natural_size, set_symbol, store_symbol, stored_natural_size, unreferenced_symbol_name,
 };
 use symbols::{
     symbol_adjust, symbol_break_link, symbol_delete, symbol_duplicate, symbol_duplicate_linked, symbol_instance_reset_transform, symbol_list,
@@ -256,7 +256,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Place Symbol Instance",
             [],
             None,
-            "{name?, x?, y?} place an instance so its registration point is at (x, y) (default: artboard centre; name default: current), on top of the current layer, or in Draw Behind directly below the bottommost selected object (at the bottom of the current layer with nothing selected) → {id}",
+            "{name?, x?, y?, parent?: id (a shown, unlocked layer or group: the instance goes on top of its contents, whatever the drawing mode; refused: a Shaper or Live Paint group, a compound shape, an Image Trace object, a dimension, a flare, an Objects on Path group and a plug-in's generated art, and a group inside one or inside a graph)} place an instance so its registration point is at (x, y) (default: artboard centre; name default: current), on top of the current layer, or in Draw Behind directly below the bottommost selected object (at the bottom of the current layer with nothing selected) → {id}",
             has_doc,
             symbol_place
         ),
@@ -365,7 +365,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select All Unused",
             [],
             None,
-            "{} → {names: [the symbols nothing places, in panel order]} (the Symbols panel selects them): instances in the art (opacity masks included), inline graphics of type (text.insertInline), graphics and Map Art maps on 3D objects and type paths (threeD.mapGraphic, threeD.mapArt), graph designs, pattern tiles (with the tiles that pattern editing's Cancel puts back) and brush art count, and so do instances in the art of a symbol that is used",
+            "{} → {names: [the symbols nothing places, in panel order]} (the Symbols panel selects them): instances in the art (opacity masks included), inline graphics in type (text.insertInline), graphics and Map Art maps on 3D objects (threeD.mapGraphic, threeD.mapArt), on a type path's 3D effects and in graphic styles, graph designs, pattern tiles (with the tiles that pattern editing's Cancel puts back) and brush art count, and so do instances and graphics in the art of a symbol that is used",
             has_doc,
             symbol_unused
         ),

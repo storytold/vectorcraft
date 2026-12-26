@@ -47,7 +47,7 @@ pub(super) fn to_objects(w: &mut Writer<'_>, n: &Node, t: &TextObject, mode: Mod
 /// it when its effects, opacity mask or inline graphics need more than the outlines show.
 pub(super) fn fallback(w: &mut Writer<'_>, local: &Node, own: &[&'static str], unit: f64) -> Option<Fallback> {
     let outlines_do = !own.iter().any(|f| [needs::EFFECTS, needs::OPACITY_MASK, needs::INLINE_ART, needs::PERSPECTIVE].contains(f));
-    if outlines_do && let Some(outlines) = crate::cmd::flatten::outlined_text(local) {
+    if outlines_do && let Some(outlines) = crate::cmd::flatten::outlined_text(&w.doc, local, w.clipping) {
         let mut lost = Vec::new();
         let nodes = outlines.children().into_iter().flatten().filter_map(|c| w.node(c, false, Mode::Core, &mut lost)).collect();
         if lost.is_empty() {
@@ -67,7 +67,9 @@ fn outlines(w: &mut Writer<'_>, n: &Node, mode: Mode, own: &mut Vec<&'static str
         own.push(needs::PERSPECTIVE);
     }
     // Inline graphics are no part of a region to clip by.
-    let flat = || if w.clipping { crate::cmd::flatten::outlined_text(n) } else { crate::cmd::flatten::outlined_text_with_graphics(&w.doc, n) };
+    let flat = || {
+        if w.clipping { crate::cmd::flatten::outlined_text(&w.doc, n, true) } else { crate::cmd::flatten::outlined_text_with_graphics(&w.doc, n) }
+    };
     let Some(outlines) = drawn.or_else(flat) else {
         own.push(needs::TEXT);
         return CoKind::Group(Group::default());

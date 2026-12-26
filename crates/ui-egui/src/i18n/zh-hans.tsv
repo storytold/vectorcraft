@@ -1598,6 +1598,16 @@ file-filter	Templates	模板
 	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	在字体存储区之外安装的一个字体已使用此名称。要安装此字体，请先使用系统的字体工具移除那个字体。
 	Sample Text	示例文本
 @id	fontsBrowse.script	文字系统
+	Browse	浏览
+	Category	类别
+	Sample	示例
+@id	fontsBrowse.filters	筛选条件
+@id	fontsPanel.display	展示
+@id	fontPicker.scriptFilter	文字系统
+@id	fontPicker.classScript	手写花体
+@id	fontsBrowse.variable	可变
+@id	fontPicker.formatVariable	可变
+	Source	来源
 	Search fonts	搜索字体
 	Search installed fonts	搜索已安装的字体
 	Selected text	所选文本

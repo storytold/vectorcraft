@@ -1326,9 +1326,9 @@ mod tests {
         (pattern, xf)
     }
 
-    /// A clip box of the whole height of the picture, as a region and as a clip path: one from
-    /// inside the picture to far outside it clips, and one that lies far away as a whole shows
-    /// nothing.
+    /// A clip box of the whole height of the picture round art as large as the picture, as a region
+    /// and as a clip path: one from inside the picture to far outside it clips the art and ends at
+    /// the picture's edge, and the art of one that lies far away as a whole is left out.
     #[test]
     fn a_clip_that_reaches_far_outside_the_picture_is_kept_and_one_that_lies_there_is_not() {
         for (left, kept) in [(50.0, true), (1.0e8, false)] {
@@ -1337,11 +1337,17 @@ mod tests {
             let path = Arc::new(ClipPath { segs, even_odd: false });
             for (what, region, clips) in [("region", Some(vec![[left, 0.0, right, 100.0]]), vec![]), ("path", None, vec![path])] {
                 let mut m = Mapper::new(100.0, 100.0, (1.0, 1.0));
-                let boxes = m.chain(region, &clips).map(|chain| {
-                    let areas = chain.iter().filter_map(|c| c.region.as_ref());
-                    areas.map(|(area, _)| area.bounding_box()).collect::<Vec<_>>()
-                });
-                let want = kept.then(|| vec![Rect::new(50.0, 0.0, 100.0, 100.0)]);
+                let chain = m.chain(region, &clips).unwrap();
+                let art = m.path_node(shapes::rectangle(m.frame).to_bezpath(), solid(RED), None, false).unwrap();
+                m.push(chain, art);
+                // The clips are cut once all the art is known.
+                let drawn = std::mem::take(&mut m.out);
+                let boxes: Vec<Vec<Rect>> = m
+                    .cut_wide(drawn)
+                    .iter()
+                    .map(|(chain, _)| chain.iter().filter_map(|c| c.region.as_ref()).map(|(area, _)| area.bounding_box()).collect())
+                    .collect();
+                let want = if kept { vec![vec![Rect::new(50.0, 0.0, 100.0, 100.0)]] } else { vec![] };
                 assert_eq!(boxes, want, "{what} from {left}");
                 assert_eq!(m.warnings.iter().any(|w| w == FAR_AWAY), !kept, "{what} from {left}: {:?}", m.warnings);
             }

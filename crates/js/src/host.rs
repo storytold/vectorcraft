@@ -478,7 +478,7 @@ impl Interp {
         };
         // Only the script's own code, in a run that can pause, can wait for a result, and a host
         // class's constructor called with `new` cannot.
-        let can_wait = self.in_slice && self.reentry == 0 && !self.constructing;
+        let can_wait = self.own_code() && !self.constructing;
         self.can_wait.set(can_wait);
         let result = f(data);
         self.can_wait.set(false);
