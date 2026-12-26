@@ -291,6 +291,11 @@ impl Shelf {
         self.lead.injected = true;
     }
 
+    /// Where the panel was last drawn in the main window.
+    pub(super) fn stands_at(&self) -> Option<Rect> {
+        self.body.map(|(_, body)| body)
+    }
+
     /// Has the panel stand at `rect` of `layer` until it is drawn again.
     pub(super) fn stand_at(&mut self, layer: LayerId, rect: Rect) {
         self.body = Some((layer, rect));

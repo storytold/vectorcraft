@@ -706,12 +706,16 @@ fn automation_does_not_find_a_tooltip_of_the_panel_with_the_title_of_a_picture()
     let buttons = rig.settle().nodes.into_iter().filter(|(_, node)| role(node, egui::accesskit::Role::Button));
     let places: Vec<Pos2> =
         buttons.filter_map(|(_, node)| node.bounds()).map(|at| Pos2::new((at.x0 + at.x1) as f32 * 0.5, (at.y0 + at.y1) as f32 * 0.5)).collect();
+    let panel = rig.app.artcraft_account.library.stands_at().expect("the panel");
     let (at, tip) = places
         .into_iter()
+        .filter(|at| !panel.contains(*at))
         .find_map(|at| hover(&mut rig, at).filter(|tip| finds(&mut rig, tip)).map(|tip| (at, tip)))
         .expect("a tooltip outside the panel");
 
-    rig.service.always(ALL, numbered(&[entry(&rig.service, &tip)], 0, 1));
+    let mut picture = entry(&rig.service, "Lake 1");
+    picture["maybe_title"] = json!(tip);
+    rig.service.always(ALL, numbered(&[picture], 0, 1));
     let asked = rig.service.count(ALL);
     rig.click("Refresh");
     rig.until(|rig| rig.service.count(ALL) > asked && rig.app.artcraft_account.library.is_listed());
