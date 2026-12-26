@@ -822,7 +822,7 @@ fn each_object_copies_its_own_paint_onto_the_other() {
     for (id, hex) in [(a, "#ff0000"), (b, "#0080ff")] {
         s.execute("paint.setFill", &json!({"ids": [id.0], "color": hex})).unwrap();
         s.execute("paint.setStroke", &json!({"ids": [id.0], "none": true})).unwrap();
-        s.execute("object.setStrokeWidth", &json!({"ids": [id.0], "width": 0})).ok();
+        s.execute("stroke.set", &json!({"ids": [id.0], "weight": 0})).unwrap();
     }
     s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
     let r = s.execute("addon.color.fillToStroke", &json!({})).unwrap();

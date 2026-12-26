@@ -495,7 +495,7 @@ fn local_runs(file: &File, all: &[Callable], start: usize, end: usize, steps: us
 }
 
 /// Whether the path names the `drop` of the standard library, and not one that can run its argument.
-fn std_drop(file: &File, all: &[Callable], (from, to): Span) -> bool {
+pub(super) fn std_drop(file: &File, all: &[Callable], (from, to): Span) -> bool {
     let m = &file.m;
     let text = norm(&m[from..to]);
     let std = |path: &str| matches!(path, "std::mem::drop" | "core::mem::drop");
@@ -578,27 +578,39 @@ pub(super) fn source(m: &[u8], all: &[Callable], name: &str, pos: usize) -> Opti
 pub(super) fn binding(m: &[u8], all: &[Callable], name: &str, pos: usize) -> Option<(usize, Option<Source>)> {
     // Only the outermost function around `pos` is read: a file can have thousands of others.
     let own = all.iter().filter(|c| c.span.0 <= pos && pos <= c.span.1).min_by_key(|c| c.span.0)?.span.0;
-    let bound = let_binding(&m[own..], name.as_bytes(), pos - own).map(|at| own + at);
-    let param = (0..all.len())
-        .filter(|&i| all[i].body.0 <= pos && pos <= all[i].body.1)
-        .filter_map(|i| Some((all[i].body.0, Source::Param(i, all[i].params.iter().position(|p| p == name)?))))
-        .max_by_key(|&(at, _)| at);
     let end = all.iter().filter(|c| c.span.0 == own).map(|c| c.span.1).max().unwrap_or(pos);
     let function = &m[own..=end.max(pos)];
     // A closure without a name, or a pattern of one with a name; the other parameters are in `param`.
     let unnamed = |at: &usize| !all.iter().any(|c| c.span.0 <= *at && *at <= c.body.0 && c.params.iter().any(|p| p == name));
-    let closure = closure_binding(function, name, pos - own).map(|at| own + at).filter(unnamed);
-    let other = for_binding(function, name, pos - own).max(arm_binding(function, name, pos - own)).map(|at| own + at).max(closure);
+    // The last `let`, the nearest parameter and the innermost other pattern that bind the name at `pos`.
+    let binders = |pos: usize| {
+        let bound = let_binding(&m[own..], name.as_bytes(), pos - own).map(|at| own + at);
+        let param = (0..all.len())
+            .filter(|&i| all[i].body.0 <= pos && pos <= all[i].body.1)
+            .filter_map(|i| Some((all[i].body.0, Source::Param(i, all[i].params.iter().position(|p| p == name)?))))
+            .max_by_key(|&(at, _)| at);
+        let closure = closure_binding(function, name, pos - own).map(|at| own + at).filter(unnamed);
+        let other = for_binding(function, name, pos - own).max(arm_binding(function, name, pos - own)).map(|at| own + at).max(closure);
+        (bound, param, other)
+    };
+    let (bound, param, other) = binders(pos);
     let from = bound.max(param.map(|(at, _)| at));
     if let Some(at) = other.filter(|&at| from.is_none_or(|from| at > from)) {
         return Some((at, None));
     }
     let from = from?;
+    // `Some(mut id) => id = "b"` gives a value to the `id` of the arm, not to the one around the `match`.
+    let same = |at: usize| {
+        let (bound, param, other) = binders(at);
+        bound.max(param.map(|(at, _)| at)).max(other).is_none_or(|at| at <= from)
+    };
     let again = || {
         words(m, name.as_bytes(), from, pos).into_iter().any(|at| {
             let equals = skip_ws(m, at + name.len());
             let head = m[..at].trim_ascii_end();
-            is_assignment(m, equals) && head.last().is_some_and(|c| matches!(c, b';' | b'{' | b'}')) && equals < pos
+            // The start of a statement or of a `match` arm.
+            let starts = head.ends_with(b"=>") || head.last().is_some_and(|c| matches!(c, b';' | b'{' | b'}'));
+            is_assignment(m, equals) && starts && equals < pos && same(at)
         })
     };
     let source = if again() {
@@ -661,6 +673,24 @@ mod tests {
         assert_eq!(holder(&all, at("helper(1, ")), Some(1));
         let calls: Vec<_> = calls_of(&File::new("src/tests.rs", SRC), &all, 0).into_iter().map(|(_, args)| args.len()).collect();
         assert_eq!(calls, [2, 2]);
+    }
+
+    #[test]
+    fn a_name_that_gets_another_value_leads_to_none() {
+        for (set, found) in [
+            ("other = \"b\";", Some(Source::Param(0, 0))),
+            ("id = \"b\";", None),
+            ("if first { id = \"b\"; }", None),
+            ("match first { true => id = \"b\", false => {} }", None),
+            // Another local of the name gets the value.
+            ("match Some(\"c\") { Some(mut id) => id = \"b\", None => {} }", Some(Source::Param(0, 0))),
+            ("{ let mut id = \"c\"; id = \"b\"; }", Some(Source::Param(0, 0))),
+        ] {
+            let src = format!("fn run(mut id: &str, first: bool) {{\n    {set}\n    use_it(id);\n}}\n");
+            let m = mask(&src);
+            let at = src.find("use_it(").unwrap() + "use_it(".len();
+            assert_eq!(source(&m, &callables(&m), "id", at), found, "{set}");
+        }
     }
 
     /// Four functions `seed`, one of them in an `impl`, and a closure of that name.

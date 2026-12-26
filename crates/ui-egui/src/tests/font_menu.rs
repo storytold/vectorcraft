@@ -560,9 +560,11 @@ fn picked_id() -> egui::Id {
     egui::Id::unique("font-menu-test-pick")
 }
 
-/// A picker that only picks, as Composite Fonts uses it: over the app's picker settings, which it writes back.
+/// A picker that only picks, as Composite Fonts uses it: over the app's picker settings, which it writes back. It waits
+/// for the scan of the installed fonts that the app starts, because the picker is disabled and takes no click until then.
 pub(crate) fn pick_only(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     use craft::ui::contract::{Bind, Show as _};
+    let _ = FontDb::global().catalog().families();
     let mut held = hold(app);
     let before = held.settings.clone();
     let out = {
