@@ -279,25 +279,39 @@ mod tests {
         assert_eq!((builder.deepest, builder.cut_at, builder.corner), (5, 4, Some([300.0, 50.0])));
     }
 
-    /// The text in the tile is not read for the shape, which is left out, but the shapes on the page
-    /// that share the tile show it.
-    #[test]
-    fn a_shape_filled_with_a_tile_that_has_text_is_left_out_and_the_tile_keeps_the_text() {
+    fn story_with_text_tile() -> (RawFile, TileRec) {
         let size = |id, value: u32| Prop { kind: 0, id, num: value << 16 };
-        let tile = || TileRec { xform: 0, art: 19, unknown: false, scale: [1.0; 2], offset: [0.0; 2], turn: 0.0 };
+        let tile = TileRec { xform: 0, art: 19, unknown: false, scale: [1.0; 2], offset: [0.0; 2], turn: 0.0 };
         let mut file = story();
-        file.recs[11] = Rec::Fill(FillRec::Tile(tile()));
+        file.recs[11] = Rec::Fill(FillRec::Tile(tile));
         file.recs.extend([
             Rec::Str("Ink".into()),
             Rec::Paragraph(ParaRec { block: 14, runs: vec![] }),
             Rec::Story { paras: vec![15] },
             Rec::Text(TextRec { xform: 0, text: 16, attrs: 0, props: vec![size(0x140C, 60), size(0x131C, 20)] }),
-            Rec::List { ids: vec![17] },
+            Rec::List { ids: vec![17, 20] },
             Rec::Group { style: 0, elements: 18, xform: 0, clip: false },
+            Rec::Path {
+                style: 22,
+                closed: true,
+                even_odd: false,
+                nodes: [[0.0, 0.0], [9.0, 0.0], [9.0, 9.0]].map(|a| Node3 { a, cin: a, cout: a }).to_vec(),
+            },
+            Rec::Props(vec![Prop { kind: 2, id: SHAPE, num: 3 }, size(WIDTH, 11), size(HEIGHT, 13)]),
+            Rec::Pairs { parent: 0, pairs: vec![(11, 23)] },
+            Rec::Fill(FillRec::Solid(13)),
         ]);
+        (file, tile)
+    }
+
+    /// The text in the tile is not read for the shape, which is left out, but the shapes on the page
+    /// that share the tile show it.
+    #[test]
+    fn a_shape_filled_with_a_tile_that_has_text_is_left_out_and_the_tile_keeps_the_text() {
+        let (file, tile) = story_with_text_tile();
         for tile_first in [true, false] {
             let mut builder = Builder::new(&file, &Limits::default());
-            let fill = |builder: &mut Builder<'_>| match builder.tile_fill(tile(), UPRIGHT, false).unwrap() {
+            let fill = |builder: &mut Builder<'_>| match builder.tile_fill(tile, UPRIGHT, false).unwrap() {
                 Fill::Tile { tile, .. } => tile,
                 other => panic!("{tile_first}: {other:?}"),
             };
@@ -308,6 +322,64 @@ mod tests {
             assert_eq!((shapes, builder.notes.get(HOLDS_TEXT)), (0, Some(&2)), "{tile_first}");
             let art = format!("{:?}", fill(&mut builder).items);
             assert!(art.contains("Ink"), "{tile_first}: {art}");
+        }
+
+        // Another shape with the tile does not read the art of the tile again.
+        let mut builder = Builder::new(&file, &Limits::default());
+        let spent = [4, 21].map(|holder| {
+            let left = builder.geometry;
+            assert_eq!(builder.holder_shape(holder).unwrap().err(), Some(HOLDS_TEXT));
+            left - builder.geometry
+        });
+        assert!(spent[1] > 0 && spent[1] < spent[0], "{spent:?}");
+        let unfilled = "tile fills were left unfilled";
+        assert!(!builder.notes.contains_key(unfilled), "{:?}", builder.notes);
+
+        let Fill::Tile { tile: page_tile, .. } = builder.tile_fill(tile, UPRIGHT, false).unwrap() else {
+            panic!("expected a page tile");
+        };
+
+        // Deeper in a shape, the text is past the depth limit and is not met.
+        builder.in_shape = true;
+        builder.stack = (30..29 + u32::from(builder.depth_cap)).collect();
+        let met = builder.texts;
+        let deeper = builder.tile_fill(tile, UPRIGHT, false).unwrap();
+        assert_eq!((deeper, builder.texts), (Fill::None, met), "all of it is past the limit");
+        assert!(builder.notes.contains_key(unfilled), "{:?}", builder.notes);
+
+        // Inside an object of the tile, that object is left out of the tile: here its text (17).
+        builder.stack = vec![17];
+        let inside = builder.tile_fill(tile, UPRIGHT, false).unwrap();
+        assert!(matches!(inside, Fill::Tile { .. }) && builder.texts == met, "{inside:?}");
+
+        // A fill that cannot be placed is lost without a look at the text.
+        builder.notes.clear();
+        builder.stack.clear();
+        assert_eq!(builder.tile_fill(TileRec { scale: [0.0; 2], ..tile }, UPRIGHT, false).unwrap(), Fill::None);
+        assert!(builder.notes.contains_key(unfilled), "{:?}", builder.notes);
+
+        builder.in_shape = false;
+        assert!(matches!(builder.tile_fill(tile, UPRIGHT, false).unwrap(), Fill::Tile { tile, .. } if Arc::ptr_eq(&page_tile, &tile)));
+    }
+
+    #[test]
+    fn a_shape_meets_tile_text_within_the_depth_limit_even_when_the_tile_was_kept() {
+        let (mut file, _) = story_with_text_tile();
+        let list = |ids| Rec::List { ids };
+        let group = |elements| Rec::Group { style: 0, elements, xform: 0, clip: false };
+        file.recs[17] = list(vec![17, 27]);
+        file.recs.extend([list(vec![20]), group(24), list(vec![25]), group(26), list(vec![3]), group(28)]);
+        let Rec::Props(holder) = &mut file.recs[20] else { unreachable!() };
+        holder[0].num = 29;
+
+        // The extra group around holder 21's art puts the tile's path past the limit.
+        let limits = Limits { max_depth: 6, ..Limits::default() };
+        for tile_first in [false, true] {
+            let mut builder = Builder::new(&file, &limits);
+            if tile_first {
+                assert_eq!(builder.holder_shape(4).unwrap().err(), Some(HOLDS_TEXT));
+            }
+            assert_eq!(builder.holder_shape(21).unwrap().err(), Some(HOLDS_TEXT), "{tile_first}");
         }
     }
 }

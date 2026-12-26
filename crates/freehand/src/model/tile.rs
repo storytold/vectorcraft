@@ -166,10 +166,14 @@ impl Builder<'_> {
     /// shape with a transform of its own, which the fill's transform does not follow.
     pub(super) fn tile_fill(&mut self, rec: TileRec, outer: Matrix, placed: bool) -> Result<Fill, Error> {
         let matrix = mul(outer, self.xform(rec.xform));
+        let met = self.texts;
         // The art of a fill that no tile can have a size in is not read, so it does not count toward the limits.
         let tile = if can_place(&rec, matrix) { self.tile(rec.art)? } else { None };
         let Some((tile, xf)) = tile.and_then(|tile| placement(&rec, &tile, matrix).map(|xf| (tile, xf))) else {
-            self.note("tile fills were left unfilled");
+            // A shape in a line of text that met text here is left out whole.
+            if !(self.in_shape && self.texts != met) {
+                self.note("tile fills were left unfilled");
+            }
             return Ok(Fill::None);
         };
         if rec.unknown || placed || self.base != Some(outer) || rec.turn % 360.0 != 0.0 {
@@ -190,10 +194,16 @@ impl Builder<'_> {
             self.lost = lost;
             return Ok(None);
         }
-        let (applies, looked) = self.tiles.get_mut(&art).map_or((false, 0), |kept| kept.applies(&self.stack, &self.in_tiles));
-        self.spend_work(looked)?;
-        if applies && let Some(BuiltTile { tile, levels, cut, holds, text, .. }) = self.tiles.get(&art) {
-            self.texts += usize::from(*text);
+        let use_tile = |tiles: &mut HashMap<u32, BuiltTile>| tiles.get_mut(&art).map_or((false, 0), |kept| kept.applies(&self.stack, &self.in_tiles));
+        let (for_shapes, first) = if self.in_shape { use_tile(&mut self.shape_tiles) } else { (false, 0) };
+        let (for_page, second) = if for_shapes { (false, 0) } else { use_tile(&mut self.tiles) };
+        self.spend_work(first + second)?;
+        let tiles = if for_shapes { &self.shape_tiles } else { &self.tiles };
+        // A shape reads the tile again if text may still fit within the depth limit.
+        if (for_shapes || for_page)
+            && let Some(BuiltTile { tile, levels, cut, holds, text, .. }) = tiles.get(&art)
+            && !(self.in_shape && *text && self.stack.len() + levels > usize::from(self.depth_cap))
+        {
             // A tile around this one lacks the same art.
             self.cut_at = self.cut_at.min(cut.as_ref().map_or(usize::MAX, |cut| cut.at));
             // A kept tile that does not fit here is left out whole.
@@ -205,6 +215,7 @@ impl Builder<'_> {
             if let Some(held) = &mut self.held {
                 held.add(art, holds);
             }
+            self.texts += usize::from(*text);
             let tile = tile.clone();
             self.deepest = self.deepest.max(deepest);
             return Ok(tile);
@@ -253,11 +264,14 @@ impl Builder<'_> {
         // Art cut off by an object inside the tile, past the end of the stack here, is cut off
         // everywhere.
         let cut = self.stack.get(cut_at).map(|&id| Cut { at: cut_at, id, base });
-        // A shape in a line of text is read without the text in it, and is then left out. Its tile with
-        // text is not kept, because other shapes need that text.
-        if !(self.in_shape && text) {
-            self.tiles.insert(art, BuiltTile { tile: tile.clone(), levels, cut, holds, outside: HashSet::new(), text });
-        }
+        // Keep tiles with text separate for shapes and the page. When a shape rebuilds a tile
+        // without its text, replace any earlier shape entry and preserve the page tile's text.
+        let tiles = if self.in_shape && (text || self.shape_tiles.contains_key(&art) || self.tiles.get(&art).is_some_and(|kept| kept.text)) {
+            &mut self.shape_tiles
+        } else {
+            &mut self.tiles
+        };
+        tiles.insert(art, BuiltTile { tile: tile.clone(), levels, cut, holds, outside: HashSet::new(), text });
         Ok(tile)
     }
 }

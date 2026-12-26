@@ -351,6 +351,8 @@ struct Builder<'a> {
     link_names: HashMap<u32, Option<&'a str>>,
     /// The tiles made so far, by the id of their art.
     tiles: HashMap<u32, tile::BuiltTile>,
+    /// The tiles with text made for shapes in lines of text, which lack that text.
+    shape_tiles: HashMap<u32, tile::BuiltTile>,
     stack: Vec<u32>,
     /// The most ids `stack` has held since the tile being made was started.
     deepest: usize,
@@ -426,6 +428,7 @@ impl<'a> Builder<'a> {
             links: HashMap::new(),
             link_names: HashMap::new(),
             tiles: HashMap::new(),
+            shape_tiles: HashMap::new(),
             stack: Vec::new(),
             deepest: 0,
             cut_at: usize::MAX,
