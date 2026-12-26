@@ -113,18 +113,8 @@ fn a_clipping_layer_with_sublayers_opens_clipping() {
         let mut locked = layer(&mut d, "Locked", art);
         locked.locked = true;
         let main = clipping_layer(&mut d, "Main", Rect::new(20.0, 5.0, 100.0, 45.0), look, vec![below, hidden, locked]);
-        let expected = [
-            "0 Main clipping",
-            clip,
-            "1 Below",
-            "2 red/-",
-            "2 Deep",
-            "3 blue/-",
-            "1 Hidden hidden",
-            "2 blue/-",
-            "1 Locked locked",
-            "2 green/-",
-        ];
+        let expected =
+            ["0 Main clipping", clip, "1 Below", "2 red/-", "2 Deep", "3 blue/-", "1 Hidden hidden", "2 blue/-", "1 Locked locked", "2 green/-"];
         assert_eq!(reopened(d, main), expected, "{clip}");
     }
 }
