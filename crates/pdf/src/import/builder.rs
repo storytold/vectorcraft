@@ -1493,8 +1493,9 @@ impl<'p> Builder<'p> {
             }
             let mut painted = std::mem::take(&mut self.stack[i].painted);
             let f = &self.stack[i];
-            let groups = f.child_groups.iter().copied().chain(std::iter::repeat(None));
-            for (n, _) in f.children.iter().zip(groups).skip(f.measured).filter(|(_, g)| self.shows(*g) != Shows::Nowhere) {
+            // Each slice is skipped before the zip, which would step through every measured child.
+            let groups = f.child_groups.iter().skip(f.measured).copied().chain(std::iter::repeat(None));
+            for (n, _) in f.children.iter().skip(f.measured).zip(groups).filter(|(_, g)| self.shows(*g) != Shows::Nowhere) {
                 self.painted_objects(std::slice::from_ref(n), None, 0, &mut |_, r| painted.add(r));
             }
             below.extend(&painted);
