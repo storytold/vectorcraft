@@ -13948,7 +13948,7 @@ give it `swatch` (and `tint` %, default 100 or a tint swatch's own) instead of `
 in gradient swatches. A spot stop separates on its plate. A linear or radial gradient whose stops are all tints of one spot ink (or
 paper white, 0 %) exports to PDF as a Separation shading, and one that mixes spot inks with each other or with other
 colors exports as a DeviceN shading of the spot and process inks. A shading that needs more than 32 inks, process inks
-included, is written without the spot inks, with a warning. RGB and Lab stops of such a gradient are written in
+included, is written without the spot inks, with a warning. RGB and Lab stops of a DeviceN shading are written in
 their CMYK amounts, with a warning where the export writes other colors in RGB or Lab. In opacity mask art
 and in a composite print job, a gradient with a stop other than paper white that the file writes in RGB or Lab keeps
 the colors it shows and is written without the spot ink, with a warning. So is each slice with such a color of a
