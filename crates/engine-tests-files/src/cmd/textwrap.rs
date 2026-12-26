@@ -251,6 +251,33 @@ mod tests {
         assert_eq!(lines(&s, t), plain);
     }
 
+    /// Auto Size type in a group with a text wrap flows around the wrap object above it in the group
+    /// and its frame grows. The type below the group flows around the frame as it is then.
+    #[test]
+    fn auto_size_type_in_a_wrapped_group_follows_the_objects_there() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let below = area_type(&mut s);
+        let words = json!({"x": 100, "y": 50, "text": "word ".repeat(30), "size": 12, "area": {"width": 100, "height": 100}});
+        let t = s.execute("text.create", &words).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [t]})).unwrap();
+        s.execute("text.areaOptions", &json!({"fit": "autoHeight"})).unwrap();
+        let r = s.execute("shape.rectangle", &json!({"x": 500, "y": 0, "width": 50, "height": 500})).unwrap()["id"].as_u64().unwrap();
+        s.execute("object.textWrap.make", &json!({"ids": [r]})).unwrap();
+        s.execute("select.set", &json!({"ids": [t, r]})).unwrap();
+        let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        s.execute("object.textWrap.make", &json!({"ids": [group]})).unwrap();
+        let height = |s: &Session| s.doc().unwrap().doc.node(NodeId(t)).unwrap().geometric_bounds().unwrap().height();
+        let (tall, around) = (height(&s), lines(&s, below));
+        s.execute("select.set", &json!({"ids": [r]})).unwrap();
+        s.execute("object.move", &json!({"dx": -400, "dy": 0})).unwrap();
+        assert!(height(&s) > tall + 12.0, "{} is not taller than {tall}", height(&s));
+        assert_ne!(lines(&s, below), around);
+        // Every wrap shape is the one the finished layout gives.
+        let mut resolved = (*s.doc().unwrap().doc).clone();
+        assert_eq!(vectorcraft_doc::text::resolve_wrap(None, &mut resolved), vec![]);
+    }
+
     #[test]
     fn text_flows_on_both_sides_of_a_centred_object() {
         let mut s = Session::new();

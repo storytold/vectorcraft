@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, TextWrap};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, TextObject, TextWrap};
 
 use super::typecmd::refresh_bounds;
 use super::{CommandSpec, EngineError, Result, Session, bad, checked_ids_or_selection, cmd, has_selection, number_or, switch_or};
@@ -31,13 +31,33 @@ impl WrapRefreshBudget {
     pub(crate) fn resolve(&mut self, art: &Arc<Node>, group: bool) -> Result<Option<Arc<Node>>> {
         let units = vectorcraft_doc::text::symbol_wrap_copy_units(art, group);
         self.charge(units, "Text Wrap: stored artwork exceeds the wrap work limit")?;
-        Ok(vectorcraft_doc::text::resolve_symbol_wrap(art, group, refresh_bounds))
+        let resized = std::cell::Cell::new(false);
+        let resolve = |art: &Arc<Node>| {
+            resized.set(false);
+            vectorcraft_doc::text::resolve_symbol_wrap(art, group, |t| resized.set(refresh_frame(t, refresh_bounds) || resized.get()))
+        };
+        let Some(mut resolved) = resolve(art) else { return Ok(None) };
+        // As in [`lay_out_wrapped`].
+        let mut work = Self::new();
+        let passes = if resized.get() { wrap_groups(&resolved) } else { 0 };
+        for _ in 0..passes {
+            if !resized.get() {
+                break;
+            }
+            let units = vectorcraft_doc::text::symbol_wrap_copy_units(&resolved, group);
+            if work.charge(units, "").is_err() {
+                break;
+            }
+            let Some(next) = resolve(&resolved) else { break };
+            resolved = next;
+        }
+        Ok(Some(resolved))
     }
 
     pub(crate) fn refresh_layers(&mut self, before: &Document, doc: &mut Document) -> Result<()> {
         let changed = vectorcraft_doc::text::resolve_wrap_bounded(before, doc, &mut self.0)
             .ok_or_else(|| EngineError::Other("Text Wrap: layer refresh exceeds the wrap work limit".into()))?;
-        refresh_layout_bounds(doc, changed);
+        lay_out_wrapped(doc, changed, |_, t| refresh_bounds(t));
         Ok(())
     }
 
@@ -280,11 +300,7 @@ pub(crate) fn refresh_after_measurement(doc: &mut Document) -> Option<&'static s
     if changed.is_empty() {
         return None;
     }
-    for id in changed {
-        if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
-            super::typecmd::refresh_bounds_for_first_frame(t);
-        }
-    }
+    lay_out_wrapped(doc, changed, |_, t| super::typecmd::refresh_bounds_for_first_frame(t));
     if let Some(before) = before {
         super::fileio::reflow_threads_keeping_file_fonts(&before, doc);
     }
@@ -316,15 +332,51 @@ pub(crate) fn wrapped_as_stored(doc: &Document) -> bool {
 /// Re-resolve the wrap shapes of every area text object (called after each edit).
 pub(crate) fn refresh(before: &Document, doc: &mut Document) {
     let changed = vectorcraft_doc::text::resolve_wrap(Some(before), doc);
-    refresh_layout_bounds(doc, changed);
+    lay_out_wrapped(doc, changed, |_, t| refresh_bounds(t));
 }
 
-fn refresh_layout_bounds(doc: &mut Document, changed: Vec<NodeId>) {
-    for id in changed {
-        if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
-            refresh_bounds(t);
+/// Lay out with `lay_out` the type `changed`, whose wrap shapes [`vectorcraft_doc::text::resolve_wrap`]
+/// just set. That can fit the frame of type in a wrap group, and the group's outline has that frame,
+/// so the type below the group is wrapped and laid out again, until no such frame changes. Each pass
+/// settles at least one wrap group, so there are no more passes than wrap groups: in a damaged file
+/// where two objects have one id, a frame can change in every pass. Wrapping again takes at most
+/// [`MAX_WRAP_WORK`] in all; past it, the type keeps the shapes it has.
+pub(super) fn lay_out_wrapped(doc: &mut Document, mut changed: Vec<NodeId>, mut lay_out: impl FnMut(NodeId, &mut TextObject)) {
+    let mut work = MAX_WRAP_WORK;
+    let mut passes: Option<usize> = None;
+    loop {
+        let in_wrap_group = |id: &NodeId| doc.ancestry(*id).is_some_and(|around| around.into_iter().any(|n| doc.node(n).is_some_and(is_wrap_group)));
+        let grouped: HashSet<NodeId> = changed.iter().copied().filter(in_wrap_group).collect();
+        let before = (!grouped.is_empty()).then(|| doc.clone());
+        let mut resized = false;
+        for id in changed {
+            if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
+                resized |= refresh_frame(t, |t| lay_out(id, t)) && grouped.contains(&id);
+            }
         }
+        let Some(before) = before.filter(|_| resized) else { return };
+        let left = passes.unwrap_or_else(|| doc.layers.iter().map(|layer| wrap_groups(layer)).sum());
+        let Some(left) = left.checked_sub(1) else { return };
+        passes = Some(left);
+        let Some(next) = vectorcraft_doc::text::resolve_wrap_bounded(&before, doc, &mut work) else { return };
+        changed = next;
     }
+}
+
+/// Lay out `t` with `lay_out`. True when that gave its frame another size.
+fn refresh_frame(t: &mut TextObject, lay_out: impl FnOnce(&mut TextObject)) -> bool {
+    let frame = t.bounds();
+    lay_out(t);
+    t.bounds() != frame
+}
+
+fn is_wrap_group(n: &Node) -> bool {
+    n.extras().wrap.is_some() && matches!(n.kind, NodeKind::Group { .. })
+}
+
+/// How many groups with wrap options `n` is and holds.
+fn wrap_groups(n: &Node) -> usize {
+    usize::from(is_wrap_group(n)) + n.children().into_iter().flatten().map(|c| wrap_groups(c)).sum::<usize>()
 }
 
 #[cfg(test)]

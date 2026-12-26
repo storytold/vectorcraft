@@ -1781,14 +1781,14 @@ fn dynamic_text(s: &mut Session, p: &Value) -> Result<Value> {
             }
             // The new area type takes the Text Wrap shapes above it; one that has any is fitted
             // again around them, with the depth that holds every line.
-            for id in vectorcraft_doc::text::resolve_wrap(None, d) {
-                let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { continue };
+            let changed = vectorcraft_doc::text::resolve_wrap(None, d);
+            super::textwrap::lay_out_wrapped(d, changed, |id, t| {
                 let block = converted.iter().find(|(c, _)| *c == id).and_then(|(_, src)| point_to_block(src, &t.wrap));
                 match block {
-                    Some(block) => **t = block,
+                    Some(block) => *t = block,
                     None => refresh_bounds(t),
                 }
-            }
+            });
             Ok(())
         })?;
     }
