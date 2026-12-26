@@ -505,8 +505,9 @@ impl Profile {
 /// Without room for the anchors of the copies ([`vectorcraft_doc::live::with_copy_room`]), `shapes`
 /// alone, which keep the places of their gradients and patterns. `None` when no paint differs from copy
 /// to copy, when a copy would be too far off to draw ([`within_reach`]), and when the shapes would pass
-/// `room` or the budget of geometry effects together, or their anchors take more steps than are left
-/// for 3D geometry ([`spend_geometry_work`]).
+/// `room` or, with the type paths their gradients fit ([`Profile::frame`]), the budget of geometry
+/// effects together, or their anchors take more steps than are left for 3D geometry
+/// ([`spend_geometry_work`]).
 fn copies_apart(shapes: &[Profile], step: Move, room: Room) -> Option<Vec<Profile>> {
     if step.copies == 0 || room.most == 0 || !shapes.iter().any(|s| s.differs_by_copy(step.patterns, room.drawn)) {
         return None;
@@ -530,6 +531,9 @@ fn copies_apart(shapes: &[Profile], step: Move, room: Room) -> Option<Vec<Profil
             let mut copy = if k == 0 { s.settled() } else { s.copied(map, step.patterns) };
             drop_empty_subpaths(&mut copy.path);
             made = made.plus(Budget::of(&copy.path));
+            if let Some(frame) = &copy.frame {
+                made = made.plus(Budget::of(frame));
+            }
             if !Budget::EFFECTS.fits(made) || k > 0 && copy.path.bounds().is_some_and(|b| !within_reach(b)) {
                 return None;
             }

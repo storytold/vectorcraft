@@ -1122,6 +1122,13 @@ fn the_type_path_that_a_gradient_fits_counts_its_anchors() {
         assert_eq!((plain, framed), (shapes, shapes));
         assert_eq!(with - without, times * 80 * 16, "{shapes} shapes");
     }
+    // The copies of the path share the two million anchors of geometry effects with the letters: past them
+    // the copies are one shape.
+    let squares = (0..8000).flat_map(|i| shapes::rectangle(Rect::new(f64::from(i) * 2.0, 0.0, f64::from(i) * 2.0 + 1.0, 1.0)).subpaths);
+    let large = PathData::new(squares.collect());
+    let copies = json!({"moveH": 10.0, "copies": 62});
+    assert_eq!(steps_of(copies.clone(), None).0, 63);
+    assert_eq!(steps_of(copies, Some(large)).0, 1);
 }
 
 /// A gradient mesh counts the quads its patches are cut into before they are cut, however few pieces
