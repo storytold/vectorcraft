@@ -639,6 +639,18 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
     ),
     ("view.rotateReset", "Reset Rotate View", "Cmd+Shift+1", "{}"),
     (
+        "view.printSize",
+        "Print Size at 100%",
+        "",
+        "{} toggle the status bar's Zoom Presets › Print Size at 100% (the displayPrintSize preference): at 100% one document inch fills an inch of the display, or 96 screen points where the system reports no usable display size → true when on",
+    ),
+    (
+        "view.resetConstrainAngle",
+        "Reset Constrain Angle",
+        "",
+        "{} set the constrainAngle preference to 0, as a click on the angle in the status bar does; it changes nothing at 0 → null",
+    ),
+    (
         "window.applicationFrame",
         "Application Frame",
         "",

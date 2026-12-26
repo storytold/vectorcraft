@@ -2249,6 +2249,7 @@ pub(crate) mod tests {
                 app.session.prefs.numbers_without_units_are_points = !points;
             }),
             ("the keyboard increment", |app| app.session.prefs.keyboard_increment = 3.0),
+            ("Constrain Angle", |app| app.session.prefs.constrain_angle = 15.0),
             ("Scale Corners", |app| app.session.prefs.scale_corners = !app.session.prefs.scale_corners),
             ("Scale Strokes & Effects", |app| app.session.prefs.scale_strokes = !app.session.prefs.scale_strokes),
             ("new art with basic appearance", |app| app.session.prefs.new_art_basic = !app.session.prefs.new_art_basic),
