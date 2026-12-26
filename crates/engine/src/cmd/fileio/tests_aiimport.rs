@@ -4325,6 +4325,25 @@ fn a_thread_turned_to_one_direction_stays_in_its_carried_font() {
     }
 }
 
+/// Giving a restored thread one writing direction uses the named font or its substitute when a
+/// frame has no binding for that font.
+#[test]
+fn a_thread_turned_to_one_direction_with_an_unbound_frame_stays_in_the_named_font() {
+    let (s, [a, b], parts) = session_with_carried_thread();
+    let mut doc = (*s.doc().unwrap().doc).clone();
+    let NodeKind::Text(t) = &mut doc.node_mut(b).unwrap().kind else { panic!("not text") };
+    t.vertical = true;
+    t.file_fonts = None;
+
+    crate::cmd::threads::share_orientation(&mut doc);
+
+    assert!(!imported_frame(&doc, b).vertical);
+    assert_eq!([a, b].map(|id| imported_frame(&doc, id).plain_text()).concat(), parts.concat());
+    for id in [a, b] {
+        assert_frame_in_named_font(&doc, id);
+    }
+}
+
 /// Make the area frame `id` half as tall.
 fn halve_frame(doc: &mut Document, id: NodeId) {
     let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };

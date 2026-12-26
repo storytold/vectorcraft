@@ -624,8 +624,7 @@ pub(crate) fn share_optical_margin(doc: &mut Document) {
 }
 
 /// Give every frame of each thread the first frame's writing direction, and re-flow each thread in
-/// which that changes a frame, in the fonts its file carries for it: for a document restored from a
-/// file as it was saved.
+/// which that changes a frame, using the font binding rules for an edit to a restored document.
 pub(crate) fn share_orientation(doc: &mut Document) {
     let before = doc.clone();
     for thread in doc.text_threads.clone() {
@@ -640,7 +639,7 @@ pub(crate) fn share_orientation(doc: &mut Document) {
             }
         }
     }
-    super::fileio::reflow_threads_keeping_file_fonts(&before, doc);
+    super::fileio::reflow_edited_threads(&before, doc);
 }
 
 /// Mark the frames of each thread whose first paragraph continues from the frame before

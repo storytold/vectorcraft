@@ -948,10 +948,12 @@ fn name_deleted_frames(before: &Document, doc: &Document, thread: &[NodeId], fon
 /// frame now holds. Imports also bind fallbacks for installed faces. When a native frame receives
 /// a chosen subset, keep previously active references for other families and styles only if the
 /// frame's text is unchanged. Without a chosen subset, its remaining saved bindings keep their
-/// old hash. A frame of a subset that was given up is put back whole when neither the edit nor the
-/// flow changed it ([`same_flowed_frame`]). After an edit, a frame whose text is unchanged also
-/// keeps its active references to thread fonts it no longer uses. Fonts used by its runs take
-/// priority within the frame's limit, and a frame keeping the same references keeps their order.
+/// old hash. After an edit, put back an untouched frame that comes out of flow the same
+/// ([`same_flowed_frame`]) if its active measuring faces are still bound. For any source, put it
+/// back if it flowed the same and one of its measuring subsets was given up. After an edit, a frame
+/// whose text is unchanged also keeps its active references to thread fonts it no longer uses.
+/// Fonts used by its runs take priority within the frame's limit, and a frame keeping the same
+/// references keeps their order.
 fn rebind_threaded_file_fonts(doc: &mut Document, carried: Vec<ThreadFonts>, source: ThreadSource) {
     if carried.is_empty() {
         return;
@@ -961,7 +963,8 @@ fn rebind_threaded_file_fonts(doc: &mut Document, carried: Vec<ThreadFonts>, sou
         for frame in frames {
             let Some(NodeKind::Text(t)) = doc.node_mut(frame.id).map(|n| &mut n.kind) else { continue };
             if let Some(saved) = frame.untouched
-                && fonts.iter().any(|f| f.measure.is_none() && frame.active.iter().any(|font| font.key == f.reference.key))
+                && ((source == ThreadSource::Edit && has_measuring_faces(&saved, &fonts, &frame.active))
+                    || fonts.iter().any(|f| f.measure.is_none() && frame.active.iter().any(|font| font.key == f.reference.key)))
                 && same_flowed_frame(&saved, t)
             {
                 **t = saved;
@@ -971,6 +974,13 @@ fn rebind_threaded_file_fonts(doc: &mut Document, carried: Vec<ThreadFonts>, sou
         }
     }
     doc.images = images;
+}
+
+/// Is each measuring font of `fonts` that `active` names still bound to the frame `saved`?
+fn has_measuring_faces(saved: &TextObject, fonts: &[ThreadFont], active: &[FileFont]) -> bool {
+    fonts.iter().filter(|f| f.measure.is_some() && active.iter().any(|font| font.key == f.reference.key)).all(|f| {
+        saved.file_fonts.as_deref().and_then(|file_fonts| file_fonts.face(&f.reference.key)).is_some_and(|face| face.id() == f.face.id())
+    })
 }
 
 /// Compare frames apart from font bindings, run splits and cached measurements.
