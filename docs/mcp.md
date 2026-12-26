@@ -1631,10 +1631,13 @@ In `paint.setFill` and `paint.setStroke`, `pattern` names a pattern of the docum
 `patternMatrix` places it: the six numbers `[a, b, c, d, e, f]` that take the pattern's own coordinates to document
 coordinates, the identity when it is left out. For an object selected in a symbol instance, type included, the matrix
 goes to the symbol's own coordinates, as in `symbol.instance.setAppearance`, and a graph that draws its labels again places the pattern from each label's own origin; both
-are VectorCraft's own rules. A `pattern` that the document does not have, one next to a `swatch`, a
-`patternMatrix` without a `pattern`, and a matrix that is not six finite numbers or that cannot be undone are errors,
-and nothing changes. `swatch.new` and `swatch.edit` refuse `patternMatrix`, since a swatch holds a pattern without a
-placement. A pattern `swatch` keeps the placement of a pattern paint it replaces.
+are VectorCraft's own rules. A `pattern` that the document does not have, one next to a `color`, `swatch`, `tint`,
+`gradient` or `none`, a `patternMatrix` without a `pattern`, and a matrix that is not six finite numbers or that cannot
+be undone are errors, and nothing changes. `livePaint.fill`, `livePaint.strokeEdge` and the `fill` and `stroke` of
+`appearance.setNewArt` take `pattern` and `patternMatrix` with the same rules, and the matrix goes to document
+coordinates there too, so the next object drawn shows the pattern where the document has it.
+`appearance.setNewArt` refuses a `swatch` or `tint` of null, so leave those out next to a `pattern`. `swatch.new`
+and `swatch.edit` refuse `patternMatrix`, since a swatch holds a pattern without a placement. A pattern `swatch` keeps the placement of a pattern paint it replaces.
 A color read this way (a fill or stroke color, a swatch's, an artboard's or new type's color, and the other colors
 commands read in these forms) that is given as a hex color with an alpha part (`#rrggbbaa` or `#rgba`, with or without
 the `#`) is an error and changes nothing, as VectorCraft's own rule. So is a color with a component too large to store
