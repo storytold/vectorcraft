@@ -13,10 +13,10 @@
 //! of the shapes it matches, then by how closely, on average, and then by name. The query does not
 //! change the document; the installed fonts that match are loaded.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use kurbo::BezPath;
+use kurbo::{BezPath, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeKind};
 use vectorcraft_text::retype::{GlyphMatch, RetypeIndex, Script, is_plain, shape_key};
@@ -32,7 +32,7 @@ pub(in crate::cmd) fn specs() -> Vec<CommandSpec> {
         "Find Matching Fonts",
         [],
         None,
-        "{count?: 1..96 (default 10), installed?: bool, script?: all|roman|japanese (default all)} the fonts whose glyphs match the selected outlined text or lettering in selected readable placed images, as the Retype panel lists them: each selected shape (paths and compound paths, inside groups too) is compared with the glyphs of up to 96 loaded fonts, those of the document's live type first, by type.retype's matching (exact whole-shape matches for outlines; outline-only selections can fall back to near whole-shape matches of non-plain outlines against loaded fonts at the default image tolerance when no exact match exists for that shape; traced image letters use the default image tolerance and loaded fonts), a font whose glyphs match the shapes only as combining marks not listed, and, unless installed is false (true, omitted or null: compared), outlines are also compared exactly with the installed fonts not loaded yet, within type.retype's limits on reading them (every file within them is read, and the fonts that match are loaded while the list holds fewer than 96 fonts, loaded ones included); of two versions of a font, only the version its family and style name gives is compared, the one choosing the font sets; script limits the fonts and the characters compared, by VectorCraft's own rule: roman compares the Latin letters, digits, marks, signs and Western punctuation of the fonts with Latin letters, japanese the kana, kanji, Japanese punctuation, enclosed characters, symbols and full-width and half-width forms of the fonts with kana or made for Japanese (of the installed fonts not loaded yet, those of families that their names or tables mark as Japanese or that have a loaded font with kana; of the other families only names and tables are looked at, and they are not counted as skipped), and all (omitted or null too) sets no script limit; the fonts rank by how many shapes each matches, then by the mean distance left after fitting, then by family and style name; the document does not change → {fonts: [{family, style, matched (shapes it matches)}] (the first count), shapes (shapes compared), more (more fonts match than count), truncated (shapes past the limits were left out), installed: {read, skipped} (as type.retype reports them)}; a count that is not a whole number from 1 to 96, an installed that is not true, false or null, or a script that is not all, roman, japanese or null, is an error",
+        "{count?: 1..96 (default 10), installed?: bool, script?: all|roman|japanese (default all)} the fonts whose glyphs match the selected outlined text or lettering in selected readable placed images, as the Retype panel lists them: each selected shape (paths and compound paths, inside groups too) is compared with the glyphs of up to 96 loaded fonts, those of the document's live type first, by type.retype's matching (exact whole-shape matches for outlines; outline-only selections can fall back to near whole-shape matches of non-plain outlines against loaded fonts at the default image tolerance when no exact match exists for that shape; traced image letters use the default image tolerance and loaded fonts, and those that touch are read apart as type.retype reads them and count one each, as do outlined letters united into one contour, at the default tolerance for them and whatever their paint), a font whose glyphs match the shapes only as combining marks not listed, and, unless installed is false (true, omitted or null: compared), outlines are also compared exactly with the installed fonts not loaded yet, within type.retype's limits on reading them (every file within them is read, and the fonts that match are loaded while the list holds fewer than 96 fonts, loaded ones included); of two versions of a font, only the version its family and style name gives is compared, the one choosing the font sets; script limits the fonts and the characters compared, by VectorCraft's own rule: roman compares the Latin letters, digits, marks, signs and Western punctuation of the fonts with Latin letters, japanese the kana, kanji, Japanese punctuation, enclosed characters, symbols and full-width and half-width forms of the fonts with kana or made for Japanese (of the installed fonts not loaded yet, those of families that their names or tables mark as Japanese or that have a loaded font with kana; of the other families only names and tables are looked at, and they are not counted as skipped), and all (omitted or null too) sets no script limit; the fonts rank by how many shapes each matches, then by the mean distance left after fitting, then by family and style name; the document does not change → {fonts: [{family, style, matched (shapes it matches)}] (the first count), shapes (shapes compared), more (more fonts match than count), truncated (shapes past the limits were left out), installed: {read, skipped} (as type.retype reports them)}; a count that is not a whole number from 1 to 96, an installed that is not true, false or null, or a script that is not all, roman, japanese or null, is an error",
         has_searchable_text,
         retype_fonts
     )]
@@ -329,6 +329,71 @@ pub(super) fn rank_paths(pieces: &[Piece]) -> (Vec<&BezPath>, Vec<&BezPath>) {
     (shapes, letters)
 }
 
+/// The pieces compared and the fonts that match them.
+pub(super) struct RankedPieces {
+    pub(super) pieces: Vec<Piece>,
+    /// Which of the pieces given each one is, or, for letters that touch in an image or are united in an
+    /// outline, is a letter of.
+    pub(super) from: Vec<usize>,
+    /// The fonts, unranked.
+    pub(super) ranked: Vec<Ranked>,
+    pub(super) installed: Installed,
+    /// Whether a limit left letters that may touch unread.
+    pub(super) limited: bool,
+}
+
+/// [`rank_fonts`] of the [`listed_faces`] for `pieces`, a part of an image that matches nothing read as
+/// letters that touch ([`super::touching`]) and an outline that matches nothing as united letters
+/// ([`super::united`]) where it can be. With an `area`, only split letters centered in it are ranked.
+pub(super) fn rank_pieces(
+    db: &FontDb,
+    d: &Document,
+    pieces: Vec<Piece>,
+    script: Option<Script>,
+    search_installed: bool,
+    handed: Option<Installed>,
+    area: Option<Rect>,
+) -> Result<RankedPieces> {
+    let faces = listed_faces(db, d, script);
+    let (shapes, letters) = rank_paths(&pieces);
+    let (mut ranked, installed) = rank_fonts(db, faces.clone(), &shapes, &letters, script, search_installed, handed)?;
+    let mut fitted: Vec<super::touching::Fitted> = vec![vec![]; pieces.len()];
+    let at: HashMap<usize, usize> = pieces.iter().enumerate().map(|(i, pc)| (Hit::address(&pc.path), i)).collect();
+    for font in &ranked {
+        for hit in &font.hits {
+            if let Some(fit) = at.get(&hit.shape).and_then(|i| fitted.get_mut(*i)) {
+                fit.push(super::touching::FaceFit { face: font.face.clone(), residual: hit.residual, character: hit.character });
+            }
+        }
+    }
+    let search = super::touching::Search { db, d, pieces: &pieces, fitted: &fitted, script, tolerance: super::image::DEFAULT_TOLERANCE };
+    // The fonts found for the outlined shapes are compared with an image's letters too.
+    let compared = || -> Vec<Arc<FontFace>> {
+        let found = installed.faces.iter().filter(|f| !faces.iter().any(|k| k.id() == f.id())).cloned();
+        faces.iter().cloned().chain(found).collect()
+    };
+    let mut room = super::touching::Room::new(pieces.len());
+    let (mut read, mut limited) = super::touching::read(&search, &mut room, compared)?;
+    // Outlined letters united into one contour are read in the fonts compared, whatever their paint.
+    let (united, left) = super::united::read(&super::touching::Search { tolerance: super::united::TOLERANCE, ..search }, &mut room, true, compared)?;
+    limited |= left;
+    read.extend(united.into_iter().filter_map(super::united::United::into_touching));
+    let super::touching::Separated { pieces, from, matches, .. } = super::touching::separated(pieces, read, area);
+    // The pieces lie elsewhere now. A letter read from a part matches the fonts its part is read in.
+    let whole = from.iter().zip(&pieces).zip(&matches).filter(|(_, ms)| ms.is_none());
+    let moved: HashMap<usize, usize> = whole.map(|((from, pc), _)| (*from, Hit::address(&pc.path))).collect();
+    for hit in ranked.iter_mut().flat_map(|font| &mut font.hits) {
+        if let Some(address) = at.get(&hit.shape).and_then(|i| moved.get(i)) {
+            hit.shape = *address;
+        }
+    }
+    let apart: Vec<(&BezPath, &Vec<GlyphMatch>)> = pieces.iter().zip(&matches).filter_map(|(pc, ms)| Some((&pc.path, ms.as_ref()?))).collect();
+    let of: HashMap<usize, &Vec<GlyphMatch>> = apart.iter().map(|(path, ms)| (Hit::address(path), *ms)).collect();
+    let letters: Vec<&BezPath> = apart.iter().map(|(path, _)| *path).collect();
+    let _ = rank(&letters, &mut ranked, |path| of.get(&Hit::address(path)).map(|ms| ms.to_vec()).unwrap_or_default());
+    Ok(RankedPieces { pieces, from, ranked, installed, limited })
+}
+
 pub(super) fn retype_fonts(s: &mut Session, p: &Value) -> Result<Value> {
     retype_fonts_in(s, p, FontDb::global())
 }
@@ -352,8 +417,7 @@ fn retype_fonts_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
         }
         None => selected_pieces(s)?,
     };
-    let (shapes, letters) = rank_paths(&pieces);
-    let (mut ranked, found) = rank_fonts(db, listed_faces(db, d, script), &shapes, &letters, script, search_installed, handed)?;
+    let RankedPieces { pieces, mut ranked, installed: found, limited, .. } = rank_pieces(db, d, pieces, script, search_installed, handed, None)?;
     // A font whose glyphs match the shapes only as combining marks would retype none of them, as
     // type.retype starts no line with a mark: it is not listed.
     ranked.retain(|r| r.character);
@@ -364,7 +428,7 @@ fn retype_fonts_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
         "fonts": ranked.iter().map(|r| json!({"family": r.face.family, "style": r.face.style, "matched": r.matched})).collect::<Vec<_>>(),
         "shapes": pieces.len(),
         "more": more,
-        "truncated": truncated,
+        "truncated": truncated || limited,
         "installed": found.json(),
     }))
 }

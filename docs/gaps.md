@@ -618,8 +618,9 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   panel's scan mode; and Retype recognition depth. Retype (#4934) lists the exactly matching
   fonts, installed fonts not yet loaded included, near matches from loaded fonts, and fonts for readable lettering in
   a placed image; `type.retype` takes near matches within a tolerance and words outlined as one compound path, in
-  installed fonts not yet loaded too, and the text in a selected placed image when its letters stand apart, dark on a
-  light background or light on a dark one. Glyphs fused into one contour, touching letters in images, images with both
+  installed fonts not yet loaded too, and the text in a selected placed image when its letters stand apart or just touch, dark on a
+  light background or light on a dark one. Upright outlined letters united into one contour are read when they overlap a little.
+  United outlines that are turned, deeply overlapping letters, images with both
   dark and light text, compound outlined words in the panel's list, and near matches and image searches against
   installed fonts that are not loaded remain.
 - **Requested, not a documented feature:** optional preservation of font sizes during group scaling (#1034 enhancement).
