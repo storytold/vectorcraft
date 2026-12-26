@@ -48,11 +48,13 @@ proptest! {
 
     #[test]
     fn any_rtf_places_without_panics(
+        lists in prop_oneof![3 => Just(vec![]), 2 => arb_rtf_lists()],
+        rows in prop::collection::vec(arb_rtf_row(), 0..8),
         tokens in prop::collection::vec(arb_rtf_token(), 0..200),
         name in prop::sample::select(vec!["fuzz.rtf", "fuzz.doc"]),
     ) {
         vectorcraft_text::FontDb::global().set_system_fallback(false);
-        let data = [&b"{\\rtf1"[..], &tokens.concat()].concat();
+        let data = [&b"{\\rtf1"[..], &lists, &rows.concat(), &tokens.concat()].concat();
         let r = catch_quiet(|| {
             let mut s = vectorcraft_engine::Session::new();
             s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
@@ -70,6 +72,7 @@ proptest! {
         numbering in prop_oneof![1 => prop::collection::vec(arb_docx_token(), 0..40), 6 => prop::collection::vec(arb_docx_list(), 0..4)],
         footnotes in arb_docx_notes("footnote"),
         endnotes in arb_docx_notes("endnote"),
+        (note_settings, note_sections) in (arb_docx_note_numbers(), prop::collection::vec((arb_docx_note_mark(), arb_docx_note_numbers()), 0..4)),
         (sections, header, footer, settings) in arb_docx_headers(),
         (bullets, background, theme_fill) in arb_docx_bullets(),
         changes in prop_oneof![
@@ -80,12 +83,17 @@ proptest! {
     ) {
         vectorcraft_text::FontDb::global().set_system_fallback(false);
         let w = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"";
-        let document = format!("<w:document {w} {DOCX_PICTURE_NS}>{background}<w:body>{}{sections}</w:body></w:document>", body.concat());
+        let note_sections: String = note_sections
+            .iter()
+            .map(|(mark, numbers)| format!("<w:p><w:pPr><w:sectPr>{numbers}</w:sectPr></w:pPr><w:r>{mark}</w:r></w:p>"))
+            .collect();
+        let body = body.concat();
+        let document = format!("<w:document {w} {DOCX_PICTURE_NS}>{background}<w:body>{note_sections}{body}{sections}</w:body></w:document>");
         let document_rels = DOCX_PICTURE_RELS.replace("</Relationships>", &format!("{DOCX_HEADER_RELS}</Relationships>"));
         let theme_rels = DOCX_PICTURE_RELS.replace("media/", "../media/");
         let header = format!("<w:hdr {w} {DOCX_PICTURE_NS}>{header}</w:hdr>");
         let footer = format!("<w:ftr {w} {DOCX_PICTURE_NS}>{footer}</w:ftr>");
-        let settings = format!("<w:settings {w}>{settings}</w:settings>");
+        let settings = format!("<w:settings {w}>{settings}{note_settings}</w:settings>");
         let styles = format!("<w:styles {w}>{}</w:styles>", styles.concat());
         let fonts = format!("<w:fonts {w}><w:font w:name=\"Marks\"><w:charset w:val=\"02\"/></w:font></w:fonts>");
         let numbering = format!("<w:numbering {w} {DOCX_PICTURE_NS}>{bullets}{}</w:numbering>", numbering.concat());
@@ -436,6 +444,8 @@ fn arb_grpprl() -> impl Strategy<Value = Vec<u8>> {
             &[0x47, 0xCA, 0x03, 0x35, 0x08, 0x01],
             &[0x43, 0x4A, 0xFF, 0xFF],
             &[0x4F, 0x4A, 0x07, 0x00],
+            &[0x09, 0x6A, 0x00, 0x00, 0x2A, 0xF0],
+            &[0x09, 0x6A, 0xFF, 0xFF, 0x00, 0xD8],
             &[0x42, 0x2A, 0x63],
             &[0x70, 0x68, 1, 2, 3, 0xFF],
             &[0x45, 0x48, 0x00, 0x80],
@@ -447,6 +457,20 @@ fn arb_grpprl() -> impl Strategy<Value = Vec<u8>> {
             &[0x0F, 0x84, 0x00, 0x80],
             &[0x13, 0xA4, 0xFF, 0xFF],
             &[0x08, 0xD6, 0xFF, 0xFF],
+            // Paragraphs in tables, how deep, and the cells of their rows, merged down and across.
+            &[0x16, 0x24, 0x01],
+            &[0x4C, 0x24, 0x01],
+            &[0x49, 0x66, 0x02, 0x00, 0x00, 0x00],
+            &[0x4A, 0x66, 0xFF, 0xFF, 0xFF, 0x7F],
+            &[0x08, 0xD6, 0x08, 0x00, 0x02, 0x00, 0x00, 0x00, 0x80, 0xFF, 0x7F],
+            &[0x21, 0x76, 0x00, 0x01, 0xE8, 0x03],
+            &[0x21, 0x76, 0x01, 0xFF, 0xFF, 0xFF],
+            &[0x22, 0x56, 0x00, 0x01],
+            &[0x23, 0x76, 0x00, 0x02, 0xFF, 0x7F],
+            &[0x24, 0x56, 0x00, 0x02],
+            &[0x25, 0x56, 0x02, 0x01],
+            &[0x2B, 0xD6, 0x02, 0x00, 0x03],
+            &[0x2B, 0xD6, 0x02, 0x00, 0x01],
             &[0x15, 0xC6, 0xFF, 0x7F],
             &[0x2A, 0xC6, 0xFF],
         ])
@@ -786,9 +810,13 @@ fn arb_docx_paragraph() -> impl Strategy<Value = String> {
         "<w:cellDel/><w:vMerge w:val=\"restart\"/>",
     ]);
     let cell = (merge, arb_docx_para()).prop_map(|(merge, para)| format!("<w:tc><w:tcPr>{merge}</w:tcPr>{para}</w:tc>"));
-    let skipped =
-        prop::sample::select(vec!["", "<w:trPr><w:gridBefore w:val=\"1\"/></w:trPr>", "<w:trPr><w:gridBefore w:val=\"4294967295\"/></w:trPr>"]);
-    let row = (skipped, prop::collection::vec(cell, 2)).prop_map(|(skipped, cells)| format!("<w:tr>{skipped}{}</w:tr>", cells.concat()));
+    let props = prop::sample::select(vec![
+        "",
+        "<w:trPr><w:gridBefore w:val=\"1\"/></w:trPr>",
+        "<w:trPr><w:gridBefore w:val=\"4294967295\"/></w:trPr>",
+        "<w:trPr><w:del/></w:trPr>",
+    ]);
+    let row = (props, prop::collection::vec(cell, 2)).prop_map(|(props, cells)| format!("<w:tr>{props}{}</w:tr>", cells.concat()));
     prop_oneof![
         3 => arb_docx_para(),
         1 => prop::collection::vec(row, 2).prop_map(|rows| format!("<w:tbl>{}</w:tbl>", rows.concat())),
@@ -833,6 +861,19 @@ fn arb_docx_symbol() -> impl Strategy<Value = String> {
 /// The id of a note, in or out of range.
 fn arb_docx_note_id() -> impl Strategy<Value = &'static str> {
     prop::sample::select(vec!["1", "2", "3", "0", "-1", "99999999999999999999", "x"])
+}
+
+/// How the settings or a section number the notes: formats, starting numbers and restarts that the
+/// standard lists or doesn't.
+fn arb_docx_note_numbers() -> impl Strategy<Value = String> {
+    let kind = prop::sample::select(vec!["footnote", "endnote"]);
+    let format = prop::sample::select(vec!["decimal", "lowerLetter", "upperRoman", "chicago", "custom", "none", ""]);
+    let start = prop::sample::select(vec!["0", "1", "3999", "65535", "65536", "-1", "x"]);
+    let restart = prop::sample::select(vec!["continuous", "eachSect", "eachPage", "x"]);
+    let one = (kind, format, start, restart).prop_map(|(kind, format, start, restart)| {
+        format!("<w:{kind}Pr><w:numFmt w:val=\"{format}\"/><w:numStart w:val=\"{start}\"/><w:numRestart w:val=\"{restart}\"/></w:{kind}Pr>")
+    });
+    prop::collection::vec(one, 0..3).prop_map(|v| v.concat())
 }
 
 /// The inside of a notes part of `kind`: notes and separators, whose ids can be the same, or pieces
@@ -1315,10 +1356,85 @@ fn arb_docx_leaf() -> impl Strategy<Value = String> {
 
 /// Control words the RTF reader knows, and one it doesn't.
 const RTF_WORDS: &str = "par line pard plain b i ul ulnone fs f cf u uc qc qj li fi sb sa rtlpar cell row tab fonttbl colortbl red blue \
-                         pict bin deff super sub up dn scaps caps ansi ansicpg mac pc pca fcharset cpg stylesheet upr ud \
+                         pict bin deff super sub up dn scaps caps ansi ansicpg mac pc pca fcharset cpg stylesheet upr ud zzunknown \
                          footnote ftnalt chftn v header headerl \
-                         headerr headerf footer footerf facingp titlepg sectd sect deleted revised chpgn field fldinst \
-                         fldrslt listtext pntext zzunknown";
+                         headerr headerf footer footerf facingp titlepg sectd sect deleted revised chpgn field fldinst fldrslt \
+                         line intbl ls ilvl listtext pntext pn pnlvl pnlvlblt pnlvlcont pnseclvl pndec pnprev \
+                         pnrestart pnstart pnhang pnindent pnf pntxta pntxtb listtable list listlevel listid listoverridetable \
+                         listoverride lfolevel levelstartat levelnfcn levellegal leveltext \
+                         trowd trleft tcelld cellx clmgf clmrg clvmgf clvmrg itap nestcell nestrow nesttableprops nonesttables";
+
+/// A row of a table or of a nested one: its cells, some hidden or with several paragraphs or a note, and
+/// their definitions before them, after them or both, with merged cells and edges in or out of order.
+fn arb_rtf_row() -> impl Strategy<Value = Vec<u8>> {
+    let merge = prop::sample::select(vec!["", "", "\\clmgf", "\\clmrg", "\\clvmgf", "\\clvmrg", "\\clmgf\\clvmgf", "\\clmrg\\clvmrg"]);
+    let edge = prop_oneof![6 => (1i64..5).prop_map(|n| n * 100), 1 => prop::sample::select(vec![-1, i64::from(i32::MAX), i64::from(i32::MIN)])];
+    let cell = (merge, edge).prop_map(|(words, right)| format!("{words}\\cellx{right}"));
+    let definitions = || {
+        let left = prop::sample::select(vec!["", "\\trleft100", "\\trleft-2147483648"]);
+        (left, prop::collection::vec(cell.clone(), 0..5)).prop_map(|(left, cells)| format!("\\trowd{left}{}", cells.concat()))
+    };
+    let text = prop::sample::select(vec![
+        "",
+        "a",
+        "b\\par c",
+        "d\\line ",
+        "\\ls1 e",
+        "{\\listtext 1.\\tab}f",
+        "{\\v g}",
+        "\\'93",
+        "\\chftn{\\footnote\\trowd\\clmgf\\cellx1\\clmrg\\cellx2\\intbl\\chftn h\\cell i\\cell\\row}",
+        "{\\header\\trowd\\clmgf\\cellx1\\clmrg\\cellx2\\intbl j\\cell k\\cell\\row}",
+    ]);
+    let depth = prop::sample::select(vec![1, 1, 2, 2, 3, 65]);
+    (depth, prop::option::of(definitions()), prop::collection::vec((text, any::<bool>()), 0..5), prop::option::of(definitions())).prop_map(
+        |(depth, before, texts, after)| {
+            let (before, after) = (before.unwrap_or_default(), after.unwrap_or_default());
+            let mark = if depth > 1 { "\\nestcell" } else { "\\cell" };
+            let cell = |(text, hidden): &(&str, bool)| if *hidden { format!("{text}{{\\v{mark}}}") } else { format!("{text}{mark} ") };
+            let cells: String = texts.iter().map(cell).collect();
+            let row = if depth > 1 { format!("{{\\*\\nesttableprops{after}\\nestrow}}") } else { format!("{after}\\row ") };
+            format!("{before}\\pard\\intbl\\itap{depth} {cells}{row}").into_bytes()
+        },
+    )
+}
+
+/// A pair of list tables, whose levels have number formats, starts, indents and texts in or out of
+/// range, and paragraphs in their lists, some in table cells, in notes or headers, or with hidden
+/// marks.
+fn arb_rtf_lists() -> impl Strategy<Value = Vec<u8>> {
+    let number = || prop_oneof![4 => 0i64..12, 1 => prop::sample::select(vec![-1, 23, 62, 255, i64::from(i32::MAX), i64::from(i32::MIN)])];
+    let text = prop::collection::vec(prop::sample::select(vec!["\\'00", "\\'01", "\\'08", "%", "1", ".", "\\'b7", "\\u-3913 ?", "\\tab "]), 0..5);
+    let level = (number(), number(), number(), number(), text).prop_map(|(format, start, jc, indent, text)| {
+        let (length, text) = (text.len(), text.concat());
+        format!(
+            "{{\\listlevel\\levelnfcn{format}\\levelstartat{start}\\leveljcn{jc}{{\\leveltext\\'{length:02}{text};}}\\f1\\li{indent}\\fi-{indent}}}"
+        )
+    });
+    let list = prop::collection::vec(level.clone(), 0..11).prop_map(|levels| format!("{{\\list{}\\listid1}}", levels.concat()));
+    let change =
+        (number(), level).prop_map(|(start, level)| format!("{{\\lfolevel\\listoverridestartat\\listoverrideformat\\levelstartat{start}{level}}}"));
+    let given = (1..4, prop::collection::vec(change, 0..11))
+        .prop_map(|(ls, changes): (i32, _)| format!("{{\\listoverride\\listid1{}\\ls{ls}}}", changes.concat()));
+    let end = prop::sample::select(vec!["\\par ", "\\line ", "{\\v\\par}", "\\cell ", "\\row ", "\\sect "]);
+    let marker = prop::sample::select(vec![
+        "",
+        "{\\listtext 1.\\tab}",
+        "{\\*\\pn\\pnlvl2\\pndec\\pnprev{\\pntxta .}}",
+        "{\\*\\pn\\pnlvlblt\\pnf1{\\pntxtb\\'b7}}",
+        "{\\listtext 1.\\tab}\\chftn{\\footnote\\ls1\\chftn n\\par\\ls1 m}",
+        "{\\header{\\listtext 1.\\tab}\\ls1 h\\chftn{\\footnote\\ls2 n}\\par}",
+    ]);
+    let para = (0..4, number(), marker, any::<bool>(), any::<bool>(), end).prop_map(|(ls, level, marker, table, rtl, end): (i32, _, _, _, _, _)| {
+        let (table, rtl) = (if table { "\\intbl" } else { "" }, if rtl { "\\rtlpar" } else { "" });
+        format!("\\pard{table}{rtl}\\ls{ls}\\ilvl{level}{marker} text{end}")
+    });
+    (prop::collection::vec(list, 1..3), prop::collection::vec(given, 0..4), prop::collection::vec(para, 0..12)).prop_map(|(lists, given, paras)| {
+        let fonts = "{\\fonttbl{\\f0 Arial;}{\\f1\\fcharset2 Symbol;}}";
+        let (lists, given, paras) = (lists.concat(), given.concat(), paras.concat());
+        format!("{fonts}{{\\*\\listtable{lists}}}{{\\*\\listoverridetable{given}}}{paras}").into_bytes()
+    })
+}
 
 /// A piece of an RTF file: a brace, a control word the reader knows or doesn't (with a parameter
 /// in or out of range, or none), a control symbol, text or raw bytes.

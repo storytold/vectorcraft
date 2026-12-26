@@ -25,7 +25,9 @@
 //!   receiver, or the call the receiver is bound to), when nothing changes the source or a local
 //!   the receiver passes as a selector (`r.items(active)`) in between;
 //!   and a call to a function of the file that lists every row of a non-empty constant table
-//!   without filtering it. A change anywhere in the test counts as a change to the hit;
+//!   without filtering it. A change anywhere in the test counts as a change to the hit.
+//!   `assert!(xs.is_subset(&ys))` and `assert!(ys.is_superset(&xs))` pass for an empty `xs` too and
+//!   are reported in the same way ([`subset`]);
 //! * `only-weak`: every assertion is `is_ok()`, `is_some()`, `!is_empty()` or `len() > 0`, and the
 //!   test calls no asserting helper;
 //! * `self-compare`: `assert_eq!(x, x)` or `assert_ne!(x, x)` on the same expression, when that
@@ -169,12 +171,19 @@
 //!   not fit ([`value_skip`]).
 //! - `fitted-bounds`: an exact comparison of the bounds of art that a projection or a curve fit made
 //!   with a rectangle of numbers ([`fitted_bounds`]).
+//! - `exact-rounding`: a comparison without room for rounding of two measured boxes, or of a value with
+//!   a mix of two others ([`exact_rounding`]).
+//! - `unseen-move`: a command that moves an object, when the test then only compares what it reads after
+//!   the command, which also agrees when nothing moves ([`unseen_move`]).
 //! - `cache-key`: two tests of a file that put a placed file in the process's cache under one key
 //!   ([`cache_key`]).
 //! - `unlisted-param`: a parameter given to a command whose params text does not list it, which not
-//!   every command refuses ([`command_params`]). `cargo xtask command-params` reports each hit of the
-//!   workspace, and the parameters that the code of a command reads and its text does not list
-//!   ([`command_reads`]).
+//!   every command refuses, or to an effect that does not take it ([`command_params`]).
+//!   `cargo xtask command-params` reports each hit of the workspace, and the parameters that the code
+//!   of a command reads and its text does not list ([`command_reads`]).
+//! - `unknown-command`: a command run by an id that no command has, when the run has to succeed or its
+//!   refusal is dropped ([`unknown_command`]). `cargo xtask command-params` reports each hit of the
+//!   workspace.
 //! - `session-fonts`: a test about composite fonts that lays out type of two sessions without
 //!   lending the fonts of each document ([`session_fonts`]).
 //! - `bare-refusal`: a loop over commands that checks the refusal of a bad parameter without the
@@ -200,6 +209,8 @@
 //! - `dropped-parse`: a list of parsed values that leaves out what it cannot read ([`dropped_parse`]).
 //! - `message-borrow`: an `assert_eq!` whose failure message borrows or locks what its operands still
 //!   hold, so a failure shows a borrow panic or hangs ([`message_borrow`]).
+//! - `double-borrow`: a guard of a cell or a lock taken while the test still holds another one of it, so
+//!   the test panics or hangs ([`double_borrow`]).
 //! - `dropped-frame`: an egui frame whose output a test throws away, which panics when the frame changed
 //!   a texture ([`dropped_frame`]).
 //! - `held-wait`: a test waits for all of the background work while its own gate still holds a part of
@@ -223,6 +234,8 @@
 //!   that does its work on another thread ([`thread_limit`]).
 //! - `private-guides`: a test of a tool that checks the guides its snapping keeps, and not what the tool
 //!   draws ([`private_guides`]).
+//! - `counted-rows`: a long list whose type counts its rows by hand, so two changes that each add a row
+//!   merge into a list that does not compile ([`counted_rows`]).
 //!
 //! Two rules read code that ships, for work that grows with the square of what a file holds:
 //! - `name-scan-in-loop`: a loop that searches a list by name and adds to the same list
@@ -259,18 +272,23 @@ use std::process::{Command, Stdio};
 
 mod bare_refusal;
 mod cache_key;
+pub mod catalog_rows;
 mod clock_step;
 mod color_presence;
 mod command_params;
 pub mod command_reads;
 mod command_specs;
+mod counted_rows;
 mod deep_stack;
 mod default_brush;
 mod default_swatch;
 mod document_date;
+mod double_borrow;
 mod dropped_frame;
 mod dropped_parse;
+mod effect_params;
 mod empty_maximum;
+mod exact_rounding;
 mod export_date;
 mod fill_presence;
 mod fitted_bounds;
@@ -300,13 +318,16 @@ mod session_fonts;
 mod set_compare;
 mod shared_process;
 mod shared_state;
+mod subset;
 mod tag_count;
 mod thread_limit;
 mod timed_gate;
 mod unbounded_wait;
 mod unheld_answer;
+mod unknown_command;
 mod unpainted_bounds;
 mod unpainted_stroke;
+mod unseen_move;
 mod value_skip;
 mod written_id;
 
@@ -315,7 +336,7 @@ pub const SOURCE_AUDITS: &[&str] = &[
     "crates/plugins/tests/grant_sites.rs",
     "crates/ui-egui/src/i18n/tests.rs",
     "crates/ui-egui/src/icons.rs",
-    "crates/eps/src/import/tests_generators.rs",
+    "crates/eps-read/src/import/tests_generators.rs",
 ];
 
 /// Variables the shared gate workflow and its setup action set on every leg, besides those named
@@ -392,8 +413,11 @@ pub enum Rule {
     RenderOrigin,
     ValueSkip,
     FittedBounds,
+    ExactRounding,
+    UnseenMove,
     CacheKey,
     UnlistedParam,
+    UnknownCommand,
     SessionFonts,
     BareRefusal,
     SetCompare,
@@ -407,6 +431,7 @@ pub enum Rule {
     FixedBytes,
     DroppedParse,
     MessageBorrow,
+    DoubleBorrow,
     DroppedFrame,
     HeldWait,
     UnheldAnswer,
@@ -419,12 +444,13 @@ pub enum Rule {
     UnpaintedBounds,
     ThreadLimit,
     PrivateGuides,
+    CountedRows,
     NameScanInLoop,
     PairedSearch,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 65] = [
+    pub const ALL: &[Rule] = &[
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -461,8 +487,11 @@ impl Rule {
         Rule::RenderOrigin,
         Rule::ValueSkip,
         Rule::FittedBounds,
+        Rule::ExactRounding,
+        Rule::UnseenMove,
         Rule::CacheKey,
         Rule::UnlistedParam,
+        Rule::UnknownCommand,
         Rule::SessionFonts,
         Rule::BareRefusal,
         Rule::SetCompare,
@@ -476,6 +505,7 @@ impl Rule {
         Rule::FixedBytes,
         Rule::DroppedParse,
         Rule::MessageBorrow,
+        Rule::DoubleBorrow,
         Rule::DroppedFrame,
         Rule::HeldWait,
         Rule::UnheldAnswer,
@@ -488,6 +518,7 @@ impl Rule {
         Rule::UnpaintedBounds,
         Rule::ThreadLimit,
         Rule::PrivateGuides,
+        Rule::CountedRows,
         Rule::NameScanInLoop,
         Rule::PairedSearch,
     ];
@@ -530,8 +561,11 @@ impl Rule {
             Rule::RenderOrigin => "render-origin",
             Rule::ValueSkip => "value-skip",
             Rule::FittedBounds => "fitted-bounds",
+            Rule::ExactRounding => "exact-rounding",
+            Rule::UnseenMove => "unseen-move",
             Rule::CacheKey => "cache-key",
             Rule::UnlistedParam => "unlisted-param",
+            Rule::UnknownCommand => "unknown-command",
             Rule::SessionFonts => "session-fonts",
             Rule::BareRefusal => "bare-refusal",
             Rule::SetCompare => "set-compare",
@@ -545,6 +579,7 @@ impl Rule {
             Rule::FixedBytes => "fixed-bytes",
             Rule::DroppedParse => "dropped-parse",
             Rule::MessageBorrow => "message-borrow",
+            Rule::DoubleBorrow => "double-borrow",
             Rule::DroppedFrame => "dropped-frame",
             Rule::HeldWait => "held-wait",
             Rule::UnheldAnswer => "unheld-answer",
@@ -557,6 +592,7 @@ impl Rule {
             Rule::UnpaintedBounds => "unpainted-bounds",
             Rule::ThreadLimit => "thread-limit",
             Rule::PrivateGuides => "private-guides",
+            Rule::CountedRows => "counted-rows",
             Rule::NameScanInLoop => "name-scan-in-loop",
             Rule::PairedSearch => "paired-search",
         }
@@ -634,11 +670,20 @@ impl Rule {
             Rule::FittedBounds => {
                 "assert that each edge is within a small distance (1e-9) of its number: a projection and a curve fit round in the last bits"
             }
+            Rule::UnseenMove => {
+                "also compare with a value that the test reads before the command, such as `let before = bounds(&s, id);` and then the place that it has to have, or with the place in numbers"
+            }
+            Rule::ExactRounding => {
+                "leave room for rounding: `outer.inflate(1e-9, 1e-9).contains_rect(inner)`, or assert that the difference is small (1e-9 for `f64` points, 1e-6 for `f32` color channels). Two ways to reach one number differ in the last bits"
+            }
             Rule::CacheKey => {
                 "give each test a key of its own: the cache of placed files is the whole process's, and `cargo test` runs the tests of a crate in one"
             }
             Rule::UnlistedParam => {
                 "use the command that takes the parameter, or the name the params text gives it; when the command reads the parameter, add it to the text"
+            }
+            Rule::UnknownCommand => {
+                "use the id that a `cmd!(…)` of `crates/engine/src` declares; in a test of the refusal, check the error with `unwrap_err()`"
             }
             Rule::SessionFonts => {
                 "hold `FontDb::global().lend_document_composite_fonts(&doc.composite_fonts)` while the type of a document is laid out: the font database keeps those of the session before"
@@ -671,6 +716,9 @@ impl Rule {
             Rule::MessageBorrow => {
                 "bind the compared value to a local before the assertion: `assert_eq!` holds the temporary values of its operands until the message is written"
             }
+            Rule::DoubleBorrow => {
+                "bind the guard to a local once and use it for both (`let app = panel.app();` in a block of its own), or bind the first value in a statement before the second one: a guard that no local holds lives to the end of its statement"
+            }
             Rule::DroppedFrame => {
                 "end the call with `.textures_delta.clear()` or `.drop_without_applying_deltas()`: dropping the output panics when the frame changed a texture"
             }
@@ -678,7 +726,7 @@ impl Rule {
                 "let the held work go on first, or wait only for the work that is not held (`font_downloads.join_list()`): the test's thread waits for a thread that waits for the test"
             }
             Rule::UnheldAnswer => {
-                "set `hold_answers = true` before the save or the pick that starts the comparison, and take the answer with `wait_for_checks` after the assertion: the thread can answer first"
+                "set `hold_answers = true` before the save or the pick that starts the comparison, make the assertion before the next frame, and then take the answer with `wait_for_checks`: the thread can answer first"
             }
             Rule::WrittenId => {
                 "give the object an id other than 1, and call `d.fix_next_id()` after the last `insert`, or `d.raise_next_id(10_000)` on the new document, so that no other object gets its id"
@@ -707,6 +755,9 @@ impl Rule {
             Rule::PrivateGuides => {
                 "compare the labels and the lines that `overlays(&cx)` returns; it can take the place of `snap.guides()`, or stand next to it"
             }
+            Rule::CountedRows => {
+                "let the compiler count the rows, with `; _]` in the type of a local or a slice (`const ROWS: &[Row] = &[…]`): two changes that each add a row merge into a list that does not compile"
+            }
             Rule::NameScanInLoop => {
                 "keep the names in a `HashSet` next to the list, or their places in a `HashMap`, filled before the loop: a file with many names makes the loop take the square of their number. If the list stays short, say what limits it in an allow comment"
             }
@@ -717,7 +768,7 @@ impl Rule {
     }
 
     fn from_id(id: &str) -> Option<Rule> {
-        Rule::ALL.into_iter().find(|r| r.id() == id)
+        Rule::ALL.iter().copied().find(|r| r.id() == id)
     }
 }
 
@@ -765,15 +816,16 @@ impl Hit {
 
 /// What the rules need beyond the file: asserting helper names by crate, the variables CI sets, the
 /// `cfg` predicates each file's module inherits from the `mod` declarations above it, by module the
-/// titles of the collapsible sections with whether each starts open, the parameters each command
-/// lists, and by crate the limits of a thread with the functions that work on another one.
+/// titles of the collapsible sections with whether each starts open, the parameters that commands and
+/// effects take with the functions of other files that run a command, and by crate the limits of a
+/// thread with the functions that work on another one.
 #[derive(Default)]
 pub struct Ctx {
     pub helpers: HashMap<String, HashSet<String>>,
     pub ci_env: HashSet<String>,
     pub module_cfgs: HashMap<String, Vec<String>>,
     pub sections: HashMap<String, HashMap<String, Option<bool>>>,
-    pub params: HashMap<String, BTreeSet<String>>,
+    pub params: command_params::Known,
     pub threads: thread_limit::Threads,
 }
 
@@ -864,7 +916,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let sources = read_all(root, &files)?;
         let overrides = with_root_routes(path_overrides(sources.iter().map(|(p, s)| (p.as_str(), s.as_str()))), &files);
         let module_cfgs = module_cfgs(&files, &read_work, &overrides);
-        let params = command_params::listed(&sources);
+        let params = command_params::Known::of(&sources, &sources, &|path| command_reads::source_of(&sources, path));
         let (sections, threads) = (section_name::titles(&sources), thread_limit::threads(&sources));
         let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections, params, threads };
         let hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
@@ -875,7 +927,10 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let changed = changed_lines(root, &base)?;
     let changed: BTreeMap<String, Option<BTreeSet<usize>>> = changed.into_iter().filter(|(p, _)| is_scanned(p)).collect();
     let crates: BTreeSet<String> = changed.keys().map(|p| crate_of(p)).chain([TESTKIT.to_owned()]).collect();
-    let helper_files: Vec<String> = files.iter().filter(|p| crates.contains(&crate_of(p))).cloned().collect();
+    let engine_tests = crates.iter().any(|c| c.starts_with(ENGINE_TEST_CRATES));
+    let interface_tests = crates.contains(INTERFACE_TEST_CRATE);
+    let shared = |p: &str| (engine_tests && is_engine_test_helper(p)) || (interface_tests && crate_of(p) == INTERFACE_CRATE);
+    let helper_files: Vec<String> = files.iter().filter(|p| crates.contains(&crate_of(p)) || shared(p)).cloned().collect();
     let present: Vec<String> = changed.keys().filter(|p| root.join(p).is_file()).cloned().collect();
     // Files that load a module through `#[path]`, found with `git grep` (untracked files included)
     // instead of reading the tree, and the target roots beside a shared `tests/<dir>/mod.rs`.
@@ -902,9 +957,12 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         module_cfgs.insert(path.clone(), vec!["any()".to_owned()]);
     }
     let beside = read_all(root, &helper_files)?;
-    // A test of any crate can run a command, so the commands are read wherever the change is.
-    let commands: Vec<String> = files.iter().filter(|p| command_specs::declares(p)).cloned().collect();
-    let params = command_params::listed(&read_all(root, &commands)?);
+    let sources = read_all(root, &present)?;
+    // A test of any crate can run a command, so the commands and the effects are read wherever the change is.
+    // A test of the app can also run a command of the app.
+    let declares = |p: &str| command_specs::declares(p) || effect_params::declares(p) || p == crate::ui_commands::MIRROR;
+    let declaring: Vec<String> = files.iter().filter(|p| declares(p)).cloned().collect();
+    let params = command_params::Known::of(&read_all(root, &declaring)?, &sources, &read_work);
     let (sections, threads) = (section_name::titles(&beside), thread_limit::threads(&beside));
     let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections, params, threads };
     // The gates the parent declarations gave at the base: a parent edit counts against a child's
@@ -929,7 +987,6 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
             || lost.get(path).is_some_and(|parents| parents.iter().any(|p| changed.contains_key(p)))
     };
     let (mut counted, mut older) = (vec![], 0usize);
-    let sources = read_all(root, &present)?;
     let hits = parallel::map(&sources, |(path, src)| lint_file(path, src, &ctx));
     for ((path, src), hits) in sources.into_iter().zip(hits) {
         let parent_changed = route_changed(&path);
@@ -1176,7 +1233,7 @@ fn report(hits: &[Hit], files: usize) -> String {
         *by_crate.entry(crate_of(&h.path)).or_default().entry(h.rule).or_default() += 1;
     }
     let mut out = format!("test-lint --all: {} hit(s) in {files} Rust file(s)\n\nby rule:\n", hits.len());
-    for rule in Rule::ALL {
+    for &rule in Rule::ALL {
         out += &format!("  {:<22} {}\n", rule.id(), hits.iter().filter(|h| h.rule == rule).count());
     }
     out += "\nby crate:\n";
@@ -2456,7 +2513,7 @@ fn split_args(m: &[u8], from: usize, to: usize) -> Vec<(usize, usize)> {
         if ch == b'|'
             && depth == 0
             && angles.is_empty()
-            && matches!(norm_words(&m[start..j]).as_str(), "" | "move" | "async" | "async move")
+            && matches!(norm_words(without_leading_attributes(&m[start..j])).as_str(), "" | "move" | "async" | "async move")
             && let Some(end) = closure_params_end(m, j, to)
         {
             params_end = Some(end);
@@ -2482,6 +2539,18 @@ fn split_args(m: &[u8], from: usize, to: usize) -> Vec<(usize, usize)> {
         out.push((start, to));
     }
     out
+}
+
+/// `text` (masked) after the `#[…]` attributes at its start.
+fn without_leading_attributes(mut text: &[u8]) -> &[u8] {
+    while let Some(after) = text.trim_ascii_start().strip_prefix(b"#").map(<[u8]>::trim_ascii_start) {
+        if after.first() != Some(&b'[') {
+            break;
+        }
+        let Some(close) = matching(after, 0) else { break };
+        text = &after[close + 1..];
+    }
+    text
 }
 
 /// Whether a `<` after `before` opens generic arguments: a turbofish (`f::<A, B>`) or a qualified
@@ -2775,8 +2844,9 @@ fn checks_itself(m: &[u8], from: usize, to: usize) -> bool {
     contains(body, b"panic!") || rejects(body) || macro_calls(m, from, to).iter().any(|c| is_assert_macro(&c.name))
 }
 
-/// `tests.rs`, `tests_*.rs`, `*_tests.rs`, files in a `tests` or `benches` folder, and
-/// `crates/testkit`.
+/// `tests.rs`, `tests_*.rs`, `*_tests.rs`, files in a `tests` or `benches` folder,
+/// `crates/testkit`, the engine's test crates with their helpers ([`ENGINE_TEST_CRATES`]), and the
+/// interface's test crate and harness ([`INTERFACE_TEST_CRATE`], [`INTERFACE_HARNESS`]).
 fn is_test_file(path: &str) -> bool {
     let mut parts = path.split('/').rev();
     let file = parts.next().unwrap_or_default();
@@ -2785,6 +2855,9 @@ fn is_test_file(path: &str) -> bool {
         || file.ends_with("_tests.rs")
         || parts.any(|d| d == "tests" || d == "benches")
         || path.starts_with("crates/testkit/")
+        || path.starts_with(ENGINE_TEST_CRATES)
+        || path.starts_with(INTERFACE_HARNESS)
+        || crate_of(path) == INTERFACE_TEST_CRATE
 }
 
 /// Whether a `cfg` predicate holds only in test builds: `test`, or an `all(…)` with such a
@@ -2856,11 +2929,32 @@ type Def = (String, bool, Vec<String>);
 /// also gets an entry under its path ([`helpers_for`]): a call in a top-level test reaches the
 /// function of that name the file defines only when all its definitions are at the file's top
 /// level and the file does not call that name with a path. Other names keep the crate's verdict.
+/// An engine test crate also reaches the helpers of the files it includes, and those of
+/// [`ENGINE_TEST_SUPPORT`] that have the name of none of its own; [`INTERFACE_TEST_CRATE`] does the
+/// same with those of [`INTERFACE_HARNESS`].
 pub fn asserting_helpers(files: &[(String, String)]) -> HashMap<String, HashSet<String>> {
     let mut defs: HashMap<String, Vec<Def>> = HashMap::new();
+    let sources: HashMap<&str, &str> = files.iter().map(|(path, src)| (path.as_str(), src.as_str())).collect();
     // Each file's path, its definitions, and the names its own definitions decide.
     let by_file: Vec<(&str, Vec<Def>, HashSet<String>)> = parallel::map(files, |(path, src)| {
-        let m = mask(src);
+        let mut m = mask(src);
+        if path.starts_with(ENGINE_TEST_CRATES) || crate_of(path) == INTERFACE_TEST_CRATE {
+            // Scan included helpers at the same brace depth as the include.
+            let mut expanded = String::new();
+            let mut copied = 0;
+            for (start, end, included) in included_files(path, src, &m) {
+                if let Some(text) = sources.get(included.as_str()) {
+                    expanded.push_str(&src[copied..start]);
+                    expanded.push_str(text);
+                    expanded.push('\n');
+                    copied = end;
+                }
+            }
+            if copied != 0 {
+                expanded.push_str(&src[copied..]);
+                m = mask(&expanded);
+            }
+        }
         let regions = test_regions(path, &m, &tests_in(&m));
         let depths = brace_depths(&m);
         let mut nested = HashSet::new();
@@ -2890,9 +2984,22 @@ pub fn asserting_helpers(files: &[(String, String)]) -> HashMap<String, HashSet<
     // `wait_until` panics when a wait takes too long, which checks nothing about the result.
     let mut testkit = defs.get(TESTKIT).cloned().unwrap_or_default();
     testkit.retain(|(name, ..)| name != "wait_until");
+    let engine = defs.get(ENGINE_TEST_SUPPORT).cloned().unwrap_or_default();
+    let harness: Vec<Def> =
+        by_file.iter().filter(|(path, ..)| path.starts_with(INTERFACE_HARNESS)).flat_map(|(_, own, _)| own.iter().cloned()).collect();
     let mut out: HashMap<String, HashSet<String>> = defs
         .iter()
-        .map(|(krate, own)| (krate.clone(), checking(HashSet::new(), own.iter().chain(if krate == TESTKIT { &[][..] } else { &testkit[..] }))))
+        .map(|(krate, own)| {
+            let testkit = if krate == TESTKIT { &[][..] } else { &testkit[..] };
+            let shared = match krate.as_str() {
+                INTERFACE_TEST_CRATE => &harness[..],
+                k if k.starts_with(ENGINE_TEST_CRATES) => &engine[..],
+                _ => &[][..],
+            };
+            let names: HashSet<&str> = own.iter().map(|d| d.0.as_str()).collect();
+            let shared = shared.iter().filter(|d| !names.contains(d.0.as_str()));
+            (krate.clone(), checking(HashSet::new(), own.iter().chain(testkit).chain(shared)))
+        })
         .collect();
     for (path, own, names) in by_file {
         if names.is_empty() {
@@ -2985,6 +3092,60 @@ fn brace_depths(m: &[u8]) -> Vec<usize> {
 
 /// The crate whose test helpers every crate can call.
 const TESTKIT: &str = "crates/testkit";
+
+/// The start of the paths of the crates that hold only the engine's tests
+/// (`crates/engine-tests-*`) and of the crate with the helpers they share
+/// (`crates/engine-test-support`).
+const ENGINE_TEST_CRATES: &str = "crates/engine-test";
+
+/// The crate whose helpers every engine test crate can call.
+const ENGINE_TEST_SUPPORT: &str = "crates/engine-test-support";
+
+/// Whether an engine test crate can use helpers of the file at `path`: it is in
+/// [`ENGINE_TEST_SUPPORT`], or in the folder of the files that the engine and those crates both
+/// `include!`.
+fn is_engine_test_helper(path: &str) -> bool {
+    crate_of(path) == ENGINE_TEST_SUPPORT || path.starts_with("crates/engine/src/tests/support/")
+}
+
+/// The crate that holds only tests of the interface.
+const INTERFACE_TEST_CRATE: &str = "crates/ui-egui-tests";
+
+/// The start of the paths of the harness that the interface's own tests and [`INTERFACE_TEST_CRATE`]
+/// use (`testing.rs` and the files in `testing`).
+const INTERFACE_HARNESS: &str = "crates/ui-egui/src/testing";
+
+/// The crate whose tests are also in [`INTERFACE_TEST_CRATE`], at the same paths. Its files are read
+/// with a change to that crate: they hold the harness, the helpers both `include!`, and the panels
+/// that the tests drive.
+const INTERFACE_CRATE: &str = "crates/ui-egui";
+
+/// The line ranges and target paths of standalone `include!` calls.
+fn included_files(path: &str, src: &str, m: &[u8]) -> Vec<(usize, usize, String)> {
+    let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+    let mut offset = 0;
+    src.split_inclusive('\n')
+        .filter_map(|line| {
+            let start = offset;
+            offset += line.len();
+            let trimmed = line.trim_start();
+            let at = start + line.len() - trimmed.len();
+            let file = trimmed.trim_end().strip_prefix("include!(\"")?.strip_suffix("\");")?;
+            if !m[at..].starts_with(b"include!(") {
+                return None;
+            }
+            let mut parts: Vec<&str> = folder.split('/').collect();
+            for part in file.split('/') {
+                if part == ".." {
+                    parts.pop();
+                } else {
+                    parts.push(part);
+                }
+            }
+            Some((start, offset, parts.join("/")))
+        })
+        .collect()
+}
 
 /// `known` and the names among `defs` that check something, directly or through another of
 /// `defs` or a name of `known`. Calls do not say which of several functions with one name they
@@ -3131,6 +3292,8 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(render_origin::hits(&file));
     hits.extend(value_skip::hits(&file));
     hits.extend(fitted_bounds::hits(&file));
+    hits.extend(exact_rounding::hits(&file));
+    hits.extend(unseen_move::hits(&file));
     hits.extend(cache_key::hits(&file));
     hits.extend(command_params::hits(&file, &ctx.params));
     hits.extend(session_fonts::hits(&file));
@@ -3146,6 +3309,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(fixed_bytes::hits(&file));
     hits.extend(dropped_parse::hits(&file));
     hits.extend(message_borrow::hits(&file));
+    hits.extend(double_borrow::hits(&file));
     hits.extend(dropped_frame::hits(&file));
     hits.extend(held_wait::hits(&file));
     hits.extend(unheld_answer::hits(&file));
@@ -3158,6 +3322,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(unpainted_bounds::hits(&file));
     hits.extend(thread_limit::hits(&file, &ctx.threads));
     hits.extend(private_guides::hits(&file));
+    hits.extend(counted_rows::hits(&file, inherited_cfgs));
     hits.extend(name_scan::hits(&file, inherited_cfgs));
     hits.extend(paired_search::hits(&file, inherited_cfgs));
     let allows = allows(src, &file.m);
@@ -3332,7 +3497,7 @@ fn test_hits(file: &File, t: &TestFn, ctx: &Ctx) -> Vec<Hit> {
     let should_panic = should_panic_attr(m, t.attr, t.fn_at);
     let diagnostic = ignored_with_reason(file, t.attr, t.fn_at) && prints(m, t.open, t.close);
     let v = View { file, t, asserts, delegates, checks, should_panic, diagnostic };
-    let mut hits = all_unguarded(&v);
+    let mut hits = all_unguarded(&v, ctx);
     hits.extend(self_compare(&v));
     hits.extend(early_returns(&v));
     hits.extend(env_gates(&v, ctx));
@@ -3622,11 +3787,16 @@ const PLAIN_ASSERTS: &[&str] = &["assert", "debug_assert", "prop_assert"];
 /// Calls whose result says how many items a collection has.
 const SIZE_CHECKS: &[&str] = &[".len()", ".is_empty()", ".count()", ".first()", ".any(", ".next()", ".last()"];
 
-/// A size check of a plain local: its name, where its operand ends, where the local is read, and
-/// the count it is compared with ([`compared_count`]).
-type SizeCheck = (String, usize, usize, Option<(String, bool)>);
+/// A size check of a plain local: its name, where its operand ends, where the local is read, the
+/// count it is compared with ([`compared_count`]), and whether it is known to hold for an empty
+/// local too ([`subset::holds_when_empty`], read only in a test with a set relation).
+type SizeCheck = (String, usize, usize, Option<(String, bool)>, bool);
 
-fn all_unguarded(v: &View) -> Vec<Hit> {
+fn all_unguarded(v: &View, ctx: &Ctx) -> Vec<Hit> {
+    // A size check of something other than a plain local (`report.rows.len()`) guards every `.all(…)`
+    // of the test. For a set relation it counts only when it is about the set.
+    let relations = v.asserts.iter().any(|a| PLAIN_ASSERTS.contains(&a.name.as_str()) && !subset::sites(&v.first_arg(a)).is_empty());
+    let mut others: Vec<String> = vec![];
     let mut body = v.body_without_messages();
     strip_all_predicates(&mut body);
     let locals = bindings(&body);
@@ -3636,7 +3806,9 @@ fn all_unguarded(v: &View) -> Vec<Hit> {
     // iterator an item (`.windows(2)` needs two).
     // Each also keeps where the local is read, for a check in the assertion that holds `.all(…)`.
     let mut direct: Vec<SizeCheck> = vec![];
-    let checked = v.asserts.iter().any(|a| {
+    let mut checked = false;
+    let stopped = v.asserts.iter().any(|a| {
+        let passes_empty = |read: &str| relations && subset::holds_when_empty(a, &body, v.t.open, read);
         a.args.iter().take(guard_arg_count(&a.name)).any(|&(from, to)| {
             let (from, to) = (from - v.t.open, to - v.t.open);
             let text = norm(&body[from..to]);
@@ -3680,33 +3852,54 @@ fn all_unguarded(v: &View) -> Vec<Hit> {
                         // The comparison reads the whole grouped expression (`(xs).len() == 2`).
                         let whole = format!("{}{g}", &head[outer..]);
                         let count = compared_count(a, &body, v.t.open, (&text[..outer], &text[i + g.len()..]), &whole, false);
-                        direct.push((receiver.to_owned(), to, read_at, count));
+                        direct.push((receiver.to_owned(), to, read_at, count, passes_empty(&whole)));
                     }
-                    !plain
+                    if !plain && relations {
+                        let start = receiver_start(head.as_bytes(), head.len());
+                        // The scan stops at the turbofish of a call (`rows::<u32>().len()`).
+                        let turbofish = head[start..].starts_with('(') && head[..start].ends_with('>');
+                        let read = if turbofish { head } else { &head[start..] };
+                        if !passes_empty(&format!("{read}{g}")) {
+                            others.push(read.to_owned());
+                        }
+                    }
+                    checked |= !plain;
+                    !plain && !relations
                 })
             });
             // A saved count (`let n = xs.len(); assert_eq!(n, 2);`) guards `xs` like a direct check.
             for (source, name, p, exact) in counted_locals(&body, &locals, from, to) {
                 let around = (norm(&body[from..p]), norm(&body[p + name.len()..to]));
                 let count = compared_count(a, &body, v.t.open, (&around.0, &around.1), &name, exact);
-                direct.push((source, to, p, count));
+                // Whether a saved `bool` stands for an item or for none is not known.
+                direct.push((source, to, p, count, exact && passes_empty(&name)));
             }
             other
         })
     });
-    let sizes = Sizes { file: &v.file.m, consts: OnceCell::new(), src: v.file.src, open: v.t.open, cond: RefCell::default() };
-    if checked {
+    let mut gates: Vec<String> = cfgs_at(&v.file.cfgs, v.t.open).into_iter().map(|(pred, ..)| norm(&mask(&pred))).collect();
+    gates.extend(ctx.module_cfgs.get(v.file.path).into_iter().flatten().map(|pred| norm(&mask(pred))));
+    let sizes = Sizes { file: &v.file.m, consts: OnceCell::new(), src: v.file.src, open: v.t.open, gates, cond: RefCell::default() };
+    if stopped {
         return vec![];
+    }
+    others.extend(panicking_first_receivers(&body));
+    let members = subset::members(v);
+    // The test before a set relation. A failure message runs only when its assertion has failed, so
+    // what it takes out of the set (`assert!(xs.insert(1), "{:?}", take(&mut xs))`) does not count.
+    // An argument of another macro (`assert_matches!(…)`) can be one that it checks.
+    let mut unmessaged = v.file.m[v.t.open..v.t.close].to_vec();
+    for a in v.asserts.iter().filter(|a| guard_arg_count(&a.name) > 0) {
+        for &(from, to) in a.args.iter().skip(guard_arg_count(&a.name)) {
+            blank(&mut unmessaged, from - v.t.open, to - v.t.open);
+        }
     }
     v.asserts
         .iter()
         .filter(|a| PLAIN_ASSERTS.contains(&a.name.as_str()))
-        .filter(|a| {
+        .filter_map(|a| {
             let at = a.at - v.t.open;
             let (any_item, item_roots) = first_item_guard(&body, &sizes, at);
-            if any_item {
-                return false;
-            }
             let end = a.args.last().map_or(at, |&(_, to)| to - v.t.open);
             let cond = v.first_arg(a);
             // The body offset of each byte of `cond`, which has no whitespace.
@@ -3735,14 +3928,15 @@ fn all_unguarded(v: &View) -> Vec<Hit> {
             // A size check guards an `.all(…)` over the same local when it gives enough items. A check
             // before the assertion holds while nothing between them shrinks or replaces the local; a
             // check inside it, or after it, while nothing between the read and the `.all(…)` changes
-            // its item count at all (`xs.push(1)` included).
-            let guards = |root: Option<&str>, need: usize, call: usize| {
+            // its item count at all (`xs.push(1)` included). For a set `relation` the check must also
+            // fail for an empty set, and code of the condition before `call` counts as between them.
+            let guards = |root: Option<&str>, need: usize, call: usize, relation: bool| {
                 // An item read by a numeric index or a first-item unwrap shows that its own local has
                 // that many items (`xs[1]` shows two, enough for `.windows(2)`).
                 if root.is_some_and(|r| item_roots.iter().any(|(n, items)| n == r && *items >= need)) {
                     return true;
                 }
-                direct.iter().any(|(name, to, read_at, count)| {
+                direct.iter().filter(|(.., passes_empty)| !(relation && *passes_empty)).any(|(name, to, read_at, count, _)| {
                     // A strict bound past `usize::MAX` (`xs.len() > usize::MAX`) cannot hold, so it
                     // guards nothing.
                     let least = match count.as_ref().map(|(c, strict)| (sizes.count(c), strict)) {
@@ -3753,7 +3947,7 @@ fn all_unguarded(v: &View) -> Vec<Hit> {
                         _ => 1,
                     };
                     let unchanged = if *to < at {
-                        !may_shrink(&body[..at], name.as_bytes(), *to)
+                        !may_shrink(&body[..if relation { call } else { at }], name.as_bytes(), *to)
                     } else if *to <= end {
                         let (from, until) = if *read_at < call { (read_at + name.len(), call) } else { (call, *read_at) };
                         // A check joined to the `.all(…)` by `||` need not hold for the assertion to
@@ -3765,22 +3959,53 @@ fn all_unguarded(v: &View) -> Vec<Hit> {
                     root.is_none_or(|r| r == name) && least >= need && unchanged
                 })
             };
-            if alls.is_empty() {
-                return item_roots.is_empty() && !guards(None, 1, at);
-            }
-            !alls.iter().all(|&(root, need, call)| root.is_some() && guards(root, need, call))
-        })
-        .filter(|a| {
-            let cond = v.first_arg(a);
             let lits = a.args.first().map(|&(from, to)| literals_in(v.file.src, &v.file.m, from, to)).unwrap_or_default();
             *sizes.cond.borrow_mut() = (cond.as_ptr() as usize, cond.clone(), lits);
-            unguarded_all(&cond, &v.file.m[v.t.open..a.at], &sizes)
-        })
-        .map(|a| {
-            let mut h = v.hit(a.at, Rule::AllUnguarded, format!("{}!(…all(…)) with no length or emptiness check in the test", a.name));
+            let test_body = &v.file.m[v.t.open..a.at];
+            let all = !checked
+                && !any_item
+                && !alls.iter().all(|&(root, need, call)| root.is_some() && guards(root, need, call, false))
+                && unguarded_all(&cond, test_body, &sizes);
+            // An assertion about an item of a local (`xs.contains(&x)`) shows one when it always runs
+            // and nothing between it and the relation at `call` may remove it.
+            let has_member = |source: &str, call: usize| {
+                members.iter().any(|(name, from, read)| {
+                    name == source
+                        && subset::same_local(&body, name, *from, at)
+                        && if *read < call {
+                            (*from == at || subset::always_runs(&body[..at], *from, name)) && !may_shrink(&body[..call], name.as_bytes(), *read)
+                        } else {
+                            // A `return` before a later assertion can end the test without it.
+                            (*from == at || (subset::always_runs(&body, *from, name) && words(&body, b"return", end, *from).is_empty()))
+                                && !may_change(&body[..*read], name.as_bytes(), call, false)
+                        }
+                })
+            };
+            // An item of another collection (`rows()[0]`) shows nothing about the set, so `any_item`
+            // guards `.all(…)` only, and a check of `others` counts when it is about a source of the set.
+            let shown = |set: &str, call: usize| {
+                let test_body = &unmessaged[..at];
+                let sources = subset::sources(set, test_body);
+                // The condition may take the items out of the set before the relation reads it.
+                let kept = !plain_local(set) || !may_shrink(&body[..call], set.as_bytes(), at);
+                (kept && !may_be_empty(set, 1, test_body, &sizes))
+                    || others.iter().any(|other| subset::is_about(other, &sources))
+                    || sources.iter().any(|source| {
+                        (kept && subset::has_item(source, test_body, &sizes))
+                            || ((kept || source == set) && (has_member(source, call) || (plain_local(source) && guards(Some(source), 1, call, true))))
+                    })
+            };
+            let what = if all {
+                "…all(…)"
+            } else if subset::sites(&cond).into_iter().any(|(i, set)| !shown(set, offsets.get(i).copied().unwrap_or(at))) {
+                "a subset check"
+            } else {
+                return None;
+            };
+            let mut h = v.hit(a.at, Rule::AllUnguarded, format!("{}!({what}) with no length or emptiness check in the test", a.name));
             h.first = v.file.lines.of(v.t.attr);
             h.last = v.file.lines.of(v.t.close);
-            h
+            Some(h)
         })
         .collect()
 }
@@ -4383,12 +4608,19 @@ fn callee_path(head: &[u8]) -> Option<CalleePath<'_>> {
 /// Whether the source of the `for … in <source>` head `head` yields at least one item, for an
 /// integer range with literal bounds (`0..3` and `0..=0` do, `0..0` and `5..=4` do not) or an array
 /// literal (`[a, b]` and `[x; 2]` do, `[]` and `[x; 0]` do not). `None` for any other source.
+/// Also `None` for an array whose elements can all be left out by a `cfg`.
 fn literal_source_yields(head: &[u8]) -> Option<bool> {
-    literal_source_count(head).map(|count| count > 0)
+    match literal_source_counts(head)? {
+        (1.., _) => Some(true),
+        (0, 0) => Some(false),
+        _ => None,
+    }
 }
 
-/// Exact literal iteration count, saturated at the addressable size.
-fn literal_source_count(head: &[u8]) -> Option<usize> {
+/// The fewest and the most iterations over a literal source, saturated at the addressable size. They differ
+/// for an array with elements that a `cfg` leaves out of some builds ([`list_lens`]).
+fn literal_source_counts(head: &[u8]) -> Option<(usize, usize)> {
+    let exact = |count: usize| (count, count);
     let &kw = words(head, b"in", 3, head.len()).first()?;
     // Keep keyword boundaries inside arrays, including `async move` closures.
     let mut source = norm_words(&head[kw + 2..]);
@@ -4405,17 +4637,17 @@ fn literal_source_count(head: &[u8]) -> Option<usize> {
     if source.starts_with('[') && matching(source.as_bytes(), 0) == Some(source.len() - 1) {
         let items = &source[1..source.len() - 1];
         return match top_level_at(items, ";").first() {
-            Some(&semi) => integer_literal(&items[semi + 1..]).map(|n| usize::try_from(n.max(0)).unwrap_or(usize::MAX)),
-            None => Some(split_args(items.as_bytes(), 0, items.len()).len()),
+            Some(&semi) => integer_literal(&items[semi + 1..]).map(|n| exact(usize::try_from(n.max(0)).unwrap_or(usize::MAX))),
+            None => Some(list_lens(items.as_bytes(), &[])),
         };
     }
     if let Some((low, high)) = source.split_once("..=") {
         return integer_literal(low)
             .zip(integer_literal(high))
-            .map(|(low, high)| usize::try_from(high.saturating_sub(low).saturating_add(1).max(0)).unwrap_or(usize::MAX));
+            .map(|(low, high)| exact(usize::try_from(high.saturating_sub(low).saturating_add(1).max(0)).unwrap_or(usize::MAX)));
     }
     let (low, high) = source.split_once("..")?;
-    integer_literal(low).zip(integer_literal(high)).map(|(low, high)| usize::try_from(high.saturating_sub(low).max(0)).unwrap_or(usize::MAX))
+    integer_literal(low).zip(integer_literal(high)).map(|(low, high)| exact(usize::try_from(high.saturating_sub(low).max(0)).unwrap_or(usize::MAX)))
 }
 
 /// Where the name of a call whose `(` is at `open` ends: right before the `(`, or before the
@@ -6633,20 +6865,21 @@ fn first_item_guard(body: &[u8], sizes: &Sizes, until: usize) -> (bool, Vec<(Str
         };
         add(&compact[..at], items);
     }
-    (any || panicking_first_binding(body), roots)
+    (any || !panicking_first_receivers(body).is_empty(), roots)
 }
 
-/// Whether a `let Some(…) = ….first() else { panic!(…) }` binding checks for an item.
-fn panicking_first_binding(body: &[u8]) -> bool {
-    words(body, b"let", 0, body.len()).into_iter().any(|at| {
+/// What each `let Some(…) = ….first() else { panic!(…) }` binding, which checks for an item, reads.
+fn panicking_first_receivers(body: &[u8]) -> Vec<String> {
+    let receiver = |at: usize| {
         let rest = &body[at + 3..];
-        let Some(otherwise) = words(rest, b"else", 0, rest.len()).first().copied() else { return false };
+        let otherwise = words(rest, b"else", 0, rest.len()).first().copied()?;
         let binding = norm(&rest[..otherwise]);
-        let Some(close) = binding.strip_prefix("Some(").and_then(|_| matching(binding.as_bytes(), 4)) else { return false };
-        let Some(value) = binding[close + 1..].strip_prefix('=') else { return false };
-        let first = value.ends_with(".first()") || value.ends_with(".next()");
-        first && !value.contains([';', '{', '}']) && norm(&rest[otherwise + 4..]).starts_with("{panic!(")
-    })
+        let close = binding.strip_prefix("Some(").and_then(|_| matching(binding.as_bytes(), 4))?;
+        let value = binding[close + 1..].strip_prefix('=')?;
+        let first = value.strip_suffix(".first()").or_else(|| value.strip_suffix(".next()"))?;
+        (!first.contains([';', '{', '}']) && norm(&rest[otherwise + 4..]).starts_with("{panic!(")).then(|| first.to_owned())
+    };
+    words(body, b"let", 0, body.len()).into_iter().filter_map(receiver).collect()
 }
 
 /// Whether a (masked, whitespace-free) condition holds an `.all(…)` that an empty collection would
@@ -6654,24 +6887,33 @@ fn panicking_first_binding(body: &[u8]) -> bool {
 /// negations or `!=` comparisons joined only by `&&`), and a collection the test shows cannot be
 /// empty ([`least_items`]).
 fn unguarded_all(cond: &str, body: &[u8], sizes: &Sizes) -> bool {
-    all_with_polarity(cond, true, body, sizes)
+    let mut operands = vec![];
+    boolean_operands(cond, true, 0, &mut operands);
+    operands.into_iter().any(|(positive, _, op)| positive && positive_all(op, body, sizes))
 }
 
-/// Tracks negation through boolean operands and comparisons with `false`.
-fn all_with_polarity(cond: &str, positive: bool, body: &[u8], sizes: &Sizes) -> bool {
+/// The operands that `&&` and `||` join in `cond`, which starts at `at` of the whole condition, each
+/// with whether it has to hold (tracking negation and comparisons with `true` and `false`) and where
+/// it starts.
+fn boolean_operands<'a>(cond: &'a str, positive: bool, at: usize, out: &mut Vec<(bool, usize, &'a str)>) {
     if cond.starts_with('(') && matching(cond.as_bytes(), 0) == Some(cond.len() - 1) {
-        return all_with_polarity(&cond[1..cond.len() - 1], positive, body, sizes);
+        boolean_operands(&cond[1..cond.len() - 1], positive, at + 1, out);
+    } else if let Some(split) = boolean_split(cond) {
+        boolean_operands(&cond[..split], positive, at, out);
+        boolean_operands(&cond[split + 2..], positive, at + split + 2, out);
+    } else if let Some(expr) = cond.strip_suffix("==true") {
+        boolean_operands(expr, positive, at, out);
+    } else if let Some(expr) = cond.strip_prefix("true==") {
+        boolean_operands(expr, positive, at + "true==".len(), out);
+    } else if let Some(expr) = cond.strip_suffix("==false") {
+        boolean_operands(expr, !positive, at, out);
+    } else if let Some(expr) = cond.strip_prefix("false==") {
+        boolean_operands(expr, !positive, at + "false==".len(), out);
+    } else if let Some(expr) = cond.strip_prefix('!') {
+        boolean_operands(expr, !positive, at + 1, out);
+    } else {
+        out.push((positive, at, cond));
     }
-    if let Some(at) = boolean_split(cond) {
-        return all_with_polarity(&cond[..at], positive, body, sizes) || all_with_polarity(&cond[at + 2..], positive, body, sizes);
-    }
-    if let Some(expr) = cond.strip_suffix("==false").or_else(|| cond.strip_prefix("false==")) {
-        return all_with_polarity(expr, !positive, body, sizes);
-    }
-    if let Some(expr) = cond.strip_prefix('!') {
-        return all_with_polarity(expr, !positive, body, sizes);
-    }
-    positive && positive_all(cond, body, sizes)
 }
 
 /// Finds a boolean operator outside parentheses, brackets and braces.
@@ -6694,11 +6936,17 @@ fn positive_all(cond: &str, test_body: &[u8], sizes: &Sizes) -> bool {
         let body = arg.strip_prefix('|').and_then(|r| r.split_once('|')).map_or(arg, |(_, body)| body);
         let none_match = not_equal_conjunction(body);
         let (receiver, need) = receiver_need(&cond[..i], sizes);
-        // A parenthesized range of literals or constants: `(0..3).all(…)`.
-        let range = if receiver.starts_with('(') { expr_len(receiver, sizes, "") } else { 0 };
-        let known = least_items(receiver, test_body, sizes).max(range);
-        !none_match && known < need && !(need == 1 && (pinned_source(receiver, test_body, sizes) || fixed_table_call(receiver, test_body, sizes)))
+        !none_match && may_be_empty(receiver, need, test_body, sizes)
     })
+}
+
+/// Whether the test does not show that `receiver`, a collection without its iterator method, has the
+/// `need` items that a check of every item needs to read one.
+fn may_be_empty(receiver: &str, need: usize, test_body: &[u8], sizes: &Sizes) -> bool {
+    // A parenthesized range of literals or constants: `(0..3).all(…)`.
+    let range = if receiver.starts_with('(') { expr_len(receiver, sizes, "") } else { 0 };
+    let known = least_items(receiver, test_body, sizes).max(range);
+    known < need && !(need == 1 && (pinned_source(receiver, test_body, sizes) || fixed_table_call(receiver, test_body, sizes)))
 }
 
 /// Whether an earlier equality assertion compares what `receiver` is made from with a non-empty
@@ -7283,8 +7531,9 @@ fn derived_locals(receiver: &str, body: &[u8]) -> Vec<(String, usize)> {
 }
 
 /// The length a `const` or `static` item of the file declares for a plain name
-/// (`const NAME: [T; N]`), taking the smallest length across all declarations of that name,
-/// or 0 when any declaration has an unknown or non-array type.
+/// (`const NAME: [T; N]`), or the length of the literal of `const NAME: &[T] = &[…]`, taking the
+/// smallest length across all declarations of that name, or 0 when any declaration has an unknown
+/// length or another type.
 fn item_len(receiver: &str, sizes: &Sizes) -> usize {
     let name = array_receiver(receiver);
     if !plain_local(name) {
@@ -7301,11 +7550,20 @@ fn item_len(receiver: &str, sizes: &Sizes) -> usize {
         }
         let colon = skip_ws(file, at + name.len());
         let ty = skip_ws(file, colon + 1);
-        if file.get(colon) != Some(&b':') || file.get(ty) != Some(&b'[') {
+        if file.get(colon) != Some(&b':') {
             return 0;
         }
-        let Some(close) = matching(file, ty) else { return 0 };
-        let count = repeat_count(&file[ty + 1..close], sizes).unwrap_or(0);
+        let count = match file.get(ty) {
+            Some(b'[') => {
+                let Some(close) = matching(file, ty) else { return 0 };
+                repeat_count(&file[ty + 1..close], sizes).unwrap_or(0)
+            }
+            Some(b'&') => {
+                let item = norm(&file[ty..statement_end(file, ty)]);
+                item.split_once("=&").map_or(0, |(_, value)| expr_len(value, sizes, ""))
+            }
+            _ => return 0,
+        };
         len = Some(len.map_or(count, |n: usize| n.min(count)));
     }
     len.unwrap_or(0)
@@ -7401,8 +7659,21 @@ fn collection_operand(operand: &str) -> &str {
     operand.strip_suffix(".as_slice()").or_else(|| operand.strip_suffix("[..]")).unwrap_or(operand)
 }
 
-/// The length of an operand that is wholly an array literal or `vec![…]`, else 0.
+/// Where the argument list of a collection's `from` or `from_iter` opens in the expression `e`, which
+/// starts with that call: `BTreeSet::from([1, 2])`.
+fn built_from(e: &str) -> Option<usize> {
+    let at = e.find("::from")?;
+    let after = &e[at + "::from".len()..];
+    let open = e.len() - after.strip_prefix("_iter").unwrap_or(after).len();
+    (e.as_bytes().get(open) == Some(&b'(') && known_collection(&e[..at].replace("::<", "<"))).then_some(open)
+}
+
+/// The length of an operand that is wholly an array literal or `vec![…]`, one for a collection built
+/// from such a literal ([`built_from`]), else 0.
 fn literal_len(operand: &str, sizes: &Sizes) -> usize {
+    if built_from(operand).is_some() {
+        return expr_len(operand, sizes, "");
+    }
     let b = operand.strip_prefix("vec!").unwrap_or(operand).as_bytes();
     if b.first() == Some(&b'[') && matching(b, 0) == Some(b.len() - 1) { array_len(&b[1..b.len() - 1], sizes) } else { 0 }
 }
@@ -7487,8 +7758,8 @@ fn open_at_end(body: &[u8], at: usize) -> bool {
 }
 
 /// For a `let` at `at` that binds `name` (allowing `mut`): the fewest items its array type
-/// annotation gives (which decides when there is one), else its initializer gives ([`expr_len`]),
-/// and where the statement ends. `None` for a binding of another name.
+/// annotation gives (which decides when there is one, unless its length is `_`), else its
+/// initializer gives ([`expr_len`]), and where the statement ends. `None` for a binding of another name.
 fn array_binding(body: &[u8], at: usize, name: &[u8], sizes: &Sizes) -> Option<(usize, usize)> {
     let mut at = skip_ws(body, at + 3);
     if body[at..].starts_with(b"mut") && body.get(at + 3).is_some_and(u8::is_ascii_whitespace) {
@@ -7513,6 +7784,8 @@ fn array_binding(body: &[u8], at: usize, name: &[u8], sizes: &Sizes) -> Option<(
     if let Some(ty) = annotation.strip_prefix(':')
         && ty.starts_with('[')
         && matching(ty.as_bytes(), 0) == Some(ty.len() - 1)
+        // The compiler takes the length `_` from the initializer.
+        && !ty.ends_with(";_]")
     {
         return Some((repeat_count(&ty.as_bytes()[1..ty.len() - 1], sizes).unwrap_or(0), stop));
     }
@@ -7540,12 +7813,17 @@ fn statement_end(body: &[u8], from: usize) -> usize {
 /// a literal range, either followed only by methods that keep at least one item of a non-empty
 /// input (`map`, `iter`, `into_iter`, `cloned`, `copied`, `enumerate`, `rev`, `chain`, `to_vec`,
 /// `to_owned`, `clone`, and `collect` into a known collection or `step_by`, after which at least
-/// one is known). Only a final `collect` without a turbofish can use the binding's type. 0 for
-/// anything else.
+/// one is known). Only a final `collect` without a turbofish, or a final `into`, can use the
+/// binding's type. A collection built from such an expression ([`built_from`]) has one known item,
+/// since a set keeps equal items once. 0 for anything else.
 fn expr_len(e: &str, sizes: &Sizes, binding_type: &str) -> usize {
     let e = e.strip_prefix("vec!").unwrap_or(e);
     let b = e.as_bytes();
     let (mut n, mut rest) = match b.first() {
+        _ if let Some(open) = built_from(e) => {
+            let Some(close) = matching(b, open) else { return 0 };
+            (expr_len(&e[open + 1..close], sizes, "").min(1), &e[close + 1..])
+        }
         Some(b'[') => {
             let Some(close) = matching(b, 0) else { return 0 };
             (array_len(&b[1..close], sizes), &e[close + 1..])
@@ -7581,7 +7859,7 @@ fn expr_len(e: &str, sizes: &Sizes, binding_type: &str) -> usize {
         let Some(close) = matching(tail.as_bytes(), open) else { return 0 };
         match method {
             "map" | "iter" | "into_iter" | "cloned" | "copied" | "enumerate" | "rev" | "chain" | "to_vec" | "to_owned" | "clone" => {}
-            "collect" => {
+            "collect" | "into" => {
                 let target = if open > end {
                     &tail[end + 3..open - 1]
                 } else if close + 1 == tail.len() {
@@ -7621,8 +7899,8 @@ fn range_len(e: &str, sizes: &Sizes) -> usize {
     usize::try_from(len).unwrap_or(0)
 }
 
-/// The number of items in an array literal's masked contents: the count of a repetition, or the
-/// elements of a list.
+/// The fewest items an array literal has, from its masked contents: the count of a repetition, or the
+/// elements of a list that every build has ([`list_lens`]).
 fn array_len(contents: &[u8], sizes: &Sizes) -> usize {
     if let Some(count) = repeat_count(contents, sizes) {
         return count;
@@ -7630,7 +7908,51 @@ fn array_len(contents: &[u8], sizes: &Sizes) -> usize {
     if has_top_level(contents, b';') {
         return 0;
     }
-    split_args(contents, 0, contents.len()).len()
+    list_lens(contents, &sizes.gates).0
+}
+
+/// The fewest elements a list has in a test build, and a number it never has more than, from its masked
+/// contents. An element under a `cfg` that needs more than `test` is not in every build, unless the predicate
+/// is one of `held`, the predicates of the test. Of an element under `cfg(unix)` and one under
+/// `cfg(not(unix))`, each build has one.
+fn list_lens(contents: &[u8], held: &[String]) -> (usize, usize) {
+    let elements = split_args(contents, 0, contents.len());
+    let gates: Vec<String> = elements.iter().filter_map(|&(from, to)| element_cfg(&contents[from..to])).filter(|gate| !held.contains(gate)).collect();
+    let count = |pred: &str| gates.iter().filter(|gate| *gate == pred).count();
+    let distinct: BTreeSet<&String> = gates.iter().collect();
+    // Masked text has no string contents, so `target_os = "…"` does not say which system it names. A pair
+    // starts at the predicate without `not`, so no element is in two pairs.
+    let first = |pred: &&String| !pred.contains('"') && !pred.starts_with("not(");
+    let paired: usize = distinct.into_iter().filter(first).map(|pred| count(pred).min(count(&format!("not({pred})")))).sum();
+    // Both elements of a pair are never there together.
+    (elements.len() - gates.len() + paired, elements.len() - paired)
+}
+
+/// The predicate of the `cfg` that can leave the list element `element` out of a test build, without
+/// whitespace, or an empty text for several of them or a `cfg` in a `cfg_attr`.
+fn element_cfg(element: &[u8]) -> Option<String> {
+    let mut rest = element.trim_ascii();
+    let mut found: Option<String> = None;
+    let in_test = |pred: &str| cfg_expr_value(pred, &|atom| (atom == "test").then_some(true));
+    while let Some(after) = rest.strip_prefix(b"#").map(<[u8]>::trim_ascii_start) {
+        let Some(close) = matching(after, 0) else { break };
+        let attribute = after[1..close].trim_ascii();
+        let name = attribute.iter().take_while(|&&c| is_ident(c)).count();
+        let pred = match &attribute[..name] {
+            b"cfg" => Some(norm(&attribute[name..]).strip_prefix('(').and_then(|pred| pred.strip_suffix(')')).unwrap_or_default().to_owned()),
+            b"cfg_attr" if !words(attribute, b"cfg", name, attribute.len()).is_empty() => {
+                let args = attribute[name..].trim_ascii().strip_prefix(b"(").and_then(|args| args.strip_suffix(b")")).unwrap_or_default();
+                let inactive = split_args(args, 0, args.len()).first().is_some_and(|&(from, to)| in_test(&norm(&args[from..to])) == Some(false));
+                (!inactive).then(String::new)
+            }
+            _ => None,
+        };
+        if let Some(pred) = pred.filter(|pred| in_test(pred) != Some(true)) {
+            found = Some(if found.is_some() { String::new() } else { pred });
+        }
+        rest = after[close + 1..].trim_ascii_start();
+    }
+    found
 }
 
 /// The count of a repetition `[x; N]` (a literal or a `const` of the file), from its masked
@@ -7786,6 +8108,12 @@ fn may_change(body: &[u8], name: &[u8], from: usize, allow_growth: bool) -> bool
         "join",
         "keys",
         "values",
+        "is_subset",
+        "is_superset",
+        "is_disjoint",
+        "difference",
+        "intersection",
+        "union",
     ];
     const ADDING: &[&str] = &["push", "push_back", "push_front", "insert", "extend"];
     let local = std::str::from_utf8(name).is_ok_and(plain_local);
@@ -7826,7 +8154,11 @@ fn may_change(body: &[u8], name: &[u8], from: usize, allow_growth: bool) -> bool
             }
             target
         };
+        // A second `let` with a type (`let xs: Vec<_> = …`) replaces the local as `let xs = …` does.
+        let binding = prefix.strip_suffix(b"mut").map_or(prefix, <[u8]>::trim_ascii_end);
+        let rebound = after.starts_with(b":") && binding.strip_suffix(b"let").is_some_and(|head| !head.last().copied().is_some_and(is_ident));
         let assigned = plain_assign(method_call)
+            || rebound
             || destructured
             || ["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="].iter().any(|op| method_call.starts_with(op.as_bytes()));
         let called = if method_call.first() == Some(&b'.') {
@@ -7842,13 +8174,17 @@ fn may_change(body: &[u8], name: &[u8], from: usize, allow_growth: bool) -> bool
         };
         // A local that already holds a `&mut` reborrows it when passed to a function or method
         // (`std::mem::take(xs)`, `std::mem::take((xs))`), which can change it; a macro such as
-        // `assert_eq!` only reads it. The grouped argument's outer bounds find the call.
+        // `assert_eq!` and a set relation only read it. The grouped argument's outer bounds find the
+        // call.
         let outer_before = body[..start].trim_ascii_end();
         let passed = mut_ref
             && (outer_before.ends_with(b"(") || outer_before.ends_with(b","))
             && matches!(body.get(end), Some(b')' | b','))
             && enclosing_open(body, start).is_some_and(|open| {
-                body[open] == b'(' && body[..open].trim_ascii_end().last().is_some_and(|&c| is_ident(c) || matches!(c, b')' | b']' | b'}' | b'>'))
+                let callee = body[..open].trim_ascii_end();
+                body[open] == b'('
+                    && callee.last().is_some_and(|&c| is_ident(c) || matches!(c, b')' | b']' | b'}' | b'>'))
+                    && ![&b".is_subset"[..], b".is_superset", b".is_disjoint"].iter().any(|relation| callee.ends_with(relation))
             });
         assigned || borrowed || called || passed
     })
@@ -7923,6 +8259,9 @@ struct Sizes<'a> {
     /// The file's source, and the offset in it of the test body that offsets are relative to.
     src: &'a [u8],
     open: usize,
+    /// The masked `cfg` predicates of the test.
+    /// Masking string values can make an element gated for another OS count as present and suppress the lint.
+    gates: Vec<String>,
     /// The condition being checked: where its masked, whitespace-free text starts in memory, that
     /// text, and its string literals' contents in order.
     cond: RefCell<(usize, String, Vec<Vec<u8>>)>,
@@ -12839,7 +13178,7 @@ fn shared_loops(b: &[u8], from: usize, branch: usize, to: usize) -> Vec<(usize, 
                     _ => block_after(b, kw + word.len()),
                 };
                 body.and_then(|(open, close)| {
-                    let count = if word == b"for" { literal_source_count(&b[kw..open]) } else { None };
+                    let count = if word == b"for" { literal_source_counts(&b[kw..open]).map(|(_, most)| most) } else { None };
                     (open < branch
                         && branch < close
                         && open < to
@@ -16897,14 +17236,62 @@ mod tests {
             "const NAMES: [&str; 2] = [\"a\", \"b\"];\n",
             "static NAMES: [u8; N] = [0; N];\nconst N: usize = 4;\n",
             "pub(crate) static mut NAMES: [u8; 1] = [0];\n",
+            "const NAMES: &[&str] = &[\"a\"];\n",
+            "static NAMES: &'static [(&str, [u8; 2])] = &[\n    (\"a\", [0; 2]),\n];\n",
         ] {
             let src = format!("{decl}{test}");
             assert_eq!(hits(&src), [], "{decl}");
         }
-        for decl in ["const NAMES: [&str; 0] = [];\n", "const NAMES: &[&str] = &[\"a\"];\n", "fn my_const() {}\nlet NAMES: [u8; 2] = f();\n", ""] {
+        for decl in [
+            "const NAMES: [&str; 0] = [];\n",
+            "const NAMES: &[&str] = &[];\n",
+            "const NAMES: &[&str] = names();\n",
+            "const NAMES: &[&str] = &OTHER;\n",
+            "fn my_const() {}\nlet NAMES: [u8; 2] = f();\n",
+            "",
+        ] {
             let src = format!("{decl}{test}");
             let line = src.lines().position(|l| l.contains("assert!")).map_or(0, |p| p + 1);
             assert_eq!(hits(&src), [(line, "all-unguarded")], "{decl}");
+        }
+        for (value, found) in [("[\"a\", \"b\"]", false), ("[]", true), ("names()", true)] {
+            let src = format!("#[test]\nfn t() {{\n    let names: [&str; _] = {value};\n    assert!(names.iter().all(|n| valid(n)));\n}}\n");
+            let want: &[(usize, &str)] = if found { &[(4, "all-unguarded")] } else { &[] };
+            assert_eq!(hits(&src), want, "{value}");
+        }
+        // Elements that a `cfg` leaves out are not in every build.
+        for (value, found) in [
+            ("[#[cfg(windows)] \"a\"]", true),
+            ("[# [cfg(windows)] #[rustfmt::skip] \"a\", #[cfg(target_os = \"macos\")] \"b\"]", true),
+            ("[#[rustfmt::skip] #[cfg(windows)] \"a\"]", true),
+            ("[#[cfg_attr(not(test), cfg(unix))] \"a\"]", false),
+            ("[#[cfg_attr(test, cfg(unix))] \"a\"]", true),
+            ("[#[cfg_attr(unix, cfg(feature = \"x\"))] \"a\"]", true),
+            ("[#[cfg(target_os = \"linux\")] \"a\", #[cfg(not(target_os = \"macos\"))] \"b\"]", true),
+            ("[#[cfg(unix)] #[cfg(windows)] \"a\", #[cfg(not(unix))] \"b\"]", true),
+            ("[#[cfg(windows)] \"a\", \"b\"]", false),
+            ("[#[cfg(not(test))] \"a\"]", true),
+            ("[#[cfg(all(test, unix))] \"a\"]", true),
+            ("[#[cfg(test)] \"a\"]", false),
+            ("[#[cfg(any(test, unix))] \"a\"]", false),
+            ("[#[rustfmt::skip] \"a\"]", false),
+            ("[#[cfg_attr(unix, rustfmt::skip)] \"a\"]", false),
+            ("[#[cfg(unix)] \"a\", #[cfg(not(unix))] \"b\"]", false),
+        ] {
+            let table = format!("const NAMES: &[&str] = &{value};\n{test}");
+            let local = format!("#[test]\nfn t() {{\n    let NAMES: [&str; _] = {value};\n    assert!(NAMES.iter().all(|n| valid(n)));\n}}\n");
+            let want: &[(usize, &str)] = if found { &[(4, "all-unguarded")] } else { &[] };
+            assert_eq!((hits(&table).as_slice(), hits(&local).as_slice()), (want, want), "{value}");
+        }
+        for (element, gate, count) in [("unix", "unix", 0), ("unix", "windows", 1), ("target_os = \"linux\"", "target_os = \"linux\"", 0)] {
+            let src = format!("const NAMES: &[&str] = &[#[cfg({element})] \"a\"];\n#[cfg({gate})]\n{test}");
+            assert_eq!(hits(&src).iter().filter(|h| h.1 == "all-unguarded").count(), count, "a test for {gate} only");
+        }
+        let path = "crates/x/src/tests.rs";
+        let src = format!("const NAMES: &[&str] = &[#[cfg(unix)] \"a\"];\n{test}");
+        for (gate, count) in [("unix", 0), ("windows", 1)] {
+            let ctx = Ctx { module_cfgs: [(path.to_owned(), vec![gate.to_owned()])].into_iter().collect(), ..Ctx::default() };
+            assert_eq!(hits_in(path, &src, &ctx).iter().filter(|h| h.1 == "all-unguarded").count(), count, "a module for {gate} only");
         }
         let shadowed = "const NAMES: [&str; 2] = [\"a\", \"b\"];\n#[test]\nfn t() {\n    let NAMES = items();\n    assert!(NAMES.iter().all(|n| valid(n)));\n}\n";
         assert_eq!(hits(shadowed), [(5, "all-unguarded")], "a local of the same name");
@@ -17388,6 +17775,52 @@ mod tests {
     }
 
     #[test]
+    fn the_engines_test_crates_reach_the_helpers_they_share() {
+        let helper = "pub fn same(a: u8, b: u8) {\n    assert_eq!(a, b);\n}\n";
+        let test = "#[test]\nfn t() {\n    same(f(), 1);\n}\n";
+        let path = "crates/engine-tests-draw/src/cmd/align.rs";
+        let of = |shared: &str, src: &str| {
+            let files = [(shared, helper), (path, src), ("crates/y/src/tests.rs", test)].map(|(p, s)| (p.to_owned(), s.to_owned()));
+            Ctx { helpers: asserting_helpers(&files), ..Ctx::default() }
+        };
+        let including = format!("{test}include!(\"../../../engine/src/tests/support/cmd/align.rs\");\n");
+        let included = "crates/engine/src/tests/support/cmd/align.rs";
+        for (shared, src) in [("crates/engine-test-support/src/history.rs", test), (included, including.as_str())] {
+            let ctx = of(shared, src);
+            assert_eq!(hits_in(path, src, &ctx), [], "{shared}");
+            assert_eq!(hits_in("crates/y/src/tests.rs", test, &ctx), [(2, "no-assertion")], "{shared} is not a helper of another crate");
+        }
+        assert_eq!(hits_in(path, test, &of(included, test)), [(2, "no-assertion")], "a file that the crate does not include");
+        let files =
+            [(included, helper), (path, including.as_str()), ("crates/engine-tests-draw/src/cmd/sibling.rs", "pub fn same(a: u8, b: u8) {}\n")]
+                .map(|(p, s)| (p.to_owned(), s.to_owned()));
+        let ctx = Ctx { helpers: asserting_helpers(&files), ..Ctx::default() };
+        assert_eq!(hits_in(path, &including, &ctx), [], "the included `same` wins in its own module");
+        let own = format!("{test}fn same(a: u8, b: u8) {{\n    f(a, b);\n}}\n");
+        assert_eq!(hits_in(path, &own, &of("crates/engine-test-support/src/history.rs", &own)), [(2, "no-assertion")], "the crate's own `same` wins");
+    }
+
+    #[test]
+    fn the_interfaces_test_crate_reaches_the_harness_and_the_helpers_it_includes() {
+        let helper = "pub fn same(a: u8, b: u8) {\n    assert_eq!(a, b);\n}\n";
+        let test = "#[test]\nfn t() {\n    same(f(), 1);\n}\n";
+        let path = "crates/ui-egui-tests/src/panels/layers.rs";
+        let including = format!("{test}include!(\"../../../ui-egui/src/tests/support/panels/layers.rs\");\n");
+        let included = "crates/ui-egui/src/tests/support/panels/layers.rs";
+        for (shared, src) in [("crates/ui-egui/src/testing/panel_harness.rs", test), (included, including.as_str())] {
+            assert_eq!(crate_of(shared), INTERFACE_CRATE, "{shared}");
+            let files = [(shared, helper), (path, src), ("crates/y/src/tests.rs", test)].map(|(p, s)| (p.to_owned(), s.to_owned()));
+            let ctx = Ctx { helpers: asserting_helpers(&files), ..Ctx::default() };
+            assert_eq!(hits_in(path, src, &ctx), [], "{shared}");
+            assert_eq!(hits_in("crates/y/src/tests.rs", test, &ctx), [(2, "no-assertion")], "{shared} is not a helper of another crate");
+        }
+        // A helper of the interface's other files does not count: the crate cannot call it.
+        let own = [("crates/ui-egui/src/panels/tests.rs", helper), (path, test)].map(|(p, s)| (p.to_owned(), s.to_owned()));
+        let ctx = Ctx { helpers: asserting_helpers(&own), ..Ctx::default() };
+        assert_eq!(hits_in(path, test, &ctx), [(2, "no-assertion")]);
+    }
+
+    #[test]
     fn generic_asserting_calls_count_for_functions_and_methods() {
         for call in ["check_round_trip::<u8>()", "check_round_trip::<A, Vec<B>>(x)", "value.check::<T>()", "value.check :: <Vec<Vec<T>>> ()"] {
             let src = format!("#[test]\nfn t() {{\n    {call};\n}}\n");
@@ -17552,6 +17985,10 @@ mod tests {
             "crates/x/src/widget_tests.rs",
             "crates/x/tests/it/a.rs",
             "crates/testkit/src/lib.rs",
+            "crates/engine-tests-draw/src/cmd/live/mesh.rs",
+            "crates/engine-test-support/src/history.rs",
+            "crates/ui-egui-tests/src/panels/layers.rs",
+            "crates/ui-egui/src/testing/picks.rs",
         ] {
             assert_eq!(hits_in(test_file, shipped, &ctx()), [(2, "sleep")], "{test_file}");
         }
@@ -25508,6 +25945,26 @@ set_modified(r#"a"b"#, later);"##;
             [],
             "a stored closure with a trailing comma never runs"
         );
+    }
+
+    #[test]
+    fn a_loop_over_elements_under_a_cfg_may_not_run() {
+        let counts = |source: &str| {
+            let head = format!("for x in {source} ");
+            (literal_source_yields(head.as_bytes()), literal_source_counts(head.as_bytes()))
+        };
+        assert_eq!(counts("[a, b]"), (Some(true), Some((2, 2))));
+        assert_eq!(counts("[]"), (Some(false), Some((0, 0))));
+        assert_eq!(counts("[a; 3]"), (Some(true), Some((3, 3))));
+        assert_eq!(counts("[#[cfg(unix)] a]"), (None, Some((0, 1))));
+        assert_eq!(counts("[#[cfg(unix)] |a: u8, b: u8| a == b]"), (None, Some((0, 1))));
+        assert_eq!(counts("[# [cfg(unix)] #[rustfmt::skip] move |a: u8, b: u8| a == b, other]"), (Some(true), Some((1, 2))));
+        assert_eq!(counts("[#[cfg(unix)] 1 | 2, 3 | 4]"), (Some(true), Some((1, 2))));
+        assert_eq!(counts("[#[cfg(unix)] a, b]"), (Some(true), Some((1, 2))));
+        assert_eq!(counts("&[#[cfg(unix)] a, #[cfg(not(unix))] b]"), (Some(true), Some((1, 1))));
+        assert_eq!(counts("[#[cfg(test)] a, b]"), (Some(true), Some((2, 2))));
+        let twice = "[#[cfg(unix)] a, #[cfg(not(unix))] b, #[cfg(not(not(unix)))] c, #[cfg(not(windows))] d]";
+        assert_eq!(counts(twice), (Some(true), Some((1, 3))), "one element is in one pair");
     }
 
     #[test]

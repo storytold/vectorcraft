@@ -100,12 +100,15 @@ pub struct Prefs {
     /// General › Repeat › Preview in Radial and Mirror Repeat Options (off by default).
     /// Adds the Preview checkbox to Radial and Mirror Repeat Options.
     pub repeat_preview_radial_mirror: bool,
-    /// General › Repeat › Resize Repeater Grids by Changing the Copy Count (off by default). On,
-    /// stretching a Repeater with Grid geometry and no template (with its bounding box, turned or
-    /// not, the Scale tool or the Transform panel's W and H) resizes only its boundary: the cells
-    /// keep their size and spacing, so more or fewer copies fit, and Fixed Tile Count fits the steps
-    /// to the new boundary ([`vectorcraft_doc::Scaling::repeater_extent`]). Off, the whole Repeater
-    /// scales, copies included.
+    /// Resize Repeater Grids by Changing the Copy Count (off by default): what new Repeaters start with as their own
+    /// Resize Changes Copy Count option in the Repeater panel
+    /// ([`vectorcraft_doc::repeater::RepeaterGrid::resize_changes_count`]). The panel sets it while no Repeater is
+    /// selected. A Repeater saved before that option existed follows it until a stretch by it, or a change of the
+    /// Repeater's options or geometry, gives the Repeater an option of its own. On, stretching a
+    /// Repeater with Grid geometry and no template (with its bounding box, turned or not, the Scale tool or the
+    /// Transform panel's W and H) resizes only its boundary: the cells keep their size and spacing, so more or fewer
+    /// copies fit, and Fixed Tile Count fits the steps to the new boundary
+    /// ([`vectorcraft_doc::Scaling::repeater_extent`]). Off, the whole Repeater scales, copies included.
     pub repeater_resize_changes_count: bool,
     pub use_precise_cursors: bool,
     pub show_tool_tips: bool,
@@ -218,6 +221,11 @@ pub struct Prefs {
     /// spectrum pick or a hex value) stores whole percents. Off, they show and take up to two decimals. Colors already
     /// in the document keep their values.
     pub whole_ink_percents: bool,
+    /// General › Show Selection Count in Control Bar (off by default; #15375). On, when two or
+    /// more objects are selected, the Control bar prefixes its object label with the selection
+    /// count in parentheses (e.g. `(2) Mixed Objects`, `(5) Polygon`), counting each group as one
+    /// object. Off, the label omits the count.
+    pub show_selection_count_in_control_bar: bool,
     /// A two-finger rotation on a Mac trackpad turns the view about the pointer once it reaches 5°.
     pub trackpad_rotate_view: bool,
     /// Space pans with pointer motion alone instead of requiring a drag, off by default.
@@ -930,6 +938,15 @@ fn is_zero(v: &u32) -> bool {
 }
 
 impl Prefs {
+    /// The rule of the Selection tool's box. A saved rule this version does not have means Touching.
+    pub fn marquee_mode(&self) -> vectorcraft_tools::MarqueeMode {
+        match self.marquee_selection.as_str() {
+            "enclosed" => vectorcraft_tools::MarqueeMode::Enclosed,
+            "directional" => vectorcraft_tools::MarqueeMode::Directional,
+            _ => vectorcraft_tools::MarqueeMode::Touching,
+        }
+    }
+
     /// The screen checkerboard appearance for a document. Visibility is its own View setting.
     pub fn transparency_grid_appearance(&self, setup: &DocSetup) -> (GridSize, [Color; 2]) {
         if self.transparency_grid_override {
@@ -1062,6 +1079,7 @@ impl Default for Prefs {
             alt_selects_menu_bar: false,
             scrub_numeric_fields: true,
             whole_ink_percents: false,
+            show_selection_count_in_control_bar: false,
             trackpad_rotate_view: true,
             pan_with_space_without_click: false,
             hold_tool_keys: true,

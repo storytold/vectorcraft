@@ -63,6 +63,7 @@ use crate::{DocState, Document, NodeId, NodeKind};
 
 pub(super) mod clip;
 mod edits;
+mod layout;
 mod lists;
 pub(super) mod selection;
 pub(super) mod styles;
@@ -915,10 +916,13 @@ fn text_placement(d: &Data) -> std::result::Result<bool, HostError> {
     }
 }
 
-/// The text `add`'s `relativeObject` names: a text range, or the whole text of a text frame.
+/// The text `add`'s `relativeObject` names: a text range, the whole text of a text frame, or the
+/// empty range at an insertion point.
 fn relative_span(h: &Host, rel: &Data) -> std::result::Result<Span, HostError> {
     if handle_of(rel, "TextFrame").is_some() {
         Ok(whole_span(h, item_of(h, rel)?)?.1)
+    } else if handle_of(rel, "InsertionPoint").is_some() {
+        lists::this_point(h, std::slice::from_ref(rel))
     } else if handle_of(rel, "TextRange").is_some() {
         span_of(h, rel, &["TextRange"])
     } else {
@@ -953,8 +957,8 @@ fn kept_apart(part: Part, text: &str, b: usize, contents: &str) -> (&'static str
 
 /// `add(contents, relativeObject?, insertionLocation?)` and, with `before`, `addBefore(contents)`:
 /// inserts `contents` after the collection's last item (`addBefore`: before its first item), or
-/// before or after `relativeObject`, a text range or text frame of the same frame, as one
-/// `text.editRange`, with the space or break [`kept_apart`] gives. → the range of `contents`.
+/// before or after `relativeObject`, a text range, an insertion point or the text frame of the same
+/// frame, as one `text.editRange`, with the space or break [`kept_apart`] gives. → the range of `contents`.
 fn part_add(h: &Host, a: &[Data], before: bool) -> Answer {
     let (r, part) = this_part(h, a)?;
     let contents = contents_of(arg(a, 1))?;
@@ -1596,8 +1600,9 @@ fn frames_point_text(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// Turns the path argument 1 names into area type or type on a path with `text.createInPath`, on top
-/// of the contents of the collection's layer or group when there is one.
-fn in_path(h: &Host, a: &[Data], on_path: bool, rest: &[usize]) -> Answer {
+/// of the contents of the collection's layer or group when there is one. Type on a path takes its
+/// start and end from the T values given; one that is not on the path leaves the path as it was.
+fn in_path(h: &Host, a: &[Data], on_path: bool) -> Answer {
     let (doc, container) = frames_scope(h, a)?;
     if handle_of(arg(a, 1), "PathItem").is_none() {
         return Err(HostError::Type("textPath must be a PathItem".into()));
@@ -1606,9 +1611,7 @@ fn in_path(h: &Host, a: &[Data], on_path: bool, rest: &[usize]) -> Answer {
     if path.doc.uid != doc.uid {
         return Err(HostError::Error(super::CROSS_DOCUMENT.into()));
     }
-    if rest.iter().any(|i| !matches!(arg(a, *i), Data::Undefined)) {
-        return Err(HostError::Error("TextFrames: path positions are not available yet".into()));
-    }
+    let places = if on_path { layout::path_values(h, path, arg(a, 2), arg(a, 3))? } else { None };
     refuse_protected(h, path, "PathItem")?;
     let (orientation, base) = if on_path { (4, 5) } else { (2, 3) };
     let vertical = vertical_of(arg(a, orientation))?;
@@ -1622,11 +1625,14 @@ fn in_path(h: &Host, a: &[Data], on_path: bool, rest: &[usize]) -> Answer {
         check_open(h, doc, c)?;
         params["parent"] = json!(c.0);
     }
-    // The new type is threaded after or before the base frame when there is one, and type that
-    // cannot be threaded is not made.
+    // The new type takes its start and end and is threaded after or before the base frame when there
+    // is one, and type that cannot take them or be threaded is not made.
     let id = super::atomically(h, |h| {
         let (_, r) = on_doc(h, doc.uid, true, |h| super::command_value(h, "text.createInPath", &params))?;
         let id = result_id(&r);
+        if let Some(places) = places {
+            layout::set_path_values(h, &new_ref(h, doc, id)?, places)?;
+        }
         if let (Some((base, postfix)), Some(id)) = (base, id) {
             threads::thread_new(h, base, id, postfix)?;
         }
@@ -1642,12 +1648,12 @@ fn check_open(h: &Host, doc: Doc, container: NodeId) -> std::result::Result<(), 
 
 /// `areaText(textPath, orientation?, baseFrame?, postFix?)`.
 fn frames_area_text(h: &Host, a: &[Data]) -> Answer {
-    in_path(h, a, false, &[])
+    in_path(h, a, false)
 }
 
 /// `pathText(textPath, startTValue?, endTValue?, orientation?, baseFrame?, postFix?)`.
 fn frames_path_text(h: &Host, a: &[Data]) -> Answer {
-    in_path(h, a, true, &[2, 3])
+    in_path(h, a, true)
 }
 
 /// `removeAll()`: deletes every type object the collection lists in one command; a hidden or
@@ -1928,6 +1934,7 @@ fn para_members(link: &Link) -> Vec<Described> {
 const ENUMS: &[(&str, &[&str])] = &[
     ("TextType", &["AREATEXT", "PATHTEXT", "POINTTEXT"]),
     ("TextOrientation", &["HORIZONTAL", "VERTICAL"]),
+    ("TextAntialias", &["CRISP", "NONE", "SHARP", "STRONG"]),
     (
         "Justification",
         &["CENTER", "FULLJUSTIFY", "FULLJUSTIFYLASTLINECENTER", "FULLJUSTIFYLASTLINELEFT", "FULLJUSTIFYLASTLINERIGHT", "LEFT", "RIGHT"],
@@ -1961,25 +1968,10 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
     ]);
     frame.extend(super::variables::item_members(l, "TextFrame"));
     frame.extend(threads::frame_members(l));
+    frame.extend(layout::frame_members(l));
     frame.push(selection::member(l));
     frame.extend(lists::members(l));
-    frame.extend(
-        [
-            "textPath",
-            "anchor",
-            "antialias",
-            "columnCount",
-            "columnGutter",
-            "rowCount",
-            "rowGutter",
-            "startTValue",
-            "endTValue",
-            "opticalAlignment",
-            "matrix",
-        ]
-        .into_iter()
-        .map(|m| super::later(l, "TextFrame", m)),
-    );
+    frame.push(super::later(l, "TextFrame", "textPath"));
     let mut range = named(vec![
         ("typename", get(l, range_typename), typed("string")),
         ("parent", get(l, range_parent), typed("*")),

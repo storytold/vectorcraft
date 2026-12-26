@@ -868,6 +868,12 @@ impl Cms {
         }
     }
 
+    /// Whether [`Self::cmyk_to_srgb`] gives the same colors here as in `other`, the paper color left
+    /// out: the CMYK space and, where that space uses it, the black-point compensation are the same.
+    pub fn shows_inks_as(&self, other: &Self) -> bool {
+        self.same_source_profile(other, ProfileKind::Cmyk) && (self.settings.bpc == other.settings.bpc || matches!(self.cmyk, CmykSpace::Device))
+    }
+
     /// Use retained source profiles with this context's current conversion options.
     pub fn with_source_profiles(&self, source: &Self) -> Self {
         let mut context = self.clone();
@@ -1934,6 +1940,12 @@ pub fn active() -> Arc<Cms> {
     }
     installed::refresh_document_if_due();
     installed()
+}
+
+/// The settings [`with_active`] has in effect on this thread, to carry to another thread that does
+/// part of the work; `None` outside it.
+pub fn scoped() -> Option<Arc<Cms>> {
+    SCOPED.with(|s| s.borrow().clone())
 }
 
 /// The active settings of the process, as [`use_document_profiles`] or [`set_active`] last put them

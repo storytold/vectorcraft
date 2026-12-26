@@ -42,7 +42,15 @@ from pathlib import Path
 import stat
 import sys
 
-LARGE_CRATES = frozenset({"vectorcraft_engine", "vectorcraft_ui_egui"})
+LARGE_CRATES = frozenset({
+    "vectorcraft_engine",
+    "vectorcraft_engine_tests_draw",
+    "vectorcraft_engine_tests_paint",
+    "vectorcraft_engine_tests_files",
+    "vectorcraft_engine_tests_session",
+    "vectorcraft_ui_egui",
+    "vectorcraft_ui_egui_tests",
+})
 LOCK_NAME = ".rustc-wrapper.lock"
 
 

@@ -1,4 +1,4 @@
-use super::brush_reach::{brush_art_bounds, brush_art_bounds_before_raster, path_brush_bounds};
+use super::brush_reach::{PLACEMENTS, brush_art_bounds, brush_art_bounds_before_raster, made_brush_art_bounds, path_brush_bounds};
 use super::predicates::{as_layers_draw, has_fx, has_object_fx, is_container, without_own_effects};
 use super::raster::doc_raster_ppi;
 use super::{
@@ -24,6 +24,8 @@ struct PlacedExtentKey {
     after_reshape: bool,
     brush: bool,
     letters: bool,
+    // Whether the extent leaves brush art out ([`crate::brush_fx::without_brush_art`]).
+    bare: bool,
 }
 
 struct PlacedExtent {
@@ -42,6 +44,8 @@ struct SymbolExtentKey {
     after_reshape: bool,
     brush: bool,
     letters: bool,
+    // Whether the extent leaves brush art out ([`crate::brush_fx::without_brush_art`]).
+    bare: bool,
 }
 
 struct SymbolExtent {
@@ -56,7 +60,8 @@ struct OutputWork {
     placed: std::cell::RefCell<std::collections::HashMap<PlacedExtentKey, PlacedExtent>>,
     symbols: std::cell::RefCell<std::collections::HashMap<SymbolExtentKey, SymbolExtent>>,
     /// Measure type by what its letters and their strokes paint ([`letters_bounds`]) instead of by
-    /// its layout box with room for miters.
+    /// its layout box with room for miters, and the brush art in live objects by what it paints
+    /// ([`live_brush_bounds`]) instead of with the room culling leaves for it.
     letters: std::cell::Cell<bool>,
     /// How many inline graphics hold the art now measured ([`inline_image_bounds`]).
     inline_depth: std::cell::Cell<u32>,
@@ -84,7 +89,8 @@ impl OutputWork {
         Self { drawn, ..Self::new(OUTPUT_PLACEMENTS) }
     }
 
-    /// Runs `measure` with type measured by its layout box.
+    /// Runs `measure` with type measured by its layout box and with room for the brush art in live
+    /// objects.
     fn without_letters<T>(&self, measure: impl FnOnce() -> T) -> T {
         let letters = self.letters.replace(false);
         let out = measure();
@@ -131,6 +137,8 @@ pub(crate) fn effected_path(doc: &Document, n: &Node, bp: &BezPath) -> BezPath {
 #[cfg(test)]
 thread_local! {
     static GEOMETRY_EVALUATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The objects [`drawn_type_reach_in`] has measured.
+    static DRAWN_TYPE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -166,11 +174,10 @@ pub(crate) fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<Aff
     if !art && !has_fx(n) {
         return None;
     }
-    let at = effects::rasterize_stage(&n.appearance.effects, n.id.0)?;
-    let mut stage = n.clone();
-    stage.appearance.effects = effects::staged_effects(&n.appearance.effects, &at, n.id.0);
+    let at = effects::rasterize_stage(n)?;
+    let stage = effects::staged(n, &at);
     if art {
-        let maps = effects::art_stage_maps(Some(doc), &stage, &n.appearance.effects, &at)?;
+        let maps = effects::art_stage_maps(Some(doc), &stage, n, &at)?;
         return Some((stage, maps));
     }
     if has_object_fx(&stage) && effects::placed_image_group(&stage).is_none() {
@@ -182,7 +189,7 @@ pub(crate) fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<Aff
         let (g, carry) = apply_carrying(fx, &bp, &ctx);
         (craft_geom::PathData::from_bezpath(&g), carry)
     };
-    let maps = effects::stage_maps(&n.appearance.effects, &at, &geometry, n.id.0)?;
+    let maps = effects::stage_maps(n, &at, &geometry)?;
     Some((stage, maps))
 }
 
@@ -214,6 +221,34 @@ pub(super) fn image_outline(symbols: &SymbolBoxes, n: &Node) -> Option<(BezPath,
 /// An outline with its fill rule.
 type Outline = (BezPath, FillRule);
 
+/// The member of `group` ([`effects::placed_image_group`]) that places an image, when it is the only
+/// one. The images and the paths of several fills and strokes are taken together
+/// ([`images_together`]).
+fn one_image(group: &Node) -> Option<&Arc<Node>> {
+    match &group.children()?[..] {
+        [image] => Some(image),
+        _ => None,
+    }
+}
+
+/// The outline of what the raster effects of `group` ([`effects::placed_image_group`]) paint around:
+/// [`image_outline`] of the image in it, or [`images_together`].
+pub(super) fn group_outline(symbols: &SymbolBoxes, group: &Node) -> Option<Outline> {
+    match one_image(group) {
+        Some(image) => image_outline(symbols, image),
+        None => images_together(symbols, group),
+    }
+}
+
+/// The outline of the images and paths of several fills and strokes in `group` as one area:
+/// [`image_outline`] of each image, and the outline of the art of the others, with the geometry effects
+/// of the fill or stroke itself as well as the object's.
+fn images_together(symbols: &SymbolBoxes, group: &Node) -> Option<Outline> {
+    // For a path alone, `art_outline` leaves out the effects on its fills and strokes.
+    let art = |c: &Node| art_outline(symbols, &Node::group(c.id, vec![Arc::new(c.clone())]));
+    effects::members_outline(group, &|c| image_outline(symbols, c).or_else(|| art(c)))
+}
+
 /// The outline [`image_outline`] places and its places, those of the images around it included.
 fn image_places(symbols: &SymbolBoxes, n: &Node) -> Option<(Outline, Vec<Affine>)> {
     let doc = symbols.document();
@@ -224,7 +259,10 @@ fn image_places(symbols: &SymbolBoxes, n: &Node) -> Option<(Outline, Vec<Affine>
             .map(|outline| (outline, vec![Affine::IDENTITY]))
     };
     if let Some(group) = effects::placed_image_group(n) {
-        return white(&group).or_else(|| image_places(symbols, group.children()?.first()?));
+        return white(&group).or_else(|| match one_image(&group) {
+            Some(image) => image_places(symbols, image),
+            None => Some((images_together(symbols, &group)?, vec![Affine::IDENTITY])),
+        });
     }
     if let Some((stage, maps)) = rasterize_stage(doc, n) {
         let (outline, inner) = image_places(symbols, &stage).or_else(|| Some((stage_outline(symbols, &stage)?, vec![Affine::IDENTITY])))?;
@@ -1176,33 +1214,14 @@ fn draws_result(n: &Node) -> bool {
     n.is_compound_shape() || effects::has_pathfinder(n) || effects::has_container_appearance(n)
 }
 
-/// [`letters_box_in`] of clipping path `clip`: of type, without the underline and strikethrough bars
-/// that no stroke paints ([`effects::clipping_type`]). The type in a group clips by its glyphs alone
-/// and paints nothing, so its strokes and bars do not count, and neither do symbol instances, which
-/// add nothing to the region.
+/// [`letters_box_in`] of clipping path `clip`, with what counts of the type in it
+/// ([`effects::clipping_type`]).
 fn clipping_letters_box(symbols: &SymbolBoxes, clip: &Node) -> Option<Rect> {
-    fn leave_glyphs(n: &mut Node) {
-        match &mut n.kind {
-            NodeKind::Text(t) => {
-                t.runs.iter_mut().for_each(|r| r.style.stroke = vectorcraft_color::Paint::None);
-                t.type_path_paint = None;
-                n.appearance.items.clear();
-            }
-            NodeKind::SymbolInstance { .. } => n.visible = false,
-            _ => n.children_mut().into_iter().flatten().for_each(|c| leave_glyphs(Arc::make_mut(c))),
-        }
-    }
     // The visual bounds of a group that clips by its members' overlap measure that overlap.
     if matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || clip.extras().clip_intersect {
         return None;
     }
-    let kept = effects::clipping_type(clip);
-    if matches!(clip.kind, NodeKind::Text(_)) {
-        return letters_box_in(symbols, &kept);
-    }
-    let mut glyphs = kept.into_owned();
-    leave_glyphs(&mut glyphs);
-    letters_box_in(symbols, &glyphs)
+    letters_box_in(symbols, &effects::clipping_type(clip))
 }
 
 /// Can type `n` draw past its visual bounds: with the miter spikes of its characters' strokes, its
@@ -1386,7 +1405,7 @@ fn art_outline(symbols: &SymbolBoxes, n: &Node) -> Option<Outline> {
 /// included. `None` when no Transform effect places an image of `n`.
 fn drawn_places(symbols: &SymbolBoxes, n: &Node) -> Option<(Option<Outline>, Vec<Affine>)> {
     if let Some(group) = effects::placed_image_group(n) {
-        let image = group.children()?.first()?;
+        let Some(image) = one_image(&group) else { return Some((art_outline(symbols, &group), vec![Affine::IDENTITY])) };
         return drawn_places(symbols, image).or_else(|| Some((art_outline(symbols, image), vec![Affine::IDENTITY])));
     }
     let (stage, maps) = rasterize_stage(symbols.document(), n)?;
@@ -1510,11 +1529,69 @@ fn output_bounds(symbols: &SymbolBoxes, n: &Node, work: &OutputWork) -> Option<R
 /// [`effect_cull_bounds`] of what an export draws of `n`, with type measured by its letters and
 /// their strokes, wherever `n` holds it ([`letters_bounds`]). Type keeps its layout box, with room
 /// for miters, in Outline view, under an effect that paints by the size of that box ([`sizes_image`]),
-/// and in placements past the limit on expanded art.
+/// and in placements past the limit on expanded art. The brush art in live objects is measured by
+/// what it paints ([`live_brush_bounds`]).
 pub(crate) fn export_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     let work = OutputWork::new(OUTPUT_PLACEMENTS);
     work.letters.set(true);
-    output_bounds(symbols, n, &work)
+    sharing_live_brushes(|| output_bounds(symbols, n, &work))
+}
+
+thread_local! {
+    /// How many objects the measure under way can still make to find the brush art in live objects, or
+    /// `None` outside one. It starts at [`PLACEMENTS`]. A copy in a repeat takes a group and the objects
+    /// in it, a step of a blend the objects in it, and each live object one. A symbol instance or inline
+    /// graphic takes one only when [`live_brush_bounds`] measures it or an object around it. The objects
+    /// that effects make take one each too, and those of a live object two.
+    static LIVE_BRUSHES_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// `measure`, in which every [`live_brush_bounds`] takes the objects it makes from one count of
+/// [`PLACEMENTS`] ([`LIVE_BRUSHES_LEFT`]): that of the measure around it, when there is one.
+pub(crate) fn sharing_live_brushes<T>(measure: impl FnOnce() -> T) -> T {
+    struct Around(Option<usize>);
+    impl Drop for Around {
+        fn drop(&mut self) {
+            if self.0.is_none() {
+                LIVE_BRUSHES_LEFT.set(None);
+            }
+        }
+    }
+    let around = Around(LIVE_BRUSHES_LEFT.get());
+    LIVE_BRUSHES_LEFT.set(Some(around.0.unwrap_or(PLACEMENTS)));
+    measure()
+}
+
+/// What a measure took from the count that [`sharing_live_brushes`] shares, to keep with its result: the
+/// count before it ([`LIVE_BRUSHES_LEFT`]) and after it.
+#[derive(Clone, Copy)]
+pub(crate) struct LiveBrushes {
+    before: Option<usize>,
+    after: Option<usize>,
+}
+
+impl LiveBrushes {
+    /// The result of `measure`, and what it took.
+    pub(crate) fn taken<T>(measure: impl FnOnce() -> T) -> (T, Self) {
+        let before = LIVE_BRUSHES_LEFT.get();
+        let out = measure();
+        (out, Self { before, after: LIVE_BRUSHES_LEFT.get() })
+    }
+
+    /// Does the kept result stand for a measure made now? If so, this takes from the count what that
+    /// measure would. The room left for brush art depends on the count, so the count has to be what it
+    /// was before the kept measure. A measure that took nothing while some was left made no brush art,
+    /// and its result stands for any count.
+    pub(crate) fn take_again(self) -> bool {
+        if self.before == self.after && self.before.is_some_and(|left| left > 0) {
+            return true;
+        }
+        let same = LIVE_BRUSHES_LEFT.get() == self.before;
+        if same {
+            LIVE_BRUSHES_LEFT.set(self.after);
+        }
+        same
+    }
 }
 
 /// [`plain_cull_bounds`] of `n`, a clip group or clipping layer, with a clipping path that holds
@@ -1522,15 +1599,15 @@ pub(crate) fn export_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect
 pub(crate) fn export_clip_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     let work = OutputWork::new(OUTPUT_PLACEMENTS);
     work.letters.set(!outline_view() && !sizes_image(n));
-    shown_bounds(symbols, n, true, false, &work)
+    sharing_live_brushes(|| shown_bounds(symbols, n, true, false, &work))
 }
 
-/// Does [`export_cull_bounds`] measure `n` otherwise than [`effect_cull_bounds`]: does it draw type,
-/// in it or in the art of a symbol or placed document it shows? Not when a 3D effect of its own
-/// draws a solid, which both measure.
-pub(crate) fn export_measures_letters(symbols: &SymbolBoxes, n: &Node) -> bool {
+/// Does [`export_cull_bounds`] measure `n` otherwise than [`effect_cull_bounds`]: does it draw type
+/// or a live object with brushed strokes, in it or in the art of a symbol it shows, or type in a
+/// placed document? Not when a 3D effect of its own draws a solid, which both measure.
+pub(crate) fn export_measures_paint(symbols: &SymbolBoxes, n: &Node) -> bool {
     let solid = crate::node_checks::measures_three_d(n) && (effects::has_solid(n) || !matches!(n.kind, NodeKind::Text(_)));
-    !solid && draws_type(symbols, n)
+    !solid && (draws_type(symbols, n) || draws_live_brushes(symbols, n))
 }
 
 /// Does `n` draw type, in it or in the art of the symbols its instances show? A placed document
@@ -1574,15 +1651,21 @@ fn sizes_image(n: &Node) -> bool {
 /// Does the art of the symbol named `name` hold an object that draws type and [`sizes_image`], in it
 /// or in the art of the symbols that its instances and inline graphics show? The canvas sizes that
 /// image by the layout box of the type, which the outlines of type that shows the symbol as an
-/// inline graphic do not have. The art of each symbol is searched once.
-fn holds_sized_image<'a>(symbols: &'a SymbolBoxes, name: &'a str) -> bool {
+/// inline graphic do not have.
+fn holds_sized_image(symbols: &SymbolBoxes, name: &str) -> bool {
+    symbol_art_holds(symbols, name, &|c| sizes_image(c) && draws_type(symbols, c))
+}
+
+/// Is `wanted` true of an object in the art of the symbol named `name`, or in the art of the symbols
+/// that its instances and inline graphics show? The art of each symbol is searched once.
+fn symbol_art_holds<'a>(symbols: &'a SymbolBoxes, name: &'a str, wanted: &dyn Fn(&Node) -> bool) -> bool {
     let mut seen = std::collections::HashSet::from([name]);
     let mut names = vec![name];
     while let Some(art) = names.pop() {
         let Some(symbol) = symbols.symbol(art) else { continue };
         let mut holds = false;
         symbol.art.walk(&mut |c| {
-            holds |= sizes_image(c) && draws_type(symbols, c);
+            holds |= wanted(c);
             let mut show = |name: &'a str| names.extend(seen.insert(name).then_some(name));
             match &c.kind {
                 NodeKind::SymbolInstance { symbol, .. } => show(symbol),
@@ -1595,6 +1678,89 @@ fn holds_sized_image<'a>(symbols: &'a SymbolBoxes, name: &'a str) -> bool {
         }
     }
     false
+}
+
+/// Does the art of a symbol shown by `n` as an instance or inline graphic hold an object that
+/// `wanted` accepts? The art of each referenced symbol is searched once per `kind` for `symbols`.
+fn shown_symbol_art_holds(symbols: &SymbolBoxes, n: &Node, kind: &'static str, wanted: &dyn Fn(&Node) -> bool) -> bool {
+    let holds = |name: &str| {
+        symbols.measured_width(kind, name, || Some(if symbol_art_holds(symbols, name, wanted) { 1.0 } else { 0.0 })).is_some_and(|v| v > 0.0)
+    };
+    match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => holds(symbol),
+        NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|i| holds(&i.symbol)),
+        _ => false,
+    }
+}
+
+/// Does `n` draw a blend, envelope or repeat, or an Intertwine group with effects, that holds a
+/// brushed stroke, in it or in the art of the symbols its instances and inline graphics show?
+/// A clip group or clipped Repeater keeps the brush art inside its clip. This check also returns
+/// false while [`crate::brush_fx::without_brush_art`] measures. The members of an Intertwine group
+/// without effects count as those of a group do.
+fn draws_live_brushes(symbols: &SymbolBoxes, n: &Node) -> bool {
+    if crate::brush_fx::leaves_brush_art_out() || clips_art(n) {
+        return false;
+    }
+    let live = match &n.kind {
+        NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => true,
+        NodeKind::Intertwine { .. } => has_object_fx(n),
+        _ => false,
+    };
+    if live {
+        let paints = |c: &Node| crate::brush_fx::pad(symbols, c) > 0.0 || effects::has_painted_effects(c);
+        let mut brushed = false;
+        n.walk(&mut |c| {
+            brushed = brushed || paints(c) || shown_symbol_art_holds(symbols, c, "live brush paint", &paints);
+        });
+        return brushed;
+    }
+    match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => {
+            let found = || symbols.measure_art(symbol, |art| if draws_live_brushes(symbols, art) { 1.0 } else { 0.0 });
+            symbols.measured_width("live brushes", symbol, found).is_some_and(|b| b > 0.0)
+        }
+        _ => n.children().is_some_and(|members| members.iter().any(|c| draws_live_brushes(symbols, c))),
+    }
+}
+
+/// The bounds of `n`, a live object with brushed strokes or an object whose own effects draw one
+/// ([`draws_live_brushes`]), when `work` asks for its letters: what `n` paints with each brushed
+/// stroke measured by its width, and the brush art of those strokes. `None` for other objects, and
+/// where the room that culling leaves for brush art stays: where an effect in `n` paints by the size
+/// of a box that has that room ([`sizes_image`]), around placed documents, and when some of the brush
+/// art is not made ([`made_brush_art_bounds`]).
+fn live_brush_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, painted_results: bool, work: &OutputWork) -> Option<Option<Rect>> {
+    let whole = match &n.kind {
+        NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => true,
+        NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::SymbolInstance { .. } => has_object_fx(n),
+        _ => false,
+    };
+    if !whole || !work.letters.get() || framed(n) || !draws_live_brushes(symbols, n) {
+        return None;
+    }
+    let keeps_room = |c: &Node| sizes_image(c) || matches!(c.kind, NodeKind::PlacedDocument(_));
+    let mut kept = false;
+    n.walk(&mut |c| {
+        kept = kept || keeps_room(c) || shown_symbol_art_holds(symbols, c, "live brush room", &keeps_room);
+    });
+    if kept {
+        return None;
+    }
+    let left = std::cell::Cell::new(LIVE_BRUSHES_LEFT.get()?);
+    let art = made_brush_art_bounds(symbols, n, &left);
+    LIVE_BRUSHES_LEFT.set(Some(left.get()));
+    let art = art?;
+    // `symbols` keep the measures of symbol art they made with room for brush art.
+    let symbols = symbols.unmeasured();
+    let bare = crate::brush_fx::without_brush_art(|| cull_bounds_in(&symbols, n, after_reshape, false, painted_results, work));
+    Some(craft_geom::union_opt(bare, art))
+}
+
+/// Is `n` drawn as crop marks, a halftone or 3D art, which are made around or from the object and not
+/// from its pieces?
+fn framed(n: &Node) -> bool {
+    effects::has_crop_marks(n) || effects::addons::halftone::has_halftone(n) || effects::has_revolve(n) || effects::has_solid(n)
 }
 
 /// [`cull_bounds`] with room for the brush art of the members of the groups and layers in `n`, each
@@ -1712,16 +1878,17 @@ fn measured_cull_bounds_in(
     if work.letters.get() && (outline_view() || sizes_image(n)) {
         return work.without_letters(|| cull_bounds_in(symbols, n, after_reshape, brush, painted_results, work));
     }
+    if let Some(b) = live_brush_bounds(symbols, n, after_reshape, painted_results, work) {
+        return b;
+    }
     let inner = |c: &Node| cull_bounds_in(symbols, c, after_reshape, false, painted_results, work);
     let member = |c: &Node| member_cull_bounds(symbols, c, after_reshape, brush, painted_results, work);
     // The art that a group's or layer's crop marks or Vector Halftone draw holds its members. The
     // caller leaves the room for an object's own brushed strokes.
     let held = |art: &Node| cull_bounds_in(symbols, art, after_reshape, brush && is_container(n), painted_results, work);
-    // Crop marks, a halftone and 3D art are made around or from the object, not from its pieces.
-    let framed = || effects::has_crop_marks(n) || effects::addons::halftone::has_halftone(n) || effects::has_revolve(n) || effects::has_solid(n);
     if work.drawn
         && ViewItems::now().is_some()
-        && !framed()
+        && !framed(n)
         && let Some(b) = pieces_without_view_items(symbols, n, &member)
     {
         return b.map(|b| with_own_raster_reach(symbols, n, b));
@@ -1828,7 +1995,7 @@ fn measured_cull_bounds_in(
         NodeKind::SymbolInstance { symbol, xf }
             if painted_results
                 && symbols.symbol(symbol).is_some_and(|s| {
-                    (work.letters.get() && draws_type(symbols, n))
+                    (work.letters.get() && (draws_type(symbols, n) || draws_live_brushes(symbols, n)))
                         || crate::node_checks::holds_pathfinder(&s.art)
                         || crate::node_checks::holds_instance(&s.art)
                         || crate::node_checks::holds_placed_document(&s.art)
@@ -1967,7 +2134,7 @@ fn letters_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, painted_
     // Room for brush art is kept in groups and live objects; a brushed path is measured by its art.
     // One with effects keeps the room, since its effects also draw around the brush art.
     let piece = |c: &Node| {
-        if vectorcraft_brush::has_brush(c) && !has_fx(c) && painted_cull_bounds(symbols, c).is_none() {
+        if !crate::brush_fx::leaves_brush_art_out() && vectorcraft_brush::has_brush(c) && !has_fx(c) && painted_cull_bounds(symbols, c).is_none() {
             let brushed = vectorcraft_brush::expand(doc, c).and_then(|art| art.visual_bounds_with(symbols));
             craft_geom::union_opt(cull_bounds_in(symbols, c, after_reshape, false, painted_results, work), brushed)
         } else {
@@ -2150,7 +2317,8 @@ fn placed_fallback_bounds(
     let Some(read) = vectorcraft_doc::placed_document::read_cached(&prepared) else { return fallback() };
     let Some(map) = p.art_xf(read.frame) else { return fallback() };
     let letters = work.letters.get();
-    let key = PlacedExtentKey { source: Arc::as_ptr(&read) as usize, placement: prepared.key.clone(), depth, after_reshape, brush, letters };
+    let bare = crate::brush_fx::leaves_brush_art_out();
+    let key = PlacedExtentKey { source: Arc::as_ptr(&read) as usize, placement: prepared.key.clone(), depth, after_reshape, brush, letters, bare };
     let cached = work.placed.borrow().get(&key).filter(|entry| Arc::ptr_eq(&entry.source, &read)).map(|entry| entry.bounds);
     let extent = cached.unwrap_or_else(|| {
         work.depth.set(depth + 1);
@@ -2192,6 +2360,7 @@ fn symbol_fallback_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, 
                 after_reshape,
                 brush,
                 letters: work.letters.get(),
+                bare: crate::brush_fx::leaves_brush_art_out(),
             };
             let cached = work.symbols.borrow().get(&key).filter(|entry| Arc::ptr_eq(&entry.source, source)).map(|entry| entry.bounds);
             cached.unwrap_or_else(|| {
@@ -2263,7 +2432,7 @@ fn with_clip_region(symbols: &SymbolBoxes, n: &Node, b: Rect, drawn: bool) -> Re
             let past = if drawn { letters_reach(symbols, &plain) } else { type_reach_past(symbols, &plain) };
             let b = b.inflate(past, past);
             // A bar outside the type's lines stands on one side of them.
-            let clip = effects::clipping_type(c);
+            let clip = if matches!(c.kind, NodeKind::Text(_)) { effects::clipping_type(c) } else { std::borrow::Cow::Borrowed(&**c) };
             let bars = match &clip.kind {
                 NodeKind::Text(t) if effects::has_bars(t) && drawn => effects::measuring_effects(|| own_drawn_box(symbols, &clip)),
                 NodeKind::Text(t) if effects::has_bars(t) && clip.projection().is_some() => cull_bounds(symbols, &clip),
@@ -2518,9 +2687,7 @@ fn whole_clip_bounds(symbols: &SymbolBoxes, n: &Node, measure: &dyn Fn(&Node) ->
     else {
         return None;
     };
-    let is_repeat = |c: &Node| matches!(c.kind, NodeKind::Repeat(_));
-    let laid_out_again = (*flip_rows || *flip_cols) && copy.children().into_iter().flatten().any(|c| node_holds(symbols, "repeat", c, is_repeat));
-    let (Some(own), Some(b), false) = (copy.visual_bounds_with(symbols), n.visual_bounds_with(symbols), laid_out_again) else {
+    let (Some(own), Some(b), false) = (copy.visual_bounds_with(symbols), n.visual_bounds_with(symbols), lays_repeats_out_again(symbols, n)) else {
         return placed(n);
     };
     let drawn = placed(&copy)?;
@@ -2728,6 +2895,15 @@ fn step_spikes_room(symbols: &SymbolBoxes, n: &Node, type_art: TypeArt) -> f64 {
     strokes.into_iter().map(|s| vectorcraft_doc::StrokeLayer { width, miter_limit, ..s }.reach()).fold(0.0, f64::max) + effects
 }
 
+/// Does Grid Repeat `n` flip copies that hold a Repeat, which lays its own copies out again in each
+/// flipped one?
+fn lays_repeats_out_again(symbols: &SymbolBoxes, n: &Node) -> bool {
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+    let flips =
+        matches!(&n.kind, NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Grid { flip_rows, flip_cols, .. }, .. }) if *flip_rows || *flip_cols);
+    flips && n.children().into_iter().flatten().any(|c| node_holds(symbols, "repeat", c, |c| matches!(c.kind, NodeKind::Repeat(_))))
+}
+
 /// Is `n` a Grid Repeat, whose copies are moved and flipped without being turned or scaled?
 fn is_grid(n: &Node) -> bool {
     matches!(&n.kind, NodeKind::Repeat(r) if matches!(r.kind, vectorcraft_doc::RepeatKind::Grid { .. }))
@@ -2766,13 +2942,22 @@ fn evaluated_reach(symbols: &SymbolBoxes, n: &Node, type_art: TypeArt) -> Option
         let node = |grid| Node::new(n.id, NodeKind::Repeat(grid));
         let ways = |flips: bool, count: u32| if flips { count.min(2) } else { 1 };
         let grid_of_ways = grid(ways(*flip_rows, *rows), ways(*flip_cols, *cols));
-        // The box of a grid holds the first copy's box moved to each cell, and turned over there. A
-        // copy that is turned over can draw past its cell, as a grid in it still runs to the right.
+        // The box of a grid holds the first copy's box moved to each cell, and turned over there. When
+        // it turns over a copy that holds a repeat, which then lays its own copies out again, the box
+        // holds each copy as a grid of that copy alone measures it. The copy's own box can be larger:
+        // it holds what an envelope in the art of a symbol draws past its surface.
         let cells = grid_of_ways.transforms(Some(symbols.document()));
         let first = node(grid(1, 1)).visual_bounds_with(symbols);
-        let copies = expand_to_measure(symbols, &node(grid_of_ways))?;
+        let turned = node(grid_of_ways);
+        let laid_out_again = lays_repeats_out_again(symbols, &turned);
+        let alone = |c: &Node| {
+            let one = vectorcraft_doc::RepeatSpec { source: vec![std::sync::Arc::new(c.clone())], ..grid(1, 1) };
+            node(one).visual_bounds_with(symbols)
+        };
+        let copies = expand_to_measure(symbols, &turned)?;
         Some(copies.iter().zip(&cells).filter(|(c, _)| c.visible).fold([0.0; 4], |acc, (c, cell)| {
-            let sides = sides_past(shown(c), first.map(|b| cell.transform_rect_bbox(b)));
+            let own = if laid_out_again { alone(c) } else { first.map(|b| cell.transform_rect_bbox(b)) };
+            let sides = sides_past(shown(c), own);
             [0, 1, 2, 3].map(|i| f64::max(acc[i], sides[i]))
         }))
     })
@@ -2926,79 +3111,144 @@ fn placed_type_reach_in(symbols: &SymbolBoxes, n: &Node, culls: bool) -> f64 {
 
 /// How far the type in `n` that has no effects of its own draws past its visual bounds, by the box
 /// of its letters, strokes and type path ([`own_drawn_box`]); type with effects is measured with
-/// them. Of clipping type, only the underline and strikethrough bars that a stroke paints count
-/// ([`effects::clipping_type`]), except in an envelope, which bends its glyphs and bars together.
+/// them. Of clipping type, only what the clip shows counts ([`effects::clipping_type_in`]), and of the
+/// type in a compound shape, only what the area of the shape shows ([`effects::united_type`]).
 fn drawn_type_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
-    drawn_type_reach_in(symbols, n, false)
+    drawn_type_reach_in(symbols, n, TypePlace::default())
 }
 
-/// [`drawn_type_reach`] of `n`, in an envelope when `bent`.
-fn drawn_type_reach_in(symbols: &SymbolBoxes, n: &Node, bent: bool) -> f64 {
-    let bent = bent || matches!(n.kind, NodeKind::Envelope { .. });
-    let members = |nodes: &[std::sync::Arc<Node>]| nodes.iter().map(|c| drawn_type_reach_in(symbols, c, bent)).fold(0.0, f64::max);
+/// The live objects and symbol instances around type.
+#[derive(Clone, Copy, Default)]
+struct TypePlace {
+    /// In an envelope.
+    bent: bool,
+    /// In an object that can place type unevenly ([`effects::stretches_type`]) or in more than one
+    /// envelope, where the character strokes of type in a compound shape count.
+    stretched: bool,
+    /// In an object whose members join one area ([`effects::clipping_type_in`]).
+    joined: bool,
+    /// In a clipping path, where [`effects::clipping_type_in`] hides the symbol instances that count
+    /// for nothing.
+    clipping: bool,
+}
+
+impl TypePlace {
+    /// Where the members of `n`, an object placed here, are.
+    fn within(self, n: &Node) -> Self {
+        let envelope = matches!(n.kind, NodeKind::Envelope { .. });
+        let stretched = self.stretched || (self.bent && envelope) || effects::stretches_type(n);
+        Self { bent: self.bent || envelope, stretched, joined: self.joined || effects::has_pathfinder(n), ..self }
+    }
+}
+
+/// How far the type in the art of symbol instance `n` draws past its visual bounds
+/// ([`drawn_type_reach_in`]), at the size of the art, with the type that the instance's overrides change.
+fn drawn_instance_art_reach(symbols: &SymbolBoxes, n: &Node, place: TypePlace) -> f64 {
+    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return 0.0 };
+    // An instance can stretch its art, whatever it is measured for, as the reach is kept for all of them.
+    let place = TypePlace { stretched: true, clipping: false, ..place };
+    let measure = || {
+        symbols.measure_art(symbol, |art| {
+            // An instance draws its symbol's art even when that art itself is hidden.
+            if art.visible {
+                return drawn_type_reach_in(symbols, art, place);
+            }
+            let mut shown = (**art).clone();
+            shown.visible = true;
+            drawn_type_reach_in(symbols, &shown, place)
+        })
+    };
+    let key = match (place.bent, place.joined) {
+        (false, false) => "drawn type reach",
+        (true, false) => "bent drawn type reach",
+        (false, true) => "joined drawn type reach",
+        (true, true) => "joined bent drawn type reach",
+    };
+    let reach = symbols.measured_width(key, symbol, || measuring_kept_art(measure)).unwrap_or(0.0);
+    let overrides = &n.extras().symbol_overrides;
+    if overrides.is_empty() {
+        return reach;
+    }
+    // Override paths step through groups and layers only, so they cannot change type inside a live object or nested instance.
+    symbols
+        .measure_art(symbol, |art| {
+            let parts = overrides.iter().flat_map(|o| {
+                changed_parts(art, std::slice::from_ref(o)).map(|mut part| {
+                    // The instance draws the art itself also when it is hidden.
+                    part.visible |= o.path.is_empty();
+                    part
+                })
+            });
+            let type_parts = parts.filter(|part| matches!(part.kind, NodeKind::Text(_)));
+            type_parts.map(|part| drawn_type_reach_in(symbols, &part, place)).fold(reach, f64::max)
+        })
+        .unwrap_or(0.0)
+}
+
+/// [`drawn_type_reach`] of `n`, placed by the objects of `place`.
+fn drawn_type_reach_in(symbols: &SymbolBoxes, n: &Node, place: TypePlace) -> f64 {
+    #[cfg(test)]
+    DRAWN_TYPE_VISITS.set(DRAWN_TYPE_VISITS.get() + 1);
+    let place = place.within(n);
+    let TypePlace { bent, stretched, joined, clipping } = place;
+    let members = |nodes: &[std::sync::Arc<Node>]| nodes.iter().map(|c| drawn_type_reach_in(symbols, c, place)).fold(0.0, f64::max);
     match &n.kind {
         _ if !n.visible => 0.0,
         NodeKind::Text(_) if has_object_fx(n) => 0.0,
         NodeKind::Text(_) => letters_reach(symbols, n),
         // A clip hides what the members under its clipping path draw past it.
-        _ if n.clips() => n.children().and_then(|c| c.first()).map_or(0.0, |c| {
-            let clip = if bent { std::borrow::Cow::Borrowed(&**c) } else { effects::clipping_type(c) };
-            drawn_type_reach_in(symbols, &clip, bent)
-        }),
+        _ if n.clips() => {
+            let place = TypePlace { clipping: !joined, ..place };
+            n.children().and_then(|c| c.first()).map_or(0.0, |c| drawn_type_reach_in(symbols, &effects::clipping_type_in(c, bent, joined), place))
+        }
+        _ if n.is_compound_shape() && !stretched => effects::united_type(symbols.document(), n, bent).children().map_or(0.0, |c| members(c)),
         NodeKind::SymbolInstance { symbol, xf } => {
-            let measure = || {
-                symbols.measure_art(symbol, |art| {
-                    // An instance draws its symbol's art even when that art itself is hidden.
-                    if art.visible {
-                        return drawn_type_reach_in(symbols, art, bent);
-                    }
-                    let mut shown = (**art).clone();
-                    shown.visible = true;
-                    drawn_type_reach_in(symbols, &shown, bent)
-                })
-            };
-            let key = if bent { "bent drawn type reach" } else { "drawn type reach" };
-            let reach = symbols.measured_width(key, symbol, || measuring_kept_art(measure)).unwrap_or(0.0);
-            let overrides = &n.extras().symbol_overrides;
-            let reach = if overrides.is_empty() {
-                reach
-            } else {
-                // Override paths step through groups and layers only, so they cannot change type inside a live object or nested instance.
-                symbols
-                    .measure_art(symbol, |art| {
-                        let parts = overrides.iter().flat_map(|o| {
-                            changed_parts(art, std::slice::from_ref(o)).map(|mut part| {
-                                // The instance draws the art itself also when it is hidden.
-                                part.visible |= o.path.is_empty();
-                                part
-                            })
-                        });
-                        let type_parts = parts.filter(|part| matches!(part.kind, NodeKind::Text(_)));
-                        type_parts.map(|part| drawn_type_reach_in(symbols, &part, bent)).fold(reach, f64::max)
-                    })
-                    .unwrap_or(0.0)
-            };
             let [a, b, c, d, _, _] = xf.as_coeffs();
             let keeps_axes = (b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0);
-            reach * symbols.placed_stretch(symbol, *xf) * if keeps_axes { 1.0 } else { std::f64::consts::SQRT_2 }
+            let corners = if keeps_axes { 1.0 } else { std::f64::consts::SQRT_2 };
+            drawn_instance_art_reach(symbols, n, place) * symbols.placed_stretch(symbol, *xf) * corners
         }
         NodeKind::Repeat(r) => {
-            let reach: Vec<f64> = r.repeated().iter().map(|c| drawn_type_reach_in(symbols, c, bent)).collect();
-            r.reach_of_copies(symbols, &reach) * std::f64::consts::SQRT_2
+            // Copies that enlarge a source with 9-slice guides are measured as large as they are drawn.
+            r.reach_of_copies(symbols, |c| drawn_type_reach_in(symbols, c, place)) * std::f64::consts::SQRT_2
         }
         NodeKind::Blend { children, spec } => {
             let mut stroked = false;
             n.walk_art(&mut |c| stroked |= matches!(&c.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.has_stroke())));
-            let reach = members(children);
-            let reach = if spec.orientation == vectorcraft_doc::BlendOrientation::AlignToPath { reach * std::f64::consts::SQRT_2 } else { reach };
-            if !stroked {
-                return reach;
+            let along = spec.orientation == vectorcraft_doc::BlendOrientation::AlignToPath;
+            let turned = |reach: f64| if along { reach * std::f64::consts::SQRT_2 } else { reach };
+            // A step between symbol instances can show the art of one key nearly as large as the other
+            // key is, and draw its type farther out than either.
+            let art_reach = |c: &Node, joined: bool| drawn_instance_art_reach(symbols, c, TypePlace { joined, ..place });
+            let instances = turned(effects::blend_instance_reach(symbols, n, true, joined, clipping, art_reach));
+            if !stroked && instances == 0.0 {
+                return turned(members(children));
             }
             // A step between keys whose characters have strokes can take the weight of one and the
-            // joins of another, and draw longer miter spikes than either.
+            // joins of another, and draw longer miter spikes than either. Without room left to make the
+            // steps, the keys count as if the steps placed type unevenly, with room for the longest spikes
+            // the steps could draw ([`effects::blend_type_reach`], [`effects::blend_instance_reach`]). They
+            // are measured once, so the work for blends inside one another past the limit does not double
+            // with each of them.
             sharing_measured_art(|| {
-                let steps = effects::measuring_effects(|| expand_to_measure(symbols, n)).unwrap_or_default();
-                steps.iter().map(|c| drawn_type_reach_in(symbols, c, bent)).fold(reach, f64::max)
+                // Without character strokes, only the instances can make the steps reach past the keys.
+                let unstroked = (!stroked).then(|| turned(members(children)));
+                if let Some(keys) = unstroked.filter(|keys| instances <= keys + 1e-6) {
+                    return keys;
+                }
+                let steps = effects::measuring_effects(|| expand_to_measure(symbols, n));
+                match (steps, unstroked) {
+                    (Some(steps), _) => {
+                        let keys = unstroked.unwrap_or_else(|| turned(members(children)));
+                        steps.iter().map(|c| drawn_type_reach_in(symbols, c, place)).fold(keys, f64::max)
+                    }
+                    (None, Some(keys)) => keys.max(instances),
+                    (None, None) => {
+                        let place = TypePlace { stretched: true, ..place };
+                        let spikes = effects::blend_type_reach(n, true, joined);
+                        turned(children.iter().map(|c| drawn_type_reach_in(symbols, c, place)).fold(spikes, f64::max)).max(instances)
+                    }
+                }
             })
         }
         _ => n.children().map_or(0.0, |c| members(c)),
@@ -3823,6 +4073,28 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, Document, Effect, NodeId, RepeatKind, RepeatSpec};
+
+    /// While brush art is left out, a brushed line beside type is measured as the same line without a
+    /// brush.
+    #[test]
+    fn letters_bounds_measures_only_stroke_width_without_brush_art() {
+        use vectorcraft_color::{Color, Paint};
+
+        let doc = Document::new(200.0, 100.0);
+        let symbols = doc.symbol_boxes();
+        let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        let mut line = Node::path(NodeId(1), shapes::line(craft_geom::Point::new(150.0, 40.0), craft_geom::Point::new(150.0, 60.0)), look);
+        let text = Arc::new(stroked_type(2, "A"));
+        let measure = |line| {
+            let n = Node::new(NodeId(3), NodeKind::Intertwine { children: vec![text.clone(), Arc::new(line)] });
+            let work = OutputWork::measuring(true);
+            work.letters.set(true);
+            crate::brush_fx::without_brush_art(|| letters_bounds(&symbols, &n, true, false, &work)).flatten().unwrap()
+        };
+        let plain = measure(line.clone());
+        line.appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        assert_eq!(measure(line), plain);
+    }
 
     /// A hard drop shadow `x` pt to the right.
     fn shadow(x: f64) -> Effect {
@@ -5192,7 +5464,8 @@ mod tests {
     }
 
     /// A grid in a copy that Flip Columns turns over starts at that copy's right side and still runs
-    /// to the right, two tiles past the box of a copy of three tiles.
+    /// to the right, two tiles past the box of a copy of three tiles. The visual bounds hold those
+    /// tiles, so the reach past them does not count them again.
     #[test]
     fn a_grid_in_a_turned_over_copy_is_measured_where_it_draws() {
         let doc = Document::new(200.0, 200.0);
@@ -5204,10 +5477,57 @@ mod tests {
             row
         };
         let pitch = spiked_blend().geometric_bounds_with(&symbols).unwrap().width() + 10.0;
-        let reach = |flip: bool| steps_within(&symbols, &in_grid(row(row(spiked_blend(), 3, false), 2, flip)), MAX_MEASURED_ART).0;
-        let (plain, flipped) = (reach(false), reach(true));
-        assert!(plain < pitch, "{plain} without Flip Columns");
-        assert!(flipped > 1.5 * pitch, "{flipped} with Flip Columns, tiles {pitch} apart");
+        let measure = |flip: bool| {
+            let live = in_grid(row(row(spiked_blend(), 3, false), 2, flip));
+            (steps_within(&symbols, &live, MAX_MEASURED_ART).0, live.visual_bounds_with(&symbols).unwrap().width())
+        };
+        let ((plain, width), (flipped, flipped_width)) = (measure(false), measure(true));
+        assert!(plain < pitch && flipped < pitch, "{plain}, and {flipped} with Flip Columns, tiles {pitch} apart");
+        assert!(flipped_width > width + 1.5 * pitch, "{flipped_width} across with Flip Columns, {width} without");
+    }
+
+    /// A symbol holds a grid and an envelope that draws symbol art past its surface. The box of a grid
+    /// that flips an instance of it leaves that art out, so the reach past the box counts it.
+    #[test]
+    fn a_grid_that_flips_a_grid_in_a_symbol_is_measured_with_the_envelope_beside_it() {
+        use vectorcraft_color::{Color, Paint};
+        let mut doc = Document::new(400.0, 400.0);
+        let square = |id: u64, x: f64, y: f64| {
+            let path = shapes::rectangle(Rect::new(x, y, x + 20.0, y + 20.0));
+            Node::path(NodeId(id), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+        };
+        let instance = |id: u64, symbol: &str| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        let row = |art: Node, columns: u32, flip: bool| {
+            let mut row = in_grid(art);
+            let NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Grid { rows, cols, flip_cols, .. }, .. }) = &mut row.kind else { panic!("a grid") };
+            (*rows, *cols, *flip_cols) = (1, columns, flip);
+            row
+        };
+        // The envelope maps the 20 pt square round the origin to 0..40, and the art past that square to
+        // 60..100 across and 70..110 down.
+        let points = vectorcraft_doc::live::grid_points(Rect::new(0.0, 0.0, 40.0, 40.0), 1, 1);
+        let envelope = NodeKind::Envelope {
+            content: vec![Arc::new(instance(2, "Far"))],
+            kind: Box::new(vectorcraft_doc::EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] }),
+            fidelity: 50.0,
+            editing: false,
+            options: Default::default(),
+            frame: Box::new(Affine::IDENTITY),
+        };
+        let both = vec![Arc::new(row(square(3, 0.0, 0.0), 3, false)), Arc::new(Node::new(NodeId(4), envelope))];
+        for (name, art) in [("Far", square(1, 20.0, 25.0)), ("Both", Node::group(NodeId(5), both))] {
+            doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        }
+        let symbols = doc.symbol_boxes();
+        let flipped = row(instance(6, "Both"), 2, true);
+        let measured = evaluated_bounds(&symbols, &flipped, TypeArt::Live).unwrap();
+        let copies = expand_to_measure(&symbols, &flipped).unwrap();
+        assert_eq!(copies.len(), 2);
+        for copy in &copies {
+            let drawn = evaluated_bounds(&symbols, copy, TypeArt::Live).unwrap();
+            assert!(drawn.y1 > 109.0, "{drawn:?} holds the art that the envelope draws");
+            assert!(measured.inflate(1e-6, 1e-6).contains_rect(drawn), "{measured:?} does not hold {drawn:?}");
+        }
     }
 
     /// With no objects left to measure with, the box of a blend that aligns to its path still holds
@@ -5228,6 +5548,114 @@ mod tests {
         assert_eq!(MEASURED_ART_LEFT.take(), Some(0));
         let estimate = estimate.expect("a box past the limit");
         assert!(estimate.inflate(1e-6, 1e-6).contains_rect(drawn), "{estimate:?}, {drawn:?}");
+    }
+
+    /// With no objects left to measure with, blends of stroked type inside one another are walked once:
+    /// each of their objects is measured one time, however deep they are.
+    #[test]
+    fn blends_of_stroked_type_inside_one_another_are_walked_once_past_the_limit() {
+        const DEPTH: usize = 16;
+        let doc = Document::new(200.0, 200.0);
+        let symbols = doc.symbol_boxes();
+        let text = Arc::new(stroked_type(1, "A"));
+        let nested = (0..DEPTH).fold(text.clone(), |inner, _| {
+            let children = vec![inner, text.clone()];
+            Arc::new(Node::new(NodeId(2), NodeKind::Blend { children, spec: Default::default() }))
+        });
+        let before = DRAWN_TYPE_VISITS.get();
+        MEASURED_ART_LEFT.set(Some(0));
+        drawn_type_reach(&symbols, &nested);
+        assert_eq!(MEASURED_ART_LEFT.take(), Some(0));
+        // Each blend and its second key, and the innermost type.
+        assert_eq!(DRAWN_TYPE_VISITS.get() - before, 2 * DEPTH + 1);
+    }
+
+    /// With no objects left to measure with, a blend keeps room for steps that take the weight of one
+    /// key's character stroke and the miter limit of the other's, and draw longer spikes than either.
+    #[test]
+    fn a_blend_of_stroked_type_past_the_limit_keeps_room_for_the_spikes_of_its_steps() {
+        use vectorcraft_color::{Color, Paint};
+        // The first use of the wedge adds its font.
+        let _adding = crate::tests_fontchange::adding_fonts();
+        let doc = Document::new(400.0, 200.0);
+        let symbols = doc.symbol_boxes();
+        let key = |id: u64, x: f64, stroke_width: f64, stroke_miter_limit: f64| {
+            let style = vectorcraft_doc::CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width, stroke_miter_limit, ..Default::default() };
+            let t = vectorcraft_text::test_fonts::wedge_type(craft_geom::Point::new(x, 90.0), style).unwrap();
+            Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t))))
+        };
+        // The heavy stroke bevels the tip of its wedge, and the light one draws a spike 3.5 pt long.
+        let children = vec![key(1, 40.0, 20.0, 2.0), key(2, 160.0, 1.0, 20.0)];
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(9), ..Default::default() };
+        let blend = Node::new(NodeId(3), NodeKind::Blend { children: children.clone(), spec: Box::new(spec) });
+        let keys = children.iter().map(|c| drawn_type_reach(&symbols, c)).fold(0.0, f64::max);
+        let steps = drawn_type_reach(&symbols, &blend);
+        assert!(steps > keys + 5.0, "the steps reach {steps}, the keys {keys}");
+        MEASURED_ART_LEFT.set(Some(0));
+        let estimate = drawn_type_reach(&symbols, &blend);
+        assert_eq!(MEASURED_ART_LEFT.take(), Some(0));
+        assert!(estimate >= steps, "{estimate} without the steps, {steps} with them");
+    }
+
+    /// The steps of a blend between instances of two symbols show the stroked type of one at a size
+    /// between the keys, larger than its key, so their spikes count, past the limit too.
+    #[test]
+    fn a_blend_of_symbol_instances_keeps_room_for_the_spikes_of_the_steps_that_grow() {
+        use vectorcraft_color::{Color, Paint};
+        // The first use of the wedge adds its font.
+        let _adding = crate::tests_fontchange::adding_fonts();
+        let mut doc = Document::new(400.0, 400.0);
+        let style =
+            vectorcraft_doc::CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 8.0, stroke_miter_limit: 10.0, ..Default::default() };
+        let wedge = vectorcraft_text::test_fonts::wedge_type(craft_geom::Point::new(0.0, 0.0), style).unwrap();
+        let wedge = Node::new(NodeId(1), NodeKind::Text(Box::new(wedge)));
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0));
+        let square = Node::path(NodeId(2), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        for (name, art) in [("Wedge", wedge), ("Square", square)] {
+            doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        }
+        let symbols = doc.symbol_boxes();
+        let key = |id: u64, symbol: &str, scale: f64| {
+            Arc::new(Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::scale(scale) }))
+        };
+        let children = vec![key(3, "Wedge", 1.0), key(4, "Square", 3.0)];
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(9), ..Default::default() };
+        let blend = Node::new(NodeId(5), NodeKind::Blend { children: children.clone(), spec: Box::new(spec) });
+        let keys = children.iter().map(|c| drawn_type_reach(&symbols, c)).fold(0.0, f64::max);
+        let steps = drawn_type_reach(&symbols, &blend);
+        assert!(keys > 20.0 && steps > 1.7 * keys, "the steps reach {steps}, the keys {keys}");
+        MEASURED_ART_LEFT.set(Some(0));
+        let estimate = drawn_type_reach(&symbols, &blend);
+        assert_eq!(MEASURED_ART_LEFT.take(), Some(0));
+        assert!(estimate >= steps, "{estimate} without the steps, {steps} with them");
+    }
+
+    /// The drawn spikes of type in the enlarged copies of a symbol instance count as far as the 9-slice
+    /// guides of the symbol stretch them there, which is more than the copies are enlarged.
+    #[test]
+    fn a_repeater_keeps_room_for_the_spikes_that_guides_stretch_in_its_copies() {
+        use vectorcraft_color::{Color, Paint};
+        // The first use of the wedge adds its font.
+        let _adding = crate::tests_fontchange::adding_fonts();
+        let mut doc = Document::new(400.0, 400.0);
+        let style =
+            vectorcraft_doc::CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 8.0, stroke_miter_limit: 10.0, ..Default::default() };
+        let wedge = vectorcraft_text::test_fonts::wedge_type(craft_geom::Point::new(40.0, 100.0), style).unwrap();
+        let wedge = Node::new(NodeId(1), NodeKind::Text(Box::new(wedge)));
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(wedge) });
+        let instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf: Affine::IDENTITY });
+        let boundary = Node::path(NodeId(3), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+        let mut spec = RepeatSpec::repeater(vec![Arc::new(instance)], Arc::new(boundary));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        (grid.clipped, grid.content) = (false, 300.0);
+        let repeat = Node::new(NodeId(4), NodeKind::Repeat(spec));
+        let plain = drawn_type_reach(&doc.symbol_boxes(), &repeat);
+        doc.set_symbol_nine_slice("Wedge", Some(Default::default()));
+        let symbols = doc.symbol_boxes();
+        let stretch = symbols.placed_stretch("Wedge", Affine::scale(3.0));
+        assert!(plain > 0.0 && stretch > 3.5, "setup: {plain} {stretch}");
+        let guided = drawn_type_reach(&symbols, &repeat);
+        assert!((guided - plain * stretch / 3.0).abs() < 1e-6 * guided, "{guided} is {stretch} / 3 times {plain}");
     }
 
     /// The reach kept for a symbol's art does not depend on what the measure around the first

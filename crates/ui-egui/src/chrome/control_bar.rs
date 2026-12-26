@@ -8,6 +8,7 @@ use craft::ui::form::Field;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::popover::Popover;
+use craft::ui::runtime::env::Label;
 use craft::ui::shell::{BarGrip, OptionsBarPlace};
 use craft::ui::style::SurfaceKind;
 use craft::ui::text::NumberField;
@@ -24,30 +25,37 @@ use crate::panels::stroke as stroke_panel;
 pub(crate) mod rank {
     /// The Select Similar button and its menu: the first to leave.
     pub const SELECT_SIMILAR: u8 = 1;
-    /// The Snapping menu and the active tool's options menu (Selection Options, New Type Options): the tool's menu
-    /// leaves first.
+    /// The Artboard tool's Include Locked and Hidden, the first to leave with that tool, which never shows Select
+    /// Similar.
+    pub const LOCKED_ART: u8 = 1;
+    /// The Snapping menu.
     pub const SNAPPING: u8 = 2;
+    /// The active tool's options menu (Selection Options or New Type Options): it leaves after Select Similar and
+    /// Snapping, and takes no room from the controls of the selected objects.
+    pub const TOOL_MENU: u8 = 3;
     /// The object's inline reference point, X/Y fields and Width/Height fields, in that order, while the type groups
-    /// show: they leave after Select Similar and Snapping and before the type groups, the reference point first.
-    pub const TYPE_FIELDS: [u8; 3] = [3, 4, 5];
+    /// show: they leave after Select Similar, Snapping and the tool's options menu and before the type groups, the
+    /// reference point first.
+    pub const TYPE_FIELDS: [u8; 3] = [4, 5, 6];
     /// The type groups (Character, Paragraph and area type's vertical alignment) and the Align buttons after them:
-    /// they leave after Select Similar, Snapping and, while they show, the X/Y/W/H fields ([`TYPE_FIELDS`]), and
-    /// before every other member, so Opacity, the Style chip and Recolor Artwork show while type is selected.
-    pub const TYPE: u8 = 6;
+    /// they leave after Select Similar, Snapping, the tool's options menu and, while they show, the X/Y/W/H fields
+    /// ([`TYPE_FIELDS`]), and before every other member, so Opacity, the Style chip and Recolor Artwork show while
+    /// type is selected.
+    pub const TYPE: u8 = 7;
     /// The parts of a group that its other members work without: the width profile, Recolor Artwork, Global Edit
     /// Options, Document Setup, an image's Edit Original.
-    pub const DETAIL: u8 = 7;
+    pub const DETAIL: u8 = 8;
     /// The Opacity link and field: they leave before the groups, so the narrower Style link and chip after them
     /// can show without them.
-    pub const OPACITY: u8 = 8;
+    pub const OPACITY: u8 = 9;
     /// The inline reference point for an object, or the full set of artboard fields.
-    pub const FIELDS: u8 = 9;
+    pub const FIELDS: u8 = 10;
     /// The ordinary control groups, including the object's X/Y fields.
-    pub const GROUP: u8 = 10;
+    pub const GROUP: u8 = 11;
     /// The object's Width, Height and aspect ratio lock.
-    pub const SIZE: u8 = 11;
+    pub const SIZE: u8 = 12;
     /// The Envelope mode buttons keep the way back to editing the envelope or its contents.
-    pub const EDIT_MODE: u8 = 12;
+    pub const EDIT_MODE: u8 = 13;
 }
 
 /// An anchor button: icon, tooltip, command and the convert command's `to`.
@@ -346,11 +354,83 @@ fn global_edit_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     ranked(ui, rank::DETAIL, |ui| {
         let options = IconButton::new(IconId::new("chevron-down")).label(label).enabled(!on).show(ui);
         // Properties' popover with the bar's own flag: closed while Global Edit is on, and it stays closed after.
-        let id = options.response.id.with("open");
-        let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+        let mut open = app.ui.bar_popovers.global_edit;
         crate::panels::properties::global_edit_popover(app, ui, &options.response, &mut open);
-        ui.data_mut(|d| d.insert_temp(id, open));
+        app.ui.bar_popovers.global_edit = open;
+        note_popover_opener(app, ui, BarOpener::GlobalEdit);
     });
+}
+
+/// A control of the Control bar whose popover's open state the app keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BarOpener {
+    /// The Fill or Stroke chip with this response id, the one its open palette keeps.
+    PaintChip(egui::Id),
+    /// The "Stroke:" link.
+    Stroke,
+    /// The "Opacity:" link.
+    Opacity,
+    /// The Global Edit Options dropdown.
+    GlobalEdit,
+    /// The Transform link.
+    Transform,
+}
+
+/// The open popovers of the Control bar, and which of the controls that open them the bar drew in this pass.
+/// `UiState::paint_popover` holds the Fill and Stroke chips' popover, and the Transform panel's state the Transform
+/// link's.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BarPopovers {
+    /// The Stroke panel is open under the "Stroke:" link.
+    pub(crate) stroke: bool,
+    /// The Transparency panel is open under the "Opacity:" link.
+    pub(crate) transparency: bool,
+    /// The Global Edit Options are open.
+    pub(crate) global_edit: bool,
+    /// Whether the bar last ran floating.
+    floating: bool,
+    /// The controls drawn in this pass.
+    drawn: Vec<BarOpener>,
+    /// The bar ran in this pass to be drawn.
+    ran: bool,
+    /// The bar ran in this pass to be measured.
+    measured: bool,
+}
+
+impl BarPopovers {
+    /// Whether a popover kept here is open.
+    fn any_open(&self) -> bool {
+        self.stroke || self.transparency || self.global_edit
+    }
+}
+
+/// Notes that the Control bar draws `opener` in this pass. A run that only measures the bar notes nothing: it also runs
+/// the members that a narrow bar leaves out.
+pub(crate) fn note_popover_opener(app: &mut VectorcraftApp, ui: &Ui, opener: BarOpener) {
+    let drawn = &mut app.ui.bar_popovers.drawn;
+    if !crate::panels::measuring(ui) && !drawn.contains(&opener) {
+        drawn.push(opener);
+    }
+}
+
+/// Closes each popover of the Control bar whose control the bar did not draw in this pass: the bar is hidden or too
+/// narrow for the control, or the selection, the tool or the bar's panel menu took the control away. A popover left
+/// open would open again with its control. Runs after the shell's pass. A pass that only measured the bar closes
+/// nothing here. While one of these popovers is open the bar's slot runs in every pass ([`control_version`]), so a bar on
+/// screen always notes its controls.
+pub(crate) fn close_hidden_bar_popovers(app: &mut VectorcraftApp) {
+    let popovers = &mut app.ui.bar_popovers;
+    let drawn = std::mem::take(&mut popovers.drawn);
+    let (ran, measured) = (std::mem::take(&mut popovers.ran), std::mem::take(&mut popovers.measured));
+    if measured && !ran {
+        return;
+    }
+    let shows = |opener| drawn.contains(&opener);
+    popovers.stroke &= shows(BarOpener::Stroke);
+    popovers.transparency &= shows(BarOpener::Opacity);
+    popovers.global_edit &= shows(BarOpener::GlobalEdit);
+    app.ui.transform_panel.popover &= shows(BarOpener::Transform);
+    crate::panels::close_hidden_bar_palette(app, |chip| shows(BarOpener::PaintChip(chip)));
 }
 
 /// The Control bar's Fill and Stroke group: the fill and stroke chips, the Stroke link with the weight, and
@@ -389,15 +469,15 @@ fn opacity_field(app: &mut VectorcraftApp, ui: &mut Ui, opacity: f32, selected: 
             link |= number.link;
             keep_events(&mut edit, number.edit);
         });
-        let open_id = field.output.id.with("transparency_popover_open");
-        let mut open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+        let mut open = app.ui.bar_popovers.transparency;
         if link {
             open = !open;
         }
         Popover::new(tl!("Transparency"), Bind::bound(&mut open)).opened_by(&field.output).show(ui, |ui, _| {
             Stack::new().width(LeastWidth::DockColumn).show(ui, |ui, _| crate::panels::popup_view::show(app, ui, crate::panels::transparency::show));
         });
-        ui.data_mut(|d| d.insert_temp(open_id, open));
+        app.ui.bar_popovers.transparency = open;
+        note_popover_opener(app, ui, BarOpener::Opacity);
     });
     if let Some(edit) = edit {
         crate::panels::transparency::apply_opacity(app, &edit, selected);
@@ -617,7 +697,7 @@ fn object_name(app: &VectorcraftApp, anchors: AnchorControls) -> Option<(&'stati
 
 /// The Control bar's object label, `label`. For one selected image (`image`: Linked File or Embedded) it is a
 /// link, and a click opens the Links panel on the image with its Link Info.
-fn object_label(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, image: bool) {
+fn object_label(app: &mut VectorcraftApp, ui: &mut Ui, label: Label, image: bool) {
     if !image {
         Text::new(label).elide(Elide::End).show(ui);
     } else if crate::panels::option_link(label).show(ui).clicked() {
@@ -634,13 +714,24 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
     };
     let count = st.selection.objects.len();
     let has_first = st.selection.objects.first().is_some_and(|id| st.doc.node(*id).is_some());
+    let show_count = app.session.prefs.show_selection_count_in_control_bar;
     if group_on(app, "snapping") {
         snapping_menu(app, ui);
     }
     let anchors = anchor_controls(app);
-    let (label, image) = match object_name(app, anchors) {
-        Some(named) => named,
-        None => (tl!(crate::panels::appearance::summary(app).map_or("No Selection", |s| s.label)), false),
+    let (label, image): (Label, bool) = match object_name(app, anchors) {
+        Some((name, image)) => (name.into(), image),
+        None => {
+            let summary = crate::panels::appearance::summary(app);
+            let name = tl!(summary.as_deref().map_or("No Selection", |s| s.label));
+            let selected = summary.as_deref().map_or(0, |s| s.count);
+            if show_count && selected > 1 {
+                let count = selected.to_string();
+                (crate::i18n::fmt(tl!("({count}) {name}"), &[("count", &count), ("name", name)]).into(), false)
+            } else {
+                (name.into(), false)
+            }
+        }
     };
     object_label(app, ui, label, image);
     // With the Artboard tool in use, the bar shows the active artboard's controls in place
@@ -766,7 +857,7 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
     let placement = control_bar_placement(&app.ui);
     let groups = &app.ui.control_bar_hidden_groups;
     let Some(st) = app.session.active() else {
-        return Some(inputs::generation(ctx, "control-empty-slot", (placement, groups.clone())));
+        return Some(inputs::generation(ctx, "control-empty-slot", (placement, groups.clone(), crate::i18n::current())));
     };
     let session = &app.session;
     let tool = session.tool_id();
@@ -794,6 +885,7 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
         || !app.edit_scopes.is_empty()
         || !app.edit_previews.is_empty()
         || app.ui.paint_popover.is_some()
+        || app.ui.bar_popovers.any_open()
         || crate::panels::transform::memo_pending(app, ctx);
     let live = editing.then(|| ctx.cumulative_pass_nr());
     // This group owns a pass-scoped style popover and reads a private thumbnail preview
@@ -811,7 +903,12 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
             inputs::editing(app, ctx),
             inputs::alignment(app),
             inputs::transform(app),
-            (SnapChecks::of(app), crate::menus::selection_options::states(&session.prefs), crate::icons::ToolIcons::of(&session.prefs)),
+            (
+                SnapChecks::of(app),
+                crate::menus::selection_options::states(&session.prefs),
+                crate::icons::ToolIcons::of(&session.prefs),
+                crate::i18n::current(),
+            ),
             inputs::selection(app, ctx),
             (inputs::stroke_profiles(app, ctx), session.fill_active),
             (crate::panels::color_key(), vectorcraft_text::layout_inputs(), vectorcraft_plugins::registry::revision()),
@@ -824,7 +921,20 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
 /// or the bottom of the window, or floating over the body ([`control_bar_place`]). It starts with the grip that
 /// moves it and ends with the panel menu; a bar too narrow for its members leaves them out by their [`rank`].
 pub fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
+    if crate::panels::measuring(ui) {
+        app.ui.bar_popovers.measured = true;
+    } else {
+        app.ui.bar_popovers.ran = true;
+    }
     let floating = control_bar_place(&app.ui).floating;
+    if app.ui.bar_popovers.floating != floating {
+        // The bar left the window's edge or docked: the popovers opened from it before close, as when it is hidden.
+        let popovers = &mut app.ui.bar_popovers;
+        popovers.floating = floating;
+        (popovers.stroke, popovers.transparency, popovers.global_edit) = (false, false, false);
+        app.ui.transform_panel.popover = false;
+        crate::panels::close_hidden_bar_palette(app, |_| false);
+    }
     let menu_rows = panel_menu_rows(app);
     let mut picked = None;
     // PLAN: Crop Image's Apply and Cancel are `Bar::commit_cancel`, but chrome-w10's `control_bar_options(app, ui)`

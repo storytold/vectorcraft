@@ -325,6 +325,11 @@ fn a_packs_message_keeps_the_warning_to_select_again() {
     assert!(both(&a), "shown before: {}", a.ui.status);
     announce_end(&mut a, "sv", None, None);
     assert!(both(&a) && a.ui.status.contains("Swedish"), "a second install ended: {}", a.ui.status);
+    // The list that the bar asked for has no pack for the language.
+    a.language_packs.wanted = Some("kok".into());
+    tick(&mut a, &egui::Context::default());
+    let kept = a.ui.status.contains("There is no Language pack for Konkani yet.") && a.ui.status.ends_with("Select them again.");
+    assert!(kept, "the list arrived: {}", a.ui.status);
     a.status("Saved");
     announce_end(&mut a, "kok", None, None);
     assert!(a.ui.status.ends_with("is installed."), "no warning: {}", a.ui.status);
@@ -440,6 +445,14 @@ fn closing_the_bar_hides_it_for_that_document() {
     konkani_document(&mut a);
     assert!(has(&settled(&mut a), "needs a Language pack"), "another document in the language offers it again");
     assert!(installed().is_empty(), "nothing installed without a click");
+}
+
+/// A regional pack is named by its own entry of the documents' languages, and by its language where it has none.
+#[test]
+fn a_regional_pack_is_named_by_its_own_language() {
+    assert_eq!(language_name("pt-br", Some("Português (Brasil)")), "Portuguese: Brazilian (Português (Brasil))");
+    assert_eq!(language_name("pt-pt", Some("Português")), "Portuguese (Português)");
+    assert_eq!(language_name("nn", None), "Norwegian: Nynorsk");
 }
 
 /// Text from the index isn't ours to trust: control, bidi and tag characters are taken out and it is cut short.

@@ -269,6 +269,7 @@ impl TypeInks {
         text.cached_bounds = None;
         text.cached_baselines.clear();
         text.cached_ink = None;
+        text.cached_fit = None;
         let content = content_hash(&text).map(|hash| (hash, by_node.1, inputs));
         match content.and_then(|key| self.content.get(&key)) {
             Some(ink) => {
@@ -426,10 +427,36 @@ fn drawn_content_box(n: &Arc<Node>, to: Affine, blank_type_box: bool, symbols: &
 /// they draw the symbol art in them ([`envelope_drawn_bounds`]). Hidden objects count as they do
 /// there. The copies of a clipped Repeater have the box of its boundary.
 ///
-/// Limitation: without exact geometry, a copy that turns or flips a Repeat in its source has the
-/// turned box of the source, as in [`crate::pattern::RepeatSpec::copies_bounds`]. The copies which
-/// that Repeat lays out again along the document's axes can lie outside it.
+/// A Repeat that turns or flips another Repeat in its sources is measured by its placed copies, also
+/// in boxes without exact geometry, since the turned Repeat lays its own copies out again along the
+/// document's axes ([`crate::pattern::RepeatSpec::turns_nested_repeats`]). Its geometric bounds,
+/// which other layouts place it by, stay those of the turned source
+/// ([`crate::pattern::RepeatSpec::copies_bounds`]). The copies are measured within a fixed amount of
+/// work for each such Repeat ([`SymbolBoxes::measured_apart`]). Past it the bounds are an estimate
+/// that holds the copies, except where an envelope in them draws symbol art past its surface.
 pub(crate) fn geometric_with_drawn_envelopes(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
+    // These boxes measure every envelope so, and the copies of a Repeat as they are placed.
+    if symbols.measures_drawn_envelopes() {
+        return n.geometric(Some(symbols));
+    }
+    let NodeKind::Repeat(r) = &n.kind else { return geometric_of_sources(n, symbols, false) };
+    if symbols.measures_exact_geometry() || r.clips_copies() || !r.turns_nested_repeats(symbols) {
+        return geometric_of_sources(n, symbols, false);
+    }
+    let mut estimate = None;
+    if let Some((drawn, ran_out)) = symbols.repeat_measured_apart(r, |apart| geometric_with_drawn_envelopes(n, apart)) {
+        estimate = drawn.filter(Rect::is_finite);
+        if estimate.is_some() && !ran_out {
+            return estimate;
+        }
+    }
+    craft_geom::union_opt(estimate, geometric_of_sources(n, symbols, true))
+}
+
+/// [`geometric_with_drawn_envelopes`] with the copies of a Repeat measured by the placed boxes of its
+/// sources unless `symbols` measure exactly. The copies of a Template are placed to be measured
+/// where they can't hold a Repeat that they lay out again (`laid_out_again`).
+fn geometric_of_sources(n: &Node, symbols: &SymbolBoxes, laid_out_again: bool) -> Option<Rect> {
     let measure = |c: &Arc<Node>| geometric_with_drawn_envelopes(c, symbols);
     let union = |nodes: &[Arc<Node>]| nodes.iter().fold(None, |acc, c| craft_geom::union_opt(acc, measure(c)));
     match &n.kind {
@@ -444,6 +471,7 @@ pub(crate) fn geometric_with_drawn_envelopes(n: &Node, symbols: &SymbolBoxes) ->
             // As the copies are measured without envelopes: where each one is drawn for exact
             // geometry and for a Template, and otherwise by the placed boxes of the sources.
             let exact = symbols.measures_exact_geometry();
+            let place = exact || r.template_layout() && !laid_out_again;
             let placed = |c: &Arc<Node>, m: Affine| {
                 let work = crate::symbols::copy_measurement_cost(c, exact);
                 symbols.charge_repeat_measurement(work)?;
@@ -452,9 +480,9 @@ pub(crate) fn geometric_with_drawn_envelopes(n: &Node, symbols: &SymbolBoxes) ->
                 Some(geometric_with_drawn_envelopes(&copy, symbols))
             };
             let mut boxes = std::collections::HashMap::new();
-            let copies = r.unclipped_copy_reach(symbols, |sources, m| {
+            let copies = r.charged_copy_reach(symbols, |sources, m| {
                 sources.iter().fold(None, |acc, c| {
-                    let drawn = if m != Affine::IDENTITY && (exact || r.template_layout()) { placed(c, m) } else { None };
+                    let drawn = if m != Affine::IDENTITY && place { placed(c, m) } else { None };
                     let drawn = drawn.unwrap_or_else(|| boxes.entry(Arc::as_ptr(c)).or_insert_with(|| measure(c)).map(|b| m.transform_rect_bbox(b)));
                     craft_geom::union_opt(acc, drawn)
                 })
@@ -1335,6 +1363,48 @@ mod tests {
         }
     }
 
+    /// Art to fit a pattern tile to is measured where an envelope draws the symbol art it bends: on its
+    /// own, in a group, a blend and a Repeat, and in the art of a symbol or of a symbol nested in one,
+    /// moved, turned, in perspective and bent by another envelope.
+    #[test]
+    fn fitted_art_is_measured_where_an_envelope_draws_symbol_art() {
+        let points = [(0.0, 0.0), (40.0, 0.0), (0.0, 40.0), (40.0, 40.0)].map(|(x, y)| Point::new(x, y)).to_vec();
+        let mut doc = doc_with_symbol(Rect::new(20.0, 25.0, 40.0, 45.0));
+        let envelope = mesh_node(1, points.clone(), vec![Arc::new(art_instance())]);
+        let instance = |symbol: &str, xf| Node::new(NodeId(6), NodeKind::SymbolInstance { symbol: symbol.into(), xf });
+        for (name, art) in [("Bent", envelope.clone()), ("Outer", instance("Bent", Affine::translate((0.0, 100.0))))] {
+            doc.symbols.push(crate::Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        }
+        let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0));
+        let square = Arc::new(Node::path(NodeId(5), square, crate::Appearance::default()));
+        let members = vec![square, Arc::new(envelope.clone())];
+        let blend = NodeKind::Blend { children: members.clone(), spec: Box::default() };
+        let around = mesh_node(1, points, vec![Arc::new(instance("Bent", Affine::IDENTITY))]);
+        // Two copies side by side, as far apart as the surface is wide.
+        let mut grid = crate::pattern::RepeatSpec::grid(vec![Arc::new(envelope.clone())], 0.0, 0.0);
+        let crate::pattern::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("a grid") };
+        (*rows, *cols) = (1, 2);
+        // A projection that doubles the art.
+        let mut projected = instance("Bent", Affine::IDENTITY);
+        let projection = Some([2.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 1.0]);
+        projected.extras_mut().perspective = Some(Box::new(crate::PerspectiveAttachment { projection, ..Default::default() }));
+        for (what, n, want) in [
+            ("an envelope", envelope, Rect::new(60.0, 70.0, 100.0, 110.0)),
+            ("a group", Node::group(NodeId(4), members), Rect::new(0.0, 0.0, 100.0, 110.0)),
+            ("a blend", Node::new(NodeId(4), blend), Rect::new(0.0, 0.0, 100.0, 110.0)),
+            ("a Repeat", Node::new(NodeId(4), NodeKind::Repeat(grid)), Rect::new(60.0, 70.0, 140.0, 110.0)),
+            ("a symbol", instance("Bent", Affine::translate((200.0, 0.0))), Rect::new(260.0, 70.0, 300.0, 110.0)),
+            ("a turned symbol", instance("Bent", Affine::rotate(std::f64::consts::FRAC_PI_2)), Rect::new(-110.0, 60.0, -70.0, 100.0)),
+            ("a nested symbol", instance("Outer", Affine::translate((200.0, 0.0))), Rect::new(260.0, 170.0, 300.0, 210.0)),
+            ("a symbol in perspective", projected, Rect::new(120.0, 140.0, 200.0, 220.0)),
+            ("an envelope around a symbol", around, Rect::new(140.0, 160.0, 220.0, 240.0)),
+        ] {
+            let got = crate::live::nodes_bounds_with(&[Arc::new(n)], &doc).unwrap();
+            let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+            assert!(off.iter().all(|d| d.abs() < 1e-6), "{what}: {got:?}, not {want:?}");
+        }
+    }
+
     /// The bottom side of a top object has a tip 20 pt long and 2 pt wide. Art that reaches half its
     /// height below the square follows the tip down.
     #[test]
@@ -1442,6 +1512,39 @@ mod tests {
                 let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
                 assert!(off.iter().all(|d| d.abs() < 1e-6), "{what} {place}: {got:?}, not {want:?}");
                 assert_eq!(n.geometric_bounds_with(&doc.symbol_boxes()), Some(Rect::new(0.0, 0.0, w, h)), "{what} {place}");
+            }
+        }
+    }
+
+    /// The reflected copy of a Grid lays its tiles out to the right again, so its enveloped symbol art
+    /// is drawn to the right of the reflected box of the Grid.
+    #[test]
+    fn symbol_art_past_its_square_is_measured_in_a_reflected_grid() {
+        use crate::pattern::{RepeatKind, RepeatSpec};
+        let doc = doc_with_symbol(Rect::new(20.0, 25.0, 40.0, 45.0));
+        let points = [(0.0, 0.0), (40.0, 0.0), (0.0, 40.0), (40.0, 40.0)].map(|(x, y)| Point::new(x, y)).to_vec();
+        // Its surface is 0..40 each way, and it draws the art at (60, 70) to (100, 110).
+        let inner = Arc::new(mesh_node(1, points, vec![Arc::new(art_instance())]));
+        let mirror = |tiles: u32, flip: bool, axis: f64| {
+            let mut grid = RepeatSpec::grid(vec![inner.clone()], 0.0, 0.0);
+            let RepeatKind::Grid { rows, cols, flip_cols, .. } = &mut grid.kind else { panic!("a grid") };
+            (*rows, *cols, *flip_cols) = (1, tiles, flip);
+            let grid = Arc::new(Node::new(NodeId(8), NodeKind::Repeat(grid)));
+            let kind = RepeatKind::Mirror { angle: 90.0, center: Point::new(axis, 20.0) };
+            Node::new(NodeId(9), NodeKind::Repeat(RepeatSpec { kind, source: vec![grid] }))
+        };
+        for (what, n, want) in [
+            // The Grid draws the art in 60..140 across. Reflected about x = 100, its first tile draws
+            // it in 100..140 and the next one, 40 pt to the right, in 140..180.
+            ("two tiles", mirror(2, false, 100.0), Rect::new(60.0, 70.0, 180.0, 110.0)),
+            // The Grid draws the art in -20..180 across. Reflected about x = 200, its last tile has its
+            // surface at 480..520 and is flipped, so it draws the art in 540..580.
+            ("four tiles, every second one flipped", mirror(4, true, 200.0), Rect::new(-20.0, 70.0, 580.0, 110.0)),
+        ] {
+            for (how, symbols) in [("quick", doc.symbol_boxes()), ("exact", doc.symbol_boxes().with_exact_geometry())] {
+                let got = geometric_with_drawn_envelopes(&n, &symbols).unwrap();
+                let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+                assert!(off.iter().all(|d| d.abs() < 1e-6), "{what}, {how}: {got:?}, not {want:?}");
             }
         }
     }

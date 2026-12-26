@@ -63,6 +63,20 @@ pub(super) fn toolbar_double(ui: &UiState, panel: &str) -> bool {
     crate::panel_docking::column_of(crate::panel_docking::layout_of(ui), panel).is_some_and(|(_, column)| column.steps == Some(2))
 }
 
+/// Refuses params with a key that is not in `keys`, naming the key, and params that are not an object. Null counts as no
+/// params.
+pub(crate) fn only_params(p: &Value, keys: &[&str]) -> Result<(), String> {
+    match p {
+        Value::Null => Ok(()),
+        Value::Object(o) => match o.keys().find(|k| !keys.contains(&k.as_str())) {
+            Some(key) if keys.is_empty() => Err(format!("unknown parameter `{key}`; the command takes no parameters")),
+            Some(key) => Err(format!("unknown parameter `{key}`; the command takes: {}", keys.join(", "))),
+            None => Ok(()),
+        },
+        got => Err(format!("the params must be an object, not {got}")),
+    }
+}
+
 /// An optional `{key?: bool}` param: none when it is omitted or null (the commands then toggle).
 pub(crate) fn opt_bool(p: &Value, key: &str) -> Result<Option<bool>, String> {
     match p.get(key) {
@@ -264,12 +278,19 @@ fn run_ui_part1(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             Some(path) => io::open_reporting(app, &path),
             None => Err("no such recent file".into()),
         },
+        id if id == crate::closed_docs::LAST || crate::closed_docs::is_slot(id) => crate::closed_docs::run(app, id, p),
         "type.createFont" => {
             if !p.is_null() && !p.as_object().is_some_and(|params| params.is_empty()) {
                 return Some(Err("Create Font takes no parameters.".into()));
             }
             app.ui.font_studio.get_or_insert_with(Default::default).open = true;
             Ok(Value::Null)
+        }
+        crate::font_studio::add_art::CMD => {
+            if !p.is_null() && !p.as_object().is_some_and(|params| params.is_empty()) {
+                return Some(Err("Add Selection as Characters… takes no parameters. See document.addSelectionAsCharacters.".into()));
+            }
+            crate::font_studio::add_art::open(app, None).inspect(|_| app.ui.font_studio.get_or_insert_with(Default::default).open = true)
         }
         "type.findFont" => {
             crate::find_font::open(app);
@@ -301,6 +322,7 @@ fn run_ui_part2(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "file.clearRecent" => {
             app.ui.recent_files.clear();
             app.ui.recent_keys.clear();
+            crate::closed_docs::clear(app);
             Ok(Value::Null)
         }
         "file.recentFiles" => Ok(json!(io::recent_files(app).iter().filter(|path| recent_readable(path)).collect::<Vec<_>>())),
@@ -430,10 +452,7 @@ fn run_ui_part3(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         // preferences share one value.
         "view.preciseCursors" => {
             let on = !app.session.prefs.use_precise_cursors;
-            app.run("prefs.set", json!({"key": "usePreciseCursors", "value": on})).map(|_| {
-                crate::prefs_dialog::snapshot(app);
-                json!(on)
-            })
+            only_params(p, &[]).and_then(|()| crate::prefs_dialog::set_by_command(app, "usePreciseCursors", on)).map(|()| json!(on))
         }
         id if let Some(option) = super::selection_options::option(id) => super::selection_options::run(app, option, p),
         id if let Some(option) = super::new_type_options::option(id) => super::new_type_options::run(app, option, p),
@@ -444,10 +463,7 @@ fn run_ui_part3(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
                 return Some(Err("the web version makes no automatic saves".into()));
             }
             let on = !app.session.prefs.save_to_file_automatically;
-            app.run("prefs.set", json!({"key": "saveToFileAutomatically", "value": on})).map(|_| {
-                crate::prefs_dialog::snapshot(app);
-                json!(on)
-            })
+            only_params(p, &[]).and_then(|()| crate::prefs_dialog::set_by_command(app, "saveToFileAutomatically", on)).map(|()| json!(on))
         }
         "view.textThreads" => flag(&mut app.ui.view.text_threads),
         "type.hiddenCharacters" => flag(&mut app.ui.view.hidden_chars),
@@ -622,7 +638,7 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
                 return Some(Err("nothing selected".into()));
             }
             let shown = vectorcraft_doc::hit::drawn_document(&st.doc, st.selection.objects.iter().copied());
-            let angle = craft_geom::normalize_deg(shown.bbox_angle(&st.selection.objects));
+            let angle = craft_geom::normalize_deg(st.selection.box_angle(&shown));
             match app.view_mut() {
                 Some(v) => {
                     v.rotation = angle;

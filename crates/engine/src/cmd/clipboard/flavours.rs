@@ -303,7 +303,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clipboard Formats",
             [],
             None,
-            "{} → {flavours: [mime…]} what Copy offers other apps for the current clipboard, best first, by the Clipboard Handling preferences: image/svg+xml (copyAsSvg), application/pdf (copyAsPdf), image/emf (where the system clipboard carries enhanced metafiles: the Windows app; after image/png when the metafile can't show the art as it looks, such as transparent fills, blending modes and opacity masks), image/png (whatever the preferences, for art of at most 409,600 pt a side; PDF, EMF and PNG only for objects with an area), text/plain (a type-only copy's text, else the SVG markup with copyAsSvg when the images it embeds total at most 1 MiB); under read roots, SVG and its markup as text are left out when clipboard.exportSvg would refuse; the app publishes them on Copy and Cut",
+            "{} → {flavours: [mime…]} what Copy offers other apps for the current clipboard, best first, by the Clipboard Handling preferences: image/svg+xml (copyAsSvg), application/pdf (copyAsPdf), application/x-vectorcraft-legacy-paths (Windows app, simple opaque paths and groups only), image/emf (where the system clipboard carries enhanced metafiles: the Windows app; after image/png when the metafile can't show the art as it looks, such as transparent fills, blending modes and opacity masks), image/png (whatever the preferences, for art of at most 409,600 pt a side; PDF, EMF and PNG only for objects with an area), text/plain (a type-only copy's text, else the SVG markup with copyAsSvg when the images it embeds total at most 1 MiB); under read roots, SVG and its markup as text are left out when clipboard.exportSvg would refuse; the app publishes them on Copy and Cut",
             always,
             flavours
         ),
@@ -516,6 +516,25 @@ impl Clipboard {
         Ok(made.files.into_iter().next().map(|(_, bytes)| vectorcraft_metafile::Output { bytes, warnings, changes_look }))
     }
 
+    fn has_legacy_paths(&self) -> bool {
+        self.artboards.is_empty() && vectorcraft_eps::can_copy_legacy_paths(&self.nodes, &self.swatches)
+    }
+
+    /// Path coordinates are already points. Give even a horizontal or vertical
+    /// unpainted path a non-empty artboard without changing its scale.
+    fn legacy_paths(&self) -> Option<Vec<u8>> {
+        if !self.has_legacy_paths() {
+            return None;
+        }
+        let mut b = self.bounds()?;
+        b.x1 = b.x1.max(b.x0 + 1.0);
+        b.y1 = b.y1.max(b.y0 + 1.0);
+        // Use the exact swatches checked above. A new document's default swatch
+        // with the same name must not hide a copied spot ink.
+        let doc = fileio::with_single_artboard(self.own_document(), b, "Clipboard");
+        vectorcraft_eps::export_legacy_ai(&doc, &Default::default()).inspect_err(|e| log::warn!("clipboard paths: {e}")).ok()?.into_clipboard_paths()
+    }
+
     /// Bytes of the encoded images the objects show (what their SVG embeds as base64).
     fn image_bytes(&self) -> usize {
         self.images.values().fold(0usize, |sum, b| sum.saturating_add(b.bytes.len()))
@@ -532,8 +551,10 @@ impl Clipboard {
         }
         let text = (svg && self.image_bytes() <= COPY_TEXT_IMAGE_BYTES) || self.nodes.iter().all(type_only);
         // Art without an area (a lone guide-like line) has no page or picture.
-        let area = self.bounds().is_some_and(|b| b.width() > 0.0 && b.height() > 0.0);
-        [(SVG, svg), (PDF, pdf && area), (EMF, emf && area), (PNG, area && self.png_scale().is_some()), (TEXT, text)]
+        let bounds = self.bounds();
+        let area = bounds.is_some_and(|b| b.width() > 0.0 && b.height() > 0.0);
+        let paths = emf && bounds.is_some() && self.has_legacy_paths();
+        [(SVG, svg), (PDF, pdf && area), (AICB, paths), (EMF, emf && area), (PNG, area && self.png_scale().is_some()), (TEXT, text)]
             .into_iter()
             .filter_map(|(m, on)| on.then_some(m))
             .collect()
@@ -545,7 +566,7 @@ impl Clipboard {
     }
 
     /// What Copy offers other apps, best first, with Include SVG Code (`svg`), On Copy: PDF (`pdf`)
-    /// and an enhanced metafile (`emf`, where the system clipboard carries one) as given (see
+    /// and the Windows formats (legacy paths and enhanced metafile, `emf`) as given (see
     /// `clipboard.flavours`). A [`Flavour`] that can't be made (art too large to render) is left
     /// out; the PNG is scaled down to at most [`COPY_PNG_SIDE`] pixels a side, and left out when
     /// even [`MIN_COPY_PNG_SCALE`] can't bring it that small.
@@ -594,6 +615,7 @@ impl Clipboard {
         match mime {
             TEXT => text(self.text().or_else(svg)),
             SVG => text(svg()),
+            AICB => MadeFlavour { data: self.legacy_paths(), ..MadeFlavour::default() },
             PDF => split(self.pdf().inspect_err(|e| log::warn!("clipboard PDF: {e}")).ok().flatten()),
             EMF => self.emf().inspect_err(|e| log::warn!("clipboard EMF: {e}")).ok().flatten().map_or_else(MadeFlavour::default, |emf| MadeFlavour {
                 data: Some(emf.bytes),
@@ -736,12 +758,23 @@ impl ImageRead {
     pub fn imported(&self) -> Option<&Arc<ImportedImage>> {
         self.1.as_ref()
     }
+
+    /// Has `bytes` in place of those kept to decode the bitmap again.
+    #[cfg(test)]
+    pub(crate) fn keep_bytes(&mut self, bytes: Option<Vec<u8>>) {
+        if let Some(imported) = self.1.as_mut().and_then(Arc::get_mut) {
+            imported.bytes = bytes;
+        }
+    }
 }
 
 /// A bitmap another app copied, as its file has it, and the images made of it: a paste into a
 /// document with other color settings makes the image again ([`Clipboard::with_policies_of`]).
 pub struct ImportedImage {
     image: fileio::RasterImage,
+    /// The bitmap's bytes, when inks became RGB as `image` was decoded, to decode it again in other
+    /// color settings. `None` for other bitmaps, and when there wasn't the memory to keep them.
+    bytes: Option<Vec<u8>>,
     /// The image `clipboard.importImage` put on the clipboard.
     read: Arc<TakenImage>,
     /// The image made last for a paste into a document with other color settings.
@@ -753,8 +786,20 @@ struct TakenImage {
     policies: fileio::ImagePolicies,
     key: String,
     blob: ImageBlob,
+    /// The image object shows a CMYK image's inks through the profile the image embeds
+    /// ([`fileio::RasterImage::embedded_profile`]).
+    own_profile: bool,
     /// What the image leaves out or the policies warn of.
     warnings: Vec<String>,
+    /// The colors inks of the image have. `None` when none became RGB.
+    inks: Option<fileio::InkColors>,
+}
+
+impl TakenImage {
+    /// Whether the image comes into a document as `policies` take it.
+    fn follows(&self, policies: &fileio::ImagePolicies) -> bool {
+        !self.policies.differ_from(policies) && self.inks.as_ref().is_none_or(|inks| inks.follows(policies.color_settings()))
+    }
 }
 
 /// What makes the image of a paste ahead of it ([`ImportedImage::work`]).
@@ -765,7 +810,7 @@ impl ImportedImage {
     /// then finds it made. `None` when it is made already, and when it is the file's own.
     pub fn work(self: &Arc<Self>, d: &Document) -> Option<ImageWork> {
         let policies = fileio::ImagePolicies::of(d);
-        if self.made(&policies).is_some() || !policies.rewrites(&self.image.blob) {
+        if self.made(&policies).is_some() || !(self.inks_changed(&policies) || policies.rewrites(&self.image.blob)) {
             return None;
         }
         let imported = self.clone();
@@ -775,7 +820,31 @@ impl ImportedImage {
     /// The image as `policies` take it, when it is made already.
     fn made(&self, policies: &fileio::ImagePolicies) -> Option<Arc<TakenImage>> {
         let latest = self.latest.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        [Some(&self.read), latest.as_ref()].into_iter().flatten().find(|t| !t.policies.differ_from(policies)).cloned()
+        [Some(&self.read), latest.as_ref()].into_iter().flatten().find(|t| t.follows(policies)).cloned()
+    }
+
+    /// Whether inks that became RGB as the bitmap was first decoded would become other colors in the
+    /// color settings of `policies`.
+    fn inks_changed(&self, policies: &fileio::ImagePolicies) -> bool {
+        self.read.inks.as_ref().is_some_and(|inks| inks.changed(policies.color_settings()))
+    }
+
+    /// The bitmap as its file has it, decoded again when its inks become other colors in the color
+    /// settings of `policies`, with the colors of its inks. When it can't be decoded again, such as for
+    /// lack of memory, it keeps the colors it was read with ([`fileio::InkColors::kept`]). An error when
+    /// the work is canceled.
+    fn decoded(&self, policies: &fileio::ImagePolicies) -> Result<(fileio::RasterImage, Option<fileio::InkColors>)> {
+        let now = policies.color_settings();
+        if self.inks_changed(policies)
+            && let Some(bytes) = &self.bytes
+        {
+            let (again, inks) = fileio::with_ink_colors(now, || fileio::raster_image(bytes));
+            crate::cancel::check()?;
+            if let Ok(image) = again {
+                return Ok((image, inks));
+            }
+        }
+        Ok((self.image.clone(), self.read.inks.clone().map(|inks| inks.kept(now))))
     }
 
     /// The image as `policies` take it. The pixels of one made here are kept for the first frame that
@@ -784,12 +853,15 @@ impl ImportedImage {
         if let Some(made) = self.made(&policies) {
             return Ok(made);
         }
-        let (img, note) = policies.embedded(self.image.clone())?;
+        let (image, inks) = self.decoded(&policies)?;
+        let old_colors = inks.as_ref().and_then(fileio::InkColors::note);
+        let (img, note) = policies.embedded(image)?;
         if img.key != self.image.key {
             links::keep_pixels(&img.blob);
         }
-        let warnings = img.note.into_iter().chain(note).collect();
-        let taken = Arc::new(TakenImage { policies, key: img.key, blob: img.blob, warnings });
+        let warnings = img.note.into_iter().chain(old_colors).chain(note).collect();
+        let own_profile = img.embedded_profile == Some(true);
+        let taken = Arc::new(TakenImage { policies, key: img.key, blob: img.blob, own_profile, warnings, inks });
         *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(taken.clone());
         Ok(taken)
     }
@@ -812,16 +884,19 @@ impl std::fmt::Debug for ImportedImage {
 /// stores as PNG are decoded and encoded here, and Color Settings' policies apply through the color
 /// settings of the document in front ([`fileio::ImagePolicies`]).
 pub fn read_image(bytes: &[u8]) -> Result<ImageRead> {
-    let image = fileio::raster_image(bytes).map_err(|e| match e {
+    let policies = fileio::ImagePolicies::with(vectorcraft_color::cms::active());
+    let (image, inks) = fileio::with_ink_colors(policies.color_settings(), || fileio::raster_image(bytes));
+    let image = image.map_err(|e| match e {
         EngineError::Cancelled => e,
         e => bad("clipboard.importImage", e.to_string()),
     })?;
-    let policies = fileio::ImagePolicies::with(vectorcraft_color::cms::active());
+    let kept = inks.as_ref().and_then(|_| fileio::kept_bytes(bytes));
     let (mut img, note) = policies.embedded(image.clone())?;
     img.blob = links::readable_and_kept(img.blob, links::kept_unread(bytes), false).map_err(|e| bad("clipboard.importImage", e.to_string()))?;
     let warnings = image.note.clone().into_iter().chain(note).collect();
-    let read = Arc::new(TakenImage { policies, key: img.key.clone(), blob: img.blob.clone(), warnings });
-    Ok(ImageRead(img, Some(Arc::new(ImportedImage { image, read, latest: Mutex::default() }))))
+    let own_profile = img.embedded_profile == Some(true);
+    let read = Arc::new(TakenImage { policies, key: img.key.clone(), blob: img.blob.clone(), own_profile, warnings, inks });
+    Ok(ImageRead(img, Some(Arc::new(ImportedImage { image, bytes: kept, read, latest: Mutex::default() }))))
 }
 
 impl Clipboard {
@@ -832,13 +907,15 @@ impl Clipboard {
         let Some(imported) = &self.imported else { return Ok((None, vec![])) };
         let taken = imported.taken(fileio::ImagePolicies::of(d))?;
         let warnings = taken.warnings.clone();
-        if self.images.contains_key(&taken.key) {
+        let shown = |n: &Node| !matches!(n.kind, NodeKind::Image(_)) || n.extras().embedded_profile == taken.own_profile;
+        if self.images.contains_key(&taken.key) && self.nodes.iter().all(shown) {
             return Ok((None, warnings));
         }
         let mut clip = self.clone();
         for n in &mut clip.nodes {
             if let NodeKind::Image(im) = &mut n.kind {
                 im.key.clone_from(&taken.key);
+                fileio::set_shown_profile(n, taken.own_profile);
             }
         }
         clip.images = [(taken.key.clone(), taken.blob.clone())].into();
@@ -891,7 +968,9 @@ fn import_image(s: &mut Session, p: &Value) -> Result<Value> {
         placement: Default::default(),
         pixels: None,
     };
-    let mut clip = Clipboard { nodes: vec![Node::new(NodeId(1), NodeKind::Image(Box::new(image)))], ..Default::default() };
+    let mut node = Node::new(NodeId(1), NodeKind::Image(Box::new(image)));
+    fileio::set_shown_profile(&mut node, img.embedded_profile == Some(true));
+    let mut clip = Clipboard { nodes: vec![node], ..Default::default() };
     clip.images.insert(img.key, img.blob);
     let warnings = imported.as_ref().map(|i| i.read.warnings.clone()).unwrap_or_default();
     clip.imported = imported;
@@ -1060,8 +1139,11 @@ fn read_picture(cmd: &'static str, name: &str, bytes: &[u8]) -> Result<ArtRead> 
     art_of(cmd, load_picture(cmd, name, bytes)?, fonts)
 }
 
-/// `bytes` read as the file `name` is opened, for command `cmd`.
+/// `bytes` read as the file `name` is opened, for command `cmd`. Its type is read in the installed
+/// fonts: only the objects are pasted, without the names of fonts still to be looked up
+/// ([`Document::unresolved_fonts`]).
 fn load_picture(cmd: &str, name: &str, bytes: &[u8]) -> Result<fileio::Loaded> {
+    let _fonts = vectorcraft_text::FontWait::current().waiting().enter();
     fileio::load(name, bytes).map_err(|e| match e {
         EngineError::Cancelled => e,
         e => bad(cmd, e.to_string()),

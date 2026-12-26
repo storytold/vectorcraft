@@ -119,7 +119,8 @@ impl crate::Renderer {
             self.measuring = true;
             let before = crate::proof::prepare(old, opts, &mut self.proof_art);
             let after = crate::proof::prepare(new, opts, &mut self.proof_art);
-            if self.children_blend(&before.layers) != self.children_blend(&after.layers) {
+            let (old_symbols, new_symbols) = (before.symbol_boxes(), after.symbol_boxes());
+            if self.children_blend(&old_symbols, &before.layers) != self.children_blend(&new_symbols, &after.layers) {
                 return Changed::Everything;
             }
         }
@@ -162,7 +163,7 @@ impl crate::Renderer {
 }
 
 fn changed_with(old: &Document, new: &Document, renderer: Option<&mut crate::Renderer>, opts: &crate::RenderOptions, px: f64) -> Changed {
-    if new.pattern_edit.is_some() || !old.same_outside_layers(new) {
+    if new.pattern_edit.is_some() || !old.same_outside_layers(new) || crate::proof::placed_inks_changed(old, new, opts) {
         return Changed::Everything;
     }
     let (reach, sources) = (SymbolReach::widened(Some(px)), (None, None));

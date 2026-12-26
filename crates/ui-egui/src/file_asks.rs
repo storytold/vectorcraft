@@ -32,6 +32,9 @@ pub(crate) enum Owner {
     /// The active document when asked, made active before the continuation runs. Closing or
     /// reverting it retires the request.
     Document,
+    /// As [`Owner::Document`] while the file dialog is open, for a file whose bytes were made before it opened:
+    /// what a replace question allows after that goes on whatever is open.
+    MadeFile,
     /// Acts on no document (an app preference, a library, a shortcut set): it goes on whatever is open.
     Free,
 }
@@ -77,6 +80,29 @@ pub(crate) struct FileAsks {
     /// Numbers the replace questions so each is its own dialog.
     next_question: u64,
     automated: bool,
+    /// The names picked in a save panel while no file was there, until [`settle_picked`].
+    pub(crate) picked_free: Vec<String>,
+}
+
+/// Once per frame, after every dialog's answer has run: when nothing that was asked for is left to
+/// write a picked name (its options dialog was canceled, say), the names no longer count as free
+/// ([`vectorcraft_engine::cmd::fileio::expect_new`]). A modeless dialog, a script's palette say, writes
+/// no picked name.
+pub(crate) fn settle_picked(app: &mut VectorcraftApp) {
+    if app.file_asks.picked_free.is_empty()
+        || app.file_asks.asking()
+        // The replace-files question can still wait to open.
+        || !app.saves.replace_unanswered.is_empty()
+        || app.dialogs().is_some_and(|d| d.with(|host| host.shows_modal()))
+        || !app.background.idle()
+        || app.background.looking_up()
+        || app.saves.in_progress()
+    {
+        return;
+    }
+    for path in std::mem::take(&mut app.file_asks.picked_free) {
+        vectorcraft_engine::cmd::fileio::settle_new(&path);
+    }
 }
 
 impl FileAsks {
@@ -225,7 +251,7 @@ fn start(
     let Some(host) = app.ui_ctx.as_ref().and_then(Host::try_of_ctx) else { return Value::Null };
     let ticket = ask(host.files());
     let doc = match owner {
-        Owner::Document => app.session.active().map(|d| (d.uid, d.reverts)),
+        Owner::Document | Owner::MadeFile => app.session.active().map(|d| (d.uid, d.reverts)),
         Owner::Free => None,
     };
     let (scope, automated) = (ScopeHandle::capture(), app.automation_asked());
@@ -346,6 +372,27 @@ fn retired(app: &VectorcraftApp, uid: u64, reverts: u64) -> Option<&'static str>
     }
 }
 
+/// Makes drawing `uid` active again for a request made at its revert count `reverts`. The error says in English
+/// why the drawing can no longer receive the answer ([`retired`]), or is that of `document.activate`.
+pub(crate) fn return_to(app: &mut VectorcraftApp, (uid, reverts): (u64, u64)) -> Result<(), String> {
+    match retired(app, uid, reverts) {
+        Some(why) => Err(why.into()),
+        None => activate(app, uid),
+    }
+}
+
+/// Makes drawing `uid` active when it is open and another one is. The error is that of `document.activate`, such as
+/// the refusal of commands while a plug-in runs.
+fn activate(app: &mut VectorcraftApp, uid: u64) -> Result<(), String> {
+    let index = app.session.documents().iter().position(|d| d.uid == uid);
+    if let Some(i) = index
+        && app.session.active_index() != index
+    {
+        app.run("document.activate", json!({ "index": i }))?;
+    }
+    Ok(())
+}
+
 /// Make the original drawing active before running a continuation. The status bar explains why
 /// a closed drawing or a different loaded generation cannot receive the result.
 fn on_document(app: &mut VectorcraftApp, uid: u64, generation: Option<u64>) -> bool {
@@ -356,7 +403,7 @@ fn on_document(app: &mut VectorcraftApp, uid: u64, generation: Option<u64>) -> b
 /// drawing is closed, or was reverted since, the status bar shows `closed` or `reverted` and the
 /// answer is false.
 pub(crate) fn back_to(app: &mut VectorcraftApp, uid: u64, generation: Option<u64>, closed: &str, reverted: &str) -> bool {
-    let Some((i, state)) = app.session.documents().iter().enumerate().find(|(_, d)| d.uid == uid) else {
+    let Some(state) = app.session.documents().iter().find(|d| d.uid == uid) else {
         app.status(closed);
         return false;
     };
@@ -364,9 +411,7 @@ pub(crate) fn back_to(app: &mut VectorcraftApp, uid: u64, generation: Option<u64
         app.status(reverted);
         return false;
     }
-    if app.session.active_index() != Some(i)
-        && let Err(e) = app.run("document.activate", json!({ "index": i }))
-    {
+    if let Err(e) = activate(app, uid) {
         app.status(e);
         return false;
     }

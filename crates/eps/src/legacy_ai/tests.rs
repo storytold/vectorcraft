@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, AnchorKind, FillRule, PathData, Rect, shapes};
+use craft_geom::{Affine, AnchorKind, FillRule, PathData, Point, Rect, shapes};
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, ImageBlob, ImageObject, Node, NodeKind};
 
@@ -3548,10 +3548,143 @@ fn japanese_type_settings_are_warned_as_left_out() {
         ParaStyle { kinsoku_type: KinsokuShoriType::PushInFirst, ..ParaStyle::default() },
         ParaStyle { bunri_kinshi: true, ..ParaStyle::default() },
         ParaStyle { burasagari: Burasagari::Standard, ..ParaStyle::default() },
-        ParaStyle { kurikaeshi_moji_shori: true, ..ParaStyle::default() },
     ] {
         assert!(warned(&typed_in("Missingmincho", "日本", |t| t.set_paragraph_styles(vec![para]))));
     }
+    // `Tg` holds these.
+    for para in
+        [ParaStyle { burasagari: Burasagari::Forced, ..ParaStyle::default() }, ParaStyle { kurikaeshi_moji_shori: true, ..ParaStyle::default() }]
+    {
+        assert!(!warned(&typed_in("Missingmincho", "日本", |t| t.set_paragraph_styles(vec![para]))));
+    }
+    // A threaded frame is a text object of its own: a repeat mark that starts one has no character
+    // before it to be drawn as.
+    let threaded = |text: &str, continues: bool, on: bool| {
+        warned(&typed_in("Missingmincho", text, |t| {
+            t.first_para_lead = Some('日');
+            t.first_para_continues = continues;
+            t.para.kurikaeshi_moji_shori = on;
+        }))
+    };
+    assert!(threaded("々本", true, true));
+    assert!(!threaded("々本", true, false), "the mark is drawn as it is");
+    assert!(!threaded("々本", false, true), "a paragraph of its own");
+    assert!(!threaded("日々", true, true), "the character before the mark is in the frame");
+}
+
+/// A paragraph's Burasagari and Kurikaeshi Moji Shori.
+type Bound = (vectorcraft_doc::Burasagari, bool);
+
+/// The lines of a file's `Tg` operators, in order.
+fn bind_repeat_lines(bytes: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(bytes).lines().filter(|l| l.ends_with(" Tg")).map(str::to_string).collect()
+}
+
+/// The settings of each paragraph of each text object of a file.
+fn read_bind_repeat(bytes: &[u8]) -> Vec<Vec<Bound>> {
+    let read = texts(&crate::import(bytes).unwrap().document);
+    read.iter().map(|(_, t)| t.paragraph_styles().iter().map(|p| (p.burasagari, p.kurikaeshi_moji_shori)).collect()).collect()
+}
+
+/// A document of type in a font that isn't installed: point type, area type and type on a path in
+/// turn, one object for each text, with the settings of its paragraphs.
+fn bound_type(objects: &[(&str, &[Bound])]) -> Document {
+    use vectorcraft_doc::{CharStyle, ParaStyle, TextKind, TextObject};
+    let mut doc = Document::new(300.0, 300.0);
+    let layer = doc.layers[0].id;
+    for (i, (text, paras)) in objects.iter().enumerate() {
+        let st = CharStyle { font_family: "Missingmincho".into(), ..style(12.0, red()) };
+        let y = 20.0 + 40.0 * i as f64;
+        let mut t = TextObject::point(craft_geom::Point::new(20.0, y), text, st);
+        match i % 3 {
+            1 => {
+                t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 150.0, 40.0)) };
+                t.xf = Affine::translate((20.0, y));
+            }
+            2 => {
+                let mut line = PathData::new(vec![]);
+                line.subpaths.push(craft_geom::SubPath::polyline(&[(20.0, y).into(), (250.0, y).into()], false));
+                t.kind = TextKind::OnPath { path: line, start: 0.0, end: None };
+                t.xf = Affine::IDENTITY;
+            }
+            _ => {}
+        }
+        let styles = paras.iter().map(|&(burasagari, repeat)| ParaStyle { burasagari, kurikaeshi_moji_shori: repeat, ..ParaStyle::default() });
+        t.set_paragraph_styles(styles.collect());
+        let n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    doc
+}
+
+/// Each paragraph's Force burasagari and Kurikaeshi Moji Shori are written as `Tg`'s binding
+/// punctuation (1) and repeat character (2) (§15.3.4), in point type, area type and type on a path,
+/// Latin type included, and read back. The operator lasts into later paragraphs and text objects:
+/// it is written where the value changes, 0 sets it back, and type with neither has none.
+#[test]
+fn binding_punctuation_and_the_repeat_character_are_written_and_read_back() {
+    use vectorcraft_doc::Burasagari::{Forced, None as Off};
+    let objects: [(&str, &[Bound]); 6] = [
+        ("日本\n東京", &[(Forced, false), (Off, true)]),
+        ("日本\n東京", &[(Forced, true), (Forced, true)]),
+        ("日本", &[(Off, false)]),
+        ("Latin", &[(Forced, false)]),
+        ("日本\n\n東京", &[(Off, false), (Off, true), (Forced, false)]),
+        ("日本", &[(Off, false)]),
+    ];
+    let out = write(&bound_type(&objects));
+    assert!(!out.warnings.iter().any(|w| w == TYPE || w == TYPE_ATTRIBUTES), "{:?}", out.warnings);
+    assert_eq!(bind_repeat_lines(&out.bytes), ["1 Tg", "2 Tg", "3 Tg", "0 Tg", "1 Tg", "0 Tg", "2 Tg", "1 Tg", "0 Tg"]);
+    // With the paragraph's other attributes, before its characters.
+    let text = String::from_utf8_lossy(&out.bytes);
+    assert!(text.contains("0 Ta\n0 0 0 Ti\n1 Tg\n0 Tr\n"), "{text}");
+    let want: Vec<Vec<_>> = objects.iter().map(|(_, paras)| paras.to_vec()).collect();
+    assert_eq!(read_bind_repeat(&out.bytes), want);
+
+    // Type with neither.
+    assert_eq!(bind_repeat_lines(&write(&typed()).bytes), Vec::<String>::new());
+}
+
+/// An empty last paragraph, which has no characters, keeps its own settings, also after another
+/// empty one, and the next text object starts from them. Its alignment, indents and space before
+/// it are kept too.
+#[test]
+fn an_empty_last_paragraph_keeps_its_attributes() {
+    use vectorcraft_doc::Burasagari::{Forced, None as Off};
+    use vectorcraft_doc::{Justify, ParaStyle};
+    let objects: [(&str, &[Bound]); 4] = [
+        ("日本\n", &[(Forced, false), (Off, false)]),
+        ("Latin\n", &[(Off, false), (Forced, true)]),
+        ("日本", &[(Forced, true)]),
+        ("日本\n\n", &[(Off, true), (Off, false), (Forced, false)]),
+    ];
+    let out = write(&bound_type(&objects));
+    assert_eq!(bind_repeat_lines(&out.bytes), ["1 Tg", "0 Tg", "3 Tg", "2 Tg", "0 Tg", "1 Tg"]);
+    let want: Vec<Vec<_>> = objects.iter().map(|(_, paras)| paras.to_vec()).collect();
+    assert_eq!(read_bind_repeat(&out.bytes), want);
+
+    let last = ParaStyle { justify: Justify::Center, left_indent: 4.0, space_before: 6.0, ..ParaStyle::default() };
+    let first = ParaStyle { justify: Justify::Right, ..ParaStyle::default() };
+    let doc = typed_in("Missingmincho", "日本\n", |t| t.set_paragraph_styles(vec![first, last]));
+    let read = texts(&crate::import(&write(&doc).bytes).unwrap().document);
+    let kept: Vec<_> = read[0].1.paragraph_styles().iter().map(|p| (p.justify, p.left_indent, p.space_before)).collect();
+    assert_eq!(kept, [(Justify::Right, 0.0, 0.0), (Justify::Center, 4.0, 6.0)]);
+}
+
+/// `Tg` has no value for Regular burasagari: it is written without binding punctuation, not as the
+/// value before it, and with the repeat character of its paragraph. The warning that it is left out
+/// is for Japanese type only.
+#[test]
+fn regular_burasagari_is_written_without_binding_punctuation() {
+    use vectorcraft_doc::Burasagari::{Forced, None as Off, Standard};
+    let out = write(&bound_type(&[("日本\n東京\n大阪", &[(Forced, false), (Standard, false), (Standard, true)])]));
+    assert!(out.warnings.iter().any(|w| w == TYPE_ATTRIBUTES && w.contains("Regular burasagari")), "{:?}", out.warnings);
+    assert_eq!(bind_repeat_lines(&out.bytes), ["1 Tg", "0 Tg", "2 Tg"]);
+    assert_eq!(read_bind_repeat(&out.bytes), [[(Forced, false), (Off, false), (Off, true)]]);
+
+    let out = write(&bound_type(&[("Latin", &[(Standard, false)])]));
+    assert!(!out.warnings.iter().any(|w| w == TYPE_ATTRIBUTES), "{:?}", out.warnings);
+    assert_eq!(bind_repeat_lines(&out.bytes), Vec::<String>::new());
 }
 
 /// A legacy `.ai` text object has no character rotation: point type and area type with a rotated
@@ -3899,6 +4032,36 @@ fn graphs_are_written_with_their_records_and_open_live() {
         assert_eq!(sample::designs(&read.document), sample::designs(&doc), "{what}: the graph designs");
         assert_eq!(read.document.patterns.len(), 0, "{what}: a design is no pattern");
     }
+}
+
+/// The paint a graph keeps for a series is in its records too: with the art drawn as the graph draws it by default,
+/// the file opens with that paint, for each kind of series, and the graph is written with it again.
+#[test]
+fn a_series_paint_opens_from_a_graphs_records_alone() {
+    use crate::ai_graph::sample;
+    let mut checked = vec![];
+    for (what, doc) in sample::painted_kinds() {
+        let out = write(&doc);
+        assert!(!out.warnings.iter().any(|w| w == GRAPHS), "{what}: {:?}", out.warnings);
+        let read = crate::import(&out.bytes).unwrap();
+        let graphs = sample::graphs(&read.document);
+        assert_eq!(graphs.len(), 1, "{what}: {:?}", read.warnings);
+        let mut want = sample::by_hand();
+        if what == "filled lines" {
+            // The outline of a band is the graph's own, so an empty stroke is none.
+            want[1].stroke = None;
+        }
+        assert_eq!(graphs[0].0.series_paints, want, "{what}");
+        let customs = |bytes: &[u8]| {
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            text.split_once("%_2 Gt\n").and_then(|(_, rest)| rest.split_once("%_GT\n")).map(|(customs, _)| customs.to_string())
+        };
+        let first = customs(&out.bytes);
+        assert!(first.is_some(), "{what}: customizations");
+        assert_eq!(customs(&write(&read.document).bytes), first, "{what}: written again");
+        checked.push(what);
+    }
+    assert_eq!(checked, ["column", "stacked column", "area", "pie", "line", "filled lines", "scatter"]);
 }
 
 /// A design two graphs use is defined once in the setup, before the art, and a design no graph uses
@@ -4310,6 +4473,89 @@ fn a_pattern_of_too_many_tiles_is_written_as_one_color() {
             }
         });
         assert!(!fills.is_empty() && fills.iter().all(|c| *c == Color::rgb(1.0, 0.0, 0.0)), "{fills:?}");
+    }
+}
+
+/// A pattern fill whose tiles hold more objects and points than the file has left is written as the
+/// shape filled with its art's color, with a warning, and one that just fits keeps its tiles. The
+/// fills in the tiles take from the same room as their tiles are written.
+#[test]
+fn a_pattern_with_too_much_in_its_tiles_is_written_as_one_color() {
+    let run = |nested: bool, limit: usize| {
+        let mut doc = Document::new(200.0, 100.0);
+        let named = |name: &str| Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+        let dot = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), red(), Paint::None);
+        doc.patterns.push(vectorcraft_doc::PatternDef::new("Dots", vec![Arc::new(dot)]));
+        let square = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), if nested { named("Dots") } else { red() }, Paint::None);
+        doc.patterns.push(vectorcraft_doc::PatternDef::new("Squares", vec![Arc::new(square)]));
+        let n = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), named("Squares"), Paint::None);
+        doc.insert(doc.default_layer(), 0, n).unwrap();
+        let mut w = Writer::new(&doc, Affine::IDENTITY, &LegacyAiOptions::default());
+        w.tile_work = vectorcraft_effects::TileWork::with_limit(limit);
+        assert!(doc.layers.iter().any(|l| w.layer(l)));
+        (w.body.lines().filter(|l| *l == "f").count(), w.warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED))
+    };
+    // Thirty-six tiles of a square: the tile, the object and its four points.
+    assert_eq!(run(false, 216), (36, false));
+    assert_eq!(run(false, 215), (1, true));
+    // Each of the thirty-six tiles holds four more tiles of a square.
+    assert_eq!(run(true, 216 + 36 * 24), (36 * 4, false));
+    assert_eq!(run(true, 216 + 10 * 24), (10 * 4 + 26, true), "the first ten squares keep their tiles");
+    assert_eq!(run(true, 215), (1, true));
+}
+
+/// A line in a pattern's tile with more dashes and gaps than a file can list is written as a shape for
+/// each dash, and they count toward what the tiles may hold. Dashes that repeat a short list don't.
+#[test]
+fn dashes_a_file_cannot_list_count_toward_the_tiles_limit() {
+    let page = Rect::new(20.0, 20.0, 80.0, 80.0);
+    // Eight dashes and gaps in 5 points: about seven dashes along the 8 points of the line.
+    for (dashes, shapes_cut) in [(vec![1.0, 0.5, 0.75, 0.5, 0.5, 0.5, 0.75, 0.5], 7), (vec![1.0; 8], 0)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut line = shape(&mut doc, shapes::line(Point::new(1.0, 5.0), Point::new(9.0, 5.0)), Paint::None, red());
+        line.appearance.stroke_mut().unwrap().dash = Some(vectorcraft_doc::Dash { pattern: dashes, offset: 0.0, align_corners: false });
+        let def =
+            vectorcraft_doc::PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..vectorcraft_doc::PatternDef::new("Lines", vec![Arc::new(line)]) };
+        // The tile, the line, its two points and four for each shape.
+        let room = def.offsets_placed(Affine::IDENTITY, page).len() * (4 + 4 * shapes_cut);
+        doc.patterns.push(def);
+        let lines = Paint::Pattern { pattern: "Lines".into(), xf: Affine::IDENTITY };
+        let n = shape(&mut doc, shapes::rectangle(page), lines, Paint::None);
+        doc.insert(doc.default_layer(), 0, n).unwrap();
+        let flat = |limit: usize| {
+            let mut w = Writer::new(&doc, Affine::IDENTITY, &LegacyAiOptions::default());
+            w.tile_work = vectorcraft_effects::TileWork::with_limit(limit);
+            assert!(doc.layers.iter().any(|l| w.layer(l)));
+            w.warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED)
+        };
+        assert_eq!([flat(room), flat(room - 1)], [false, true], "{shapes_cut} shapes a line");
+    }
+}
+
+/// Type in a pattern's tile counts by its text where a text object holds it, and with the outlines it
+/// is written as where a turned character keeps it from being one.
+#[test]
+fn type_written_as_outlines_counts_toward_the_tiles_limit() {
+    for (rotation, as_outlines) in [(0.0, false), (30.0, true)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let style = vectorcraft_doc::CharStyle { rotation, fill: red(), ..Default::default() };
+        let text = vectorcraft_doc::TextObject::point(Point::new(1.0, 9.0), "gab", style);
+        let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+        let def =
+            vectorcraft_doc::PatternDef { tile: Rect::new(0.0, 0.0, 30.0, 30.0), ..vectorcraft_doc::PatternDef::new("Type", vec![Arc::new(text)]) };
+        let page = Rect::new(20.0, 20.0, 80.0, 80.0);
+        // The tile, the type and its three bytes.
+        let room = def.offsets_placed(Affine::IDENTITY, page).len() * 5;
+        doc.patterns.push(def);
+        let n = shape(&mut doc, shapes::rectangle(page), Paint::Pattern { pattern: "Type".into(), xf: Affine::IDENTITY }, Paint::None);
+        doc.insert(doc.default_layer(), 0, n).unwrap();
+        let flat = |limit: usize| {
+            let mut w = Writer::new(&doc, Affine::IDENTITY, &LegacyAiOptions::default());
+            w.tile_work = vectorcraft_effects::TileWork::with_limit(limit);
+            assert!(doc.layers.iter().any(|l| w.layer(l)));
+            w.warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED)
+        };
+        assert_eq!([flat(room), flat(100 * room)], [as_outlines, false], "turned by {rotation}");
     }
 }
 

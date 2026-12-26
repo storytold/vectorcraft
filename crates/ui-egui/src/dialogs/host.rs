@@ -1,14 +1,13 @@
 //! The app's access to its window's dialog host, and the once-per-frame pump that serves every dialog
 //! module and every held dialog.
 
-use craft::ui::dialog::{DialogId, DialogResult, HoldsOk};
-use craft::ui::patterns::form_dialogs::ParamDialog;
-use craft::ui::runtime::env::WindowKey;
+use craft::ui::dialog::DialogId;
 use craft::ui::shell::WindowDialogs;
 use serde_json::Value;
+use vectorcraft_ui_dialogs::host::context_tag;
+pub(crate) use vectorcraft_ui_dialogs::host::{PreviewsOn, open_held, open_held_with, window_dialogs};
 
 use crate::VectorcraftApp;
-use crate::graphics::context_tag;
 
 /// The most dialogs waiting for an answer at once.
 pub(crate) const MAX_WAITING: usize = 16;
@@ -18,11 +17,6 @@ pub(crate) const MAX_WAITING: usize = 16;
 #[derive(Default)]
 pub(crate) struct Told(pub Vec<(String, String)>);
 
-/// The main window's dialog host.
-pub(crate) fn window_dialogs(ctx: &egui::Context) -> WindowDialogs {
-    WindowDialogs::of(ctx, &WindowKey::main())
-}
-
 impl VectorcraftApp {
     /// The dialog host of the window, `None` before the first frame gave the app its context.
     pub(crate) fn dialogs(&self) -> Option<WindowDialogs> {
@@ -31,45 +25,36 @@ impl VectorcraftApp {
 }
 
 /// What a held dialog's open adds to [`open_held_with`].
-#[derive(Default)]
-pub(crate) struct HeldOptions {
-    /// The dialog this one opens over; it closes with its parent.
-    pub parent: Option<DialogId>,
-    /// Runs when the dialog is cancelled (a live preview's rollback).
-    pub cancel: Option<Cancel>,
-}
+pub(crate) type HeldOptions = vectorcraft_ui_dialogs::host::HeldOptions<VectorcraftApp>;
 
 /// Rolls back what a held dialog did, when it is cancelled.
-pub(crate) type Cancel = Box<dyn FnOnce(&mut VectorcraftApp)>;
+pub(crate) type Cancel = vectorcraft_ui_dialogs::host::Cancel<VectorcraftApp>;
 
 /// What a held dialog's OK runs with its answer; an `Err` keeps the dialog open with the reason under its rows.
-pub(crate) type HeldOk<A> = Box<dyn FnMut(&mut VectorcraftApp, &A) -> Result<(), String>>;
+pub(crate) type HeldOk<A> = vectorcraft_ui_dialogs::host::HeldOk<A, VectorcraftApp>;
 
-/// Runs one held dialog's pass; `Some(cancelled)` once the dialog is gone.
-type Drain = Box<dyn FnMut(&mut VectorcraftApp) -> Option<bool>>;
-
-struct Record {
-    id: DialogId,
-    /// The egui context whose dialog host shows the dialog ([`context_tag`]).
-    context: u64,
-    drain: Drain,
-    cancel: Option<Cancel>,
-}
+type Record = vectorcraft_ui_dialogs::host::Record<VectorcraftApp>;
 
 /// The held dialogs of the app: one record each, served by [`pump`].
 #[derive(Default)]
 pub(crate) struct Held(Vec<Record>);
 
 impl Held {
-    fn reopened(&self, id: DialogId) -> bool {
+    pub(super) fn reopened(&self, id: DialogId) -> bool {
         self.0.iter().any(|record| record.id == id)
+    }
+
+    pub(super) fn hold(&mut self, record: Record) {
+        // A host key can be reopened before the previous result has been pumped.
+        self.0.retain(|kept| kept.id != record.id);
+        self.0.push(record);
     }
 }
 
 /// Cancels the held dialogs opened in another egui context than the app's current one, so every record left is
 /// served by the current window's host. Each context has its own host, which numbers its openings from the start: a
 /// record of the old host is never answered, and its serial can match an opening of the same key in the new one.
-fn retire_other_contexts(app: &mut VectorcraftApp) {
+pub(super) fn retire_other_contexts(app: &mut VectorcraftApp) {
     let current = app.ui_ctx.as_ref().map(context_tag);
     let (retired, kept): (Vec<Record>, Vec<Record>) = std::mem::take(&mut app.held.0).into_iter().partition(|record| Some(record.context) != current);
     app.held.0 = kept;
@@ -80,90 +65,9 @@ fn retire_other_contexts(app: &mut VectorcraftApp) {
     }
 }
 
-fn drain<D: HoldsOk>(id: DialogId, serial: u64, mut ok: impl FnMut(&mut VectorcraftApp, &D::Answer) -> Result<(), String> + 'static) -> Drain {
-    Box::new(move |app| {
-        // Without a window nothing can answer: the dialog counts as cancelled so its rollback runs.
-        let Some(host) = app.dialogs() else { return Some(true) };
-        match host.with(|h| h.open_serial(id)) {
-            None => return host.with(|h| h.take_by_id::<D>(id)).map(|r| matches!(r, DialogResult::Cancel)),
-            Some(open) if open != serial => return Some(false),
-            Some(_) => {}
-        }
-        if let Some(answer) = host.with(|h| h.get_mut_by_id::<D>(id).and_then(D::take_ok)) {
-            // The host's lock is released while `ok` runs: it may open dialogs.
-            let verdict = ok(app, &answer).map_err(Into::into);
-            // A callback can reopen the same key. Its old verdict cannot answer that opening.
-            if app.held.reopened(id) {
-                return Some(false);
-            }
-            host.with(|h| {
-                if h.open_serial(id) == Some(serial)
-                    && let Some(d) = h.get_mut_by_id::<D>(id)
-                {
-                    d.answer_ok(verdict);
-                }
-            });
-        }
-        // A replace-by-open can leave the retired opening's Cancel under the same dialog ID.
-        // A live opening has no final result for this record yet.
-        None
-    })
-}
-
-/// Opens `dialog` holding its OK: OK runs `ok`, and an `Err` keeps the dialog open with the reason under its
-/// rows. `None` without a window.
-pub(crate) fn open_held<D: HoldsOk>(
-    app: &mut VectorcraftApp,
-    dialog: D,
-    ok: impl FnMut(&mut VectorcraftApp, &D::Answer) -> Result<(), String> + 'static,
-) -> Option<DialogId> {
-    open_held_with(app, dialog, ok, HeldOptions::default())
-}
-
-/// [`open_held`] with a parent and a cancel hook.
-pub(crate) fn open_held_with<D: HoldsOk>(
-    app: &mut VectorcraftApp,
-    dialog: D,
-    ok: impl FnMut(&mut VectorcraftApp, &D::Answer) -> Result<(), String> + 'static,
-    options: HeldOptions,
-) -> Option<DialogId> {
-    retire_other_contexts(app);
-    let ctx = app.ui_ctx.clone()?;
-    let host = window_dialogs(&ctx);
-    let dialog = dialog.held_ok();
-    let (id, serial) = host.with(|h| {
-        let id = match options.parent {
-            Some(parent) => h.open_child(dialog, parent),
-            None => h.open(dialog),
-        };
-        h.open_serial(id).map(|serial| (id, serial))
-    })?;
-    // A host key can be reopened before the previous result has been pumped.
-    app.held.0.retain(|record| record.id != id);
-    app.held.0.push(Record { id, context: context_tag(&ctx), drain: drain::<D>(id, serial, ok), cancel: options.cancel });
-    Some(id)
-}
-
 /// The canvas of the window that shows the active document, for a dialog that previews on it.
 pub(crate) fn preview_canvas(app: &VectorcraftApp) -> Option<egui::Id> {
     crate::doc_windows::current(app).map(crate::canvas::canvas_id)
-}
-
-/// A parameter dialog's Preview box over a document canvas.
-pub(crate) trait PreviewsOn {
-    /// Shows the Preview box when `on`, and then registers `canvas` (from [`preview_canvas`]): the modal layer leaves
-    /// that canvas open to the wheel, which still moves the view.
-    fn previews_on(self, on: bool, canvas: Option<egui::Id>) -> Self;
-}
-
-impl PreviewsOn for ParamDialog<'_> {
-    fn previews_on(self, on: bool, canvas: Option<egui::Id>) -> Self {
-        let dialog = self.previews(on);
-        match canvas.filter(|_| on) {
-            Some(canvas) => dialog.canvas(canvas),
-            None => dialog,
-        }
-    }
 }
 
 /// The dialog on top of the stack.
@@ -193,10 +97,12 @@ pub(crate) fn reset_top(app: &mut VectorcraftApp) -> Result<Value, String> {
 }
 
 /// Pushes the app's facts into the dialogs that convert against them (Create Object Mosaic against the selected
-/// image, Width Point Edit against the selected stroke), and loads the tool settings of a machine chosen in Cut.
+/// image, Width Point Edit against the selected stroke, Transform Each against the canvas), and loads the tool settings
+/// of a machine chosen in Cut.
 pub(crate) fn sync(app: &mut VectorcraftApp) {
     super::object_mosaic::sync(app);
     super::width_point::sync(app);
+    super::transform_each::sync(app);
     super::cut::sync(app);
 }
 
@@ -218,6 +124,7 @@ fn pump_dialogs(app: &mut VectorcraftApp, ctx: &egui::Context) {
         crate::file_asks::pump,
         crate::io::save::pump,
         crate::unsaved::pump,
+        crate::closed_docs::pump,
         super::safe_mode::pump,
         crate::updates_ui::pump,
         super::profile_mismatch::pump,
@@ -226,7 +133,7 @@ fn pump_dialogs(app: &mut VectorcraftApp, ctx: &egui::Context) {
         super::find_links::pump,
     );
     super::missing_fonts::open_next(app);
-    super::text_import::open_next(app);
+    super::import_opens::open_next(app);
     pumps!(app, ctx;
         super::dxf_import::pump,
         super::import_pdf::pump,
@@ -270,6 +177,7 @@ fn pump_dialogs(app: &mut VectorcraftApp, ctx: &egui::Context) {
         super::kinsoku_sets::pump,
         super::composite_fonts::pump,
         super::compare_fonts::pump,
+        crate::font_studio::add_art::pump,
         crate::canvas::font_comparison::pump,
         super::bullets_numbering::pump,
         super::find_replace::pump,
@@ -296,6 +204,8 @@ fn pump_dialogs(app: &mut VectorcraftApp, ctx: &egui::Context) {
         crate::workspaces::pump,
         crate::custom_toolbars::pump,
         super::command::pump,
+        // After every answer a file's questions wait for.
+        crate::closed_docs::forget_canceled,
     );
     // A drain's `ok` may open held dialogs: those join the records that stay.
     let mut kept = Vec::new();
@@ -316,6 +226,7 @@ fn pump_dialogs(app: &mut VectorcraftApp, ctx: &egui::Context) {
     kept.retain(|record| !app.held.reopened(record.id));
     kept.append(&mut app.held.0);
     app.held.0 = kept;
+    crate::file_asks::settle_picked(app);
 }
 
 #[cfg(test)]

@@ -685,6 +685,7 @@ const GROUPS: &[(&str, &str)] = &[
     ("threeD.", "Window › 3D and Materials"),
     ("ui.action.", "Window › Actions"),
     ("ui.actionSet.", "Window › Actions"),
+    ("ui.align.", "Window › Align"),
     ("ui.blendOptions", "Window › Properties"),
     ("ui.brushObjectOptions", "Window › Brushes"),
     ("ui.brushOptions", "Window › Brushes"),
@@ -702,6 +703,7 @@ const GROUPS: &[(&str, &str)] = &[
     ("ui.fileInfoDialog", "File"),
     ("ui.findAndReplace", "Window › Properties"),
     ("ui.findFontsInFolder", "Type"),
+    ("ui.gradient.", "Window › Gradient"),
     ("ui.hpglOptionsDialog", "File"),
     ("ui.hyphenation", "Window › Paragraph"),
     ("ui.javascriptFilesDialog", "Window › SVG Interactivity"),
@@ -1047,6 +1049,29 @@ pub(crate) const KEY_ONLY_UI: [&str; 15] = [
     "ui.findFontsInFolder",
 ];
 
+/// UI commands that only answer when they run with no params, so a click or a key press, which drops
+/// the answer, does nothing: nine queries (the lists of shortcuts, shortcut conflicts, toolbars,
+/// workspaces, tutorials, matching fonts, Quick Actions, printers and a printer's options), and the
+/// setters of the workspace's units, the Layers panel's Filter, the Color panel, the Color Wheel
+/// panel, the Retype panel's samples and the controls under the tools, each with a [`stand_in`].
+pub(crate) const UI_ANSWERS: [&str; 15] = [
+    "shortcuts.list",
+    "shortcuts.conflicts",
+    "window.toolbar.list",
+    "window.workspace.list",
+    "learn.list",
+    "retype.list",
+    crate::panels::properties::quick_actions::LIST,
+    "print.printers",
+    "print.printerOptions",
+    "window.workspace.setUnits",
+    "ui.layersFilter",
+    "ui.colorPanel",
+    "ui.colorWheel",
+    "retype.preview",
+    "toolbar.show",
+];
+
 /// The command that asks for the values that command `id` needs and a key press does not give,
 /// as the item in the menu bar, a panel's menu or a tool's options for the same job does.
 /// Returns `None` for a command without one. The four Save … Library commands open their
@@ -1058,7 +1083,10 @@ pub(crate) const KEY_ONLY_UI: [&str; 15] = [
 /// Colors, Adjust Color Balance… and Export Cut File (Cut…) open their dialogs; Symbol Options…
 /// opens on the Symbols panel's current symbol; Export Document, Export DXF and Export EPS open
 /// Export As, the last two on their format; Export CSS asks where to write the CSS; Save Document
-/// runs File › Save; and Eyedropper Options opens the Eyedropper tool's options.
+/// runs File › Save; and Eyedropper Options opens the Eyedropper tool's options. The rest can't be
+/// given a shortcut, and stand in on a saved toolbar button: Set Workspace Units opens Workspace
+/// Options; Toolbar: Show Controls opens the All Tools drawer, whose Show section has the controls;
+/// and the settings of the Layers, Color, Color Wheel and Retype panels show their panel.
 pub(crate) fn stand_in(id: &str) -> Option<craft::keymap::CommandRef> {
     let (command, params) = match id {
         "swatch.library.save" => ("ui.saveSwatchLibrary", Value::Null),
@@ -1097,6 +1125,12 @@ pub(crate) fn stand_in(id: &str) -> Option<craft::keymap::CommandRef> {
         "css.export" => ("css.exportFile", Value::Null),
         "document.save" => ("file.save", Value::Null),
         "eyedropper.setOptions" => ("tool.options", json!({"tool": "eyedropper"})),
+        "window.workspace.setUnits" => ("window.workspace.options", Value::Null),
+        "toolbar.show" => ("window.editToolbar", Value::Null),
+        "ui.layersFilter" => ("window.panel", json!({"panel": "layers"})),
+        "ui.colorPanel" => ("window.panel", json!({"panel": "color"})),
+        "ui.colorWheel" => ("window.panel", json!({"panel": crate::panels::color_wheel::ID})),
+        "retype.preview" => ("window.panel", json!({"panel": crate::panels::retype::ID})),
         _ => return None,
     };
     Some(craft::keymap::CommandRef::with_params(command, params))
@@ -1168,8 +1202,11 @@ pub(crate) fn menu_target(id: &str) -> Option<(String, Value)> {
 /// run without them (as the Variables panel's commands do), and it is a query, whose answer a key
 /// press drops (Select All Unused), a command of [`NEEDS_A_PARAM`], or a command whose params doc
 /// names a field a call must give, with a menu path (File › Document Setup › Units, `{units}`) or
-/// without one (Close Path, `{id}`)?
+/// without one (Close Path, `{id}`)? Or is it a UI command of [`UI_ANSWERS`]?
 pub(crate) fn needs_a_value(key: &str) -> bool {
+    if UI_ANSWERS.contains(&key) {
+        return true;
+    }
     static KEYS: OnceLock<HashSet<&'static str>> = OnceLock::new();
     KEYS.get_or_init(|| {
         vectorcraft_engine::command_specs()
@@ -1215,11 +1252,12 @@ fn listed_on_its_own(c: &vectorcraft_engine::CommandSpec) -> bool {
 
 /// Is UI command `id` (default key `sc`, params doc `params`) listed in Edit › Keyboard Shortcuts
 /// whether or not an item of the menu bar runs it? It is when it has a default key or a params doc
-/// of `{}` or `{path?…}`, where a call with no path picks a file, or is one of [`KEY_ONLY_UI`]. A
-/// params doc of `{path}` or `{path: …}` (Save Summary…, a Scripts folder script) needs a path, so a
-/// key press alone can't run it.
+/// of `{}` or `{path?…}`, where a call with no path picks a file, or is one of [`KEY_ONLY_UI`] or a
+/// Show and Hide row of a panel menu ([`crate::panels::option_rows`]). A params doc of `{path}` or
+/// `{path: …}` (Save Summary…, a Scripts folder script) needs a path, so a key press alone can't
+/// run it.
 fn ui_listed_on_its_own(id: &str, sc: &str, params: &str) -> bool {
-    !sc.is_empty() || params.starts_with("{}") || params.starts_with("{path?") || KEY_ONLY_UI.contains(&id)
+    !sc.is_empty() || params.starts_with("{}") || params.starts_with("{path?") || KEY_ONLY_UI.contains(&id) || crate::panels::option_rows::has(id)
 }
 
 /// Does a menu bar item run the command with no params, so that it does what its label says and opens
@@ -2318,11 +2356,8 @@ fn ask_text_file(
         if let Some(again) = crate::io::save::portal_ask_again(app, &answer, &path) {
             return Ok(ask_text_file(app, Some(picked), again, km, set, page));
         }
-        if path != answer && std::path::Path::new(&path).exists() {
-            let to = path.clone();
-            return Ok(file_asks::ask_replace(app, &path, &answer, move |app| write_text_file(app, &km, &set, picked, page, Some(to))));
-        }
-        write_text_file(app, &km, &set, picked, page, Some(path))
+        let there = std::path::Path::new(&path).exists();
+        crate::io::save::replaces_found(app, &answer, &path, there, move |app, path| write_text_file(app, &km, &set, picked, page, Some(path)))
     })
 }
 
@@ -3712,11 +3747,25 @@ mod tests {
     fn commands_a_key_press_cannot_run_are_not_listed() {
         let none = keymap_with(Overrides::new());
         // Edit › Find Next's menu item gives an empty `find`, which it rejects.
-        let others = ["swatch.unused", "graphicStyle.unused", "document.info", "view.proofSetup", "magicWand.set", "edit.findNext"];
+        let others = [
+            "swatch.unused",
+            "graphicStyle.unused",
+            "document.info",
+            "view.proofSetup",
+            "magicWand.set",
+            "edit.findNext",
+            "learn.list",
+            "retype.list",
+        ];
         for id in NEEDS_A_PARAM.iter().chain(&others) {
             let e = entry(id).unwrap_or_else(|| panic!("{id} has an entry"));
             assert!(!listed(&none, &e), "{id}");
             assert_eq!(default_of(id), None, "{id}");
+        }
+        // The settings that only a toolbar button stands in for can't be given a shortcut at all.
+        for id in ["window.workspace.setUnits", "toolbar.show", "ui.layersFilter", "ui.colorPanel", "ui.colorWheel", "retype.preview"] {
+            assert!(entry(id).is_none(), "{id}");
+            assert!(stand_in(id).is_some(), "{id}");
         }
         let saved = keymap_with(overrides(json!({"transparency.set": "Cmd+Alt+Shift+F10"})));
         assert!(entry("transparency.set").is_some_and(|e| listed(&saved, &e)));

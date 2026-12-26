@@ -3,6 +3,7 @@
 //! menu, the Preferences window, `prefs.get` and `prefs.set` share one value.
 
 use vectorcraft_engine::Prefs;
+use vectorcraft_tools::MarqueeMode;
 
 use super::{Value, VectorcraftApp, json};
 
@@ -27,8 +28,8 @@ pub(crate) const SECTIONS: [(Section, Option<&str>); 3] =
 /// What an option's command does.
 #[derive(Clone, Copy, Debug)]
 enum Setting {
-    /// Chooses the selection box's rule `value`, which `tip` describes.
-    Rule { value: &'static str, tip: &'static str },
+    /// Chooses the selection box's rule `mode`, saved as `value`, which `tip` describes.
+    Rule { mode: MarqueeMode, value: &'static str, tip: &'static str },
     /// Turns the preference `key` on and off.
     Switch { key: &'static str, on: fn(&Prefs) -> bool },
 }
@@ -49,7 +50,7 @@ impl SelectionOption {
     /// Whether the option is on, or is the rule in use.
     pub(crate) fn is_on(&self, prefs: &Prefs) -> bool {
         match self.setting {
-            Setting::Rule { value, .. } => prefs.marquee_selection == value,
+            Setting::Rule { mode, .. } => prefs.marquee_mode() == mode,
             Setting::Switch { on, .. } => on(prefs),
         }
     }
@@ -64,9 +65,9 @@ impl SelectionOption {
     }
 }
 
-/// The rule `value` of the selection box.
-const fn rule(id: &'static str, value: &'static str, label: &'static str, tip: &'static str) -> SelectionOption {
-    SelectionOption { id, label, section: Section::SelectionBox, setting: Setting::Rule { value, tip } }
+/// The rule `mode` of the selection box, saved as `value`.
+const fn rule(id: &'static str, mode: MarqueeMode, value: &'static str, label: &'static str, tip: &'static str) -> SelectionOption {
+    SelectionOption { id, label, section: Section::SelectionBox, setting: Setting::Rule { mode, value, tip } }
 }
 
 /// The switch for the preference `key`.
@@ -76,10 +77,17 @@ const fn switch(id: &'static str, key: &'static str, label: &'static str, sectio
 
 /// The options, in the order the menu shows them.
 pub(crate) static OPTIONS: [SelectionOption; 8] = [
-    rule("selectionOptions.boxTouching", "touching", "Touching", tl_later!("The box selects every object it touches.")),
-    rule("selectionOptions.boxEnclosed", "enclosed", "Fully Enclosed", tl_later!("The box selects only the objects that are fully inside it.")),
+    rule("selectionOptions.boxTouching", MarqueeMode::Touching, "touching", "Touching", tl_later!("The box selects every object it touches.")),
+    rule(
+        "selectionOptions.boxEnclosed",
+        MarqueeMode::Enclosed,
+        "enclosed",
+        "Fully Enclosed",
+        tl_later!("The box selects only the objects that are fully inside it."),
+    ),
     rule(
         "selectionOptions.boxDirectional",
+        MarqueeMode::Directional,
         "directional",
         "Drag Direction",
         tl_later!("Drag to the right to select only the objects fully inside the box, or to the left to select every object it touches."),
@@ -119,15 +127,18 @@ pub(crate) fn option(id: &str) -> Option<&'static SelectionOption> {
 }
 
 /// Runs the command of `option`: chooses its rule for the selection box, or turns its switch the other way. Returns the
-/// rule or whether the switch is on. The rule in use stays as it is.
+/// rule or whether the switch is on. Choosing the saved rule again writes nothing.
 pub(super) fn run(app: &mut VectorcraftApp, option: &SelectionOption, params: &Value) -> Result<Value, String> {
     takes_no_parameters(option.id, params)?;
-    let on = option.is_on(&app.session.prefs);
+    let prefs = &app.session.prefs;
     let (key, value) = match option.setting {
-        Setting::Rule { value, .. } if on => return Ok(json!(value)),
         Setting::Rule { value, .. } => (BOX_RULE, json!(value)),
-        Setting::Switch { key, .. } => (key, json!(!on)),
+        Setting::Switch { key, on } => (key, json!(!on(prefs))),
     };
+    if key == BOX_RULE && value == prefs.marquee_selection.as_str() {
+        crate::prefs_dialog::show_saved(app, key, &value);
+        return Ok(value);
+    }
     save_preference(app, key, value)
 }
 
@@ -139,9 +150,11 @@ pub(super) fn takes_no_parameters(id: &str, params: &Value) -> Result<(), String
     Ok(())
 }
 
-/// Sets the preference `key` to `value`, keeps it with the saved preferences, and returns it.
+/// Sets the preference `key` to `value`, keeps it with the saved preferences, and returns it. The open Preferences window
+/// shows it, except in a row edited there, which keeps the edit.
 pub(super) fn save_preference(app: &mut VectorcraftApp, key: &str, value: Value) -> Result<Value, String> {
     app.run("prefs.set", json!({ "key": key, "value": value }))?;
     crate::prefs_dialog::snapshot(app);
+    crate::prefs_dialog::show_saved(app, key, &value);
     Ok(value)
 }

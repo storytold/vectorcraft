@@ -10,8 +10,8 @@
 //!   separated by tabs. A text-wrapping break (`w:br`) and a carriage return (`w:cr`) start a new
 //!   paragraph; page and column breaks are skipped. `w:tab` and `w:ptab` are tabs, and
 //!   `w:noBreakHyphen` and `w:softHyphen` are their hyphens. Text in insertions, moves, hyperlinks,
-//!   smart tags, content controls, custom XML and simple fields is read, and of a complex field,
-//!   its result.
+//!   smart tags, content controls, custom XML and simple fields is read, and of a complex field
+//!   ([`fields`]), its result.
 //! - Merged cells ([`merged`]): the text of cells merged into one is that of the first. A cell that
 //!   continues one to its left has no tab, and one that continues one above it is blank. What a covered
 //!   cell holds is left out as deleted text is: its pictures, text boxes, tables and notes with it, and
@@ -46,7 +46,8 @@
 //!   comes right after it. This order is VectorCraft's own. The text of a shape in a locked canvas,
 //!   and that of a DrawingML table ([`shape_text`]), is that of a text box too.
 //! - Footnotes and endnotes ([`notes`]): their text is placed after the main text and its text
-//!   boxes, and their automatic marks are text, at the reference and in the note.
+//!   boxes, and their automatic marks are text, at the reference and in the note, with the number
+//!   formats, starting numbers and restarts of the document ([`numbers`]).
 //! - Headers and footers ([`headers`]): the text of each one that a section's pages show is placed
 //!   once, after the notes, and a page number in it is the result its field holds.
 //! - Symbol characters (`w:sym`, [`symbols`]): each one is its character in the font it names.
@@ -66,26 +67,29 @@
 //! relationships of the theme and the numbering part that name their pictures share [`MAX_PART`] bytes
 //! unpacked ([`Room`]), in that order, and a part that doesn't fit in what the ones before it leave
 //! can't be read. Settings that only the page background asks for come after the headers and footers,
-//! whose text is placed. A document whose package lacks the numbering, styles or theme part that a
-//! relationship names is placed without what that part holds, with a warning. Tables, content controls
-//! and other containers nested more than [`MAX_DEPTH`] deep are skipped, and so are fields nested
-//! deeper.
+//! whose text is placed. Notes are numbered without settings that can't be read, with a warning. A
+//! document whose package lacks the numbering, styles or theme part that a relationship names is placed
+//! without what that part holds, with a warning. Tables, content controls and other containers nested
+//! more than [`MAX_DEPTH`] deep are skipped, and so are fields nested deeper.
 
 use std::collections::HashMap;
 
 use craft_xml::{Canonical, Doctype, El, Limits, Names, Options};
-use vectorcraft_doc::text::{INLINE_CHAR, Kashida, ListCounts, ParaList};
-use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TabAlign, TabStop, TextRun};
+use vectorcraft_doc::text::{INLINE_CHAR, Kashida, ParaList};
+use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TextRun};
 
+pub(super) use self::lists::{Changed, Format, Legal, Level, Lists, MAX_MARKER, Marker, marker_stop, settle, symbol_font};
 use super::text::{self, Story};
 use super::{EngineError, Paint, Result, bad, fileio};
 use crate::cmd::fileio::zip::{self, Archive, ReadError};
 
 mod background;
+mod fields;
 mod headers;
 mod lists;
 mod merged;
 mod notes;
+mod numbers;
 pub(super) mod pictures;
 mod shape_text;
 mod symbols;
@@ -222,6 +226,9 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
     // text boxes are placed, share their limits with those of the theme and the picture bullets.
     let alone = !theme_drawings.into_iter().chain(numbering_drawings).any(pictures::shown_in_other_parts);
     notes = notes::read(&zip, &main, body.map(|body| r.refers(body, alone)).unwrap_or_default(), &mut room, cmd);
+    // The settings are read for the notes only when there are some to place.
+    let noted = notes.iter().flatten().any(|part| part.is_ok());
+    let note_numbers = if noted { numbers::read(&zip, &main, &doc, &mut room, cmd) } else { numbers::Numbering::default() };
     headers = headers::read(&zip, (&main, &doc), &r.pictures, &mut room, cmd);
     let background = background::warning(&zip, (&main, &doc), &mut room, cmd);
     // The pictures of the theme and the picture bullets take what the text leaves.
@@ -233,8 +240,9 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
     }
     if let Some(body) = body {
         r.notes = notes::Notes::new(&notes);
+        r.notes.numbering = note_numbers;
         r.pictures.define(body);
-        r.block(body, 0);
+        r.read_story(body);
         r.text_boxes();
         r.place_notes(cmd);
         headers_placed = r.place_headers(&headers, cmd);
@@ -243,7 +251,7 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
     vectorcraft_doc::cancel::check()?;
     let boxes = r.boxes_placed.then(|| "the Word document's text boxes were placed after its text".to_string());
     let after = r.notes.warnings().into_iter().chain(headers.warnings(headers_placed));
-    let changed = r.lists.warnings().into_iter().chain(boxes).chain(after).chain(r.pictures.warnings());
+    let changed = r.lists.warnings("Word document").into_iter().chain(boxes).chain(after).chain(r.pictures.warnings());
     let warnings = missing.into_iter().chain(unread).chain(changed).chain(r.symbols.warnings()).chain(background).collect();
     Ok((r.finish(cmd)?, warnings))
 }
@@ -303,13 +311,17 @@ fn text_of(read: std::result::Result<Option<Vec<u8>>, ReadError>, name: &str, cm
     text.map(Some).map_err(|_| bad(cmd, format!("`{name}` in the Word document is not UTF-8 or UTF-16 text")))
 }
 
-/// What the settings part (§17.15.1.78) says of how the document's pages look.
+/// What the settings part (§17.15.1.78) says of how the document's pages look and its notes are
+/// numbered.
 #[derive(Clone, Copy, Default)]
 struct Settings {
     /// Even pages have headers and footers of their own (`w:evenAndOddHeaders`, §17.10.1).
     even_and_odd: bool,
     /// The pages show the document's background (`w:displayBackgroundShape`, §17.15.1.25).
     background: bool,
+    /// How the footnotes and the endnotes are numbered (`w:footnotePr`, §17.11.12, and `w:endnotePr`,
+    /// §17.11.4).
+    notes: [numbers::Properties; 2],
 }
 
 /// How much the parts that hold a document's text can unpack to together.
@@ -357,7 +369,11 @@ impl Room {
         };
         let settings = self.read(zip, &name, &["settings"], "the document's settings", cmd)?;
         let is_on = |name: &str| child(&settings, name).is_some_and(on);
-        Ok(Settings { even_and_odd: is_on("evenAndOddHeaders"), background: is_on("displayBackgroundShape") })
+        Ok(Settings {
+            even_and_odd: is_on("evenAndOddHeaders"),
+            background: is_on("displayBackgroundShape"),
+            notes: numbers::Properties::of(Some(&settings)),
+        })
     }
 
     /// The XML of the part `name`, which holds `what` when its root is one of the WordprocessingML
@@ -490,7 +506,7 @@ fn half_points(n: &El) -> Option<f64> {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-enum Script {
+pub(super) enum Script {
     #[default]
     Normal,
     Super,
@@ -499,23 +515,23 @@ enum Script {
 
 /// The run properties one level of the style hierarchy sets (None: it doesn't set that one).
 #[derive(Clone, Copy, Debug, Default)]
-struct RunProps {
+pub(super) struct RunProps {
     /// The font's number in [`Reader::fonts`].
-    font: Option<usize>,
-    half_points: Option<f64>,
-    bold: Option<bool>,
-    italic: Option<bool>,
-    caps: Option<bool>,
-    small_caps: Option<bool>,
-    strike: Option<bool>,
+    pub(super) font: Option<usize>,
+    pub(super) half_points: Option<f64>,
+    pub(super) bold: Option<bool>,
+    pub(super) italic: Option<bool>,
+    pub(super) caps: Option<bool>,
+    pub(super) small_caps: Option<bool>,
+    pub(super) strike: Option<bool>,
     dstrike: Option<bool>,
-    hidden: Option<bool>,
-    underline: Option<bool>,
-    script: Option<Script>,
+    pub(super) hidden: Option<bool>,
+    pub(super) underline: Option<bool>,
+    pub(super) script: Option<Script>,
     /// Raised (positive) or lowered text in half points.
-    shift: Option<f64>,
+    pub(super) shift: Option<f64>,
     /// Some(None): automatic (the default color).
-    color: Option<Option<[u8; 3]>>,
+    pub(super) color: Option<Option<[u8; 3]>>,
 }
 
 /// Character formatting.
@@ -592,17 +608,24 @@ struct NumProps {
 
 /// The paragraph properties one level of the style hierarchy sets; lengths in twips.
 #[derive(Clone, Copy, Debug, Default)]
-struct ParaProps {
+pub(super) struct ParaProps {
     align: Option<Align>,
     /// The indent at the paragraph's start (the left of a left-to-right paragraph).
-    start: Option<f64>,
+    pub(super) start: Option<f64>,
     /// The indent at the paragraph's end.
     end: Option<f64>,
-    first: Option<f64>,
+    pub(super) first: Option<f64>,
     before: Option<f64>,
     after: Option<f64>,
     bidi: Option<bool>,
     numbering: NumProps,
+}
+
+impl ParaProps {
+    /// Only a start indent and a first-line indent.
+    pub(super) fn indents(start: Option<f64>, first: Option<f64>) -> Self {
+        Self { start, first, ..Self::default() }
+    }
 }
 
 /// Paragraph formatting; lengths in twips.
@@ -714,10 +737,8 @@ struct Reader<'a> {
     cell_end: Option<(Para, Chars)>,
     /// A cell just ended: a tab goes before the next character of its row.
     cell_tab: bool,
-    /// The complex fields open: true while their instructions are being read.
-    fields: Vec<bool>,
-    /// Fields begun past [`MAX_DEPTH`] and not yet ended.
-    field_overflow: usize,
+    /// The complex fields of the story.
+    fields: fields::Fields<'a>,
     /// The text, in runs of one character formatting; paragraphs end with `\n`.
     spans: Vec<(String, Chars)>,
     /// The bytes of text in `spans`.
@@ -899,16 +920,15 @@ impl<'a> Reader<'a> {
     /// A table: each row a paragraph, its cells separated by tabs.
     fn table(&mut self, tbl: &'a El, depth: usize) {
         let rows = merged::word_rows(tbl, depth);
-        if rows.is_empty() {
-            return;
-        }
-        // A paragraph with a hidden or deleted mark doesn't go on in a table.
-        let joined = self.joined.take();
-        if self.in_line() {
-            self.pending = self.pending.or(joined);
+        // A paragraph with a hidden or deleted mark doesn't go on in a table with cells.
+        if rows.iter().flatten().any(|content| content.is_cell()) {
+            let joined = self.joined.take();
+            if self.in_line() {
+                self.pending = self.pending.or(joined);
+            }
         }
         let blank = self.default_paragraph();
-        self.rows(rows, blank, |r, cell| r.block(cell, depth + 1));
+        self.rows(rows, blank, depth, |r, cell| r.block(cell, depth + 1));
     }
 
     /// The formatting of an empty paragraph in the default paragraph style, and of its mark.
@@ -923,27 +943,30 @@ impl<'a> Reader<'a> {
         (para, mark)
     }
 
-    /// The rows of a table, each a paragraph whose cells, which `read` reads, are separated by tabs. A
-    /// covered cell takes the formatting of the cell before it in its row, and `blank` has that of the
-    /// first one.
-    fn rows<'e>(&mut self, rows: merged::Rows<'e>, blank: (Para, Chars), read: impl Fn(&mut Self, &'e El)) {
+    /// The rows of a table at `depth`, each a paragraph whose cells, which `read` reads, are separated by
+    /// tabs. A covered cell takes the formatting of the cell before it in its row, and `blank` has that of
+    /// the first one.
+    fn rows<'e>(&mut self, rows: merged::Rows<'e>, blank: (Para, Chars), depth: usize, read: impl Fn(&mut Self, &'e El)) {
+        use merged::Content;
         for row in rows {
-            for merged::Place { cell, covered } in row {
+            let has_cells = row.iter().any(|content| content.is_cell());
+            for content in row {
                 if self.full {
                     return;
                 }
+                self.left_out(content, depth);
+                if !content.is_cell() {
+                    continue;
+                }
                 self.flush();
                 self.tables += 1;
-                match cell {
-                    Some(cell) => read(self, cell),
-                    None => {
+                match content {
+                    Content::Placed(cell) => read(self, cell),
+                    _ => {
                         // No line is drawn along the tab to a blank cell.
                         let (para, mark) = self.cell_end.unwrap_or(blank);
                         self.pending = Some((para, Chars { underline: false, strike: false, dstrike: false, ..mark }));
                     }
-                }
-                for cell in covered {
-                    self.field_characters(cell, 0);
                 }
                 // The cell's last paragraph goes on in the next cell, after a tab, whether or not
                 // its mark is hidden.
@@ -962,8 +985,10 @@ impl<'a> Reader<'a> {
                 self.cell_end = end.or(self.cell_end);
                 self.cell_tab = true;
             }
-            self.cell_tab = false;
-            self.pending = self.cell_end.take();
+            if has_cells {
+                self.cell_tab = false;
+                self.pending = self.cell_end.take();
+            }
         }
     }
 
@@ -1042,6 +1067,9 @@ impl<'a> Reader<'a> {
         } else {
             self.joined = Some((self.para, mark));
         }
+        if let Some(ppr) = ppr {
+            self.notes.numbering.end_paragraph(ppr);
+        }
     }
 
     /// Has the paragraph or cell being written got text on its line?
@@ -1083,10 +1111,6 @@ impl<'a> Reader<'a> {
                 m.list = None;
             } else {
                 picture = self.pictures.bullet(bullet, characters);
-                if picture.is_none() {
-                    // The characters are placed after all.
-                    self.lists.tell(m.changed);
-                }
             }
             if picture.is_some() {
                 // How wide a picture is isn't known here, so its marker starts where the first line
@@ -1112,6 +1136,10 @@ impl<'a> Reader<'a> {
         let mut symbol = || self.line_start().or(first).is_some_and(|(c, font)| !self.same_font(font, own) && self.in_symbol_font(c, font));
         let list = m.list.filter(|l| !in_table && (l.number.is_none() || !symbol()));
         if list.is_some() {
+            // A list draws no marker in a line without text.
+            if self.line_start().or(first).is_some() {
+                self.lists.tell(m.changed);
+            }
             self.para.rtl = direction;
             self.para.list = list;
             self.para.right_marker = m.right;
@@ -1141,6 +1169,9 @@ impl<'a> Reader<'a> {
             if rtl {
                 self.para.first = self.para.first.max(0.0);
             }
+        }
+        if picture.is_none() {
+            self.lists.tell(m.changed);
         }
         let mut chars = self.mark;
         if m.not_in_mark_font {
@@ -1201,6 +1232,9 @@ impl<'a> Reader<'a> {
             chars.apply(&props, false);
         }
         for c in r.elements() {
+            if self.full {
+                return;
+            }
             match local(c) {
                 Some("t") => {
                     // A line end in the XML is a space: only `w:br` and `w:cr` break the line.
@@ -1214,7 +1248,7 @@ impl<'a> Reader<'a> {
                 Some("sym") => self.symbol(c, chars),
                 Some("br") if matches!(attr(c, "type"), None | Some("textWrapping")) => self.line_break(chars),
                 Some("cr") => self.line_break(chars),
-                Some("fldChar") => self.field_character(c),
+                Some("fldChar") => self.fields.read(c, false),
                 Some("footnoteReference" | "endnoteReference" | "footnoteRef" | "endnoteRef") if !self.skipped(&chars) => {
                     for ch in self.notes.number(c).unwrap_or_default().chars() {
                         self.put(ch, chars);
@@ -1235,55 +1269,6 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// The field character `n` (`w:fldChar`) begins a field, ends its instructions or ends it.
-    fn field_character(&mut self, n: &El) {
-        match attr(n, "fldCharType") {
-            Some("begin") if self.fields.len() < MAX_DEPTH => self.fields.push(true),
-            Some("begin") => self.field_overflow += 1,
-            Some("separate") if self.field_overflow == 0 => {
-                if let Some(instructions) = self.fields.last_mut() {
-                    *instructions = false;
-                }
-            }
-            Some("end") if self.field_overflow > 0 => self.field_overflow -= 1,
-            Some("end") => {
-                self.fields.pop();
-            }
-            _ => {}
-        }
-    }
-
-    /// The field characters in `n`, a covered cell or a part of one, whose text isn't read: a field can
-    /// begin in one cell and end in another. The ones in deleted text and in drawings aren't read, as in
-    /// a cell that is.
-    fn field_characters(&mut self, n: &El, depth: usize) {
-        if depth > MAX_DEPTH {
-            return;
-        }
-        for c in n.elements() {
-            match local(c) {
-                Some("fldChar") => self.field_character(c),
-                Some("r") => self.field_characters(c, depth),
-                Some("p" | "hyperlink" | "ins" | "moveTo" | "smartTag" | "customXml" | "fldSimple" | "dir" | "bdo") => {
-                    self.field_characters(c, depth + 1);
-                }
-                Some("sdt") => {
-                    if let Some(content) = child(c, "sdtContent") {
-                        self.field_characters(content, depth + 1);
-                    }
-                }
-                Some("tbl") => {
-                    for merged::Place { cell, covered } in merged::word_rows(c, depth).into_iter().flatten() {
-                        for cell in cell.into_iter().chain(covered) {
-                            self.field_characters(cell, depth + 1);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
     /// Ends the story being read and reads the text boxes found in it, each followed by the ones
     /// anchored in its own text.
     fn text_boxes(&mut self) {
@@ -1291,6 +1276,7 @@ impl<'a> Reader<'a> {
             return;
         }
         self.end_story();
+        self.notes.numbering.in_boxes = true;
         // The next text box is the last one.
         let mut boxes: Vec<&'a El> = self.boxes.drain(..).rev().collect();
         while !self.full
@@ -1299,22 +1285,21 @@ impl<'a> Reader<'a> {
             match content.name.as_str() {
                 "a:txBody" => self.shape_text(content),
                 "a:tbl" => self.shape_table(content),
-                _ => self.block(content, 0),
+                _ => self.read_story(content),
             }
             self.boxes_placed |= self.end_story();
             boxes.extend(self.boxes.drain(..).rev());
         }
     }
 
-    /// Ends the story being read: its open fields end with it, the blank paragraphs at its end are
+    /// Ends the story being read: no field is open in the next one, the blank paragraphs at its end are
     /// dropped, and the next story starts a paragraph. Does the story have text or a picture?
     fn end_story(&mut self) -> bool {
         // Past a limit nothing is placed, and `len` counts text that isn't in `spans`.
         if self.full {
             return false;
         }
-        self.fields.clear();
-        self.field_overflow = 0;
+        self.fields = fields::Fields::default();
         // The paragraph a hidden mark ends doesn't go on in the next story.
         let joined = self.joined.take().map(|(_, mark)| (self.para, mark));
         let last = self.pending.take().or(joined);
@@ -1389,7 +1374,7 @@ impl<'a> Reader<'a> {
 
     /// Text is not read: hidden, or a field's instructions.
     fn skipped(&self, chars: &Chars) -> bool {
-        chars.hidden || self.field_overflow > 0 || self.fields.contains(&true)
+        chars.hidden || self.fields.hide_text()
     }
 
     /// Character `c` of the document's text in formatting `chars`.
@@ -1516,37 +1501,7 @@ impl<'a> Reader<'a> {
             all.truncate(at);
             self.paras.pop();
         }
-        // Each right-aligned marker's paragraph, characters and formatting: its first character's.
-        let mut right: Vec<(usize, String, Chars)> = vec![];
-        let mut spans = self
-            .spans
-            .iter()
-            .scan(0, |end, (s, chars)| {
-                *end += s.len();
-                Some((*end, *chars))
-            })
-            .peekable();
-        // A numbered paragraph is given its number only where the list counts to another one.
-        let (mut counts, mut lines, mut at) = (ListCounts::default(), all.split('\n'), 0);
-        for (i, para) in self.paras.iter_mut().enumerate() {
-            let line = lines.next().unwrap_or_default();
-            let empty = line.is_empty();
-            if let Some(list) = &mut para.list {
-                let mut next = counts;
-                ParaList::next_marker(Some(list.starting_at(None)), empty, &mut next);
-                if empty || next.0.get(list.depth() - 1).copied() == list.start {
-                    list.start = None;
-                }
-            }
-            let marker = ParaList::next_marker(para.list, empty, &mut counts);
-            if para.right_marker {
-                while spans.next_if(|&(end, _)| end <= at).is_some() {}
-                // A marker placed as text ends at the paragraph's first tab.
-                let text = marker.or_else(|| line.split('\t').next().filter(|_| para.marker_tab).map(str::to_string));
-                right.push((i, text.unwrap_or_default(), spans.peek().map(|&(_, chars)| chars).unwrap_or_default()));
-            }
-            at += line.len() + 1;
-        }
+        let right = lists::settle(&all, &self.spans, self.paras.iter_mut().map(|p| (&mut p.list, p.marker_tab, p.right_marker)));
         let right_markers = right.into_iter().map(|(i, text, chars)| (i, TextRun::new(text, self.style(&chars)))).collect();
         let mut pictures = std::mem::take(&mut self.pictures.found);
         let mut keep = all.len();
@@ -1581,16 +1536,9 @@ impl<'a> Reader<'a> {
                 let (left, right) = if rtl && p.list.is_none() { (p.end, p.start) } else { (p.start, p.end) };
                 // The layout adds the indent of the paragraph's list level to its left indent.
                 let left = left - p.list.map_or(0.0, |l| 20.0 * l.level_indent());
-                // No tab stop is before the frame's edge, where a negative start indent is.
-                let marker_stop = (p.marker_tab && p.first < 0.0).then(|| TabStop {
-                    position: points(left.max(0.0)),
-                    align: TabAlign::Left,
-                    leader: String::new(),
-                    align_on: '.',
-                });
                 ParaStyle {
                     list: p.list,
-                    tabs: marker_stop.into_iter().collect(),
+                    tabs: lists::marker_stop(p.marker_tab, p.first, left).into_iter().collect(),
                     justify: match p.align {
                         Align::Left => Justify::Left,
                         Align::Center => Justify::Center,

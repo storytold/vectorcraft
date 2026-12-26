@@ -121,7 +121,8 @@ pub(crate) struct FlattenerPreviewModel {
     refused: Option<Refused>,
     /// Counts refreshes, so the texture cache tells snapshots apart.
     generation: u64,
-    renderer: Option<vectorcraft_render::Renderer>,
+    /// Boxed: it is large, and the app's state can lie on the stack.
+    renderer: Option<Box<vectorcraft_render::Renderer>>,
     view: PreviewView,
     drawn: crate::graphics::TexCache<Drawn>,
 }
@@ -355,7 +356,7 @@ fn preview_area(app: &mut VectorcraftApp, ui: &mut Ui, highlight: egui::Color32,
     let Drawn { key, tex } = &mut *drawn;
     let k = (shot.generation, h, overprints == Overprints::Simulate, px, highlight, super::color_key(), vectorcraft_text::layout_inputs());
     if *key != Some(k) || tex.is_none() {
-        let r = renderer.get_or_insert_with(vectorcraft_render::Renderer::new);
+        let r = renderer.get_or_insert_with(Default::default);
         let img = render(r, shot, shot.fit, [px, px], h, overprints, highlight);
         match tex {
             Some(tx) => tx.set(img, egui::TextureOptions::LINEAR),
@@ -508,17 +509,7 @@ mod tests {
     use craft_geom::Point;
     use vectorcraft_engine::Session;
 
-    /// A half-transparent blue rectangle over type, and a green square apart.
-    fn app() -> VectorcraftApp {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-        app.run("text.create", json!({"x": 20, "y": 80, "text": "Under", "size": 48})).unwrap();
-        let top = app.run("shape.rectangle", json!({"x": 10, "y": 30, "width": 200, "height": 80})).unwrap()["id"].clone();
-        app.run("paint.setFill", json!({"color": "#3366cc", "ids": [top]})).unwrap();
-        app.run("transparency.set", json!({"ids": [top], "opacity": 50})).unwrap();
-        app.run("shape.rectangle", json!({"x": 240, "y": 140, "width": 40, "height": 40})).unwrap();
-        app
-    }
+    include!("../tests/support/panels/flattener_preview/tests.rs");
 
     /// Two headless frames of the panel (the texture uploads in the first).
     fn frame(app: &mut VectorcraftApp) -> egui::Context {
@@ -592,7 +583,7 @@ mod tests {
                 .unwrap();
             frame(&mut app);
             let FlattenerPreviewModel { shot, renderer, .. } = &mut app.flattener_preview;
-            let r = renderer.get_or_insert_with(vectorcraft_render::Renderer::new);
+            let r = renderer.get_or_insert_with(Default::default);
             let page = DRect::new(0.0, 0.0, 100.0, 100.0);
             render(r, shot.as_ref().unwrap(), page, [50, 50], Highlight::None, Overprints::Preserve, egui::Color32::RED).pixels
         };
@@ -636,7 +627,7 @@ mod tests {
         assert_eq!(app.ui.open_panel.as_deref(), Some(ID));
         let FlattenerPreviewModel { shot, renderer, .. } = &mut app.flattener_preview;
         let shot = shot.as_ref().unwrap();
-        let r = renderer.get_or_insert_with(vectorcraft_render::Renderer::new);
+        let r = renderer.get_or_insert_with(Default::default);
         let fit = DRect::new(0.0, 0.0, 300.0, 200.0);
         assert!(shot.fit.contains(Point::new(300.0, 200.0)));
         // The highlight is red where the art is affected and grey elsewhere.
@@ -760,38 +751,6 @@ mod tests {
         panel.frame();
         assert!(panel.app().flattener_preview.shot.is_some());
         assert!(!panel.shows_role(&reason, Role::ALERT));
-    }
-
-    #[test]
-    fn the_flattener_selectors_and_preview_fit_a_narrow_dock() {
-        use craft::ui::contract::Role;
-
-        let mut panel = crate::tests::panel_harness::Panel::new(app(), show);
-        let width = 100.0;
-        panel.room(vec2(width, 520.0)).frame();
-        panel.frame();
-        for name in ["Highlight", "Overprints", "Preset:"] {
-            let rect = panel.rect_role(name, Role::COMBO_BOX);
-            assert!(rect.left() >= 0.0 && rect.right() <= width, "{name} overflows the dock at {rect:?}");
-        }
-        let pane = panel.rect("Flattener Preview");
-        assert!(pane.left() >= 0.0 && pane.right() <= width, "preview overflows the dock at {pane:?}");
-    }
-
-    #[test]
-    fn the_flattener_selectors_keep_their_caption_rows_when_the_panel_is_wide() {
-        use craft::ui::contract::Role;
-
-        let mut panel = crate::tests::panel_harness::Panel::new(app(), show);
-        panel.room(vec2(440.0, 600.0)).frame();
-        panel.frame();
-        for (caption, role, picker) in
-            [("Refresh", Role::BUTTON, "Highlight"), ("Overprints:", Role::LABEL, "Overprints"), ("Preset:", Role::LABEL, "Preset:")]
-        {
-            let row = panel.rect_role(caption, role);
-            let field = panel.rect_role(picker, Role::COMBO_BOX);
-            assert!(field.left() >= row.right() && field.center().y >= row.top() && field.center().y <= row.bottom(), "{picker} is below {caption}");
-        }
     }
 
     #[test]

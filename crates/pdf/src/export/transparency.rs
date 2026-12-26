@@ -12,7 +12,7 @@ use vectorcraft_brush::BrushKind;
 use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 use vectorcraft_doc::overprint::{DiscardWhite, image_overprints_whole, image_row_draws, is_white, refuses_colorize};
 use vectorcraft_doc::symbol_overrides::{instance_art, part, scales_art_strokes, stain};
-use vectorcraft_doc::{ImageBlob, ImageObject, PatternDef, StandIn};
+use vectorcraft_doc::{ImageBlob, ImageObject, PatternDef, StandIn, SymbolBoxes};
 
 use super::exporter::address;
 use super::paint::{drawn_about, may_move_object, may_move_tiles, tile_origin, writes_tiling};
@@ -117,15 +117,16 @@ pub(super) fn draws_members(n: &Node) -> bool {
     n.is_container() && !matches!(n.kind, NodeKind::Compound { .. })
 }
 
-/// Whether blending and overprinting inside the object stay inside it. The writer draws one that is
-/// not a container in a group when something inside does either ([`Exporter::isolates_paints`]).
-pub(super) fn isolates(n: &Node) -> bool {
-    n.isolate || (n.opacity < 1.0 && !n.blends_through())
+/// Whether blending and overprinting inside the object, in the document of `symbols`, stay inside it.
+/// The writer draws one that is not a container in a group when something inside does either
+/// ([`Exporter::isolates_paints`]).
+pub(super) fn isolates(symbols: &SymbolBoxes, n: &Node) -> bool {
+    n.isolate || (n.opacity < 1.0 && !n.blends_through_in(symbols))
 }
 
 /// Whether the object, apart from its members and the art it draws, blends with the art below it.
-fn own_blending(n: &Node) -> bool {
-    n.blend != BlendMode::Normal || (!draws_members(n) && !isolates(n) && paints_blend(n))
+fn own_blending(symbols: &SymbolBoxes, n: &Node) -> bool {
+    n.blend != BlendMode::Normal || (!draws_members(n) && !isolates(symbols, n) && paints_blend(n))
 }
 
 /// Whether a fill or stroke of the object, or of its type path, blends. A stroke without a width and
@@ -421,7 +422,7 @@ impl<'s, 'a> Search<'s, 'a> {
                     _ => true,
                 };
         }
-        if (self.sought != Sought::Transparency && isolates(n)) || !draws_art(n) {
+        if (self.sought != Sought::Transparency && isolates(&self.ex.symbols, n)) || !draws_art(n) {
             return false;
         }
         let inside = at.inside();
@@ -490,9 +491,12 @@ impl<'s, 'a> Search<'s, 'a> {
                 layer.shows_own_transparency()
             }
             Sought::Transparency => n.shows_own_transparency(),
-            Sought::Blending => own_blending(n),
+            // The art of symbols is searched where it is drawn ([`Self::relocated`]).
+            Sought::Blending => own_blending(&self.ex.symbols, n),
             Sought::Mixing => {
-                own_blending(n) || (!draws_members(n) && if isolates(n) { n.opacity >= 1.0 && self.overprints_whole(n) } else { self.overprints(n) })
+                let symbols = &self.ex.symbols;
+                own_blending(symbols, n)
+                    || (!draws_members(n) && if isolates(symbols, n) { n.opacity >= 1.0 && self.overprints_whole(n) } else { self.overprints(n) })
             }
         }
     }
@@ -1157,13 +1161,14 @@ impl<'s, 'a> Search<'s, 'a> {
             // Hidden objects of a tile are not written.
             let found = def.art.iter().filter(|art| art.visible).any(|art| {
                 // Each object of a tile is drawn about its own origin, whatever origin the art around
-                // the tile is rebased to: its pattern paints are rebased to that origin.
+                // the tile is rebased to.
                 let origin = tile_origin(def.tile, art, &search.ex.symbols);
                 let may_move = form == Tiles::Moved || may_move_object(def, art, origin, !expanded, &search.ex.symbols);
-                let paints = if origin == Vec2::ZERO { PaintTransforms::Stored } else { PaintTransforms::Rebased };
+                // Expanded tiles are placed with the paint's transform, and their pattern paints move to
+                // the object's origin when they are written. The art of a cell is searched as it is
+                // drawn there, already moved.
+                let paints = if expanded && origin != Vec2::ZERO { PaintTransforms::Rebased } else { PaintTransforms::Stored };
                 let at = At { paints, area: Some(TILE_PAGE), moved: may_move, ..at };
-                // Expanded tiles are placed with the paint's transform. The art of a cell is
-                // searched as it is drawn there.
                 let moved = (!expanded && origin != Vec2::ZERO).then(|| drawn_about(Node::clone(art), origin));
                 let page = (!expanded).then_some(TILE_PAGE);
                 search.with_origin(origin, |search| !search.charge(art) || search.node(moved.as_ref().unwrap_or(art), page, at))

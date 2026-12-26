@@ -108,6 +108,7 @@ pub(super) fn opens_or_activates(id: &str) -> bool {
             | "edit.newDocumentFromState"
             | "file.newProfiles.edit"
             | "library.editGraphic"
+            | "library.editText"
             | "stroke.arrowheads.edit"
             | "threeD.bevels.edit"
             | "addon.document.batchTraceFolder"
@@ -628,6 +629,7 @@ fn run_discarded(
         let step_error = |reason: &str| EngineError::Other(format!("batch step {index} (`{id}`) failed: {reason}"));
         let (no_files, step_require_save_path) = execution_options(step)?;
         s.defaults_only_ran = None;
+        s.weight_given_back = None;
         let selection = super::super::select::loads_paints(id, params).then(|| s.active().map(|d| d.selection.clone())).flatten();
         let (v, noted) = crate::file_access::confine(no_files.as_ref(), || s.execute_step(id, params)).map_err(|e| step_error(&e.to_string()))?;
         let ran_defaults_only = s.defaults_only_ran.is_some();
@@ -789,6 +791,7 @@ fn run_steps(
             // Like a top-level command, this step starts without the preceding command's
             // defaults-only guard. Ordinary batch steps keep sharing that guard.
             s.defaults_only_ran = None;
+            s.weight_given_back = None;
         }
         let selection =
             (standalone_paints && super::super::select::loads_paints(&id, &params)).then(|| s.active().map(|d| d.selection.clone())).flatten();
@@ -942,15 +945,15 @@ fn selection_step_group(id: &str, group: Option<u64>) -> BatchStepGroups {
 /// a Save As step's new file and an Undo step's history in place). Files the steps wrote stay
 /// written. Lock Guides, Lock Slices and Hide Slices stay as the steps left them, and the guides
 /// and slices they keep from being selected are deselected. `graphic_saves` is the count of saves to
-/// library graphics before the batch.
+/// library graphics and text items before the batch.
 fn roll_back(s: &mut Session, start: Vec<DocState>, stash: &[DocState], graphic_saves: u64) {
     let open = std::mem::take(&mut s.docs);
     s.docs = start;
     for st in &mut s.docs {
         let (mut newest, mut rollbacks, mut replaced) = (st.revision, st.rollbacks, false);
         // The library keeps what a step saved to it, from this document or from another one opened
-        // from the same graphic, and stays without a graphic a step deleted, so the restored document
-        // of that graphic holds art that is saved nowhere.
+        // from the same item, and stays without an item a step deleted, so the restored document of
+        // that item holds art or text that is saved nowhere.
         if s.libraries.opened(st) && !s.libraries.holds_art_of(st, graphic_saves) {
             st.mark_unsaved();
         }

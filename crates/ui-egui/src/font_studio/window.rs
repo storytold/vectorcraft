@@ -55,6 +55,8 @@ const SAMPLE_LINES: usize = 3;
 pub(crate) struct View {
     /// The tab shown.
     pub(crate) tab: Tab,
+    /// Whether the next frame starts Auto Space and Kern.
+    pub(super) auto_kern: bool,
     /// Whether the last frame showed a choice for a font being imported.
     choosing: bool,
     /// Whether the import choices still have to scroll into view.
@@ -122,6 +124,8 @@ pub(super) struct Asked {
     pub(super) add: Option<char>,
     /// Whether to assign the selected glyph artboards.
     pub(super) assign: bool,
+    /// Whether to make characters of the selected art.
+    pub(super) add_art: bool,
     /// What to do with the installed font, and who asked.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) install: Option<(install::Asked, crate::font_downloads::Caller)>,
@@ -399,6 +403,7 @@ impl Contents<'_> {
                 changed |= text_row(ui, tr("Characters"), &mut s.sequence);
             });
         });
+        self.asked.add_art |= add_art::button(ui, !st.selection.objects.is_empty());
         self.assign_artboards(ui, st);
         if changed {
             self.s.settings_changed();
@@ -620,13 +625,13 @@ impl Contents<'_> {
         changed | linked_metrics_ui(ui, s, &mut self.asked.action, lang)
     }
 
-    /// The Kerning tab: the list of pairs, suggestions for it, and its editors. → whether a setting changed.
+    /// The Kerning tab: Auto Space and Kern, the list of pairs, suggestions for it, and its editors. → whether a setting changed.
     fn kerning(&mut self, ui: &mut egui::Ui, st: &vectorcraft_engine::DocState) -> bool {
         let lang = self.lang;
         let tr = |text: &'static str| crate::i18n::tr(lang, text);
         let s = &mut *self.s;
         let action = &mut self.asked.action;
-        let mut changed = false;
+        let mut changed = auto_kern::show(ui, s, action, lang);
         FieldGroup::new(tr("Kerning")).show(ui, |ui, _| {
             changed |= text_row(ui, tr("Kerning (AV -60, To -30)"), &mut s.pairs);
         });

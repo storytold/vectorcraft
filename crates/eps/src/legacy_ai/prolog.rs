@@ -30,10 +30,6 @@ pub(super) fn fonts(s: &mut String, fonts: &[Font]) {
     }
 }
 
-/// The prolog's procedure set, as `%%DocumentSuppliedResources` names it: a file that has it is
-/// read from its program when its layers are asked for ([`crate::import_with`]).
-pub(crate) const PROCSET: &str = "VectorCraft_Legacy 1 0";
-
 /// The prolog: a procedure set of this writer's own (`VectorCraft_Legacy 1 0`), in a dictionary
 /// (`VCLegacy`) the setup begins and the trailer ends (§1.2: the prolog holds definitions only,
 /// the setup activates them, the trailer deactivates them). It gives each operator the script
@@ -119,7 +115,7 @@ VCLegacy begin
 /To {pop} bd /Tp {7 {pop} repeat} bd /TP {} bd /TO {} bd
 /Tr {pop} bd /Tf {pop pop pop pop} bd /Ts {pop} bd /Tz {pop pop} bd /Tt {pop} bd /TA {pop} bd
 /Tl {pop pop} bd /Ta {pop} bd /Ti {pop pop pop} bd /Tx {pop} bd /Tv {pop} bd /TY {pop} bd
-/Tk {pop pop} bd /T+ {} bd
+/Tk {pop pop} bd /T+ {} bd /Tg {pop} bd
 % The page trailer (3): annotatepage marks nothing.
 /annotatepage {} bd
 end
