@@ -894,6 +894,40 @@ fn pdf_warns_of_lost_blend_modes_only_in_groups_that_show_art() {
     }
 }
 
+/// PDF export warns for the art on the pages it writes, their bleed included, and not for the art on
+/// another artboard or off all of them. The printer's marks reach past the bleed and show no art.
+#[test]
+fn pdf_warns_of_lost_blend_modes_only_on_the_pages_it_writes() {
+    let multiply = Effect { params: json!({"mode": "multiply", "x": 6, "y": 6, "blur": 0, "opacity": 75}), ..shadow() };
+    let warnings = |x: f64, artboards: Option<Vec<usize>>, bleed: bool| {
+        let (mut d, _) = over_blue_square(false);
+        let mut second = d.artboards[0].clone();
+        second.id += 1;
+        second.rect = Rect::new(500.0, 0.0, 700.0, 200.0);
+        d.artboards.push(second);
+        d.setup.bleed = [0.0, 0.0, 0.0, 72.0];
+        let mut n = rect(&mut d, Rect::new(x, 50.0, x + 30.0, 80.0), Color::BLACK);
+        n.appearance.effects = vec![multiply.clone(), blur()];
+        add(&mut d, n);
+        let mut opts = vectorcraft_pdf::PdfOptions { artboards, ..Default::default() };
+        opts.settings.bleed.use_document = bleed;
+        opts.settings.marks.trim = true;
+        let r = crate::cmd::rasterfx::export_pdf_with_report(&d, &opts).unwrap();
+        r.warnings.iter().filter(|w| *w == crate::cmd::rasterfx::BLENDS_LOST).count()
+    };
+    for (what, x, bleed, [first, second, all]) in [
+        ("on the first artboard", 50.0, false, [1, 0, 1]),
+        ("on the second artboard", 550.0, false, [0, 1, 1]),
+        ("in the bleed of the second artboard", 755.0, true, [0, 1, 1]),
+        ("beside the second artboard", 755.0, false, [0, 0, 0]),
+        ("off all artboards", 1000.0, true, [0, 0, 0]),
+    ] {
+        assert_eq!(warnings(x, Some(vec![0]), bleed), first, "{what}, the first page");
+        assert_eq!(warnings(x, Some(vec![1]), bleed), second, "{what}, the second page");
+        assert_eq!(warnings(x, None, bleed), all, "{what}, both pages");
+    }
+}
+
 /// One image of area type and its painted frame has the resolution that the frame's Rasterize effect
 /// asks for, which is finer than the document's.
 #[test]

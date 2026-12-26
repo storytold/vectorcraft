@@ -14150,8 +14150,8 @@ fill with both a Multiply Drop Shadow and a Gaussian Blur, the image does not bl
 result and the export include a `warning` (VectorCraft's own rule). `file.print` and EMF, WMF and PICT export give it
 too, and each output gives it only for images it writes: not for a symbol or pattern that nothing uses, nor for art on
 artboards it leaves out. When the outlines that the fills and strokes of type copy for their raster effects pass
-2,000,000 path elements, fills use the outline that strokes follow, without the overlaps inside a glyph (also
-VectorCraft's own rule). When a Transform effect moves the image
+2,000,000 path elements, fills use the outline that strokes follow, without the overlaps inside a glyph, and so does an
+effect of a fill that moves its anchors, such as Roughen (also VectorCraft's own rule). When a Transform effect moves the image
 of a fill's or stroke's Rasterize effect, Expand Appearance also makes one image of a path that has several fills and
 strokes, or a shadow or glow beside that image. Type with a geometry effect (Outline Object included) or with fills
 and strokes of its own is outlined; type that has no fills or strokes of its own and whose only effects are shadows or outer glows stays

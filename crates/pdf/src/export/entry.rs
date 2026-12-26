@@ -265,6 +265,12 @@ pub fn page_areas(doc: &Document, opts: &PdfOptions) -> Result<Vec<Rect>, PdfErr
     Ok(pages(doc, opts)?.into_iter().map(|(_, b)| b.media).collect())
 }
 
+/// Where each page of `doc` exported with `opts` shows art, in document space (its bleed box: the
+/// artboard with the bleed), in page order. The printer's marks lie outside it.
+pub fn art_areas(doc: &Document, opts: &PdfOptions) -> Result<Vec<Rect>, PdfError> {
+    Ok(pages(doc, opts)?.into_iter().map(|(_, b)| b.bleed).collect())
+}
+
 /// The largest side of a page in units of its default user space that ISO 32000-1 (Annex C.2)
 /// gives: 14,400 (200 inches in units of 1/72 inch).
 pub(crate) const MAX_PAGE_SIDE: f64 = 14_400.0;

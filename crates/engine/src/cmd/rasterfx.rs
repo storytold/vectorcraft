@@ -1928,9 +1928,11 @@ pub fn export_pdf_with_report(
     let mut exported = vectorcraft_pdf::export_with_report(written, opts)?;
     if !report.blends_lost.is_empty() {
         use super::fileio::HiddenArtwork;
-        // An image in a symbol or pattern that nothing uses is not in the file.
+        // An image in a symbol or pattern that nothing uses is not in the file, nor is one off its
+        // pages. The pages write the objects within 1 pt of their area.
         let hidden = if vectorcraft_pdf::writes_hidden_layers(doc, opts)? { HiddenArtwork::PdfLayers } else { HiddenArtwork::Omitted };
-        if !super::fileio::writes_blend_loss(written, &[], hidden, &report.blends_lost) {
+        let shown: Vec<_> = vectorcraft_pdf::art_areas(doc, opts)?.into_iter().map(|area| area.inflate(1.0, 1.0)).collect();
+        if !super::fileio::writes_blend_loss(written, &shown, hidden, &report.blends_lost) {
             report.blends_lost.clear();
         }
     }

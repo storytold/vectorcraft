@@ -65,9 +65,87 @@ fn a_refused_export_turns_no_raster_effects_into_images() {
     assert!(e.contains("the export region is empty"), "{e}");
 }
 
-/// Print jobs and the metafile exports warn once when an image they write loses the Multiply mode of a
-/// shadow, and not when that art is on another artboard. EPS art under such a shadow is flattened with
-/// it, so its export does not warn.
+/// A repeat draws its image, directly or through a symbol, on the artboards that its copies reach.
+#[test]
+fn a_lost_blend_mode_in_a_repeat_counts_where_its_copies_lie() {
+    use super::export::{HiddenArtwork, writes_blend_loss};
+    use craft_geom::{Affine, Rect};
+    use std::sync::Arc;
+    use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind, RepeatKind, RepeatSpec, Symbol};
+
+    for symbol in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let blob = ImageBlob::new("image/png", b"pixels".to_vec());
+        let lost = std::collections::BTreeMap::from([("pic".to_string(), blob.bytes.clone())]);
+        d.images.insert("pic".into(), blob);
+        let image = ImageObject {
+            key: "pic".into(),
+            width: 40,
+            height: 30,
+            xf: Affine::translate((10.0, 10.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let image = Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)));
+        let source = if symbol {
+            d.symbols.push(Symbol { name: "Picture".into(), art: Arc::new(image), dynamic: false });
+            Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Picture".into(), xf: Affine::IDENTITY })
+        } else {
+            image
+        };
+        let mut spec = RepeatSpec::grid(vec![Arc::new(source)], 460.0, 0.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("a grid") };
+        (*rows, *cols) = (1, 2);
+        let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, repeat).unwrap();
+        for (x, warns) in [(0.0, true), (200.0, false), (500.0, true), (700.0, false)] {
+            let artboard = Rect::new(x, 0.0, x + 100.0, 100.0);
+            assert_eq!(writes_blend_loss(&d, &[artboard], HiddenArtwork::Omitted, &lost), warns, "artboard at {x}, symbol: {symbol}");
+        }
+    }
+}
+
+/// A group with a disabled Transform keeps its members on their own artboards.
+#[test]
+fn a_disabled_group_transform_keeps_blend_loss_on_its_artboard() {
+    use super::export::{HiddenArtwork, writes_blend_loss};
+    use craft_geom::Affine;
+    use std::sync::Arc;
+    use vectorcraft_doc::{Effect, ImageBlob, ImageObject, Node, NodeKind};
+
+    let s = two_boards();
+    let mut d = s.doc().unwrap().doc.as_ref().clone();
+    let second = d.artboards[1].rect;
+    let blob = ImageBlob::new("image/png", b"pixels".to_vec());
+    let lost = std::collections::BTreeMap::from([("pic".to_string(), blob.bytes.clone())]);
+    d.images.insert("pic".into(), blob);
+    let image = ImageObject {
+        key: "pic".into(),
+        width: 40,
+        height: 30,
+        xf: Affine::translate((second.x0 + 10.0, second.y0 + 10.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let image = Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)));
+    let group_id = d.alloc_id();
+    let children = Arc::make_mut(&mut d.layers[0]).children_mut().unwrap();
+    let mut members = std::mem::take(children);
+    members.push(Arc::new(image));
+    let mut group = Node::group(group_id, members);
+    group.appearance.effects.push(Effect { id: "distort.transform".into(), visible: false, params: json!({"moveH": -second.x0}) });
+    children.push(Arc::new(group));
+
+    assert!(!writes_blend_loss(&d, &[d.artboards[0].rect], HiddenArtwork::Omitted, &lost));
+    assert!(writes_blend_loss(&d, &[second], HiddenArtwork::Omitted, &lost));
+}
+
+/// Print jobs and the PDF and metafile exports warn once when an image they write loses the Multiply
+/// mode of a shadow, and not when that art is on another artboard. EPS art under such a shadow is
+/// flattened with it, so its export does not warn.
 #[test]
 fn print_and_metafiles_warn_once_of_a_lost_blend_mode_on_their_artboards() {
     let mut s = two_boards();
@@ -83,7 +161,7 @@ fn print_and_metafiles_warn_once_of_a_lost_blend_mode_on_their_artboards() {
         reply["warnings"].as_array().into_iter().flatten().filter(|w| w.as_str() == Some(crate::cmd::rasterfx::BLENDS_LOST)).count()
     };
     for artboard in [0, 1] {
-        for format in ["emf", "wmf", "pict"] {
+        for format in ["pdf", "emf", "wmf", "pict"] {
             assert_eq!(count(&mut s, "document.export", json!({"format": format, "artboard": artboard})), artboard, "{format}, artboard {artboard}");
         }
         assert_eq!(count(&mut s, "document.export", json!({"format": "eps", "artboard": artboard})), 0, "eps, artboard {artboard}");
@@ -101,8 +179,10 @@ fn print_and_metafiles_warn_once_of_a_lost_blend_mode_on_their_artboards() {
     let clip = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": x + 50.0, "height": 100})).unwrap()["id"].clone();
     s.execute("object.clippingMask.make", &json!({"ids": [left, instance, clip]})).unwrap();
     for artboard in [0, 1] {
-        let args = json!({"format": "emf", "artboard": artboard});
-        assert_eq!(count(&mut s, "document.export", args), artboard, "clipping group, artboard {artboard}");
+        for format in ["pdf", "emf"] {
+            let args = json!({"format": format, "artboard": artboard});
+            assert_eq!(count(&mut s, "document.export", args), artboard, "{format}, clipping group, artboard {artboard}");
+        }
     }
 }
 

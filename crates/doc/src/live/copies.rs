@@ -126,6 +126,11 @@ impl CopyRoom {
     }
 }
 
+/// Whether a fresh effect can copy `anchors` without spending room or recording a refusal.
+pub fn effect_copies_fit(anchors: usize) -> bool {
+    ROOM.get().is_none_or(|room| !room.none && !room.made.cut && (anchors == 0 || (anchors <= room.each && anchors <= room.effects_left)))
+}
+
 /// The copies that one run of an effect has made.
 #[derive(Default)]
 pub struct EffectCopies {
@@ -219,6 +224,25 @@ mod tests {
     /// Whether an effect may make copies of `anchors` anchors.
     fn copies_fit(anchors: usize) -> bool {
         EffectCopies::default().take(anchors)
+    }
+
+    #[test]
+    fn planning_effect_copies_leaves_the_room_unchanged() {
+        assert!(without_copy_room(|| effect_copies_fit(usize::MAX)));
+        assert!(!without_copies(|| effect_copies_fit(0)));
+        assert_eq!(with_copy_room(10, || effect_copies_fit(10)), (true, CopiesMade::default()));
+        let (_, made) = with_copy_room(10, || {
+            assert!(!effect_copies_fit(11));
+            for _ in 0..EFFECT_RUNS {
+                assert!(effect_copies_fit(10) && copies_fit(10));
+            }
+            assert!(!effect_copies_fit(1) && effect_copies_fit(0));
+        });
+        assert_eq!(made, CopiesMade { copied: true, cut: false });
+        let (_, made) = with_copy_room(10, || {
+            assert!(!copies_fit(11) && !effect_copies_fit(0));
+        });
+        assert!(made.cut);
     }
 
     /// Copies fit while they stay within the room. Once some don't, no others do, and the enclosing

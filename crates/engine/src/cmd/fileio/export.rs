@@ -1,16 +1,19 @@
 //! `document.export`, `document.serialize`, `document.exportSelection`, `document.exportForOffice`.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
+use vectorcraft_doc::live::MAX_GENERATED;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, SymbolBoxes};
+use vectorcraft_render::effects::expanded_live_group_charged;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, without_lobe_fallback};
 
 use crate::DocState;
 
+use super::super::clipboard::resources::{names_art_resources, retain_art_symbols_and_patterns};
 use super::super::{Result, Session, bad, check_switches, edit, number_or, switch_or, text_param};
 use super::encode::{page_uses_paths, single_artboard};
 use super::export_names::{check_encoded_reply, check_reply};
@@ -542,18 +545,19 @@ fn writes_band_fallback(prepared: &Document, regions: &[craft_geom::Rect], hidde
 }
 
 /// `node` without transparent objects or members of plain groups and layers that miss the written
-/// area. Leading construction inputs stay, and opacity mask art keeps its own coordinate space.
-fn blend_reference_art(node: &Arc<Node>, reaches: &dyn Fn(&Node) -> bool) -> Option<Arc<Node>> {
+/// area. `expand` places live copies before filtering them. Leading construction inputs stay,
+/// and opacity mask art keeps its own coordinate space.
+fn blend_reference_art(node: &Arc<Node>, reaches: &dyn Fn(&Node) -> bool, expand: &mut dyn FnMut(&Node) -> Option<Node>) -> Option<Arc<Node>> {
     if node.opacity <= 0.0 {
         return None;
     }
-    let mut kept = node.clone();
-    if matches!(node.kind, NodeKind::Layer { .. } | NodeKind::Group { .. })
-        && node.appearance.items.is_empty()
-        && node.appearance.effects.is_empty()
+    let mut kept = expand(node).map_or_else(|| node.clone(), Arc::new);
+    if matches!(kept.kind, NodeKind::Layer { .. } | NodeKind::Group { .. })
+        && kept.appearance.items.is_empty()
+        && !kept.appearance.effects.iter().any(|effect| effect.visible)
     {
-        let children = node.children()?;
-        let leading = node.clips() || node.editing_children().len() < children.len();
+        let children = kept.children()?;
+        let leading = kept.clips() || kept.editing_children().len() < children.len();
         let filtered: Vec<_> = children
             .iter()
             .enumerate()
@@ -561,7 +565,7 @@ fn blend_reference_art(node: &Arc<Node>, reaches: &dyn Fn(&Node) -> bool) -> Opt
                 if leading && i == 0 {
                     Some(child.clone())
                 } else if reaches(child) {
-                    blend_reference_art(child, reaches)
+                    blend_reference_art(child, reaches, expand)
                 } else {
                     None
                 }
@@ -571,14 +575,15 @@ fn blend_reference_art(node: &Arc<Node>, reaches: &dyn Fn(&Node) -> bool) -> Opt
             *Arc::make_mut(&mut kept).children_mut()? = filtered;
         }
     }
-    if let Some(mask) = &node.extras().mask {
-        let art = blend_reference_art(&mask.art, &|_| true);
+    if let Some(mask) = &kept.extras().mask {
+        let art = blend_reference_art(&mask.art, &|_| true, &mut |_| None);
         if art.as_ref().is_none_or(|art| !Arc::ptr_eq(art, &mask.art)) {
-            Arc::make_mut(&mut kept).extras_mut().mask = art.map(|art| {
+            let mask = art.map(|art| {
                 let mut mask = mask.clone();
                 mask.art = art;
                 mask
             });
+            Arc::make_mut(&mut kept).extras_mut().mask = mask;
         }
     }
     Some(kept)
@@ -597,8 +602,10 @@ pub(crate) fn writes_blend_loss(
         return false;
     }
     let lost: HashSet<_> = lost.values().map(Arc::as_ptr).collect();
-    let layer_image_over = |n: &Node| {
-        regions.is_empty() || n.geometric_bounds().is_some_and(|bounds| regions.iter().any(|region| bounds.overlaps(region.abs())))
+    let is_lost = |bytes: &Arc<Vec<u8>>| lost.contains(&Arc::as_ptr(bytes));
+    let holds_lost = |node: &Node| {
+        let mut matches = &is_lost;
+        node_image_bytes_match(prepared, node, None, &mut matches)
     };
     let symbols = (!regions.is_empty()).then(|| prepared.symbol_boxes());
     let reaches = |n: &Node| {
@@ -606,46 +613,72 @@ pub(crate) fn writes_blend_loss(
             vectorcraft_render::drawn_bounds_with(symbols, n).is_none_or(|bounds| regions.iter().any(|region| bounds.overlaps(region.abs())))
         })
     };
+    let resources_hold_lost = OnceCell::new();
+    let may_use_lost = |node: &Node| {
+        let resource_art = || prepared.symbols.iter().map(|s| &s.art).chain(prepared.patterns.iter().flat_map(|p| &p.art));
+        *resources_hold_lost.get_or_init(|| resource_art().any(|art| holds_lost(art))) && names_art_resources(node)
+    };
+    let mut left = MAX_GENERATED;
+    let mut expand = |node: &Node| {
+        if !regions.is_empty()
+            && left > 0
+            && matches!(node.kind, NodeKind::Repeat(_) | NodeKind::Blend { .. })
+            && !node.appearance.effects.iter().any(|effect| effect.visible)
+            && (holds_lost(node) || may_use_lost(node))
+        {
+            expanded_live_group_charged(Some(prepared), node, &mut left).map(|(group, _)| group)
+        } else {
+            None
+        }
+    };
     let mut over = if regions.is_empty() { prepared.clone() } else { art_over_any(prepared, regions) };
-    let layer_art = |node: &Arc<Node>| resource_reference_art(node, hidden).and_then(|n| blend_reference_art(&n, &reaches));
+    let layer_art = |node: &Arc<Node>| resource_reference_art(node, hidden).and_then(|n| blend_reference_art(&n, &reaches, &mut expand));
     over.layers = over.layers.iter().filter_map(layer_art).collect();
     for symbol in &mut over.symbols {
-        symbol.art = blend_reference_art(&symbol.art, &|_| true).unwrap_or_else(|| Arc::new(Node::group(symbol.art.id, vec![])));
+        symbol.art = blend_reference_art(&symbol.art, &|_| true, &mut |_| None).unwrap_or_else(|| Arc::new(Node::group(symbol.art.id, vec![])));
     }
     for pattern in &mut over.patterns {
-        pattern.art = pattern.art.iter().filter_map(|node| blend_reference_art(node, &|_| true)).collect();
+        pattern.art = pattern.art.iter().filter_map(|node| blend_reference_art(node, &|_| true, &mut |_| None)).collect();
     }
-    super::super::clipboard::resources::retain_art_symbols_and_patterns(&mut over);
-    image_bytes_with_layer_filter(&over, layer_image_over).iter().any(|bytes| lost.contains(&Arc::as_ptr(bytes)))
+    retain_art_symbols_and_patterns(&mut over);
+    let filter: Option<&dyn Fn(&Node) -> bool> = if regions.is_empty() { None } else { Some(&reaches) };
+    any_image_bytes_with_layer_filter(&over, filter, is_lost)
 }
 
 /// The encoded bytes of the images in the layers, symbols and patterns of `doc`, opacity masks
 /// included.
 pub(super) fn image_bytes(doc: &Document) -> Vec<Arc<Vec<u8>>> {
-    image_bytes_with_layer_filter(doc, |_| true)
+    let mut bytes = vec![];
+    any_image_bytes_with_layer_filter(doc, None, |image| {
+        bytes.push(image.clone());
+        false
+    });
+    bytes
 }
 
-/// [`image_bytes`], with `layer_image` filtering the layer images outside opacity masks.
-fn image_bytes_with_layer_filter(doc: &Document, layer_image: impl Fn(&Node) -> bool) -> Vec<Arc<Vec<u8>>> {
-    fn look(doc: &Document, n: &Node, filter: Option<&dyn Fn(&Node) -> bool>, bytes: &mut Vec<Arc<Vec<u8>>>) {
-        if let NodeKind::Image(im) = &n.kind
-            && filter.is_none_or(|filter| filter(n))
-            && let Some(blob) = doc.image_blob(im)
-        {
-            bytes.push(blob.bytes.clone());
-        }
-        if let Some(mask) = &n.extras().mask {
-            look(doc, &mask.art, None, bytes);
-        }
-        for child in n.children().into_iter().flatten() {
-            look(doc, child, filter, bytes);
-        }
+/// Whether any image matches, with `layer_image` filtering images that draw in place outside masks.
+fn any_image_bytes_with_layer_filter(
+    doc: &Document,
+    layer_image: Option<&dyn Fn(&Node) -> bool>,
+    mut matches: impl FnMut(&Arc<Vec<u8>>) -> bool,
+) -> bool {
+    doc.layers.iter().any(|n| node_image_bytes_match(doc, n, layer_image, &mut matches))
+        || doc.symbols.iter().any(|s| node_image_bytes_match(doc, &s.art, None, &mut matches))
+        || doc.patterns.iter().flat_map(|p| &p.art).any(|n| node_image_bytes_match(doc, n, None, &mut matches))
+}
+
+fn node_image_bytes_match(doc: &Document, n: &Node, filter: Option<&dyn Fn(&Node) -> bool>, matches: &mut dyn FnMut(&Arc<Vec<u8>>) -> bool) -> bool {
+    if let NodeKind::Image(im) = &n.kind
+        && filter.is_none_or(|filter| filter(n))
+        && let Some(blob) = doc.image_blob(im)
+        && matches(&blob.bytes)
+    {
+        return true;
     }
-    let mut bytes = vec![];
-    doc.layers.iter().for_each(|l| look(doc, l, Some(&layer_image), &mut bytes));
-    doc.symbols.iter().for_each(|s| look(doc, &s.art, None, &mut bytes));
-    doc.patterns.iter().flat_map(|p| &p.art).for_each(|n| look(doc, n, None, &mut bytes));
-    bytes
+    let in_place = matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) && !n.appearance.effects.iter().any(|effect| effect.visible);
+    let members = filter.filter(|_| in_place);
+    n.extras().mask.as_ref().is_some_and(|m| node_image_bytes_match(doc, &m.art, None, matches))
+        || n.children().into_iter().flatten().any(|child| node_image_bytes_match(doc, child, members, matches))
 }
 
 /// Runs `prepare`, which prepares the raster effects of `prepared`, without adding its Rasterize

@@ -622,6 +622,14 @@ fn used_by_art(doc: &Document) -> Used {
     used
 }
 
+/// Whether the art of `n` itself names a symbol, a pattern or a brush, whose art can hold images.
+pub(in crate::cmd) fn names_art_resources(n: &Node) -> bool {
+    let mut names = false;
+    let mut found = |r: Ref<'_>| names |= matches!(r, Ref::Name(Res::Symbol | Res::Pattern | Res::Brush, _) | Ref::PlacedBrush(..));
+    node_refs_with_paints(n, true, &mut found);
+    names
+}
+
 /// What a preview of some art shows besides the art itself ([`art_resources`]).
 pub struct ArtResources {
     /// Changes when any resource the art uses changes, and only then.
