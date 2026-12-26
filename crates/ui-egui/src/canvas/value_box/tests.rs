@@ -6,6 +6,8 @@ use serde_json::json;
 use vectorcraft_doc::Unit;
 use vectorcraft_engine::Session;
 
+include!("../../tests/support/canvas/value_box/tests.rs");
+
 const SIZE: Vec2 = Vec2::new(90.0, 22.0);
 const GAP: f32 = 6.0;
 
@@ -58,43 +60,9 @@ fn a_decimal_comma_changes_places_with_the_point() {
     assert_eq!(swap_marks("12.5", '.'), "12.5");
 }
 
-/// One frame of the whole app with `events`.
-fn step(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<Event>) -> egui::FullOutput {
-    crate::testing::app_frame(
-        app,
-        ctx,
-        egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 850.0))), events, ..Default::default() },
-    )
-}
-
-fn key(key: Key, text: &str) -> Vec<Event> {
-    let press = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
-    let mut events = vec![press(true)];
-    if !text.is_empty() {
-        events.push(Event::Text(text.into()));
-    }
-    events.push(press(false));
-    events
-}
-
 /// The Circle tool in the whole app before the first point.
 fn circle_tool() -> (VectorcraftApp, egui::Context) {
     circle_tool_with(Default::default())
-}
-
-/// [`circle_tool`] with `services`.
-fn circle_tool_with(services: crate::Services) -> (VectorcraftApp, egui::Context) {
-    crate::i18n::set_current(crate::i18n::Lang::EN);
-    let mut app = VectorcraftApp::new(Session::new(), services);
-    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
-    app.ui.view.smart_guides = false;
-    app.ui.view.snap_to_point = false;
-    app.select_tool("circle");
-    let ctx = crate::testing::window_context();
-    for _ in 0..3 {
-        step(&mut app, &ctx, vec![]);
-    }
-    (app, ctx)
 }
 
 /// The Circle tool in the whole app with its first point at (100, 100) and the pointer 40 pt to its right.
@@ -104,26 +72,9 @@ fn first_point() -> (VectorcraftApp, egui::Context) {
     (app, ctx)
 }
 
-/// Clicks the Circle tool's first point at (100, 100) and moves the pointer 40 pt to its right.
-fn place_first_point(app: &mut VectorcraftApp, ctx: &egui::Context) {
-    let view = app.canvas_view().unwrap();
-    let at = view.to_screen(Point::new(100.0, 100.0));
-    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-    step(app, ctx, vec![Event::PointerMoved(at)]);
-    step(app, ctx, vec![button(true)]);
-    step(app, ctx, vec![button(false)]);
-    step(app, ctx, vec![Event::PointerMoved(view.to_screen(Point::new(140.0, 100.0)))]);
-}
-
 fn shown(app: &mut VectorcraftApp) -> Option<Vec<ValueCell>> {
     let view = app.view_info();
     cells(&app.session.overlays(view)).map(<[ValueCell]>::to_vec)
-}
-
-fn circle(app: &VectorcraftApp) -> Option<craft_geom::Rect> {
-    let st = app.session.active().unwrap();
-    let id = st.selection.objects.first()?;
-    st.doc.node(*id)?.geometric_bounds()
 }
 
 /// After the first click, digits and a unit typed with no other click size the circle toward the pointer, and Enter
@@ -263,57 +214,6 @@ fn other_keys_stay_out_of_the_box() {
     assert_eq!(app.session.tool_id(), "circle");
 }
 
-/// A system clipboard holding the text of another app's copy, none when it is empty.
-struct Board(String);
-
-impl ClipboardBackend for Board {
-    fn write(&mut self, flavors: &[Flavor]) -> Result<usize, ClipboardError> {
-        Ok(flavors.len())
-    }
-
-    fn read(&mut self, mimes: &[&str], _: u64) -> Result<Option<Flavor>, ClipboardError> {
-        Ok((mimes.contains(&TEXT) && !self.0.is_empty()).then(|| Flavor::text(self.0.as_str())))
-    }
-
-    fn read_image(&mut self, _: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
-        Ok(None)
-    }
-
-    fn read_files(&mut self, _: usize) -> Result<Option<Vec<std::path::PathBuf>>, ClipboardError> {
-        Ok(None)
-    }
-
-    fn has(&mut self, mimes: &[&str]) -> bool {
-        mimes.contains(&TEXT) && !self.0.is_empty()
-    }
-
-    fn readable_any_time(&self) -> bool {
-        true
-    }
-}
-
-/// The Circle tool before its first point in a document with one rectangle, a copy of it on the app's clipboard and
-/// `text` on the system clipboard.
-fn with_clipboard(text: &str) -> (VectorcraftApp, egui::Context) {
-    let services = crate::Services { clipboard: Some(Box::new(Board(text.to_owned()))), ..Default::default() };
-    let (mut app, ctx) = circle_tool_with(services);
-    let id = app.session.execute("shape.rectangle", &json!({"x": 250, "y": 200, "width": 20, "height": 20})).unwrap()["id"].clone();
-    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
-    app.session.execute("edit.copy", &json!({})).unwrap();
-    app.session.execute("select.set", &json!({"ids": []})).unwrap();
-    step(&mut app, &ctx, vec![]);
-    (app, ctx)
-}
-
-fn objects(app: &VectorcraftApp) -> usize {
-    app.session.active().unwrap().doc.layers[0].children().unwrap().iter().filter(|c| !c.is_ruler_guide()).count()
-}
-
-fn chord(key: Key) -> Vec<Event> {
-    let press = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::COMMAND };
-    vec![press(true), press(false)]
-}
-
 /// Paste with the box open types the first line of the clipboard's text in the active value, leaving out what a value
 /// does not take, and pastes no objects; Enter then draws that circle. With the box closed, Paste pastes objects.
 #[test]
@@ -333,34 +233,6 @@ fn paste_with_the_box_open_types_the_value_and_pastes_no_objects() {
     step(&mut app, &ctx, vec![Event::Paste("  50 mm\n7".into())]);
     step(&mut app, &ctx, vec![]);
     assert!(objects(&app) > drawn, "the box closed, Paste pastes objects");
-}
-
-/// Paste keeps its place among the keys of one frame: a digit typed before it stays in front of the pasted text, and
-/// Enter after it draws the pasted size, with no objects pasted.
-#[test]
-fn paste_keeps_its_order_in_one_frame() {
-    let (mut app, ctx) = with_clipboard("mm");
-    place_first_point(&mut app, &ctx);
-    let before = objects(&app);
-    step(&mut app, &ctx, [key(Key::Num4, "4"), vec![Event::Paste("mm".into())], key(Key::Enter, "")].concat());
-    step(&mut app, &ctx, vec![]);
-    let r = circle(&app).expect("a circle is drawn");
-    assert!((r.width() - Unit::Millimeters.to_pt(4.0)).abs() < 1e-6, "{r:?}");
-    assert_eq!(objects(&app), before + 1, "the circle and no pasted objects");
-}
-
-/// A paste chord that brings no paste event, with Enter in the same frame, pastes the clipboard's text before Enter
-/// draws the circle, and pastes no objects.
-#[test]
-fn a_paste_chord_without_a_paste_event_pastes_before_enter() {
-    let (mut app, ctx) = with_clipboard("12mm");
-    place_first_point(&mut app, &ctx);
-    let before = objects(&app);
-    step(&mut app, &ctx, [chord(Key::V), key(Key::Enter, "")].concat());
-    step(&mut app, &ctx, vec![]);
-    let r = circle(&app).expect("a circle is drawn");
-    assert!((r.width() - Unit::Millimeters.to_pt(12.0)).abs() < 1e-6, "{r:?}");
-    assert_eq!(objects(&app), before + 1, "the circle and no pasted objects");
 }
 
 /// A paste that waits behind the first point's click types once; with Enter after it, the circle takes the pasted size
@@ -1091,17 +963,6 @@ fn click_edit_menu(app: &mut VectorcraftApp, ctx: &egui::Context) {
     click_menu(app, ctx, "Edit");
 }
 
-fn click_menu(app: &mut VectorcraftApp, ctx: &egui::Context, name: &str) {
-    let out = step(app, ctx, vec![]);
-    let nodes = out.platform_output.accesskit_update.map(|update| update.nodes).unwrap_or_default();
-    let title = nodes.iter().find(|(_, n)| n.role() == egui::accesskit::Role::MenuItem && n.label() == Some(name));
-    let at = title.and_then(|(_, n)| n.bounds()).map(|r| pos2(((r.x0 + r.x1) / 2.0) as f32, ((r.y0 + r.y1) / 2.0) as f32)).unwrap();
-    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-    for events in [vec![Event::PointerMoved(at)], vec![button(true)], vec![button(false)], vec![], vec![]] {
-        step(app, ctx, events);
-    }
-}
-
 /// A click on the Edit menu's title, which the tool does not take, keeps a paste whose read is running.
 #[test]
 fn a_pending_paste_outlives_a_click_on_a_menu() {
@@ -1696,61 +1557,6 @@ fn paste_leaves_the_box_alone_while_a_panel_control_has_the_keys() {
     }
 }
 
-/// A picture or file the host read from a paste pastes nothing while the box is open, as a text field takes none;
-/// Paste in Place still pastes it.
-#[test]
-fn a_host_paste_of_art_pastes_nothing_while_the_box_is_open() {
-    let (mut app, ctx) = with_clipboard("");
-    let svg = vectorcraft_engine::cmd::clipboard::Flavour {
-        mime: vectorcraft_engine::cmd::clipboard::SVG,
-        data: br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="5" height="5"/></svg>"#.to_vec(),
-    };
-    let closed = VectorcraftApp::paste_origin(&ctx);
-    assert!(!closed.value_box);
-    place_first_point(&mut app, &ctx);
-    let open = VectorcraftApp::paste_origin(&ctx);
-    assert!(open.value_box);
-    let before = objects(&app);
-    app.paste_from_host(&ctx, svg.clone(), Modifiers::COMMAND, open);
-    assert_eq!(objects(&app), before);
-    assert_eq!(app.ui.status, "The clipboard holds no text to paste");
-    // A paste that came before the pass that opened the box, read once the box has the keys, pastes no art either.
-    app.status("");
-    app.paste_from_host(&ctx, svg.clone(), Modifiers::COMMAND, closed);
-    assert_eq!(objects(&app), before);
-    assert_eq!(app.ui.status, "The clipboard holds no text to paste");
-    // Paste in Place is not a text paste: it pastes the art with the box open, as its key does.
-    app.paste_from_host(&ctx, svg.clone(), Modifiers { shift: true, ..Modifiers::COMMAND }, open);
-    assert!(objects(&app) > before, "Paste in Place pastes the art");
-    let before = objects(&app);
-    step(&mut app, &ctx, key(Key::Escape, ""));
-    step(&mut app, &ctx, key(Key::Escape, ""));
-    let closed = VectorcraftApp::paste_origin(&ctx);
-    assert!(!closed.value_box);
-    app.paste_from_host(&ctx, svg, Modifiers::COMMAND, closed);
-    assert!(objects(&app) > before, "the box closed, the art is pasted");
-}
-
-/// A paste the host is still reading when Enter closes the box goes where the keys were when it came: it pastes no art.
-#[test]
-fn a_host_paste_read_after_the_box_closed_still_pastes_no_art() {
-    let (mut app, ctx) = with_clipboard("");
-    let svg = vectorcraft_engine::cmd::clipboard::Flavour {
-        mime: vectorcraft_engine::cmd::clipboard::SVG,
-        data: br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="5" height="5"/></svg>"#.to_vec(),
-    };
-    place_first_point(&mut app, &ctx);
-    step(&mut app, &ctx, key(Key::Num3, "3"));
-    // The page's paste event comes while the box has the keys, and its file is read after Enter.
-    let origin = VectorcraftApp::paste_origin(&ctx);
-    step(&mut app, &ctx, key(Key::Enter, ""));
-    assert!(circle(&app).is_some(), "Enter draws the circle");
-    let before = objects(&app);
-    app.paste_from_host(&ctx, svg, Modifiers::COMMAND, origin);
-    assert_eq!(objects(&app), before, "the late read pastes no art");
-    assert_eq!(app.ui.status, "The clipboard holds no text to paste");
-}
-
 /// While the Home screen covers the document, the open box does not have the keys: Paste from its key or the Edit menu and
 /// typed digits leave its value alone, also once the document shows again, and an automation client's menu Paste pastes
 /// objects instead.
@@ -1849,26 +1655,6 @@ fn copied(outs: &[egui::FullOutput]) -> Vec<String> {
             _ => None,
         })
         .collect()
-}
-
-/// The ids of the selected objects.
-fn selected(app: &VectorcraftApp) -> Vec<vectorcraft_doc::NodeId> {
-    app.session.active().unwrap().selection.objects.clone()
-}
-
-/// [`with_clipboard`] with a second rectangle, not the copied one, selected, the first point placed and `typed` typed
-/// in the box.
-fn typed_with_art_selected(typed: &[(Key, &str)]) -> (VectorcraftApp, egui::Context) {
-    let (mut app, ctx) = with_clipboard("");
-    let id = app.session.execute("shape.rectangle", &json!({"x": 300, "y": 200, "width": 30, "height": 30})).unwrap()["id"].clone();
-    place_first_point(&mut app, &ctx);
-    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
-    for (k, text) in typed {
-        step(&mut app, &ctx, key(*k, text));
-    }
-    step(&mut app, &ctx, vec![]);
-    assert!(app.session.tool_value_box_open() && !selected(&app).is_empty(), "the box is open with art selected");
-    (app, ctx)
 }
 
 /// Cmd+A with the box open selects the typed value, so a digit typed after it in the same frame replaces it; the
@@ -2047,21 +1833,7 @@ fn the_open_menu_edit_rows_work_without_selected_art() {
         assert!(selected(&app).is_empty());
     }
 }
-/// Desktop automation invoking an edit from the open menu uses the same value-box ownership rule.
-#[test]
-fn automation_edits_with_the_menu_open_act_on_the_value_box() {
-    for (title, command) in [("Select", "select.all"), ("Edit", "edit.copy"), ("Edit", "edit.cut")] {
-        let (mut app, ctx) = typed_with_art_selected(&[(Key::Num3, "3"), (Key::Num2, "2")]);
-        let art = selected(&app);
-        let before = objects(&app);
-        click_menu(&mut app, &ctx, title);
-        assert!(craft::ui::menu::bar::is_open(&ctx));
-        let reply = crate::testing::control_reply(&mut app, "ui.menu.invoke", json!({"command": command}));
-        assert_eq!(reply["result"]["handledBy"], "valueBox", "{command}: {reply}");
-        assert_eq!(objects(&app), before);
-        assert_eq!(selected(&app), art);
-    }
-}
+
 /// With measurement labels off and nothing typed the box shows no value, so Edit › Cut acts on the selected art; once a
 /// value is typed the box shows it and takes Cut, and the Cut after that, with the value emptied, cuts the art.
 #[test]

@@ -479,12 +479,12 @@ fn path_of(nodes: &[Arc<Node>], id: NodeId, depth: usize) -> Option<Vec<u32>> {
 /// Appearance changes to objects of a symbol's art follow those objects through an edit of the
 /// editing layer: `old` and `new` are the layer's objects before and after with whether the
 /// symbol's art is a group of them (else it is the one object). A change to an object the edit
-/// removed is dropped.
-fn follow_paths(overrides: &mut Vec<SymbolOverride>, old: (&[Arc<Node>], bool), new: (&[Arc<Node>], bool)) {
+/// removed is dropped. `root_kept` says that the art's one object became the group itself.
+fn follow_paths(overrides: &mut Vec<SymbolOverride>, old: (&[Arc<Node>], bool), new: (&[Arc<Node>], bool), root_kept: bool) {
     let depth = vectorcraft_doc::symbol_overrides::MAX_PATH_DEPTH + 1;
     overrides.retain_mut(|o| {
         // The art's own group stays the art's root.
-        if old.1 && o.path.is_empty() {
+        if (old.1 || root_kept) && o.path.is_empty() {
             return true;
         }
         let on_layer: Vec<u32> = if old.1 { o.path.clone() } else { std::iter::once(0).chain(o.path.iter().copied()).collect() };
@@ -532,15 +532,17 @@ fn each_changed_instance(n: &mut Node, names: &[String], f: &mut dyn FnMut(&mut 
 
 /// Each instance's appearance changes to objects of symbol `name`'s art follow those objects after
 /// its art changed from `old` outside symbol editing (a graph in it drawn again): a change to an
-/// object that is no longer there is dropped ([`follow_objects`]).
+/// object that is no longer there is dropped ([`follow_objects`]). Art that was one object and is now
+/// a group with that object's id is the same object: a change to it stays on the whole art.
 pub(crate) fn follow_art_change(d: &mut Document, name: &str, old: &Arc<Node>) {
     let Some(new) = d.symbols.iter().find(|s| s.name == name).map(|s| s.art.clone()) else { return };
     let parts = |art: &Arc<Node>| match (&art.kind, art.children()) {
         (NodeKind::Group { .. }, Some(ch)) => (ch.to_vec(), true),
         _ => (vec![art.clone()], false),
     };
+    let same_id = old.id == new.id;
     let (old, new) = (parts(old), parts(&new));
-    follow_objects(d, name, (&old.0, old.1), (&new.0, new.1));
+    follow_objects(d, name, (&old.0, old.1), (&new.0, new.1), same_id && !old.1 && new.1);
 }
 
 /// Each instance's appearance changes to objects of symbol `name`'s art follow those objects
@@ -550,12 +552,12 @@ pub(crate) fn follow_art_change(d: &mut Document, name: &str, old: &Arc<Node>) {
 /// back included) and brushes, opacity-mask art included. The editing layer holds no instance of
 /// the symbol, since [`sync`] refuses one. The instances of the symbol's variants and the variants'
 /// replaced nested instances follow the objects too.
-fn follow_objects(d: &mut Document, name: &str, old: (&[Arc<Node>], bool), new: (&[Arc<Node>], bool)) {
+fn follow_objects(d: &mut Document, name: &str, old: (&[Arc<Node>], bool), new: (&[Arc<Node>], bool), root_kept: bool) {
     for (variant, mut v) in d.symbol_variants().into_iter().filter(|(_, v)| v.of == name) {
         let before = v.swaps.clone();
         v.swaps.retain_mut(|swap| {
             let mut at = vec![SymbolOverride { path: std::mem::take(&mut swap.path), ..Default::default() }];
-            follow_paths(&mut at, old, new);
+            follow_paths(&mut at, old, new, root_kept);
             at.pop().map(|o| swap.path = o.path).is_some()
         });
         v.swaps.sort_by(|a, b| a.path.cmp(&b.path));
@@ -566,7 +568,7 @@ fn follow_objects(d: &mut Document, name: &str, old: (&[Arc<Node>], bool), new: 
     let names = d.symbol_family(name);
     let art = d.symbols.iter().find(|s| s.name == name).filter(|s| s.dynamic).map(|s| s.art.clone());
     let mut follow = |o: &mut Vec<SymbolOverride>| {
-        follow_paths(o, old, new);
+        follow_paths(o, old, new, root_kept);
         match &art {
             Some(art) => fit_parts(o, art),
             None => o.clear(),
@@ -876,7 +878,7 @@ pub(crate) fn sync(before: &Document, d: &mut Document, wrap: &mut super::textwr
         }
     };
     d.symbols[index].art = Arc::new(new_art);
-    follow_objects(d, &se.symbol, (&old, old_group), (&art, group));
+    follow_objects(d, &se.symbol, (&old, old_group), (&art, group), false);
     // A pixel-aligned symbol stores its art on the pixel grid while it is edited too, and the
     // editing layer shows the snapped art.
     let (stored_changed, snapped) = if d.symbol_pixel_aligned(&se.symbol) { super::object::snap_symbol_art(d, &se.symbol) } else { (false, false) };

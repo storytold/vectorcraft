@@ -286,6 +286,10 @@ impl Builder {
             let paint = self.tile_fill(t, to_doc, path.control_bounds().unwrap_or_default());
             items.extend(paint.map(|p| AppearanceItem::Fill(FillLayer::new(p))));
         }
+        // The reader gives the vector pattern it read without a warning, and it is not drawn yet.
+        if s.vector_tiles.is_some() {
+            self.note(Warning::UnsupportedFills);
+        }
         // The reader gives the arrowheads it read without a warning.
         if s.arrowheads.start.is_some() || s.arrowheads.end.is_some() {
             self.note(Warning::Arrowheads);

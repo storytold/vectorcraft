@@ -143,10 +143,11 @@ fn frame_text_from_art(info: &SlotInfo, node: &mut Node, region: &mut Option<Rec
     if let (Some(path), NodeKind::Text(text)) = (&info.art_path, &mut node.kind) {
         let size = text.runs.iter().map(|r| r.style.size).fold(0.0, f64::max);
         match &mut text.kind {
-            TextKind::Area { frame } => {
+            TextKind::Area { .. } => {
                 // The object's path is on the page; turned area type keeps its frame in its own
                 // (turned) space.
-                *frame = path.transformed(text.xf.inverse());
+                let own = path.transformed(text.xf.inverse());
+                text.reframe(own);
                 *region = path.bounds();
             }
             TextKind::OnPath { path: on, .. } => {

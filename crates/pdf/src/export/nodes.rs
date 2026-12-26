@@ -442,7 +442,7 @@ impl Exporter<'_> {
         }
         let clipped = vectorcraft_effects::clipped_warp_piece(c);
         let c = clipped.as_ref().unwrap_or(c);
-        if is_one_image(c) {
+        if is_one_image(self.doc, c) {
             return self.measured_node(s, c, page, false, Some(measured));
         }
         let all = constant_mask(s, page, 1.0);
@@ -921,8 +921,13 @@ impl Exporter<'_> {
         };
         let mask = n.extras().mask.as_deref().filter(|m| !m.disabled && !unpainted);
         let masked = match (&n.kind, mask) {
-            // The mask's image shares the pixel grid only when it has the same corners (or none).
-            (NodeKind::Image(im), Some(m)) if n.image_quad() == m.art.image_quad() => Some(self.image_with_mask(n, im, m)),
+            // Only images with the same corners share a pixel grid. A separated PSD needs
+            // the mask around its entire group of process and spot images.
+            (NodeKind::Image(im), Some(m))
+                if n.image_quad() == m.art.image_quad() && !self.doc.image_blob(im).is_some_and(vectorcraft_doc::ImageBlob::is_psd_separated) =>
+            {
+                Some(self.image_with_mask(n, im, m))
+            }
             _ => None,
         };
         if let Some(m) = mask
@@ -1048,7 +1053,9 @@ impl Exporter<'_> {
                     .and_then(|i| i.image)
                     .map(|(image, _)| image)
                     .or_else(|| self.piece_image.as_ref().filter(|p| p.key == im.key).map(|p| p.image.clone()));
-                self.image(s, &im, alpha, n.extras())
+                if alpha.is_some() || !self.psd_plates(s, &im, n.extras()) {
+                    self.image(s, &im, alpha, n.extras());
+                }
             }
         }
     }
@@ -1960,6 +1967,10 @@ impl Exporter<'_> {
             }
             _ => {}
         }
+        // The PDF writer leaves out a path without a width and a height.
+        let b = bp.control_box();
+        let all_dots = b.x0 as f32 == b.x1 as f32 && b.y0 as f32 == b.y1 as f32;
+        let w = w.with_dots(bp, st, all_dots);
         match &w.shape {
             WrittenShape::Stroke { width } => {
                 let dash = st.dash.as_ref().filter(|d| d.is_drawn()).map(|d| {
@@ -2696,11 +2707,16 @@ fn clip_paints_opaque(piece: &Node) -> bool {
 }
 
 /// Whether piece `c` of a mesh-warped image is drawn with one painting operation: a clipping path that
-/// paints nothing around one image without effects, a color of its own or an opacity mask.
-fn is_one_image(c: &Node) -> bool {
+/// paints nothing around one image without effects, a color of its own or an opacity mask. An image that
+/// holds spot plates is drawn with one operation for each plate ([`Exporter::psd_plates`]).
+fn is_one_image(doc: &Document, c: &Node) -> bool {
     let plain = |n: &Node| n.appearance.effects.is_empty() && n.appearance.items.iter().all(|i| !i.visible() || i.paint().is_none());
+    let plates = |n: &Node| {
+        let NodeKind::Image(im) = &n.kind else { return false };
+        doc.image_blob(im).is_some_and(vectorcraft_doc::ImageBlob::is_psd_separated)
+    };
     let image = |n: &Node| {
-        plain(n) && !n.is_distorted_image() && n.extras().colorize.is_none() && n.extras().mask.as_deref().is_none_or(|m| m.disabled)
+        plain(n) && !n.is_distorted_image() && n.extras().colorize.is_none() && n.extras().mask.as_deref().is_none_or(|m| m.disabled) && !plates(n)
     };
     plain(c) && c.warp_piece_image().is_some_and(image) && c.children().is_some_and(|c| c.len() == 2 && c.first().is_some_and(|clip| plain(clip)))
 }
@@ -2791,6 +2807,27 @@ mod tests {
         assert!(ink_mixed_mesh(&mesh(40, yellow)).is_none());
         // A mesh halfway to the limit is cut fewer times.
         assert_eq!(ink_mixed_mesh(&mesh(20, yellow)).unwrap().rows, 40);
+    }
+
+    /// A warp piece of an image with spot plates is several painting operations, which would knock each
+    /// other out in a PDF knockout group.
+    #[test]
+    fn a_warp_piece_with_spot_plates_is_not_one_painting_operation() {
+        use vectorcraft_doc::separated::{InkPlate, Separated};
+        use vectorcraft_doc::{ImageBlob, ImageObject};
+
+        let plates = vec![InkPlate { name: "Varnish".into(), cmyk: [0.0; 4], data: vec![255] }];
+        let separated = ImageBlob::psd_separated_tiff(&Separated::new(1, 1, plates).unwrap(), None, None, None).unwrap();
+        let plain = ImageBlob { mime: "image/jpeg".into(), ..separated.clone() };
+        for (blob, one) in [(separated, false), (plain, true)] {
+            let mut doc = Document::new(100.0, 100.0);
+            doc.images.insert("pic".into(), blob);
+            let xf = Affine::scale(100.0);
+            let im = ImageObject { key: "pic".into(), width: 1, height: 1, xf, link: None, placement: Default::default(), pixels: None };
+            let image = Node::new(doc.alloc_id(), NodeKind::Image(Box::new(im.clone())));
+            let pieces = vectorcraft_doc::live::mesh_warp_image(&image, &im, &|p| p, 1, false, false);
+            assert_eq!(is_one_image(&doc, &pieces.children().unwrap()[0]), one);
+        }
     }
 
     #[test]

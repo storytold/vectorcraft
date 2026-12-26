@@ -11,6 +11,8 @@ use crate::dialogs::rearrange_artboards::RearrangeArtboardsDialog;
 use crate::dialogs::rename_artboards;
 use crate::i18n::LangExt;
 
+include!("../../tests/support/panels/artboards/tests.rs");
+
 /// The key of every dialog open on the window's host.
 fn open_keys(app: &VectorcraftApp) -> Vec<String> {
     app.dialogs().map(|d| d.with(|host| host.open_dialogs().into_iter().filter_map(|o| o.key).collect())).unwrap_or_default()
@@ -259,19 +261,6 @@ fn a_batchs_fit_to_artwork_bounds_step_fits_each_selected_artboard() {
     app.run("command.batch", json!({"commands": [{"command": "artboard.fitToArt", "params": {}}]})).unwrap();
     let rect = craft_geom::Rect::new;
     assert_eq!(boards(&app), [rect(10.0, 10.0, 30.0, 40.0), was[1], rect(250.0, 10.0, 270.0, 50.0)]);
-}
-
-/// The window does not give a batch with `discard: true` the active artboard, which that batch refuses,
-/// so the commands a canceled panel preview dropped replay in the window as they do headless.
-#[test]
-fn a_discarding_batch_runs_in_the_window() {
-    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
-    app.session.execute("file.new", &json!({"width": 100, "height": 100, "units": "Points", "artboards": 2})).unwrap();
-    app.session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
-    let doc = app.session.active().unwrap().doc.clone();
-    let batch = json!({"discard": true, "preview": {"command": "object.move", "params": {"dx": 5}}, "commands": [{"command": "edit.copy"}]});
-    app.run("command.batch", batch).unwrap();
-    assert_eq!(app.session.active().unwrap().doc, doc, "the preview is canceled");
 }
 
 /// With the Artboard tool, a range of rows (Shift-click) selects those artboards and makes the last one
@@ -527,32 +516,6 @@ fn paste_and_cut_with_the_artboard_tool_make_its_artboard_active() {
     select(&mut app, 2);
     app.run("edit.cut", json!({})).unwrap();
     assert_eq!(active(&app), (1, json!(1)), "Cut Artboard 3: Artboard 2");
-}
-
-/// With the Artboard tool selecting several artboards, Paste in Place, in Front and in Back put a
-/// copy of the copied object on each, where it was on the artboard it was copied from; with one
-/// selected, on the active one.
-#[test]
-fn in_place_pastes_put_a_copy_on_each_artboard_the_artboard_tool_selects() {
-    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
-    app.run("file.new", json!({"width": 200, "height": 150, "artboards": 3})).unwrap();
-    let boards: Vec<_> = app.session.active().unwrap().doc.artboards.iter().map(|a| a.rect.origin()).collect();
-    let r = app.run("shape.rectangle", json!({"x": boards[0].x + 10.0, "y": boards[0].y + 20.0, "width": 5, "height": 5})).unwrap()["id"].clone();
-    app.run("select.set", json!({"ids": [r]})).unwrap();
-    app.run("edit.copy", json!({})).unwrap();
-    app.select_tool("artboard");
-    let offset = craft_geom::Vec2::new(10.0, 20.0);
-    let pasted = |app: &mut VectorcraftApp, id: &str| -> Vec<craft_geom::Point> {
-        let r = app.run(id, json!({})).unwrap();
-        let doc = &app.session.active().unwrap().doc;
-        r["ids"].as_array().unwrap().iter().map(|i| doc.bounds_of(&[vectorcraft_doc::NodeId(i.as_u64().unwrap())], false).unwrap().origin()).collect()
-    };
-    for id in ["edit.pasteInPlace", "edit.pasteInFront", "edit.pasteInBack"] {
-        app.run("tool.setOption", json!({"key": "selected", "value": [2, 0]})).unwrap();
-        assert_eq!(pasted(&mut app, id), [boards[0] + offset, boards[2] + offset], "{id}");
-        app.run("tool.setOption", json!({"key": "selected", "value": [1]})).unwrap();
-        assert_eq!(pasted(&mut app, id), [boards[1] + offset], "{id}: the active artboard");
-    }
 }
 
 /// `tool.setOption` with the Artboard tool's `selected` or `active` makes the artboard the tool
@@ -1137,133 +1100,6 @@ fn the_artboard_tools_context_menu_locks_and_unlocks_artboards() {
     assert_eq!(locked(&app), [false, false, false]);
 }
 
-/// A document of `boards` artboards of 100 × 50 pt with the Artboard tool chosen.
-fn menu_app(boards: usize) -> VectorcraftApp {
-    menu_app_with(boards, Default::default())
-}
-
-/// [`menu_app`] over `services`.
-fn menu_app_with(boards: usize, services: crate::Services) -> VectorcraftApp {
-    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
-    app.session.execute("file.new", &json!({"width": 100, "height": 50, "units": "Points", "artboards": boards})).unwrap();
-    app.select_tool("artboard");
-    app
-}
-
-/// A menu node's label: an item's or a submenu's, empty for the other rows.
-fn label_of(node: &crate::menus::Node) -> &str {
-    match node {
-        crate::menus::Node::Item(item) => &item.label,
-        crate::menus::Node::Submenu { label, .. } => label,
-        _ => "",
-    }
-}
-
-/// A menu node's command id and params, when it runs one.
-fn command_of(node: &crate::menus::Node) -> Option<(&str, &Value)> {
-    match node {
-        crate::menus::Node::Item(item) => Some((&item.command.id, &item.command.params)),
-        _ => None,
-    }
-}
-
-/// A menu node's submenu rows.
-fn children_of(node: &crate::menus::Node) -> &[crate::menus::Node] {
-    match node {
-        crate::menus::Node::Submenu { children, .. } => children,
-        _ => &[],
-    }
-}
-
-/// The labels of `items`, submenus by their own label, separators left out.
-fn menu_labels(items: &[crate::menus::Node]) -> Vec<&str> {
-    items.iter().map(label_of).filter(|l| !l.is_empty()).collect()
-}
-
-/// The entry of the Artboard tool's canvas menu named `label`, chosen as a click on it chooses it.
-fn choose(app: &mut VectorcraftApp, label: &str) {
-    let items = crate::menus::context_items(app);
-    let Some((l, (id, p))) = items.iter().filter(|i| label_of(i) == label).find_map(|i| command_of(i).map(|c| (label_of(i), c))) else {
-        panic!("no {label}")
-    };
-    let (id, p) = crate::menus::click_target(l, id, p);
-    crate::menus::invoke(app, &id, p);
-}
-
-fn undo_steps(app: &VectorcraftApp) -> usize {
-    app.session.active().unwrap().history.undo.len()
-}
-
-fn board_names(app: &VectorcraftApp) -> Vec<String> {
-    app.session.active().unwrap().doc.artboards.iter().map(|a| a.name.clone()).collect()
-}
-
-/// The Artboard tool's canvas menu lists the public page's entries in the page's order, with
-/// nothing for objects or the view; another tool's menu lists none of them.
-#[test]
-fn the_artboard_tools_menu_lists_the_pages_entries_in_order() {
-    let mut app = menu_app(3);
-    app.session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
-    app.session.execute("edit.copy", &json!({})).unwrap();
-    assert_eq!(
-        menu_labels(&crate::menus::context_items(&app)),
-        [
-            "Cut",
-            "Copy",
-            "Paste",
-            "Undo",
-            "Redo",
-            "New Artboard",
-            "Duplicate Artboards",
-            "Rename",
-            "Delete Artboards",
-            "Delete Empty Artboards",
-            "Select All Artboards",
-            "Lock Artboards",
-            "Rearrange",
-            "Fit to Artwork Bounds",
-            "Switch Orientation",
-            "Artboard Options",
-            "Export",
-        ]
-    );
-    app.select_tool("selection");
-    let items = crate::menus::context_items(&app);
-    let other = menu_labels(&items);
-    for label in
-        ["New Artboard", "Duplicate Artboards", "Delete Artboards", "Select All Artboards", "Lock Artboards", "Rearrange", "Switch Orientation"]
-    {
-        assert!(!other.contains(&label), "{label} in {other:?}");
-    }
-}
-
-/// An entry whose command can't run is left out: Cut with every artboard selected, or a locked one;
-/// Delete Artboards in a document of one; Select All Artboards with all selected; Fit to Artwork
-/// Bounds without art; Switch Orientation on a square artboard. Rearrange lays out the one selected
-/// artboard.
-#[test]
-fn the_artboard_tools_menu_leaves_out_what_cannot_run() {
-    let shown = |app: &VectorcraftApp, label: &str| menu_labels(&crate::menus::context_items(app)).contains(&label);
-    let mut app = menu_app(1);
-    for label in ["Cut", "Delete Artboards", "Delete Empty Artboards", "Select All Artboards", "Fit to Artwork Bounds"] {
-        assert!(!shown(&app, label), "{label} with one empty artboard");
-    }
-    assert!(shown(&app, "Copy") && shown(&app, "Switch Orientation") && shown(&app, "Rearrange"));
-    app.session.execute("artboard.setProps", &json!({"index": 0, "width": 50})).unwrap();
-    assert!(!shown(&app, "Switch Orientation"), "a square artboard");
-
-    let mut app = menu_app(2);
-    app.session.set_tool_option("selected", &json!([0, 1]));
-    assert!(!shown(&app, "Cut"), "every artboard selected");
-    assert!(!shown(&app, "Select All Artboards"));
-    app.session.set_tool_option("selected", &json!([1]));
-    app.session.execute("artboard.setProps", &json!({"index": 1, "locked": true})).unwrap();
-    for label in ["Cut", "Delete Artboards", "Switch Orientation"] {
-        assert!(!shown(&app, label), "{label} on a locked artboard");
-    }
-    assert!(shown(&app, "Rename"), "a locked artboard can be renamed");
-}
-
 /// With no selection of its own the tool has its active artboard selected, and the menu acts on it.
 #[test]
 fn the_artboard_tools_menu_acts_on_the_active_artboard_without_a_selection() {
@@ -1311,43 +1147,6 @@ fn the_artboard_tools_menu_entries_run_on_the_selected_artboards() {
     assert_eq!(selected(&app, 5), 4, "the active artboard stays active");
 }
 
-/// Cut and Copy from the menu take the selected artboards, in one undo step for the cut.
-#[test]
-fn the_artboard_tools_menu_cuts_and_copies_the_selected_artboards() {
-    let mut app = menu_app(4);
-    app.session.set_tool_option("selected", &json!([1, 2]));
-    app.view_mut().unwrap().artboard = 1;
-    choose(&mut app, "Copy");
-    assert_eq!(board_names(&app).len(), 4);
-    assert_eq!(app.session.clipboard.artboards.len(), 2);
-    let steps = undo_steps(&app);
-    choose(&mut app, "Cut");
-    assert_eq!(board_names(&app), ["Artboard 1", "Artboard 4"]);
-    assert_eq!(undo_steps(&app), steps + 1, "one undo step");
-}
-
-/// The menu's Cut and Copy record which artboards they took, so a replay in a new session, where
-/// the Artboard tool isn't chosen, acts on the same artboards.
-#[test]
-fn the_artboard_tools_menu_replays_its_cut_and_copy_in_a_new_session() {
-    let mut app = menu_app(4);
-    app.session.set_tool_option("selected", &json!([1, 2]));
-    app.view_mut().unwrap().artboard = 1;
-    choose(&mut app, "Copy");
-    let (cmd, p) = app.session.journal.last().unwrap().clone();
-    assert_eq!((cmd.as_str(), &p["selectedArtboards"]), ("artboard.copy", &json!([1, 2])));
-    choose(&mut app, "Cut");
-    let (cmd, p) = app.session.journal.last().unwrap().clone();
-    assert_eq!((cmd.as_str(), &p["selectedArtboards"]), ("artboard.cut", &json!([1, 2])));
-    let mut replay = Session::new();
-    for (id, p) in &app.session.journal {
-        replay.execute(id, p).unwrap();
-    }
-    let names: Vec<String> = replay.active().unwrap().doc.artboards.iter().map(|a| a.name.clone()).collect();
-    assert_eq!(names, ["Artboard 1", "Artboard 4"]);
-    assert_eq!(replay.clipboard.artboards.len(), 2);
-}
-
 /// The menu's Cut and Copy publish the copied art to the system clipboard, as Edit › Cut and Copy do.
 #[test]
 fn the_artboard_tools_menu_publishes_its_cut_and_copy() {
@@ -1361,28 +1160,6 @@ fn the_artboard_tools_menu_publishes_its_cut_and_copy() {
         choose(&mut app, label);
         assert!(app.written_clipboard_text().is_some_and(|svg| svg.contains("<svg")), "{label}");
     }
-}
-
-/// Fit to Artwork Bounds fits the selected artboards only, in one undo step, and Undo from the menu
-/// takes the step back.
-#[test]
-fn the_artboard_tools_menu_fits_the_selected_artboards_and_undoes() {
-    let mut app = menu_app(2);
-    let rects = |app: &VectorcraftApp| app.session.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect::<Vec<_>>();
-    let before = rects(&app);
-    let on = |r: craft_geom::Rect| json!({"x": r.x0 + 10.0, "y": r.y0 + 10.0, "width": 20, "height": 20});
-    app.session.execute("shape.rectangle", &on(before[0])).unwrap();
-    app.session.execute("shape.rectangle", &on(before[1])).unwrap();
-    app.session.set_tool_option("selected", &json!([1]));
-    app.view_mut().unwrap().artboard = 1;
-    let steps = undo_steps(&app);
-    choose(&mut app, "Fit to Artwork Bounds");
-    let fitted = rects(&app);
-    assert_eq!(fitted[0], before[0], "the artboard that isn't selected stays");
-    assert_eq!((fitted[1].width(), fitted[1].height()), (21.0, 21.0), "the rectangle with its 1 pt stroke");
-    assert_eq!(undo_steps(&app), steps + 1, "one undo step");
-    choose(&mut app, "Undo");
-    assert_eq!(rects(&app), before);
 }
 
 /// Delete Empty Artboards leaves a remaining artboard active, and the dialog entries open their
@@ -1436,21 +1213,6 @@ fn the_panels_rearrange_lays_out_only_what_the_artboard_tool_selected() {
     assert!(!enabled_state(&app, "ui.artboards.rearrange"));
     run(&mut app, "ui.artboards.rearrange", &Value::Null).unwrap().unwrap();
     assert!(!is_open::<RearrangeArtboardsDialog>(&app));
-}
-
-/// A lock entry lists only the artboards it changes and is left out when it has none, so it never
-/// records an undo step that changes nothing.
-#[test]
-fn the_artboard_tools_lock_entries_have_something_to_change() {
-    let mut app = menu_app(2);
-    app.session.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
-    let items = crate::menus::context_items(&app);
-    let subs = |menu: &str| match items.iter().find(|i| label_of(i) == menu && !children_of(i).is_empty()) {
-        Some(sub) => menu_labels(children_of(sub)),
-        None => vec![],
-    };
-    assert_eq!(subs("Lock Artboards"), ["Lock All Except Selected"], "only the unselected artboard can be locked");
-    assert_eq!(subs("Unlock Artboards"), ["Unlock Selected"], "only the selected artboard can be unlocked");
 }
 
 /// A right-click on an artboard that isn't selected selects it alone; on a selected one the selection
@@ -1534,84 +1296,4 @@ fn fit_to_art_is_measured_for_each_version_of_the_document() {
     st.doc = std::sync::Arc::new(doc);
     assert!(super::fit_has_art(&app, &[0, 1]), "measured again");
     assert!(!super::fit_has_art(&app, &[1]), "measured for the artboards asked about");
-}
-
-/// `artboard.selectAll` chooses the Artboard tool first when another tool is in use, and fails
-/// without a document.
-#[test]
-fn select_all_artboards_chooses_the_tool_and_needs_a_document() {
-    let mut app = menu_app(2);
-    app.select_tool("selection");
-    assert_eq!(app.run("artboard.selectAll", json!({})).unwrap()["selected"], json!([0, 1]));
-    assert_eq!(app.session.tool_id(), "artboard");
-    let mut empty = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
-    assert_eq!(empty.run("artboard.selectAll", json!({})).unwrap_err(), "no document");
-}
-
-thread_local! {
-    /// The row and section gaps the last frame's interface resolved.
-    static GAPS: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((0.0, 0.0)) };
-}
-
-/// Artboard Options shows its groups (the preset, the size and position, the colors, the marks and Global) a
-/// section gap apart, and the rows inside a group a row gap apart.
-#[test]
-fn artboard_options_groups_are_a_section_gap_apart() {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.session.execute("file.new", &json!({"width": 200, "height": 150})).unwrap();
-    let mut panel = crate::tests::panel_harness::Panel::new(app, |app, ui| {
-        let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
-        GAPS.with(|c| c.set((gap.row, gap.section)));
-        crate::tests::picks::dialogs(app, ui);
-    });
-    panel.room(egui::vec2(800.0, 1200.0));
-    panel.app().run("tool.options", json!({"tool": "artboard"})).unwrap();
-    panel.frame();
-    panel.frame();
-    let (row, section) = GAPS.with(std::cell::Cell::get);
-    assert!(row > 0.0 && section > row, "the interface resolved its gaps: row {row}, section {section}");
-    let between = |upper: &str, lower: &str| panel.rect(lower).min.y - panel.rect(upper).max.y;
-    let groups =
-        [("Preset:", "Name:"), ("Y:", "Background Color:"), ("Guide Label:", "Show Center Mark"), ("Video Ruler Pixel Aspect Ratio:", "Global")];
-    for (upper, lower) in groups {
-        let gap = between(upper, lower);
-        assert!((gap - section).abs() < 0.01, "{upper} to {lower}: {gap} apart, the section gap is {section}");
-    }
-    let rows = [
-        ("Name:", "Width:"),
-        ("Background Color:", "Guide Label:"),
-        ("Show Center Mark", "Show Cross Hairs"),
-        ("Global", "Fade Region Outside Artboard"),
-    ];
-    for (upper, lower) in rows {
-        let gap = between(upper, lower);
-        assert!((gap - row).abs() < 0.01, "{upper} to {lower}: {gap} apart, the row gap is {row}");
-    }
-}
-
-/// The list fills the panel above its footer, so the footer's buttons sit at the bottom of the panel and follow its
-/// height, as the Layers panel's do, and a list longer than the panel scrolls above them (#6085).
-#[test]
-fn the_list_fills_the_panel_and_the_bottom_bar_follows_its_height() {
-    use crate::tests::panel_harness::Panel;
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.session.execute("file.new", &json!({"width": 200, "height": 150, "artboards": 36})).unwrap();
-    let mut panel = Panel::new(app, show);
-    // The bottom of the footer's New Artboard button in a panel `h` points tall.
-    let bar_bottom = |panel: &mut Panel, h: f32| {
-        panel.room(egui::vec2(300.0, h));
-        panel.frame();
-        panel.frame();
-        panel.rect("New Artboard").bottom()
-    };
-    let short = bar_bottom(&mut panel, 300.0);
-    assert!(short <= 300.0, "the buttons end inside a 300 pt panel, not below it: {short}");
-    assert!(short > 300.0 - 40.0, "the buttons sit at the bottom of a 300 pt panel: {short}");
-    // The 36th row lies at or below the footer: the rows overflow the panel and scroll above it.
-    let footer_top = panel.rect("New Artboard").top();
-    let hidden = !panel.shows("Artboard 36") || panel.rect("Artboard 36").top() >= footer_top;
-    assert!(hidden, "the 36 rows overflow a 300 pt panel and scroll above the buttons at {footer_top}");
-    let tall = bar_bottom(&mut panel, 700.0);
-    assert!(tall <= 700.0, "the buttons end inside a 700 pt panel: {tall}");
-    assert!(tall - short > 350.0, "the buttons follow the panel's height: {short} -> {tall}");
 }
