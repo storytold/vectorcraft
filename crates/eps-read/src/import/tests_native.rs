@@ -9086,14 +9086,40 @@ const WRAP_STORY: &str = "Text flows around the bar in the middle of its frame w
 /// The `.ai` editing data of area type from x 10 to 90 of the art, with `below` before it and
 /// `above` after it in its layer, and `other` on a layer above → the document read from it alone.
 fn wrapped_area(below: &str, above: &str, other: Option<&str>) -> Document {
+    let (d, notes) = crate::ai_alone(&wrapped_area_data(below, above, other)).unwrap();
+    assert!(!notes.iter().any(|n| n.contains("couldn't be read")), "{notes:?}");
+    d
+}
+
+/// The editing data that [`wrapped_area`] reads.
+fn wrapped_area_data(below: &str, above: &str, other: Option<&str>) -> Vec<u8> {
     let doc = document_of(&[area_frame(10.0, 10.0, 90.0, 90.0)], &[story(WRAP_STORY, &[0], "/0 0", "/1 10.0")]);
     let mut layers = layer("Art", true, &format!("{below}\n{}{above}", frame_object(0, 0)));
     if let Some(other) = other {
         layers += &layer("Top", true, other);
     }
-    let (d, notes) = crate::ai_alone(&private(&native_with_text(&layers, &doc))).unwrap();
-    assert!(!notes.iter().any(|n| n.contains("couldn't be read")), "{notes:?}");
+    private(&native_with_text(&layers, &doc))
+}
+
+/// A 100 × 100 page that draws the area type of `read` and the bar of [`wrap_bar`], neither a wrap
+/// object, the bar at `bar_at` in its layer.
+fn page_of_wrapped_area(read: &Document, bar_at: usize) -> Document {
+    let mut d = Document::new(100.0, 100.0);
+    let layer = d.layers[0].id;
+    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(area_text(read))));
+    d.insert(Some(layer), 0, text).unwrap();
+    let yellow = vectorcraft_color::Paint::solid(vectorcraft_color::Color::cmyk(0.0, 0.0, 1.0, 0.0));
+    let look = vectorcraft_doc::Appearance::basic(yellow, vectorcraft_color::Paint::None, 0.0);
+    let bar = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(craft_geom::Rect::new(40.0, 0.0, 60.0, 100.0)), look);
+    d.insert(Some(layer), bar_at, bar).unwrap();
     d
+}
+
+/// The characters each line of area type `t` starts and ends at, and the span it has.
+fn line_breaks(t: &vectorcraft_doc::TextObject) -> Vec<(usize, usize, i64, i64)> {
+    let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let hundredths = |v: f64| (v * 100.0).round() as i64;
+    lay.lines.iter().map(|l| (l.start, l.end, hundredths(l.avail.0), hundredths(l.avail.1))).collect()
 }
 
 /// The area type of `d` (its first text object).
@@ -9141,6 +9167,49 @@ fn no_wrap_metadata_unchanged() {
         "{:?}",
         lay.lines.iter().map(|l| l.avail).collect::<Vec<_>>()
     );
+}
+
+/// Area type breaks its lines as in the file beside an object that isn't read and comes in as the
+/// page's art: around it when it is a wrap object, through it when it isn't.
+#[test]
+fn area_type_keeps_its_lines_beside_an_unread_object() {
+    let mut breaks = vec![];
+    for wrap in [true, false] {
+        let expected = wrapped_area("", &wrap_bar(wrap), None);
+        // The bar in a group with an operator that isn't read; the options are the group's.
+        let bar = os1_group(&format!("{}ZZ", wrap_bar(false))) + if wrap { WRAP_OPTIONS } else { "" };
+        let page = page_of_wrapped_area(&expected, 1);
+        let (d, notes, read) = crate::layered_ai(&wrapped_area_data("", &bar, None), page, vec![], false, false, 1.0).unwrap();
+        assert!(read, "wrap {wrap}: {notes:?}");
+        assert!(notes.iter().any(|n| n.contains("`ZZ` (1)")), "wrap {wrap}: {notes:?}");
+        let options = d.layers[0].children().unwrap().last().unwrap().extras().wrap;
+        assert_eq!(options, wrap.then_some(vectorcraft_doc::TextWrap { offset: 2.0, invert: false }));
+        let lines = line_breaks(&area_text(&d));
+        assert_eq!(lines, line_breaks(&area_text(&expected)), "wrap {wrap}");
+        breaks.push(lines);
+    }
+    assert_ne!(breaks[0], breaks[1], "the bar moves the type only as a wrap object");
+}
+
+/// A wrap object inside a group that isn't read can't keep its options in the page's art. The file
+/// comes in as its page where area type wraps around that object, and in its layers where the type
+/// is above it.
+#[test]
+fn a_wrap_object_in_an_unread_group_keeps_the_type_below_as_the_page_draws_it() {
+    let bar = os1_group(&format!("{}ZZ", wrap_bar(true)));
+    let expected = wrapped_area("", &wrap_bar(true), None);
+    let page = page_of_wrapped_area(&expected, 1);
+    let (d, notes, read) = crate::layered_ai(&wrapped_area_data("", &bar, None), page, vec![], false, false, 1.0).unwrap();
+    assert!(!read, "{notes:?}");
+    assert_eq!(names(&d), ["Layer 1"]);
+    assert!(notes.iter().any(|n| n.contains("an unread object holds an object that area type wraps around")), "{notes:?}");
+
+    let expected = wrapped_area(&wrap_bar(true), "", None);
+    let page = page_of_wrapped_area(&expected, 0);
+    let (d, notes, read) = crate::layered_ai(&wrapped_area_data(&bar, "", None), page, vec![], false, false, 1.0).unwrap();
+    assert!(read, "{notes:?}");
+    assert_eq!(names(&d), ["Art"]);
+    assert_eq!(line_breaks(&area_text(&d)), line_breaks(&area_text(&expected)));
 }
 
 /// A text object that is itself a wrap object keeps its options when its type is made from the
