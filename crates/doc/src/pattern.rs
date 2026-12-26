@@ -2916,6 +2916,25 @@ impl RepeatSpec {
         self.template_sources(&count).is_some_and(|sources| sources.interrupted || sources.tiles.iter().any(|tile| positive(tile.bounds)))
     }
 
+    /// The name of the area in which this Template Repeater can place `node` as a source, by the
+    /// rule of [`Self::has_template_source`], and the box of `node` along the Repeater's own axes that
+    /// the area fits. The box is `None` when its measurement is interrupted. `node` need not be one of
+    /// the Repeater's shapes. `None` when it can't place `node`, or is not a Template Repeater.
+    pub fn as_template_source(&self, node: &Arc<Node>, symbols: &SymbolBoxes<'_>) -> Option<(&str, Option<Rect>)> {
+        let RepeatKind::Repeater(grid) = &self.kind else { return None };
+        let frame = grid.source_frame();
+        let template = grid.template.as_deref().filter(|_| self.template_layout() && frame.is_finite())?;
+        let count = NestedCount::new(None).with_template_symbols(Some(symbols));
+        let name = count.template_name(node)?;
+        let area = template.areas().iter().find(|area| area.name == name)?;
+        let interrupted = Cell::new(false);
+        let bounds = fitted_node_bounds(node, frame, false, &count, &interrupted);
+        if interrupted.get() {
+            return Some((area.name.as_str(), None));
+        }
+        bounds.filter(|b| positive(*b)).map(|b| (area.name.as_str(), Some(b)))
+    }
+
     fn template_sources(&self, count: &NestedCount) -> Option<TemplateSources<'_>> {
         let RepeatKind::Repeater(grid) = &self.kind else { return None };
         if grid.geometry != RepeaterGeometry::Template {
