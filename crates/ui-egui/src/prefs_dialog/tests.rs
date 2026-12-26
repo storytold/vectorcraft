@@ -2637,6 +2637,62 @@ fn an_install_without_the_tool_offers_no_setup_command() {
     assert!(says(&mut a, "vectorcraft-cli was not found beside VectorCraft"));
 }
 
+/// In a window too short for AI Integrations, the line that says what a copy did scrolls into view, also after a copy
+/// the clipboard refuses, and the page stays where it is scrolled to afterwards.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_answer_to_an_agent_setup_copy_scrolls_into_view() {
+    use crate::tests::panel_harness::Panel;
+    // The whole line, and not only a part of it at the edge of the page.
+    let seen = |p: &Panel, line: &str| {
+        let texts = p.texts();
+        let runs = texts.iter().filter(|(text, _)| text.starts_with(line)).flat_map(|(text, _)| p.painted_runs(text));
+        runs.into_iter().any(|(rect, clip, _)| clip.expand(0.5).contains_rect(rect))
+    };
+    let settle = |p: &mut Panel| {
+        for _ in 0..20 {
+            p.advance(0.05);
+            p.frame();
+        }
+    };
+    let refusing = Services { clipboard: Some(Box::new(crate::tests_sysclip::write_refusing_clipboard("Older words"))), ..Default::default() };
+    for (services, line) in
+        [(crate::tests_sysclip::fake_clipboard_services(), "Setup command copied."), (refusing, "Couldn't copy to the system clipboard: ")]
+    {
+        let mut panel = Panel::new(with_agent_setup(services, None), |app, ui| app.ui(ui));
+        panel.exact_window(egui::vec2(560.0, 480.0));
+        settle(&mut panel);
+        panel.reveal("Copy Setup Command");
+        settle(&mut panel);
+        panel.click("Copy Setup Command");
+        settle(&mut panel);
+        assert!(seen(&panel, line), "{line} is in view after the copy: {:?}", panel.texts());
+
+        let button = panel.rect("Copy Setup Command");
+        for _ in 0..6 {
+            panel.scroll_at(button.center(), 400.0);
+        }
+        settle(&mut panel);
+        assert!(!seen(&panel, line), "the page scrolls away from {line} again");
+    }
+}
+
+/// The setup command is a section of its own: it is further from the settings above it than from its own text.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_agent_setup_is_set_apart_from_the_settings() {
+    use craft::ui::contract::Role;
+    let mut panel = crate::tests::panel_harness::Panel::new(with_agent_setup(Services::default(), None), |app, ui| app.ui(ui));
+    panel.exact_window(egui::vec2(1100.0, 800.0));
+    panel.frame();
+    panel.frame();
+    let texts = panel.texts();
+    let line = |start: &str| texts.iter().find(|(text, _)| text.starts_with(start)).map(|(_, rect)| *rect).expect("the section shows its text");
+    let (port, heading) = (panel.rect_role("Control Port", Role::SPIN_BUTTON), line("Connect an AI App"));
+    let below = line("Run the setup command in a terminal").top() - heading.bottom();
+    assert!(heading.top() - port.bottom() > below + 1.0, "the heading {heading:?} under the port {port:?}, {below} above its text");
+}
+
 /// After a frame of the whole app: whether the root it gives the runtime runs right to left, and whether egui's own
 /// widgets are laid out right to left.
 fn interface_rtl(a: &mut VectorcraftApp) -> (bool, bool) {

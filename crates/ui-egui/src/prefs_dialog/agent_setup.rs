@@ -5,7 +5,7 @@
 use craft::theme::TypeRole;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Politeness, Props as _, Show as _, ShowContainer as _};
+use craft::ui::contract::{Lazy, Politeness, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::{Shade, Text};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::notices::{Notice, NoticeLayout};
@@ -17,10 +17,10 @@ use crate::VectorcraftApp;
 /// What the last press of a copy button did: the line that says what was copied, in English, or the clipboard's error.
 pub(super) type Copied = Result<&'static str, String>;
 
-/// Shows the section. A copy reaches the clipboard at once; one an agent's input asks for is dropped, and says nothing.
+/// Shows the section. A copy reaches the clipboard at once, and the line that says so scrolls into view; one an agent's
+/// input asks for is dropped, and says nothing.
 pub(super) fn show(app: &mut VectorcraftApp, w: &mut PrefsWindow, ui: &mut egui::Ui) {
     let Some(setup) = app.agents.as_mut().map(|agents| agents.setup()) else { return };
-    let mut copy = None;
     Stack::new().id_salt("prefs-agent-setup").label(tl!("Connect an AI App")).fill_width().show(ui, |ui, _| {
         Text::new(tl!("Connect an AI App")).role(TypeRole::BodyStrong).show(ui);
         let setup = match &setup {
@@ -44,6 +44,7 @@ pub(super) fn show(app: &mut VectorcraftApp, w: &mut PrefsWindow, ui: &mut egui:
         }
         let command = setup.command();
         SelectableText::new(tl!("Setup Command"), &command).mono().multiline().show(ui);
+        let mut copy = None;
         Row::new().wrap(true).show(ui, |ui, _| {
             if Button::new(tl!("Copy Setup Command")).show(ui).clicked() {
                 copy = Some((command.clone(), tl_later!("Setup command copied.")));
@@ -52,17 +53,20 @@ pub(super) fn show(app: &mut VectorcraftApp, w: &mut PrefsWindow, ui: &mut egui:
                 copy = Some((setup.json(), tl_later!("JSON configuration copied.")));
             }
         });
-    });
-    if let Some((text, done)) = copy {
-        w.agent_setup_copied = app.copy_text_now(&text).map(|written| written.then_some(done)).transpose();
-    }
-    let Some(copied) = &w.agent_setup_copied else { return };
-    let notice = match copied {
-        Ok(done) => Notice::new(Tone::Neutral, tl!(*done)).announce(Politeness::Polite),
-        Err(e) => {
-            let message = crate::i18n::fmt(tl!("Couldn't copy to the system clipboard: {error}"), &[("error", e)]);
-            Notice::new(Tone::Bad, message).announce(Politeness::Assertive)
+        let pressed = copy.is_some();
+        if let Some((text, done)) = copy {
+            w.agent_setup_copied = app.copy_text_now(&text).map(|written| written.then_some(done)).transpose();
         }
-    };
-    notice.layout(NoticeLayout::Inline).show(ui);
+        let Some(copied) = &w.agent_setup_copied else { return };
+        let notice = match copied {
+            Ok(done) => Notice::new(Tone::Neutral, tl!(*done)).announce(Politeness::Polite),
+            Err(e) => {
+                let message = crate::i18n::fmt(tl!("Couldn't copy to the system clipboard: {error}"), &[("error", e)]);
+                Notice::new(Tone::Bad, message).announce(Politeness::Assertive)
+            }
+        };
+        // The line is the last thing on the page, below the view in a short window.
+        Lazy::new("prefs-agent-setup-copied", 0.0).reveal(pressed).mark(ui);
+        notice.layout(NoticeLayout::Inline).show(ui);
+    });
 }
