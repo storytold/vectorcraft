@@ -2724,7 +2724,8 @@ fn boundary_meetings(seg: &PathSeg, edge: &PathSeg, at: &mut Vec<f64>) {
         let near = on.nearest(p, 1e-9);
         (near.distance_sq <= TOGETHER * TOGETHER).then_some(near.t)
     };
-    let along = |a: &PathSeg, b: &PathSeg| [0.25, 0.5, 0.75].into_iter().all(|t| onto(b, a.eval(t)).is_some());
+    // Two cubics that do not run together meet at nine points at most, so eleven shared points tell.
+    let along = |a: &PathSeg, b: &PathSeg| (5..=15).all(|i| onto(b, a.eval(f64::from(i) / 20.0)).is_some());
     match (seg, edge) {
         (PathSeg::Line(_), PathSeg::Line(l)) => at.extend(seg.intersect_line(*l).iter().map(|x| x.segment_t)),
         _ if along(seg, edge) || along(edge, seg) => {}
