@@ -42,6 +42,7 @@
 | `crates/text/patterns/hyph-sk.tex` | Jana Chlebíková | https://github.com/hyphenation/tex-hyphen/blob/5684c0f51c0b81133db2efbe60a408b4155a3ff5/hyph-utf8/tex/generic/hyph-utf8/patterns/tex/hyph-sk.tex | MIT | Unmodified; the file names the license, whose text is in `NOTICE` |
 | `crates/text/patterns/hyph-sl.tex` | Matjaž Vrečko | https://github.com/hyphenation/tex-hyphen/blob/5684c0f51c0b81133db2efbe60a408b4155a3ff5/hyph-utf8/tex/generic/hyph-utf8/patterns/tex/hyph-sl.tex | MIT (selected option) | Unmodified; full license in file |
 | `crates/text/patterns/hyph-el-monoton.tex` | Dimitrios Filippou | https://github.com/hyphenation/tex-hyphen/blob/5684c0f51c0b81133db2efbe60a408b4155a3ff5/hyph-utf8/tex/generic/hyph-utf8/patterns/tex/hyph-el-monoton.tex | MIT (selected option) | Unmodified; the file names the license, whose text is in `NOTICE` |
+| `crates/text/patterns/hyph-el-polyton.tex` | Dimitrios Filippou | https://github.com/hyphenation/tex-hyphen/blob/5684c0f51c0b81133db2efbe60a408b4155a3ff5/hyph-utf8/tex/generic/hyph-utf8/patterns/tex/hyph-el-polyton.tex | MIT (selected option) | Unmodified; the file names the license, whose text is in `NOTICE` |
 | `crates/text/patterns/hyph-uk.tex` | Maksym Polyakov | https://github.com/hyphenation/tex-hyphen/blob/5684c0f51c0b81133db2efbe60a408b4155a3ff5/hyph-utf8/tex/generic/hyph-utf8/patterns/tex/hyph-uk.tex | MIT (selected option) | Unmodified; the file names the license, whose text is in `NOTICE` |
 
 ## Printing-condition characterization data

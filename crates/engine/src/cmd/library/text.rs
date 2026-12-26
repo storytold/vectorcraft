@@ -6,7 +6,7 @@ use std::borrow::Cow;
 
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
-use vectorcraft_doc::text::INLINE_CHAR;
+use vectorcraft_doc::text::{INLINE_CHAR, TypeStyles};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, CharStyle, Document, Knockout, Node, NodeId, NodeKind, ObjectAttributes, ParaStyle, TextObject, TextRun,
 };
@@ -206,6 +206,7 @@ fn threaded_text(doc: &Document, head: NodeId) -> Option<TextObject> {
 fn stored_text(doc: &Document, mut t: TextObject, name: String, cmd: &str) -> Result<LibraryText> {
     t.first_para_continues = false;
     t.first_para_lead = None;
+    t.polytonic_ends = Default::default();
     t.list_count = 0;
     t.list_level_counts.clear();
     t.wrap.clear();
@@ -377,10 +378,13 @@ fn place_inline(s: &mut Session, p: &Value, kept: &Clipboard) -> Result<Value> {
             _ => None,
         });
         let continues = vectorcraft_text::thread::joins_later(later);
+        let styles = TypeStyles::of(d);
         let t = text_mut(d, id).ok_or(EngineError::NoNode(id))?;
         let near = if a == b { a.saturating_sub(1) } else { a };
         let copied = t.fragment_from_document_at(copied, near);
+        let around = edit::ParagraphEdit::of(t, a, b);
         let at = edit::paste_range(t, a, b, &copied, continues);
+        around.follow(t, at, false, &styles);
         refresh_bounds(t);
         Ok(at)
     })?;

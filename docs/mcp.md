@@ -1877,8 +1877,8 @@ Appearance item, they recolor the active proxy's fills or strokes of the objects
 `paint.lastGradient` re-apply the last solid color or gradient, and `paint.recent` returns the recent colors that every
 paint command (and the eyedropper) feeds: up to 30, newest first and each once, kept across documents for the session.
 `paint.proxies` returns what the proxies show: the fill and stroke, which one is active, and whether the selected
-objects' fills or strokes differ (`fillMixed` / `strokeMixed`, drawn as a "?" proxy). When the selected characters
-have only solid colors or None for a proxy, that proxy shows their first paint and compares only those characters.
+objects' fills or strokes differ (`fillMixed` / `strokeMixed`, drawn as a "?" proxy). While the Type tool has
+characters selected, each proxy shows the first selected character's paint and compares only those characters.
 When a whole text object's characters supply the paint, the proxy shows the first nonempty run and compares all
 nonempty runs. Empty text shows its insertion paint.
 
@@ -3618,7 +3618,7 @@ A glyph with ink in a retained embedded font stays as outlines on a line that do
 conflicting line has no painted ink, the importer reports the conflict and adds no artwork for the line. A line that also
 contains a Type 3 glyph keeps its existing text import behavior and does not report a retained-font glyph conflict.
 
-Type in a font a PDF embeds and this machine lacks is drawn in glyphs built from the file's own, kept with the document (#4568); `embeddedFonts: false` (default `true`) sets it in the fallback font with the missing-font warning instead, as before. A PDF-compatible `.ai` read through its editing data draws its type in the embedded fonts the PDF import keeps from the PDF part for editable text, when the embedded copy has a glyph for each character drawn, other than whitespace: for All Caps type and the lowercase letters of Small Caps type, the capitals instead of the letters as typed. A threaded story uses one only when a single kept subset covers all of the story's text in that font. Type stays in the substitute font when two embedded fonts the PDF import keeps for editable text have different names that map to the same family and style. Preferences › File Handling › Use Fonts Embedded in Imported PDFs (`pdfImportEmbeddedFonts`, on by default) is the choice `document.open` and `file.place` take when they give none; a call's own `embeddedFonts` wins. With `textAs: "outlines"` a `.ai` file whose type shows opens from its PDF content, which has the type's outlines. A PDF
+Type in a font a PDF embeds and this machine lacks is drawn in glyphs built from the file's own, kept with the document (#4568); `embeddedFonts: false` (default `true`) sets it in the fallback font with the missing-font warning instead, as before. A PDF-compatible `.ai` read through its editing data draws its type in the embedded fonts the PDF import keeps from the PDF part for editable text, when the embedded copy has a glyph for each character drawn, other than whitespace: for All Caps type and the lowercase letters of Small Caps type, the capitals instead of the letters as typed. A threaded story uses one only when a single kept subset covers all of the story's text in that font. The story stays in it when a frame is moved, resized or deleted. After another edit that changes the text of a frame, the story's type in the fonts of that frame flows in the font it names or the substitute: each frame whose text changes is set in that, and a frame whose text stays the same keeps the embedded font. Type of the story in another embedded font stays in it. Type stays in the substitute font when two embedded fonts the PDF import keeps for editable text have different names that map to the same family and style. Preferences › File Handling › Use Fonts Embedded in Imported PDFs (`pdfImportEmbeddedFonts`, on by default) is the choice `document.open` and `file.place` take when they give none; a call's own `embeddedFonts` wins. With `textAs: "outlines"` a `.ai` file whose type shows opens from its PDF content, which has the type's outlines. A PDF
 With `textAs: "outlines"` a `.ai` file whose type shows opens from its PDF content, which has the type's outlines. A PDF
 saved with Illustrator's editing data holds it in `AIPDFPrivateData` streams and opens from it as a `.ai` file does.
 A PostScript `.ai` file does not follow `textAs`: its type stays type, without a warning. Any other `.ai` file saved without
@@ -4141,8 +4141,25 @@ CSS palette export skips contour swatches.
 object (coloured along the stops; `mode: "points"|"lines"` is the Draw toggle). `paint.freeform.get` lists the points
 (document coordinates), lines and the selected point; `paint.freeform.addPoint {at, color?, opacity?, spread?,
 line?}`, `setPoint {index?, …}`, `deletePoint {index?}`, `addLine {points}`, `splitLine {line, segment, t?}` and
-`selectPoint {index|null}` edit them (`index` defaults to the selected point; each edit is one undo step). When a
-whole text object's characters supply the paint, `paint.editGradient`, `paint.setGradientGeom` and the point and
+`selectPoint {index|null}` edit them (`index` defaults to the selected point; each edit is one undo step). With
+characters selected by the Type tool and no `ids`, `id` or `item`, `paint.editGradient`, `paint.setGradientGeom`,
+`gradient.presets.apply` and the point and line commands change only those characters (after Select All in threaded
+text, those of every frame), on the `stroke` param's kind or else the active proxy's, and leave the default for new
+art as it is, as `paint.setFill`, `paint.setStroke`, `addon.color.fillToStroke` and `addon.color.strokeToFill` do for
+selected characters. With New Art Has Basic Appearance off, the next command can inherit the selected type's look
+again. Consecutive character edits keep the previous defaults, and a `defaultsOnly` command can choose new defaults.
+Both ends of a local character selection round down to a character boundary. A selection that rounds to a caret,
+such as one inside a character, stands for the whole object. In `paint.setGradientGeom`, `index` is an alias of
+`item`, so a call that gives it edits that appearance item instead of the characters. With `defaultsOnly: true`,
+`paint.editGradient` and `gradient.presets.apply` change only the default for new
+art and leave the characters as they are. A graph keeps such an edit for the other labels of
+the same kind only when the whole text of the label is selected. A gradient stroke kept that way takes the weight the
+label shows when the graph keeps none for that kind. When the selected characters have different gradients, an edit
+of one `stop` or one point changes the one with that index in each of them and keeps the others. Characters without
+that stop stay as they are. If the edited fill or stroke of any selected character is a freeform gradient, a
+`stop` edit is an error and changes no gradient. `"skipFreeform": true` inside `stop` leaves the freeform gradients
+as they are and edits the others. Characters without that point make the point edit an error, and nothing changes.
+When a whole text object's characters supply the paint, `paint.editGradient`, `paint.setGradientGeom` and the point and
 line commands use the runs containing text, or the insertion style for empty text. The Gradient panel compares
 those same runs when deciding whether to show the existing gradient or offer a replacement. The color of a point colored along
 the stops, of a point `splitLine` adds and of a point `addPoint` adds without `color` is a mix
@@ -12264,6 +12281,11 @@ A geometry effect on one of type's own fills or strokes (`effect.apply` with `it
 the fill or stroke paints, and SVG, PDF, EPS and the other vector exports write such type as paths. On type that
 holds inline graphics, those effects are drawn and exported only when the type has a geometry effect or perspective
 of its own.
+A raster effect on one of type's own fills or strokes, such as Drop Shadow, is drawn around the whole outline that the
+fill or stroke paints, as on a path, and keeps the fill's or stroke's place above or below the characters. Expand
+Appearance keeps that place too. On a zero-width stroke of type, an effect that paints without input, such as
+Rasterize with a white background, does not have the type drawn as its outlines, so type that is drawn live leaves it
+out. On a zero-width stroke of a path it is drawn.
 An image's own fills and strokes draw only when they carry a visible Convert to Shape or Outline Object effect: Convert
 to Shape sizes its shape from the image's box, Outline Object gives the outline of the image's opaque area, the
 effects after it reshape that shape, and the effects before it are left out. The opaque area is the pixels whose alpha
@@ -12771,7 +12793,8 @@ paragraph attributes, no styles and Dynamic Text off; line breaks, inline symbol
 text with its formatting into the type the Type tool edits, over the selected characters or at the caret, or into type
 object `id` over the bytes `start`..`end` (one of them alone is a caret; without them, the end of its text). When `id` is the
 type the Type tool edits and both are left out, the text replaces the selected characters or goes in at the caret: give the
-length of its text in bytes as `start` to append. It returns `{id, caret}`, the type object and the byte in it where the
+length of its text in bytes as `start` to append. Characters that the edit moves into another paragraph take the character
+attributes (`charAttrs`) of that paragraph's style. It returns `{id, caret}`, the type object and the byte in it where the
 caret goes, after the text put in. In threaded text that can be another frame than the one the text was put into; at the
 boundary of two frames it is the one the text was put into. Text put in at a caret in one frame while the Type tool edits another
 frame of the same threaded text moves the tool's caret with the characters around it, up to the end of the frame it edits. `clear` names other frames whose text goes, as in `text.editRange`. The journal records the
@@ -13842,7 +13865,8 @@ fill or stroke given to it or to a member paints the compound shape. Open paths 
 no area and contributes no area to the shape. When a member is or holds such a path, the reply's `warning` says so
 and names Object › Path › Outline Stroke. The members stay editable (Direct Selection,
 the Layers panel, isolation mode). `object.compoundShape.setMode {mode, ids?}` sets the mode of the members the
-selection is or is in, `object.compoundShape.release` gives the members back as they were, and
+selection is or is in, `object.compoundShape.release` gives the members back as they were, except
+that they can take the shape's text wrap options (see Text Wrap around groups), and
 `object.compoundShape.expand` turns each compound shape into the path, or compound path, of its area. A saved file
 keeps the compound shape (`compound_shape` on the group, `shape_mode` on each member); a mode the file doesn't name
 reads as Add.
@@ -14304,8 +14328,8 @@ clear the selection to edit the drawing defaults.
 Use `paint.freeform.setPoint` to edit points on freeform art. By default, `stop` returns an error on
 freeform art. The popover and selected stop controls send `"skipFreeform": true` inside `stop` to skip
 freeform art. A freeform default recolors its points along the edited stops.
-Outside `stop`, `"skipFreeform": true` leaves out the art whose edited row holds a freeform gradient,
-and the edit changes the other targets as usual. The command still
+Outside `stop`, `"skipFreeform": true` leaves out the art whose edited row holds a freeform gradient and
+the characters of type that hold one, and the edit changes the other targets as usual. The command still
 checks the params against the freeform gradients it leaves out, and returns only the objects it
 edits. The Gradient tool sends it with the stops of the vector gradient bar it shows, so a stop edit
 there does not recolor selected freeform points.
@@ -18438,7 +18462,8 @@ Guides off, this drag leaves a 70 × 50 and a 90 × 50 copy and the 110 × 70 re
   and recovery uses the recovered document's original folder. It is VectorCraft's own option. The web version does not
   show it, because a document there has no folder next to it.
 - `hyphenationExceptions` (empty by default): Preferences › Hyphenation › Exceptions. A comma-separated list of words,
-  matched without regard to case: a word with no hyphens is never hyphenated (`typography`), and a word with hyphens
+  matched without regard to case and in either Unicode spelling (`é` as one character, or as `e` and a combining
+  accent): a word with no hyphens is never hyphenated (`typography`), and a word with hyphens
   breaks only where they are (`hap-pen`). `prefs.set` pushes the list into the hyphenator and reflows open documents.
 - `highlightAlternateGlyphs` (off by default): Preferences › Type › Highlight Alternate Glyphs. On, the canvas paints
   pink behind OpenType substitutions (ligatures, contextual forms). Document Setup's Highlight Substituted Glyphs
@@ -18657,7 +18682,8 @@ path's direction; an inside or outside stroke spans the side it shows on). Acros
 stroke's join does: to a miter's point, in an arc round a round join, straight over a bevel. Along a closed path, the
 start and end colors meet on the bisector of the corner it starts at. `paint.editGradient {stroke: true,
 strokeMode: "within"|"along"|"across"}` sets it (the Gradient panel's Stroke buttons), and `document.inspect` reports it
-as `strokeOptions.gradientMode`. Width profiles, dashes and arrowheads keep working: the gradient runs on through gaps
+as `strokeOptions.gradientMode`. A gradient on the stroke of characters selected by the Type tool lies within it:
+`along` and `across` are errors there. Width profiles, dashes and arrowheads keep working: the gradient runs on through gaps
 and into the heads. Outline Stroke and Expand turn such a stroke into gradient meshes clipped to its outline; SVG and PDF
 write it as slices of linear gradients clipped to the outline (`vectorcraft_svg::export_with_report` and the PDF
 report warn about it).
@@ -19881,7 +19907,9 @@ holds a guide or a template layer and the objects have other art. The gap betwee
 does not clip and has no effects, fills or strokes of its own holds no art; any other object counts as its whole box.
 Dimensions within floating-point error of a whole pixel use that whole pixel count; other fractional dimensions
 round up. The result's
-`imageId` is the image, which is `id` itself unless `clippingMask` put the image in a clip group.
+`imageId` is the image, which is `id` itself unless `clippingMask` put the image in a clip group. With `clipBounds`, the
+clipping path of that group is the part of the art's outline inside the image, or the whole outline when none of it is
+inside or it is too complex to cut, and the result's `warning` then says so.
 
 ```json
 {"name":"run_command","arguments":{"command":"document.rasterEffectsSettings","params":{"resolution":"high","background":"white","addAround":36}}}
@@ -23523,8 +23551,9 @@ The Type tool and a script's `app.paste()` run `text.paste {id, start?, end?, cl
 of bytes `start` (default 0) to `end` (default the end of the text) of the text of `id`, so without both it replaces
 the whole text, with `clear` as in `text.editRange`, and `swatchConflict` and
 `profileMismatch` as in `edit.paste`. In threaded text, a pasted paragraph also joins the paragraph's part in the frame
-before or after `id`, unless `clear` takes that text out. A recorded step pastes the characters copied last when it
-plays. It is an error when the clipboard holds no characters copied from type.
+before or after `id`, unless `clear` takes that text out. As with `text.editRange`, characters that the paste moves into
+another paragraph take the character attributes (`charAttrs`) of that paragraph's style. A recorded step pastes
+the characters copied last when it plays. It is an error when the clipboard holds no characters copied from type.
 
 `text.editRange` takes the same: `paras`, one saved paragraph style object for each paragraph the new text is in, and
 `ruby`, the object's whole ruby after the edit. Without them, the paragraphs and ruby of the object follow the edit.
@@ -23591,21 +23620,85 @@ For other unusually complex groups, the layout can leave less room for text to s
 
 The text wrap of an object stays on the art that Create Outlines, Outline Stroke, Expand, Expand Appearance, Break Link
 to Symbol, Rasterize, Image Trace and its Release make of it, and on the type and strokes that Flatten Transparency
-outlines. The outermost object made has the options once. The image that Rasterize makes of several objects has no text
-wrap, and neither has the image of a group that has none itself, even with a wrap object in it. The art of a symbol
-instance that has wrap objects inside it, but no text wrap itself, keeps those in place of the instance's options. When
-the art itself has a text wrap in the symbol, Break Link to Symbol and Expand replace it with the instance's, and wrap
-objects inside the art keep their own. When Expand Appearance turns an instance into the art of its symbol, art that has
-a text wrap, or wrap objects inside it, keeps those and the instance's options are dropped. Art without any gets the
-instance's options. When a raster effect other than a drop shadow or outer glow (a blur, feather
+outlines. The outermost object made has the options once. When the art of a symbol instance has no text wrap itself but
+holds wrap objects, these keep their options and the instance's are dropped. When every shown object in that art
+has the same options, Break Link to Symbol and Expand replace them with the instance's instead, if the instance has some and the objects are not too large for them (see below). Hidden objects
+do not count for this, and keep their own. When the art itself has a text wrap in the symbol, Break Link to
+Symbol and Expand replace it with the instance's, and wrap objects inside the art keep their own. When Expand Appearance
+turns an instance into the art of its symbol, art that has a text wrap, or wrap objects inside it, keeps those and the
+instance's options are dropped. Art without any gets the instance's options. When a raster effect other than a drop
+shadow or outer glow (a blur, feather
 or inner glow, for example), on the instance or on its active fill or stroke, makes Expand Appearance replace the instance
 with an image, that image has the instance's options, or none when the instance has none, and the art's are dropped. Art
 whose outline has more than 20,000 anchors and subpaths, and more than the object had, does not have the object's options;
 a symbol's art that large keeps the options it has in the symbol. An Image Trace object that large leaves them on its
-hidden image, so Release gives them back, tracing again gives them to a smaller result, and Expand drops them. On an
-Image Trace object, `object.textWrap.make`, `object.textWrap.release`, and `object.textWrap.options` with an `offset`
-or `invert` take them off that image. `object.textWrap.options` with neither reads the options of the Image Trace
-object and leaves those of the image. These rules are VectorCraft's own.
+hidden image, so Release gives them back, tracing again gives them to a smaller result, and Expand drops them. When
+one or more objects lose their options to this limit, the result has a warning, once: "Text Wrap: wrapping text around
+the new art would take too much work, so text wrap options were removed from it". `imageTrace.make` and
+`imageTrace.makeAndExpand` list it in `warnings`, and `type.createOutlines`, `object.path.outlineStroke`,
+`object.expand`, `effect.expandAppearance`, `symbol.breakLink`, `symbol.delete`, `object.repeat.expand`,
+`brush.delete`, `object.rasterize`, `imageTrace.expand` and `object.flattenTransparency` have it in `warning` and list
+it apart from their other warnings in `warningDetails`. `effect.expandAppearance`, and `object.expand`
+where it expands the appearance, can still drop the options without the warning on a clip group that has an effect of
+its own, when its clipping path has a stroke and text wrap options and the expanded outline of that path passes this
+limit. On an Image Trace object, `object.textWrap.make`, `object.textWrap.release`, and `object.textWrap.options` with
+an `offset` or `invert` take them off that image. `object.textWrap.options` with neither reads the options of the Image
+Trace object and leaves those of the image. These rules are VectorCraft's own.
+
+An envelope, blend, Repeat, Repeater, Intertwine group, Live Paint group or compound path made of wrap objects takes
+their text wrap options when every shown object it is made of has the same ones, and area type wraps around it instead
+of them. When the options differ, or one of the objects has none, the new object has no text wrap and the objects in it
+keep theirs. Release gives the object's options to every shown object it gives back, with any change made to them since;
+when it has none, those objects have the ones they kept. `object.textWrap.release` on an object that has a text wrap
+takes the options off the shown objects in it too, and off those in a live object or compound path among these. Hidden
+objects, and what a plain group in it holds, keep their own options. An object moved out of it in the Layers panel,
+copied out of it, or put in a new group or live object outside it, takes its options, unless the object already has
+options, which it keeps. Art drawn in a Live Paint group takes them too, and the group's faces and edges do not. The path on top in Make with Top Object, the boundary of a
+Repeater, the envelope's own shape and a blend's spine do not take part. A blend or Live Paint group that takes more
+objects keeps its own options. Release Compound Shape, and Release All Containers on a compound path, give the options
+to the members in the same way.
+
+`object.ungroup`, `addon.cleanup.deepUngroup`, `addon.cleanup.releaseAll`, `layer.releaseToLayers` and `shaper.release`
+give the text wrap options of a group to the shown objects it held, so the lines of the type below stay where they were.
+The group's options replace those that a member has, because type uses the options of the outermost object; when the
+group has none, the members keep theirs. With Invert Wrap on, each object holds the type inside it, so two objects that
+lie apart leave the type no room. Type wraps around the clipping path of a clip group, so that path has the group's
+options and the art it clipped has none; when the path is hidden, the objects keep the options they have. The lines
+below can move in three more cases. With a negative offset and without Invert Wrap, type runs into the area of a whole
+group, and afterward into that of each object that takes the options, so it can go between objects that touch or
+overlap. When a group of objects clipped to where they overlap, type wraps around all of them once the clip group is
+taken apart. Area type that was clipped then wraps around the wrap objects stacked above it, as other area type does.
+Build gives the group's options to each object in the lowest layer that holds it, and to area type in every layer. A shape that `shaper.releaseSource` takes out of a Shaper
+Group has the group's options, and so has a shape without its own that is moved out in the Layers panel. The group keeps
+them.
+
+The result of a Pathfinder command or Expand Compound Shape, and the instance that replaces the art of a new, duplicated
+or redefined symbol, have the options that all the shown objects they are made of have, or else none. An object that
+leaves a live object for one of them counts with the options it takes along. The symbol's art keeps its options. Break
+Link to Symbol and Expand give the shown objects of the art that share options the instance's, and leave them theirs
+when the instance has none. These commands also look in groups that have no text wrap of their own. There the clipping path of a clip group
+does not count, so the result can have the options of the clipped objects when the clipping path has none or different
+ones, and Break Link to Symbol and Expand leave the clipping path its own. Make Compound Path looks in such groups too, and counts
+the clipping path like the other paths.
+
+The image that Rasterize makes of several objects or of a group, and the path that Stencil Bridges makes, have options by
+the same rule as a Pathfinder result. With `clippingMask`, the clip group that Rasterize returns as `id` has them, and
+the image in it (`imageId`) has none. The originals that Stencil Bridges can keep in a hidden layer have their options
+there. The objects in an Objects on Path group keep theirs. An opacity mask leaves the options of the masked object as
+they are; those of the mask's art do nothing while it is the mask, and Release Opacity Mask gives them back with it.
+
+The limit of 20,000 anchors and subpaths applies here too. When the outline of the new live object or compound path, or
+those of the objects in it together, is over the limit and larger than the other, the options stay on the objects in it.
+Make Compound Path drops those of a group when the paths in the group are over the limit and larger than its outline.
+Release counts the outlines of all the shown objects it gives back together: when they are over the limit and larger
+than that of the object it releases, none of them gets its options, however small each one is. When a clip group
+is taken apart, only its clipping path counts, and the art it clipped does not. A Pathfinder result,
+expanded compound shape or instance has none when its outline is over the limit and larger than those of the objects it
+is made of together. The objects of a symbol's art that share options keep theirs on Break Link to Symbol and Expand when their
+outlines together are over the limit and larger than the instance's. An object that leaves a live object counts by
+its own outline against that of the live object it was in, and the pieces of a path copied out of one count by theirs
+together. A whole path without options of its own that leaves a compound path takes its options however large the path is.
+These rules are VectorCraft's own.
 
 An Object Mosaic has the options of its image, whether the image stays or not. A Vector Halftone has the options that
 type runs around all of its source art with, on the group of dots. It has none when they differ, when some of the art has
@@ -23621,7 +23714,9 @@ Halftone and Flatten Transparency, the options of a clipping path of several sha
 the shapes, on all of the shapes, or on one of them when it clips to where they overlap. The clipping path needs no
 options when all of the visible art that it clips has them. The limit of 20,000 above holds for these groups too. The
 groups also have no options when the area type below them is so much that wrapping it would be past the limit of an edit, 2,000,000 anchors, subpaths and
-members copied. A mosaic with spacing between its tiles does not keep Invert Wrap or a negative offset, and neither does a
+members copied. The paths without paint are then left out too. When a mosaic, halftone or flattened group has no options
+because of one of these limits, the result has the same text in `warning`, also listed in `warningDetails`.
+A mosaic with spacing between its tiles does not keep Invert Wrap or a negative offset, and neither does a
 mosaic or flattened group of several pieces with more than 800 anchors and subpaths. All the groups that one type object
 wraps around share the work of joining their pieces, so next to others a smaller group can count by its bounding box, or
 by one of its pieces with Invert Wrap. These rules are VectorCraft's own.
@@ -24208,6 +24303,9 @@ paragraphs a `start` / `end` range touches), which apply while `hyphenate` is on
 - `hyphenateCapitalized` (default `true`): `false` leaves words that start with a capital letter whole. Words in
   capitals only are never hyphenated.
 
+A letter and the combining marks that compose with it count as one letter. In English and the Indian languages each
+character counts.
+
 The letter and line counts are rounded, and every value is clamped to its range. Preferences › Hyphenation › Exceptions still decide the breaks of a
 listed word. The options are saved with the paragraph (`hyphenation` in `para`) only when they differ from the
 defaults, and paragraph styles carry them (`paraStyle.new {attrs: {hyphenation: {words_longer_than: 8}}}`). One undo
@@ -24308,8 +24406,9 @@ the Craft apps share, so a pack installed in another Craft app is used here too.
 in an installed pack, then in the system's Hunspell dictionaries. Text also hyphenates from its language's installed
 pack, except in English, in French, Spanish, Dutch, Danish, Finnish, Estonian, Lithuanian, Slovak, Slovenian, Greek,
 Ukrainian and the eleven Indian languages with bundled patterns, which hyphenate without a pack and do not read a
-pack's patterns, and in Sanskrit, Nepali, Konkani, Maithili, Bhojpuri and Kashmiri, written in Devanagari, where a pack
-adds no break points. The desktop app and `vectorcraft-cli` read the installed packs; the web app has none, and no
+pack's patterns, and in Sanskrit, Nepali, Konkani, Maithili, Bhojpuri and Kashmiri, written in Devanagari, which break
+between orthographic syllables without a pack and take only a pack's exception words. The desktop app and
+`vectorcraft-cli` read the installed packs; the web app has none, and no
 `proof.*` commands.
 
 - `proof.packs {refresh?}` lists the packs of the index fetched last (`packs`, each with `locale`, `name`, `size` in
@@ -24321,7 +24420,9 @@ adds no break points. The desktop app and `vectorcraft-cli` read the installed p
   dictionary (`missing`: each `lang` with the `locale` of the pack that has one, `null` before the index is first
   fetched, and `hyphenation`, `true` when the language has no break points without the pack and gets them from it,
   which before the index is first fetched is known only for German, Italian, Polish and Portuguese; a language the
-  fetched index has no dictionary for is left out). `refresh: true` fetches the index again.
+  fetched index has no dictionary for is left out). `missing` holds at most 16 languages, in the order of the type,
+  except that other Portuguese (`pt`, `pt-US`) comes after Portuguese of Brazil or of a region that writes as Portugal
+  does (`pt-PT`, `pt-AO`), which takes its place when the list is full. `refresh: true` fetches the index again.
 - `proof.installPack {locale}` downloads a pack, checks its sha256 and installs it (fetching the index first when it
   doesn't list the locale). Every open document is laid out and checked again with it: spelling uses its dictionary,
   and type in its language hyphenates with its patterns, if it has any, within the paragraph's hyphenation settings.
@@ -24333,16 +24434,22 @@ adds no break points. The desktop app and `vectorcraft-cli` read the installed p
   VectorCraft's own rules apply to it in Bulgarian, Turkish and Russian, and its own patterns in German, Italian, Polish
   and Portuguese in builds that embed them; in the other languages that read a pack it stays whole. English,
   French, Spanish, Dutch, Danish, Finnish, Estonian, Lithuanian, Slovak, Slovenian, Greek, Ukrainian, Hindi, Marathi,
-  Gujarati, Bengali, Punjabi, Tamil, Telugu, Kannada, Malayalam, Odia and Assamese keep the break points VectorCraft
-  has for them, with or without a pack. A pack adds no break points in Sanskrit, Nepali, Konkani, Maithili, Bhojpuri
-  and Kashmiri, written in Devanagari. `locale` is the pack's tag, like `nl` or `pt-br` (`pt_BR` reads as `pt-br`). Text
-  in linked frames flows between them again, and the Type tool's caret or selected characters are followed into
-  the frame they moved to. When the characters cannot be selected there, because they are split between two frames or
-  moved into a locked or hidden one, nothing stays selected. An install that ends before the command
-  returns (`{installed: true}`) first keeps typing in progress as its own undo step, and its reply has a `warning`
-  when the selection was lost. An install in the background (`{started: true}`) replies before the documents
-  are laid out, so its reply never has the `warning`; it lays out a document once typing in it has ended, and the app
-  shows the warning in its status bar.
+  Gujarati, Bengali, Punjabi, Tamil, Telugu, Kannada, Malayalam, Odia and Assamese keep the break points VectorCraft has for them, with or without a pack. So do
+  Sanskrit, Nepali, Konkani, Maithili, Bhojpuri and Kashmiri, written in Devanagari, except in a word that the pack
+  lists as an exception: it breaks only where the pack marks it. A pack's exception words are read only when its
+  pattern file has at least one pattern. A tag that names the script its language is written in by default goes on to
+  the packs without that script (`sa-Deva` reads `sa` after `sa-deva`, and `sr-Cyrl` reads `sr` after `sr-cyrl`), but
+  `ks-Deva` never reads `ks`, which is for Arabic letters. The script may follow an extended language
+  (`kok-gom-Deva` reads `kok` after `kok-gom-deva`). The Preferences exceptions come first in every language:
+  a word listed there breaks only where that list marks it, whatever the pack says, and in either Unicode spelling of its
+  letters (precomposed or decomposed). `locale` is the pack's tag, like `nl` or `pt-br` (`pt_BR` reads as `pt-br`). Text
+  in linked frames flows between them again, and the
+  Type tool's caret or selected characters are followed into the frame they moved to. When the characters cannot be
+  selected there, because they are split between two frames or moved into a locked or hidden one, nothing stays selected.
+  An install that ends before the command returns (`{installed: true}`) first keeps typing in progress as its own undo
+  step, and its reply has a `warning` when the selection was lost. An install in the background (`{started: true}`)
+  replies before the documents are laid out, so its reply never has the `warning`; it lays out a document once typing in
+  it has ended, and the app shows the warning in its status bar.
 - `proof.removePack {locale}` removes an installed pack, not while it installs. Typing in progress is kept as its own
   undo step first. Every open document is laid out and checked again without the pack, and the reply has a `warning`
   when the selection was lost, as above.
@@ -25306,8 +25413,8 @@ an export at its resolution):
 
 The opacity of the type's paints stays as it is inside the characters. Type is drawn as Sharp draws it when it holds
 inline graphics or color glyphs (bitmap or COLR), when its own fills or strokes in the Appearance panel include a brush
-stroke or a blend mode other than Normal, when it overprints while Overprint Preview is on, and on the canvas while it
-shows a substitution highlight.
+stroke, a raster effect or a blend mode other than Normal, when it overprints while Overprint Preview is on, and on the
+canvas while it shows a substitution highlight.
 With Preferences › General › Anti-aliased Artwork off, the canvas draws all its art with hard edges, type included, and
 so does an export whose own Anti-aliasing option is None. SVG, PDF and EPS export draw the type unchanged. The native
 document such a file carries (an EPS VectorCraft wrote, or an SVG or PDF saved with Preserve Editing) keeps each frame's
@@ -25507,7 +25614,8 @@ An unknown language is an error. The characters are shaped in it, so the font us
 Runs are saved with the tag, and English: USA, the default, as no language, so files without languages load and save
 as before. New type takes the document's language. Character styles captured from type carry it, and `charStyle.new` /
 `charStyle.setAttrs` take `attrs: {language}` the same way, as `paraStyle.new` and `paraStyle.setAttrs` take
-`charAttrs: {language}`. One undo step.
+`charAttrs: {language}`. The map given to either `setAttrs` replaces the style's whole map, so include the other
+attributes the style is to keep. One undo step.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.setFormat","params":{"language":"Turkish"}}}
@@ -25967,10 +26075,12 @@ back to `[Normal Character Style]` with the `charAttrs` of `[Normal Paragraph St
 `glyphAlternate` are refused, naming the key.
 
 It returns `{attrs, warning?}`: `attrs` holds the settings chosen, by the names `charStyle.new` takes, without a value that
-those two styles gave already when it was chosen. A setting in it stays when one of the styles later gives the same value
-and other settings are chosen, until another value is chosen for it or `reset` clears it. `warning` names a font or style
-that is not available. Each document keeps its own settings until it closes. They are not saved and record no undo step.
-A plug-in may not call the command.
+new type had already when it was chosen. A `language` that new type had from Preferences › Hyphenation, and a `charAlign`
+that it had from a Japanese interface, are kept when chosen, and are overrides of the type made with them. English: USA
+is not kept when that preference is English: USA: it is the default language, and a style that sets a language replaces
+it, as it replaces other attributes at their defaults. A setting in it stays when one of the styles later gives the same value and other settings are chosen, until another value is chosen
+for it or `reset` clears it. `warning` names a font or style that is not available. Each document keeps its own
+settings until it closes. They are not saved and record no undo step. A plug-in may not call the command.
 
 `text.create` and `text.createInPath` take such an object as `attrs`, checked as `charStyle.new` checks its own; `size`,
 `font`, `style` and `color` win over it. The Type tools fill it with the settings chosen. Without `attrs`, the two
@@ -25990,7 +26100,13 @@ box top-to-top leading (`leadingModel: "emBoxTop"`) and em box centre character 
 in other languages it starts on the Roman baseline (#432). This covers the Type tools,
 `text.create` and `text.createInPath`, which also take `leadingModel` and `charAlign` to choose, and `paraStyle.new` /
 `charStyle.new` made with no `attrs` and no text selected. The values used are kept in the journal, so a replay sets the
-same in any language. Saved documents keep what they say, and imported text (PDF, SVG, DXF…) keeps the Roman baseline.
+same in any language. A `charAlign` that nobody chose gives way to that of a paragraph or character style;
+`charAlignFromInterface: true` makes a given `charAlign` such a one, as the journal does, and `false` with no `charAlign`
+makes the interface's alignment the type's own. New type gets the `charAlign` given, `"romanBaseline"` too, even when a
+redefined Normal style sets another; it is then an override, which a paragraph style applied later keeps. Where the type's
+styles set no `charAlign`, the Roman baseline is the default, and a style applied or changed later replaces it, also when
+it was given, as it replaces other attributes at their defaults. Saved documents keep what they say, and
+imported text (PDF, SVG, DXF…) keeps the Roman baseline.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.create","params":{"x":40,"y":60,"text":"雅楽","leadingModel":"emBoxTop","charAlign":"emBoxCenter"}}}
@@ -26191,20 +26307,34 @@ A paragraph style can also give its paragraphs' characters attributes: `charAttr
 language, font_family, font_style, fill, …}`), and `paraStyle.list` and `library.get` return it.
 
 - `paraStyle.new` and `paraStyle.redefine` from selected type take the character attributes of the type there. For an
-  attribute that the type's character style sets, they take the value new type in that paragraph style has.
+  attribute that the type's character style sets, they take the value new type in that paragraph style has. A character
+  style that sets `font_family` or `font_style` counts as setting the whole font: both, `fontAxes` and the font's
+  version take that value, also where the type has a font or style of its own. `paraStyle.new` never takes
+  `font_postscript` from the type, and `paraStyle.redefine` takes it only when the style already has that key.
   Redefining [Normal Paragraph Style] takes only those that differ from what [Normal
   Character Style] gives new type, so a later change of that style still reaches the type. Where no style sets
   `charAlign`, new type has the `charAlign` given, else the interface's. `paraStyle.new` given `attrs` or `charAttrs`
-  sets only what they hold. `paraStyle.setAttrs` and `paraStyle.edit` keep the one of the two that is left out.
+  sets only what they hold. `paraStyle.setAttrs` and `paraStyle.edit` keep the one of the two that is left out. The one
+  given replaces the style's whole map, as `attrs` of `charStyle.setAttrs` and `charStyle.edit` does: include every
+  attribute the style is to keep, since one left out of the map is no longer set.
+- At an empty last paragraph, `paraStyle.new` and `paraStyle.redefine` take the look of type typed there.
 - A character's look is [Normal Character Style], then the paragraph style's `charAttrs`, then its character style, then
   what is set on the character itself. A named paragraph style takes what it leaves out from the `charAttrs` of [Normal
-  Paragraph Style], which new type gets too.
+  Paragraph Style], which new type gets too. `features` is one attribute: the list of the topmost style that sets it
+  replaces the lists under it, and a feature it does not name is at the font's default, except that a `tracking` below
+  -20 or above 55 turns `liga` and `clig` off unless that list turns one of them on.
 - `paraStyle.apply` and a changed paragraph style give the characters the new values where they had what the
   paragraph's old style gave them; character styles and attributes set on the characters stay. An attribute set on the
   characters to the value that their old style gives counts as the style's and takes the new value. With `clearOverrides`,
   every character attribute that the old or the new style sets becomes what the new style and the character's own style
   give; the others stay. Where no style sets a language, a character in the document's language counts as following its
-  styles.
+  styles. So do one that still has the default language of Preferences › Hyphenation and one that still has the
+  Character Alignment of a Japanese interface that it was made with: a style's value replaces it. It comes back when a
+  changed style, another paragraph style or `clearOverrides` leaves the attribute unset. A character style that
+  does not set it, applied without `clearOverrides`, and a deleted style leave the characters as they are, as with the
+  other attributes. A document keeps which characters have such a value; setting the attribute on them, to the same
+  value too, makes it their own. A language that is the document's follows the styles also when it was set, and so does
+  English: USA, the default language, where no style sets a language.
 - A change of [Normal Character Style] or [Normal Paragraph Style] (`redefine`, `setAttrs`, `edit`, and for the
   character style `file.newProfiles.applyDefaults`) also reaches text in the other styles of its kind, for the
   attributes that those styles do not set. Attributes set on the text stay, as do character attributes set by the paragraph's style.
@@ -26214,6 +26344,8 @@ language, font_family, font_style, fill, …}`), and `paraStyle.list` and `libra
   font changes does not keep its own. When the Normal style starts to set a language that no style set before, text in
   the document's language and text in English: USA both take it. English chosen for text in a German document then
   changes to the new language too, but stays while no style sets a language.
+- An edit of a character or paragraph style, its new name and its deletion also reach the character and paragraph
+  attributes a graph keeps for its labels, so `graph.setData` and `graph.setType` draw the labels with them.
 - Characters that an edit moves to a paragraph in another style, and text typed there, follow the style of that
   paragraph, and so does what `type.insert` and the Glyphs panel insert, in a `font` of its own too. Type pasted with its formatting keeps its look. Paragraph attributes picked with the Eyedropper bring the
   character attributes of the paragraph's style.
@@ -26246,8 +26378,10 @@ dialog exposes `name`, `font_family`, `font_style`, `size`, `leading`, `kerning`
 `position`, `underline`, `strikethrough`, `charAlign`, `h_scale`, `v_scale`, `baseline_shift`, `tcyUpDown`,
 `tcyLeftRight`, `rotation`, `akiLeft`, `akiRight`, `tsume`, `diacriticHorizontal`, `diacriticVertical`, `language`, `fill`, `fill_tint`, `stroke`, `stroke_tint`, `stroke_width`, `overprint_fill`, `overprint_stroke`,
 `ot_figure`, `ot_position`, `ot_liga`, `ot_calt`, `ot_dlig`, `ot_swsh`, `ot_salt`, `ot_titl`, `ot_ordn`, `ot_frac`,
-`ot_sets`, `section` (`general`, `basic`, `advanced`, `color` or `opentype`), and `preview`. An empty field leaves its
-attribute unset. `leading` and `kerning` also accept `Auto` to store an explicit automatic value. A number field
+`ot_sets`, `tab` (the section shown: `general`, `basic`, `advanced`, `color` or `opentype`), and `preview`. An empty field leaves its
+attribute unset. `leading` and `kerning` also accept `Auto` to store an explicit automatic value. `kerning`
+accepts `Optical` too: `Auto` stores `opticalKerning` off, `Optical` stores it on, a number keeps it, and clearing the
+field unsets both. An invalid `stroke_width` left in the inactive Weight row while Stroke is None does not block OK. A number field
 given as text takes the arithmetic of the app's number fields (`"6x2"`, `"10+4"`) and a decimal comma; `size`, `leading`,
 `baseline_shift`, `tcyUpDown`, `tcyLeftRight` and `stroke_width` also read a unit (`"1 in"`), a final `%` is read only
 in `h_scale`, `v_scale`, `tsume`, `fill_tint` and `stroke_tint`, and a final `°` only in `rotation`.
@@ -26287,24 +26421,30 @@ The New Character Style dialog accepts the same character fields and starts with
 captured attributes. Without selected text, it starts with the character defaults for the interface language
 (including `charAlign: "emBoxCenter"` in Japanese); changing a Basic field keeps other seeded attributes.
 The New Paragraph Style dialog has the sections of Paragraph Style Options, filled in from the selected
-paragraph's attributes, or without selected text from the paragraph defaults for the interface language, and OK
-sends the attributes of its sections as `attrs`. Reset Panel in Basic Character
-Formats removes those fields from the definition, Reset Panel in Advanced Character Formats removes its seven, Reset
-Panel in Character Color removes its five attributes and Reset Panel in OpenType Features removes `features`.
+paragraph's attributes and the character attributes of its text, or without selected text from the paragraph defaults
+for the interface language, and OK sends the paragraph attributes as `attrs` and the character attributes as
+`charAttrs`. Reset Panel in Basic Character Formats removes those fields from the definition, Reset Panel in Advanced
+Character Formats removes that section's attributes, Reset Panel in Character Color removes its five attributes and
+Reset Panel in OpenType Features removes `features`.
 `ui.charStyleOptions.resetPanel {}` performs that reset for the section selected in either character-style
 dialog; it is disabled on General.
 
 `ui.paraStyleOptions {name}` opens Paragraph Style Options for an existing named style, [Normal Paragraph Style]
 included, with Style Name disabled for it as for [Normal Character Style] (double-clicking a row of
 the Paragraph Styles panel, or Paragraph Style Options… in its menu, does the same). OK runs
-`paraStyle.edit {name, to, attrs}`, which takes the same arguments as `charStyle.edit` and replaces the style's
-name and attributes in one undo step; the paragraphs that use the style keep their local overrides. OK with no field
+`paraStyle.edit {name, to, attrs, charAttrs}`, which replaces the style's name, paragraph attributes and character
+attributes in one undo step; `charAttrs` is left out when no character attribute changed. The paragraphs that use the
+style keep their local overrides, and so do their characters. OK with no field
 changed records no undo step, and Preview updates the paragraphs while the dialog is open (Cancel restores them).
 The dialog previews and saves changes only in the document where it opened. If another edit is active in
 that document, preview pauses and OK reports an error until that edit ends. Cancel rolls back only the dialog's own preview.
-The `paraStyleOptions` dialog exposes `name`, `section` (`general`, `basic`, `tabs`, `composition`, `hyphenation`,
-`justification` or `eastAsian`) and `preview`, and these fields:
+The `paraStyleOptions` dialog exposes `name`, `tab` (the section shown: `general`, `charBasic`, `charAdvanced`,
+`basic`, `tabs`, `composition`, `hyphenation`, `justification`, `eastAsian`, `charColor` or `opentype`) and `preview`,
+and these fields:
 
+- Basic Character Formats (`charBasic`), Advanced Character Formats (`charAdvanced`), Character Color (`charColor`) and
+  OpenType Features (`opentype`): the fields, values and limits of the same sections of `charStyleOptions`, `language`
+  included. They hold the style's `charAttrs`.
 - Basic Paragraph Formats: `justify` (`Auto`, `Left`, `Center`, `Right`, `JustifyLeft`, `JustifyCenter`,
   `JustifyRight` or `JustifyAll`), and `left_indent`, `right_indent`, `first_line_indent`, `space_before` and
   `space_after`, typed in the General unit of Preferences or with a unit of their own.
@@ -26329,7 +26469,9 @@ The `paraStyleOptions` dialog exposes `name`, `section` (`general`, `basic`, `ta
 
 A field left as it was keeps the attribute as the style has it, and an empty field leaves its attribute unset; an
 empty Hyphenation or Justification field takes its default while another field of that section is set. Attributes
-the dialog does not show, such as character attributes, stay as they are.
+the dialog does not show stay as they are, with two exceptions: changing the font removes `font_version`,
+`font_postscript` and `fontAxes`, and Reset Panel in OpenType Features removes every feature tag. Reset Panel in Basic
+Character Formats clears the font too, with those three.
 `paraStyle.new`, `paraStyle.setAttrs` and `paraStyle.edit` reject a changed indent, space before or space after outside
 -1296 to 1296 pt, Words Longer Than outside 1 to 25, After First or Before Last outside 1 to 15, Hyphen Limit outside
 0 to 25, Hyphenation Zone outside 0 to 1296 pt, Word Spacing outside 0 to 1000%, Letter Spacing outside -100 to 500%,
@@ -26342,6 +26484,7 @@ Reset Panel removes the section's attributes from the definition: Basic Paragrap
 five distances, Tabs removes `tabs`, Composition removes `composer` and `roman_hanging`, Hyphenation removes `hyphenate` and
 `hyphenation`,
 Justification removes `justification`, and East Asian Composition Settings removes `korean_line_break_anywhere`.
+The character sections remove what they remove in Character Style Options.
 `ui.paraStyleOptions.resetPanel {}` performs that reset for the section
 selected in Paragraph Style Options or New Paragraph Style; it is disabled on General.
 

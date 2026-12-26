@@ -428,7 +428,7 @@ fn char_style_id(w: &mut Writer<'_>, name: &str) -> Option<co::CharStyleId> {
     let def = clip.char_styles.iter().find(|d| d.name == name)?;
     // A style whose attributes do not read is left out.
     with_attrs(&CharStyle::default(), &def.attrs, "clipboard").ok()?;
-    let style = w.styles.layered(None, Some(name));
+    let style = w.styles.char_look(name);
     // A style has no place on the page; what its paint can't carry its text's fallbacks show.
     let attrs = char_attrs(w, &style, None, false, &mut Vec::new());
     w.payload.char_styles.push(co::CharStyle::new(name, attrs));
@@ -550,6 +550,7 @@ pub(super) fn prepare(r: &mut Reader, roots: &[co::Node]) {
                 for (t, slice) in many.iter_mut().zip(slices) {
                     if linked {
                         t.first_para_continues = slice.continues;
+                        t.polytonic_ends = slice.polytonic_ends;
                         t.set_list_counts(slice.list_counts());
                     }
                     t.runs = slice.runs;

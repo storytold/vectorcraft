@@ -108,6 +108,7 @@ fn is_mask_group(n: &Node) -> bool {
         && n.has_default_transparency()
         && n.appearance.items.is_empty()
         && n.appearance.effects.is_empty()
+        && n.extras().wrap.is_none()
 }
 
 /// The objects mask art is made of: the members of a [`mask_group`], else the art itself.

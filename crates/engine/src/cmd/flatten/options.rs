@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use vectorcraft_doc::Selection;
 use vectorcraft_doc::appearance::AppearanceItem;
 use vectorcraft_doc::overprint::{DiscardWhite, image_overprints_whole};
 use vectorcraft_doc::pattern::uses_pattern;
@@ -7,11 +8,11 @@ use vectorcraft_render::effects::stroke::trims_inner_lobes;
 
 use super::super::pathops::with_trim_param;
 use super::super::rasterfx;
-use super::super::textwrap_results::drop_costly_wraps;
+use super::super::textwrap_results::{WRAPS_DROPPED, drop_costly_wraps, with_dropped};
 use super::super::variablecmds::settle_typing;
 use super::analysis::{draws_image, reach};
 use super::apply::{
-    LeftArt, Plan, apply, apply_with_repeat_placement, group_clip_layers, group_flattened_layers, needs_selected_repeat_placement,
+    Applied, Plan, apply, apply_with_repeat_placement, group_clip_layers, group_flattened_layers, needs_selected_repeat_placement,
     place_selected_repeat_sources, plan, plan_placed_sources, see_through_clip_layers,
 };
 use super::files::unread_warning;
@@ -437,8 +438,8 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let revision = st.revision;
     let current = st.current_layer().and_then(|id| st.doc.ancestry(id)).unwrap_or_default();
-    let mut left = LeftArt::default();
-    let mut out = with_trim_param(s, p, C, |s| flatten_targets(s, targets, o, &mut left))?;
+    let mut applied = Applied::default();
+    let mut out = with_trim_param(s, p, C, |s| flatten_targets(s, targets, o, &mut applied))?;
     // A current sublayer that went into the flat art leaves the layer around it current.
     let st = s.doc_mut()?;
     if !current.is_empty() && st.current_layer().is_none() {
@@ -452,7 +453,7 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
         fields.remove("warningDetails");
     }
     // A placed document whose file can't be read stays linked, also when nothing else changes.
-    if let Some(warning) = unread_warning(left.unread) {
+    if let Some(warning) = unread_warning(applied.unread) {
         let mut details = out["warningDetails"].as_array().cloned().unwrap_or_default();
         details.push(json!(warning));
         out["warning"] = json!(details.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; "));
@@ -490,9 +491,9 @@ fn can_hold_group_effects(d: &Document, n: &Node) -> bool {
     false
 }
 
-/// Plan and apply the flattening using the current trimming setting. `left` takes what the outline
-/// options leave as it is.
-fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targets, mut o: FlattenOptions, left: &mut LeftArt) -> Result<Value> {
+/// Plan and apply the flattening using the current trimming setting. `applied` takes what is left to
+/// report ([`Applied`]).
+fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targets, mut o: FlattenOptions, applied: &mut Applied) -> Result<Value> {
     o.in_layers = true;
     let mut src = s.doc()?.doc.clone();
     let clip_layers = see_through_clip_layers(&src, &clip_layers, &o)?;
@@ -523,7 +524,7 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
     };
     let mut warnings = planned.as_ref().map_or_else(Vec::new, |planned| planning_warnings(&src, planned));
     // For a plan that changes nothing; applying one counts what the opened files leave.
-    left.unread = planned.iter().flat_map(|p| &p.work).fold(0, |sum: usize, k| sum.saturating_add(k.unread));
+    applied.unread = planned.iter().flat_map(|p| &p.work).fold(0, |sum: usize, k| sum.saturating_add(k.unread));
     let options = serde_json::to_value(&o).unwrap_or_default();
     if let Some(p) = planned.as_ref().filter(|p| p.flat.is_empty() && !p.work.iter().any(|k| k.changes)) {
         // The clip groups of clipping layers are in `src` alone.
@@ -532,14 +533,14 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
         let ids: Vec<u64> = kept.iter().map(|i| i.0).collect();
         return Ok(json!({ "ids": ids, "rasterized": 0, "vector": 0, "options": options }));
     }
-    let (ids, vector, rasterized, linked) = s.edit_with_placed_backdrops("Flatten Transparency", |d, sel, placed| {
+    let flatten = |d: &mut Document, sel: &mut Selection, placed: &mut HashSet<NodeId>| -> Result<(Vec<NodeId>, usize, usize, Vec<NodeId>)> {
         let before = d.clone();
         let threaded = crate::cmd::threads::frames(d);
         // The same groups, with the same ids, as in `src`, which the plan is made of.
         group_clip_layers(d, vec![], &clip_layers);
         let out = if let Some(mut planned) = planned {
             group_flattened_layers(d, &mut planned, &o)?;
-            apply(d, sel, planned, &o, placed, left)?
+            apply(d, sel, planned, &o, placed, applied)?
         } else {
             // The selected source roots become their placed copies before the plan measures or
             // replaces artwork. Keep all placements in the same bounded expansion operation.
@@ -548,7 +549,7 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
             let mut planned = plan_placed_sources(d, &roots, &o, true)?.with_art_of_kept_layers(d, &o);
             warnings = planning_warnings(d, &planned);
             group_flattened_layers(d, &mut planned, &o)?;
-            let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, planned, &o, &mut expansion, left)?;
+            let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, planned, &o, &mut expansion, applied)?;
             let mut linked = expansion.into_linked();
             if !linked.is_empty() {
                 let mut surviving = HashSet::new();
@@ -566,9 +567,11 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
         // Frames of threaded text that were outlined or flattened leave their threads with the
         // text they show.
         crate::cmd::threads::leave_threads(d, &threaded);
-        drop_costly_wraps(&before, d, &out.0);
+        applied.wrap_dropped |= drop_costly_wraps(&before, d, &out.0, &applied.covered);
         Ok(out)
-    })?;
+    };
+    let ((ids, vector, rasterized, linked), wrap_dropped) = with_dropped(|| s.edit_with_placed_backdrops("Flatten Transparency", flatten))?;
+    applied.wrap_dropped |= wrap_dropped;
     let mut out = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "rasterized": rasterized, "vector": vector, "options": options });
     if !linked.is_empty() {
         crate::cmd::patterncmds::report_linked_sampled_symbols(&mut out, &linked);
@@ -577,6 +580,7 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
         }
     }
     warnings.extend(crate::cmd::bristle_strokes::warning(&src).map(str::to_owned));
+    warnings.extend(applied.wrap_dropped.then(|| WRAPS_DROPPED.to_owned()));
     if !warnings.is_empty() {
         out["warning"] = json!(warnings.join("; "));
         out["warningDetails"] = json!(warnings);

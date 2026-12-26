@@ -35,6 +35,7 @@ pub(crate) use nodes::with_wide_layer_budget;
 mod paint;
 pub(crate) use paint::{coverage_item, crop_reach, min_display_width, uncached_outline};
 mod text;
+pub(crate) use text::type_with_source_paints;
 
 #[cfg(test)]
 pub(crate) use paint::{CROP_STROKES, crop_line};

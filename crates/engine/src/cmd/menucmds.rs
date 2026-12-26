@@ -18,7 +18,7 @@ use vectorcraft_render::encode::{RasterExportOptions, RasterFormat};
 
 use super::edit::{duplicate_in, selected_roots, selected_roots_to_transform};
 use super::newdoc::{side_error, side_in_range};
-use super::textwrap_results::{drop_costly_wraps, pieces_keep};
+use super::textwrap_results::{WRAPS_DROPPED, drop_costly_wraps, pieces_keep};
 use super::{
     CommandSpec, EngineError, MaskPixels, Result, Session, bad, check_numbers, check_switches, cmd, f64_or, f64_req, fileio, find_command, has_doc,
     has_selected_member, has_selection, number_or, switch_or,
@@ -129,7 +129,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rasterize…",
             ["Object"],
             None,
-            "{ppi?, background?: transparent|white|black|\"#rrggbb\" (#rrggbbaa and #rgba are refused), antiAlias?: none|art|type (text snapped to pixels)|bool, padding?|addAround?: pt (0–1000), colorModel?: \"rgb\"|\"cmyk\"|\"grayscale\"|\"bitmap\", clippingMask?: bool (a clip group with the art's outline), ids?: [object id…] (these objects instead of the selection, each directly in a layer or group and not a clipping path of a clip group or clipped layer, unlocked in unlocked layers and groups, containing no locked descendants, off locked artboards, and visible in visible layers and groups; an object inside another listed one is left out, as from a selection; the nearest clip group or clipped layer around each object must be the same one, or none for all; the selection stays as it is, less the objects rasterized), clipBounds?: [x0, y0, x1, y1] (points, y down: only the part of the art's area inside this rectangle; a rectangle that misses it is refused; dimensions within floating-point error of whole pixels use that pixel count, and other fractional dimensions round up), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace the selection with an embedded image (PNG; grayscale makes a gray PNG, and bitmap a 1-bit TIFF or, where it has transparency, a black-and-white gray PNG with alpha; in a CMYK document with its own colour model, a CMYK image of the art's inks, its transparency as its opacity mask); each defaults to document.rasterEffectsSettings; an image larger than 64 Mpx or 32,768 px a side is refused; a frame of threaded text that is rasterized leaves its thread with the text it shows → {id (the image, or its clip group), imageId (the image), width, height, warning?: \"an image couldn't be decoded and is missing from the picture\", \"a Rasterize image could not be drawn on its own grid and was made at the resolution of the drawing around it\" (as raster exports say) or a stroke outline was too complex to trim, joined by \"; \", warningDetails?: the same warnings as separate strings}",
+            "{ppi?, background?: transparent|white|black|\"#rrggbb\" (#rrggbbaa and #rgba are refused), antiAlias?: none|art|type (text snapped to pixels)|bool, padding?|addAround?: pt (0–1000), colorModel?: \"rgb\"|\"cmyk\"|\"grayscale\"|\"bitmap\", clippingMask?: bool (a clip group with the art's outline, cut to the image with clipBounds), ids?: [object id…] (these objects instead of the selection, each directly in a layer or group and not a clipping path of a clip group or clipped layer, unlocked in unlocked layers and groups, containing no locked descendants, off locked artboards, and visible in visible layers and groups; an object inside another listed one is left out, as from a selection; the nearest clip group or clipped layer around each object must be the same one, or none for all; the selection stays as it is, less the objects rasterized), clipBounds?: [x0, y0, x1, y1] (points, y down: only the part of the art's area inside this rectangle; a rectangle that misses it is refused; dimensions within floating-point error of whole pixels use that pixel count, and other fractional dimensions round up), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace the selection with an embedded image (PNG; grayscale makes a gray PNG, and bitmap a 1-bit TIFF or, where it has transparency, a black-and-white gray PNG with alpha; in a CMYK document with its own colour model, a CMYK image of the art's inks, its transparency as its opacity mask); each defaults to document.rasterEffectsSettings; an image larger than 64 Mpx or 32,768 px a side is refused; a frame of threaded text that is rasterized leaves its thread with the text it shows → {id (the image, or its clip group), imageId (the image), width, height, warning?: \"an image couldn't be decoded and is missing from the picture\", \"a Rasterize image could not be drawn on its own grid and was made at the resolution of the drawing around it\" (as raster exports say), \"the clipping path could not be cut to clipBounds and is the whole outline of the art\", a stroke outline was too complex to trim, or the clip group lost the objects' text wrap options because wrapping text around it would take too much work, joined by \"; \", warningDetails?: the same warnings as separate strings}",
             has_selection,
             rasterize
         ),
@@ -138,7 +138,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Object Mosaic…",
             ["Object"],
             None,
-            "{columns=10, rows=10 (whole numbers, kept within 1..1000), width?, height? (new size in pt, 0.1..1000000; default the image's), percentages?: bool (width and height are percentages of the image's size, default 100), constrain?: \"width\"|\"height\"|null (Constrain Ratio: the mosaic keeps the image's proportions, the named side's size leads and the other side's is worked out from it, both growing or shrinking in proportion to keep the sizes within 0.1..1000000), useRatio?: bool|\"width\"|\"height\" (square tiles as drawn, spacing taken off: the count on the side named, or with true on the constrained side, columns by default, stays and the other is the count, 1..1000, whose tiles come closest to square), spacingX=0, spacingY=0 (pt between tiles), gray?: bool, deleteRaster?: bool} a group of rectangles colored by the selected image's average tile colors; on an image changed by Perspective Distort or Free Distort each tile is its cell placed between the image's corners, a four-sided shape, and spacing is measured at the mean length of the image's sides → {id, tiles, columns, rows}",
+            "{columns=10, rows=10 (whole numbers, kept within 1..1000), width?, height? (new size in pt, 0.1..1000000; default the image's), percentages?: bool (width and height are percentages of the image's size, default 100), constrain?: \"width\"|\"height\"|null (Constrain Ratio: the mosaic keeps the image's proportions, the named side's size leads and the other side's is worked out from it, both growing or shrinking in proportion to keep the sizes within 0.1..1000000), useRatio?: bool|\"width\"|\"height\" (square tiles as drawn, spacing taken off: the count on the side named, or with true on the constrained side, columns by default, stays and the other is the count, 1..1000, whose tiles come closest to square), spacingX=0, spacingY=0 (pt between tiles), gray?: bool, deleteRaster?: bool} a group of rectangles colored by the selected image's average tile colors; on an image changed by Perspective Distort or Free Distort each tile is its cell placed between the image's corners, a four-sided shape, and spacing is measured at the mean length of the image's sides → {id, tiles, columns, rows, warning? (the mosaic does not have the image's text wrap options, because wrapping text around it would take too much work), warningDetails? (the same warning in a list)}",
             has_image,
             object_mosaic
         ),
@@ -979,6 +979,22 @@ fn rasterize_bounds(doc: &vectorcraft_doc::Document, nodes: &[Node]) -> (Vec<Rec
     if drawn.is_empty() { (measured(vectorcraft_render::drawn_bounds_with), false) } else { (drawn, true) }
 }
 
+/// The warning of a Rasterize whose clipping path is larger than its image ([`cropped_clip`]).
+const UNCUT_CLIP: &str = "the clipping path could not be cut to clipBounds and is the whole outline of the art";
+
+/// The part of the art's outline `path` inside `rect`, the area of the image that Rasterize makes with
+/// `clipBounds`, so type does not wrap around art that is not in the image. The whole outline, with
+/// [`UNCUT_CLIP`], when that part is empty or the outline is too complex to cut.
+fn cropped_clip(path: PathData, rule: craft_geom::FillRule, rect: Rect) -> (PathData, craft_geom::FillRule, Option<&'static str>) {
+    if path.control_bounds().is_none_or(|b| rect.union(b) == rect) {
+        return (path, rule, None);
+    }
+    match super::cut::intersect(&path, rule, &craft_geom::shapes::rectangle(rect)) {
+        Ok(inside) if !inside.subpaths.is_empty() => (inside, craft_geom::FillRule::NonZero, None),
+        _ => (path, rule, Some(UNCUT_CLIP)),
+    }
+}
+
 /// Object › Rasterize's image of `nodes` (drawn also where hidden) with the params `p` of command
 /// `cmd`, each defaulting to `doc`'s raster effects settings: over the bounds of what the art draws
 /// ([`rasterize_bounds`]) and the room around them, in whole pixels. With `inks`,
@@ -1088,6 +1104,14 @@ pub(crate) fn rasterize_art(
         })
         .flatten()
         .map(|(bp, rule)| (PathData::from_bezpath(&bp), rule));
+    // The image's whole pixels, as they hold what `clipBounds` covers of the ones on its edge.
+    let (clip, uncut) = match clip {
+        Some((path, rule)) if clip_bounds.is_some() => {
+            let (path, rule, uncut) = cropped_clip(path, rule, region);
+            (Some((path, rule)), uncut)
+        }
+        clip => (clip, None),
+    };
     let mut tmp = isolated_doc(doc, nodes);
     if let Some(rect) = clip_bounds {
         let children = tmp.layers.first_mut().and_then(|layer| Arc::make_mut(layer).children_mut()).map(std::mem::take).unwrap_or_default();
@@ -1114,7 +1138,8 @@ pub(crate) fn rasterize_art(
             (vectorcraft_doc::ImageBlob::new(mime, bytes), None)
         }
     };
-    let warnings = raster_warnings(failed, band_fallbacks, uncut_before);
+    let mut warnings = raster_warnings(failed, band_fallbacks, uncut_before);
+    warnings.extend(uncut);
     let xf = Affine::translate(region.origin().to_vec2()) * Affine::scale(1.0 / scale);
     Ok(Rasterized { blob, alpha, width: img.width, height: img.height, xf, clip, warnings })
 }
@@ -1209,19 +1234,15 @@ fn rasterize_selection(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let nodes: Vec<Node> = roots.iter().filter_map(|id| st.doc.node(*id).cloned()).collect();
     let mut image = rasterize_art(&st.doc, nodes, p, C, true, false, false)?;
-    let (w, h, warnings) = (image.width, image.height, std::mem::take(&mut image.warnings));
+    let (w, h, mut warnings) = (image.width, image.height, std::mem::take(&mut image.warnings));
     if roots.is_empty() {
         return Err(bad(C, "nothing selected"));
     }
-    let (id, image_id) = s.edit("Rasterize", |d, sel| {
+    let (id, image_id, wrap_dropped) = s.edit("Rasterize", |d, sel| {
         let threaded = super::threads::frames(d);
         let mut node = image.into_node(d);
-        // The image of one object takes that object's place in text wrap. The image of several has none.
-        if let [root] = roots.as_slice()
-            && let Some(source) = d.node(*root)
-        {
-            node.take_text_wrap(source);
-        }
+        // The image takes the place of the objects in text wrap when they share their options.
+        let wrap_dropped = super::textwrap::share_wrap(d, &mut node, &roots);
         let image_id = image_in(&node);
         let id = d.wrap(&roots, |_| node)?;
         // Rasterized frames of threaded text leave their threads with the text they show.
@@ -1231,8 +1252,11 @@ fn rasterize_selection(s: &mut Session, p: &Value) -> Result<Value> {
         } else {
             sel.set([id]);
         }
-        Ok((id, image_id))
+        Ok((id, image_id, wrap_dropped))
     })?;
+    if wrap_dropped {
+        warnings.push(WRAPS_DROPPED);
+    }
     let mut out = json!({ "id": id.0, "imageId": image_id.0, "width": w, "height": h });
     if !warnings.is_empty() {
         out["warning"] = json!(warnings.join("; "));
@@ -1400,7 +1424,7 @@ fn object_mosaic(s: &mut Session, p: &Value) -> Result<Value> {
             quads.push(quad);
         }
     }
-    let (gid, n) = s.edit("Create Object Mosaic", |d, sel| {
+    let (gid, n, wrap_dropped) = s.edit("Create Object Mosaic", |d, sel| {
         let mut tiles = vec![];
         for r in 0..rows {
             for c in 0..cols {
@@ -1430,12 +1454,16 @@ fn object_mosaic(s: &mut Session, p: &Value) -> Result<Value> {
         // Tiles with spacing between them have no room for type inside, and a negative offset takes
         // from all sides of each.
         let spaced = gx > 0.0 || gy > 0.0;
+        let mut wrap_dropped = false;
         if let Some(source) = d.node(id)
             && let Some(wrap) = source.extras().wrap
             && !(spaced && (wrap.invert || wrap.offset < 0.0))
-            && pieces_keep(wrap, g.children().map(Vec::as_slice).unwrap_or_default(), wrap_outline_units(source))
         {
-            g.take_text_wrap(source);
+            if pieces_keep(wrap, g.children().map(Vec::as_slice).unwrap_or_default(), wrap_outline_units(source)) {
+                wrap_dropped = g.take_text_wrap(source);
+            } else {
+                wrap_dropped = true;
+            }
         }
         let before = g.extras().wrap.map(|_| d.clone());
         d.insert(par, idx + 1, g)?;
@@ -1443,12 +1471,17 @@ fn object_mosaic(s: &mut Session, p: &Value) -> Result<Value> {
             d.remove(id)?;
         }
         if let Some(before) = before {
-            drop_costly_wraps(&before, d, &[gid]);
+            wrap_dropped |= drop_costly_wraps(&before, d, &[gid], &HashSet::new());
         }
         sel.set([gid]);
-        Ok((gid, n))
+        Ok((gid, n, wrap_dropped))
     })?;
-    Ok(json!({ "id": gid.0, "tiles": n, "columns": cols, "rows": rows }))
+    let mut out = json!({ "id": gid.0, "tiles": n, "columns": cols, "rows": rows });
+    if wrap_dropped {
+        out["warning"] = json!(WRAPS_DROPPED);
+        out["warningDetails"] = json!([WRAPS_DROPPED]);
+    }
+    Ok(out)
 }
 
 /// The tile count along one side of an Object Mosaic whose tiles, as drawn, come closest to square

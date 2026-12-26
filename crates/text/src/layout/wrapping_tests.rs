@@ -77,6 +77,12 @@ fn indic_hyphenation_reaches_both_composers_without_splitting_marks() {
         ("ml", "കി"),
         ("or", "କି"),
         ("as", "কি"),
+        ("sa", "कि"),
+        ("ne", "कि"),
+        ("kok", "कि"),
+        ("mai", "कि"),
+        ("bho", "कि"),
+        ("ks-Deva", "कि"),
     ] {
         let text = syllable.repeat(8);
         // Deliberately subdivide each grapheme, as a fallback font may do. Marks are word

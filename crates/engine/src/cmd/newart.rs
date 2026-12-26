@@ -542,10 +542,11 @@ impl Session {
     /// After each command: with New Art Has Basic Appearance off, new art takes the appearance of
     /// the first selected object (so the last selection's once nothing is selected). Not while the
     /// Live Paint Bucket is the active tool: the fill and stroke are the colors it paints with. Nor
-    /// after a command that changed only them (`defaultsOnly`), unless a later step of a batch
-    /// changed what new art would take ([`Session::new_art_source`]). While the Shape Builder is
-    /// active, the fill it paints with stays ([`Session::tool_paints`]). A weight that Undo gave
-    /// back ([`Session::give_weight_back`]) stays beside the rest of the look Undo restored.
+    /// after a command that changed only them (`defaultsOnly`) or edited selected characters,
+    /// unless a later step of a batch changed what new art would take
+    /// ([`Session::new_art_source`]). While the Shape Builder is active, the fill it paints with
+    /// stays ([`Session::tool_paints`]). A weight that Undo gave back
+    /// ([`Session::give_weight_back`]) stays beside the rest of the look Undo restored.
     pub(crate) fn inherit_new_art(&mut self) {
         let (fill, stroke) = (self.tool_paints(false), self.tool_paints(true));
         if self.prefs.new_art_basic || (fill && stroke) {
@@ -559,6 +560,9 @@ impl Session {
         // the dashes, profile and arrowheads that a zero-length segment cannot paint.
         if self.active().and_then(|st| st.doc.node(source.id)).is_some_and(is_dot) {
             return;
+        }
+        if let Some(stash) = &mut self.batch_stash {
+            stash.chosen = None;
         }
         let before = self.paint.clone();
         let given_back =
