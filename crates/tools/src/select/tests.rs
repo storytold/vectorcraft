@@ -5778,13 +5778,9 @@ fn selection_edge_hard_shadow_uses_the_painted_silhouette() {
 fn selection_edge_raster_margin_follows_a_placed_image() {
     use vectorcraft_doc::{Appearance, Effect, Node};
     let effect = |id: &str, params: Value| Effect { id: id.into(), params, visible: true };
-    for (background, clipping_mask, grouped) in [
-        ("white", false, false),
-        ("white", false, true),
-        ("white", true, false),
-        ("transparent", false, false),
-        ("transparent", false, true),
-    ] {
+    for (background, clipping_mask, grouped) in
+        [("white", false, false), ("white", false, true), ("white", true, false), ("transparent", false, false), ("transparent", false, true)]
+    {
         let mut d = Document::new(400.0, 400.0);
         let mut id = d.alloc_id();
         let mut n = Node::path(id, craft_geom::shapes::ellipse(Rect::new(100.0, 100.0, 200.0, 200.0)), Appearance::default_art());

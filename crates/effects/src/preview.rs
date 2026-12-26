@@ -2672,8 +2672,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             Some(placed_areas)
         });
         let children = children.unwrap_or_else(|| {
-            self.image_rectangle(&stage.node)
-                .map_or_else(Vec::new, |area| stage.maps.iter().map(|&m| Arc::new(place(&area, m))).collect())
+            self.image_rectangle(&stage.node).map_or_else(Vec::new, |area| stage.maps.iter().map(|&m| Arc::new(place(&area, m))).collect())
         });
         let mut areas = Node::group(n.id, children);
         let shadow = serde_json::json!({"x": 0, "y": 0, "blur": 0, "opacity": 100});
