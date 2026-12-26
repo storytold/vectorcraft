@@ -20378,7 +20378,7 @@ fn type_with_an_art_brush_waits_within_the_checks() {
     let def = format!("{}{}", lopsided_art("Ribbon art"), plugin_object(ART_BRUSH, "Ribbon", RIBBON));
     let waiting = |brush: &str, n: usize| {
         let objects: String = (0..n).map(object).collect();
-        let r = read_ok(&format!("{def}{}{}", art_style(brush, 1.0, &STRETCHED, ""), layer(&objects)));
+        let r = read_ok(&format!("{def}{}{}", art_style(brush, 1.0, STRETCHED, ""), layer(&objects)));
         assert_eq!(art(&r.doc).len(), 2 * n, "each look and its type: {:?}", r.warnings);
         r.warped_type.dashed.iter().map(|d| d.brushed).collect::<Vec<_>>()
     };
