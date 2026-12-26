@@ -1738,7 +1738,8 @@ pub(crate) fn replace_on_path(t: &mut TextObject, path: &craft_geom::PathData) -
         if !start.is_finite() || *start <= 0.0 || *start >= 1.0 {
             *start = 0.0;
         }
-        if end.is_some_and(|e| e <= *start) {
+        // As near after the start, the text had the whole closed path (`TextKind::path_span`).
+        if end.is_some_and(|e| e - *start < 1e-9) {
             *end = None;
         }
     }
