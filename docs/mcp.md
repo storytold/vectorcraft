@@ -16094,8 +16094,9 @@ or several. A side handle then changes the width or the height on the page, whic
 angle of their bounding box, so turning the preference off shows the turned boxes again, and changing the preference
 makes no undo step. The Rotate fields still show the kept angle, and a value typed there turns the object to that angle. Object ›
 Transform › Rotate Bounding Box… and Reset Bounding Box change the kept angle, and `document.inspect` reports it.
-Commands do not read the preference: `basis: "box"` and `pivot: "box"` mean the box at the kept angle, so a saved action
-does the same with the preference on or off. `object.rotate` and `object.shear` take `pivot: "page"` to act about the
+Transform commands do not read the preference: `basis: "box"` and `pivot: "box"` mean the box at the kept angle, so a saved
+transform does the same with the preference on or off. `select.markSizeReference` marks the size of the box as it is shown.
+`object.rotate` and `object.shear` take `pivot: "page"` to act about the
 center of the bounds square to the page, and the Rotate and Shear dialogs send it while the preference is on. With it,
 `object.rotate` still turns a single live shape about the center it was drawn about.
 

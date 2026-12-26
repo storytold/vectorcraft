@@ -441,8 +441,8 @@ fn command(app: &VectorcraftApp, kind: Kind, f: &DialogFields, origin: Option<&V
     params["copy"] = json!(f.bool("copy").unwrap_or(false));
     add_object_options(app, f, &mut params);
     // Scale and Reflect act about the center of the bounds square to the page already, and the box of
-    // direct-selected anchors is always square to the page.
-    let whole = app.session.active().is_some_and(|st| st.selection.anchors.is_empty());
+    // direct-selected anchors is always square to the page. A copy is of the whole objects.
+    let whole = params["copy"] == true || app.session.active().is_some_and(|st| st.selection.anchors.is_empty());
     if origin.is_none() && whole && matches!(kind, Kind::Rotate | Kind::Shear) && app.session.prefs.bounding_box_stays_square {
         params["pivot"] = json!("page");
     }
@@ -894,6 +894,12 @@ mod tests {
             rig.set("angle", json!(20));
             rig.confirm();
             assert_eq!(rig.last_command().1.get("pivot"), None);
+            // Their copy is of the whole objects, about the center of the box those show.
+            rig.open("object.shear");
+            rig.set("angle", json!(20));
+            rig.set("copy", json!(true));
+            rig.confirm();
+            assert_eq!(rig.last_command().1.get("pivot").cloned(), square.then(|| json!("page")));
         }
     }
 
