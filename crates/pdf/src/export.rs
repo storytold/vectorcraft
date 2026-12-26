@@ -98,8 +98,8 @@ pub(crate) struct Exporter<'a> {
     tile_placement: craft_geom::Affine,
     /// The parts of the page (or of the form or pattern cell being written) outside which what is drawn
     /// shows nothing: while opacity mask art is drawn, the box of the masked object, and while the cell
-    /// of a tiling pattern is drawn in mask art, the parts of it that the fill shows, when it shows more
-    /// than one. Empty where all of it can show.
+    /// of a tiling pattern is drawn in mask art, the parts of it that the fill shows. Empty where all of it
+    /// can show.
     art_parts: Vec<craft_geom::Rect>,
     /// The clipping paths around what is drawn, each with its space → the space of the page (or of the
     /// form or pattern cell being written): art outside one of them shows nothing.

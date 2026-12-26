@@ -422,21 +422,30 @@ impl Exporter<'_> {
 
     /// Draw element `i` of the knockout group of `elements`. One that is clear in `areas`
     /// ([`Self::shows_nothing`]) changes the picture only where it knocks out an element below it that
-    /// is not. It counts wherever it is when one of their boxes is not known, or when more than
-    /// `MAX_BELOW` elements are below it.
+    /// is not. With such elements below it, it counts wherever it is when one of their boxes is not
+    /// known, or when there are more than `MAX_BELOW` elements below it.
     #[inline(never)]
     fn knockout_element(&mut self, s: &mut Surface, elements: &[(&Node, Measured)], areas: &[KnockoutArea], i: usize, page: Rect) {
         /// Keeps the comparisons for a large group from growing with the square of its elements.
         const MAX_BELOW: usize = 1024;
         let (n, measured) = &elements[i];
         let draw = |ex: &mut Self, s: &mut Surface| ex.measured_node(s, n, page, false, Some(measured));
-        let area = areas[i].area.filter(|_| areas[i].clear && !self.unseen_art && i <= MAX_BELOW);
-        let overlap = area.and_then(|area| {
-            areas[..i].iter().filter(|under| !under.clear).try_fold(None, |overlap, under| {
-                let part = under.area?.intersect(area);
-                Some(craft_geom::union_opt(overlap, has_area(part).then_some(part)))
+        if !areas[i].clear || self.unseen_art || i > MAX_BELOW {
+            draw(self, s);
+            return;
+        }
+        let mut below = areas[..i].iter().filter(|under| !under.clear).peekable();
+        // Without opacity, an element whose opacity defines its knockout shape knocks out nothing.
+        let overlap = if below.peek().is_none() || (n.opacity <= 0.0 && n.knockout_shape) {
+            Some(None)
+        } else {
+            areas[i].area.and_then(|area| {
+                below.try_fold(None, |overlap, under| {
+                    let part = under.area?.intersect(area);
+                    Some(craft_geom::union_opt(overlap, has_area(part).then_some(part)))
+                })
             })
-        });
+        };
         match overlap {
             None => draw(self, s),
             Some(None) => self.with_unseen(true, |ex| draw(ex, s)),
@@ -790,10 +799,12 @@ impl Exporter<'_> {
         let Some((clip, rest)) = children.split_first() else { return };
         let Some((open, (stroke, mut shared, stroke_tagging))) = self.open_clip(s, clip, rest, page) else { return };
         if let Some(clip) = open {
-            // Opacity mask art shows only in the clip, so only what the page shows there matters.
+            // Opacity mask art shows only in the clip, so only what the page shows there matters. An
+            // object whose brush art can reach into the clip from outside it isn't left out.
             let mask_art = self.image_left_out.is_some();
             if !mask_art || rects_overlap(clip, page) {
-                self.children(s, rest, if mask_art { page.intersect(clip) } else { page });
+                let narrow = mask_art && !rest.iter().any(|n| self.brushed(n));
+                self.children(s, rest, if narrow { page.intersect(clip) } else { page });
             }
             self.art_clips.pop();
             s.pop();
@@ -1059,7 +1070,8 @@ impl Exporter<'_> {
     }
 
     /// [`Self::shown_parts`] of the box `b` that the clipping paths around it ([`Exporter::art_clips`])
-    /// leave some of.
+    /// leave some of. Each path is checked by itself: a part that only several of them together hide
+    /// stays.
     #[inline(never)]
     pub(super) fn clipped_parts(&self, s: &Surface, b: Rect) -> Vec<Rect> {
         let mut parts = self.shown_parts(s, b);
@@ -1094,9 +1106,9 @@ impl Exporter<'_> {
         self.in_layer = enclosing;
     }
 
-    /// Open opacity mask `m` over what is drawn next, which paints in the box `area`: what the mask art
-    /// has elsewhere doesn't matter. `false`, with nothing opened, when it can't be drawn whole there
-    /// ([`Self::soft_mask`]).
+    /// Open opacity mask `m` over what is drawn next, which paints in the box `area` (anywhere on `page`
+    /// when `None`): what the mask art has elsewhere doesn't matter. `false`, with nothing opened, when
+    /// it can't be drawn whole there ([`Self::soft_mask`]).
     #[inline(never)]
     fn push_soft_mask(&mut self, s: &mut Surface, m: &OpacityMask, page: Rect, area: Option<Rect>) -> bool {
         // The parts that share the mask share one drawing, for the box round them all.
@@ -1104,8 +1116,8 @@ impl Exporter<'_> {
             Some(shared) => shared.area.zip(area).map(|(shared, own)| shared.union(own)),
             None => area,
         };
-        let area = area.map(|b| b.intersect(page));
-        let stream = self.with_shown_in(s, area, |ex, s| ex.mask_stream(s, m, page));
+        let area = area.map_or(page, |b| b.intersect(page));
+        let stream = self.with_shown_in(s, Some(area), |ex, s| ex.mask_stream(s, m, page));
         let Some(stream) = stream else { return false };
         s.push_mask(krilla::mask::Mask::new(stream, krilla::mask::MaskType::Luminosity));
         true
@@ -1352,7 +1364,8 @@ impl Exporter<'_> {
                     && self.draws_something(&art)
                     && let Some(b) = self.painted_box(&art)
                 {
-                    self.past_limits(s, transform.transform_rect_bbox(b), Some(page));
+                    let painted = if self.brushed(&art) { page } else { transform.transform_rect_bbox(b) };
+                    self.past_limits(s, painted, Some(page));
                 }
             } else {
                 let local_page = transform.inverse().transform_rect_bbox(page);
@@ -1530,13 +1543,13 @@ impl Exporter<'_> {
     }
 
     /// Note shape `bp` of `n`, which `s` can't hold, where one of its fills and strokes would show on
-    /// `page` ([`Self::past_limits`]).
+    /// `page` ([`Self::past_limits`]). Brush art can show anywhere on it ([`Self::brushed`]).
     #[inline(never)]
     fn shape_past_limits(&mut self, s: &Surface, n: &Node, bp: &BezPath, page: Rect) {
         if self.image_left_out.is_some()
             && !writable(s, Affine::IDENTITY, bp.control_box())
             && n.appearance.items.iter().any(|i| self.item_shows(i))
-            && let Some(painted) = self.painted_box(n)
+            && let Some(painted) = if self.brushed(n) { Some(page) } else { self.painted_box(n) }
         {
             self.past_limits(s, painted, Some(page));
         }

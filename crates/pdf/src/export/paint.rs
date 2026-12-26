@@ -845,9 +845,8 @@ impl Exporter<'_> {
         let to_art = at.inverse();
         let parts: Option<Vec<Rect>> =
             shown.map(|shown| shown.iter().flat_map(|part| cell_parts(to_art.transform_rect_bbox(*part), (pw, ph))).collect());
-        let several = parts.clone().filter(|parts| parts.len() > 1).unwrap_or_default();
         // The cell is a space of its own.
-        let outer = (std::mem::replace(&mut self.art_parts, several), std::mem::take(&mut self.art_clips));
+        let outer = (std::mem::replace(&mut self.art_parts, parts.clone().unwrap_or_default()), std::mem::take(&mut self.art_clips));
         self.tile_instances(&mut cs, def, Affine::IDENTITY, cell, parts.as_deref());
         (self.art_parts, self.art_clips) = outer;
         self.tagging = tagging;

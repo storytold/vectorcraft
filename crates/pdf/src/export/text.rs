@@ -100,7 +100,9 @@ impl Exporter<'_> {
         let t = filled.as_ref().unwrap_or(t);
         let above = if faded.is_some() { above.get(1..).unwrap_or_default() } else { above };
         if let Some((bp, _, None)) = &all {
-            self.items_past_limits(s, below.iter().chain(above), bp, vectorcraft_brush::reach(n), page);
+            // Brush art can paint any distance from its stroke.
+            let brushes = if vectorcraft_brush::reach(n) > 0.0 { f64::INFINITY } else { 0.0 };
+            self.items_past_limits(s, below.iter().chain(above), bp, brushes, page);
         }
         if let Some(fl) = faded {
             s.push_opacity(norm(fl.opacity));

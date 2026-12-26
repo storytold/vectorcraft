@@ -1817,9 +1817,41 @@ fn unwritable_mask_art_over_the_edge_of_a_brush_stamp_counts() {
     let line = Node::path(NodeId(0), shapes::line((20.0, 50.0).into(), (80.0, 50.0).into()), stroke);
     // The mask crosses the stamp 27 to 29 pt from the line, past the estimated 24 pt padding.
     let far = rect_node(Rect::new(-1e10, 77.0, 65.0, 79.0), Color::BLACK);
-    add(&mut d, line.with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(far, false)))));
-    let report = export_with_report(&d, &PdfOptions::uncompressed()).expect("export");
-    assert!(report.warnings.iter().any(|w| w.contains("art in an opacity mask is too large or too far away")), "{:?}", report.warnings);
+    // The same line with a subpath too far away to write, masking an object at the edge of the stamp.
+    let mut lines = shapes::line((20.0, 50.0).into(), (80.0, 50.0).into()).to_bezpath();
+    lines.move_to((-1e10, 50.0));
+    lines.line_to((-1e10, 40.0));
+    let far_line = Node::path(NodeId(0), PathData::from_bezpath(&lines), (*line.appearance).clone());
+    let beside = rect_node(Rect::new(30.0, 77.0, 60.0, 79.0), Color::BLACK);
+    for (masked, art) in [(line, far), (beside, far_line)] {
+        let mut d = d.clone();
+        add(&mut d, masked.with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(art, false)))));
+        let report = export_with_report(&d, &PdfOptions::uncompressed()).expect("export");
+        assert!(report.warnings.iter().any(|w| w.contains("art in an opacity mask is too large or too far away")), "{:?}", report.warnings);
+    }
+}
+
+/// The brush art of clipped mask art is drawn where a stamp reaches into the clipping path from a
+/// stroke outside it.
+#[test]
+fn unwritable_brush_stamps_in_masks_count_in_a_clipping_path_beside_their_stroke() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+    for (clip, omitted) in [(Rect::new(20.0, 77.0, 80.0, 79.0), true), (Rect::new(20.0, 10.0, 80.0, 12.0), false)] {
+        let mut d = doc(100.0, 100.0);
+        let mut art = far_gradient(1.0);
+        art.kind = rect_node(Rect::new(0.0, 0.0, 60.0, 60.0), Color::BLACK).kind;
+        vectorcraft_brush::store(&mut d, &[Brush { name: "Square".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+        let mut stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        stroke.stroke_mut().unwrap().brush = Some("Square".into());
+        // The one stamp spans y = 20 to 80, and the box of the stroke with its room only 25 to 75.
+        let line = Node::path(NodeId(0), shapes::line((20.0, 50.0).into(), (80.0, 50.0).into()), stroke);
+        let clip_path = Node::path(NodeId(0), shapes::rectangle(clip), Appearance::basic(Paint::None, Paint::None, 0.0));
+        let clipped = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip_path), Arc::new(line)], clip: true });
+        let (warnings, _) = wide_mask_report(d, clipped);
+        let noted = warnings.iter().any(|w| w.contains("art in an opacity mask is too large or too far away"));
+        assert_eq!(noted, omitted, "{clip:?}: {warnings:?}");
+    }
 }
 
 /// The brush art of a tile in mask art counts over a masked object that only the edge of a stamp
@@ -1915,10 +1947,13 @@ fn unwritable_clear_knockout_elements_in_masks_count_over_the_art_below_them() {
     let below = rect_node(Rect::new(10.0, 10.0, 30.0, 30.0), Color::BLACK);
     let mut see_through = below.clone();
     see_through.opacity = 0.5;
-    for (what, below) in [("opaque", below), ("see-through", see_through)] {
-        for (top, omitted) in [(20.0, true), (30.0, false), (50.0, false)] {
+    // Opacity can define the knockout shape: a clear element then knocks out nothing.
+    let cases = [("opaque", &below, false), ("see-through", &see_through, false), ("opaque under a clear shape", &below, true)];
+    for (what, below, by_opacity) in cases {
+        for (top, over) in [(20.0, true), (30.0, false), (50.0, false)] {
+            let omitted = over && !by_opacity;
             let mut hole = rect_node(Rect::new(-1e10, top, 90.0, 90.0), Color::BLACK);
-            hole.opacity = 0.0;
+            (hole.opacity, hole.knockout_shape) = (0.0, by_opacity);
             let mut knockout = Node::group(NodeId(0), vec![Arc::new(below.clone()), Arc::new(hole)]);
             knockout.knockout = vectorcraft_doc::Knockout::On;
             let (warnings, paths) = wide_mask_report(doc(100.0, 100.0), knockout);
