@@ -2852,20 +2852,19 @@ fn live_members_as_art(
         if generation_refused() {
             return None;
         }
+        // Outlining clipping type can move the members of its group, so this comes first.
+        if let Some(made) = art.children_mut().and_then(|ch| ch.first_mut()) {
+            distorted_image_extras_once(c, Arc::make_mut(made));
+        }
         outline_nested_text(docs.1, &mut art, false);
         if generation_refused() {
             return None;
         }
         let art = art.children_mut()?.pop()?;
-        let image = is_plain_distorted_image(c);
-        if !image && !vectorcraft_doc::live::is_live(c) {
+        if !vectorcraft_doc::live::is_live(c) {
             return Some(art);
         }
         let mut art = Arc::unwrap_or_clone(art);
-        // The groups in the art of a distorted image are copies of it that have its attributes too.
-        if image && c.extras().attrs.is_some() {
-            clear_attributes(&mut art);
-        }
         // A live object's own geometry effects can supply its attributes, and its clipping region can supply its text wrap.
         if art.extras().attrs != c.extras().attrs {
             art = with_attributes(art, c);
@@ -2886,6 +2885,33 @@ fn live_members_as_art(
         note_unexpanded_live_art();
     }
     rows
+}
+
+/// Give the art of each distorted image in `n` ([`is_plain_distorted_image`]), at any depth of its
+/// groups and layers, the image's attributes and text wrap options, and take them off the groups in
+/// that art, which are copies of the image that have them too. `art` is `n` evaluated by
+/// [`resolved`], with its members in the same places. What a live object holds stays as it is.
+fn distorted_image_extras_once(n: &Node, art: &mut Node) {
+    if is_plain_distorted_image(n) {
+        if art.is_distorted_image() {
+            return;
+        }
+        if n.extras().attrs.is_some() {
+            clear_attributes(art);
+            art.extras_mut().attrs = n.extras().attrs.clone();
+        }
+        art.take_text_wrap(n);
+        return;
+    }
+    if vectorcraft_doc::live::is_live(n) {
+        return;
+    }
+    let (Some(members), Some(made)) = (n.children(), art.children_mut()) else { return };
+    for (c, made) in members.iter().zip(made) {
+        if holds_drawn_live(c) {
+            distorted_image_extras_once(c, Arc::make_mut(made));
+        }
+    }
 }
 
 /// Report incomplete live art to inline placement and edits that require whole effects.

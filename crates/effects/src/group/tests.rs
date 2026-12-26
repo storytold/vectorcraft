@@ -3367,8 +3367,9 @@ fn other_distorted_images_stay_images_under_an_instances_effect() {
     assert!(outer_clip(&refused).is_distorted_image());
 }
 
-/// Under an instance's Offset Path, a distorted image that is a clipping path, or a member of one, keeps
-/// its URL and text wrap options once, on the art that takes its place.
+/// Under an instance's Offset Path, a distorted image that is a clipping path, or a member of one at any
+/// depth, keeps its URL and text wrap options once, on the art that takes its place. So does one in a
+/// group with an Offset Path of its own.
 #[test]
 fn a_distorted_image_that_clips_keeps_its_url_and_text_wrap_once() {
     let url = "https://example.com/";
@@ -3377,8 +3378,16 @@ fn a_distorted_image_that_clips_keeps_its_url_and_text_wrap_once() {
     image.edit_attrs(|a| a.url = url.into());
     image.extras_mut().wrap = Some(wrap);
     let member = Node::group(NodeId(23), vec![Arc::new(image.clone())]);
+    let offset = with_effect(member.clone(), offset_10());
+    let nested = with_effect(Node::group(NodeId(24), vec![Arc::new(member.clone())]), offset_10());
     let instance = with_effect(instance_of(6, "s"), offset_10());
-    for (what, grouped, clip) in [("a clipping path", false, image), ("a member of one", true, member)] {
+    let cases = [
+        ("a clipping path", 0, image),
+        ("a member of one", 1, member),
+        ("a member of a group with an effect", 1, offset),
+        ("a member of a group in a group with an effect", 2, nested),
+    ];
+    for (what, depth, clip) in cases {
         let art = drawn_instance_of(&clipped_by(clip), &instance);
         let mut images = 0;
         let mut urls = vec![];
@@ -3392,7 +3401,10 @@ fn a_distorted_image_that_clips_keeps_its_url_and_text_wrap_once() {
         assert_eq!(urls, [url], "{what}");
         assert_eq!(wraps, [wrap], "{what}");
         let clip = outer_clip(&art);
-        let place: &Node = if grouped { &clip.children().unwrap()[0] } else { &clip };
+        let mut place = &clip;
+        for _ in 0..depth {
+            place = &place.children().unwrap()[0];
+        }
         assert_eq!(place.url(), Some(url), "{what}");
         assert_eq!(place.extras().wrap, Some(wrap), "{what}");
     }
