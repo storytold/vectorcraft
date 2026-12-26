@@ -435,6 +435,7 @@ fn run_ui_part3(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
                 json!(on)
             })
         }
+        id if let Some(option) = super::grid_options::option(id) => super::grid_options::run(app, option, p),
         // The preference itself (File Handling › Save Changes to File Automatically), as
         // view.preciseCursors does. The web saves by downloading and makes no automatic saves.
         "file.saveToFileAutomatically" => {

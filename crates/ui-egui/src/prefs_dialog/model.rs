@@ -46,6 +46,10 @@ pub(super) fn language_choice(pref: &str, languages: Vec<Lang>) -> RowKind<'_> {
 /// The folder preferences, each shown as a path with Browse… where the host can pick a folder.
 const FOLDER_ROWS: [&str; 4] = ["fontsFolder", "pluginsFolder", "recoveryFolder", "templatesFolder"];
 
+/// The preferences that give every open document their grid when `prefs.set` names them. A reset that leaves one at its
+/// value is not applied, so documents keep the grid they were saved with.
+const GRID_SIZE_ROWS: [&str; 2] = ["gridlineEvery", "gridSubdivisions"];
+
 /// The pixel size every point-stored length field of this port uses.
 const PIXELS_PER_INCH: f64 = 72.0;
 
@@ -912,6 +916,7 @@ impl PreferencesDraft for Live<'_> {
             .filter(|(k, v)| {
                 self.w.edited(k)
                     && (!FOLDER_ROWS.contains(&k.as_str()) || current.get(k) != Some(v))
+                    && (!GRID_SIZE_ROWS.contains(&k.as_str()) || current.get(k).and_then(Value::as_f64) != v.as_f64())
                     && (k != "keyHoldDelay"
                         || self.w.explicitly_edited(k)
                         || current.get(k).and_then(Value::as_f64) == self.w.source.get::<Value>(k).as_ref().and_then(Value::as_f64))

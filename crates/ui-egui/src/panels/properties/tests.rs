@@ -627,6 +627,63 @@ fn global_edit_starting_closes_the_quick_action_options() {
     assert!(!panel.app().ui.properties_panel.global_edit_open && !panel.shows(&results), "the options stay closed once Global Edit stops");
 }
 
+/// More Options and the Global Edit Options close when the artwork is deselected or the Artboard tool is chosen, and stay
+/// closed when their buttons show again. The Global Edit Options also close for artwork that has no Global Edit.
+#[test]
+fn a_selections_popovers_close_when_their_buttons_are_gone() {
+    let mut app = new_app();
+    let path = rect(&mut app, 20.0, 20.0, 40.0, 40.0);
+    let text = app.run("text.create", json!({"x": 50, "y": 200, "text": "Hi"})).unwrap()["id"].clone();
+    let open = |panel: &Panel| {
+        let app = panel.app();
+        (app.ui.properties_panel.more_options_open, app.ui.properties_panel.global_edit_open)
+    };
+    app.run("select.set", json!({"ids": [path]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let set_open = |panel: &mut Panel| {
+        panel.app().ui.properties_panel.more_options_open = true;
+        panel.app().ui.properties_panel.global_edit_open = true;
+    };
+    set_open(&mut panel);
+    panel.app().run("select.none", json!({})).unwrap();
+    panel.frame();
+    assert_eq!(open(&panel), (false, false), "nothing is selected");
+    panel.app().run("select.set", json!({"ids": [path]})).unwrap();
+    set_open(&mut panel);
+    panel.app().select_tool("artboard");
+    panel.frame();
+    assert_eq!(open(&panel), (false, false), "the Artboard tool shows the artboard's sections");
+    panel.app().select_tool("selection");
+    panel.app().run("select.set", json!({"ids": [text]})).unwrap();
+    panel.app().ui.properties_panel.global_edit_open = true;
+    panel.frame();
+    assert!(!open(&panel).1, "type has no Global Edit");
+}
+
+/// The Quick Actions panel has a Global Edit Options popover of its own, which closes with that panel and not with
+/// Properties; closing Quick Actions leaves the popover of Properties open.
+#[test]
+fn global_edit_options_close_with_the_panel_they_are_in() {
+    let close = |app: &mut VectorcraftApp, panel: &str| {
+        app.run("window.panel.close", json!({"panel": panel})).unwrap();
+        close_hidden_popovers(app);
+        let state = &app.ui.properties_panel;
+        (state.global_edit_open, state.quick_actions_global_edit_open)
+    };
+    for (panel, left) in [("properties", (false, true)), (QUICK_ACTIONS_ID, (true, false))] {
+        let mut app = new_app();
+        app.run("window.panel", json!({"panel": QUICK_ACTIONS_ID})).unwrap();
+        app.run("window.panel.float", json!({"panel": QUICK_ACTIONS_ID})).unwrap();
+        app.run("window.panel.activate", json!({"panel": "properties"})).unwrap();
+        app.ui.properties_panel.global_edit_open = true;
+        app.ui.properties_panel.quick_actions_global_edit_open = true;
+        close_hidden_popovers(&mut app);
+        let state = &app.ui.properties_panel;
+        assert!(state.global_edit_open && state.quick_actions_global_edit_open, "both panels show");
+        assert_eq!(close(&mut app, panel), left, "{panel} closed");
+    }
+}
+
 /// The Global Edit Options are two groups, Match and On Artboards, and the Results line: the On Artboards caption is a
 /// stack gap below the Size option, and the Results line a stack gap below Include Objects On Canvas.
 #[test]

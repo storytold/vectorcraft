@@ -102,6 +102,31 @@ fn transparency_grid_preferences_preview_uses_the_draft_colors() {
     assert_eq!(prefs["transparencyGridColor2"], json!("#1e1e1e"));
 }
 
+/// Reset Preferences with the grid already at its default leaves an open document the grid it was saved with. A new
+/// size typed in the window replaces it.
+#[test]
+fn a_reset_that_keeps_the_grid_size_keeps_a_documents_own_grid() {
+    let mut a = app();
+    let default = a.session.prefs.grid();
+    a.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    a.run("prefs.set", json!({"values": {"gridlineEvery": 18, "gridSubdivisions": 3}})).unwrap();
+    let native = vectorcraft_format::save(&a.session.active().unwrap().doc, false);
+    a.run("prefs.set", json!({"values": {"gridlineEvery": default.spacing, "gridSubdivisions": default.subdivisions}})).unwrap();
+    a.run("document.open", json!({"name": "own.vectorcraft", "dataBase64": vectorcraft_format::base64_encode(&native)})).unwrap();
+    let grid = |a: &VectorcraftApp| {
+        let grid = &a.session.active().unwrap().doc.grid;
+        (grid.spacing, grid.subdivisions)
+    };
+    open(&mut a, Some("Guides & Grid"));
+    reset_preferences(&mut a, PromptChoice::Proceed);
+    confirm(&mut a).unwrap();
+    assert_eq!(grid(&a), (18.0, 3));
+    open(&mut a, Some("Guides & Grid"));
+    set_field(&mut a, "gridlineEvery", json!(50)).unwrap();
+    confirm(&mut a).unwrap();
+    assert_eq!(grid(&a), (50.0, default.subdivisions));
+}
+
 #[test]
 fn applying_a_reset_allows_a_later_explicit_document_units_edit() {
     use craft::ui::patterns::preferences::PreferencesDraft as _;
