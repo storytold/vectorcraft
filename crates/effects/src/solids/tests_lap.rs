@@ -11,7 +11,7 @@ const SEAM: f64 = 0.75;
 
 /// The face of surface `surface` with corners `page`, whose unrolled surface is the page.
 fn face(surface: usize, page: &[Point]) -> Face<'_> {
-    Face { surface, uv: page, page, outline: None }
+    Face { surface, uv: page, page, outline: None, highlighted: false }
 }
 
 fn edges_of(faces: &[Face<'_>]) -> Edges {
@@ -73,7 +73,8 @@ fn an_edge_between_surfaces_limits_the_lap() {
     let (left, right) = (corners(Rect::new(0.0, 0.0, 10.0, 10.0)), corners(Rect::new(10.0, 0.0, 20.0, 10.0)));
     let faces = [face(0, &left), face(1, &right)];
     let edges = edges_of(&faces);
-    for (seam, lap) in [(SEAM, SEAM / 2.0), (0.0, 0.0)] {
+    // Without a seam stroke, the art of the two still overlaps.
+    for (seam, lap) in [(SEAM, SEAM / 2.0), (0.0, UNDER_LAP)] {
         for reach in edges.reach(faces[0], seam) {
             assert_eq!(laps(&reach), [0.0, lap, 0.0, 0.0]);
         }
@@ -185,6 +186,61 @@ fn a_lap_stays_within_the_faces_on_either_side() {
 }
 
 #[test]
+fn art_under_a_highlight_reaches_as_far_as_the_highlight() {
+    let (left, right) = (corners(Rect::new(0.0, 0.0, 10.0, 10.0)), corners(Rect::new(10.0, 0.0, 20.0, 10.0)));
+    let edges = edges_of(&[face(0, &left), face(0, &right)]);
+    let of = edges.reach(Face { highlighted: true, ..face(0, &left) }, SEAM)[0].most();
+    assert!(near(of, SEAM / 2.0), "{of}");
+}
+
+#[test]
+fn a_lap_beside_a_face_in_two_pieces_stays_within_the_thinner_one() {
+    let (square, cell) = (corners(Rect::new(0.0, 0.0, 10.0, 10.0)), corners(Rect::new(10.0, 0.0, 20.0, 10.0)));
+    let outline = |r: Rect| PathData::from_bezpath(&r.to_path(0.1));
+    let (upper, thin) = (outline(Rect::new(10.0, 0.0, 20.0, 5.0)), outline(Rect::new(10.0, 5.0, 10.4, 10.0)));
+    // A rounding error below the upper piece.
+    let lower = outline(Rect::new(10.0, 5.0 + 5e-10, 20.0, 10.0));
+    // Twice its area over its perimeter.
+    for (other, want) in [(&thin, 4.0 / 10.8), (&lower, SEAM / 2.0 + SURFACE_LAP)] {
+        for pieces in [[&upper, other], [other, &upper]] {
+            let [a, b] = pieces.map(|outline| Face { outline: Some(outline), ..face(0, &cell) });
+            let of = edges_of(&[face(0, &square), a, b]).reach(face(0, &square), SEAM)[0].most();
+            assert!(near(of, want), "{of} {want}");
+        }
+    }
+}
+
+#[test]
+fn a_lap_goes_around_a_corner_no_farther_than_the_thinnest_face_there() {
+    let square = corners(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let right = corners(Rect::new(10.0, 0.0, 20.0, 10.0));
+    let below = corners(Rect::new(0.0, 10.0, 10.0, 20.0));
+    // It ends 0.28 from the corner, less than the seam stroke goes.
+    let thin = [(10.0, 10.0), (10.4, 10.0), (10.0, 10.4)].map(Point::from);
+    let edges = edges_of(&[face(0, &square), face(0, &right), face(0, &below), face(0, &thin)]);
+    let grown = edges.reach(face(0, &square), SEAM)[0].page.clone().unwrap();
+    let past = |p: &Point| ((p.x - 10.0) + (p.y - 10.0)) / 2f64.sqrt();
+    assert!(near(grown.iter().map(past).fold(0.0, f64::max), SEAM / 2.0), "{grown:?}");
+    assert!(near(grown.iter().map(|p| p.x).fold(0.0, f64::max), 10.0 + SEAM / 2.0 + SURFACE_LAP), "{grown:?}");
+}
+
+#[test]
+fn the_triangles_of_a_face_that_is_not_convex_reach_past_its_edges_and_its_diagonal() {
+    let page = [(0.0, 0.0), (10.0, 0.0), (4.0, 4.0), (0.0, 10.0)].map(Point::from);
+    let above = corners(Rect::new(0.0, -10.0, 10.0, 0.0));
+    let [reach, _] = edges_of(&[face(0, &page), face(0, &above)]).reach(face(0, &page), SEAM);
+    assert!(reach.page.is_none());
+    let lap = SEAM / 2.0 + SURFACE_LAP;
+    let first = reach.triangle(&page[..3], [0, 1, 2], 4, 0.0).unwrap();
+    assert!(near(first.iter().map(|p| p.y).fold(0.0, f64::min), -lap), "{first:?}");
+    // The diagonal runs along x = y, and this triangle lies below it.
+    let second = reach.triangle(&[page[0], page[2], page[3]], [0, 2, 3], 4, 0.5).unwrap();
+    let across = second.iter().map(|p| (p.x - p.y) / 2f64.sqrt()).fold(0.0, f64::max);
+    assert!(near(across, 0.5), "{second:?}");
+    assert!(reach.triangle(&[page[0], page[2], page[3]], [0, 2, 3], 4, 0.0).is_none());
+}
+
+#[test]
 fn a_face_as_wide_as_it_is_tall_reaches_half_its_width() {
     // Twice its area over its perimeter is 0.8, half its width.
     let page = |x: f64| corners(Rect::new(x, 0.0, x + 1.6, 1.6));
@@ -244,7 +300,7 @@ fn the_width_of_a_face_past_a_long_arc_is_that_of_the_ring() {
     // A third of a ring 5 wide. The chords of its two arcs are 2.5 apart.
     let (x, s) = (8.660254037844386, 4.330127018922193);
     let page = [(-x, 5.0), (x, 5.0), (s, 2.5), (-s, 2.5)].map(Point::from);
-    let outline = format!("M{} 5A10 10 0 0 1 {x} 5L{s} 2.5A5 5 0 0 0 {} 2.5Z", -x, -s);
+    let outline = format!("M{} 5A10 10 0 0 0 {x} 5L{s} 2.5A5 5 0 0 1 {} 2.5Z", -x, -s);
     let outline = PathData::from_bezpath(&BezPath::from_svg(&outline).unwrap());
     let own = Edges::of(Face { outline: Some(&outline), ..face(0, &page) }, 0, 10.0, 1.0).unwrap().1;
     assert!(own.curve.is_some());

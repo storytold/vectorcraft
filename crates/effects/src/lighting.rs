@@ -197,6 +197,11 @@ pub(crate) fn highlight_over(
     Some(vectorcraft_doc::Node::path(id, shape, vectorcraft_doc::Appearance { items, ..Default::default() }))
 }
 
+/// Does `highlight` put any light over a face?
+pub(crate) fn shows_highlight(highlight: Option<vectorcraft_three_d::Highlight>) -> bool {
+    highlight.is_some_and(|h| !highlight_fills(h).is_empty())
+}
+
 /// How far, in points, a curved face's flattened outline may stray from its curves when
 /// [`curved_seamed_fill`] tests it.
 const HIGHLIGHT_FLATNESS: f64 = 0.05;

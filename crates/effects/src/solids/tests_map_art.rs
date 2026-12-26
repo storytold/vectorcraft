@@ -16,10 +16,10 @@ fn a_collapsed_cells_window_keeps_the_lap_on_its_shared_edge() {
     let [a, b, c, d, e] = [(10.0, 10.0), (0.0, 0.0), (10.0, 0.0), (20.0, 0.0), (20.0, 10.0)].map(Point::from);
     let cell = MapCell { surface: 0, page: vec![a, b, c, a], uv: vec![a, b, c, a] };
     let page = [c, d, e, a];
-    let face = lap::Face { surface: 0, uv: &cell.uv, page: &cell.page, outline: None };
+    let face = lap::Face { surface: 0, uv: &cell.uv, page: &cell.page, outline: None, highlighted: false };
     let mut edges = lap::Edges::default();
     edges.add(face);
-    edges.add(lap::Face { surface: 0, uv: &page, page: &page, outline: None });
+    edges.add(lap::Face { surface: 0, uv: &page, page: &page, outline: None, highlighted: false });
     let [alone, _] = edges.reach(face, 0.75);
     // The shared edge runs from c to the second copy of a and moves right by 0.375 + 0.5.
     for window in [[a, b, c], [c, b, a]] {
@@ -302,10 +302,10 @@ fn art_on_a_facet_whose_curved_edge_bows_out_covers_the_whole_facet() {
     let uv = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].map(Point::from);
     let neighbor = [(-8.0, 0.0), (0.0, 0.0), (0.0, 8.0), (-8.0, 8.0)].map(Point::from);
     let outline = PathData::from_bezpath(&BezPath::from_svg("M0 0H5V3L0 8Z").unwrap());
-    let face = lap::Face { surface: 0, page: &page, uv: &uv, outline: Some(&outline) };
+    let face = lap::Face { surface: 0, page: &page, uv: &uv, outline: Some(&outline), highlighted: false };
     let mut edges = lap::Edges::default();
     edges.add(face);
-    edges.add(lap::Face { surface: 1, page: &neighbor, uv: &neighbor, outline: None });
+    edges.add(lap::Face { surface: 1, page: &neighbor, uv: &neighbor, outline: None, highlighted: false });
     // Half the seam is 0.875. Growing for that lap crosses the map's horizon.
     let reaching = edges.reach(face, 1.75);
     assert_eq!(reaching[0].most(), 0.875);
@@ -420,12 +420,12 @@ fn a_bridged_part_still_draws_when_the_sweep_budget_is_nearly_used() {
         assert_eq!(budget.cuts, 2 + 8);
     }
 
-    let face = lap::Face { surface: 0, uv: &cell.uv, page: &cell.page, outline: None };
+    let face = lap::Face { surface: 0, uv: &cell.uv, page: &cell.page, outline: None, highlighted: false };
     let neighbor = corners(Rect::new(10.0, 0.0, 20.0, 10.0));
     let partial = PathData::from_bezpath(&Rect::new(10.0, 0.0, 20.0, 2.0).to_path(0.1));
     let mut edges = lap::Edges::default();
     edges.add(face);
-    edges.add(lap::Face { surface: 0, uv: &neighbor, page: &neighbor, outline: Some(&partial) });
+    edges.add(lap::Face { surface: 0, uv: &neighbor, page: &neighbor, outline: Some(&partial), highlighted: false });
     let reaching = edges.reach(face, 0.75);
     let rim = lap::with_strips(None, &cell.page, &reaching[0]).unwrap();
     let steps = (8 + anchors(&rim)).pow(2);

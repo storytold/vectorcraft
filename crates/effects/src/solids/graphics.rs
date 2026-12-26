@@ -1042,6 +1042,8 @@ pub(crate) trait SurfaceFace {
     fn curved(&self) -> Option<Cow<'_, PathData>>;
     /// The width of the stroke the face is drawn with over the seams between it and its neighbors.
     fn seam(&self) -> f64;
+    /// The material's highlight over the face and the parts on it.
+    fn highlight(&self) -> Option<vectorcraft_three_d::Highlight>;
     fn rgb_light(&self) -> Option<vectorcraft_three_d::RgbGradient>;
     fn light(&self) -> [f64; 3];
     fn outline_path(&self) -> PathData;
@@ -1050,6 +1052,9 @@ pub(crate) trait SurfaceFace {
 impl SurfaceFace for vectorcraft_three_d::Face {
     fn seam(&self) -> f64 {
         crate::revolve::SEAM_WIDTH
+    }
+    fn highlight(&self) -> Option<vectorcraft_three_d::Highlight> {
+        self.highlight
     }
     fn outer_cell(&self) -> Option<&vectorcraft_three_d::SurfaceCell> {
         self.surface.as_ref().filter(|c| c.outward && !self.cap)
@@ -1072,6 +1077,9 @@ impl SurfaceFace for vectorcraft_three_d::Face {
 impl SurfaceFace for Facet {
     fn seam(&self) -> f64 {
         super::seam_width(self)
+    }
+    fn highlight(&self) -> Option<vectorcraft_three_d::Highlight> {
+        self.highlight
     }
     fn outer_cell(&self) -> Option<&vectorcraft_three_d::SurfaceCell> {
         self.surface.as_ref().filter(|c| c.outward)
@@ -1104,6 +1112,9 @@ pub(crate) struct OnFace<'a> {
 impl SurfaceFace for OnFace<'_> {
     fn seam(&self) -> f64 {
         super::seam_width(self.facet)
+    }
+    fn highlight(&self) -> Option<vectorcraft_three_d::Highlight> {
+        self.facet.highlight
     }
     fn outer_cell(&self) -> Option<&vectorcraft_three_d::SurfaceCell> {
         self.facet.surface.as_ref().filter(|c| c.outward && self.facet.membrane == Some(self.face))
@@ -1177,7 +1188,7 @@ pub(crate) fn surface_parts<F: SurfaceFace>(
     let mut edges = lap::Edges::default();
     for face in faces {
         if let Some(cell) = drawn_cell(face) {
-            edges.add(lap::Face { surface: 0, uv: &cell.uv, page: &cell.page, outline: face.curved().as_deref() });
+            edges.add(lap::Face { surface: 0, uv: &cell.uv, page: &cell.page, outline: face.curved().as_deref(), highlighted: false });
         }
     }
     for (face, parts) in faces.iter().zip(out.iter_mut()) {
@@ -1185,7 +1196,8 @@ pub(crate) fn surface_parts<F: SurfaceFace>(
         let triangles: &[[usize; 3]] = if cell.uv.len() == 3 { &[[0, 1, 2]] } else { &[[0, 1, 2], [0, 2, 3]] };
         let curved = face.curved();
         // How far an opaque part reaches, and one under clear art.
-        let reaching = edges.reach(lap::Face { surface: 0, uv: &cell.uv, page: &cell.page, outline: curved.as_deref() }, face.seam());
+        let highlighted = crate::lighting::shows_highlight(face.highlight());
+        let reaching = edges.reach(lap::Face { surface: 0, uv: &cell.uv, page: &cell.page, outline: curved.as_deref(), highlighted }, face.seam());
         let mut mapped = triangles.iter().filter_map(|corners| {
             let pick = |of: &[Point]| corners.iter().map(|k| of.get(*k).copied()).collect::<Option<Vec<Point>>>();
             let (uv, page) = (pick(&cell.uv)?, pick(&cell.page)?);
@@ -1209,10 +1221,12 @@ pub(crate) fn surface_parts<F: SurfaceFace>(
             // diagonal, and the second triangle's reach past it, over the first one's.
             let past = |lap: f64| if half > 0 { lap.min(lap::thickness(&page) / 2.0) } else { 0.0 };
             let windows = reaching.each_ref().map(|reach| {
-                let part = reach.page.as_ref().filter(|_| curved.is_none()).map(|face| match diagonal {
-                    Some(line) => lap::beside(face, lap::moved(line, past(reach.diagonal))),
-                    None => face.clone(),
-                });
+                let part = match (&reach.page, diagonal) {
+                    _ if curved.is_some() => None,
+                    (Some(face), Some(line)) => Some(lap::beside(face, lap::moved(line, past(reach.diagonal)))),
+                    (Some(face), None) => Some(face.clone()),
+                    (None, _) => reach.triangle(&page, *corners, cell.page.len(), past(reach.diagonal)),
+                };
                 let back = map.inverse();
                 let mut lapped: Vec<Point> = part.into_iter().flatten().map(|p| back * p).collect();
                 if lap::turn(&lapped) < 0.0 {

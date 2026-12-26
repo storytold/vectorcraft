@@ -291,7 +291,14 @@ impl<'a> MapArt<'a> {
                     let mut edges = lap::Edges::default();
                     for f in facets.iter().filter(|f| !f.away && f.end.is_none()) {
                         if let Some(cell) = f.cell.as_deref() {
-                            edges.add(lap::Face { surface: cell.surface, uv: &cell.uv, page: &cell.page, outline: own_outline(f, cell).as_ref() });
+                            let outline = own_outline(f, cell);
+                            edges.add(lap::Face {
+                                surface: cell.surface,
+                                uv: &cell.uv,
+                                page: &cell.page,
+                                outline: outline.as_ref(),
+                                highlighted: false,
+                            });
                         }
                     }
                     edges
@@ -299,7 +306,9 @@ impl<'a> MapArt<'a> {
                 let outline = own_outline(f, cell);
                 // Without the facets drawn, no seam of theirs covers the art.
                 let seam = if self.invisible { 0.0 } else { crate::solids::seam_width(f) };
-                let reaching = edges.reach(lap::Face { surface: cell.surface, uv: &cell.uv, page: &cell.page, outline: outline.as_ref() }, seam);
+                let highlighted = !self.invisible && crate::lighting::shows_highlight(f.highlight);
+                let own = lap::Face { surface: cell.surface, uv: &cell.uv, page: &cell.page, outline: outline.as_ref(), highlighted };
+                let reaching = edges.reach(own, seam);
                 parts.extend(cell_art(id, pieces, (cell, &reaching), f, &recolor, budget, copies)?);
             }
         }

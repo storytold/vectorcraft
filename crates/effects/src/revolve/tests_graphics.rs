@@ -583,8 +583,8 @@ fn surface_cells_use_their_outlines_and_valid_lapped_windows() {
         ([a, a, b, c], false, "Layers", 0.375),
         ([a, b, c, a], true, "Layers", 0.375),
         ([a, thin, c, a], true, "Opaque", 0.375),
-        // The shared edge can move, but the quad stays concave at the notch.
-        ([c, a, notch, b], false, "Opaque", 0.0),
+        // The quad is concave at the notch, so each of its two triangles moves its own edges.
+        ([c, a, notch, b], false, "Opaque", 0.875),
     ] {
         let graphics = crate::solids::mapped_graphics(&json!({"graphics": [{"symbol": symbol}]}));
         let outline = curved.then(|| {

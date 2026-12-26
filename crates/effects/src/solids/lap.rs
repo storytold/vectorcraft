@@ -47,6 +47,8 @@ pub(super) struct Face<'a> {
     pub(super) uv: &'a [Point],
     pub(super) page: &'a [Point],
     pub(super) outline: Option<&'a PathData>,
+    /// Whether a material's highlight lies over the face, its seam stroke and the art on it.
+    pub(super) highlighted: bool,
 }
 
 impl Face<'_> {
@@ -250,7 +252,9 @@ impl Edges {
     /// seam capped by how thick the faces beyond the edge are. Where the neighbor draws in, the lap
     /// leaves at least half the edge. Under translucent art and across an unrolled cut, the lap is
     /// at most the greater of half the seam and [`UNDER_LAP`]. Between surfaces it is at most half
-    /// the seam. A partial shared span laps at most [`MAX_PARTIAL_LAP`].
+    /// the seam, or [`UNDER_LAP`] without one. On a highlighted face it is at most half the seam,
+    /// as far as the highlight goes. Beside several faces the least lap applies. A partial shared
+    /// span laps at most [`MAX_PARTIAL_LAP`].
     pub(super) fn reach(&self, face: Face<'_>, seam: f64) -> [Reach; 2] {
         let winding = turn(face.page);
         let sign = winding.signum();
@@ -268,7 +272,7 @@ impl Edges {
                     return (Past::default(), vec![]);
                 };
                 let mut shared = vec![];
-                let mut other = None;
+                let mut others: Vec<&Beside> = vec![];
                 let mut cut = false;
                 let mut between_surfaces = false;
                 for neighbor in self.edges.get(&edge).into_iter().flatten().filter(|b| b.side != own.side && same_run(&own.curve, &b.curve)) {
@@ -279,21 +283,28 @@ impl Edges {
                             let (start, end) = (a.max(c), b.min(d));
                             if end > start {
                                 shared.push([start, end]);
-                                other.get_or_insert(neighbor);
+                                if !others.last().is_some_and(|last| std::ptr::eq(*last, neighbor)) {
+                                    others.push(neighbor);
+                                }
                                 between_surfaces |= own.surface != neighbor.surface;
                                 cut |= own.uv != neighbor.uv;
                             }
                         }
                     }
                 }
-                let Some(other) = other else { return (Past::default(), vec![]) };
+                // The faces at the two ends of the edge, of those beside it.
+                let start = |b: &&&Beside| b.spans.first().map_or(1.0, |s| s[0]);
+                let end = |b: &&&Beside| b.spans.last().map_or(0.0, |s| s[1]);
+                let first = others.iter().min_by(|a, b| start(a).total_cmp(&start(b)));
+                let last = others.iter().min_by(|a, b| end(b).total_cmp(&end(a)));
+                let Some((first, last)) = first.zip(last) else { return (Past::default(), vec![]) };
                 let (a, b) = edge;
                 let mut around = [a, b].map(|p| self.corners.get(&p).map_or(0.0, |c| c.clear));
                 let mut limits = [a, b].map(|p| {
                     let angle = self.corners.get(&p).map_or(0.0, |c| c.angle);
                     (angle < std::f64::consts::TAU - 1e-3).then_some(seam / 2.0)
                 });
-                let mut ends = other.ends;
+                let mut ends = [first.ends[0], last.ends[1]];
                 // From the start of this edge to its end.
                 if corner(*from) != a {
                     ends.reverse();
@@ -308,12 +319,15 @@ impl Edges {
                 // How far the face beside draws in at the open ends, for each point across it.
                 let open = ends.into_iter().zip(limits).map(|(v, limit)| v.filter(|_| limit.is_some()));
                 let cutback: f64 = open.zip([-along, along]).filter_map(|(v, along)| v.map(|v| (-slope(v, along, out)).max(0.0))).sum();
-                let floor = self.room(edge, other, seam / 2.0, false);
-                let lap = (seam / 2.0 + SURFACE_LAP).min(own.half).min(other.across);
-                let lap = self.room(edge, other, lap, true).max(floor);
+                let most = (seam / 2.0 + if face.highlighted { 0.0 } else { SURFACE_LAP }).min(own.half);
+                let within = |other: &&Beside| {
+                    let floor = self.room(edge, other, seam / 2.0, false);
+                    self.room(edge, other, most.min(other.across), true).max(floor)
+                };
+                let lap = others.iter().map(within).fold(f64::INFINITY, f64::min);
                 let lap = if cutback > 0.0 { lap.min(length / 2.0 / cutback) } else { lap };
                 let lap = if between_surfaces {
-                    lap.min(seam / 2.0)
+                    lap.min(if seam > 0.0 { seam / 2.0 } else { UNDER_LAP })
                 } else if cut {
                     lap.min(under)
                 } else {
@@ -402,6 +416,21 @@ impl Reach {
         straight.chain(curved.map(|(_, past)| past.lap)).reduce(f64::min).unwrap_or(0.0)
     }
 
+    /// The triangle `page` of a face with `n` corners that cannot be moved out as a whole, by the
+    /// laps of the edges it has of the face, whose corners `corners` it has, and by `diagonal` past
+    /// its other edges. `None` when nothing moves. An edge shared in part stays.
+    pub(super) fn triangle(&self, page: &[Point], corners: [usize; 3], n: usize, diagonal: f64) -> Option<Vec<Point>> {
+        let [a, b, c] = corners;
+        let past = [(a, b), (b, c), (c, a)].map(|(from, to)| {
+            if (from + 1) % n != to {
+                return Past { lap: diagonal, ..Past::default() };
+            }
+            let whole = self.partial.get(from).is_none_or(Vec::is_empty);
+            self.past.get(from).filter(|_| whole).copied().unwrap_or_default()
+        });
+        lapped(page, &past)
+    }
+
     /// Clip a region to the open corners of its face.
     pub(super) fn clip_corners(&self, region: Vec<Point>, face: &[Point]) -> Vec<Point> {
         clip_corners(region, moved_edges(face, &self.past, turn(face).signum()))
@@ -418,19 +447,27 @@ fn moved_edges<'a>(page: &'a [Point], past: &'a [Past], sign: f64) -> impl Itera
     })
 }
 
-/// Clip the grown polygon at open corners where both edges move.
+/// Clip the grown polygon at corners where both edges move: at the seam where the corner is open,
+/// and within the faces around it where it is not.
 fn clip_corners(mut grown: Vec<Point>, edges: impl Iterator<Item = Moved> + Clone) -> Vec<Point> {
     for (e1, e2) in edges.clone().zip(edges.cycle().skip(1)) {
-        if e1.past.lap > 0.0
-            && e2.past.lap > 0.0
-            && e1.along.cross(e2.along).abs() >= 1e-9
-            && let Some(limit) = e1.past.limits[1].zip(e2.past.limits[0]).map(|(a, b)| a.min(b))
-        {
-            // Equal distances along the unit normals have the same projection onto their sum.
-            let out = e1.out + e2.out;
-            let offset = (e1.out * limit).dot(out);
-            grown = clip_side(&grown, |p| offset - (p - e1.to).dot(out));
+        if e1.past.lap <= 0.0 || e2.past.lap <= 0.0 || e1.along.cross(e2.along).abs() < 1e-9 {
+            continue;
         }
+        let out = e1.out + e2.out;
+        let offset = if let Some(limit) = e1.past.limits[1].zip(e2.past.limits[0]).map(|(a, b)| a.min(b)) {
+            // Equal distances along the unit normals have the same projection onto their sum.
+            (e1.out * limit).dot(out)
+        } else {
+            // Faces surround the corner. The stroke goes around it, and the art no farther past the
+            // corner than the thinnest of them goes on.
+            let clear = e1.past.around[1].min(e2.past.around[0]);
+            if clear <= 0.0 {
+                continue;
+            }
+            clear.max(e1.past.seam / 2.0) * out.hypot()
+        };
+        grown = clip_side(&grown, |p| offset - (p - e1.to).dot(out));
     }
     grown
 }
@@ -570,7 +607,7 @@ fn covers(mut spans: Vec<Span>, own: &[Span]) -> bool {
 fn merge_spans(mut spans: Vec<Span>) -> Vec<Span> {
     spans.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
     spans.dedup_by(|next, prev| {
-        if next[0] <= prev[1] {
+        if next[0] <= prev[1] + EDGE_TOLERANCE {
             prev[1] = prev[1].max(next[1]);
             true
         } else {
