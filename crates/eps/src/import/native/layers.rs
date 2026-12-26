@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use vectorcraft_doc::cancel;
 
@@ -803,11 +803,12 @@ fn use_variables(data: &[u8], doc: &mut Document, warnings: &mut Vec<String>, na
 /// of the palette of its editing data `data` in place of the default ones, as [`build`] gives a
 /// document read from the layers. The spot and pattern swatches of the PDF part's art that the
 /// palette doesn't have follow the palette's swatches, and a spot swatch that the palette has as a
-/// plain color stays a spot swatch when the header lists it ([`ai::listed_inks`]). The patterns
-/// that the editing data defines come in for the palette's pattern swatches, with the images they
-/// show; one whose name a pattern of the PDF part already has takes a free variant of it ([`ai::palette`]). Left as
-/// it is when the palette is empty. Whether the palette's swatches came in. `names` reads the
-/// palette's names and keeps the notes on those the swatches take.
+/// plain color stays a spot swatch when the header lists it ([`ai::listed_inks`]). When the header
+/// lists inks we don't read, one it doesn't list comes in beside the plain color, which takes a free
+/// name. The patterns that the editing data defines come in for the palette's pattern swatches, with
+/// the images they show; one whose name a pattern of the PDF part already has takes a free variant of
+/// it ([`ai::palette`]). Left as it is when the palette is empty. Whether the palette's swatches came
+/// in. `names` reads the palette's names and keeps the notes on those the swatches take.
 fn use_palette(data: &[u8], doc: &mut Document, names: &mut ai::Names) -> bool {
     let Some(ai::PaletteSwatches { mut swatches, mut groups, patterns, images }) = ai::palette(data, &doc.patterns, doc.color_mode, names) else {
         return false;
@@ -831,16 +832,31 @@ fn use_palette(data: &[u8], doc: &mut Document, names: &mut ai::Names) -> bool {
         .filter(|s| !s.spot && !s.global && matches!(s.paint, vectorcraft_color::Paint::Solid { .. }))
         .filter_map(|s| Some((*inks.get(s.name.as_str())?, s)))
         .collect();
+    // The art's inks that a plain swatch of their name may be or not: it may be one the header left
+    // out, or a process color whose name the page's writer gave another ink.
+    let mut unlisted = BTreeMap::new();
     if !plain.is_empty() {
-        let listed = ai::listed_inks(data, names.encoding);
+        let (listed, all) = ai::listed_inks(data, names.encoding);
         for (ink, swatch) in plain {
             if listed.contains(&ink.name) {
                 swatch.clone_from(ink);
+            } else if !all {
+                unlisted.entry(ink.name.clone()).or_insert_with(|| ink.clone());
             }
         }
     }
     swatches.extend(art);
     (doc.swatches, doc.swatch_groups) = (swatches.into(), groups.into());
+    if !unlisted.is_empty() {
+        let mut free = doc.free_swatch_names();
+        let renamed: HashMap<String, String> = unlisted.keys().map(|name| (name.clone(), free.take(name))).collect();
+        for swatch in doc.swatches.iter_mut().chain(doc.swatch_groups.iter_mut().flat_map(|g| &mut g.swatches)) {
+            if let Some(name) = renamed.get(&swatch.name) {
+                swatch.name.clone_from(name);
+            }
+        }
+        doc.swatches.extend(unlisted.into_values());
+    }
     true
 }
 
