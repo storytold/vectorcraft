@@ -688,7 +688,7 @@ fn a_run_away_from_the_list_hands_in_the_loaded_faces_that_match_with_the_instal
     );
     let loaded: Vec<_> = db.loaded_faces().into_iter().filter(|f| f.family == "Retype Loaded List").collect();
     let search = super::RetypeSearch {
-        images: None,
+        work: None,
         command: "type.retypeFonts",
         doc: 1,
         shapes: whole(glyphs(&db, "Rx")),
@@ -842,6 +842,248 @@ fn a_run_away_from_the_command_loads_the_faces_it_finds() {
 }
 
 #[test]
+fn united_letters_read_after_a_run_away_from_the_command() {
+    let db = FontDb::with_font_dirs(vec![]);
+    let ink = super::super::touching::tests::touching("do", 36.0);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+    let id = s.execute("path.create", &json!({"d": ink.to_svg()})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [id], "none": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    for (cmd, key) in [("type.retypeFonts", "shapes"), ("type.retype", "texts")] {
+        let run = super::RetypeRun::prepare(&s, cmd, &json!({})).unwrap().expect("the shape matches no glyph, so the installed fonts are searched");
+        run.run_in(&db).unwrap().hand_in(&mut s);
+        let r = s.execute(cmd, run.params()).unwrap();
+        assert_eq!(r[key], if key == "shapes" { json!(2) } else { json!(["d", "o"]) }, "{cmd}: {r}");
+        assert_eq!(r["installed"], json!({"read": 0, "skipped": 0}), "{cmd} takes what the run found: {r}");
+    }
+}
+
+/// A document with one selected object that shows "do" with its letters overlapping: an outline of one
+/// contour, or with `image` that outline as a placed image.
+fn joined_letters(image: bool) -> Session {
+    let ink = super::super::touching::tests::touching("do", 36.0);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+    let id = s.execute("path.create", &json!({"d": ink.to_svg()})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [id], "color": "#000000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [id], "none": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    if image {
+        s.execute("object.rasterize", &json!({"ppi": 288, "background": "white", "padding": 4})).unwrap();
+    }
+    s
+}
+
+/// The commands that read letters apart.
+const READERS: [&str; 3] = ["type.retype", "type.retypeFonts", "type.retypeScan"];
+
+/// The run of `cmd` with `params` away from the command, without a search of the installed fonts, whose
+/// files differ from one computer to the next.
+fn run_in_loaded_fonts(s: &Session, cmd: &str, params: &serde_json::Value) -> super::RetypeRun {
+    let mut run = super::RetypeRun::prepare(s, cmd, params).unwrap().unwrap();
+    std::sync::Arc::get_mut(&mut run.search).unwrap().work.as_mut().unwrap().installed = false;
+    run
+}
+
+/// What `run` gives, and how many times it reads letters that touch, are united or are in another ink on
+/// this thread.
+fn readings<R>(run: impl FnOnce() -> R) -> (R, usize) {
+    let count = std::rc::Rc::new(std::cell::Cell::new(0));
+    let seen = count.clone();
+    super::super::ON_READ.with(|hook| *hook.borrow_mut() = Some(Box::new(move || seen.set(seen.get() + 1))));
+    let r = run();
+    super::super::ON_READ.with(|hook| *hook.borrow_mut() = None);
+    (r, count.get())
+}
+
+#[test]
+fn letters_read_by_a_run_are_not_read_again_by_the_command() {
+    // Other threads change no fonts between a run and its command.
+    let _steady = vectorcraft_text::test_fonts::steady_fonts(FontDb::global());
+    for image in [false, true] {
+        for cmd in READERS {
+            let (mut here, mut away) = (joined_letters(image), joined_letters(image));
+            let at_once = json!({"installed": false});
+            let (expected, read) = readings(|| here.execute(cmd, &at_once).unwrap());
+            assert!(read > 0, "{cmd}, image {image}: without a run the command reads the letters");
+            let run = run_in_loaded_fonts(&away, cmd, &json!({}));
+            let (found, read) = readings(|| run.search().run().unwrap());
+            assert!(read > 0, "{cmd}, image {image}: the run reads the letters");
+            assert!(found.fonts_current(), "{cmd}, image {image}");
+            assert!(run.current(&away), "{cmd}, image {image}: the run changes no document");
+            found.hand_in(&mut away);
+            let (result, read) = readings(|| away.execute(cmd, run.params()).unwrap());
+            assert_eq!(read, 0, "{cmd}, image {image}: the command takes the letters read");
+            assert_eq!(result, expected, "{cmd}, image {image}");
+            assert!(away.retype_hand_off.is_none(), "{cmd}, image {image}: used once");
+            if cmd == "type.retype" {
+                let texts: String = result["texts"].as_array().unwrap().iter().map(|t| t.as_str().unwrap()).collect();
+                assert_eq!(texts, "do", "image {image}: {result}");
+            } else {
+                assert_eq!(result["shapes"], json!(2), "{cmd}, image {image}: {result}");
+            }
+        }
+    }
+}
+
+#[test]
+fn lines_past_the_standard_canvas_limit_join_in_the_worker() {
+    let _steady = vectorcraft_text::test_fonts::steady_fonts(FontDb::global());
+    let text = "First line\nSecond one";
+    // Two lines of outlined type, each letter an outline of its own, past the limit of a standard canvas.
+    let far_lines = || {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 400, "canvas": "infinite"})).unwrap();
+        let type_params = json!({"x": 40, "y": 100, "text": text, "size": 24, "font": "Source Sans 3", "style": "Regular"});
+        let id = s.execute("text.create", &type_params).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let group = s.execute("type.createOutlines", &json!({})).unwrap()["ids"][0].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [group]})).unwrap();
+        s.execute("object.move", &json!({"dx": crate::MAX_COORD, "dy": 0})).unwrap();
+        s
+    };
+    let (mut here, mut away) = (far_lines(), far_lines());
+    let params = json!({"installed": false});
+    let (expected, read) = readings(|| here.execute("type.retype", &params).unwrap());
+    assert!(read > 0, "without a run the command looks for letters to read");
+    assert_eq!(expected["texts"], json!([text]), "{expected}");
+    let run = run_in_loaded_fonts(&away, "type.retype", &json!({}));
+    // The limit decides whether these lines join: the standard one keeps them apart.
+    let work = run.search.work.as_ref().unwrap();
+    let texts_within = |limit: f64| -> Vec<String> {
+        let _limit = vectorcraft_doc::canvas::CoordLimit::set(limit);
+        let matches = work.matches(FontDb::global(), work.pieces().unwrap(), None, super::Installed::default()).unwrap();
+        let super::Matches::Type(retyped) = matches else { panic!("type.retype sets type") };
+        retyped.lines.iter().map(|l| l.text.clone()).collect()
+    };
+    assert_eq!(texts_within(crate::MAX_COORD), ["First line", "Second one"]);
+    assert_eq!(texts_within(work.content.coord_limit()), [text]);
+    // The run takes the document's limit, and leaves this thread's as it was.
+    assert_eq!(crate::coord_limit(), crate::MAX_COORD);
+    let found = run.search().run().unwrap();
+    assert_eq!(crate::coord_limit(), crate::MAX_COORD);
+    assert!(found.fonts_current());
+    found.hand_in(&mut away);
+    let (result, read) = readings(|| away.execute("type.retype", run.params()).unwrap());
+    assert_eq!(read, 0, "the command uses the handed-in matches");
+    assert_eq!(result, expected);
+}
+
+#[test]
+fn a_cancel_while_letters_are_read_hands_nothing_over() {
+    for image in [false, true] {
+        for cmd in READERS {
+            let s = joined_letters(image);
+            let (before, undos) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+            let run = run_in_loaded_fonts(&s, cmd, &json!({}));
+            let token = vectorcraft_doc::cancel::CancelToken::new();
+            let stop = token.clone();
+            super::super::ON_READ.with(|hook| *hook.borrow_mut() = Some(Box::new(move || stop.cancel())));
+            let r = vectorcraft_doc::cancel::scope(&token, None, || run.search().run());
+            super::super::ON_READ.with(|hook| *hook.borrow_mut() = None);
+            assert!(token.is_cancelled(), "{cmd}, image {image}: the run reads the letters");
+            assert!(matches!(r, Err(crate::EngineError::Cancelled)), "{cmd}, image {image}");
+            assert_eq!(s.doc().unwrap().doc, before, "{cmd}, image {image}");
+            assert_eq!(s.doc().unwrap().history.undo.len(), undos, "{cmd}, image {image}: no undo step");
+        }
+    }
+}
+
+#[test]
+fn letters_read_for_other_content_or_params_are_read_again() {
+    // Other threads change no fonts between the two results compared.
+    let _steady = vectorcraft_text::test_fonts::steady_fonts(FontDb::global());
+    let cases = [
+        ("content", "type.retype", json!({"installed": false})),
+        ("tolerance", "type.retype", json!({"installed": false, "tolerance": 0.02})),
+        ("fonts", "type.retype", json!({"installed": false, "fonts": ["Source Sans 3"]})),
+        ("content", "type.retypeFonts", json!({"installed": false})),
+        ("script", "type.retypeFonts", json!({"installed": false, "script": "roman"})),
+        ("area", "type.retypeScan", json!({"installed": false, "area": [-50, -50, 150, 50]})),
+    ];
+    for (change, cmd, params) in cases {
+        let (mut fresh, mut handed) = (joined_letters(false), joined_letters(false));
+        let run = run_in_loaded_fonts(&handed, cmd, &json!({}));
+        run.search().run().unwrap().hand_in(&mut handed);
+        if change == "content" {
+            for s in [&mut fresh, &mut handed] {
+                s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+            }
+            assert!(!run.current(&handed), "{cmd}: the app does not run the command");
+        }
+        let (result, read) = readings(|| handed.execute(cmd, &params).unwrap());
+        assert!(read > 0, "{cmd}, another {change}");
+        assert_eq!(result, fresh.execute(cmd, &params).unwrap(), "{cmd}, another {change}");
+        assert!(handed.retype_hand_off.is_none(), "{cmd}, another {change}: taken");
+    }
+}
+
+#[test]
+fn a_run_is_not_current_once_a_font_is_added() {
+    let _steady = vectorcraft_text::test_fonts::steady_fonts(FontDb::global());
+    for cmd in READERS {
+        let s = joined_letters(false);
+        let run = run_in_loaded_fonts(&s, cmd, &json!({}));
+        let found = run.search().run().unwrap();
+        assert!(found.fonts_current(), "{cmd}");
+        let family = format!("Retype Added {}", cmd.replace('.', " "));
+        let postscript = family.replace(' ', "");
+        let font = vectorcraft_text::test_fonts::named_copy(true, (&family, "Regular", "Version 1.000", &postscript)).unwrap();
+        assert_eq!(FontDb::global().add_font(font), 1, "{family}");
+        assert!(!found.fonts_current(), "{cmd}");
+    }
+}
+
+/// The matching after a scan has its fonts, but the search of the installed fonts before it does not.
+#[test]
+fn a_run_is_not_current_once_the_installed_fonts_are_scanned_during_it() {
+    for cmd in READERS {
+        for scan in [false, true] {
+            let s = joined_letters(false);
+            let db = std::sync::Arc::new(FontDb::with_font_dirs(vec![]));
+            // The first scan is done, so the one during the run is another.
+            db.catalog().rescan();
+            let run = super::RetypeRun::prepare(&s, cmd, &json!({})).unwrap().unwrap();
+            // Once, so the shapes matched again have the same fonts as the result.
+            let (scanned, fonts) = (std::rc::Rc::new(std::cell::Cell::new(false)), db.clone());
+            let seen = scanned.clone();
+            super::super::ON_READ.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    if !seen.replace(true) && scan {
+                        fonts.catalog().rescan();
+                    }
+                }));
+            });
+            let found = run.search().run_in(&db);
+            super::super::ON_READ.with(|hook| *hook.borrow_mut() = None);
+            assert!(scanned.get(), "{cmd}: the run reads the letters");
+            assert_eq!(found.unwrap().fonts_current_in(&db), !scan, "{cmd}, scanned: {scan}");
+        }
+    }
+}
+
+/// A contour with more elements than a glyph may have has no glyph's key, and can be letters united
+/// into one contour.
+#[test]
+fn an_outline_too_long_to_be_a_glyph_is_read_away_from_the_command() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+    let mut comb = BezPath::new();
+    comb.move_to((0.0, 50.0));
+    for k in 0..=vectorcraft_text::retype::MAX_ELEMENTS {
+        comb.line_to((k as f64 * 0.5, if k % 2 == 0 { 0.0 } else { 20.0 }));
+    }
+    comb.close_path();
+    assert_eq!(shape_key(&comb), None, "no glyph has as many elements");
+    let id = s.execute("path.create", &json!({"d": comb.to_svg()})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    for cmd in READERS {
+        assert!(super::RetypeRun::prepare(&s, cmd, &json!({})).unwrap().is_some(), "{cmd}");
+    }
+}
+
+#[test]
 fn what_a_search_found_is_handed_to_the_next_command_in_its_document() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
@@ -850,7 +1092,7 @@ fn what_a_search_found_is_handed_to_the_next_command_in_its_document() {
     let uid = s.doc().unwrap().uid;
     let handed = |doc| {
         let installed = super::Installed { read: 7, skipped: 3, ..Default::default() };
-        super::RetypeFound { traced: None, doc, script: None, installed }
+        super::RetypeFound { read: None, doc, script: None, installed }
     };
     // Taken instead of a search of the installed fonts, also with installed false.
     handed(uid).hand_in(&mut s);
@@ -883,7 +1125,7 @@ fn what_a_search_for_another_script_found_is_not_used() {
     for (searched, _) in scripts {
         let hand_in = |s: &mut Session| {
             let installed = super::Installed { read: 7, skipped: 3, ..Default::default() };
-            super::RetypeFound { traced: None, doc, script: searched, installed }.hand_in(s);
+            super::RetypeFound { read: None, doc, script: searched, installed }.hand_in(s);
         };
         for (wanted, name) in scripts {
             hand_in(&mut s);
@@ -1256,7 +1498,7 @@ fn a_run_away_from_the_command_hands_in_the_loaded_faces_past_the_ones_compared_
     let faces: Vec<_> = db.loaded_faces().into_iter().filter(|f| f.family.starts_with("Retype Run Rest Inter")).collect();
     assert_eq!(faces.len(), vectorcraft_text::retype::MAX_FACES);
     let search = super::RetypeSearch {
-        images: None,
+        work: None,
         command: "type.retype",
         doc: 1,
         shapes: whole(shapes.clone()),
@@ -1273,7 +1515,7 @@ fn a_run_away_from_the_command_hands_in_the_loaded_faces_past_the_ones_compared_
     // the faces the command compares first.
     let copy: Vec<_> = db.loaded_faces().into_iter().filter(|f| f.family == "Retype Run Rest 0").collect();
     let search = super::RetypeSearch {
-        images: None,
+        work: None,
         command: "type.retype",
         doc: 1,
         shapes: whole(shapes),
@@ -1316,7 +1558,7 @@ fn what_is_handed_in_and_not_taken_can_be_dropped() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
     let doc = s.doc().unwrap().uid;
-    super::RetypeFound { traced: None, doc, script: None, installed: super::Installed::default() }.hand_in(&mut s);
+    super::RetypeFound { read: None, doc, script: None, installed: super::Installed::default() }.hand_in(&mut s);
     assert!(s.retype_hand_off.is_some());
     super::RetypeFound::drop_handed(&mut s);
     assert!(s.retype_hand_off.is_none());
@@ -1363,7 +1605,7 @@ fn image_tracing_limits_the_outlines_searched_in_installed_fonts() {
         let found = run.run_in(&db).unwrap();
         assert_eq!(found.installed.read > 0, keep_last, "{}", found.json());
         assert!(unloaded(&db, "Retype Surviving Outline"), "an unmatched installed face stays unloaded");
-        let pieces = &found.traced.as_ref().unwrap().pieces.0;
-        assert!(pieces.iter().any(|pc| pc.image.is_some()), "the image consumed a slot");
+        let Some(super::Matches::Type(retyped)) = found.read.map(|read| read.matches) else { panic!("the run matches the shapes") };
+        assert!(retyped.letters_unmatched > 0 || retyped.lines.iter().any(|l| l.image.is_some()), "the image consumed a slot");
     }
 }
