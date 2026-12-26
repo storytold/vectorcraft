@@ -535,10 +535,13 @@ impl DocSettings {
     /// origin and mode, transparency grid, document setup (bleed, background and Align New Objects
     /// to Pixel Grid stay these settings'), assigned color profiles, raster effects settings (the
     /// resolution stays these settings') and print settings, in these settings' color mode (the
-    /// profile's colors converted as Document Color Mode converts them). The profile's art,
-    /// layers and artboards are left out: the document has one empty layer.
+    /// profile's colors converted as Document Color Mode converts them, through the color settings
+    /// of the new document whatever document is in front: the profile's assigned color profiles, or
+    /// the working spaces where it has none). The profile's art, layers and artboards are left out:
+    /// the document has one empty layer.
     pub fn document_from_profile(&self, mut profile: Document) -> Document {
-        convert_profile_to_mode(&mut profile, self.color_mode);
+        let own = super::colormgmt::doc_cms(&profile);
+        vectorcraft_color::cms::with_active(own, || convert_profile_to_mode(&mut profile, self.color_mode));
         let profile_next_id = profile.peek_next_id();
         let profile_normal_color = profile.normal_char_default_color;
         let mut d = self.document();

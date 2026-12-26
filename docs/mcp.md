@@ -18572,7 +18572,8 @@ into the new document. The preset's size, units, artboards, bleed, background, c
 and Align New Objects to Pixel Grid still apply. The profile's art, layers and artboards are not copied: the document
 starts with one empty layer. The grid comes from Preferences › Guides & Grid, as it does for every document. When the
 preset's color mode differs from the profile's, the profile's colors are converted as `file.documentColorMode`
-converts them.
+converts them, through the new document's own color settings whatever document is in front: the profile's assigned
+color profiles, or the working spaces where it has none. That is VectorCraft's own rule.
 
 The shipped Film & Video profile starts its documents with View › Show Transparency Grid on
 (`view.transparencyGrid`), as the profile that has transparency grid options

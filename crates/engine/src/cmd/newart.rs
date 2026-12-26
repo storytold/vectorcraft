@@ -22,7 +22,7 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_color::{BlendMode, Color, Paint, cms};
 use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, DEFAULT_GRAPHIC_STYLE, Document, FillLayer, GraphicStyle, Node, NodeKind, StrokeLayer};
 use vectorcraft_tools::PaintDefaults;
 
@@ -724,7 +724,8 @@ pub(crate) fn default_white(mode: ColorMode) -> Color {
 
 /// `d`'s Default Graphic Style when its fills, strokes, effects or transparency differ from the
 /// shipped style's (white fill, 1 pt black stroke), the shipped colors converted to `d`'s color mode
-/// as a New Document profile's are.
+/// as a New Document profile's are: through `d`'s own color settings, or through the working spaces,
+/// which convert them in a document that is assigned its profile afterward.
 pub(crate) fn redefined_default_style(d: &Document) -> Option<&GraphicStyle> {
     let g = d.graphic_styles.iter().find(|g| g.name == DEFAULT_GRAPHIC_STYLE)?;
     let same =
@@ -735,13 +736,16 @@ pub(crate) fn redefined_default_style(d: &Document) -> Option<&GraphicStyle> {
     {
         return None;
     }
-    if d.color_mode != ColorMode::Rgb {
+    let shipped_through = |through: Arc<cms::Cms>| {
         let mut shipped = Document::new_with_mode(1.0, 1.0, ColorMode::Rgb);
         shipped.graphic_styles.retain(|o| o.name == DEFAULT_GRAPHIC_STYLE);
-        super::colormgmt::set_color_mode(&mut shipped, d.color_mode, true, None, super::colormgmt::Grays::Profile);
-        if shipped.graphic_styles.first().is_some_and(same) {
-            return None;
-        }
+        cms::with_active(through, || {
+            super::colormgmt::set_color_mode(&mut shipped, d.color_mode, true, None, super::colormgmt::Grays::Profile);
+        });
+        shipped.graphic_styles.first().is_some_and(same)
+    };
+    if d.color_mode != ColorMode::Rgb && (shipped_through(super::colormgmt::doc_cms(d)) || shipped_through(cms::working())) {
+        return None;
     }
     Some(g)
 }

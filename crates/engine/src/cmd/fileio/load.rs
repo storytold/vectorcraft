@@ -1952,15 +1952,16 @@ pub fn read_for_open_asking(
     if opts.layer_comp.is_some() && (opts.link_pages || !psd()) {
         return Err(bad("document.open", LAYER_COMP_ONLY));
     }
-    let (loaded, color_mode) = if opts.link_pages {
-        (linked_pages(name, bytes, path.as_deref(), &opts)?, None)
+    // The color mode `p` asks for converts the colors after the policies did, through the profiles
+    // the document keeps.
+    let color_mode = opts.color_mode;
+    let loaded = if opts.link_pages {
+        linked_pages(name, bytes, path.as_deref(), &opts)?
     } else {
         match super::importer::pick(name, bytes, p)? {
             Some(_) if opts.layer_comp.is_some() => return Err(bad("document.open", LAYER_COMP_ONLY)),
-            Some(plugin) => (super::importer::load(name, bytes, path.as_deref(), &plugin, p)?, opts.color_mode),
-            // The color mode `p` asks for converts the colors after the policies did, through the
-            // profiles the document keeps.
-            None => (text_or_load(name, bytes, p, &LoadOptions { color_mode: None, ..opts.clone() })?, opts.color_mode),
+            Some(plugin) => super::importer::load(name, bytes, path.as_deref(), &plugin, p)?,
+            None => text_or_load(name, bytes, p, &LoadOptions { color_mode: None, ..opts.clone() })?,
         }
     };
     let editable_alternative = if ask
