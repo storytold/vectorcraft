@@ -9,7 +9,7 @@ use craft::pdf::interpret::hayro_cmap::BfString;
 use craft::pdf::interpret::pattern::{Pattern, TilingPattern};
 use craft::pdf::interpret::{
     CacheKey, ClipPath, Context, Device, GlyphDrawMode, Image, ImageData, InterpreterCache, InterpreterSettings, InterpreterWarning, LumaData,
-    MaskType, PathDrawMode, SoftMask, StrokeProps,
+    MaskType, PathDrawMode, SoftMask, StrokeProps, TextShow,
 };
 use craft::pdf::syntax::page::Page;
 use craft_geom::{FillRule, PathData};
@@ -25,9 +25,7 @@ use crate::import_mask::{
     BottomCover, CellBlends, MaskSpec, cell_blend, contains, gray_backdrop, hides_backdrop, holds_blending_cell, is_black_and_white, is_rectangle,
     luminance, mask_spec, white_cover,
 };
-use crate::import_scan::{
-    FontNames, MAX_NESTING, Ocgs, Scan, TextKnockout, TextOverprint, Walked, all_on, reopen_changes_visibility, scan_page, tag_key,
-};
+use crate::import_scan::{FontNames, MAX_NESTING, Ocgs, Scan, TextOverprint, Walked, all_on, reopen_changes_visibility, scan_page, tag_key};
 use crate::import_shading::{
     FunctionBudget, FunctionPaint, clipped, extend_clip, fold_stop_opacity, function_paint, gradient_shape, mesh_shading, shading_gradient,
 };

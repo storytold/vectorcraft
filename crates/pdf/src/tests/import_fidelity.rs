@@ -1207,7 +1207,8 @@ fn a_text_object_and_a_type3_glyph_under_a_soft_mask_are_masked_once() {
     for (content, masks) in [
         ("BT /F1 20 Tf 10 50 Td (HH) Tj 0 -8 Td (HH) Tj ET", 1),
         ("BT /F1 20 Tf 10 50 Td (HH) Tj ET 80 80 5 5 re f BT /F1 20 Tf 10 42 Td (HH) Tj ET", 2),
-        // The text objects with no path between them are not told apart: the first holds the two lines.
+        // No path is needed between the two, and one apart from the first shares its mask.
+        ("BT /F1 20 Tf 10 50 Td (HH) Tj ET BT /F1 20 Tf 10 42 Td (HH) Tj ET", 2),
         ("BT /F1 20 Tf 10 50 Td (HH) Tj 0 -8 Td (HH) Tj ET BT /F1 20 Tf 60 10 Td (H) Tj ET", 1),
         // The see-through stroke of type replaces the fill the same operator draws (11.7.4.4).
         ("/Half gs BT /F1 20 Tf 2 Tr 10 50 Td (HH) Tj ET BT /F1 20 Tf 2 Tr 10 10 Td (HH) Tj ET", 1),
@@ -1215,7 +1216,7 @@ fn a_text_object_and_a_type3_glyph_under_a_soft_mask_are_masked_once() {
         assert_eq!(painted_under_masks(&open(&under_soft_mask(HALF_MASK, content, &[]))).len(), masks, "{content}");
     }
     // The second line lies over the first and the area below both. In one text object the first goes with it.
-    for (between, first_with_area) in [("0 -8 Td", false), ("ET 5 80 5 5 re f BT /F1 20 Tf 10 42 Td", true)] {
+    for (between, first_with_area) in [("0 -8 Td", false), ("ET 5 80 5 5 re f BT /F1 20 Tf 10 42 Td", true), ("ET BT /F1 20 Tf 10 42 Td", true)] {
         let content = format!("70 42 20 10 re f BT /F1 20 Tf 10 50 Td (HH) Tj {between} (HHHHHH) Tj ET");
         let d = open(&under_soft_mask(HALF_MASK, &content, &[]));
         let mut with_type = vec![];

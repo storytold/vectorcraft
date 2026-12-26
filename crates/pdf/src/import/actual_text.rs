@@ -5,7 +5,7 @@
 
 use super::actual_text_parts::{Mark, Start, divide};
 use super::builder::glyph_run;
-use super::state::{Builder, HeldStroke};
+use super::state::{Builder, GlyphText, HeldStroke};
 use super::{Affine, HashSet, Look, Paint, Placement, StrokeProps, TextLine, Upright};
 use crate::import_text::TextContent;
 use std::ops::Range;
@@ -236,6 +236,8 @@ struct SpanOutline {
     stroke: Option<StrokeProps>,
     ctm: Affine,
     overprint: bool,
+    /// The text-showing operator that shows it: another one may be open when it is placed.
+    text: GlyphText,
     width: Option<f32>,
     /// The horizontal center of a glyph set upright (thousandths of an em).
     vx: Option<f64>,
@@ -349,7 +351,7 @@ impl Builder<'_> {
         let vx = upright.then(|| self.fonts.get(&font).and_then(|f| f.vertical.as_ref()).map_or(500.0, |v| v.centre(o.glyph_id().to_u32())));
         let advance = width.map_or(at.size * 0.5, |w| w as f64 / 1000.0 * at.size * at.h_scale / 100.0);
         let top = vx.map(|vx| Upright { top: m * kurbo::Point::new(vx, 880.0) });
-        let outline = SpanOutline { glyph: o.clone(), m, stroke, ctm, overprint, width, vx };
+        let outline = SpanOutline { glyph: o.clone(), m, stroke, ctm, overprint, text: self.glyph_text(), width, vx };
         self.span_glyph(SpanGlyph { font, at, look: Arc::new(look), opacity, advance, top, own, outline: Some(Box::new(outline)) });
     }
 
@@ -512,7 +514,7 @@ impl Builder<'_> {
                 text: String::new(),
                 stroke: stroke.clone(),
                 overprint: g.look.overprint_stroke,
-                glyph: glyph_run(&o.glyph, o.m, drawn, g.opacity, o.ctm, o.overprint, self.glyph_text(g.opacity)),
+                glyph: glyph_run(&o.glyph, o.m, drawn, g.opacity, o.ctm, o.overprint, o.text),
                 actual: true,
                 first: (0, 0),
             };
@@ -578,7 +580,7 @@ impl Builder<'_> {
     /// a painted glyph with ink whose characters are not in the part of the replacement on its line.
     /// A matched glyph marks where the file put the characters it draws.
     fn keep_span_outline(&mut self, g: &SpanGlyph, o: SpanOutline) {
-        let SpanOutline { glyph, m, stroke, ctm, overprint, width, vx } = o;
+        let SpanOutline { glyph, m, stroke, ctm, overprint, text, width, vx } = o;
         let drawn = g.paint().cloned().map(|paint| (paint, stroke));
         let outline = glyph.outline();
         // A font the file carries for a family that isn't available draws the replacement's
@@ -622,7 +624,7 @@ impl Builder<'_> {
             }
         }
         let painted = drawn.is_some();
-        self.keep_glyph(&glyph, m, drawn, g.opacity, ctm, overprint);
+        self.text_glyphs.extend(glyph_run(&glyph, m, drawn, g.opacity, ctm, overprint, text));
         let mut ink = outline;
         if let Some(line) = &mut self.text
             && !ink.elements().is_empty()

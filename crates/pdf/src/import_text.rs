@@ -367,9 +367,9 @@ fn may_stroke(fill: (u128, Placement, bool, Option<&str>), opaque: bool, font: u
 }
 
 /// The glyphs a stroke could still go over on lines of type finished before their stroke pass
-/// could end: lines beyond the most a fill pass keeps for its stroke pass. The device isn't told
-/// where an operator starts, so a stroke pass over such a line can't be told from one over the
-/// glyphs kept: its first stroke, over a glyph finished so, may match one of them instead. The
+/// could end: lines beyond the most a fill pass keeps for its stroke pass. A stroke is matched to a
+/// glyph by its font, place and text, not by its operator, so the first stroke of a stroke pass over
+/// such a line, over a glyph finished so, may match one of the glyphs kept instead. The
 /// first [`MAX_LOST_FILLS`](Self::MAX_LOST_FILLS) are kept, those finished first: a stroke pass
 /// starts over its operator's first glyph, which is among them unless more glyphs than that were
 /// finished so before the operator, since the last stroke or anything else drawn (#8549). A
@@ -537,11 +537,11 @@ pub(crate) struct LineFacts {
     pub as_drawn: Option<Box<Spacing>>,
     /// The text object (`BT` to `ET`) all its glyphs are of, by the same number as every other line
     /// of it on the page, where text knockout (`/TK`) is on: its glyphs replace each other where
-    /// they overlap. `None`: it isn't told, or text knockout is off.
+    /// they overlap. `None`: they are of more than one, or text knockout is off.
     pub knockout_object: Option<usize>,
-    /// See-through type that is stroked only where the same operator fills it too (text rendering
-    /// modes 2 and 6).
-    pub fill_stroke: bool,
+    /// The numbers of the text-showing operators of its first and its last glyph, when all of its
+    /// operators fill and stroke (text rendering modes 2 and 6).
+    pub fill_stroke: Option<(usize, usize)>,
 }
 
 /// The most a glyph on a curve turns from the one before it (about 20°).

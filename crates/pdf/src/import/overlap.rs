@@ -50,8 +50,9 @@ fn spend(work: &mut usize, steps: usize) -> Option<()> {
     left.map(|_| ())
 }
 
-/// Do two of `glyphs` paint over each other? The stroke of a glyph over its own fill does not count.
-/// `with_fills`: they are strokes, and the fills of the same outlines are below them. Without them, glyphs
+/// Do two of `glyphs` paint over each other, one of them an element of its own
+/// ([`GlyphText::apart`](super::state::GlyphText::apart))? The stroke of a glyph over its own fill does not
+/// count. `with_fills`: they are strokes, and the fills of the same outlines are below them. Without them, glyphs
 /// with zero opacity do not count; with them they do, as such a stroke still knocks out its own fill.
 /// `work`: the steps left ([`MAX_OVERLAP_WORK`]), less those this takes. `None`: the work or memory limits
 /// prevent a decision.
@@ -76,7 +77,7 @@ pub(super) fn paint_over_each_other(glyphs: &[GlyphRun], with_fills: bool, work:
         });
         spend(work, open.len())?;
         for o in &mut open {
-            if o.overlaps(&mut ink, work, &mut edges_left)? {
+            if (o.apart || ink.apart) && o.overlaps(&mut ink, work, &mut edges_left)? {
                 return Some(true);
             }
         }
@@ -99,6 +100,8 @@ struct Ink<'a> {
     edges: Option<Vec<Edge>>,
     /// How far those edges may be from its outline, in points.
     error: Option<f64>,
+    /// Its glyph is an element of its own.
+    apart: bool,
 }
 
 impl<'a> Ink<'a> {
@@ -108,7 +111,7 @@ impl<'a> Ink<'a> {
 
     /// The fill of the outline of `g`, also when `g` is a stroke.
     fn of_fill(g: &'a GlyphRun) -> Self {
-        Self { path: &g.path, line: None, line_path: None, bounds: g.path.bounding_box(), edges: None, error: None }
+        Self { path: &g.path, line: None, line_path: None, bounds: g.path.bounding_box(), edges: None, error: None, apart: g.text.apart }
     }
 
     /// Does this paint where `other` does? `None`: the work or memory limits prevent a decision.
@@ -369,9 +372,10 @@ mod tests {
     use crate::import::StrokeProps;
     use crate::import::state::{GlyphRun, GlyphText};
 
-    /// A glyph of outline `path`, filled or stroked.
+    /// A glyph of outline `path`, filled or stroked, that is an element of its own.
     fn glyph(path: BezPath, stroke: Option<StrokeProps>) -> GlyphRun {
-        GlyphRun { path, paint: Paint::None, opacity: 0.5, stroke, ctm: Affine::IDENTITY, overprint: false, text: GlyphText::default() }
+        let text = GlyphText { apart: true, ..GlyphText::default() };
+        GlyphRun { path, paint: Paint::None, opacity: 0.5, stroke, ctm: Affine::IDENTITY, overprint: false, text }
     }
 
     fn square(x: f64, y: f64, side: f64) -> BezPath {
@@ -410,6 +414,19 @@ mod tests {
         assert!(overlap(&tall(0.0), &tall(9.75)), "a quarter-point strip of both tall glyphs");
         assert!(!overlap(&tall(0.0), &tall(10.0)), "they touch");
         assert!(overlap(&square(0.0, 0.0, 10.0), &square(0.0, 0.0, 10.0)), "one glyph drawn twice");
+    }
+
+    /// Two glyphs of one element that overlap don't count, also beside a glyph that is an element of its own.
+    /// That glyph over one of them does.
+    #[test]
+    fn glyphs_of_one_element_do_not_overlap() {
+        for (x, over) in [(30.0, false), (12.0, true)] {
+            let mut glyphs = [0.0, 5.0, x].map(|x| glyph(square(x, 0.0, 10.0), None));
+            for glyph in &mut glyphs[..2] {
+                glyph.text.apart = false;
+            }
+            assert_eq!(overlaps(&glyphs), over, "{x}");
+        }
     }
 
     #[test]

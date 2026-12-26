@@ -10,8 +10,8 @@ use super::state::{
 use super::stretched::DrawnLine;
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BlendMode, ClipPath, Device, FillLayer, FillRule, Glyph, GlyphDrawMode, Image, ImageBlob,
-    ImageData, Node, NodeKind, PathData, PathDrawMode, Pattern, Shape, SoftMask, StrokeLayer, clipped, extend_clip, is_rectangle, mesh_shading,
-    tag_key,
+    ImageData, Node, NodeKind, PathData, PathDrawMode, Pattern, Shape, SoftMask, StrokeLayer, TextShow, clipped, extend_clip, is_rectangle,
+    mesh_shading, tag_key,
 };
 
 /// How far a side of a clip to a page box can be from the box, in points: a file can round the two
@@ -218,6 +218,22 @@ impl<'a> Device<'a> for Builder<'_> {
 
     fn set_overprint(&mut self, fill: bool, _stroke: bool, mode: u8) {
         self.fill_overprint = (fill, mode);
+    }
+
+    fn begin_text_object(&mut self) {
+        self.shown.next_object();
+    }
+
+    fn end_text_object(&mut self) {
+        self.shown.next_object();
+    }
+
+    fn begin_text_show(&mut self, show: TextShow) {
+        self.shown.begin(show);
+    }
+
+    fn end_text_show(&mut self) {
+        self.shown.open.pop();
     }
 
     fn draw_path(&mut self, path: &BezPath, transform: Affine, paint: &craft::pdf::interpret::Paint<'a>, draw_mode: &PathDrawMode) {
@@ -469,7 +485,7 @@ impl<'a> Device<'a> for Builder<'_> {
                 let mut path = o.outline();
                 path.apply_affine(transform * glyph_transform);
                 let (paint, opacity) = self.paint(paint, stroke.is_some(), self.walked(true));
-                self.outline_glyph(GlyphRun { path, paint, opacity, stroke, ctm: transform, overprint, text: self.glyph_text(opacity) });
+                self.outline_glyph(GlyphRun { path, paint, opacity, stroke, ctm: transform, overprint, text: self.glyph_text() });
                 self.warn(OUTLINED_TEXT_NOTE);
             }
             Glyph::Type3(t3) => {
