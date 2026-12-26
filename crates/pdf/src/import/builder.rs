@@ -1428,10 +1428,15 @@ impl<'p> Builder<'p> {
     /// May art as far as `below` show through an object of `group` ([`Self::plain_groups`]), painting
     /// within `within`? Not where an object on its own hides it, or one of up to 64 small opaque
     /// polygons ([`Cover`]) under the object in the group. `corners_left`: how many corners of those may
-    /// be read, less what this reads. Once they are spent, the polygons hide nothing.
+    /// be read, less what this reads. Once they are spent, the polygons hide nothing. Objects that are
+    /// hidden, or on hidden layers, neither show nor hide any.
     fn shows_below(&self, group: &Node, within: Rect, below: &Painted, corners_left: &mut usize) -> bool {
         let mut covers: Vec<Cover> = vec![];
-        for n in group.children().into_iter().flatten() {
+        let drawn = self.plain_groups.get(&group.id).map_or(&[][..], Vec::as_slice);
+        for (i, n) in group.children().into_iter().flatten().enumerate() {
+            if !n.visible || drawn.get(i).is_some_and(|g| self.shows(*g) == Shows::Nowhere) {
+                continue;
+            }
             let mut shows = false;
             self.painted_objects(std::slice::from_ref(n), Some(within), 0, &mut |n, r| {
                 let mut hidden = || {
@@ -1458,7 +1463,8 @@ impl<'p> Builder<'p> {
     }
 
     /// Where the art paints that the knockout groups open now hold so far as elements. The art of a
-    /// group among them that does not knock out is what art over it in that group shows. Everywhere,
+    /// group among them that does not knock out is what art over it in that group shows. Art on a hidden
+    /// layer paints nothing. Everywhere,
     /// when more frames are open than may still be looked through ([`MAX_BELOW_FRAMES`]).
     fn art_below(&mut self) -> Painted {
         let mut below = Painted::default();
@@ -1487,7 +1493,10 @@ impl<'p> Builder<'p> {
             }
             let mut painted = std::mem::take(&mut self.stack[i].painted);
             let f = &self.stack[i];
-            self.painted_objects(f.children.get(f.measured..).unwrap_or_default(), None, 0, &mut |_, r| painted.add(r));
+            let groups = f.child_groups.iter().copied().chain(std::iter::repeat(None));
+            for (n, _) in f.children.iter().zip(groups).skip(f.measured).filter(|(_, g)| self.shows(*g) != Shows::Nowhere) {
+                self.painted_objects(std::slice::from_ref(n), None, 0, &mut |_, r| painted.add(r));
+            }
             below.extend(&painted);
             let f = &mut self.stack[i];
             (f.painted, f.measured) = (painted, f.children.len());
@@ -4526,6 +4535,43 @@ mod tests {
             assert_eq!(shows(1000, objects, 7), (true, 7), "one object, and none of the second");
         }
         assert_eq!(shows(1000, 2, 8), (false, 8));
+    }
+
+    /// An opaque rectangle on a hidden layer hides none of the art below a group, and one that shows does.
+    #[test]
+    fn a_rectangle_on_a_hidden_layer_hides_no_art_below_a_group() {
+        with_builder(100, usize::MAX, |b| {
+            let mut square = |r: Rect, opacity: f32| {
+                let mut n = Node::path(b.id(), PathData::from_bezpath(&r.to_path(0.1)), Appearance::default());
+                n.appearance.items.push(AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)))));
+                n.opacity = opacity;
+                Arc::new(n)
+            };
+            let everywhere = Rect::new(0.0, 0.0, 100.0, 100.0);
+            let art = vec![square(everywhere, 1.0), square(Rect::new(10.0, 10.0, 20.0, 20.0), 0.5)];
+            let backdrops = [square(everywhere, 1.0), square(everywhere, 1.0)];
+            let group = Node::group(b.id(), art);
+            let mut below = Painted::default();
+            below.add(everywhere);
+            // The layers of the rectangle and of the see-through square over it, and whether art below shows.
+            let hidden = Some(UNSORTED);
+            for (layers, shows) in [([None, None], false), ([hidden, None], true), ([hidden, hidden], false)] {
+                b.plain_groups.insert(group.id, layers.to_vec());
+                let mut left = MAX_COVER_CORNERS;
+                assert_eq!(b.shows_below(&group, everywhere, &below, &mut left), shows, "{layers:?}");
+            }
+            // Art on a hidden layer in the knockout group round it is not below the group either.
+            b.open_groups.push();
+            b.open_groups.set_knockout();
+            b.stack.push(Frame::new(FrameKind::Group { opacity: 1.0, blend: BlendMode::Normal, mask: None, isolate: false, knockout: true }));
+            b.below_frames_left = 10;
+            for (backdrop, (layer, painted)) in backdrops.into_iter().zip([(hidden, false), (None, true)]) {
+                let frame = b.stack.last_mut().unwrap();
+                frame.children.push(backdrop);
+                frame.child_groups.push(layer);
+                assert_eq!(b.art_below().meets(everywhere), painted, "{layer:?}");
+            }
+        });
     }
 
     /// The open frames looked through for the art below the groups of an import are limited: past the
