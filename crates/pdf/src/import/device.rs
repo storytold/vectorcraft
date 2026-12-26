@@ -82,20 +82,25 @@ fn stroke_filled(fill: &mut Node, path: PathData, mut st: StrokeLayer, rows: boo
 
 /// Can `st`, which replaces the fill of `fill` where they overlap, be a stroke of that object? In one
 /// object the fill shows through a see-through stroke. The object takes the shared opacity if the two
-/// values match within `1e-6`, directly or after rounding either one to 8 bits. Colors use 8-bit opacity,
-/// while patterns and gradients keep the written value. Zero matches only zero. An opaque stroke hides
-/// the fill, but over other art of a knockout group (`inside`) the opacity of the fill alone would lessen
-/// what the object replaces. The reader does not report `/AIS`, which makes the opacities part of the shape.
+/// values match within `1e-6`. Colors use 8-bit opacity, while patterns and gradients keep the written
+/// value, which is rounded to 8 bits to compare it with that of a color. Zero matches only zero. An opaque
+/// stroke hides the fill, but over other art of a knockout group (`inside`) the opacity of the fill alone
+/// would lessen what the object replaces. The reader does not report `/AIS`, which makes the opacities part
+/// of the shape.
 fn takes_replacing_stroke(fill: &mut Node, st: &mut StrokeLayer, inside: bool) -> bool {
     let Some(f) = fill.appearance.fill_mut() else { return false };
+    let is_color = |paint: &super::Paint| matches!(paint, super::Paint::Solid { .. });
     let round = |opacity: f32| (opacity * 255.0).round() / 255.0;
+    let same = |a: f32, b: f32| (a - b).abs() <= 1e-6;
     let same_opacity = if f.opacity == 0.0 || st.opacity == 0.0 {
         f.opacity == st.opacity
     } else {
-        (f.opacity - st.opacity).abs() <= 1e-6 || (f.opacity - round(st.opacity)).abs() <= 1e-6 || (round(f.opacity) - st.opacity).abs() <= 1e-6
+        same(f.opacity, st.opacity)
+            || (is_color(&f.paint) && same(f.opacity, round(st.opacity)))
+            || (is_color(&st.paint) && same(round(f.opacity), st.opacity))
     };
     if !same_opacity {
-        return st.opacity >= 0.999 && !inside;
+        return same(st.opacity, 1.0) && !inside;
     }
     let opacity = f.opacity;
     (f.opacity, st.opacity) = (1.0, 1.0);

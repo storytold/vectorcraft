@@ -1172,6 +1172,46 @@ fn a_see_through_stroke_replaces_the_fill_of_its_operator() {
     }
 }
 
+/// The opacity of a gradient is read as it is written, and that of a color in 8 bits (0.5 as 128/255). So a
+/// gradient at 0.5 and a color at 0.5 have one opacity, while two gradients at 0.5 and 128/255 have two and
+/// come in as two objects.
+#[test]
+fn gradients_filled_and_stroked_at_nearly_the_same_opacity_keep_both() {
+    let gradient = |c0: &str, c1: &str| {
+        format!(
+            "<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] /Extend [true true] \
+             /Function << /FunctionType 2 /Domain [0 1] /C0 [{c0}] /C1 [{c1}] /N 1 >> >> >>"
+        )
+    };
+    let resources = format!(
+        "/ExtGState << /Same << /ca 0.5 /CA 0.5 >> /Near << /ca 0.5 /CA 0.5019608 >> /Nearly << /ca 1 /CA 0.9992 >> >> \
+         /Pattern << /Fill {} /Line {} >>",
+        gradient("1 0 0", "1 1 0"),
+        gradient("0 0 1", "0 1 1")
+    );
+    let (fill, line) = ("/Pattern cs /Fill scn", "/Pattern CS /Line SCN");
+    for (state, fill, line, want) in [
+        ("/Same", fill, line, vec![0.5]),
+        ("/Same", "1 0 0 rg", line, vec![128.0 / 255.0]),
+        ("/Same", fill, "0 0 1 RG", vec![0.5]),
+        ("/Near", fill, line, vec![0.5, 0.5019608]),
+        ("/Nearly", fill, line, vec![1.0, 0.9992]),
+    ] {
+        let case = format!("{state} gs {fill} {line}");
+        let d = open(&one_page(&format!("{case} 10 w 40 40 20 20 re B"), &resources, &[]));
+        let painted: Vec<Node> = objects(&d).into_iter().filter(|n| !n.appearance.items.is_empty()).collect();
+        assert_eq!(painted.len(), want.len(), "{case}");
+        for (n, opacity) in painted.iter().zip(&want) {
+            // One object has the fill and the stroke, and of two each has one.
+            assert_eq!(n.appearance.items.len() * want.len(), 2, "{case}");
+            for item in &n.appearance.items {
+                let found = n.opacity * item.opacity();
+                assert!((found - opacity).abs() < 1e-6, "{case}: {found} for {opacity}");
+            }
+        }
+    }
+}
+
 /// The see-through stroke of an operator replaces its fill in a form, in the cell of a pattern and in a
 /// type 3 glyph. In a knockout group an opaque stroke over a see-through fill is an object of its own:
 /// both replace all of the art below them.
