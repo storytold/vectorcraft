@@ -644,6 +644,8 @@ pub(super) struct Builder<'p> {
     /// The glyphs kept as outlines since anything else was written ([`Builder::write_glyphs`]).
     pub(super) glyphs: KeptGlyphs,
     pub(super) type3_run: Option<Type3Run>,
+    /// What size type in each Type 3 font is.
+    pub(super) type3_sizes: super::type3_size::Type3Sizes,
     pub(super) text: Option<TextLine>,
     /// The glyphs of the open line of type (`text`) that show, each as the outline it would be
     /// kept as: what the line becomes when its type wouldn't draw as the file does

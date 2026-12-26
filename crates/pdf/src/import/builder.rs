@@ -112,6 +112,7 @@ impl<'p> Builder<'p> {
             fits_art: false,
             glyphs: KeptGlyphs::default(),
             type3_run: None,
+            type3_sizes: Default::default(),
             text: None,
             text_glyphs: vec![],
             parked: vec![],
@@ -2760,6 +2761,12 @@ impl<'p> Builder<'p> {
         let advance = width.map_or(at.size * 0.5, |w| w as f64 / 1000.0 * at.size * at.h_scale / 100.0);
         let info = self.type3_font_name(font_key);
         if info.face.as_ref().is_some_and(|f| is_colour_face(f)) {
+            return false;
+        }
+        // Invisible text shows no letters to match: a scan's text layer can draw a plain box for each.
+        let size = if paint.is_some() { self.type3_sizes.size(font_key, &info, at.size) } else { at.size };
+        let at = Placement { size, ..at };
+        if !(at.size > 0.01 && at.size < 1e5) {
             return false;
         }
         let (paint, opacity) = match paint {

@@ -528,6 +528,9 @@ pub(crate) struct Scan<'p> {
     text_inks: Changes<[Option<u32>; 2]>,
     /// Type 3 glyph cache key -> (font cache key, whether font has /ToUnicode).
     pub type3_cache_map: HashMap<u128, (u128, bool)>,
+    /// The Type 3 fonts the page's content selects, by their cache key: content that begins text
+    /// and selects the font, the resources it is named in, and how many glyphs it has.
+    pub type3_selections: HashMap<u128, (Vec<u8>, Resources<'p>, usize)>,
 }
 
 impl Scan<'_> {
@@ -3399,7 +3402,15 @@ pub(crate) fn scan_page<'p>(
     let walked = walk_page(page, ocgs, all_on, None, fonts, max_form_bytes);
     #[cfg(any(test, feature = "read-count"))]
     FORM_CONTENT_WALKED.with(|n| n.set(n.get().saturating_add(walked.form_content)));
-    let scan = walked.out;
+    let mut scan = walked.out;
+    scan.type3_selections = walked
+        .selected_fonts
+        .into_iter()
+        .map(|(key, font)| {
+            let glyphs = font.font.get::<Dict<'_>>(b"CharProcs").map_or(0, |procedures| procedures.len());
+            (key, (font.select, font.resources, glyphs))
+        })
+        .collect();
     if scan.cut { Err(incomplete_content()) } else { Ok(scan) }
 }
 
