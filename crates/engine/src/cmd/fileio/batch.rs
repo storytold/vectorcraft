@@ -143,7 +143,7 @@ fn has_standalone_paints(steps: &[Value]) -> bool {
     })
 }
 
-/// Keep a trail as one recorded action,rather than flattening it into individually selected shapes.
+/// Keep a trail as one recorded action, rather than flattening it into individually selected shapes.
 pub(crate) fn draw_shape_trail(s: &mut Session, p: &Value) -> Result<Value> {
     let steps = checked_shape_trail_steps(p)?;
     if s.batch_stash.is_none() {
