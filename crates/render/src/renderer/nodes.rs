@@ -664,6 +664,12 @@ impl Renderer {
         (background, fill, stroke)
     }
 
+    /// Whether blending inside clip group or clipping layer `n` reaches the frame or type path that
+    /// its clipping path paints behind the clip ([`vectorcraft_doc::node::ClipPaint::background`]).
+    pub(crate) fn blends_over_frame(&mut self, symbols: &SymbolBoxes, n: &Node) -> bool {
+        n.clips() && n.children().and_then(|c| c.first()).is_some_and(|clip| self.clip_paint_of(clip).0.is_some()) && self.blends_through(symbols, n)
+    }
+
     /// Cached BezPath of a path or compound path node (its bounds cached with it, see
     /// [`Self::bounds_of`]).
     fn path_of(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> Option<Arc<BezPath>> {
@@ -1153,7 +1159,9 @@ impl Renderer {
                 }
                 // Nothing to clip by hides the clipped art (as in the SVG and PDF output). A clip
                 // group doesn't isolate: blending inside it reaches the art below. The clipping
-                // path's fill paints behind the clipped art and its stroke over it, unclipped.
+                // path's fill paints behind the clipped art and its stroke over it, unclipped. In a
+                // knockout group the fill is the lowest element, and the background and the stroke
+                // are outside the group of the elements.
                 if let Some((clip, rest)) = children.split_first()
                     && let Some(region) = self.clip_of(clip)
                 {
@@ -1176,7 +1184,7 @@ impl Renderer {
                     let blends = self.blends_through(f.symbols, n);
                     let bounds = if blends { Some(region.0.bounding_box()) } else { None };
                     let comp = Composite { clip: Some((&region.0, region.1)), blends, bounds, ..Default::default() };
-                    self.group(ctx, f, comp, &mut |r, c, fr| {
+                    self.clipped_group(ctx, f, comp, knockout && background.is_some(), &mut |r, c, fr| {
                         if let Some(fill) = &fill {
                             r.draw_clip_part(c, fr, fill, &mut shared);
                         }
