@@ -138,7 +138,7 @@ pub(super) fn refresh_repeater_dependents(
         cmd::maskedit::discard_invalid_editor(doc);
         wrap.refresh_layers(&laid_out, doc)?;
         if !doc.text_threads.is_empty() {
-            cmd::threads::reflow(&laid_out, doc);
+            cmd::fileio::reflow_edited_threads(&laid_out, doc);
         }
         let mask_changed = editing && cmd::maskedit::sync(doc);
         // Opening the editor can resample the placed copy. Only edits within that session write back.
@@ -272,7 +272,7 @@ fn refresh_connectors_after_art(doc: &mut Arc<Document>, selection: &mut Selecti
     let current = Arc::make_mut(doc);
     wrap.refresh_layers(&first_route, current)?;
     if !current.text_threads.is_empty() {
-        cmd::threads::reflow(&first_route, current);
+        cmd::fileio::reflow_edited_threads(&first_route, current);
     }
     Ok(snapped)
 }
@@ -302,7 +302,7 @@ fn refresh_edit_text_layout(
     wrap.refresh_layers(before, Arc::make_mut(doc))?;
     // Threaded text re-flows when any of its frames changed.
     if !doc.text_threads.is_empty() {
-        cmd::threads::reflow(before, Arc::make_mut(doc));
+        cmd::fileio::reflow_edited_threads(before, Arc::make_mut(doc));
     }
     // Type in no thread, frames the re-flow took out of their threads included, numbers its list
     // paragraphs from 1.
@@ -327,7 +327,7 @@ fn refresh_edit_text_layout(
             wrap.refresh_layers(&resynced, Arc::make_mut(doc))?;
         }
         if !doc.text_threads.is_empty() {
-            cmd::threads::reflow(&resynced, Arc::make_mut(doc));
+            cmd::fileio::reflow_edited_threads(&resynced, Arc::make_mut(doc));
         }
     }
     Ok((resolved, snapped))

@@ -100,7 +100,7 @@ fn edit_if_changed<T>(s: &mut Session, label: &str, f: impl FnOnce(&mut Document
         && doc.variables == *vars
         && vars.active_dataset.as_deref().and_then(|n| vars.dataset(n)).is_some_and(|ds| ds.matches(&st.doc.captured_values()))
     {
-        super::threads::reflow(&st.doc, &mut doc);
+        super::fileio::reflow_edited_threads(&st.doc, &mut doc);
     }
     if doc != *st.doc {
         s.edit(label, |d, selection| {

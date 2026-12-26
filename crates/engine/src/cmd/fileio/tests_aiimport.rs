@@ -985,6 +985,651 @@ fn an_unchanged_thread_in_a_carried_font_is_left_alone_by_reflow() {
     assert_eq!(doc.text_threads, before.text_threads);
 }
 
+/// A session with a story opened in two frames in the wide font its file carries, the frames, and the
+/// text each holds.
+fn session_with_carried_thread() -> (Session, [NodeId; 2], [String; 2]) {
+    let story = "wide letters fill the frame long before the stand in font would ".repeat(4);
+    let (mut doc, a, b) = thread_with_carried_font(&story);
+    load::initialize_file_threads(&mut doc, false, true);
+    let parts = [a, b].map(|id| imported_frame(&doc, id).plain_text());
+    assert_eq!(parts.concat(), story);
+    let mut s = Session::new();
+    s.add_document(doc, None);
+    assert_in_carried_font(&s, [a, b], &parts);
+    (s, [a, b], parts)
+}
+
+/// Each of `frames` holds its text of `parts` and draws all of it in the font the file carries.
+fn assert_in_carried_font(s: &Session, frames: [NodeId; 2], parts: &[String; 2]) {
+    let doc = &s.doc().unwrap().doc;
+    for (id, part) in frames.into_iter().zip(parts) {
+        assert_eq!(&imported_frame(doc, id).plain_text(), part, "frame {id:?}");
+        assert_frame_in_carried_font(imported_frame(doc, id));
+    }
+}
+
+fn assert_frame_in_carried_font(t: &vectorcraft_doc::TextObject) {
+    let keys: Vec<&str> = t.file_fonts_in_use().iter().map(|f| f.key.as_str()).collect();
+    assert_eq!(keys, ["carried"], "{:?}", t.plain_text());
+    for r in &t.runs {
+        assert_eq!(r.style.file_font_id, None, "{:?}", r.text);
+    }
+    let db = vectorcraft_text::FontDb::global();
+    let laid = vectorcraft_text::layout(db, t);
+    assert!(!laid.glyphs.is_empty(), "{:?}", t.plain_text());
+    for g in &laid.glyphs {
+        assert!(db.is_file_font(g.font_id), "{:?}", t.plain_text());
+    }
+    assert_eq!(t.cached_ink.map(|(b, _)| b), Some(laid.bounds), "{:?}", t.plain_text());
+}
+
+/// None of the type in frame `id` draws in a font the file carries.
+fn assert_frame_in_named_font(doc: &Document, id: NodeId) {
+    let db = vectorcraft_text::FontDb::global();
+    let laid = vectorcraft_text::layout(db, imported_frame(doc, id));
+    assert!(!laid.glyphs.is_empty(), "frame {id:?}");
+    for g in &laid.glyphs {
+        assert!(!db.is_file_font(g.font_id), "frame {id:?}");
+    }
+}
+
+fn run_on(s: &mut Session, ids: &[NodeId], cmd: &str, params: &Value) {
+    let ids: Vec<u64> = ids.iter().map(|id| id.0).collect();
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    s.execute(cmd, params).unwrap();
+}
+
+/// Moving a frame leaves the lines and the font of the thread as the file has them, and the other
+/// frame as the same node. So do undo and redo.
+#[test]
+fn moving_a_frame_keeps_a_thread_in_its_carried_font() {
+    let (mut s, [a, b], parts) = session_with_carried_thread();
+    for (id, other) in [(a, b), (b, a)] {
+        let before = Arc::clone(&s.doc().unwrap().doc);
+        run_on(&mut s, &[id], "object.move", &json!({"dx": 7, "dy": 5}));
+        assert_in_carried_font(&s, [a, b], &parts);
+        assert!(std::ptr::eq(before.node(other).unwrap(), s.doc().unwrap().doc.node(other).unwrap()), "frame {other:?} was rebuilt");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_in_carried_font(&s, [a, b], &parts);
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_in_carried_font(&s, [a, b], &parts);
+    }
+}
+
+/// Each step of a drag shows the thread in the font the file carries, as the finished drag does.
+#[test]
+fn dragging_a_frame_keeps_a_thread_in_its_carried_font() {
+    let (mut s, [a, b], parts) = session_with_carried_thread();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.begin_interaction("Move").unwrap();
+    for dx in [4, 9] {
+        s.preview("object.move", &json!({"dx": dx, "dy": 0})).unwrap();
+        assert_in_carried_font(&s, [a, b], &parts);
+    }
+    s.commit_interaction().unwrap();
+    assert_in_carried_font(&s, [a, b], &parts);
+}
+
+/// Resizing the second frame keeps the first frame's lines, and both frames draw in the carried font.
+#[test]
+fn resizing_a_later_frame_keeps_the_lines_before_it_in_the_carried_font() {
+    let (mut s, [a, b], parts) = session_with_carried_thread();
+    run_on(&mut s, &[b], "object.setBounds", &json!({"width": 120}));
+    assert_in_carried_font(&s, [a, b], &parts);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_in_carried_font(&s, [a, b], &parts);
+}
+
+/// Resizing the middle frame redistributes the tail of the story and keeps the first node shared.
+#[test]
+fn resizing_the_middle_frame_keeps_an_unchanged_first_frame_shared() {
+    let (mut s, [a, b], _) = session_with_carried_thread();
+    let c = NodeId(s.execute("text.thread.add", &json!({"from": b.0, "at": [400, 10]})).unwrap()["id"].as_u64().unwrap());
+    let before = s.doc().unwrap().doc.as_ref();
+    let mut doc = before.clone();
+    halve_frame(&mut doc, b);
+    let edited = doc.clone();
+
+    crate::cmd::fileio::reflow_edited_threads(before, &mut doc);
+
+    assert!(imported_frame(&doc, b).plain_text().len() < imported_frame(&edited, b).plain_text().len());
+    assert!(imported_frame(&doc, c).plain_text().len() > imported_frame(&edited, c).plain_text().len());
+    assert_eq!(imported_frame(&doc, a), imported_frame(&edited, a));
+    assert!(std::ptr::eq(doc.node(a).unwrap(), edited.node(a).unwrap()), "the first frame was rebuilt");
+}
+
+/// An edit of other art leaves the thread's frames as they are.
+#[test]
+fn an_edit_of_other_art_leaves_a_thread_in_its_carried_font() {
+    let (mut s, [a, b], parts) = session_with_carried_thread();
+    let other = s.execute("shape.rectangle", &json!({"x": 400, "y": 10, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    run_on(&mut s, &[NodeId(other)], "object.move", &json!({"dx": 7, "dy": 5}));
+    assert_in_carried_font(&s, [a, b], &parts);
+}
+
+/// Deleting a frame pours its text into the frame that stays, in the font the file carries.
+#[test]
+fn deleting_a_frame_keeps_its_story_in_the_carried_font() {
+    let (mut s, [a, b], parts) = session_with_carried_thread();
+    run_on(&mut s, &[a], "edit.clear", &json!({}));
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.node(a).is_none(), "the frame is deleted");
+    assert_eq!(imported_frame(doc, b).plain_text(), parts.concat());
+    assert_frame_in_carried_font(imported_frame(doc, b));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_in_carried_font(&s, [a, b], &parts);
+}
+
+/// The text of a deleted frame flows into two frames in the font the file carries: the first of them
+/// has room for the text it gets.
+#[test]
+fn deleting_a_frame_flows_its_text_through_the_others_in_the_carried_font() {
+    let (mut s, [a, b], parts) = session_with_carried_thread();
+    let c = NodeId(s.execute("text.thread.add", &json!({"from": b.0, "at": [400, 10]})).unwrap()["id"].as_u64().unwrap());
+    let copied = crate::cmd::threads::copied_stories();
+    run_on(&mut s, &[a], "edit.clear", &json!({}));
+    assert_eq!(crate::cmd::threads::copied_stories() - copied, 1, "the story flows once");
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.node(a).is_none(), "the frame is deleted");
+    assert_eq!([b, c].map(|id| imported_frame(doc, id).plain_text()).concat(), parts.concat());
+    for id in [b, c] {
+        assert_frame_in_carried_font(imported_frame(doc, id));
+    }
+    assert!(!vectorcraft_text::layout(vectorcraft_text::FontDb::global(), imported_frame(doc, b)).overflow);
+}
+
+/// Clearing a frame edits the story: the text that fills the frame is set in the font it names, or
+/// its substitute, as after the deletion of a part of the frame's text.
+#[test]
+fn clearing_a_frame_of_a_thread_in_a_carried_font_sets_it_in_the_font_it_names() {
+    let (mut s, [a, b], parts) = session_with_carried_thread();
+    s.execute("text.editRange", &json!({"id": a.0, "start": 0, "end": parts[0].len(), "insert": ""})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!([a, b].map(|id| imported_frame(doc, id).plain_text()).concat(), parts[1]);
+    for id in [a, b] {
+        assert_frame_in_named_font(doc, id);
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_in_carried_font(&s, [a, b], &parts);
+}
+
+/// A frame whose text an edit of another frame leaves as it was stays in the font the file carries,
+/// also when it moves afterwards.
+#[test]
+fn a_frame_that_keeps_its_text_stays_in_its_carried_font_when_another_is_cleared() {
+    let (mut s, [a, b], parts) = session_with_carried_thread();
+    s.execute("text.editRange", &json!({"id": b.0, "start": 0, "end": parts[1].len(), "insert": ""})).unwrap();
+    for _ in 0..2 {
+        let doc = &s.doc().unwrap().doc;
+        assert_eq!(imported_frame(doc, a).plain_text(), parts[0]);
+        assert_eq!(imported_frame(doc, b).plain_text(), "");
+        assert_frame_in_carried_font(imported_frame(doc, a));
+        run_on(&mut s, &[a], "object.move", &json!({"dx": 7, "dy": 5}));
+    }
+}
+
+/// Deleting only the type that a frame sets in the carried font edits that type's story, when type
+/// in another font stays in the frame.
+#[test]
+fn deleting_a_frames_type_in_its_carried_font_sets_the_thread_in_the_font_it_names() {
+    let (s, [a, b], parts) = session_with_carried_thread();
+    let mut before = (*s.doc().unwrap().doc).clone();
+    let images = before.images.clone();
+    let NodeKind::Text(t) = &mut before.node_mut(a).unwrap().kind else { panic!("not text") };
+    let plain = vectorcraft_doc::CharStyle { font_family: "Source Sans 3".into(), ..t.runs[0].style.clone() };
+    t.runs[0].text = "wide ".into();
+    t.runs.truncate(1);
+    t.runs.push(vectorcraft_doc::TextRun::new("plain ", plain));
+    let fonts = t.file_fonts.take().unwrap().fonts;
+    t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(fonts, "wide plain ")));
+    assert!(vectorcraft_text::FontDb::global().bind_file_fonts(t, |key| images.get(key)));
+    let mut doc = before.clone();
+    let NodeKind::Text(t) = &mut doc.node_mut(a).unwrap().kind else { panic!("not text") };
+    t.runs.remove(0);
+
+    crate::cmd::fileio::reflow_edited_threads(&before, &mut doc);
+
+    let held = [a, b].map(|id| imported_frame(&doc, id).plain_text());
+    assert_eq!(held.concat(), format!("plain {}", parts[1]));
+    assert!(held[0].len() > "plain ".len(), "the next frame's text fills the room: {:?}", held[0]);
+    for id in [a, b] {
+        assert_frame_in_named_font(&doc, id);
+    }
+}
+
+/// An edit of a frame without type in the carried font leaves the thread's type in that font, also the
+/// type that moves into the edited frame.
+#[test]
+fn an_edit_of_type_in_another_font_keeps_the_carried_font_of_the_thread() {
+    let (s, [a, b], parts) = session_with_carried_thread();
+    let mut before = (*s.doc().unwrap().doc).clone();
+    let NodeKind::Text(t) = &mut before.node_mut(a).unwrap().kind else { panic!("not text") };
+    let plain = vectorcraft_doc::CharStyle { font_family: "Source Sans 3".into(), ..t.runs[0].style.clone() };
+    t.runs = vec![vectorcraft_doc::TextRun::new("plain plain ", plain)];
+    t.file_fonts = None;
+    let mut doc = before.clone();
+    let NodeKind::Text(t) = &mut doc.node_mut(a).unwrap().kind else { panic!("not text") };
+    t.runs[0].text = "plain ".into();
+
+    crate::cmd::fileio::reflow_edited_threads(&before, &mut doc);
+
+    let held = [a, b].map(|id| imported_frame(&doc, id).plain_text());
+    assert_eq!(held.concat(), format!("plain {}", parts[1]));
+    assert!(held[0].len() > "plain ".len(), "the next frame's text fills the room: {:?}", held[0]);
+    let keys: Vec<&str> = imported_frame(&doc, a).file_fonts_in_use().iter().map(|f| f.key.as_str()).collect();
+    assert_eq!(keys, ["carried"], "{:?}", held[0]);
+    assert_frame_in_carried_font(imported_frame(&doc, b));
+}
+
+/// Typing in a frame sets the thread in the font its runs name, or its substitute, as typing in one
+/// type object does. Moving a frame afterwards leaves it there.
+#[test]
+fn typing_in_a_thread_in_a_carried_font_sets_it_in_the_font_it_names() {
+    let (mut s, [a, b], parts) = session_with_carried_thread();
+    s.execute("text.editRange", &json!({"id": b.0, "start": 0, "end": 0, "insert": "wide "})).unwrap();
+    let typed = [a, b].map(|id| imported_frame(&s.doc().unwrap().doc, id).plain_text());
+    assert_eq!(typed.concat(), format!("{}wide {}", parts[0], parts[1]));
+    assert!(typed[0].len() > parts[0].len(), "the narrower substitute fits more text: {:?}", typed[0]);
+    run_on(&mut s, &[a], "object.move", &json!({"dx": 7, "dy": 5}));
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!([a, b].map(|id| imported_frame(doc, id).plain_text()), typed);
+    for id in [a, b] {
+        assert_frame_in_named_font(doc, id);
+    }
+    for _ in 0..2 {
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    assert_in_carried_font(&s, [a, b], &parts);
+}
+
+/// Setting an installed font on one frame sets that frame in it. The other frame stays in the font
+/// the file carries.
+#[test]
+fn a_font_set_on_one_frame_leaves_the_other_in_its_carried_font() {
+    let (mut s, [a, b], parts) = session_with_carried_thread();
+    s.execute("text.setStyle", &json!({"ids": [a.0], "font": "Source Sans 3"})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let (first, last) = (imported_frame(doc, a), imported_frame(doc, b));
+    assert_eq!(first.runs[0].style.font_family, "Source Sans 3");
+    assert_eq!(format!("{}{}", first.plain_text(), last.plain_text()), parts.concat());
+    let last_run = last.runs.last().unwrap();
+    assert_eq!(last_run.style.font_family, "Zyxwvu Carried");
+    let keys: Vec<&str> = last.file_fonts_in_use().iter().map(|f| f.key.as_str()).collect();
+    assert_eq!(keys, ["carried"], "{:?}", last.plain_text());
+}
+
+/// A data set that holds the text a thread shows leaves the thread in the font the file carries, and
+/// applying it is no undo step.
+#[test]
+fn applying_the_shown_data_set_keeps_a_thread_in_its_carried_font() {
+    let (mut s, [a, b], parts) = session_with_carried_thread();
+    s.execute("variable.define", &json!({"name": "Story", "kind": "text"})).unwrap();
+    s.execute("variable.bind", &json!({"variable": "Story", "ids": [a.0]})).unwrap();
+    s.execute("dataset.capture", &json!({"name": "Shown"})).unwrap();
+    let steps = s.doc().unwrap().history.undo.len();
+    s.execute("dataset.select", &json!({"name": "Shown"})).unwrap();
+    assert_in_carried_font(&s, [a, b], &parts);
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+}
+
+/// A thread that carries no fonts flows after an edit as [`crate::cmd::threads::reflow`] flows it.
+#[test]
+fn a_thread_without_carried_fonts_flows_as_before() {
+    let (mut before, a, b) = thread_with_carried_font("letters fill the frame in an installed font ".repeat(6).as_str());
+    for id in [a, b] {
+        let NodeKind::Text(t) = &mut before.node_mut(id).unwrap().kind else { panic!("not text") };
+        t.file_fonts = None;
+        for r in &mut t.runs {
+            r.style.font_family = "Source Sans 3".into();
+            r.style.size *= 2.0;
+        }
+    }
+    let (mut plain, mut edited) = (before.clone(), before.clone());
+    // Any frame that is another node than before flows its thread.
+    for doc in [&mut plain, &mut edited] {
+        let NodeKind::Text(t) = &mut doc.node_mut(a).unwrap().kind else { panic!("not text") };
+        t.cached_ink = None;
+    }
+    crate::cmd::threads::reflow(&before, &mut plain);
+    crate::cmd::fileio::reflow_edited_threads(&before, &mut edited);
+    assert_ne!(imported_frame(&edited, a).plain_text(), imported_frame(&before, a).plain_text(), "larger type moves text to the next frame");
+    for id in [a, b] {
+        assert_eq!(imported_frame(&edited, id), imported_frame(&plain, id), "frame {id:?}");
+    }
+}
+
+/// Giving a restored thread one writing direction flows it in the font its file carries.
+#[test]
+fn a_thread_turned_to_one_direction_stays_in_its_carried_font() {
+    let (s, [a, b], parts) = session_with_carried_thread();
+    let mut doc = (*s.doc().unwrap().doc).clone();
+    let NodeKind::Text(t) = &mut doc.node_mut(a).unwrap().kind else { panic!("not text") };
+    t.vertical = true;
+    crate::cmd::threads::share_orientation(&mut doc);
+    assert!(imported_frame(&doc, b).vertical);
+    assert_eq!([a, b].map(|id| imported_frame(&doc, id).plain_text()).concat(), parts.concat());
+    for id in [a, b] {
+        assert_frame_in_carried_font(imported_frame(&doc, id));
+    }
+}
+
+/// Giving a restored thread one writing direction uses the named font or its substitute when a
+/// frame has no binding for that font.
+#[test]
+fn a_thread_turned_to_one_direction_with_an_unbound_frame_stays_in_the_named_font() {
+    let (s, [a, b], parts) = session_with_carried_thread();
+    let mut doc = (*s.doc().unwrap().doc).clone();
+    let NodeKind::Text(t) = &mut doc.node_mut(b).unwrap().kind else { panic!("not text") };
+    t.vertical = true;
+    t.file_fonts = None;
+
+    crate::cmd::threads::share_orientation(&mut doc);
+
+    assert!(!imported_frame(&doc, b).vertical);
+    assert_eq!([a, b].map(|id| imported_frame(&doc, id).plain_text()).concat(), parts.concat());
+    for id in [a, b] {
+        assert_frame_in_named_font(&doc, id);
+    }
+}
+
+/// Make the area frame `id` half as tall.
+fn halve_frame(doc: &mut Document, id: NodeId) {
+    let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+    let vectorcraft_doc::TextKind::Area { frame } = &mut t.kind else { panic!("not area type") };
+    frame.transform(craft_geom::Affine::scale_non_uniform(1.0, 0.5));
+}
+
+/// Text that an edit moves between frames in the carried font leaves the font database's generation
+/// as it was, so every other layout stays valid.
+#[test]
+fn an_edit_of_a_thread_in_a_carried_font_keeps_other_layouts() {
+    // Other tests change the generation this one reads.
+    if !crate::tests::in_own_process("cmd::fileio::tests_aiimport::an_edit_of_a_thread_in_a_carried_font_keeps_other_layouts") {
+        return;
+    }
+    let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
+    let (s, [a, b], parts) = session_with_carried_thread();
+    let before = (*s.doc().unwrap().doc).clone();
+    let mut doc = before.clone();
+    halve_frame(&mut doc, a);
+    let inputs = vectorcraft_text::layout_inputs();
+    crate::cmd::fileio::reflow_edited_threads(&before, &mut doc);
+    assert_eq!(vectorcraft_text::layout_inputs(), inputs);
+    let first = imported_frame(&doc, a);
+    assert!(first.plain_text().len() < parts[0].len(), "half the frame holds less: {:?}", first.plain_text());
+    for id in [a, b] {
+        assert_frame_in_carried_font(imported_frame(&doc, id));
+    }
+}
+
+/// Type that takes the carried font from the paragraph style of the frame before it is measured in
+/// that font, as the type that had it from the start.
+#[test]
+fn type_restyled_into_the_carried_font_as_a_thread_flows_is_measured_in_it() {
+    let (s, [a, b], parts) = session_with_carried_thread();
+    let story = parts.concat();
+    let mut doc = (*s.doc().unwrap().doc).clone();
+    for (name, family) in [("Carried", "Zyxwvu Carried"), ("Plain", "Source Sans 3")] {
+        let font = json!({"font_family": family, "font_style": "Regular"});
+        let mut style = vectorcraft_doc::TextStyleDef::new(name, serde_json::Map::new());
+        style.char_attrs = font.as_object().cloned().unwrap();
+        doc.para_styles.push(style);
+    }
+    let images = doc.images.clone();
+    for (id, text, name, family) in [(a, &story[..5], "Carried", "Zyxwvu Carried"), (b, &story[5..], "Plain", "Source Sans 3")] {
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+        let mut style = t.runs[0].style.clone();
+        style.font_family = family.into();
+        t.runs = vec![vectorcraft_doc::TextRun::new(text, style)];
+        t.para.style_name = Some(name.into());
+        t.file_fonts = None;
+        if id == a {
+            let font = vectorcraft_doc::FileFont { family: family.into(), style: "Regular".into(), key: "carried".into() };
+            t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![font], text)));
+            assert!(vectorcraft_text::FontDb::global().bind_file_fonts(t, |k| images.get(k)));
+        }
+    }
+    let mut before = doc.clone();
+    let NodeKind::Text(t) = &mut before.node_mut(a).unwrap().kind else { panic!("not text") };
+    t.para.style_name = Some("Plain".into());
+
+    crate::cmd::fileio::reflow_edited_threads(&before, &mut doc);
+
+    for (id, part) in [a, b].into_iter().zip(&parts) {
+        let t = imported_frame(&doc, id);
+        assert_eq!(&t.plain_text(), part);
+        assert_frame_in_carried_font(t);
+    }
+}
+
+/// A frame that keeps its text can return to the font its file carries after a family change.
+#[test]
+fn a_restyled_frame_can_return_to_its_carried_font() {
+    let (mut doc, a, b) = thread_with_carried_font("wide\nw");
+    let font = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    for (id, text) in [(a, "wide\n"), (b, "w")] {
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+        let mut style = t.runs[0].style.clone();
+        if id == b {
+            // The last paragraph's line is taller than the first frame.
+            style.size = 130.0;
+        }
+        t.runs = vec![vectorcraft_doc::TextRun::new(text, style)];
+        t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![font.clone()], text)));
+    }
+    load::initialize_file_threads(&mut doc, false, true);
+    for id in [a, b] {
+        assert_frame_in_carried_font(imported_frame(&doc, id));
+    }
+
+    for family in ["Source Sans 3", font.family.as_str()] {
+        let before = doc.clone();
+        let NodeKind::Text(t) = &mut doc.node_mut(b).unwrap().kind else { panic!("not text") };
+        for r in &mut t.runs {
+            r.style.font_family = family.into();
+        }
+
+        crate::cmd::fileio::reflow_edited_threads(&before, &mut doc);
+
+        assert_eq!(imported_frame(&doc, a).plain_text(), "wide\n");
+        assert_eq!(imported_frame(&doc, b).plain_text(), "w");
+        if family == "Source Sans 3" {
+            assert_frame_in_named_font(&doc, b);
+        }
+    }
+    for id in [a, b] {
+        assert_frame_in_carried_font(imported_frame(&doc, id));
+    }
+}
+
+/// Give the frames of `parts` their text in the carried font, the first frame's in capitals by its
+/// paragraph style. Returns the document as it was before the first frame took that style.
+fn style_first_frame_in_capitals(doc: &mut Document, parts: &[(NodeId, &str)]) -> Document {
+    let first = parts[0].0;
+    for (name, all_caps) in [("Caps", true), ("Plain", false)] {
+        let mut style = vectorcraft_doc::TextStyleDef::new(name, serde_json::Map::new());
+        style.char_attrs.insert("all_caps".into(), json!(all_caps));
+        doc.para_styles.push(style);
+    }
+    let images = doc.images.clone();
+    for &(id, text) in parts {
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+        let style = vectorcraft_doc::CharStyle { all_caps: id == first, font_family: "Zyxwvu Carried".into(), ..t.runs[0].style.clone() };
+        t.runs = vec![vectorcraft_doc::TextRun::new(text, style)];
+        let name = if id == first { "Caps" } else { "Plain" };
+        t.set_all_paras(vectorcraft_doc::ParaStyle { style_name: Some(name.into()), ..Default::default() });
+        let font = vectorcraft_doc::FileFont { family: "Zyxwvu Carried".into(), style: "Regular".into(), key: "carried".into() };
+        t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![font], text)));
+        assert!(vectorcraft_text::FontDb::global().bind_file_fonts(t, |k| images.get(k)));
+    }
+    crate::cmd::threads::mark_continued(doc);
+    let mut before = doc.clone();
+    let NodeKind::Text(t) = &mut before.node_mut(first).unwrap().kind else { panic!("not text") };
+    t.para.style_name = Some("Plain".into());
+    before
+}
+
+/// Type that a paragraph style sets in capitals as its thread flows leaves a carried font without
+/// them, which covers it as typed: the thread takes the substitute.
+#[test]
+fn type_restyled_into_capitals_its_carried_font_lacks_takes_the_substitute() {
+    let story = format!("WIDE {}", "wide letters fill the frame ".repeat(4));
+    let (mut doc, a, b) = thread_with_carried_font(&story);
+    let before = style_first_frame_in_capitals(&mut doc, &[(a, &story[..5]), (b, &story[5..])]);
+
+    crate::cmd::fileio::reflow_edited_threads(&before, &mut doc);
+
+    assert_eq!([a, b].map(|id| imported_frame(&doc, id).plain_text()).concat(), story);
+    for id in [a, b] {
+        for r in &imported_frame(&doc, id).runs {
+            assert!(r.style.all_caps, "{:?}", r.text);
+        }
+        assert_frame_in_named_font(&doc, id);
+    }
+}
+
+/// Three frames in a carried font with the first paragraph restyled in capitals.
+fn thread_with_first_paragraph_restyled() -> (Document, Document, [NodeId; 3]) {
+    let (doc, a, b) = thread_with_carried_font("WIDE wide letters w");
+    let mut s = Session::new();
+    s.add_document(doc, None);
+    let c = NodeId(s.execute("text.thread.add", &json!({"from": b.0, "at": [400, 10]})).unwrap()["id"].as_u64().unwrap());
+    let mut doc = (*s.doc().unwrap().doc).clone();
+    // Only the last frame has room for its letter: the first is 60 points tall, the second 100.
+    halve_frame(&mut doc, b);
+    let NodeKind::Text(t) = &mut doc.node_mut(c).unwrap().kind else { panic!("not text") };
+    t.runs[0].style.size = 130.0;
+    let before = style_first_frame_in_capitals(&mut doc, &[(a, "WIDE "), (b, "wide letters\n"), (c, "w")]);
+    (before, doc, [a, b, c])
+}
+
+/// A frame with a paragraph of its own that keeps its text stays in the carried font when a paragraph
+/// before it is set in capitals the font lacks.
+#[test]
+fn a_frame_that_keeps_its_text_stays_in_its_carried_font_when_another_is_restyled() {
+    let (before, mut doc, [a, b, c]) = thread_with_first_paragraph_restyled();
+
+    crate::cmd::fileio::reflow_edited_threads(&before, &mut doc);
+
+    let held = [a, b, c].map(|id| imported_frame(&doc, id).plain_text());
+    assert_eq!(held.concat(), "WIDE wide letters\nw");
+    assert_eq!(held[2], "w");
+    assert_frame_in_named_font(&doc, a);
+    assert_frame_in_carried_font(imported_frame(&doc, c));
+}
+
+/// A resized frame uses the substitute even when it keeps its text and styles.
+#[test]
+fn a_resized_frame_that_keeps_its_text_takes_the_substitute() {
+    let (before, mut doc, [_, _, c]) = thread_with_first_paragraph_restyled();
+    let NodeKind::Text(t) = &mut doc.node_mut(c).unwrap().kind else { panic!("not text") };
+    let vectorcraft_doc::TextKind::Area { frame } = &mut t.kind else { panic!("not area type") };
+    frame.transform(craft_geom::Affine::scale_non_uniform(1.0, 0.99));
+
+    crate::cmd::fileio::reflow_edited_threads(&before, &mut doc);
+
+    assert_eq!(imported_frame(&doc, c).plain_text(), "w");
+    assert_frame_in_named_font(&doc, c);
+}
+
+/// A frame that keeps its text and takes a new paragraph style uses the substitute when the story
+/// gives up the carried font.
+#[test]
+fn a_restyled_frame_that_keeps_its_text_takes_the_substitute() {
+    let (before, mut doc, [_, b, c]) = thread_with_first_paragraph_restyled();
+    // The edited style after the break applies to the paragraph that starts in the last frame.
+    let NodeKind::Text(t) = &mut doc.node_mut(b).unwrap().kind else { panic!("not text") };
+    let caps = vectorcraft_doc::ParaStyle { style_name: Some("Caps".into()), ..Default::default() };
+    t.set_paragraph_styles(vec![t.para.clone(), caps]);
+
+    crate::cmd::fileio::reflow_edited_threads(&before, &mut doc);
+
+    let last = imported_frame(&doc, c);
+    assert_eq!(last.plain_text(), "w");
+    assert_eq!(last.para_at(0).style_name.as_deref(), Some("Caps"));
+    assert!(last.runs[0].style.all_caps);
+    assert!(last.file_fonts_in_use().is_empty());
+}
+
+/// Put the art of `doc`'s first layer in a symbol, and open the symbol for editing on that layer.
+fn open_in_symbol(doc: &mut Document) {
+    let art = Node::group(doc.alloc_id(), doc.layers[0].children().unwrap().to_vec());
+    doc.symbols.push(vectorcraft_doc::Symbol { name: "Threaded".into(), dynamic: false, art: Arc::new(art) });
+    doc.symbol_edit = Some(vectorcraft_doc::SymbolEdit {
+        symbol: "Threaded".into(),
+        layer: doc.layers[0].id,
+        instance: None,
+        xf: craft_geom::Affine::IDENTITY,
+        group: true,
+        changed: false,
+        back_isolation: None,
+        back_layer: None,
+    });
+}
+
+/// Halve frame `id` of the symbol that `doc` edits, and lay out the editing layer and the stored art
+/// as an edit does.
+fn halve_frame_in_symbol(doc: &mut Document, id: NodeId) {
+    let before = doc.clone();
+    halve_frame(doc, id);
+    crate::cmd::fileio::reflow_edited_threads(&before, doc);
+    assert_ne!(imported_frame(doc, id).plain_text(), imported_frame(&before, id).plain_text(), "half the frame holds less");
+    let mut wrap = crate::cmd::textwrap::WrapRefreshBudget::new();
+    assert!(crate::cmd::symboledit::sync_text_layout(&before, &before, doc, &mut wrap).unwrap());
+}
+
+/// While a symbol is edited, its stored art takes the split and the font of the editing layer.
+#[test]
+fn a_thread_edited_in_a_symbol_stays_in_its_carried_font_in_the_definition() {
+    let (s, [a, b], _) = session_with_carried_thread();
+    let mut doc = (*s.doc().unwrap().doc).clone();
+    open_in_symbol(&mut doc);
+    halve_frame_in_symbol(&mut doc, a);
+
+    let stored = doc.symbols[0].art.children().unwrap();
+    assert_eq!(stored.iter().map(|n| n.id).collect::<Vec<_>>(), [a, b]);
+    for node in stored {
+        let NodeKind::Text(t) = &node.kind else { panic!("not text") };
+        assert_eq!(t.plain_text(), imported_frame(&doc, node.id).plain_text());
+        assert_frame_in_carried_font(t);
+    }
+}
+
+/// A symbol's story in more carried fonts than one frame draws in is stored in all of them, as the
+/// editing layer shows it, while no frame needs more.
+#[test]
+fn a_story_in_many_fonts_edited_in_a_symbol_keeps_them_in_the_definition() {
+    let most = vectorcraft_doc::text::MAX_FILE_FONTS;
+    let (mut doc, a, b, last) = thread_in_many_fonts(most);
+    // Line breaks in the first frame's last font fill it, so the story in the wide font starts in the second.
+    let images = doc.images.clone();
+    let NodeKind::Text(t) = &mut doc.node_mut(a).unwrap().kind else { panic!("not text") };
+    t.runs.last_mut().unwrap().text.push_str(&"\n".repeat(5));
+    let fonts = t.file_fonts.take().unwrap().fonts;
+    t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(fonts, &t.plain_text())));
+    assert!(vectorcraft_text::FontDb::global().bind_file_fonts(t, |key| images.get(key)));
+    load::initialize_file_threads(&mut doc, false, true);
+    let mut s = Session::new();
+    s.add_document(doc, None);
+    let c = NodeId(s.execute("text.thread.add", &json!({"from": b.0, "at": [400, 10]})).unwrap()["id"].as_u64().unwrap());
+    let mut doc = (*s.doc().unwrap().doc).clone();
+    open_in_symbol(&mut doc);
+    halve_frame_in_symbol(&mut doc, b);
+
+    assert_eq!(imported_frame(&doc, a).file_fonts_in_use().len(), most);
+    for id in [b, c] {
+        assert!(imported_frame(&doc, id).file_fonts_in_use().contains(&last), "frame {id:?}");
+    }
+    let stored = doc.symbols[0].art.children().unwrap();
+    assert_eq!(stored.len(), 3);
+    for node in stored {
+        let NodeKind::Text(t) = &node.kind else { panic!("not text") };
+        let shown = imported_frame(&doc, node.id);
+        assert_eq!(t.plain_text(), shown.plain_text());
+        assert_eq!(t.file_fonts_in_use(), shown.file_fonts_in_use(), "{:?}", t.plain_text());
+    }
+}
+
 /// A frame keeps only the thread's fonts that its final runs use.
 #[test]
 fn threaded_frames_keep_only_the_carried_fonts_they_use() {
@@ -1057,6 +1702,40 @@ fn thread_with_two_subsets(first_part: &str, second_part: &str, advance: f64) ->
         assert!(db.bind_file_fonts(t, |key| images.get(key)));
     }
     (with_bound_images(doc, images, &[a, b]), a, b)
+}
+
+/// An empty frame's subset of the same font leaves the story in the one its type is set in, and stays
+/// on the frame.
+#[test]
+fn an_unused_saved_subset_does_not_veto_an_edits_carried_font() {
+    let (doc, a, b) = thread_with_two_subsets("Hi", "", 400.0);
+    let texts = [a, b].map(|id| imported_frame(&doc, id));
+    assert_eq!(texts[1].file_fonts_in_use()[0].key, "second-subset");
+
+    let (_, fonts) = load::fit_in_edited_fonts(&doc, &texts, |_| vec![]);
+    assert_eq!(fonts.len(), 1);
+
+    let mut resized = doc.clone();
+    halve_frame(&mut resized, a);
+    crate::cmd::fileio::reflow_edited_threads(&doc, &mut resized);
+    assert_eq!(imported_frame(&resized, a).plain_text(), "Hi");
+    assert_frame_in_carried_font(imported_frame(&resized, a));
+    let empty = imported_frame(&resized, b);
+    assert!(empty.plain_text().is_empty());
+    assert_eq!(empty.file_fonts_in_use(), texts[1].file_fonts_in_use());
+}
+
+/// An empty first frame that names the story's font by another key leaves the story in it.
+#[test]
+fn an_empty_frames_other_key_for_the_same_font_leaves_the_story_in_it() {
+    let (mut doc, a, b) = thread_with_two_subsets("Hi", "", 400.0);
+    let same = doc.images["carried"].clone();
+    doc.images.insert("second-subset".into(), same);
+    let [last, first] = [a, b].map(|id| imported_frame(&doc, id));
+    assert_eq!(first.file_fonts_in_use()[0].key, "second-subset");
+
+    let (_, fonts) = load::fit_in_edited_fonts(&doc, &[first, last], |_| vec![]);
+    assert_eq!(fonts.len(), 1);
 }
 
 #[test]
