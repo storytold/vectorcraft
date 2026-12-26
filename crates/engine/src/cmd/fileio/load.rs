@@ -1007,6 +1007,8 @@ std::thread_local! {
     /// How many times this thread decoded the image or the layers of a file, or a drawing or a text file
     /// it opens ([`noting_inks`]).
     pub(crate) static DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many times this thread read the linked files of a document that opens ([`resolve_links`]).
+    pub(crate) static LINK_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Runs `decode`, which reads the image or the layers of a file, a drawing or a text file, with `through`
@@ -1612,6 +1614,26 @@ pub struct ReadFile {
     /// The document before its linked files were read, when reading them turned inks into RGB. Boxed,
     /// as `taken` is.
     linked: Option<Box<LinkedInks>>,
+    /// The file as it was before it was decoded again, while images it had are missing until the linked
+    /// files are read ([`ReadFile::keep_first_read`]).
+    first: Option<Box<FirstRead>>,
+}
+
+/// A file whose inks became RGB as it was before [`ReadFile::decode_again`] decoded it again: the fields of
+/// [`ReadFile`] that this replaces.
+struct FirstRead {
+    /// Its [`images_read`].
+    had: Vec<bool>,
+    loaded: Loaded,
+    links: Resolved,
+    policy_changed: bool,
+    rest: Option<Rest>,
+    left: Option<Left>,
+    type_left: bool,
+    document_fonts: Option<crate::cmd::documentfonts::Loaded>,
+    taken: Option<Box<TakenImages>>,
+    tagged: Option<Box<TaggedDocument>>,
+    decoded: Option<Box<DecodedImages>>,
 }
 
 /// A document of a file, other than a raster image file, that shows linked files whose inks became RGB
@@ -1805,6 +1827,8 @@ impl TakenImages {
 /// ([`crate::cmd::links::resolve_in_own_colors`]) → what became of them, and the settings noted when inks
 /// of a file became RGB as it was read.
 fn resolve_links(doc: &mut Document, base: crate::cmd::links::LinkBase, update: bool, low_res_proxy_eps: bool) -> (Resolved, Option<InkSource>) {
+    #[cfg(test)]
+    LINK_READS.with(|n| n.set(n.get() + 1));
     watch_inks(|| crate::cmd::links::resolve_in_own_colors(doc, base, update, low_res_proxy_eps))
 }
 
@@ -2015,6 +2039,7 @@ pub fn read_for_open_asking(
         decided: None,
         source,
         linked: None,
+        first: None,
     };
     if file.has_editable_alternative() || (ask && file.choice.is_none() && file.ask().is_some()) {
         return Ok(file);
@@ -2084,6 +2109,7 @@ pub fn read_for_template(name: &str, bytes: &[u8], path: Option<&str>, prefs: &T
         decided: None,
         source,
         linked: None,
+        first: None,
     };
     file.finish_read()?;
     Ok(file)
@@ -2220,8 +2246,12 @@ impl ReadFile {
         if self.decode_again()? {
             self.apply_answer()?;
         }
-        self.read_links_again();
+        self.read_links_again()?;
         self.finish_left()?;
+        if self.keep_first_read() {
+            self.apply_answer()?;
+            self.finish_left()?;
+        }
         self.take_images_again()?;
         self.finish_type()?;
         vectorcraft_doc::cancel::check()?;
@@ -2240,10 +2270,10 @@ impl ReadFile {
     /// Decode a file whose inks became RGB ([`InkFile`]) again when the color settings they went through
     /// changed, and leave the rest to do as after the first time → whether it did. The answer to its
     /// profile question stays the answer to the question it was given to. A cancel, an error, leaves
-    /// the file as it was. When the file can't be decoded again, such as for lack of memory, or comes
-    /// without an image it had, such as one it links to whose file is gone, or the profile its answer
-    /// assigned is no longer loaded, it keeps the colors it was decoded in, with a note
-    /// ([`OLD_INK_COLORS`]).
+    /// the file as it was. When the file can't be decoded again, such as for lack of memory, or the
+    /// profile its answer assigned is no longer loaded, it keeps the colors it was decoded in, with a note
+    /// ([`OLD_INK_COLORS`]). When it comes without an image it had, the file as it was is kept until the
+    /// linked files are read ([`Self::keep_first_read`]).
     fn decode_again(&mut self) -> Result<bool> {
         let (Some((through, assigned)), Some(source)) = (self.inks_changed(), self.source.as_mut()) else { return Ok(false) };
         let opts = LoadOptions { color_mode: None, ..self.opts.clone() };
@@ -2258,54 +2288,105 @@ impl ReadFile {
             }
         });
         vectorcraft_doc::cancel::check()?;
-        // A read that lost images doesn't replace one that has them. The linked files that the import
-        // didn't find may be found from the document's folder, as after the first read.
-        let had = images_read(&self.loaded.doc);
-        let whole = |read: &Loaded| {
-            !lost_images(&had, &images_read(&read.doc)) || {
-                let (mut doc, base) = (read.doc.clone(), crate::cmd::links::LinkBase::file(self.path.as_deref()));
-                vectorcraft_doc::cancel::quiet(|| resolve_links(&mut doc, base, source.rest.update_links, source.rest.low_res_proxy_eps));
-                !lost_images(&had, &images_read(&doc))
-            }
-        };
-        let lost = loaded.as_ref().is_some_and(|read| read.as_ref().is_ok_and(|read| !whole(read)));
-        vectorcraft_doc::cancel::check()?;
-        let Some(Ok(loaded)) = loaded.filter(|_| !lost) else {
-            self.source = None;
-            self.loaded.warnings.push(OLD_INK_COLORS.to_owned());
-            if let Some(decoded) = &mut self.decoded {
-                decoded.warnings.push(OLD_INK_COLORS.to_owned());
-            }
-            if lost {
-                // Keep the resolved document and its images by skipping another link read.
-                self.linked = None;
-            } else if let Some(linked) = &mut self.linked {
-                linked.warnings.push(OLD_INK_COLORS.to_owned());
-            }
+        let Some(Ok(loaded)) = loaded else {
+            self.keep_old_inks();
             return Ok(false);
         };
-        self.rest = Some(source.rest);
+        let rest = source.rest;
         match &loaded.inks {
             Some(inks) => source.inks = inks.clone(),
             None => self.source = None,
         }
-        self.loaded = loaded;
-        self.links = Resolved::default();
-        self.policy_changed = false;
-        self.type_left = false;
-        self.document_fonts = None;
-        (self.left, self.taken, self.tagged, self.decoded, self.linked) = (None, None, None, None, None);
+        // The file as it was first read stays the one to keep when it is decoded a third time.
+        let had = self.first.as_ref().map_or_else(|| images_read(&self.loaded.doc), |first| first.had.clone());
+        let lost = lost_images(&had, &images_read(&loaded.doc));
+        let was = FirstRead {
+            had,
+            loaded: std::mem::replace(&mut self.loaded, loaded),
+            links: std::mem::take(&mut self.links),
+            policy_changed: std::mem::take(&mut self.policy_changed),
+            rest: self.rest.replace(rest),
+            left: self.left.take(),
+            type_left: std::mem::take(&mut self.type_left),
+            document_fonts: self.document_fonts.take(),
+            taken: self.taken.take(),
+            tagged: self.tagged.take(),
+            decoded: self.decoded.take(),
+        };
+        self.linked = None;
+        // The linked files that the import didn't find may be found from the document's folder.
+        self.first = if lost { self.first.take().or_else(|| Some(Box::new(was))) } else { None };
         Ok(true)
     }
 
-    /// Put a document back as it was before its linked files were read, for [`Self::finish_left`] to
-    /// read them, when the color settings that turned inks of theirs into RGB changed since.
-    fn read_links_again(&mut self) {
-        if let Some(linked) = self.linked.take_if(|linked| linked.changed(&self.loaded.doc)) {
-            let LinkedInks { doc, warnings, svg_placeholders, left, .. } = *linked;
-            (self.loaded.doc, self.loaded.warnings, self.loaded.svg_placeholders) = (doc, warnings, svg_placeholders);
-            self.left = Some(left);
+    /// Don't decode the file again: note that its images keep the colors they were read with
+    /// ([`OLD_INK_COLORS`]), also for each document the file can be put back to.
+    fn keep_old_inks(&mut self) {
+        self.source = None;
+        let kept = [
+            Some(&mut self.loaded.warnings),
+            self.decoded.as_mut().map(|decoded| &mut decoded.warnings),
+            self.tagged.as_mut().map(|tagged| &mut tagged.warnings),
+            self.linked.as_mut().map(|linked| &mut linked.warnings),
+        ];
+        kept.into_iter().flatten().for_each(|warnings| warnings.push(OLD_INK_COLORS.to_owned()));
+    }
+
+    /// Once the linked files of a file that was decoded again are read: put it back as it was before when
+    /// an image it had is missing, such as one it links to whose file is gone, with a note
+    /// ([`OLD_INK_COLORS`]) → whether it did. What was left to do then is left to do again.
+    fn keep_first_read(&mut self) -> bool {
+        let Some(first) = self.first.take().filter(|first| lost_images(&first.had, &images_read(&self.loaded.doc))) else { return false };
+        let FirstRead { loaded, links, policy_changed, rest, left, type_left, document_fonts, taken, tagged, decoded, .. } = *first;
+        (self.loaded, self.links, self.policy_changed, self.rest, self.left) = (loaded, links, policy_changed, rest, left);
+        (self.type_left, self.document_fonts) = (type_left, document_fonts);
+        // Its linked files aren't read again, so the images they gave stay.
+        (self.taken, self.tagged, self.decoded, self.linked) = (taken, tagged, decoded, None);
+        self.keep_old_inks();
+        true
+    }
+
+    /// Read the linked files of a document again, from the document as it was before they were read, when
+    /// the color settings that turned inks of theirs into RGB changed since. When an image comes without
+    /// its file this time, the document stays as it was, with a note ([`OLD_INK_COLORS`]). A cancel, an
+    /// error, leaves it as it was and the files to read again.
+    fn read_links_again(&mut self) -> Result<()> {
+        let Some(linked) = self.linked.take_if(|linked| linked.changed(&self.loaded.doc)) else { return Ok(()) };
+        let LinkedInks { inks, doc, warnings, svg_placeholders, left } = *linked;
+        let had = images_read(&self.loaded.doc);
+        let was = (self.replace_document(doc, warnings, svg_placeholders), std::mem::take(&mut self.links), self.type_left);
+        self.left = Some(left);
+        let read = self.finish_left();
+        if read.is_ok() && !lost_images(&had, &images_read(&self.loaded.doc)) {
+            return Ok(());
         }
+        let ((doc, warnings, svg_placeholders), links, type_left) = was;
+        let (doc, warnings, svg_placeholders) = self.replace_document(doc, warnings, svg_placeholders);
+        (self.links, self.type_left) = (links, type_left);
+        match read {
+            // Canceled: `finish_left` left the document as it was given.
+            Err(_) => self.linked = self.left.take().map(|left| Box::new(LinkedInks { inks, doc, warnings, svg_placeholders, left })),
+            Ok(()) => {
+                self.linked = None;
+                self.loaded.warnings.push(OLD_INK_COLORS.to_owned());
+            }
+        }
+        read
+    }
+
+    /// Put `doc`, with its warnings and SVG placeholders, in the place of the document → what was there.
+    fn replace_document(
+        &mut self,
+        doc: Document,
+        warnings: Vec<String>,
+        svg_placeholders: Vec<vectorcraft_svg::LinkPlaceholder>,
+    ) -> (Document, Vec<String>, Vec<vectorcraft_svg::LinkPlaceholder>) {
+        let loaded = &mut self.loaded;
+        (
+            std::mem::replace(&mut loaded.doc, doc),
+            std::mem::replace(&mut loaded.warnings, warnings),
+            std::mem::replace(&mut loaded.svg_placeholders, svg_placeholders),
+        )
     }
 
     /// Lay out the type, once, after the linked files are read. A cancellation during the search for

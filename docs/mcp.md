@@ -4074,9 +4074,9 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   again when the working CMYK space or the black point compensation those inks went through changed, or
   opens in the colors it was read with, with a warning, when that fails. A CDR, FreeHand, Affinity, SVG, EPS or
   PostScript drawing or a Word file with images whose inks were converted to RGB when it was read is decoded again the
-  same way, and the linked files of a document are read again when the settings their inks went through changed.
-  That is VectorCraft's own rule. It does not cover a CMYK image with transparency that a
-  placed document links to: such an image keeps the colors it was first read in. The inks of a file that a document
+  same way, and the linked files of a document are read again when the settings their inks went through changed. When
+  one of them is gone by then, the document keeps its images as they were first read, with the same warning. That is
+  VectorCraft's own rule. It does not cover a CMYK image with transparency that a placed document links to: such an image keeps the colors it was first read in. The inks of a file that a document
   links to go through that document's own settings also when `file.recovery.restore` opens it, or when it is the New
   Document profile `file.new` starts with, whatever document is in front. The inks of a file that a placed document
   links to, or that the defaults `file.newProfiles.applyDefaults` takes use, go through the settings of the document
@@ -4106,9 +4106,11 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   `cmykPolicy` is. For a file that is opened these are the working color settings, whatever profiles the document in
   front is assigned, with the CMYK profile that `profileChoice` assigns the file, if any. For an image that is placed,
   embedded or pasted they are those of the document that takes it in. When they changed since the image was read, it is
-  decoded again, or keeps the colors it was read with, with a warning, when that fails. A placed drawing or Word file is
-  read again the same way. A file that comes without an image it had when it is read again, such as one that links to a
-  file that is gone, keeps its images as they were first read, with the same warning. That is VectorCraft's own rule.
+  decoded again, or keeps the colors it was read with, with a warning, when that fails. A drawing or Word file whose art
+  is embedded when it is placed is read again the same way. One that stays linked as a document, such as an EPS file
+  placed with `link`, is not: its art is kept apart from the document's color settings. A file that comes without an
+  image it had when it is read again, such as one that links to a file that is gone, keeps its images as they were first
+  read, with the same warning. That is VectorCraft's own rule.
   The CMYK bitmaps with transparency of a CDR, FreeHand, Affinity or SVG drawing or a Word file, the files an SVG links
   to included, the 1-bit bitmaps of a CDR drawing that show a CMYK color, and the images of an EPS or PostScript file in
   an indexed, Separation or DeviceN color space whose colors are CMYK are stored as RGB the same way when the file is

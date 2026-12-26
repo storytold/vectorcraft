@@ -76,11 +76,8 @@ fn docx(see_through: bool) -> Vec<u8> {
     );
     let image = format!(r#"<Relationship Id="rId1" Type="{office}/image" Target="media/image1.tif"/>"#);
     let rels = format!(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{image}</Relationships>"#);
-    let files = [
-        ("word/document.xml", main.into_bytes()),
-        ("word/_rels/document.xml.rels", rels.into_bytes()),
-        ("word/media/image1.tif", tiff(see_through)),
-    ];
+    let files =
+        [("word/document.xml", main.into_bytes()), ("word/_rels/document.xml.rels", rels.into_bytes()), ("word/media/image1.tif", tiff(see_through))];
     zip::store(&files).unwrap()
 }
 
@@ -398,6 +395,78 @@ fn an_opened_svg_keeps_its_first_image_when_a_different_link_becomes_available()
         let r = open_read(&mut Session::new(), read).unwrap();
         assert_eq!(old_color_notes(&r), 1, "{r}");
     });
+}
+
+/// The linked files of an SVG that the import doesn't find are read once more when the drawing is read again,
+/// so that the images checked are the ones it opens with.
+#[test]
+fn an_opened_svg_reads_its_links_once_for_each_read_of_the_drawing() {
+    let dir = vectorcraft_testkit::TempDir::new("drawing-inks");
+    let path = dir.join("linked.svg");
+    let path = path.to_str().unwrap();
+    let tiff = tiff(true);
+    let data = vectorcraft_format::base64_encode(&tiff);
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40">
+        <image width="40" height="40" href="data:image/tiff;base64,{data}"/>
+        <image x="40" width="40" height="40" href="assets/ink.tif"/>
+    </svg>"#
+    );
+    std::fs::write(path, &svg).unwrap();
+    std::fs::write(dir.join("ink.tif"), tiff).unwrap();
+
+    let open = || read_for_open(path, svg.as_bytes(), Some(path.to_owned()), &json!({}), false, false);
+    load::LINK_READS.set(0);
+    let mut read = cms::with_active(under(cms::GENERIC_CMYK), open).unwrap();
+    assert_eq!(load::LINK_READS.get(), 1);
+    cms::with_active(under(cms::DEVICE_CMYK), || {
+        read.finish_read().unwrap();
+        assert_eq!(load::LINK_READS.get(), 2, "one more");
+        assert_eq!(load::images_read(read.document()), [true, true]);
+        assert_eq!(colors(read.document()), BTreeSet::from([SHOWN]));
+        assert!(!read.read_left());
+        let r = open_read(&mut Session::new(), read).unwrap();
+        assert_eq!(old_color_notes(&r), 0, "{r}");
+    });
+}
+
+/// An SVG whose only inks are those of a linked file that the import doesn't find has that file read again
+/// for another working CMYK space. A cancel leaves it to do. The first image stays, with a note, when the
+/// file is gone by then.
+#[test]
+fn an_opened_svg_keeps_the_image_of_a_linked_file_that_is_gone_when_it_is_read_again() {
+    use crate::cancel::{CancelToken, scope};
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><image width="40" height="40" href="assets/ink.tif"/></svg>"#;
+    for gone in [false, true] {
+        let dir = vectorcraft_testkit::TempDir::new("drawing-inks");
+        let (path, image) = (dir.join("linked.svg"), dir.join("ink.tif"));
+        let path = path.to_str().unwrap();
+        std::fs::write(path, svg).unwrap();
+        std::fs::write(&image, tiff(true)).unwrap();
+        let open = || read_for_open(path, svg, Some(path.to_owned()), &json!({}), false, false);
+        let mut read = cms::with_active(under(cms::GENERIC_CMYK), open).unwrap();
+        let first = image_bytes(read.document());
+        assert!(matches!(first.as_slice(), [Some(_)]), "gone: {gone}: found by its name");
+        if gone {
+            std::fs::remove_file(&image).unwrap();
+        }
+        cms::with_active(under(cms::DEVICE_CMYK), || {
+            let token = CancelToken::new();
+            token.cancel();
+            assert!(matches!(scope(&token, None, || read.finish_read()), Err(crate::EngineError::Cancelled)), "gone: {gone}");
+            assert_eq!(image_bytes(read.document()), first, "gone: {gone}: canceled");
+            assert!(read.read_left(), "gone: {gone}: left to do");
+            read.finish_read().unwrap();
+            assert!(!read.read_left(), "gone: {gone}: done");
+            if gone {
+                assert_eq!(image_bytes(read.document()), first, "the first image");
+            } else {
+                assert_eq!(colors(read.document()), BTreeSet::from([SHOWN]));
+            }
+            let r = open_read(&mut Session::new(), read).unwrap();
+            assert_eq!(old_color_notes(&r), usize::from(gone), "gone: {gone}: {r}");
+        });
+    }
 }
 
 /// The 1-bit image of an EPS file shows the color a path filled with the same inks does in the working
