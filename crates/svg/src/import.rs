@@ -277,19 +277,22 @@ pub(crate) fn import_finding(
         Cow::Borrowed(_) => None,
         Cow::Owned(prepared) => Some(parse(prepared)?),
     };
+    // Before usvg copies what `<use>`s show and the style values of each copy: the text usvg reads.
+    let read = prepared.as_ref().unwrap_or(&xml);
+    let spent = if rewritten || prepared.is_some() { budget::check(read, budget::Cost::limits(), usize::MAX)? } else { spent };
     // Found in this text, where each element has the id usvg gives it: a made-up one, or that of the
     // `<text>` it stands for.
     let mut circles_opened = Edits::default();
-    links::open_circles(&src, prepared.as_ref().unwrap_or(&xml), &mut circles_opened);
+    links::open_circles(&src, read, &mut circles_opened);
     let src = circles_opened.apply(&src);
     let opened = match &src {
         Cow::Borrowed(_) => None,
         Cow::Owned(opened) => Some(parse(opened)?),
     };
-    // Before usvg copies what `<use>`s show and the style values of each copy: the text usvg reads.
-    let read = opened.as_ref().or(prepared.as_ref()).unwrap_or(&xml);
-    let changed = rewritten || prepared.is_some() || opened.is_some();
-    let spent = if changed { budget::check(read, budget::Cost::limits(), usize::MAX)? } else { spent };
+    let (read, spent) = match &opened {
+        Some(opened) => (opened, budget::check(opened, budget::Cost::limits(), usize::MAX)?),
+        None => (read, spent),
+    };
     let spent = spent.add(budget::moves_left_out(moves, read));
     // Before usvg converts them by recursion, each as many times as the SVG makes it.
     let reuse = circles::measure(read).ok_or(SvgError::EndlessLinks)?;

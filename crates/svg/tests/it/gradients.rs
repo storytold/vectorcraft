@@ -189,20 +189,39 @@ fn links_to_an_id_given_twice_lead_to_the_last() {
     assert_eq!((read[0].stops.len(), read[0].spread), (2, GradientSpread::Reflect));
 }
 
-/// A pattern on a circle of links that `a`, which nothing paints with, links into: `b` has the tile and
-/// takes its size from `c`, also once the link between them is left out.
+/// A pattern on a circle of links that `a` links into: `b` has the tile and takes its size from `c`, also
+/// once the link between them is left out.
 #[test]
 fn a_pattern_on_an_opened_circle_keeps_the_size_it_takes_from_the_others() {
     let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><defs><pattern id='a' href='#b'/>\
                <pattern id='b' href='#c'><rect width='2' height='2' fill='#0f0'/></pattern>\
-               <pattern id='c' href='#b' width='5' height='5' patternUnits='userSpaceOnUse'/></defs><rect width='10' height='10' fill='url(#b)'/></svg>";
+               <pattern id='c' href='#b' width='5' height='5' patternUnits='userSpaceOnUse'/></defs>\
+               <rect width='10' height='10' fill='url(#a)'/><rect width='10' height='10' fill='url(#b)'/></svg>";
     let d = import(svg).unwrap();
-    let paint = d.layers[0].children().unwrap()[0].appearance.fill_paint().clone();
-    assert!(matches!(paint, Paint::Pattern { .. }), "{paint:?}");
+    let paints: Vec<_> = d.layers[0].children().unwrap().iter().map(|n| n.appearance.fill_paint().clone()).collect();
+    assert!(matches!(paints[..], [Paint::Pattern { .. }, Paint::Pattern { .. }]), "{paints:?}");
 }
 
-/// Whether or not a later element with the id that a gradient has ends the links to that id, `y` takes
-/// its spread from `z`. What stands for a `<text>` when usvg reads the file has its id, but not those
+/// A circle of links stays while nothing drawn leads into it, so a rule that selects by the link still
+/// matches.
+#[test]
+fn a_circle_nothing_drawn_leads_into_keeps_its_links() {
+    let gradient = |defs: &str| {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><style>linearGradient[href='#c'] &gt; stop {{ stop-color: #f00 }}</style>\
+             <defs>{defs}<linearGradient id='b' href='#c'><stop/><stop offset='1'/></linearGradient><linearGradient id='c' href='#b'/></defs>\
+             <rect width='10' height='10' fill='url(#b)'/></svg>"
+        );
+        imported_gradients(&svg)
+    };
+    let read = gradient("<linearGradient id='a' href='#b'/>");
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].stops[0].color, Color::rgb8(255, 0, 0));
+    assert_eq!(read, gradient(""));
+}
+
+/// Whether or not a later element with the id that a gradient has ends the links to that id, `a` takes
+/// its stops from `y` and its spread from `z`. What stands for a `<text>` when usvg reads the file has its id, but not those
 /// inside it. An object with an empty `id` in another namespace before its `xml:id` gets another id.
 /// Without the id the gradients link in a circle that `a` links into: the link of `y`, which has the
 /// stops, is left out, and the spread is written on `y`.
@@ -219,7 +238,7 @@ fn a_gradient_keeps_its_spread_whether_or_not_a_later_element_ends_the_links() {
         let svg = format!(
             "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><defs><linearGradient id='a' href='#y'/><linearGradient id='x' href='#y'/>\
              <linearGradient id='y' href='#z'><stop stop-color='#f00'/><stop offset='1' stop-color='#00f'/></linearGradient>\
-             <linearGradient id='z' href='#x' spreadMethod='reflect'/>{last}</defs><rect width='10' height='10' fill='url(#y)'/></svg>"
+             <linearGradient id='z' href='#x' spreadMethod='reflect'/>{last}</defs><rect width='10' height='10' fill='url(#a)'/></svg>"
         );
         let read = imported_gradients(&svg);
         assert_eq!(read.len(), 1, "{last}");

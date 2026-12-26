@@ -23,8 +23,8 @@
 //!
 //! usvg also goes along the `href`s of a pattern, gradient or filter for what it doesn't give itself.
 //! It stops at one that links to itself or back to the first. A circle further along has no end.
-//! `links` opens such circles before the XML is measured here. An SVG that still draws a resource
-//! leading to one is refused, also when that resource gives all usvg looks for.
+//! An SVG that draws a resource leading to one is measured as endless, also when that resource gives all
+//! usvg looks for; `links` opens the circle then, and what it leaves is measured again.
 //!
 //! An id names the last element that has it, except for a `<use>`, which shows the first
 //! (`budget`). Values follow usvg's own cascade: presentation attributes, then the style sheets'

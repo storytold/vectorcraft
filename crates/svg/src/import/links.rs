@@ -2,8 +2,8 @@
 //! (stops, content, attributes) from the one it links to, and so on along the links. usvg follows
 //! them until it is back at the element it started from (`HrefIter`,
 //! `usvg-0.48.1/src/parser/svgtree/mod.rs:619`), so from an element that links into a circle it is
-//! not part of (`a` → `b` → `c` → `b`) it never stops. Before usvg reads the SVG, one link of such a
-//! circle is left out: the link of an element with stops or content of its own, or else the one that
+//! not part of (`a` → `b` → `c` → `b`) it never stops. Before usvg reads an SVG that draws with such
+//! an element, one link of each such circle is left out: the link of an element with stops or content of its own, or else the one that
 //! closes the circle. The attributes that element took through its link are written on it, so every
 //! element of the circle is drawn as before. ([`super::server_transform`] has written the transforms.)
 //!
@@ -19,7 +19,7 @@ use craft_svg::tree::usvg::roxmltree;
 use super::css::XNode;
 use super::prepass::tag_name_end;
 use super::server_transform::quote;
-use super::{Edits, budget};
+use super::{Edits, budget, circles};
 
 /// The elements that take what they lack from the one they link to, by kind: usvg stops at a link
 /// to another kind.
@@ -260,20 +260,34 @@ fn id<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
     read_attributes(n).find(|a| a.name() == "id").map(|a| a.value()).filter(|id| !id.is_empty())
 }
 
-/// Leaves out a link of each circle in `xml` (the text `svg`) that usvg would follow without end. `xml`
-/// has the ids that usvg reads: of an element that gets another id later, the one it has now would
-/// count.
+/// When something drawn leads usvg into a circle of links without end, leaves out a link of each such
+/// circle in `xml` (the text `svg`). An SVG that usvg reads to its end stays as it is: a style sheet can
+/// select by a link. `xml` has passed `budget::check` and has the ids that usvg reads: of an element that
+/// gets another id later, the one it has now would count.
 pub(super) fn open_circles(svg: &str, xml: &roxmltree::Document, edits: &mut Edits) {
-    let mut closing = Links::read(xml, |_| None).closing();
-    // The ids in what `<use>`s show can only end links, so they are looked up when there is a circle.
-    if !closing.is_empty() {
-        let uses = budget::Measure::new(xml);
-        let shows = |u| match uses.shows(u) {
-            budget::Shows::All(n) => Some(n).filter(budget::is_part),
-            _ => None,
-        };
-        closing = Links::read(xml, shows).closing();
+    let closing = closing(xml);
+    if !closing.is_empty() && circles::measure(xml).is_none() {
+        leave_out(svg, closing, edits);
     }
+}
+
+/// The links to leave out of `xml`, whether or not something drawn leads to them.
+fn closing<'a, 'i>(xml: &'a roxmltree::Document<'i>) -> Vec<Closing<'a, 'i>> {
+    let closing = Links::read(xml, |_| None).closing();
+    // The ids in what `<use>`s show can only end links, so they are looked up when there is a circle.
+    if closing.is_empty() {
+        return closing;
+    }
+    let uses = budget::Measure::new(xml);
+    let shows = |u| match uses.shows(u) {
+        budget::Shows::All(n) => Some(n).filter(budget::is_part),
+        _ => None,
+    };
+    Links::read(xml, shows).closing()
+}
+
+/// Leaves out the links `closing` of `svg` and writes the attributes taken through them.
+fn leave_out(svg: &str, closing: Vec<Closing>, edits: &mut Edits) {
     for Closing { on, at, taken } in closing {
         let quote = quote(svg, at).unwrap_or("\"");
         for (name, value) in taken {
@@ -296,7 +310,7 @@ mod tests {
     fn opened(body: &str) -> String {
         let svg = svg(body);
         let mut edits = Edits::default();
-        open_circles(&svg, &roxmltree::Document::parse(&svg).unwrap(), &mut edits);
+        leave_out(&svg, closing(&roxmltree::Document::parse(&svg).unwrap()), &mut edits);
         edits.apply(&svg).into_owned()
     }
 

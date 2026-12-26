@@ -1558,7 +1558,7 @@ mod tests {
     fn styles_that_match_a_link_left_out_count() {
         let bytes = |c: &str| {
             let svg = format!(
-                r##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><style>[href=""]{{font-family:{}}}</style><filter id="a" href="#b"/><filter id="b" href="#c"/><filter id="c" href="{c}"/><rect width="4" height="4"/></svg>"##,
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><style>[href=""]{{font-family:{}}}</style><filter id="a" href="#b"/><filter id="b" href="#c"/><filter id="c" href="{c}"/><rect width="4" height="4" filter="url(#a)"/></svg>"##,
                 "f".repeat(1000)
             );
             let files = Files::default();
@@ -1586,14 +1586,16 @@ mod tests {
     }
 
     /// Once a link of each pair of patterns is left out, rules paint every pattern with the next one:
-    /// that chain is past the depth cap, in a file and in an SVG image.
+    /// that chain is past the depth cap, in a file and in an SVG image. The circle that is drawn is one of
+    /// filters beside them.
     #[test]
     fn patterns_nested_by_the_links_left_out_count_toward_the_depth_cap() {
         let rules: String = (0..=MAX_ELEMENT_DEPTH).map(|i| format!("#p{i}[href='']{{fill:url(#p{})}}", i + 1)).collect();
         let pairs: String = (0..=MAX_ELEMENT_DEPTH)
             .map(|i| format!("<pattern id='p{i}' href='#c{i}'><rect/></pattern><pattern id='c{i}' href='#p{i}'/><pattern id='e{i}' href='#c{i}'/>"))
             .collect();
-        assert_rules_nest_too_deep(&rules, &pairs);
+        let drawn = "<filter id='x' href='#y'/><filter id='y' href='#z'/><filter id='z' href='#y'/><rect width='4' height='4' filter='url(#x)'/>";
+        assert_rules_nest_too_deep(&rules, &(pairs + drawn));
     }
 
     /// The same without a circle of links: the rules match the key written in place of a data URL, and
