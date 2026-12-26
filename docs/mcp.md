@@ -20539,9 +20539,14 @@ preferences: `image/svg+xml` (`copyAsSvg`), `application/pdf` (`copyAsPdf`, on b
 `application/x-vectorcraft-legacy-paths` (eligible paths in the Windows app), `image/emf` (where the
 system clipboard carries enhanced metafiles: the Windows app; after `image/png` when it can't show the art as it
 looks), `image/png` (whatever the preferences, up to the size above; PDF, EMF and PNG need objects with an area) and
-`text/plain` (the text of a type-only copy, else the SVG markup with `copyAsSvg` when the images it embeds total at most
-1 MiB, so a paste never reads a photo back as text, #2213). When one of them fails to be made, Copy leaves it out and
-the list still names it. For a caller with read roots, the list leaves out `image/svg+xml`, and the SVG
+`text/plain` (the text of a type-only copy, else the SVG markup with `copyAsSvg` when the images it embeds, those of
+effects drawn as pixels too, total at most 1 MiB, so a paste never reads a photo back as text, #2213). The SVG, PDF, EMF
+and PNG are made with the color settings and the Document Raster Effects Settings of the document the objects came from.
+They show colors through the profiles that document had at the copy, or through the working spaces of that moment. The PDF
+of a CMYK document's art is exported in CMYK, and the PNG is always RGB. A copy that another VectorCraft window reads
+brings the profiles that the document's own file carried, unless they would take it past the clipboard's size limit.
+A copy that is too large for a paste to read even without them has no `application/x-vectorcraft-clip-v1` data.
+When one of these formats fails to be made, Copy leaves it out and the list still names it. For a caller with read roots, the list leaves out `image/svg+xml`, and the SVG
 markup as `text/plain`, when `clipboard.exportSvg` would refuse the SVG. The source document determines the SVG's `width` and `height` units.
 Millimeters, centimeters, inches, picas and points use `mm`, `cm`, `in`, `pc` and `pt`, respectively. Feet,
 feet and inches, and yards use `in`. Meters use `cm`. Q and Ha use `mm`. Pixel documents use unitless lengths.

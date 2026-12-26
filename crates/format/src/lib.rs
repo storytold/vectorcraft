@@ -460,6 +460,14 @@ const JSON_CHUNK: usize = 64 << 10;
 /// file: write to a temporary file ([`write_atomic_with`]). Returns the settings that the version
 /// written can't hold.
 pub fn save_to(doc: &Document, o: &SaveOptions, w: impl Write) -> Result<Limited, FormatError> {
+    save_to_capped(doc, o, u64::MAX, w)
+}
+
+/// [`save_to`] for a reader that uses [`load_file_capped`] with the same `max`: a compressed save fails
+/// when the document's JSON, or the images and profiles after it, take more than `max` bytes unpacked
+/// (at most [`MAX_JSON`] and [`MAX_BLOBS`]).
+pub fn save_to_capped(doc: &Document, o: &SaveOptions, max: u64, w: impl Write) -> Result<Limited, FormatError> {
+    let (max_json, max_blobs) = (max.min(MAX_JSON), max.min(MAX_BLOBS));
     o.check()?;
     let pretty = o.pretty && !o.compress;
     let Body { d, v1, blobs, linked, limited } = body(doc, o)?;
@@ -519,14 +527,14 @@ pub fn save_to(doc: &Document, o: &SaveOptions, w: impl Write) -> Result<Limited
     if o.compress {
         let json = out.written().unwrap_or(0);
         let tail: Vec<u64> = out_blobs.parts().iter().map(|p| p.bytes.len() as u64).collect();
-        if json > MAX_JSON {
-            return Err(FormatError::TooBigToCompress(format!("{} MB of document, at most {} MB", json >> 20, MAX_JSON >> 20)));
+        if json > max_json {
+            return Err(FormatError::TooBigToCompress(format!("{} MB of document, at most {} MB", json >> 20, max_json >> 20)));
         }
         if let Some(big) = tail.iter().find(|&&n| n > MAX_BLOB) {
             return Err(FormatError::TooBigToCompress(format!("an image of {} MB, at most {} MB", big >> 20, MAX_BLOB >> 20)));
         }
-        if out_blobs.len() > MAX_BLOBS {
-            return Err(FormatError::TooBigToCompress(format!("{} MB of images, at most {} MB", out_blobs.len() >> 20, MAX_BLOBS >> 20)));
+        if out_blobs.len() > max_blobs {
+            return Err(FormatError::TooBigToCompress(format!("{} MB of images, at most {} MB", out_blobs.len() >> 20, max_blobs >> 20)));
         }
     }
     out_blobs.write_to_with(&mut out, |out, mime| out.packed(is_packed(mime))).map_err(encode_err)?;
