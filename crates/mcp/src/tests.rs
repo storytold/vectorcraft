@@ -19,6 +19,7 @@ mod links;
 mod liquify;
 mod livepaint;
 mod move_offsets;
+mod olderapp;
 mod pen;
 mod persp;
 mod place;
@@ -2105,10 +2106,10 @@ fn transform_rejects_a_mistyped_reflect_copy_or_origin_before_editing() {
     }
 }
 
-/// `transform` names the page's axes in the scale and the reflection it sends, so a connected app
-/// whose own default `basis` is another one acts along them too.
+/// `transform` names the page's axes and center in the scale and the reflection it sends, so a
+/// connected app whose own default `basis` is another one acts along and about them too.
 #[test]
-fn transform_names_the_page_axes_for_a_scale_and_a_reflection() {
+fn transform_names_the_page_axes_and_center_for_a_scale_and_a_reflection() {
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -2133,8 +2134,8 @@ fn transform_names_the_page_axes_for_a_scale_and_a_reflection() {
     assert_eq!(
         *seen.borrow(),
         vec![
-            json!({"command": "object.scale", "params": {"sx": 200.0, "sy": 100.0, "basis": "page", "copy": false}}),
-            json!({"command": "object.reflect", "params": {"axis": "vertical", "basis": "page", "copy": false}}),
+            json!({"command": "object.scale", "params": {"sx": 200.0, "sy": 100.0, "basis": "page", "pivot": "page", "copy": false}}),
+            json!({"command": "object.reflect", "params": {"axis": "vertical", "basis": "page", "pivot": "page", "copy": false}}),
         ]
     );
 }

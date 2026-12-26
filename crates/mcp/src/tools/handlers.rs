@@ -301,6 +301,93 @@ pub(super) fn add_text(b: &mut dyn Backend, a: &Args) -> Result<Value, String> {
     Ok(made)
 }
 
+/// Runs `object.scale` or `object.reflect` with `p`, which has no `origin`, about the center of the
+/// selection's bounds square to the page (`pivot: "page"`). A connected app from before `pivot`
+/// refuses that key before it changes anything, and acts about the center of the turned bounding box
+/// without an `origin`, so it gets [`page_center`] as the `origin`. → the command's result, and a
+/// warning when such an app could not do all that this one does.
+fn exec_about_page_center(b: &mut dyn Backend, cmd: &str, mut p: Value) -> Result<(Value, Option<String>), String> {
+    let mut named = p.clone();
+    named["pivot"] = json!("page");
+    match exec(b, cmd, named) {
+        Err(e) if e.contains("unknown parameter `pivot`") => {}
+        answer => return answer.map(|result| (result, None)),
+    }
+    let warning = match page_center(b)? {
+        PageCenter::Own => None,
+        PageCenter::At(center) => {
+            p["origin"] = json!(center);
+            Some(format!(
+                "the connected app is an older version: `{cmd}` was sent with a fixed `origin`, so an action that records this step replays it about that point"
+            ))
+        }
+        PageCenter::Unknown => Some(format!(
+            "the connected app is an older version: `{cmd}` acted about that app's own center, which may not be the center of the bounds square to the page; pass `origin` to name the point"
+        )),
+    };
+    Ok((exec(b, cmd, p)?, warning))
+}
+
+/// Where the center of the selection's bounds square to the page is in a connected app from before
+/// `pivot` ([`page_center`]).
+enum PageCenter {
+    /// The bounding box is not turned, so the app acts about that center without an `origin`.
+    Own,
+    At([f64; 2]),
+    /// The bounds the app reports are not the ones a transform acts about.
+    Unknown,
+}
+
+/// Whether one object of `selection` (a list of ids) may be inside another. A transform acts on the
+/// outer one alone, whose bounding box may be turned while the two together report no turn.
+fn may_nest(b: &mut dyn Backend, selection: &Value) -> Result<bool, String> {
+    /// The most ids `document.inspect` takes.
+    const MAX_IDS: usize = 10_000;
+    let Some(ids) = selection.as_array().filter(|ids| ids.len() <= MAX_IDS) else { return Ok(true) };
+    if ids.len() < 2 {
+        return Ok(false);
+    }
+    let listed = b.call("document.inspect", json!({"ids": ids, "depth": 0}))?;
+    Ok(listed["nodes"].as_array().is_none_or(|nodes| nodes.iter().any(|n| n["childCount"].as_u64().is_some_and(|count| count > 0))))
+}
+
+/// The [`PageCenter`] of the selection. `document.inspect` reports the selection's geometric bounds.
+/// They do not give the center when an editable ruler guide is selected too, when Use Preview Bounds
+/// or Measure Type by Glyph Bounds is on, when the app shows another size for the selection, as it
+/// does with anchors selected with Direct Selection, or during a drag. A dialog can also show
+/// preview bounds that the app sets aside before transforming. A window must report no open dialogs.
+fn page_center(b: &mut dyn Backend) -> Result<PageCenter, String> {
+    let doc = b.call("document.inspect", json!({"depth": 0}))?;
+    if doc["selectionRotation"].as_f64() == Some(0.0) && !may_nest(b, &doc["selection"])? {
+        return Ok(PageCenter::Own);
+    }
+    let guides = exec(b, "guide.list", json!({}))?;
+    let guided = guides.as_array().is_some_and(|all| all.iter().any(|g| g["selected"] == true && g["editable"] != false));
+    let prefs = exec(b, "prefs.get", json!({}))?;
+    let geometric = ["usePreviewBounds", "typeGlyphBounds"].iter().all(|k| prefs["prefs"][k] == false);
+    if guided || !geometric {
+        return Ok(PageCenter::Unknown);
+    }
+    let shown = exec(b, "info.readout", json!({}))?;
+    // Between drags only the Paintbrush has a readout.
+    if shown.get("readout").is_some_and(|r| r["kind"] != "brush") {
+        return Ok(PageCenter::Unknown);
+    }
+    let side = |v: &Value, k: &str| v[k].as_f64();
+    let bounds = &doc["selectionBounds"];
+    let (Some(x), Some(y), Some(w), Some(h)) = (side(bounds, "x"), side(bounds, "y"), side(bounds, "width"), side(bounds, "height")) else {
+        return Ok(PageCenter::Unknown);
+    };
+    let same = |a: f64, b: Option<f64>| b.is_some_and(|b| (a - b).abs() <= 1e-6 * a.abs().max(1.0));
+    if !same(w, side(&shown, "width")) || !same(h, side(&shown, "height")) {
+        return Ok(PageCenter::Unknown);
+    }
+    if b.has_ui() && !b.call("ui.inspect", json!({}))?["dialogs"].as_array().is_some_and(Vec::is_empty) {
+        return Ok(PageCenter::Unknown);
+    }
+    Ok(PageCenter::At([x + w / 2.0, y + h / 2.0]))
+}
+
 pub(super) fn transform(b: &mut dyn Backend, a: &Args) -> Result<Value, String> {
     // Each operation is its own command: check the params the later ones refuse before the first
     // runs, so a refused request changes nothing. The `transform` arm of `dispatch` has already
@@ -345,6 +432,7 @@ pub(super) fn transform(b: &mut dyn Backend, a: &Args) -> Result<Value, String> 
     // The first operation selects its copies and returns their IDs. Later operations use that selection.
     let mut copy = copy;
     let mut copied = None;
+    let mut warnings = vec![];
     let mut run = |cmd: &str, mut p: Value| -> Result<(), String> {
         if cmd != "object.move"
             && let Some(o) = a.get("origin")
@@ -353,7 +441,9 @@ pub(super) fn transform(b: &mut dyn Backend, a: &Args) -> Result<Value, String> 
         }
         let copying = std::mem::take(&mut copy);
         p["copy"] = json!(copying);
-        let mut result = exec(b, cmd, p)?;
+        let centered = matches!(cmd, "object.scale" | "object.reflect") && p.get("origin").is_none_or(Value::is_null);
+        let (mut result, warning) = if centered { exec_about_page_center(b, cmd, p)? } else { (exec(b, cmd, p)?, None) };
+        warnings.extend(warning);
         if copying {
             copied = Some(result["ids"].take());
         }
@@ -369,7 +459,7 @@ pub(super) fn transform(b: &mut dyn Backend, a: &Args) -> Result<Value, String> 
         run("object.rotate", json!({"angle": r}))?;
         done.push("rotate");
     }
-    // An app of another version may have another default `basis`, so both name the page's axes.
+    // An app of another version may have another default `basis` and center, so both name the page's.
     if scaling {
         run("object.scale", json!({"sx": sx.unwrap_or(100.0), "sy": sy.unwrap_or(100.0), "basis": "page"}))?;
         done.push("scale");
@@ -385,10 +475,14 @@ pub(super) fn transform(b: &mut dyn Backend, a: &Args) -> Result<Value, String> 
     if done.is_empty() {
         run("object.move", json!({"dx": 0, "dy": 0}))?;
     }
-    Ok(match copied {
-        Some(ids) => json!({"applied": done, "ids": ids}),
-        None => json!({"applied": done}),
-    })
+    let mut made = json!({"applied": done});
+    if let Some(ids) = copied {
+        made["ids"] = ids;
+    }
+    if !warnings.is_empty() {
+        made["warnings"] = json!(warnings);
+    }
+    Ok(made)
 }
 
 /// Most fields one `answer_dialog` call may set.
