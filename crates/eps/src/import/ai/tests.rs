@@ -1364,6 +1364,33 @@ fn a_palette_pattern_swatch_takes_its_patterns_shown_name() {
     assert!(matches!(&doc.swatch("Dots").unwrap().paint, Paint::Pattern { pattern, .. } if pattern == "Dots"));
 }
 
+/// In data VectorCraft wrote, a pattern swatch's matrix places its pattern by the tile the file
+/// defines (8 high): twice as large from the tile's upper left corner. That goes for a palette read
+/// for a document that has another pattern of that name, with a higher tile, too. In other data the
+/// swatch is unplaced, as it is when the matrix flattens the pattern.
+#[test]
+fn a_pattern_swatchs_matrix_places_it_in_vectorcrafts_data() {
+    let body = |matrix: &str| {
+        let palette = format!("%AI5_BeginPalette\n0 0 Pb\n(Dots) 0 0 1 1 0 0 0 0 0 {matrix} p\n(Big)\nPc\nPB\n%AI5_EndPalette\n");
+        format!("{DOTS}{palette}{}", layer(""))
+    };
+    let own = |data: String| data.replacen("%%Creator: test", &format!("%%Creator: {}", crate::ai_editing::CREATOR_TEXT), 1);
+    let placement = |swatch: Option<&vectorcraft_color::swatch::Swatch>| match swatch.map(|s| &s.paint) {
+        Some(Paint::Pattern { pattern, xf }) => (pattern.clone(), *xf),
+        other => panic!("{other:?}"),
+    };
+    let big = "[2 0 0 2 0 -8]";
+    let read_as = |data: &str| placement(read(data.as_bytes()).unwrap().doc.swatch("Big"));
+    assert_eq!(read_as(&own(stream(&body(big)))), ("Dots".to_string(), Affine::scale(2.0)));
+    assert_eq!(read_as(&stream(&body(big))), ("Dots".to_string(), Affine::IDENTITY));
+    assert_eq!(read_as(&own(stream(&body("[1 0 0 0 0 0]")))), ("Dots".to_string(), Affine::IDENTITY));
+
+    let taller = PatternDef { tile: Rect::new(0.0, 0.0, 8.0, 20.0), ..PatternDef::new("Dots", vec![]) };
+    let data = own(stream(&body(big)));
+    let palette = super::palette(data.as_bytes(), &[taller], ColorMode::Cmyk, &mut Names::default()).unwrap();
+    assert_eq!(placement(palette.swatches.iter().find(|s| s.name == "Big")), ("Dots 2".to_string(), Affine::scale(2.0)));
+}
+
 /// Where a definition draws its tile doesn't move the fill: the tile's lower left is the pattern's
 /// origin, so the same dots drawn at 30..38 × 40..48 tile as they do at 0..8 × 0..8.
 #[test]
