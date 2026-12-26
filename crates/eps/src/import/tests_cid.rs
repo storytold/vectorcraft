@@ -1366,7 +1366,7 @@ fn type2_cidfonts_over_unicode_cmaps_set_type_at_their_size() {
     assert!(!sizes.is_empty() && sizes.iter().all(|s| (s - 20.0).abs() < 0.5), "{sizes:?} {:?}", r.warnings);
 }
 
-/// A code a base-font CMap doesn't map, in a base font, is that font's code 0 (`.notdef`): it
+/// A code a base-font CMap doesn't map, in a base font, takes that font's glyph named `.notdef`: it
 /// moves the point by that glyph's width, not by a thousand ems, and the font isn't missing.
 #[test]
 fn unmapped_codes_in_base_fonts_take_their_notdef() {
