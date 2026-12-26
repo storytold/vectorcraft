@@ -13,7 +13,6 @@ use std::io::Read;
 use craft::pdf::write::backend as krilla;
 use krilla::geom::PathBuilder;
 use krilla::graphic::Graphic;
-use std::sync::Arc;
 
 use vectorcraft_doc::{Document, Node, NodeKind};
 
@@ -41,20 +40,29 @@ pub(crate) struct PdfLayer<'a> {
     pub parent: Option<usize>,
 }
 
-/// The layers written as PDF layers: the top-level layers and their sublayers, but template layers
-/// (and what they hold), each before its sublayers, in paint order (bottom first).
+/// Collects layers before their sublayers, in paint order (bottom first). A clipping group directly
+/// inside a layer contributes its direct sublayers, unless it is hidden: its art is not written. Skips
+/// the first member of clipping groups and clipping layers because it has no layer form. Omits
+/// template layers and their contents.
 pub(crate) fn pdf_layers(doc: &Document) -> Vec<PdfLayer<'_>> {
-    fn add<'a>(nodes: &'a [Arc<Node>], parent: Option<usize>, out: &mut Vec<PdfLayer<'a>>) {
-        for n in nodes {
-            if let NodeKind::Layer { template: false, children, .. } = &n.kind {
-                let i = out.len();
-                out.push(PdfLayer { node: n, parent });
-                add(children, Some(i), out);
+    fn add<'a>(n: &'a Node, parent: Option<usize>, out: &mut Vec<PdfLayer<'a>>) {
+        let NodeKind::Layer { template: false, children, .. } = &n.kind else { return };
+        let i = out.len();
+        out.push(PdfLayer { node: n, parent });
+        for child in children.iter().skip(usize::from(n.clips())) {
+            if let NodeKind::Group { children, clip: true } = &child.kind {
+                for member in children.iter().skip(1).filter(|_| child.visible) {
+                    add(member, Some(i), out);
+                }
+            } else {
+                add(child, Some(i), out);
             }
         }
     }
     let mut out = vec![];
-    add(&doc.layers, None, &mut out);
+    for layer in &doc.layers {
+        add(layer, None, &mut out);
+    }
     out
 }
 

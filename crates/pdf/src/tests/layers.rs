@@ -213,6 +213,28 @@ fn sublayers_are_nested_pdf_layers_and_import_back() {
     assert_eq!(got, ["0 Main true".to_string(), fill(1, RED), "1 Sub false".into(), fill(2, BLUE), "2 Deep true".into(), fill(3, GREEN)]);
 }
 
+/// The sublayers in a clipping group are PDF layers, except when the group is hidden: their art is
+/// not written, so a layer for it would show nothing.
+#[test]
+fn sublayers_in_a_hidden_clipping_group_are_not_pdf_layers() {
+    for (visible, expected) in [(true, vec!["Main", "Sub"]), (false, vec!["Main"])] {
+        let mut d = Document::new(200.0, 100.0);
+        d.layers.clear();
+        let mut sub = Node::layer(d.alloc_id(), "Sub", LayerColor::Preset(0));
+        sub.children_mut().unwrap().push(rect(&mut d, 50.0, BLUE).into());
+        let clip = rect(&mut d, 40.0, GREEN);
+        let mut group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![clip.into(), sub.into()], clip: true });
+        group.visible = visible;
+        let mut main = Node::layer(d.alloc_id(), "Main", LayerColor::Preset(0));
+        *main.children_mut().unwrap() = vec![rect(&mut d, 10.0, RED).into(), group.into()];
+        d.layers.push(main.into());
+        let r = export(&d, json!({"createLayers": true}));
+        oc_properties(&r.bytes, None, |props, xref| {
+            assert_eq!(names(xref, props.expect("/OCProperties").get(b"OCGs")), expected, "visible: {visible}");
+        });
+    }
+}
+
 #[test]
 fn identical_layers_stay_apart() {
     let mut d = Document::new(200.0, 100.0);

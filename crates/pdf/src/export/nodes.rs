@@ -737,7 +737,15 @@ impl Exporter<'_> {
         let own = (measured.is_none() && !(force && n.is_container())).then(|| self.measure(n));
         let measured = measured.or(own.as_ref());
         match measured.map(|m| m.bounds) {
-            Some(Some(b)) if !force && !rects_overlap(b.inflate(1.0, 1.0), page) => return,
+            Some(Some(b)) if !force && !rects_overlap(b.inflate(1.0, 1.0), page) => {
+                // A clip group can carry layer forms, whose art is clipped at the point of use.
+                let carries_layers = self.layers
+                    && matches!(&n.kind, NodeKind::Group { children, clip: true }
+                        if children.iter().any(|c| self.layer_index.contains_key(&address(c))));
+                if !carries_layers {
+                    return;
+                }
+            }
             Some(None) if !n.is_container() => return,
             _ => {}
         }

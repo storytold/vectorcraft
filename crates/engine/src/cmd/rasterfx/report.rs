@@ -13,6 +13,8 @@ use super::{ShadowCache, Which};
 
 pub(super) struct FlattenReport {
     pub which: Which,
+    /// Whether the objects being walked are elements of a knockout group.
+    pub knocked_out: bool,
     pub png_compression: PngCompression,
     pub shadow_cache: Option<ShadowCache>,
     requested_ppi: f64,
@@ -96,6 +98,7 @@ impl FlattenReport {
     pub fn new(which: Which, doc: &Document) -> Self {
         Self {
             which,
+            knocked_out: false,
             png_compression: PngCompression::default(),
             shadow_cache: None,
             requested_ppi: super::effects_scale(doc) * 72.0,
