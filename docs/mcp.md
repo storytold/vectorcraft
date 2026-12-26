@@ -3544,6 +3544,9 @@ divided over them by VectorCraft's own rule: where the glyphs draw its character
 glyphs draw, and otherwise each takes a share of its whole words, or lines alone take whole characters when there are
 fewer words than lines. A replacement that can't be divided goes to the first line or style that shows something. Where
 other art, a clip or a transparency change comes between its glyphs, only the glyphs before that share the replacement.
+A stroke drawn after that over the first glyph of a part comes in as editable type of its own with the text of that
+part. One over only the other glyphs of the part comes in as an outline, and so does one in a retained embedded font
+that doesn't draw all of the part.
 A glyph with ink in a retained embedded font stays as outlines on a line that doesn't hold its characters. If the
 conflicting line has no painted ink, the importer reports the conflict and adds no artwork for the line. A line that also
 contains a Type 3 glyph keeps its existing text import behavior and does not report a retained-font glyph conflict.
