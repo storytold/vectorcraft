@@ -349,7 +349,7 @@ impl Refs {
                 let def = attribute_definition(e)
                     .filter(|(props, text)| [&props.layer, &props.linetype, &text.style].iter().all(|s| s.len() <= MAX_NAME))
                     .map_or(Attribute::Hidden, |(props, text)| {
-                        let back = TextBack::of_attribute(e.tags);
+                        let back = if multiline.is_some() { TextBack::of_embedded(e.tags) } else { TextBack::default() };
                         Attribute::Value(Box::new(AttributeDef { block, base: point(b.base()), flags, props, text, multiline, back }))
                     });
                 refs.attributes.insert(handle, def);

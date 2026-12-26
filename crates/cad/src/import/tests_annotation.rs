@@ -1140,6 +1140,12 @@ fn fills_and_frames_of_multiline_attributes_are_reported() {
         let r = owned_drawing(&tables, &blocks, &with_lines(&tag_insert("LINE A\\PLINE B")));
         assert_eq!(words(&texts(&r.document)), ["LINE A\nLINE B"]);
         assert_eq!(reported(&r), want, "{:?}", r.warnings);
+        // Empty lines show the attribute's own text, which has neither.
+        let mut own = with_lines(&tag_insert("A-1"));
+        own.iter_mut().filter(|t| t.1 == "LINE A\\PLINE B").for_each(|t| t.1.clear());
+        let r = owned_drawing(&tables, &blocks, &own);
+        assert_eq!(words(&texts(&r.document)), ["A-1"]);
+        assert_eq!(reported(&r), (false, false), "{:?}", r.warnings);
     }
 }
 

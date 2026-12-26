@@ -124,7 +124,8 @@ fn a_leader_of_a_2018_dwg_runs_along_its_text() {
     let text = d.add_entity(EntityType::MText(Box::new(text))).unwrap();
     let mut leader = Leader::from_vertices([(0.0, 0.0), (100.0, 0.0), (120.0, 20.0)].map(|(x, y)| Vector3::new(x, y, 0.0)).to_vec());
     leader.annotation_handle = text;
-    // Its dimension style's color is "by block", so it keeps its own.
+    // Its dimension style's color is "by block" and the conversion stores "by layer" for that, so it
+    // keeps its own.
     leader.common.color = acadrust::Color::Index(1);
     d.add_entity(EntityType::Leader(leader)).unwrap();
     let dwg = acadrust::DwgWriter::write_to_vec(&d).unwrap();

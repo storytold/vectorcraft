@@ -530,7 +530,7 @@ impl Converter {
             // The block shows its constant attributes itself.
             model::EntityKind::AttDef(a) if self.in_block && self.attributes.shows(a.flags) => {
                 let text = constant_attribute(e)?;
-                self.note_back(TextBack::of_attribute(e.tags), &m.common.layer);
+                self.note_back(TextBack::of_attribute(a, e.tags), &m.common.layer);
                 Some(Geom::Text(text))
             }
             model::EntityKind::Insert(ins) => self.insert(ins, &m.common.layer, &e.followers, ocs),
@@ -698,7 +698,7 @@ impl Converter {
                     continue;
                 }
             }
-            self.note_back(TextBack::of_attribute(r.tags), layer);
+            self.note_back(TextBack::of_attribute(&a, r.tags), layer);
             out.extend(self.attribute(&Props::read(&c), t));
         }
         out
@@ -1225,8 +1225,14 @@ impl TextBack {
     }
 
     /// Of the embedded multiline text of an ATTRIB or ATTDEF with the groups `tags`.
-    pub fn of_attribute(tags: &[craft_dxf::Tag]) -> Self {
+    pub fn of_embedded(tags: &[craft_dxf::Tag]) -> Self {
         model::text::split_embedded(tags).1.map(Self::read).unwrap_or_default()
+    }
+
+    /// Of the text that `a`, an ATTRIB or ATTDEF with the groups `tags`, shows: its own line, shown
+    /// when its multiline text is empty, has neither.
+    fn of_attribute(a: &model::Attrib, tags: &[craft_dxf::Tag]) -> Self {
+        if a.multiline.as_ref().is_some_and(|m| !m.contents.is_empty()) { Self::of_embedded(tags) } else { Self::default() }
     }
 }
 
