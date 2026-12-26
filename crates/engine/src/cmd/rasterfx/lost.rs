@@ -1,5 +1,6 @@
-//! The images that failed to decode while raster effects were drawn as images, and whether the art
-//! that a print job or an export writes misses one of them.
+//! The images that raster effects were drawn as images without, as they failed to decode or the
+//! document doesn't hold their pixels, and whether the art that a print job or an export writes
+//! misses one of them.
 
 use std::collections::HashSet;
 
@@ -8,15 +9,18 @@ use vectorcraft_doc::{Document, ImageBlob, NodeId};
 use vectorcraft_render::DecodeFailures;
 
 use super::report::FlattenReport;
-use super::{Result, UNDECODED};
+use super::{Result, UNDECODED, Which, imaged};
 use crate::cmd::fileio::HiddenArtwork;
 use crate::cmd::fonts::{PrintedImage, exported_art};
 
-/// The images that failed to decode while the raster effects of the document were rendered.
+/// The images left out while the raster effects of the document were rendered: those that
+/// [`vectorcraft_render::decode_failures`] counts.
 #[derive(Default)]
 pub(in crate::cmd) struct LostImages {
-    /// Whether any image failed to decode.
+    /// Whether any image was left out.
     any: bool,
+    /// Which raster effects were drawn as images. `None` when none were.
+    which: Option<Which>,
     /// Those of each object that lost any. A piece the flattening makes is listed as the innermost
     /// object of the document around it.
     by_object: Vec<(NodeId, DecodeFailures)>,
@@ -30,6 +34,7 @@ impl LostImages {
     pub(super) fn take(report: &mut FlattenReport, before: u64) -> Self {
         Self {
             any: vectorcraft_render::decode_failures() > before,
+            which: Some(report.which),
             by_object: std::mem::take(&mut report.lost),
             staged_images: std::mem::take(&mut report.staged_images),
         }
@@ -63,9 +68,10 @@ impl LostImages {
 
     /// Add the undecoded image note to `warnings`, once, when an export of `doc` over `regions`
     /// (document space; `None`: all of it) misses an image that the raster effects of the art it
-    /// writes draw. `hidden` names the hidden objects the file holds. Raster effects are prepared
-    /// for the whole document, and the writer finds only the finished pixels. A canceled check adds
-    /// no note, so the caller has to check for cancellation afterwards.
+    /// writes draw: one as [`Self::missing_from`] describes, or one whose pixels `doc` doesn't
+    /// hold. `hidden` names the hidden objects the file holds. Raster effects are prepared for the
+    /// whole document, and the writer finds only the finished pixels. A canceled check adds no
+    /// note, so the caller has to check for cancellation afterwards.
     pub fn note_over(&self, doc: &Document, regions: Option<&[Rect]>, hidden: HiddenArtwork, warnings: &mut Vec<String>) {
         if !self.by_object.is_empty() && !warnings.iter().any(|w| w == UNDECODED) && self.missing_over(doc, regions, hidden).unwrap_or(false) {
             warnings.push(UNDECODED.into());
@@ -73,14 +79,15 @@ impl LostImages {
     }
 
     fn missing_over(&self, doc: &Document, regions: Option<&[Rect]>, hidden: HiddenArtwork) -> Result<bool> {
+        let Some(which) = self.which else { return Ok(false) };
         let mounted = doc.with_placed_art();
-        let written = exported_art(&mounted, regions, hidden);
+        let written = exported_art(&mounted, regions, hidden, &|n| imaged(n, which));
         // Effects that the preparation leaves alone (a hidden object's, or those SVG draws live)
         // lose nothing, whatever is lost in art the file leaves out.
         if self.written(doc, &written.objects).next().is_none() {
             return Ok(false);
         }
-        self.missing_from(doc, &written.images, &written.objects)
+        Ok(written.missing_in_effect || self.missing_from(doc, &written.images, &written.objects)?)
     }
 }
 
@@ -93,4 +100,39 @@ pub(in crate::cmd) fn any_undecodable<'a>(images: impl IntoIterator<Item = &'a P
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::Affine;
+    use vectorcraft_doc::{Effect, ImageObject, LinkInfo, Node, NodeKind};
+
+    use super::*;
+
+    /// An SVG draws a blur itself and names the linked file of the image under it, so a loss in a
+    /// piece of another object doesn't put the note on an export of that image. A PDF draws the
+    /// blur into an image, which misses the pixels.
+    #[test]
+    fn an_image_under_an_effect_the_file_draws_itself_is_not_noted() {
+        let mut doc = Document::new(100.0, 100.0);
+        let image = ImageObject {
+            key: "none".into(),
+            width: 20,
+            height: 10,
+            xf: Affine::translate((10.0, 10.0)),
+            link: Some(LinkInfo::new("/nowhere/art.png")),
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut n = Node::new(doc.alloc_id(), NodeKind::Image(Box::new(image)));
+        n.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 2}), visible: true });
+        doc.insert(Some(doc.layers[0].id), 0, n).unwrap();
+        let piece = NodeId(doc.peek_next_id());
+        for (which, count) in [(Which::Pixel { cmyk: false, filters: true }, 0), (Which::All, 1)] {
+            let lost = LostImages { any: true, which: Some(which), by_object: vec![(piece, DecodeFailures::default())], staged_images: vec![] };
+            let mut warnings = vec![];
+            lost.note_over(&doc, None, HiddenArtwork::Omitted, &mut warnings);
+            assert_eq!(warnings.len(), count, "{warnings:?}");
+        }
+    }
 }

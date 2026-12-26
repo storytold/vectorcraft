@@ -726,6 +726,52 @@ fn pdf_notes_an_image_missing_from_a_raster_effect() {
     assert_eq!(notes(&mut s, "document.exportPdf", json!({})), 0, "the damaged images are hidden");
 }
 
+/// An image that a raster effect draws and whose pixels the document doesn't hold gives a PDF and a
+/// PNG the same note, once, also beside another such image on the page, and only where the file
+/// shows it.
+#[test]
+fn exports_note_an_image_without_pixels_in_a_raster_effect() {
+    const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
+    let mut s = session(2);
+    let boards: Vec<_> = s.doc().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    let blur = json!({"effect": "blur.gaussian", "params": {"radius": 2}});
+    let notes = |s: &mut Session, p: &Value| {
+        let v = s.execute("document.export", p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        warnings(&v).iter().filter(|w| *w == NOTE).count()
+    };
+    let missing = crate::tests_menucmds::place_png_sized(&mut s, 24, 12);
+    let group = image_in_effect(&mut s, missing, (boards[1].x0 + 20.0, boards[1].y0 + 20.0), &blur);
+    let files = [
+        (json!({"format": "pdf"}), 1),
+        (json!({"format": "pdf", "compatibility": "1.3", "thumbnails": false}), 1),
+        (json!({"format": "pdf", "range": "1"}), 0),
+        (json!({"format": "pdf", "range": "2"}), 1),
+        (json!({"format": "png", "artboard": 0}), 0),
+        (json!({"format": "png", "artboard": 1}), 1),
+    ];
+    for (p, _) in &files {
+        assert_eq!(notes(&mut s, p), 0, "{p} with the pixels");
+    }
+    crate::tests_menucmds::drop_pixels(&mut s, missing);
+    for (p, count) in &files {
+        assert_eq!(notes(&mut s, p), *count, "{p} without the pixels");
+    }
+    // The PDF writer misses this one on the page itself.
+    let plain = crate::tests_menucmds::place_png_sized(&mut s, 40, 10);
+    let at = s.doc().unwrap().doc.node(plain).and_then(|n| n.geometric_bounds()).unwrap();
+    let (dx, dy) = (boards[1].x0 + 50.0 - at.x0, boards[1].y0 + 60.0 - at.y0);
+    s.execute("object.move", &json!({"ids": [plain.0], "dx": dx, "dy": dy})).unwrap();
+    crate::tests_menucmds::drop_pixels(&mut s, plain);
+    for (p, count) in &files {
+        assert_eq!(notes(&mut s, p), *count, "{p} with a second image without pixels");
+    }
+    s.execute("select.set", &json!({"ids": [group, plain.0]})).unwrap();
+    s.execute("object.hide", &json!({})).unwrap();
+    for (p, _) in &files {
+        assert_eq!(notes(&mut s, p), 0, "{p} with both images hidden");
+    }
+}
+
 /// A print job whose flattener preset or Print as Bitmap draws an image that can't be decoded into
 /// an image warns once, and only when an artboard it prints shows that image.
 #[test]

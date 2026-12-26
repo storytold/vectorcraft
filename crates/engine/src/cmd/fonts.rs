@@ -558,12 +558,14 @@ pub(super) fn printed_art(
 
 /// The images and objects of `d` that an export of `areas` (document space; `None`: the whole of
 /// the art) writes, found on all layers as [`printed_art`] finds them for Print. `hidden` names the
-/// hidden objects the export writes anyway.
-pub(super) fn exported_art(d: &Document, areas: Option<&[Rect]>, hidden: HiddenArtwork) -> PrintedArt {
+/// hidden objects the export writes anyway, and `makes_image` says whether the file holds the raster
+/// effects of an object as images: an SVG can draw them itself.
+pub(super) fn exported_art(d: &Document, areas: Option<&[Rect]>, hidden: HiddenArtwork, makes_image: &dyn Fn(&Node) -> bool) -> PrintedArt {
     let mut walk = Printed::new(d);
     walk.fallbacks = Some(PrintedFallbacks::default());
     walk.images = Some(BTreeMap::new());
     walk.hidden = hidden;
+    walk.makes_image = Some(makes_image);
     walk.children(&d.layers, areas.map(PrintAreas::Sheet).as_ref());
     walk.into_art()
 }
@@ -577,6 +579,8 @@ pub(super) struct PrintedArt {
     pub images: Vec<PrintedImage>,
     /// Whether the document doesn't hold the pixels of an image that prints.
     pub missing_image: bool,
+    /// Whether an object with raster effects that the output holds as images draws such an image.
+    pub missing_in_effect: bool,
     /// The objects that print.
     pub objects: HashSet<NodeId>,
 }
@@ -584,7 +588,7 @@ pub(super) struct PrintedArt {
 /// The pixels of an image that prints.
 pub(super) struct PrintedImage {
     pub blob: ImageBlob,
-    /// Whether an object with raster effects draws it: printing renders those as images.
+    /// Whether an object with raster effects that the output holds as images draws it.
     pub in_effect: bool,
     /// Whether an object draws it colorized outside raster effects: the PDF writer decodes its pixels.
     pub colorized: bool,
@@ -735,7 +739,12 @@ struct Printed<'a> {
     separations: bool,
     /// [`PrintedArt::missing_image`], while the images are collected.
     missing_image: bool,
-    /// Whether the walk is in an object with raster effects, while [`Printed::images`] are collected.
+    /// [`PrintedArt::missing_in_effect`], while the images are collected.
+    missing_in_effect: bool,
+    /// Whether the output holds the raster effects of an object, or of its frame or path of type, as
+    /// images. `None`: it does with any raster effect.
+    makes_image: Option<&'a dyn Fn(&Node) -> bool>,
+    /// Whether the walk is in an object with such effects, while [`Printed::images`] are collected.
     in_effect: bool,
     /// [`PrintedArt::objects`], while the images are collected.
     objects: HashSet<NodeId>,
@@ -921,6 +930,8 @@ impl<'a> Printed<'a> {
             skip_overprints: None,
             separations: false,
             missing_image: false,
+            missing_in_effect: false,
+            makes_image: None,
             in_effect: false,
             objects: HashSet::new(),
             pixels: ImagePixels::All,
@@ -943,12 +954,18 @@ impl<'a> Printed<'a> {
             fallbacks: self.fallbacks.unwrap_or_default(),
             images: self.images.unwrap_or_default().into_values().collect(),
             missing_image: self.missing_image,
+            missing_in_effect: self.missing_in_effect,
             objects: self.objects,
         }
     }
 
     fn state(&self) -> WalkState {
         (self.painting, self.mask_only, self.in_effect, self.skip_overprints.is_some(), self.region_only, self.pixels)
+    }
+
+    /// Whether the output draws `n` into an image with its raster effects ([`Printed::makes_image`]).
+    fn drawn_as_image(&self, n: &Node) -> bool {
+        self.images.is_some() && self.makes_image.map_or_else(|| !super::rasterfx::raster_fx(n).is_empty(), |makes| makes(n))
     }
 
     /// Adds the fonts of `n` and its descendants that print, and the ids of those that don't fit
@@ -980,7 +997,7 @@ impl<'a> Printed<'a> {
         if overprints.is_some() && !draws_art_as_is(n) {
             self.skip_overprints = None;
         }
-        self.in_effect |= self.images.is_some() && !super::rasterfx::raster_fx(n).is_empty();
+        self.in_effect |= self.drawn_as_image(n);
         self.knockout = n.knocks_out(knockout);
         self.painting &= self.fallbacks.is_none() || n.opacity > 0.0;
         if self.painting || self.preflight.is_some() {
@@ -1326,6 +1343,7 @@ impl<'a> Printed<'a> {
                 printed.colorized |= colorized && !self.in_effect;
             } else if !skipped {
                 self.missing_image = true;
+                self.missing_in_effect |= self.in_effect;
             }
         }
         if self.painting
@@ -1362,7 +1380,7 @@ impl<'a> Printed<'a> {
         if !frame.is_empty() {
             // The frame or path of type has raster effects of its own.
             let in_effect = self.in_effect;
-            self.in_effect |= self.images.is_some() && n.type_path_shape().is_some_and(|shape| !super::rasterfx::raster_fx(&shape).is_empty());
+            self.in_effect |= self.images.is_some() && n.type_path_shape().is_some_and(|shape| self.drawn_as_image(&shape));
             self.paint_art(frame);
             self.in_effect = in_effect;
         }

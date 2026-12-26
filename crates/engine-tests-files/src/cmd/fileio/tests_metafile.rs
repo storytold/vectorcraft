@@ -146,6 +146,32 @@ fn metafiles_note_an_image_missing_from_a_raster_effect() {
     }
 }
 
+/// An image that a raster effect draws and whose pixels the document doesn't hold gives an EMF, WMF
+/// or PICT the note once, only in a picture that shows it.
+#[test]
+fn metafiles_note_an_image_without_pixels_in_a_raster_effect() {
+    const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
+    let mut s = session(100.0, 100.0, 2);
+    let board = s.doc().unwrap().doc.artboards[1].rect;
+    let missing = crate::tests_menucmds::place_png_sized(&mut s, 28, 14);
+    let blur = json!({"effect": "blur.gaussian", "params": {"radius": 2}});
+    super::tests_pdf::image_in_effect(&mut s, missing, (board.x0 + 20.0, board.y0 + 20.0), &blur);
+    let notes = |s: &mut Session, format: &str, artboard: usize| {
+        let p = json!({"format": format, "artboard": artboard});
+        let r = s.execute("document.export", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        r["warnings"].as_array().unwrap().iter().filter(|w| *w == NOTE).count()
+    };
+    for format in ["emf", "wmf", "pict"] {
+        assert_eq!(notes(&mut s, format, 1), 0, "{format} with the pixels");
+    }
+    crate::tests_menucmds::drop_pixels(&mut s, missing);
+    for format in ["emf", "wmf", "pict"] {
+        for (artboard, count) in [(0, 0), (1, 1)] {
+            assert_eq!(notes(&mut s, format, artboard), count, "{format} of artboard {artboard} without the pixels");
+        }
+    }
+}
+
 #[test]
 fn metafiles_open_and_place() {
     let mut s = two_boards();

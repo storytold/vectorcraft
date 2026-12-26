@@ -243,6 +243,30 @@ fn svg_notes_an_image_missing_from_an_effect_made_into_an_image() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Radial Blur over an image whose pixels the document doesn't hold gives the note once, only in a
+/// file that shows it.
+#[test]
+fn svg_notes_an_image_without_pixels_in_an_effect_made_into_an_image() {
+    const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
+    let mut s = session(2);
+    let board = s.doc().unwrap().doc.artboards[1].rect;
+    let missing = crate::tests_menucmds::place_png_sized(&mut s, 30, 15);
+    let radial = json!({"effect": "blur.radial", "params": {"amount": 4, "quality": "draft"}});
+    super::tests_pdf::image_in_effect(&mut s, missing, (board.x0 + 80.0, board.y0 + 30.0), &radial);
+    let notes = |s: &mut Session, p: &Value| {
+        let r = s.execute("document.export", p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        r["warnings"].as_array().unwrap().iter().filter(|w| *w == NOTE).count()
+    };
+    let files = [(json!({"format": "svg", "artboard": 0}), 0), (json!({"format": "svg", "artboard": 1}), 1)];
+    for (p, _) in &files {
+        assert_eq!(notes(&mut s, p), 0, "{p} with the pixels");
+    }
+    crate::tests_menucmds::drop_pixels(&mut s, missing);
+    for (p, count) in &files {
+        assert_eq!(notes(&mut s, p), *count, "{p} without the pixels");
+    }
+}
+
 #[test]
 fn preserve_editing_reopens_the_native_document() {
     let mut s = session(2);

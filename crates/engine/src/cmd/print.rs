@@ -1214,9 +1214,9 @@ fn printed_strokes_warning(art: &Document, areas: &[Rect], before: u64) -> Optio
 }
 
 /// Add the undecoded image note to `losses` when an image prints whose pixels the document doesn't
-/// hold (drawing one counts no decode failure), or when the raster effects of the art that prints
-/// miss an image ([`LostImages::missing_from`]). The effects of all of `art` are rendered, also
-/// where nothing prints, and the writer finds only the finished pixels.
+/// hold, or when the raster effects of the art that prints miss an image
+/// ([`LostImages::missing_from`]). The effects of all of `art` are rendered, also where nothing
+/// prints, and the writer finds only the finished pixels.
 fn note_undecoded(lost: &LostImages, art: &Document, printed: &ArtWarnings, losses: &mut Vec<String>) -> Result<()> {
     if losses.iter().any(|w| w == super::rasterfx::UNDECODED) {
         return Ok(());

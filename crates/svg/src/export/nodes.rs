@@ -2862,7 +2862,11 @@ impl Writer<'_> {
                 let a = self.attrs(&props);
                 // A CMYK document draws every image's inks through its own profile.
                 let embedded = n.extras().embedded_profile && self.doc.color_mode != vectorcraft_doc::ColorMode::Cmyk;
-                let Some(ImageTag { name, size, aspect, href }) = self.placed_image_tag(im, embedded) else { return };
+                let Some(ImageTag { name, size, aspect, href }) = self.placed_image_tag(im, embedded) else {
+                    // The image has neither pixels nor a file to name.
+                    self.warn(UNDECODED);
+                    return;
+                };
                 self.line(&format!("<{name}{id}{size} transform=\"{m}\"{aspect}{a} xlink:href=\"{href}\"/>"));
             }
             NodeKind::SymbolInstance { symbol, xf } => {

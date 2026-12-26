@@ -607,7 +607,8 @@ impl Renderer {
     /// recoloured one named by [`Self::adjusted_image`]), or a greyscale copy of them, with their
     /// key in the shared store. With `embedded` ([`vectorcraft_doc::NodeExtras::embedded_profile`])
     /// a CMYK blob's inks, or those of a recoloured image's source, show through the profile it
-    /// embeds ([`blob_key_with`]). `touch` marks them used there.
+    /// embeds ([`blob_key_with`]). `touch` marks them used there. An image that can't be decoded, or
+    /// whose pixels `doc` doesn't hold, gives `None` and is counted in [`crate::decode_failures`].
     pub(crate) fn image_pixmap(
         &mut self,
         doc: &Document,
@@ -620,7 +621,10 @@ impl Renderer {
         let (key, colour) = match own.or_else(|| doc.images.get(key)) {
             Some(blob) => blob_pixmap_with(blob, embedded, touch, self.threads)?,
             None => {
-                let (src, hash, map) = self.adjusts.get(key)?.clone();
+                let Some((src, hash, map)) = self.adjusts.get(key).cloned() else {
+                    crate::paint::add_decode_failures(1);
+                    return None;
+                };
                 let (src_key, src) = self.image_pixmap(doc, &src, None, embedded, false, touch)?;
                 let key = images::ImageKey { adjust: Some(hash), ..src_key };
                 match lookup(&key, touch) {
