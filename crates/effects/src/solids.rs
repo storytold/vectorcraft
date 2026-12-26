@@ -776,6 +776,13 @@ pub(crate) struct Profile {
     /// moves them: that of type ([`mesh_paint::type_box`]), and of the shape a clipping path cut the
     /// outline from ([`vectorcraft_doc::NodeExtras::gradient_box`]).
     pub(crate) fit: Option<Rect>,
+    /// The type path that [`Self::fit`] is the box of, for type whose painted path gives the solid its
+    /// paint ([`mesh_paint::type_frame`]). The geometry effects reshape it on its own, apart from the
+    /// letters in the outline, and the box follows it until one of them gives the gradients a place.
+    pub(crate) frame: Option<PathData>,
+    /// For a piece that a clipping path left of a shape, the whole art whose outline the gradient of
+    /// the piece follows ([`vectorcraft_doc::NodeExtras::gradient_art`]).
+    pub(crate) whole: Option<Arc<Node>>,
     /// How many shapes the copies of its object make, itself included. They share the budget of
     /// geometry effects.
     pub(crate) share: usize,
@@ -787,14 +794,14 @@ impl Profile {
     /// The outline `path` of an object of its own, filled under `rule` and painted with `items`.
     pub(crate) fn new(path: PathData, rule: FillRule, items: Vec<AppearanceItem>) -> Self {
         let (adrift, one_color) = (Adrift::default(), Adrift::default());
-        Self { path, rule, items, opacity: 1.0, scopes: vec![], adrift, one_color, fit: None, share: 1, is_copy: false }
+        Self { path, rule, items, opacity: 1.0, scopes: vec![], adrift, one_color, fit: None, frame: None, whole: None, share: 1, is_copy: false }
     }
 
     /// The box its gradients fit; `None` for an outline without bounds. It is the box of the outline
-    /// once an effect reshaped that: a gradient without a place then fits the new outline, and a
-    /// freeform one is [`carried::Adrift`].
+    /// once an effect reshaped that, or of the type path that gives the paint ([`Self::frame`]): a
+    /// gradient without a place then fits the new outline, and a freeform one is [`carried::Adrift`].
     pub(crate) fn gradient_box(&self) -> Option<Rect> {
-        self.fit.filter(|_| !self.adrift.freeform()).or_else(|| self.path.bounds())
+        self.fit.filter(|_| self.frame.is_some() || !self.adrift.freeform()).or_else(|| self.path.bounds())
     }
 }
 
@@ -3802,12 +3809,12 @@ fn meshes_for(
             (LaidMesh::Numbered((mesh, _), _), None) => vec![SolidMesh::plain(mesh, color)],
             (LaidMesh::Side(mesh), _) => split_graphics(&fx.id, &p, bounds, mesh, (color, opacity)),
         };
+        let traced = if surface.is_none() { MeshPaint::outline_art(item, shape) } else { None };
         parts.into_iter().try_for_each(|mut part| {
             // With Invisible Geometry a wall shows its mapped art alone, on no paint.
             let bare = maps.as_ref().is_some_and(|m| m.bare) && part.graphics.as_ref().is_some_and(|g| g.unrolled);
             let shown = surface.is_none() && !bare;
-            let paint =
-                if shown { MeshPaint::of(item, shape.gradient_box(), shape.in_one_color(), opacity, || art_of(&part.mesh, bounds)) } else { None };
+            let paint = if shown { MeshPaint::of(item, shape, traced.as_ref(), opacity, || art_of(&part.mesh, bounds)) } else { None };
             let averaged = shown && paint.is_none() && is_picture(item.paint());
             // On an end the picture draws the paint itself, with the opacity of its own stops.
             if let Some(g) = part.graphics.as_mut().filter(|g| g.map.is_some() && !g.unrolled && paint.is_some()) {

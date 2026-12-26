@@ -86,6 +86,12 @@ fn read(bytes: &[u8], max_work: u64) -> Result<RasterImage> {
     Ok(img)
 }
 
+/// Whether the document of `.pcraft` bundle `bytes` is RGB and names no color profile: the image
+/// [`image`] reads can lack the profile the document has.
+pub(super) fn untagged_rgb(bytes: &[u8]) -> bool {
+    craft_doc::pcraft_document(bytes, &limits()).is_ok_and(|canvas: Canvas| canvas.mode == "Rgb" && canvas.icc_profile.is_none())
+}
+
 /// The limits of one read: the decoded allowance for an entry, and twice that for everything one
 /// call reads and decodes.
 fn limits() -> Limits {
