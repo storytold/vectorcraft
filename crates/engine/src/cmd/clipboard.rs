@@ -271,6 +271,32 @@ impl SourceSettings {
         self
     }
 
+    /// The names in [`Self::color_profiles`] of profiles that the document's own file carried.
+    fn carried_names(&self) -> impl Iterator<Item = &str> {
+        use vectorcraft_color::cms;
+        let tags = [&self.color_profiles.rgb, &self.color_profiles.cmyk];
+        tags.into_iter().flatten().map(String::as_str).filter(|n| cms::document_profile_name(n).is_some())
+    }
+
+    /// The ICC files of the profiles that the document's own file carried, by name. Another process
+    /// doesn't have them.
+    fn carried_profiles(&self) -> BTreeMap<String, Vec<u8>> {
+        self.carried_names().filter_map(|n| Some((n.to_string(), vectorcraft_color::cms::icc_bytes(n).ok()?.to_vec()))).collect()
+    }
+
+    /// Register the ones of `profiles` that these settings name ([`Self::carried_profiles`]), and keep
+    /// them as long as the settings.
+    fn adopt_profiles(&mut self, profiles: &BTreeMap<String, Vec<u8>>) {
+        let owners: Vec<_> = self
+            .carried_names()
+            .filter_map(|name| {
+                let made = vectorcraft_color::cms::register_document_icc(profiles.get(name)?, name);
+                made.inspect_err(|e| log::warn!("clipboard profile {name}: {e}")).ok()?.1
+            })
+            .collect();
+        self.profile_owners.extend(owners);
+    }
+
     fn give(&self, d: &mut Document) {
         d.color_mode = self.color_mode;
         d.color_profiles = self.color_profiles.clone();

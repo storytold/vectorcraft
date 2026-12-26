@@ -180,6 +180,46 @@ fn a_copys_png_and_svg_show_colors_through_the_documents_own_profile() {
     assert!(own.1.contains(&hex(cms::FOGRA51_CMYK)), "{}", own.1);
 }
 
+/// A copy brings the profile that its document's own file carried to a VectorCraft that doesn't have it,
+/// which then shows the colors through that profile and keeps it as long as the copy. A copy without
+/// room for the profile goes without it.
+#[test]
+fn a_copy_brings_the_profile_its_documents_file_carried() {
+    // Whether the profile is registered depends on the other tests in the process.
+    if !super::in_own_process("tests::clipflavours::a_copy_brings_the_profile_its_documents_file_carried") {
+        return;
+    }
+    use vectorcraft_color::cms;
+    let icc = vectorcraft_testkit::pdf::made_up_cmyk_profile("Profile CPY");
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 100, "colorMode": "cmyk"}));
+    run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}));
+    run(&mut s, "paint.setFill", json!({"color": {"c": 0.9, "m": 0.2, "y": 0.1, "k": 0.1}}));
+    run(&mut s, "edit.copy", json!({}));
+    let (info, owner) = cms::register_document_icc(&icc, "Profile CPY").unwrap();
+    s.clipboard.source_settings.color_profiles.cmyk = Some(info.name.clone());
+    s.clipboard.source_settings.profile_owners.extend(owner);
+    s.clipboard.source_profiles.as_mut().unwrap()[1] = info.name.clone();
+    let bytes = s.clipboard.to_private();
+    let short = s.clipboard.to_private_bounded(bytes.len() - 1).expect("the copy fits without the profile");
+    drop(s);
+
+    assert!(cms::profile(&info.name).is_none(), "setup: the profile is not here any more");
+    let without = Clipboard::from_private(&short).unwrap();
+    assert!(cms::profile(&info.name).is_none(), "{} of {} bytes", short.len(), bytes.len());
+    assert_eq!(without.nodes.len(), 1);
+
+    let copy = Clipboard::from_private(&bytes).unwrap();
+    assert_eq!(cms::icc_bytes(&info.name).unwrap().as_ref(), icc.as_slice());
+    let hex = |name: &str| cms::with_active(cms::for_document(None, Some(name)), || vectorcraft_color::Color::cmyk(0.9, 0.2, 0.1, 0.1).to_hex());
+    let (own, other) = (hex(&info.name), hex(cms::GENERIC_CMYK));
+    assert_ne!(own, other, "the profiles show the color differently");
+    let svg = cms::with_active(cms::for_document(None, Some(cms::GENERIC_CMYK)), || copy.svg().unwrap());
+    assert!(svg.contains(&own), "{svg}");
+    drop(copy);
+    assert!(cms::profile(&info.name).is_none(), "nothing else keeps it");
+}
+
 /// The image an effect draws in the PDF of a copy has its colors converted through the profile of
 /// the document it came from too, not the front document's.
 #[test]

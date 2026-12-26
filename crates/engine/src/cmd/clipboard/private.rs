@@ -113,6 +113,19 @@ impl Clipboard {
     }
 
     fn private_with_limit(&self, process: u64, max_bytes: usize) -> Option<Vec<u8>> {
+        let mut profiles = self.source_settings.carried_profiles();
+        // A read takes the images and the profiles together up to a limit.
+        let unpacked = self.images.values().map(|i| i.bytes.len()).chain(profiles.values().map(Vec::len)).fold(0_u64, |sum, n| sum + n as u64);
+        if unpacked > MAX_DOCUMENT {
+            profiles.clear();
+        }
+        let carries = !profiles.is_empty();
+        let bytes = self.private_with_profiles(process, max_bytes, profiles);
+        // Without room for the profiles, the copy goes without them.
+        if bytes.is_none() && carries { self.private_with_profiles(process, max_bytes, BTreeMap::new()) } else { bytes }
+    }
+
+    fn private_with_profiles(&self, process: u64, max_bytes: usize, profiles: BTreeMap<String, Vec<u8>>) -> Option<Vec<u8>> {
         let mut d = self.own_document();
         d.images = self.images.clone();
         for (name, options) in &self.symbol_options {
@@ -144,6 +157,7 @@ impl Clipboard {
             compress: true,
             include_linked: true,
             version: vectorcraft_format::version_for(&d),
+            profiles,
             ..Default::default()
         };
         vectorcraft_format::save_to(&d, &options, &mut out).ok()?;
@@ -180,6 +194,8 @@ impl Clipboard {
         let side: Side = serde_json::from_slice(side).map_err(|e| bad(CMD, e.to_string()))?;
         let fonts = crate::cmd::fonts::generation();
         let file = vectorcraft_format::load_file_capped(doc, MAX_DOCUMENT).map_err(|e| bad(CMD, e.to_string()))?;
+        let mut source_settings = side.source_settings.within_limits();
+        source_settings.adopt_profiles(&file.profiles);
         let mut d = file.doc;
         // An Auto Size frame grows within the limit of the canvas it was copied from.
         if side.source_canvas == CanvasKind::Infinite {
@@ -212,7 +228,7 @@ impl Clipboard {
             normal_type: side.normal_type,
             type_measured: d.type_measured.clone(),
             source_canvas: side.source_canvas,
-            source_settings: side.source_settings.within_limits(),
+            source_settings,
             ..Clipboard::default()
         };
         Ok(here.with_document(&d))
