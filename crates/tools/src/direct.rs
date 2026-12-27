@@ -2032,6 +2032,12 @@ impl Tool for DirectSelectionTool {
     fn keep_mesh_points(&mut self, picked: crate::meshedit::MeshPointSelection) {
         self.mesh.keep(picked);
     }
+    fn mesh_points_join_selection(&self) -> bool {
+        self.mesh.joins_selection()
+    }
+    fn set_mesh_points_join_selection(&mut self, join: bool) {
+        self.mesh.set_joins_selection(join);
+    }
     /// Direct Selection and Shared Points pick the gradient mesh points the tool chosen before held (`meshPoints`); Group
     /// Selection, which selects whole objects, does not.
     /// The session sets `lentByCmd` on the tool Cmd/Ctrl lends for one gesture

@@ -232,6 +232,14 @@ pub trait Tool: Send {
     }
     /// Replace the picked mesh points after a command renumbered some, during a drag too.
     fn keep_mesh_points(&mut self, _picked: meshedit::MeshPointSelection) {}
+    /// Were the held mesh points picked together with the selection (by a marquee or a Lasso loop), so
+    /// that Direct Selection moves both? The session hands this over with the points.
+    fn mesh_points_join_selection(&self) -> bool {
+        false
+    }
+    /// Take over what [`Tool::mesh_points_join_selection`] said of the points another tool held, after
+    /// [`Tool::keep_mesh_points`].
+    fn set_mesh_points_join_selection(&mut self, _join: bool) {}
     /// Move the pending selection restoration along with a Type or Eyedropper text range.
     fn replace_text_reselection(&mut self, _before: Option<DrawingSelection>) -> Option<DrawingSelection> {
         None

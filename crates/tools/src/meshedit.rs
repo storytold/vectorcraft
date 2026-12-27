@@ -298,11 +298,11 @@ fn move_params(cx: &ToolContext, items: &[(NodeId, Vec<usize>)], d: Vec2) -> Val
 enum PickedWith {
     /// By a press without Shift: they move without the rest of the selection.
     Alone,
-    /// With another tool or by Shift-clicks: direct-selected path anchors move with them, and objects selected
-    /// whole move only with those anchors.
+    /// By clicks of another tool or by Shift-clicks: direct-selected path anchors move with them, and objects
+    /// selected whole move only with those anchors.
     #[default]
     Anchors,
-    /// Together with the selection (by a marquee): everything selected moves with them.
+    /// Together with the selection (by a marquee or a Lasso loop): everything selected moves with them.
     Selection,
 }
 
@@ -602,10 +602,26 @@ impl MeshEdit {
         }
     }
 
-    /// A Shift-press outside the meshes adds to the selection, and the points picked before belong to it.
+    /// A Shift-press outside the meshes, or a Shift marquee or Lasso loop, adds to the selection, and the points
+    /// picked before belong to it.
     pub(crate) fn join_selection(&mut self) {
         if !self.picked.is_empty() {
             self.picked_with = PickedWith::Selection;
+        }
+    }
+
+    /// Were the points picked together with the selection ([`crate::Tool::mesh_points_join_selection`])?
+    pub(crate) fn joins_selection(&self) -> bool {
+        self.picked_with == PickedWith::Selection
+    }
+
+    /// Take over from another tool whether the points were picked together with the selection, also while a
+    /// preview leaves none picked: canceling it picks them again ([`Self::keep`]).
+    pub(crate) fn set_joins_selection(&mut self, join: bool) {
+        if join {
+            self.picked_with = PickedWith::Selection;
+        } else if self.joins_selection() {
+            self.picked_with = PickedWith::default();
         }
     }
 
