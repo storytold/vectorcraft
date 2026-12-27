@@ -581,6 +581,10 @@ impl<'a> Finder<'a> {
         for entry in &self.drawn {
             match *entry {
                 Drawn::Dropped(n) => {
+                    // An instance of art without a box is measured as a square the page doesn't draw.
+                    if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+                        self.boxes.art_bounds(symbol)?;
+                    }
                     self.instances.found.insert(n.id, Some(bounds(n).filter(|b| b.area() > 0.0)?));
                 }
                 Drawn::Retained(n) => self.instances.live.extend(bounds(n)),

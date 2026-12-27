@@ -3295,8 +3295,9 @@ fn a_large_canvas_symbol_with_type_past_the_ranges_leaves_out_its_hidden_instanc
 }
 
 /// In an EPS, an instance that shows a large canvas symbol whose type isn't made, because it is past
-/// the ranges or the text document doesn't have its story, comes in as the page's art, on its own and
-/// in a group. A hidden one is left out with a note. Without a page the file isn't read when one shows.
+/// the ranges, comes in as the page's art, on its own and in a group. A hidden one is left out with a
+/// note. When the text document doesn't have the type's story, nothing says where the type draws, so
+/// the whole page comes in instead of the layers' art. Without a page the file isn't read when one shows.
 #[test]
 fn instances_of_a_large_canvas_symbol_with_unmade_type_come_in_as_the_pages_art() {
     // 10 art units for the page's 100 points. Tag's square is 4 units across, so the instance about
@@ -3313,12 +3314,23 @@ fn instances_of_a_large_canvas_symbol_with_unmade_type_come_in_as_the_pages_art(
     let wide = plain.replacen("/2 << /0 1 >>", "/2 << /0 1 /4 2 /8 1200 >>", 1);
     let no_story = defs.replacen("\n0 /StoryIndex", "\n9 /StoryIndex", 1);
     assert!(wide != plain && no_story != defs);
-    for (what, defs, text) in [("past the ranges", &defs, &wide), ("no story", &no_story, &plain)] {
+    for (what, defs, text, placed) in [("past the ranges", &defs, &wide, true), ("no story", &no_story, &plain, false)] {
         for (how, body) in [("alone", instance.to_string()), ("in a group", os1_group(instance))] {
             let what = format!("{what}, {how}");
             let art = file(defs, &(back.clone() + &layer("Sign", true, &body) + &layer("Spare", false, instance)), text);
             let r = import(&eps(&page, &art)).unwrap();
             let d = &r.document;
+            let e = crate::ai_alone(&private(&art)).err().unwrap_or_default();
+            assert!(e.contains("a symbol holds type that its text document doesn't make"), "{what}: {e}");
+            if !placed {
+                assert_eq!(names(d), ["Back", "Sign", "Spare", "Layer 1"], "{what}: {:?}", r.warnings);
+                assert_eq!([0, 1, 2].map(|i| kinds(&d.layers[i])), [const { Vec::<&str>::new() }; 3], "{what}: {:?}", r.warnings);
+                let b = d.layers[3].visual_bounds().unwrap();
+                // Both squares of the page, y down.
+                assert!([b.x0 - 10.0, b.y0 - 30.0, b.x1 - 70.0, b.y1 - 90.0].map(f64::abs).into_iter().fold(0.0, f64::max) < 1e-3, "{what}: {b:?}");
+                assert!(r.warnings.iter().any(|w| w.contains("it comes in as its page")), "{what}: {:?}", r.warnings);
+                continue;
+            }
             assert_eq!(names(d), ["Back", "Sign", "Spare"], "{what}: {:?}", r.warnings);
             assert_eq!(symbol_names(d), ["Dot"], "{what}: {:?}", r.warnings);
             assert_eq!([1, 2].map(|i| kinds(&d.layers[i])), [vec!["group[1]"], vec![]], "{what}: {:?}", r.warnings);
@@ -3327,8 +3339,6 @@ fn instances_of_a_large_canvas_symbol_with_unmade_type_come_in_as_the_pages_art(
             for note in ["symbols (1): they came in as the page's art", "hidden layers have art this can't read (symbols)"] {
                 assert!(r.warnings.iter().any(|w| w.contains(note)), "{what}: {note}: {:?}", r.warnings);
             }
-            let e = crate::ai_alone(&private(&art)).err().unwrap_or_default();
-            assert!(e.contains("it has symbols, which VectorCraft doesn't read"), "{what}: {e}");
         }
     }
 }
