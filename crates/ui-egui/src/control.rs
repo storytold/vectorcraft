@@ -1683,13 +1683,9 @@ fn invoke_as_menu(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str, param
     crate::canvas::value_box::menu_paste(app, ctx, id).map(|typed| typed.map_or_else(err, |()| ok(json!({"handledBy": "valueBox"}))))
 }
 
-/// The control a `ui.find` request asks for. A control of the Generate Image panel is answered as no control.
-fn find_control(app: &VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Reply {
-    #[cfg(target_arch = "wasm32")]
-    let _ = app;
+/// The control a `ui.find` request asks for.
+fn find_control(ctx: &egui::Context, method: &str, p: &Value) -> Reply {
     match craft::automation::access::access_method(method, p, &WindowHost::of(ctx), egui::ViewportId::ROOT) {
-        #[cfg(not(target_arch = "wasm32"))]
-        Some(Ok(found)) if crate::artcraft_generate::hides(app, ctx, p, &found) => err(craft::automation::access::NO_CONTROL),
         Some(r) => wrap(r),
         None => err(format!("unknown method `{method}`")),
     }
@@ -1698,65 +1694,100 @@ fn find_control(app: &VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
 fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Reply {
     #[cfg(not(target_arch = "wasm32"))]
     if (method == "ui.find" || INPUT_METHODS.contains(&method))
-        && let Some(answer) = without_library(app, ctx, method, p)
+        && let Some(answer) = without_hidden_controls(app, ctx, method, p)
     {
         return answer;
     }
     dispatch_known(app, ctx, method, p)
 }
 
-/// What a request for a control of the ArtCraft Library panel asks for instead: a name, or the number of an id, that no
-/// control has.
+/// What a request for a hidden control asks for instead: a name, or the number of an id, that no control has.
 #[cfg(not(target_arch = "wasm32"))]
-const NO_SUCH_CONTROL: &str = "no-such-control-7d1f0c52";
-#[cfg(not(target_arch = "wasm32"))]
-const NO_SUCH_ID: u64 = 7_310_552_904_416_623_981;
+struct NoSuchControl {
+    name: String,
+    id: String,
+}
 
-/// The answer to a request whose control matches one of the ArtCraft Library panel, as if the panel's were not there. A
-/// control outside the panel is reached. For no control, the request runs with [`NO_SUCH_CONTROL`] or [`NO_SUCH_ID`] in
-/// place of the one it names, so that it gets the error of that. `None` when no control of the panel matches.
 #[cfg(not(target_arch = "wasm32"))]
-fn without_library(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Option<Reply> {
+impl NoSuchControl {
+    /// One for a window whose controls have the names, keys and ids `taken`, and for a request that holds the text
+    /// `request`. Its name and id stand in none of them in any case, so the lookup finds nothing, and an answer holds them
+    /// only where it says what was asked for.
+    fn beside(taken: &[String], request: &str) -> Self {
+        let taken: Vec<String> = taken.iter().map(String::as_str).chain([request]).map(str::to_lowercase).collect();
+        let free = |of: &dyn Fn(u64) -> String| {
+            let mut number = 0;
+            while taken.iter().any(|text| text.contains(&of(number))) {
+                number += 1;
+            }
+            of(number)
+        };
+        Self { name: free(&|number| format!("no-such-control-{number}")), id: free(&|number| (7_310_552_904_416_623_981 + number).to_string()) }
+    }
+
+    /// One for the main window of `ctx` and for `request`.
+    fn in_window(ctx: &egui::Context, request: &Value) -> Self {
+        use craft::ui::runtime::egui::access::name;
+        let mut taken = vec![];
+        // A lookup reads the last settled pass, and a click the last kept one.
+        let host = WindowHost::of(ctx);
+        let (settled, kept) = (host.access_tree(egui::ViewportId::ROOT), host.access_tree_view(egui::ViewportId::ROOT));
+        for tree in settled.as_deref().into_iter().chain(&kept) {
+            for key in tree.keys() {
+                taken.extend([name(tree, key), tree.name_of(key), tree.key_of(key)].into_iter().flatten().map(str::to_owned));
+                taken.push(key.raw().to_string());
+            }
+        }
+        Self::beside(&taken, &request.to_string())
+    }
+
+    /// Puts this in place of the control that `target` names, and gives what it named.
+    fn replace_in(&self, target: &mut Value) -> String {
+        let mut named = None;
+        for field in ["name", "label", "id"] {
+            let Some(asked) = target.get_mut(field).filter(|asked| asked.is_string() || asked.is_u64()) else { continue };
+            let text = asked.as_str().map_or_else(|| asked.to_string(), str::to_owned);
+            let numbered = field == "id" && text.parse::<u64>().is_ok();
+            *asked = json!(if numbered { &self.id } else { &self.name });
+            named.get_or_insert(text);
+        }
+        named.unwrap_or_default()
+    }
+
+    /// `reply` with `asked` in its error where the name, quoted or not, or the id of this stands.
+    fn named_again(&self, mut reply: Reply, asked: &str) -> Reply {
+        if let Reply::Done(done) = &mut reply
+            && let Some(Value::String(error)) = done.get_mut("error")
+        {
+            let named = error.replace(&format!("{:?}", self.name), &format!("{asked:?}")).replace(&self.name, asked);
+            *error = named.replace(&self.id, asked);
+        }
+        reply
+    }
+}
+
+/// The answer to a request whose control matches a hidden one ([`crate::artcraft_account::library_reach`]), as if the
+/// hidden ones were not there. A control that is not hidden is reached. For no control, the request runs with a
+/// [`NoSuchControl`] in place of the one it names, so that it gets the error of that. `None` when no hidden control
+/// matches.
+#[cfg(not(target_arch = "wasm32"))]
+fn without_hidden_controls(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Option<Reply> {
     use crate::artcraft_account::Reach;
     let nested = method != "ui.find" && p.get("control").is_some_and(Value::is_object);
     let target = if nested { &p["control"] } else { p };
     let mut request = p.clone();
-    match crate::artcraft_account::library_reach(app, ctx, target, method == "ui.click")? {
+    match crate::artcraft_account::library_reach(app, ctx, target, method)? {
+        Reach::Found(found) => return Some(ok(found)),
         Reach::Refused(error) => return Some(err(error)),
         Reach::Outside(outside) if nested => request["control"] = outside,
         Reach::Outside(outside) => request = outside,
         Reach::Missing => {
-            let asked = name_no_control(if nested { &mut request["control"] } else { &mut request });
-            return Some(naming_again(dispatch_known(app, ctx, method, &request), &asked));
+            let none = NoSuchControl::in_window(ctx, p);
+            let asked = none.replace_in(if nested { &mut request["control"] } else { &mut request });
+            return Some(none.named_again(dispatch_known(app, ctx, method, &request), &asked));
         }
     }
     Some(dispatch_known(app, ctx, method, &request))
-}
-
-/// Puts [`NO_SUCH_CONTROL`] or [`NO_SUCH_ID`] in place of the control that `target` names, and gives what it named.
-#[cfg(not(target_arch = "wasm32"))]
-fn name_no_control(target: &mut Value) -> String {
-    let mut named = None;
-    for field in ["name", "label", "id"] {
-        let Some(asked) = target.get_mut(field).filter(|asked| asked.is_string() || asked.is_u64()) else { continue };
-        let text = asked.as_str().map_or_else(|| asked.to_string(), str::to_owned);
-        let numbered = field == "id" && text.parse::<u64>().is_ok();
-        *asked = if numbered { json!(NO_SUCH_ID.to_string()) } else { json!(NO_SUCH_CONTROL) };
-        named.get_or_insert(text);
-    }
-    named.unwrap_or_default()
-}
-
-/// `reply` with `asked` in its error where [`NO_SUCH_CONTROL`], quoted or not, or [`NO_SUCH_ID`] stands.
-#[cfg(not(target_arch = "wasm32"))]
-fn naming_again(mut reply: Reply, asked: &str) -> Reply {
-    if let Reply::Done(done) = &mut reply
-        && let Some(Value::String(error)) = done.get_mut("error")
-    {
-        let named = error.replace(&format!("{NO_SUCH_CONTROL:?}"), &format!("{asked:?}")).replace(NO_SUCH_CONTROL, asked);
-        *error = named.replace(&NO_SUCH_ID.to_string(), asked);
-    }
-    reply
 }
 
 fn dispatch_known(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Reply {
@@ -1819,7 +1850,7 @@ fn dispatch_known(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p
         "ui.click" | "ui.move" | "ui.wheel" | "ui.key" | "ui.type" | "ui.release" | "ui.ime" | "ui.capsLock" => {
             synthetic_input(app, ctx, method, &input_params(method, p))
         }
-        "ui.find" => find_control(app, ctx, method, p),
+        "ui.find" => find_control(ctx, method, p),
         "ui.set" => set_ui(app, p),
         "ui.dialog.set" | "ui.dialog.confirm" | "ui.dialog.cancel" => {
             // Create Object Mosaic and Width Point convert against the selection as it is now, and Transform Each limits its

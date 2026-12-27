@@ -22,7 +22,7 @@ use craft::artcraft_ui::{
     Account, AccountAction, Balance, LibraryAction, LibraryFolder, LibraryFolderId, LibraryFolders, LibraryPanel, LibraryPicture, LibraryPictureId,
     LibraryPlacing, LibraryShown, LibraryStage, LibraryState, LibraryTrouble, LibraryView, PlaceProblem, SignedIn, SmallPicture,
 };
-use craft::automation::access::{AMBIGUOUS, MAX_INDEX};
+use craft::automation::access::{AMBIGUOUS, Target, describe};
 use craft::behavior::IconId;
 use craft::i18n::{DateTime, TimeZone};
 use craft::theme::variant::Tone;
@@ -531,26 +531,38 @@ fn lies_in_panel(app: &VectorcraftApp, ctx: &Context, center: Pos2) -> bool {
     app.artcraft_account.library.body.is_some_and(|(layer, body)| body.contains(center) && ctx.layer_id_at(center).is_none_or(|top| top == layer))
 }
 
-/// How a request of automation is answered when controls of the shown panel match it.
+/// How a request of automation is answered when hidden controls match it.
 pub(crate) enum Reach {
     /// As when no control matches.
     Missing,
-    /// With the one control outside the panel, which this names in the request's place.
+    /// With this description of the one control that is not hidden, for `ui.find`.
+    Found(Value),
+    /// With the one control that is not hidden, which this names in the request's place.
     Outside(Value),
-    /// With this error about the controls outside the panel.
+    /// With this error about the controls that are not hidden.
     Refused(String),
 }
 
-/// How a request of automation that names a control with `target` (`name`, `role`, `within` and `index`, or `label` or
-/// `id`) is answered, so that it neither reaches a control of the shown panel nor tells that there is one. `clicks` is
-/// whether it is a click. `None` when no control of the panel matches: the request goes on as it is.
-pub(crate) fn reach(app: &VectorcraftApp, ctx: &Context, target: &Value, clicks: bool) -> Option<Reach> {
-    let names_control = ["name", "label", "id"].iter().any(|field| !target[*field].is_null());
-    // The lookup refuses an index past its limit whatever matches.
-    if !names_control || !is_in_tree(app) || target["index"].as_u64().is_some_and(|index| index > MAX_INDEX as u64) {
+/// How the request `method` of automation that names a control with `target` (`name`, `role`, `within` and `index`, or
+/// `label` or `id`) is answered, so that it neither reaches a hidden control nor tells that there is one. The controls of
+/// the shown panel are hidden, and for `ui.find` also those of the Generate Image panel. `None` when no hidden control
+/// matches: the request goes on as it is.
+pub(crate) fn reach(app: &VectorcraftApp, ctx: &Context, target: &Value, method: &str) -> Option<Reach> {
+    let (finds, clicks) = (method == "ui.find", method == "ui.click");
+    // `ui.find` takes only a name, and refuses the other two whatever matches.
+    let fields: &[&str] = if finds { &["name"] } else { &["name", "label", "id"] };
+    let names_control = fields.iter().any(|field| !target[*field].is_null());
+    let in_library = is_in_tree(app);
+    if !names_control || !(in_library || finds) {
         return None;
     }
+    // The lookup refuses a wrong field, such as an index past its limit, whatever matches.
+    let index = if target["name"].is_null() { None } else { Target::from_params(target).ok()?.index };
     let tree = WindowHost::of(ctx).access_tree(egui::ViewportId::ROOT)?;
+    let is_in_generate = if finds { crate::artcraft_generate::hidden_in(app, &tree) } else { None };
+    if !in_library && is_in_generate.is_none() {
+        return None;
+    }
     let lies_in = |key: NodeKey| tree.bounds_of(key).is_some_and(|rect| lies_in_panel(app, ctx, rect.center()));
     let is_part = |key: NodeKey| {
         // A picture that is scrolled out of view lies outside the panel, in a list that lies in it.
@@ -581,7 +593,9 @@ pub(crate) fn reach(app: &VectorcraftApp, ctx: &Context, target: &Value, clicks:
     let shows_library = |key: NodeKey| is_below(key) || (has_tooltip && in_tooltip(key));
     // A control elsewhere can have the name of a picture or of the account by chance.
     let names_own = |name: &str| names_account(app, name) || is_listed(app, name);
-    let is_hidden = |key: NodeKey| is_part(key) || menu.contains(&key) || name(&tree, key).is_some_and(|name| names_own(name) && shows_library(key));
+    let is_of_library =
+        |key: NodeKey| is_part(key) || menu.contains(&key) || name(&tree, key).is_some_and(|name| names_own(name) && shows_library(key));
+    let is_hidden = |key: NodeKey| (in_library && is_of_library(key)) || is_in_generate.as_ref().is_some_and(|is_in| is_in(key));
     let text = |field: &str| target[field].as_str();
     let is_named = |key: NodeKey, wanted: &str| name(&tree, key).is_some_and(|name| plain(name) == plain(wanted));
     let has_role =
@@ -610,12 +624,16 @@ pub(crate) fn reach(app: &VectorcraftApp, ctx: &Context, target: &Value, clicks:
     if text("name").is_some() {
         // The place of the control among all that match, which the lookup counts.
         let at = |key: NodeKey| matching.iter().position(|other| *other == key);
-        let named = |key: NodeKey| at(key).map_or(Reach::Missing, |at| Reach::Outside(with(target, "index", json!(at))));
-        return Some(match (target["index"].as_u64(), outside.as_slice()) {
+        let named = |key: NodeKey| match at(key) {
+            _ if finds => Reach::Found(describe(&tree, key)),
+            Some(at) => Reach::Outside(with(target, "index", json!(at))),
+            None => Reach::Missing,
+        };
+        return Some(match (index, outside.as_slice()) {
             (_, []) => Reach::Missing,
             (None, [only]) => named(*only),
             (None, several) => Reach::Refused(format!("{AMBIGUOUS} ({}): add `role`, `within` or `index`", several.len())),
-            (Some(index), several) => match several.get(index as usize) {
+            (Some(index), several) => match several.get(index) {
                 Some(key) => named(*key),
                 None => Reach::Refused(format!("index {index} is past the {} matching controls", several.len())),
             },
@@ -1011,14 +1029,14 @@ fn go_on_placing(app: &mut VectorcraftApp, ctx: &Context) {
 /// Places the decoded picture in the active document, at its own size or made smaller to fit the first artboard.
 fn finish(app: &mut VectorcraftApp, id: LibraryPictureId, insertion: Insertion, read: PlaceRead) {
     let board = app.session.active().and_then(|st| st.doc.artboards.first()).map(|board| board.rect);
-    let read = if let Some(board) = board { read.shrunk_into(board) } else { read };
+    let read = if let Some(board) = board { read.shrunk_into(board) } else { Ok(read) };
     // A picture placed into the document the Home screen covers shows the document again.
     let covered = crate::menus::covered_document(app);
     // It goes where new art went when the person pressed Place, as a file does, and what they changed meanwhile is kept.
     let current = Insertion::of(app);
     let insertion = insertion.or_now(current.as_ref(), app, false);
     insertion.clone().set(app);
-    let placed = app.session.place_read(read);
+    let placed = read.and_then(|read| app.session.place_read(read));
     let report = placed.as_ref().ok().map(|reply| Placed::of(app, reply));
     if let Some(current) = current {
         current.restore_changed(&insertion, app);

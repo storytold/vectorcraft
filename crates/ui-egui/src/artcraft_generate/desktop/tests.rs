@@ -1203,6 +1203,30 @@ fn a_control_elsewhere_is_found_also_when_a_description_has_its_name() {
     assert!(!finds(&mut rig, "Generate for 5 credits"));
 }
 
+#[test]
+fn a_control_of_the_panel_is_answered_as_one_that_is_not_there() {
+    let mut rig = Rig::ready();
+    let (there, missing) = ("Generate for 5 credits", "Generate for 6 credits");
+    assert!(rig.says(there) && !rig.says(missing));
+    let mut answer = |params: &str| match rig.control("ui.find", serde_json::from_str(params).unwrap()) {
+        craft::automation::Reply::Done(answer) => answer,
+        _ => panic!("{params} is answered later"),
+    };
+    for more in [
+        "",
+        r#", "index": 0"#,
+        r#", "index": 1"#,
+        r#", "role": "Button""#,
+        r#", "role": "Button", "within": "Nowhere", "index": 2"#,
+        r#", "label": "x""#,
+    ] {
+        let asked = format!(r#"{{"name": "{there}"{more}}}"#);
+        let (answered, expected) = (answer(&asked), answer(&asked.replace(there, missing)));
+        assert_eq!(answered["ok"], false, "{asked}: {answered}");
+        assert_eq!(answered.to_string(), expected.to_string().replace(missing, there), "{asked}");
+    }
+}
+
 /// Draws a frame, has the panel's place be `place`, and tells whether `ui.find` finds the control `target`.
 fn finds_with_panel_at(rig: &mut Rig, place: Rect, target: Value) -> bool {
     rig.settle();

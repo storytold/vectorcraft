@@ -202,22 +202,26 @@ pub(crate) fn start_placed(app: &mut VectorcraftApp, command: &str, p: Value, pl
     {
         run.placed = placed;
     } else {
-        show_placed(app, placed);
+        show_placed(app, placed, false);
     }
     Ok(())
 }
 
 /// Shows the warnings `placed` of the place that put a traced image in, once the trace has ended. The trace's notes are
 /// counted after them. Any other message that came since the place stays, with `placed` in its hover.
-/// Traces that end in the same frame share a message with all their warnings.
-fn show_placed(app: &mut VectorcraftApp, mut placed: Vec<String>) {
+/// Traces that end in the same frame share a message with all their warnings: with `shares`, one before this showed some in
+/// this frame, and `placed` is counted after those.
+fn show_placed(app: &mut VectorcraftApp, mut placed: Vec<String>, shares: bool) {
     if placed.is_empty() {
         return;
     }
     let status = app.ui.status.clone();
     let notes = app.ui.status_notes.as_ref().filter(|(shown, _)| *shown == status).map(|(_, notes)| notes.as_slice()).unwrap_or_default();
     let counted = notes.first().is_some_and(|first| status == traced_with_notes(notes.len(), first));
-    if !status.is_empty() && !counted {
+    if shares && crate::placing::Placed::with_warnings(notes.to_vec()).counted().is_some_and(|message| message == status) {
+        let all = [notes, &placed].concat();
+        crate::placing::Placed::with_warnings(all).report(app);
+    } else if !status.is_empty() && !counted {
         for note in placed.into_iter().rev() {
             crate::background::add_note(app, note);
         }
@@ -337,8 +341,9 @@ fn land(app: &mut VectorcraftApp, i: usize, done: Option<Done>, earlier: &mut Ve
     let notes = app.ui.status_notes.as_ref().map(|(_, notes)| notes.as_slice()).unwrap_or_default();
     let mut shown: Vec<String> = earlier.iter().filter(|warning| !notes.contains(warning)).cloned().collect();
     shown.extend(placed.iter().cloned());
+    let shares = !earlier.is_empty();
     earlier.extend(placed);
-    show_placed(app, shown);
+    show_placed(app, shown, shares);
 }
 
 /// Applies trace `r`'s result in its document, which becomes the active one again, as its command

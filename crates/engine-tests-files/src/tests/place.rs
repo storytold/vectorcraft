@@ -348,7 +348,7 @@ fn a_file_read_apart_from_the_session_is_only_ever_made_smaller() {
     let placed = |bytes: &[u8], extra: Value| {
         let mut s = session();
         let read = s.prepare_place(&with(file("Picture", bytes), extra)).unwrap().read().unwrap();
-        s.place_read(read.shrunk_into(room)).unwrap();
+        s.place_read(read.shrunk_into(room).unwrap()).unwrap();
         let (id, params) = s.journal.last().cloned().unwrap();
         let mut again = session();
         again.execute(&id, &params).unwrap();
@@ -370,6 +370,61 @@ fn a_file_read_apart_from_the_session_is_only_ever_made_smaller() {
     assert_eq!(placed(&png(100, 60, [9, 9, 9, 255], None), json!({})), Rect::new(150.0, 120.0, 250.0, 180.0));
     assert_eq!(placed(&png(800, 100, [9, 9, 9, 255], None), json!({"rect": [0, 0, 80, 80]})), Rect::new(0.0, 35.0, 80.0, 45.0));
     assert_eq!(placed(&png(800, 100, [9, 9, 9, 255], None), json!({"at": [200, 100]})), Rect::new(-200.0, 50.0, 600.0, 150.0));
+}
+
+/// An HP-GL plot is made smaller with every page, also those a place at its size leaves out at the canvas's edge, as when
+/// the journal is replayed. A plot that fits with every page keeps its size.
+#[test]
+fn a_plot_read_apart_from_the_session_is_made_smaller_with_every_page() {
+    // Each page is about 708,661 points wide and high. A place at its size keeps 55 of the 57, in eleven rows of five.
+    let pages = format!("IN;SP1;{}", "PA0,0;PD10000000,10000000;PU;PG;".repeat(57));
+    let mut at_its_size = session();
+    let reply = at_its_size.execute("file.place", &file("pages.plt", pages.as_bytes())).unwrap();
+    assert_eq!(node(&at_its_size, &reply["ids"][0]).children().unwrap().len(), 55);
+    let placed = |plot: &str, room: Rect| {
+        let mut s = session();
+        let read = s.prepare_place(&file("pages.plt", plot.as_bytes())).unwrap().read().unwrap();
+        s.place_read(read.shrunk_into(room).unwrap()).unwrap();
+        let (id, params) = s.journal.last().cloned().unwrap();
+        let mut again = session();
+        again.execute(&id, &params).unwrap();
+        let art = |s: &Session| {
+            let st = s.doc().unwrap();
+            let group = st.doc.node(st.selection.objects[0]).unwrap();
+            (group.children().unwrap().len(), group.geometric_bounds().unwrap())
+        };
+        assert_eq!(art(&again), art(&s), "the replay");
+        (art(&s), params.get("rect").is_some())
+    };
+    // The second room holds the 55 pages at their size, and not all 57.
+    for half in [500.0, 3_900_000.0] {
+        let room = Rect::new(-half, -half, half, half);
+        let ((count, bounds), fitted) = placed(&pages, room);
+        assert_eq!((count, fitted), (57, true), "{room:?}");
+        assert!(room.inflate(1.0, 1.0).contains_rect(bounds), "{bounds:?} in {room:?}");
+    }
+    let ((count, bounds), fitted) = placed("IN;SP1;PA0,0;PD1016,1016;PU;PG;PA0,0;PD1016,1016;PU;", Rect::new(0.0, 0.0, 400.0, 300.0));
+    assert_eq!((count, fitted), (2, false));
+    assert!(close(bounds.height(), 72.0), "{bounds:?}");
+
+    // The file is read once, so it can be gone by then. A canceled place doesn't measure it.
+    let dir = vectorcraft_testkit::TempDir::new("place-plot");
+    let path = dir.join("pages.plt");
+    let room = Rect::new(0.0, 0.0, 1000.0, 1000.0);
+    let read = |s: &Session| {
+        std::fs::write(&path, &pages).unwrap();
+        let read = s.prepare_place(&json!({"path": path.to_str().unwrap()})).unwrap().read().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        read
+    };
+    let mut s = session();
+    let reply = s.place_read(read(&s).shrunk_into(room).unwrap()).unwrap();
+    assert_eq!(node(&s, &reply["ids"][0]).children().unwrap().len(), 57);
+    let token = crate::cancel::CancelToken::new();
+    let read = read(&s);
+    token.cancel();
+    let canceled = crate::cancel::scope(&token, None, || read.shrunk_into(room));
+    assert!(matches!(canceled, Err(EngineError::Cancelled)));
 }
 
 /// Replace swaps the object selected when Place started, even when another one is selected by the

@@ -339,6 +339,38 @@ fn traces_canceled_in_the_same_frame_show_both_images_warnings() {
     assert_eq!(app.ui.status_notes, Some((canceled.clone(), vec![canceled, "second warning".into(), "first warning".into()])));
 }
 
+/// Three images whose traces have no notes end in one frame: the message counts all their warnings. A message from before
+/// that frame which looks the same stays as it is, with the warnings in its hover.
+#[test]
+fn traces_that_end_in_the_same_frame_count_the_warnings_of_all_their_images() {
+    let trace_three = |app: &mut VectorcraftApp| {
+        for (at, warning) in ["first warning", "second warning", "third warning"].into_iter().enumerate() {
+            if at > 0 {
+                place_half_image(app);
+            }
+            trace_runs::start_placed(app, "imageTrace.make", json!({"preset": "Default"}), vec![warning.into()]).unwrap();
+        }
+        assert_eq!(app.trace_runs.running.len(), 3);
+        assert!(trace_runs::wait_until_done(app, WAIT));
+    };
+    let mut app = app();
+    trace_three(&mut app);
+    trace_runs::poll(&mut app);
+    assert!(app.trace_runs.running.is_empty());
+    let status = "Placed with 3 notes: first warning".to_string();
+    let notes = ["first warning", "second warning", "third warning"].map(String::from).to_vec();
+    assert_eq!((&app.ui.status, &app.ui.status_notes), (&status, &Some((status.clone(), notes))));
+
+    let mut app = self::app();
+    trace_three(&mut app);
+    let other = "Placed with 1 note: another place";
+    crate::io::show_with_notes(&mut app, other.into(), vec!["another place".into()]);
+    trace_runs::poll(&mut app);
+    assert_eq!(app.ui.status, other);
+    let (_, notes) = app.ui.status_notes.clone().unwrap();
+    assert_eq!(notes, [other, "third warning", "second warning", "first warning", "another place"]);
+}
+
 /// The notes of a trace that ends later in the same frame, on another image or as a new trace of the same one, do not
 /// replace the warnings.
 #[test]

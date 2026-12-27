@@ -1225,6 +1225,9 @@ fn a_picture_with_the_name_of_another_control_does_not_change_the_answers_about_
             ("ui.find", json!({"name": "Layers"})),
             ("ui.find", json!({"name": "Layers", "index": 0})),
             ("ui.find", json!({"name": "Layers", "index": 99})),
+            ("ui.find", json!({"name": "Layers", "index": 0.0})),
+            ("ui.find", json!({"name": "Layers", "index": 5000.0})),
+            ("ui.find", json!({"name": "Layers", "index": -1})),
             ("ui.find", json!({"name": "Layers", "role": "ListBoxOption"})),
             ("ui.click", json!({"control": {"name": "Layers", "role": "ListBoxOption"}})),
         ]

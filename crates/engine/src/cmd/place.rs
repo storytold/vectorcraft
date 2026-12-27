@@ -1336,7 +1336,8 @@ pub struct PlaceJob {
     /// settings, which inks that can't be kept become RGB in.
     policies: fileio::ImagePolicies,
     /// The bytes of the file `path` names, read already: those [`PlaceJob::with_bytes`] was given, or
-    /// those [`PlaceJob::read`] read, which it keeps only when inks of an image became RGB.
+    /// those [`PlaceJob::read`] read, which it keeps only when inks of an image became RGB and for an
+    /// HP-GL plot, whose pages are chosen again where it is placed.
     bytes: Option<GivenBytes>,
 }
 
@@ -1391,7 +1392,7 @@ impl PlaceJob {
             self.bytes = fileio::importer::place_bytes(&self.params, PLACE)?.map(|bytes| Arc::new(bytes) as GivenBytes);
         }
         let (loaded, slices, inks) = self.decode()?;
-        if !given && inks.is_none() {
+        if !given && inks.is_none() && loaded.format.id != "hpgl" {
             self.bytes = None;
         }
         let reader_warnings = loaded.warnings.len();
@@ -1423,15 +1424,29 @@ fn holds_images(loaded: &Loaded) -> bool {
 impl PlaceRead {
     /// The art fitted into `room` when its natural size is wider or higher than that, as `rect` fits it. Art that fits
     /// already keeps its size, and so does a place that says where or in whose place the art goes (`at`, `rect`,
-    /// `replace`).
-    pub fn shrunk_into(mut self, room: Rect) -> Self {
-        let size = self.loaded.natural.size();
-        let larger = size.width > room.width() || size.height > room.height();
+    /// `replace`). An HP-GL plot is measured with every page, also those that [`PlaceJob::read`] left out at the canvas's
+    /// edge, and is read again for that. An error when it can't be, or when the work is canceled.
+    pub fn shrunk_into(mut self, room: Rect) -> Result<Self> {
+        let is_larger = |natural: Rect| natural.width() > room.width() || natural.height() > room.height();
         let placed = self.job.old.is_some() || ["at", "rect"].iter().any(|key| self.job.params.get(key).is_some_and(|v| !v.is_null()));
-        if larger && !placed {
-            self.job.params["rect"] = json!([room.x0, room.y0, room.width(), room.height()]);
+        let plot = self.loaded.format.id == "hpgl";
+        if placed || !(plot || is_larger(self.loaded.natural)) {
+            return Ok(self);
         }
-        self
+        self.job.params["rect"] = json!([room.x0, room.y0, room.width(), room.height()]);
+        if plot {
+            // With `rect` the reader keeps every page, as it does when the journal is replayed.
+            crate::cancel::check()?;
+            let (loaded, slices, inks) = self.job.decode()?;
+            crate::cancel::check()?;
+            if is_larger(loaded.natural) {
+                self.reader_warnings = loaded.warnings.len();
+                (self.loaded, self.slices, self.inks) = (loaded, slices, inks);
+            } else if let Some(params) = self.job.params.as_object_mut() {
+                params.remove("rect");
+            }
+        }
+        Ok(self)
     }
 
     /// Whether the art comes into a document as `policies` take it, so that
