@@ -1798,8 +1798,9 @@ fn the_files_of_the_fonts_kept_for_an_image_s_letters_are_bounded() {
     let pieces = slanted_letters("Type");
     let fonts = [("Retype Slant Ty", "Ty", SLANT), ("Retype Slant Type", "Type", SLANT), ("Retype Slant p", "p", SLANT)];
     let (dir, files) = slanted_dir("letters-bytes", &fonts);
-    let db = FontDb::with_font_dirs(vec![dir]);
     let found = |bytes: [u64; 3]| {
+        // A search reads only fonts that are not loaded, and each one here loads what it finds.
+        let db = FontDb::with_font_dirs(vec![dir.clone()]);
         let mut letters = super::Letters::new(&paths(&pieces), super::super::image::DEFAULT_TOLERANCE, true);
         letters.allow(u64::MAX);
         for (path, bytes) in files.iter().zip(bytes) {

@@ -87,8 +87,8 @@ impl SimilarSearch {
 
     /// [`Self::prepare`] for part of the selection: the shapes whose middle lies in `area`, as
     /// `type.retypeScan`'s `area` takes them, and the `members` of a group that command found with the
-    /// same `area`, which numbers the shapes in it. With no members, every shape in `area` but those in an
-    /// image's other ink. All the shapes for `None` and no members.
+    /// same `area`, which numbers the shapes in it. With no members, every shape in `area`, or every one for
+    /// `None`, but those in an image's other ink that [`Self::pieces`] leaves out.
     pub fn prepare_in(s: &Session, area: Option<Rect>, members: &[usize]) -> Result<Self> {
         Ok(SimilarSearch { content: s.doc()?.doc.clone(), roots: selected_roots(s)?, area, members: members.iter().copied().collect() })
     }

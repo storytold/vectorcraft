@@ -288,7 +288,7 @@ fn a_similar_search_of_an_area_takes_the_letters_its_scan_numbered() {
     };
     let scanned: Vec<BezPath> = members.iter().map(|i| pieces[*i].path.clone()).collect();
     assert_eq!(compared(&members), scanned);
-    assert_ne!(compared(&[]), scanned, "without the numbers the light letters are left out");
+    assert_eq!(compared(&[]), scanned, "without the numbers the light letters that the fonts match are compared too");
 }
 
 #[test]
