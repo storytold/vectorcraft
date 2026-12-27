@@ -72,6 +72,32 @@ fn effects_move_and_copy_between_the_object_and_its_items() {
 }
 
 #[test]
+fn moving_or_copying_on_art_effects_requires_whole_paths() {
+    let (mut s, path) = session_with_rect();
+    let member = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}))["id"].as_u64().unwrap();
+    let group = run(&mut s, "object.group", json!({"ids": [member]}))["id"].as_u64().unwrap();
+    run(&mut s, "effect.apply", json!({"id": path.0, "item": null, "effect": "path.outlineStroke", "params": {"onArt": true}}));
+    run(&mut s, "effect.apply", json!({"id": path.0, "item": null, "effect": "distort.twist"}));
+
+    // Seed a group as it could arrive from a document with an on-art effect already attached.
+    let effects = node(&s, path).appearance.effects.clone();
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(NodeId(group)).unwrap().appearance.effects = effects;
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        (st.doc.clone(), st.history.undo.len(), st.history.redo.len())
+    };
+    let before = state(&s);
+    for copy in [false, true] {
+        for (ids, item) in [(json!([path.0]), json!(0)), (json!([path.0]), json!(1)), (json!([path.0, group]), Value::Null)] {
+            let p = json!({"ids": ids, "from": 0, "fromItem": null, "to": 1, "toItem": item, "copy": copy});
+            let err = s.execute("effect.move", &p).unwrap_err().to_string();
+            assert!(err.contains("`onArt` requires an effect on a whole path or compound path"), "{p}: {err}");
+            assert_eq!(state(&s), before, "{p}");
+        }
+    }
+}
+
+#[test]
 fn invalid_effect_move_flags_leave_the_effects_alone() {
     let (mut s, id) = session_with_rect();
     run(&mut s, "effect.apply", json!({"effect": "distort.twist"}));

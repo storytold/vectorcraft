@@ -3939,7 +3939,12 @@ fn styled(
     } else {
         object.appearance.contents_index
     };
-    let appearance = Appearance { items, effects: st.effects.clone(), contents_index };
+    let mut appearance = Appearance { items, effects: st.effects.clone(), contents_index };
+    if let Some(at) = effect_on_art(object, &appearance, look, paints)
+        && let Some(params) = appearance.effects.get_mut(at).and_then(|e| e.params.as_object_mut())
+    {
+        params.insert("onArt".into(), true.into());
+    }
     // On objects other than type, Zig Zag, whose ridges are placed by VectorCraft's own rule, and
     // Pucker & Bloat are kept only where they draw the outlines the drawn look has. A hidden one
     // draws nothing, so there is nothing to compare. With Zig Zag alone, what the look doesn't draw
@@ -4021,6 +4026,121 @@ fn with_last_ridges(object: &Node, appearance: &Appearance, look: &Node, checks:
     let live = vectorcraft_effects::apply_geometry(std::slice::from_ref(zig_zag), path, path.bounds()?);
     let mut look = look.clone();
     ridged(&mut look, &live, 0).then_some(look)
+}
+
+/// Which effect of `appearance`, read for the path or compound path `object`, works on what the
+/// object's fills and strokes draw (`onArt`) and not on its path: its one shown Outline Stroke,
+/// Scribble or Convert to Shape, where drawn look `look` has the paints that gives. Another visible
+/// geometry effect, a row with its own effects, a stroke that is not a plain line, or a look without
+/// paths leaves the mode off.
+///
+/// - Outline Stroke: the look has no strokes. That of fills alone also has the path's own bounds.
+/// - Scribble: the look has filled hatching over a stroked object, or only strokes as wide as the
+///   scribble's lines. A matching width distinguishes the stroked look when the object has a fill
+///   or none of its original strokes match that width.
+/// - Convert to Shape: the object has a stroke. The look has only strokes or only fills, matching
+///   the object's topmost paint, and a stroke-only object's look has a different box from the one
+///   the path's own bounds give.
+fn effect_on_art(object: &Node, appearance: &Appearance, look: &Node, paints: &StylePaints) -> Option<usize> {
+    if !matches!(object.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. }) {
+        return None;
+    }
+    let drawn: Vec<&AppearanceItem> = appearance.items.iter().filter(|i| vectorcraft_effects::paints(i) && i.opacity() > 0.0).collect();
+    let has_stroke = drawn.iter().any(|i| !i.is_fill());
+    if drawn.is_empty() || drawn.iter().any(|i| !i.effects().is_empty()) {
+        return None;
+    }
+    // A look can have the outline of another stroke as a fill, whatever the effect works on.
+    if drawn.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if !crate::ai_ops::plain_stroke(s))) {
+        return None;
+    }
+    let mut on = appearance.effects.iter().enumerate().filter(|(_, e)| e.visible && vectorcraft_effects::is_geometry(&e.id));
+    let (Some((at, e)), None) = (on.next(), on.next()) else { return None };
+    if !vectorcraft_effects::takes_on_art(&e.id) {
+        return None;
+    }
+    let mut shown = LookPaints::default();
+    shown.add(look, look, paints);
+    if !shown.fills && shown.widths.is_empty() {
+        return None;
+    }
+    let params = vectorcraft_effects::merged_params(&e.id, &e.params);
+    // The look and the object are at the scale of the page, and the style's lengths are not.
+    let k = paints.space.determinant().abs().sqrt();
+    let has_fill = drawn.iter().any(|i| i.is_fill());
+    let near = |a: f64, b: f64| (a - b).abs() <= 0.05 * k;
+    let on_art = match e.id.as_str() {
+        "path.outlineStroke" if has_stroke => shown.widths.is_empty(),
+        // On the path, the effect outlines a line of 1 pt along it, which reaches past it.
+        "path.outlineStroke" => {
+            let (look, own) = (shown.bounds?, object.geometric_bounds()?);
+            shown.widths.is_empty() && near(look.x0, own.x0) && near(look.y0, own.y0) && near(look.x1, own.x1) && near(look.y1, own.y1)
+        }
+        "stylize.scribble" => {
+            let line = params["strokeWidth"].as_f64()?;
+            let as_wide = |w: f64| (w - line).abs() <= 0.01 * line;
+            // A stroke as wide as the lines tells nothing apart on an object without a fill.
+            let told = has_fill || !drawn.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if as_wide(s.width)));
+            if shown.widths.is_empty() { has_stroke } else { told && !shown.fills && shown.widths.iter().all(|w| as_wide(w / k)) }
+        }
+        _ if !has_stroke => false,
+        _ => {
+            let one_kind = if drawn.last()?.is_fill() { shown.widths.is_empty() } else { !shown.fills };
+            one_kind && (has_fill || !is_box_of(shown.bounds?, object.geometric_bounds()?, &params, k))
+        }
+    };
+    on_art.then_some(at)
+}
+
+/// Is `shape` the box that a Convert to Shape effect with `params` gives a path with bounds `path`,
+/// both at `k` times the scale of `params`?
+fn is_box_of(shape: Rect, path: Rect, params: &serde_json::Value, k: f64) -> bool {
+    let length = |key: &str| params[key].as_f64().unwrap_or(0.0) * k;
+    let (w, h) = if params["relative"].as_bool() == Some(false) {
+        (length("width"), length("height"))
+    } else {
+        (path.width() + length("extraW"), path.height() + length("extraH"))
+    };
+    let (a, b) = (shape.center(), path.center());
+    let near = |a: f64, b: f64| (a - b).abs() <= 0.05 * k;
+    near(shape.width(), w) && near(shape.height(), h) && near(a.x, b.x) && near(a.y, b.y)
+}
+
+/// What the paths and compound paths of a drawn look paint with.
+#[derive(Default)]
+struct LookPaints {
+    /// One of them paints a fill.
+    fills: bool,
+    /// The widths of the strokes they paint.
+    widths: Vec<f64>,
+    /// The bounds of the ones that paint.
+    bounds: Option<Rect>,
+}
+
+impl LookPaints {
+    /// Adds what `n`, in drawn look `look`, draws.
+    fn add(&mut self, n: &Node, look: &Node, paints: &StylePaints) {
+        if paints.copied(n) || !(n.visible || !look.visible) {
+            return;
+        }
+        match &n.kind {
+            NodeKind::Path { clipping: false, .. } | NodeKind::Compound { .. } => {
+                let mut painted = false;
+                for item in n.appearance.items.iter().filter(|i| vectorcraft_effects::paints(i) && i.opacity() > 0.0) {
+                    painted = true;
+                    match item {
+                        AppearanceItem::Fill(_) => self.fills = true,
+                        AppearanceItem::Stroke(s) => self.widths.push(s.width),
+                    }
+                }
+                if painted && let Some(b) = n.geometric_bounds() {
+                    self.bounds = Some(self.bounds.map_or(b, |all| all.union(b)));
+                }
+            }
+            NodeKind::Group { children, .. } => children.iter().for_each(|c| self.add(c, look, paints)),
+            _ => {}
+        }
+    }
 }
 
 /// Is one of `effects` a shown Pucker & Bloat that moves the outline, read only on the objects

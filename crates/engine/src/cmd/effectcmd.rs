@@ -572,6 +572,12 @@ pub fn pathfinder_effect_options(s: &Session) -> effects::PathfinderEffectOption
     }
 }
 
+const ON_ART_TARGET: &str = "`onArt` requires an effect on a whole path or compound path (`item: null`, excluding guides and clipping paths)";
+
+fn accepts_on_art(node: &Node, item: Option<usize>) -> bool {
+    item.is_none() && matches!(node.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. })
+}
+
 /// The effect an apply request names, including the older `id` parameter.
 pub(crate) fn requested_effect(p: &Value) -> Option<&str> {
     str_param(p, "effect").or_else(|| str_param(p, "id"))
@@ -668,6 +674,16 @@ pub(crate) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let targets = edit_targets(s, p, C)?;
     let of = aligned_effect_reference(s, p, &targets, item, C)?;
     let per: Vec<(NodeId, Option<ItemTarget>)> = targets.iter().copied().zip(item.per_target_of(s, of, &targets)).collect();
+    if effects::takes_on_art(id) && params.get("onArt") == Some(&Value::Bool(true)) {
+        let d = &s.doc()?.doc;
+        for &(target, at) in &per {
+            let Some(at) = at else { continue };
+            let n = d.node(target).ok_or(EngineError::NoNode(target))?;
+            if !accepts_on_art(n, at.effects_item(&n.appearance, C)?) {
+                return Err(bad(C, ON_ART_TARGET));
+            }
+        }
+    }
     if effects::is_three_d(id) {
         let d = &s.doc()?.doc;
         let within = effects::three_d_document(d, per.iter().filter(|(_, at)| at.is_some()).filter_map(|(target, _)| d.node(*target)));
@@ -884,16 +900,29 @@ fn move_effect(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         None
     };
+    let item_slots = |k: usize, n: &Node| -> Result<(Option<usize>, Option<usize>)> {
+        match &slots {
+            Some(slots) => Ok((slots[k], slots[k])),
+            None => Ok((src.effects_item(&n.appearance, C)?, dst.effects_item(&n.appearance, C)?)),
+        }
+    };
+    for (k, id) in roots.iter().enumerate() {
+        if let Some(n) = d.node(*id)
+            && let Ok((si, di)) = item_slots(k, n)
+            && !accepts_on_art(n, di)
+            && let Some(fx) = n.appearance.effects_at(si).filter(|fx| from.iter().all(|i| *i < fx.len()))
+            && from.iter().filter_map(|&i| fx.get(i)).any(|e| effects::takes_on_art(&e.id) && e.params.get("onArt") == Some(&Value::Bool(true)))
+        {
+            return Err(bad(C, ON_ART_TARGET));
+        }
+    }
     // Where the effect landed in each object it moved in, in the order of `ids`.
     let mut landed = vec![];
     let ids = s.edit(if copy { "Duplicate Effect" } else { "Move Effect" }, |d, _| {
         let mut done = vec![];
         for (k, id) in roots.iter().enumerate() {
             let Some(n) = d.node_mut(*id) else { continue };
-            let (si, di) = match &slots {
-                Some(slots) => (slots[k], slots[k]),
-                None => (src.effects_item(&n.appearance, C)?, dst.effects_item(&n.appearance, C)?),
-            };
+            let (si, di) = item_slots(k, n)?;
             let Some(fx) = n.appearance.effects_mut(si).filter(|fx| from.iter().all(|i| *i < fx.len())) else { continue };
             // Taken out from the top down, so the lower positions stay valid; put back in order.
             let mut taken: Vec<Effect> = from.iter().rev().filter_map(|&i| if copy { fx.get(i).cloned() } else { Some(fx.remove(i)) }).collect();
@@ -1033,6 +1062,16 @@ fn set_params_on(s: &mut Session, p: &Value, index: usize, targets: &[EffectTarg
         super::params::check_effect_halftone_inks(C, effect, &params)?;
         super::params::check_effect_vector_bevel(C, effect, &params)?;
         super::params::check_effect_pathfinder(C, effect, &params)?;
+    }
+    if params.get("onArt") == Some(&Value::Bool(true)) {
+        let d = &s.doc()?.doc;
+        for &(id, at, index) in targets {
+            let Some(n) = d.node(id) else { continue };
+            let effect = n.appearance.effects_at(at).and_then(|list| list.get(index));
+            if effect.is_some_and(|e| effects::takes_on_art(&e.id)) && !accepts_on_art(n, at) {
+                return Err(bad(C, ON_ART_TARGET));
+            }
+        }
     }
     if edited.iter().any(|e| texture_load_effect(e)) {
         load_texture(&mut params, C)?;
