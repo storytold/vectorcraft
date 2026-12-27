@@ -18,6 +18,7 @@ use crate::gradient_key::gradient_key;
 use crate::gradient_midpoints::{rounds_midpoints, written_midpoints};
 use crate::scene::{PATTERN_TILES, colorized_coverage, joined_page_pieces};
 use vectorcraft_doc::PatternDef;
+use vectorcraft_doc::open_fills::fills_only_closed;
 use vectorcraft_effects::{DashPen, TILES_TOO_DETAILED, TileWork, TileWriter, TypePieces, TypeStrokes, type_as_outlines};
 
 #[cfg(test)]
@@ -747,6 +748,9 @@ impl<'a> Writer<'a> {
                 self.warn(TRANSPARENCY);
             }
         }
+        if items.iter().any(|i| fills_only_closed(i)) {
+            return self.shape_in_parts(path, rule, &items);
+        }
         match items.as_slice() {
             [] => self.path_object(path, rule, None, None),
             [AppearanceItem::Fill(f)] if self.direct_fill(&f.paint) => self.path_object(path, rule, Some(f), None),
@@ -768,6 +772,30 @@ impl<'a> Writer<'a> {
     /// Can `p` paint a path object's fill ([`direct_fill`]) here: also a pattern of the graph being written?
     fn direct_fill(&self, p: &Paint) -> bool {
         direct_fill(p) || self.series_patterns.contains(p)
+    }
+
+    /// The fills and strokes `items` of a path with open and closed subpaths, each as an object of its
+    /// own: a fill that paints only the closed ones ([`fills_only_closed`]) on those alone. The open
+    /// ones are a path that nothing paints where no other fill or stroke has them.
+    fn shape_in_parts(&mut self, path: &PathData, rule: FillRule, items: &[&AppearanceItem]) {
+        let (closed, open): (Vec<SubPath>, Vec<SubPath>) = path.subpaths.iter().cloned().partition(|sp| sp.closed);
+        let closed = PathData::new(closed);
+        self.line("u");
+        if !open.is_empty() && items.iter().all(|i| fills_only_closed(i)) {
+            self.path_object(&PathData::new(open), rule, None, None);
+        }
+        for i in items {
+            // A fill can hold the subpaths it paints, as the effects of the object made them.
+            let held = match i {
+                AppearanceItem::Fill(f) => f.part.as_ref().map(|p| &p.path),
+                AppearanceItem::Stroke(_) => None,
+            };
+            let painted = if fills_only_closed(i) { held.unwrap_or(&closed) } else { path };
+            if !painted.is_empty() {
+                self.item(painted, rule, i);
+            }
+        }
+        self.line("U");
     }
 
     /// Can stroke `s` be written as the stroke of a path object ([`direct_stroke`]) here: also in a pattern of the
@@ -1729,9 +1757,10 @@ impl<'a> Writer<'a> {
         let ruby = vectorcraft_text::ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
         let bars = vectorcraft_text::ByRun::new(&bars, t.runs.len(), |(run, _)| *run);
         for (i, run) in t.runs.iter().enumerate() {
-            let mut bp = BezPath::new();
+            let stroked = run.style.has_stroke();
+            let mut outlined = vectorcraft_effects::TypePaths::default();
             for (_, g) in glyphs.of(i) {
-                bp.extend(g.outline.iter());
+                outlined.push(&g.outline, stroked);
                 // Colour bitmap glyphs (emoji): their images, which the run's paint doesn't paint.
                 if let Some((image, to_text)) = g.placed_image() {
                     self.image(Some(&image.blob), false, image.width, image.height, t.xf * to_text, None);
@@ -1743,16 +1772,21 @@ impl<'a> Writer<'a> {
             }
             // Ruby (furigana) glyphs in their base text's run's paint, and the run's underline and
             // strikethrough bars, as the canvas draws them.
-            for (_, g) in ruby.of(i) {
-                bp.extend(g.outline.iter());
+            for outline in ruby.of(i).map(|(_, g)| &g.outline).chain(bars.of(i).map(|(_, (_, bar))| bar)) {
+                outlined.push(outline, stroked);
             }
-            for (_, (_, bar)) in bars.of(i) {
-                bp.extend(bar.iter());
-            }
-            if bp.elements().is_empty() {
+            if outlined.is_empty() {
                 continue;
             }
-            self.run_art(PathData::from_bezpath(&bp), &run.style, layout.bounds, t.xf);
+            // One path holds the run's fill and stroke, unless the fill covers another area on it.
+            if run.style.fill.is_none() || outlined.fills_alike() {
+                self.run_art(PathData::from_bezpath(outlined.stroke()), &run.style, layout.bounds, t.xf);
+            } else {
+                let fill = CharStyle { stroke: Paint::None, ..run.style.clone() };
+                self.run_art(PathData::from_bezpath(outlined.fill()), &fill, layout.bounds, t.xf);
+                let stroke = CharStyle { fill: Paint::None, ..run.style.clone() };
+                self.run_art(PathData::from_bezpath(outlined.stroke()), &stroke, layout.bounds, t.xf);
+            }
         }
         self.line("U");
     }
