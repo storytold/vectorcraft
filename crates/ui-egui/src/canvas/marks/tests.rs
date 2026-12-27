@@ -673,6 +673,88 @@ fn font_metric_guides_follow_the_drawing() {
     assert!(app.ui.status.is_empty());
 }
 
+/// One pass of the whole window. → whether it asked for the next one at once.
+fn window_pass(app: &mut VectorcraftApp, ctx: &egui::Context) -> bool {
+    let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0)));
+    let out = crate::testing::app_frame(app, ctx, egui::RawInput { screen_rect, ..Default::default() });
+    out.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.repaint_delay.is_zero())
+}
+
+/// The reason a document has no guides leaves the status bar when no canvas shows that document any more, but a newer
+/// message stays. While a pane shows the document, the reason stays.
+#[test]
+fn a_guide_error_goes_with_its_document() {
+    const REASON: &str = "Invalid Unicode artboard name.";
+    for newer_message in [None, Some("A newer message")] {
+        let mut app = app();
+        let ctx = crate::testing::ui_context();
+        window_pass(&mut app, &ctx);
+        let first = crate::doc_windows::current(&app).unwrap();
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        let second = crate::doc_windows::current(&app).unwrap();
+        app.run("document.activate", json!({"index": first.0})).unwrap();
+        app.session.execute("artboard.rename", &json!({"index": 0, "name": "U+XYZ"})).unwrap();
+        app.ui.view.font_metric_guides = true;
+        window_pass(&mut app, &ctx);
+        window_pass(&mut app, &ctx);
+        assert_eq!(app.ui.status, REASON);
+        if let Some(message) = newer_message {
+            app.status(message);
+        }
+        let said = newer_message.unwrap_or(REASON);
+        app.run("document.activate", json!({"index": second.0})).unwrap();
+        assert_eq!(app.ui.status, said, "the command says nothing");
+        window_pass(&mut app, &ctx);
+        assert_eq!(app.ui.status, newer_message.unwrap_or(""), "the other document has no error");
+    }
+
+    let mut app = app();
+    let ctx = crate::testing::ui_context();
+    app.session.execute("artboard.rename", &json!({"index": 0, "name": "U+XYZ"})).unwrap();
+    let first = crate::doc_windows::current(&app).unwrap();
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let second = crate::doc_windows::current(&app).unwrap();
+    app.run("window.arrange.floatInWindow", json!({"index": first.0})).unwrap();
+    app.run("document.activate", json!({"index": second.0})).unwrap();
+    app.ui.view.font_metric_guides = true;
+    for pass in 0..3 {
+        window_pass(&mut app, &ctx);
+        assert_eq!(app.ui.status, REASON, "pass {pass}: the floating window shows the document");
+    }
+    app.ui.screen_mode = 3;
+    window_pass(&mut app, &ctx);
+    assert!(app.ui.status.is_empty(), "Presentation Mode draws no guides");
+    app.ui.screen_mode = 0;
+    window_pass(&mut app, &ctx);
+    assert_eq!(app.ui.status, REASON, "the guides are missing again");
+}
+
+/// The status bar draws before the canvas, so a pass whose canvas sets or clears a message asks for another one.
+#[test]
+fn a_message_from_the_canvas_asks_for_a_pass_that_shows_it() {
+    let mut app = app();
+    let ctx = crate::testing::ui_context();
+    let settle = |app: &mut VectorcraftApp| assert!((0..50).any(|_| !window_pass(app, &ctx)), "the window comes to rest");
+    settle(&mut app);
+    for (name, status) in [("U+XYZ", "Invalid Unicode artboard name."), ("A", "")] {
+        app.session.execute("artboard.rename", &json!({"index": 0, "name": name})).unwrap();
+        settle(&mut app);
+        // The document is drawn and at rest, so only the message can ask for a pass.
+        app.ui.view.font_metric_guides = false;
+        settle(&mut app);
+        let before = app.ui.status.clone();
+        app.ui.view.font_metric_guides = true;
+        let again = window_pass(&mut app, &ctx);
+        assert_eq!(app.ui.status, status);
+        assert_eq!(again, before != status, "{name}");
+        app.ui.view.font_metric_guides = false;
+        let before = app.ui.status.clone();
+        let again = window_pass(&mut app, &ctx);
+        assert!(app.ui.status.is_empty());
+        assert_eq!(again, !before.is_empty(), "{name}: hidden guides");
+    }
+}
+
 /// A pane of a document that is not current shows that document's guides, and keeps them from pass to pass.
 #[test]
 fn a_window_shows_the_metric_guides_of_its_own_document() {

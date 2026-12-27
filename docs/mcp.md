@@ -17883,8 +17883,9 @@ the on/off preferences about selecting, drawing, type, guides, slices and the cl
 drag, and gets its own value back when the key is let go. It also goes back when the window loses the keyboard, a dialog
 opens, or, for Outline, another view becomes active. Key repeats do nothing, and when two keys hold one setting it
 goes back with the last of them. A setting that a command, a menu or a dialog changes while its key is down keeps that
-change. The inverted value is not saved, adds no undo step and is not recorded in an action. While type is edited, a
-letter types its character. A While Held row takes an ordinary shortcut only: `shortcuts.set` refuses `hold` for it.
+change. A command that is refused leaves the setting inverted until the key is let go. The inverted value is not saved,
+adds no undo step and is not recorded in an action. While type is edited, a letter types its character. A While Held row
+takes an ordinary shortcut only: `shortcuts.set` refuses `hold` for it.
 `shortcuts.import` and Import Shortcut Set refuse any set that gives a While Held row a hold or double-press shortcut.
 When another row has a hold shortcut on the same key, the key waits as for any command, so give a While Held row a key
 without one. `ui.whileHeld` run without a key press is an error.

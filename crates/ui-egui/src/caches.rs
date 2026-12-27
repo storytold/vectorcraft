@@ -156,6 +156,8 @@ pub struct CanvasCache {
     pub live_paint_gaps: Option<LivePaintGapsCache>,
     /// The guides View → Show Font Metric Guides draws. A frame that does not draw them drops them.
     pub metric_guides: Option<MetricGuidesCache>,
+    /// Why a document shows no font metric guides, as the status bar gives it.
+    pub(crate) guide_error: Option<GuideError>,
     /// Type → Find Font's list of the document's fonts and whether the document misses one, for a
     /// version of the document's content and of the available fonts: the dialog reads them every
     /// frame.
@@ -535,6 +537,16 @@ pub struct MetricGuidesCache {
     pub guides: Arc<vectorcraft_engine::font_metric_guides::MetricGuides>,
     /// Why there are no guides, in English, when the settings or the glyph artboard names cannot be used for a font.
     pub error: Option<String>,
+}
+
+/// [`CanvasCache::guide_error`]: the message, which leaves the status bar with its document's guides.
+#[derive(Debug)]
+pub(crate) struct GuideError {
+    /// The document's uid.
+    pub(crate) doc: u64,
+    pub(crate) message: String,
+    /// Whether a canvas of this pass asked for the document's guides and the message still holds.
+    pub(crate) current: bool,
 }
 
 /// [`CanvasCache::find_font`]: the document's fonts as `text.fonts` lists them, and whether

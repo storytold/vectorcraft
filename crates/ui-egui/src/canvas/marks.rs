@@ -311,10 +311,9 @@ pub(crate) fn marks_in(app: &mut VectorcraftApp, view: &CanvasView, win: Win) ->
     let guides_gate = app.ui.view.font_metric_guides && shows_artboards && !app.ui.view.trim_view;
     if guides_gate {
         m.metric_guides = metric_guides(app, view, win);
-    } else if let Some(hidden) = app.canvas.metric_guides.take()
-        && hidden.error.is_some_and(|error| error == app.ui.status)
-    {
-        app.status("");
+    } else {
+        app.canvas.metric_guides = None;
+        clear_guide_error(app);
     }
     let Some(st) = app.session.documents().get(win.0) else {
         release_text_marks(app);
@@ -502,7 +501,6 @@ fn metric_guides(app: &mut VectorcraftApp, view: &CanvasView, win: Win) -> Vec<M
     let settings = crate::font_studio::guide_settings(&app.ui, st);
     let doc = (st.uid, st.revision);
     let mut news = None;
-    let mut clear_error = false;
     let kept = app.canvas.metric_guides.take().filter(|kept| kept.doc.0 == st.uid);
     let kept = match kept {
         Some(kept) if kept.doc == doc && kept.settings == settings => kept,
@@ -511,7 +509,6 @@ fn metric_guides(app: &mut VectorcraftApp, view: &CanvasView, win: Win) -> Vec<M
                 Ok(guides) => (guides, None),
                 Err(error) => (MetricGuides::default(), Some(error)),
             };
-            clear_error = error.is_none() && before.as_ref().and_then(|before| before.error.as_deref()) == Some(app.ui.status.as_str());
             if before.is_none_or(|before| before.error != error) {
                 news.clone_from(&error);
             }
@@ -519,13 +516,41 @@ fn metric_guides(app: &mut VectorcraftApp, view: &CanvasView, win: Win) -> Vec<M
         }
     };
     let shown = guides_in_view(&kept.guides, &st.doc, view, active);
+    let failed = kept.error.is_some();
     app.canvas.metric_guides = Some(kept);
-    if let Some(error) = news {
-        app.status(error);
-    } else if clear_error {
-        app.status("");
+    if let Some(message) = news {
+        app.status(message.clone());
+        app.canvas.guide_error = Some(crate::caches::GuideError { doc: doc.0, message, current: true });
+    } else if let Some(told) = app.canvas.guide_error.as_mut().filter(|told| told.doc == doc.0) {
+        if failed {
+            told.current = true;
+        } else {
+            clear_guide_error(app);
+        }
     }
     shown
+}
+
+/// Takes the reason [`metric_guides`] gave from the status bar, unless a newer message replaced it.
+fn clear_guide_error(app: &mut VectorcraftApp) {
+    if app.canvas.guide_error.take().is_some_and(|told| told.message == app.ui.status) {
+        app.status("");
+    }
+}
+
+/// After every canvas of a pass: the reason goes when none of them asked for the guides of its document, which was
+/// closed or is no longer shown. When it is shown again, the status bar gives the reason again.
+pub(crate) fn end_guide_error(app: &mut VectorcraftApp) {
+    let Some(told) = app.canvas.guide_error.as_mut() else { return };
+    if std::mem::take(&mut told.current) {
+        return;
+    }
+    let doc = told.doc;
+    app.canvas.metric_guides.take_if(|kept| kept.doc.0 == doc);
+    if let Some(pane) = app.canvas.pane_memos.get_mut(&doc) {
+        pane.metric_guides = None;
+    }
+    clear_guide_error(app);
 }
 
 /// The guides of the glyph artboards of `doc` in view, the baseline of each artboard first. The names of those on the

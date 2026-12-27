@@ -320,6 +320,11 @@ impl Worker {
         self.failure.as_ref().is_some_and(|f| f.tries >= MOST_TRIES && f.key == *key)
     }
 
+    /// Whether any frame is given up ([`Self::gave_up`]).
+    pub(crate) fn gave_any_up(&self) -> bool {
+        self.failure.as_ref().is_some_and(|f| f.tries >= MOST_TRIES)
+    }
+
     /// Drop the count of failed renders of a frame other than `key`, which the canvas shows.
     pub(crate) fn forget_other(&mut self, key: &CacheKey) {
         if self.failure.as_ref().is_some_and(|f| f.key != *key) {
