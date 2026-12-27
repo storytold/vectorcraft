@@ -230,6 +230,7 @@ impl Kind {
                 ("TextOnPathTRange", "6", K::Other),
                 ("RowGutter", "7", K::Other),
                 ("ColumnGutter", "8", K::Other),
+                ("Spacing", "9", K::Other),
                 ("FirstBaselineAlignment", "10", K::FirstBaseline),
                 ("PathData", "11", K::PathOptions),
             ],
@@ -377,6 +378,17 @@ mod tests {
              /Features << /StartIndent 3 /DefaultStyle << /FontSize 18 /Tracking 5 >> >> >> >> ] >> >>",
         ));
         assert_eq!(doc, parse("/0 << /6 << /0 [ << /0 << /0 (Body) /5 << /2 3 /32 << /1 18 /8 5 >> >> >> >> ] >> >>"));
+    }
+
+    /// Files saved for version 11 name an area frame's inset `Spacing`: key 9 of its frame data,
+    /// beside the gutters.
+    #[test]
+    fn an_area_frame_s_inset_by_name_is_key_9() {
+        let doc = numbered(parse(
+            "/DocumentResources << /TextFrameSet << /Resources [ << /Resource << /Data << /Type 1 /ColumnCount 2 \
+             /ColumnGutter 18.0 /Spacing 5.0 >> >> >> ] >> >>",
+        ));
+        assert_eq!(doc, parse("/0 << /8 << /0 [ << /0 << /2 << /0 1 /4 2 /8 18.0 /9 5.0 >> >> >> ] >> >>"));
     }
 
     #[test]

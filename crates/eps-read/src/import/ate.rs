@@ -491,14 +491,16 @@ struct AreaFrame {
     row_gutter: Option<f64>,
     /// Key 8, the gutter between columns.
     column_gutter: Option<f64>,
+    /// Key 9, the inset from the frame's edges, which a frame without one leaves out.
+    inset: Option<f64>,
     /// Key 10, the first baseline (`0` its kind, `1` its minimum). Without it the first baseline
     /// is Ascent.
     first_baseline: Option<(vectorcraft_doc::FirstBaseline, f64)>,
 }
 
-/// Longest gutter or first-baseline minimum, as `text.areaOptions` caps them: read in the units of
-/// the text document, and again in document points once scaled.
-const MAX_AREA_LENGTH: f64 = 10_000.0;
+/// Longest gutter, inset or first-baseline minimum, as `text.areaOptions` caps them: read in the
+/// units of the text document, and again in document points once scaled.
+pub const MAX_AREA_LENGTH: f64 = 10_000.0;
 
 impl AreaFrame {
     /// The options frame data `carries` keeps.
@@ -527,6 +529,7 @@ impl AreaFrame {
             columns: count("4"),
             row_gutter: length(carries.get("7")),
             column_gutter: length(carries.get("8")),
+            inset: length(carries.get("9")),
             first_baseline,
         }
     }
@@ -545,6 +548,7 @@ impl AreaFrame {
         let row = self.row_gutter.map_or(row, scaled);
         area.gutter = self.column_gutter.map_or(column, scaled);
         area.row_gutter = (row != area.gutter).then_some(row);
+        area.inset = self.inset.map_or(area.inset, scaled);
         if let Some((kind, min)) = self.first_baseline {
             area.first_baseline = kind;
             area.first_baseline_min = scaled(min);
@@ -6864,6 +6868,52 @@ mod tests {
         // One that can be read is read beside one that can't.
         let a = area_of(vec![area_frame("/3 2 /4 -3 /8 12 /7 NaN")], 0, 1.0);
         assert_eq!((a.rows, a.columns, a.gutter, a.row_gutter), (2, 1, 12.0, Some(18.0)));
+    }
+
+    /// Area type keeps its frame's inset: its lines start and end that far inside the frame, and
+    /// its first line, already where the file has it, isn't moved.
+    #[test]
+    fn an_area_frame_s_inset_is_read() {
+        // GUARDS: the inset was left out, so the lines ran to the frame's edge.
+        assert_eq!(area_of(vec![area_frame("/9 8")], 0, 1.0).inset, 8.0);
+        // It scales with the art's units, and is capped before and after.
+        assert!((area_of(vec![area_frame("/9 0.8")], 0, 10.0).inset - 8.0).abs() < 1e-9);
+        assert_eq!(area_of(vec![area_frame("/9 1e300")], 0, 1.0).inset, MAX_AREA_LENGTH);
+        assert_eq!(area_of(vec![area_frame("/9 2e3")], 0, 10.0).inset, MAX_AREA_LENGTH);
+        for bad in ["/9 -8", "/9 NaN", "/9 inf", "/9 (8)", "/9 [ 8 ]"] {
+            assert_eq!(area_of(vec![area_frame(bad)], 0, 1.0).inset, 0.0, "{bad}");
+        }
+        // Each frame of a thread has its own.
+        let frames = vec![area_frame("/9 3"), area_frame("")];
+        assert_eq!((area_of(frames.clone(), 0, 1.0).inset, area_of(frames, 1, 1.0).inset), (3.0, 0.0));
+
+        let (template, to_doc) = ((CANVAS_CENTRE, -CANVAS_CENTRE), Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]));
+        let first_line = |options: &str| {
+            let NodeKind::Text(t) = area_story(options).node(NodeId(0), 0, template, to_doc).unwrap().kind else { panic!("area type") };
+            vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).lines.first().map(|l| (l.x0, l.baseline)).unwrap()
+        };
+        let (plain, inset) = (first_line(""), first_line("/9 8"));
+        assert!((inset.0 - plain.0 - 8.0).abs() < 1e-6 && (inset.1 - plain.1 - 8.0).abs() < 1e-6, "{plain:?} {inset:?}");
+        let mut s = area_story("/9 8");
+        s.lines = vec![inset];
+        let mut node = s.node(NodeId(0), 0, template, to_doc).unwrap();
+        assert!(!s.place_first_line(&mut node, 0, template, to_doc));
+
+        // An inset that leaves less than a line's height in the frame: it grows, and keeps the inset.
+        let mut s = area_story("/9 45");
+        s.lines = vec![inset];
+        let NodeKind::Text(mut t) = s.node(NodeId(0), 0, template, to_doc).unwrap().kind else { panic!("area type") };
+        let height = own_frame_size(&t).1;
+        assert!(s.fit_first_line(&mut t));
+        assert!(own_frame_size(&t).1 > height && t.area.inset == 45.0, "{:?}", own_frame_size(&t));
+        assert_eq!(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).lines.len(), 1);
+    }
+
+    /// A story of one line in the area frame [`area_frame`] makes with `options`.
+    fn area_story(options: &str) -> Story {
+        let mut s = story("Heading\r", &[], &Para::default());
+        s.frames = vec![area_frame(options)];
+        s
     }
 
     #[test]

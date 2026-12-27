@@ -47,7 +47,7 @@ use para_sheets::ParaSheets;
 use sheets::{Sheets, StyleScales, same};
 
 /// What the text document holds of type, and what it leaves out.
-pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning, language, horizontal and vertical scale, solid, pattern or gradient fill and its overprint, solid, pattern or gradient stroke and its weight, cap, join, miter limit and overprint, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation, justification spacing and auto leading, tab stops, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, built-in Mojikumi set, character and paragraph styles, type on a path's effect, alignment and its spacing where the path bends one way, and values of these past the limits of the editing data (for example too many tab stops in a paragraph or in the document, too many runs of kerning in a story, the kerning, language, hyphenation, justification, tab stops and Mojikumi set of type in a document too large to hold them, underline, kerning before a line's first character, languages the editing data has no number for, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, tab leaders, decimal tabs aligned on a character other than a period, single word justification, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, type on a path's spacing other than above 0 at Baseline or below 0 at Ascender alignment, with an effect other than Rainbow, in vertical type, where the path is straight or bends both ways, or on a large canvas where a whole number would move it by more than a quarter of a point, and an end bracket at the very end of an open path) are left out of the editing data for other apps";
+pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning, language, horizontal and vertical scale, solid, pattern or gradient fill and its overprint, solid, pattern or gradient stroke and its weight, cap, join, miter limit and overprint, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation, justification spacing and auto leading, tab stops, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, built-in Mojikumi set, character and paragraph styles, area type's inset spacing, type on a path's effect, alignment and its spacing where the path bends one way, and values of these past the limits of the editing data (for example too many tab stops in a paragraph or in the document, too many runs of kerning in a story, the kerning, language, hyphenation, justification, tab stops and Mojikumi set of type in a document too large to hold them, underline, kerning before a line's first character, languages the editing data has no number for, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, tab leaders, decimal tabs aligned on a character other than a period, single word justification, lists, optical margin alignment, area type's vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, type on a path's spacing other than above 0 at Baseline or below 0 at Ascender alignment, with an effect other than Rainbow, in vertical type, where the path is straight or bends both ways, or on a large canvas where a whole number would move it by more than a quarter of a point, and an end bracket at the very end of an open path) are left out of the editing data for other apps";
 
 /// The version of the text document's form (`/98 << /0 n >>`), as the newest files users sent have it.
 const STREAM_VERSION: u32 = 14;
@@ -975,6 +975,16 @@ fn brackets(kind: &TextKind, segments: &[[f64; 8]]) -> [f64; 2] {
     [s, e]
 }
 
+/// The inset of area type with the options `o` in the units of the text document, `scale` document
+/// points each: 0 for none. `None` for one the reader's `AreaFrame` would read as another, there or
+/// in the document's points, of which the canvas has `canvas_scale` to one of its own
+/// ([`TextDoc::canvas_scale`]).
+fn held_inset(o: &AreaOptions, scale: f64, canvas_scale: f64) -> Option<f64> {
+    let inset = o.inset / scale;
+    let read = 0.0..=crate::import::MAX_AREA_LENGTH;
+    (read.contains(&inset) && read.contains(&(inset * canvas_scale))).then_some(inset)
+}
+
 /// The number that spaces type on a path `t` as it is spaced (its `path_spacing`), at `scale`
 /// (document points to a unit of the text document), as the reader's `Story::space_on_path` reads
 /// it: a whole number, as files keep it, so the spacing may move by up to a quarter of a point of the
@@ -1429,7 +1439,7 @@ fn loses(
         || !t.fractional_widths
         || t.type_path_appearance().is_some()
         || (matches!(t.kind, TextKind::Area { .. })
-            && (t.area.inset != area.inset
+            && (held_inset(&t.area, scale, canvas_scale).is_none()
                 || t.area.vertical_align != VerticalAlign::default()
                 || t.area.flow != area.flow
                 || t.area.fit != area.fit
@@ -2388,6 +2398,8 @@ impl TextDoc {
                 let o = &t.area;
                 data.extend([(3, V::Int(o.rows.max(1) as i64)), (4, V::Int(o.columns.max(1) as i64))]);
                 data.extend([(7, real(o.row_gutter.unwrap_or(o.gutter) / scale)), (8, real(o.gutter / scale))]);
+                // Files leave out an inset of 0.
+                data.extend(held_inset(o, scale, self.canvas_scale).filter(|v| *v > 0.0).map(|v| (9, real(v))));
                 let kind = match o.first_baseline {
                     FirstBaseline::Ascent => None,
                     FirstBaseline::Fixed => Some(0),

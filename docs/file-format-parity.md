@@ -411,7 +411,7 @@ private editing data. VectorCraft:
   the canvas's scale; it opens at its size. In a symbol's art, an envelope's contents are written in the canvas's space
   with y down.
   Point type, area type (with its rows, columns,
-  gutters and first baseline, threaded frames included) and type on a path are written as text: a text object for
+  gutters, inset up to 10,000 pt and first baseline, threaded frames included) and type on a path are written as text: a text object for
   each, naming its story in the text document, with the characters, fonts, sizes, leading, tracking, baseline shift, character rotation,
   kerning, language, scales, solid, pattern and gradient fills and strokes, capitals and paragraph alignment, indents, spacing, hyphenation options, justification
   options, tab stops, direction and built-in Mojikumi set (Line-end Punctuation Half Width has no name there and reads
