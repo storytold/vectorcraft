@@ -252,11 +252,11 @@ and [open pull requests](docs/roadmap.md#open-work-snapshot-2026-12-22-utc).
 These describe the source on main and work in review; check the release notes
 for the features in a distributed build.
 
-**Last scored assessment (2026-12-23): alpha.** About 99% of core menu items, tools, effects and formats exist
-(every menu item does something), feature depth is ~89%, and we estimate ~70% ready for real work for a mainstream illustrator (~71% across all tracked features): everyday
+**Last scored assessment (2026-12-27): alpha.** About 99% of core menu items, tools, effects and formats exist
+(every menu item does something), feature depth is ~90%, and we estimate ~71% ready for real work for a mainstream illustrator (~75% for full Illustrator use, including hardware, stability, and localization): everyday
 vector illustration is close to usable: drawing and path tools,
 Pathfinder and Shape Builder, paint, gradients, appearance and transparency, type with styles, threading and Hebrew/Arabic bidirectional layout, and
-files (SVG, PDF and PDF-compatible `.ai` with PDF/X, legacy version 7 `.ai` keeping layers, groups and type, EPS, DXF, EMF/WMF, raster formats, PSD out, PSD/PSB opened with their layers and placed as their merged image, JPEG XL in, Print, Package).
+files (SVG, PDF and PDF-compatible `.ai` with PDF/X, legacy version 7 `.ai` keeping layers, groups and type, EPS, DXF, EMF/WMF, raster formats, PSD out, PSD/PSB opened with their layers and placed as their merged image, JPEG XL in and out, Print, Package).
 Affinity documents (`.af` from Affinity 3, `.afdesign`, `.afpub` and, by their content, `.afphoto` from Affinity 1 and 2) open
 and place natively: layers, groups, artboards and pages, curves and shapes, fills, gradients and strokes, clipping
 and masks, text with each paragraph's indents, spacing and leading, tables (as text frames and lines), master
@@ -275,12 +275,13 @@ written, also while its pull request is open, so a build can lack it;
 All 57 approximated Photoshop-style raster filters are available. The Effect Gallery includes filter thumbnails and an in-dialog preview.
 
 **What's missing:**
-- reliable exchange of .ai files (layer structure in real files; the editing copy a save writes keeps live effects only on paths, compound paths, groups, symbol instances, gradient meshes, blends and envelopes that qualify (at most a fill and a stroke, a non-zero fill rule when filled, no large canvas) and whose appearance and effects the art-style writer supports (see [docs/file-format-parity.md](docs/file-format-parity.md)), leaves out other objects' effects other than geometry effects, and writes live objects as their art);
+- some `.ai` files open with the wrong layer structure. The saved editing copy keeps live effects only on paths, compound paths, groups and, except on a large canvas, symbol instances, gradient meshes, blends and envelopes that qualify (at most a fill and a stroke, a non-zero fill rule when filled) and whose appearance and effects the art-style writer supports, and on qualifying type and images (see [docs/file-format-parity.md](docs/file-format-parity.md)), and leaves out other objects' effects except geometry effects. The copy saves some live objects as drawn art. Qualifying graphs and Objects on Path groups keep their settings.
 - an interaction-fidelity pass covering every tool's modifiers and small behaviours;
 - the rest of 3D and Materials (Adobe Substance materials, ray-traced rendering, exact visibility in the shaded view, and gradients, patterns and mapped graphics in the Rendered mode; material libraries and the base material's Roughness and Metallic are built; see [docs/three-d.md](docs/three-d.md));
-- parts of advanced type: a dialog for custom Mojikumi settings, Retype's scan mode, and automatic hyphenation for some languages;
+- type core still needs automatic hyphenation without a Language pack for some languages;
+- advanced type still needs a dialog for custom Mojikumi settings and support for `.mjk` files;
 - remaining scripting compatibility and advanced workflow coverage; text, visibility, image and graph variables, CSV/TSV data set import and Actions Batch data set sources already exist. Direct workbook import and dedicated print-merge layout remain open ([#6029](https://github.com/storytold/vectorcraft/issues/6029));
-- generative AI features, Turntable views among them.
+- Turntable views. Generative AI works through an ArtCraft account: [target-app-parity.md](docs/target-app-parity.md#parity-area-generative-ai-text-to-vector-generative-recolor-shape-fill-concept-to-vector-prompt-to-edit-rewrite-text) lists what is there and what VectorCraft leaves out.
 
 **Where we're going:** next is the interaction-fidelity pass, `.ai` files from real users and start-up stability,
 alongside the raster-effects package; then type, recent additions and 3D. The ranked list is in

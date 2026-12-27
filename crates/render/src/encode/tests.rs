@@ -757,18 +757,24 @@ fn output_bounds_hold_the_brush_art_of_a_clipping_path_an_instance_paints() {
 /// Inline graphics draw their symbol's brush art at the size of the type.
 #[test]
 fn output_bounds_hold_brush_art_of_inline_type() {
-    let mut d = wide_nib_doc();
-    let line = nib_line(&mut d, Paint::solid(Color::BLACK));
-    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(line) });
-    let style = CharStyle { size: 20.0, ..Default::default() };
-    let mut t = TextObject::point(Point::new(100.0, 100.0), "A", style.clone());
-    t.runs.push(vectorcraft_doc::text::TextRun::inline(vectorcraft_doc::text::InlineArt::new("Nib"), style));
-    let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
-    let mut d = holding(d, n);
-    d.resolve_inline_art();
-    let plain = art_bounds(&d).unwrap();
-    let b = output_bounds(&d).unwrap();
-    assert!(b.x1 > plain.x1 && b.y0 < plain.y0, "the inline's brush art: {b:?}, plain: {plain:?}");
+    let bounds = |brushed: bool| {
+        let mut d = wide_nib_doc();
+        let mut line = nib_line(&mut d, Paint::solid(Color::BLACK));
+        if !brushed {
+            line.appearance.stroke_mut().unwrap().brush = None;
+        }
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(line) });
+        let style = CharStyle { size: 20.0, ..Default::default() };
+        let mut t = TextObject::point(Point::new(100.0, 100.0), "A", style.clone());
+        t.runs.push(vectorcraft_doc::text::TextRun::inline(vectorcraft_doc::text::InlineArt::new("Nib"), style));
+        let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        let mut d = holding(d, n);
+        d.resolve_inline_art();
+        output_bounds(&d).unwrap()
+    };
+    let (plain, b) = (bounds(false), bounds(true));
+    // The nib paints 50 pt past the ends of the line, whose plain stroke is 1 pt wide.
+    assert!(b.x1 > plain.x1 + 49.0 && b.y0 < plain.y0 - 49.0, "the inline's brush art: {b:?}, plain: {plain:?}");
 }
 
 /// The nib in an inline graphic is measured at the size of the type alone: art drawn at twice its
@@ -1183,9 +1189,10 @@ fn output_bounds_share_the_placement_budget_between_layers() {
         children.push(far);
     }
     apart.layers.push(Arc::new(second));
-    // The brush art reaches the nib's 50 pt past the line. An estimate adds that to the box the
-    // instance is culled by: the line, half its 1 pt stroke and the 24 pt left for its brush art.
-    assert!(together.x1 >= alone.x1 + 24.0, "{together:?} is estimated, {alone:?} is not");
+    // The brush art reaches the nib's 50 pt past the line. An estimate is the box the instance is culled
+    // by: the line, half its 1 pt stroke and the room its brush's definition asks for, 8 pt more than
+    // the nib's 50.
+    assert!(together.x1 >= alone.x1 + 8.0, "{together:?} is estimated, {alone:?} is not");
     assert_eq!(output_bounds(&apart).unwrap(), together);
 }
 
@@ -1211,21 +1218,29 @@ fn output_bounds_hold_the_brush_art_a_transform_effect_scales_after_the_placemen
 }
 
 /// Past the first 4,096 placements, a symbol instance whose Transform effect keeps the stroke weights
-/// has room for an art brush with Scale Proportionately, which widens as its path gets longer.
+/// has room for an art brush with Scale Proportionately, which widens as its path gets longer. The
+/// scale is the brush's or the stroke's own.
 #[test]
 fn output_bounds_hold_a_proportional_art_brush_a_transform_effect_widens_after_the_placement_budget() {
-    let (mut d, n) = nib_instance();
-    let (black, clear) = (Paint::solid(Color::BLACK), Paint::None);
-    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, -50.0, 10.0, 50.0)), Appearance::basic(black, clear, 0.0));
-    let art = vectorcraft_brush::ArtBrush { art: square, scale: vectorcraft_brush::ArtScale::Proportional, ..Default::default() };
-    let mut lib = vectorcraft_brush::library(&d);
-    lib.push(vectorcraft_brush::Brush { name: "Grows".into(), kind: vectorcraft_brush::BrushKind::Art(art) });
-    vectorcraft_brush::store(&mut d, &lib);
-    Arc::make_mut(&mut d.symbols[0].art).appearance.stroke_mut().unwrap().brush = Some("Grows".into());
-    let (alone, b) = transformed_bounds(d, n, serde_json::json!({"scaleH": 500, "scaleV": 500}), false);
-    // The art is 200 pt wide on the 20 pt line, and 1,000 pt wide on the 100 pt line the effect draws.
-    assert!(alone.width() >= 990.0, "by itself: {alone:?}");
-    assert!(b.x0 <= alone.x0 + 0.5 && b.x1 >= alone.x1 - 0.5, "{b:?} leaves out part of {alone:?}");
+    use vectorcraft_brush::ArtScale;
+    for (scale, own) in [(ArtScale::Proportional, None), (ArtScale::default(), Some(ArtScale::Proportional))] {
+        let (mut d, n) = nib_instance();
+        let (black, clear) = (Paint::solid(Color::BLACK), Paint::None);
+        let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, -50.0, 10.0, 50.0)), Appearance::basic(black, clear, 0.0));
+        let art = vectorcraft_brush::ArtBrush { art: square, scale, ..Default::default() };
+        let mut lib = vectorcraft_brush::library(&d);
+        lib.push(vectorcraft_brush::Brush { name: "Grows".into(), kind: vectorcraft_brush::BrushKind::Art(art) });
+        vectorcraft_brush::store(&mut d, &lib);
+        let stroke = Arc::make_mut(&mut d.symbols[0].art).appearance.stroke_mut().unwrap();
+        stroke.brush = Some("Grows".into());
+        if let Some(own) = own {
+            stroke.brush_options.insert(vectorcraft_brush::ART_SCALE.into(), serde_json::json!(own));
+        }
+        let (alone, b) = transformed_bounds(d, n, serde_json::json!({"scaleH": 500, "scaleV": 500}), false);
+        // The art is 200 pt wide on the 20 pt line, and 1,000 pt wide on the 100 pt line the effect draws.
+        assert!(alone.width() >= 990.0, "{own:?} by itself: {alone:?}");
+        assert!(b.x0 <= alone.x0 + 0.5 && b.x1 >= alone.x1 - 0.5, "{own:?}: {b:?} leaves out part of {alone:?}");
+    }
 }
 
 /// Past the first 4,096 placements, a Transform effect that leaves the strokes of a symbol instance at
@@ -1306,8 +1321,11 @@ fn output_bounds_hold_the_brush_art_of_hidden_blend_keys_after_the_placement_bud
     let mut children = vec![instance; 4096];
     children.push(Arc::new(blend));
     let group = Node::group(d.alloc_id(), children);
-    let b = output_bounds(&holding(d, group)).unwrap();
+    let d = holding(d, group);
+    let (b, plain) = (output_bounds(&d).unwrap(), art_bounds(&d).unwrap());
     assert!(b.y0 <= -9.5, "the step's 100 pt nib paints 50 pt above y 40: {b:?}");
+    // The plain bounds hold the room that culling leaves for the brushes of the keys, hidden ones too.
+    assert!(b.y0 < plain.y0 - 1.0, "the step's reach is counted: {b:?}, {plain:?}");
 }
 
 /// Past the first 4,096 placements, a blend counts the brush art of the step nearer a key at 0%
@@ -1416,9 +1434,46 @@ fn output_bounds_leave_out_the_brush_art_of_a_hidden_blend_key_no_step_copies() 
     let mut children = vec![instance; 4096];
     children.push(Arc::new(blend));
     let group = Node::group(d.alloc_id(), children);
-    let b = output_bounds(&holding(d, group)).unwrap();
-    // The room culling leaves for a 1 pt brushed stroke is 24 pt; the hidden nib reaches 50 pt.
-    assert!(b.y0 >= 10.0, "no step draws the hidden key's 100 pt nib: {b:?}");
+    let d = holding(d, group);
+    let (b, plain) = (output_bounds(&d).unwrap(), art_bounds(&d).unwrap());
+    // The plain bounds hold the room that culling leaves for the brushes of the keys, hidden ones too.
+    // The reach of the hidden nib would come on top of it.
+    assert_eq!(b.y0, plain.y0, "no step draws the hidden key's 100 pt nib: {b:?}, {plain:?}");
+}
+
+/// Each placement of a brush with random values draws values of its own. A symbol instance past the
+/// first 4,096 counts as far as the brush can reach with any of them, not only as far as the ones the
+/// symbol's art draws where it lies.
+#[test]
+fn output_bounds_hold_any_random_brush_art_after_the_placement_budget() {
+    use vectorcraft_brush::{BrushKind, Scatter};
+    type SetKind = fn(&mut BrushKind);
+    let calligraphic = |kind: &mut BrushKind| {
+        let BrushKind::Calligraphic(c) = kind else { panic!("the 3 pt. Round brush") };
+        (c.size, c.variation, c.modes) = (1000.0, [0.0, 0.0, 1000.0], None);
+    };
+    let scatter = |kind: &mut BrushKind| {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let art = Node::path(vectorcraft_doc::NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 40.0)), look);
+        *kind = BrushKind::Scatter(Scatter { art, scatter: (-1000.0, 1000.0), ..Default::default() });
+    };
+    // How far each paints past the path at most: half the largest nib, and the largest offset with
+    // half the artwork's width.
+    let kinds: [(&str, SetKind, f64); 2] = [("calligraphic", calligraphic, 1000.0), ("scatter", scatter, 402.0)];
+    for (what, kind, most) in kinds {
+        let mut d = with_brush_kind(nib_doc(), kind);
+        let line = nib_line(&mut d, Paint::solid(Color::BLACK));
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(line) });
+        let instances = (0..=4096)
+            .map(|i| {
+                let xf = craft_geom::Affine::translate((if i == 4096 { 5000.0 } else { 0.0 }, 0.0));
+                Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Nib".into(), xf }))
+            })
+            .collect();
+        let group = Node::group(d.alloc_id(), instances);
+        let b = output_bounds(&holding(d, group)).unwrap();
+        assert!(b.x1 >= 5050.0 + most, "{what}: {b:?}");
+    }
 }
 
 /// Brushed strokes that draw no brush art leave the bounds an export crops to as they are: a hidden
@@ -1484,6 +1539,241 @@ fn output_bounds_leave_out_brush_art_that_is_not_drawn() {
         Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true })
     };
     assert_eq!(output_bounds(&doc(Some(&clipped))), Some(Rect::new(46.0, 45.0, 54.0, 55.0)), "a clipped member");
+}
+
+/// Fit to Artwork Bounds measures the brush art of a path, of a path in a group and of a symbol
+/// instance, on an artboard the 1 pt stroke misses too, and an artboard past the brush art has none.
+#[test]
+fn artboard_bounds_hold_brush_art() {
+    let black = || Paint::solid(Color::BLACK);
+    let mut d = nib_doc();
+    let line = nib_line(&mut d, black());
+    let plain = holding(d, line);
+
+    let mut d = nib_doc();
+    let line = nib_line(&mut d, black());
+    let group = Node::group(d.alloc_id(), vec![Arc::new(line)]);
+    let grouped = holding(d, group);
+
+    let mut d = nib_doc();
+    let line = nib_line(&mut d, black());
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(line) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Nib".into(), xf: craft_geom::Affine::IDENTITY });
+    let placed = holding(d, instance);
+
+    for (what, d) in [("a path", plain), ("a group", grouped), ("an instance", placed)] {
+        let mut renderer = Renderer::new();
+        for board in [Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(30.0, 40.0, 45.0, 60.0)] {
+            let b = art_bounds_on(&d, board).unwrap();
+            let off = [b.x0 - 40.0, b.y0 - 30.0, b.x1 - 60.0, b.y1 - 70.0].iter().fold(0.0, |most: f64, o| most.max(o.abs()));
+            assert!(off < 0.5, "{what} on {board:?}: {b:?}");
+            assert_eq!(renderer.art_bounds_on(&d, board), Some(b), "{what} on {board:?}, through a renderer");
+            assert!(has_art_on_any(&d, [board]), "{what} on {board:?}");
+        }
+        let past = Rect::new(0.0, 40.0, 35.0, 60.0);
+        assert_eq!(art_bounds_on(&d, past), None, "{what} past its brush art");
+        assert_eq!(renderer.art_bounds_on(&d, past), None, "{what} past its brush art, through a renderer");
+        assert!(!has_art_on_any(&d, [past]), "{what} past its brush art");
+        assert!(has_art_on_any(&d, [past, Rect::new(30.0, 40.0, 45.0, 60.0)]), "{what} on the second artboard");
+    }
+}
+
+/// A renderer measures an object's brush art once for a pass over artboards.
+#[test]
+fn a_renderer_keeps_brush_art_bounds_for_the_next_artboard() {
+    let mut d = nib_doc();
+    let line = nib_line(&mut d, Paint::solid(Color::BLACK));
+    let id = line.id;
+    let mut d = holding(d, line);
+    let board = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let mut renderer = Renderer::new();
+    assert_eq!(renderer.art_bounds_on(&d, Rect::new(150.0, 0.0, 200.0, 100.0)), None);
+    assert_eq!(renderer.pass_brushes.len(), 1, "the line's brush art, measured for an artboard without it");
+    let first = renderer.art_bounds_on(&d, board).unwrap();
+    assert_eq!(renderer.pass_brushes.len(), 1, "one entry for both artboards");
+    // The kept entry holds the line, so an edit makes a new object, which is measured.
+    d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().brush = None;
+    let plain = renderer.art_bounds_on(&d, board).unwrap();
+    assert!(plain.width() < first.width() - 15.0, "without the brush: {plain:?}, with it: {first:?}");
+    renderer.let_go_of_measured();
+    assert!(renderer.pass_brushes.is_empty(), "the brush art bounds go with the pass");
+}
+
+/// A renderer measures brush art again once a plug-in that only the brush's art uses is installed:
+/// that of an object, and that of the objects a layer's Pathfinder and Transform effects draw.
+#[test]
+fn a_renderer_measures_brush_art_again_when_a_plugin_in_the_brush_is_installed() {
+    use craft_geom::{PathData, SubPath};
+    use vectorcraft_plugins::wat as tpl;
+
+    let board = Rect::new(0.0, 0.0, 200.0, 100.0);
+    let triangle = PathData::single(SubPath::polyline(&[Point::new(5.0, 5.0), Point::new(180.0, 5.0), Point::new(5.0, 95.0)], true));
+    let output = serde_json::json!({"objects": [{"path": triangle}]}).to_string();
+    for (what, id, layer_effects) in [
+        ("an object", "test.render.pass-brush-art", &[][..]),
+        ("a layer's evaluated art", "test.render.pass-brush-pieces", &["pathfinder.add", "distort.transform"][..]),
+    ] {
+        let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+        let mut d = with_brush_kind(nib_doc(), |kind| {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let mut art = Node::path(vectorcraft_doc::NodeId(0), shapes::rectangle(Rect::new(-4.0, -4.0, 4.0, 4.0)), look);
+            art.appearance.effects.push(effect(&format!("plugin.{id}"), serde_json::json!({})));
+            *kind = vectorcraft_brush::BrushKind::Scatter(vectorcraft_brush::Scatter { art, ..Default::default() });
+        });
+        let mut look = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0);
+        look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        let rect = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(60.0, 40.0, 80.0, 60.0)), look);
+        let mut d = holding(d, rect);
+        let layer = Arc::make_mut(&mut d.layers[0]);
+        layer.appearance.effects.extend(layer_effects.iter().map(|id| effect(id, serde_json::json!({"moveH": 5}))));
+
+        let mut renderer = Renderer::new();
+        let before = renderer.art_bounds_on(&d, board);
+        assert_eq!(before, art_bounds_on(&d, board), "{what} before the plug-in is installed");
+        let module = wat::parse_str(tpl::returning(&tpl::manifest(id, "effect", "{}"), &output)).unwrap();
+        vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+        let after = renderer.art_bounds_on(&d, board);
+        let fresh = art_bounds_on(&d, board);
+        assert!(vectorcraft_plugins::registry::remove(id), "the plug-in was installed");
+        assert_ne!(fresh, before, "the plug-in changes the brush art of {what}");
+        assert_eq!(after, fresh, "{what} once the plug-in is installed");
+    }
+}
+
+/// Brush art that is not drawn takes no part in Fit to Artwork Bounds: a member of a clipping group,
+/// a transparent object, and an object that a layer's Pathfinder effect takes. The pieces that the
+/// effect makes count with theirs.
+#[test]
+fn artboard_bounds_hold_only_the_brush_art_that_is_drawn() {
+    let board = Rect::new(0.0, 0.0, 200.0, 100.0);
+    let shape = Rect::new(46.0, 45.0, 54.0, 55.0);
+    let mut d = nib_doc();
+    let mut clip = Node::path(d.alloc_id(), shapes::rectangle(shape), Appearance::basic(Paint::None, Paint::None, 0.0));
+    if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+        *clipping = true;
+    }
+    let member = nib_line(&mut d, Paint::solid(Color::BLACK));
+    let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
+    let d = holding(d, group);
+    assert_eq!(art_bounds_on(&d, board), Some(shape), "a clipped member");
+
+    let mut d = nib_doc();
+    let mut line = nib_line(&mut d, Paint::solid(Color::BLACK));
+    line.opacity = 0.0;
+    let d = holding(d, line);
+    assert_eq!(output_bounds(&d), art_bounds_on(&d, board), "a transparent object");
+
+    // Unite paints its piece as the frontmost object, so the brush art of the other one goes.
+    for brush_in_front in [false, true] {
+        let mut d = nib_doc();
+        let l = d.layers[0].id;
+        for (i, brushed) in [!brush_in_front, brush_in_front].into_iter().enumerate() {
+            let mut look = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0);
+            look.stroke_mut().unwrap().brush = brushed.then(|| "3 pt. Round".into());
+            let rect = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(50.0, 40.0, 70.0, 60.0)), look);
+            d.insert(Some(l), i, rect).unwrap();
+        }
+        let params = serde_json::json!({});
+        let layer = Arc::make_mut(&mut d.layers[0]);
+        layer.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.add".into(), params, visible: true });
+        let b = art_bounds_on(&d, board).unwrap();
+        let left = if brush_in_front { 40.0 } else { 49.5 };
+        assert!((b.x0 - left).abs() < 0.6, "the brushed object in front: {brush_in_front}, {b:?}");
+        assert_eq!(Renderer::new().art_bounds_on(&d, board), Some(b), "the brushed object in front: {brush_in_front}");
+    }
+
+    // A group that clips paints none of its members' strokes.
+    let [plain, brushed] = [false, true].map(|brushed| {
+        let mut d = nib_doc();
+        let mut line = nib_line(&mut d, Paint::solid(Color::BLACK));
+        if !brushed {
+            line.appearance.stroke_mut().unwrap().brush = None;
+        }
+        let clip = Node::group(d.alloc_id(), vec![Arc::new(line)]);
+        let member = Node::path(d.alloc_id(), shapes::rectangle(shape), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
+        holding(d, group)
+    });
+    assert_eq!(art_bounds_on(&brushed, board), art_bounds_on(&plain, board), "a clipping group's member");
+    assert_eq!(output_bounds(&brushed), output_bounds(&plain), "a clipping group's member in an export");
+}
+
+/// `d` with its brush made `kind`.
+fn with_brush_kind(mut d: Document, kind: impl FnOnce(&mut vectorcraft_brush::BrushKind)) -> Document {
+    let mut lib = vectorcraft_brush::library(&d);
+    kind(&mut lib.iter_mut().find(|b| b.name == "3 pt. Round").unwrap().kind);
+    vectorcraft_brush::store(&mut d, &lib);
+    d
+}
+
+/// The random values of a brush come from the whole path. Each contour of a Pathfinder piece counts
+/// alone, with the brush art it has in the whole piece, and an artboard between them has no art.
+#[test]
+fn artboard_bounds_measure_each_contour_of_a_randomly_brushed_piece() {
+    use vectorcraft_brush::{Bristle, BrushKind, Scatter};
+    type SetKind = fn(&mut BrushKind);
+    let calligraphic = |kind: &mut BrushKind| {
+        let BrushKind::Calligraphic(c) = kind else { panic!("the 3 pt. Round brush") };
+        (c.variation, c.modes) = ([0.0, 0.0, 10.0], None);
+    };
+    let scatter = |kind: &mut BrushKind| {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let art = Node::path(vectorcraft_doc::NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0)), look);
+        *kind = BrushKind::Scatter(Scatter { art, size: (50.0, 150.0), scatter: (-200.0, 200.0), ..Default::default() });
+    };
+    let bristle = |kind: &mut BrushKind| *kind = BrushKind::Bristle(Bristle { size: 10.0, ..Default::default() });
+    let kinds: [(&str, SetKind); 3] = [("calligraphic", calligraphic), ("scatter", scatter), ("bristle", bristle)];
+    for (what, kind) in kinds {
+        let mut d = with_brush_kind(nib_doc(), kind);
+        let l = d.layers[0].id;
+        for (i, x) in [30.0, 120.0].into_iter().enumerate() {
+            let mut look = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0);
+            look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+            let rect = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 40.0, x + 20.0, 60.0)), look);
+            d.insert(Some(l), i, rect).unwrap();
+        }
+        let params = serde_json::json!({});
+        let layer = Arc::make_mut(&mut d.layers[0]);
+        layer.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.add".into(), params, visible: true });
+        let on = |x0: f64, x1: f64| art_bounds_on(&d, Rect::new(x0, 0.0, x1, 100.0));
+        let (left, right) = (on(0.0, 60.0).unwrap(), on(110.0, 200.0).unwrap());
+        assert!(left.x1 < 84.0 && right.x0 > 86.0, "{what}, each contour alone: {left:?}, {right:?}");
+        let (parts, whole) = (left.union(right), output_bounds(&d).unwrap());
+        let off =
+            [parts.x0 - whole.x0, parts.y0 - whole.y0, parts.x1 - whole.x1, parts.y1 - whole.y1].iter().fold(0.0, |most: f64, o| most.max(o.abs()));
+        assert!(off < 1e-6, "{what}, the contours as the whole piece draws them: {parts:?}, {whole:?}");
+        assert_eq!(on(84.5, 85.5), None, "{what}, between the contours");
+    }
+}
+
+/// A clipping layer's mask that its Pathfinder result keeps is one object with its brush art, also
+/// on an artboard that only the art to the side of the mask overlaps.
+#[test]
+fn artboard_bounds_hold_a_kept_mask_with_its_brush_art() {
+    let mut d = with_brush_kind(nib_doc(), |kind| {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let art = Node::path(vectorcraft_doc::NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0)), look);
+        // Each copy lies 40 pt to one side of the path.
+        *kind = vectorcraft_brush::BrushKind::Scatter(vectorcraft_brush::Scatter { art, scatter: (1000.0, 1000.0), ..Default::default() });
+    });
+    let l = d.layers[0].id;
+    let mask = nib_line(&mut d, Paint::solid(Color::BLACK));
+    d.insert(Some(l), 0, mask).unwrap();
+    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let member = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(150.0, 40.0, 160.0, 60.0)), look);
+    d.insert(Some(l), 1, member).unwrap();
+    let layer = Arc::make_mut(&mut d.layers[0]);
+    if let NodeKind::Layer { clip, .. } = &mut layer.kind {
+        *clip = true;
+    }
+    let params = serde_json::json!({});
+    layer.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.trap".into(), params, visible: true });
+    let on = |x0: f64, x1: f64| art_bounds_on(&d, Rect::new(x0, 0.0, x1, 100.0));
+    let whole = on(0.0, 100.0).unwrap();
+    assert!(whole.width() > 40.0, "the line and the copies beside it: {whole:?}");
+    assert_eq!(on(45.0, 55.0), Some(whole), "an artboard with the line");
+    let beside = [on(5.0, 15.0), on(85.0, 95.0)];
+    assert_eq!(beside.iter().flatten().collect::<Vec<_>>(), [&whole], "an artboard with the copies: {beside:?}");
 }
 
 #[test]

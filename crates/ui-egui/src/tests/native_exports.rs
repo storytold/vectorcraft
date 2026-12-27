@@ -8,7 +8,7 @@ use vectorcraft_engine::cmd::fileio;
 use vectorcraft_testkit::TempDir;
 
 use super::background::{Gate, threaded};
-use super::picks::{poll, scripted};
+use super::picks::{answer_replace, open_dialogs, poll, scripted};
 use crate::background::SharedStreamFn;
 use crate::{Services, VectorcraftApp, background, io};
 
@@ -140,6 +140,79 @@ fn a_native_selection_export_to_a_known_path_is_encoded_into_its_writer() {
 
     app.run("document.exportSelection", json!({"format": "vectorcraft", "path": path})).unwrap();
     assert_eq!(objects_in(&path), 1, "{}", app.ui.status);
+}
+
+/// A link whose file is removed, and which comes to name another missing file while the export is
+/// written, fails the export and creates neither file, also when the export is copied from a temporary
+/// file.
+#[cfg(unix)]
+#[test]
+fn a_native_export_through_a_link_changed_to_a_missing_file_creates_no_file() {
+    use std::os::unix::fs::symlink;
+
+    for way in ["file.exportAs", "document.exportSelection", "copied"] {
+        let dir = TempDir::new("native-exports-link");
+        let (first, link) = (dir.join("first.vectorcraft"), dir.join("Art.vectorcraft"));
+        std::fs::write(&first, b"first").unwrap();
+        symlink("first.vectorcraft", &link).unwrap();
+        let path = link.to_string_lossy().into_owned();
+        let stream = to_disk();
+        let mut app = app(Arc::new(move |p: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>| {
+            stream(p, &mut |w| {
+                fill(w)?;
+                std::fs::remove_file(&first)?;
+                std::fs::remove_file(&link)?;
+                symlink("absent.vectorcraft", &link)
+            })
+        }));
+        app.session.prefs.background_export = false;
+        let written = if way == "copied" {
+            let mut batch = io::export::OutputBatch::streaming(app.services.stream_shared.clone().unwrap());
+            batch.push_with(&path, |w| w.write_all(b"staged art").map_err(|e| e.to_string())).unwrap();
+            let asking = io::save::ReplaceAsk::new(&mut app, &path);
+            batch.write(&mut app, asking, Box::new(|_: &mut VectorcraftApp| Ok(Value::Null)))
+        } else {
+            app.run(way, json!({"format": "vectorcraft", "path": path}))
+        };
+        assert!(written.as_ref().is_err_and(|e| e.contains("the link changed")), "{way}: {written:?}");
+        let left: Vec<_> = std::fs::read_dir(&*dir).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(left, ["Art.vectorcraft"], "{way}: only the link is left");
+    }
+}
+
+/// A native export asks about a file that only its writer finds, with no error beside the question.
+/// Cancel keeps that file, and OK replaces it.
+#[test]
+fn a_native_export_asks_about_a_file_that_only_its_writer_finds() {
+    let other = b"another program's file";
+    for id in ["file.exportAs", "document.exportSelection"] {
+        for proceed in [false, true] {
+            let case = format!("{id}, proceed: {proceed}");
+            let dir = TempDir::new("native-exports-late");
+            let path = dir.join("Art.vectorcraft").to_string_lossy().into_owned();
+            let stream = to_disk();
+            let mut app = app(Arc::new(move |p: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>| {
+                if !std::path::Path::new(p).exists() {
+                    std::fs::write(p, other).unwrap();
+                }
+                stream(p, fill)
+            }));
+            app.session.prefs.background_export = false;
+            app.services.write_new = Some(crate::testing::new_file_writer());
+            app.services.write = Some(Box::new(|p: &str, b: &[u8]| fileio::write_file_with(p, &mut |w| w.write_all(b)).map_err(|e| e.to_string())));
+            fileio::expect_new(&path);
+            app.run(id, json!({"format": "vectorcraft", "path": path})).unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(open_dialogs(&app).len(), 1, "{case}: only the question is open");
+            assert_eq!(std::fs::read(&path).unwrap(), other, "{case}: nothing replaces it while it asks");
+            answer_replace(&mut app, proceed);
+            assert!(!app.any_dialog_open(), "{case}: the answer asks nothing more");
+            assert_eq!(std::fs::read(&path).unwrap() != other, proceed, "{case}");
+            if proceed {
+                assert!(objects_in(&path) > 0, "{case}");
+            }
+            fileio::settle_new(&path);
+        }
+    }
 }
 
 #[test]

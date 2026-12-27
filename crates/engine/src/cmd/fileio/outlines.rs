@@ -615,7 +615,8 @@ struct Wraps {
     /// The area type that can go around objects with a text wrap, that of layers and groups, bottom
     /// first.
     flows: Vec<NodeId>,
-    /// The type that shapes a text wrap, each with the part of `flows` below the wrap in its layer.
+    /// The type that shapes a text wrap, each with the part of `flows` below the wrap in its layer or
+    /// in the innermost group around it that has a text wrap.
     /// Objects of a file can share an id, so an id can be here more than once.
     shaping: Vec<(NodeId, Range<usize>)>,
 }
@@ -636,10 +637,16 @@ impl Wraps {
         wraps
     }
 
-    /// Add those of `n`, in a layer whose area type starts at `first`.
+    /// Add those of `n`, in a layer or a group with a text wrap whose area type starts at `first`.
     fn add(&mut self, n: &Node, first: usize) {
         if n.extras().wrap.is_some() && !n.is_layer() {
             self.shape(n, first);
+            // Area type in a group with a text wrap goes around the objects of the group, and the type
+            // below the group goes around the group alone.
+            if let NodeKind::Group { children, .. } = &n.kind {
+                let inside = self.flows.len();
+                children.iter().for_each(|c| self.add(c, inside));
+            }
             return;
         }
         match &n.kind {

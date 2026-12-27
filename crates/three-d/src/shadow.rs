@@ -246,8 +246,20 @@ impl ShadowCaster {
 
     /// Add Revolve's surface ([`crate::revolve`]).
     pub fn revolve(&mut self, path: &PathData, rule: FillRule, bounds: Rect, options: Revolve) -> Result<Range<usize>, String> {
+        self.revolve_with_budget(path, rule, bounds, options, &mut crate::RevolveBudget::default())
+    }
+
+    /// Add a profile's shadow faces against the shared Revolve budget.
+    pub fn revolve_with_budget(
+        &mut self,
+        path: &PathData,
+        rule: FillRule,
+        bounds: Rect,
+        options: Revolve,
+        budget: &mut crate::RevolveBudget,
+    ) -> Result<Range<usize>, String> {
         let mut faces = vec![];
-        crate::revolve_faces(path, rule, bounds, options, Some(&mut faces))?;
+        crate::revolve_sweep(path, rule, bounds, options, (false, budget), Some(&mut faces), None)?;
         let o = options.sanitized();
         self.add(faces, Some(crate::revolve_projection(bounds, o)))
     }
@@ -410,6 +422,13 @@ pub struct SolidFaces {
     projection: Option<Projection>,
 }
 
+impl SolidFaces {
+    /// Whether the sweep failed to keep the shadow faces.
+    pub fn failed(&self) -> bool {
+        self.faces.is_err()
+    }
+}
+
 /// Extrude & Bevel's solid ([`crate::extrude`]) and, from the same build, the faces
 /// [`ShadowCaster::extrude`] adds for it. An error where [`crate::extrude`] gives one.
 pub fn extrude_shadowed(path: &PathData, rule: FillRule, bounds: Rect, options: Extrude, view: View) -> Result<(Vec<Facet>, SolidFaces), String> {
@@ -440,15 +459,26 @@ pub fn inflate_shadowed(
 /// [`ShadowCaster::revolve`] adds for it with the fill rule of `options`. An error where
 /// [`crate::revolve`] gives one.
 pub fn revolve_shadowed(path: &PathData, bounds: Rect, options: Revolve) -> Result<(Vec<Face>, SolidFaces), String> {
-    let mut kept = vec![];
-    let (faces, lost) = crate::revolve_sweep(path, options.fill_rule, bounds, options, true, Some(&mut kept), None)?;
-    let projection = Some(crate::revolve_projection(bounds, options.sanitized()));
-    Ok((faces, SolidFaces { faces: lost.map_or(Ok(kept), Err), projection }))
+    crate::RevolveBudget::default().shadowed(path, bounds, options)
 }
 
 /// [`revolve_shadowed`] with the faces as facets, as [`crate::revolve_facets`] gives them.
 pub fn revolve_facets_shadowed(path: &PathData, bounds: Rect, options: Revolve) -> Result<(Vec<Facet>, SolidFaces), String> {
-    revolve_shadowed(path, bounds, options).map(|(faces, kept)| (faces.into_iter().map(Facet::of_face).collect(), kept))
+    crate::RevolveBudget::default().facets_shadowed(path, bounds, options)
+}
+
+impl crate::RevolveBudget {
+    fn shadowed(&mut self, path: &PathData, bounds: Rect, options: Revolve) -> Result<(Vec<Face>, SolidFaces), String> {
+        let mut kept = vec![];
+        let (faces, lost) = crate::revolve_sweep(path, options.fill_rule, bounds, options, (true, self), Some(&mut kept), None)?;
+        let projection = Some(crate::revolve_projection(bounds, options.sanitized()));
+        Ok((faces, SolidFaces { faces: lost.map_or(Ok(kept), Err), projection }))
+    }
+
+    /// Draw a profile as facets and keep its shadow faces against the shared budget.
+    pub fn facets_shadowed(&mut self, path: &PathData, bounds: Rect, options: Revolve) -> Result<(Vec<Facet>, SolidFaces), String> {
+        self.shadowed(path, bounds, options).map(|(faces, kept)| (faces.into_iter().map(Facet::of_face).collect(), kept))
+    }
 }
 
 /// Whether `area`, the signed area of a polygon with corners `points`, is within rounding of

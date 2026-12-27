@@ -414,6 +414,12 @@ impl VectorcraftApp {
         }
     }
 
+    /// [`Self::view_info`] with the zoom and the screen of `view`, the canvas's view in a pass whose zoom or pan the
+    /// active view does not have yet.
+    pub(crate) fn view_info_on(&self, view: &CanvasView) -> ViewInfo {
+        ViewInfo { zoom: view.zoom, screen: Some(self.screen_frame_of(view)), ..self.view_info() }
+    }
+
     pub fn view_info(&self) -> ViewInfo {
         ViewInfo {
             // The tools measure their tolerances and widgets in the interface's points.

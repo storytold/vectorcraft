@@ -312,6 +312,10 @@ pub struct Prefs {
     /// directions and only change length; a handle pushed through its anchor makes that anchor a
     /// corner. Shift overrides this with perpendicular bending. Off (the default), they move with the drag.
     pub reshape_keeps_handle_angles: bool,
+    /// Selection & Anchor Display › Bend Segments Most Near the Pointer: the default of the
+    /// `nearPointer` param of the same commands. On, the handle nearer the grabbed point of a curved
+    /// segment moves more; Keep Handle Angles and Shift win over it. Off (the default), both move alike.
+    pub reshape_bends_near_pointer: bool,
     /// Selection & Anchor Display › Cmd/Ctrl-Drag Scales Both Handles in Proportion: on, a Direct
     /// Selection Cmd/Ctrl-drag of a direction handle scales both handles of its anchor by one
     /// factor, each on its own line. Off (the default), it mirrors the opposite handle.
@@ -620,7 +624,7 @@ pub struct Prefs {
     /// `smooth_bitmaps` applies, in Pixel Preview too.
     pub anti_aliased_bitmaps: bool,
     /// File Handling › Display Bitmaps as Anti-aliased Images: placed and embedded bitmaps drawn
-    /// larger than their pixels are smoothed (on by default); off, each of their pixels shows as a
+    /// larger than their pixels are smoothed; off, the default, each of their pixels shows as a
     /// hard-edged square (#10712). It applies whenever Pixel Preview does not draw its own pixel
     /// raster; while it does, `anti_aliased_bitmaps` applies.
     pub smooth_bitmaps: bool,
@@ -797,6 +801,11 @@ pub struct Prefs {
     /// field: resetting the preferences keeps it.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub tool_settings_version: u32,
+    /// The version of the defaults these preferences were saved with: [`DEFAULTS_VERSION`], or 0
+    /// when they were saved without one. [`Prefs::migrate_defaults`] updates older ones once. Not a
+    /// Preferences dialog field: resetting the preferences keeps it.
+    #[serde(default)]
+    pub defaults_version: u32,
     /// View → Perspective Grid presets: the user's (the built-in ones aren't stored). A local
     /// library, not a Preferences dialog field: resetting the preferences keeps it;
     /// `perspective.presets.*` edit it.
@@ -946,11 +955,24 @@ pub const CONVERT_TO_ARTBOARDS_OFFSET_RANGE: (f64, f64) = (-1296.0, 1296.0);
 /// Version 1 makes Color Swatches the Shape Builder's Pick Color From.
 pub const TOOL_SETTINGS_VERSION: u32 = 1;
 
+/// The version of the defaults these preferences are saved with ([`Prefs::defaults_version`]).
+/// Version 1 turns Display Bitmaps as Anti-aliased Images off.
+pub const DEFAULTS_VERSION: u32 = 1;
+
 fn is_zero(v: &u32) -> bool {
     *v == 0
 }
 
 impl Prefs {
+    /// The rule of the Selection tool's box. A saved rule this version does not have means Touching.
+    pub fn marquee_mode(&self) -> vectorcraft_tools::MarqueeMode {
+        match self.marquee_selection.as_str() {
+            "enclosed" => vectorcraft_tools::MarqueeMode::Enclosed,
+            "directional" => vectorcraft_tools::MarqueeMode::Directional,
+            _ => vectorcraft_tools::MarqueeMode::Touching,
+        }
+    }
+
     /// The screen checkerboard appearance for a document. Visibility is its own View setting.
     pub fn transparency_grid_appearance(&self, setup: &DocSetup) -> (GridSize, [Color; 2]) {
         if self.transparency_grid_override {
@@ -977,6 +999,17 @@ impl Prefs {
             saved.insert("pickColorFrom".into(), Value::from("swatches"));
         }
         self.mark_tool_settings_current();
+    }
+
+    /// Update preferences saved with an earlier version's defaults to [`DEFAULTS_VERSION`], once.
+    /// Every preference is saved with its value, changed or not, so before version 1 a saved
+    /// `smoothBitmaps` was the old default unless it was off: it becomes off. A version newer than
+    /// this one is kept.
+    pub fn migrate_defaults(&mut self) {
+        if self.defaults_version < 1 {
+            self.smooth_bitmaps = false;
+        }
+        self.defaults_version = self.defaults_version.max(DEFAULTS_VERSION);
     }
 
     /// Record that [`Self::tool_settings`], when any is stored, is in this version's form.
@@ -1112,6 +1145,7 @@ impl Default for Prefs {
             arrow_keys_nudge_after_layers_click: false,
             move_locked_with_artboard: false,
             reshape_keeps_handle_angles: false,
+            reshape_bends_near_pointer: false,
             cmd_drag_scales_handles: false,
             alt_drag_keeps_copy: false,
             anchor_size: 3,
@@ -1256,7 +1290,7 @@ impl Default for Prefs {
             pdf_import_embedded_fonts: true,
             svg_import_standard_sizing: false,
             anti_aliased_bitmaps: false,
-            smooth_bitmaps: true,
+            smooth_bitmaps: false,
             update_links: s("askWhenModified"),
             pdf_text_as: s("text"),
             pdf_text_as_for_ai: false,
@@ -1309,6 +1343,7 @@ impl Default for Prefs {
             show_on_shape_creation: false,
             tool_settings: Default::default(),
             tool_settings_version: 0,
+            defaults_version: DEFAULTS_VERSION,
             perspective_presets: vec![],
             blend_options: None,
             perspective_widget: Default::default(),

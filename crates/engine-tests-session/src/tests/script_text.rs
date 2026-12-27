@@ -617,7 +617,7 @@ fn a_stale_range_and_its_collections_have_no_typename() {
 fn members_not_built_yet_throw_after_the_stale_check() {
     let (mut s, id) = doc_with("abc");
     let e = failure(&mut s, "app.activeDocument.textFrames[0].textPath;");
-    assert!(e.contains("TextFrame.textPath is not available yet"), "{e}");
+    assert!(e.contains("TextFrame.textPath is for area type and type on a path only"), "{e}");
     let e = failure(&mut s, "var t = app.activeDocument.textFrames[0]; t.remove(); t.textPath;");
     assert!(e.contains("Stale page item"), "{e}");
     let e = failure(&mut s, "app.activeDocument.textFrames[0].textRange.kerning;");

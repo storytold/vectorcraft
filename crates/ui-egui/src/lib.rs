@@ -42,6 +42,7 @@ pub mod ai_enlarge;
 pub mod apple_events;
 pub mod application_frame;
 pub mod artcraft_account;
+pub mod artcraft_generate;
 pub mod autosave;
 pub mod background;
 mod brand;
@@ -61,7 +62,11 @@ pub mod dock;
 mod edit_toolbar;
 mod edits;
 pub mod export_progress;
-mod fields;
+mod fields {
+    pub use vectorcraft_ui_dialogs::fields::*;
+
+    mod pastes;
+}
 mod file_asks;
 pub mod find_font;
 /// Downloads into the Craft apps' shared font store (desktop: the web has no store).
@@ -90,7 +95,14 @@ pub mod session_fonts;
 #[doc(hidden)]
 pub use original_editor::Choice as OriginalEditorChoice;
 mod page_glyphs;
-mod paint_preview;
+mod paint_preview {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::paint_preview::testing::*;
+    pub use vectorcraft_ui_dialogs::paint_preview::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 pub mod palette;
 mod panel_docking;
 mod panel_drag;
@@ -99,7 +111,9 @@ pub mod place;
 pub mod placing;
 pub mod plugin_runs;
 pub mod prefs_dialog;
-mod preset_keys;
+mod preset_keys {
+    pub use vectorcraft_ui_dialogs::preset_keys::*;
+}
 pub mod print;
 pub mod recovery;
 pub mod render_worker;
@@ -115,7 +129,12 @@ pub mod shortcuts;
 pub mod state;
 pub mod stylus;
 pub mod sysclip;
-mod tab_picks;
+mod tab_picks {
+    pub use vectorcraft_ui_dialogs::tab_picks::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 pub mod theme;
 pub mod thumb_worker;
 pub mod toolbar;
@@ -181,7 +200,7 @@ mod caches;
 mod services;
 
 pub use app::MAX_RECENT_FONTS;
-pub use caches::{CacheKey, CanvasCache, LivePaintGapsCache, Perf, PlacedKey, PrintTilingCache, SliceCache, SliceKey, SliceReach};
+pub use caches::{CacheKey, CanvasCache, LivePaintGapsCache, MetricGuidesCache, Perf, PlacedKey, PrintTilingCache, SliceCache, SliceKey, SliceReach};
 pub use canvas::InvertTriangles;
 #[cfg(test)]
 pub(crate) use services::browsable_url;
@@ -340,6 +359,8 @@ pub struct VectorcraftApp {
     pub retype_runs: retype_runs::RetypeRuns,
     /// The fonts next to documents being read off the UI thread ([`dialogs::missing_fonts`]).
     pub(crate) document_fonts: Vec<dialogs::missing_fonts::Reading>,
+    /// The placed files being read off the UI thread for Separations Preview ([`panels::separations::reads`]).
+    pub(crate) plate_reads: panels::separations::reads::PlateReads,
     /// The Retype panel's scan mode on the canvas ([`panels::retype::scan`]).
     pub(crate) retype_scan: panels::retype::scan::Scan,
     /// Language packs: the Preferences page's and the missing-pack bar's state ([`language_packs`]). The web has none.
@@ -348,6 +369,9 @@ pub struct VectorcraftApp {
     /// The ArtCraft account's page in Preferences ([`artcraft_account`]). The web has none.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) artcraft_account: artcraft_account::Runtime,
+    /// The Generate Image panel ([`artcraft_generate`]). The web has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) artcraft_generate: artcraft_generate::Runtime,
     /// The font list and the font download running ([`font_downloads`]). The web has none.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) font_downloads: font_downloads::Runtime,
@@ -524,6 +548,8 @@ pub struct VectorcraftApp {
     /// The single-key tool shortcuts held down, the last held last, and the tool each goes back to
     /// when it is let go ([`shortcuts::HeldTool`]).
     pub(crate) held_tool: Vec<shortcuts::HeldTool>,
+    /// The settings that held keys invert, with the value each goes back to ([`shortcuts::switches`]).
+    pub(crate) held_switches: shortcuts::switches::HeldSwitches,
 }
 
 impl VectorcraftApp {

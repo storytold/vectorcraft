@@ -52,7 +52,7 @@ const WINDOW: egui::Vec2 = egui::vec2(1280.0, 900.0);
 /// The whole window, drawn a frame at a time in English with screen readers on.
 pub(super) struct Window {
     pub(super) app: VectorcraftApp,
-    ctx: egui::Context,
+    pub(super) ctx: egui::Context,
     time: f64,
 }
 
@@ -68,7 +68,7 @@ impl Window {
     }
 
     /// The app over `session`, after two frames.
-    fn on(session: Session) -> Window {
+    pub(super) fn on(session: Session) -> Window {
         crate::i18n::set_current(Lang::EN);
         let app = VectorcraftApp::new(session, crate::Services::default());
         let ctx = crate::testing::ui_context();

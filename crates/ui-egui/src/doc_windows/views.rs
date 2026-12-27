@@ -9,14 +9,12 @@
 //! [`Views`].
 
 use std::collections::HashMap;
+pub(crate) use vectorcraft_ui_dialogs::doc_windows::views::Win;
 
 use serde_json::{Value, json};
 
 use crate::VectorcraftApp;
 use crate::state::View;
-
-/// A window: an open document's index and its view's number (1 for a document's first view).
-pub(crate) type Win = (usize, u32);
 
 /// A view of an open document other than the one [`VectorcraftApp::views`] holds for it.
 #[derive(Clone, Debug)]

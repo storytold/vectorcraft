@@ -712,6 +712,17 @@ fn a_pattern_of_reverted_contents_is_not_taken() {
     assert!(dnd::accepts(&drag, 8, 5), "another document");
 }
 
+/// The panel does not take None dragged from the Color Guide or a Fill/Stroke proxy, which no swatch can be made of.
+/// A color, and a drag of its own rows that starts on [None], are taken.
+#[test]
+fn none_from_elsewhere_is_not_taken() {
+    let app = app();
+    let (uid, reverts) = app.session.active().map(|st| (st.uid, st.reverts)).unwrap();
+    assert!(!dnd::accepts(&PanelDrag::paint_from(Paint::None, Some((uid, reverts))), uid, reverts));
+    assert!(dnd::accepts(&PanelDrag::paint_from(Paint::solid(Color::WHITE), Some((uid, reverts))), uid, reverts), "a color is taken");
+    assert!(dnd::accepts(&rows_drag(&app, "[None]", &["[None]"]), uid, reverts), "the panel's own row");
+}
+
 /// A double click on a pattern swatch opens pattern editing and paints nothing: not the selected
 /// art, and not the tile art the editing selects (#7095).
 #[test]

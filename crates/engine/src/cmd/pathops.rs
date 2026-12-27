@@ -20,8 +20,8 @@ pub(crate) use vectorcraft_flatten::outline::OUTLINE_TOO_COMPLEX;
 use vectorcraft_flatten::outline::each_leaf;
 pub(super) use vectorcraft_flatten::outline::try_outline_strokes_with_retry;
 pub(crate) use vectorcraft_flatten::outline::{
-    Style, assemble, leaves, node_path, outlinable, outlined_stroke, replace_leaves, separate, shape_node, styled_copy, text_outline,
-    try_outline_strokes, with_transparency,
+    Style, assemble, drop_copied_attributes, leaves, node_path, outlinable, outlined_stroke, replace_leaves, separate, shape_node, stand_in_once,
+    styled_copy, text_outline, try_outline_strokes, with_transparency,
 };
 use vectorcraft_render::effects::offset_filled;
 use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
@@ -474,9 +474,11 @@ fn member_operand(d: &Document, n: &Node) -> Option<Node> {
             has_points(n).then_some(m)
         }
         NodeKind::Text(t) => {
-            let mut m = type_operand(n, t);
+            let mut m = type_operand(d, n, t);
             m.appearance.items = style_of(n).appearance.items;
-            has_points(&m).then(|| on_its_plane(d, n, m))
+            // Letters that a Pathfinder effect leaves nothing of take part as a shape without area.
+            let emptied = || n.combines_letters() && shows_shape(d, n);
+            (has_points(&m) || emptied()).then(|| on_its_plane(d, n, m))
         }
         NodeKind::Group { .. } if n.visible && n.is_compound_shape() && !compound_shows(d, n) => None,
         NodeKind::Group { .. } | NodeKind::Layer { .. } if n.visible => Some(reshaped_group(d, n).unwrap_or_else(|| group_operands(d, n))),
@@ -514,10 +516,12 @@ fn on_its_plane(d: &Document, n: &Node, m: Node) -> Node {
     art
 }
 
-/// Type `n` as one path of its outlines with its own geometry effects, without paint.
-fn type_operand(n: &Node, t: &TextObject) -> Node {
+/// Type `n` as one path of its outlines, or of the shapes that its Pathfinder effects leave of its
+/// letters, with its own geometry effects, without paint.
+fn type_operand(d: &Document, n: &Node, t: &TextObject) -> Node {
     let mut m = n.clone();
-    m.kind = NodeKind::Path { path: text_outline(t), rule: FillRule::NonZero, live: None, clipping: false, guide: false };
+    let path = vectorcraft_render::effects::combined_type_outline(Some(d), n).unwrap_or_else(|| text_outline(t));
+    m.kind = NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: false, guide: false };
     m.appearance.items.clear();
     m.appearance.effects.retain(|e| vectorcraft_render::effects::is_geometry(&e.id));
     m
@@ -683,11 +687,21 @@ fn last_operation(n: &Node) -> Option<usize> {
 /// compound shape has the fills, strokes, opacity and blend mode of the compound shape. Those of a
 /// group or layer are left out, and each shape there has a member's name ([`name_pieces`]). The clipping
 /// path of a clipping layer is one of the members, and does not clip the shapes. The traps of a Trap
-/// effect are operands of the effects after it, and are left out when none operates after it. `None`
-/// for an object without such an effect, and past a live Pathfinder's budget, where the effect is not
-/// applied.
+/// effect are operands of the effects after it, and are left out when none operates after it. Type
+/// gives the painted shapes its Pathfinder effects leave, with its name, opacity and blend mode.
+/// As with plain type, its object-level geometry effects stay unapplied. `None` for an object without
+/// such an effect, and past a live Pathfinder's budget, where the effect is not applied.
 pub(crate) fn operated_leaves(d: &Document, n: &Node) -> Option<Vec<Node>> {
     use vectorcraft_render::effects;
+    if n.combines_letters() && n.appearance.effects.iter().any(operates) {
+        let mut pieces = effects::combined_type_pieces(Some(d), n)?;
+        pieces.retain(has_points);
+        for piece in &mut pieces {
+            Style::of(piece).within(n).apply(piece);
+            piece.name = n.name.clone();
+        }
+        return Some(pieces);
+    }
     let last = last_operation(n)?;
     let mut m = n.clone();
     m.appearance.effects.truncate(last + 1);
@@ -873,12 +887,6 @@ fn clipped_pf_leaves(d: &Document, n: &Node, clip: Option<&Arc<Clip>>, precision
         }
         return Ok(());
     }
-    let (NodeKind::Group { children, clip: clips } | NodeKind::Layer { children, clip: clips, .. }) = &n.kind else {
-        let mut lv = vec![];
-        leaves(n, &mut lv);
-        out.extend(lv.into_iter().map(|l| (l, clip.cloned())));
-        return Ok(());
-    };
     if let Some(mut lv) = operated_leaves(d, n) {
         if lv.is_empty() && shows_shape(d, n) {
             lv.push(empty_operand(n));
@@ -886,6 +894,12 @@ fn clipped_pf_leaves(d: &Document, n: &Node, clip: Option<&Arc<Clip>>, precision
         out.extend(lv.into_iter().map(|l| (l, clip.cloned())));
         return Ok(());
     }
+    let (NodeKind::Group { children, clip: clips } | NodeKind::Layer { children, clip: clips, .. }) = &n.kind else {
+        let mut lv = vec![];
+        leaves(n, &mut lv);
+        out.extend(lv.into_iter().map(|l| (l, clip.cloned())));
+        return Ok(());
+    };
     let hook = |c: &Node| vectorcraft_render::effects::outline_object(Some(d), c);
     if let Some(art) = vectorcraft_render::effects::compound_shape_art(Some(d), n, Some(&hook)) {
         // One that shows no shape, such as one with only hidden members, takes no part.
