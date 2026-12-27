@@ -858,7 +858,7 @@ mod tests {
         let max = super::super::MAX_SPOTS;
         let links = |spots: usize| {
             let d = filled((0..spots).map(|i| ink(i, 0.5)));
-            let (doc, warnings, _) = super::super::build(&d, super::super::note, super::super::PAGES_CUT, super::super::BITMAPS_CUT);
+            let (doc, warnings, _) = super::super::build(&d, super::super::note, super::super::PAGES_CUT, super::super::BITMAPS_CUT, None);
             let names: HashSet<&str> = doc.swatches.iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect();
             let layer = doc.layers.first().unwrap().children().unwrap();
             let mut plain = 0;
