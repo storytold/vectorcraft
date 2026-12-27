@@ -738,7 +738,7 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   the files of `support/shared`, which `crates/engine-test-support` includes and does not test. The
   four crates turn on the same features as the engine's dev-dependencies, so that its dependencies
   build once for all of them; `cargo xtask layers` fails when a package that both link has others in
-  the Linux build. After a change to the engine, run its own tests and those of the four crates;
+  the Linux or the macOS build. After a change to the engine, run its own tests and those of the four crates;
   `cargo nextest run -p vectorcraft-engine-tests-draw` runs one of them.
 - `crates/eps-read` reads EPS, PostScript and `.ai` editing data, and `crates/eps` writes them.
   `vectorcraft-eps` depends on the reader and exports its functions, so other crates use

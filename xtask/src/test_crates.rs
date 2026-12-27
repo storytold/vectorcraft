@@ -17,21 +17,28 @@ use crate::shards::{CI_TARGET, Member, members, select, tree, tree_packages};
 /// such as `vectorcraft-engine-tests-draw`.
 const INFIX: &str = "-tests-";
 
+/// The targets whose builds are compared. Some packages are built for one of them only, and another
+/// dependency can give a package its features on Linux and not on macOS.
+const TARGETS: &[&str] = &[CI_TARGET, "aarch64-apple-darwin"];
+
 /// The packages that build with other features for a test crate than for the tests of the crate it
 /// tests, in the workspace that `meta` (`cargo metadata --no-deps`) describes.
 pub fn check(meta: &Value) -> Result<Vec<String>, String> {
     let members = members(meta)?;
-    let mut trees: BTreeMap<&str, String> = BTreeMap::new();
     let mut out = Vec::new();
-    for (tested, krate) in pairs(&members) {
-        for m in [tested, krate] {
-            if let Entry::Vacant(place) = trees.entry(m.name.as_str()) {
-                let target = vec!["--target".to_owned(), CI_TARGET.to_owned()];
-                place.insert(tree(&[select(std::slice::from_ref(m)), target].concat(), "no-build,no-proc-macro")?);
+    for target in TARGETS {
+        let mut trees: BTreeMap<&str, String> = BTreeMap::new();
+        for (tested, krate) in pairs(&members) {
+            for m in [tested, krate] {
+                if let Entry::Vacant(place) = trees.entry(m.name.as_str()) {
+                    let target = vec!["--target".to_owned(), (*target).to_owned()];
+                    place.insert(tree(&[select(std::slice::from_ref(m)), target].concat(), "no-build,no-proc-macro")?);
+                }
             }
+            let (tested, krate) = (tested.name.as_str(), krate.name.as_str());
+            let lines = differences((tested, trees[tested].as_str()), (krate, trees[krate].as_str()));
+            out.extend(lines.into_iter().map(|line| format!("{line} (for {target})")));
         }
-        let (tested, krate) = (tested.name.as_str(), krate.name.as_str());
-        out.extend(differences((tested, trees[tested].as_str()), (krate, trees[krate].as_str())));
     }
     Ok(out)
 }
