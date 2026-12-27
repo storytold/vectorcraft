@@ -17,7 +17,8 @@
 //!   right-to-left text, takes its part whole.
 //! - A stroke over filled glyphs is of their style: those under different strokes, or of which only
 //!   some are stroked, are in different ones. A part that stays whole over several styles has the fill
-//!   and the stroke of the glyph that takes it, and none of the others' strokes.
+//!   and the stroke of the glyph that takes it. The others' strokes that are unlike that one are over
+//!   the type as outlines.
 //! - Whitespace the replacement starts with goes to the spaces drawn before the first glyph that shows
 //!   something, if there are any ([`give_leading_spaces`]).
 //! - A space its font draws with an outline takes the space it draws, in a style of its own too. It

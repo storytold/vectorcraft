@@ -3891,6 +3891,10 @@ other in the file (text knockout off, or glyphs of two text objects) comes in as
 Where only see-through strokes overlap, over opaque fills with replacement text (`ActualText`) or, with text knockout
 off, over fills that come in as type apart from them, they stay type, and a warning says that they can look different.
 With replacement text, a line whose overlapping strokes have more than eight opacities can still come in as outlines.
+For type that is both filled and stroked with text knockout off, see-through strokes that reach other letters are no reason
+for this when the fills do not overlap: a warning says that the letters do not show through each other there as in the file.
+See-through strokes that overlap are no reason for this on a line with replacement text (`ActualText`) and opaque fills,
+at up to eight stroke opacities: it stays type, with a warning that the strokes are over the fills of all its letters.
 `textAs: "outlines"` keeps the glyph outlines the file draws instead
 (its embedded fonts, installed or not). Without `textAs`, `textAsDefault` (`text` or `outlines`) decides the text of
 a PDF that carries neither an editor's copy of its art nor a VectorCraft document and is not opened with `linkPages`
