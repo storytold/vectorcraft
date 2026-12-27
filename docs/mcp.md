@@ -8786,6 +8786,11 @@ selected group or compound path the same way, so the anchors given leave the sel
 `openGroups: false` leaves the group selected. `select.magicWand` with mode `subtract` also takes matching objects out
 of a selected group. A path inside a live object such as an envelope, a blend, an Objects on Path group, or a Live Paint
 group leaves that object selected.
+With mode `set` or `replace`, `select.anchorsMany` takes `directionHandles: true`: Direct Selection then shows and drags the
+handles of the listed anchors, and the ones of the anchors next to them that face them, until the selection changes, also
+with `showHandlesMultipleAnchors` off. It has no effect when a listed object is not a path, is hidden or is
+locked, or when `replace` leaves an object or a guide selected that is not listed. With another mode or with `segments` it is
+an error.
 With mode `replace`, `select.anchorsMany` selects exactly the listed anchors that exist on each listed, already selected path.
 An item may also give `segments`, `[[subpath, segment]…]`: they are selected with their endpoints. A listed path is
 deselected if its item gives no segments and none of its listed anchors exist. Unselected paths are left alone. A segment
