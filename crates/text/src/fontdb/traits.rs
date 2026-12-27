@@ -1,4 +1,5 @@
 use craft::font_catalog::LocalizedName;
+use craft_font_cmap::CharacterMap;
 
 use super::face::{MAX_AXES, Variation};
 use super::names::{MAX_LEGACY_NAMES, all_names, family_names, localized, name, norm};
@@ -245,7 +246,7 @@ impl FontTraits {
         };
         // Hiragana (bit 49) or Katakana (bit 50) in the Unicode ranges, or the JIS code page.
         let japanese = ranges2 & (0b11 << 17) != 0 || codepages & (1 << 17) != 0 || has_japanese_name;
-        let thai = may_set_thai(font) && ['\u{0E01}', '\u{0E32}'].iter().all(|c| font.charmap().map(*c).is_some());
+        let thai = may_set_thai(font) && ['\u{0E01}', '\u{0E32}'].iter().all(|c| CharacterMap::new(font).map(*c).is_some());
         let family_type = panose.first().copied().unwrap_or(0);
         let serif_style = panose.get(1).copied().unwrap_or(0);
         let proportion = panose.get(3).copied().unwrap_or(0);

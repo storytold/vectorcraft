@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 
+use craft_font_cmap::CharacterMap;
 use skrifa::MetadataProvider;
 use skrifa::raw::TableProvider;
 use skrifa::raw::types::Tag;
@@ -63,18 +64,20 @@ impl FontFace {
     /// subsetting, else the whole face. Ligatures, kerning and other layout features are left out
     /// of subsets (viewers draw each character's own glyph). A named instance of a variable font
     /// ([`FontFace::variations`]) is embedded as a static font of that instance (the variable file
-    /// would show its default instance), CFF2 outlines becoming TrueType ones. `None` when the
-    /// licence forbids embedding or the font can't be read.
+    /// would show its default instance), CFF2 outlines becoming TrueType ones. A face that maps its
+    /// characters only in a Mac Roman table, which browsers refuse, gets a Unicode `cmap`, also
+    /// when it is embedded whole. `None` when the licence forbids embedding or the font can't be
+    /// read.
     pub fn embed(&self, chars: &[char]) -> Option<EmbeddedFont> {
         let font = self.skrifa()?;
         let cff = [b"CFF ", b"CFF2"].iter().any(|t| font.table_data(Tag::new(t)).is_some());
-        let whole = || Some(EmbeddedFont { data: sfnt(font.table_directory.sfnt_version(), tables(&font))?, cff, subset: false });
+        let whole = || Some(EmbeddedFont { data: sfnt(font.table_directory.sfnt_version(), whole_tables(&font))?, cff, subset: false });
         let instance = !self.variations().is_empty();
         match self.embedding() {
             Embedding::Forbidden => None,
             // Every glyph of the instance, keeping their ids.
             Embedding::Whole if instance => {
-                let all: Vec<char> = font.charmap().mappings().filter_map(|(c, _)| char::from_u32(c)).collect();
+                let all: Vec<char> = CharacterMap::new(&font).mappings().filter_map(|(c, _)| char::from_u32(c)).collect();
                 subset(self, &font, &all, true).map(|(data, cff)| EmbeddedFont { data, cff, subset: false })
             }
             Embedding::Whole => whole(),
@@ -95,11 +98,26 @@ fn tables<'a>(font: &skrifa::FontRef<'a>) -> Vec<([u8; 4], Cow<'a, [u8]>)> {
     records.filter_map(|r| font.table_data(r.tag()).map(|d| (r.tag().to_be_bytes(), Cow::Borrowed(d.as_bytes())))).collect()
 }
 
+/// The tables of `font` for a copy with all its glyphs: its own, with a Unicode `cmap` in place of
+/// one that maps characters only in a Mac Roman table. A character mapped to a glyph past the font's
+/// last is left out.
+fn whole_tables<'a>(font: &skrifa::FontRef<'a>) -> Vec<([u8; 4], Cow<'a, [u8]>)> {
+    let mut out = tables(font);
+    if !font.charmap().has_map() {
+        let count = font.maxp().map_or(0, |m| m.num_glyphs());
+        let pairs = CharacterMap::new(font).mappings().filter_map(|(c, g)| Some((c, u16::try_from(g.to_u32()).ok().filter(|g| *g < count)?)));
+        if let (Some(unicode), Some(slot)) = (cmap(&pairs.collect::<Vec<_>>()), out.iter_mut().find(|(tag, _)| *tag == CMAP.to_be_bytes())) {
+            slot.1 = Cow::Owned(unicode);
+        }
+    }
+    out
+}
+
 /// `face` reduced to the glyphs of `chars` (every glyph, keeping their ids, when `all`), with a
 /// `cmap` mapping them and the face's `OS/2`; a named instance instanced. Returns the font and
 /// whether its outlines are CFF ones.
 fn subset(face: &FontFace, font: &skrifa::FontRef<'_>, chars: &[char], all: bool) -> Option<(Vec<u8>, bool)> {
-    let charmap = font.charmap();
+    let charmap = CharacterMap::new(font);
     let mut remapper = subsetter::GlyphRemapper::new();
     if all {
         for gid in 0..font.maxp().ok()?.num_glyphs() {

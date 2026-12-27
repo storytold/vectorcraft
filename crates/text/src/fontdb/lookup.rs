@@ -1,8 +1,8 @@
 use craft::font_catalog::{FaceInfo, Match, Source};
 use craft::font_instructions::FaceOutlines;
-
 #[cfg(not(target_arch = "wasm32"))]
-use super::MetadataProvider;
+use craft_font_cmap::CharacterMap;
+
 #[cfg(not(target_arch = "wasm32"))]
 use super::build::{StyleAsked, rank_order};
 use super::build::{answers_style, instanced, style_distance};
@@ -948,8 +948,9 @@ impl FontDb {
             // A suitcase font's fork is read as far as the catalog reads one.
             let max = if crate::suitcase::is_suitcase(&p) { u64::MAX } else { MAX_SEARCHED };
             for data in cataloged_fonts(catalog, &faces, max).fonts {
-                let hit =
-                    enumerate_faces(&data).iter().any(|(i, _)| skrifa::FontRef::from_index(&data, *i).is_ok_and(|f| f.charmap().map(c).is_some()));
+                let hit = enumerate_faces(&data)
+                    .iter()
+                    .any(|(i, _)| skrifa::FontRef::from_index(&data, *i).is_ok_and(|f| CharacterMap::new(&f).map(c).is_some()));
                 if hit && self.add_font_from(data, Some(&p), stamp) > 0 && covered(self) {
                     return true;
                 }

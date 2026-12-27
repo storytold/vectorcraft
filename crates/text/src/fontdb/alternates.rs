@@ -5,7 +5,7 @@
 //! <https://learn.microsoft.com/en-us/typography/opentype/spec/features_ae#tag-aalt>
 //! <https://learn.microsoft.com/en-us/typography/opentype/spec/features_pt>
 
-use skrifa::MetadataProvider;
+use craft_font_cmap::CharacterMap;
 use skrifa::raw::TableProvider;
 use vectorcraft_doc::GlyphChoice;
 
@@ -50,7 +50,7 @@ impl FontFace {
     /// not map `c`, has no `GSUB` table, or the table cannot be read; glyph ids past the face's
     /// glyph count are left out.
     pub fn alternates(&self, c: char) -> Vec<GlyphAlternate> {
-        let Some(default) = self.skrifa().and_then(|f| f.charmap().map(c)).map(|g| g.to_u32()) else { return vec![] };
+        let Some(default) = self.character_map().and_then(|m| m.map(c)).map(|g| g.to_u32()) else { return vec![] };
         listed(&self.substitutions(default), default)
     }
 
@@ -61,7 +61,7 @@ impl FontFace {
         self.unencoded
             .get_or_init(|| {
                 let Some(font) = self.skrifa() else { return std::sync::Arc::from([]) };
-                let mapped: std::collections::HashSet<u32> = font.charmap().mappings().map(|(_, g)| g.to_u32()).collect();
+                let mapped: std::collections::HashSet<u32> = CharacterMap::new(&font).mappings().map(|(_, g)| g.to_u32()).collect();
                 let count = font.maxp().map_or(0, |m| u32::from(m.num_glyphs()));
                 (1..count).filter(|g| !mapped.contains(g)).collect()
             })
@@ -85,8 +85,8 @@ impl FontFace {
         let base = self.glyph_name(gid)?;
         let base = base.split('.').next().unwrap_or_default();
         let names = self.named_chars.get_or_init(|| {
-            let Some(font) = self.skrifa() else { return Default::default() };
-            let mut by_char: Vec<(char, u32)> = font.charmap().mappings().filter_map(|(c, g)| Some((char::from_u32(c)?, g.to_u32()))).collect();
+            let Some(map) = self.character_map() else { return Default::default() };
+            let mut by_char: Vec<(char, u32)> = map.mappings().filter_map(|(c, g)| Some((char::from_u32(c)?, g.to_u32()))).collect();
             by_char.sort_unstable();
             let mut out = std::collections::HashMap::new();
             for (c, g) in by_char {
