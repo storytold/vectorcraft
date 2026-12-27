@@ -1262,19 +1262,13 @@ fn handle_anchors(cx: &ToolContext) -> Vec<(NodeId, usize, usize, Anchor)> {
     let of_anchors = cx.handles_multiple || !several_points_selected(cx.doc, cx.selection);
     let mut v = vec![];
     for &id in &cx.selection.objects {
-        let of_segments = cx.selection.segments.contains_key(&id);
-        if !of_anchors && !of_segments {
+        if !of_anchors && !cx.selection.segments.contains_key(&id) {
             continue;
         }
         let Some(pd) = drawn::drawn_part(cx.doc, id, handle_path) else { continue };
-        let picked = cx.selection.partial(id);
         for (si, ai, a) in pd.anchors() {
             let Some(sp) = pd.subpaths.get(si) else { continue };
-            let (inside, outside) = match picked {
-                _ if of_segments => cx.selection.handle_sides(id, si, ai, sp),
-                Some(picked) => sides_beside(picked, si, ai, sp),
-                None => (true, true),
-            };
+            let (inside, outside) = shown_sides(cx.selection, id, si, ai, sp, of_anchors);
             if !inside && !outside {
                 continue;
             }
@@ -1289,6 +1283,18 @@ fn handle_anchors(cx: &ToolContext) -> Vec<(NodeId, usize, usize, Anchor)> {
         }
     }
     v
+}
+
+/// Which direction handles (in, out) of anchor `ai` of `sp`, subpath `si` of selected object `id`,
+/// show, by the rule of [`handle_anchors`]; `of_anchors` is whether selected anchors show theirs.
+fn shown_sides(selection: &Selection, id: NodeId, si: usize, ai: usize, sp: &craft_geom::SubPath, of_anchors: bool) -> (bool, bool) {
+    if selection.segments.contains_key(&id) {
+        return selection.handle_sides(id, si, ai, sp);
+    }
+    if !of_anchors {
+        return (false, false);
+    }
+    selection.partial(id).map_or((true, true), |picked| sides_beside(picked, si, ai, sp))
 }
 
 /// Which direction handles (in, out) of anchor `ai` of `sp`, subpath `si`, show for the `picked`
@@ -1340,15 +1346,18 @@ pub fn several_points_selected(doc: &vectorcraft_doc::Document, selection: &Sele
     })
 }
 
-/// Draw the shaped anchor's handles that the canvas hides while several points are selected.
-/// Type paths and blend spines have their own overlays.
+/// Draw the direction handles of the anchor being shaped, on a path or type on a path, that do not
+/// show for the selection ([`handle_anchors`]): while several points are selected, or when the path
+/// is not selected itself, as inside a selected compound path. Blend spines have their own overlays.
 pub(crate) fn show_shaped_handles(out: &mut Vec<Overlay>, cx: &ToolContext, id: NodeId, si: usize, ai: usize) {
-    if cx.handles_multiple || !several_points_selected(cx.doc, cx.selection) {
-        return;
-    }
-    let Some(sp) = drawn::subpath(cx.doc, id, si) else { return };
+    let Some(pd) = drawn::drawn_part(cx.doc, id, handle_path) else { return };
+    let Some(sp) = pd.subpaths.get(si) else { return };
     let Some(a) = sp.anchors.get(ai) else { return };
-    let (show_in, show_out) = if cx.selection.segments.contains_key(&id) { cx.selection.handle_sides(id, si, ai, &sp) } else { (false, false) };
+    let (show_in, show_out) = if cx.selection.contains(id) {
+        shown_sides(cx.selection, id, si, ai, sp, cx.handles_multiple || !several_points_selected(cx.doc, cx.selection))
+    } else {
+        (false, false)
+    };
     let color = cx.doc.layer_color(id);
     for (h, shown) in [(a.h_in, show_in), (a.h_out, show_out)] {
         if !shown && h.distance(a.p) > 1e-6 {

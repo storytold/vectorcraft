@@ -209,6 +209,34 @@ fn converting_anchors_of_a_replaced_spine_changes_only_its_handles() {
     assert_eq!(spec(&s, g).spine.unwrap().subpaths[0].anchors[1], middle, "one undo step");
 }
 
+/// The drag gives a replaced spine a point at each key object, which moves the converted point on in
+/// the count. Its handles still are the ones that show, also when the preference is turned off during
+/// the drag.
+#[test]
+fn converting_a_point_of_a_replacement_spine_shows_its_handles() {
+    use vectorcraft_tools::{Overlay, PointerEvent, PointerKind};
+
+    for on_at_first in [false, true] {
+        let mut s = session();
+        s.prefs.show_handles_multiple_anchors = on_at_first;
+        let keys = [0, 100, 200].map(|x| id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 10, "height": 10})).unwrap()).0);
+        let blend = id_of(&s.execute("object.blend.make", &json!({"ids": keys, "steps": 1})).unwrap());
+        let spine = id_of(&s.execute("path.create", &json!({"d": "M0 0 L150 0 L200 0"})).unwrap());
+        s.execute("select.set", &json!({"ids": [blend.0, spine.0]})).unwrap();
+        s.execute("object.blend.replaceSpine", &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": [blend.0]})).unwrap();
+        let view = ViewInfo::default();
+        s.select_tool("anchorPoint", view).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Down, 150.0, 0.0), view).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, 150.0, 30.0), view).unwrap();
+        assert_eq!(spec(&s, blend).key_anchors, vec![0, 1, 3], "the point is now the third");
+        s.prefs.show_handles_multiple_anchors = false;
+        let handles: Vec<Point> =
+            s.overlays(view).into_iter().filter_map(|o| if let Overlay::Handle { p, .. } = o { Some(p) } else { None }).collect();
+        assert_eq!(handles, [Point::new(150.0, -30.0), Point::new(150.0, 30.0)], "on at first: {on_at_first}");
+    }
+}
+
 #[test]
 fn editing_a_replacement_spine_uses_the_displayed_anchor_index() {
     use vectorcraft_tools::{Overlay, PointerEvent, PointerKind};

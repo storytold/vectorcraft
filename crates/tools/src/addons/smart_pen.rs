@@ -35,7 +35,7 @@ use vectorcraft_doc::{Node, NodeId, NodeKind};
 use crate::direct::hit_handle_over;
 use crate::draw2::{anchor_in, hit_segment, segment_in, shown_paths};
 use crate::guides::{DrawSnap, Leave};
-use crate::pen::{PulledHandles, active_path, close_drag, continue_from, end_point, first_anchor, open_end_at};
+use crate::pen::{PulledHandles, active_path, close_drag, continue_from, end_point, first_anchor, last_anchor, open_end_at};
 use crate::select::past_mark;
 use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, drawn};
 
@@ -632,8 +632,16 @@ impl Tool for SmartPenTool {
 
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         let mut o = vec![];
-        if let Some(Press { dragged: true, what: Target::Close { id, si, .. }, .. }) = &self.press {
-            crate::direct::show_shaped_handles(&mut o, cx, *id, *si, 0);
+        // The anchor a drag shapes: the first one closing the path, the one placed last, or the one
+        // an Alt-drag pulls a handle out of.
+        let shaped = self.press.as_ref().filter(|pr| pr.dragged).and_then(|pr| match pr.what {
+            Target::Close { id, si, .. } => Some((id, si, 0)),
+            Target::Place(Place { path: Some((id, si)), .. }) => last_anchor(cx, id, Some(si)).map(|(si, ai)| (id, si, ai)),
+            Target::Point { id, si, ai, .. } if pr.mods.alt => Some((id, si, ai)),
+            _ => None,
+        });
+        if let Some((id, si, ai)) = shaped {
+            crate::direct::show_shaped_handles(&mut o, cx, id, si, ai);
         }
         // The rubber band preference hides only the preview segment; Measurement Labels decides the readout.
         if self.press.is_none()

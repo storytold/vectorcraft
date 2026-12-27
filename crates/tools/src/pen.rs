@@ -355,7 +355,7 @@ fn end_to_join(cx: &ToolContext, p: Point, tol: f64, drawn: (NodeId, usize)) -> 
 }
 
 /// The last anchor of `id`'s subpath: (subpath, anchor).
-fn last_anchor(cx: &ToolContext, id: NodeId, subpath: Option<usize>) -> Option<(usize, usize)> {
+pub(crate) fn last_anchor(cx: &ToolContext, id: NodeId, subpath: Option<usize>) -> Option<(usize, usize)> {
     let pd = cx.doc.node(id)?.path_data()?;
     let si = match subpath {
         Some(si) if si < pd.subpaths.len() => si,
@@ -777,10 +777,15 @@ impl Tool for PenTool {
         }
         // Pen + Alt and Auto Add/Delete edit selected type on a path's path, so its anchors show.
         let mut o = crate::direct::type_path_overlays(cx);
-        if self.dragged
-            && let Some(Place { path: Some(id), subpath: Some(si), closing: true, .. }) = self.drag
-        {
-            crate::direct::show_shaped_handles(&mut o, cx, id, si, 0);
+        // The anchor a drag shapes: the first one closing the path, else the last one.
+        let shaped = match (self.handle, self.drag) {
+            (Some((id, si, ai, _)), _) => Some((id, si, ai)),
+            (None, Some(Place { path: Some(id), subpath: Some(si), closing: true, .. })) => Some((id, si, 0)),
+            (None, Some(Place { path: Some(id), subpath, closing: false, .. })) => last_anchor(cx, id, subpath).map(|(si, ai)| (id, si, ai)),
+            _ => None,
+        };
+        if let Some((id, si, ai)) = shaped.filter(|_| self.dragged) {
+            crate::direct::show_shaped_handles(&mut o, cx, id, si, ai);
         }
         let snapping = cx.smart_guides || cx.snap_to_point || cx.snap_to_grid || cx.snaps_to_pixel(PixelOp::Drawing);
         // The rubber band preference hides only the preview segment; Measurement Labels decides the readout.
