@@ -1227,7 +1227,11 @@ Every tool call then goes to the open window, found through `agent-connection.js
 folder: no port or token goes into the client's configuration. The agent's files stay in the agent folders,
 `Documents/ArtCraft/Agents/VectorCraft` by default; the `agent_folders` tool names them. While VectorCraft is
 closed, plain `mcp` opens it and waits for it; `--when-closed headless` or `--when-closed error` changes that
-for one server. The tool can't open VectorCraft from inside a Flatpak, so open it yourself there. See
+for one server. In the release Flatpak the tool asks the host to run the same installed copy of VectorCraft,
+which needs the package's `--talk-name=org.freedesktop.Flatpak` and `--share=network` permissions. If the host
+can't start that copy, the call answers with an error; open VectorCraft yourself then. VectorCraft opened this
+way uses its default settings folder, so when the command has `--env=VECTORCRAFT_CONFIG_DIR=…`, first open
+VectorCraft with `flatpak run` and the same `--env`. See
 [Agents in the open window](#agents-in-the-open-window).
 
 ### Without a window
