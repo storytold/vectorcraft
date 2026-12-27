@@ -95,7 +95,7 @@ fn read_rule(tag: &str, rule: &Rule, names: &BTreeMap<String, char>) -> Result<(
             }
             Ok(([before, input, after].into_iter().collect(), output.to_string()))
         }
-        (tag, Rule::Substitute { input, output }) if tag == "smcp" || stylistic_set(tag).is_some() => {
+        (tag, Rule::Substitute { input, output }) if matches!(tag, "smcp" | "vert") || stylistic_set(tag).is_some() => {
             let [input] = input.as_slice() else { return Err(rule_error(tag)) };
             let (input, output) = (ch(input)?, ch(output)?);
             if input == output {
@@ -116,6 +116,7 @@ fn read_rule(tag: &str, rule: &Rule, names: &BTreeMap<String, char>) -> Result<(
 
 /// Imports supported feature blocks into a copy of the current settings. The caller
 /// validates the returned draft against the actual outlines before committing it.
+/// Importing `vert` rules turns on vertical writing.
 pub fn import(source: &str, current: &Features, pairs: &str, mapped: &BTreeSet<char>) -> Result<LayoutFields, String> {
     let blocks = craft_font_features::read(source).map_err(|error| error.to_string())?;
     apply_blocks(&blocks, current, pairs, mapped)
@@ -127,7 +128,7 @@ fn apply_blocks(blocks: &[Feature], current: &Features, pairs: &str, mapped: &BT
     let mut tags = BTreeSet::new();
     for feature in blocks {
         let tag = feature.tag.to_string();
-        if !matches!(tag.as_str(), "liga" | "salt" | "smcp" | "calt" | "kern") && stylistic_set(&tag).is_none() {
+        if !matches!(tag.as_str(), "liga" | "salt" | "smcp" | "calt" | "kern" | "vert") && stylistic_set(&tag).is_none() {
             return Err(format!("Feature {tag} is not supported by the editable feature-file exchange."));
         }
         if !tags.insert(tag.clone()) {
@@ -157,6 +158,10 @@ fn apply_blocks(blocks: &[Feature], current: &Features, pairs: &str, mapped: &BT
             "salt" => result.features.alternates = text,
             "smcp" => result.features.small_caps = text,
             "calt" => result.features.contextual = text,
+            "vert" => {
+                result.features.vertical_writing.enabled |= !text.is_empty();
+                result.features.vertical_writing.substitutes = text;
+            }
             _ => {
                 let number = stylistic_set(&tag).ok_or_else(|| rule_error(&tag))?;
                 if text.is_empty() {
@@ -189,7 +194,9 @@ fn export_field(tag: &str, text: &str, mapped: &BTreeSet<char>) -> Result<Option
             ("calt", [before, input, after], [output]) => {
                 Rule::Reverse { before: before.clone(), input: input.clone(), after: after.clone(), output: output.clone() }
             }
-            (tag, [_], [output]) if tag == "smcp" || stylistic_set(tag).is_some() => Rule::Substitute { input: input_names, output: output.clone() },
+            (tag, [_], [output]) if matches!(tag, "smcp" | "vert") || stylistic_set(tag).is_some() => {
+                Rule::Substitute { input: input_names, output: output.clone() }
+            }
             _ => return Err(rule_error(tag)),
         };
         statements.push(Statement { rule, location: None });
@@ -199,6 +206,7 @@ fn export_field(tag: &str, text: &str, mapped: &BTreeSet<char>) -> Result<Option
 
 /// Exports the supported authored layout rules, rejecting settings the codec cannot
 /// express so a successful export never silently drops a layout rule.
+/// Export writes `vert` rules only while vertical writing is on.
 pub fn export(features: &Features, pairs: &str, mapped: &BTreeSet<char>) -> Result<String, String> {
     if !features.fractions.trim().is_empty()
         || !features.base_anchors.trim().is_empty()
@@ -221,6 +229,9 @@ pub fn export(features: &Features, pairs: &str, mapped: &BTreeSet<char>) -> Resu
             return Err(rule_error(&tag));
         }
         blocks.extend(export_field(&tag, text, mapped)?);
+    }
+    if features.vertical_writing.enabled {
+        blocks.extend(export_field("vert", &features.vertical_writing.substitutes, mapped)?);
     }
     let pairs = crate::design::parse_pairs(pairs)?;
     if !pairs.is_empty() {

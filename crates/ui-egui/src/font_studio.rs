@@ -43,6 +43,7 @@ mod live_preview;
 mod master_view;
 mod optical_masters;
 mod preview_well;
+mod vertical_writing;
 mod window;
 
 pub(crate) use window::View;
@@ -237,6 +238,8 @@ pub(crate) struct Studio {
     kerning_classes: kerning_classes::State,
     #[serde(skip)]
     optical_masters: optical_masters::State,
+    #[serde(skip)]
+    vertical_writing: vertical_writing::State,
     #[serde(skip)]
     palette_notice: Option<(bool, String)>,
     #[serde(skip)]
@@ -4917,6 +4920,9 @@ mod tests {
         let instance = LocationInstance { weight: 400, optical_size: 72, name: "Display".into() };
         studio.features.set_location_instance(instance).unwrap();
         studio.features.glyph_metrics.insert('A', GlyphMetrics { advance: 600, left_bearing: 20 });
+        let vertical = &mut studio.features.vertical_writing;
+        vertical.enabled = true;
+        vertical.glyph_metrics.insert('A', vectorcraft_engine::font_export::VerticalGlyphMetrics { advance: 900, top_bearing: 20 });
         let classes = &mut studio.features.kerning_classes;
         classes.add_class(true, "Round", "A").unwrap();
         classes.add_class(false, "Flat", "A").unwrap();
@@ -4946,7 +4952,7 @@ mod tests {
             ),
             (
                 "Spacing",
-                &["Font metrics", "Glyph metrics", "Linked glyph metrics"],
+                &["Font metrics", "Glyph metrics", "Linked glyph metrics", "Vertical writing"],
                 &[],
                 &[
                     "Baseline from top (1,000 units)",
@@ -4966,6 +4972,18 @@ mod tests {
                     "Scale",
                     "Offset",
                     "Set metric link",
+                    "Add vertical metrics to the font",
+                    "Preview vertical lines",
+                    "Vertical advance",
+                    "Vertical origin",
+                    "Vertical line gap",
+                    "Vertical space advance",
+                    "Vertical forms (A=B)",
+                    "Character for vertical metrics",
+                    "Set vertical metrics",
+                    "Vertical advance A",
+                    "Top bearing A",
+                    "Reset vertical metrics A",
                 ],
                 &["Baseline from top (1,000 units)", "Margin on each side"],
             ),

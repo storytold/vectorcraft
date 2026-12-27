@@ -111,6 +111,108 @@ fn selection_bit_seven_prefers_typographic_vertical_metrics() -> Result<(), Stri
 }
 
 #[test]
+fn a_source_keeps_the_distance_between_vertical_lines() -> Result<(), String> {
+    let field =
+        |name, value: Option<i32>| value.map_or_else(String::new, |value| format!("<key>openTypeVheaVertTypo{name}</key><integer>{value}</integer>"));
+    // At 500 units per em, the gap of 25 becomes 50. Each missing side of the line spans 500 drawing units.
+    for (ascender, descender, gap) in [(Some(350), Some(-225), 200), (None, Some(-300), 150), (Some(350), None, 250), (Some(0), Some(0), 50)] {
+        let info = format!(
+            "<dict><key>unitsPerEm</key><integer>500</integer>{}{}{}</dict>",
+            field("Ascender", ascender),
+            field("Descender", descender),
+            field("LineGap", Some(25)),
+        );
+        let source = read(&font(&[("A", "0041", BOX)], &[("fontinfo.plist", &info)]))?;
+        let vertical = saved(&import(&source, "A", &[])?)?.1.vertical_writing;
+        assert!(vertical.enabled);
+        assert_eq!(vertical.line_gap, gap, "{ascender:?}, {descender:?}");
+    }
+    Ok(())
+}
+
+/// A vertical origin gives a glyph its own metrics even when its height is zero. A height alone does not.
+#[test]
+fn a_glyph_can_have_vertical_metrics_of_its_own() -> Result<(), String> {
+    let mut files = font(&[("A", "0041", BOX), ("B", "0042", BOX), ("space", "0020", "")], &[]);
+    let read_with = |files: &Files| saved(&import(&read(files)?, "AB", &[])?).map(|(_, features)| features.vertical_writing);
+    assert!(!read_with(&files)?.enabled);
+    let origin = "<lib><dict><key>public.verticalOrigin</key><integer>650</integer></dict></lib>";
+    let (_, space) = files.iter_mut().find(|(name, _)| name == "glyphs/g2.glif").ok_or("Missing space")?;
+    *space = format!("<glyph name='space' format='2'><advance width='300' height='0'/><unicode hex='0020'/>{origin}</glyph>").into_bytes();
+    for (height, lib, expected) in [(900, "", None), (900, origin, Some((900, Some(650)))), (0, origin, Some((1000, Some(650))))] {
+        let (_, glyph) = files.iter_mut().find(|(name, _)| name == "glyphs/g0.glif").ok_or("Missing glyph")?;
+        *glyph =
+            format!("<glyph name='A' format='2'><advance width='300' height='{height}'/><unicode hex='0041'/><outline>{BOX}</outline>{lib}</glyph>")
+                .into_bytes();
+        let vertical = read_with(&files)?;
+        assert_eq!(vertical.enabled.then_some((vertical.advance, vertical.origin)), expected, "{height}, {lib}");
+        if vertical.enabled {
+            assert_eq!(vertical.space_advance, Some(0));
+        }
+        if height == 0 {
+            let metric = vertical.glyph_metrics.get(&'A').ok_or("Missing metrics of A")?;
+            assert_eq!((metric.advance, metric.top_bearing), (0, 300));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_first_source_with_a_chosen_vertical_glyph_sets_the_line_metrics() -> Result<(), String> {
+    let mut first = read(&font(&[("A", "0041", BOX), ("B", "0042", BOX), ("space", "0020", "")], &[]))?;
+    first.glyphs.get_mut("B").ok_or("Missing B")?.lib.insert("public.verticalOrigin".into(), Value::Integer(800));
+    first.glyphs.get_mut("space").ok_or("Missing space")?.height = 250.;
+    let info = "<dict><key>openTypeVheaVertTypoLineGap</key><integer>120</integer></dict>";
+    let mut second = read(&font(&[("C", "0043", BOX), ("space", "0020", "")], &[("fontinfo.plist", info)]))?;
+    second.glyphs.get_mut("C").ok_or("Missing C")?.height = 1000.;
+    second.glyphs.get_mut("space").ok_or("Missing space")?.height = 420.;
+    let fonts = [
+        (0, &Font::Source(&first), Selection { characters: "A".into(), names: vec![] }),
+        (1, &Font::Source(&second), Selection { characters: "C".into(), names: vec![] }),
+    ];
+    let doc = assemble(&fonts, &[0, 1]).map_err(|(_, error)| error)?;
+    let vertical = saved(&doc)?.1.vertical_writing;
+    assert!(vertical.enabled);
+    assert_eq!((vertical.line_gap, vertical.space_advance), (120, Some(420)));
+    Ok(())
+}
+
+#[test]
+fn a_rounded_component_offset_keeps_the_vertical_origin() -> Result<(), String> {
+    let base = BOX.replace("350", "350.4");
+    let raised = "<component base='A' yOffset='100.4'/>";
+    let info = "<dict><key>openTypeVheaVertTypoLineGap</key><integer>0</integer></dict>";
+    let mut source = read(&font(&[("A", "0041", &base), ("B", "0042", raised)], &[("fontinfo.plist", info)]))?;
+    source.glyphs.get_mut("A").ok_or("Missing A")?.height = 1000.;
+    let b = source.glyphs.get_mut("B").ok_or("Missing B")?;
+    b.height = 1000.;
+    b.lib.insert("public.verticalOrigin".into(), Value::Integer(900));
+    let doc = import(&source, "AB", &[])?;
+    let features = saved(&doc)?.1;
+    assert_eq!(features.components, "B=A@0:100");
+    // The source top of 450.8 rounds to 451. The recipe top of 450.4 rounds to 450.
+    assert_eq!(features.vertical_writing.glyph_metrics[&'B'].top_bearing, 450);
+    let bytes = export_saved(&doc, "otf")?;
+    let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+    assert_eq!(face.glyph_y_origin(face.glyph_index('B').ok_or("Missing B")?), Some(900));
+    Ok(())
+}
+
+#[test]
+fn a_glyph_with_a_large_default_bearing_is_offered() -> Result<(), String> {
+    let below = BOX.replace("y='0'", "y='-600'").replace("y='350'", "y='-500'");
+    let mut source = read(&font(&[("A", "0041", &below)], &[]))?;
+    let a = source.glyphs.get_mut("A").ok_or("Missing A")?;
+    a.height = 1000.;
+    a.lib.insert("public.verticalOrigin".into(), Value::Integer(16000));
+    assert!(draws(&source, &FontGlyph::Character('A')));
+    let vertical = saved(&import(&source, "A", &[])?)?.1.vertical_writing;
+    assert_eq!(vertical.origin, Some(16000));
+    assert!(vertical.glyph_metrics.is_empty());
+    Ok(())
+}
+
+#[test]
 fn a_vertical_metric_out_of_range_gives_way_to_the_next_one() -> Result<(), String> {
     let info = "<dict><key>openTypeHheaAscender</key><integer>17000</integer>\
                 <key>openTypeOS2TypoAscender</key><integer>900</integer></dict>";

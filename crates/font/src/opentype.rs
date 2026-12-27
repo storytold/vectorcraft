@@ -3,6 +3,7 @@
 use crate::design::Letters;
 use crate::kerning::KerningClasses;
 use crate::metadata::FontMetadata;
+use crate::vertical::VerticalWriting;
 use std::collections::{BTreeMap, BTreeSet};
 use unicode_script::{Script as WritingSystem, UnicodeScript};
 use write_fonts::{
@@ -88,6 +89,9 @@ pub struct Features {
     pub ligature_carets: String,
     #[serde(skip_serializing_if = "FontMetrics::is_default", deserialize_with = "FontMetrics::deserialize_object")]
     pub font_metrics: FontMetrics,
+    /// The metrics and the vertical forms for lines that run from top to bottom.
+    #[serde(skip_serializing_if = "VerticalWriting::is_default", deserialize_with = "VerticalWriting::deserialize_object")]
+    pub vertical_writing: VerticalWriting,
     /// The kerning between classes of glyphs. The individual pairs are apart from the features.
     #[serde(skip_serializing_if = "KerningClasses::is_empty", deserialize_with = "KerningClasses::deserialize_object")]
     pub kerning_classes: KerningClasses,
@@ -271,6 +275,7 @@ impl Default for Features {
             preview_optical_size: None,
             ligature_carets: String::new(),
             font_metrics: FontMetrics::default(),
+            vertical_writing: VerticalWriting::default(),
             kerning_classes: KerningClasses::default(),
         }
     }
@@ -294,6 +299,8 @@ pub struct Plan {
     /// The heavy weight master of each regular character. The intermediate masters are apart.
     pub masters: BTreeMap<char, char>,
     pub(crate) font_metrics: FontMetrics,
+    /// The metrics for vertical lines, when the font has them.
+    pub(crate) vertical_writing: Option<VerticalWriting>,
     bearing_placements: BTreeMap<char, BearingPlacement>,
     pub(crate) palettes: Vec<BTreeMap<[u8; 3], [u8; 3]>>,
     replacements: BTreeMap<Tag, BTreeMap<char, char>>,
@@ -1402,6 +1409,7 @@ impl Features {
             return Err("Use an angle from -45 to 45 degrees for italic styles.".into());
         }
         self.check_optical_values()?;
+        self.vertical_writing.validate()?;
         self.kerning_classes.check()?;
         self.metadata.validate()
     }
@@ -1432,6 +1440,12 @@ impl Features {
         let mut plan = Plan { font_metrics: self.font_metrics, gradient_sources: letters.plan.gradient_sources.clone(), ..Default::default() };
         plan.metadata.clone_from(&self.metadata);
         plan.kerning_classes.clone_from(&self.kerning_classes);
+        if self.vertical_writing.enabled {
+            if let Some(ch) = self.vertical_writing.glyph_metrics.keys().find(|ch| !letters.contains_key(ch)) {
+                return Err(format!("Map each character with vertical metrics to a glyph.\n{ch}"));
+            }
+            plan.vertical_writing = Some(self.vertical_writing.clone());
+        }
         self.check_variation_mappings(|ch| letters.contains_key(&ch), |name| letters.named_glyphs.contains_key(name))?;
         plan.variation_sequences.clone_from(&self.variation_sequences);
         // The exported GPOS lists its `mark` feature under DFLT and every positioned script, so the
@@ -1571,6 +1585,9 @@ impl Features {
             }
             let tag = Tag::new(&[b's', b's', b'0' + number / 10, b'0' + number % 10]);
             add_replacements(tag, rules)?;
+        }
+        if self.vertical_writing.enabled {
+            add_replacements(Tag::new(b"vert"), &self.vertical_writing.substitutes)?;
         }
         for (input, output) in rules(&self.fractions)? {
             let fraction =

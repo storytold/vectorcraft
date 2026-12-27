@@ -16,6 +16,9 @@ impl Letters {
         match format {
             "svg" | "ufoz" if self.plan.anchors.positions_marks() => Err("Use a binary font format to preserve mark positioning.".into()),
             "svg" if self.plan.font_metrics.line_gap != 0 => Err("Set line gap to zero or choose a font format that stores line gap.".into()),
+            "svg" if self.plan.vertical_writing.as_ref().is_some_and(|vertical| vertical.line_gap != 0) => {
+                Err("Set vertical line gap to zero or choose a font format that stores it.".into())
+            }
             "svg" | "ufoz" if !self.plan.is_empty() => Err("Use a binary font format to preserve OpenType features.".into()),
             _ => Ok(()),
         }
@@ -448,7 +451,18 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str, warnings: 
     let style_map = style.to_ascii_lowercase();
     let metadata = &letters.plan.metadata;
     let (major, minor) = metadata.version_parts()?;
+    // The vertical advance and origin of a character, when the font has vertical metrics.
+    let vertical = |ch: char, width: u16, path: Option<&BezPath>| -> Result<Option<(u16, i16)>, String> {
+        let Some(settings) = &letters.plan.vertical_writing else { return Ok(None) };
+        let top = path.map_or(Ok(None), |path| settings.own_top(ch, path))?;
+        settings.place(letters.baseline, crate::vertical::Measured { character: Some(ch), width, bounds: None, top }).map(Some)
+    };
     if format == "svg" {
+        let vertical = |ch: char, width: u16, path: Option<&BezPath>| -> Result<String, String> {
+            Ok(vertical(ch, width, path)?.map_or_else(String::new, |(advance, origin)| {
+                format!(r#" vert-origin-x="{}" vert-origin-y="{origin}" vert-adv-y="{advance}""#, f64::from(width) / 2.)
+            }))
+        };
         let descent = -descent;
         let mut heights = String::new();
         for (name, height) in [("cap-height", metrics.cap_height), ("x-height", metrics.x_height)] {
@@ -465,15 +479,22 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str, warnings: 
             format!("<metadata id=\"font-metadata\">{}</metadata>", vectorcraft_svg::xml_escape(&json))
         };
         let mut svg = format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg">{metadata}<defs><font id="font-{slug}-{}" horiz-adv-x="600"><font-face font-family="{family}" font-weight="{}" font-style="{}" slope="{angle}" units-per-em="1000" ascent="{ascent}" descent="{descent}"{heights}/><missing-glyph/><glyph unicode=" " glyph-name="space" horiz-adv-x="{space}"/>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg">{metadata}<defs><font id="font-{slug}-{}" horiz-adv-x="600"><font-face font-family="{family}" font-weight="{}" font-style="{}" slope="{angle}" units-per-em="1000" ascent="{ascent}" descent="{descent}"{heights}/><missing-glyph/><glyph unicode=" " glyph-name="space" horiz-adv-x="{space}"{}/>"#,
             style.replace(' ', ""),
             if letters.plan.style.bold() { "bold" } else { "normal" },
             if letters.plan.style.italic() { "italic" } else { "normal" },
+            vertical(' ', space, None)?,
         );
         for (&ch, (path, width)) in letters.iter() {
             let path = position_outline(path, letters.plan.bearing_offset(ch))?;
-            let _ =
-                write!(svg, r#"<glyph unicode="&#x{:X};" glyph-name="{}" horiz-adv-x="{width}" d="{}"/>"#, ch as u32, glyph_name(ch), path.to_svg());
+            let _ = write!(
+                svg,
+                r#"<glyph unicode="&#x{:X};" glyph-name="{}" horiz-adv-x="{width}"{} d="{}"/>"#,
+                ch as u32,
+                glyph_name(ch),
+                vertical(ch, *width, Some(&path))?,
+                path.to_svg()
+            );
         }
         for (left, entries) in kern {
             for (right, value) in entries {
@@ -522,6 +543,22 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str, warnings: 
             let _ = write!(vertical_info, "<key>{key}</key><integer>{value}</integer>");
         }
     }
+    if let Some(settings) = &letters.plan.vertical_writing {
+        for (key, value) in [
+            ("openTypeVheaVertTypoAscender", crate::vertical::ASCENDER),
+            ("openTypeVheaVertTypoDescender", -crate::vertical::ASCENDER),
+            ("openTypeVheaVertTypoLineGap", settings.line_gap),
+        ] {
+            let _ = write!(vertical_info, "<key>{key}</key><integer>{value}</integer>");
+        }
+    }
+    // A glyph's vertical advance is an attribute of its advance element, and its origin is in its own property list.
+    let vertical = |ch: char, width: u16, path: Option<&BezPath>| -> Result<(String, String), String> {
+        Ok(vertical(ch, width, path)?.map_or_else(Default::default, |(advance, origin)| {
+            let origin = format!("<lib><dict><key>public.verticalOrigin</key><integer>{origin}</integer></dict></lib>");
+            (format!(r#" height="{advance}""#), origin)
+        }))
+    };
     let mut properties = format!("<key>versionMajor</key><integer>{major}</integer><key>versionMinor</key><integer>{minor}</integer>");
     for (_, key, value) in metadata.fields().filter(|(_, _, value)| !value.is_empty()) {
         let value = vectorcraft_svg::xml_escape(value).replace('\r', "&#13;");
@@ -533,16 +570,18 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str, warnings: 
             "<dict><key>familyName</key><string>{family}</string><key>styleName</key><string>{style}</string><key>styleMapFamilyName</key><string>{family}</string><key>styleMapStyleName</key><string>{style_map}</string><key>openTypeOS2WeightClass</key><integer>{weight}</integer><key>italicAngle</key><integer>{angle}</integer><key>unitsPerEm</key><integer>1000</integer><key>ascender</key><integer>{ascent}</integer><key>descender</key><integer>{descent}</integer>{vertical_info}{properties}</dict>"
         )),
     );
-    put("glyphs/space.glif", format!(r#"<glyph name="space" format="2"><advance width="{space}"/><unicode hex="0020"/></glyph>"#));
+    let (height, origin) = vertical(' ', space, None)?;
+    put("glyphs/space.glif", format!(r#"<glyph name="space" format="2"><advance width="{space}"{height}/><unicode hex="0020"/>{origin}</glyph>"#));
     let mut contents = String::from("<dict><key>space</key><string>space.glif</string>");
     for (&ch, (path, width)) in letters.iter() {
         let path = position_outline(path, letters.plan.bearing_offset(ch))?;
         let name = glyph_name(ch);
         let _ = write!(contents, "<key>{name}</key><string>{name}.glif</string>");
+        let (height, origin) = vertical(ch, *width, Some(&path))?;
         put(
             &format!("glyphs/{name}.glif"),
             format!(
-                r#"<glyph name="{name}" format="2"><advance width="{width}"/><unicode hex="{:04X}"/><outline>{}</outline></glyph>"#,
+                r#"<glyph name="{name}" format="2"><advance width="{width}"{height}/><unicode hex="{:04X}"/><outline>{}</outline>{origin}</glyph>"#,
                 ch as u32,
                 glif(&path)
             ),

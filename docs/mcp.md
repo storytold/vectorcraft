@@ -145,9 +145,11 @@ The original artwork stays in place.
 
 In **Create Font**, open the **Features** tab and choose **Import Feature File**
 or **Export Feature File** to exchange `.fea` files of up to 2 MiB. The supported
-blocks are `liga`, `salt`, `smcp`, `calt`, `kern`, and `ss01` through `ss20`.
+blocks are `liga`, `salt`, `smcp`, `calt`, `kern`, `vert`, and `ss01` through `ss20`.
 Each block in an import replaces that block's draft rules. A `kern` block also
-clears `features.kerningClasses`. Omitted blocks and other font settings stay
+clears `features.kerningClasses`, and a `vert` block with rules turns on
+`features.verticalWriting`. Export writes a `vert` block only while vertical
+writing is on. Omitted blocks and other font settings stay
 intact. Imported rules use glyphs mapped to artboards, and unsupported rules
 are refused. Export writes production glyph names.
 
@@ -275,6 +277,49 @@ Create Font shows the omission, and `document.exportFont` returns it in
 The PNG proof scales each line so that the ascender, the descender and the outlines fit its height.
 SVG stores ascender, descender, cap height, x-height, and space advance.
 Set line gap to zero before exporting SVG.
+
+### Vertical writing
+
+Open **Vertical writing** on the **Spacing** tab and turn on **Add vertical
+metrics to the font** for text that runs from top to bottom. The settings are:
+
+- **Vertical advance** is the default length down the line for characters
+  without metrics of their own. It is 1,000 units at first. A glyph with a
+  horizontal advance of 0 keeps 0 unless it has metrics of its own.
+- **Vertical origin** is the height above the baseline where each glyph
+  starts. Without it, a glyph starts at the top of its artboard.
+- **Vertical line gap** is the space between two vertical lines.
+- **Vertical space advance** gives the space an advance of its own.
+- **Vertical forms** are rules such as `。=︒`. In vertical lines, the font
+  shows the glyph of the second character in place of the first.
+- **Set vertical metrics** gives one character its own advance and top
+  bearing, the distance from the origin down to the top of its outline. The
+  bearing is negative when the outline starts above the origin.
+
+Turn on **Preview vertical lines** to set the preview and the PNG proof from
+top to bottom, with the lines from right to left and every letter upright.
+The PNG proof is then a square of 840 pixels. The spacing proof, the PDF
+specimen and the web font package keep horizontal lines.
+
+Automation uses `features.verticalWriting` with `enabled`, `advance` from 1 to
+16,000, `origin` from -16,000 to 16,000 or null, `lineGap` from -999 to 16,000,
+`spaceAdvance` from 0 to 16,000 or null, `substitutes`, `preview`, and
+`glyphMetrics`, which maps characters to
+`{"advance": 1200, "topBearing": 40}`. The space uses `spaceAdvance` when set
+and `advance` otherwise. An advance in `glyphMetrics` is from 0 to 16,000
+and a bearing from -16,000 to 16,000. While `enabled` is false, the font has
+no vertical metrics and no vertical forms, and the other values stay saved.
+
+TTF, OTF, WOFF and WOFF2 store the metrics in `vhea` and `vmtx` and the forms
+in the `vert` feature. OTF also has a `VORG` table. The horizontal metrics do
+not change. A variable font has the same vertical advance and origin at every
+place on its axes. UFOZ stores the glyph heights, the origins and the line
+gap. SVG stores the advances and the origins. Set the vertical line gap to
+zero before exporting SVG. SVG and UFOZ exports refuse vertical forms.
+
+Vertical type in a document uses an advance above 100 and below 4,000
+units and an origin less than 4,000 units from the baseline. Otherwise, the
+glyph uses the same cell as type without vertical metrics.
 
 Open **Glyph coverage** on the **Glyphs** tab to search by character or Unicode code point and
 go to its artboard. Enter a set of required characters or leave the field
@@ -651,6 +696,15 @@ metrics for a drawn glyph. Import reads the
 default outlines and metrics of each face. Layout rules, variable axes and
 color layers require separate authoring.
 
+Import turns on vertical writing when a chosen character has vertical metrics.
+They can come from the `vhea` and `vmtx` tables or from vertical line metrics in
+a UFO source. A UFO glyph with `public.verticalOrigin` also has them, even when
+its height is zero. A height alone does not turn it on. The most common advance
+and origin of the chosen characters become those of the font, and every other
+character gets metrics of its own. Import preserves the line spacing and
+space advance of the first font that supplies vertical metrics for a chosen
+character. Import omits vertical forms and the vertical metrics of named glyphs.
+
 Import also reads UFO 3 sources: a UFOZ archive of up to 32 MiB, or a UFO
 folder. The grid shows the glyphs that have a name and no character in a
 group of their own.
@@ -980,7 +1034,7 @@ with a ligature or alternate, enter the replacement character in the sample.
 | `ligatures` | `fi=ﬁ,ffi=ﬃ` | The font substitutes a glyph for 2 to 32 characters. Longer matches take priority. Scripts that disable `liga`, including Devanagari and Khmer, use required ligatures (`rlig`). |
 | `alternates` | `A=BC` | The `salt` feature offers B and C as alternate forms of A. |
 | `layers` | `A=B#FF0000+C@gradient` | COLR and CPAL draw B in red and then C with the gradient drawn on its artboard. The A outline is the monochrome fallback. Solid colors also accept `C#0066FF`. |
-| `ligatureCarets` | `ﬁ=150,ﬃ=200+400` | The `GDEF` ligature caret list places the text cursor inside a ligature glyph at these x positions in font units. A ligature of N characters takes N−1 increasing positions between 0 and the glyph's advance. `GDEF` keeps one caret list per glyph, so text that sets the ligature upright in a vertical line reads the same values as heights above the baseline. When saving settings, the glyph supplies its own advance unless it is built from `components`, in which case saving follows the first component of each nested recipe to the last glyph. If the glyph or any first component along that path is an attached mark, saving uses an advance of 0. Otherwise, saving accepts caret positions below 16,000 font units if the glyph supplying the advance is auto-fitted (`autoSpace: true` and no `glyphMetrics` entry for that glyph), and uses that glyph's advance in all other cases. OpenType export checks the final advance. When the font positions combining marks, saving and export reject carets on a glyph the font classes as a combining mark, since shaping gives that glyph no advance. A letter followed by combining marks counts as one character. Carets may be set on a ligature or fraction output, on an alternate of either output, or on a glyph that replaces any of those glyphs through one or more later contextual, small-cap or stylistic-set substitutions. An alternate of a fraction output counts as a source from that fraction: most text applies `salt` before `frac`, but shapers that apply features in stages, such as the Arabic and Indic shapers, apply `frac` first. All source sequences for that glyph must have the same number of characters. A contextual substitution counts as a source whether or not its neighboring glyphs can occur, so a contextual rule whose context never forms can still make the counts conflict. Each feature can be on or off independently. With `frac` on, each fraction input glyph can come from a typed character, an alternate of a typed character, a ligature, or an alternate of a ligature. Ligatures and alternates can each apply to any part of the text. When the fraction output reaches the caret glyph only through an alternate, the fraction input glyphs come from typed characters or ligatures without an alternate step. The source text must fit in one script run. Validation counts every such source text that can reach the glyph, including text that shaping would normalize. Fonts with conflicting source counts may need those ligatures or fractions to map to separate glyphs. Each validation shares a budget of 4,096 candidate source sequences across all fraction rules and caret entries. Reusing a fraction result for the same input and the same allowance for input alternates uses none of that budget. Validation reports “Use fewer overlapping ligatures or alternates when setting carets for fractions.” if it needs to examine another candidate after using the budget. In a variable font each caret follows the glyph's advance proportionally and stays in the same position as slant changes. At each variation peak, export tries the nearest eligible integer rounding first. In regions whose advance delta is zero, export tries an eligible all-zero correction first without using the search budget. It can revisit earlier rounding choices to keep carets at least one font unit apart and one unit inside the glyph advance at every combination of axis breakpoints. Export reports a spacing error if it finds no fit within 4,096 candidate tuple assignments per glyph. |
+| `ligatureCarets` | `ﬁ=150,ﬃ=200+400` | The `GDEF` ligature caret list places the text cursor inside a ligature glyph at these x positions in font units. A ligature of N characters takes N−1 increasing positions between 0 and the glyph's advance. `GDEF` keeps one caret list per glyph, so text that sets the ligature upright in a vertical line reads the same values as heights above the baseline. When saving settings, the glyph supplies its own advance unless it is built from `components`, in which case saving follows the first component of each nested recipe to the last glyph. If the glyph or any first component along that path is an attached mark, saving uses an advance of 0. Otherwise, saving accepts caret positions below 16,000 font units if the glyph supplying the advance is auto-fitted (`autoSpace: true` and no `glyphMetrics` entry for that glyph), and uses that glyph's advance in all other cases. OpenType export checks the final advance. When the font positions combining marks, saving and export reject carets on a glyph the font classes as a combining mark, since shaping gives that glyph no advance. A letter followed by combining marks counts as one character. Carets may be set on a ligature or fraction output, on an alternate of either output, or on a glyph that replaces any of those glyphs through one or more later contextual, small-cap, stylistic-set or vertical form substitutions. An alternate of a fraction output counts as a source from that fraction: most text applies `salt` before `frac`, but shapers that apply features in stages, such as the Arabic and Indic shapers, apply `frac` first. All source sequences for that glyph must have the same number of characters. A contextual substitution counts as a source whether or not its neighboring glyphs can occur, so a contextual rule whose context never forms can still make the counts conflict. Each feature can be on or off independently. With `frac` on, each fraction input glyph can come from a typed character, an alternate of a typed character, a ligature, or an alternate of a ligature. Ligatures and alternates can each apply to any part of the text. When the fraction output reaches the caret glyph only through an alternate, the fraction input glyphs come from typed characters or ligatures without an alternate step. The source text must fit in one script run. Validation counts every such source text that can reach the glyph, including text that shaping would normalize. Fonts with conflicting source counts may need those ligatures or fractions to map to separate glyphs. Each validation shares a budget of 4,096 candidate source sequences across all fraction rules and caret entries. Reusing a fraction result for the same input and the same allowance for input alternates uses none of that budget. Validation reports “Use fewer overlapping ligatures or alternates when setting carets for fractions.” if it needs to examine another candidate after using the budget. In a variable font each caret follows the glyph's advance proportionally and stays in the same position as slant changes. At each variation peak, export tries the nearest eligible integer rounding first. In regions whose advance delta is zero, export tries an eligible all-zero correction first without using the search budget. It can revisit earlier rounding choices to keep carets at least one font unit apart and one unit inside the glyph advance at every combination of axis breakpoints. Export reports a spacing error if it finds no fit within 4,096 candidate tuple assignments per glyph. |
 | `kerningClasses` | `{"left": [{"name": "A", "glyphs": ["A", "Á"]}], "right": [{"name": "V", "glyphs": ["V", "W"]}], "pairs": [{"left": "A", "right": "V", "amount": -80}]}` | The `GPOS` kerning moves every pair of a character in the left class and one in the right class by the same amount. An entry in `pairs` text replaces the class adjustment of its two characters, also when it is 0. A character can be in one class per side. Each side takes up to 128 classes and 2,048 characters. SVG and UFOZ keep the classes. A `kern` block in an imported feature file clears them, and feature file export refuses them. |
 | `weightMasters` | `A=B,V=W` | The `wght` axis interpolates from the original glyph at 400 to the second drawing at 900. |
 

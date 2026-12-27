@@ -1,6 +1,7 @@
 //! Editable [UFO 3](https://unifiedfontobject.org/versions/ufo3/) sources for `document.importFontOutlines`: a UFOZ
 //! archive or a UFO folder becomes a drawing with the font's outlines, components, metrics, kerning and information.
 
+use super::vertical::{self, Vertical};
 use super::{
     FontGlyph, GlyphSheet, MAX_FONT_IMPORT_BYTES, MAX_IMPORT_ELEMENTS, MAX_OUTLINE_ELEMENTS, check_character, common_baseline, family_name,
     visible_contours,
@@ -139,6 +140,8 @@ struct Chosen<'a> {
     path: BezPath,
     bounds: Rect,
     advance: u16,
+    /// The metrics for vertical lines, in a source that has them.
+    vertical: Option<Vertical>,
     /// Whether components on other artboards build the glyph, so its own artboard stays empty.
     composed: bool,
 }
@@ -146,6 +149,14 @@ struct Chosen<'a> {
 impl Chosen<'_> {
     fn label(&self) -> String {
         self.character.map_or_else(|| self.name.to_owned(), String::from)
+    }
+
+    /// Adds the vertical metrics of a character to `metrics`. A font project has none for a named glyph.
+    fn add_vertical(&self, metrics: &mut vertical::Import) -> Result<(), String> {
+        match (self.character, self.vertical) {
+            (Some(ch), Some(vertical)) => metrics.add(ch, self.advance, vertical, (!self.composed).then_some(&self.path)),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -204,7 +215,16 @@ impl SourcePart<'_> {
     }
 
     pub(super) fn ascender(&self) -> f64 {
-        number(self.source.font_info.get("ascender")).map_or(800., |value| value * self.scale)
+        ascender(self.source, self.scale)
+    }
+
+    /// The gap between two vertical lines and the advance of the space in them, at 1,000 units per em.
+    pub(super) fn vertical_lines(&self) -> Option<(f64, Option<f64>)> {
+        self.glyphs
+            .as_slice()
+            .iter()
+            .any(|glyph| glyph.character.is_some() && glyph.vertical.is_some())
+            .then(|| vertical_lines(self.source, self.scale))
     }
 
     pub(super) fn family(&self) -> String {
@@ -224,9 +244,15 @@ impl SourcePart<'_> {
     }
 
     /// Draws the next glyph and saves its metrics.
-    pub(super) fn place(&mut self, sheet: &mut GlyphSheet, metrics: &mut BTreeMap<char, GlyphMetrics>) -> Result<(), String> {
+    pub(super) fn place(
+        &mut self,
+        sheet: &mut GlyphSheet,
+        metrics: &mut BTreeMap<char, GlyphMetrics>,
+        vertical_metrics: &mut vertical::Import,
+    ) -> Result<(), String> {
         let Some(glyph) = self.glyphs.next() else { return Ok(()) };
         let label = glyph.label();
+        glyph.add_vertical(vertical_metrics).map_err(|error| format!("{error}\n{label}"))?;
         metrics.extend(place(sheet, glyph).map_err(|error| format!("{error}\n{label}"))?);
         Ok(())
     }
@@ -332,9 +358,17 @@ pub(super) fn draws(source: &FontSource, glyph: &FontGlyph) -> bool {
         }
     };
     let drawn = |name| -> Result<_, String> {
-        let glyph = read_glyph(source, name, character, scale(source), &mut 0)?;
+        let scale = scale(source);
+        let glyph = read_glyph(source, name, character, scale, &mut 0)?;
+        let mut vertical = vertical::Import::default();
+        glyph.add_vertical(&mut vertical)?;
         crate::font_formats::cff_glyph(&glyph.path, glyph.advance, 0)?;
-        let baseline = common_baseline(std::iter::once(glyph.bounds.center().y), 800.)?;
+        let baseline = common_baseline(std::iter::once(glyph.bounds.center().y), ascender(source, scale))?;
+        if glyph.character.is_some() && glyph.vertical.is_some() {
+            let (gap, space) = vertical_lines(source, scale);
+            vertical.set_lines(gap, space)?;
+        }
+        vertical.settings(baseline, None).map_err(|(_, error)| error)?;
         place(&mut GlyphSheet::new(baseline, 0.)?, glyph)
     };
     name.is_some_and(|name| drawn(name).is_ok())
@@ -369,9 +403,41 @@ fn chosen_characters<'a>(source: &'a FontSource, characters: &str) -> Result<Vec
         .collect()
 }
 
+/// The vertical line metrics of a source that supplies vertical metrics for a chosen character.
+fn vertical_lines(source: &FontSource, scale: f64) -> (f64, Option<f64>) {
+    let metric = |key| number(source.font_info.get(key)).map(|value| value * scale);
+    let ascender = metric("openTypeVheaVertTypoAscender");
+    let descender = metric("openTypeVheaVertTypoDescender");
+    let span = if (ascender, descender) == (Some(0.), Some(0.)) { 1000. } else { ascender.unwrap_or(500.) - descender.unwrap_or(-500.) };
+    let gap = span + metric("openTypeVheaVertTypoLineGap").unwrap_or(0.) - 1000.;
+    let described = has_vertical_metrics(source);
+    let space = source
+        .glyphs
+        .values()
+        .find(|glyph| glyph.unicodes.contains(&' '))
+        .filter(|space| described || space.height > 0. || has_own_vertical_metrics(space));
+    (gap, space.map(|space| space.height * scale))
+}
+
+/// Whether the font information of `source` describes vertical lines, so that the height of every glyph is its advance.
+fn has_vertical_metrics(source: &FontSource) -> bool {
+    ["openTypeVheaVertTypoAscender", "openTypeVheaVertTypoDescender", "openTypeVheaVertTypoLineGap"]
+        .into_iter()
+        .any(|key| number(source.font_info.get(key)).is_some())
+}
+
+/// Whether `glyph` has a vertical origin of its own. Its height is the vertical advance, including zero.
+fn has_own_vertical_metrics(glyph: &Glyph) -> bool {
+    number(glyph.lib.get("public.verticalOrigin")).is_some()
+}
+
+fn ascender(source: &FontSource, scale: f64) -> f64 {
+    number(source.font_info.get("ascender")).map_or(800., |value| value * scale)
+}
+
 fn read_glyph<'a>(source: &'a FontSource, name: &'a str, character: Option<char>, scale: f64, elements: &mut usize) -> Result<Chosen<'a>, String> {
     vectorcraft_doc::cancel::check().map_err(|error| error.to_string())?;
-    let mut chosen = Chosen { character, name, path: BezPath::new(), bounds: Rect::ZERO, advance: 0, composed: false };
+    let mut chosen = Chosen { character, name, path: BezPath::new(), bounds: Rect::ZERO, advance: 0, vertical: None, composed: false };
     let label = chosen.label();
     let glyph = source.glyphs.get(name).ok_or_else(|| format!("The font source has no glyph of this name.\n{name}"))?;
     let mut path = BezPath::new();
@@ -392,6 +458,11 @@ fn read_glyph<'a>(source: &'a FontSource, name: &'a str, character: Option<char>
         return Err(format!("The imported glyph exceeds the editor's coordinate limit.\n{label}"));
     }
     chosen.advance = advance as u16;
+    if has_vertical_metrics(source) || has_own_vertical_metrics(glyph) {
+        // A glyph without an origin of its own starts at the ascender.
+        let origin = number(glyph.lib.get("public.verticalOrigin")).map_or_else(|| ascender(source, scale), |origin| origin * scale);
+        chosen.vertical = Some(Vertical { advance: glyph.height * scale, origin });
+    }
     Ok(chosen)
 }
 
@@ -588,7 +659,7 @@ fn rule_character(ch: char) -> String {
 /// Gives `glyph` an artboard and draws it there. Returns the metrics to save for a drawn character. The artboard of a
 /// named glyph is as wide as its advance.
 fn place(sheet: &mut GlyphSheet, glyph: Chosen<'_>) -> Result<Option<(char, GlyphMetrics)>, String> {
-    let Chosen { character, name, mut path, bounds, advance, composed } = glyph;
+    let Chosen { character, name, mut path, bounds, advance, vertical: _, composed } = glyph;
     let width = f64::from(advance);
     let Some(ch) = character else {
         if !(0. ..width).contains(&bounds.center().x) {

@@ -41,6 +41,23 @@ fn supported_layout_rules_round_trip_using_exported_glyph_names() {
 }
 
 #[test]
+fn vertical_forms_travel_with_vertical_writing() {
+    let imported = import("feature vert { sub A by B; } vert;", &Features::default(), "", &mapped()).unwrap().features;
+    assert!(imported.vertical_writing.enabled, "the font writes the rules only with vertical metrics");
+    assert_eq!(imported.vertical_writing.substitutes, "A=B");
+    let file = export(&imported, "", &mapped()).unwrap();
+    assert!(file.contains("feature vert"));
+    assert_eq!(import(&file, &Features::default(), "", &mapped()).unwrap().features, imported);
+
+    let mut off = imported.clone();
+    off.vertical_writing.enabled = false;
+    assert!(!export(&off, "", &mapped()).unwrap().contains("vert"), "a font without vertical writing has no vertical forms");
+    let cleared = import("feature vert {} vert;", &imported, "", &mapped()).unwrap().features.vertical_writing;
+    assert!(cleared.enabled && cleared.substitutes.is_empty());
+    assert!(import("feature vert { sub A by A; } vert;", &imported, "", &mapped()).is_err());
+}
+
+#[test]
 fn a_supported_compact_feature_field_keeps_its_full_rule_budget() {
     let mut mapped: BTreeSet<char> = (0..600).map(|i| char::from_u32(0x4e00 + i).unwrap()).collect();
     mapped.insert('A');
