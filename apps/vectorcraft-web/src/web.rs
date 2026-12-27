@@ -23,6 +23,7 @@ use vectorcraft_ui_egui::sysclip::PasteOrigin;
 use vectorcraft_ui_egui::{Services, VectorcraftApp};
 use wasm_bindgen::JsCast as _;
 
+use crate::drop_order::DropOrder;
 use crate::file_drops::{DragPosition, DropBatch, FileDrops};
 use crate::locks::WebLocks;
 use crate::pencil::SharedPointers;
@@ -512,6 +513,7 @@ impl eframe::App for WebShell {
                 app.paste_from_host(&ctx, f, held, origin);
             }
             if let Some(DropBatch { files, pos, shift }) = self.dropped.take(&ctx, &self.host.drag) {
+                let order = Rc::new(RefCell::new(DropOrder::default()));
                 for f in files {
                     let name = f.path().file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "dropped".into());
                     // The size the browser reports is checked before any byte is read; the files of a drop and the
@@ -534,22 +536,31 @@ impl eframe::App for WebShell {
                     };
                     let target = app.drop_target(&name, app.drop_spot(pos), shift);
                     let (inbox, place_inbox, repaint) = (self.host.inbox.clone(), self.host.place_inbox.clone(), ctx.clone());
-                    // Each file is read on its own, so a slow one holds up no other. A font has its row in the list.
+                    // Each file is read on its own. A font has its row in the list, so it waits for no other
+                    // file; the others reach their inbox, to place or to open, in the order of the drop.
+                    let order = order.clone();
+                    let turn = font.is_none().then(|| order.borrow_mut().turn());
                     wasm_bindgen_futures::spawn_local(async move {
                         let read = f.bytes_async().await;
-                        drop(reserved);
                         let bytes = read.inspect_err(|e| log::error!("couldn't read dropped file {name}: {e}")).ok();
-                        match (font, bytes) {
-                            (Some(row), bytes) => inbox.fonts.lock().unwrap_or_else(|e| e.into_inner()).push((row, bytes)),
-                            (None, Some(bytes)) => match target {
+                        if let Some(row) = font {
+                            drop(reserved);
+                            inbox.fonts.lock().unwrap_or_else(|e| e.into_inner()).push((row, bytes));
+                            repaint.request_repaint();
+                            return;
+                        }
+                        let Some(turn) = turn else { return };
+                        // A file that waits for an earlier one keeps its bytes reserved.
+                        let ready = order.borrow_mut().finish(turn, bytes.map(|bytes| (name, bytes, target, reserved)));
+                        for (name, bytes, target, _reserved) in ready {
+                            match target {
                                 DropTarget::Place(d) => {
                                     place_inbox.lock().unwrap_or_else(|e| e.into_inner()).push(PlaceArrival { name, bytes, drop: d })
                                 }
                                 DropTarget::Open => inbox.dropped.lock().unwrap_or_else(|e| e.into_inner()).push((name, bytes)),
-                            },
-                            (None, None) => return,
+                            }
+                            repaint.request_repaint();
                         }
-                        repaint.request_repaint();
                     });
                 }
             }
