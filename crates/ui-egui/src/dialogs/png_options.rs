@@ -1,6 +1,6 @@
 //! The raster export options: PNG Options (resolution, background, anti-aliasing, interlaced),
 //! JPEG Options (no transparency; colour model, quality 0–10, method and scans, profile, image
-//! map), WebP Options (lossless, or lossy at a quality 0–100, and the profile), and PNG-8 and GIF Options (the palette: colour reduction, colours, dither,
+//! map), WebP Options (lossless, or lossy at a quality 0–100, and the profile), JPEG XL Options (always lossless), and PNG-8 and GIF Options (the palette: colour reduction, colours, dither,
 //! transparency and its dither, matte), TIFF, BMP and Targa Options ([`super::tiff_bmp_tga`]) and PSD Options
 //! ([`super::psd_options`]). Fields
 //! are `document.export` params (format, path, artboard choice…); `__`-prefixed ones are the
@@ -56,7 +56,7 @@ const OTHER_COLOR: &str = "#808080";
 /// Params the engine reads as whole numbers; a row may hold them as floats or as option ids.
 const INTEGER_KEYS: [&str; 5] = ["quality", "scans", "colors", "ditherAmount", "depth"];
 
-/// The dialog kind of a raster format (`pngOptions`, `jpgOptions`, `webpOptions`, `gifOptions`,
+/// The dialog kind of a raster format (`pngOptions`, `jpgOptions`, `webpOptions`, `jxlOptions`, `gifOptions`,
 /// `png8Options`).
 fn kind(f: &Format) -> String {
     format!("{}Options", f.id)

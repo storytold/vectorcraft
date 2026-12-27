@@ -642,6 +642,7 @@ fn export_extensions_name_every_writable_format() {
             "plt",
             "tga",
             "psd",
+            "jxl",
             "cmx",
             "pct",
             "dwg"
@@ -681,6 +682,7 @@ fn formats_query_lists_readers_writers_and_options() {
             "hpgl",
             "tga",
             "psd",
+            "jxl",
             "cmx",
             "pict",
             "dwg"

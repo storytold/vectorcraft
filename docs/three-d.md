@@ -889,7 +889,7 @@ These rules are VectorCraft's own:
   graphics and commands refuse them, as when the triangles take more faces than a 3D effect draws. Every solid of
   the object (a fill's, and a stroke's outline) carries the graphics. The handle sits on the point of the puffed
   face above the graphic's center, and only where the viewer sees that face. The cutting into straight pieces,
-  the seam strokes and the limits below are those of Revolve; when the triangles take more faces than a 3D
+  the cuts past shared edges and the limits below are those of Revolve; when the triangles take more faces than a 3D
   effect draws, the object draws without its graphics and commands refuse them.
 - On Revolve a graphic lies on the swept side, which has one face (Front), unrolled flat. X runs around the axis:
   the angle from the middle of the side times the profile's distance from the axis at that point, so a graphic
@@ -906,9 +906,10 @@ These rules are VectorCraft's own:
   half a turn from the middle, and the end caps take no graphic; a part
   that runs past the end of the profile reaches the curved rim of the cap and stops there. On a group or layer the
   graphics go once, on the side of the member with the longest profile. Curves
-  are cut into straight pieces within 0.05 pt before they are mapped, and an opaque part takes a 0.3 pt stroke of
-  its paint over the seams between faces; a part filled with a pattern, or whose gradient has a transparent stop
-  or point, takes none. A graphic larger than the half of the side seen from the front starts
+  are cut into straight pieces within 0.05 pt before they are mapped, and an opaque part is cut up to 0.875 pt
+  past each edge its face shares with another face, so the later face's art covers the seam between them; a
+  translucent part, one with a blending mode other than Normal, one filled with a pattern, or one whose gradient has a transparent stop or point, is cut at the
+  edge. A graphic larger than the half of the side seen from the front starts
   scaled to fit it. The panel shows no handle for a Revolve's graphics; X and Y move them. Expand Appearance keeps
   every face of a surface with graphics.
 - On Extrude & Bevel a graphic on the Side lies on the walls and bevels, unrolled flat. X runs along the art's own
@@ -921,8 +922,8 @@ These rules are VectorCraft's own:
   nearest half way around from X = 0. On a compound shape the graphics go on its longest contour that is not a hole, and on an object
   with several solids (a fill and its stroke's outline, or the members of a group or layer) they go once, on the
   side of the solid with the longest outline. Each piece of the side that shows its outside to the viewer draws the
-  part of the graphic that falls on it, shaded as the piece is, with the same cutting and seams as on Revolve; a
-  piece of a stroke's face cut where it passes through a wall draws the part within its own outline. A graphic larger than the
+  part of the graphic that falls on it, shaded as the piece is, cut as on Revolve; a
+  piece of a stroke's face cut where it passes through a wall draws the part within its own outline, and an opaque part also over the edges it shares. A graphic larger than the
   part of the side unrolled about X = 0 that does not reach its cut starts scaled to fit it. The blue handle sits on the graphic's center while that point is on a
   piece the viewer sees, and dragging it moves the graphic over the visible part of the side. Export 3D Object writes
   the side as a texture laid out the same way ([3D assets in mcp.md](mcp.md#3d-assets)).
@@ -995,9 +996,31 @@ outline, then the bevel above each wall. An extruded square has six surfaces. A 
 and a solid whose bevel is as deep as the solid has no walls.
 A side wall is laid out at its own length, which a bevel added around the shape makes longer than the outline. A bevel
 is laid out at the length of the wall below it, so mapped art on a bevel is stretched or squeezed along its edge
-nearer the cap. Revolve (Classic) has one surface, its swept side, unrolled around the axis as Revolve's graphics are; on a group it is
-the side of the member with the longest profile, and Invisible Geometry leaves out every member's faces. The numbering
-is VectorCraft's own.
+nearer the cap.
+
+Revolve (Classic) has a surface for each part of the profile between corner anchors; smooth anchors do not divide a
+part ([Mapping artwork to 3D objects](https://ptgmedia.pearsoncmg.com/images/9780321713063/appendix/99_RWILLOCS5_appxC_v2_lores.pdf#page=35)).
+The order, the seam and the sizes below are VectorCraft's own:
+
+- The parts are numbered along the path from its first anchor, contour by contour, and the members of a group follow in
+  turn. After Reverse Path Direction, an open path's profile surfaces are listed in reverse order. For a closed path,
+  the order runs backward from its new first anchor. The surface numbers stay the same as the object turns.
+- A part of the profile on the axis sweeps no surface and is not listed.
+- With an Angle above 0° and below 360° and Cap on, the two flat cut faces of each shape are listed after its parts. A
+  shape whose cut has no area, such as two equal contours that cancel under the even-odd fill rule, has no cut faces. The
+  round caps at the ends of an open profile are not listed.
+- A part is laid out as wide as the sweep at its largest distance from the axis, and as high as the part is long. Its
+  left and right edges are where the sweep starts and ends. Where the part comes nearer the axis the art keeps its size,
+  so art wider than the sweep there is cut off.
+- An object lists at most 256 surfaces. When there are more, its side stays one surface, and Map Art shows a note. A
+  first map placed on that side stays around it when the profile later has fewer parts.
+- Art mapped in a drawing saved before the parts were numbered stays around the whole side, which Map Art lists as one
+  surface; on a group it is the side of the member with the longest profile. When editing one object with a map on its
+  whole side (surface 1), **Split into Surfaces** gives each part its own surface.
+  The map moves to the part that the center of its art lies on, and the art is cut off at the ends of that
+  part, so the art can look different after the split. A center past an edge of the side stays as far past the place of
+  that edge on the part. Remove any maps past surface 1 before splitting.
+- Invisible Geometry leaves out the faces of every member of a group.
 
 - A map's X and Y place the center of the art from the center of the surface laid out flat, so a map follows the
   center when the surface changes size. A map past the object's surface count draws nothing and stays in the effect.
@@ -1009,12 +1032,15 @@ is VectorCraft's own.
   art ([3D assets in mcp.md](mcp.md#3d-assets)). The file holds every surface, so the art on surfaces that the view hides
   counts toward the export's limits below too. The file can then leave out art that the canvas draws, with a warning. With Invisible
   Geometry it does not write the faces in place of that art, and an object with nothing left to write is refused.
-- The canvas, picture and page exports, printing and **Object › Expand Appearance** draw the mapped art the same way. Renaming a symbol
+- The canvas, picture and page exports, printing and **Object › Expand Appearance** draw the mapped art the same way, within the limits below. Renaming a symbol
   renames it in the maps, copying the object to another document brings the symbols its maps use, and Select All
   Unused counts a symbol a map uses as used.
 - A map's art follows the rules and limits of a graphic's art ([Graphics](#graphics)). An object takes up to 64 maps,
   and its maps share the 400,000 path elements of one 3D effect's graphics; past that limit the object draws without
-  its mapped art. The art of the maps on walls, bevels and Revolve's side, at each map's scale and with its curves cut
+  its mapped art. A Revolve (Classic) object or group also draws without its mapped art when an edited profile
+  exceeds the limits for sweeping numbered surfaces and still fits the limits for sweeping the solid.
+  Expand Appearance does not expand the effect in that case: it stays live and keeps its maps.
+  The art of the maps on walls, bevels and Revolve's side, at each map's scale and with its curves cut
   into straight pieces, may also take at most 400,000 points together, and commands refuse art past it. Export 3D Object
   counts them apart: 400,000 path elements for the maps on the caps together, 400,000 points for the maps on walls,
   bevels and Revolve's side together, and 400,000 path elements for each map there. The limits and the shading of the

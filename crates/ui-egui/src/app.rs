@@ -160,6 +160,7 @@ impl VectorcraftApp {
                 print_tiling_failed: None,
                 print_ppd_watch: Default::default(),
                 live_paint_gaps: None,
+                metric_guides: None,
                 find_font: None,
                 missing_fonts: vec![],
                 hidden_chars: Default::default(),
@@ -260,6 +261,7 @@ impl VectorcraftApp {
                 doc_info: None,
                 map_surfaces: None,
                 palette: None,
+                palette_options: None,
             }),
             display_profile: Default::default(),
             perf: Perf::default(),
@@ -318,11 +320,14 @@ impl VectorcraftApp {
             concept_runs: Default::default(),
             retype_runs: Default::default(),
             document_fonts: Default::default(),
+            plate_reads: Default::default(),
             retype_scan: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             language_packs: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             artcraft_account: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            artcraft_generate: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             font_downloads: Default::default(),
             font_library: Default::default(),
@@ -403,6 +408,7 @@ impl VectorcraftApp {
             #[cfg(any(test, feature = "testing"))]
             fail_next_tool_choice: None,
             held_tool: Vec::new(),
+            held_switches: Default::default(),
         }
     }
 
@@ -533,6 +539,7 @@ impl VectorcraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         crate::panels::three_d::poll_material_source(self);
         placing::poll(self);
+        crate::panels::separations::reads::poll(self);
         // Before the search done as well: a marquee's result is not for a scan mode that another tool ended.
         crate::panels::retype::scan::sync(self);
         retype_runs::poll(self);
@@ -649,9 +656,13 @@ impl VectorcraftApp {
         // The output collects every pass of the last frame, so each fired command runs once here
         // whatever number of passes fired it.
         if let Some(ctx) = self.ui_ctx.clone() {
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::artcraft_account::relays(self, true);
             for fired in &out.fired {
                 shortcuts::run_fired(self, &ctx, fired);
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::artcraft_account::relays(self, false);
             for fired in &out.dimmed {
                 shortcuts::run_dimmed(self, &ctx, fired);
             }
@@ -683,11 +694,11 @@ impl VectorcraftApp {
     }
 
     /// What the window's close button (or the system quitting the app) does, from `embed::logic`:
-    /// it waits for a running script to be asked and for a file dialog's sheet. While files are being
-    /// written in the background the window stays, and Quit goes on in a later frame
-    /// ([`unsaved::pump_waiting`]). It then applies a Shape Builder merge being computed and asks
-    /// about unsaved documents. With nothing to ask, the window closes and no recovery copies are
-    /// left behind. After Quit Without Waiting it closes at once and the copies stay.
+    /// it waits for a running script to be asked and for a file dialog's sheet, and asks about a picture
+    /// being made with ArtCraft. While files are being written in the background the window stays, and
+    /// Quit goes on in a later frame ([`unsaved::pump_waiting`]). It then applies a Shape Builder merge
+    /// being computed and asks about unsaved documents. With nothing to ask, the window closes and no
+    /// recovery copies are left behind. After Quit Without Waiting it closes at once and the copies stay.
     pub fn close_decision(&mut self) -> CloseDecision {
         if self.close_waits.quit_now() {
             return CloseDecision::Close;
@@ -702,6 +713,13 @@ impl VectorcraftApp {
         if self.file_sheet_open() {
             self.status(file_asks::busy());
             return CloseDecision::Hold;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let by = crate::closed_docs::By::now(self);
+            if crate::artcraft_generate::asks_to_quit(self, by) {
+                return CloseDecision::Hold;
+            }
         }
         if unsaved::quit_waits(self) {
             return CloseDecision::Hold;
@@ -907,6 +925,8 @@ impl VectorcraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         crate::panels::fonts::tick(self);
         crate::artcraft_account::tick(self, ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::artcraft_generate::tick(self, ctx);
         if self.session.plugins_loading() {
             if self.session.poll_plugin_loads() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));

@@ -1379,8 +1379,12 @@ fn a_shadow_warns_only_when_it_can_fall_on_the_artboard() {
         };
         let art = Node::group(vectorcraft_doc::NodeId(0), vec![Arc::new(art)]);
         let file = (Document::new(0.0, 0.0), art, Rect::new(0.0, 40.0, 10.0, 50.0));
-        vectorcraft_doc::placed_document::prime(&placed, Default::default(), file);
-        in_layer(Node::new(vectorcraft_doc::NodeId(901), NodeKind::PlacedDocument(Box::new(placed))))
+        let blob = vectorcraft_doc::ImageBlob::new("application/json", vec![]);
+        vectorcraft_doc::placed_document::prime(&placed, blob.bytes.clone(), file);
+        let key = placed.key.clone();
+        let mut d = in_layer(Node::new(vectorcraft_doc::NodeId(901), NodeKind::PlacedDocument(Box::new(placed))));
+        d.images.insert(key, blob);
+        d
     };
     // The clipping path of a layer near the artboard has a stroke, and a fill with a shadow.
     let fill_and_stroke = {

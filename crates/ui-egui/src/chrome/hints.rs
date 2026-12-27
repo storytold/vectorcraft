@@ -37,6 +37,9 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             (" to select multiple objects  |  ", false),
             ("Alt+Drag", true),
             (" the object to duplicate", false),
+            ("  |  ", false),
+            ("E", true),
+            (" while dragging a selection box to switch between touched and enclosed objects", false),
         ],
         REPEATER_HANDLES_HINT => &[
             ("Click", true),
@@ -47,6 +50,9 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             (" to select multiple objects  |  ", false),
             ("Alt+Drag", true),
             (" the object to duplicate", false),
+            ("  |  ", false),
+            ("E", true),
+            (" while dragging a selection box to switch between touched and enclosed objects", false),
         ],
         "directSelection" => &[
             ("Click", true),

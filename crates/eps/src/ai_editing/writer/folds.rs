@@ -258,7 +258,8 @@ impl Writer<'_> {
             }
             // Patterns in the art move with it, as the canvas draws them.
             let scaling = Scaling { patterns: true, ..Scaling::default() };
-            art.push(Arc::new(vectorcraft_doc::pattern::placed_copy(a, Affine::translate(o), scaling)));
+            let named = self.art_to_copy(a);
+            art.push(Arc::new(vectorcraft_doc::pattern::placed_copy(&named, Affine::translate(o), scaling)));
         }
         art.reverse();
         if art_within(&art, fold.cell, self.doc) {

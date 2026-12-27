@@ -33,6 +33,7 @@ use egui::{IdSalt, Ui};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::drawn_object;
 use vectorcraft_doc::{LiveShape, Node, NodeKind, OrientedBox};
+use vectorcraft_engine::Prefs;
 use vectorcraft_tools::drawn::selection_on_canvas;
 
 use super::first_selected;
@@ -59,10 +60,39 @@ const SHOW_ON_SHAPE_CREATION: &str = "ui.transform.showOnShapeCreation";
 const FLIP_HORIZONTAL: &str = "ui.transform.flipHorizontal";
 pub const SCALE_PERCENTAGE: &str = "ui.transform.scalePercentage";
 const FLIP_VERTICAL: &str = "ui.transform.flipVertical";
+const SCALE_CORNERS: &str = "ui.transform.scaleCorners";
 const SCALE_STROKES: &str = "ui.transform.scaleStrokes";
 const TYPE_GLYPH_BOUNDS: &str = "ui.transform.typeGlyphBounds";
 const ALIGN_NEW_OBJECTS: &str = "ui.transform.alignNewObjects";
 const REGISTRATION_POINT: &str = "ui.transform.registrationPoint";
+
+/// A check box that turns a preference on and off, with the panel command that does the same.
+pub(crate) struct OptionCheck {
+    /// The command that flips it ([`run`]).
+    pub(crate) command: &'static str,
+    label: &'static str,
+    /// The preference it writes.
+    pub(crate) key: &'static str,
+    on: fn(&Prefs) -> bool,
+}
+
+impl OptionCheck {
+    /// The label in the interface language.
+    pub(crate) fn text(&self) -> &'static str {
+        tl!(self.label)
+    }
+
+    /// Whether the preference is on.
+    pub(crate) fn is_on(&self, app: &VectorcraftApp) -> bool {
+        (self.on)(&app.session.prefs)
+    }
+}
+
+/// The check boxes of the panel and of the More Options popover in the Properties panel. The command search lists them.
+pub(crate) static OPTION_CHECKS: [OptionCheck; 2] = [
+    OptionCheck { command: SCALE_CORNERS, label: tl_later!("Scale Corners"), key: "scaleCorners", on: |prefs| prefs.scale_corners },
+    OptionCheck { command: SCALE_STROKES, label: tl_later!("Scale Strokes & Effects"), key: "scaleStrokes", on: |prefs| prefs.scale_strokes },
+];
 
 /// The object Rotate field's running edit: the document uid and revision its edit target was taken at (`key`), the uid
 /// and revision its latest preview left (`revision`), the field's widget id, and the stable identity of the interaction that
@@ -1040,9 +1070,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     }
     Divider::horizontal().show(ui);
-    let (sc, ss) = (app.session.prefs.scale_corners, app.session.prefs.scale_strokes);
-    option_check(app, ui, tl!("Scale Corners"), "scaleCorners", sc);
-    option_check(app, ui, tl!("Scale Strokes & Effects"), "scaleStrokes", ss);
+    for check in &OPTION_CHECKS {
+        let on = check.is_on(app);
+        option_check(app, ui, check.text(), check.key, on);
+    }
     pixel_grid_check(app, ui);
 }
 
@@ -1200,7 +1231,9 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     set(SCALE_PERCENTAGE, CommandState::new().title(tl!("Scale by Percentage…")).enabled(has));
     set(FLIP_HORIZONTAL, CommandState::new().title(tl!("Flip Horizontal")).enabled(has));
     set(FLIP_VERTICAL, CommandState::new().title(tl!("Flip Vertical")).enabled(has));
-    set(SCALE_STROKES, CommandState::new().title(tl!("Scale Strokes & Effects")).checked(prefs.scale_strokes));
+    for check in &OPTION_CHECKS {
+        set(check.command, CommandState::new().title(check.text()).checked(check.is_on(app)));
+    }
     set(TYPE_GLYPH_BOUNDS, CommandState::new().title(tl!("Measure Type by Glyph Bounds")).checked(prefs.type_glyph_bounds));
     let align_new = app.session.active().map(|st| st.doc.setup.align_new_objects_to_pixel_grid);
     set(
@@ -1228,10 +1261,13 @@ fn menu_command(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<Re
     if let Some((value, _)) = PATTERN_MODES.iter().find(|(_, row)| *row == id) {
         return Some(pref(app, "transformPanelPatterns", json!(value)));
     }
+    if let Some(check) = OPTION_CHECKS.iter().find(|check| check.command == id) {
+        let on = check.is_on(app);
+        return Some(pref(app, check.key, json!(!on)));
+    }
     let prefs = &app.session.prefs;
     let toggle = match id {
         SHOW_ON_SHAPE_CREATION => Some(("showOnShapeCreation", prefs.show_on_shape_creation)),
-        SCALE_STROKES => Some(("scaleStrokes", prefs.scale_strokes)),
         TYPE_GLYPH_BOUNDS => Some(("typeGlyphBounds", prefs.type_glyph_bounds)),
         REGISTRATION_POINT => Some(("useRegistrationPointForSymbol", prefs.use_registration_point_for_symbol)),
         _ => None,

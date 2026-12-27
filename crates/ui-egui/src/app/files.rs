@@ -1,4 +1,5 @@
 use super::{VectorcraftApp, io, place};
+use crate::font_studio::import_fonts;
 use crate::services::Inbox;
 use craft::host::{Host, PendingPick, PickKind};
 
@@ -43,6 +44,9 @@ impl VectorcraftApp {
             crate::file_asks::as_automated(self, automated, |app| {
                 if automated {
                     io::open_page_file_reporting(app, &name, &bytes);
+                } else if import_fonts::takes(app, &name) {
+                    // A font dropped on the page.
+                    import_fonts::add_file(app, name, None, bytes);
                 } else {
                     io::open_bytes_reporting(app, &name, &bytes);
                 }
