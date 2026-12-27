@@ -281,21 +281,26 @@ fn erase(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "removed": removed }))
 }
 
-/// Replace paths with the new data given, as one step (none when there is nothing to change); each
-/// is selected whole, with its key anchor at the given index, or cleared when no index is given.
+/// Replace the changed paths in one undo step. Drop their point and segment picks and keep the
+/// object selection as it was. Move the key anchor to the given index or clear it.
 fn edit_whole(s: &mut Session, label: &str, changed: Vec<(NodeId, PathData, Option<AnchorRef>)>) -> Result<()> {
     if changed.is_empty() {
         return Ok(());
     }
-    s.edit(label, |d, sel| {
-        for (id, np, key) in changed {
-            sel.anchors.remove(&id);
-            sel.segments.remove(&id);
-            sel.renumber_key_anchor(id, |_| key);
-            set_path(d, id, np);
-        }
-        Ok(())
-    })
+    let edited: Vec<NodeId> = changed.iter().map(|(id, _, _)| *id).collect();
+    s.edit_with_unselected_geometry(
+        label,
+        |d, sel| {
+            for (id, np, key) in changed {
+                sel.anchors.remove(&id);
+                sel.segments.remove(&id);
+                sel.renumber_key_anchor(id, |_| key);
+                set_path(d, id, np);
+            }
+            Ok(())
+        },
+        |()| edited,
+    )
 }
 
 // ---------- Extend Path ----------

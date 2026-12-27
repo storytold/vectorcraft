@@ -82,6 +82,24 @@ fn the_brush_removes_anchors_under_it_keeping_the_shape() {
 }
 
 #[test]
+fn erasing_an_anchor_that_would_bend_an_unselected_path_past_the_canvas_is_refused() {
+    let mut s = session();
+    let anchors = json!([
+        {"x": 3_999_900, "y": 0, "out": [4_000_080, 0]},
+        {"x": 3_999_900, "y": 100},
+        {"x": 3_999_900, "y": 200, "in": [4_000_080, 200]}
+    ]);
+    let id = id_of(&s.execute("path.create", &json!({"anchors": anchors, "closed": false})).unwrap());
+    s.execute("select.none", &json!({})).unwrap();
+    let (before, n) = (path(&s, id), steps(&s));
+    // Removing the middle anchor puts both outward handles on the same segment.
+    let params = json!({"ids": [id.0], "plain": true, "points": [[3_999_900, 100]], "diameter": 20});
+    let error = s.execute("addon.pathtools.erase", &params).unwrap_err().to_string();
+    assert!(error.contains("coordinates out of range"), "{error}");
+    assert_eq!((path(&s, id), steps(&s)), (before, n));
+}
+
+#[test]
 fn a_long_sweep_does_not_make_packed_steps_refuse_a_stroke() {
     let mut s = session();
     // Three anchors lie on the packed steps. The 12,000 anchors beside them fall in sub-grid

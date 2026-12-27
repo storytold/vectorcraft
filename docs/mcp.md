@@ -15361,10 +15361,11 @@ path by its control points when one of them has an x or y that is infinite or la
 the canvas (coordinates out of range)". `path.moveAnchor`, `path.moveHandles`, `path.setHandle`, `path.convertAnchor`,
 `path.removeAnchor`, `path.reshapeSegment`, `path.reshape`, `path.smoothRegion`, `addon.pen.togglePoint`,
 `addon.pen.segment`, `addon.pen.reshape`, `addon.pathtools.extend`, `addon.pathtools.slideAnchor`,
-`addon.pathtools.cornerSet` and `addon.pathtools.cornerRemove` make this check on the paths they edit whether or not they
-are selected. `addon.pathtools.smooth`, `addon.pathtools.corner`, `addon.pathtools.equalize`, `addon.pathtools.setAnchor`
-and `addon.pathtools.close` make it on the paths inside a selected clipping group too. With Keep Shared Points Together
-on, the edits that move shared points along also check the paths those points are on.
+`addon.pathtools.cornerSet`, `addon.pathtools.cornerRemove`, `addon.pathtools.erase` and `addon.pathtools.mergeEdge`
+make this check on the paths they edit whether or not they are selected. `addon.pathtools.smooth`, `addon.pathtools.corner`,
+`addon.pathtools.equalize`, `addon.pathtools.setAnchor`, `addon.pathtools.close`, `addon.pathtools.removeKeepShape` and
+`addon.pathtools.addPoints` make it on the paths inside a selected clipping group too. With Keep Shared Points Together on,
+the edits that move shared points along also check the paths those points are on.
 `path.curvatureEdit`, `path.removeAnchor`, `path.convertAnchor`, `path.reshapeSegment`, `path.split`,
 `path.setHandle`, `path.moveAnchor` and `path.insertAnchor` edit subpath 0 when `subpath` is absent or null, and refuse a `subpath` that
 is not a whole number of 0 or more, such as 1.5, -1 or "1" ("`subpath` must be a whole number"); `path.split` refuses such

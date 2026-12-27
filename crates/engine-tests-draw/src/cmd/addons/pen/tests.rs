@@ -201,8 +201,8 @@ fn toggle_point_and_reshape() {
     );
 }
 
-/// Smoothing a point and bending a segment leave the selection alone, so a path that is not
-/// selected is checked against the canvas as well.
+/// Smoothing a point, curving a segment, or reshaping it can bend an unselected path past the canvas.
+/// Each edit is refused.
 #[test]
 fn edits_of_an_unselected_path_keep_the_path_within_the_canvas() {
     let mut s = session();
@@ -211,6 +211,7 @@ fn edits_of_an_unselected_path_keep_the_path_within_the_canvas() {
     let (before, n) = (path(&s, id), steps(&s));
     for (command, params) in [
         ("addon.pen.togglePoint", json!({"id": id.0, "anchor": 1})),
+        ("addon.pen.segment", json!({"id": id.0, "segment": 1, "curved": true})),
         ("addon.pen.reshape", json!({"id": id.0, "segment": 1, "t": 0.5, "dx": 100, "dy": 0})),
     ] {
         let error = s.execute(command, &params).unwrap_err().to_string();

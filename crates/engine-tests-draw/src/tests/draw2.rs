@@ -1872,6 +1872,26 @@ fn edits_of_an_unselected_path_keep_the_path_within_the_canvas() {
     }
 }
 
+/// If a handle move takes either unselected path past the canvas, both paths stay as they were.
+#[test]
+fn moving_handles_on_two_unselected_paths_is_refused_if_either_would_exceed_the_canvas() {
+    let mut s = session();
+    let [a, b] = [100, 3_999_900].map(|x| {
+        let anchors = json!([{"x": x, "y": 0, "out": [x + 20, 0]}, {"x": x, "y": 100}]);
+        NodeId(s.execute("path.create", &json!({"anchors": anchors})).unwrap()["id"].as_u64().unwrap())
+    });
+    s.execute("select.none", &json!({})).unwrap();
+    let before = (path(&s, a), path(&s, b), undo_steps(&s));
+    let params = json!({
+        "handles": [{"id": a.0, "anchor": 0, "which": "out"}, {"id": b.0, "anchor": 0, "which": "out"}],
+        "dx": 1000,
+        "dy": 0
+    });
+    let error = s.execute("path.moveHandles", &params).unwrap_err().to_string();
+    assert!(error.contains("coordinates out of range"), "{error}");
+    assert_eq!((path(&s, a), path(&s, b), undo_steps(&s)), before);
+}
+
 /// Removing a point as the Curvature tool does scales the handle of the corner before it, which can
 /// bend an unselected path past the canvas. The edit is refused.
 #[test]

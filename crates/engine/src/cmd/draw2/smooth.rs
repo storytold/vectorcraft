@@ -1465,7 +1465,7 @@ pub(super) fn smooth_region(s: &mut Session, p: &Value) -> Result<Value> {
             for (id, np, key) in plan {
                 *path_mut(d, id)? = np;
                 // The smoothed path has new anchors, so the old anchor and segment indices are
-                // dropped and the path stays selected whole.
+                // dropped and the object selection stays as it was.
                 sel.anchors.remove(&id);
                 sel.segments.remove(&id);
                 sel.renumber_key_anchor(id, |_| key);
