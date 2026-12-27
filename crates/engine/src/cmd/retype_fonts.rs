@@ -19,13 +19,13 @@ use std::sync::Arc;
 
 use kurbo::{BezPath, Rect};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeKind};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use vectorcraft_text::retype::{GlyphMatch, RetypeIndex, Script, is_plain, shape_key};
 use vectorcraft_text::{FontDb, FontFace};
 
 use super::super::{CommandSpec, Result, Session, bad, cmd};
-use super::installed::Installed;
-use super::{Piece, candidate_faces, inks, selected_pieces};
+use super::installed::{Ask, Installed, Matches};
+use super::{Piece, candidate_faces, inks};
 
 pub(in crate::cmd) fn specs() -> Vec<CommandSpec> {
     vec![cmd!(
@@ -378,33 +378,38 @@ pub(super) fn rank_paths(pieces: &[Piece]) -> (Vec<&BezPath>, Vec<&BezPath>) {
 /// The pieces compared and the fonts that match them.
 pub(super) struct RankedPieces {
     pub(super) pieces: Vec<Piece>,
-    /// Which of the pieces given each one is, or, for letters that touch in an image or are united in an
-    /// outline, is a letter of.
+    /// Which of the pieces given, from 0 in paint order, each one is, or, for letters that touch in an
+    /// image or are united in an outline, is a letter of.
     pub(super) from: Vec<usize>,
     /// The fonts, unranked.
     pub(super) ranked: Vec<Ranked>,
     pub(super) installed: Installed,
-    /// Whether a limit left letters that may touch unread.
+    /// Whether a limit left shapes out, or letters that may touch or be united unread.
     pub(super) limited: bool,
 }
 
 /// [`rank_fonts`] of the [`listed_faces`] for `pieces`, a part of an image that matches nothing read as
 /// letters that touch ([`super::touching`]) and an outline that matches nothing as united letters
-/// ([`super::united`]) where it can be. With an `area`, only split letters centered in it are ranked.
+/// ([`super::united`]) where it can be. `pieces` are what [`listed_pieces`] gives. With an `area`, only split
+/// letters centered in it are ranked. A cancel stops it between the parts it reads.
 pub(super) fn rank_pieces(
     db: &FontDb,
     d: &Document,
-    pieces: Vec<Piece>,
+    (pieces, truncated): (Vec<Piece>, bool),
     script: Option<Script>,
     search_installed: bool,
     handed: Option<Installed>,
     area: Option<Rect>,
 ) -> Result<RankedPieces> {
     let faces = listed_faces(db, d, script);
+    // The numbers the pieces have in paint order, in the order they are compared: those in the other ink last.
+    let mut numbers: Vec<usize> = (0..pieces.len()).collect();
+    numbers.sort_by_key(|i| pieces.get(*i).is_some_and(|pc| pc.other.is_some()));
     let (pieces, others) = inks::split(pieces);
     let count = pieces.len();
     let (shapes, letters) = rank_paths(&pieces);
     let (mut ranked, installed, near) = rank_fonts_within(db, faces.clone(), &shapes, &letters, script, search_installed, handed)?;
+    vectorcraft_doc::cancel::check()?;
     let mut fitted: Vec<super::touching::Fitted> = vec![vec![]; pieces.len()];
     let at: HashMap<usize, usize> = pieces.iter().enumerate().map(|(i, pc)| (Hit::address(&pc.path), i)).collect();
     for font in &ranked {
@@ -421,7 +426,8 @@ pub(super) fn rank_pieces(
         faces.iter().cloned().chain(found).collect()
     };
     let mut room = super::touching::Room::new(count);
-    let (mut read, mut limited) = super::touching::read(&search, &mut room, compared)?;
+    let (mut read, left) = super::touching::read(&search, &mut room, compared)?;
+    let mut limited = truncated || left;
     // Outlined letters united into one contour are read in the fonts compared, whatever their paint.
     let (united, left) = super::united::read(&super::touching::Search { tolerance: super::united::TOLERANCE, ..search }, &mut room, true, compared)?;
     limited |= left;
@@ -467,7 +473,37 @@ pub(super) fn rank_pieces(
     let of: HashMap<usize, &Vec<GlyphMatch>> = apart.iter().map(|(path, ms)| (Hit::address(path), *ms)).collect();
     let letters: Vec<&BezPath> = apart.iter().map(|(path, _)| *path).collect();
     let _ = rank(&letters, &mut ranked, |path| of.get(&Hit::address(path)).map(|ms| ms.to_vec()).unwrap_or_default());
+    let from = from.into_iter().map(|i| numbers.get(i).copied().unwrap_or(i)).collect();
     Ok(RankedPieces { pieces, from, ranked, installed, limited })
+}
+
+/// The shapes `type.retypeFonts` and `type.retypeScan` compare for the selected `roots` of `d`, those in
+/// `area` when one is given, and whether shapes past the limits were left out.
+pub(super) fn listed_pieces(d: &Document, roots: &[NodeId], area: Option<Rect>) -> Result<(Vec<Piece>, bool)> {
+    let has_image = roots.iter().any(|id| d.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Image(_))));
+    if !has_image && area.is_none() {
+        return super::outline_pieces(d, roots);
+    }
+    let (pieces, truncated, _) = super::retype_pieces_in(d, roots, Some(super::image::DEFAULT_THRESHOLD), area)?;
+    Ok((pieces, truncated))
+}
+
+/// [`rank_pieces`] of the selection, as a search made off the UI thread handed it in, or else ranked here.
+pub(super) fn ranked_selection(
+    s: &mut Session,
+    db: &FontDb,
+    script: Option<Script>,
+    search_installed: bool,
+    area: Option<Rect>,
+) -> Result<RankedPieces> {
+    let roots = super::selected_roots(s)?;
+    if let Some(Matches::Fonts(ranked)) = super::installed::read(s, db, &roots, script, &Ask::Fonts { area }) {
+        return Ok(*ranked);
+    }
+    // Those of both commands that list fonts are alike.
+    let handed = super::installed::handed(s, "type.retypeFonts", script);
+    let d = &s.doc()?.doc;
+    rank_pieces(db, d, listed_pieces(d, &roots, area)?, script, search_installed, handed, area)
 }
 
 pub(super) fn retype_fonts(s: &mut Session, p: &Value) -> Result<Value> {
@@ -480,20 +516,7 @@ fn retype_fonts_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
     let count = count_param(p)?;
     let script = script_param("type.retypeFonts", p)?;
     let search_installed = super::installed::wanted(C, p)?;
-    let roots = super::selected_roots(s)?;
-    let threshold = super::image::threshold_param(C, &Value::Null)?;
-    let traced = super::installed::traced(s, &roots, threshold);
-    let handed = super::installed::handed(s, C, script);
-    let d = &s.doc()?.doc;
-    let (pieces, truncated) = match traced {
-        Some((pieces, truncated, _)) => (pieces, truncated),
-        None if roots.iter().any(|id| d.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Image(_)))) => {
-            let (pieces, truncated, _) = super::retype_pieces(d, &roots, Some(threshold))?;
-            (pieces, truncated)
-        }
-        None => selected_pieces(s)?,
-    };
-    let RankedPieces { pieces, mut ranked, installed: found, limited, .. } = rank_pieces(db, d, pieces, script, search_installed, handed, None)?;
+    let RankedPieces { pieces, mut ranked, installed: found, limited, .. } = ranked_selection(s, db, script, search_installed, None)?;
     // A font whose glyphs match the shapes only as combining marks would retype none of them, as
     // type.retype starts no line with a mark: it is not listed.
     ranked.retain(|r| r.character);
@@ -504,7 +527,7 @@ fn retype_fonts_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
         "fonts": ranked.iter().map(|r| json!({"family": r.face.family, "style": r.face.style, "matched": r.matched})).collect::<Vec<_>>(),
         "shapes": pieces.len(),
         "more": more,
-        "truncated": truncated || limited,
+        "truncated": limited,
         "installed": found.json(),
     }))
 }

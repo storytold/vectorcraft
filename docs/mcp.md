@@ -24695,7 +24695,8 @@ outline and are fitted once. Each near-match lookup for a shape has a work budge
 near-match lookups in an index share a budget of 2 billion. Ranking a glyph by proportion counts as one comparison
 per contour plus one. Comparing its outline with one of up to four others that hash alike counts as one per outline
 element. The last check, of how far a fitted glyph's outline lies from the shape's, is not counted. The search leaves
-out glyphs it has yet to rank or compare when a budget runs out.
+out glyphs it has yet to rank or compare when a budget runs out. The 256 outlines and the 50 million comparisons only
+bound how many of the closest glyphs one lookup tries, so reaching either does not set `truncated`.
 
 The 256 outlines can all belong to other fonts. If a whole shape has near matches only in fonts other than the
 preceding line's font and cannot join that line, Retype searches the main indexes for up to 256 of the closest
@@ -26484,10 +26485,13 @@ cancel) stops the search between files and leaves the document as it was; the fo
 loaded. In the app, Type › Retype and Find Matching Fonts (the Retype panel's button, or `retype.find` run from a
 menu or the command palette) search on a thread of their own: the
 status bar shows "Finding matching fonts…", and a progress window with Cancel (also Esc) opens when the search takes
-longer than 0.4 seconds. Selected images are traced on that thread too, including with `installed: false`.
-Cancel runs `retype.cancelSearch {}` → `{cancelled: n}`, stopping image tracing at its next stage or font search
-before its next file or letter fit, after which Retype changes nothing and the list stays as it was. The search
-fits the installed fonts it finds to the remaining traced letters within the matching limits. Retype and the font list use those fits for the same trace. If the document or its selection changed meanwhile, nothing changes and the status bar says to run it
+longer than 0.4 seconds. Selected images are traced on that thread too, including with `installed: false`, and the
+shapes are matched and the letters that touch or are united are read there.
+Cancel runs `retype.cancelSearch {}` → `{cancelled: n}`, stopping image tracing at its next stage, font search
+before its next file or letter fit, or the reading of letters before its next part, after which Retype changes nothing and the list stays as it was. The search
+fits the installed fonts it finds to the remaining traced letters within the matching limits, and Retype and the font list use those fits for the same trace. When the search is done, Retype runs, or the panel lists the fonts, with the fonts and letters the
+search found, without reading the installed fonts or the letters again. If fonts were added, or the installed fonts
+scanned again, while it ran, the search first runs again. If the document or its selection changed meanwhile, nothing changes and the status bar says to run it
 again. `retype.find {installed: false}` lists the loaded fonts only. The control channel and scripts run the commands
 at once.
 
@@ -26540,16 +26544,16 @@ a rectangle, or a filled circle. The other
 shapes that match a glyph join the word beside them. When no such word is found, any shapes that match a glyph count. The
 reply is `{groups: [{areas: [[x0, y0, x1, y1]], shapes, members, fonts: [{family, style, matched}], more}], shapes,
 truncated, installed}`: the areas are in document points, the largest first, and the group with the largest area comes
-first. `members` tells which shapes are in the group: each shape has a number, from 0. The outlined
-shapes and the letters in the first ink of every selected image are numbered first, in paint order. The letters in the other
-ink of the images come after all of those. Letters of an image
+first. `members` tells which shapes are in the group: each shape has a number, from 0 in paint order, with the letters in an
+image's other ink right after those in its first. Letters of an image
 that touch, and outlined letters united into one contour, count one each in `shapes`, and the shape they make has one number.
 `fonts` ranks the fonts by the shapes of that group alone, the first `count` (1 to 96, default 10) of them. With `area`,
 `[x0, y0, x1, y1]` with x0 < x1 and y0 < y1, the reply has one group: the shapes whose middle lies in the area.
 Of letters that touch or are united, each counts only when its own middle lies in the area too, and none is read when the middle of the
 shape they make lies outside it. The part
 of a placed image in the area is traced at the image's own resolution and with a threshold of its own, so light lettering on a dark
-ground and lettering on a plate with transparent surroundings are read too. A part of more than 67,108,864 pixels is scaled
+ground and lettering on a plate with transparent surroundings are read too. So is the lettering on a dark plate and on a
+light one in the same area, when each holds two or more letters of the other tone. A part of more than 67,108,864 pixels is scaled
 down before it is traced. A letter that the area cuts is read whole when it ends within 16 times the area's shorter side
 of the area, both measured in the image's pixels, and the part of the image that holds it is within the pixel and tracing
 limits; otherwise it is left out or read in part. A letter that goes on past the area on all four sides, as a large X does
@@ -26607,6 +26611,9 @@ document.
   several letters is split within the path limits, and an outlined dot or accent goes with the outlined letter under
   or over it. Letters traced from images are already grouped. Plain shapes, such as a rectangle or a triangle, and
   marks far smaller than the letters are left out.
+- The letters in an image's other ink, such as light text on a dark badge, are compared when `type.retypeScan` without the
+  installed fonts would read them. At least half of the letters in their group match glyphs of the loaded fonts, and one of
+  those is a letter or a digit that is more than a solid shape.
 - A family ranks by the average difference of its closest face. `likeness` is 1 when the letters look the same and 0 at
   the largest difference listed. Families past that difference are not listed.
 - `truncated` is true when the search leaves out shapes past Retype's collection limits, the first 4,096 parts scanned,

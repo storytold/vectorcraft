@@ -377,6 +377,24 @@ fn image_only_retype_cancel_or_stale_inputs_change_nothing() {
     }
 }
 
+/// Letters matched without a font that is available by the time the search ends are matched again on
+/// the search's thread, not on the UI thread.
+#[test]
+fn a_search_runs_again_when_fonts_were_added_meanwhile() {
+    let mut app = image_app();
+    let before = undos(&app);
+    retype_runs::start(&mut app, "type.retype", json!({"installed": false}), false).unwrap();
+    retype_runs::wait_until_done(&mut app);
+    let names = ("Retype Runs Added", "Regular", "Version 1.000", "RetypeRunsAdded-Regular");
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(vectorcraft_text::test_fonts::named_copy(true, names).unwrap()), 1);
+    retype_runs::poll(&mut app);
+    assert!(app.retype_runs.running.is_some(), "the search runs again");
+    assert_eq!(undos(&app), before, "nothing yet");
+    retype_runs::wait(&mut app);
+    assert_eq!(undos(&app), before + 1, "one replacement step: {}", app.ui.status);
+    assert!(has_type(&app));
+}
+
 #[test]
 fn image_only_retype_reports_worker_decode_failure_without_changes() {
     let mut app = image_app();

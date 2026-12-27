@@ -193,17 +193,21 @@ pub(super) fn read_with_near(
     near: Option<&mut Near>,
     faces: impl FnOnce() -> Vec<Arc<FontFace>>,
 ) -> Result<(Vec<Touching>, bool)> {
+    #[cfg(test)]
+    super::reading_starts();
     let (cuts, mut truncated) = read_cuts(s, room, None, near, faces)?;
-    let mut out: Vec<Touching> = cuts
-        .into_iter()
-        .filter_map(|cut| {
-            let letters = cut.best.as_ref().and_then(|r| r.letters(s, &cut.part));
-            truncated |= cut.part.limited && letters.is_none();
-            let letters = letters?;
-            let conversion_face = cut.part.conversion_face(&letters)?;
-            Some(Touching { piece: cut.part.piece, letters, conversion_face })
-        })
-        .collect();
+    let mut out: Vec<Touching> = vec![];
+    for cut in cuts {
+        // Choosing the letters of a cut compares its other cuts again.
+        vectorcraft_doc::cancel::check()?;
+        let letters = cut.best.as_ref().and_then(|r| r.letters(s, &cut.part));
+        truncated |= cut.part.limited && letters.is_none();
+        if let Some(letters) = letters
+            && let Some(conversion_face) = cut.part.conversion_face(&letters)
+        {
+            out.push(Touching { piece: cut.part.piece, letters, conversion_face });
+        }
+    }
     // The letters take places of the pieces a command compares.
     out.sort_by_key(|t| t.piece);
     out.retain(|t| match room.pieces.checked_sub(t.letters.len().saturating_sub(1)) {
@@ -371,6 +375,8 @@ fn read_in(
             }),
             None => reading_of(s, part, &index),
         };
+        // A lookup that reaches its own allowance has tried the glyphs closest in proportion, as one
+        // that reaches its number of outlines has. Only the index's budget leaves shapes unread.
         (reading, index.near_work_is_spent())
     })?;
     if let Some(near) = near {
@@ -1248,6 +1254,7 @@ pub(super) fn separated(pieces: Vec<Piece>, read: Vec<Touching>, area: Option<Re
                 keeps_outline: pc.keeps_outline,
                 image: pc.image,
                 other: pc.other,
+                sampled: None,
             });
             out.from.push(i);
             out.matches.push(Some(letter.matches));

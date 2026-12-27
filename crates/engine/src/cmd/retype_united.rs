@@ -116,6 +116,8 @@ struct Joined {
 /// With `any_paint`, shapes with a stroke and those that keep their outline are read too. `faces`
 /// supplies the fonts, compared [`MAX_FACES`] at a time.
 pub(super) fn read(s: &Search, room: &mut Room, any_paint: bool, faces: impl FnOnce() -> Vec<Arc<FontFace>>) -> Result<(Vec<United>, bool)> {
+    #[cfg(test)]
+    super::reading_starts();
     // A letter cut from its neighbor is never exactly a glyph.
     if s.tolerance.is_nan() || s.tolerance <= 0.0 {
         return Ok((vec![], false));
@@ -203,6 +205,7 @@ fn shapes(s: &Search, any_paint: bool) -> Result<(Vec<Joined>, Vec<Piece>, bool)
             // The ink of one shape is read together, as the letters of one image are.
             image: Some(pc.id),
             other: None,
+            sampled: None,
         }));
         if all.len() > from {
             out.push(Joined { piece, ink: from..all.len() });
