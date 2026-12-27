@@ -209,6 +209,7 @@ impl Exporter<'_> {
             return;
         }
         let passed = link.filter(|_| tagged && n.passes_knockout_through());
+        let clip = n.clipping_path_index();
         for (i, child) in children.iter().enumerate() {
             if let Some(place) = copied {
                 found.places.known.insert((place, child.id));
@@ -219,7 +220,7 @@ impl Exporter<'_> {
                     found.first_members.entry((found.places.root(place), child.id)).or_insert(link);
                 }
             }
-            self.link_node(child, to_page, Place { within, link, copied, clipping_path: clips && i == 0 }, found);
+            self.link_node(child, to_page, Place { within, link, copied, clipping_path: clip == Some(i) }, found);
         }
     }
 
