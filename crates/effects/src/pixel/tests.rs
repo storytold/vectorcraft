@@ -1176,7 +1176,8 @@ fn effects_with_several_narrow_blurs_read_a_pixel_for_each() {
         effect.apply(&mut one, side, side, &coarse);
         effect.apply(&mut other, side, side, &coarse);
         let (a, b) = (at(&one, side, middle, middle), at(&other, side, middle, middle));
-        assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 1), "{id}: {a:?} with the art around it, {b:?} without");
+        let apart = a.iter().zip(b).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+        assert!(apart <= 1, "{id}: {a:?} with the art around it, {b:?} without");
     }
 }
 
