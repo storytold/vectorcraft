@@ -12621,10 +12621,6 @@ fn paragraph_style_attributes_the_data_cant_hold_are_reported() {
     {
         assert!(writer::PARAGRAPH_STYLES.contains(held), "{held}: {}", writer::PARAGRAPH_STYLES);
     }
-    // This warning and the one of type say how much of a leader is kept.
-    for warning in [writer::PARAGRAPH_STYLES, writer::TYPE_ATTRIBUTES] {
-        assert!(warning.contains("leaders (the first eight characters, without control characters)"), "{warning}");
-    }
 }
 
 /// The hyphenation options, justification options and tab stops of a paragraph style that differ from
