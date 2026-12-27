@@ -1130,7 +1130,7 @@ fn set_handle(s: &mut Session, p: &Value) -> Result<Value> {
                 Ok(())
             })
         },
-        |_| at.map(|_| id),
+        |_| Some(id),
     )?;
     ok()
 }
@@ -1272,7 +1272,7 @@ fn link_handle(s: &mut Session, p: &Value, id: NodeId, si: usize, ai: usize, out
                 Ok(())
             })
         },
-        |_| at.map(|_| id),
+        |_| Some(id),
     )?;
     ok()
 }

@@ -28669,8 +28669,8 @@ with `x` and `y` or to `corner`, it shapes both segments that meet there. `at: [
 `moveAnchor` with `handle`, first moves the point there with its handles and the key on it. At the first point of a closed
 spine, `at` moves the start and leaves the end and last key in place. With `at` and `handle: "in"`, the incoming
 handle on the end shares the edited start's handle position. A retracted handle stays on its own point. With
-`handle: "out"` or `convertAnchor`, the end takes the handle offsets of the start. Moving a key moves its end of the
-spine.
+`handle: "out"` or `convertAnchor`, the end takes the handle offsets of the start. An edit that would take the blend past
+the canvas is refused, whether or not the blend is selected. Moving a key moves its end of the spine.
 A geometry effect (Transform, for example) of a blend, or of a group or layer round it, moves the art but not the spine.
 While the blend or one of its keys is selected, a Direct Selection press (`pointer_gesture`) takes a spine point where
 the spine is. Otherwise it takes one of such a blend only where the effect draws the blend frontmost under the pointer,

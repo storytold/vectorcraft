@@ -435,7 +435,7 @@ pub(super) fn convert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
                 Ok(())
             })
         },
-        |_| at.map(|_| id),
+        |_| Some(id),
     )?;
     ok()
 }

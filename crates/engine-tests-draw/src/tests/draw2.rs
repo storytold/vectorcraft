@@ -1849,6 +1849,25 @@ fn anchor_point_tool_click_on_a_handle_retracts_it() {
     assert_eq!(path(&s, id).subpaths[0].anchors[0], smooth);
 }
 
+/// A handle that bends a path past the canvas is refused, on a path that is not selected too.
+#[test]
+fn shaping_an_anchor_of_an_unselected_path_keeps_the_path_within_the_canvas() {
+    let mut s = session();
+    let anchors = json!([{"x": 3_999_900, "y": 0}, {"x": 3_999_900, "y": 100}]);
+    let id = NodeId(s.execute("path.create", &json!({"anchors": anchors})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.none", &json!({})).unwrap();
+    let before = path(&s, id);
+    for (command, params) in [
+        ("path.convertAnchor", json!({"id": id.0, "anchor": 0, "to": "smooth", "x": 4_001_000, "y": 0})),
+        ("path.setHandle", json!({"id": id.0, "anchor": 0, "which": "out", "x": 4_001_000, "y": 0})),
+        ("path.setHandle", json!({"id": id.0, "anchor": 0, "which": "out", "x": 4_001_000, "y": 0, "link": true})),
+    ] {
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains("coordinates out of range"), "{command} {params}: {error}");
+        assert_eq!(path(&s, id), before, "{command} {params}");
+    }
+}
+
 /// Held Space moves an anchor together with the handles the Anchor Point tool has shaped so far, and
 /// the drag shapes them from the moved anchor once it is let go. Released with Space held or after
 /// it, the drag is one undo step.

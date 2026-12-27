@@ -702,6 +702,93 @@ fn converting_the_first_point_of_a_closed_spine_shapes_both_ends() {
     }
 }
 
+/// Held Space moves the first point of a closed spine away from the end that shapes the closing
+/// segment. With the handles of several anchors hidden, both show the handles the drag shapes.
+#[test]
+fn space_dragging_the_first_point_of_a_closed_spine_shows_the_handles_of_both_ends() {
+    use vectorcraft_tools::{Mods, Overlay, PointerEvent, PointerKind};
+
+    let view = ViewInfo { smart_guides: false, snap_to_point: false, snap_to_pixel: false, snap_to_grid: false, ..ViewInfo::default() };
+    let space = Mods { space: true, ..Mods::default() };
+    let mut s = session();
+    s.prefs.show_handles_multiple_anchors = false;
+    let (_, _, g) = blend(&mut s);
+    let spine = id_of(&s.execute("path.create", &json!({"d": "M0 0 L200 0 L100 100 Z"})).unwrap());
+    s.execute("select.set", &json!({"ids": [g.0, spine.0]})).unwrap();
+    s.execute("object.blend.replaceSpine", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    let first = spec(&s, g).spine.unwrap().subpaths[0].anchors[0].p;
+    s.select_tool("anchorPoint", view).unwrap();
+    let handles = |s: &mut Session| -> Vec<Point> {
+        s.overlays(view).into_iter().filter_map(|o| if let Overlay::Handle { p, .. } = o { Some(p) } else { None }).collect()
+    };
+    let near = |got: Vec<Point>, want: &[(f64, f64)]| {
+        assert_eq!(got.len(), want.len(), "{got:?}");
+        for (p, (x, y)) in got.iter().zip(want) {
+            assert!(p.distance(Point::new(first.x + x, first.y + y)) < 1e-6, "{got:?}");
+        }
+    };
+    s.pointer(&PointerEvent::new(PointerKind::Down, first.x, first.y), view).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, first.x + 40.0, first.y - 20.0), view).unwrap();
+    near(handles(&mut s), &[(-40.0, 20.0), (40.0, -20.0)]);
+    s.pointer(&PointerEvent::new(PointerKind::Drag, first.x + 60.0, first.y + 10.0).with_mods(space), view).unwrap();
+    near(handles(&mut s), &[(-20.0, 50.0), (60.0, 10.0), (-40.0, 20.0), (40.0, -20.0)]);
+}
+
+/// Space held from the start of the drag moves the first point of a closed spine alone. The end it
+/// leaves keeps its handles, which the drag has not shaped, and they stay hidden.
+#[test]
+fn moving_the_first_point_of_a_closed_spine_with_space_hides_the_handles_of_the_end_it_leaves() {
+    use vectorcraft_tools::{Mods, Overlay, PointerEvent, PointerKind};
+
+    let view = ViewInfo { smart_guides: false, snap_to_point: false, snap_to_pixel: false, snap_to_grid: false, ..ViewInfo::default() };
+    let space = Mods { space: true, ..Mods::default() };
+    let mut s = session();
+    s.prefs.show_handles_multiple_anchors = false;
+    let (_, _, g) = blend(&mut s);
+    let anchors = json!([{"x": 0, "y": 0, "in": [-50, 20], "out": [50, -20]}, {"x": 200, "y": 0}, {"x": 100, "y": 100}]);
+    let spine = id_of(&s.execute("path.create", &json!({"anchors": anchors, "closed": true})).unwrap());
+    s.execute("select.set", &json!({"ids": [g.0, spine.0]})).unwrap();
+    s.execute("object.blend.replaceSpine", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    let first = spec(&s, g).spine.unwrap().subpaths[0].anchors[0];
+    s.select_tool("anchorPoint", view).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, first.p.x, first.p.y).with_mods(space), view).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, first.p.x + 20.0, first.p.y + 30.0).with_mods(space), view).unwrap();
+    let moved = spec(&s, g).spine.unwrap().subpaths[0].clone();
+    assert!(!moved.closed);
+    assert!(moved.anchors[0].p.distance(Point::new(first.p.x + 20.0, first.p.y + 30.0)) < 1e-9, "{moved:?}");
+    let end = *moved.anchors.last().unwrap();
+    for (got, want) in [(end.p, first.p), (end.h_in, first.h_in), (end.h_out, first.h_out)] {
+        assert!(got.distance(want) < 1e-6, "{end:?}");
+    }
+    let shown: Vec<Point> = s.overlays(view).into_iter().filter_map(|o| if let Overlay::Handle { p, .. } = o { Some(p) } else { None }).collect();
+    assert!(shown.iter().all(|p| p.distance(end.h_in) > 1.0 && p.distance(end.h_out) > 1.0), "{shown:?}");
+}
+
+/// The closing segment of a closed spine takes the incoming handle of the first point, which can
+/// bend it past the canvas. The edit is refused, on a blend that is not selected too.
+#[test]
+fn shaping_the_first_point_of_a_closed_spine_keeps_the_closing_segment_within_the_canvas() {
+    let mut s = session();
+    let (_, _, g) = blend(&mut s);
+    let spine = id_of(&s.execute("path.create", &json!({"d": "M-3999900 0 L-3999800 0 L-3999900 100 Z"})).unwrap());
+    s.execute("select.set", &json!({"ids": [g.0, spine.0]})).unwrap();
+    s.execute("object.blend.replaceSpine", &json!({})).unwrap();
+    let before = spec(&s, g);
+    for selected in [vec![g.0], vec![]] {
+        s.execute("select.set", &json!({"ids": selected})).unwrap();
+        for (command, params) in [
+            ("object.blend.spine.convertAnchor", json!({"id": g.0, "anchor": 0, "to": "smooth", "x": -3_998_900, "y": 0})),
+            ("object.blend.spine.moveAnchor", json!({"id": g.0, "anchor": 0, "handle": "in", "x": -4_000_900, "y": 0})),
+        ] {
+            let error = s.execute(command, &params).unwrap_err().to_string();
+            assert!(error.contains("coordinates out of range"), "{command}, selected {selected:?}: {error}");
+            assert_eq!(spec(&s, g), before, "{command}, selected {selected:?}");
+        }
+    }
+}
+
 #[test]
 fn moving_the_first_spine_points_incoming_handle_with_at_shapes_the_closing_segment() {
     let at = Point::new(20.0, 30.0);

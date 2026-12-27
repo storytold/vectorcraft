@@ -355,7 +355,7 @@ fn end_to_join(cx: &ToolContext, p: Point, tol: f64, drawn: (NodeId, usize)) -> 
 }
 
 /// The last anchor of `id`'s subpath: (subpath, anchor).
-pub(crate) fn last_anchor(cx: &ToolContext, id: NodeId, subpath: Option<usize>) -> Option<(usize, usize)> {
+fn last_anchor(cx: &ToolContext, id: NodeId, subpath: Option<usize>) -> Option<(usize, usize)> {
     let pd = cx.doc.node(id)?.path_data()?;
     let si = match subpath {
         Some(si) if si < pd.subpaths.len() => si,
@@ -363,6 +363,15 @@ pub(crate) fn last_anchor(cx: &ToolContext, id: NodeId, subpath: Option<usize>) 
     };
     let ai = pd.subpaths.get(si)?.anchors.len().checked_sub(1)?;
     Some((si, ai))
+}
+
+/// The anchor a drag is adding to `id`'s subpath. None while the preview that adds it is not applied
+/// (Real-time Drawing and Editing off, or an edit refused): the last anchor is then the one the new
+/// segment starts from, as the document held it when the drag began.
+pub(crate) fn placed_anchor(cx: &ToolContext, id: NodeId, subpath: Option<usize>) -> Option<(NodeId, usize, usize)> {
+    let (si, ai) = last_anchor(cx, id, subpath)?;
+    let before = cx.interaction_doc?.node(id)?.path_data()?.subpaths.get(si)?;
+    (ai >= before.anchors.len()).then_some((id, si, ai))
 }
 
 /// Return the endpoint if the Pen selected it when appending an anchor.
@@ -781,7 +790,7 @@ impl Tool for PenTool {
         let shaped = match (self.handle, self.drag) {
             (Some((id, si, ai, _)), _) => Some((id, si, ai)),
             (None, Some(Place { path: Some(id), subpath: Some(si), closing: true, .. })) => Some((id, si, 0)),
-            (None, Some(Place { path: Some(id), subpath, closing: false, .. })) => last_anchor(cx, id, subpath).map(|(si, ai)| (id, si, ai)),
+            (None, Some(Place { path: Some(id), subpath, closing: false, .. })) => placed_anchor(cx, id, subpath),
             _ => None,
         };
         if let Some((id, si, ai)) = shaped.filter(|_| self.dragged) {

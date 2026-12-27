@@ -857,11 +857,13 @@ impl AnchorTool {
     fn spine_overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         let mut out = vec![];
         for (id, path) in crate::direct::selected_spines(cx) {
-            let Some(anchors) = path.subpaths.first().map(|sp| &sp.anchors) else { continue };
+            let Some(sp) = path.subpaths.first() else { continue };
+            let anchors = &sp.anchors;
             let one = !cx.handles_multiple && anchors.len() > 1;
             let converted = if one { self.converted_spine_point(id, anchors.len()) } else { None };
+            let copy = if converted == Some(0) { self.closing_copy(sp) } else { None };
             let color = cx.doc.layer_color(id);
-            for (_, a) in anchors.iter().enumerate().filter(|(ai, _)| !one || converted == Some(*ai)) {
+            for (_, a) in anchors.iter().enumerate().filter(|(ai, _)| !one || converted == Some(*ai) || copy == Some(*ai)) {
                 for h in [a.h_in, a.h_out].into_iter().filter(|h| h.distance(a.p) > 1e-6) {
                     out.push(Overlay::Line { a: a.p, b: h, color, dashed: false });
                     out.push(Overlay::Handle { p: h, color });
@@ -869,6 +871,15 @@ impl AnchorTool {
             }
         }
         out
+    }
+
+    /// The end of the spine `sp` that a drag on its first point shapes too: the first change to a
+    /// closed spine opens it there, with a copy of the point at the end whose handles shape the
+    /// closing segment. None while the two lie at one place, and before the drag has shaped them.
+    fn closing_copy(&self, sp: &SubPath) -> Option<usize> {
+        let opened = !sp.closed && self.spine_pin.as_ref().is_some_and(|pin| pin.displayed.closed);
+        let apart = sp.anchors.first()?.p.distance(sp.anchors.last()?.p) > 1e-6;
+        sp.anchors.len().checked_sub(1).filter(|_| self.space.shaped && opened && apart)
     }
 
     /// Where the point of blend `id`'s spine that a drag converts is among the `count` points shown:
@@ -883,7 +894,7 @@ impl AnchorTool {
     /// How the first change to the spine of blend `id` numbers its points.
     fn spine_pin(cx: &ToolContext, id: NodeId) -> Option<vectorcraft_doc::blend::EditableSpine> {
         let vectorcraft_doc::NodeKind::Blend { children, spec } = &cx.doc.node(id)?.kind else { return None };
-        vectorcraft_doc::blend::pin_spine_for_edit(children, spec).filter(|pin| !pin.splits.is_empty())
+        vectorcraft_doc::blend::pin_spine_for_edit(children, spec)
     }
 
     /// The press on an anchor (or a selected blend's spine point) with Shift held moves it
