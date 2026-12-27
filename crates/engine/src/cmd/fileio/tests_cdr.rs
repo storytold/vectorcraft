@@ -103,6 +103,7 @@ fn text_opens_as_point_and_area_type() {
         let path = dir.join(format!("drawing-{version}.cdr"));
         std::fs::write(&path, &bytes).unwrap();
         let mut s = Session::new();
+        // test-lint: allow shared-state the one font file cannot be read, so the fonts stay as they are
         let opened = s.execute("document.open", &json!({"path": path, "loadDocumentFonts": true})).unwrap();
         assert!(opened["warnings"].to_string().contains("broken.ttf wasn't loaded"), "{version}: {opened}");
         assert!(s.doc().unwrap().import_losses.is_empty(), "{version}: {opened}");
