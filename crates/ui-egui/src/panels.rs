@@ -1874,20 +1874,14 @@ fn dropper_button(app: &VectorcraftApp, ui: &mut Ui, tip: &str) -> bool {
 /// first, for the pick to recolor it. When it can't be selected, as a stop of a picked part of a symbol instance's art
 /// can't, the status line says why and no pick is armed.
 fn sample_into(app: &mut VectorcraftApp, target: &color::Target) {
-    let (option, select) = match target {
-        color::Target::Stop { index, .. } => ("stop", (app.session.selected_stop() != Some(*index)).then_some(("gradient.selectStop", *index))),
+    match target {
+        color::Target::Stop { index, .. } => gradient::sample_stop(app, *index),
         color::Target::Point { index, .. } => {
-            ("freeformPoint", (app.session.selected_freeform_point() != Some(*index)).then_some(("paint.freeform.selectPoint", *index)))
+            let select = (app.session.selected_freeform_point() != Some(*index)).then(|| ("paint.freeform.selectPoint", json!({ "index": index })));
+            gradient::arm_eyedropper(app, "freeformPoint", select);
         }
-        color::Target::Paint(..) => ("paint", None),
-    };
-    if let Some((cmd, index)) = select
-        && let Err(error) = app.run(cmd, json!({ "index": index }))
-    {
-        app.status(error);
-        return;
+        color::Target::Paint(..) => gradient::arm_eyedropper(app, "paint", None),
     }
-    gradient::arm_eyedropper(app, option);
 }
 
 /// The largest size a popover body has taken, with an option to let its height settle again.

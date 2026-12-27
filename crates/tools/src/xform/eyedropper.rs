@@ -38,7 +38,8 @@
 //!
 //! The eyedropper of a Fill or Stroke popover sets the `paint` option (the tool to return to): the next
 //! click on art samples the color under the cursor into the active fill or stroke (`paint.sampleColor`),
-//! also with Shift or Alt held, and switches back to that tool.
+//! also with Shift or Alt held, and switches back to that tool. While the Color Mixer view edits a
+//! gradient stop or a freeform point, the popover's eyedropper sets `stop` or `freeformPoint` instead.
 //!
 //! Gradient mesh points picked with the Mesh tool, Direct Selection or the Lasso before switching
 //! to the Eyedropper stay picked (its `meshPoints` option), and go back to one of those tools
@@ -2189,15 +2190,15 @@ mod tests {
         assert_eq!(t.returns_to(), None);
     }
 
-    /// Armed with `paint`, one click samples the color alone into the active paint, also with Alt held, and switches
-    /// back; a click where no art shows, and Escape, sample nothing.
+    /// Armed with `paint`, one click samples the color alone into the active paint, also with Shift or Alt held,
+    /// and switches back. A click where no art shows, and Escape, sample nothing.
     #[test]
     fn the_paint_option_samples_one_color_then_switches_back() {
         let (d, id) = doc_with_rect();
         let (s, p) = (Selection::default(), paint());
         let cx = cx(&d, &s, &p);
         let mut t = EyedropperTool::default();
-        for mods in [Mods::default(), Mods { alt: true, ..Mods::default() }] {
+        for mods in [Mods::default(), Mods { alt: true, ..Mods::default() }, Mods { shift: true, ..Mods::default() }] {
             t.set_option("paint", &json!("rectangle"));
             assert_eq!(t.returns_to(), Some("rectangle"));
             assert_eq!(t.hover_object(&cx, Point::new(100.0, 150.0), mods).map(|h| h.id), Some(id));

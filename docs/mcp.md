@@ -14584,8 +14584,10 @@ or for a fill while gradient mesh points are picked. An Alt-click or an armed pi
 With the option `paint` set to the id of a tool (`tool.select {tool: "eyedropper"}`, then
 `tool.setOption {tool: "eyedropper", values: {paint: "selection"}}`), the next click on art samples only the color there
 into the active fill or stroke through `paint.sampleColor {color}`, also with Shift or Alt held, and switches to that
-tool. A Cmd/Ctrl-click still uses the selection tool and leaves the pick armed. Escape switches to the tool without sampling. `stop`, `freeformPoint` and `paint` disarm one another: the last one set
-takes the click. The eyedroppers of the Fill and Stroke chips' popover and of the Appearance panel's swatches set `paint`.
+tool. A Cmd/Ctrl-click still uses the selection tool and leaves the pick armed. Escape switches to the tool without
+sampling. `stop`, `freeformPoint` and `paint` disarm one another: the last one set takes the click. The eyedroppers of the Fill and Stroke chips' popover and of the Appearance panel's swatches set `paint`.
+While the Color Mixer view edits a gradient stop or a freeform point, the popover's eyedropper sets `stop` or
+`freeformPoint` instead.
 The Eyedropper converts gray and RGB pixels with a usable embedded ICC profile to sRGB before averaging them.
 Color sampling of solid path fills and strokes combines paint opacity with the artwork beneath,
 for both native and placed art. CMYK samples combine ink amounts. In preview, translucent fills use their generated

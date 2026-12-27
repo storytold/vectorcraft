@@ -222,6 +222,21 @@ fn the_popover_eyedropper_samples_into_its_paint() {
     }
 }
 
+#[test]
+fn the_popover_eyedropper_reports_a_failed_tool_choice_without_arming() {
+    let mut app = source_and_target(json!({"color": "#336699"}));
+    app.select_tool("eyedropper");
+    let mut panel = Panel::new(app, chips_and_color_panel);
+    panel.click_role("Fill", Role::COLOR_WELL);
+    let error = "no eyedropper switch";
+    panel.app().fail_next_tool_choice = Some(error.into());
+    panel.click("Eyedropper: click the art to sample the fill's color");
+    let app = panel.app();
+    assert_eq!(app.session.tool_id(), "eyedropper");
+    assert!(app.session.tool_options().get("paint").is_none());
+    assert_eq!(app.ui.status, error);
+}
+
 /// The swatches a row of the Appearance panel opens have the same eyedropper, for that row alone.
 #[test]
 fn the_appearance_swatches_eyedropper_samples_into_its_row() {
@@ -283,6 +298,18 @@ fn the_appearance_swatches_eyedropper_samples_into_its_row() {
     assert!(!panel.shows(FILL), "no eyedropper for the fill row while characters are highlighted");
 }
 
+#[test]
+fn the_appearance_fill_swatches_hide_the_eyedropper_for_different_stacks() {
+    let mut app = source_and_target(json!({"color": "#cc2211"}));
+    app.run("appearance.addFill", json!({})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let mut panel = Panel::new(app, panels::appearance::show);
+    assert!(panel.shows("Mixed Appearances"));
+    panel.click_role("Fill swatch", Role::COLOR_WELL);
+    assert!(matches!(panel.app().ui.appearance_panel.swatches_for, Some(panels::appearance::RowKey::Item(_))));
+    assert!(!panel.shows("Eyedropper: click the art to sample the fill's color"));
+}
+
 /// On a gradient the Color Mixer edits a stop, and its eyedropper samples into that stop; the Swatches view's replaces
 /// the whole fill, as a swatch does, and the Gradient view keeps to the eyedropper of its stop row.
 #[test]
@@ -310,6 +337,27 @@ fn the_mixers_eyedropper_samples_into_the_gradient_stop_it_edits() {
     panel.click(fill_dropper);
     click_art(&mut panel.app(), 225.0, 225.0);
     assert!(matches!(panel.app().session.proxy_paints().0, vectorcraft_color::Paint::Solid { .. }), "the whole fill is replaced");
+}
+
+#[test]
+fn the_mixers_eyedropper_samples_into_the_selected_freeform_point() {
+    let mut app = source_and_target(json!({"color": "#336699"}));
+    let source = app.session.doc().unwrap().doc.layers[0].children().unwrap()[0].appearance.fill_paint().color().unwrap();
+    app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+    app.run("paint.freeform.addPoint", json!({"at": [35, 35], "color": "#0000ff"})).unwrap();
+    let index = app.session.selected_freeform_point().unwrap();
+    assert!(index > 0);
+    let mut expected = app.session.proxy_freeform(false).unwrap().0.points;
+    assert_ne!(expected[index].color, source);
+    expected[index].color = source;
+
+    let mut panel = Panel::new(app, chips_and_color_panel);
+    open_mixer(&mut panel, "Fill");
+    panel.click("Eyedropper: click the art to sample the point's colour");
+    click_art(&mut panel.app(), 225.0, 225.0);
+    let app = panel.app();
+    assert_eq!(app.session.proxy_freeform(false).unwrap().0.points, expected);
+    assert_eq!(app.session.tool_id(), "selection");
 }
 
 #[test]
