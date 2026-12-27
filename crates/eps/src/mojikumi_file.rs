@@ -206,8 +206,9 @@ pub fn write_file(sets: &[MojikumiSet]) -> Result<(Vec<u8>, Vec<String>), String
         }
         if set.pairs().any(|(before, after)| {
             let base = set.base.full_spacing(before, after);
-            let [minimum, _, maximum] = thousandths(base);
-            minimum < maximum && !spreads(before, after) && set.spacing(before, after) == Some(base)
+            let range = base.ems();
+            !spreads(before, after)
+                && set.spacing(before, after).is_some_and(|rule| rule.ems() == range && (range[0] == range[2] || rule.priority() == base.priority()))
         }) {
             warnings.push(format!("{}: a rule that repeats the spacing of the set's base is written as the base's", set.name));
         }
@@ -426,6 +427,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn every_mjk_preset_round_trips_with_the_same_base_spacing() {
+        let classes = [
+            LineStart,
+            OpeningBracket,
+            ClosingBracket,
+            FullStop,
+            Comma,
+            MiddleDot,
+            Hiragana,
+            Katakana,
+            Ideographic,
+            WesternLetter,
+            WesternDigit,
+            WordSpace,
+            LineEnd,
+        ];
+        for base in [
+            Mojikumi::YakumonoHankaku,
+            Mojikumi::None,
+            Mojikumi::LineEndHalf,
+            Mojikumi::GyomatsuYakumonoHankaku,
+            Mojikumi::GyomatsuYakumonoZenkaku,
+            Mojikumi::YakumonoZenkaku,
+            Mojikumi::GyomatsuYakumonoZenkakuOrHankaku,
+            Mojikumi::TsumeGumi,
+            Mojikumi::BetaGumi,
+        ] {
+            let set = MojikumiSet::new("Editorial".into(), base);
+            let read = back(&set);
+            for before in classes {
+                for after in classes {
+                    assert_eq!(read.base.full_spacing(before, after).ems(), base.full_spacing(before, after).ems(), "{base:?} {before:?} {after:?}");
+                }
+            }
+            if matches!(base, Mojikumi::LineEndHalf | Mojikumi::GyomatsuYakumonoHankaku) {
+                assert_eq!(read, set);
+            }
+        }
+    }
+
     /// The marks of a preset that spaces by their own width are written with that width.
     #[test]
     fn a_preset_without_ranges_is_written_with_the_width_of_its_marks() {
@@ -459,15 +501,21 @@ mod tests {
     }
 
     #[test]
-    fn adjustable_rules_that_repeat_the_base_are_reported_once() {
+    fn rules_that_repeat_the_base_are_reported_once() {
         let mut set = MojikumiSet::new("Editorial".into(), Mojikumi::BetaGumi);
         let different_priority = rule(0, 500, 500, 2);
         set.set_spacing(Comma, LineEnd, different_priority);
-        set.set_spacing(LineStart, OpeningBracket, set.base.full_spacing(LineStart, OpeningBracket));
         let (bytes, warnings) = write_file(std::slice::from_ref(&set)).unwrap();
         assert!(warnings.is_empty());
         assert_eq!(read_file(&bytes).unwrap().sets[0].spacing(Comma, LineEnd), Some(different_priority));
 
+        for priority in [0, 99] {
+            set.set_spacing(LineStart, OpeningBracket, rule(0, 0, 0, priority));
+            let (bytes, warnings) = write_file(std::slice::from_ref(&set)).unwrap();
+            assert_eq!(warnings, ["Editorial: a rule that repeats the spacing of the set's base is written as the base's"]);
+            assert_eq!(read_file(&bytes).unwrap().sets[0].spacing(LineStart, OpeningBracket), None);
+        }
+        set.remove_spacing(LineStart, OpeningBracket);
         for before in [Comma, ClosingBracket] {
             set.set_spacing(before, LineEnd, set.base.full_spacing(before, LineEnd));
         }

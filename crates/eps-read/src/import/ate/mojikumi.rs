@@ -51,7 +51,7 @@ const SAMPLES: [(MojikumiClass, char); 11] = [
 const SYMBOLS: [char; 4] = ['？', '…', '￥', '％'];
 const FULL_WIDTH_DIGIT: char = '０';
 
-/// The presets a set can be based on, the first of them where several fit.
+/// The presets a set can be based on, in tie-breaking order.
 const BASES: [Mojikumi; 9] = [
     Mojikumi::YakumonoHankaku,
     Mojikumi::None,
@@ -137,16 +137,33 @@ pub fn read_file(bytes: &[u8]) -> Result<MojikumiFile, String> {
         let codes = members.get("CodeToClass").and_then(|at| whole(at, 0, u16::MAX)).and_then(|at| classes.get(usize::from(at))).ok_or(DAMAGED)?;
         let gaps = members.get("Table").and_then(|table| table.get("DataArray")).and_then(|array| array.get("SparseArray")).ok_or(DAMAGED)?;
         let table = read_table(gaps)?;
-        let exact_base = BASES.into_iter().find(|base| spaces_symbols(*base, codes, &table, true));
-        let base = exact_base.or_else(|| BASES.into_iter().find(|base| spaces_symbols(*base, codes, &table, false)));
+        let mut best = None;
+        for base in BASES {
+            let range_only = !spaces_symbols(base, codes, &table, true);
+            if range_only && !spaces_symbols(base, codes, &table, false) {
+                continue;
+            }
+            let set = made_set(name, base, &codes.kinds, &table)?;
+            let rank = (range_only, set.pairs().count());
+            if best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
+                best = Some((rank, set));
+            }
+            if rank == (false, 0) {
+                break;
+            }
+        }
+        let (set, exact) = match best {
+            Some(((range_only, _), set)) => (set, !range_only),
+            None => (made_set(name, Mojikumi::YakumonoHankaku, &codes.kinds, &table)?, false),
+        };
         let left_out = [
             (paragraph_start_differs(&table), "the space at the start of a paragraph's first line was left out"),
             (small_kana_differ(codes, &table), "small kana take the spacing of hiragana"),
-            (exact_base.is_none(), "symbols and full-width digits take the spacing of the set's base"),
+            (!exact, "symbols and full-width digits take the spacing of the set's base"),
             (table.values().any(|gap| gap.split), "the space of a pair whose two sides have different priorities takes the first one"),
         ];
         out.warnings.extend(left_out.into_iter().filter(|(found, _)| *found).map(|(_, what)| format!("{name}: {what}")));
-        out.sets.push(made_set(name, base.unwrap_or(Mojikumi::YakumonoHankaku), &codes.kinds, &table)?);
+        out.sets.push(set);
     }
     Ok(out)
 }
@@ -435,7 +452,8 @@ mod tests {
         let half = [after_comma(".5 .5 .5"), row(2, 8, "/B << /R [ .5 .5 .5 ] >>"), row(8, 1, "/A << /R [ .5 .5 .5 ] >>")].concat();
         let read = read_file(&file_with(leaders, &["", &half, &after_comma(".3 .3 .3")])).unwrap();
         assert_eq!(read.warnings, ["Set 2: symbols and full-width digits take the spacing of the set's base"]);
-        assert_eq!([0, 1, 2].map(|at| read.sets[at].base), [Mojikumi::YakumonoHankaku, Mojikumi::None, Mojikumi::YakumonoHankaku]);
+        assert_eq!([0, 2].map(|at| read.sets[at].base), [Mojikumi::YakumonoHankaku; 2]);
+        assert_eq!(read.sets[1].base.full_spacing(Comma, Ideographic).ems(), [0.5; 3], "the space of a leader after a comma");
         assert_eq!(read.sets[1].full_spacing(Comma, Ideographic).ems(), [0.0; 3], "the table leaves the pair out");
     }
 

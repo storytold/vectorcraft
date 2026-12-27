@@ -25957,20 +25957,23 @@ styles that use an edited set take its new rules and name, and those that use a 
 A pair without a rule is written with the space that `base` gives it. An `.mjk` file has no class for katakana, so they
 take the spacing of ideographs, and small kana take that of hiragana. Its class for spaces holds the ideographic space
 only, and it numbers ten priorities. `warnings` names each set with rules that this changes. Export also warns when
-adjustable rules that match the base are dropped or renumbering turns inherited gaps into rules.
+rules that match the base are dropped or renumbering turns inherited gaps into rules.
 
 `type.mojikumiSets.import {path | dataBase64, apply?}` reads up to 256 sets from an `.mjk` file of up to 4 MB and returns
 `{sets, imported: [name], warnings}`. The sets join the document as one undo step. With `apply: false`, import only
-returns the sets. A set whose name is taken gets a number after its name. An existing set with the same name or its
-numbered import name, the same base, and equivalent spacing is reused. Only adjustable gaps compare priority. Pairs of
-Japanese characters also compare whether each set has a rule for the pair. Symbols (such as …, ？ and ％) and full-width
-digits take their spacing from `base`. Import picks the first preset that matches their ranges and adjustable priorities,
-then falls back to the first preset with matching ranges or to `yakumonoHankaku` if none matches. Pairs that match the
-base's spacing and, for adjustable gaps, its priority inherit the base behavior. Pairs of Japanese characters use their
-default justification when the file lets them open by up to an em after all other pairs. `imported` names the sets added.
+returns the sets. Import compares names in lowercase. An existing set with the same name or its numbered import name,
+the same base, and equivalent spacing is reused, with the same name preferred. A new set whose name is taken gets a
+number after its name. Only adjustable gaps compare priority. Pairs of Japanese characters also compare whether each set
+has a rule for the pair. Symbols (such as …, ？ and ％) and full-width digits take their spacing from `base`. Import
+prefers presets that match their ranges and adjustable priorities, then presets with matching ranges. Among equally
+matching presets, it picks the one that needs the fewest rules. If none matches, it uses `yakumonoHankaku`. Pairs that
+match the base's spacing and, for adjustable gaps, its priority inherit the base behavior. Pairs of Japanese characters
+use their default justification when the file lets them open by up to an em after all other pairs. `imported` names the
+sets added.
 `warnings` reports range or adjustable priority differences at paragraph starts, separate small-kana spacing, symbol or
-full-width digit spacing without an exact preset match, and different priorities for the two sides of a pair. Opening an
-`.mjk` file imports it.
+full-width digit spacing without an exact preset match, and different priorities for the two sides of a pair. A justified
+line can open a gap next to a symbol that the file keeps closed, and import does not report it. File Open and file drops
+import `.mjk` files and enforce the same 4 MB limit.
 
 `text.setFormat {mojikumi: name}` chooses a custom set by name. This name, `from` and the names of the sets are compared in
 lowercase: `editorial` finds `Editorial`, but `STRASSE` does not find `Straße`. The Paragraph panel's Mojikumi Set lists

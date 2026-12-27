@@ -180,10 +180,13 @@ mod tests {
         let mut own = vec![named(&long, Mojikumi::None), named("Book 2", Mojikumi::TsumeGumi)];
         let sets = [named(&long, Mojikumi::TsumeGumi), named("Book", Mojikumi::TsumeGumi)];
         for _ in 0..2 {
-            add_file_sets(&mut own, &sets, |_| false);
+            assert_eq!(add_file_sets(&mut own, &sets, |_| false), [2, 3]);
             let names: Vec<&str> = own.iter().map(|set| set.name.as_str()).collect();
             assert_eq!(names, [long.as_str(), "Book 2", &format!("{} 2", "a".repeat(123)), "Book"]);
         }
+        assert_eq!(add_file_sets(&mut own, &[named("book", Mojikumi::TsumeGumi)], |_| false), [3]);
+        assert_eq!(own.len(), 4);
+        assert_eq!(own[3].name, "Book");
     }
 
     /// A refused import or export changes no set and writes no file.

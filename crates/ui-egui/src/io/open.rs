@@ -1,3 +1,4 @@
+use vectorcraft_engine::cmd::mojikumi_sets;
 use vectorcraft_engine::cmd::plugin::InstallApproval;
 use vectorcraft_plugins::permissions;
 pub(crate) use vectorcraft_ui_dialogs::io::open::EXPORT_PRESETS;
@@ -55,6 +56,9 @@ fn open_bytes_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Opt
         return dialogs::tracing_presets::open_file(app, bytes).map(|_| Value::Null);
     }
     if let Some(OpensAs::Presets { import, what }) = opens {
+        if import == mojikumi_sets::IMPORT && bytes.len() > mojikumi_sets::MAX_FILE_BYTES {
+            return Err(tl!("the file is larger than 4 MB").into());
+        }
         import_presets(app, import, what, serde_json::json!({"dataBase64": vectorcraft_format::base64_encode(bytes)}))?;
         return Ok(Value::Null);
     }
@@ -143,7 +147,7 @@ pub fn opens_as(name: &str) -> Option<OpensAs> {
         (vectorcraft_engine::cmd::TRACE_PRESET_EXTS, "imageTrace.presets.import", "tracing presets"),
         (fileio::SCREEN_EXPORT_PRESET_EXTS, "document.exportPresets.import", EXPORT_PRESETS),
         (vectorcraft_engine::cmd::compositefonts::EXTS, "type.compositeFonts.import", "composite fonts"),
-        (vectorcraft_engine::cmd::mojikumi_sets::EXTS, vectorcraft_engine::cmd::mojikumi_sets::IMPORT, "Mojikumi sets"),
+        (mojikumi_sets::EXTS, mojikumi_sets::IMPORT, "Mojikumi sets"),
     ];
     if vectorcraft_engine::cmd::plugin::EXTS.contains(&ext.as_str()) {
         Some(OpensAs::Plugin)
@@ -1134,8 +1138,8 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
         return Ok(Value::Null);
     }
     // An `.mjk` file is read by its import command, up to its size limit.
-    if let Some(OpensAs::Presets { import: vectorcraft_engine::cmd::mojikumi_sets::IMPORT, what }) = opens_as(path) {
-        import_presets(app, vectorcraft_engine::cmd::mojikumi_sets::IMPORT, what, json!({ "path": path }))?;
+    if let Some(OpensAs::Presets { import: mojikumi_sets::IMPORT, what }) = opens_as(path) {
+        import_presets(app, mojikumi_sets::IMPORT, what, json!({ "path": path }))?;
         note_recent(app, path);
         return Ok(Value::Null);
     }

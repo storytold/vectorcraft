@@ -229,6 +229,16 @@ fn opening_an_mjk_file_adds_its_sets_once() {
     assert_eq!(doc_sets(&app).len(), 2);
 }
 
+#[test]
+fn opening_oversized_mjk_bytes_leaves_the_sets_alone() {
+    let mut app = app();
+    let (before, undo) = (doc_sets(&app), steps(&app));
+    let bytes = vec![b' '; MAX_FILE_BYTES + 1];
+    let error = crate::io::open_bytes(&mut app, "large.mjk", &bytes, None).unwrap_err();
+    assert_eq!(error, "the file is larger than 4 MB");
+    assert_eq!((doc_sets(&app), steps(&app)), (before, undo));
+}
+
 /// A name of the document stays taken until OK, sets past the limit are refused as a whole, and spacing still being
 /// typed is not dropped.
 #[test]

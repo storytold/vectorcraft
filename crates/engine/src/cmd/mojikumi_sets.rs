@@ -122,10 +122,11 @@ pub fn add_file_sets(own: &mut Vec<MojikumiSet>, sets: &[MojikumiSet], reserved:
             names_preset(&key) || reserved(&key) || own.iter().any(|other| other.name.to_lowercase() == key)
         };
         let renames = taken(&set.name);
+        let key = set.name.to_lowercase();
         let there = own
             .iter()
-            .enumerate()
-            .position(|(at, other)| (other.name == set.name && other.has_same_spacing(set)) || (renames && at < before && added_before(other, set)));
+            .position(|other| other.name.to_lowercase() == key && other.has_same_spacing(set))
+            .or_else(|| if renames { own.iter().take(before).position(|other| added_before(other, set)) } else { None });
         if let Some(at) = there {
             places.push(at);
             continue;
