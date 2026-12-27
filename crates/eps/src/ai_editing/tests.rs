@@ -10042,6 +10042,42 @@ fn bunri_kinshi_comes_back_with_or_without_a_pair() {
     }
 }
 
+/// Each paragraph's Roman Hanging Punctuation, Kurikaeshi Moji Shori and Single-line or Every-line
+/// Composer come back, and nothing is reported. The Standard and Balanced Composers are reported, and
+/// come back as the Single-line Composer when they break one line at a time, else as the Every-line one.
+#[test]
+fn hanging_repeat_and_composer_settings_come_back_on_each_paragraph() {
+    use vectorcraft_doc::{Composer, ParaStyle};
+    let para = |(roman_hanging, kurikaeshi_moji_shori, composer): (bool, bool, Composer)| ParaStyle {
+        roman_hanging,
+        kurikaeshi_moji_shori,
+        composer,
+        ..ParaStyle::default()
+    };
+    let read = |cases: &[(bool, bool, Composer)]| -> (Vec<_>, Vec<String>) {
+        let paras: Vec<ParaStyle> = cases.iter().copied().map(para).collect();
+        let doc = in_paragraph_styles((200.0, 100.0), &[], &paras);
+        let back = first_type(&read_back(&doc));
+        let settings = back.paragraph_styles().iter().map(|p| (p.roman_hanging, p.kurikaeshi_moji_shori, p.composer)).collect();
+        (settings, export_ai_editing(&doc, &opts()).unwrap().warnings)
+    };
+    let held = [
+        (true, false, Composer::SingleLine),
+        (false, true, Composer::EveryLine),
+        (false, false, Composer::SingleLine),
+        (true, true, Composer::EveryLine),
+    ];
+    assert_eq!(read(&held), (held.to_vec(), vec![]));
+    for (composer, back) in [
+        (Composer::StandardSingleLine, Composer::SingleLine),
+        (Composer::StandardEveryLine, Composer::EveryLine),
+        (Composer::Balanced, Composer::EveryLine),
+    ] {
+        let reported = vec![writer::TYPE_ATTRIBUTES.to_string()];
+        assert_eq!(read(&[(false, false, composer)]), (vec![(false, false, back)], reported), "{composer:?}");
+    }
+}
+
 /// Each paragraph's Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi come back, and
 /// nothing is reported: every value of each, mixed across the paragraphs of one object, Burasagari
 /// and Bunri-Kinshi kept under Kinsoku None. The text document lists the Hard and Soft sets, and
@@ -12589,7 +12625,9 @@ fn paragraph_style_attributes_the_data_cant_hold_are_reported() {
     let stop = |position: f64, align: TabAlign, leader: &str, align_on: char| TabStop { position, align, leader: leader.into(), align_on };
     let single_word = JustificationOptions { single_word: SingleWordJustify::AlignLeft, ..JustificationOptions::default() };
     for (attrs, set) in [
-        (json!({"roman_hanging": true, "left_indent": 7.0, "space_after": 4.0}), json!({"left_indent": 7.0, "space_after": 4.0})),
+        (json!({"korean_line_break_anywhere": true, "left_indent": 7.0, "space_after": 4.0}), json!({"left_indent": 7.0, "space_after": 4.0})),
+        (json!({"composer": "standardSingleLine", "space_after": 4.0}), json!({"composer": "singleLine", "space_after": 4.0})),
+        (json!({"composer": "balanced", "space_after": 4.0}), json!({"composer": "everyLine", "space_after": 4.0})),
         (
             json!({"direction": ParaDirection::LeftToRight, "left_indent": 7.0, "space_after": 4.0}),
             json!({"direction": null, "justify": "Left", "left_indent": 7.0, "space_after": 4.0}),
@@ -12743,6 +12781,10 @@ fn a_paragraph_style_comes_back_setting_only_what_it_sets() {
         ("Hyphenate", json!({"hyphenate": true}), json!({"hyphenate": true})),
         ("Bunri", json!({"bunri_kinshi": true}), json!({"bunri_kinshi": true})),
         ("Burasagari", json!({"burasagari": Burasagari::Forced}), json!({"burasagari": Burasagari::Forced})),
+        same("Hanging", json!({"roman_hanging": true})),
+        same("Repeat", json!({"kurikaeshi_moji_shori": true})),
+        same("Single-line", json!({"composer": "singleLine"})),
+        same("Every-line", json!({"composer": "everyLine"})),
         ("Type", json!({"kinsoku_type": KinsokuShoriType::PushInFirst}), json!({"kinsoku_type": KinsokuShoriType::PushInFirst})),
         ("Kinsoku", json!({"kinsoku": Kinsoku::Soft}), json!({"kinsoku": Kinsoku::Soft, "kinsoku_set": null})),
         ("Mojikumi", json!({"mojikumi": Mojikumi::BetaGumi}), json!({"mojikumi": Mojikumi::BetaGumi, "mojikumi_set": null})),
@@ -13710,7 +13752,7 @@ fn character_attributes_of_paragraph_styles_the_data_cant_hold_are_reported() {
     use serde_json::json;
     for (paragraph, chars, set) in [
         (json!({}), json!({"noBreak": true, "size": 9.0}), json!({"size": 9.0})),
-        (json!({"roman_hanging": true}), json!({"noBreak": true, "size": 9.0}), json!({"size": 9.0})),
+        (json!({"korean_line_break_anywhere": true}), json!({"noBreak": true, "size": 9.0}), json!({"size": 9.0})),
         (json!({}), json!({"size": "large", "tracking": 5.0}), json!({"tracking": 5.0})),
         (json!({}), json!({"size": 1e9}), json!({})),
     ] {

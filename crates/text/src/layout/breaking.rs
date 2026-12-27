@@ -152,7 +152,13 @@ pub(super) struct Pen<'r> {
     /// What is left of the every-line composer's search over the frame's paragraphs (shared by
     /// this pen's copies): see [`super::shaped::Budget`].
     pub(super) search: std::rc::Rc<super::shaped::Budget>,
+    /// The paragraph's lines are the ones its file laid out ([`Pen::keep_lines`]).
+    pub(super) kept_lines: bool,
 }
+
+/// How much of its cap height a line a file laid out in a frame that isn't a rectangle takes across:
+/// the app that writes the files measures the frame from there down to the baseline.
+const KEPT_LINE_HEIGHT: f64 = 0.9;
 
 /// The largest number of steps layout takes to move a line down a frame cell to find room for it:
 /// in a cell taller than this many leads, a step is the cell's height divided by this.
@@ -167,6 +173,16 @@ const FIRST_LINE_SEARCH: usize = 20;
 pub(super) const MAX_TOTAL_STEPS: usize = 10_000_000;
 
 impl Pen<'_> {
+    /// Place the lines from here as a file laid them out (`kept`) or as they are composed: in a shaped
+    /// cell without wrap objects the two are as wide as the frame is across different heights.
+    pub(super) fn keep_lines(&mut self, kept: bool) {
+        if self.kept_lines != kept {
+            self.kept_lines = kept;
+            // The widths it was found by have changed.
+            self.no_room_for = f64::INFINITY;
+        }
+    }
+
     /// Baseline and horizontal span for a line with estimated metrics `est` and indents that starts
     /// with a word `word` wide; `None` = the frame is full (overflow).
     /// In a frame that isn't a rectangle, lines too short for the word are left empty and it moves
@@ -243,7 +259,9 @@ impl Pen<'_> {
                     room > est.asc.max(1.0) && room + EPS >= min
                 };
                 if r.wraps.is_empty() {
-                    match r.span(baseline - est.asc, baseline + est.desc) {
+                    // How far above and below its baseline the line's room is measured.
+                    let (up, down) = if self.kept_lines && !constant { (KEPT_LINE_HEIGHT * est.cap, 0.0) } else { (est.asc, est.desc) };
+                    match r.span(baseline - up, baseline + down) {
                         Some(s) if fits(&s) => return Some((baseline, s.0, s.1, false)),
                         // Too narrow here is too narrow all the way down the cell: next cell.
                         Some(_) if constant => break,
@@ -254,13 +272,13 @@ impl Pen<'_> {
                             // a whole step, and one that narrows upwards keeps it where it was.
                             if self.above.prev.is_none()
                                 && next + est.desc <= r.bottom() + 0.01
-                                && let Some(s) = r.span(next - est.asc, next + est.desc).filter(fits)
+                                && let Some(s) = r.span(next - up, next + down).filter(fits)
                             {
                                 let wide = |m: &(f64, f64)| fits(m) && m.1 - m.0 + EPS >= s.1 - s.0;
                                 let (mut above, mut below, mut at) = (baseline, next, s);
                                 for _ in 0..FIRST_LINE_SEARCH {
                                     let mid = 0.5 * (above + below);
-                                    match r.span(mid - est.asc, mid + est.desc).filter(wide) {
+                                    match r.span(mid - up, mid + down).filter(wide) {
                                         Some(s) => (below, at) = (mid, s),
                                         None => above = mid,
                                     }
@@ -1342,6 +1360,7 @@ fn a_pen_out_of_baseline_steps_finds_no_room() {
         no_room_for: f64::INFINITY,
         steps_left: std::rc::Rc::new(std::cell::Cell::new(steps)),
         search: Default::default(),
+        kept_lines: false,
     };
     assert!(pen(MAX_TOTAL_STEPS).place(est, 0.0, 0.0, 0.0).is_some());
     assert!(pen(0).place(est, 0.0, 0.0, 0.0).is_none());

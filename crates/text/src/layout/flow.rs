@@ -213,8 +213,8 @@ const SOURCE_LINE_RAG: f64 = 1.0 / 6.0;
 /// The breaks of left-to-right paragraph `pr` (glyphs `sg`, the first `marker` its list marker's)
 /// as its file laid it out in `lines`: the glyph each line ends before and whether a hyphen ends
 /// it, as [`compose_para`] gives them. None, so that the paragraph is composed, when the file has no
-/// break in it, a break falls inside a glyph, or the lines don't suit the room there is here: one
-/// runs past it (the type shows in a wider substitute font), or leaves so much of it that its next
+/// break in it (one line where every line is as wide), a break falls inside a glyph, or the lines
+/// don't suit the room there is here: one runs past it (the type shows in a wider substitute font), or leaves so much of it that its next
 /// word would have fit (an object it wraps round in the file is hidden or was moved). A line is as
 /// wide as it is set: a justified one with its spacing closed as far as `flex` lets it, an aligned
 /// one without the tracking after its last character, and each without what hangs outside it
@@ -235,8 +235,16 @@ pub(super) fn source_breaks(
     let kinsoku = KinsokuRules::of(para);
     let mut out: Vec<(usize, bool)> = vec![];
     let mut sim = pen.clone();
+    sim.keep_lines(true);
     let mut placed = true;
-    for (byte, hyphenated) in lines.within(pr.start, pr.end)? {
+    let within = lines.within(pr.start, pr.end);
+    let one = match &within {
+        Some(_) => None,
+        // A paragraph of one line has no break, but where the line goes depends on the frame's shape.
+        None if !constant_width(pen.regions) && lines.one_line(pr.start, pr.end) => Some((pr.end, false)),
+        None => return None,
+    };
+    for (byte, hyphenated) in within.into_iter().flatten().chain(one) {
         let from = out.last().map_or(0, |&(end, _)| end);
         let end = marker + sg.get(marker..)?.partition_point(|g| g.byte < byte);
         if end <= from || sg.get(end).map_or(pr.end, |g| g.byte) != byte {
@@ -403,6 +411,7 @@ pub(super) fn flow(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, reg
         no_room_for: f64::INFINITY,
         steps_left: std::rc::Rc::new(std::cell::Cell::new(super::breaking::MAX_TOTAL_STEPS)),
         search: Default::default(),
+        kept_lines: false,
     };
     let markers = list_markers(t, paras);
     for (pi, pr) in paras.iter().enumerate() {
@@ -601,6 +610,8 @@ fn prepare_paragraph<'a, 'text>(
     };
     let line_end = if custom_pairs.is_some() || end_rules.trims_line_end() { line_ends(end_rules) } else { vec![] };
     let full_line_end = end_rules.with_full_end().map(line_ends).unwrap_or_default();
+    // The paragraph above may have had its file's lines.
+    pen.keep_lines(false);
     let kept = if rtl || continued || cx.vertical || custom_pairs.is_some() || bidi.as_ref().is_some_and(|b| b.has_rtl()) {
         None
     } else {
@@ -609,7 +620,9 @@ fn prepare_paragraph<'a, 'text>(
             super::shaped::Budget::check_source(pen, |pen| source_breaks(lines, &pr, marker, &sg, &line_end, &flex, share, para, pen))
         })
     };
+    let from_file = kept.is_some();
     let composed = kept.or_else(|| compose_para(cx, &sg, &flex, custom_pairs.as_deref(), (&line_end, &full_line_end), para, pen, rtl, continued));
+    pen.keep_lines(from_file);
     // Hyphenation options: the Hyphenation Zone applies with the Single-line Composer, and the
     // Hyphen Limit counts the lines in a row that end with a hyphen.
     let zone = if cx.opts.composer.unwrap_or(para.composer).is_single_line() { para.hyphenation.zone } else { 0.0 };
@@ -718,6 +731,10 @@ fn place_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, context: &mut PlacementC
     // A composed line in a frame whose lines are not all as wide is placed at its own tallest
     // metrics, as the composer placed it (`shaped::Shaped`): its room is the room across its height.
     let composed_line = composed.as_ref().and_then(|lines| lines.get(*para_line)).is_some_and(|&(end, _)| end > *i);
+    if !composed_line {
+        // Past the last line the file laid out, a line is broken and placed as any other.
+        pen.keep_lines(false);
+    }
     let mut est = match composed.as_ref().and_then(|lines| lines.get(*para_line)) {
         Some(&(end, _)) if end > *i && !constant_width(pen.regions) => sg.get(*i..end).and_then(Metrics::max).unwrap_or(est),
         _ => est,

@@ -140,7 +140,7 @@ const CHAR_FEATURES: [Key; 37] = [
 ];
 
 /// The paragraph features the reader looks at.
-const PARA_FEATURES: [Key; 27] = [
+const PARA_FEATURES: [Key; 30] = [
     ("Justification", "0", Kind::Other),
     ("FirstLineIndent", "1", Kind::Other),
     ("StartIndent", "2", Kind::Other),
@@ -159,11 +159,14 @@ const PARA_FEATURES: [Key; 27] = [
     ("LetterSpacing", "18", Kind::Other),
     ("GlyphSpacing", "19", Kind::Other),
     ("SingleWordJustification", "20", Kind::Other),
+    ("Hanging", "21", Kind::Other),
     ("KeepTogether", "23", Kind::Other),
     ("BurasagariType", "24", Kind::Other),
     ("KinsokuOrder", "25", Kind::Other),
+    ("KurikaeshiMojiShori", "26", Kind::Other),
     ("Kinsoku", "27", Kind::Other),
     ("MojiKumiTable", "28", Kind::Other),
+    ("EveryLineComposer", "29", Kind::Other),
     ("TabStops", "30", Kind::TabStops),
     ("DefaultTabWidth", "31", Kind::Other),
     ("DefaultStyle", "32", Kind::CharFeatures),
@@ -382,6 +385,13 @@ mod tests {
              /DocumentObjects << /OriginalNormalParagraphFeatures << /MojiKumiTable 0 /Kinsoku /nil >> >>",
         );
         assert_eq!(numbered(named), parse("/0 << /3 << /0 [ << /0 << /0 (YakumonoHankaku) >> >> ] >> >> /1 << /3 << /28 0 /27 /nil >> >>"));
+    }
+
+    #[test]
+    fn a_paragraphs_hanging_repeat_and_composer_settings_by_name_are_numbered() {
+        let named =
+            parse("/DocumentObjects << /OriginalNormalParagraphFeatures << /Hanging true /KurikaeshiMojiShori false /EveryLineComposer false >> >>");
+        assert_eq!(numbered(named), parse("/1 << /3 << /21 true /26 false /29 false >> >>"));
     }
 
     /// The character attributes a paragraph sheet gives its type have the keys of a character sheet's.

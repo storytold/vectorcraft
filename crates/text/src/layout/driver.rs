@@ -312,14 +312,15 @@ fn ink_ends(text: &str, ends: impl Iterator<Item = usize>) -> Option<Vec<usize>>
     .collect()
 }
 
-/// Area type that keeps the lines its file laid it out in ([`vectorcraft_doc::SourceLines`]) and is
-/// set in the Every-line Composer: takes the Single-line Composer when that finds more of those
-/// breaks, at least half of them, so that the lines an edit doesn't reach stay where they are.
-/// Whether it did. Its wrap objects and fonts must be settled. Type with right-to-left text or a
-/// Mojikumi set of its own is left as it is, as vertical type is: it doesn't keep its file's lines.
+/// Area type that keeps the lines its file laid it out in ([`vectorcraft_doc::SourceLines`]), whose
+/// file gives it no composer, so that it is set in the Every-line one: takes the Single-line
+/// Composer when that finds more of those breaks, at least half of them, so that the lines an edit
+/// doesn't reach stay where they are. Whether it did. Its wrap objects and fonts must be settled.
+/// Type with right-to-left text or a Mojikumi set of its own is left as it is, as vertical type is:
+/// it doesn't keep its file's lines.
 pub fn take_source_composer(db: &FontDb, t: &mut TextObject) -> bool {
     use vectorcraft_doc::{Composer, ParaDirection::RightToLeft};
-    let Some(lines) = t.source_lines_in_use() else { return false };
+    let Some(lines) = t.source_lines_in_use().filter(|lines| lines.composer_unset) else { return false };
     if t.para_styles().any(|p| p.composer != Composer::EveryLine || p.direction == Some(RightToLeft) || p.mojikumi_set.is_some())
         || t.runs.iter().any(|r| r.style.char_direction == Some(RightToLeft) || r.text.contains(super::starts_bidi))
     {
