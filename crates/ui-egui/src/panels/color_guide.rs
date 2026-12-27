@@ -1251,26 +1251,28 @@ mod tests {
     fn plain_swatches_draw_and_drag_what_they_apply() {
         use crate::tests::panel_harness::{Panel, previews_of};
 
-        let ink = Color::cmyk(0.0, 0.0, 0.0, 1.0);
-        assert_ne!(ink.to_hex(), Color::BLACK.to_hex(), "the black ink does not show as the screen's black");
-        let mut app = app();
-        app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
-        let mut panel = Panel::new(app, show);
-        panel.room(egui::vec2(360.0, 900.0)).frame();
-        let shown = previews_of(&mut panel, ink);
-        panel.app().ui.color_guide_plain_colors = false;
-        panel.frame();
-        assert_eq!(previews_of(&mut panel, ink) + 1, shown, "only the Black swatch draws the black ink");
-        panel.app().ui.color_guide_plain_colors = true;
-        panel.frame();
+        cms::with_active(std::sync::Arc::new(cms::Cms::new(&cms::ColorSettings::default()).unwrap()), || {
+            let (ink, paper) = (Color::cmyk(0.0, 0.0, 0.0, 1.0), Color::cmyk(0.0, 0.0, 0.0, 0.0));
+            assert_ne!(ink.to_hex(), Color::BLACK.to_hex(), "the black ink does not show as the screen's black");
+            let mut app = app();
+            app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+            let mut panel = Panel::new(app, show);
+            panel.room(egui::vec2(360.0, 900.0)).frame();
+            let shown = previews_of(&mut panel, ink);
+            panel.app().ui.color_guide_plain_colors = false;
+            panel.frame();
+            assert_eq!(previews_of(&mut panel, ink) + 1, shown, "only the Black swatch draws the black ink");
+            panel.app().ui.color_guide_plain_colors = true;
+            panel.frame();
 
-        for (name, carried) in [("None", Paint::None), ("Black", Paint::solid(ink))] {
-            let from = panel.rect(name).center();
-            panel.drag_hold_between(from, from + egui::vec2(0.0, 300.0));
-            let dragged = craft::ui::runtime::drag::active::<PanelDrag>(panel.ctx()).unwrap_or_else(|| panic!("{name} is dragged"));
-            assert!(matches!(&*dragged, PanelDrag::Paint { paint, .. } if *paint == carried), "{name}: {dragged:?}");
-            panel.release();
-        }
+            for (name, carried) in [("None", Paint::None), ("Black", Paint::solid(ink)), ("White", Paint::solid(paper))] {
+                let from = panel.rect(name).center();
+                panel.drag_hold_between(from, from + egui::vec2(0.0, 300.0));
+                let dragged = craft::ui::runtime::drag::active::<PanelDrag>(panel.ctx()).unwrap_or_else(|| panic!("{name} is dragged"));
+                assert!(matches!(&*dragged, PanelDrag::Paint { paint, .. } if *paint == carried), "{name}: {dragged:?}");
+                panel.release();
+            }
+        });
     }
 
     /// With no document open there is nothing to paint: the guide's base and its None, Black and White swatches are off,
