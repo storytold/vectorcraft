@@ -50,7 +50,9 @@ use crate::panel_drag::PanelDrag;
 
 mod actions;
 mod dnd;
-mod index;
+mod index {
+    pub use vectorcraft_ui_dialogs::panels::swatches::index::*;
+}
 mod libraries;
 
 #[cfg(test)]

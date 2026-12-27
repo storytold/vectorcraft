@@ -1,5 +1,6 @@
 use vectorcraft_engine::cmd::plugin::InstallApproval;
 use vectorcraft_plugins::permissions;
+pub(crate) use vectorcraft_ui_dialogs::io::open::EXPORT_PRESETS;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -116,9 +117,6 @@ pub enum OpensAs {
     /// A 3D material imported into the active document.
     Material,
 }
-
-/// What the status bar calls the presets of an export presets file.
-pub(crate) const EXPORT_PRESETS: &str = "export presets";
 
 /// Run presets command `import` with `p` (the file) and say in the status bar which presets
 /// (`what`) it added → its result.
