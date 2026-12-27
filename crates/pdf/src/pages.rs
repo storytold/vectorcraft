@@ -369,6 +369,18 @@ impl Opened {
         self.pdf.pages().iter().any(|p| states_art(p))
     }
 
+    /// Can an import of the `pages` (0-based; `None`: every page) fail with [`PdfError::PlaceholderOnly`]?
+    /// Each of them then carries the `.ai` form of the editing data and states no box for its art. The
+    /// import also fails only when they hold nothing but text, which this doesn't read.
+    pub fn may_be_placeholder(&self, pages: Option<&[usize]>) -> bool {
+        let all = self.pdf.pages();
+        let notice = |page: &Page<'_>| has_private_data(page) && !states_art(page);
+        match pages {
+            Some(pages) => pages.iter().filter_map(|&n| all.get(n)).all(notice),
+            None => all.iter().all(notice),
+        }
+    }
+
     /// How many pages the PDF has, as [`info`] lists them.
     pub fn page_count(&self) -> usize {
         self.pdf.pages().len()
