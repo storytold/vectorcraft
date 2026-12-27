@@ -1,7 +1,7 @@
 use super::*;
 use craft_geom::{Point, Rect, Shape, shapes};
 use serde_json::json;
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{CharStyle, Effect, NodeId, TextObject};
 
 /// Type tests need glyph outlines, which only the optional craft-fonts build input provides.
@@ -4622,7 +4622,7 @@ fn distorted_repeaters_under_an_effect_share_the_allowance() {
 #[test]
 fn groups_evaluated_before_raster_effects_have_limits_of_their_own() {
     restore_nested((3, 4));
-    let inside = before_raster(|| {
+    let inside = evaluating_before_raster(|| {
         let limits = (nested_counts(), REPEATER_LEFT.get());
         restore_nested((7, 8));
         REPEATER_LEFT.set(Some(1));

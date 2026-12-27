@@ -9,7 +9,7 @@ use vectorcraft_doc::{Document, ImageBlob, Node, NodeId, NodeKind};
 use vectorcraft_render::DecodeFailures;
 
 use super::placed_rasters::PlacedRasters;
-use super::{ShadowCache, Stored, Which};
+use super::{BlendLosses, ShadowCache, Stored, Which};
 
 pub(super) struct FlattenReport {
     pub which: Which,
@@ -43,6 +43,7 @@ pub(super) struct FlattenReport {
     /// Whether the art being looked at keeps its geometry effects live: that of a symbol, and the tiles
     /// of a pattern that nothing drawn uses.
     pub keeps_live: bool,
+    pub blends_lost: BlendLosses,
 }
 
 #[derive(Default)]
@@ -130,6 +131,7 @@ impl FlattenReport {
             svg_previews: None,
             repeaters_left: vectorcraft_doc::live::MAX_GENERATED,
             keeps_live: false,
+            blends_lost: Default::default(),
         }
     }
 
@@ -167,8 +169,17 @@ impl FlattenReport {
     }
 
     pub fn record_svg_previews(&mut self, doc: &Document, source: &Node, images: &[Node]) {
-        let Some(report) = &mut self.svg_previews else { return };
+        let track_blends = matches!(self.which, Which::Pixel { .. }) && !self.blends_lost.is_empty();
+        if self.svg_previews.is_none() && !track_blends {
+            return;
+        }
         let (fallbacks, inputs) = super::super::fonts::rasterized_fallbacks(doc, source);
+        if track_blends && inputs.iter().any(|key| self.blends_lost.contains_key(key)) {
+            for image in images {
+                self.record_blend_loss(doc, image);
+            }
+        }
+        let Some(report) = &mut self.svg_previews else { return };
         let mut sources = PreviewSources {
             keys: fallbacks.images,
             limited: fallbacks.image_read_limit,
@@ -195,6 +206,16 @@ impl FlattenReport {
                 }
             });
         }
+    }
+
+    pub fn record_blend_loss(&mut self, doc: &Document, image: &Node) {
+        image.walk(&mut |n| {
+            if let NodeKind::Image(im) = &n.kind
+                && let Some(blob) = doc.image_blob(im)
+            {
+                self.blends_lost.insert(im.key.clone(), blob.bytes.clone());
+            }
+        });
     }
 
     /// Note that the images in `image` have the resolution their Rasterize effect asks for, so that
@@ -281,6 +302,7 @@ impl FlattenReport {
                 let (requested, achieved) = (self.requested_ppi, r.achieved_ppi);
                 format!("raster effects on object {object}: requested {requested:.1} ppi, achieved {achieved:.1} ppi due to the 64 million pixel cap")
             })
+            .chain((!self.blends_lost.is_empty()).then(|| super::BLENDS_LOST.to_string()))
             .collect()
     }
 }

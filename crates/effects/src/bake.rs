@@ -28,7 +28,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Rect, Vec2};
-use vectorcraft_doc::color::{BlendMode, Paint};
+use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::live::{MAX_HOOK_DEPTH, shows_hidden_members};
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::symbol_overrides;
@@ -2245,9 +2245,7 @@ fn bake_node_inner(d: &mut Document, n: &Node) -> Option<Node> {
     if baking_clipping_path() && matches!(n.kind, NodeKind::SymbolInstance { .. }) {
         return None;
     }
-    // The raster pass evaluates this type's geometry together with its raster effects.
-    let deferred = RASTERIZING_TYPE.with(|f| f.borrow().as_ref().is_some_and(|f| type_rows_need_frame(n) && f(n)));
-    let mut out = if deferred { None } else { bake_object(d, n) };
+    let mut out = bake_object(d, n);
     if let Some(out) = &mut out {
         out.set_clipping_path(n.is_clipping_path());
         keep_intertwine_areas(out, n);
@@ -2266,28 +2264,14 @@ fn bake_node_inner(d: &mut Document, n: &Node) -> Option<Node> {
     Some(out)
 }
 
-/// Whether rasterizing type's appearance rows needs the painted frame as their backdrop.
-pub fn type_rows_need_frame(n: &Node) -> bool {
-    crate::has_type_row_raster(n)
-        && crate::has_painted_type_frame(n)
-        && !crate::below_only_from(n, crate::over_art_without_frame(n))
-        && n.appearance.items.iter().any(|i| {
-            crate::draws(i)
-                && (i.blend() != BlendMode::Normal || i.effects().iter().filter_map(crate::effect_mode).any(|mode| mode != BlendMode::Normal))
-        })
-}
-
 /// Type `n` as a group of its painted frame or path and its characters
-/// ([`Node::separate_type_path`]), each to be prepared on its own. `None` when the rows need the
-/// frame in the raster image, or when a 3D effect of `n` or of its fills and strokes builds art.
-/// A 3D effect builds art from the frame and the characters together, and the Pathfinder effects
-/// of `n` combine its faces. When there are no faces, the group leaves those Pathfinder effects out.
-/// The solid is checked apart from the build that draws it and from the room for its copies
+/// ([`Node::separate_type_path`]), each to be prepared on its own. `None` also when a 3D effect of
+/// `n` or of its fills and strokes builds art: the canvas builds that from the frame and the
+/// characters together, and the Pathfinder effects of `n` combine its faces. When it builds none, the
+/// group leaves those Pathfinder effects out. Type with a 3D effect has its solid built here to find
+/// out, apart from the build that draws it and from the room for its copies
 /// ([`vectorcraft_doc::live::with_copy_room`]).
-pub fn separate_type_path(doc: &Document, n: &Node, rasterizing: bool) -> Option<Node> {
-    if rasterizing && type_rows_need_frame(n) {
-        return None;
-    }
+pub fn separate_type_path(doc: &Document, n: &Node) -> Option<Node> {
     if vectorcraft_doc::live::without_copy_room(|| crate::three_d_bounds_art_in(Some(doc), n)).is_some() {
         return None;
     }
@@ -2492,7 +2476,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         return Some(bake_object(d, &framed).unwrap_or(framed));
     }
     if n.type_path_shape().is_some_and(|shape| needs_bake(&shape))
-        && let Some(group) = separate_type_path(d, n, false)
+        && let Some(group) = separate_type_path(d, n)
     {
         // The frame keeps a 3D effect that is only its own past the effects around the type.
         FACES.set(faces && own_three_d);
@@ -3628,30 +3612,40 @@ pub fn expand_leaf(d: &mut Document, n: &Node, stroke_art: StrokeArt) -> Option<
     Some(m)
 }
 
+/// Does the object that [`expand_leaf`] makes of fill or stroke `item` alone take its blend mode? Not
+/// for one drawn as overprinting, with a white Rasterize or an SVG filter, or whose raster effects all
+/// paint below it.
+pub fn hoists_blend(item: &AppearanceItem) -> bool {
+    let fx = crate::raster_effects(item.effects());
+    let paints_without_input = fx.iter().any(|f| match f {
+        crate::RasterFx::Rasterize(r) => r.white,
+        crate::RasterFx::Pixel(crate::PixelFx::Svg(_)) => true,
+        _ => false,
+    });
+    !item.darkened() && !paints_without_input && (fx.is_empty() || !fx.iter().all(crate::RasterFx::is_below))
+}
+
 /// `p` with the opacity and blend mode of its only fill or stroke as its own (the same look, and a
 /// basic appearance). They stay on a fill or stroke whose raster effects all paint below it, so
 /// its shadows and outer glows can show through its paint. A white Rasterize or an SVG filter also
 /// keeps them on the row, where they apply to the paint supplied to the effect. They stay on one
 /// drawn as overprinting ([`AppearanceItem::darkened`]) too, whose blend mode a 3D effect leaves out.
+/// The opacity also stays on one with other raster effects than a blur or Feather.
 fn hoist_transparency(mut p: Node) -> Node {
     if p.has_default_transparency()
         && let [item] = p.appearance.items.as_mut_slice()
-        && !item.darkened()
+        && hoists_blend(item)
     {
         let fx = crate::raster_effects(item.effects());
-        let paints_without_input = fx.iter().any(|f| match f {
-            crate::RasterFx::Rasterize(r) => r.white,
-            crate::RasterFx::Pixel(crate::PixelFx::Svg(_)) => true,
-            _ => false,
-        });
-        if paints_without_input || (!fx.is_empty() && fx.iter().all(crate::RasterFx::is_below)) {
-            return p;
-        }
         let (opacity, blend) = match item {
             AppearanceItem::Fill(f) => (&mut f.opacity, &mut f.blend),
             AppearanceItem::Stroke(s) => (&mut s.opacity, &mut s.blend),
         };
-        p.opacity = std::mem::replace(opacity, 1.0);
+        // Other effects can paint more than the fill or stroke, such as the white of a Rasterize,
+        // which its opacity does not fade.
+        if fx.iter().all(|fx| matches!(fx, crate::RasterFx::GaussianBlur { .. } | crate::RasterFx::Feather { .. })) {
+            p.opacity = std::mem::replace(opacity, 1.0);
+        }
         p.blend = std::mem::take(blend);
     }
     p
@@ -3992,32 +3986,6 @@ fn bake_appearance_pieces(doc: Option<&Document>, n: &mut Node, outline: Option<
 /// there is nothing to do (export it as is).
 pub fn bake_document(doc: &Document) -> Option<Document> {
     bake(doc, None)
-}
-
-type RasterizingType = Box<dyn Fn(&Node) -> bool>;
-
-thread_local! {
-    static RASTERIZING_TYPE: std::cell::RefCell<Option<RasterizingType>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Bake geometry before flattening raster effects, deferring type that needs its painted frame
-/// when `rasterizing` selects it for an image.
-pub fn bake_document_before_raster(doc: &Document, rasterizing: impl Fn(&Node) -> bool + 'static) -> Option<Document> {
-    before_raster(rasterizing, || bake_document(doc))
-}
-
-/// Run `bake`, which bakes art whose raster effects are flattened next, as
-/// [`bake_document_before_raster`] does a document.
-pub fn before_raster<T>(rasterizing: impl Fn(&Node) -> bool + 'static, bake: impl FnOnce() -> T) -> T {
-    struct RestoreRasterizingType(Option<RasterizingType>);
-    impl Drop for RestoreRasterizingType {
-        fn drop(&mut self) {
-            RASTERIZING_TYPE.with(|f| drop(f.replace(self.0.take())));
-        }
-    }
-
-    let _restore = RestoreRasterizingType(RASTERIZING_TYPE.with(|f| f.replace(Some(Box::new(rasterizing)))));
-    bake()
 }
 
 /// [`bake_document`] for a caller that takes the art of the placed documents that stay from their files

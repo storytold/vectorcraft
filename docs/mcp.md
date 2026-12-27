@@ -14546,7 +14546,14 @@ a group of its fills and strokes stays locked as that group, and the pieces insi
 inner glow replaces an object or a group with an image, the image replaces its copies and members, locked ones included. Geometry effects are baked; raster effects become an embedded image at
 the document's raster effects resolution (shadows and outer glows under the art, showing through its translucent parts,
 and those of a path's, group's or layer's upper fill or stroke over the art it paints on; a blur, feather or inner
-glow replaces the object with the image). When the copies of a live object carry raster effects, listed before the
+glow replaces the object with the image). When a fill or stroke of a path, compound path or type has a blend mode, or
+a shadow or outer glow has one, each fill and stroke becomes an object or an image of its own, so it blends with the
+art behind the object as on the canvas, where the pixels that a blur, feather or Rasterize effect makes of a fill or
+stroke have its blend mode. PDF export does the same. When one image has to hold effects with a blend mode, as for a
+fill with both a Multiply Drop Shadow and a Gaussian Blur, the image does not blend with the art behind it, and the
+result says so in `warning` and the export in its `warnings` list (VectorCraft's own rule). When a Transform effect moves the image
+of a fill's or stroke's Rasterize effect, Expand Appearance also makes one image of a path that has several fills and
+strokes, or a shadow or glow beside that image. When the copies of a live object carry raster effects, listed before the
 Transform effect that makes them, and use resources held only by a placed file, Expand Appearance turns the object, its
 copies, and their raster effects into one image. Inside that image a shadow's or glow's blend mode does not mix with
 the art behind the object, as when a blur makes the object an image. Such resources alone do not make copies without

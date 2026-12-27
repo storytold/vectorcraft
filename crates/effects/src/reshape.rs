@@ -2778,6 +2778,102 @@ fn outlined_type_rows<E>(
     Ok(pieces)
 }
 
+fn type_row_split(appearance: &Appearance) -> (usize, usize) {
+    let (below, above) = appearance.split_contents();
+    let raster = |i: &AppearanceItem| crate::paints(i) && i.effects().iter().any(|e| e.visible && crate::is_raster(&e.id));
+    (below.iter().rposition(raster).map_or(0, |i| i + 1), above.iter().position(raster).unwrap_or(above.len()))
+}
+
+fn type_row_outlines_fit(
+    t: &TextObject,
+    db: &vectorcraft_text::FontDb,
+    layout: &vectorcraft_text::TextLayout,
+    under: &[AppearanceItem],
+    over: &[AppearanceItem],
+) -> bool {
+    let pieces = under.iter().chain(over).filter(|i| crate::paints(i)).count();
+    let bars = vectorcraft_text::decorations(layout, db, t);
+    let elements = layout
+        .glyphs
+        .iter()
+        .chain(&layout.ruby)
+        .map(|g| g.outline.elements().len())
+        .chain(bars.iter().map(|(_, bar)| bar.elements().len()))
+        .fold(0, usize::saturating_add);
+    let copied = elements.saturating_mul(pieces);
+    copied <= crate::distort::MAX_COPY_ANCHORS && vectorcraft_doc::live::copies_fit(copied)
+}
+
+/// Whether separating the type's painted rows fits within the copied outline limit.
+pub fn type_row_split_fits(doc: &Document, n: &Node) -> bool {
+    let NodeKind::Text(t) = &n.kind else { return true };
+    let (below, above) = n.appearance.split_contents();
+    let (from, to) = type_row_split(&n.appearance);
+    if from == 0 && to == above.len() {
+        return true;
+    }
+    let t = doc.inline_resolved(t);
+    let db = vectorcraft_text::FontDb::global();
+    let layout = vectorcraft_text::layout(db, &t);
+    type_row_outlines_fit(&t, db, &layout, &below[..from], &above[to..])
+}
+
+/// Type `n` as a group, under its transparency and object effects, in which each of its own fills and
+/// strokes with raster effects is an object of its own: a path of the whole outline of the type with
+/// that fill or stroke, in its place below or above the characters. The characters stay type, with
+/// the fills and strokes next to them that have no raster effects. A fill or stroke further away is a
+/// path too. `None` for other objects, for type without such a fill or stroke, and for type with a
+/// painted frame or path, perspective or geometry effects that draw, or too many copied outlines.
+pub fn split_type_rows(doc: &mut Document, n: &Node) -> Option<Node> {
+    let NodeKind::Text(t) = &n.kind else { return None };
+    if has_painted_type_frame(n) || n.projection().is_some() || !geometry_effects(n).is_empty() || has_item_geometry(n) {
+        return None;
+    }
+    let painted = with_painted_row_effects(n);
+    let (below, above) = painted.appearance.split_contents();
+    let (from, to) = type_row_split(&painted.appearance);
+    if from == 0 && to == above.len() {
+        return None;
+    }
+    let (under, over) = {
+        let t = doc.inline_resolved(t);
+        let db = vectorcraft_text::FontDb::global();
+        let layout = vectorcraft_text::layout(db, &t);
+        if !type_row_outlines_fit(&t, db, &layout, &below[..from], &above[to..]) {
+            return None;
+        }
+        let reserve = |_: usize| Ok::<_, Infallible>(());
+        let (_, all) = collect_glyph_outlines(&t, db, &layout, false, &reserve).ok()?;
+        let strokes = n
+            .appearance
+            .painted_strokes()
+            .next()
+            .map(|_| collect_glyph_outlines(&t, db, &layout, true, &reserve).unwrap_or_else(|never| match never {}).1);
+        let boundary = strokes.as_ref().filter(|path| **path != all);
+        let paths = |rows: &[AppearanceItem]| -> Option<Vec<Arc<Node>>> {
+            let mut pieces = vec![];
+            for row in rows.iter().filter(|i| crate::paints(i)) {
+                let row = std::slice::from_ref(row);
+                pieces.extend(outlined_type_rows(n.id, row, &all, boundary, (layout.bounds, t.xf), false, &reserve).ok()?);
+            }
+            Some(pieces)
+        };
+        (paths(&below[..from])?, paths(&above[to..])?)
+    };
+    let mut text = painted.type_piece();
+    let next_below = below[from..].iter().filter(|i| crate::paints(i));
+    let contents_at = next_below.clone().count();
+    text.appearance.items = next_below.chain(above[..to].iter().filter(|i| crate::paints(i))).cloned().collect();
+    text.appearance.set_contents_at(contents_at);
+    let mut pieces = under;
+    pieces.push(Arc::new(text));
+    pieces.extend(over);
+    for piece in &mut pieces {
+        doc.set_fresh_id(Arc::make_mut(piece));
+    }
+    Some(painted.group_of_type_pieces(pieces))
+}
+
 /// Whether type's frame or path paints below its characters, including effects that create pixels
 /// without painted input.
 pub fn has_painted_type_frame(n: &Node) -> bool {
@@ -6120,7 +6216,8 @@ impl<'a> ItemPieces<'a> {
 
     /// `item` as a path of its own whose image its effects and `n`'s place. Its raster effects follow the
     /// Transform effects of `n` that apply before them, as they do on `n` ([`crate::item_effects_in`]).
-    /// `None` when they place none, and past the limits on the images.
+    /// The image has the blend mode of `item` ([`crate::raster::blend_image`]), and the opacity of `item`
+    /// stays in it. `None` when they place none, and past the limits on the images.
     fn image_of(&mut self, item: &AppearanceItem) -> Option<Node> {
         let effects = crate::item_effects_in(&self.before, item.effects(), self.n.id.0);
         let list: Vec<Effect> = self.before.iter().chain(&*effects).chain(&self.after).cloned().collect();
@@ -6128,9 +6225,14 @@ impl<'a> ItemPieces<'a> {
         let moves_art: Vec<usize> = self.after_moves_art.iter().map(|i| after + i).collect();
         let mut alone = item.clone();
         alone.effects_mut().clear();
+        let blend = std::mem::take(match &mut alone {
+            AppearanceItem::Fill(f) => &mut f.blend,
+            AppearanceItem::Stroke(s) => &mut s.blend,
+        });
         let mut image = self.piece(vec![alone], list);
         // The fill or stroke of `image` has no effects left, so no more images are counted from its marks.
         image.extras_mut().image_marks = (!moves_art.is_empty()).then(|| Box::new(ImageMarks { moves_art, ..Default::default() }));
+        crate::raster::blend_image(&mut image, blend);
         (places_own_image(&image) && self.room.take(&image)).then_some(image)
     }
 
@@ -6207,6 +6309,7 @@ pub(crate) fn own_image_group(n: &Node) -> Option<Node> {
     // The raster effects around the image draw what is in it once more each.
     marks.draws = marks.draws.saturating_mul(around.len().saturating_add(1));
     marks.moves_art.retain(|i| *i < end);
+    let blend = std::mem::take(&mut marks.blend);
     let mut group = one_piece(n);
     for piece in group.children_mut()?.iter_mut().map(Arc::make_mut) {
         (piece.name, piece.visible) = (None, true);
@@ -6214,9 +6317,17 @@ pub(crate) fn own_image_group(n: &Node) -> Option<Node> {
         // patterns of the art.
         piece.appearance.effects = effects.iter().take(end).chain(&on_the_art).cloned().collect();
         piece.extras_mut().image_marks = Some(Box::new(marks.clone()));
+        crate::raster::blend_image(piece, blend);
     }
+    // An effect around the image that changes its pixels draws them over nothing, and then its own
+    // with the same mode.
+    let changes = blend != Default::default() && !crate::raster_effects(&around).iter().all(RasterFx::is_below);
     group.appearance.effects = around;
-    Some(dressed_keeping_effects(group, n))
+    let mut group = dressed_keeping_effects(group, n);
+    if changes {
+        group.extras_mut().image_marks = Some(Box::new(ImageMarks { blend, ..Default::default() }));
+    }
+    Some(group)
 }
 
 /// Is `n` a path or compound path whose visible geometry effects, its own or those of a fill or

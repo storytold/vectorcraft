@@ -2175,20 +2175,12 @@ impl Renderer {
                 bounds,
                 kept: None,
                 split: None,
+                // Effects that change the item's pixels draw it apart from the art below, so what they
+                // make blends with that art in the item's mode. Shadows and glows have modes of their own.
+                blend: crate::renderer::coverage_item(f, item).blend(),
             };
-            // Effects that change the item's pixels draw it apart from the art below, so what they make
-            // blends with that art in the item's mode. Shadows and outer glows have modes of their own.
-            let blend = crate::renderer::coverage_item(f, item).blend();
-            let blends = blend != Default::default() && rfx.iter().any(|fx| content_changing(&fx)) && !rfx.iter().any(RasterFx::is_below);
-            if blends {
-                ctx.set_transform(Affine::IDENTITY);
-                ctx.push_layer(None, Some(blend_mode(blend)), None, None, None);
-            }
             self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| r.paint_item(c, fr, n, source, item, ig, rule, ib, None));
             ctx.set_transform(Affine::IDENTITY);
-            if blends {
-                ctx.pop_layer();
-            }
             if last {
                 break;
             }
