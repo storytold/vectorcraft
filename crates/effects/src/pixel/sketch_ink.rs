@@ -13,88 +13,98 @@
 use super::PixelSpace;
 use super::brushstrokes::{LEFT, RIGHT};
 use super::pixelate::Place;
-use super::sketch::{finest, stroke};
+use super::sketch::finest;
 use super::sketch_relief::{Field, paint, start};
 
-/// The length (points) of the strokes that smear Charcoal's ink, and of those that shape its
-/// contours.
-const SMEAR: [f64; 2] = [14.0, 9.0];
+/// How far (points) Charcoal's strokes run to either side.
+const STROKE: f64 = 6.0 * std::f64::consts::SQRT_2;
 
-/// The σ (points) of the ink beside a stroke that Charcoal sets the stroke off against.
-const BESIDE: f64 = 0.95;
+/// The σ (points) of the area over which Charcoal looks how much detail there is, and how far
+/// (points) an area full of detail reaches past where it is measured.
+const DETAILED: [f64; 2] = [4.9, 7.0];
 
-/// The σ (points) that Charcoal softens its measure of the detail by.
-fn detail_soft(thickness: f64) -> f64 {
-    0.14 + 0.52 * (thickness.clamp(1.0, 7.0) - 1.0)
+/// The σ (points) that Charcoal softens the tones by first.
+fn charcoal_soft(detail: f64) -> f64 {
+    0.5 + 0.15 * (5.0 - detail.clamp(0.0, 5.0))
 }
 
-/// The σs (points) that Charcoal softens the tones by before it looks for detail and for contours.
-fn fine_soft(detail: f64) -> [f64; 2] {
-    let coarse = 5.0 - detail.clamp(0.0, 5.0);
-    [0.3 + 0.15 * coarse, 0.35 + 0.3 * coarse]
+/// The σ (points) of the surroundings that Charcoal looks for a dark area's outline in.
+fn charcoal_outline(thickness: f64) -> f64 {
+    (1.0 + 3.2 * (thickness.clamp(1.0, 7.0) - 1.0)) / 12f64.sqrt()
 }
 
-/// How far (points) Charcoal smears dark areas: half a stroke, and what the ink is softened by.
+/// How far (points) Charcoal carries tones: along a stroke, and then to where it looks for detail or
+/// for an outline.
 pub(super) fn charcoal_carry(thickness: f64, detail: f64) -> f64 {
-    0.5 * SMEAR[0] + 3.0 * (detail_soft(thickness) + fine_soft(detail)[1] + BESIDE)
+    let detailed = STROKE + 3.0 * (DETAILED[0] + 1.0) + DETAILED[1];
+    3.0 * charcoal_soft(detail) + detailed.max(3.0 * charcoal_outline(thickness))
 }
 
-/// Charcoal: dark areas with detail in them hatched along both diagonals, and thin contours along
-/// the soft edges in the light areas. A flat area stays paper. Fine charcoal draws its edge only
-/// where it rises to the right; `thickness` (1..7) widens that line and takes it all the way round.
-/// `detail` (0..5) keeps finer features. The higher `balance` (0..100), the lighter the tones the
-/// charcoal takes.
+/// How far `v` lies above `from`, as a share (0..1) of `range`.
+fn share(v: f32, from: f32, range: f32) -> f32 {
+    ((v - from) / range).clamp(0.0, 1.0)
+}
+
+/// Charcoal: dark areas full of detail hatched along both diagonals, with thin lines around the
+/// strokes. A flat area stays paper, and so does a light one but for those lines. An edge that rises
+/// to the right gets a line of its own. `thickness` (1..7) above 1 draws an outline inside dark flat
+/// areas too, and widens it. `detail` (0..5) keeps finer features. The higher `balance` (0..100), the
+/// lighter the tones the charcoal takes.
 pub(super) fn charcoal(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, thickness: f64, detail: f64, balance: f64) {
     if !(thickness.is_finite() && detail.is_finite() && balance.is_finite()) {
         return;
     }
     let Some((place, _, tones)) = start(px, w, h, space) else { return };
-    let bold = thickness.clamp(1.0, 7.0) - 1.0;
-    let [fine, smooth] = fine_soft(detail).map(|soft| tones.clone().blur(soft / place.px));
-    let tones = tones.blur(0.5 / place.px);
-    let field = |value: &dyn Fn(usize, usize) -> f64| Field { v: (0..w * h).map(|k| value(k % w, k / w) as f32).collect(), w, h };
-    // Where the tones change, and how dark they are there.
-    let detailed = field(&|x, y| fine.slope(x, y, &place).hypot2().sqrt()).blur(detail_soft(thickness) / place.px);
-    let lightest = 0.52 + 0.003 * (balance.clamp(0.0, 100.0) - 50.0) - 0.01 * bold;
-    let ink = field(&|x, y| {
-        let (x, y) = (x as isize, y as isize);
-        let detailed = ((80.0 + 5.5 * bold) * detailed.get(x, y) - 0.08).clamp(0.0, 1.0);
-        detailed * ((lightest - tones.get(x, y)) / 0.22).clamp(0.0, 1.0)
+    let bold = (thickness.clamp(1.0, 7.0) - 1.0) as f32;
+    let pixels = |points: f64| points / place.px;
+    // The strokes' thinnest lines are a point wide, or a pixel where pixels are larger.
+    let next = pixels(1.0).max(1.0);
+    let field = |value: &dyn Fn(usize) -> f32| Field { v: (0..w * h).map(value).collect(), w, h };
+    let tones = tones.blur(pixels(charcoal_soft(detail)));
+
+    // Along a stroke a dark or a light speck gives way to the tone around it.
+    let [rising, falling] = [RIGHT, LEFT].map(|dir| tones.median_along(dir * STROKE, &place));
+    let strokes = field(&|k| 0.5 * (rising.v[k] + falling.v[k]));
+    // Where both strokes leave out something, there is detail.
+    let specks = field(&|k| {
+        let (own, a, b) = (tones.v[k], rising.v[k], falling.v[k]);
+        share((a - own).abs().min((b - own).abs()), 0.0, 0.01)
     });
-    // The ink smeared along each diagonal, its strokes set off against what lies beside them.
-    let [rising, falling] = [RIGHT, LEFT].map(|dir| {
-        let mut strokes = field(&|x, y| stroke(&ink, place.at(x, y), dir, SMEAR[0], &place).mean);
-        let beside = strokes.clone().blur(BESIDE / place.px);
-        for (v, beside) in strokes.v.iter_mut().zip(beside.v) {
-            *v += 0.75 * (*v - beside);
-        }
-        strokes
+    let near = specks.highest(pixels(2.0)).blur(pixels(0.8));
+    let much = specks.blur(pixels(DETAILED[0]));
+    let full = field(&|k| share(much.v[k], 0.4, 0.2)).highest(pixels(DETAILED[1])).blur(pixels(1.0));
+
+    let (above, below) = (strokes.highest(next), strokes.lowest(next));
+    let uneven = field(&|k| share(above.v[k] - below.v[k], 0.0, 0.006)).highest(next).blur(pixels(0.8));
+    let beside = strokes.clone().blur(pixels(1.2));
+    let dark = 0.276 + 0.0036 * (balance.clamp(0.0, 100.0) as f32 - 50.0);
+    let range = 0.243 - 0.009 * bold;
+    let hatching = field(&|k| {
+        let own = strokes.v[k];
+        let tone = 2.0 * own - beside.v[k];
+        let line = share(above.v[k] - own, 0.01, 0.176) * share(0.765 - own, 0.0, 0.098);
+        let ink = (1.0 - share(tone, dark, range)) * uneven.v[k] * full.v[k];
+        // The strokes' tones are rounded, which leaves a trace of detail along plain edges too.
+        near.v[k] * ink + share(near.v[k], 0.4, 0.4) * line.min(0.4)
     });
-    // The tones that the contours follow, darkest along either diagonal.
-    let shapes = field(&|x, y| {
-        let q = place.at(x, y);
-        let [a, b] = [RIGHT, LEFT].map(|dir| stroke(&smooth, q, dir, SMEAR[1], &place).mean);
-        a.min(b)
-    });
-    // The tone a contour follows, and half its width (points).
-    const CONTOUR: f64 = 0.8;
-    let wide = 0.6 * (1.0 + 0.2 * bold) * finest(&place);
+
+    // An edge that rises to the right is still steep in the tones smeared that way.
+    let smeared = tones.mean_along(RIGHT * STROKE, &place);
+    let (most, least) = (tones.highest(pixels(8.0)), tones.lowest(pixels(8.0)));
+    let around = (bold > 0.0).then(|| tones.blur(pixels(charcoal_outline(thickness))));
     place.each(px, |x, y, p| {
         if p[3] == 0 {
             return;
         }
-        let (i, j) = (x as isize, y as isize);
-        let (a, b) = (rising.get(i, j), falling.get(i, j));
-        // The strokes falling to the right are the fainter ones. Those of fine charcoal only cross
-        // the others.
-        let crossing = b.min(1.8 * a.max(0.0) + 0.25 * bold);
-        let ink = (1.44 * (0.66 * a + (0.58 + 0.07 * bold) * crossing - 0.27 - 0.03 * bold)).clamp(0.0, 1.0);
-        let slope = shapes.slope(x, y, &place).hypot2().sqrt();
-        let off = (shapes.get(i, j) - CONTOUR) / (slope.max(0.004) * wide);
-        // Steep edges take no contour.
-        let steep = (1.0 - (16.5 - 1.1 * bold) * slope).clamp(0.0, 1.0);
-        let contour = steep * (-off * off).exp() * (35.0 * slope - 0.13).clamp(0.0, 1.0);
-        paint(p, (1.0 - ink) * (1.0 - contour));
+        let k = y * w + x;
+        let range = most.v[k] - least.v[k];
+        let steep = smeared.slope(x, y, &place).hypot2().sqrt() as f32 * finest(&place) as f32 / range.max(0.08);
+        let edge = 0.7 * share(steep, 0.16, 0.167) * share(range, 0.04, 0.04) * (1.0 - near.v[k] * full.v[k]);
+        let outline = around.as_ref().map_or(0.0, |around| {
+            let own = strokes.v[k];
+            share(around.v[k] - own, 0.008, 0.047) * share(4.0 - own / 0.106, 0.0, 1.0) * (bold / 3.0).min(1.0)
+        });
+        paint(p, 1.0 - f64::from(hatching.v[k].max(edge).max(outline).min(1.0)));
     });
 }
 
@@ -164,7 +174,8 @@ pub(super) fn stamp(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, 
             return f;
         }
         for (v, a) in f.v.iter_mut().zip(cover.clone().blur(sigma / place.px).v) {
-            *v = if a > 1e-4 { (*v / a).clamp(0.0, 1.0) } else { 1.0 };
+            // However little a faint mark covers once it is spread, it keeps its tone.
+            *v = if a > 0.0 { (*v / a).clamp(0.0, 1.0) } else { 1.0 };
         }
         f
     };

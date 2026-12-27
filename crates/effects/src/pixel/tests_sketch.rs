@@ -98,6 +98,15 @@ fn photocopy_copies_the_edges_of_dark_areas() {
 }
 
 #[test]
+fn stamp_keeps_a_faint_mark_black_at_any_smoothness() {
+    let (w, h) = (192, 192);
+    let src = image(w, h, |x, y| if (x, y) == (96, 96) { [0, 0, 0, 40] } else { [0; 4] });
+    for smoothness in [1, 50] {
+        assert!(run("sketch.stamp", json!({ "smoothness": smoothness }), &src, w, h) == src, "{smoothness}");
+    }
+}
+
+#[test]
 fn stamp_prints_solid_black_and_white() {
     assert_eq!(fx("sketch.stamp", json!({})), PixelFx::Stamp { balance: 25.0, smoothness: 5.0 });
     assert_eq!(fx("sketch.stamp", json!({"lightDarkBalance": 1e308, "smoothness": -1})), PixelFx::Stamp { balance: 50.0, smoothness: 1.0 });
@@ -131,7 +140,7 @@ fn charcoal_smears_dark_detail_and_leaves_flat_areas_paper() {
     assert!((28..36).any(|x| at(&out, w, x, 24) < 64), "edge");
     assert!((8..16).chain(48..64).all(|x| at(&out, w, x, 24) == 255), "flat areas stay paper");
     // Detail in a midtone takes charcoal, the more the balance reaches into the lights.
-    let mid = image(w, h, |x, y| grey(if (x / 2 + y / 2) % 2 == 0 { 80 } else { 150 }));
+    let mid = image(w, h, |x, y| grey(if super::pixelate::rand(1, x as i64, y as i64, 0) < 0.5 { 80 } else { 150 }));
     let darker = run("sketch.charcoal", json!({"lightDarkBalance": 100}), &mid, w, h);
     let lighter = run("sketch.charcoal", json!({"lightDarkBalance": 0}), &mid, w, h);
     assert!(black(&darker) > black(&lighter) + w * h / 4, "{} vs {}", black(&darker), black(&lighter));

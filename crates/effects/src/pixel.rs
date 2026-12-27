@@ -15,6 +15,7 @@
 //!   cost doesn't grow with the radius, and sample counts come from the effect's quality.
 //! - Beyond the raster's edges is transparency.
 
+mod along;
 mod artistic;
 mod blur;
 mod brushstrokes;
@@ -247,9 +248,9 @@ pub enum PixelFx {
     /// Sketch › Bas Relief: low relief lit from `light`, keeping the finer features as `detail`
     /// (1..15) says and rounded by `smoothness` (1..15).
     BasRelief { detail: f64, smoothness: f64, light: Light },
-    /// Sketch › Charcoal: dark areas and edges smeared diagonally, more broadly the higher
-    /// `thickness` (1..7) is and as fine as `detail` (0..5) says; `balance` (0..100) sets how far
-    /// into the lights the charcoal reaches.
+    /// Sketch › Charcoal: dark detailed areas hatched along both diagonals, as fine as `detail`
+    /// (0..5) says, and outlines inside dark flat areas, broader the higher `thickness` (1..7) is;
+    /// `balance` (0..100) sets how far into the lights the charcoal reaches.
     Charcoal { thickness: f64, detail: f64, balance: f64 },
     /// Sketch › Photocopy: ink where a pixel is darker than its surroundings, which `detail`
     /// (1..24) widens, as dense as `darkness` (1..50) says.

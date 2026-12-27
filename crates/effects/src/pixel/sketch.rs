@@ -502,9 +502,20 @@ pub(super) fn conte_crayon(
     });
 }
 
-/// The σ (points) that Water Paper blends the colors by.
+/// The σ (points) that Water Paper blends the colors by in every direction.
 fn water_blend(fiber: f64) -> f64 {
-    0.027 * fiber.powf(1.55)
+    1.88 + 0.128 * fiber
+}
+
+/// How far (points) Water Paper's threads mix the colors to either side.
+fn water_thread(fiber: f64) -> f64 {
+    2.7 + 0.32 * fiber
+}
+
+/// The share of Water Paper's colors that is mixed along the threads across, and along those down.
+/// The rest is blended in every direction, and more of it at long fibers.
+fn water_share(fiber: f64) -> f32 {
+    0.27 - 0.004 * fiber as f32
 }
 
 /// The σ (points) that Water Paper softens the colors by that creep along the fibers.
@@ -518,14 +529,15 @@ fn water_creep(fiber: f64) -> f64 {
 /// How far (points) Water Paper carries colors.
 pub(super) fn water_carry(fiber_length: f64) -> f64 {
     let fiber = fiber_length.clamp(3.0, 50.0);
-    (3.0 * water_blend(fiber)).max(water_creep(fiber) + 3.0 * WATER_SOFT)
+    (3.0 * water_blend(fiber)).max(water_thread(fiber)).max(water_creep(fiber) + 3.0 * WATER_SOFT)
 }
 
 /// Water Paper: colors flow into each other on damp paper woven from horizontal and vertical
-/// fibers, and the dark ones creep along the fibers into lighter ones, in threads two points wide
-/// and two apart. What the object leaves open within its bounds is white paper, which flows into it
-/// too. `fiber_length` (3..50) sets how far the colors flow. `brightness` and `contrast` (0..100;
-/// 50 leaves the colors as they are) adjust the result.
+/// fibers, and along the fibers farther than across them. Two rows of fibers in four draw the darker
+/// colors beside them along, and black the farthest, so that a grid of threads two points wide and
+/// two apart covers the whole object. What the object leaves open within its bounds is white paper,
+/// which flows into it too. `fiber_length` (3..50) sets how far the colors flow. `brightness` and
+/// `contrast` (0..100; 50 leaves the colors as they are) adjust the result.
 pub(super) fn water_paper(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, fiber_length: f64, brightness: f64, contrast: f64) {
     if !(fiber_length.is_finite() && brightness.is_finite() && contrast.is_finite()) {
         return;
@@ -537,20 +549,33 @@ pub(super) fn water_paper(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelS
     // nothing from beyond them.
     let full = px.iter().map(|p| p[3]).max().unwrap_or(0);
     let open: Vec<u8> = px.iter().enumerate().map(|(i, p)| if bounds.holds(place.at(i % w, i / w)) { full - p[3] } else { 0 }).collect();
-    let softened = |value: &dyn Fn(&[u8; 4]) -> u8, sigma: f64, unreached: f32| {
-        let plane = |value: &dyn Fn(&[u8; 4]) -> u8| {
-            let v = px.iter().zip(&open).map(|(p, open)| (f32::from(value(p)) + f32::from(*open)) / 255.0).collect();
-            Field { v, w, h }.blur(sigma)
-        };
-        let (mut sums, cover) = (plane(value), plane(&|p| p[3]));
-        for (v, a) in sums.v.iter_mut().zip(cover.v) {
-            *v = if a > 1e-4 { (*v / a).clamp(0.0, 1.0) } else { unreached };
+    let plane = |value: &dyn Fn(&[u8; 4]) -> u8| {
+        let v = px.iter().zip(&open).map(|(p, open)| (f32::from(value(p)) + f32::from(*open)) / 255.0).collect();
+        Field { v, w, h }
+    };
+    let over = |mut sums: Field, cover: &Field, unreached: f32| {
+        for (v, a) in sums.v.iter_mut().zip(&cover.v) {
+            *v = if *a > 1e-4 { (*v / a).clamp(0.0, 1.0) } else { unreached };
         }
         sums
     };
-    let colors: [Field; 3] = std::array::from_fn(|c| softened(&|p| p[c], blend, 1.0));
+    let (reach, share) = (water_thread(fiber), water_share(fiber));
+    let spread = |sums: Field| {
+        let [across, down] = [Vec2::new(reach, 0.0), Vec2::new(0.0, reach)].map(|half| sums.mean_along(half, &place));
+        [across, down, sums.blur(blend)]
+    };
+    let [cover_across, cover_down, cover] = spread(plane(&|p| p[3]));
+    let colors: [Field; 3] = std::array::from_fn(|c| {
+        let [across, down, blended] = spread(plane(&|p| p[c]));
+        let (across, down) = (over(across, &cover_across, 1.0), over(down, &cover_down, 1.0));
+        let mut mixed = over(blended, &cover, 1.0);
+        for ((v, across), down) in mixed.v.iter_mut().zip(across.v).zip(down.v) {
+            *v += share * (across + down - 2.0 * *v);
+        }
+        mixed
+    });
     // Fibers skip samples that neither paint nor white paper reaches.
-    let wet = softened(&|p| p[0].max(p[1]).max(p[2]), thread, f32::NAN);
+    let wet = over(plane(&|p| p[0].max(p[1]).max(p[2])).blur(thread), &plane(&|p| p[3]).blur(thread), f32::NAN);
     let lift = 0.006 * (brightness.clamp(0.0, 100.0) - 50.0);
     let gain = 1.0 / (1.0 - 0.775 * (contrast.clamp(0.0, 100.0) - 50.0) / 50.0);
     let width = finest(&place);
@@ -559,13 +584,12 @@ pub(super) fn water_paper(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelS
     // them, and `dir` gives their direction in document coordinates.
     let creep = |salt: u64, q: Point, across: f64, along: f64, dir: Vec2, tone: f64| {
         let row = across.floor();
-        // Two rows that carry dark colors and two that carry light ones, now and then the other
-        // way round.
+        // Two rows that carry dark colors and two that carry light ones.
         let pair = (0.5 * row).floor();
-        let dark = (pair.rem_euclid(2.0) < 1.0) != (speck(salt, 0.5 * pair, 0.0) < 0.5);
+        let dark = pair.rem_euclid(2.0) < 1.0;
         let shift = 9.0 * speck(salt + 1, pair, 0.0);
         let part = along / (0.24 * fiber) + shift;
-        let reach = water_creep(fiber) * (0.07 + 0.93 * speck(salt + 2, pair, part)) * if dark { 1.0 } else { 0.55 };
+        let reach = water_creep(fiber) * (0.25 + 0.75 * speck(salt + 2, pair, part)) * if dark { 1.0 } else { 0.55 };
         let (mut least, mut most) = (1.0f64, 0.0f64);
         for k in 0..=(reach / width).round() as i32 {
             let to = dir * (f64::from(k) * width);
@@ -575,14 +599,18 @@ pub(super) fn water_paper(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelS
                 }
             }
         }
-        let shine = speck(salt + 3, row, along / fiber + shift);
-        // Light colors don't creep.
+        // One light row in two has threads that are lighter still.
+        let bright = row.rem_euclid(4.0) == 2.0;
+        let shine = if bright { speck(salt + 3, row, along / fiber + shift) } else { 0.0 };
+        // Any color leaves a trace along a dark fiber.
+        let trace = if dark { 0.2 * (1.0 - (least / tone.max(1e-3)).min(1.0)) } else { 0.0 };
+        // Light colors don't creep farther.
         let least = least + ((least - 0.5) / 0.12).clamp(0.0, 1.0) * (1.0 - least);
         // Long fibers spread the color thinner, and let less of it between them.
-        let share = if dark { 0.72 * (1.06 - 0.012 * fiber) } else { (0.75 - 0.019 * fiber).max(0.0) };
+        let share = if dark { 0.72 * (1.06 - 0.012 * fiber) } else { (0.6 - 0.019 * fiber).max(0.0) };
         let share = share * (0.75 + 0.5 * speck(salt + 4, pair, part));
-        let light = if dark { 0.0 } else { 0.05 * (most - tone).max(0.0) };
-        (share * (1.0 - (least / tone.max(1e-3)).min(1.0)), light, shine)
+        let light = if dark { 0.0 } else { 0.006 + 0.05 * (most - tone).max(0.0) };
+        (trace.max(share * (1.0 - (least / tone.max(1e-3)).min(1.0))), light, shine)
     };
     place.each(px, |x, y, p| {
         if p[3] == 0 {

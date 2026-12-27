@@ -674,7 +674,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "sketch.charcoal",
             "Charcoal…",
             SKETCH,
-            "{thickness: 1..7 (1; how broad and dense the charcoal along the edges is), detail: 0..5 (5; the larger, the finer the features it follows), lightDarkBalance: 0..100 (50; the larger, the lighter the tones that take charcoal)} redraws the object in black charcoal on white paper: dark areas with detail in them hatched along both diagonals, and thin lines along soft edges in light areas. Flat areas stay white inside, and thin charcoal draws their outline where it rises to the right. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
+            "{thickness: 1..7 (1; above 1, dark flat areas get an outline inside their edges, which widens with it), detail: 0..5 (5; the larger, the finer the features it follows), lightDarkBalance: 0..100 (50; the larger, the lighter the tones that take charcoal)} redraws the object in black charcoal on white paper: dark areas full of detail are hatched along both diagonals with thin lines around the strokes, and an edge that rises to the right gets a line. Flat areas and light ones stay white. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
             json!({"thickness": 1.0, "detail": 5.0, "lightDarkBalance": 50.0}),
         ),
         r(
@@ -759,7 +759,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "sketch.waterPaper",
             "Water Paper…",
             SKETCH,
-            "{fiberLength: pt 3..50 (15; how far the colors flow along the paper's fibers), brightness: 0..100 (60; 50 leaves the colors' brightness), contrast: 0..100 (80; 50 leaves the colors' contrast)} paints the object's colors on damp fibrous paper: they blend into each other, and the dark ones creep along horizontal and vertical fibers into lighter ones. What the object leaves open within its bounds flows in as white, and its coverage is kept. Original visual approximation; chosen VectorCraft ranges and defaults.",
+            "{fiberLength: pt 3..50 (15; how far the colors flow along the paper's fibers), brightness: 0..100 (60; 50 leaves the colors' brightness), contrast: 0..100 (80; 50 leaves the colors' contrast)} paints the object's colors on damp paper woven from horizontal and vertical fibers: they blend into each other, farther along the fibers than across them, and dark ones creep along two rows of fibers in four into lighter ones, which leaves a regular grid of threads. What the object leaves open within its bounds flows in as white, and its coverage is kept. Original visual approximation; chosen VectorCraft ranges and defaults.",
             json!({"fiberLength": 15.0, "brightness": 60.0, "contrast": 80.0}),
         ),
         r(

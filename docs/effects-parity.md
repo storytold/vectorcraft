@@ -214,9 +214,9 @@ which give no numbers for the ranges and defaults; those are VectorCraft's own. 
 
 Charcoal, Photocopy and Stamp (`sketch.charcoal`, `sketch.photocopy`,
 `sketch.stamp`, Effect › Sketch; `pixel/sketch_ink.rs`) redraw the object in black ink on white paper
-and keep its coverage. Charcoal hatches dark areas with detail in them along both diagonals and draws thin
-lines along soft edges in light areas; flat areas stay paper, outlined where their edge rises to the right and,
-in bold charcoal, all the way round (Thickness, Detail, Light/Dark Balance).
+and keep its coverage. Charcoal hatches dark areas full of detail along both diagonals, with thin
+lines around the strokes; flat areas stay paper, outlined where their edge rises to the right and, above
+Thickness 1, all the way round inside dark ones (Thickness, Detail, Light/Dark Balance).
 Photocopy prints where a pixel is darker than its surroundings, so large dark areas copy darkest along
 their edges and fade to paper inside (Detail widens the surroundings, Darkness sets the density of the
 black). Stamp reduces the object to solid black and white: the darkest areas print whole and lighter ones
@@ -240,7 +240,8 @@ the light ones white and breaks the midtones into fine lines. Reticulation break
 clumps between darker cracks and leaves light areas lightly speckled; an object of nearly even dark or
 middle tones stays dark.
 Water Paper blends the object's colors into each other, and the white of what it leaves open within its bounds
-into them, and lets the dark ones creep along horizontal and vertical fibers. Sizes are in document
+into them, farther along its horizontal and vertical fibers than across them. The dark ones creep along two rows
+of fibers in four, which leaves a regular grid of threads. Sizes are in document
 points at any Document Raster Effects resolution. The filters are original visual approximations guided by
 the same public pages; the ranges and defaults are VectorCraft's own. Tests: `pixel::tests_ink::*`.
 

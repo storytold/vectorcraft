@@ -232,27 +232,58 @@ fn water_paper_ignores_transparent_padding_around_the_rectangle() {
     effect.apply(&mut tight, w, h, &tight_space);
     effect.apply(&mut padded, wide, tall, &padded_space);
     let (tight, padded) = (tight.as_chunks::<4>().0, padded.as_chunks::<4>().0);
-    for y in 0..h {
-        for x in 0..w {
-            let a = tight[y * w + x];
-            let b = padded[(y + pad) * wide + x + pad];
-            assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 2), "({x}, {y}): {a:?} {b:?}");
-        }
+    let apart = |k: usize| {
+        let (a, b) = (tight[k], padded[(k / w + pad) * wide + k % w + pad]);
+        [0, 1, 2, 3].map(|c| a[c].abs_diff(b[c])).into_iter().max().unwrap()
+    };
+    let (most, k) = (0..w * h).map(|k| (apart(k), k)).max().unwrap();
+    assert!(most <= 2, "{most} at ({}, {})", k % w, k / w);
+}
+
+/// The paper's threads cover the object in a regular grid, on light colors too: of every four rows
+/// two are darker beside an edge.
+#[test]
+fn water_paper_weaves_a_regular_grid_over_light_colors() {
+    let src = image(96, 96, |x, _| gray(if x < 48 { 190 } else { 230 }));
+    let out = run("sketch.waterPaper", json!({"brightness": 50, "contrast": 50}), &src, 96, 96);
+    let rows: Vec<f64> = (0..96).map(|y| mean(&out, 96, 49..54, y..y + 1)).collect();
+    let mut by_row = [0.0; 4];
+    for (y, row) in rows.iter().enumerate() {
+        by_row[y % 4] += row / 24.0;
     }
+    by_row.sort_by(f64::total_cmp);
+    assert!(by_row[2] > by_row[1] + 2.0, "{by_row:?}");
+}
+
+/// Specks in a dark area are drawn out along both diagonals, and not along the rows or columns.
+#[test]
+fn charcoal_hatches_dark_detail_along_both_diagonals() {
+    let (w, h) = (96usize, 96usize);
+    let src = image(w, h, |x, y| gray(if super::pixelate::rand(1, x as i64, y as i64, 0) < 0.45 { 60 } else { 130 }));
+    let out = run("sketch.charcoal", json!({}), &src, w, h);
+    let apart = |dx: usize, dy: isize| {
+        let sum: u32 = (12..84)
+            .flat_map(|y| (12..84).map(move |x| (x, y)))
+            .map(|(x, y): (usize, usize)| u32::from(at(&out, w, x, y).abs_diff(at(&out, w, x + dx, y.saturating_add_signed(dy)))))
+            .sum();
+        f64::from(sum) / (72.0 * 72.0)
+    };
+    let (rising, falling, across, down) = (apart(3, -3), apart(3, 3), apart(4, 0), apart(0, 4));
+    assert!(rising.max(falling) < 0.9 * across.min(down), "{rising} {falling} {across} {down}");
 }
 
 #[test]
 fn water_paper_runs_dark_colors_along_the_fibers() {
-    let dark = 30..42usize;
-    let src = image(72, 72, |x, y| if dark.contains(&x) && dark.contains(&y) { gray(0) } else { [255, 160, 120, 255] });
+    let dark = 10..46usize;
+    let src = image(72, 72, |x, y| if (30..42).contains(&x) && dark.contains(&y) { gray(0) } else { [255, 160, 120, 255] });
     let neutral = json!({"brightness": 50, "contrast": 50});
     let out = run("sketch.waterPaper", neutral.clone(), &src, 72, 72);
-    // Beyond the square's right side more runs out in some rows than in others.
+    // Beyond the bar's right side more runs out in some rows than in others.
     let runs: Vec<i32> = dark.map(|y| at(&out, 72, 46, y)).collect();
     let (least, most) = (runs.iter().min().unwrap(), runs.iter().max().unwrap());
     assert!(most - least > 40, "{runs:?}");
     // Nothing creeps across the fibers.
-    assert!(at(&out, 72, 50, 50) > 235, "{}", at(&out, 72, 50, 50));
+    assert!(at(&out, 72, 50, 54) > 235, "{}", at(&out, 72, 50, 54));
     // Near black turns gray in the light, not the hue of a trace of color.
     let traced = run("sketch.waterPaper", json!({"brightness": 100, "contrast": 50}), &image(72, 72, |_, _| [2, 0, 0, 255]), 72, 72);
     assert!(every(&traced, |p| p[1] > 60 && p[0] - p[1] < 20));

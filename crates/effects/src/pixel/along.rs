@@ -1,0 +1,232 @@
+//! Windows over a [`Field`]: the mean and the median along lines in any direction, and the greatest
+//! and the least value in a square. The time per pixel doesn't grow with the window.
+
+use craft_geom::{Point, Vec2};
+
+use super::pixelate::Place;
+use super::sketch_relief::Field;
+use super::{transpose, window_max};
+
+/// Run `f` on every line of pixels of a `w` × `h` raster in the direction `dir` (pixels). Each pixel
+/// lies on one line, which steps aside at the same places from the pixel at `origin`, however the
+/// raster is cropped.
+fn each_line(w: usize, h: usize, dir: Vec2, origin: Point, mut f: impl FnMut(&[usize])) {
+    let steep = dir.y.abs() > dir.x.abs();
+    let (long, short, slope, from) = if steep { (h, w, dir.x / dir.y, origin.y) } else { (w, h, dir.y / dir.x, origin.x) };
+    let slope = if slope.is_finite() { slope } else { 0.0 };
+    let from = if from.abs() < 1e9 { from.floor() } else { 0.0 };
+    let aside: Vec<isize> = (0..long).map(|i| ((i as f64 - from) * slope).round() as isize).collect();
+    let (Some(least), Some(most)) = (aside.iter().min(), aside.iter().max()) else { return };
+    let mut line = Vec::with_capacity(long);
+    for first in -most..short as isize - least {
+        line.clear();
+        line.extend(aside.iter().enumerate().filter_map(|(i, aside)| {
+            let j = usize::try_from(first + aside).ok().filter(|j| *j < short)?;
+            Some(if steep { i * w + j } else { j * w + i })
+        }));
+        if !line.is_empty() {
+            f(&line);
+        }
+    }
+}
+
+/// How many of each value (0..255) a window holds, and its median.
+struct Tally {
+    counts: [u32; 256],
+    all: u32,
+    /// The median, and how many values are less.
+    middle: usize,
+    below: u32,
+}
+
+impl Tally {
+    fn new() -> Self {
+        Self { counts: [0; 256], all: 0, middle: 0, below: 0 }
+    }
+
+    fn add(&mut self, v: u8) {
+        self.counts[usize::from(v)] += 1;
+        self.all += 1;
+        self.below += u32::from(usize::from(v) < self.middle);
+    }
+
+    fn remove(&mut self, v: u8) {
+        self.counts[usize::from(v)] -= 1;
+        self.all -= 1;
+        self.below -= u32::from(usize::from(v) < self.middle);
+    }
+
+    /// The median of the values, the lesser of the two in the middle of an even number of them.
+    fn median(&mut self) -> f32 {
+        let rank = self.all.saturating_sub(1) / 2;
+        while self.below > rank {
+            self.middle -= 1;
+            self.below -= self.counts[self.middle];
+        }
+        while self.middle < 255 && self.below + self.counts[self.middle] <= rank {
+            self.below += self.counts[self.middle];
+            self.middle += 1;
+        }
+        self.middle as f32 / 255.0
+    }
+}
+
+impl Field {
+    /// The mean of the values on the line through each pixel that reaches `half` (document units) to
+    /// either side. Near the raster's sides the line is shorter, but as long on both sides, so it
+    /// leaves an even gradient as it is there too.
+    pub(super) fn mean_along(&self, half: Vec2, place: &Place) -> Field {
+        let mut out = self.v.clone();
+        let (dir, reach) = self.line(half, place);
+        each_line(self.w, self.h, dir, place.to_px * Point::ZERO, |line| {
+            let (mut from, mut to, mut sum) = (0, 0, 0.0f64);
+            for (k, at) in line.iter().enumerate() {
+                let reach = reach.min(k).min(line.len() - 1 - k);
+                while to <= k + reach {
+                    sum += f64::from(self.v[line[to]]);
+                    to += 1;
+                }
+                while from < k - reach {
+                    sum -= f64::from(self.v[line[from]]);
+                    from += 1;
+                }
+                out[*at] = (sum / (to - from) as f64) as f32;
+            }
+        });
+        Field { v: out, w: self.w, h: self.h }
+    }
+
+    /// The median of the values (0..1, in steps of 1/255) on the line through each pixel that reaches
+    /// `half` (document units) to either side, shorter near the raster's sides as in
+    /// [`Self::mean_along`].
+    pub(super) fn median_along(&self, half: Vec2, place: &Place) -> Field {
+        let tones: Vec<u8> = self.v.iter().map(|v| (v * 255.0).round() as u8).collect();
+        let mut out = self.v.clone();
+        let (dir, reach) = self.line(half, place);
+        each_line(self.w, self.h, dir, place.to_px * Point::ZERO, |line| {
+            let (mut from, mut to, mut window) = (0, 0, Tally::new());
+            for (k, at) in line.iter().enumerate() {
+                let reach = reach.min(k).min(line.len() - 1 - k);
+                while to <= k + reach {
+                    window.add(tones[line[to]]);
+                    to += 1;
+                }
+                while from < k - reach {
+                    window.remove(tones[line[from]]);
+                    from += 1;
+                }
+                out[*at] = window.median();
+            }
+        });
+        Field { v: out, w: self.w, h: self.h }
+    }
+
+    /// `half` (document units) in pixels, and how many pixels a line along it reaches to either side.
+    fn line(&self, half: Vec2, place: &Place) -> (Vec2, usize) {
+        let [a, b, c, d, _, _] = place.to_px.as_coeffs();
+        let dir = Vec2::new(a * half.x + c * half.y, b * half.x + d * half.y);
+        // A window wider than the raster holds no more than one as wide.
+        (dir, dir.x.abs().max(dir.y.abs()).round().min(self.w.max(self.h) as f64) as usize)
+    }
+
+    /// The greatest value in the square window that reaches `reach` pixels to every side.
+    pub(super) fn highest(&self, reach: f64) -> Field {
+        let reach = reach.round().clamp(0.0, self.w.max(self.h) as f64) as usize;
+        let mut v = self.v.clone();
+        if reach == 0 || v.is_empty() {
+            return Field { v, w: self.w, h: self.h };
+        }
+        let mut tmp = vec![0.0; v.len()];
+        for (len, other) in [(self.w, self.h), (self.h, self.w)] {
+            for (row, out) in v.chunks_exact(len).zip(tmp.chunks_exact_mut(len)) {
+                window_max(row, reach, out);
+            }
+            transpose(&tmp, &mut v, len, other);
+        }
+        Field { v, w: self.w, h: self.h }
+    }
+
+    /// The least value in the square window that reaches `reach` pixels to every side.
+    pub(super) fn lowest(&self, reach: f64) -> Field {
+        let flip = |f: Field| Field { v: f.v.into_iter().map(|v| -v).collect(), w: f.w, h: f.h };
+        flip(flip(self.clone()).highest(reach))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::{Point, Vec2};
+
+    use super::super::pixelate::Place;
+    use super::super::tests_relief::space;
+    use super::Field;
+
+    const W: usize = 23;
+    const H: usize = 17;
+
+    fn field() -> Field {
+        Field { v: (0..W * H).map(|k| ((k * 7919) % 251) as f32 / 255.0).collect(), w: W, h: H }
+    }
+
+    /// The values of `f` up to `n` pixels from pixel `k` along (`dx`, `dy`), as far to one side as to
+    /// the other, sorted.
+    fn window(f: &Field, k: usize, n: isize, (dx, dy): (isize, isize)) -> Vec<f32> {
+        let inside = |i: isize| {
+            let x = (k % W).checked_add_signed(i * dx).filter(|x| *x < W)?;
+            let y = (k / W).checked_add_signed(i * dy).filter(|y| *y < H)?;
+            Some(f.v[y * W + x])
+        };
+        let mut v: Vec<f32> = (0..=n).map_while(|i| Some([inside(-i)?, inside(i)?])).flatten().skip(1).collect();
+        v.sort_by(f32::total_cmp);
+        v
+    }
+
+    #[test]
+    fn windows_along_a_line_match_a_scan_of_each() {
+        let (f, place) = (field(), Place::new(&space(W, H), W, H).unwrap());
+        for (dx, dy) in [(1, 0), (0, 1), (1, 1), (1, -1)] {
+            // The longest window is wider than the raster.
+            for n in [0, 1, 4, 60] {
+                let half = Vec2::new(dx as f64, dy as f64) * n as f64;
+                let (mean, median) = (f.mean_along(half, &place), f.median_along(half, &place));
+                for k in 0..W * H {
+                    let v = window(&f, k, n, (dx, dy));
+                    let want = v.iter().sum::<f32>() / v.len() as f32;
+                    assert!((mean.v[k] - want).abs() < 1e-5, "mean {k} {n} ({dx}, {dy}): {} {want}", mean.v[k]);
+                    let want = v[(v.len() - 1) / 2];
+                    assert!((median.v[k] - want).abs() < 1e-5, "median {k} {n} ({dx}, {dy}): {} {want}", median.v[k]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_square_window_holds_its_extremes() {
+        let f = field();
+        for reach in [0usize, 1, 3, 40] {
+            let (high, low) = (f.highest(reach as f64), f.lowest(reach as f64));
+            for k in 0..W * H {
+                let near = |i: usize| (i % W).abs_diff(k % W) <= reach && (i / W).abs_diff(k / W) <= reach;
+                let v: Vec<f32> = (0..W * H).filter(|i| near(*i)).map(|i| f.v[i]).collect();
+                assert_eq!(high.v[k], v.iter().copied().fold(0.0, f32::max), "highest {k} {reach}");
+                assert_eq!(low.v[k], v.iter().copied().fold(1.0, f32::min), "lowest {k} {reach}");
+            }
+        }
+    }
+
+    /// A slanted line steps aside at the same pixels of the document however the raster is cropped.
+    #[test]
+    fn a_slanted_line_follows_the_document() {
+        let (f, half) = (field(), Vec2::new(4.0, 1.7));
+        let whole = f.median_along(half, &Place::new(&space(W, H), W, H).unwrap());
+        // Two columns fewer on the left.
+        let cut = Field { v: (0..(W - 2) * H).map(|k| f.v[k / (W - 2) * W + k % (W - 2) + 2]).collect(), w: W - 2, h: H };
+        let mut moved = space(W, H);
+        moved.to_doc = craft_geom::Affine::translate((2.0, 0.0));
+        moved.center = Point::new(W as f64 / 2.0, H as f64 / 2.0);
+        let cut = cut.median_along(half, &Place::new(&moved, W - 2, H).unwrap());
+        for k in (0..(W - 2) * H).filter(|k| k % (W - 2) >= 4) {
+            assert_eq!(cut.v[k], whole.v[k / (W - 2) * W + k % (W - 2) + 2], "{k}");
+        }
+    }
+}
