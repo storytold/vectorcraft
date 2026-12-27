@@ -685,6 +685,7 @@ mod renderer;
 mod shared_masks;
 mod stacked;
 mod text_geom;
+mod thin;
 mod threads;
 mod view_items;
 

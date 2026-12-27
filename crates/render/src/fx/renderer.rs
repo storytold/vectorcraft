@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use crate::addons::halftone::{add_uncut_strokes, uncut_strokes};
@@ -5,6 +6,7 @@ use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
 use crate::frame::FxArtWarnings;
 use crate::node_checks::HeldThreeD;
 use crate::pattern::with_nesting;
+use crate::thin::Outline;
 use crate::view_items::ViewItems;
 
 use super::bounds::{
@@ -26,7 +28,7 @@ use super::raster::{
 use super::work::{MAX_REPEAT_LEVELS, ShortShadow};
 use super::{
     Affine, Arc, BezPath, FillRule, Frame, GeomContext, Node, NodeKind, RasterFx, Rect, RenderContext, Renderer, Shape, SymbolBoxes, Vec2,
-    blend_mode, effects, fill_rule, peniko,
+    blend_mode, effects, peniko,
 };
 
 #[cfg(test)]
@@ -2416,8 +2418,9 @@ impl Renderer {
             ctx.set_transform(Affine::IDENTITY);
             ctx.push_layer(None, Some(blend_mode(*mode)), Some(*opacity), None, None);
             ctx.set_transform(f.view);
-            ctx.set_fill_rule(fill_rule(rule));
-            ctx.push_clip_layer(g);
+            // The pixels that the fill paints.
+            let clip = self.shown(ctx, f, Cow::Borrowed(g), Outline::Fill(rule));
+            ctx.push_clip_layer(&clip);
             let before = content.loose.then(|| self.draw_work());
             // The area that the source of the glow is culled to, which can differ from the frame's.
             let mut visible = f.visible;
@@ -2444,10 +2447,11 @@ impl Renderer {
                         c.pop_layer();
                     }
                 } else if *center {
-                    c.set_fill_rule(fill_rule(rule));
-                    c.fill_path(g);
+                    r.fill_shown(c, fr, Cow::Borrowed(g), Outline::Fill(rule));
                 } else {
                     // Everything outside the shape, so the glow bleeds in from the edges.
+                    let shape = Cow::Borrowed(g);
+                    let (g, rule) = if r.widens(fr) { crate::thin::shown(fr.view, shape, Outline::Fill(rule)) } else { (shape, rule) };
                     let pad = blur * 2.0 + 4.0 * fr.own_px();
                     let around = g.bounding_box().inflate(pad, pad);
                     let subpaths = g.elements().iter().filter(|e| matches!(e, craft_geom::PathEl::MoveTo(_))).count();
@@ -2456,7 +2460,7 @@ impl Renderer {
                         c.fill_rect(&around);
                         c.push_layer(None, Some(peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::DestOut)), None, None, None);
                         c.set_fill_rule(peniko::Fill::NonZero);
-                        c.fill_path(g);
+                        c.fill_path(&g);
                         c.pop_layer();
                     } else {
                         let mut inv = around.to_path(0.1);

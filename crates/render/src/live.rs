@@ -586,52 +586,10 @@ fn draw_mesh_raster(ctx: &mut RenderContext, f: &Frame, m: &GradientMesh, quads:
 /// around it once: filling the outline and stroking it as well would paint a translucent mesh's
 /// edge twice, a darker line.
 fn grown_outline(path: &BezPath, grow: f64) -> BezPath {
-    let mut rings: Vec<Vec<Point>> = Vec::new();
-    craft_geom::kurbo::flatten(path, 0.1, |el| match el {
-        craft_geom::PathEl::MoveTo(p) => rings.push(vec![p]),
-        craft_geom::PathEl::LineTo(p) => {
-            if let Some(r) = rings.last_mut()
-                && r.last().is_none_or(|q| (*q - p).hypot() > 1e-9)
-            {
-                r.push(p);
-            }
-        }
-        _ => {}
-    });
     let mut out = BezPath::new();
-    for mut r in rings {
-        if r.len() > 1 && r.first().zip(r.last()).is_some_and(|(a, b)| (*a - *b).hypot() <= 1e-9) {
-            r.pop();
-        }
-        let n = r.len();
-        if n < 3 {
-            continue;
-        }
-        // (d.y, -d.x) points out of a ring with a positive shoelace sum (clockwise on a y-down screen).
-        let area: f64 = (0..n).map(|i| r[i].to_vec2().cross(r[(i + 1) % n].to_vec2())).sum();
-        let side = if area > 0.0 { 1.0 } else { -1.0 };
-        let normal = |a: Point, b: Point| {
-            let d = b - a;
-            let l = d.hypot();
-            if l > 1e-12 { Vec2::new(d.y, -d.x) * (side / l) } else { Vec2::ZERO }
-        };
-        for i in 0..n {
-            let (prev, p, next) = (r[(i + n - 1) % n], r[i], r[(i + 1) % n]);
-            let (a, b) = (normal(prev, p), normal(p, next));
-            let sum = a + b;
-            let k = 1.0 + a.dot(b);
-            let mut d = if k > 1e-6 { sum * (grow / k) } else { a * grow };
-            if d.hypot() > 2.0 * grow {
-                d = d * (2.0 * grow / d.hypot());
-            }
-            let q = p + d;
-            if i == 0 {
-                out.move_to(q);
-            } else {
-                out.line_to(q);
-            }
-        }
-        out.close_path();
+    for r in crate::thin::polygons(path.iter(), 0.1) {
+        let (area, _) = crate::thin::measured(&r);
+        crate::thin::push_grown(&mut out, &r, if area > 0.0 { 1.0 } else { -1.0 }, grow);
     }
     out
 }

@@ -205,8 +205,9 @@ pub struct RenderOptions {
     pub precise: bool,
     /// Exports: Art Optimized edges are supersampled ([`supersample_factor`]): the art is drawn
     /// with hard edges at several times the size and averaged down, so shapes that meet edge to
-    /// edge leave no seam of the background between them (#983). Off, edges are smoothed shape by
-    /// shape (the canvas).
+    /// edge leave no seam of the background between them (#983). Paths and strokes thinner than a
+    /// pixel of the larger drawing are drawn a pixel thick there, so none is lost. Off, edges are
+    /// smoothed shape by shape (the canvas).
     pub supersample: bool,
     /// With [`Self::supersample`]: the art is drawn as finely as its images need, as a frame drawn
     /// by ink planes is, also when this one isn't. Parts of one picture that are drawn apart and
