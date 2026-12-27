@@ -3055,10 +3055,11 @@ fn photoshop_filters_draw_and_follow_a_pan_from_the_cache() {
     let a = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
     assert!(lum(a.pixel(31, 31)) > 60, "the spin softens the corners: {:?}", a.pixel(31, 31));
     assert_eq!(lum(a.pixel(50, 50)), 0, "the centre stays");
-    assert!(lum(a.pixel(50, 28)) < WHITE, "turned corners reach past the sides");
+    // The corners pass here for a third of the spin, so at least one of Draft's four samples meets them.
+    assert!(lum(a.pixel(62, 28)) < WHITE, "turned corners reach past the sides");
     // Panned: the cached raster moves with the view.
     let b = r.render(&d, 100, 100, Affine::translate((10.0, 3.0)), &opts);
-    for (x, y) in [(31, 31), (50, 28), (69, 50), (40, 66)] {
+    for (x, y) in [(31, 31), (62, 28), (69, 50), (40, 66)] {
         assert_eq!(a.pixel(x, y), b.pixel(x + 10, y + 3), "({x}, {y})");
     }
     // A fresh renderer draws the panned view the same.
@@ -9507,7 +9508,6 @@ fn photoshop_filters_on_content_larger_than_the_budget() {
         let img = Renderer::new().render(&d, 200, 200, view, &opts);
         // The view shows the square's right side half way down: inside left, outside right.
         assert!(lum(img.pixel(40, 100)) < 600, "{id}: inside {:?}", img.pixel(40, 100));
-        // (Smart Blur's wide samples read a blurred copy: a faint fringe under its threshold.)
         assert!(lum(img.pixel(190, 100)) >= WHITE - 3 * 25, "{id}: outside {:?}", img.pixel(190, 100));
     }
 }

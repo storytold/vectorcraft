@@ -152,6 +152,7 @@ impl RasterFx {
                 | PixelFx::PosterEdges { .. }
                 | PixelFx::RoughPastels { .. }
                 | PixelFx::Underpainting { .. }
+                | PixelFx::Crystallize { .. }
                 | PixelFx::Pointillize { .. }
                 | PixelFx::Patchwork { .. }
                 | PixelFx::StainedGlass { .. }

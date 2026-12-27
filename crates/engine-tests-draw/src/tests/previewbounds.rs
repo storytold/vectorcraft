@@ -432,7 +432,7 @@ fn a_fill_at_zero_opacity_casts_no_shadow_and_keeps_a_white_rasterize() {
     let rasterized = square_with(&mut s, 300.0, "rasterize", white, Some(0));
     let flood = json!({"xml": r##"<filter id="Flood"><feFlood flood-color="#ff0000"/></filter>"##});
     let flooded = square_with(&mut s, 500.0, "svg.filter", flood, Some(0));
-    let blurred = square_with(&mut s, 700.0, "blur.smart", json!({"radius": 30}), Some(0));
+    let blurred = square_with(&mut s, 700.0, "blur.gaussian", json!({"radius": 30}), Some(0));
     preview(&mut s, true);
     assert_eq!(s.transform_bounds(&[blurred]).unwrap(), Rect::new(670.0, 70.0, 830.0, 230.0));
     let opaque_flood = s.transform_bounds(&[flooded]).unwrap();
