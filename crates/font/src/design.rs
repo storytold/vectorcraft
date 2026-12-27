@@ -759,7 +759,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     if letters.plan.is_variable() {
         flags |= Flags::LSB_AT_X_0;
     }
-    let (mac_style, selection) = style_flags(style);
+    let (mac_style, mut selection) = style_flags(style);
     let head = Head {
         flags,
         mac_style,
