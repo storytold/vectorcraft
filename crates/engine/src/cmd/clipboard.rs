@@ -934,14 +934,16 @@ impl Clipboard {
 
     /// The color spaces the objects' colors showed through when they were copied
     /// ([`Self::source_profiles`]), whichever document is in front and whatever the working spaces are
-    /// now; without them, those of the profiles assigned to the document the objects came from.
+    /// now; without them, those of the profiles assigned to the document the objects came from. The
+    /// active ones when neither is known.
     pub(super) fn color_spaces(&self) -> Arc<vectorcraft_color::cms::Cms> {
+        use vectorcraft_color::cms;
         let assigned = &self.source_settings.color_profiles;
-        let [rgb, cmyk] = match &self.source_profiles {
-            Some([rgb, cmyk]) => [Some(rgb.as_str()), Some(cmyk.as_str())],
-            None => [assigned.rgb.as_deref(), assigned.cmyk.as_deref()],
-        };
-        vectorcraft_color::cms::for_document(rgb, cmyk)
+        match (&self.source_profiles, assigned.rgb.as_deref(), assigned.cmyk.as_deref()) {
+            (Some([rgb, cmyk]), ..) => cms::for_document(Some(rgb), Some(cmyk)),
+            (None, None, None) => cms::active(),
+            (None, rgb, cmyk) => cms::for_document(rgb, cmyk),
+        }
     }
 
     /// A document to measure the type of the clipboard in, for [`Self::with_type_of`]: the objects as
