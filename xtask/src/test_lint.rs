@@ -243,6 +243,10 @@
 //! - `paired-search`: a loop that searches the rest of a text twice on each pass and uses the nearer
 //!   result ([`paired_search`]).
 //!
+//! One more rule reads code that ships, for memory:
+//! - `copied-file`: a function that gets bytes as a `&[u8]` and copies all of them into a new `Arc` or a
+//!   dialog's file ([`copied_file`]).
+//!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
 //! or a test function.
@@ -278,6 +282,7 @@ mod color_presence;
 mod command_params;
 pub mod command_reads;
 mod command_specs;
+mod copied_file;
 mod counted_rows;
 mod deep_stack;
 mod default_brush;
@@ -447,6 +452,7 @@ pub enum Rule {
     CountedRows,
     NameScanInLoop,
     PairedSearch,
+    CopiedFile,
 }
 
 impl Rule {
@@ -521,6 +527,7 @@ impl Rule {
         Rule::CountedRows,
         Rule::NameScanInLoop,
         Rule::PairedSearch,
+        Rule::CopiedFile,
     ];
 
     pub fn id(self) -> &'static str {
@@ -595,6 +602,7 @@ impl Rule {
             Rule::CountedRows => "counted-rows",
             Rule::NameScanInLoop => "name-scan-in-loop",
             Rule::PairedSearch => "paired-search",
+            Rule::CopiedFile => "copied-file",
         }
     }
 
@@ -764,6 +772,9 @@ impl Rule {
             Rule::PairedSearch => {
                 "search once for whichever comes first, with `rest.find(['{', ';'])` or a helper like `find_any` in crates/svg/src/import/scan.rs: a text that holds one of them many times makes each pass read all of the rest for the other"
             }
+            Rule::CopiedFile => {
+                "take the file as an `&Arc<Vec<u8>>`, share it with `Arc::clone`, and let the callers pass the `Arc` they hold: a copy keeps a large file in memory twice. Store an `Arc<Vec<u8>>` in types that hold the bytes. If the bytes are few, or no caller holds an `Arc`, say so in an allow comment"
+            }
         }
     }
 
@@ -786,7 +797,8 @@ pub struct Hit {
     /// brace, for a rule about a whole test or `all-unguarded`, through the second operand for
     /// `self-compare` and `mirror`, through the compared operand or condition for `exact-pixel`,
     /// through the variable's name for `env-gate-unset`, through the attribute's
-    /// `]` for `ignore-without-reason`, through the call's `)` for `reads-source`, else `line`. This span
+    /// `]` for `ignore-without-reason`, through the call's `)` for `reads-source`, from the `new`
+    /// through `line` for `copied-file`, else `line`. This span
     /// controls changed-line detection; `all-unguarded` and `self-compare` exemptions still apply
     /// only near `line`.
     pub first: usize,
@@ -853,13 +865,14 @@ fn route_gate_changed(
         || base_overrides.get(path).is_some_and(|routes| routes.iter().any(|(parent, _)| changed.contains_key(parent)))
 }
 
-/// The slow loops among `hits`, which no changed line of the file touches, that the lint did not
-/// report at the base: only test builds had the loop, in a module file or in an inline module, or an
-/// allow comment left it out. The file at `base` is read under `base_ctx`. A loop is known by the line
-/// of its hit, which the diff follows to the base, so a module that gets another name keeps its loops,
-/// and an equal loop elsewhere in the file does not stand in for one.
+/// The slow loops and the copied files among `hits`, which no changed line of the file touches, that the
+/// lint did not report at the base: only test builds had the loop, in a module file or in an inline
+/// module, an allow comment left it out, or a parameter that is copied had another type. The file at
+/// `base` is read under `base_ctx`. A loop is known by the line of its hit, which the diff follows to the
+/// base, so a module that gets another name keeps its loops, and an equal loop elsewhere in the file does
+/// not stand in for one.
 fn newly_slow(root: &Path, base: &str, path: &str, hits: &[Hit], base_ctx: &Ctx) -> Result<Vec<Hit>, String> {
-    let slow = |h: &Hit| matches!(h.rule, Rule::NameScanInLoop | Rule::PairedSearch);
+    let slow = |h: &Hit| matches!(h.rule, Rule::NameScanInLoop | Rule::PairedSearch | Rule::CopiedFile);
     if !hits.iter().any(slow) {
         return Ok(vec![]);
     }
@@ -3326,6 +3339,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(counted_rows::hits(&file, inherited_cfgs));
     hits.extend(name_scan::hits(&file, inherited_cfgs));
     hits.extend(paired_search::hits(&file, inherited_cfgs));
+    hits.extend(copied_file::hits(&file, inherited_cfgs));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
@@ -22201,6 +22215,30 @@ mod tests {
         let allowed = src.replace("    while", "    // test-lint: allow paired-search a line has at most 80 characters\n    while");
         assert_ne!(src, allowed);
         assert_eq!(counted(src, "mod child;\n", Some(&allowed)), [2], "the change takes the allow comment away");
+    }
+
+    #[test]
+    fn an_unchanged_copy_of_a_file_counts_when_the_change_makes_it_one() {
+        let path = "crates/x/src/open.rs";
+        let src = "fn keep(bytes: &[u8]) -> Arc<Vec<u8>> {\n    Arc::new(bytes.to_vec())\n}\n";
+        let hits = lint_file(path, src, &ctx());
+        assert_eq!(hits.iter().map(|h| (h.rule, h.line)).collect::<Vec<_>>(), [(Rule::CopiedFile, 2)]);
+        let repo = TempRepo::new("copied-file");
+        std::fs::create_dir_all(repo.join("crates/x/src")).unwrap();
+        git(&repo, &["init", "--quiet"]).unwrap();
+        for (base, lines, case) in [
+            (src.to_owned(), vec![], "the copy was there"),
+            (format!("// Keep the file.\n{src}"), vec![], "the line of the copy moved"),
+            (src.replace("&[u8]", "&Page"), vec![2], "the parameter had another type"),
+            (format!("#![cfg(test)]\n{src}"), vec![2], "only test builds had it"),
+        ] {
+            std::fs::write(repo.join(path), base).unwrap();
+            git(&repo, &["add", "-A"]).unwrap();
+            let tree = git(&repo, &["write-tree"]).unwrap();
+            std::fs::write(repo.join(path), src).unwrap();
+            let new = newly_slow(&repo, &tree, path, &hits, &ctx()).unwrap();
+            assert_eq!(new.iter().map(|h| h.line).collect::<Vec<_>>(), lines, "{case}");
+        }
     }
 
     #[test]
