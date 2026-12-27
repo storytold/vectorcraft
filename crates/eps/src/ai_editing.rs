@@ -518,18 +518,13 @@ struct Written {
 /// again with that type as its outlines. When a graph's designs are defined and art is left out, it is
 /// written again with the graphs drawn with designs as their art, so that the definitions take no room
 /// from the art. The data holds one brush library, which the brushes of placed files join
-/// ([`vectorcraft_brush::carry_placed_brushes`]). Colors are worked out in the profiles the document is
-/// assigned, whichever ones are active, and in the active ones when it has none.
+/// ([`vectorcraft_brush::carry_placed_brushes`]).
 fn export_held(source: &Document, o: &AiEditingOptions, max_objects: usize, keep_wraps: bool, eps_page: Option<Rect>) -> Result<Written, String> {
-    use vectorcraft_color::cms;
     use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
     let live = (keep_wraps, true, writer::ImageEffects::All);
     let source = vectorcraft_brush::carry_placed_brushes(source, false);
-    let [rgb, cmyk] = [&source.color_profiles.rgb, &source.color_profiles.cmyk].map(|name| name.as_deref().map(cms::canonical_name));
-    let own = if rgb.is_some() || cmyk.is_some() { cms::for_document(rgb, cmyk) } else { cms::active() };
-    let write = || export_held_inner(&source, o, max_objects, live, eps_page, &Refused::default());
-    let (out, fallback) = with_lobe_fallback(|| cms::with_active(own.clone(), write));
+    let (out, fallback) = with_lobe_fallback(|| export_held_inner(&source, o, max_objects, live, eps_page, &Refused::default()));
     let (mut out, _) = out?;
     if fallback {
         out.warnings.push(STROKE_OUTLINE_LOBES.into());

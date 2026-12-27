@@ -757,7 +757,7 @@ impl<'p> Colors<'p> {
                 }
             }
             // Its palette's colors are DeviceRGB ones.
-            ("Indexed", 1) if inner.contains("base: ColorSpace(DeviceRgb)") => Space::Rgb,
+            ("Indexed", 1) if inner.contains("base: ColorSpace(DeviceRgb") => Space::Rgb,
             ("ICCBased", 4) => {
                 self.icc_cmyk = true;
                 Space::Cmyk
@@ -777,7 +777,7 @@ impl<'p> Colors<'p> {
                     // told.
                     Some((i, first)) if found.all(|(_, s)| s.names == first.names) => Space::Inks(i),
                     // Its RGB is the tint transform's, in the alternate space.
-                    _ if inner.contains("alternate_space: ColorSpace(DeviceRgb)") => Space::Rgb,
+                    _ if inner.contains("alternate_space: ColorSpace(DeviceRgb") => Space::Rgb,
                     _ => Space::Other,
                 }
             }

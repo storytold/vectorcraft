@@ -14,7 +14,7 @@ use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::cmyk::{Inks, TooLarge};
 use vectorcraft_doc::source_icc::{SampleProfile, Scratch, rgba_in_srgb};
-use vectorcraft_doc::{FillLayer, ImageBlob, ImageObject, LinkInfo, Node};
+use vectorcraft_doc::{Document, FillLayer, ImageBlob, ImageObject, LinkInfo, Node};
 use vectorcraft_eps_read::ai_editing::OPAQUE_INK_KEY;
 
 use super::super::program::{PAYLOAD, Payloads};
@@ -129,6 +129,12 @@ pub(super) struct SampleCache {
     bytes: usize,
     /// The image read last that `kept` had no room for, and its pixels.
     last: Option<(ImageBlob, Option<Read>)>,
+}
+
+/// The profiles that `doc` is assigned, or the active ones when it has none.
+pub(super) fn image_profiles(doc: &Document) -> Arc<cms::Cms> {
+    let [rgb, cmyk] = [&doc.color_profiles.rgb, &doc.color_profiles.cmyk].map(|name| name.as_deref().map(cms::canonical_name));
+    if rgb.is_some() || cmyk.is_some() { cms::for_document(rgb, cmyk) } else { cms::active() }
 }
 
 /// Whether `a` is the image `b`: the same data and MIME type.
@@ -830,10 +836,10 @@ impl Writer<'_> {
         let colorized = match last {
             Some((.., colorized)) => colorized.clone(),
             None => {
-                let samples = match &with {
+                let samples = cms::with_active(self.image_cms.clone(), || match &with {
                     Colorize::Ink(ink, tint) => read.0.tints(ink.clone(), *tint),
                     Colorize::Color(color, opaque) => read.0.flat(*color, *opaque),
-                };
+                });
                 let colorized = Arc::new((samples, read.1));
                 self.last_colorized = Some((read.clone(), with, colorized.clone()));
                 colorized
@@ -918,6 +924,8 @@ impl Writer<'_> {
     /// [`SampleCache`] has room for and each written whole in its own colors, whose samples the
     /// payloads hold.
     pub(super) fn samples(&mut self, blob: &ImageBlob) -> Option<Read> {
+        let image_cms = self.image_cms.clone();
+        let read_own = || cms::with_active(image_cms.clone(), || Samples::of(blob)).map(Arc::new);
         #[cfg(test)]
         if LAST_SAMPLES_ONLY.with(Cell::get) {
             if let Some((last, read)) = &self.read_samples.last
@@ -926,7 +934,7 @@ impl Writer<'_> {
             {
                 return read.clone();
             }
-            let read = Samples::of(blob).map(Arc::new);
+            let read = read_own();
             self.read_samples.last = Some((blob.clone(), read.clone()));
             return read;
         }
@@ -934,7 +942,7 @@ impl Writer<'_> {
             return read;
         }
         let whole = self.whole_images.get(&(Arc::as_ptr(&blob.bytes) as usize)).and_then(|w| w.read(blob, &self.payloads));
-        let read = whole.or_else(|| Samples::of(blob).map(Arc::new));
+        let read = whole.or_else(read_own);
         self.read_samples.keep(blob, read.clone());
         read
     }

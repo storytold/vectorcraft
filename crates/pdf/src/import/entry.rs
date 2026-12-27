@@ -829,9 +829,11 @@ fn read_pages(
     b.line_outlines = opts.line_outlines;
     b.intent_cmyk = crate::import_image::output_intent_cmyk(pdf);
     b.written_here = crate::file_info::written_here(original);
-    let edited = picked.iter().filter_map(|&n| pages.get(n)).any(crate::pages::has_private_data);
-    b.colors.uncalibrated_rgb = opts.uncalibrated_rgb && edited;
-    b.colors.rgb_apart = opts.placed || edited;
+    let any_picked = |has: fn(&craft::pdf::syntax::page::Page<'_>) -> bool| picked.iter().filter_map(|&n| pages.get(n)).any(has);
+    b.colors.uncalibrated_rgb = opts.uncalibrated_rgb && any_picked(crate::pages::has_private_data);
+    // The page's art can come in beside art of the editing data, in the profile that has.
+    let in_profile = opts.placed || any_picked(crate::pages::has_editing_data);
+    b.colors.rgb_apart = in_profile;
     let cache = InterpreterCache::new();
     let mut x = 0.0;
     // Where the next page's art may begin (a `.ai` page's art reaches past its artboard).
@@ -1056,7 +1058,7 @@ fn read_pages(
     for (k, blob) in b.images.drain() {
         doc.images.insert(k, blob);
     }
-    let srgb_but = b.colors.srgb_but(|| if opts.placed || edited { crate::import_profile::rgb_profile(original) } else { None });
+    let srgb_but = b.colors.srgb_but(|| if in_profile { crate::import_profile::rgb_profile(original) } else { None });
     take_colors(original, opts, &mut doc, &mut b);
     warn_mixed_inks(&mut b);
     // Before anything walks the tree by recursion (`fix_next_id` does): nested clips can be deeper

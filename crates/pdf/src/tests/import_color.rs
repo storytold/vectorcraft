@@ -1037,6 +1037,11 @@ fn colour_spaces_are_read_from_the_interpreters_debug_form() {
         ("ColorSpace(ICCBased(ICCColor {..}))", 3, Space::Profiled),
         ("ColorSpace(Indexed(Indexed { base: ColorSpace(DeviceRgb), present: 2 }))", 1, Space::Rgb),
         ("ColorSpace(Indexed(Indexed { base: ColorSpace(DeviceCmyk), present: 2 }))", 1, Space::Other),
+        // The interpreter names the profile fallbacks of a space beside it.
+        ("ColorSpace(DeviceRgb, None)", 3, Space::Rgb),
+        ("ColorSpace(Indexed(Indexed { base: ColorSpace(DeviceRgb, None), present: 2 }), None)", 1, Space::Rgb),
+        ("ColorSpace(Indexed(Indexed { base: ColorSpace(DeviceCmyk, None), present: 2 }), None)", 1, Space::Other),
+        ("ColorSpace(Separation(Separation { alternate_space: ColorSpace(DeviceRgb, None), tint_transform: Function(..) }), None)", 1, Space::Rgb),
         ("ColorSpace(Lab(Lab { range: [] }))", 3, Space::Other),
         ("ColorSpace(Separation(Separation { tint_transform: Function(Type2(..)) }))", 1, Space::Other),
         ("ColorSpace(DeviceCmyk)", 3, Space::Other),

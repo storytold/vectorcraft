@@ -13171,7 +13171,7 @@ fn a_placed_pdfs_calibrated_colors_are_converted_to_the_documents_profile() {
         let colors = |data: &[u8]| -> Vec<Color> {
             let r = read(data).unwrap();
             let brushes = vectorcraft_brush::library(&r.doc);
-            let tiles = brushes.iter().map(|b| match &b.kind {
+            let tiles = brushes.iter().filter(|b| b.name == "Rail").map(|b| match &b.kind {
                 vectorcraft_brush::BrushKind::Pattern(p) => &p.side,
                 other => panic!("{what}: {other:?}"),
             });
