@@ -11,6 +11,7 @@ use crate::*;
 
 mod long_ink_names;
 mod nested_patterns;
+mod overprint_tiles;
 mod reads_back;
 mod scaled_patterns;
 

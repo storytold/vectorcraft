@@ -110,6 +110,25 @@ impl Exporter<'_> {
         let room = self.symbol_limit.saturating_sub(self.symbol_nodes);
         Search::new(self, Sought::Blending, room).root(art, None, At::default())
     }
+
+    /// Whether blending in the tiles of `def`, written as tile instances, reaches what is below them.
+    /// `moved` is whether their placement may have all of them drawn already placed
+    /// ([`may_move_tiles`]). Symbols count whatever number of symbol objects the page may still draw.
+    pub(super) fn instances_blend(&self, def: &PatternDef, moved: bool) -> bool {
+        let mut search = Search::new(self, Sought::Blending, u64::MAX);
+        (search.pattern_depth, search.dense_stand_ins) = (self.pattern_depth, true);
+        let form = if moved { Tiles::Moved } else { Tiles::Instances };
+        search.tiles(def, form, At { inline_depth: self.inline_depth, area: Some(TILE_PAGE), ..At::default() })
+    }
+
+    /// Whether blending in `pieces`, the brush art of a stroke, reaches what is below them when no group
+    /// isolates them. Symbols count whatever number of symbol objects the page may still draw.
+    pub(super) fn pieces_blend(&self, pieces: &[Node]) -> bool {
+        let mut search = Search::new(self, Sought::Blending, u64::MAX);
+        (search.pattern_depth, search.dense_stand_ins) = (self.pattern_depth, true);
+        let at = At { inline_depth: self.inline_depth, area: Some(TILE_PAGE), ..At::default() };
+        pieces.iter().any(|piece| !search.charge(piece) || search.node(piece, Some(TILE_PAGE), at))
+    }
 }
 
 /// Whether the object is drawn as members of its own. The members of a compound path are one shape.
@@ -338,6 +357,8 @@ struct Search<'s, 'a> {
     symbol_counts: HashMap<usize, u64>,
     /// The one paint of each pattern nested too deep for its tiles, by its address.
     stand_ins: HashMap<usize, Option<StandIn>>,
+    /// Whether the one paint of a pattern counts too where its tiles may be too many to write.
+    dense_stand_ins: bool,
     /// The images found whose pixels were not looked at yet, by the address of their bytes and
     /// whether they are written at 16 bits.
     images: Images,
@@ -364,6 +385,7 @@ impl<'s, 'a> Search<'s, 'a> {
             room,
             symbol_counts: HashMap::new(),
             stand_ins: HashMap::new(),
+            dense_stand_ins: sought == Sought::Mixing,
             images: HashMap::new(),
             discard_white: None,
         }
@@ -1013,7 +1035,7 @@ impl<'s, 'a> Search<'s, 'a> {
     /// Whether the tiles of a stroke's paint, or the brush art drawn in its place, show what is
     /// sought. Brush pieces count where the stroke places them on the page. Art drawn elsewhere
     /// can scale independently of stroke weights. The brush art of a translucent stroke is drawn
-    /// in an isolated group.
+    /// in an isolated group, unless it overprints and does not blend ([`Exporter::pieces_blend`]).
     fn stroke(&mut self, n: &Node, st: &StrokeLayer, page: Option<Rect>, at: At, text: Option<&TextArt<'_>>) -> bool {
         let brush = if at.in_brush { None } else { self.ex.brushes.stroke(self.ex.doc, st) };
         let Some(brush) = brush else {
@@ -1083,7 +1105,8 @@ impl<'s, 'a> Search<'s, 'a> {
 
     /// Whether the tiles of a pattern paint show what is sought. A tiling pattern draws its cell as
     /// a non-isolated group (ISO 32000-1, 11.6.7), so blending in the tiles reaches the art below.
-    /// A pattern written as its tile instances isolates their blending when its opacity is below 1.
+    /// A pattern written as its tile instances isolates their blending when its opacity is below 1, or
+    /// overprints without a group when they don't blend ([`Exporter::instances_blend`]).
     fn paint(&mut self, p: &Paint, opacity: f32, at: At) -> bool {
         let Paint::Pattern { pattern, xf } = p else { return false };
         let Some(def) = self.ex.doc.pattern(pattern) else { return false };
@@ -1117,7 +1140,7 @@ impl<'s, 'a> Search<'s, 'a> {
             return false;
         }
         // A fill of too many tiles is written as one paint, which no group of the tiles isolates.
-        if self.sought == Sought::Mixing && self.stand_in(def, opacity) {
+        if self.dense_stand_ins && self.stand_in(def, opacity) {
             return true;
         }
         if blending && opacity < 1.0 {

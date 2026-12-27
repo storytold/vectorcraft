@@ -105,7 +105,8 @@ impl Exporter<'_> {
             self.items_past_limits(s, below.iter().chain(above), bp, brushes, page);
         }
         if let Some(fl) = faded {
-            s.push_opacity(norm(fl.opacity));
+            let overprints = self.overprints_on(s, BlendMode::Normal);
+            self.push_paint_opacity(s, page, fl.opacity, overprints);
         }
         // Real text: the characters' fills as text in embedded fonts. The type's transform is
         // pushed for each fill and stroke of the characters, inside its form when the fill or

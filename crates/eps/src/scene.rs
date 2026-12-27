@@ -13,6 +13,7 @@ use vectorcraft_color::cms::PROCESS_PLATES;
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::cmyk::TooLarge;
 use vectorcraft_doc::image_quad::max_stretch;
+use vectorcraft_doc::overprint::DiscardWhite;
 use vectorcraft_doc::pattern::{NESTED_OFF_PLATE_WARNING, NESTED_WARNING};
 use vectorcraft_doc::separated::{InkPlate, PlatesStopped, Separated};
 use vectorcraft_doc::{
@@ -28,6 +29,10 @@ use crate::colorants::Colorants;
 use crate::print::fonts::{FontJob, UsedGlyphs, font_name};
 use crate::ps::{self, clip_op, fill_op, push_nums, push_unpainted};
 use crate::{EpsOptions, Level, Overprint};
+
+mod tile_cuts;
+
+use tile_cuts::{CutTiles, TILES_KNOCK_OUT, TileCuts};
 
 /// How deep symbols and brush art may nest in one another (deeper art is left out).
 const MAX_NEST: u32 = 8;
@@ -364,12 +369,27 @@ fn paints_area(p: &Paint) -> bool {
     }
 }
 
+/// Append the dash operator of `st`, its lengths with at most `places` decimals.
+fn push_dash(s: &mut String, st: &StrokeLayer, places: u32) {
+    // Dashes that would all be written as 0 are no dash array: the line is solid.
+    let least = 0.5 * 10f64.powi(-(places as i32));
+    let dash = st.dash.as_ref().filter(|d| d.is_drawn() && d.pattern.iter().any(|v| *v > least));
+    s.push('[');
+    if let Some(d) = dash {
+        ps::push_nums_places(s, &d.pattern, places);
+    }
+    s.push_str("] ");
+    ps::push_num_places(s, dash.map_or(0.0, |d| d.offset), places);
+    s.push_str(" d\n");
+}
+
 fn overlaps(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
 }
 
 pub(crate) struct Scene<'a> {
     doc: &'a Document,
+    discard_white: OnceCell<DiscardWhite>,
     /// The art boxes of `doc`'s symbols, which the walk measures symbol instances by when it
     /// leaves out objects outside the region ([`SymbolBoxes::quick`]). The box of an instance whose
     /// art holds brushed strokes grows by as far as their brush art can paint
@@ -431,6 +451,10 @@ pub(crate) struct Scene<'a> {
     tile_work: TileWork,
     /// The most the page body may grow to ([`MAX_BODY`]).
     max_body: usize,
+    /// How many times something was left out at that limit.
+    left_out: usize,
+    /// Whether the object being written holds cut tiles with a part left out ([`Self::tiles`]).
+    cut_short: bool,
     /// Symbols and brush art being written inside one another.
     nest: u32,
     /// Pattern tiles being written inside one another ([`Self::tiles`]).
@@ -481,6 +505,7 @@ impl<'a> Scene<'a> {
     pub fn new(doc: &'a Document, o: &'a EpsOptions) -> Self {
         Self {
             doc,
+            discard_white: OnceCell::new(),
             symbols: doc.symbol_boxes().quick().with_brush_art(),
             o,
             region: o.region,
@@ -509,6 +534,8 @@ impl<'a> Scene<'a> {
             pending: 0,
             tile_work: TileWork::default(),
             max_body: MAX_BODY,
+            left_out: 0,
+            cut_short: false,
             nest: 0,
             pattern_depth: 0,
             painted: 0,
@@ -649,6 +676,9 @@ impl<'a> Scene<'a> {
     }
 
     fn warn(&mut self, w: &str) {
+        if w == TOO_LARGE {
+            self.left_out += 1;
+        }
         if !self.warnings.iter().any(|x| x == w) {
             self.warnings.push(w.to_string());
         }
@@ -857,6 +887,20 @@ impl<'a> Scene<'a> {
         matches!(paint, Paint::Solid { swatch: Some(name), tint, .. } if *tint > 0.0 && self.doc.swatch(name).is_some_and(|s| s.spot && s.paint.color().is_some()))
     }
 
+    /// Whether an image with pixels `blob` and a solid colorize paint is drawn in that paint, not in its
+    /// own colors. Separated colorized artwork retains the original coverage samples, which can be RGB.
+    /// The encoder derives their darkness in the plate ink.
+    fn draws_colorized(&self, blob: Option<&ImageBlob>) -> bool {
+        blob.is_none_or(|b| if self.plate { b.takes_colorize() } else { b.gray_source().is_some() })
+    }
+
+    /// Whether an image colorized with `paint` knocks out with Discard White Overprint. Off a plate, a white
+    /// process color does (a plate's colors come from the separator, which has applied it already); a
+    /// spot ink with a white color still overprints, as it is written as that ink.
+    fn discards_image_white(&self, paint: &Paint) -> bool {
+        !self.plate && vectorcraft_doc::overprint::is_white(paint) && self.discard_white.get_or_init(|| DiscardWhite::of(self.doc)).discards(paint)
+    }
+
     /// Turn overprinting on for one paint (when overprints are preserved); `false` when it stays off
     /// or is already on (a pattern's tiles inside an overprinting pattern fill).
     fn overprint_on(&mut self, overprint: bool) -> bool {
@@ -906,6 +950,7 @@ impl<'a> Scene<'a> {
         self.note_losses(n);
         let (was, placed, codes, glyphs) = (self.body.len(), self.placements.len(), self.codes.len(), self.used_order.len());
         let (size, painted, warned) = (self.size(), self.painted, self.warned_undistorted());
+        let outer_short = std::mem::take(&mut self.cut_short);
         match &n.kind {
             NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
                 children.iter().for_each(|c| self.node(c, false));
@@ -936,15 +981,8 @@ impl<'a> Scene<'a> {
                             && self.o.overprint == Overprint::Preserve
                             && n.colorize_overprints()
                             && vectorcraft_doc::overprint::is_white(p) => {}
-                    // Off a plate, a white process color knocks out with Discard White Overprint
-                    // (a plate's colors come from the separator, which has applied it already); a
-                    // spot ink with a white color still overprints, as it is written as that ink.
-                    // Separated colorized artwork retains the original coverage samples,
-                    // which can be RGB. The encoder derives their darkness in the plate ink.
-                    Some(p @ Paint::Solid { .. }) if blob.is_none_or(|b| if self.plate { b.takes_colorize() } else { b.gray_source().is_some() }) => {
-                        let discarded = !self.plate
-                            && vectorcraft_doc::overprint::is_white(p)
-                            && vectorcraft_doc::overprint::DiscardWhite::of(self.doc).discards(p);
+                    Some(p @ Paint::Solid { .. }) if self.draws_colorized(blob) => {
+                        let discarded = self.discards_image_white(p);
                         let pixelated = n.extras().pixelated;
                         if self.in_rip && self.overprinting && discarded {
                             self.knocked_out(|s| s.colorized_image(im, blob, p, false, n.colorize_opaque(), pixelated));
@@ -1004,7 +1042,7 @@ impl<'a> Scene<'a> {
             }
             _ => {}
         }
-        if self.size() > self.max_body {
+        if self.does_not_fit(outer_short) {
             self.painted = painted;
             self.body.truncate(was);
             self.unplace(placed);
@@ -1031,6 +1069,12 @@ impl<'a> Scene<'a> {
             self.warn(vectorcraft_effects::GROUP_PAINT_LEFT_OUT);
         }
         (art, copies)
+    }
+
+    /// Whether the object just written goes past the page limit, or holds cut tiles that do. `outer_short`
+    /// is [`Self::cut_short`] of the object around it.
+    fn does_not_fit(&mut self, outer_short: bool) -> bool {
+        std::mem::replace(&mut self.cut_short, outer_short) || self.size() > self.max_body
     }
 
     /// Report a Repeater written without its distortion when the page holds some of its copies, which
@@ -1154,13 +1198,15 @@ impl<'a> Scene<'a> {
             && g.contour().is_some()
         {
             let (body, warnings) = (self.body.len(), self.warnings.len());
-            let (placed, codes) = (self.placements.len(), self.codes.len());
+            let (placed, codes, left_out) = (self.placements.len(), self.codes.len(), self.left_out);
             let image = self.contour_image(g, bp, rule, overprint);
             if image.is_none() || self.size() > self.max_body {
                 self.body.truncate(body);
                 self.warnings.truncate(warnings);
                 self.unplace(placed);
                 self.forget_codes(codes);
+                // One color stands in for the image that did not fit.
+                self.left_out = left_out;
                 self.contour_fallback(g, bp, rule, overprint);
             }
             return;
@@ -1308,11 +1354,32 @@ impl<'a> Scene<'a> {
     /// ([`PatternDef::offsets_covering`]), inside the current clip. Each is drawn in the space its
     /// art is stored in, under the tile's placement, as the canvas draws it: its strokes, dashes,
     /// brush art and symbols take the pattern's scale with it.
+    /// The tiles of an overprinting fill overprint what is below it, and their objects cover each other
+    /// ([`Self::tile_cuts`]). When part of tiles cut that way is left out at the page limit, [`Self::node`]
+    /// leaves out the object they fill.
     fn tiles(&mut self, def: &PatternDef, paint_xf: Affine, offsets: &[Vec2]) {
+        match self.tile_cuts(def, paint_xf, offsets) {
+            TileCuts::Apart => self.draw_tiles(def, paint_xf, offsets, None),
+            TileCuts::Cut(cuts) => {
+                let left_out = self.left_out;
+                self.draw_tiles(def, paint_xf, offsets, Some(&cuts));
+                // What is left out at the page limit may have covered an object that was cut for it.
+                self.cut_short |= self.left_out > left_out;
+            }
+            TileCuts::Mixed => {
+                self.warn(TILES_KNOCK_OUT);
+                self.knocked_out(|s| s.draw_tiles(def, paint_xf, offsets, None));
+            }
+        }
+    }
+
+    /// [`Self::tiles`] in the current overprint state, with their objects cut out of one another as
+    /// `cuts` says.
+    fn draw_tiles(&mut self, def: &PatternDef, paint_xf: Affine, offsets: &[Vec2], cuts: Option<&CutTiles>) {
         let (region, placed, share) = (self.region, self.placed, self.drawn_share);
         self.drawn_share *= def.drawn_share((placed * paint_xf).determinant().abs().sqrt() * share);
         self.pattern_depth += 1;
-        for &o in offsets {
+        for (i, &o) in offsets.iter().enumerate() {
             if self.size() >= self.max_body {
                 self.warn(TOO_LARGE);
                 break;
@@ -1326,9 +1393,13 @@ impl<'a> Scene<'a> {
             self.region = m.inverse().transform_rect_bbox(region);
             self.placed = placed * m;
             let empty = self.size();
-            // Hidden art stays hidden, as on the canvas.
-            for n in def.art.iter().filter(|n| n.visible) {
-                self.node(n, true);
+            if let Some(cuts) = cuts {
+                self.cut_tile(cuts, i);
+            } else {
+                // Hidden art stays hidden, as on the canvas.
+                for n in def.art.iter().filter(|n| n.visible) {
+                    self.node(n, true);
+                }
             }
             if self.size() == empty {
                 self.body.truncate(was);
@@ -1539,16 +1610,8 @@ impl<'a> Scene<'a> {
         ps::push_num_places(s, width, places);
         let _ = write!(s, " w {cap} J {join} j ");
         ps::push_num(s, if st.miter_limit.is_finite() { st.miter_limit.max(1.0) } else { 10.0 });
-        s.push_str(" M [");
-        // Dashes that would all be written as 0 are no dash array: the line is solid.
-        let least = 0.5 * 10f64.powi(-(places as i32));
-        let dash = st.dash.as_ref().filter(|d| d.is_drawn() && d.pattern.iter().any(|v| *v > least));
-        if let Some(d) = dash {
-            ps::push_nums_places(s, &d.pattern, places);
-        }
-        s.push_str("] ");
-        ps::push_num_places(s, dash.map_or(0.0, |d| d.offset), places);
-        s.push_str(" d\n");
+        s.push_str(" M ");
+        push_dash(s, st, places);
     }
 
     /// Paint stroke `st` of `bp` with its brush art. False when it has no known brush.

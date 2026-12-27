@@ -121,6 +121,7 @@ impl<'a> Exporter<'a> {
             tiles_knock_out: false,
             tile_inks: HashMap::new(),
             blending_stand_ins: HashMap::new(),
+            blending_tiles: HashMap::new(),
             darken_overprints: false,
             discard_white: None,
             overprinted: false,
@@ -277,6 +278,11 @@ pub(super) fn cover(s: &mut Surface, page: Rect, level: u8, opacity: f32) {
     s.set_stroke(None);
     s.set_fill(Some(Fill { paint: rgb::Color::new(level, level, level).into(), opacity: norm(opacity), rule: krilla::paint::FillRule::NonZero }));
     s.draw_path(&p);
+}
+
+/// Whether [`cover`] fills `page` on `s`: a sheared space can take its corners past [`MAX_COORD`].
+pub(super) fn covers(s: &Surface, page: Rect) -> bool {
+    writable(s, Affine::IDENTITY, page.intersect(Rect::new(-MAX_COORD, -MAX_COORD, MAX_COORD, MAX_COORD)))
 }
 
 /// An alpha mask of constant `alpha` over the page. A group drawn through it is a transparency
