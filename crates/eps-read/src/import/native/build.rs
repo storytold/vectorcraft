@@ -1082,7 +1082,6 @@ pub(super) fn build_weighing(
     Ok((doc, notes))
 }
 
-<<<<<<< HEAD:crates/eps-read/src/import/native/build.rs
 /// What the reader keeps beside the document that the steps of its blends need.
 pub(crate) struct StepsRead<'a> {
     /// The steps as the file draws them ([`ai::Structure::drawn_steps`]).
