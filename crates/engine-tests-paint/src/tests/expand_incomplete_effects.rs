@@ -748,7 +748,7 @@ fn flatten_transparency_counts_an_incomplete_effect_of_a_clipping_path_only_wher
             if refused {
                 refuses(&mut s, FLATTEN, json!({"ids": [id.0]}), FLATTEN_ERROR, &case);
             } else {
-                let out = s.execute(FLATTEN, &json!({"ids": [id.0]})).unwrap();
+                let out = s.execute(FLATTEN, &json!({"ids": [id.0]})).unwrap_or_else(|e| panic!("{case}: {e}"));
                 assert!(out["vector"].as_u64().unwrap() > 0, "{case}: {out}");
             }
         }

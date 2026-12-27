@@ -1277,8 +1277,9 @@ impl Scratch {
                     let apart = self.set_apart(self.apart || (clips_nothing && i == 0));
                     let child = if clips && i == 0 && matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
                         // The clipping path stays intact. The region that its effects leave is only
-                        // looked at to find one that can't be applied in full.
-                        if effects::requires_whole_effects() && effects::needs_bake(c) {
+                        // looked at to find one that can't be applied in full, where the region shows
+                        // or something around it takes its shape.
+                        if effects::requires_whole_effects() && (!clips_nothing || shapes) && effects::needs_bake(c) {
                             effects::clip_outline(c);
                         }
                         (**c).clone()
@@ -3962,10 +3963,10 @@ mod tests {
     #[test]
     fn mask_art_loses_its_effects_only_when_the_mask_does_not_draw_it() {
         for (visible, opacity, kept) in [(true, 1.0, 1), (false, 1.0, 1), (true, 0.0, 0), (false, 0.0, 0)] {
-            let mut art = Node::path(NodeId(2), PathData::default(), Appearance::default());
+            let mut art = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
             (art.visible, art.opacity) = (visible, opacity);
             art.appearance.effects = vec![Effect { id: "distort.roughen".into(), params: serde_json::json!({}), visible: true }];
-            let mut n = Node::path(NodeId(1), PathData::default(), Appearance::default());
+            let mut n = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
             n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
             drop_hidden_art(&mut n, ClearShape::default());
             let art = &n.extras().mask.as_ref().unwrap().art;
