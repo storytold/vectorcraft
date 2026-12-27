@@ -2033,7 +2033,8 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
             .and_then(|l| l.parse::<harfrust::Language>().ok());
         let mut shaped = Shaped::default();
         let Shaped { raw, proportional, vpal, chars, unkerned } = &mut shaped;
-        let hb_shaped = face.hb().zip(face.shaping()).filter(|_| !unshaped).map(|(hb, shaping)| {
+        let shaping = (!unshaped).then(|| face.hb().zip(face.shaping())).flatten();
+        let hb_shaped = shaping.map(|(hb, shaping)| {
             let shaper = shaping.shaper.shaper(&hb).instance(shaping.instance.as_ref()).build();
             // The baseline and character-level pass use exactly the same resolved features.
             // Alternate positioning passes still resolve their own features, with `more` last.

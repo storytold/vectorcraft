@@ -216,9 +216,13 @@ fn packed_bundled_fonts(others: &[&str], out: &Path) -> String {
     let assets = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default()).join("../../assets/fonts");
     let mut table = format!("{{\nstatic FACES: [PackedFace; {}] = [\n", others.len() + 1);
     for file in std::iter::once(&"SourceSans3-Regular.ttf").chain(others) {
+        let name = file.strip_suffix(".ttf").and_then(|stem| stem.split_once('-'));
+        let Some((family, style)) = name.filter(|(family, style)| !family.is_empty() && !style.is_empty()) else {
+            println!("cargo::error=invalid bundled font file name {file:?}: expected Family-Style.ttf with a non-empty family and style");
+            continue;
+        };
         match craft_fonts_build::pack_file(assets.join(file), out.join("bundled-fonts")) {
             Ok(font) => {
-                let (family, style) = file.trim_end_matches(".ttf").split_once('-').unwrap_or((file, "Regular"));
                 let _ = writeln!(table, "    PackedFace::new({family:?}, {style:?}, &[\"Latn\", \"Grek\", \"Cyrl\"], {font}),");
             }
             Err(e) => println!("cargo::error={e}"),

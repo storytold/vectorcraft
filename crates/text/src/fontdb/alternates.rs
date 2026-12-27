@@ -60,7 +60,7 @@ impl FontFace {
     pub fn unencoded_glyphs(&self) -> std::sync::Arc<[u32]> {
         self.unencoded
             .get_or_init(|| {
-                let Some(font) = self.skrifa() else { return std::sync::Arc::from([]) };
+                let Some(font) = self.metadata() else { return std::sync::Arc::from([]) };
                 let mapped: std::collections::HashSet<u32> = font.charmap().mappings().map(|(_, g)| g.to_u32()).collect();
                 let count = font.maxp().map_or(0, |m| u32::from(m.num_glyphs()));
                 (1..count).filter(|g| !mapped.contains(g)).collect()

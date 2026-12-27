@@ -149,6 +149,7 @@ fn is_bold(f: &EmbeddedFace) -> bool {
 
 /// The craft-fonts faces for Japanese text, best for document text first: Mincho (serif) families,
 /// then the others, regular weights before bold. Empty when built without craft-fonts.
+/// For a packed face, `bytes` is empty. Use [`with_bytes`] to read the font file.
 pub fn japanese_document_fonts() -> Vec<&'static EmbeddedFace> {
     japanese_document_fonts_from(&CRAFT_FONTS)
 }
@@ -166,6 +167,7 @@ fn japanese_document_fonts_from(fonts: &[EmbeddedFace]) -> Vec<&EmbeddedFace> {
 /// then the Georgian ones (Noto Sans Georgian, the same for Georgian). Remaining faces follow in manifest order, so every explicitly supplied family can be selected.
 /// The tab-title face (role `tab`), which only document tab titles draw in, is left out.
 /// Empty when built without craft-fonts.
+/// For a packed face, `bytes` is empty. Use [`with_bytes`] to read the font file.
 pub fn document_fonts() -> Vec<&'static EmbeddedFace> {
     document_fonts_from(&CRAFT_FONTS)
 }
@@ -194,6 +196,7 @@ fn has_tab_title_face_in(fonts: &[EmbeddedFace]) -> bool {
 
 /// The craft-fonts faces for Japanese text, best for UI text first: Gothic (sans) families, then
 /// the others; `bold` puts bold faces before regular ones. Empty when built without craft-fonts.
+/// For a packed face, `bytes` is empty. Use [`with_bytes`] to read the font file.
 pub fn japanese_ui_fonts(bold: bool) -> Vec<&'static EmbeddedFace> {
     let mut v: Vec<&'static EmbeddedFace> = CRAFT_FONTS.iter().filter(|f| f.has_script("Jpan")).collect();
     v.sort_by_key(|f| (!is_gothic(f), is_bold(f) != bold));

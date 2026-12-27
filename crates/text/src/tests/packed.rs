@@ -60,6 +60,7 @@ fn a_packed_font_is_listed_and_measured_without_unpacking() {
     assert_eq!((a.postscript_names(), a.version.clone()), (b.postscript_names(), b.version.clone()));
     assert_eq!((a.outline_format(), a.embedding(), a.glyph_count()), (b.outline_format(), b.embedding(), b.glyph_count()));
     assert_eq!(a.chars(), b.chars());
+    assert_eq!(a.unencoded_glyphs(), b.unencoded_glyphs());
     assert!(a.covers('A') && !a.covers('\u{0E01}'));
     assert!(packed.catalog().families().iter().any(|family| family == VARIABLE_FAMILY), "font pickers list it");
     // Text that another font draws leaves it packed.
@@ -128,6 +129,18 @@ fn a_damaged_packed_font_draws_nothing_and_does_not_panic() {
     assert!(face.embed(&['a']).is_none());
     let cataloged = db.catalog().faces().iter().find(|f| f.family == FAMILY).cloned().expect("the catalog lists it");
     assert!(db.catalog().face_data(&cataloged).is_err());
+}
+
+#[test]
+fn a_packed_font_with_unreadable_metadata_is_skipped_without_unpacking() {
+    let font = leak(PackedFont::new(b"invalid metadata", b"\xff", &[], 1024));
+    let db = db_with(font);
+    let baseline = FontDb::with_font_dirs(vec![]);
+    baseline.set_system_fallback(false);
+
+    assert_eq!(db.families(), baseline.families());
+    assert_eq!(db.catalog().faces().len(), baseline.catalog().faces().len());
+    assert!(!font.is_unpacked());
 }
 
 /// The build stores `assets/fonts` files so that they unpack to the same bytes: Source Sans 3 Regular in every build,

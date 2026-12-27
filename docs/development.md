@@ -209,11 +209,11 @@ CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo xtask ci   # also runs the Japanese-
   has no font folder. The nightly builds use it, and so should `cargo install`, whose program
   otherwise reads the fonts from the checkout's build folder.
 - `build.rs` stores the fonts it compiles into the program deflated: `vectorcraft_text::PACKED_FONTS`
-  has the craft-fonts faces and `craft_fonts::BUNDLED_FONTS` the `assets/fonts` ones. Each font's names,
-  metrics, axes and character map stay uncompressed, so listing fonts and finding the one that has a
-  character unpack nothing. The program unpacks a font in memory once and keeps it until it quits: for a
-  document, when something first needs the whole file, such as text drawn in the font, a preview in a
-  font menu or a file that embeds it; for the interface, at the start
+  has the craft-fonts faces. `craft_fonts::BUNDLED_FONTS` has the `assets/fonts` faces and is private
+  to the crate. Each font's names, metrics, axes and character map stay uncompressed, so listing fonts
+  and finding the one that has a character unpack nothing. The program unpacks a font in memory once
+  and keeps it until it quits: for a document, when something first needs the whole file, such as text
+  drawn in the font, a preview in a font menu or a file that embeds it; for the interface, at the start
   for the faces that lead a font family and those of the interface language, and otherwise when the
   interface first needs one of the font's characters. In `CRAFT_FONTS` the `bytes` of these faces are
   empty; `craft_fonts::with_bytes` unpacks them. The language-name face is stored as it is, and so
@@ -222,8 +222,8 @@ CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo xtask ci   # also runs the Japanese-
   `font-folder-tests` step of `cargo xtask ci` runs without `VECTORCRAFT_EMBED_FONTS`, in CI's
   `font-tests` job. The text library tests read the build's font folder, and the CLI test checks
   that a missing folder is reported in JSON and on stderr.
-- Web (wasm32) builds embed only BIZ UDPGothic Regular (+4.7 MB of `.wasm`) and a few characters of
-  Noto Sans CJK SC for the language names (see Localisation below), to stay well under
+- Web (wasm32) builds embed only BIZ UDPGothic Regular (4.7 MB for the uncompressed file) and a few
+  characters of Noto Sans CJK SC for the language names (see Localisation below), to stay well under
   static hosts' per-file limits (Cloudflare Pages: 25 MiB). Shippori Mincho, which this repo used to
   embed everywhere, was 8.7 MB, so the web build is still smaller than before.
 - Document text: the Japanese faces join the font database after the bundled fonts (Mincho first),
