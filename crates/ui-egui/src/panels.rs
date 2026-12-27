@@ -1896,11 +1896,20 @@ pub(crate) fn command_warnings(answer: &Value) -> Option<Vec<&str>> {
 }
 
 /// Run `cmd` live: while dragging, preview on top of an interaction snapshot; on release, commit
-/// it as one undo step. Falls back to a plain run when no document is open.
+/// it as one undo step. Falls back to a plain run when no document is open. An error shows in the status line,
+/// the refusal while a plug-in run holds the documents included. With no document open a drag previews nothing and
+/// shows no error, since its release can still run `cmd`.
 pub(crate) fn live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, params: Value, phase: Live) {
-    let _ = try_live_run(app, label, cmd, params, phase);
+    let open = app.session.active().is_some();
+    if let Err(e) = try_live_run(app, label, cmd, params, phase)
+        && (open || phase == Live::Released)
+        && app.ui.status != e
+    {
+        app.status(e);
+    }
 }
 
+/// [`live_run`], returning the error. The status line does not show every error this returns: the caller shows it.
 pub(crate) fn try_live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, params: Value, phase: Live) -> Result<(), String> {
     // The canvas press that took the field's focus committed this gesture already (`committed_preview`).
     if phase == Live::Released && std::mem::take(&mut app.canvas.committed_preview) {
@@ -2207,6 +2216,31 @@ mod tests {
         let stroke = app.session.paint.stroke.clone();
         proxy_picks(&mut app, vec![ProxyPick::Command("paint.swap", json!({}))]);
         assert_eq!(app.session.paint.fill, stroke, "the swap runs");
+    }
+
+    /// While a plug-in run holds the documents, a panel's live edit is refused, and the refusal shows in the status
+    /// line, while dragging and on release.
+    #[test]
+    fn a_live_edit_refused_while_a_run_holds_the_documents_shows_its_error() {
+        let mut app = crate::tests::plugin_runs::held_by_a_run(|app| {
+            app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+        });
+        let doc = app.session.active().unwrap().doc.clone();
+        for phase in [Live::Dragging, Live::Released] {
+            app.status("");
+            live_run(&mut app, "Stroke Weight", "stroke.set", json!({"weight": 7}), phase);
+            assert_eq!(app.ui.status, vectorcraft_engine::EngineError::PluginBusy.to_string(), "{phase:?}");
+            assert_eq!(app.session.active().unwrap().doc, doc, "{phase:?}: the document stays");
+        }
+    }
+
+    /// With no document open, a drag previews nothing and shows no error.
+    #[test]
+    fn a_live_drag_with_no_document_shows_no_error() {
+        let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.status("");
+        live_run(&mut app, "Stroke Weight", "stroke.set", json!({"weight": 7}), Live::Dragging);
+        assert_eq!(app.ui.status, "");
     }
 
     #[test]

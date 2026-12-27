@@ -10,6 +10,32 @@ use super::*;
 
 include!("../../tests/support/panels/gradient/tests.rs");
 
+/// While a plug-in run holds the documents, the panel's edits of a freeform point, of the gradient's type and of a paint
+/// that is not a gradient yet are refused, and the refusal shows in the status line.
+#[test]
+fn a_panel_edit_refused_while_a_run_holds_the_documents_shows_its_error() {
+    let refused = |what: &str, fill: Value, run: &dyn Fn(&mut VectorcraftApp)| {
+        let mut app = crate::tests::plugin_runs::held_by_a_run(|app| {
+            app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+            app.run("paint.setFill", fill).unwrap();
+        });
+        let paints = crate::panels::current_paints(&app);
+        app.status("");
+        run(&mut app);
+        assert_eq!(app.ui.status, vectorcraft_engine::EngineError::PluginBusy.to_string(), "{what}: the refusal shows");
+        assert_eq!(crate::panels::current_paints(&app), paints, "{what}: the paints stay");
+    };
+    let freeform = json!({"gradient": {"kind": "freeform"}});
+    for phase in [Live::Dragging, Live::Released] {
+        refused(&format!("{phase:?} opacity"), freeform.clone(), &|app| {
+            set_point(app, json!({"index": 0, "opacity": 0.4, "stroke": false}), phase);
+        });
+    }
+    refused("point removal", freeform, &|app| edit_point(app, "paint.freeform.deletePoint", json!({"index": 0})));
+    refused("type", json!({"gradient": {}}), &|app| edit(app, json!({"kind": "radial"}), Live::Released));
+    refused("solid fill", json!({"color": "#336699"}), &apply_fill_draft);
+}
+
 #[test]
 fn text_range_fill_drafts_use_only_selected_characters() {
     for (start, end) in [(0, 2), (2, 4), (1, 3)] {
