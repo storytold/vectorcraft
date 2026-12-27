@@ -76,6 +76,7 @@ use std::sync::Arc;
 // PLAN: assumed `craft-color-ui`, `craft-theme`, `craft-behavior` and `craft-keymap` are dependencies of
 // vectorcraft-ui-egui (Cargo.toml is not in this set's table); `craft_ui` does not re-export them at the base.
 use craft::behavior::ColumnWidth;
+use craft::behavior::EditEvent;
 use craft::behavior::Mixed;
 use craft::behavior::Selection;
 use craft::color_ui::AreaMode;
@@ -737,6 +738,9 @@ impl Used {
 pub struct WheelUi {
     /// The HSB picked last, with its [`Owner`] and the display sRGB of the color it stored.
     hsb: Option<(Owner, [f32; 3], [f32; 3])>,
+    /// The HSB the wheel or the box was drawn with when a press on it began in the frame that the hex
+    /// field's text changed the color, until that press ends ([`Pick::drawn`]).
+    pressed_on: Option<[f32; 3]>,
     /// The OKLCH the slider rows asked for last, with the [`Owner`] and display sRGB of the color they stored.
     oklch: Option<(Owner, [f32; 3], [f64; 3])>,
     /// The HSL the slider rows asked for last, with the [`Owner`] and display sRGB of the color they stored.
@@ -1660,8 +1664,8 @@ impl Remembered {
 
 /// What a pick needs to become a color of the target: the target, the color settings, Alt (`behind`),
 /// the document's color mode and the HSB the panel showed. `drawn` is the HSB the wheel or the box
-/// was drawn with when the hex field's text changed the color in the same frame: the pick then
-/// sets only its own components ([`Sets`]).
+/// was drawn with when the hex field's text changed the color in the same frame, or in the frame
+/// that the running press began: the pick then sets only its own components ([`Sets`]).
 struct Pick<'a> {
     tgt: &'a Target,
     color: Option<Color>,
@@ -1790,6 +1794,31 @@ impl Pick<'_> {
 struct Picked {
     marker: Option<[f32; 3]>,
     edits: Vec<(EditResponse<ModelValues>, Sets)>,
+}
+
+impl Picked {
+    /// The events of the edits, in the order they are applied.
+    fn events(&self) -> impl Iterator<Item = &EditEvent<ModelValues>> {
+        self.edits.iter().flat_map(|(edit, _)| edit.events.iter())
+    }
+}
+
+impl WheelUi {
+    /// The HSB that the picks of this frame started from, where it isn't the one shown now
+    /// ([`Pick::drawn`]): `replaced`, which the hex field's text changed in this frame, or the one the
+    /// running press began on. A press keeps it until its release, which can be in a later frame.
+    fn drawn_hsb(&mut self, picked: &Picked, replaced: Option<[f32; 3]>) -> Option<[f32; 3]> {
+        if picked.events().any(|e| matches!(e, EditEvent::Begin { .. })) {
+            self.pressed_on = None;
+        }
+        let drawn = replaced.or(self.pressed_on);
+        match picked.events().last() {
+            Some(EditEvent::Commit { .. } | EditEvent::Cancel { .. }) => self.pressed_on = None,
+            Some(_) => self.pressed_on = drawn,
+            None => {}
+        }
+        drawn
+    }
 }
 
 /// The colors of the track of OKLCH row `i`, from the cache while the other two components are
@@ -2268,8 +2297,8 @@ fn show_rows(app: &mut VectorcraftApp, panel: &mut WheelUi, ui: &mut Ui, cx: &Pi
     // After a text that changed the color, a pick sets the components it moved on the color the
     // text applied; a text that left the color as it was keeps the remembered hue.
     let shown = if changed { shown_hsb(app, panel, tgt, color, cms) } else { hsb };
-    let drawn = (typed.is_some() && shown != hsb).then_some(hsb);
-    let any_pick = picked.marker.is_some() || picked.edits.iter().any(|(e, _)| e.events.iter().next().is_some());
+    let drawn = panel.drawn_hsb(&picked, (typed.is_some() && shown != hsb).then_some(hsb));
+    let any_pick = picked.marker.is_some() || picked.events().next().is_some();
     let pick = Pick { tgt, color, cms, behind, cmyk_doc, shown, drawn };
     pick.picked(app, panel, picked);
     // The slider rows show the target as the picks left it.
