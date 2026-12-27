@@ -7,7 +7,7 @@ use std::sync::Arc;
 use vectorcraft_doc::{Document, LayerColor, Node, NodeKind, PatternDef, Unit};
 
 use crate::import::import;
-use crate::import::native::{LAYERS_UNREAD, SYMBOLS_LEFT_OUT};
+use crate::import::native::{FROM_PDF_PART, HOLD_PAGE_ART, LAYERS_UNREAD, SYMBOLS_LEFT_OUT};
 
 /// `data` as ASCII85, up to the `~>`.
 pub(super) fn ascii85(data: &[u8]) -> String {
@@ -16349,9 +16349,7 @@ fn the_pdf_parts_art_goes_on_the_layers_of_the_editing_data() {
         assert_eq!(kinds(inner), ["group[2]"], "the two halves are one object of the layers");
         assert!(!doc.layers[1].visible && doc.layers[1].children().unwrap().is_empty());
         assert!(
-            notes.iter().any(|n| {
-                n.starts_with(LAYERS_UNREAD) && n.contains("they hold the art of its PDF part") && n.contains("come in empty") && crate::is_loss(n)
-            }),
+            notes.iter().any(|n| { n.starts_with(LAYERS_UNREAD) && n.contains(HOLD_PAGE_ART) && n.contains("come in empty") && crate::is_loss(n) }),
             "{notes:?}"
         );
         let drawn = |d: &Document| vectorcraft_render::Renderer::new().render_region(d, d.artboards[0].rect, 2.0 / unit, false).pixels;
@@ -16375,7 +16373,7 @@ fn a_page_that_isnt_the_layers_art_keeps_its_own_layer() {
         assert!(!read, "{notes:?}");
         assert_eq!(names(&doc), [name], "{notes:?}");
         assert_eq!(doc.layers, page.layers);
-        assert!(notes.iter().any(|n| n.starts_with(LAYERS_UNREAD) && n.ends_with("they come from its PDF part")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.starts_with(LAYERS_UNREAD) && n.ends_with(FROM_PDF_PART)), "{notes:?}");
     }
 }
 
