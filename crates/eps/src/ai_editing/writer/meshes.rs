@@ -66,6 +66,11 @@ const MAX_SPACE_BYTES: usize = 16 * 1024 * 1024;
 /// ([`region_over`]): many meshes in one clipping group each write their region.
 const MAX_WHOLE_REGION: usize = 1000;
 
+/// The places a mesh of the document is written in, on the layers or in a symbol's definition
+/// ([`Writer::art_place`]): itself, its own drawn look, and those of a group that holds it and of a
+/// group around that one, the deepest that groups with art styles nest.
+pub(super) const PLACES: usize = 4;
+
 #[cfg(test)]
 thread_local! {
     /// How many mesh records [`Writer::mesh_record`] has built on this thread.
@@ -143,11 +148,14 @@ impl Writer<'_> {
         self.meshes_live && self.clip.is_none() && self.defining.is_empty()
     }
 
-    /// May mesh `m`, which is not one of the document's own, be written here as a mesh
-    /// ([`Self::mesh_art`])? Past the object limit this holds for a mesh whose record was not
-    /// built: the caller checks the room for its patches.
-    pub(super) fn mesh_writable(&self, m: &GradientMesh) -> bool {
-        self.meshes_here() && self.mesh_art(NodeId(0), m).is_some()
+    /// Is there room within the limits ([`Self::has_art_room`]) for mesh `m`, which is not one of the
+    /// document's own, to be written here as a mesh, whole ([`Self::mesh_art`])? `None` when it isn't
+    /// written as one here however much room there is.
+    pub(super) fn mesh_fits(&self, m: &GradientMesh) -> Option<bool> {
+        if !self.meshes_here() {
+            return None;
+        }
+        self.mesh_art(NodeId(0), m).map(|a| a.record.is_some())
     }
 
     /// How mesh `m`, object `id`, is written as a mesh, or `None` when the reader would read it
@@ -235,12 +243,14 @@ impl Writer<'_> {
     }
 
     /// Where the art being written is, as an index of an entry of [`Writer::own_meshes`] and
-    /// [`Writer::own_names`]: 0 on the layers and in the definition of a pattern or a brush, 2 in a
-    /// symbol's definition (an instance baked into art on a layer keeps the ids of its symbol's
-    /// objects), and 1 more in the drawn look of an object with an art style, which is written beside
-    /// the object.
+    /// [`Writer::own_names`]: 0 on the layers and in the definition of a pattern or a brush, [`PLACES`]
+    /// in a symbol's definition (an instance baked into art on a layer keeps the ids of its symbol's
+    /// objects), and more in the drawn look of an object with an art style, which is written beside the
+    /// object: 1 more, and another for each object with an art style that holds that object
+    /// ([`Writer::styled_around`]), up to the last place.
     pub(super) fn art_place(&self) -> usize {
-        2 * usize::from(self.in_symbol) + usize::from(self.in_look)
+        let look = if self.in_look { self.styled_around.saturating_add(1).min(PLACES - 1) } else { 0 };
+        PLACES * usize::from(self.in_symbol) + look
     }
 
     /// The first swatch named `name` in the active document, or the built-in Registration swatch.
@@ -440,10 +450,13 @@ impl Writer<'_> {
 
     /// Mesh `m`, object `id`, to be written with an art style ([`Self::with_style`]), which only art
     /// that isn't cut to a clipping object is; `None` when it is written as its drawn look
-    /// ([`Self::mesh_art`]) or there is no room for it. The object holds the mesh twice, in its drawn
-    /// look too, so the swatch names of both have to fit in the reader's budget.
-    pub(super) fn styled_mesh(&self, id: NodeId, m: &GradientMesh) -> Option<StyledMesh> {
-        let record = self.mesh_art(id, m)?.record?;
+    /// ([`Self::mesh_art`]) or, with the limit's warning, there is no room for it. The object holds the
+    /// mesh twice, in its drawn look too, so the swatch names of both have to fit in the reader's budget.
+    pub(super) fn styled_mesh(&mut self, id: NodeId, m: &GradientMesh) -> Option<StyledMesh> {
+        let Some(record) = self.mesh_art(id, m)?.record else {
+            self.warn(super::OBJECT_LIMIT);
+            return None;
+        };
         let spare = self.mesh_link_spare.max(record.link_spare);
         let total = record.link_bytes.saturating_mul(2).saturating_add(self.mesh_link_bytes).saturating_add(spare);
         if record.link_bytes > 0 && total > MAX_MESH_LINK_BYTES {
@@ -492,13 +505,13 @@ pub(super) fn patch_objects(m: &GradientMesh) -> usize {
 
 /// How many meshes `doc` holds on its layers and in its symbols' art, their opacity masks' art
 /// included, by id, in each place one is written ([`Writer::art_place`]).
-pub(in crate::ai_editing) fn own_meshes(doc: &Document) -> HashMap<NodeId, [usize; 4]> {
+pub(in crate::ai_editing) fn own_meshes(doc: &Document) -> HashMap<NodeId, [usize; 2 * PLACES]> {
     let mut own = HashMap::new();
-    let roots = doc.layers.iter().map(|n| (n, 0)).chain(doc.symbols.iter().map(|s| (&s.art, 2)));
+    let roots = doc.layers.iter().map(|n| (n, 0)).chain(doc.symbols.iter().map(|s| (&s.art, PLACES)));
     for (n, place) in roots {
         walk_with_masks(n, &mut |n| {
             if matches!(n.kind, NodeKind::Mesh(_)) {
-                own.entry(n.id).or_insert([0; 4]).iter_mut().skip(place).take(2).for_each(|left| *left += 1);
+                own.entry(n.id).or_insert([0; 2 * PLACES]).iter_mut().skip(place).take(PLACES).for_each(|left| *left += 1);
             }
         });
     }

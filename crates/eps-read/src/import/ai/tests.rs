@@ -15419,8 +15419,8 @@ fn a_symbol_instance_takes_a_style_of_effects() {
     let r = read_ok(&(styles.clone() + &symbols(&symbol("Dot", &dot(), 5)) + &layer(&styled_instance("Shadow", false))));
     let a = art(&r.doc);
     assert!(matches!(a.as_slice(), [n] if matches!(n.kind, NodeKind::SymbolInstance { .. })), "{a:#?}");
-    let [(_, look)] = r.restyled[..] else { panic!("{:?}", r.restyled) };
-    assert_eq!((look.width(), look.height()), (8.0, 8.0), "a look drawn as a path has its box");
+    let [(id, look)] = r.restyled[..] else { panic!("a look drawn as a path has its box: {:?}", r.restyled) };
+    assert_eq!((id, look.width(), look.height()), (a[0].id, 8.0, 8.0));
     assert!(r.restyled_instances.is_empty(), "{:?}", r.restyled_instances);
 
     let r = read_ok(&(styles.clone() + &symbols(&symbol("Dot", &dot(), 5)) + &layer(&styled_instance("Blue", false))));
@@ -15435,6 +15435,14 @@ fn a_symbol_instance_takes_a_style_of_effects() {
     let mut live = 0;
     vectorcraft_doc::swatches::walk_with_masks(&outer.art, &mut |n| live += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
     assert_eq!(live, 0, "{:#?}", outer.art);
+}
+
+/// What `r` leaves out of the comparison with the page: the boxes of drawn looks, and the instances and
+/// groups whose own box is, without the objects that draw nothing on it.
+fn left_out_of_page(r: &Structure) -> (Vec<Rect>, Vec<vectorcraft_doc::NodeId>) {
+    let undrawn = undrawn(&r.doc);
+    let looks = r.restyled.iter().filter(|(id, _)| !undrawn.contains(id)).map(|(_, b)| *b).collect();
+    (looks, r.restyled_instances.iter().filter(|id| !undrawn.contains(id)).copied().collect())
 }
 
 /// A group with a style of effects whose drawn look holds a symbol instance comes in as the group with
@@ -15491,8 +15499,8 @@ fn the_box_of_a_drawn_look_is_what_shows_of_it() {
     let a = art(&r.doc);
     assert_eq!(a.iter().map(|n| n.opacity).collect::<Vec<_>>(), [0.0], "{a:#?}");
     // The page check leaves out the boxes of what isn't in `undrawn`.
-    let undrawn = undrawn(&r.doc);
-    assert!(r.restyled.iter().all(|(id, _)| undrawn.contains(id)), "{:?}", r.restyled);
+    assert_eq!(left_out_of_page(&r), (vec![], vec![]), "{:?}", r.restyled);
+    assert_eq!(left_out_of_page(&whole), (vec![all], vec![]));
 }
 
 /// An object whose drawn look is at 0% opacity shows nothing: neither the box of its look nor, for a
@@ -15513,7 +15521,7 @@ fn a_look_at_no_opacity_is_not_left_out_of_the_page_check() {
             let a = art(&r.doc);
             let [n] = a.as_slice() else { panic!("{what} at {opacity}: {a:#?}") };
             assert_eq!((n.appearance.effects.len(), n.opacity > 0.0), (1, shows), "{what} at {opacity}: {n:#?}");
-            assert_eq!(!r.restyled.is_empty() || !r.restyled_instances.is_empty(), shows, "{what} at {opacity}");
+            assert_eq!(left_out_of_page(&r) != (vec![], vec![]), shows, "{what} at {opacity}");
         }
     }
 }
@@ -15954,7 +15962,27 @@ fn an_envelope_of_type_without_its_style_does_not_wait_beside_one_in_its_mask() 
         }
         assert_eq!(waiting, [4], "{style}: {:?}", r.warnings);
         assert!(r.warnings.iter().any(|w| w == super::envelope::TYPE_DRAWN), "{style}: {:?}", r.warnings);
+        assert_eq!(art(&r.doc).len(), 2, "{style}: {:#?}", art(&r.doc));
         assert!(art(&r.doc).iter().all(|n| n.appearance.effects.is_empty()), "{style}: {:#?}", art(&r.doc));
+    }
+}
+
+/// An envelope of type past the number that wait for their type keeps its drawn look under a style
+/// that an envelope doesn't take, as one that waits does, and its drawn art has a style of effects.
+#[test]
+fn an_envelope_of_type_past_the_limit_takes_no_style_that_envelopes_do_not_take() {
+    // GUARDS: a Pathfinder effect was read on the drawn art, as on a group.
+    let drawn = envelope_content();
+    let own = envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), ENVELOPE_KEYS, &format!("{drawn}{}", slot_object(3)), 2, &drawn);
+    let hidden: String = own.lines().map(|l| if l.starts_with("%_") { format!("{l}\n") } else { format!("%_{l}\n") }).collect();
+    let before = own.repeat(super::envelope::MAX_CHECKED);
+    let shadow = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    for (styles, style, effects) in [(pathfinder_styles(0, 0.5), "PF", vec![]), (shadow, "Shadow", vec!["stylize.dropShadow"])] {
+        let r = read_ok(&(styles + &layer(&format!("{before}0 Ae\nu\n{drawn}U\n6 () XW\n{hidden}1 ({style}) XW\n"))));
+        assert_eq!(r.warped_type.envelope_count(), super::envelope::MAX_CHECKED, "{style}");
+        let a = art(&r.doc);
+        let shown = a.last().unwrap();
+        assert_eq!(shown.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), effects, "{style}: {shown:#?}");
     }
 }
 

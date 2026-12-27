@@ -404,7 +404,8 @@ fn page_scale_alone(structure: &Structure, pages: &[(f64, f64)], unit: f64) -> O
 /// The areas left out of the comparisons with `page`: the `restyled` looks', and on a PostScript
 /// page, which draws nothing for them, the linked images' `placeholders`. A PDF part draws those
 /// images' pixels, which the placeholders don't match. Each area goes with its object in `doc`: one
-/// that draws nothing on the page ([`ai::undrawn`]) leaves no area out.
+/// that draws nothing on the page ([`ai::undrawn`]) or is on a layer that the page doesn't draw
+/// ([`without_undrawn`]) leaves no area out.
 fn left_out_of_comparisons(page: Page, doc: &Document, mut restyled: Vec<(NodeId, Rect)>, placeholders: Vec<(NodeId, Rect)>) -> Vec<Rect> {
     if page.of_art() {
         restyled.extend(placeholders);
@@ -412,7 +413,8 @@ fn left_out_of_comparisons(page: Page, doc: &Document, mut restyled: Vec<(NodeId
     if restyled.is_empty() {
         return vec![];
     }
-    let undrawn = ai::undrawn(doc);
+    let drawn = without_undrawn(doc, page.includes_non_printing());
+    let undrawn = ai::undrawn(drawn.as_deref().unwrap_or(doc));
     restyled.into_iter().filter(|(id, _)| !undrawn.contains(id)).map(|(_, area)| area).collect()
 }
 
@@ -5720,8 +5722,60 @@ mod candidate_tests {
         }
     }
 
+    /// A template layer in a group, in its groups and layers too, adds nothing to the box left out for
+    /// the group, also where a fill of the group is drawn along its members. A layer that only has its
+    /// Print option off does: the page draws it in a group. So does a template layer in a clipping object,
+    /// which adds to the region that object clips to.
+    #[test]
+    fn a_groups_box_leaves_out_its_template_layers() {
+        // GUARDS: the box hid a difference of other art under the template layer from the page check.
+        let far = Rect::new(80.0, 80.0, 90.0, 90.0);
+        for round in ["the group", "a group in it", "a layer in it", "a clipping object in it"] {
+            for painted in [false, true] {
+                for is_template in [true, false] {
+                    let mut doc = Document::new(100.0, 100.0);
+                    let boxed = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(-1.0, -2.0, 1.0, 2.0)), Default::default());
+                    doc.symbols.push(Symbol { name: "Box".into(), art: Arc::new(boxed), dynamic: false });
+                    let xf = Affine::translate((40.0, 30.0));
+                    let placed = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Box".into(), xf });
+                    let alone = placed.visual_bounds_with(&doc.symbol_boxes()).unwrap();
+                    let traced = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(far), Default::default());
+                    let mut layer = Node::layer(doc.alloc_id(), "Tracing", vectorcraft_doc::LayerColor::Preset(0));
+                    let NodeKind::Layer { template, printable, children, .. } = &mut layer.kind else { panic!("the fixture must be a layer") };
+                    (*template, *printable, *children) = (is_template, false, vec![Arc::new(traced)]);
+                    let held = match round {
+                        "a group in it" => Node::group(doc.alloc_id(), vec![Arc::new(layer)]),
+                        "a layer in it" => {
+                            let mut outer = Node::layer(doc.alloc_id(), "Outer", vectorcraft_doc::LayerColor::Preset(0));
+                            outer.children_mut().unwrap().push(Arc::new(layer));
+                            outer
+                        }
+                        "a clipping object in it" => {
+                            let clip = Node::group(doc.alloc_id(), vec![Arc::new(layer)]);
+                            let clipped = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(far), Default::default());
+                            Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(clipped)], clip: true })
+                        }
+                        _ => layer,
+                    };
+                    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(placed), Arc::new(held)]);
+                    if painted {
+                        let fill = vectorcraft_doc::FillLayer::new(vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::BLACK));
+                        group.appearance.items = vec![vectorcraft_doc::AppearanceItem::Fill(fill)];
+                    }
+                    let id = group.id;
+                    doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+                    let left_out = is_template && round != "a clipping object in it";
+                    let want = if left_out { alone } else { alone.union(far) };
+                    let boxes = super::instance_boxes(&doc, &[id], false);
+                    assert_eq!(boxes, [want], "in {round}, painted: {painted}, template: {is_template}");
+                }
+            }
+        }
+    }
+
     /// The box left out of the comparison for a symbol instance is cut to the clipping objects round it,
-    /// and there is none for one in a hidden group or layer. A clipping path with live effects, on it or
+    /// and there is none for one in a hidden group or layer, or clipped by a path without anchors. A
+    /// clipping path with live effects, on it or
     /// on its fill, and type on a path or point type that isn't laid out, whose glyphs its box may not
     /// hold, leave the box whole.
     #[test]
@@ -5730,6 +5784,7 @@ mod candidate_tests {
         for (case, want) in [
             ("clipped", Some(Rect::new(30.0, 25.0, 50.0, 60.0))),
             ("clipped away", None),
+            ("clip of an empty path", None),
             ("clip with an effect", Some(whole)),
             ("clip with a fill's effect", Some(whole)),
             ("clip of a group", Some(Rect::new(30.0, 20.0, 50.0, 60.0))),
@@ -5764,6 +5819,7 @@ mod candidate_tests {
                         fill.effects.push(effect());
                         Arc::make_mut(&mut clip).appearance.items = vec![vectorcraft_doc::AppearanceItem::Fill(fill)];
                     }
+                    "clip of an empty path" => clip = Arc::new(Node::path(clip.id, Default::default(), Default::default())),
                     "clip of a group" => clip = Arc::new(Node::group(doc.alloc_id(), vec![clip])),
                     "clip of type on a path" | "clip of point type" => {
                         let NodeKind::Path { path, .. } = &clip.kind else { panic!("a square is a path") };
@@ -5822,6 +5878,10 @@ mod candidate_tests {
             doc.layers = vec![Arc::new(layer)];
             let boxes = [false, true].map(|non_printing| super::instance_boxes(&doc, &[id, inner], non_printing).len());
             assert_eq!(boxes, drawn, "template: {is_template}, prints: {prints}");
+            // The boxes of looks there go the same way.
+            let looks = || [id, inner].map(|id| (id, Rect::new(0.0, 0.0, 10.0, 10.0))).to_vec();
+            let left_out = [Page::Artboard, Page::ExportedArt].map(|page| super::left_out_of_comparisons(page, &doc, looks(), vec![]).len());
+            assert_eq!(left_out, drawn, "looks, template: {is_template}, prints: {prints}");
         }
     }
 

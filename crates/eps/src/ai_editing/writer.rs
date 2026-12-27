@@ -56,7 +56,7 @@ pub(super) use expanded::{ExpandedType, type_back};
 #[cfg(test)]
 pub(super) use folds::FOLD_LIMIT;
 #[cfg(test)]
-pub(super) use gradient_art::GRADIENT_ART;
+pub(super) use gradient_art::{FREEFORM_LIMIT, GRADIENT_ART};
 pub(super) use meshes::own_meshes;
 #[cfg(test)]
 pub(super) use meshes::{MESH_LINKS, MESH_RECORDS, MESHES, REGIONS_CUT};
@@ -617,9 +617,10 @@ pub(super) struct Writer<'a> {
     /// RGB samples were written as numbers of another space than the working RGB space
     /// ([`Self::raster`]).
     pub(super) other_rgb: bool,
-    /// The image being written is the copy of a styled object on the layers, on `%_` lines: linked,
-    /// it is written as a placed file there ([`Self::styled_object`]).
-    styled_copy: bool,
+    /// The `%_` lines and nesting ([`Self::hidden`], [`Self::nest`]) at which the copy of a styled
+    /// object on the layers is being written after its drawn look: an image that is that object or in
+    /// that group is written there as a placed file when it is linked ([`Self::styled_object`]).
+    styled_copy: Option<(u32, u32)>,
     /// The images being written are those of a styled image, checked against the limit on image
     /// data as a whole after writing ([`Self::styled_object`]).
     images_fit: bool,
@@ -636,11 +637,17 @@ pub(super) struct Writer<'a> {
     own_level: Option<(u32, u32)>,
     /// The `%_` lines and nesting ([`Self::hidden`], [`Self::nest`]) at which the members of a group
     /// written with an art style are being written, in its drawn look and then in the group itself
-    /// ([`Self::styled_object`]), where a blend and an envelope may be written live
+    /// ([`Self::styled_object`]), where a blend and an envelope may be written live and type as type
     /// ([`Self::at_group`]).
     group_level: Option<(u32, u32)>,
-    /// A member of that group, a gradient mesh, blend, envelope or symbol instance, isn't written
-    /// live: the group is written without the style.
+    /// That group's effects leave its members' outlines as they are, so its members may be written
+    /// with art styles of their own.
+    member_styles: bool,
+    /// A member of that group isn't written as itself: a gradient mesh, blend, envelope or symbol
+    /// instance that isn't live, type that isn't type, an image that isn't an image, an object
+    /// without its live effects, or a gradient that is its average color in the drawn look for the
+    /// object limit or that is art in the drawn look alone ([`Self::gradients_flat`]). The group is
+    /// written without the style.
     member_lost: bool,
     /// The object at the top level that is being written in a layer of its own ([`Self::layer`]):
     /// the layer has its visibility variables, and its copy in the layer the others
@@ -783,6 +790,9 @@ pub(super) struct Writer<'a> {
     /// An object's drawn look is being written: no object in it is written with a style, and its
     /// effects are the style's.
     in_look: bool,
+    /// How many objects with an art style hold the art being written on their `%_` lines, after their
+    /// drawn looks ([`Self::styled_object`]).
+    styled_around: usize,
     /// How many parts of art drawn for an object (a live object's art, a symbol instance's art, a
     /// brushed stroke's pieces) the art being written is in. Text wrap options are written only
     /// outside them, since only the document's own objects wrap type.
@@ -814,11 +824,20 @@ pub(super) struct Writer<'a> {
     /// stops the pieces of strokes may show between them.
     freeform_patches: usize,
     piece_stops: usize,
+    /// How many of those gradients were written as their average color for want of room: past those
+    /// patches or stops, or past the object limit, which in the drawn look of a group written with an
+    /// art style also costs the group the style ([`Self::member_lost`]). A gradient of a group written
+    /// after its art style's drawn look counts once ([`Self::styled_object`]), and one in a definition
+    /// doesn't count.
+    gradients_flat: usize,
+    /// How many of them were for the object limit. One of a group that keeps its art style, which is
+    /// its average color for another reason in the drawn look, doesn't count.
+    gradients_limited: usize,
     /// How many of the saved document's gradient meshes are not written yet, by id, from before
     /// baking, which copies them ([`meshes::own_meshes`]), in each place one is written
     /// ([`Self::art_place`]). Each counts as one object, and every other mesh as its patches
     /// ([`Self::write_mesh`]).
-    pub(super) own_meshes: HashMap<NodeId, [usize; 4]>,
+    pub(super) own_meshes: HashMap<NodeId, [usize; 2 * meshes::PLACES]>,
     /// The meshes taken from [`Self::own_meshes`], in the order written, so art taken back out puts
     /// them back ([`Self::give_back`]). Those of a definition that stays are not among them
     /// ([`Self::keep_since`]).
@@ -832,7 +851,7 @@ pub(super) struct Writer<'a> {
     /// How many of the saved document's objects and layers with each name are not written yet, from
     /// before baking, which copies them ([`copies::own_names`]), in each place one is written
     /// ([`Self::art_place`]). Every other name counts as that of a copy ([`Self::name_in_room`]).
-    pub(super) own_names: HashMap<&'a str, [usize; 4]>,
+    pub(super) own_names: HashMap<&'a str, [usize; 2 * meshes::PLACES]>,
     /// The names taken from [`Self::own_names`], in the order written, as in [`Self::mesh_order`].
     name_order: Vec<(&'a str, usize)>,
     /// The long names that short ones stand for in the art that copies are made of
@@ -873,7 +892,9 @@ pub(super) struct Writer<'a> {
     /// those may hold: as much as the reader checks in one file.
     copies_left: crate::import::CopyChecks,
     /// How many more such objects may be drawn to see whether their last copy shows, and how much
-    /// they may hold: twice what the reader checks in one file, written or not.
+    /// they may hold: three times what the reader checks in one file, written or not. A member of a
+    /// group with live effects in another one is drawn for the outer group, for its own group when
+    /// that one is taken out again, and alone.
     copy_draws: crate::import::CopyChecks,
     /// The images read so far and their pixels: an image placed again, and each piece of a warped
     /// image, is read once.
@@ -1006,13 +1027,14 @@ impl<'a> Writer<'a> {
             outlined: 0,
             placed: false,
             other_rgb: false,
-            styled_copy: false,
+            styled_copy: None,
             images_fit: false,
             in_piece: false,
             typed: false,
             graphed: false,
             own_level: None,
             group_level: None,
+            member_styles: false,
             member_lost: false,
             layered: None,
             sublayers_grouped: None,
@@ -1085,6 +1107,7 @@ impl<'a> Writer<'a> {
             applied_groups: HashSet::new(),
             styles: styles::Styles::new(doc),
             in_look: false,
+            styled_around: 0,
             drawn: 0,
             wrap_moved: false,
             brush_set: brushes::Brushes::default(),
@@ -1094,8 +1117,10 @@ impl<'a> Writer<'a> {
             gradient_symbols: HashSet::new(),
             wrote_freeform: false,
             freeform_symbols: HashSet::new(),
-            freeform_patches: gradient_art::MAX_FREEFORM_PATCHES,
+            freeform_patches: gradient_art::max_freeform_patches(),
             piece_stops: gradient_art::MAX_FILE_STOPS,
+            gradients_flat: 0,
+            gradients_limited: 0,
             own_meshes: HashMap::new(),
             mesh_order: vec![],
             mesh_link_bytes: 0,
@@ -1113,7 +1138,7 @@ impl<'a> Writer<'a> {
             dash_checks_left: crate::import::MAX_DASH_CHECKS,
             dash_compares_left: 2 * crate::import::MAX_DASH_CHECKS,
             copies_left: crate::import::CopyChecks::ALL,
-            copy_draws: crate::import::CopyChecks::ALL.plus(crate::import::CopyChecks::ALL),
+            copy_draws: crate::import::CopyChecks::ALL.plus(crate::import::CopyChecks::ALL).plus(crate::import::CopyChecks::ALL),
             objects: 0,
             painted: 0,
             undistorted: 0,
@@ -2112,6 +2137,11 @@ impl<'a> Writer<'a> {
         if n.is_ruler_guide() {
             return;
         }
+        let at_group = self.at_group();
+        // The group this is a member of is taken out again.
+        if at_group && self.member_lost {
+            return;
+        }
         let painted = self.drawn_group(n);
         let n = painted.as_ref().unwrap_or(n);
         if self.in_symbol {
@@ -2122,6 +2152,16 @@ impl<'a> Writer<'a> {
             self.warn(GRAPHS);
         }
         if !self.in_look && self.placed_with_style(n, graph.is_some()) {
+            return;
+        }
+        // A member written without its own live effects would lose them for the effects of its group.
+        if at_group && !self.in_look && self.has_effects(n) {
+            // An instance without room for its style leaves the limit's warning to what is written in its
+            // place, and nothing is here.
+            if !self.has_room(styles::STYLED_INSTANCE) {
+                self.warn(OBJECT_LIMIT);
+            }
+            self.member_lost = true;
             return;
         }
         self.effects(n);
@@ -2173,7 +2213,8 @@ impl<'a> Writer<'a> {
                     self.shown.push(b.to_path(0.1));
                 }
                 self.windowed = None;
-                self.image(n, &self.doc.shown_image(n, im), xy);
+                // An image in a group with an art style is read as an image, not as its gray outline.
+                self.member_lost |= !self.image(n, &self.doc.shown_image(n, im), xy) && at_group && !self.in_look;
                 if masked.is_some() {
                     self.shown.pop();
                     mask_window = self.windowed.take();
@@ -2297,6 +2338,18 @@ impl<'a> Writer<'a> {
     /// an art style, in its drawn look or in the group itself ([`Self::group_level`])?
     fn at_group(&self) -> bool {
         self.group_level == Some((self.hidden, self.nest))
+    }
+
+    /// Is the object being written, on `%_` lines, the copy of a styled object on the layers or a
+    /// member of that group ([`Self::styled_copy`])?
+    fn at_styled_copy(&self) -> bool {
+        self.styled_copy == Some((self.hidden, self.nest))
+    }
+
+    /// Has `n` live effects, before baking where it may be written with an art style
+    /// ([`Self::styled`]), else as it is?
+    fn has_effects(&self, n: &Node) -> bool {
+        !self.styled.get(&n.id).map_or(n, Arc::as_ref).appearance.effects.is_empty()
     }
 
     /// Blend or envelope `n` written live, or in a drawn look as its art, without a warning, as the
@@ -3671,13 +3724,15 @@ impl<'a> Writer<'a> {
     }
 
     /// Type `n`: a text object stub naming its story in the text document ([`texts`]) when the
-    /// text document can hold it, on the layers, in the opacity masks of their objects, in a
-    /// pattern's tile or the masks there, in a symbol's definition, in an envelope's contents or in a
-    /// live blend's key objects, outside envelopes and opacity masks in symbols' art, opacity masks in
-    /// envelopes' art, the tiles of a large canvas's patterns and of patterns that an envelope distorts,
-    /// and art cut to a clipping object; else its outlines ([`Self::outlined_text`]). So is type on the
-    /// layers whose hidden fills or strokes no art style held ([`texts::hides_paint`]): with its
-    /// warning they aren't lost unsaid. A frame of
+    /// text document can hold it, on the layers (in a group written with an art style too), in the
+    /// opacity masks of their objects, in a pattern's tile or the masks there, in a symbol's definition,
+    /// in an envelope's contents or in a live blend's key objects, outside envelopes and opacity masks in
+    /// symbols' art, opacity masks in envelopes' art, the tiles of a large canvas's patterns and of
+    /// patterns that an envelope distorts, and art cut to a clipping object; else its outlines
+    /// ([`Self::outlined_text`]). So is type on the layers whose hidden fills or strokes no art style
+    /// held ([`texts::hides_paint`]): with its warning they aren't lost unsaid. In a group written with
+    /// an art style, nothing is written instead of outlines: the group is written again without the style
+    /// ([`Self::member_lost`]). A frame of
     /// threaded area type names the story of its thread, which its first frame holds
     /// ([`Self::placed_in_thread`]); one with an art style is written by [`Self::with_style`]. In a
     /// drawn look, type is its outlines: the type itself follows the look ([`Self::styled_object`]).
@@ -3714,15 +3769,20 @@ impl<'a> Writer<'a> {
         // Type that can't be a stub is written as its outlines, which count their own objects. The
         // reader doesn't open a symbol whose art holds an envelope of type: such type is written as
         // its outlines, which writes the envelope as its art.
+        let at_group = self.at_group();
         let blend_key = self.blend_level == Some((self.hidden, self.nest));
-        let on_layers = self.hidden == 0 && self.nest == 0 && !self.in_symbol && !self.in_graph;
+        let on_layers = at_group || (self.hidden == 0 && self.nest == 0 && !self.in_symbol && !self.in_graph);
         let paint_lost = on_layers && thread.is_none() && texts::hides_paint(n);
-        if (self.hidden > 0 && contents.is_none() && !blend_key && !(apart && thread.is_none()))
+        if (self.hidden > 0 && contents.is_none() && !at_group && !blend_key && !(apart && thread.is_none()))
             || paint_lost
             || self.clip.is_some()
             || (self.in_symbol && (!self.symbols_live || contents.is_some()))
             || (thread.is_none() && !(texts::holds(n, &unfitted, wrap_held) && self.texts.has_room(t)))
         {
+            if at_group {
+                self.member_lost = true;
+                return;
+            }
             self.outlined += 1;
             return self.outlined_text(n, xy);
         }
@@ -3745,6 +3805,10 @@ impl<'a> Writer<'a> {
             self.objects -= stub;
             self.painted -= stub;
             self.copied_anchors -= copied_anchors;
+            if at_group {
+                self.member_lost = true;
+                return;
+            }
             self.outlined += 1;
             return self.outlined_text(n, xy);
         }
@@ -3778,6 +3842,10 @@ impl<'a> Writer<'a> {
             self.objects -= stub;
             self.painted -= stub;
             self.copied_anchors -= copied_anchors;
+            if at_group {
+                self.member_lost = true;
+                return;
+            }
             self.outlined += 1;
             return self.outlined_text(n, xy);
         };

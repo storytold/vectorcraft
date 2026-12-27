@@ -3288,10 +3288,6 @@ impl<'a> Reader<'a> {
         for c in envelope.children().into_iter().flatten() {
             self.drop_masked_looks(c);
         }
-        // The envelope itself still is one, after its drawn look ([`Self::style_marker`]).
-        if on_hidden_lines {
-            self.hidden_ids.insert(envelope.id);
-        }
         if let Some(f) = self.frames.last_mut()
             && let Some(slot) = f.children.get_mut(at)
         {

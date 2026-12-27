@@ -392,11 +392,12 @@ fn an_instance_too_deep_to_draw_is_left_out_with_a_warning() {
     assert_eq!(written(99), (0, true));
 }
 
-/// An instance with rounded corners linked to a graphic style with a long name is no copy itself, so its
-/// style's name takes none of the room for copies of art: it is written with the style, without the
-/// limit's warning, where a copy with such a name wouldn't fit.
+/// An instance with rounded corners linked to a graphic style with a long name stays live with its style,
+/// without the limit's warning, where its rounded art fits and a copy with such a name wouldn't: the
+/// name, like the instance, is no part of the copy of art in its drawn look. Without room for the art,
+/// the style goes with it, with the limit's warning.
 #[test]
-fn an_instance_whose_styles_name_does_not_fit_a_copy_is_written_with_the_style() {
+fn an_instances_long_style_name_takes_no_room_from_its_rounded_art() {
     // GUARDS: the instance was left out, though its art fits.
     let mut doc = Document::new(400.0, 100.0);
     let leaf = polygon(&mut doc, 4);
@@ -418,6 +419,7 @@ fn an_instance_whose_styles_name_does_not_fit_a_copy_is_written_with_the_style()
     };
     assert_eq!(written(writer::MAX_COPIED_ANCHORS), (1, 0, false));
     assert_eq!(written(99), (1, 0, false));
+    assert_eq!(written(1), (0, 0, true));
 }
 
 /// The limit holds 400 copies of a path of 10,000 anchors and 40 of one of 100,000, and 300 copies of

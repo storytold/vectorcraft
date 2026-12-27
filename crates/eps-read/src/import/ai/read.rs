@@ -282,7 +282,8 @@ pub struct Structure {
     pub type_clips: HashMap<NodeId, NodeId>,
     /// Where the drawn looks lay that objects read with their art style took the place of (the
     /// document's coordinates), by the object: the page draws Illustrator's rendering of those styles
-    /// there. Each is cut to the clipping objects round the object, and one in a hidden layer isn't here.
+    /// there. Each is cut to the clipping objects round the object, and one in a hidden layer or group
+    /// isn't here.
     pub restyled: Vec<(NodeId, Rect)>,
     /// The visible symbol instances, and groups that show one, read with their art style, whose drawn
     /// look shows an instance too: their boxes, measured once their symbols' type is made and cut in

@@ -1068,13 +1068,14 @@ impl<'a> Reader<'a> {
         let unchecked = centered && !self.styles.get(&style).is_some_and(|st| can_check_widths(object, st, self.in_brush_art, checks));
         // An envelope of type is the group of its drawn art until its type is laid out, and then takes
         // the art's appearance: a style that an envelope doesn't take isn't read on that group either.
-        // It isn't the last that waits when its opacity mask holds others.
-        let waits_for_type = self.typed_envelopes.iter().any(|e| e.drawn == object.id);
+        // It isn't the last that waits when its opacity mask holds others, and one whose type isn't laid
+        // out doesn't wait: its text slots tell.
+        let of_type = slots > 0 || self.typed_envelopes.iter().any(|e| e.drawn == object.id);
         let keeps_look = unchecked || unsure || unresolved_instance(object, self.symbol.is_some());
         // One path as an envelope's drawn art would lose its own paint to a style without any.
         let one_path = art.is_some() && matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
         let unpainted = |st: &ArtStyle| one_path && st.items.is_empty();
-        let reads = |st: &&ArtStyle| !(keeps_look || unpainted(st) || sampled && follows_pen(st) || waits_for_type && !st.reads_on_envelopes());
+        let reads = |st: &&ArtStyle| !(keeps_look || unpainted(st) || sampled && follows_pen(st) || of_type && !st.reads_on_envelopes());
         // A group with drawn looks put back in it is checked against its own look below.
         let mut put_back = (self.styles.get(&style).filter(|st| !moves_with(object, st)))
             .and_then(|st| with_member_looks(&mut self.member_looks, object, look, st, self.in_brush_art));
