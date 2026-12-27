@@ -134,6 +134,8 @@ fn pump_dialogs(app: &mut VectorcraftApp, ctx: &egui::Context) {
     pumps!(app, ctx;
         crate::file_asks::pump,
         crate::io::save::pump,
+        // Before the close that waits for a save: the OK of a question starts that save again.
+        super::confirm::pump,
         crate::unsaved::pump,
         crate::closed_docs::pump,
         super::safe_mode::pump,
@@ -195,7 +197,6 @@ fn pump_dialogs(app: &mut VectorcraftApp, ctx: &egui::Context) {
         super::find_replace::pump,
         super::check_spelling::pump,
         super::custom_dictionary::pump,
-        super::confirm::pump,
         super::confirm::pump_missing_font,
         super::actions::pump,
         super::script_run::pump,

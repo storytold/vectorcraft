@@ -19,6 +19,7 @@ use vectorcraft_engine::file_access::ScopeHandle;
 
 use crate::VectorcraftApp;
 use crate::dialogs::confirm::{ReplaceFiles, ReplaceFilesPrompt};
+use crate::io::save::{SaveQuestion, drop_asked, run_answered};
 
 type Then = Box<dyn FnOnce(&mut VectorcraftApp, Picked) -> Result<Value, String>>;
 /// Whether the part of the app that requested a pick is still waiting for it.
@@ -74,7 +75,6 @@ struct Replacing {
     #[cfg(not(target_arch = "wasm32"))]
     save_doc: Option<u64>,
     /// What follows the save of a document (its uid) that proceeding goes on with ([`crate::io::save::follow`]).
-    #[cfg(not(target_arch = "wasm32"))]
     follow: Option<(u64, crate::io::save::Done)>,
 }
 
@@ -129,11 +129,13 @@ impl FileAsks {
 
     /// Runs `follow` after the save of document `uid` that proceeding past the newest replace question goes on with.
     /// Cancel drops it.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn follow_replace(&mut self, uid: u64, follow: crate::io::save::Done) {
         if let Some(asked) = self.replacing.last_mut() {
             asked.follow = Some((uid, follow));
-            asked.save_doc = Some(uid);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                asked.save_doc = Some(uid);
+            }
         }
     }
 
@@ -145,13 +147,11 @@ impl FileAsks {
     }
 
     /// Whether something follows a save that a replace question holds.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn followed(&self) -> bool {
         self.replacing.iter().any(|r| r.follow.is_some())
     }
 
     /// Drops what follows the saves that replace questions hold → how many there were.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn drop_follows(&mut self) -> usize {
         self.replacing.iter_mut().filter_map(|r| r.follow.take()).count()
     }
@@ -315,7 +315,6 @@ pub(crate) fn ask_replace(
         then: Box::new(then),
         #[cfg(not(target_arch = "wasm32"))]
         save_doc: None,
-        #[cfg(not(target_arch = "wasm32"))]
         follow: None,
     });
     json!({ "pending": REPLACE_FILE })
@@ -560,12 +559,13 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     // The frame has opened a question asked before it, unless a modal dialog is open: with none, a question left
     // without an answer went with a window's replaced graphics context.
     if files.is_none() && !shows_modal && !new {
-        app.saves.replace_unanswered.clear();
+        for (_, number) in std::mem::take(&mut app.saves.replace_unanswered) {
+            drop_asked(app, SaveQuestion::ReplaceFiles(number));
+        }
     }
     app.file_asks.replacing.extend(open);
     for asked in proceed {
         let then = asked.then;
-        #[cfg(not(target_arch = "wasm32"))]
         let then = |app: &mut VectorcraftApp| match asked.follow {
             Some((uid, follow)) => crate::io::save::run_followed(app, uid, follow, |app| Some(then(app))).unwrap_or(Ok(Value::Null)),
             None => then(app),
@@ -576,12 +576,37 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     run_replace_answer(app, files);
 }
 
-/// The answer of the replace-files question, once; that question then no longer counts as unanswered.
-fn take_replace_answer(app: &mut VectorcraftApp) -> Option<DialogResult<PromptAnswer>> {
-    let files = app.dialogs()?.with(|host| host.take::<ReplaceFilesPrompt>())?;
+/// The answer of the replace-files question, once, with that question; it then no longer counts as unanswered. The
+/// questions open in the order asked, so one asked before the question answered or open now went with a window's
+/// replaced graphics context: it is dropped with what follows its save.
+fn take_replace_answer(app: &mut VectorcraftApp) -> Option<(DialogResult<PromptAnswer>, Option<SaveQuestion>)> {
+    let dialogs = app.dialogs()?;
     let unanswered = &mut app.saves.replace_unanswered;
-    unanswered.drain(..1.min(unanswered.len()));
-    Some(files)
+    let (question, files, open) = dialogs.with(|host| {
+        let answered = unanswered.iter().find_map(|&(_, number)| {
+            let files = host.take_by_id::<ReplaceFilesPrompt>(ReplaceFilesPrompt::id_of(number))?;
+            Some((number, files))
+        });
+        // An answer to a question that no longer counts as unanswered still runs its command.
+        let (question, files) = match answered {
+            Some((number, files)) => (Some(number), Some(files)),
+            None => (None, host.take_keyed::<ReplaceFilesPrompt>().map(|(files, _)| files)),
+        };
+        (question, files, host.get::<ReplaceFilesPrompt>().map(ReplaceFilesPrompt::number))
+    });
+    let first = question.or(open).unwrap_or(0);
+    let mut lost = Vec::new();
+    unanswered.retain(|(_, number)| {
+        let left = Some(*number) != question;
+        if left && *number < first {
+            lost.push(*number);
+        }
+        left && *number >= first
+    });
+    for number in lost {
+        drop_asked(app, SaveQuestion::ReplaceFiles(number));
+    }
+    Some((files?, question.map(SaveQuestion::ReplaceFiles)))
 }
 
 /// Settles the replace-files question that was answered since the last frame, for a command that reads
@@ -591,9 +616,10 @@ pub(crate) fn settle_replace_answer(app: &mut VectorcraftApp) {
     run_replace_answer(app, files);
 }
 
-/// Runs the replace-files question's command when `files` allows it.
-fn run_replace_answer(app: &mut VectorcraftApp, files: Option<DialogResult<PromptAnswer>>) {
-    if let Some(DialogResult::Ok(mut answer)) = files
+/// Runs the replace-files question's command, and what follows the save that asked it, when `answered` allows it.
+fn run_replace_answer(app: &mut VectorcraftApp, answered: Option<(DialogResult<PromptAnswer>, Option<SaveQuestion>)>) {
+    let Some((files, question)) = answered else { return };
+    if let DialogResult::Ok(mut answer) = files
         && answer.choice == PromptChoice::Proceed
         && let Some(r) = answer.take_tag::<ReplaceFiles>()
         && on_document(app, r.doc, None)
@@ -601,8 +627,13 @@ fn run_replace_answer(app: &mut VectorcraftApp, files: Option<DialogResult<Promp
         let all: Vec<String> = r.files.iter().chain(&r.allowed).cloned().collect();
         crate::io::save::allow_replacing(app, &all);
         let ReplaceFiles { scope, automated, then, .. } = r;
-        let result = as_answered(app, scope, automated, then);
+        let result = as_answered(app, scope, automated, |app| match question {
+            Some(question) => run_answered(app, question, false, then),
+            None => then(app),
+        });
         report(app, result);
+    } else if let Some(question) = question {
+        drop_asked(app, question);
     }
 }
 

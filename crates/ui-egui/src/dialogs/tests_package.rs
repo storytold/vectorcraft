@@ -508,6 +508,303 @@ fn cancel_export_drops_a_package_whose_save_still_asks() {
     }
 }
 
+/// A copy of the document saved while the save before packaging asks about the changed file does not answer that
+/// question: Replace still writes the document and then the package.
+#[test]
+fn a_copy_saved_meanwhile_leaves_the_changed_file_question() {
+    let dir = Folder::new("copy-while-asked");
+    let mut app = saved(&dir);
+    let (doc, copy, out) = (dir.path("card.vectorcraft"), dir.path("copy.vectorcraft"), dir.path("out"));
+    let packaged = std::path::Path::new(&out).join("card Folder/card.vectorcraft");
+    package_over_a_changed_file(&mut app, &dir, &out);
+    app.run("file.saveCopy", json!({"path": copy, "format": "vectorcraft"})).unwrap();
+    background::wait_all(&mut app);
+    assert!(std::path::Path::new(&copy).is_file(), "{}", app.ui.status);
+    assert_eq!(std::fs::read(&doc).unwrap(), OTHER, "the copy leaves the document's file");
+    assert!(!packaged.exists(), "the package waits for the answer");
+    answer_changed_file(&mut app, Some("proceed"));
+    background::wait_all(&mut app);
+    assert_ne!(std::fs::read(&doc).unwrap(), OTHER, "{}", app.ui.status);
+    assert!(packaged.is_file(), "{}", app.ui.status);
+}
+
+/// An app whose document has unsaved changes and was saved as `card.eps` with a file for each artboard beside it,
+/// which hold [`OTHER`] now: its next save asks before it replaces them. With `gate`, files are written in the
+/// background once it opens.
+fn saved_beside_others(dir: &Folder, gate: Option<&Gate>) -> VectorcraftApp {
+    let write = |p: &str, b: &[u8]| std::fs::write(p, b).map_err(|e| e.to_string());
+    let mut app = windowed();
+    app.services.write = Some(Box::new(write));
+    app.services.write_new = Some(crate::testing::new_file_writer());
+    app.services.exists = Some(Arc::new(|p: &str| std::path::Path::new(p).exists()));
+    app.run("file.new", json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+    let options = json!({"useArtboards": true, "previewFormat": "none", "thumbnails": false});
+    app.run("file.saveAs", json!({"path": dir.path("card.eps"), "options": options})).unwrap();
+    // The app no longer knows that it wrote them, as after the document is opened again.
+    app.saves.written_beside.clear();
+    let beside = files_beside(dir);
+    assert_eq!(beside.len(), 2, "{beside:?}");
+    for file in beside {
+        std::fs::write(file, OTHER).unwrap();
+    }
+    if let Some(gate) = gate {
+        let held = gate.clone();
+        app.services.write_shared = Some(Arc::new(move |p: &str, b: &[u8]| {
+            held.wait();
+            write(p, b)
+        }));
+    }
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    app
+}
+
+/// The artboard files that a save of `card.eps` writes beside it.
+fn files_beside(dir: &Folder) -> Vec<std::path::PathBuf> {
+    let files = std::fs::read_dir(&dir.0).unwrap().map(|file| file.unwrap().path());
+    files.filter(|file| file.file_name().is_some_and(|name| name.to_string_lossy().starts_with("card_"))).collect()
+}
+
+/// Whether [`files_beside`] still hold [`OTHER`].
+fn beside_untouched(dir: &Folder) -> bool {
+    files_beside(dir).iter().all(|file| std::fs::read(file).unwrap() == OTHER)
+}
+
+/// Lets the save go on until it asks whether to replace the files beside the document, or is written.
+fn reach_files_question(app: &mut VectorcraftApp) {
+    background::wait_all(app);
+    crate::io::save::wait_for_checks(app);
+    background::wait_all(app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    crate::tests::picks::draw_dialogs(app, &ctx);
+}
+
+/// The package follows a save that asks whether to replace files beside the document: OK writes the document and then
+/// the package, Cancel writes neither, and after Cancel Export, OK writes the document alone.
+#[test]
+fn a_package_follows_the_question_about_files_beside_the_document() {
+    for in_background in [false, true] {
+        for end in ["replace", "cancel", "cancel export"] {
+            let case = format!("{end}, in the background: {in_background}");
+            let dir = Folder::new(&format!("beside-{in_background}-{}", end.replace(' ', "-")));
+            let gate = Gate::default();
+            gate.open();
+            let mut app = saved_beside_others(&dir, in_background.then_some(&gate));
+            let out = dir.path("out");
+            let packaged = std::path::Path::new(&out).join("card Folder/card.vectorcraft");
+            package_dialog(&mut app, &out);
+            assert!(press_ok(&mut app), "{case}: OK closes the dialog");
+            reach_files_question(&mut app);
+            assert!(confirm::open_replace_files(&app).is_some(), "{case}: {}", app.ui.status);
+            assert!(!packaged.exists() && beside_untouched(&dir), "{case}: nothing is written before the answer");
+            assert!(crate::menus::enabled(&app, "file.cancelExport"), "{case}: the package can be canceled");
+            if end == "cancel export" {
+                assert_eq!(crate::io::cancel_exports(&mut app)["cancelled"], 1, "{case}");
+            }
+            crate::tests::picks::answer_replace(&mut app, end != "cancel");
+            reach_files_question(&mut app);
+            assert_eq!(beside_untouched(&dir), end == "cancel", "{case}: {}", app.ui.status);
+            assert_eq!(app.session.active().unwrap().is_dirty(), end == "cancel", "{case}: {}", app.ui.status);
+            assert_eq!(packaged.is_file(), end == "replace", "{case}: {}", app.ui.status);
+            assert!(!crate::io::save::followed(&app), "{case}: nothing waits for a save");
+        }
+    }
+}
+
+/// Two packages of a modified document wait behind a job of it. The save that the first one makes asks about files
+/// beside the document: the second one waits for the answer too, without a question of its own.
+#[test]
+fn packages_queued_together_follow_one_question_about_files() {
+    let dir = Folder::new("beside-queued");
+    let gate = Gate::default();
+    let mut app = saved_beside_others(&dir, Some(&gate));
+    hold_document(&mut app, &gate);
+    for out in ["a", "b"] {
+        package_dialog(&mut app, &dir.path(out));
+        assert!(press_ok(&mut app), "OK closes the dialog");
+    }
+    gate.open();
+    reach_files_question(&mut app);
+    assert!(confirm::open_replace_files(&app).is_some(), "{}", app.ui.status);
+    crate::tests::picks::answer_replace(&mut app, true);
+    reach_files_question(&mut app);
+    assert!(confirm::open_replace_files(&app).is_none(), "asked once");
+    for out in ["a", "b"] {
+        assert!(dir.0.join(out).join("card Folder/card.vectorcraft").is_file(), "{out}: {}", app.ui.status);
+    }
+}
+
+/// The save of a document that was opened with losses asks before it replaces the file it was opened from: OK writes the
+/// document and then the package, and Cancel writes neither.
+#[test]
+fn a_package_follows_the_question_about_what_replacing_the_file_loses() {
+    for proceed in [false, true] {
+        let dir = Folder::new(if proceed { "losing-ok" } else { "losing-cancel" });
+        let mut app = saved(&dir);
+        let (doc, out) = (dir.path("card.vectorcraft"), dir.path("out"));
+        let packaged = std::path::Path::new(&out).join("card Folder/card.vectorcraft");
+        let st = app.session.doc_mut().unwrap();
+        st.imported_from = Some(doc.clone());
+        st.import_losses = vec!["hidden type".into()];
+        let before = std::fs::read(&doc).unwrap();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        package_dialog(&mut app, &out);
+        assert!(press_ok(&mut app), "OK closes the dialog");
+        assert!(confirm::open_question(&app).is_some(), "the save asks first");
+        assert!(crate::io::save::followed(&app), "the package waits for the answer");
+        let id = question_id(&app).unwrap();
+        if proceed {
+            crate::tests::picks::answer_dialog(&mut app, id, &[], true)
+        } else {
+            crate::tests::picks::cancel_dialog(&mut app, id)
+        }
+        crate::io::save::wait_for_checks(&mut app);
+        background::wait_all(&mut app);
+        assert_eq!(std::fs::read(&doc).unwrap() != before, proceed, "OK {proceed}: {}", app.ui.status);
+        assert_eq!(packaged.is_file(), proceed, "OK {proceed}: {}", app.ui.status);
+        assert!(!crate::io::save::followed(&app), "OK {proceed}: nothing waits for a save");
+    }
+}
+
+/// After a control request accepts what replacing the file loses, the save still compares the file, and asks before it
+/// replaces what another app wrote there. Replace then writes the document and its package.
+#[test]
+fn a_request_that_accepts_the_losses_is_asked_about_a_changed_file() {
+    let dir = Folder::new("losing-changed");
+    let mut app = saved(&dir);
+    let (doc, out) = (dir.path("card.vectorcraft"), dir.path("out"));
+    let packaged = std::path::Path::new(&out).join("card Folder/card.vectorcraft");
+    let st = app.session.doc_mut().unwrap();
+    st.imported_from = Some(doc.clone());
+    st.import_losses = vec!["hidden type".into()];
+    std::fs::write(&doc, OTHER).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    package_dialog(&mut app, &out);
+    let asked = crate::file_asks::as_automated(&mut app, true, reply).unwrap();
+    assert_eq!(asked["pending"], confirm::KIND, "the save asks about the losses first");
+    let losses = question_id(&app).unwrap();
+    crate::tests::picks::answer_dialog(&mut app, losses, &[], true);
+    crate::io::save::wait_for_checks(&mut app);
+    background::wait_all(&mut app);
+    assert_eq!(std::fs::read(&doc).unwrap(), OTHER, "nothing is written before the second answer: {}", app.ui.status);
+    assert!(!packaged.exists(), "no package before the second answer");
+    answer_changed_file(&mut app, Some("proceed"));
+    background::wait_all(&mut app);
+    assert_ne!(std::fs::read(&doc).unwrap(), OTHER, "Replace writes the document: {}", app.ui.status);
+    assert!(packaged.is_file(), "{}", app.ui.status);
+}
+
+/// A package's save checks its own file again after the files beside it are approved.
+#[test]
+fn a_request_that_approves_files_beside_the_document_is_asked_about_a_changed_file() {
+    use craft::ui::dialog::{PromptKind, StandardPrompt};
+
+    let dir = Folder::new("beside-changed");
+    let mut app = saved_beside_others(&dir, None);
+    let (doc, out) = (dir.path("card.eps"), dir.path("out"));
+    let packaged = std::path::Path::new(&out).join("card Folder/card.vectorcraft");
+    package_dialog(&mut app, &out);
+    app.saves.hold_answers = true;
+    let asked = crate::file_asks::as_automated(&mut app, true, reply).unwrap();
+    assert_eq!(asked["pending"], "checkingFile");
+    close_all(&app);
+    reach_files_question(&mut app);
+    assert!(confirm::open_replace_files(&app).is_some(), "{}", app.ui.status);
+
+    std::fs::write(&doc, OTHER).unwrap();
+    crate::tests::picks::answer_replace(&mut app, true);
+    reach_files_question(&mut app);
+    let id = question_id(&app).expect("the save asks about the changed file");
+    assert!(app.dialogs().unwrap().with(|host| {
+        matches!(host.get_by_id::<StandardPrompt>(id).map(StandardPrompt::kind), Some(PromptKind::ChangedOnDisk { name, .. }) if name == "card.eps")
+    }));
+    assert_eq!(std::fs::read(&doc).unwrap(), OTHER);
+    assert!(beside_untouched(&dir) && !packaged.exists(), "nothing is written before the second answer");
+
+    answer_changed_file(&mut app, Some("proceed"));
+    reach_files_question(&mut app);
+    assert_ne!(std::fs::read(&doc).unwrap(), OTHER, "{}", app.ui.status);
+    assert!(!beside_untouched(&dir) && packaged.is_file(), "{}", app.ui.status);
+    assert!(confirm::open_replace_files(&app).is_none(), "the side files were already approved");
+}
+
+/// A document closes once its save is written after OK in the question about what replacing its file loses. Cancel keeps
+/// the document open.
+#[test]
+fn a_close_follows_the_question_about_what_replacing_the_file_loses() {
+    use craft::quit::CloseAnswer;
+    use craft::ui::dialog::HostedUnsavedChangesDialog;
+    for proceed in [false, true] {
+        let dir = Folder::new(if proceed { "close-losing-ok" } else { "close-losing-cancel" });
+        let mut app = saved(&dir);
+        let doc = dir.path("card.vectorcraft");
+        let st = app.session.doc_mut().unwrap();
+        st.imported_from = Some(doc.clone());
+        st.import_losses = vec!["hidden type".into()];
+        let before = std::fs::read(&doc).unwrap();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        app.run("file.close", json!({})).unwrap();
+        let ctx = app.ui_ctx.clone().unwrap();
+        app.dialogs().unwrap().with(|host| {
+            host.get_mut::<HostedUnsavedChangesDialog>().expect("the close asks").set_answer(CloseAnswer::Save);
+            host.confirm::<HostedUnsavedChangesDialog>(&ctx);
+        });
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert!(confirm::open_question(&app).is_some(), "the save asks first: {}", app.ui.status);
+        let id = question_id(&app).unwrap();
+        if proceed {
+            crate::tests::picks::answer_dialog(&mut app, id, &[], true)
+        } else {
+            crate::tests::picks::cancel_dialog(&mut app, id)
+        }
+        crate::io::save::wait_for_checks(&mut app);
+        background::wait_all(&mut app);
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert_eq!(std::fs::read(&doc).unwrap() != before, proceed, "OK {proceed}: {}", app.ui.status);
+        assert_eq!(app.session.documents().is_empty(), proceed, "OK {proceed}: {}", app.ui.status);
+    }
+}
+
+/// Package follows an earlier Save As over the document's own file, which another app changed. After Replace, that save
+/// asks for the format's options: their OK writes the document and then the package, and Cancel writes neither.
+#[test]
+fn a_package_follows_the_options_dialog_of_its_save() {
+    for format in ["vectorcraft", "svg", "pdf"] {
+        for proceed in [false, true] {
+            let case = format!("{format}, OK {proceed}");
+            let dir = Folder::new(&format!("options-{format}-{proceed}"));
+            let mut app = saved(&dir);
+            let picker = crate::tests::picks::scripted(&mut app);
+            let ctx = app.ui_ctx.clone().unwrap();
+            let (doc, out) = (dir.path(&format!("card.{format}")), dir.path("out"));
+            let packaged = std::path::Path::new(&out).join("card Folder/card.vectorcraft");
+            app.run("file.saveAs", json!({"path": doc, "options": {}})).unwrap();
+            std::fs::write(&doc, OTHER).unwrap();
+            app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+            app.run("file.saveAs", json!({})).unwrap();
+            picker.answer_saved(&doc, None);
+            crate::tests::picks::poll(&mut app, &ctx);
+            crate::io::save::wait_for_checks(&mut app);
+            package_dialog(&mut app, &out);
+            assert!(press_ok(&mut app), "{case}: OK closes the dialog: {}", app.ui.status);
+            answer_changed_file(&mut app, Some("proceed"));
+            let options = question_id(&app).unwrap_or_else(|| panic!("{case}: the options dialog is open: {}", app.ui.status));
+            background::wait_all(&mut app);
+            assert_eq!(std::fs::read(&doc).unwrap(), OTHER, "{case}: nothing is written before the options");
+            assert!(!packaged.exists() && crate::io::save::followed(&app), "{case}: the package waits for the options");
+            if proceed {
+                crate::tests::picks::answer_dialog(&mut app, options, &[], true);
+            } else {
+                crate::tests::picks::cancel_dialog(&mut app, options);
+            }
+            background::wait_all(&mut app);
+            assert_eq!(std::fs::read(&doc).unwrap() != OTHER, proceed, "{case}: {}", app.ui.status);
+            assert_eq!(packaged.is_file(), proceed, "{case}: {}", app.ui.status);
+            assert!(!crate::io::save::followed(&app), "{case}: nothing waits for a save");
+        }
+    }
+}
+
 /// A copy of the document saved while the save before packaging still compares its file does not end that save: the
 /// document and its package are written. When Cancel Export dropped the package first, the document alone is written.
 #[test]
@@ -1239,6 +1536,32 @@ fn check_answered_roots(comparing: bool) {
     assert_eq!(written(&files), [doc], "the save, no file of the package");
     assert!(!std::path::Path::new(&out).join("card Folder").exists(), "no package folder outside the roots");
     assert!(app.ui.status.contains("failed"), "the package was refused: {}", app.ui.status);
+}
+
+/// A Save As that a control request started, confined to its roots, ends while the write of a package's save waits for it
+/// in the queue. The package, which the user asked for, is not confined to those roots.
+#[test]
+fn a_requests_save_as_does_not_confine_a_waiting_package() {
+    let (dir, elsewhere) = (Folder::new("other-save-scope"), Folder::new("other-save-scope-elsewhere"));
+    let gate = Gate::default();
+    let mut app = saved(&dir);
+    let held = gate.clone();
+    app.services.write_shared = Some(Arc::new(move |p: &str, b: &[u8]| {
+        held.wait();
+        vectorcraft_engine::file_access::check_write(p)?;
+        std::fs::write(p, b).map_err(|e| e.to_string())
+    }));
+    let out = elsewhere.path("out");
+    package_over_a_changed_file(&mut app, &dir, &out);
+    let roots = AutomationRoots::new(&[dir.0.as_path()], &[dir.0.as_path()]).unwrap();
+    let second = json!({"path": dir.path("second.vectorcraft")});
+    let started = vectorcraft_engine::file_access::confine(roots.as_ref(), || app.run("file.saveAs", second)).unwrap();
+    assert_eq!(started["background"], true);
+    answer_changed_file(&mut app, Some("proceed"));
+    assert_eq!(app.background.queued_labels().collect::<Vec<_>>(), ["Saving card.vectorcraft"]);
+    gate.open();
+    background::wait_all(&mut app);
+    assert!(std::path::Path::new(&out).join("card Folder").is_dir(), "the package is made: {}", app.ui.status);
 }
 
 /// A script linked outside the automation roots after OK is not in the package that waits for its save, so it does not
