@@ -17,7 +17,7 @@ use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeKind, Patte
 use super::folds::{Fold, NestedForm, TileForm};
 use super::texts::TextMark;
 use super::{Charges, MAX_NEST, SAVE_LIMITS, Writer, Xy};
-use crate::ai_ops::{self, average, unit};
+use crate::ai_ops::{self, average, tile_flip, unit, written_places};
 use crate::gradient_key::gradient_key;
 use crate::gradient_midpoints::{rounds_midpoints, written_midpoints, written_runs};
 use crate::ps;
@@ -1102,8 +1102,7 @@ impl Writer<'_> {
     pub(super) fn pattern_line(&mut self, name: &str, xf: Affine, stroke: bool) -> Result<String, &'static str> {
         self.define_pattern(name)?;
         let m = self.pattern_matrix(name, xf).ok_or(super::PATTERN_PLACEMENT)?;
-        let written = ps::bytes(self.patterns.written_name(name).unwrap_or(name).as_bytes());
-        Ok(format!("{written} 0 0 1 1 0 0 0 0 0 {} {}\n", super::images::matrix(m), if stroke { 'P' } else { 'p' }))
+        Ok(ai_ops::pattern_paint(self.patterns.written_name(name).unwrap_or(name), m, stroke))
     }
 
     /// The matrix of pattern `name` placed by `xf` ([`Self::pattern_line`]), from the pattern's space
@@ -1170,7 +1169,7 @@ impl Writer<'_> {
         let held = self.without_mixed_inks(&held).unwrap_or(held);
         let name = self.define_gradient(&held, swatch);
         let focal = if written_radial(g.kind) { "0 0 0 0 Bh\n" } else { "" };
-        Some(format!("Bb\n{focal}2 {} 0 0 {} 1 1 0 0 1 0 0 1 Bg\n0 BB\n", ps::bytes(name.as_bytes()), super::images::precise(angle)))
+        Some(format!("Bb\n{focal}2 {} 0 0 {} 1 1 0 0 1 0 0 1 Bg\n0 BB\n", ps::bytes(name.as_bytes()), ai_ops::precise(angle)))
     }
 
     /// A gradient swatch's or pattern swatch's paint in the palette: a gradient's instance
@@ -1193,27 +1192,12 @@ impl Writer<'_> {
                     self.warn(SWATCH_PLACEMENT);
                     placed = Affine::IDENTITY;
                 }
-                let written = ps::bytes(self.patterns.written_name(pattern).unwrap_or(pattern).as_bytes());
-                let _ = writeln!(s, "{written} 0 0 1 1 0 0 0 0 0 {} p", super::images::matrix(placed));
+                s.push_str(&ai_ops::pattern_paint(self.patterns.written_name(pattern).unwrap_or(pattern), placed, false));
                 true
             }
             _ => false,
         }
     }
-}
-
-/// A pattern's space with y up from the lower left corner of its tile, `height` high, → the same
-/// space with y down from the tile's upper left corner, and back: it is its own inverse.
-fn tile_flip(height: f64) -> Affine {
-    Affine::translate((0.0, height)) * Affine::FLIP_Y
-}
-
-/// Does a pattern placed by `m` still place once `m` is written ([`super::images::matrix`]), as the
-/// reader takes it: are its numbers finite and can it be inverted?
-fn written_places(m: Affine) -> bool {
-    let written = Affine::new(m.as_coeffs().map(|v| (v * 1e10).round() / 1e10));
-    let det = written.determinant();
-    written.as_coeffs().iter().all(|v| v.is_finite()) && det.is_finite() && det.abs() >= 1e-12
 }
 
 /// Where `Bg` places a gradient: its `x y angle length` operands, its matrix, and a radial

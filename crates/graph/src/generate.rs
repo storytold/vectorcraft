@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 
-use super::axis::{LABEL_SIZE, MAX_CATEGORY_TICKS, MAX_TICK_MARKS, one_line, radar_axis, tick_values, value_axis};
+use vectorcraft_doc::graph::scale::{Values, value_axis, zero_fraction};
+
+use super::axis::{LABEL_SIZE, MAX_CATEGORY_TICKS, MAX_TICK_MARKS, one_line, radar_axis, tick_values};
 use super::columns::{Allowance, ColumnArt, column_art, column_designs};
 use super::data::fmt_value;
 use super::labels::{
@@ -51,65 +53,6 @@ fn nth<T>(list: &[Option<T>], s: usize) -> Option<&T> {
     list.get(s).and_then(Option::as_ref)
 }
 
-/// The data a value range is read from: each series' type, the cells (a blank is `None`), which series use the right
-/// axis' own scale, and the number of categories.
-struct Values<'a> {
-    kinds: &'a [GraphKind],
-    cells: &'a [Vec<Option<f64>>],
-    on_right: &'a [bool],
-    ncat: usize,
-}
-
-impl Values<'_> {
-    fn cell(&self, c: usize, s: usize) -> Option<f64> {
-        self.cells.get(c).and_then(|r| r.get(s)).copied().flatten()
-    }
-
-    fn axis(&self, s: usize) -> usize {
-        usize::from(self.on_right.get(s).copied().unwrap_or(false))
-    }
-
-    /// The value range per axis (stacked graphs stack positives and negatives separately), and a scatter's x range.
-    fn range(&self, scatter: bool) -> ([f64; 2], [f64; 2], f64, f64) {
-        let (mut lo, mut hi) = ([0.0f64; 2], [0.0f64; 2]);
-        let (mut xlo, mut xhi) = (f64::MAX, f64::MIN);
-        for c in 0..self.ncat {
-            if !scatter {
-                for (a, (lo, hi)) in lo.iter_mut().zip(hi.iter_mut()).enumerate() {
-                    self.extend(c, a, (lo, hi));
-                }
-            } else {
-                for s in (0..self.kinds.len()).step_by(2) {
-                    if let (Some(y), Some(x)) = (self.cell(c, s), self.cell(c, s + 1)) {
-                        hi[0] = hi[0].max(y);
-                        lo[0] = lo[0].min(y);
-                        xlo = xlo.min(x);
-                        xhi = xhi.max(x);
-                    }
-                }
-            }
-        }
-        (lo, hi, xlo, xhi)
-    }
-
-    /// Widen the range of axis `a` by category `c`'s values.
-    fn extend(&self, c: usize, a: usize, (lo, hi): (&mut f64, &mut f64)) {
-        let val = |s: usize| self.cell(c, s).unwrap_or(0.0);
-        let on = |s: &usize, kinds: &[GraphKind]| self.axis(*s) == a && self.kinds.get(*s).is_some_and(|k| kinds.contains(k));
-        // Stacked columns (or bars) stack together, and so do areas; other series count one value each.
-        for stack in [[GraphKind::StackedColumn, GraphKind::StackedBar], [GraphKind::Area, GraphKind::Area]] {
-            let members = || (0..self.kinds.len()).filter(|s| on(s, &stack));
-            *hi = hi.max(members().map(|s| val(s).max(0.0)).sum());
-            *lo = lo.min(members().map(|s| val(s).min(0.0)).sum());
-        }
-        let single = |s: &usize| on(s, &[GraphKind::Column, GraphKind::Bar, GraphKind::Line]);
-        for v in (0..self.kinds.len()).filter(single).filter_map(|s| self.cell(c, s)) {
-            *hi = hi.max(v);
-            *lo = lo.min(v);
-        }
-    }
-}
-
 /// The tick values `g`'s value axes are drawn with while they are calculated from the data (Graph Type › Tick Values
 /// without Override Calculated Values): the least value, the greatest and the number of divisions of the left (or
 /// only) axis, then of the right axis' own scale, which is the left one's unless Separate Scales gives the series on
@@ -128,14 +71,11 @@ pub fn calculated_axes(g: &GraphSpec) -> [(f64, f64, usize); 2] {
         let top = g.rows.iter().flatten().copied().fold(0.0, f64::max);
         return [divisions(value_axis(g.ticks, min, max, 0.0, top)); 2];
     }
-    let nser = g.rows.iter().map(Vec::len).max().unwrap_or(0).clamp(1, vectorcraft_doc::MAX_GRAPH_SERIES);
-    let kinds: Vec<GraphKind> = (0..nser).map(|s| g.series_kind(s)).collect();
-    let (scatter, horizontal) = (g.kind == GraphKind::Scatter, matches!(g.kind, GraphKind::Bar | GraphKind::StackedBar));
-    let separate = g.separate_scales && g.value_axis == ValueAxisSide::Both && !horizontal && !scatter;
-    let on_right: Vec<bool> = (0..nser).map(|s| separate && g.right_series.contains(&s)).collect();
+    let kinds: Vec<GraphKind> = (0..g.series_count()).map(|s| g.series_kind(s)).collect();
+    let on_right = g.series_on_right_scale();
     let cells = if g.kind == GraphKind::Pie { vec![] } else { g.cells() };
     let ncat = g.rows.len().clamp(1, vectorcraft_doc::MAX_GRAPH_CATEGORIES);
-    let (lo, hi, ..) = Values { kinds: &kinds, cells: &cells, on_right: &on_right, ncat }.range(scatter);
+    let (lo, hi, ..) = Values { kinds: &kinds, cells: &cells, on_right: &on_right, ncat }.range(g.kind == GraphKind::Scatter);
     let left = divisions(value_axis(g.ticks, min, max, lo[0], hi[0]));
     let used = |right: bool| on_right.contains(&right);
     if !used(true) {
@@ -216,14 +156,17 @@ impl Geo {
     /// Value → coordinate along value axis `a` (y for columns/lines, x for bars).
     fn vpos(&self, a: usize, v: f64) -> f64 {
         let (lo, hi, _) = self.scale(a);
-        let t = (v - lo) / (hi - lo);
+        self.along((v - lo) / (hi - lo))
+    }
+
+    /// The coordinate the fraction `t` of the way along the value axes.
+    fn along(&self, t: f64) -> f64 {
         if self.horizontal { self.r.x0 + t * self.r.width() } else { self.r.y1 - t * self.r.height() }
     }
 
     /// That axis' zero (or the end nearest it).
     fn zero(&self, a: usize) -> f64 {
-        let (lo, hi, _) = self.scale(a);
-        self.vpos(a, 0.0f64.clamp(lo, hi))
+        self.along(zero_fraction(self.scale(a)))
     }
 
     /// Plot points per unit of value along value axis `a`.
@@ -594,27 +537,9 @@ impl<'a> Plot<'a> {
         let scatter = g.kind == GraphKind::Scatter;
         // Separate Scales: with the value axis on both sides, the series assigned to the right axis get a scale
         // of their own there (axis 1); every other series, and every series without separate scales, uses axis 0.
-        let separate = g.separate_scales && g.value_axis == ValueAxisSide::Both && !self.horizontal && !scatter;
-        let mut on_right = vec![false; self.nser];
-        if separate {
-            for i in &g.right_series {
-                if let Some(x) = on_right.get_mut(*i) {
-                    *x = true;
-                }
-            }
-        }
-        let mut geo = self.geo(on_right);
+        let mut geo = self.geo(g.series_on_right_scale());
         let (lo, hi, xlo, xhi) = self.value_range(&geo, scatter);
-        // An axis with no series of its own shows the other one's scale.
-        let left = value_axis(g.ticks, g.axis_min, g.axis_max, lo[0], hi[0]);
-        let used = |a: usize| (0..self.nser).any(|s| geo.axis(s) == a);
-        let (left, right) = if !separate || !used(1) {
-            (left, left)
-        } else {
-            let right = value_axis(g.right_ticks, g.right_axis_min, g.right_axis_max, lo[1], hi[1]);
-            if used(0) { (left, right) } else { (right, right) }
-        };
-        (geo.left, geo.right) = (left, right);
+        [geo.left, geo.right] = g.scales_of_range(&geo.on_right, lo, hi);
         let mut axes = vec![];
         self.value_axes(&geo, &mut axes);
         if scatter {
