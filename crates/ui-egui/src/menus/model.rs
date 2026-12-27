@@ -63,7 +63,7 @@ pub(crate) struct Menus {
     /// Whether this frame or the one before it draws states older than the app ([`Menus::behind`]).
     behind: bool,
     /// How many times [`refresh`] read the rows' states again, with the tree kept or built.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) rebuilds: u64,
     /// How many times [`rebuild`] built the tree, not only the rows' states.
     #[cfg(test)]
@@ -280,7 +280,7 @@ fn refresh_or_hold_back(app: &mut VectorcraftApp, ctx: &egui::Context, can_wait:
     app.menus.held_back = 0;
     if app.menus.key != Some(key) || app.menus.target != Some(target) {
         tree_built = rebuild(app, target);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         {
             app.menus.rebuilds += 1;
         }

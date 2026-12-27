@@ -111,9 +111,12 @@ vectorcraft-engine-base = { path = "crates/engine-base" }
 vectorcraft-engine-test-support = { path = "crates/engine-test-support" }
 # Without its default `heif` and `avif`: vectorcraft-engine's features of these names turn them on.
 vectorcraft-import = { path = "crates/import", default-features = false }
+vectorcraft-flatten = { path = "crates/flatten" }
 vectorcraft-font = { path = "crates/font" }
 vectorcraft-zip = { path = "crates/zip" }
 vectorcraft-graph = { path = "crates/graph" }
+vectorcraft-addons = { path = "crates/addons" }
+vectorcraft-text-import = { path = "crates/text-import" }
 vectorcraft-ui-egui = { path = "crates/ui-egui" }
 vectorcraft-ui-dialogs = { path = "crates/ui-dialogs" }
 vectorcraft-overlay-gpu = { path = "crates/overlay-gpu" }
@@ -127,6 +130,7 @@ vectorcraft-metafile = { path = "crates/metafile" }
 vectorcraft-plugins = { path = "crates/plugins" }
 vectorcraft-affinity = { path = "crates/affinity" }
 vectorcraft-freehand = { path = "crates/freehand" }
+vectorcraft-script = { path = "crates/script" }
 vectorcraft-scriptcheck = { path = "crates/scriptcheck" }
 vectorcraft-js = { path = "crates/js" }
 vectorcraft-apischema = { path = "crates/apischema" }

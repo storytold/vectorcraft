@@ -95,25 +95,11 @@ impl Split {
     }
 }
 
-/// vectorcraft-ui-egui's tests, on two shards. The pinned tests took 18 to 44 s each in CI
-/// run 46267439238; the last four of part 2 took 13 to 22 s each on part 1 in CI run 47726053201.
+/// The interface's tests, on two shards. They pin no test: a pull request that changes only some of the
+/// crates leaves the others out of the archive, and a part fails when a test it pins is not there.
 pub static UI_EGUI: Split = Split {
-    crates: &["vectorcraft-ui-egui"],
-    pinned: &[
-        &[
-            "panels::actions::tests_edits::every_listed_menu_item_runs_from_the_menu_what_its_step_holds",
-            "dialogs::revolve::tests::a_3d_row_sets_its_param_previews_and_applies_in_one_step",
-            "menus::tests::help_f1_opens_discover_without_a_document",
-        ],
-        &[
-            "palette::tests::the_palette_leaves_out_the_commands_a_pick_cannot_run",
-            "chrome::tests::the_control_bar_leaves_members_out_in_its_priority_order",
-            "dialogs::tests::menu_dialog_params_text_lists_every_command_whose_dialog_it_opens",
-            "canvas::tests::a_pan_over_art_the_frame_size_decides_renders_whole",
-            "dock::tests::an_empty_state_that_fits_its_group_does_not_scroll",
-            "dialogs::justification::tests::justification_minimum_input_updates_validation_and_paragraphs",
-        ],
-    ],
+    crates: &["vectorcraft-ui-egui", "vectorcraft-ui-egui-tests-canvas", "vectorcraft-ui-egui-tests-dialogs", "vectorcraft-ui-egui-tests-panels"],
+    pinned: &[&[], &[]],
 };
 
 /// The shards in order; `test-shards` in `.github/workflows/ci.yml` is its length, and its
@@ -121,11 +107,9 @@ pub static UI_EGUI: Split = Split {
 /// writes a shard's archive with the run's [`filterset`].
 ///
 /// By the times of three runs of main on 2026-12-26 (51879605977, 51879838271 and 51879848875), the
-/// tests of shards 1 and 2 add up to about 36 minutes each, of shard 4 to 46 and of shards 3 and 5 to
-/// 55, which a runner's four cores run in about 9 to 14. vectorcraft-engine-tests-paint is 9 of those
-/// minutes. vectorcraft-ui-egui-tests is about 19 of shard 5's: those runs had its tests in
-/// vectorcraft-ui-egui, and they took a fifth of the interface's test time on another machine. A sixth
-/// shard's job waits 10 to 16 minutes when no runner is free.
+/// tests of shards 1, 2 and 4 add up to about 46 minutes each, of shard 3 to 55 and of shard 5 to 36,
+/// which a runner's four cores run in about 9 to 14. vectorcraft-engine-tests-paint is 9 of those
+/// minutes. A sixth shard's job waits 10 to 16 minutes when no runner is free.
 pub const GROUPS: &[Group] = &[
     Group::Part(&UI_EGUI, 1),
     Group::Part(&UI_EGUI, 2),

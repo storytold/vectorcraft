@@ -32,7 +32,6 @@ craft-objects = ["dep:craft-objects", "dep:md-5"]
 material-archives = ["dep:craft-zip"]
 
 [dependencies]
-craft-codepage = { workspace = true }
 # Which paths stored in documents may be opened.
 craft-docpath = { workspace = true }
 craft-font-store = { workspace = true }
@@ -59,12 +58,17 @@ vectorcraft-doc = { workspace = true }
 # The readers of images, PSD layers, `.pcraft`, Affinity, FreeHand and `.cdr` files.
 vectorcraft-import = { workspace = true }
 vectorcraft-tools = { workspace = true }
+vectorcraft-flatten = { workspace = true }
 vectorcraft-font = { workspace = true }
 vectorcraft-text = { workspace = true }
 vectorcraft-render = { workspace = true }
 vectorcraft-engine-art = { workspace = true }
 vectorcraft-engine-base = { workspace = true }
 vectorcraft-graph = { workspace = true }
+# The add-ons' geometry, pixels, checks and document edits (cmd/addons.rs has their commands).
+vectorcraft-addons = { workspace = true }
+# The readers of plain text, RTF and Word files, placed and opened as type.
+vectorcraft-text-import = { workspace = true }
 craft-pathops = { workspace = true }
 # The panels and hinges of a packaging blank (Packaging Tools' Check Fold Lines).
 vectorcraft-three-d = { workspace = true }
@@ -82,6 +86,7 @@ vectorcraft-plugins = { workspace = true }
 vectorcraft-affinity = { workspace = true }
 vectorcraft-freehand = { workspace = true }
 craft-cdr = { workspace = true }
+vectorcraft-script = { workspace = true }
 vectorcraft-scriptcheck = { workspace = true }
 vectorcraft-js = { workspace = true }
 # The commands' parameter schemas (schemas.rs).
@@ -91,15 +96,7 @@ craft-image-codecs = { workspace = true }
 tiff = { workspace = true }
 flate2 = { workspace = true }
 chrono = { workspace = true }
-# The XML parts of Word documents placed as type (place/docx.rs).
 craft-xml = { workspace = true }
-# The compound file that holds a Word 97-2003 document placed as type (place/doc.rs).
-craft-cfb = { workspace = true }
-# The code pages of an RTF file's 8-bit text (place/rtf.rs).
-craft-rtf = { workspace = true }
-# The Text Import Options character sets other than Unicode and ANSI (place/text.rs). Already in
-# Cargo.lock (vectorcraft-eps-read), so this adds no new crate.
-encoding_rs = { workspace = true }
 kurbo = { workspace = true }
 # The ICC profile IDs craft-objects payloads name their colour profiles by. Already in Cargo.lock
 # (vectorcraft-pdf).
@@ -121,25 +118,20 @@ unicode-normalization = "0.1.26"
 rustix = { workspace = true, features = ["std", "process", "fs"] }
 
 # Whether a recovery area's lock file is still the one that was opened (`FolderStore::still_named`),
-# and whether two paths a script names are one file (`script::files`). Already in Cargo.lock
-# (walkdir), so this adds no new crate.
+# and whether a capture would write over an open file (`script::dom::raster_capture`). Already in
+# Cargo.lock (walkdir), so this adds no new crate.
 [target.'cfg(windows)'.dependencies]
 same-file = "1.0.6"
-# The volume and index of a file, to tell two names of one file (`fileio::same_file`) and to
-# recognize a file that a batch wrote (`file_access`), and how many names a file has
-# (`cmd::plugin_files`). Already in Cargo.lock (same-file), so this adds no new crate.
+# The volume and index of a file, to tell two names of one file (`fileio::same_file`), and how many
+# names a file has (`cmd::plugin_files`). Already in Cargo.lock (same-file), so this adds no new crate.
 winapi-util = "0.1.11"
 # Credential Manager, the system key store of grant_keys.rs on Windows (see keyring-core below).
 windows-native-keyring-store = "1.1"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 craft-zip = { workspace = true, optional = true }
-# The browser's time zone (script/local_time.rs). MIT OR Apache-2.0; already in Cargo.lock (vectorcraft-web).
-js-sys = "0.3"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-# The computer's time zone (script/local_time.rs). Already in Cargo.lock with the crates `clock` uses.
-chrono = { workspace = true, features = ["clock"] }
 # `lenient` reads the plug-in archives of cmd/plugin.rs, with each entry's Unix file type.
 craft-zip = { workspace = true, features = ["lenient"] }
 craft-font-catalog = { workspace = true }
@@ -189,9 +181,18 @@ vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
 # Glyphs from a list, and the archive reader of the tests.
 vectorcraft-font = { workspace = true, features = ["test-access"] }
 vectorcraft-zip = { workspace = true, features = ["test-access"] }
+# The counters and internals of flattening that its tests with a session read.
+vectorcraft-flatten = { workspace = true, features = ["test-access"] }
 # The layouts that a type refresh runs, and what the graph tests read of vectorcraft-graph.
 vectorcraft-engine-art = { workspace = true, features = ["test-counts"] }
 vectorcraft-graph = { workspace = true, features = ["test-access"] }
+# The counters and internals that the tests of the add-on commands read.
+vectorcraft-addons = { workspace = true, features = ["test-access"] }
+# The paths a check looks up, and the limits, clocks and file failures that the script tests set.
+vectorcraft-engine-base = { workspace = true, features = ["test-access"] }
+vectorcraft-script = { workspace = true, features = ["test-access"] }
+# How many properties the reader of a Word 97-2003 document reads.
+vectorcraft-text-import = { workspace = true, features = ["test-access"] }
 # How many times an open reads a PDF, and the work its import takes.
 vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 # The work `.ai` blends take to be checked and made live, and how many included EPS open checks

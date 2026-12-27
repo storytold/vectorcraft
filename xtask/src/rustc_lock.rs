@@ -41,8 +41,8 @@ const LIMIT: usize = 14;
 const DEFAULT: usize = 3;
 
 /// What the test harness of a crate made only of another crate's tests reserves, such as
-/// `vectorcraft_engine_tests_draw` or `vectorcraft_ui_egui_tests`: `_tests_` in its name, or `_tests`
-/// at its end, tells it, so a new one needs no edit here.
+/// `vectorcraft_engine_tests_draw` or `vectorcraft_ui_egui_tests_panels`: `_tests_` in its name, or
+/// `_tests` at its end, tells it, so a new one needs no edit here.
 const TEST_CRATE: usize = 4;
 
 /// The file whose lock a compile holds while it reserves its memory.
@@ -65,6 +65,11 @@ enum Unit {
 /// 10.0, vectorcraft-eps 4.0, vectorcraft-engine-tests-files 3.9, -draw 3.3, -session 3.0, -paint 2.8
 /// and vectorcraft-doc 3.1, and the libraries of vectorcraft-ui-egui 6.7 and vectorcraft-engine 5.2. No
 /// other compile took more than 2.7. The one that needs more than [`LIMIT`] reserves all of it.
+///
+/// With 4,444 of the interface's tests in one crate of their own, that harness took 4.3 GiB and
+/// vectorcraft-ui-egui's own 12.8, on a machine with more memory, where the same compile of the
+/// library of vectorcraft-engine took 6.7 and that of vectorcraft-ui-egui 7.7. Those tests are now in
+/// the three vectorcraft-ui-egui-tests crates.
 const LARGE: &[(&str, Unit, usize)] = &[
     ("vectorcraft_doc", Unit::Tests, 4),
     ("vectorcraft_engine", Unit::Library, 6),

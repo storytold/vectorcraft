@@ -28,42 +28,15 @@ use craft_geom::{Affine, Point};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_js::{Data, HostError};
+use vectorcraft_script::dom::matrix::IDENTITY;
+use vectorcraft_script::dom::patterns::{fixed_members, pattern_color};
 
-use super::matrix::{self, IDENTITY, Matrix};
+use super::matrix::{self, Matrix};
 use super::transform::on_page;
-use super::{Coords, Doc, Host, colors, frame, num, text, with_doc};
+use super::{Coords, Doc, Host, colors, frame, with_doc};
 
 /// The result of a function that can throw.
 type Outcome<T> = std::result::Result<T, HostError>;
-
-/// The members of a `PatternColor` that place the pattern next to its `matrix`, each with the only
-/// value it has.
-fn fixed_members() -> [(&'static str, Data); 8] {
-    [
-        ("reflect", Data::Bool(false)),
-        ("reflectAngle", num(0.0)),
-        ("rotation", num(0.0)),
-        ("scaleFactor", Data::Array(vec![num(100.0), num(100.0)])),
-        ("shearAngle", num(0.0)),
-        ("shearAxis", num(0.0)),
-        ("shiftAngle", num(0.0)),
-        ("shiftDistance", num(0.0)),
-    ]
-}
-
-/// A `PatternColor` of `pattern`, left out when it is `None`, placed by `m`.
-fn pattern_color(pattern: Option<Data>, m: Matrix) -> Outcome<Data> {
-    let mut items = vec![("typename".to_string(), text("PatternColor"))];
-    items.extend(pattern.map(|p| ("pattern".to_string(), p)));
-    items.push(("matrix".into(), matrix::record(m)?));
-    items.extend(fixed_members().map(|(k, v)| (k.to_string(), v)));
-    Ok(Data::Object(items))
-}
-
-/// `new PatternColor()`: a color with no pattern yet.
-pub(super) fn new_color() -> Outcome<Data> {
-    pattern_color(None, IDENTITY)
-}
 
 /// The script's document origin, the bottom-left corner of the first artboard, on the page of `doc`.
 fn origin(h: &Host, doc: Doc) -> Outcome<Point> {

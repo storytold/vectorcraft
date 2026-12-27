@@ -643,78 +643,12 @@ mod tests {
     use craft::ui::dialog::HeldOk;
     use vectorcraft_engine::Session;
 
-    /// An app with a 100 × 50 pt embedded image selected.
-    fn app_with_image() -> VectorcraftApp {
-        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
-        add_image(&mut app);
-        app
-    }
-
-    fn add_image(app: &mut VectorcraftApp) {
-        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 50})).unwrap();
-        app.run("paint.setStroke", json!({"none": true})).unwrap();
-        app.run("object.rasterize", json!({"ppi": 72})).unwrap();
-    }
-
-    /// The mosaic group's size and tile count.
-    fn mosaic(app: &VectorcraftApp) -> Option<(f64, f64, usize)> {
-        let mut found = None;
-        app.session.active()?.doc.walk(|n| {
-            if n.name.as_deref() == Some("Object Mosaic") {
-                let b = n.geometric_bounds().unwrap();
-                found = Some(((b.width() * 1e6).round() / 1e6, (b.height() * 1e6).round() / 1e6, n.children().map_or(0, |c| c.len())));
-            }
-        });
-        found
-    }
+    include!("../tests/support/dialogs/object_mosaic/tests.rs");
 
     fn open_from_menu(app: &mut VectorcraftApp) {
         let entry = crate::menus::menu_entries(app).into_iter().find(|e| e.label == "Create Object Mosaic…").expect("menu item");
         let (cmd, params) = crate::menus::click_target(&entry.label, entry.command.as_deref().unwrap(), &entry.params);
         crate::menus::invoke(app, &cmd, params);
-    }
-
-    /// Runs `f` on the open dialog, `None` when none is open. // PLAN: the sheet's `dialog(app) -> &mut ObjectMosaicDialog` cannot outlive the host's lock.
-    fn with_dialog<R>(app: &mut VectorcraftApp, f: impl FnOnce(&mut ObjectMosaicDialog) -> R) -> Option<R> {
-        app.dialogs()?.with(|host| host.get_mut::<ObjectMosaicDialog>().map(f))
-    }
-
-    fn is_open(app: &mut VectorcraftApp) -> bool {
-        with_dialog(app, |_| ()).is_some()
-    }
-
-    /// The open dialog's fields.
-    fn fields(app: &mut VectorcraftApp) -> Value {
-        with_dialog(app, |d| d.json_fields()).flatten().expect("an open dialog")
-    }
-
-    fn number_of(app: &mut VectorcraftApp, key: &str) -> f64 {
-        fields(app)[key].as_f64().unwrap()
-    }
-
-    /// `ui.dialog.set` on the open dialog.
-    fn set(app: &mut VectorcraftApp, field: &str, value: Value) -> Result<(), String> {
-        let ctx = crate::testing::ui_context();
-        app.dialogs().expect("a window").with(|host| host.set_json_field(&ctx, dialog_id(KIND), field, value))
-    }
-
-    /// OK as a click: the dialog files its answer, the app runs the command, and an accepted answer closes the dialog.
-    fn ok(app: &mut VectorcraftApp) {
-        let ctx = crate::testing::ui_context();
-        let confirm = |app: &mut VectorcraftApp| {
-            app.dialogs().expect("a window").with(|host| host.confirm_by_id(&ctx, dialog_id(KIND)));
-        };
-        confirm(app);
-        crate::dialogs::host::pump(app, &ctx);
-        if app.dialogs().expect("a window").with(|host| host.held_state(dialog_id(KIND))) == Some(HeldOk::Accepted) {
-            confirm(app);
-        }
-    }
-
-    fn select_image(app: &mut VectorcraftApp) {
-        let id = image_id(app);
-        app.run("select.set", json!({"ids": [id]})).unwrap();
     }
 
     /// A refused batch puts back a height that Constrain Ratio made follow the width.
@@ -728,17 +662,6 @@ mod tests {
         let before = fields(&mut app);
         crate::dialogs::batch::refused_in::<ObjectMosaicDialog>(&app, &[("lock", json!(true)), ("rows", json!(2.5))]);
         assert_eq!(fields(&mut app), before);
-    }
-
-    /// An image narrower than 0.1 pt opens with a new width of 0.1 pt, which OK makes.
-    #[test]
-    fn a_tiny_image_opens_with_a_size_the_command_takes() {
-        let mut app = app_with_image();
-        app.run("object.scale", json!({"sx": 0.05, "sy": 100})).unwrap();
-        open(&mut app, &json!({})).unwrap();
-        assert_eq!(number_of(&mut app, "width"), 0.1);
-        ok(&mut app);
-        assert_eq!(mosaic(&app).map(|m| m.0), Some(0.1));
     }
 
     /// Constrain Ratio keeps the new size in the image's proportions from the side it names; Resize Using
@@ -771,52 +694,6 @@ mod tests {
         assert_eq!(mosaic(&app), Some((300.0, 150.0, 32)));
     }
 
-    /// With Constrain Ratio on, a kept width of 0.1 pt over a 100 × 50 pt image sets a height of
-    /// 0.05 pt, under the command's minimum: OK makes the 0.2 × 0.1 pt mosaic the command grows it to.
-    #[test]
-    fn a_constrained_size_under_the_minimum_grows_in_proportion() {
-        let mut app = app_with_image();
-        open(&mut app, &json!({})).unwrap();
-        set(&mut app, "lock", json!(true)).unwrap();
-        set(&mut app, "width", json!(0.1)).unwrap();
-        assert_eq!(number_of(&mut app, "height"), 0.05, "height follows the width");
-        ok(&mut app);
-        assert_eq!(mosaic(&app).map(|m| (m.0, m.1)), Some((0.2, 0.1)));
-    }
-
-    /// A caller's params open the dialog with their values, and OK makes the mosaic they ask for.
-    #[test]
-    fn a_callers_params_open_the_dialog_with_their_values() {
-        let mut app = app_with_image();
-        let params = json!({"columns": 4, "rows": 2, "width": 200, "percentages": true, "constrain": "width", "gray": true});
-        app.run("ui.paramDialog", json!({"command": COMMAND, "label": "Create Object Mosaic", "params": params})).unwrap();
-        let f = fields(&mut app);
-        assert_eq!(
-            (&f["width"], &f["percentages"], &f["lock"], &f["constrain"], &f["gray"]),
-            (&json!(200.0), &json!(true), &json!(true), &json!("width"), &json!(true))
-        );
-        ok(&mut app);
-        assert_eq!(mosaic(&app), Some((200.0, 100.0, 8)));
-        // Use Ratio given applies to the counts shown: 10 columns over 100 × 50 pt are 5 rows.
-        select_image(&mut app);
-        let params = json!({"columns": 10, "rows": 3, "useRatio": true});
-        app.run("ui.paramDialog", json!({"command": COMMAND, "params": params})).unwrap();
-        assert_eq!(number_of(&mut app, "rows"), 5.0);
-        // A side Use Ratio names is the side the dialog keeps: 4 rows over 100 × 50 pt are 8 columns.
-        let params = json!({"columns": 3, "rows": 4, "useRatio": "height"});
-        app.run("ui.paramDialog", json!({"command": COMMAND, "params": params})).unwrap();
-        let f = fields(&mut app);
-        assert_eq!((&f["columns"], &f["rows"], &f["constrain"], &f["lock"]), (&json!(8.0), &json!(4.0), &json!("height"), &json!(false)));
-        let ctx = crate::testing::ui_context();
-        app.dialogs().unwrap().with(|host| host.cancel::<ObjectMosaicDialog>(&ctx));
-        // Params the command refuses open nothing and say why.
-        for (bad, key) in [(json!({"width": "abc"}), "width"), (json!({"constrain": "both"}), "constrain"), (json!({"widht": 200}), "widht")] {
-            let e = app.run("ui.paramDialog", json!({"command": COMMAND, "params": bad})).unwrap_err();
-            assert!(!is_open(&mut app), "{e}");
-            assert!(e.contains(key), "{e}");
-        }
-    }
-
     /// `ui.dialog.set` of Resize Using Percentages shows the new size the other way, as the checkbox
     /// does, so OK makes the same mosaic. A switch that would leave the command's range is refused:
     /// the points stay and the note says why.
@@ -842,34 +719,6 @@ mod tests {
         assert!(note.contains("`width` must be between 0.1"), "{note}");
         ok(&mut app);
         assert_eq!(mosaic(&app).map(|m| (m.0, m.1)), Some((0.1, 0.1)));
-    }
-
-    /// `ui.dialog.set` refuses what the command refuses, and leaves the fields as they were.
-    #[test]
-    fn ui_dialog_set_refuses_what_the_command_refuses() {
-        let mut app = app_with_image();
-        open(&mut app, &json!({})).unwrap();
-        let before = fields(&mut app);
-        for (field, value) in [
-            ("width", json!("abc")),
-            ("width", json!(0.01)),
-            ("percentages", json!("yes")),
-            ("gray", json!(1)),
-            ("lock", json!("yes")),
-            ("constrain", json!("both")),
-            ("columns", json!(0)),
-        ] {
-            assert!(set(&mut app, field, value.clone()).is_err(), "{field}: {value}");
-            assert_eq!(fields(&mut app), before, "{field}: {value}");
-        }
-        // The side Constrain Ratio sets takes no input.
-        set(&mut app, "lock", json!(true)).unwrap();
-        let before = fields(&mut app);
-        assert!(set(&mut app, "height", json!(80)).unwrap_err().contains("takes no input"));
-        assert_eq!(fields(&mut app), before);
-        // Null is false, as the command reads it.
-        set(&mut app, "percentages", Value::Null).unwrap();
-        assert_eq!(fields(&mut app)["percentages"], json!(false));
     }
 
     /// The image scaled from 100 × 50 pt to 200 × 100 pt while the dialog is open: `ui.dialog.set` runs
@@ -937,17 +786,6 @@ mod tests {
         assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1);
     }
 
-    /// The id of the image in the document.
-    fn image_id(app: &VectorcraftApp) -> u64 {
-        let mut id = None;
-        app.session.active().unwrap().doc.walk(|n| {
-            if matches!(n.kind, NodeKind::Image(_)) {
-                id = Some(n.id.0);
-            }
-        });
-        id.unwrap()
-    }
-
     /// #1000: the count the dialog holds reaches the command, so a count of 3.0 makes three columns.
     #[test]
     fn a_count_reaches_the_command() {
@@ -956,74 +794,6 @@ mod tests {
         set(&mut app, "columns", json!(3.0)).unwrap();
         ok(&mut app);
         assert_eq!(mosaic(&app).map(|m| m.2), Some(30));
-    }
-
-    #[test]
-    fn held_mosaic_does_not_delete_another_drawings_raster() {
-        let mut app = app_with_image();
-        open(&mut app, &json!({"columns": 2, "rows": 2, "deleteRaster": true})).unwrap();
-        add_image(&mut app);
-        let second = image_id(&app);
-        let undo = app.session.active().unwrap().history.undo.len();
-        ok(&mut app);
-        assert_eq!(mosaic(&app), None);
-        assert_eq!(image_id(&app), second);
-        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
-        assert!(is_open(&mut app));
-
-        app.run("document.activate", json!({"index": 0})).unwrap();
-        ok(&mut app);
-        assert_eq!(mosaic(&app), Some((100.0, 50.0, 4)));
-        assert!(!is_open(&mut app));
-    }
-
-    #[test]
-    fn held_mosaic_does_not_delete_a_raster_restored_by_revert() {
-        let mut app = app_with_image();
-        let source = image_id(&app);
-        let dir = vectorcraft_testkit::TempDir::new("mosaic-revert");
-        app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
-        app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
-        app.run("file.saveAs", json!({"path": dir.join("Art.vectorcraft")})).unwrap();
-        app.run("object.move", json!({"dx": 10, "dy": 0})).unwrap();
-        open(&mut app, &json!({"columns": 2, "rows": 2, "deleteRaster": true})).unwrap();
-        app.run("file.revert", json!({"confirmed": true})).unwrap();
-        app.run("select.set", json!({"ids": [source]})).unwrap();
-
-        let undo = app.session.active().unwrap().history.undo.len();
-        ok(&mut app);
-        assert_eq!(mosaic(&app), None);
-        assert_eq!(image_id(&app), source);
-        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
-        assert!(is_open(&mut app));
-
-        open(&mut app, &json!({"columns": 2, "rows": 2, "deleteRaster": true})).unwrap();
-        ok(&mut app);
-        assert_eq!(mosaic(&app), Some((100.0, 50.0, 4)));
-        assert!(!is_open(&mut app));
-    }
-
-    #[test]
-    fn held_mosaic_does_not_delete_a_raster_created_after_undo() {
-        let mut app = app_with_image();
-        let source = image_id(&app);
-        open(&mut app, &json!({"columns": 2, "rows": 2, "deleteRaster": true})).unwrap();
-
-        app.run("edit.undo", json!({})).unwrap();
-        assert!(app.session.active().unwrap().doc.node(NodeId(source)).is_none_or(|node| !matches!(node.kind, NodeKind::Image(_))));
-        app.run("object.rasterize", json!({"ppi": 72})).unwrap();
-        assert_eq!(image_id(&app), source, "the new raster repeats the same ID and pixels");
-        let undo = app.session.active().unwrap().history.undo.len();
-        ok(&mut app);
-        assert_eq!(mosaic(&app), None, "the old approval cannot delete the new raster");
-        assert_eq!(image_id(&app), source);
-        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
-        assert!(is_open(&mut app));
-
-        open(&mut app, &json!({"columns": 2, "rows": 2, "deleteRaster": true})).unwrap();
-        ok(&mut app);
-        assert_eq!(mosaic(&app), Some((100.0, 50.0, 4)));
-        assert!(!is_open(&mut app));
     }
 
     /// The warning in the dialog's notice: a held refusal, or a refused Use Ratio's note.

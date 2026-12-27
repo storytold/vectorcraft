@@ -6,3 +6,13 @@ fn app_with_a_selected_rectangle() -> VectorcraftApp {
     app.run("select.set", json!({ "ids": [id] })).unwrap();
     app
 }
+
+/// The object the panel lists, as the document holds it now.
+fn node(app: &VectorcraftApp) -> Arc<Node> {
+    first_subject(app).expect("an object")
+}
+
+/// The undo steps of the active document.
+fn undo_steps(app: &VectorcraftApp) -> usize {
+    app.session.active().unwrap().history.undo.len()
+}

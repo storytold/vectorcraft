@@ -4,8 +4,31 @@ fn app() -> VectorcraftApp {
     app
 }
 
+/// One frame of the panel at `time` on the app's window context.
+fn frame(app: &mut VectorcraftApp, ctx: &egui::Context, time: f64) {
+    let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(280.0, 700.0)));
+    let mut out = ctx.run_ui(egui::RawInput { time: Some(time), screen_rect, ..Default::default() }, |ui| show(app, ui));
+    out.textures_delta.clear();
+}
+
+/// The app's window context, which its dialog host lives on.
+fn context(app: &VectorcraftApp) -> egui::Context {
+    app.ui_ctx().clone().expect("a window context")
+}
+
 fn doc(app: &VectorcraftApp) -> Document {
     app.session.doc().unwrap().doc.as_ref().clone()
+}
+
+/// The row `name` is: a colour group or a swatch.
+fn key_of(app: &VectorcraftApp, name: &str) -> SwatchKey {
+    if doc(app).swatch_groups.iter().any(|g| g.name == name) { SwatchKey::Group(name.into()) } else { SwatchKey::Swatch(name.into()) }
+}
+
+/// The panel's rows `names` selected, as the browser selects them.
+fn select_rows(app: &mut VectorcraftApp, names: &[&str]) {
+    let keys: Vec<SwatchKey> = names.iter().map(|n| key_of(app, n)).collect();
+    app.ui.swatches_state_mut().selection = Selection::new(keys.clone(), keys.last().cloned(), keys.first().cloned());
 }
 
 /// The open dialog with `key`, the top one when several are.
@@ -17,30 +40,28 @@ fn dialog_open(app: &VectorcraftApp, key: &str) -> bool {
     dialog_id(app, key).is_some()
 }
 
+fn dialog_field(app: &VectorcraftApp, key: &str, field: &str) -> Value {
+    open_dialogs(app).into_iter().rev().find(|d| d.key.as_deref() == Some(key)).and_then(|d| d.fields?.get(field).cloned()).unwrap_or(Value::Null)
+}
+
+fn set_field(app: &mut VectorcraftApp, key: &str, field: &str, value: Value) {
+    let id = dialog_id(app, key).expect("the dialog is open");
+    answer_dialog(app, id, &[(field, value)], false);
+}
+
 fn confirm(app: &mut VectorcraftApp, key: &str) {
     let id = dialog_id(app, key).expect("the dialog is open");
     answer_dialog(app, id, &[], true);
 }
 
-/// Red's row, named with its value.
-const RED: &str = "Red, #ed1c24";
-
-/// The app with the colour group Mine, in a list view: groups are renamed in place in the list views.
-fn with_group() -> VectorcraftApp {
-    let mut app = app();
-    app.run("swatch.newGroup", json!({"name": "Mine", "colors": ["#123456"]})).unwrap();
-    app.ui.swatches_view = View::SmallList;
-    app
+fn cancel(app: &mut VectorcraftApp, key: &str) {
+    let id = dialog_id(app, key).expect("the dialog is open");
+    cancel_dialog(app, id);
 }
 
-/// The panel on `app` with the row named `name` clicked, its rename field opened with F2 and `typed` typed into it.
-fn renaming(app: VectorcraftApp, name: &str, typed: &str) -> Panel {
-    let mut panel = Panel::new(app, show);
-    panel.click(name);
-    panel.key(Key::F2, Modifiers::NONE);
-    panel.type_text(typed);
-    assert!(panel.shows_value(typed), "the rename field of {name:?} holds {typed:?}");
-    panel
+/// One frame of the hosted dialogs, which preview live edits.
+fn dialog_frame(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    draw_dialogs(app, ctx);
 }
 
 fn names_of(app: &VectorcraftApp, group: Option<&str>) -> Vec<String> {
@@ -63,6 +84,22 @@ fn app_with_full_recent_colors() -> (VectorcraftApp, Vec<String>) {
     let recent: Vec<String> = app.session.recent_colors.iter().map(Color::to_hex).collect();
     assert!(recent.len() > 20, "a long recent list: {}", recent.len());
     (app, recent)
+}
+
+/// The name of the Recent Colors chip of `color`: its values in its own model.
+fn chip_name(color: &Color) -> String {
+    crate::panels::libraries::own_value(color)
+}
+
+/// A rectangle filled with a CMYK color and then an RGB one, so Recent Colors holds the RGB color
+/// first and the CMYK one second; → its id and the CMYK color.
+fn art_with_two_recent_colors(app: &mut VectorcraftApp) -> (vectorcraft_doc::NodeId, Color) {
+    let id = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"ids": [id], "color": {"c": 10, "m": 60, "y": 20, "k": 5}, "keepModel": true})).unwrap();
+    app.run("paint.setFill", json!({"ids": [id], "color": "#2050a0"})).unwrap();
+    let cmyk = app.session.recent_colors[1];
+    assert!(matches!(cmyk, Color::Cmyk { .. }), "the second recent color is CMYK: {cmyk:?}");
+    (vectorcraft_doc::NodeId(id), cmyk)
 }
 
 /// The fill of art `id`.

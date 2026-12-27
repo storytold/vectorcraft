@@ -7,11 +7,13 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 
 mod art;
+pub mod limits;
+pub mod outlines;
 mod text_file;
 pub mod type_layout;
 
 pub use art::{
     char_stroke_scale, clip_group, default_black, default_white, doc_cms, doc_profiles, each_mut, is_tiled, overrides_tiles, place_override_tiles,
-    placed, plain_shape, scale_layer, unplaced,
+    placed, plain_shape, position_in, scale_layer, unplaced,
 };
 pub use text_file::utf16_order_without_mark;

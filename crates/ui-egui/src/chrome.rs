@@ -24,7 +24,7 @@ use crate::{VectorcraftApp, brand, menus};
 mod control_bar;
 mod document_bar;
 mod hints;
-mod status_bar;
+pub(crate) mod status_bar;
 mod tabs;
 
 pub use control_bar::{

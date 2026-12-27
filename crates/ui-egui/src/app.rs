@@ -397,11 +397,11 @@ impl VectorcraftApp {
             ticked_pass: None,
             #[cfg(not(target_arch = "wasm32"))]
             font_folder_warnings_shown: 0,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testing"))]
             now_override: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testing"))]
             clock_origin: craft::ui::runtime::motion::now(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testing"))]
             fail_next_tool_choice: None,
             held_tool: Vec::new(),
         }
@@ -499,7 +499,7 @@ impl VectorcraftApp {
 impl VectorcraftApp {
     /// Seconds on the app's clock: the monotonic clock, or the time a test set in `now_override`.
     pub(crate) fn now(&self) -> f64 {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         if let Some(now) = self.now_override {
             return now;
         }
@@ -510,7 +510,7 @@ impl VectorcraftApp {
     /// [`motion::now`](craft::ui::runtime::motion::now), or `now_override` seconds after the app was
     /// made when a test set it.
     pub(crate) fn instant(&self) -> craft::ui::runtime::motion::Instant {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         if let Some(now) = self.now_override {
             return self.clock_origin + std::time::Duration::from_secs_f64(now.max(0.0));
         }

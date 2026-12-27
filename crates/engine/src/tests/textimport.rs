@@ -3,10 +3,9 @@
 
 use serde_json::json;
 use vectorcraft_doc::NodeKind;
+use vectorcraft_text_import::doc::PRLS_READ;
 
 use crate::*;
-
-pub(crate) mod doc_pictures;
 
 include!("support/textimport.rs");
 
@@ -37,9 +36,9 @@ fn doc_piece_properties_read_are_limited() {
     pieces.push(("\r", true));
     let doc = Word97 { pieces, prms: vec![prm1(0); 1_000], prcs: vec![prls(&[(0x0835, &[1])]).repeat(10_000)], ..Word97::default() };
     let bytes = vectorcraft_format::base64_encode(&doc.build());
-    crate::cmd::place::PRLS_READ.set(0);
+    PRLS_READ.set(0);
     let r = s.execute("file.place", &json!({"name": "a.doc", "dataBase64": bytes})).unwrap();
-    let read = crate::cmd::place::PRLS_READ.get();
+    let read = PRLS_READ.get();
     let n = s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().clone();
     let NodeKind::Text(t) = &n.kind else { panic!("not type") };
     assert_eq!((t.runs.len(), t.runs[0].text.len(), t.runs[0].style.font_style.as_str()), (1, 1_000, "Bold"));
@@ -74,12 +73,12 @@ fn doc_styles_are_worked_out_once_however_many_paragraphs_use_them() {
             ..Word97::default()
         }
         .build();
-        crate::cmd::place::PRLS_READ.set(0);
+        PRLS_READ.set(0);
         let r = s.execute("file.place", &json!({"name": "a.doc", "dataBase64": vectorcraft_format::base64_encode(&doc)})).unwrap();
         let n = s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().clone();
         let NodeKind::Text(t) = &n.kind else { panic!("not type") };
         assert_eq!((t.runs.len(), t.runs[0].text.as_str(), t.runs[0].style.font_style.as_str(), t.runs[0].style.size), (1, "x", "Italic", 12.0));
-        crate::cmd::place::PRLS_READ.get()
+        PRLS_READ.get()
     };
     let one = place_hidden(1);
     let many = place_hidden(20_000);

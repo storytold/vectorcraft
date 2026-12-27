@@ -96,17 +96,6 @@ fn selected(app: &VectorcraftApp) -> Vec<u64> {
     ids
 }
 
-/// Two linked images, the first with preserve `fill` and the second with `bounds`, in a window.
-fn two_links(dir: &Folder) -> (VectorcraftApp, u64, u64) {
-    let (app, first, _) = app(dir);
-    let mut app = crate::testing::windowed(app);
-    let c = dir.file("second.png", &png(60, 40));
-    let second = app.run("file.place", json!({"path": c, "at": [200, 150]})).unwrap()["ids"][0].as_u64().unwrap();
-    app.run("links.placementOptions", json!({"ids": [first], "preserve": "fill"})).unwrap();
-    app.run("links.placementOptions", json!({"ids": [second], "preserve": "bounds"})).unwrap();
-    (app, first, second)
-}
-
 fn preserve_of(app: &mut VectorcraftApp, id: u64) -> serde_json::Value {
     app.run("links.placementOptions", json!({"ids": [id]})).unwrap()["placement"]["preserve"].clone()
 }

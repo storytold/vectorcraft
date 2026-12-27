@@ -7,19 +7,9 @@ use vectorcraft_color::cms::{self, Cms, ColorSettings};
 use vectorcraft_engine::Session;
 
 use super::color_wheel::{Channel, Settings, View};
-use super::tests_color_wheel::Panel;
 use crate::VectorcraftApp;
 
-/// An app with a selected rectangle filled with `fill`, its Color Wheel panel on `view` with Show
-/// Out-of-Gamut Colors set to `gamut`.
-fn app(fill: &str, view: &str, gamut: bool) -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
-    app.run("paint.setFill", json!({"color": fill})).unwrap();
-    app.run("ui.colorWheel", json!({"view": view, "channel": "hue", "gamut": gamut})).unwrap();
-    app
-}
+include!("../tests/support/panels/tests_color_wheel_gamut.rs");
 
 /// With uncalibrated CMYK as the CMYK space every color counts as printable, as the out-of-gamut
 /// warning has it, so the map marks nothing.
@@ -35,22 +25,6 @@ fn uncalibrated_cmyk_marks_nothing() {
             assert!(gamut.nearest(super::srgba(&c)).is_none(), "{c:?}");
         }
     });
-}
-
-/// In the wheel's square and in the box, Show Out-of-Gamut Colors changes what the panel draws,
-/// and turning it off again draws the panel as it was.
-#[test]
-fn the_setting_shades_the_wheel_and_the_box() {
-    for view in ["wheel", "box"] {
-        let mut p = Panel::new(app("#3366cc", view, false));
-        let off = p.fx.frame_shapes();
-        p.run("ui.colorWheel", json!({"gamut": true}));
-        let on = p.fx.frame_shapes();
-        // Compared without printing: a frame holds thousands of shapes.
-        assert!(on != off, "{view}: the shading is drawn");
-        p.run("ui.colorWheel", json!({"gamut": false}));
-        assert!(p.fx.frame_shapes() == off, "{view}: off draws no shading");
-    }
 }
 
 /// The setting survives a JSON round trip of the preferences, and a saved value that is not true

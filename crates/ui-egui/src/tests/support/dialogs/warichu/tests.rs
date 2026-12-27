@@ -7,10 +7,14 @@ fn app() -> (VectorcraftApp, u64) {
     (app, id)
 }
 
-/// (Characters Before Break, Characters After Break) of each run.
-fn breaks(app: &VectorcraftApp, id: u64) -> Vec<(u8, u8)> {
+/// (warichu, Lines, Line Gap, Scale, Alignment) of each run.
+fn settings(app: &VectorcraftApp, id: u64) -> Vec<(bool, u8, f64, f64, WarichuAlign)> {
     match &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
-        NodeKind::Text(t) => t.runs.iter().map(|r| (r.style.warichu_chars_before, r.style.warichu_chars_after)).collect(),
+        NodeKind::Text(t) => t
+            .runs
+            .iter()
+            .map(|r| (r.style.warichu, r.style.warichu_lines, r.style.warichu_gap, r.style.warichu_scale, r.style.warichu_align))
+            .collect(),
         _ => panic!("not text"),
     }
 }

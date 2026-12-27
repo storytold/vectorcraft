@@ -5,6 +5,7 @@ use vectorcraft_color::cms::{Cms, CmykLut, IccProfile, Intent, Model, lab};
 use vectorcraft_doc::cmyk::{Inks, TooLarge};
 use vectorcraft_doc::text::{MAX_TAKEN_WRAP, wrap_outline_units};
 use vectorcraft_doc::{ImageBlob, ImageObject, WidthProfile, source_icc};
+pub(crate) use vectorcraft_flatten::art::is_trace_group;
 
 use super::trace_enlarge::{EnlargeOutcome, TraceEnlarger, trace_enlarged};
 use super::{
@@ -25,14 +26,6 @@ thread_local! {
     static SHOWN_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TRACED_SEPARATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TRACES_ON_THIS_THREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-// ---------- Image Trace ----------
-
-pub(crate) fn is_trace_group(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Group { clip: false, .. })
-        && n.name.as_deref() == Some(TRACE_NAME)
-        && n.children().is_some_and(|c| c.first().is_some_and(|i| matches!(i.kind, NodeKind::Image(_))))
 }
 
 /// Whether object `id` of `d` is the source image an Image Trace object keeps as its first child.

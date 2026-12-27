@@ -928,7 +928,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let changed: BTreeMap<String, Option<BTreeSet<usize>>> = changed.into_iter().filter(|(p, _)| is_scanned(p)).collect();
     let crates: BTreeSet<String> = changed.keys().map(|p| crate_of(p)).chain([TESTKIT.to_owned()]).collect();
     let engine_tests = crates.iter().any(|c| c.starts_with(ENGINE_TEST_CRATES));
-    let interface_tests = crates.contains(INTERFACE_TEST_CRATE);
+    let interface_tests = crates.iter().any(|c| c.starts_with(INTERFACE_TEST_CRATES));
     let shared = |p: &str| (engine_tests && is_engine_test_helper(p)) || (interface_tests && crate_of(p) == INTERFACE_CRATE);
     let helper_files: Vec<String> = files.iter().filter(|p| crates.contains(&crate_of(p)) || shared(p)).cloned().collect();
     let present: Vec<String> = changed.keys().filter(|p| root.join(p).is_file()).cloned().collect();
@@ -2846,7 +2846,7 @@ fn checks_itself(m: &[u8], from: usize, to: usize) -> bool {
 
 /// `tests.rs`, `tests_*.rs`, `*_tests.rs`, files in a `tests` or `benches` folder,
 /// `crates/testkit`, the engine's test crates with their helpers ([`ENGINE_TEST_CRATES`]), and the
-/// interface's test crate and harness ([`INTERFACE_TEST_CRATE`], [`INTERFACE_HARNESS`]).
+/// interface's test crates and harness ([`INTERFACE_TEST_CRATES`], [`INTERFACE_HARNESS`]).
 fn is_test_file(path: &str) -> bool {
     let mut parts = path.split('/').rev();
     let file = parts.next().unwrap_or_default();
@@ -2857,7 +2857,7 @@ fn is_test_file(path: &str) -> bool {
         || path.starts_with("crates/testkit/")
         || path.starts_with(ENGINE_TEST_CRATES)
         || path.starts_with(INTERFACE_HARNESS)
-        || crate_of(path) == INTERFACE_TEST_CRATE
+        || path.starts_with(INTERFACE_TEST_CRATES)
 }
 
 /// Whether a `cfg` predicate holds only in test builds: `test`, or an `all(…)` with such a
@@ -2930,15 +2930,15 @@ type Def = (String, bool, Vec<String>);
 /// function of that name the file defines only when all its definitions are at the file's top
 /// level and the file does not call that name with a path. Other names keep the crate's verdict.
 /// An engine test crate also reaches the helpers of the files it includes, and those of
-/// [`ENGINE_TEST_SUPPORT`] that have the name of none of its own; [`INTERFACE_TEST_CRATE`] does the
-/// same with those of [`INTERFACE_HARNESS`].
+/// [`ENGINE_TEST_SUPPORT`] that have the name of none of its own; one of [`INTERFACE_TEST_CRATES`]
+/// does the same with those of [`INTERFACE_HARNESS`].
 pub fn asserting_helpers(files: &[(String, String)]) -> HashMap<String, HashSet<String>> {
     let mut defs: HashMap<String, Vec<Def>> = HashMap::new();
     let sources: HashMap<&str, &str> = files.iter().map(|(path, src)| (path.as_str(), src.as_str())).collect();
     // Each file's path, its definitions, and the names its own definitions decide.
     let by_file: Vec<(&str, Vec<Def>, HashSet<String>)> = parallel::map(files, |(path, src)| {
         let mut m = mask(src);
-        if path.starts_with(ENGINE_TEST_CRATES) || crate_of(path) == INTERFACE_TEST_CRATE {
+        if path.starts_with(ENGINE_TEST_CRATES) || path.starts_with(INTERFACE_TEST_CRATES) {
             // Scan included helpers at the same brace depth as the include.
             let mut expanded = String::new();
             let mut copied = 0;
@@ -2992,7 +2992,7 @@ pub fn asserting_helpers(files: &[(String, String)]) -> HashMap<String, HashSet<
         .map(|(krate, own)| {
             let testkit = if krate == TESTKIT { &[][..] } else { &testkit[..] };
             let shared = match krate.as_str() {
-                INTERFACE_TEST_CRATE => &harness[..],
+                k if k.starts_with(INTERFACE_TEST_CRATES) => &harness[..],
                 k if k.starts_with(ENGINE_TEST_CRATES) => &engine[..],
                 _ => &[][..],
             };
@@ -3108,16 +3108,17 @@ fn is_engine_test_helper(path: &str) -> bool {
     crate_of(path) == ENGINE_TEST_SUPPORT || path.starts_with("crates/engine/src/tests/support/")
 }
 
-/// The crate that holds only tests of the interface.
-const INTERFACE_TEST_CRATE: &str = "crates/ui-egui-tests";
+/// The start of the paths of the crates that hold only tests of the interface
+/// (`crates/ui-egui-tests-*`).
+const INTERFACE_TEST_CRATES: &str = "crates/ui-egui-tests-";
 
-/// The start of the paths of the harness that the interface's own tests and [`INTERFACE_TEST_CRATE`]
+/// The start of the paths of the harness that the interface's own tests and [`INTERFACE_TEST_CRATES`]
 /// use (`testing.rs` and the files in `testing`).
 const INTERFACE_HARNESS: &str = "crates/ui-egui/src/testing";
 
-/// The crate whose tests are also in [`INTERFACE_TEST_CRATE`], at the same paths. Its files are read
-/// with a change to that crate: they hold the harness, the helpers both `include!`, and the panels
-/// that the tests drive.
+/// The crate whose tests are also in [`INTERFACE_TEST_CRATES`], at the same paths. Its files are read
+/// with a change to one of those crates: they hold the harness, the helpers both `include!`, and the
+/// panels that the tests drive.
 const INTERFACE_CRATE: &str = "crates/ui-egui";
 
 /// The line ranges and target paths of standalone `include!` calls.
@@ -17801,10 +17802,10 @@ mod tests {
     }
 
     #[test]
-    fn the_interfaces_test_crate_reaches_the_harness_and_the_helpers_it_includes() {
+    fn the_interfaces_test_crates_reach_the_harness_and_the_helpers_they_include() {
         let helper = "pub fn same(a: u8, b: u8) {\n    assert_eq!(a, b);\n}\n";
         let test = "#[test]\nfn t() {\n    same(f(), 1);\n}\n";
-        let path = "crates/ui-egui-tests/src/panels/layers.rs";
+        let path = "crates/ui-egui-tests-panels/src/panels/layers.rs";
         let including = format!("{test}include!(\"../../../ui-egui/src/tests/support/panels/layers.rs\");\n");
         let included = "crates/ui-egui/src/tests/support/panels/layers.rs";
         for (shared, src) in [("crates/ui-egui/src/testing/panel_harness.rs", test), (included, including.as_str())] {
@@ -17987,7 +17988,7 @@ mod tests {
             "crates/testkit/src/lib.rs",
             "crates/engine-tests-draw/src/cmd/live/mesh.rs",
             "crates/engine-test-support/src/history.rs",
-            "crates/ui-egui-tests/src/panels/layers.rs",
+            "crates/ui-egui-tests-panels/src/panels/layers.rs",
             "crates/ui-egui/src/testing/picks.rs",
         ] {
             assert_eq!(hits_in(test_file, shipped, &ctx()), [(2, "sleep")], "{test_file}");
