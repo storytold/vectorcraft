@@ -229,6 +229,33 @@ fn a_native_export_to_a_file_holds_no_copy_of_it() {
     }
 }
 
+/// While one large image opens, its samples and the PNG the document keeps are held once each: a TIFF
+/// takes less than three times its samples beside the file, and a PDF, whose reader may keep a copy of
+/// the file, less than one time more. The image is past the 64 MiB the PDF reader keeps decoded.
+#[test]
+fn one_large_image_opens_without_a_second_copy_of_its_png() {
+    type MakeFile = fn(u32, &[u8]) -> Vec<u8>;
+    const SIDE: u32 = 5000;
+    let _one = measuring();
+    set_up();
+    let samples = files::noise(SIDE);
+    let files: [(&str, MakeFile, f64); 2] = [("a.tif", files::tiff_image, 3.0), ("a.pdf", files::pdf_image, 3.75)];
+    for (name, file, most) in files {
+        // What the process makes once isn't part of a read.
+        Reader::Open(name).prepare(file(8, &samples[..8 * 8 * 3]))().map(drop).unwrap();
+        let bytes = file(SIDE, &samples);
+        let read = measure(bytes.len(), Reader::Open(name).prepare(bytes));
+        let Ok(Output::Document(doc)) = read.output else { panic!("{name}: not read") };
+        let sizes: Vec<_> = doc.images.values().map(|image| vectorcraft_doc::header_size(&image.bytes)).collect();
+        assert_eq!(sizes, [Some((SIDE, SIDE))], "{name}");
+        let held = read.peak as f64 / samples.len() as f64;
+        assert!(held < most, "{name}: {held:.2} times the samples");
+        let png = &doc.images.values().next().unwrap().bytes;
+        let rgb = image::load_from_memory_with_format(png, image::ImageFormat::Png).unwrap().into_rgb8();
+        assert!(rgb.as_raw() == &samples, "{name}: RGB pixels differ");
+    }
+}
+
 /// The counts show a reader that copies all it has read for each part.
 #[test]
 fn copying_what_was_read_for_each_part_shows_as_a_square() {

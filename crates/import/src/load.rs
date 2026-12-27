@@ -5,6 +5,7 @@ use super::psdread::SpotError;
 use craft_geom::Affine;
 use craft_image_codecs::Format as ImageFormat;
 use vectorcraft_color::{Color, Paint, Swatch, cms};
+use vectorcraft_doc::png_rows::{LARGE_IMAGE_BYTES, Samples, png_by_rows};
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind};
 use vectorcraft_render::effects::pixel::LoadedTexture;
 
@@ -330,6 +331,12 @@ pub fn as_png(img: impl Into<image::DynamicImage>, icc: Option<Vec<u8>>, ppi: Op
     use image::ImageEncoder as _;
     let img: image::DynamicImage = img.into();
     let size = (img.width(), img.height());
+    if let Some(samples) = large_samples(&img) {
+        let png = png_by_rows(samples, icc).map_err(err)?;
+        // The samples go before the PNG is put together.
+        drop(img);
+        return stored(png.into_file(ppi).map_err(err)?, "image/png", size, ppi);
+    }
     let mut png = Vec::new();
     let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
     if let Some(icc) = icc {
@@ -341,6 +348,26 @@ pub fn as_png(img: impl Into<image::DynamicImage>, icc: Option<Vec<u8>>, ppi: Op
         None => png,
     };
     stored(png, "image/png", size, ppi)
+}
+
+/// The samples of `img` when it is large enough to be written a band of rows at a time
+/// ([`png_by_rows`]) and has samples a PNG holds.
+fn large_samples(img: &image::DynamicImage) -> Option<Samples<'_>> {
+    use craft_image_codecs::{ChannelLayout as L, SampleType as S};
+    use image::DynamicImage as D;
+    let (layout, sample) = match img {
+        D::ImageLuma8(_) => (L::Gray, S::U8),
+        D::ImageLumaA8(_) => (L::GrayA, S::U8),
+        D::ImageRgb8(_) => (L::Rgb, S::U8),
+        D::ImageRgba8(_) => (L::Rgba, S::U8),
+        D::ImageLuma16(_) => (L::Gray, S::U16),
+        D::ImageLumaA16(_) => (L::GrayA, S::U16),
+        D::ImageRgb16(_) => (L::Rgb, S::U16),
+        D::ImageRgba16(_) => (L::Rgba, S::U16),
+        _ => return None,
+    };
+    let data = img.as_bytes();
+    (data.len() >= LARGE_IMAGE_BYTES).then(|| Samples { width: img.width(), height: img.height(), layout, sample, data })
 }
 
 /// Decoded pixels `img` stored as a PNG, without a resolution or an ICC profile. An image whose

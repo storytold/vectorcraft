@@ -83,6 +83,7 @@ mod pixels;
 pub use pixels::{DarknessAndAlpha, GraySource, ImageObjectSample, MAX_RASTER_ALLOC, NotCmyk, PixelPick, bilevel_coverage, header_size};
 pub mod placed_document;
 pub mod plugin_data;
+pub mod png_rows;
 pub mod ppi;
 pub mod process_setting;
 pub mod profiles;

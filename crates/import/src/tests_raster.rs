@@ -51,3 +51,21 @@ fn opened_rasters_are_the_pixels_the_image_crate_read() {
     }
     assert!(checked >= 25, "{checked}");
 }
+
+/// An image large enough to be written a band of rows at a time keeps its 16-bit samples, its ICC
+/// profile and its resolution, as a small one does.
+#[test]
+fn a_large_image_keeps_its_samples_profile_and_resolution() {
+    use image::ImageDecoder as _;
+    let deep = image::ImageBuffer::<image::Rgb<u16>, _>::from_fn(2_401, 2_331, |x, y| {
+        image::Rgb([(x * 53) as u16, (y * 91) as u16, ((x * y) % 65_521) as u16])
+    });
+    let img = image::DynamicImage::ImageRgb16(deep);
+    assert!(img.as_bytes().len() > vectorcraft_doc::png_rows::LARGE_IMAGE_BYTES);
+    let stored = super::load::as_png(img.clone(), Some(b"a profile".to_vec()), Some((300.0, 150.0))).unwrap();
+    assert_eq!((stored.width, stored.height), (2_401, 2_331));
+    assert_eq!(super::ppi::resolution(&stored.blob.bytes), Some((300.0, 150.0)));
+    let mut png = image::codecs::png::PngDecoder::new(std::io::Cursor::new(&stored.blob.bytes[..])).unwrap();
+    assert_eq!(png.icc_profile().unwrap().as_deref(), Some(b"a profile".as_slice()));
+    assert!(image::DynamicImage::from_decoder(png).unwrap() == img);
+}
