@@ -36,7 +36,6 @@ mod printtiling;
 mod quickpenwheel;
 mod recolor;
 mod recovery;
-pub(super) mod removeanchors;
 mod reopen_closed;
 mod retype_runs;
 mod save;
@@ -61,6 +60,4 @@ pub(crate) mod taskbar;
 mod trace_runs;
 mod type_paste_asks;
 
-pub(crate) use crate::testing::panel_harness;
-
-include!("tests/support/tests.rs");
+pub(crate) use crate::testing::{SHARED_PLUGIN_NAMES, panel_harness, regional_text};

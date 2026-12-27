@@ -747,6 +747,12 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   no session goes beside its reader there. The engine's own tests that open or place such a file stay
   in `crates/engine/src/cmd/fileio` and reach the readers' counters and private items through the
   `test-access` feature of `vectorcraft-import`, which only dev-dependencies turn on.
+- The part of the built-in add-ons that needs no session (cutting, packaging, print marks, cleanup,
+  color masks and path tools) is in `crates/addons`, and a test that needs no session goes beside its
+  module there. The `addon.*` commands and their tests stay in `crates/engine/src/cmd/addons` and
+  reach the crate's counters and private items through the `test-access` feature of
+  `vectorcraft-addons`, which only dev-dependencies turn on. After a change to a command, run the
+  engine's tests; after a change to `crates/addons`, run both.
 - The readers of plain text, RTF and Word files are in `crates/text-import`, and a test that needs no
   session goes beside its reader there. The engine places their text and pictures
   (`crates/engine/src/cmd/place.rs`, `crates/engine/src/cmd/place/pictures.rs`) and gives them its
@@ -755,8 +761,12 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   `crates/engine-tests-files/src/tests/textimport/` and
   `crates/engine-tests-files/src/tests/docx_pictures.rs`.
 - The library tests of `vectorcraft-ui-egui` that use only its public items and its test harness are in
-  `crates/ui-egui-tests`, in files with the same paths. The harness that both crates use (the app in a
-  window of its own, the panel harness, scripted file pickers, key frames and painted text) is in
+  three crates, in files with the same paths: `crates/ui-egui-tests-panels` has those of the panels,
+  their docks and the workspaces; `crates/ui-egui-tests-dialogs` has those of the dialogs, Preferences,
+  the menus, shortcut editing, saving, exporting, printing and scripts; and
+  `crates/ui-egui-tests-canvas` has the rest (the canvas, tools, toolbars, Control bar, shortcuts,
+  add-ons, clipboard and document windows). The harness that all of them use (the app in a window of
+  its own, the panel harness, scripted file pickers, key frames and painted text) is in
   `crates/ui-egui/src/testing.rs` and `crates/ui-egui/src/testing/`, behind the feature `testing`,
   which only dev-dependencies turn on, so no shipped app has it; `cargo xtask layers` fails when
   anything else does.
@@ -764,14 +774,15 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   only calls the private function whose path and name it has (`testing::steps::doc_windows::show`
   calls `crate::doc_windows::show`), and its methods on `VectorcraftApp` and `UiState` only return a private field
   or set it.
-  Add a new test to the test crate when it needs only public items and the harness. Add a function to
+  Add a new test to the test crate of its area when it needs only public items and the harness. Add a function to
   `steps.rs` when about ten tests or more need the same private function. A test that names another
   private item or field, or something that exists only in the interface's own test build, stays in
-  `crates/ui-egui`; do not make an item public for a test. Helpers that tests of both crates use are in
-  `crates/ui-egui/src/tests/support`. Inside the interface, code that runs otherwise in a test asks
+  `crates/ui-egui`; do not make an item public for a test. A helper that the interface's own tests and
+  one test crate use is in `crates/ui-egui/src/tests/support`; one that several test crates use, or that
+  shares a file with such a helper, is in `crates/ui-egui/src/testing/`. Inside the interface, code that runs otherwise in a test asks
   `crate::under_test()` at run time, because Cargo turns the feature on for every program of a build that
-  has the test crate. After a change to the interface, run both:
-  `cargo nextest run -p vectorcraft-ui-egui -p vectorcraft-ui-egui-tests`.
+  has a test crate. After a change to the interface, run them all:
+  `cargo nextest run -p vectorcraft-ui-egui -p 'vectorcraft-ui-egui-tests-*'`.
 - Each crate has one integration-test binary: its test files are modules of `tests/it/main.rs`. Run
   one file's tests with `cargo nextest run -p vectorcraft-svg --test it roundtrip::` (or `cargo test`
   with the same arguments). A new test file gets a `mod` line in `main.rs`.

@@ -821,7 +821,7 @@ fn run_filter(s: &mut Session, p: &Value) -> Result<Value> {
         return r;
     }
     let mut resolved_params;
-    let p = if (handed.is_some() || super::SAVED_STEP.get())
+    let p = if (handed.is_some() || super::is_reading_saved_step())
         && p.get("ids").is_none()
         && p.get("params").is_some()
         && p.get("useSelection").and_then(Value::as_bool) == Some(true)

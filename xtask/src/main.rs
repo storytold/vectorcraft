@@ -1049,8 +1049,8 @@ fn i18n_report_packages(select: &[String], shown: &str) -> Result<(), String> {
 }
 
 /// [`cmd_ci_i18n_report`] from the nextest archive `file` of a `ci shard` that tests
-/// vectorcraft-ui-egui. The archive of a pull request that changes only vectorcraft-ui-egui-tests
-/// leaves that crate out, and then there is no report to run.
+/// vectorcraft-ui-egui. The archive of a pull request that changes only a vectorcraft-ui-egui-tests
+/// crate leaves vectorcraft-ui-egui out, and then there is no report to run.
 fn i18n_report_archive(file: &Path) -> Result<(), String> {
     let nextest = |sub: &str| {
         let mut c = cargo();
@@ -1089,9 +1089,9 @@ mod tests {
     #[test]
     fn the_i18n_report_looks_for_the_interfaces_own_tests_in_the_archive() {
         let ui = "vectorcraft-ui-egui";
-        let whole = r#"{"rust-binaries":{"vectorcraft-ui-egui":{},"vectorcraft-ui-egui-tests":{}}}"#;
+        let whole = r#"{"rust-binaries":{"vectorcraft-ui-egui":{},"vectorcraft-ui-egui-tests-panels":{}}}"#;
         assert_eq!(lists_binary(whole, ui), Ok(true));
-        assert_eq!(lists_binary(r#"{"rust-binaries":{"vectorcraft-ui-egui-tests":{},"vectorcraft-ui-egui::safe_mode":{}}}"#, ui), Ok(false));
+        assert_eq!(lists_binary(r#"{"rust-binaries":{"vectorcraft-ui-egui-tests-panels":{},"vectorcraft-ui-egui::safe_mode":{}}}"#, ui), Ok(false));
         assert!(lists_binary("{}", ui).is_err());
         assert!(lists_binary("invalid JSON", ui).is_err());
     }

@@ -118,6 +118,7 @@ vectorcraft-flatten = { path = "crates/flatten" }
 vectorcraft-font = { path = "crates/font" }
 vectorcraft-zip = { path = "crates/zip" }
 vectorcraft-graph = { path = "crates/graph" }
+vectorcraft-addons = { path = "crates/addons" }
 vectorcraft-text-import = { path = "crates/text-import" }
 vectorcraft-ui-egui = { path = "crates/ui-egui" }
 vectorcraft-ui-dialogs = { path = "crates/ui-dialogs" }
