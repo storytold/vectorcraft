@@ -612,6 +612,24 @@ pub fn postscript_name(family: &str, style: crate::opentype::Style) -> String {
     format!("{}-{}", family.replace(' ', ""), style.label().replace(' ', ""))
 }
 
+/// The bold, italic and regular bits of `style` in the `head` and `OS/2` tables.
+fn style_flags(style: crate::opentype::Style) -> (MacStyle, SelectionFlags) {
+    let mut mac_style = MacStyle::empty();
+    let mut selection = SelectionFlags::empty();
+    if style.bold() {
+        mac_style |= MacStyle::BOLD;
+        selection |= SelectionFlags::BOLD;
+    }
+    if style.italic() {
+        mac_style |= MacStyle::ITALIC;
+        selection |= SelectionFlags::ITALIC;
+    }
+    if selection.is_empty() {
+        selection |= SelectionFlags::REGULAR;
+    }
+    (mac_style, selection)
+}
+
 fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<Vec<u8>, String> {
     let web = matches!(flavor, Flavor::Web);
     let cff = matches!(flavor, Flavor::Cff);
@@ -741,19 +759,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     if letters.plan.is_variable() {
         flags |= Flags::LSB_AT_X_0;
     }
-    let mut mac_style = MacStyle::empty();
-    let mut selection = SelectionFlags::empty();
-    if style.bold() {
-        mac_style |= MacStyle::BOLD;
-        selection |= SelectionFlags::BOLD;
-    }
-    if style.italic() {
-        mac_style |= MacStyle::ITALIC;
-        selection |= SelectionFlags::ITALIC;
-    }
-    if selection.is_empty() {
-        selection |= SelectionFlags::REGULAR;
-    }
+    let (mac_style, selection) = style_flags(style);
     let head = Head {
         flags,
         mac_style,
