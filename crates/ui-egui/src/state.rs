@@ -398,6 +398,7 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     ("imageTrace", "Image Trace", "image"),
     (crate::panels::concept_vector::ID, "Concept to Vector", "sparkles"),
     ("magicWand", "Magic Wand", "wand-sparkles"),
+    (crate::panels::mockup::ID, "Mockup", "image"),
     (crate::panels::flattener_preview::ID, "Flattener Preview", "eye"),
     ("attributes", "Attributes", "settings"),
     (crate::panels::svg_interactivity::ID, "SVG Interactivity", "spline-pointer"),

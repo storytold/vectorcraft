@@ -406,6 +406,14 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                     ],
                 ),
                 sub(
+                    "Mockup",
+                    vec![
+                        c("Make", "object.mockup.make"),
+                        c("Replace Artwork", "object.mockup.replaceArtwork"),
+                        c("Release", "object.mockup.release"),
+                    ],
+                ),
+                sub(
                     "Perspective",
                     vec![
                         c("Attach to Active Plane", "perspective.attach"),
@@ -852,6 +860,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 panel("Libraries", "libraries"),
                 panel("Links", crate::panels::links::ID),
                 panel("Magic Wand", "magicWand"),
+                panel("Mockup", crate::panels::mockup::ID),
                 panel("Navigator", "navigator"),
                 panel("Path Length", crate::panels::path_length::ID),
                 panel("Pathfinder", "pathfinder"),

@@ -164,7 +164,7 @@ fn refresh_rebuilt_art(before: &Document, doc: &mut Document) -> Result<(bool, b
     if shaper_changed {
         cmd::refresh_positional_masks(before, doc);
     }
-    let rebuilt = shaper_changed || dimension_changed;
+    let rebuilt = cmd::mockup::refresh(before, doc)? || shaper_changed || dimension_changed;
     let snapped = if rebuilt {
         let placed = cmd::objects_on_path::refresh(before, doc);
         cmd::keep_aligned_in(doc, &placed)

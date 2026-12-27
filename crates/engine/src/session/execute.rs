@@ -524,6 +524,7 @@ impl Session {
             && (params.get("ids").is_some() || ["points", "meshPoints"].iter().any(|key| params.get(*key).is_some_and(|v| !v.is_null()))))
             || (matches!(id, "edit.copy" | "edit.cut") && params.get("selectedArtboards").is_some())
             || (id == "type.changeCase" && given.is_none() && params.get("selectedText").is_some_and(|v| !v.is_null()))
+            || cmd::mockup::names_its_target(id, params)
         {
             cmd::has_doc(self)
         } else if select_first.is_some() {

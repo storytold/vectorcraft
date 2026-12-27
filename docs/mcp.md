@@ -29057,6 +29057,41 @@ Envelope Options.
 {"name":"run_command","arguments":{"command":"object.envelope.editContents","params":{"editing":true}}}
 ```
 
+## Mockups
+
+`object.mockup.make {ids?, photo?, corners?, bend?, placement?}` (Object › Mockup › Make, and the Mockup panel) lays
+artwork on a surface of a photo and keeps it editable. The photo and an envelope around the artwork go into one group,
+the Mockup. `photo` names the image; without it the lowest image of the objects is the photo and the rest is the
+artwork. `corners` are the surface's corners in the document, top left, top right, bottom right and bottom left. Without
+them the surface is the artwork's box when all of it lies on the photo, so the artwork stays where it is, and the
+middle of the photo otherwise. `bend` is `[down, across]` from -100 to 100: how far the middle of the surface bows out
+of its corners. `placement` is `{x, y, width, height, rotation}`: the artwork's center and size in percent of the
+surface, and its rotation in degrees clockwise. Original and replacement artwork need a width and a height.
+
+- `object.mockup.set {id?, corners?, bend?, placement?, strength?}` changes the surface and the artwork's place on it. A
+  value left out stays, and a call that changes nothing records no undo step.
+- `object.mockup.relief {id?, source, depth?, strength?}` lets the artwork follow the relief of the surface: `photo`
+  reads the folds that the light and dark of the photo show, and `depth` reads the image `depth` as a depth picture of
+  the same view, white nearest. The Mockup keeps what it read, so the depth picture can be deleted. `none` makes the
+  surface smooth. Without `strength`, the command tries lower strengths to avoid folds. If none works, it returns an
+  error without changing the Mockup. Make the artwork or the bend smaller.
+- `object.mockup.replaceArtwork {id?, ids?}` puts other artwork at the same center and rotation, with its own
+  proportions. Without `ids` it takes the objects selected besides the Mockup.
+- `object.mockup.release {id?}` gives the photo and the flat artwork back.
+- `object.mockup.info {id?}` answers the photo's and the envelope's ids and the settings.
+
+`id` names a Mockup or an object in it; without it the selected Mockup is used. The artwork itself is edited with
+`object.envelope.editContents` on the envelope, and follows the photo when the photo is moved, scaled, stretched or turned.
+Moving a mesh point of that envelope is refused, since the surface shapes it. Corners that do not make a convex shape in
+order, and a surface that the artwork would fold over on or reach past the vanishing line of, are errors that change
+nothing. A group that is no longer a photo with an envelope on it stops being a Mockup. To reuse a Mockup, add it to a
+library or save the document as a template, and replace its artwork.
+
+```json
+{"name":"run_command","arguments":{"command":"object.mockup.make","params":{"photo":12,"ids":[20],"corners":[[140,120],[320,135],[315,330],[145,320]],"bend":[15,0]}}}
+{"name":"run_command","arguments":{"command":"object.mockup.relief","params":{"source":"photo","strength":40}}}
+```
+
 ## Picking several mesh points
 
 Hold Shift before pressing a single gradient mesh point with the Mesh tool to slide it along a mesh line.

@@ -36,6 +36,8 @@ tiff = { workspace = true }
 bytemuck = { version = "1", default-features = false, features = ["extern_crate_alloc"] }
 # 1-bit TIFFs compressed with CCITT Group 3 (Compression 2 and 3).
 craft-stream-codecs = { workspace = true }
+# How the artwork of a mockup shifts over the relief of its photo (`mockup`).
+craft-texture = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # The hash of a generated art object's art, which its file holds (`generated`).

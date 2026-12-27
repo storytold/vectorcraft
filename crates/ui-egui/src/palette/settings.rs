@@ -139,6 +139,27 @@ const PANELS: &[(&str, &[&str])] = &[
     ),
     ("blend", &["Spacing:", "Distance:", "Steps:", "Orientation:", "Direction:", "Type:", "Ramp:", "Shift:", "Create Spine:"]),
     (
+        "mockup",
+        &[
+            "Bend Down:",
+            "Bend Across:",
+            "Relief:",
+            "Top Left X:",
+            "Top Left Y:",
+            "Top Right X:",
+            "Top Right Y:",
+            "Bottom Right X:",
+            "Bottom Right Y:",
+            "Bottom Left X:",
+            "Bottom Left Y:",
+            "Horizontal:",
+            "Vertical:",
+            "Width:",
+            "Height:",
+            "Rotation:",
+        ],
+    ),
+    (
         "repeater",
         &[
             "Mode:",

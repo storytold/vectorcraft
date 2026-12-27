@@ -73,6 +73,7 @@ mod live;
 pub(crate) use live::MeshCreate;
 pub(crate) mod maskedit;
 pub(crate) mod menucmds;
+pub mod mockup;
 pub mod mojikumi_sets;
 pub(crate) mod newart;
 pub mod newdoc;
@@ -474,6 +475,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(repeater::specs());
         v.extend(intertwine::specs());
         v.extend(objects_on_path::specs());
+        v.extend(mockup::specs());
         v.extend(prefscmds::specs());
         v.extend(distortcmds::specs());
         v.extend(paint::proxy_specs());

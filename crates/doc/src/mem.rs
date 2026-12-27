@@ -300,6 +300,7 @@ fn node_bytes(n: &Node, other: Option<&Node>, counted: &mut HashSet<usize>) -> u
         b += ALLOC + size_of::<NodeExtras>();
         b += boxed(&e.mask) + boxed(&e.graph) + boxed(&e.shaper) + boxed(&e.attrs) + boxed(&e.slice) + boxed(&e.perspective);
         b += e.attrs.as_deref().map_or(0, attrs_bytes);
+        b += boxed(&e.mockup) + e.mockup.as_deref().map_or(0, crate::mockup::MockupSpec::heap_bytes);
         b += boxed(&e.dimension) + boxed(&e.live_paint_gaps) + boxed(&e.colorize) + boxed(&e.placed_around);
         b += e
             .color_mask

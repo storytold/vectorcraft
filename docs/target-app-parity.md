@@ -459,7 +459,7 @@ Performance changes count as improvements to existing workflows.
 | Type core | Browser session font files ([#13217](https://github.com/storytold/vectorcraft/pull/13217)); inline graphics draw in reshaped type ([#13108](https://github.com/storytold/vectorcraft/pull/13108)) | Settings for new type with nothing selected, hyphenation for many languages, some color font glyphs, Middle Eastern leftovers |
 | Advanced type | Retype ranks installed fonts for raster lettering ([#13471](https://github.com/storytold/vectorcraft/pull/13471)); favorite matches and variable CFF2 export ([#13462](https://github.com/storytold/vectorcraft/pull/13462), [#13020](https://github.com/storytold/vectorcraft/pull/13020)) | Retype recognition depth and scan mode; Mojikumi Settings dialog and `.mjk` files |
 | Symbols, blends, envelopes, Repeat and perspective | Blend Options creates blends ([#11297](https://github.com/storytold/vectorcraft/pull/11297)); Smooth Color opacity steps and linked duplicates ([#13114](https://github.com/storytold/vectorcraft/pull/13114), [#13358](https://github.com/storytold/vectorcraft/pull/13358)) | More on-canvas editing of dynamic symbols, brush interpolation in blends |
-| Image Trace, graphs and image tools | Local tracing implementation with existing preset guidance; proposals for photo presets and Paths/Corners control behavior are open ([#2699](https://github.com/storytold/vectorcraft/pull/2699), [#2698](https://github.com/storytold/vectorcraft/pull/2698)) | Mockup panel, preview of an untraced image in the web app |
+| Image Trace, graphs and image tools | Local tracing implementation with existing preset guidance; proposals for photo presets and Paths/Corners control behavior are open ([#2699](https://github.com/storytold/vectorcraft/pull/2699), [#2698](https://github.com/storytold/vectorcraft/pull/2698)) | Automatic Mockup surfaces, preview of an untraced image in the web app |
 | Live vector effects | Context Expand Appearance ([#13419](https://github.com/storytold/vectorcraft/pull/13419)) | Pathfinder Trap for gradients and patterns |
 | 3D and Materials | Map Art slider ranges and preview bounds ([#13213](https://github.com/storytold/vectorcraft/pull/13213), [#12873](https://github.com/storytold/vectorcraft/pull/12873)); material catalog ([#13072](https://github.com/storytold/vectorcraft/pull/13072)) | Ray tracing, Substance materials and a material library, gradients and patterns in Rendered mode, some gradients and patterns in 3D export, overlapping solids in the shaded view |
 | Raster effects | Gaussian pass buffer reuse and radial blur sample loading ([#13481](https://github.com/storytold/vectorcraft/pull/13481), [#13484](https://github.com/storytold/vectorcraft/pull/13484)) | Comparison of the filters' look with the documented effects |
@@ -963,7 +963,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- the Mockup panel: placing vector art on an image or a template, editing it and saving the result;
+- the Mockup panel finds no surface by itself: the surface is set by hand, or read from the photo's folds or a depth picture (`docs/progress/mockup-artwork-on-a-photo.md`);
 
 - Image Trace preview of an untraced image in the web app
 
@@ -1517,8 +1517,8 @@ The discounts, with the evidence:
   paths. Performance is not discounted separately. Open user reports of slowness in mainstream work include #575
   (Linux AppImage), #758 (`.ai` open time), #1097 (zoom and pan in 0.9.0) and #1731 (a drag that stutters as it
   starts).
-- **Missing subsystems** a minority need (ray tracing and materials in 3D, the Mockup panel, AppleScript and
-  VBScript, generative AI) lower the full number more than the mainstream one.
+- **Missing subsystems** a minority need (ray tracing and materials in 3D, automatic Mockup surfaces, AppleScript
+  and VBScript, generative AI) lower the full number more than the mainstream one.
 
 ### Essentials user
 

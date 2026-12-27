@@ -30,6 +30,7 @@ pub mod intertwine;
 pub mod meshblend;
 pub mod meshedit;
 pub mod mirror;
+pub mod mockupwidget;
 pub mod nineslice;
 pub mod objects_on_path;
 pub mod option_check;

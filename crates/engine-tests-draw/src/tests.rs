@@ -36,6 +36,7 @@ mod live;
 mod live_ellipse_anchors;
 mod livecorners;
 mod mesh_picks;
+mod mockup;
 mod moved;
 mod newart;
 mod objects_on_path;

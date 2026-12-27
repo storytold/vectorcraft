@@ -97,6 +97,7 @@ pub(crate) fn panel_body(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
                 | "color"
                 | "docInfo"
                 | "magicWand"
+                | crate::panels::mockup::ID
                 | "openType"
                 | "paragraph"
                 | crate::panels::path_length::ID

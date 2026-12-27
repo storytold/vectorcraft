@@ -356,6 +356,7 @@ impl Node {
             NodeKind::Group { clip: true, .. } => "Clip Group",
             NodeKind::Group { .. } if self.extras().objects_on_path.is_some() => "Objects on Path",
             NodeKind::Group { .. } if self.extras().compound_shape => "Compound Shape",
+            NodeKind::Group { .. } if crate::mockup::parts(self).is_some() => "Mockup",
             NodeKind::Group { .. } => "Group",
             NodeKind::Path { live: Some(l), .. } => l.label(),
             NodeKind::Path { guide: true, .. } => "Guide",

@@ -48,6 +48,7 @@ impl Serialize for Node {
             is_default(&self.bbox_angle),
             e.perspective.is_none(),
             e.dimension.is_none(),
+            e.mockup.is_none(),
             e.connector.is_none(),
             e.port_frame.is_none(),
             e.port_segment_delta.is_none(),
@@ -124,6 +125,7 @@ impl Serialize for Node {
         field!("bbox_angle", &self.bbox_angle);
         field!("perspective", &e.perspective);
         field!("dimension", &e.dimension);
+        field!("mockup", &e.mockup);
         field!("connector", &e.connector);
         field!("port_frame", &e.port_frame);
         field!("port_segment_delta", &e.port_segment_delta);
@@ -288,6 +290,8 @@ pub(super) struct NodeWire {
     perspective: Option<Box<crate::PerspectiveAttachment>>,
     #[serde(default)]
     dimension: Option<Box<crate::dimension::Dimension>>,
+    #[serde(default, deserialize_with = "crate::mockup::from_file")]
+    mockup: Option<Box<crate::mockup::MockupSpec>>,
     #[serde(default)]
     connector: Option<crate::connector::Connector>,
     #[serde(default)]
@@ -604,6 +608,7 @@ impl From<NodeWire> for Node {
             slice: w.slice,
             perspective: w.perspective,
             dimension: w.dimension,
+            mockup: w.mockup,
             connector: w.connector,
             port_frame: w.port_frame,
             port_segment_delta: w.port_segment_delta,

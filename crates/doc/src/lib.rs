@@ -69,6 +69,7 @@ pub mod marks;
 mod mem;
 pub use mem::{appearance_heap_bytes, paint_heap_bytes};
 pub mod metadata;
+pub mod mockup;
 mod nearest;
 pub use nearest::NearestFinder;
 pub mod node;

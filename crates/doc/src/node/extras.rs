@@ -224,6 +224,8 @@ pub struct NodeExtras {
     /// Dimension object: the live measurement it draws; its ordinary group children hold its
     /// exportable appearance (Object › Dimensions, the Dimension tool).
     pub dimension: Option<Box<crate::dimension::Dimension>>,
+    /// Object › Mockup: the group is a photo and the artwork laid on this surface of it.
+    pub mockup: Option<Box<crate::mockup::MockupSpec>>,
     /// The path endpoints linked to ports on other objects, with the routing rule.
     pub connector: Option<crate::connector::Connector>,
     /// Local axes for generic path and compound ports, preserving shear and handedness across bounding-box resets.
@@ -450,6 +452,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     slice: None,
     perspective: None,
     dimension: None,
+    mockup: None,
     connector: None,
     port_frame: None,
     port_segment_delta: None,

@@ -65,6 +65,7 @@ use crate::guides::{
     ArtWithoutGuides, Landing, MovedArt, PIXEL_ALIGNED, PointSnap, RotationEdges, Search, ShownTargets, Targets, distance_guides, hold_on_path,
     is_whole,
 };
+use crate::mockupwidget::{self, MockupDrag};
 use crate::objects_on_path::{MemberDrag, MoveAllDrag, RotateAllDrag, SpaceDrag, WidgetDrag, WidgetKind, member_hover, widget_at};
 use crate::pathtype::{self, BracketDrag, over_bracket};
 use crate::pie::{self, PieDrag};
@@ -208,6 +209,8 @@ enum State {
     Sides(SideDrag),
     /// Dragging a selected blend's Appearance or Easing widget.
     BlendWidget(BlendWidgetDrag),
+    /// Dragging a handle of a selected Mockup.
+    Mockup(Box<MockupDrag>),
     /// Dragging an Objects on Path group's Rotate All widget.
     RotateAll(RotateAllDrag),
     /// Dragging an Objects on Path group's Space widget.
@@ -2479,6 +2482,16 @@ impl Tool for SelectionTool {
         if let (ToolKey::Up | ToolKey::Down | ToolKey::Left | ToolKey::Right, State::BlendWidget(d)) = (key, &mut self.state) {
             return d.step(cx, matches!(key, ToolKey::Up | ToolKey::Right), mods.shift);
         }
+        // The arrows while a Mockup's handle is pressed: its place, by one pixel (Shift: ten).
+        if let State::Mockup(d) = &mut self.state {
+            match key {
+                ToolKey::Left => return d.step(cx, (-1.0, 0.0), mods.shift),
+                ToolKey::Right => return d.step(cx, (1.0, 0.0), mods.shift),
+                ToolKey::Up => return d.step(cx, (0.0, -1.0), mods.shift),
+                ToolKey::Down => return d.step(cx, (0.0, 1.0), mods.shift),
+                _ => {}
+            }
+        }
         if key == ToolKey::Letter('e')
             && let State::Marquee { enclosed, .. } = &mut self.state
         {
@@ -2526,6 +2539,7 @@ impl Tool for SelectionTool {
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
         match std::mem::take(&mut self.state) {
             State::BlendWidget(d) if d.adjusting() => vec![Action::Cancel],
+            State::Mockup(d) if d.adjusting() => vec![Action::Cancel],
             State::Corner(c) if c.adjusting() => vec![Action::Cancel],
             State::Pie(d) if d.adjusting() => vec![Action::Cancel],
             State::RotateAll(d) if d.adjusting() => vec![Action::Cancel],
@@ -2535,6 +2549,7 @@ impl Tool for SelectionTool {
             State::Bracket(b) if b.adjusting() => vec![Action::Cancel],
             State::Sides(d) => d.cancel(),
             State::BlendWidget(_)
+            | State::Mockup(_)
             | State::Corner(_)
             | State::Pie(_)
             | State::RotateAll(_)
@@ -2553,7 +2568,7 @@ impl Tool for SelectionTool {
         match self.state {
             State::Marquee { .. } => key == ToolKey::Letter('e'),
             State::Corner(_) => matches!(key, ToolKey::Up | ToolKey::Down),
-            State::BlendWidget(_) => matches!(key, ToolKey::Up | ToolKey::Down | ToolKey::Left | ToolKey::Right),
+            State::BlendWidget(_) | State::Mockup(_) => matches!(key, ToolKey::Up | ToolKey::Down | ToolKey::Left | ToolKey::Right),
             State::Loaded(_) => key == ToolKey::Escape,
             _ => false,
         }
@@ -2590,6 +2605,7 @@ impl Tool for SelectionTool {
             State::Pie(d) => d.adjusting(),
             State::Sides(d) => d.adjusting(),
             State::BlendWidget(d) => d.adjusting(),
+            State::Mockup(d) => d.adjusting(),
             State::RotateAll(d) => d.adjusting(),
             State::Space(d) => d.adjusting(),
             State::MoveAll(d) => d.adjusting(),
@@ -2795,6 +2811,15 @@ impl Tool for SelectionTool {
                 self.state = State::Idle;
                 released(d, released_away, |d| d.drag(cx, p), BlendWidgetDrag::finish)
             }
+            (PointerKind::Drag, State::Mockup(mut d)) => {
+                let out = d.drag(cx, p);
+                self.state = State::Mockup(d);
+                out
+            }
+            (PointerKind::Up, State::Mockup(d)) => {
+                self.state = State::Idle;
+                released(*d, released_away, |d| d.drag(cx, p), MockupDrag::finish)
+            }
             (PointerKind::Drag, State::RotateAll(mut d)) => {
                 let out = d.drag(cx, p, m.shift);
                 self.state = State::RotateAll(d);
@@ -2922,7 +2947,7 @@ impl Tool for SelectionTool {
             State::Pie(_) | State::Sides(_) | State::BlendWidget(_) => return Cursor::ArrowHollow,
             State::RotateAll(_) => return Cursor::Rotate,
             State::Space(_) => return Cursor::ArrowHollow,
-            State::MoveAll(_) | State::Member(_) => return Cursor::Move,
+            State::MoveAll(_) | State::Member(_) | State::Mockup(_) => return Cursor::Move,
             State::Bracket(_) => return Cursor::PathBracket,
             State::Loaded(text) => return text.cursor(cx, p),
             _ => {}
@@ -2947,6 +2972,9 @@ impl Tool for SelectionTool {
         }
         if blendwidget::over_widget(cx, p) {
             return Cursor::ArrowHollow;
+        }
+        if mockupwidget::over_widget(cx, p) {
+            return Cursor::Move;
         }
         match widget_at(cx, p) {
             Some(WidgetKind::RotateAll) => return Cursor::Rotate,
@@ -3568,9 +3596,9 @@ impl SelectionTool {
         if let Some(a) = release_guide_at(cx, p, m) {
             return vec![a];
         }
-        // A selected blend's widget takes a plain double-click: the artwork under it is neither
-        // edited nor isolated.
-        if blendwidget::over_widget(cx, p) {
+        // A selected blend's widget and a selected Mockup's handle take a plain double-click: the
+        // artwork under them is neither edited nor isolated.
+        if blendwidget::over_widget(cx, p) || mockupwidget::over_widget(cx, p) {
             return vec![];
         }
         // A live polygon's side widget takes a plain double-click the same way.
@@ -3638,6 +3666,10 @@ impl SelectionTool {
         }
         if let Some(d) = BlendWidgetDrag::hit(cx, ev) {
             self.state = State::BlendWidget(d);
+            return Some(vec![]);
+        }
+        if let Some(d) = MockupDrag::hit(cx, ev) {
+            self.state = State::Mockup(Box::new(d));
             return Some(vec![]);
         }
         if let Some(d) = WidgetDrag::hit(cx, ev) {

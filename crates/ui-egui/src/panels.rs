@@ -37,6 +37,7 @@ pub mod library_panel;
 pub mod links;
 pub mod magic_wand;
 pub(crate) mod memo;
+pub mod mockup;
 pub mod navigator;
 pub mod opentype;
 pub(crate) mod option_rows;
@@ -787,6 +788,7 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         "symbols" => symbols::show(app, ui),
         "patternOptions" => pattern_options::show(app, ui),
         repeater::ID => repeater::show(app, ui),
+        mockup::ID => mockup::show(app, ui),
         "imageTrace" => image_trace::show(app, ui),
         "openType" => opentype::show(app, ui),
         "docInfo" => doc_info::show(app, ui),
