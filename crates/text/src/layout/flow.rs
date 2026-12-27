@@ -204,7 +204,7 @@ fn compose_para(
 
 /// How far past its room, as a share of the room, a line a file laid out may run and still be kept:
 /// a font a file carries has no kerning, so a line the file filled comes out a little wider here.
-pub(super) const SOURCE_LINE_OVERRUN: f64 = 0.01;
+const SOURCE_LINE_OVERRUN: f64 = 0.01;
 
 /// How much of its room a line a file laid out may leave after its next word and still be kept: the
 /// rag zone of the every-line composer ([`compose_para`]).
@@ -235,6 +235,7 @@ pub(super) fn source_breaks(
     let kinsoku = KinsokuRules::of(para);
     let mut out: Vec<(usize, bool)> = vec![];
     let mut sim = pen.clone();
+    sim.keep_lines(true);
     let mut placed = true;
     for (byte, hyphenated) in lines.within(pr.start, pr.end)? {
         let from = out.last().map_or(0, |&(end, _)| end);
@@ -403,6 +404,7 @@ pub(super) fn flow(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, reg
         no_room_for: f64::INFINITY,
         steps_left: std::rc::Rc::new(std::cell::Cell::new(super::breaking::MAX_TOTAL_STEPS)),
         search: Default::default(),
+        kept_lines: false,
     };
     let markers = list_markers(t, paras);
     for (pi, pr) in paras.iter().enumerate() {
@@ -601,6 +603,8 @@ fn prepare_paragraph<'a, 'text>(
     };
     let line_end = if custom_pairs.is_some() || end_rules.trims_line_end() { line_ends(end_rules) } else { vec![] };
     let full_line_end = end_rules.with_full_end().map(line_ends).unwrap_or_default();
+    // The paragraph above may have had its file's lines.
+    pen.keep_lines(false);
     let kept = if rtl || continued || cx.vertical || custom_pairs.is_some() || bidi.as_ref().is_some_and(|b| b.has_rtl()) {
         None
     } else {
@@ -609,7 +613,9 @@ fn prepare_paragraph<'a, 'text>(
             super::shaped::Budget::check_source(pen, |pen| source_breaks(lines, &pr, marker, &sg, &line_end, &flex, share, para, pen))
         })
     };
+    let from_file = kept.is_some();
     let composed = kept.or_else(|| compose_para(cx, &sg, &flex, custom_pairs.as_deref(), (&line_end, &full_line_end), para, pen, rtl, continued));
+    pen.keep_lines(from_file);
     // Hyphenation options: the Hyphenation Zone applies with the Single-line Composer, and the
     // Hyphen Limit counts the lines in a row that end with a hyphen.
     let zone = if cx.opts.composer.unwrap_or(para.composer).is_single_line() { para.hyphenation.zone } else { 0.0 };
@@ -718,6 +724,10 @@ fn place_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, context: &mut PlacementC
     // A composed line in a frame whose lines are not all as wide is placed at its own tallest
     // metrics, as the composer placed it (`shaped::Shaped`): its room is the room across its height.
     let composed_line = composed.as_ref().and_then(|lines| lines.get(*para_line)).is_some_and(|&(end, _)| end > *i);
+    if !composed_line {
+        // Past the last line the file laid out, a line is broken and placed as any other.
+        pen.keep_lines(false);
+    }
     let mut est = match composed.as_ref().and_then(|lines| lines.get(*para_line)) {
         Some(&(end, _)) if end > *i && !constant_width(pen.regions) => sg.get(*i..end).and_then(Metrics::max).unwrap_or(est),
         _ => est,

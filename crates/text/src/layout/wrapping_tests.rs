@@ -1488,6 +1488,7 @@ fn a_further_span_is_measured_across_the_height_of_its_line() {
             no_room_for: f64::INFINITY,
             steps_left: Rc::new(Cell::new(breaking::MAX_TOTAL_STEPS)),
             search: Default::default(),
+            kept_lines: false,
         };
         let left = pen.place(small, 0.0, 0.0, 0.0);
         pen.settled(64.0, small);
@@ -1546,6 +1547,7 @@ fn a_further_span_is_left_to_a_line_its_leading_sets_there() {
             no_room_for: f64::INFINITY,
             steps_left: Rc::new(Cell::new(breaking::MAX_TOTAL_STEPS)),
             search: Default::default(),
+            kept_lines: false,
         };
         let left = pen.place(small, 0.0, 0.0, 0.0);
         let at = left.map_or(f64::NAN, |l| l.0);
@@ -1609,6 +1611,7 @@ fn shaped_composition_searches_share_the_frame_budget() {
         no_room_for: f64::INFINITY,
         steps_left: Rc::new(Cell::new(breaking::MAX_TOTAL_STEPS)),
         search,
+        kept_lines: false,
     };
     let compose = |pen: &breaking::Pen<'_>| {
         let mut measure = Shaped::new(&glyphs, &[], &para, &|_| 0.0, false, false, pen);
@@ -1672,6 +1675,7 @@ fn source_pen(regions: &[region::Region]) -> breaking::Pen<'_> {
         no_room_for: f64::INFINITY,
         steps_left: std::rc::Rc::new(std::cell::Cell::new(breaking::MAX_TOTAL_STEPS)),
         search: Default::default(),
+        kept_lines: false,
     }
 }
 
@@ -1832,6 +1836,7 @@ fn shaped_first_word_uses_the_custom_kinsoku_set() {
         no_room_for: f64::INFINITY,
         steps_left: Rc::new(Cell::new(breaking::MAX_TOTAL_STEPS)),
         search: Rc::new(Budget::default()),
+        kept_lines: false,
     };
     let first_line = |para: &ParaStyle| {
         let mut measure = Shaped::new(&glyphs, &[], para, &|_| 0.0, false, false, &pen);

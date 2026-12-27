@@ -989,83 +989,38 @@ fn a_reframed_type_keeps_its_files_lines_in_use() {
     assert!(point("one", style(12.0)).reframe(frame(10.0)).is_none());
 }
 
-/// Type whose file broke it line by line takes the Single-line Composer and keeps the file's lines;
-/// type the Every-line Composer breaks as the file did stays as it is.
+/// The lines a file laid out in a round frame are as wide as the frame is from nine tenths of their
+/// cap height above their baselines down to them: they stay where the file has them, the first one at
+/// the frame's top. The words are of one width, so a line holds as many as its chord of the circle.
 #[test]
-fn type_from_a_file_takes_the_composer_that_finds_its_lines() {
-    let with = |width: f64, composer| {
-        let mut t = from_file(width, vec![], vec![]);
-        t.para.composer = composer;
-        line_ends(&t)
-    };
-    let (width, single) = (150..260)
-        .map(|w| (f64::from(w), with(f64::from(w), Composer::SingleLine)))
-        .find(|(w, single)| *single != with(*w, Composer::EveryLine))
-        .expect("a width the composers differ at");
-    let mut t = from_file(width, single.clone(), vec![]);
-    assert!(take_source_composer(db(), &mut t));
-    assert_eq!((t.para.composer, line_ends(&t)), (Composer::SingleLine, single));
-    let mut t = from_file(width, with(width, Composer::EveryLine), vec![]);
-    assert!(!take_source_composer(db(), &mut t) && t.para.composer == Composer::EveryLine);
-}
-
-/// Lines that end at a forced break or with the text, after a space or not, are found by either
-/// composer: they don't help the Single-line Composer to half of the file's breaks.
-#[test]
-fn forced_line_ends_are_no_breaks_a_composer_finds() {
-    let text = format!("{}{LOREM} ", "A \n".repeat(6));
-    let with = |width: f64, composer| {
-        let mut t = area(&text, style(12.0), Rect::new(0.0, 0.0, width, 1000.0), Justify::Left);
-        t.para.composer = composer;
-        t
-    };
-    // A break that only the Single-line Composer finds, past the first word.
-    let first = text.len() - LOREM.len() - 1;
-    let (mut t, own) = (150..260)
-        .find_map(|w| {
-            let (t, single) = (with(f64::from(w), Composer::EveryLine), line_ends(&with(f64::from(w), Composer::SingleLine)));
-            let every = line_ends(&t);
-            let own = single.into_iter().find(|end| *end > first + 5 && *end < text.len() - 1 && !every.contains(end))?;
-            Some((t, own))
-        })
-        .expect("a width the composers differ at");
-    let forced = (1..=6).map(|k| k * 3);
-    // With two breaks neither composer finds, it is one of three.
-    for (wraps, taken) in [(vec![own], true), (vec![first + 1, first + 2, own], false)] {
-        t.keep_source_lines(forced.clone().chain(wraps).chain([text.len()]).collect(), vec![]);
-        assert_eq!(take_source_composer(db(), &mut t.clone()), taken);
+fn a_round_frame_keeps_the_files_lines_from_its_top() {
+    use vectorcraft_doc::FirstBaseline;
+    const RADIUS: f64 = 100.0;
+    let word = width(&point("nnn", style(12.0)));
+    let step = width(&point("nnn nnn", style(12.0))) - word;
+    // The cap height of the bundled font is no more than 0.73 em.
+    let up = 0.9 * 0.73 * 12.0;
+    let half = |y: f64| (RADIUS * RADIUS - (RADIUS - y).powi(2)).sqrt();
+    let baselines: Vec<f64> = (0..10).map(|k| 8.6 + 14.4 * f64::from(k)).collect();
+    let mut ends = vec![];
+    for b in &baselines {
+        let chord = 2.0 * half(b - up).min(half(*b)) - 0.3;
+        let words = ((chord - word) / step).floor() as usize + 1;
+        ends.push(ends.last().copied().unwrap_or(0) + 4 * words);
     }
-}
-
-/// Vertical type and type with right-to-left text don't keep their file's lines, so they keep their
-/// composer too.
-#[test]
-fn vertical_and_right_to_left_type_from_a_file_keep_their_composer() {
-    use vectorcraft_doc::ParaDirection::RightToLeft;
-    let sets: [fn(&mut TextObject); 3] = [
-        |t| t.para.direction = Some(RightToLeft),
-        |t| t.runs[0].style.char_direction = Some(RightToLeft),
-        |t| t.runs[0].text.insert_str(0, "\u{5d0} "),
-    ];
-    for (k, set) in sets.into_iter().enumerate() {
-        let with = |width: f64, composer| {
-            let mut t = from_file(width, vec![], vec![]);
-            set(&mut t);
-            t.para.composer = composer;
-            t
-        };
-        let (mut t, single) = (150..260)
-            .map(|w| (with(f64::from(w), Composer::EveryLine), line_ends(&with(f64::from(w), Composer::SingleLine))))
-            .find(|(t, single)| *single != line_ends(t))
-            .expect("a width the composers differ at");
-        t.keep_source_lines(single, vec![]);
-        assert!(t.source_lines_in_use().is_some());
-        assert!(!take_source_composer(db(), &mut t) && t.para.composer == Composer::EveryLine, "{k}");
+    let text = "nnn ".repeat(ends.last().unwrap() / 4);
+    let mut t = area(&text, style(12.0), Rect::new(0.0, 0.0, 200.0, 200.0), Justify::Left);
+    t.kind = TextKind::Area { frame: PathData::from_bezpath(&kurbo::Circle::new((RADIUS, RADIUS), RADIUS).to_path(0.01)) };
+    t.para.hyphenate = false;
+    (t.area.first_baseline, t.area.first_baseline_min) = (FirstBaseline::Fixed, 8.6);
+    let composed = line_ends(&t);
+    t.keep_source_lines(ends.clone(), vec![]);
+    assert_ne!(composed, ends, "the frame's own lines are others");
+    let laid = layout(db(), &t);
+    assert_eq!(laid.lines.iter().map(|l| l.end).collect::<Vec<_>>(), ends);
+    for (line, want) in laid.lines.iter().zip(&baselines) {
+        assert!((line.baseline - want).abs() < 1e-6, "{} for {want}", line.baseline);
     }
-    let mut t = from_file(200.0, vec![], vec![]);
-    t.vertical = true;
-    t.keep_source_lines(line_ends(&from_file(180.0, vec![], vec![])), vec![]);
-    assert!(!take_source_composer(db(), &mut t) && t.para.composer == Composer::EveryLine);
 }
 
 /// A source that sets a last line whose descent passes its frame's bottom: the frame grows from its

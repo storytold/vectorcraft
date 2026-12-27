@@ -31,8 +31,8 @@ use kurbo::{BezPath, CubicBez, Line, ParamCurve, ParamCurveArclen, ParamCurveDer
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::MAX_AKI;
 use vectorcraft_doc::{
-    Burasagari, CharPosition, CharStyle, DocSetup, HyphenationOptions, JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LineCap, LineJoin,
-    Mojikumi, Node, NodeId, NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect, TabAlign, TabStop, TextKind, TextObject, TextRun,
+    Burasagari, CharPosition, CharStyle, Composer, DocSetup, HyphenationOptions, JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LineCap,
+    LineJoin, Mojikumi, Node, NodeId, NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect, TabAlign, TabStop, TextKind, TextObject, TextRun,
     TextStyleDef,
 };
 
@@ -595,6 +595,13 @@ struct Para {
     burasagari: Option<Burasagari>,
     /// Key 23: Bunri-Kinshi.
     bunri_kinshi: bool,
+    /// Key 21: Roman Hanging Punctuation.
+    roman_hanging: bool,
+    /// Key 26: Kurikaeshi Moji Shori.
+    kurikaeshi: bool,
+    /// Key 29: the Every-line Composer when true, the Single-line Composer when false. `None`: the
+    /// default.
+    every_line: Option<bool>,
     /// Key 28: the Mojikumi set, `/nil` for None, else the index of one of the document's sets
     /// ([`Texts::mojikumi_sets`]). `None`: the default.
     mojikumi: Option<Mojikumi>,
@@ -1459,6 +1466,12 @@ impl Texts {
                 _ => None,
             })
         };
+        let flag = |k: &str| {
+            levels().find_map(|s| match s.get(k) {
+                Some(Val::Bool(b)) => Some(*b),
+                _ => None,
+            })
+        };
         // A set key's value: `/nil` gives `none`, an index one of `sets` (`None` inside for a set
         // VectorCraft doesn't have); `None` for a value that can't be read.
         fn set<T: Copy>(v: &Val, none: T, sets: &[Option<T>]) -> Option<Option<T>> {
@@ -1492,10 +1505,10 @@ impl Texts {
                 1 => Burasagari::Standard,
                 _ => Burasagari::Forced,
             }),
-            bunri_kinshi: levels().find_map(|s| match s.get("23") {
-                Some(Val::Bool(b)) => Some(*b),
-                _ => None,
-            }) == Some(true),
+            bunri_kinshi: flag("23") == Some(true),
+            roman_hanging: flag("21") == Some(true),
+            kurikaeshi: flag("26") == Some(true),
+            every_line: flag("29"),
             justify: pick("0").and_then(Val::num).map_or(0, |v| v.clamp(0.0, 6.0) as u8),
             rtl: pick("33").and_then(Val::num) == Some(1.0),
             first_indent: num("1"),
@@ -2787,10 +2800,30 @@ impl Story {
     /// font, or a last line whose descent the file lets pass the frame's bottom. The frame is made
     /// taller from its bottom (`vectorcraft_text::fit_lines`) so the file's lines show: by their
     /// deepest descent, or, when that isn't enough (each line a little taller here, as in a paragraph
-    /// of CJK type in a fallback font, #2769), by the least that lays them out. Whether it was.
+    /// of CJK type in a fallback font, #2769), by the least that lays them out. The first frame of a
+    /// threaded story grows only by its lines' deepest descent, when the file's layout has the
+    /// characters of its lines, and not when that takes text the file has in the frames after it.
+    /// Whether it was.
     pub(super) fn fit_last_lines(&self, t: &mut TextObject) -> bool {
-        matches!(self.frames.as_slice(), [FrameKind::Area(..)])
-            && vectorcraft_text::fit_lines(vectorcraft_text::FontDb::global(), t, self.lines.len())
+        let db = vectorcraft_text::FontDb::global();
+        let (first, last) = match self.frames.as_slice() {
+            [FrameKind::Area(..)] => return vectorcraft_text::fit_lines(db, t, self.lines.len()),
+            [FrameKind::Area(..), ..] => (t.kind.clone(), self.laid_out.last()),
+            _ => return false,
+        };
+        let Some(&(chars, _)) = last else { return false };
+        if !vectorcraft_text::fit_source_lines(db, t, self.laid_out.len()) {
+            return false;
+        }
+        let text = t.plain_text();
+        let end = text.char_indices().nth(chars).map_or(text.len(), |(at, _)| at);
+        if vectorcraft_text::layout(db, t).lines.last().is_some_and(|l| l.end > end) {
+            if let TextKind::Area { frame } = first {
+                t.reframe(frame);
+            }
+            return false;
+        }
+        true
     }
 
     /// Were tab stops past [`MAX_STORY_TABS`] left out of its paragraphs (so far: making its text
@@ -2839,9 +2872,24 @@ impl Story {
         // its column is), and the file's line is the column's centre line, the middle of the line
         // (as `TextLayout::baselines` has it): the baseline is that far from it.
         let want = if t.vertical { -at.x - (first.descent - first.ascent) / 2.0 } else { at.y };
-        let min = first.first_baseline + (want - first.baseline);
-        if (want - first.baseline).abs() <= SAME || !min.is_finite() || min <= 0.0 {
+        let mut min = first.first_baseline + (want - first.baseline);
+        if (want - first.baseline).abs() <= SAME || !min.is_finite() {
             return false;
+        }
+        if min <= 0.0 {
+            // A shaped frame can drop the line laid out here by more than its first baseline: the
+            // file's is tried at its own distance from the frame's top, and kept if the line goes there.
+            let top = match &probe.kind {
+                TextKind::Area { frame } if !t.vertical => frame.bounds().map(|b| b.y0),
+                _ => None,
+            };
+            let Some(from_top) = top.map(|top| want - top).filter(|v| v.is_finite() && *v > 0.0) else { return false };
+            (probe.area.first_baseline, probe.area.first_baseline_min) = (vectorcraft_doc::FirstBaseline::Fixed, from_top);
+            let tried = vectorcraft_text::layout(db, &probe);
+            if !tried.lines.first().is_some_and(|l| l.region == 0 && (l.baseline - want).abs() <= SAME) {
+                return false;
+            }
+            min = from_top;
         }
         t.area.first_baseline = vectorcraft_doc::FirstBaseline::Fixed;
         t.area.first_baseline_min = min;
@@ -2987,6 +3035,13 @@ fn para_style(p: &Para, scale: f64) -> ParaStyle {
         kinsoku_type: p.kinsoku_type.unwrap_or_default(),
         burasagari: p.burasagari.unwrap_or_default(),
         bunri_kinshi: p.bunri_kinshi,
+        roman_hanging: p.roman_hanging,
+        kurikaeshi_moji_shori: p.kurikaeshi,
+        composer: match p.every_line {
+            Some(true) => Composer::EveryLine,
+            Some(false) => Composer::SingleLine,
+            None => Composer::default(),
+        },
         mojikumi: p.mojikumi.unwrap_or_default(),
         ..ParaStyle::default()
     }
@@ -3104,9 +3159,12 @@ const PARA_STYLE_ATTRS: &[(&[&str], &[&str])] = &[
     (&["7", "17", "18", "19"], &["justification"]),
     (&["9"], &["hyphenate"]),
     (&["10", "11", "12", "13", "14", "15"], &["hyphenation"]),
+    (&["21"], &["roman_hanging"]),
     (&["23"], &["bunri_kinshi"]),
     (&["24"], &["burasagari"]),
     (&["25"], &["kinsoku_type"]),
+    (&["26"], &["kurikaeshi_moji_shori"]),
+    (&["29"], &["composer"]),
     (&["27"], &["kinsoku", "kinsoku_set"]),
     (&["28"], &["mojikumi", "mojikumi_set"]),
     (&["30"], &["tabs"]),
@@ -3619,6 +3677,36 @@ mod tests {
         let p = para_style(&bare.para(Some(&read(b"/5 << >>").unwrap())), 1.0);
         let d = ParaStyle::default();
         assert_eq!((p.kinsoku, p.kinsoku_type, p.burasagari, p.bunri_kinshi), (d.kinsoku, d.kinsoku_type, d.burasagari, d.bunri_kinshi));
+    }
+
+    /// Key 21 is Roman Hanging Punctuation, key 26 Kurikaeshi Moji Shori and key 29 the Every-line
+    /// Composer, or the Single-line Composer when false: the paragraph's own, else those of its style,
+    /// Normal and the document. The styles come with them. Without the keys, and with values that
+    /// can't be read, VectorCraft's defaults.
+    #[test]
+    fn a_paragraph_keeps_its_hanging_repeat_and_composer_settings() {
+        use serde_json::json;
+        let sheets = [("Normal", "/5 << >>"), ("Quote", "/5 << /21 true /29 true >> /6 0")];
+        let texts = with_para_sheets("", &sheets, "/21 false /26 false /29 false");
+        let settings = |texts: &Texts, run: &str| {
+            let p = para_style(&texts.para(Some(&read(run.as_bytes()).unwrap())), 1.0);
+            (p.roman_hanging, p.kurikaeshi_moji_shori, p.composer)
+        };
+        for (run, want) in [
+            ("/5 << >> /6 0", (false, false, Composer::SingleLine)),
+            ("/5 << /21 true /26 true /29 true >> /6 0", (true, true, Composer::EveryLine)),
+            ("/5 << >> /6 1", (true, false, Composer::EveryLine)),
+            ("/5 << /21 false /29 false >> /6 1", (false, false, Composer::SingleLine)),
+            ("/5 << /21 1 /26 /nil /29 0 >> /6 1", (true, false, Composer::EveryLine)),
+        ] {
+            assert_eq!(settings(&texts, run), want, "{run}");
+        }
+        let bare = with_para_sheets("", &[("Normal", "/5 << >>")], "/0 0");
+        assert_eq!(settings(&bare, "/5 << >> /6 0"), (false, false, Composer::EveryLine));
+        let styles = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0);
+        let quote = styles.iter().find(|s| s.name == "Quote").unwrap();
+        assert_eq!((&quote.attrs["roman_hanging"], &quote.attrs["composer"]), (&json!(true), &json!("everyLine")));
+        assert!(!quote.attrs.contains_key("kurikaeshi_moji_shori"));
     }
 
     /// Key 30 holds the paragraph's tab stops: their positions (key 0), sorted, and alignments (key
@@ -6307,10 +6395,25 @@ mod tests {
         s.frames = vec![FrameKind::Area(vec![], AreaFrame::default(), NO_MATRIX)];
         assert!(s.fit_last_lines(&mut t));
         assert_eq!(vectorcraft_text::layout(db, &t).lines.len(), 3);
-        // A story threaded through two frames: its lines are the first frame's alone.
-        let mut t = area(third.baseline - 20.0 + third.descent / 2.0);
+        // A story threaded through two frames, whose layout doesn't say which characters its lines hold.
+        let short = third.baseline - 20.0 + third.descent / 2.0;
+        let mut t = area(short);
         s.frames.push(FrameKind::Area(vec![], AreaFrame::default(), NO_MATRIX));
         assert!(!s.fit_last_lines(&mut t));
+        // When it does, its lines are the first frame's: that grows by a descent for the third.
+        s.laid_out = vec![(4, false), (8, false), (14, false)];
+        assert!(s.fit_last_lines(&mut t));
+        assert_eq!(vectorcraft_text::layout(db, &t).lines.len(), 3);
+        // As many lines as the file's, but the last of them has text the file has in the next frame.
+        let mut t = area(short);
+        s.laid_out = vec![(2, false), (4, false), (8, false)];
+        assert!(!s.fit_last_lines(&mut t));
+        assert_eq!(t.kind, area(short).kind);
+        // The file's first frame has two lines, and the third flows on into the next frame.
+        let mut t = area(short);
+        s.laid_out.truncate(2);
+        assert!(!s.fit_last_lines(&mut t));
+        assert_eq!(t.kind, area(short).kind);
     }
 
     /// #2769: the file sets three lines in a frame that is more than a descent too short for them
@@ -6352,9 +6455,11 @@ mod tests {
         let mut t = area(full + 5.0);
         assert!(!s.fit_last_lines(&mut t));
         assert_eq!(t.kind, area(full + 5.0).kind);
-        // So does the first frame of a story threaded through two: its lines are both frames'.
+        // So does the first frame of a story threaded through two: a descent more isn't enough for its
+        // third line, and the search for more would take text from the next frame.
         let mut threaded = one_frame(&[0.0, 15.6, 31.2]);
         threaded.frames.push(FrameKind::Area(vec![], AreaFrame::default(), NO_MATRIX));
+        threaded.laid_out = vec![(4, false), (8, false), (14, false)];
         let mut t = area(short);
         assert!(!threaded.fit_last_lines(&mut t));
         assert_eq!(t.kind, area(short).kind);
@@ -6392,6 +6497,24 @@ mod tests {
         let (placed, at, fb) = first(&s);
         assert!(placed && fb == vectorcraft_doc::FirstBaseline::Fixed, "{fb:?}");
         assert!(at.is_some_and(|y| (y - (own - 3.0)).abs() < 1e-6), "{at:?} for {}", own - 3.0);
+    }
+
+    /// The file sets a word at the top of a round frame, higher than a whole line has room there, and
+    /// the four after it on the next line: the first baseline goes where the file has it, and the
+    /// lines the file laid out are kept.
+    #[test]
+    fn a_round_frame_s_first_line_goes_to_its_top_as_the_file_lays_it_out() {
+        let (template, to_doc) = ((CANVAS_CENTRE, -CANVAS_CENTRE), Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]));
+        let mut s = story("nnn nnn nnn nnn nnn\r", &[-90.7, -75.1], &Para::default());
+        s.frames = vec![FrameKind::Area(circle(), AreaFrame::default(), NO_MATRIX)];
+        s.laid_out = vec![(4, false), (20, false)];
+        let mut node = s.node(NodeId(0), 0, template, to_doc).unwrap();
+        assert!(s.place_first_line(&mut node, 0, template, to_doc));
+        let NodeKind::Text(t) = node.kind else { panic!("area type") };
+        assert_eq!(t.area.first_baseline, vectorcraft_doc::FirstBaseline::Fixed);
+        let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+        let lines: Vec<(usize, i64)> = laid.lines.iter().map(|l| (l.end, (l.baseline * 10.0).round() as i64)).collect();
+        assert_eq!(lines, [(4, -907), (19, -751)]);
     }
 
     #[test]

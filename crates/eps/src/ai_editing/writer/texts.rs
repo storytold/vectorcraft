@@ -26,9 +26,9 @@ use kurbo::{ParamCurveArclen, PathSeg};
 use vectorcraft_color::{Color, GradientPaint, Paint};
 use vectorcraft_doc::text::MAX_AKI;
 use vectorcraft_doc::{
-    AreaOptions, Burasagari, CharPosition, CharStyle, ColorMode, DocSetup, Document, FirstBaseline, HyphenationOptions, JustificationOptions,
-    Justify, Kinsoku, KinsokuShoriType, LineCap, LineJoin, Mojikumi, Node, NodeId, NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect,
-    ScriptMetrics, TabAlign, TabStop, TextKind, TextObject, TextRun, VerticalAlign,
+    AreaOptions, Burasagari, CharPosition, CharStyle, ColorMode, Composer, DocSetup, Document, FirstBaseline, HyphenationOptions,
+    JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LineCap, LineJoin, Mojikumi, Node, NodeId, NodeKind, ParaDirection, ParaStyle,
+    PathAlign, PathEffect, ScriptMetrics, TabAlign, TabStop, TextKind, TextObject, TextRun, VerticalAlign,
 };
 
 use super::paints::writable_gradient;
@@ -47,7 +47,7 @@ use para_sheets::ParaSheets;
 use sheets::{Sheets, StyleScales, same};
 
 /// What the text document holds of type, and what it leaves out.
-pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning, language, horizontal and vertical scale, solid, pattern or gradient fill and its overprint, solid, pattern or gradient stroke and its weight, cap, join, miter limit and overprint, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation, justification spacing and auto leading, tab stops, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, built-in Mojikumi set, character and paragraph styles, type on a path's effect, alignment and its spacing where the path bends one way, and values of these past the limits of the editing data (for example too many tab stops in a paragraph or in the document, too many runs of kerning in a story, the kerning, language, hyphenation, justification, tab stops and Mojikumi set of type in a document too large to hold them, underline, kerning before a line's first character, languages the editing data has no number for, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, tab leaders, decimal tabs aligned on a character other than a period, single word justification, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, type on a path's spacing other than above 0 at Baseline or below 0 at Ascender alignment, with an effect other than Rainbow, in vertical type, where the path is straight or bends both ways, or on a large canvas where a whole number would move it by more than a quarter of a point, and an end bracket at the very end of an open path) are left out of the editing data for other apps";
+pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning, language, horizontal and vertical scale, solid, pattern or gradient fill and its overprint, solid, pattern or gradient stroke and its weight, cap, join, miter limit and overprint, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation, justification spacing and auto leading, tab stops, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, Kurikaeshi Moji Shori, Roman Hanging Punctuation, the Single-line or Every-line Composer, built-in Mojikumi set, character and paragraph styles, type on a path's effect, alignment and its spacing where the path bends one way, and values of these past the limits of the editing data (for example too many tab stops in a paragraph or in the document, too many runs of kerning in a story, the kerning, language, hyphenation, justification, tab stops and Mojikumi set of type in a document too large to hold them, underline, kerning before a line's first character, languages the editing data has no number for, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, tab leaders, decimal tabs aligned on a character other than a period, single word justification, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, type on a path's spacing other than above 0 at Baseline or below 0 at Ascender alignment, with an effect other than Rainbow, in vertical type, where the path is straight or bends both ways, or on a large canvas where a whole number would move it by more than a quarter of a point, and an end bracket at the very end of an open path) are left out of the editing data for other apps";
 
 /// The version of the text document's form (`/98 << /0 n >>`), as the newest files users sent have it.
 const STREAM_VERSION: u32 = 14;
@@ -1293,6 +1293,10 @@ fn held_para(p: &ParaStyle, hangul: bool, style_name: Option<String>, scale: f64
         kinsoku_type: p.kinsoku_type,
         burasagari: p.burasagari,
         bunri_kinshi: p.bunri_kinshi,
+        roman_hanging: p.roman_hanging,
+        kurikaeshi_moji_shori: p.kurikaeshi_moji_shori,
+        // Whether it breaks one line at a time is held, not the Standard or Balanced form.
+        composer: if p.composer.is_single_line() { Composer::SingleLine } else { Composer::EveryLine },
         // The text document has no Korean Line Break Anywhere: it reads back off, which
         // changes only the lines of a paragraph with Hangul in it.
         korean_line_break_anywhere: p.korean_line_break_anywhere && !hangul,
@@ -2180,7 +2184,11 @@ impl TextDoc {
         }
         d.extend([
             (9, V::Bool(p.hyphenate)),
+            (21, V::Bool(p.roman_hanging)),
             (23, V::Bool(p.bunri_kinshi)),
+            (26, V::Bool(p.kurikaeshi_moji_shori)),
+            // The Every-line Composer, and the Balanced ones with it.
+            (29, V::Bool(!p.composer.is_single_line())),
             (
                 24,
                 V::Int(match p.burasagari {

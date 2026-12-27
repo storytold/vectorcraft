@@ -2201,9 +2201,9 @@ fn a_repeated_frame_keeps_the_fonts_of_its_first_thread() {
     assert_eq!(imported_frame(&doc, c).file_fonts_in_use(), [later]);
 }
 
-/// Area type that keeps the lines its file laid it out in, broken line by line there: opening it
-/// settles on the Single-line Composer, saving and opening it again keeps its lines, and typing in
-/// its last line leaves the lines above alone.
+/// Area type that keeps the lines its file laid it out in, in the Single-line Composer: saving and
+/// opening it again keeps its lines and its composer, and typing in its last line leaves the lines
+/// above alone.
 #[test]
 fn area_type_from_a_file_keeps_its_lines_through_saving_and_an_edit() {
     use vectorcraft_doc::{Composer, TextKind, TextObject};
@@ -2218,9 +2218,13 @@ fn area_type_from_a_file_keeps_its_lines_through_saving_and_an_edit() {
         t.para.composer = composer;
         t
     };
+    // At a width where the Every-line Composer, which new type has, breaks other lines.
     let (mut t, lines) = (150..260)
-        .map(|w| (made(f64::from(w), Composer::EveryLine), ends(&made(f64::from(w), Composer::SingleLine))))
-        .find(|(t, single)| ends(t) != *single)
+        .find_map(|w| {
+            let t = made(f64::from(w), Composer::SingleLine);
+            let lines = ends(&t);
+            (lines != ends(&made(f64::from(w), Composer::EveryLine))).then_some((t, lines))
+        })
         .expect("a width the composers differ at");
     t.keep_source_lines(lines.clone(), vec![]);
     let mut doc = Document::new(400.0, 500.0);
