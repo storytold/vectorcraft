@@ -405,12 +405,17 @@ impl Builder {
         if stops.len() == 2 {
             stops[0].midpoint = midpoint;
         }
-        let start = m * Point::new(mask.ends[0].x, mask.ends[0].y);
-        let end = m * Point::new(mask.ends[1].x, mask.ends[1].y);
-        if !start.is_finite() || !end.is_finite() || (end - start).hypot() <= 1e-9 || (end - start).hypot() > crate::MAX_COORD * 4.0 {
+        let mut geom = GradientGeom {
+            start: Point::new(mask.ends[0].x, mask.ends[0].y),
+            end: Point::new(mask.ends[1].x, mask.ends[1].y),
+            aspect: 1.0,
+            focal: None,
+        };
+        geom.transform(m, GradientKind::Linear);
+        let length = (geom.end - geom.start).hypot();
+        if !geom.start.is_finite() || !geom.end.is_finite() || length <= 1e-9 || length > crate::MAX_COORD * 4.0 {
             return None;
         }
-        let geom = GradientGeom { start, end, aspect: 1.0, focal: None };
         let mut paint = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
         paint.geom = Some(geom);
         paint.angle = geom.angle_deg();
