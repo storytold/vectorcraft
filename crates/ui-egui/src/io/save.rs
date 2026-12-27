@@ -1429,7 +1429,7 @@ pub(crate) fn write_asking<T>(
 pub(crate) fn write_asking_for_source<T>(
     app: &mut VectorcraftApp,
     path: String,
-    source: Option<(String, Vec<String>)>,
+    source: Option<fileio::LossySource>,
     mut write: impl FnMut(&mut VectorcraftApp, &str) -> Result<T, String> + 'static,
     then: impl FnOnce(&mut VectorcraftApp, String, T) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
@@ -1449,7 +1449,7 @@ pub(crate) fn write_asking_for_source<T>(
 }
 
 /// Refuses to overwrite the source file when reading it left content out.
-pub(super) fn check_source_overwrite(source: Option<&(String, Vec<String>)>, path: &str) -> Result<(), String> {
+pub(super) fn check_source_overwrite(source: Option<&fileio::LossySource>, path: &str) -> Result<(), String> {
     if let Some(losses) = source.and_then(|source| fileio::source_overwrite_losses(source, path)) {
         return Err(lossy_overwrite_error(path, losses));
     }
