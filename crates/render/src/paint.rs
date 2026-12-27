@@ -1239,6 +1239,23 @@ mod tests {
         assert!(again(100 * 12).unwrap().is_some());
     }
 
+    /// The inks of a 16-bit CMYK image in several strips take 8 bytes a pixel to read. Reading them
+    /// again needs that room too, also when the image itself is already drawn.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn the_inks_of_a_deep_cmyk_image_in_strips_need_room_when_read_again() {
+        use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, TiffCompression, encode};
+        // PackBits gives each row a strip.
+        let options = EncodeOptions { tiff_compression: TiffCompression::PackBits, ..Default::default() };
+        let image = Image::from_u16(100, 4, ChannelLayout::Cmyk, &[9_421, 50_387, 31_744, 61_153].repeat(400)).unwrap();
+        let blob = ImageBlob::new("image/tiff", encode(&image, Format::Tiff, &options).unwrap());
+        assert_eq!(blob.inks_memory(), Some(400 * 8));
+        let (key, _) = with_decode_room(400 * 8, || crate::blobs::blob_pixmap(&blob, false)).unwrap();
+        let again = |room| with_decode_room(room, || crate::ink::sized_key_inks(&key, Some(&blob), (100, 4), &key));
+        assert!(again(400 * 8 - 1).is_err());
+        assert!(again(400 * 8).unwrap().is_some());
+    }
+
     /// An image counts as its decoded samples when they take more than its RGBA: 8 bytes a pixel at
     /// 16 bits a sample. Without room for them it isn't noted as one that can't be read.
     #[test]
