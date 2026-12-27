@@ -69,7 +69,7 @@ pub(crate) use envelope::{MAX_DASH_CHECKS, MAX_MOVE_CHECKS};
 #[cfg(test)]
 pub(crate) use frames::TEXT_FRAME_SCANS;
 pub(crate) use frames::text_frames;
-pub use image_look::image_draws_as;
+pub use image_look::{blurs_follow, checks_needed as image_checks, image_draws_as};
 pub use mesh::{MAX_LINK_BYTES as MAX_MESH_LINK_BYTES, MAX_SIDE as MAX_MESH_SIDE, links_swatch as mesh_links_swatch, mesh_reads};
 pub(crate) use obj::SWATCH_NAMES_SHORTENED;
 pub use obj::{NameEncoding, Names, short_swatch_name};

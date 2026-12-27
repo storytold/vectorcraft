@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
+use std::sync::Arc;
 
 use craft_geom::Affine;
 use vectorcraft_color::{Color, Paint};
@@ -12,6 +13,7 @@ use vectorcraft_eps_read::ai_editing::{DYNAMIC_KEY, MAX_OVERRIDES_BYTES, OVERRID
 
 use super::copies::{SHORT_TEXT, long_text};
 use super::gradient_art::holds_gradient_art;
+use super::styles::members;
 use super::{MAX_NEST, Writer, Xy};
 use crate::ai_editing::AiVersion;
 use crate::import::MAX_SYMBOLS;
@@ -244,13 +246,43 @@ fn serialized(overrides: &[SymbolOverride], most: usize) -> Option<Vec<u8>> {
     Some(json.bytes)
 }
 
+/// Does type `n` of a symbol's art have fills, strokes or effects of its own that its definition holds
+/// as outlines: is it not among `typed`, the type written there as type with an art style?
+fn outlined_type(n: &Node, typed: Option<&HashSet<NodeId>>) -> bool {
+    !super::texts::plain(n) && typed.is_none_or(|typed| !typed.contains(&n.id))
+}
+
+/// Whether the changes `overrides` to a symbol's art `live` change the same parts of `art`, what baking
+/// left of it for the symbol's definition. Where baking made art of a part, such as outlines of type in
+/// a group with a Warp, a new fill or stroke would paint over that art, and a path past the part names
+/// an object in it. A path through a container that baking gave other members names another object.
+pub(super) fn names_same_parts(live: &Node, art: &Node, overrides: &[SymbolOverride]) -> bool {
+    overrides.iter().filter(|o| !o.is_empty()).all(|o| {
+        let (mut live, mut art) = (live, art);
+        for &i in o.path.iter().take(vectorcraft_doc::symbol_overrides::MAX_PATH_DEPTH) {
+            let (before, after) = match (members(live), members(art)) {
+                (None, None) => break,
+                (Some(before), Some(after)) if before.len() == after.len() && live.clips() == art.clips() => (before, after),
+                _ => return false,
+            };
+            let (Some(next), Some(made)) = (before.get(i as usize), after.get(i as usize)) else { break };
+            (live, art) = (next, made);
+        }
+        let shape = |n: &Node| matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+        let same = std::mem::discriminant(&live.kind) == std::mem::discriminant(&art.kind) || (shape(live) && shape(art));
+        same || (o.fill.is_none() && o.stroke.is_none())
+    })
+}
+
 /// The paths of the changes `overrides` to `art` that name another place once a clipping path is
 /// written first, each with the index of its change, or `None` when the targets of the changes don't
 /// remain safe after import. `held`: symbol space → the art as its definition holds it
-/// ([`symbol_guides::definition_xf`]). `version`: the data's.
+/// ([`symbol_guides::definition_xf`]). `typed`: the type that the definition holds as type with an art
+/// style ([`Writer::keep_definition_type`]). `version`: the data's.
 fn changes_kept(
     art: &Node,
     overrides: &[SymbolOverride],
+    typed: Option<&HashSet<NodeId>>,
     omissions: &mut HashMap<*const Node, OmissionFacts>,
     held: Affine,
     version: AiVersion,
@@ -277,13 +309,13 @@ fn changes_kept(
                 return None;
             }
         }
-        // Type with fills, strokes or effects of its object's own is a group of its outlines, which a
-        // new fill or stroke would paint over, and a path past it names an object in the group. A
-        // stroke that type is given must keep its weight.
+        // Type with fills, strokes or effects of its object's own is a group of its outlines where it
+        // has no art style, which a new fill or stroke would paint over, and a path past it names an
+        // object in the group. A stroke that type is given must keep its weight.
         if let NodeKind::Text(t) = &n.kind
             && !o.is_empty()
         {
-            let grouped = !super::texts::plain(n);
+            let grouped = outlined_type(n, typed);
             let repainted = o.fill.is_some() || o.stroke.is_some() || vectorcraft_doc::symbol_overrides::part(art, &o.path).is_none();
             let stroked = o.stroke.as_ref().is_some_and(|p| !p.is_none());
             if (grouped && repainted) || (stroked && !super::texts::keeps_given_stroke(t, held)) {
@@ -520,8 +552,22 @@ impl Writer<'_> {
         let (inner, fixed) = self.scale_held(symbol, 0, &mut HashMap::new());
         self.scale_kept(symbol, xf, inner, fixed)
             && (overrides.is_empty()
-                || (serialized(overrides, MAX_OVERRIDES_BYTES).is_some()
-                    && changes_kept(&sym.art, overrides, &mut self.symbol_omissions, to_held, self.version).is_some()))
+                || (serialized(overrides, MAX_OVERRIDES_BYTES).is_some() && self.changes_moved(sym, overrides, to_held).is_some()))
+    }
+
+    /// The art of symbol `sym` as it is before baking makes outlines of its type
+    /// ([`Self::unbaked_art`]), whose parts the changes `overrides` name, with what [`changes_kept`]
+    /// gives for them there. `None` when they aren't kept, or change parts that baking made other art
+    /// of ([`names_same_parts`]).
+    fn changes_moved(&mut self, sym: &Symbol, overrides: &[SymbolOverride], to_held: Affine) -> Option<(Arc<Node>, Vec<(usize, Vec<u32>)>)> {
+        let (art, _) = self.unbaked_art(&sym.name, &sym.art);
+        let live = self.live.symbols.iter().find(|s| s.name == sym.name);
+        if live.is_some_and(|live| !names_same_parts(&live.art, &art, overrides)) {
+            return None;
+        }
+        let typed = self.symbol_type.get(&sym.name);
+        let moved = changes_kept(&art, overrides, typed, &mut self.symbol_omissions, to_held, self.version)?;
+        Some((art, moved))
     }
 
     /// The most that instances in the art of `symbol` scale the art of theirs, as
@@ -572,7 +618,7 @@ impl Writer<'_> {
     }
 
     /// Whether the texts that live instance `id` of symbol `sym` is written with are kept: the symbol's
-    /// name and the instance's changes `overrides` ([`serialized`], [`changes_kept`]), which go in
+    /// name and the instance's changes `overrides` ([`serialized`], [`Self::changes_moved`]), which go in
     /// [`Self::instance_entries`] as the symbol's definition holds the art ([`changes_held`]). In a copy
     /// of art they must fit in the room for copies ([`Self::text_room`]), where they are then charged
     /// ([`long_text`]).
@@ -589,11 +635,9 @@ impl Writer<'_> {
             let mut json = serialized(overrides, most);
             if json.is_some() {
                 let to_held = self.definition_xf(&sym.name);
-                let Some(moved) = changes_kept(&sym.art, overrides, &mut self.symbol_omissions, to_held, self.version) else {
-                    return false;
-                };
+                let Some((art, moved)) = self.changes_moved(sym, overrides, to_held) else { return false };
                 // Changes past the limit aren't copied to place their gradients.
-                let mut held = changes_held(&sym.art, overrides, to_held);
+                let mut held = changes_held(&art, overrides, to_held);
                 for (at, path) in moved {
                     if let Some(o) = held.to_mut().get_mut(at) {
                         o.path = path;
@@ -896,7 +940,9 @@ impl Writer<'_> {
         let art_start = super::Charges { depth_refusals: before.depth_refusals, ..self.charges() };
         let (bound, assets) = (self.bound.len(), self.asset_order.len());
         let (texts, typed) = (self.texts.written(), self.typed_definitions);
+        let type_around = std::mem::take(&mut self.definition_type);
         if !self.take_objects(1) {
+            self.definition_type = type_around;
             self.defining_symbols.pop();
             let short = self.shortfall(art_start, short);
             self.short_symbols.insert(name.to_string(), short);
@@ -925,7 +971,7 @@ impl Writer<'_> {
             std::mem::take(&mut self.wrote_pattern),
             (std::mem::take(&mut self.wrote_fixed), std::mem::replace(&mut self.inner_scale, 1.0)),
             (std::mem::take(&mut self.wrote_gradient_art), std::mem::take(&mut self.wrote_freeform)),
-            // The art's masks' objects are written with their art styles, those of no other art.
+            // The art's type and its masks' objects are written with their art styles, those of no other art.
             (std::mem::replace(&mut self.styled, self.symbol_styled.get(name).cloned().unwrap_or_default()), self.mask_level.take()),
             // The styles that hold its type's patterns place them in this art's space.
             std::mem::take(&mut self.texts.links),
@@ -975,14 +1021,13 @@ impl Writer<'_> {
             &shown
         };
         // A definition holds a group: art of another kind, and a plain group of one object (which
-        // the reader takes for that group), are written in one.
+        // the reader takes for that group), are written in one, and so is type written with an art
+        // style ([`Self::wrapped_symbol_art`]).
         let wrap = !matches!(root.kind, NodeKind::Group { clip: false, .. }) || crate::import::symbol_art_member(root).is_some();
         let nest = std::mem::replace(&mut self.nest, 1);
         let pattern_depth = std::mem::take(&mut self.pattern_depth);
         let rebound = std::mem::take(&mut self.on_path.rebound);
-        if wrap {
-            self.line("u");
-            self.node(root);
+        if self.wrapped_symbol_art(root, wrap) {
             if self.symbols_live && self.wrote_pattern {
                 let _ = writeln!(entries, "%_1 /Int ({PATTERN_SPACE_KEY}) ,");
             }
@@ -999,6 +1044,8 @@ impl Writer<'_> {
         // Objects the writing doesn't pass through one by one (clipping paths, a clipping group's
         // own path) count as well.
         vectorcraft_doc::swatches::walk_with_masks(&sym.art, &mut |m| self.wrote_fixed |= redrawn(m));
+        // Type that baking makes outlines of has its effects at their own size in each instance.
+        self.wrote_fixed |= self.unbaked_type.contains_key(name);
         let (pattern, fixed, gradient_art, freeform) = (self.wrote_pattern, self.wrote_fixed || uncut, self.wrote_gradient_art, self.wrote_freeform);
         let scale = self.inner_scale;
         let art;
@@ -1020,6 +1067,7 @@ impl Writer<'_> {
         self.doc = page_doc;
         (self.in_look, self.drawn, self.pattern_mask_art, self.copied) = placed_in;
         let art = std::mem::replace(&mut self.body, art);
+        let own_type = std::mem::replace(&mut self.definition_type, type_around);
         self.defining_symbols.pop();
         if self.left_out_since(art_start) {
             self.give_back(art_start, &art);
@@ -1050,6 +1098,7 @@ impl Writer<'_> {
         let ae = if self.version.number().is_some() { "" } else { "0 Ae\n" };
         let text = format!("%AI14_BeginSymbol\n{}\n0 A\n0 Xw\n{ae}{art}%AI10_EndSymbol\n", ps::bytes(name.as_bytes()));
         self.defined_symbols.insert(name.to_string());
+        self.keep_definition_type(name, &sym.art, own_type);
         self.typed_definitions += usize::from(self.texts.added_since(texts));
         self.symbol_defs.push(text);
         true

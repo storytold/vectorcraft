@@ -1125,6 +1125,14 @@ impl WarpedType {
         !self.envelopes.is_empty()
     }
 
+    /// The art these keep beside the document's: the drawn looks of warped type, the slots of type with
+    /// dashes aligned to corners, the drawn looks of objects in opacity masks, and the parts of the
+    /// envelopes of type.
+    pub(crate) fn art(&self) -> impl Iterator<Item = &Node> {
+        let looks = self.looks.iter().map(|l| &l.look).chain(self.dashed.iter().map(|d| &*d.styled)).chain(self.masked.values());
+        looks.chain(self.envelopes.iter().flat_map(|e| e.before.iter().chain(&e.inner)))
+    }
+
     /// These, for layers `compared` with a page. Layers that aren't leave the envelopes of type
     /// their drawn art and their hidden type, with the note ([`TYPE_DRAWN`]) added to `notes`: a
     /// live envelope opens only where the page chooses it. Unless [`Self::open_alone`] names some:
@@ -1155,6 +1163,13 @@ impl WarpedType {
     /// How many envelopes of type wait for their type.
     pub(crate) fn envelope_count(&self) -> usize {
         self.envelopes.len()
+    }
+
+    /// The art that goes into the layers only once the type is laid out: what the envelopes of type
+    /// are made of, and the saved looks of the type read with a Warp.
+    pub(crate) fn waiting_art(&mut self) -> impl Iterator<Item = &mut Node> {
+        let envelopes = self.envelopes.iter_mut().flat_map(|e| e.before.iter_mut().chain(&mut e.inner));
+        envelopes.chain(self.looks.iter_mut().map(|l| &mut l.look))
     }
 
     /// Make each envelope of type live where it draws as its drawn art, its contents' text slots

@@ -50,6 +50,7 @@ mod plan;
 mod slots;
 mod stored_wrap;
 mod symbol_type;
+mod symbols_left_out;
 
 #[cfg(test)]
 pub(super) use build::placed_documents;
@@ -57,8 +58,8 @@ pub(super) use build::placed_documents;
 use build::{Frame, MADE, prune_unseen};
 pub use build::{MAX_WRAP_WORK, scale_art, scale_blend_distances, scale_document};
 #[cfg(test)]
-pub(crate) use build::{READ_AFRESH, StepsRead, ready_blends};
-pub(crate) use build::{keep_steps_in_symbols, place_instances_by, put_back_in_symbols, scale_read_symbols};
+pub(crate) use build::{READ_AFRESH, StepsRead, ready_blends, waiting_art};
+pub(crate) use build::{data_effect_scaling, keep_steps_in_symbols, place_instances_by, put_back_in_symbols, scale_read_symbols};
 #[cfg(test)]
 use compare::{
     MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE, PageView, Shares, compare, compared, comparison_render, comparison_samples, differ, differ_in_colour,

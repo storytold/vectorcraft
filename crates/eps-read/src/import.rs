@@ -136,6 +136,7 @@ pub use ai::{HYPHENATION_LANGUAGES, MAX_LEGACY_SIZE, MAX_LEGACY_STORY_TABS, MAX_
 pub use ai::{LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, STYLES_UNREAD};
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::{MAX_BRUSH_CHECKS, PAINTED_VISITS, use_test_draw_work, use_test_look_comparisons};
+pub use ai::{blurs_follow, image_checks};
 pub use ate::{
     MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_KERN_RUNS, MAX_PARA_STYLE_TABS, MAX_SEGMENTS, MAX_SHEETS as MAX_TEXT_SHEETS, MAX_SPACING_NUMBER,
     MAX_STORY, MAX_STYLE_NAME_BYTES, MAX_TAB_POSITION, MAX_TABS, MAX_VALUES as MAX_TEXT_VALUES, NORMAL_CHAR_STYLE, NORMAL_PARA_STYLE, STRAIGHT_TURN,
@@ -148,7 +149,7 @@ pub use native::{
     decode_ai_private, is_loss, is_page_picture, layered_ai, layered_ai_from, layered_ai_with_mismatch, page_picture_key,
 };
 pub use native::{MAX_TEXT, MAX_WRAP_WORK, scale_art, scale_blend_distances, scale_document};
-pub(crate) use native::{keep_steps_in_symbols, place_instances_by, put_back_in_symbols, scale_read_symbols};
+pub(crate) use native::{data_effect_scaling, keep_steps_in_symbols, place_instances_by, put_back_in_symbols, scale_read_symbols};
 pub use predefined_cmap::{JAPANESE, composite_font, japanese_code, with_selectors};
 pub(crate) use text::document_font;
 pub use text::{document_font_kept, postscript_face, postscript_form, postscript_word};
@@ -371,6 +372,7 @@ fn read_checked(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncodi
     // The PostScript reader can fall back to the page or preview when the editing data fails.
     vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
     let mut r = read?;
+    text::drop_unshown_note(&mut r.warnings);
     r.document.limit_depth_noting(&mut r.warnings);
     r.warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut r.document));
     // The fonts of the document's type, whether it came from the page or from an editing copy: none

@@ -32,7 +32,7 @@ use vectorcraft_color::Paint;
 use vectorcraft_doc::live::{EnvelopeKind, with_copy_room_of, without_copies};
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Document, FillLayer, LinkInfo, Node, NodeId, NodeKind, PatternDef, StrokeLayer, SymbolBoxes, TextKind};
-use vectorcraft_effects::{BakedCopies, written_anchors};
+use vectorcraft_effects::{BakedCopies, with_copied_anchor_limit, written_anchors};
 
 use super::images::placed_folder;
 use super::texts::TextMark;
@@ -759,6 +759,35 @@ impl Writer<'_> {
         }
     }
 
+    /// Type `n`, as an instance on the layers places it, as baking leaves it; `None` when baking doesn't
+    /// change it. The copies that its Transforms make count as made. When they don't fit in the room for
+    /// copies, the type is baked without them, with a warning, and the whole room counts as made. Type
+    /// of the same id is baked without copies from then on ([`Self::uncopied_type`]).
+    pub(super) fn baked_type(&mut self, n: &Node) -> Option<Node> {
+        let room = if self.uncopied_type.contains(&n.id) { 0 } else { self.copied_anchor_room().min(self.made_room()) };
+        let doc = self.scratch_doc();
+        let (baked, copies) = with_copied_anchor_limit(room, || vectorcraft_effects::bake_art(doc, n));
+        let made = if copies.left_out { room.max(copies.anchors) } else { copies.anchors };
+        self.made_anchors = self.made_anchors.saturating_add(made);
+        if copies.left_out {
+            // The type itself is written, so the copy of art it is in lacks nothing.
+            self.uncopied_type.insert(n.id);
+            self.warn(OBJECT_LIMIT);
+        }
+        baked
+    }
+
+    /// A copy of the document without its layers, in which art is baked and from which copies of objects
+    /// take ids that no object of the document has.
+    pub(super) fn scratch_doc(&mut self) -> &mut Document {
+        let doc = self.doc;
+        self.scratch.get_or_insert_with(|| {
+            let mut copy = doc.clone();
+            copy.layers.clear();
+            copy
+        })
+    }
+
     /// What `expand` makes of a live object, of which `art` is the art, and the anchors that the copies
     /// in it hold, the art of symbol instances aside: the difference to the art it makes without
     /// copies. When they don't fit, the art is that without copies, and the anchors made for nothing,
@@ -808,20 +837,24 @@ impl Writer<'_> {
     }
 
     /// Art is left out at a limit, with a warning: that on the anchors of copies (`anchors`), or that
-    /// on objects.
+    /// on objects. One object counts as missing when the number needed is unknown.
     pub(super) fn leave_out(&mut self, anchors: bool) {
         self.warn(OBJECT_LIMIT);
         self.left_out += 1;
+        self.objects_left_out = self.objects_left_out.saturating_add(1);
         self.left_out_anchors += usize::from(anchors);
         self.missing_anchors += usize::from(anchors);
     }
 
-    /// The art written since `c` was taken out, and something else is written in its place: what was
-    /// left out of it isn't missing from the art it is in ([`Writer::replaced`]) or from the copy
-    /// ([`Writer::missing_anchors`]).
+    /// Something else is written in place of the art taken out since `c`. Art left out of the first
+    /// attempt no longer counts as missing from its parent ([`Writer::replaced`]) or from the copy
+    /// ([`Writer::missing_anchors`]). Its objects and image data no longer count as missing
+    /// ([`Writer::objects_left_out`], [`Writer::image_bytes_left_out`]).
     pub(super) fn replaced_since(&mut self, c: Charges) {
         self.replaced = c.replaced + (self.left_out - c.left_out);
         self.missing_anchors = c.missing_anchors;
+        self.objects_left_out = c.objects_left_out;
+        self.image_bytes_left_out = c.image_bytes_left_out;
     }
 
     /// The art written since `c` was taken out, and is written again another way: none of it counts as

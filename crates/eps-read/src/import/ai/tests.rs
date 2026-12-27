@@ -20480,7 +20480,8 @@ fn ready_blends(s: &mut Structure, k: f64, own_size: bool) {
         eps: &mut s.placed_eps,
         elsewhere: &mut s.placed_elsewhere,
     };
-    crate::import::native::ready_blends(&mut s.doc, &mut s.typed_blends, steps, k, own_size, &mut s.warnings);
+    let waiting = crate::import::native::waiting_art(&mut s.warped_type, &mut s.envelopes_drawn);
+    crate::import::native::ready_blends(&mut s.doc, &mut s.typed_blends, waiting, steps, k, own_size, &mut s.warnings);
 }
 
 /// On a large canvas (`%AI24_LargeCanvasScale: 10`), a record's distance is at the art's written
@@ -20650,6 +20651,171 @@ fn blends_and_steps(n: &Node) -> (usize, usize) {
 const BOARD_100: &str = "%_/Document :\n%_/Dictionary :\n%_/Array :\n\
     %_/Dictionary :\n%_0 100 /RealPointRelToROrigin\n%_ (PositionPoint1) ,\n%_100 0 /RealPointRelToROrigin\n%_ (PositionPoint2) ,\n%_; ,\n\
     %_; (ArtboardArray) ,\n%_; /NotRecorded ,\n%_;\n";
+
+/// Ready `s`'s blends for layers drawn `k` times as large, those of the art outside its layers too,
+/// as the import does: what [`blends_and_steps`] finds in that art, and how many notes say that a
+/// blend is its drawn steps.
+fn readied_outside_the_layers(s: &mut super::Structure, k: f64) -> ((usize, usize), usize) {
+    use crate::import::native::waiting_art;
+    ready_blends(s, k, false);
+    let found = waiting_art(&mut s.warped_type, &mut s.envelopes_drawn).map(|n| blends_and_steps(n));
+    let found = found.fold((0, 0), |sum, n| (sum.0 + n.0, sum.1 + n.1));
+    (found, s.warnings.iter().filter(|w| *w == super::blend::DRAWN).count())
+}
+
+/// A blend in the contents of an envelope of type, in a group there or not, with Edit Contents on or
+/// off, is held to the size the layers are drawn at as those in the layers are, while the envelope
+/// waits for its type: the steps the file draws, with one note, where it would make more of them,
+/// and live where it makes as many.
+#[test]
+fn a_blend_in_an_envelope_of_type_is_live_where_its_steps_stay_as_many() {
+    let straight = "%_10 50 m\n%_110 50 L\n";
+    let spaced = blend_file(straight, [Some("A"), Some("B")], &blend_record_spaced(&['A', 'B'], 2, 25.0, 3));
+    let smooth = blend_record_spaced(&['A', 'B'], 0, 4.0, 160);
+    let near = blend_file_apart("%_10 50 m\n%_30 50 L\n", [Some("A"), Some("B")], &smooth, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 20.0, 160);
+    let (mesh, _, drawn) = flat_mesh();
+    for (what, blend, same) in
+        [("as many steps", &spaced, true), ("more steps", &near, false), ("more steps in a group", &format!("u\n{near}U\n"), false)]
+    {
+        for (editing, k) in [(false, 1.0), (false, 10.0), (true, 1.0), (true, 10.0)] {
+            let what = format!("{what}, Edit Contents {editing}, {k} times as large");
+            let mut s = read_ok(&layer(&mesh_envelope(&mesh, editing, &format!("{}{blend}", slot_object(0)), &drawn)));
+            assert_eq!(s.warped_type.envelope_count(), 1, "{what}: {:?}", s.warnings);
+            let back = k != 1.0 && !same;
+            let want = if back { ((0, 1), 1) } else { ((1, 0), 0) };
+            assert_eq!(readied_outside_the_layers(&mut s, k), want, "{what}: {:?}", s.warnings);
+        }
+    }
+}
+
+/// Type (story 0) with the style `Warped` ([`crate::import::tests_native::warped_style`]), its drawn
+/// look a group that holds `look`.
+fn warped_type_drawn_as(look: &str) -> String {
+    format!("u\n{look}U\n9 () XW\n{}1 (Warped) XW\n", commented(&slot_object(0)))
+}
+
+/// The same holds for a blend in the saved look of type read with a Warp and for one in the drawn
+/// art that a live envelope took the place of: each takes its place in the layers only later. One
+/// note tells of them all.
+#[test]
+fn a_blend_in_art_that_can_take_its_place_in_the_layers_later_is_held_to_their_size() {
+    use crate::import::tests_native::{WarpOn, warped_style};
+    use vectorcraft_doc::NodeId;
+    /// The objects in each saved look and in each envelope's drawn art.
+    fn held(s: &super::Structure) -> Vec<Vec<NodeId>> {
+        let groups = s.warped_type.looks.iter().map(|l| &l.look).chain(s.envelopes_drawn.iter().map(|(_, n)| n));
+        groups.map(|n| n.children().into_iter().flatten().map(|c| c.id).collect()).collect()
+    }
+    let smooth = blend_record_spaced(&['A', 'B'], 0, 4.0, 160);
+    let near = blend_file_apart("%_10 50 m\n%_30 50 L\n", [Some("A"), Some("B")], &smooth, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 20.0, 160);
+    for (look, drawn) in [(true, false), (false, true), (true, true)] {
+        let what = format!("in a look {look}, in drawn art {drawn}");
+        let warped = if look { warped_type_drawn_as(&near) } else { String::new() };
+        let beside = if drawn { near.as_str() } else { "" };
+        let mut s = read_ok(&format!("{}{}", warped_style(40.0, WarpOn::Object), layer(&format!("{warped}{beside}"))));
+        assert_eq!(s.warped_type.looks.len(), usize::from(look), "{what}: {:?}", s.warnings);
+        if drawn {
+            let blend = Arc::make_mut(&mut s.doc.layers[0]).children_mut().and_then(Vec::pop).expect("an object");
+            assert!(matches!(blend.kind, NodeKind::Blend { .. }), "{:?} {:?}", blend.kind, s.warnings);
+            s.envelopes_drawn.push((NodeId(u64::MAX - 1), Node::group(NodeId(u64::MAX - 2), vec![blend])));
+        }
+        let before = held(&s);
+        let blends = usize::from(look) + usize::from(drawn);
+        assert_eq!(before.iter().map(Vec::len).collect::<Vec<_>>(), vec![1; blends], "{what}");
+        assert_eq!(readied_outside_the_layers(&mut s, 1.0), ((blends, 0), 0), "{what}, as large");
+        assert_eq!(readied_outside_the_layers(&mut s, 10.0), ((0, blends), 1), "{what}, ten times as large");
+        assert_eq!(held(&s), before, "{what}: each is the same object still");
+    }
+}
+
+/// A blend in a drawn look that stays keeps its key objects, which the file writes on `%_` lines as
+/// it does the object the look is of.
+#[test]
+fn a_blend_in_a_drawn_look_keeps_its_key_objects() {
+    let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']));
+    let red = |hidden: bool| square(0.0, 40.0, 20.0, [1.0, 0.0, 0.0], hidden);
+    let s = read_ok(&layer(&format!("0 Ae\nu\n{}{blend}U\n9 () XW\n{}1 (Gone style) XW\n", red(false), red(true))));
+    let objects = art(&s.doc);
+    let [look] = objects.as_slice() else { panic!("the look alone: {objects:#?}") };
+    let [_, blend] = look.children().map_or(&[][..], |c| c.as_slice()) else { panic!("a square and a blend: {look:#?}") };
+    let NodeKind::Blend { children, .. } = &blend.kind else { panic!("not a blend: {blend:#?} {:?}", s.warnings) };
+    assert_eq!(children.len(), 2, "{blend:#?}");
+}
+
+/// A live blend written on `%_` lines after its drawn look, with a style that isn't there, leaves the
+/// look alone, as any other object so written does.
+#[test]
+fn a_styled_live_blend_leaves_only_its_look() {
+    let blend = hidden_once(&blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B'])));
+    let body = format!("0 Ae\nu\n{}U\n9 () XW\n{blend}", square(0.0, 40.0, 20.0, [1.0, 0.0, 0.0], false));
+    let plain = read_ok(&layer(&body));
+    let objects = art(&plain.doc);
+    let [_, blend] = objects.as_slice() else { panic!("a look and a blend: {objects:#?}") };
+    assert!(matches!(blend.kind, NodeKind::Blend { .. }), "{blend:#?} {:?}", plain.warnings);
+    let styled = read_ok(&layer(&format!("{body}1 (Gone style) XW\n")));
+    let objects = art(&styled.doc);
+    let [look] = objects.as_slice() else { panic!("the look alone: {objects:#?}") };
+    assert!(matches!(look.kind, NodeKind::Group { .. }), "{look:#?}");
+    assert_eq!(look.children().map(Vec::len), Some(1), "{look:#?}");
+}
+
+/// The editing data of a file 100 points square with `layers` and a text document of one story,
+/// "FLUX".
+fn file_with_a_story(layers: &str) -> String {
+    use crate::import::tests_native::{native_with_text, unsplit_text_document};
+    native_with_text(layers, &unsplit_text_document(&[("FLUX\r", 0, (8170.0, 8180.0), (0.0, 0.0), 0.0)]))
+}
+
+/// A file whose page is ten times the size of its artboard opens with the note that a blend in the
+/// contents of an envelope of type is its drawn steps, and one whose page is as large without it: with
+/// its page, and where the page can't be read. The page is larger in units of its own or by the large
+/// canvas scale the file declares.
+#[test]
+fn a_blend_in_an_envelope_of_type_is_noted_only_where_its_page_is_larger() {
+    use crate::import::tests_native;
+    let smooth = blend_record_spaced(&['A', 'B'], 0, 4.0, 160);
+    let near = blend_file_apart("%_10 50 m\n%_30 50 L\n", [Some("A"), Some("B")], &smooth, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 20.0, 160);
+    let (mesh, _, drawn) = flat_mesh();
+    let envelope = mesh_envelope(&mesh, false, &format!("{}{near}", slot_object(0)), &drawn);
+    let small = file_with_a_story(&tests_native::layer("Art", true, &envelope));
+    let large = small.replacen("%AI5_NumLayers", "%AI24_LargeCanvasScale: 10\n%AI5_NumLayers", 1);
+    assert!(large.contains("%AI24_LargeCanvasScale: 10\n"), "{large}");
+    for (what, file, side, unit, noted) in
+        [("as large", &small, 100.0, 1.0, 0), ("in units of 10 points", &small, 1000.0, 10.0, 1), ("on a large canvas", &large, 1000.0, 1.0, 1)]
+    {
+        let data = tests_native::private(file);
+        let (_, notes, read) = crate::layered_ai(&data, Document::new(side, side), vec![], false, true, unit).unwrap();
+        assert!(read, "{what}: {notes:?}");
+        assert_eq!(notes.iter().filter(|n| *n == super::blend::DRAWN).count(), noted, "{what}: {notes:?}");
+        let (_, notes) = crate::ai_alone_on_page(&data, (side, side), unit, crate::NameEncoding::default()).unwrap();
+        assert_eq!(notes.iter().filter(|n| *n == super::blend::DRAWN).count(), noted, "{what}, without its page: {notes:?}");
+    }
+}
+
+/// Type with a Warp that draws apart from its look comes in as the look, and a blend in the look as
+/// the steps the file draws where the page is ten times the size of the artboard, with a note, and
+/// live where the page is as large: where the layers open alone, and where the page can't be read.
+#[test]
+fn a_blend_in_the_look_of_warped_type_keeps_its_drawn_steps_on_a_larger_page() {
+    use crate::import::tests_native::{WarpOn, layer, private, warped_style};
+    let smooth = blend_record_spaced(&['A', 'B'], 0, 4.0, 160);
+    let near = blend_file_apart("%_10 50 m\n%_30 50 L\n", [Some("A"), Some("B")], &smooth, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 20.0, 160);
+    let art = layer("Art", true, &warped_type_drawn_as(&near));
+    let data = private(&file_with_a_story(&(warped_style(40.0, WarpOn::Object) + &art)));
+    for (unit, want) in [(1.0, ((1, 0), 0)), (10.0, ((0, 1), 1))] {
+        let side = 100.0 * unit;
+        let names = crate::NameEncoding::default();
+        let Ok(alone) = crate::ai_layers_alone(&data, &[(side, side)], unit, names, Default::default()) else {
+            panic!("a unit of {unit} points: opened with the page")
+        };
+        let on_page = crate::ai_alone_on_page(&data, (side, side), unit, names).unwrap();
+        for (how, (doc, notes)) in [("the layers alone", alone), ("without its page", on_page)] {
+            let found = doc.layers.iter().map(|l| blends_and_steps(l)).fold((0, 0), |sum, n| (sum.0 + n.0, sum.1 + n.1));
+            let noted = notes.iter().filter(|n| *n == super::blend::DRAWN).count();
+            assert_eq!((found, noted), want, "{how}, a unit of {unit} points: {notes:?}");
+        }
+    }
+}
 
 /// A blend in a symbol's definition is live where it makes as many steps at the scale the symbols are
 /// drawn at, and otherwise the steps the file draws. Read at the size the file writes it at, it is

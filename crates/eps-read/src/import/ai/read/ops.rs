@@ -1084,6 +1084,7 @@ impl<'a> Reader<'a> {
         // A drawn look with something in it that isn't read stays, whatever the style: the page's art
         // comes in in place of the look, and without it the layers can't be used.
         let unread = self.unread.any_in(look);
+        let own_size = self.symbols_own_size;
         let (look_comparisons, outlines) = (&mut self.look_comparisons, &mut self.outlines);
         let mut painted = |object: &Node| {
             let st = read?;
@@ -1094,7 +1095,7 @@ impl<'a> Reader<'a> {
                 let k = space.determinant().abs().sqrt();
                 if k.is_finite() && k > 0.0 && (k - 1.0).abs() > 1e-9 {
                     appearance.scale_strokes(k);
-                    appearance.scale_effects(k, vectorcraft_effects::scale_effect);
+                    appearance.scale_effects(k, crate::import::data_effect_scaling(own_size));
                 }
                 appearance.keep_strokes_in_range();
                 appearance
@@ -1156,13 +1157,15 @@ impl<'a> Reader<'a> {
             let mut drawn = group.clone();
             alike(&group) && (!draw_envelopes(&mut drawn, &self.envelopes_drawn) || alike(&drawn))
         });
-        // An image with a Warp or Transforms is the object only where it draws with them as its
-        // drawn look, and while the import has a check left for it; otherwise its drawn look stays.
-        // Neither side of the comparison has the image's opacity mask or its shadows, glows,
-        // feathers and blurs, which the look doesn't hold. Transforms don't move an opacity mask,
-        // so an image whose own alpha channel became one keeps its look with them. A stroke with
-        // dashes aligned to corners and path ends, whose fitting is VectorCraft's own, is compared
-        // with its drawn look too, within checks of its own
+        // An image with Warps or Transforms is the object only where it draws with them as its
+        // drawn look, with the last copy of a Transform showing, and while the import has the checks
+        // left for it (`image_look`'s `checks_needed`); otherwise its drawn look stays. Neither side
+        // of the comparison has the image's opacity mask or its shadows, glows, feathers and blurs,
+        // which the look doesn't hold; `image_look`'s `blurs_follow` tells whether a blur before a
+        // Transform draws in the file's order. Warps and Transforms don't bend or move an opacity
+        // mask, so an image whose own alpha channel became one keeps its look with them.
+        // A stroke with dashes aligned to corners and path ends, whose fitting is VectorCraft's own, is
+        // compared with its drawn look too, within checks of its own
         // ([`crate::import::ai::MAX_DASH_CHECKS`]) and without weighing the page: outside opacity
         // masks, the envelopes' checks and share of the page check stay theirs alone. Type with such
         // dashes waits over its drawn look until it is laid out
@@ -1190,10 +1193,12 @@ impl<'a> Reader<'a> {
                 None
             }
             Some(ap) if is_reshaped_image(object, &ap) => {
-                let transformed = ap.effects.iter().any(|e| e.id == "distort.transform");
-                let whole = !(transformed && self.alpha_masked.contains(&object.id)) && crate::import::ai::image_look::can_compare(&ap, look);
-                let alike = whole && self.envelope_checks > 0 && {
-                    self.envelope_checks -= 1;
+                let whole = !self.alpha_masked.contains(&object.id)
+                    && crate::import::ai::image_look::can_compare(&ap, look)
+                    && crate::import::ai::image_look::blurs_follow(object, &ap);
+                let needed = crate::import::ai::image_look::checks_needed(&ap);
+                let alike = whole && self.envelope_checks >= needed && {
+                    self.envelope_checks -= needed;
                     let bare = crate::import::ai::image_look::without_raster_effects(object, &ap);
                     let layer = self.doc.alloc_id();
                     let shared = Shared { patterns: &self.doc.patterns, images: &self.doc.images, ppi: self.styles_ppi };
@@ -1382,6 +1387,7 @@ impl<'a> Reader<'a> {
         stand_for(look, &object);
         look.name = name;
         super::perspective::take_plane(look, &object);
+        take_image_mask(look, &object, &self.alpha_masked);
         if hidden {
             // One that stays in an opacity mask is counted already.
             if !look_stays {
@@ -1517,6 +1523,49 @@ pub(crate) fn take_attributes(look: &mut Node, object: &Node) {
             l.data.extend(a.data.into_iter().take(room));
         });
     }
+}
+
+/// The opacity mask of an image `object` goes to its drawn look unless the look has its own written
+/// mask or enabled written masks cover all its pieces. Alpha channels are handled separately
+/// ([`written_mask`]).
+fn take_image_mask(look: &mut Node, object: &Node, alpha_masked: &HashSet<NodeId>) {
+    if !matches!(object.kind, NodeKind::Image(_)) || written_mask(look, alpha_masked).is_some() {
+        return;
+    }
+    // A look that shows nothing is weighed by what it hides.
+    let covers = |hidden: bool| covered_by_written_masks(look, alpha_masked, hidden, 0);
+    let mask = written_mask(object, alpha_masked).filter(|_| covers(false).or_else(|| covers(true)) != Some(true));
+    let Some(mask) = mask.cloned().map(Box::new) else { return };
+    let own_alpha = alpha_masked.contains(&look.id);
+    let mut extras = look.extras_mut();
+    match &mut extras.mask {
+        Some(alpha) if own_alpha => Arc::make_mut(&mut alpha.art).extras_mut().mask = Some(mask),
+        slot => *slot = Some(mask),
+    }
+}
+
+/// The opacity mask that `n` has in the file. That of an image in `alpha_masked` is its alpha channel,
+/// whose art has the file's.
+fn written_mask<'a>(n: &'a Node, alpha_masked: &HashSet<NodeId>) -> Option<&'a vectorcraft_doc::OpacityMask> {
+    let mask = n.extras().mask.as_deref();
+    if alpha_masked.contains(&n.id) { mask?.art.extras().mask.as_deref() } else { mask }
+}
+
+/// Do enabled [`written_mask`]s cover all that `n` draws, as [`draws_art`] tells it: its own mask, or
+/// those of its members? Hidden members count only with `hidden`, and a clipping path only when it
+/// paints. `None` when nothing draws. Art deeper than [`MAX_DEPTH`] counts as covered.
+fn covered_by_written_masks(n: &Node, alpha_masked: &HashSet<NodeId>, hidden: bool, depth: usize) -> Option<bool> {
+    if depth > MAX_DEPTH {
+        return Some(true);
+    }
+    let paints = !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. })
+        || n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none());
+    let members = n.children().into_iter().flatten().filter(|c| hidden || c.visible);
+    let covered = members
+        .filter_map(|c| covered_by_written_masks(c, alpha_masked, hidden, depth + 1))
+        .chain(paints.then_some(false))
+        .reduce(|all, one| all && one)?;
+    Some(covered || written_mask(n, alpha_masked).is_some_and(|mask| !mask.disabled))
 }
 
 /// Whether `look`'s paths don't all paint the same.
@@ -2478,14 +2527,12 @@ impl LooksBack<'_> {
     }
 }
 
-/// Is `object` an image, and `st` one Warp or some Transforms on it with nothing else but shadows,
-/// glows, feathers and blurs ([`crate::import::ai::style::ArtStyle::image_shape`])? Such an image is
-/// read with its effects live where it draws with its Warp or Transforms as its drawn look
-/// ([`look_alike`]). One with an opacity mask is read with Transforms only.
+/// Is `object` an image, with or without an opacity mask, and `st` some Warps and Transforms on it
+/// with nothing else but shadows, glows, feathers and blurs
+/// ([`crate::import::ai::style::ArtStyle::image_shape`])? Such an image is read with its effects live
+/// where it draws with its Warps and Transforms as its drawn look ([`look_alike`]).
 fn image_shapes(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool {
-    matches!(object.kind, NodeKind::Image(_))
-        && st.image_shape
-        && (object.extras().mask.is_none() || !st.effects.iter().any(|e| e.id.starts_with("warp.")))
+    matches!(object.kind, NodeKind::Image(_)) && st.image_shape
 }
 
 /// Does `object` with `appearance` (an image's Warp or Transforms, a stroke with dashes aligned to
@@ -3245,7 +3292,7 @@ fn styled(
     let slot = slot_of(object.name.as_deref()).is_some();
     // Several fills and strokes, on a path or a compound path.
     let stacked = !slot && !st.simple && st.stacked && matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
-    // A Warp or Transforms on an image, checked against its drawn look by the caller ([`look_alike`]).
+    // Warps and Transforms on an image, checked against its drawn look by the caller ([`look_alike`]).
     let image_shape = image_shapes(object, st);
     if !takes_style(object, st, slot, stacked, image_shape) {
         return None;
@@ -4541,8 +4588,8 @@ pub struct StyleRead {
     pub simple: bool,
     /// A path or compound path can read this stack with its paints placed.
     pub stacked: bool,
-    /// An image is read with it where it draws with its Warp or Transforms as its drawn look, one
-    /// with an opacity mask with Transforms only ([`crate::import::ai::style::ArtStyle::image_shape`]).
+    /// An image is read with it where it draws with its Warps and Transforms as its drawn look
+    /// ([`crate::import::ai::style::ArtStyle::image_shape`]).
     pub image_shape: bool,
     /// It has Effect › Pathfinder effects, which only a group with no fills or strokes is read with.
     pub pathfinder: bool,
@@ -5965,11 +6012,11 @@ mod tests {
         crate::import::ai::style::art_styles(text.as_bytes()).remove("Fx").unwrap_or_default()
     }
 
-    /// An image takes a style of one Warp, under fills and strokes that paint nothing, and no
-    /// other style with a geometry effect but Transforms: those keep its drawn look. A path, and an
-    /// image with an opacity mask, keep their drawn look with the Warp too.
+    /// An image, with an opacity mask or without, takes a style of a Warp, under fills and strokes that
+    /// paint nothing, and no style with a geometry effect other than Warps and Transforms: those keep
+    /// its drawn look. A path keeps its drawn look with the Warp too.
     #[test]
-    fn an_image_takes_a_style_of_one_warp_alone() {
+    fn an_image_takes_a_style_of_a_warp() {
         // GUARDS: an image with a Warp in its art style came in as its drawn look.
         let warp = ("Adobe Deform", "1 /Int (DeformStyle) ,\n0.4 /Real (DeformValue) ,\n"); // brand-ok: the filter's name in the files
         let (gradients, patterns, names, v7_patterns) = (HashMap::new(), HashMap::new(), ShownNames::default(), HashSet::new());
@@ -6000,13 +6047,14 @@ mod tests {
         assert_eq!(ids, ["warp.arc"]);
         // The image's own look: none of the look's fills and strokes.
         assert!(ap.items.is_empty(), "{ap:?}");
-        // Not on a path, nor on an image with an opacity mask.
-        assert!(styled(&square(3, Paint::None), &look, &st, &paints, checks).is_none());
+        // Under an opacity mask too, and not on a path.
         let mut masked = image.clone();
         masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(Node::group(NodeId(7), vec![]), true)));
-        assert!(styled(&masked, &look, &st, &paints, checks).is_none());
-        // A Warp over a fill that paints, a Warp with another effect that moves the image's points,
-        // and the other geometry effects.
+        let under = styled(&masked, &look, &st, &paints, checks).expect("an image with an opacity mask takes the Warp");
+        assert_eq!(under.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["warp.arc"]);
+        assert!(styled(&square(3, Paint::None), &look, &st, &paints, checks).is_none());
+        // A Warp or a Transform over a fill that paints, a Warp with a geometry effect other than a
+        // Transform, and the other geometry effects.
         let still = ("Adobe Punk and Bloat", "0 /Real (d_factor) ,\n");
         let transform = ("Adobe Transform", "5 /Real (moveH_Pts) ,\n0.5 /Real (rotate_Radians) ,\n0 /Bool (transformPatterns) ,\n");
         let others: [(&[(&str, &str)], &str); _] = [
@@ -6014,8 +6062,6 @@ mod tests {
             (&[transform], "0 1"),
             (&[warp, still], "0 0"),
             (&[still, warp], "0 0"),
-            (&[warp, transform], "0 0"),
-            (&[warp, warp], "0 0"),
             (&[("Adobe Twirl", "45 /Real (angle) ,\n")], "0 0"),
             (&[("Adobe Free Distort", "")], "0 0"),
             (&[("Adobe Punk and Bloat", "-50 /Real (d_factor) ,\n")], "0 0"),
@@ -6028,10 +6074,10 @@ mod tests {
         }
     }
 
-    /// An image takes a style of one or several Transforms, with copies and with a Feather too, and
-    /// one of a Warp with a Feather, and keeps their order. With an opacity mask it takes the
-    /// Transforms and not the Warp. A path takes none of these but one Transform; `style_marker`
-    /// compares one with copies with the drawn look.
+    /// An image, with an opacity mask or without, takes a style of one or several Transforms and Warps,
+    /// with copies and with a Feather too, and keeps their order. It takes a Gaussian Blur before
+    /// Transforms that scale evenly, and not before others, a Warp or a Feather. A path takes none of
+    /// these but one Transform; `style_marker` compares one with copies with the drawn look.
     #[test]
     fn an_image_takes_transforms_and_effects_beside_them() {
         let warp = ("Adobe Deform", "1 /Int (DeformStyle) ,\n0.4 /Real (DeformValue) ,\n"); // brand-ok: the filter's name in the files
@@ -6062,23 +6108,130 @@ mod tests {
         masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(Node::group(NodeId(7), vec![]), true)));
         let (t, w, f) = ("distort.transform", "warp.arc", "stylize.feather");
         type Filters<'a> = &'a [(&'a str, &'a str)];
-        let cases: [(Filters, &[&str], bool, bool); 7] = [
-            (&[moved], &[t], true, true),
-            (&[copied], &[t], true, true),
-            (&[moved, copied], &[t, t], true, false),
-            (&[feather, copied], &[f, t], true, false),
-            (&[moved, feather], &[t, f], true, false),
-            (&[warp, feather], &[w, f], false, false),
-            (&[feather, warp], &[f, w], false, false),
+        let blur = ("Adobe PSL Gaussian Blur", "3 /Real (blur) ,\n"); // brand-ok: the filter's name in the files
+        let scaled =
+            |v: &str| format!("0.5 /Real (scaleH_Factor) ,\n{v} /Real (scaleV_Factor) ,\n0 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n");
+        let (halved, mirrored, narrowed) = (scaled("0.5"), scaled("-0.5"), scaled("0.75"));
+        let still = format!("{narrowed}0 /Bool (transformObjects) ,\n");
+        let [halved, mirrored, narrowed, still] = [&halved, &mirrored, &narrowed, &still].map(|keys| ("Adobe Transform", keys.as_str()));
+        let b = "blur.gaussian";
+        let cases: [(Filters, &[&str], bool); _] = [
+            (&[blur, moved], &[b, t], false),
+            (&[blur, copied], &[b, t], false),
+            (&[blur, halved, moved], &[b, t, t], false),
+            (&[feather, blur, mirrored], &[f, b, t], false),
+            (&[blur, still], &[b, t], false),
+            (&[narrowed, blur], &[t, b], false),
+            (&[moved], &[t], true),
+            (&[copied], &[t], true),
+            (&[moved, copied], &[t, t], false),
+            (&[feather, copied], &[f, t], false),
+            (&[moved, feather], &[t, f], false),
+            (&[warp, feather], &[w, f], false),
+            (&[feather, warp], &[f, w], false),
+            (&[warp, moved], &[w, t], false),
+            (&[moved, warp], &[t, w], false),
+            (&[warp, copied], &[w, t], false),
+            (&[warp, warp], &[w, w], false),
+            (&[copied, warp, feather, warp], &[t, w, f, w], false),
+            (&[warp, blur, halved], &[w, b, t], false),
         ];
-        for (effects, ids, with_mask, on_a_path) in cases {
+        for (effects, ids, on_a_path) in cases {
             let st = effects_style(effects, "0 0");
             assert!(st.image_shape, "{effects:?}: {st:?}");
             let checks = &mut OutlineChecks::new();
-            let ap = styled(&image, &look, &st, &paints, checks).unwrap_or_else(|| panic!("{effects:?} is not read"));
-            assert_eq!(ap.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ids);
-            assert_eq!(styled(&masked, &look, &st, &paints, checks).is_some(), with_mask, "{effects:?} on a masked image");
+            for n in [&image, &masked] {
+                let ap = styled(n, &look, &st, &paints, checks).unwrap_or_else(|| panic!("{effects:?} is not read"));
+                assert_eq!(ap.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ids);
+            }
             assert_eq!(styled(&square(3, Paint::None), &look, &st, &paints, checks).is_some(), on_a_path, "{effects:?} on a path");
+        }
+        // A blur before what VectorCraft draws before it: a Transform that scales more one way than
+        // the other, a Warp and a Feather.
+        let others: [Filters; 6] =
+            [&[blur, narrowed], &[blur, moved, narrowed], &[blur, warp], &[blur, moved, warp], &[blur, moved, feather], &[blur, feather]];
+        for effects in others {
+            let st = effects_style(effects, "0 0");
+            assert_eq!((st.effects.len(), st.plain, st.image_shape), (effects.len(), true, false), "{effects:?}");
+            assert!(styled(&image, &look, &st, &paints, &mut OutlineChecks::new()).is_none(), "{effects:?}");
+        }
+    }
+
+    /// The drawn look kept for an image takes the image's opacity mask unless written masks cover it
+    /// entirely. The look takes the written mask on the image's alpha channel art, if present, and
+    /// puts it beside its own alpha channel.
+    #[test]
+    fn the_look_kept_for_an_image_takes_its_opacity_mask() {
+        // GUARDS: the opacity mask of an image went with it when its drawn look was kept.
+        let mask = |id: u64, nested: Option<u64>| {
+            let mut mask = vectorcraft_doc::OpacityMask::new(Node::group(NodeId(id), vec![]), true);
+            if let Some(nested) = nested {
+                let nested = vectorcraft_doc::OpacityMask::new(Node::group(NodeId(nested), vec![]), true);
+                Arc::make_mut(&mut mask.art).extras_mut().mask = Some(Box::new(nested));
+            }
+            Some(Box::new(mask))
+        };
+        let object =
+            ImageObject { key: "a".into(), width: 1, height: 1, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let image = |id: u64, own: Option<Box<vectorcraft_doc::OpacityMask>>| {
+            let mut n = Node::new(NodeId(id), NodeKind::Image(Box::new(object.clone())));
+            n.extras_mut().mask = own;
+            n
+        };
+        let disabled_mask = |id| {
+            let mut mask = vectorcraft_doc::OpacityMask::new(Node::group(NodeId(id), vec![]), true);
+            mask.disabled = true;
+            Some(Box::new(mask))
+        };
+        let look_of = |member: Arc<Node>| Node::group(NodeId(1), vec![member]);
+        let two_pieces = |other_mask| Node::group(NodeId(1), vec![Arc::new(image(5, mask(30, None))), Arc::new(image(6, other_mask))]);
+        let pieces = || look_of(square(2, Paint::None));
+        let hidden = |mut n: Node| {
+            n.visible = false;
+            Arc::new(n)
+        };
+        // A masked image beside `other`.
+        let beside = |other: Arc<Node>| Node::group(NodeId(1), vec![Arc::new(image(5, mask(30, None))), other]);
+        // A masked image under a clipping path with `paint`.
+        let clipped = |paint: Paint| {
+            let mut n = Node::group(NodeId(1), vec![square(2, paint), Arc::new(image(5, mask(30, None)))]);
+            if let NodeKind::Group { clip, .. } = &mut n.kind {
+                *clip = true;
+            }
+            n
+        };
+        let black = || Paint::solid(vectorcraft_color::Color::BLACK);
+        let mut path = Node::clone(&square(3, Paint::None));
+        path.extras_mut().mask = mask(20, None);
+        // Images 10 and 11 have an alpha channel.
+        let alpha_masked = HashSet::from([NodeId(10), NodeId(11)]);
+        let cases = [
+            ("a mask", image(4, mask(20, None)), pieces(), (Some(20), None)),
+            ("no mask", image(4, None), pieces(), (None, None)),
+            ("a mask in the look", image(4, mask(20, None)), look_of(Arc::new(image(5, mask(30, None)))), (None, None)),
+            ("a mask on the look", image(4, mask(20, None)), image(5, mask(30, None)), (Some(30), None)),
+            ("an alpha channel", image(10, mask(20, None)), pieces(), (None, None)),
+            ("an alpha channel under a mask", image(10, mask(20, Some(21))), pieces(), (Some(21), None)),
+            ("alpha in the look", image(10, mask(20, Some(21))), look_of(Arc::new(image(11, mask(30, None)))), (Some(21), None)),
+            ("alpha on the look", image(10, mask(20, Some(21))), image(11, mask(30, None)), (Some(30), Some(21))),
+            ("a path", path, pieces(), (None, None)),
+            ("one masked piece", image(4, mask(20, None)), two_pieces(None), (Some(20), None)),
+            ("two masked pieces", image(4, mask(20, None)), two_pieces(mask(31, None)), (None, None)),
+            ("a masked piece and a hidden one", image(4, mask(20, None)), beside(hidden(image(6, None))), (None, None)),
+            ("a masked piece and a group of a hidden one", image(4, mask(20, None)), beside(Arc::new(look_of(hidden(image(6, None))))), (None, None)),
+            ("a hidden piece alone", image(4, mask(20, None)), look_of(hidden(image(6, None))), (Some(20), None)),
+            ("a hidden masked piece alone", image(4, mask(20, None)), look_of(hidden(image(6, mask(31, None)))), (None, None)),
+            ("a masked piece under a clipping path", image(4, mask(20, None)), clipped(Paint::None), (None, None)),
+            ("a masked piece under a painted clipping path", image(4, mask(20, None)), clipped(black()), (Some(20), None)),
+            ("a disabled mask on a piece", image(4, mask(20, None)), two_pieces(disabled_mask(31)), (Some(20), None)),
+            ("a disabled mask on the look", image(4, mask(20, None)), image(5, disabled_mask(30)), (Some(30), None)),
+            ("a disabled mask on the image", image(4, disabled_mask(20)), pieces(), (Some(20), None)),
+        ];
+        for (what, object, mut look, want) in cases {
+            take_image_mask(&mut look, &object, &alpha_masked);
+            let own = look.extras().mask.as_deref().map(|m| &m.art);
+            let nested = own.and_then(|art| art.extras().mask.as_deref()).map(|m| m.art.id.0);
+            assert_eq!((own.map(|art| art.id.0), nested), want, "{what}");
         }
     }
 

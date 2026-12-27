@@ -189,7 +189,7 @@ pub fn same_steps_scaled(blend: &NodeKind, k: f64) -> bool {
 /// for another kind of object.
 fn steps_scaled(blend: &NodeKind, k: f64) -> Vec<usize> {
     let mut scaled = Node::new(NodeId(0), blend.clone());
-    crate::import::scale_art(&mut scaled, k);
+    crate::import::scale_art(&mut scaled, k, false);
     if let NodeKind::Blend { children, spec } = &scaled.kind { blend_steps(children, spec) } else { vec![] }
 }
 
@@ -766,6 +766,11 @@ impl TypedBlends {
     /// The text slots of the waiting blends' key objects.
     pub(crate) fn slots(&self) -> HashSet<NodeId> {
         self.blends.iter().flat_map(|b| &b.slots).copied().collect()
+    }
+
+    /// The ids of the groups [`Self::own_art`] gives.
+    pub(crate) fn own_groups(&self) -> HashSet<NodeId> {
+        self.blends.iter().map(|b| b.edit).collect()
     }
 
     /// The waiting blends' own art in `doc`: for each, the group of its key objects and spine.
@@ -1536,7 +1541,7 @@ pub fn blend_reads(
     let NodeKind::Blend { spec, .. } = live_blend(&edit, &drawn, &record, &roles, budget)? else { return None };
     if grown != 1.0 {
         let grow = |mut n: Node| {
-            crate::import::scale_art(&mut n, grown);
+            crate::import::scale_art(&mut n, grown, false);
             n
         };
         let mut record = record;

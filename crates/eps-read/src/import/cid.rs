@@ -145,6 +145,29 @@ pub(super) enum Known {
     Not,
 }
 
+/// Which characters among some may differ from the file's, as VectorCraft doesn't have the
+/// predefined CMap they are in.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Unsure {
+    /// Some are read by a stand-in for the CMap ([`Known::Nearly`]).
+    pub near: bool,
+    /// Some are shown as missing glyphs ([`Known::Not`]).
+    pub unmapped: bool,
+}
+
+impl Unsure {
+    /// Count the characters of `other` with these.
+    pub fn include(&mut self, other: Self) {
+        self.near |= other.near;
+        self.unmapped |= other.unmapped;
+    }
+
+    /// The characters of `each` counted together.
+    pub fn together(each: &[Self]) -> Self {
+        Self { near: each.iter().any(|u| u.near), unmapped: each.iter().any(|u| u.unmapped) }
+    }
+}
+
 impl CMap {
     /// The mappings of CMap dictionary `d`, which extends predefined CMap `parent`.
     fn read(d: &Dict, parent: Option<ParentCMap>) -> Self {
