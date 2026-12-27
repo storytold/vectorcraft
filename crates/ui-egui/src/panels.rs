@@ -2232,6 +2232,9 @@ mod tests {
             assert_eq!(app.ui.status, vectorcraft_engine::EngineError::PluginBusy.to_string(), "{phase:?}");
             assert_eq!(app.session.active().unwrap().doc, doc, "{phase:?}: the document stays");
         }
+        let sets = app.ui.status_sets;
+        live_run(&mut app, "Stroke Weight", "stroke.set", json!({"weight": 7}), Live::Dragging);
+        assert_eq!(app.ui.status_sets, sets, "the same refusal again does not write the status line");
     }
 
     /// With no document open, a drag previews nothing and shows no error.

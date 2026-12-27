@@ -1628,13 +1628,16 @@ fn edit_point(app: &mut VectorcraftApp, cmd: &str, mut params: Value) {
 
 /// [`try_edit_point`] for the panel's own controls, showing its error in the status line.
 fn set_point(app: &mut VectorcraftApp, params: Value, phase: Live) {
-    if let Err(e) = try_edit_point(app, "Gradient", params, phase) {
+    if let Err(e) = try_edit_point(app, "Gradient", params, phase)
+        && app.ui.status != e
+    {
         app.status(e);
     }
 }
 
-/// Edit a freeform point with the `paint.freeform.setPoint` params `params` (live while dragging) on top of the open
-/// preview of the same point, and return the edit's error.
+/// Edit a freeform point with the `paint.freeform.setPoint` params `params` (live while dragging) and return the edit's
+/// error. The edit joins the open preview of the same point, where it replaces the last edit if that set the same
+/// fields.
 pub(crate) fn try_edit_point(app: &mut VectorcraftApp, label: &str, params: Value, phase: Live) -> Result<(), String> {
     let previous = app.session.active().and_then(|state| state.interaction.as_ref()).and_then(|interaction| interaction.preview.clone());
     let previous = previous.filter(|(command, previous)| {

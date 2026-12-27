@@ -14,26 +14,38 @@ include!("../../tests/support/panels/gradient/tests.rs");
 /// that is not a gradient yet are refused, and the refusal shows in the status line.
 #[test]
 fn a_panel_edit_refused_while_a_run_holds_the_documents_shows_its_error() {
-    let refused = |what: &str, fill: Value, run: &dyn Fn(&mut VectorcraftApp)| {
+    // Runs `run` with a rectangle of each of `fills` selected.
+    let refused = |what: &str, fills: &[&Value], run: &dyn Fn(&mut VectorcraftApp)| {
         let mut app = crate::tests::plugin_runs::held_by_a_run(|app| {
-            app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
-            app.run("paint.setFill", fill).unwrap();
+            for fill in fills {
+                app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+                app.run("paint.setFill", (*fill).clone()).unwrap();
+            }
+            app.run("select.all", json!({})).unwrap();
         });
-        let paints = crate::panels::current_paints(&app);
+        let doc = app.session.active().unwrap().doc.clone();
         app.status("");
         run(&mut app);
         assert_eq!(app.ui.status, vectorcraft_engine::EngineError::PluginBusy.to_string(), "{what}: the refusal shows");
-        assert_eq!(crate::panels::current_paints(&app), paints, "{what}: the paints stay");
+        assert_eq!(app.session.active().unwrap().doc, doc, "{what}: the document stays");
     };
     let freeform = json!({"gradient": {"kind": "freeform"}});
     for phase in [Live::Dragging, Live::Released] {
-        refused(&format!("{phase:?} opacity"), freeform.clone(), &|app| {
+        refused(&format!("{phase:?} opacity"), &[&freeform], &|app| {
             set_point(app, json!({"index": 0, "opacity": 0.4, "stroke": false}), phase);
+            let sets = app.ui.status_sets;
+            set_point(app, json!({"index": 0, "opacity": 0.5, "stroke": false}), phase);
+            assert_eq!(app.ui.status_sets, sets, "the same refusal again does not write the status line");
         });
     }
-    refused("point removal", freeform, &|app| edit_point(app, "paint.freeform.deletePoint", json!({"index": 0})));
-    refused("type", json!({"gradient": {}}), &|app| edit(app, json!({"kind": "radial"}), Live::Released));
-    refused("solid fill", json!({"color": "#336699"}), &apply_fill_draft);
+    refused("point removal", &[&freeform], &|app| edit_point(app, "paint.freeform.deletePoint", json!({"index": 0})));
+    refused("type", &[&json!({"gradient": {}})], &|app| edit(app, json!({"kind": "radial"}), Live::Released));
+    let (blue, red) = (json!({"color": "#336699"}), json!({"color": "#993333"}));
+    refused("solid fill", &[&blue], &apply_fill_draft);
+    refused("mixed fills", &[&blue, &red], &|app| {
+        assert!(matches!(fill_draft(app), Some(FillDraft::Mixed)));
+        apply_fill_draft(app);
+    });
 }
 
 #[test]

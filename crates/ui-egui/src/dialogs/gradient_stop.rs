@@ -836,8 +836,8 @@ pub(crate) fn follow_swatch_rename(app: &VectorcraftApp, uid: u64, from: &str, t
 /// ramp drag is kept first as its own undo step. The new selection takes precedence over the drag's pending selection.
 /// A preview that a tool drag began or joined stays open and shows this stop until the popover makes an edit, which
 /// keeps the preview and the edit as one undo step.
-/// An error means the preview could not be kept or the stop could not be selected, as while a plug-in run holds the
-/// documents, and the selected stop and the shown one stay as they were.
+/// An error means the preview could not be kept, and the selected stop and the shown one stay as they were, or the stop
+/// could not be selected, as while a plug-in run holds the documents; a preview kept before that stays kept.
 fn select_shown(app: &mut VectorcraftApp, index: usize) -> Result<(), String> {
     let interaction = |app: &VectorcraftApp| app.session.active().and_then(|st| Some((st.uid, st.interaction.as_ref()?.id)));
     let previewed = interaction(app).filter(|_| app.session.previews_stop() || crate::panels::gradient::ramp_owns_open_preview(app));
@@ -1027,8 +1027,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     refresh(app, ctx, id, &target);
 }
 
-/// Gives the target the swatch `name`'s colour. A global or spot color (or a tint of one) stays linked, and the
-/// swatch's color keeps its model. Returns the edit's error.
+/// Gives the target the swatch `name`'s colour, which keeps its model. A stop stays linked to a global or spot color (or
+/// a tint of one); a freeform point takes `color` without a link. Returns the edit's error.
 fn pick_swatch(app: &mut VectorcraftApp, target: &Target, name: &str, color: Color) -> Result<(), String> {
     match target {
         Target::Stop(_, i) => edit_stop(app, *i, json!({"swatch": name}), true, Some(*i), Live::Released),
@@ -1704,7 +1704,7 @@ mod tests {
             app.run("swatch.new", json!({"name": name, "color": "#00ff00", "spot": true})).unwrap();
         }
         let target = selected(&app).unwrap();
-        pick_swatch(&mut app, &target, "First green ink", Color::from_hex("#00ff00").unwrap());
+        pick_swatch(&mut app, &target, "First green ink", Color::from_hex("#00ff00").unwrap()).unwrap();
         let mut panel = swatches_view(app);
         assert_eq!(shown_swatch(&mut panel).as_deref(), Some("First green ink"));
         panel.click("Second green ink");
@@ -2033,7 +2033,7 @@ mod tests {
         app.run("swatch.new", json!({"name": "Green ink", "color": "#00ff00", "spot": true})).unwrap();
         let green = Color::from_hex("#00ff00").unwrap();
         let target = selected(&app).unwrap();
-        pick_swatch(&mut app, &target, "Green ink", green);
+        pick_swatch(&mut app, &target, "Green ink", green).unwrap();
         let mut params = crate::panels::swatch_paint_params(&active_paint(&app));
         params["name"] = json!("Linked gradient");
         app.run("swatch.new", params).unwrap();
@@ -3279,7 +3279,7 @@ mod tests {
         let ink = app.session.active().unwrap().doc.global_color("Ink").unwrap();
         let undo = app.session.active().unwrap().history.undo.len();
         let target = selected(&app).unwrap();
-        pick_swatch(&mut app, &target, "Ink", Color::BLACK);
+        pick_swatch(&mut app, &target, "Ink", Color::BLACK).unwrap();
         for (was, now) in before.iter().zip(fills(&app)) {
             let (Paint::Gradient(was), Paint::Gradient(now)) = (was, now) else { panic!("expected gradients") };
             let mut expected = was.clone();
