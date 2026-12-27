@@ -1180,25 +1180,27 @@ fn type_whose_copies_carry_crop_marks_stays_type() {
         ("a group with a deleted SVG filter", type_group(marked(deleted(), 200.0)), true),
         ("a clip group", clipping, false),
     ] {
-        let mut d = Document::new(400.0, 400.0);
+        let d = doc_with(n.clone());
         let canvas = if n.children().is_some() { evaluate_container(Some(&d), &n) } else { reshape(Some(&d), &n, None) };
-        let layer = d.layers[0].id;
-        let id = n.id;
-        d.insert(Some(layer), 0, n).unwrap();
-        let d = bake_document(&d).unwrap();
-        assert_eq!(type_origins(&d), if stays { vec![(20.0, 60.0), (20.0, 260.0)] } else { vec![] }, "{case}");
-        let art = d.node(id).unwrap();
-        let (drawn, want) = (boxes(art), boxes(&canvas.unwrap()));
-        assert_eq!((drawn.len(), want.len()), (2, 2), "{case}");
-        for (a, b) in drawn.iter().zip(&want) {
-            assert!((a.x0 - b.x0).abs() < 1e-6 && (a.y0 - b.y0).abs() < 1e-6, "{case}: {a:?}, not {b:?}");
-            assert!((a.x1 - b.x1).abs() < 1e-6 && (a.y1 - b.y1).abs() < 1e-6, "{case}: {a:?}, not {b:?}");
+        let want = boxes(&canvas.unwrap());
+        // Baked for a writer, all pieces have ids of their own. Other bakes may leave the object's id on
+        // the pieces of type that is outlined by itself.
+        let shares_id = !stays && n.children().is_none();
+        for (baked, unique) in [(bake_document(&d).unwrap(), !shares_id), (bake_document_placing_symbols(&d, true, ALL).unwrap(), true)] {
+            assert_eq!(type_origins(&baked), if stays { vec![(20.0, 60.0), (20.0, 260.0)] } else { vec![] }, "{case}");
+            let art = baked.node(n.id).unwrap();
+            let drawn = boxes(art);
+            assert_eq!((drawn.len(), want.len()), (2, 2), "{case}");
+            for (a, b) in drawn.iter().zip(&want) {
+                assert!((a.x0 - b.x0).abs() < 1e-6 && (a.y0 - b.y0).abs() < 1e-6, "{case}: {a:?}, not {b:?}");
+                assert!((a.x1 - b.x1).abs() < 1e-6 && (a.y1 - b.y1).abs() < 1e-6, "{case}: {a:?}, not {b:?}");
+            }
+            let mut ids = std::collections::HashSet::new();
+            art.walk(&mut |m| {
+                assert!(ids.insert(m.id) || (!unique && m.id == n.id), "{case}: duplicate id {}", m.id);
+                assert!(!has_crop_marks(m), "{case}: no Crop Marks effect is left");
+            });
         }
-        let mut ids = std::collections::HashSet::new();
-        art.walk(&mut |m| {
-            assert!(ids.insert(m.id), "{case}: duplicate id {}", m.id);
-            assert!(!has_crop_marks(m), "{case}: no Crop Marks effect is left");
-        });
     }
 }
 
