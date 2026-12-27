@@ -21,6 +21,8 @@ craft-font-features = { git = "https://github.com/storytold/craft-libs", rev = "
 craft-font-color = { git = "https://github.com/storytold/craft-libs", rev = "896e2bd3698aa89287225e46715f2eef08786fd1" }
 craft-font-metrics = { git = "https://github.com/storytold/craft-libs", rev = "896e2bd3698aa89287225e46715f2eef08786fd1" }
 craft-font-cmap = { git = "https://github.com/storytold/craft-libs", rev = "896e2bd3698aa89287225e46715f2eef08786fd1" }
+craft-font-source = { git = "https://github.com/storytold/craft-libs", rev = "896e2bd3698aa89287225e46715f2eef08786fd1" }
+craft-plist = { git = "https://github.com/storytold/craft-libs", rev = "896e2bd3698aa89287225e46715f2eef08786fd1" }
 craft-font-cff2 = { git = "https://github.com/storytold/craft-libs", rev = "896e2bd3698aa89287225e46715f2eef08786fd1" }
 # The `.vectorcraft` envelope: its members, version, embedded images and the data after the JSON.
 craft-vectorcraft-format = { git = "https://github.com/storytold/craft-libs", rev = "896e2bd3698aa89287225e46715f2eef08786fd1" }
@@ -49,6 +51,7 @@ acadrust = { git = "https://github.com/storytold/acadrust.git", rev = "468b9d8e3
 # WMF, EMF and EMF+ reader (craft-libs#778).
 craft-metafile = { git = "https://github.com/storytold/craft-libs", rev = "896e2bd3698aa89287225e46715f2eef08786fd1" }
 craft-xml = { git = "https://github.com/storytold/craft-libs", rev = "896e2bd3698aa89287225e46715f2eef08786fd1" }
+craft-html = { git = "https://github.com/storytold/craft-libs", rev = "896e2bd3698aa89287225e46715f2eef08786fd1" }
 craft-image-codecs = { git = "https://github.com/storytold/craft-libs", rev = "896e2bd3698aa89287225e46715f2eef08786fd1" }
 craft-gif = { git = "https://github.com/storytold/craft-libs", rev = "896e2bd3698aa89287225e46715f2eef08786fd1" }
 craft-tiff = { git = "https://github.com/storytold/craft-libs", rev = "896e2bd3698aa89287225e46715f2eef08786fd1" }

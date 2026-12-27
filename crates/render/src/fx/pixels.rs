@@ -1112,9 +1112,12 @@ impl Renderer {
     /// image store holds); for content that holds placed documents, shows symbol art or uses
     /// brushed strokes, whether placed documents draw from background bitmaps
     /// ([`crate::placed_document::progressive_bitmaps`]) and, when progressive previews are on,
-    /// how many bitmaps are ready ([`crate::placed_document::generation`]); for placed documents in
-    /// the content or its opacity masks, in the symbol and pattern art it shows and in the brush art
-    /// it uses, the installed plug-ins that effects in the placed art draw with; for type and
+    /// how many bitmaps are ready ([`crate::placed_document::generation`]), which a canvas frame also
+    /// reads for symbol and pattern art when the document's holds placed documents
+    /// ([`crate::placed_document::reads_later`]), with how many pauses of files that could not be read
+    /// have ended ([`crate::placed_document::pauses_ended`]); for placed documents in the content or its opacity
+    /// masks, in the symbol and pattern art it shows and in the brush art it uses, the installed
+    /// plug-ins that effects in the placed art draw with; for type and
     /// placed documents the fonts, hyphenation exceptions, overprint preview, Discard White
     /// Overprint and substitution highlights; and the plug-ins installed, with the names of the
     /// document's swatches and patterns and its pattern definitions, when an
@@ -1182,7 +1185,7 @@ impl Renderer {
         }
         if hashed.images {
             let o = f.opts;
-            (doc.images, self.dim_images.map(f32::to_bits), o.smooth_images, o.trace_views, o.progressive_placed).hash(&mut h);
+            (doc.images, self.dim_images.map(f32::to_bits), o.image_smoothing(), o.trace_views, o.progressive_placed).hash(&mut h);
             self.shows_outline_images(f).hash(&mut h);
             o.trace_source.as_deref().hash(&mut h);
             (o.mark_undecoded_images, o.hard_image_masks).hash(&mut h);
@@ -1196,6 +1199,12 @@ impl Renderer {
             if f.opts.progressive_placed {
                 crate::placed_document::generation().hash(&mut h);
             }
+        }
+        // A canvas frame's pattern tiles and sampled art draw with progressive previews off, but show
+        // the preview of a file placed in a placed file until it has been read. A raster that shows the
+        // preview of a file that could not be read is made again once the file can be tried again.
+        if crate::placed_document::reads_later() && (hashed.placed_documents || (doc.placed_documents && hashed.shows_definitions())) {
+            (crate::placed_document::generation(), crate::placed_document::pauses_ended()).hash(&mut h);
         }
         let library = hashed.brushes.then(|| library.unwrap_or_else(|| self.brushes.library_key(f.doc, self.stamp)));
         if let Some(key) = library {
@@ -1227,7 +1236,7 @@ impl Renderer {
             ));
             // Color bitmap glyphs are sampled as images are (`draw_glyph_image`).
             let overprints = crate::proof::overprints(f.opts);
-            (vectorcraft_text::layout_inputs(), overprints, highlights, o.smooth_images).hash(&mut h);
+            (vectorcraft_text::layout_inputs(), overprints, highlights, o.image_smoothing()).hash(&mut h);
             if overprints {
                 f.doc.setup.discard_white_overprint.then_some(doc.names).hash(&mut h);
             }

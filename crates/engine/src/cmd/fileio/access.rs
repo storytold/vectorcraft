@@ -692,13 +692,13 @@ thread_local! {
 
 /// Commit an engine export with replacement checks. A name taken during encoding is returned
 /// to the caller for confirmation; an approved existing destination may be replaced, unless it has
-/// come to lead to the file of `lossy` (a [`super::lossy_source`] and the command) since the command
+/// come to lead to a file of `lossy` (a [`super::lossy_source`] and the command) since the command
 /// checked its files.
 pub(crate) fn write_export_file(
     path: &str,
     bytes: &[u8],
     check: Option<&super::ReplaceCheck>,
-    lossy: Option<(&(String, Vec<String>), &str)>,
+    lossy: Option<(&super::LossySource, &str)>,
 ) -> Result<bool> {
     let write_file = |path: &str, bytes: &[u8]| {
         if let Some((source, cmd)) = lossy {
@@ -741,15 +741,16 @@ pub(crate) fn write_export_file(
 /// ([`vectorcraft_format::write_atomic_checked`]): a folder on the path that is replaced after the
 /// check does not redirect the write. A file put in place is given to the thread's write record
 /// ([`crate::file_access::with_write_record`]). A name noted as free ([`super::expect_new`]) is only
-/// created: a file there by now is kept, and the write after that refusal replaces it.
+/// created: a file there by now is kept, and the write after that refusal replaces it, unless the
+/// caller asks about the file first ([`super::asking_if_taken`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn write_checked(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
     if super::expects_new(path) {
         return create_checked(path, fill).map_err(|e| {
-            if e.kind() != std::io::ErrorKind::AlreadyExists {
+            if !vectorcraft_format::name_taken(&e) {
                 return e;
             }
-            super::settle_new(path);
+            super::new_names::refuse_taken(path);
             std::io::Error::new(e.kind(), super::new_names::NAME_TAKEN)
         });
     }

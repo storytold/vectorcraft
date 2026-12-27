@@ -481,6 +481,9 @@ pub struct ViewFlags {
     /// View → Show/Hide Curvature Comb: draw the curvature comb of the selected paths.
     #[serde(default)]
     pub curvature_comb: bool,
+    /// View → Show/Hide Font Metric Guides: draw the font metrics of Create Font on the glyph artboards.
+    #[serde(default)]
+    pub font_metric_guides: bool,
     /// Type → Show Hidden Characters.
     pub hidden_chars: bool,
     /// Edit › Spelling › Auto Spell Check: a red underline under the words of the type its
@@ -515,6 +518,7 @@ impl Default for ViewFlags {
             gradient_annotator: true,
             live_paint_gaps: false,
             curvature_comb: false,
+            font_metric_guides: false,
             hidden_chars: false,
             auto_spell_check: false,
             templates: true,
@@ -1133,6 +1137,10 @@ pub struct UiState {
     /// swatches) or "" (none) (`ui.colorGuideLimit`).
     #[serde(default)]
     pub color_guide_limit: String,
+    /// Color Guide panel: Show None, Black and White in its panel menu, which draws the three
+    /// swatches beside the harmony rule (`colorGuide.plain_colors`).
+    #[serde(default = "yes", deserialize_with = "crate::panels::color::deserialize_show_recent_colors")]
+    pub color_guide_plain_colors: bool,
     /// Color Guide panel: the base color, set by a color chosen in the Color panel, the Swatches
     /// panel or the Color Picker and by the panel's base chip (none: the current color). Not
     /// saved.
@@ -1975,6 +1983,7 @@ impl Default for UiState {
             flattener_preview: Default::default(),
             fold_preview: Default::default(),
             color_guide_limit: String::new(),
+            color_guide_plain_colors: true,
             color_guide_base: None,
             color_guide_spot: None,
             align_to: Default::default(),

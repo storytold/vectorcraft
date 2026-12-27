@@ -146,9 +146,10 @@ The original artwork stays in place.
 In **Create Font**, open the **Features** tab and choose **Import Feature File**
 or **Export Feature File** to exchange `.fea` files of up to 2 MiB. The supported
 blocks are `liga`, `salt`, `smcp`, `calt`, `kern`, and `ss01` through `ss20`.
-Each block in an import replaces that block's draft rules; omitted blocks and
-other font settings stay intact. Imported rules use glyphs mapped to artboards,
-and unsupported rules are refused. Export writes production glyph names.
+Each block in an import replaces that block's draft rules. A `kern` block also
+clears `features.kerningClasses`. Omitted blocks and other font settings stay
+intact. Imported rules use glyphs mapped to artboards, and unsupported rules
+are refused. Export writes production glyph names.
 
 Automation uses `document.importFontFeatures` with `source` text, `path`, or a
 file `name` and `dataBase64`. It returns the validated `features` and `pairs` for
@@ -256,6 +257,20 @@ x-height, and space advance. Ascender and descender start at the artboard
 baseline and the remaining artboard height. These settings change the font
 metrics while the baseline places the outlines. The line height equals the
 ascender minus the descender plus the line gap.
+
+Turn on **Show Font Metric Guides** there, or choose **View > Show Font Metric
+Guides**, to draw the metrics across every glyph artboard: the baseline, the
+ascender and the descender, and the cap height and x-height when they are set.
+The active artboard also shows the names of the metrics. A name is left out
+where it does not fit. The guides follow the settings in the open Create Font
+window, the settings saved in the drawing while the window is closed, and the
+defaults when none are saved. They mark heights only. A glyph's side bearings
+and fitted margins have no guide. No guides show while the artboards
+are hidden, in **Trim View** or **Presentation Mode**, or when the font settings
+or the names of the glyph artboards cannot be used for a font. In the last case
+the status bar gives the reason. `view.fontMetricGuides {}` turns the guides on
+or off and returns the new state. It is a view setting: it is not saved in the
+document and makes no undo step.
 
 Automation accepts `features.fontMetrics` in `document.setFontSettings`,
 `document.suggestKerning` and `document.exportFont`, and each command rejects
@@ -501,7 +516,8 @@ The command returns the indices it renamed, whether the drawing changed, and the
 Open **Edit kerning pairs** on the **Kerning** tab to adjust a pair from the sample or from the
 existing kerning list. Use **Apply kerning to groups** to set an adjustment
 for every combination of up to 64 mapped characters on each side. The
-editor adds or replaces those pairs in the list. The headless
+editor adds or replaces those pairs in the list. Use **Kerning classes** to
+save named classes of characters and the kerning between two of them. The headless
 `document.groupKerning` command accepts `left`, `right`,
 `adjustment`, and optional `pairs` and `sequence`. It returns the resulting
 pair list without changing the drawing. **Check** checks the current drawing and
@@ -636,10 +652,34 @@ metrics for a drawn glyph. Import reads the
 default outlines and metrics of one face. Layout rules, variable axes and
 color layers require separate authoring.
 
+Import also reads UFO 3 sources: a UFOZ archive of up to 32 MiB, or a UFO
+folder. In Create Font, choose a UFOZ archive like any other font, or use
+**Browse UFO font folder** on the desktop. The font browser lists the
+characters, and below them the glyphs that have a name and no character.
+A character gets a `U+` artboard, and a named glyph gets an artboard named
+`glyph:` and its name, as wide as its advance. A named glyph needs an advance
+above zero and an outline whose center lies inside that advance. The drawing
+keeps the family, the style, the font information, the vertical metrics, the
+advances and the kerning of the chosen characters. Kerning groups become
+kerning classes. A group that Create Font cannot store as a class becomes
+individual pairs. A glyph that only places other chosen characters becomes a component rule
+with an empty artboard. Scaled, rotated or mirrored components, components
+of glyphs that are not chosen, and recipes that Create Font cannot store
+become outlines. All values are scaled to 1,000 units per em, and the
+offsets in component rules are rounded to whole units. Import omits
+anchors, OpenType features, guidelines, images, other layers and the kerning
+of named glyphs. It skips contours of a single point. Any other open contour
+stops the import with the name of its glyph.
+
 `document.importFontOutlines` accepts `characters` and either a local
 `path` or both `name` and `dataBase64`. It returns the new document
 `index`, the number of `glyphs`, and a `warning` about omitted font
 features. Local files may be up to 32 MiB.
+For a UFO source, `path` can also name the folder, and `glyphs` takes a list
+of the names of glyphs without a character. `characters` and `glyphs` hold 1
+to 256 together, and either can be left out. Pass the optional
+`sourceSha256` string from `document.fontFileCoverage` to reject a changed
+UFO source. Only UFO sources accept this option.
 For TTC or OTC, call `document.fontCollectionFaces` with the same file
 input. The result has `collection`, and for a collection, `sha256` and
 `faces` with each face's `index`, nullable `family` and `style`,
@@ -650,8 +690,13 @@ zero-based `faceIndex` to `document.importFontOutlines` and optionally
 Standalone fonts accept only index zero or an omitted index.
 `document.fontFileCoverage` accepts the same file input and `faceIndex`
 and returns `faceIndex`, a string of nominally mapped `characters` in
-code-point order, and `coveragePartial`. Choose a physical face index for
-collections. The query leaves all drawings and installed fonts alone.
+code-point order, `glyphs`, and `coveragePartial`. `glyphs` lists the names
+of the glyphs without a character in a UFO source, and is empty for other
+fonts. Only a UFO source returns `sourceSha256`. For an archive it is the
+SHA-256 of the archive bytes. For a folder it covers the names, lengths,
+and bytes of the files read, in the order the reader reads them. Choose a
+physical face index for collections. The query leaves all drawings and
+installed fonts alone.
 It lists up to 131,072 mappings, and `coveragePartial` reports when the
 mapping list is incomplete. A mapped character may have no visible outline.
 In Create Font, **Browse font characters** opens the selected font before
@@ -661,7 +706,9 @@ Import checks the actual outlines. Browser imports use the captured font
 contents, and native collection imports check that the selected collection
 has not changed. For a native standalone font, **Choose font for import**
 enters the selected characters and opens the existing font picker again.
-The user chooses which file to import. Cancel leaves the current drawing
+The user chooses which file to import. For a native UFO source,
+**Import selected glyphs** or **Import selected characters** reads the
+chosen archive or folder again, and stops if it changed. Cancel leaves the current drawing
 untouched. The existing typed-character import remains available.
 WOFF and WOFF2 data may expand to at most 32 MiB. The WOFF2 limit covers
 the table sizes in the WOFF2 table directory, the decompressed table data,
@@ -671,7 +718,7 @@ font collection is rejected, and so is a WOFF2 file that lists a table twice
 or gives a table a transform version the format does not define. A
 transformed `hmtx` table beside a stored `glyf` table is rebuilt from the
 glyph bounds, and a font with short `loca` offsets keeps them.
-In the web build, **Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC** checks the chosen
+In the web build, **Choose TTF, OTF, WOFF, WOFF2, TTC, OTC, or UFOZ** checks the chosen
 file's size before reading it and refuses a file over 32 MiB.
 Use `path` for files that would exceed the transport's inline request limit.
 Export to a different file to preserve the original font. An inline
@@ -905,6 +952,7 @@ with a ligature or alternate, enter the replacement character in the sample.
 | `alternates` | `A=BC` | The `salt` feature offers B and C as alternate forms of A. |
 | `layers` | `A=B#FF0000+C@gradient` | COLR and CPAL draw B in red and then C with the gradient drawn on its artboard. The A outline is the monochrome fallback. Solid colors also accept `C#0066FF`. |
 | `ligatureCarets` | `ﬁ=150,ﬃ=200+400` | The `GDEF` ligature caret list places the text cursor inside a ligature glyph at these x positions in font units. A ligature of N characters takes N−1 increasing positions between 0 and the glyph's advance. `GDEF` keeps one caret list per glyph, so text that sets the ligature upright in a vertical line reads the same values as heights above the baseline. When saving settings, the glyph supplies its own advance unless it is built from `components`, in which case saving follows the first component of each nested recipe to the last glyph. If the glyph or any first component along that path is an attached mark, saving uses an advance of 0. Otherwise, saving accepts caret positions below 16,000 font units if the glyph supplying the advance is auto-fitted (`autoSpace: true` and no `glyphMetrics` entry for that glyph), and uses that glyph's advance in all other cases. OpenType export checks the final advance. When the font positions combining marks, saving and export reject carets on a glyph the font classes as a combining mark, since shaping gives that glyph no advance. A letter followed by combining marks counts as one character. Carets may be set on a ligature or fraction output, on an alternate of either output, or on a glyph that replaces any of those glyphs through one or more later contextual, small-cap or stylistic-set substitutions. An alternate of a fraction output counts as a source from that fraction: most text applies `salt` before `frac`, but shapers that apply features in stages, such as the Arabic and Indic shapers, apply `frac` first. All source sequences for that glyph must have the same number of characters. A contextual substitution counts as a source whether or not its neighboring glyphs can occur, so a contextual rule whose context never forms can still make the counts conflict. Each feature can be on or off independently. With `frac` on, each fraction input glyph can come from a typed character, an alternate of a typed character, a ligature, or an alternate of a ligature. Ligatures and alternates can each apply to any part of the text. When the fraction output reaches the caret glyph only through an alternate, the fraction input glyphs come from typed characters or ligatures without an alternate step. The source text must fit in one script run. Validation counts every such source text that can reach the glyph, including text that shaping would normalize. Fonts with conflicting source counts may need those ligatures or fractions to map to separate glyphs. Each validation shares a budget of 4,096 candidate source sequences across all fraction rules and caret entries. Reusing a fraction result for the same input and the same allowance for input alternates uses none of that budget. Validation reports “Use fewer overlapping ligatures or alternates when setting carets for fractions.” if it needs to examine another candidate after using the budget. In a variable font each caret follows the glyph's advance proportionally and stays in the same position as slant changes. At each variation peak, export tries the nearest eligible integer rounding first. In regions whose advance delta is zero, export tries an eligible all-zero correction first without using the search budget. It can revisit earlier rounding choices to keep carets at least one font unit apart and one unit inside the glyph advance at every combination of axis breakpoints. Export reports a spacing error if it finds no fit within 4,096 candidate tuple assignments per glyph. |
+| `kerningClasses` | `{"left": [{"name": "A", "glyphs": ["A", "Á"]}], "right": [{"name": "V", "glyphs": ["V", "W"]}], "pairs": [{"left": "A", "right": "V", "amount": -80}]}` | The `GPOS` kerning moves every pair of a character in the left class and one in the right class by the same amount. An entry in `pairs` text replaces the class adjustment of its two characters, also when it is 0. A character can be in one class per side. Each side takes up to 128 classes and 2,048 characters. SVG and UFOZ keep the classes. A `kern` block in an imported feature file clears them, and feature file export refuses them. |
 | `weightMasters` | `A=B,V=W` | The `wght` axis interpolates from the original glyph at 400 to the second drawing at 900. |
 
 For color layers, align the artboards and keep automatic margins off to
@@ -3150,9 +3198,17 @@ Files placed only on hidden layers bring no plate. Hiding a layer inside a group
 its files bring their inks in their usual order.
 `color.plates`, `color.samplePlate`, and `view.separationsPreview` return `"incomplete": true` when they scan every placed file
 and a file could not be read, exceeded nesting limits, or had only its preview available after the scan.
-The key is omitted otherwise, including when `view.separationsPreview` lists only placed files that are already cached.
+The key is omitted otherwise, including when `view.separationsPreview` leaves the preview off, which reads no file.
 If `color.samplePlate` or `view.separationsPreview` rejects an unknown plate and a placed file could not be read,
 the error also mentions the read failure.
+While the preview is on, `view.separationsPreview` reads every placed file before it replies, so its list of plates is full.
+`readFiles: false` makes it read none: it lists the plates of the document and of the placed files read already, returns `"incomplete": true`
+when a placed file has not been read, and rejects a plate that it does not know. The Separations Preview panel uses this form and reads
+the files in the background, so the plates of their inks appear in the panel as the files are read.
+`view.separationsPreview {on: true}` on a preview that is off and `{allPlates: true}` show every plate, and `"allPlates": true` in the reply says so:
+the plate of an ink found later shows too. Hiding a plate, or naming the plates to show, leaves a list, and the plate of an ink found later is hidden.
+The proof state that `view.proofSetup`, `view.proofColors` and `view.overprintPreview` return has `allPlates` too. While it is true, `separations` lists
+the plates of the document and of the placed files read already.
 
 `view.separationsPreview {soloToggle: plate}` is the Separations panel's Alt-click on a plate's eye: it shows that
 plate alone, and when that plate is already the only one of the active document's plates shown, it shows every
@@ -3179,6 +3235,29 @@ warning says so. `<image>` files (relative links are
 found in the SVG's folder; only files on this computer or the SVG's network share are read, and pasted SVG reads only
 absolute paths) stay linked images (see Linked images); SVG files and `data:` SVGs become art; a file that
 can't be read becomes a placeholder in its box, named in `warnings` and, in `document.open`'s reply, in `missingLinks`.
+A raster file in the SVG's folder or its subfolders that an `<feImage>` links to is embedded in the SVG filter effect as
+a data URL, and one of the `warnings` names the embedded files. A filter holds at most 64 KB, its images included, and
+the files in the filters of all objects take at most 64 MB. A filter whose files are elsewhere, can't be read, aren't
+raster images, have more than 16,777,216 pixels or pass these limits is left out, with `warnings`.
+A `<use>` in the drawing or in a definition the drawing uses shows the element it links to in another SVG file
+(`icons.svg#leaf`). The file is read by the rules for `<image>` files, and keeps its own ids and style sheets. The art
+inherits from the `<use>`. The file's own links to other files are followed as long as the shortest way to an element
+goes through at most four files. Those in an object or group whose own `display` is `none` aren't. An SVG opened by `path` is told from a file
+beside it with the same text. With `dataBase64` or pasted text the path isn't known, so the first linked file in the
+SVG's folder with the same text counts as the SVG itself, and a link in it that leads back to itself is left out. `warnings` counts the `<use>` elements left out: the file or the element can't be read,
+the link names no element or leads back to itself, or the SVG with the art of other files is past an import limit (then
+none of that art comes in). A `<use>` in an SVG that an `<image>` shows doesn't show the art of another file: it is left
+out and counted too.
+Each reason an `<image>` is left out, but for `visibility="hidden"`, gives one of the `warnings`: a damaged data URL or
+one of a type that isn't read, a TIFF with more pixels than may be decoded, an SVG image that can't be read or has no
+size, and a file linked from an embedded SVG image. A TIFF, a linked image of any other type but PNG, JPEG, GIF and WebP
+(a BMP, say), and an image its orientation turns is converted, and left out when its pixels can't be read
+(a linked one becomes a placeholder). So is a raster image whose size can't be read. Any other raster image whose pixels
+can't be read is kept, with a warning, but for one with more pixels than may be decoded, which is kept without one and
+does not count toward the limit below. An image with `visibility="hidden"` is not imported, without a warning when it can
+be read, and with the warning of a shown one when it or its pixels can't. Import checks a limited amount of pixels of these
+other images, the shown ones first. Past the limit it reads only the linked images it makes a smaller preview of, and the
+others give no warning.
 A color import can't read
 (`color()`, `lab()`, `oklch()`) is passed over, as CSS does: the declaration or attribute before it applies
 (`fill:#f00;fill:color(display-p3 1 0 0)` is red), else the inherited or initial color, and then `warnings` names it.
@@ -4601,7 +4680,8 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   with one for each; `null` is the same as leaving it out), else as the model's policy does (`convert` converts, the
   others keep the numbers). Colors whose source or destination profile is not available keep their numbers, also
   with `convert`. `clipboard.profileMismatch` lists the models that differ, only those whose colors the copied
-  objects use (with `sourceDocument` and `ids`, the objects a drop brings; with `allArtboards: true`, without the
+  objects use (with `sourceDocument` and `ids`, the objects a drop brings; with `into`, the copied characters where
+  `text.paste` puts them; with `allArtboards: true`, without the
   background colors of copied artboards, which Paste on All Artboards leaves behind), and gives `convertible: false`
   for a model whose colors can't convert. With `askMismatchPaste` on, the desktop app asks first on Paste and on a
   drag between documents, and offers only Preserve Numbers for a model that can't convert. A question about both
@@ -9265,7 +9345,7 @@ dropped.
 
 ## Recent commands
 
-Help › Search Commands… keeps the last commands, tools, panels and effects picked from it, most recent first: an
+Help › Search Commands… keeps the last commands, tools, panels, panel options and effects picked from it, most recent first: an
 empty search lists them, and so does the Recent Commands list beside the search field. The desktop app saves the ids
 with the UI state, and also how many times each command was picked, which ranks the results.
 `help.clearRecentCommands {}` (Clear Recent Commands) empties the list, the saved ids and the pick counts, and
@@ -12119,7 +12199,7 @@ Page Up and Page Down change Z without rounding fractional X and Y values.
 
 ## Map Art
 
-`threeD.mapArt {surface?, symbol?, x?, y?, scaleX?, scaleY?, rotation?, fit?, clearAll?, shade?, invisible?, index?, item?, ids?|id?}`
+`threeD.mapArt {surface?, symbol?, x?, y?, scaleX?, scaleY?, rotation?, fit?, clearAll?, shade?, invisible?, split?, index?, item?, ids?|id?}`
 is the Map Art… button of the Extrude & Bevel (Classic) and Revolve (Classic) dialogs. It maps a document symbol onto
 one numbered surface of each selected object's classic 3D effect, edits that map or removes it, in one undo step
 ([Map artwork to a 3D object](https://web.archive.org/web/20210601162814/https://helpx.adobe.com/pdf/illustrator_reference.pdf#page=189)).
@@ -12130,9 +12210,11 @@ Rotate (Classic) and the other 3D effects take no map.
   from corner to corner of the outline, then the bevel above each wall. A hollow solid (`cap` false) has no caps, so
   its numbering starts at its first side wall, and a solid whose bevel is as deep as the solid has no walls, so its
   bevels follow its caps. A side wall is laid out at its own length, and a bevel at the length of
-  the wall below it. Revolve (Classic) has one surface, its swept
-  side; on a group it is the side of the member with the longest profile, and the other members take no map. The
-  numbering is VectorCraft's own.
+  the wall below it. Revolve (Classic) numbers one surface for each part of the profile between corner anchors, from the
+  first anchor along the path, contour by contour and shape by shape. A part on the axis is left out. With `angle` above
+  0 and below 360 and `cap` true, the two cut faces of each shape follow its parts, unless the cut has no area. An object with more than 256 surfaces, and one
+  whose maps were saved before the parts were numbered, has one surface: its side, on a group the side of the member with
+  the longest profile. The numbering is VectorCraft's own; see [three-d.md](three-d.md#map-art).
 - `symbol` names the symbol mapped onto the surface, and `null` removes the surface's map, also a map kept past the
   object's surface count; `null` with `x`, `y`,
   `scaleX`, `scaleY`, `rotation` or `fit: true` is refused. Omitted, the surface keeps its map's symbol, even one the
@@ -12145,15 +12227,25 @@ Rotate (Classic) and the other 3D effects take no map.
 - `clearAll` (Clear All) removes every map first, so with `surface` only that surface's map is left.
 - `shade` (Shade Artwork) gives the mapped art the tone and highlight of its face, and `invisible` (Invisible
   Geometry) draws only the mapped art.
+- `split` (Split into Surfaces) changes a Revolve (Classic) whose maps lie around its whole side to one surface for each
+  part of the profile. The map moves to the part that the center of its art lies on, and the art is cut off at the ends
+  of that part. A center past an edge of the side stays as far past the place of that edge on the part. It takes only `index`, `item`, `ids` and `id` with it, and is refused for Extrude & Bevel (Classic), for
+  an effect without such a map or with maps past surface 1, for an object with more than 256 surfaces or when the moved
+  map exceeds the X or Y offset limit.
 
-One of `surface`, `clearAll`, `shade` and `invisible` is required. Without `index` each object's first Extrude &
+One of `surface`, `clearAll`, `shade`, `invisible` and `split` is required. Without `index` each object's first Extrude &
 Bevel (Classic) or Revolve (Classic) is edited, its own before its fills' and strokes'; `item` needs `index`. A surface
 past the count (except to remove a map kept there), an unknown symbol, a value out of range, an unknown key or an object without one of the two effects is
 refused, and nothing changes. When nothing changes, no undo step is recorded. It returns `{ids, maps}`: the objects
 changed and the first object's maps.
 
 The maps are the effects' `mapArt` (up to 64 `{surface, symbol, x, y, scaleX, scaleY, rotation}` objects),
-`mapShade` and `mapInvisible` parameters, which `effect.setParams` also edits. A map past the object's surface count
+`mapShade` and `mapInvisible` parameters, which `effect.setParams` also edits. Revolve (Classic) also has `mapRuns`:
+true places its maps on the parts of the profile, and false places them around the whole side as surface 1.
+`threeD.mapArt` sets it with the first map: true, or false when the object has more than 256 surfaces. When a script
+supplies `mapArt` through `effect.apply` or `effect.setParams`, include `mapRuns: true` to number the parts if the effect
+doesn't already have it set to true. With `effect.setParams`, an effect that already has `mapRuns: true` keeps it when
+the script omits `mapRuns`. A map past the object's surface count
 draws nothing, as the archived reference describes; the Wireframe surface draws no mapped art. The canvas, exports and
 `effect.expandAppearance` draw the mapped art the same way, and renaming a symbol renames it in the maps. The limits
 and the shading of the mapped art are VectorCraft's own; see [three-d.md](three-d.md#map-art).
@@ -15242,6 +15334,18 @@ For SVG saves, Show Code and Show in Browser use the output units resolved by th
 
 SVG and SVGZ export preserve the sides of an uneven width profile when a symbol instance is mirrored.
 An instance whose stroke needs this correction is written as its own art so SVG viewers draw it as on the canvas.
+
+After an SVG or SVGZ file opens with a warning about something the document left out or changed (an image, a color, a
+linked file that wasn't found, a script, a filter, editing or variable data…), a save or export to its own path needs
+`acknowledgeLoss: true`, and the desktop app asks first. A warning that a text came in as several objects needs no
+`acknowledgeLoss`. These are VectorCraft's own rules. For every format, `document.save`, `file.saveAs` and `file.saveCopy`
+stop needing it once they have replaced the file, and `file.revert` decides it again from what it reads. After Save As,
+the file the document was opened from and the file a revert reads each need it, until a save has replaced that one. A
+document keeps 100 such files besides the first. With more, every other file that is there needs it until a save replaces it.
+For these three commands, `acknowledgeLoss` can also be a list of up to 2,000 paths, which accepts the loss of those files
+alone, for a save that writes a file per artboard. Give the real path of each refused file, absolute and without links or
+`..` (on Windows in its extended form, such as `\\?\C:\art.svg`). The refusal can name the file by another path. The
+real path of another hard link to the file counts too, and any other spelling does not.
 
 ## SVG interactivity
 
@@ -18552,7 +18656,7 @@ draw as a PNG export does, for Print as Bitmap, and for the art's colors (not it
 document written with `documentColors: "srgb"`: `rich` draws pure CMYK black as RGB black in the pixels; CMYK ink
 exports and the document's colours stay as they are. `antiAliasedBitmaps` (off by default;
 desktop app): in View › Pixel Preview, on softens placed and embedded bitmaps; off, their pixels stay hard-edged.
-`smoothBitmaps` (Display Bitmaps as Anti-aliased Images, on by default): the same choice for the canvas unless
+`smoothBitmaps` (Display Bitmaps as Anti-aliased Images, off by default): the same choice for the canvas unless
 Pixel Preview draws its own pixel raster, which requires a document pixel larger than a screen pixel and a region
 within the display's texture limit; off, placed and embedded bitmaps drawn larger than their pixels show each pixel
 as a hard-edged square. Both preferences also cover images inside pattern tiles and placed documents. An image marked
@@ -18573,7 +18677,7 @@ Import Preferences… in the Preferences window shows that warning in the status
 
 With `menuToggleCheckmarks` on, a checkmark means the named item is visible for Show Edges, Show Template,
 Show Corner Widget, Show Shape Widgets, Show Text Threads, Show Hidden Characters,
-Show Gradient Annotator, Show Live Paint Gaps, Show Curvature Comb, Show Artboards, Show Rulers,
+Show Gradient Annotator, Show Live Paint Gaps, Show Curvature Comb, Show Font Metric Guides, Show Artboards, Show Rulers,
 Show Video Rulers, Show Bounding Box, Show Transparency Grid, Show Missing Links, Show Guides, Show Grid,
 Show Slices, Show Print Tiling, and Show Grid in the Perspective Grid submenu. Show Rulers in that submenu is
 checked when perspective rulers are enabled. They appear while the perspective grid is visible.
@@ -20003,7 +20107,8 @@ color first.
 
 A global or spot swatch whose name the document gives another colour is a conflict: `clipboard.conflicts` lists
 them (with `allArtboards: true`, the colors as Paste on All Artboards brings them, without the background colors of
-copied artboards), and `swatchConflict` answers: `"merge"` (the default: the objects take the document's swatch), `"add"` (the
+copied artboards; with `into: {id, start, end, clear?}`, those of the characters copied last from type, as `text.paste`
+puts them there), and `swatchConflict` answers: `"merge"` (the default: the objects take the document's swatch), `"add"` (the
 pasted swatch comes in renamed) or one answer per name. When paste renames a spot swatch, it also renames the
 corresponding plate of a separated image. When a merged swatch turns a pie's wedge from light to dark
 or back, the legend labels in that pie's wedges take the contrast a redraw gives them (white on a dark wedge, black on
@@ -21516,7 +21621,10 @@ with the values of the ASCII file. It is refused when a curve written as a splin
 counts don't fit in the format's 16 bits. A DWG export doesn't use `binary` and notes that in `warnings`. `selectedOnly` writes only the
 selected objects in their layers (every export takes it), and `useArtboards: true` writes one drawing per chosen
 artboard holding the art over it. Type whose bounds are off the artboard is still
-written when the miter spikes of its outlined character strokes, or the glyphs of its text entity, reach it. `dxfPreset: "cnc"` (CNC / CAM; default `"custom"`) sets the options for cutting
+written when the miter spikes of its outlined character strokes, or the glyphs of its text entity, reach it. Art inside a clipping path,
+type included, is left out when the path encloses no area, and with `useArtboards: true` also when the bounds of its
+outline are off the artboard. There is no warning for that; other clipped art over the artboard is written whole, with
+one. `dxfPreset: "cnc"` (CNC / CAM; default `"custom"`) sets the options for cutting
 software that the call does not give: version `2000` (the oldest version that has both lightweight polylines and lineweights), `unit:
 "mm"` and `scale: 1`, `colors: 256` (all version 2000 holds), `preserve: "editability"` with `alterPaths: false` (every
 stroke a center line), `outlineText: true` (type as paths), `includeImages: false` and `includeHatches: false` (the
@@ -22449,7 +22557,9 @@ outlines; gradients become images clipped to their shape, pattern fills their ti
 effects images rendered at the document's raster effects resolution. The header's frame is the artboard in 0.01 mm.
 WMF flattens curves into polygons in 16-bit units behind a placeable header (1440 units an inch, fewer for pictures
 over about 22 inches); it has no clipping, transparency or gradients, so clipped art is written whole, images over
-white and gradients and patterns as one colour. What a format leaves out comes back in `warnings`. A gradient fill or
+white and gradients and patterns as one colour. Art inside a clipping path is left out of both formats when the path
+encloses no area or the bounds of its outline are off the page, without a
+warning for it. What else a format leaves out comes back in `warnings`. A gradient fill or
 stroke that EMF writes as an image keeps its opacity. Other transparent fills and strokes are written opaque, in both
 formats, with a warning; objects, fills and strokes at 0% opacity, and gradients whose every stop (every point, for a
 freeform gradient that has points) is at 0% opacity, draw nothing and are left out without one, whatever their blending
@@ -22577,8 +22687,8 @@ the frame within 16-bit coordinates. The writer follows the opcodes and data lay
   written upright, filling their bounds, with a warning. PICT has no transparency: images are written over white, with
   a warning.
 - Type is written as outlines. Clipping masks, gradients, patterns, transparency and blending are written as WMF writes
-  them (clipped art whole, gradients and patterns as one color), each with its warning. Art at 0% opacity is left out,
-  as in WMF.
+  them (clipped art whole, and gradients and patterns as one color), each with its warning. Art inside a clipping path
+  that WMF leaves out is left out without a warning, and so is art at 0% opacity.
 
 `document.open` reads a written picture back with the reader above.
 
@@ -23084,7 +23194,8 @@ couldn't be decoded and is missing from the image; the files are written all the
 background. The defaults write the page described above.
 
 - HTML: `xhtml` (default false) writes XHTML 1.0 Transitional, with lowercase, quoted and closed tags and an `alt` on
-  every image, whatever the next keys say. A slice's own HTML is written as given, so it has to be valid XHTML itself.
+  every image, whatever the next keys say. A No Image slice's own HTML is written as well-formed XML; HTML that cannot be
+  (elements that overlap, say) is written as given, and `warnings` names its slice.
   `tagCase` and `attributeCase` are `lower` (default) or `upper`.
   `alwaysQuote: false` quotes only the attribute values that need it, and `alwaysAlt: false` leaves `alt` off images
   without alternative text (both default to true). `indent` is `none` (default), `tab`, `spaces2`, `spaces4` or
@@ -23419,8 +23530,8 @@ its caps and the other solids stay plain, or carry the graphics of their own cap
 gradient or pattern lies as it does on a side without graphics: every point of the side shows the point of the art it is
 made from; a bevel that stands outside that art shows the art nearest to it. The texture of a side is as long as
 its outline, so a small graphic on a large object needs a larger `textureSize` there than on a cap.
-The [Map Art](#map-art) of Extrude & Bevel (Classic) and Revolve (Classic) is exported the same way: each cap, wall, bevel
-or Revolve's side with a map is a mesh of its own (in glTF, a primitive of its own in the object's one mesh), and its
+The [Map Art](#map-art) of Extrude & Bevel (Classic) and Revolve (Classic) is exported the same way: each cap, wall, bevel,
+part of Revolve's profile, cut face of Revolve or whole side of Revolve with a map is a mesh of its own (in glTF, a primitive of its own in the object's one mesh), and its
 texture is that surface laid out flat, the face's paint under the symbol, at the place the canvas gives it.
 In glTF, USDA and USDZ the material shows the texture from both sides. As on
 the canvas, the opacity of the fill or stroke and the transparent stops of a gradient apply to the face and its mapped art together. These rules are VectorCraft's own:
@@ -23967,8 +24078,9 @@ percents, RGB and gray in 8-bit values, a spot swatch's color as a named library
 with the swatch's look, and Registration; Lab colors are written as RGB. Strokes keep their width, caps, joins and
 dashes, and dash and gap lengths are rounded to whole stroke widths, the unit the file stores them in. Type is written
 as its glyph outlines, gradients and patterns as one color, and strokes the file can't hold (aligned inside or
-outside, width profiles, arrowheads) as their filled outlines. Clipping masks are not applied, and art that crosses
-the edge of a page is written whole, including the part past the edge. Layer and spot color names are written up to
+outside, width profiles, arrowheads) as their filled outlines. Clipping masks are not applied, except that the
+art inside a clipping path is left out, without a warning, when the path encloses no area or the bounds of its outline
+are off the page. Art that crosses the edge of a page is written whole, including the part past the edge. Layer and spot color names are written up to
 4,096 characters, and a name longer than 256 characters opens again shortened, as the CMX import reads it. Placed
 images, transparency, blend modes and raster effects are left out, and so is art at 0% opacity, which draws nothing.
 A fill that uses the nonzero rule is written even-odd; the warnings say so when the shape crosses itself, or when
@@ -24312,7 +24424,15 @@ Characters copied from another document and pasted into type bring what they use
 graphics, patterns, global and spot swatches, gradient swatches, character and paragraph styles, composite fonts and
 Kinsoku sets. They come in by the rules of `edit.paste`: one of the same name that differs comes in renamed, and the
 text is linked to the new name, while a global or spot color whose name the document gives another color takes the
-document's color. Colors from another profile follow the policies in Color Settings. The app does not ask about either.
+document's color. Colors from another profile follow the policies in Color Settings. In the app, Paste in the Type tool
+asks about both first, as Paste on the canvas does: Paste Profile Mismatch when `askMismatchPaste` is on, then Swatch
+Conflict, each only about the characters as they paste there. OK pastes what the clipboard
+holds then at the selection the question was asked for, or pastes nothing, with a message, when the clipboard has no
+text any more, that type is no longer being edited or its text has changed. A paste that waited behind another paste
+is the exception: OK pastes the characters its question was about, whatever was copied since. Cancel pastes nothing.
+`text.paste` and a script's `app.paste()` do not ask. Neither does Paste of a lone straight quote that Use Typographer's
+Quotes changes to another character: it goes in without the copied formatting, in the look of the text around it. Where
+the document's quote is that same straight quote, it keeps the copied formatting, and Paste can ask about it.
 The style of a paragraph that joins the paragraph it is pasted into is not used and does not come in. The text and its
 resources are one undo step, which typing does not join. A paste that leaves the text as it was and brings nothing in
 makes no undo step, so Undo then takes back the edit before it. In threaded text, the Type tool goes on after the
@@ -24415,12 +24535,13 @@ the new art would take too much work, so text wrap options were removed from it"
 `imageTrace.makeAndExpand` list it in `warnings`, and `type.createOutlines`, `object.path.outlineStroke`,
 `object.expand`, `effect.expandAppearance`, `symbol.breakLink`, `symbol.delete`, `object.repeat.expand`,
 `brush.delete`, `object.rasterize`, `imageTrace.expand` and `object.flattenTransparency` have it in `warning` and list
-it apart from their other warnings in `warningDetails`. `effect.expandAppearance`, and `object.expand`
-where it expands the appearance, can still drop the options without the warning on a clip group that has an effect of
-its own, when its clipping path has a stroke and text wrap options and the expanded outline of that path passes this
-limit. On an Image Trace object, `object.textWrap.make`, `object.textWrap.release`, and `object.textWrap.options` with
-an `offset` or `invert` take them off that image. `object.textWrap.options` with neither reads the options of the Image
-Trace object and leaves those of the image. These rules are VectorCraft's own.
+it apart from their other warnings in `warningDetails`. When an image replaces a clipping path, `object.expand` and
+`effect.expandAppearance` can drop the clipping path's options without this warning. `imageTrace.expand` has it for
+the options that this limit left on the hidden image, and not for ones set on that image after tracing, unless tracing
+again leaves those there too. An Image Trace object from a file that does not record this (no `wrapLeft`) goes by the size of its
+outline now: past the limit, the warning is there for any options on the hidden image, also ones set after tracing. On an Image Trace object, `object.textWrap.make`, `object.textWrap.release`, and
+`object.textWrap.options` with an `offset` or `invert` take them off that image. `object.textWrap.options` with neither
+reads the options of the Image Trace object and leaves those of the image. These rules are VectorCraft's own.
 
 An envelope, blend, Repeat, Repeater, Intertwine group, Live Paint group or compound path made of wrap objects takes
 their text wrap options when every shown object it is made of has the same ones, and area type wraps around it instead
@@ -27054,6 +27175,12 @@ all in one undo step. `flip` left out or false gives the left; true with `mode: 
 {"name":"run_command","arguments":{"command":"text.createInPath","params":{"path":4,"mode":"onPath","text":"Below the line","at":[120,200],"flip":true}}}
 ```
 
+While the pointer is where a click with a Type tool would start to edit existing type, the canvas shows in the color of
+the type's layer, also with Smart Guides off, the baselines of point type, the frame and the baselines of area type, or
+the path of type on a path. Type in perspective shows its box in place of the frame or the path. Nothing shows with
+View › Hide Edges on, or over the type being edited. No Smart Guides show where a click edits type, since it makes no
+new type there.
+
 Type on an open path that starts before the path's start keeps every character, and the characters whose middle falls
 before the path's start are not drawn. A `flip` starts it at the start bracket, and dragging the center bracket slides
 it from where it starts and no further before the path. Past the path's end, text that does not fit is overflow, as
@@ -28714,13 +28841,14 @@ keep their size and place. A selected path of a compound path in perspective cou
 it is selected alone or first: the box takes in the whole compound path, and the resize scales all of it. An object
 selected or named together with a group that holds it goes with the group. A drag or a nudge moves the whole selection
 by the same two rules, and a path in perspective inside a compound path that is not moves by itself. The arrow keys
-measure their step on the plane of the box.
+measure their step on the plane of the box. With `wholeCompounds: true`, `perspective.nudge` moves the whole compound
+path of such a path instead, and measures its step on the plane of the first object in paint order that is in
+perspective. The journal keeps the choice, and a saved nudge without it plays as `wholeCompounds: true`.
 `perspective.transform` and `object.transformAgain` take this choice as `onePlane`. If no such object defines a box,
 `onePlane: true` transforms every target. Without the option, `perspective.transform`
 turns it on when neither `ids` nor `id` is given and `matrix` does more than move, and Transform Again uses the value
 of the transform it repeats: after a scale that named its objects and did not set `onePlane: true`, it scales every
-selected object. The journal keeps `onePlane: true`. For Transform Again across planes, it records `onePlane: false`
-when the targets differ from the ordinary selection roots. With no object IDs, `perspective.move` and a saved
+selected object. The journal keeps `onePlane: true`, and `onePlane: false` for Transform Again across planes. With no object IDs, `perspective.move` and a saved
 `perspective.transform` without `onePlane` use the ordinary selection roots, where a selected member stands for its
 compound path. A saved Transform Again without `onePlane` also uses those roots when it repeats a transform on all
 planes.
@@ -28737,7 +28865,7 @@ The perspective, width point, Liquify and Puppet Warp commands refuse a string, 
 true or false with `` `copy` must be true or false ``, naming the key, and leave the document and its undo history as
 they were: `copy`, `perpendicular` and `snap` in `perspective.move`; `copy` and `onePlane` in `perspective.transform`;
 `onePlane` in `object.transformAgain`, also when it repeats a transform outside perspective, where a true or false has no effect;
-`big`, `fine` and `copy` in `perspective.nudge`; `snap` in `perspective.draw`; `reproject` in `perspective.grid.set`; `visible` in
+`big`, `fine`, `copy` and `wholeCompounds` in `perspective.nudge`; `snap` in `perspective.draw`; `reproject` in `perspective.grid.set`; `visible` in
 `perspective.grid.show`; `adjustAdjoining` in `stroke.widthPoint.set`; `usePressure`, `simplifyOn`, `affectAnchors`,
 `affectIn` and `affectOut` in `object.liquify`, with any `tool`; and `rest` in `object.puppetWarp`. A null is refused
 the same way, except for `visible`, where it toggles the grid as the key left out does. A saved step reads a null as

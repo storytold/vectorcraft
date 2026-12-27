@@ -30,7 +30,8 @@ use crate::panels::memo::Memo;
 
 use super::cursor::ViewKey;
 use super::outline::{
-    ViewHides, c32, linked_crosses, node_outline, selection_hit_at, too_many_anchors, too_many_marks, too_many_to_mark_anchors, walk_drawn,
+    ViewHides, c32, linked_crosses, node_outline, node_outline_with_baselines, selection_hit_at, too_many_anchors, too_many_marks,
+    too_many_to_mark_anchors, walk_drawn,
 };
 // PLAN: `BodyKind`, `Win` and `ViewKey::from(CanvasView)` are canvas-w10's (cv.S1, S2, S5); their paths here follow the contract.
 use super::{BodyKind, VectorcraftApp, Win};
@@ -541,25 +542,26 @@ pub(super) fn hover(app: &VectorcraftApp, st: &DocState, tool: &str, at: Point, 
     if kept {
         return None;
     }
-    outline_of(&app.canvas.hover_outline, st, id, ViewHides::of(app))
+    outline_of(&app.canvas.hover_outline, st, id, ViewHides::of(app), false)
 }
 
 /// The hover outline of `id` in its layer colour, without the members `hides` leaves out, unless it has too many
-/// points.
-fn outline_of(cache: &HoverOutlineCache, st: &DocState, id: NodeId, hides: ViewHides) -> Option<Hovered> {
-    let key = HoverOutlineKey { doc: (st.uid, st.revision), object: id, templates_hidden: hides.templates, guides_hidden: hides.guides };
+/// points. `baselines`: that of type has the baseline of every line ([`node_outline_with_baselines`]).
+fn outline_of(cache: &HoverOutlineCache, st: &DocState, id: NodeId, hides: ViewHides, baselines: bool) -> Option<Hovered> {
+    let key = HoverOutlineKey { doc: (st.uid, st.revision), object: id, templates_hidden: hides.templates, guides_hidden: hides.guides, baselines };
     cache.resolve(key, || {
         st.doc.node(id).filter(|n| !too_many_anchors([*n], hides))?;
         let node = drawn_object(&st.doc, id)?;
-        Some(Hovered { path: node_outline(&node, &st.doc.symbol_boxes(), hides), color: c32(st.doc.layer_color(id)) })
+        let outline = if baselines { node_outline_with_baselines } else { node_outline };
+        Some(Hovered { path: outline(&node, &st.doc.symbol_boxes(), hides), color: c32(st.doc.layer_color(id)) })
     })
 }
 
 /// The hover outline the canvas shows at document point `at` with the keys `held`: none while Space lends the view
 /// tools, since a press then pans the view; with the Eyedropper, the object its click there acts on
-/// ([`eyedropper_hover`]); with a Type tool, the path its click there sets type in or along ([`type_hover`]); else the
-/// selection tools' outline ([`hover`]). With it comes the arrow to the side of the path that type along it takes.
-/// `tool`, `zoom` and `still` are as [`hover`] takes them.
+/// ([`eyedropper_hover`]); with a Type tool, the type its click there edits or the path it sets type in or along
+/// ([`type_hover`]); else the selection tools' outline ([`hover`]). With it comes the arrow to the side of the path that
+/// type along it takes. `tool`, `zoom` and `still` are as [`hover`] takes them.
 pub(super) fn hover_target(
     app: &mut VectorcraftApp,
     tool: &str,
@@ -581,17 +583,18 @@ pub(super) fn hover_target(
     hover(app, st, tool, at, zoom, still).map(|h| (h, None))
 }
 
-/// The outline of the path a Type tool's click at `at` with `mods` would set type in or along, and the arrow to the
-/// side that type along it takes ([`vectorcraft_engine::Session::hover_object`]). It shows which path the click takes,
-/// so it does not depend on Smart Guides, the snapping options or the view being still. None during a press, and for a
-/// path with too many points to outline.
+/// The baselines of the type a Type tool's click at `at` with `mods` would start to edit, with the frame, path or box
+/// that the selection tools outline of it, or else the outline of the path the click would set type in or along, and the
+/// arrow to the side that type along it takes ([`vectorcraft_engine::Session::hover_object`]). It shows what the click
+/// takes, so it does not depend on Smart Guides, the snapping options or the view being still. None during a press, over
+/// the type being edited, and for an object with too many points to outline.
 fn type_hover(app: &mut VectorcraftApp, at: Point, mods: Mods) -> Option<(Hovered, Option<BezPath>)> {
     if app.session.tool_busy() {
         return None;
     }
     let info = app.view_info();
     let target = hover_object_at(app, at, mods, info)?;
-    let outline = outline_of(&app.canvas.hover_outline, app.session.active()?, target.id, ViewHides::of(app))?;
+    let outline = outline_of(&app.canvas.hover_outline, app.session.active()?, target.id, ViewHides::of(app), true)?;
     Some((outline, target.arrow))
 }
 
@@ -614,7 +617,7 @@ pub(super) fn eyedropper_hover(app: &mut VectorcraftApp, at: Point, mods: Mods, 
     }
     let info = app.view_info();
     let id = hover_object_at(app, at, mods, info)?.id;
-    outline_of(&app.canvas.hover_outline, app.session.active()?, id, ViewHides::of(app))
+    outline_of(&app.canvas.hover_outline, app.session.active()?, id, ViewHides::of(app), false)
 }
 
 /// What a tool's hover object depends on: the tool, the point, the keys held, the document as it is, the selection and

@@ -451,6 +451,22 @@ fn a_package_never_replaces_the_file_an_import_left_things_out_of() {
     assert_ne!(std::fs::read(&source).unwrap(), b"the original");
 }
 
+/// Every file the document was read from is kept, not only the first one.
+#[test]
+fn a_package_never_replaces_another_file_read_with_things_left_out() {
+    let dir = Folder::new("package-lossy-second");
+    let mut s = poster(&dir);
+    let source = dir.file("handoff/poster.vectorcraft");
+    write(&source, b"the original");
+    let st = s.doc_mut().unwrap();
+    st.imported_from = Some(dir.file("elsewhere.eps"));
+    st.import_losses = vec!["hidden layers".into()];
+    st.other_losses = serde_json::from_value(json!({"files": [{"file": source, "losses": ["a filter"]}]})).unwrap();
+    let e = s.execute("file.package", &json!({"folder": dir.0, "name": "handoff"})).unwrap_err().to_string();
+    assert!(e.contains("would be overwritten"), "{e}");
+    assert_eq!(std::fs::read(&source).unwrap(), b"the original");
+}
+
 /// A path that comes to lead to a kept file while the package is written is refused when its turn
 /// comes, also when another program has saved the kept file again since.
 #[test]

@@ -59,6 +59,36 @@ fn canvas_accessibility_exposes_an_angled_ruler_guide() {
     assert!(node.is_read_only());
 }
 
+/// A screen reader finds the metric guides of each glyph artboard by metric and artboard while they show.
+#[test]
+fn canvas_accessibility_exposes_the_font_metric_guides() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let ctx = crate::testing::ui_context();
+    ctx.enable_accesskit();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+    app.run("artboard.rename", json!({"index": 0, "name": "A"})).unwrap();
+    app.run("document.addGlyphArtboard", json!({"character": "x"})).unwrap();
+    let guides = |app: &mut VectorcraftApp| {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1260.0, 850.0))), ..Default::default() };
+        let nodes =
+            crate::testing::app_frame(app, &ctx, raw).platform_output.accesskit_update.expect("the canvas publishes accessibility nodes").nodes;
+        ["Baseline, A", "Ascender, A", "Descender, A", "Baseline, U+0078"].map(|name| {
+            nodes.iter().any(|(_, node)| {
+                node.role() == egui::accesskit::Role::GraphicsObject && node.label() == Some(name) && node.is_read_only() && node.bounds().is_some()
+            })
+        })
+    };
+    assert_eq!(guides(&mut app), [false; 4], "off at first");
+    app.run("view.fitAll", json!({})).unwrap();
+    app.run("view.fontMetricGuides", json!({})).unwrap();
+    assert_eq!(guides(&mut app), [true; 4]);
+    app.ui.screen_mode = 3;
+    assert_eq!(guides(&mut app), [false; 4], "Presentation Mode");
+    app.ui.screen_mode = 0;
+    assert_eq!(guides(&mut app), [true; 4]);
+}
+
 /// The canvas describes a key its blend draws a quarter turn round, and the whole blend, at the place and size they
 /// are drawn with.
 #[test]
@@ -1633,6 +1663,95 @@ fn a_ready_placed_bitmap() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// In Overprint Preview, a frame drawn on this thread that shows the preview of a file placed in a
+/// placed file asks for another frame within 30 ms, and the canvas shows the file once a worker has
+/// read it. An edit without such a file asks for no frame that soon.
+#[test]
+fn a_frame_that_has_a_nested_file_read_asks_for_the_frame_that_shows_it() {
+    keeping_color_settings(a_frame_that_has_a_nested_file_read);
+}
+
+fn a_frame_that_has_a_nested_file_read() {
+    use std::time::Duration;
+    use vectorcraft_doc::{Document, ImageBlob, LinkInfo, NodeId, PlacedDocument};
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width":400,"height":300})).unwrap();
+    app.run("view.overprintPreview", json!({"on": true})).unwrap();
+    app.ui.task_bar = false;
+    app.ui.view.rulers = false;
+    app.canvas.worker_started = true; // every frame on this thread, however long it takes
+    let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
+    // A file with a blue page, placed in a file that holds only a white preview of it.
+    let dir = vectorcraft_testkit::temp_dir("canvas-nested-read");
+    let path = dir.join("inner.vectorcraft");
+    let mut src = Session::new();
+    src.execute("file.new", &json!({"width": 60, "height": 30})).unwrap();
+    let page = src.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 60, "height": 30})).unwrap()["id"].clone();
+    src.execute("paint.setFill", &json!({"ids": [page], "color": "#0000ff"})).unwrap();
+    std::fs::write(&path, vectorcraft_format::save_file(&src.active().unwrap().doc)).unwrap();
+    let placed = |key: &str, path: &str, xf: Affine| PlacedDocument {
+        link: LinkInfo::new(path),
+        key: key.into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 60.0,
+        height: 30.0,
+        xf,
+        placement: Default::default(),
+    };
+    let white = craft_image_codecs::Image::from_raw(1, 1, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, vec![255; 4]);
+    let png = craft_image_codecs::encode(&white.unwrap(), craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    let mut preview = ImageBlob::new("image/png", png.to_vec());
+    preview.proxy = Some(preview.bytes.clone());
+    let mut file = Document::new(60.0, 30.0);
+    file.layers.clear();
+    file.images.insert("canvas-nested-inner".into(), preview);
+    let inner = placed("canvas-nested-inner", &path.to_string_lossy(), Affine::IDENTITY);
+    let art = Node::new(NodeId(1), NodeKind::PlacedDocument(Box::new(inner)));
+    let outer = placed("canvas-nested-outer", "/art/outer.vectorcraft", Affine::translate((100.0, 100.0)));
+    let blob = ImageBlob::new("application/json", b"canvas nested outer".to_vec());
+    // The outer file is read already.
+    vectorcraft_doc::placed_document::prime(&outer, blob.bytes.clone(), (file, art, craft_geom::Rect::new(0.0, 0.0, 60.0, 30.0)));
+
+    let ctx = crate::testing::ui_context();
+    // One frame: how long it waits for the next one, and whether it uploads blue art.
+    let frame = |app: &mut VectorcraftApp| {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| show(app, ui));
+        let tex = app.canvas.texture.as_ref().expect("a rendered frame").id();
+        let blue = |c: &Color32| i32::from(c.b()) - i32::from(c.r()) > 60;
+        let shown = out.textures_delta.set.iter().filter(|(t, _)| tex == **t).flat_map(|(_, d)| d).any(|d| {
+            let egui::ImageData::Color(img) = &d.image;
+            img.pixels.iter().any(blue)
+        });
+        out.textures_delta.clear();
+        (out.viewport_output[&egui::ViewportId::ROOT].repaint_delay, shown)
+    };
+    // Puts `kind` in the document as an edit does.
+    let add = |app: &mut VectorcraftApp, kind: NodeKind| {
+        let st = app.session.active_mut().unwrap();
+        let doc = std::sync::Arc::make_mut(&mut st.doc);
+        if matches!(kind, NodeKind::PlacedDocument(_)) {
+            doc.images.insert("canvas-nested-outer".into(), blob.clone());
+        }
+        let (id, layer) = (doc.alloc_id(), doc.layers[0].id);
+        doc.insert(Some(layer), 0, Node::new(id, kind)).unwrap();
+        st.revision += 1;
+    };
+    let idle = (0..120).any(|_| frame(&mut app).0 > Duration::from_secs(1));
+    assert!(idle, "the canvas comes to rest");
+    add(&mut app, NodeKind::Group { children: vec![], clip: false });
+    let (plain, _) = frame(&mut app);
+    add(&mut app, NodeKind::PlacedDocument(Box::new(outer)));
+    // The worker can end the read before the frame ends. The next frame is asked for then too.
+    let (delay, _) = frame(&mut app);
+    assert!(delay <= Duration::from_millis(30) && delay < plain, "the nested file is read: {delay:?}, an edit without one: {plain:?}");
+    vectorcraft_testkit::wait_until("the nested file's read", || !vectorcraft_render::placed_document::busy());
+    assert!(frame(&mut app).1, "the nested file's art");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// While an opacity mask is viewed, an edit renders all of the canvas: the mask view shows the
 /// mask's coverage wherever its art reaches, past its object's bounds.
 #[test]
@@ -2280,12 +2399,13 @@ fn the_canvas_key_takes_the_documents_font_value() {
 }
 
 /// File Handling › Display Bitmaps as Anti-aliased Images in Pixel Preview (#394): off, Pixel
-/// Preview draws images with each pixel taking its nearest image pixel; on, smoothly, as the
-/// canvas always does out of Pixel Preview.
+/// Preview draws images with each pixel taking its nearest image pixel; on, smoothly. Smoothing
+/// turned on for the canvas out of Pixel Preview does not change that.
 #[test]
 fn pixel_preview_smooths_bitmaps_only_when_asked() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.run("prefs.set", json!({"key": "smoothBitmaps", "value": true})).unwrap();
     app.canvas.worker_started = true; // render on this thread
     let ctx = crate::testing::ui_context();
     let smooth = |app: &mut VectorcraftApp| {
@@ -2301,11 +2421,11 @@ fn pixel_preview_smooths_bitmaps_only_when_asked() {
     assert!(smooth(&mut app), "Pixel Preview, on");
 }
 
-/// File Handling › Display Bitmaps as Anti-aliased Images (#10712): on by default, the canvas
-/// smooths images out of Pixel Preview as it always has; off, it draws them with each pixel taking
-/// its nearest image pixel. Pixel Preview keeps following its own preference.
+/// File Handling › Display Bitmaps as Anti-aliased Images (#10712): off by default, the canvas
+/// draws images with each pixel taking its nearest image pixel; on, it smooths them out of Pixel
+/// Preview. Pixel Preview keeps following its own preference.
 #[test]
-fn every_view_smooths_bitmaps_unless_turned_off() {
+fn every_view_shows_hard_bitmap_pixels_unless_smoothing_is_on() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
     app.canvas.worker_started = true; // render on this thread
@@ -2315,16 +2435,14 @@ fn every_view_smooths_bitmaps_unless_turned_off() {
         delta.clear();
         app.canvas.key.as_ref().map(|k| k.smooth_images).unwrap()
     };
-    assert!(smooth(&mut app), "on by default");
-    app.run("prefs.set", json!({"key": "smoothBitmaps", "value": false})).unwrap();
-    assert!(!smooth(&mut app), "off: nearest sampling in Preview");
+    assert!(!smooth(&mut app), "off by default: nearest sampling in Preview");
     app.run("prefs.set", json!({"key": "antiAliasedBitmaps", "value": true})).unwrap();
     app.ui.view.pixel_preview = true;
     app.view_mut().unwrap().zoom = 8.0;
     assert!(smooth(&mut app), "Pixel Preview follows its own preference");
     app.ui.view.pixel_preview = false;
     app.run("prefs.set", json!({"key": "smoothBitmaps", "value": true})).unwrap();
-    assert!(smooth(&mut app), "on again");
+    assert!(smooth(&mut app), "on: smoothed in Preview");
 }
 
 /// File Handling › Display Bitmaps as Anti-aliased Images (#10712), in the canvas's pixels: a 2×2
@@ -2367,9 +2485,9 @@ fn a_zoomed_in_bitmap_shows_hard_pixels_with_smoothing_off() {
     frame_output(&mut app, &ctx).1.clear(); // the first frame fits the view to the artboard
     let view = app.view_mut().unwrap();
     (view.zoom, view.center) = (32.0, Point::new(200.0, 150.0));
-    assert!(greys(&mut app) >= 8, "on by default: a ramp from black to white");
-    app.run("prefs.set", json!({"key": "smoothBitmaps", "value": false})).unwrap();
-    assert_eq!(greys(&mut app), 0, "off: each pixel is black or white");
+    assert_eq!(greys(&mut app), 0, "off by default: each pixel is black or white");
+    app.run("prefs.set", json!({"key": "smoothBitmaps", "value": true})).unwrap();
+    assert!(greys(&mut app) >= 8, "on: a ramp from black to white");
 }
 
 /// A change of the color settings, and a profile in use loaded again under its name, re-render the

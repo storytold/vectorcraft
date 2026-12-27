@@ -169,7 +169,8 @@ pub fn run_ui_command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
         };
         return Some(app.run("prefs.set", json!({"key": "interfaceLanguage", "value": value})).map(|_| json!(value)));
     }
-    if let Some(r) = crate::panels::character::intercept_text_command(app, id) {
+    if let Some(r) = crate::panels::character::intercept_text_paste(app, id, p).or_else(|| crate::panels::character::intercept_text_command(app, id))
+    {
         return Some(r);
     }
     if let Some(r) = crate::shortcut_editor::run_command(app, id, p)
@@ -461,6 +462,8 @@ fn run_ui_part3(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             let on = !app.session.prefs.bounding_box_stays_square;
             only_params(p, &[]).and_then(|()| crate::prefs_dialog::save_switch(app, "boundingBoxStaysSquare", on)).map(|()| json!(on))
         }
+        id if let Some(option) = super::selection_options::option(id) => super::selection_options::run(app, option, p),
+        id if let Some(option) = super::new_type_options::option(id) => super::new_type_options::run(app, option, p),
         // The preference itself (File Handling › Save Changes to File Automatically), as
         // view.preciseCursors does. The web saves by downloading and makes no automatic saves.
         "file.saveToFileAutomatically" => {
@@ -512,6 +515,10 @@ fn run_ui_part4(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "view.livePaintGaps" => flag(&mut app.ui.view.live_paint_gaps),
         "view.curvatureComb" if !(p.is_null() || p.as_object().is_some_and(|m| m.is_empty())) => Err("view.curvatureComb takes no parameters".into()),
         "view.curvatureComb" => flag(&mut app.ui.view.curvature_comb),
+        "view.fontMetricGuides" if !(p.is_null() || p.as_object().is_some_and(|m| m.is_empty())) => {
+            Err("view.fontMetricGuides takes no parameters".into())
+        }
+        "view.fontMetricGuides" => flag(&mut app.ui.view.font_metric_guides),
         "effect.last" => match app.last_effect.clone() {
             Some((e, params)) => crate::dialogs::effect::open_last(app, &e, params),
             None => Err("no effect applied yet".into()),

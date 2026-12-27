@@ -923,7 +923,8 @@ fn srgb([r, g, b]: [f32; 3]) -> Srgba {
 }
 
 /// The values a widget shows: those of the solid color, or the mixed value with no solid color
-/// (None, a pattern or a "?" proxy), which draws no marker and still takes a pick.
+/// (None, a pattern or a "?" proxy), which draws no marker and still takes a pick: a hue picked then on
+/// the ring or the hue strip is at full saturation and brightness.
 fn bind<'a>(values: Option<ModelValues>) -> Bind<'a, ModelValues> {
     match values {
         Some(v) => Bind::given(v),
@@ -1660,7 +1661,7 @@ impl Remembered {
 /// What a pick needs to become a color of the target: the target, the color settings, Alt (`behind`),
 /// the document's color mode and the HSB the panel showed. `drawn` is the HSB the wheel or the box
 /// was drawn with when the hex field's text changed the color in the same frame: the pick then
-/// sets only the components it moved.
+/// sets only its own components ([`Sets`]).
 struct Pick<'a> {
     tgt: &'a Target,
     color: Option<Color>,
@@ -1676,18 +1677,58 @@ fn values_in(model: &'static str, hsb: [f32; 3]) -> ModelValues {
     if model == HsbModel.id() { hsb_values(hsb) } else { rgb_values(hsb) }
 }
 
-/// The widget values `v` with each component left as the widget was drawn with `drawn` taken from
-/// `now` instead: a pick read after the hex field's text sets only the components it moved, on the
-/// color the text left.
-fn rebased(v: ModelValues, drawn: [f32; 3], now: [f32; 3]) -> ModelValues {
-    let (was, now) = (values_in(v.model, drawn), values_in(v.model, now));
+/// The components a widget's pick sets.
+#[derive(Clone, Copy)]
+enum Sets {
+    /// Those it changes: a key or an accessibility action sets one of a field's two.
+    Changed,
+    /// Those of the field or the strip of a box.
+    Channels([bool; 3]),
+    /// The wheel's ring sets the hue, and its square the saturation and brightness. `in_square`: the
+    /// pointer is in the square.
+    Wheel { in_square: bool },
+}
+
+impl Sets {
+    /// Which components the pick `v` of a widget drawn with the values `was` sets. A pick of the wheel
+    /// that leaves all three as they were goes by where the pointer is.
+    fn components(self, v: &ModelValues, was: &ModelValues) -> [bool; 3] {
+        let moved = |i: usize| (v.values[i] - was.values[i]).abs() > 1e-3;
+        match self {
+            Sets::Changed => [moved(0), moved(1), moved(2)],
+            Sets::Channels(channels) => channels,
+            Sets::Wheel { in_square } => {
+                let square = !moved(0) && (in_square || moved(1) || moved(2));
+                [!square, square, square]
+            }
+        }
+    }
+}
+
+/// Whether a pick of this frame comes from the pointer.
+fn pointer_picks(ui: &Ui) -> bool {
+    ui.input(|i| i.pointer.any_down() || i.pointer.any_released())
+}
+
+/// The widget values `v`, picked in a widget drawn with `drawn`, with each component the pick does not
+/// set taken from `now` instead: a pick read after the hex field's text sets only its own components,
+/// also to the values they were drawn with, on the color the text left.
+fn rebased(v: ModelValues, sets: Sets, drawn: [f32; 3], now: [f32; 3]) -> ModelValues {
+    let set = sets.components(&v, &values_in(v.model, drawn));
+    let now = values_in(v.model, now);
     let mut out = v;
-    for (i, slot) in out.values.iter_mut().enumerate().take(3) {
-        if (v.values[i] - was.values[i]).abs() <= 1e-3 {
-            *slot = now.values[i];
+    for (i, set) in set.into_iter().enumerate() {
+        if !set {
+            out.values[i] = now.values[i];
         }
     }
     out
+}
+
+/// The HSB that a wheel pick of `picked` leaves ([`rebased`]).
+#[cfg(test)]
+pub(super) fn rebased_hsb(picked: [f32; 3], in_square: bool, drawn: [f32; 3], now: [f32; 3]) -> [f32; 3] {
+    picked_hsb(&rebased(hsb_values(picked), Sets::Wheel { in_square }, drawn, now), now)
 }
 
 impl Pick<'_> {
@@ -1721,10 +1762,10 @@ impl Pick<'_> {
     }
 
     /// Apply the picks a wheel, field or strip edit carries.
-    fn edits(&self, app: &mut VectorcraftApp, panel: &mut WheelUi, edit: &EditResponse<ModelValues>) {
+    fn edits(&self, app: &mut VectorcraftApp, panel: &mut WheelUi, edit: &EditResponse<ModelValues>, sets: Sets) {
         apply_edits(app, edit, EditPath::Preview, |app, v, phase| {
             let v = match self.drawn {
-                Some(drawn) => rebased(*v, drawn, self.shown),
+                Some(drawn) => rebased(*v, sets, drawn, self.shown),
                 None => *v,
             };
             self.hsb(app, panel, picked_hsb(&v, self.shown), phase);
@@ -1736,18 +1777,19 @@ impl Pick<'_> {
         if let Some(hsb) = picked.marker {
             self.hsb(app, panel, hsb, Live::Released);
         }
-        for edit in &picked.edits {
-            self.edits(app, panel, edit);
+        for (edit, sets) in &picked.edits {
+            self.edits(app, panel, edit, *sets);
         }
     }
 }
 
 /// What the wheel or the box reported in a frame: the color of a harmony marker clicked, and the
-/// edits of the wheel, the field and the strip. They are applied after the hex field's text.
+/// edits of the wheel, the field and the strip, each with the components it sets. They are applied
+/// after the hex field's text.
 #[derive(Default)]
 struct Picked {
     marker: Option<[f32; 3]>,
-    edits: Vec<EditResponse<ModelValues>>,
+    edits: Vec<(EditResponse<ModelValues>, Sets)>,
 }
 
 /// The colors of the track of OKLCH row `i`, from the cache while the other two components are
@@ -2086,9 +2128,12 @@ fn show_wheel(app: &VectorcraftApp, ui: &mut Ui, cx: &Pick, set: &Settings) -> (
     let out = wheel.show(ui);
     // The square is the wheel's child named `square`.
     let square = ui.ctx().read_response(out.edit.response.id.with("square")).map(|r| r.rect);
+    let at = ui.input(|i| i.pointer.latest_pos());
+    let in_square = square.zip(at).is_some_and(|(square, at)| square.contains(at));
+    let sets = if pointer_picks(ui) { Sets::Wheel { in_square } } else { Sets::Changed };
     let picked = match out.picked.and_then(|i| others.get(i)) {
         Some(&hsb) => Picked { marker: Some(hsb), edits: Vec::new() },
-        None => Picked { marker: None, edits: vec![out.edit] },
+        None => Picked { marker: None, edits: vec![(out.edit, sets)] },
     };
     (picked, square)
 }
@@ -2106,7 +2151,9 @@ fn show_box(app: &VectorcraftApp, ui: &mut Ui, cx: &Pick, set: &Settings) -> (Pi
     let field = area.show(ui);
     let rect = field.response.rect;
     let strip = ColorStrip::new(ch.name().to_string(), mode, bind(values)).show(ui);
-    (Picked { marker: None, edits: vec![field, strip] }, Some(rect))
+    let pointed = pointer_picks(ui);
+    let own = |channels: &[usize]| if pointed { Sets::Channels([0, 1, 2].map(|i| channels.contains(&i))) } else { Sets::Changed };
+    (Picked { marker: None, edits: vec![(field, own(&mode.area())), (strip, own(&[mode.strip()]))] }, Some(rect))
 }
 
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
@@ -2117,12 +2164,19 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 /// The HSB the wheel shows for `tgt`'s `color`: the one picked last while it still applies, else
-/// the color's display HSB. With None, a pattern or a "?" proxy, that of the last solid color.
+/// the color's display HSB. With None, a pattern or a "?" proxy, the one the widgets start from ([`unset_hsb`]).
 fn shown_hsb(app: &VectorcraftApp, panel: &mut WheelUi, tgt: &Target, color: Option<Color>, cms: &Cms) -> [f32; 3] {
     match (color, recall(&mut panel.hsb, app, tgt, color, cms)) {
         (Some(c), Some((shown, hsb))) => remembered_hsb(cms, &c, shown, hsb),
-        (c, _) => display_hsb(cms, &c.unwrap_or(app.session.last_solid)),
+        (Some(c), None) => display_hsb(cms, &c),
+        (None, _) => unset_hsb(&app.ui.color_wheel),
     }
+}
+
+/// The HSB the shared wheel, field and strip are drawn around, and pick from, while they are given no
+/// values: black in the box of a red, green or blue channel, else pure red.
+fn unset_hsb(set: &Settings) -> [f32; 3] {
+    if set.view == View::Box && !set.channel.is_hsb() { [0.0; 3] } else { [0.0, 1.0, 1.0] }
 }
 
 fn show_with(app: &mut VectorcraftApp, panel: &mut WheelUi, ui: &mut Ui) {
@@ -2215,7 +2269,7 @@ fn show_rows(app: &mut VectorcraftApp, panel: &mut WheelUi, ui: &mut Ui, cx: &Pi
     // text applied; a text that left the color as it was keeps the remembered hue.
     let shown = if changed { shown_hsb(app, panel, tgt, color, cms) } else { hsb };
     let drawn = (typed.is_some() && shown != hsb).then_some(hsb);
-    let any_pick = picked.marker.is_some() || picked.edits.iter().any(|e| e.events.iter().next().is_some());
+    let any_pick = picked.marker.is_some() || picked.edits.iter().any(|(e, _)| e.events.iter().next().is_some());
     let pick = Pick { tgt, color, cms, behind, cmyk_doc, shown, drawn };
     pick.picked(app, panel, picked);
     // The slider rows show the target as the picks left it.

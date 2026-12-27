@@ -320,6 +320,14 @@ fn effect_reply(ids: &[NodeId], anchor: usize, item: Option<usize>, index: Optio
 /// effects), and the position in that list.
 type EffectTarget = (NodeId, Option<usize>, usize);
 
+impl Session {
+    /// Resolve the effect slots an effect dialog applies to or edits.
+    pub fn effect_dialog_targets(&self, p: &Value, index: Option<usize>) -> Result<Vec<(NodeId, Option<usize>, usize)>> {
+        let cmd = if index.is_some() { "effect.setParams" } else { "effect.apply" };
+        effect_targets(self, p, item_target(self, p, cmd)?, index, cmd)
+    }
+}
+
 pub(crate) fn effect_targets(s: &Session, p: &Value, item: ItemTarget, index: Option<usize>, cmd: &str) -> Result<Vec<EffectTarget>> {
     Ok(resolve_effect_targets(s, p, item, index.as_slice(), cmd, None)?
         .into_iter()
@@ -1370,7 +1378,7 @@ fn clip_member_expandable(n: &Node, skipped: &dyn Fn(&NodeId) -> bool) -> bool {
 
 /// Does a clip group's clipping path expand?
 pub(super) fn clipping_child_expandable(n: &Node) -> bool {
-    n.children().filter(|_| n.clips()).and_then(|ch| ch.first()).is_some_and(|clip| clip_expandable(clip, &|_| false))
+    n.clipping_path().is_some_and(|clip| clip_expandable(clip, &|_| false))
 }
 
 /// Where a clipping path holds an object ([`clip_place`]).
@@ -1392,7 +1400,7 @@ fn clip_place(d: &Document, id: NodeId) -> Option<ClipPlace> {
         if !p.clips() {
             continue;
         }
-        if p.children().and_then(|ch| ch.first()).is_none_or(|c| c.id != child) {
+        if p.clipping_path().is_none_or(|c| c.id != child) {
             return None;
         }
         // The clipping path of a clip group that is one itself paints nothing either.
@@ -1406,11 +1414,9 @@ fn clip_place(d: &Document, id: NodeId) -> Option<ClipPlace> {
 /// ([`clip_expandable`]), or as ordinary art.
 pub(crate) fn expandable_at(d: &Document, id: NodeId, skip: &[NodeId]) -> bool {
     d.node(id).is_some_and(|n| match clip_place(d, id) {
-        Some(ClipPlace::Clips(group)) => d
-            .node(group)
-            .and_then(Node::children)
-            .and_then(|ch| ch.first())
-            .is_some_and(|clip| !skip.contains(&group) && clip_expandable(clip, &|id| skip.contains(id))),
+        Some(ClipPlace::Clips(group)) => {
+            d.node(group).and_then(Node::clipping_path).is_some_and(|clip| !skip.contains(&group) && clip_expandable(clip, &|id| skip.contains(id)))
+        }
         Some(ClipPlace::Inside) => clip_member_expandable(n, &|id| skip.contains(id)),
         None => expandable_except(n, skip),
     })
@@ -1703,6 +1709,8 @@ struct AppearanceSkip {
     clip_trial_remaining: HashMap<NodeId, (u32, u64)>,
     /// Raster capacity reserved for clipping paint while its clipped members expand.
     clip_reservations: HashMap<NodeId, (u32, u64)>,
+    /// IDs of each separated clipping region being checked for wrap loss.
+    clip_regions: Vec<HashSet<NodeId>>,
 }
 
 impl AppearanceSkip {
@@ -1717,6 +1725,11 @@ impl AppearanceSkip {
     }
 
     fn copied(&mut self, old: NodeId, new: NodeId) {
+        for ids in &mut self.clip_regions {
+            if ids.contains(&old) {
+                ids.insert(new);
+            }
+        }
         if self.sampled.contains(&old) {
             self.sampled.insert(new);
             self.sampled_copies.push(new);
@@ -2062,7 +2075,7 @@ fn find_brushed(n: &Node, names: &[String], objects: &mut Vec<NodeId>, masked: &
     }
     // Brush art in place of a clipping path would clip to its own shape.
     let clips = usize::from(n.clips());
-    n.children().into_iter().flatten().skip(clips).for_each(|c| find_brushed(c, names, objects, masked));
+    n.children_over_clipping_path().skip(clips).for_each(|c| find_brushed(c, names, objects, masked));
 }
 
 /// [`expand_node`], leaving the objects `skip` lists, and what they hold, as they are. A geometry
@@ -2094,7 +2107,7 @@ fn expand_node_except(
                     }
                 }
                 let Some(m) = raster.try_complete(|_| effects::expanded_clip(&n)) else { return };
-                raster.wrap_dropped |= m.as_ref().is_some_and(|m| clip_lost_wrap(&n, [m]));
+                raster.wrap_dropped |= m.as_ref().is_some_and(|m| clip_lost_wrap(&n, [m], None));
                 let mut m = m.unwrap_or(n);
                 fresh_ids_listed(d, &mut m, &mut HashSet::new(), &mut [], skip);
                 listed.push((id, 0));
@@ -2136,8 +2149,8 @@ fn expanded_clip_alone(
 ) -> Option<Node> {
     let mut g = d.node(group)?.clone();
     let appearance = std::mem::take(&mut g.appearance);
-    let members: HashSet<_> = g.children()?.iter().skip(1).map(|c| c.id).collect();
-    let painted = g.children()?.first().is_some_and(|c| effects::clip_paints(c));
+    let members: HashSet<_> = g.children_over_clipping_path().skip(1).map(|c| c.id).collect();
+    let painted = g.clipping_path().is_some_and(|c| effects::clip_paints(c));
     let clipped: Vec<NodeId> = members.iter().copied().filter(|id| !skip.other.contains(id)).collect();
     let before = out.len();
     skip.other.extend(&clipped);
@@ -2423,7 +2436,8 @@ fn wrap_lost_to_outline_limit(from: &Node, art: &Node) -> bool {
 }
 
 /// Whether the outline limit drops wrap options from a clipping region or any of its members.
-fn clip_lost_wrap<'a>(source: &Node, regions: impl IntoIterator<Item = &'a Node>) -> bool {
+/// `region_id` gives the region's ID before expansion when it can be reassigned.
+fn clip_lost_wrap<'a>(source: &Node, regions: impl IntoIterator<Item = &'a Node>, region_id: Option<NodeId>) -> bool {
     let mut wrapped = HashMap::new();
     source.walk(&mut |c| {
         if c.extras().wrap.is_some() {
@@ -2435,13 +2449,64 @@ fn clip_lost_wrap<'a>(source: &Node, regions: impl IntoIterator<Item = &'a Node>
     }
     for region in regions {
         region.walk(&mut |c| {
-            if let Some((from, dropped, kept)) = wrapped.get_mut(&c.id) {
+            let id = if std::ptr::eq(c, region) { region_id.unwrap_or(c.id) } else { c.id };
+            if let Some((from, dropped, kept)) = wrapped.get_mut(&id) {
                 *dropped |= wrap_lost_to_outline_limit(from, c);
                 *kept |= c.extras().wrap.is_some();
             }
         });
     }
     wrapped.values().any(|(_, dropped, kept)| *dropped && !*kept)
+}
+
+/// The source clipping path and its separated region when the source or a member has text wrap options.
+/// The region clips `group` itself or an inner group beside the clipping path's paint.
+fn separated_wrapped_clip<'a, 'b>(source: &'a Node, group: &'b Node) -> Option<(&'a Node, &'b Node)> {
+    let clip: &Node = source.clipping_path()?;
+    let mut wrapped = false;
+    clip.walk(&mut |c| wrapped |= c.extras().wrap.is_some());
+    if !wrapped {
+        return None;
+    }
+    let owner: &Node = if group.clips() { group } else { group.children()?.iter().find(|c| c.id == source.id && c.clips())? };
+    let region = owner.clipping_path()?.as_ref();
+    Some((clip, region))
+}
+
+/// Check for wrap loss at separation or expansion when a tracked region survives as a clipping member.
+/// A separated path carries the clipping mark. Brush clips have IDs of their own.
+fn expanded_clip_lost_wrap(source: &Node, separated: &Node, group: &Node, ids: &HashSet<NodeId>, lost_at_separation: bool) -> bool {
+    let marked = separated.is_clipping_path();
+    let mut regions = vec![];
+    group.walk(&mut |n| {
+        if let Some(region) = n.clipping_path() {
+            let is_region = match region.kind {
+                NodeKind::Path { clipping, .. } => clipping || !marked,
+                NodeKind::Image(_) => false,
+                _ => true,
+            };
+            if ids.contains(&region.id) && is_region {
+                regions.push(region.as_ref());
+            }
+        }
+    });
+    !regions.is_empty() && (lost_at_separation || clip_lost_wrap(source, regions, Some(separated.id)))
+}
+
+/// List the first artwork with the clipping path's ID, which also identifies its separated paint.
+fn list_clipping_path(group: &Node, clip: NodeId, out: &mut Vec<Listed>, before: usize) {
+    let (mut at, mut found) = (0, None);
+    group.walk(&mut |c| {
+        if found.is_none() && c.id == clip {
+            found = Some(at);
+        }
+        at += 1;
+    });
+    if let Some(at) = found
+        && !out[before..].iter().any(|(_, listed)| *listed == at)
+    {
+        out.push((clip, at));
+    }
 }
 
 /// [`expanded_node`], whose art need not have `n`'s text wrap options.
@@ -2471,7 +2536,7 @@ fn expanded_parts(
         return None;
     }
     let Some(parts) = raster.try_complete(|_| separate_expandable_parts(d, &n, skip)) else {
-        let clip = n.children().filter(|_| n.clips())?.first()?.id;
+        let clip = n.clipping_path()?.id;
         skip.other.insert(clip);
         let result = expanded_node(d, n, brushes, skip, out, raster);
         skip.other.remove(&clip);
@@ -2479,7 +2544,7 @@ fn expanded_parts(
     };
     if let Some((group, clip)) = parts {
         let before = out.len();
-        let painted = clip.is_some() && n.children()?.first().is_some_and(|c| effects::clip_paints(c));
+        let painted = clip.is_some() && n.clipping_path().is_some_and(|c| effects::clip_paints(c));
         let images = (painted || has_seeded_frame(&group)).then(|| d.images.keys().cloned().collect::<HashSet<_>>());
         let budget = (raster.images, raster.pixels, raster.blends_lost);
         let (left, wrap_dropped) = (raster.left_counts(), raster.wrap_dropped);
@@ -2499,7 +2564,7 @@ fn expanded_parts(
             // Check clipping paint before expanding any of the clipped members.
             let saved = skip.clone();
             skip.clip_trial = true;
-            skip.other.extend(n.children()?.iter().skip(1).map(|c| c.id));
+            skip.other.extend(n.children_over_clipping_path().skip(1).map(|c| c.id));
             let mut trial = group.clone();
             trial.appearance = Default::default();
             if !trial.clips()
@@ -2520,14 +2585,23 @@ fn expanded_parts(
                 return result;
             }
             // Frame and fill paint precede these members; reserve the remaining paint.
-            for c in n.children()?.iter().skip(1) {
+            for c in n.children_over_clipping_path().skip(1) {
                 let at = trial_remaining.get(&c.id).copied().unwrap_or((budget.0, budget.1));
                 let used = (at.0.saturating_sub(remaining.0), at.1.saturating_sub(remaining.1));
                 let previous = skip.clip_reservations.insert(c.id, used);
                 reserved.push((c.id, previous));
             }
         }
+        let tracked_clip = clip.and_then(|_| separated_wrapped_clip(&n, &group)).map(|(source, region)| {
+            skip.clip_regions.push(HashSet::from([region.id]));
+            (source, region, clip_lost_wrap(source, [region], None))
+        });
         let expanded = expanded_node(d, group.clone(), brushes, skip, out, raster);
+        let clip_dropped_wrap = tracked_clip.is_some_and(|(source, region, lost_at_separation)| {
+            skip.clip_regions
+                .pop()
+                .is_some_and(|ids| expanded_clip_lost_wrap(source, region, expanded.as_ref().unwrap_or(&group), &ids, lost_at_separation))
+        });
         for (id, previous) in reserved {
             skip.clip_reservations.remove(&id);
             if let Some(previous) = previous {
@@ -2540,28 +2614,9 @@ fn expanded_parts(
             None if clip.is_some() && (raster.left_counts() == left || n.appearance.items.is_empty() && n.appearance.effects.is_empty()) => group,
             None => return None,
         };
-        // The clipping path is listed with the art made of what it paints, which has its id so far.
+        raster.wrap_dropped |= clip_dropped_wrap;
         if let Some(clip) = clip {
-            let (mut at, mut found) = (0, None);
-            let mut regions = vec![];
-            group.walk(&mut |c| {
-                if found.is_none() && c.id == clip {
-                    found = Some(at);
-                }
-                if c.id == id
-                    && let Some(path) = c.clipping_path().filter(|path| path.id == clip)
-                {
-                    regions.push(path.as_ref());
-                }
-                at += 1;
-            });
-            raster.wrap_dropped |= clip_lost_wrap(n.clipping_path()?, regions);
-            // An image can have taken the place of the whole group.
-            if let Some(at) = found
-                && !out[before..].iter().any(|(_, listed)| *listed == at)
-            {
-                out.push((clip, at));
-            }
+            list_clipping_path(&group, clip, out, before);
         }
         // A partially expanded frame cannot take a new id while it keeps an id-seeded effect.
         if raster.left_counts() != left && has_seeded_frame(&group) {
@@ -2596,7 +2651,7 @@ fn separate_expandable_parts(d: &Document, n: &Node, skip: &AppearanceSkip) -> O
     if n.type_path_shape().is_some_and(|frame| expandable(&frame)) && !rasterfx::image_needs_frame(n) && !rasterfx::rows_over_budget(d, n) {
         return Some((effects::separate_type_path(d, n)?, None));
     }
-    let clip = n.children()?.first()?.id;
+    let clip = n.clipping_path()?.id;
     Some((expanded_clipping(n, skip)?, Some(clip)))
 }
 
@@ -2604,8 +2659,8 @@ fn separate_expandable_parts(d: &Document, n: &Node, skip: &AppearanceSkip) -> O
 /// the art of what that path paints then expands as ordinary art does. `None` when nothing in the
 /// clipping path expands ([`clip_expandable`]).
 fn expanded_clipping(n: &Node, skip: &AppearanceSkip) -> Option<Node> {
-    let first = n.children().filter(|_| n.clips())?.first()?;
-    if clip_expandable(first, &|id| skip.contains(id)) { effects::expand_clipping(n) } else { None }
+    let clip = n.clipping_path()?;
+    if clip_expandable(clip, &|id| skip.contains(id)) { effects::expand_clipping(n) } else { None }
 }
 
 /// Expand the object inside its Crop Marks group before assigning new ids to it and the marks.
@@ -3066,9 +3121,7 @@ fn holds_plugin_effect(d: &Document, n: &Node, in_art: bool, seen: &mut HashSet<
         }
         // A clipping path that expands bakes the effects of the paths in it as well. In a symbol's
         // art this walk reaches them all.
-        if !in_art
-            && let Some(clip) = c.children().and_then(|ch| ch.first()).filter(|first| c.clips() && clip_expandable(first, &|id| keep.contains(id)))
-        {
+        if !in_art && let Some(clip) = c.clipping_path().filter(|clip| clip_expandable(clip, &|id| keep.contains(id))) {
             holds |= clip_holds_plugin_effect(d, clip, seen, keep);
         }
         holds |= has_own_plugin_effect(c);
@@ -3087,7 +3140,7 @@ fn holds_plugin_effect(d: &Document, n: &Node, in_art: bool, seen: &mut HashSet<
 /// one, expands by [`clip_expandable`].
 fn target_holds_plugin_effect(d: &Document, id: NodeId, seen: &mut HashSet<String>, keep: &HashSet<NodeId>) -> bool {
     d.node(id).is_some_and(|n| match clip_place(d, id) {
-        Some(ClipPlace::Clips(group)) => d.node(group).and_then(Node::children).and_then(|ch| ch.first()).is_some_and(|clip| {
+        Some(ClipPlace::Clips(group)) => d.node(group).and_then(Node::clipping_path).is_some_and(|clip| {
             !keep.contains(&group) && clip_expandable(clip, &|id| keep.contains(id)) && clip_holds_plugin_effect(d, clip, seen, keep)
         }),
         Some(ClipPlace::Inside) => {

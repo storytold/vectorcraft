@@ -72,6 +72,8 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
         id if let Some(switch) = super::tool_switches::switch(id) => switch.is_on(&app.session.prefs),
         id if let Some(option) = super::point_options::option(id) => option.is_on(&app.session.prefs),
         crate::panels::transform::SQUARE_BOX => app.session.prefs.bounding_box_stays_square,
+        id if let Some(option) = super::selection_options::option(id) => option.is_on(&app.session.prefs),
+        id if let Some(option) = super::new_type_options::option(id) => option.is_on(&app.session.prefs),
         // Type on a Path effect of the selected path type.
         "type.pathOptions" if p.get("effect").is_some() => selected_text(|k| matches!(k, vectorcraft_engine::doc::TextKind::OnPath { .. }))
             .is_some_and(|t| p.get("effect").and_then(Value::as_str) == Some(t.path_effect.id())),

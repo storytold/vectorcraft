@@ -163,3 +163,13 @@ fn dxf_info_looks_for_as_many_references_as_an_import_and_lists_the_rest_uncheck
         assert_eq!(r["found"].is_string(), r["checked"] == json!(true), "{r}");
     }
 }
+
+#[test]
+fn a_drawing_opened_as_a_template_reads_its_references() {
+    let dir = Folder::new("template");
+    dir.write("plans/plan.dxf", &plan());
+    let path = dir.write("host.dxf", &host("plans/plan.dxf"));
+    let mut s = Session::new();
+    s.execute("file.newFromTemplate", &json!({"path": path})).unwrap();
+    assert_eq!(symbols(&s), ["Plan"]);
+}

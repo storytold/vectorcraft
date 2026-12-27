@@ -3,6 +3,7 @@
 //! `action.batch` (the Actions panel menu's Batch…).
 //!
 //! - `load`: `document.open` (native, legacy, SVG/SVGZ, PDF/.ai/.ait, DXF, HP-GL, raster images).
+//! - `losses`: what reading each of a document's files left out, which a write over it would lose.
 //! - `action_batch`: play an action on every file in a folder or every data set.
 //! - `encode`: one encoder per writable format, with typed options parsed from the params.
 //! - `svg`: the SVG Options (styling, fonts, images, object ids, artboards…).
@@ -52,6 +53,7 @@ pub(crate) use imagepolicy::{keep_policy_note, rgb_icc, set_shown_profile, unusa
 pub(crate) mod importer;
 mod legacy_ai;
 mod load;
+mod losses;
 mod mesh3d;
 pub(crate) use load::{
     MAX_RASTER_ALLOC, file_clipped, fit_in_edited_fonts, fitted_in_story_fonts, has_dcs_identity, image_clip, name_story_fonts, pixels_png,
@@ -103,6 +105,7 @@ pub(crate) use load::clear_resolved_preview_notices;
 pub(crate) use load::decode_native_file;
 use load::err;
 pub(crate) use load::import_svg;
+use load::is_loss_of;
 pub(crate) use load::is_placeholder;
 pub(crate) use load::is_raster_image;
 pub(crate) use load::load_library_document;
@@ -119,6 +122,7 @@ pub use load::{
 };
 pub(crate) use load::{PSD_KEEP_SPOTS, PSD_MERGED_AFTER_SPOT_DAMAGE, psd_comp_spot_note, psd_composite, psd_composite_before_layers, psd_spot_image};
 pub use load::{losses_summary, lossy_source, overwrite_losses, source_overwrite_losses};
+pub use losses::{FileLosses, LossySource, MAX_OTHER_FILES, OtherLosses};
 #[cfg(test)]
 pub(crate) use mesh3d::MAX_TEXTURE_PIXELS;
 pub use mesh3d::{DEFAULT_FORMAT_3D, FORMATS_3D, draws_textures, format_3d_label};
@@ -184,7 +188,7 @@ mod export_names;
 mod formats;
 mod new_names;
 
-pub use new_names::{expect_new, expects_new, settle_new};
+pub use new_names::{NewNames, asking_if_taken, asks_about_taken, expect_new, expects_new, settle_new};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use access::FILES_READ;

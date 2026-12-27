@@ -986,11 +986,7 @@ impl Session {
             select_width_edited_paths: self.prefs.select_width_edited_paths,
             width_start_arrow: self.prefs.width_tool_start_arrow,
             selection_tolerance: self.prefs.selection_tolerance,
-            marquee_mode: match self.prefs.marquee_selection.as_str() {
-                "enclosed" => vectorcraft_tools::MarqueeMode::Enclosed,
-                "directional" => vectorcraft_tools::MarqueeMode::Directional,
-                _ => vectorcraft_tools::MarqueeMode::Touching,
-            },
+            marquee_mode: self.prefs.marquee_mode(),
             anchor_size: self.prefs.anchor_size,
             theme_handle_side: view.theme_handle_side,
             path_only: self.prefs.object_selection_by_path_only,
@@ -1782,16 +1778,12 @@ impl Session {
 
     /// The rulers' origin dragged out of their corner, whatever the tool, with the pointer at `p` in
     /// document space (none off the canvas): where it goes, snapped as a drawn point is
-    /// ([`vectorcraft_tools::rulerguide::OriginDrag`]), the targets gathered on the drag's first
-    /// call. It changes nothing: the caller sets the origin where the button is released
-    /// (`document.setRulerOrigin`) and ends the drag ([`Session::end_ruler_origin_drag`]).
+    /// ([`vectorcraft_tools::rulerguide::OriginDrag`]) onto what `view` shows. It changes nothing:
+    /// the caller sets the origin where the button is released (`document.setRulerOrigin`) and ends
+    /// the drag ([`Session::end_ruler_origin_drag`]).
     pub fn ruler_origin_drag(&mut self, p: Option<Point>, view: ViewInfo) -> Option<Point> {
-        let drag = match self.ruler_origin.take() {
-            Some(d) => Some(d),
-            None => self.with_tool_cx(view, |_, cx| Some(vectorcraft_tools::rulerguide::OriginDrag::new(cx))),
-        };
-        let Some(mut drag) = drag else { return p };
-        let at = self.with_tool_cx(view, |_, cx| drag.pointer(cx, p));
+        let mut drag = self.ruler_origin.take().unwrap_or_default();
+        let Some(at) = self.with_tool_cx(view, |_, cx| Some(drag.pointer(cx, p))) else { return p };
         self.ruler_origin = Some(drag);
         at
     }
@@ -2147,6 +2139,15 @@ impl Session {
             self.tool_step = self.history_step();
         }
         result
+    }
+
+    /// Would [`Session::tool_text`] insert `copied`, the characters copied last, for `text` now? The
+    /// Type tool pastes them with their formatting only then. While a dialog's preview shows, the
+    /// caret can be at another place of the document without it, so the answer is yes there.
+    pub fn tool_text_inserts(&mut self, text: &str, copied: &str, view: ViewInfo) -> bool {
+        let previewed = self.active().and_then(|st| Some((&st.doc, st.interaction.as_ref()?)));
+        previewed.is_some_and(|(doc, it)| it.dialog_preview && !std::sync::Arc::ptr_eq(doc, &it.doc))
+            || self.with_tool_cx(view, |t, cx| t.text_as_inserted(cx, text)).as_deref() == Some(copied)
     }
 
     /// Text typed on the keyboard (a key or an IME commit) for the active tool: as
