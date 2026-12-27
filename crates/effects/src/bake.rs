@@ -37,7 +37,7 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, K
 use crate::distort::{transform_move, transform_offsets};
 use crate::group::{has_own_paint, makes_piece, paints, paints_when_shown};
 use crate::reshape::{
-    as_art, clip_region_path, clipping_text_outline, dressed, geometry_effects, glyph_outlines, keep_stroke_link, knockout_inside,
+    as_art, clip_region_path, clipping_text_outline, dressed, geometry_effects, glyph_outlines, keep_stroke_link, move_clip_appearance,
     outline_nested_text, paint_type_clip, reshape_leaves_carrying,
 };
 use crate::stroke::TooComplex;
@@ -2798,7 +2798,18 @@ fn bake_around_repeaters(d: &mut Document, n: &Node, place: Place) -> Node {
     m
 }
 
-/// Clip group or clipping layer `n` whose clipping path is type with geometry effects (its own, its
+/// Does `c`, clipping type or a group of it ([`Node::clips_as_type`]), have geometry effects or a
+/// perspective: its own, its fills' or strokes', its frame's, or those of shown type in the group?
+fn clipping_type_bakes(c: &Node) -> bool {
+    has_geometry(&c.appearance.effects)
+        || c.projection().is_some()
+        || has_item_geometry(c)
+        || c.type_path_shape().is_some_and(|frame| needs_bake(&frame))
+        || matches!(&c.kind, NodeKind::Group { children, clip: false } if children.iter().any(|c| c.visible && clipping_type_bakes(c)))
+}
+
+/// Clip group or clipping layer `n` whose clipping path is type, or a group of it
+/// ([`Node::clips_as_type`]), with geometry effects (its own, its
 /// fills' or strokes', its frame's, or a perspective), baked as the canvas draws it: the type becomes a
 /// clipping path of the region the canvas clips to ([`crate::clip_outline`]). Frame artwork paints
 /// once behind that clip. The character fills (with their
@@ -2808,12 +2819,7 @@ fn bake_around_repeaters(d: &mut Document, n: &Node, place: Place) -> Node {
 /// An empty glyph region keeps only frame artwork and guides. `None` when no baking applies.
 fn clip_group_with_type_clip(d: &mut Document, n: &Node) -> Option<Node> {
     let (text, rest) = vectorcraft_doc::split_clipping_path(n.children().filter(|_| n.clips())?)?;
-    if !matches!(text.kind, NodeKind::Text(_))
-        || !(has_geometry(&text.appearance.effects)
-            || text.projection().is_some()
-            || has_item_geometry(text)
-            || text.type_path_shape().is_some_and(|frame| needs_bake(&frame)))
-    {
+    if !text.clips_as_type() || !clipping_type_bakes(text) {
         return None;
     }
     let Some(clip) = clip_region_path(text) else {
@@ -2823,7 +2829,11 @@ fn clip_group_with_type_clip(d: &mut Document, n: &Node) -> Option<Node> {
         return Some(baked);
     };
     let mut paint = text.clip_paint();
-    keep_stroke_link(&mut paint.stroke, paint.fill.is_some());
+    if matches!(text.kind, NodeKind::Group { .. }) {
+        paint.keep_shared_stroke_links();
+    } else {
+        keep_stroke_link(&mut paint.stroke, paint.fill.is_some());
+    }
     // The type's fills and strokes as art: baked with the type's id, as the renderer draws them,
     // then given ids of their own.
     let mut seen = std::collections::HashSet::from([n.id, text.id]);
@@ -2850,7 +2860,7 @@ fn clip_group_with_type_clip(d: &mut Document, n: &Node) -> Option<Node> {
     // Keep guides at the outer level after frame artwork, the glyph clip and character strokes.
     let guides = members.split_off(Node::guide_run_start(&members));
     let mut inner = Node::new(d.alloc_id(), NodeKind::Group { children: members, clip: true });
-    knockout_inside(&mut m, &mut inner);
+    move_clip_appearance(n, &mut m, &mut inner);
     match &mut m.kind {
         NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } => {
             *children = background.into_iter().chain(std::iter::once(Arc::new(inner))).chain(stroke).chain(guides).collect();

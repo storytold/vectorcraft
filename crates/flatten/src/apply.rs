@@ -16,11 +16,11 @@ use vectorcraft_render::draws_transparent_bitmap;
 use vectorcraft_tools::builder::is_live_group;
 
 use super::analysis::{
-    Clips, Faces, LiveClipWork, OutlineOutput, Scratch, TOO_MANY_GRAPHICS, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, clear_shape, clip_outline_path,
-    clips_by, clips_nothing_shown, clips_unpainted_art, drop_hidden_art, effects_bounds, effects_grid, effects_source, enclosing_transparency,
-    finite, flatten_groups, fully_transparent, has_effects, holds_graphics, holds_live_type, masked, outline_text_in_place, outlined_clipping_text,
-    outlined_text_as_drawn, overlapping, painted, painted_clips, reach, region_unpainted, shows_nothing, shows_see_through_pixels,
-    shows_transparent_tiles,
+    Clips, Faces, LiveClipWork, OutlineOutput, OutlinedInPlace, Scratch, TOO_MANY_GRAPHICS, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, clear_shape,
+    clip_outline_path, clips_by, clips_nothing_shown, clips_unpainted_art, drop_hidden_art, effects_bounds, effects_grid, effects_source,
+    enclosing_transparency, finite, flatten_groups, fully_transparent, has_effects, holds_graphics, holds_live_type, masked, outline_text_in_place,
+    outlined_clipping_text, outlined_text_as_drawn, overlapping, painted, painted_clipping_piece, painted_clips, reach, region_unpainted,
+    shows_nothing, shows_see_through_pixels, shows_transparent_tiles,
 };
 use super::compose::{
     Builder, CLEAR, Composer, Elem, Fill, Kind, OUTLINE_CORNERS, PROCESS_PLANE, PlacedRamp, Px, RegionSpots, SPOT_PLANE, SpotInks, WHITE, grown_clip,
@@ -1354,6 +1354,15 @@ enum Step {
     Text { id: NodeId, leaf: bool },
     /// A leaf shape other than type.
     Leaf(NodeId),
+}
+
+impl Step {
+    fn text_id(&self) -> Option<NodeId> {
+        match *self {
+            Self::Text { id, .. } => Some(id),
+            Self::Leaf(_) => None,
+        }
+    }
 }
 
 /// Where [`Kept::visit`] is in the object it walks.
@@ -3432,6 +3441,8 @@ pub struct OutputNotes {
     pub live_strokes: bool,
     /// Such type or strokes are left, wherever the instance is.
     pub live_anywhere: bool,
+    /// Clipping type that shows on the output pages stays type.
+    unoutlined_clipping_text: bool,
     /// Where the images are that were to hold ink amounts ([`FlattenOptions::ink_images`]) and are
     /// in RGB, on and off the output pages: their painted pixels have too many corners to clip to,
     /// or they are past the size of a CMYK image.
@@ -3444,6 +3455,11 @@ impl OutputNotes {
         // By its bounds: an outline this detailed can be too complex to intersect with a page.
         let shows = |r: &Rect| pages.is_none_or(|ps| ps.iter().any(|p| r.intersect(*p).area() > 0.0));
         self.lost_inks.iter().any(shows).then_some(super::INKS_IN_RGB)
+    }
+
+    /// The warning when clipping type that shows on the output stays type.
+    pub fn clipping_text_warning(&self) -> Option<&'static str> {
+        self.unoutlined_clipping_text.then_some(UNOUTLINED_CLIPPING_TEXT)
     }
 
     /// Note the objects `live` of `d` that show on one of `regions` (anywhere when `None`).
@@ -4523,6 +4539,8 @@ fn flatten_expanded_with(
     let mut applied = Applied { pages: note_regions.map(<[Rect]>::to_vec), ..Applied::default() };
     apply(&mut d, &mut vectorcraft_doc::Selection::default(), plan, o, &mut HashSet::new(), &mut applied)?;
     notes.note_live(&d, &applied.live, note_regions);
+    notes.live_anywhere |= !applied.unoutlined_clipping_text.is_empty();
+    notes.unoutlined_clipping_text = applied.unoutlined_clipping_text.iter().any(|id| live_art_shows(&d, *id, note_regions));
     notes.nested = applied.nested;
     notes.nested_anywhere = applied.nested_anywhere;
     if o.no_transparency.is_some() {
@@ -5323,6 +5341,8 @@ pub struct Applied {
     pub unread: usize,
     /// The objects with symbol instances that stay once the files are opened ([`Kept::live`]).
     pub live: Vec<LiveArt>,
+    /// Targeted clipping type that keeps its paint as live type.
+    pub unoutlined_clipping_text: Vec<NodeId>,
     /// The paths made of [`Flat::covered`], which are there only for type to run around.
     pub covered: HashSet<NodeId>,
     /// Whether a limit on work or outlines removes text wrap options from the new art.
@@ -5336,9 +5356,11 @@ pub struct Applied {
 }
 
 impl Applied {
-    /// The warnings for the files that an outline option looks into.
-    pub fn file_warnings(self) -> Vec<String> {
-        self.nested.into_iter().chain(unread_warning(self.unread)).collect()
+    /// The warnings for the files that an outline option looks into, and for the clipping type that it
+    /// leaves as type.
+    pub fn left_warnings(self) -> Vec<String> {
+        let clipping_text = (!self.unoutlined_clipping_text.is_empty()).then(|| UNOUTLINED_CLIPPING_TEXT.to_owned());
+        self.nested.into_iter().chain(unread_warning(self.unread)).chain(clipping_text).collect()
     }
 }
 
@@ -5478,7 +5500,9 @@ pub fn apply_with_repeat_placement(
     files.pages.clone_from(&applied.pages);
     applied.unread = 0;
     applied.live.clear();
+    applied.unoutlined_clipping_text.clear();
     let mut live_clips = LiveClipWork::for_output(plan.output_regions.clone());
+    let mut outlined_text: HashSet<_> = plan.work.iter().flat_map(|k| k.steps.iter().filter_map(Step::text_id)).collect();
     for k in plan.work {
         let opened = files.opened();
         let mut k = k.place_outline_sources(d, o, expansion, &mut files)?;
@@ -5489,7 +5513,8 @@ pub fn apply_with_repeat_placement(
             brushes = vectorcraft_brush::library(d);
         }
         let _fonts = lend_opened_fonts(d, &files);
-        ids.push(outline_kept(d, &brushes, k, o, plan.output_regions.as_deref(), &mut live_clips, applied)?);
+        outlined_text.extend(k.steps.iter().filter_map(Step::text_id));
+        ids.push(outline_kept(d, &brushes, k, (o, plan.output_regions.as_deref()), &mut live_clips, &outlined_text, applied)?);
     }
     applied.nested_anywhere = files.nested_anywhere;
     applied.nested = files.into_nested();
@@ -5701,18 +5726,20 @@ fn raster_node(d: &mut Document, r: Raster) -> Node {
 /// stroke option): its type outlined, then the strokes of its leaf shapes, the outlines of its
 /// type included, then its overprints dropped and the colorized images Preserve Overprints keeps
 /// made opaque. Type that is a clipping path clips as it did, its fills and strokes art of its group
-/// ([`outline_text_in_place`], with the work `live_clips` left by the objects before it). → the id
-/// now standing for the object.
+/// ([`outline_text_in_place`], with the work `live_clips` left by the objects before it). Returns the
+/// id now standing for the object. `outlined_text` is all the type that the option outlines, and
+/// `applied` takes the clipping type that stays editable.
 fn outline_kept(
     d: &mut Document,
     brushes: &[vectorcraft_brush::Brush],
     k: Kept,
-    o: &FlattenOptions,
-    regions: Option<&[Rect]>,
+    (o, regions): (&FlattenOptions, Option<&[Rect]>),
     live_clips: &mut LiveClipWork,
+    outlined_text: &HashSet<NodeId>,
     applied: &mut Applied,
 ) -> Result<NodeId> {
     let mut root = k.id;
+    let mut reported = HashSet::new();
     let mut replaced = HashSet::new();
     // Groups and layers whose own fills and strokes a clip group in them took, by id.
     let mut moved = HashMap::new();
@@ -5728,72 +5755,17 @@ fn outline_kept(
     for step in &k.steps {
         let mut lv = vec![];
         if let Step::Text { id, leaf } = *step {
-            let clips = clips_by(d, id);
-            // Type on a perspective plane, and type or a live object that holds it that becomes the region
-            // it clips to, lose their effects.
-            let bakes = d.node(id).is_some_and(|n| {
-                n.projection().is_some()
-                    || match clips {
-                        Clips::Part { live: Some(_), .. } => true,
-                        Clips::Part { live: None, .. } | Clips::Holder(_) => effects::needs_bake(n),
-                        Clips::Nothing => false,
-                    }
-            });
-            // The inline graphics of other type stay instances of their symbols, which keep an effect that
-            // could not be applied in full.
-            let keeps_effects = !bakes && d.node(id).is_some_and(holds_graphics);
-            // One that clips for a group or layer at 0% opacity counts when strokes become outlines.
-            let used = !clips_nothing_shown(d, id) && (o.strokes_to_outlines || !clips_unpainted_art(d, id));
-            let shows = used && d.is_visible(id);
-            // A hidden clipping path still clips, but not the hidden objects in one, so its effects count
-            // where the group or layer it clips shows.
-            let clips_shown = |holder: NodeId| {
-                let clips_or_shows = |pair: &[NodeId]| {
-                    let first = d.node(pair[0]).filter(|n| n.clips()).and_then(|n| n.children()?.first());
-                    first.is_some_and(|clip| clip.id == pair[1]) || d.node(pair[1]).is_some_and(|n| n.visible)
-                };
-                d.is_visible(holder)
-                    && (o.strokes_to_outlines || !region_unpainted(d, holder))
-                    && d.ancestry(id).unwrap_or_default().windows(2).all(clips_or_shows)
-            };
-            let counts = match clips {
-                Clips::Holder(holder) => {
-                    let paints = d.is_visible(id) && !fully_transparent(d, id) && d.node(id).is_some_and(effects::clip_paints);
-                    (used || paints) && clips_shown(holder)
-                }
-                Clips::Part { holder, .. } => used && clips_shown(holder),
-                Clips::Nothing => shows && !region_unpainted(d, id),
-            };
-            let before = (o.whole_effects && bakes && !counts).then(|| d.clone());
-            let graphics_show = regions.is_none() && d.node(id).is_some_and(holds_graphics) && live_clips.shows(d, id);
-            let (out, incomplete) = noting_incomplete(o, || outline_text_in_place(d, id, live_clips, &finish));
-            // Output draws such type live.
-            if graphics_show && out.as_ref().is_ok_and(|out| live_clips.graphics_stay(d, id, out.as_ref())) {
-                return Err(EngineError::Other(TOO_MANY_GRAPHICS.into()));
+            let out = outline_kept_text(d, id, (o, regions), live_clips, &|id| outlined_text.contains(&id), &finish)?;
+            if out.is_none() && d.is_visible(id) && painted_clipping_piece(d, id) && reported.insert(id) {
+                applied.unoutlined_clipping_text.push(id);
             }
-            if incomplete && !keeps_effects {
-                if counts {
-                    return Err(EngineError::Other(EFFECT_INCOMPLETE.into()));
-                }
-                // Type that does not show stays type, with its effects.
-                if let Some(before) = before {
-                    *d = before;
-                    outlined.push(lv);
-                    continue;
-                }
-            }
-            let out = match out {
-                Ok(out) => out,
-                // For output, the plan has reported each of these objects that shows on a page.
-                Err(TooManyLiveObjects) if regions.is_none() && shows => {
-                    return Err(EngineError::Other(TOO_MANY_LIVE_OBJECTS.into()));
-                }
-                // One that is hidden, clips nothing that shows or is outside the output stays live, its
-                // type included.
-                Err(TooManyLiveObjects) => None,
-            };
             if let Some(out) = out {
                 applied.wrap_dropped |= out.wrap_dropped;
+                applied.unoutlined_clipping_text.extend(
+                    out.painted
+                        .iter()
+                        .filter_map(|n| (matches!(n.kind, NodeKind::Text(_)) && d.is_visible(n.id) && reported.insert(n.id)).then_some(n.id)),
+                );
                 if leaf && o.strokes_to_outlines {
                     out.painted.iter().for_each(|n| leaves(n, &mut lv));
                 }
@@ -5862,6 +5834,85 @@ fn outline_kept(
     }
     Ok(root)
 }
+
+/// Whether an effect of type `id` of `d`, which clips as `clips` tells, that could not be applied in full
+/// counts when the type becomes outlines. `used`: it shows, or clips what does.
+fn kept_effects_count(d: &Document, id: NodeId, clips: Clips, o: &FlattenOptions, used: bool) -> bool {
+    // A hidden clipping path still clips, but not the hidden objects in one, so its effects count
+    // where the group or layer it clips shows.
+    let clips_shown = |holder: NodeId| {
+        let clips_or_shows = |pair: &[NodeId]| {
+            let first = d.node(pair[0]).filter(|n| n.clips()).and_then(|n| n.children()?.first());
+            first.is_some_and(|clip| clip.id == pair[1]) || d.node(pair[1]).is_some_and(|n| n.visible)
+        };
+        d.is_visible(holder)
+            && (o.strokes_to_outlines || !region_unpainted(d, holder))
+            && d.ancestry(id).unwrap_or_default().windows(2).all(clips_or_shows)
+    };
+    let paints = || d.is_visible(id) && !fully_transparent(d, id) && d.node(id).is_some_and(effects::clip_paints);
+    match clips {
+        Clips::Holder(holder) => (used || paints()) && clips_shown(holder),
+        Clips::Part { holder, .. } => (used || (painted_clipping_piece(d, id) && paints())) && clips_shown(holder),
+        Clips::Nothing => used && d.is_visible(id) && !region_unpainted(d, id),
+    }
+}
+
+/// Outline one kept text object and report live art that exceeds the limits for conversion, and effects
+/// that could not be applied in full.
+fn outline_kept_text(
+    d: &mut Document,
+    id: NodeId,
+    (o, regions): (&FlattenOptions, Option<&[Rect]>),
+    live_clips: &mut LiveClipWork,
+    outlined: &dyn Fn(NodeId) -> bool,
+    finish: &dyn Fn(&mut Node),
+) -> Result<Option<OutlinedInPlace>> {
+    let clips = clips_by(d, id);
+    // Type on a perspective plane, and type or a live object that holds it that becomes the region
+    // it clips to, lose their effects.
+    let bakes = d.node(id).is_some_and(|n| {
+        n.projection().is_some()
+            || match clips {
+                Clips::Part { live: Some(_), .. } => true,
+                Clips::Part { live: None, .. } | Clips::Holder(_) => effects::needs_bake(n),
+                Clips::Nothing => false,
+            }
+    });
+    // The inline graphics of other type stay instances of their symbols, which keep an effect that
+    // could not be applied in full.
+    let keeps_effects = !bakes && d.node(id).is_some_and(holds_graphics);
+    // One that clips for a group or layer at 0% opacity counts when strokes become outlines.
+    let used = !clips_nothing_shown(d, id) && (o.strokes_to_outlines || !clips_unpainted_art(d, id));
+    let shows = used && d.is_visible(id);
+    let counts = kept_effects_count(d, id, clips, o, used);
+    let before = (o.whole_effects && bakes && !counts).then(|| d.clone());
+    let graphics_show = regions.is_none() && d.node(id).is_some_and(holds_graphics) && live_clips.shows(d, id);
+    let (out, incomplete) = noting_incomplete(o, || outline_text_in_place(d, id, live_clips, outlined, finish));
+    // Output draws such type live.
+    if regions.is_none() && out.as_ref().is_ok_and(|out| live_clips.graphics_stay(d, id, graphics_show, out.as_ref())) {
+        return Err(EngineError::Other(TOO_MANY_GRAPHICS.into()));
+    }
+    if incomplete && !keeps_effects {
+        if counts {
+            return Err(EngineError::Other(EFFECT_INCOMPLETE.into()));
+        }
+        // Type that does not show stays type, with its effects.
+        if let Some(before) = before {
+            *d = before;
+            return Ok(None);
+        }
+    }
+    match out {
+        Ok(out) => Ok(out),
+        // For output, the plan has reported each of these objects that shows on a page.
+        Err(TooManyLiveObjects) if regions.is_none() && shows => Err(EngineError::Other(TOO_MANY_LIVE_OBJECTS.into())),
+        // One that is hidden, clips nothing that shows or is outside the output stays live, its
+        // type included.
+        Err(TooManyLiveObjects) => Ok(None),
+    }
+}
+
+pub(super) const UNOUTLINED_CLIPPING_TEXT: &str = "Some clipping type could not be converted to outlines.";
 
 /// Whether `n` is a path with a visible stroke (outlining turns it into a fill).
 pub fn stroked(n: &Node) -> bool {
@@ -7068,6 +7119,87 @@ mod tests {
         assert_eq!(count(&sc.plain(&text)), (0, 1), "plain art");
         sc.symbol_nodes_left = 0;
         assert_eq!(count(&sc.plain(&text)), (1, 0), "past the limit");
+    }
+
+    #[test]
+    fn flatten_reports_painted_clipping_type_copies_that_stay_live() {
+        use vectorcraft_doc::{CharStyle, InlineArt, PerspectiveAttachment, TextObject, TextRun};
+
+        let mut d = Document::new(100.0, 100.0);
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0));
+        let art = Arc::new(Node::path(d.alloc_id(), square, Appearance::default_art()));
+        d.symbols.push(Symbol { name: "Square".into(), art: art.clone(), dynamic: false });
+        let style = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 1.0, ..Default::default() };
+        let mut text = TextObject::point((10.0, 30.0).into(), "A", style);
+        text.runs.push(TextRun::inline(InlineArt::new("Square"), Default::default()));
+        let mut text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        let projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.002, 0.0, 1.0]);
+        text.extras_mut().perspective = Some(Box::new(PerspectiveAttachment { projection, ..Default::default() }));
+        text.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"rotate": 30}), visible: true });
+        let text_id = text.id;
+        let mut mask = Node::group(d.alloc_id(), vec![Arc::new(text)]);
+        mask.extras_mut().clip_pieces = true;
+        let clipped = Arc::new(d.reid(&art));
+        let mut holder = Node::group(d.alloc_id(), vec![Arc::new(mask), clipped]);
+        holder.set_clips(true);
+        let holder_id = holder.id;
+        d.insert(Some(d.layers[0].id), usize::MAX, holder).unwrap();
+
+        let options = FlattenOptions { text_to_outlines: true, ..Default::default() };
+        let kept = Kept::of(&d, holder_id, &options, &mut Files::new());
+        let mut work = LiveClipWork::default();
+        work.set_graphics_budget([0, 0]);
+        let mut applied = Applied::default();
+        outline_kept(&mut d, &[], kept, (&options, Some(&[])), &mut work, &HashSet::from([text_id]), &mut applied).unwrap();
+        let reported = applied.unoutlined_clipping_text;
+
+        assert!(d.node(text_id).is_none());
+        let mut live = HashSet::new();
+        d.walk(|n| {
+            if matches!(n.kind, NodeKind::Text(_)) {
+                live.insert(n.id);
+            }
+        });
+        assert_eq!(live.len(), 2);
+        assert_eq!(reported.len(), live.len());
+        assert_eq!(reported.into_iter().collect::<HashSet<_>>(), live);
+    }
+
+    #[test]
+    fn flatten_refuses_when_a_later_clipping_frame_exceeds_the_graphics_budget() {
+        use vectorcraft_doc::{CharStyle, InlineArt, PerspectiveAttachment, TextObject, TextRun};
+
+        let mut d = Document::new(100.0, 100.0);
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0));
+        let art = Arc::new(Node::path(d.alloc_id(), square, Appearance::default_art()));
+        d.symbols.push(Symbol { name: "Square".into(), art: art.clone(), dynamic: false });
+        let style = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 1.0, ..Default::default() };
+        let first = TextObject::point((10.0, 30.0).into(), "A", style.clone());
+        let first = Node::new(d.alloc_id(), NodeKind::Text(Box::new(first)));
+        let mut second = TextObject::point((10.0, 60.0).into(), "B", style);
+        second.runs.push(TextRun::inline(InlineArt::new("Square"), Default::default()));
+        let mut second = Node::new(d.alloc_id(), NodeKind::Text(Box::new(second)));
+        let projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.002, 0.0, 1.0]);
+        second.extras_mut().perspective = Some(Box::new(PerspectiveAttachment { projection, ..Default::default() }));
+        second.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"rotate": 30}), visible: true });
+        let frames = [first.id, second.id];
+        let targeted = HashSet::from(frames);
+        let mut mask = Node::group(d.alloc_id(), vec![Arc::new(first), Arc::new(second)]);
+        mask.extras_mut().clip_pieces = true;
+        let clipped = Arc::new(d.reid(&art));
+        let mut holder = Node::group(d.alloc_id(), vec![Arc::new(mask), clipped]);
+        holder.set_clips(true);
+        let holder_id = holder.id;
+        d.insert(Some(d.layers[0].id), usize::MAX, holder).unwrap();
+
+        let options = FlattenOptions { text_to_outlines: true, ..Default::default() };
+        let kept = Kept::of(&d, holder_id, &options, &mut Files::new());
+        assert!(kept.steps.iter().filter_map(Step::text_id).eq(frames));
+        let mut work = LiveClipWork::default();
+        work.set_graphics_budget([0, 0]);
+        let error = outline_kept(&mut d, &[], kept, (&options, None), &mut work, &targeted, &mut Applied::default()).unwrap_err();
+
+        assert!(matches!(error, EngineError::Other(message) if message == TOO_MANY_GRAPHICS));
     }
 
     #[test]

@@ -2652,7 +2652,7 @@ fn clip_region_bounds(symbols: &SymbolBoxes, n: &Node, b: Rect, drawn: bool) -> 
                 _ => None,
             };
             let b = craft_geom::union_opt(Some(b), bars).unwrap_or(b);
-            let background = matches!(c.kind, NodeKind::Text(_)).then(|| c.clip_paint().background).flatten();
+            let background = c.clips_as_type().then(|| c.clip_paint().background).flatten();
             let measure = |part: &Node| {
                 let mut brushed = false;
                 part.walk(&mut |c| brushed = brushed || vectorcraft_brush::has_brush(c) || effects::has_painted_effects(c));
@@ -4251,7 +4251,7 @@ fn node_holds(symbols: &SymbolBoxes, kind: &'static str, n: &Node, test: fn(&Nod
 /// with a Vector Halftone whose dots are not clipped?
 fn paints_past_measure(n: &Node) -> bool {
     let clip = n.children().filter(|_| n.clips()).and_then(|c| c.first());
-    clip.is_some_and(|c| effects::needs_bake(c) || matches!(c.kind, NodeKind::Text(_)) && c.clip_paint().background.is_some())
+    clip.is_some_and(|c| effects::needs_bake(c) || c.clips_as_type() && c.clip_paint().background.is_some())
         || effects::addons::halftone::reach(n) > 0.0
 }
 

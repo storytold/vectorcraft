@@ -1396,7 +1396,7 @@ impl Writer<'_> {
     fn open_filter(&mut self, n: &Node, fid: &str, fade: Option<Props>, mixes: &str) {
         let mut attrs = String::new();
         if let Some(props) = fade {
-            if self.opts.editor_markers && !self.anonymous && !self.suppress_identity {
+            if self.opts.editor_markers && !self.identity_hidden(n) {
                 attrs = format!(" {}=\"{}\"", crate::source::OPACITY_KEY, n.id.0);
             }
             attrs.push_str(&self.attrs(&props));

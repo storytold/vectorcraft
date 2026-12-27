@@ -227,6 +227,12 @@ impl Writer<'_> {
         }
     }
 
+    /// Whether the element of `n` goes without the object's identity: this is a copy of the object, or
+    /// another element has it.
+    pub(super) fn identity_hidden(&self, n: &Node) -> bool {
+        self.anonymous || self.suppress_identity || self.identified.contains(&n.id)
+    }
+
     /// ` id="…"` for a named object, plus ` data-name="…"` with the name itself when the id had to
     /// differ from it (spaces, punctuation, duplicates, the unique prefix).
     /// The id of `n`'s element (with its name when the id isn't it), then the object's own data
@@ -236,7 +242,7 @@ impl Writer<'_> {
     /// written without the object's identity still says that it blends with the art below
     /// ([`Self::mixes`]).
     pub(super) fn id_attr(&mut self, n: &Node) -> String {
-        if self.anonymous || self.suppress_identity {
+        if self.identity_hidden(n) {
             return self.mixes(n).to_string();
         }
         let mut element_id = self.names.get(&n.id).cloned();

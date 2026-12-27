@@ -1590,15 +1590,23 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
     Some(m)
 }
 
-/// Keep the glyph clip separate from the type paint that becomes an image.
+/// Freeze a type clipping region before rasterizing its paint can turn the clip into an image rectangle.
 fn separate_raster_type_clip(n: &Node, which: Which) -> Option<Node> {
-    let first = n.clipping_path()?;
     if !n.visible || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
         return None;
     }
-    let frame = first.type_path_shape().is_some_and(|shape| needs(&shape, which));
-    let rows = first.visible && effects::has_type_row_raster(first) && imaged(first, which);
-    (frame || rows).then(|| effects::separate_type_clip(n)).flatten()
+    let first = n.clipping_path()?;
+    let rasterizes = match &first.kind {
+        NodeKind::Group { .. } if first.clips_as_type() => {
+            let paint = first.clip_paint();
+            [paint.background, paint.fill, paint.stroke].iter().flatten().any(|part| needs(part, which))
+        }
+        _ => {
+            let frame = first.type_path_shape().is_some_and(|shape| needs(&shape, which));
+            frame || first.visible && effects::has_type_row_raster(first) && imaged(first, which)
+        }
+    };
+    rasterizes.then(|| effects::separate_type_clip(n)).flatten()
 }
 
 /// `nodes` with their raster effects as images, `None` when none has any.
@@ -2310,6 +2318,52 @@ mod tests {
             assert_type_clip_art(&doc, &out);
             let pdf = super::export_pdf(&doc, &Default::default()).unwrap();
             assert_type_clip_art(&doc, &vectorcraft_pdf::import(&pdf).unwrap());
+        }
+    }
+
+    #[test]
+    fn raster_type_group_preserves_glyphs_when_character_paint_becomes_an_image() {
+        use std::sync::Arc;
+        use vectorcraft_color::Paint;
+        use vectorcraft_doc::{Effect, Node};
+
+        for stroke in [false, true] {
+            let mut doc = type_clip_fixture(false, false, false, true);
+            let pieces_id = doc.alloc_id();
+            let layer = Arc::make_mut(&mut doc.layers[0]);
+            let clip = Arc::make_mut(&mut layer.children_mut().unwrap()[0]);
+            let mask = &mut clip.children_mut().unwrap()[0];
+            let text = Arc::make_mut(mask);
+            let NodeKind::Text(t) = &mut text.kind else { panic!("text fixture") };
+            t.type_path_paint = None;
+            for run in &mut t.runs {
+                if stroke {
+                    run.style.fill = Paint::None;
+                } else {
+                    run.style.stroke = Paint::None;
+                }
+            }
+            text.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: json!({"radius": 3}), visible: true });
+            let mut pieces = Node::group(pieces_id, vec![mask.clone()]);
+            pieces.extras_mut().clip_pieces = true;
+            let glyphs = super::effects::clip_region_path(&pieces).unwrap();
+            assert!(!glyphs.path_data().unwrap().subpaths.is_empty());
+            *mask = Arc::new(pieces);
+
+            let mut out = doc.clone();
+            let mut report = super::FlattenReport::new(super::Which::All, &doc);
+            let prepared = super::walk(&mut out, &doc.layers[0], &mut report).unwrap();
+            let mut has_image = false;
+            let mut keeps_glyph_clip = false;
+            prepared.walk(&mut |n| {
+                has_image |= matches!(n.kind, NodeKind::Image(_));
+                if n.clips() {
+                    let mask = &n.children().unwrap()[0];
+                    keeps_glyph_clip |= mask.is_clipping_path() && mask.path_data() == glyphs.path_data();
+                }
+            });
+            assert!(has_image, "character paint becomes an image; stroke={stroke}");
+            assert!(keeps_glyph_clip, "clipped art stays inside the glyph outlines; stroke={stroke}");
         }
     }
 

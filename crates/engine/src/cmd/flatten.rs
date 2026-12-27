@@ -15,11 +15,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 pub(crate) use vectorcraft_flatten::{
-    Clips, GAPS_COVERED, GRADIENTS_RASTERIZED, LayersShow, LiveClipWork, OutputNotes, SPOTS_IN_PROCESS, brush_art_shows_transparency, carry,
-    carry_with_wrap, clips_by, expand_transparent_tile_images, flatten_document_noting_in, flatten_document_noting_undecoded,
-    flatten_expanded_noting_in, has_transparent_tile_images, holds_graphics, in_clipping_path, live_instance_warning, mask_drops_on,
-    needs_graphics_art, outline_text_in_place, placed_art_shows_transparency, raster_scale, see_through_images, separate_clipping_type, shown_art,
-    shows_faces, symbol_art_shows_transparency, with_three_d_art,
+    Clips, GAPS_COVERED, GRADIENTS_RASTERIZED, LayersShow, LiveClipWork, OutputNotes, SPOTS_IN_PROCESS, SeparateClippingPiecesError,
+    brush_art_shows_transparency, carry, carry_with_wrap, clips_by, expand_transparent_tile_images, flatten_document_noting_in,
+    flatten_document_noting_undecoded, flatten_expanded_noting_in, has_transparent_tile_images, holds_graphics, in_clipping_path,
+    live_instance_warning, mask_drops_on, needs_graphics_art, outline_text_in_place, painted_clipping_piece, placed_art_shows_transparency,
+    raster_scale, see_through_images, separate_clipping_pieces, separate_clipping_type, shown_art, shows_faces, symbol_art_shows_transparency,
+    with_three_d_art,
 };
 pub use vectorcraft_flatten::{FlattenOptions, FlattenReport, FlattenerPreset, Highlight, OverWhite, Overprints, PRESET_EXTS, PRESET_FORMAT, report};
 #[cfg(feature = "craft-objects")]

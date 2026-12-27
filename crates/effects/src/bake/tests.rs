@@ -986,6 +986,33 @@ fn type_in_a_clipping_group_with_a_fill_of_its_own_keeps_its_effect() {
 }
 
 #[test]
+fn baking_a_clipping_story_keeps_the_groups_paints_on_the_inner_clip() {
+    use vectorcraft_text::test_fonts::{HEIGHT_FAMILY, height_font};
+
+    vectorcraft_text::FontDb::global().add_font(height_font(true).unwrap());
+    let mut d = Document::new(400.0, 400.0);
+    let style =
+        CharStyle { font_family: HEIGHT_FAMILY.into(), size: 30.0, stroke: Paint::solid(Color::BLACK), stroke_width: 1.0, ..Default::default() };
+    let text = TextObject::point(Point::new(20.0, 60.0), "I", style);
+    let mut frame = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+    frame.appearance.effects.push(fx("distort.transform", json!({"moveH": 10})));
+    let mut story = Node::group(d.alloc_id(), vec![Arc::new(frame)]);
+    story.extras_mut().clip_pieces = true;
+    let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+    let mut group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(story), Arc::new(art)], clip: true });
+    let fill = Paint::solid(Color::rgb(1.0, 1.0, 0.0));
+    let stroke = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    group.appearance = Appearance::basic(fill.clone(), stroke.clone(), 2.0).into();
+
+    let wrapper = clip_group_with_type_clip(&mut d, &group).unwrap();
+    assert!(!wrapper.clips());
+    assert!(wrapper.appearance.items.is_empty());
+    let inner = wrapper.children().unwrap().iter().find(|n| n.clips()).unwrap();
+    assert_eq!(inner.appearance.fill_paint(), fill);
+    assert_eq!(inner.appearance.stroke_paint(), stroke);
+}
+
+#[test]
 fn clipping_type_whose_fill_has_a_geometry_effect_clips_by_its_plain_outlines() {
     if skip_without_craft_fonts() {
         return;

@@ -315,7 +315,9 @@ pub(in super::super) fn make_clipping_path(d: &mut Document, top: NodeId) -> Res
 /// A group mask needs eligible members and at least one visible member.
 fn check_clipping_group(g: &Node) -> Result<()> {
     let e = g.extras();
-    let special = e.compound_shape || e.shaper.is_some() || e.graph.is_some() || e.generated.is_some() || e.trace.is_some() || e.clip_pieces;
+    // The painted frames of a story are a plain group of type.
+    let pieces = e.clip_pieces && !g.clips_as_type();
+    let special = e.compound_shape || e.shaper.is_some() || e.graph.is_some() || e.generated.is_some() || e.trace.is_some() || pieces;
     let children = match &g.kind {
         NodeKind::Group { children, clip: false } if !special => children,
         _ => {
@@ -333,18 +335,20 @@ fn check_clipping_group(g: &Node) -> Result<()> {
     Ok(())
 }
 
-/// Clip to the overlap of the group's visible members, taking away the members' paint.
+/// Clip to the overlap of the group's visible members, taking away the members' paint. The paint of
+/// text frames stays, hidden while the group clips.
 fn as_clipping_group(g: &mut Node) {
     for c in g.children_mut().into_iter().flatten() {
         unpaint(Arc::make_mut(c));
     }
     g.extras_mut().clip_intersect = true;
+    g.extras_mut().clip_pieces = false;
     g.set_clipping_path(true);
 }
 
-/// Stop clip group or clipped layer `id` clipping; its clipping path stays, with its paint. The
-/// marks Make Clipping Mask set go: the clip group is no longer one Release takes apart, and a
-/// group that was its clipping path no longer clips by its members' overlap.
+/// Stop clip group or clipped layer `id` from clipping and keep its clipping path and paint.
+/// Clear the members' clipping path and intersection marks. A painted story used as the clipping
+/// path becomes a plain group.
 pub(in super::super) fn release_clip(d: &mut Document, id: NodeId) {
     if let Some(parent) = d.parent_of(id).and_then(|parent| d.node_mut(parent))
         && parent.extras().clip_paint_bounds.as_ref().is_some_and(|bounds| bounds.clip == id)
@@ -354,13 +358,21 @@ pub(in super::super) fn release_clip(d: &mut Document, id: NodeId) {
     let Some(n) = d.node_mut(id).filter(|n| matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. })) else {
         return;
     };
+    let clip_at = n.clipping_path_index();
     n.set_clips(false);
     let children = n.children_mut().into_iter().flatten();
-    for child in children.filter(|child| child.is_clipping_path() || child.extras().clip_intersect) {
+    for (index, child) in children.enumerate() {
+        let story_mask = Some(index) == clip_at &&child.extras().clip_pieces && child.clips_as_type();
+        if !child.is_clipping_path() && !child.extras().clip_intersect && !story_mask {
+            continue;
+        }
         let child = Arc::make_mut(child);
         child.set_clipping_path(false);
         if child.extras().clip_intersect {
             child.extras_mut().clip_intersect = false;
+        }
+        if story_mask {
+            child.extras_mut().clip_pieces = false;
         }
     }
 }

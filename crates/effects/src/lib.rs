@@ -135,6 +135,7 @@ pub use raster::{
 };
 pub use reshape::FittedGradients;
 pub use reshape::builds_solid;
+pub use reshape::clear_clipping_text_paint;
 pub use reshape::{
     InstanceEffectTransfer, InstanceRowEffects, SYMBOL_ART_MAX_NODES, add_instance_row_effects, add_instance_row_effects_to_parts, art_stage_maps,
     clip_region_path, clipping_text_outline, clipping_text_runs, clipping_type_art, container_outer_effects, copies_carry_raster,

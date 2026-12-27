@@ -621,11 +621,13 @@ fn require_complete_ruby_layout(layout: &vectorcraft_text::TextLayout) -> Result
 
 const INCOMPLETE_PLANE_OUTLINES: &str = "Create Outlines: Perspective geometry effects could not be applied in full; text was left editable";
 const INCOMPLETE_CLIPPING_OUTLINES: &str = "Create Outlines could not apply all clipping text effects. The text remains editable.";
+const SELECT_LINKED_CLIPPING_TYPE: &str = "Select all the linked type in the clipping path to create outlines.";
 const TOO_MANY_CLIPPING_OBJECTS: &str = "Create Outlines: the clipping path makes too many objects; text was left editable";
 
 /// Expand propagates refusals when bounded layout or geometry would leave incomplete outlines.
 pub(super) fn is_incomplete_outline_refusal(error: &EngineError) -> bool {
-    const REFUSALS: [&str; 4] = [RUBY_LAYOUT_OMITTED, INCOMPLETE_PLANE_OUTLINES, INCOMPLETE_CLIPPING_OUTLINES, TOO_MANY_CLIPPING_OBJECTS];
+    const REFUSALS: [&str; 5] =
+        [RUBY_LAYOUT_OMITTED, INCOMPLETE_PLANE_OUTLINES, INCOMPLETE_CLIPPING_OUTLINES, SELECT_LINKED_CLIPPING_TYPE, TOO_MANY_CLIPPING_OBJECTS];
     matches!(error, EngineError::Other(message) if REFUSALS.contains(&message.as_str()))
 }
 
@@ -1027,7 +1029,8 @@ fn outline_live_clip(d: &mut Document, tid: NodeId, live: NodeId, work: &mut sup
         require_complete_ruby_layout(&vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t))?;
     }
     validate_live_clip_plane_outlines(d, live)?;
-    let region = super::flatten::outline_text_in_place(d, tid, work, &|_| {}).map_err(|_| EngineError::Other(TOO_MANY_CLIPPING_OBJECTS.into()))?;
+    let region =
+        super::flatten::outline_text_in_place(d, tid, work, &|_| false, &|_| {}).map_err(|_| EngineError::Other(TOO_MANY_CLIPPING_OBJECTS.into()))?;
     Ok(region.map(|region| {
         note_dropped(region.wrap_dropped);
         region.id
@@ -1203,6 +1206,48 @@ fn outline_children(d: &mut Document, n: &Node, t: &TextObject, lay: &vectorcraf
     children
 }
 
+fn clipping_piece_error(error: super::flatten::SeparateClippingPiecesError, on_plane: bool) -> EngineError {
+    use super::flatten::SeparateClippingPiecesError::{IncompleteEffect, KeepLinkedPaint};
+    let message = match error {
+        KeepLinkedPaint => SELECT_LINKED_CLIPPING_TYPE,
+        IncompleteEffect if on_plane => INCOMPLETE_PLANE_OUTLINES,
+        IncompleteEffect => INCOMPLETE_CLIPPING_OUTLINES,
+    };
+    EngineError::Other(message.into())
+}
+
+/// The objects among `art` that hold no type.
+fn art_without_type(d: &Document, mut art: Vec<NodeId>) -> Vec<NodeId> {
+    art.retain(|id| {
+        let mut outlines = true;
+        if let Some(n) = d.node(*id) {
+            n.walk(&mut |c| outlines &= !matches!(c.kind, NodeKind::Text(_)));
+        }
+        outlines
+    });
+    art
+}
+
+/// Type `n`, whose paint is now art of its own, goes on clipping unpainted as object `clip`. With
+/// geometry effects of its own (`reshaped`), off a plane, it keeps them for its run paths to carry live.
+fn clip_unpainted(d: &mut Document, n: &Node, clip: NodeId, reshaped: bool, on_plane: bool) -> Result<()> {
+    let unpainted = if !reshaped {
+        without_paint(n)
+    } else if !on_plane && n.projection().is_none() {
+        // An Outline Stroke effect goes on taking the settings of the type's strokes.
+        let mut unstroked = n.only_fills();
+        let mut items = std::mem::take(&mut unstroked.appearance.items);
+        items.retain(|i| !i.is_fill());
+        let mut unpainted = without_paint(&unstroked);
+        (unpainted.appearance.items, unpainted.appearance.effects) = (items, n.appearance.effects.clone());
+        unpainted
+    } else {
+        return Ok(());
+    };
+    *d.node_mut(clip).ok_or(EngineError::NoNode(n.id))? = Node { id: clip, ..unpainted };
+    Ok(())
+}
+
 /// Outline `texts`, type among the selected `roots` and what they hold ([`outline_in_one_step`]). The
 /// reply warns once when an outline is too large for the text wrap options of its type.
 fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) -> Result<Value> {
@@ -1225,9 +1270,11 @@ fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) 
         let threaded = super::threads::frames(d);
         let mut selected: HashSet<NodeId> = roots.iter().copied().collect();
         let mut pieces: HashSet<NodeId> = HashSet::new();
+        let mut queued: HashSet<NodeId> = texts.iter().copied().collect();
         let mut queue: VecDeque<_> = texts.into_iter().map(|id| (id, id, None)).collect();
         let mut live_clips = super::flatten::LiveClipWork::default();
         while let Some((tid, seed, preserved_runs)) = queue.pop_front() {
+            queued.remove(&tid);
             let Some(n) = d.node_mut(tid) else { continue };
             let on_plane = outline_on_plane(n);
             let mut n = n.clone();
@@ -1248,6 +1295,26 @@ fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) 
                 out.push(region);
                 continue;
             }
+            // What the type to outline in a group of clipping type paints becomes art of its own. The
+            // copies of the type there are outlined too.
+            let outlined = |id: NodeId| id == tid || queued.contains(&id);
+            if let Some(parts) = super::flatten::separate_clipping_pieces(d, tid, &outlined).map_err(|error| clipping_piece_error(error, on_plane))? {
+                let art = art_without_type(d, parts.art);
+                if selected.contains(&tid) {
+                    new_sel.extend(&art);
+                }
+                out.extend(art);
+                queued.insert(tid);
+                queue.push_front((tid, seed, preserved_runs));
+                for (source, copy) in parts.copies {
+                    if selected.contains(&source) {
+                        selected.insert(copy);
+                    }
+                    queued.insert(copy);
+                    queue.push_front((copy, source, None));
+                }
+                continue;
+            }
             let clipping = !matches!(clips, Clips::Nothing);
             let reshaped = vectorcraft_render::effects::has_geometry(&n.appearance.effects);
             // Hidden clipping type can contribute separate stroke contours to a container effect.
@@ -1259,19 +1326,7 @@ fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) 
                 .map_err(|_| EngineError::Other(if on_plane { INCOMPLETE_PLANE_OUTLINES } else { INCOMPLETE_CLIPPING_OUTLINES }.into()))?;
             if let Some(parts) = parts {
                 let mut runs = if preserve_runs { vectorcraft_render::effects::clipping_text_outline(&n) } else { None };
-                // The type goes on clipping unpainted, outlined below; with geometry effects of
-                // its own, off a plane, it keeps them for its run paths to carry live.
-                if !reshaped {
-                    *d.node_mut(parts.id).ok_or(EngineError::NoNode(tid))? = Node { id: parts.id, ..without_paint(&n) };
-                } else if !on_plane && n.projection().is_none() {
-                    // An Outline Stroke effect goes on taking the settings of the type's strokes.
-                    let mut unstroked = n.only_fills();
-                    let (mut items, effects) = (std::mem::take(&mut unstroked.appearance.items), n.appearance.effects.clone());
-                    items.retain(|i| !i.is_fill());
-                    let mut clip = Node { id: parts.id, ..without_paint(&unstroked) };
-                    (clip.appearance.items, clip.appearance.effects) = (items, effects);
-                    *d.node_mut(parts.id).ok_or(EngineError::NoNode(tid))? = clip;
-                }
+                clip_unpainted(d, &n, parts.id, reshaped, on_plane)?;
                 // Type goes on clipping with its wrap options, which its outlines take below.
                 let clips_as_type = d.node(parts.id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)));
                 note_dropped(parts.wrap_dropped && !clips_as_type);
@@ -1282,6 +1337,7 @@ fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) 
                     pieces.insert(id);
                     let piece = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
                     if matches!(piece.kind, NodeKind::Text(_)) {
+                        queued.insert(id);
                         queue.push_front((id, seed, if id == parts.id { runs.take() } else { None }));
                     } else {
                         // Already outlined, where the plane shows it.

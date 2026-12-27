@@ -201,6 +201,7 @@ pub(crate) fn prepare_noting(
         output.losses.push(super::rasterfx::UNDECODED.to_owned());
     }
     output.losses.extend(live_instance_warning(notes.live_text, notes.live_strokes));
+    output.losses.extend(notes.clipping_text_warning().map(str::to_owned));
     if spots_in_process {
         output.losses.push(super::flatten::SPOTS_IN_PROCESS.to_owned());
     }
@@ -940,7 +941,7 @@ impl<'a> CharacterOutlines<'a> {
 /// A clipping text's glyph region and painted artwork must be processed separately.
 fn clipping_text(node: &Node) -> Option<&Node> {
     let first = node.children()?.first()?;
-    (node.clips() && first.visible && matches!(first.kind, NodeKind::Text(_))).then_some(first)
+    (node.clips() && first.visible && first.clips_as_type()).then_some(first)
 }
 
 /// Leave guides out of `nodes`: guide paths (the renderer draws them; they never print) and ruler

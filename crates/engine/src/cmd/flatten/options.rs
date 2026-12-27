@@ -45,8 +45,9 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
         fields.remove("warning");
         fields.remove("warningDetails");
     }
-    // A placed document whose file can't be read stays linked, also when nothing else changes.
-    let noted = applied.file_warnings();
+    // A placed document whose file can't be read stays linked, also when nothing else changes, and so
+    // does clipping type that can't become outlines.
+    let noted = applied.left_warnings();
     if !noted.is_empty() {
         let mut details = out["warningDetails"].as_array().cloned().unwrap_or_default();
         details.extend(noted.into_iter().map(Value::from));
@@ -105,7 +106,8 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
         let ids: Vec<u64> = kept.iter().map(|i| i.0).collect();
         return Ok(json!({ "ids": ids, "rasterized": 0, "vector": 0, "options": options }));
     }
-    let flatten = |d: &mut Document, sel: &mut Selection, placed: &mut HashSet<NodeId>| -> Result<(Vec<NodeId>, usize, usize, Vec<NodeId>)> {
+    type Flattened = (Vec<NodeId>, usize, usize, Vec<NodeId>);
+    let flatten = |d: &mut Document, sel: &mut Selection, placed: &mut HashSet<NodeId>| -> Result<(Flattened, bool)> {
         let before = d.clone();
         let threaded = crate::cmd::threads::frames(d);
         // The same groups, with the same ids, as in `src`, which the plan is made of.
@@ -141,9 +143,12 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
         // text they show.
         crate::cmd::threads::leave_threads(d, &threaded);
         applied.wrap_dropped |= drop_costly_wraps(&before, d, &out.0, &applied.covered);
-        Ok(out)
+        // Type that can't become outlines stays as it is.
+        let changed = !before.same_outside_layers(d) || !crate::cmd::plugin::same_art(&before.layers, &d.layers);
+        Ok((out, changed))
     };
-    let ((ids, vector, rasterized, linked), wrap_dropped) = with_dropped(|| s.edit_with_placed_backdrops("Flatten Transparency", flatten))?;
+    let ((ids, vector, rasterized, linked), wrap_dropped) =
+        with_dropped(|| s.edit_with_placed_backdrops_if_changed("Flatten Transparency", flatten))?;
     applied.wrap_dropped |= wrap_dropped;
     let mut out = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "rasterized": rasterized, "vector": vector, "options": options });
     if !linked.is_empty() {

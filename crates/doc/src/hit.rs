@@ -3778,12 +3778,7 @@ fn clip_outline_hit(parent: &Node, k: usize, clip: &Node, p: Point, opt: HitOpti
 
 /// Frame paint is outside its own glyph clip, but remains inside ancestor clips.
 fn clip_background_hit(clip: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, editable_only: bool) -> Option<HitKind> {
-    if opt.fill_only && !opt.hides_below
-        || opt.outline
-        || opt.type_path_only
-        || !matches!(clip.kind, NodeKind::Text(_))
-        || clip_contains(clip, p, false)
-    {
+    if opt.fill_only && !opt.hides_below || opt.outline || opt.type_path_only || !clip.clips_as_type() || clip_contains(clip, p, false) {
         return None;
     }
     let background = clip.clip_paint().background?;

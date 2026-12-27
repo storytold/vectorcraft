@@ -1258,8 +1258,9 @@ impl<'a> Reader<'a> {
             self.painted_frames.extend(drawn_frame);
             let Some(object) = f.children.pop() else { return };
             // The look goes, and the blends in it that wait for their type with it.
-            drop_waiting_blends_in_last(&mut f.children, &mut self.typed_blends, &mut self.blend_art);
-            let Some(look) = f.children.pop() else { return };
+            drop_waiting_blends_in_last(f, &mut self.typed_blends, &mut self.blend_art);
+            let Some(at) = f.children.len().checked_sub(1) else { return };
+            let look = super::containers::remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints);
             let mut object = put_back.map_or(object, |p| {
                 // What was found out about the group is about the drawn looks it held.
                 self.unread.forget(&p.group);
@@ -1329,6 +1330,8 @@ impl<'a> Reader<'a> {
         let Some(mut object) = f.children.pop() else { return };
         self.drop_styled_blends((!is_text).then_some(&mut object), hidden);
         let Some(f) = self.frames.last_mut() else { return };
+        // The look stands for an object other than type, which goes.
+        f.wraps.forget_from(f.children.len() + usize::from(is_text));
         let Some(look) = f.children.last_mut() else { return };
         // As in [`Self::skip_if`].
         self.skipped += usize::from(look.visible || object.visible || in_compound);
@@ -1366,11 +1369,10 @@ impl<'a> Reader<'a> {
             if empty || (look.opacity >= 1.0 && look.blend == BlendMode::Normal && !look.isolate && !look.knockout_shape) {
                 (object.opacity, object.blend, object.isolate, object.knockout, object.knockout_shape) =
                     (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape);
-                if empty {
-                    *look = object;
-                } else {
-                    f.children.push(object);
+                if empty && let Some(at) = f.children.len().checked_sub(1) {
+                    super::containers::remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints);
                 }
+                f.children.push(object);
                 return;
             }
             // The look and the type go into a group that has the transparency.
@@ -1391,6 +1393,7 @@ impl<'a> Reader<'a> {
             self.text_looks.insert(group.id, slot);
             if let Some(f) = self.frames.last_mut() {
                 f.children.push(group);
+                f.wraps.unplace(f.children.len());
             }
             return;
         }

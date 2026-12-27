@@ -726,6 +726,38 @@ impl Session {
         .map(|(value, _, _)| value)
     }
 
+    /// [`Self::edit_with_placed_backdrops`] for an edit that may change nothing: `f` also returns
+    /// whether it changed the document. Without a change the selection, the revision and the undo and
+    /// redo steps stay as they were.
+    pub(crate) fn edit_with_placed_backdrops_if_changed<T>(
+        &mut self,
+        label: &str,
+        f: impl FnOnce(&mut Document, &mut Selection, &mut HashSet<NodeId>) -> Result<(T, bool)>,
+    ) -> Result<T> {
+        let changed = std::cell::Cell::new(true);
+        let validate = |stage: EditValidation<'_>| {
+            if let EditValidation::BeforeCommit { commit, .. } = stage {
+                *commit = changed.get();
+            }
+            Ok(())
+        };
+        self.revealing(|s| {
+            s.edit_unwatched(
+                label,
+                None,
+                None,
+                MeshEffect::None,
+                |d, sel, placed| {
+                    let (value, change) = f(d, sel, placed)?;
+                    changed.set(change);
+                    Ok(value)
+                },
+                EditChecks { unselected: |_: &T| None, validate, keep_peer_profiles: false },
+            )
+        })
+        .map(|(value, _, _)| value)
+    }
+
     /// Like an ordinary edit, also validating an edited but unselected object, identified by
     /// the returned value. Check it after all geometry refreshes and before keeping the edit.
     pub(crate) fn edit_with_unselected_geometry<T>(

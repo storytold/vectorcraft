@@ -1,13 +1,14 @@
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use craft_geom::Vec2;
 use krilla::geom::Transform;
 use vectorcraft_doc::image_quad::max_stretch;
-use vectorcraft_doc::{MaskId, OpacityMask};
+use vectorcraft_doc::{MaskId, NodeId, OpacityMask};
 use vectorcraft_effects::{TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWriter, TypeStrokes};
 
-use crate::tags::Tagging;
+use crate::tags::{Tag, Tagging};
 
 use super::clip::ArtClip;
 use super::exporter::{
@@ -172,7 +173,38 @@ pub(super) struct SharedMask {
 
 /// The strokes that a clipping path paints over the artwork, the opacity masks they share with what
 /// it painted before them, and their optional tagging override.
-type ClipStrokes = (Option<Arc<Node>>, SharedMasks, Option<Tagging>);
+type ClipStrokes = (Option<Arc<Node>>, SharedMasks, Option<StrokeTags>);
+
+/// How the type in the strokes that a clipping path paints is tagged, after its fills.
+enum StrokeTags {
+    /// As other passes of type that the fills tagged.
+    Reuse(Tagging),
+    /// As in the fills, without the characters in this range of the inline graphic.
+    SkipNested(Range<usize>),
+}
+
+/// The frame positions in a clipping path that paints as a group of type.
+fn clip_frame_order(clip: &Node) -> HashMap<NodeId, usize> {
+    let mut order = HashMap::new();
+    clip.walk(&mut |frame| {
+        if matches!(frame.kind, NodeKind::Text(_)) {
+            let index = order.len();
+            order.entry(frame.id).or_insert(index);
+        }
+    });
+    order
+}
+
+/// Put the inline clipping frames in reading order in the slots where the two passes record them.
+fn order_inline_frames(clip: &Node, filled: &mut [(NodeId, String)], stroked: &mut [(NodeId, String)]) {
+    let order = clip_frame_order(clip);
+    let mut slots: Vec<_> = filled.iter_mut().chain(stroked).filter(|(id, _)| order.contains_key(id)).collect();
+    let mut frames: Vec<_> = slots.iter_mut().map(|slot| (slot.0, std::mem::take(&mut slot.1))).collect();
+    frames.sort_by_key(|(id, _)| order.get(id));
+    for (slot, frame) in slots.into_iter().zip(frames) {
+        *slot = frame;
+    }
+}
 
 /// The drawing of an opacity mask.
 pub(super) struct DrawnMask {
@@ -953,12 +985,25 @@ impl Exporter<'_> {
             s.pop();
         }
         if let Some(stroke) = stroke {
-            if let Some(stroke_tagging) = stroke_tagging {
-                let tagging = std::mem::replace(&mut self.tagging, stroke_tagging);
-                self.clip_part(s, &stroke, page, &mut shared);
-                self.tagging = tagging;
-            } else {
-                self.clip_part(s, &stroke, page, &mut shared);
+            match stroke_tagging {
+                Some(StrokeTags::Reuse(tagging)) => {
+                    let tagging = std::mem::replace(&mut self.tagging, tagging);
+                    self.clip_part(s, &stroke, page, &mut shared);
+                    self.tagging = tagging;
+                }
+                Some(StrokeTags::SkipNested(filled)) => {
+                    let Tagging::Inside(shown) = &mut self.tagging else { return };
+                    let before = shown.skip_nested.len();
+                    let stroke_start = shown.nested.len();
+                    shown.skip_nested.extend(shown.nested[filled.clone()].iter().map(|(id, _)| *id));
+                    self.clip_part(s, &stroke, page, &mut shared);
+                    if let Tagging::Inside(shown) = &mut self.tagging {
+                        shown.skip_nested.truncate(before);
+                        let (earlier, stroked) = shown.nested.split_at_mut(stroke_start);
+                        order_inline_frames(clip, &mut earlier[filled], stroked);
+                    }
+                }
+                None => self.clip_part(s, &stroke, page, &mut shared),
             }
         }
     }
@@ -1013,14 +1058,24 @@ impl Exporter<'_> {
         self.push_clip(s, (&outline.0, &p), rule(outline.1), page);
         let mut stroke_tagging = None;
         if let Some(fill) = &fill {
+            let clips_as_type = clip.clips_as_type();
             let nested = |tagging: &Tagging| if let Tagging::Inside(shown) = tagging { shown.nested.len() } else { 0 };
             let before = (self.tags.len(), nested(&self.tagging));
+            let grouped = clips_as_type && matches!(clip.kind, NodeKind::Group { .. });
+            if grouped && stroke.is_some() && matches!(self.tagging, Tagging::On) {
+                let tags = self.reserve_tags(clip);
+                self.tagging = Tagging::Reserved(tags.clone());
+                self.clip_part(s, fill, page, &mut shared);
+                self.tagging = Tagging::On;
+                return Some((true, (stroke, shared, Some(StrokeTags::Reuse(Tagging::AgainFrom(tags))))));
+            }
             self.clip_part(s, fill, page, &mut shared);
-            if matches!(clip.kind, NodeKind::Text(_)) {
-                if nested(&self.tagging) > before.1 {
-                    stroke_tagging = Some(Tagging::Off);
+            if clips_as_type {
+                let after = nested(&self.tagging);
+                if after > before.1 {
+                    stroke_tagging = Some(StrokeTags::SkipNested(before.1..after));
                 } else if self.tags.len() > before.0 {
-                    stroke_tagging = u32::try_from(before.0).ok().map(Tagging::Again);
+                    stroke_tagging = u32::try_from(before.0).ok().map(Tagging::Again).map(StrokeTags::Reuse);
                 }
             }
         }
@@ -1083,6 +1138,22 @@ impl Exporter<'_> {
                 && n.visible
                 && !(self.layers && matches!(n.kind, NodeKind::Layer { .. }))
                 && !self.draws_something(n))
+    }
+
+    /// Reserve a tag for each type object in `clip`, in their reading order, before a pass marks any
+    /// of them. A tag that no pass uses gets no element.
+    fn reserve_tags(&mut self, clip: &Node) -> Arc<HashMap<NodeId, u32>> {
+        let mut places = HashMap::new();
+        clip.walk(&mut |frame| {
+            if matches!(frame.kind, NodeKind::Text(_))
+                && !places.contains_key(&frame.id)
+                && let Ok(index) = u32::try_from(self.tags.len())
+            {
+                places.insert(frame.id, index);
+                self.tags.push(Tag { node: frame.id, actual: None });
+            }
+        });
+        Arc::new(places)
     }
 
     /// [`Self::node`] with the box of `n` in `measured`, when its parent measured it.

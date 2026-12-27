@@ -11,6 +11,7 @@
 //! order, where the first of them painted stands.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use craft::pdf::write::backend as krilla;
 use craft_geom::Point;
@@ -43,6 +44,10 @@ pub(crate) enum Tagging {
     On,
     /// Another pass of a type object uses its existing tag.
     Again(u32),
+    /// The first pass of a clipping group of type objects uses the tags reserved for them, by object.
+    Reserved(Arc<HashMap<NodeId, u32>>),
+    /// Another pass of such a group uses the same tags.
+    AgainFrom(Arc<HashMap<NodeId, u32>>),
     /// They stand in an inline graphic of the type object being drawn, and belong to it.
     Inside(Shown),
 }
@@ -60,14 +65,18 @@ impl Tagging {
 /// What a type object being drawn shows.
 #[derive(Debug, Default)]
 pub(crate) struct Shown {
+    /// The index of its own tag; none for type in an inline graphic of another type object.
+    pub tag: Option<u32>,
     /// Whether all its characters, and no others, are written as text in reading order, in one pass
     /// per run.
     /// Characters in inline graphics also require replacement text.
     pub written: bool,
     /// The characters in each inline graphic drawn so far, by the graphic's place in the text.
     pub inline: Vec<(usize, String)>,
-    /// The characters in the inline graphic being drawn.
-    pub nested: String,
+    /// The type objects and their characters in the inline graphic being drawn.
+    pub nested: Vec<(NodeId, String)>,
+    /// Objects whose characters an earlier clipping paint pass records.
+    pub skip_nested: Vec<NodeId>,
 }
 
 /// Refuse tags in a file whose PDF version has none.

@@ -1403,7 +1403,7 @@ fn rendered_members_in_an_inline_graphic_draw_their_image() {
         let plain = sc.plain(&holder);
         assert_eq!(draws_image(&plain, sc.o.no_transparency.as_ref().unwrap()), image, "{what}");
         // Type outlined where it is follows the effects of the layer it is on.
-        let out = outline_text_in_place(&mut outlined, NodeId(id), &mut LiveClipWork::default(), &|_| {}).unwrap().unwrap();
+        let out = outline_text_in_place(&mut outlined, NodeId(id), &mut LiveClipWork::default(), &|_| false, &|_| {}).unwrap().unwrap();
 
         for (how, art) in [("converted", &plain), ("outlined in place", outlined.node(out.id).unwrap())] {
             let (images, paths) = images_and_paths(art);
@@ -1590,14 +1590,14 @@ fn inline_graphics_of_outlined_type_past_the_shared_limit_are_instances() {
     let (mut hidden, mut shaped) = (d.clone(), d.clone());
     hidden.node_mut(texts[0]).unwrap().visible = false;
     let mut spent = LiveClipWork::default();
-    outline_text_in_place(&mut hidden, texts[0], &mut spent, &|_| {}).unwrap().unwrap();
+    outline_text_in_place(&mut hidden, texts[0], &mut spent, &|_| false, &|_| {}).unwrap().unwrap();
     let one = vectorcraft_doc::MAX_SYMBOL_NODES - graphics_left(&spent).1;
     assert!(one > 1 && graphics_left(&spent).0 == vectorcraft_doc::MAX_SYMBOL_NODES, "{one}");
 
     let mut work = live_clip_work(2 * one + 1);
     let mut instances = vec![];
     for id in texts {
-        let out = outline_text_in_place(&mut d, id, &mut work, &|_| {}).unwrap().unwrap();
+        let out = outline_text_in_place(&mut d, id, &mut work, &|_| false, &|_| {}).unwrap().unwrap();
         let (mut found, mut marked) = (0, 0);
         d.node(out.id).unwrap().walk(&mut |n| {
             found += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. }));
@@ -1615,9 +1615,9 @@ fn inline_graphics_of_outlined_type_past_the_shared_limit_are_instances() {
         params: serde_json::json!({"rotate": 30}),
         visible: true,
     });
-    assert!(outline_text_in_place(&mut shaped, texts[3], &mut work, &|_| {}).unwrap().is_none());
-    assert!(work.graphics_stay(&shaped, texts[3], None));
-    assert!(!LiveClipWork::default().graphics_stay(&shaped, texts[3], None), "the limit is not reached");
+    assert!(outline_text_in_place(&mut shaped, texts[3], &mut work, &|_| false, &|_| {}).unwrap().is_none());
+    assert!(work.graphics_stay(&shaped, texts[3], true, None));
+    assert!(!LiveClipWork::default().graphics_stay(&shaped, texts[3], true, None), "the limit is not reached");
     shaped.node_mut(texts[3]).unwrap().visible = false;
     assert!(!work.shows(&shaped, texts[3]), "hidden type");
     shaped.node_mut(texts[3]).unwrap().visible = true;
@@ -1631,8 +1631,9 @@ fn inline_graphics_of_outlined_type_past_the_shared_limit_are_instances() {
     past_own.symbols.iter_mut().find(|s| s.name == "Dot").unwrap().art = Arc::new(blend);
     let outline = |left: u64| {
         let (mut d, mut work) = (past_own.clone(), live_clip_work(left));
-        let out = vectorcraft_doc::live::with_generation_budget(1, || outline_text_in_place(&mut d, texts[3], &mut work, &|_| {})).unwrap();
-        (out.is_some(), graphics_left(&work).0, work.graphics_stay(&d, texts[3], out.as_ref()))
+        let out =
+            vectorcraft_doc::live::with_generation_budget(1, || outline_text_in_place(&mut d, texts[3], &mut work, &|_| false, &|_| {})).unwrap();
+        (out.is_some(), graphics_left(&work).0, work.graphics_stay(&d, texts[3], true, out.as_ref()))
     };
     let (made, left, _) = outline(vectorcraft_doc::MAX_SYMBOL_NODES);
     let used = vectorcraft_doc::MAX_SYMBOL_NODES - left;
@@ -1645,10 +1646,10 @@ fn inline_graphics_of_outlined_type_past_the_shared_limit_are_instances() {
     transparent.node_mut(texts[3]).unwrap().opacity = 0.0;
     let mut work = live_clip_work(0);
     assert!(!work.shows(&transparent, texts[3]));
-    assert!(outline_text_in_place(&mut transparent, texts[3], &mut work, &|_| {}).unwrap().is_some());
+    assert!(outline_text_in_place(&mut transparent, texts[3], &mut work, &|_| false, &|_| {}).unwrap().is_some());
     assert!(graphics_left(&work).1 < vectorcraft_doc::MAX_SYMBOL_NODES);
 
-    assert!(outline_text_in_place(&mut shaped, texts[3], &mut LiveClipWork::default(), &|_| {}).unwrap().is_some());
+    assert!(outline_text_in_place(&mut shaped, texts[3], &mut LiveClipWork::default(), &|_| false, &|_| {}).unwrap().is_some());
 }
 
 #[test]
