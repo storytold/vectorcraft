@@ -1792,6 +1792,27 @@ fn template_sublayers_in_the_mask_of_a_path_or_layer_are_emptied() {
     }
 }
 
+/// Type that shows a symbol inline keeps the size of the graphic when output empties the template
+/// layers in the symbol's art.
+#[test]
+fn inline_graphics_keep_their_size_when_template_sublayers_are_emptied() {
+    let mut d = Document::new(100.0, 100.0);
+    let (notes, held) = group_with_template(&mut d);
+    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default());
+    let art = Node::group(d.alloc_id(), vec![Arc::new(square), Arc::new(notes)]);
+    d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(art), dynamic: false });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Default::default() });
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, instance).unwrap();
+    let effect = Effect { id: "distort.transform".into(), params: serde_json::json!({}), visible: true };
+    d.node_mut(layer).unwrap().appearance.effects.push(effect);
+
+    let out = d.without_template_sublayers();
+    assert_eq!(held_in(&out.symbols[0].art, held), Some(0));
+    assert_eq!(out.symbol_art_bounds("Art"), Some(Rect::new(0.0, 0.0, 5.0, 5.0)));
+    assert_eq!(out.inline_art_bounds("Art"), Some(Rect::new(0.0, 0.0, 10.0, 10.0)));
+}
+
 /// The template layers of a symbol are emptied when an appearance around an instance reads its art:
 /// an effect reads every instance, and a fill the instances in compound shapes, also through another
 /// symbol. In the art of a symbol with 9-slice guides a guide path keeps the box of the art, also in

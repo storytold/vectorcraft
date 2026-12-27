@@ -138,6 +138,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "zoomToSelection",
                     "arrowKeysNudgeAfterLayersClick",
                     "reshapeKeepsHandleAngles",
+                    "reshapeBendsNearPointer",
                     "cmdDragScalesHandles",
                     "altDragKeepsCopy",
                     "selectSameTintPercent",

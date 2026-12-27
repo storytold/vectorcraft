@@ -84,7 +84,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Selection",
             [],
             None,
-            "{ids: [id…]} all ids must be non-negative integers naming existing objects → {count, ids} (resulting selection)",
+            "{ids: [id…], whole?: bool (default false)} all ids must be non-negative integers naming existing objects. A listed object that is selected already stays selected as it is, with only the anchors or segments picked on it; with whole: true every listed object is selected whole, and the anchors and segments picked on it or on a path inside it are not picked any more. The rest of the selection stays, the key object, guide or anchor included → {count, ids} (resulting selection)",
             has_doc,
             add
         ),
@@ -115,7 +115,15 @@ pub fn specs() -> Vec<CommandSpec> {
             has_doc,
             key
         ),
-        cmd!("select.anchors", "Select Anchors", [], None, "{id, anchors: [[subpath, anchor]…], mode: \"set\"|\"add\"|\"toggle\"}", has_doc, anchors),
+        cmd!(
+            "select.anchors",
+            "Select Anchors",
+            [],
+            None,
+            "{id, anchors: [[subpath, anchor]…], mode?: \"set\"|\"add\"|\"toggle\" (set by default)} add and toggle deselect the path's picked segments and their ends first, then change the listed anchors and keep its other selected anchors",
+            has_doc,
+            anchors
+        ),
         cmd!(
             "select.typePath",
             "Select Type Path",
@@ -747,7 +755,8 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = checked_ids_param(s, p, "ids", "select.add")?;
-    s.select(|_, sel| sel.add_all(ids))?;
+    let whole = switch_or(p, "whole", false, "select.add")?;
+    s.select(|d, sel| if whole { sel.add_all_whole(d, ids) } else { sel.add_all(ids) })?;
     selection_result(s)
 }
 
@@ -1273,11 +1282,12 @@ fn anchors(s: &mut Session, p: &Value) -> Result<Value> {
         let in_group = || d.ancestry(id).is_some_and(|c| c.len() >= 2 && d.node(c[c.len() - 2]).is_some_and(|n| !n.is_layer()));
         let whole = (inside && sel.partial(id).is_none()) || (own && ((sel.anchors.is_empty() && sel.objects.len() <= 1) || (toggle && in_group())));
         sel.add(id);
-        // A segment pick's endpoints aren't selected anchors: start from none of them.
-        if sel.segments.remove(&id).is_some() {
-            sel.anchors.remove(&id);
-        }
+        // The ends of the picked segments aren't selected anchors: start from the others.
+        let ends = sel.segments.remove(&id).and_then(|segments| segment_endpoints(d, id, &segments, C).ok());
         let e = sel.anchors.entry(id).or_default();
+        if let Some(ends) = ends {
+            e.retain(|r| !ends.contains(r));
+        }
         if whole && let Some(path) = d.node(id).and_then(|n| n.path_data()) {
             e.extend(path.anchors().map(|(s, i, _)| (s, i)));
         }
@@ -1381,7 +1391,8 @@ fn anchors_many(s: &mut Session, p: &Value) -> Result<Value> {
         let editable = d.editable();
         // `replace` leaves a listed path out that is not selected or that gets no anchors.
         let listed_only = !sel.objects.is_empty() && (mode == "replace" || sel.objects.len() == listed.len()) && sel.guides.is_empty();
-        if listed_only && sel.objects.iter().all(|id| listed.contains(id) && path(id).is_some() && editable(*id)) {
+        let can_show = |id: &NodeId| path(id).is_some() && editable(*id);
+        if listed_only && listed.iter().all(can_show) && sel.objects.iter().all(|id| listed.contains(id)) {
             // A path listed with all its anchors is selected whole; Direction Handles lists them.
             for id in &sel.objects {
                 sel.anchors.entry(*id).or_insert_with(|| path(id).into_iter().flat_map(|p| p.anchors().map(|(s, i, _)| (s, i))).collect());

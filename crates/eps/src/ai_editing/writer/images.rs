@@ -20,7 +20,8 @@ use vectorcraft_eps_read::ai_editing::OPAQUE_INK_KEY;
 use super::super::program::{PAYLOAD, Payloads};
 use super::copies::link_text;
 use super::{Writer, Xy};
-use crate::{ai_ops, ps};
+use crate::ai_ops::{self, matrix};
+use crate::ps;
 
 pub(in crate::ai_editing) const IMAGES: &str = "images that can't be decoded or have more than 33,554,432 pixels are written as their outlines filled mid gray in the editing data for other apps";
 pub(in crate::ai_editing) const IMAGE_DEPTH: &str = "images of 16 bits a channel are written at 8 bits a channel in the editing data for other apps";
@@ -560,18 +561,23 @@ impl Writer<'_> {
     /// can be written with an art style whose drawn look holds the image too
     /// ([`Self::styled_object`]): its pixels can be read. `None` for an image whose alpha channel
     /// opens as an opacity mask, as that of CMYK pixels and of an ink's tints does: the mask would
-    /// hide the effects around the image, and Transforms don't move it.
+    /// hide the effects around the image, and Warps and Transforms don't bend or move it.
     pub(super) fn style_image_bytes(&mut self, n: &Node, im: &ImageObject) -> Option<usize> {
+        self.written_image_bytes(n, im).and_then(|(bytes, masked)| (!masked).then_some(bytes))
+    }
+
+    /// The bytes of one copy of image `im` of node `n`, as [`Self::image`] writes it, and whether its
+    /// alpha channel opens as an opacity mask. `None` when its pixels can't be read.
+    pub(super) fn written_image_bytes(&mut self, n: &Node, im: &ImageObject) -> Option<(usize, bool)> {
         let doc = self.doc;
         let blob = doc.image_blob(im)?;
         let read = self.samples(blob)?;
         let placed = self.image_placed(im);
         let written = self.colorized(n, blob, &read, placed).unwrap_or(read);
         let samples = &written.0;
-        if !placed && samples.alpha.is_some() && (samples.kind == 4 || matches!(samples.form, Form::Ink(_))) {
-            return None;
-        }
-        Some(if placed { preview_bytes(samples) } else { samples.raster_bytes(samples.width, samples.height) })
+        let masked = !placed && samples.alpha.is_some() && (samples.kind == 4 || matches!(samples.form, Form::Ink(_)));
+        let bytes = if placed { preview_bytes(samples) } else { samples.raster_bytes(samples.width, samples.height) };
+        Some((bytes, masked))
     }
 
     /// Image object `im` of node `n`, of transparency `xy`: embedded, a raster ([`Self::raster`]); linked, a
@@ -643,6 +649,7 @@ impl Writer<'_> {
         let text = file.saturating_add(color);
         self.image_text_made(text);
         if !self.take_art(1 + clipping, anchors.saturating_add(text)) {
+            self.image_bytes_left_out = self.image_bytes_left_out.saturating_add(bytes);
             return false;
         }
         if lost.depth {
@@ -948,13 +955,16 @@ impl Writer<'_> {
         }
         self.warn(IMAGE_DATA);
         self.left_out += 1;
+        self.objects_left_out = self.objects_left_out.saturating_add(1);
         self.image_left_out = true;
+        self.image_bytes_left_out = self.image_bytes_left_out.saturating_add(bytes);
         false
     }
 
-    /// The copy `w`, written as a window, written whole in its place, with fresh samples; its
-    /// window's samples are emptied. False, changing nothing, where the whole copy would go past the
-    /// limit on image data ([`Self::image_data_fits`]).
+    /// Replace the window `w` with the whole image and empty the window's samples.
+    /// Return false if the whole copy exceeds the image data limit. [`Self::image_data_fits`] counts
+    /// one missing image object and the additional bytes. The caller discards the window and
+    /// counts its bytes and clipping objects with [`Self::discard_image_window`].
     pub(super) fn write_whole(&mut self, w: Windowed) -> bool {
         let window = self.payloads.size(w.payload);
         let samples = &w.samples.0;
@@ -976,21 +986,6 @@ impl Writer<'_> {
         self.payloads.push(bytes);
         format!("{PAYLOAD}{}{PAYLOAD}", self.payloads.len() - 1)
     }
-}
-
-/// `[a b c d tx ty]`, each number to ten decimals ([`ps::num`] writes four).
-pub(super) fn matrix(m: Affine) -> String {
-    let n: Vec<String> = m.as_coeffs().iter().map(|v| precise(*v)).collect();
-    format!("[{}]", n.join(" "))
-}
-
-/// `v` rounded to ten decimals, without trailing zeros (0 when not finite).
-pub(super) fn precise(v: f64) -> String {
-    let r = (v * 1e10).round() / 1e10;
-    if !r.is_finite() {
-        return if v.is_finite() { format!("{}", v + 0.0) } else { "0".into() };
-    }
-    format!("{}", r + 0.0)
 }
 
 /// The folder relative to the document's that the placed file of `link` is written with. The section

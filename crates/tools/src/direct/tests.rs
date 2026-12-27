@@ -91,8 +91,8 @@ fn shared_points_picked_together_keep_their_handles() {
     assert_eq!(handle_paths(shared(), 0), BTreeSet::new());
 }
 
-/// The Shared Points tool shows pointers of its own wherever Direct Selection has one: over a point,
-/// over an edge, while it moves them and while it copies.
+/// Shared Points shows its own cursors for path points and edges, moves, and copies.
+/// A straight spine segment that a press moves keeps Direct Selection's cursor.
 #[test]
 fn the_shared_points_pointers_follow_what_is_under_them() {
     let (d, arch) = arch_doc();
@@ -122,6 +122,14 @@ fn the_shared_points_pointers_follow_what_is_under_them() {
     t.pointer(&c, &PointerEvent::new(PointerKind::Down, edge.x, edge.y).with_mods(alt));
     t.pointer(&c, &PointerEvent::new(PointerKind::Drag, to.x, to.y).with_mods(alt));
     assert_eq!(t.cursor(&c, to, alt), Cursor::SharedPointsCopy);
+
+    let (d, blend) = blend_doc_with_three_spine_points();
+    whole.set([blend]);
+    let c = cx(&d, &whole, &p);
+    let t = DirectSelectionTool::shared_points();
+    let at = Point::new(135.0, 310.0);
+    assert_eq!(t.cursor(&c, at, Mods::default()), Cursor::ArrowHollow);
+    assert_eq!(t.cursor(&c, at, Mods { shift: true, ..Mods::default() }), Cursor::SharedPoints);
 }
 
 /// #414: a ruler guide is picked over the art, but an anchor on it is picked first.
@@ -142,6 +150,24 @@ fn direct_and_group_selection_pick_ruler_guides() {
     }
     let mut t = DirectSelectionTool::new(false);
     assert_eq!(down(&mut t, 100.0), vec![Action::Exec("select.anchors".into(), json!({"id": id.0, "anchors": [[0, 0]], "mode": "set"}))]);
+}
+
+#[test]
+fn a_ruler_guide_drag_keeps_its_cursor_over_a_straight_spine_segment() {
+    let (mut d, blend) = blend_doc_with_three_spine_points();
+    let guide = d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 300.0));
+    let mut s = Selection::default();
+    s.set([blend]);
+    s.guides.push(guide);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let mut t = DirectSelectionTool::new(false);
+    let at = Point::new(135.0, 310.0);
+    assert_eq!(t.cursor(&c, at, Mods::default()), Cursor::ArrowHollow);
+    assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 300.0, at.y)), vec![]);
+    let drag = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, at.x, at.y));
+    assert_eq!(drag.first(), Some(&Action::Begin("Move Guide".into())));
+    assert_eq!(t.cursor(&c, at, Mods::default()), Cursor::ResizeH);
 }
 
 /// A Cmd/Ctrl+Shift double-click with Direct Selection or Group Selection releases the ruler
@@ -1624,7 +1650,7 @@ fn escape_cancels_a_marquee_and_keeps_the_picked_spine_points() {
 }
 
 /// #1111: the Anchor Point tool bends a selected blend's straight spine; Direct Selection
-/// reshapes a curved spine segment and leaves a straight one alone, as it does a path's.
+/// reshapes a curved spine segment and does not bend a straight one, as with a path's.
 #[test]
 fn spine_segments_bend_with_the_anchor_point_tool_and_direct_selection() {
     let (mut d, g, _) = blend_doc();
@@ -1660,6 +1686,118 @@ fn spine_segments_bend_with_the_anchor_point_tool_and_direct_selection() {
         "{a:?}"
     );
     assert_eq!(t.pointer(&curved, &PointerEvent::new(PointerKind::Up, 160.0, 345.0)), vec![Action::Commit]);
+}
+
+/// Direct Selection moves a straight segment of a selected blend's spine by its two points, in one
+/// undo step, and they stay picked.
+#[test]
+fn a_drag_of_a_straight_spine_segment_moves_its_two_points() {
+    let (d, g) = blend_doc_with_three_spine_points();
+    let mut s = Selection::default();
+    s.set([g]);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let mut t = DirectSelectionTool::new(false);
+    assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 135.0, 311.0)), vec![]);
+    let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 145.0, 331.0));
+    assert_eq!(
+        a,
+        vec![
+            Action::Begin("Reshape Spine".into()),
+            Action::Preview("object.blend.spine.moveAnchor".into(), json!({"id": g.0, "anchor": 0, "x": 120.0, "y": 330.0, "with": [1]})),
+        ]
+    );
+    assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Up, 145.0, 331.0)), vec![Action::Commit]);
+    assert_eq!((t.spine, t.spine_more.clone()), (Some((g, 0)), vec![1]));
+}
+
+/// A drag of a straight spine segment between two picked points moves every picked point; a drag of
+/// one with an end that is not picked moves that segment's points alone.
+#[test]
+fn a_drag_of_a_straight_spine_segment_between_picked_points_moves_them_all() {
+    let (mut d, g) = blend_doc_with_three_spine_points();
+    let sp = craft_geom::SubPath::polyline(&[110.0, 140.0, 170.0, 210.0].map(|x| Point::new(x, 310.0)), false);
+    let Some(NodeKind::Blend { spec, .. }) = d.node_mut(g).map(|n| &mut n.kind) else { panic!("blend") };
+    (spec.spine, spec.key_anchors) = (Some(PathData::single(sp)), vec![0, 3]);
+    let mut s = Selection::default();
+    s.set([g]);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    for (at, anchor, x, with) in [(155.0, 1, 140.0, vec![2, 3]), (126.0, 0, 110.0, vec![1])] {
+        let mut t = DirectSelectionTool::new(false);
+        (t.spine, t.spine_more) = (Some((g, 3)), vec![1, 2]);
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, at, 310.0));
+        let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, at, 330.0));
+        assert_eq!(
+            a.last(),
+            Some(&Action::Preview("object.blend.spine.moveAnchor".into(), json!({"id": g.0, "anchor": anchor, "x": x, "y": 330.0, "with": with})))
+        );
+    }
+}
+
+/// Shift and Alt keep their object presses. A plain press on blend art moves the blend if every
+/// spine point would move. A partial spine move takes priority over the key.
+#[test]
+fn a_press_on_a_straight_spine_segment_gives_way_to_modifiers_and_a_whole_blend_move() {
+    let (d, g) = blend_doc_with_three_spine_points();
+    let (mut straight, whole, _) = blend_doc();
+    if let Some(NodeKind::Blend { spec, .. }) = straight.node_mut(whole).map(|n| &mut n.kind) {
+        spec.spacing = vectorcraft_doc::live::BlendSpacing::Steps(1);
+    }
+    let p = paint();
+    let mut s = Selection::default();
+    s.set([g]);
+    let c = cx(&d, &s, &p);
+    let mut t = DirectSelectionTool::new(false);
+    assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 115.0, 310.0)), vec![]);
+    assert!(matches!(t.state, State::SpinePoint { id, anchor: 0, .. } if id == g), "the key: {:?}", t.state);
+    for (mods, actions) in [
+        (Mods { shift: true, ..Mods::default() }, vec![Action::Exec("select.toggle".into(), json!({"id": g.0}))]),
+        (Mods { alt: true, ..Mods::default() }, vec![]),
+    ] {
+        let mut t = DirectSelectionTool::new(false);
+        assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 135.0, 310.0).with_mods(mods)), actions, "{mods:?}");
+        assert!(matches!(t.state, State::MoveObject { began: false, .. }), "{mods:?}: {:?}", t.state);
+    }
+    s.set([whole]);
+    let c = ToolContext { painted_live_art_only: true, ..cx(&straight, &s, &p) };
+    let mut t = DirectSelectionTool::new(false);
+    assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 115.0, 310.0)), vec![]);
+    assert!(matches!(t.state, State::MoveObject { .. }), "the key: {:?}", t.state);
+    let mut t = DirectSelectionTool::new(false);
+    t.pointer(&c, &PointerEvent::new(PointerKind::Down, 160.0, 310.0));
+    assert!(matches!(t.state, State::MoveObject { .. }), "the step: {:?}", t.state);
+    let mut t = DirectSelectionTool::new(false);
+    t.pointer(&c, &PointerEvent::new(PointerKind::Down, 135.0, 310.0));
+    assert!(matches!(t.state, State::SpinePoint { anchor: 0, .. }), "the gap: {:?}", t.state);
+    assert_eq!(t.spine_more, vec![1]);
+}
+
+/// A straight segment of a selected blend's spine takes the press, and the cursor, before a curve
+/// and before the point of an unselected mesh that lie under it.
+#[test]
+fn a_straight_blend_spine_segment_takes_priority_over_the_art_under_it() {
+    let (mut d, g) = blend_doc_with_three_spine_points();
+    let at = Point::new(135.0, 310.0);
+    let (none, p, m) = (Selection::default(), paint(), Mods::default());
+    let mut s = Selection::default();
+    s.set([g]);
+    let mut under_mesh = d.clone();
+    add_mesh_at(&mut under_mesh, at);
+    let c = cx(&under_mesh, &s, &p);
+    let mut t = DirectSelectionTool::new(false);
+    assert_mesh_hover_yields(&mut t, at, &cx(&under_mesh, &none, &p), &c);
+    t.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+    assert!(matches!(t.state, State::SpinePoint { anchor: 0, .. }), "{:?}", t.state);
+
+    let mut sp = craft_geom::SubPath::polyline(&[at + Vec2::new(-50.0, 0.0), at + Vec2::new(50.0, 0.0)], false);
+    sp.anchors[0].h_out = at + Vec2::new(-30.0, -20.0);
+    sp.anchors[1].h_in = at + Vec2::new(30.0, 20.0);
+    let curve = d.alloc_id();
+    d.insert(Some(d.layers[0].id), usize::MAX, Node::path(curve, PathData::single(sp), vectorcraft_doc::Appearance::default_art())).unwrap();
+    let t = DirectSelectionTool::new(false);
+    assert_eq!(t.cursor(&cx(&d, &none, &p), at, m), Cursor::ReshapeSegment, "the curve alone");
+    assert_eq!(t.cursor(&cx(&d, &s, &p), at, m), Cursor::ArrowHollow, "the spine over it");
 }
 
 /// [`selected_spines`] written as a filter of every spine, for comparing results.
@@ -2119,6 +2257,50 @@ fn a_click_on_a_selected_frame_anchor_selects_it_alone() {
             Action::Exec("text.reshapeArea".into(), json!({"id": text.0, "anchors": [[0, 2]], "dx": 1.0, "dy": 0.0})),
             Action::Notify(FRAME_PICKED.into()),
         ]
+    );
+}
+
+/// A press on a frame edge between two selected frame anchors keeps all the selected ones: a drag
+/// moves them, and a click lets them go. An edge with an end that isn't selected moves alone.
+#[test]
+fn a_drag_of_an_edge_between_selected_frame_anchors_moves_them_all() {
+    let (d, text) = doc_with_area_type();
+    let p = paint();
+    let mut s = Selection::default();
+    s.add(text);
+    let c = cx(&d, &s, &p);
+    let mut t = DirectSelectionTool::new(false);
+    let ev = |k, x, y| PointerEvent::new(k, x, y);
+    let kept = vec![Action::Notify(FRAME_PICKED.into())];
+    // Three corners: a marquee round the right-hand ones, then a Shift-click on (300, 340).
+    let pick = |t: &mut DirectSelectionTool| {
+        t.pointer(&c, &ev(PointerKind::Down, 400.0, 280.0));
+        t.pointer(&c, &ev(PointerKind::Drag, 440.0, 360.0));
+        t.pointer(&c, &ev(PointerKind::Up, 440.0, 360.0));
+        t.notify(&c, FRAME_PICKED);
+        let shift = Mods { shift: true, ..Mods::default() };
+        t.pointer(&c, &ev(PointerKind::Down, 300.0, 340.0).with_mods(shift));
+        t.pointer(&c, &ev(PointerKind::Up, 300.0, 340.0).with_mods(shift));
+        assert_eq!(frame_squares(t, &c).0.len(), 3);
+    };
+    pick(&mut t);
+    assert_eq!(t.pointer(&c, &ev(PointerKind::Down, 420.0, 320.0)), kept);
+    assert_eq!(
+        t.pointer(&c, &ev(PointerKind::Drag, 440.0, 320.0))[1],
+        Action::Preview("text.reshapeArea".into(), json!({"id": text.0, "anchors": [[0, 1], [0, 2], [0, 3]], "dx": 20.0, "dy": 0.0}))
+    );
+    assert_eq!(t.pointer(&c, &ev(PointerKind::Up, 440.0, 320.0)), vec![Action::Commit, Action::Notify(FRAME_PICKED.into())]);
+    assert_eq!(frame_squares(&t, &c).0.len(), 3, "still selected after the drag");
+    // A click.
+    assert_eq!(t.pointer(&c, &ev(PointerKind::Down, 420.0, 320.0)), kept);
+    assert!(t.pointer(&c, &ev(PointerKind::Up, 420.0, 320.0)).is_empty());
+    assert!(frame_squares(&t, &c).0.is_empty(), "the click lets them go");
+    // The top edge: its left end isn't selected.
+    pick(&mut t);
+    assert!(t.pointer(&c, &ev(PointerKind::Down, 350.0, 301.0)).is_empty());
+    assert_eq!(
+        t.pointer(&c, &ev(PointerKind::Drag, 350.0, 281.0))[1],
+        Action::Preview("text.reshapeArea".into(), json!({"id": text.0, "anchors": [[0, 0], [0, 1]], "dx": 0.0, "dy": -20.0}))
     );
 }
 
@@ -5265,6 +5447,50 @@ fn shift_clicking_segment_toggles_segment() {
     // Shift-click at (150, 100) selects segment 0 with mode "toggle".
     let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 150.0, 100.0).with_mods(shift));
     assert_eq!(a, vec![Action::Exec("select.segments".into(), json!({"id": id.0, "segments": [[0, 0]], "mode": "toggle"}))]);
+}
+
+/// A press on a straight segment between two selected anchors changes the selection only when it is
+/// released without a drag. With Shift, the press toggles the segment at once, and a plain press selects
+/// a segment at once when its ends are those of picked segments.
+#[test]
+fn a_press_between_two_selected_anchors_selects_the_segment_on_release() {
+    let (d, id) = doc_with_rect();
+    let p = paint();
+    let segment = |seg: usize| Action::Exec("select.segments".into(), json!({"id": id.0, "segments": [[0, seg]]}));
+    let mut s = anchors_of(id, &[(0, 0), (0, 1)]);
+    let c = cx(&d, &s, &p);
+    let mut t = DirectSelectionTool::new(false);
+    assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 100.0)).is_empty());
+    assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Up, 150.0, 100.0)), vec![segment(0)]);
+    // A change of the document before the release can number the segments anew.
+    t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 100.0));
+    let later = ToolContext { revision: (0, 1), ..cx(&d, &s, &p) };
+    assert!(t.pointer(&later, &PointerEvent::new(PointerKind::Up, 150.0, 100.0)).is_empty(), "the document changed");
+    assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 200.0, 150.0)), vec![segment(1)], "one end selected");
+    t.pointer(&c, &PointerEvent::new(PointerKind::Up, 200.0, 150.0));
+    let shift = Mods { shift: true, ..Mods::default() };
+    assert_eq!(
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 100.0).with_mods(shift)),
+        vec![Action::Exec("select.segments".into(), json!({"id": id.0, "segments": [[0, 0]], "mode": "toggle"}))]
+    );
+    // The top and bottom edges are picked, so the ends of the right one are ends of picked segments.
+    s.anchors.insert(id, [(0, 0), (0, 1), (0, 2), (0, 3)].into());
+    s.segments.insert(id, [(0, 0), (0, 2)].into());
+    let c = cx(&d, &s, &p);
+    let mut t = DirectSelectionTool::new(false);
+    assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 200.0, 150.0)), vec![segment(1)]);
+    // Only the bottom edge is picked, beside the two selected anchors of the top one, as by a marquee.
+    s.segments.insert(id, [(0, 2)].into());
+    let c = cx(&d, &s, &p);
+    let mut t = DirectSelectionTool::new(false);
+    assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 100.0)).is_empty(), "the edge between the selected anchors");
+    assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Up, 150.0, 100.0)), vec![segment(0)]);
+    assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 100.0, 100.0)).is_empty(), "a selected anchor");
+    let alone = |ai: usize| vec![Action::Exec("select.anchors".into(), json!({"id": id.0, "anchors": [[0, ai]], "mode": "set"}))];
+    assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Up, 100.0, 100.0)), alone(0));
+    assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 200.0, 200.0)), alone(2), "an end of the picked edge");
+    t.pointer(&c, &PointerEvent::new(PointerKind::Up, 200.0, 200.0));
+    assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 200.0, 150.0)), vec![segment(1)], "one end is the picked edge's");
 }
 
 /// In normal viewmode, clicking the fill of an open path in front selects the open path's shape

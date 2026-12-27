@@ -3617,6 +3617,17 @@ fn direction_handles_stay_when_a_selected_anchor_is_added_again() {
     let (c, d) = (rect(&mut s, 40.0, 0.0, 10.0, 10.0), rect(&mut s, 60.0, 0.0, 10.0, 10.0));
     let group = id_of(&s.execute("object.group", &json!({"ids": [c.0, d.0]})).unwrap());
     let items = json!([{"id": b.0, "anchors": [[0, 0], [0, 1], [0, 2], [0, 3]]}, {"id": group.0, "anchors": []}]);
+    // So it does when it is listed and not selected, and so does a hidden path.
+    let hidden = rect(&mut s, 80.0, 0.0, 10.0, 10.0);
+    s.execute("object.setProps", &json!({"ids": [hidden.0], "visible": false})).unwrap();
+    for other in [group, hidden] {
+        sel(&mut s, &[b]);
+        let beside =
+            json!({"mode": "replace", "directionHandles": true, "items": [{"id": b.0, "anchors": [[0, 2]]}, {"id": other.0, "anchors": []}]});
+        s.execute("select.anchorsMany", &beside).unwrap();
+        let selection = &s.doc().unwrap().selection;
+        assert_eq!((selection.direction_handles, &selection.objects), (false, &vec![b]));
+    }
     s.execute("select.anchorsMany", &json!({"items": items, "directionHandles": true})).unwrap();
     let selection = &s.doc().unwrap().selection;
     assert_eq!((selection.direction_handles, &selection.objects, selection.anchors.len()), (false, &vec![b, group], 0));

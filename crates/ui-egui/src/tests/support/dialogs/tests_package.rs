@@ -162,6 +162,14 @@ fn saved_with_worker(dir: &Folder, gate: &Gate) -> (VectorcraftApp, Files) {
     (app, files)
 }
 
+/// The recorded files of the package `card Folder` in `out`, by name.
+fn packaged_files(files: &Files, out: &str) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let root = std::path::Path::new(out).join("card Folder");
+    let files = files.lock().unwrap();
+    let inside = |path: &str| std::path::Path::new(path).strip_prefix(&root).ok().map(|name| name.to_string_lossy().replace('\\', "/"));
+    files.iter().filter_map(|(path, bytes)| Some((inside(path)?, bytes.clone()))).collect()
+}
+
 /// Open the Package dialog for a package in `out`.
 fn package_dialog(app: &mut VectorcraftApp, out: &str) {
     app.run("ui.packageDialog", json!({})).unwrap();
