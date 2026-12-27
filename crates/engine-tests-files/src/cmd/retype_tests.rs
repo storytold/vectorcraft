@@ -1965,9 +1965,9 @@ fn matching_fonts_ranks_a_readable_raster_selection_without_changing_it() {
     let enabled = crate::cmd::find_command("type.retypeFonts").unwrap().enabled;
     assert!(enabled(&s).is_ok(), "a readable selected image is searchable");
 
-    // The normal panel route traces on the search thread, preserving the installed search's
-    // outline-only scope. The command consumes the traced letters without changing the image.
-    let p = json!({"count": 96});
+    // The panel route traces on the search thread, without reading an installed font when they are
+    // left out. The command consumes the traced letters without changing the image.
+    let p = json!({"count": 96, "installed": false});
     let run = super::RetypeRun::prepare(&s, "type.retypeFonts", &p).unwrap().unwrap();
     assert!(run.traces_images());
     let found = run.search().run().unwrap();
@@ -2002,7 +2002,7 @@ fn outlines_and_an_image_selected_together_both_retype() {
 #[test]
 fn an_image_selected_alone_is_prepared_for_the_app_as_the_command_takes_it() {
     // The app prepares Retype before it runs it: a selected image is something to read, so the
-    // preparation does not fail on it, and no installed font is searched for its letters.
+    // preparation does not fail on it.
     let mut s = session();
     let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
     assert!(super::RetypeRun::prepare(&s, "type.retype", &json!({})).unwrap().is_some());

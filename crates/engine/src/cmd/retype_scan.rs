@@ -409,7 +409,7 @@ fn retype_scan_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
     let roots = super::selected_roots(s)?;
     let threshold = super::image::threshold_param(C, &Value::Null)?;
     let traced = super::installed::traced_in(s, &roots, threshold, area);
-    let handed = super::installed::handed(s, script);
+    let handed = super::installed::handed(s, C, script);
     let d = &s.doc()?.doc;
     let has_image = roots.iter().any(|id| d.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Image(_))));
     let (pieces, truncated) = match traced {

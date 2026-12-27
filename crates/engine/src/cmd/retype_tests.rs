@@ -695,13 +695,13 @@ fn image_letters_no_candidate_matched_are_compared_with_the_other_loaded_faces()
     db.add_font(vectorcraft_text::test_fonts::named_copy(false, ("Retype Rest S", "Regular", "Version 1.000", "RetypeRestS-Regular")).unwrap());
     let found = vec![vec![]; pieces.len()];
     let rest = |compared: &[u32]| {
-        let faces = super::loaded_rest_for_letters(&db, &pieces, &found, super::image::DEFAULT_TOLERANCE, compared).unwrap();
-        faces.iter().map(|f| f.family.clone()).collect::<Vec<_>>()
+        let (faces, left) = super::loaded_rest_for_letters(&db, &pieces, &found, super::image::DEFAULT_TOLERANCE, compared).unwrap();
+        (faces.iter().map(|f| f.family.clone()).collect::<Vec<_>>(), left.len())
     };
-    assert_eq!(rest(&compared), ["Retype Rest S"]);
-    // A face compared already is not compared again.
+    assert_eq!(rest(&compared), (vec!["Retype Rest S".to_string()], 0));
+    // A face compared already is not compared again, and every letter is left.
     let every: Vec<u32> = db.loaded_faces().iter().map(|f| f.id()).collect();
-    assert!(rest(&every).is_empty());
+    assert_eq!(rest(&every), (vec![], pieces.len()));
 }
 
 #[test]
@@ -1014,7 +1014,7 @@ fn a_traced_letter_whose_closest_outlines_are_all_other_faces_glyphs_is_matched_
     let build = |faces| vectorcraft_text::retype::RetypeIndex::build_near(db, faces, &keys, &near);
     let index = build(vec![source.clone(), crowd]);
     let groups = vec![vec![]; letters.len()];
-    let mut found = super::match_pieces(&letters, &groups, &[&index], 0.0, tolerance);
+    let mut found = super::match_pieces(&letters, &groups, &[&index], 0.0, tolerance, None);
     assert!(found[1].is_empty(), "the y matches nothing in the first index");
     let build_shared = |faces, near: &[vectorcraft_text::retype::NearKey]| {
         vectorcraft_text::retype::RetypeIndex::build_near(db, faces, &std::collections::BTreeSet::new(), near)
