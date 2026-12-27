@@ -103,39 +103,42 @@ fn dim_images_fades_only_the_images() {
     assert_eq!(render(&d, true).pixel(65, 25), [255, 0, 0, 255], "exports are not dimmed");
 }
 
-/// #11321: a template layer dims all its art by its Dim Images percentage, as the reference
-/// application draws it (other layers dim their images only): with the option off everything
-/// shows at full strength.
+/// #11321: by default Dim Images fades only images (even on a template layer); with Dim All Art
+/// enabled on a template layer, all of its art fades to its Dim Images percentage.
 #[test]
 fn a_template_layer_dims_all_its_art_by_dim_images() {
-    let template = |dim: Option<u8>| {
+    let template = |dim: Option<u8>, all_art: bool| {
         let d = doc(|k| {
-            if let NodeKind::Layer { template, dim_images, .. } = k {
-                (*template, *dim_images) = (true, dim);
+            if let NodeKind::Layer { template, dim_images, dim_all_art, .. } = k {
+                (*template, *dim_images, *dim_all_art) = (true, dim, all_art);
             }
         });
         let img = render(&d, false);
         (img.pixel(65, 25), img.pixel(25, 25))
     };
     let red = [255, 0, 0, 255];
-    assert_eq!(template(None), (red, red), "Dim Images off: as it is");
-    let (image, path) = template(Some(50));
+    assert_eq!(template(None, false), (red, red), "Dim Images off: as it is");
+    assert_eq!(template(None, true), (red, red), "Dim All Art without Dim Images: as it is");
+    let (image, path) = template(Some(50), false);
+    assert!(image[0] == 255 && (120..=135).contains(&image[1]) && image[1] == image[2], "default dims image: {image:?}");
+    assert_eq!(path, red, "default leaves vectors undimmed");
+    let (image, path) = template(Some(50), true);
     assert!(image[0] == 255 && (120..=135).contains(&image[1]) && image[1] == image[2], "half way to white: {image:?}");
     assert!(path[0] == 255 && (120..=135).contains(&path[1]) && path[1] == path[2], "vectors dim too: {path:?}");
-    let (image, path) = template(Some(20));
+    let (image, path) = template(Some(20), true);
     assert!((198..=210).contains(&image[1]) && image[1] == image[2], "a fifth of its strength: {image:?}");
     assert!((198..=210).contains(&path[1]) && path[1] == path[2], "vectors dim too: {path:?}");
-    assert_eq!(template(Some(100)), (red, red));
+    assert_eq!(template(Some(100), true), (red, red));
 }
 
-/// Nested template layers dim to the smallest Dim Images percentage, as images do: the inner
+/// Nested template layers with Dim All Art dim to the smallest Dim Images percentage: the inner
 /// layer's group fades by its share of the outer dim, so the art dims once.
 #[test]
 fn nested_template_layers_dim_to_the_smallest_percentage() {
     let nested = |outer_dim: u8, inner_dim: u8| {
         let mut d = doc(|k| {
-            if let NodeKind::Layer { template, dim_images, .. } = k {
-                (*template, *dim_images) = (true, Some(outer_dim));
+            if let NodeKind::Layer { template, dim_images, dim_all_art, .. } = k {
+                (*template, *dim_images, *dim_all_art) = (true, Some(outer_dim), true);
             }
         });
         let l = d.layers[0].id;
@@ -144,8 +147,8 @@ fn nested_template_layers_dim_to_the_smallest_percentage() {
         let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
         let sq = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 60.0, 40.0, 90.0)), red);
         d.insert(Some(sub_id), 0, sq).unwrap();
-        if let NodeKind::Layer { template, dim_images, .. } = &mut d.node_mut(sub_id).unwrap().kind {
-            (*template, *dim_images) = (true, Some(inner_dim));
+        if let NodeKind::Layer { template, dim_images, dim_all_art, .. } = &mut d.node_mut(sub_id).unwrap().kind {
+            (*template, *dim_images, *dim_all_art) = (true, Some(inner_dim), true);
         }
         render(&d, false).pixel(25, 75)
     };
@@ -155,21 +158,21 @@ fn nested_template_layers_dim_to_the_smallest_percentage() {
     }
 }
 
-/// Mixing non-template image-only Dim Images with a template sublayer (or the reverse) fades
-/// images once to the smallest percentage instead of applying both dims.
+/// Mixing non-template image-only Dim Images with a Dim All Art template sublayer (or the reverse)
+/// fades images once to the smallest percentage instead of applying both dims.
 #[test]
 fn mixed_template_and_image_dimming_applies_the_minimum_once() {
     let check = |outer: (bool, u8), inner: (bool, u8)| {
         let mut d = doc(|k| {
-            if let NodeKind::Layer { template, dim_images, .. } = k {
-                (*template, *dim_images) = (outer.0, Some(outer.1));
+            if let NodeKind::Layer { template, dim_images, dim_all_art, .. } = k {
+                (*template, *dim_images, *dim_all_art) = (outer.0, Some(outer.1), outer.0);
             }
         });
         let l = d.layers[0].id;
         let sub = Node::layer(d.alloc_id(), "Inner", vectorcraft_doc::LayerColor::Preset(0));
         let sub_id = d.insert(Some(l), 0, sub).unwrap();
-        if let NodeKind::Layer { template, dim_images, .. } = &mut d.node_mut(sub_id).unwrap().kind {
-            (*template, *dim_images) = (inner.0, Some(inner.1));
+        if let NodeKind::Layer { template, dim_images, dim_all_art, .. } = &mut d.node_mut(sub_id).unwrap().kind {
+            (*template, *dim_images, *dim_all_art) = (inner.0, Some(inner.1), inner.0);
         }
         let mut im = Node::new(
             NodeId(0),
@@ -201,26 +204,36 @@ fn mixed_template_and_image_dimming_applies_the_minimum_once() {
     assert!(r == 255 && (198..=212).contains(&g) && g == b, "template(50) > image(20): {r} {g} {b}");
 }
 
-/// A template layer's dimming group preserves blend modes against the art below it, and leaves
-/// output unchanged at 100%.
+/// A template layer's Dim All Art group preserves blend modes against the art below it, both when
+/// the blend mode is on a child and when it is on the template layer itself.
 #[test]
 fn template_layer_preserves_inner_blend_mode() {
-    let mut d = Document::new(100.0, 100.0);
-    let bg = d.layers[0].id;
-    let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
-    let bg_sq = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), red);
-    d.insert(Some(bg), 0, bg_sq).unwrap();
-    let tpl = d.add_layer(Some("Template"));
-    if let NodeKind::Layer { template, dim_images, .. } = &mut d.node_mut(tpl).unwrap().kind {
-        (*template, *dim_images) = (true, Some(50));
+    let check = |on_layer: bool| {
+        let mut d = Document::new(100.0, 100.0);
+        let bg = d.layers[0].id;
+        let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        let bg_sq = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), red);
+        d.insert(Some(bg), 0, bg_sq).unwrap();
+        let tpl = d.add_layer(Some("Template"));
+        if on_layer {
+            d.node_mut(tpl).unwrap().blend = vectorcraft_color::BlendMode::Multiply;
+        }
+        if let NodeKind::Layer { template, dim_images, dim_all_art, .. } = &mut d.node_mut(tpl).unwrap().kind {
+            (*template, *dim_images, *dim_all_art) = (true, Some(50), true);
+        }
+        let blue = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+        let mut sq = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 50.0)), blue);
+        if !on_layer {
+            sq.blend = vectorcraft_color::BlendMode::Multiply;
+        }
+        d.insert(Some(tpl), 0, sq).unwrap();
+        // Red (255,0,0) multiplied by Blue (0,0,255) is Black (0,0,0); blended at 50% over Red is (~128,0,0).
+        render(&d, false).pixel(30, 30)
+    };
+    for on_layer in [false, true] {
+        let [r, g, b, _] = check(on_layer);
+        assert!((120..=135).contains(&r) && g <= 5 && b <= 5, "multiply on_layer={on_layer}: {r} {g} {b}");
     }
-    let blue = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
-    let mut sq = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 50.0)), blue);
-    sq.blend = vectorcraft_color::BlendMode::Multiply;
-    d.insert(Some(tpl), 0, sq).unwrap();
-    // Red (255,0,0) multiplied by Blue (0,0,255) is Black (0,0,0); blended at 50% over Red is (~128,0,0).
-    let [r, g, b, _] = render(&d, false).pixel(30, 30);
-    assert!((120..=135).contains(&r) && g <= 5 && b <= 5, "multiply through template group: {r} {g} {b}");
 }
 
 /// In Outline view a template layer still draws in Preview, dimmed, so its picture can be traced;

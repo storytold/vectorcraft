@@ -64,12 +64,19 @@ fn an_export_that_names_its_files_does_not_replace_a_lossy_source_unacknowledged
         ("assets.export3D", json!({})),
         ("assets.export3D", json!({"zip": true})),
         ("document.exportForWeb", json!({"format": "png24", "output": "html"})),
+        // The last file is the copy of the page's background.
+        ("document.exportForWeb", json!({"format": "png24", "output": "html", "outputSettings": {"imagesFolder": "art"}})),
         ("css.export", json!({"scope": "all", "rasterize": true})),
     ];
     for (id, mut p) in cases {
         let dir = TempDir::new("lossy-exports");
         let out = dir.join("out");
         std::fs::create_dir(&out).unwrap();
+        if let Some(settings) = p.get_mut("outputSettings") {
+            let background = dir.join("behind.gif");
+            std::fs::write(&background, b"the background").unwrap();
+            settings["backgroundImage"] = json!(background.to_string_lossy());
+        }
         match id {
             "document.exportForWeb" => p["path"] = json!(out.join("page.html").to_string_lossy()),
             "css.export" => p["path"] = json!(out.join("page.css").to_string_lossy()),
@@ -197,6 +204,32 @@ fn a_prepared_export_makes_a_lossy_source_only_for_a_caller_that_asks() {
         assert_eq!(r.is_ok(), writes, "{r:?}");
         assert_eq!(given, if writes { written.clone() } else { vec![] });
     }
+}
+
+#[test]
+fn a_prepared_export_protects_the_additional_sources() {
+    let dir = TempDir::new("lossy-exports-multiple");
+    let out = dir.join("out");
+    let mut s = session();
+    let p = json!({"folder": out.to_string_lossy(), "formats": [{"format": "svg"}, {"format": "png", "suffix": ""}]});
+    let source = last_file(&run(&mut s, SCREENS, &p));
+    std::fs::write(&source, b"the original").unwrap();
+    read_with_losses(&mut s, &dir.join("first.ttf"));
+    s.doc_mut().unwrap().also_imported_from.push(source.to_string_lossy().into_owned());
+
+    let export = s.prepare_screen_export(SCREENS, &p).unwrap();
+    s.doc_mut().unwrap().also_imported_from.clear();
+    let mut written = vec![];
+    let error = export
+        .write(&mut |path, _| {
+            written.push(path.to_string());
+            Ok(())
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(source.to_str().unwrap()) && error.contains("acknowledgeLoss"), "{error}");
+    assert!(written.is_empty(), "{written:?}");
+    assert_eq!(std::fs::read(&source).unwrap(), b"the original");
 }
 
 /// Exports that write their files themselves check each one again too: the last file comes to lead

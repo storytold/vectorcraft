@@ -731,12 +731,12 @@ pub(crate) fn crop(pm: &Pixmap, x: u32, y: u32, w: u32, h: u32) -> Option<Pixmap
     (data.len() == w * h as usize).then(|| Pixmap::from_parts(data, w as u16, h as u16))
 }
 
-/// `src` copied into `dst` with its top left at (`x`, `y`), as far as `dst` reaches.
-pub(crate) fn paste(dst: &mut Pixmap, src: &Pixmap, x: usize, y: usize) {
+/// `src` from its pixel (`left`, `top`) copied into `dst` at (`x`, `y`), as far as `dst` reaches.
+pub(crate) fn paste(dst: &mut Pixmap, src: &Pixmap, (left, top): (usize, usize), (x, y): (usize, usize)) {
     let (dw, sw) = (usize::from(dst.width()), usize::from(src.width()));
     let dst_rows = dst.data_mut().chunks_exact_mut(dw).skip(y);
-    for (to, from) in dst_rows.zip(src.data().chunks_exact(sw)) {
-        let row = to.get_mut(x..).unwrap_or_default();
+    for (to, from) in dst_rows.zip(src.data().chunks_exact(sw).skip(top)) {
+        let (row, from) = (to.get_mut(x..).unwrap_or_default(), from.get(left..).unwrap_or_default());
         let n = row.len().min(from.len());
         if let (Some(to), Some(from)) = (row.get_mut(..n), from.get(..n)) {
             to.copy_from_slice(from);
@@ -748,6 +748,8 @@ pub(crate) fn paste(dst: &mut Pixmap, src: &Pixmap, x: usize, y: usize) {
 thread_local! {
     /// Pixels allocated when assembling a complete retained tile window on this thread.
     pub(crate) static KEPT_WINDOW_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Pixels allocated for the parts of images drawn from tiles on this thread.
+    pub(crate) static WINDOW_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static CROP_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static TINT_SAMPLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

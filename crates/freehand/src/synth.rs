@@ -651,12 +651,23 @@ fn text_blok(text: &str) -> Vec<u8> {
 }
 
 fn paragraph(block: u32) -> Vec<u8> {
+    styled_paragraph(block, &[])
+}
+
+/// A paragraph with character styles, each from a UTF-16 position on.
+fn styled_paragraph(block: u32, runs: &[(u16, u32)]) -> Vec<u8> {
     let mut w = Buf(Vec::new());
-    w.u16(0);
-    w.u16(0);
+    let n = u16::try_from(runs.len()).unwrap_or(0);
+    w.u16(n);
+    w.u16(n);
     w.u16(0);
     w.id(0);
     w.id(block);
+    for (start, style) in runs {
+        w.u16(*start);
+        w.id(*style);
+        w.zeros(20);
+    }
     w.0
 }
 
@@ -724,6 +735,179 @@ fn path_text(text: &str, version: u8, has_path: bool) -> Vec<u8> {
     let props = push(&mut records, "PropLst", prop_list(1, pages));
     let block_id = push(&mut records, "Block", block_at(layers, layer, version));
     pack_at(&records, block_id, props, version)
+}
+
+/// What is wrong with the first shape of [`shapes_in_text`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShapeDamage {
+    None,
+    /// The character style names no shape.
+    NoProperty,
+    /// The character style names a color as the holder of the shape.
+    WrongHolder,
+    /// The holder names the rectangle in the group instead of the group.
+    WrongGroup,
+    /// The holder stores no height.
+    NoHeight,
+    /// The holder stores a width of 0.
+    NoWidth,
+    /// The group has no objects.
+    NoArt,
+    /// The group also holds the text that the shape stands in.
+    HoldsText,
+    /// The stored height is far less than the art is tall.
+    TooLow,
+}
+
+/// The text "◆◆-12" at 20 points, where each ◆ is a shape, in the layout of FreeHand `version` (8, 9,
+/// 10 or 11). The two shapes are the same red square of 30 points, stored twice as 32 wide and 40
+/// high. Its group moves it to 0, 0. The text is in the box of [`one_line_box`], or on the path of
+/// [`text_on_path`].
+pub fn shapes_in_text(version: u8, on_path: bool, damage: ShapeDamage) -> Vec<u8> {
+    shapes_in_text_of("", version, on_path, damage)
+}
+
+/// [`shapes_in_text`] in the font `font`, or without a font name when it is empty.
+pub fn shapes_in_text_of(font: &str, version: u8, on_path: bool, damage: ShapeDamage) -> Vec<u8> {
+    let version = version.clamp(8, 11);
+    let mut records: Vec<(String, Vec<u8>)> = Vec::new();
+    for name in ["fill", "pages", "Ink"] {
+        records.push(("MName".into(), mname(name)));
+    }
+    let font = if font.is_empty() { vec![] } else { vec![(0x1739, push(&mut records, "MName", mname(font)))] };
+    let red = push(&mut records, "Color6", color6_at(65535, 0, 0, version));
+    let fill = push(&mut records, "BasicFill", basic_fill(red));
+    let paint = push(&mut records, "ElemPropLst", elem_at(&[(1, fill)], version));
+    let to_zero = push(&mut records, "Xform", xform_at(-100.0, -200.0, version));
+    let plain = push(&mut records, "VMpObj", bag(&[(0x1734, 20.0)], &font));
+    let mut styles = [0; 2];
+    let mut first_art = 0;
+    for (style, damage) in styles.iter_mut().zip([damage, ShapeDamage::None]) {
+        let square = push(&mut records, "Rectangle", rectangle_at(paint, [100.0, 200.0, 130.0, 230.0], version));
+        let art = push(&mut records, "MList", list(if damage == ShapeDamage::NoArt { &[] } else { std::slice::from_ref(&square) }));
+        if first_art == 0 {
+            first_art = art;
+        }
+        let group = push(&mut records, "Group", group(art, to_zero));
+        let width = if damage == ShapeDamage::NoWidth { 0.0 } else { 32.0 };
+        let sizes = match damage {
+            ShapeDamage::NoHeight => vec![(0x1774, width)],
+            ShapeDamage::TooLow => vec![(0x1774, width), (0x177C, 0.125)],
+            _ => vec![(0x1774, width), (0x177C, 40.0)],
+        };
+        let shape = if damage == ShapeDamage::WrongGroup { square } else { group };
+        let holder = push(&mut records, "VMpObj", bag(&sizes, &[(0x16C9, shape)]));
+        let named: &[(u16, u32)] = match damage {
+            ShapeDamage::NoProperty => &[],
+            ShapeDamage::WrongHolder => &[(0x16C9, red)],
+            _ => &[(0x16C9, holder)],
+        };
+        *style = push(&mut records, "VMpObj", bag(&[(0x1734, 20.0)], &[&font, named].concat()));
+    }
+    let block = push(&mut records, "TextBlok", text_blok("\u{F005}\u{F005}-12"));
+    let para = push(&mut records, "Paragraph", styled_paragraph(block, &[(0, styles[0]), (1, styles[1]), (2, plain)]));
+    let story = push(&mut records, "TString", tstring(&[para]));
+    let text = if on_path {
+        let placement = push(&mut records, "PathTextLineInfo", path_text_line_info(5));
+        let moved = push(&mut records, "Xform", xform_at(30.0, 40.0, version));
+        let track = push(&mut records, "Path", path(0, 0, &[[20.0, 50.0], [120.0, 50.0]]));
+        push(&mut records, "TFOnPath", path_text_object(moved, story, placement, track))
+    } else {
+        one_line_column(&mut records, story, 6, version)
+    };
+    if damage == ShapeDamage::HoldsText
+        && let Some((_, art)) = usize::try_from(first_art).ok().and_then(|id| records.get_mut(id - 1))
+    {
+        // The square is the record before its list.
+        *art = list(&[first_art - 1, text]);
+    }
+    let layer_list = push(&mut records, "MList", list(&[text]));
+    let layer = push(&mut records, "Layer", layer(layer_list, 3));
+    let layers = push(&mut records, "MList", list(&[layer]));
+    let page_id = push(&mut records, "VMpObj", page(0.0, 0.0, 200.0, 200.0));
+    let pages = push(&mut records, "MList", list(&[page_id]));
+    let props = push(&mut records, "PropLst", prop_list(2, pages));
+    let block_id = push(&mut records, "Block", block_at(layers, layer, version));
+    pack_at(&records, block_id, props, version)
+}
+
+/// `text` at 20 points in the box that FreeHand `version` (8, 9, 10 or 11) draws around one line: as
+/// wide as the line and 21 points tall. On a page of 200 by 200, its top left corner is 100 points
+/// from the left and from the top, and the baseline is 16 points below the top. The stored line shows
+/// `shown` UTF-16 units, where the end of the paragraph is one more than the text has.
+pub fn one_line_box(text: &str, shown: u16, version: u8) -> Vec<u8> {
+    let version = version.clamp(8, 11);
+    let mut records: Vec<(String, Vec<u8>)> = Vec::new();
+    for name in ["pages", "Ink"] {
+        records.push(("MName".into(), mname(name)));
+    }
+    let style = push(&mut records, "VMpObj", bag(&[(0x1734, 20.0)], &[]));
+    let block = push(&mut records, "TextBlok", text_blok(text));
+    let para = push(&mut records, "Paragraph", styled_paragraph(block, &[(0, style)]));
+    let story = push(&mut records, "TString", tstring(&[para]));
+    let column = one_line_column(&mut records, story, shown, version);
+    let layer_list = push(&mut records, "MList", list(&[column]));
+    let layer = push(&mut records, "Layer", layer(layer_list, 2));
+    let layers = push(&mut records, "MList", list(&[layer]));
+    let page_id = push(&mut records, "VMpObj", page(0.0, 0.0, 200.0, 200.0));
+    let pages = push(&mut records, "MList", list(&[page_id]));
+    let props = push(&mut records, "PropLst", prop_list(1, pages));
+    let block_id = push(&mut records, "Block", block_at(layers, layer, version));
+    pack_at(&records, block_id, props, version)
+}
+
+/// The text object of [`one_line_box`], stored after its line.
+fn one_line_column(records: &mut Vec<(String, Vec<u8>)>, story: u32, shown: u16, version: u8) -> u32 {
+    let mut table = Buf(Vec::new());
+    table.u16(5);
+    table.u16(1);
+    for value in [100.0, 84.0, 58.0] {
+        table.fixed(value);
+    }
+    table.u16(0);
+    table.u16(shown);
+    table.zeros(34);
+    // Versions 8 and 9 store the four rows that are not used too.
+    table.zeros(if version < 10 { 4 * 50 } else { 0 });
+    let table = push(records, "LineTable", table.0);
+    let mut w = Buf(Vec::new());
+    w.zeros(4);
+    w.u16(5);
+    w.u16(0);
+    w.id(0);
+    w.id(0);
+    w.zeros(8);
+    w.id(0);
+    w.id(story);
+    w.id(0);
+    for (id, value) in [(0x134C, 100.0), (0x13DC, 100.0), (0x140C, 58.0), (0x131C, 21.0)] {
+        w.u16(0);
+        w.u16(id);
+        w.fixed(value);
+    }
+    w.u16(2);
+    w.u16(0x1369);
+    w.id(table);
+    push(records, "TextColumn", w.0)
+}
+
+/// A property bag with numbers and record ids.
+fn bag(numbers: &[(u16, f64)], records: &[(u16, u32)]) -> Vec<u8> {
+    let mut w = Buf(Vec::new());
+    w.u32(0);
+    w.u16(u16::try_from(numbers.len() + records.len()).unwrap_or(0));
+    w.u16(0);
+    for (id, value) in numbers {
+        w.u16(0);
+        w.u16(*id);
+        w.fixed(*value);
+    }
+    for (id, record) in records {
+        w.u16(2);
+        w.u16(*id);
+        w.id(*record);
+    }
+    w.0
 }
 
 /// The stored letter placement of a text on a path, with `rows` rows.
@@ -892,16 +1076,38 @@ pub fn demo() -> Vec<u8> {
 /// from the top. A group repeats it 60 pt to the right. The file is cut into pieces of 32 bytes,
 /// or longer ones when a data list cannot count that many, stored last piece first.
 pub fn placed_image(file: &[u8], version: u8) -> Vec<u8> {
-    let version = version.clamp(8, 11);
-    let mut records: Vec<(String, Vec<u8>)> = Vec::new();
-    records.push(("MName".into(), mname("pages")));
-    records.push(("MName".into(), mname("Ink")));
+    placed_image_with(file, version, false)
+}
+
+/// [`placed_image`], with the Transparent setting of the picture on or off.
+pub fn placed_image_with(file: &[u8], version: u8, transparent: bool) -> Vec<u8> {
+    let mut records = image_names();
     let size = file.len().div_ceil(usize::from(u16::MAX)).max(32);
     let mut pieces: Vec<u32> = file.rchunks(size).map(|piece| push(&mut records, "Data", data(piece))).collect();
     pieces.reverse();
     let data = push(&mut records, "DataList", data_list(&pieces, file.len()));
+    image_page(records, [data, 0], version, transparent)
+}
+
+/// The page of [`placed_image`] with the image linked to a file outside the drawing. Its record holds
+/// the file name `name` and the bytes of its full path, `path`.
+pub fn linked_image(name: &str, path: &[u8], version: u8) -> Vec<u8> {
+    let mut records = image_names();
+    let name = push(&mut records, "UString", ustring(name));
+    let link = push(&mut records, "FileDescriptor", file_descriptor(name, path));
+    image_page(records, [0, link], version, false)
+}
+
+fn image_names() -> Vec<(String, Vec<u8>)> {
+    vec![("MName".into(), mname("pages")), ("MName".into(), mname("Ink"))]
+}
+
+/// The rest of the drawing of [`placed_image`], after the `records` of the image's file. `file` is the
+/// list of its pieces and the record that names it, one of them 0.
+fn image_page(mut records: Vec<(String, Vec<u8>)>, file: [u32; 2], version: u8, transparent: bool) -> Vec<u8> {
+    let version = version.clamp(8, 11);
     let turn = push(&mut records, "Xform", matrix_at([0.0, -1.0, 100.0, 1.0, 0.0, 20.0], version));
-    let image = push(&mut records, "ImageImport", image_import(data, turn, [10.0, 20.0, 40.0, 30.0], version));
+    let image = push(&mut records, "ImageImport", image_import(file, turn, [10.0, 20.0, 40.0, 30.0], version, transparent));
     let triangle = push(&mut records, "Path", path(0, 1, &[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]));
     let shift = push(&mut records, "Xform", xform_at(60.0, 0.0, version));
     let again = push(&mut records, "MList", list(&[image]));
@@ -994,7 +1200,32 @@ fn matrix_at([a, b, x, c, d, y]: [f64; 6], version: u8) -> Vec<u8> {
     w.0
 }
 
-fn image_import(data: u32, xform: u32, b: [f64; 4], version: u8) -> Vec<u8> {
+fn ustring(text: &str) -> Vec<u8> {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let size = units.len().div_ceil(2).max(1);
+    let mut w = Buf(Vec::new());
+    w.u16(u16::try_from(size).unwrap_or(0));
+    w.u16(u16::try_from(units.len()).unwrap_or(0));
+    for unit in units {
+        w.u16(unit);
+    }
+    w.0.resize((size + 1) * 4, 0);
+    w.0
+}
+
+fn file_descriptor(name: u32, path: &[u8]) -> Vec<u8> {
+    let mut w = Buf(Vec::new());
+    w.id(name);
+    w.id(0);
+    w.zeros(5);
+    let bytes = [b"Windows\0".as_slice(), path, b"\0\x5A\x5A"].concat();
+    w.u16(u16::try_from(bytes.len()).unwrap_or(0));
+    w.0.extend(bytes);
+    w.0
+}
+
+/// `file` is the list of the pieces of the image file and the record of the file it links to.
+fn image_import(file: [u32; 2], xform: u32, b: [f64; 4], version: u8, transparent: bool) -> Vec<u8> {
     let mut w = Buf(Vec::new());
     w.id(0);
     w.id(0);
@@ -1002,14 +1233,17 @@ fn image_import(data: u32, xform: u32, b: [f64; 4], version: u8) -> Vec<u8> {
     if version > 8 {
         w.id(0);
     }
-    w.id(data);
-    w.id(0);
+    for id in file {
+        w.id(id);
+    }
     w.id(xform);
     for v in b {
         w.fixed(v);
     }
     // No byte is zero, so a reader that takes a different size misreads the next record.
-    w.0.extend_from_slice(&[0x5A; 18]);
+    // Only the lowest bit of the first two is Transparent.
+    w.u16(if transparent { 0x5A5B } else { 0x5A5A });
+    w.0.extend_from_slice(&[0x5A; 16]);
     if version > 8 {
         w.0.extend_from_slice(b"BMP\0");
     }
@@ -1170,6 +1404,74 @@ pub(crate) fn blend(parent: u32, lists: [u32; 3], paths: Option<u16>, (steps, ra
     w.0
 }
 
+/// Four squares in a group, 10 pt wide and together 20 by 20 pt, in a perspective envelope. The
+/// left side of the envelope is 80 pt high and the right side 40 pt. A triangle is on top of it.
+/// The triangle and the layer are stored after the envelope.
+pub fn perspective_envelope(version: u8) -> Vec<u8> {
+    let squares = [[0.0, 0.0], [10.0, 0.0], [0.0, 10.0], [10.0, 10.0]]
+        .map(|[x, y]| ("Path", path(0, 1, &[[x, y], [x + 10.0, y], [x + 10.0, y + 10.0], [x, y + 10.0]])));
+    in_perspective(&squares, [[50.0, 10.0], [150.0, 30.0], [150.0, 70.0], [50.0, 90.0]], version)
+}
+
+/// `art`, whose record ids start at 3, as one group in a perspective envelope with `corners`, and
+/// a triangle on top of it, on a page of 200 by 100 pt.
+pub(crate) fn in_perspective(art: &[(&str, Vec<u8>)], corners: [[f64; 2]; 4], version: u8) -> Vec<u8> {
+    let version = version.clamp(8, 11);
+    let mut records: Vec<(String, Vec<u8>)> = Vec::new();
+    records.push(("MName".into(), mname("pages")));
+    records.push(("MName".into(), mname("Ink")));
+    let shown: Vec<u32> = art.iter().map(|(name, body)| push(&mut records, name, body.clone())).collect();
+    let children = push(&mut records, "MList", list(&shown));
+    let art = push(&mut records, "Group", group(children, 0));
+    let envelope = push(&mut records, "PerspectiveEnvelope", perspective(0, art, &corners, [0, 1, 2, 3]));
+    let triangle = push(&mut records, "Path", path(0, 1, &[[0.0, 0.0], [30.0, 0.0], [15.0, 40.0]]));
+    let layer_list = push(&mut records, "MList", list(&[envelope, triangle]));
+    let layer = push(&mut records, "Layer", layer(layer_list, 2));
+    let layers = push(&mut records, "MList", list(&[layer]));
+    let page_id = push(&mut records, "VMpObj", page(0.0, 0.0, 200.0, 100.0));
+    let pages = push(&mut records, "MList", list(&[page_id]));
+    let props = push(&mut records, "PropLst", prop_list(1, pages));
+    let block_id = push(&mut records, "Block", block_at(layers, layer, version));
+    pack_at(&records, block_id, props, version)
+}
+
+/// A `Path` record of a square of 20 by 20 pt with its lower left corner at 5, 5.
+#[cfg(test)]
+pub(crate) fn perspective_test_square() -> Vec<u8> {
+    path(0, 1, &[[5.0, 5.0], [25.0, 5.0], [25.0, 25.0], [5.0, 25.0]])
+}
+
+/// A `PerspectiveEnvelope` record around the object `art`. Its outline has `nodes`, and `corners`
+/// are the numbers of the four that the corners of the art go to.
+pub(crate) fn perspective(parent: u32, art: u32, nodes: &[[f64; 2]], corners: [u32; 4]) -> Vec<u8> {
+    let count = u16::try_from(nodes.len()).unwrap_or(0);
+    let mut w = Buf(Vec::new());
+    w.u16(count);
+    w.id(0);
+    w.id(parent);
+    w.zeros(4);
+    w.u32(0xffff);
+    w.zeros(4);
+    w.u16(1);
+    w.u16(count);
+    w.id(art);
+    for corner in corners {
+        w.u32(corner);
+    }
+    w.zeros(3);
+    w.u16(count.saturating_add(1));
+    for _ in nodes {
+        w.fixed(1.0);
+    }
+    w.fixed(0.0);
+    // No byte is zero, so a reader that takes a different size misreads the next record.
+    w.u32(0x5A5A_5A5A);
+    for [x, y] in nodes {
+        node(&mut w, *x, *y);
+    }
+    w.0
+}
+
 /// A compound path that names itself.
 pub fn cyclic_compound() -> Vec<u8> {
     let mut records: Vec<(String, Vec<u8>)> = Vec::new();
@@ -1202,11 +1504,17 @@ pub fn fuzz_seeds() -> Vec<(String, Vec<u8>)> {
         ("many-paths.fh".into(), many_paths(32, 4)),
         ("compound-children.fh".into(), compound_children(32, 4)),
         ("text-on-path.fh".into(), text_on_path("Curved", 9)),
+        ("one-line-box.fh".into(), one_line_box("One line", 9, 9)),
+        ("shapes-in-text.fh".into(), shapes_in_text(9, false, ShapeDamage::None)),
+        ("shape-with-its-text.fh".into(), shapes_in_text(9, true, ShapeDamage::HoldsText)),
         ("placed-image.fh".into(), placed_image(b"any image file", 9)),
+        ("linked-image.fh".into(), linked_image("logo.tif", b"C:\\art\\logo.tif", 9)),
         ("near-ids.fh".into(), far_ids(0, 10)),
         ("far-ids.fh".into(), far_ids(65_300, 9)),
         ("blend-of-groups.fh".into(), blend_of_groups(9)),
+        ("perspective-envelope.fh".into(), perspective_envelope(9)),
         ("cyclic-compound.fh".into(), cyclic_compound()),
+        ("tile-fill.fh".into(), tile_fill(Tiling { scale: [0.5, 0.75], turn: 30.0, ..Tiling::default() }, 10)),
         ("contour-v10.fh".into(), contour_gradient(10)),
         ("arrow-lines.fh".into(), arrow_lines(5, &[[-0.25, 0.5], [1.0, 0.0], [-0.25, -0.5]], 9)),
     ]);
@@ -1349,6 +1657,82 @@ pub fn content_fill() -> Vec<u8> {
         ("Block", block(14)),                                            // 18
     ];
     pack(&records, 18, 17)
+}
+
+/// The numbers of the tile fill in [`tile_fill`].
+#[derive(Debug, Clone, Copy)]
+pub struct Tiling {
+    /// The transform: scale across and up, then the move across and up.
+    pub matrix: [f64; 4],
+    /// The two numbers whose meaning is not known.
+    pub unknown: [u32; 2],
+    pub scale: [f64; 2],
+    pub offset: [f64; 2],
+    /// Degrees counterclockwise.
+    pub turn: f64,
+}
+
+impl Default for Tiling {
+    fn default() -> Self {
+        Self { matrix: [1.0, 1.0, 0.0, 0.0], unknown: [0; 2], scale: [1.0; 2], offset: [0.0; 2], turn: 0.0 }
+    }
+}
+
+/// A 100 by 80 page covered by a rectangle with a tile fill, and a triangle stored after it. The
+/// tile is 10 wide and 20 high: a red square with sides of 4 in the lower left corner of an
+/// unpainted rectangle.
+pub fn tile_fill(tiling: Tiling, version: u8) -> Vec<u8> {
+    let version = version.clamp(8, 11);
+    let [across, up, x, y] = tiling.matrix;
+    let mut matrix = Buf(Vec::new());
+    if version <= 8 {
+        matrix.zeros(2);
+    } else {
+        matrix.u8(0x03);
+        matrix.u8(0x60);
+    }
+    for v in [across, 0.0, 0.0, up, x, y] {
+        matrix.fixed(v);
+    }
+    if version <= 8 {
+        matrix.zeros(26);
+    } else {
+        matrix.u8(0x04);
+        matrix.u8(0);
+    }
+    let mut fill = Buf(Vec::new());
+    fill.id(10);
+    fill.id(9);
+    for v in tiling.unknown {
+        fill.u32(v);
+    }
+    for v in [tiling.scale[0], tiling.scale[1], tiling.offset[0], tiling.offset[1], tiling.turn] {
+        fill.fixed(v);
+    }
+    let records: Vec<(&str, Vec<u8>)> = vec![
+        ("MName", mname("fill")),                                          // 1
+        ("MName", mname("pages")),                                         // 2
+        ("Color6", color6_at(65535, 0, 0, version)),                       // 3
+        ("BasicFill", basic_fill(3)),                                      // 4
+        ("ElemPropLst", elem_at(&[(1, 4)], version)),                      // 5
+        ("Rectangle", rectangle_at(5, [10.0, 20.0, 14.0, 24.0], version)), // 6
+        ("Rectangle", rectangle_at(0, [10.0, 20.0, 20.0, 40.0], version)), // 7
+        ("MList", list(&[6, 7])),                                          // 8
+        ("Group", group(8, 0)),                                            // 9
+        ("Xform", matrix.0),                                               // 10
+        ("TileFill", fill.0),                                              // 11
+        ("ElemPropLst", elem_at(&[(1, 11)], version)),                     // 12
+        ("Rectangle", rectangle_at(12, [0.0, 0.0, 100.0, 80.0], version)), // 13
+        ("Path", path(0, 1, &[[1.0, 2.0], [9.0, 2.0], [9.0, 8.0]])),       // 14
+        ("MList", list(&[13, 14])),                                        // 15
+        ("Layer", layer(15, 0)),                                           // 16
+        ("MList", list(&[16])),                                            // 17
+        ("VMpObj", page(0.0, 0.0, 100.0, 80.0)),                           // 18
+        ("MList", list(&[18])),                                            // 19
+        ("PropLst", prop_list(2, 19)),                                     // 20
+        ("Block", block_at(17, 0, version)),                               // 21
+    ];
+    pack_at(&records, 21, 20, version)
 }
 
 /// An AGD container around `stream` (raw for version 8, zlib otherwise) followed by `after`.

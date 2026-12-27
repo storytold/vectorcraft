@@ -212,6 +212,10 @@ fn unknown_keys_inside_a_paint_are_refused_by_field() {
                    "freeform": {"points": [{"at": point, "color": gray, "glow": 1}]}}),
             "objects[0].fills[0].freeform.points[0].glow",
         ),
+        (
+            json!({"type": "gradient", "gradient": {"kind": "Linear", "midpoints": "Stepped", "stops": [{"offset": 0, "color": gray}]}}),
+            "objects[0].fills[0].gradient",
+        ),
     ] {
         let e = decode(&out(json!([{"path": square(), "fills": [fill]}])), Scope::Object, FillRule::NonZero).unwrap_err().to_string();
         assert!(e.contains(&format!("{at}:")), "{at}: {e}");
@@ -226,7 +230,7 @@ fn unknown_keys_inside_a_paint_are_refused_by_field() {
     assert!(e.contains("objects[0].strokes[0].paint.opacity:"), "{e}");
     // Every key a paint does have is still taken.
     let full = json!({"type": "gradient", "angle": 30, "swatch": "Ramp",
-        "gradient": {"kind": "Freeform", "dither": true, "method": "Perceptual",
+        "gradient": {"kind": "Freeform", "dither": true, "method": "Perceptual", "midpoints": "Smooth",
                      "stops": [{"offset": 0, "color": gray, "opacity": 1, "midpoint": 0.5, "swatch": "Ink", "tint": 0.5, "plates": [0, 0, 0, 0]}]},
         "geom": {"start": point, "end": {"x": 1, "y": 0}, "aspect": 1, "focal": point},
         "freeform": {"points": [{"at": point, "color": gray, "opacity": 1, "spread": 0.5}], "lines": [[0]], "mode": "lines"}});
@@ -556,6 +560,10 @@ fn piece_and_row_opacity_blend_and_effects_decode_in_order() {
     let copies = items(&base.items[0], &pieces[0]);
     let opacity: Vec<f32> = copies.iter().map(|i| if let AppearanceItem::Fill(f) = i { f.opacity } else { -1.0 }).collect();
     assert_eq!(opacity, [1.0, 0.25]);
+    // On a fill drawn as overprinting: a blending mode of the look is the copy's own.
+    let drawn = AppearanceItem::Fill(FillLayer { blend: BlendMode::Darken, darkened: true, ..FillLayer::new(Paint::solid(Color::BLACK)) });
+    let knockout: Vec<BlendMode> = items(&drawn, &pieces[0]).iter().map(AppearanceItem::knockout_blend).collect();
+    assert_eq!(knockout, [BlendMode::Normal, BlendMode::ColorBurn]);
 }
 
 /// Every bad look refuses the whole result, naming the field: an opacity that is not a number from

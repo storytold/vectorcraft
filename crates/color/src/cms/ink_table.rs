@@ -1,6 +1,6 @@
 //! The inks of RGB colors, separated through the active color settings.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, LazyCell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -76,8 +76,12 @@ pub(crate) fn inks(c: &Color) -> [f32; 4] {
 /// colorimetric).
 pub(crate) fn display_inks(rgb: [f32; 3]) -> [f32; 4] {
     let cms = active();
-    let intent = if cms.can_separate(Intent::RelativeColorimetric) { Intent::RelativeColorimetric } else { cms.settings().intent };
-    read(&cms, Of::Display, rgb, |rgb| cms.srgb_to_cmyk(rgb, intent))
+    // The check converts a color, so it runs only when something has to be separated, and then once.
+    let intent = LazyCell::new(|| {
+        let relative = cms.can_separate(Intent::RelativeColorimetric);
+        if relative { Intent::RelativeColorimetric } else { cms.settings().intent }
+    });
+    read(&cms, Of::Display, rgb, |rgb| cms.srgb_to_cmyk(rgb, *intent))
 }
 
 /// The inks `solve` gives `rgb`, kept in the part of [`SEPARATED`] for `of`.

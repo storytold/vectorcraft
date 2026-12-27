@@ -6,6 +6,7 @@ use vectorcraft_doc::NodeKind;
 use super::*;
 use crate::cmd::parse_range;
 
+include!("../../../../engine/src/tests/support/cmd/fileio/exif_block.rs");
 include!("../../../../engine/src/tests/support/cmd/fileio/tests.rs");
 
 fn open(s: &mut Session, name: &str, bytes: &[u8]) -> Value {
@@ -239,6 +240,85 @@ fn a_tiff_with_alpha_after_another_extra_sample_places_with_its_alpha() {
             }
         }
     }
+}
+
+/// A TIFF whose first directory is a reduced copy with alpha opens and places as the full image
+/// after it, at that image's resolution and the way its orientation turns it.
+#[test]
+fn a_tiff_after_a_reduced_copy_with_alpha_places_as_the_full_image() {
+    use tiff::encoder::{Rational, TiffEncoder, colortype};
+    use tiff::tags::{ResolutionUnit, Tag};
+    let mut out = std::io::Cursor::new(Vec::new());
+    let mut enc = TiffEncoder::new(&mut out).unwrap();
+    let mut copy = enc.new_image::<colortype::CMYKA8>(1, 1).unwrap();
+    copy.encoder().write_tag(Tag::NewSubfileType, 1u32).unwrap();
+    copy.encoder().write_tag(Tag::ExtraSamples, &[2u16][..]).unwrap();
+    copy.resolution(ResolutionUnit::Inch, Rational { n: 72, d: 1 });
+    copy.write_data(&[0, 200, 0, 0, 128]).unwrap();
+    let mut full = enc.new_image::<colortype::RGB8>(3, 1).unwrap();
+    full.encoder().write_tag(Tag::Orientation, 3u16).unwrap();
+    full.resolution(ResolutionUnit::Inch, Rational { n: 300, d: 1 });
+    full.write_data(&[255, 0, 0, 0, 255, 0, 0, 0, 255]).unwrap();
+    let img = raster_image(&out.into_inner()).unwrap();
+    assert_eq!((img.width, img.height, img.ppi), (3, 1, Some((300.0, 300.0))));
+    let rgba = image::load_from_memory(&img.blob.bytes).unwrap().to_rgba8().into_raw();
+    assert_eq!(rgba, [0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255], "opaque, turned by half");
+}
+
+/// A BigTIFF opens and places at the resolution of the image it shows and the way that image's
+/// orientation turns it, not as the reduced copy before it says.
+#[test]
+fn a_bigtiff_places_at_the_resolution_and_orientation_of_the_image_it_shows() {
+    use tiff::encoder::{Rational, TiffEncoder, colortype::RGB8};
+    use tiff::tags::{ResolutionUnit, Tag};
+    let mut out = std::io::Cursor::new(Vec::new());
+    let mut enc = TiffEncoder::new_big(&mut out).unwrap();
+    let mut copy = enc.new_image::<RGB8>(1, 1).unwrap();
+    copy.encoder().write_tag(Tag::NewSubfileType, 1u32).unwrap();
+    copy.encoder().write_tag(Tag::Orientation, 3u16).unwrap();
+    copy.resolution(ResolutionUnit::Inch, Rational { n: 72, d: 1 });
+    copy.write_data(&[9, 9, 9]).unwrap();
+    let mut full = enc.new_image::<RGB8>(3, 1).unwrap();
+    full.encoder().write_tag(Tag::Orientation, 8u16).unwrap();
+    full.resolution(ResolutionUnit::Inch, Rational { n: 300, d: 1 });
+    full.write_data(&[255, 0, 0, 0, 255, 0, 0, 0, 255]).unwrap();
+    let img = raster_image(&out.into_inner()).unwrap();
+    assert_eq!((img.width, img.height, img.ppi), (1, 3, Some((300.0, 300.0))));
+    let rgb = image::load_from_memory(&img.blob.bytes).unwrap().to_rgb8().into_raw();
+    assert_eq!(rgb, [0, 0, 255, 0, 255, 0, 255, 0, 0], "a quarter turn counterclockwise");
+}
+
+/// A CMYK TIFF written again as the full image after a reduced copy keeps that image's clipping
+/// path, not the copy's, and turns it the way that image's orientation turns its pixels.
+#[test]
+fn a_cmyk_tiff_after_a_reduced_copy_keeps_its_clipping_path() {
+    use tiff::encoder::{TiffEncoder, colortype::CMYK8};
+    use tiff::tags::Tag;
+    let clip = |x: f64| craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, x, 1.0));
+    let marker = |x: f64| format!("VectorCraft clip\n{}", serde_json::to_string(&clip(x)).unwrap());
+    let open = |orientation: u16| {
+        let mut out = std::io::Cursor::new(Vec::new());
+        let mut enc = TiffEncoder::new(&mut out).unwrap();
+        let mut copy = enc.new_image::<CMYK8>(1, 1).unwrap();
+        copy.encoder().write_tag(Tag::NewSubfileType, 1u32).unwrap();
+        copy.encoder().write_tag(Tag::ImageDescription, marker(1.0).as_str()).unwrap();
+        copy.write_data(&[0, 200, 0, 0]).unwrap();
+        let mut full = enc.new_image::<CMYK8>(3, 1).unwrap();
+        full.encoder().write_tag(Tag::ImageDescription, marker(2.0).as_str()).unwrap();
+        full.encoder().write_tag(Tag::Orientation, orientation).unwrap();
+        full.write_data(&[10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]).unwrap();
+        raster_image(&out.into_inner()).unwrap()
+    };
+    let img = open(1);
+    assert_eq!((img.width, img.height), (3, 1));
+    assert!(img.blob.is_cmyk(), "its inks are kept");
+    assert_eq!(img.clip, Some((clip(2.0), craft_geom::FillRule::EvenOdd)));
+    // A quarter turn counterclockwise puts the first pixel at the bottom.
+    let img = open(8);
+    assert_eq!((img.width, img.height), (1, 3));
+    assert!(img.blob.is_cmyk(), "its inks are kept");
+    let (path, rule) = img.clip.expect("its clipping path is kept");
+    assert_eq!((path.bounds(), rule), (Some(craft_geom::Rect::new(0.0, 1.0, 1.0, 3.0)), craft_geom::FillRule::EvenOdd));
 }
 
 /// A 16-bit RGB TIFF whose samples need more than the allowance (6 bytes a pixel), though its RGBA
@@ -556,6 +636,7 @@ fn export_extensions_name_every_writable_format() {
             "plt",
             "tga",
             "psd",
+            "jxl",
             "cmx",
             "pct",
             "dwg"
@@ -595,6 +676,7 @@ fn formats_query_lists_readers_writers_and_options() {
             "hpgl",
             "tga",
             "psd",
+            "jxl",
             "cmx",
             "pict",
             "dwg"
@@ -1229,6 +1311,35 @@ fn a_background_save_keeps_a_document_with_an_unchanged_preview_clean() {
     assert_eq!(written.metadata.modified, Some(2_000_000_100));
     assert_eq!(st.doc.metadata, written.metadata);
     assert!(std::sync::Arc::ptr_eq(&st.doc, &st.interaction.as_ref().unwrap().doc));
+}
+
+/// The snapshot a save writes under a dialog's preview is not the drawing on show, so font names
+/// still as the file gave them are looked up in it too. The preview stays.
+#[test]
+fn a_save_during_a_dialog_preview_writes_the_names_of_fonts_still_to_be_looked_up() {
+    const AS_IN_THE_FILE: &str = "SourceSans3-Regular";
+    let dir = vectorcraft_testkit::TempDir::new("preview-font-names");
+    let path = dir.join("type.vectorcraft");
+    let (family, _) = vectorcraft_text::FontDb::global().by_postscript_name(AS_IN_THE_FILE).expect("the bundled font");
+    assert_ne!(family, AS_IN_THE_FILE);
+    let mut s = session(200.0, 100.0, 1);
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let style = vectorcraft_doc::CharStyle { font_family: AS_IN_THE_FILE.into(), ..Default::default() };
+    doc.unresolved_fonts = [(AS_IN_THE_FILE.into(), style.font_style.clone())].into();
+    let (layer, id) = (doc.layers[0].id, doc.alloc_id());
+    let text = vectorcraft_doc::TextObject::point((20.0, 60.0).into(), "Words", style);
+    doc.insert(Some(layer), usize::MAX, vectorcraft_doc::Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+    s.begin_interaction("Fill Color").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+
+    let params = json!({"path": path.to_string_lossy(), "pdfCompatible": false});
+    let plan = save_plan(&s, SaveMode::SaveAs, &params).unwrap();
+    save_job(&mut s, plan).unwrap().write_streamed(&mut |p, fill| super::write_file_with(p, fill)).unwrap();
+
+    let written = vectorcraft_format::load(&std::fs::read(&path).unwrap()).unwrap();
+    let Some(NodeKind::Text(text)) = written.node(id).map(|n| &n.kind) else { panic!("the type is written") };
+    assert_eq!(text.runs[0].style.font_family, family);
+    assert!(s.in_interaction());
 }
 
 /// #4284: a photo whose EXIF orientation says the camera was turned places upright: its pixels

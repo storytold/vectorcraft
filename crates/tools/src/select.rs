@@ -42,18 +42,18 @@
 //! one, leaves that object out of the edit (`select.globalEditExclude`).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::{
     Hit, HitKind, HitOptions, compound_part_hit, drawn_document, drawn_object, drawn_transform, hit_test, hit_test_in_unfilled_interiors,
-    hit_test_noting_unfilled_interiors, hit_test_with_unfilled_interior_origin, leaves_at, marquee_in_view, painted_stroke_hit, placed_within,
-    selected_hidden_at,
+    hit_test_noting_unfilled_interiors, hit_test_with_unfilled_interior_origin, leaves_at, marquee_in_view, outermost, painted_stroke_hit,
+    placed_within, selected_hidden_at,
 };
 use vectorcraft_doc::objects_on_path::is_objects_on_path;
 use vectorcraft_doc::{Node, NodeId, NodeKind, OrientedBox, Scaling, Selection};
-use vectorcraft_effects::preview::{Measure, bounds_in_with, bounds_of_with, oriented_bounds_with};
+use vectorcraft_effects::preview::{Measure, bounds_in_with, bounds_of_with, box_bounds_with, placed_image_areas};
 
 use crate::bbox::{Handle, in_rotate_zone, move_delta, rotate_for_drag_ticked, scale_for_drag, slide_along};
 use crate::blendwidget::{self, BlendWidgetDrag};
@@ -469,7 +469,7 @@ impl MoveSnap {
         let for_move = if grip == Grip::Point && !lands { Targets::for_move } else { Targets::for_move_by_anchor };
         let points =
             |exclude: &[NodeId]| if cx.grid_overrides_snap_targets() { None } else { Targets::snap_to_point(cx, exclude).map(ShownTargets::new) };
-        let measured = |by: Measure| guides.then(|| bounds_of_with(&shown_selection(cx.doc, cx.selection), &cx.selection.objects, by)).flatten();
+        let measured = |by: Measure| guides.then(|| bounds_of_with(&shown_selection(cx.doc, cx.selection), &measurement_ids(cx), by)).flatten();
         let edges = measured(Measure::default());
         Self {
             bounds: selection_bounds(cx),
@@ -953,13 +953,13 @@ impl KeptArt {
 
 /// What a measurement or a hit depends on besides the document as it is: the fonts, hyphenation
 /// exceptions, plug-ins and stroke trimming ([`vectorcraft_doc::hit::live_inputs`]), and the placed
-/// files read ([`vectorcraft_doc::placed_document::reads_revision`]).
+/// files read and allowed to be read ([`vectorcraft_doc::placed_document::reads_state`]).
 pub(crate) fn outside_inputs() -> (u64, u64) {
     #[cfg(test)]
     if let Some(held) = crate::testutil::HELD_OUTSIDE_INPUTS.get() {
         return held;
     }
-    (vectorcraft_doc::hit::live_inputs(), vectorcraft_doc::placed_document::reads_revision())
+    (vectorcraft_doc::hit::live_inputs(), vectorcraft_doc::placed_document::reads_state())
 }
 
 /// The measurements for one key; a slot holds `None` until it is measured.
@@ -969,6 +969,8 @@ struct Measured {
     outside: (u64, u64),
     objects: Vec<NodeId>,
     measure: vectorcraft_effects::preview::Measure,
+    /// [`ToolContext::square_box`].
+    square_box: bool,
     bounds: Option<Option<Rect>>,
     oriented: Option<Option<OrientedBox>>,
     /// [`stored_selection_box`].
@@ -1106,6 +1108,7 @@ impl Measured {
         self.revision == cx.revision
             && self.outside == outside_inputs()
             && self.measure == cx.bounds_measure()
+            && self.square_box == cx.square_box
             && self.objects == cx.selection.objects
     }
 }
@@ -1137,6 +1140,7 @@ impl PreviewMemo {
             outside: outside_inputs(),
             objects: cx.selection.objects.clone(),
             measure: cx.bounds_measure(),
+            square_box: cx.square_box,
             bounds: None,
             oriented: None,
             stored_oriented: None,
@@ -1255,22 +1259,29 @@ pub fn selection_bounds(cx: &ToolContext) -> Option<Rect> {
 }
 
 /// [`selection_bounds`] square to the selection's own angle: the bounding box the Selection tool
-/// shows and drags (rotated after a rotation).
+/// shows and drags (rotated after a rotation). With [`ToolContext::square_box`] it is square to the
+/// page.
 pub fn selection_box(cx: &ToolContext) -> Option<OrientedBox> {
-    remembered(cx, |m| &mut m.oriented, || oriented_bounds_with(&shown_selection(cx.doc, cx.selection), &measurement_ids(cx), cx.bounds_measure()))
+    let measure = || box_bounds_with(&shown_selection(cx.doc, cx.selection), &measurement_ids(cx), cx.bounds_measure(), cx.square_box);
+    remembered(cx, |m| &mut m.oriented, measure)
 }
 
-fn measurement_ids(cx: &ToolContext) -> Vec<NodeId> {
-    let mut ids = cx.selection.objects.clone();
-    if ids.len() > 1 {
-        let selected: HashSet<_> = ids.iter().copied().collect();
-        let paths = cx.doc.index_paths(ids.iter().copied());
-        ids.retain(|id| {
-            let ancestors = paths.get(id).and_then(|path| cx.doc.ancestry_at(path)).unwrap_or_default();
-            !ancestors.iter().take_while(|ancestor| *ancestor != id).any(|ancestor| selected.contains(ancestor))
-        });
+/// The params of the `object.setBounds` that gives [`selection_box`] the size of `rect`, a box in
+/// its frame, with its reference point `reference` kept in place. With [`ToolContext::square_box`],
+/// objects that keep an angle are sized on the page. A preview runs on the document as the drag
+/// began, so the angle the objects had there decides: a preview can change that of some of them.
+pub(crate) fn box_size_params(cx: &ToolContext, rect: Rect, reference: usize) -> Value {
+    let mut params = json!({ "width": rect.width(), "height": rect.height(), "reference": reference, "copy": false });
+    let began = cx.interaction_doc.unwrap_or(cx.doc);
+    if cx.square_box && shown_selection(began, cx.selection).bbox_angle(&outermost(began, &cx.selection.objects)) != 0.0 {
+        params["basis"] = json!("page");
     }
-    ids
+    params
+}
+
+/// The selected objects that are not inside another one, which measures them ([`outermost`]).
+pub(crate) fn measurement_ids(cx: &ToolContext) -> Vec<NodeId> {
+    outermost(cx.doc, &cx.selection.objects)
 }
 
 /// The width and height of [`selection_box`], in its frame `angle`, after `object.transform` scales
@@ -1298,7 +1309,7 @@ pub(crate) fn scaled_box_size(cx: &ToolContext, angle: f64, k: f64) -> Option<[f
 /// [`selection_box`] where the selection is stored, also for a key that a blend turns: the frame of
 /// the on-canvas controls of a repeat, whose drags change the repeat in stored coordinates.
 pub fn stored_selection_box(cx: &ToolContext) -> Option<OrientedBox> {
-    remembered(cx, |m| &mut m.stored_oriented, || oriented_bounds_with(cx.doc, &cx.selection.objects, cx.bounds_measure()))
+    remembered(cx, |m| &mut m.stored_oriented, || box_bounds_with(cx.doc, &cx.selection.objects, cx.bounds_measure(), cx.square_box))
 }
 
 /// The bounds a hit test can find the objects in that a click selects for the selected art
@@ -1687,7 +1698,10 @@ fn over_raster_margin(cx: &ToolContext, p: Point) -> bool {
 }
 
 fn over_raster_margin_with(cx: &ToolContext, p: Point, mut measure: impl FnMut(&Node) -> Option<Rect>) -> bool {
-    over_raster_margin_with_evaluator(cx, p, &mut measure, |n| vectorcraft_effects::evaluate_container(Some(cx.doc), n))
+    let symbols = cx.doc.symbol_boxes();
+    // A Rasterize image that Transform effects place is over the pointer where they put it.
+    let evaluate = |n: &Node| vectorcraft_effects::drawn_container(Some(cx.doc), n).or_else(|| placed_image_areas(&symbols, n));
+    over_raster_margin_with_evaluator(cx, p, &mut measure, evaluate)
 }
 
 fn over_raster_margin_with_evaluator(
@@ -1818,7 +1832,7 @@ fn raster_coverage(
             && let Some(children) = n.children()
         {
             let clipped = !n.clips()
-                || children.first().and_then(|c| vectorcraft_effects::clip_outline(c)).is_some_and(|(bp, rule)| {
+                || n.clipping_path().and_then(|c| vectorcraft_effects::clip_outline(c)).is_some_and(|(bp, rule)| {
                     let w = bp.winding(p);
                     match rule {
                         craft_geom::FillRule::NonZero => w != 0,
@@ -1942,7 +1956,11 @@ fn raster_margin_walk(
             || n.appearance.items.iter().any(|i| vectorcraft_effects::has_geometry(i.effects())))
             && let Some(art) = evaluate(n)
         {
-            return walk(cx, &art, p, need_source, measure, evaluate);
+            let (painted, over) = walk(cx, &art, p, need_source, measure, evaluate);
+            // As for an object that no effect moves, only what is painted outside its own art is margin.
+            let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+            let over = over && (container || !measure(n, None).is_some_and(|b| b.contains(p)));
+            return (painted, over);
         }
         let effects = |e: &[vectorcraft_doc::Effect]| {
             vectorcraft_effects::raster_effects_of(e, n.id.0)
@@ -1998,7 +2016,7 @@ fn raster_margin_walk(
         // Clip the source before the outer stack can cast a shadow from hidden child effects.
         if n.clips() {
             use craft_geom::kurbo::Shape;
-            let clip = n.children().and_then(|c| c.first()).and_then(|c| vectorcraft_effects::clip_outline(c)).map(|(path, _)| path.bounding_box());
+            let clip = n.clipping_path().and_then(|c| vectorcraft_effects::clip_outline(c)).map(|(path, _)| path.bounding_box());
             children = children.into_iter().filter_map(|b| clip.map(|clip| b.intersect(clip)).filter(|b| !b.is_zero_area())).collect();
         }
         for region in children {
@@ -2682,7 +2700,7 @@ impl Tool for SelectionTool {
                 let [sx, _, _, sy, _, _] = a.as_coeffs();
                 let (cmd, mut params) = if !ev.backquote && cx.preview_bounds && cx.selection.anchors.is_empty() && sx > 0.0 && sy > 0.0 {
                     let reference = if m.alt { 4 } else { handle.opposite().reference() };
-                    ("object.setBounds", json!({ "width": nr.width(), "height": nr.height(), "reference": reference, "copy": false }))
+                    ("object.setBounds", box_size_params(cx, nr, reference))
                 } else {
                     ("object.transform", json!({ "matrix": matrix_json(bx.conjugate(a)), "copy": false }))
                 };
@@ -3433,10 +3451,10 @@ pub(crate) fn is_threadable(n: &vectorcraft_doc::Node) -> bool {
     n.extras().perspective.is_none() && matches!(&n.kind, vectorcraft_doc::NodeKind::Text(t) if !matches!(t.kind, vectorcraft_doc::TextKind::Point))
 }
 
-/// Does a double-click or the Control bar's Isolate Selected Object button isolate an object of
-/// this kind? A group, a compound path or a single path, image, mesh or placed file does. Blends,
-/// envelopes, repeats and symbol instances do not; they have editing modes of their own (a
-/// repeat's is isolation of the repeat itself, to edit its source art).
+/// Object kinds isolated by the Control bar's Isolate Selected Object button and the Selection
+/// tool's general double-click handler. Live blends and repeats enter isolation through the
+/// tool's separate live-object handler. Envelopes and symbol instances have their own editing
+/// modes.
 pub fn isolates(kind: &vectorcraft_doc::NodeKind) -> bool {
     use vectorcraft_doc::NodeKind as K;
     matches!(kind, K::Group { .. } | K::Compound { .. } | K::Path { .. } | K::Image(_) | K::Mesh(_) | K::PlacedDocument(_))
@@ -3586,10 +3604,10 @@ impl SelectionTool {
             if cx.doc.node(top).is_some_and(|n| matches!(n.kind, vectorcraft_doc::NodeKind::SymbolInstance { .. })) {
                 return if cx.doc.symbol_edit.is_some() { vec![] } else { vec![Action::Exec("symbol.edit".into(), json!({ "id": top.0 }))] };
             }
-            // A repeat: its source art is edited in isolation mode, where the repeat follows each
-            // edit (#5054), as the reference app's Repeat does.
+            // A blend's keys (#6618) and a repeat's source art (#5054) are edited in isolation
+            // mode, exposing their existing source objects for selection and editing.
             if cx.double_click_isolate
-                && cx.doc.node(top).is_some_and(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Repeat(_)))
+                && cx.doc.node(top).is_some_and(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Blend { .. } | vectorcraft_doc::NodeKind::Repeat(_)))
                 && cx.isolation != Some(top)
             {
                 return vec![Action::Exec("object.isolate".into(), json!({ "id": top.0 }))];

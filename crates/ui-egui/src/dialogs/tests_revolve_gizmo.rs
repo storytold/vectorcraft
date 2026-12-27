@@ -1,29 +1,13 @@
 //! Pointer gestures drive the real gizmo through the 3D dialog's host: the canvas frame runs `revolve_gizmo::show`,
 //! the dialog's pump previews the fields, and Escape is the edit stream's cancel.
+
 use super::*;
 use crate::dialogs::three_d::tests_support::ThreeD;
-use craft::ui::dialog::{HeldOk, StackDialog};
 use egui::{Event, Key, Modifiers, PointerButton};
 use serde_json::Value;
-use vectorcraft_effects::EXTRUDE;
 use vectorcraft_engine::Session;
 
-/// The dialog of `effect` over what `build` makes in a new document, its Preview `on`.
-fn dialog(effect: &str, build: &[(&str, Value)], on: bool) -> ThreeD {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width":300,"height":300})).unwrap();
-    for (id, p) in build {
-        app.run(id, p.clone()).unwrap();
-    }
-    let mut h = ThreeD::new(app);
-    // The first frames give the app its window and lay the canvas out.
-    h.settle();
-    h.open(json!({"effect": effect, "item": null}));
-    if !on {
-        h.set("preview", json!(false));
-    }
-    h
-}
+include!("../tests/support/dialogs/revolve_gizmo/tests.rs");
 
 /// The stroke the gizmo tests turn.
 fn revolve() -> ThreeD {
@@ -37,17 +21,6 @@ fn button(pos: Pos2, pressed: bool, modifiers: Modifiers) -> Event {
 
 fn value(h: &ThreeD, key: &str) -> f64 {
     h.fields().number(key).unwrap_or(0.0)
-}
-
-fn is_open(h: &ThreeD) -> bool {
-    h.app().three_d_dialog.is_some()
-}
-
-fn refused(h: &ThreeD) -> Option<String> {
-    match three_d::with_fields(&mut h.app(), |d| d.held_state()).flatten() {
-        Some(HeldOk::Refused(reason)) => Some(reason.as_str().to_owned()),
-        _ => None,
-    }
 }
 
 fn geometry(h: &ThreeD) -> Geometry {
@@ -108,11 +81,6 @@ fn stored(h: &ThreeD, key: &str) -> Value {
     let app = h.app();
     let state = app.session.active().unwrap();
     state.doc.node(state.selection.objects[0]).unwrap().appearance.effects[0].params[key].clone()
-}
-
-fn an_image() -> Vec<(&'static str, Value)> {
-    let data = vectorcraft_format::base64_encode(&crate::tests_sysclip::blue_png());
-    vec![("file.place", json!({"name": "blue.png", "dataBase64": data, "link": false, "at": [150, 150]}))]
 }
 
 #[test]
@@ -283,42 +251,4 @@ fn selected_light_gizmo_edits_only_that_light_and_escape_restores_the_list() {
     escape(&mut h);
     release(&mut h, p + vec2(80.0, 0.0), Modifiers::NONE);
     assert_eq!(h.fields().list("lights").unwrap().into_owned(), before);
-}
-
-/// #6140: on an object a 3D effect can't take, the dialog says why, and OK, which could only fail, is off.
-#[test]
-fn a_refused_3d_effect_says_why_and_turns_ok_off() {
-    let mut h = dialog(EXTRUDE, &an_image(), true);
-    let reason = refused(&h).expect("the dialog is refused");
-    assert!(!reason.is_empty());
-    assert!(!reason.contains("effect.apply"), "the reason is written without the command's id");
-    h.fixture.key(Key::Enter, Modifiers::NONE);
-    h.settle();
-    assert!(is_open(&h));
-}
-
-/// With Preview off, nothing has previewed the effect: the pump still finds the refusal, and trying it leaves no
-/// preview open.
-#[test]
-fn a_refused_3d_effect_is_found_with_preview_off() {
-    let h = dialog(EXTRUDE, &an_image(), false);
-    assert!(refused(&h).is_some());
-    assert!(!h.app().session.in_interaction());
-}
-
-/// With Preview off, trying changed values waits for another interaction to end: trying them during one would
-/// replace its preview and cancel it.
-#[test]
-fn a_3d_effect_with_preview_off_leaves_another_interaction_alone() {
-    let mut h = dialog(EXTRUDE, &an_image(), false);
-    assert!(refused(&h).is_some());
-    h.app().session.begin_interaction("Drag").unwrap();
-    // A changed value ends the refusal of the values before it.
-    h.set("depth", json!(80.0));
-    assert!(h.app().session.in_interaction(), "the other interaction goes on");
-    assert!(refused(&h).is_none(), "nothing has tried the changed values yet");
-    h.app().session.cancel_interaction().unwrap();
-    h.settle();
-    assert!(refused(&h).is_some());
-    assert!(!h.app().session.in_interaction());
 }

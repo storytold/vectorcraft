@@ -2,13 +2,17 @@ use std::collections::HashMap;
 
 use vectorcraft_color::Swatch;
 use vectorcraft_color::cms::{Cms, CmykLut, IccProfile, Intent, Model, lab};
-use vectorcraft_doc::cmyk::Inks;
+use vectorcraft_doc::cmyk::{Inks, TooLarge};
+use vectorcraft_doc::text::{MAX_TAKEN_WRAP, wrap_outline_units};
 use vectorcraft_doc::{ImageBlob, ImageObject, WidthProfile, source_icc};
+pub(crate) use vectorcraft_flatten::art::is_trace_group;
 
+use super::trace_enlarge::{EnlargeOutcome, TraceEnlarger, trace_enlarged};
 use super::{
     Appearance, AppearanceItem, Arc, Beside, Color, Document, EngineError, LineCap, LineJoin, LiveShape, Node, NodeId, NodeKind, Paint, Point, Rect,
     Result, Session, StrokeLayer, TRACE_NAME, TraceView, Value, bad, fill_only, ids_json, json, root_ids, shape_node, str_param, switch_or, tr,
 };
+use crate::cmd::textwrap_results::{WRAPS_DROPPED, warn_dropped};
 
 #[cfg(test)]
 thread_local! {
@@ -22,14 +26,6 @@ thread_local! {
     static SHOWN_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TRACED_SEPARATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TRACES_ON_THIS_THREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-// ---------- Image Trace ----------
-
-pub(crate) fn is_trace_group(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Group { clip: false, .. })
-        && n.name.as_deref() == Some(TRACE_NAME)
-        && n.children().is_some_and(|c| c.first().is_some_and(|i| matches!(i.kind, NodeKind::Image(_))))
 }
 
 /// Whether object `id` of `d` is the source image an Image Trace object keeps as its first child.
@@ -120,6 +116,12 @@ impl TracePresetChanges {
     pub(crate) fn replaced(&mut self) {
         self.revision += 1;
     }
+
+    /// Drop the records of the changes made after `revision`, which were taken back. The revision
+    /// itself never goes down.
+    pub(crate) fn forget_since(&mut self, revision: u64) {
+        self.changes.retain(|c| c.revision <= revision);
+    }
 }
 
 impl Session {
@@ -128,26 +130,23 @@ impl Session {
     /// canvas dimension limit, display sRGB through the gray or RGB profile of an image that
     /// embeds one ([`TaggedSource`]), decoded RGB
     /// otherwise. A trace group samples its source image. Transparent pixels and coordinates that
-    /// are not finite have no sample.
+    /// are not finite have no sample, and neither does a CMYK image whose inks there isn't enough
+    /// memory for ([`Self::try_trace_ignore_sample`]).
     pub fn trace_ignore_sample(&self, id: NodeId, pixel: Point) -> Option<[u8; 3]> {
-        if !pixel.is_finite() {
-            return None;
-        }
-        let d = &self.active()?.doc;
-        let node = d.node(id)?;
-        let node = if is_trace_group(node) { node.children()?.first()? } else { node };
-        let NodeKind::Image(image) = &node.kind else { return None };
-        let blob = d.images.get(&image.key)?;
-        let object = (image.width, image.height);
-        let (mut sample, icc, model) = blob.sample_object_with_profile(pixel.x, pixel.y, object, 1)?;
-        if sample[3] == 0 {
-            return None;
-        }
+        self.try_trace_ignore_sample(id, pixel).ok().flatten()
+    }
+
+    /// [`Self::trace_ignore_sample`], with an error when there isn't enough memory for the inks of a
+    /// CMYK image: its decoded RGB is not what is traced.
+    pub fn try_trace_ignore_sample(&self, id: NodeId, pixel: Point) -> std::result::Result<Option<[u8; 3]>, TooLarge> {
+        let Some((d, node, blob, object)) = self.trace_source_image(id) else { return Ok(None) };
+        let decoded = if pixel.is_finite() { blob.sample_object_with_profile(pixel.x, pixel.y, object, 1) } else { None };
+        let Some((mut sample, icc, model)) = decoded.filter(|(sample, ..)| sample[3] != 0) else { return Ok(None) };
         if cmyk_canvas_size(blob)
-            && let Some(inks) = blob.sample_straight_cmyk_object(pixel.x, pixel.y, object, 1)
+            && let Some(inks) = blob.sample_straight_cmyk_object(pixel.x, pixel.y, object, 1)?
         {
             let source = CmykSource::new(d, node, blob, false);
-            return Some(source.sample_shown(inks));
+            return Ok(Some(source.sample_shown(inks)));
         }
         let gray = model == vectorcraft_color::cms::ProfileKind::Gray;
         if !blob.is_cmyk()
@@ -157,7 +156,17 @@ impl Session {
             let _converted = source_icc::rgba_in_srgb(std::slice::from_mut(&mut sample), &profile, gray, &mut source_icc::Scratch::default());
         }
         let [r, g, b, _] = sample;
-        Some([r, g, b])
+        Ok(Some([r, g, b]))
+    }
+
+    /// The image that image or trace group `id` of the active document traces: the document, the
+    /// image object, its file and its size in pixels.
+    fn trace_source_image(&self, id: NodeId) -> Option<(&Document, &Node, &ImageBlob, (u32, u32))> {
+        let d: &Document = &self.active()?.doc;
+        let node = d.node(id)?;
+        let node: &Node = if is_trace_group(node) { node.children()?.first()? } else { node };
+        let NodeKind::Image(image) = &node.kind else { return None };
+        Some((d, node, d.images.get(&image.key)?, (image.width, image.height)))
     }
 
     /// A number that grows each time the saved tracing presets change: saved, renamed or deleted
@@ -457,6 +466,8 @@ fn trace_params(s: &Session, c: &str, p: &Value) -> Result<tr::TraceParams> {
         Some(over) => {
             let mut v = serde_json::to_value(&base).map_err(|e| EngineError::Other(e.to_string()))?;
             let (Some(o), Some(src)) = (v.as_object_mut(), over.as_object()) else { return Err(bad(c, "params must be an object")) };
+            // (Settings that say nothing about AI Enlarge are written without it.)
+            o.entry("enlarge").or_insert(Value::Null);
             // A key that isn't one of the settings is an error, with the nearest setting.
             if let Some(key) = src.keys().find(|k| !o.contains_key(k.as_str())) {
                 return Err(crate::cmd::params::unknown(c, key, &o.keys().map(String::as_str).collect::<Vec<_>>()));
@@ -1014,11 +1025,10 @@ struct CmykSource {
     /// Loaded-profile revision, so reloading a profile invalidates otherwise equal settings.
     profiles_generation: u64,
     /// The image object shows its inks through the CMYK profile its file embeds
-    /// ([`vectorcraft_doc::NodeExtras::embedded_profile`]).
+    /// ([`vectorcraft_doc::NodeExtras::embedded_profile`]), in an RGB document.
     embedded: bool,
-    /// The document is CMYK and the trace is in Color mode. When `shown_cms` selects the
-    /// document's CMYK profile, each traced color can keep the image's own closest shown inks
-    /// ([`nearest_inks`]).
+    /// The document is CMYK and the trace is in Color mode: each traced color can keep the image's
+    /// own closest shown inks ([`nearest_inks`]).
     keep_inks: bool,
 }
 
@@ -1030,7 +1040,10 @@ fn cmyk_canvas_size(blob: &ImageBlob) -> bool {
 impl CmykSource {
     /// An image's CMYK trace settings, shared by tracing and Ignore Color sampling.
     fn new(d: &Document, node: &Node, blob: &ImageBlob, keep_inks: bool) -> Self {
-        Self::with_cms(node, blob, keep_inks, || crate::cmd::colormgmt::doc_cms(d))
+        let mut source = Self::with_cms(node, blob, keep_inks, || crate::cmd::colormgmt::doc_cms(d));
+        // The canvas shows every image's inks through a CMYK document's own profile.
+        source.embedded = source.embedded && d.color_mode != vectorcraft_doc::ColorMode::Cmyk;
+        source
     }
 
     /// Capture the profile revision before resolving a transform, so a replacement during
@@ -1397,9 +1410,10 @@ fn prepare(s: &Session, c: &str, p: &Value) -> Result<Prepared> {
     }
     let params_json = serde_json::to_value(&params).map_err(|e| EngineError::Other(e.to_string()))?;
     // The preset's name if the parameters are exactly that preset's or its enhanced version's (a
-    // saved preset's under its saved name), else "Custom".
+    // saved preset's under its saved name), else "Custom". AI Enlarge can be on or off with any preset.
     let named = str_param(p, "preset").unwrap_or("Default");
-    let is = |b: Option<tr::TraceParams>| b.and_then(|b| serde_json::to_value(&b).ok()).as_ref() == Some(&params_json);
+    let settings = tr::TraceParams { enlarge: None, ..params.clone() };
+    let is = |b: Option<tr::TraceParams>| b.is_some_and(|b| tr::TraceParams { enlarge: None, ..b } == settings);
     let saved = s.trace_preset(named).filter(|q| tr::preset(named).is_none() && is(Some(q.params.clone()))).map(|q| q.name.clone());
     let preset_label = match saved {
         Some(name) => name,
@@ -1468,6 +1482,8 @@ pub struct Traced {
     ink_cap: usize,
     /// Warnings from decoding the source, returned by Make even for a handed-in trace.
     warnings: Vec<String>,
+    /// What AI Enlarge did, when the settings asked for it.
+    enlarge: Option<EnlargeOutcome>,
 }
 
 impl Traced {
@@ -1480,26 +1496,57 @@ impl Traced {
     }
 }
 
-/// Decode the image bytes of `inputs` and trace them with `params`, telling `steps` how far it has
-/// got ([`tr::trace_watched`]); [`EngineError::Cancelled`] once `steps` answers `false`.
+/// [`trace_image`] with the limits every trace has, for the tests that look at what it traced.
+#[cfg(test)]
 fn trace_now(inputs: &TraceInputs, params: &tr::TraceParams, steps: &(dyn Fn(u64, u64) -> bool + Sync)) -> Result<Traced> {
-    trace_with_ink_cap(inputs, params, MAX_MATCH_INKS, steps)
+    trace_image(inputs, params, TraceLimits::ALL, None, steps)
 }
 
-/// Trace with at most `cap` distinct source inks retained for matching ([`trace_now`]).
+/// [`trace_now`] with at most `cap` distinct source inks retained for matching.
+#[cfg(test)]
 fn trace_with_ink_cap(inputs: &TraceInputs, params: &tr::TraceParams, cap: usize, steps: &(dyn Fn(u64, u64) -> bool + Sync)) -> Result<Traced> {
-    trace_with_limits(inputs, params, cap, tr::MAX_SOURCE_PIXELS, tr::MAX_PIXELS, steps)
+    trace_image(inputs, params, TraceLimits { inks: cap, ..TraceLimits::ALL }, None, steps)
 }
 
-/// Trace with CMYK source and fitted pixel limits, as [`tr::Raster::decode_to_fit`] uses for RGB.
+/// [`trace_now`] with other limits.
+#[cfg(test)]
 fn trace_with_limits(
     inputs: &TraceInputs,
     params: &tr::TraceParams,
-    cap: usize,
-    max_source: u64,
-    max_pixels: u64,
+    inks: usize,
+    source: u64,
+    fitted: u64,
     steps: &(dyn Fn(u64, u64) -> bool + Sync),
 ) -> Result<Traced> {
+    trace_image(inputs, params, TraceLimits { inks, source, fitted }, None, steps)
+}
+
+/// The most a trace reads and keeps of an image.
+#[derive(Clone, Copy)]
+struct TraceLimits {
+    /// Distinct source inks retained for matching.
+    inks: usize,
+    /// Pixels of a CMYK image that is read.
+    source: u64,
+    /// Pixels a CMYK image is fitted to, as [`tr::Raster::decode_to_fit`] fits RGB.
+    fitted: u64,
+}
+
+impl TraceLimits {
+    const ALL: Self = Self { inks: MAX_MATCH_INKS, source: tr::MAX_SOURCE_PIXELS, fitted: tr::MAX_PIXELS };
+}
+
+/// Decode the image bytes of `inputs` and trace them with `params`, telling `steps` how far it has
+/// got ([`tr::trace_watched`]); [`EngineError::Cancelled`] once `steps` answers `false`. With AI
+/// Enlarge, a small image is enlarged by `enlarger` first ([`trace_enlarged`]).
+fn trace_image(
+    inputs: &TraceInputs,
+    params: &tr::TraceParams,
+    limits: TraceLimits,
+    enlarger: Option<&dyn TraceEnlarger>,
+    steps: &(dyn Fn(u64, u64) -> bool + Sync),
+) -> Result<Traced> {
+    let TraceLimits { inks: cap, source: max_source, fitted: max_pixels } = limits;
     #[cfg(test)]
     TRACES_ON_THIS_THREAD.with(|n| n.set(n.get() + 1));
     // A CMYK image is traced as its inks show on the canvas ([`CmykSource::shown_cms`]), with the
@@ -1585,14 +1632,28 @@ fn trace_with_limits(
     if !steps(0, 0) {
         return Err(EngineError::Cancelled);
     }
-    let res = tr::trace_watched(&raster, &params, MAX_TRACE_ANCHORS, steps).map_err(|e| match e {
-        tr::TraceError::Cancelled => EngineError::Cancelled,
-        e => EngineError::Other(e.to_string()),
-    })?;
+    let enlarged = match params.enlarge {
+        Some(true) => {
+            let source = (inputs.image.width, inputs.image.height);
+            Some(trace_enlarged(&raster, source, &params, enlarger, MAX_TRACE_ANCHORS, steps)?)
+        }
+        _ => None,
+    };
+    let enlarge = enlarged.as_ref().map(|e| e.outcome);
+    warnings.extend(enlarged.as_ref().and_then(|e| e.warning).map(String::from));
+    let (size, params, res) = match enlarged.and_then(|e| e.trace) {
+        Some((size, scaled, res)) => (size, std::borrow::Cow::Owned(scaled), res),
+        None => {
+            let res = tr::trace_watched(&raster, &params, MAX_TRACE_ANCHORS, steps).map_err(|e| match e {
+                tr::TraceError::Cancelled => EngineError::Cancelled,
+                e => EngineError::Other(e.to_string()),
+            })?;
+            ((raster.width, raster.height), params, res)
+        }
+    };
     if !steps(0, 0) {
         return Err(EngineError::Cancelled);
     }
-    let size = (raster.width, raster.height);
     let outlined = seam_unit(inputs.image.xf, raster_xf(&inputs.image, size)).is_none();
     let seams = seams_within(&res, &params, size, MAX_TRACE_ANCHORS, outlined, steps)?;
     let inks = match &shown {
@@ -1601,7 +1662,7 @@ fn trace_with_limits(
     };
     let display = shown.is_some() || tagged_srgb;
     let swatches = params.swatches.clone();
-    Ok(Traced { inputs: inputs.clone(), raster: size, res, swatches, seams, inks, display, exceeded_ink_cap, ink_cap: cap, warnings })
+    Ok(Traced { inputs: inputs.clone(), raster: size, res, swatches, seams, inks, display, exceeded_ink_cap, ink_cap: cap, warnings, enlarge })
 }
 
 /// Pixel space of a `size` raster decoded from `img` → the image object's pixel space → document.
@@ -1818,6 +1879,21 @@ impl TraceRun {
         (self.prepared.inputs.image.width, self.prepared.inputs.image.height)
     }
 
+    /// The settings it traces with, complete: the preset's, with those in the params over them.
+    pub fn settings(&self) -> &Value {
+        &self.prepared.params_json
+    }
+
+    /// Whether AI Enlarge is on in its settings, the preset's included.
+    pub fn enlarge_on(&self) -> bool {
+        self.prepared.trace.enlarge == Some(true)
+    }
+
+    /// Whether AI Enlarge is on and takes this image with these settings.
+    pub fn enlarges(&self) -> bool {
+        self.enlarge_on() && self.prepared.trace.not_enlarged(self.image_size()).is_none()
+    }
+
     /// Does it still apply: would the command trace the same object, image, pixels and settings
     /// now, in the document it was prepared in, with no File › Revert since?
     pub fn current(&self, s: &Session) -> bool {
@@ -1833,9 +1909,15 @@ impl TraceRun {
 
     /// Decode and trace the image, telling `steps` how far it has got → what it traced, or why it
     /// failed or stopped ([`EngineError::Cancelled`] once `steps` answers `false`). It touches no
-    /// document, so it can run on any thread.
+    /// document, so it can run on any thread. An image that AI Enlarge would enlarge is traced as
+    /// it is ([`Self::run_enlarging`]).
     pub fn run(&self, steps: &(dyn Fn(u64, u64) -> bool + Sync)) -> Result<Traced> {
-        trace_now(&self.prepared.inputs, &self.prepared.trace, steps)
+        self.run_enlarging(None, steps)
+    }
+
+    /// [`Self::run`] with what enlarges the image when AI Enlarge is on.
+    pub fn run_enlarging(&self, enlarger: Option<&dyn TraceEnlarger>, steps: &(dyn Fn(u64, u64) -> bool + Sync)) -> Result<Traced> {
+        trace_image(&self.prepared.inputs, &self.prepared.trace, TraceLimits::ALL, enlarger, steps)
     }
 
     /// How many images this thread has decoded and traced so far.
@@ -1860,10 +1942,13 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
     // A trace handed in for these very inputs ([`TraceRun`]), else one made now. A script's trace
     // stops when the script is asked to stop.
     let stop = s.script_in_run.then(|| s.script_interrupt());
-    let Traced { raster, res, swatches, seams: seam_fills, inks, display, exceeded_ink_cap, ink_cap, mut warnings, .. } =
+    let Traced { raster, res, swatches, seams: seam_fills, inks, display, exceeded_ink_cap, ink_cap, mut warnings, enlarge, .. } =
         match s.trace_hand_off.take() {
             Some(traced) if traced.inputs == inputs => traced,
-            _ => trace_now(&inputs, &trace, &|_, _| stop.as_ref().is_none_or(|i| !i.is_set()))?,
+            _ => {
+                let go_on = |_: u64, _: u64| stop.as_ref().is_none_or(|i| !i.is_set());
+                trace_image(&inputs, &trace, TraceLimits::ALL, s.trace_enlarger.as_deref(), &go_on)?
+            }
         };
     let TraceInputs { target, image: img, .. } = inputs;
     warnings.extend(keep_warnings(&trace, &res));
@@ -1893,7 +1978,7 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
     if stop.as_ref().is_some_and(|i| i.is_set()) {
         return Err(EngineError::Cancelled);
     }
-    let id = s.edit(label, |d, sel| {
+    let (id, wrap_dropped) = s.edit(label, |d, sel| {
         let mut src = d.node(target).cloned().ok_or(EngineError::NoNode(target))?;
         let mut image = if is_trace_group(&src) {
             src.children()
@@ -2008,12 +2093,16 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
         // A tracing too large for the text wrap leaves it on the hidden image, for Release to give
         // back and for a smaller tracing of it to take.
         let wrapped = if src.extras().wrap.is_some() { &src } else { &image };
-        g.take_text_wrap(wrapped);
+        // Tracing again a tracing that is already without the options removes none of them.
+        let had_wrap = expand || src.extras().wrap.is_some();
+        let wrap_left = g.take_text_wrap(wrapped);
+        let wrap_dropped = wrap_left && had_wrap;
         if !expand
             && g.extras().wrap.is_none()
             && let Some(hidden) = g.children_mut().and_then(|c| c.first_mut())
         {
-            Arc::make_mut(hidden).take_text_wrap(wrapped);
+            // An image's outline is within the limit.
+            let _ = Arc::make_mut(hidden).take_text_wrap(wrapped);
         }
         // Tracing again keeps the tracing's note, tags and URL, including when expanding.
         // Without expansion, it also keeps the tracing's other object settings.
@@ -2041,10 +2130,15 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
                 "preset": preset_label, "params": params_json, "view": view.id(),
                 "info": { "paths": npaths, "anchors": anchors, "colors": colors }
             });
+            if let Some(outcome) = enlarge {
+                t["info"]["enlarge"] = json!(outcome.id());
+            }
             if let Some(split) = src.extras().trace.as_deref().and_then(|t| t.get("split")).filter(|v| !v.is_null()) {
                 t["split"] = split.clone();
             }
             g.extras_mut().trace = Some(Box::new(t));
+            // For Expand, which warns only about options that the limit left on the hidden image.
+            g.set_trace_wrap_left(wrap_left);
             // Records the objects this trace made: every object in the tracing.
             let mut made = vec![];
             g.walk(&mut |n| made.push(n.id));
@@ -2054,8 +2148,11 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
         d.remove(target)?;
         d.insert(par, idx, g)?;
         sel.set([gid]);
-        Ok(gid)
+        Ok((gid, wrap_dropped))
     })?;
+    if wrap_dropped {
+        warnings.push(WRAPS_DROPPED.into());
+    }
     if exceeded_ink_cap && !converted.borrow().is_empty() {
         let mut limit = ink_cap.to_string();
         for at in (1..limit.len()).rev().skip(2).step_by(3) {
@@ -2066,7 +2163,11 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
              rather than taken from the image's own inks."
         ));
     }
-    Ok(json!({ "id": id.0, "paths": npaths, "anchors": anchors, "colors": colors, "warnings": warnings }))
+    let mut reply = json!({ "id": id.0, "paths": npaths, "anchors": anchors, "colors": colors, "warnings": warnings });
+    if let Some(outcome) = enlarge {
+        reply["enlarge"] = json!(outcome.id());
+    }
+    Ok(reply)
 }
 
 /// The part of the convex polygon `poly` inside `r`, as a polygon with at most four more corners
@@ -2192,14 +2293,15 @@ pub(super) fn trace_set_view(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn trace_release(s: &mut Session, p: &Value) -> Result<Value> {
     let targets = trace_targets(s, p)?;
-    let ids = s.edit("Release Image Trace", |d, sel| {
+    let ids = s.edit_keeping_template_sources("Release Image Trace", &targets, |d, sel| {
         let mut out = vec![];
         let mut released = Beside::replacing(d, &targets);
         for g in &targets {
             let n = d.node(*g).cloned().ok_or(EngineError::NoNode(*g))?;
             let mut img = (**n.children().and_then(|c| c.first()).ok_or(EngineError::NoNode(*g))?).clone();
             img.visible = true;
-            img.take_text_wrap(&n);
+            // An image's outline is within the limit.
+            let _ = img.take_text_wrap(&n);
             out.push(img.id);
             released.put(d, *g, vec![img])?;
         }
@@ -2225,14 +2327,22 @@ pub(super) fn trace_expand(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(C, LIVE_PATHFINDER_BY_COLOR));
         }
     }
-    s.edit("Expand Image Trace", |d, sel| {
+    let wrap_dropped = s.edit_keeping_template_sources("Expand Image Trace", &targets, |d, sel| {
+        let mut wrap_dropped = false;
         for g in &targets {
             let n = d.node_mut(*g).ok_or(EngineError::NoNode(*g))?;
             n.name = None;
+            let wrap_left = n.trace_wrap_left();
             n.extras_mut().trace = None;
+            let has_wrap = n.extras().wrap.is_some();
             if let Some(ch) = n.children_mut() {
+                let source_has_wrap = ch.first().is_some_and(|c| c.extras().wrap.is_some());
                 let source = ch.first().map(|c| c.id);
                 ch.retain(|c| Some(c.id) != source);
+                // Warn about the options that the limit left on the source, also when the paths were
+                // simplified since, but not about ones the source was given later. A tracing that does
+                // not record which they are is measured.
+                wrap_dropped |= !has_wrap && source_has_wrap && wrap_left.unwrap_or_else(|| wrap_outline_units(n) > MAX_TAKEN_WRAP);
             }
             if by_color {
                 let items = d.node(*g).and_then(Node::children).cloned().unwrap_or_default();
@@ -2245,9 +2355,11 @@ pub(super) fn trace_expand(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         sel.set(targets.iter().copied());
-        Ok(())
+        Ok(wrap_dropped)
     })?;
-    Ok(json!({ "ids": ids_json(&targets) }))
+    let mut reply = json!({ "ids": ids_json(&targets) });
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 #[cfg(test)]
@@ -2669,9 +2781,10 @@ mod cmyk_tests {
         assert_eq!(source.key(Numbers::Decoded, &white), None);
     }
 
-    /// A sampled source region is omitted with either the document or embedded CMYK profile.
+    /// A sampled source region is omitted with either the document's CMYK profile, in a CMYK
+    /// document, or the embedded one, in an RGB document.
     fn ignored_sample(embedded: bool) {
-        let mut s = session(true);
+        let mut s = session(!embedded);
         let icc = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::FOGRA52_CMYK).unwrap();
         let inks = three_inks().cmyk().unwrap();
         let blob = ImageBlob::cmyk_tiff_with_icc(&inks, Some(&icc)).unwrap();
@@ -2748,6 +2861,21 @@ mod cmyk_tests {
         assert_eq!(s.trace_ignore_sample(id, Point::new(3.0, 0.0)), None);
     }
 
+    /// Without the memory for its inks, a CMYK image gives no Ignore Color, rather than the RGB its
+    /// decoder makes of the pixel.
+    #[test]
+    fn ignore_color_is_not_sampled_as_rgb_without_the_memory_for_the_inks() {
+        use vectorcraft_doc::cmyk::with_image_room;
+        let mut s = session(true);
+        let blob = ImageBlob::cmyk_tiff(&Inks::new(2, 1, vec![255, 0, 0, 0, 0, 255, 0, 0]).unwrap()).unwrap();
+        let id = place(&mut s, blob, 2, 1);
+        let shown = ShownInks::new(&crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc)).rgb8([255, 0, 0, 0]);
+        assert_eq!(with_image_room(7, || s.trace_ignore_sample(id, Point::new(0.0, 0.0))), None);
+        assert_eq!(with_image_room(7, || s.try_trace_ignore_sample(id, Point::new(0.0, 0.0))), Err(TooLarge));
+        assert_eq!(with_image_room(7, || s.try_trace_ignore_sample(id, Point::new(2.0, 0.0))), Ok(None), "outside the image");
+        assert_eq!(with_image_room(8, || s.trace_ignore_sample(id, Point::new(0.0, 0.0))), Some(shown));
+    }
+
     #[test]
     fn cmyk_alpha_survives_tracing_reduction_and_ink_matching() {
         for associated in [false, true] {
@@ -2774,7 +2902,8 @@ mod cmyk_tests {
             let blob = alpha_tiff(3, 1, associated, &[255, 0, 0, 0, 9, 0, 0, 0, 0, 128, 9, 128, 0, 0, 0, 255, 9, 255]);
             let (inks, alpha) = vectorcraft_doc::cmyk::extra_samples_tiff_inks(&blob.bytes).unwrap().unwrap();
             assert_eq!(inks.data[7], if associated { 255 } else { 128 }, "associated inks are straightened");
-            assert_eq!(blob.sample_straight_cmyk_object(1.0, 0.0, (3, 1), 1).unwrap(), inks.data[4..8], "sampling uses the same straight inks");
+            let sampled = blob.sample_straight_cmyk_object(1.0, 0.0, (3, 1), 1).unwrap().unwrap();
+            assert_eq!(sampled, inks.data[4..8], "sampling uses the same straight inks");
             let shown = ShownInks::new(&crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc));
             let sample_id = place(&mut s, blob, 3, 1);
             assert_eq!(s.trace_ignore_sample(sample_id, Point::new(1.0, 0.0)), Some(shown.rgb8(inks.data[4..8].try_into().unwrap())));
@@ -2857,7 +2986,7 @@ mod cmyk_tests {
         }
         for embedded in [false, true] {
             SAMPLED_INKS.with(|kept| *kept.borrow_mut() = None);
-            let mut s = session(true);
+            let mut s = session(!embedded);
             let inks = three_inks().cmyk().unwrap();
             let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
             let id = place(&mut s, ImageBlob::cmyk_tiff_with_icc(&inks, Some(&icc)).unwrap(), 40, 20);
@@ -3042,6 +3171,137 @@ mod cmyk_tests {
         assert!(warnings.iter().all(|w| retraced["warnings"].as_array().unwrap().contains(&json!(w))), "{retraced}");
     }
 
+    /// Making or expanding a tracing warns when its outline exceeds the limit and only the source
+    /// image holds the text wrap options.
+    #[test]
+    fn a_tracing_past_the_outline_limit_warns_about_its_text_wrap() {
+        let params = json!({"params": {"mode": "color", "palette": "limited", "colors": 3, "method": "overlapping"}});
+        for past in [false, true] {
+            for command in ["imageTrace.make", "imageTrace.makeAndExpand"] {
+                let mut s = session(true);
+                let id = place(&mut s, three_inks(), 40, 20);
+                s.edit("Wrap", |d, _| {
+                    d.node_mut(id).unwrap().extras_mut().wrap = Some(vectorcraft_doc::TextWrap::default());
+                    Ok(())
+                })
+                .unwrap();
+                let prepared = prepare(&s, command, &params).unwrap();
+                let mut traced = trace_now(&prepared.inputs, &prepared.trace, &|_, _| true).unwrap();
+                if past {
+                    let path = traced.res.paths[0].clone();
+                    let copies = vectorcraft_doc::text::MAX_TAKEN_WRAP / path.path.anchor_count() + 1;
+                    traced.res.paths = vec![path; copies];
+                    traced.res.parents.clear();
+                }
+                traced.hand_in(&mut s);
+                let made = s.execute(command, &params).unwrap();
+                let warned = made["warnings"].as_array().unwrap().iter().filter(|w| *w == WRAPS_DROPPED).count();
+                assert_eq!(warned, usize::from(past), "{command} {past}: {made}");
+                let wrap = |s: &Session| s.doc().unwrap().doc.node(NodeId(made["id"].as_u64().unwrap())).unwrap().extras().wrap;
+                assert_eq!(wrap(&s).is_none(), past, "{command} {past}");
+                if command == "imageTrace.make" {
+                    let expanded = s.execute("imageTrace.expand", &json!({})).unwrap();
+                    assert_eq!(expanded.get("warning").and_then(Value::as_str), past.then_some(WRAPS_DROPPED), "{past}");
+                    assert_eq!(wrap(&s).is_none(), past, "{past}: expanded");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn expanding_a_small_tracing_with_wrap_on_its_source_does_not_warn() {
+        let mut s = session(true);
+        let source = place(&mut s, three_inks(), 40, 20);
+        let params = json!({"params": {"mode": "color", "palette": "limited", "colors": 3, "method": "overlapping"}});
+        let made = s.execute("imageTrace.make", &params).unwrap();
+        let trace = made["id"].as_u64().unwrap();
+        s.execute("object.textWrap.make", &json!({"ids": [source.0]})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        assert!(d.node(source).unwrap().extras().wrap.is_some());
+        assert!(d.node(NodeId(trace)).unwrap().extras().wrap.is_none());
+
+        let expanded = s.execute("imageTrace.expand", &json!({"ids": [trace]})).unwrap();
+        assert!(expanded.get("warning").is_none(), "{expanded}");
+    }
+
+    /// Expanding a tracing past the outline limit warns about the options that the limit leaves on its
+    /// hidden image. It skips the warning when Make or Options sets replacement options on the image,
+    /// including when Release first clears wrap from the image or the tracing. It warns about those
+    /// too when tracing again leaves them on the image. Expand measures the outline when the tracing
+    /// has no record of what the limit leaves on the image.
+    #[test]
+    fn expanding_a_large_tracing_warns_only_about_the_wrap_the_limit_left() {
+        use vectorcraft_doc::{TextWrap, trace::TRACE_WRAP_LEFT};
+
+        // Traces the image or the tracing `id` into art past the limit, and gives the tracing's id.
+        let trace_past_limit = |s: &mut Session, id: u64| {
+            let params = json!({"ids": [id], "params": {"mode": "color", "palette": "limited", "colors": 3, "method": "overlapping"}});
+            let prepared = prepare(s, "imageTrace.make", &params).unwrap();
+            let mut traced = trace_now(&prepared.inputs, &prepared.trace, &|_, _| true).unwrap();
+            let path = traced.res.paths[0].clone();
+            let copies = MAX_TAKEN_WRAP / path.path.anchor_count() + 1;
+            traced.res.paths = vec![path; copies];
+            traced.res.parents.clear();
+            traced.hand_in(s);
+            s.execute("imageTrace.make", &params).unwrap()["id"].as_u64().unwrap()
+        };
+        let make = "object.textWrap.make";
+        let options = "object.textWrap.options";
+        let release = "object.textWrap.release";
+        let retrace = "imageTrace.make";
+        let replacement = TextWrap { offset: 12.0, ..TextWrap::default() };
+        // Whether the image has options before tracing, what sets the options after it (on the image or
+        // on the tracing), whether the tracing records what the limit left, and whether Expand warns.
+        for (before, steps, recorded, warns) in [
+            (true, vec![], true, true),
+            (true, vec![], false, true),
+            (false, vec![(make, true)], true, false),
+            (true, vec![(make, true)], true, false),
+            (true, vec![(options, true)], true, false),
+            (true, vec![(release, true), (make, true)], true, false),
+            (true, vec![(release, false), (make, true)], true, false),
+            (false, vec![(make, true), (retrace, false)], true, true),
+        ] {
+            let case = format!("before={before}, {steps:?}, recorded={recorded}");
+            let mut s = session(true);
+            let source = place(&mut s, three_inks(), 40, 20);
+            if before {
+                s.edit("Wrap", |d, _| {
+                    d.node_mut(source).unwrap().extras_mut().wrap = Some(TextWrap::default());
+                    Ok(())
+                })
+                .unwrap();
+            }
+            let mut trace = trace_past_limit(&mut s, source.0);
+            let expected = if steps.is_empty() { TextWrap::default() } else { replacement };
+            for (command, on_image) in steps {
+                if command == retrace {
+                    trace = trace_past_limit(&mut s, trace);
+                    continue;
+                }
+                let id = if on_image { source.0 } else { trace };
+                let params =
+                    if command == make || command == options { json!({"ids": [id], "offset": replacement.offset}) } else { json!({"ids": [id]}) };
+                s.execute(command, &params).unwrap();
+            }
+            if !recorded {
+                s.edit("Forget", |d, _| {
+                    d.node_mut(NodeId(trace)).unwrap().extras_mut().trace.as_deref_mut().unwrap().as_object_mut().unwrap().remove(TRACE_WRAP_LEFT);
+                    Ok(())
+                })
+                .unwrap();
+            }
+            let wraps = [NodeId(trace), source].map(|id| s.doc().unwrap().doc.node(id).unwrap().extras().wrap);
+            assert_eq!(wraps, [None, Some(expected)], "{case}: before Expand");
+
+            let expanded = s.execute("imageTrace.expand", &json!({"ids": [trace]})).unwrap();
+            assert_eq!(expanded.get("warning").and_then(Value::as_str), warns.then_some(WRAPS_DROPPED), "{case}");
+            let art = s.doc().unwrap().doc.node(NodeId(trace)).cloned().unwrap();
+            assert!(wrap_outline_units(&art) > MAX_TAKEN_WRAP, "{case}");
+            assert_eq!(art.extras().wrap, None, "{case}");
+        }
+    }
+
     /// If CMYK inks cannot be read, library matching and expanded paints use decoded RGB keys,
     /// even when a different swatch shows closer through the image's embedded profile.
     #[test]
@@ -3049,7 +3309,7 @@ mod cmyk_tests {
         use vectorcraft_color::cms;
         let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
         for handed_in in [false, true] {
-            let mut s = session(true);
+            let mut s = session(false);
             let blue = Color::cmyk(128.0 / 255.0, 64.0 / 255.0, 0.0, 0.0);
             // Through the document's settings, as the keys are made, whatever another test makes active.
             let doc_cms = crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc);
@@ -3522,7 +3782,7 @@ mod cmyk_tests {
         use vectorcraft_color::cms;
         // A mid-tone blue well inside the gamut, so the decoy below round-trips accurately.
         let ink = [128, 64, 0, 0];
-        let mut s = session(true);
+        let mut s = session(false);
         // The embedded profile differs from the document's, which the keys made with
         // [`Color::to_rgba8`] go through.
         let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();

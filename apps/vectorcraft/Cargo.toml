@@ -5,9 +5,16 @@ edition.workspace = true
 license.workspace = true
 publish = false
 default-run = "vectorcraft"
+autotests = false
 
 [lints]
 workspace = true
+
+# CI selects this package beside a group's crates for its features, without building its targets
+# (xtask/src/gate_groups.rs), so its test target has a name that no other crate's has.
+[[test]]
+name = "app_it"
+path = "tests/it/main.rs"
 
 [features]
 default = ["wgpu", "accessibility"]
@@ -33,8 +40,22 @@ log = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # The system clipboard with every format Copy offers and Paste reads (src/clipboard.rs), and the ArtCraft
-# account service with the Craft apps' shared sign-in (src/host_services.rs).
-craft = { workspace = true, features = ["artcraft-account", "artcraft-ui", "platform-clipboard-system", "suite-account"] }
+# account service with the Craft apps' shared sign-in and the folders of generated pictures (src/host_services.rs).
+craft = { workspace = true, features = [
+    "artcraft-account",
+    "artcraft-account-generate",
+    "artcraft-ui",
+    "platform-clipboard-system",
+    "suite-account",
+] }
+# The system's Pictures folder, for generated pictures (src/host_services.rs). MIT OR Apache-2.0, already in
+# Cargo.lock.
+dirs = "7"
+# The enlarging model Image Trace's AI Enlarge runs on this computer, and its download into the Craft apps' shared
+# model folder (src/enlarger.rs).
+craft-ai-client = { workspace = true, features = ["rten"] }
+craft-ai-features = { workspace = true }
+craft-ai-native = { workspace = true }
 image = { workspace = true }
 # The window's monitors, size and position (the same winit eframe runs on).
 winit = { version = "0.30", default-features = false }
@@ -73,8 +94,11 @@ pollster = "1"
 # display's color profile for the canvas. Win32_UI_HiDpi has `GetDpiForMonitor`, which
 # src/windows_display_size.rs uses to read a monitor's raw density for Display Print Size.
 # Win32_UI_Shell has `SHChangeNotify`, which src/windows_explorer_icons.rs uses to make Explorer ask
-# for thumbnails again.
-windows = { version = "0.62", features = ["Win32_Devices_Display", "Win32_Foundation", "Win32_Graphics_DirectWrite", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_ColorSystem", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Pointer", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+# for thumbnails again. Win32_Graphics_Printing has the spooler API
+# (src/printing/postscript.rs: OpenPrinterW, GetPrinterDriverW, StartDocPrinterW, WritePrinter),
+# so a PostScript printer gets the job as PostScript and keeps CutContour and other spot colours,
+# as a print-and-cut RIP expects.
+windows = { version = "0.62", features = ["Win32_Devices_Display", "Win32_Foundation", "Win32_Graphics_DirectWrite", "Win32_Graphics_Gdi", "Win32_Graphics_Printing", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_ColorSystem", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Pointer", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 # The renderer's worker count follows those cores (src/windows_cores.rs).
 vectorcraft-render = { workspace = true }
 
@@ -155,24 +179,38 @@ pollster = "1"
 # Cargo resolves features over the packages a command selects, so when a pull request's test
 # selection leaves those crates out, the packages would lose them, and CI would compile each package
 # and every crate above it again instead of taking them from its cached build of the whole workspace.
-# Every selection that holds this crate, as one for a change to the engine or the panels does, keeps
-# them. `cargo xtask shards` names a missing feature. `cargo build` leaves dev-dependencies out, so
-# the app ships without them.
+# Every selection that holds this crate keeps them, and each group of ci.yml selects it
+# (xtask/src/gate_groups.rs). `cargo xtask shards` names a missing feature. `cargo build` leaves
+# dev-dependencies out, so the app ships without them.
+chacha20 = { version = "0.10", default-features = false, features = ["rng"] }
 craft-cdr = { workspace = true, features = ["synth"] }
 craft-svg = { workspace = true, features = ["tree-text"] }
+# vectorcraft-overlay-gpu's tests build it without `snapshot`, which the interface's tests turn on.
+egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }
 getrandom = { version = "0.4", features = ["std", "sys_rng"] }
 krilla = { workspace = true, features = ["simple-text"] }
 toml = "1"
+vectorcraft-addons = { workspace = true, features = ["test-access"] }
 vectorcraft-affinity = { workspace = true, features = ["synth"] }
 vectorcraft-doc = { workspace = true, features = ["image-room", "locked-artboard-count", "spine-count", "swatch-scans", "symbol-read-count", "visual-box-count"] }
 # `default` is the feature Cargo turns on for a crate that is itself selected.
 vectorcraft-engine = { workspace = true, features = ["default"] }
+vectorcraft-engine-art = { workspace = true, features = ["test-counts"] }
 vectorcraft-eps = { workspace = true, features = ["work-count"] }
+vectorcraft-flatten = { workspace = true, features = ["test-access"] }
+vectorcraft-font = { workspace = true, features = ["test-access"] }
 vectorcraft-freehand = { workspace = true, features = ["synth"] }
+vectorcraft-graph = { workspace = true, features = ["test-access"] }
+vectorcraft-import = { workspace = true, features = ["default", "test-access"] }
 vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
+vectorcraft-engine-base = { workspace = true, features = ["test-access"] }
+vectorcraft-script = { workspace = true, features = ["test-access"] }
 vectorcraft-text = { workspace = true, features = ["default", "test-fonts"] }
+vectorcraft-text-import = { workspace = true, features = ["test-access"] }
+vectorcraft-zip = { workspace = true, features = ["test-access"] }
 vectorcraft-tools = { workspace = true, features = ["testing"] }
+vectorcraft-ui-egui = { workspace = true, features = ["testing"] }
 
 # The compositor in the Caps Lock tests' process (src/caps_lock.rs). MIT, already in the build through xcap.
 [target.'cfg(target_os = "linux")'.dev-dependencies]

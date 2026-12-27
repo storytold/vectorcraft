@@ -19,6 +19,7 @@ mod links;
 mod liquify;
 mod livepaint;
 mod move_offsets;
+mod olderapp;
 mod pen;
 mod persp;
 mod place;
@@ -749,6 +750,73 @@ fn inspect_document_reports_the_paint_of_type() {
     assert_eq!(r["isError"], false, "{r}");
     let t = node(&mut s, 5);
     assert_eq!((t["fill"].as_str(), t["stroke"].as_str(), t["strokeWidth"].as_f64()), (Some("#0000ff"), Some("#00ff00"), Some(3.0)), "{t}");
+}
+
+/// A paint object that names a `pattern` goes to paint.setFill as it is, and is not read as a color.
+#[test]
+fn set_paint_takes_a_pattern() {
+    let mut s = server();
+    let r = call(&mut s, 2, "run_command", json!({"command": "pattern.new", "params": {"name": "Dots"}}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 3, "draw_shape", json!({"shape": "rectangle", "x": 0, "y": 0, "width": 10, "height": 10}));
+    let id = serde_json::from_str::<Value>(&text_of(&r)).unwrap()["id"].clone();
+    let r = call(&mut s, 4, "set_paint", json!({"fill": {"pattern": "Dots"}, "ids": [id]}));
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 5, "set_paint", json!({"fill": {"pattern": "Missing"}, "ids": [id]}));
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(text_of(&r).contains("no pattern `Missing`"), "{r}");
+}
+
+/// set_paint keeps all of its paints or none: a stroke the engine refuses takes the fill back, on the
+/// object and for new art. The paints it keeps are one undo step.
+#[test]
+fn set_paint_keeps_all_of_its_paints_or_none() {
+    let mut h = Headless::with_document();
+    let run = |h: &mut Headless, tool: &str, args: Value| crate::call_tool(h, tool, &args);
+    let r = run(&mut h, "run_command", json!({"command": "pattern.new", "params": {"name": "Dots"}}));
+    assert!(!r.is_error, "{r:?}");
+    let r = run(&mut h, "draw_shape", json!({"shape": "rectangle", "x": 0, "y": 0, "width": 10, "height": 10, "fill": "#00ff00"}));
+    assert!(!r.is_error, "{r:?}");
+    let state = |h: &Headless| {
+        let st = h.session.doc().unwrap();
+        (st.doc.clone(), st.history.undo.len(), h.session.paint.clone(), h.session.fill_active, h.session.recent_colors.clone())
+    };
+    let before = state(&h);
+    for (args, why) in [
+        (json!({"fill": {"pattern": "Dots"}, "stroke": {"pattern": "Missing"}}), "no pattern `Missing`"),
+        (json!({"fill": {"gray": 35, "patternMatrix": [1, 0, 0, 1, 5, 7]}}), "`patternMatrix` goes with a `pattern`"),
+        (json!({"fill": "#ff0000", "stroke": {"swatch": "Missing"}, "strokeWidth": 3}), "Missing"),
+    ] {
+        let r = run(&mut h, "set_paint", args.clone());
+        assert!(r.is_error, "{args}: {r:?}");
+        let text: String = r.content.iter().filter_map(|c| c["text"].as_str()).collect();
+        assert!(text.contains(why) && !text.contains("batch step"), "{args}: {text}");
+        assert!(state(&h) == before, "{args}: no paint is kept");
+    }
+    let r = run(&mut h, "set_paint", json!({"fill": {"pattern": "Dots"}, "stroke": "#0000ff", "strokeWidth": 3}));
+    assert!(!r.is_error, "{r:?}");
+    assert_eq!(state(&h).1, before.1 + 1, "one undo step");
+    let r = run(&mut h, "set_paint", json!({"fill": "#ff0000", "stroke": "#00ffff"}));
+    assert!(!r.is_error, "{r:?}");
+    let recent: Vec<String> = h.session.recent_colors.iter().take(2).map(|c| c.to_hex()).collect();
+    assert_eq!(recent, ["#00ffff", "#ff0000"], "both colors are recent colors, the newest first");
+}
+
+/// add_text takes one color, which is what its schema names: a pattern goes to set_paint.
+#[test]
+fn add_text_names_only_the_colors_it_takes() {
+    let tools = tool_definitions();
+    let color = &tools.iter().find(|t| t["name"] == "add_text").unwrap()["inputSchema"]["properties"]["color"];
+    assert!(!color["description"].as_str().unwrap().contains("\"pattern\""), "{color}");
+    let mut s = server();
+    let r = call(&mut s, 2, "run_command", json!({"command": "pattern.new", "params": {"name": "Dots"}}));
+    assert_eq!(r["isError"], false, "{r}");
+    for color in [json!("#ff0000"), json!([1, 0, 0]), json!({"c": 0, "m": 100, "y": 100, "k": 0}), json!({"gray": 50})] {
+        let r = call(&mut s, 3, "add_text", json!({"text": "HI", "x": 50, "y": 60, "color": color}));
+        assert_eq!(r["isError"], false, "{color}: {r}");
+    }
+    let r = call(&mut s, 4, "add_text", json!({"text": "HI", "x": 50, "y": 60, "color": {"pattern": "Dots"}}));
+    assert_eq!(r["isError"], true, "{r}");
 }
 
 /// set_paint says how many objects it painted, and says so when it only set the paint for new art.
@@ -2105,6 +2173,40 @@ fn transform_rejects_a_mistyped_reflect_copy_or_origin_before_editing() {
     }
 }
 
+/// `transform` names the page's axes and center in the scale and the reflection it sends, so a
+/// connected app whose own default `basis` is another one acts along and about them too.
+#[test]
+fn transform_names_the_page_axes_and_center_for_a_scale_and_a_reflection() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct Recording(Rc<RefCell<Vec<Value>>>);
+    impl Backend for Recording {
+        fn call(&mut self, _: &str, params: Value) -> Result<Value, String> {
+            self.0.borrow_mut().push(params);
+            Ok(Value::Null)
+        }
+        fn has_ui(&self) -> bool {
+            false
+        }
+        fn describe(&self) -> String {
+            "test".into()
+        }
+    }
+
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let mut s = Server::new(Box::new(Recording(seen.clone())));
+    let applied = call(&mut s, 1, "transform", json!({"scaleX": 200, "reflect": "vertical"}));
+    assert_eq!(applied["isError"], false, "{applied}");
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            json!({"command": "object.scale", "params": {"sx": 200.0, "sy": 100.0, "basis": "page", "pivot": "page", "copy": false}}),
+            json!({"command": "object.reflect", "params": {"axis": "vertical", "basis": "page", "pivot": "page", "copy": false}}),
+        ]
+    );
+}
+
 #[test]
 fn add_text_rejects_invalid_path_effects_before_editing() {
     let mut s = server();
@@ -2516,6 +2618,35 @@ fn shifted_grid_letters_during_a_drag_go_to_the_grid_tool() {
         let handled = serde_json::from_str::<Value>(&text_of(&r)).ok().is_some_and(|v| v["handledBy"] == "tool");
         assert_eq!(handled, tool, "{key} {mods}: {r}");
     }
+}
+
+/// Headless `press_key` gives the Paintbrush a plain `]`, which steps the stroke weight, and runs Bring Forward for
+/// Cmd+].
+#[test]
+fn brackets_step_the_paintbrush_weight_and_with_cmd_arrange() {
+    let mut s = server();
+    let square = json!({"shape": "rectangle", "x": 100, "y": 100, "width": 50, "height": 50});
+    let r = call(&mut s, 1, "draw_shape", square);
+    assert_eq!(r["isError"], false, "{r}");
+    let r = call(&mut s, 2, "select_tool", json!({"tool": "paintbrush"}));
+    assert_eq!(r["isError"], false, "{r}");
+    let weight = |s: &mut Server, id: u64| {
+        let r = call(s, id, "run_command", json!({"command": "appearance.newArt", "params": {}}));
+        let v: Value = serde_json::from_str(&text_of(&r)).unwrap();
+        let items = v["appearance"]["items"].as_array().unwrap().clone();
+        items.iter().find(|item| item["kind"] == "stroke").and_then(|item| item["width"].as_f64()).unwrap_or_else(|| panic!("{v}"))
+    };
+    let before = weight(&mut s, 3);
+    let r = call(&mut s, 4, "press_key", json!({"key": "]"}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["handledBy"], "tool", "{r}");
+    let stepped = weight(&mut s, 5);
+    assert!(stepped > before, "{before} to {stepped}");
+    let r = call(&mut s, 6, "press_key", json!({"key": "]", "mods": {"cmd": true}}));
+    assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["command"], "object.arrange.bringForward", "{r}");
+    // No shortcut is bound to Ctrl+] alone, and the idle tool does not take it either.
+    let r = call(&mut s, 7, "press_key", json!({"key": "]", "mods": {"ctrl": true}}));
+    assert_eq!(r["isError"], true, "{r}");
+    assert_eq!(weight(&mut s, 8), stepped);
 }
 
 /// A number key with the Paintbrush and a Bristle brush sets the brush's paint opacity, and with Cmd

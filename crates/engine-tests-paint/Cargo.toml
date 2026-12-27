@@ -24,13 +24,22 @@ material-archives = []
 # vectorcraft-engine-tests crate has the same list, also of the crates only another one uses, so
 # that the engine builds once for all of them, tested alone or together.
 vectorcraft-engine = { workspace = true, features = ["default"] }
+vectorcraft-addons = { workspace = true, features = ["test-access"] }
 vectorcraft-affinity = { workspace = true, features = ["synth"] }
-vectorcraft-doc = { workspace = true, features = ["symbol-read-count", "locked-artboard-count", "image-room"] }
+vectorcraft-doc = { workspace = true, features = ["symbol-read-count", "locked-artboard-count", "image-room", "swatch-scans"] }
+vectorcraft-engine-art = { workspace = true, features = ["test-counts"] }
 vectorcraft-eps = { workspace = true, features = ["work-count"] }
+vectorcraft-flatten = { workspace = true, features = ["test-access"] }
+vectorcraft-font = { workspace = true, features = ["test-access"] }
 vectorcraft-freehand = { workspace = true, features = ["synth"] }
+vectorcraft-graph = { workspace = true, features = ["test-access"] }
 vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
+vectorcraft-engine-base = { workspace = true, features = ["test-access"] }
+vectorcraft-script = { workspace = true, features = ["test-access"] }
 vectorcraft-text = { workspace = true, features = ["test-fonts"] }
+vectorcraft-text-import = { workspace = true, features = ["test-access"] }
+vectorcraft-zip = { workspace = true, features = ["test-access"] }
 craft-cdr = { workspace = true, features = ["synth"] }
 craft-zip = { workspace = true, features = ["lenient"] }
 

@@ -594,7 +594,7 @@ fn bad_params_are_refused() {
     s.execute("swatch.new", &json!({"name": "Process", "color": "#336699"})).unwrap();
     s.execute("swatch.new", &json!({"name": "Ink", "color": "#e01020", "spot": true})).unwrap();
     let (before, n) = (s.doc().unwrap().doc.clone(), steps(&s));
-    let bad: [(Value, &str); 14] = [
+    let bad: [(Value, &str); _] = [
         (json!({"scheme": "rainbow"}), "`scheme` must be color, tint or gray"),
         (json!({"scheme": 3}), "`scheme` must be a string"),
         (json!({"min": 10}), "`min` and `max` go with scheme tint or gray"),

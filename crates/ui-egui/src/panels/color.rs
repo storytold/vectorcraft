@@ -485,8 +485,9 @@ pub fn deserialize_lenient_bool<'de, D: serde::Deserializer<'de>>(d: D) -> Resul
     Ok(v.as_bool().unwrap_or_default())
 }
 
-/// Serde reader for the saved Show Recent Colors of the Swatches panel: `false` hides the row and
-/// any other value shows it, so an unknown value doesn't lose the rest of the preferences.
+/// Serde reader for the saved Show Recent Colors of the Swatches panel and the Color Guide's Show
+/// None, Black and White: `false` hides the row or the swatches and any other value shows them, so
+/// an unknown value doesn't lose the rest of the preferences.
 pub fn deserialize_show_recent_colors<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     let v = <Value as serde::Deserialize>::deserialize(d)?;
     Ok(v.as_bool().unwrap_or(true))
@@ -609,7 +610,7 @@ fn target_with(app: &VectorcraftApp, mixed: bool) -> Target {
         // to edit (`paint.freeform.setPoint` refuses it), so its stops are edited below.
         Paint::Gradient(g) if super::gradient::edits_points(app, g) => {
             // Like stops: without a selected point, the first.
-            let f = super::gradient::shown_points(g);
+            let f = super::gradient::shown_proxy_points(app, g);
             let index = app.session.selected_freeform_point().filter(|i| *i < f.points.len()).unwrap_or(0);
             Target::Point { index, color: f.points.get(index).map_or(Color::BLACK, |p| p.color) }
         }
@@ -655,8 +656,8 @@ fn try_apply(app: &mut VectorcraftApp, tgt: &Target, c: Color, phase: Live, behi
 
 /// Recolor stop `index` with `write`. When an open interaction's preview shows that stop (`Session::shown_stop`),
 /// or a Location gesture moves it, the recolor changes the stops they found it among, so both are pointed at the
-/// recolored stop after the write and later updates of the same drag keep editing it. The Color Wheel's stop writes
-/// go through it too.
+/// recolored stop after the write and later updates of the same drag keep editing it. A held drag on the gradient
+/// slider that marks the stop follows it too. The Color Wheel's stop writes go through it too.
 pub(crate) fn recolor_stop(
     app: &mut VectorcraftApp,
     index: usize,
@@ -664,6 +665,7 @@ pub(crate) fn recolor_stop(
 ) -> Result<(), String> {
     let shown = app.session.previews_stop() && app.session.shown_stop() == Some(index);
     let moved = super::gradient::location_scrub_moves(app, index);
+    let marked = super::gradient::ramp_marks(app, index);
     // The write can commit and synchronize views. Keep its Location record out of settlement
     // until it names the recolored stop with its updated color and swatch link.
     let scrub = moved.then(|| app.ui.gradient_panel.location_scrub.take()).flatten();
@@ -673,6 +675,9 @@ pub(crate) fn recolor_stop(
     }
     if shown && result.is_ok() {
         app.session.preview_stop(Some(index));
+    }
+    if marked && result.is_ok() {
+        super::gradient::follow_recolored_ramp_stop(app, index);
     }
     if moved {
         if result.is_ok() {

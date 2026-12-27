@@ -1,0 +1,53 @@
+[package]
+name = "vectorcraft-ui-egui-tests-dialogs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "VectorCraft interface tests that use the interface's public API and its test harness: dialogs, menus, saving and exporting"
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false
+
+# The crate holds only tests, so everything it links is a dev-dependency.
+[dev-dependencies]
+# The features of these crates are the ones vectorcraft-ui-egui's own tests build with. Every
+# vectorcraft-ui-egui-tests crate has the same list, also of the crates only another one uses, so
+# that the interface builds once for all of them, tested alone or together.
+vectorcraft-ui-egui = { workspace = true, features = ["default", "testing"] }
+craft = { workspace = true, features = ["ui-testing", "screen-testing"] }
+egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }
+vectorcraft-doc = { workspace = true, features = ["swatch-scans", "visual-box-count", "image-room"] }
+vectorcraft-freehand = { workspace = true, features = ["synth"] }
+vectorcraft-pdf = { workspace = true, features = ["read-count"] }
+vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
+vectorcraft-text = { workspace = true, features = ["test-fonts"] }
+vectorcraft-tools = { workspace = true, features = ["testing"] }
+
+vectorcraft-brush = { workspace = true }
+vectorcraft-color = { workspace = true }
+vectorcraft-effects = { workspace = true }
+vectorcraft-engine = { workspace = true }
+vectorcraft-eps = { workspace = true }
+vectorcraft-format = { workspace = true }
+vectorcraft-render = { workspace = true }
+vectorcraft-svg = { workspace = true }
+vectorcraft-testkit = { workspace = true }
+craft-dwg = { workspace = true }
+craft-geom = { workspace = true }
+craft-image-codecs = { workspace = true }
+egui = { workspace = true }
+image = { workspace = true }
+log = { workspace = true }
+serde_json = { workspace = true }
+tempfile = "3"
+wat = { workspace = true }
+
+[package.metadata.craft]
+reads = [
+    "crates/ui-egui/src/tests/support",
+    "docs/control-protocol.md",
+]

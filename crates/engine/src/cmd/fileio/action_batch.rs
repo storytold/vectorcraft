@@ -1854,6 +1854,7 @@ fn redirected_output(run: &Run<'_>, step: &Value, doc: &vectorcraft_doc::Documen
                     | "png"
                     | "jpg"
                     | "webp"
+                    | "jxl"
                     | "gif"
                     | "png8"
                     | "tiff"
@@ -2128,7 +2129,7 @@ fn write_result(s: &mut Session, path: &str, ext: &str, as_copy: bool) -> Result
 
 /// Make a path absolute and resolve `.` and `..` components lexically.
 #[cfg(not(target_arch = "wasm32"))]
-fn normalized_absolute_path(path: &Path) -> Option<PathBuf> {
+pub(crate) fn normalized_absolute_path(path: &Path) -> Option<PathBuf> {
     use std::path::Component;
 
     let mut normalized = PathBuf::new();

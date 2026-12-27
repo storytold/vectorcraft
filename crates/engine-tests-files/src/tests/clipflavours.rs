@@ -113,6 +113,134 @@ fn exported_pdf_pastes_back_as_vectors() {
     assert!(t.execute("clipboard.importPdf", &json!({})).is_err());
 }
 
+/// The copied PDF is drawn with the copied document's color mode and raster effects resolution, also
+/// when the copy comes from another VectorCraft: its transparency blends in CMYK for a CMYK document,
+/// and a drop shadow has the document's pixels per inch. The document pasted into keeps its own.
+#[test]
+fn a_copied_pdf_has_the_documents_color_mode_and_effect_resolution() {
+    let shadowed = |mode: &str, ppi: u32| {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 400, "height": 300, "colorMode": mode, "rasterEffectsPpi": ppi}));
+        run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 60, "height": 40}));
+        run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow"}));
+        run(&mut s, "edit.copy", json!({}));
+        s
+    };
+    // The PDF's text, and the width of the widest image in it.
+    let read = |bytes: &[u8]| {
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        let digits = |t: &str| t.chars().take_while(char::is_ascii_digit).collect::<String>();
+        let widest = text.split("/Width ").skip(1).map(|t| digits(t).parse::<u32>().expect("a width")).max().expect("the shadow's image");
+        (text, widest)
+    };
+    let pdf = |s: &mut Session| read(&decode(&run(s, "clipboard.exportPdf", json!({}))));
+    const CMYK_GROUP: &str = "/S/Transparency/CS/DeviceCMYK";
+    let (rgb, coarse) = pdf(&mut shadowed("rgb", 72));
+    assert!(!rgb.contains(CMYK_GROUP));
+    let mut s = shadowed("cmyk", 300);
+    let (cmyk, fine) = pdf(&mut s);
+    assert!(cmyk.contains(CMYK_GROUP));
+    assert!(fine > 3 * coarse, "{fine} px at 300 ppi, {coarse} px at 72 ppi");
+    // Through the private flavour, as another VectorCraft reads the copy.
+    let mut other = session();
+    other.clipboard = Clipboard::from_private(&s.clipboard.to_private()).unwrap();
+    let (again, width) = pdf(&mut other);
+    assert!(again.contains(CMYK_GROUP));
+    assert_eq!(width, fine);
+    run(&mut other, "edit.paste", json!({}));
+    let doc = &other.doc().unwrap().doc;
+    assert_eq!((doc.color_mode, doc.raster_effects_ppi), (vectorcraft_doc::ColorMode::Rgb, 72.0));
+}
+
+/// The PNG and SVG of a copy show its colors through the profile they showed through in the document
+/// it came from, here a working space, whichever document is in front while they are made and whatever
+/// the working space is then.
+#[test]
+fn a_copys_png_and_svg_show_colors_through_the_documents_own_profile() {
+    use vectorcraft_color::cms;
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 100, "colorMode": "cmyk"}));
+    run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}));
+    run(&mut s, "paint.setFill", json!({"color": {"c": 0.9, "m": 0.2, "y": 0.1, "k": 0.1}}));
+    run(&mut s, "edit.copy", json!({}));
+    // The document has no profile of its own.
+    assert_eq!(s.clipboard.source_settings.color_profiles.cmyk, None);
+    let [_, cmyk] = s.clipboard.source_profiles.as_mut().unwrap();
+    *cmyk = cms::FOGRA51_CMYK.into();
+    let made = |front: &str| {
+        cms::with_active(cms::for_document(None, Some(front)), || {
+            let (png, ..) = s.clipboard.png(1.0).unwrap().unwrap();
+            (png, s.clipboard.svg().unwrap())
+        })
+    };
+    let own = made(cms::FOGRA51_CMYK);
+    assert_eq!(made(cms::GENERIC_CMYK), own);
+    let hex = |name: &str| cms::with_active(cms::for_document(None, Some(name)), || vectorcraft_color::Color::cmyk(0.9, 0.2, 0.1, 0.1).to_hex());
+    assert_ne!(hex(cms::FOGRA51_CMYK), hex(cms::GENERIC_CMYK), "the profiles show the color differently");
+    assert!(own.1.contains(&hex(cms::FOGRA51_CMYK)), "{}", own.1);
+}
+
+/// A copy brings the profile that its document's own file carried to a VectorCraft that doesn't have it,
+/// which then shows the colors through that profile and keeps it as long as the copy. A copy without
+/// room for the profile goes without it.
+#[test]
+fn a_copy_brings_the_profile_its_documents_file_carried() {
+    // Whether the profile is registered depends on the other tests in the process.
+    if !super::in_own_process("tests::clipflavours::a_copy_brings_the_profile_its_documents_file_carried") {
+        return;
+    }
+    use vectorcraft_color::cms;
+    let icc = vectorcraft_testkit::pdf::made_up_cmyk_profile("Profile CPY");
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 100, "colorMode": "cmyk"}));
+    run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}));
+    run(&mut s, "paint.setFill", json!({"color": {"c": 0.9, "m": 0.2, "y": 0.1, "k": 0.1}}));
+    run(&mut s, "edit.copy", json!({}));
+    let (info, owner) = cms::register_document_icc(&icc, "Profile CPY").unwrap();
+    s.clipboard.source_settings.color_profiles.cmyk = Some(info.name.clone());
+    s.clipboard.source_settings.profile_owners.extend(owner);
+    s.clipboard.source_profiles.as_mut().unwrap()[1] = info.name.clone();
+    let bytes = s.clipboard.to_private();
+    let short = s.clipboard.to_private_bounded(bytes.len() - 1).expect("the copy fits without the profile");
+    drop(s);
+
+    assert!(cms::profile(&info.name).is_none(), "setup: the profile is not here any more");
+    let without = Clipboard::from_private(&short).unwrap();
+    assert!(cms::profile(&info.name).is_none(), "{} of {} bytes", short.len(), bytes.len());
+    assert_eq!(without.nodes.len(), 1);
+
+    let copy = Clipboard::from_private(&bytes).unwrap();
+    assert_eq!(cms::icc_bytes(&info.name).unwrap().as_ref(), icc.as_slice());
+    let hex = |name: &str| cms::with_active(cms::for_document(None, Some(name)), || vectorcraft_color::Color::cmyk(0.9, 0.2, 0.1, 0.1).to_hex());
+    let (own, other) = (hex(&info.name), hex(cms::GENERIC_CMYK));
+    assert_ne!(own, other, "the profiles show the color differently");
+    let svg = cms::with_active(cms::for_document(None, Some(cms::GENERIC_CMYK)), || copy.svg().unwrap());
+    assert!(svg.contains(&own), "{svg}");
+    drop(copy);
+    assert!(cms::profile(&info.name).is_none(), "nothing else keeps it");
+}
+
+/// The image an effect draws in the PDF of a copy has its colors converted through the profile of
+/// the document it came from too, not the front document's.
+#[test]
+fn an_effects_image_in_a_copied_pdf_ignores_the_front_documents_profile() {
+    use vectorcraft_color::cms;
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 100, "colorMode": "cmyk"}));
+    run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}));
+    run(&mut s, "paint.setFill", json!({"color": {"c": 0.9, "m": 0.2, "y": 0.1, "k": 0.1}}));
+    run(&mut s, "effect.apply", json!({"effect": "sharpen.unsharpMask"}));
+    run(&mut s, "edit.copy", json!({}));
+    let images = |front: &str| -> Vec<String> {
+        let (pdf, _) = cms::with_active(cms::for_document(None, Some(front)), || s.clipboard.pdf()).unwrap().unwrap();
+        let text = String::from_utf8_lossy(&pdf).into_owned();
+        text.split("/Subtype/Image").skip(1).map(|t| t.split("endstream").next().unwrap_or(t).to_string()).collect()
+    };
+    let generic = images(cms::GENERIC_CMYK);
+    assert!(!generic.is_empty(), "the effect is an image");
+    assert_eq!(images(cms::FOGRA51_CMYK), generic);
+}
+
 #[test]
 fn the_png_and_pdf_say_when_an_image_or_a_font_is_missing() {
     const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
@@ -143,6 +271,29 @@ fn the_png_and_pdf_say_when_an_image_or_a_font_is_missing() {
     let (flavours, notes) = s.clipboard.flavours_with_warnings(false, false, false);
     assert_eq!(flavours.iter().map(|f| f.mime).collect::<Vec<_>>(), [PNG]);
     assert_eq!(notes, [NOTE]);
+}
+
+/// SVG has no conic gradients: the clipboard's SVG lists the warning an SVG export gives, and so do
+/// the formats Copy makes, only when the SVG is one of them.
+#[test]
+fn the_clipboard_svg_says_what_it_changes() {
+    const NOTE: &str = "conic gradients are written as solid wedges clipped to their shapes";
+    let mut s = session();
+    assert_eq!(run(&mut s, "clipboard.exportSvg", json!({})), json!({"svg": null}), "nothing copied");
+    copy_red_square(&mut s);
+    let plain = run(&mut s, "clipboard.exportSvg", json!({}));
+    assert!(plain["svg"].as_str().unwrap().contains("<svg"), "{plain}");
+    assert_eq!(plain["warnings"], json!([]));
+
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+    run(&mut s, "paint.setFill", json!({"gradient": {"kind": "conic", "stops": stops}}));
+    run(&mut s, "edit.copy", json!({}));
+    assert_eq!(run(&mut s, "clipboard.exportSvg", json!({}))["warnings"], json!([NOTE]));
+    for (svg, times) in [(true, 1), (false, 0)] {
+        let (flavours, notes) = s.clipboard.flavours_with_warnings(svg, false, false);
+        assert_eq!(flavours.iter().any(|f| f.mime == SVG), svg);
+        assert_eq!(notes.iter().filter(|n| *n == NOTE).count(), times, "SVG offered: {svg}, {notes:?}");
+    }
 }
 
 #[test]
@@ -177,6 +328,13 @@ fn a_read_tells_a_preview_and_a_picture_from_art() {
     assert!(!paths.is_preview() && !paths.is_picture());
     let drawing = read_art(FREEHAND_9, &vectorcraft_freehand::synth::demo()).unwrap();
     assert!(!drawing.is_preview() && !drawing.is_picture());
+}
+
+/// The clipboard has no folder to look for the file in, so its name is said once.
+#[test]
+fn a_linked_picture_in_freehand_data_is_named() {
+    let read = read_art(FREEHAND_9, &vectorcraft_freehand::synth::linked_image("logo.tif", b"", 9)).unwrap();
+    assert!(matches!(read.warnings(), [w] if w.contains("'logo.tif'")), "{:?}", read.warnings());
 }
 
 /// FreeHand clipboard data and legacy `.ai` paths paste as paths.
@@ -647,11 +805,11 @@ fn copy_offers_a_metafile_where_the_system_clipboard_carries_one() {
     let mut s = session();
     copy_red_square(&mut s);
     let mimes = |s: &Session| s.clipboard_flavour_types();
-    assert!(!mimes(&s).contains(&EMF), "off by default");
+    assert!(!mimes(&s).contains(&EMF) && !mimes(&s).contains(&AICB), "off by default");
     s.clipboard_metafile = true;
     run(&mut s, "prefs.set", json!({"key": "copyAsPdf", "value": true}));
-    assert_eq!(mimes(&s), [SVG, PDF, EMF, PNG, TEXT]);
-    assert_eq!(run(&mut s, "clipboard.flavours", json!({}))["flavours"], json!([SVG, PDF, EMF, PNG, TEXT]));
+    assert_eq!(mimes(&s), [SVG, PDF, AICB, EMF, PNG, TEXT]);
+    assert_eq!(run(&mut s, "clipboard.flavours", json!({}))["flavours"], json!([SVG, PDF, AICB, EMF, PNG, TEXT]));
     let emf = s.clipboard_flavours().into_iter().find(|f| f.mime == EMF).expect("an EMF");
     let r = run(&mut s, "clipboard.importEmf", json!({"dataBase64": vectorcraft_format::base64_encode(&emf.data), "center": [200, 150]}));
     assert_eq!(r["count"], 1);
@@ -677,7 +835,7 @@ fn a_metafile_that_changes_the_look_is_offered_after_the_png() {
     let mut s = session();
     s.clipboard_metafile = true;
     copy_red_square(&mut s);
-    for (opacity, order) in [(50, [SVG, PDF, PNG, EMF, TEXT]), (100, [SVG, PDF, EMF, PNG, TEXT])] {
+    for (opacity, order) in [(50, vec![SVG, PDF, PNG, EMF, TEXT]), (100, vec![SVG, PDF, AICB, EMF, PNG, TEXT])] {
         run(&mut s, "transparency.set", json!({"opacity": opacity}));
         run(&mut s, "edit.copy", json!({}));
         assert_eq!(run(&mut s, "clipboard.flavours", json!({}))["flavours"], json!(order), "{opacity}%");
@@ -698,6 +856,154 @@ fn the_metafile_moves_to_right_after_the_png_only_from_before_it() {
         let mut order = types.clone();
         put_metafile_after_picture(&mut order, |mime| mime);
         assert_eq!(order, moved, "{types:?}");
+    }
+}
+
+/// Original synthetic art: a stroked open cubic and a filled ring, grouped away from
+/// the origin. Read just the ASCII payload, without any native document alongside it.
+#[test]
+fn ai3_clipboard_keeps_path_geometry_paint_and_grouping_at_one_to_one() {
+    use craft_geom::{BezPath, FillRule, PathData, Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node, NodeId};
+
+    let mut curve = BezPath::new();
+    curve.move_to((-80.0, 40.0));
+    curve.curve_to((-60.0, 5.0), (-20.0, 70.0), (-8.0, 30.0));
+    let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    let line = Node::path(NodeId(1), PathData::from_bezpath(&curve), Appearance::basic(Paint::None, blue.clone(), 2.5));
+    let outer = Node::path(NodeId(2), shapes::rectangle(Rect::new(10.0, 20.0, 50.0, 60.0)), Appearance::default());
+    let inner = Node::path(NodeId(3), shapes::ellipse(Rect::new(20.0, 30.0, 40.0, 50.0)), Appearance::default());
+    let mut ring = Node::new(NodeId(4), NodeKind::Compound { children: vec![outer.into(), inner.into()], rule: FillRule::EvenOdd });
+    let red = Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0));
+    ring.appearance = Appearance::basic(red.clone(), Paint::None, 0.0).into();
+    let mut s = session();
+    s.clipboard_metafile = true;
+    s.clipboard.nodes = vec![Node::group(NodeId(5), vec![line.into(), ring.into()])];
+    let data = s.clipboard.flavour_data(AICB, || None).data.unwrap();
+    assert!(data.is_ascii() && data.starts_with(b"%!PS-") && data.ends_with(b"%%EOF\n"));
+    let doc = vectorcraft_eps::import(&data).unwrap().document;
+    let group = &doc.layers[0].children().unwrap()[0];
+    let NodeKind::Group { children, clip: false } = &group.kind else { panic!("missing group") };
+    assert_eq!(children.len(), 2);
+    let line = &children[0];
+    assert_eq!(line.appearance.stroke_paint().color(), blue.color());
+    assert!((line.appearance.stroke().unwrap().width - 2.5).abs() < 0.001);
+    let curve = &line.path_data().unwrap().subpaths[0];
+    assert!(!curve.closed && curve.anchors.len() == 2);
+    let (a, b) = (&curve.anchors[0], &curve.anchors[1]);
+    assert!((b.p.x - a.p.x - 72.0).abs() < 0.001 && (b.p.y - a.p.y + 10.0).abs() < 0.001);
+    assert!((a.h_out.y - a.p.y + 35.0).abs() < 0.001 && (b.h_in.y - b.p.y - 40.0).abs() < 0.001);
+    let ring = &children[1];
+    assert_eq!(ring.appearance.fill_paint().color(), red.color());
+    let NodeKind::Compound { children, rule: FillRule::EvenOdd } = &ring.kind else { panic!("missing ring") };
+    assert_eq!(children.len(), 2);
+    assert!(children.iter().all(|n| n.path_data().unwrap().subpaths[0].closed));
+    assert!((ring.geometric_bounds().unwrap().x0 - b.p.x - 18.0).abs() < 0.001);
+}
+
+#[test]
+fn ai3_clipboard_keeps_a_horizontal_path_even_without_a_painted_area() {
+    use craft_geom::{BezPath, PathData};
+    use vectorcraft_doc::{Appearance, Node, NodeId};
+
+    let mut line = BezPath::new();
+    line.move_to((-72.0, 3.0));
+    line.line_to((0.0, 3.0));
+    let mut s = session();
+    s.clipboard_metafile = true;
+    s.clipboard.nodes = vec![Node::path(NodeId(1), PathData::from_bezpath(&line), Appearance::default())];
+    assert!(s.clipboard_flavour_types().contains(&AICB));
+    let data = s.clipboard.flavour_data(AICB, || None).data.unwrap();
+    let doc = vectorcraft_eps::import(&data).unwrap().document;
+    let path = doc.layers[0].children().unwrap()[0].path_data().unwrap();
+    let sp = &path.subpaths[0];
+    assert!(!sp.closed && sp.anchors.len() == 2);
+    assert!((sp.anchors[1].p.x - sp.anchors[0].p.x - 72.0).abs() < 0.001);
+}
+
+#[test]
+fn ai3_clipboard_omits_the_whole_format_for_mixed_or_transparent_art() {
+    let mut s = session();
+    s.clipboard_metafile = true;
+    copy_red_square(&mut s);
+    assert!(s.clipboard_flavour_types().contains(&AICB));
+    let square = s.clipboard.nodes[0].clone();
+    copy_text(&mut s, &["Type"]);
+    s.clipboard.nodes.push(square.clone());
+    assert!(!s.clipboard_flavour_types().contains(&AICB));
+    assert!(s.clipboard.flavour_data(AICB, || None).data.is_none());
+    s.clipboard.nodes[0] = vectorcraft_doc::Node { opacity: 0.5, ..square };
+    assert!(!s.clipboard_flavour_types().contains(&AICB));
+    assert!(s.clipboard_flavour_types().contains(&SVG));
+}
+
+/// A format listed by clipboard.flavours must also render, and vice versa.
+fn legacy_paths_offered(clip: &crate::cmd::clipboard::Clipboard) -> bool {
+    let advertised = clip.flavour_types(false, false, true).contains(&AICB);
+    assert_eq!(advertised, clip.flavour_data(AICB, || None).data.is_some());
+    advertised
+}
+
+#[test]
+fn ai3_clipboard_does_not_turn_a_compound_shape_into_painted_members() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::{Appearance, Node, NodeId, ShapeMode};
+
+    let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), Appearance::default_art());
+    let mut hole = Node::path(NodeId(2), shapes::ellipse(Rect::new(10.0, 10.0, 30.0, 30.0)), Appearance::default_art());
+    hole.extras_mut().shape_mode = ShapeMode::Subtract;
+    let mut clip = crate::cmd::clipboard::Clipboard::default();
+    clip.nodes.push(Node::group(NodeId(3), vec![square.into(), hole.into()]));
+    assert!(legacy_paths_offered(&clip));
+    clip.nodes[0].extras_mut().compound_shape = true;
+    assert!(!legacy_paths_offered(&clip));
+}
+
+#[test]
+fn ai3_clipboard_checks_only_the_spot_names_the_writer_uses() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint, Swatch};
+    use vectorcraft_doc::{Appearance, Node, NodeId};
+
+    let mut clip = crate::cmd::clipboard::Clipboard::default();
+    let color = Color::lab(50.0, 65.0, 35.0);
+    let spot = |name: &str| Swatch { name: name.into(), paint: Paint::solid(color), spot: true, global: true };
+    clip.swatches.extend([spot("赤"), spot("Rosé")]);
+    let linked = |name: &str| Paint::Solid { color, swatch: Some(name.into()), tint: 1.0 };
+    let path = shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0));
+    clip.nodes.push(Node::path(NodeId(1), path, Appearance::basic(linked("Rosé"), Paint::None, 1.0)));
+    assert!(legacy_paths_offered(&clip), "an unrelated swatch cannot veto a representable spot");
+    let data = clip.flavour_data(AICB, || None).data.unwrap();
+    let doc = vectorcraft_eps::import(&data).unwrap().document;
+    assert!(doc.swatch("Rosé").is_some_and(|s| s.spot));
+    for (fill, stroke) in [(linked("赤"), Paint::None), (Paint::None, linked("赤"))] {
+        clip.nodes[0].appearance = Appearance::basic(fill, stroke, 1.0).into();
+        assert!(!legacy_paths_offered(&clip));
+    }
+    // A named process ink writes just the colour, without the swatch's name.
+    clip.swatches[0].spot = false;
+    clip.swatches[0].paint = Paint::solid(Color::BLACK);
+    let process = Paint::Solid { color: Color::BLACK, swatch: Some("赤".into()), tint: 1.0 };
+    clip.nodes[0].appearance = Appearance::basic(process, Paint::None, 1.0).into();
+    assert!(legacy_paths_offered(&clip));
+}
+
+#[test]
+fn ai3_clipboard_refuses_process_lab_and_registration_on_either_paint() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node, NodeId};
+
+    let mut clip = crate::cmd::clipboard::Clipboard::default();
+    let path = shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0));
+    clip.nodes.push(Node::path(NodeId(1), path, Appearance::default_art()));
+    assert!(legacy_paths_offered(&clip));
+    for paint in [Paint::solid(Color::lab(42.0, 12.0, 7.0)), Paint::registration()] {
+        for (fill, stroke) in [(paint.clone(), Paint::None), (Paint::None, paint)] {
+            clip.nodes[0].appearance = Appearance::basic(fill, stroke, 2.0).into();
+            assert!(!legacy_paths_offered(&clip));
+        }
     }
 }
 
@@ -772,6 +1078,22 @@ fn a_copy_with_a_large_image_offers_no_svg_text() {
         assert!(String::from_utf8_lossy(&svg.data).contains("data:image/png;base64,"));
         run(&mut s, "edit.clear", json!({}));
     }
+    // An effect drawn as pixels puts an image in the markup that the document doesn't hold: at a
+    // high resolution it counts the same.
+    for (ppi, text) in [(300, false), (72, true)] {
+        let mut e = Session::new();
+        run(&mut e, "file.new", json!({"width": 400, "height": 300, "rasterEffectsPpi": ppi}));
+        let png = vectorcraft_format::base64_encode(&noise_png(300));
+        run(&mut e, "clipboard.importImage", json!({"dataBase64": png}));
+        run(&mut e, "edit.paste", json!({}));
+        run(&mut e, "effect.apply", json!({"effect": "sharpen.unsharpMask"}));
+        run(&mut e, "edit.copy", json!({}));
+        let svg = e.clipboard_svg().unwrap();
+        assert_eq!(svg.len() > 1_500_000, !text, "{ppi} ppi: {} bytes of SVG", svg.len());
+        let made = mimes(&e);
+        assert_eq!(made.contains(&TEXT), text, "{ppi} ppi");
+        assert_eq!(run(&mut e, "clipboard.flavours", json!({}))["flavours"], json!(made), "{ppi} ppi");
+    }
     // Vector art of more than 1 MiB of SVG keeps its text: only embedded images count.
     let rects: String =
         (0..30_000).map(|i| format!(r##"<rect x="{}.25" y="{}.75" width="3.5" height="3.5" fill="#{:06x}"/>"##, i % 400, i / 100, i * 977)).collect();
@@ -781,6 +1103,76 @@ fn a_copy_with_a_large_image_offers_no_svg_text() {
     let f = s.clipboard_flavours();
     let last = f.last().expect("a format");
     assert!(last.mime == TEXT && last.data.len() > 1 << 20, "{} bytes of {}", last.data.len(), last.mime);
+}
+
+/// A linked photo that the clipboard holds only as a preview: the clipboard's SVG embeds the photo
+/// read from its file, as an SVG export does, and stays out of the plain text for its size. Without
+/// the file the SVG holds the preview and says so.
+#[test]
+fn the_clipboard_svg_reads_a_linked_photo_shown_as_its_preview() {
+    use crate::tests_links::{Folder, open, place, save, write};
+
+    let dir = Folder::new("clip-svg-preview");
+    let (photo, saved) = (dir.file("photo.png"), dir.file("poster.vectorcraft"));
+    let png = noise_png(700);
+    assert!(png.len() > 1 << 20, "{} bytes", png.len());
+    write(&photo, &png);
+    let mut s = session();
+    let id = place(&mut s, &photo);
+    save(&mut s, &saved);
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &saved);
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "edit.copy", json!({}));
+    assert_eq!(s.clipboard.images.values().map(|b| b.is_proxy()).collect::<Vec<_>>(), [true]);
+
+    let shown = run(&mut s, "clipboard.exportSvg", json!({}));
+    let warnings = shown["warnings"].as_array().unwrap();
+    assert!(warnings.len() == 1 && warnings[0].as_str().unwrap().contains("1 linked image output as its preview"), "{warnings:?}");
+    assert!(shown["svg"].as_str().unwrap().len() < 1 << 20, "the preview is small");
+    let mimes = |s: &Session| s.clipboard.flavours(true, false, false).iter().map(|f| f.mime).collect::<Vec<_>>();
+    assert_eq!(mimes(&s), [SVG, PNG, TEXT]);
+
+    write(&photo, &png);
+    let read = run(&mut s, "clipboard.exportSvg", json!({}));
+    assert_eq!(read["warnings"], json!([]));
+    assert!(read["svg"].as_str().unwrap().len() > 1 << 20, "the photo from its file");
+    assert_eq!(mimes(&s), [SVG, PNG]);
+}
+
+/// A copy made under read roots that leave out a linked photo's file: the SVG, PDF and PNG made from
+/// it later, outside those roots, hold the preview.
+#[test]
+fn clipboard_encoders_keep_the_read_scope_of_a_copy() {
+    use crate::file_access::{AutomationRoots, confine};
+    use crate::tests_links::{Folder, open, place, save, write};
+
+    let dir = Folder::new("clip-preview-read-scope");
+    let (photo, saved) = (dir.file("photo.png"), dir.file("poster.vectorcraft"));
+    let png = noise_png(700);
+    write(&photo, &png);
+    let mut s = session();
+    let id = place(&mut s, &photo);
+    save(&mut s, &saved);
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &saved);
+    write(&photo, &png);
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+
+    confine(Some(&AutomationRoots::none()), || run(&mut s, "edit.copy", json!({})));
+    assert_eq!(s.clipboard.images.values().map(|b| b.is_proxy()).collect::<Vec<_>>(), [true]);
+    let confined = s.clipboard.clone();
+    run(&mut s, "edit.copy", json!({}));
+
+    for (clip, preview) in [(&confined, true), (&s.clipboard, false)] {
+        let (svg, svg_warnings) = clip.svg_with_warnings().unwrap().unwrap();
+        let (_, pdf_warnings) = clip.pdf().unwrap().unwrap();
+        let (_, _, _, png_warnings) = clip.png(1.0).unwrap().unwrap();
+        for (format, warnings) in [(SVG, svg_warnings), (PDF, pdf_warnings), (PNG, png_warnings)] {
+            assert_eq!(warnings.iter().any(|w| w.contains("1 linked image output as its preview")), preview, "{format}: {warnings:?}");
+        }
+        assert_eq!(svg.len() < 1 << 20, preview, "{} bytes of SVG", svg.len());
+    }
 }
 
 /// The Type tool pastes the text it copied with its formatting, unless pasted text is kept plain.

@@ -3,7 +3,7 @@
 
 use craft_geom::Rect;
 use serde_json::json;
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::appearance::{AppearanceItem, StrokeLayer};
 use vectorcraft_doc::{Effect, Knockout, Node};
 
@@ -116,6 +116,26 @@ fn traps_across_the_edge_of_a_clip_group_follow_its_clipping_path() {
 fn assert_whole(t: &Node) {
     let b = t.geometric_bounds().unwrap();
     assert!((b.y0 - 20.0).abs() < 0.1 && (b.y1 - 80.0).abs() < 0.1, "whole, so it follows an edit of the clipping path: {b:?}");
+}
+
+/// A gradient fitted to a member of a clip group goes on into a trap across the edge of the group at
+/// its place in the whole member, not in the part the clipping path shows.
+#[test]
+fn a_gradient_in_a_clip_group_keeps_its_place_in_a_trap_across_the_edge() {
+    let mut s = session();
+    let ground = rect(&mut s, Rect::new(10.0, 10.0, 90.0, 90.0), BLUE);
+    let whole = Rect::new(20.0, 20.0, 80.0, 80.0);
+    let art = rect(&mut s, whole, YELLOW);
+    let stops = vec![GradientStop::new(0.0, Color::cmyk(0.0, 0.0, 0.4, 0.0)), GradientStop::new(1.0, YELLOW)];
+    let ramp = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+    change(&mut s, art, |n| n.appearance.set_fill(Paint::Gradient(Box::new(ramp.clone()))));
+    let [_, group] = clipped(&mut s, &[art]);
+
+    let new = trap(&mut s, &[ground, group]);
+    let around = traps(&s, new[0]);
+    assert_eq!(around.len(), 1);
+    let want = GradientPaint { geom: Some(ramp.resolve(whole)), ..ramp };
+    assert_eq!(around[0].appearance.fill_paint(), Paint::Gradient(Box::new(want)));
 }
 
 /// The traps inside a clip group are the same with selected art in front of it, which covers them.

@@ -39,8 +39,10 @@ pub struct Limits {
     pub max_nodes: usize,
     /// The object-visit budget while the drawing is built: each child-list entry (including a
     /// zero id or one the cycle or depth check then skips) and each child of a compound path.
+    /// The art in perspective envelopes has a budget of its own, a quarter as large.
     pub max_items: usize,
-    /// Cubic segments materialized for paths and shapes, across the whole drawing.
+    /// Cubic segments materialized for paths and shapes, across the whole drawing. The art in
+    /// perspective envelopes has a budget of its own, a quarter as large.
     /// One segment is three points. Charged before those points are allocated. A drawing that
     /// shows each path once needs at most one for each of its nodes, so a small file may have
     /// fewer in the same way.

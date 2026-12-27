@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 
 use crate::*;
 
+mod output;
+
 /// The default settings as JSON.
 fn defaults() -> Value {
     cmd::webexport::WebSettings::default().to_json()

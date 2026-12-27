@@ -39,6 +39,21 @@ fn frame(s: &Session, id: NodeId) -> Rect {
     }
 }
 
+/// 12 pt area type of `story` in a 120 × 40 frame, all of it scaled by `by` about the page's origin.
+fn scaled_area(by: f64, story: &str) -> (Session, NodeId) {
+    let mut s = session();
+    let id = area(&mut s, 0.0, 0.0, 120.0, 40.0, story);
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("not text") };
+    t.xf = Affine::scale(by);
+    (s, id)
+}
+
+/// The bounds of the frame on the page.
+fn page_frame(s: &Session, id: NodeId) -> Rect {
+    text(s, id).area_frame().unwrap().bounds().unwrap()
+}
+
 fn layout(s: &Session, id: NodeId) -> TextLayout {
     vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text(s, id))
 }
@@ -378,6 +393,88 @@ fn reshape_area_takes_untrusted_params() {
         assert!(layout(&s, id).overflow);
         s.execute("edit.undo", &json!({})).unwrap();
     }
+}
+
+/// The coordinate limit applies to a frame as it is on the page, not in the type's own space: a frame
+/// scaled down reaches 5000 pt in each of the commands that reshape it, and one scaled up is refused
+/// 5,000,000 pt out.
+#[test]
+fn a_scaled_frame_is_limited_on_the_page() {
+    let on_page = |s: &Session, id: NodeId, want: Rect| {
+        let got = page_frame(s, id);
+        assert!(near(got.origin(), want.origin()) && near(Point::new(got.x1, got.y1), Point::new(want.x1, want.y1)), "{got:?} {want:?}");
+    };
+    let all = [[0, 0], [0, 1], [0, 2], [0, 3]];
+
+    let (mut s, id) = scaled_area(0.001, "Area");
+    s.execute("text.reshapeArea", &json!({"id": id.0, "anchors": all, "dx": 5000, "dy": 0})).unwrap();
+    on_page(&s, id, Rect::new(5000.0, 0.0, 5000.12, 0.04));
+    // Widened as a bounding box: the frame takes the change, and the type keeps its size.
+    s.execute("object.transform", &json!({"ids": [id.0], "matrix": [2, 0, 0, 1, 0, 0], "typeAreas": true})).unwrap();
+    on_page(&s, id, Rect::new(10000.0, 0.0, 10000.24, 0.04));
+    assert_eq!(text(&s, id).xf, Affine::scale(0.001));
+    s.execute("text.areaOptions", &json!({"ids": [id.0], "width": 6000})).unwrap();
+    on_page(&s, id, Rect::new(10000.0, 0.0, 16000.0, 0.04));
+
+    // A size that would take the frame past the limit is an error, and the options given with it are
+    // not set either.
+    s.execute("text.reshapeArea", &json!({"id": id.0, "anchors": all, "dx": 0, "dy": 9.5e5})).unwrap();
+    let (n, before) = (undo_len(&s), text(&s, id));
+    let e = s.execute("text.areaOptions", &json!({"ids": [id.0], "height": 100000, "inset": 2})).unwrap_err().to_string();
+    assert!(e.contains("would reach past the canvas"), "{e}");
+    assert_eq!((undo_len(&s), text(&s, id)), (n, before));
+
+    // 5,000,000 pt out on the page, and 2,000,000,000 pt out in the type's own space, where the
+    // layout holds no text.
+    for (by, dx) in [(1000.0, 5e6), (0.001, 2e6)] {
+        let (mut s, id) = scaled_area(by, "Area");
+        let (n, before) = (undo_len(&s), text(&s, id));
+        let e = s.execute("text.reshapeArea", &json!({"id": id.0, "anchors": all, "dx": dx, "dy": 0})).unwrap_err().to_string();
+        assert!(e.contains("would reach past the canvas"), "{by}: {e}");
+        assert_eq!((undo_len(&s), text(&s, id)), (n, before), "{by}");
+    }
+}
+
+/// A bounding box resize that would take a frame past either limit is an error. The type is not
+/// scaled in its place, also when it is not selected and its copy is resized.
+#[test]
+fn a_frame_resized_out_of_reach_leaves_the_type_as_it_is() {
+    // 4,800,000 pt wide on the page, and 2,400,000,000 pt wide in the type's own space.
+    for (by, wider) in [(1000.0, 40.0), (1e-5, 2e7)] {
+        for copy in [false, true] {
+            let (mut s, id) = scaled_area(by, "Area");
+            s.execute("select.none", &json!({})).unwrap();
+            let (n, before) = (undo_len(&s), s.doc().unwrap().doc.clone());
+            let p = json!({"ids": [id.0], "matrix": [wider, 0, 0, 1, 0, 0], "typeAreas": true, "copy": copy});
+            let e = s.execute("object.transform", &p).unwrap_err().to_string();
+            assert!(e.contains("would reach past the canvas"), "{by} {copy}: {e}");
+            assert_eq!(undo_len(&s), n, "{by} {copy}");
+            assert_eq!(s.doc().unwrap().doc, before, "{by} {copy}");
+        }
+    }
+}
+
+/// Auto Size fits a scaled frame wherever it is on the page, and stops at the page's coordinate limit.
+#[test]
+fn auto_size_of_a_scaled_frame_is_limited_on_the_page() {
+    let all = [[0, 0], [0, 1], [0, 2], [0, 3]];
+    let narrowed = |by: f64, dx: f64, dy: f64| {
+        let (mut s, id) = scaled_area(by, STORY);
+        s.execute("text.areaOptions", &json!({"ids": [id.0], "fit": "autoHeight"})).unwrap();
+        s.execute("text.reshapeArea", &json!({"id": id.0, "anchors": all, "dx": dx, "dy": dy})).unwrap();
+        let before = page_frame(&s, id);
+        s.execute("text.reshapeArea", &json!({"id": id.0, "anchors": [[0, 1], [0, 2]], "dx": -60.0 * by, "dy": 0})).unwrap();
+        assert_eq!(text(&s, id).area.fit, vectorcraft_doc::AreaFit::AutoHeight, "{by}");
+        (before, page_frame(&s, id), layout(&s, id).overflow)
+    };
+    // At 999,950 pt, the frame is 50,000 units from the end of the range the layout takes. Far out on
+    // both axes, the frame still counts as a rectangle.
+    for (dx, dy) in [(0.0, 5000.0), (0.0, 999_950.0), (800_000.0, 800_000.0)] {
+        let (before, after, overflow) = narrowed(0.001, dx, dy);
+        assert!(after.height() > before.height() * 1.5 && !overflow, "{before:?} {after:?}");
+    }
+    let (before, after, overflow) = narrowed(1000.0, 0.0, 3.85e6);
+    assert!(after.height() >= before.height() && after.y1 <= vectorcraft_doc::MAX_COORD && overflow, "{before:?} {after:?}");
 }
 
 #[test]
@@ -795,4 +892,47 @@ fn letters_at_the_edge_of_a_symbols_art_are_picked() {
         assert_eq!(drag(stem), [id], "{what}: a drag in a stem");
         assert!(drag(gap).is_empty(), "{what}: a drag between the stems");
     }
+}
+
+/// In an enlarged copy of a symbol instance in an unclipped Repeater, the 9-slice guides stretch the
+/// type between them more than the copy. A click near the top of a letter's stem there picks the
+/// Repeater, and one between the stems picks nothing.
+#[test]
+fn letters_that_guides_stretch_in_a_repeaters_copy_are_picked() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, RepeatKind, RepeatSpec, Symbol};
+    let mut s = session();
+    let at = json!({"x": 0, "y": 0, "size": 200, "area": {"width": 900, "height": 200}, "text": "HHHH"});
+    let id = id_of(&s.execute("text.create", &at).unwrap());
+    s.execute("text.areaOptions", &json!({"ids": [id.0], "firstBaseline": "fixed", "firstBaselineMin": 0})).unwrap();
+    let mut t = text(&s, id);
+    t.xf = Affine::IDENTITY;
+    let (area, letter) = (frame(&s, id), glyph_box(&t, 3));
+
+    let mut d = Document::new(1200.0, 1200.0);
+    let path = |d: &mut Document, r: Rect| Arc::new(Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), Appearance::default()));
+    // The frame fills the cell between the guides of the art, which is twice as wide and high.
+    let back = path(&mut d, area.inflate(area.width() / 2.0, area.height() / 2.0));
+    let type_ = Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(t))));
+    let art = Arc::new(Node::group(d.alloc_id(), vec![back, type_]));
+    d.symbols.push(Symbol { dynamic: false, name: "Type".into(), art });
+    d.set_symbol_nine_slice("Type", Some(Default::default()));
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Type".into(), xf: Affine::IDENTITY });
+    let boundary = path(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0));
+    let mut spec = RepeatSpec::repeater(vec![Arc::new(instance)], boundary);
+    let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    (grid.clipped, grid.content) = (false, 300.0);
+
+    let copies = spec.expand(Some(&d));
+    assert_eq!(copies.len(), 1, "setup: one copy");
+    let NodeKind::SymbolInstance { xf, .. } = &copies[0].children().unwrap()[0].kind else { panic!("an instance") };
+    let cell = d.symbol_boxes().slice_map("Type", *xf).unwrap().cell_at(area.center());
+    let [_, _, _, high, ..] = cell.as_coeffs();
+    assert!(high > 4.5, "setup: the cell between the guides is stretched more than 3 times: {high}");
+    let (stem, gap) = (cell * Point::new(letter.x0 + 8.0, letter.y0 + 20.0), cell * Point::new(letter.center().x, letter.y0 + 20.0));
+
+    let id = d.alloc_id();
+    d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::Repeat(spec))).unwrap();
+    assert_eq!(picked(&d, stem), Some(id), "in a stem");
+    assert_eq!(picked(&d, gap), None, "between the stems");
 }

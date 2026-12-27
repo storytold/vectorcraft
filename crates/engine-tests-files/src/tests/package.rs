@@ -150,7 +150,9 @@ fn package_copies_the_font_used_only_in_a_graph_design() {
     save(&mut s, &dir.file("doc.vectorcraft"));
     let loaded = run(&mut s, "text.useDocumentFonts", json!({}));
     assert_eq!(loaded["fonts"][0]["family"], family, "{loaded}");
-    assert_eq!(run(&mut s, "text.fonts", json!({})), json!([]));
+    let fonts = run(&mut s, "text.fonts", json!({}));
+    assert_eq!(fonts.as_array().unwrap().len(), 1, "{fonts}");
+    assert_eq!((&fonts[0]["family"], &fonts[0]["objects"], &fonts[0]["status"]), (&json!(family), &json!(1), &json!("exact")), "{fonts}");
 
     let r = run(&mut s, "file.package", json!({"folder": dir.file("out")}));
     assert_eq!(r["fonts"], 1, "{r}");
@@ -323,8 +325,7 @@ fn a_package_holding_earlier_artwork_finds_its_links_where_they_were() {
     let earlier = s.prepare_package(&json!({})).unwrap();
     std::fs::create_dir_all(dir.0.join("other")).unwrap();
     save(&mut s, &dir.file("other/flyer.vectorcraft"));
-    let now = s.prepare_package(&json!({})).unwrap();
-    let (r, _) = write_prepared(now.holding(earlier));
+    let (r, _) = write_prepared(earlier.refresh(&mut s, &json!({})).unwrap());
     assert_eq!((r["links"].as_u64(), r["missingLinks"].clone()), (Some(2), json!([])), "{r}");
     let zip = unzip(&vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap());
     assert_eq!(zip["flyer Folder/Links/blue.png"], beside);
@@ -342,9 +343,8 @@ fn a_package_holding_earlier_artwork_keeps_the_file_it_was_read_from() {
     s.doc_mut().unwrap().import_losses = vec!["hidden layers".into()];
     let earlier = s.prepare_package(&package).unwrap();
     s.doc_mut().unwrap().import_losses.clear();
-    let now = s.prepare_package(&package).unwrap();
     let mut written = vec![];
-    let result = now.holding(earlier).write(&mut |path, _| {
+    let result = earlier.refresh(&mut s, &package).unwrap().write(&mut |path, _| {
         written.push(path.to_string());
         Ok(())
     });
@@ -447,6 +447,22 @@ fn a_package_never_replaces_the_file_an_import_left_things_out_of() {
     s.doc_mut().unwrap().import_losses.clear();
     run(&mut s, "file.package", package);
     assert_ne!(std::fs::read(&source).unwrap(), b"the original");
+}
+
+/// Every file the document was read from is kept, not only the first one.
+#[test]
+fn a_package_never_replaces_another_file_read_with_things_left_out() {
+    let dir = Folder::new("package-lossy-second");
+    let mut s = poster(&dir);
+    let source = dir.file("handoff/poster.vectorcraft");
+    write(&source, b"the original");
+    let st = s.doc_mut().unwrap();
+    st.imported_from = Some(dir.file("elsewhere.eps"));
+    st.import_losses = vec!["hidden layers".into()];
+    st.other_losses = serde_json::from_value(json!({"files": [{"file": source, "losses": ["a filter"]}]})).unwrap();
+    let e = s.execute("file.package", &json!({"folder": dir.0, "name": "handoff"})).unwrap_err().to_string();
+    assert!(e.contains("would be overwritten"), "{e}");
+    assert_eq!(std::fs::read(&source).unwrap(), b"the original");
 }
 
 /// A path that comes to lead to a kept file while the package is written is refused when its turn

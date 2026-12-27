@@ -344,7 +344,11 @@ fn material_asset_export_keeps_textures_and_mapping() {
         let exported = command(&mut s, "assets.export3D", json!({"assets":assets}));
         let file =
             |f: &Value| (f["name"].as_str().unwrap().to_string(), vectorcraft_format::base64_decode(f["dataBase64"].as_str().unwrap()).unwrap());
-        exported["files"].as_array().unwrap().iter().map(file).collect()
+        let files: Vec<_> = exported["files"].as_array().unwrap().iter().map(file).collect();
+        let d = &s.doc().unwrap().doc;
+        let asset = d.asset(assets[0].as_u64().unwrap()).unwrap();
+        assert_eq!(crate::cmd::mesh_file_count(d, asset), Ok(files.len()), "{format}");
+        files
     };
     let picture = |files: &[(String, Vec<u8>)], name: &str| {
         let (_, bytes) = files.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("no {name}"));

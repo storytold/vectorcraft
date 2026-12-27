@@ -3,12 +3,12 @@ use std::collections::{HashMap, HashSet};
 use craft_geom::Point;
 
 use super::MAX_INLINE_DEPTH;
-use super::exporter::{GlyphLine, blend, in_range, norm, to_path, writable, xf};
+use super::exporter::{GlyphLine, blend, ctm, in_range, norm, to_path, writable, writable_through, xf};
 use super::images::{ImageKey, embed};
 use super::nodes::{PaintOverprint, opaque_paint};
 use super::{
-    Affine, AppearanceItem, BezPath, BlendMode, Color, Cow, Embedding, Exporter, Fill, FillRule, Glyph, GlyphId, KrillaGlyph, LineCap, LineJoin,
-    ListMarker, Mark, Node, NormalizedF32, Paint, Path, Rect, Shape, Size, Stroke, StrokeLayer, Surface, TextLayout, TextObject, krilla, write,
+    Affine, AppearanceItem, BezPath, BlendMode, Color, Cow, Embedding, Exporter, Fill, FillRule, GlyphId, KrillaGlyph, LineCap, LineJoin, ListMarker,
+    Mark, Node, NormalizedF32, Paint, Path, Rect, Shape, Size, Stroke, StrokeLayer, Surface, TextLayout, TextObject, krilla, write,
 };
 use crate::tags::{Shown, Tag, Tagging};
 use vectorcraft_doc::FillLayer;
@@ -22,7 +22,7 @@ impl Exporter<'_> {
     fn character_stroke(&mut self, s: &mut Surface, (bp, path): (&BezPath, &Path), st: &StrokeLayer, page: Rect, bounds: Rect, text_xf: Affine) {
         let overprint = PaintOverprint::Character(st.overprint);
         if !self.enlarged_stroke(s, bp, st, page, bounds, overprint, text_xf) {
-            self.stroke(s, (bp, None), path, FillRule::NonZero, st, page, bounds, overprint, Some(&xf(text_xf)));
+            self.text_space_stroke(s, (bp, path), st, page, bounds, overprint, text_xf);
         }
     }
 
@@ -72,9 +72,7 @@ impl Exporter<'_> {
             }
             bars_source = source_xf.map(|xf| xf * fill_stroke_bars.clone());
             fill_stroke_bars.apply_affine(t.xf);
-            if let Some(path) = to_path(s, &fill_stroke_bars) {
-                self.text_items(s, &[AppearanceItem::Fill(fl.clone())], (&fill_stroke_bars, bars_source.as_ref()), &path, page, tb);
-            }
+            self.outline_items(s, &[AppearanceItem::Fill(fl.clone())], (&fill_stroke_bars, bars_source.as_ref()), page, tb);
         }
         // The object's own fills and strokes paint the whole outline: those below the Characters
         // row under the characters, the others over them.
@@ -86,10 +84,10 @@ impl Exporter<'_> {
             }
             let source = source_xf.map(|xf| xf * all.clone());
             all.apply_affine(t.xf);
-            to_path(s, &all).map(|p| (all, source, p))
+            let path = to_path(s, &all);
+            (all, source, path)
         });
-        let all = all.flatten();
-        if let Some((bp, source, path)) = &all {
+        if let Some((bp, source, Some(path))) = &all {
             self.text_items(s, below, (bp, source.as_ref()), path, page, tb);
         }
         // A see-through solid fill of the object's own right over characters without paint is
@@ -101,8 +99,14 @@ impl Exporter<'_> {
         let filled = faded.map(|fl| filled_with(t, &fl.paint));
         let t = filled.as_ref().unwrap_or(t);
         let above = if faded.is_some() { above.get(1..).unwrap_or_default() } else { above };
+        if let Some((bp, _, None)) = &all {
+            // Brush art can paint any distance from its stroke.
+            let brushes = if vectorcraft_brush::reach(&self.symbols, n) > 0.0 { f64::INFINITY } else { 0.0 };
+            self.items_past_limits(s, below.iter().chain(above), bp, brushes, page);
+        }
         if let Some(fl) = faded {
-            s.push_opacity(norm(fl.opacity));
+            let overprints = self.overprints_on(s, BlendMode::Normal);
+            self.push_paint_opacity(s, page, fl.opacity, overprints);
         }
         // Real text: the characters' fills as text in embedded fonts. The type's transform is
         // pushed for each fill and stroke of the characters, inside its form when the fill or
@@ -115,6 +119,14 @@ impl Exporter<'_> {
         let glyphs = ByRun::new(&layout.glyphs, t.runs.len(), |g| g.run);
         let ruby = ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
         let bars = ByRun::new(&bars, t.runs.len(), |(run, _)| *run);
+        // The characters' tiles, strokes and color glyphs' art are placed in text space.
+        let placement = self.tile_placement;
+        self.tile_placement = placement * t.xf;
+        // What the page shows of the type, in text space: no point of it when it is flattened, or drawn
+        // through a clear fill of its own.
+        let nowhere = Rect::new(f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        let clear = faded.is_some_and(|fl| fl.opacity <= 0.0);
+        let shown = Some(text_page.filter(|_| !clear).unwrap_or(nowhere));
         for (i, run) in t.runs.iter().enumerate() {
             let mut bp = BezPath::new();
             for (_, g) in glyphs.of(i).chain(ruby.of(i)) {
@@ -128,7 +140,7 @@ impl Exporter<'_> {
             bp.extend(run_bars.iter());
             if let (Some((fl, st, width)), Some(text)) = (fill_stroke, plain.as_deref()) {
                 s.push_transform(&text_space);
-                let (left, _) = self.glyph_text(s, &layout, &glyphs, i, text, &fl.paint, Some((st, width)), true, None, true);
+                let (left, _) = self.glyph_text(s, &layout, &glyphs, i, text, &fl.paint, Some((st, width)), shown, None, true);
                 s.pop();
                 fill_stroke_rest.extend(left.iter());
                 continue;
@@ -137,12 +149,12 @@ impl Exporter<'_> {
             // Colour bitmap glyphs (emoji) real text doesn't write: all of them, or those it leaves.
             let mut images: Option<Vec<usize>> = None;
             let overprint = PaintOverprint::Character(run.style.overprint_fill);
-            overprint.draw_non_contour(self, s, fill, |ex, s| {
+            overprint.draw_non_contour(self, s, fill, BlendMode::Normal, |ex, s| {
                 s.push_transform(&text_space);
                 // The outlines left to fill as paths: all of them, or those real text leaves.
                 let outlines = match plain.as_deref().filter(|_| !fill.is_none() && !ex.area_paint(fill, true)) {
                     Some(text) => {
-                        let (mut left, unwritten) = ex.glyph_text(s, &layout, &glyphs, i, text, fill, None, true, Some(false), faded.is_some());
+                        let (mut left, unwritten) = ex.glyph_text(s, &layout, &glyphs, i, text, fill, None, shown, Some(false), faded.is_some());
                         images = Some(unwritten);
                         left.extend(run_bars.iter());
                         if faded.is_some() {
@@ -156,11 +168,14 @@ impl Exporter<'_> {
                 let style = (1.0, BlendMode::Normal, overprint);
                 let rule = krilla::paint::FillRule::NonZero;
                 let page = text_page.unwrap_or(page);
-                if let Some(path) = to_path(s, &outlines)
+                if let Some(path) = ex.art_path(s, &outlines, 0.0, shown.filter(|_| ex.paint_shows(fill, 1.0)))
                     && !ex.area(s, (&path, &outlines), rule, fill, style, layout.bounds, outlines.bounding_box(), true, page)
-                    && let Some(paint) = ex.paint(s, fill, layout.bounds)
                 {
-                    ex.fill_path(s, (&outlines, &path), Fill { paint, opacity: NormalizedF32::ONE, rule }, opaque_paint(fill), page);
+                    if let Some(paint) = ex.paint(s, fill, layout.bounds) {
+                        ex.fill_path(s, (&outlines, &path), Fill { paint, opacity: NormalizedF32::ONE, rule }, opaque_paint(fill), page);
+                    } else {
+                        ex.paint_past_limits(s, fill, outlines.bounding_box(), shown);
+                    }
                 }
                 s.pop();
             });
@@ -168,14 +183,14 @@ impl Exporter<'_> {
             let images = images.unwrap_or_else(|| glyphs.of(i).map(|(gi, _)| gi).collect());
             s.push_transform(&text_space);
             for g in images.iter().filter_map(|&gi| layout.glyphs.get(gi)) {
-                self.glyph_image(s, g);
+                self.glyph_image(s, g, shown);
                 // COLR and SVG glyphs: their layers, as art.
                 if let Some(text_page) = text_page
                     && let Some(art) = g.placed_colour(Affine::IDENTITY)
                 {
-                    let shown = self.glyph_page(s, &art, text_page);
+                    let art_page = self.glyph_page(s, &art, text_page);
                     let tagging = std::mem::take(&mut self.tagging);
-                    self.node(s, &art, shown, true);
+                    self.node(s, &art, art_page, true);
                     self.tagging = tagging;
                 }
             }
@@ -191,7 +206,7 @@ impl Exporter<'_> {
                     s.push_transform(&text_space);
                     // The paint only lets the writer write the text; the glyphs it can't write
                     // as text draw nothing, and colour bitmap glyphs are drawn already.
-                    self.glyph_text(s, &layout, &glyphs, i, text, &Paint::solid(Color::gray(0.0)), None, false, None, false);
+                    self.glyph_text(s, &layout, &glyphs, i, text, &Paint::solid(Color::gray(0.0)), None, None, None, false);
                     s.pop();
                 });
             } else if let Some(text) = plain.as_deref().filter(|_| glyphs.of(i).any(|(_, g)| g.bend.is_some())) {
@@ -201,17 +216,21 @@ impl Exporter<'_> {
                 self.invisible = true;
                 crate::forms::form(s, Mark::Invisible, |s| {
                     s.push_transform(&text_space);
-                    self.glyph_text(s, &layout, &glyphs, i, text, &Paint::solid(Color::gray(0.0)), None, false, Some(true), false);
+                    self.glyph_text(s, &layout, &glyphs, i, text, &Paint::solid(Color::gray(0.0)), None, None, Some(true), false);
                     s.pop();
                 });
             }
-            s.push_transform(&text_space);
-            let path = run.style.has_stroke().then(|| to_path(s, &bp)).flatten();
-            s.pop();
-            if let Some(path) = path {
-                self.character_stroke(s, (&bp, &path), &run.style.stroke_layer(), page, layout.bounds, t.xf);
+            if run.style.has_stroke() {
+                let st = run.style.stroke_layer();
+                s.push_transform(&text_space);
+                let path = self.art_path(s, &bp, st.reach(), shown.filter(|_| self.paint_shows(&st.paint, st.opacity)));
+                s.pop();
+                if let Some(path) = path {
+                    self.character_stroke(s, (&bp, &path), &st, page, layout.bounds, t.xf);
+                }
             }
         }
+        self.tile_placement = placement;
         if let Some(fl) = faded {
             faded_rest.apply_affine(t.xf);
             self.fill_opaque(s, fl, &faded_rest, page, tb);
@@ -220,16 +239,12 @@ impl Exporter<'_> {
         if let Some((fl, st, _)) = fill_stroke {
             let mut rest_source = source_xf.map(|xf| xf * fill_stroke_rest.clone());
             fill_stroke_rest.apply_affine(t.xf);
-            if let Some(path) = to_path(s, &fill_stroke_rest) {
-                self.text_items(s, &[AppearanceItem::Fill(fl.clone())], (&fill_stroke_rest, rest_source.as_ref()), &path, page, tb);
-            }
+            self.outline_items(s, &[AppearanceItem::Fill(fl.clone())], (&fill_stroke_rest, rest_source.as_ref()), page, tb);
             fill_stroke_rest.extend(fill_stroke_bars.iter());
             if let (Some(rest), Some(bars)) = (rest_source.as_mut(), bars_source.as_ref()) {
                 rest.extend(bars.iter());
             }
-            if let Some(path) = to_path(s, &fill_stroke_rest) {
-                self.text_items(s, &[AppearanceItem::Stroke(st.clone())], (&fill_stroke_rest, rest_source.as_ref()), &path, page, tb);
-            }
+            self.outline_items(s, &[AppearanceItem::Stroke(st.clone())], (&fill_stroke_rest, rest_source.as_ref()), page, tb);
         }
         s.set_fill(None);
         s.set_stroke(None);
@@ -253,7 +268,7 @@ impl Exporter<'_> {
             }
             self.inline_depth -= 1;
         }
-        if let Some((bp, source, path)) = &all {
+        if let Some((bp, source, Some(path))) = &all {
             self.text_items(s, above, (bp, source.as_ref()), path, page, tb);
         }
         if let Some(outer) = outer {
@@ -269,10 +284,11 @@ impl Exporter<'_> {
         match self.tagging {
             Tagging::Off => return None,
             Tagging::On => {
-                if !u32::try_from(self.tags.len()).ok().is_some_and(|index| crate::tags::mark(s, false, index)) {
+                let Some(index) = u32::try_from(self.tags.len()).ok().filter(|index| crate::tags::mark(s, false, *index)) else {
                     self.warn("some text couldn't be tagged and is left out of the structure tree");
                     return None;
-                }
+                };
+                self.linked.add_text(index);
                 self.tags.push(Tag { node: n.id, actual: None });
             }
             Tagging::Again(index) => {
@@ -343,9 +359,32 @@ impl Exporter<'_> {
     /// Fill a type object's glyph outlines `bp` with its own fill `fl` at full opacity, in a group
     /// that has the fill's (`tb`: the type's bounds).
     fn fill_opaque(&mut self, s: &mut Surface, fl: &FillLayer, bp: &BezPath, page: Rect, tb: Rect) {
-        let Some(path) = to_path(s, bp) else { return };
+        let Some(path) = self.art_path(s, bp, 0.0, self.paint_shows(&fl.paint, fl.opacity).then_some(page)) else { return };
         let opaque = AppearanceItem::Fill(FillLayer { opacity: 1.0, ..fl.clone() });
         self.text_items(s, &[opaque], (bp, None), &path, page, tb);
+    }
+
+    /// [`Self::text_items`] on outlines `bp` that have no path yet. Those that can't be written are
+    /// noted ([`Self::items_past_limits`]).
+    fn outline_items(&mut self, s: &mut Surface, items: &[AppearanceItem], (bp, source): (&BezPath, Option<&BezPath>), page: Rect, tb: Rect) {
+        match to_path(s, bp) {
+            Some(path) => self.text_items(s, items, (bp, source), &path, page, tb),
+            None => self.items_past_limits(s, items, bp, 0.0, page),
+        }
+    }
+
+    /// Note outlines `bp`, which `s` can't hold, where one of the fills and strokes `items` would
+    /// show on `page` ([`Self::outline_past_limits`]). `brushes`: how far past the strokes their brush
+    /// art paints.
+    #[inline(never)]
+    fn items_past_limits<'i>(&mut self, s: &Surface, items: impl IntoIterator<Item = &'i AppearanceItem>, bp: &BezPath, brushes: f64, page: Rect) {
+        let reach = |item: &AppearanceItem| match item {
+            AppearanceItem::Fill(fl) => fl.paint.contour_outset(),
+            AppearanceItem::Stroke(st) => st.reach() + if st.brush.is_some() { brushes } else { 0.0 },
+        };
+        if let Some(reach) = items.into_iter().filter(|i| self.item_shows(i)).map(reach).reduce(f64::max) {
+            self.outline_past_limits(s, bp, reach, Some(page));
+        }
     }
 
     /// Some of a type object's own fills and strokes (`items`) on its glyph outlines `bp` (`path`;
@@ -365,20 +404,23 @@ impl Exporter<'_> {
             match item {
                 AppearanceItem::Fill(fl) if fl.visible => {
                     let overprint = PaintOverprint::Object(fl.overprint);
-                    overprint.draw_non_contour(self, s, &fl.paint, |ex, s| {
+                    overprint.draw_non_contour(self, s, &fl.paint, fl.blend, |ex, s| {
                         let style = (fl.opacity, fl.blend, overprint);
                         let rule = krilla::paint::FillRule::NonZero;
-                        if !ex.area(s, (path, bp), rule, &fl.paint, style, tb, bp.bounding_box(), true, page)
-                            && let Some(paint) = ex.paint(s, &fl.paint, tb)
-                        {
-                            let bl = fl.blend != BlendMode::Normal;
-                            if bl {
-                                s.push_blend_mode(blend(fl.blend));
-                            }
-                            ex.fill_path(s, (bp, path), Fill { paint, opacity: norm(fl.opacity), rule }, opaque_paint(&fl.paint), page);
-                            if bl {
-                                s.pop();
-                            }
+                        if ex.area(s, (path, bp), rule, &fl.paint, style, tb, bp.bounding_box(), true, page) {
+                            return;
+                        }
+                        let Some(paint) = ex.paint(s, &fl.paint, tb) else {
+                            ex.paint_past_limits(s, &fl.paint, bp.bounding_box(), (fl.opacity > 0.0).then_some(page));
+                            return;
+                        };
+                        let bl = fl.blend != BlendMode::Normal;
+                        if bl {
+                            s.push_blend_mode(blend(fl.blend));
+                        }
+                        ex.fill_path(s, (bp, path), Fill { paint, opacity: norm(fl.opacity), rule }, opaque_paint(&fl.paint), page);
+                        if bl {
+                            s.pop();
                         }
                     });
                 }
@@ -399,12 +441,16 @@ impl Exporter<'_> {
     /// searchable) → the outlines of the glyphs left to draw as paths:
     /// those of fonts that can't be embedded, and missing glyphs. Glyphs sharing a font, a frame
     /// (size, scale, rotation) and a layout line are written together. Colour glyphs (bitmap emoji,
-    /// COLR, SVG), with `images`, are written as text too, which draws their images or layers; the
+    /// COLR, SVG), where `shown` is given, are written as text too, which draws their images or layers; the
     /// indices of those it can't write or draw (SVG glyphs) are returned with the outlines. The
     /// hyphen the layout adds where it breaks a line inside a word ([`break_hyphen`]) is written
     /// as the character its glyph stands for, on its own after the glyphs before it. The glyphs of
     /// a list marker are written as the marker's characters ([`marker_chars`]), apart from the
     /// plain text's glyphs; a marker glyph that stands for none of them is drawn as a path.
+    ///
+    /// `shown`: what the page shows, in text space, for text that is seen: its colour glyphs are
+    /// written too, and lines past the coordinates a file holds are noted
+    /// ([`Self::glyphs_past_limits`]). `None` for invisible text.
     ///
     /// `stroke`: the stroke the glyphs are also written with, and its width in text space (the
     /// text is then filled, then stroked).
@@ -425,7 +471,7 @@ impl Exporter<'_> {
         text: &str,
         fill: &Paint,
         stroke: Option<(&StrokeLayer, f64)>,
-        images: bool,
+        shown: Option<Rect>,
         bent: Option<bool>,
         stands_in: bool,
     ) -> (BezPath, Vec<usize>) {
@@ -439,20 +485,23 @@ impl Exporter<'_> {
         let mut marker: Option<(usize, Vec<Option<std::ops::Range<usize>>>)> = None;
         // The glyphs of `line`, for a line left out of text that stands in for outlines.
         let mut in_line: Vec<usize> = vec![];
-        let left_out = |ex: &mut Self, rest: &mut BezPath, (drawn, written): (bool, bool), glyphs: &mut Vec<usize>| {
-            if !written && let Tagging::Inside(shown) = &mut ex.tagging {
-                shown.written = false;
+        let left_out = |ex: &mut Self, s: &Surface, rest: &mut BezPath, (drawn, written): (bool, bool), glyphs: &mut Vec<usize>| {
+            if !written && let Tagging::Inside(tag) = &mut ex.tagging {
+                tag.written = false;
             }
+            let line = glyphs.iter().filter_map(|&gi| layout.glyphs.get(gi));
             if !drawn && stands_in {
-                for g in glyphs.iter().filter_map(|&gi| layout.glyphs.get(gi)) {
+                for g in line {
                     rest.extend(g.outline.iter());
                 }
+            } else if !written {
+                ex.glyphs_past_limits(s, line, fill, shown);
             }
             glyphs.clear();
         };
         for (gi, g) in glyphs.of(run) {
             let coloured = g.image.is_some() || g.colour.is_some();
-            if coloured && !images {
+            if coloured && shown.is_none() {
                 continue;
             }
             match (bent, g.bend.is_some()) {
@@ -492,22 +541,17 @@ impl Exporter<'_> {
             if g.off_path || (blank && !ch.is_some_and(|c| c.is_whitespace() && !c.is_control())) {
                 continue;
             }
-            // The glyph at the font size of its vertical scale: `frame` maps that size's glyph
-            // space (y down, krilla's) to text space.
-            let [a, b, c, d, ..] = g.xf.as_coeffs();
-            let (sx, sy) = (a.hypot(b), c.hypot(d));
             let font = if g.gid != 0 && ch.is_some() { self.font(g.font_id) } else { None };
-            let det = g.xf.determinant();
-            let Some((font, upem)) = font.filter(|(_, upem)| det.is_finite() && det.abs() > 1e-9 && (1e-3..=1e5).contains(&(upem * sy))) else {
+            let Some((font, upem)) = font.filter(|(_, upem)| has_a_text_size(g, *upem)) else {
                 rest.extend(g.outline.iter());
                 if coloured {
                     unwritten.push(gi);
                 }
                 // Kashidas stand for no characters.
                 if (ch.is_some() || in_marker.is_some())
-                    && let Tagging::Inside(shown) = &mut self.tagging
+                    && let Tagging::Inside(tag) = &mut self.tagging
                 {
-                    shown.written = false;
+                    tag.written = false;
                 }
                 continue;
             };
@@ -520,8 +564,9 @@ impl Exporter<'_> {
                     rest.extend(g.outline.iter());
                 }
             }
-            let size = upem * sy;
-            let frame = g.xf * Affine::scale(1.0 / sy);
+            // The glyph at the font size of its vertical scale: `frame` maps that size's glyph
+            // space (y down, krilla's) to text space.
+            let (size, frame, advance) = glyph_space(g, upem);
             // Keep offset marks with their cluster so the writer maps its characters once.
             // Layout-line identity preserves line/column boundaries despite these offsets.
             let position = line
@@ -529,25 +574,20 @@ impl Exporter<'_> {
                 .filter(|l| {
                     hyphen.is_none() && l.layout_line == g.line && l.face == g.font_id && (l.size - size).abs() < 1e-6 && l.marker == marker_at
                 })
-                .and_then(|l| {
-                    let [a, b, c, d, e, f] = (l.frame.inverse() * frame).as_coeffs();
-                    let same = (a - 1.0).abs() < 1e-6 && b.abs() < 1e-6 && c.abs() < 1e-6 && (d - 1.0).abs() < 1e-6;
-                    same.then_some(Point::new(e, f))
-                });
+                .and_then(|l| pen_in(l.frame, frame));
             let position = match position {
                 Some(position) => position,
                 None => {
                     if let Some(l) = line.take() {
                         let text = text_of(&l);
                         let drawn = self.draw_glyph_line(s, l, text, fill, stroke, layout.bounds);
-                        left_out(self, &mut rest, drawn, &mut in_line);
+                        left_out(self, s, &mut rest, drawn, &mut in_line);
                     }
                     line = Some(GlyphLine { face: g.font_id, font, size, frame, layout_line: g.line, glyphs: vec![], marker: marker_at });
                     Point::ORIGIN
                 }
             };
-            // The glyph's advance in frame units (the last one's ends the line).
-            let advance = g.advance * sy / sx;
+            // The last glyph's advance ends the line.
             if let Some(l) = line.as_mut() {
                 l.glyphs.push((g.gid, position, advance, range));
                 in_line.push(gi);
@@ -557,21 +597,41 @@ impl Exporter<'_> {
                 && let Some(l) = line.take()
             {
                 let drawn = self.draw_glyph_line(s, l, text, fill, stroke, layout.bounds);
-                left_out(self, &mut rest, drawn, &mut in_line);
+                left_out(self, s, &mut rest, drawn, &mut in_line);
             }
         }
         if let Some(l) = line {
             let text = text_of(&l);
             let drawn = self.draw_glyph_line(s, l, text, fill, stroke, layout.bounds);
-            left_out(self, &mut rest, drawn, &mut in_line);
+            left_out(self, s, &mut rest, drawn, &mut in_line);
         }
         (rest, unwritten)
     }
 
-    /// Draw colour bitmap glyph `g`'s image (on `s` in text space), its PNG written once.
-    fn glyph_image(&mut self, s: &mut Surface, g: &vectorcraft_text::PositionedGlyph) {
+    /// Note the glyphs of a line filled with `fill` that [`Self::draw_glyph_line`] left out
+    /// ([`Self::past_limits`]): their outlines where `fill` shows, and colour glyphs whatever it is.
+    /// SVG glyphs are drawn apart from the text.
+    #[inline(never)]
+    fn glyphs_past_limits<'g>(&mut self, s: &Surface, glyphs: impl Iterator<Item = &'g PositionedGlyph>, fill: &Paint, shown: Option<Rect>) {
+        if self.image_left_out.is_none() {
+            return;
+        }
+        for g in glyphs.filter(|g| !is_svg_glyph(g)) {
+            let image = g.placed_image().map(|(image, to_text)| to_text.transform_rect_bbox(image.rect()));
+            let art = g.colour.as_ref().and_then(|art| art.geometric_bounds()).map(|b| g.xf.transform_rect_bbox(b));
+            let outline = (!g.outline.elements().is_empty() && self.paint_shows(fill, 1.0)).then(|| g.outline.control_box());
+            for ink in [image, art, outline].into_iter().flatten() {
+                self.past_limits(s, ink, shown);
+            }
+        }
+    }
+
+    /// Draw colour bitmap glyph `g`'s image (on `s` in text space), its PNG written once. One past
+    /// the coordinates a file holds is noted where `shown` shows it ([`Self::past_limits`]).
+    fn glyph_image(&mut self, s: &mut Surface, g: &vectorcraft_text::PositionedGlyph, shown: Option<Rect>) {
         let Some((image, to_text)) = g.placed_image() else { return };
         if !writable(s, to_text, image.rect()) {
+            self.past_limits(s, to_text.transform_rect_bbox(image.rect()), shown);
             return;
         }
         let cache = ImageKey::glyph(image.blob.content_key());
@@ -613,12 +673,8 @@ impl Exporter<'_> {
                 KrillaGlyph::new(GlyphId::new(*gid), ((next - position.x) / size) as f32, 0.0, (-position.y / size) as f32, 0.0, range.clone(), None)
             })
             .collect();
-        let pens = line
-            .glyphs
-            .iter()
-            .fold(Rect::new(0.0, -size, 0.0, size), |r, (_, p, advance, _)| r.union_pt((p.x, p.y - size)).union_pt((p.x + advance, p.y + size)));
-        let spacing: Vec<f64> = glyphs.iter().flat_map(|g| [f64::from(g.x_advance(1.0)) * 1000.0, f64::from(g.y_offset(1.0)) * 1000.0]).collect();
-        if !(writable(s, line.frame, pens) && in_range(&spacing)) {
+        let pens: Vec<(Point, f64)> = line.glyphs.iter().map(|(_, position, advance, _)| (*position, *advance)).collect();
+        if !line_fits(ctm(s) * line.frame, size, &pens) {
             return (false, false);
         }
         s.push_transform(&xf(line.frame));
@@ -659,13 +715,59 @@ impl Exporter<'_> {
     /// Whether glyph `g` (index `gi` of `layout`) is written as text by [`Self::glyph_text`],
     /// not left as an outline: its font can be embedded, it isn't missing or an SVG glyph, and it
     /// stands for characters (a kashida stands for none), as a list marker's or a line-break
-    /// hyphen's glyphs do. Glyphs that draw nothing count.
+    /// hyphen's glyphs do. Glyphs that draw nothing count, and so do those without a size that text
+    /// can be written at ([`has_a_text_size`]), whose outlines are painted beside the others' text.
     fn writes_as_text(&mut self, layout: &TextLayout, gi: usize, g: &vectorcraft_text::PositionedGlyph) -> bool {
-        g.outline.elements().is_empty()
-            || (g.gid != 0
-                && !is_svg_glyph(g)
-                && (g.len > 0 || layout.marker_of(gi).is_some() || break_hyphen(g).is_some())
-                && self.font(g.font_id).is_some())
+        g.outline.elements().is_empty() || (stands_for_characters(layout, gi, g) && self.font(g.font_id).is_some())
+    }
+
+    /// What [`Self::text`] draws of type `n` (`t`) as paths beside the characters it writes as text,
+    /// in a pattern's tile placed by `placed`, found without writing any of it.
+    pub(super) fn type_art(&self, n: &Node, t: &TextObject, placed: Affine) -> vectorcraft_effects::TypePieces {
+        let (resolved, layout) = super::text_layout(self.doc, t);
+        let t = &*resolved;
+        // The units per em of the font of a face that can be embedded.
+        let embedded = |id: u32| match self.fonts.get(&id) {
+            Some(font) => font.as_ref().map(|(_, upem)| *upem),
+            None => {
+                let face = vectorcraft_text::FontDb::global().face_by_id(id)?;
+                matches!(face.embedding(), Embedding::Subset).then(|| face.units_per_em())
+            }
+        };
+        let plain = t.ruby.is_empty() && !t.stacks_warichu();
+        // A fill and stroke, or a see-through fill, of the object's own can be the characters' own.
+        let own_both = fill_stroke_text(n, t, &layout, placed).filter(|_| plain);
+        let own_fill = see_through_fill(n, t, &layout).filter(|_| plain && own_both.is_none());
+        // They paint the outlines of the lines that are left out of the text.
+        let left_out = if own_both.is_some() || own_fill.is_some() {
+            lines_left_out(&layout, t.runs.len(), &t.plain_text(), placed * t.xf, &embedded)
+        } else {
+            HashSet::new()
+        };
+        let as_text = |gi: usize, g: &PositionedGlyph| {
+            // A color glyph has no outline either, and its art is drawn where it isn't text.
+            (g.outline.elements().is_empty() && g.colour.is_none())
+                || (g.bend.is_none()
+                    && !left_out.contains(&gi)
+                    && stands_for_characters(&layout, gi, g)
+                    && embedded(g.font_id).is_some_and(|upem| has_a_text_size(g, upem)))
+        };
+        // The see-through fill also fills the bars and the characters that aren't written as text. A fill
+        // and stroke count on all the outlines where some of the characters aren't.
+        let (below, above) = n.appearance.split_contents();
+        let as_runs = |_: &_| layout.glyphs.iter().enumerate().all(|(gi, g)| as_text(gi, g));
+        let (own, items) = if let Some((fill, ..)) = own_both.filter(as_runs) {
+            (Some(fill), vec![])
+        } else if let Some(fill) = own_fill {
+            (Some(fill), [below, above.get(1..).unwrap_or_default()].concat())
+        } else {
+            (None, n.appearance.items.clone())
+        };
+        let filled = own.map(|fill| filled_with(t, &fill.paint));
+        let t = filled.as_ref().unwrap_or(t);
+        vectorcraft_effects::type_beside_text(n, t, &layout, &items, &mut |run, gi, g| {
+            plain && !self.area_paint(&run.style.fill, true) && as_text(gi, g)
+        })
     }
 
     /// The font of face `id` for real text and its units per em; `None` (with a warning) when its
@@ -727,6 +829,102 @@ impl Exporter<'_> {
 /// Is `g` drawn from its font's SVG document, which the PDF writer can't draw as a font's glyph?
 fn is_svg_glyph(g: &vectorcraft_text::PositionedGlyph) -> bool {
     vectorcraft_text::FontDb::global().is_svg_glyph(g.font_id, g.gid)
+}
+
+/// Whether glyph `g` (index `gi` of `layout`) can be written as text where its font can be embedded
+/// ([`Exporter::writes_as_text`]).
+fn stands_for_characters(layout: &TextLayout, gi: usize, g: &PositionedGlyph) -> bool {
+    g.gid != 0 && !is_svg_glyph(g) && (g.len > 0 || layout.marker_of(gi).is_some() || break_hyphen(g).is_some())
+}
+
+/// Whether glyph `g`, from a font of `upem` units per em, has a size that text can be written at: its
+/// transform neither flattens it nor makes it extremely small or large.
+fn has_a_text_size(g: &PositionedGlyph, upem: f64) -> bool {
+    let [_, _, c, d, ..] = g.xf.as_coeffs();
+    let det = g.xf.determinant();
+    det.is_finite() && det.abs() > 1e-9 && (1e-3..=1e5).contains(&(upem * c.hypot(d)))
+}
+
+/// The size that glyph `g`, from a font of `upem` units per em, is written at, that size's glyph space
+/// (y down) in text space, and the glyph's advance in it.
+fn glyph_space(g: &PositionedGlyph, upem: f64) -> (f64, Affine, f64) {
+    let [a, b, c, d, ..] = g.xf.as_coeffs();
+    let (sx, sy) = (a.hypot(b), c.hypot(d));
+    (upem * sy, g.xf * Affine::scale(1.0 / sy), g.advance * sy / sx)
+}
+
+/// Where a glyph with the glyph space `frame` stands in a line of text with the glyph space `line`;
+/// `None` for one that is turned or sized otherwise, which is not of that line.
+fn pen_in(line: Affine, frame: Affine) -> Option<Point> {
+    let [a, b, c, d, e, f] = (line.inverse() * frame).as_coeffs();
+    let same = (a - 1.0).abs() < 1e-6 && b.abs() < 1e-6 && c.abs() < 1e-6 && (d - 1.0).abs() < 1e-6;
+    same.then_some(Point::new(e, f))
+}
+
+/// Whether a line of glyphs of `size` can be written, `pens` being their pen positions and advances in
+/// its glyph space, which `placed` places: no pen position, size or spacing (in thousandths of an em)
+/// is beyond [`MAX_COORD`](super::exporter::MAX_COORD).
+fn line_fits(placed: Affine, size: f64, pens: &[(Point, f64)]) -> bool {
+    let reach =
+        pens.iter().fold(Rect::new(0.0, -size, 0.0, size), |r, (p, advance)| r.union_pt((p.x, p.y - size)).union_pt((p.x + advance, p.y + size)));
+    // As the text's operators hold it.
+    let spacing = |length: f64| f64::from((length / size) as f32) * 1000.0;
+    let next = |i: usize, (p, advance): &(Point, f64)| pens.get(i + 1).map_or(p.x + advance, |(n, _)| n.x);
+    writable_through(placed, reach) && pens.iter().enumerate().all(|(i, pen)| in_range(&[spacing(next(i, pen) - pen.0.x), spacing(-pen.0.y)]))
+}
+
+/// The glyphs of `layout` in the lines that [`Exporter::glyph_text`] leaves out of the text it writes
+/// because they can't be written ([`line_fits`]), in the type's space placed by `placed`. `text` is the
+/// plain text of its `runs` runs, and `upem` gives the units per em of the font of a face that can be
+/// embedded.
+fn lines_left_out(layout: &TextLayout, runs: usize, text: &str, placed: Affine, upem: &dyn Fn(u32) -> Option<f64>) -> HashSet<usize> {
+    /// A [`GlyphLine`] as far as its place goes.
+    struct Line {
+        /// Its layout line, face and list marker.
+        of: (usize, u32, Option<usize>),
+        size: f64,
+        frame: Affine,
+        pens: Vec<(Point, f64)>,
+        glyphs: Vec<usize>,
+    }
+    let mut left = HashSet::new();
+    let mut end = |line: Option<Line>| {
+        if let Some(l) = line
+            && !line_fits(placed * l.frame, l.size, &l.pens)
+        {
+            left.extend(l.glyphs);
+        }
+    };
+    let glyphs = ByRun::new(&layout.glyphs, runs, |g| g.run);
+    for run in 0..runs {
+        let mut line: Option<Line> = None;
+        for (gi, g) in glyphs.of(run) {
+            let space = || g.len > 0 && text.get(g.byte..).and_then(|t| t.chars().next()).is_some_and(|c| c.is_whitespace() && !c.is_control());
+            let drawn = !g.outline.elements().is_empty() || space();
+            if g.off_path || g.bend.is_some() || !drawn || !stands_for_characters(layout, gi, g) {
+                continue;
+            }
+            let Some(upem) = upem(g.font_id).filter(|upem| has_a_text_size(g, *upem)) else { continue };
+            let (size, frame, advance) = glyph_space(g, upem);
+            let marker = if g.len == 0 { layout.marker_of(gi).map(|m| m.glyphs.start) } else { None };
+            // A line-break hyphen is a line of its own.
+            let hyphen = marker.is_none() && break_hyphen(g).is_some();
+            let of = (g.line, g.font_id, marker);
+            let pen = line.as_ref().filter(|l| !hyphen && l.of == of && (l.size - size).abs() < 1e-6).and_then(|l| pen_in(l.frame, frame));
+            if pen.is_none() {
+                end(line.replace(Line { of, size, frame, pens: vec![], glyphs: vec![] }));
+            }
+            if let Some(l) = line.as_mut() {
+                l.pens.push((pen.unwrap_or(Point::ORIGIN), advance));
+                l.glyphs.push(gi);
+            }
+            if hyphen {
+                end(line.take());
+            }
+        }
+        end(line);
+    }
+    left
 }
 
 /// The characters a line-break hyphen can stand for, as real text: '-' and U+2010 (HYPHEN).

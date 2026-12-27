@@ -990,7 +990,8 @@ fn give_item(a: &AppearanceItem, b: &AppearanceItem, m: &AppearanceItem, n: &mut
     use AppearanceItem::{Fill, Stroke};
     match (a, b, m, n) {
         (Fill(a), Fill(b), Fill(m), Fill(n)) => {
-            let FillLayer { paint, opacity, blend, visible, effects, overprint, source_inks: _, plate_source: _, open: _ } = m;
+            let FillLayer { paint, opacity, blend, visible, effects, overprint, source_inks: _, mesh_inks: _, plate_source: _, darkened: _, open: _ } =
+                m;
             give_fields!(a, b, n: paint, opacity, blend, visible, effects, overprint);
         }
         (Stroke(a), Stroke(b), Stroke(m), Stroke(n)) => give_stroke(a, b, m, n),
@@ -1003,6 +1004,7 @@ fn give_stroke(a: &StrokeLayer, b: &StrokeLayer, m: &StrokeLayer, n: &mut Stroke
         source_inks: _,
         plate_source: _,
         brush_placement: _,
+        darkened: _,
         paint,
         width,
         cap,
@@ -1725,9 +1727,9 @@ fn same_holder(a: &Node, b: &Node) -> bool {
     let Node { id, name, visible, locked, opacity, blend, isolate, knockout, knockout_shape, appearance, kind, bbox_angle, extras } = a;
     let kinds = match (kind, &b.kind) {
         (
-            NodeKind::Layer { color, template, printable, children: _, clip, preview, dim_images },
-            NodeKind::Layer { color: c, template: t, printable: p, children: _, clip: cl, preview: pv, dim_images: di },
-        ) => color == c && template == t && printable == p && clip == cl && preview == pv && dim_images == di,
+            NodeKind::Layer { color, template, printable, children: _, clip, preview, dim_images, dim_all_art },
+            NodeKind::Layer { color: c, template: t, printable: p, children: _, clip: cl, preview: pv, dim_images: di, dim_all_art: da },
+        ) => color == c && template == t && printable == p && clip == cl && preview == pv && dim_images == di && dim_all_art == da,
         (NodeKind::Group { children: _, clip }, NodeKind::Group { children: _, clip: c }) => clip == c,
         _ => false,
     };

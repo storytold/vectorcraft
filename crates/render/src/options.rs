@@ -185,6 +185,9 @@ pub struct RenderOptions {
     /// Images are sampled smoothly when scaled or rotated; off, each pixel takes its nearest image
     /// pixel (Pixel Preview with File Handling › Display Bitmaps as Anti-aliased Images off).
     pub smooth_images: bool,
+    /// Screen view: with `smooth_images` off, only images drawn at their size or larger keep hard
+    /// pixels. Images drawn smaller and the tiles of patterns are sampled smoothly.
+    pub smooth_shrunk_images: bool,
     /// A black-and-white colorized image (a 1-bit image mask) drawn magnified from its full pixels
     /// keeps them hard, as a RIP prints it, whatever `smooth_images`; off, it is drawn as other
     /// images are, and so is an image marked [`vectorcraft_doc::NodeExtras::pixelated`]. Images
@@ -253,7 +256,7 @@ pub struct RenderOptions {
     pub solid_dashes: bool,
     /// Raster effect images of one object that [`crate::casts_alone`] accepts: only the drop shadows
     /// and outer glows it paints below all its art draw (its own, and those of its lowest fill or
-    /// stroke that paints), and the art does not. Off, everything draws.
+    /// stroke that draws), and the art does not. Off, everything draws.
     pub shadows_only: bool,
     /// Exports, printing and the images of raster effects: an Effect › Rasterize image of more than
     /// 8.4 million pixels, up to 64 million and at most 32,768 pixels wide, is drawn on its own grid
@@ -285,6 +288,16 @@ pub struct RenderOptions {
 }
 
 impl RenderOptions {
+    /// The options that decide how images are sampled, for the keys of pixels kept between frames.
+    pub(crate) fn image_smoothing(&self) -> (bool, bool) {
+        (self.smooth_images, self.smooth_shrunk_images)
+    }
+
+    /// Whether an image drawn with `m` (image pixels → device pixels) is sampled smoothly.
+    pub(crate) fn smooths_image(&self, m: craft_geom::Affine) -> bool {
+        self.smooth_images || (self.smooth_shrunk_images && !crate::images::magnified(m))
+    }
+
     /// Whether Rasterize bands are planned as for a coverage draw.
     pub(crate) fn plans_coverage(&self) -> bool {
         self.coverage_opacity || self.coverage_bands
@@ -366,6 +379,7 @@ impl Default for RenderOptions {
             trace_views: false,
             trace_source: None,
             smooth_images: true,
+            smooth_shrunk_images: false,
             hard_image_masks: true,
             isolated: None,
             precise: false,

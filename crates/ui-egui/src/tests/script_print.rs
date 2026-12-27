@@ -16,54 +16,7 @@ use crate::print::{PrintJob, PrintService, Printer};
 use crate::script_palettes::PaletteWindow;
 use crate::{Services, VectorcraftApp, menus, script_runs};
 
-/// What the service was sent: (printer, title, bytes).
-type Sent = Rc<RefCell<Vec<(Option<String>, String, Vec<u8>)>>>;
-
-/// A print service that records the jobs it is sent, with the printers `names` (the first one the
-/// default), which lets scripts print when `scripts` is true.
-struct Spool {
-    sent: Sent,
-    names: Rc<RefCell<Vec<String>>>,
-    scripts: bool,
-    /// When set, jobs go to the desktop's worker, which fails to spool them with this message, or
-    /// sends them when it is empty.
-    spool_error: Option<&'static str>,
-    /// How many times the printers were listed.
-    lists: Rc<std::cell::Cell<usize>>,
-}
-
-impl PrintService for Spool {
-    fn printers(&mut self) -> Vec<Printer> {
-        self.lists.set(self.lists.get() + 1);
-        self.names.borrow().iter().enumerate().map(|(i, name)| Printer::new(name.clone()).is_default(i == 0)).collect()
-    }
-
-    fn print(&mut self, job: &PrintJob) -> Result<String, String> {
-        self.sent.borrow_mut().push((job.printer.map(str::to_string), job.title.to_string(), job.pdf.to_vec()));
-        Ok(format!("Sent to {}", job.printer.unwrap_or("the default printer")))
-    }
-
-    fn scripts_may_print(&self) -> bool {
-        self.scripts
-    }
-
-    fn shared_print(&self) -> Option<crate::print::SharedPrintFn> {
-        let error = self.spool_error?;
-        Some(std::sync::Arc::new(move |_| if error.is_empty() { Ok("Sent".to_string()) } else { Err(error.to_string()) }))
-    }
-}
-
-/// An app in a window, with a document, a print service listing Office (the default) and Lab, and
-/// no warning before a script runs.
-fn print_app(scripts: bool) -> (VectorcraftApp, Sent, Rc<RefCell<Vec<String>>>) {
-    let sent = Sent::default();
-    let names = Rc::new(RefCell::new(vec!["Office".to_string(), "Lab".to_string()]));
-    let spool = Spool { sent: sent.clone(), names: names.clone(), scripts, spool_error: None, lists: Default::default() };
-    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services { print: Some(Box::new(spool)), ..Default::default() }));
-    app.run("file.new", json!({})).unwrap();
-    app.session.prefs.show_external_script_warning = false;
-    (app, sent, names)
-}
+include!("../tests/support/tests/script_print.rs");
 
 fn objects(app: &VectorcraftApp) -> usize {
     app.session.doc().unwrap().doc.layers.iter().map(|l| l.children().map_or(0, Vec::len)).sum()
@@ -367,6 +320,46 @@ fn input_in_the_frame_the_print_question_could_open_in_goes_to_the_text() {
         frame(&mut app, vec![], minimized);
         assert_eq!(asking(&app), next, "{events:?} {minimized}");
         assert!(sent.borrow().is_empty());
+    }
+}
+
+/// A chord that waits until the frame that types the first text ends is still told from AltGr by the right Alt key's
+/// state at its place, also when another chord ran the pass again and the key was released in the frame.
+#[test]
+fn the_right_alt_state_of_the_first_typed_text_outlasts_its_pass() {
+    use craft::keymap::{CommandRef, Mods};
+    use craft::ui::runtime::commands::{FirePhase, FireSource, Fired};
+    use egui::{Key, Modifiers};
+    // Cmd+Alt+Y is Pixel Preview: it runs in the first pass, which is then discarded.
+    let events = [
+        tap(Key::A, Modifiers::NONE, Some("a")),
+        tap(Key::Y, cmd_alt(), None),
+        vec![right_alt(true)],
+        tap(Key::U, cmd_alt(), None),
+        vec![right_alt(false)],
+    ];
+    let mut passes = vec![];
+    let (mut app, _) = frame_of_first_text(events.concat(), |app, ctx| {
+        passes.push((craft::ui::runtime::keys::pass_events(ctx).len(), app.canvas.typed_first_text.clone()));
+    });
+    assert!(app.ui.view.pixel_preview);
+    let [(first, _), .., (last, kept)] = &passes[..] else { panic!("the pass did not run again") };
+    assert!(*first > 0);
+    assert_eq!(*last, 0, "the pass that ran again has no events");
+    let kept = kept.as_ref().unwrap();
+    let [(down, true), (up, false)] = kept.changes[..] else { panic!("{kept:?}") };
+    // The chord waits as in a browser on Windows, where AltGr comes as Ctrl and Alt held, and as in a desktop window.
+    let ctx = app.ui_ctx.clone().unwrap();
+    for (as_ctrl_alt, place, runs) in [(true, down, true), (true, down + 1, false), (true, up + 1, true), (false, down + 1, true)] {
+        app.canvas.typed_first_text = Some(crate::shortcuts::RightAlt { as_ctrl_alt, ..kept.clone() });
+        let mods = Mods { alt: true, ..Mods::CMD };
+        let mut chord = Fired::new(CommandRef::new("view.pixelPreview"), FireSource::Key, FirePhase::Press, 0.3).mods(mods);
+        chord.place = Some(place);
+        let before = app.ui.view.pixel_preview;
+        let mut out = craft::ui::runtime::frame::take_output(&ctx);
+        out.fired.push(chord);
+        let _ = app.frame_input(out);
+        assert_eq!(app.ui.view.pixel_preview != before, runs, "{as_ctrl_alt} {place}: {kept:?}");
     }
 }
 

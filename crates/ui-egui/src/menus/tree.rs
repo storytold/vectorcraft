@@ -4,6 +4,7 @@ use super::{Node, Sep, c, cp, json, placeholder, sub};
 use craft::keymap::CommandRef;
 use craft::menu::{Item, ItemRole, Platforms};
 
+use crate::closed_docs;
 use crate::i18n::LangExt as _;
 
 /// `label` running `id`, and with Shift+Alt held as it is chosen, `id` within the selected object's group.
@@ -25,8 +26,6 @@ pub fn menu_tree() -> Vec<(&'static str, Vec<Node>)> {
 /// The names the menus list as rows of their own after their fixed rows.
 #[derive(Default, Hash, PartialEq)]
 pub struct Listed {
-    /// Whether Path Precision Tools lists its Centerline command.
-    pub show_centerline_command: bool,
     /// Whether Object › Repeat › Radial, Grid and Mirror open Repeat Options after making the repeat
     /// (Preferences › General › Repeat), so their labels end in "…".
     pub repeat_options_on_make: bool,
@@ -40,19 +39,22 @@ pub struct Listed {
     pub svg_filters: Vec<String>,
     /// Type › Recent Fonts: the font names in slot order. While the list is empty, a disabled "No Recent Fonts" row shows.
     pub recent_fonts: Vec<String>,
+    /// Whether Window leaves out Generate Image: the window has no ArtCraft account page, or Use ArtCraft in This App is
+    /// off.
+    pub hide_generate_image: bool,
 }
 
 impl Listed {
     /// The names `app` holds now.
     pub fn of(app: &crate::VectorcraftApp) -> Listed {
         Listed {
-            show_centerline_command: app.session.prefs.show_centerline_command,
             repeat_options_on_make: app.session.prefs.repeat_options_on_make,
             application_frame: crate::application_frame::listed(app),
             workspaces: app.ui.workspaces.set.saved.iter().map(|w| w.name.clone()).collect(),
             toolbars: app.ui.custom_toolbars.iter().map(|b| b.name.clone()).collect(),
             svg_filters: app.session.active().map(|st| crate::dialogs::svg_filter::own_names(&st.doc.svg_filters)).unwrap_or_default(),
             recent_fonts: app.recent_fonts().to_vec(),
+            hide_generate_image: !crate::artcraft_generate::listed(app),
         }
     }
 }
@@ -91,6 +93,11 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 Sep,
                 c("Close", "file.close"),
                 c("Close All", "file.closeAll"),
+                sub("Reopen Closed Document", {
+                    let mut v = vec![c("Last Closed", closed_docs::LAST), Sep];
+                    v.extend(closed_docs::SLOTS.iter().map(|id| c("Closed Document", id)));
+                    v
+                }),
                 c("Save", "file.save"),
                 c("Save As…", "file.saveAs"),
                 c("Save a Copy…", "file.saveCopy"),
@@ -486,12 +493,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 Sep,
                 sub(
                     "Plug-ins",
-                    [
-                        crate::dialogs::plugin::last_filter_menu(),
-                        crate::addons::plugin_menu(listed.show_centerline_command),
-                        crate::dialogs::plugin::object_menu(),
-                    ]
-                    .concat(),
+                    [crate::dialogs::plugin::last_filter_menu(), crate::addons::plugin_menu(), crate::dialogs::plugin::object_menu()].concat(),
                 ),
             ],
         ),
@@ -561,6 +563,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 c("Fit Headline", "text.fitHeadline"),
                 Sep,
                 c("Create Font…", "type.createFont"),
+                c("Add Selection as Characters…", crate::font_studio::add_art::CMD),
                 c("Find Font…", "type.findFont"),
                 c("Compare Fonts…", crate::dialogs::compare_fonts::CMD),
                 c("Add Font Files…", "type.addSessionFonts").platforms(Platforms::WEB),
@@ -724,6 +727,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                     ],
                 ),
                 c("Hide Bounding Box", "view.boundingBox"),
+                c("Keep Bounding Box Square to the Page", "view.boundingBoxStaysSquare"),
                 c("Show Transparency Grid", "view.transparencyGrid"),
                 c("Show Missing Links", "view.showMissingLinks"),
                 c("Hide Text Threads", "view.textThreads"),
@@ -731,6 +735,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 c("Hide Corner Widget", "view.cornerWidget"),
                 c("Show Live Paint Gaps", "view.livePaintGaps"),
                 c("Show Curvature Comb", "view.curvatureComb"),
+                c("Show Font Metric Guides", "view.fontMetricGuides"),
                 Sep,
                 sub(
                     "Guides",
@@ -742,7 +747,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                         c("Clear Guides", "view.guides.clear"),
                     ],
                 ),
-                c("Smart Guides", "view.smartGuides"),
+                sub("Smart Guides", super::smart_guides::menu_items()),
                 sub(
                     "Perspective Grid",
                     vec![
@@ -765,19 +770,27 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 c("Snap to Pixel", "view.snapToPixel"),
                 c("Snap to Point", "view.snapToPoint"),
                 c("Snap to Glyph", "view.snapToGlyph"),
-                sub(
-                    "Snapping",
-                    vec![
-                        c("Smart Guides", "view.smartGuides"),
+                sub("Snapping", {
+                    use super::smart_guides::{Group, SCOPE_HEADING, rows};
+                    let mut snapping: Vec<Node> = rows(Group::Allow).collect();
+                    snapping.extend([
+                        Sep,
                         c("Snap to Point", "view.snapToPoint"),
                         c("Snap to Grid", "view.snapToGrid"),
                         c("Snap to Pixel", "view.snapToPixel"),
                         c("Snap to Glyph", "view.snapToGlyph"),
                         Sep,
+                        super::heading(SCOPE_HEADING),
+                    ]);
+                    snapping.extend(rows(Group::Scope));
+                    snapping.extend([
+                        Sep,
                         sub("Presets", super::snapping_presets::menu_items()),
                         c("Pixel Snapping Options…", "view.snapToPixel.options"),
-                    ],
-                ),
+                        c("Snap to Glyph Options…", "view.snapToGlyph.options"),
+                    ]);
+                    snapping
+                }),
                 Sep,
                 c("New View…", "view.saved.new"),
                 c("Edit Views…", "view.saved.edit"),
@@ -881,6 +894,12 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
             // The web build has no font store to install into.
             #[cfg(not(target_arch = "wasm32"))]
             panels.push(panel("Fonts", crate::panels::FONTS_ID));
+            // The web build keeps no ArtCraft sign-in.
+            #[cfg(not(target_arch = "wasm32"))]
+            panels.push(panel("ArtCraft Library", crate::panels::ARTCRAFT_LIBRARY_ID));
+            if !listed.hide_generate_image {
+                panels.push(panel("Generate Image", crate::artcraft_generate::ID));
+            }
             sort_by_localized_label(&mut panels, lang);
             window_items.extend(panels);
             window_items.push(Sep);

@@ -115,6 +115,24 @@ fn flattened_postscript_simulates_character_overprints() {
     prints_simulated_character_inks("postscript", json!({"overprints": "simulate"}));
 }
 
+/// An Inner Glow in Difference turns its object into images before the plates are made. The spot
+/// ink of the object still prints on its plate.
+#[test]
+fn a_spot_ink_under_an_inner_glow_in_difference_prints_on_its_plate() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "colorMode": "cmyk"})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#cc0066", "spot": true})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 20, "y": 10, "width": 80, "height": 80})).unwrap()["id"].clone();
+    s.execute("paint.setFill", &json!({"swatch": "Ink", "ids": [id]})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true, "ids": [id]})).unwrap();
+    let glow = json!({"mode": "difference", "color": "#ffffff", "blur": 5});
+    s.execute("effect.apply", &json!({"effect": "stylize.innerGlow", "params": glow, "ids": [id]})).unwrap();
+    // The plate of Ink is the only sheet.
+    let inks = ["Cyan", "Magenta", "Yellow", "Black"].map(|name| json!({"name": name, "print": false}));
+    let gray = printed_pixel(&mut s, json!({"output": {"mode": "separations", "inks": inks}}), (60.0, 50.0));
+    assert!(near(gray, [0, 0, 0, 255]), "solid ink: {gray:?}");
+}
+
 /// Separations expand a Repeater with sampled colors before the flattener preset flattens the art,
 /// so the copy that prints no longer shows that the Repeater lost its distortion.
 #[test]
@@ -135,6 +153,33 @@ fn flattened_separations_warn_of_a_distorted_repeater_that_stays_live() {
         };
         assert_eq!(warned(), 0, "{format}: the Repeater fits in the allowance");
         assert_eq!(with_repeater_allowance(0, warned), 1, "{format}: the Repeater prints undistorted");
+    }
+}
+
+/// The middle step of a blend from one spot color to another prints on the first one's plate when a
+/// key has a geometry effect, also with a raster effect elsewhere on the page, which is rendered first.
+#[test]
+fn separations_blend_spot_colors_with_effects_beside_a_raster_effect() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "colorMode": "cmyk"})).unwrap();
+    let mut rect = |x: i32, y: i32, side: i32| {
+        s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": side, "height": side})).unwrap()["id"].as_u64().unwrap()
+    };
+    let (keys, beside) = ([rect(10, 10, 40), rect(130, 10, 40)], rect(150, 70, 20));
+    for (id, name) in keys.into_iter().zip(["Ink A", "Ink B"]) {
+        s.execute("swatch.new", &json!({"name": name, "color": "#c08040", "spot": true})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": [id], "swatch": name})).unwrap();
+    }
+    s.execute("effect.apply", &json!({"ids": [keys[0]], "effect": "distort.transform", "params": {"moveH": 2}})).unwrap();
+    s.execute("object.blend.make", &json!({"ids": keys, "steps": 1})).unwrap();
+    let inks: Vec<Value> = ["Cyan", "Magenta", "Yellow", "Black", "Ink B"].map(|name| json!({"name": name, "print": false})).into();
+    let set = json!({"output": {"mode": "separations", "inks": inks}});
+    for shadow in [false, true] {
+        if shadow {
+            s.execute("effect.apply", &json!({"ids": [beside], "effect": "stylize.dropShadow"})).unwrap();
+        }
+        let step = printed_pixel(&mut s, set.clone(), (90.0, 30.0));
+        assert!((40..=215).contains(&step[0]), "a raster effect beside it: {shadow}, {step:?}");
     }
 }
 
@@ -199,6 +244,81 @@ fn flattened_art_warns_of_a_group_effect_lost_around_a_distorted_repeater() {
         wrong.push(format!("a native file: {}", native["warnings"]));
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The reply of an export says once that the steps of a blend between compound shapes can differ from
+/// the canvas when the blend does not fit in the allowance.
+#[test]
+fn exports_warn_of_a_blend_of_compound_shapes_that_does_not_fit() {
+    use vectorcraft_render::effects::{BLEND_STEPS_LEFT_OUT, with_repeater_allowance};
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    let shapes = [0, 100].map(|x| {
+        let squares = [(x, 40), (x + 10, 20)].map(|(x, side)| {
+            s.execute("shape.rectangle", &json!({"x": x, "y": x % 100, "width": side, "height": side})).unwrap()["id"].as_u64().unwrap()
+        });
+        s.execute("object.compoundShape.make", &json!({"ids": squares, "mode": "subtract"})).unwrap()["id"].as_u64().unwrap()
+    });
+    s.execute("object.blend.make", &json!({"ids": shapes, "steps": 1})).unwrap();
+    for (what, command, params) in [
+        ("SVG", "document.export", json!({"format": "svg"})),
+        ("EPS", "document.export", json!({"format": "eps"})),
+        ("PDF", "document.export", json!({"format": "pdf"})),
+        ("PDF with settings", "document.exportPdf", json!({"preserveEditing": false})),
+        ("a print-ready PDF", "file.print", json!({"format": "pdf"})),
+    ] {
+        let mut warned = || {
+            let out = s.execute(command, &params).unwrap();
+            let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
+            warnings.filter(|w| *w == BLEND_STEPS_LEFT_OUT).count()
+        };
+        assert_eq!((warned(), with_repeater_allowance(0, warned)), (0, 1), "{what}");
+    }
+}
+
+/// A print job or a PDF of some pages warns of a blend between compound shapes that does not fit only
+/// when one of its pages shows the blend, or a symbol that holds it.
+#[test]
+fn pages_without_the_blend_of_compound_shapes_do_not_warn_of_it() {
+    use vectorcraft_render::effects::{BLEND_STEPS_LEFT_OUT, with_repeater_allowance};
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    let shapes = [0, 100].map(|x| {
+        let squares = [(x, 0, 40), (x + 10, 10, 20)].map(|(x, y, side)| {
+            s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": side, "height": side})).unwrap()["id"].as_u64().unwrap()
+        });
+        s.execute("object.compoundShape.make", &json!({"ids": squares, "mode": "subtract"})).unwrap()["id"].as_u64().unwrap()
+    });
+    s.execute("object.blend.make", &json!({"ids": shapes, "steps": 1})).unwrap();
+    let second = s.doc().unwrap().doc.artboards[1].rect;
+    s.execute("shape.rectangle", &json!({"x": second.x0 + 20.0, "y": second.y0 + 20.0, "width": 30, "height": 30})).unwrap();
+    let warned = |s: &mut Session, page: usize| {
+        let settings = json!({"artboards": "range", "range": page.to_string()});
+        [
+            ("file.print", json!({"format": "pdf", "settings": settings})),
+            ("file.print", json!({"format": "postscript", "settings": settings})),
+            ("document.exportPdf", json!({"artboards": [page - 1], "preserveEditing": false})),
+            ("document.serialize", json!({"format": "pdf", "artboards": [page - 1], "preserveEditing": false})),
+        ]
+        .map(|(command, params)| {
+            let out = with_repeater_allowance(0, || s.execute(command, &params)).unwrap();
+            let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
+            warnings.filter(|w| *w == BLEND_STEPS_LEFT_OUT).count()
+        })
+    };
+    assert_eq!(warned(&mut s, 1), [1; 4], "the page with the blend");
+    assert_eq!(warned(&mut s, 2), [0; 4], "the page without it");
+    s.edit("Place Blend", |d, _| {
+        let blend = d.layers[0].children().unwrap().iter().find(|n| matches!(n.kind, NodeKind::Blend { .. })).unwrap().clone();
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Steps".into(), art: blend, dynamic: false });
+        let instance = NodeKind::SymbolInstance { symbol: "Steps".into(), xf: Affine::translate((second.x0, second.y0)) };
+        let instance = Node::new(d.alloc_id(), instance);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, instance).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(warned(&mut s, 2), [1; 4], "the page with a symbol of the blend");
 }
 
 /// The images `file.print` prints with `settings`: their pixel sizes and their places on the page

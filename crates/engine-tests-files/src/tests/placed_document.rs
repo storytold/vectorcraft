@@ -666,6 +666,329 @@ fn without_link_or_a_file_a_document_places_as_an_editable_copy() {
     assert!(!s.doc().unwrap().doc.has_placed());
 }
 
+/// The parts of a placed document never knock each other out, so Object › Expand and Break Link
+/// leave translucent art that overlaps in it drawing as it did, with Knockout Group On or neutral
+/// in a knockout group.
+#[test]
+fn an_editable_copy_of_a_document_with_a_knockout_group_draws_the_same() {
+    use vectorcraft_doc::Knockout;
+    let dir = Folder::new("placed-knockout");
+    let src = dir.file("overlap.vectorcraft");
+    let mut d = Document::new(100.0, 50.0);
+    let layer = d.layers[0].id;
+    for (i, (x, rgb)) in [(10.0, RED), (40.0, BLUE)].into_iter().enumerate() {
+        let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 5.0, x + 50.0, 45.0)), look(rgb));
+        n.opacity = 0.5;
+        d.insert(Some(layer), i, n).unwrap();
+    }
+    write(&src, &vectorcraft_format::save_file(&d));
+    for command in ["object.expand", "links.embed"] {
+        for grouped in [false, true] {
+            let what = format!("{command}, in a knockout group: {grouped}");
+            let mut s = session();
+            let id = place(&mut s, &src);
+            let mut holder = id;
+            if grouped {
+                holder = NodeId(s.execute("object.group", &json!({"ids": [id.0]})).unwrap()["id"].as_u64().unwrap());
+            }
+            s.execute("transparency.set", &json!({"ids": [holder.0], "knockout": "on"})).unwrap();
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            // Where the squares overlap, and the blue one alone.
+            let shown = |s: &Session| {
+                let d = &s.doc().unwrap().doc;
+                [200.0, 230.0].map(|x| colour_at(d, Rect::new(x - 2.0, 148.0, x + 2.0, 152.0)))
+            };
+            let before = shown(&s);
+            assert!(!near(before[0], before[1]), "{what}: the red square shows through the blue one: {before:?}");
+            s.execute(command, &json!({})).unwrap();
+            let group = s.doc().unwrap().doc.node(id).unwrap();
+            assert_eq!((group.kind_label(), group.knockout), ("Clip Group", Knockout::Off), "{what}");
+            for (got, want) in shown(&s).into_iter().zip(before) {
+                assert!(near(got, want), "{what}: {got:?}, want {want:?}");
+            }
+        }
+    }
+}
+
+/// Break Link where a placed document is stored gives a neutral one Knockout Group Off in a symbol's
+/// art, which an instance in a knockout group draws too. It stays neutral in a group with the setting
+/// off, in a pattern's tile and in opacity-mask art.
+#[test]
+fn an_editable_copy_in_stored_art_gets_the_knockout_it_needs() {
+    use std::sync::Arc;
+    use vectorcraft_doc::Knockout::{Neutral, Off, On};
+    let dir = Folder::new("placed-stored-knockout");
+    let src = dir.file("art.vectorcraft");
+    source(&src, 100.0, 50.0, RED, 0);
+    for (stored, want) in [("symbol", Off), ("group in a symbol", Neutral), ("pattern", Neutral), ("opacity mask", Neutral)] {
+        let mut s = session();
+        let id = place(&mut s, &src);
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let art = d.node(id).unwrap().clone();
+        d.remove(id).unwrap();
+        let mut owner = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 300.0)), look(BLUE));
+        match stored {
+            "pattern" => d.patterns.push(vectorcraft_doc::PatternDef::new("Stored", vec![Arc::new(art)])),
+            "opacity mask" => owner.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true))),
+            _ => {
+                let mut root = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+                root.knockout = if stored == "symbol" { Neutral } else { Off };
+                d.symbols.push(vectorcraft_doc::Symbol { name: "Stored".into(), art: Arc::new(root), dynamic: false });
+            }
+        }
+        let mut around = Node::group(d.alloc_id(), vec![Arc::new(owner)]);
+        around.knockout = On;
+        d.insert(Some(d.layers[0].id), 0, around).unwrap();
+        let r = s.execute("links.embed", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(r["embedded"], json!([id.0]), "{stored}: {r}");
+        let copy = s.doc().unwrap().doc.stored_node(id).unwrap().0;
+        assert_eq!((copy.kind_label(), copy.knockout), ("Clip Group", want), "{stored}");
+    }
+}
+
+/// The looks [`layer_look_source`] gives its layer.
+const LAYER_LOOKS: [&str; 5] = ["blend", "shadow", "scale", "mask", "fill"];
+
+/// A 100×80 pt document at `path`: a blue rectangle, and above it a locked layer `Look` that holds
+/// two overlapping red squares and has the look `kind`, one of [`LAYER_LOOKS`] or none. Returns the
+/// document.
+fn layer_look_source(path: &str, kind: Option<&str>) -> Document {
+    use vectorcraft_doc::{Effect, LayerColor, OpacityMask};
+
+    let mut d = Document::new(100.0, 80.0);
+    let square = |d: &mut Document, r: Rect, c: [u8; 3]| Node::path(d.alloc_id(), shapes::rectangle(r), look(c));
+    let below = square(&mut d, Rect::new(0.0, 30.0, 100.0, 80.0), [80, 140, 230]);
+    let bottom = d.layers[0].id;
+    d.insert(Some(bottom), 0, below).unwrap();
+    let mut layer = Node::layer(d.alloc_id(), "Look", LayerColor::Preset(1));
+    let squares = [Rect::new(10.0, 10.0, 40.0, 40.0), Rect::new(25.0, 25.0, 60.0, 60.0)];
+    *layer.children_mut().unwrap() = squares.map(|r| std::sync::Arc::new(square(&mut d, r, RED))).into();
+    layer.locked = true;
+    match kind {
+        Some("blend") => (layer.opacity, layer.blend) = (0.5, vectorcraft_color::BlendMode::Multiply),
+        Some("shadow") => {
+            let params = json!({"mode": "normal", "opacity": 100, "x": 20, "y": 10, "blur": 0, "color": "#000000"});
+            layer.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params, visible: true });
+        }
+        Some("scale") => {
+            // About the center of all the art of the layer.
+            let params = json!({"scaleH": 50, "scaleV": 50});
+            layer.appearance.effects.push(Effect { id: "distort.transform".into(), params, visible: true });
+        }
+        Some("mask") => {
+            let art = square(&mut d, Rect::new(20.0, 20.0, 50.0, 50.0), [255, 255, 255]);
+            layer = layer.with_mask(Some(Box::new(OpacityMask::new(art, true))));
+        }
+        Some("fill") => layer.appearance.set_fill(Paint::solid(Color::rgb(0.0, 1.0, 0.0))),
+        Some(other) => panic!("no look `{other}`"),
+        None => {}
+    }
+    d.layers.push(std::sync::Arc::new(layer));
+    write(path, &vectorcraft_format::save_file(&d));
+    d
+}
+
+/// A session with an empty 100×80 pt document.
+fn page_session() -> Session {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
+    s
+}
+
+/// The first artboard of the active document as an export draws it, 1 px per point.
+fn page_picture(s: &mut Session) -> Vec<u8> {
+    let png = decode(&s.execute("document.serialize", &json!({"format": "png", "ppi": 72})).unwrap());
+    image::load_from_memory(&png).unwrap().into_rgba8().into_raw()
+}
+
+/// The file at `path` opened, drawn by [`page_picture`].
+fn opened_picture(path: &str) -> Vec<u8> {
+    let mut s = Session::new();
+    open(&mut s, path);
+    page_picture(&mut s)
+}
+
+/// The largest difference between a channel of `a` and that of `b`.
+fn largest_change(a: &[u8], b: &[u8]) -> u8 {
+    assert_eq!(a.len(), b.len(), "the same size");
+    a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0)
+}
+
+/// The groups named `Look` in the object `id`.
+fn look_groups(s: &Session, id: &Value) -> Vec<Node> {
+    let mut found = vec![];
+    s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().walk(&mut |n| {
+        if n.name.as_deref() == Some("Look") {
+            assert!(matches!(n.kind, NodeKind::Group { .. }), "{:?}", n.kind);
+            found.push(n.clone());
+        }
+    });
+    found
+}
+
+/// A layer with a look of its own keeps it, on a group with the layer's name, in the copy
+/// `link: false` places, in a linked placed document and in the copy Break Link makes of that. Each
+/// draws as the opened file does, and one undo takes the placed copy away.
+#[test]
+fn placed_art_keeps_the_look_of_its_layer() {
+    let dir = Folder::new("placed-layer-look");
+    let plain = dir.file("plain.vectorcraft");
+    layer_look_source(&plain, None);
+    let plain = opened_picture(&plain);
+    for kind in LAYER_LOOKS {
+        let src = dir.file(&format!("{kind}.vectorcraft"));
+        let source = layer_look_source(&src, Some(kind));
+        let layer = &source.layers[1];
+        let want = opened_picture(&src);
+        assert!(largest_change(&want, &plain) > 60, "{kind}: the look shows in the opened file");
+        let check = |s: &mut Session, id: &Value, what: &str| {
+            let change = largest_change(&page_picture(s), &want);
+            assert!(change <= 3, "{kind}, {what}: drawn {change} off the opened file");
+            let groups = look_groups(s, id);
+            assert_eq!(groups.len(), 1, "{kind}, {what}");
+            let g = &groups[0];
+            assert_eq!((g.opacity, g.blend, g.locked), (layer.opacity, layer.blend, false), "{kind}, {what}");
+            assert_eq!(g.appearance.items, layer.appearance.items, "{kind}, {what}");
+            let effects = |n: &Node| n.appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
+            assert_eq!(effects(g), effects(layer), "{kind}, {what}");
+            assert_eq!(g.extras().mask.is_some(), kind == "mask", "{kind}, {what}");
+            assert_eq!(g.children().unwrap().len(), 2, "{kind}, {what}");
+        };
+
+        let mut s = page_session();
+        let empty = page_picture(&mut s);
+        let r = s.execute("file.place", &json!({"path": src, "link": false})).unwrap();
+        check(&mut s, &r["ids"][0], "a copy");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(changed_pixels(&page_picture(&mut s), &empty), (0, None), "{kind}: one undo step");
+
+        let mut s = page_session();
+        let r = s.execute("file.place", &json!({"path": src})).unwrap();
+        assert_eq!(r["linked"], true, "{r}");
+        let change = largest_change(&page_picture(&mut s), &want);
+        assert!(change <= 3, "{kind}, linked: drawn {change} off the opened file");
+        let r = s.execute("links.embed", &json!({"ids": r["ids"]})).unwrap();
+        check(&mut s, &r["embedded"][0], "Break Link");
+    }
+}
+
+/// The objects of a layer without a look of its own are placed without a group for the layer.
+#[test]
+fn a_layer_without_a_look_places_as_its_objects() {
+    let dir = Folder::new("placed-plain-layer");
+    let src = dir.file("plain.vectorcraft");
+    layer_look_source(&src, None);
+    let mut s = page_session();
+    let r = s.execute("file.place", &json!({"path": src, "link": false})).unwrap();
+    assert!(look_groups(&s, &r["ids"][0]).is_empty(), "no group for the layer");
+    let mut held = (0, 0);
+    s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().walk(&mut |n| match n.kind {
+        NodeKind::Group { .. } => held.0 += 1,
+        NodeKind::Path { .. } => held.1 += 1,
+        _ => {}
+    });
+    assert_eq!(held, (1, 4), "the placed clip group with its clipping path, the rectangle and both squares");
+}
+
+/// An artboard cuts a layer with a look and the art draws as in the opened file. A layer with an
+/// opacity, or with a hidden effect, keeps the objects on the artboard. One with an effect that shows
+/// keeps those beside it too: one casts a shadow on the artboard, and all of them set the center a
+/// Transform effect scales about. A layer that has all its art beside the artboard gives no group.
+#[test]
+fn an_artboard_cuts_the_art_of_a_layer_with_a_look() {
+    let dir = Folder::new("placed-cut-layer-look");
+    for (kind, shown, held) in [("blend", true, 2), ("shadow", false, 2), ("shadow", true, 4), ("scale", true, 4)] {
+        let src = dir.file(&format!("cut-{kind}-{shown}.vectorcraft"));
+        let mut d = layer_look_source(&src, Some(kind));
+        for effect in &mut std::sync::Arc::make_mut(&mut d.layers[1]).appearance.effects {
+            effect.visible = shown;
+        }
+        for r in [Rect::new(-15.0, 45.0, -5.0, 65.0), Rect::new(300.0, 10.0, 320.0, 30.0)] {
+            let n = Node::path(d.alloc_id(), shapes::rectangle(r), look(RED));
+            std::sync::Arc::make_mut(&mut d.layers[1]).children_mut().unwrap().push(std::sync::Arc::new(n));
+        }
+        let far = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(300.0, 50.0, 320.0, 70.0)), look(RED));
+        let mut away = Node::layer(d.alloc_id(), "Away", vectorcraft_doc::LayerColor::Preset(2));
+        away.opacity = 0.5;
+        away.children_mut().unwrap().push(std::sync::Arc::new(far));
+        d.layers.push(std::sync::Arc::new(away));
+        write(&src, &vectorcraft_format::save_file(&d));
+
+        let mut s = page_session();
+        let r = s.execute("file.place", &json!({"path": src, "link": false})).unwrap();
+        let kept: Vec<usize> = look_groups(&s, &r["ids"][0]).iter().map(|g| g.children().unwrap().len()).collect();
+        assert_eq!(kept, [held], "{kind}, shown: {shown}");
+        let mut away = 0;
+        s.doc().unwrap().doc.walk(|n| away += usize::from(n.name.as_deref() == Some("Away")));
+        assert_eq!(away, 0, "{kind}: the layer with all its art beside the artboard");
+        let change = largest_change(&page_picture(&mut s), &opened_picture(&src));
+        assert!(change <= 3, "{kind}: drawn {change} off the opened file");
+    }
+}
+
+/// A file placed at its art's bounds has the size of its objects: a shadow of their layer adds
+/// nothing, and the copy Break Link makes keeps the objects at their size.
+#[test]
+fn the_shadow_of_a_layer_leaves_the_size_of_a_file_placed_at_its_bounds() {
+    let dir = Folder::new("placed-bounds-layer-look");
+    let src = dir.file("bounds.vectorcraft");
+    let mut d = layer_look_source(&src, Some("shadow"));
+    d.layers.remove(0);
+    write(&src, &vectorcraft_format::save_file(&d));
+    let mut s = page_session();
+    let r = s.execute("file.place", &json!({"path": src, "crop": "bounding"})).unwrap();
+    let id = NodeId(r["ids"][0].as_u64().unwrap());
+    let p = placed(&s, id);
+    assert!(p.bounding && (p.width - 50.0).abs() < 1e-6 && (p.height - 50.0).abs() < 1e-6, "{p:?}");
+    s.execute("links.embed", &json!({"ids": [id.0]})).unwrap();
+    let groups = look_groups(&s, &r["ids"][0]);
+    let sizes: Vec<f64> = groups.iter().flat_map(|g| g.children().unwrap()).map(|n| n.geometric_bounds().unwrap().width()).collect();
+    assert_eq!(sizes.len(), 2);
+    assert!((sizes[0] - 30.0).abs() < 1e-6 && (sizes[1] - 35.0).abs() < 1e-6, "{sizes:?}");
+}
+
+/// The group for a layer's look adds a level to an editable copy: art that then nests too deep is
+/// merged with a warning by Break Link and Object › Expand, as File › Place does.
+#[test]
+fn an_editable_copy_of_deep_art_in_a_layer_with_a_look_is_merged() {
+    use vectorcraft_doc::depth::{MAX_DEPTH, merged_note};
+
+    let dir = Folder::new("placed-deep-layer-look");
+    let src = dir.file("deep.vectorcraft");
+    let mut d = layer_look_source(&src, Some("blend"));
+    let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(70.0, 10.0, 90.0, 30.0)), look(RED));
+    // The layer is 1 deep and the square one level short of the limit.
+    for _ in 0..MAX_DEPTH - 3 {
+        art = Node::group(d.alloc_id(), vec![std::sync::Arc::new(art)]);
+    }
+    std::sync::Arc::make_mut(&mut d.layers[1]).children_mut().unwrap().push(std::sync::Arc::new(art));
+    assert!(!d.too_deep(None), "the file is within the limit");
+    write(&src, &vectorcraft_format::save_file(&d));
+    let want = opened_picture(&src);
+    for command in ["links.embed", "object.expand"] {
+        let mut s = page_session();
+        let r = s.execute("file.place", &json!({"path": src})).unwrap();
+        s.execute("select.set", &json!({"ids": r["ids"]})).unwrap();
+        let reply = s.execute(command, &json!({})).unwrap();
+        let noted = match command {
+            "links.embed" => reply["warnings"] == json!([merged_note()]),
+            _ => reply["warning"].as_str().is_some_and(|w| w.contains(&merged_note())),
+        };
+        assert!(noted, "{command}: {reply}");
+        assert!(!s.doc().unwrap().doc.too_deep(None), "{command}");
+        let change = largest_change(&page_picture(&mut s), &want);
+        assert!(change <= 3, "{command}: drawn {change} off the opened file");
+    }
+    // A hidden placed document is merged too, and stays hidden.
+    let mut s = page_session();
+    let r = s.execute("file.place", &json!({"path": src})).unwrap();
+    s.execute("object.hide", &json!({"ids": r["ids"]})).unwrap();
+    let reply = s.execute("links.embed", &json!({"ids": r["ids"]})).unwrap();
+    assert_eq!(reply["warnings"], json!([merged_note()]));
+    let copy = s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap();
+    assert!(!copy.visible && matches!(copy.kind, NodeKind::Group { .. }), "{:?}", copy.kind);
+}
+
 /// The number of RGBA pixels of `a` and `b` that differ, and the index of the first.
 fn changed_pixels(a: &[u8], b: &[u8]) -> (usize, Option<usize>) {
     assert_eq!(a.len(), b.len(), "the same size");
@@ -747,6 +1070,183 @@ fn a_save_for_an_older_version_keeps_the_template_sublayers_of_placed_files() {
     assert!(s.doc().unwrap().doc.images[&key].is_proxy());
     write(&src, &bytes);
     assert_eq!(older(&mut s), [1; 3], "the art, symbol and pattern of the file found again");
+}
+
+/// The warnings of output that shows one or two placed documents, or one linked image, by their
+/// previews.
+const PLACED_AS_PREVIEW: &str =
+    "1 placed document output as its preview: its file can't be found, or changed since it was read (relink or update it)";
+const TWO_PLACED_AS_PREVIEWS: &str =
+    "2 placed documents output as their previews: their files can't be found, or changed since they were read (relink or update them)";
+const IMAGE_AS_PREVIEW: &str = "1 linked image output as its preview: its source is missing, unreadable, or has changed (relink or update it)";
+
+/// A reopened document in `dir` that places two files and links an image, without the files `lost`
+/// of `one.vectorcraft`, `two.vectorcraft` and `photo.png`.
+fn reopened_without(dir: &Folder, lost: &[&str]) -> Session {
+    let mut s = session();
+    for name in ["one.vectorcraft", "two.vectorcraft"] {
+        let card = dir.file(name);
+        star_source(&card, &card);
+        place(&mut s, &card);
+    }
+    let photo = dir.file("photo.png");
+    write(&photo, &crate::tests_links::png(600, 300, RED));
+    crate::tests_links::place(&mut s, &photo);
+    let parent = dir.file("parent.vectorcraft");
+    save(&mut s, &parent);
+    for name in lost {
+        std::fs::remove_file(dir.file(name)).unwrap();
+    }
+    open(&mut s, &parent);
+    s
+}
+
+/// A native save says how many placed documents the file holds only as their previews: for a version
+/// without placed documents and with Include Linked Files, which names linked images too. Without
+/// Include Linked Files a linked image keeps its link and preview whether or not its file is found.
+#[test]
+fn a_native_save_warns_of_placed_documents_it_holds_only_as_previews() {
+    const ONE: &str = "one.vectorcraft";
+    const TWO: &str = "two.vectorcraft";
+    const PHOTO: &str = "photo.png";
+    let older = vectorcraft_format::PLACED_SINCE - 1;
+    let newest = vectorcraft_format::LIVE_STAR_SINCE;
+    let cases = [
+        (vec![], json!([]), json!([])),
+        (vec![ONE], json!([PLACED_AS_PREVIEW]), json!([PLACED_AS_PREVIEW])),
+        (vec![ONE, TWO], json!([TWO_PLACED_AS_PREVIEWS]), json!([TWO_PLACED_AS_PREVIEWS])),
+        (vec![PHOTO], json!([]), json!([IMAGE_AS_PREVIEW])),
+        (vec![ONE, PHOTO], json!([PLACED_AS_PREVIEW]), json!([IMAGE_AS_PREVIEW, PLACED_AS_PREVIEW])),
+    ];
+    for (i, (lost, linked_only, included)) in cases.into_iter().enumerate() {
+        let dir = Folder::new(&format!("placed-save-warns-{i}"));
+        let mut s = reopened_without(&dir, &lost);
+        for (version, include_linked, want) in
+            [(older, false, &linked_only), (older, true, &included), (newest, true, &included), (newest, false, &json!([]))]
+        {
+            let p = json!({"format": "vectorcraft", "version": version, "includeLinked": include_linked});
+            let out = s.execute("document.serialize", &p).unwrap();
+            assert_eq!(&out["warnings"], want, "without {lost:?}, {p}");
+        }
+    }
+}
+
+/// The other ways to a native file give the warning too: a save written to a path as it is encoded
+/// and a template. The open document keeps its placed object.
+#[test]
+fn native_saves_to_a_path_and_templates_warn_of_placed_documents_saved_as_previews() {
+    let dir = Folder::new("placed-save-path-warns");
+    let mut s = reopened_without(&dir, &["one.vectorcraft"]);
+    for (command, file) in [("file.saveCopy", "copy.vectorcraft"), ("file.saveAsTemplate", "a.vctemplate"), ("document.save", "own.vectorcraft")] {
+        let p = json!({"path": dir.file(file), "version": vectorcraft_format::PLACED_SINCE - 1});
+        let r = s.execute(command, &p).unwrap();
+        assert_eq!(r["warnings"], json!([PLACED_AS_PREVIEW]), "{command}");
+        assert!(s.doc().unwrap().doc.has_placed(), "{command}");
+    }
+}
+
+/// Two artboards place copies of one file. When one copy is gone, the whole document's file gets the
+/// art from the other, and the separate file of the artboard without it holds the preview: the save
+/// names that artboard.
+#[test]
+fn a_save_of_separate_artboards_warns_of_a_placed_document_missing_on_one() {
+    let dir = Folder::new("placed-save-artboards");
+    let (first, second, parent) = (dir.file("first.vectorcraft"), dir.file("second.vectorcraft"), dir.file("parent.vectorcraft"));
+    star_source(&first, "placed-save-artboards");
+    write(&second, &std::fs::read(&first).unwrap());
+    let mut s = session();
+    let on_first = place(&mut s, &first);
+    let r = s.execute("file.place", &json!({"path": second, "at": [600, 100]})).unwrap();
+    let on_second = NodeId(r["ids"][0].as_u64().unwrap());
+    assert_eq!(placed(&s, on_first).key, placed(&s, on_second).key);
+    s.execute("artboard.new", &json!({"x": 500, "y": 0, "width": 200, "height": 200})).unwrap();
+    save(&mut s, &parent);
+    std::fs::remove_file(&first).unwrap();
+    open(&mut s, &parent);
+    let artboards = &s.doc().unwrap().doc.artboards;
+    assert_eq!(artboards.len(), 2);
+    let [on_first, on_second] = [0, 1].map(|b| format!("the file of artboard {} “{}”: {PLACED_AS_PREVIEW}", b + 1, artboards[b].name));
+    let mut warnings = |separate: bool| {
+        let p = json!({"version": vectorcraft_format::PLACED_SINCE - 1, "separateArtboards": separate});
+        s.execute("file.saveCopy", &p).unwrap()["warnings"].clone()
+    };
+    assert_eq!(warnings(false), json!([]), "the other copy gives the art");
+    assert_eq!(warnings(true), json!([on_first]));
+    std::fs::remove_file(&second).unwrap();
+    assert_eq!(warnings(true), json!([PLACED_AS_PREVIEW, on_first, on_second]));
+}
+
+/// A placed file found again whose own linked image is missing: a save for an older version keeps that
+/// link with its preview, and with Include Linked Files says that the image's file isn't there.
+#[test]
+fn a_native_save_warns_of_images_missing_in_a_placed_file_only_with_include_linked_files() {
+    let dir = Folder::new("placed-save-nested-image");
+    let (photo, card, parent) = (dir.file("photo.png"), dir.file("card.vectorcraft"), dir.file("parent.vectorcraft"));
+    write(&photo, &crate::tests_links::png(600, 300, RED));
+    let mut inner = session();
+    crate::tests_links::place(&mut inner, &photo);
+    save(&mut inner, &card);
+    let mut s = session();
+    place(&mut s, &card);
+    save(&mut s, &parent);
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &parent);
+    for (include_linked, want) in [(false, json!([])), (true, json!([IMAGE_AS_PREVIEW]))] {
+        let p = json!({"format": "vectorcraft", "version": vectorcraft_format::PLACED_SINCE - 1, "includeLinked": include_linked});
+        assert_eq!(s.execute("document.serialize", &p).unwrap()["warnings"], want, "{p}");
+    }
+}
+
+/// A `.ai` file warns once of a placed document whose file is missing when its pages or its editing
+/// copy show the preview, and with Include Linked Files also when it holds only the native document.
+#[test]
+fn an_ai_file_warns_once_of_a_placed_document_whose_file_is_missing() {
+    let dir = Folder::new("placed-ai-warns-once");
+    let mut s = reopened_without(&dir, &["one.vectorcraft"]);
+    for (pdf_compatible, editing_data, include_linked, want) in [
+        (true, true, true, 1),
+        (true, false, true, 1),
+        (true, false, false, 1),
+        (false, true, true, 1),
+        (false, true, false, 1),
+        (false, false, true, 1),
+        (false, false, false, 0),
+    ] {
+        let p = json!({"format": "ai", "pdfCompatible": pdf_compatible, "editingData": editing_data, "includeLinked": include_linked});
+        let out = s.execute("document.serialize", &p).unwrap();
+        let warned = out["warnings"].as_array().unwrap().iter().filter(|w| **w == PLACED_AS_PREVIEW).count();
+        assert_eq!(warned, want, "{p}: {}", out["warnings"]);
+    }
+}
+
+/// A `.ai` file warns once for each placed document with a missing linked image.
+#[test]
+fn an_ai_file_warns_for_each_placed_document_with_a_missing_linked_image() {
+    let dir = Folder::new("placed-ai-two-missing-images");
+    let wide = dir.file("missing-ai-wide.png");
+    let tall = dir.file("missing-ai-tall.png");
+    let parent = dir.file("missing-ai-image-parent.vectorcraft");
+    let mut s = session();
+    for (photo, name, width, height, color) in
+        [(&wide, "missing-ai-wide.vectorcraft", 600, 300, RED), (&tall, "missing-ai-tall.vectorcraft", 300, 700, BLUE)]
+    {
+        let card = dir.file(name);
+        write(photo, &crate::tests_links::png(width, height, color));
+        let mut inner = session();
+        crate::tests_links::place(&mut inner, photo);
+        save(&mut inner, &card);
+        place(&mut s, &card);
+    }
+    save(&mut s, &parent);
+    std::fs::remove_file(&wide).unwrap();
+    std::fs::remove_file(&tall).unwrap();
+    open(&mut s, &parent);
+    for pdf_compatible in [false, true] {
+        let p = json!({"format": "ai", "pdfCompatible": pdf_compatible, "editingData": false, "includeLinked": true});
+        let out = s.execute("document.serialize", &p).unwrap();
+        let warned = out["warnings"].as_array().unwrap().iter().filter(|w| **w == IMAGE_AS_PREVIEW).count();
+        assert_eq!(warned, 2, "{p}: {}", out["warnings"]);
+    }
 }
 
 /// Output warns about a missing file that a placed file links in an ordinary sublayer of a group with
@@ -937,28 +1437,242 @@ fn a_placed_documents_spot_color_stays_a_spot_color_in_a_cmx_file() {
     assert!(fills.iter().any(|c| matches!(c, craft_cdr::model::Color::Spot { name, .. } if name == "Gold")), "{fills:?}");
 }
 
+/// Writes a file `title` at `path` that is filled with the spot ink `Label Red`.
+fn label_source(path: &str, title: &str) {
+    let mut d = Document::new(100.0, 50.0);
+    d.title = title.into();
+    let red = Color::cmyk(0.0, 1.0, 1.0, 0.0);
+    d.swatches.push(vectorcraft_color::Swatch { name: "Label Red".into(), paint: Paint::solid(red), global: true, spot: true });
+    let layer = d.layers[0].id;
+    let id = d.alloc_id();
+    let paint = Paint::Solid { color: red, swatch: Some("Label Red".into()), tint: 1.0 };
+    let look = Appearance::basic(paint, Paint::None, 0.0);
+    d.insert(Some(layer), 0, Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), look)).unwrap();
+    write(path, &vectorcraft_format::save_file(&d));
+}
+
+/// The names of the plates in a `color.plates` or `view.separationsPreview` reply.
+fn plate_names(r: &Value) -> Vec<&str> {
+    r["plates"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect()
+}
+
+/// `readFiles: false` lists the inks of the files read already, reads none and refuses a plate it does
+/// not know; the command without it reads the file. An ink found that way shows while every plate does.
+#[test]
+fn separations_preview_reads_no_placed_file_with_read_files_false() {
+    let _global = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _view = crate::tests_colormgmt::DefaultView::new();
+    let dir = Folder::new("placed-preview-unread");
+    let (src, saved) = (dir.file("label.vectorcraft"), dir.file("parent.vectorcraft"));
+    label_source(&src, "placed-preview-unread");
+    let mut s = session();
+    let id = place(&mut s, &src);
+    save(&mut s, &saved);
+    // The file is away while the document opens, so nothing has read it.
+    let bytes = std::fs::read(&src).unwrap();
+    std::fs::remove_file(&src).unwrap();
+    open(&mut s, &saved);
+    let key = placed(&s, id).key;
+    assert!(s.doc().unwrap().doc.images[&key].is_proxy());
+    write(&src, &bytes);
+
+    let process = ["Cyan", "Magenta", "Yellow", "Black"];
+    let mut run = |p: Value| s.execute("view.separationsPreview", &p);
+    let r = run(json!({"on": true, "readFiles": false})).unwrap();
+    assert_eq!(plate_names(&r), process);
+    assert_eq!((&r["incomplete"], &r["allPlates"]), (&json!(true), &json!(true)), "{r}");
+    let err = run(json!({"only": "Label Red", "readFiles": false})).unwrap_err().to_string();
+    assert!(err.contains("unknown plate `Label Red` (a placed file has not been read, and `readFiles` is false)"), "{err}");
+    let r = run(json!({"colorSinglePlate": false, "readFiles": false})).unwrap();
+    assert_eq!(plate_names(&r), process, "neither command read the file");
+
+    let r = run(json!({"on": true})).unwrap();
+    assert_eq!(plate_names(&r), ["Cyan", "Magenta", "Yellow", "Black", "Label Red"]);
+    assert_eq!(r.get("incomplete"), None, "{r}");
+    assert_eq!(r["plates"][4]["visible"], true, "every plate shows, the one found now included");
+    let r = run(json!({"toggle": "Label Red", "readFiles": false})).unwrap();
+    assert_eq!(r["plates"][4]["visible"], false, "the plate of a file read already is known: {r}");
+}
+
+/// Separations Preview lists a spot ink that only a placed file has, shows it on its own plate and
+/// samples it there.
+#[test]
+fn separations_preview_lists_a_spot_ink_only_a_placed_file_has() {
+    let _global = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _view = crate::tests_colormgmt::DefaultView::new();
+    let dir = Folder::new("placed-preview-spot");
+    let src = dir.file("label.vectorcraft");
+    label_source(&src, "placed-preview-spot");
+    let mut s = session();
+    place(&mut s, &src);
+    assert!(s.doc().unwrap().doc.swatch("Label Red").is_none(), "the placing document has no swatch of that name");
+
+    let names = |r: &Value| -> Vec<String> { plate_names(r).into_iter().map(str::to_string).collect() };
+    let all = ["Cyan", "Magenta", "Yellow", "Black", "Label Red"];
+    assert_eq!(names(&s.execute("color.plates", &json!({})).unwrap()), all);
+    s.execute("view.separationsPreview", &json!({"on": true})).unwrap();
+    assert_eq!(vectorcraft_render::proof::view().separations.unwrap(), all, "every plate shows");
+    s.execute("view.separationsPreview", &json!({"only": "Label Red"})).unwrap();
+    assert_eq!(vectorcraft_render::proof::view().separations.unwrap(), ["Label Red"]);
+    let mut percent = |plate: &str| {
+        let r = s.execute("color.samplePlate", &json!({"x": 200, "y": 150, "plate": plate})).unwrap();
+        r["percent"].as_f64().unwrap()
+    };
+    assert!(percent("Label Red") > 95.0, "solid ink on its own plate");
+    assert!(percent("Magenta") < 1.0, "nothing on the Magenta plate");
+}
+
+#[test]
+fn color_plates_reports_an_unreadable_placed_file() {
+    let _global = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("color-plates-incomplete");
+    for (missing, expected) in [(true, Some(json!(true))), (false, None)] {
+        let name = format!("color-plates-incomplete-{missing}");
+        let src = dir.file(&format!("{name}.vectorcraft"));
+        let saved = dir.file(&format!("{name}-parent.vectorcraft"));
+        star_source(&src, &name);
+
+        let mut s = session();
+        let id = place(&mut s, &src);
+        save(&mut s, &saved);
+        if missing {
+            std::fs::remove_file(&src).unwrap();
+        }
+        open(&mut s, &saved);
+        let key = placed(&s, id).key;
+        assert!(s.doc().unwrap().doc.images[&key].is_proxy());
+
+        let reply = s.execute("color.plates", &json!({})).unwrap();
+        assert_eq!(reply.get("incomplete"), expected.as_ref(), "missing {missing}: {reply}");
+        let sample = s.execute("color.samplePlate", &json!({"x": 200, "y": 150, "plate": "Magenta"})).unwrap();
+        assert_eq!(sample.get("incomplete"), reply.get("incomplete"), "missing {missing}: {sample}");
+        let err = s.execute("view.separationsPreview", &json!({"only": "Unknown Ink"})).unwrap_err().to_string();
+        assert!(err.contains("unknown plate `Unknown Ink`"), "missing {missing}: {err}");
+        assert_eq!(err.contains("unknown plate `Unknown Ink` (a placed file could not be read)"), missing, "{err}");
+    }
+}
+
+/// The thumbnail `file.place.info` draws lacks a CMYK image without the memory for its inks, and the
+/// warnings say so.
+#[test]
+fn a_placed_files_thumbnail_says_that_it_lacks_an_image() {
+    use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    let mut d = Document::new(40.0, 40.0);
+    d.images.insert("inks".into(), vectorcraft_doc::ImageBlob::cmyk_tiff(&Inks::new(4, 4, [184, 0, 95, 29].repeat(16)).unwrap()).unwrap());
+    let (id, layer, xf) = (d.alloc_id(), d.layers[0].id, craft_geom::Affine::scale(10.0));
+    let im = vectorcraft_doc::ImageObject { key: "inks".into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+    let data = vectorcraft_format::base64_encode(&vectorcraft_format::save_file(&d));
+    let mut s = session();
+    let mut lacks = |thumbnail: bool| {
+        let mut p = json!({"name": "card.vectorcraft", "dataBase64": data});
+        if thumbnail {
+            p["thumbnail"] = json!(64);
+        }
+        let r = s.execute("file.place.info", &p).unwrap();
+        r["warnings"].as_array().unwrap().contains(&json!(crate::cmd::rasterfx::UNDECODED))
+    };
+    assert!(with_image_room(1, || lacks(true)));
+    assert!(!with_image_room(1, || lacks(false)), "nothing is drawn");
+    assert!(!lacks(true), "the thumbnail shows the image");
+}
+
 /// The round calligraphic brush `Nib`, `size` points across.
 fn nib(size: f64) -> vectorcraft_brush::Brush {
     let nib = vectorcraft_brush::Calligraphic { size, ..Default::default() };
     vectorcraft_brush::Brush { name: "Nib".into(), kind: vectorcraft_brush::BrushKind::Calligraphic(nib) }
 }
 
-/// A document whose 48 pt brush `Nib` draws nothing of its own, with a placed file moved by a
-/// Transform effect: its 80 pt line is drawn with the 8 pt brush of the same name in the file.
-fn reshaped_nib(dir: &Folder) -> Session {
-    let src = dir.file("nib.vectorcraft");
+/// A document whose 48 pt brush `Nib` draws nothing of its own, with a placed file: its 80 pt line
+/// is drawn with the 8 pt brush of the same name in the file.
+fn placed_nib(dir: &Folder) -> (Session, NodeId) {
+    placed_nib_of(dir, "nib.vectorcraft", &[nib(8.0)], false)
+}
+
+/// [`placed_nib`] whose placed file `name` has the brushes `brushes`. With `masks`, the line is white
+/// in the opacity mask of a black rectangle, which shows only where the line is.
+fn placed_nib_of(dir: &Folder, name: &str, brushes: &[vectorcraft_brush::Brush], masks: bool) -> (Session, NodeId) {
+    let src = dir.file(name);
     let mut d = Document::new(100.0, 60.0);
-    vectorcraft_brush::store(&mut d, &[nib(8.0)]);
-    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
-    look.stroke_mut().unwrap().brush = Some("Nib".into());
-    let line = Node::path(d.alloc_id(), shapes::line((10.0, 30.0).into(), (90.0, 30.0).into()), look);
-    d.insert(Some(d.layers[0].id), 0, line).unwrap();
+    vectorcraft_brush::store(&mut d, brushes);
+    let ink = if masks { Color::WHITE } else { Color::BLACK };
+    let mut line_look = Appearance::basic(Paint::None, Paint::solid(ink), 1.0);
+    line_look.stroke_mut().unwrap().brush = Some("Nib".into());
+    let mut art = Node::path(d.alloc_id(), shapes::line((10.0, 30.0).into(), (90.0, 30.0).into()), line_look);
+    if masks {
+        let mask = vectorcraft_doc::OpacityMask::new(art, true);
+        art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 5.0, 90.0, 55.0)), look([0; 3]));
+        art.extras_mut().mask = Some(Box::new(mask));
+    }
+    d.insert(Some(d.layers[0].id), 0, art).unwrap();
     write(&src, &vectorcraft_format::save_file(&d));
     let mut s = session();
     let id = place(&mut s, &src);
     vectorcraft_brush::store(std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc), &[nib(48.0)]);
+    (s, id)
+}
+
+/// [`placed_nib`] with the placed file moved by a Transform effect.
+fn reshaped_nib(dir: &Folder) -> Session {
+    let (mut s, id) = placed_nib(dir);
     s.execute("effect.apply", &json!({"ids": [id.0], "item": null, "effect": "distort.transform", "params": {"moveH": 10}})).unwrap();
     s
+}
+
+/// Expand Appearance makes one image of a placed file whose stroke has a brush of that file when each
+/// copy of a Transform effect carries a blur or a shadow. The image shows the strokes with the
+/// file's 8 pt brush, not with the document's 48 pt brush of the same name or as plain 1 pt strokes.
+#[test]
+fn expanding_shadowed_copies_of_a_placed_file_draws_them_with_its_own_brush() {
+    let dir = Folder::new("placed-nib-copies");
+    for (effect, params) in [("blur.gaussian", json!({"radius": 1})), ("stylize.dropShadow", json!({"x": 0, "y": 15, "blur": 0, "opacity": 100}))] {
+        let (mut s, id) = placed_nib(&dir);
+        s.execute("effect.apply", &json!({"ids": [id.0], "item": null, "effect": effect, "params": params})).unwrap();
+        let copies = json!({"moveV": 40, "copies": 1});
+        s.execute("effect.apply", &json!({"ids": [id.0], "item": null, "effect": "distort.transform", "params": copies})).unwrap();
+        let before = picture(&s);
+        let dark = |picture: &[u8], y: usize| picture_at(picture, 200, y)[0] < 128;
+        // 3 pt from the middle of each line there is ink, and 8 pt above it there is none.
+        let lines = |picture: &[u8]| [150, 190].map(|y| (dark(picture, y - 3), dark(picture, y - 8)));
+        assert_eq!(lines(&before), [(true, false); 2], "{effect}: drawn with the file's brush");
+
+        s.execute("effect.expandAppearance", &json!({"ids": [id.0]})).unwrap();
+        let expanded = &s.doc().unwrap().doc.node(id).unwrap().kind;
+        assert!(matches!(expanded, NodeKind::Image(_)), "{effect}: {expanded:?}");
+        let after = picture(&s);
+        assert_eq!(lines(&after), [(true, false); 2], "{effect}: expanded");
+        let share = changed(&before, &after);
+        assert!(share < 0.005, "{effect}: {share} of the picture changed");
+    }
+}
+
+/// A stroke that names a brush its file lacks draws plain, so Expand Appearance keeps its shadowed
+/// copies as objects. The document's 48 pt brush of that name does not draw them, in the copies or in
+/// their opacity masks, nor once the document is saved and opened again.
+#[test]
+fn expanding_shadowed_copies_of_a_placed_file_without_its_brush_keeps_them_objects() {
+    let dir = Folder::new("placed-nib-missing-copies");
+    for (name, masks) in [("missing.vectorcraft", false), ("missing-mask.vectorcraft", true)] {
+        let (mut s, id) = placed_nib_of(&dir, name, &[], masks);
+        let shadow = json!({"x": 0, "y": 15, "blur": 0, "opacity": 100});
+        for (effect, params) in [("stylize.dropShadow", shadow), ("distort.transform", json!({"moveV": 40, "copies": 1}))] {
+            s.execute("effect.apply", &json!({"ids": [id.0], "item": null, "effect": effect, "params": params})).unwrap();
+        }
+        // Whether each line has paint in its middle and 8 pt above it.
+        let lines = |doc: &Document| {
+            let picture = vectorcraft_render::Renderer::new().render_region(doc, Rect::new(0.0, 0.0, 400.0, 300.0), 1.0, true).pixels;
+            [150, 190].map(|y| [y, y - 8].map(|y| picture_at(&picture, 200, y)[0] < 250))
+        };
+        assert_eq!(lines(&s.doc().unwrap().doc), [[true, false]; 2], "{name}: drawn as plain lines");
+
+        s.execute("effect.expandAppearance", &json!({"ids": [id.0]})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let expanded = &doc.node(id).unwrap().kind;
+        assert!(matches!(expanded, NodeKind::Group { .. }), "{name}: {expanded:?}");
+        assert_eq!(lines(doc), [[true, false]; 2], "{name}: expanded as plain lines");
+        let opened = vectorcraft_format::load(&vectorcraft_format::save_file(doc)).unwrap();
+        assert_eq!(lines(&opened), [[true, false]; 2], "{name}: opened again");
+    }
 }
 
 /// The box around the dark pixels of `region` of `doc`, drawn 400 pixels wide on white, in the
@@ -1724,10 +2438,10 @@ fn linked_pages_read_the_file_once_and_a_blank_page_keeps_its_crop_box() {
     assert_eq!(boards.len(), 3, "{boards:?}");
     assert_eq!((boards[0].width(), boards[0].height()), (20.0, 20.0), "the art's bounds");
     assert_eq!((boards[1].width(), boards[1].height()), (80.0, 40.0), "the blank page's crop box");
-    // The pages are read from the one copy every page's blob keeps: a page that read the file
-    // again would count here.
+    // Every page's blob keeps the buffer the file was opened from. A page that read the file again
+    // would add to the count, and a second copy of the file would have none.
     let blob = d.images.values().next().map(|b| b.bytes.clone()).unwrap();
-    assert_eq!(vectorcraft_pdf::reads_of_since(&blob, mark), 0, "the pages are read from the file read once");
+    assert_eq!(vectorcraft_pdf::reads_of_since(&blob, mark), 1, "the pages are read from the file read once");
 }
 
 #[test]
@@ -2033,6 +2747,86 @@ fn print_preflight_reports_fonts_in_recovered_art() {
     );
 }
 
+/// The objects that the Production Preflight of `output` lists for the missing font `font`, if any.
+fn missing_font_owners(s: &mut Session, output: &str, font: &str) -> Option<Value> {
+    let report = s.execute("document.preflight", &json!({"output": output})).unwrap();
+    let named = |f: &&Value| f["code"] == "missingFont" && f["name"].as_str().is_some_and(|name| name.contains(font));
+    report["findings"].as_array().unwrap().iter().find(named).map(|f| f["ids"].clone())
+}
+
+/// A session with one 100×50 artboard and a text object in `font`.
+fn type_in_font(font: &str) -> (Session, NodeId) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 50})).unwrap();
+    let id = s.execute("text.create", &json!({"x": 10, "y": 25, "text": "Ink", "font": font})).unwrap()["id"].as_u64().unwrap();
+    (s, NodeId(id))
+}
+
+/// Preflight checks the type of a file placed in a brush's art, of which the document stores only
+/// the preview, where its caller may read the file. A caller that may not read it gets no finding
+/// for that type, also while the file's art is cached for another caller.
+#[test]
+fn preflight_checks_a_file_in_brush_art_only_where_the_caller_may_read_it() {
+    let dir = Folder::new("preflight-brush-file");
+    let other = Folder::new("preflight-brush-file-other");
+    let src = dir.file("stamp.vectorcraft");
+    let font = "Unavailable Brush File Fixture Face";
+    let (mut child, _) = type_in_font(font);
+    save(&mut child, &src);
+
+    let mut s = session();
+    let id = place(&mut s, &src);
+    let p = placed(&s, id);
+    s.execute("brush.new", &json!({"type": "scatter", "name": "Stamps", "ids": [id.0]})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [id.0]})).unwrap();
+    let line = s.execute("shape.line", &json!({"x1": 20, "y1": 150, "x2": 380, "y2": 150})).unwrap()["id"].clone();
+    s.execute("brush.apply", &json!({"name": "Stamps", "ids": [line]})).unwrap();
+    // As a document saved with previews opens.
+    {
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        assert!(!d.has_placed(), "only the brush holds it");
+        let blob = d.images.get_mut(&p.key).unwrap();
+        blob.bytes = blob.proxy.clone().unwrap();
+    }
+
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&other.0], &[]).unwrap().unwrap();
+    for output in ["pdf", "screen", "print"] {
+        // The file holds no images; a read of the preview holds one.
+        assert!(vectorcraft_doc::placed_document::read_cached(&p).is_some_and(|read| read.doc.images.is_empty()), "{output}: the file is cached");
+        let refused = vectorcraft_engine::file_access::confine(Some(&roots), || missing_font_owners(&mut s, output, font));
+        assert_eq!(refused, None, "{output}: the caller may not read the file");
+        assert_eq!(missing_font_owners(&mut s, output, font), Some(json!([line])), "{output}: the caller may read the file");
+    }
+}
+
+/// Preflight checks the type that a placed file's own brushes draw along its strokes.
+#[test]
+fn preflight_checks_the_type_in_a_placed_files_brushes() {
+    use std::sync::Arc;
+    let dir = Folder::new("preflight-placed-file-brush");
+    let src = dir.file("border.vectorcraft");
+    let font = "Unavailable Placed Brush Fixture Face";
+    let (mut child, text) = type_in_font(font);
+    let text = child.doc().unwrap().doc.node(text).unwrap().clone();
+    child.execute("edit.clear", &json!({"ids": [text.id.0]})).unwrap();
+    let tile = Node::path(vectorcraft_doc::NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 10.0)), look(BLUE));
+    let art = Node::group(vectorcraft_doc::NodeId(901), vec![Arc::new(tile), Arc::new(text)]);
+    let scatter = vectorcraft_brush::Scatter { art, ..Default::default() };
+    vectorcraft_brush::store(
+        Arc::make_mut(&mut child.doc_mut().unwrap().doc),
+        &[vectorcraft_brush::Brush { name: "Fixture Border".into(), kind: vectorcraft_brush::BrushKind::Scatter(scatter) }],
+    );
+    let line = child.execute("shape.line", &json!({"x1": 5, "y1": 25, "x2": 95, "y2": 25})).unwrap()["id"].clone();
+    child.execute("brush.apply", &json!({"name": "Fixture Border", "ids": [line]})).unwrap();
+    save(&mut child, &src);
+
+    let mut s = session();
+    let id = place(&mut s, &src);
+    for output in ["pdf", "screen", "print"] {
+        assert_eq!(missing_font_owners(&mut s, output, font), Some(json!([id.0])), "{output}");
+    }
+}
+
 #[test]
 fn printing_a_recovered_placement_verifies_svg_imported_rasters() {
     let dir = Folder::new("print-svg-raster");
@@ -2111,6 +2905,8 @@ fn print_preview_lists_ink_from_a_placement_recovered_through_an_excluded_layer(
     let printed = s.execute("file.print", &params).unwrap();
     assert!(!printed["warnings"].to_string().contains("output as its preview"), "{}", printed["warnings"]);
     assert!(printed["pages"].as_u64().unwrap() > without_source["pages"].as_u64().unwrap(), "the recovered ink adds a plate to the print job");
+    let plates = s.execute("color.plates", &json!({})).unwrap();
+    assert_eq!(plates["plates"][4]["name"], ink, "Separations Preview finds the ink through the other placement: {plates}");
     let preview = s.execute("print.preview", &params).unwrap();
     assert!(preview["sheets"].as_array().unwrap().iter().any(|sheet| sheet["ink"] == ink), "{}", preview["inks"]);
     assert_eq!(preview["pages"], printed["pages"]);
@@ -2395,7 +3191,7 @@ fn an_ai_with_a_stale_editing_copy_places_its_pdf_page() {
     let d = pdf_artwork(&[RED], 0);
     let mut bytes = cmd::fileio::encode_all(&d, "ai", &json!({"pdfCompatible": false})).unwrap().files.remove(0).1;
     // Invalidate the seal without moving the PDF objects or changing any of the page bytes.
-    let seal = b"(VectorCraft editing data; page hash ";
+    let seal = b"(VectorCraft editing data; active artboard 0; page hash ";
     let index = bytes.windows(seal.len()).position(|w| w == seal).unwrap() + seal.len();
     bytes[index] = if bytes[index] == b'f' { b'0' } else { b'f' };
     write(&path, &bytes);
@@ -2859,8 +3655,6 @@ fn saved_for_older_apps_the_placed_art_keeps_its_resources_in_later_saves() {
     write(&src, &vectorcraft_format::save_file(&d));
 
     let mut s = session();
-    // The saved art keeps its ids: keep the document's apart from the file's.
-    Arc::make_mut(&mut s.doc_mut().unwrap().doc).raise_next_id(5000);
     place(&mut s, &src);
 
     // The names of the symbols, patterns and images that placed art brought.
@@ -2898,6 +3692,128 @@ fn saved_for_older_apps_the_placed_art_keeps_its_resources_in_later_saves() {
             assert_eq!(resources(&later), names, "saved for version {old}, then for {version}");
             assert!(picture(&later) == shown, "saved for version {old}, then for {version}: the art shows as before");
         }
+    }
+}
+
+/// Checks that every stored object of the active document has an id of its own, then sets the
+/// opacity of object `id`, the last one in the first layer, by its id.
+fn fade_last_object(s: &mut Session, id: u64) {
+    let doc = &s.doc().unwrap().doc;
+    let mut seen = std::collections::HashSet::new();
+    doc.visit_stored(|n, _| assert!(n.id.0 != 0 && seen.insert(n.id), "{:?} repeats or is missing", n.id));
+    assert_eq!(doc.layers[0].children().unwrap().last().unwrap().id.0, id);
+    s.execute("object.setProps", &json!({"ids": [id], "opacity": 50})).unwrap();
+    let last = s.doc().unwrap().doc.layers[0].children().unwrap().last().unwrap().clone();
+    assert_eq!((last.id.0, last.opacity), (id, 0.5), "the command reaches the document's object");
+}
+
+/// A document saved for an older version with placed art behind an object whose id the placed file
+/// uses too opens with ids that name one object each, so a command by id changes that object.
+#[test]
+fn saved_for_older_apps_every_object_has_an_id_of_its_own() {
+    let dir = Folder::new("placed-older-ids");
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let id = Arc::make_mut(&mut s.doc_mut().unwrap().doc).alloc_id();
+    let mut file = Document::new(100.0, 50.0);
+    let in_file = file.layers[0].id;
+    // An object with the id, and one with the id that the first placed document takes.
+    file.insert(Some(in_file), 0, rect(id.0, 0.0, 50.0, look(RED))).unwrap();
+    file.insert(Some(in_file), 1, rect(id.0 + 1, 50.0, 100.0, look(RED))).unwrap();
+    let src = dir.file("two.vectorcraft");
+    write(&src, &vectorcraft_format::save_file(&file));
+    place(&mut s, &src);
+    place(&mut s, &src);
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).insert(Some(layer), 2, rect(id.0, 0.0, 50.0, look(BLUE))).unwrap();
+    let older = dir.file("older.vectorcraft");
+    s.execute("file.saveCopy", &json!({"path": older, "version": vectorcraft_format::PLACED_SINCE - 1})).unwrap();
+    open(&mut s, &older);
+    assert!(!s.doc().unwrap().doc.has_placed());
+    fade_last_object(&mut s, id.0);
+}
+
+/// A ruler guide of a document saved for an older version keeps its id when an object of the placed
+/// file has it too.
+#[test]
+fn saved_for_older_apps_a_ruler_guide_keeps_its_id() {
+    let dir = Folder::new("placed-older-guide-id");
+    let mut s = session();
+    s.execute("guide.add", &json!({"vertical": true, "pos": 150})).unwrap();
+    let guide = |s: &Session| {
+        let guides = s.doc().unwrap().doc.ruler_guides();
+        assert_eq!(guides.len(), 1);
+        (guides[0].id.unwrap(), guides[0].pos)
+    };
+    let before = guide(&s);
+    let mut file = Document::new(100.0, 50.0);
+    let in_file = file.layers[0].id;
+    file.insert(Some(in_file), 0, rect(before.0.0, 0.0, 100.0, look(RED))).unwrap();
+    let src = dir.file("one.vectorcraft");
+    write(&src, &vectorcraft_format::save_file(&file));
+    place(&mut s, &src);
+    let older = dir.file("older.vectorcraft");
+    s.execute("file.saveCopy", &json!({"path": older, "version": vectorcraft_format::PLACED_SINCE - 1})).unwrap();
+    open(&mut s, &older);
+    let doc = &s.doc().unwrap().doc;
+    assert!(!doc.has_placed());
+    let mut seen = std::collections::HashSet::new();
+    doc.visit_stored(|n, _| assert!(n.id.0 != 0 && seen.insert(n.id), "{:?} repeats or is missing", n.id));
+    assert_eq!(guide(&s), before);
+}
+
+/// A file that already holds placed art with the ids of its file opens with ids that name one
+/// object each, and the document's own object keeps its id.
+#[test]
+fn a_file_with_repeated_ids_in_its_groups_opens_with_ids_of_their_own() {
+    let dir = Folder::new("placed-older-repeated-ids");
+    let mut d = Document::new(100.0, 50.0);
+    let art = vec![Arc::new(rect(30, 0.0, 50.0, look(RED))), Arc::new(rect(0, 50.0, 100.0, look(RED)))];
+    let group = Arc::new(Node::group(NodeId(20), vec![Arc::new(Node::group(NodeId(20), art))]));
+    *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = vec![group, Arc::new(rect(30, 0.0, 50.0, look(BLUE)))];
+    d.raise_next_id(40);
+    let path = dir.file("saved.vectorcraft");
+    write(&path, &vectorcraft_format::save_file(&d));
+    let mut s = session();
+    open(&mut s, &path);
+    fade_last_object(&mut s, 30);
+}
+
+/// Editing a swatch of the document in a file saved for an older version leaves the color of placed
+/// art whose own file has another swatch of that name.
+#[test]
+fn saved_for_older_apps_placed_colors_do_not_follow_the_documents_swatch() {
+    let ink = |c: [u8; 3]| Paint::Solid { color: Color::rgb8(c[0], c[1], c[2]), swatch: Some("Ink".into()), tint: 1.0 };
+    let swatch =
+        |c: [u8; 3]| vectorcraft_color::Swatch { name: "Ink".into(), paint: Paint::solid(Color::rgb8(c[0], c[1], c[2])), global: true, spot: false };
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut d = Document::new(100.0, 50.0);
+    d.swatches.push(swatch(RED));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, rect(500, 0.0, 100.0, Appearance::basic(ink(RED), Paint::None, 0.0))).unwrap();
+    d.raise_next_id(1000);
+    let dir = Folder::new("placed-older-swatches");
+    let src = dir.file("strip.vectorcraft");
+    write(&src, &vectorcraft_format::save_file(&d));
+
+    let mut s = session();
+    let host = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    // Keep the document's ids apart from the file's.
+    host.raise_next_id(5000);
+    host.swatches.push(swatch(BLUE));
+    let layer = host.layers[0].id;
+    // Above the placed strip, which covers (150, 125) to (250, 175).
+    host.insert(Some(layer), 0, rect(4000, 0.0, 100.0, Appearance::basic(ink(BLUE), Paint::None, 0.0))).unwrap();
+    place(&mut s, &src);
+    let older = dir.file("older.vectorcraft");
+    s.execute("file.saveCopy", &json!({"path": older, "version": vectorcraft_format::PLACED_SINCE - 1})).unwrap();
+
+    open(&mut s, &older);
+    assert!(!s.doc().unwrap().doc.has_placed());
+    s.execute("swatch.edit", &json!({"name": "Ink", "color": "#00a000"})).unwrap();
+    let shown = picture(&s);
+    for (x, y, want) in [(200, 150, RED), (50, 25, [0, 160, 0])] {
+        let got = picture_at(&shown, x, y);
+        assert!(near(got, want), "at {x}, {y}: {got:?}");
     }
 }
 
@@ -2980,6 +3896,453 @@ fn expand_expands_a_placed_document_in_a_symbol_instances_art() {
     let mut placed = 0;
     doc.node(inst).unwrap().walk(&mut |c| placed += usize::from(matches!(c.kind, NodeKind::PlacedDocument(_))));
     assert_eq!(placed, 0, "the placed document in the art is expanded");
+}
+
+/// Expand Envelope on an envelope around a placed document brings what the art shows into the
+/// document: the pattern, the image, the symbol in an opacity mask, the brush and the swatch,
+/// under free names where the document has others of those names, as one undo step.
+#[test]
+fn expanding_an_envelope_brings_in_the_resources_of_a_placed_document() {
+    use vectorcraft_color::Swatch;
+    use vectorcraft_doc::{AppearanceItem, ImageBlob, ImageObject, OpacityMask, PatternDef, Symbol};
+
+    const GREEN: [u8; 3] = [0, 160, 0];
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let spot = |name: &str, [r, g, b]: [u8; 3]| Swatch { name: name.into(), paint: Paint::solid(Color::rgb8(r, g, b)), global: true, spot: true };
+    let tile = |id: u64, c: [u8; 3]| PatternDef::new("Tile", vec![Arc::new(rect(id, 0.0, 200.0, look(c)))]);
+    let nib = |i: usize| vectorcraft_brush::Brush { name: "Nib".into(), ..vectorcraft_brush::defaults()[i].clone() };
+    let give = |d: &mut Document, brush: usize| {
+        let mut brushes = vectorcraft_brush::library(d);
+        brushes.push(nib(brush));
+        vectorcraft_brush::store(d, &brushes);
+    };
+
+    // Four strips: a brushed one linked to swatches, one of a pattern, an image, and a path in an
+    // unlinked opacity mask of a symbol instance.
+    let mut d = Document::new(100.0, 50.0);
+    d.swatches.extend([spot("Ink", RED), spot("Plate", RED)]);
+    d.patterns.push(tile(800, BLUE));
+    d.symbols.push(Symbol { dynamic: false, name: "Star".into(), art: Arc::new(rect(900, 75.0, 100.0, look([255; 3]))) });
+    give(&mut d, 0);
+    let linked = |name: &str| Paint::Solid { color: Color::rgb8(RED[0], RED[1], RED[2]), swatch: Some(name.into()), tint: 1.0 };
+    let mut brushed = Appearance::basic(linked("Ink"), linked("Plate"), 1.0);
+    for item in &mut brushed.items {
+        if let AppearanceItem::Stroke(stroke) = item {
+            stroke.brush = Some("Nib".into());
+        }
+    }
+    let mut patterned = look(BLUE);
+    patterned.set_fill(vectorcraft_doc::pattern::pattern_paint("Tile"));
+    let bytes = crate::tests_links::png(25, 50, GREEN);
+    let image = ImageObject {
+        key: "photo".into(),
+        width: 25,
+        height: 50,
+        xf: craft_geom::Affine::translate((50.0, 0.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    d.images.insert("photo".into(), ImageBlob::new("image/png", bytes));
+    let mut masked = rect(4, 75.0, 100.0, look(BLUE));
+    let star = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "Star".into(), xf: craft_geom::Affine::IDENTITY });
+    // The mask's groups have the ids of the document's first objects: its layer and the placed object.
+    let groups = (6..40).chain(1..5).map(|id| Arc::new(Node::group(NodeId(id), vec![])));
+    let mut mask = OpacityMask::new(Node::group(NodeId(40), std::iter::once(Arc::new(star)).chain(groups).collect()), true);
+    mask.linked = false;
+    masked.extras_mut().mask = Some(Box::new(mask));
+    let layer = d.layers[0].id;
+    let art = [rect(1, 0.0, 25.0, brushed), rect(2, 25.0, 50.0, patterned), Node::new(NodeId(3), NodeKind::Image(Box::new(image))), masked];
+    for (i, mut n) in art.into_iter().enumerate() {
+        n.id = NodeId(500 + i as u64);
+        d.insert(Some(layer), i, n).unwrap();
+    }
+    d.raise_next_id(1000);
+    let dir = Folder::new("placed-envelope-expand");
+    let src = dir.file("strips.vectorcraft");
+    write(&src, &vectorcraft_format::save_file(&d));
+
+    // The document has something else under each name but "Plate".
+    let mut s = session();
+    parent_star(&mut s);
+    let host = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    host.swatches.push(spot("Ink", GREEN));
+    host.patterns.push(tile(801, RED));
+    give(host, 1);
+    // A field and an entry that this version does not read stay in the stored brush library.
+    let entries = |d: &Document| d.unknown[vectorcraft_brush::DOC_KEY].as_array().unwrap().clone();
+    let stored = host.unknown.get_mut(vectorcraft_brush::DOC_KEY).unwrap().as_array_mut().unwrap();
+    stored[0]["extra"] = json!(7);
+    stored.push(json!({"name": "Later", "type": "later"}));
+    let before = entries(host);
+    let id = place(&mut s, &src);
+    let host = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    host.raise_next_id(1000);
+    let mut path = Node::path(NodeId(502), shapes::rectangle(Rect::new(110.0, 110.0, 120.0, 120.0)), look(GREEN));
+    path.name = Some("Host".into());
+    host.insert(Some(host.layers[0].id), usize::MAX, path).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0, 502]})).unwrap();
+    let envelope = NodeId(s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap()["id"].as_u64().unwrap());
+    // The brush, the pattern and the mask stay as they are on the bent art.
+    s.execute("object.envelope.options", &json!({"distortAppearance": false})).unwrap();
+    // The envelope's opacity mask, white over all of it, has the id of an object of the file.
+    let host = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    host.raise_next_id(1000);
+    let white = Node::path(NodeId(501), shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 200.0)), look([255; 3]));
+    host.node_mut(envelope).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new(white, true)));
+    s.execute("object.envelope.expand", &json!({})).unwrap();
+
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.node(NodeId(502)).unwrap().name.as_deref(), Some("Host"));
+    let mut used = std::collections::BTreeSet::new();
+    let mut ids = std::collections::BTreeSet::new();
+    vectorcraft_doc::swatches::walk_with_masks(doc.node(envelope).unwrap(), &mut |n| {
+        assert!(ids.insert(n.id), "two objects have the id {:?}", n.id);
+        match &n.kind {
+            NodeKind::Image(im) => {
+                assert!(doc.images.contains_key(&im.key), "{}", im.key);
+                used.insert("image".to_owned());
+            }
+            NodeKind::SymbolInstance { symbol, .. } => {
+                used.insert(format!("symbol {symbol}"));
+            }
+            _ => {}
+        }
+        for item in &n.appearance.items {
+            match item.paint() {
+                Paint::Pattern { pattern, .. } => used.insert(format!("pattern {pattern}")),
+                Paint::Solid { swatch: Some(name), .. } => used.insert(format!("swatch {name}")),
+                _ => false,
+            };
+            if let AppearanceItem::Stroke(stroke) = item
+                && let Some(brush) = &stroke.brush
+            {
+                used.insert(format!("brush {brush}"));
+            }
+        }
+    });
+    let want = ["brush Nib 2", "image", "pattern Tile 2", "swatch Plate", "symbol Star 2"];
+    assert_eq!(used.iter().map(String::as_str).collect::<Vec<_>>(), want, "Ink keeps its color without a link");
+    assert_eq!(doc.symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Star", "Star 2"]);
+    assert!(doc.pattern("Tile 2").is_some());
+    assert_eq!((doc.swatch("Ink"), doc.swatch("Plate")), (Some(&spot("Ink", GREEN)), Some(&spot("Plate", RED))));
+    let brushes = vectorcraft_brush::library(doc);
+    let kind = |name: &str| brushes.iter().find(|b| b.name == name).map(|b| &b.kind);
+    assert_eq!((kind("Nib"), kind("Nib 2")), (Some(&nib(1).kind), Some(&nib(0).kind)));
+    let after = entries(doc);
+    assert_eq!(after[..before.len()], before[..], "the stored brushes stay as they were");
+    assert_eq!(after[before.len()..].iter().map(|b| &b["name"]).collect::<Vec<_>>(), ["Nib 2"]);
+    // The art has no id of an object outside it.
+    doc.symbols.iter().flat_map(|s| [s.art.id]).chain(doc.layers.iter().map(|l| l.id)).for_each(|id| assert!(!ids.contains(&id), "{id:?}"));
+    assert!(ids.iter().all(|id| id.0 < doc.peek_next_id()));
+    // The placement covers (150, 125) to (250, 175).
+    let shown = picture(&s);
+    for (x, want) in [(162, RED), (187, BLUE), (212, GREEN), (237, BLUE)] {
+        let got = picture_at(&shown, x, 150);
+        assert!(near(got, want), "at {x}: {got:?}");
+    }
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert!(matches!(doc.node(envelope).unwrap().kind, NodeKind::Envelope { .. }));
+    assert_eq!((doc.symbols.len(), doc.swatch("Plate")), (1, None), "one undo step");
+}
+
+/// A rectangle from `x0` to `x1`, 50 pt high.
+fn rect(id: u64, x0: f64, x1: f64, look: Appearance) -> Node {
+    Node::path(NodeId(id), shapes::rectangle(Rect::new(x0, 0.0, x1, 50.0)), look)
+}
+
+/// Expand Envelope and Expand on an envelope around a placed document that places another one bring
+/// in the image of the inner file. A symbol whose art the envelope bends does not join the document.
+#[test]
+fn expanding_an_envelope_brings_in_the_image_of_a_document_placed_in_the_placed_one() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for command in ["object.envelope.expand", "object.expand"] {
+        let dir = Folder::new("placed-envelope-nested");
+        let (photo, card) = (dir.file("photo.vectorcraft"), dir.file("card.vectorcraft"));
+        let mut d = Document::new(100.0, 50.0);
+        let bytes = crate::tests_links::png(100, 50, BLUE);
+        d.images.insert("photo".into(), vectorcraft_doc::ImageBlob::new("image/png", bytes));
+        let image = vectorcraft_doc::ImageObject {
+            key: "photo".into(),
+            width: 100,
+            height: 50,
+            xf: craft_geom::Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let art = Node::new(NodeId(900), NodeKind::Image(Box::new(image)));
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Photo".into(), art: Arc::new(art) });
+        let (layer, id) = (d.layers[0].id, d.alloc_id());
+        d.insert(Some(layer), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Photo".into(), xf: craft_geom::Affine::IDENTITY })).unwrap();
+        write(&photo, &vectorcraft_format::save_file(&d));
+        let mut s = session();
+        place(&mut s, &photo);
+        save(&mut s, &card);
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let id = place(&mut s, &card);
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap();
+        s.execute(command, &json!({})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        assert!(!doc.has_placed(), "{command}");
+        let mut images = 0;
+        doc.walk(|n| match &n.kind {
+            NodeKind::Image(im) => {
+                images += 1;
+                assert!(doc.images.contains_key(&im.key), "{command}: {}", im.key);
+            }
+            NodeKind::SymbolInstance { .. } => panic!("{command}: a symbol instance stays"),
+            _ => {}
+        });
+        assert!(images > 0, "{command}");
+        assert!(near(centre_colour(doc), BLUE), "{command}: {:?}", centre_colour(doc));
+        assert!(!doc.symbols.iter().any(|s| s.name.contains("Photo")), "{command}: its art is drawn, not the symbol");
+    }
+}
+
+/// Convert to Symbol Set on a Repeater of an envelope around a Repeat and a placed document brings
+/// in the symbol that the document's art shows. The new symbol takes another name than that one.
+#[test]
+fn a_symbol_set_of_an_envelope_brings_in_the_resources_of_a_placed_document() {
+    use vectorcraft_doc::{OpacityMask, Symbol};
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-envelope-symbol-set");
+    let src = dir.file("masked.vectorcraft");
+    let mut d = Document::new(100.0, 50.0);
+    d.symbols.push(Symbol { dynamic: false, name: "Star".into(), art: Arc::new(rect(900, 0.0, 100.0, look([255; 3]))) });
+    let star = Node::new(NodeId(901), NodeKind::SymbolInstance { symbol: "Star".into(), xf: craft_geom::Affine::IDENTITY });
+    let mut mask = OpacityMask::new(star, true);
+    mask.linked = false;
+    let mut masked = rect(902, 0.0, 100.0, look(BLUE));
+    masked.extras_mut().mask = Some(Box::new(mask));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, masked).unwrap();
+    d.raise_next_id(1000);
+    write(&src, &vectorcraft_format::save_file(&d));
+
+    let mut s = session();
+    let id = |v: Value| v["id"].as_u64().unwrap();
+    let placed = place(&mut s, &src);
+    let tile = id(s.execute("shape.rectangle", &json!({"x": 160, "y": 135, "width": 5, "height": 5})).unwrap());
+    let grid = json!({"ids": [tile], "rows": 1, "cols": 3, "hSpacing": 2, "vSpacing": 2});
+    let repeat = id(s.execute("object.repeat.grid", &grid).unwrap());
+    s.execute("select.set", &json!({"ids": [placed.0, repeat]})).unwrap();
+    let envelope = id(s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap());
+    // The mask stays as it is on the bent art.
+    s.execute("object.envelope.options", &json!({"distortAppearance": false})).unwrap();
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(NodeId(envelope)).unwrap().name = Some("Star".into());
+    let around = id(s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 200, "height": 100})).unwrap());
+    let options = json!({"ids": [envelope, around], "boundary": around, "clipped": false});
+    s.execute("object.repeater.make", &options).unwrap();
+    s.execute("object.repeater.toSymbolSet", &json!({})).unwrap();
+
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Star", "Star 2"]);
+    let (mut files, mut masks) = (0, vec![]);
+    vectorcraft_doc::swatches::walk_with_masks(&doc.symbols[1].art, &mut |n| match &n.kind {
+        NodeKind::PlacedDocument(_) => files += 1,
+        NodeKind::SymbolInstance { symbol, .. } => masks.push(symbol.clone()),
+        _ => {}
+    });
+    assert_eq!(files, 0, "the new symbol holds the art of the file");
+    assert_eq!(masks, ["Star"], "the mask shows the symbol of the file");
+}
+
+/// Placing a file without Link, Break Link and Expand Envelope bring in the design that a graph of
+/// the file draws its columns with, under a free name where the document has another of that name,
+/// as one undo step. New data draws the columns with it again. A save for a version before placed
+/// documents holds the design in the same way.
+#[test]
+fn placed_graphs_keep_the_designs_of_their_file() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let coin = |s: &mut Session, c: [u8; 3]| {
+        let art = Node::path(NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look(c));
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        d.graph_designs.push(vectorcraft_doc::GraphDesign { name: "Coin".into(), art: Arc::new(art) });
+        d.raise_next_id(1000);
+    };
+    let dir = Folder::new("placed-graph-designs");
+    let src = dir.file("sales.vectorcraft");
+    let mut s = session();
+    coin(&mut s, RED);
+    let graph = json!({"type": "column", "x": 100, "y": 75, "width": 200, "height": 150, "csv": ",2024\nQ1,3\nQ2,5"});
+    let id = s.execute("graph.create", &graph).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("graph.column", &json!({"design": "Coin"})).unwrap();
+    save(&mut s, &src);
+
+    for way in ["place", "break link", "envelope", "older version"] {
+        let mut s = session();
+        coin(&mut s, BLUE);
+        if way == "place" {
+            s.execute("file.place", &json!({"path": src, "link": false, "at": [200, 150]})).unwrap();
+        } else if way == "older version" {
+            place(&mut s, &src);
+            let older = dir.file("older.vectorcraft");
+            s.execute("file.saveCopy", &json!({"path": older, "version": vectorcraft_format::PLACED_SINCE - 1})).unwrap();
+            s = session();
+            open(&mut s, &older);
+            assert!(!s.doc().unwrap().doc.has_placed());
+        } else {
+            let id = place(&mut s, &src);
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            if way == "break link" {
+                s.execute("links.embed", &json!({"ids": [id.0]})).unwrap();
+            } else {
+                s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap();
+                s.execute("object.envelope.options", &json!({"distortAppearance": false})).unwrap();
+                s.execute("object.envelope.expand", &json!({})).unwrap();
+            }
+        }
+        // The design of each name, by its fill.
+        let designs = |s: &Session| -> Vec<(String, Paint)> {
+            s.doc().unwrap().doc.graph_designs.iter().map(|g| (g.name.clone(), g.art.appearance.fill_paint())).collect()
+        };
+        let solid = |[r, g, b]: [u8; 3]| Paint::solid(Color::rgb8(r, g, b));
+        assert_eq!(designs(&s), [("Coin".to_owned(), solid(BLUE)), ("Coin 2".to_owned(), solid(RED))], "{way}");
+        let mut graphs = vec![];
+        s.doc().unwrap().doc.walk(|n| graphs.extend(n.extras().graph.as_deref().map(|g| (n.id, g.series_columns.clone()))));
+        let [(graph, columns)] = graphs.as_slice() else { panic!("{way}: one graph") };
+        assert_eq!(columns.iter().flatten().map(|c| c.design.as_str()).collect::<Vec<_>>(), ["Coin 2"], "{way}");
+
+        s.execute("select.set", &json!({"ids": [graph.0]})).unwrap();
+        s.execute("graph.setData", &json!({"id": graph.0, "csv": ",2024\nQ1,4\nQ2,1"})).unwrap();
+        let mut fills = vec![];
+        s.doc().unwrap().doc.node(*graph).unwrap().walk(&mut |n| fills.push(n.appearance.fill_paint()));
+        assert!(fills.contains(&solid(RED)) && !fills.contains(&solid(BLUE)), "{way}: {fills:?}");
+
+        if way == "older version" {
+            continue;
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(designs(&s), [("Coin".to_owned(), solid(BLUE))], "{way}: one undo step");
+    }
+}
+
+/// Two files in `dir` with the same graph, whose columns name the design `Coin`: one that lacks the
+/// design and one that holds it.
+fn coin_graphs(dir: &Folder) -> [String; 2] {
+    let [lacking, complete] = ["lacking.vectorcraft", "complete.vectorcraft"].map(|name| dir.file(name));
+    let mut s = session();
+    let art = Node::path(NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look(RED));
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.graph_designs.push(vectorcraft_doc::GraphDesign { name: "Coin".into(), art: Arc::new(art) });
+    d.raise_next_id(1000);
+    let graph = json!({"type": "column", "x": 100, "y": 75, "width": 200, "height": 150, "csv": ",2024\nQ1,3\nQ2,5"});
+    let id = s.execute("graph.create", &graph).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("graph.column", &json!({"design": "Coin"})).unwrap();
+    save(&mut s, &complete);
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).graph_designs.clear();
+    save(&mut s, &lacking);
+    [lacking, complete]
+}
+
+/// A placed graph can name a design that its file does not hold. Replacing the placed art with a
+/// file that holds the design brings it in under its own name, which no other graph gives.
+#[test]
+fn replacing_a_placed_graph_frees_the_name_of_the_design_it_lacks() {
+    let dir = Folder::new("placed-graph-replace");
+    let [lacking, complete] = coin_graphs(&dir);
+    let mut s = session();
+    let id = s.execute("file.place", &json!({"path": lacking, "link": false})).unwrap()["ids"][0].clone();
+    let mut named = vec![];
+    s.doc().unwrap().doc.walk(|n| named.extend(n.extras().graph.iter().flat_map(|g| g.design_names().map(str::to_owned))));
+    assert_eq!(named, ["Coin"], "the placed graph names the design");
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("file.place", &json!({"path": complete, "link": false, "replace": true})).unwrap();
+    let designs: Vec<_> = s.doc().unwrap().doc.graph_designs.iter().map(|g| g.name.as_str()).collect();
+    assert_eq!(designs, ["Coin"]);
+}
+
+/// A graph in the art of a brush names a design that the document lacks. A save for an older
+/// version gives the placed file's design another name, so that graph does not draw with it.
+#[test]
+fn a_design_saved_for_older_versions_leaves_the_name_a_brush_graph_gives() {
+    let dir = Folder::new("placed-graph-brush");
+    let [lacking, complete] = coin_graphs(&dir);
+    let chart = vectorcraft_format::load(&std::fs::read(&lacking).unwrap()).unwrap().layers[0].children().unwrap()[0].clone();
+    let mut s = session();
+    let kind = vectorcraft_brush::BrushKind::Art(vectorcraft_brush::ArtBrush { art: Node::clone(&chart), ..Default::default() });
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    vectorcraft_brush::store(d, &[vectorcraft_brush::Brush { name: "Chart".into(), kind }]);
+    d.raise_next_id(5000);
+    place(&mut s, &complete);
+    let older = dir.file("older.vectorcraft");
+    s.execute("file.saveCopy", &json!({"path": older, "version": vectorcraft_format::PLACED_SINCE - 1})).unwrap();
+    let mut s = session();
+    open(&mut s, &older);
+    let d = &s.doc().unwrap().doc;
+    let designs: Vec<_> = d.graph_designs.iter().map(|g| g.name.as_str()).collect();
+    assert_eq!(designs, ["Coin 2"]);
+    let mut named = vec![];
+    d.walk(|n| named.extend(n.extras().graph.iter().flat_map(|g| g.design_names().map(str::to_owned))));
+    assert_eq!(named, ["Coin 2"], "the placed graph");
+}
+
+/// Convert to Symbol Set expands an envelope that holds a Repeat, so the image of a document placed
+/// in that envelope joins the document that the new symbol is in. A symbol in an opacity mask of the
+/// file joins it too, and the new symbol gets another name.
+#[test]
+fn converting_a_repeater_brings_in_the_resources_of_a_document_placed_in_its_envelope() {
+    let dir = Folder::new("placed-envelope-symbol-set");
+    let photo = dir.file("photo.vectorcraft");
+    let mut d = Document::new(100.0, 50.0);
+    d.images.insert("photo".into(), vectorcraft_doc::ImageBlob::new("image/png", crate::tests_links::png(100, 50, BLUE)));
+    let image = vectorcraft_doc::ImageObject {
+        key: "photo".into(),
+        width: 100,
+        height: 50,
+        xf: craft_geom::Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let (layer, id) = (d.layers[0].id, d.alloc_id());
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::Image(Box::new(image)))).unwrap();
+    let white = Node::path(NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), look([255; 3]));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "New Symbol".into(), art: Arc::new(white) });
+    let shown = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "New Symbol".into(), xf: craft_geom::Affine::IDENTITY });
+    let mut masked = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 20.0)), look(RED));
+    let mut mask = vectorcraft_doc::OpacityMask::new(shown, true);
+    mask.linked = false;
+    masked.extras_mut().mask = Some(Box::new(mask));
+    d.insert(Some(layer), 1, masked).unwrap();
+    write(&photo, &vectorcraft_format::save_file(&d));
+
+    let mut s = session();
+    let mut rect = |x: f64, y: f64, width: f64, height: f64| {
+        s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": width, "height": height})).unwrap()["id"].clone()
+    };
+    let (boundary, dot) = (rect(0.0, 0.0, 400.0, 300.0), rect(160.0, 140.0, 10.0, 10.0));
+    let repeat = s.execute("object.repeat.grid", &json!({"ids": [dot], "rows": 1, "cols": 2})).unwrap()["id"].clone();
+    let id = place(&mut s, &photo);
+    s.execute("select.set", &json!({"ids": [id.0, repeat]})).unwrap();
+    let envelope = s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap()["id"].clone();
+    // The mask stays as it is on the bent art.
+    s.execute("object.envelope.options", &json!({"distortAppearance": false})).unwrap();
+    s.execute("object.repeater.make", &json!({"ids": [envelope, boundary], "boundary": boundary, "clipped": false})).unwrap();
+    let converted = s.execute("object.repeater.toSymbolSet", &json!({})).unwrap();
+
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(converted["symbols"], json!(["New Symbol 2"]));
+    let names: Vec<&str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["New Symbol", "New Symbol 2"]);
+    let mut images = 0;
+    doc.symbols[1].art.walk(&mut |n| match &n.kind {
+        NodeKind::Image(im) => {
+            images += 1;
+            assert!(doc.images.contains_key(&im.key), "{}", im.key);
+        }
+        NodeKind::PlacedDocument(p) => panic!("{} stays placed", p.link.name()),
+        _ => {}
+    });
+    assert!(images > 0, "the symbol shows the image of the file");
 }
 
 /// A document at `path`: a red rectangle over the 100×50 artboard with an unlinked opacity mask
@@ -3766,6 +5129,50 @@ fn expanded_symbol_art_keeps_the_opacity_of_its_pieces_in_a_saved_file() {
     assert_eq!(pieces(doc), [0.5], "expanded");
     let saved = vectorcraft_format::load(&vectorcraft_format::save_file(doc)).unwrap();
     assert_eq!(pieces(&saved), [0.5], "saved and opened again");
+}
+
+/// A Transform effect that Expand Envelope leaves live on the art of a turned placed document shows
+/// its move in the values that can be edited, with Random on and for a move over the longest one.
+#[test]
+fn expanded_placed_art_shows_the_moves_of_its_transform_effects() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-expanded-transform");
+    // Placing takes only the art that draws on the artboard. With a copy, the object stays there and
+    // the copy takes the long move.
+    let (random, long) = (json!({"moveH": 80, "scaleH": 150, "random": true}), json!({"moveH": 1.0e7, "copies": 1}));
+    for (i, params) in [random, long].into_iter().enumerate() {
+        for (angle, scale) in [(30.0_f64, 200), (90.0, 200)] {
+            let mut d = Document::new(100.0, 50.0);
+            let mut art = rect(502, 0.0, 10.0, look(RED));
+            art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: params.clone(), visible: true });
+            d.raise_next_id(1000);
+            let src = dir.file(&format!("move{i}.vectorcraft"));
+            write_with_effect(&src, d, art, "path");
+
+            let mut s = session();
+            let id = place(&mut s, &src);
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            s.execute("object.scale", &json!({"sx": scale})).unwrap();
+            s.execute("object.rotate", &json!({"angle": angle})).unwrap();
+            s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap();
+            s.execute("object.envelope.options", &json!({"distortAppearance": false})).unwrap();
+            s.execute("object.envelope.expand", &json!({})).unwrap();
+            let doc = &s.doc().unwrap().doc;
+            assert!(!doc.has_placed());
+            let mut effects = vec![];
+            doc.walk(|n| effects.extend(n.appearance.effects.iter().map(|e| e.params.clone())));
+            let [e] = effects.as_slice() else { panic!("{params}, turned by {angle}: one effect stays: {effects:?}") };
+            for hidden in ["moveMap", "scaleSharesSwapped"] {
+                assert!(e.get(hidden).is_none(), "turned by {angle}: {e} has {hidden}");
+            }
+            // The scale of the random effect has a reference point, which the bounds of turned art miss.
+            assert_eq!(e.get("referenceMap").is_some(), i == 0 && angle == 30.0, "turned by {angle}: {e}");
+            let (h, v) = (e["moveH"].as_f64().unwrap().abs(), e["moveV"].as_f64().unwrap().abs());
+            let (sin, cos) = angle.to_radians().sin_cos();
+            let across = (h * sin - v * cos).abs();
+            assert!(h.max(v) > 0.0 && across < 1e-6 * h.max(v), "turned by {angle}: {e} does not move along the turned axis");
+        }
+    }
 }
 
 /// The effects on the path of type, and on that path's fill, take the scale of the placement.
@@ -6213,7 +7620,8 @@ fn flattening_a_clipping_layer_counts_patterned_type_clipping_paint() {
             CharStyle { font_family: vectorcraft_text::FALLBACK_FAMILY.into(), size: 60.0, fill, stroke, stroke_width: 6.0, ..Default::default() };
         let mut clip = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point((100.0, 150.0).into(), "H", style))));
         clip.set_clipping_path(true);
-        let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 300.0)), look(BLUE));
+        // The art ends in the letter. A fill that opaque art covers shows nowhere, and gives no warning.
+        let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 120.0, 300.0)), look(BLUE));
         let l = Arc::make_mut(&mut d.layers[0]);
         let layer = l.id;
         *l.children_mut().unwrap() = vec![Arc::new(clip), Arc::new(art)];
@@ -7400,6 +8808,324 @@ fn flattening_regression_eligible_placed_gradients_stay_vector() {
             assert!(matches!(d.node(id).unwrap().kind, NodeKind::PlacedDocument(_)));
         }
         assert!(changed(&before, &picture(&s)) < 0.005);
+    }
+}
+
+/// Every 3D effect applies to a placed document in one undo step and draws the solids of its file's
+/// art, and Expand Appearance keeps those solids: their faces use the pattern of the file, which joins
+/// the document beside its own pattern of the same name.
+#[test]
+fn three_d_effects_build_the_solids_of_a_placed_document() {
+    use vectorcraft_doc::PatternDef;
+    use vectorcraft_render::effects;
+
+    let dir = Folder::new("placed-3d-solids");
+    let src = dir.file("card.vectorcraft");
+    let tile = |side: f64, c: [u8; 3]| {
+        let art = Node::path(NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), look(c));
+        PatternDef::new("Tile", vec![std::sync::Arc::new(art)])
+    };
+    let swatch = |name: &str, c: [u8; 3]| vectorcraft_color::Swatch {
+        name: name.into(),
+        paint: Paint::solid(Color::rgb8(c[0], c[1], c[2])),
+        global: true,
+        spot: false,
+    };
+    // The tile of the file also shows its symbol and two of its swatches.
+    let mut file = Document::new(100.0, 50.0);
+    let mut own = tile(10.0, BLUE);
+    for (i, name) in ["Ink", "Own"].into_iter().enumerate() {
+        file.swatches.push(swatch(name, BLUE));
+        let linked = Paint::Solid { color: Color::rgb8(BLUE[0], BLUE[1], BLUE[2]), swatch: Some(name.into()), tint: 1.0 };
+        let square = shapes::rectangle(Rect::new(2.0, 2.0, 4.0, 4.0));
+        own.art.push(std::sync::Arc::new(Node::path(NodeId(901 + i as u64), square, Appearance::basic(linked, Paint::None, 0.0))));
+    }
+    let star = |c: [u8; 3]| vectorcraft_doc::Symbol {
+        dynamic: false,
+        name: "Star".into(),
+        art: std::sync::Arc::new(Node::path(NodeId(905), shapes::rectangle(Rect::new(0.0, 0.0, 2.0, 2.0)), look(c))),
+    };
+    file.symbols.push(star(BLUE));
+    let instance = NodeKind::SymbolInstance { symbol: "Star".into(), xf: craft_geom::Affine::IDENTITY };
+    own.art.push(std::sync::Arc::new(Node::new(NodeId(906), instance)));
+    file.patterns.push(own);
+    let id = file.alloc_id();
+    let tiled = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Tile"), Paint::None, 0.0);
+    let layer = file.layers[0].id;
+    file.insert(Some(layer), 0, Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), tiled)).unwrap();
+    write(&src, &vectorcraft_format::save_file(&file));
+
+    for effect in ["threeD.extrude", "threeD.classicExtrude", "threeD.inflate", "threeD.rotate", "threeD.classicRotate", "threeD.revolve"] {
+        let mut s = session();
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        d.patterns.push(tile(20.0, RED));
+        d.swatches.push(swatch("Ink", RED));
+        d.symbols.push(star(RED));
+        let id = place(&mut s, &src);
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        let undo = s.doc().unwrap().history.undo.len();
+        s.execute("effect.apply", &json!({"effect": effect, "item": null})).unwrap_or_else(|e| panic!("{effect}: {e}"));
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "{effect}");
+        let solid = {
+            let d = &s.doc().unwrap().doc;
+            let n = d.node(id).unwrap();
+            effects::revolve_art_in(Some(d), n).or_else(|| effects::solid_art_in(Some(d), n)).unwrap_or_else(|| panic!("{effect} draws a solid"))
+        };
+        s.execute("effect.expandAppearance", &json!({})).unwrap_or_else(|e| panic!("{effect}: {e}"));
+        let d = &s.doc().unwrap().doc;
+        let n = d.node(id).unwrap();
+        assert!(matches!(n.kind, NodeKind::Group { .. }), "{effect}: {:?}", n.kind);
+        let (a, b) = (n.geometric_bounds().unwrap(), solid.geometric_bounds().unwrap());
+        for off in [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1] {
+            assert!(off.abs() < 1.0, "{effect}: {a:?}, drawn {b:?}");
+        }
+        let mut tiles = std::collections::BTreeSet::new();
+        n.walk(&mut |c| {
+            tiles.extend(c.appearance.items.iter().filter_map(|item| match item.paint() {
+                Paint::Pattern { pattern, .. } => Some(pattern.clone()),
+                _ => None,
+            }));
+        });
+        assert_eq!(tiles.iter().map(String::as_str).collect::<Vec<_>>(), ["Tile 2"], "{effect}");
+        let named: Vec<&str> = d.patterns.iter().map(|p| p.name.as_str()).filter(|name| name.contains("Tile")).collect();
+        assert_eq!(named, ["Tile", "Tile 2"], "{effect}");
+        let used = d.pattern("Tile 2").unwrap();
+        assert_eq!(used.tile.width(), 10.0, "{effect}: the pattern of the file");
+        // The tile's symbol and swatches join the document too. The document defines Ink differently,
+        // so the color of the file keeps its look without that link.
+        let paints: Vec<Paint> = used.art.iter().filter_map(|n| n.appearance.items.first()).map(|item| item.paint().clone()).collect();
+        let blue = Color::rgb8(BLUE[0], BLUE[1], BLUE[2]);
+        let own = Paint::Solid { color: blue, swatch: Some("Own".into()), tint: 1.0 };
+        for paint in [&Paint::solid(blue), &own] {
+            assert!(paints.contains(paint), "{effect}: {paint:?} in {paints:?}");
+        }
+        assert!(!paints.iter().any(|p| matches!(p, Paint::Solid { swatch: Some(name), .. } if name != "Own")), "{effect}: {paints:?}");
+        let shown: Vec<&str> = used
+            .art
+            .iter()
+            .filter_map(|n| if let NodeKind::SymbolInstance { symbol, .. } = &n.kind { Some(symbol.as_str()) } else { None })
+            .collect();
+        assert_eq!(shown, ["Star 2"], "{effect}");
+        let star = &d.symbols.iter().find(|s| s.name == "Star 2").unwrap().art;
+        assert_eq!(star.appearance.items[0].paint(), &Paint::solid(blue), "{effect}: the symbol of the file");
+        assert_eq!(d.swatch("Own").unwrap().paint, Paint::solid(blue), "{effect}");
+        let names = d.patterns.iter().map(|p| &p.name).chain(d.symbols.iter().map(|s| &s.name)).chain(d.swatches_iter().map(|w| &w.name));
+        let mounted: Vec<_> = names.filter(|name| name.starts_with("placed:")).collect();
+        assert!(mounted.is_empty(), "{effect}: {mounted:?}");
+    }
+}
+
+/// `d` gets pattern `name`, a square tile of `side` crossed by a line with brush `brush`.
+fn brushed_tile(d: &mut Document, name: &str, side: f64, brush: Option<&str>) {
+    let mut stroked = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    stroked.stroke_mut().unwrap().brush = brush.map(str::to_owned);
+    let square = Node::path(NodeId(910), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), look(BLUE));
+    let line = Node::path(NodeId(911), shapes::line((1.0, side / 2.0).into(), (side - 1.0, side / 2.0).into()), stroked);
+    let mut tile = vectorcraft_doc::PatternDef::new(name, vec![std::sync::Arc::new(square)]);
+    tile.art.push(std::sync::Arc::new(line));
+    d.patterns.push(tile);
+}
+
+/// `d` gets a 100×50 rectangle painted with pattern `name`.
+fn tiled_card(d: &mut Document, name: &str) {
+    let tiled = Appearance::basic(vectorcraft_doc::pattern::pattern_paint(name), Paint::None, 0.0);
+    let (id, layer) = (d.alloc_id(), d.layers[0].id);
+    d.insert(Some(layer), 0, Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), tiled)).unwrap();
+}
+
+/// Expand Appearance of a 3D effect on a placed document brings in the brushes that the tiles of its
+/// file, and of a file placed in that one, are stroked with, in the same undo step. Each of the three
+/// documents has a different brush `Ribbon`: every tile keeps its own, whose art keeps the pattern and
+/// the swatch of its file.
+#[test]
+fn expanding_a_placed_documents_solids_keeps_the_brushes_of_its_file() {
+    use std::sync::Arc;
+    use vectorcraft_brush::{Brush, BrushKind, Calligraphic, Scatter};
+
+    let ribbon = |kind: BrushKind| Brush { name: "Ribbon".into(), kind };
+    let round = |size: f64| ribbon(BrushKind::Calligraphic(Calligraphic { size, ..Default::default() }));
+    let dir = Folder::new("placed-3d-brushes");
+    let (inner, outer) = (dir.file("inner.vectorcraft"), dir.file("outer.vectorcraft"));
+    let mut d = Document::new(100.0, 50.0);
+    vectorcraft_brush::store(&mut d, &[round(5.0)]);
+    brushed_tile(&mut d, "Tile", 12.0, Some("Ribbon"));
+    tiled_card(&mut d, "Tile");
+    write(&inner, &vectorcraft_format::save_file(&d));
+
+    let blue = Paint::solid(Color::rgb8(BLUE[0], BLUE[1], BLUE[2]));
+    let mut s = session();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.swatches.push(vectorcraft_color::Swatch { name: "Own".into(), paint: blue.clone(), global: true, spot: false });
+    brushed_tile(d, "Dots", 4.0, None);
+    let linked = Paint::Solid { color: Color::rgb8(BLUE[0], BLUE[1], BLUE[2]), swatch: Some("Own".into()), tint: 1.0 };
+    let square = |id: u64, x: f64, paint: Paint| {
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 2.0, 2.0)), Appearance::basic(paint, Paint::None, 0.0)))
+    };
+    let art = Node::group(NodeId(920), vec![square(921, 0.0, linked.clone()), square(922, 2.0, vectorcraft_doc::pattern::pattern_paint("Dots"))]);
+    vectorcraft_brush::store(d, &[ribbon(BrushKind::Scatter(Scatter { art, ..Default::default() }))]);
+    brushed_tile(d, "Tile", 10.0, Some("Ribbon"));
+    tiled_card(d, "Tile");
+    place(&mut s, &inner);
+    save(&mut s, &outer);
+
+    let mut s = session();
+    let id = place(&mut s, &outer);
+    vectorcraft_brush::store(Arc::make_mut(&mut s.doc_mut().unwrap().doc), &[round(48.0)]);
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "threeD.extrude", "item": null})).unwrap();
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("effect.expandAppearance", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+
+    let d = &s.doc().unwrap().doc;
+    let mut tiles = std::collections::BTreeSet::new();
+    d.node(id).unwrap().walk(&mut |n| {
+        tiles.extend(n.appearance.items.iter().filter_map(|item| match item.paint() {
+            Paint::Pattern { pattern, .. } => Some(pattern.clone()),
+            _ => None,
+        }));
+    });
+    // The brush of the line in the tile that is `side` wide.
+    let brush_of = |side: f64| {
+        let tile = tiles.iter().filter_map(|name| d.pattern(name)).find(|p| p.tile.width() == side).unwrap_or_else(|| panic!("{side}: {tiles:?}"));
+        let line = tile.art.iter().find_map(|n| n.appearance.stroke()?.brush.clone()).unwrap();
+        vectorcraft_brush::find(d, &line).unwrap_or_else(|| panic!("{line} is in the document"))
+    };
+    assert_eq!(brush_of(12.0).kind, round(5.0).kind, "the tile of the inner file");
+    let BrushKind::Scatter(scatter) = brush_of(10.0).kind else { panic!("the tile of the outer file") };
+    let mut paints = vec![];
+    scatter.art.walk(&mut |n| paints.extend(n.appearance.items.iter().map(|item| item.paint().clone())));
+    assert!(paints.contains(&linked), "{paints:?}");
+    assert_eq!(d.swatch("Own").unwrap().paint, blue);
+    let dots = paints.iter().find_map(|p| if let Paint::Pattern { pattern, .. } = p { d.pattern(pattern) } else { None });
+    assert_eq!(dots.unwrap().tile.width(), 4.0, "the pattern that the brush draws with");
+    let library = vectorcraft_brush::library(d);
+    assert_eq!(library.len(), 3, "{library:?}");
+    assert_eq!(library[0], round(48.0), "the document keeps its own brush");
+    assert!(library.iter().all(|b| b.name.starts_with("Ribbon")), "{library:?}");
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(vectorcraft_brush::library(&s.doc().unwrap().doc), [round(48.0)]);
+}
+
+/// Expand Appearance of a 3D effect on a placed document leaves the brush library alone when what the
+/// faces use has no brush, also when a pattern of the file that they don't use has one.
+#[test]
+fn expanding_a_placed_documents_solids_brings_in_no_unused_brush() {
+    let dir = Folder::new("placed-3d-unused-brush");
+    let src = dir.file("card.vectorcraft");
+    let mut d = Document::new(100.0, 50.0);
+    vectorcraft_brush::store(&mut d, &[nib(8.0)]);
+    brushed_tile(&mut d, "Spare", 12.0, Some("Nib"));
+    brushed_tile(&mut d, "Tile", 10.0, None);
+    tiled_card(&mut d, "Tile");
+    write(&src, &vectorcraft_format::save_file(&d));
+
+    let mut s = session();
+    let id = place(&mut s, &src);
+    let library = |s: &Session| s.doc().unwrap().doc.unknown.get(vectorcraft_brush::DOC_KEY).cloned();
+    let before = library(&s);
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "threeD.extrude", "item": null})).unwrap();
+    s.execute("effect.expandAppearance", &json!({"ids": [id.0]})).unwrap();
+    assert!(s.doc().unwrap().doc.pattern("Tile").is_some(), "the tile of the faces joined the document");
+    assert_eq!(library(&s), before);
+}
+
+/// Each copy that a Transform effect makes of a placed document's solids carries the shadow listed
+/// before it, and Expand Appearance brings the pattern and the brush that the faces of the copies use
+/// into the document under the names they have in the file, in one undo step.
+#[test]
+fn expanding_copied_solids_of_a_placed_document_keeps_the_patterns_of_its_file() {
+    let dir = Folder::new("placed-3d-copied-solids");
+    let src = dir.file("card.vectorcraft");
+    let mut d = Document::new(100.0, 50.0);
+    vectorcraft_brush::store(&mut d, &[nib(8.0)]);
+    brushed_tile(&mut d, "Tile", 10.0, Some("Nib"));
+    tiled_card(&mut d, "Tile");
+    write(&src, &vectorcraft_format::save_file(&d));
+
+    let mut s = session();
+    let id = place(&mut s, &src);
+    for (effect, params) in [
+        ("threeD.extrude", json!({"depth": 10, "rotationX": 0, "rotationY": 0, "rotationZ": 0})),
+        ("stylize.dropShadow", json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"})),
+        ("distort.transform", json!({"moveH": 150, "copies": 1})),
+    ] {
+        s.execute("effect.apply", &json!({"ids": [id.0], "effect": effect, "params": params, "item": null})).unwrap();
+    }
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("effect.expandAppearance", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+
+    let d = &s.doc().unwrap().doc;
+    let mut tiled = vec![];
+    let mut effects = 0;
+    d.node(id).unwrap().walk(&mut |n| {
+        effects += n.appearance.effects.len();
+        tiled.extend(n.appearance.items.iter().filter_map(|item| match item.paint() {
+            Paint::Pattern { pattern, .. } => Some(pattern.clone()),
+            _ => None,
+        }));
+    });
+    assert!(tiled.len() >= 2 && tiled.iter().all(|name| name == "Tile"), "a face of each copy has the tile: {tiled:?}");
+    assert_eq!(effects, 0, "no effects are left");
+    assert_eq!(d.pattern("Tile").unwrap().tile.width(), 10.0, "the pattern of the file");
+    assert!(vectorcraft_brush::find(d, "Nib").is_some(), "the brush of the tile joined the document");
+}
+
+/// The Transform effect of a group reshapes the solids of a placed document in it, and Expand
+/// Appearance of the group brings the pattern and the brush that their faces use into the document
+/// under the names they have in the file, in one undo step. A shadow of the group before the
+/// Transform, which each copy carries, does not change that. Another object in the group stays on its
+/// perspective plane.
+#[test]
+fn expanding_a_group_keeps_the_patterns_of_a_placed_documents_solids_in_it() {
+    let dir = Folder::new("placed-3d-in-a-group");
+    let src = dir.file("card.vectorcraft");
+    let mut d = Document::new(100.0, 50.0);
+    vectorcraft_brush::store(&mut d, &[nib(8.0)]);
+    brushed_tile(&mut d, "Tile", 10.0, Some("Nib"));
+    tiled_card(&mut d, "Tile");
+    write(&src, &vectorcraft_format::save_file(&d));
+
+    for shadow in [false, true] {
+        let mut s = session();
+        let id = place(&mut s, &src);
+        let solid = json!({"depth": 10, "rotationX": 0, "rotationY": 0, "rotationZ": 0});
+        s.execute("effect.apply", &json!({"ids": [id.0], "effect": "threeD.extrude", "params": solid, "item": null})).unwrap();
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let (flat, layer) = (doc.alloc_id(), doc.layers[0].id);
+        let mut beside = Node::path(flat, shapes::rectangle(Rect::new(0.0, 100.0, 40.0, 140.0)), look(BLUE));
+        let plane = vectorcraft_doc::PerspectiveAttachment { plane: "right".into(), ..Default::default() };
+        beside.extras_mut().perspective = Some(Box::new(plane.clone()));
+        doc.insert(Some(layer), 0, beside).unwrap();
+        let group = s.execute("object.group", &json!({"ids": [id.0, flat.0]})).unwrap()["id"].as_u64().unwrap();
+        if shadow {
+            let params = json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+            s.execute("effect.apply", &json!({"ids": [group], "effect": "stylize.dropShadow", "params": params, "item": null})).unwrap();
+        }
+        let copies = json!({"moveH": 150, "copies": 1});
+        s.execute("effect.apply", &json!({"ids": [group], "effect": "distort.transform", "params": copies, "item": null})).unwrap();
+        let undo = s.doc().unwrap().history.undo.len();
+        s.execute("effect.expandAppearance", &json!({"ids": [group]})).unwrap();
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "shadow: {shadow}");
+
+        let d = &s.doc().unwrap().doc;
+        let mut tiled = vec![];
+        let mut effects = 0;
+        let mut on_plane = 0;
+        d.node(NodeId(group)).unwrap().walk(&mut |n| {
+            effects += n.appearance.effects.len();
+            on_plane += usize::from(n.extras().perspective.as_deref() == Some(&plane));
+            tiled.extend(n.appearance.items.iter().filter_map(|item| match item.paint() {
+                Paint::Pattern { pattern, .. } => Some(pattern.clone()),
+                _ => None,
+            }));
+        });
+        assert!(tiled.len() >= 2 && tiled.iter().all(|name| name == "Tile"), "a face of each copy has the tile, shadow {shadow}: {tiled:?}");
+        assert!(on_plane > 0, "the other object stays on its plane, shadow {shadow}");
+        assert_eq!(effects, 0, "no effects are left, shadow {shadow}");
+        assert_eq!(d.pattern("Tile").unwrap().tile.width(), 10.0, "the pattern of the file, shadow {shadow}");
+        assert!(vectorcraft_brush::find(d, "Nib").is_some(), "the brush of the tile joined the document, shadow {shadow}");
     }
 }
 

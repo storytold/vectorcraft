@@ -37,7 +37,9 @@ impl Serialize for Node {
             e.auto_layer_name.is_none(),
             e.graph.is_none(),
             e.series_index.is_none(),
+            is_default(&e.graph_axes),
             is_default(&e.graph_design_art),
+            e.filled_line.is_none(),
             is_default(&e.type_outlines),
             is_default(&e.pixelated),
             e.shaper.is_none(),
@@ -75,6 +77,7 @@ impl Serialize for Node {
             e.clip_paint_bounds.is_none(),
             e.image_quad.is_none(),
             is_default(&e.embedded_profile),
+            is_default(&e.raised_copy),
             is_default(&e.instance_art),
             generated.is_none(),
         ];
@@ -101,7 +104,9 @@ impl Serialize for Node {
         field!("auto_layer_name", &e.auto_layer_name);
         field!("graph", &e.graph);
         field!("series_index", &e.series_index);
+        field!("graph_axes", &e.graph_axes);
         field!("graph_design_art", &e.graph_design_art);
+        field!("filled_line", &e.filled_line);
         field!("type_outlines", &e.type_outlines);
         field!("pixelated", &e.pixelated);
         field!("shaper", &e.shaper);
@@ -150,6 +155,7 @@ impl Serialize for Node {
         field!("clip_paint_bounds", &e.clip_paint_bounds);
         field!("image_quad", &e.image_quad);
         field!("embedded_profile", &e.embedded_profile);
+        field!("raised_copy", &e.raised_copy);
         field!("instance_art", &e.instance_art);
         field!("generated", &generated.map(|g| crate::generated::Wire::of(g, self)));
         st.end()
@@ -266,7 +272,11 @@ pub(super) struct NodeWire {
     #[serde(default)]
     series_index: Option<u32>,
     #[serde(default)]
+    graph_axes: bool,
+    #[serde(default)]
     graph_design_art: bool,
+    #[serde(default)]
+    filled_line: Option<bool>,
     #[serde(default)]
     type_outlines: bool,
     #[serde(default)]
@@ -341,6 +351,9 @@ pub(super) struct NodeWire {
     /// Kept for images only.
     #[serde(default)]
     embedded_profile: bool,
+    /// Kept for clip groups only.
+    #[serde(default)]
+    raised_copy: bool,
     /// Kept for groups only.
     #[serde(default)]
     instance_art: bool,
@@ -560,6 +573,7 @@ impl From<NodeWire> for Node {
             measured_by_last: false,
             inside_symbols: None,
             kept_shape: false,
+            flat_of: None,
             mesh_grid: None,
             expanded_mesh_session: None,
             mask: w.mask,
@@ -570,14 +584,19 @@ impl From<NodeWire> for Node {
             auto_layer_name: w.auto_layer_name,
             graph: w.graph,
             series_index: w.series_index,
+            graph_axes: w.graph_axes,
             graph_design_art: w.graph_design_art,
+            filled_line: w.filled_line,
             type_outlines: w.type_outlines,
+            type_rows_below: 0..0,
             inline_art: false,
+            operand_instance: false,
             outlined_text_stroke: false,
             shape_source: None,
             hidden_text_strokes: false,
             converted_type: false,
             repeater_copies: false,
+            symbol_art: false,
             object_pieces: false,
             bent_type: None,
             pattern_tiles: false,
@@ -614,6 +633,7 @@ impl From<NodeWire> for Node {
             art_stroke_scale: w.art_stroke_scale.filter(|k| k.is_finite() && *k > 0.0 && (k - 1.0).abs() > 1e-9),
             repeater_color: w.repeater_color,
             plate_override_strokes: None,
+            plate_override_fills: None,
             plate_stain: None,
             plate_repeater_color: None,
             mounted_stroke_path: None,
@@ -630,6 +650,7 @@ impl From<NodeWire> for Node {
             clip_paint_bounds: w.clip_paint_bounds,
             image_quad,
             embedded_profile: w.embedded_profile,
+            raised_copy: w.raised_copy,
             generated: w.generated.and_then(|g| crate::generated::read(g, &mut w.kind)),
             // Non-path clipping marks are restored by the containing mask on read.
             clipping: false,

@@ -167,6 +167,6 @@ fn crop_marks_effect_follows_the_object() {
     // Japanese crop marks.
     let b = id_of(&run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})));
     run(&mut s, "effect.apply", json!({"ids": [b.0], "effect": "cropMarks", "params": {"style": "japanese"}}));
-    let art = vectorcraft_render::effects::crop_marks_art(&node(&s, b)).unwrap();
+    let art = vectorcraft_render::effects::crop_marks_art(None, &node(&s, b)).unwrap();
     assert_eq!(art.children().unwrap()[1].children().unwrap().len(), 24);
 }

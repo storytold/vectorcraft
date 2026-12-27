@@ -3,6 +3,7 @@
 //!
 //! Every icon panel has a body (`show_icon_panel`); its panel (≡) menu rows come from `panel_rows`.
 
+pub mod action_studio;
 pub mod actions;
 pub mod align;
 pub mod appearance;
@@ -36,8 +37,10 @@ pub mod library_panel;
 pub mod links;
 pub mod magic_wand;
 pub(crate) mod memo;
+pub(crate) mod menu_options;
 pub mod navigator;
 pub mod opentype;
+pub(crate) mod option_rows;
 pub mod paragraph;
 pub mod path_length;
 pub mod pathfinder;
@@ -733,6 +736,9 @@ fn corners_popup(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// The Fonts panel. The web build has no font store, so it has no such panel.
 pub(crate) const FONTS_ID: &str = "fonts";
 
+/// The ArtCraft Library panel. The web build keeps no ArtCraft sign-in, so it has no such panel.
+pub(crate) const ARTCRAFT_LIBRARY_ID: &str = "artcraftLibrary";
+
 /// Number of selected objects.
 pub(crate) fn selection_len(app: &VectorcraftApp) -> usize {
     app.session.active().map(|d| d.selection.len()).unwrap_or(0)
@@ -770,6 +776,7 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         path_length::ID => path_length::show(app, ui),
         "history" => history::show(app, ui),
         "actions" => actions::show(app, ui),
+        action_studio::ID => action_studio::show(app, ui),
         "info" => info::show(app, ui),
         "separations" => separations::show(app, ui),
         "artboards" => artboards::show(app, ui),
@@ -779,6 +786,8 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         "glyphs" => glyphs::show(app, ui),
         #[cfg(not(target_arch = "wasm32"))]
         FONTS_ID => fonts::show(app, ui),
+        #[cfg(not(target_arch = "wasm32"))]
+        ARTCRAFT_LIBRARY_ID => crate::artcraft_account::show_library(app, ui),
         "navigator" => navigator::show(app, ui),
         "brushes" => brushes::show(app, ui),
         "symbols" => symbols::show(app, ui),
@@ -799,6 +808,7 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         "colorThemes" => color_themes::show(app, ui),
         color_wheel::ID => color_wheel::show(app, ui),
         concept_vector::ID => concept_vector::show(app, ui),
+        crate::artcraft_generate::ID => crate::artcraft_generate::show(app, ui),
         links::ID => links::show(app, ui),
         preflight::ID => preflight::show(app, ui),
         asset_export::ID => asset_export::show(app, ui),
@@ -886,6 +896,7 @@ static PANEL_MENUS: &[PanelMenuSource] = &[
     menu!("pathfinder", pathfinder),
     menu!("transform", transform),
     menu!("history", history),
+    menu!(action_studio::ID, action_studio),
     menu!("info", info),
     menu!("separations", separations),
     menu!("artboards", artboards),
@@ -923,6 +934,10 @@ static PANEL_MENUS: &[PanelMenuSource] = &[
     menu!(crate::addons::packaging::ID, packaging_menu, run: runs_none),
 ];
 
+/// The check boxes that a panel draws and that are commands of its module's `run`, by the panel's id. A panel's menu can
+/// have a row for one of them.
+static PANEL_CHECKS: &[(&str, &[transform::OptionCheck])] = &[("transform", &transform::OPTION_CHECKS)];
+
 use crate::addons::packaging as packaging_menu;
 use actions::menu as actions_menu;
 use properties::quick_actions as quick_actions_menu;
@@ -935,14 +950,19 @@ pub(crate) fn panel_rows(app: &VectorcraftApp, id: &str) -> Vec<PanelRow> {
     PANEL_MENUS.iter().find(|m| m.id == id).map_or_else(Vec::new, |m| (m.rows)(app))
 }
 
+/// The ids of the open library panels.
+fn open_library_panels(app: &VectorcraftApp) -> Vec<String> {
+    let layout = crate::panel_docking::layout_of(&app.ui);
+    app.ui.library_panels.iter().map(|l| library_panel::panel_id(&l.kind, &l.id)).filter(|panel| layout.contains(panel)).collect()
+}
+
 /// Sets the states of every panel menu's commands, the open library panels' included, and of the
 /// Contextual Task Bar's and the Edit Toolbar drawer's.
 pub(crate) fn panel_menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     for menu in PANEL_MENUS {
         (menu.states)(app, states);
     }
-    let layout = crate::panel_docking::layout_of(&app.ui);
-    for panel in app.ui.library_panels.iter().map(|l| library_panel::panel_id(&l.kind, &l.id)).filter(|panel| layout.contains(panel)) {
+    for panel in open_library_panels(app) {
         library_panel::menu_states(app, &panel, states);
     }
     crate::canvas::task_bar::menu_states(app, states);
@@ -964,7 +984,7 @@ pub(crate) fn run_menu_command(app: &mut VectorcraftApp, id: &str, params: &Valu
     if id == "ui.libraryPanel.add" {
         return Some(library_panel::run(app, id, params));
     }
-    PANEL_MENUS.iter().find_map(|menu| (menu.run)(app, id, params))
+    option_rows::run(app, id, params).or_else(|| PANEL_MENUS.iter().find_map(|menu| (menu.run)(app, id, params)))
 }
 
 pub fn libraries(app: &mut VectorcraftApp, ui: &mut Ui) {
@@ -1490,14 +1510,13 @@ fn draw_proxy_inputs(p: &ProxyInputs<'_>, ui: &mut Ui) -> SwatchPairOutput<Panel
     let wells = paint_wells(&p.fill_display, &p.stroke_display, mixed, &p.names);
     let active = if p.fill_active { Well::Primary } else { Well::Secondary };
     let current = p.current.map(|[uid, reverts]| (uid, reverts));
-    let source = current.map(|c| c.0);
     let pair = SwatchPair::new(tl!("Fill and Stroke"), wells, Bind::given(active))
         .swap_button(p.names[2].clone())
         .default_button(p.names[3].clone())
         .popover(false)
         .fill_width(p.fill_width)
         .enabled(p.enabled)
-        .drags([Some(PanelDrag::paint_from(p.fill.clone(), source)), Some(PanelDrag::paint_from(p.stroke.clone(), source))])
+        .drags([Some(PanelDrag::paint_from(p.fill.clone(), current)), Some(PanelDrag::paint_from(p.stroke.clone(), current))])
         .accepts(move |well, drag| takes_drop(mixed, well, drag) && !drag.stale_rows(current));
     let pair = if let Some(colors) = p.default_colors { pair.default_button_colors(colors) } else { pair };
     pair.show(ui)
@@ -1565,8 +1584,13 @@ fn drop_paint(app: &mut VectorcraftApp, well: Well, drag: &PanelDrag) {
         app.status(tl!("A linked color swatch can only be applied in its own document."));
         return;
     }
-    if let Some(params) = drag.paint_drop_params(app.session.active().map(|st| (st.uid, st.reverts))) {
-        let cmd = if well == Well::Primary { "paint.setFill" } else { "paint.setStroke" };
+    let cmd = if well == Well::Primary { "paint.setFill" } else { "paint.setStroke" };
+    if let Some(dragged) = drag.pattern_to_bring(destination) {
+        let paint = |app: &mut VectorcraftApp, _: &str, swatch: &str| app.run(cmd, json!({ "swatch": swatch })).map(drop);
+        if let Err(e) = crate::panel_drag::run_with_pattern(app, &dragged, paint) {
+            app.status(e);
+        }
+    } else if let Some(params) = drag.paint_drop_params(app.session.active().map(|st| (st.uid, st.reverts))) {
         run_or_report(app, cmd, params);
     }
 }
@@ -1587,6 +1611,13 @@ enum PaintPopoverHost {
     Panel,
     Properties,
     TaskBar { document: u64, view: u32, viewport: egui::ViewportId, stroke: bool },
+}
+
+/// Puts away the palette opened from a Fill or Stroke chip of the Control bar that is not `drawn`.
+pub(crate) fn close_hidden_bar_palette(app: &mut VectorcraftApp, drawn: impl Fn(egui::Id) -> bool) {
+    if app.ui.paint_popover.is_some_and(|p| p.host == PaintPopoverHost::Panel && !drawn(p.chip)) {
+        app.ui.paint_popover = None;
+    }
 }
 
 pub(super) fn close_properties_paint_popover(app: &mut VectorcraftApp) {
@@ -1681,6 +1712,9 @@ fn paint_chip_with_host(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool, pai
         return;
     }
     let chip = out.edit.response.id;
+    if !task_bar && !properties {
+        crate::chrome::note_popover_opener(app, ui, crate::chrome::BarOpener::PaintChip(chip));
+    }
     if task_bar
         && app
             .ui
@@ -2399,6 +2433,31 @@ mod tests {
         assert_eq!(current_paints(&app).0, app.session.active().unwrap().doc.swatch(name).unwrap().paint, "a fresh drag applies");
     }
 
+    /// A pattern dragged from another document's Fill/Stroke proxy onto a well paints with that document's pattern,
+    /// added here in the same undo step, not with this document's pattern of the same name.
+    #[test]
+    fn a_pattern_dropped_on_a_well_from_another_document_brings_its_own_art() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let make = |app: &mut VectorcraftApp, color: &str| {
+            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            let id = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+            app.run("paint.setFill", json!({"ids": [id], "color": color})).unwrap();
+            app.run("object.pattern.make", json!({"ids": [id], "name": "Checks", "edit": false})).unwrap();
+        };
+        make(&mut app, "#ff0000");
+        let source = app.session.active().map(|st| (st.uid, st.reverts));
+        let drag = PanelDrag::paint_from(vectorcraft_doc::pattern::pattern_paint("Checks"), source);
+        make(&mut app, "#0000ff");
+        app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 40, "height": 40})).unwrap();
+        let undo = app.session.active().unwrap().history.undo.len();
+        drop_paint(&mut app, Well::Primary, &drag);
+        let st = app.session.active().unwrap();
+        let Paint::Pattern { pattern, .. } = current_paints(&app).0 else { panic!("a pattern fill: {}", app.ui.status) };
+        let art = &st.doc.pattern(&pattern).unwrap().art[0];
+        assert_eq!(art.appearance.fill_paint().color().map(|c| c.to_hex()), Some("#ff0000".into()), "the dragged pattern");
+        assert_eq!(st.history.undo.len(), undo + 1, "added and applied in one step");
+    }
+
     #[test]
     fn proxy_drops_keep_the_dragged_process_color_after_switching_documents() {
         use crate::panel_drag::SwatchRows;
@@ -2522,8 +2581,6 @@ mod tests_color_wheel_contrast_lines;
 #[cfg(test)]
 mod tests_color_wheel_copy;
 #[cfg(test)]
-mod tests_color_wheel_document_colors;
-#[cfg(test)]
 mod tests_color_wheel_gamut;
 #[cfg(test)]
 mod tests_color_wheel_harmony;
@@ -2534,33 +2591,19 @@ mod tests_color_wheel_opacity;
 #[cfg(test)]
 mod tests_color_wheel_vision;
 #[cfg(test)]
-mod tests_constrain;
-#[cfg(test)]
 mod tests_css_properties;
 #[cfg(test)]
 mod tests_effectedit;
 #[cfg(test)]
-mod tests_freeform;
-#[cfg(test)]
-mod tests_icon_buttons;
-#[cfg(test)]
 mod tests_links;
 #[cfg(test)]
-mod tests_maskview;
-#[cfg(test)]
 mod tests_menu_names;
-#[cfg(test)]
-mod tests_panel_rows;
-#[cfg(test)]
-mod tests_panel_spacing;
 #[cfg(test)]
 mod tests_plugin_panel;
 #[cfg(test)]
 mod tests_removed_scrubs;
 #[cfg(test)]
 mod tests_script_console;
-#[cfg(test)]
-mod tests_selected_text;
 #[cfg(test)]
 mod tests_stroke;
 #[cfg(test)]

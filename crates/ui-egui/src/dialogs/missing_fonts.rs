@@ -447,14 +447,31 @@ fn after_open_for(app: &mut VectorcraftApp, r: &Value, web: bool) {
     }
 }
 
-/// Whether a Missing Fonts question waits to open or its answer waits for the frame's pump.
+/// The queued documents that can be asked about now: those of which it is known which fonts are
+/// missing, that is, the installed fonts' first scan has ended and the document's font names have
+/// been looked up in it ([`vectorcraft_doc::Document::unresolved_fonts`]). None while typing, a drag
+/// or a tool's edit is under way, which a dialog would cut into.
+fn askable(app: &VectorcraftApp) -> Vec<u64> {
+    let queued = &app.ui.pending_fonts;
+    if queued.is_empty()
+        || app.session.active().is_some_and(|st| st.interaction.is_some())
+        || app.session.tool_busy()
+        || vectorcraft_text::FontDb::global().answers_without_installed()
+    {
+        return vec![];
+    }
+    let unresolved = |uid: u64| app.session.documents().iter().any(|st| st.uid == uid && !st.doc.unresolved_fonts.is_empty());
+    queued.iter().copied().filter(|uid| !unresolved(*uid)).collect()
+}
+
+/// Whether a Missing Fonts question waits to open or its answer waits for the frame's pump. A
+/// question that can't be asked yet ([`askable`]) holds nothing up.
 pub(crate) fn waiting(app: &mut VectorcraftApp) -> bool {
     let context = app.ui_ctx.as_ref().map(crate::graphics::context_tag);
     if app.ui.pending_font_answer.is_some() && app.ui.pending_font_answer == context {
         return true;
     }
-    let queued = app.ui.pending_fonts.clone();
-    queued.into_iter().any(|uid| missing_rows(app, uid).is_some_and(|fonts| !fonts.is_empty()))
+    askable(app).into_iter().any(|uid| missing_rows(app, uid).is_some_and(|fonts| !fonts.is_empty()))
 }
 
 /// The Missing Fonts dialog of the open document `uid`, when fonts it uses aren't available.
@@ -500,7 +517,7 @@ fn missing_rows(app: &mut VectorcraftApp, uid: u64) -> Option<&[Value]> {
 /// Once per frame: run what the finished dialog left to do, follow a running search, stop the search
 /// of a dialog that is gone, and with no modal dialog or popup open ([`VectorcraftApp::dialog_has_keys`]:
 /// a panel in an icon column's flyout does not count) open the dialog of the first queued document
-/// that is still open and still misses fonts.
+/// that can be asked about ([`askable`]), is still open and still misses fonts.
 pub(crate) fn open_next(app: &mut VectorcraftApp) {
     let answered = app.dialogs().and_then(|d| d.with(|h| h.take::<MissingFontsDialog>()));
     if answered.is_some()
@@ -522,8 +539,10 @@ pub(crate) fn open_next(app: &mut VectorcraftApp) {
     download::finish(app);
     follow_open(app);
     stop_when_closed(app);
-    while !app.dialog_has_keys() && !app.ui.pending_fonts.is_empty() {
-        let uid = app.ui.pending_fonts.remove(0);
+    while !app.dialog_has_keys()
+        && let Some(uid) = askable(app).first().copied()
+    {
+        app.ui.pending_fonts.retain(|queued| *queued != uid);
         let Some(dialog) = dialog_for(app, uid) else { continue };
         let Some(dialogs) = app.dialogs() else { return };
         // One dialog at a time: a document that asks while another's is open waits its turn.

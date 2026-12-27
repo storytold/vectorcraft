@@ -1,6 +1,6 @@
 //! The raster export options: PNG Options (resolution, background, anti-aliasing, interlaced),
 //! JPEG Options (no transparency; colour model, quality 0–10, method and scans, profile, image
-//! map), WebP Options (lossless, or lossy at a quality 0–100, and the profile), and PNG-8 and GIF Options (the palette: colour reduction, colours, dither,
+//! map), WebP Options (lossless, or lossy at a quality 0–100, and the profile), JPEG XL Options (always lossless), and PNG-8 and GIF Options (the palette: colour reduction, colours, dither,
 //! transparency and its dither, matte), TIFF, BMP and Targa Options ([`super::tiff_bmp_tga`]) and PSD Options
 //! ([`super::psd_options`]). Fields
 //! are `document.export` params (format, path, artboard choice…); `__`-prefixed ones are the
@@ -56,7 +56,7 @@ const OTHER_COLOR: &str = "#808080";
 /// Params the engine reads as whole numbers; a row may hold them as floats or as option ids.
 const INTEGER_KEYS: [&str; 5] = ["quality", "scans", "colors", "ditherAmount", "depth"];
 
-/// The dialog kind of a raster format (`pngOptions`, `jpgOptions`, `webpOptions`, `gifOptions`,
+/// The dialog kind of a raster format (`pngOptions`, `jpgOptions`, `webpOptions`, `jxlOptions`, `gifOptions`,
 /// `png8Options`).
 fn kind(f: &Format) -> String {
     format!("{}Options", f.id)
@@ -152,7 +152,7 @@ fn export_size(doc: &vectorcraft_doc::Document, p: &Value) -> Option<(f64, f64)>
     let pick = ArtboardPick::deserialize(p).ok()?;
     let n = doc.artboards.len();
     let r = match p["useArtboards"].as_bool() {
-        Some(false) => vectorcraft_render::encode::output_bounds(doc)?,
+        Some(false) => vectorcraft_engine::cmd::fileio::output_art_bounds(doc, "png")?,
         Some(true) => match pick.resolve(n).ok()?.as_deref() {
             Some([i]) => doc.artboards.get(*i)?.rect,
             None if n == 1 => doc.artboards.first()?.rect,
@@ -259,7 +259,7 @@ fn size_row(w: f64, h: f64) -> Param {
 /// A colour row: one of `ids` shown by its label, or Other (the last label) with a swatch that
 /// asks the host's colour picker. The value is an id or `"#rrggbb"`. `first` is where the list
 /// starts for the current values.
-fn color_choice(
+pub(super) fn color_choice(
     key: &'static str,
     label: &'static str,
     ids: &'static [&'static str],
@@ -300,8 +300,8 @@ pub(super) fn normalize(id: &str, fields: &mut DialogFields) {
 
 /// The picker answers a colour row with a colour value; the dialog keeps one representation, the
 /// `"#rrggbb"` text the export reads.
-fn normalize_colors(fields: &mut DialogFields) {
-    for key in ["background", "matte"] {
+pub(super) fn normalize_colors(fields: &mut DialogFields) {
+    for key in ["background", "matte", "backgroundColor"] {
         if let Some([r, g, b]) = fields.color(key) {
             let to8 = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
             fields.set(key, format!("#{:02x}{:02x}{:02x}", to8(r), to8(g), to8(b)));

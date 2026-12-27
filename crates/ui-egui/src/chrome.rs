@@ -23,13 +23,16 @@ use crate::{VectorcraftApp, brand, menus};
 mod control_bar;
 mod document_bar;
 mod hints;
-mod status_bar;
+pub(crate) mod status_bar;
 mod tabs;
 
 pub use control_bar::{
     AnchorControls, CONTROL_BAR_EDGES, CONTROL_BAR_GROUPS, anchor_buttons, anchor_controls, control_bar, control_bar_placement, read_hidden_groups,
 };
-pub(crate) use control_bar::{control_bar_place, control_version, rank, set_control_bar_place};
+pub(crate) use control_bar::{
+    BarOpener, BarPopovers, close_hidden_bar_popovers, control_bar_place, control_version, note_popover_opener, preference_switch, rank,
+    set_control_bar_place,
+};
 pub use document_bar::{DOCUMENT_BAR_SLOT, document_bar};
 pub(crate) use document_bar::{document_bar_version, document_bar_visible};
 #[cfg(test)]
@@ -373,6 +376,54 @@ mod slot_tests {
             SlotChange::Selection => {
                 app.select_tool("selection");
             }
+        }
+    }
+
+    /// Each preference of the Selection Options menu, and the Tool Icons style of its button, changes the Control slot's
+    /// version, so the bar is drawn again.
+    #[test]
+    fn the_control_slot_reads_the_selection_options() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.select_tool("selection");
+        let mut panel = Panel::new(app, draw);
+        panel.frame();
+        let version = |panel: &Panel| control_version(&panel.app(), panel.ctx()).expect("the Selection tool's bar has a version");
+        for (key, value) in [
+            ("marqueeSelection", json!("enclosed")),
+            ("objectSelectionByPathOnly", json!(true)),
+            ("typeSelectionByPathOnly", json!(true)),
+            ("selectInsideUnfilledShapes", json!(true)),
+            ("selectBlendsAndEnvelopesByArt", json!(true)),
+            ("doubleClickToIsolate", json!(false)),
+            ("uiToolIcons", json!("current")),
+        ] {
+            let before = version(&panel);
+            assert_eq!(version(&panel), before, "nothing changed before {key}");
+            panel.app().run("prefs.set", json!({"key": key, "value": value})).unwrap();
+            assert_ne!(version(&panel), before, "{key}");
+        }
+    }
+
+    /// The interface language changes the Control slot's version, with a document open and with none, so the bar's
+    /// labels are drawn again.
+    #[test]
+    fn the_control_slot_reads_the_interface_language() {
+        use crate::i18n::{Lang, LangExt as _, in_language};
+
+        let german = Lang::from_code("de").expect("German is bundled");
+        for document in [false, true] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            if document {
+                app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            }
+            app.select_tool("selection");
+            let mut panel = Panel::new(app, draw);
+            panel.frame();
+            let version = |lang| in_language(lang, || control_version(&panel.app(), panel.ctx()).expect("the bar has a version"));
+            let english = version(Lang::EN);
+            assert_eq!(version(Lang::EN), english, "document open: {document}, nothing changed");
+            assert_ne!(version(german), english, "document open: {document}");
         }
     }
 

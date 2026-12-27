@@ -386,14 +386,19 @@ fn half_clipped(d: &mut Document) -> (Node, Node) {
 
 /// A stand-in for the engine's [`ClipRegion`]: with an effect named `test.move` in the clipping
 /// path, its first shape moved 100 pt right; with one named `test.empty`, no region left to clip
-/// by; without either, no geometry effect.
+/// by; with one named `test.refused`, none because its art is past the generation budget; without
+/// any of these, no geometry effect.
 fn moved_clip_region(clip: &Node) -> Option<Option<(BezPath, FillRule)>> {
-    let (mut moves, mut empty) = (false, false);
+    let (mut moves, mut empty, mut refused) = (false, false, false);
     clip.walk(&mut |n| {
         moves |= n.appearance.effects.iter().any(|e| e.visible && e.id == "test.move");
         empty |= n.appearance.effects.iter().any(|e| e.visible && e.id == "test.empty");
+        refused |= n.appearance.effects.iter().any(|e| e.visible && e.id == "test.refused");
     });
-    if empty {
+    if refused {
+        crate::live::with_generation_budget(0, || crate::live::charge_generated(1));
+    }
+    if empty || refused {
         return Some(None);
     }
     if !moves {
@@ -447,6 +452,33 @@ fn blend_anchor_clipping_follows_live_regions_and_scoped_layer_preview() {
     let scoped = HitOptions { scope: Some(group), ..Default::default() };
     assert!(!allowed(&d, moved, scoped));
     assert!(!allowed(&d, plain, scoped), "an effect returning no region exposes no anchors");
+}
+
+/// A clipping path that is a blend, itself or in a group, takes its region from the registered
+/// [`ClipRegion`] when a key of the blend has an effect.
+#[test]
+fn effects_in_a_live_clipping_path_reshape_the_region_hits_use() {
+    set_clip_region(moved_clip_region);
+    for (in_group, effect) in [(false, true), (true, true), (false, false)] {
+        let mut d = Document::new(300.0, 200.0);
+        let layer = d.layers[0].id;
+        let (mut mask, art) = half_clipped(&mut d);
+        let art_id = art.id;
+        if effect {
+            mask.appearance.effects.push(test_move());
+        }
+        let other = Node { id: d.alloc_id(), ..mask.clone() };
+        let blend = NodeKind::Blend { children: vec![Arc::new(mask), Arc::new(other)], spec: Default::default() };
+        let mut clip = Node::new(d.alloc_id(), blend);
+        if in_group {
+            clip = Node::group(d.alloc_id(), vec![Arc::new(clip)]);
+        }
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(art)]);
+        group.set_clips(true);
+        d.insert(Some(layer), 0, group).unwrap();
+        let allowed = |x| ancestor_clips_contain(&d, art_id, Point::new(x, 50.0), HitOptions::default());
+        assert_eq!((allowed(50.0), allowed(150.0)), (!effect, effect), "in a group: {in_group}, effect: {effect}");
+    }
 }
 
 #[test]
@@ -684,6 +716,84 @@ fn a_clipping_layer_with_preview_off_counts_its_plain_clipping_path() {
     assert!(marquee(&d, Rect::new(45.0, -5.0, 55.0, 5.0), None, true).contains(&art_id));
 }
 
+/// The kept region and box of a clipping path whose art is past the generation budget count as a
+/// refusal each time they are given, without evaluating the art again; those of a region that is
+/// empty do not.
+#[test]
+fn a_kept_region_that_was_refused_counts_as_a_refusal() {
+    set_clip_region(moved_clip_region);
+    let refusals = crate::live::generation_refusals;
+    let evaluated = || CLIPS_EVALUATED.with(std::cell::Cell::get);
+    for (effect, refused) in [("test.refused", 1), ("test.empty", 0)] {
+        let mut d = Document::new(300.0, 200.0);
+        let (mut mask, _) = half_clipped(&mut d);
+        mask.appearance.effects.push(crate::Effect { id: effect.into(), params: serde_json::json!({}), visible: true });
+        let first = evaluated();
+        for ask in 0..3 {
+            let before = refusals();
+            assert_eq!(reshaped_clip_box(&mask), None);
+            assert_eq!(refusals() - before, refused, "the box, {effect}, {ask}");
+            let before = refusals();
+            assert!(clip_region(&mask).is_some_and(|r| r.is_none()));
+            assert_eq!(refusals() - before, refused, "the region, {effect}, {ask}");
+        }
+        assert_eq!(evaluated(), first + 1, "{effect}");
+    }
+}
+
+/// The region and box of a clipping path that were refused inside another evaluation, whose budget
+/// can be spent on other art, are kept only until it ends, also when a placement limit runs inside it.
+#[test]
+fn a_region_refused_inside_another_evaluation_is_evaluated_again() {
+    set_clip_region(moved_clip_region);
+    let evaluated = || CLIPS_EVALUATED.with(std::cell::Cell::get);
+    let mut d = Document::new(300.0, 200.0);
+    let (mut mask, _) = half_clipped(&mut d);
+    mask.appearance.effects.push(crate::Effect { id: "test.refused".into(), params: serde_json::json!({}), visible: true });
+    let first = evaluated();
+    for evaluation in 1..3 {
+        crate::live::with_generation_budget(0, || {
+            for _ in 0..3 {
+                assert_eq!(reshaped_clip_box(&mask), None);
+                assert!(clip_region(&mask).is_some_and(|r| r.is_none()));
+                assert!(crate::live::with_placement_work(&mut 1, || ((), 0)).is_some());
+            }
+        });
+        assert_eq!(evaluated(), first + evaluation, "once in evaluation {evaluation}");
+    }
+    assert_eq!(reshaped_clip_box(&mask), None);
+    assert_eq!(evaluated(), first + 3, "the region refused inside another evaluation was kept");
+    crate::live::with_generation_budget(0, || assert!(clip_region(&mask).is_some_and(|r| r.is_none())));
+    assert_eq!(evaluated(), first + 3, "the region refused on its own is kept");
+}
+
+/// A region refused inside another evaluation is evaluated again once the budget of that evaluation
+/// gets back what was taken from it, as the art may fit then.
+#[test]
+fn a_refused_region_is_evaluated_again_once_the_budget_is_restored() {
+    use crate::live::{generation_left, restore_generation, undoing_failed_work, with_generation_budget};
+
+    set_clip_region(moved_clip_region);
+    let evaluated = || CLIPS_EVALUATED.with(std::cell::Cell::get);
+    let mut d = Document::new(300.0, 200.0);
+    let (mut mask, _) = half_clipped(&mut d);
+    mask.appearance.effects.push(crate::Effect { id: "test.refused".into(), params: serde_json::json!({}), visible: true });
+    let first = evaluated();
+    with_generation_budget(0, || {
+        let asked = || {
+            assert!(clip_region(&mask).is_some_and(|r| r.is_none()));
+            evaluated() - first
+        };
+        assert_eq!((asked(), asked()), (1, 1), "kept while the budget runs");
+        restore_generation(generation_left());
+        assert_eq!((asked(), asked()), (2, 2), "after the generated objects were given back");
+        assert_eq!(undoing_failed_work(|| Err::<(), ()>(())), Err(()));
+        assert_eq!((asked(), asked()), (3, 3), "after a failed attempt was undone");
+        assert_eq!(undoing_failed_work(|| Ok::<(), ()>(())), Ok(()));
+        assert_eq!(asked(), 3, "an attempt that worked gives nothing back");
+    });
+}
+
 /// The region of a clipping path with live effects, which is kept, has all the copies of a Repeat
 /// where the room for copies is limited, and takes none of that room.
 #[test]
@@ -761,9 +871,24 @@ fn hovers_past_more_clip_groups_than_the_boxes_kept_evaluate_few_again() {
 /// visible effect draws as a 50 pt square from (100, 0), white with a black 1 pt stroke. A clip
 /// group with a visible effect named `test.mask_only` draws as a group of its clipping path alone,
 /// as the engine's art for a clip group whose clipping path's strokes have geometry effects is.
-/// A blend with one of the first two draws as the group of its keys and steps. Without any of these,
-/// no geometry effect changes what an object draws.
+/// A group with a visible effect named `test.pixels` whose first member is an image draws, with that
+/// image's id, a 50 pt square at (as many points as the image's file has bytes, 0).
+/// A clipping layer with a visible `pathfinder.divide` draws its members without clipping them, and
+/// one with a visible `pathfinder.subtract` only its clipping path, before its other effects. The
+/// layer's own fills and strokes then paint the clipping path's shape, 100 pt to its right with
+/// `test.shift` on one of them and 50 pt with `test.nudge`. The `test.diamond` effect turns and
+/// scales the fill or stroke about its center, and `test.inset` makes a shape 100 pt wide 5 pt
+/// smaller on each side. With both `test.shift` and `test.copy` an
+/// object draws 100 pt and 200 pt to the right. A blend with one of the first two draws as the group
+/// of its keys and steps. Without any of these, no geometry effect changes what an object draws.
 fn shifted_art(s: &SymbolBoxes<'_>, n: &Node) -> Option<Node> {
+    if n.appearance.effects.iter().any(|e| e.visible && e.id == "test.pixels")
+        && let Some(member) = n.children().and_then(|c| c.first())
+        && let NodeKind::Image(im) = &member.kind
+    {
+        let x = s.document().images.get(&im.key).map_or(0.0, |file| file.bytes.len() as f64);
+        return Some(Node::path(member.id, shapes::rectangle(Rect::new(x, 0.0, x + 50.0, 50.0)), Appearance::default_art()));
+    }
     if n.clips()
         && n.appearance.effects.iter().any(|e| e.visible && e.id == "test.mask_only")
         && let Some(mask) = n.children().and_then(|c| c.first())
@@ -790,14 +915,41 @@ fn shifted_art(s: &SymbolBoxes<'_>, n: &Node) -> Option<Node> {
         if (shift || copy) && matches!(m.kind, NodeKind::Blend { .. }) {
             m = Node::group(n.id, crate::live::expand_live(&m).into_iter().map(Arc::new).collect());
         }
+        let (divide, subtract) = (has("pathfinder.divide"), has("pathfinder.subtract"));
+        if m.is_layer() && m.clips() && (divide || subtract) {
+            *found = true;
+            m.set_clips(false);
+            let mut paint = m.children().and_then(|c| c.first()).filter(|_| n.appearance.paints_members()).map(|c| Node::clone(c));
+            if let Some(paint) = &mut paint {
+                (paint.id, paint.appearance) = (n.id, n.appearance.clone());
+                let transform = n.appearance.items.iter().flat_map(|i| i.effects()).find_map(|e| match e.id.as_str() {
+                    "test.shift" => Some(Affine::translate((100.0, 0.0))),
+                    "test.nudge" => Some(Affine::translate((50.0, 0.0))),
+                    "test.diamond" => paint.geometric_bounds().map(|b| {
+                        let center = b.center().to_vec2();
+                        let diamond = Affine::rotate(std::f64::consts::FRAC_PI_4) * Affine::scale(std::f64::consts::FRAC_1_SQRT_2);
+                        Affine::translate(center) * diamond * Affine::translate(-center)
+                    }),
+                    "test.inset" => paint.geometric_bounds().map(|b| {
+                        let center = b.center().to_vec2();
+                        Affine::translate(center) * Affine::scale(0.9) * Affine::translate(-center)
+                    }),
+                    _ => None,
+                });
+                if let Some(xf) = transform {
+                    *paint = moved(paint, xf);
+                }
+            }
+            if let Some(children) = m.children_mut() {
+                children.truncate(if subtract { 1 } else { children.len() });
+                children.splice(0..0, paint.map(Arc::new));
+            }
+        }
         let shifted = |m: &Node| moved(m, craft_geom::Affine::translate((100.0, 0.0)));
         if shift {
-            shifted(&m)
-        } else if copy {
-            Node::group(n.id, vec![Arc::new(shifted(&m)), Arc::new(m)])
-        } else {
-            m
+            m = shifted(&m);
         }
+        if copy { Node::group(n.id, vec![Arc::new(shifted(&m)), Arc::new(m)]) } else { m }
     }
     let mut found = false;
     let art = draw(s, n, &mut found);
@@ -973,6 +1125,212 @@ fn a_hover_evaluates_a_groups_art_again_only_after_a_change() {
     d.node_mut(g).unwrap().appearance.effects.push(effect("test.other"));
     assert_eq!(hover(&d), (true, 1), "the group's effects");
     assert_eq!(hover(&d), (true, 0), "nothing changed since");
+}
+
+/// A path round the 50 pt square at `x`, `y`, white with a black 1 pt stroke and a visible effect named
+/// `test.shift`, with `anchors` anchors, all but two of them along its top edge.
+fn dense_square(d: &mut Document, x: f64, y: f64, anchors: u32) -> Node {
+    let along = anchors - 2;
+    let step = 50.0 / f64::from(along - 1);
+    let mut points: Vec<Point> = (0..along).map(|i| Point::new(x + step * f64::from(i), y)).collect();
+    points.extend([Point::new(x + 50.0, y + 50.0), Point::new(x, y + 50.0)]);
+    let mut n = Node::path(d.alloc_id(), craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true)), Appearance::default_art());
+    n.appearance.effects.push(effect("test.shift"));
+    n
+}
+
+/// How many objects' drawn art was evaluated while `f` ran.
+fn evaluated_by(f: impl FnOnce()) -> usize {
+    let before = DRAWN_EVALUATED.with(std::cell::Cell::get);
+    f();
+    DRAWN_EVALUATED.with(std::cell::Cell::get) - before
+}
+
+/// Three objects of 130,000 anchors, the art of two of which is larger than [`LIVE_KEPT_SIZE`], each
+/// moved 100 pt to the right by a geometry effect: a path in a layer that has the effect itself, drawn
+/// from (100, 0), and in the layer above it two paths drawn from (100, 60) and (100, 120). The paths' ids.
+fn three_large_objects() -> (Document, [NodeId; 3]) {
+    set_drawn_art(shifted_art);
+    let mut d = Document::new(300.0, 200.0);
+    let l = d.layers[0].id;
+    let mut a = dense_square(&mut d, 0.0, 0.0, 130_000);
+    a.appearance.effects.clear();
+    let (b, c) = (dense_square(&mut d, 0.0, 60.0, 130_000), dense_square(&mut d, 0.0, 120.0, 130_000));
+    let ids = [a.id, b.id, c.id];
+    d.insert(Some(l), 0, a).unwrap();
+    d.node_mut(l).unwrap().appearance.effects.push(effect("test.shift"));
+    let mut above = Node::layer(d.alloc_id(), "Above", crate::LayerColor::Preset(1));
+    above.children_mut().unwrap().extend([Arc::new(b), Arc::new(c)]);
+    d.layers.push(Arc::new(above));
+    (d, ids)
+}
+
+/// Art that is too large to be kept together is evaluated once for the pointer moves beside it, and at
+/// the objects' own places, which draw nothing: the box of art that was let go is enough to pass over it.
+#[test]
+fn moves_beside_large_objects_evaluate_each_of_them_once() {
+    let (d, _) = three_large_objects();
+    let opt = HitOptions::default();
+    let beside = evaluated_by(|| {
+        for i in 0..10 {
+            assert_eq!(hit_at(&d, 250.0 + f64::from(i), 190.0, opt), None);
+        }
+    });
+    assert_eq!(beside, 3);
+    let own_places = evaluated_by(|| {
+        for y in [25.0, 85.0, 145.0] {
+            assert_eq!(hit_at(&d, 25.0, y, opt), None, "at {y}");
+        }
+    });
+    assert_eq!(own_places, 0);
+}
+
+/// While the pointer moves over one large object, the art of the others is not evaluated again.
+#[test]
+fn moves_over_a_large_object_evaluate_no_other() {
+    let (d, ids) = three_large_objects();
+    let opt = HitOptions::default();
+    assert_eq!(hit_at(&d, 250.0, 190.0, opt), None);
+    for (id, y) in ids.into_iter().zip([25.0, 85.0, 145.0]) {
+        let first = evaluated_by(|| assert_eq!(hit_at(&d, 125.0, y, opt), Some((id, HitKind::Fill))));
+        assert!(first <= 1, "only the object under the pointer: {first}");
+        let next = evaluated_by(|| {
+            for x in [126.0, 127.0, 128.0] {
+                assert_eq!(hit_at(&d, x, y, opt), Some((id, HitKind::Fill)), "at {x}");
+            }
+        });
+        assert_eq!(next, 0, "its art is kept while the pointer is over it");
+    }
+}
+
+/// A marquee beside large objects evaluates none of them again, and finds each where it is drawn.
+#[test]
+fn a_marquee_beside_large_objects_evaluates_each_of_them_once() {
+    let (d, ids) = three_large_objects();
+    let beside = evaluated_by(|| {
+        for i in 0..3 {
+            assert!(marquee(&d, Rect::new(200.0, 180.0, 210.0 + f64::from(i), 190.0), None, false).is_empty());
+        }
+    });
+    assert_eq!(beside, 3);
+    for (id, y) in ids.into_iter().zip([0.0, 60.0, 120.0]) {
+        assert_eq!(marquee(&d, Rect::new(145.0, y + 20.0, 155.0, y + 30.0), None, true), [id], "across its drawn edge");
+        assert!(marquee(&d, Rect::new(45.0, y + 20.0, 55.0, y + 30.0), None, true).is_empty(), "across its own edge");
+    }
+}
+
+/// The kept box of art that was let go is of no use once the object has changed: a click finds each
+/// object where the changed one is drawn.
+#[test]
+fn an_edited_large_object_is_hit_where_it_is_drawn_now() {
+    let (mut d, ids) = three_large_objects();
+    let opt = HitOptions::default();
+    assert_eq!(hit_at(&d, 250.0, 190.0, opt), None);
+    for (id, y) in ids.into_iter().zip([0.0, 60.0, 120.0]) {
+        assert_eq!(hit_at(&d, 205.0, y + 25.0, opt), None, "past its art");
+        d.node_mut(id).unwrap().transform(craft_geom::Affine::translate((80.0, 0.0)), false);
+        assert_eq!(hit_at(&d, 205.0, y + 25.0, opt), Some((id, HitKind::Fill)), "where it is drawn now");
+        assert_eq!(hit_at(&d, 125.0, y + 25.0, opt), None, "where it was drawn before");
+    }
+}
+
+/// The art of an object that alone is larger than [`LIVE_KEPT_SIZE`] is kept while the pointer moves
+/// over it, also next to another object with effects.
+#[test]
+fn moves_over_an_object_larger_than_the_kept_size_evaluate_it_once() {
+    set_drawn_art(shifted_art);
+    let mut d = Document::new(300.0, 200.0);
+    let l = d.layers[0].id;
+    let large = dense_square(&mut d, 0.0, 0.0, 260_000);
+    let mut small = square(&mut d, 0.0, 100.0);
+    small.appearance.effects.push(effect("test.shift"));
+    let id = large.id;
+    d.insert(Some(l), 0, large).unwrap();
+    d.insert(Some(l), 1, small).unwrap();
+    let moves = evaluated_by(|| {
+        for x in [125.0, 126.0, 127.0] {
+            assert_eq!(hit_at(&d, x, 25.0, HitOptions::default()), Some((id, HitKind::Fill)), "at {x}");
+        }
+    });
+    assert_eq!(moves, 2, "each object once");
+}
+
+/// A symbol instance that clips a group paints nothing, and a marquee collects it where the effect of
+/// the group round it draws it, also once the art of that group is kept.
+#[test]
+fn a_marquee_finds_an_instance_that_clips_in_kept_drawn_art() {
+    set_drawn_art(shifted_art);
+    let mut d = Document::new(400.0, 200.0);
+    let l = d.layers[0].id;
+    let dot = Arc::new(square(&mut d, 0.0, 0.0));
+    group_symbol(&mut d, "Dot", vec![dot]);
+    let mut clip = Node::clone(&instance_of(&mut d, "Dot"));
+    clip.transform(craft_geom::Affine::translate((200.0, 0.0)), false);
+    let id = clip.id;
+    let clipped = square(&mut d, 200.0, 0.0);
+    let mut inner = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(clipped)]);
+    if let NodeKind::Group { clip, .. } = &mut inner.kind {
+        *clip = true;
+    }
+    let beside = square(&mut d, 0.0, 0.0);
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(beside), Arc::new(inner)]);
+    group.appearance.effects.push(effect("test.shift"));
+    d.insert(Some(l), 0, group).unwrap();
+    for pass in ["evaluated", "kept"] {
+        let found = marquee(&d, Rect::new(310.0, 10.0, 320.0, 20.0), None, true);
+        assert!(found.contains(&id), "{pass}: {found:?}");
+    }
+}
+
+/// More objects with effects than boxes are kept ([`DRAWN_KEPT`]) are hit where they are drawn, and no
+/// more boxes than that are kept.
+#[test]
+fn more_objects_than_boxes_kept_are_hit_where_they_are_drawn() {
+    set_drawn_art(shifted_art);
+    let mut d = Document::new(300.0, 200.0);
+    let l = d.layers[0].id;
+    let corner = |i: usize| (60.0 * (i % 64) as f64, 60.0 * (i / 64) as f64);
+    let members: Vec<Arc<Node>> = (0..=DRAWN_KEPT)
+        .map(|i| {
+            let (x, y) = corner(i);
+            let mut n = square(&mut d, x, y);
+            n.appearance.effects.push(effect("test.shift"));
+            Arc::new(n)
+        })
+        .collect();
+    let ids: Vec<NodeId> = members.iter().map(|n| n.id).collect();
+    let group = Node::group(d.alloc_id(), members);
+    d.insert(Some(l), 0, group).unwrap();
+    for i in [0, 1, DRAWN_KEPT] {
+        let (x, y) = corner(i);
+        assert_eq!(hit_at(&d, x + 125.0, y + 25.0, HitOptions::default()).map(|h| h.0), Some(ids[i]), "object {i}");
+    }
+    assert_eq!(DRAWN.with_borrow(|kept| kept.boxes.len()), DRAWN_KEPT);
+}
+
+/// A group whose drawn art follows the pixels of an image in it is hit where it is drawn once the file
+/// under the image's key is another one, by clicks and by marquees.
+#[test]
+fn art_drawn_from_an_images_pixels_is_evaluated_again_with_another_file() {
+    set_drawn_art(shifted_art);
+    let mut d = Document::new(400.0, 200.0);
+    let l = d.layers[0].id;
+    let xf = craft_geom::Affine::IDENTITY;
+    let im = crate::ImageObject { key: "photo".into(), width: 10, height: 10, xf, link: None, placement: Default::default(), pixels: None };
+    let image = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+    let id = image.id;
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(image)]);
+    group.appearance.effects.push(effect("test.pixels"));
+    d.insert(Some(l), 0, group).unwrap();
+    let opt = HitOptions::default();
+    d.images.insert("photo".into(), crate::ImageBlob::new("image/png", vec![0; 100]));
+    assert_eq!(hit_at(&d, 125.0, 25.0, opt).map(|h| h.0), Some(id));
+    assert_eq!(evaluated_by(|| assert_eq!(hit_at(&d, 126.0, 25.0, opt).map(|h| h.0), Some(id))), 0, "the same file");
+
+    d.images.insert("photo".into(), crate::ImageBlob::new("image/png", vec![0; 200]));
+    assert_eq!(hit_at(&d, 225.0, 25.0, opt).map(|h| h.0), Some(id), "where the other file draws it");
+    assert_eq!(hit_at(&d, 125.0, 25.0, opt), None, "where the first file drew it");
+    assert_eq!(marquee(&d, Rect::new(245.0, 20.0, 255.0, 30.0), None, true), [id]);
 }
 
 /// A compound path that a geometry effect moves keeps its hole where it is drawn, for clicks and
@@ -1180,6 +1538,8 @@ fn a_placed_documents_drawn_art_is_kept_until_a_file_is_read() {
     let evaluated = || DRAWN_EVALUATED.with(std::cell::Cell::get);
     let hover = |x: f64| assert!(hit_at(&d, x, 25.0, HitOptions::default()).is_some(), "at {x}");
     let revision = crate::placed_document::reads_revision;
+    let caller = crate::placed_document::tests::stand_for;
+    caller(0);
     // A test on another thread can read a file, which lets the kept art go once.
     let again = loop {
         let read = revision();
@@ -1201,6 +1561,23 @@ fn a_placed_documents_drawn_art_is_kept_until_a_file_is_read() {
     let before = evaluated();
     hover(110.0);
     assert!(evaluated() > before, "evaluated again after a read");
+
+    // A caller that may read other files gets art of its own, which is kept too.
+    let evaluations = loop {
+        let read = revision();
+        caller(0);
+        hover(110.0);
+        let first = evaluated();
+        caller(1);
+        hover(120.0);
+        let second = evaluated();
+        hover(130.0);
+        caller(0);
+        if revision() == read {
+            break (second > first, evaluated() - second);
+        }
+    };
+    assert_eq!(evaluations, (true, 0), "evaluated again for another caller, once");
 }
 
 /// Direct and Group Selection find a key of a blend with a geometry effect of its own where it is
@@ -1426,9 +1803,12 @@ fn a_clip_groups_own_effect_moves_where_its_mask_outline_is_hit() {
     set_drawn_art(shifted_art);
     let mut d = Document::new(400.0, 200.0);
     let l = d.layers[0].id;
-    let (mask, art) = half_clipped(&mut d);
+    let (contour, _) = half_clipped(&mut d);
+    let mut mask = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(contour)], rule: FillRule::NonZero });
+    mask.set_clipping_path(true);
+    let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 60.0)), Appearance::default_art());
     let (g, mask_id, art_id) = (d.alloc_id(), mask.id, art.id);
-    let mut clip = Node::group(g, vec![Arc::new(mask), Arc::new(art)]);
+    let mut clip = Node::group(g, vec![Arc::new(art), Arc::new(mask)]);
     clip.set_clips(true);
     clip.appearance.effects.push(effect("test.shift"));
     d.insert(Some(l), 0, clip).unwrap();
@@ -1436,6 +1816,10 @@ fn a_clip_groups_own_effect_moves_where_its_mask_outline_is_hit() {
     assert_eq!(hit_at(&d, 199.5, 50.0, tools), Some((mask_id, HitKind::Outline)), "the drawn edge, over the art");
     assert_eq!(hit_at(&d, 150.0, 50.0, tools).map(|h| h.0), Some(art_id), "the drawn art inside the mask");
     assert_eq!(hit_at(&d, 0.5, 50.0, tools), None, "the mask's own edge");
+    let interiors = HitOptions { unfilled_interiors: true, ..tools };
+    assert_eq!(hit_at(&d, 180.0, 80.0, interiors), None, "the compound mask's empty drawn interior");
+    assert_eq!(hit_at(&d, 150.0, 50.0, interiors).map(|h| h.0), Some(art_id), "painted art still hits");
+    assert_eq!(hit_at(&d, 199.5, 50.0, interiors), Some((mask_id, HitKind::Outline)), "the mask outline still hits");
     // The same clip group in a group whose own effect moves it.
     let mut d = Document::new(400.0, 200.0);
     let l = d.layers[0].id;
@@ -2249,6 +2633,31 @@ fn keys_on_a_replaced_spine_are_hit_where_they_are_drawn() {
     }
 }
 
+/// A clip group that is a key of a blend hides its selected art where the blend draws its clipping
+/// path, not at that path's stored place.
+#[test]
+fn a_clip_group_key_hides_art_where_its_clipping_path_is_drawn() {
+    let bar =
+        |id, x0: f64, x1: f64, y: f64| Node::path(NodeId(id), shapes::rectangle(Rect::new(x0, y - 5.0, x1, y + 5.0)), Appearance::default_art());
+    let art = NodeId(1012);
+    let mut mask = bar(1011, 10.0, 30.0, 30.0);
+    mask.set_clipping_path(true);
+    let (lead, spec) = lead_and_turning_spec(NodeId(1015));
+    // The clipping path below the art it clips, and above it.
+    for order in [[mask.clone(), bar(1012, -10.0, 30.0, 30.0)], [bar(1012, -10.0, 30.0, 30.0), mask]] {
+        let mut key = Node::group(NodeId(1013), order.map(Arc::new).into());
+        key.set_clips(true);
+        let children = vec![lead.clone(), Arc::new(key), Arc::new(bar(1014, -10.0, 30.0, 230.0))];
+        let mut d = Document::new(300.0, 300.0);
+        d.insert(d.default_layer(), 0, Node::new(NodeId(1010), NodeKind::Blend { children, spec: Box::new(spec.clone()) })).unwrap();
+        let drawn = drawn_transform(&d, art);
+        let (shown, hidden) = (drawn * Point::new(28.0, 30.0), drawn * Point::new(0.0, 30.0));
+        assert!(!(25.0..35.0).contains(&shown.y), "beyond the clipping path's stored place: {shown:?}");
+        assert_eq!(selected_hidden_at(&d, shown, HitOptions::default(), &[art]), None);
+        assert_eq!(selected_hidden_at(&d, hidden, HitOptions::default(), &[art]), Some(art));
+    }
+}
+
 /// The objects of a blend as the canvas shows them: a turned key, what a key holds, and the whole
 /// blend with its keys turned. Objects no blend moves come as they are stored.
 #[test]
@@ -2390,6 +2799,46 @@ fn the_painted_edge_of_adjoining_pieces_is_hit_within_the_whole_tolerance() {
             assert!(!at(-9.9, 3.0, 0.0), "no tolerance: inside");
         }
     }
+}
+
+/// Where two pieces overlap, the notch where their edges cross is hit from all of the tolerance away,
+/// also where each piece covers the nearest point of the other's edge: with straight and curved edges,
+/// and among many edges beside each other. A narrow notch is hit where it is wider than a seam.
+#[test]
+fn the_painted_edge_of_overlapping_pieces_is_hit_where_their_edges_cross() {
+    let d = Document::new(300.0, 300.0);
+    let symbols = d.kept_symbol_boxes();
+    let filled = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let turned = |degrees: f64, inset: f64| {
+        let turn = craft_geom::Affine::rotate(degrees.to_radians());
+        let corners = [(-100.0, -100.0), (-inset, -100.0), (-inset, 100.0), (-100.0, 100.0)].map(|(x, y)| turn * Point::new(x, y));
+        Node::path(NodeId(0), craft_geom::PathData::single(craft_geom::SubPath::polyline(&corners, true)), filled())
+    };
+    let circle = |y: f64| Node::path(NodeId(0), shapes::ellipse(Rect::new(-10.0, y - 10.0, 10.0, y + 10.0)), filled());
+    let hit = |art: &[Node], p: Point| on_painted_edge(art, p, HitOptions { path_only: true, tol: 1.0, ..Default::default() }, &symbols);
+    let rectangles = || vec![turned(10.0, 0.0), turned(-10.0, 0.0)];
+    let mut many = rectangles();
+    many.extend((1..=100).map(|i| turned(10.0, f64::from(i) * 1e-3)));
+    for (what, art, notch) in [("rectangles", rectangles(), 0.0), ("many edges", many, 0.0), ("circles", vec![circle(-6.0), circle(6.0)], 8.0)] {
+        let at = |x: f64| hit(&art, Point::new(x, 0.0));
+        assert!(at(notch - 0.97), "{what}: within the tolerance of the notch");
+        assert!(at(notch + 0.5), "{what}: in the notch");
+        assert!(!at(notch - 1.03), "{what}: farther inside than the tolerance");
+    }
+    let rotated = [turned(66.25, 0.0), turned(-43.75, 0.0)];
+    let along = craft_geom::Vec2::from_angle(11.25_f64.to_radians());
+    assert!(hit(&rotated, Point::ORIGIN - along * 0.97), "within the tolerance of the rotated notch");
+    assert!(!hit(&rotated, Point::ORIGIN - along * 1.03), "farther inside than the tolerance of the rotated notch");
+
+    let mut repeated = vec![circle(-6.0); 101];
+    repeated.push(circle(6.0));
+    assert!(hit(&repeated, Point::new(7.03, 0.0)), "within the tolerance of the notch among duplicate circles");
+
+    // A notch of 40°, which opens at 22.5°.
+    let narrow = [turned(92.5, 0.0), turned(-47.5, 0.0)];
+    let along = craft_geom::Vec2::from_angle(22.5_f64.to_radians());
+    assert!(hit(&narrow, Point::ORIGIN - along * 0.55), "a narrow notch");
+    assert!(!hit(&narrow, Point::ORIGIN - along * 1.03), "farther inside than the tolerance of a narrow notch");
 }
 
 /// Where many pieces lie within the tolerance, the outline of the whole is hit and the edges between
@@ -2721,7 +3170,7 @@ fn a_kept_evaluation_is_stale_after_the_live_inputs_change() {
     assert!(!e.is_of(&d, &n, 8));
 }
 
-/// An evaluation of `n` in `d`, with inputs 7, holding no symbols, patterns or art.
+/// An evaluation of `n` in `d`, with inputs 7, holding no symbols, patterns, image files or art.
 fn kept_evaluation(d: &Document, n: &Node) -> Evaluated<Vec<Node>> {
     Evaluated {
         node: n.clone(),
@@ -2730,6 +3179,7 @@ fn kept_evaluation(d: &Document, n: &Node) -> Evaluated<Vec<Node>> {
         swatches: d.swatches.clone(),
         swatch_groups: d.swatch_groups.clone(),
         unknown: d.unknown.clone(),
+        images: vec![],
         inputs: 7,
         art: std::rc::Rc::new(vec![]),
         size: 0,
@@ -2819,6 +3269,226 @@ fn a_clipping_path_is_hit_on_its_outline_before_its_art() {
     assert_eq!((h.leaf, h.top_object(None)), (art, g));
     // Beyond the tolerance outside it, the clipped art is not there to hit.
     assert!(hit_test(&d, Point::new(150.0, 90.0), SELECTING).is_none());
+}
+
+/// A clipping path's stroke is drawn over the art it clips and its fill behind it, so a click takes
+/// the clipping path on its stroke and the art elsewhere, whether the clipping path is the first
+/// member or the last, in a clip group, a clipping layer and a dynamic symbol's art. Looking for a
+/// fill still finds the art's.
+#[test]
+fn a_clipping_paths_stroke_is_hit_before_the_art_it_clips() {
+    let (on_stroke, inside) = (Point::new(125.0, 90.0), Point::new(90.0, 90.0));
+    for (layer, last) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("layer {layer}, the clipping path last {last}");
+        let (mut d, holder, clip, art) = masked_square(layer);
+        let paint = || Paint::solid(Color::BLACK);
+        // 40 pt wide: 20 pt of it lie inside the clipping path.
+        d.node_mut(clip).unwrap().appearance = Appearance::basic(paint(), paint(), 40.0).into();
+        if last {
+            d.node_mut(holder).unwrap().children_mut().unwrap().reverse();
+        }
+        for opt in [HitOptions::default(), SELECTING] {
+            let at = |p: Point| hit_test(&d, p, opt).map(|h| (h.leaf, h.kind));
+            assert_eq!(at(on_stroke), Some((clip, HitKind::Stroke)), "{case}");
+            assert_eq!(at(inside), Some((art, HitKind::Fill)), "{case}");
+            let listed = objects_at(&d, on_stroke, opt, None);
+            assert_eq!(listed, objects_at_repeated(&d, on_stroke, opt, None), "{case}");
+            assert_eq!(listed, if layer { vec![clip, art] } else { vec![holder] }, "{case}");
+        }
+        assert_eq!(hit_test_visible(&d, on_stroke, HitOptions::default()).map(|h| h.leaf), Some(clip), "{case}");
+        assert_eq!(hit_test_fill(&d, on_stroke, HitOptions::default()).map(|h| h.leaf), Some(art), "{case}");
+        if !layer {
+            let at = d.node(holder).unwrap().clipping_path_index().unwrap() as u32;
+            let root = Node::group(d.alloc_id(), vec![Arc::new(d.node(holder).unwrap().clone())]);
+            let mut s = Document::new(200.0, 200.0);
+            s.symbols.push(crate::Symbol { dynamic: true, name: "Clipped".into(), art: Arc::new(root) });
+            let inst = s.alloc_id();
+            let kind = NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: craft_geom::Affine::IDENTITY };
+            s.insert(s.default_layer(), 0, Node::new(inst, kind)).unwrap();
+            let part = |p: Point| symbol_part_at(&s, s.node(inst).unwrap(), p, HitOptions::default());
+            assert_eq!(part(on_stroke), Some(vec![0, at]), "{case}: in a symbol");
+            assert_eq!(part(inside), Some(vec![0, 1 - at]), "{case}: in a symbol");
+        }
+        // Locked, it is passed over, and the Unlock submenu lists it once.
+        d.node_mut(clip).unwrap().locked = true;
+        assert_eq!(hit_test(&d, on_stroke, HitOptions::default()).map(|h| h.leaf), Some(art), "{case}: locked");
+        assert_eq!(locked_objects_at(&d, on_stroke, HitOptions::default()), vec![clip], "{case}: locked");
+        // Without a stroke that paints, the art is hit.
+        d.node_mut(clip).unwrap().locked = false;
+        d.node_mut(clip).unwrap().appearance = Appearance::basic(paint(), Paint::None, 40.0).into();
+        assert_eq!(hit_test(&d, on_stroke, HitOptions::default()).map(|h| h.leaf), Some(art), "{case}: filled only");
+    }
+}
+
+/// A clipping path's stroke that a geometry effect moves is hit before the clipped art where it is
+/// drawn, and not where the path's own outline runs. A stroke at 0% opacity among the pieces the
+/// path's effects draw is passed over.
+#[test]
+fn a_clipping_paths_moved_stroke_is_hit_where_it_is_drawn() {
+    set_drawn_art(shifted_art);
+    let symbols = Document::new(300.0, 300.0);
+    let symbols = symbols.symbol_boxes();
+    let paint = || Paint::solid(Color::BLACK);
+    let rect = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+    let mut clip = Node::path(NodeId(9001), rect, Appearance::basic(Paint::None, paint(), 20.0));
+    clip.set_clipping_path(true);
+    let hit = |clip: &Node, x: f64| clip_stroke_hit(clip, Point::new(x, 50.0), HitOptions::default(), &symbols, &|c| !c.locked, &mut |_| true);
+    assert_eq!((hit(&clip, 5.0), hit(&clip, 195.0)), (Some(vec![]), None), "without an effect");
+    clip.appearance.effects.push(effect("test.shift"));
+    assert_eq!((hit(&clip, 5.0), hit(&clip, 195.0)), (None, Some(vec![])), "moved 100 pt");
+
+    let piece = vec![(0, clip.id)];
+    let mut pieces = Node::group(NodeId(9002), vec![Arc::new(clip.clone())]);
+    pieces.extras_mut().clip_pieces = true;
+    assert_eq!((hit(&pieces, 5.0), hit(&pieces, 195.0)), (None, Some(piece.clone())), "a moved piece");
+    Arc::make_mut(&mut pieces.children_mut().unwrap()[0]).appearance.effects.clear();
+    assert_eq!((hit(&pieces, 5.0), hit(&pieces, 195.0)), (Some(piece), None), "a piece");
+    Arc::make_mut(&mut pieces.children_mut().unwrap()[0]).locked = true;
+    assert_eq!(hit(&pieces, 5.0), None, "a locked piece");
+    // With an effect of the group's own, its art is tested, where the piece keeps its lock.
+    pieces.appearance.effects.push(effect("test.shift"));
+    assert_eq!(hit(&pieces, 195.0), None, "a locked piece that the group's effect moves");
+    Arc::make_mut(&mut pieces.children_mut().unwrap()[0]).locked = false;
+    assert_eq!((hit(&pieces, 5.0), hit(&pieces, 195.0)), (None, Some(vec![])), "the same piece unlocked");
+    pieces.appearance.effects.clear();
+    for item in &mut Arc::make_mut(&mut pieces.children_mut().unwrap()[0]).appearance.items {
+        if let AppearanceItem::Stroke(stroke) = item {
+            stroke.opacity = 0.0;
+        }
+    }
+    assert_eq!(hit(&pieces, 5.0), None, "a piece at 0% opacity");
+}
+
+/// The document of [`masked_square`] with `effects` on the clipping layer, or with `layer` unset on
+/// the clip group.
+fn masked_square_with(layer: bool, effects: &[&str]) -> (Document, NodeId, NodeId, NodeId) {
+    set_drawn_art(shifted_art);
+    let (mut d, top, clip, art) = masked_square(layer);
+    d.node_mut(top).unwrap().appearance.effects.extend(effects.iter().map(|id| effect(id)));
+    (d, top, clip, art)
+}
+
+/// A clipping layer whose Pathfinder effect combines the clipping path with the other members, with
+/// a second effect that moves the result, is hit where the result is drawn: the clipping path
+/// neither at its own place nor where it leaves a piece without paint. Outline view and hidden
+/// effects leave its outline where it is stored.
+#[test]
+fn a_clipping_layers_combined_result_is_hit_where_it_is_drawn() {
+    let (mut d, l, clip, art) = masked_square_with(true, &["pathfinder.divide", "test.shift"]);
+    // The clipping path's own left edge, where nothing is drawn, and its right edge, under the moved art.
+    let (empty, covered) = (Point::new(40.0, 90.0), Point::new(140.0, 90.0));
+    assert_eq!(hit_test(&d, empty, SELECTING).map(|h| h.leaf), None, "the stored outline");
+    assert!(objects_at(&d, empty, SELECTING, None).is_empty(), "the objects at the stored outline");
+    assert_eq!(hit_test(&d, covered, SELECTING).map(|h| h.leaf), Some(art), "the drawn art over the stored outline");
+    // Past the clipping path's own right edge, the art is drawn too.
+    assert_eq!(hit_test(&d, Point::new(290.0, 90.0), SELECTING).map(|h| h.leaf), Some(art), "the drawn art");
+    for leaves in [false, true] {
+        assert!(marquee(&d, Rect::new(30.0, 80.0, 50.0, 100.0), None, leaves).is_empty(), "a marquee over the stored outline");
+    }
+    let outline = HitOptions { outline: true, ..SELECTING };
+    assert_eq!(hit_test(&d, empty, outline).map(|h| (h.leaf, h.kind)), Some((clip, HitKind::Outline)), "Outline view");
+    d.node_mut(l).unwrap().appearance.effects.iter_mut().for_each(|e| e.visible = false);
+    assert_eq!(hit_test(&d, empty, SELECTING).map(|h| (h.leaf, h.kind)), Some((clip, HitKind::Outline)), "hidden effects");
+}
+
+/// A Pathfinder effect that leaves only a piece of a clipping layer's clipping path draws that piece
+/// alone: with paint it is hit where it is drawn, without paint nothing is, and the members that the
+/// effect removes are not hit at their own places.
+#[test]
+fn a_clipping_path_left_alone_by_an_effect_is_hit_only_where_it_paints() {
+    let (mut d, _, clip, _) = masked_square_with(true, &["pathfinder.subtract", "test.shift"]);
+    let hit = |d: &Document, x: f64| hit_test(d, Point::new(x, 90.0), SELECTING).map(|h| h.leaf);
+    for x in [40.0, 90.0, 140.0, 190.0, 240.0] {
+        assert_eq!(hit(&d, x), None, "without paint, at x {x}");
+    }
+    for leaves in [false, true] {
+        assert!(marquee(&d, Rect::new(0.0, 0.0, 300.0, 200.0), None, leaves).is_empty(), "a marquee over all of it");
+    }
+    d.node_mut(clip).unwrap().appearance = Appearance::default_art().into();
+    for (x, want) in [(40.0, None), (90.0, None), (190.0, Some(clip)), (240.0, Some(clip))] {
+        assert_eq!(hit(&d, x), want, "with paint, at x {x}");
+    }
+    assert_eq!(marquee(&d, Rect::new(230.0, 80.0, 250.0, 100.0), None, true), [clip], "a marquee across its drawn edge");
+}
+
+/// A piece of the clipping path that the clipping layer paints with a fill of its own shows, so its
+/// outline is hit where it is drawn. Moving the fill partly or entirely off the piece leaves its
+/// exposed outline unselectable.
+#[test]
+fn a_piece_of_a_clipping_path_that_the_layer_paints_is_hit_on_its_outline() {
+    let (mut d, l, clip, _) = masked_square_with(true, &["pathfinder.subtract", "test.shift"]);
+    let hit = |d: &Document, x: f64| hit_test(d, Point::new(x, 90.0), SELECTING).map(|h| h.leaf);
+    d.node_mut(l).unwrap().appearance.items = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).items;
+    assert_eq!([40.0, 140.0, 240.0].map(|x| hit(&d, x)), [None, Some(clip), Some(clip)], "under the layer's fill");
+    d.node_mut(l).unwrap().appearance.items[0].effects_mut().push(effect("test.nudge"));
+    assert_eq!(hit(&d, 140.0), None, "at the exposed edge of a piece partly covered by the layer's fill");
+    d.node_mut(l).unwrap().appearance.items[0].effects_mut()[0] = effect("test.shift");
+    assert_eq!([40.0, 140.0, 240.0].map(|x| hit(&d, x)), [None; 3], "beside the layer's fill");
+    d.node_mut(l).unwrap().appearance.items[0].effects_mut()[0] = effect("test.diamond");
+    assert!(hit_test(&d, Point::new(140.0, 50.0), SELECTING).is_none(), "at the exposed edge inside the fill's bounds");
+}
+
+/// A stroke of the clipping layer's own that is wide enough to paint the whole outline of a piece of
+/// the clipping path keeps that outline selectable, also when the path that the stroke follows is
+/// smaller than the piece or crosses it, and when the stroke is dashed. One that leaves a part of the
+/// outline exposed, or that draws nothing, does not.
+#[test]
+fn a_piece_of_a_clipping_path_under_a_wide_stroke_of_the_layer_is_hit_on_its_outline() {
+    let (mut d, l, clip, _) = masked_square_with(true, &["pathfinder.subtract", "test.shift"]);
+    // The inset path runs 5 pt inside the piece. The diamond leaves its corners 35 pt away.
+    for (id, width, opacity, hit) in [
+        ("test.inset", 12.0, 1.0, Some(clip)),
+        ("test.inset", 8.0, 1.0, None),
+        ("test.inset", 12.0, 0.0, None),
+        ("test.diamond", 80.0, 1.0, Some(clip)),
+        ("test.diamond", 60.0, 1.0, None),
+    ] {
+        for dash in [None, Some(crate::Dash { pattern: vec![1.0, 90.0], ..Default::default() })] {
+            let what = format!("{id}, a {width} pt stroke at opacity {opacity}, dashed {}", dash.is_some());
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), width);
+            let stroke = look.stroke_mut().unwrap();
+            (stroke.opacity, stroke.dash, stroke.effects) = (opacity, dash, vec![effect(id)]);
+            d.node_mut(l).unwrap().appearance.items = look.items;
+            for y in [50.0, 90.0] {
+                assert_eq!(hit_test(&d, Point::new(140.0, y), SELECTING).map(|h| h.leaf), hit, "{what}, at y {y}");
+            }
+        }
+    }
+}
+
+/// A Pathfinder effect that combines the clipping path with the layer's members leaves no selection
+/// hidden by the clipping path, even when a second effect shifts the result. Trap keeps clipping,
+/// so a press outside the clipping path picks up the hidden selection.
+#[test]
+fn a_combined_clipping_path_hides_no_selected_member() {
+    let p = Point::new(20.0, 90.0);
+    let opt = SELECTING;
+    let (d, _, _, art) = masked_square_with(true, &["pathfinder.divide"]);
+    assert_eq!(selected_hidden_at(&d, p, opt, &[art]), None);
+    let (d, _, _, art) = masked_square_with(true, &["pathfinder.divide", "test.shift"]);
+    assert_eq!(selected_hidden_at(&d, p, opt, &[art]), None);
+    for id in ["pathfinder.intersect", "pathfinder.subtract"] {
+        let (d, _, _, art) = masked_square_with(true, &[id]);
+        assert_eq!(selected_hidden_at(&d, p, opt, &[art]), None, "{id} combines the clipping path with the members");
+    }
+    let (d, _, _, art) = masked_square_with(true, &["pathfinder.trap"]);
+    assert_eq!(selected_hidden_at(&d, p, opt, &[art]), Some(art), "Trap keeps the clipping boundary");
+}
+
+/// A clip group's own Pathfinder effect does not run, so with a second effect that moves its art the
+/// clipping path is hit on its outline where it clips as drawn. When an effect draws the group as
+/// copies away from its own place, the outline of each copy is hit, and not the stored one.
+#[test]
+fn a_clip_groups_outline_is_hit_on_each_drawn_copy() {
+    let hit = |d: &Document, x: f64| hit_test(d, Point::new(x, 90.0), SELECTING).map(|h| h.leaf);
+    let (d, _, clip, art) = masked_square_with(false, &["pathfinder.divide", "test.shift"]);
+    for (x, want) in [(40.0, None), (140.0, Some(clip)), (190.0, Some(art)), (240.0, Some(clip))] {
+        assert_eq!(hit(&d, x), want, "moved, at x {x}");
+    }
+    let (d, _, clip, art) = masked_square_with(false, &["test.shift", "test.copy"]);
+    for (x, want) in [(40.0, None), (140.0, Some(clip)), (290.0, Some(art)), (340.0, Some(clip))] {
+        assert_eq!(hit(&d, x), want, "moved and copied, at x {x}");
+    }
 }
 
 /// Outline view draws the art a clip group (or a layer with a clipping mask) holds whole, so a
@@ -5864,6 +6534,33 @@ fn symbol_art_past_the_object_limit_picks_nothing() {
     assert!(symbol_part_outline(&d, n, &[0]).is_some());
 }
 
+/// The clipping path in a 9-slice instance's art is outlined, and its fill picked, in the shape it
+/// is drawn in, whatever paints it: not in the boxes of the cells it reaches.
+#[test]
+fn a_clipping_path_in_9_slice_art_is_picked_in_the_shape_it_clips_to() {
+    use vectorcraft_color::{Gradient, GradientPaint};
+    let place = |fill: Paint| {
+        let mut d = Document::new(400.0, 400.0);
+        let mut mask = Node::path(d.alloc_id(), shapes::ellipse(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::basic(fill, Paint::None, 0.0));
+        mask.set_clipping_path(true);
+        let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(40.0, 40.0, 60.0, 60.0)), Appearance::default_art());
+        let mut clip = Node::group(d.alloc_id(), vec![Arc::new(art), Arc::new(mask)]);
+        clip.set_clips(true);
+        let root = Node::group(d.alloc_id(), vec![Arc::new(clip)]);
+        d.symbols.push(crate::Symbol { dynamic: true, name: "Badge".into(), art: Arc::new(root) });
+        d.set_symbol_nine_slice("Badge", Some(crate::SymbolNineSlice::default()));
+        let xf = craft_geom::Affine::scale_non_uniform(2.0, 1.5);
+        let inst = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Badge".into(), xf });
+        (d, inst)
+    };
+    let (plain, plain_inst) = place(Paint::solid(Color::BLACK));
+    let (d, inst) = place(Paint::Gradient(Box::new(GradientPaint::new(Gradient::default()))));
+    let outline = symbol_part_outline(&d, &inst, &[0, 1]);
+    assert!(outline.is_some());
+    assert_eq!(outline, symbol_part_outline(&plain, &plain_inst, &[0, 1]));
+    assert_eq!(symbol_part_at(&d, &inst, Point::new(20.0, 75.0), HitOptions::default()), Some(vec![0, 1]));
+}
+
 /// Picking and outlining an object of a 9-slice instance's art, and placing that art, read the
 /// symbol list once for each call, however many instances the art holds.
 #[test]
@@ -6012,6 +6709,32 @@ fn a_compound_shape_in_a_clipping_path_needs_its_region_measured() {
     let mut nested = Node::group(d.alloc_id(), vec![mask, Arc::new(shape)]);
     nested.set_clips(true);
     assert!(!needs_region(&nested), "art that a clip group clips");
+}
+
+/// So does a live object that holds a compound shape or a group with a Pathfinder effect, and a Repeater
+/// whose boundary's effects distort its copies, on its own or in another live object.
+#[test]
+fn a_live_clipping_path_that_reshapes_its_art_needs_its_region_measured() {
+    let mut d = Document::new(300.0, 300.0);
+    let holding = |d: &mut Document, member: Node| Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(member)] });
+    let plain = square(&mut d, 0.0, 0.0);
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(plain.clone())]);
+    assert!(!needs_region(&holding(&mut d, group.clone())), "a plain group");
+    let mut shape = group.clone();
+    shape.extras_mut().compound_shape = true;
+    assert!(needs_region(&holding(&mut d, shape)), "a compound shape");
+    group.appearance.effects.push(crate::Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
+    assert!(needs_region(&holding(&mut d, group)), "a Pathfinder effect");
+
+    let mut spec = crate::RepeatSpec::repeater(vec![Arc::new(plain)], Arc::new(square(&mut d, 0.0, 0.0)));
+    let repeater = Node::new(d.alloc_id(), NodeKind::Repeat(spec.clone()));
+    assert!(!needs_region(&repeater), "a plain Repeater");
+    let crate::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.distorted = true;
+    grid.boundary_distortion = Some(Box::new(crate::repeater::BoundaryDistortion { outline: None, effects: vec![test_move()] }));
+    let distorted = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+    assert!(needs_region(&distorted), "a distorted Repeater");
+    assert!(needs_region(&holding(&mut d, distorted)), "a distorted Repeater in a live object");
 }
 
 /// Whether a compound clipping path, or a compound path, has a live effect is settled by the first
@@ -7170,8 +7893,12 @@ fn ancestor_clip_lines_keep_only_common_visible_portions() {
     assert_eq!(visible.len(), 1);
     assert!(visible[0].start().distance(Point::new(20.0, 50.0)) < 1e-6);
     assert!(visible[0].end().distance(Point::new(50.0, 50.0)) < 1e-6, "the triangular mask cuts inside its bounds");
+    let ranges = clips.shown_ranges(&across);
+    let [(from, to)] = ranges[..] else { panic!("one range: {ranges:?}") };
+    assert!((from - 40.0 / 140.0).abs() < 1e-6 && (to - 70.0 / 140.0).abs() < 1e-6, "where the piece is on the line: {ranges:?}");
     assert!(clips.clip_segment(line((60.0, 60.0), (80.0, 80.0))).is_empty());
     let inside = line((25.0, 10.0), (40.0, 20.0));
+    assert_eq!(clips.shown_ranges(&inside), [WHOLE_SEGMENT]);
     assert_eq!(clips.clip_segment(inside), [inside], "a line that shows whole is unchanged");
     let mut empty = Node::group(NodeId(2), vec![]);
     empty.extras_mut().clip_intersect = true;
@@ -7293,6 +8020,30 @@ fn a_segment_along_a_masks_edge_shows_and_one_that_touches_does_not() {
     assert_eq!(round.clip_segment(same.reverse()), [same.reverse()]);
 }
 
+/// A curve that crosses a straight edge of a mask a quarter, half and three quarters of the way along is
+/// cut at the crossings, and so is a line that crosses a curved edge of a mask there.
+#[test]
+fn a_segment_that_meets_a_masks_edge_at_even_steps_is_cut_there() {
+    let wave = CubicBez::new((0.0, -96.0), (100.0 / 3.0, 416.0 / 3.0), (200.0 / 3.0, -416.0 / 3.0), (100.0, 96.0));
+    let corners = [(-20.0, -200.0), (20.0, -200.0), (20.0, 0.0), (120.0, 0.0), (120.0, 200.0), (-20.0, 200.0)].map(Point::from);
+    let straight = masked_by(PathData::single(craft_geom::SubPath::polyline(&corners, true)));
+    let mut sides = craft_geom::SubPath::polyline(&[wave.p0, wave.p3, Point::new(100.0, 300.0), Point::new(0.0, 300.0)], true);
+    sides.anchors[0].h_out = wave.p1;
+    sides.anchors[1].h_in = wave.p2;
+    let curved = masked_by(PathData::single(sides));
+    let line = PathSeg::Line(Line::new((0.0, 0.0), (100.0, 0.0)));
+    let cases = [
+        (straight.shown_ranges(&PathSeg::Cubic(wave)), vec![(0.0, 0.2), (0.25, 0.5), (0.75, 1.0)]),
+        (curved.shown_ranges(&line), vec![(0.0, 0.25), (0.5, 0.75)]),
+    ];
+    for (shown, expected) in cases {
+        assert_eq!(shown.len(), expected.len(), "{shown:?}");
+        for (a, b) in shown.iter().zip(&expected) {
+            assert!((a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6, "{shown:?} for {expected:?}");
+        }
+    }
+}
+
 /// The hole of a clipping path with an inner contour hides what lies in it, but not its edge.
 #[test]
 fn a_hole_in_a_mask_cuts_a_segment_in_two() {
@@ -7325,6 +8076,26 @@ proptest::proptest! {
         proptest::prop_assume!(edge.segments().all(|s| s.nearest(p, 1e-6).distance_sq > 0.01));
         let shown = clips.clip_segment(curve).iter().any(|piece| piece.nearest(p, 1e-9).distance_sq < 1e-6);
         proptest::prop_assert_eq!(shown, clips.contains(p));
+    }
+}
+
+/// A press beside the frame of clipping type hits the frame when it has paint, and not when only its
+/// Crop Marks draw.
+#[test]
+fn a_clipping_frame_that_only_crop_marks_draw_is_not_hit() {
+    use crate::{CharStyle, TextKind, TextObject};
+    for (fill, hit) in [(Paint::None, None), (Paint::solid(Color::BLACK), Some(HitKind::Bounds))] {
+        let mut look = Appearance::basic(fill, Paint::None, 0.0);
+        look.effects.push(crate::Effect { id: crate::marks::CROP_MARKS.into(), params: serde_json::json!({}), visible: true });
+        let mut t = TextObject::point(Point::ZERO, "Hi", CharStyle::default());
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)) };
+        t.type_path_paint = Some(Box::new(look));
+        let clip = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+        assert!(clip.clip_paint().background.is_some(), "the frame is drawn");
+        let d = Document::new(400.0, 400.0);
+        // One point outside the frame, within the tolerance.
+        let got = clip_background_hit(&clip, Point::new(201.0, 150.0), HitOptions::default(), &d.symbol_boxes(), true);
+        assert_eq!(got, hit);
     }
 }
 

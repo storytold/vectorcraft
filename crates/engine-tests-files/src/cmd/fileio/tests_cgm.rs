@@ -76,11 +76,11 @@ fn document_open_reads_a_picture() {
 fn file_place_places_a_picture_as_one_clipped_group() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
-    let p = json!({"name": "part.cgm", "dataBase64": b64(&picture()), "at": [400, 400]});
-    let info = s.execute("file.place.info", &p).unwrap();
+    let data = b64(&picture());
+    let info = s.execute("file.place.info", &json!({"name": "part.cgm", "dataBase64": data})).unwrap();
     assert_eq!(info["format"], "cgm", "{info}");
     assert!((info["width"].as_f64().unwrap() - 200.0 * MM).abs() < 1e-3, "{info}");
-    let r = s.execute("file.place", &p).unwrap();
+    let r = s.execute("file.place", &json!({"name": "part.cgm", "dataBase64": data, "at": [400, 400]})).unwrap();
     assert_eq!((&r["format"], r["ids"].as_array().map(Vec::len)), (&json!("cgm"), Some(1)), "{r}");
     let doc = &s.doc().unwrap().doc;
     let group = doc.node(vectorcraft_doc::NodeId(r["ids"][0].as_u64().unwrap())).unwrap();

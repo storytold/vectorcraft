@@ -10,7 +10,11 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{FILE_FONT_MIME, FileFont, FileFonts, ImageBlob, NodeId, NodeKind, TextKind, TextObject};
+use vectorcraft_doc::{
+    Document, FILE_FONT_MIME, FileFont, FileFonts, GraphDesign, ImageBlob, Node, NodeId, NodeKind, OpacityMask, Symbol, TextKind, TextObject,
+    WrapShape,
+};
+use vectorcraft_engine::tools::{PointerEvent, PointerKind};
 use vectorcraft_engine::{Session, ViewInfo};
 use vectorcraft_text::test_fonts::{layouts_on_this_thread, named_copy};
 use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
@@ -706,6 +710,214 @@ fn graph_design_type_is_measured_in_the_fonts_now() {
     assert!(measured_now(&texts[0]));
 }
 
+/// Area type in `font` below a group with type in `family` that it wraps around → (the area type,
+/// the group).
+fn wrapped_stack(s: &mut Session, font: &str, family: &str) -> (u64, u64) {
+    let p = json!({"x": 0, "y": 0, "text": "word ".repeat(200), "font": font, "size": 12, "area": {"width": 400, "height": 400}});
+    let area = id_of(&s.execute("text.create", &p).unwrap());
+    let label = id_of(&s.execute("text.create", &json!({"x": 10, "y": 60, "text": "Wide words wide", "font": family, "size": 24})).unwrap());
+    s.execute("select.set", &json!({"ids": [label]})).unwrap();
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    s.execute("object.textWrap.make", &json!({})).unwrap();
+    (area, group)
+}
+
+/// Copies of the objects `ids` of `doc` as the art of a definition: a group.
+fn art_of(doc: &mut Document, ids: &[u64]) -> Arc<Node> {
+    let mut copies = vec![];
+    for id in ids {
+        let node = doc.node(NodeId(*id)).unwrap().clone();
+        copies.push(Arc::new(doc.reid(&node)));
+    }
+    Arc::new(Node::group(doc.alloc_id(), copies))
+}
+
+/// The shapes that the first area type in `roots` wraps around.
+fn first_wrap<'a>(roots: impl IntoIterator<Item = &'a Arc<Node>>) -> Vec<WrapShape> {
+    let mut found = None;
+    for root in roots {
+        root.walk(&mut |n| {
+            if let NodeKind::Text(t) = &n.kind
+                && matches!(t.kind, TextKind::Area { .. })
+            {
+                found.get_or_insert_with(|| t.wrap.clone());
+            }
+        });
+    }
+    found.expect("the art has area type")
+}
+
+/// The bounds of the one shape that the first area type in `roots` wraps around, in its own space.
+fn wrap_bounds<'a>(roots: impl IntoIterator<Item = &'a Arc<Node>>) -> craft_geom::Rect {
+    let wrap = first_wrap(roots);
+    assert_eq!(wrap.len(), 1);
+    wrap[0].path.bounds().unwrap()
+}
+
+/// Area type wraps around type measured again in the art of symbols, graph designs and patterns and
+/// in opacity masks, in that of an object and that of an object in a symbol, as it does on a layer:
+/// in an open document, on the clipboard and in a file opened later. The document stays saved, with
+/// no undo step.
+#[test]
+fn stored_text_wrap_follows_type_measured_again() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Stored Wrap Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    let (area, group) = wrapped_stack(&mut s, "Source Sans 3", FAMILY);
+    s.execute("object.pattern.make", &json!({"ids": [area, group], "name": "Tile", "edit": false})).unwrap();
+    let masked = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 400, "height": 400})).unwrap());
+    let instance = s
+        .edit("Store the art", |doc, _| {
+            let art = art_of(doc, &[area, group]);
+            doc.graph_designs.push(GraphDesign { name: "Bar".into(), art: art.clone() });
+            doc.node_mut(NodeId(masked)).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new((*art).clone(), true)));
+            let art_with_mask = art_of(doc, &[masked]);
+            doc.symbols.push(Symbol { name: "Card".into(), art, dynamic: false });
+            doc.symbols.push(Symbol { name: "Masked".into(), art: art_with_mask, dynamic: false });
+            let node = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Card".into(), xf: craft_geom::Affine::IDENTITY });
+            Ok(doc.insert(doc.default_layer(), usize::MAX, node)?.0)
+        })
+        .unwrap();
+    let on_layer = |s: &Session| text(s, area).wrap[0].path.bounds().unwrap();
+    let mask_of = |n: &Node| n.extras().mask.as_ref().expect("the object has a mask").art.clone();
+    let stored = |d: &Document| {
+        let symbol = |name: &str| d.symbols.iter().find(|x| x.name == name).unwrap().art.clone();
+        [
+            ("symbol", wrap_bounds([&symbol("Card")])),
+            ("mask in a symbol", wrap_bounds([&mask_of(&symbol("Masked").children().unwrap()[0])])),
+            ("graph design", wrap_bounds([&d.graph_designs[0].art])),
+            ("pattern", wrap_bounds(&d.pattern("Tile").unwrap().art)),
+            ("mask", wrap_bounds([&mask_of(d.node(NodeId(masked)).unwrap())])),
+        ]
+    };
+    let close =
+        |a: craft_geom::Rect, b: craft_geom::Rect| [(a.x0, b.x0), (a.y0, b.y0), (a.x1, b.x1), (a.y1, b.y1)].iter().all(|(a, b)| (a - b).abs() < 1e-6);
+    let fallback = on_layer(&s);
+    s.execute("select.set", &json!({"ids": [masked, instance]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.doc_mut().unwrap().mark_saved();
+    let steps = s.doc().unwrap().history.undo.len();
+    let file = vectorcraft_format::save_file(&s.doc().unwrap().doc);
+    let private = s.clipboard.to_private();
+
+    install(&mut s, FAMILY);
+    let own = on_layer(&s);
+    assert!(own.width() > fallback.width() + 1.0, "the face is wider than the fallback");
+    let st = s.doc().unwrap();
+    for (what, wrap) in stored(&st.doc) {
+        assert!(close(wrap, own), "{what}: {wrap:?} instead of {own:?}");
+    }
+    assert!(!st.is_dirty(), "measuring is not an edit");
+    assert_eq!(st.history.undo.len(), steps);
+
+    let mut opened = Session::new();
+    opened.add_document(vectorcraft_format::load(&file).unwrap(), None);
+    for (what, wrap) in stored(&opened.doc().unwrap().doc) {
+        assert!(close(wrap, own), "opened, {what}: {wrap:?} instead of {own:?}");
+    }
+
+    // The copy, and the copy as another process reads it that has the font.
+    let read = vectorcraft_engine::Clipboard::from_private(&private).unwrap();
+    for (from, clipboard) in [("copied", &s.clipboard), ("read", &read)] {
+        let copied = clipboard.symbols.iter().find(|x| x.name == "Card").expect("the instance's symbol is copied");
+        let copied_mask = clipboard.nodes.iter().find(|n| n.extras().mask.is_some()).expect("the masked object is copied");
+        for (what, wrap) in [("symbol", wrap_bounds([&copied.art])), ("mask", wrap_bounds([&mask_of(copied_mask)]))] {
+            assert!(close(wrap, own), "{from}, {what}: {wrap:?} instead of {own:?}");
+        }
+    }
+}
+
+/// Measuring type again leaves a symbol whose type and wrap objects measure the same as it is. Type
+/// in a symbol without its wrap object keeps the shape it was stored with, and type that did not wrap
+/// around an object of another layer does not wrap around it in the symbol made of both, there or in
+/// a file opened later.
+#[test]
+fn a_symbol_whose_wrap_does_not_change_is_kept() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Kept Wrap Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    let (area, group) = wrapped_stack(&mut s, FAMILY, FAMILY);
+    s.execute("layer.new", &json!({"top": true})).unwrap();
+    let (other, other_group) = wrapped_stack(&mut s, "Source Sans 3", "Source Sans 3");
+    s.execute("layer.new", &json!({"top": true})).unwrap();
+    let p = json!({"x": 0, "y": 0, "text": "word ".repeat(200), "size": 12, "area": {"width": 400, "height": 400}});
+    let plain = id_of(&s.execute("text.create", &p).unwrap());
+    s.edit("Store the art", |doc, _| {
+        let same = art_of(doc, &[other, other_group]);
+        let alone = art_of(doc, &[area]);
+        let apart = art_of(doc, &[plain, group]);
+        doc.symbols.push(Symbol { name: "Same".into(), art: same, dynamic: false });
+        doc.symbols.push(Symbol { name: "Alone".into(), art: alone, dynamic: false });
+        doc.symbols.push(Symbol { name: "Apart".into(), art: apart, dynamic: false });
+        Ok(())
+    })
+    .unwrap();
+    let art = |s: &Session, name: &str| s.doc().unwrap().doc.symbols.iter().find(|x| x.name == name).unwrap().art.clone();
+    let (same, alone) = (art(&s, "Same"), art(&s, "Alone"));
+    assert_eq!(first_wrap([&art(&s, "Apart")]).len(), 0);
+    let fallback = text(&s, area);
+    let file = vectorcraft_format::save_file(&s.doc().unwrap().doc);
+    install(&mut s, FAMILY);
+    let mut opened = Session::new();
+    opened.add_document(vectorcraft_format::load(&file).unwrap(), None);
+    for s in [&s, &opened] {
+        assert_eq!(first_wrap([&art(s, "Apart")]).len(), 0);
+    }
+    assert!(Arc::ptr_eq(&art(&s, "Same"), &same), "the symbol was replaced");
+    let now = art(&s, "Alone");
+    assert!(!Arc::ptr_eq(&now, &alone), "its type is measured again");
+    assert_eq!(wrap_bounds([&now]), wrap_bounds([&alone]));
+    assert_ne!(text(&s, area).wrap, fallback.wrap, "on its layer the type wraps around the wider type");
+}
+
+/// Area type on a layer whose wrap shapes take more work than the limit keeps them when a face comes
+/// in. The type it wraps around is measured in the face, and area type on another layer follows it as
+/// long as the layer past the limit has nothing to measure.
+#[test]
+fn layers_past_the_wrap_limit_keep_their_shapes_when_type_is_measured_again() {
+    let _serial = serial();
+    // Each family is a face of its own: one that came in stays.
+    past_the_wrap_limit("Relayout Wrap Limit Sans", true);
+    past_the_wrap_limit("Relayout Wrap Room Sans", false);
+}
+
+/// Brings in face `family` with a layer past the wrap limit, whose type to wrap around is in it only
+/// when `measured`, and a layer with little to wrap, whose type always is.
+fn past_the_wrap_limit(family: &str, measured: bool) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    let (area, group) = wrapped_stack(&mut s, "Source Sans 3", if measured { family } else { "Source Sans 3" });
+    let short = id_of(
+        &s.execute("text.create", &json!({"x": 0, "y": 450, "text": "a", "font": "Source Sans 3", "area": {"width": 50, "height": 50}})).unwrap(),
+    );
+    let many = id_of(&s.execute("shape.rectangle", &json!({"x": 500, "y": 500, "width": 10, "height": 10})).unwrap());
+    s.execute("select.set", &json!({"ids": [many]})).unwrap();
+    s.execute("object.textWrap.make", &json!({})).unwrap();
+    s.execute("layer.new", &json!({"top": true})).unwrap();
+    let (other, other_group) = wrapped_stack(&mut s, "Source Sans 3", family);
+    // An edit past the limit is refused, so the outlines and the type below them are put in directly.
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Path { path, .. } = &mut doc.node_mut(NodeId(many)).unwrap().kind else { panic!("no path") };
+    path.subpaths = path.subpaths.iter().cycle().take(5000).cloned().collect();
+    let layer = doc.parent_of(NodeId(area));
+    let short = doc.node(NodeId(short)).unwrap().clone();
+    for _ in 0..100 {
+        let copy = doc.reid(&short);
+        doc.insert(layer, 0, copy).unwrap();
+    }
+    assert!(vectorcraft_doc::text::wrap_copy_units(doc) > vectorcraft_doc::text::MAX_WRAP_WORK);
+    let widths = |s: &Session| [group, other_group].map(|id| s.doc().unwrap().doc.node(NodeId(id)).unwrap().geometric_bounds().unwrap().width());
+    let (saved, saved_other, fallback) = (text(&s, area).wrap, text(&s, other).wrap, widths(&s));
+    assert!(!saved.is_empty() && !saved_other.is_empty());
+    install(&mut s, family);
+    let own = widths(&s);
+    assert_eq!([own[0] > fallback[0] + 1.0, own[1] > fallback[1] + 1.0], [measured, true], "the face is wider than the fallback");
+    assert_eq!(text(&s, area).wrap, saved, "past the limit");
+    assert_eq!(text(&s, other).wrap == saved_other, measured, "the other layer");
+}
+
 /// A document in the back is measured in its own composite fonts, not in those of the front
 /// document, which defines one of the same name otherwise.
 #[test]
@@ -1191,6 +1403,179 @@ fn a_command_reads_type_measured_in_the_fonts_now() {
     let r = s.execute("document.inspect", &json!({"ids": [id]})).unwrap();
     let read = r["nodes"][0]["bounds"]["width"].as_f64().unwrap_or_else(|| panic!("{r}"));
     assert!(read > fallback + 1.0, "read {read}, the fallback's width {fallback}");
+}
+
+/// Typing holds back laying the document out again; writing the document out keeps the typing, as
+/// one undo step, and lays it out.
+#[test]
+fn a_document_written_while_typing_is_laid_out_in_the_fonts_now() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Written Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let (typed, beside) = (point_type(&mut s, 40.0, FAMILY), point_type(&mut s, 80.0, FAMILY));
+    let steps = s.doc().unwrap().history.undo.len();
+    s.begin_interaction("Typing").unwrap();
+    s.preview("text.setText", &json!({"id": typed, "text": "Wider words"})).unwrap();
+    let mut other = Session::new();
+    other.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    install(&mut other, FAMILY);
+    s.poll_fonts();
+    assert!(!measured_now(&text(&s, beside)), "typing holds the document");
+    s.finish_fonts().unwrap();
+    for id in [typed, beside] {
+        assert!(measured_now(&text(&s, id)), "{id}");
+    }
+    assert_eq!(text(&s, typed).runs[0].text, "Wider words");
+    assert!(!s.in_interaction());
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+}
+
+/// A drag stays open, and nothing is recorded, when the document is written out during it.
+#[test]
+fn a_document_written_during_a_drag_is_laid_out_in_the_fonts_now() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Dragged Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let id = point_type(&mut s, 40.0, FAMILY);
+    let steps = s.doc().unwrap().history.undo.len();
+    s.begin_interaction("Move").unwrap();
+    s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    let at = text(&s, id).xf;
+    let mut other = Session::new();
+    other.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    install(&mut other, FAMILY);
+    s.finish_fonts().unwrap();
+    assert!(measured_now(&text(&s, id)));
+    assert_eq!(text(&s, id).xf, at, "what is dragged stays where it is");
+    assert!(s.in_interaction());
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+}
+
+/// An Auto Size frame of type in `family`: a file keeps the frame's height, which follows the font.
+fn auto_size_type(s: &mut Session, family: &str) -> u64 {
+    let area = json!({"width": 170, "height": 40, "fit": "autoHeight"});
+    let p = json!({"x": 10, "y": 10, "text": "word ".repeat(40), "font": family, "size": 13, "area": area});
+    id_of(&s.execute("text.create", &p).unwrap())
+}
+
+/// The height of the frame of area type `id` in `doc`.
+fn frame_height(doc: &vectorcraft_doc::Document, id: u64) -> f64 {
+    match doc.node(NodeId(id)).map(|n| &n.kind) {
+        Some(NodeKind::Text(t)) => match &t.kind {
+            TextKind::Area { frame } => frame.bounds().expect("a frame").height(),
+            _ => panic!("{id} is not area type"),
+        },
+        _ => panic!("no type object {id}"),
+    }
+}
+
+/// A save under a dialog's preview writes the drawing from before the preview, which the fonts that
+/// arrived meanwhile lay out in the file as well. The preview stays.
+#[test]
+fn a_save_during_a_dialog_preview_is_laid_out_in_the_fonts_now() {
+    use vectorcraft_engine::cmd::fileio::{SaveMode, save_job, save_plan};
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Dialog Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    let id = auto_size_type(&mut s, FAMILY);
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.begin_interaction("Move").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    let confirmed = s.doc().unwrap().interaction.as_ref().unwrap().doc.clone();
+    let mut other = Session::new();
+    other.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    install(&mut other, FAMILY);
+    let fresh = auto_size_type(&mut other, FAMILY);
+    let in_the_face = frame_height(&other.doc().unwrap().doc, fresh);
+    assert_ne!(frame_height(&confirmed, id), in_the_face, "the face sets the story in a frame of another height");
+
+    let dir = vectorcraft_testkit::TempDir::new("relayout-dialog-save");
+    let plan = save_plan(&s, SaveMode::SaveAs, &json!({"path": dir.join("type.vectorcraft").to_string_lossy()})).unwrap();
+    let mut file = vec![];
+    let job = save_job(&mut s, plan).unwrap();
+    job.write(|_, bytes| {
+        file = bytes.to_vec();
+        Ok(())
+    })
+    .unwrap();
+    let written = vectorcraft_format::load(&file).unwrap();
+    assert_eq!(frame_height(&written, id), in_the_face, "the file has the frame laid out in the fallback");
+    let it = s.doc().unwrap().interaction.as_ref().expect("the preview stays");
+    assert_eq!(it.doc, confirmed, "Cancel goes back to the same drawing");
+}
+
+/// The bytes `document.serialize` gives hold the document on show laid out in the fonts now while a
+/// drag keeps it from being laid out. The drag goes on with the document it had.
+#[test]
+fn a_document_serialized_during_a_drag_is_laid_out_in_the_fonts_now() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Serialized Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    let id = auto_size_type(&mut s, FAMILY);
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.begin_interaction("Move").unwrap();
+    s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    let shown = s.doc().unwrap().doc.clone();
+    let mut other = Session::new();
+    other.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    install(&mut other, FAMILY);
+    let fresh = auto_size_type(&mut other, FAMILY);
+    let in_the_face = frame_height(&other.doc().unwrap().doc, fresh);
+    assert_ne!(frame_height(&shown, id), in_the_face, "the face sets the story in a frame of another height");
+
+    let r = s.execute("document.serialize", &json!({})).unwrap();
+    let bytes = vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap();
+    let written = vectorcraft_format::load(&bytes).unwrap();
+    assert_eq!(frame_height(&written, id), in_the_face, "the bytes have the frame laid out in the fallback");
+    assert!(s.in_interaction());
+    assert!(Arc::ptr_eq(&s.doc().unwrap().doc, &shown), "the document on show was replaced");
+}
+
+/// An export while the Dimension tool waits for its second point writes the document laid out in the
+/// fonts now. The tool goes on with the document it had.
+#[test]
+fn a_document_exported_between_the_clicks_of_a_tool_is_laid_out_in_the_fonts_now() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Exported Sans";
+    let view = ViewInfo::default();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    let id = auto_size_type(&mut s, FAMILY);
+    s.select_tool("dimension", view).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Drag, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 400.0, 400.0), view).unwrap();
+    }
+    let shown = s.doc().unwrap().doc.clone();
+    let mut other = Session::new();
+    other.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    install(&mut other, FAMILY);
+    let fresh = auto_size_type(&mut other, FAMILY);
+    let in_the_face = frame_height(&other.doc().unwrap().doc, fresh);
+    assert_ne!(frame_height(&shown, id), in_the_face, "the face sets the story in a frame of another height");
+
+    let r = s.execute("document.export", &json!({"format": "vectorcraft"})).unwrap();
+    let bytes = vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap();
+    let written = vectorcraft_format::load(&bytes).unwrap();
+    assert_eq!(frame_height(&written, id), in_the_face, "the file has the frame laid out in the fallback");
+    assert!(s.tool_busy(), "the first point still waits for the second");
+    assert!(Arc::ptr_eq(&s.doc().unwrap().doc, &shown), "the open document was replaced");
+
+    // So does an export that stops with a panic.
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.with_layout_now::<()>(|_| panic!("a writer fails"))));
+    assert!(stopped.is_err());
+    assert!(Arc::ptr_eq(&s.doc().unwrap().doc, &shown), "the panic left the laid-out copy open");
+
+    // Export for Screens keeps its settings in the document, and nothing else changes in it.
+    s.execute("document.exportForScreens", &json!({"formats": [{"format": "vectorcraft"}]})).unwrap();
+    let doc = s.doc().unwrap().doc.clone();
+    assert_ne!(doc.export_settings, shown.export_settings, "the settings are kept");
+    assert_eq!(frame_height(&doc, id), frame_height(&shown, id), "the open document was laid out under the tool");
+    assert!(s.tool_busy());
 }
 
 /// The Type tool editing a frame of threaded type hears of the flow the fonts changed: after an

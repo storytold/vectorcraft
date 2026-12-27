@@ -4144,6 +4144,77 @@ mod tests {
         }
     }
 
+    /// A line that runs half of the probe tolerance beside a short edge of the fill is on that side along the
+    /// edge only, whether its middle is beside the edge or not. The edge runs from (210, 0) to (210, 10).
+    #[test]
+    fn a_long_line_beside_a_short_edge_is_on_its_side_along_the_edge_only() {
+        let block = [(200.0, 0.0), (210.0, 0.0), (210.0, 10.0), (200.0, 10.0)];
+        let mut hole = closed_polyline(&[(-900.0, -900.0), (900.0, -900.0), (900.0, 900.0), (-900.0, 900.0)]);
+        hole.extend(closed_polyline(&block).elements().iter().copied());
+        for (name, bp, rule, inside) in [("a block", closed_polyline(&block), FillRule::NonZero, true), ("a hole", hole, FillRule::EvenOdd, false)] {
+            for (from, to) in [(-195.0, 205.0), (-20.0, 380.0)] {
+                for angle in [0.0, 0.3, 2.0] {
+                    let turn = craft_geom::kurbo::Affine::rotate(angle);
+                    let x = 210.0 + 0.5 * crate::stroke_geometry::PROBE_TOL;
+                    let line = turn * Line::new((x, from), (x, to));
+                    let (parts, touches) = crate::stroke_geometry::probe_on_side(line, &(turn * &bp), rule, inside);
+                    let what = format!("{name}, {from} to {to}, {angle}: {parts:?} {touches:?}");
+                    let [part] = parts[..] else { panic!("{what}") };
+                    let ends = [(part.p0, (210.0, 0.0)), (part.p1, (210.0, 10.0))];
+                    assert!(ends.into_iter().all(|(p, at)| p.distance(turn * Point::from(at)) < 0.01), "{what}");
+                    assert!(touches.is_empty(), "{what}");
+                }
+            }
+        }
+    }
+
+    /// An edge shorter than the distance that tells a corner from an edge, just past the start of a long line
+    /// or just before its end, is found with its length.
+    #[test]
+    fn a_short_edge_near_either_probe_end_is_found_along_the_edge() {
+        let edge_end = 0.0005;
+        let gap = 0.0002;
+        let block = closed_polyline(&[(200.0, 0.0), (210.0, 0.0), (210.0, edge_end), (200.0, edge_end)]);
+        let x = 210.0 + 0.5 * crate::stroke_geometry::PROBE_TOL;
+        for (from, to) in [(-gap, 400.0 - gap), (edge_end + gap - 400.0, edge_end + gap)] {
+            let line = Line::new((x, from), (x, to));
+            let (parts, _) = crate::stroke_geometry::probe_on_side(line, &block, FillRule::NonZero, true);
+            let [part] = parts[..] else { panic!("{from} to {to}: {parts:?}") };
+            assert!(part.p0.distance(Point::new(x, 0.0)) < 1e-5, "{from} to {to}: {part:?}");
+            assert!(part.p1.distance(Point::new(x, edge_end)) < 1e-5, "{from} to {to}: {part:?}");
+        }
+    }
+
+    /// A corner of the fill that ends just short of a line is found wherever along the line it is.
+    #[test]
+    fn a_long_line_finds_a_corner_just_short_of_it() {
+        let bp = closed_polyline(&[(210.0, 0.0), (150.0, 40.0), (150.0, -40.0)]);
+        for (past, near) in [(0.5, true), (2.0, false)] {
+            let x = 210.0 + past * crate::stroke_geometry::PROBE_TOL;
+            for (from, to) in [(-200.0, 200.0), (-100.0, 300.0)] {
+                let (parts, touches) = crate::stroke_geometry::probe_on_side(Line::new((x, from), (x, to)), &bp, FillRule::NonZero, true);
+                let found: Vec<Point> = parts.iter().flat_map(|part| [part.p0, part.p1]).chain(touches).collect();
+                assert_eq!(!found.is_empty(), near, "{past}, {from} to {to}: {found:?}");
+                assert!(found.iter().all(|p| p.distance(Point::new(210.0, 0.0)) < 0.01), "{past}, {from} to {to}: {found:?}");
+            }
+        }
+    }
+
+    /// A long line just beside a short edge of the fill misses an open subpath of an inside stroke that it
+    /// crosses far past that edge, and hits one that the stroke paints beside the edge. The line crosses the
+    /// subpath at y = 100, and the body is 20 pt wide on each side of it.
+    #[test]
+    fn a_long_line_beside_a_short_edge_misses_a_stroke_far_past_it() {
+        let st = stroke(40.0, |s| (s.cap, s.align) = (LineCap::Butt, StrokeAlign::Inside));
+        for (bottom, painted) in [(10.0, false), (90.0, true)] {
+            let mut bp = polyline(&[(180.0, 100.0), (230.0, 100.0)]);
+            let block = closed_polyline(&[(200.0, 0.0), (210.0, 0.0), (210.0, bottom), (200.0, bottom)]);
+            bp.extend(block.elements().iter().copied());
+            let x = 210.0 + 0.5 * crate::stroke_geometry::PROBE_TOL;
+            assert_eq!(st.hits_segment(&bp, FillRule::NonZero, Point::new(x, -90.0), Point::new(x, 200.0)), painted, "down to {bottom}");
+        }
+    }
+
     /// A cubic that draws a quadratic curve turns where the quadratic one does.
     #[test]
     fn a_raised_quadratic_turns_where_the_quadratic_does() {
@@ -4200,7 +4271,7 @@ mod tests {
         }
     }
 
-    /// Splitting a line looks at each edge of the fill once, or three times to find where the line only
+    /// Finding the winding along a line looks at each fill edge once, or three times to find where the line only
     /// touches a side, however many edges the line crosses.
     #[test]
     fn a_long_line_is_split_across_many_lines_in_a_few_looks_at_each_edge() {

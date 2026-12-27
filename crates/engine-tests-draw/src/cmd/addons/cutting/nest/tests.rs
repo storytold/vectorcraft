@@ -250,7 +250,7 @@ fn bad_params_are_refused_and_change_nothing() {
     let a = rect(&mut s, 900.0, 0.0, 100.0, 100.0);
     select(&mut s, &[a]);
     let n = steps(&s);
-    let bad: [(Value, &str); 10] = [
+    let bad: [(Value, &str); _] = [
         (json!({"rotate": 1}), "`rotate` must be true or false"),
         (json!({"width": -1}), "`width` must be from 0"),
         (json!({"height": 2e6}), "`height` must be from 0"),

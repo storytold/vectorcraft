@@ -13,6 +13,8 @@
 //! ([`available`]).
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use craft::ui::dialog::{DialogId, dialog_id};
@@ -23,6 +25,7 @@ use vectorcraft_engine::cmd::fileio::ImagePolicies;
 use vectorcraft_engine::cmd::links::{EmbedRead, EmbedShown};
 use vectorcraft_engine::cmd::place::{PlaceRead, QueueRead};
 use vectorcraft_engine::file_access::ScopeHandle;
+use vectorcraft_text::FontWait;
 
 use crate::VectorcraftApp;
 use crate::background::Lane;
@@ -208,6 +211,8 @@ pub struct Pending {
     pub hidden: bool,
     /// [`crate::export_progress::now`] when the read started.
     pub(crate) started: f64,
+    /// The read waits for the installed fonts' first scan.
+    fonts: Arc<AtomicBool>,
     /// What stays alive until this entry is removed ([`Placing::keep_next`]).
     _keep: Option<Box<dyn std::any::Any + Send>>,
     /// The selection its document gets back when the file is not placed ([`Placing::select_on_failure`]).
@@ -302,6 +307,13 @@ pub struct Placing {
     pub(crate) reading: std::sync::Arc<Reading>,
 }
 
+impl Placing {
+    /// Does the paste that runs now take the internal clipboard as it is?
+    pub(crate) fn takes_internal_clipboard(&self) -> bool {
+        self.adopted
+    }
+}
+
 /// Unit tests: how many reads run now and the most that ran at once.
 #[cfg(test)]
 #[derive(Default)]
@@ -342,7 +354,7 @@ impl Reading {
 
 /// Unit tests: waits for the first file read for Place and leaves its result for [`poll`].
 /// A stopped lane leaves a closed result channel.
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn wait(app: &mut VectorcraftApp) {
     let Some(p) = app.placing.pending.first_mut() else { return };
     if p.ready.is_some() {
@@ -573,7 +585,10 @@ fn spawn_labeled(
     // The automation roots in force here are in force there.
     let scope = ScopeHandle::capture();
     let token = CancelToken::new();
-    let done = read_on_lane(app, false, scope.clone(), token.clone(), read);
+    // What is placed keeps the type its import makes: it is set in the installed fonts.
+    let fonts = Arc::<AtomicBool>::default();
+    let wait = FontWait::current().waiting().noting(Arc::clone(&fonts));
+    let done = read_on_lane(app, false, scope.clone(), token.clone(), move || wait.run(read));
     let started = crate::export_progress::now(app);
     let keep = app.placing.keep_next.take();
     let select_on_failure = app.placing.select_on_failure.take();
@@ -592,6 +607,7 @@ fn spawn_labeled(
         token,
         hidden: false,
         started,
+        fonts,
         _keep: keep,
         select_on_failure,
     });
@@ -894,6 +910,7 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
             .place_queue_read(read)
             .map(|r| {
                 crate::place::show_thumbnails(app, &r, asks);
+                crate::place::report_thumbnails(app, &r);
                 None
             })
             .map_err(|e| e.to_string()),
@@ -941,6 +958,11 @@ impl Placed {
     /// The status of `file.place` reply `r`, read right after the place.
     pub(crate) fn of(app: &VectorcraftApp, r: &Value) -> Self {
         Placed { warnings: warnings(r), clip_group: in_clip_group(app, r) }
+    }
+
+    /// A place of art that is no editable clip group, with `warnings`.
+    pub(crate) fn with_warnings(warnings: Vec<String>) -> Self {
+        Placed { warnings, clip_group: false }
     }
 
     /// Show it in the status bar: the first warning, with how many there are, and all of them in the
@@ -1259,6 +1281,7 @@ fn decode_answered(app: &mut VectorcraftApp, question: Question, answer: Value) 
         token: CancelToken::new(),
         hidden: false,
         started,
+        fonts: Arc::default(),
         _keep: None,
         select_on_failure: None,
     };
@@ -1292,6 +1315,14 @@ fn rechecked(app: &mut VectorcraftApp, id: &str, mut params: Value, recheck: Opt
     params
 }
 
+/// Runs paste `id` with the answered `params`: a paste into type goes on in the Type tool.
+fn run_confirmed(app: &mut VectorcraftApp, id: &str, params: Value) -> Result<Value, String> {
+    if id == crate::panels::character::TYPE_PASTE {
+        return crate::panels::character::answered_type_paste(app, &params);
+    }
+    app.run(id, params)
+}
+
 /// Run the command confirmed by the deferred paste's Swatch Conflict or Paste Profile Mismatch
 /// dialog, asking again first when `recheck` finds that the question has changed.
 pub(crate) fn confirm_swatch_paste(
@@ -1307,7 +1338,7 @@ pub(crate) fn confirm_swatch_paste(
             return Err("the deferred paste is no longer available".into());
         }
         let params = rechecked(app, id, params, recheck);
-        return app.run(id, params);
+        return run_confirmed(app, id, params);
     }
     let Some(waiting) = app.placing.swatch_paste.take() else { return app.run(id, params) };
     let Some(index) = app.session.documents().iter().position(|st| st.uid == waiting.doc) else {
@@ -1338,7 +1369,7 @@ pub(crate) fn confirm_swatch_paste(
     // The question checked again with the clipboard and document the paste runs with.
     let params = rechecked(app, id, params, recheck);
     app.placing.adopted = true;
-    let result = app.run(id, params);
+    let result = run_confirmed(app, id, params);
     app.placing.adopted = false;
     // The paste asked again (Swatch Conflict after Paste Profile Mismatch, or the same question
     // about what changed): it stays deferred, in the context it was given in.
@@ -1423,7 +1454,7 @@ pub(crate) fn shown(app: &VectorcraftApp) -> Option<Shown> {
     let more = waiting.len() - 1;
     Some(Shown {
         title: format!("{}…", crate::i18n::msg(&first.label)),
-        step: if first.embed { tl!("Converting colors…") } else { tl!("Reading the file…") }.to_string(),
+        step: if first.embed { tl!("Converting colors…").to_string() } else { crate::opening::reading_step(first.fonts.load(Ordering::Acquire)) },
         fraction: None,
         counts: None,
         queued: (more > 0).then(|| crate::i18n::tn(more as u64, "{n} more file waiting", "{n} more files waiting").to_string()),

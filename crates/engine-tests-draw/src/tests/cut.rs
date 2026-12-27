@@ -283,6 +283,104 @@ fn line_cut_keeps_a_compound_clipping_path_whole() {
     }
 }
 
+/// A blend of path `d` and a triangle far to its right: the key that `d` makes, selected.
+fn blend_key(s: &mut Session, d: &str) -> NodeId {
+    let [key, other] = [d, "M600 100L620 100L620 120Z"].map(|d| id_of(&s.execute("path.create", &json!({"d": d})).unwrap()));
+    s.execute("object.blend.make", &json!({"ids": [key.0, other.0], "steps": 1})).unwrap();
+    select(s, &[key]);
+    key
+}
+
+/// The areas of the contours of `id`, sorted.
+fn contour_areas(s: &Session, id: NodeId) -> Vec<f64> {
+    let mut areas: Vec<f64> = geometry(s, id).0.subpaths.iter().map(|sp| sp.area().abs()).collect();
+    areas.sort_by(f64::total_cmp);
+    areas
+}
+
+/// Line Cut and Rectangle Cut leave the pieces of earlier cuts in a key of a blend apart.
+#[test]
+fn later_cuts_keep_the_pieces_of_a_blend_key_apart() {
+    let line = |x: i32| ("path.lineCut", json!({"from": [x, 0], "to": [x, 10]}));
+    let knife = ("path.knife", json!({"points": [[130, 90], [130, 210]]}));
+    // Cuts out the rectangle from (140, 150) to (160, 180).
+    let loop_cut = ("path.knife", json!({"points": [[90, 150], [160, 150], [160, 180], [140, 180], [140, 120]]}));
+    let crop = ("path.rectCut", json!({"rect": [110, 110, 60, 60]}));
+    let left_part = ("path.rectCut", json!({"rect": [90, 90, 40, 120]}));
+    let square = "M100 100H200V200H100Z";
+    let reversed = "M100 100V200H200V100Z";
+    for (d, cuts, want) in [
+        (square, vec![knife.clone(), line(170)], vec![3000.0, 3000.0, 4000.0]),
+        (square, vec![line(130), line(170)], vec![3000.0, 3000.0, 4000.0]),
+        (square, vec![line(130), crop], vec![1200.0, 2400.0]),
+        (square, vec![knife, left_part], vec![3000.0]),
+        // The piece cut out, the hole it leaves in the middle strip, and the three strips.
+        (reversed, vec![loop_cut, line(120), line(170)], vec![600.0, 600.0, 2000.0, 3000.0, 5000.0]),
+    ] {
+        let mut s = session();
+        let key = blend_key(&mut s, d);
+        for (command, params) in &cuts {
+            s.execute(command, params).unwrap();
+        }
+        let areas = contour_areas(&s, key);
+        assert_eq!(areas.len(), want.len(), "{cuts:?}: {areas:?}");
+        for (got, want) in areas.iter().zip(&want) {
+            assert!((got - want).abs() < 1e-3, "{cuts:?}: {areas:?}");
+        }
+    }
+}
+
+/// A line along the edge that two pieces of a key share splits neither of them.
+#[test]
+fn line_cut_along_an_earlier_cut_changes_nothing() {
+    // Upright, and at an angle, where the ends of the shared edge are rounded.
+    for cut in [json!({"from": [130, 0], "to": [130, 10]}), json!({"from": [90, 95], "to": [207, 211]})] {
+        let mut s = session();
+        let key = blend_key(&mut s, "M100 100H200V200H100Z");
+        s.execute("path.lineCut", &cut).unwrap();
+        let (before, undo) = (geometry(&s, key), undo_depth(&s));
+        assert_eq!(before.0.subpaths.len(), 2, "{cut}");
+        let out = s.execute("path.lineCut", &cut).unwrap();
+        assert!(ids(&out).is_empty(), "{cut}: {out}");
+        assert_eq!((geometry(&s, key), undo_depth(&s)), (before, undo), "{cut}");
+    }
+}
+
+/// Mirror & Cut joins the kept half and its reflection into one shape, so it unites the pieces of an earlier cut.
+#[test]
+fn mirror_cut_joins_the_pieces_of_a_blend_key() {
+    let mut s = session();
+    let key = blend_key(&mut s, "M100 100H200V200H100Z");
+    s.execute("path.lineCut", &json!({"from": [130, 0], "to": [130, 10]})).unwrap();
+    s.execute("path.mirrorCut", &json!({"axis": "vertical", "from": [150, 0]})).unwrap();
+    let areas = contour_areas(&s, key);
+    assert!(areas.len() == 1 && (areas[0] - 10_000.0).abs() < 1e-3, "{areas:?}");
+}
+
+/// The pieces of a compound clipping path stay apart through a second Line Cut and a Rectangle Cut.
+#[test]
+fn later_cuts_keep_the_pieces_of_a_compound_clipping_path_apart() {
+    let mut s = session();
+    let art = rect(&mut s, 0.0, 0.0, 300.0, 300.0);
+    let sides = [50.0, 160.0].map(|x| rect(&mut s, x, 50.0, 90.0, 200.0));
+    select(&mut s, &sides);
+    let mask = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    select(&mut s, &[art, mask]);
+    let group = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    for (command, params, want) in [
+        ("path.lineCut", json!({"from": [0, 150], "to": [300, 150]}), [100.0; 4].to_vec()),
+        ("path.lineCut", json!({"from": [0, 100], "to": [300, 100]}), vec![50.0, 50.0, 50.0, 50.0, 100.0, 100.0]),
+        ("path.rectCut", json!({"rect": [0, 0, 300, 200]}), vec![50.0; 6]),
+    ] {
+        select(&mut s, &[group]);
+        s.execute(command, &params).unwrap();
+        // Every piece is 90 pt wide.
+        let heights: Vec<f64> = contour_areas(&s, mask).iter().map(|area| area / 90.0).collect();
+        assert_eq!(heights.len(), want.len(), "{command}: {heights:?}");
+        assert!(heights.iter().zip(&want).all(|(got, want)| (got - want).abs() < 1e-3), "{command}: {heights:?}");
+    }
+}
+
 #[test]
 fn cut_commands_need_paths() {
     let mut s = session();

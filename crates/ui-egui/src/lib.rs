@@ -36,17 +36,20 @@ pub mod addons;
 /// the ArtCraft Launcher's switch (desktop).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod agents;
+pub mod ai_enlarge;
 /// Apple events from other programs, for the macOS app (AppleScript).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod apple_events;
 pub mod application_frame;
 pub mod artcraft_account;
+pub mod artcraft_generate;
 pub mod autosave;
 pub mod background;
 mod brand;
 pub mod canvas;
 mod caught;
 pub mod chrome;
+mod closed_docs;
 pub mod community;
 pub mod control;
 pub mod credits;
@@ -75,6 +78,7 @@ pub mod hang_beacon;
 pub mod i18n;
 pub mod icon_data;
 pub mod icons;
+mod ink_retry;
 pub mod io;
 pub mod keymap;
 pub mod language_packs;
@@ -126,14 +130,37 @@ pub mod updates_ui;
 pub mod workspaces;
 
 #[cfg(test)]
-use tests::{
-    background as tests_background, folder as tests_folder, labels as tests_labels, picks as tests_picks, removeanchors as tests_removeanchors,
-    svg as tests_svg, synthetic as tests_synthetic, sysclip as tests_sysclip,
-};
+use testing::control_bar as tests_removeanchors;
 #[cfg(test)]
-mod testing;
+use tests::{
+    background as tests_background, folder as tests_folder, labels as tests_labels, picks as tests_picks, svg as tests_svg,
+    synthetic as tests_synthetic, sysclip as tests_sysclip,
+};
+/// What the interface's tests drive it with. It is part of this crate only in its own tests and with the feature
+/// `testing`, which only dev-dependencies turn on.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub mod testing;
 #[cfg(test)]
 mod tests;
+
+/// Whether a test runs the interface: one of this crate, or one of the crates that hold its other tests.
+#[cfg(test)]
+const fn under_test() -> bool {
+    true
+}
+
+/// [`under_test`] in a build with the feature `testing`, which the app can be in too: a workspace's tests build both.
+#[cfg(all(not(test), feature = "testing"))]
+fn under_test() -> bool {
+    testing::in_test_crate()
+}
+
+/// [`under_test`] in every other build: no.
+#[cfg(not(any(test, feature = "testing")))]
+const fn under_test() -> bool {
+    false
+}
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Receiver;
@@ -155,7 +182,7 @@ mod caches;
 mod services;
 
 pub use app::MAX_RECENT_FONTS;
-pub use caches::{CacheKey, CanvasCache, LivePaintGapsCache, Perf, PlacedKey, PrintTilingCache, SliceCache, SliceKey, SliceReach};
+pub use caches::{CacheKey, CanvasCache, LivePaintGapsCache, MetricGuidesCache, Perf, PlacedKey, PrintTilingCache, SliceCache, SliceKey, SliceReach};
 pub use canvas::InvertTriangles;
 #[cfg(test)]
 pub(crate) use services::browsable_url;
@@ -291,6 +318,9 @@ pub struct VectorcraftApp {
     /// Set by [`Self::font_watch`] when it found fonts installed or removed, until the documents' fonts are scanned
     /// again for them.
     pub(crate) fonts_changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// When to scan the installed fonts again after a first scan that failed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) scan_retry: app::fonts::ScanRetry,
     /// The font menu whose live preview the canvas shows, while one does.
     pub(crate) font_preview_owner: Option<font_menu::FontPreviewOwner>,
     /// Saves and exports running in the background (Preferences → File Handling).
@@ -303,12 +333,16 @@ pub struct VectorcraftApp {
     pub placing: placing::Placing,
     /// Image Traces running off the UI thread ([`trace_runs`]).
     pub trace_runs: trace_runs::TraceRuns,
+    /// What Image Trace enlarges small pictures with ([`ai_enlarge`]).
+    pub(crate) ai_enlarge: ai_enlarge::Runtime,
     /// The Concept to Vector panel's settings and its run off the UI thread ([`panels::concept_vector`]).
     pub concept_runs: panels::concept_vector::ConceptRuns,
     /// Retype's search of the installed fonts, off the UI thread ([`retype_runs`]).
     pub retype_runs: retype_runs::RetypeRuns,
     /// The fonts next to documents being read off the UI thread ([`dialogs::missing_fonts`]).
     pub(crate) document_fonts: Vec<dialogs::missing_fonts::Reading>,
+    /// The placed files being read off the UI thread for Separations Preview ([`panels::separations::reads`]).
+    pub(crate) plate_reads: panels::separations::reads::PlateReads,
     /// The Retype panel's scan mode on the canvas ([`panels::retype::scan`]).
     pub(crate) retype_scan: panels::retype::scan::Scan,
     /// Language packs: the Preferences page's and the missing-pack bar's state ([`language_packs`]). The web has none.
@@ -317,6 +351,9 @@ pub struct VectorcraftApp {
     /// The ArtCraft account's page in Preferences ([`artcraft_account`]). The web has none.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) artcraft_account: artcraft_account::Runtime,
+    /// The Generate Image panel ([`artcraft_generate`]). The web has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) artcraft_generate: artcraft_generate::Runtime,
     /// The font list and the font download running ([`font_downloads`]). The web has none.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) font_downloads: font_downloads::Runtime,
@@ -336,6 +373,8 @@ pub struct VectorcraftApp {
     pub(crate) closing: Option<unsaved::Closing>,
     /// The closes put off until files being written in the background are done.
     pub(crate) close_waits: unsaved::Waiting,
+    /// What File › Reopen Closed Document needs beside the documents the session keeps.
+    pub(crate) closed_docs: closed_docs::ClosedDocs,
     /// The Preferences window, while it is open.
     pub(crate) prefs: Option<Box<prefs_dialog::PrefsWindow>>,
     /// The preferences the interface last applied, to apply only what changed.
@@ -347,7 +386,7 @@ pub struct VectorcraftApp {
     /// The bindings the active shortcut set changes, as the key stage takes them: rebuilt from
     /// [`UiState::shortcut_sets`] when the set changes.
     pub(crate) shortcut_overrides: Arc<craft::keymap::Overrides>,
-    /// The set Keyboard Shortcuts last migrated its Zoom In primary for, so a repaint does not repeat it.
+    /// The set Keyboard Shortcuts last migrated to the newer defaults, so a repaint does not repeat it.
     pub(crate) shortcuts_pinned: Option<String>,
     /// Messages waiting for the dialog that shows them.
     pub(crate) told: dialogs::host::Told,
@@ -475,19 +514,24 @@ pub struct VectorcraftApp {
     /// A test's clock for [`Self::tick`] and the progress window's delay, replacing the monotonic
     /// clock so idle scheduling can be driven one simulated frame at a time (production always
     /// leaves this `None`).
-    #[cfg(test)]
-    pub(crate) now_override: Option<f64>,
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub now_override: Option<f64>,
     /// The instant `now_override`'s zero stands for, so [`Self::instant`] reads the same test clock
     /// as an [`craft::ui::runtime::motion::Instant`].
-    #[cfg(test)]
-    pub(crate) clock_origin: craft::ui::runtime::motion::Instant,
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub clock_origin: craft::ui::runtime::motion::Instant,
     /// An error the next tool choice returns before the engine sees it ([`Self::try_select_tool`]),
     /// so tests can drive a failed switch (production has no such field).
-    #[cfg(test)]
-    pub(crate) fail_next_tool_choice: Option<String>,
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fail_next_tool_choice: Option<String>,
     /// The single-key tool shortcuts held down, the last held last, and the tool each goes back to
     /// when it is let go ([`shortcuts::HeldTool`]).
     pub(crate) held_tool: Vec<shortcuts::HeldTool>,
+    /// The settings that held keys invert, with the value each goes back to ([`shortcuts::switches`]).
+    pub(crate) held_switches: shortcuts::switches::HeldSwitches,
 }
 
 impl VectorcraftApp {

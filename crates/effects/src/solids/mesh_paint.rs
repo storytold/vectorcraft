@@ -3,9 +3,10 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Point, Rect};
+use craft_geom::{PathData, Point, Rect};
 use vectorcraft_doc::color::{BlendMode, ContourGradient, GradientKind, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Node, NodeId, NodeKind, TextObject};
+use vectorcraft_three_d::Mesh;
 
 use super::{Profile, is_container};
 use crate::reshape::is_similarity;
@@ -55,19 +56,25 @@ fn layout_bounds(t: &TextObject) -> Rect {
 /// when that is painted, the box of the path; and of its characters a box of the size of the layout,
 /// whichever way the type is turned.
 pub(super) fn type_box(n: &Node, t: &TextObject) -> Rect {
-    if n.appearance.items.iter().any(crate::paints) {
-        return layout_bounds(t);
-    }
-    let frame = n.type_path_shape().filter(|frame| frame.appearance.items.iter().any(crate::paints));
-    if let Some(b) = frame.and_then(|frame| frame.path_data()?.bounds()) {
+    if let Some(b) = type_frame(n).and_then(|frame| frame.bounds()) {
         return b;
     }
-    if !is_similarity(t.xf) {
+    if n.appearance.items.iter().any(crate::paints) || !is_similarity(t.xf) {
         return layout_bounds(t);
     }
     let b = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds;
     let scale = t.xf.determinant().abs().sqrt();
     Rect::from_center_size(t.xf * b.center(), (b.width() * scale, b.height() * scale))
+}
+
+/// The type path of type `n` when it gives the solids their paint ([`super::solid_paints`]): it is
+/// painted, and the object has no paint of its own.
+pub(super) fn type_frame(n: &Node) -> Option<PathData> {
+    if n.appearance.items.iter().any(crate::paints) {
+        return None;
+    }
+    let frame = n.type_path_shape().filter(|frame| frame.appearance.items.iter().any(crate::paints))?;
+    frame.path_data().filter(|path| path.bounds().is_some()).cloned()
 }
 
 /// Is `paint` a freeform gradient, whose points spread by the size of the box it paints?
@@ -153,11 +160,13 @@ pub(super) fn traced(item: &AppearanceItem, shape: &Profile) -> Option<Arc<Node>
     let mut item = item.clone();
     match &mut item {
         AppearanceItem::Fill(f) => {
-            (f.opacity, f.blend, f.visible, f.overprint) = (1.0, BlendMode::Normal, true, false);
+            (f.opacity, f.blend, f.visible) = (1.0, BlendMode::Normal, true);
+            (f.overprint, f.darkened) = (false, false);
             f.effects.clear();
         }
         AppearanceItem::Stroke(s) => {
-            (s.opacity, s.blend, s.visible, s.overprint) = (1.0, BlendMode::Normal, true, false);
+            (s.opacity, s.blend, s.visible) = (1.0, BlendMode::Normal, true);
+            (s.overprint, s.darkened) = (false, false);
             s.effects.clear();
             s.brush = None;
         }
@@ -213,6 +222,10 @@ pub struct MeshPaint {
     /// across a stroke: a path with one opaque fill or stroke. The solid takes the colors that this
     /// art draws.
     pub traced: Option<Arc<Node>>,
+    /// The area of the art that the paint covers, as an opaque path, on a side that shows its graphics
+    /// laid out flat ([`super::MeshGraphics::unrolled`]). `None` for other meshes, and with
+    /// [`Self::traced`] art, which has the outline itself.
+    pub area: Option<Arc<Node>>,
     /// One for each position of the mesh.
     pub art: Vec<Point>,
     /// The opacity of the fill or stroke, without the gradient's own or the object's.
@@ -222,18 +235,21 @@ pub struct MeshPaint {
 }
 
 impl MeshPaint {
-    /// The paint of `item`, a fill or stroke of `shape`, at `opacity`, for a mesh whose corners show
-    /// `art`. `traced` is the art whose outline its gradient follows ([`Self::outline_art`]). `None`
-    /// for a solid color, a gradient without stops, a gradient that follows an outline without such
-    /// art, a paint without a place after the effects before the 3D effect
-    /// ([`Profile::in_one_color`]), and art without bounds: those solids take one color
-    /// ([`super::SolidMesh::color`]).
+    /// The paint of `item`, a fill or stroke of `shape`, at `opacity`, for `mesh`. `art` gives the point
+    /// of the art that each corner of a mesh of the solid shows. `traced` is the art whose outline its
+    /// gradient follows ([`Self::outline_art`]). `None` for a solid color, a gradient without stops, a
+    /// gradient that follows an outline without such art, a paint without a place after the effects
+    /// before the 3D effect ([`Profile::in_one_color`]), and art without bounds: those solids take one
+    /// color ([`super::SolidMesh::color`]). `area` caches the paint's outline across the unrolled meshes
+    /// of this item.
     pub(crate) fn of(
         item: &AppearanceItem,
         shape: &Profile,
         traced: Option<&Arc<Node>>,
+        area: Option<&mut Option<Arc<Node>>>,
         opacity: f32,
-        art: impl FnOnce() -> Vec<Point>,
+        mesh: &Mesh,
+        art: impl Fn(&Mesh) -> Vec<Point>,
     ) -> Option<Self> {
         if shape.in_one_color().takes(item.paint()) {
             return None;
@@ -256,7 +272,8 @@ impl MeshPaint {
             }
             _ => return None,
         };
-        Some(Self { paint, fit, traced: traced.cloned(), art: art(), opacity, object: 1.0 })
+        let area = area.filter(|_| traced.is_none()).map(|area| area.get_or_insert_with(|| super::paint_area(shape, item)).clone());
+        Some(Self { paint, fit, traced: traced.cloned(), area, art: art(mesh), opacity, object: 1.0 })
     }
 
     /// The art whose outline the gradient of `item`, a fill or stroke of `shape`, follows

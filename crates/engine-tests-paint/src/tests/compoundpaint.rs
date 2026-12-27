@@ -969,10 +969,119 @@ fn expanding_a_compound_whose_copies_carry_a_shadow_keeps_its_hidden_paint() {
     }
 }
 
-/// Expand Brush Strokes on such a shape with a hidden fill is refused, and leaves it as it was, when
-/// the copies stop at the effects budget.
+/// Expand Brush Strokes on such a shape whose fills have geometry effects of their own, one fill
+/// hidden, keeps both in each copy with those effects, on the copy's own geometry.
 #[test]
-fn hidden_paint_on_copies_past_the_budget_refuses_expanding() {
+fn expanding_a_compound_whose_copies_carry_a_shadow_keeps_its_fills_geometry_effects() {
+    use vectorcraft_doc::AppearanceItem;
+    let (mut s, shape, _, _) = compound_with_unused_paint("object.compoundShape.make");
+    run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [shape.0]}));
+    for (effect, params) in [("stylize.dropShadow", json!({"x": 5, "y": 40, "blur": 0})), ("distort.transform", json!({"moveH": 90, "copies": 1}))] {
+        run(&mut s, "effect.apply", json!({"effect": effect, "params": params, "ids": [shape.0], "item": null}));
+    }
+    let fills = s
+        .edit("Offset fills", |d, _| {
+            let ap = &mut d.node_mut(shape).unwrap().appearance;
+            let fill = |visible: bool, offset: i32| {
+                let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+                fill.visible = visible;
+                fill.effects = vec![vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: json!({"offset": offset}), visible: true }];
+                AppearanceItem::Fill(fill)
+            };
+            let fills = [fill(true, 5), fill(false, 8)];
+            // Both fills, then the visible brushed stroke.
+            let at = ap.items.iter().position(|item| matches!(item, AppearanceItem::Stroke(_))).unwrap();
+            ap.items.splice(..at, fills.iter().cloned());
+            Ok(fills)
+        })
+        .unwrap();
+    let area = s.doc().unwrap().doc.node(shape).unwrap().geometric_bounds().unwrap();
+    let out = run(&mut s, "object.expandBrush", json!({"ids": [shape.0]}));
+    let copies = s.doc().unwrap().doc.node(NodeId(out["ids"][0].as_u64().unwrap())).unwrap().children().unwrap();
+    assert_eq!(copies.len(), 2);
+    // The last copy is lowest and the original on top.
+    for (copy, moved) in copies.iter().zip([90.0, 0.0]) {
+        assert_eq!(copy.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["stylize.dropShadow"]);
+        let [painted, hidden, _] = copy.children().unwrap().as_slice() else {
+            panic!("both fills and the brush art: {:?}", copy.children().unwrap().len())
+        };
+        for (kept, row) in [painted, hidden].into_iter().zip(&fills) {
+            assert_eq!(kept.appearance.items, std::slice::from_ref(row), "the fill keeps its offset");
+            let bounds = kept.path_data().unwrap().bounds().unwrap();
+            assert!((bounds.x0 - area.x0 - moved).abs() < 0.01 && (bounds.x1 - area.x1 - moved).abs() < 0.01, "{bounds:?} for {area:?}");
+        }
+    }
+}
+
+/// Expand Brush Strokes on such a shape whose fills have a Transform effect with Random on, one fill
+/// hidden: each copy holds the art that the visible fill draws there, with no random effect left for
+/// the new objects' ids to change, and the document draws as before. The hidden fill keeps its
+/// effect. With an effect of a missing plug-in on the visible fill too, the command is refused.
+#[test]
+fn expanding_a_compound_whose_copies_carry_a_shadow_keeps_where_random_put_its_fills() {
+    use vectorcraft_doc::AppearanceItem;
+    let (mut s, shape, _, loose) = compound_with_unused_paint("object.compoundShape.make");
+    run(&mut s, "edit.clear", json!({"ids": [loose.0]}));
+    run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [shape.0]}));
+    let shadow = json!({"x": 5, "y": 40, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+    for (effect, params) in [("stylize.dropShadow", shadow), ("distort.transform", json!({"moveH": 90, "copies": 1}))] {
+        run(&mut s, "effect.apply", json!({"effect": effect, "params": params, "ids": [shape.0], "item": null}));
+    }
+    s.edit("Random fills", |d, _| {
+        let ap = &mut d.node_mut(shape).unwrap().appearance;
+        let fill = |visible: bool| {
+            let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+            fill.visible = visible;
+            let params = json!({"moveH": 40, "random": true});
+            fill.effects = vec![vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true }];
+            AppearanceItem::Fill(fill)
+        };
+        let at = ap.items.iter().position(|item| matches!(item, AppearanceItem::Stroke(_))).unwrap();
+        ap.items.splice(..at, [fill(true), fill(false)]);
+        Ok(())
+    })
+    .unwrap();
+    let render = |s: &Session| {
+        let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+        vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 200, 100, craft_geom::Affine::IDENTITY, &opts)
+    };
+    let missing = vectorcraft_doc::Effect { id: "plugin.test.notinstalled".into(), params: json!({}), visible: true };
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.node_mut(shape).unwrap().appearance.items[0].effects_mut().push(missing);
+    let kept = s.doc().unwrap().doc.clone();
+    let e = s.execute("object.expandBrush", &json!({"ids": [shape.0]})).unwrap_err().to_string();
+    assert!(e.contains("random Transform effect"), "{e}");
+    assert_eq!(s.doc().unwrap().doc, kept);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.node_mut(shape).unwrap().appearance.items[0].effects_mut().pop();
+
+    let before = render(&s);
+    let out = run(&mut s, "object.expandBrush", json!({"ids": [shape.0]}));
+    let copies = s.doc().unwrap().doc.node(NodeId(out["ids"][0].as_u64().unwrap())).unwrap().children().unwrap();
+    assert_eq!(copies.len(), 2);
+    let random = |n: &vectorcraft_doc::Node| {
+        let mut count = 0;
+        n.walk(&mut |m| count += m.appearance.items.iter().flat_map(|item| item.effects()).filter(|e| e.id == "distort.transform").count());
+        count
+    };
+    for copy in copies {
+        let [painted, hidden, _] = copy.children().unwrap().as_slice() else {
+            panic!("both fills and the brush art: {:?}", copy.children().unwrap().len())
+        };
+        assert_eq!(random(painted), 0, "the visible fill is the art it draws");
+        assert_eq!(random(hidden), 1, "the hidden fill keeps its effect");
+        assert!(!hidden.appearance.items.iter().any(AppearanceItem::visible));
+    }
+    let after = render(&s);
+    let far = before.pixels.iter().zip(after.pixels.iter()).filter(|(a, b)| a.abs_diff(**b) > 64).count();
+    assert_eq!(far, 0, "the expanded copies draw as the shape did");
+}
+
+/// Expand Brush Strokes on such a shape is refused, and leaves it as it was, when the copies stop at
+/// the effects budget: the groups that replace the shape would hold fewer copies than it asks for.
+/// A hidden fill makes no difference to that.
+#[test]
+fn copies_past_the_budget_refuse_expanding_a_compound_that_carries_a_shadow() {
     let (mut s, shape, [a, _], _) = compound_with_unused_paint("object.compoundShape.make");
     run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [shape.0]}));
     for (effect, params) in [("stylize.dropShadow", json!({"x": 5, "y": 40, "blur": 0})), ("distort.transform", json!({"moveH": 1, "copies": 1000}))]
@@ -989,16 +1098,136 @@ fn hidden_paint_on_copies_past_the_budget_refuses_expanding() {
         .collect();
     let NodeKind::Path { path, .. } = &mut d.node_mut(a).unwrap().kind else { panic!("a rectangle") };
     *path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true));
-    let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
-    fill.visible = false;
-    d.node_mut(shape).unwrap().appearance.items.insert(0, vectorcraft_doc::AppearanceItem::Fill(fill));
-    let drawn = vectorcraft_render::effects::evaluate_container(Some(d), d.node(shape).unwrap()).unwrap();
-    assert!(drawn.children().unwrap().len() < 1001, "the budget stops the copies");
-    let (before, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
-    let e = s.execute("object.expandBrush", &json!({"ids": [shape.0]})).unwrap_err().to_string();
-    assert!(e.contains("hidden fills and strokes"), "{e}");
-    assert_eq!(s.doc().unwrap().doc, before);
-    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+    for hidden in [false, true] {
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        if hidden {
+            let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+            fill.visible = false;
+            d.node_mut(shape).unwrap().appearance.items.insert(0, vectorcraft_doc::AppearanceItem::Fill(fill));
+        }
+        let drawn = vectorcraft_render::effects::evaluate_container(Some(d), d.node(shape).unwrap()).unwrap();
+        assert!(drawn.children().unwrap().len() < 1001, "the budget stops the copies");
+        let (before, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+        let e = s.execute("object.expandBrush", &json!({"ids": [shape.0]})).unwrap_err().to_string();
+        assert!(e.contains("make fewer copies"), "hidden fill {hidden}: {e}");
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+    }
+    // A brushed stroke that draws nothing leaves the shape editable, and its Transform effect still
+    // asks for every copy.
+    let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(shape).unwrap();
+    n.appearance.stroke_mut().unwrap().paint = Paint::None;
+    let effects = n.appearance.effects.clone();
+    let out = run(&mut s, "object.expandBrush", json!({"ids": [shape.0]}));
+    let group = s.doc().unwrap().doc.node(NodeId(out["ids"][0].as_u64().unwrap())).unwrap();
+    let [kept] = group.children().unwrap().as_slice() else { panic!("the group holds the shape alone") };
+    assert!(kept.is_compound_shape());
+    assert_eq!(kept.appearance.effects, effects);
+}
+
+/// Expand Brush Strokes on such a shape with a hidden fill is refused, and leaves it as it was, when
+/// the copies stop at the effects budget: for its hidden fill when all the copies fit without it, and
+/// for its effects when they do not.
+#[test]
+fn hidden_paint_on_copies_past_the_budget_refuses_expanding() {
+    // The shape and each copy hold the area, the fill and the brushed stroke, about 4,000 anchors each: 149
+    // copies stay within the 2 million anchors of the budget, and the hidden fill's fourth path passes it.
+    for (copies, fit, refused) in [(149, true, "hidden fills and strokes"), (1000, false, "a geometry effect on the compound shape")] {
+        let (mut s, shape, [a, _], _) = compound_with_unused_paint("object.compoundShape.make");
+        run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [shape.0]}));
+        for (effect, params) in
+            [("stylize.dropShadow", json!({"x": 5, "y": 40, "blur": 0})), ("distort.transform", json!({"moveH": 1, "copies": copies}))]
+        {
+            run(&mut s, "effect.apply", json!({"effect": effect, "params": params, "ids": [shape.0], "item": null}));
+        }
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        // A star of 4,000 corners about 3 pt apart around the other member.
+        let points: Vec<craft_geom::Point> = (0..4000)
+            .map(|k| {
+                let radius = if k % 2 == 0 { 2000.0 } else { 1900.0 };
+                craft_geom::Point::new(20.0, 20.0) + craft_geom::Vec2::from_angle(f64::from(k) * std::f64::consts::TAU / 4000.0) * radius
+            })
+            .collect();
+        let NodeKind::Path { path, .. } = &mut d.node_mut(a).unwrap().kind else { panic!("a rectangle") };
+        *path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true));
+        let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+        fill.visible = false;
+        d.node_mut(shape).unwrap().appearance.items.insert(0, vectorcraft_doc::AppearanceItem::Fill(fill));
+        let drawn = vectorcraft_render::effects::evaluate_container(Some(d), d.node(shape).unwrap()).unwrap();
+        let made = drawn.children().unwrap().len();
+        assert!(made <= copies + 1 && (made == copies + 1) == fit, "{copies}: {made} fit the budget without the hidden fill");
+        let (before, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+        let e = s.execute("object.expandBrush", &json!({"ids": [shape.0]})).unwrap_err().to_string();
+        assert!(e.contains(refused), "{copies}: {e}");
+        assert_eq!(s.doc().unwrap().doc, before, "{copies}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{copies}");
+    }
+}
+
+/// Expand Brush Strokes on a compound shape with a live-effect plug-in that is not installed, on the
+/// shape beside a shadow that its copies carry, on the shape alone or on a member, is refused and
+/// leaves the shape as it was: the brush art would be made without the effect. With the effect hidden
+/// the shape expands. With a brushed stroke at an opacity of 0, which draws nothing, the shape expands
+/// too: it stays editable with the effect, beside art at that opacity unless its copies carry a shadow.
+#[test]
+fn expanding_a_compound_refuses_brush_art_without_an_effect_that_did_not_run() {
+    use vectorcraft_doc::{Effect, Node};
+
+    const MISSING: &str = "plugin.test.engine.notinstalled";
+    fn holds(n: &Node) -> bool {
+        n.appearance.effects.iter().any(|e| e.id == MISSING && e.visible) || n.children().into_iter().flatten().any(|c| holds(c))
+    }
+    fn brushed(n: &Node) -> bool {
+        vectorcraft_brush::has_brush(n) || n.children().into_iter().flatten().any(|c| brushed(c))
+    }
+    for place in ["beside copies with a shadow", "on the shape", "on a member"] {
+        let (mut s, shape, [member, _], loose) = compound_with_unused_paint("object.compoundShape.make");
+        run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [shape.0, loose.0]}));
+        let owner = if place == "on a member" { member } else { shape };
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        d.node_mut(owner).unwrap().appearance.effects.push(Effect { id: MISSING.into(), params: json!({}), visible: true });
+        if place == "beside copies with a shadow" {
+            for (effect, params) in
+                [("stylize.dropShadow", json!({"x": 5, "y": 40, "blur": 0})), ("distort.transform", json!({"moveH": 90, "copies": 1}))]
+            {
+                run(&mut s, "effect.apply", json!({"effect": effect, "params": params, "ids": [shape.0], "item": null}));
+            }
+            assert!(vectorcraft_render::effects::copies_carry_raster(s.doc().unwrap().doc.node(shape).unwrap()), "{place}");
+        }
+        // The loose rectangle can expand, and is listed first: it stays as it was too.
+        let (before, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+        let selected = s.doc().unwrap().selection.objects.clone();
+        let e = s.execute("object.expandBrush", &json!({"ids": [loose.0, shape.0]})).unwrap_err().to_string();
+        assert!(e.contains("could not be applied in full"), "{place}: {e}");
+        assert_eq!(s.doc().unwrap().doc, before, "{place}");
+        assert_eq!(s.doc().unwrap().selection.objects, selected, "{place}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{place}");
+
+        for silent in [false, true] {
+            let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            if silent {
+                d.node_mut(shape).unwrap().appearance.stroke_mut().unwrap().opacity = 0.0;
+            } else {
+                d.node_mut(owner).unwrap().appearance.effects.iter_mut().find(|e| e.id == MISSING).unwrap().visible = false;
+            }
+            let out = run(&mut s, "object.expandBrush", json!({"ids": [shape.0]}));
+            let group = s.doc().unwrap().doc.node(NodeId(out["ids"][0].as_u64().unwrap())).unwrap();
+            assert!(!brushed(group), "{place}, silent: {silent}");
+            if silent {
+                let (shapes, art): (Vec<&Node>, Vec<&Node>) =
+                    group.children().unwrap().iter().map(AsRef::as_ref).partition(|c| c.is_compound_shape());
+                assert!(shapes.len() == 1 && holds(shapes[0]), "{place}: the editable shape keeps the effect");
+                // The stroke on copies that carry the shadow leaves no art.
+                assert_eq!(art.is_empty(), place == "beside copies with a shadow", "{place}");
+                assert!(art.iter().all(|c| c.opacity <= 0.0), "{place}: the art of the stroke stays at its opacity of 0");
+            } else {
+                // The group itself, or the first of its copies.
+                let art: &Node = if place == "beside copies with a shadow" { &group.children().unwrap()[0] } else { group };
+                assert_eq!(art.children().unwrap().len(), 2, "{place}: the fill and the brush art");
+            }
+            s.doc_mut().unwrap().doc = before.clone();
+        }
+    }
 }
 
 /// Expand Brush Strokes on a compound shape whose copies do not carry a shadow of their own makes the
@@ -1095,7 +1324,7 @@ fn expanding_a_silent_brush_keeps_the_effects_that_a_compounds_copies_carry() {
     use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Scatter};
     use vectorcraft_doc::Appearance;
 
-    for silent in ["width", "paint", "opacity", "no art", "unpainted art"] {
+    for silent in ["width", "paint", "opacity", "no art", "art at 0% opacity", "unpainted art"] {
         let (mut s, shape, _, _) = compound_with_unused_paint("object.compoundShape.make");
         run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [shape.0]}));
         for (effect, params) in
@@ -1122,6 +1351,13 @@ fn expanding_a_silent_brush_keeps_the_effects_that_a_compounds_copies_carry() {
                     }
                     "no art" => {
                         let art = vectorcraft_doc::Node::path(NodeId(0), craft_geom::PathData::new(vec![]), black);
+                        Some(BrushKind::Scatter(Scatter { art, ..Default::default() }))
+                    }
+                    "art at 0% opacity" => {
+                        let tile = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 5.0, 5.0));
+                        let dot = vectorcraft_doc::Node::path(NodeId(0), tile, black);
+                        let mut art = vectorcraft_doc::Node::group(NodeId(0), vec![std::sync::Arc::new(dot)]);
+                        art.opacity = 0.0;
                         Some(BrushKind::Scatter(Scatter { art, ..Default::default() }))
                     }
                     _ => {

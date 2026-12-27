@@ -594,7 +594,8 @@ fn stop_reach_matches_scanning_the_stops() {
         let reach = StopReach::new(&g.stops);
         for t in (-4..=44).map(|k| k as f32 / 40.0).chain([f32::NAN, f32::INFINITY, f32::NEG_INFINITY]) {
             // Compared as printed: a NaN offset mixes NaN colours, which are equal only so.
-            let (got, want) = (reach.sample_with(&g.stops, t, &Color::lerp_keep_model), g.sample_with(t, Color::lerp_keep_model));
+            let (got, want) =
+                (reach.sample_with(&g.stops, t, MidpointCurve::Straight, &Color::lerp_keep_model), g.sample_with(t, Color::lerp_keep_model));
             assert_eq!(format!("{got:?}"), format!("{want:?}"), "{offsets:?} at {t}");
         }
     }
@@ -1888,6 +1889,34 @@ fn ink_mixes_follow_the_perceptual_curve() {
     assert_eq!(g.ink_mixes(), None);
 }
 
+/// Between two spot inks of one color, the weights follow a Smooth midpoint's curve, though the
+/// colors shown need no stops for it.
+#[test]
+fn ink_mixes_of_two_inks_of_one_color_follow_the_curve() {
+    let ink = |offset: f32, name: &str| GradientStop {
+        midpoint: 0.8,
+        swatch: Some(name.into()),
+        ..GradientStop::new(offset, Color::cmyk(0.0, 0.4, 0.9, 0.1))
+    };
+    let g = Gradient {
+        method: GradientMethod::Perceptual,
+        midpoints: MidpointCurve::Smooth,
+        ..Gradient::new(GradientKind::Linear, vec![ink(0.0, "Gold Ink"), ink(1.0, "Leaf Ink")])
+    };
+    assert_eq!(g.expanded_stops().len(), 3, "the colors shown");
+    let mixes = g.ink_mixes().expect("the curve");
+    // The last stop has weight 0 of the stop after it, which is weight 1 of itself.
+    let points: Vec<(f32, f32)> = mixes.iter().map(|&(t, i, w, _)| (t, w + i as f32)).collect();
+    let weight = |t: f32| {
+        let w = points.windows(2).find(|w| w[0].0 <= t && t <= w[1].0).expect("a span");
+        w[0].1 + (w[1].1 - w[0].1) * (t - w[0].0) / (w[1].0 - w[0].0)
+    };
+    for t in [0.25, 0.5, 0.7, 0.9] {
+        let want = MidpointCurve::Smooth.mix_at(&g.stops[0], &g.stops[1], t);
+        assert!((weight(t) - want).abs() < 0.003, "at {t}: {} vs {want}", weight(t));
+    }
+}
+
 /// From red to blue the display RGB mix darkens past blue's lightness and comes back, so a
 /// weight found by lightness near the blue stop would be a red-side one and the inks would jump
 /// there. The weights are the mix positions instead, and reach the blue stop's inks steadily.
@@ -1998,6 +2027,43 @@ fn ink_pixels_stop_at_the_ink_mixes_limit() {
     let b = Rect::new(0.0, 0.0, 2.0, 1.0);
     assert!(GradientPaint::new(perceptual).ink_pixels(b, b, 2, 1, false).is_none());
     assert!(GradientPaint::new(classic).ink_pixels(b, b, 2, 1, false).is_some());
+}
+
+/// A cell's tints are the ramp's at its center, ink by ink, with the opacity apart: dither's noise
+/// moves each by a level at most, puts no ink where the ramp has none, and leaves the opacity.
+#[test]
+fn tint_pixels_follow_the_ramp_with_noise_on_its_own_inks() {
+    let ramp = InkRamp::new(3, [(0.0, vec![0.25, 0.0, 1.0], 1.0), (1.0, vec![0.75, 0.0, 0.0], 0.5)]).expect("three inks");
+    let mut paint = GradientPaint::new(Gradient { dither: true, ..Gradient::new(GradientKind::Linear, vec![]) });
+    let b = Rect::new(0.0, 0.0, 64.0, 2.0);
+    let (noisy, alpha) = paint.tint_pixels(&ramp, b, b, 64, 2, true);
+    let (plain, _) = paint.tint_pixels(&ramp, b, b, 64, 2, false);
+    paint.gradient.dither = false;
+    assert_eq!(paint.tint_pixels(&ramp, b, b, 64, 2, true), (plain.clone(), alpha.clone()), "a stroke has no noise");
+    assert_eq!((plain.len(), noisy.len(), alpha.len()), (64 * 2 * 3, 64 * 2 * 3, 64 * 2));
+    let cells = plain.as_chunks::<3>().0.iter().zip(noisy.as_chunks::<3>().0).zip(&alpha).zip(0u16..);
+    for (((plain, noisy), alpha), cell) in cells {
+        let t = (f32::from(cell % 64) + 0.5) / 64.0;
+        let want = [0.25 + 0.5 * t, 0.0, 1.0 - t].map(|v| (v * 255.0).round() as u8);
+        assert_eq!((*plain, *alpha), (want, ((1.0 - 0.5 * t) * 255.0).round() as u8), "cell {cell}");
+        assert!(noisy[1] == 0 && noisy[0].abs_diff(want[0]) <= 1 && noisy[2].abs_diff(want[2]) <= 1, "cell {cell}: {noisy:?}, {want:?}");
+    }
+    assert_ne!(noisy, plain, "the noise");
+    // Two inks of one tint don't get the same noise.
+    paint.gradient.dither = true;
+    let even = InkRamp::new(2, [(0.0, vec![0.5, 0.5], 1.0)]).expect("two inks");
+    let (tints, _) = paint.tint_pixels(&even, b, b, 64, 2, true);
+    assert_eq!(tints.len(), 64 * 2 * 2);
+    assert!(tints.as_chunks::<2>().0.iter().any(|[a, b]| a != b), "{tints:?}");
+}
+
+/// A ramp needs a stop, and as many tints at each stop as it has inks.
+#[test]
+fn an_ink_ramp_needs_a_tint_for_every_ink() {
+    assert!(InkRamp::new(2, [(0.0, vec![0.1, 0.2], 1.0)]).is_some());
+    assert!(InkRamp::new(2, [(0.0, vec![0.1, 0.2], 1.0), (1.0, vec![0.1], 1.0)]).is_none());
+    assert!(InkRamp::new(0, [(0.0, vec![], 1.0)]).is_none());
+    assert!(InkRamp::new(1, []).is_none());
 }
 
 /// A conic placed at `center` with its vector `dx` long to the right and aspect `aspect`.

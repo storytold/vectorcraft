@@ -18,10 +18,12 @@ use std::sync::{Arc, Weak};
 
 use craft_geom::{BezPath, PathEl, Point, Rect};
 use vectorcraft_brush::{Brush, BrushKind};
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, StrokeLayer, SymbolBoxes};
+use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, StrokeLayer, SymbolBoxes, brush_room::Reshaping};
 use vello_cpu::RenderContext;
 
 use crate::lru::{self, FrameCache};
+use crate::node_checks::HeldThreeD;
+use crate::proof::Separation;
 use crate::{Frame, Renderer};
 
 pub(crate) struct Entry {
@@ -32,11 +34,15 @@ pub(crate) struct Entry {
     /// The definitions the pieces were made with, when they can show symbol or pattern art
     /// ([`shows_definitions`]).
     definitions: Option<Arc<Definitions>>,
+    /// The plates of Separations Preview the pieces were separated for. Other plates take pieces of
+    /// their own.
+    separation: Option<Separation>,
 }
 
 /// The cache key of brush art: node id, stroke item index, [`path_key`] of the stroked path,
-/// coverage mode.
-type BrushKey = (u64, usize, u64, bool);
+/// coverage mode, and whether the art blends with the modes of spot inks
+/// ([`crate::proof::shows_spot_plates_alone`]).
+type BrushKey = (u64, usize, u64, bool, bool);
 
 /// The area of brush art ([`Renderer::brush_area`]) and what it was measured with: the path, the
 /// stroke, the inputs of a raster of the object (the brush library among them), and the stroke
@@ -127,7 +133,8 @@ pub(crate) struct BrushCache {
     /// How many times [`Renderer::brush_pieces`] made brush art.
     #[cfg(test)]
     pub(crate) made: usize,
-    /// How many times [`Renderer::brush_area`] measured brush art.
+    /// How many times [`Renderer::brush_area`] measured brush art, or [`Renderer::draw_shape_fx`] the
+    /// painted bounds of a path that it keeps with brush art in them.
     #[cfg(test)]
     pub(crate) measured: usize,
 }
@@ -288,11 +295,18 @@ impl BrushCache {
 /// members, as the renderer measures a group by its members (`Renderer::bounds_of`). Hidden art is
 /// measured as [`crate::fx::measuring_left_out`] measures it.
 pub(crate) fn cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    crate::fx::measuring_left_out(n, || measured_cull_bounds(symbols, n))
+    cull_bounds_leaving(symbols, n, 0.0)
 }
 
-/// [`cull_bounds`] of `n`, measured as its visibility asks.
-fn measured_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+/// [`cull_bounds`] of `n`, a symbol instance or live object, with at least `room` left past it for
+/// brush art. The room for the members of a live object is part of its box
+/// ([`crate::fx::brushed_cull_bounds`]), so `room` comes on top of that room.
+pub(crate) fn cull_bounds_leaving(symbols: &SymbolBoxes, n: &Node, room: f64) -> Option<Rect> {
+    crate::fx::measuring_left_out(n, || measured_cull_bounds(symbols, n, room))
+}
+
+/// [`cull_bounds_leaving`] of `n`, measured as its visibility asks.
+fn measured_cull_bounds(symbols: &SymbolBoxes, n: &Node, room: f64) -> Option<Rect> {
     // In Outline view an object is drawn, so measured, without its effects.
     let plain = {
         let _mode = crate::placed_document::enter_layer(n);
@@ -303,7 +317,7 @@ fn measured_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
         return b;
     }
     let b = crate::fx::brushed_cull_bounds(symbols, n)?;
-    let pad = pad(symbols, n);
+    let pad = pad(symbols, n).max(room);
     Some(b.inflate(pad, pad))
 }
 
@@ -317,54 +331,95 @@ pub(crate) fn path_cull_bounds(symbols: &SymbolBoxes, n: &Node, visual: impl FnO
     }))
 }
 
-/// How far brush art can paint past `n`'s brushed strokes, or past the brushed strokes in the art
-/// of symbol instance `n`: `16 × w + 8`, where `w` is the widest stroke (at least 1) of `n` when it
-/// has a visible brushed stroke with a paint and of the objects in that art that have one
-/// ([`SymbolBoxes::instance_brush_width`]) or the pieces live-effect plug-ins paint for them
-/// ([`crate::fx::painted_brush_width`]), and 0 when neither has one. An instance that scales the
-/// strokes in its art ([`Node::art_stroke_scale`]) scales that width too. The room for `n`'s own strokes
-/// is [`vectorcraft_brush::reach`], which the exports leave too. 0 while [`without_brush_art`] measures.
+/// How far brush art can paint past `n`'s brushed strokes ([`vectorcraft_brush::reach`]), or past
+/// the brushed strokes in the art of symbol instance `n` ([`vectorcraft_brush::instance_reach`])
+/// and in the pieces live-effect plug-ins paint for that art
+/// ([`crate::fx::instance_painted_brush`]), at the corners those strokes turn at, and 0 when none has
+/// one. The exports leave the room for `n`'s own strokes and for its symbol's art too. 0 while
+/// [`without_brush_art`] measures.
 pub(crate) fn pad(symbols: &SymbolBoxes, n: &Node) -> f64 {
+    pad_inside(symbols, n, Reshaping::Keeps)
+}
+
+/// [`pad`] without the room for the points brush art runs to at corners: how far the art's edges can
+/// paint. Bounds that measure what is drawn leave this much, and hold the points by the art itself
+/// ([`crate::output_bounds`]).
+pub(crate) fn edge_pad(symbols: &SymbolBoxes, n: &Node) -> f64 {
     if BRUSH_ART_LEFT_OUT.get() {
         return 0.0;
     }
-    let own = vectorcraft_brush::reach(n);
-    let art = match &n.kind {
-        NodeKind::SymbolInstance { symbol, .. } => {
-            let pieces = crate::fx::painted_brush_width(symbols, symbol).map(|w| w * n.art_stroke_scale());
-            symbols.instance_brush_width(n, symbol).into_iter().chain(pieces).reduce(f64::max).map(|w| w.max(1.0))
-        }
-        _ => None,
-    };
-    art.map_or(own, |w| own.max(16.0 * w + 8.0))
+    let own = vectorcraft_brush::edge_reach(symbols, n);
+    let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return own };
+    let pieces = crate::fx::instance_painted_brush(symbols, n).map_or(0.0, |(width, room)| room.reach(width, 1.0));
+    own.max(vectorcraft_brush::instance_edge_reach(symbols, n, symbol, *xf)).max(pieces)
+}
+
+/// [`pad`] of `n` in objects that do `around` to the corners of the art in them.
+pub(crate) fn pad_inside(symbols: &SymbolBoxes, n: &Node, around: Reshaping) -> f64 {
+    if BRUSH_ART_LEFT_OUT.get() || POINTS_LEFT_OUT.get() {
+        return edge_pad(symbols, n);
+    }
+    let own = vectorcraft_brush::reach_inside(symbols, n, around);
+    let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return own };
+    let pieces = crate::fx::instance_painted_brush(symbols, n).map_or(0.0, |(width, room)| {
+        // A plug-in can give its pieces any corner, as the tip of the art's own brushed strokes says.
+        let tip = crate::fx::painted_brush_tip(symbols, symbol).max(symbols.instance_brush_tip(n, symbol));
+        let tip = symbols.placed_brush_tip(n, symbol, tip, *xf);
+        room.inside(around).reach(width, around.tip(tip))
+    });
+    own.max(vectorcraft_brush::instance_reach(symbols, n, symbol, *xf, around)).max(pieces)
+}
+
+/// Does `n`, an object in it or the art of a symbol they show draw a brushed stroke?
+pub(crate) fn holds_brushed(symbols: &SymbolBoxes, n: &Node) -> bool {
+    n.try_walk(&mut |c| if pad(symbols, c) > 0.0 { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }).is_break()
 }
 
 thread_local! {
     /// Set while [`without_brush_art`] measures.
     static BRUSH_ART_LEFT_OUT: Cell<bool> = const { Cell::new(false) };
+    /// Set while [`without_points`] measures.
+    static POINTS_LEFT_OUT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// What `measure` returns when [`pad`] is [`edge_pad`], so that what it sizes gets no room for points
+/// that brush art may not draw. [`SymbolBoxes`] keep the reaches measured so apart from those culling
+/// uses ([`leaves_points_out`]).
+pub(crate) fn without_points<T>(measure: impl FnOnce() -> T) -> T {
+    leaving_out(&POINTS_LEFT_OUT, true, measure)
+}
+
+/// Is [`without_points`] measuring?
+pub(crate) fn leaves_points_out() -> bool {
+    POINTS_LEFT_OUT.get()
 }
 
 /// What `measure` returns when [`pad`], [`art_bounds`] and the art bounds of paths
 /// ([`measures_brush_art`]) leave out brush art, so each brushed stroke is measured by its width.
 /// [`SymbolBoxes`] keep what they measure: `measure` needs its own.
 pub(crate) fn without_brush_art<T>(measure: impl FnOnce() -> T) -> T {
-    leaving_brush_art_out(true, measure)
+    leaving_out(&BRUSH_ART_LEFT_OUT, true, measure)
+}
+
+/// Is [`without_brush_art`] measuring on this thread?
+pub(crate) fn leaves_brush_art_out() -> bool {
+    BRUSH_ART_LEFT_OUT.get()
 }
 
 /// What `make` returns with brush art in every measure, also when [`without_brush_art`] measures: for
 /// art that is kept for drawing.
 pub(crate) fn with_brush_art<T>(make: impl FnOnce() -> T) -> T {
-    leaving_brush_art_out(false, make)
+    leaving_out(&BRUSH_ART_LEFT_OUT, false, make)
 }
 
-fn leaving_brush_art_out<T>(out: bool, run: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
+fn leaving_out<T>(what: &'static std::thread::LocalKey<Cell<bool>>, out: bool, run: impl FnOnce() -> T) -> T {
+    struct Restore(&'static std::thread::LocalKey<Cell<bool>>, bool);
     impl Drop for Restore {
         fn drop(&mut self) {
-            BRUSH_ART_LEFT_OUT.set(self.0);
+            self.0.set(self.1);
         }
     }
-    let _restore = Restore(BRUSH_ART_LEFT_OUT.replace(out));
+    let _restore = Restore(what, what.replace(out));
     run()
 }
 
@@ -380,6 +435,21 @@ pub(crate) fn art_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
         return None;
     }
     vectorcraft_brush::expand(symbols.document(), n)?.visual_bounds_with(symbols)
+}
+
+/// Do the cull bounds of `n` depend on brush definitions: does it, or an object in it, have a
+/// brushed stroke, show a symbol whose art draws one, or have a live-effect plug-in that paints
+/// pieces, which can have one?
+pub(crate) fn measures_brushes(symbols: &SymbolBoxes, n: &Node) -> bool {
+    let mut measures = crate::node_checks::holds_brush(n);
+    if !measures {
+        n.walk(&mut |c| {
+            measures = measures
+                || matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. }
+                    if symbols.instance_brush_width(c, symbol).is_some() || crate::fx::instance_painted_brush(symbols, c).is_some())
+        });
+    }
+    measures
 }
 
 pub use vectorcraft_brush::instance_art;
@@ -409,7 +479,7 @@ fn brush_key(f: &Frame, n: &Node, bp: &BezPath, source: &AppearanceItem) -> Brus
     // Coverage drawing can normalize an owned copy of a stroke. Identify its original item
     // so two brushed rows of the same node still have independent cached pieces.
     let idx = n.appearance.items.iter().position(|i| std::ptr::eq(i, source)).unwrap_or(usize::MAX);
-    (n.id.0, idx, path_key(bp), f.opts.coverage_opacity)
+    (n.id.0, idx, path_key(bp), f.opts.coverage_opacity, crate::proof::shows_spot_plates_alone(f.opts))
 }
 
 impl Renderer {
@@ -463,6 +533,9 @@ impl Renderer {
             });
             Some(BrushArea { bounds, outline })
         });
+        if vectorcraft_effects::render_allowance::refused() {
+            return area;
+        }
         let outline = area.as_ref().and_then(|a| a.outline.as_ref()).map_or(0, |(g, _)| lru::path_bytes(g));
         let bytes = size_of::<(BrushKey, ArtBounds)>() + lru::path_bytes(bp) + outline;
         let entry = ArtBounds { path: bp.clone(), stroke: st.clone(), inputs, at, area: area.clone() };
@@ -477,10 +550,12 @@ impl Renderer {
         let (brush, st) = self.stroke_brush(f, st)?;
         let st = st.as_ref();
         let (key, stamp) = (brush_key(f, n, bp, source), self.stamp);
+        let separation = self.separation(f, f.doc);
         let definitions = &self.brushes.definitions[0];
         if let Some(e) = self.brushes.entries.get(&key, stamp)
             && Arc::ptr_eq(&e.brush, &brush)
             && e.definitions.as_ref().is_none_or(|made_with| Arc::ptr_eq(made_with, definitions))
+            && e.separation == separation
             && e.stroke == *st
             && e.path == *bp
         {
@@ -490,10 +565,25 @@ impl Renderer {
         {
             self.brushes.made += 1;
         }
-        let pieces: Arc<Vec<Arc<Node>>> = Arc::new(vectorcraft_brush::stroke_pieces(f.doc, &brush, bp, st).into_iter().map(Arc::new).collect());
-        let bytes = size_of::<Entry>() + lru::path_bytes(bp) + pieces.iter().map(|p| lru::node_bytes(p)).sum::<usize>();
+        // Separations Preview has changed the stroke's paint to that of the visible plates, so the art is
+        // made from the paint it had before and separated then.
+        let own = st.plate_source.as_deref().filter(|_| separation.is_some()).map(|paint| StrokeLayer { paint: paint.clone(), ..st.clone() });
+        let mut made = vectorcraft_brush::stroke_pieces(f.doc, &brush, bp, own.as_ref().unwrap_or(st));
+        // Separating the art gives it these modes too.
+        if own.is_none() && crate::proof::shows_spot_plates_alone(f.opts) {
+            made.iter_mut().for_each(crate::proof::blend_generated_on_spot_plates);
+        }
+        let mut pieces: Vec<Arc<Node>> = made.into_iter().map(Arc::new).collect();
         let definitions = shows_definitions(&brush, st).then(|| definitions.clone());
-        let entry = Entry { path: bp.clone(), stroke: st.clone(), brush, pieces: pieces.clone(), definitions };
+        // A stroke whose paint is still its own is separated once an effect has used its whole color.
+        if own.is_some() {
+            let inputs = pieces.iter().any(|art| HeldThreeD::of(art).reads_definitions()).then(|| self.doc_inputs(f.doc));
+            let three_d = inputs.as_ref().map(|inputs| inputs.three_d(f.doc));
+            crate::proof::separate_generated(f.doc, f.opts, &mut pieces, three_d);
+        }
+        let pieces = Arc::new(pieces);
+        let bytes = size_of::<Entry>() + lru::path_bytes(bp) + pieces.iter().map(|p| lru::node_bytes(p)).sum::<usize>();
+        let entry = Entry { path: bp.clone(), stroke: st.clone(), brush, pieces: pieces.clone(), definitions, separation };
         let kept = self.brushes.entries.insert(key, entry, bytes, stamp);
         Some((pieces, kept))
     }
@@ -521,7 +611,11 @@ impl Renderer {
         };
         let mut draw = |r: &mut Self, c: &mut RenderContext, fr: &Frame| r.draw_brush_pieces(c, fr, &pieces, kept);
         if st.opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal {
-            let blends = f.brush_plate.is_some() && st.overprint && blend == vectorcraft_color::BlendMode::Normal;
+            // On a drawn PostScript plate, brush art that overprints by itself shows the ink below too.
+            let overprints = |plate: &vectorcraft_doc::BrushPlate| {
+                st.overprint || plate.is_drawn() && pieces.iter().any(|p| vectorcraft_doc::overprint::any_overprints(p))
+            };
+            let blends = blend == vectorcraft_color::BlendMode::Normal && f.brush_plate.is_some_and(overprints);
             let editor_marks =
                 f.editor_probe.is_some() && !f.neutral_editor_marks && pieces.iter().any(|p| crate::proof::raster_can_hold_editor_marks(f, p));
             // A piece without bounds leaves the group without them.
@@ -768,7 +862,8 @@ mod tests {
             vec![SymbolOverride { path: vec![1, 0], stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() }];
         let symbols = d.symbol_boxes();
         assert_eq!(super::pad(&symbols, &plain), 0.0);
-        assert_eq!(super::pad(&symbols, &painted), 72.0, "16 × the 4 pt stroke + 8");
+        let room = super::pad(&symbols, &painted);
+        assert!((room - 72.0 * 2f64.sqrt()).abs() < 1e-6, "16 × the 4 pt stroke + 8, out to the points of its corners: {room}");
     }
 
     #[test]

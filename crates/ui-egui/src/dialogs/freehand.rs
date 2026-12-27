@@ -16,32 +16,44 @@
 //! `random`, `pressure`, `stylusWheel`, `tilt`, `bearing` or `rotation`) before the field and a Variation field
 //! under it (`angleVariation` in degrees, `roundnessVariation` in percent, `sizeVariation`),
 //! greyed while the menu is Fixed. With another mode and a Variation of 0, a line under the Variation field says the
-//! value does not change.
+//! value does not change. The Paintbrush's `clickDrawsDot` (Paintbrush Click Draws a Dot) shows the
+//! `paintbrushClickDrawsDot` preference, which OK stores when the dialog changed it.
 
 // PLAN: the imports below assume `craft_ui` paths as the framework's own code uses them; `ui::brush_settings`
 // of the draw crate is where `TipEllipse` and `TipAngle` live.
 use craft::behavior::EditEvents;
 use craft::draw::ui::brush_settings::{TipAngle, TipEllipse};
+use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
-use craft::ui::display::{Picture, PictureSize};
-use craft::ui::layout_components::Row;
+use craft::ui::dialog::{FieldRefusal, dialog_id};
+use craft::ui::display::{Picture, PictureSize, Shade, Text};
+use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{ThumbAspect, ThumbSize};
-use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
+use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::primitives::{ContentPainterCx, PaintShape};
 use craft::ui::runtime::env::UnitKind;
+use craft::ui::sections::{DialogRole, FooterButton};
 use craft::ui::text::NumberField;
 use craft::ui::value_drag::{Slider, SliderScale};
 use egui::{Response, Ui};
 use serde_json::{Map, Value, json};
 use vectorcraft_brush::Variation;
 
-use super::host::open_held;
+use super::form;
+use super::host::{HeldOk, open_held};
+use super::tool_options::{self, KeptSwitch};
 use super::variation::variation_param;
-use super::{form, tool_options};
 use crate::VectorcraftApp;
 
 /// The dialog kind of the freehand tools' Tool Options.
-pub const KIND: &str = "freehandOptions";
+pub const KIND: &str = tool_options::FREEHAND;
+
+/// Footer button action id for resetting the dialog back to the tool's default options.
+const RESET_ACTION: &str = "reset";
+
+/// Top of the "Within:" slider for Edit selected paths / Close paths, in screen pixels; the
+/// number field still takes up to 100 px (and 0 turns the option off).
+const WITHIN_SLIDER_MAX: f64 = 20.0;
 
 /// The tools the dialog serves.
 pub const TOOLS: [&str; 5] = ["pencil", "paintbrush", "smooth", "blobBrush", "eraser"];
@@ -68,6 +80,16 @@ const KEYS: [&str; 19] = [
     "livePreview",
     "liveFit",
 ];
+
+/// The Paintbrush's switch that shows and sets the `paintbrushClickDrawsDot` preference.
+const CLICK_DOT: &str = "clickDrawsDot";
+
+/// What Paintbrush Click Draws a Dot does: its tool tip, and words a search in Preferences finds it by.
+pub(crate) fn click_dot_help() -> &'static str {
+    tl!(
+        "Clicking with the Paintbrush tool without dragging draws a dot with the current stroke, when no named brush is applied. When off, a click draws nothing."
+    )
+}
 
 /// The top of the Fidelity slider, in the tool's unit (screen pixels for the Pencil, Paintbrush
 /// and Smooth, points for the Blob Brush); it starts at the lowest Fidelity the tool takes,
@@ -145,6 +167,7 @@ fn fidelity_row(ui: &mut Ui, fields: &mut DialogFields, tool: &str) -> Response 
         let slid = Slider::new(Bind::given(v), min..=FIDELITY_MAX)
             .scale(SliderScale::Log)
             .stepper(|v, dir, steps| fidelity_step(v, f64::from(dir) * steps))
+            .ticks(4)
             .marks_labelled([(min, tl!("Accurate")), (FIDELITY_MAX, tl!("Smooth"))])
             .label(tl!("Fidelity"))
             .id_salt("fidelity-slider")
@@ -218,17 +241,102 @@ fn paint_dabs(cx: &ContentPainterCx<'_>, rect: egui::Rect, tip: TipAngle) {
     });
 }
 
+/// A toggleable pixel distance row (Edit selected paths / Close paths when ends are within):
+/// checking enables the "Within:" slider and pixel field, unchecking sets the option to 0 while
+/// remembering the last positive distance in a private companion field.
+fn within_row(key: &'static str, check_label: &'static str, field_label: &'static str, default_px: f64) -> Param {
+    let last_key = format!("__{key}Last");
+    Param::custom(key, check_label, move |ui, fields, _| {
+        let current = fields.number(key).unwrap_or(default_px).clamp(0.0, 100.0);
+        let enabled = current > 0.0;
+        let remembered = fields.number(&last_key).filter(|x| *x > 0.0 && *x <= 100.0).unwrap_or(default_px);
+        let shown_px = if enabled { current } else { remembered };
+        let mut set_value: Option<f64> = None;
+        let mut set_last: Option<f64> = None;
+        let shown = Stack::new().id_salt(key).fill_width().show(ui, |ui, _| {
+            if let Some(checked) = Checkbox::new(Bind::given(enabled)).label(check_label).id_salt("toggle").show(ui).value().copied()
+                && checked != enabled
+            {
+                if checked {
+                    set_value = Some(remembered);
+                } else {
+                    set_last = Some(current);
+                    set_value = Some(0.0);
+                }
+            }
+            Row::new().enabled(enabled).show(ui, |ui, _| {
+                Text::new(tl!("Within:")).shade(if enabled { Shade::Normal } else { Shade::Muted }).show(ui);
+                let slid = Slider::new(Bind::given(shown_px), 1.0..=WITHIN_SLIDER_MAX).step(1.0).label(field_label).id_salt("slider").show(ui);
+                if enabled {
+                    if let Some(x) = slid.events.committed() {
+                        let x = x.clamp(1.0, WITHIN_SLIDER_MAX);
+                        set_value = Some(x);
+                        set_last = Some(x);
+                    } else if let Some(x) = slid.events.value() {
+                        set_value = Some(x.clamp(1.0, WITHIN_SLIDER_MAX));
+                    } else if let Some(x) = slid.events.landed() {
+                        let x = x.clamp(0.0, 100.0);
+                        set_value = Some(x);
+                        if x > 0.0 {
+                            set_last = Some(x);
+                        }
+                    }
+                }
+                let typed = NumberField::new(field_label, Bind::given(Some(shown_px)))
+                    .range(0.0..=100.0)
+                    .step(1.0)
+                    .unit_kind(UnitKind::Pixels)
+                    .fixed_decimals(0)
+                    .commit_decimals(0)
+                    .id_salt("pixels")
+                    .show(ui);
+                if enabled && let Some(Some(x)) = typed.edit.events.landed() {
+                    let x = x.clamp(0.0, 100.0);
+                    if x == 0.0 {
+                        set_last = Some(current);
+                    }
+                    set_value = Some(x);
+                    if x > 0.0 {
+                        set_last = Some(x);
+                    }
+                }
+            });
+        });
+        if let Some(last) = set_last {
+            fields.set(last_key.as_str(), FieldValue::Number(last));
+        }
+        if let Some(next) = set_value {
+            fields.set(key, FieldValue::Number(next));
+        }
+        shown.output
+    })
+    .on_set(|fields: &mut DialogFields, field: &str, value: Value| {
+        let Some(v) = value.as_f64().filter(|x| x.is_finite() && (0.0..=100.0).contains(x)) else {
+            return Err(FieldRefusal::Rejects(&value).message(field));
+        };
+        if v == 0.0
+            && let Some(prev) = fields.number(field).filter(|x| *x > 0.0)
+        {
+            fields.set(format!("__{field}Last"), FieldValue::Number(prev));
+        }
+        fields.set(field, FieldValue::Number(v));
+        if v > 0.0 {
+            fields.set(format!("__{field}Last"), FieldValue::Number(v));
+        }
+        Ok(())
+    })
+    .full_width()
+}
+
 /// The rows of tool `tool`'s dialog: those of `present` (the option keys the tool reports), in the order the
 /// dialog shows them.
 fn params(tool: &str, present: &[&str]) -> Vec<Param> {
     let has = |key: &str| present.contains(&key);
     let check = |key: &'static str, label: &'static str| Param::new(key, label, ParamKind::bool(false));
-    let pixels = |key: &'static str, label: &'static str, default: f64| {
-        Param::number(key, label, default, 1.0, 0).unit(UnitKind::Pixels).bounds(Some(0.0), Some(100.0))
-    };
     let mut rows = vec![];
     if has("fidelity") {
         let tool = tool.to_owned();
+        rows.push(Param::section(tl!("Fidelity")));
         rows.push(Param::custom("fidelity", tl!("Fidelity:"), move |ui, fields, _| fidelity_row(ui, fields, &tool)));
         rows.push(
             Param::read_only_text(
@@ -253,8 +361,14 @@ fn params(tool: &str, present: &[&str]) -> Vec<Param> {
         rows.push(Param::custom("tip", "", move |ui, fields, _| tip_row(ui, fields, least / 100.0)).full_width());
         rows.push(variation_param("size", tl!("Size:"), UnitKind::Points, 1, (0.1, 1000.0), (0.0, 1000.0), &Variation::ALL));
     }
+    let has_options =
+        ["fill", "altSmooth", "keepSelected", "mergeOnlySelection", "editWithin", "closeWithin", "livePreview", "liveFit"].into_iter().any(has);
+    if has_options {
+        rows.push(Param::section(tl!("Options")));
+    }
+    let fill_label = if tool == "paintbrush" { tl!("Fill new brush strokes") } else { tl!("Fill new strokes") };
     for (key, label) in [
-        ("fill", tl!("Fill new strokes")),
+        ("fill", fill_label),
         ("altSmooth", tl!("Alt key toggles to Smooth Tool")),
         ("keepSelected", tl!("Keep selected")),
         ("mergeOnlySelection", tl!("Merge only with selection")),
@@ -263,12 +377,14 @@ fn params(tool: &str, present: &[&str]) -> Vec<Param> {
             rows.push(check(key, label));
         }
     }
-    for (key, label, default) in
-        [("closeWithin", tl!("Close paths when ends are within:"), 15.0), ("editWithin", tl!("Edit selected paths within:"), 12.0)]
-    {
-        if has(key) {
-            rows.push(pixels(key, label, default));
-        }
+    if tool == "paintbrush" {
+        rows.push(check(CLICK_DOT, tl!("Paintbrush Click Draws a Dot")).tooltip(click_dot_help()));
+    }
+    if has("editWithin") {
+        rows.push(within_row("editWithin", tl!("Edit selected paths"), tl!("Edit selected paths within"), 12.0));
+    }
+    if has("closeWithin") {
+        rows.push(within_row("closeWithin", tl!("Close paths when ends are within"), tl!("Close paths when ends are within"), 15.0));
     }
     for (key, label) in [("livePreview", tl!("Live preview")), ("liveFit", tl!("Live curve fitting"))] {
         if has(key) {
@@ -278,33 +394,75 @@ fn params(tool: &str, present: &[&str]) -> Vec<Param> {
     rows
 }
 
+/// Default fields for freehand tool `tool`, for the Reset footer button and Alt-Reset.
+fn default_fields(tool: &str, present: &[&str], rows: &[Param]) -> DialogFields {
+    let default_opts = vectorcraft_tools::create(tool).options();
+    let mut values: Map<String, Value> = present.iter().filter_map(|key| Some((key.to_string(), default_opts.get(*key)?.clone()))).collect();
+    values.insert("tool".into(), json!(tool));
+    form::fields_of(rows, &values)
+}
+
+/// Once a frame: runs the Reset button of an open freehand Tool Options dialog.
+pub(super) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    let Some(dialogs) = app.dialogs() else { return };
+    let id = dialog_id(KIND);
+    dialogs.with(|host| {
+        if host.get_mut_by_id::<HostedParamDialog>(id).and_then(HostedParamDialog::take_action).as_deref() == Some(RESET_ACTION) {
+            let _ = host.reset_by_id(ctx, id);
+        }
+    });
+}
+
 /// Open the options of freehand tool `tool` with their current values.
 pub fn open(app: &mut VectorcraftApp, tool: &str) -> Result<Value, String> {
     if !TOOLS.contains(&tool) {
         return Err(format!("`{tool}` isn't a freehand tool"));
     }
+    let ctx = app.ui_ctx.clone().ok_or("no window")?;
+    let (dialog, ok) = dialog(app, &ctx, tool);
+    open_held(app, dialog, ok).ok_or_else(|| "no window".to_string())?;
+    Ok(json!({ "dialog": KIND }))
+}
+
+/// The options of freehand tool `tool`, one of [`TOOLS`], with their current values, and what OK runs.
+pub(crate) fn dialog(app: &VectorcraftApp, ctx: &egui::Context, tool: &str) -> (HostedParamDialog, HeldOk<ParamResult>) {
     let o = app.session.tool_options_of(tool);
     let present: Vec<&'static str> = KEYS.iter().copied().filter(|key| o.get(*key).is_some()).collect();
     let mut values: Map<String, Value> = present.iter().filter_map(|key| Some((key.to_string(), o.get(*key)?.clone()))).collect();
     values.insert("tool".into(), json!(tool));
-    let fields = form::fields_of(&params(tool, &present), &values);
-    let ctx = app.ui_ctx.clone().ok_or("no window")?;
+    let switch = KeptSwitch::of(app, tool);
+    if let Some(switch) = &switch {
+        switch.start(&mut values);
+    }
+    let rows = params(tool, &present);
+    let fields = form::fields_of(&rows, &values);
+    let defaults = default_fields(tool, &present, &rows);
     let dialog = {
-        let (tool, present) = (tool.to_owned(), present.clone());
-        HostedParamDialog::new(&ctx, KIND, fields, move |fields| {
-            ParamDialog::new(KIND, tool_options::title(&tool), params(&tool, &present)).values(Bind::bound(fields))
+        let (tool, present, switch) = (tool.to_owned(), present.clone(), switch.clone());
+        HostedParamDialog::new(ctx, KIND, fields.clone(), move |fields| {
+            // Reset gives the tool's options their defaults, and the preference's switch its current value.
+            let mut back = defaults.clone();
+            let current = switch.as_ref().map(|switch| switch.follow(fields)).unwrap_or_default();
+            for (key, value) in current.iter() {
+                back.set(key, value.clone());
+            }
+            let reset = FooterButton::new(tl!("Reset"), DialogRole::Other).stays_open(true);
+            ParamDialog::new(KIND, tool_options::title(&tool), params(&tool, &present))
+                .values(Bind::bound(fields))
+                .reset_to(back)
+                .extra_buttons(vec![(RESET_ACTION.to_owned(), reset)])
         })
     };
-    let ok = {
-        let (tool, present) = (tool.to_owned(), present);
-        move |app: &mut VectorcraftApp, result: &craft::ui::patterns::form_dialogs::ParamResult| {
-            let values: Map<String, Value> =
-                form::json_of(&params(&tool, &present), &result.fields).into_iter().filter(|(key, _)| present.contains(&key.as_str())).collect();
-            tool_options::set_options(app, &tool, values)
-        }
+    let tool = tool.to_owned();
+    let options = move |tool: &str, fields: &DialogFields| -> Map<String, Value> {
+        form::json_of(&params(tool, &present), fields).into_iter().filter(|(key, _)| present.contains(&key.as_str())).collect()
     };
-    open_held(app, dialog, ok).ok_or_else(|| "no window".to_string())?;
-    Ok(json!({ "dialog": KIND }))
+    let opened = options(&tool, &fields);
+    let ok = move |app: &mut VectorcraftApp, result: &ParamResult| {
+        tool_options::set_changed_options(app, &tool, &opened, options(&tool, &result.fields))?;
+        switch.as_ref().map_or(Ok(()), |switch| switch.store(app, &result.fields))
+    };
+    (dialog, Box::new(ok))
 }
 
 #[cfg(test)]

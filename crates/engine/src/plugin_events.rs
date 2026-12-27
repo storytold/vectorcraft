@@ -234,6 +234,11 @@ pub struct PluginEvents {
 }
 
 impl PluginEvents {
+    /// Whether plug-ins are reacting to events now.
+    pub(crate) fn is_dispatching(&self) -> bool {
+        self.dispatching
+    }
+
     /// The installed plug-ins that react to events (none in Safe Mode).
     fn subscribers(&mut self) -> Vec<Arc<Plugin>> {
         #[cfg(test)]

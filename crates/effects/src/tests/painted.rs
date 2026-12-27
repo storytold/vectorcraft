@@ -37,6 +37,39 @@ fn a_painted_effect_without_a_document_is_incomplete_only_when_it_fails() {
     }
 }
 
+/// An object whose painted effect returns no pieces takes part in a Pathfinder operation as a shape
+/// without area: Crop to it and Intersect with it leave nothing, and Minus Front takes nothing away.
+#[test]
+fn an_object_whose_painted_effect_returns_nothing_takes_part_without_area() {
+    let id = "test.effects.nothing";
+    install_painting(id, &json!({"objects": []}));
+    let bar = |node: u64, x1: f64| {
+        Node::path(NodeId(node), shapes::rectangle(Rect::new(0.0, 0.0, x1, 10.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+    };
+    let mut emptied = bar(2, 20.0);
+    emptied.appearance.effects.push(Effect { id: format!("plugin.{id}"), params: json!({}), visible: true });
+    let mut pieces = 0;
+    reshape(None, &emptied, None).unwrap().walk(&mut |c| pieces += usize::from(c.path_data().is_some()));
+    assert_eq!(pieces, 0, "the plug-in returns no pieces");
+    for (op, front, want) in [
+        ("pathfinder.crop", None, None),
+        ("pathfinder.intersect", None, None),
+        ("pathfinder.subtract", None, Some(Rect::new(30.0, 0.0, 40.0, 10.0))),
+        // Behind the object that Crop cuts to, it does not count.
+        ("pathfinder.crop", Some(bar(3, 15.0)), Some(Rect::new(0.0, 0.0, 15.0, 10.0))),
+    ] {
+        let name = format!("{op}, {} in front", if front.is_some() { "a path" } else { "nothing" });
+        let members = [bar(1, 40.0), bar(4, 30.0), emptied.clone()].into_iter().chain(front).map(std::sync::Arc::new).collect();
+        let mut g = Node::group(NodeId(10), members);
+        g.appearance.effects.push(Effect { id: op.into(), params: json!({}), visible: true });
+        let out = crate::pathfinder_children(None, &g, None).unwrap();
+        let got = out.iter().filter_map(|n| n.geometric_bounds()).reduce(|a, b| a.union(b));
+        let near = |a: Rect, b: Rect| (a.x0 - b.x0).abs() < 0.01 && (a.x1 - b.x1).abs() < 0.01;
+        assert!(got.zip(want).map_or(got == want, |(got, want)| near(got, want)), "{name}: {got:?}, not {want:?}");
+    }
+    vectorcraft_plugins::registry::remove(id);
+}
+
 /// The painting plug-in of a compound shape in a group with an effect gives a Pathfinder operation the
 /// pieces it returns, as that of a path does, without the shape's own fill or its area beside them.
 #[test]
@@ -465,6 +498,50 @@ fn a_fills_painted_effect_without_a_document_is_incomplete_only_when_it_fails() 
             let drawn = crate::try_whole_effects(|| reshape(None, &n, None).is_some());
             assert_eq!(drawn, if whole { Ok(true) } else { Err(crate::IncompleteEffect) }, "{output}, {} fills before", fills.len());
         }
+    }
+    vectorcraft_plugins::registry::remove(id);
+    vectorcraft_plugins::registry::remove(before);
+}
+
+/// Without a document, a painting plug-in whose run takes more steps than are left for 3D geometry is not
+/// run to find out whether its pieces name a swatch: on a group, on a fill, and on each of the two fills
+/// of a piece that the effect before it returned.
+#[test]
+fn a_painted_effect_past_the_steps_left_is_not_run_for_its_swatches() {
+    let (id, before) = ("test.effects.stepsnodoc", "test.effects.stepsnodoc.before");
+    install_painting(id, &json!({"objects": "none"}));
+    let fill = |r: f32| serde_json::to_value(Paint::solid(Color::rgb(r, 0.0, 0.0))).unwrap();
+    install_painting(before, &json!({"objects": [{"path": square_at(0.0), "fills": [fill(1.0), fill(0.5)]}]}));
+    let plugin = |id: &str| visible(&format!("plugin.{id}"), json!({}));
+    let filled = |effects: Vec<Effect>| {
+        let mut n = Node::path(NodeId(2), square_at(0.0), green());
+        let row = n.appearance.items.iter().position(|i| i.is_fill()).unwrap();
+        n.appearance.items[row].effects_mut().extend(effects);
+        n
+    };
+    // The steps of the run of the effect before it are taken first.
+    let one = vectorcraft_three_d::geometry_work();
+    assert!(crate::spend_painted_run(&square_at(0.0)));
+    let one = vectorcraft_three_d::geometry_work() - one;
+    for (what, n, left) in [
+        ("a group", grouped(vec![filled(vec![])], plugin(id)), 0),
+        ("a fill", filled(vec![plugin(id)]), 0),
+        ("two fills of a piece", filled(vec![plugin(before), plugin(id)]), one),
+    ] {
+        // A run that fails is listed by the document view it is made in.
+        let runs = |left: u64| {
+            let deferrals = vectorcraft_plugins::deferred::Deferrals::new();
+            let evaluated = || match n.kind {
+                NodeKind::Group { .. } => crate::evaluate_container(None, &n),
+                _ => reshape(None, &n, None),
+            };
+            let drawn = || deferrals.view(|| crate::try_whole_effects(|| evaluated().is_some()));
+            let drawn = vectorcraft_three_d::within_geometry_work(left, drawn);
+            assert_eq!(drawn, Err(crate::IncompleteEffect), "{what} with {left} steps");
+            deferrals.list().iter().any(|d| d.plugin.ends_with("stepsnodoc"))
+        };
+        assert!(runs(u64::MAX), "{what}");
+        assert!(!runs(left), "{what} with {left} steps");
     }
     vectorcraft_plugins::registry::remove(id);
     vectorcraft_plugins::registry::remove(before);
@@ -928,6 +1005,8 @@ fn returned_effects_are_built_in_effects_with_their_own_parameters() {
         ("distort.roughen", json!({"points": "smooth"})),
         ("distort.roughen", json!({"points": "corner"})),
         ("distort.zigZag", json!({"points": "corner"})),
+        ("distort.freeDistort", json!({"version": 0})),
+        ("distort.freeDistort", json!({"version": 1})),
         ("distort.puckerBloat", json!({"amount": -200})),
         ("distort.puckerBloat", json!({"amount": 200})),
         ("adjust.temperatureTint", json!({"temperature": -100, "tint": 100})),
@@ -1007,6 +1086,7 @@ fn returned_effects_are_built_in_effects_with_their_own_parameters() {
         ("blur.gaussian", json!({"linear": 1}), "linear"),
         ("pixelate.colorHalftone", json!({"channel1": 400.0}), "channel1"),
         ("distort.twist", json!({"angle": 4000.0}), "angle"),
+        ("distort.freeDistort", json!({"version": 2}), "version"),
         ("distort.freeDistort", json!({"corners": []}), "corners"),
         ("distort.freeDistort", json!({"corners": [[0, 0], [1, 0], [1, 1], [0]]}), "corners"),
         ("distort.roughen", json!({"points": "invalid"}), "points"),
