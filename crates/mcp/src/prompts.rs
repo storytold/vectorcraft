@@ -295,7 +295,8 @@ with the {effect} effect.
 Method:
 1. open_file the image: it becomes a document of the image's size at the resolution it declares
    (1 px = 1 pt at 72 ppi or when it declares none), with nothing selected, and answers the
-   image's object id as `imageId`.
+   image's object id as `imageId` when the file is read (an open document that is only brought
+   to the front has no `imageId`).
    Run select.all, or pass `imageId` directly as `id`, before imageTrace.make.
 2. imageTrace.make with the preset name. The Default preset traces in black and white; a color
    preset such as 6 Colors or 16 Colors, or `params` with mode color, keeps the image's colors.
