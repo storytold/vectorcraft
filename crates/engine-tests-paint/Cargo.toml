@@ -33,6 +33,7 @@ vectorcraft-flatten = { workspace = true, features = ["test-access"] }
 vectorcraft-font = { workspace = true, features = ["test-access"] }
 vectorcraft-freehand = { workspace = true, features = ["synth"] }
 vectorcraft-graph = { workspace = true, features = ["test-access"] }
+vectorcraft-import = { workspace = true, features = ["test-access"] }
 vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
 vectorcraft-engine-base = { workspace = true, features = ["test-access"] }
@@ -42,6 +43,8 @@ vectorcraft-text-import = { workspace = true, features = ["test-access"] }
 vectorcraft-zip = { workspace = true, features = ["test-access"] }
 craft-cdr = { workspace = true, features = ["synth"] }
 craft-zip = { workspace = true, features = ["lenient"] }
+# Turns on features of `uuid`, which the engine links on macOS.
+cfb = "0.15"
 
 vectorcraft-engine-test-support = { workspace = true }
 vectorcraft-brush = { workspace = true }
