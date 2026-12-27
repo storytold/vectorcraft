@@ -116,7 +116,8 @@ fn renamed(set: &MojikumiSet, name: &str) -> MojikumiSet {
 pub fn add_file_sets(own: &mut Vec<MojikumiSet>, sets: &[MojikumiSet], reserved: impl Fn(&str) -> bool) -> Vec<usize> {
     let before = own.len();
     let mut places = Vec::with_capacity(sets.len());
-    // The places in `own` of each name, in lowercase.
+    // The places in `own` of each name, in lowercase. A set added under a number is also at the name its file gives it,
+    // so the same set later in the file finds it.
     let mut named: HashMap<String, Vec<usize>> = HashMap::new();
     for (at, other) in own.iter().enumerate() {
         named.entry(other.name.to_lowercase()).or_default().push(at);
@@ -141,6 +142,9 @@ pub fn add_file_sets(own: &mut Vec<MojikumiSet>, sets: &[MojikumiSet], reserved:
         let name = renames.then(numbered).flatten().unwrap_or_else(|| set.name.clone());
         places.push(own.len());
         named.entry(name.to_lowercase()).or_default().push(own.len());
+        if renames {
+            named.entry(set.name.to_lowercase()).or_default().push(own.len());
+        }
         own.push(renamed(set, &name));
     }
     places

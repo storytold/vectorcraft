@@ -271,21 +271,19 @@ impl MojikumiSet {
         self.spacing(before, after).unwrap_or_else(|| self.base.full_spacing(before, after))
     }
 
-    /// Compares the base and full spacing of all pairs, including priority for adjustable gaps and rule presence
-    /// for pairs of Japanese characters. The names are ignored.
+    /// Compares the base, the full spacing of all pairs, the priority of adjustable gaps and which pairs have a rule:
+    /// a justified line opens a gap that comes from the base further, and one with a rule only as far as it says. The
+    /// names are ignored.
     pub fn has_same_spacing(&self, other: &Self) -> bool {
-        use MojikumiClass::*;
-        let japanese = |class| matches!(class, Hiragana | Katakana | Ideographic);
         self.base == other.base
             && MojikumiClass::ALL.into_iter().all(|before| {
                 MojikumiClass::ALL.into_iter().all(|after| {
                     let own = self.full_spacing(before, after);
                     let theirs = other.full_spacing(before, after);
                     let range = own.ems();
-                    let japanese_pair = japanese(before) && japanese(after);
                     range == theirs.ems()
                         && (range[0] == range[2] || own.priority() == theirs.priority())
-                        && (!japanese_pair || self.spacing(before, after).is_some() == other.spacing(before, after).is_some())
+                        && self.spacing(before, after).is_some() == other.spacing(before, after).is_some()
                 })
             })
     }
@@ -365,7 +363,7 @@ mod tests {
     }
 
     #[test]
-    fn mojikumi_set_spacing_comparison_checks_adjustment_and_japanese_rules() {
+    fn mojikumi_set_spacing_comparison_checks_adjustment_and_rules() {
         use MojikumiClass::{Comma, Hiragana, Ideographic, LineEnd, WesternDigit, WesternLetter};
 
         let mut own = MojikumiSet::new("Editorial".into(), Mojikumi::BetaGumi);
@@ -373,7 +371,6 @@ mod tests {
         let mut other = own.clone();
         other.name = "Book".into();
         other.set_spacing(WesternLetter, WesternDigit, MojikumiSpacing::new(100, 100, 100, 2).unwrap());
-        other.set_spacing(WesternDigit, WesternLetter, own.full_spacing(WesternDigit, WesternLetter));
         assert!(own.has_same_spacing(&other));
 
         let mut adjusted = other.clone();
@@ -381,9 +378,13 @@ mod tests {
         adjusted.set_spacing(Comma, LineEnd, MojikumiSpacing(SpacingValues { priority: spacing.priority + 1, ..spacing }));
         assert!(!own.has_same_spacing(&adjusted));
 
-        let mut ruled = other.clone();
-        ruled.set_spacing(Hiragana, Ideographic, own.full_spacing(Hiragana, Ideographic));
-        assert!(!own.has_same_spacing(&ruled));
+        // A rule holds a gap that a justified line opens without it, also when it has the base's own spacing.
+        for (before, after) in [(Hiragana, Ideographic), (Comma, Ideographic), (Comma, LineEnd), (WesternDigit, WesternLetter)] {
+            let mut ruled = other.clone();
+            ruled.set_spacing(before, after, own.full_spacing(before, after));
+            assert!(!own.has_same_spacing(&ruled), "{before:?} {after:?}");
+            assert!(!ruled.has_same_spacing(&own), "{before:?} {after:?}");
+        }
 
         other.set_spacing(WesternLetter, WesternDigit, MojikumiSpacing::new(200, 200, 200, 1).unwrap());
         assert!(!own.has_same_spacing(&other));

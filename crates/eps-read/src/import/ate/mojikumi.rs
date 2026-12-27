@@ -3,7 +3,7 @@
 //! sets, which give ranges of characters a class number, and the table sets, whose tables give pairs
 //! of classes a minimum, a desired and a maximum space in ems with a priority.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use vectorcraft_doc::text::KINSOKU_SETS_MAX;
 use vectorcraft_doc::{Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing};
@@ -51,6 +51,10 @@ const SAMPLES: [(MojikumiClass, char); 11] = [
 const SYMBOLS: [char; 4] = ['？', '…', '￥', '％'];
 const FULL_WIDTH_DIGIT: char = '０';
 
+/// The small kana, which have the class of the other kana of their script in a set.
+const SMALL_HIRAGANA: &str = "ぁぃぅぇぉっゃゅょゎゕゖ";
+const SMALL_KATAKANA: &str = "ァィゥェォッャュョヮヵヶ";
+
 /// The presets a set can be based on, in tie-breaking order.
 const BASES: [Mojikumi; 9] = [
     Mojikumi::YakumonoHankaku,
@@ -87,10 +91,25 @@ struct Gap {
 struct Codes {
     /// The number of each class of characters.
     kinds: Vec<(MojikumiClass, u8)>,
-    /// The numbers of small kana and of hiragana, where they differ.
-    small_kana: Option<(u8, u8)>,
+    /// Each number of small hiragana that is not the one of other hiragana, with that one.
+    small_hiragana: Vec<(u8, u8)>,
+    /// Each number of small katakana that is not the one of other katakana, with that one.
+    small_katakana: Vec<(u8, u8)>,
     /// The numbers of [`SYMBOLS`] and [`FULL_WIDTH_DIGIT`] that no class has, and whether each is the digit's.
     symbols: Vec<(u8, bool)>,
+    /// The same for the ones that share their number with a class. A rule of the class does not reach them.
+    shared_symbols: Vec<(u8, bool)>,
+}
+
+/// How a preset spaces symbols and full-width digits next to how a file does, from the best.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Fit {
+    /// With the same ranges and the same priorities of adjustable gaps.
+    Exact,
+    /// With the same ranges.
+    Ranges,
+    /// With other ranges.
+    Neither,
 }
 
 impl Gap {
@@ -99,6 +118,17 @@ impl Gap {
 
     fn adjustable(self) -> bool {
         self.space[0] < self.space[2]
+    }
+
+    /// Whether the two space a pair differently. The priority of a space that can't be adjusted has no use.
+    fn differs(self, other: Self) -> bool {
+        self.space != other.space || (self.adjustable() && self.priority != other.priority)
+    }
+
+    /// Whether this is a gap of Japanese text without a rule: none, or [`Self::SPREAD`], with its priority if
+    /// `compare_priorities`.
+    fn loose(self, compare_priorities: bool) -> bool {
+        self.space == [0; 3] || (self.space == Self::SPREAD.space && (!compare_priorities || self.priority == Self::SPREAD.priority))
     }
 }
 
@@ -137,28 +167,12 @@ pub fn read_file(bytes: &[u8]) -> Result<MojikumiFile, String> {
         let codes = members.get("CodeToClass").and_then(|at| whole(at, 0, u16::MAX)).and_then(|at| classes.get(usize::from(at))).ok_or(DAMAGED)?;
         let gaps = members.get("Table").and_then(|table| table.get("DataArray")).and_then(|array| array.get("SparseArray")).ok_or(DAMAGED)?;
         let table = read_table(gaps)?;
-        let mut best = None;
-        for base in BASES {
-            let range_only = !spaces_symbols(base, codes, &table, true);
-            if range_only && !spaces_symbols(base, codes, &table, false) {
-                continue;
-            }
-            let set = made_set(name, base, &codes.kinds, &table)?;
-            let rank = (range_only, set.pairs().count());
-            if best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
-                best = Some((rank, set));
-            }
-            if rank == (false, 0) {
-                break;
-            }
-        }
-        let (set, exact) = match best {
-            Some(((range_only, _), set)) => (set, !range_only),
-            None => (made_set(name, Mojikumi::YakumonoHankaku, &codes.kinds, &table)?, false),
-        };
+        let (set, exact) = closest_set(name, codes, &table)?;
+        let small_katakana_differ = small_kana_differ(codes, &table, &codes.small_katakana, &codes.small_hiragana);
         let left_out = [
             (paragraph_start_differs(&table), "the space at the start of a paragraph's first line was left out"),
-            (small_kana_differ(codes, &table), "small kana take the spacing of hiragana"),
+            (small_kana_differ(codes, &table, &codes.small_hiragana, &[]), "small kana take the spacing of hiragana"),
+            (small_katakana_differ, "small katakana take the spacing of katakana"),
             (!exact, "symbols and full-width digits take the spacing of the set's base"),
             (table.values().any(|gap| gap.split), "the space of a pair whose two sides have different priorities takes the first one"),
         ];
@@ -166,6 +180,31 @@ pub fn read_file(bytes: &[u8]) -> Result<MojikumiFile, String> {
         out.sets.push(set);
     }
     Ok(out)
+}
+
+/// The set of `table` on the preset that spaces symbols and full-width digits most like it and then needs the fewest
+/// rules, and whether the preset spaces all of them as the table does. The ones that share a number with a class only
+/// decide between presets that fit the others equally well.
+fn closest_set(name: &str, codes: &Codes, table: &Table) -> Result<(MojikumiSet, bool), String> {
+    let mut best = None;
+    for base in BASES {
+        let own = symbol_fit(base, codes, table, &codes.symbols);
+        if own == Fit::Neither {
+            continue;
+        }
+        let set = made_set(name, base, &codes.kinds, table)?;
+        let rank = (own, symbol_fit(base, codes, table, &codes.shared_symbols), set.pairs().count());
+        if best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
+            best = Some((rank, set));
+        }
+        if rank == (Fit::Exact, Fit::Exact, 0) {
+            break;
+        }
+    }
+    Ok(match best {
+        Some(((own, shared, _), set)) => (set, own == Fit::Exact && shared == Fit::Exact),
+        None => (made_set(name, Mojikumi::YakumonoHankaku, &codes.kinds, table)?, false),
+    })
 }
 
 /// The list of resources that the entry `key` of the file holds.
@@ -197,11 +236,16 @@ fn class_codes(resource: &Val) -> Option<Codes> {
         holding.min_by_key(|(first, last, _)| u32::from(*last) - u32::from(*first)).map(|range| range.2)
     };
     let kinds: Vec<(MojikumiClass, u8)> = SAMPLES.iter().filter_map(|(class, sample)| Some((*class, code(*sample)?))).collect();
-    let small_kana = code('ぁ').zip(code('あ')).filter(|(small, large)| small != large);
+    let small_kana = |small: &str, large: char| -> Vec<(u8, u8)> {
+        let Some(large) = code(large) else { return Vec::new() };
+        let numbers: BTreeSet<u8> = small.chars().filter_map(code).filter(|small| *small != large).collect();
+        numbers.into_iter().map(|small| (small, large)).collect()
+    };
+    let (small_hiragana, small_katakana) = (small_kana(SMALL_HIRAGANA, 'あ'), small_kana(SMALL_KATAKANA, 'ア'));
     let samples = SYMBOLS.into_iter().map(|symbol| (symbol, false)).chain([(FULL_WIDTH_DIGIT, true)]);
-    let mut symbols: Vec<(u8, bool)> = samples.filter_map(|(symbol, digit)| Some((code(symbol)?, digit))).collect();
-    symbols.retain(|(symbol, _)| !kinds.iter().any(|(_, kind)| kind == symbol));
-    Some(Codes { kinds, small_kana, symbols })
+    let (shared_symbols, symbols) =
+        samples.filter_map(|(symbol, digit)| Some((code(symbol)?, digit))).partition(|(symbol, _)| kinds.iter().any(|(_, kind)| kind == symbol));
+    Some(Codes { kinds, small_hiragana, small_katakana, symbols, shared_symbols })
 }
 
 /// The gaps of a table by their pairs of class numbers.
@@ -256,21 +300,38 @@ fn gap(table: &Table, before: u8, after: u8) -> Gap {
     table.get(&(before, after)).copied().unwrap_or_default()
 }
 
-/// Whether the table spaces small kana differently from hiragana, whose class they have in a set.
-fn small_kana_differ(codes: &Codes, table: &Table) -> bool {
-    let Some((small, large)) = codes.small_kana else { return false };
-    let mut others = codes.kinds.iter().map(|(_, code)| *code).chain([LINE_EDGE]);
-    gap(table, small, small) != gap(table, large, large)
-        || others.any(|other| gap(table, small, other) != gap(table, large, other) || gap(table, other, small) != gap(table, other, large))
+/// Whether the table spaces small kana differently from the other kana, whose class they have in a set. `kana` holds
+/// the numbers of both, and `beside` those of the other script's, to compare pairs of small kana of the two scripts.
+/// Next to a symbol, kana in a set have the gap of Japanese text without a rule.
+fn small_kana_differ(codes: &Codes, table: &Table, kana: &[(u8, u8)], beside: &[(u8, u8)]) -> bool {
+    kana.iter().any(|&(small, large)| {
+        let kinds = codes.kinds.iter().map(|(_, code)| (*code, *code));
+        // Each neighbor's number in the file, and the number whose spacing it has in the set.
+        let mut others = kinds.chain([(LINE_EDGE, LINE_EDGE)]).chain(kana.iter().chain(beside).copied());
+        others.any(|(other, kept)| {
+            gap(table, small, other).differs(gap(table, large, kept)) || gap(table, other, small).differs(gap(table, kept, large))
+        }) || codes.symbols.iter().any(|(symbol, _)| !gap(table, small, *symbol).loose(true) || !gap(table, *symbol, small).loose(true))
+    })
 }
 
-/// Whether `base` matches the ranges and, when requested, the adjustable priorities for symbols and full-width digits.
-fn spaces_symbols(base: Mojikumi, codes: &Codes, table: &Table, compare_priorities: bool) -> bool {
+/// How `base` spaces `symbols` next to how the table does.
+fn symbol_fit(base: Mojikumi, codes: &Codes, table: &Table, symbols: &[(u8, bool)]) -> Fit {
+    if spaces_symbols(base, codes, table, symbols, true) {
+        Fit::Exact
+    } else if spaces_symbols(base, codes, table, symbols, false) {
+        Fit::Ranges
+    } else {
+        Fit::Neither
+    }
+}
+
+/// Whether `base` matches the ranges and, when requested, the adjustable priorities for `symbols`, which are symbols
+/// and full-width digits of the file.
+fn spaces_symbols(base: Mojikumi, codes: &Codes, table: &Table, symbols: &[(u8, bool)], compare_priorities: bool) -> bool {
     use MojikumiClass::{Ideographic, LineEnd, LineStart, WesternDigit, WesternLetter};
     let at = |before, after| gap(table, before, after);
-    let loose = |gap: Gap| gap.space == [0; 3] || (gap.space == Gap::SPREAD.space && (!compare_priorities || gap.priority == Gap::SPREAD.priority));
-    let kana = codes.small_kana.map(|(small, _)| small);
-    codes.symbols.iter().all(|(symbol, digit)| {
+    let loose = |gap: Gap| gap.loose(compare_priorities);
+    symbols.iter().all(|(symbol, digit)| {
         let fits = |before, after, gap: Gap| {
             let latin = |class| matches!(class, WesternLetter | WesternDigit);
             if spreads(before, after) {
@@ -283,7 +344,9 @@ fn spaces_symbols(base: Mojikumi, codes: &Codes, table: &Table, compare_prioriti
                     && (!compare_priorities || !gap.adjustable() || (gap.priority != 0 && gap.priority == spacing.priority()))
             }
         };
-        let mut text = codes.symbols.iter().map(|(other, _)| *other).chain(kana);
+        // Symbols with the number of a class are among `kinds`. No preset spaces small kana apart from other kana, so
+        // they don't decide here: [`small_kana_differ`] reports them.
+        let mut text = codes.symbols.iter().map(|(other, _)| *other);
         fits(LineStart, Ideographic, at(LINE_EDGE, *symbol))
             && fits(Ideographic, LineEnd, at(*symbol, LINE_EDGE))
             && codes.kinds.iter().all(|(class, code)| fits(*class, Ideographic, at(*code, *symbol)) && fits(Ideographic, *class, at(*symbol, *code)))
@@ -298,11 +361,7 @@ pub fn thousandths(spacing: MojikumiSpacing) -> [u16; 3] {
 
 /// Whether the table spaces the start of a paragraph differently from the start of its other lines.
 fn paragraph_start_differs(table: &Table) -> bool {
-    (1..=LAST_CHARACTERS).any(|after| {
-        let paragraph = gap(table, PARAGRAPH_START, after);
-        let line = gap(table, LINE_EDGE, after);
-        paragraph.space != line.space || (paragraph.adjustable() && paragraph.priority != line.priority)
-    })
+    (1..=LAST_CHARACTERS).any(|after| gap(table, PARAGRAPH_START, after).differs(gap(table, LINE_EDGE, after)))
 }
 
 /// Builds a set from `table`. A pair takes its base spacing if the range matches and the gap is fixed or the
@@ -496,6 +555,72 @@ mod tests {
         assert_eq!(read.warnings, ["Set 0: the space of a pair whose two sides have different priorities takes the first one"]);
         assert_eq!(read.sets[0].spacing(Comma, OpeningBracket), MojikumiSpacing::new(100, 300, 400, 3));
         assert_eq!(read.sets[1].spacing(Comma, OpeningBracket), MojikumiSpacing::new(200, 300, 300, 4));
+    }
+
+    /// Small katakana take the spacing of the other katakana, not of hiragana, also next to small hiragana.
+    #[test]
+    fn mjk_spacing_of_small_katakana_is_reported() {
+        let katakana = "<< /R (\u{fe}\u{ff}\u{30}\u{a2}\u{30}\u{a2}) /C 14 >> << /R (\u{fe}\u{ff}\u{30}\u{a1}\u{30}\u{a1}) /C 3 >> ";
+        let before_comma = |code: u8| row(code, 7, "/A << /R [ .25 .25 .25 ] >>");
+        let both = [before_comma(3), before_comma(14)].concat();
+        let same_as_hiragana = "<< /R (\u{fe}\u{ff}\u{30}\u{41}\u{30}\u{41}) /C 12 >> ";
+        let read = read_file(&file_with(&[katakana, same_as_hiragana].concat(), &[&before_comma(3), &both])).unwrap();
+        assert_eq!(read.warnings, ["Set 0: small katakana take the spacing of katakana"]);
+        assert_eq!(read.sets[0].spacing(Katakana, Comma), None);
+        assert_eq!(read.sets[1].spacing(Katakana, Comma).unwrap().ems(), [0.25; 3]);
+
+        let own_class = "<< /R (\u{fe}\u{ff}\u{30}\u{41}\u{30}\u{41}) /C 4 >> ";
+        let beside = row(4, 3, "/A << /R [ .25 .25 .25 ] >>");
+        let read = read_file(&file_with(&[katakana, own_class].concat(), &["", &beside])).unwrap();
+        assert_eq!(read.warnings, ["Set 1: small katakana take the spacing of katakana"]);
+    }
+
+    /// Every small kana counts, not only the first ones, and the priority of a fixed gap does not.
+    #[test]
+    fn mjk_small_kana_are_compared_by_each_class_and_by_the_gaps_that_are_used() {
+        let ranges = "<< /R (\u{fe}\u{ff}\u{30}\u{a1}\u{30}\u{a2}) /C 14 >> << /R (\u{fe}\u{ff}\u{30}\u{c3}\u{30}\u{c3}) /C 3 >> \
+            << /R (\u{fe}\u{ff}\u{30}\u{41}\u{30}\u{41}) /C 12 >> << /R (\u{fe}\u{ff}\u{30}\u{63}\u{30}\u{63}) /C 4 >> ";
+        let fixed = |code: u8, priority: u8| row(code, 7, &format!("/A << /R [ .25 .25 .25 ] /P {priority} >>"));
+        let same = [fixed(3, 1), fixed(4, 2), fixed(12, 3), fixed(14, 4)].concat();
+        let read = read_file(&file_with(ranges, &[&fixed(3, 1), &fixed(4, 1), &same])).unwrap();
+        assert_eq!(read.warnings, ["Set 0: small katakana take the spacing of katakana", "Set 1: small kana take the spacing of hiragana"]);
+    }
+
+    /// A gap between small kana and a symbol is reported, and the preset that spaces the symbol as the file does stays.
+    #[test]
+    fn an_mjk_gap_between_small_kana_and_a_symbol_does_not_change_the_base() {
+        let ranges = "<< /R (\u{fe}\u{ff}\u{20}\u{26}\u{20}\u{26}) /C 8 >> << /R (\u{fe}\u{ff}\u{30}\u{a2}\u{30}\u{a2}) /C 14 >> \
+            << /R (\u{fe}\u{ff}\u{30}\u{a1}\u{30}\u{a1}) /C 3 >> << /R (\u{fe}\u{ff}\u{30}\u{41}\u{30}\u{41}) /C 4 >> ";
+        let half = [row(7, 8, "/B << /R [ .5 .5 .5 ] >>"), row(2, 8, "/B << /R [ .5 .5 .5 ] >>"), row(8, 1, "/A << /R [ .5 .5 .5 ] >>")].concat();
+        let with = |before: u8, after: u8| [&*half, &row(before, after, "/A << /R [ .25 .25 .25 ] >>")].concat();
+        let read = read_file(&file_with(ranges, &[&with(3, 8), &with(8, 4)])).unwrap();
+        assert_eq!(read.warnings, ["Set 0: small katakana take the spacing of katakana", "Set 1: small kana take the spacing of hiragana"]);
+        for at in [0, 1] {
+            assert_eq!(read.sets[at].base.full_spacing(Comma, Ideographic).ems(), [0.5; 3], "set {at}: the space of a leader after a comma");
+        }
+    }
+
+    /// A rule of Latin letters does not reach a symbol that a file gives their class. The set gets the base that spaces
+    /// the symbol as the file does, and a space that no preset gives it is reported.
+    #[test]
+    fn a_symbol_with_the_class_of_letters_in_an_mjk_file_is_checked_too() {
+        let question_mark = "<< /R (\u{fe}\u{ff}\u{ff}\u{1f}\u{ff}\u{1f}) /C 16 >> ";
+        let before_comma = row(16, 7, "/A << /R [ .25 .25 .25 ] >>");
+        let half = [row(7, 16, "/B << /R [ .5 .5 .5 ] >>"), row(2, 16, "/B << /R [ .5 .5 .5 ] >>"), row(16, 1, "/A << /R [ .5 .5 .5 ] >>")].concat();
+        let read = read_file(&file_with(question_mark, &["", &before_comma, &half])).unwrap();
+        assert_eq!(read.warnings, ["Set 1: symbols and full-width digits take the spacing of the set's base"]);
+        assert_eq!(read.sets[1].spacing(WesternLetter, Comma).unwrap().ems(), [0.25; 3]);
+        assert_eq!(read.sets[2].base.full_spacing(Comma, Ideographic).ems(), [0.5; 3], "the space of the mark after a comma");
+    }
+
+    /// A symbol with the class of letters does not take the preset that fits a symbol with a class of its own.
+    #[test]
+    fn mjk_symbols_with_a_class_of_their_own_pick_the_base_first() {
+        let ranges = "<< /R (\u{fe}\u{ff}\u{20}\u{26}\u{20}\u{26}) /C 8 >> << /R (\u{fe}\u{ff}\u{ff}\u{1f}\u{ff}\u{1f}) /C 16 >> ";
+        let half = [row(7, 8, "/B << /R [ .5 .5 .5 ] >>"), row(2, 8, "/B << /R [ .5 .5 .5 ] >>"), row(8, 1, "/A << /R [ .5 .5 .5 ] >>")].concat();
+        let read = read_file(&file_with(ranges, &[&half])).unwrap();
+        assert_eq!(read.warnings, ["Set 0: symbols and full-width digits take the spacing of the set's base"]);
+        assert_eq!(read.sets[0].base.full_spacing(Comma, Ideographic).ems(), [0.5; 3], "the space of a leader after a comma");
     }
 
     /// Nothing is read of a file that is cut short, has a value a set can't hold, or is another file.

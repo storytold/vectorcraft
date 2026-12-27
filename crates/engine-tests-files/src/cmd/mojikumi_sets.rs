@@ -189,6 +189,40 @@ mod tests {
         assert_eq!(own[3].name, "Book");
     }
 
+    /// A set that a file holds twice under a name in use is added once. One with that name and other spacing, and one
+    /// whose own name is the numbered one, are sets of their own.
+    #[test]
+    fn a_mojikumi_set_that_a_file_repeats_is_added_once() {
+        let named = |name: &str, base| MojikumiSet::new(name.into(), base);
+        let sets = [
+            named("TsumeGumi", Mojikumi::None),
+            named("tsumegumi", Mojikumi::None),
+            named("TsumeGumi", Mojikumi::BetaGumi),
+            named("TsumeGumi", Mojikumi::None),
+            named("Book 2", Mojikumi::None),
+            named("Book", Mojikumi::None),
+        ];
+        let mut own = vec![named("Book", Mojikumi::BetaGumi)];
+        assert_eq!(add_file_sets(&mut own, &sets, |_| false), [1, 1, 2, 1, 3, 4]);
+        let names: Vec<&str> = own.iter().map(|set| set.name.as_str()).collect();
+        assert_eq!(names, ["Book", "TsumeGumi 2", "TsumeGumi 3", "Book 2", "Book 3"]);
+    }
+
+    /// A rule with the base's own spacing holds a gap that a justified line opens without it, so the set of a file
+    /// without that rule is a second set.
+    #[test]
+    fn an_imported_mojikumi_set_does_not_stand_for_one_with_a_rule_like_its_base() {
+        let plain = MojikumiSet::new("Editorial".into(), Mojikumi::BetaGumi);
+        let mut ruled = plain.clone();
+        let (comma, text) = (MojikumiClass::Comma, MojikumiClass::Ideographic);
+        ruled.set_spacing(comma, text, plain.full_spacing(comma, text));
+        let mut own = vec![ruled];
+        for _ in 0..2 {
+            assert_eq!(add_file_sets(&mut own, std::slice::from_ref(&plain), |_| false), [1]);
+            assert_eq!((own.len(), own[1].name.as_str(), own[1].spacing(comma, text)), (2, "Editorial 2", None));
+        }
+    }
+
     /// A refused import or export changes no set and writes no file.
     #[test]
     fn mojikumi_set_files_that_cannot_be_used_are_refused() {

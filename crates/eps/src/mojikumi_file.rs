@@ -378,9 +378,14 @@ mod tests {
     }
 
     fn back(set: &MojikumiSet) -> MojikumiSet {
+        back_with(set, &[])
+    }
+
+    /// `set` read back from its file, with the warnings of the reader.
+    fn back_with(set: &MojikumiSet, warnings: &[&str]) -> MojikumiSet {
         let (bytes, _) = write_file(std::slice::from_ref(set)).unwrap();
         let mut read = read_file(&bytes).unwrap();
-        assert!(read.warnings.is_empty(), "{:?}", read.warnings);
+        assert_eq!(read.warnings, warnings);
         read.sets.pop().unwrap()
     }
 
@@ -392,7 +397,9 @@ mod tests {
         set.set_spacing(ClosingBracket, LineEnd, rule(0, 500, 500, 1));
         set.set_spacing(LineStart, OpeningBracket, rule(50, 50, 50, 2));
         set.set_spacing(Hiragana, WesternDigit, rule(1, 2, 1003, 9));
-        let read = back(&set);
+        // The file gives small katakana the rule of hiragana before a digit, and the set read back the one of katakana.
+        let small_katakana = ["組版 (1) \\: small katakana take the spacing of katakana"];
+        let read = back_with(&set, &small_katakana);
         assert_eq!(read.name, set.name);
         for (before, after) in [
             (ClosingBracket, LineEnd),
@@ -414,7 +421,7 @@ mod tests {
         assert_eq!(read.spacing(Comma, LineEnd), None);
         assert_eq!(read.spacing(Hiragana, Ideographic), None, "the lines still open Japanese text on their own");
         assert_eq!(read.base, Mojikumi::BetaGumi, "symbols keep the spacing of the base");
-        assert_eq!(back(&read), read);
+        assert_eq!(back_with(&read, &small_katakana), read);
     }
 
     #[test]

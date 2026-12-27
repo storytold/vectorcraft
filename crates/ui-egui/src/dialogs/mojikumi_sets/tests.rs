@@ -628,6 +628,9 @@ fn automation_sets_the_fields_or_none_of_them() {
             dialog.set_json_field(&ctx, field, value).unwrap();
         }
     });
+    // What the last import or export left out stays shown too.
+    let shown = |app: &VectorcraftApp| dialog(app, |dialog| dialog.note.clone());
+    dialog(&app, |dialog| dialog.note = Some("Tighter: a note".into()));
     let fields = dialog(&app, |dialog| dialog.json_fields().unwrap());
     assert_eq!((&fields["selected"], &fields["name"], &fields["base"]), (&json!(1), &json!("Tighter"), &json!("Editorial")));
     assert_eq!(fields["sets"][0], sets[0]);
@@ -640,8 +643,9 @@ fn automation_sets_the_fields_or_none_of_them() {
         ("base", json!("no such set")),
         ("nothing", json!(1)),
     ] {
-        crate::dialogs::batch::refused_in::<MojikumiDialog>(&app, &[("name", json!("Other")), refused]);
+        crate::dialogs::batch::refused_in::<MojikumiDialog>(&app, &[("name", json!("Other")), ("base", json!("tsumeGumi")), refused]);
         assert_eq!(dialog(&app, |dialog| dialog.json_fields().unwrap()), fields);
+        assert_eq!(shown(&app).as_deref(), Some("Tighter: a note"));
     }
     ok(&mut app);
     assert_eq!(doc_sets(&app)[1].spacing(Comma, LineEnd), MojikumiSpacing::new(0, 50, 100, 2));

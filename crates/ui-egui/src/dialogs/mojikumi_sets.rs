@@ -855,7 +855,7 @@ impl StackDialog for MojikumiDialog {
         Some(json!({"sets": self.drafts, "selected": self.selected, "name": name, "base": self.base_text()}))
     }
 
-    super::batch::sets_all_or_none!(drafts, selected, base, rows, row, waiting_row, rule, rule_pending, loaded, keys, held, problem);
+    super::batch::sets_all_or_none!(drafts, selected, base, rows, row, waiting_row, rule, rule_pending, loaded, keys, held, problem, note);
 
     fn set_json_field(&mut self, _ctx: &Context, field: &str, value: Value) -> Result<(), String> {
         let refused = || FieldRefusal::Rejects(&value).message(field);
