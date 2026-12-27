@@ -4259,13 +4259,16 @@ fn other_instances(doc: &Document, base: LinkBase, ids: &[NodeId], there: impl F
     more
 }
 
+/// How the new file takes the image's place this time (default: its Placement Options).
+fn preserve_param(p: &Value, command: &str) -> Result<Option<Preserve>> {
+    let Some(v) = str_param(p, "preserve") else { return Ok(None) };
+    let preserve = Preserve::from_id(v);
+    preserve.map(Some).ok_or_else(|| bad(command, format!("preserve `{v}` is not transforms|bounds|fileDimensions|fit|fill")))
+}
+
 fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "links.relink";
-    // How the new file takes the image's place this time (default: its Placement Options).
-    let preserve = match str_param(p, "preserve") {
-        None => None,
-        Some(v) => Some(Preserve::from_id(v).ok_or_else(|| bad(C, format!("preserve `{v}` is not transforms|bounds|fileDimensions|fit|fill")))?),
-    };
+    let preserve = preserve_param(p, C)?;
     let scope = match p.get("scope").filter(|v| !v.is_null()) {
         None => Scope::Selected,
         Some(v) => v.as_str().and_then(Scope::from_id).ok_or_else(|| bad(C, format!("scope {v} is not each|selected|all|missingInFolder")))?,

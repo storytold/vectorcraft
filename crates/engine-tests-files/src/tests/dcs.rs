@@ -1040,7 +1040,7 @@ fn a_dcs_file_that_an_older_ai_names_opens_as_an_image_of_its_plates() {
     );
     let path = write(&dir, "poster.ai", program.as_bytes());
     let mut s = Session::new();
-    let r = s.execute("file.open", &json!({ "path": path })).unwrap();
+    let r = s.execute("document.open", &json!({ "path": path })).unwrap();
     let node = &s.doc().unwrap().doc.layers[0].children().unwrap()[0];
     let id = node.id;
     assert_eq!(r["missingLinks"][0]["ids"], json!([id.0]), "{r}");
@@ -1058,7 +1058,7 @@ fn a_dcs_file_that_an_older_ai_names_opens_as_an_image_of_its_plates() {
     assert!(matches!(s.doc().unwrap().doc.node(id).unwrap().kind, NodeKind::PlacedDocument(_)));
 
     let mut relinked = Session::new();
-    let r = relinked.execute("file.open", &json!({ "path": path })).unwrap();
+    let r = relinked.execute("document.open", &json!({ "path": path })).unwrap();
     let node = &relinked.doc().unwrap().doc.layers[0].children().unwrap()[0];
     let relink_id = node.id.0;
     assert_eq!(r["missingLinks"][0]["ids"], json!([relink_id]), "{r}");
@@ -1075,7 +1075,7 @@ fn a_dcs_file_that_an_older_ai_names_opens_as_an_image_of_its_plates() {
     let r = relinked.execute("links.relink", &json!({ "ids": [relink_id], "path": square, "preserve": "transforms" })).unwrap();
     assert_eq!(r["relinked"], json!([relink_id]), "{r}");
     let mut opened = Session::new();
-    let r = opened.execute("file.open", &json!({ "path": path })).unwrap();
+    let r = opened.execute("document.open", &json!({ "path": path })).unwrap();
     assert_eq!(r["missingLinks"], json!([]), "{r}");
     let open_id = opened.doc().unwrap().doc.layers[0].children().unwrap()[0].id.0;
     // The 40.5 × 20.5 pt box and the relinked 40 × 40 pt box share the center (30.25, 79.75).
