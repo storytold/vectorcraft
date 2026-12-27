@@ -9,7 +9,8 @@ use super::{
 use crate::cmd::fileio;
 use crate::font_export::{Features, FontMetadata, GlyphMetrics, KerningClass, KerningClasses, PairAdjustment, Style};
 use crate::font_kerning::{MAX_CLASS_NAME, MAX_CLASSES};
-use craft_font_source::{Contour, Error, FontSource, Glyph, Limits, OutlineElement, PointKind};
+pub(super) use craft_font_source::FontSource;
+use craft_font_source::{Contour, Error, Glyph, Limits, OutlineElement, PointKind};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape, Vec2};
 use craft_plist::Value;
 use std::collections::{BTreeMap, BTreeSet};

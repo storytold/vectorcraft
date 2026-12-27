@@ -8,6 +8,10 @@ use vectorcraft_doc::{Appearance, Document, Node};
 
 mod face;
 mod several;
+#[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
+mod source;
+#[cfg(all(target_arch = "wasm32", not(feature = "material-archives")))]
+#[path = "font_import/source_unavailable.rs"]
 mod source;
 mod woff2;
 
@@ -437,6 +441,7 @@ impl GlyphSheet {
     }
 
     /// Places an outline in font units on the artboard at `rect`, moved `shift` units sideways.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
     fn font_to_artboard(&self, rect: Rect, shift: f64) -> Affine {
         Affine::new([1., 0., 0., -1., rect.x0 + shift, rect.y0 + f64::from(self.baseline)])
     }
@@ -511,7 +516,7 @@ fn read_contents(fields: &Map<String, Value>) -> crate::Result<Contents> {
 /// A readable font of an import.
 enum Font<'a> {
     Face(Box<face::Face<'a>>),
-    Source(&'a craft_font_source::FontSource),
+    Source(&'a source::FontSource),
 }
 
 impl<'a> Font<'a> {

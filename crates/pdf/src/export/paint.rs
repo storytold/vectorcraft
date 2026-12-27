@@ -493,7 +493,11 @@ impl Exporter<'_> {
                 && self.shown_gradient(&g.gradient).is_some()
         };
         if matches!(self.out.pixels(), Some(crate::output::Pixels::Cmyk(_))) || separated() {
+            // The destination converts the pixels of an image in opacity mask art too, whose other
+            // colors [`Self::count_rgb`] leaves out.
+            let mask_art = self.image_left_out.take();
             self.count_rgb_stops(&g.gradient);
+            self.image_left_out = mask_art;
         }
     }
 
@@ -1055,7 +1059,10 @@ impl Exporter<'_> {
                 self.record_spot_alternate(&spot.name, spot.color);
             }
         }
-        if matches!(layout, Ok(_) | Err(DeviceNRejection::IncompatibleInks)) {
+        // An image without the spot inks is written in the colors its pixels show, which
+        // [`Self::count_sweep_image_stops`] counts where they are converted.
+        let shades_without_spots = image_pixels.is_none() && matches!(layout, Err(DeviceNRejection::IncompatibleInks));
+        if layout.is_ok() || shades_without_spots {
             for (s, d) in g.stops.iter().zip(g.drawn_stops()) {
                 if d && spot_of(self.doc, s).is_none() && !self.paper_stop(s) && !self.fills_every_plate(s) {
                     self.count_rgb(&s.color);

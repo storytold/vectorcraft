@@ -1430,9 +1430,10 @@ impl Renderer {
                         r.piece_clip = None;
                     });
                     self.in_warp_piece = outer_piece;
-                    if let Some(stroke) = &stroke {
-                        self.draw_clip_part(ctx, f, stroke, &mut shared, source.as_ref().and_then(|p| p.stroke.as_ref()));
-                    }
+                    self.draw_clip_stroke(ctx, f, stroke.as_ref(), &mut shared, source.as_ref());
+                } else if n.clipping_path().is_some_and(|clip| matches!(clip.kind, NodeKind::Text(_))) {
+                    // Type without letters can still have underline and strikethrough bars with a stroke.
+                    self.draw_clip_stroke(ctx, f, stroke.as_ref(), &mut shared, source.as_ref());
                 }
             }
             NodeKind::Path { path, rule, guide, .. } => {
@@ -2138,7 +2139,7 @@ impl Renderer {
         }
         let images = self.warp_images(pieces);
         let edge_over = images.as_ref().and_then(|i| self.warp_edges(f, i));
-        let outline = |image: usize| images.as_ref().and_then(|i| i.outlines.get(image));
+        let outline = |image: usize| images.as_ref().and_then(|i| Some((i.outlines.get(image)?, i.shape(image)?)));
         // Each piece's image and the sides it stops at, in the order of the pieces.
         let mut places = images.iter().flat_map(|i| &i.image_of).zip(edge_over.iter().flat_map(|e| e.iter()));
         // The pieces of one mesh-warped image that follow each other, as they are drawn.
@@ -2195,8 +2196,9 @@ impl Renderer {
     /// knockout group, as one element. In a layer of their own they knock each other out and fill
     /// every pixel the image touches, so no seams show. `outline`, the area that all the pieces of
     /// the image show, then clips the layer. It keeps them out of the other images of the group and
-    /// gives the image's outer edge its coverage once however many pieces meet there.
-    fn draw_warp_pieces(&mut self, ctx: &mut RenderContext, f: &Frame, outline: Option<&BezPath>, mut pieces: Vec<Arc<Node>>) {
+    /// gives the image's outer edge its coverage once however many pieces meet there. With it comes
+    /// the area that they knock out, which reaches past an image that covers less than its pieces.
+    fn draw_warp_pieces(&mut self, ctx: &mut RenderContext, f: &Frame, outline: Option<(&BezPath, &BezPath)>, mut pieces: Vec<Arc<Node>>) {
         pieces.retain(|c| !self.skipped(f, c));
         if pieces.is_empty() || f.patch_rejected() {
             return;
@@ -2206,7 +2208,8 @@ impl Renderer {
             ctx.set_fill_rule(fill_rule(FillRule::NonZero));
             ctx.push_layer(clip, Some(BlendMode::new(Mix::Normal, compose)), None, None, None);
         };
-        layer(ctx, outline, Compose::DestOut);
+        let (shown, shape) = outline.unzip();
+        layer(ctx, shape, Compose::DestOut);
         ctx.set_paint(f.ink.fixed([255, 255, 255, 255]));
         // One after the other, as they are painted below: in a pixel that two pieces cover in part, one
         // path of both would erase the sum of what they cover, which is more than they paint there.
@@ -2217,8 +2220,8 @@ impl Renderer {
         // The outline cuts the pieces before they are added, as a clip does in
         // [`Self::group_offscreen`].
         layer(ctx, None, Compose::Plus);
-        if outline.is_some() {
-            layer(ctx, outline, Compose::SrcOver);
+        if shown.is_some() {
+            layer(ctx, shown, Compose::SrcOver);
         }
         self.nested += 1;
         let outer = std::mem::replace(&mut self.in_warp_run, true);
@@ -2228,7 +2231,7 @@ impl Renderer {
         }
         self.in_warp_run = outer;
         self.nested -= 1;
-        if outline.is_some() {
+        if shown.is_some() {
             ctx.pop_layer();
         }
         ctx.pop_layer();

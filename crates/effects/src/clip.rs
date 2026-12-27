@@ -1230,14 +1230,15 @@ fn effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, re
     // path), as an export evaluates them; otherwise they reshape its region, below. A group that
     // clips by its members' overlap has its effects reshape that overlap, below, so copies an
     // effect makes of its members are not intersected with each other. The evaluation gives a
-    // placed document as its art, so those among the members are given as their frames first.
-    if matches!(cur.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
-        && !cur.clips_by_overlap()
-        && let Some(e) =
-            crate::group::evaluate_container(None, cur.with_placed_frames(Some(&crate::reshape::clipping_glyph_region)).as_ref().unwrap_or(cur))
-    {
-        // The crop marks that its copies carry clip nothing.
-        return Some(crate::without_carried_marks(&e).into_owned());
+    // placed document as its art, so those among the members are given as their frames first, and
+    // type without the bars that it does not clip by.
+    if matches!(cur.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !cur.clips_by_overlap() {
+        let letters = crate::without_bars(cur);
+        let framed = letters.with_placed_frames(Some(&crate::reshape::clipping_glyph_region));
+        if let Some(e) = crate::group::evaluate_container(None, framed.as_ref().unwrap_or(&letters)) {
+            // The crop marks that its copies carry clip nothing.
+            return Some(crate::without_carried_marks(&e).into_owned());
+        }
     }
     // A path or compound path, as an export bakes it.
     if let Some((g, rule, _, mut p)) = crate::bake::leaf_base(cur) {
@@ -1249,19 +1250,8 @@ fn effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, re
         }
         return Some(p);
     }
-    // Type clips by its glyphs; uneven transforms turn painted strokes into extra paths.
-    if let Some(mut o) = crate::reshape::clipping_text_runs(cur) {
-        o.visible = n.visible;
-        o.appearance.effects = n.appearance.effects_on_art();
-        if let Some(e) = crate::group::evaluate_container(None, &o) {
-            // As above, the crop marks that its copies carry clip nothing.
-            let mut e = crate::without_carried_marks(&e).into_owned();
-            if let Some(h) = cur.projection() {
-                crate::reshape::project_leaves(&mut e, &h, None);
-            }
-            let _ = e.take_text_wrap(n);
-            return Some(e);
-        }
+    if let Some(letters) = reshaped_letters(cur, n) {
+        return Some(letters);
     }
     // As with painted type, reshape its flat glyphs before projecting the result.
     let outline = |m: &Node| {
@@ -1283,6 +1273,23 @@ fn effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, re
     }
     let _ = p.take_text_wrap(n);
     Some(p)
+}
+
+/// Clipping type `cur`, `n` with the effects of its members applied, as the glyphs it clips by after the
+/// geometry effects of `n`. Uneven transforms turn painted strokes into extra paths. `None` for any
+/// other object.
+fn reshaped_letters(cur: &Node, n: &Node) -> Option<Node> {
+    let mut o = crate::reshape::clipping_text_runs(cur)?;
+    o.visible = n.visible;
+    o.appearance.effects = n.appearance.effects_on_art();
+    let e = crate::group::evaluate_container(None, &o)?;
+    // The crop marks that its copies carry clip nothing.
+    let mut e = crate::without_carried_marks(&e).into_owned();
+    if let Some(h) = cur.projection() {
+        crate::reshape::project_leaves(&mut e, &h, None);
+    }
+    let _ = e.take_text_wrap(n);
+    Some(e)
 }
 
 /// `n`, a painted path or compound path that clips, with geometry effects of its own and a Transform

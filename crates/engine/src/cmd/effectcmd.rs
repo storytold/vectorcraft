@@ -2797,6 +2797,18 @@ fn adjusted_symbol_art(d: &Document, n: &Node) -> Option<Node> {
     Some(vectorcraft_render::instance_art(&symbol.art, n))
 }
 
+/// `n`, an object that is no group, layer or type, without its visible Pathfinder effects, which draw
+/// nothing on it: what is left when none of its other effects makes art. `None` when it has none.
+fn without_idle_pathfinder(n: &Node) -> Option<Node> {
+    let idle = |e: &vectorcraft_doc::Effect| e.visible && effects::is_pathfinder(&e.id);
+    if is_container(n) || matches!(n.kind, NodeKind::Text(_)) || !n.appearance.effects.iter().any(idle) {
+        return None;
+    }
+    let mut n = n.clone();
+    n.appearance.effects.retain(|e| !idle(e));
+    Some(n)
+}
+
 /// Expand an ordinary node after separating any expandable type-path appearance.
 fn expanded_art(
     d: &mut Document,
@@ -3019,14 +3031,15 @@ fn expanded_art(
                         effects::expand_outlined_with_type_row_raster(Some(&*d), &v, symbol.as_ref(), type_row_raster)
                             .or_else(|| if row_raster { effects::instance_as_art(Some(&*d), &v, symbol.as_ref()) } else { None })
                     });
-                    outlined
+                    let art = outlined
                         .map(|mut m| {
                             let mut budget = vectorcraft_doc::MAX_SYMBOL_NODES;
                             expand_nested_instances(d, &mut m, 1, &mut budget, &mut splits, raster);
                             expand_pieces(d, &mut m, (true, false), brushes, skip, &mut stroke_art, raster)?;
                             Ok(m)
                         })
-                        .transpose()
+                        .transpose()?;
+                    Ok(art.or_else(|| without_idle_pathfinder(&v)))
                 }
             });
             raster.strokes_left += usize::from(outline_failed);

@@ -447,6 +447,7 @@ impl<'s, 'a> Search<'s, 'a> {
         };
         if self.shows(n) {
             return self.reaches(n, page, at)
+                && self.brush_art_reaches(n, page, at)
                 && match (&n.kind, page) {
                     (NodeKind::Text(t), Some(page)) => self.text_reaches(n, t, page, at),
                     (NodeKind::SymbolInstance { symbol, xf }, _) => self.instance_fits(n, symbol, *xf, page.is_some()),
@@ -605,6 +606,33 @@ impl<'s, 'a> Search<'s, 'a> {
         let Some(b) = self.ex.painted_box(n) else { return false };
         let meets = |page: Rect| b.x0 < page.x1 && page.x0 < b.x1 && b.y0 < page.y1 && page.y0 < b.y1;
         meets(page) || (self.cropped && at.area.is_none_or(meets) && self.outgrows_box(n))
+    }
+
+    /// Whether a path that [`Self::reaches`] the page does so where its paints and brush art lie. Its
+    /// box leaves room on every side for the farthest that brush art can reach, and a clipping path can
+    /// keep only such room. Other objects count by their box.
+    fn brush_art_reaches(&self, n: &Node, page: Option<Rect>, at: At) -> bool {
+        let ex = self.ex;
+        let Some(page) = page else { return true };
+        let plain = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && n.appearance.effects.is_empty();
+        if !plain || vectorcraft_brush::reach(&ex.symbols, n) <= 0.0 {
+            return true;
+        }
+        let page = if self.cropped { at.area.unwrap_or(TILE_PAGE) } else { page };
+        let meets = |b: Option<Rect>| b.is_some_and(|b| super::exporter::rects_overlap(b, page));
+        if meets(n.visual_bounds_with(&ex.symbols)) {
+            return true;
+        }
+        let Some(bp) = vectorcraft_brush::node_bezpath(n) else { return true };
+        n.appearance.items.iter().filter(|i| i.visible()).any(|i| {
+            let AppearanceItem::Stroke(st) = i else { return false };
+            let Some(brush) = ex.brushes.stroke(ex.doc, st) else { return false };
+            let mut used = 0;
+            let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut used, ex.symbol_limit);
+            let geometry = (self.mounted_origin, None);
+            let (pieces, _) = vectorcraft_brush::drawing_pieces_with_budget(ex.doc, &brush, &bp, st, ex.brush_plate, geometry, &mut budget);
+            budget.left_out || pieces.iter().any(|piece| meets(ex.painted_box(piece)))
+        })
     }
 
     /// Whether the object can paint outside the box it is measured by. The box bounds plain paths and

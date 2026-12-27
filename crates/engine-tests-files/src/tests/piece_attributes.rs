@@ -92,7 +92,8 @@ fn expand_appearance_leaves_the_attributes_on_the_group_of_pieces() {
 }
 
 /// Expand Appearance makes one image of a path whose fill has a moved image and whose stroke paints
-/// too. The image has the path's attributes and its one slice.
+/// too. The image is see-through and holds ink amounts, so it has an opacity mask and is the only member
+/// of a group. That group has the path's attributes and its one slice.
 #[test]
 fn a_path_expanded_to_one_image_keeps_its_attributes() {
     let (mut s, id) = session(|d| marked(moved_fill_image(d), "sun"));
@@ -100,7 +101,8 @@ fn a_path_expanded_to_one_image_keeps_its_attributes() {
     s.execute("effect.expandAppearance", &json!({"ids": [id.0]})).unwrap();
     let doc = document(&s);
     let image = doc.node(id).unwrap();
-    assert!(matches!(image.kind, NodeKind::Image(_)), "{:?}", image.kind);
+    let Some([only]) = image.children().map(Vec::as_slice) else { panic!("one member: {:?}", image.kind) };
+    assert!(matches!(only.kind, NodeKind::Image(_)) && only.extras().mask.is_some(), "{:?}", only.kind);
     assert_eq!(holders(&doc), (vec![id], vec![id]));
     assert_eq!(image.extras().attrs, before.node(id).unwrap().extras().attrs);
     assert_eq!(doc.object_slices().len(), 1, "one slice");
