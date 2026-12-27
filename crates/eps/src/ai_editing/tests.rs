@@ -14618,6 +14618,71 @@ fn every_first_baseline_kind_comes_back_with_its_minimum() {
     }
 }
 
+/// Area type's inset spacing comes back, also from type drawn larger and from a large canvas,
+/// without a warning. One longer than the reader takes is left out and reported, and the type stays.
+#[test]
+fn area_type_s_inset_spacing_comes_back() {
+    use vectorcraft_doc::{TextKind, TextObject};
+    // The warnings, the inset read back in document points, and whether the frame has a key for it
+    // (after its gutter between columns), of area type drawn at `drawn` times its size on a page
+    // `width` wide.
+    let saved = |inset: f64, drawn: f64, width: f64| {
+        let mut d = Document::new(width, 200.0);
+        let layer = d.layers[0].id;
+        let mut area = TextObject::point(craft_geom::Point::ZERO, "Area", style(12.0, Color::BLACK));
+        area.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 140.0, 160.0)) };
+        area.xf = Affine::scale(drawn);
+        area.area.inset = inset;
+        let area_gutter = area.area.gutter;
+        let n = text_node(&mut d, area);
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+        let out = export_ai_editing(&d, &opts()).unwrap();
+        let back = read_back(&d);
+        let NodeKind::Text(t) = &back.layers[0].children().unwrap()[0].kind else { panic!("type") };
+        assert_eq!(t.plain_text(), "Area", "inset {inset}, drawn at {drawn}");
+        // A large canvas is written at a tenth of its size.
+        let gutter = area_gutter * drawn / if width > 10_000.0 { 10.0 } else { 1.0 };
+        let decoded = text_document(&program(&d));
+        assert!(decoded.contains(&format!("/8 {gutter:?} ")), "{decoded}");
+        (out.warnings, r3(t.area.inset * t.xf.as_coeffs()[0]), decoded.contains(&format!("/8 {gutter:?} /9 ")))
+    };
+    for (inset, drawn, width) in [(0.0, 1.0, 300.0), (8.0, 1.0, 300.0), (8.0, 2.0, 300.0), (8.0, 1.0, 20_000.0)] {
+        assert_eq!(saved(inset, drawn, width), (vec![], r3(inset * drawn), inset > 0.0), "inset {inset}, drawn at {drawn}, on {width}");
+    }
+    // The large canvas's own units hold 20,000 points, but the reader caps the length in points.
+    for width in [300.0, 20_000.0] {
+        assert_eq!(saved(20_000.0, 1.0, width), (vec![writer::TYPE_ATTRIBUTES.to_string()], r3(0.0), false), "on {width}");
+    }
+}
+
+/// Each frame of threaded area type comes back with its own inset spacing.
+#[test]
+fn threaded_frames_come_back_with_their_own_insets() {
+    use vectorcraft_doc::{TextKind, TextObject, TextRun};
+    let mut d = Document::new(300.0, 200.0);
+    let layer = d.layers[0].id;
+    let mut first = TextObject::point(craft_geom::Point::ZERO, "A story that runs from one frame into the next.", style(12.0, Color::BLACK));
+    first.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 120.0, 60.0)) };
+    first.xf = Affine::IDENTITY;
+    first.area.inset = 3.0;
+    let mut second = first.clone();
+    second.runs = vec![TextRun::new("", style(12.0, Color::BLACK))];
+    second.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 80.0, 120.0, 180.0)) };
+    second.area.inset = 5.0;
+    let (first, second) = (text_node(&mut d, first), text_node(&mut d, second));
+    d.text_threads.push(vec![first.id, second.id]);
+    d.insert(Some(layer), usize::MAX, first).unwrap();
+    d.insert(Some(layer), usize::MAX, second).unwrap();
+    let warnings = export_ai_editing(&d, &opts()).unwrap().warnings;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let back = read_back(&d);
+    let insets = back.text_threads.iter().flatten().map(|id| match back.node(*id).map(|n| &n.kind) {
+        Some(NodeKind::Text(t)) => r3(t.area.inset),
+        other => panic!("type: {other:?}"),
+    });
+    assert_eq!(insets.collect::<Vec<_>>(), [r3(3.0), r3(5.0)]);
+}
+
 /// A minimum first baseline with the Ascent first baseline is reported, and kept with the others.
 /// An end bracket of an open path that the reader would read as none is reported, and one further
 /// from the path's end comes back.

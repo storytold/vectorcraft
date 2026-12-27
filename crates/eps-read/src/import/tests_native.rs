@@ -8626,7 +8626,7 @@ fn a_wrapped_area_keeps_the_visible_threaded_path_layer() {
     assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
 }
 
-/// Area type keeps the rows, columns, gutters and first baseline its frame keeps, and so does
+/// Area type keeps the rows, columns, gutters, inset and first baseline its frame keeps, and so does
 /// each frame of a thread; a frame without them keeps the defaults.
 #[test]
 fn area_type_keeps_its_area_type_options() {
@@ -8635,7 +8635,7 @@ fn area_type_keeps_its_area_type_options() {
     };
     let frames = [
         frame((10.0, 50.0, 90.0, 90.0), "/3 2 /4 3 /7 6 /8 4 /10 << /0 0 /1 9 >>"),
-        frame((10.0, 10.0, 40.0, 40.0), "/4 2 /7 5 /8 5 /10 << /0 2 /1 0 >>"),
+        frame((10.0, 10.0, 40.0, 40.0), "/4 2 /7 5 /8 5 /9 2 /10 << /0 2 /1 0 >>"),
         frame((50.0, 10.0, 90.0, 40.0), ""),
     ];
     let doc = document_of(&frames, &[story("Area type in cells\\r", &[0, 1], "/0 0", "/1 6.0"), story("Plain\\r", &[2], "/0 0", "/1 6.0")]);
@@ -8649,6 +8649,7 @@ fn area_type_keeps_its_area_type_options() {
     assert_eq!((a.first_baseline, a.first_baseline_min), (vectorcraft_doc::FirstBaseline::Fixed, 9.0));
     let b = &texts[1].area;
     assert_eq!((b.rows, b.columns, b.gutter, b.row_gutter), (1, 2, 5.0, None));
+    assert_eq!((a.inset, b.inset), (0.0, 2.0));
     assert_eq!(b.first_baseline, vectorcraft_doc::FirstBaseline::CapHeight);
     assert_eq!(texts[2].area, vectorcraft_doc::AreaOptions::default());
 }

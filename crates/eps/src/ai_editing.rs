@@ -141,7 +141,7 @@
 //!   one paint, `/SimpleStyle :`, which holds the pattern or gradient and its place in the document,
 //!   a pattern's in the symbol the type is in), the alignment, indents, spacing, hyphenation,
 //!   justification options, tab stops and direction of each paragraph, and the frame:
-//!   point type's point and matrix, area type's frame, rows, columns, gutters and first baseline,
+//!   point type's point and matrix, area type's frame, rows, columns, gutters, inset and first baseline,
 //!   type on a path's path and span, vertical type, and the frames a threaded story flows through.
 //! - Symbols, as the reader reads them ([`crate::import`]'s `.ai` reader, `read.rs`): every symbol
 //!   of the document defined in the setup after the patterns, in a non-printing block
