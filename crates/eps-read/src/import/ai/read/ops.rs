@@ -1024,15 +1024,8 @@ impl<'a> Reader<'a> {
         let (Some(at), Some(at_look)) = (n.checked_sub(1), n.checked_sub(2).and_then(|i| i.checked_sub(slots))) else { return };
         let (Some(object), Some(look)) = (f.children.get(at), f.children.get(at_look)) else { return };
         // Text of an older format version with no art is neither: it leaves the document.
-        if self.legacy_left_out.contains(&object.id) || self.legacy_left_out.contains(&look.id) {
-            return;
-        }
-        // The look is a group of paths, or one image where an effect (a blur, a shadow) rasterizes it.
-        if !self.hidden_ids.contains(&object.id)
-            || self.hidden_ids.contains(&look.id) != hidden
-            || self.text_looks.contains_key(&look.id)
-            || !matches!(look.kind, NodeKind::Group { clip: false, .. } | NodeKind::Image(_))
-        {
+        let left_out = self.legacy_left_out.contains(&object.id) || self.legacy_left_out.contains(&look.id);
+        if left_out || self.text_looks.contains_key(&look.id) || !are_object_and_look(object, look, hidden, &self.hidden_ids) {
             return;
         }
         // A stroke whose widths are one centered array, on an object other than type whose look draws
@@ -1063,7 +1056,7 @@ impl<'a> Reader<'a> {
         let waits_for_type = self.typed_envelopes.iter().any(|e| e.drawn == object.id);
         let keeps_look = unchecked || unsure || unresolved_instance(object, self.symbol.is_some());
         // One path as an envelope's drawn art would lose its own paint to a style without any.
-        let one_path = art.is_some() && matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+        let one_path = art.is_some() && is_outline(object);
         let unpainted = |st: &ArtStyle| one_path && st.items.is_empty();
         let reads = |st: &&ArtStyle| !(keeps_look || unpainted(st) || sampled && follows_pen(st) || waits_for_type && !st.reads_on_envelopes());
         // A group with drawn looks put back in it is checked against its own look below.
@@ -5438,9 +5431,22 @@ fn follows_pen(st: &crate::import::ai::style::ArtStyle) -> bool {
     })
 }
 
+/// Whether `n` is a path or compound path.
+fn is_outline(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+}
+
 /// Whether `object` is a path or compound path that `st` warps, shown or hidden.
 fn warps_path(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool {
-    st.path_warp && matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+    st.path_warp && is_outline(object)
+}
+
+/// Whether `object` was written on `%_` lines and `look` can be its drawn look, `hidden` or not: a group
+/// of paths, or one image where an effect (a blur, a shadow) rasterizes it.
+fn are_object_and_look(object: &Node, look: &Node, hidden: bool, hidden_ids: &HashSet<NodeId>) -> bool {
+    hidden_ids.contains(&object.id)
+        && hidden_ids.contains(&look.id) == hidden
+        && matches!(look.kind, NodeKind::Group { clip: false, .. } | NodeKind::Image(_))
 }
 
 /// Whether `n` draws when shown, skipping hidden or fully transparent children of its groups and
