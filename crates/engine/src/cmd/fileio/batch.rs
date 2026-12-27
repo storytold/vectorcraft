@@ -718,11 +718,7 @@ struct StepOptions {
 /// Add to the `params` of step `id` the artboards it acts on when it names none, as [`run_steps`] says,
 /// with `artboard` the active one of the batch → is it a Fit to Artwork Bounds step that named none?
 fn name_artboards(s: &Session, id: &str, params: &mut Value, artboard: Option<u64>) -> bool {
-    let key = if crate::ON_ACTIVE_ARTBOARD.contains(&id) {
-        Some("artboard")
-    } else {
-        crate::FIT_ACTIVE_ARTBOARD.contains(&id).then_some("index")
-    };
+    let key = if crate::ON_ACTIVE_ARTBOARD.contains(&id) { Some("artboard") } else { crate::FIT_ACTIVE_ARTBOARD.contains(&id).then_some("index") };
     // A paste step that names its `artboards` keeps them; one that names neither key, while the
     // Artboard tool is chosen with several artboards selected, pastes on those.
     let names_artboards = id.starts_with("edit.pasteIn")
