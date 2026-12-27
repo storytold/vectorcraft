@@ -2744,6 +2744,8 @@ impl Story {
         ends.dedup();
         if wraps || (!ends.is_empty() && t.in_shaped_frame()) {
             t.keep_source_lines(ends, hyphens);
+            let unset = self.paras.iter().all(|(_, p)| p.every_line.is_none());
+            t.source_lines.iter_mut().for_each(|lines| lines.composer_unset = unset);
         }
     }
 
@@ -6339,6 +6341,20 @@ mod tests {
         // In a round frame a line of its own is kept too.
         let round = FrameKind::Area(circle(), AreaFrame::default(), NO_MATRIX);
         assert_eq!(kept("one\r", &[(4, false)], round), Some((vec![3], vec![])));
+    }
+
+    /// Files VectorCraft saved before it wrote the composer give paragraphs none: the lines kept from
+    /// them say so, and those of a paragraph with either composer don't.
+    #[test]
+    fn kept_lines_tell_that_the_file_gives_no_composer() {
+        for (every_line, unset) in [(None, true), (Some(false), false), (Some(true), false)] {
+            let mut s = story("one two\r", &[0.0], &Para { every_line, ..Para::default() });
+            s.frames = vec![FrameKind::Area(area_segments(), AreaFrame::default(), NO_MATRIX)];
+            s.laid_out = vec![(4, false), (8, false)];
+            let node = s.node(NodeId(1), 0, (0.0, 0.0), Affine::IDENTITY).unwrap();
+            let NodeKind::Text(t) = node.kind else { panic!("not text") };
+            assert_eq!(t.source_lines.map(|l| l.composer_unset), Some(unset), "{every_line:?}");
+        }
     }
 
     /// A `\x03` ends a line inside its paragraph: it comes in as a forced line break, and the

@@ -204,7 +204,7 @@ fn compose_para(
 
 /// How far past its room, as a share of the room, a line a file laid out may run and still be kept:
 /// a font a file carries has no kerning, so a line the file filled comes out a little wider here.
-const SOURCE_LINE_OVERRUN: f64 = 0.01;
+pub(super) const SOURCE_LINE_OVERRUN: f64 = 0.01;
 
 /// How much of its room a line a file laid out may leave after its next word and still be kept: the
 /// rag zone of the every-line composer ([`compose_para`]).
@@ -213,8 +213,8 @@ const SOURCE_LINE_RAG: f64 = 1.0 / 6.0;
 /// The breaks of left-to-right paragraph `pr` (glyphs `sg`, the first `marker` its list marker's)
 /// as its file laid it out in `lines`: the glyph each line ends before and whether a hyphen ends
 /// it, as [`compose_para`] gives them. None, so that the paragraph is composed, when the file has no
-/// break in it (one line where every line is as wide), a break falls inside a glyph, or the lines don't suit the room there is here: one
-/// runs past it (the type shows in a wider substitute font), or leaves so much of it that its next
+/// break in it (one line where every line is as wide), a break falls inside a glyph, or the lines
+/// don't suit the room there is here: one runs past it (the type shows in a wider substitute font), or leaves so much of it that its next
 /// word would have fit (an object it wraps round in the file is hidden or was moved). A line is as
 /// wide as it is set: a justified one with its spacing closed as far as `flex` lets it, an aligned
 /// one without the tracking after its last character, and each without what hangs outside it

@@ -1655,7 +1655,7 @@ fn checked_source(
     // A word space may close by 2 pt.
     let flex: Vec<Flex> = glyphs.iter().map(|g| Flex { word: (0.0, if g.ch == ' ' { 2.0 } else { 0.0 }), ..Flex::default() }).collect();
     let regions = region::Region::cells(&frame.to_path(0.1), &LayoutOptions::default(), wrap);
-    let lines = vectorcraft_doc::SourceLines { ends: ends.to_vec(), hyphens: vec![], inputs: 0 };
+    let lines = vectorcraft_doc::SourceLines { ends: ends.to_vec(), hyphens: vec![], composer_unset: false, inputs: 0 };
     let pen = source_pen(&regions);
     flow::source_breaks(&lines, &(0..text.len()), 0, &glyphs, &[], &flex, share, para, &pen)
 }
@@ -1729,7 +1729,7 @@ fn a_files_line_is_measured_as_it_is_set() {
         }
         let flex: Vec<Flex> = glyphs.iter().map(|g| Flex { glyph: (0.0, g.adv / 10.0), ..Flex::default() }).collect();
         let regions = region::Region::cells(&Rect::new(0.0, 0.0, w, 100.0).to_path(0.1), &LayoutOptions::default(), &[]);
-        let lines = vectorcraft_doc::SourceLines { ends: vec![6, 7], hyphens: vec![], inputs: 0 };
+        let lines = vectorcraft_doc::SourceLines { ends: vec![6, 7], hyphens: vec![], composer_unset: false, inputs: 0 };
         flow::source_breaks(&lines, &(0..text.len()), 0, &glyphs, &[], &flex, None, &para, &source_pen(&regions)).is_some()
     };
     assert!(scaled(19.0) && !scaled(17.0));
@@ -1784,7 +1784,7 @@ fn checking_a_files_lines_leaves_the_layouts_steps() {
     let glyphs = full_width("ABCD EFGH");
     let para = ParaStyle::default();
     for ends in [vec![5, 9], vec![2, 9]] {
-        let lines = vectorcraft_doc::SourceLines { ends, hyphens: vec![], inputs: 0 };
+        let lines = vectorcraft_doc::SourceLines { ends, hyphens: vec![], composer_unset: false, inputs: 0 };
         let check = |pen: &breaking::Pen<'_>| flow::source_breaks(&lines, &(0..9), 0, &glyphs, &[], &[], None, &para, pen);
         let pen = source_pen(&regions);
         let search = pen.search.left();

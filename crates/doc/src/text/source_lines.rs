@@ -16,6 +16,9 @@ pub struct SourceLines {
     /// Those of [`Self::ends`] that split a word with a hyphen, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hyphens: Vec<usize>,
+    /// The file gives none of the type's paragraphs a composer, so its breaks tell which one it was.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub composer_unset: bool,
     /// What decides the breaks, as the file had it ([`TextObject::line_break_inputs`]).
     pub inputs: u64,
 }
@@ -155,7 +158,7 @@ impl TextObject {
     /// Keep the lines the type's file laid it out in: `ends` and `hyphens` as [`SourceLines`] has
     /// them, for the type as it is now. Nothing is kept for type that isn't horizontal area type.
     pub fn keep_source_lines(&mut self, ends: Vec<usize>, hyphens: Vec<usize>) {
-        self.source_lines = self.line_break_inputs().map(|inputs| Box::new(SourceLines { ends, hyphens, inputs }));
+        self.source_lines = self.line_break_inputs().map(|inputs| Box::new(SourceLines { ends, hyphens, composer_unset: false, inputs }));
     }
 
     /// Give area type the frame `frame`, and return the one it had. The lines its file laid it out

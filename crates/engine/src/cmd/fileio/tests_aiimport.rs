@@ -2254,5 +2254,12 @@ fn area_type_from_a_file_keeps_its_lines_through_saving_and_an_edit() {
     t.keep_source_lines(lines.clone(), vec![]);
     open(&mut s, "every.vectorcraft", &vectorcraft_format::save(&every, false), json!({})).unwrap();
     let t = imported_frame(&s.doc().unwrap().doc, id);
-    assert_eq!((t.para.composer, ends(t)), (Composer::EveryLine, lines));
+    assert_eq!((t.para.composer, ends(t)), (Composer::EveryLine, lines.clone()));
+
+    // From a file that gives no composer, it takes the one that finds them.
+    let Some(NodeKind::Text(t)) = every.node_mut(id).map(|n| &mut n.kind) else { panic!("type") };
+    t.source_lines.iter_mut().for_each(|kept| kept.composer_unset = true);
+    open(&mut s, "unset.vectorcraft", &vectorcraft_format::save(&every, false), json!({})).unwrap();
+    let t = imported_frame(&s.doc().unwrap().doc, id);
+    assert_eq!((t.para.composer, ends(t)), (Composer::SingleLine, lines));
 }

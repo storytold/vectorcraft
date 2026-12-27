@@ -261,6 +261,73 @@ fn outlines_run_backward(layout: &TextLayout) -> bool {
     layout.glyphs.iter().chain(&layout.ruby).map(|g| g.outline.area()).find(|a| *a != 0.0).is_some_and(|a| a < 0.0)
 }
 
+/// Where the lines of `text` that end before the bytes `ends` end without the spaces they wrap at,
+/// read in one pass over the text. None when the ends are out of order or not in the text.
+fn ink_ends(text: &str, ends: impl Iterator<Item = usize>) -> Option<Vec<usize>> {
+    let (mut from, mut ink) = (0, 0);
+    ends.map(|end| {
+        let line = text.get(from..end)?.trim_end();
+        if !line.is_empty() {
+            ink = from + line.len();
+        }
+        from = end;
+        Some(ink)
+    })
+    .collect()
+}
+
+/// Area type that keeps the lines its file laid it out in ([`vectorcraft_doc::SourceLines`]), whose
+/// file gives it no composer, so that it is set in the Every-line one: takes the Single-line
+/// Composer when that finds more of those breaks, at least half of them, so that the lines an edit
+/// doesn't reach stay where they are. Whether it did. Its wrap objects and fonts must be settled.
+/// Type with right-to-left text or a Mojikumi set of its own is left as it is, as vertical type is:
+/// it doesn't keep its file's lines.
+pub fn take_source_composer(db: &FontDb, t: &mut TextObject) -> bool {
+    use vectorcraft_doc::{Composer, ParaDirection::RightToLeft};
+    let Some(lines) = t.source_lines_in_use().filter(|lines| lines.composer_unset) else { return false };
+    if t.para_styles().any(|p| p.composer != Composer::EveryLine || p.direction == Some(RightToLeft) || p.mojikumi_set.is_some())
+        || t.runs.iter().any(|r| r.style.char_direction == Some(RightToLeft) || r.text.contains(super::starts_bidi))
+    {
+        return false;
+    }
+    let text = t.plain_text();
+    // The lines that wrap: not those that end at a forced break or with the text, seen before their
+    // spaces are left out.
+    let is_break = |c: char| matches!(c, '\n' | '\u{2028}');
+    let forced = |end: usize| {
+        let Some((line, rest)) = text.split_at_checked(end) else { return true };
+        line.ends_with(is_break) || rest.is_empty() || rest.starts_with(is_break)
+    };
+    let wraps_of = |ends: &[usize]| {
+        let ink = ink_ends(&text, ends.iter().copied())?;
+        let mut wraps: Vec<usize> = ends.iter().zip(ink).filter(|(end, _)| !forced(**end)).map(|(_, ink)| ink).collect();
+        wraps.dedup();
+        Some(wraps)
+    };
+    let Some(wraps) = wraps_of(&lines.ends) else { return false };
+    if wraps.is_empty() {
+        return false;
+    }
+    // The room a kept line may run past, since the fonts are as much wider here ([`super::flow`]).
+    let mut probe = t.clone();
+    let TextKind::Area { frame } = &probe.kind else { return false };
+    let slack = frame.bounds().map_or(0.0, |b| b.width()) / probe.area.columns.max(1) as f64 * super::flow::SOURCE_LINE_OVERRUN / 2.0;
+    probe.edit_paras(None, |p| p.right_indent -= slack);
+    let found = |composer| {
+        let laid = layout_with(db, &probe, &LayoutOptions { composer: Some(composer), ..object_options(&probe, false) });
+        let ends: Vec<usize> = laid.lines.iter().map(|l| l.end).collect();
+        wraps_of(&ends).unwrap_or_default().iter().filter(|end| wraps.binary_search(end).is_ok()).count()
+    };
+    let single = found(Composer::SingleLine);
+    if single * 2 < wraps.len() || single <= found(Composer::EveryLine) {
+        return false;
+    }
+    let (ends, hyphens) = (lines.ends.clone(), lines.hyphens.clone());
+    t.edit_paras(None, |p| p.composer = Composer::SingleLine);
+    t.keep_source_lines(ends, hyphens);
+    true
+}
+
 /// The underline and strikethrough bars of `t` laid out as `layout` (#847): per run and line, a
 /// bar from the stretch's first glyph to its last one's advance, placed and sized by the font's
 /// own underline and strikeout metrics through the glyph's transform (so the size, baseline shift
