@@ -153,6 +153,28 @@ fn a_swatch_color_on_a_stop_or_a_point_keeps_its_model_in_a_cmyk_document() {
     assert_eq!(g.freeform.map(|f| f.points[1].color), Some(orange));
 }
 
+/// A swatch color applied to the selected stop or freeform point in the pass where a canvas press committed a
+/// field's preview is written, and the field's own release still finds that commit.
+#[test]
+fn a_swatch_color_is_written_beside_a_preview_the_canvas_press_committed() {
+    let red = Color::rgb8(255, 0, 0);
+    let blue = Color::rgb8(0, 0, 255);
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.canvas.committed_preview = true;
+    assert_eq!(recolor_selected(&mut app, red, &json!({})), Ok(true));
+    let Paint::Gradient(g) = active_paint(&app) else { panic!("a gradient fill") };
+    assert_eq!(g.gradient.stops[1].color, red);
+    assert!(std::mem::take(&mut app.canvas.committed_preview), "the field's release still finds the commit");
+    app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+    app.run("paint.freeform.selectPoint", json!({"index": 1})).unwrap();
+    app.canvas.committed_preview = true;
+    assert_eq!(recolor_selected(&mut app, blue, &json!({})), Ok(true));
+    let Paint::Gradient(g) = active_paint(&app) else { panic!("a gradient fill") };
+    assert_eq!(g.freeform.map(|f| f.points[1].color), Some(blue));
+    assert!(app.canvas.committed_preview, "the field's release still finds the commit");
+}
+
 /// While the Shape Builder paints with a freeform fill, which lies on no object, the panel shows
 /// that fill's stops, and a swatch color recolors the selected stop instead of a point. Lines
 /// mode gives the fill a freeform state without points, which the stops edit keeps.

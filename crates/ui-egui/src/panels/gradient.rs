@@ -833,7 +833,7 @@ pub(crate) fn recolor_selected(app: &mut VectorcraftApp, c: Color, params: &Valu
     if edits_points(app, &g) {
         let Some(i) = app.session.selected_freeform_point().filter(|i| *i < shown_proxy_points(app, &g).points.len()) else { return Ok(false) };
         let params = json!({ "index": i, "color": super::color_json(&c), "keepModel": true, "stroke": !app.session.fill_active });
-        return try_edit_point(app, "Gradient", params, Live::Released).map(|()| true);
+        return beside_committed_preview(app, |app| try_edit_point(app, "Gradient", params, Live::Released)).map(|()| true);
     }
     let Some(i) = app.session.shown_stop().filter(|i| *i < g.gradient.stops.len()) else { return Ok(false) };
     let link = dropped_link(app, params);
@@ -849,7 +849,7 @@ fn recolor_stop(app: &mut VectorcraftApp, g: &Gradient, i: usize, c: Color, link
             patch["swatch"] = json!(name);
             patch["tint"] = json!(f64::from(tint) * 100.0);
         }
-        edit_stop(app, i, patch, true, Some(i), Live::Released)
+        beside_committed_preview(app, |app| edit_stop(app, i, patch, true, Some(i), Live::Released))
     } else {
         let (v, i) = drop_color(g, Some(i), 0.0, c, link);
         write_dropped(app, &v, i)
@@ -859,9 +859,18 @@ fn recolor_stop(app: &mut VectorcraftApp, g: &Gradient, i: usize, c: Color, link
 /// Write `stops`, which hold a dropped color at stop `i`, with their color models kept, and select that stop; an edit
 /// that fails returns its error.
 fn write_dropped(app: &mut VectorcraftApp, stops: &[GradientStop], i: usize) -> Result<(), String> {
-    try_set_stops(app, stops, true, Live::Released)?;
+    beside_committed_preview(app, |app| try_set_stops(app, stops, true, Live::Released))?;
     select_written_stop(app, Some(i), Live::Released);
     Ok(())
+}
+
+/// Run `write`, the edit of a clicked or dropped paint. A canvas press in the same pass may have committed a field's
+/// preview; that mark is for the field's own release, so `write` neither uses it up nor is skipped for it.
+fn beside_committed_preview(app: &mut VectorcraftApp, write: impl FnOnce(&mut VectorcraftApp) -> Result<(), String>) -> Result<(), String> {
+    let committed = std::mem::take(&mut app.canvas.committed_preview);
+    let written = write(app);
+    app.canvas.committed_preview = committed;
+    written
 }
 
 /// Whether the Location gesture whose preview is open moves stop `index` of the gradient behind the active proxy.
