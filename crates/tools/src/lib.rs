@@ -25,6 +25,7 @@ pub mod distort;
 pub mod draw2;
 pub mod drawn;
 pub mod extra;
+pub mod fit_text;
 pub mod guides;
 pub mod intertwine;
 pub mod meshblend;
@@ -78,6 +79,7 @@ mod cursor;
 mod input;
 mod kept_patterns;
 mod readout;
+mod swatch_place;
 
 pub use context::{
     DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, anchor_size_delta,
@@ -88,6 +90,7 @@ pub(crate) use input::PressCmd;
 pub use input::{Action, Mods, PenPose, PointerEvent, PointerKind, ToolKey};
 pub use kept_patterns::KeptPatterns;
 pub use readout::Readout;
+pub use swatch_place::{SwatchPlace, SwatchPlaces};
 
 /// Visual feedback drawn by the UI in screen space (coordinates here are document space).
 #[derive(Clone, Debug, PartialEq)]
@@ -541,6 +544,8 @@ pub fn create(id: &str) -> Box<dyn Tool> {
         quickpen::ID => Box::new(quickpen::QuickPenTool::default()),
         // Not in the toolbar: `file.place.queue` loads it.
         "place" => Box::new(place::PlaceTool::default()),
+        // Not in the toolbar: `type.fitTextToPath` loads it.
+        fit_text::ID => Box::new(fit_text::FitTextTool::default()),
         three_point_arc::ID => Box::new(three_point_arc::ThreePointArcTool::default()),
         other => symbolism::create(other)
             .or_else(|| builder::create(other))

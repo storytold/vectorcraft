@@ -55,8 +55,8 @@ use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_color::gradient::{MAX_REPEATS, MIDPOINT_RANGE, MIN_STOPS, insert_stop, move_stop, remove_stop, set_midpoint};
 use vectorcraft_color::{
-    Color, ContourDirection, ContourGradient, Freeform, FreeformMode, Gradient, GradientKind, GradientMethod, GradientPaint, GradientSpread,
-    GradientStop, MidpointCurve, Paint,
+    Color, ContourCorners, ContourDirection, ContourGradient, Freeform, FreeformMode, Gradient, GradientKind, GradientMethod, GradientPaint,
+    GradientSpread, GradientStop, MidpointCurve, Paint,
 };
 use vectorcraft_doc::inks::SpotInks;
 use vectorcraft_doc::{Document, Selection, StrokeGradientMode};
@@ -1388,6 +1388,17 @@ fn contour_fields(app: &mut VectorcraftApp, ui: &mut Ui, contour: ContourGradien
         if let Some(direction) = pick.events.committed() {
             edit(app, json!({"contour": {"direction": direction}}), Live::Released);
         }
+        // An inward ramp meets in a sharp line at every corner.
+        if contour.direction == ContourDirection::Outward {
+            let corners = icon_entries([
+                (ContourCorners::Round, "dc-join-round", tl!("Round Corners")),
+                (ContourCorners::Sharp, "dc-join-miter", tl!("Sharp Corners")),
+            ]);
+            let pick = Segmented::new(tl!("Corners"), Bind::given(contour.corners), &corners).show(ui);
+            if let Some(corners) = pick.events.committed() {
+                edit(app, json!({"contour": {"corners": corners}}), Live::Released);
+            }
+        }
         let field = NumberField::length(tl!("Distance"), Bind::given(Some(contour.distance)), crate::canvas::general_lengths(app))
             .range(0.001..=ContourGradient::MAX_DISTANCE)
             .edit_target(field_target(app))
@@ -1417,8 +1428,9 @@ fn angle_field(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, placed:
 }
 
 /// The Aspect Ratio field with its icon. The default gradient (with nothing selected, or the Live
-/// Paint Bucket's) fits each object and has no aspect: the field is dimmed for it, and for a
-/// gradient that is not centred or follows a stroke.
+/// Paint Bucket's) fits each object and has an aspect only when a gradient swatch gives it one: the
+/// field shows that one and is dimmed for the default gradient, and for a gradient that is not
+/// centred or follows a stroke.
 fn aspect_field(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, placed: bool, draft: Option<&GradientPaint>) {
     let kind = g.gradient.kind;
     let radial = kind.is_centered() && placed && app.session.gradient_edit_has_objects(!app.session.fill_active);
