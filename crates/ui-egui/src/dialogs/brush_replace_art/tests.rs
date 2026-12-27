@@ -3,6 +3,12 @@ use vectorcraft_doc::NodeId;
 
 use super::super::brush_delete::tests::{answer, app, save_for_revert};
 use super::*;
+use crate::VectorcraftApp;
+
+/// The module's `pump`, on the interface's own app.
+fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    super::pump(app, ctx);
+}
 
 include!("../../tests/support/dialogs/brush_replace_art/tests.rs");
 

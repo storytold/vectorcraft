@@ -76,7 +76,7 @@ Script page-item and layer objects become stale after `file.revert`, including w
 
 Script appearance and geometry setters reject objects on locked artboards. Assigning the current opacity remains allowed when it changes no graph styling. Position, size and stacking-order setters also reject objects excluded by selection filtering, including locked guide paths. `crates/engine/src/tests/script_dom.rs` covers refused edits, unchanged documents and undo history, and editing a guide after unlocking it.
 
-**Layers appearance marker (#8710):** A small hollow diamond marks an item's own appearance or transparency, distinct from the double ring for targeting and the selected-art square. A tooltip explains the current marker state. Existing targeting, dragging and Alt-copy behavior are retained. This follow-up depends on Hassan1305's #8757 and preserves its visible target ring and four-state coverage. Source and focused native Layers-panel coverage are in `crates/ui-egui/src/panels/layers/cells.rs`, `crates/ui-egui/src/panels/layers/rows.rs` and `crates/ui-egui/src/panels/layers/tests.rs`; runtime validation is pending. Scores and estimates are unchanged.
+**Layers appearance marker (#8710):** A small hollow diamond marks an item's own appearance or transparency, distinct from the double ring for targeting and the selected-art square. A tooltip explains the current marker state. Existing targeting, dragging and Alt-copy behavior are retained. This follow-up depends on Hassan1305's #8757 and preserves its visible target ring and four-state coverage. Source and focused native Layers-panel coverage are in `crates/ui-dialogs/src/panels/layers/cells.rs`, `crates/ui-egui/src/panels/layers/rows.rs` and `crates/ui-egui/src/panels/layers/tests.rs`; runtime validation is pending. Scores and estimates are unchanged.
 
 **Tools toolbar search (#8758):** Search sits beside Edit Toolbar in the two-column Tools panel. A one-column Tools panel shows Edit Toolbar alone, so the default rail fits a 1000 pt window; Search there is in Help › Search Commands… and its shortcut, and in the title bar while the app bar is wide enough to show it. It opens the existing command palette, which finds and activates tools, and is disabled while a modal window is open. Edit Toolbar keeps the existing native customization drawer and focus opener. Focused toolbar-frame cases in `crates/ui-egui/src/toolbar/tests.rs` cover layout, actual search/tool activation, dialog admission and retained document/history/customization behavior. Scores and estimates are unchanged.
 
@@ -317,9 +317,10 @@ implementations.
 | [#6410](https://github.com/storytold/vectorcraft/issues/6410), live SVG and XML editor | Partial, [#11963](https://github.com/storytold/vectorcraft/pull/11963) and [#12940](https://github.com/storytold/vectorcraft/pull/12940) merged | The SVG Source panel edits IDs, classes, ordinary path geometry and opacity. Broader native document editing through XML remains to be designed. |
 
 This closure rate measures these nine requests only. The headline breadth,
-depth and readiness figures below use different denominators. They come from the
-scored pass of 2026-12-23 across the complete feature-area table, and requests
-like these nine do not change them.
+depth and readiness figures below use different denominators. Breadth comes from the
+scored pass of 2026-12-23. The 2026-12-27 depth score uses the full feature-area table.
+[Readiness](#ready-for-real-work) uses 16 areas with discounts for mainstream work and weighted
+dimensions for full Illustrator use. Requests like these nine do not change the scores.
 
 ### Current built-in inventory
 
@@ -453,26 +454,26 @@ Performance changes count as improvements to existing workflows.
 | Selection, transform and align | Group expansion batches path lookups ([#13264](https://github.com/storytold/vectorcraft/pull/13264)); blends and envelopes are selected by their painted artwork ([#13099](https://github.com/storytold/vectorcraft/pull/13099)) | No missing feature is known |
 | Drawing tools | Polygon and star edge lengths ([#11643](https://github.com/storytold/vectorcraft/pull/11643)); Curvature hover preview cleanup ([#13297](https://github.com/storytold/vectorcraft/pull/13297)) | No missing feature is known |
 | Path operations | Context menu expansion ([#13419](https://github.com/storytold/vectorcraft/pull/13419)) | No missing feature is known |
-| Color, swatches, gradients, patterns and mesh | Color choices skip pattern-only libraries ([#13379](https://github.com/storytold/vectorcraft/pull/13379)); translated swatch names and inline renaming ([#13441](https://github.com/storytold/vectorcraft/pull/13441), [#13456](https://github.com/storytold/vectorcraft/pull/13456)) | Spot plates in some PDF gradients, freeform and mixed spot gradients in SVG, Eyedropper drag to the desktop on Wayland, in browsers and on the BSDs |
-| Strokes, brushes and width profiles | Paintbrush query reuse ([#13420](https://github.com/storytold/vectorcraft/pull/13420)); brushes used by styles are retained ([#13012](https://github.com/storytold/vectorcraft/pull/13012)) | Bristle brush: the warning above 30 strokes, and number keys for paint opacity |
-| Appearance, transparency, styles and masks | Clear clipping on layers left with ruler guides ([#13375](https://github.com/storytold/vectorcraft/pull/13375)); clipping effect bounds are kept when separate type paint is grouped ([#13325](https://github.com/storytold/vectorcraft/pull/13325)) | Raster effects in Use Preview Bounds for repeat, blend and envelope source art and area type frames |
-| Type core | Browser session font files ([#13217](https://github.com/storytold/vectorcraft/pull/13217)); inline graphics draw in reshaped type ([#13108](https://github.com/storytold/vectorcraft/pull/13108)) | Settings for new type with nothing selected, hyphenation for many languages, some color font glyphs, Middle Eastern leftovers |
-| Advanced type | Retype ranks installed fonts for raster lettering ([#13471](https://github.com/storytold/vectorcraft/pull/13471)); favorite matches and variable CFF2 export ([#13462](https://github.com/storytold/vectorcraft/pull/13462), [#13020](https://github.com/storytold/vectorcraft/pull/13020)) | Retype recognition depth and scan mode; Mojikumi Settings dialog and `.mjk` files |
-| Symbols, blends, envelopes, Repeat and perspective | Blend Options creates blends ([#11297](https://github.com/storytold/vectorcraft/pull/11297)); Smooth Color opacity steps and linked duplicates ([#13114](https://github.com/storytold/vectorcraft/pull/13114), [#13358](https://github.com/storytold/vectorcraft/pull/13358)) | More on-canvas editing of dynamic symbols, brush interpolation in blends |
-| Image Trace, graphs and image tools | Local tracing implementation with existing preset guidance; proposals for photo presets and Paths/Corners control behavior are open ([#2699](https://github.com/storytold/vectorcraft/pull/2699), [#2698](https://github.com/storytold/vectorcraft/pull/2698)) | Mockup panel, preview of an untraced image in the web app |
-| Live vector effects | Context Expand Appearance ([#13419](https://github.com/storytold/vectorcraft/pull/13419)) | Pathfinder Trap for gradients and patterns |
-| 3D and Materials | Map Art slider ranges and preview bounds ([#13213](https://github.com/storytold/vectorcraft/pull/13213), [#12873](https://github.com/storytold/vectorcraft/pull/12873)); material catalog ([#13072](https://github.com/storytold/vectorcraft/pull/13072)) | Ray tracing, Substance materials and a material library, gradients and patterns in Rendered mode, some gradients and patterns in 3D export, overlapping solids in the shaded view |
-| Raster effects | Gaussian pass buffer reuse and radial blur sample loading ([#13481](https://github.com/storytold/vectorcraft/pull/13481), [#13484](https://github.com/storytold/vectorcraft/pull/13484)) | Comparison of the filters' look with the documented effects |
+| Color, swatches, gradients, patterns and mesh | Color choices skip pattern-only libraries ([#13379](https://github.com/storytold/vectorcraft/pull/13379)); translated swatch names and inline renaming ([#13441](https://github.com/storytold/vectorcraft/pull/13441), [#13456](https://github.com/storytold/vectorcraft/pull/13456)) | Spot plates in some PDF gradients, freeform and mixed spot gradients in SVG |
+| Strokes, brushes and width profiles | Paintbrush query reuse ([#13420](https://github.com/storytold/vectorcraft/pull/13420)); brushes used by styles are retained ([#13012](https://github.com/storytold/vectorcraft/pull/13012)) | No missing feature is known |
+| Appearance, transparency, styles and masks | Clear clipping on layers left with ruler guides ([#13375](https://github.com/storytold/vectorcraft/pull/13375)); clipping effect bounds are kept when separate type paint is grouped ([#13325](https://github.com/storytold/vectorcraft/pull/13325)) | No missing feature is known |
+| Type core | Browser session font files ([#13217](https://github.com/storytold/vectorcraft/pull/13217)); inline graphics draw in reshaped type ([#13108](https://github.com/storytold/vectorcraft/pull/13108)) | Hyphenation without a Language pack for some languages, some color font glyphs, split caret on paths and at warichu boundaries, plus composer choice and diacritic positions in `.ai`, EPS, and PDF exchange |
+| Advanced type | Retype ranks loaded fonts for raster lettering ([#13471](https://github.com/storytold/vectorcraft/pull/13471)); favorite matches and variable CFF2 export ([#13462](https://github.com/storytold/vectorcraft/pull/13462), [#13020](https://github.com/storytold/vectorcraft/pull/13020)) | Retype panel ranking for compound outlined words and near matches for outlines in installed fonts that are not loaded; Mojikumi Settings dialog and `.mjk` files |
+| Symbols, blends, envelopes, Repeat and perspective | Blend Options creates blends ([#11297](https://github.com/storytold/vectorcraft/pull/11297)); Smooth Color opacity steps and linked duplicates ([#13114](https://github.com/storytold/vectorcraft/pull/13114), [#13358](https://github.com/storytold/vectorcraft/pull/13358)) | Brush interpolation in blends |
+| Image Trace, graphs and image tools | Local tracing with photo presets and Paths and Corners controls | Mockup panel, preview of an untraced image in the web app |
+| Live vector effects | Context Expand Appearance ([#13419](https://github.com/storytold/vectorcraft/pull/13419)) | Pathfinder Trap for freeform and contour gradients |
+| 3D and Materials | Map Art slider ranges and preview bounds ([#13213](https://github.com/storytold/vectorcraft/pull/13213), [#12873](https://github.com/storytold/vectorcraft/pull/12873)); material catalog ([#13072](https://github.com/storytold/vectorcraft/pull/13072)) | Ray tracing, Substance materials, gradients and patterns in Rendered mode, some gradients and patterns in 3D export, overlapping solids in the shaded view |
+| Raster effects | Gaussian pass buffer reuse and radial blur sample loading ([#13481](https://github.com/storytold/vectorcraft/pull/13481), [#13484](https://github.com/storytold/vectorcraft/pull/13484)) | Another pass over the look of seven filters |
 | Layers, artboards and document setup | Artboard Guide Label color ([#13454](https://github.com/storytold/vectorcraft/pull/13454)); Locate Object scrolls to an offscreen layer ([#13273](https://github.com/storytold/vectorcraft/issues/13273)) | No missing feature is known |
 | View and navigation | Menu toggle checkmarks ([#13343](https://github.com/storytold/vectorcraft/pull/13343)); infinite canvas tile caching ([#13124](https://github.com/storytold/vectorcraft/pull/13124)) | Floating document windows outside the main window on Wayland and the web, scroll bars over the fixed canvas |
 | File formats | Existing AI, EPS and PDF exchange workflows; mirrored type import and live symbol type save ([#13091](https://github.com/storytold/vectorcraft/pull/13091), [#13111](https://github.com/storytold/vectorcraft/pull/13111)) | `.ai` save and `.ai`/EPS open of more live constructs, the rest of FreeHand, PDF text over several lines, older `.ai` versions, linked pictures of Word documents, `.doc` lists, Multichannel PSD |
 | Guides, grids and snapping | Smart Guides retain in-range spacing candidates ([#13311](https://github.com/storytold/vectorcraft/pull/13311)); nearest-point distance optimization ([#13308](https://github.com/storytold/vectorcraft/pull/13308)) | Comparison with 30.0's floating Snapping panel |
-| Export | Asset Export and 3D asset collection avoid unnecessary ID work ([#13402](https://github.com/storytold/vectorcraft/pull/13402), [#13465](https://github.com/storytold/vectorcraft/pull/13465)); the last successful format and artboard choices are remembered ([#13139](https://github.com/storytold/vectorcraft/pull/13139)) | Save for Web Output Settings |
+| Export | Asset Export and 3D asset collection avoid unnecessary ID work ([#13402](https://github.com/storytold/vectorcraft/pull/13402), [#13465](https://github.com/storytold/vectorcraft/pull/13465)); the last successful format and artboard choices are remembered ([#13139](https://github.com/storytold/vectorcraft/pull/13139)) | Tables, image maps and settings files in Save for Web's Output Settings |
 | Print and color management | Solo separation ink uses its ink color ([#11711](https://github.com/storytold/vectorcraft/pull/11711)); Smooth Color plate alignment ([#13497](https://github.com/storytold/vectorcraft/pull/13497)); In-RIP Separations | In-RIP Separations of overprinting freeform and contour gradients, and of placed DCS spot plates at Level 2, without a spot swatch of their ink, or beyond 28 in an image |
-| Automation | Actions, Variables and scripting workflows; type-path paint targets replay ([#13126](https://github.com/storytold/vectorcraft/pull/13126)) | More script members, AppleScript and VBScript, more `.aia` steps with values, two Batch options |
-| UI chrome | Dockable Quick Actions and Attributes flyout correction ([#13351](https://github.com/storytold/vectorcraft/pull/13351), [#13423](https://github.com/storytold/vectorcraft/pull/13423)); Preferences size and profile default colors ([#13495](https://github.com/storytold/vectorcraft/pull/13495), [#13498](https://github.com/storytold/vectorcraft/pull/13498)) | More Properties controls per selection, context menus in the remaining panels, macOS Application Frame and Application Bar, Discover articles |
-| Libraries, Links and Package | Library selection avoids idle name copies ([#13382](https://github.com/storytold/vectorcraft/pull/13382)) | Place Linked, renaming graphics |
-| Generative AI | Shared provider contracts provide groundwork | Provider availability and Turntable scope ([#4596](https://github.com/storytold/vectorcraft/issues/4596), [#6319](https://github.com/storytold/vectorcraft/issues/6319)) |
+| Automation | Actions, Variables and scripting workflows; type-path paint targets replay ([#13126](https://github.com/storytold/vectorcraft/pull/13126)) | More script members, AppleScript inside a document, VBScript, more `.aia` steps with values |
+| UI chrome | Dockable Quick Actions and Attributes flyout correction ([#13351](https://github.com/storytold/vectorcraft/pull/13351), [#13423](https://github.com/storytold/vectorcraft/pull/13423)); Preferences size and profile default colors ([#13495](https://github.com/storytold/vectorcraft/pull/13495), [#13498](https://github.com/storytold/vectorcraft/pull/13498)) | More Properties controls per selection, context menus in the remaining panels, Discover articles |
+| Libraries, Links and Package | Library selection avoids idle name copies ([#13382](https://github.com/storytold/vectorcraft/pull/13382)) | Place Linked |
+| Generative AI | ArtCraft sign-in and credits ([#14801](https://github.com/storytold/vectorcraft/pull/14801)); AI Enlarge ([#14928](https://github.com/storytold/vectorcraft/pull/14928)); Generate Image and the ArtCraft Library ([#15219](https://github.com/storytold/vectorcraft/pull/15219), [#15243](https://github.com/storytold/vectorcraft/pull/15243)) | Turntable ([#6319](https://github.com/storytold/vectorcraft/issues/6319)) |
 
 The application still builds its local `vectorcraft-trace` crate. Adoption of
 shared trace improvements requires a separate integration and output validation
@@ -489,10 +490,11 @@ by the rule in [How this was measured](#how-this-was-measured-2026-10-10).
 
 ## Headline
 
-Breadth and depth come from the scored pass of 2026-12-23, by the rule in
+Breadth comes from the scored pass of 2026-12-23 and depth from the one of 2026-12-27, by the rule in
 [How this was measured](#how-this-was-measured-2026-10-10), and leave generative
-AI out. The mainstream and full readiness figures apply that depth to the
-discounts and dimensions of 2026-10-10. The essentials figure and the hours to
+AI out. The mainstream readiness applies the depth of 16 everyday areas to the
+discounts of 2026-10-10. The full readiness applies the depth with generative AI
+and the scores of the other dimensions. The essentials figure and the hours to
 beta are unchanged from 2026-10-10. See the
 [current status review](#current-status-review-2026-12-22) for the latest
 inventory and remaining feature work.
@@ -504,12 +506,12 @@ inventory and remaining feature work.
 | 2026-10-21 | minor | PDF import: letter-spaced type keeps its word spaces and gains none between letters; synthetic Tc and glyph-by-glyph regressions. Scores and hours unchanged. |
 | 2026-10-15 | minor | Image Trace retains nonzero positioned boundaries when a fixed-end returning piece has fewer than two fitted cubics. Source-generated tests check survival, winding, shared-edge reversal and Noise controls; see `image-trace-quality.md`. Scores and hours unchanged. |
 | **Feature breadth** (does each Illustrator menu item, tool, effect and format exist?) | **~99%** (98.9%) | measured in part: menu tree 816 of 816 items wired, including Effect › 3D and Materials › Materials…; tools 91 of 92 (99%) at the count of 2026-10-10, vector effects 50 of 50 (100%), Photoshop-style effects 57 of 57 (100%), 3D 4 of 4 (Extrude & Bevel, Revolve, Inflate, Rotate) plus 3 of 3 Classic; blended by the area weights below (presence per area × weight / 103) |
-| **Feature depth** (each area scored by behaviour, weighted) | **~89%** (88.7%) | estimated, area table below; ~87% with generative AI at 0% |
-| **Ready for real work, mainstream illustrator** | **~70%** (65–75%) | estimated, see [Ready for real work](#ready-for-real-work) |
-| **Ready for real work, full Illustrator** (decides the stage) | **~71%** (66–76%) | estimated: additive weighted sum over the dimensions, see [Ready for real work](#ready-for-real-work) |
+| **Feature depth** (each area scored by behaviour, weighted) | **~90%** (90.5%) | estimated, area table below; 90.5% with generative AI too, and ~96% without the [allowance](#how-this-was-measured-2026-10-10) |
+| **Ready for real work, mainstream illustrator** | **~71%** (66–76%) | estimated, see [Ready for real work](#ready-for-real-work) |
+| **Ready for real work, full Illustrator** (decides the stage) | **~75%** (70–80%) | estimated: additive weighted sum over the dimensions, see [Ready for real work](#ready-for-real-work) |
 | **Ready for real work, essentials user** (core features only, see [Essentials user](#essentials-user)) | **~77%** (72–82%) | estimated |
 | **Remaining to beta** | **~170–270 h** one agent | estimated, [gaps.md](gaps.md) beta list |
-| **Remaining to full parity** | **~280–500 h** one agent · ~75–140 h wall clock with 4–6 agents | estimated, sum of the area table + fidelity pass + hardening |
+| **Remaining to full parity** | **~250–440 h** one agent · ~65–125 h wall clock with 4–6 agents | estimated, sum of the area table + fidelity pass + hardening; Turntable views have no estimate |
 
 All hours are **Opus 5.5 agent wall-clock hours**: one agent session working sequentially, including builds,
 tests and the CI gate. See [Calibration](#calibration).
@@ -524,9 +526,10 @@ The scores follow this rule since 2026-12-23. The bullets after it describe the 
 - **What counts as finished.** A documented feature counts as finished when its code is written, also while its pull
   request is still open. A build can therefore lack a feature that these pages list as finished.
 - **The allowance.** Each area's score also carries an allowance: points left from earlier estimates that no named
-  feature stands behind. It averages about 6 points across the areas, so the named gaps account for about 5 of the
-  11 points below 100%. Each area's "Main gaps" list holds the named gaps only.
-- **Left out.** Generative AI, Turntable views included, has its own row and is not part of the 88.7%.
+  feature stands behind. It averages about 6 points across the areas, so the named gaps account for about 3.5 of the
+  9.5 points below 100%. Without the allowance the depth is ~96% (96.4%). Each area's "Main gaps" list holds the
+  named gaps only.
+- **Left out.** Generative AI, Turntable views included, has its own row and is not part of the 90.5%.
 
 - **Target version.** Illustrator 2026, the 30.x line. Feature set from Adobe's public documentation and release
   announcements: 30.0 (October 2025: font browser, gradient dither and perceptual blending, tangent and
@@ -565,7 +568,7 @@ The scores follow this rule since 2026-12-23. The bullets after it describe the 
   region detection #937/#893, launch failures on some Windows and Linux machines #858/#964/#620, pen pressure on
   macOS #852, Preferences options that do nothing #394).
 - **Presence is not parity.** Each area is scored by behaviour against the public documentation, and an area is
-  100% only when every feature in it behaves like Illustrator. On 2026-10-10 the scores were set by the agents that
+  100% only when no documented feature in it is missing and it has no allowance left. On 2026-10-10 the scores were set by the agents that
   built the features and lowered where open issues contradicted them. Since 2026-12-23 issues no longer lower them.
 
 ## Feature areas
@@ -579,38 +582,40 @@ depth = Σ weight × score / Σ weight. "Done" follows the counting rule in
 |---|---:|---:|---|---:|---|
 | Selection, transform & align tools | 6 | 93.3% | [Main gaps](#parity-area-selection-transform-align-tools) | 3–6.5 | [Estimated](#parity-area-selection-transform-align-tools-basis) |
 | Drawing tools (Pen, Curvature, Pencil, shapes, Shaper) | 7 | 92.2% | [Main gaps](#parity-area-drawing-tools-pen-curvature-pencil-shapes-shaper) | 6–11 | [Estimated](#parity-area-drawing-tools-pen-curvature-pencil-shapes-shaper-basis) |
-| Path operations, Pathfinder, Shape Builder, Live Paint | 5 | 92.3% | [Main gaps](#parity-area-path-operations-pathfinder-shape-builder-live-paint) | 4–8.5 | [Estimated](#parity-area-path-operations-pathfinder-shape-builder-live-paint-basis) |
-| Colour, swatches, gradients, patterns, mesh, recolor | 7 | 95% | [Main gaps](#parity-area-colour-swatches-gradients-patterns-mesh-recolor) | 4–7.5 | [Estimated](#parity-area-colour-swatches-gradients-patterns-mesh-recolor-basis) |
-| Strokes, brushes, width profiles | 5 | 95.5% | [Main gaps](#parity-area-strokes-brushes-width-profiles) | 4–9 | [Estimated](#parity-area-strokes-brushes-width-profiles-basis) |
-| Appearance, transparency, graphic styles, masks | 5 | 99% | [Main gaps](#parity-area-appearance-transparency-graphic-styles-masks) | 1.5–3.5 | [Estimated](#parity-area-appearance-transparency-graphic-styles-masks-basis) |
-| Type core | 9 | 91% | [Main gaps](#parity-area-type-core) | 9–15 | [Estimated](#parity-area-type-core-basis) |
-| Type advanced (CJK, spelling, Touch Type, Retype) | 4 | 76.5% | [Main gaps](#parity-area-type-advanced-cjk-spelling-touch-type-retype) | 11–20 | [Estimated](#parity-area-type-advanced-cjk-spelling-touch-type-retype-basis) |
-| Symbols, blends, envelopes, Repeat, perspective | 5 | 97% | [Main gaps](#parity-area-symbols-blends-envelopes-repeat-perspective) | 3–7 | [Estimated](#parity-area-symbols-blends-envelopes-repeat-perspective-basis) |
+| Path operations, Pathfinder, Shape Builder, Live Paint | 5 | 92.5% | [Main gaps](#parity-area-path-operations-pathfinder-shape-builder-live-paint) | 4–8.5 | [Estimated](#parity-area-path-operations-pathfinder-shape-builder-live-paint-basis) |
+| Colour, swatches, gradients, patterns, mesh, recolor | 7 | 96.5% | [Main gaps](#parity-area-colour-swatches-gradients-patterns-mesh-recolor) | 4–7.5 | [Estimated](#parity-area-colour-swatches-gradients-patterns-mesh-recolor-basis) |
+| Strokes, brushes, width profiles | 5 | 96.5% | [Main gaps](#parity-area-strokes-brushes-width-profiles) | 4–9 | [Estimated](#parity-area-strokes-brushes-width-profiles-basis) |
+| Appearance, transparency, graphic styles, masks | 5 | 99.5% | [Main gaps](#parity-area-appearance-transparency-graphic-styles-masks) | 1.5–3.5 | [Estimated](#parity-area-appearance-transparency-graphic-styles-masks-basis) |
+| Type core | 9 | 92.8% | [Main gaps](#parity-area-type-core) | 9–15 | [Estimated](#parity-area-type-core-basis) |
+| Type advanced (CJK, spelling, Touch Type, Retype) | 4 | 89% | [Main gaps](#parity-area-type-advanced-cjk-spelling-touch-type-retype) | 11–20 | [Estimated](#parity-area-type-advanced-cjk-spelling-touch-type-retype-basis) |
+| Symbols, blends, envelopes, Repeat, perspective | 5 | 97.5% | [Main gaps](#parity-area-symbols-blends-envelopes-repeat-perspective) | 3–7 | [Estimated](#parity-area-symbols-blends-envelopes-repeat-perspective-basis) |
 | Image Trace, graphs, image tools | 3 | 83.5% | [Main gaps](#parity-area-image-trace-graphs-image-tools) | 6–13 | [Estimated](#parity-area-image-trace-graphs-image-tools-basis) |
-| Live vector effects | 5 | 93% | [Main gaps](#parity-area-live-vector-effects) | 2–5 | [Measured count, estimated depth](#parity-area-live-vector-effects-basis) |
-| 3D and Materials (and Turntable) | 4 | 67.5% | [Main gaps](#parity-area-3d-and-materials-and-turntable) | 20–37 | [Estimated](#parity-area-3d-and-materials-and-turntable-basis) |
-| Raster effects (Effect Gallery) | 4 | 40% | [Main gaps](#parity-area-raster-effects-effect-gallery) | 25–30 | [Estimated](#parity-area-raster-effects-effect-gallery-basis) |
+| Live vector effects | 5 | 93.4% | [Main gaps](#parity-area-live-vector-effects) | 2–5 | [Measured count, estimated depth](#parity-area-live-vector-effects-basis) |
+| 3D and Materials | 4 | 74% | [Main gaps](#parity-area-3d-and-materials-and-turntable) | 20–37 | [Estimated](#parity-area-3d-and-materials-and-turntable-basis) |
+| Raster effects (Effect Gallery) | 4 | 70% | [Main gaps](#parity-area-raster-effects-effect-gallery) | 4–10 | [Estimated](#parity-area-raster-effects-effect-gallery-basis) |
 | Layers, artboards, document setup | 5 | 89.5% | [Main gaps](#parity-area-layers-artboards-document-setup) | 3–6 | [Estimated](#parity-area-layers-artboards-document-setup-basis) |
 | View & navigation | 3 | 87% | [Main gaps](#parity-area-view-navigation) | 5–9 | [Estimated](#parity-area-view-navigation-basis) |
-| File formats | 6 | 87% | [Main gaps](#parity-area-file-formats) | 10–19 | [Estimated](#parity-area-file-formats-basis) |
+| File formats | 6 | 89.6% | [Main gaps](#parity-area-file-formats) | 10–19 | [Estimated](#parity-area-file-formats-basis) |
 | Guides, grids, smart guides, snapping, rulers | 3 | 91.5% | [Main gaps](#parity-area-guides-grids-smart-guides-snapping-rulers) | 2.5–4.5 | [Estimated](#parity-area-guides-grids-smart-guides-snapping-rulers-basis) |
-| Export for Screens, Asset Export, slices, Save for Web | 3 | 90.5% | [Main gaps](#parity-area-export-for-screens-asset-export-slices-save-for-web) | 4–9 | [Estimated](#parity-area-export-for-screens-asset-export-slices-save-for-web-basis) |
-| Print, colour management, separations, flattener | 3 | 87.5% | [Main gaps](#parity-area-print-colour-management-separations-flattener) | 8–17 | [Estimated](#parity-area-print-colour-management-separations-flattener-basis) |
-| Automation (Actions, Variables, scripting, batch) | 3 | 83% | [Main gaps](#parity-area-automation-actions-variables-scripting-batch) | 12–24 | [Estimated](#parity-area-automation-actions-variables-scripting-batch-basis) |
-| UI chrome (panels, Properties, workspaces, preferences) | 6 | 85% | [Main gaps](#parity-area-ui-chrome-panels-properties-workspaces-preferences) | 11–17 | [Estimated](#parity-area-ui-chrome-panels-properties-workspaces-preferences-basis) |
-| Libraries, Links, Package | 2 | 84.8% | [Main gaps](#parity-area-libraries-links-package) | 5–9 | [Estimated](#parity-area-libraries-links-package-basis) |
-| Generative AI (Text to Vector, Generative Recolor, Shape Fill, Concept to Vector, Prompt to Edit, Rewrite Text) | 2 | 0% | [Main gaps](#parity-area-generative-ai-text-to-vector-generative-recolor-shape-fill-concept-to-vector-prompt-to-edit-rewrite-text) | 30–60 | [Measured absence](#parity-area-generative-ai-text-to-vector-generative-recolor-shape-fill-concept-to-vector-prompt-to-edit-rewrite-text-basis) |
-| **Feature depth, generative AI apart** | **103** | **~89%** (88.7%) | | **~138–268** | |
-| Feature depth with the generative AI row | 105 | ~87% | | ~168–328 | |
+| Export for Screens, Asset Export, slices, Save for Web | 3 | 91.7% | [Main gaps](#parity-area-export-for-screens-asset-export-slices-save-for-web) | 4–9 | [Estimated](#parity-area-export-for-screens-asset-export-slices-save-for-web-basis) |
+| Print, colour management, separations, flattener | 3 | 88.3% | [Main gaps](#parity-area-print-colour-management-separations-flattener) | 8–17 | [Estimated](#parity-area-print-colour-management-separations-flattener-basis) |
+| Automation (Actions, Variables, scripting, batch) | 3 | 88.2% | [Main gaps](#parity-area-automation-actions-variables-scripting-batch) | 12–24 | [Estimated](#parity-area-automation-actions-variables-scripting-batch-basis) |
+| UI chrome (panels, Properties, workspaces, preferences) | 6 | 86.5% | [Main gaps](#parity-area-ui-chrome-panels-properties-workspaces-preferences) | 11–17 | [Estimated](#parity-area-ui-chrome-panels-properties-workspaces-preferences-basis) |
+| Libraries, Links, Package | 2 | 91.2% | [Main gaps](#parity-area-libraries-links-package) | 5–9 | [Estimated](#parity-area-libraries-links-package-basis) |
+| Generative AI (Text to Vector, Generative Recolor, Shape Fill, Concept to Vector, Prompt to Edit, Rewrite Text) | 2 | 90% | [Main gaps](#parity-area-generative-ai-text-to-vector-generative-recolor-shape-fill-concept-to-vector-prompt-to-edit-rewrite-text) | not estimated | [Estimated](#parity-area-generative-ai-text-to-vector-generative-recolor-shape-fill-concept-to-vector-prompt-to-edit-rewrite-text-basis) |
+| **Feature depth, generative AI apart** | **103** | **~90%** (90.5%) | | **~138–268** | |
+| The same without the allowance, which lowers the weighted average by an estimated 5.9 points | 103 | ~96% (96.4%, estimated) | | | |
+| Feature depth with the generative AI row | 105 | ~90% (90.5%) | | ~138–268 | |
 | Interaction-fidelity pass (every tool's modifiers, cursors, Properties per context) | | | [ui-parity.md](ui-parity.md) | 60–90 | estimated |
 | Hardening (real-file corpus, cross-platform and browser QA, launch failures, performance budgets) | | | [gaps.md](gaps.md) | 50–80 | estimated; PngSuite fetch integrity and size budgets regression-tested (#1729) |
-| **Full parity** | | **~58%** (2026-10-10, not rescored) | | **~280–500** | |
+| **Full parity** | | **~58%** (2026-10-10, not rescored) | | **~250–440** | |
 
-The scores date from 2026-12-23. The hours were estimated on 2026-12-22, before gaps were counted by the rule in
-[How this was measured](#how-this-was-measured-2026-10-10), and have not been estimated again. The generative AI
-hours, the interaction-fidelity pass and the hardening row date from 2026-10-10. With 4–6 agents on disjoint
+The scores date from 2026-12-27. The hours of raster effects were lowered from 25–30 h to 4–10 h with them. The other
+areas' hours were estimated on 2026-12-22, before gaps were counted by the rule in
+[How this was measured](#how-this-was-measured-2026-10-10), so they still hold time for features finished since.
+Turntable views have no estimate and are not in the totals. The interaction-fidelity pass and the hardening row date from 2026-10-10. With 4–6 agents on disjoint
 crates, wall-clock time divides by about 3.5–4 (shared files such as `menus.rs` and the i18n catalogs serialize
-some work): ~75–140 h to full parity.
+some work): ~65–125 h to full parity.
 
 **Why the 2026-10-10 totals (~360–590 h) moved up from ~320–500 h (2026-10-05):** the target moved (30.x added gradient dither,
 perceptual blending, new snaps, artboard locking, the Blend panel, Turntable), open issues lowered three areas,
@@ -666,7 +671,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Assessment basis**
 
-- Ctrl/Cmd while dragging a smooth anchor with the Pen gives it collinear handles of unequal length: written in the open pull request [#4259](https://github.com/storytold/vectorcraft/pull/4259), not in `main` yet;
+- Press Ctrl/Cmd after pulling out a smooth anchor's handles to keep the incoming handle fixed and change only the outgoing handle's length. Holding Ctrl/Cmd from the start keeps the handles mirrored ([#14418](https://github.com/storytold/vectorcraft/pull/14418)).
 
 - the Shaper construction widget is done;
 
@@ -743,15 +748,15 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- Spot gradient images use process colors when the gradient mixes around the hue wheel, its curve exceeds 65,536 stops, or the image is in PDF/A, opacity mask art, a composite print job, or a gradient along or across a stroke. Gradients that mix spot ink with colors other than paper white lose the spot plate in PDF/A. In opacity mask art and composite print jobs, gradient shadings lose the spot plate when they have a color other than paper white that the file writes in RGB or Lab. The same rule applies to individual slices along or across a stroke.
+- PDF gradients use process colors when they exceed the DeviceN limit of 8 inks in PDF 1.3 and 1.4 or 32 in later versions. In a gradient along or across a stroke, the limit applies to the inks of each slice. Spot gradient images use process colors when the gradient mixes around the hue wheel, its curve exceeds 65,536 stops, the samples of its own inks and its opacity need more than 512 MiB in the web app, or the image is in PDF/A, opacity mask art, a composite print job, or a gradient along or across a stroke. Gradients that mix spot ink with colors other than paper white lose the spot plate in PDF/A. In opacity mask art and composite print jobs, gradient shadings lose the spot plate when they have a color other than paper white that the file writes in RGB or Lab. The same rule applies to individual slices along or across a stroke.
 
-- SVG gradients: freeform gradients, and gradients that mix spot and process stops, are written as images or approximated stops;
-
-- Eyedropper: a press let go outside the window samples the color under the release only where VectorCraft can capture the screen; on Wayland and in browsers with an EyeDropper the color is picked again in the system's picker, and the BSDs and other browsers have no sampler;
+- SVG writes freeform gradients as images or approximates them with simpler gradients. Vector gradients with mixed spot and process stops keep their stops in sRGB and lose their spot ink identities.
 
 <a id="parity-area-colour-swatches-gradients-patterns-mesh-recolor-basis"></a>
 
 **Assessment basis**
+
+- the Eyedropper samples a color outside the window (#14158), not counted as a gap where the system limits it: a press let go outside the window samples the color under the release only where VectorCraft can capture the screen; on Wayland and in browsers with an EyeDropper the color is picked again in the system's picker, and the BSDs and other browsers have no sampler;
 
 - the Eyedropper's Sampling Ring previews the sampled color while Shift is held: written in the open pull request [#1934](https://github.com/storytold/vectorcraft/pull/1934), not in `main` yet;
 
@@ -785,13 +790,13 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- Bristle brush: no warning when a document with more than 30 bristle strokes is saved, printed or flattened;
-
-- Bristle brush: the number keys do not set the paint opacity
+- no missing documented feature is known; the points below 100% are the [allowance](#how-this-was-measured-2026-10-10)
 
 <a id="parity-area-strokes-brushes-width-profiles-basis"></a>
 
 **Assessment basis**
+
+- Bristle brush: a document with more than 30 bristle strokes warns when it is saved, printed or flattened (#14148), and the number keys set the paint opacity (#14113);
 
 - Shift-double-click adjoining adjustment is implemented;
 
@@ -817,11 +822,13 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- Use Preview Bounds leaves out raster effects in the source art of a repeat, blend or envelope, and on the fills and strokes of an area type frame ([measured cases](progress/preview-bounds-raster-effects.md))
+- no missing documented feature is known; the points below 100% are the [allowance](#how-this-was-measured-2026-10-10)
 
 <a id="parity-area-appearance-transparency-graphic-styles-masks-basis"></a>
 
 **Assessment basis**
+
+- Use Preview Bounds measures raster effects in repeats, blends and envelopes and on area type frames (#14199, [measured cases](progress/preview-bounds-raster-effects.md));
 
 - estimated;
 
@@ -833,8 +840,6 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- character settings chosen with nothing selected (font, leading, scale, baseline shift, OpenType) do not become the settings of new type;
-
 - automatic hyphenation needs an installed Language pack with patterns in some languages, Catalan, Swedish, Norwegian, Czech, Croatian and Serbian among them;
 
 - color fonts: CPAL palette variables, some bitmap glyph types, and color glyphs in ruby;
@@ -844,6 +849,8 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 <a id="parity-area-type-core-basis"></a>
 
 **Assessment basis**
+
+- character settings chosen with no type selected apply to new type (#14132);
 
 - Auto-leading style resets are implemented;
 
@@ -899,11 +906,9 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- Retype recognition: turned outlines of letters united into one contour, deeply overlapping letters, compound outlined words in the panel's list, and near matches and image searches against installed fonts that are not loaded (see [type-parity.md](type-parity.md));
+- Retype recognition: turned outlines of letters united into one contour, deeply overlapping letters, Japanese glyphs whose parts are separate paths, compound outlined words in the panel's list, and near matches of outlines in installed fonts that are not loaded in the panel's list (see [type-parity.md](type-parity.md));
 
-- Retype panel scan mode: borders on the detected words, picking a word or dragging a marquee, and Exit;
-
-- the Mojikumi Settings dialog (commands define custom Mojikumi sets);
+- the Mojikumi Settings dialog (custom Mojikumi sets are defined through commands and chosen in the Paragraph panel's menu);
 
 - import and export of `.mjk` Mojikumi files
 
@@ -915,21 +920,19 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - estimated;
 
-- Retype (`type.retype`, exact and tolerance-based outline matches, #4934);
+- Retype (`type.retype`, exact and tolerance-based outline matches, #4934), its scan mode on the canvas (#14184), its Script menu (#14147) and light lettering on a dark background (#14192) are done, and so are letters that just touch in an image (#15472), upright letters united into one contour (#15521), dark and light lettering in one image (#15524), and the search of installed fonts that are not loaded for the text of an image (#15474);
+
+- the GyomatsuYakumonoZenkakuOrHankaku, TsumeGumi and BetaGumi Mojikumi sets are done (#14162);
 
 - No Break suppresses automatic breaks within the marked run (a forced line break still breaks);
 
-- upright fallback for fullwidth `！` / `？` regression-tested;
-
-- score and hours unchanged
+- upright fallback for fullwidth `！` / `？` regression-tested
 
 <a id="parity-area-symbols-blends-envelopes-repeat-perspective"></a>
 
 ### Symbols, blends, envelopes, Repeat, perspective
 
 **Main gaps**
-
-- dynamic symbols: no on-canvas editing beyond fill, stroke, opacity and blend;
 
 - blends switch brushes halfway instead of interpolating them
 
@@ -938,6 +941,8 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 **Assessment basis**
 
 - counted under File formats or not counted: other apps ignore dynamic symbol instance overrides in the `.ai` editing copy, and VectorCraft restores them on instances the copy keeps live, within the limits the File formats row lists (fill and stroke changes to type are not reproduced, none of an instance's changes is written when they take more than 1 MiB together, and a change can apply to a different part when the copy leaves out an earlier one), further built-in symbol libraries (Basic Shapes, UI Frames with default 9-slice, Map Markers, Inventory Icons, Skill Icons, Weather Icons and Media Controls are done), envelope Anti-Alias/Preserve Shape, 9-slice guide settings in the standard SVG data (the scaled appearance is kept, and SVG saves that embed the VectorCraft document reopen with editable guides when the embedded document is current and readable);
+
+- a symbol nested in a dynamic symbol is replaced for one instance alone (#14196);
 
 - Symbol Options › Registration, Export Type (Graphic / Movie Clip) and 9-slice guides (drawn and draggable during symbol editing, #5280) and Symbol Type (dynamic on-canvas fill/stroke including gradient/pattern, opacity and blend, #4938) are done;
 
@@ -993,7 +998,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- Pathfinder Trap traps only solid fills; gradients and patterns do not trap
+- Pathfinder Trap leaves freeform and contour gradients without traps; solid, gradient and pattern fills trap
 
 <a id="parity-area-live-vector-effects-basis"></a>
 
@@ -1005,13 +1010,13 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 <a id="parity-area-3d-and-materials-and-turntable"></a>
 
-### 3D and Materials (and Turntable)
+### 3D and Materials
 
 **Main gaps**
 
 - ray tracing;
 
-- Substance materials, and a counterpart to the documented material library;
+- Substance materials;
 
 - Render Settings › Rendered falls back to shaded faces for gradients, patterns, mapped graphics and group masks;
 
@@ -1023,7 +1028,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Assessment basis**
 
-- the built-in base materials and the material catalog are done; Delete Graphic, which removes a graphic from the 3D and Materials panel, is written in the open pull request [#14031](https://github.com/storytold/vectorcraft/pull/14031), not in `main` yet (there, Remove Graphic takes a mapped graphic off the object);
+- the built-in base materials and the material catalog are done; Delete Graphic, which removes a graphic from the 3D and Materials panel, is done ([#14031](https://github.com/storytold/vectorcraft/pull/14031)); Remove Graphic takes a mapped graphic off the object;
 
 - Turntable is counted under [Generative AI](#parity-area-generative-ai-text-to-vector-generative-recolor-shape-fill-concept-to-vector-prompt-to-edit-rewrite-text);
 
@@ -1051,19 +1056,19 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- the look of 40 of the 57 filters is being reworked
+- all 57 filters are there; the look of seven needs another pass: Ink Outlines, Crosshatch, Sumi-e, Plastic Wrap, Colored Pencil, Rough Pastels and Underpainting
 
 <a id="parity-area-raster-effects-effect-gallery-basis"></a>
 
 **Assessment basis**
 
-- estimated (raised from 52%: the Effect Gallery's filter thumbnails and in-dialog preview, an original landscape drawing passed through each filter, [Filter Gallery overview](https://helpx.adobe.com/photoshop/desktop/effects-filters/get-started-with-filters/filter-gallery.html), `dialogs::effect_gallery::tests::gallery_shows_thumbnails_and_an_in_dialog_preview`; the gallery itself shipped in #2883, six categories, per-filter settings, ordered stack, live canvas preview, one undo step, `stack_ok_is_one_undo_step`, `stack_preview_is_one_interaction`);
+- done before the 40% score of 2026-12-23: the Effect Gallery (its filter thumbnails and in-dialog preview, an original landscape drawing passed through each filter, [Filter Gallery overview](https://helpx.adobe.com/photoshop/desktop/effects-filters/get-started-with-filters/filter-gallery.html), `dialogs::effect_gallery::tests::gallery_layout_puts_preview_folders_and_settings_side_by_side`; the gallery itself shipped in #2883, six categories, per-filter settings, ordered stack, live canvas preview, one undo step, `stack_ok_is_one_undo_step`, `stack_preview_is_one_interaction`);
 
 - measured count 57/57 (Artistic complete with Colored Pencil, Fresco, Paint Daubs, Palette Knife, Rough Pastels and Underpainting; Sketch complete with Torn Edges and Conté Crayon, `pixel::tests_sketch::conte_crayon_*`);
 
 - texture redraw distances optimized (#1257), pixels verified;
 
-- the score is 40% while the look of 40 of the 57 filters is being reworked;
+- the score is an estimate of the filters' look. It is up from 40% because the look of 42 filters has been reworked (#14095, #14101, #14109, #14110, #14118, #14285, #14720). The 57 filters have not been scored together since;
 
 - depth estimated
 
@@ -1083,7 +1088,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - history prunes removed indices while preserving valid multiselection;
 
-- managing artboards from the canvas is done: artboard locking and colors (#2532, #2403), Layers row menus, blend spine row menus and guide row menus, and click-to-fit objects (#1227); resizing an artboard by dragging anywhere on its edge is written in the open pull request [#11626](https://github.com/storytold/vectorcraft/pull/11626), not in `main` yet, where a drag starts at one of the eight handles;
+- managing artboards from the canvas is done: artboard locking and colors (#2532, #2403), Layers row menus, blend spine row menus and guide row menus, and click-to-fit objects (#1227); dragging inward or outward from near an edge of the active artboard, away from handles, resizes that side unless a neighboring artboard or a modifier takes the press ([#14312](https://github.com/storytold/vectorcraft/pull/14312));
 
 - estimated;
 
@@ -1129,7 +1134,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- `.ai` save: many constructs are written as drawn art or left out of the editing copy: live effects on objects other than qualifying paths, compound paths, groups, type, images, symbol instances, gradient meshes, blends and envelopes; Pattern and Bristle brushes; styles with gradient or pattern strokes; bar, stacked bar and radar graphs, stacked pies, and other graphs with settings or art the version 7 records don't give; Repeat, 3D and other live objects; styles in symbols and patterns and on symbol instances, gradient meshes, blends and envelopes on a large canvas;
+- `.ai` save: many constructs are written as drawn art or left out of the editing copy: live effects on objects other than qualifying paths, compound paths, groups, type, images, symbol instances, gradient meshes, blends and envelopes; Pattern and Bristle brushes; styles with gradient or pattern strokes; bar, stacked bar and radar graphs, stacked pies, and other graphs with settings or art the version 7 records don't give; Repeat, 3D and other live objects; styles in symbol and pattern art outside opacity masks, except on qualifying type in symbols, and styles on symbol instances, gradient meshes, blends and envelopes on a large canvas;
 
 - `.ai` and EPS open: some live constructs come in as their drawn look: Scatter, Pattern and Bristle brushes and several kinds of Art brush on paths; a Calligraphic angle measured from the path; and graphs of the types and with the settings, customizations or art that a live graph doesn't keep, such as bar, stacked bar and radar graphs ([conditions](file-format-parity.md)). Dynamic symbol changes from other apps other than solid paints, opacity and blend are left out with a note;
 
@@ -1137,7 +1142,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - PDF editable import: replacement text over several lines or styles and general mixed-direction paragraphs are approximate;
 
-- Save As for older `.ai` versions: the versions between 7 and the current form, apart from 14;
+- Save As for older `.ai` versions: the versions between 7 and the current form, apart from 14, 15 and 16;
 
 - Word import leaves out comments and pictures that are only linked, and `.doc` import also leaves out list numbers and bullets;
 
@@ -1149,15 +1154,34 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - AVIF images open and place in native builds (the web app refuses them);
 
-- the spot channels of opaque 8-bit RGB, grayscale and CMYK PSD and PSB files are kept: written in the open pull request [#11014](https://github.com/storytold/vectorcraft/pull/11014), not in `main` yet;
+- Without a layer comp, Open and Place merge layers to keep named spot channels as spot plates in opaque 8-bit RGB, grayscale, or CMYK PSD and PSB files, even with `layers: true` ([#11014](https://github.com/storytold/vectorcraft/pull/11014)). Every spot channel needs an RGB, HSB, CMYK, Lab or grayscale display color; otherwise the spot plates are dropped, and `layers: true` keeps editable layers where they can be read. A named `layerComp`, which Place accepts only with `layers: true`, keeps editable layers and drops the spot plates.
 
 - `.ai` saves can write the editing copy in the form of versions 14, 15 and 16;
 
-- `.ai` and EPS files open with gradient strokes in art styles, and groups with their own fill or stroke live: written in the open pull requests [#6063](https://github.com/storytold/vectorcraft/pull/6063) and [#6059](https://github.com/storytold/vectorcraft/pull/6059), not in `main` yet, which opens them as their drawn look;
+- `.ai` and EPS files open with groups that have their own fill or stroke live where that paint can be rebuilt over the group's members, and as their drawn look otherwise ([#14396](https://github.com/storytold/vectorcraft/pull/14396)); qualifying gradient strokes in art styles stay live on editable type, and on other art with the open pull request [#6063](https://github.com/storytold/vectorcraft/pull/6063), not in `main` yet, which opens them as their drawn look;
 
 - faults reported in the issue tracker, such as a wrong layer structure in some `.ai` files (#951), do not lower the score;
 
-- `.ai` save detail: the editing copy that Include Editing Data for Other Apps writes in a saved `.ai` (VectorCraft reopens the embedded VectorCraft document instead when it is current and readable, unless `document.open` chooses pages or sets `linkPages: true` or `editingData: false`) without live effects on objects other than paths, compound paths, groups and, except on a large canvas, symbol instances, gradient meshes, blends and envelopes that qualify (at most a fill and a stroke, a non-zero fill rule when filled) and whose appearance and effects the art-style writer supports (images with a Warp effect keep it editable when they qualify), and with live objects other than grouped column, stacked column, line, area, pie and scatter graphs, Objects on Path groups that qualify, envelopes, blends, symbols with their instances (except instances the writer writes as their art, with a warning; symbols keep their export type and 9-slice guides, the guides except those of a symbol whose art has no width, no height, brushed strokes or live effects that change its shape, which are left out with a warning, and a dynamic symbol instance that otherwise qualifies stays live with its parts' fill, stroke, opacity and blend changes, which other apps leave out; the writer keeps them for VectorCraft only when the instance's changes fit in 1 MiB, and fill and stroke changes to type, held as outlines, are not reproduced, and when the copy leaves out an earlier part, such as an empty path, a change applies to a different part or to none) and gradient meshes (except meshes that mix two spot colors, meshes with a point in Registration, a Lab spot color or a Lab swatch's color that RGB can't show, meshes with more than 256 rows or columns, folded meshes mostly turned over, meshes the reader would open otherwise, meshes in pattern tiles, and meshes far from the region that a clipping object that isn't a path cuts them to, which are left out) the `.ai` reader opens with their settings and as they are drawn, the `.ai` reader reads back whole as their art (#868);
+- Include Editing Data for Other Apps writes an editing copy into the saved `.ai` file. VectorCraft reopens the
+  embedded VectorCraft document when it is current and readable, unless `document.open` chooses pages or sets
+  `linkPages: true` or `editingData: false`.
+  The editing copy keeps live effects on qualifying type and images. It also keeps them on paths, compound paths,
+  groups and, outside a large canvas, symbol instances, gradient meshes, blends, and envelopes when they have at most
+  one fill and one stroke, use the nonzero fill rule when filled, and have appearance and effects the art-style
+  writer supports.
+  The `.ai` reader reopens grouped column, stacked column, line, area, pie, and scatter graphs, qualifying Objects on
+  Path groups, envelopes, blends, symbols and their instances, and gradient meshes with their settings and drawn
+  appearance, subject to the limits below. Other live objects reopen as drawn art (#868).
+  The writer warns when it saves a symbol instance as drawn art. Symbols keep their export type and 9-slice guides.
+  The writer leaves out the guides with a warning if the symbol art has no width, no height, brushed strokes, or
+  live effects that change its shape. A qualifying dynamic symbol instance stays live with its parts' fill, stroke,
+  opacity, and blend changes in VectorCraft only, if the changes fit in 1 MiB. Fill and stroke changes to type held
+  as outlines are lost. If the copy leaves out an earlier part such as an empty path, a change can apply to a
+  different part or to none.
+  Meshes lose their settings if they mix two spot colors, have a point in Registration, a Lab spot color, or a Lab
+  swatch color outside the RGB gamut, have more than 256 rows or columns, are folded and mostly turned over, would
+  reopen with a different appearance, are in pattern tiles, or are far from the region cut out by a clipping
+  object other than a path;
 
 - limits that are not counted as gaps: DWG import in the web build and of R1.x and R2.x drawings (both say to save the drawing as DXF);
 
@@ -1273,7 +1297,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Assessment basis**
 
-- the Assets tab of Export for Screens holds 3D assets and exports them as mesh files with the pictures: written in the open pull request [#14035](https://github.com/storytold/vectorcraft/pull/14035), not in `main` yet, where the tab leaves them out and the Asset Export panel exports them;
+- the Assets tab of Export for Screens holds 3D assets and exports them as mesh files with the pictures ([#14035](https://github.com/storytold/vectorcraft/pull/14035)), as the Asset Export panel does;
 
 - TIFF choices and settings are implemented;
 
@@ -1309,25 +1333,19 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - AppleScript opens, saves, exports and closes documents and runs scripts, but it does not reach the art inside a document, and there is no VBScript host;
 
-- action sets loaded from `.aia` files leave out steps recorded with values that no published source explains, and menu items VectorCraft has no menu command for;
-
-- Batch: Place Object in Same Document;
-
-- Batch: Log Errors To File
+- action sets loaded from `.aia` files leave out steps recorded with values that no published source explains, and menu items VectorCraft has no menu command for
 
 <a id="parity-area-automation-actions-variables-scripting-batch-basis"></a>
 
 **Assessment basis**
 
-- scripting (#9019), Batch (#1938), and image and graph variables are done;
+- scripting (#9019), Batch (#1938) with Place Object in Same Document (#14145) and Log Errors to File (#14120), and image and graph variables are done;
 
 - the `export` and `import` statements between script engines are not counted as a gap;
 
 - estimated;
 
-- MCP `add_text` exposes existing vertical type;
-
-- score and hours unchanged
+- MCP `add_text` exposes existing vertical type
 
 <a id="parity-area-ui-chrome-panels-properties-workspaces-preferences"></a>
 
@@ -1411,13 +1429,13 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- Place Linked: a library graphic placed as a linked item that updates when the library changes;
-
-- renaming graphics and other items in the panel
+- Place Linked: a library graphic placed as a linked item that updates when the library changes
 
 <a id="parity-area-libraries-links-package-basis"></a>
 
 **Assessment basis**
+
+- graphics, gradients, patterns and paragraph styles are renamed from their menu in the panel (#14121);
 
 - library items are colors, color themes, gradients, patterns, character styles, paragraph styles, text items and graphics; Edit… and Rename… for stored colors in the panel are written in the open pull request [#12625](https://github.com/storytold/vectorcraft/pull/12625), not in `main` yet;
 
@@ -1435,17 +1453,19 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- a pluggable provider and the panels;
-
-- Turntable views ([#6319](https://github.com/storytold/vectorcraft/issues/6319));
-
-- needs an owner decision on models
+- Turntable views ([#6319](https://github.com/storytold/vectorcraft/issues/6319))
 
 <a id="parity-area-generative-ai-text-to-vector-generative-recolor-shape-fill-concept-to-vector-prompt-to-edit-rewrite-text-basis"></a>
 
 **Assessment basis**
 
-- measured (absent)
+- generative AI in VectorCraft works through an ArtCraft account. The sign-in with the credit balance ([#14801](https://github.com/storytold/vectorcraft/pull/14801)) and AI Enlarge in Image Trace, which uses no credits ([#14928](https://github.com/storytold/vectorcraft/pull/14928)), are done. So are Generate Image, which makes a picture from a description with ArtCraft credits and places or traces it ([#15219](https://github.com/storytold/vectorcraft/pull/15219)), and the ArtCraft Library panel ([#15243](https://github.com/storytold/vectorcraft/pull/15243));
+
+- Window › Concept to Vector makes five offline styles of an image, without a generative model;
+
+- VectorCraft does not have Text to Vector Graphic, Generative Recolor, Generative Shape Fill, Generative Expand, Concept to Vector's prompt-led generation and raster output, Prompt to Edit or Rewrite Text. VectorCraft leaves them out by its own choice, so they are not counted as gaps;
+
+- estimated
 
 ## Ready for real work
 
@@ -1453,12 +1473,14 @@ Three audiences, each with its own readiness and its own hours to ~95%. Essentia
 hours nest. Hours are calibrated as in [Calibration](#calibration). They divide by about 3.5–4 across 4–6 agents
 for the feature and fidelity work; stability on users' hardware, the real-file corpus and native-language
 review parallelize less and need humans. The hours in this table date from 2026-10-10 and predate the lower
-hours in the area table.
+hours in the area table, except that the full row was lowered on 2026-12-27 for the finished raster effects work and
+no longer holds generative AI. The hours named under "Work that dominates" are for all of that work. The totals stop
+at ~95%, so the named hours can add up to more.
 
 | Audience | Ready % | Opus 5.5 agent hours to ~95% (one agent) | With 4–6 agents | Work that dominates |
 |---|---:|---:|---:|---|
-| **Full Illustrator** (ready for real work; decides the stage) | **~71%** (66–76%) | **~340–560 h** | ~95–160 h | the mainstream work below, plus 3D (50–85 h), raster effects (24–40 h), advanced type (20–28 h), generative AI (30–60 h), localization (55–90 h) and ecosystem |
-| **Mainstream illustrator** | **~70%** (65–75%) | **~230–380 h** | ~65–110 h | the interaction-fidelity pass (60–90 h), hardening and QA (30–50 h), stability (20–35 h), performance budgets (15–25 h), `.ai` exchange (10–20 h), the remaining depth of the everyday areas |
+| **Full Illustrator** (ready for real work; decides the stage) | **~75%** (70–80%) | **~290–470 h** | ~80–135 h | the mainstream work below, plus 3D (50–85 h), raster effects (4–10 h), advanced type (20–28 h), localization (50–85 h) and ecosystem. The 3D and advanced type hours are the 2026-10-10 estimates. The [area table](#feature-areas) has lower ones. |
+| **Mainstream illustrator** | **~71%** (66–76%) | **~230–380 h** | ~65–110 h | the interaction-fidelity pass (60–90 h), hardening and QA (30–50 h), stability (20–35 h), performance budgets (15–25 h), `.ai` exchange (10–20 h), the remaining depth of the everyday areas |
 | **Essentials user** | **~77%** (72–82%) | **~60–105 h** | ~25–45 h | launch and stability on Windows (20–35 h), the Windows print crashes (#8021, #9261), help articles and onboarding (8–15 h), basic QA (10–15 h), Shape Builder depth (4–8 h; #937's reproduced case is fixed, unconfirmed on the reporter's file), UI polish |
 
 ### Full Illustrator: additive weighted sum over the dimensions
@@ -1468,29 +1490,29 @@ Values are from [By dimension](#by-dimension).
 
 | Dimension | Weight | Value | Contribution |
 |---|---:|---:|---:|
-| Features (depth, with generative AI) | 35 | 87% | 30.5 |
+| Features (depth, with generative AI) | 35 | 90% | 31.5 |
 | UI/UX fidelity | 15 | 60% | 9.0 |
-| File formats | 12 | 87% | 10.4 |
+| File formats | 12 | 90% | 10.8 |
 | Stability | 10 | 55% | 5.5 |
 | Performance | 8 | 60% | 4.8 |
 | Platforms | 5 | 82% | 4.1 |
 | Hardware | 4 | 45% | 1.8 |
 | Localization | 4 | 87% | 3.5 |
 | Ecosystem and plug-ins | 4 | 30% | 1.2 |
-| AI features | 3 | 0% | 0.0 |
-| **Ready for real work** | **100** | | **~71%** |
+| AI features | 3 | 90% | 2.7 |
+| **Ready for real work** | **100** | | **~75%** |
 
 The weights put most of the number on what professionals use daily (features, interaction, files, stability).
-Generative AI also sits inside the features row at weight 2 of 105, so it is counted slightly twice; that costs
-under a point.
+Generative AI also sits inside the features row at weight 2 of 105, so it is counted slightly twice; that moves
+the number by under a point.
 
 ### Mainstream illustrator and essentials user
 
-Both start from feature depth over the areas concerned. **Mainstream:** ~92% over 16 areas (weight 83 of 105:
+Both start from feature depth over the areas concerned. **Mainstream:** ~93% over 16 areas (weight 83 of 105:
 selection, drawing, path operations, colour, strokes, appearance, live effects, type core, symbols and blends,
 layers and artboards, view, guides, file formats, Export for Screens, UI chrome, print). That is discounted
 ×0.9 for interaction fidelity, ×0.92 for stability on real machines and ×0.92 for Illustrator-file exchange
-(92 × 0.9 × 0.92 × 0.92 ≈ 70). The dimensions a typical illustrator rarely hits (plug-in ecosystem,
+(93 × 0.9 × 0.92 × 0.92 ≈ 71). The dimensions a typical illustrator rarely hits (plug-in ecosystem,
 generative AI, pen tilt, languages beyond their own) are left out. **Essentials:** see [Essentials user](#essentials-user).
 
 The discounts, with the evidence:
@@ -1502,7 +1524,7 @@ The discounts, with the evidence:
   #868), guides lost (#779), slower opening (#758), live effects, brushes and symbols as their drawn look
   (#637). VectorCraft's PDF-compatible `.ai` carries an editing copy of the art (layers, groups, paths, colors,
   gradients, patterns, images, transparency, opacity masks, clipping, type as text and symbols), with live effects kept only
-  on paths, compound paths, groups and, except on a large canvas, symbol instances, gradient meshes, blends and envelopes that qualify (at most a fill and a stroke, a non-zero fill rule when filled) and whose appearance and effects the art-style writer supports and on images with a Warp effect that qualify, other objects' effects other than geometry
+  on paths, compound paths, groups and, except on a large canvas, symbol instances, gradient meshes, blends and envelopes that qualify (at most a fill and a stroke, a non-zero fill rule when filled) and whose appearance and effects the art-style writer supports, and on qualifying type and images, other objects' effects other than geometry
   effects left out, and live objects written as their art, except the graphs, envelopes, blends, symbol instances and gradient meshes that qualify (the File formats row and the editing-copy evidence below give the limits); the legacy `.ai` of version 7 it also writes keeps layers, groups and type as text (one
   artboard per file, no transparency) but hasn't been tested by users yet (#868). That blocks beta (the main-format rule) for people who hand files back to Illustrator users,
   but it doesn't stop someone opening and reworking their own archive.
@@ -1519,8 +1541,8 @@ The discounts, with the evidence:
   paths. Performance is not discounted separately. Open user reports of slowness in mainstream work include #575
   (Linux AppImage), #758 (`.ai` open time), #1097 (zoom and pan in 0.9.0) and #1731 (a drag that stutters as it
   starts).
-- **Missing subsystems** a minority need (ray tracing and materials in 3D, the Mockup panel, AppleScript and
-  VBScript, generative AI) lower the full number more than the mainstream one.
+- **Missing subsystems** a minority need (ray tracing and Substance materials in 3D, the Mockup panel, AppleScript inside a document and
+  VBScript, Turntable) lower the full number more than the mainstream one.
 
 ### Essentials user
 
@@ -1582,16 +1604,16 @@ what keeps it from beta, not from alpha.
 
 | Dimension | % | One agent (h) | Kind | Doc |
 |---|---:|---:|---|---|
-| Features (depth, weighted, generative AI apart) | 89% (87% with it) | 138–268 | estimated, 2026-12-23 | this file |
+| Features (depth, weighted, generative AI apart) | 90% (90% with it) | 138–268 | estimated, 2026-12-27 | this file |
 | UI/UX fidelity (look ~80%, interaction ~50%) | 60% | 70–110 | estimated | [ui-parity.md](ui-parity.md); Tools sits inside left-side panels beside the canvas (layout choice; no rescoring); held spinner arrows keep stepping (#6307); Vector Halftone Preview keeps the selection box without the dot marks (#6369) |
-| File formats | 87% | 10–19 | estimated, 2026-12-23 | [file-format-parity.md](file-format-parity.md) |
+| File formats | 90% | 10–19 | estimated, 2026-12-27 | [file-format-parity.md](file-format-parity.md) |
 | Hardware (GPU, pen, touch, displays) | 45% | 25–45 | estimated | [hardware-parity.md](hardware-parity.md) |
 | Localization (the 12 key languages, equally weighted) | 87% | 50–85 | measured from catalogs | [localization-parity.md](localization-parity.md) |
 | Performance | ~60% | 15–25 | estimated (unverified budgets; measured long-path hits, large-selection nudges and text thread filtering) | [gaps.md](gaps.md) |
 | Stability | ~55% | 30–50 | estimated | [gaps.md](gaps.md) |
 | Platforms (macOS, Windows x64/arm64, Linux, FreeBSD, web) | 82% | 15–25 | estimated | [gaps.md](gaps.md) |
 | Ecosystem and plug-ins (scripting, third-party plug-ins) | 30% | 30–60 | estimated | [gaps.md](gaps.md) |
-| AI features (generative) | 0% | 30–60 (+ owner decision) | measured (absent) | [gaps.md](gaps.md) |
+| AI features (generative) | 90% | not estimated | estimated, 2026-12-27 | [gaps.md](gaps.md) |
 | Agent automation (MCP, CLI, control channel) | beyond Illustrator | — | measured | [mcp.md](mcp.md) |
 
 The dimension hours overlap (the feature rows already hold some UI, format and AI work), so they don't add up
@@ -1610,9 +1632,8 @@ Hours come from this repo's own history (git log and merged-PR timestamps, `gh p
 - **Whole repo:** 1,671 commits and 592 merged PRs from 2026-09-30 to 2026-10-10, with several agents in
   parallel and a dozen community contributors.
 
-Large subsystems (3D, CJK composition, generative AI) have no comparable history and are counted bottom-up,
-with a wider range. What needs a human: native-speaker review of the translations, an owner decision on
-generative models, real Illustrator files that users own (used locally, never committed), and Wacom/pen
+Large subsystems (3D, CJK composition) have no comparable history and are counted bottom-up,
+with a wider range. What needs a human: native-speaker review of the translations, real Illustrator files that users own (used locally, never committed), and Wacom/pen
 hardware for tilt and rotation.
 
 ## Where we already beat Illustrator
@@ -1672,7 +1693,7 @@ about 1–1.5 agent-hours each, so the other rows (estimated on the older scale)
 | Selection, transform & align tools | 6 | 85% | Direct Selection segment click/Delete corrected (#1278); remaining: Free Transform/Scale/Reflect along a rotated box, transform nuances (the rotated persistent bounding box and Global Edit of similar groups, #4983, are done) | 4–6 |
 | Drawing tools | 7 | 86% | Eraser preserves fill when cutting fill-only open paths with fixed or varied tips or Alt-drag marquees; painted-stroke paths retain main behavior and clipping masks keep their remaining contours or empty geometry, with reproducible evaluated gradient placement preserved on ordinary paths, compounds, groups and layers (#6582); replacement-art effects, plug-ins/Rasterize, along/across strokes and placements that cannot be reproduced retain fitting; rough-square Shaper recognition and orientation steps corrected; editable Shaper Groups landed; Pencil: Alt key toggles to Smooth Tool (#2001); remaining: Shaper construction widget/gesture refinements, pencil and the remaining pen modifier nuances, Blob Brush Merge Only with Selection, Touch Type, Live Corners' Relative rounding | 7–12 |
 | Path operations, Pathfinder, Shape Builder, Live Paint | 5 | 86% | Live Paint gap options, Shape Builder gap detection, options (Tool Options dialog, clicking a stroke in merge mode) and Shift-drag marquee | 3–6 |
-| Colour, swatches, gradients, patterns, mesh, recolor | 7 | 96% | Picker Lab entry, picker libraries and Assign-row menus complete the deferred #4028 UI paths (#8031); scores and estimates unchanged; Library panels' lists (swatch, Color Book, brush, symbol and graphic style libraries) fill a taller panel above its footer (#2992; scores and estimates unchanged); Swatches list fills a taller panel above its footer (#1638; `the_list_fills_a_tall_panel_above_its_footer`; scores and estimates unchanged); freeform gradients in SVG/PDF and mixed spot/process gradients in SVG (exported as stops; PDF export keeps the spot inks in a DeviceN shading, except in PDF/A, where a shading needs more than 8 inks in a PDF 1.3 or 1.4 file or 32 in a later version, process inks included, and next to colors other than paper white that the file writes in RGB or Lab in opacity mask art, along or across a stroke and in a composite print job; dithered fills, and Perceptual gradients with more than 4,096 stops on their curve but for those along or across a stroke, are written as images that keep the spot inks, except in PDF/A, opacity mask art and a composite print job, with more than 65,536 stops on the curve, and with more inks than a shading can hold; gradients mixed around the hue wheel, but for those along or across a stroke, are written as images in process colors), pattern fills in Expand | 2–4; Eyedropper source reads regression-tested (#1251) |
+| Colour, swatches, gradients, patterns, mesh, recolor | 7 | 96% | Picker Lab entry, picker libraries and Assign-row menus complete the deferred #4028 UI paths (#8031); scores and estimates unchanged; Library panels' lists (swatch, Color Book, brush, symbol and graphic style libraries) fill a taller panel above its footer (#2992; scores and estimates unchanged); Swatches list fills a taller panel above its footer (#1638; `the_list_fills_a_tall_panel_above_its_footer`; scores and estimates unchanged); freeform gradients in SVG/PDF and mixed spot/process gradients in SVG (exported as stops; PDF export keeps the spot inks in a DeviceN shading, except in PDF/A, where a shading needs more than 8 inks in a PDF 1.3 or 1.4 file or 32 in a later version, process inks included, and next to colors other than paper white that the file writes in RGB or Lab in opacity mask art, along or across a stroke and in a composite print job; dithered fills, and Perceptual gradients with more than 4,096 stops on their curve but for those along or across a stroke, are written as images that keep the spot inks, except in PDF/A, opacity mask art and a composite print job, with more than 65,536 stops on the curve, with more inks than a shading can hold, and in the web app when the samples of the gradient's own inks and its opacity need more than 512 MiB; gradients mixed around the hue wheel, but for those along or across a stroke, are written as images in process colors), pattern fills in Expand | 2–4; Eyedropper source reads regression-tested (#1251) |
 | Strokes, brushes, width profiles | 5 | 90% | more built-in brush libraries (twenty-one generated in code including Tech Circuit, Decorative, Engraving, Arrows, Stipple, Pressure Sensitive, Ink and Wash, Bristle Brushes, Game Trails, Energy Beams, Dry Media and Impact Bursts are done; Art brush Overlap and Pattern brush auto corners are done), a hardware check of pen pressure on macOS, physical-device verification of web pen tilt, bearing and rotation | 8–15 |
 | Appearance, transparency, graphic styles, masks | 5 | 98% | Graphic Styles list fills a taller panel above its footer (#2992; scores and estimates unchanged); raster effect reach in preview bounds (flattener presets apply in PDF, EPS and print) | 1–2 |
 | Live vector effects | 5 | 85% | Outline Object, Pathfinder Hard/Soft Mix and Trap (since done: #3061, #3063, #3785), SVG Filters, Transform Patterns and Scale Strokes & Effects on a fill's or stroke's own Transform effect | 6–10 |
@@ -2055,23 +2076,23 @@ Moved from the ROADMAP's "Shipped so far" on 2026-10-10. Update it when a featur
 - **Reset Preferences resets every setting the dialog shows:** Smart Guides and Snap to Grid also return to their defaults (on and off) when Reset Preferences is confirmed, and Enable Contextual Task Bar takes the value the current workspace was saved with. OK in Preferences applies them with the other defaults, and Cancel keeps the values in use. A page's Reset Section resets the rows that page shows, and File Handling's also resets the app chosen for Edit Original. `prefs.reset` (the Command Palette's Reset Preferences) resets them too, each only when it resets every category or the setting's own, and with every category or File Handling it also clears the app chosen for Edit Original. The rule is VectorCraft's own. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`, `crates/ui-egui/src/original_editor.rs`.
 - **Preferences pages in titled sections:** pages with more than two settings include titled sections (General: Preferences File, Increments, Drawing and Editing Paths, Objects and Transform, Crop Marks, Artboards, Display, Mouse, Trackpad and Keyboard, Scripts, Appearance Panel and Transform Panel), and a few settings show on the page where they are used: Move Locked and Hidden Artwork with Artboard on General, Select Same Tint % on Selection & Anchor Display, Force Snap to Grid on Guides & Grid, the canvas and window settings on User Interface, and Enable Contextual Task Bar on User Interface › Panels and Tools. Export, Import and Reset All Preferences… are at the top of General. The search also matches a section's title and a few other words, such as "Wayland" or "autosave". `prefs.list` and `prefs.reset {category}` keep each preference's category. The layout is VectorCraft's own. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
 - **Preferences OK keeps changes made outside the dialog:** OK preserves command or script changes to fields left unchanged in the dialog, including preferences, Smart Guides, Snap to Grid, Enable Contextual Task Bar and document units. A field edited in both places takes the dialog's value. OK saves an opening-time Hold Shortcut Delay correction unless a later command changed that value. An external reset preserves dialog edits, and Apply refreshes the baseline from current preferences and UI values. A workspace switched to while the dialog is open keeps its own Contextual Task Bar. With no field change or delay correction, OK writes nothing. The rule is VectorCraft's own. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
-- **Preferences › General describes its settings:** the line under the Preferences fields shows a sentence for 41 General settings across supported platforms when the pointer is over the setting's row or its control has the keyboard focus, and a screen reader gets the same sentence. The sentences are VectorCraft's own and state what the app does with each setting. Sentences: `crates/ui-egui/src/prefs_dialog/descriptions.rs`. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
-- **Preferences › Selection & Anchor Display describes its settings:** the line under the Preferences fields shows a sentence for each of the 16 Selection & Anchor Display settings, from Tolerance to the Curvature Tool rubber band, on hover and on keyboard focus, and a screen reader gets the same sentence. The Snap to Point sentence states that the Smart Guides Snapping Tolerance applies while Smart Guides is on. Sentences: `crates/ui-egui/src/prefs_dialog/descriptions.rs`. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
-- **Preferences › Guides & Grid describes its settings:** the line under the Preferences fields shows a sentence for each of the 17 Guides & Grid settings, including Force Snap to Grid and the Transparency Grid settings, on hover and on keyboard focus, and a screen reader gets the same sentence. The Show Pixel Grid sentence states that the pixel grid shows from 600% zoom. Sentences: `crates/ui-egui/src/prefs_dialog/descriptions.rs`. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
-- **Preferences › Plug-ins & Scratch Disks describes its settings:** the line under the Preferences fields shows a sentence for Additional Plug-ins Folder and Plug-in Instruction Budget on hover and on keyboard focus, and a screen reader gets the same sentence. The sentences state VectorCraft's own behavior: on the desktop the folder's `.wasm` plug-ins load at startup and when OK sets a new folder, except in Safe Mode, and the web version does not load them; the larger Plug-in Instruction Budget gives each object filter run five times the base instructions with the same allowance for each byte of input, and heavy filters, live effects, exporters and importers keep their own limits. VectorCraft stores Primary and Secondary without showing them in the Preferences window (see the Preferences audit line). Both settings take Startup, None or a folder path. VectorCraft does not use a scratch disk yet (G12 stays open). Sentences: `crates/ui-egui/src/prefs_dialog/descriptions.rs`. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
-- **Preferences › User Interface describes its settings:** the line under the Preferences fields shows a sentence for the User Interface settings, including System Title Bar and VectorCraft Title Bar on Every Desktop where the platform shows them, on hover and on keyboard focus, and a screen reader gets the same sentence. The sentences state VectorCraft's own behavior: Accent Color is dimmed while the color scheme has its own accent; Outline view shows the canvas white whatever Canvas Color says; with Auto-Collapse Iconic Panels on, a panel opened from its icon closes on Esc or a click outside it; Open Documents As Tabs applies to documents opened or created afterwards; both title bar settings apply from the next start; UI Scaling leaves the size of art at a given zoom alone; Scale Cursor Proportional to UI sizes only the pointers VectorCraft draws; the dialog shows a chosen language before OK. Under User Interface › Window, Linux Display Server's X11 choice always uses XWayland on a Wayland desktop and the others only with a pen attached. Under User Interface › Canvas, Use Monitor Profile for Canvas converts the canvas to the display's profile unless the system does so, and off draws it in sRGB. Sentences: `crates/ui-egui/src/prefs_dialog/descriptions.rs`. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
-- **Preferences › Performance describes its settings:** the line under the Preferences fields shows a sentence for each of the 7 Performance settings, from GPU Performance to History States, on hover and on keyboard focus, and a screen reader gets the same sentence. The sentences state VectorCraft's own behavior: GPU Performance only allows Animated Zoom; Animated Zoom makes wheel zooms glide and the Zoom tool zoom as it is dragged or held; Graphics Processor applies to the desktop version from the next start, and Automatic prefers the processor that drives the display; History States caps each document's undo steps, and the memory budget can drop older steps sooner; with Real-time Drawing and Editing off, outlines follow a drag and the art changes on release, while a ruler guide still moves; Render Threads sets the canvas rasterizer's workers, and the web version uses none; Low-Latency Drawing lets the window show frames without waiting for the display to refresh from the next start, unless a present mode set at launch overrides it. Sentences: `crates/ui-egui/src/prefs_dialog/descriptions.rs`. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
-- **Preferences › Hyphenation describes its settings:** the line under the Preferences fields shows a sentence for Default Language and for Exceptions (comma separated) on hover and on keyboard focus, and a screen reader gets the same sentence. The sentences state VectorCraft's own behavior: new type takes the Default Language while Document Setup's language is English: USA and [Normal Character Style] sets no language, and type already in a document keeps its own; in paragraphs with Hyphenate on, a listed word breaks only at the hyphens typed in it, or nowhere without one, in any case, except that Korean words take no hyphen and Indian-language words do not break inside a character cluster. Units, General, Selection & Anchor Display, Guides & Grid, Smart Guides, Slices, Hyphenation and Type have sentences, and the other categories leave the line empty. Sentences: `crates/ui-egui/src/prefs_dialog/descriptions.rs`. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
-- **Preferences › Smart Guides describes its settings:** the line under the Preferences fields shows a sentence for the Smart Guides box and for each of the 18 Smart Guides settings, from Color to Snap Only Inside the Isolated Group, on hover and on keyboard focus, and a screen reader gets the same sentence. The sentences state VectorCraft's own behavior: Pixel Preview turns Smart Guides off and Snap to Grid snaps instead; with Alignment Guides off, art still lines up without the line; Object Highlighting outlines only an unselected object while a selection tool is not dragging; Snapping Tolerance is a distance on screen at every zoom; Snap to Last Location does not return a copy. Units, General, Selection & Anchor Display, Guides & Grid, Smart Guides, Slices, Hyphenation and Type have sentences, and the other categories leave the line empty. Sentences: `crates/ui-egui/src/prefs_dialog/descriptions.rs`. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
-- **Preferences › Slices describes its settings:** the line under the Preferences fields shows a sentence for Show Slice Numbers and for Line Color on hover and on keyboard focus, and a screen reader gets the same sentence. The sentences state VectorCraft's own behavior: each slice's number shows in a box at its top left on the canvas, the slice outlines still show with numbers off, and auto slices use a dimmer shade of the line color. Units, General, Selection & Anchor Display, Guides & Grid, Smart Guides, Slices, Hyphenation and Type have sentences, and the other categories leave the line empty. Sentences: `crates/ui-egui/src/prefs_dialog/descriptions.rs`. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
-- **Preferences › Plug-ins & Scratch Disks describes its settings:** the line under the Preferences fields shows a sentence for Additional Plug-ins Folder on hover and on keyboard focus, and a screen reader gets the same sentence. The sentences state VectorCraft's own behavior: on the desktop the folder's `.wasm` plug-ins load at startup and when OK sets a new folder, except in Safe Mode, and the web version does not load them. VectorCraft stores Primary and Secondary without showing them in the Preferences window (see the Preferences audit line). Both settings take Startup, None or a folder path. VectorCraft does not use a scratch disk yet (G12 stays open). Sentences: `crates/ui-egui/src/prefs_dialog/descriptions.rs`. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
-- **Preferences › User Interface describes its settings:** the line under the Preferences fields shows a sentence for the User Interface settings, including System Title Bar and VectorCraft Title Bar on Every Desktop where the platform shows them, on hover and on keyboard focus, and a screen reader gets the same sentence. The sentences state VectorCraft's own behavior: Accent Color is dimmed while the color scheme has its own accent; Outline view shows the canvas white whatever Canvas Color says; with Auto-Collapse Iconic Panels on, a panel opened from its icon closes on Esc or a click outside it; Open Documents As Tabs applies to documents opened or created afterwards; both title bar settings apply from the next start; UI Scaling leaves the size of art at a given zoom alone; Scale Cursor Proportional to UI sizes only the pointers VectorCraft draws; the dialog shows a chosen language before OK. Under User Interface › Window, Linux Display Server's X11 choice always uses XWayland on a Wayland desktop and the others only with a pen attached. Under User Interface › Canvas, Use Monitor Profile for Canvas converts the canvas to the display's profile unless the system does so, and off draws it in sRGB. Under User Interface › Canvas, Display Bitmaps as Anti-aliased Images smooths images, and its Pixel Preview setting takes its place while Pixel Preview draws its own pixel raster (zoom above one screen pixel per document pixel, region within the texture limit). Sentences: `crates/ui-egui/src/prefs_dialog/descriptions.rs`. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
-- **Preferences › Performance describes its settings:** the line under the Preferences fields shows a sentence for each of the 7 Performance settings, from GPU Performance to History States, on hover and on keyboard focus, and a screen reader gets the same sentence. The sentences state VectorCraft's own behavior: GPU Performance only allows Animated Zoom; Animated Zoom makes wheel zooms glide and the Zoom tool zoom as it is dragged or held; Graphics Processor applies to the desktop version from the next start, and Automatic prefers the processor that drives the display; History States caps each document's undo steps, and the memory budget can drop older steps sooner; with Real-time Drawing and Editing off, outlines follow a drag and the art changes on release, while a ruler guide still moves; Render Threads sets the canvas rasterizer's workers, and the web version uses none; Low-Latency Drawing lets the window show frames without waiting for the display to refresh from the next start, unless a present mode set at launch overrides it. Sentences: `crates/ui-egui/src/prefs_dialog/descriptions.rs`. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
-- **Preferences › File Handling describes its settings:** the line under the Preferences fields shows a sentence for 18 File Handling settings on hover and on keyboard focus, and a screen reader gets the same sentence. The sentences state VectorCraft's own behavior: on the desktop, Background Save writes saves to a file on the worker, and Background Export does the same for exports to files and packages; timed recovery copies are made at the Every (minutes) interval, only of documents changed since their last copy, and skip documents with more than 20,000 objects when Turn off Data Recovery for complex documents is on; a blank recovery Folder uses VectorCraft's own folder, and the web version keeps copies in the browser; Save Changes to File Automatically saves the document in front to its own `.vectorcraft` file at the Save to File Every interval while it has unsaved changes, leaving documents never saved, in another format, converted or recovered for File › Save; Number of Recent Files to Display limits Open Recent Files and the Home screen while up to 30 files stay remembered; Use Low Resolution Proxy for Linked EPS keeps a linked EPS image's saved preview on open; Update Links rereads, asks or notes a changed link; a blank Templates Folder uses VectorCraft Templates in the documents folder; Edit Original opens raster images in PhotoCraft when its system-defaults option is off; files from older versions open marked [Converted] and Save asks where to save them; Use Compression compresses native files and templates unless a save says otherwise. Sentences: `crates/ui-egui/src/prefs_dialog/descriptions.rs`. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
-- **Preferences › Clipboard Handling describes its settings:** the line under the Preferences fields shows a sentence for each of the 3 Clipboard Handling settings (Include SVG Code, PDF and When pasting text), on hover and on keyboard focus, and a screen reader gets the same sentence. The sentences state VectorCraft's own behavior: Include SVG Code gives other apps SVG code of copied art, and on the desktop the code is not copied as text when the art embeds more than 1 MiB of images; the PDF checkbox, on by default, puts a PDF on the system clipboard on the desktop; When pasting text applies to text copied from VectorCraft type and pasted into type, where Keep Formatting keeps its styles and Keep Plain Text gives it the style where it lands. VectorCraft stores the two unused legacy vector clipboard settings without showing them in the Preferences window. Sentences: `crates/ui-egui/src/prefs_dialog/descriptions.rs`. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
-- **Preferences › Appearance of Black describes its settings:** the line under the Preferences fields shows a sentence for On Screen and for Printing / Exporting on hover and on keyboard focus, and a screen reader gets the same sentence. The sentences state VectorCraft's own behavior: Display All Blacks as Rich Black shows pure CMYK black (black ink alone at 100%) as RGB black on the canvas, and Display All Blacks Accurately converts it through the CMYK working space; Output All Blacks as Rich Black does the same in RGB and grayscale raster exports and Print as Bitmap, and does not change vector exports, CMYK JPEG, TIFF and PSD, or other printing. Sentences: `crates/ui-egui/src/prefs_dialog/descriptions.rs`. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
-- **Preferences › Devices describes its settings:** the line under the Preferences fields shows a sentence for Enable Touch Workspace and for Enable Touch Gestures on hover and on keyboard focus, and a screen reader gets the same sentence. The sentences state VectorCraft's own behavior: with Enable Touch Workspace on, a touch screen switches VectorCraft to the Touch workspace, and turning the setting off or losing the touch screen goes back to the workspace it switched from; with Enable Touch Gestures on, a two-finger tap on the canvas undoes, or in the Touch workspace switches between selection and drawing tools, and a three-finger tap redoes, except in Presentation Mode. Units, General, Selection & Anchor Display, Guides & Grid, Smart Guides, Slices, Hyphenation, Plug-ins & Scratch Disks, User Interface, Performance, File Handling, Clipboard Handling, Appearance of Black and Devices have sentences, and Type leaves the line empty. Sentences: `crates/ui-egui/src/prefs_dialog/descriptions.rs`. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
-- **Preferences › Type describes its settings:** the same line shows a sentence for each of the 23 Type settings, from Size/Leading to Measure Type by Glyph Bounds, when the pointer is over the setting's row or its control has the keyboard focus, and a screen reader gets the same sentence. Each sentence is VectorCraft's own and states what the app does with the setting: for example, which keys step by each increment, which panels show the East Asian and Indic options, and that the two pink highlights show only on screen. Sentences: `crates/ui-egui/src/prefs_dialog/descriptions.rs`. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
+- **Preferences › General describes its settings:** the line under the Preferences fields shows a sentence for 41 General settings across supported platforms when the pointer is over the setting's row or its control has the keyboard focus, and a screen reader gets the same sentence. The sentences are VectorCraft's own and state what the app does with each setting. Sentences: `crates/ui-dialogs/src/prefs_dialog/descriptions.rs`. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
+- **Preferences › Selection & Anchor Display describes its settings:** the line under the Preferences fields shows a sentence for each of the 16 Selection & Anchor Display settings, from Tolerance to the Curvature Tool rubber band, on hover and on keyboard focus, and a screen reader gets the same sentence. The Snap to Point sentence states that the Smart Guides Snapping Tolerance applies while Smart Guides is on. Sentences: `crates/ui-dialogs/src/prefs_dialog/descriptions.rs`. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
+- **Preferences › Guides & Grid describes its settings:** the line under the Preferences fields shows a sentence for each of the 17 Guides & Grid settings, including Force Snap to Grid and the Transparency Grid settings, on hover and on keyboard focus, and a screen reader gets the same sentence. The Show Pixel Grid sentence states that the pixel grid shows from 600% zoom. Sentences: `crates/ui-dialogs/src/prefs_dialog/descriptions.rs`. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
+- **Preferences › Plug-ins & Scratch Disks describes its settings:** the line under the Preferences fields shows a sentence for Additional Plug-ins Folder and Plug-in Instruction Budget on hover and on keyboard focus, and a screen reader gets the same sentence. The sentences state VectorCraft's own behavior: on the desktop the folder's `.wasm` plug-ins load at startup and when OK sets a new folder, except in Safe Mode, and the web version does not load them; the larger Plug-in Instruction Budget gives each object filter run five times the base instructions with the same allowance for each byte of input, and heavy filters, live effects, exporters and importers keep their own limits. VectorCraft stores Primary and Secondary without showing them in the Preferences window (see the Preferences audit line). Both settings take Startup, None or a folder path. VectorCraft does not use a scratch disk yet (G12 stays open). Sentences: `crates/ui-dialogs/src/prefs_dialog/descriptions.rs`. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
+- **Preferences › User Interface describes its settings:** the line under the Preferences fields shows a sentence for the User Interface settings, including System Title Bar and VectorCraft Title Bar on Every Desktop where the platform shows them, on hover and on keyboard focus, and a screen reader gets the same sentence. The sentences state VectorCraft's own behavior: Accent Color is dimmed while the color scheme has its own accent; Outline view shows the canvas white whatever Canvas Color says; with Auto-Collapse Iconic Panels on, a panel opened from its icon closes on Esc or a click outside it; Open Documents As Tabs applies to documents opened or created afterwards; both title bar settings apply from the next start; UI Scaling leaves the size of art at a given zoom alone; Scale Cursor Proportional to UI sizes only the pointers VectorCraft draws; the dialog shows a chosen language before OK. Under User Interface › Window, Linux Display Server's X11 choice always uses XWayland on a Wayland desktop and the others only with a pen attached. Under User Interface › Canvas, Use Monitor Profile for Canvas converts the canvas to the display's profile unless the system does so, and off draws it in sRGB. Sentences: `crates/ui-dialogs/src/prefs_dialog/descriptions.rs`. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
+- **Preferences › Performance describes its settings:** the line under the Preferences fields shows a sentence for each of the 7 Performance settings, from GPU Performance to History States, on hover and on keyboard focus, and a screen reader gets the same sentence. The sentences state VectorCraft's own behavior: GPU Performance only allows Animated Zoom; Animated Zoom makes wheel zooms glide and the Zoom tool zoom as it is dragged or held; Graphics Processor applies to the desktop version from the next start, and Automatic prefers the processor that drives the display; History States caps each document's undo steps, and the memory budget can drop older steps sooner; with Real-time Drawing and Editing off, outlines follow a drag and the art changes on release, while a ruler guide still moves; Render Threads sets the canvas rasterizer's workers, and the web version uses none; Low-Latency Drawing lets the window show frames without waiting for the display to refresh from the next start, unless a present mode set at launch overrides it. Sentences: `crates/ui-dialogs/src/prefs_dialog/descriptions.rs`. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
+- **Preferences › Hyphenation describes its settings:** the line under the Preferences fields shows a sentence for Default Language and for Exceptions (comma separated) on hover and on keyboard focus, and a screen reader gets the same sentence. The sentences state VectorCraft's own behavior: new type takes the Default Language while Document Setup's language is English: USA and [Normal Character Style] sets no language, and type already in a document keeps its own; in paragraphs with Hyphenate on, a listed word breaks only at the hyphens typed in it, or nowhere without one, in any case, except that Korean words take no hyphen and Indian-language words do not break inside a character cluster. Units, General, Selection & Anchor Display, Guides & Grid, Smart Guides, Slices, Hyphenation and Type have sentences, and the other categories leave the line empty. Sentences: `crates/ui-dialogs/src/prefs_dialog/descriptions.rs`. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
+- **Preferences › Smart Guides describes its settings:** the line under the Preferences fields shows a sentence for the Smart Guides box and for each of the 18 Smart Guides settings, from Color to Snap Only Inside the Isolated Group, on hover and on keyboard focus, and a screen reader gets the same sentence. The sentences state VectorCraft's own behavior: Pixel Preview turns Smart Guides off and Snap to Grid snaps instead; with Alignment Guides off, art still lines up without the line; Object Highlighting outlines only an unselected object while a selection tool is not dragging; Snapping Tolerance is a distance on screen at every zoom; Snap to Last Location does not return a copy. Units, General, Selection & Anchor Display, Guides & Grid, Smart Guides, Slices, Hyphenation and Type have sentences, and the other categories leave the line empty. Sentences: `crates/ui-dialogs/src/prefs_dialog/descriptions.rs`. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
+- **Preferences › Slices describes its settings:** the line under the Preferences fields shows a sentence for Show Slice Numbers and for Line Color on hover and on keyboard focus, and a screen reader gets the same sentence. The sentences state VectorCraft's own behavior: each slice's number shows in a box at its top left on the canvas, the slice outlines still show with numbers off, and auto slices use a dimmer shade of the line color. Units, General, Selection & Anchor Display, Guides & Grid, Smart Guides, Slices, Hyphenation and Type have sentences, and the other categories leave the line empty. Sentences: `crates/ui-dialogs/src/prefs_dialog/descriptions.rs`. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
+- **Preferences › Plug-ins & Scratch Disks describes its settings:** the line under the Preferences fields shows a sentence for Additional Plug-ins Folder on hover and on keyboard focus, and a screen reader gets the same sentence. The sentences state VectorCraft's own behavior: on the desktop the folder's `.wasm` plug-ins load at startup and when OK sets a new folder, except in Safe Mode, and the web version does not load them. VectorCraft stores Primary and Secondary without showing them in the Preferences window (see the Preferences audit line). Both settings take Startup, None or a folder path. VectorCraft does not use a scratch disk yet (G12 stays open). Sentences: `crates/ui-dialogs/src/prefs_dialog/descriptions.rs`. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
+- **Preferences › User Interface describes its settings:** the line under the Preferences fields shows a sentence for the User Interface settings, including System Title Bar and VectorCraft Title Bar on Every Desktop where the platform shows them, on hover and on keyboard focus, and a screen reader gets the same sentence. The sentences state VectorCraft's own behavior: Accent Color is dimmed while the color scheme has its own accent; Outline view shows the canvas white whatever Canvas Color says; with Auto-Collapse Iconic Panels on, a panel opened from its icon closes on Esc or a click outside it; Open Documents As Tabs applies to documents opened or created afterwards; both title bar settings apply from the next start; UI Scaling leaves the size of art at a given zoom alone; Scale Cursor Proportional to UI sizes only the pointers VectorCraft draws; the dialog shows a chosen language before OK. Under User Interface › Window, Linux Display Server's X11 choice always uses XWayland on a Wayland desktop and the others only with a pen attached. Under User Interface › Canvas, Use Monitor Profile for Canvas converts the canvas to the display's profile unless the system does so, and off draws it in sRGB. Under User Interface › Canvas, Display Bitmaps as Anti-aliased Images smooths images, and its Pixel Preview setting takes its place while Pixel Preview draws its own pixel raster (zoom above one screen pixel per document pixel, region within the texture limit). Sentences: `crates/ui-dialogs/src/prefs_dialog/descriptions.rs`. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
+- **Preferences › Performance describes its settings:** the line under the Preferences fields shows a sentence for each of the 7 Performance settings, from GPU Performance to History States, on hover and on keyboard focus, and a screen reader gets the same sentence. The sentences state VectorCraft's own behavior: GPU Performance only allows Animated Zoom; Animated Zoom makes wheel zooms glide and the Zoom tool zoom as it is dragged or held; Graphics Processor applies to the desktop version from the next start, and Automatic prefers the processor that drives the display; History States caps each document's undo steps, and the memory budget can drop older steps sooner; with Real-time Drawing and Editing off, outlines follow a drag and the art changes on release, while a ruler guide still moves; Render Threads sets the canvas rasterizer's workers, and the web version uses none; Low-Latency Drawing lets the window show frames without waiting for the display to refresh from the next start, unless a present mode set at launch overrides it. Sentences: `crates/ui-dialogs/src/prefs_dialog/descriptions.rs`. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
+- **Preferences › File Handling describes its settings:** the line under the Preferences fields shows a sentence for 18 File Handling settings on hover and on keyboard focus, and a screen reader gets the same sentence. The sentences state VectorCraft's own behavior: on the desktop, Background Save writes saves to a file on the worker, and Background Export does the same for exports to files and packages; timed recovery copies are made at the Every (minutes) interval, only of documents changed since their last copy, and skip documents with more than 20,000 objects when Turn off Data Recovery for complex documents is on; a blank recovery Folder uses VectorCraft's own folder, and the web version keeps copies in the browser; Save Changes to File Automatically saves the document in front to its own `.vectorcraft` file at the Save to File Every interval while it has unsaved changes, leaving documents never saved, in another format, converted or recovered for File › Save; Number of Recent Files to Display limits Open Recent Files and the Home screen while up to 30 files stay remembered; Use Low Resolution Proxy for Linked EPS keeps a linked EPS image's saved preview on open; Update Links rereads, asks or notes a changed link; a blank Templates Folder uses VectorCraft Templates in the documents folder; Edit Original opens raster images in PhotoCraft when its system-defaults option is off; files from older versions open marked [Converted] and Save asks where to save them; Use Compression compresses native files and templates unless a save says otherwise. Sentences: `crates/ui-dialogs/src/prefs_dialog/descriptions.rs`. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
+- **Preferences › Clipboard Handling describes its settings:** the line under the Preferences fields shows a sentence for each of the 3 Clipboard Handling settings (Include SVG Code, PDF and When pasting text), on hover and on keyboard focus, and a screen reader gets the same sentence. The sentences state VectorCraft's own behavior: Include SVG Code gives other apps SVG code of copied art, and on the desktop the code is not copied as text when the art embeds more than 1 MiB of images; the PDF checkbox, on by default, puts a PDF on the system clipboard on the desktop; When pasting text applies to text copied from VectorCraft type and pasted into type, where Keep Formatting keeps its styles and Keep Plain Text gives it the style where it lands. VectorCraft stores the two unused legacy vector clipboard settings without showing them in the Preferences window. Sentences: `crates/ui-dialogs/src/prefs_dialog/descriptions.rs`. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
+- **Preferences › Appearance of Black describes its settings:** the line under the Preferences fields shows a sentence for On Screen and for Printing / Exporting on hover and on keyboard focus, and a screen reader gets the same sentence. The sentences state VectorCraft's own behavior: Display All Blacks as Rich Black shows pure CMYK black (black ink alone at 100%) as RGB black on the canvas, and Display All Blacks Accurately converts it through the CMYK working space; Output All Blacks as Rich Black does the same in RGB and grayscale raster exports and Print as Bitmap, and does not change vector exports, CMYK JPEG, TIFF and PSD, or other printing. Sentences: `crates/ui-dialogs/src/prefs_dialog/descriptions.rs`. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
+- **Preferences › Devices describes its settings:** the line under the Preferences fields shows a sentence for Enable Touch Workspace and for Enable Touch Gestures on hover and on keyboard focus, and a screen reader gets the same sentence. The sentences state VectorCraft's own behavior: with Enable Touch Workspace on, a touch screen switches VectorCraft to the Touch workspace, and turning the setting off or losing the touch screen goes back to the workspace it switched from; with Enable Touch Gestures on, a two-finger tap on the canvas undoes, or in the Touch workspace switches between selection and drawing tools, and a three-finger tap redoes, except in Presentation Mode. Units, General, Selection & Anchor Display, Guides & Grid, Smart Guides, Slices, Hyphenation, Plug-ins & Scratch Disks, User Interface, Performance, File Handling, Clipboard Handling, Appearance of Black and Devices have sentences, and Type leaves the line empty. Sentences: `crates/ui-dialogs/src/prefs_dialog/descriptions.rs`. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
+- **Preferences › Type describes its settings:** the same line shows a sentence for each of the 23 Type settings, from Size/Leading to Measure Type by Glyph Bounds, when the pointer is over the setting's row or its control has the keyboard focus, and a screen reader gets the same sentence. Each sentence is VectorCraft's own and states what the app does with the setting: for example, which keys step by each increment, which panels show the East Asian and Indic options, and that the two pink highlights show only on screen. Sentences: `crates/ui-dialogs/src/prefs_dialog/descriptions.rs`. Tests: `crates/ui-egui/src/prefs_dialog/tests.rs`.
 - **Window › New Window (G7, #4116):** New Window (`window.newWindow`) opens another view of the current document ([public source](https://helpx.adobe.com/illustrator/using/viewing-artwork.html) describes showing one document in several windows at once), with its own zoom, center, rotation, artboard and Outline or Preview, as a tab of its own; an edit in one view shows in every view. Tile, Cascade, Float in Window, Float All in Windows and Consolidate All Windows arrange each view as they arrange a document, and Next and Previous Document step through the views. Closing a view leaves the document open; closing its last view closes the document, asking to save it first. The view's number after the name in its tab ("Name:2", while the document has more than one view) is VectorCraft's own. Tests: `crates/ui-egui/src/doc_windows/tests.rs`.
 
 - **Document Setup modal handoff:** Document Setup → Edit Artboards applies valid settings, closes the dialog and activates the Artboard tool. Pointer-click tests cover successful handoff, invalid settings, OK, Cancel and Undo in `dialogs/document_setup.rs`.
@@ -2920,7 +2941,7 @@ Moved from the ROADMAP's "Shipped so far" on 2026-10-10. Update it when a featur
   A layer or sublayer whose selectable art is all selected shows the full-sized selection square instead of the small one, as the [help page](https://helpx.adobe.com/illustrator/desktop/manage-layers/create-and-organize-layers/layers-overview.html) describes for a layer with every item selected. As VectorCraft's own rules, sublayers follow the same rule, "all" means the visible, unlocked art its selection square selects (hidden or locked art does not keep the square small, and a selected member of a group is not the group), and a layer with no such art shows no square. A group row keeps the small square while only its members are selected (`panels::layers` tests `a_layer_with_all_its_art_selected_shows_the_full_square`, `a_layer_without_art_shows_no_square` and `full_layers_are_the_layers_with_all_their_art_selected`).
   Object › Arrange › Send to Current Layer returns the error "the target layer is locked or hidden" and leaves the selected objects where they are when the current layer is hidden or locked, or is inside a hidden or locked layer.
   Selected objects are deselected, the key object included, when a row drag moves them into a hidden layer or group, when `node.move` moves them into a hidden or locked layer or group, when Merge Selected moves them into a hidden or locked layer, when Collect in New Layer moves them into a new layer inside a hidden or locked layer, when Flatten Artwork moves them into a locked layer, and when applying a data set hides them.
-  Layer Options for several highlighted rows shows the first row's settings, and OK changes only the settings set in the dialog: each row keeps its own color, Template, Lock, Show, Print, Preview and Dim Images otherwise (`crates/ui-egui/src/dialogs/layer_options.rs` tests).
+  Layer Options for several highlighted rows shows the first row's settings, and OK changes only the settings set in the dialog: each row keeps its own color, Template, Lock, Show, Print, Preview and Dim Images otherwise (`crates/ui-egui/src/dialogs/layer_options/tests.rs`).
   As VectorCraft's own rule, a layer color (`layer.setProps`, `layer.new`, `layer.newSublayer`) or a Live Paint Gap Preview Color (`livePaint.gapOptions`) given as a hex color with an alpha part (`#rrggbbaa` or `#rgba`) is an error and changes nothing, instead of being set without its alpha. Regression tests: `a_layer_color_with_an_alpha_part_is_refused` in `crates/engine-tests-session/src/tests/layers.rs` and `a_gap_color_with_an_alpha_part_is_refused` in `crates/engine-tests-draw/src/tests/build.rs`.
   Panel Options › Locate Selected Objects (beyond Illustrator, off by default): when the last selected object changes on the canvas or by a command, the panel opens the layers and groups around it and scrolls to its row, as Locate Object does, without highlighting the row; when Show Layers Only, a search or the filter leaves the object without a row, the panel opens no rows for it and scrolls as with the option off.
   When more than 8 of its ids name objects in the document (after the list is cut to 100,000), `layer.highlight` in each mode (`set`, `add` and `toggle`) looks each row up in a set of the highlighted rows instead of searching the highlighted rows once for each row; with 8 or fewer it searches them. The Layers panel's preview of a Shift-click or Shift+Ctrl/Cmd-click range, before it sends the command, always looks the rows up in a set. The work grows in step with the number of rows. The rows, their order, the returned rows and the current layer are the same as before. Tests: `tests::layers::layer_highlight_matches_a_search_of_the_rows_for_each_id`, `tests::layers::highlighting_rows_keeps_their_order_with_repeated_unknown_and_excess_ids` and `widgets::drag::row_click_tests::a_large_range_applies_as_a_search_of_the_rows_for_each_id_does`; timing: `cargo test --release -p vectorcraft-engine --lib layer_highlight_timing -- --ignored --nocapture`.
@@ -4629,7 +4650,7 @@ The public page has Retype find the matching fonts of text in a selected image a
 
 ## Retype panel (2026-11-18)
 
-The identify-fonts page has the Retype panel list ten matching fonts ordered by closeness, with five more on request, previews in one of three text sizes and the user's own sample text ([identify fonts](https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/identify-fonts-using-retype.html)). Window › Retype shows the Retype panel. Find Matching Fonts (`retype.find`, on `type.retypeFonts`) lists the fonts whose glyphs the selected outlines exactly match and the fonts whose glyphs match traced lettering in readable placed images within the existing image tolerance, comparing up to 96 loaded fonts with those of the document's live type first, so a matching font past that limit is not listed; Find more font matches adds five. The 96-font limit is VectorCraft's own. The order is VectorCraft's own: by how many shapes each font matches, then by how closely. The sample sizes (Small, Medium, Large) and the 100-character sample text limit are VectorCraft's own too. Each row shows a sample in the font, in the size the panel menu sets and with the text typed in the panel, and a click on a row sets the font on the selected live type. Tested in `crates/engine/src/cmd/retype_fonts_tests.rs` and `crates/ui-egui/src/panels/retype/tests.rs`. The Properties panel's Quick Actions show the panel with type selected (#8778). Opening the panel from the Type menu and the context menu, filtering the list by font source and favorites, and near matches for arbitrary outlines remain; installed fonts not yet loaded are compared too (see Retype installed fonts).
+The identify-fonts page has the Retype panel list ten matching fonts ordered by closeness, with five more on request, previews in one of three text sizes and the user's own sample text ([identify fonts](https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/identify-fonts-using-retype.html)). Window › Retype shows the Retype panel. Find Matching Fonts (`retype.find`, using `type.retypeScan`) scans selected outlines or readable lettering in placed images. It opens scan mode and first shows the font matches for the group with the largest border. Picking another group updates the list. It compares up to 96 loaded fonts, starting with the document's fonts, and can search installed fonts that are not loaded. Find more font matches adds five. The 96-font limit is VectorCraft's own. The order is VectorCraft's own: by how many shapes each font matches, then by how closely. The sample sizes (Small, Medium, Large) and the 100-character sample text limit are VectorCraft's own too. Each row shows a sample in the font, in the size the panel menu sets and with the text typed in the panel, and a click on a row sets the font on the selected live type. Tested in `crates/engine/src/cmd/retype_fonts_tests.rs` and `crates/ui-egui/src/panels/retype/tests.rs`. The Type menu, the context menu for eligible selections and the Properties panel's Quick Actions open the panel. It can filter by favorites (#13462). The remaining recognition gaps are listed in [Type advanced](#parity-area-type-advanced-cjk-spelling-touch-type-retype).
 
 ## Retype tracking (2026-11-19)
 

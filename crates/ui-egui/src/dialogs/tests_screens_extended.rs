@@ -60,7 +60,7 @@ fn the_idle_example_wakes_for_installed_profiles_and_filename_time() {
     });
     // Pump the dialog without drawing widgets, whose own repaint requests are unrelated to the example.
     let frame = || {
-        ctx.run_ui(egui::RawInput::default(), |ui| super::export_for_screens::pump(&mut panel.app(), ui.ctx())).textures_delta.clear();
+        ctx.run_ui(egui::RawInput::default(), |ui| super::export_for_screens::pump(&mut *panel.app(), ui.ctx())).textures_delta.clear();
         repaints.try_iter().min()
     };
 

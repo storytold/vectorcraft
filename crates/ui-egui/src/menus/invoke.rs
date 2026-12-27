@@ -333,8 +333,8 @@ pub(crate) type SnappingOptionsOpener = fn(&mut VectorcraftApp) -> Result<(), St
 /// Returns the function that opens the snapping options dialog for `id`.
 pub(crate) fn snapping_options_opener(id: &str) -> Option<SnappingOptionsOpener> {
     match id {
-        "view.snapToPixel.options" => Some(crate::dialogs::pixel_snap_options::open),
-        "view.snapToGlyph.options" => Some(crate::dialogs::glyph_snap_options::open),
+        "view.snapToPixel.options" => Some(|app| crate::dialogs::pixel_snap_options::open(app)),
+        "view.snapToGlyph.options" => Some(|app| crate::dialogs::glyph_snap_options::open(app)),
         _ => None,
     }
 }
