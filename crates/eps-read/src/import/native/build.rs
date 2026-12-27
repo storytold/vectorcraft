@@ -2824,7 +2824,7 @@ fn replace_objects(
 }
 
 /// Most objects of the layers that come in as the page's art where they draw differently from it, or
-/// that stay shown though the page leaves them out.
+/// that stay shown though the page leaves them out, and most weighed to find those.
 const MAX_DIFFERING: usize = 64;
 
 /// Most pairs of a patch where the layers and the page differ and a top-level object that may hold
@@ -2967,7 +2967,7 @@ fn keep_differing(
     Some((kept, notes))
 }
 
-/// Assigns each difference patch to omitted objects or to the smallest object that holds it.
+/// Finds omitted objects and assigns each remaining difference patch to its smallest holder.
 /// Returns the replacement targets and the objects to hide for comparison.
 fn differing_objects(
     doc: &Document,
@@ -2981,50 +2981,88 @@ fn differing_objects(
         return None;
     }
     let most = MAX_DIFFERING.min(objects.len() / 2);
-    let holder = |region| objects.iter().filter(|(_, _, b)| inside(region, *b)).min_by(|a, b| a.2.area().total_cmp(&b.2.area()));
+    let holder = |region, hidden: &BTreeSet<NodeId>| {
+        objects.iter().filter(|(_, id, b)| !hidden.contains(id) && inside(region, *b)).min_by(|a, b| a.2.area().total_cmp(&b.2.area()))
+    };
     let mut targets = BTreeSet::new();
+    let mut left_out = BTreeSet::new();
     if frame.says_hidden {
         for &region in regions {
-            targets.insert(holder(region)?.1);
+            targets.insert(holder(region, &left_out)?.1);
             if targets.len() > most {
                 return None;
             }
         }
-        return Some((targets, BTreeSet::new()));
+        return Some((targets, left_out));
     }
 
     // Touching omitted objects can share a patch inside an unchanged background.
-    let mut patches = Vec::new();
-    let mut candidates = BTreeSet::new();
+    let mut considered = BTreeSet::new();
     for &region in regions {
-        let outer = holder(region);
-        let mut inner = Vec::new();
-        for (_, id, _) in objects.iter().filter(|(_, _, b)| inside(*b, region) && outer.is_none_or(|(_, _, b_outer)| b.area() < b_outer.area())) {
-            candidates.insert(*id);
-            if candidates.len() > most {
-                return None;
+        let outer = holder(region, &left_out);
+        let mut has_inner = false;
+        // A solid patch can lose several points at its edges on a large page.
+        for (_, id, b) in objects {
+            if region.intersect(*b).area() < b.area() / 2.0 || outer.is_some_and(|(_, _, bounds)| b.area() >= bounds.area()) {
+                continue;
             }
-            inner.push(*id);
-        }
-        let outer = outer.map(|(_, id, _)| *id);
-        if inner.is_empty() {
-            candidates.insert(outer?);
-            if candidates.len() > most {
+            has_inner = true;
+            considered.insert(*id);
+            if considered.len() > MAX_DIFFERING {
                 return None;
             }
         }
-        patches.push((outer, inner));
+        if !has_inner && let Some((_, id, _)) = outer {
+            considered.insert(*id);
+            if considered.len() > MAX_DIFFERING {
+                return None;
+            }
+        }
     }
 
-    let left_out = left_out_of_page(doc, view, objects, &candidates, reflow);
-    for (outer, inner) in patches {
-        if inner.iter().any(|id| left_out.contains(id)) {
-            continue;
+    left_out = left_out_of_page(doc, view, objects, &considered, reflow);
+    if left_out.len() > most {
+        return None;
+    }
+    let mut without = doc.clone();
+    set_shown(&mut without, &left_out, false);
+    let (mut diff, mut regions) = view.solid_regions_on_every_page(&without, reflow)?;
+    if !diff.refused(reflow) {
+        return Some((targets, left_out));
+    }
+    if regions.len().saturating_mul(objects.len()) > MAX_PATCH_PAIRS {
+        return None;
+    }
+
+    // Test the holders of the remaining patches with the first omissions hidden.
+    let mut holders = BTreeSet::new();
+    for &region in &regions {
+        if let Some((_, id, _)) = holder(region, &left_out) {
+            holders.insert(*id);
+            considered.insert(*id);
+            if considered.len() > MAX_DIFFERING {
+                return None;
+            }
         }
-        let id = outer?;
-        if !left_out.contains(&id) {
+    }
+    let more = left_out_of_page(&without, view, objects, &holders, reflow);
+    if !more.is_empty() {
+        if left_out.len() + more.len() > most {
+            return None;
+        }
+        set_shown(&mut without, &more, false);
+        left_out.extend(more);
+        (diff, regions) = view.solid_regions_on_every_page(&without, reflow)?;
+    }
+    if diff.refused(reflow) {
+        if regions.len().saturating_mul(objects.len()) > MAX_PATCH_PAIRS {
+            return None;
+        }
+        for region in regions {
+            let id = holder(region, &left_out)?.1;
+            considered.insert(id);
             targets.insert(id);
-            if targets.len() + left_out.len() > most {
+            if considered.len() > MAX_DIFFERING || targets.len() + left_out.len() > most {
                 return None;
             }
         }
@@ -3051,6 +3089,9 @@ fn left_out_of_page(
     candidates: &BTreeSet<NodeId>,
     reflow: bool,
 ) -> BTreeSet<NodeId> {
+    if candidates.is_empty() {
+        return BTreeSet::new();
+    }
     let wraps = |id: NodeId| {
         let mut wraps = false;
         if let Some(n) = doc.node(id) {
@@ -7990,6 +8031,74 @@ mod candidate_tests {
         let [region] = regions.as_slice() else { panic!("the background difference forms one patch") };
         assert!(squares.iter().all(|bounds| inside(*bounds, *region)));
         assert_eq!(differing_objects(&doc, &frame, &mut view, &objects, &regions, false), Some((BTreeSet::from([background_id]), BTreeSet::new())));
+    }
+
+    /// An object that the page leaves out stays live beside a smaller one over it that both draw,
+    /// though the document has only the two.
+    #[test]
+    fn an_omitted_rectangle_and_its_unchanged_overlap_stay_live() {
+        let small = Rect::new(21.0, 16.0, 32.0, 24.0);
+        let page = black_page(&[small]);
+        let doc = black_page(&[FOUR[0], small]);
+        let frame = Frame { says_hidden: false, ..frame_of(&page, false) };
+        let mut view = PageView::new(&frame);
+        let (kept, notes) = keep_differing(&doc, &frame, &mut view, &BTreeSet::new(), &[], false).unwrap();
+        assert_eq!(kept.layers, doc.layers);
+        assert!(notes.iter().any(|n| n.starts_with(SHOWN_NOT_ON_PAGE) && n.ends_with("(1)")), "{notes:?}");
+    }
+
+    /// Of two touching objects, the page leaves one out and draws the other in another color: the
+    /// first stays live and shown, and the second comes in as the page's art.
+    #[test]
+    fn a_shared_patch_can_hold_an_omitted_object_and_a_replacement() {
+        let (black, gray) = (vectorcraft_color::Color::BLACK, vectorcraft_color::Color::rgb(0.5, 0.5, 0.5));
+        let (mut doc, [omitted, changed, ..]) = four_squares([black, gray, black, black]);
+        doc.node_mut(omitted).unwrap().transform(Affine::translate((30.0, 0.0)), false);
+        let page = black_page(&FOUR[1..]);
+        let frame = Frame { says_hidden: false, ..frame_of(&page, false) };
+        let mut view = PageView::new(&frame);
+        let (kept, notes) = keep_differing(&doc, &frame, &mut view, &BTreeSet::new(), &[], false).unwrap();
+        assert_eq!(kept.node(omitted), doc.node(omitted));
+        assert_ne!(kept.node(changed), doc.node(changed));
+        assert!(notes.iter().any(|n| n.starts_with(DREW_DIFFERENTLY)), "{notes:?}");
+        assert!(notes.iter().any(|n| n.starts_with(SHOWN_NOT_ON_PAGE)), "{notes:?}");
+    }
+
+    /// An object that the page leaves out around a smaller one that both draw stays live and shown.
+    #[test]
+    fn a_ring_patch_can_belong_to_an_omitted_holder() {
+        let page = black_page(&[FOUR[0].inflate(-5.0, -5.0), FOUR[2], FOUR[3]]);
+        let mut doc = page.clone();
+        let large = filled_rect(&mut doc, FOUR[0], vectorcraft_color::Color::BLACK);
+        let omitted = doc.insert(Some(doc.layers[0].id), 0, large).unwrap();
+        let frame = Frame { says_hidden: false, ..frame_of(&page, false) };
+        let mut view = PageView::new(&frame);
+        let (kept, notes) = keep_differing(&doc, &frame, &mut view, &BTreeSet::new(), &[], false).unwrap();
+        assert_eq!(kept.node(omitted), doc.node(omitted));
+        assert!(notes.iter().any(|n| n.starts_with(SHOWN_NOT_ON_PAGE)), "{notes:?}");
+    }
+
+    /// On a large page a comparison pixel is some points wide, so the patch of two touching squares
+    /// that the page leaves out is smaller than the two: both are still found in it.
+    #[test]
+    fn a_patch_can_find_an_inner_object_on_a_large_page() {
+        let black = vectorcraft_color::Color::BLACK;
+        let mut page = Document::new(2000.0, 2000.0);
+        let layer = page.layers[0].id;
+        for rect in [Rect::new(200.0, 1000.0, 400.0, 1200.0), Rect::new(1000.0, 1000.0, 1200.0, 1200.0)] {
+            let n = filled_rect(&mut page, rect, black);
+            page.insert(Some(layer), 0, n).unwrap();
+        }
+        let mut doc = page.clone();
+        let omitted = [Rect::new(200.0, 200.0, 400.0, 400.0), Rect::new(400.0, 200.0, 600.0, 400.0)].map(|rect| {
+            let n = filled_rect(&mut doc, rect, black);
+            doc.insert(Some(layer), 0, n).unwrap()
+        });
+        let frame = Frame { says_hidden: false, ..Frame::alone(&page, Rect::new(0.0, 0.0, 2000.0, 2000.0)) };
+        let mut view = PageView::new(&frame);
+        let (kept, notes) = keep_differing(&doc, &frame, &mut view, &BTreeSet::new(), &[], false).unwrap();
+        assert!(omitted.iter().all(|id| kept.node(*id) == doc.node(*id)));
+        assert!(notes.iter().any(|n| n.starts_with(SHOWN_NOT_ON_PAGE) && n.ends_with("(2)")), "{notes:?}");
     }
 
     /// Live art is measured by the art it draws, a symbol instance's by its symbol's.

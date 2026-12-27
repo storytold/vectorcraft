@@ -7195,6 +7195,18 @@ fn a_placed_files_preview_keeps_the_colors_of_its_translucent_pixels() {
     let outer = b"%!PS-Adobe-3.0\n%%Creator: Adobe Illustrator(R) 24.0\n%%EndComments\n";
     let (img, _) = pixels(&super::read_beside(&inner, true, outer, false, NameEncoding::default()).unwrap().doc);
     assert_eq!([img.get_pixel(0, 0).0, img.get_pixel(1, 0).0], [[30, 60, 120, 128], [59, 118, 194, 9]]);
+
+    let tile = "%AI3_BeginPattern: (Placed Artwork)\n(Placed Artwork) 0 0 40 40\n%AI5_BeginPlace\n%%FileType: 1\n\
+                [1 0 0 -1 0 40] 0 0 40 40 4 4 0\n(tile.png)`\n%%IncludeFile:tile.png\n\
+                %AI26_BeginPlacedObjectPreview\n1 1 4 32 17 \x40\x0f\x1e\x3c\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\nE\n%AI3_EndPattern\n";
+    let source = stream(&format!("{tile}{}", layer(""))).replacen("%%Creator: test", "%%Creator: Adobe Illustrator(R) 24.0", 1);
+    let doc = read(source.as_bytes()).unwrap().doc;
+    assert!(doc.pattern("Placed Artwork").is_some());
+    let mut images = vec![];
+    doc.visit_images(|_, im| images.push(im));
+    let [im] = images.as_slice() else { panic!("expected one pattern image") };
+    let blob = &doc.images[&im.key];
+    assert_eq!(craft_image_codecs::decode(&blob.bytes).unwrap().to_rgba8(), [15, 30, 60, 64]);
 }
 
 #[test]
@@ -11947,6 +11959,7 @@ fn only_older_data_without_a_hidden_state_does_not_say_what_is_hidden() {
     assert!(said("%AI5_FileFormat 5.0", &format!("0 Xw\n{square}")), "with an `Xw`");
     assert!(said("%AI5_FileFormat 6.0", &square), "a format that has `Xw`");
     assert!(said("%AI5_FileFormat x", &square), "a format that isn't a number");
+    assert!(said("%AI5_FileFormat NaN", &square), "a format that parses as NaN");
 }
 
 #[test]

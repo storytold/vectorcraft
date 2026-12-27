@@ -286,7 +286,7 @@ impl<'a> Reader<'a> {
         {
             self.file_format = true;
             // Version 10, whose format is 6.0, is the first that writes `Xw`.
-            self.says_hidden = v.trim().parse::<f64>().ok().is_none_or(|format| format >= 6.0);
+            self.says_hidden = !v.trim().parse::<f64>().is_ok_and(|format| format < 6.0);
         } else if let Some(v) = line.strip_prefix("AI5_ArtSize:") {
             self.art_size = two(v);
         } else if let Some(v) = line.strip_prefix("AI3_TemplateBox:").or_else(|| line.strip_prefix("%TemplateBox:")) {
@@ -2052,18 +2052,6 @@ mod tests {
 
     /// Blends in symbols' definitions lay out their objects from the import's one budget: once a
     /// definition has spent it, the next definition's blend keeps its drawn steps.
-    /// A definition's reader reads the previews of placed files as the reader of the layers does.
-    #[test]
-    fn a_definitions_previews_have_the_alpha_of_the_files() {
-        for straight in [false, true] {
-            let mut reader = Reader::new(b"");
-            reader.straight_previews = straight;
-            let mut sub = Reader::new(b"");
-            reader.lend_budgets(&mut sub);
-            assert_eq!(sub.straight_previews, straight);
-        }
-    }
-
     #[test]
     fn blends_in_symbol_definitions_spend_the_imports_budget() {
         let mut reader = Reader::new(b"");

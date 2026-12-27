@@ -1882,8 +1882,9 @@ impl<'a> Reader<'a> {
     /// read, the pattern's space (y down). A symbol's definition is written in the symbol's space,
     /// except an envelope's contents in its dictionary (its `AIDeformArtKey` block), which are in the
     /// canvas's space, y down (in the symbol's space in a file without a template box). A definition
-    /// in the form of versions 10 to 13 is written in art space ([`SymbolHead::art_space`]), and the
-    /// symbol's space is the canvas's, where its instances' `TransformMatrix` takes the art from.
+    /// in the form of versions 10 to 13 is written in art space
+    /// ([`SymbolHead::art_space`](super::types::SymbolHead::art_space)), and the symbol's space is the
+    /// canvas's, where its instances' `TransformMatrix` takes the art from.
     pub(crate) fn space(&mut self) -> Affine {
         if self.pattern.is_some() {
             FLIP

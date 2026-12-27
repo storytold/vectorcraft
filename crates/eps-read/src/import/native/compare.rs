@@ -188,7 +188,7 @@ impl Difference {
     }
 
     /// Is it too much for the layers to be used? `reflow` as in [`Self::weighed`].
-    fn refused(&self, reflow: bool) -> bool {
+    pub(super) fn refused(&self, reflow: bool) -> bool {
         self.weighed(reflow) > MAX_DIFFERENCE || self.solid > MAX_SOLID_DIFFERENCE
     }
 
