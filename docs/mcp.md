@@ -29169,7 +29169,7 @@ grid back. The arrow keys nudge a selection in perspective by the keyboard incre
 Ctrl/Cmd ÷10 (`fine`), Shift+Ctrl/Cmd one increment, Alt copies); Snap to Grid doesn't pull a nudge onto the gridlines. Object › Transform › Transform Again repeats the last perspective move or scale in plane space.
 In a selection on several planes, a resize with the handles, and Transform Again after it, change only the objects on
 the plane of the bounding box. The box uses the plane of the first selected object in perspective whose bounds can
-be measured on its plane, skipping empty groups. Selected objects on other planes, and objects not in perspective,
+be measured on its plane, skipping empty groups and objects that reach past the horizon of their plane. Selected objects on other planes, and objects not in perspective,
 keep their size and place. A selected path of a compound path in perspective counts as its compound path, also when
 it is selected alone or first: the box takes in the whole compound path, and the resize scales all of it. An object
 selected or named together with a group that holds it goes with the group. A drag or a nudge moves the whole selection
@@ -29179,13 +29179,27 @@ path of such a path instead, and measures its step on the plane of the first obj
 order that is in perspective and has bounds on its plane. When there is none, as when the only selected object is a path
 in perspective inside a compound path that is not, it fails with `the selection isn't in perspective`. The journal keeps the choice, and a saved nudge without it plays as `wholeCompounds: true`.
 `perspective.transform` and `object.transformAgain` take this choice as `onePlane`. If no such object defines a box,
-`onePlane: true` transforms every target. Without the option, `perspective.transform`
+`onePlane: true` transforms every target that the horizon rule below does not leave out. Without the option, `perspective.transform`
 turns it on when neither `ids` nor `id` is given and `matrix` does more than move, and Transform Again uses the value
 of the transform it repeats: after a scale that named its objects and did not set `onePlane: true`, it scales every
-selected object. The journal keeps `onePlane: true`, and `onePlane: false` for Transform Again across planes. With no object IDs, `perspective.move` and a saved
+selected object that the horizon rule does not leave out. The journal keeps `onePlane: true`, and `onePlane: false` for Transform Again across planes. With no object IDs, `perspective.move` and a saved
 `perspective.transform` without `onePlane` use the ordinary selection roots, where a selected member stands for its
 compound path. A saved Transform Again without `onePlane` also uses those roots when it repeats a transform on all
 planes.
+When other objects are selected with an object that reaches past the horizon of its plane, the edit leaves that
+object in place only if another selected object has bounds on its plane or is outside perspective. An empty group
+in perspective does not count. The rule applies to drags, handles, arrow keys, Transform Again, and
+`perspective.nudge`. It also applies to `perspective.move` and `perspective.transform` without `ids` or `id`.
+A group that holds such a path stays as a whole. A clip group is measured by its clipping path and can take part
+when that path lies before the horizon. When the group clips to where the members of its clipping path overlap, the
+overlap has to lie before the horizon, not every member. The status bar says how many objects stay, and a reply lists them in
+`skipped` with a `warning`. To edit an object past the horizon, press on it to select it alone or name it in
+`ids` or `id`. A press on one of several selected objects past the horizon keeps the selection.
+`skipPastHorizon: false` turns off this rule alone. `onePlane` still applies. The journal keeps
+`skipPastHorizon` for every edit without `ids` or `id`, also when no object was left out, so a recorded step applies
+the same rule to another selection. Saved steps without it skip this filter.
+The arrow keys and `perspective.nudge` need a selected object with bounds on its plane. They do not edit a
+selection made up only of objects past the horizon.
 
 ```json
 {"name":"pointer_gesture","arguments":{"tool":"perspectiveSelection","events":[{"kind":"down","x":480,"y":410},{"kind":"drag","x":470,"y":405}]}}
@@ -29198,7 +29212,8 @@ planes.
 The perspective, width point, Liquify and Puppet Warp commands refuse a string, a number or another value that is not
 true or false with `` `copy` must be true or false ``, naming the key, and leave the document and its undo history as
 they were: `copy`, `perpendicular` and `snap` in `perspective.move`; `copy` and `onePlane` in `perspective.transform`;
-`onePlane` in `object.transformAgain`, also when it repeats a transform outside perspective, where a true or false has no effect;
+`skipPastHorizon` in these two and in `perspective.nudge`;
+`onePlane` and `skipPastHorizon` in `object.transformAgain`, also when it repeats a transform outside perspective, where a true or false has no effect;
 `big`, `fine`, `copy` and `wholeCompounds` in `perspective.nudge`; `snap` in `perspective.draw`; `reproject` in `perspective.grid.set`; `visible` in
 `perspective.grid.show`; `adjustAdjoining` in `stroke.widthPoint.set`; `usePressure`, `simplifyOn`, `affectAnchors`,
 `affectIn` and `affectOut` in `object.liquify`, with any `tool`; and `rest` in `object.puppetWarp`. A null is refused
