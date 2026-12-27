@@ -993,8 +993,11 @@ pub(crate) fn place_anchor(a: &mut Anchor, to: Point) {
     if a.p == to {
         return;
     }
-    // From each handle's offset, so a retracted one stays exactly on the anchor.
-    (a.h_in, a.h_out) = (to + (a.h_in - a.p), to + (a.h_out - a.p));
+    // The handles take the anchor's own offset, as a move of the anchor adds it. A retracted one stays
+    // exactly on the anchor.
+    let delta = to - a.p;
+    let moved = |h: Point| if h == a.p { to } else { h + delta };
+    (a.h_in, a.h_out) = (moved(a.h_in), moved(a.h_out));
     a.p = to;
 }
 

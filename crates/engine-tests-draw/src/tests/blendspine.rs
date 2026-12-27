@@ -702,6 +702,47 @@ fn converting_the_first_point_of_a_closed_spine_shapes_both_ends() {
     }
 }
 
+/// Without a point to drag to, the first point of a closed spine curves between its neighbors on both
+/// sides, and the end takes the same handle offsets from its own place.
+#[test]
+fn smoothing_the_first_point_of_a_closed_spine_curves_both_ends() {
+    for at in [None, Some([20.0, 30.0])] {
+        let mut s = session();
+        let (_, _, g) = blend(&mut s);
+        let spine = id_of(&s.execute("path.create", &json!({"d": "M0 0 L200 0 L100 100 Z"})).unwrap());
+        s.execute("select.set", &json!({"ids": [g.0, spine.0]})).unwrap();
+        s.execute("object.blend.replaceSpine", &json!({})).unwrap();
+        let first = spec(&s, g).spine.unwrap().subpaths[0].anchors[0].p;
+        let mut params = json!({"id": g.0, "anchor": 0, "to": "smooth"});
+        if let Some(at) = at {
+            params["at"] = json!(at);
+        }
+        s.execute("object.blend.spine.convertAnchor", &params).unwrap();
+        let path = spec(&s, g).spine.unwrap();
+        let sp = &path.subpaths[0];
+        let (start, end) = (sp.anchors[0], sp.anchors[sp.anchors.len() - 1]);
+        assert!(!sp.closed && start.has_in() && start.has_out(), "at {at:?}: {start:?}");
+        assert_eq!((start.p, end.p), (at.map_or(first, |[x, y]| Point::new(x, y)), first));
+        for (of_start, of_end) in [(start.h_in - start.p, end.h_in - end.p), (start.h_out - start.p, end.h_out - end.p)] {
+            assert!((of_start - of_end).hypot() < 1e-9, "at {at:?}: {start:?} {end:?}");
+        }
+        // The handles lie on one line through the point.
+        let (h_in, h_out) = (start.h_in - start.p, start.h_out - start.p);
+        assert!(h_in.cross(h_out).abs() < 1e-6 && h_in.dot(h_out) < 0.0, "at {at:?}: {start:?}");
+    }
+
+    // Both neighbors are the same point here, so each end curves into its own segment.
+    let mut s = session();
+    let (_, _, g) = blend(&mut s);
+    let spine = id_of(&s.execute("path.create", &json!({"d": "M0 0 C0 0 150 -50 200 0 C150 50 0 0 0 0 Z"})).unwrap());
+    s.execute("select.set", &json!({"ids": [g.0, spine.0]})).unwrap();
+    s.execute("object.blend.replaceSpine", &json!({})).unwrap();
+    s.execute("object.blend.spine.convertAnchor", &json!({"id": g.0, "anchor": 0, "to": "smooth"})).unwrap();
+    let path = spec(&s, g).spine.unwrap();
+    let ends = &path.subpaths[0].anchors;
+    assert!(ends[0].has_out() && ends[ends.len() - 1].has_in(), "{ends:?}");
+}
+
 /// Held Space moves the first point of a closed spine away from the end that shapes the closing
 /// segment. With the handles of several anchors hidden, both show the handles the drag shapes.
 #[test]

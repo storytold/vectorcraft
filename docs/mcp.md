@@ -28669,13 +28669,16 @@ so its point at `t` moves by (dx, dy), turning a straight spine into a curve (`p
 Replace Spine also gives each key a point on it. A point put inside a curved segment shortens the handles at the
 segment's ends and keeps the curve: with `proportional` the factor comes from the handle as displayed and applies to
 the shortened handles, and with `proportional` or `link` a handle already where it is displayed records no undo step.
-That edit opens a closed spine at its first point; when it is `moveAnchor` with `handle` on that point, or `convertAnchor`
-with `x` and `y` or to `corner`, it shapes both segments that meet there. `at: [x, y]` in `convertAnchor`, and in
+That edit opens a closed spine at its first point; when it is `moveAnchor` with `handle` or `convertAnchor` on that point,
+it shapes both segments that meet there. `at: [x, y]` in `convertAnchor`, and in
 `moveAnchor` with `handle`, first moves the point there with its handles and the key on it. At the first point of a closed
 spine, `at` moves the start and leaves the end and last key in place. With `at` and `handle: "in"`, the incoming
 handle on the end shares the edited start's handle position. A retracted handle stays on its own point. With
-`handle: "out"` or `convertAnchor`, the end takes the handle offsets of the start. An edit that would take the blend past
-the canvas is refused, whether or not the blend is selected. Moving a key moves its end of the spine.
+`handle: "out"` or `convertAnchor`, the end takes the handle offsets of the start. When `to: "smooth"` without `x` and `y`
+finds no direction there (a spine with only one other point), each end curves into its own segment where the neighboring
+point has a handle on that segment, and stays as it is otherwise. An edit that would take the blend's keys
+or its spine past the canvas is refused, whether the blend is selected or not. The steps between the keys are not checked,
+so they can reach past it. Moving a key moves its end of the spine.
 A geometry effect (Transform, for example) of a blend, or of a group or layer round it, moves the art but not the spine.
 While the blend or one of its keys is selected, a Direct Selection press (`pointer_gesture`) takes a spine point where
 the spine is. Otherwise it takes one of such a blend only where the effect draws the blend frontmost under the pointer,
