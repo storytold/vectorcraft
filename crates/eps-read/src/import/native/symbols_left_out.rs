@@ -1379,6 +1379,40 @@ mod tests {
         assert_eq!(warped.owned_art().map(|(id, _)| id).collect::<Vec<_>>(), [stays_id]);
     }
 
+    /// A waiting blend cannot leave out a key group that clips other art.
+    #[test]
+    fn a_waiting_blend_with_clipping_keys_cannot_be_left_out() {
+        let mut doc = with_bad_symbol();
+        let mut keys = Node::group(doc.alloc_id(), vec![Arc::new(square(&mut doc))]);
+        keys.set_clipping_path(true);
+        let keys_id = keys.id;
+        let stays = Arc::new(square(&mut doc));
+        let clip = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(keys), stays], clip: true });
+        add(&mut doc, clip);
+
+        let steps = Node::group(doc.alloc_id(), vec![Arc::new(instance(&mut doc, "Bad"))]);
+        let steps_id = steps.id;
+        add(&mut doc, steps);
+        let mut waiting = waiting().leaving_out(true);
+        waiting.keys.insert(keys_id);
+        waiting.steps.insert(steps_id, keys_id);
+
+        assert_eq!(LeftOut::take(&mut doc, bad(), &bad(), vec![], &waiting, false).err(), Some(SYMBOL_TYPE_UNREAD));
+    }
+
+    /// A symbol used by saved envelope art cannot be left out.
+    #[test]
+    fn a_symbol_in_saved_envelope_art_cannot_be_left_out() {
+        let mut doc = with_bad_symbol();
+        let owner = square(&mut doc);
+        let envelopes = [(owner.id, instance(&mut doc, "Bad"))];
+        add(&mut doc, owner);
+        let warped = ai::WarpedType::default();
+        let waiting = Waiting::new(&envelopes, &warped, &ai::TypedBlends::default(), &[], false).leaving_out(true);
+
+        assert_eq!(LeftOut::take(&mut doc, bad(), &bad(), vec![], &waiting, false).err(), Some(SYMBOL_TYPE_UNREAD));
+    }
+
     #[test]
     fn a_disabled_mask_leaves_without_its_object() {
         let mut doc = with_bad_symbol();

@@ -66,6 +66,7 @@ impl<'a> Reader<'a> {
             children: Vec::new(),
             hidden,
             after: self.after_object,
+            after_unread_object: self.after_unread_object,
             plugin_ended: self.plugin_ended.take(),
             group_ended: self.group_ended,
             look_ended: self.look_ended,
@@ -89,7 +90,7 @@ impl<'a> Reader<'a> {
             state: None,
             drawn_envelope: None,
         });
-        self.after_object = false;
+        self.set_after_object(false);
         Ok(())
     }
 
@@ -124,9 +125,15 @@ impl<'a> Reader<'a> {
             }
             None => return Err("it has art outside its layers".into()),
         }
-        self.after_object = true;
+        self.set_after_object(true);
         self.look_ended = Some(id);
         Ok(())
+    }
+
+    /// Set whether an object just ended and clear any previous unread owner.
+    pub(super) fn set_after_object(&mut self, after: bool) {
+        self.after_object = after;
+        self.after_unread_object = false;
     }
 
     /// The last object read, while nothing else started.
@@ -2205,11 +2212,11 @@ impl<'a> Reader<'a> {
         match self.frames.last_mut() {
             Some(parent) => {
                 parent.children.push(layer);
-                self.after_object = true;
+                self.set_after_object(true);
             }
             None => {
                 self.doc.layers.push(Arc::new(layer));
-                self.after_object = false;
+                self.set_after_object(false);
             }
         }
         Ok(())
@@ -2351,6 +2358,7 @@ impl<'a> Reader<'a> {
         self.pending_unread_fill = f.pending_unread_fill;
         self.pending_unread_stroke = f.pending_unread_stroke;
         self.after_object = f.after;
+        self.after_unread_object = f.after_unread_object;
         self.plugin_ended = f.plugin_ended;
         self.mesh_ended = f.mesh_ended;
         // The last group that ended is the block's own.
@@ -2396,6 +2404,7 @@ impl<'a> Reader<'a> {
             pending_unread_fill,
             pending_unread_stroke,
             after,
+            after_unread_object,
             plugin_ended,
             group_ended,
             look_ended,
@@ -2421,6 +2430,7 @@ impl<'a> Reader<'a> {
             self.keep_state(state);
         }
         self.after_object = after;
+        self.after_unread_object = after_unread_object;
         self.plugin_ended = plugin_ended;
         // Operators in a dictionary that is an object of its own end it, whatever comes of their art.
         let about_it = matches!(o.ty.as_str(), "ArtDictionary" | LEGACY_TEXT) || (self.look_ended == look_ended && children.is_empty());
@@ -2449,7 +2459,7 @@ impl<'a> Reader<'a> {
         {
             (self.group_ended, self.look_ended, self.plugin_ended) = (false, None, None);
             let last = self.frames.last().and_then(|f| f.children.last());
-            self.after_object &= !last.is_some_and(|n| self.plugin_group == Some(n.id));
+            self.set_after_object(self.after_object && !last.is_some_and(|n| self.plugin_group == Some(n.id)));
         }
         // The dictionary right after a layer's name is the layer's: its XML id names the layer to the
         // variable library's bindings.
@@ -2603,7 +2613,10 @@ impl<'a> Reader<'a> {
     /// object before it.
     pub(super) fn unread_object(&mut self, what: &str, hidden: bool) {
         self.unreadable(what, hidden);
-        self.after_object &= !self.leave_out_unread;
+        if self.leave_out_unread {
+            self.after_object = false;
+            self.after_unread_object = true;
+        }
     }
 
     /// Keep what an opacity mask's art doesn't read with the mask, until its dictionary says
@@ -2936,7 +2949,7 @@ impl<'a> Reader<'a> {
             self.warn(crate::import::ai::blend::DRAWN);
         }
         self.hidden_ids.remove(&id);
-        self.after_object = false;
+        self.set_after_object(false);
         self.group_ended = false;
         true
     }
@@ -2977,7 +2990,7 @@ impl<'a> Reader<'a> {
             }
             // The state block that follows is the drawn steps', which the live blend takes over.
             self.look_ended = self.frames.last().and_then(|f| f.children.last()).map(|n| n.id);
-            self.after_object = true;
+            self.set_after_object(true);
             self.group_ended = true;
             return;
         }
@@ -3053,7 +3066,7 @@ impl<'a> Reader<'a> {
         }
         // The blend's own state block follows its record, as a group's follows its end.
         self.look_ended = self.frames.last().and_then(|f| f.children.last()).map(|n| n.id);
-        self.after_object = true;
+        self.set_after_object(true);
         self.group_ended = true;
     }
 
@@ -3074,7 +3087,7 @@ impl<'a> Reader<'a> {
         if let Some(n) = f.children.get(at).filter(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Envelope { .. })) {
             (self.plugin_group, self.look_ended) = (Some(n.id), Some(n.id));
             f.children.truncate(at + 1);
-            self.after_object = true;
+            self.set_after_object(true);
             self.group_ended = true;
         }
     }

@@ -1789,6 +1789,10 @@ impl<'a> Reader<'a> {
         if mask.art.is_none() {
             kinds.push("opacity masks without readable art".into());
         }
+        if self.after_unread_object {
+            self.record_unread_mask(kinds, owner_shows);
+            return Ok(());
+        }
         let Some(owner) = self.frames.last().and_then(|f| f.children.last()).filter(|_| self.after_object) else {
             if mask.art.is_some() {
                 kinds.push("opacity masks without an owning object".into());
@@ -1806,6 +1810,12 @@ impl<'a> Reader<'a> {
         self.unread_mask_owners.insert(owner.id, kinds.clone());
         self.skip_if(owner_shows);
         self.leave_out_if(owner_shows);
+        self.record_unread_mask(kinds, owner_shows);
+        Ok(())
+    }
+
+    /// Record the unread art of a mask that was left out.
+    fn record_unread_mask(&mut self, kinds: Vec<String>, owner_shows: bool) {
         for kind in kinds {
             if !owner_shows || !self.shown() {
                 self.hidden_unread.insert(kind);
@@ -1819,7 +1829,6 @@ impl<'a> Reader<'a> {
                 }
             }
         }
-        Ok(())
     }
 
     /// The unread kinds of the last child if its mask will leave it out.

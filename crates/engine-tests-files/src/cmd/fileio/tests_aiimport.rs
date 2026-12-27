@@ -1576,6 +1576,34 @@ fn a_file_whose_pdf_part_cant_be_read_notes_an_image_left_out() {
     assert_eq!(r["warnings"], json!([unread_pdf_part(&e), "an image whose data is cut short was left out"]), "{r}");
 }
 
+/// Recovery keeps the layers, reports both warnings, and guards the source file.
+#[test]
+fn a_file_recovered_with_unread_art_is_not_written_over_unasked() {
+    let path_art = format!("0 g\n{}f\n", ai::rect(20.0, 20.0, 60.0, 50.0));
+    let layers = ai::layer("Live", &path_art) + &ai::layer("Mixed", &format!("u\n{path_art}ZZ\nU\n"));
+    let data = ai::editing_data(200.0, 100.0, &layers);
+    let [(name, file), _] = refused_files(&compressed(data.as_bytes()), ai::page_pdf());
+    let mut s = Session::new();
+    let pdf_error = open(&mut s, name, &file, json!({"editingData": false})).unwrap_err().to_string();
+    let path = std::env::temp_dir().join(format!("vc-ai-recovered-art-{}.ai", std::process::id()));
+    std::fs::write(&path, &file).unwrap();
+    let path = path.to_string_lossy().to_string();
+    let r = s.execute("document.open", &json!({"path": path})).unwrap();
+    let loss = "art VectorCraft can't read from the file yet is left out (`ZZ`)";
+    assert_eq!(r["warnings"], json!([unread_pdf_part(&pdf_error), loss]), "{r}");
+    let layers = &s.doc().unwrap().doc.layers;
+    assert_eq!(names(layers), ["Live", "Mixed"]);
+    let [group] = layers[1].children().unwrap().as_slice() else { panic!("one group in the mixed layer") };
+    assert!(matches!(&group.kind, NodeKind::Group { children, clip: false } if children.len() == 1));
+
+    let error = s.execute("document.export", &json!({"path": path})).unwrap_err().to_string();
+    assert!(error.contains("left things out") && error.contains(loss), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), file);
+    s.execute("document.export", &json!({"path": path, "acknowledgeLoss": true})).unwrap();
+    assert_ne!(std::fs::read(&path).unwrap(), file);
+    std::fs::remove_file(&path).unwrap();
+}
+
 /// A copied file whose PDF part can't be read pastes the objects of its editing data when asked
 /// for them, with the note; without `editingData` its page can't be read.
 #[test]

@@ -1419,9 +1419,8 @@ impl<'a> Reader<'a> {
                         return Ok(());
                     }
                 }
-                if self.shown() && !self.gs.hidden && !hidden && !have_bounds {
+                if !self.leave_out_unread && self.shown() && !self.gs.hidden && !hidden && !have_bounds {
                     self.unsupported.insert("placed files".into());
-                    self.after_object &= !self.leave_out_unread;
                 } else {
                     self.unread_object("placed files", hidden);
                 }

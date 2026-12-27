@@ -1298,7 +1298,8 @@ pub fn ai_alone_decoded(data: &[u8], names: ai::NameEncoding, page_widths: vecto
 /// [`ai_alone_decoded`], with type in fonts that aren't available set, and its frames fitted, in
 /// the fonts `fonts` keeps for them (those the file's PDF part carries). With `leave_out`, for a file
 /// with no page to show instead, art that can't be read is left out with a note that names it, and is
-/// an error only when the layers hold no other art. Without it, any such art is an error.
+/// an error when the layers hold no other art or the omission would change a clipping path,
+/// the opacity mask of a layer or type, or saved art. Without it, any unread art is an error.
 pub fn ai_alone_decoded_with_fonts(
     data: &[u8],
     names: ai::NameEncoding,

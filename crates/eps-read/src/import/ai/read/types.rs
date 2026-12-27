@@ -364,6 +364,8 @@ pub(super) struct Frame {
     pub(super) hidden: bool,
     /// [`Reader::after_object`] when it opened.
     pub(super) after: bool,
+    /// [`Reader::after_unread_object`] when it opened.
+    pub(super) after_unread_object: bool,
     /// [`Reader::plugin_ended`] when it opened.
     pub(super) plugin_ended: Option<(NodeId, PluginEnded)>,
     /// [`Reader::group_ended`] when it opened.

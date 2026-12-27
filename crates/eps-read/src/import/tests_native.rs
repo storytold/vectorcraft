@@ -1425,6 +1425,53 @@ fn unread_opacity_masks_leave_out_their_enabled_owners() {
     assert!(left_out_art(&notes).is_empty(), "{notes:?}");
 }
 
+/// An unread mask can leave with its unread owner, but an orphan mask still refuses the file.
+#[test]
+fn unread_mask_leaves_with_an_unread_owner() {
+    let masked = masked_by(&format!("{}\nZZ", square(30, 30)));
+    let dictionary = masked.strip_prefix(&(square(20, 20) + "\n")).unwrap();
+    let bounded = "%AI5_BeginPlace\n[1 0 0 1 0 0] 50 10 54 14 (missing) `\n~\n%AI5_EndPlace\n";
+    let unbounded = "%AI5_BeginPlace\n~\n%AI5_EndPlace\n";
+    for place in [bounded, unbounded] {
+        let art = native(&layer("Art", true, &format!("{}\n{place}{dictionary}", square(10, 10))));
+        let (doc, notes) = alone_leaving_out(&art).unwrap();
+        let [path] = doc.layers[0].children().unwrap().as_slice() else { panic!("one surviving path: {notes:?}") };
+        assert!(matches!(path.kind, NodeKind::Path { .. }));
+        assert!(path.extras().mask.is_none());
+        assert_eq!(left_out_art(&notes), [format!("{SHOWN_ART_LEFT_OUT} (`ZZ`, placed files)")]);
+    }
+
+    for before in [String::new(), format!("{bounded}0 w\n")] {
+        let art = native(&(layer("Live", true, &square(80, 80)) + &layer("Masked", true, &format!("{before}{dictionary}"))));
+        let error = alone_leaving_out(&art).unwrap_err();
+        assert!(error.contains("`ZZ`") && error.contains("opacity masks without an owning object"), "{error}");
+    }
+}
+
+/// A placed file with no bounds counts as unread mask art.
+#[test]
+fn a_placed_file_without_bounds_counts_as_unread_mask_art() {
+    let place = "%AI5_BeginPlace\n~\n%AI5_EndPlace\n";
+    let masked = masked_by(&square(30, 30)).replace("%_X+\n", &format!("{place}%_X+\n"));
+    let art = native(&layer("Art", true, &format!("{masked}{}", os1_group(&square(80, 80)))));
+    let (doc, notes) = alone_leaving_out(&art).unwrap();
+    assert_eq!(kinds(&doc.layers[0]), ["group[1]"]);
+    assert_eq!(left_out_art(&notes), [format!("{SHOWN_ART_LEFT_OUT} (placed files)")]);
+}
+
+/// A style or plug-in record after an omitted mask owner still refuses the file.
+#[test]
+fn late_records_that_claim_an_unread_mask_owner_refuse_the_file() {
+    let masked = masked_by(&format!("{}\nZZ", square(30, 30)));
+    let dictionary = masked.strip_prefix(&(square(20, 20) + "\n")).unwrap();
+    for record in ["1 (Test Style) XW", "(Test Plugin) 0 XP"] {
+        let body = format!("{}{dictionary}{record}\n{}", os1_group(&square(20, 20)), square(80, 80));
+        let art = native(&layer("Art", true, &body));
+        let error = alone_leaving_out(&art).unwrap_err();
+        assert_eq!(error, "it has operators VectorCraft doesn't know (`ZZ`), which VectorCraft doesn't read from it yet", "{record}");
+    }
+}
+
 /// A layer or clipping path with an incomplete opacity mask keeps the unread-art error.
 #[test]
 fn unread_opacity_masks_on_layers_and_clipping_paths_refuse_the_file() {

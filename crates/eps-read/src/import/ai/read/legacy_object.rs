@@ -227,8 +227,9 @@ impl Reader<'_> {
         let at = parent.children.len();
         self.group_ended = clips.is_empty() && matches!(art.as_slice(), [n] if matches!(n.kind, NodeKind::Group { .. }));
         parent.clips.extend(clips.into_iter().map(|c| at + c));
-        self.after_object = art.len() == 1;
+        let after = art.len() == 1;
         parent.children.append(&mut art);
+        self.set_after_object(after);
         self.mesh_ended = false;
         self.layer_state = None;
         (self.mesh_undo, self.container_undo) = (None, None);

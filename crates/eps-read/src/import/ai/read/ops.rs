@@ -756,7 +756,7 @@ impl<'a> Reader<'a> {
         if matches!(w, "Xy" | "Xd" | "XW" | "BB" | "LB" | "XT" | "XH" | "Go" | "Xt" | "XD") {
             return;
         }
-        self.after_object = false;
+        self.set_after_object(false);
         self.plugin_ended = None;
         self.legacy_apart = None;
         // A multi-layer mask's end (`MB`, `Mi` before it) draws nothing: the layer's state, or one that
@@ -997,7 +997,8 @@ impl<'a> Reader<'a> {
         let style = vals.iter().rev().find_map(|v| self.names.text(v)).unwrap_or_default();
         // A plugin's `XP` comes between an envelope's or a blend's art and its style, and an envelope of
         // type has its text slots, hidden, between its look and its art.
-        let (object_read, ended) = (std::mem::take(&mut self.after_object), std::mem::take(&mut self.plugin_ended));
+        let (object_read, ended) = (self.after_object, self.plugin_ended.take());
+        self.set_after_object(false);
         let last = self.frames.last().and_then(|f| f.children.last()).map(|n| n.id);
         let art = ended.filter(|(id, _)| last == Some(*id)).map(|(_, ended)| self.plugin_art(ended, code == 1.0 && !style.is_empty(), hidden));
         let after = art.map_or(object_read || ended.is_some(), |art| art.is_some());

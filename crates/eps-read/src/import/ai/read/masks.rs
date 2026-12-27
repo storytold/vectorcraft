@@ -220,7 +220,7 @@ impl Reader<'_> {
             m.strokes = paint.over;
             m.mask = Some(mask);
         }
-        self.after_object = false;
+        self.set_after_object(false);
         Ok(())
     }
 
@@ -381,7 +381,7 @@ impl Reader<'_> {
                 f.children.push(c);
             }
         }
-        self.after_object = false;
+        self.set_after_object(false);
         Ok(())
     }
 

@@ -1003,6 +1003,8 @@ struct Reader<'a> {
     placed_tails: Vec<PlacedTail>,
     /// The last object read is the last child of the innermost frame, and nothing started since.
     after_object: bool,
+    /// The last object was left out and its dictionary can still follow.
+    after_unread_object: bool,
     /// An envelope's plugin `XP`, or that of a blend that wasn't made live, was just read, and the
     /// style marker of the object it ended ([`Reader::style_marker`]) may follow. The id of its drawn
     /// art, or of the last child of the innermost frame after a blend, and what ended.
@@ -1640,6 +1642,7 @@ impl<'a> Reader<'a> {
             place: None,
             foreign_data: None,
             after_object: false,
+            after_unread_object: false,
             plugin_ended: None,
             image_tail: false,
             mask_tail: false,
