@@ -172,15 +172,21 @@ pub(super) fn test_only(pred: &str) -> bool {
 /// what a `cfg` keeps to test builds. `None` for a test file, an example, a fuzz target, a build
 /// script, `xtask` and a module that `module_cfgs`, which it inherits, keep to test builds.
 pub(super) fn shipped(file: &File, module_cfgs: &[String]) -> Option<Vec<u8>> {
+    shipped_where(file, module_cfgs, test_only)
+}
+
+/// [`shipped`] with `for_tests` in place of [`test_only`] to tell which `cfg` predicates keep code out of
+/// what ships.
+pub(super) fn shipped_where(file: &File, module_cfgs: &[String], for_tests: fn(&str) -> bool) -> Option<Vec<u8>> {
     let path = file.path;
     // `crates/x/build.rs` is a build script, and `crates/x/src/import/build.rs` is a module.
     let script = path.ends_with("/build.rs") && !path.contains("/src/");
     let tool = script || path.starts_with("xtask/") || path.split('/').any(|d| d == "examples" || d == "fuzz");
-    if tool || is_test_file(path) || module_cfgs.iter().any(|pred| test_only(pred)) {
+    if tool || is_test_file(path) || module_cfgs.iter().any(|pred| for_tests(pred)) {
         return None;
     }
     let mut m = file.m.clone();
-    let gated = cfg_spans_of(&file.m, file.src, true).into_iter().filter(|cfg| test_only(&cfg.pred)).map(|cfg| cfg.span);
+    let gated = cfg_spans_of(&file.m, file.src, true).into_iter().filter(|cfg| for_tests(&cfg.pred)).map(|cfg| cfg.span);
     for (from, to) in file.tests.iter().map(|t| (t.attr, t.close)).chain(gated) {
         blank(&mut m, from, to + 1);
     }

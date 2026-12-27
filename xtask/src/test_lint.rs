@@ -243,6 +243,10 @@
 //! - `paired-search`: a loop that searches the rest of a text twice on each pass and uses the nearer
 //!   result ([`paired_search`]).
 //!
+//! One rule reads code that ships, for a panic that only a busy system shows:
+//! - `thread-spawn`: a thread started with `std::thread::spawn` or `Scope::spawn`, which panic when the
+//!   system can start no more threads ([`thread_spawn`]).
+//!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
 //! or a test function.
@@ -321,6 +325,7 @@ mod shared_state;
 mod subset;
 mod tag_count;
 mod thread_limit;
+mod thread_spawn;
 mod timed_gate;
 mod unbounded_wait;
 mod unheld_answer;
@@ -447,6 +452,7 @@ pub enum Rule {
     CountedRows,
     NameScanInLoop,
     PairedSearch,
+    ThreadSpawn,
 }
 
 impl Rule {
@@ -521,6 +527,7 @@ impl Rule {
         Rule::CountedRows,
         Rule::NameScanInLoop,
         Rule::PairedSearch,
+        Rule::ThreadSpawn,
     ];
 
     pub fn id(self) -> &'static str {
@@ -595,6 +602,7 @@ impl Rule {
             Rule::CountedRows => "counted-rows",
             Rule::NameScanInLoop => "name-scan-in-loop",
             Rule::PairedSearch => "paired-search",
+            Rule::ThreadSpawn => "thread-spawn",
         }
     }
 
@@ -764,6 +772,9 @@ impl Rule {
             Rule::PairedSearch => {
                 "search once for whichever comes first, with `rest.find(['{', ';'])` or a helper like `find_any` in crates/svg/src/import/scan.rs: a text that holds one of them many times makes each pass read all of the rest for the other"
             }
+            Rule::ThreadSpawn => {
+                "start the thread with `std::thread::Builder::new().spawn(…)`, or `.spawn_scoped(scope, …)` in a scope, and handle the error: do the work on this thread, or report that it cannot be done"
+            }
         }
     }
 
@@ -853,22 +864,23 @@ fn route_gate_changed(
         || base_overrides.get(path).is_some_and(|routes| routes.iter().any(|(parent, _)| changed.contains_key(parent)))
 }
 
-/// The slow loops among `hits`, which no changed line of the file touches, that the lint did not
-/// report at the base: only test builds had the loop, in a module file or in an inline module, or an
-/// allow comment left it out. The file at `base` is read under `base_ctx`. A loop is known by the line
-/// of its hit, which the diff follows to the base, so a module that gets another name keeps its loops,
-/// and an equal loop elsewhere in the file does not stand in for one.
-fn newly_slow(root: &Path, base: &str, path: &str, hits: &[Hit], base_ctx: &Ctx) -> Result<Vec<Hit>, String> {
-    let slow = |h: &Hit| matches!(h.rule, Rule::NameScanInLoop | Rule::PairedSearch);
-    if !hits.iter().any(slow) {
+/// The slow loops and the thread starts among `hits`, which no changed line of the file touches, that the
+/// lint did not report at the base: only test builds had the code, in a module file or in an inline
+/// module, an allow comment left it out, or an import gave the name of the start to other code. The file
+/// at `base` is read under `base_ctx`. A hit is known by its line, which the diff follows to the base, so
+/// a module that gets another name keeps its hits, and equal code elsewhere in the file does not stand in
+/// for one.
+fn newly_shipped(root: &Path, base: &str, path: &str, hits: &[Hit], base_ctx: &Ctx) -> Result<Vec<Hit>, String> {
+    let ships = |h: &Hit| matches!(h.rule, Rule::NameScanInLoop | Rule::PairedSearch | Rule::ThreadSpawn);
+    if !hits.iter().any(ships) {
         return Ok(vec![]);
     }
     // With the blank lines at its start, which the lines of the diff count.
     let Some(base_src) = read_git_blob_verbatim(root, base, path, MAX_FILE) else { return Ok(vec![]) };
-    let known: HashSet<(Rule, usize)> = lint_file(path, &base_src, base_ctx).iter().filter(|h| slow(h)).map(|h| (h.rule, h.line)).collect();
+    let known: HashSet<(Rule, usize)> = lint_file(path, &base_src, base_ctx).iter().filter(|h| ships(h)).map(|h| (h.rule, h.line)).collect();
     let diff = line_diff(root, base, &format!(":(literal){path}"))?;
     let is_known = |h: &Hit| base_line(&diff, h.line).is_some_and(|line| known.contains(&(h.rule, line)));
-    Ok(hits.iter().filter(|h| slow(h) && !is_known(h)).cloned().collect())
+    Ok(hits.iter().filter(|h| ships(h) && !is_known(h)).cloned().collect())
 }
 
 /// The line of the old side that `line` of the new side is in `diff`, the [`line_diff`] of one file,
@@ -992,9 +1004,9 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let parent_changed = route_changed(&path);
         let lines = changed.get(&path).and_then(Option::as_ref);
         let untouched: Vec<Hit> = hits.iter().filter(|h| !touches(h, lines)).cloned().collect();
-        let slow = newly_slow(root, &base, &path, &untouched, &base_ctx)?;
+        let shipped = newly_shipped(root, &base, &path, &untouched, &base_ctx)?;
         for hit in hits {
-            if touches(&hit, lines) || (hit.rule == Rule::NeverRun && parent_changed && newly_off(&path, &src, &hit)) || slow.contains(&hit) {
+            if touches(&hit, lines) || (hit.rule == Rule::NeverRun && parent_changed && newly_off(&path, &src, &hit)) || shipped.contains(&hit) {
                 counted.push(hit);
             } else {
                 older += 1;
@@ -1005,7 +1017,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let Some(src) = read_work(path) else { continue };
         let hits = lint_file(path, &src, &ctx);
         counted.extend(hits.iter().filter(|h| h.rule == Rule::NeverRun && newly_off(path, &src, h)).cloned());
-        counted.extend(newly_slow(root, &base, path, &hits, &base_ctx)?);
+        counted.extend(newly_shipped(root, &base, path, &hits, &base_ctx)?);
     }
     finish(&counted, older, present.len(), &base)
 }
@@ -3326,6 +3338,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(counted_rows::hits(&file, inherited_cfgs));
     hits.extend(name_scan::hits(&file, inherited_cfgs));
     hits.extend(paired_search::hits(&file, inherited_cfgs));
+    hits.extend(thread_spawn::hits(&file, inherited_cfgs));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
@@ -22138,6 +22151,30 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_start_counts_when_its_import_or_cfg_changes() {
+        let path = "crates/x/src/load.rs";
+        let repo = TempRepo::new("thread-start");
+        std::fs::create_dir_all(repo.join("crates/x/src")).unwrap();
+        git(&repo, &["init", "--quiet"]).unwrap();
+        let src = "use std::thread::spawn;\n\nfn f() {\n    spawn(read);\n}\n";
+        for (base, lines) in [
+            (src.replace("std::thread", "pool"), vec![4]),
+            (src.replace("\n\n", "\n#[cfg(test)]\n"), vec![4]),
+            // It panicked at the base too.
+            (src.replace("use std", "pub use std"), vec![]),
+        ] {
+            std::fs::write(repo.join(path), &base).unwrap();
+            git(&repo, &["add", "-A"]).unwrap();
+            let tree = git(&repo, &["write-tree"]).unwrap();
+            std::fs::write(repo.join(path), src).unwrap();
+            let hits = lint_file(path, src, &ctx());
+            assert_eq!(hits.iter().map(|h| (h.line, h.rule)).collect::<Vec<_>>(), [(4, Rule::ThreadSpawn)]);
+            let shipped = newly_shipped(&repo, &tree, path, &hits, &ctx()).unwrap();
+            assert_eq!(shipped.iter().map(|h| h.line).collect::<Vec<_>>(), lines, "{base}");
+        }
+    }
+
+    #[test]
     fn a_slow_loop_counts_when_its_module_stops_being_test_code() {
         let child = "crates/x/src/child.rs";
         let src = "fn read(mut s: &str) {\n    while s.find('a') < s.find('b') {\n        s = &s[1..];\n    }\n}\n";
@@ -22159,7 +22196,7 @@ mod tests {
             let tree = git(&repo, &["write-tree"]).unwrap();
             std::fs::write(repo.join(child), src).unwrap();
             let hits = lint_file(child, src, &Ctx { module_cfgs: cfgs("mod child;\n"), ..ctx() });
-            let slow = newly_slow(&repo, &tree, child, &hits, &Ctx { module_cfgs: cfgs(lib), ..ctx() }).unwrap();
+            let slow = newly_shipped(&repo, &tree, child, &hits, &Ctx { module_cfgs: cfgs(lib), ..ctx() }).unwrap();
             slow.iter().map(|h| h.line).collect::<Vec<_>>()
         };
         for (lib, base, lines, case) in [
