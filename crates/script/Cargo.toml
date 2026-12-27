@@ -1,0 +1,48 @@
+[package]
+name = "vectorcraft-script"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "VectorCraft scripts: the console, files, dialogs, ScriptUI windows and option classes that a script's run uses without a document"
+
+[lints]
+workspace = true
+
+[features]
+# The limits, clocks and file failures that the engine's tests of scripts set.
+test-access = []
+
+[dependencies]
+craft-xml = { workspace = true }
+log = { workspace = true }
+serde_json = { workspace = true }
+vectorcraft-cad = { workspace = true }
+vectorcraft-color = { workspace = true }
+vectorcraft-doc = { workspace = true }
+vectorcraft-engine-base = { workspace = true }
+vectorcraft-js = { workspace = true }
+vectorcraft-pdf = { workspace = true }
+vectorcraft-plugins = { workspace = true }
+
+# Whether two paths a script names are one file (files.rs). Already in Cargo.lock (walkdir).
+[target.'cfg(windows)'.dependencies]
+same-file = "1.0.6"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# The browser's time zone (local_time.rs). MIT OR Apache-2.0; already in Cargo.lock (vectorcraft-web).
+js-sys = "0.3"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The computer's time zone (local_time.rs). Already in Cargo.lock with the crates `clock` uses.
+chrono = { workspace = true, features = ["clock"] }
+# How a script's file is saved (files.rs). The browser has no files to save.
+vectorcraft-format = { workspace = true }
+
+[dev-dependencies]
+# The features the engine's tests turn on, so that this crate's test build is the workspace's (`cargo xtask shards`).
+vectorcraft-doc = { workspace = true, features = ["symbol-read-count", "locked-artboard-count", "image-room"] }
+vectorcraft-engine-base = { workspace = true, features = ["test-access"] }
+vectorcraft-pdf = { workspace = true, features = ["read-count"] }
+vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
+vectorcraft-script = { path = ".", features = ["test-access"] }

@@ -48,16 +48,9 @@
 #[cfg(test)]
 mod adopt_tests;
 pub(crate) mod dcs;
-mod doc;
 pub(crate) mod document;
-pub(crate) mod docx;
 mod pictures;
-mod rtf;
-mod stories;
-pub(super) mod text;
-
-#[cfg(test)]
-pub(crate) use doc::PRLS_READ;
+mod text_options;
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -72,6 +65,7 @@ pub(crate) use vectorcraft_flatten::placed::{adopt, symbols};
 use vectorcraft_flatten::placed::{clip_paints, clip_path, limit_placed};
 pub(super) use vectorcraft_flatten::placed::{copies, holds_art};
 use vectorcraft_pdf::CropTo;
+use vectorcraft_text_import::{doc, docx, rtf, text};
 
 use super::clipboard::{layer_has_look, layer_looks};
 pub(crate) use super::fileio::ppi::pt_per_px;
@@ -259,7 +253,7 @@ pub fn hpgl_cursor_click_at_full_size(p: &mut Value) {
 fn text_story(name: &str, bytes: &[u8], p: &Value, cmd: &str) -> Result<Option<(text::Story, &'static Format, Vec<String>)>> {
     // An Affinity file is recognised by its signature, whatever its name says.
     if fileio::TEXT_EXTS.contains(&fileio::extension(name).as_str()) && !vectorcraft_affinity::is_affinity(bytes) {
-        let text = text::import(bytes, text::TextOptions::parse(p, cmd)?, cmd)?;
+        let text = text::import(bytes, text_options::parse(p, cmd)?, cmd)?;
         return Ok(Some((text::Story::plain(text), &text::FORMAT, vec![])));
     }
     // An RTF file is recognized by its content, whatever its name says (a .txt file is plain text).
@@ -269,13 +263,13 @@ fn text_story(name: &str, bytes: &[u8], p: &Value, cmd: &str) -> Result<Option<(
     }
     // A Word document is recognized by its name or by its package's `word/document.xml`.
     if docx::is_docx(name, bytes) {
-        let (story, warnings) = docx::import(bytes, cmd)?;
+        let (story, warnings) = docx::import(bytes, pictures::READERS, cmd)?;
         return Ok(Some((story, &docx::FORMAT, warnings)));
     }
     // A Word 97-2003 document is recognized by its name or by its compound file's WordDocument
     // stream.
     if doc::is_doc(name, bytes) {
-        let (story, warnings) = doc::import(bytes, cmd)?;
+        let (story, warnings) = doc::import(bytes, pictures::READERS, cmd)?;
         return Ok(Some((story, &doc::FORMAT, warnings)));
     }
     Ok(None)
@@ -1351,7 +1345,7 @@ fn vector_group(d: &mut Document, mut src: Document, mut nodes: Vec<Node>, clip:
 
 /// `story` as area type of `d` filling `frame`, its pictures' symbols added to `d`.
 fn story_node(d: &mut Document, mut story: text::Story, frame: Rect) -> Result<Node> {
-    std::mem::take(&mut story.pictures).place(d, &mut story.runs, &story.paras, frame)?;
+    pictures::place(std::mem::take(&mut story.pictures), d, &mut story.runs, &story.paras, frame)?;
     Ok(Node::new(d.alloc_id(), NodeKind::Text(Box::new(text::area_text(story, frame, &d.setup)))))
 }
 

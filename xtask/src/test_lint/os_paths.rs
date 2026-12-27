@@ -17,6 +17,8 @@ use super::{
 /// `verbatim-path` and `path-format` rules check it as they check tests, and `path-text` checks
 /// the `==` and `!=` in it.
 const FILE_ACCESS: &[&str] = &[
+    "crates/engine-base/src/file_access.rs",
+    "crates/engine-base/src/paths.rs",
     "crates/engine/src/file_access.rs",
     "crates/engine/src/cmd/fileio/",
     "crates/engine/src/cmd/fileio.rs",
@@ -26,12 +28,12 @@ const FILE_ACCESS: &[&str] = &[
     "crates/engine/src/cmd/links.rs",
     "crates/engine/src/cmd/package.rs",
     "crates/engine/src/cmd/scripts.rs",
-    "crates/engine/src/script/files.rs",
-    "crates/engine/src/script/folder.rs",
-    "crates/engine/src/script/include.rs",
     "crates/engine/src/script/dom/images.rs",
     "crates/engine/src/script/dom/raster_capture.rs",
     "crates/engine/src/script/dom/save_open.rs",
+    "crates/script/src/files.rs",
+    "crates/script/src/folder.rs",
+    "crates/script/src/include.rs",
     "crates/ui-egui/src/io/",
 ];
 
