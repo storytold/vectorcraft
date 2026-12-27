@@ -16,7 +16,7 @@ use super::{
 };
 use crate::gradient_key::gradient_key;
 use crate::gradient_midpoints::{rounds_midpoints, written_midpoints};
-use crate::scene::{PATTERN_TILES, colorized_coverage, page_pieces};
+use crate::scene::{PATTERN_TILES, colorized_coverage, joined_page_pieces};
 use vectorcraft_doc::PatternDef;
 use vectorcraft_effects::{DashPen, TILES_TOO_DETAILED, TileWork, TileWriter, TypePieces, TypeStrokes, type_as_outlines};
 
@@ -406,7 +406,7 @@ impl<'a> Writer<'a> {
         if clip {
             self.clip_group(children, locked);
         } else {
-            for c in page_pieces(children, Affine::IDENTITY).iter() {
+            for c in joined_page_pieces(children).iter() {
                 self.node(c, locked);
             }
         }

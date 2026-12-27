@@ -401,6 +401,39 @@ pub(crate) fn page_pieces(children: &[Arc<Node>], placed: Affine) -> Cow<'_, [Ar
     children.iter().map(wide).collect()
 }
 
+/// [`page_pieces`] for a file that draws at the size of the page: the clipped pieces of one image that
+/// follow each other are in a clip group cut by the outline of all that they show, so the image's outer
+/// edge is drawn once however many pieces meet there ([`vectorcraft_render::joined_warp_pieces`]).
+pub(crate) fn joined_page_pieces(children: &[Arc<Node>]) -> Cow<'_, [Arc<Node>]> {
+    let pieces = page_pieces(children, Affine::IDENTITY);
+    if children.is_empty() || !children.iter().all(|c| c.extras().warp_piece && c.extras().mask.is_none()) {
+        return pieces;
+    }
+    let joined = vectorcraft_render::joined_warp_pieces(children, vectorcraft_doc::image_quad::Density::PAGE.overlap);
+    // One contour around what the pieces show, not one for each piece.
+    let outline = |o: &BezPath| craft_pathops::try_normalize(&PathData::from_bezpath(o), FillRule::NonZero).ok().filter(|o| !o.is_empty());
+    let outlines: Vec<Option<PathData>> = joined.outlines.iter().map(outline).collect();
+    let mut out: Vec<Arc<Node>> = vec![];
+    let mut last = None;
+    for (alone, piece) in pieces.iter().zip(joined.pieces) {
+        let Some((image, wide, outline)) = piece.and_then(|(image, wide)| Some((image, wide, outlines.get(image)?.as_ref()?))) else {
+            last = None;
+            out.push(alone.clone());
+            continue;
+        };
+        if last != Some(image) {
+            let mut clip = Node::path(alone.id, outline.clone(), Default::default());
+            clip.set_clipping_path(true);
+            out.push(Arc::new(Node::new(alone.id, NodeKind::Group { children: vec![Arc::new(clip)], clip: true })));
+            last = Some(image);
+        }
+        if let Some(members) = out.last_mut().and_then(|group| Arc::make_mut(group).children_mut()) {
+            members.push(Arc::new(wide));
+        }
+    }
+    Cow::Owned(out)
+}
+
 fn overlaps(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
 }
