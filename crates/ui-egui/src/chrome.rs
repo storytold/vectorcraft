@@ -103,8 +103,7 @@ impl Trailing {
 
 /// The start of the bar in every window frame: the brand mark, the ArtCraft mark, Home and the menus.
 fn leading(ui: &mut Ui, app: &mut VectorcraftApp) {
-    let image = || (*brand::image()).clone();
-    Picture::new(tl!("VectorCraft"), brand::BRAND_KEY, image).show(ui);
+    Picture::sized(tl!("VectorCraft"), brand::BRAND_KEY, brand::image_at).show(ui);
     // A `Picture` takes no click, so the mark is the icon of a button.
     let about = tl!("About VectorCraft");
     let mark = IconButton::new(IconSpec::glyph(&brand::ARTCRAFT_MARK)).label(about).tooltip(about).glyphs(GlyphRole::ToolRail).show(ui);
