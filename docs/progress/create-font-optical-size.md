@@ -1,0 +1,1 @@
+Create Font builds an optical size axis from drawings for other point sizes. A master can have its own weight and size, and named instances can use any place on the two axes. The exported outlines, advances and ligature carets, the PNG and CSV proofs and the PDF specimen follow the axis.

@@ -41,6 +41,7 @@ mod kerning_classes;
 mod letter_grid;
 mod live_preview;
 mod master_view;
+mod optical_masters;
 mod preview_well;
 mod window;
 
@@ -234,6 +235,8 @@ pub(crate) struct Studio {
     kern_delta: i16,
     #[serde(skip)]
     kerning_classes: kerning_classes::State,
+    #[serde(skip)]
+    optical_masters: optical_masters::State,
     #[serde(skip)]
     palette_notice: Option<(bool, String)>,
     #[serde(skip)]
@@ -1026,11 +1029,15 @@ impl Studio {
                 "features": {
                     "weightMasters": self.features.weight_masters,
                     "intermediateMasters": self.features.intermediate_masters,
+                    "opticalSize": self.features.optical_size,
+                    "locationMasters": self.features.location_masters,
                     "glyphMetrics": self.features.glyph_metrics,
                     "components": self.features.components,
                     "baseAnchors": self.features.base_anchors,
                     "markAnchors": self.features.mark_anchors,
                     "trueTypeBearings": self.features.true_type_bearings,
+                    "widthAxis": self.features.width_axis,
+                    "slantAxis": self.features.slant_axis,
                     "variationSequences": self.features.variation_sequences
                 }
             });
@@ -2418,7 +2425,7 @@ mod tests {
     use super::*;
     use craft_geom::{Rect, Shape, shapes};
     use vectorcraft_doc::{Appearance, Artboard, Document, Node};
-    use vectorcraft_engine::font_export::collect;
+    use vectorcraft_engine::font_export::{LocationInstance, LocationMaster, collect};
 
     include!("tests/support/font_studio/tests.rs");
 
@@ -4903,6 +4910,10 @@ mod tests {
         studio.features.width_axis = true;
         studio.features.preview_width = 90;
         studio.features.slant_axis = true;
+        let master = LocationMaster { weight: 400, optical_size: 72, rules: "A=B".into() };
+        studio.features.set_location_master(master).unwrap();
+        let instance = LocationInstance { weight: 400, optical_size: 72, name: "Display".into() };
+        studio.features.set_location_instance(instance).unwrap();
         studio.features.glyph_metrics.insert('A', GlyphMetrics { advance: 600, left_bearing: 20 });
         let classes = &mut studio.features.kerning_classes;
         classes.add_class(true, "Round", "A").unwrap();
@@ -4985,7 +4996,7 @@ mod tests {
             ),
             (
                 "Style",
-                &["Color palettes"],
+                &["Optical size", "Color palettes"],
                 &["Family style"],
                 &[
                     "Style",
@@ -4999,6 +5010,19 @@ mod tests {
                     "Preview slant (degrees)",
                     "Weight masters (A=B)",
                     "Preview weight",
+                    "Size of the regular drawings (pt)",
+                    "Master weight",
+                    "Master size (pt)",
+                    "Master rules at this weight and size (A=B)",
+                    "Set master",
+                    "Edit master 400, 72 pt",
+                    "Remove master 400, 72 pt",
+                    "Instance weight",
+                    "Instance size (pt)",
+                    "Instance name",
+                    "Set named instance",
+                    "Remove instance 400, 72 pt Display",
+                    "Preview size (pt)",
                     "Move A layer 1 up",
                     "Move A layer 1 down",
                     "Preview palette",
@@ -5010,7 +5034,7 @@ mod tests {
                     "Regular glyph",
                     "Compare masters",
                 ],
-                &["Preview width (%)", "Preview slant (degrees)", "Preview weight"],
+                &["Preview width (%)", "Preview slant (degrees)", "Preview weight", "Preview size (pt)"],
             ),
             (
                 "Features",
