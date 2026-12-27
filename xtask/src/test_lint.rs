@@ -267,6 +267,10 @@
 //! - `copied-file`: all the bytes of a `&[u8]` parameter or of a `bytes` field, copied into a new `Arc`, a
 //!   dialog's file or, with `.into()`, another type that shares them ([`copied_file`]).
 //!
+//! One rule reads code that ships, for a panic that only a busy system shows:
+//! - `thread-spawn`: a thread started with `std::thread::spawn` or `Scope::spawn`, which panic when the
+//!   system can start no more threads ([`thread_spawn`]).
+//!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
 //! or a test function.
@@ -355,6 +359,7 @@ mod silent_cut;
 mod subset;
 mod tag_count;
 mod thread_limit;
+mod thread_spawn;
 mod timed_gate;
 mod unbounded_wait;
 mod unheld_answer;
@@ -490,6 +495,7 @@ pub enum Rule {
     RefusedBoolean,
     UnseededRandom,
     CopiedFile,
+    ThreadSpawn,
 }
 
 impl Rule {
@@ -572,6 +578,7 @@ impl Rule {
         Rule::RefusedBoolean,
         Rule::UnseededRandom,
         Rule::CopiedFile,
+        Rule::ThreadSpawn,
     ];
 
     pub fn id(self) -> &'static str {
@@ -654,6 +661,7 @@ impl Rule {
             Rule::RefusedBoolean => "refused-boolean",
             Rule::UnseededRandom => "unseeded-random",
             Rule::CopiedFile => "copied-file",
+            Rule::ThreadSpawn => "thread-spawn",
         }
     }
 
@@ -847,6 +855,9 @@ impl Rule {
             Rule::CopiedFile => {
                 "take the file as an `&Arc<Vec<u8>>`, share it with `Arc::clone`, and let the callers pass the `Arc` they hold: a copy keeps a large file in memory twice. Store an `Arc<Vec<u8>>` in types that hold the bytes. If the bytes are few, or no caller holds an `Arc`, say so in an allow comment"
             }
+            Rule::ThreadSpawn => {
+                "start the thread with `std::thread::Builder::new().spawn(…)`, or `.spawn_scoped(scope, …)` in a scope, and handle the error: do the work on this thread, or report that it cannot be done"
+            }
         }
     }
 
@@ -883,8 +894,8 @@ pub struct Hit {
     /// A `never-run` hit on a test that builds on macOS or Windows, which CI does not test on: it is
     /// listed without failing the check.
     pub report_only: bool,
-    /// For `copied-file`, the byte offset of the hit on `line`, which tells two hits on one line apart;
-    /// 0 for the other rules.
+    /// For `copied-file` and `thread-spawn`, the byte offset of the hit on `line`, which tells two hits on
+    /// one line apart; 0 for the other rules.
     pub column: usize,
 }
 
@@ -943,12 +954,13 @@ fn route_gate_changed(
         || base_overrides.get(path).is_some_and(|routes| routes.iter().any(|(parent, _)| changed.contains_key(parent)))
 }
 
-/// Whether `hit` is a slow loop or a copied file, which also counts on an unchanged line when the lint
-/// did not report it at the base: only test builds had the code, in a module file or in an inline
-/// module, an allow comment left it out, or a parameter that is copied had another type. The same holds
-/// for the hits of `refused-boolean`, which reads the code that ships too.
+/// Whether `hit` is a slow loop, a copied file or a thread start, which also counts on an unchanged line
+/// when the lint did not report it at the base: only test builds had the code, in a module file or in an
+/// inline module, an allow comment left it out, a parameter that is copied had another type, or an
+/// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
+/// which reads the code that ships too.
 fn counts_unchanged(hit: &Hit) -> bool {
-    matches!(hit.rule, Rule::NameScanInLoop | Rule::PairedSearch | Rule::RefusedBoolean | Rule::CopiedFile)
+    matches!(hit.rule, Rule::NameScanInLoop | Rule::PairedSearch | Rule::RefusedBoolean | Rule::CopiedFile | Rule::ThreadSpawn)
 }
 
 /// The place of a hit at the base.
@@ -3615,6 +3627,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(refused_boolean::hits(&file, inherited_cfgs));
     hits.extend(unseeded_random::hits(&file, inherited_cfgs));
     hits.extend(copied_file::hits(&file, inherited_cfgs));
+    hits.extend(thread_spawn::hits(&file, inherited_cfgs));
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
         !is_allowed(&allows, h.rule, first, h.line)
@@ -22449,6 +22462,52 @@ mod tests {
         let gates = module_gates(&["crates/x/src/platform/child.rs".to_owned()], &read, &Overrides::new());
         assert!(gate_changed(gates.get("crates/x/src/platform/child.rs"), &lib(&[3])), "a line inside the inline module's predicate");
         assert!(!gate_changed(gates.get("crates/x/src/platform/child.rs"), &lib(&[8])), "a declaration outside the inline module");
+    }
+
+    #[test]
+    fn a_thread_start_counts_when_its_import_or_cfg_changes() {
+        let path = "crates/x/src/load.rs";
+        let repo = TempRepo::new("thread-start");
+        std::fs::create_dir_all(repo.join("crates/x/src")).unwrap();
+        git(&repo, &["init", "--quiet"]).unwrap();
+        let src = "use std::thread::spawn;\n\nfn f() {\n    spawn(read);\n}\n";
+        for (base, lines) in [
+            (src.replace("std::thread", "pool"), vec![4]),
+            (src.replace("\n\n", "\n#[cfg(test)]\n"), vec![4]),
+            // It panicked at the base too.
+            (src.replace("use std", "pub use std"), vec![]),
+        ] {
+            std::fs::write(repo.join(path), &base).unwrap();
+            git(&repo, &["add", "-A"]).unwrap();
+            let tree = git(&repo, &["write-tree"]).unwrap();
+            std::fs::write(repo.join(path), src).unwrap();
+            let hits = lint_file(path, src, &ctx());
+            assert_eq!(hits.iter().map(|h| (h.line, h.rule)).collect::<Vec<_>>(), [(4, Rule::ThreadSpawn)]);
+            let shipped = newly_shipped(&repo, &tree, path, &hits, &ctx());
+            assert_eq!(shipped.iter().map(|h| h.line).collect::<Vec<_>>(), lines, "{base}");
+        }
+        // Line 5 starts two threads.
+        let two = "use std::thread::spawn as launch;\nuse std::thread::Scope;\n\nfn f(s: &Scope<'_, '_>) {\n    std::thread::spawn(read); launch(read);\n}\n";
+        let mixed = two.replace("launch(read)", "s.spawn(read)").replace("std::thread::spawn(read)", "launch(read)");
+        let other_spawn = |text: &str| text.replace("use std::thread::spawn", "use pool::spawn");
+        let second = "use pool::spawn as start;\nuse std::thread::spawn as launch;\n\nfn f() {\n    start(read); launch(read);\n}\n";
+        let first = "use std::thread::spawn as start;\nuse pool::spawn as launch;\n\nfn f() {\n    start(read); launch(read);\n}\n";
+        for (src, base, count, case) in [
+            (second.to_owned(), first.to_owned(), 1, "the imports of the two calls changed places"),
+            (two.to_owned(), two.to_owned(), 0, "both starts were there"),
+            (two.to_owned(), other_spawn(two), 1, "one import named other code"),
+            (two.to_owned(), two.replace("\n\n", "\n#[cfg(test)]\n"), 2, "only test builds had them"),
+            (other_spawn(&mixed), mixed.replace("use std::thread::Scope", "use pool::Scope"), 1, "the line had only the other start"),
+        ] {
+            std::fs::write(repo.join(path), base).unwrap();
+            git(&repo, &["add", "-A"]).unwrap();
+            let tree = git(&repo, &["write-tree"]).unwrap();
+            std::fs::write(repo.join(path), &src).unwrap();
+            let hits = lint_file(path, &src, &ctx());
+            let shipped = newly_shipped(&repo, &tree, path, &hits, &ctx());
+            assert_eq!(shipped.len(), count, "{case}");
+            assert_eq!(hits.iter().filter(|h| shipped.contains(h)).count(), count, "{case}: counted once each");
+        }
     }
 
     #[test]
