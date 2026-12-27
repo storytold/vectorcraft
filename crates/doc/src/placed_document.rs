@@ -7564,7 +7564,7 @@ pub(crate) mod tests {
             doc: Arc::new(doc),
             linked: None,
             replaced: None,
-            named: NamedResources::default(),
+            caches: Default::default(),
             inks: ReadInks::default(),
         })
     }

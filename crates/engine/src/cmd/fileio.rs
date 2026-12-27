@@ -121,7 +121,7 @@ pub use load::{
     raster_image, read_file_for_open, read_for_open, read_for_open_asking, read_for_template, read_shared_for_open, read_shared_for_template,
     read_stamped_for_open, share_file, texture_image,
 };
-pub(crate) use load::{InkColors, images_read, kept_bytes, lost_images, with_ink_colors};
+pub(crate) use load::{InkColors, kept_bytes, lost_images, with_ink_colors};
 pub(crate) use load::{KnownFiles, check_files_not_lossy_overwrite, check_not_lossy_overwrite, same_file};
 pub(crate) use load::{PSD_KEEP_SPOTS, PSD_MERGED_AFTER_SPOT_DAMAGE, psd_comp_spot_note, psd_composite, psd_composite_before_layers, psd_spot_image};
 pub use load::{losses_summary, lossy_source, overwrite_losses, source_overwrite_losses};

@@ -42,13 +42,15 @@ impl VectorcraftApp {
         let mut arrived: Vec<_> = take(self.services.inbox.as_ref()).into_iter().map(|f| (f, false)).collect();
         arrived.extend(take(self.services.page_inbox.as_ref()).into_iter().map(|f| (f, true)));
         for ((name, bytes), automated) in arrived {
-            let bytes = fileio::share_file(bytes);
             crate::file_asks::as_automated(self, automated, |app| {
-                if automated {
-                    io::open_page_file_reporting(app, &name, &bytes);
-                } else if import_fonts::takes(app, &name) {
+                if !automated && import_fonts::takes(app, &name) {
                     // A font dropped on the page.
                     import_fonts::add_file(app, name, None, bytes);
+                    return;
+                }
+                let bytes = fileio::share_file(bytes);
+                if automated {
+                    io::open_page_file_reporting(app, &name, &bytes);
                 } else {
                     io::open_bytes_reporting(app, &name, &bytes);
                 }

@@ -140,7 +140,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
 /// stays as it was when the encoder fails, when the work is canceled, and when `path` leads to the
 /// file of `lossy` (as in [`super::access::write_export_file`]) as the writing starts or once the
 /// document is encoded.
-fn write_native(path: &str, doc: &Document, f: &Format, p: &Value, lossy: Option<(&(String, Vec<String>), &str)>) -> Result<(Encoded, u64)> {
+fn write_native(path: &str, doc: &Document, f: &Format, p: &Value, lossy: Option<(&super::LossySource, &str)>) -> Result<(Encoded, u64)> {
     write_native_with(path, &mut |path, fill| super::write_file_with(path, fill), doc, f, p, lossy)
 }
 
@@ -151,7 +151,7 @@ fn write_native_with(
     doc: &Document,
     f: &Format,
     p: &Value,
-    lossy: Option<(&(String, Vec<String>), &str)>,
+    lossy: Option<(&super::LossySource, &str)>,
 ) -> Result<(Encoded, u64)> {
     let check = || lossy.map_or(Ok(()), |(source, cmd)| super::check_files_not_lossy_overwrite(source, [path], cmd));
     super::save::stream_file(path, stream, |w| {
@@ -1518,7 +1518,12 @@ mod tests {
         let (source, other, link) = (dir.join("source.vectorcraft"), dir.join("other.vectorcraft"), dir.join("link.vectorcraft"));
         std::fs::write(&source, b"source").unwrap();
         std::fs::write(&other, b"other").unwrap();
-        let lossy = (source.to_string_lossy().into_owned(), vec!["hidden layers".to_owned()]);
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 40, "height": 40})).unwrap();
+        let st = s.doc_mut().unwrap();
+        st.imported_from = Some(source.to_string_lossy().into_owned());
+        st.import_losses = vec!["hidden layers".to_owned()];
+        let lossy = super::super::lossy_source(st, &json!({})).unwrap();
         let doc = Document::new(100.0, 100.0);
         let format = super::super::format("vectorcraft").unwrap();
         for (from, to) in [(&source, &other), (&other, &source)] {

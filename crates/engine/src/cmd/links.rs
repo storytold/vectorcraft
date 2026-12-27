@@ -3339,7 +3339,7 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
             && let Some(first) = g.ids.iter().find_map(|id| first_links.get(id))
             && replaced_missing_file(&first.link, &f.path, base.doc, || {
                 if f.bytes.is_none() {
-                    f.bytes = read_file(&f.path).ok();
+                    f.bytes = read_file(&f.path).ok().map(fileio::share_file);
                 }
                 !first.link.hash.as_ref().zip(f.bytes.as_deref()).is_some_and(|(hash, bytes)| *hash == hash_bytes(bytes))
                     || compare_plate_files(&first.plate_files, &f.path, true) != PlateComparison::Unchanged
