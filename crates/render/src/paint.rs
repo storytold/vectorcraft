@@ -196,7 +196,7 @@ pub fn image_decodes() -> u64 {
 /// [`decode_in_room`]'s image or error.
 #[cfg(test)]
 pub(crate) fn decode_within_allowance(bytes: &[u8]) -> Result<image::DynamicImage, DecodeError> {
-    decode_in_room(bytes).map_err(|(e, _)| e)
+    decode_in_room(bytes, None).map_err(|(e, _)| e)
 }
 
 /// Why [`decode_in_room`] gave no image.
@@ -226,17 +226,18 @@ fn drawn_format(bytes: &[u8]) -> Option<craft_image_codecs::Format> {
 }
 
 /// `bytes` decoded as `format` within `allowance` bytes: the pixels as stored, not turned upright,
-/// as the image crate gave them, converted to sRGB from the gray or RGB ICC profile the file
-/// carries ([`vectorcraft_doc::source_icc::in_srgb`]).
+/// at 8 bits a sample, converted to sRGB from the gray or RGB ICC profile the file carries
+/// ([`vectorcraft_doc::decode::decode_drawn`]).
 fn decode_as(format: craft_image_codecs::Format, bytes: &[u8], allowance: u64) -> Result<image::DynamicImage, craft_image_codecs::CodecError> {
-    vectorcraft_doc::decode::decode_image(format, bytes, allowance).map(|(img, icc)| vectorcraft_doc::source_icc::in_srgb(img, icc.as_deref()))
+    vectorcraft_doc::decode::decode_drawn(format, bytes, allowance)
 }
 
 /// `bytes` decoded within [`allowance_for`] them, counted as RGBA: the image's size is read from its
 /// header first, and an image of more than that as RGBA gets a limit error before anything is
-/// decoded (#1717). Beside the images paints hold, it is counted as decoded when that is more. A
-/// failure comes with why the image gave no pixels ([`room_for`]).
-fn decode_in_room(bytes: &[u8]) -> Result<image::DynamicImage, (DecodeError, Undecoded)> {
+/// decoded (#1717). Beside the images paints hold, everything held at once until it is a pixmap
+/// counts ([`vectorcraft_doc::decode::drawn_layout`]), for an image larger than `fit` until it is
+/// shrunk to that size. A failure comes with why the image gave no pixels ([`room_for`]).
+fn decode_in_room(bytes: &[u8], fit: Option<(u16, u16)>) -> Result<image::DynamicImage, (DecodeError, Undecoded)> {
     let allowance = allowance_for(bytes);
     let unreadable = |e: String| (DecodeError::Unreadable(e), Undecoded::Unreadable);
     let format = drawn_format(bytes).ok_or_else(|| unreadable("not an image the renderer draws".into()))?;
@@ -252,23 +253,29 @@ fn decode_in_room(bytes: &[u8]) -> Result<image::DynamicImage, (DecodeError, Und
     };
     let pixels = u64::from(w) * u64::from(h);
     let rgba = pixels.saturating_mul(4);
-    let room =
-        |held: u64| room_beside_painted(held, allowance).map_err(|why| (DecodeError::Limit(format!("{w} × {h} pixels take {held} bytes")), why));
+    let limit = |held: u64, why| (DecodeError::Limit(format!("{w} × {h} pixels take {held} bytes")), why);
     // As RGBA first: reading how a PNG is stored can take the memory of its pixels.
-    room(rgba)?;
+    room_beside_painted(rgba, allowance).map_err(|why| limit(rgba, why))?;
     // The decoder refuses samples past the allowance itself, before it holds them.
-    let samples = vectorcraft_doc::decode::decoded_layout(bytes, format)
-        .map(|(_, _, per_pixel)| pixels.saturating_mul(per_pixel))
-        .filter(|&samples| samples <= allowance);
-    if let Some(samples) = samples.filter(|&samples| samples > rgba) {
-        room(samples)?;
+    let layout = vectorcraft_doc::decode::drawn_layout(bytes, format).filter(|l| pixels.saturating_mul(l.samples) <= allowance);
+    // The samples and the pixmap are each within the allowance, so with nothing painted both fit.
+    let shrinks = fit.is_some_and(|fit| larger_than((w, h), fit));
+    if let Some(held) = layout.map(|l| pixels.saturating_mul(if shrinks { l.shrunk } else { l.held }))
+        && !fits_beside_pinned(held)
+    {
+        return Err(limit(held, Undecoded::NoRoom));
     }
     // Within the allowance as RGBA and as decoded, a limit the decoder meets is a file that can't
     // hold the pixels its header declares: they can't be read.
     decode_as(format, bytes, allowance).map_err(|e| match e {
-        craft_image_codecs::CodecError::LimitExceeded(m) if samples.is_none() => (DecodeError::Limit(m), Undecoded::Unreadable),
+        craft_image_codecs::CodecError::LimitExceeded(m) if layout.is_none() => (DecodeError::Limit(m), Undecoded::Unreadable),
         e => unreadable(e.to_string()),
     })
+}
+
+/// Whether an image of `size` is larger than `fit` on either side: [`decode_pixmap_fit`] shrinks it.
+fn larger_than(size: (u32, u32), fit: (u16, u16)) -> bool {
+    size.0 > u32::from(fit.0) || size.1 > u32::from(fit.1)
 }
 
 /// Whether an image of `held` bytes may be decoded while the images being painted hold `pinned`
@@ -750,19 +757,19 @@ pub fn decode_pixmap(bytes: &[u8]) -> Option<vello_cpu::Pixmap> {
 /// why there are no pixels. An image that takes more than the allowance as RGBA is decoded at
 /// [`reduced_size`] when it has one; a failure is counted in [`decode_failures`].
 pub(crate) fn decode_pixmap_or_why(bytes: &[u8]) -> Result<vello_cpu::Pixmap, Undecoded> {
-    counted(match decode_or_reduction(bytes) {
+    counted(match decode_or_reduction(bytes, None) {
         Ok(img) => decoded_pixmap(img).ok_or(Undecoded::Unreadable),
         Err(r) => r.and_then(|r| reduced_pixmap(bytes, &r)),
     })
 }
 
-/// `bytes` decoded within the allowance ([`decode_in_room`]), or, when it refuses them for their
-/// size, how [`reduced_pixmap`] reads them past it; otherwise why there is no image.
-fn decode_or_reduction(bytes: &[u8]) -> Result<image::DynamicImage, Result<Reduction, Undecoded>> {
+/// `bytes` decoded within the allowance ([`decode_in_room`], with `fit`), or, when it refuses them
+/// for their size, how [`reduced_pixmap`] reads them past it; otherwise why there is no image.
+fn decode_or_reduction(bytes: &[u8], fit: Option<(u16, u16)>) -> Result<image::DynamicImage, Result<Reduction, Undecoded>> {
     #[cfg(test)]
     DECODE_ATTEMPTS.with(|n| n.set(n.get() + 1));
     DECODES.with(|n| n.set(n.get() + 1));
-    match decode_in_room(bytes) {
+    match decode_in_room(bytes, fit) {
         Ok(img) => Ok(img),
         Err((DecodeError::Limit(_), Undecoded::Unreadable)) => Err(reduction(bytes, allowance_for(bytes)).ok_or(Undecoded::Unreadable)),
         Err((_, why)) => Err(Err(why)),
@@ -781,7 +788,7 @@ fn counted(pm: Result<vello_cpu::Pixmap, Undecoded>) -> Result<vello_cpu::Pixmap
 /// image past the decode allowance is decoded straight at `w`×`h` when that is no larger on either
 /// side and fits the allowance, otherwise at [`reduced_size`].
 pub fn decode_pixmap_fit(bytes: &[u8], w: u16, h: u16) -> Option<vello_cpu::Pixmap> {
-    let img = match decode_or_reduction(bytes) {
+    let img = match decode_or_reduction(bytes, Some((w, h))) {
         Ok(img) => img,
         Err(r) => {
             return counted(r.and_then(|mut r| {
@@ -794,12 +801,12 @@ pub fn decode_pixmap_fit(bytes: &[u8], w: u16, h: u16) -> Option<vello_cpu::Pixm
             .ok();
         }
     };
-    let img = if img.width() > w as u32 || img.height() > h as u32 {
+    let img = if larger_than((img.width(), img.height()), (w, h)) {
         resized(img, w as u32, h as u32, Resample::Filter(image::imageops::FilterType::Triangle))
     } else {
         img
     };
-    image_pixmap(&img)
+    image_pixmap(img)
 }
 
 /// Count `n` images that couldn't be decoded on this thread ([`decode_failures`]).
@@ -1027,43 +1034,63 @@ impl DrawMark {
     }
 }
 
-/// An RGBA image as a premultiplied pixmap.
+/// An RGBA image as a premultiplied pixmap, in the buffer the image held.
 fn pixmap_of(img: image::RgbaImage) -> Option<vello_cpu::Pixmap> {
     #[cfg(test)]
     RGBA_COPIES.with(|n| n.set(n.get() + 1));
-    premultiplied(&img, |p| p.0)
+    let (w, h) = pixmap_sides(img.width(), img.height())?;
+    let mut data = img.into_raw();
+    // An image's buffer may be longer than its pixels, and a pixmap's may not.
+    data.truncate(usize::from(w) * usize::from(h) * 4);
+    data.shrink_to_fit();
+    for p in data.as_chunks_mut::<4>().0 {
+        *p = premultiply(*p);
+    }
+    let pixels = bytemuck::allocation::try_cast_vec(data).unwrap_or_else(|(_, data)| bytemuck::cast_slice(&data).to_vec());
+    Some(vello_cpu::Pixmap::from_parts(pixels, w, h))
 }
 
-/// `img`'s pixels, premultiplied, with `rgba` giving the straight colour of one.
+/// The sides of a pixmap of `w` × `h` pixels, or `None` without pixels or with a side too long.
+fn pixmap_sides(w: u32, h: u32) -> Option<(u16, u16)> {
+    let (w, h) = (u16::try_from(w).ok()?, u16::try_from(h).ok()?);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// Straight color `rgba`, premultiplied.
+fn premultiply([r, g, b, a]: [u8; 4]) -> [u8; 4] {
+    let m = |c: u8| ((u16::from(c) * u16::from(a) + 127) / 255) as u8;
+    [m(r), m(g), m(b), a]
+}
+
+/// `img`'s pixels, premultiplied, with `rgba` giving the straight color of one.
 fn premultiplied<P: image::Pixel>(img: &image::ImageBuffer<P, Vec<P::Subpixel>>, rgba: impl Fn(&P) -> [u8; 4]) -> Option<vello_cpu::Pixmap> {
-    let (w, h) = (u16::try_from(img.width()).ok()?, u16::try_from(img.height()).ok()?);
-    if w == 0 || h == 0 {
-        return None;
-    }
-    let data = img
-        .pixels()
-        .map(|p| {
-            let [r, g, b, a] = rgba(p);
-            let m = |c: u8| ((u16::from(c) * u16::from(a) + 127) / 255) as u8;
-            vello_cpu::color::PremulRgba8 { r: m(r), g: m(g), b: m(b), a }
-        })
-        .collect();
+    let (w, h) = pixmap_sides(img.width(), img.height())?;
+    let data = img.pixels().map(|p| vello_cpu::color::PremulRgba8::from_u8_array(premultiply(rgba(p)))).collect();
     Some(vello_cpu::Pixmap::from_parts(data, w, h))
 }
 
-/// `img` as a pixmap. An 8-bit gray image goes straight to its pixels: `to_rgba8` takes gray to RGBA
+/// `img` as a pixmap: an 8-bit RGBA image in its own buffer, and any other beside its samples
+/// ([`pixmap_fits`]). An 8-bit gray image goes straight to its pixels: `into_rgba8` takes gray to RGBA
 /// through floating point, which takes longer than decoding a large scan or image mask.
-fn image_pixmap(img: &image::DynamicImage) -> Option<vello_cpu::Pixmap> {
+fn image_pixmap(img: image::DynamicImage) -> Option<vello_cpu::Pixmap> {
     match img {
-        image::DynamicImage::ImageLuma8(img) => premultiplied(img, |&image::Luma([v])| [v, v, v, u8::MAX]),
-        image::DynamicImage::ImageLumaA8(img) => premultiplied(img, |&image::LumaA([v, a])| [v, v, v, a]),
-        img => pixmap_of(img.to_rgba8()),
+        image::DynamicImage::ImageLuma8(img) => premultiplied(&img, |&image::Luma([v])| [v, v, v, u8::MAX]),
+        image::DynamicImage::ImageLumaA8(img) => premultiplied(&img, |&image::LumaA([v, a])| [v, v, v, a]),
+        img => pixmap_of(img.into_rgba8()),
     }
 }
 
 /// Decoded image `img` as [`decode_pixmap_or_why`] makes it a pixmap.
 pub(crate) fn decoded_pixmap(img: image::DynamicImage) -> Option<vello_cpu::Pixmap> {
-    image_pixmap(&fit_pixmap(img))
+    image_pixmap(fit_pixmap(img))
+}
+
+/// Whether decoded image `img` and the pixmap [`decoded_pixmap`] makes of it fit beside the images
+/// paints hold ([`fits_beside_pinned`]): 8-bit RGBA becomes the pixmap in its own buffer.
+pub(crate) fn pixmap_fits(img: &image::DynamicImage) -> bool {
+    let rgba = (u64::from(img.width()) * u64::from(img.height())).saturating_mul(4);
+    let samples = if matches!(img, image::DynamicImage::ImageRgba8(_)) { 0 } else { img.as_bytes().len() as u64 };
+    fits_beside_pinned(samples.saturating_add(rgba))
 }
 
 /// The substitution highlights' pink: Preferences › Highlight Substituted Fonts and Highlight
@@ -1214,7 +1241,7 @@ mod tests {
         let shown = crate::ink::cmyk_pixmap(&over, &lut.unwrap(), 0).unwrap().unwrap();
         let rgb = with_decode_room(u64::MAX, || decode_pixmap(&over.bytes)).unwrap();
         assert_ne!(rgb.data(), shown.data(), "plain TIFF decode must differ from the display table");
-        let (drawn, failed) = vectorcraft_doc::with_max_raster_alloc(100 * 8 - 1, || draw(&over, 100 * 4));
+        let (drawn, failed) = vectorcraft_doc::with_max_raster_alloc(100 * 8 - 1, || draw(&over, 100 * 8));
         assert_eq!(drawn.as_ref().map(|pm| (pm.width(), pm.height())), Some((100, 1)), "read as other images are");
         assert_ne!(drawn.unwrap().data(), shown.data(), "drawn without the display table");
         assert!(!failed.any());
@@ -1256,21 +1283,64 @@ mod tests {
         assert!(again(400 * 8).unwrap().is_some());
     }
 
-    /// An image counts as its decoded samples when they take more than its RGBA: 8 bytes a pixel at
-    /// 16 bits a sample. Without room for them it isn't noted as one that can't be read.
+    /// An image needs room for its decoded samples and the RGBA made of them: 12 bytes a pixel in
+    /// 16-bit RGBA, 7 in 8-bit RGB and 5 in gray. Without that room it isn't noted as one that can't be
+    /// read. Shrunk to a smaller size first, an opaque image needs no RGBA at its own size.
     #[test]
-    fn a_sixteen_bit_image_needs_room_for_its_samples() {
+    fn an_image_needs_room_for_its_samples_and_the_pixels_made_of_them() {
         use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, encode};
         for format in [Format::Png, Format::Tiff] {
             let file = |image: Image| encode(&image, format, &EncodeOptions::default()).unwrap();
             let deep = file(Image::from_u16(100, 1, ChannelLayout::Rgba, &[11_263, 53_721, 29_119, 65_535].repeat(100)).unwrap());
+            let rgb = file(Image::from_raw(100, 1, ChannelLayout::Rgb, SampleType::U8, [97, 203, 44].repeat(100)).unwrap());
             let gray = file(Image::from_raw(100, 1, ChannelLayout::Gray, SampleType::U8, vec![97; 100]).unwrap());
-            for (bytes, needed) in [(&deep, 100 * 8), (&gray, 100 * 4)] {
+            for (bytes, needed) in [(&deep, 100 * 12), (&rgb, 100 * 7), (&gray, 100 * 5)] {
                 let read = |room| with_decode_room(room, || decode_pixmap_or_why(bytes));
                 assert_eq!(read(needed - 1).err(), Some(Undecoded::NoRoom), "{format:?}, {needed} bytes");
                 assert!(read(needed).is_ok(), "{format:?}, {needed} bytes");
             }
+            let fit = |room, w| with_decode_room(room, || decode_pixmap_fit(&rgb, w, 1)).map(|pm| pm.width());
+            assert_eq!([fit(100 * 4 - 1, 50), fit(100 * 4, 50)], [None, Some(50)], "{format:?}, shrunk");
+            assert_eq!([fit(100 * 7 - 1, 100), fit(100 * 7, 100)], [None, Some(100)], "{format:?}, at its own size");
         }
+    }
+
+    /// Pixels decoded elsewhere are kept only while they and the RGBA made of them fit.
+    #[test]
+    fn decoded_pixels_are_kept_with_room_for_the_rgba_made_of_them() {
+        let rgb = image::RgbImage::from_pixel(50, 2, image::Rgb([12, 188, 73]));
+        let mut png = vec![];
+        rgb.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let blob = ImageBlob::new("image/png", png);
+        let keep = |img: image::DynamicImage, room| with_decode_room(room, || crate::images::keep_decoded_image(&blob, img));
+        assert!(!keep(rgb.clone().into(), 100 * 7 - 1));
+        assert!(!crate::images::image_cached(&blob));
+        assert!(pixmap_room(&rgb.clone().into(), 100 * 7) && !pixmap_room(&rgb.clone().into(), 100 * 7 - 1));
+        let rgba = image::DynamicImage::ImageRgba8(image::DynamicImage::from(rgb.clone()).to_rgba8());
+        assert!(pixmap_room(&rgba, 100 * 4) && !pixmap_room(&rgba, 100 * 4 - 1), "in its own buffer");
+        assert!(keep(rgb.into(), 100 * 7));
+    }
+
+    /// [`pixmap_fits`] with room for `room` bytes.
+    fn pixmap_room(img: &image::DynamicImage, room: u64) -> bool {
+        with_decode_room(room, || pixmap_fits(img))
+    }
+
+    /// 8-bit RGBA pixels are premultiplied in the buffer they were decoded to, and spare bytes past the
+    /// last pixel are left out.
+    #[test]
+    fn an_rgba_image_becomes_a_pixmap_in_its_own_buffer() {
+        let samples = [[200, 100, 50, 255], [200, 100, 50, 128], [200, 100, 50, 0]].concat();
+        let want = [[200, 100, 50, 255], [100, 50, 25, 128], [0, 0, 0, 0]];
+        let img = image::RgbaImage::from_raw(3, 1, samples.clone()).unwrap();
+        let buffer = img.as_raw().as_ptr().addr();
+        let pm = decoded_pixmap(img.into()).unwrap();
+        assert_eq!(pm.data().as_ptr().addr(), buffer, "no copy");
+        assert_eq!(pm.data().iter().map(|p| p.to_u8_array()).collect::<Vec<_>>(), want);
+
+        let longer = image::RgbaImage::from_raw(3, 1, [samples, vec![9; 5]].concat()).unwrap();
+        let pm = decoded_pixmap(longer.into()).unwrap();
+        assert_eq!(pm.data().iter().map(|p| p.to_u8_array()).collect::<Vec<_>>(), want);
     }
 
     /// An image is refused during the draw of a raster, and there is room again before the draw is
@@ -1505,9 +1575,9 @@ mod tests {
     }
 
     /// The renderer's decoding through craft-image-codecs gives the pixels the image crate gave it
-    /// (#778): the same layout and samples for PNGs of each color type and depth, GIF, WebP, TIFF and
-    /// BMP, and JPEG samples within two steps (the two decoders' IDCTs round differently). The EXIF
-    /// orientation is left to the caller, as before.
+    /// (#778), at 8 bits a sample: the same channels and samples for PNGs of each color type and depth,
+    /// GIF, WebP, TIFF and BMP, and JPEG samples within two steps (the two decoders' IDCTs round
+    /// differently). The EXIF orientation is left to the caller, as before.
     #[test]
     fn decoded_pixels_are_those_the_image_crate_gave() {
         use image::{DynamicImage as D, ImageFormat as F};
@@ -1560,14 +1630,16 @@ mod tests {
         assert!(files.len() > 20, "{}", files.len());
         for (what, bytes) in &files {
             let want = image::load_from_memory(bytes).unwrap();
-            let got = decode_in_room(bytes).map_err(|(e, _)| e).unwrap();
+            let got = decode_within_allowance(bytes).unwrap();
             let jpeg = what.starts_with("Jpeg");
+            let channels = |img: &D| (img.color().has_color(), img.color().has_alpha());
             if !jpeg {
-                assert_eq!(got.color(), want.color(), "{what}");
+                assert_eq!(channels(&got), channels(&want), "{what}");
             }
-            let (g, w) = (got.to_rgba16(), want.to_rgba16());
+            assert_eq!(got.color().bytes_per_pixel(), got.color().channel_count(), "{what}: 8 bits a sample");
+            let (g, w) = (got.to_rgba8(), want.to_rgba8());
             assert_eq!(g.dimensions(), w.dimensions(), "{what}");
-            let tolerance = if jpeg { 2 * 257 } else { 0 };
+            let tolerance = if jpeg { 2 } else { 0 };
             let worst = g.as_raw().iter().zip(w.as_raw()).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
             assert!(worst <= tolerance, "{what}: samples {worst} apart");
             // Read past the allowance at reduced size, the same image is read whole first.
