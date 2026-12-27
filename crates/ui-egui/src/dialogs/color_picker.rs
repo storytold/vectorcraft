@@ -643,7 +643,7 @@ fn drawn_in_print(
             SwatchPreview::Raster => *mapped.get_or_init(|| raster_background_preview(&profiles, *shown)),
             SwatchPreview::Picker | SwatchPreview::Recolor => *mapped.get_or_init(|| {
                 #[cfg(test)]
-                crate::panels::color::GAMUT_MAPS.set(crate::panels::color::GAMUT_MAPS.get() + 1);
+                vectorcraft_ui_dialogs::panels::color::GAMUT_MAPS.set(vectorcraft_ui_dialogs::panels::color::GAMUT_MAPS.get() + 1);
                 gamut.nearest(*shown).unwrap_or(*shown)
             }),
         })

@@ -1,4 +1,5 @@
 use std::sync::{Arc, Mutex, PoisonError};
+pub(crate) use vectorcraft_ui_dialogs::io::export::{PictureExport, file_url};
 
 use vectorcraft_engine::cmd::MeshExport;
 use vectorcraft_engine::cmd::documentfonts::DocumentFonts;
@@ -737,22 +738,6 @@ pub fn export_pdf(app: &mut VectorcraftApp, mut params: Value) -> Result<Value, 
     }
 }
 
-/// `path` as an absolute `file://` URL for the system opener (bytes other than letters, digits and
-/// `/-._~:` percent-encoded).
-pub(crate) fn file_url(path: &str) -> String {
-    let abs = std::path::absolute(path).map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned());
-    let abs = abs.replace('\\', "/");
-    let mut url = String::from(if abs.starts_with('/') { "file://" } else { "file:///" });
-    for b in abs.bytes() {
-        if b.is_ascii_alphanumeric() || b"/-._~:".contains(&b) {
-            url.push(char::from(b));
-        } else {
-            url.push_str(&format!("%{b:02X}"));
-        }
-    }
-    url
-}
-
 /// File → Show in Folder: the document's file in the system file manager.
 pub fn reveal(app: &mut VectorcraftApp) -> Result<Value, String> {
     let path = app.session.active().and_then(|d| d.path.clone()).ok_or("the document has never been saved")?;
@@ -1244,10 +1229,6 @@ fn report_exported(app: &mut VectorcraftApp, r: Value, folder: &str, hidden: Opt
     }
     Ok(r)
 }
-
-/// The picture half of an asset export: the command that writes it (`assets.export` or `document.exportForScreens`)
-/// and its params.
-pub(crate) type PictureExport = (&'static str, Value);
 
 /// Puts `notes` before the warnings of the reply `r`.
 fn prepend_notes(r: &mut Value, mut notes: Vec<String>) {

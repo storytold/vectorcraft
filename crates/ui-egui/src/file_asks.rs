@@ -4,6 +4,7 @@
 // PLAN: this crate needs `craft-host` and `craft-dialogs` in its Cargo.toml (hub-w1 owns the manifest).
 
 use std::path::PathBuf;
+pub(crate) use vectorcraft_ui_dialogs::file_asks::{Owner, open_params};
 
 #[cfg(not(target_arch = "wasm32"))]
 use craft::dialogs::ui::UnavailableWords;
@@ -14,7 +15,7 @@ use craft::ui::patterns::form_dialogs::HostedParamDialog;
 #[cfg(not(target_arch = "wasm32"))]
 use craft::ui::runtime::env::Env;
 use craft::ui::runtime::requests::PathRequest;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use vectorcraft_engine::file_access::ScopeHandle;
 
 use crate::VectorcraftApp;
@@ -25,19 +26,6 @@ type Then = Box<dyn FnOnce(&mut VectorcraftApp, Picked) -> Result<Value, String>
 type PickGuard = Box<dyn FnOnce(&VectorcraftApp) -> bool>;
 /// What proceeding past a replace question runs.
 type Proceed = Box<dyn FnOnce(&mut VectorcraftApp) -> Result<Value, String>>;
-
-/// Whose answer a continuation is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Owner {
-    /// The active document when asked, made active before the continuation runs. Closing or
-    /// reverting it retires the request.
-    Document,
-    /// As [`Owner::Document`] while the file dialog is open, for a file whose bytes were made before it opened:
-    /// what a replace question allows after that goes on whatever is open.
-    MadeFile,
-    /// Acts on no document (an app preference, a library, a shortcut set): it goes on whatever is open.
-    Free,
-}
 
 /// A pick asked for and not yet answered.
 struct Waiting {
@@ -334,24 +322,6 @@ pub(crate) fn filters_in(lang: crate::i18n::Lang, list: &[(&str, &[&str])]) -> V
 /// The name a picker shows for the file type labeled `name` in `lang`.
 pub(crate) fn filter_name(lang: crate::i18n::Lang, name: &str) -> &str {
     crate::i18n::tr_ctx(lang, "file-filter", name)
-}
-
-/// The first file of an Open answer as the params of an open command: `path`, or the bytes with the
-/// `name` the browser gave. `None` for any other answer.
-pub(crate) fn open_params(picked: &Picked) -> Option<Map<String, Value>> {
-    let mut params = Map::new();
-    match picked {
-        Picked::Paths(paths) => {
-            params.insert("path".into(), json!(paths.first()?.to_string_lossy()));
-        }
-        Picked::Contents(files) => {
-            let (name, bytes) = files.first()?;
-            params.insert("name".into(), json!(name));
-            params.insert("dataBase64".into(), json!(vectorcraft_svg::base64_encode(bytes)));
-        }
-        _ => return None,
-    }
-    Some(params)
 }
 
 /// The English text of [`reverted`].

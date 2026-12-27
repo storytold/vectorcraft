@@ -20,7 +20,7 @@ bundled-fonts = ["vectorcraft-engine/bundled-fonts"]
 interface-fonts = []
 # The harness of the interface's tests (`src/testing.rs`), for the `vectorcraft-ui-egui-tests` crates.
 # Only dev-dependencies turn it on (enforced by `cargo xtask layers`), so no shipped app has it.
-testing = ["craft/ui-testing", "vectorcraft-text/test-fonts", "vectorcraft-plugins/test-steady"]
+testing = ["craft/ui-testing", "vectorcraft-text/test-fonts", "vectorcraft-plugins/test-steady", "vectorcraft-ui-dialogs/testing"]
 
 [dependencies]
 craft = { workspace = true, features = [
@@ -163,6 +163,8 @@ vectorcraft-tools = { workspace = true, features = ["testing"] }
 # A variable font built in code (no font file is committed).
 vectorcraft-text = { workspace = true, features = ["test-fonts"] }
 vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
+# The counters and readers of the dialogs that moved there.
+vectorcraft-ui-dialogs = { workspace = true, features = ["testing"] }
 wat = { workspace = true }
 # Compresses bad catalogs for the i18n unpacking tests.
 brotli = { version = "9", default-features = false, features = ["std"] }

@@ -17,6 +17,7 @@ use craft_geom::{Rect, Size};
 use egui::Ui;
 use serde_json::json;
 use vectorcraft_doc::CanvasKind;
+pub(crate) use vectorcraft_ui_dialogs::canvas::canvas_id;
 
 use crate::VectorcraftApp;
 use crate::doc_windows::{self, Win};
@@ -119,11 +120,6 @@ const ARROWS: NudgeMods = {
     }
     arrows
 };
-
-/// The id `Canvas::new("Document")` gets for a body of `win`.
-pub(crate) fn canvas_id(win: Win) -> egui::Id {
-    egui::Id::unique("Document").with(win)
-}
 
 /// Paint the current window's document canvas, or the Home screen, or an empty window.
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {

@@ -8,6 +8,7 @@
 use craft::ui::dialog::DialogId;
 use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, ParamResult};
 use serde_json::Value;
+pub(crate) use vectorcraft_ui_dialogs::export_host::Export;
 
 use super::host::{self, HeldOptions};
 use super::{dxf_options, eps_options, export_as, hpgl_options, office_export, png_options, save_options, svg_options, text_export};
@@ -16,51 +17,6 @@ use crate::VectorcraftApp;
 /// What runs once the dialog that confirmed has closed. It has no reply to give: its failure goes to the status
 /// line, and a command that returns a value calls the step itself.
 pub(crate) type After = Option<Box<dyn FnOnce(&mut VectorcraftApp) -> Result<Value, String>>>;
-
-/// Which export dialog a record is.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Export {
-    /// Export As.
-    As {
-        /// The drawing and content generation whose export the dialog configures, when one was open.
-        document: Option<(u64, u64)>,
-    },
-    /// The options of the raster format `format`.
-    Raster {
-        /// The format's id.
-        format: &'static str,
-    },
-    /// SVG Options, for Export As, Save As or Save a Copy.
-    Svg {
-        /// What OK does.
-        mode: svg_options::Mode,
-        /// The name Save counted up from, when this dialog continues a suggested web save.
-        suggested_from: Option<String>,
-    },
-    /// EPS Options.
-    Eps,
-    /// Custom Transparency Flattener Options, over EPS Options.
-    EpsCustom {
-        /// The EPS Options dialog it edits.
-        parent: DialogId,
-    },
-    /// DXF Options.
-    Dxf,
-    /// HP-GL Options, for the document `doc`.
-    Hpgl {
-        /// The uid of the document the pens are read from.
-        doc: u64,
-    },
-    /// Save for Office Documents.
-    Office,
-    /// Text Export Options.
-    Text { source: Option<text_export::SelectionSource> },
-    /// The options a save or open asks for before it goes on, for `action`.
-    Save {
-        /// The action the options belong to.
-        action: String,
-    },
-}
 
 /// One open export dialog.
 pub(crate) struct Open {

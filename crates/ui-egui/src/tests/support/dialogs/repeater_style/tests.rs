@@ -21,7 +21,7 @@ fn dialog() -> Panel {
         }
         crate::dialogs::host::pump(app, ui.ctx());
     });
-    open(&mut panel.app()).unwrap();
+    open(&mut *panel.app()).unwrap();
     panel.frame();
     panel.frame();
     panel
