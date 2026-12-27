@@ -61,7 +61,8 @@ fn the_art_outside_the_mask_of_an_isolated_clip_group_shows_dimmed() {
     let (off, on) = (draw(&d, Affine::IDENTITY, group, false), draw(&d, Affine::IDENTITY, group, true));
     let (left, right, empty, inside) = ((10, 50), (90, 50), (10, 5), (50, 50));
     assert_eq!(alphas(&off, [left, right]), [0, 0], "off: hidden");
-    assert!(alphas(&on, [left, right]).iter().all(|a| near(*a, 0.6 * ISOLATION_DIM)), "on: {:?}", alphas(&on, [left, right]));
+    let [at_left, at_right] = alphas(&on, [left, right]);
+    assert!(near(at_left, 0.6 * ISOLATION_DIM) && near(at_right, 0.6 * ISOLATION_DIM), "on: {at_left}, {at_right}");
     assert_eq!(alphas(&on, [empty]), [0], "no art there");
     assert_eq!(on.pixel(inside.0, inside.1), off.pixel(inside.0, inside.1), "inside the mask the art draws once");
     assert_ne!(on.pixel(50, 10), off.pixel(50, 10), "the outline of the mask, above the art");
