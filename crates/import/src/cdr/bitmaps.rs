@@ -145,9 +145,6 @@ fn raster(r: &Raster, colors: MonoColors) -> Result<RasterImage> {
     let n = count as usize;
     let alpha = match &r.alpha {
         Some(a) if a.len() != n => return Err(err("the bitmap's transparency doesn't match its size")),
-        // An all-255 alpha channel hides nothing: treating it as absent keeps an opaque CMYK
-        // bitmap's inks instead of converting it to sRGB only because the record exists.
-        Some(a) if a.iter().all(|&v| v == 255) => None,
         a => a.as_deref(),
     };
     let samples = |per: usize, len: usize| if len == n * per { Ok(()) } else { Err(err("the bitmap's pixels don't match its size")) };
@@ -277,16 +274,6 @@ mod tests {
         let inks = img.blob.cmyk().unwrap();
         assert_eq!((inks.width, inks.height), (64, 64));
         assert!(inks.data.as_chunks::<4>().0.iter().all(|c| *c == [10, 20, 30, 40]));
-    }
-
-    /// An alpha record of only 255 is opaque and does not force an opaque CMYK bitmap to sRGB.
-    #[test]
-    fn opaque_alpha_record_keeps_cmyk_inks() {
-        let r = raster_of(Pixels::Cmyk(vec![10, 20, 30, 40, 50, 60, 70, 80]), Some(vec![255, 255]));
-        let img = raster(&r, [None, None]).unwrap();
-        assert_eq!(img.blob.mime, "image/tiff");
-        let inks = img.blob.cmyk().unwrap();
-        assert_eq!(inks.data, vec![10, 20, 30, 40, 50, 60, 70, 80]);
     }
 
     /// With transparency, CMYK pixels become sRGB that keeps their alpha; no ink is white.
