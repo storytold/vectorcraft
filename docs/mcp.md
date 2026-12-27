@@ -14446,7 +14446,8 @@ behind a solid fill takes no part in the mix. Outline draws its edges as hairlin
 `afterPaint` (true or false, false when it is missing) applies a Pathfinder effect after the group's fills and strokes, as
 a `.ai` file can hold it. Add, Intersect and Exclude then draw nothing. Subtract and Minus Back leave the members as they
 are. Crop leaves the front object without its stroke, or what it crops when that object has no fill. The other
-operations ignore it. The group's own fills and strokes still paint over what the operation leaves.
+operations ignore it. The group's own fills and strokes still paint: those above its Contents row over what the operation
+leaves, and those below it behind that.
 
 On type, a Pathfinder effect combines the letters, with the underlines and strikethroughs, each in the paint of its
 run: the canvas, exports, `effect.expandAppearance` and `type.createOutlines` have the shapes it leaves, and the type

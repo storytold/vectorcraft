@@ -396,6 +396,18 @@ fn crop_after_the_paint_leaves_the_runs_of_the_type_in_front() {
     assert_eq!(colors, [Some(green), Some(blue)]);
 }
 
+/// After the paint, Crop on a filled compound shape leaves its whole area, for the shape's own fill to
+/// paint.
+#[test]
+fn crop_after_the_paint_leaves_the_area_of_a_filled_compound_shape() {
+    let mut g = compound_shape(ShapeMode::Add);
+    let whole = po::area(&compound_shape_area(None, &g, None).unwrap(), FillRule::NonZero).abs();
+    g.appearance.effects.push(effect("pathfinder.crop", serde_json::json!({"afterPaint": true})));
+    let out = pathfinder_children(None, &g, None).unwrap();
+    assert_eq!(out.len(), 1, "{out:#?}");
+    assert!((area(&out[0]) - whole).abs() < 0.01 && out[0].appearance.items.is_empty(), "{out:#?}");
+}
+
 /// Soft Mix and Hard Mix mix the top fill that paints: a hidden fill above it adds no color.
 #[test]
 fn mixes_skip_a_hidden_fill() {
