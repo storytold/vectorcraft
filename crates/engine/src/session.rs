@@ -19,8 +19,8 @@ mod undo;
 
 pub(crate) use documents::{each_text_in, each_text_where, has_text_where, text_trees_mut};
 pub(crate) use edit::{
-    DragNumbers, Edit, EditValidation, TextAffinity, committed_matrix_transform, drag_numbers, finish_snap_candidate, pressed_art_renumbered,
-    previews_copy, settle,
+    DragNumbers, Edit, EditValidation, TextAffinity, committed_matrix_transform, drag_numbers, finish_snap_candidate, moved_whole,
+    pressed_art_renumbered, previews_copy, settle,
 };
 #[cfg(test)]
 pub(crate) use edit::{previews_run, snap_candidate_refreshes};

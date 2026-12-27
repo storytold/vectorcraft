@@ -437,7 +437,7 @@ pub trait Tool: Send {
     /// blend it just made.
     fn history_moved(&mut self) {}
     /// The meshes and envelopes whose points the drag under way names by index, from its press on.
-    /// The session ends the drag when a command from outside the tool adds or removes their lines.
+    /// Points that only move along with the selection count once the drag has begun. The session ends the drag when a command from outside the tool adds or removes their lines.
     fn dragged_meshes(&self) -> Vec<NodeId> {
         vec![]
     }

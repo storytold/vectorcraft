@@ -566,6 +566,36 @@ fn a_move_of_the_blend_keeps_the_drag_of_its_spine_segment() {
     assert_eq!(s.doc().unwrap().history.undo.len(), depth + 2);
 }
 
+/// A `document.patch` that moves the whole blend keeps the numbers of its spine too, so the drag beneath which it
+/// applies goes on.
+#[test]
+fn a_patch_that_moves_the_blend_keeps_the_drag_of_its_spine_segment() {
+    use vectorcraft_tools::PointerKind;
+
+    let mut s = session();
+    s.prefs.real_time_drawing = false;
+    let g = curved_blend(&mut s, "directSelection");
+    let at = on_second_segment(&s, g);
+    s.execute("object.move", &json!({"ids": [g.0], "dx": 0, "dy": 50})).unwrap();
+    let lower = node(&s, g);
+    s.execute("edit.undo", &json!({})).unwrap();
+    let numbering = spec(&s, g).spine_numbering;
+    let depth = s.doc().unwrap().history.undo.len();
+    point_below(&mut s, PointerKind::Down, at, 0.0);
+    point_below(&mut s, PointerKind::Drag, at, 10.0);
+    let base = s.execute("document.inspect", &json!({})).unwrap();
+    let patch = json!({"uid": base["uid"], "revision": base["revision"], "identity": base["identity"], "replace": [lower]});
+    s.execute("document.patch", &patch).unwrap();
+    assert!((on_second_segment(&s, g).y - at.y - 50.0).abs() < 1e-6, "the patch moved the spine");
+    assert!(spec(&s, g).spine_numbering.is(numbering), "the points keep their numbers");
+    assert!(s.doc().unwrap().interaction.is_some(), "the drag goes on");
+    point_below(&mut s, PointerKind::Drag, at, 20.0);
+    point_below(&mut s, PointerKind::Up, at, 20.0);
+    let landed = on_second_segment(&s, g);
+    assert!(landed.y > at.y + 60.0, "moved by the patch and by the drag: {landed:?}");
+    assert_eq!(s.doc().unwrap().history.undo.len(), depth + 1);
+}
+
 /// The first drag of a point on a spine from Replace Spine gives the key object on it a point of its own. Undo during
 /// that drag takes the drag back, and the rest of the drag edits nothing and leaves no point picked.
 #[test]

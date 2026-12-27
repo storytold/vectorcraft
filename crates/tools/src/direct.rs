@@ -2042,8 +2042,9 @@ impl Tool for DirectSelectionTool {
     }
     fn dragged_meshes(&self) -> Vec<NodeId> {
         let mut meshes = self.mesh.dragged_meshes();
-        if matches!(self.state, State::MoveAnchors { .. } | State::MoveObject { .. }) {
-            meshes.extend(self.mesh.picked_meshes());
+        // Points picked on a mesh that is not selected stay where they are.
+        if matches!(self.state, State::MoveAnchors { began: true, .. } | State::MoveObject { began: true, .. }) {
+            meshes.extend(self.moving_points.iter().filter_map(|m| m["id"].as_u64()).map(NodeId));
         }
         meshes
     }
