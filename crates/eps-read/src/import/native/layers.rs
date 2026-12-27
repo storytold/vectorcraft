@@ -535,10 +535,10 @@ pub fn layered_ai_with_mismatch(
 
 /// Where the layers of a `.ai` whose own can't be used come from, at the end of its [`LAYERS_UNREAD`]
 /// note.
-const FROM_PDF_PART: &str = "they come from its PDF part";
+pub(crate) const FROM_PDF_PART: &str = "they come from its PDF part";
 
 /// The end of that note when the PDF part's art is on the layers of the editing data ([`put_on_layers`]).
-const HOLD_PAGE_ART: &str = "they hold the art of its PDF part";
+pub(crate) const HOLD_PAGE_ART: &str = "they hold the art of its PDF part";
 
 /// What follows [`HOLD_PAGE_ART`] when a layer that the PDF part doesn't draw had art.
 const LEFT_EMPTY: &str = ", and the layers that part doesn't draw come in empty";

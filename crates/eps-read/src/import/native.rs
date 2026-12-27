@@ -70,6 +70,8 @@ pub use layers::{
     ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts, ai_named_artboard, ai_opened_artboard, ai_opened_artboard_decoded,
     decode_ai_private, layered_ai, layered_ai_from, layered_ai_with_mismatch, put_back_on_layers,
 };
+#[cfg(test)]
+pub(crate) use layers::{FROM_PDF_PART, HOLD_PAGE_ART};
 pub(super) use layers::{layered, on_header_artboard, program_alone};
 #[cfg(test)]
 pub(crate) use page_pictures::PICTURE_PIXELS;
