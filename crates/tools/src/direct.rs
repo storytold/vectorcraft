@@ -2394,20 +2394,9 @@ impl Tool for DirectSelectionTool {
                     self.frame.clear();
                     return self.press_type_area(cx, id, vec![(id, anchors)], p, ev.mods.shift);
                 }
-                // A curved segment of a selected blend's spine reshapes, as a path's does, and a
-                // straight one moves.
-                match spine_segment_drag(cx, p, ev.mods, held, &more, || hit_test(cx.doc, p, cx.selection_hit_options())) {
-                    Some(SpineSegmentDrag::Bend { id, seg, t }) => {
-                        self.spine_numbers = SpineNumbers::of(cx.doc, id);
-                        self.state = State::SpineSegment { id, seg, t, start: p, began: false };
-                        return vec![];
-                    }
-                    Some(SpineSegmentDrag::Move { id, anchor, from, with }) => {
-                        self.pick_spine_points(cx, Some((id, anchor)), with);
-                        self.state = State::SpinePoint { id, anchor, from, start: p, began: false };
-                        return vec![];
-                    }
-                    None => {}
+                if let Some(drag) = spine_segment_drag(cx, p, ev.mods, held, &more, || hit_test(cx.doc, p, cx.selection_hit_options())) {
+                    self.press_spine_segment(cx, p, drag);
+                    return vec![];
                 }
                 if let Some(out) = self.guide.press(cx, ev) {
                     self.state = State::Idle;
@@ -2421,16 +2410,8 @@ impl Tool for DirectSelectionTool {
                     self.settle_mesh_points(cx, ev, points, Some(&[id]), &out);
                     return out;
                 }
-                // An unselected object's center point (Show Center) where no art is painted (an
-                // unfilled shape): the press selects the whole object and moves it by the point.
-                // Shift and Alt keep their marquees.
-                if !ev.mods.shift
-                    && !ev.mods.alt
-                    && let Some((id, center)) = unselected_center_at(cx, p, point, true)
-                {
-                    self.state = State::MoveObject { start: p, grab: None, hold: center, edge: false, began: false, deselect: None };
-                    self.frame.clear();
-                    return vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))];
+                if let Some(out) = self.press_unselected_center(cx, ev, p, point) {
+                    return out;
                 }
                 // The spine points picked before stay picked while the marquee is drawn: its
                 // release replaces them (with Shift, toggles them), and Escape keeps them.
@@ -3145,6 +3126,34 @@ impl DirectSelectionTool {
     fn pick_spine_points(&mut self, cx: &ToolContext, focus: Option<(NodeId, usize)>, more: Vec<usize>) {
         self.spine_numbers = focus.and_then(|(id, _)| SpineNumbers::of(cx.doc, id));
         (self.spine, self.spine_more) = (focus, more);
+    }
+
+    /// A press on an unselected object's center point (Show Center) where no art is painted (an
+    /// unfilled shape) selects the whole object and moves it by the point. Shift and Alt keep their
+    /// marquees.
+    fn press_unselected_center(&mut self, cx: &ToolContext, ev: &PointerEvent, p: Point, point: f64) -> Option<Vec<Action>> {
+        if ev.mods.shift || ev.mods.alt {
+            return None;
+        }
+        let (id, center) = unselected_center_at(cx, p, point, true)?;
+        self.state = State::MoveObject { start: p, grab: None, hold: center, edge: false, began: false, deselect: None };
+        self.frame.clear();
+        Some(vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))])
+    }
+
+    /// A press at `p` on a segment of a selected blend's spine: a curved one reshapes, as a path's
+    /// does, and a straight one moves.
+    fn press_spine_segment(&mut self, cx: &ToolContext, p: Point, drag: SpineSegmentDrag) {
+        self.state = match drag {
+            SpineSegmentDrag::Bend { id, seg, t } => {
+                self.spine_numbers = SpineNumbers::of(cx.doc, id);
+                State::SpineSegment { id, seg, t, start: p, began: false }
+            }
+            SpineSegmentDrag::Move { id, anchor, from, with } => {
+                self.pick_spine_points(cx, Some((id, anchor)), with);
+                State::SpinePoint { id, anchor, from, start: p, began: false }
+            }
+        };
     }
 
     /// The blend whose spine the press or drag under way holds by a point, a handle or a segment.
