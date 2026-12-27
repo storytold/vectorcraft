@@ -9216,7 +9216,7 @@ dropped.
 
 ## Recent commands
 
-Help › Search Commands… keeps the last commands, tools, panels and effects picked from it, most recent first: an
+Help › Search Commands… keeps the last commands, tools, panels, panel options and effects picked from it, most recent first: an
 empty search lists them, and so does the Recent Commands list beside the search field. The desktop app saves the ids
 with the UI state, and also how many times each command was picked, which ranks the results.
 `help.clearRecentCommands {}` (Clear Recent Commands) empties the list, the saved ids and the pick counts, and

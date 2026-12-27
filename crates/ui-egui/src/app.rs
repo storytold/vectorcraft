@@ -260,6 +260,7 @@ impl VectorcraftApp {
                 doc_info: None,
                 map_surfaces: None,
                 palette: None,
+                palette_options: None,
             }),
             display_profile: Default::default(),
             perf: Perf::default(),

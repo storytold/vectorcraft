@@ -233,6 +233,7 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     } else {
         None
     };
+    let status_sets = app.ui.status_sets;
     match menu_target(command).or_else(|| clicked_row(app, fired.source, command)) {
         Some((id, params)) => crate::menus::invoke(app, &id, params),
         None => crate::menus::invoke(app, &command.id, shortcut_params(command)),
@@ -243,6 +244,7 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     }
     if picked {
         crate::palette::record_pick(app, command);
+        crate::palette::say_state(app, ctx, command, status_sets);
     }
 }
 
