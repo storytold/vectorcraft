@@ -23,7 +23,9 @@ use super::super::super::{bad, number_or, switch_or, targets};
 use crate::{EngineError, Result, Session};
 
 pub(crate) use vectorcraft_addons::typetools::numbers::apply;
-use vectorcraft_addons::typetools::numbers::{Edit, by_position, note_text_pass, number_spans};
+#[cfg(test)]
+use vectorcraft_addons::typetools::numbers::note_text_pass;
+use vectorcraft_addons::typetools::numbers::{Edit, by_position, number_spans};
 
 /// The command id.
 pub const COMMAND: &str = "addon.type.numbers";
@@ -215,6 +217,7 @@ pub(crate) fn edits(text: &str, spans: Vec<(usize, usize)>, number: &str) -> Vec
 
 /// `text` with `changes` (from the last to the first, as [`edits`] gives them) made.
 pub(crate) fn replaced(text: &str, changes: &[Edit]) -> String {
+    #[cfg(test)]
     note_text_pass();
     let mut out = String::with_capacity(text.len());
     let mut at = 0;

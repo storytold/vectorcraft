@@ -10,7 +10,7 @@ pub const FLAT: f64 = 1e-9;
 
 /// The four corners of `r`, each with the directions its legs run in (inward), the corners that
 /// fall on an earlier one left out.
-pub fn corners(r: Rect) -> Vec<(Point, f64, f64)> {
+fn corners(r: Rect) -> Vec<(Point, f64, f64)> {
     let mut out: Vec<(Point, f64, f64)> = vec![];
     for (x, y, sx, sy) in [(r.x0, r.y0, 1.0, 1.0), (r.x1, r.y0, -1.0, 1.0), (r.x1, r.y1, -1.0, -1.0), (r.x0, r.y1, 1.0, -1.0)] {
         let at = Point::new(x, y);

@@ -90,14 +90,14 @@ fn any_fold_line(d: &Document, roots: &[NodeId], table: &RoleTable) -> bool {
 }
 
 /// The text `n`'s data holds under [`KEY`], if any.
-pub fn stored(n: &Node) -> Option<&str> {
+fn stored(n: &Node) -> Option<&str> {
     n.extras().attrs.as_deref()?.data.iter().find(|(k, _)| k == KEY).map(|(_, v)| v.as_str())
 }
 
 /// `n`'s own fold angle: the number its data holds under [`KEY`], when it is a finite number from
 /// -180 to 180, to the millionth of a degree it folds at ([`kept_angle`]). Anything else reads as
 /// no angle of its own.
-pub fn own_angle(n: &Node) -> Option<f64> {
+pub(crate) fn own_angle(n: &Node) -> Option<f64> {
     stored(n)?.trim().parse::<f64>().ok().filter(|a| a.is_finite() && RANGE.contains(a)).map(kept_angle)
 }
 

@@ -10,7 +10,7 @@ use vectorcraft_tools::addons::trim::plan::Pick;
 const TOLERANCE: f64 = 3.0;
 const MAX_TOLERANCE: f64 = 100.0;
 /// Most points of `points`.
-pub const MAX_POINTS: usize = 100_000;
+const MAX_POINTS: usize = 100_000;
 /// The farthest coordinate the command takes on a standard canvas.
 const MAX_COORD: f64 = 1e7;
 

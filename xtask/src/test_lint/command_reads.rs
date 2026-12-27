@@ -887,6 +887,12 @@ fn leaves(m: &[u8], (from, to): Span, head: &str) -> Vec<(String, String)> {
     let Some(open) = m[from..to].iter().position(|&c| c == b'{').map(|i| from + i) else {
         let item = text(from, to);
         let (path, name) = item.split_once(" as ").unwrap_or((&item, item.rsplit("::").next().unwrap_or_default()));
+        if path.trim() == "self"
+            && let Some(module) = head.strip_suffix("::")
+        {
+            let name = if name.trim() == "self" { module.rsplit("::").next().unwrap_or_default() } else { name.trim() };
+            return vec![(module.to_owned(), name.to_owned())];
+        }
         return vec![(format!("{head}{}", path.trim()), name.trim().to_owned())];
     };
     let Some(close) = matching(m, open) else { return vec![] };
@@ -1128,6 +1134,7 @@ mod tests {
             ("use vectorcraft_addons::arrange::size::set;", "set"),
             ("use vectorcraft_addons::arrange::{color::{self, Color}, size::{Size, set}};", "set"),
             ("use vectorcraft_addons::arrange::size;", "size::set"),
+            ("use vectorcraft_addons::arrange::size::{self};", "size::set"),
             ("", "vectorcraft_addons::arrange::size::set"),
             ("", "use vectorcraft_addons::arrange::size::set; set"),
             ("use vectorcraft_addons::arrange::size::set;\n#[cfg(test)]\nmod tests {\n    use vectorcraft_addons::arrange::color::set;\n}", "set"),

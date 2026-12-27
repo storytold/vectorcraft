@@ -8,7 +8,12 @@ pub use crate::bad;
 
 thread_local! {
     /// Whether the command running on this thread plays a saved step (the engine's `Session::replaying`).
-    pub static SAVED_STEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SAVED_STEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread is playing a saved step.
+pub fn is_reading_saved_step() -> bool {
+    SAVED_STEP.get()
 }
 
 /// Run `f` with [`given`] reading an explicit null as an omitted value when `saved`, as the readers

@@ -66,6 +66,7 @@ pub fn by_position(ids: Vec<(NodeId, Rect)>, rows: bool) -> Vec<NodeId> {
 /// One replacement in a text: its start and end bytes and the number that goes there.
 pub type Edit = (usize, usize, String);
 
+#[cfg(any(test, feature = "test-access"))]
 thread_local! {
     /// How many times Make Numbers Sequence has gone over a type object's text or style runs on this
     /// thread: once to build the text an object would read, and once for each part of the object it
@@ -80,6 +81,7 @@ pub fn text_passes() -> u64 {
 }
 
 /// Counts one pass over a type object's text or style runs.
+#[cfg(any(test, feature = "test-access"))]
 pub fn note_text_pass() {
     TEXT_PASSES.set(TEXT_PASSES.get().saturating_add(1));
 }
@@ -95,6 +97,7 @@ pub fn apply(t: &mut TextObject, changes: &[Edit]) {
         // One change (a whole text), one that adds or removes paragraphs, or text with ruby or
         // inline art, whose spans each replacement moves or drops in turn.
         for (a, b, n) in changes {
+            #[cfg(any(test, feature = "test-access"))]
             note_text_pass();
             t.splice_paras(*a, *b, n);
             edit::replace_range(&mut t.runs, *a, *b, n);
@@ -113,6 +116,7 @@ pub fn apply(t: &mut TextObject, changes: &[Edit]) {
 /// The runs with each range of `changes` replaced by its number in the style of the range's first
 /// character, without a glyph choice, as [`edit::replace_range`] gives it.
 fn replace_runs(runs: &mut Vec<TextRun>, changes: &[Edit]) {
+    #[cfg(any(test, feature = "test-access"))]
     note_text_pass();
     let old = std::mem::take(runs);
     let mut out: Vec<TextRun> = Vec::with_capacity(old.len());

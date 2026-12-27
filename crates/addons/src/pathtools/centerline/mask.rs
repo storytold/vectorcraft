@@ -17,8 +17,8 @@ const FLATNESS: f64 = 0.05;
 /// The crossings and outline pieces that a command has counted.
 #[derive(Default)]
 pub struct Work {
-    pub crossings: usize,
-    pub pieces: usize,
+    pub(super) crossings: usize,
+    pub(super) pieces: usize,
 }
 
 /// A piece of a contour, from its upper end down.

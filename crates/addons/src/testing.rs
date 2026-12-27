@@ -35,6 +35,27 @@ pub mod release {
     }
 }
 
+/// The sample text on a font sheet.
+pub mod font_sheet {
+    use crate::typetools::font_sheet;
+
+    /// The sample text when none is given.
+    pub const DEFAULT_TEXT: &str = font_sheet::DEFAULT_TEXT;
+
+    /// Most characters the sample text has.
+    pub const MAX_CHARS: usize = font_sheet::MAX_CHARS;
+}
+
+/// Set Fold Angle's stored angles.
+pub mod angle {
+    use vectorcraft_doc::Node;
+
+    /// The fold angle stored on `n`, if valid.
+    pub fn own_angle(n: &Node) -> Option<f64> {
+        crate::packaging::angle::own_angle(n)
+    }
+}
+
 /// The geometry of Weed Box and Lines.
 pub mod weed {
     use vectorcraft_doc::{Document, Node};

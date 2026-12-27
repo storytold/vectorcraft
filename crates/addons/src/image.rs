@@ -48,11 +48,11 @@ pub enum Match {
 /// to fade out past that.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
-    pub background: Background,
-    pub contiguous: bool,
-    pub measure: Match,
-    pub tolerance: f64,
-    pub softness: f64,
+    background: Background,
+    contiguous: bool,
+    measure: Match,
+    tolerance: f64,
+    softness: f64,
 }
 
 impl Settings {
@@ -401,7 +401,7 @@ pub fn decode(blob: &ImageBlob, kept: Option<&mut DecodedImages>, cmd: &str) -> 
 
 /// Each pixel's alpha scaled by its level (255 keeps it). Returns how many pixels were made fully
 /// clear, or `None` when no pixel changed.
-pub fn apply(px: &mut Pixels, levels: &[u8]) -> Option<u64> {
+fn apply(px: &mut Pixels, levels: &[u8]) -> Option<u64> {
     let (mut changed, mut cleared) = (false, 0u64);
     match px {
         Pixels::Eight(img) => {

@@ -590,8 +590,8 @@ pub(crate) fn run_checked(s: &mut Session, spec: &CommandSpec, p: &Value) -> Res
 // ---------- param helpers ----------
 
 pub(crate) use vectorcraft_engine_base::params::reading_saved_step;
-use vectorcraft_engine_base::params::{SAVED_STEP, given};
 pub(crate) use vectorcraft_engine_base::params::{bad, f64_req, finite_numbers, hex_with_alpha, number_or, str_param, switch_or, text_param};
+use vectorcraft_engine_base::params::{given, is_reading_saved_step};
 
 /// The values `p` gives for `keys`, as params for another command: a key `p` leaves out stays out,
 /// so the other command takes its default.

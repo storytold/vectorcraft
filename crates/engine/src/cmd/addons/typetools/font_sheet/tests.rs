@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use vectorcraft_addons::typetools::font_sheet::{DEFAULT_TEXT, MAX_CHARS};
+use vectorcraft_addons::testing::font_sheet::{DEFAULT_TEXT, MAX_CHARS};
 use vectorcraft_doc::{Node, NodeId, NodeKind, TextObject};
 use vectorcraft_text::FontDb;
 

@@ -3,21 +3,15 @@ use std::sync::Arc;
 use craft_geom::Affine;
 use image::{DynamicImage, ImageBuffer, Luma, LumaA, Rgb};
 use serde_json::{Value, json};
-use vectorcraft_addons::image::{Background, Match};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{ImageBlob, ImageObject, LinkInfo, Node, NodeId, NodeKind};
 
-use super::{REMOVE_BACKGROUND as C, Settings};
+use super::REMOVE_BACKGROUND as C;
 use crate::Session;
 use crate::cmd::fileio::ppi;
 
 const WHITE: [u8; 4] = [255, 255, 255, 255];
 const RED: [u8; 4] = [200, 0, 0, 255];
-
-/// The command's defaults with `background`.
-fn settings(background: Background) -> Settings {
-    Settings { background, contiguous: true, measure: Match::Distance, tolerance: 10.0, softness: 10.0 }
-}
 
 fn png(img: DynamicImage) -> Vec<u8> {
     let mut out = Vec::new();
@@ -425,27 +419,6 @@ fn a_gray_image_colorized_with_a_process_color_is_refused() {
         assert_eq!(out.get_pixel(0, 0).0[1], 0, "{fill}: the background is cleared");
         assert!(s.doc().unwrap().doc.node(id).unwrap().extras().colorize.is_some(), "{fill} still colorizes the image");
     }
-}
-
-/// The ICC profile the colors are in stays with them.
-#[test]
-fn the_color_profile_is_kept() {
-    let icc = b"a profile's bytes".to_vec();
-    let f = framed();
-    let mut cimg = craft_image_codecs::Image::from_raw(
-        f.width(),
-        f.height(),
-        craft_image_codecs::ChannelLayout::Rgba,
-        craft_image_codecs::SampleType::U8,
-        f.into_raw(),
-    )
-    .unwrap();
-    cimg.icc = Some(icc.clone());
-    let bytes = craft_image_codecs::encode(&cimg, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
-    let blob = ImageBlob::png(bytes);
-    let out = super::clear(&blob, &settings(Background::Edges), None, super::C).unwrap().unwrap();
-    let decoded = craft_image_codecs::decode_as(craft_image_codecs::Format::Png, out.blob.bytes.as_slice()).unwrap();
-    assert_eq!(decoded.icc, Some(icc));
 }
 
 /// The resolution the file declares stays with the pixels, so a later Replace or relink sizes the

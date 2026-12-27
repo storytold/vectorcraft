@@ -7,9 +7,9 @@ use vectorcraft_engine_base::params::bad;
 /// The command.
 pub const COMMAND: &str = "addon.type.fontSheet";
 /// The sample text when none is given.
-pub const DEFAULT_TEXT: &str = "The quick brown fox jumps over the lazy dog";
+pub(crate) const DEFAULT_TEXT: &str = "The quick brown fox jumps over the lazy dog";
 /// Most characters the sample text has.
-pub const MAX_CHARS: usize = 1000;
+pub(crate) const MAX_CHARS: usize = 1000;
 /// Most distinct point sizes in a sheet.
 const MAX_SIZES: usize = 8;
 
@@ -39,7 +39,7 @@ pub fn sample_sizes(p: &Value) -> Result<Vec<f64>> {
     Ok(sizes)
 }
 
-/// The sample text of `p`: one line, not empty, at most [`MAX_CHARS`] characters.
+/// The sample text of `p`: one line, not empty, at most `MAX_CHARS` characters.
 pub fn sample_text(p: &Value) -> Result<String> {
     let text = match p.get("text") {
         None | Some(Value::Null) => return Ok(DEFAULT_TEXT.into()),

@@ -5,7 +5,7 @@ use vectorcraft_doc::{Document, LiveShape, NodeId, NodeKind};
 use vectorcraft_engine_base::params::bad;
 use vectorcraft_engine_base::{EngineError, Result};
 
-/// The command, and its undo step's name.
+/// The command ID.
 pub const C: &str = "addon.pathtools.bridge";
 /// The arcs' radius as a percentage of the smaller circle's radius: the range.
 pub const RADII: (f64, f64) = (1.0, 1000.0);
