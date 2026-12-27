@@ -547,6 +547,7 @@ impl CanvasTool for SessionTool<'_> {
             app.canvas.grab = Some(ev.pos);
             app.canvas.kept_copy = false;
             app.canvas.last_drag = None;
+            app.canvas.drag_out.press(&self.ctx);
         }
         app.canvas.screen_press = if intercepted { None } else { ScreenPress::of(&mut app, pointer, ev, self.view) };
         if app.canvas.screen_press.as_ref().is_some_and(|press| press.held.is_some()) {

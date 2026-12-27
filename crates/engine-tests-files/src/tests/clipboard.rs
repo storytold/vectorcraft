@@ -2747,6 +2747,50 @@ fn artwork_drop_uses_source_ids_hotspot_and_one_target_undo_step() {
     assert_eq!(s.doc().unwrap().selection.objects, ids);
 }
 
+/// The art of a drag into another app is what a Copy of the objects holds, on an artboard and on the pasteboard, also
+/// while another document is active, and the clipboard keeps what it held.
+#[test]
+fn a_drag_clip_holds_what_a_copy_of_the_objects_does() {
+    for x in [10.0, 5000.0] {
+        let mut s = session();
+        let back = rect(&mut s, x, 10.0, 40.0, 40.0);
+        let front = rect(&mut s, x + 20.0, 20.0, 50.0, 40.0);
+        let source = s.doc().unwrap().clone();
+        copy(&mut s, &[front, back]);
+        let copied = s.clipboard.clone();
+        assert_eq!(copied.source_artboard.is_some(), x < 100.0, "x {x}");
+        new_doc(&mut s);
+        let other = rect(&mut s, 0.0, 0.0, 5.0, 5.0);
+        copy(&mut s, &[other]);
+        let held = s.clipboard.clone();
+        let clip = s.drag_clip(source.uid, &[front, back]).unwrap();
+        assert_eq!(clip.nodes, copied.nodes, "x {x}");
+        assert_eq!(clip.source_artboard, copied.source_artboard, "x {x}");
+        assert_eq!(s.clipboard, held);
+        assert_eq!(s.documents()[0].doc, source.doc);
+        assert!(s.drag_clip(source.uid, &[NodeId(u64::MAX)]).is_err(), "no such object");
+        assert!(s.drag_clip(u64::MAX, &[back]).is_err(), "no such document");
+    }
+}
+
+/// A compound path's member that is dragged alone goes as an ordinary path, and all its members as the compound, as
+/// a Copy takes them.
+#[test]
+fn a_drag_clip_takes_the_members_of_a_compound_path_as_a_copy_does() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 10.0, 10.0, 20.0, 20.0), rect(&mut s, 40.0, 10.0, 20.0, 20.0));
+    sel(&mut s, &[a, b]);
+    id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    let uid = s.doc().unwrap().uid;
+    for ids in [vec![a], vec![a, b]] {
+        copy(&mut s, &ids);
+        let clip = s.drag_clip(uid, &ids).unwrap();
+        assert_eq!(clip.nodes, s.clipboard.nodes, "{ids:?}");
+        assert_eq!(clip.nodes.len(), 1, "{ids:?}");
+        assert_eq!(matches!(clip.nodes[0].kind, NodeKind::Compound { .. }), ids.len() == 2, "{ids:?}");
+    }
+}
+
 /// Art dropped in another document is stacked as in its own, each object once, whatever order the ids are in.
 #[test]
 fn artwork_drop_keeps_the_stacking_order_of_the_source() {

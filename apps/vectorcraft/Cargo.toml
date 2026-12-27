@@ -108,6 +108,8 @@ vectorcraft-render = { workspace = true }
 craft = { workspace = true, features = ["tablet-wintab"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Drags of art into other apps (src/mac_drag.rs).
+craft = { workspace = true, features = ["platform-drag-out-system"] }
 objc2 = "0.6"
 # NSPasteboard: the pasteboard's change count, checked around a paste of a picture beside its
 # address (src/clipboard.rs).

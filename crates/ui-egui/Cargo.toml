@@ -41,6 +41,7 @@ craft = { workspace = true, features = [
     "pdf",
     "platform",
     "platform-clipboard",
+    "platform-drag-out",
     "print",
     "quit",
     "settings",
@@ -172,6 +173,9 @@ wat = { workspace = true }
 brotli = { version = "9", default-features = false, features = ["std"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+# The stand-in window of the tests that drag art into another app. MIT OR Apache-2.0 OR Zlib, already in the build
+# through craft-platform.
+raw-window-handle = "0.6"
 toml = "1"
 
 [build-dependencies]

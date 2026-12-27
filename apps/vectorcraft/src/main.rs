@@ -53,6 +53,8 @@ mod mac_apple_events;
 #[cfg(all(target_os = "macos", feature = "wgpu"))]
 mod mac_color_space;
 #[cfg(target_os = "macos")]
+mod mac_drag;
+#[cfg(target_os = "macos")]
 mod mac_fonts;
 #[cfg(all(target_os = "macos", feature = "wgpu"))]
 mod mac_frame;

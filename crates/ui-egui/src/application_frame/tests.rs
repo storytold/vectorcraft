@@ -79,6 +79,10 @@ fn nothing_is_drawn_between_the_docks_and_the_pointer_goes_through() {
     assert!(!covers(&out), "nothing is painted at {middle:?}");
     assert!(!window.app.pointer_area().takes(middle));
     assert!(window.app.pointer_area().takes(pos2(700.0, 2.0)), "the app bar takes the pointer");
+    let corner = pos2(100.0, 50.0);
+    let desktop = |at: egui::Pos2| crate::canvas::drag_out::shows_desktop(&window.app, corner, at + corner.to_vec2());
+    assert!(desktop(middle), "art dragged over the middle is outside the app");
+    assert!(!desktop(pos2(700.0, 2.0)), "art dragged over the app bar is not");
 
     window.run("app.home", json!({})).unwrap();
     let out = window.settle();

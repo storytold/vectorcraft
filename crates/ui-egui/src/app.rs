@@ -200,6 +200,7 @@ impl VectorcraftApp {
                 grab: None,
                 kept_copy: false,
                 carry_target: None,
+                drag_out: Default::default(),
                 type_places: Default::default(),
                 carry_cursor: None,
                 last_drag: None,

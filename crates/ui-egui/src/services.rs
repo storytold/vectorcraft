@@ -1,4 +1,5 @@
 use craft::platform::clipboard::ClipboardBackend;
+use craft::platform::drag_out::{DragError, DragOut};
 use craft::ui::runtime::pen::PenSource;
 
 use super::{Arc, Mutex, background, place, print};
@@ -54,6 +55,9 @@ pub type RevealFn = Box<dyn FnMut(&str) -> Result<(), String>>;
 /// Opens a file in a fixed app; `Ok(false)` when that app isn't installed.
 pub type OpenInFn = Box<dyn FnMut(&str) -> Result<bool, String>>;
 
+/// Hands a drag to the system, which takes it to another app from the window of the viewport the press was in.
+pub type DragOutFn = Box<dyn FnMut(&egui::Context, egui::ViewportId, DragOut) -> Result<(), DragError>>;
+
 /// Platform services injected by the host app (desktop or web). File dialogs, URLs and the screen
 /// color picker are the framework host's.
 #[derive(Default)]
@@ -77,6 +81,8 @@ pub struct Services {
     /// unresponsive clipboard owner never stalls a frame. Without it Paste checks the clipboard in
     /// line, a few times a second.
     pub clipboard_probe: Option<Box<dyn FnOnce() -> Box<dyn ClipboardBackend> + Send>>,
+    /// Starts a drag into another app (macOS). Without it, art dragged out of the app's windows goes nowhere.
+    pub drag_out: Option<DragOutFn>,
     /// The pen the host reads itself (tablet APIs the window system doesn't route): the same
     /// handle the host installs for the framework's pointer feed ([`crate::stylus::share_pen`]).
     pub pen: Option<PenSource>,

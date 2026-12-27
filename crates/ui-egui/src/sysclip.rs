@@ -97,6 +97,23 @@ pub(crate) struct CopyNotes {
     metafile_changes_look: bool,
 }
 
+impl CopyNotes {
+    /// What a Copy of `clip` notes before any format is made ([`InternalClipboard::copy_note`]).
+    pub(crate) fn of(clip: &InternalClipboard) -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self::with(clip.copy_note().into_iter().collect())))
+    }
+
+    /// The notes `notes`, before any format is made.
+    pub(crate) fn with(notes: Vec<String>) -> Self {
+        Self { notes, ..Self::default() }
+    }
+
+    /// The notes so far, which leave `notes` empty.
+    pub(crate) fn take(notes: &Mutex<Self>) -> Vec<String> {
+        std::mem::take(&mut notes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).notes)
+    }
+}
+
 /// What a Copy of `clip` offers, best first: VectorCraft's own copy ([`VECTORCRAFT_CLIP`]), the
 /// Craft apps' objects ([`CRAFT_OBJECTS`]), then the engine's types in the engine's order
 /// ([`InternalClipboard::flavour_types`]: SVG, PDF, legacy paths, EMF and PNG, as Include SVG Code (`svg`), On
@@ -1542,7 +1559,7 @@ impl VectorcraftApp {
         }
         let svg = self.session.prefs.copy_as_svg && !svg_refused;
         let (pdf, emf) = (self.session.prefs.copy_as_pdf, self.session.clipboard_metafile);
-        let notes = Arc::new(Mutex::new(CopyNotes { notes: snapshot.copy_note().into_iter().collect(), ..CopyNotes::default() }));
+        let notes = CopyNotes::of(&snapshot);
         let parts = copy_parts(&snapshot, svg, pdf, emf, &notes);
         let latest = self.clipboard_publishing.latest.clone();
         let n = latest.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
@@ -1571,7 +1588,7 @@ impl VectorcraftApp {
             let written = r
                 .and_then(|_| made.try_recv().map_err(|e| e.to_string()))
                 .and_then(|(parts, print)| app.write_formats(parts, print, snapshot, &before));
-            let warnings = std::mem::take(&mut notes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).notes);
+            let warnings = CopyNotes::take(&notes);
             match written {
                 Err(e) => app.ui.status = format!("Couldn't copy to the system clipboard: {e}"),
                 // Input injected by automation never replaces what the user copied: nothing was copied.
