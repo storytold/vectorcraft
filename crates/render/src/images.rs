@@ -587,9 +587,10 @@ pub fn image_cache_bytes() -> usize {
 /// `blob` uses them instead of decoding it. Returns whether `img` was kept or the store already held
 /// `blob`'s pixels. It returns false, without looking at the store, for a CMYK image and for pixels
 /// a renderer would refuse to decode: more than the decode allowance as RGBA, or more than fits
-/// beside the pixels being drawn now. The store then drops the least recently used entries beyond
-/// its budget, as it does whenever a renderer adds pixels, and returns false when that leaves `img`
-/// out: pixels larger than the budget are never kept.
+/// beside the pixels being drawn now. It also returns false for pixels the store doesn't hold when
+/// `img` and its copy as premultiplied RGBA don't both fit there. The store then drops the least
+/// recently used entries beyond its budget, as it does whenever a renderer adds pixels, and returns
+/// false when that leaves `img` out: pixels larger than the budget are never kept.
 pub fn keep_decoded_image(blob: &ImageBlob, img: image::DynamicImage) -> bool {
     let (key, lut, _) = crate::blobs::blob_key(blob);
     if lut.is_some() || crate::paint::within_allowance(img.width(), img.height(), 1).is_err() {
@@ -599,6 +600,9 @@ pub fn keep_decoded_image(blob: &ImageBlob, img: image::DynamicImage) -> bool {
     let size = match kept {
         Some(pm) => (pm.width(), pm.height()),
         None => {
+            if !crate::paint::pixmap_fits(&img) {
+                return false;
+            }
             let Some(pm) = crate::paint::decoded_pixmap(img) else { return false };
             let size = (pm.width(), pm.height());
             if !store().keep(key, Arc::new(pm)) {

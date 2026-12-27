@@ -153,7 +153,7 @@ fn eight_bit(samples: &[u16]) -> Result<Vec<u8>, TooLarge> {
 }
 
 /// 16-bit sample `s` at 8 bits, rounded to the nearest.
-fn rounded(s: u16) -> u8 {
+pub(crate) fn rounded(s: u16) -> u8 {
     u8::try_from((u32::from(s) + 128) / 257).unwrap_or(u8::MAX)
 }
 

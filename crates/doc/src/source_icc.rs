@@ -328,6 +328,35 @@ pub fn rgba16_in_srgb(rgba: &mut [[u16; 4]], p: &IccProfile, gray: bool, scratch
     scratch.convert(rgba.as_flattened_mut(), [n, 4, 3], p, 65_535.0, |v| v.round() as u16)
 }
 
+/// 16-bit samples `data`, given as their bytes in this computer's order with `channels` samples a
+/// pixel (gray or RGB, with or without alpha), converted from `profile` to sRGB when there is one and
+/// then rounded to 8 bits. They stay in the buffer they came in, whose spare half is given back.
+/// When the CMS can't convert from `profile`, they are only rounded.
+pub(crate) fn eight_bit_srgb(mut data: Vec<u8>, channels: usize, mut profile: Option<&IccProfile>) -> Vec<u8> {
+    let colors = if channels < 3 { 1 } else { 3 };
+    let mut scratch = Scratch::default();
+    let mut run: Vec<u16> = Vec::with_capacity(RUN * channels);
+    let samples = data.len() / 2;
+    let mut done = 0;
+    while done < samples {
+        let end = samples.min(done + RUN * channels);
+        run.clear();
+        run.extend(data.get(done * 2..end * 2).unwrap_or_default().as_chunks::<2>().0.iter().map(|&s| u16::from_ne_bytes(s)));
+        // A failed conversion fails on its first run, before any sample changed.
+        if profile.is_some_and(|p| scratch.convert(&mut run, [colors, channels, colors], p, 65_535.0, |v| v.round() as u16).is_none()) {
+            profile = None;
+        }
+        // Each sample goes to half its own offset or before it, so none is written over unread.
+        for (to, &s) in data.get_mut(done..end).unwrap_or_default().iter_mut().zip(&run) {
+            *to = crate::cmyk::rounded(s);
+        }
+        done = end;
+    }
+    data.truncate(samples);
+    data.shrink_to_fit();
+    data
+}
+
 /// The mean of the sRGB channels, used to keep a converted gray sample neutral.
 pub fn neutral_srgb(rgb: &[f32; 3]) -> f32 {
     rgb.iter().sum::<f32>() / 3.0
