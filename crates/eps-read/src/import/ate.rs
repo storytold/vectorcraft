@@ -35,13 +35,16 @@ use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::MAX_AKI;
 use vectorcraft_doc::{
     Burasagari, CharPosition, CharStyle, DocSetup, HyphenationOptions, JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LineCap, LineJoin,
-    Mojikumi, Node, NodeId, NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect, TabAlign, TabStop, TextKind, TextObject, TextRun,
-    TextStyleDef,
+    Mojikumi, Node, NodeId, NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect, SingleWordJustify, TabAlign, TabStop, TextKind, TextObject,
+    TextRun, TextStyleDef,
 };
 
 use super::ai::{MAX_AI_ART_COORD, TypePaint};
 
 mod names;
+mod open_type;
+
+pub use open_type::{OpenType, held_features};
 
 /// Unique sheet names. The first sheet is the built-in Normal.
 fn style_names(sheets: &[Val], normal: &str) -> Vec<Option<String>> {
@@ -582,12 +585,17 @@ struct Para {
     /// Letter Spacing and Glyph Scaling, each `[min, desired, max]` as a share (1.0 is 100%).
     /// `None` where the paragraph leaves the key out or keeps a value that can't be read.
     spacing: [Option<[f64; 3]>; 3],
+    /// Key 20: Single Word Justification, in the numbers of `justify`: 0 left, 1 right, 2 center, 6
+    /// Full Justify. `None`: the default, where no level has a value that can be read.
+    single_word: Option<u8>,
     /// Key 30, its list (key 0): the tab stops, each its position from the frame's left edge (key
-    /// 0) and alignment (key 1: 0 left, the default, 1 center, 2 right, 3 decimal, in the order of
-    /// the Tabs panel's buttons), sorted. A stop that can't be read is left out, and so are those
-    /// past the first [`MAX_TABS`]. Leaders aren't read.
+    /// 0), alignment (key 1: 0 left, the default, 1 center, 2 right, 3 decimal, in the order of
+    /// the Tabs panel's buttons), leader (key 2, as [`held_leader`] gives it) and the character a
+    /// decimal stop aligns on (key 3, a period without one), sorted. A stop that can't be read is
+    /// left out, and so are those past the first [`MAX_TABS`].
     tabs: Vec<TabStop>,
-    /// The paragraph has more than [`MAX_TABS`] stops: those past them were left out.
+    /// The paragraph has more than [`MAX_TABS`] stops, or a leader of more than
+    /// [`TabStop::MAX_LEADER`] characters: those past them were left out.
     tabs_truncated: bool,
     /// Key 27: the Kinsoku set, `/nil` for None, else the index of one of the document's sets
     /// ([`Texts::kinsoku_sets`]). `None`: the default.
@@ -661,8 +669,15 @@ pub const MAX_TAB_POSITION: f64 = 100_000.0;
 /// Most tab stops a story's paragraphs take in all: a paragraph style's stops are copied into
 /// every paragraph that has them. The paragraphs past it take the default stops, with a warning.
 const MAX_STORY_TABS: usize = 1 << 20;
-/// The warning when [`MAX_STORY_TABS`] leaves tab stops out.
+/// The warning when [`MAX_TABS`] or [`MAX_STORY_TABS`] leaves tab stops out, or [`held_leader`] the
+/// end of a leader. The text matches the warning in `ai/legacy_text.rs`.
 pub(crate) const TABS_LEFT_OUT: &str = "tab stops past VectorCraft's limits were left out";
+
+/// The tab leader `text` as a stop read here has it: its first [`TabStop::MAX_LEADER`] characters,
+/// without control characters.
+pub fn held_leader(text: &str) -> String {
+    text.chars().take(TabStop::MAX_LEADER).filter(|c| !c.is_control()).collect()
+}
 
 /// How [`Story::made_node`] makes a text object.
 #[derive(Clone, Copy)]
@@ -770,6 +785,12 @@ struct Style {
     /// Keys 49 and 50, Insert Aki Left and Right ([`CharStyle::aki_left`]), in 1/1000 em.
     aki_left: f64,
     aki_right: f64,
+    /// Key 16 at 1 or 2: Underline.
+    underline: bool,
+    /// Key 15 at 1 or 2: Strikethrough.
+    strikethrough: bool,
+    /// The OpenType settings, by their keys in [`open_type`].
+    open_type: OpenType,
 }
 
 /// Dictionary languages in a text document's character features. Earlier EPS text uses a
@@ -1065,7 +1086,7 @@ impl Texts {
             .zip(&self.char_style_names)
             .filter_map(|(sheet, name)| {
                 let name = name.as_ref()?;
-                let set = set_by(sheet, &self.char_sheets, MAX_SHEETS_BASED_ON, "6", |s| sheet_index(s.get("5"), &self.char_sheets));
+                let set = set_by(sheet, &self.char_sheets, MAX_SHEETS_BASED_ON, "6", |s| sheet_index(based_on_char(s), &self.char_sheets));
                 let style = self.character_style(Some(sheet), MAX_SHEETS_BASED_ON, &[]);
                 let own_scale = scale * style_scale(name, NORMAL_CHAR_STYLE, own_scales, unlinked);
                 let attrs = set_char_attrs(style, &set, own_scale, scale, name == NORMAL_CHAR_STYLE)?;
@@ -1081,18 +1102,29 @@ impl Texts {
     /// for those its sheet doesn't set. A duplicate name is not safely applicable. The character
     /// attributes that the sheets set (key 32) are read as those of a character sheet are
     /// ([`set_char_attrs`]), at the values type in the paragraph style alone has.
-    pub(super) fn paragraph_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>, unlinked: f64) -> Vec<TextStyleDef> {
+    pub(super) fn paragraph_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>, unlinked: f64, own_data: bool) -> Vec<TextStyleDef> {
+        let normal = self.para(None);
+        let single_word = |para: &Para| para_style(para, 1.0).justification.single_word;
         self.para_sheets
             .iter()
             .zip(&self.para_style_names)
             .filter_map(|(sheet, name)| {
                 let name = name.as_ref()?;
                 let own_scale = scale * style_scale(name, NORMAL_PARA_STYLE, own_scales, unlinked);
-                let mut attrs = para_style(&self.para(Some(sheet)), own_scale).style_attrs();
+                let para = self.para(Some(sheet));
+                let mut attrs = para_style(&para, own_scale).style_attrs();
                 let set = set_by(sheet, &self.para_sheets, MAX_SHEETS_BASED_ON + 1, "5", based_on_para);
                 if name != NORMAL_PARA_STYLE {
                     let sets = |keys: &[&str]| keys.iter().any(|key| set.iter().any(|features| features.get(key).is_some()));
-                    attrs.retain(|field, _| PARA_STYLE_ATTRS.iter().any(|(keys, fields)| fields.contains(&field.as_str()) && sets(keys)));
+                    // VectorCraft can write key 20 alone to preserve Normal's alignment in either direction.
+                    let turned = matches!(para.single_word, Some(0 | 1)) && para.rtl != normal.rtl;
+                    let options = sets(&["7", "17", "18", "19"]) || single_word(&para) != single_word(&normal);
+                    attrs.retain(|field, _| {
+                        if turned && field == "justification" {
+                            return options || (!own_data && sets(&["20"]));
+                        }
+                        PARA_STYLE_ATTRS.iter().any(|(keys, fields)| fields.contains(&field.as_str()) && sets(keys))
+                    });
                 }
                 let mut def = TextStyleDef::new(name, attrs);
                 let characters: Vec<&Val> = set.iter().filter_map(|features| features.get("32")).collect();
@@ -1133,8 +1165,8 @@ impl Texts {
     /// Omitted keys fall back to `[Normal Character Style]` in the style definition and text runs.
     /// VectorCraft's own rule: a value the document starts with is not a setting of the style.
     fn leave_out_default_characters(&mut self) {
-        /// Character keys that work together to set leading, fill, and stroke.
-        const GROUPS: [&[&str]; 3] = [&["4", "5"], &["53", "56"], &["54", "57", "60", "61", "62", "63", "64"]];
+        /// Character keys that work together to set leading, fill, stroke, and OpenType features.
+        const GROUPS: [&[&str]; 4] = [&["4", "5"], &["53", "56"], &["54", "57", "60", "61", "62", "63", "64"], open_type::KEYS];
 
         let Some(defaults) = self.para_defaults.get("32") else { return };
         let normal = self.para_sheets.first_mut().and_then(|sheet| sheet.get_mut("5")).and_then(|features| features.get_mut("32"));
@@ -1292,7 +1324,43 @@ impl Texts {
         };
         texts.bound_named_paragraph_tabs(MAX_PARA_STYLE_TABS);
         texts.leave_out_default_characters();
+        if crate::ai_editing::last_lines_by_page(data) {
+            texts.turn_last_lines();
+        }
         Some(texts)
+    }
+
+    /// Gives the paragraphs and paragraph sheets of data with the sides of a justified paragraph's
+    /// last line by the page ([`crate::ai_editing::last_lines_by_page`]) the numbers of key 0 that
+    /// other files have: 3 and 4 are each other's in a right-to-left paragraph.
+    fn turn_last_lines(&mut self) {
+        // The number of a run or sheet with one of the two, a run's own where its sheet changes.
+        let turned = |texts: &Texts, run: &Val| {
+            let chain = texts.para_chain(Some(run));
+            let pick = |k: &str| chain.iter().find_map(|s| s.get(k)).or_else(|| texts.para_defaults.get(k)).and_then(Val::num);
+            let justify = pick("0").filter(|v| *v == 3.0 || *v == 4.0)?;
+            Some(if pick("33") == Some(1.0) { 7.0 - justify } else { justify })
+        };
+        let set = |entry: &mut Val, justify: Option<f64>| {
+            if let (Some(Val::Dict(features)), Some(justify)) = (entry.get_mut("5"), justify) {
+                features.insert("0".into(), Val::Num(justify));
+            }
+        };
+        let mut stories = std::mem::take(&mut self.stories);
+        for story in &mut stories {
+            let Some(Val::List(runs)) = story.get_mut("0").and_then(|s| s.get_mut("5")).and_then(|p| p.get_mut("0")) else { continue };
+            for entry in runs.iter_mut().filter_map(|run| run.get_mut("0")?.get_mut("0")) {
+                let justify = turned(self, entry);
+                set(entry, justify);
+            }
+        }
+        self.stories = stories;
+        // A sheet that sets neither its alignment nor its direction takes Normal's.
+        let own = |sheet: &Val| sheet.get("5").is_some_and(|features| features.get("0").or(features.get("33")).is_some());
+        let sheets: Vec<Option<f64>> = self.para_sheets.iter().map(|sheet| turned(self, sheet).filter(|_| own(sheet))).collect();
+        for (sheet, justify) in self.para_sheets.iter_mut().zip(sheets) {
+            set(sheet, justify);
+        }
     }
 
     /// Frame `i` of the document, if it is of a kind this reads.
@@ -1513,6 +1581,10 @@ impl Texts {
                 Some([a, b, c]) => Some([a.num()?, b.num()?, c.num()?]),
                 _ => None,
             }),
+            single_word: levels().find_map(|s| match s.get("20") {
+                Some(Val::Num(v)) if [0.0, 1.0, 2.0, 6.0].contains(v) => Some(*v as u8),
+                _ => None,
+            }),
             hyphenation: {
                 let d = HyphenationOptions::default();
                 let count = |k: &str, lo: f64, hi: f64, or: u32| {
@@ -1530,7 +1602,10 @@ impl Texts {
                     },
                 }
             },
-            tabs_truncated: pick("30").and_then(|t| t.get("0")).map(Val::list).is_some_and(|list| list.len() > MAX_TABS),
+            tabs_truncated: pick("30").and_then(|t| t.get("0")).map(Val::list).is_some_and(|list| {
+                let long = |t: &Val| t.get("2").and_then(Val::str).is_some_and(|leader| leader.chars().nth(TabStop::MAX_LEADER).is_some());
+                list.len() > MAX_TABS || list.iter().any(long)
+            }),
             tabs: {
                 let list = pick("30").and_then(|t| t.get("0")).map(Val::list).unwrap_or_default();
                 let mut tabs: Vec<TabStop> = list
@@ -1545,7 +1620,10 @@ impl Texts {
                             Some(Some(3.0)) => TabAlign::Decimal,
                             _ => return None,
                         };
-                        Some(TabStop { position, align, leader: String::new(), align_on: '.' })
+                        // The characters repeated across the tab, and the one a decimal stop aligns on.
+                        let leader = t.get("2").and_then(Val::str).map(held_leader).unwrap_or_default();
+                        let align_on = t.get("3").and_then(Val::str).and_then(|s| s.chars().next()).filter(|c| !c.is_control()).unwrap_or('.');
+                        Some(TabStop { position, align, leader, align_on })
                     })
                     .collect();
                 tabs.sort_by(|a, b| a.position.total_cmp(&b.position));
@@ -1556,7 +1634,8 @@ impl Texts {
     }
 
     /// A run's character style (`run`: its attributes, key 6, and the character style it is based
-    /// on, key 5): its own keys, else those of its character style and the ones that is based on,
+    /// on, key 5; or only the number of that style, for type without attributes of its own): its own
+    /// keys, else those of its character style and the ones that is based on,
     /// else those of `[Normal Character Style]`, else the document's.
     fn style(&self, run: Option<&Val>) -> Style {
         self.character_style(run, MAX_SHEETS_BASED_ON + 1, &[])
@@ -1572,7 +1651,7 @@ impl Texts {
         for _ in 0..max_entries {
             let Some(style) = at else { break };
             chain.extend(style.get("6"));
-            let under = sheet_index(style.get("5"), &self.char_sheets);
+            let under = sheet_index(based_on_char(style), &self.char_sheets);
             if under == Some(0) {
                 chain.extend(std::mem::take(&mut given));
             }
@@ -1591,7 +1670,7 @@ impl Texts {
         // Key 5 of a paint names the art style that paints it ([`Self::with_paints`]).
         let styled = |k: &str| pick(k).and_then(|p| p.get("5")).and_then(Val::str).and_then(|name| self.paints.get(name)).map(Arc::clone);
         let style_name = entry
-            .and_then(|r| sheet_index(r.get("5"), &self.char_sheets))
+            .and_then(|r| sheet_index(based_on_char(r), &self.char_sheets))
             .and_then(|i| self.char_style_names.get(i))
             .and_then(Option::as_ref)
             .filter(|name| name.as_str() != NORMAL_CHAR_STYLE)
@@ -1654,6 +1733,15 @@ impl Texts {
             language,
             aki_left: aki(pick("49")),
             aki_right: aki(pick("50")),
+            underline: matches!(num("16"), Some(1.0 | 2.0)),
+            strikethrough: matches!(num("15"), Some(1.0 | 2.0)),
+            open_type: OpenType::read(
+                |key| match pick(key) {
+                    Some(Val::Bool(on)) => Some(*on),
+                    _ => None,
+                },
+                num,
+            ),
         }
     }
 }
@@ -3018,6 +3106,8 @@ fn para_style(p: &Para, scale: f64) -> ParaStyle {
             1 if p.rtl => Justify::Left,
             1 => Justify::Right,
             2 => Justify::Center,
+            3 if p.rtl => Justify::JustifyRight,
+            4 if p.rtl => Justify::JustifyLeft,
             3 => Justify::JustifyLeft,
             4 => Justify::JustifyRight,
             5 => Justify::JustifyCenter,
@@ -3044,7 +3134,14 @@ fn para_style(p: &Para, scale: f64) -> ParaStyle {
                 letter_spacing: letter.map_or(d.letter_spacing, |v| v.map(justification_percent)),
                 glyph_scaling: glyph.map_or(d.glyph_scaling, |v| v.map(justification_percent)),
                 auto_leading: p.auto_leading.map_or(d.auto_leading, justification_percent),
-                ..d
+                single_word: match p.single_word {
+                    Some(0) if p.rtl => SingleWordJustify::AlignRight,
+                    Some(1) if p.rtl => SingleWordJustify::AlignLeft,
+                    Some(0) => SingleWordJustify::AlignLeft,
+                    Some(1) => SingleWordJustify::AlignRight,
+                    Some(2) => SingleWordJustify::AlignCenter,
+                    _ => SingleWordJustify::FullJustify,
+                },
             };
             // Out of range or out of order, as `text.setFormat` would refuse them.
             j.keep_in_range();
@@ -3119,6 +3216,9 @@ fn char_style(s: &Style, scale: f64, to_text: Affine, takes: impl Fn(&TypePaint)
         // In ems of the type's own size, so the art's scale does not apply.
         aki_left: s.aki_left,
         aki_right: s.aki_right,
+        underline: s.underline,
+        strikethrough: s.strikethrough,
+        features: s.open_type.tags(),
         ..CharStyle::default()
     };
     style.keep_stroke_in_range();
@@ -3145,6 +3245,9 @@ const CHAR_STYLE_ATTRS: &[(&[&str], &[&str])] = &[
     (&["11"], &["kerning", "opticalKerning"]),
     (&["12"], &["all_caps", "small_caps"]),
     (&["13"], &["position"]),
+    (&["15"], &["strikethrough"]),
+    (&["16"], &["underline"]),
+    (open_type::KEYS, &["features"]),
     (&["35"], &["tateChuYoko", "standardVerticalRoman"]),
     (&["38"], &["language"]),
     (&["49"], &["akiLeft"]),
@@ -3168,7 +3271,7 @@ const PARA_STYLE_ATTRS: &[(&[&str], &[&str])] = &[
     (&["3"], &["right_indent"]),
     (&["4"], &["space_before"]),
     (&["5"], &["space_after"]),
-    (&["7", "17", "18", "19"], &["justification"]),
+    (&["7", "17", "18", "19", "20"], &["justification"]),
     (&["9"], &["hyphenate"]),
     (&["10", "11", "12", "13", "14", "15"], &["hyphenation"]),
     (&["23"], &["bunri_kinshi"]),
@@ -3198,6 +3301,7 @@ fn char_attrs(c: &CharStyle) -> Option<serde_json::Map<String, serde_json::Value
         ("language", json!(c.language)),
         ("akiLeft", json!(c.aki_left)),
         ("akiRight", json!(c.aki_right)),
+        ("features", json!(c.features)),
         ("overprint_stroke", json!(c.overprint_stroke)),
         ("stroke_cap", json!(c.stroke_cap)),
         ("stroke_join", json!(c.stroke_join)),
@@ -3282,6 +3386,12 @@ fn set_char_attrs(mut style: Style, set: &[&Val], scale: f64, page: f64, normal:
 /// The place of the paragraph style sheet that `entry`, a sheet or a run, is based on (key 6).
 fn based_on_para(entry: &Val) -> Option<usize> {
     entry.get("6").and_then(Val::num).filter(|i| i.is_finite() && *i >= 0.0).map(|i| i as usize)
+}
+
+/// The place of the character style sheet that `entry`, a sheet or a run, is based on: its key 5. A
+/// run without attributes of its own can be that number itself.
+fn based_on_char(entry: &Val) -> Option<&Val> {
+    if matches!(entry, Val::Num(_)) { Some(entry) } else { entry.get("5") }
 }
 
 fn sheet_index(value: Option<&Val>, sheets: &[Val]) -> Option<usize> {
@@ -3429,9 +3539,105 @@ mod tests {
         assert_eq!(justify(b"/0 0"), Justify::Right);
         assert_eq!(justify(b"/0 1 /33 1"), Justify::Left);
         assert_eq!(justify(b"/0 2"), Justify::Center);
+        // The last line of justified type too.
+        assert_eq!(justify(b"/0 3"), Justify::JustifyRight);
+        assert_eq!(justify(b"/0 4"), Justify::JustifyLeft);
         // Left to right keeps them.
         assert_eq!(justify(b"/0 0 /33 0"), Justify::Left);
         assert_eq!(justify(b"/0 1 /33 0"), Justify::Right);
+        assert_eq!(justify(b"/0 3 /33 0"), Justify::JustifyLeft);
+        assert_eq!(justify(b"/0 4 /33 0"), Justify::JustifyRight);
+    }
+
+    /// Key 20 is Single Word Justification, its left and right each other's in a right-to-left
+    /// paragraph. A value that can't be read takes the paragraph style's, and Full Justify is the default.
+    #[test]
+    fn a_paragraph_keeps_its_single_word_justification() {
+        let texts = |normal: &str| with_para_sheets("", &[("Normal", format!("/5 << {normal} >>").as_str())], "/0 3");
+        let single = |normal: &str, own: &str| {
+            let run = read(format!("/5 << {own} >> /6 0").as_bytes()).unwrap();
+            para_style(&texts(normal).para(Some(&run)), 1.0).justification.single_word
+        };
+        for (own, want) in [
+            ("", SingleWordJustify::FullJustify),
+            ("/20 0", SingleWordJustify::AlignLeft),
+            ("/20 1", SingleWordJustify::AlignRight),
+            ("/20 2", SingleWordJustify::AlignCenter),
+            ("/20 6", SingleWordJustify::FullJustify),
+            ("/20 0 /33 1", SingleWordJustify::AlignRight),
+            ("/20 1 /33 1", SingleWordJustify::AlignLeft),
+            ("/20 2 /33 1", SingleWordJustify::AlignCenter),
+        ] {
+            assert_eq!(single("", own), want, "{own}");
+        }
+        for unreadable in ["/20 7", "/20 -1", "/20 0.5", "/20 /nil"] {
+            assert_eq!(single("", unreadable), SingleWordJustify::FullJustify, "{unreadable}");
+            assert_eq!(single("/20 2", unreadable), SingleWordJustify::AlignCenter, "{unreadable}");
+        }
+        assert_eq!(single("/20 2", "/20 6"), SingleWordJustify::FullJustify);
+        // The run's direction turns the style's alignment round.
+        assert_eq!(single("/20 0", "/33 1"), SingleWordJustify::AlignRight);
+    }
+
+    /// Data VectorCraft wrote without its header's mark has the side of a justified paragraph's last
+    /// line by the page in right-to-left paragraphs too, and paragraphs and styles keep that side.
+    /// Marked data and other apps' have it by the paragraph's direction.
+    #[test]
+    fn unmarked_data_keeps_the_side_of_its_last_lines() {
+        use Justify::{Center, JustifyLeft, JustifyRight};
+        let runs = ["", "/0 4", "/33 0", "/0 2"].map(|own| format!("<< /0 << /0 << /0 () /5 << {own} >> /6 0 >> >> /1 1 >>")).join(" ");
+        let document = format!(
+            "/0 << /1 << /0 [ ] >> /6 << /0 [ << /0 << /0 (Normal) /5 << /0 3 /33 1 >> >> >> << /0 << /0 (Latin) /5 << /0 4 /33 0 >> /6 0 >> >> \
+             << /0 << /0 (Plain) /5 << /2 1 >> /6 0 >> >> ] >> /8 << /0 [ ] >> >>\n/1 << /1 [ << /0 << /5 << /0 [ {runs} ] >> >> >> ] /2 << >> >>\n"
+        );
+        let own = crate::ai_editing::CREATOR_TEXT;
+        let mark = format!("%{}\n", crate::ai_editing::LAST_LINES_BY_DIRECTION);
+        let by_direction = ([JustifyRight, JustifyLeft, JustifyLeft, Center], JustifyRight);
+        for (creator, mark, (paras, normal)) in [
+            (own, "", ([JustifyLeft, JustifyRight, JustifyLeft, Center], JustifyLeft)),
+            (own, mark.as_str(), by_direction),
+            ("Some App 1.0", "", by_direction),
+        ] {
+            let data = format!(
+                "%!PS-Adobe-3.0\n%%Creator: {creator}\n{mark}%%EndComments\n%AI11_BeginTextDocument\n/AI11TextDocument : /ASCII85Decode ,\n{}\n%AI11_EndTextDocument\n",
+                crate::ps::ascii85(document.as_bytes())
+            );
+            let texts = Texts::read(data.as_bytes()).unwrap();
+            let runs = texts.stories[0].get("0").and_then(|s| s.get("5")).and_then(|p| p.get("0")).unwrap().list();
+            let read: Vec<_> = runs.iter().map(|run| para_style(&texts.para(run.get("0").and_then(|r| r.get("0"))), 1.0).justify).collect();
+            assert_eq!(read, paras, "{creator} {mark}");
+            let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, creator == own);
+            let defined: Vec<_> = defs.iter().map(|def| def.attrs.get("justify").cloned()).collect();
+            assert_eq!(defined, [Some(serde_json::json!(normal)), Some(serde_json::json!(JustifyRight)), None], "{creator} {mark}");
+        }
+    }
+
+    /// A direction change can change single word alignment. Other apps' explicit settings are kept.
+    #[test]
+    fn a_style_that_sets_a_direction_turns_normals_single_word_alignment_round() {
+        use SingleWordJustify::{AlignLeft, AlignRight};
+
+        let options = |normal: &str, own: &str, own_data| {
+            let sheets = [("Normal", format!("/5 << {normal} >>")), ("Body", format!("/5 << {own} >> /6 0"))];
+            let texts = with_para_sheets("", &sheets.each_ref().map(|(name, rest)| (*name, rest.as_str())), "");
+            let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, own_data);
+            let body = defs.iter().find(|def| def.name == "Body").unwrap();
+            body.attrs.get("justification").map(|j| serde_json::from_value::<JustificationOptions>(j.clone()).unwrap().single_word)
+        };
+        assert_eq!(options("/20 0", "/20 1 /33 1", true), None);
+        assert_eq!(options("/20 0", "/20 1 /33 1", false), Some(AlignLeft));
+        for own_data in [true, false] {
+            let options = |normal, own| options(normal, own, own_data);
+            assert_eq!(options("/20 0", "/33 1"), Some(AlignRight));
+            assert_eq!(options("/20 0 /33 1", "/33 0"), Some(AlignLeft));
+            assert_eq!(options("/20 0", "/7 1.5 /20 1 /33 1"), Some(AlignLeft));
+            assert_eq!(options("/20 0 /33 1", "/33 1"), None);
+            assert_eq!(options("/20 0", "/33 0"), None);
+            assert_eq!(options("/20 0", "/2 3"), None);
+            assert_eq!(options("/20 2", "/33 1"), None);
+            assert_eq!(options("", "/33 1"), None);
+            assert_eq!(options("", "/20 1"), Some(AlignRight));
+        }
     }
 
     /// Key 7 is the paragraph's auto leading, a share of the type size; one that can't be read
@@ -3739,6 +3945,26 @@ mod tests {
             tabs(b"/30 << /0 [ << /0 -1 >> << /0 1e9 >> << /0 /nil >> << /0 5 /1 7 >> << /0 6 /1 /x >> << /0 7 /1 2 >> ] >>", 1.0),
             [(7.0, TabAlign::Right)]
         );
+        // Key 2 is a stop's leader, at most eight characters without control characters, and key 3
+        // the character a decimal stop aligns on, the first of its text. Neither is read from
+        // another kind of value. A leader cut to eight characters is part of the story's warning.
+        let marks = |own: &str| {
+            let stops = format!("/5 << /30 << /0 [ << /0 5 /1 3 {own} >> ] >> >>");
+            let p = texts.para(Some(&read(stops.as_bytes()).unwrap()));
+            let tabs = para_style(&p, 1.0).tabs;
+            (tabs.into_iter().map(|t| (t.leader, t.align_on)).collect::<Vec<_>>(), p.tabs_truncated)
+        };
+        for (own, leader, align_on, cut) in [
+            ("", "", '.', false),
+            ("/2 (. ) /3 (,)", ". ", ',', false),
+            ("/2 (12345678)", "12345678", '.', false),
+            ("/2 (123456789) /3 (;:)", "12345678", ';', true),
+            ("/2 (\\001.) /3 (\\t)", ".", '.', false),
+            ("/2 7 /3 /x", "", '.', false),
+            ("/2 () /3 ()", "", '.', false),
+        ] {
+            assert_eq!(marks(own), (vec![(leader.to_string(), align_on)], cut), "{own}");
+        }
     }
 
     #[test]
@@ -3772,7 +3998,7 @@ mod tests {
         assert_eq!(style(b"/5 << >> /6 0").style_name, None);
         assert_eq!(style(b"/5 << /2 19 >>").style_name, None);
 
-        let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0);
+        let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false);
         let heading = defs.iter().find(|def| def.name == "Heading").unwrap();
         assert_eq!(heading.attrs.get("left_indent"), Some(&serde_json::json!(8.0)));
         assert_eq!(heading.attrs.get("first_line_indent"), Some(&serde_json::json!(2.0)));
@@ -3783,7 +4009,7 @@ mod tests {
 
         let mut texts = texts;
         texts.bound_named_paragraph_tabs(1);
-        let names: Vec<_> = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0).into_iter().map(|def| def.name).collect();
+        let names: Vec<_> = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false).into_iter().map(|def| def.name).collect();
         assert_eq!(names, [NORMAL_PARA_STYLE, "Heading"]);
         let parent = texts.para(Some(&read(b"/5 << >> /6 2").unwrap()));
         assert!(parent.style_name.is_none());
@@ -3831,7 +4057,7 @@ mod tests {
             ("Empty", "/5 << /2 3 /32 << >> >> /6 0"),
         ];
         let texts = with_para_sheets("/1 14 /38 4 /61 1", &sheets, "/32 << /38 0 >>");
-        let defs = texts.paragraph_style_defs(2.0, &HashMap::new(), 1.0);
+        let defs = texts.paragraph_style_defs(2.0, &HashMap::new(), 1.0, false);
         let red = json!(Paint::solid(Color::cmyk(0.0, 0.5, 0.5, 0.0)));
         let given: Vec<_> = defs.iter().map(|def| (def.name.as_str(), json!(def.char_attrs))).collect();
         assert_eq!(
@@ -3854,8 +4080,16 @@ mod tests {
 
         let sheets = [("Normal", "/5 << /32 << /4 false /5 20 /38 0 >> >>")];
         let texts = with_para_sheets("/1 14 /4 true", &sheets, "/32 << /4 false /5 12 /38 0 >>");
-        let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0);
+        let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false);
         assert_eq!(json!(defs[0].char_attrs), json!({"leading": 20.0}));
+
+        let sheets = [("Normal", "/5 << /32 << /19 false /23 true >> >>")];
+        let texts = with_para_sheets("/19 true", &sheets, "/32 << /19 false >>");
+        let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false);
+        assert_eq!(json!(defs[0].char_attrs), json!({"features": ["frac"]}));
+        let normal = Val::Num(0.0);
+        let runs = texts.char_runs(&[(4, None)], &[(4, Some(&normal))], 4);
+        assert_eq!(char_style(&runs[0].1, 1.0, Affine::IDENTITY).features, ["frac"]);
     }
 
     /// A run has the attributes its paragraph gives where neither it nor its named character sheet
@@ -3910,6 +4144,30 @@ mod tests {
         assert_eq!(whole.iter().map(|(n, s)| (*n, s.size)).collect::<Vec<_>>(), [(2, 14.0), (3, 14.0), (3, 20.0), (20, 14.0)]);
     }
 
+    /// A run that is only the number of a character sheet has the attributes of that sheet and of the
+    /// ones under it, and links to its style. The number of the Normal sheet, and one past the
+    /// sheets, give what the paragraph does.
+    #[test]
+    fn a_run_given_as_a_number_is_in_that_character_style() {
+        let mut texts = with_para_sheets("/1 14 /10 30", &[("Normal", "/5 << >>"), ("Body", "/5 << /32 << /1 9 /8 5 >> >> /6 0")], "");
+        for (name, rest) in [("Wide", "/5 0 /6 << /8 80 >>"), ("Wider", "/5 1 /6 << /1 20 /16 1 >>")] {
+            texts.char_sheets.push(read(format!("/0 ({name}) {rest}").as_bytes()).unwrap());
+            texts.char_style_names.push(Some(name.to_string()));
+        }
+        let body = Val::Num(1.0);
+        for (sheet, name, size, tracking, underline) in [
+            (2.0, Some("Wider"), 20.0, 80.0, true),
+            (1.0, Some("Wide"), 9.0, 80.0, false),
+            (0.0, None, 9.0, 5.0, false),
+            (7.0, None, 9.0, 5.0, false),
+        ] {
+            let run = Val::Num(sheet);
+            let read_runs = texts.char_runs(&[(4, Some(&run))], &[(4, Some(&body))], 4);
+            let got: Vec<_> = read_runs.iter().map(|(n, s)| (*n, s.style_name.as_deref(), s.size, s.tracking, s.underline, s.rotation)).collect();
+            assert_eq!(got, [(4, name, size, tracking, underline, 30.0)], "{sheet}");
+        }
+    }
+
     /// A character style sheet gives the attributes of the keys it and the sheets it is based on
     /// hold, at the values type in the style has, and none of the Normal style's. A leading under
     /// Auto leading, and the Standard baseline direction of the Normal sheet are not attributes of
@@ -3959,6 +4217,12 @@ mod tests {
             ("/13 0", json!({"position": CharPosition::Normal})),
             ("/13 1", json!({"position": CharPosition::Superscript(d.superscript)})),
             ("/13 2", json!({"position": CharPosition::Subscript(d.subscript)})),
+            ("/15 1", json!({"strikethrough": true})),
+            ("/15 0", json!({"strikethrough": false})),
+            ("/16 2", json!({"underline": true})),
+            ("/16 true", json!({"underline": false})),
+            ("/18 false /19 true /30 2", json!({"features": ["-liga", "dlig", "onum", "pnum"]})),
+            ("/20 true", json!({"features": []})),
             ("/35 1", json!({"tateChuYoko": false, "standardVerticalRoman": true})),
             ("/35 2", json!({"tateChuYoko": false, "standardVerticalRoman": false})),
             ("/35 3", json!({"tateChuYoko": true, "standardVerticalRoman": false})),
@@ -5880,6 +6144,9 @@ mod tests {
                     language: None,
                     aki_left: 0.0,
                     aki_right: 0.0,
+                    underline: false,
+                    strikethrough: false,
+                    open_type: OpenType::default(),
                 },
             )],
             kerns: vec![],

@@ -99,7 +99,7 @@ const PARA_SHEET_SET: [Key; 2] = set(Kind::ParaSheetEntry);
 const FRAME_SET: [Key; 2] = set(Kind::FrameEntry);
 
 /// The character features the reader looks at.
-const CHAR_FEATURES: [Key; 26] = [
+const CHAR_FEATURES: [Key; 37] = [
     ("Font", "0", Kind::Other),
     ("FontSize", "1", Kind::Other),
     ("AutoLeading", "4", Kind::Other),
@@ -112,6 +112,17 @@ const CHAR_FEATURES: [Key; 26] = [
     ("AutoKern", "11", Kind::Other),
     ("FontCaps", "12", Kind::Other),
     ("FontBaseline", "13", Kind::Other),
+    ("StrikethroughPosition", "15", Kind::Other),
+    ("UnderlinePosition", "16", Kind::Other),
+    ("Ligatures", "18", Kind::Other),
+    ("DiscretionaryLigatures", "19", Kind::Other),
+    ("ContextualLigatures", "20", Kind::Other),
+    ("Fractions", "23", Kind::Other),
+    ("Ordinals", "24", Kind::Other),
+    ("Swash", "25", Kind::Other),
+    ("Titling", "26", Kind::Other),
+    ("StylisticAlternates", "28", Kind::Other),
+    ("FigureStyle", "30", Kind::Other),
     ("BaselineDirection", "35", Kind::Other),
     ("Language", "38", Kind::Other),
     ("LeftAki", "49", Kind::Other),
@@ -129,7 +140,7 @@ const CHAR_FEATURES: [Key; 26] = [
 ];
 
 /// The paragraph features the reader looks at.
-const PARA_FEATURES: [Key; 26] = [
+const PARA_FEATURES: [Key; 27] = [
     ("Justification", "0", Kind::Other),
     ("FirstLineIndent", "1", Kind::Other),
     ("StartIndent", "2", Kind::Other),
@@ -147,6 +158,7 @@ const PARA_FEATURES: [Key; 26] = [
     ("WordSpacing", "17", Kind::Other),
     ("LetterSpacing", "18", Kind::Other),
     ("GlyphSpacing", "19", Kind::Other),
+    ("SingleWordJustification", "20", Kind::Other),
     ("KeepTogether", "23", Kind::Other),
     ("BurasagariType", "24", Kind::Other),
     ("KinsokuOrder", "25", Kind::Other),
@@ -255,7 +267,9 @@ impl Kind {
             K::CharFeatures => &CHAR_FEATURES,
             K::ParaFeatures => &PARA_FEATURES,
             K::TabStops => &[("TabStops", "0", K::TabStop)],
-            K::TabStop => &[("TabAdvance", "0", K::Other), ("TabType", "1", K::Other)],
+            K::TabStop => {
+                &[("TabAdvance", "0", K::Other), ("TabType", "1", K::Other), ("TabLeader", "2", K::Other), ("DecimalCharacter", "3", K::Other)]
+            }
             K::Paint => &[("StreamTag", "99", K::Other), ("Color", "0", K::Color), ("CAIKnownStyleID", "5", K::Other)],
             K::Color => &[("Type", "0", K::Other), ("Values", "1", K::Other)],
             K::Other => &[],
@@ -407,6 +421,25 @@ mod tests {
              /SubscriptPosition 0.125 /SmallCapSize 0.8 >> /OriginalNormalStyleFeatures << /FontBaseline 2 >> >>",
         ));
         assert_eq!(doc, parse("/1 << /0 << /3 0.5 /4 0.25 /5 0.4 /6 0.125 /7 0.8 >> /2 << /13 2 >> >>"));
+    }
+
+    /// A character's lines and OpenType settings, and a tab stop's leader and decimal character, take
+    /// the numbers the reader looks them up by.
+    #[test]
+    fn lines_open_type_settings_and_tab_leaders_take_their_numbers() {
+        let doc = numbered(parse(
+            "/DocumentObjects << /OriginalNormalStyleFeatures << /StrikethroughPosition 1 /UnderlinePosition 2 /Ligatures false \
+             /DiscretionaryLigatures true /ContextualLigatures false /Fractions true /Ordinals true /Swash true /Titling true \
+             /StylisticAlternates true /FigureStyle 2 >> /OriginalNormalParagraphFeatures << /TabStops << /TabStops [ \
+             << /TabAdvance 40 /TabType 3 /TabLeader (.) /DecimalCharacter (,) >> ] >> >> >>",
+        ));
+        assert_eq!(
+            doc,
+            parse(
+                "/1 << /2 << /15 1 /16 2 /18 false /19 true /20 false /23 true /24 true /25 true /26 true /28 true /30 2 >> \
+                 /3 << /30 << /0 [ << /0 40 /1 3 /2 (.) /3 (,) >> ] >> >> >>"
+            )
+        );
     }
 
     #[test]

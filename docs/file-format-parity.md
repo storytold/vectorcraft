@@ -144,7 +144,9 @@ private editing data. VectorCraft:
   clip what is around them is left out, with a note when any of them draws and shows.
   Type from the text document keeps auto leading as auto, each line taking the paragraph's share
   (Auto Leading) of the largest type on it ([Line and character spacing](https://helpx.adobe.com/illustrator/using/line-character-spacing.html)),
-  and the paragraph's hyphenation options and tab stops. Stroked type keeps its stroke's cap, join and miter limit. Type filled or
+  and the paragraph's hyphenation options and tab stops, with their leaders and the characters decimal stops align on. It keeps
+  underline, strikethrough and its settings of ligatures, alternates, swashes, ordinals, fractions and figures, and type that is only in a named
+  character style, with no attributes of its own, takes the style's. Stroked type keeps its stroke's cap, join and miter limit. Type filled or
   stroked with a pattern keeps its pattern, placed in the document as a path's pattern fill would be: a character's paint names
   an art style of one paint, and the pattern is in that style (its colour in the text document is black). In a symbol's
   art, the pattern is placed in the symbol's space, as the type itself is. A pattern the file
@@ -416,14 +418,16 @@ private editing data. VectorCraft:
   Point type, area type (with its rows, columns,
   gutters, inset up to 10,000 pt and first baseline, threaded frames included) and type on a path are written as text: a text object for
   each, naming its story in the text document, with the characters, fonts, sizes, leading, tracking, baseline shift, character rotation,
-  kerning, language, scales, solid, pattern and gradient fills and strokes, capitals and paragraph alignment, indents, spacing, hyphenation options, justification
-  options, tab stops, direction and built-in Mojikumi set (Line-end Punctuation Half Width has no name there and reads
+  kerning, language, scales, solid, pattern and gradient fills and strokes, capitals, underline, strikethrough, the OpenType features
+  Standard and Discretionary Ligatures, Contextual, Stylistic and Titling Alternates, Swash, Ordinals, Fractions and the figure styles, and paragraph
+  alignment, indents, spacing, hyphenation options, justification
+  options, tab stops with their leaders and decimal characters, direction and built-in Mojikumi set (Line-end Punctuation Half Width has no name there and reads
   back as None, without a warning), and
   type on a path with its effect, Align to Path and spacing (as a whole number, so it may move by up to a quarter of a
   point; only in horizontal Rainbow type spaced above 0 at Baseline or below 0 at Ascender alignment, where its path
   bends one way and the number is at most 1000, and on a large canvas, where one of the number is ten points, only
   where it moves the spacing no further than that quarter: other spacing is left out with a warning); other character
-  and paragraph attributes are left out with a warning. Tab leaders, a decimal tab's character other than a period, Single Word Justification,
+  and paragraph attributes are left out with a warning. Other OpenType features,
   kerning before a line's first character and a language the reader has no number for are among those left out. Area type with Dynamic Text (Block) is
   written with its word gap as the word spacing of its paragraphs. A story that the text document has no room for with its manual kerning,
   language, hyphenation options, justification options, tab stops and Mojikumi set is written without them, with the
@@ -437,10 +441,10 @@ private editing data. VectorCraft:
   styles are written as the text document's style sheets after `[Normal Character Style]` and
   `[Normal Paragraph Style]`, each with the attributes it sets, also in a document without type; a run or paragraph
   names its style's sheet and writes only the attributes that differ from it. A character style's font, size, leading, scales,
-  tracking, baseline shift, rotation, kerning of 0 or Optical, capitals, position, Insert Aki, Tate-chu-yoko, Standard
+  tracking, baseline shift, rotation, kerning of 0 or Optical, capitals, position, underline, strikethrough, the same OpenType features, Insert Aki, Tate-chu-yoko, Standard
   Vertical Roman Alignment, language, solid fill and solid stroke with its weight, cap, join, miter limit and overprint are
   written, the colors with their links to spot colors, global process colors and Registration. A paragraph style's
-  hyphenation options, justification spacing, Auto Leading and tab stops (those of all the styles up to 65,536) are
+  hyphenation options, justification spacing, Auto Leading, Single Word Justification and tab stops (those of all the styles up to 65,536) are
   written too. A character style's language that the text document has no number for, another manual kerning,
   small caps and a position at other proportions than Document Setup's, stroke attributes without a stroke and the
   Normal style's Standard Vertical Roman Alignment are not held. A style without a name, with the name of an earlier one (written or left out), with a
@@ -490,7 +494,7 @@ private editing data. VectorCraft:
   type objects with a Warp it compares, or past 2,048 comparisons with artboards), gradients on strokes in version 14 and 15 data, and gradients that are freeform or
   contour gradients, have no stops, more than 256 stops or no length, repeat, reflect, run along or across a stroke, paint
   a stroke and another fill or stroke or a stroke beside a Warp, lie at more than one place, are moved by an effect or are hidden and placed by hand
-  among them) or that has attributes the text document leaves out (underlines and a painted
+  among them) or that has attributes the text document leaves out (lists and a painted
   type path among them), every frame of a thread with such a frame, other patterns, other clipping objects and other live
   objects (placed documents included) are written as plain filled and stroked paths, and gradients without stops, with more
   than 256 stops or without extent as their average color, each with a warning. A freeform gradient is written as a
