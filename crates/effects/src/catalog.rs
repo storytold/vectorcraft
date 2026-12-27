@@ -625,7 +625,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "brushStrokes.sumiE",
             "Sumi-e…",
             BRUSH_STROKES,
-            "{strokeWidth: pt 3..15 (10; wider outlines), strokePressure: 0..15 (2; wider and darker outlines), contrast: 0..40 (16; more of the object turns black, and more as light as its hue allows)} paints the object in the Japanese style, as if with a wet brush full of black ink on rice paper: soft diagonal strokes and black outlines on the dark side of its edges, where the brightest channel changes, the colors running a little into each other and the object keeping its shape. What the object leaves clear of its bounds counts as white. Lines thinner than the strokes are long can go. At contrast 0 the tones stay as they are, and an object of a single tone keeps its color",
+            "{strokeWidth: pt 3..15 (10; wider outlines), strokePressure: 0..15 (2; wider and darker outlines), contrast: 0..40 (16; more of the object turns black, and more as light as its hue allows)} paints the object in the Japanese style, as if with a wet brush full of black ink on rice paper: soft diagonal strokes and black outlines on the dark side of its edges, where the brightest channel changes, the colors running a little into each other and the object keeping its shape. What the object leaves clear of its bounds counts as white. Lines thinner than the strokes are long can go. At contrast 0 no share of the object turns black or lighter, and an object of a single tone keeps its color",
             json!({"strokeWidth": 10.0, "strokePressure": 2.0, "contrast": 16.0}),
         ),
         r(

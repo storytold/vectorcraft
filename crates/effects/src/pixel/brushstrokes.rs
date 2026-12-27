@@ -365,7 +365,7 @@ pub(super) fn angled_strokes(
 
 /// Crosshatch: the object redrawn in strokes `len` long along both diagonals, `right` and `left`,
 /// at once, brought out by `sharpness` (0..20), `passes` (1..3) times over: each pass makes the
-/// hatching stronger and its strokes longer. Lines thinner than the strokes are long go.
+/// hatching stronger and its strokes longer. Lines much thinner than the strokes are long go.
 pub(super) fn crosshatch(
     px: &mut [[u8; 4]],
     w: usize,
