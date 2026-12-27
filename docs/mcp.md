@@ -19753,7 +19753,7 @@ Opaque CMYK PSD/PSB merged images retain their 8-bit or 16-bit ink samples, CMYK
 clipping path when placed, linked, relinked, updated, or embedded. `file.place.info`, `image.info`, and `links.info`
 report CMYK for these images. VectorCraft's native CMYK limit is 536,870,912 pixels (134,217,728 on the web), or up to
 1,056,964,607 on a computer where one image may take more than 2 GiB. Opaque composites whose inks don't fit are read
-as RGB only up to 2 GiB. Composites with transparency,
+as RGB only up to 2 GiB (512 MiB in the web app). Composites with transparency,
 images beyond that limit, and native samples beyond the allocation allowance use the RGB import path, subject to
 its allocation limit; their inks convert through the CMYK profile the file embeds or, without a usable one, the
 active color settings. With `layers: true`, the layers of an 8-bit or 16-bit CMYK file keep their inks as described
@@ -23678,7 +23678,7 @@ The rest are VectorCraft's own rules:
   covers the compressed writer's worst case, including its growing output buffer; otherwise it stays uncompressed.
   Layers with a missing ink channel, layers whose pixels have transparency, layers past the native CMYK pixel limit,
   layers whose inks need more memory than allowed, and merged layers are read as RGB, converted with the color settings'
-  CMYK, within the RGB path's own memory allowance. An opaque layer whose inks don't fit is read as RGB only up to 2 GiB,
+  CMYK, within the RGB path's own memory allowance. An opaque layer whose inks don't fit is read as RGB only up to 2 GiB (512 MiB in the web app),
   also where one image may take more; past that the file's layers aren't read, as for any layer too large to read.
   A warning counts the CMYK layers read as RGB because their inks exceed the pixel or memory limit.
 - An Invert, Threshold or Posterize adjustment layer (`nvrt`, `thrs` and `post` in the PSD file format
