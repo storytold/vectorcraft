@@ -79,8 +79,8 @@ pub(super) fn film_grain(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSp
     let (black_ink, bare) = (art.black_ink(), art.bare());
     art.set_tone(|k| {
         let own = f32::from(tone[k]);
-        // The grain puts no coloured ink where there is none.
-        if bare[k] {
+        // Skip clear pixels and pixels without colored ink.
+        if px[k][3] == 0 || bare[k] {
             return own;
         }
         if grain == 0.0 {
@@ -235,10 +235,11 @@ pub(super) fn paint_daubs(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelS
 
 /// Fresco: the object in short, coarse dabs on dark plaster. Its tones are spread so that the
 /// darkest fifth turns black and the lightest fifth white, and busy areas darken further. The
-/// transparent part of its bounds counts among them as white, and one tone that fills more than
-/// four fifths as dark, unless it is white. A shape gets a dark rim where it meets a lighter one, and
-/// a thin dark line on white paper spreads into a gray band (see [`FrescoBands`]). `brush_size`
-/// (1..10) and a smaller `brush_detail` (0..10) widen the dabs, and a larger brush the rims;
+/// transparent part of its bounds counts as white. In RGB, a tone that fills more than four
+/// fifths turns black unless its red, green or blue is at full strength, as in white and pure red.
+/// A shape gets a dark rim where it meets a lighter one. A thin dark line on white paper spreads
+/// into a gray band (see [`FrescoBands`]). A larger `brush_size` (1..10) and a smaller
+/// `brush_detail` (0..10) widen the dabs, and a larger brush widens the rims;
 /// `texture` (1..3) darkens the busy areas and the rims more. Coverage is kept.
 pub(super) fn fresco(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, brush_size: f64, brush_detail: f64, texture: f64) {
     if ![brush_size, brush_detail, texture].iter().all(|v| v.is_finite()) {
@@ -290,7 +291,7 @@ pub(super) fn fresco(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace,
 const BAND: f64 = 2.0;
 
 /// The gray bands that Fresco spreads the thin dark lines on white paper into. A brush up to 4
-/// paints them whole, and one from 8 none: it drops the lines.
+/// paints them whole. A brush of 8 or more paints no band, but the dabs may keep a wider line.
 struct FrescoBands {
     /// The paper around each pixel.
     paper: [Vec<u8>; 3],

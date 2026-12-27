@@ -67,23 +67,20 @@ impl Canvas {
         let colours: Vec<[u8; 3]> = px.iter().map(|p| straight(*p).map(|v| (v * 255.0).round() as u8)).collect();
         let colour = [0, 1, 2].map(|c| colours.iter().map(|p| p[c]).collect());
         let alpha: Plane = px.iter().map(|p| p[3]).collect();
-        // Measured from the bounds in the document: the raster around the object can be any size,
-        // and turned.
-        let inside = (space.size.x / space.px * (space.size.y / space.px)).abs();
-        // What an earlier effect painted past the bounds covers none of them. A pixel that the
-        // bounds' sides cut across counts, and a faint one as much as it covers.
-        let place = Place::new(space, w, h);
-        let (half, slack) = (0.5 * space.size, 0.5 * space.px);
-        let counts = |k: usize| {
-            let Some(place) = &place else { return true };
-            let q = place.at(k % w, k / w);
-            q.x.abs() <= half.x + slack && q.y.abs() <= half.y + slack
-        };
-        let part = |a: u8| if a >= FAINT { 1.0 } else { f64::from(a) / 255.0 };
-        let painted: f64 = alpha.iter().enumerate().filter(|(k, a)| **a > 0 && counts(*k)).map(|(_, a)| part(*a)).sum();
-        // Any count far above the raster's own means that nearly all of the object is clear. Bounds
-        // without a finite size tell nothing.
-        let paper = if space.size.is_finite() { (inside - painted).clamp(0.0, 1e15) as u64 } else { 0 };
+        // Count paper within the document bounds. Without finite bounds or a usable placement,
+        // count no paper.
+        let paper = Place::new(space, w, h).filter(|_| space.size.is_finite()).map_or(0, |place| {
+            let inside = (space.size.x / space.px * (space.size.y / space.px)).abs();
+            // Pixels that overlap the bounds count. Faint ones count as much as they cover.
+            let (half, slack) = (0.5 * space.size, 0.5 * space.px);
+            let counts = |k: usize| {
+                let q = place.at(k % w, k / w);
+                q.x.abs() < half.x + slack && q.y.abs() < half.y + slack
+            };
+            let part = |a: u8| if a >= FAINT { 1.0 } else { f64::from(a) / 255.0 };
+            let painted: f64 = alpha.iter().enumerate().filter(|(k, a)| **a > 0 && counts(*k)).map(|(_, a)| part(*a)).sum();
+            (inside - painted).clamp(0.0, 1e15) as u64
+        });
         let mut art = Canvas { w, h, unit: space.px, colour, covered: vec![true; w * h], alpha: 255.0, channels: space.channels, paper };
         // An outline runs where the coverage falls steeply around a pixel that covers less than a
         // neighbour does.
@@ -372,11 +369,11 @@ impl Canvas {
     }
 
     /// Fill `out` with what `pick` finds in the histogram of the covered values of `plane` in the
-    /// `size` window (across and down, document units) of each pixel; a window with nothing covered
+    /// `size` window (across and down, in pixels) of each pixel; a window with nothing covered
     /// in it leaves the pixel as it is.
-    fn histograms(&self, plane: &[u8], size: (f64, f64), pick: impl Fn(&Histogram) -> u8) -> Plane {
+    fn histograms(&self, plane: &[u8], size: (usize, usize), pick: impl Fn(&Histogram) -> u8) -> Plane {
         let (w, h) = (self.w, self.h);
-        let (across, down) = (span(self.pixels(size.0)), span(self.pixels(size.1)));
+        let (across, down) = (span(size.0), span(size.1));
         let mut out = plane.to_vec();
         if across == (0, 0) && down == (0, 0) {
             return out;
@@ -428,7 +425,7 @@ impl Canvas {
     /// The value of `plane` that `share` (0..1) of a window's covered values are darker than: 0.5
     /// is their median. The window is `size` (across and down, document units).
     pub(super) fn rank(&self, plane: &[u8], size: (f64, f64), share: f64) -> Plane {
-        self.histograms(plane, size, |window| window.rank(share))
+        self.histograms(plane, (self.pixels(size.0), self.pixels(size.1)), |window| window.rank(share))
     }
 
     /// The colours by their rank in a window (see [`Self::rank`]), each channel for itself.
@@ -436,9 +433,16 @@ impl Canvas {
         [0, 1, 2].map(|c| self.rank(&self.colour[c], size, share))
     }
 
+    /// The median color in a square window `side` points wide, widened by one pixel if even.
+    pub(super) fn centered_median(&self, side: f64) -> [Plane; 3] {
+        let side = self.pixels(side) | 1;
+        [0, 1, 2].map(|c| self.histograms(&self.colour[c], (side, side), |window| window.rank(0.5)))
+    }
+
     /// The commonest covered value of `plane` in a square window `side` (document units) wide, the
     /// darkest of them when several are as common.
     pub(super) fn commonest(&self, plane: &[u8], side: f64) -> Plane {
+        let side = self.pixels(side);
         self.histograms(plane, (side, side), |window| {
             let most = window.counts.iter().fold(0, |a, b| a.max(*b));
             window.counts.iter().position(|n| *n == most).unwrap_or(0) as u8

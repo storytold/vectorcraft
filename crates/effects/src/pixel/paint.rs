@@ -200,7 +200,7 @@ pub(super) fn watercolor(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSp
     // The least detailed washes leave out the flecks and the narrow light strokes.
     let fine = share(detail as f32, 1.0, 4.0);
     let flecks = watercolor_flecks(&art, &first, fine * (0.35 + 0.65 * tide));
-    let clear = art.ranked((5.0, 5.0), 0.5);
+    let clear = art.centered_median(5.0);
     let near = (tide > 0.0).then(|| Tide::new(&art, &first));
     let side = 6.05 - 0.15 * detail;
     art.dab(0.0, side, side + JUDGE);

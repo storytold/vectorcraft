@@ -68,11 +68,13 @@ fn pure_cyan_counts_as_ink_for_the_lift() {
 }
 
 #[test]
-fn fresco_turns_one_tone_black_unless_it_is_white() {
+fn fresco_turns_one_tone_black_unless_a_channel_is_at_full_strength() {
     let (w, h) = (40, 30);
     let flat = |v: u8| image(w, h, |_, _| grey(v));
     assert_eq!(run("artistic.fresco", json!({}), &flat(130), w, h), flat(0));
     assert_eq!(run("artistic.fresco", json!({}), &flat(255), w, h), flat(255));
+    let red = image(w, h, |_, _| [255, 0, 0, 255]);
+    assert_eq!(run("artistic.fresco", json!({}), &red, w, h), red);
     // Two tones stay apart, however near.
     let two = image(w, h, |x, _| grey(if x < 20 { 100 } else { 102 }));
     let out = run("artistic.fresco", json!({}), &two, w, h);
@@ -106,6 +108,27 @@ fn paper_is_what_shows_within_the_bounds() {
     }
 }
 
+#[test]
+fn paint_that_only_touches_the_bounds_keeps_the_paper() {
+    let (w, h) = (11, 20);
+    let bounds = space(10, h);
+    let [clear, painted] = [false, true].map(|outside| {
+        let src = image(w, h, |x, _| if x == 5 || (x == 10 && !outside) { [0; 4] } else { grey(130) });
+        let out = applied("artistic.watercolor", json!({}), &src, w, h, &bounds);
+        tone(&out, w, 0)
+    });
+    assert!(clear < 130);
+    assert_eq!(painted, clear);
+}
+
+#[test]
+fn a_singular_placement_counts_no_paper() {
+    let (w, h) = (20, 20);
+    let bounds = PixelSpace { to_doc: Affine::scale(0.0), ..mostly_clear(w, h) };
+    let flat = image(w, h, |_, _| grey(130));
+    assert_eq!(applied("artistic.watercolor", json!({}), &flat, w, h, &bounds), flat);
+}
+
 /// A light stroke narrower than Watercolor's brush stays where it is, at any resolution.
 #[test]
 fn watercolor_paints_narrow_light_strokes_in_place() {
@@ -122,6 +145,10 @@ fn watercolor_paints_narrow_light_strokes_in_place() {
         let out = applied("artistic.watercolor", json!({}), &src, w, h, &fine);
         let at = |x: usize| out[((h / 2) * w + x * per_point + per_point / 2) * 4];
         assert!(at(48) > 150 && at(43) < 90 && at(53) < 90, "{per_point}: {} {} {}", at(43), at(48), at(53));
+        let (left, right) = (47 * per_point, 50 * per_point);
+        let (before, after) = (tone(&out, w, left - 1), tone(&out, w, right));
+        assert_eq!(before, after, "{per_point} pixels per point");
+        assert!(before < tone(&out, w, left) && after < tone(&out, w, right - 1));
     }
 }
 
@@ -261,6 +288,19 @@ fn slanted_strokes_match_after_cropping() {
 }
 
 #[test]
+fn slanted_strokes_keep_the_phase_of_a_far_center() {
+    let (w, h) = (31, 21);
+    let src = image(w, h, |x, y| grey(if (x, y) == (15, 10) { 0 } else { 200 }));
+    let art = Canvas::new(src.as_chunks::<4>().0, w, h, &space(w, h)).unwrap();
+    let plane = art.tone();
+    let stroke = |x| art.darkest_along(&plane, (8.0, 3.0), Point::new(x, 0.5));
+    // At a slope of 3/8, both offsets leave a fractional shift of -0.5.
+    let near = stroke(4.5);
+    assert_ne!(near, stroke(0.5));
+    assert_eq!(stroke(1e16 + 4.0), near);
+}
+
+#[test]
 fn strokes_read_covered_white() {
     let px = [grey(255), [40, 40, 40, 80], [0; 4], [0; 4]];
     let art = Canvas::new(&px, 4, 1, &space(4, 1)).unwrap();
@@ -396,6 +436,11 @@ fn fresco_spreads_a_thin_line_into_a_gray_band_and_a_large_brush_drops_it() {
     assert!(band.iter().max().unwrap() < &180 && band.iter().min().unwrap() > &90, "{band:?}");
     assert_eq!((tone(&drawn(2), w, 26), tone(&drawn(2), w, 38)), (255, 255));
     assert_eq!(drawn(8), image(w, h, |_, _| grey(255)));
+    let partial = tone(&drawn(6), w, 32);
+    assert!(tone(&drawn(4), w, 32) < partial && partial < 255, "{partial}");
+    let wide = image(w, h, |x, _| grey(if (28..37).contains(&x) { 0 } else { 255 }));
+    let out = run("artistic.fresco", json!({ "brushSize": 8 }), &wide, w, h);
+    assert!(tone(&out, w, 32) < tone(&out, w, 48));
     // The band keeps the color of the paper.
     let yellow = image(w, h, |x, _| if x == 32 { [0, 0, 0, 255] } else { [255, 255, 0, 255] });
     let out = run("artistic.fresco", json!({}), &yellow, w, h);
