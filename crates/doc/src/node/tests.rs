@@ -15,6 +15,7 @@ fn extras_are_written_flat_in_order() {
         e.auto_layer_name = Some(6);
         e.series_index = Some(2);
         e.graph_design_art = true;
+        e.filled_line = Some(false);
         e.type_outlines = true;
         e.graphic_style = Some(3);
         e.attrs = Some(Box::default());
@@ -65,6 +66,7 @@ fn extras_are_written_flat_in_order() {
         "auto_layer_name",
         "series_index",
         "graph_design_art",
+        "filled_line",
         "type_outlines",
         "kind",
         "graphic_style",
@@ -83,6 +85,7 @@ fn extras_are_written_flat_in_order() {
         "clip_pieces",
     ];
     assert_eq!(keys, order);
+    assert_eq!(v["filled_line"], false);
     assert_eq!(v["shape_mode"], "exclude");
     assert_eq!(v["colorize_opaque"], true);
     assert_eq!(v["colorize_clear_on_screen"], true);
