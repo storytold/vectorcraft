@@ -295,8 +295,8 @@ private editing data. VectorCraft:
   styles, with a warning. On a large canvas the art styles of objects on the layers and in their opacity masks, and the graphic styles, are
   written at the canvas's scale and open at their size; type in symbols, objects in the opacity masks of symbols and patterns, symbol instances, gradient meshes, blends, envelopes, and objects with several fills, a gradient among them, have none there. The Brushes panel's Calligraphic brushes, and its
   Scatter and Art brushes with their art, are written in its order: Scatter and Art brushes in Tints, in Tints and Shades or keeping their
-  art's colors, Art brushes that run their art from left to right without overlap at a fixed width, with their
-  width, flips and scale (Stretch Between Guides with guides that leave art between them), and art of paths and
+  art's colors, Art brushes that run their art from left to right without overlap at a fixed width or one that
+  follows the pen, with their width, flips and scale (Stretch Between Guides with guides that leave art between them), and art of paths and
   compound paths with points and groups with members, with one solid fill and one plain stroke each. Such art may
   hold opacity masks whose art is of the same kinds, up to seven deep in one another's art; the masks are written
   with their options, and an Art brush whose art holds one is written with its strokes as their drawn look. Other

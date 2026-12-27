@@ -24979,6 +24979,168 @@ fn varying(source: &str, version: &str, arrays: &str) -> String {
 const FROM_WIDTHS: &str = "2 /Int (BSWidthSource) ,\n";
 const WIDTHS_VERSION: &str = "1 /Int (BSAdvStrokeDictionaryVersion) ,\n";
 
+/// The style `style` with the dictionary `dictionary` in its Art brush's filter.
+fn with_dictionary(style: &str, dictionary: &str) -> String {
+    let with = style.replacen("/StrokeStyle : 0 R", &format!("{dictionary}/StrokeStyle : 0 R"), 1);
+    assert_ne!(with, style);
+    with
+}
+
+/// The settings of an Art brush whose width goes from 100% to 300% with what `code` follows.
+fn pen_ribbon(code: &str) -> [(usize, &str); 4] {
+    [(1, "2"), (7, "1"), (8, "3"), (9, code)]
+}
+
+/// The look of a path with the Art brush [`ribbon_with`] makes without changes, at the width `width` (%).
+fn ribbon_look(width: f64) -> String {
+    drawn_with(&ribbon_with(&[]).0, "Ribbon", &serde_json::json!({"width": width}), None)
+}
+
+/// An Art brush whose width follows the pen comes into the panel with both widths, and a path with it
+/// and no samples of the pen opens with the brush where its look is as wide as half way between them.
+/// A path with samples, or a look as wide as the brush at its widest, keeps the look.
+#[test]
+fn an_art_brush_whose_width_follows_the_pen_opens_live_half_way_between_its_widths() {
+    use vectorcraft_brush::{BrushKind, Variation};
+    let codes =
+        [("2", Variation::Pressure), ("3", Variation::StylusWheel), ("4", Variation::Tilt), ("5", Variation::Bearing), ("6", Variation::Rotation)];
+    let half_way = ribbon_look(200.0);
+    let sampled = brushed_path_as(&half_way).replace("%_n\n", &format!("%_n\n{PEN_SAMPLES}"));
+    for (code, mode) in codes {
+        let (def, style) = ribbon_with(&pen_ribbon(code));
+        let (n, checks) = brushed_as(&def, &style, &half_way);
+        assert!(matches!(n.kind, NodeKind::Path { .. }), "{mode:?}: {n:#?}");
+        let st = n.appearance.stroke().unwrap();
+        assert_eq!((st.brush.as_deref(), st.brush_options.len(), checks), (Some("Ribbon"), 0, 1), "{mode:?}");
+        let r = read_ok(&format!("{def}{style}{}", layer(&sampled)));
+        let lib = vectorcraft_brush::library(&r.doc);
+        let BrushKind::Art(brush) = brush_named(&lib, "Ribbon") else { panic!("art") };
+        assert_eq!((brush.width, brush.width_mode, brush.width_max), (100.0, Some(mode), Some(300.0)));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{mode:?}: {a:#?}");
+        assert!(matches!(a[0].kind, NodeKind::Group { .. }), "{mode:?}, with samples of the pen: {a:#?}");
+        let (n, _) = brushed_as(&def, &style, &ribbon_look(300.0));
+        assert!(matches!(n.kind, NodeKind::Group { .. }), "{mode:?}, at the widest: {n:#?}");
+    }
+}
+
+/// A path whose Art brush takes its width from the pen but follows a width profile, an even one, opens
+/// with the brush and the profile, also with samples of the pen: the profile takes the pen's place, at
+/// the first of the brush's two widths.
+#[test]
+fn a_width_profile_takes_the_place_of_the_pens_width_of_an_art_brush() {
+    let (def, style) = ribbon_with(&pen_ribbon("2"));
+    let widths = real_array("BSVariableWidthTValuesArray", &[0.0, 1.0]) + &real_array("BSCenteredWidthsArray", &[1.0, 1.0]);
+    let style = with_dictionary(&style, &varying(FROM_WIDTHS, WIDTHS_VERSION, &widths));
+    let plain = brushed_path_as(&ribbon_look(100.0));
+    let sampled = plain.replace("%_n\n", &format!("%_n\n{PEN_SAMPLES}"));
+    for path in [plain, sampled] {
+        let a = art(&read_ok(&format!("{def}{style}{}", layer(&path))).doc);
+        assert_eq!(a.len(), 1, "{a:#?}");
+        assert!(matches!(a[0].kind, NodeKind::Path { .. }), "{a:#?}");
+        let st = a[0].appearance.stroke().unwrap();
+        assert_eq!((st.brush.as_deref(), st.brush_uses_width_profile), (Some("Ribbon"), true));
+        assert_eq!(st.profile.as_ref().map(|p| p.points.as_slice()), Some(&[(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)][..]));
+    }
+}
+
+/// A path that takes its Art brush's width from the pen where the brush has a fixed one opens with the
+/// two widths and the mode as its own, and the other way round with a fixed width of its own.
+#[test]
+fn a_path_opens_with_its_own_pen_width_of_an_art_brush() {
+    use vectorcraft_brush::Variation;
+    let (fixed_def, fixed_style) = ribbon_with(&[]);
+    let (pen_def, pen_style) = ribbon_with(&pen_ribbon("2"));
+    let pen = serde_json::json!({"width": 100.0, "width_mode": Variation::Pressure, "width_max": 300.0});
+    let fixed = serde_json::json!({"width": 100.0, "width_mode": null, "width_max": null});
+    for (def, style, width, own) in [(&fixed_def, &pen_style, 200.0, pen), (&pen_def, &fixed_style, 100.0, fixed)] {
+        let (n, checks) = brushed_as(def, style, &ribbon_look(width));
+        assert!(matches!(n.kind, NodeKind::Path { .. }), "{own}: {n:#?}");
+        let st = n.appearance.stroke().unwrap();
+        assert_eq!((st.brush.as_deref(), serde_json::Value::Object(st.brush_options.clone())), (Some("Ribbon"), own));
+        assert_eq!(checks, 1);
+    }
+}
+
+/// A path keeps its own pen widths when the endpoints are close and reversed.
+#[test]
+fn a_path_keeps_close_reversed_pen_widths_of_an_art_brush() {
+    use vectorcraft_brush::Variation;
+    let mut settings = pen_ribbon("2");
+    settings[0].1 = "1.0004";
+    settings[2].1 = "1.0008";
+    let (def, _) = ribbon_with(&settings);
+    settings[1].1 = "1.0008";
+    settings[2].1 = "1";
+    let (_, style) = ribbon_with(&settings);
+    let (n, checks) = brushed_as(&def, &style, &ribbon_look(100.04));
+    assert!(matches!(n.kind, NodeKind::Path { .. }), "{n:#?}");
+    let st = n.appearance.stroke().unwrap();
+    let own = serde_json::json!({"width": 1.0008 * 100.0, "width_mode": Variation::Pressure, "width_max": 100.0});
+    assert_eq!((st.brush.as_deref(), serde_json::Value::Object(st.brush_options.clone())), (Some("Ribbon"), own));
+    assert_eq!(checks, 1);
+}
+
+/// A path whose Art brush's filter has the pen's widths a second time, in its dictionary, opens with the
+/// brush when they are the filter's own. Other widths there, a fixed width in the filter, a random width
+/// and a `Scaling` that isn't half way between the two widths keep the look, without a check.
+#[test]
+fn a_pen_width_in_the_dictionary_of_an_art_brush_is_the_filters_own() {
+    let scales = |most: &str| {
+        let scales = format!("2 /Real (BSScale) ,\n1 /Real (BSScaleMin) ,\n{most} /Real (BSScaleMax) ,\n0 /Int (BSTabletDataSource) ,\n");
+        varying("1 /Int (BSWidthSource) ,\n", WIDTHS_VERSION, &scales)
+    };
+    let look = ribbon_look(200.0);
+    let (def, style) = ribbon_with(&pen_ribbon("2"));
+    let (n, checks) = brushed_as(&def, &with_dictionary(&style, &scales("3")), &look);
+    assert!(matches!(n.kind, NodeKind::Path { .. }), "{n:#?}");
+    assert_eq!(checks, 1);
+    let (wide, fixed) = ribbon_with(&[(1, "2"), (7, "1"), (8, "3")]);
+    let (random, random_style) = ribbon_with(&pen_ribbon("1"));
+    let (uneven, uneven_style) = ribbon_with(&[(1, "2"), (7, "1"), (8, "4"), (9, "2")]);
+    let (small, _) = ribbon_with(&[(1, "0.011"), (7, "0.01"), (8, "0.012"), (9, "2")]);
+    let (_, small_style) = ribbon_with(&[(1, "0.0101"), (7, "0.01"), (8, "0.012"), (9, "2")]);
+    let real_source = scales("3").replace("0 /Int (BSTabletDataSource)", "0 /Real (BSTabletDataSource)");
+    let cases = [
+        ("a real tablet source", def.clone(), with_dictionary(&style, &real_source)),
+        ("other widths", def, with_dictionary(&style, &scales("4"))),
+        ("no source", wide.clone(), with_dictionary(&fixed, &varying("", "", "2 /Real (BSScale) ,\n"))),
+        ("a fixed width", wide, with_dictionary(&fixed, &scales("3"))),
+        ("a random width", random, random_style),
+        ("not half way", uneven, uneven_style),
+        ("small widths not half way", small, small_style),
+    ];
+    for (why, def, style) in cases {
+        let (n, checks) = brushed_as(&def, &style, &look);
+        assert!(matches!(n.kind, NodeKind::Group { .. }), "{why}: {n:#?}");
+        assert_eq!(checks, 0, "{why}");
+    }
+}
+
+/// A path whose Art brush has a `FoldAdjustment` of 0 opens with the brush where that draws its look,
+/// and a note says that the setting isn't read. One at another `FoldAdjustment` than the brush's keeps
+/// the look.
+#[test]
+fn an_art_brush_without_a_fold_adjustment_opens_where_it_draws_the_look() {
+    let (def, style) = ribbon_with(&[(13, "0")]);
+    let (n, checks) = brushed_as(&def, &style, &ribbon_look(100.0));
+    assert!(matches!(n.kind, NodeKind::Path { .. }), "{n:#?}");
+    assert_eq!(checks, 1);
+    let (n, _) = brushed_as(&def, &style, &ribbon_look(200.0));
+    assert!(matches!(n.kind, NodeKind::Group { .. }), "{n:#?}");
+    let (plain, plain_style) = ribbon_with(&[]);
+    for (why, def, style) in [("the path's own", &plain, &style), ("the brush's own", &def, &plain_style)] {
+        let (n, checks) = brushed_as(def, style, &ribbon_look(100.0));
+        assert!(matches!(n.kind, NodeKind::Group { .. }), "{why}: {n:#?}");
+        assert_eq!(checks, 0, "{why}");
+    }
+    let note = brush::folds_unread_note(1);
+    for (def, noted) in [(&def, true), (&plain, false)] {
+        let r = read_ok(&format!("{def}{}", layer("")));
+        assert_eq!(r.warnings.contains(&note), noted, "{:?}", r.warnings);
+    }
+}
+
 /// A path whose Art brush follows a width that varies along it opens with the brush and that width
 /// profile where they draw its look, the same both sides or a width for each side. Where the look is
 /// drawn at an even width, it stays.
@@ -25490,7 +25652,7 @@ fn an_art_brushed_path_the_brush_cant_draw_keeps_its_drawn_look() {
         ("both: spacing", &[(2, "1")]),
         ("both: another adjustment", &[(3, "2")]),
         ("both: no fold adjustment", &[(13, "0")]),
-        ("both: a width on the pen", &[(9, "1"), (7, "0.5"), (8, "2")]),
+        ("both: a random width", &[(9, "1"), (7, "0.5"), (8, "2")]),
         ("both: a width past the range", &[(1, "20"), (7, "20"), (8, "20")]),
         ("both: a flip of another value", &[(4, "2")]),
         ("both: proportional", &[(6, "1")]),

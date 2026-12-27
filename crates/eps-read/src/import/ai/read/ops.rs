@@ -206,9 +206,9 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// `(…) Xt n XD`: samples of the pen along the object before it. They aren't read, so the object
-    /// keeps its drawn look when its style has a Calligraphic brush with a setting that varies with
-    /// the pen ([`Self::style_marker`]).
+    /// `(…) Xt n XD`: pen samples for the preceding object. The reader marks the object to keep
+    /// its drawn look if a Calligraphic setting varies with the pen or an Art brush has two different
+    /// pen widths and follows no width profile ([`Self::style_marker`]).
     fn pen_samples_op(&mut self) {
         if !self.after_object || self.pen_samples.len() >= MAX_NODES {
             return;
@@ -1051,16 +1051,15 @@ impl<'a> Reader<'a> {
         } else {
             look
         };
-        // A style read here: the object, painted as it says. An object with samples of the pen
-        // keeps its drawn look when its style has a Calligraphic brush with a setting that varies
-        // with the pen: the samples aren't read, and the brush draws such a stroke at the pen's
-        // middle values.
+        // With pen samples, keep the drawn look if a Calligraphic setting varies with the pen
+        // or an Art brush has two different pen widths and follows no width profile.
         let sampled = self.pen_samples.contains(&object.id);
         let follows_pen = |st: &ArtStyle| {
             st.items.iter().any(|i| match i {
                 StyleItem::Stroke { brush: Some((_, PathBrush::Calligraphic(c))), .. } => {
                     c.modes().iter().zip(c.variation).any(|(m, v)| m.follows_pen() && v != 0.0)
                 }
+                StyleItem::Stroke { brush: Some((_, PathBrush::Art(s))), profile: None, .. } => crate::import::ai::brush::follows_pen(s),
                 _ => false,
             })
         };

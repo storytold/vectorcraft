@@ -1307,8 +1307,14 @@ fn simple_paint_op(simple: &mut SimplePaint, op: &str, vals: &[V], names: &mut N
 }
 
 /// A variable-width stroke's profile: its widths (fractions of the stroke's) at positions along the
-/// path, the same both sides unless it gives each side's.
+/// path, the same both sides unless it gives each side's. `None` for one as wide as the stroke all along.
 fn width_profile(arrays: &HashMap<String, Vec<f64>>) -> Option<WidthProfile> {
+    let full = |w: f64| (w - 1.0).abs() < 1e-9;
+    given_profile(arrays).filter(|p| !p.points.iter().all(|(_, l, r)| full(*l) && full(*r)))
+}
+
+/// [`width_profile`], also for one as wide as the stroke all along.
+fn given_profile(arrays: &HashMap<String, Vec<f64>>) -> Option<WidthProfile> {
     let at = arrays.get("BSVariableWidthTValuesArray")?;
     let side = |key: &str| arrays.get(key).filter(|w| w.len() == at.len());
     let (left, right) = match (side("BSLeftWidthsArray"), side("BSRightWidthsArray")) {
@@ -1327,8 +1333,7 @@ fn width_profile(arrays: &HashMap<String, Vec<f64>>) -> Option<WidthProfile> {
         .map(|((t, l), r)| (t.clamp(0.0, 1.0), l.max(0.0), r.max(0.0)))
         .collect();
     points.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let uniform = points.iter().all(|(_, l, r)| (l - 1.0).abs() < 1e-9 && (r - 1.0).abs() < 1e-9);
-    (!uniform).then_some(WidthProfile { points })
+    Some(WidthProfile { points })
 }
 
 /// Entry `key` of `f`'s dictionary, written as `kind`: `Ok(None)` when the dictionary doesn't hold
@@ -2087,8 +2092,9 @@ fn calligraphic_stroke(f: &Filter) -> Option<StyleItem> {
 }
 
 /// The entries an Art brush's filter may hold, with the settings [`art_stroke`] reads and those of a
-/// width that varies along the path ([`brush_profile`]). Any other entry keeps the drawn look.
-const ART_ENTRIES: [&str; 21] = [
+/// width that varies along the path or follows the pen ([`brush_profile`]). Any other entry keeps the
+/// drawn look.
+const ART_ENTRIES: [&str; 25] = [
     "StrokeStyle",
     "DisplayString",
     "Brush",
@@ -2110,22 +2116,37 @@ const ART_ENTRIES: [&str; 21] = [
     "kAIBeautifulStrokesParamsDictKey",
     "BSWidthSource",
     "BSAdvStrokeDictionaryVersion",
+    "BSScale",
+    "BSScaleMin",
+    "BSScaleMax",
+    "BSTabletDataSource",
 ];
 
 /// The width that varies along the path in an Art brush's filter `f`, which the brush follows in
-/// place of its own: `Ok(None)` without one, or with one as wide as the stroke all along. `Err` for
-/// one this doesn't read: a `BSWidthSource` other than 2, another version of the dictionary, an array
+/// place of its own: `Ok(None)` without one, or with one as wide as the stroke all along on a brush of a
+/// fixed width (one whose width follows the pen draws at another width without it). `Err` for one this doesn't read: a `BSWidthSource` other than 2, another version of the dictionary, an array
 /// that isn't one of the profile's, both the one width of the two sides and a width for each, or
 /// arrays that aren't as long as each other, from 2 to 1024 positions in order from 0 to 1 and widths
-/// of 0 or more.
+/// of 0 or more. A `BSWidthSource` of 1 is no such width where [`pen_scale`] says so,
+/// and the entries it comes with aren't read with another source or none.
 fn brush_profile(f: &Filter) -> Result<Option<WidthProfile>, ()> {
     const AT: &str = "BSVariableWidthTValuesArray";
     const SIDES: [&str; 3] = ["BSCenteredWidthsArray", "BSLeftWidthsArray", "BSRightWidthsArray"];
     let (source, version) = (entry(f, "BSWidthSource", Kind::Int)?, entry(f, "BSAdvStrokeDictionaryVersion", Kind::Int)?);
+    let pen_entries = ["BSScale", "BSScaleMin", "BSScaleMax", "BSTabletDataSource"].iter().any(|key| f.kinds.contains_key(*key));
+    if pen_entries && source != Some(1.0) {
+        return Err(());
+    }
     if f.arrays.is_empty() && source.is_none() && version.is_none() {
         return Ok(None);
     }
-    if source != Some(2.0) || version.is_some_and(|v| v != 1.0) {
+    if version.is_some_and(|v| v != 1.0) {
+        return Err(());
+    }
+    if source == Some(1.0) && f.arrays.is_empty() {
+        return if pen_scale(f)? { Ok(None) } else { Err(()) };
+    }
+    if source != Some(2.0) {
         return Err(());
     }
     let at = f.arrays.get(AT).filter(|at| (2..=1024).contains(&at.len())).ok_or(())?;
@@ -2139,7 +2160,20 @@ fn brush_profile(f: &Filter) -> Result<Option<WidthProfile>, ()> {
     {
         return Err(());
     }
-    Ok(width_profile(&f.arrays))
+    let fixed = entry(f, "ScaleYDependsOn", Kind::Int)?.is_none_or(|v| v == 0.0);
+    Ok(if fixed { width_profile(&f.arrays) } else { given_profile(&f.arrays) })
+}
+
+/// Check that the dictionary's pen scales match the Art brush filter's settings.
+/// Return `Err` for an invalid entry. If present, `BSTabletDataSource` can be any `/Int`.
+fn pen_scale(f: &Filter) -> Result<bool, ()> {
+    let _ = entry(f, "BSTabletDataSource", Kind::Int)?;
+    let mut agrees = entry(f, "ScaleYDependsOn", Kind::Int)?.is_some_and(|v| v != 0.0);
+    for (key, own) in [("BSScale", "Scaling"), ("BSScaleMin", "MinScaling"), ("BSScaleMax", "MaxScaling")] {
+        let (scale, own) = (entry(f, key, Kind::Real)?, entry(f, own, Kind::Real)?);
+        agrees &= scale.is_none_or(|v| own.is_some_and(|own| (v - own).abs() <= 1e-6));
+    }
+    Ok(agrees)
 }
 
 /// The entries of an Art brush's filter that hold its settings, in the order of

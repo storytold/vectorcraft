@@ -4646,8 +4646,8 @@ pub(super) fn path_profile<'a>(
 }
 
 /// The width profile of brushed stroke `st`: `None` without one, and for one as wide as the stroke all
-/// along, to within what the reader takes for that: the brush draws the same without it, and the reader
-/// reads it as none.
+/// along, to within what the reader takes for that: a brush of a fixed width draws the same without it,
+/// and the reader reads it as none there.
 pub(super) fn varying_profile(st: &StrokeLayer) -> Option<&vectorcraft_doc::WidthProfile> {
     let full = |w: f64| (w - 1.0).abs() < 1e-9;
     st.profile.as_ref().filter(|p| !p.points.iter().all(|q| full(q.1) && full(q.2)))
@@ -5204,7 +5204,8 @@ fn node_closure(n: &Node) -> Option<bool> {
 }
 
 /// Appearance with closed strokes' `profile_start` rotated into path coordinates (and open
-/// strokes' ignored `profile_start` zeroed) to match `.ai` style read-back.
+/// strokes' ignored `profile_start` zeroed) to match `.ai` style read-back. A brushed stroke
+/// with constant widths also ignores its start on mixed subpaths.
 fn appearance_in_path_coords(ap: &Appearance, closed: Option<bool>) -> Cow<'_, Appearance> {
     let needs = ap.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.profile_start_norm() > 0.0));
     if !needs {
@@ -5225,6 +5226,9 @@ fn appearance_in_path_coords(ap: &Appearance, closed: Option<bool>) -> Cow<'_, A
                     Some(false) => {
                         st.profile_start = 0.0;
                     }
+                    None if st.brush.is_some() && st.profile.as_ref().is_some_and(|p| p.is_even()) => {
+                        st.profile_start = 0.0;
+                    }
                     None => {}
                 }
             }
@@ -5236,7 +5240,9 @@ fn appearance_in_path_coords(ap: &Appearance, closed: Option<bool>) -> Cow<'_, A
 /// Do appearances `a` and `b` draw the same, as the reader reads one written from the other: the
 /// fills and strokes that paint, within the written numbers' precision, and the effects with
 /// their settings filled in from their defaults (blending modes in any case, colors as colors). A
-/// width profile that a stroke's brush doesn't follow doesn't draw, and the reader gives it none.
+/// width profile that a stroke's brush doesn't follow doesn't draw, and the reader gives it none. One as
+/// wide as the stroke all along is read only with a brush whose width follows the pen
+/// ([`Writer::brush_filter`]), so it isn't compared.
 pub(in crate::ai_editing) fn same_appearance(a: &Appearance, b: &Appearance) -> bool {
     let norm = |ap: &Appearance| -> Value {
         let mut ap = ap.clone();
@@ -5247,9 +5253,9 @@ pub(in crate::ai_editing) fn same_appearance(a: &Appearance, b: &Appearance) -> 
         for i in &mut ap.items {
             if let AppearanceItem::Stroke(st) = i
                 && st.brush.is_some()
-                && !st.brush_uses_width_profile
+                && (!st.brush_uses_width_profile || varying_profile(st).is_none())
             {
-                (st.profile, st.profile_start) = (None, 0.0);
+                (st.profile, st.profile_start, st.brush_uses_width_profile) = (None, 0.0, false);
             }
         }
         // The writer shortens repeated dash lists without changing their painted period.
