@@ -101,7 +101,7 @@ const MENU_ONLY_COMMANDS: [&str; 5] = ["imageTrace.make", "imageTrace.makeAndExp
 /// action ([`plays_in_app`]): Outline, Pixel Preview, Trim View, Presentation Mode and Screen Mode,
 /// the zoom, fit and rotate view items, Keep Bounding Box Square to the Page, and the items that show
 /// or hide or turn snapping on or off. The saved-view slots are not among them.
-const UI_STEP_COMMANDS: [&str; 34] = [
+const UI_STEP_COMMANDS: [&str; 35] = [
     "view.outline",
     "view.pixelPreview",
     "view.trimView",
@@ -127,6 +127,7 @@ const UI_STEP_COMMANDS: [&str; 34] = [
     "view.cornerWidget",
     "view.livePaintGaps",
     "view.curvatureComb",
+    "view.fontMetricGuides",
     "view.guides",
     "view.smartGuides",
     "view.grid",

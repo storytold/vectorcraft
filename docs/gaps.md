@@ -354,16 +354,18 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   weight, where the brush's angle is on the page (#372, from a
   user's file of 6D Art Pen strokes: all 455 of its brushed styles), and a Calligraphic brush's Tilt, Bearing and
   Rotation (codes 4, 5 and 6) come in as those channels instead of Random. Others keep their drawn look.
-  Paths with an Art brush open the same way when the brush bends art of solid-filled paths along the path, and
-  the path has no effects and no swatch stroke in Tints. A path that gives its brush settings of its own
-  (Calligraphic angle, roundness, size, variations and channels; Art width, flips and colorization) or whose Art
-  brush follows a variable width opens with them where the brush then draws the path's drawn look, for up to 256
+  Paths with an Art brush open the same way when the brush bends art of paths in solid fills and strokes along the
+  path, and the path has no swatch stroke in Tints. With live effects it opens with both where the brush, drawn along the
+  outline the effects leave, matches the drawn look; a visible Scribble, Feather or Inner Glow, or a Transform that
+  makes copies, keeps the drawn look. A path that gives its brush settings of its own
+  (Calligraphic angle, roundness, size, variations and channels; Art width, flips, colorization, scale and guides),
+  or whose Art brush follows a variable width, scales its art proportionately or has strokes in its art, opens with them where the brush then draws the path's drawn look, for up to 256
   such paths in a file; saving writes them the same way. The brush may be
   in None, Tints or Tints and Shades (where the path's drawn look has the colors the brush gives its art), at a
   fixed width, stretched to the path or between guides, and flipped along or across.
-  Other Art brushes (Hue Shift, a width that follows the pen, Scale Proportionately, guides
+  Other Art brushes (Hue Shift, a width that follows the pen, guides
   that leave no art between them, a `Spacing`, `Adjustment` or `FoldAdjustment` other than 0, 1 and 1, art with
-  strokes, gradients or patterns) and type with an Art brush keep the drawn look.
+  gradients, patterns, effects or masks, or with strokes past 10,000 subpaths, segments, dashes, width points and custom arrowhead anchors) and type with an Art brush keep the drawn look.
 
 - **Done (2026-11-14):** Calligraphic paths whose brush filter holds an entry that isn't read or a variable width
   keep their drawn look. So do paths followed by samples of the pen (`(…) Xt n XD`) whose Calligraphic brush varies
@@ -373,10 +375,10 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Done (2026-11-12):** Explicitly requested editing data retains a single artboard larger than a capped 14,400 pt PDF page (#6865); the default import and other size mismatches remain unchanged. Synthetic importer regression; scores unchanged.
 - **Missing:** faithful layer and group structure from the editing data in real files (#951: 109 layers instead
   of 14), open speed on large files (#758), the live effects that do not come in live, Scatter, Pattern and Bristle brushes on paths, Pattern brushes whose two corner slots differ (they are left out of the Brushes panel with a note), the Art
-  brushes listed above as keeping the drawn look, a Calligraphic angle measured from the path, a path's own scale or guides for its Art brush, dynamic symbol changes from other apps other than solid paints, opacity and blend, and graphs with settings, customizations or art that a live graph doesn't keep (#637; groups with their own fill or stroke come in live where that paint can be rebuilt over their members, and as their drawn look otherwise ([#14396](https://github.com/storytold/vectorcraft/pull/14396)); gradient strokes in art styles come in live with the open pull request [#6063](https://github.com/storytold/vectorcraft/pull/6063), and as their drawn look on `main`; plain art styles read Drop Shadow, Outer Glow, Feather and Gaussian Blur as live effects, apart from a blurred object whose style paints a gradient that isn't its own; pattern fills and global colours are read since #1025, placed (linked) files since #1264). A PDF-compatible `.ai` carries an editing copy of the art in the form
+  brushes listed above as keeping the drawn look, a Calligraphic angle measured from the path, dynamic symbol changes from other apps other than solid paints, opacity and blend, and graphs with settings, customizations or art that a live graph doesn't keep (#637; groups with their own fill or stroke come in live where that paint can be rebuilt over their members, and as their drawn look otherwise ([#14396](https://github.com/storytold/vectorcraft/pull/14396)); gradient strokes in art styles come in live with the open pull request [#6063](https://github.com/storytold/vectorcraft/pull/6063), and as their drawn look on `main`; plain art styles read Drop Shadow, Outer Glow, Feather and Gaussian Blur as live effects, apart from a blurred object whose style paints a gradient that isn't its own; pattern fills and global colours are read since #1025, placed (linked) files since #1264). A PDF-compatible `.ai` carries an editing copy of the art in the form
   VectorCraft's reader reads (layers, groups, paths, colors, gradients, patterns, images, transparency, opacity masks,
-  clipping, type as text and symbols), with live effects kept only on paths, compound paths, groups, symbol instances, gradient meshes, blends and envelopes that
-  qualify (at most a fill and a stroke, a non-zero fill rule when filled, no large canvas) and whose appearance and effects the art-style writer supports, other objects' effects other than geometry effects left out, and live objects written as their art
+  clipping, type as text and symbols), with live effects kept only on paths, compound paths, groups and, except on a large canvas, symbol instances, gradient meshes, blends and envelopes that
+  qualify (at most a fill and a stroke, a non-zero fill rule when filled) and on type and images that qualify, when the art-style writer supports their appearance and effects, other objects' effects other than geometry effects left out, and other live objects written as their art
   ([file-format-parity.md](file-format-parity.md)). Save As
   `.ai` › Version: Legacy (version 7) writes the PostScript form from the published version 7 specification,
   keeping layers (names, order, visibility, lock), groups, compound paths, clipping groups, gradients and
@@ -625,14 +627,13 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   the rest of Retype recognition. Retype (#4934) lists the exactly matching
   fonts, installed fonts not yet loaded included, near matches from loaded fonts, and fonts for readable lettering in
   a placed image; `type.retype` takes near matches within a tolerance and words outlined as one compound path, in
-  installed fonts not yet loaded too, and the text in a selected placed image when its letters stand apart, dark on a
-  light background or light on a dark one. The scan mode on the canvas is done
-  ([#14184](https://github.com/storytold/vectorcraft/pull/14184)). Touching letters in images, glyphs united into one
-  contour, images with both dark and light text, and image searches against installed fonts that are not loaded are
-  written in the open pull requests [#15472](https://github.com/storytold/vectorcraft/pull/15472),
-  [#15521](https://github.com/storytold/vectorcraft/pull/15521), [#15524](https://github.com/storytold/vectorcraft/pull/15524)
-  and [#15474](https://github.com/storytold/vectorcraft/pull/15474). Compound outlined words in the panel's list and near
-  matches in installed fonts that are not loaded remain.
+  installed fonts not yet loaded too, and the text in a selected placed image when its letters stand apart or just touch, dark on a
+  light background or light on a dark one, or both in one image. Upright outlined letters united into one contour are read when
+  they overlap a little. The scan mode on the canvas is done
+  ([#14184](https://github.com/storytold/vectorcraft/pull/14184)). United outlines that are turned, deeply overlapping letters,
+  Japanese glyphs whose parts are separate paths,
+  compound outlined words in the panel's list, and near matches of outlines against
+  installed fonts that are not loaded in the panel's list remain.
 - **Requested, not a documented feature:** optional preservation of font sizes during group scaling (#1034 enhancement).
   Itemized in [type-parity.md](type-parity.md).
 - **Impact:** professional typography and Japanese/Chinese publishing.
@@ -1140,10 +1141,9 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Done:** the ArtCraft account sign-in with the credit balance
   ([#14801](https://github.com/storytold/vectorcraft/pull/14801)), and AI Enlarge in Image Trace, which uses no credits
   ([#14928](https://github.com/storytold/vectorcraft/pull/14928)).
-- **Written, not in `main` yet:** Generate Image, which makes a picture from a description with ArtCraft credits and
-  places or traces it, in the open pull request [#15219](https://github.com/storytold/vectorcraft/pull/15219), and the
-  ArtCraft Library panel with the pictures of the account, in the open pull request
-  [#15243](https://github.com/storytold/vectorcraft/pull/15243).
+- **Done:** Generate Image, which makes a picture from a description with ArtCraft credits and places or traces it
+  ([#15219](https://github.com/storytold/vectorcraft/pull/15219)), and the ArtCraft Library panel with the pictures of
+  the account ([#15243](https://github.com/storytold/vectorcraft/pull/15243)).
 - **Missing:** Turntable views ([#6319](https://github.com/storytold/vectorcraft/issues/6319)).
 - **Not counted as gaps:** Text to Vector Graphic, Generative Recolor, Generative Shape Fill (#766), Generative Expand,
   Concept to Vector's prompt-led generation and raster output, Prompt to Edit and Rewrite Text. VectorCraft does not
@@ -1154,7 +1154,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 - **Partial coverage.** AccessKit is on by default for egui widgets. The canvas describes selected artwork and announces selection changes. A headless test checks the AccessKit tree of each built-in panel body across three documents with a selected rectangle, selected point type or pattern editing active. In those states, the controls shown have names, and each field, slider and stepper reports its value. The test does not cover other panel states, such as Links rows for placed images. It also does not cover library or plug-in panels. Manual checks with VoiceOver, Narrator or Orca remain open, along with keyboard-only canvas operation. Preferences › User Interface › Contrast has Standard, High and System, which follows the system's contrast setting; the colors of the system's own contrast theme are not used.
   Illustrator's own accessibility is limited, so this is mostly beyond parity.
-- **Done:** PDF export writes `/ViewerPreferences << /DisplayDocTitle true >>` when File Info has a Document Title (or an explicit export title is supplied), so viewers and accessibility checkers use that title instead of the file name (#3646). It writes the document language chosen in Document Setup as the catalog's `/Lang` (its BCP 47 tag, `en-US` by default) and the XMP packet's `dc:language`, so screen readers and checkers know the language (#3644). With `tagged: true` it writes a structure tree with one paragraph for each type object in reading order and marks everything else as an artifact (#3643). Heading levels, links in the tree and a control in the Save PDF dialog and its presets are still missing.
+- **Done:** PDF export writes `/ViewerPreferences << /DisplayDocTitle true >>` when File Info has a Document Title (or an explicit export title is supplied), so viewers and accessibility checkers use that title instead of the file name (#3646). It writes the document language chosen in Document Setup as the catalog's `/Lang` (its BCP 47 tag, `en-US` by default) and the XMP packet's `dc:language`, so screen readers and checkers know the language (#3644). With `tagged: true` it writes a structure tree with one paragraph for each type object in reading order and marks everything else as an artifact (#3643), and each object's link has a `/Link` element that names its annotation and holds its type. Heading levels and a control in the Save PDF dialog and its presets are still missing.
 - **Estimate:** 15–25 h.
 
 ## Highlighted-text Eyedropper (2026-10-21)

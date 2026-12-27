@@ -504,11 +504,11 @@ fn flattening_type_in_a_clipping_repeat_of_unpainted_art_keeps_it_past_the_objec
     }
 }
 
-/// A clipping container's geometry effect keeps the bars of a hidden or unpainted mask and the
-/// separate stroke contours of an unevenly scaled hidden mask. A visible painted mask clips by
-/// its letters alone.
+/// A clipping container's geometry effect reshapes the letters of its mask, hidden or shown, painted
+/// or not, and the separate stroke contours of an unevenly scaled hidden mask. The underline and
+/// strikethrough bars of the mask are no part of what it clips to.
 #[test]
-fn creating_outlines_of_type_keeps_bars_reshaped_by_its_clipping_container() {
+fn creating_outlines_of_type_keeps_the_region_reshaped_by_its_clipping_container() {
     let _fonts = adding_fonts();
     let cases: [(bool, &str, Change, bool); 8] = [
         (false, "bars", bars, false),
@@ -546,6 +546,7 @@ fn creating_outlines_of_type_keeps_bars_reshaped_by_its_clipping_container() {
         }
         let doc = &s.doc().unwrap().doc;
         let before = picture(doc);
+        let name = format!("clipping {} with Transform, {kind}, hidden {hidden}", if layer { "layer" } else { "group" });
         if kind == "bars" || hidden {
             let mut without_bars = Document::clone(doc);
             let NodeKind::Text(t) = &mut without_bars.node_mut(text).unwrap().kind else { panic!("clipping type") };
@@ -553,9 +554,8 @@ fn creating_outlines_of_type_keeps_bars_reshaped_by_its_clipping_container() {
                 (r.style.underline, r.style.strikethrough) = (false, false);
             }
             t.cached_bounds = None;
-            assert!(same_look("bars must reveal clipped art", &before, &picture(&without_bars)).is_err());
+            same_look(&format!("{name}, without its bars"), &before, &picture(&without_bars)).unwrap();
         }
-        let name = format!("clipping {} with Transform, {kind}, hidden {hidden}", if layer { "layer" } else { "group" });
         let selection = if hidden && !layer { holder } else { text };
         let ids = create_outlines(&mut s, selection, &name);
         let doc = &s.doc().unwrap().doc;
@@ -744,7 +744,7 @@ fn creating_outlines_of_type_in_a_roughened_union_mask_keeps_its_region() {
     same_look("union mask with Roughen", &before, &picture(&s.doc().unwrap().doc)).unwrap();
 }
 
-/// The effects of a group that clips by union reshape the bars with the letters.
+/// The effects of a group that clips by union reshape the letters, which clip without their bars.
 #[test]
 fn creating_outlines_of_type_in_a_group_with_geometry_effects_keeps_its_region() {
     let _fonts = adding_fonts();

@@ -1,6 +1,7 @@
 //! The font settings of a drawing, and the OpenType tables they make.
 
 use crate::design::Letters;
+use crate::kerning::KerningClasses;
 use crate::metadata::FontMetadata;
 use std::collections::{BTreeMap, BTreeSet};
 use unicode_script::{Script as WritingSystem, UnicodeScript};
@@ -72,6 +73,9 @@ pub struct Features {
     pub ligature_carets: String,
     #[serde(skip_serializing_if = "FontMetrics::is_default", deserialize_with = "FontMetrics::deserialize_object")]
     pub font_metrics: FontMetrics,
+    /// The kerning between classes of glyphs. The individual pairs are apart from the features.
+    #[serde(skip_serializing_if = "KerningClasses::is_empty", deserialize_with = "KerningClasses::deserialize_object")]
+    pub kerning_classes: KerningClasses,
 }
 
 /// The font-wide metrics, in font units. `None` leaves a value to the design.
@@ -97,7 +101,8 @@ impl FontMetrics {
         self.ascent.is_some() || self.descent.is_some() || self.line_gap != 0
     }
 
-    fn deserialize_object<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    /// Reads font metrics from an object.
+    pub fn deserialize_object<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::{Deserialize as _, de::Error as _};
         let value = serde_json::Value::deserialize(deserializer)?;
         if !value.is_object() {
@@ -111,8 +116,8 @@ impl FontMetrics {
     }
 
     /// The ascent and descent, from `baseline` where they are not set.
-    pub(crate) fn vertical(self, baseline: i16) -> (i16, i16) {
-        (self.ascent.unwrap_or(baseline), self.descent.unwrap_or(baseline - 1000))
+    pub fn vertical(self, baseline: i16) -> (i16, i16) {
+        (self.ascent.unwrap_or(baseline), self.descent.unwrap_or(baseline.saturating_sub(1000)))
     }
 
     /// Checks that the metrics are in range for a font with this `baseline`.
@@ -244,6 +249,7 @@ impl Default for Features {
             preview_slant: 0,
             ligature_carets: String::new(),
             font_metrics: FontMetrics::default(),
+            kerning_classes: KerningClasses::default(),
         }
     }
 }
@@ -280,6 +286,8 @@ pub struct Plan {
     width_axis: bool,
     slant_axis: bool,
     ligature_carets: BTreeMap<char, Vec<i16>>,
+    /// The kerning between classes of glyphs.
+    pub kerning_classes: KerningClasses,
 }
 
 struct BearingPlacement {
@@ -1356,6 +1364,7 @@ impl Features {
         if !(-45..=45).contains(&self.italic_angle) || (!self.style.italic() && self.italic_angle != 0) {
             return Err("Use an angle from -45 to 45 degrees for italic styles.".into());
         }
+        self.kerning_classes.check()?;
         self.metadata.validate()
     }
 
@@ -1384,6 +1393,7 @@ impl Features {
         self.font_metrics.validate(letters.baseline)?;
         let mut plan = Plan { font_metrics: self.font_metrics, gradient_sources: letters.plan.gradient_sources.clone(), ..Default::default() };
         plan.metadata.clone_from(&self.metadata);
+        plan.kerning_classes.clone_from(&self.kerning_classes);
         self.check_variation_mappings(|ch| letters.contains_key(&ch), |name| letters.named_glyphs.contains_key(name))?;
         plan.variation_sequences.clone_from(&self.variation_sequences);
         // The exported GPOS lists its `mark` feature under DFLT and every positioned script, so the
@@ -1997,8 +2007,11 @@ impl Features {
         Ok((sampled, required))
     }
 
-    /// Moves the glyphs that `sample` needs to the bearings and advances export gives them.
+    /// Moves the glyphs that `sample` needs to the bearings and advances export gives them, and gives `letters` the
+    /// kerning classes.
     pub fn apply_kerning_metrics(&self, letters: &mut Letters, sample: &str) -> Result<(), String> {
+        self.kerning_classes.check()?;
+        letters.plan.kerning_classes.clone_from(&self.kerning_classes);
         self.validate_metrics(letters)?;
         self.check_composed_metrics(None)?;
         self.apply_advances(letters);

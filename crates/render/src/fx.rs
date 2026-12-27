@@ -72,21 +72,22 @@ mod raster;
 mod renderer;
 mod work;
 
+pub use brush_reach::{each_brushed_stroke, solid_hides_brushes};
 pub use overlays::{PluginEffectObjects, plugin_overlays};
 pub use placement::pinned_appearance_for_geometry_edit;
 pub use predicates::casts_alone;
 
 pub(crate) use bounds::{
-    LiveBrushes, brush_art_bounds_without, brushed_cull_bounds, cull_bounds, drawn_bounds, drawn_outline, drawn_outlines, effect_cull_bounds,
-    export_clip_bounds, export_cull_bounds, export_measures_paint, measuring_left_out, painted_brush_tip, painted_brush_width, painted_cull_bounds,
-    painted_reach, painted_reach_without, paints_in_without, path_cull_bounds, plain_cull_bounds, rasterize_stage, sharing_live_brushes,
-    three_d_art_bounds, with_reach_around,
+    LiveBrushes, SideBudget, brush_art_bounds_without, brushed_cull_bounds, cull_bounds, drawn_bounds, drawn_outline, drawn_outlines,
+    drawn_raster_effects, effect_cull_bounds, export_clip_bounds, export_cull_bounds, export_measures_paint, instance_painted_brush,
+    measuring_left_out, painted_brush_tip, painted_cull_bounds, painted_reach, painted_reach_without, paints_in_without, paints_near_each_object,
+    path_cull_bounds, plain_cull_bounds, rasterize_stage, reach_on_sides, sharing_live_brushes, three_d_art_bounds, with_reach_around,
 };
 #[cfg(test)]
 pub(crate) use bounds::{effect_cull_bounds_with_budget, visual_bounds};
 #[cfg(test)]
 pub(crate) use brush_reach::made_brush_art_bounds;
-pub(crate) use brush_reach::{brush_art_bounds, brush_art_bounds_each, pieces_bounds, pieces_outline};
+pub(crate) use brush_reach::{brush_art_bounds, brush_art_bounds_each, clip_brush_art_bounds, pieces_bounds, pieces_outline, with_brush_art_bounds};
 #[cfg(test)]
 pub(crate) use entries::Drawn;
 pub(crate) use entries::{DocInputs, FxGeom, Inputs, Kept, PlacedImages, PlacedReach, Reads, ShadowEntry, StagePlaces};
@@ -111,7 +112,7 @@ pub use raster::{
 pub(crate) use renderer::outline_type_art;
 #[cfg(test)]
 pub(crate) use renderer::{PLACED_MEASURES, PLACED_OUTLINES, shape_bounds_measures};
-pub(crate) use work::WorkAsked;
+pub(crate) use work::{RepeatCharge, WorkAsked};
 #[cfg(test)]
 pub(crate) use {bounds::geometry_evaluations, renderer::FX_ARTS_MADE};
 
