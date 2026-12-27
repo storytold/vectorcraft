@@ -3494,7 +3494,7 @@ mod tests {
         let painted = |swatch: &str, pattern: &str| {
             let mut n = Node::group(NodeId(1), vec![]);
             let paints = (Some(vectorcraft_doc::pattern::pattern_paint(pattern)), Some(linked(swatch)));
-            let extras = n.extras_mut();
+            let mut extras = n.extras_mut();
             extras.colorize = Some(Box::new(linked(swatch)));
             extras.repeater_color = Some(Box::new(linked(swatch)));
             extras.symbol_overrides = vec![SymbolOverride { fill: paints.0, stroke: paints.1, ..Default::default() }];
@@ -3503,6 +3503,7 @@ mod tests {
             look.effects.push(Effect { id: DUOTONE.into(), params: json!({"tones": [{"swatch": swatch}]}), visible: true });
             let edge = EdgeEdit { source: 0, sides: [vec![], vec![]], anchor: craft_geom::Point::ZERO, erase: false, paint: Some(look) };
             extras.shaper = Some(Box::new(ShaperSpec { faces: vec![], edges: vec![edge] }));
+            drop(extras);
             n
         };
         let renamed = |from: &str, to: &str| BTreeMap::from([(from.to_string(), to.to_string())]);
