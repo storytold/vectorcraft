@@ -911,13 +911,13 @@ fn set_new_art_takes_a_placed_pattern() {
 fn set_new_art_refuses_conflicting_paints_with_nothing_changed() {
     let mut s = doc();
     let before = s.paint.clone();
-    for params in [
-        json!({"fill": {"swatch": "Ink", "gradient": {"kind": "linear"}, "pattern": null}}),
-        json!({"fill": {"pattern": "Dots", "gradient": {"kind": "linear"}}}),
-        json!({"fill": {"color": "#ff0000"}, "stroke": {"swatch": "Ink", "pattern": "Dots"}}),
+    for (params, want) in [
+        (json!({"fill": {"swatch": "Ink", "gradient": {"kind": "linear"}, "pattern": null}}), "give one of `swatch`, `gradient` and `pattern`"),
+        (json!({"fill": {"pattern": "Dots", "gradient": {"kind": "linear"}}}), "give `gradient` or `pattern`, not both"),
+        (json!({"fill": {"color": "#ff0000"}, "stroke": {"swatch": "Ink", "pattern": "Dots"}}), "give `swatch` or `pattern`, not both"),
     ] {
         let e = s.execute("appearance.setNewArt", &params).unwrap_err().to_string();
-        assert!(e.contains("give one of `swatch`, `gradient` and `pattern`"), "{e}");
+        assert!(e.contains(want), "{e}");
         assert_eq!(s.paint, before);
     }
     s.execute("appearance.setNewArt", &json!({"fill": {"pattern": "Dots", "gradient": null}})).unwrap();
