@@ -379,6 +379,19 @@ pub fn pages_can_link(name: &str, bytes: &[u8]) -> bool {
     bytes.len() <= document::MAX_FILE && document::is_pdf(name, bytes)
 }
 
+/// Whether each of the `pages` (0-based; `None`: every page) of the PDF `bytes`, read as `opened`, holds
+/// art of its own: `document.open`'s `linkPages` refuses the notice that a `.ai` or `.ait` saved without PDF
+/// compatibility shows instead ([`linked_pages`]). A page that may be that notice is imported to tell.
+pub fn pages_hold_art(bytes: &[u8], opened: &vectorcraft_pdf::Opened, pages: Option<&[usize]>) -> bool {
+    let options = LoadOptions::default();
+    let holds_art = |page: usize| !opened.may_be_placeholder(Some(&[page])) || opened_page_document(bytes, opened, page, &options).is_ok();
+    super::load::editing_only_attachment(opened).is_none()
+        && match pages {
+            Some(pages) => pages.iter().copied().all(holds_art),
+            None => (0..opened.page_count()).all(holds_art),
+        }
+}
+
 /// `document.open` with `linkPages`: the pages `o` picks of the PDF (or PDF-compatible `.ai` or
 /// `.ait`) `name`, read from `path`, as a document holding one placed document per page, linked to
 /// that page of the file as File › Place with Link places one ([`document::source`]). Each page

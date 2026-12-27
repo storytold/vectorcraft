@@ -145,6 +145,11 @@ pub(crate) fn one_asks(app: &VectorcraftApp) -> bool {
     asked_now(app).is_some()
 }
 
+/// Whether the open dialog asks about a file read from a path that `same` matches.
+pub(crate) fn asks_about(app: &VectorcraftApp, same: impl Fn(&str) -> bool) -> bool {
+    asked_now(app).and_then(|a| a.path.as_deref()).is_some_and(same)
+}
+
 /// Notes that the dialog opened last asks about the file read from `path`, or about one without a path.
 pub(super) fn note_asked(app: &mut VectorcraftApp, path: Option<&str>) {
     let asked = host::top_dialog(app).and_then(|dialog| {

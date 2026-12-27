@@ -204,8 +204,10 @@ read it until it is cleared and set again. A folder saved without a record, as e
 before. The app's own folders
 (preferences, Data Recovery, the library folders, VectorCraft's Fonts folder) are not confined, since no
 agent names a path there. A path is checked, then opened: another program that swaps in a link between
-the two can still win that race. The font files that `text.findFontFiles` and `text.addFontFiles` read are
-also checked once open (see [MCP](mcp.md#confining-file-access)).
+the two can still win that race. The documents `app.open` and `file.open` read are also checked once open, and
+so are the font files that `text.findFontFiles` and `text.addFontFiles` read (see
+[MCP](mcp.md#confining-file-access)). When a request sets the `path` of the Import PDF dialog, OK reads that file
+inside the request's roots, also when a person chooses OK.
 
 For `engine.commands`, `filter` (or `query` when `filter` is absent or empty) matches a case-insensitive substring
 of the id, label or menu path. `menu` matches the menu path with levels joined by ` > `, also case-insensitively.

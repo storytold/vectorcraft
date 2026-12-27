@@ -476,6 +476,25 @@ pub(super) fn without_pdf_part(file: FileBytes<'_>, opts: &LoadOptions, e: Engin
     }
 }
 
+/// Checks that `document.open` with `opts` opens `bytes`, a PDF or `.ai` that failed to open as a PDF with
+/// `e`, from its editing data ([`without_pdf_part`]). The error is the one `document.open` gives.
+pub fn check_opens_without_pdf_part(bytes: &Arc<Vec<u8>>, opts: &LoadOptions, e: vectorcraft_pdf::PdfError) -> Result<()> {
+    without_pdf_part(FileBytes::Shared(bytes), opts, err(e)).map(|_| ())
+}
+
+/// Checks that `document.open` with `opts` opens the file `name` of `bytes`, read as `opened`, when its
+/// pages may be only the placeholder of a `.ai` saved without PDF compatibility
+/// ([`vectorcraft_pdf::Opened::may_be_placeholder`]). The whole file is then read as `document.open` reads
+/// it, and the error is the one it gives.
+pub fn check_opens_placeholder(name: &str, bytes: &Arc<Vec<u8>>, opened: &vectorcraft_pdf::Opened, opts: &LoadOptions) -> Result<()> {
+    let count = opened.page_count();
+    let picked = opts.pages.as_deref().map(|range| parse_range(range, count)).transpose().map_err(|e| err(format!("pages: {e}")))?;
+    if !opened.may_be_placeholder(picked.as_deref()) {
+        return Ok(());
+    }
+    load_shared_with(name, bytes, opts).map(|_| ())
+}
+
 /// The note on a file opened from its editing data because its PDF part can't be read (`e`).
 fn unread_pdf_part(e: &EngineError) -> String {
     format!("the PDF part couldn't be read ({e}): the file opened from its editing data")

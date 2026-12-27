@@ -9,7 +9,24 @@ pub type OpenApplicationFn = Box<dyn FnMut(&str, &str) -> Result<bool, String>>;
 pub type ReadFn = Box<dyn Fn(&str) -> Result<Vec<u8>, String>>;
 
 /// Open a regular file once so a document read can continue after a bounded probe.
-pub type OpenReaderFn = Box<dyn Fn(&str) -> Result<Box<dyn std::io::Read>, String>>;
+pub type OpenReaderFn = Box<dyn Fn(&str) -> Result<OpenedFile, String>>;
+
+/// A file open for reading ([`OpenReaderFn`]).
+pub struct OpenedFile {
+    pub reader: Box<dyn std::io::Read>,
+    /// The real path of the open file; `None` when it isn't known.
+    pub real: Option<std::path::PathBuf>,
+}
+
+impl OpenedFile {
+    /// `file`, opened by `path`, with the real path the system gives the open file. What `path` leads
+    /// to by now doesn't matter.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new(file: std::fs::File, path: &str) -> Self {
+        let real = vectorcraft_plugins::registry::opened_path(&file, std::path::Path::new(path)).ok();
+        Self { reader: Box::new(file), real }
+    }
+}
 
 /// The first `max` bytes of the file at a path (all of it when it is shorter); the rest of the file
 /// is not read.

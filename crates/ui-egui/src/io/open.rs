@@ -1025,9 +1025,41 @@ pub(crate) fn read_for_open(app: &VectorcraftApp, path: &str, limit: usize) -> R
     read_document(app, path, limit, Some(vectorcraft_plugins::import::Mode::Import))
 }
 
+/// Brings the tab open from the file at `path`, asked for with `document.open`'s params `p`, to the front
+/// as File › Open does; false when no tab is ([`document_index_for_path`]).
+pub(crate) fn show_open(app: &mut VectorcraftApp, path: &str, p: &Value) -> Result<bool, String> {
+    let canonical = std::fs::canonicalize(path).ok();
+    if document_index_for_path(app, path, canonical.as_deref(), p).is_none() {
+        return Ok(false);
+    }
+    open_file_with(app, path, false, p).map(|_| true)
+}
+
+/// The bytes of the file at `path`, for the OK of import options that asked about another file and
+/// open this one with `document.open`'s params `p` instead. `None` when a tab is open from the file:
+/// it comes to the front, as File › Open brings it. A file still being opened is an error, except the
+/// one the import options asked about, under another spelling of its path.
+pub(crate) fn read_other(app: &mut VectorcraftApp, path: &str, p: &Value) -> Result<Option<Arc<Vec<u8>>>, String> {
+    // A plug-in still loading may be the importer that reads the file.
+    app.session.finish_plugin_loads();
+    vectorcraft_engine::file_access::check_read(path)?;
+    if show_open(app, path, p)? {
+        return Ok(None);
+    }
+    let canonical = std::fs::canonicalize(path).ok();
+    // A second read would open a second copy.
+    let asked = dialogs::import_opens::asks_about(app, |open| same_file(Path::new(open), Path::new(path), canonical.as_deref()));
+    if !asked && being_read(app, path, canonical.as_deref()) {
+        return Err("the file is already opening".into());
+    }
+    check_import_size(path, false)?;
+    crate::opening::note_read(app, path);
+    Ok(Some(fileio::share_file(read_for_open(app, path, fileio::freehand_input_limit())?)))
+}
+
 fn read_document(app: &VectorcraftApp, path: &str, limit: usize, mode: Option<vectorcraft_plugins::import::Mode>) -> Result<Vec<u8>, String> {
     if let Some(open) = &app.services.open_reader {
-        return fileio::read_document_stream_for(path, open(path)?, limit, mode).map_err(|e| e.to_string());
+        return fileio::read_document_stream_for(path, open(path)?.reader, limit, mode).map_err(|e| e.to_string());
     }
     let Some(head) = &app.services.read_head else {
         return read(app, path);
@@ -1191,15 +1223,14 @@ fn desktop_open_uses_content_to_decide_whether_to_continue_reading() {
     let services = crate::Services {
         read: Some(Box::new(|_| panic!("the file must not be reopened"))),
         open_reader: Some(Box::new(move |path| {
-            if path == "renamed.fh11" {
-                return Ok(Box::new(Cursor::new(pdf)));
-            }
             // The first byte past the limit proves overflow. Any further read fails.
             let prefix = Cursor::new(b"AGD6.....");
-            if path == "exact.bin" {
-                return Ok(Box::new(prefix));
-            }
-            Ok(Box::new(prefix.chain(UnreadableTail)))
+            let reader: Box<dyn Read> = match path {
+                "renamed.fh11" => Box::new(Cursor::new(pdf)),
+                "exact.bin" => Box::new(prefix),
+                _ => Box::new(prefix.chain(UnreadableTail)),
+            };
+            Ok(crate::OpenedFile { reader, real: None })
         })),
         ..Default::default()
     };
@@ -1207,6 +1238,43 @@ fn desktop_open_uses_content_to_decide_whether_to_continue_reading() {
     assert_eq!(read_for_open(&app, "renamed.fh11", 8).unwrap(), pdf);
     assert_eq!(read_for_open(&app, "drawing.bin", 8).unwrap_err(), "the FreeHand file is larger than can be read");
     assert_eq!(read_for_open(&app, "exact.bin", 9).unwrap(), b"AGD6.....");
+}
+
+/// A confined read takes the file that was opened, whatever its path led to when it was checked: a file
+/// outside the read root is refused, and so is one whose real path isn't known.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_confined_open_checks_the_file_that_was_opened() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine};
+    let dir = vectorcraft_testkit::TempDir::new("open-checks-opened");
+    for folder in ["in", "outside"] {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+        std::fs::write(dir.join(folder).join("a.pdf"), folder).unwrap();
+    }
+    let roots = AutomationRoots::new(&[&dir.join("in")], &[]).unwrap();
+    let asked = dir.join("in").join("a.pdf").to_string_lossy().into_owned();
+    for (opens, named, refusal) in
+        [("in", true, None), ("outside", true, Some("outside the read root")), ("in", false, Some("did not give the real path"))]
+    {
+        let file = dir.join(opens).join("a.pdf").to_string_lossy().into_owned();
+        let services = crate::Services {
+            open_reader: Some(Box::new(move |_| {
+                let mut opened = crate::OpenedFile::new(std::fs::File::open(&file).map_err(|e| e.to_string())?, &file);
+                opened.real = opened.real.filter(|_| named);
+                Ok(opened)
+            })),
+            ..Default::default()
+        };
+        let app = VectorcraftApp::new(vectorcraft_engine::Session::new(), services).with_automation_roots(roots.clone());
+        let app = crate::testing::windowed(app);
+        let read = || read_for_open(&app, &asked, 64);
+        let confined = confine(roots.as_ref(), read);
+        match refusal {
+            None => assert_eq!(confined.unwrap(), opens.as_bytes()),
+            Some(reason) => assert!(confined.as_ref().is_err_and(|e| e.contains(reason)), "{opens}, named: {named}: {confined:?}"),
+        }
+        assert_eq!(read().unwrap(), opens.as_bytes(), "a person's read is not checked");
+    }
 }
 
 #[test]
