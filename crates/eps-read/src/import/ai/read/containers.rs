@@ -3237,7 +3237,7 @@ impl<'a> Reader<'a> {
         if std::mem::replace(&mut self.symbols_checked, true) {
             return;
         }
-        self.leave_out_scaled();
+        self.leave_out_barred();
         // The symbols are all read now: the heads of those defined after the styles.
         self.read_arrowheads();
         // Each symbol's name in the file (none for one named as an earlier one), and the names its
@@ -3759,10 +3759,6 @@ impl<'a> Reader<'a> {
         }
         for c in envelope.children().into_iter().flatten() {
             self.drop_masked_looks(c);
-        }
-        // The envelope itself still is one, after its drawn look ([`Self::style_marker`]).
-        if on_hidden_lines {
-            self.hidden_ids.insert(envelope.id);
         }
         if let Some(f) = self.frames.last_mut()
             && let Some(slot) = f.children.get_mut(at)

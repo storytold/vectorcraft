@@ -39,6 +39,7 @@ use vectorcraft_doc::{Document, FillLayer, LinkInfo, Node, NodeId, NodeKind, Pat
 use vectorcraft_effects::{BakedCopies, with_copied_anchor_limit, written_anchors};
 
 use super::images::placed_folder;
+use super::meshes::PLACES;
 use super::texts::TextMark;
 use super::{Charges, MAX_NEST, OBJECT_LIMIT, Writer, Xy};
 
@@ -200,14 +201,14 @@ pub(in crate::ai_editing) fn instance_ids(doc: &Document) -> HashSet<NodeId> {
 /// How many objects and layers of `doc`, whose brushes are `brushes`, have each name, in each place that
 /// one is written ([`Writer::art_place`]): on its layers and in its patterns' and brushes' art, and in its
 /// symbols' art. Those in the art of opacity masks count too.
-pub(in crate::ai_editing) fn own_names<'a>(doc: &'a Document, brushes: &'a [Brush]) -> HashMap<&'a str, [usize; 4]> {
+pub(in crate::ai_editing) fn own_names<'a>(doc: &'a Document, brushes: &'a [Brush]) -> HashMap<&'a str, [usize; 2 * PLACES]> {
     let global = doc.layers.iter().chain(doc.patterns.iter().flat_map(|p| p.art.iter())).map(|n| &**n);
-    let roots = global.chain(brushes.iter().flat_map(Brush::art)).map(|n| (n, 0)).chain(doc.symbols.iter().map(|s| (&*s.art, 2)));
-    let mut names: HashMap<&str, [usize; 4]> = HashMap::new();
+    let roots = global.chain(brushes.iter().flat_map(Brush::art)).map(|n| (n, 0)).chain(doc.symbols.iter().map(|s| (&*s.art, PLACES)));
+    let mut names: HashMap<&str, [usize; 2 * PLACES]> = HashMap::new();
     for (n, place) in roots {
         walk_with_masks(n, &mut |n| {
             if let Some(name) = n.name.as_deref() {
-                names.entry(name).or_default().iter_mut().skip(place).take(2).for_each(|left| *left += 1);
+                names.entry(name).or_default().iter_mut().skip(place).take(PLACES).for_each(|left| *left += 1);
             }
         });
     }
@@ -1041,8 +1042,10 @@ impl Writer<'_> {
 
     /// Take out the stories of type written since `texts` with the art that named them, unless a
     /// definition written since, when [`Writer::typed_definitions`] was `typed`, holds type: it stays,
-    /// and may name some of them.
+    /// and may name some of them. The patterns of its threads are looked at again either way
+    /// ([`super::texts::TextDoc::look_again`]).
     pub(super) fn texts_back(&mut self, texts: TextMark, typed: usize) {
+        self.texts.look_again(texts);
         if self.typed_definitions == typed {
             self.texts.take_back(texts);
         }

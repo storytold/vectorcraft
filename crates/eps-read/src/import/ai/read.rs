@@ -284,7 +284,8 @@ pub struct Structure {
     pub type_clips: HashMap<NodeId, NodeId>,
     /// Where the drawn looks lay that objects read with their art style took the place of (the
     /// document's coordinates), by the object: the page draws Illustrator's rendering of those styles
-    /// there. Each is cut to the clipping objects round the object, and one in a hidden layer isn't here.
+    /// there. Each is cut to the clipping objects round the object, and one in a hidden layer or group
+    /// isn't here.
     pub restyled: Vec<(NodeId, Rect)>,
     /// The visible symbol instances, and groups that show one, read with their art style, whose drawn
     /// look shows an instance too: their boxes, measured once their symbols' type is made and cut in
@@ -332,6 +333,9 @@ pub struct Structure {
     /// The data's symbols are at their own size, whatever its scale: VectorCraft wrote it (its
     /// `%%Creator` is [`crate::ai_editing::CREATOR_TEXT`]).
     pub symbols_own_size: bool,
+    /// How many times its size in the data the symbols' art is, which the importer makes the type in
+    /// it at: a Large Canvas copy's scale, else 1.
+    pub symbol_scale: f64,
     /// The symbols whose 9-slice guides are on, by name, with their grids: the importer gives them
     /// their guides once the type in their art is made ([`crate::symbol_guides::settle`]).
     pub symbol_guides: Vec<(String, Option<crate::symbol_guides::Grid>)>,

@@ -598,7 +598,10 @@ impl Writer<'_> {
             (std::mem::take(&mut self.hidden), std::mem::take(&mut self.in_look), std::mem::take(&mut self.in_symbol), self.tile_level.take()),
             // The document's objects written with art styles, and those warned about for their hidden
             // members, by id: none of them is the brush's art, which may hold objects with the same ids.
-            (std::mem::take(&mut self.styled), std::mem::take(&mut self.applied_groups), std::mem::take(&mut self.hidden_moved)),
+            (std::mem::take(&mut self.styled), std::mem::take(&mut self.hidden_moved)),
+            (std::mem::take(&mut self.applied_groups), std::mem::take(&mut self.defined_groups)),
+            // Nor are the gradients in it those of the art being written.
+            (self.gradients_flat, self.gradients_limited),
         );
         (self.to_art, self.grad_space, self.canvas, self.block_end) = (to_section, to_section, to_section, usize::MAX);
         self.state(false, false);
@@ -637,7 +640,9 @@ impl Writer<'_> {
             (self.clip, self.shown),
             (self.block_start, self.block_end),
             (self.hidden, self.in_look, self.in_symbol, self.tile_level),
-            (self.styled, self.applied_groups, self.hidden_moved),
+            (self.styled, self.hidden_moved),
+            (self.applied_groups, self.defined_groups),
+            (self.gradients_flat, self.gradients_limited),
         ) = saved;
         let text = std::mem::replace(&mut self.body, body);
         if !std::mem::replace(&mut self.warnings, warnings).is_empty() {

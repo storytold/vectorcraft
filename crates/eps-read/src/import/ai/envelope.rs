@@ -1462,6 +1462,11 @@ pub struct WarpedType {
 }
 
 impl WarpedType {
+    /// Keeps envelope contents for type settlement if a page comparison is available or [`Self::open_alone`] enabled standalone settlement.
+    fn keeps_envelopes(&self, compared: bool) -> bool {
+        compared || self.alone.is_some()
+    }
+
     /// Are envelopes of type waiting for their type?
     pub(crate) fn has_envelopes(&self) -> bool {
         !self.envelopes.is_empty()
@@ -1469,21 +1474,20 @@ impl WarpedType {
 
     /// The art these keep beside the document's: the drawn looks of warped type, the slots of type with
     /// dashes aligned to corners, the drawn looks of objects in opacity masks, and the parts of the
-    /// envelopes of type.
-    pub(crate) fn art(&self) -> impl Iterator<Item = &Node> {
+    /// envelopes of type that [`Self::compared`] keeps for this value of `compared`.
+    pub(crate) fn art(&self, compared: bool) -> impl Iterator<Item = &Node> {
+        let envelopes = if self.keeps_envelopes(compared) { self.envelopes.as_slice() } else { &[] };
         let looks = self.looks.iter().map(|l| &l.look).chain(self.dashed.iter().map(|d| &*d.styled)).chain(self.masked.values());
-        looks.chain(self.envelopes.iter().flat_map(|e| e.before.iter().chain(&e.inner)))
+        looks.chain(envelopes.iter().flat_map(|e| e.before.iter().chain(&e.inner)))
     }
 
-    /// These, for layers `compared` with a page. Layers that aren't leave the envelopes of type
-    /// their drawn art and their hidden type, with the note ([`TYPE_DRAWN`]) added to `notes`: a
-    /// live envelope opens only where the page chooses it. Unless [`Self::open_alone`] names some:
-    /// then they all wait, as with a page, and only those named may stay live. The page draws the layers
-    /// that show and don't print where `non_printing`; what is on a layer that it doesn't draw takes none
-    /// of its share.
+    /// Keeps waiting envelopes for layers `compared` with a page or configured by [`Self::open_alone`].
+    /// Otherwise, any waiting envelopes keep their drawn art and hidden type, and [`TYPE_DRAWN`]
+    /// is added to `notes` once. The page draws the layers that show and don't print where
+    /// `non_printing`; what is on a layer that it doesn't draw takes none of its share.
     pub(crate) fn compared(mut self, compared: bool, non_printing: bool, notes: &mut Vec<String>) -> Self {
         self.non_printing = non_printing;
-        if !compared && self.alone.is_none() && !std::mem::take(&mut self.envelopes).is_empty() && !notes.iter().any(|n| n == TYPE_DRAWN) {
+        if !self.keeps_envelopes(compared) && !std::mem::take(&mut self.envelopes).is_empty() && !notes.iter().any(|n| n == TYPE_DRAWN) {
             notes.push(TYPE_DRAWN.into());
         }
         self
@@ -1962,7 +1966,7 @@ impl WarpedType {
             } else if let Some(n) = doc.node_mut(id) {
                 *n = look;
                 replaced += 1;
-                let left_out = left_out.filter(|_| !undrawn.contains(&id));
+                let left_out = left_out.filter(|_| shows && !undrawn.contains(&id));
                 if let Some(at) = left_out.and_then(|b| restyled.iter().position(|r| *r == b)) {
                     restyled.remove(at);
                 }
@@ -2239,14 +2243,23 @@ fn stays_put(n: &Node) -> bool {
 /// ([`SymbolArt::measured`]); without `symbols`, where their art isn't known yet, they add nothing to it.
 /// The hidden members of groups and of the layers in them, at any depth, add nothing to it either. One
 /// at 0% opacity does only where a group round it has a fill or stroke that draws, which is drawn along
-/// it. When `n` holds only plain art ([`plain_art`]), a clipping group in it whose
-/// clipping path paints nothing ([`is_bare`]) has the box of what that path shows of the other members.
+/// it. The template layers in it add nothing either, as no page draws them. When `n` holds only plain art
+/// ([`plain_art`]), a clipping group in it whose clipping path paints nothing ([`is_bare`]) has the box of
+/// what that path shows of the other members.
 pub(crate) fn shown_bounds(n: &Node, symbols: Option<&SymbolArt>) -> Option<Rect> {
     /// The art measured: the symbols, and whether what it draws stays put ([`stays_put`]).
     #[derive(Clone, Copy)]
     struct Of<'a, 'b> {
         symbols: Option<&'a SymbolArt<'b>>,
         still: bool,
+    }
+    /// `n` with the template layers in it hidden; `None` when it has none. A clipping object gives a clipped
+    /// group its box, and a template layer in one adds to the region it clips to, so those stay.
+    fn without_templates(n: &Node) -> Option<Node> {
+        let (NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. }) = &n.kind else { return None };
+        let hidden = |c: &Node| if c.is_template() { Some(Node { visible: false, ..c.clone() }) } else { without_templates(c) };
+        let changed: Vec<_> = children.iter().enumerate().filter_map(|(i, c)| Some((i, Arc::new(hidden(c)?)))).collect();
+        (!changed.is_empty()).then(|| super::with_parts(n, None, changed))
     }
     fn measured(n: &Node, of: Of) -> Option<Rect> {
         match of.symbols {
@@ -2281,6 +2294,8 @@ pub(crate) fn shown_bounds(n: &Node, symbols: Option<&SymbolArt>) -> Option<Rect
         let shown = members.iter().filter(|c| c.visible && c.opacity > 0.0);
         shown.filter_map(|c| through(c, of, region)).reduce(|a, b| a.union(b))
     }
+    let shown = without_templates(n);
+    let n = shown.as_ref().unwrap_or(n);
     within(n, Of { symbols, still: stays_put(n) }, plain_art(n, symbols), false)
 }
 
@@ -2455,8 +2470,9 @@ pub(super) fn can_go(holder: &Node, at: usize) -> bool {
 /// Cuts the boxes of a document's objects to the clipping objects round them, measuring each once.
 pub(crate) struct ClipBoxes<'a> {
     doc: &'a Document,
-    /// The boxes measured, by the clipping object.
-    clips: HashMap<*const Node, Option<Rect>>,
+    /// The boxes measured, by the clipping object: `None` for one whose shape its box may not hold, and
+    /// `Some(None)` for one that shows nothing.
+    clips: HashMap<*const Node, Option<Option<Rect>>>,
 }
 
 impl<'a> ClipBoxes<'a> {
@@ -2465,11 +2481,11 @@ impl<'a> ClipBoxes<'a> {
     }
 
     /// What the clipping objects round the object at `path` ([`Document::index_path`]) leave of
-    /// `bounds`: `None` when they leave nothing. An object in a layer or group that is hidden or at 0%
-    /// opacity keeps its box: [`undrawn`] tells those. A clipping object whose
-    /// shape its box may not hold leaves all of it: one with live effects, type on a path, whose box is
-    /// the path's, point type that isn't laid out, whose box is a guess, and anything but paths,
-    /// compound paths, other type and groups of these.
+    /// `bounds`: `None` when they leave nothing. Whether the layers and groups round it draw at all is
+    /// for [`undrawn`] to tell. A clipping object whose shape its box may not hold leaves all of
+    /// `bounds`: one with live effects, type on a path, whose box is the path's, point type that isn't
+    /// laid out, whose box is a guess, and anything but paths, compound paths, other type and groups of
+    /// these.
     pub(crate) fn cut(&mut self, path: &[usize], bounds: Rect) -> Option<Rect> {
         fn plain(n: &Node) -> bool {
             let measured = match &n.kind {
@@ -2491,9 +2507,9 @@ impl<'a> ClipBoxes<'a> {
             let outer = members.get(outer)?;
             members = outer.children()?;
             let Some(clip) = outer.clipping_path_index().filter(|i| *i != at).and_then(|i| members.get(i)) else { continue };
-            let measured = self.clips.entry(Arc::as_ptr(clip)).or_insert_with(|| clip.clip_box(None).filter(|_| plain(clip)));
+            let measured = self.clips.entry(Arc::as_ptr(clip)).or_insert_with(|| plain(clip).then(|| clip.clip_box(None)));
             if let Some(clip) = *measured {
-                left = left.intersect(clip);
+                left = left.intersect(clip?);
                 if left.area() <= 0.0 {
                     return None;
                 }
@@ -2912,6 +2928,20 @@ mod tests {
         let shared = Shared { patterns: &[], images: &BTreeMap::new(), brushes: &[], ppi: 300.0 };
         let node = square_node(1, Some(1.0));
         assert_eq!(alone(&node, NodeId(2), &shared).raster_effects_ppi, 300.0);
+    }
+
+    #[test]
+    fn the_art_kept_aside_includes_the_contents_of_waiting_envelopes() {
+        let instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Base".into(), xf: Affine::IDENTITY });
+        for (before, inner) in [(Some(instance.clone()), vec![]), (None, vec![instance])] {
+            let envelope = TypedEnvelope { obj: Obj::default(), before, inner, drawn: NodeId(2), scale: 10.0 };
+            let mut warped = WarpedType { envelopes: vec![envelope], ..Default::default() };
+            let aside = |warped: &WarpedType, compared: bool| warped.art(compared).map(|n| n.id).collect::<Vec<_>>();
+            assert_eq!(aside(&warped, false), []);
+            assert_eq!(aside(&warped, true), [NodeId(1)]);
+            warped.open_alone(&[0], 1);
+            assert_eq!(aside(&warped, false), [NodeId(1)]);
+        }
     }
 
     /// An envelope of `content` with Distort Appearance, on a flat one-patch mesh.
@@ -3386,6 +3416,12 @@ mod tests {
             assert_eq!(shown_bounds(&group, None), shown, "{i}");
             assert_eq!(shown_bounds(&Node::group(NodeId(4), vec![group]), None), shown, "{i} in a group");
         }
+        // A symbol instance counts as its art does, once that is measured.
+        let mut doc = Document::new(400.0, 400.0);
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "Dot".into(), art: square(390.0, 20.0, 20.0, true), dynamic: false });
+        let placed = Arc::new(Node::new(NodeId(6), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY }));
+        let group = clipping(square(0.0, 0.0, 400.0, false), &[placed]);
+        assert_eq!(shown_bounds(&group, Some(&SymbolArt::new(&doc, None))), Some(small.intersect(all)));
     }
 
     /// Type in a layer or a group at 0% opacity takes the place of its look, whose box isn't left out of
