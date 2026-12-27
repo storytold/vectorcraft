@@ -897,15 +897,16 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
 
 // ---------- Blob Brush ----------
 
-/// Whether `n` is a path a Blob Brush stroke of `paint` can merge with: the same fill and no stroke.
-fn blob_match(n: &Node, paint: &Paint) -> bool {
-    matches!(n.kind, NodeKind::Path { guide: false, .. }) && n.appearance.fill_paint() == *paint && n.appearance.stroke_paint().is_none()
+/// Whether `n` is a path a Blob Brush stroke that looks like `look` can merge with: the same fill and
+/// no stroke.
+fn blob_match(n: &Node, look: &NewArt) -> bool {
+    matches!(n.kind, NodeKind::Path { guide: false, .. }) && look.fills(n) && n.appearance.stroke_paint().is_none()
 }
 
-/// The paths of `touched` that a Blob Brush stroke of `paint` merges with: the topmost of them, and
+/// The paths of `touched` that a Blob Brush stroke with `look` merges with: the topmost of them, and
 /// the others in the same group or layer that are adjacent to it in stacking order, with no object
 /// between them other than a path of the same fill and no stroke.
-fn adjacent_to_topmost(doc: &Document, touched: &[NodeId], paint: &Paint) -> Vec<NodeId> {
+fn adjacent_to_topmost(doc: &Document, touched: &[NodeId], look: &NewArt) -> Vec<NodeId> {
     let Some(top) = doc.paint_order(touched.iter().copied()).last().copied() else {
         return vec![];
     };
@@ -919,7 +920,7 @@ fn adjacent_to_topmost(doc: &Document, touched: &[NodeId], paint: &Paint) -> Vec
     for n in siblings.iter().take(at).rev() {
         if touched.contains(&n.id) {
             out.push(n.id);
-        } else if !blob_match(n, paint) {
+        } else if !blob_match(n, look) {
             break;
         }
     }
@@ -1059,13 +1060,14 @@ pub(super) fn blob(s: &mut Session, p: &Value) -> Result<Value> {
     if region.is_empty() {
         return Err(EngineError::Other("empty brush stroke".into()));
     }
-    let paint = if !s.paint.stroke.is_none() {
-        s.paint.stroke.clone()
+    let (from_fill, paint) = if !s.paint.stroke.is_none() {
+        (false, s.paint.stroke.clone())
     } else if !s.paint.fill.is_none() {
-        s.paint.fill.clone()
+        (true, s.paint.fill.clone())
     } else {
-        Paint::solid(Color::BLACK)
+        (true, Paint::solid(Color::BLACK))
     };
+    let look = NewArt::plain_fill(&s.paint, from_fill, paint, 1.0);
     let keep_selected = switch_or(p, "keepSelected", false, C)?;
     let only_selection = switch_or(p, "mergeOnlySelection", false, C)?;
     let merge = switch_or(p, "merge", true, C)?;
@@ -1078,7 +1080,7 @@ pub(super) fn blob(s: &mut Session, p: &Value) -> Result<Value> {
         let area = region.control_bounds().map_or_else(|| poly_bounds(&pts, reach), |b| b.union(poly_bounds(&pts, reach)));
         for id in target_paths(st, from, area) {
             let Some(n) = st.doc.node(id) else { continue };
-            if !blob_match(n, &paint) {
+            if !blob_match(n, &look) {
                 continue;
             }
             let (pd, rule) = path_of(&st.doc, id)?;
@@ -1086,22 +1088,26 @@ pub(super) fn blob(s: &mut Session, p: &Value) -> Result<Value> {
                 merge_ids.push((id, pd, rule));
             }
         }
-        let joining = adjacent_to_topmost(&st.doc, &merge_ids.iter().map(|m| m.0).collect::<Vec<_>>(), &paint);
+        let joining = adjacent_to_topmost(&st.doc, &merge_ids.iter().map(|m| m.0).collect::<Vec<_>>(), &look);
         merge_ids.retain(|m| joining.contains(&m.0));
     }
-    let ap = NewArt::plain(Appearance::basic(paint, Paint::None, 1.0));
     if merge_ids.is_empty() {
-        return insert_look(s, "Blob Brush", path_kind(region), ap, None, keep_selected);
+        return insert_look(s, "Blob Brush", path_kind(region), look, None, keep_selected);
     }
     let mut inputs: Vec<(&PathData, FillRule)> = vec![(&region, FillRule::NonZero)];
     inputs.extend(merge_ids.iter().map(|(_, pd, r)| (pd, *r)));
     let merged = po::try_unite_all(&inputs).map_err(|e| EngineError::Other(e.to_string()))?;
     let Some(keep) = st.doc.paint_order(merge_ids.iter().map(|m| m.0)).last().copied() else {
-        return insert_look(s, "Blob Brush", path_kind(region), ap, None, keep_selected);
+        return insert_look(s, "Blob Brush", path_kind(region), look, None, keep_selected);
     };
     let others: Vec<NodeId> = merge_ids.iter().map(|m| m.0).filter(|id| *id != keep).collect();
+    // The matching objects of a Global Edit keep their own paints.
+    let refit = !crate::cmd::globaledit::shares_paints(st, keep, keep_selected);
     let grow = |d: &mut Document, sel: &mut Selection| {
         *path_mut(d, keep)? = merged;
+        if refit && let Some(n) = d.node_mut(keep) {
+            look.fit_fill(n);
+        }
         remove_each(d, &others)?;
         if keep_selected {
             sel.set([keep]);

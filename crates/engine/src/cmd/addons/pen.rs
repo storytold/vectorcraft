@@ -15,6 +15,7 @@ use vectorcraft_doc::NodeId;
 use vectorcraft_tools::addons::smart_pen;
 
 use super::super::draw2::usize_opt;
+use super::super::newart::SwatchFit;
 use super::super::oncanvas::{keeping_turn, on_canvas};
 use super::super::path::{compound_or_self, join, path_mut};
 use super::super::{CommandSpec, always, bad, checked_id, cmd, finite_numbers, has_doc, has_selection, number_or, switch_or, text_param};
@@ -159,9 +160,22 @@ enum Pick {
 
 /// Put `sp` in place of subpath `si` of path `id`, as one undo step labelled `label`.
 fn put(s: &mut Session, label: &str, id: NodeId, si: usize, sp: SubPath, pick: Pick) -> Result<()> {
+    put_with(s, label, (id, si), sp, pick, None)
+}
+
+/// [`put`] for a path that is still being drawn, which keeps the current gradients fitted to it.
+fn put_drawn(s: &mut Session, label: &str, id: NodeId, si: usize, sp: SubPath, pick: Pick) -> Result<()> {
+    let fit = s.swatch_fit(id);
+    put_with(s, label, (id, si), sp, pick, Some(&fit))
+}
+
+fn put_with(s: &mut Session, label: &str, (id, si): (NodeId, usize), sp: SubPath, pick: Pick, fit: Option<&SwatchFit>) -> Result<()> {
     s.edit(label, |d, sel| {
         let slot = path_mut(d, id)?.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
         *slot = sp;
+        if let Some(fit) = fit {
+            fit.refit(d);
+        }
         let top = compound_or_self(d, id);
         match pick {
             Pick::Keep => {}
@@ -209,7 +223,7 @@ fn append(s: &mut Session, p: &Value) -> Result<Value> {
             None => {}
         }
     }
-    put(s, "Smart Pen", id, si, sp, Pick::Anchor(k))?;
+    put_drawn(s, "Smart Pen", id, si, sp, Pick::Anchor(k))?;
     Ok(json!({ "anchor": k }))
 }
 
@@ -231,7 +245,7 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => {}
     }
-    put(s, "Close Path", id, si, sp, Pick::Whole)?;
+    put_drawn(s, "Close Path", id, si, sp, Pick::Whole)?;
     Ok(json!({}))
 }
 

@@ -9,6 +9,8 @@ use vectorcraft_doc::dependencies::dependency_order;
 use vectorcraft_doc::dimension::DimensionSource;
 use vectorcraft_doc::{Appearance, Arrowhead, Document, Node, NodeId, Selection, SymbolBoxes};
 
+use super::gradient::{item_paint_bounds, new_art_paint_on};
+use super::newart::lies_as;
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, switch_or};
 
 const CREATE: &str = "connector.create";
@@ -77,15 +79,16 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let parent = st.target_parent_for_path()?;
     let stroke = if s.paint.stroke.is_none() { Paint::solid(Color::BLACK) } else { s.paint.stroke.clone() };
-    let mut appearance = Appearance::basic(Paint::None, stroke, s.paint.stroke_width.max(1.0));
+    let mut look = super::newart::NewArt::plain_stroke(&s.paint, stroke, s.paint.stroke_width.max(1.0));
     if switch_or(p, "arrow", false, CREATE)?
-        && let Some(stroke) = appearance.stroke_mut()
+        && let Some(stroke) = look.appearance.stroke_mut()
     {
         stroke.end_arrow = Some(Arrowhead::Triangle);
     }
     let id = s.edit("Smart Connector", |doc, selection| {
         let id = doc.alloc_id();
-        let mut node = Node::path(id, route.path(a, b, a_dir, b_dir), appearance);
+        let mut node = Node::path(id, route.path(a, b, a_dir, b_dir), Appearance::default());
+        look.place(&mut node);
         node.extras_mut().connector = Some(Connector { route, start, end, keep_copied_route: false });
         doc.insert(parent, usize::MAX, node)?;
         selection.set([id]);
@@ -232,19 +235,24 @@ impl RouteChange {
     fn apply(self, doc: &mut Document, id: NodeId, selection: &mut Selection) {
         let Some(node) = doc.node_mut(id) else { return };
         node.extras_mut().connector = self.connector;
-        if let Some(new) = self.path
-            && let Some(path) = node.path_data_mut()
+        let Some(new) = self.path else { return };
+        let paint = node.appearance.stroke_paint();
+        let fitted = matches!(&paint, Paint::Gradient(g) if g.swatch.is_some() && g.geom.is_some())
+            && lies_as(&paint, &new_art_paint_on(&paint, item_paint_bounds(node, None, false)));
+        let Some(path) = node.path_data_mut() else { return };
+        // Generated bends have no identity across a rebuild. Only the endpoints follow it.
+        if (selection.anchors.contains_key(&id) || selection.key_anchor.is_some_and(|(key, _)| key == id))
+            && let (Some(old_last), Some(new_last)) = (last_anchor(path), last_anchor(&new))
         {
-            // Generated bends have no identity across a rebuild. Only the endpoints follow it.
-            if (selection.anchors.contains_key(&id) || selection.key_anchor.is_some_and(|(key, _)| key == id))
-                && let (Some(old_last), Some(new_last)) = (last_anchor(path), last_anchor(&new))
-            {
-                let mut mapping = vec![None; old_last + 1];
-                mapping[0] = Some(0);
-                mapping[old_last] = Some(new_last);
-                selection.renumber_anchors(id, &[mapping], &new);
-            }
-            *path = new;
+            let mut mapping = vec![None; old_last + 1];
+            mapping[0] = Some(0);
+            mapping[old_last] = Some(new_last);
+            selection.renumber_anchors(id, &[mapping], &new);
+        }
+        *path = new;
+        if fitted {
+            let bounds = item_paint_bounds(node, None, false);
+            node.appearance.set_paint_at(None, false, new_art_paint_on(&paint, bounds));
         }
     }
 }

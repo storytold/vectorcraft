@@ -19,7 +19,7 @@ use vectorcraft_brush::{
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, ImageBlob, ImageObject, Node, NodeId, NodeKind, PatternDef, Symbol};
 
-use super::brushsym::{apply_brush, brush_targets, roots, stroke_paint};
+use super::brushsym::{apply_brush, brush_stroke, brush_targets, roots};
 use super::clipboard::Clipboard;
 use super::clipboard::resources::SwatchChoices;
 use super::patterncmds::add_pattern;
@@ -1374,14 +1374,14 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let imported = clip.import_into(&mut probe, &choices, false)?;
     let doc_names: Vec<String> = picked.iter().map(|n| target(&imported.renamed, n)).collect();
     let paths = if apply { brush_targets(&st.doc, &roots(s, p)?) } else { vec![] };
-    let paint = stroke_paint(s);
+    let look = brush_stroke(s);
     if imported.added > 0 || !paths.is_empty() {
         let label = if imported.added > 0 { "Add to Brushes" } else { "Apply Brush" };
         s.edit(label, |d, _| {
             *d = probe;
             if let Some(first) = doc_names.first() {
                 d.unknown.insert(brush::CURRENT_KEY.into(), json!(first));
-                apply_brush(d, &paths, first, &paint);
+                apply_brush(d, &paths, first, &look);
             }
             Ok(())
         })?;

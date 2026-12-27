@@ -249,7 +249,7 @@ fn template_stroke_mut(p: &mut PaintDefaults) -> Option<&mut StrokeLayer> {
 /// Whether `a` and `b` differ in nothing but their fill, stroke and stroke weight, which a template of new art's own
 /// holds too.
 fn same_template(a: &PaintDefaults, b: &PaintDefaults) -> bool {
-    let mut a = PaintDefaults { fill: b.fill.clone(), stroke: b.stroke.clone(), stroke_width: b.stroke_width, ..a.clone() };
+    let mut a = PaintDefaults { fill: b.fill.clone(), stroke: b.stroke.clone(), places: b.places, stroke_width: b.stroke_width, ..a.clone() };
     if let (Some(st), Some(other)) = (template_stroke_mut(&mut a), b.appearance.as_ref().and_then(Appearance::stroke)) {
         st.width = other.width;
     }
@@ -273,6 +273,7 @@ fn restore_defaults(paint: &mut PaintDefaults, gesture: &SelectGesture) {
         *paint = PaintDefaults {
             fill: paint.fill.clone(),
             stroke: paint.stroke.clone(),
+            places: paint.places,
             stroke_width: paint.stroke_width,
             patterns: std::mem::take(&mut paint.patterns),
             ..before.clone()

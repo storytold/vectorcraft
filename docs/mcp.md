@@ -1854,8 +1854,8 @@ In `paint.setFill` and `paint.setStroke`, `pattern` names a pattern of the docum
 coordinates, the identity when it is left out. For an object selected in a symbol instance, type included, the matrix
 goes to the symbol's own coordinates, as in `symbol.instance.setAppearance`, and a graph that draws its labels again places the pattern from each label's own origin; both
 are VectorCraft's own rules. A `pattern` that the document does not have, one next to a `color`, `swatch`, `tint`,
-`gradient` or `none`, a `patternMatrix` without a `pattern`, and a matrix that is not six finite numbers or that cannot
-be undone are errors, and nothing changes. So is a `pattern` for the characters of type that has no place for it, such
+`gradient` or a `none` of true, a `patternMatrix` without a `pattern`, and a matrix that is not six finite numbers or that
+cannot be undone are errors, and nothing changes. A `none` of false is ignored. It is also an error to give a `pattern` for the characters of type that has no place for it, such
 as type flattened to a line, whose characters take a pattern `swatch` all the same. `livePaint.fill`, `livePaint.strokeEdge` and the `fill` and `stroke` of
 `appearance.setNewArt` take `pattern` and `patternMatrix` with the same rules, and the matrix goes to document
 coordinates there too, so the next object drawn shows the pattern where the document has it.
@@ -1863,9 +1863,9 @@ coordinates there too, so the next object drawn shows the pattern where the docu
 `appearance.setItem`, and the `fill` and `stroke` of `symbol.instance.setAppearance`, `shapeBuilder.merge` (`fill` only)
 and `shapeBuilder.copyRegion`, also refuse a `pattern` next to one of those five. `swatch.new` and `swatch.edit` refuse
 a `tint` next to a `pattern` (inside `paint` for `swatch.edit`), but use the `pattern` before a `color`, `swatch`, `gradient` or `none`. They also refuse
-`patternMatrix`, since a swatch holds a pattern without a placement. In `paint.setFill`, `paint.setStroke` and
-`appearance.setItem`, a pattern `swatch` keeps the placement of a pattern paint it replaces. In `livePaint.fill` and `livePaint.strokeEdge` it
-takes the placement the swatch holds, the identity for a pattern's own swatch.
+`patternMatrix`, since a swatch holds a pattern without a placement. In `paint.setFill`, `paint.setStroke`,
+`appearance.setItem`, `livePaint.fill` and `livePaint.strokeEdge`, a pattern `swatch` keeps the placement of a pattern
+paint it replaces.
 On type too a pattern `swatch` keeps the placement of the pattern it replaces (a graph's labels keep it
 until the graph draws them again, as with `patternMatrix`). A swatch that an opened file gave a placement of its own
 uses that one. An object selected in a symbol instance is the exception, as VectorCraft's own rule: a swatch without a
@@ -1902,9 +1902,10 @@ Appearance item, they recolor the active proxy's fills or strokes of the objects
 `paint.lastGradient` re-apply the last solid color or gradient, and `paint.recent` returns the recent colors that every
 paint command (and the eyedropper) feeds: up to 30, newest first and each once, kept across documents for the session.
 A solid color updates the last color and the recent colors, a gradient only the last gradient, and a pattern or None nothing.
-In a `command.batch` that is no preview, a `standalonePaints` step, also a `shape.drawTrail` shape with `standalonePaints: true`,
-remembers the last paint applied so far as it ends, its own or that of a step before it, so a later step can use it. A paint
-applied after the last such step is remembered when the batch ends. A preview remembers only its last paint, when it is kept.
+In a `command.batch` that is no preview and has no `discard: true`, a `standalonePaints` step, also a `shape.drawTrail` shape
+with `standalonePaints: true`, remembers the last paint applied so far as it ends, its own or that of a step before it, so a
+later step can use it. A paint applied after the last such step is remembered when the batch ends. A preview remembers only its
+last paint, when it is kept, and a batch with `discard: true` that succeeds remembers none.
 `paint.proxies` returns what the proxies show: the fill and stroke, which one is active, and whether the selected
 objects' fills or strokes differ (`fillMixed` / `strokeMixed`, drawn as a "?" proxy). While the Type tool has
 characters selected, each proxy shows the first selected character's paint and compares only those characters.
@@ -4079,8 +4080,13 @@ draws the extent ellipse, aspect dot and center ring of a radial gradient, witho
 for a conic gradient is an error. A negative `aspect` mirrors the sweep (counterclockwise), as reflecting the object
 does; for the other kinds a negative `aspect` is an error. The Gradient panel's Aspect Ratio field and the aspect dot
 keep a mirrored sweep mirrored. The default gradient for new art, and the Live Paint Bucket's, fits each object it
-paints and keeps no aspect, so `paint.editGradient` with an `aspect` is an error when it edits no object (nothing
-selected, the bucket's gradient without `ids`, or a fill edit of a Live Paint group without faces) and leaves the default as it was. Dither and Method apply as they do to a linear gradient. PDF export writes it as a
+paints. When it was chosen as a gradient swatch, each object takes the swatch's aspect, focal point and direction, as
+when `paint.setFill` or `paint.setStroke` applies the swatch to the object, and a path that the Pen, Smart Pen,
+Curvature or Quick Pen tool draws keeps the gradient fitted to the box it has so far, also when an end of it joins
+another path. A pattern swatch chosen that way keeps the placement of the pattern it replaces on a face or an edge the
+bucket paints, also after an object that shows the same pattern is selected. Another default gradient has no aspect, and
+`paint.editGradient` with an `aspect` is an error when it edits no object (nothing selected, the bucket's gradient without
+`ids`, or a fill edit of a Live Paint group without faces) and leaves the default as it was. Dither and Method apply as they do to a linear gradient. PDF export writes it as a
 function-based shading (type 1) whose calculator function turns the angle into the ramp, and PDF import reads a
 function-based shading whose color turns around the origin of its space back as a conic gradient, with its stops'
 opacity, also when the origin lies outside the painted area; in a PDF/A file, or with more than 97 stops on its
@@ -10173,6 +10179,8 @@ already walks Image Trace. Short agent entry points:
   `brush.objectOptions` and `object.expandBrush` change paths, compound paths and compound shapes. An object in a
   compound path or compound shape, at any depth, stands for the outermost compound it is in, whose stroke is the one
   drawn. For `brush.apply`, `brush.remove` and `brush.objectOptions`, the reply’s `ids` name that compound.
+  An object without a painted stroke takes the current stroke from `brush.apply`, a gradient swatch fitted to its own
+  box, or black when the current stroke is none.
   For `object.expandBrush`, the originals are removed and the reply’s `ids` name the replacement groups; use those
   returned group IDs for later commands. The Brushes panel and Brush Options read the compound's brush for it.
   Expanding a brushed compound shape makes the brush art around the area its members make, and the group that replaces
@@ -11279,8 +11287,14 @@ already walks Image Trace. Short agent entry points:
   they are. An edge that it strokes has all its strokes replaced the same way by one stroke with the paint and weight,
   which keeps the dashes, caps, joins and arrowheads of the edge's topmost shown stroke (of its topmost stroke when every
   stroke is hidden), and its fills stay as they are. A part with no fill or stroke gets a fill below its strokes or a stroke
-  above its fills. A fill or stroke of none leaves one row of none, so no fill or stroke of the part draws. These rules
-  for what faces and edges join and what paints match are VectorCraft's own. The help page describes the gestures:
+  above its fills. A fill or stroke of none leaves one row of none, so no fill or stroke of the part draws; a part with no
+  row of that kind gets none. A gradient or a swatch is placed on each face or edge as `paint.setFill` and `paint.setStroke`
+  place it on an object: a gradient with an `aspect` and no `start` and `end`, and a gradient `swatch`, fit its own bounds
+  (an edge's grown by half the stroke's width). A gradient swatch keeps its aspect and its focal point's place in the
+  ellipse. As in `paint.setStroke`, a `gradient` with a `dither` of true given for an edge is an error (a gradient `swatch`
+  keeps its own dither), and so is a `tint` without a `swatch` in either command. Paints match wherever a gradient or a pattern lies on its part: a gradient matches one with the same gradient settings, contour, angle, aspect, focal point in its ellipse
+  and swatch, a pattern the same pattern, and a freeform gradient with placed points only an equal one. These rules for
+  what faces and edges join, how a paint is placed and what paints match are VectorCraft's own. The help page describes the gestures:
   https://helpx.adobe.com/illustrator/desktop/paint-and-fill/learn-painting-basics/paint-with-the-live-paint-bucket-tool.html.
   `livePaint.fill {scope}` and `livePaint.strokeEdge {scope}` take `scope` as `"one"` (the default), `"connected"` or
   `"samePaint"`; any other value is an error and changes nothing. `match` is a paint in the model JSON that
@@ -15405,8 +15419,10 @@ or pulls handles out in line with the neighbouring anchors (a smooth anchor keep
 on top of each other, and an open path becomes one path per piece. Each cut leaves one of its two anchors selected,
 so `path.moveAnchors {dx, dy}` (or a Direct Selection drag) pulls the path apart there; `path.join {}` (Connect
 Selected End Points) joins the ends again. The Control Bar, Properties, and Contextual Task Bar enable Join and
-Connect when Object › Path › Join is available. `path.join {ids: [a, b], ends: ["last", "first"]}` joins the ends asked for
-(the Pen's join, #776: drawing on from one open path, a click on another's end makes them one path). `path.averageJoin {to: "corner"|"smooth", ids?}`
+Connect when Object › Path › Join is available. `path.join {ids: [a, b], ends: ["last", "first"]}` joins the ends asked for.
+For the Pen's join (drawing on from one open path, a click on another's end makes them one path), the Pen passes
+`drawing: true`. With two `ids` and `subpaths`, this refits current gradient swatches already fitted to the first path
+onto the joined path. `drawing` is a boolean that defaults to `false`. `path.averageJoin {to: "corner"|"smooth", ids?}`
 (Average & Join, Cmd+Alt+Shift+J) moves two ends to their midpoint and joins them there, the joined anchor a corner or a smooth point, in one
 undo step: the two direct-selected anchors when they are open path ends, else the nearest ends of the two open paths in `ids` or the
 selection (both ends of one, closing it); anything else is refused. `path.convertAnchor {id, subpath?, anchor, to, x?, y?}` and

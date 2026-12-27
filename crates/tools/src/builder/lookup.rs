@@ -1,3 +1,5 @@
+use vectorcraft_color::{GradientGeom, GradientKind, GradientPaint};
+
 use super::*;
 
 /// Names starting with this mark a Live Paint group that stores no Gap Options, together with its
@@ -217,6 +219,49 @@ pub fn lp_stroke_paint(edge: &Node) -> Paint {
             _ => None,
         })
         .unwrap_or(Paint::None)
+}
+
+/// Whether the paints `a` and `b` of two Live Paint faces, or of two edges, are the same paint. Where
+/// a gradient or a pattern lies on its face or edge is not compared, since each one can be placed on
+/// its own box: a gradient matches one with the same colors, kind, angle, aspect, focal point in its
+/// ellipse and swatch, and a pattern the same pattern. A freeform gradient's points belong to the
+/// shape they are on, so it matches only an equal one.
+pub fn same_lp_paint(a: &Paint, b: &Paint) -> bool {
+    match (a, b) {
+        (Paint::Gradient(a), Paint::Gradient(b)) if a.freeform.is_none() && b.freeform.is_none() => {
+            a.gradient == b.gradient && a.swatch == b.swatch && a.contour == b.contour && same_gradient_shape(a, b)
+        }
+        (Paint::Pattern { pattern: a, .. }, Paint::Pattern { pattern: b, .. }) => a == b,
+        _ => a == b,
+    }
+}
+
+/// Whether gradients `a` and `b` run in the same direction, with the same aspect and with the focal
+/// point at the same place in their extent ellipse, whatever boxes they lie on. A placed gradient
+/// runs along its vector, and one without a vector, or with a vector of no length, at its angle. A
+/// gradient with a vector of no length matches only another such gradient, since one of most kinds
+/// draws flat (a contour gradient ignores its vector).
+fn same_gradient_shape(a: &GradientPaint, b: &GradientPaint) -> bool {
+    const NEAR: f64 = 1e-6;
+    let flat = |g: &GradientPaint| g.gradient.kind != GradientKind::Contour && g.geom.is_some_and(|geom| geom.length() == 0.0);
+    if flat(a) != flat(b) {
+        return false;
+    }
+    let angle = |g: &GradientPaint| g.geom.filter(|geom| geom.length() > 0.0).map_or(g.angle, |geom| geom.angle_deg());
+    let aspect = |g: &GradientPaint| g.geom.map_or(1.0, |geom| geom.aspect);
+    let focal = |g: &GradientPaint| {
+        let geom = g.geom.as_ref()?;
+        // Measured from the ellipse's center, which loses no precision far from the origin.
+        let centered = GradientGeom { start: Point::ORIGIN, end: (geom.end - geom.start).to_point(), ..*geom };
+        Some((centered.unit_frame()?.inverse() * (geom.focal? - geom.start).to_point()).to_vec2())
+    };
+    let turn = (angle(a) - angle(b) + 180.0).rem_euclid(360.0) - 180.0;
+    let shift = focal(a).unwrap_or_default() - focal(b).unwrap_or_default();
+    let (aspect_a, aspect_b) = (aspect(a), aspect(b));
+    turn.abs() < NEAR
+        && (aspect_a - aspect_b).abs() < NEAR
+        && (a.gradient.kind != GradientKind::Conic || aspect_a.is_sign_negative() == aspect_b.is_sign_negative())
+        && shift.hypot() < NEAR
 }
 
 /// Whether Live Paint edge `edge` draws no stroke ([`lp_stroke_paint`] is [`Paint::None`]).
@@ -472,9 +517,9 @@ impl LpEdgeGrid {
 }
 
 /// The edges of Live Paint group `group` that are not hidden and are joined to edge `start` through
-/// edges that draw with stroke paint `paint` ([`lp_stroke_paint`]), `start` first: `start`, and each
-/// edge that draws with that stroke paint and has an end (the first or last point of one of its subpaths) within [`LP_JOIN_TOL`] of an
-/// end of an edge already reached.
+/// edges that draw with stroke paint `paint` ([`lp_stroke_paint`], compared by [`same_lp_paint`]),
+/// `start` first: `start`, and each edge that draws with that stroke paint and has an end (the first or
+/// last point of one of its subpaths) within [`LP_JOIN_TOL`] of an end of an edge already reached.
 /// Empty when `start` is not an edge of `group` that is not hidden.
 pub fn connected_edges(group: &Node, start: NodeId, paint: &Paint) -> Vec<NodeId> {
     connected_edges_through(group, start, paint, &[])
@@ -484,8 +529,10 @@ pub fn connected_edges(group: &Node, start: NodeId, paint: &Paint) -> Vec<NodeId
 /// whatever paint they draw with now.
 pub fn connected_edges_through(group: &Node, start: NodeId, paint: &Paint, through: &[NodeId]) -> Vec<NodeId> {
     use std::collections::{HashMap, HashSet};
-    let es: Vec<&Arc<Node>> =
-        edges(group).into_iter().filter(|e| e.visible && (e.id == start || through.contains(&e.id) || lp_stroke_paint(e) == *paint)).collect();
+    let es: Vec<&Arc<Node>> = edges(group)
+        .into_iter()
+        .filter(|e| e.visible && (e.id == start || through.contains(&e.id) || same_lp_paint(&lp_stroke_paint(e), paint)))
+        .collect();
     // The first and last points of each subpath of each edge.
     let ends: Vec<Vec<Point>> = es
         .iter()

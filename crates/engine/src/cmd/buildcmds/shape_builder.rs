@@ -1,8 +1,23 @@
+use vectorcraft_tools::SwatchPlace;
+
+use super::super::gradient::{new_art_paint_on, new_stroke_bounds};
 use super::{
-    Arc, Beside, BuilderMap, EngineError, FillRule, Node, NodeId, PathData, Point, Rect, Result, Session, Touched, Value, as_one_key, b, bad,
+    Arc, Beside, BuilderMap, EngineError, FillRule, Node, NodeId, Paint, PathData, Point, Rect, Result, Session, Touched, Value, as_one_key, b, bad,
     check_numbers, f64_or, fill_param, finite, gap_param, ids_json, is_blend_key, json, marquee_param, named_ids, number_or, outermost, paint_param,
     po, point_param, points_param, remnant, replace_leaves, replace_with_pieces, root_ids, sb_gaps_too_many, shape_node, switch_or,
 };
+
+/// Give `n` the fill (`fill`) or stroke `paint`, fitted to the box it paints when it is a current
+/// gradient with the shape of its swatch (`shaped`).
+fn give_paint(n: &mut Node, fill: bool, paint: &Paint, shaped: bool) {
+    let paint = if shaped {
+        let bounds = if fill { n.geometric_bounds() } else { new_stroke_bounds(n, paint) };
+        new_art_paint_on(paint, bounds)
+    } else {
+        paint.clone()
+    };
+    n.appearance.set_paint_at(None, fill, paint);
+}
 
 pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "shapeBuilder.merge";
@@ -34,9 +49,10 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
             _ => return Err(bad(C, format!("pickColorFrom is \"artwork\" or \"swatches\", not {v}"))),
         },
     };
-    let fill = match fill_param(s, p, C)? {
-        None if swatches => Some(s.paint.fill.clone()),
-        f => f,
+    // The current fill fits the box of what it paints with the shape its swatch gives it.
+    let (fill, shaped) = match fill_param(s, p, C)? {
+        None if swatches => (Some(s.paint.shown(true)), matches!(s.paint.swatch_place(true), Some(SwatchPlace::Gradient { .. }))),
+        f => (f, false),
     };
     let roots = root_ids(s, p)?;
     let gap = gap_param(p);
@@ -89,7 +105,7 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
                     rest.id = leaf.id;
                 }
                 if let (Some(f), Some(run)) = (&fill, nodes.last_mut()) {
-                    run.appearance.set_stroke(f.clone());
+                    give_paint(run, false, f, shaped);
                 }
                 let nodes = as_one_key(d, leaf.id, nodes);
                 let ids: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
@@ -107,7 +123,7 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(f) = &fill
                 && let Some(n) = d.node_mut(split)
             {
-                n.appearance.set_stroke(f.clone());
+                give_paint(n, false, f, shaped);
             }
             // The roots stay selected, with the two paths in place of the path when it was one.
             let ids: Vec<NodeId> = roots.iter().flat_map(|r| if *r == leaf.id { new_ids.clone() } else { vec![*r] }).collect();
@@ -191,7 +207,7 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
             if !erase && !union.is_empty() && Some(i) == style_src {
                 let mut m = shape_node(d, union.clone(), Some(leaf));
                 if let Some(f) = &fill {
-                    m.appearance.set_fill(f.clone());
+                    give_paint(&mut m, true, f, shaped);
                 }
                 merged_id = Some(m.id);
                 out.get_or_insert_with(|| vec![leaf.clone()]).push(m);
@@ -236,9 +252,18 @@ fn copy_region(s: &mut Session, p: &Value, c: &str) -> Result<Value> {
     if !(0.0..=po::SHAPE_BUILDER_MAX_GAP).contains(&gap) {
         return Err(bad(c, format!("gap must be 0 to {} pt, not {gap}", po::SHAPE_BUILDER_MAX_GAP)));
     }
-    let fill = paint_param(s, p, "fill", c)?.unwrap_or_else(|| s.paint.fill.clone());
-    let stroke = paint_param(s, p, "stroke", c)?.unwrap_or_else(|| s.paint.stroke.clone());
-    let look = s.new_art_look(fill, stroke, s.paint.stroke_width);
+    let fill = paint_param(s, p, "fill", c)?;
+    let stroke = paint_param(s, p, "stroke", c)?;
+    let mut look = s.new_art_look(
+        fill.clone().unwrap_or_else(|| s.paint.fill.clone()),
+        stroke.clone().unwrap_or_else(|| s.paint.stroke.clone()),
+        s.paint.stroke_width,
+    );
+    for (fill, paint) in [(true, fill), (false, stroke)] {
+        if let Some(paint) = paint {
+            look.keep_explicit_paint(fill, paint);
+        }
+    }
     let area = {
         let st = s.doc()?;
         let d = &st.doc;

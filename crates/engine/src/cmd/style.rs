@@ -246,6 +246,16 @@ fn unitized(mut ap: Appearance, from: Option<Rect>) -> Appearance {
     ap
 }
 
+/// The object supplying the fill and stroke rows that [`captured`] takes from `n`.
+pub(super) fn capture_source(n: &Node) -> &Node {
+    if !n.appearance.items.is_empty() || matches!(n.kind, NodeKind::Text(_)) {
+        return n;
+    }
+    let mut leaves = vec![];
+    painted(n, true, &mut leaves);
+    leaves.last().copied().unwrap_or(n)
+}
+
 /// The appearance a new or redefined style takes from `n`: its own. A group without fills or
 /// strokes of its own lends those of its topmost painted object, and type its characters' fill
 /// and stroke. Placed gradients come relative to the unit box (from the bounds of the object
@@ -266,9 +276,8 @@ pub(crate) fn captured(n: &Node) -> Appearance {
             }
         }
         _ => {
-            let mut leaves = vec![];
-            painted(n, true, &mut leaves);
-            if let Some(top) = leaves.last().filter(|l| l.id != n.id) {
+            let top = capture_source(n);
+            if top.id != n.id {
                 // The topmost object's own effects apply before the group's.
                 let top = captured(top);
                 ap.items = top.items;
