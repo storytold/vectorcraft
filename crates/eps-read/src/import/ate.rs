@@ -32,8 +32,8 @@ use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::MAX_AKI;
 use vectorcraft_doc::{
     Burasagari, CharPosition, CharStyle, DocSetup, HyphenationOptions, JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LineCap, LineJoin,
-    Mojikumi, Node, NodeId, NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect, TabAlign, TabStop, TextKind, TextObject, TextRun,
-    TextStyleDef,
+    Mojikumi, Node, NodeId, NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect, SingleWordJustify, TabAlign, TabStop, TextKind, TextObject,
+    TextRun, TextStyleDef,
 };
 
 use super::ai::TypePaint;
@@ -575,6 +575,9 @@ struct Para {
     /// Letter Spacing and Glyph Scaling, each `[min, desired, max]` as a share (1.0 is 100%).
     /// `None` where the paragraph leaves the key out or keeps a value that can't be read.
     spacing: [Option<[f64; 3]>; 3],
+    /// Key 20: Single Word Justification, in the numbers of `justify`: 0 left, 1 right, 2 center, 6
+    /// Full Justify. `None`: the default, where no level has a value that can be read.
+    single_word: Option<u8>,
     /// Key 30, its list (key 0): the tab stops, each its position from the frame's left edge (key
     /// 0) and alignment (key 1: 0 left, the default, 1 center, 2 right, 3 decimal, in the order of
     /// the Tabs panel's buttons), sorted. A stop that can't be read is left out, and so are those
@@ -1075,17 +1078,25 @@ impl Texts {
     /// attributes that the sheets set (key 32) are read as those of a character sheet are
     /// ([`set_char_attrs`]), at the values type in the paragraph style alone has.
     pub(super) fn paragraph_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>, unlinked: f64) -> Vec<TextStyleDef> {
+        let normal_rtl = self.para(None).rtl;
         self.para_sheets
             .iter()
             .zip(&self.para_style_names)
             .filter_map(|(sheet, name)| {
                 let name = name.as_ref()?;
                 let own_scale = scale * style_scale(name, NORMAL_PARA_STYLE, own_scales, unlinked);
-                let mut attrs = para_style(&self.para(Some(sheet)), own_scale).style_attrs();
+                let para = self.para(Some(sheet));
+                let mut attrs = para_style(&para, own_scale).style_attrs();
                 let set = set_by(sheet, &self.para_sheets, MAX_SHEETS_BASED_ON + 1, "5", based_on_para);
                 if name != NORMAL_PARA_STYLE {
                     let sets = |keys: &[&str]| keys.iter().any(|key| set.iter().any(|features| features.get(key).is_some()));
-                    attrs.retain(|field, _| PARA_STYLE_ATTRS.iter().any(|(keys, fields)| fields.contains(&field.as_str()) && sets(keys)));
+                    // Another direction than Normal's turns round the left or right alignment of a single
+                    // word that Normal gives.
+                    let turned = matches!(para.single_word, Some(0 | 1)) && para.rtl != normal_rtl;
+                    attrs.retain(|field, _| {
+                        (turned && field == "justification")
+                            || PARA_STYLE_ATTRS.iter().any(|(keys, fields)| fields.contains(&field.as_str()) && sets(keys))
+                    });
                 }
                 let mut def = TextStyleDef::new(name, attrs);
                 let characters: Vec<&Val> = set.iter().filter_map(|features| features.get("32")).collect();
@@ -1290,7 +1301,43 @@ impl Texts {
         };
         texts.bound_named_paragraph_tabs(MAX_PARA_STYLE_TABS);
         texts.leave_out_default_characters();
+        if crate::ai_editing::last_lines_by_page(data) {
+            texts.turn_last_lines();
+        }
         Some(texts)
+    }
+
+    /// Gives the paragraphs and paragraph sheets of data with the sides of a justified paragraph's
+    /// last line by the page ([`crate::ai_editing::last_lines_by_page`]) the numbers of key 0 that
+    /// other files have: 3 and 4 are each other's in a right-to-left paragraph.
+    fn turn_last_lines(&mut self) {
+        // The number of a run or sheet with one of the two, a run's own where its sheet changes.
+        let turned = |texts: &Texts, run: &Val| {
+            let chain = texts.para_chain(Some(run));
+            let pick = |k: &str| chain.iter().find_map(|s| s.get(k)).or_else(|| texts.para_defaults.get(k)).and_then(Val::num);
+            let justify = pick("0").filter(|v| *v == 3.0 || *v == 4.0)?;
+            Some(if pick("33") == Some(1.0) { 7.0 - justify } else { justify })
+        };
+        let set = |entry: &mut Val, justify: Option<f64>| {
+            if let (Some(Val::Dict(features)), Some(justify)) = (entry.get_mut("5"), justify) {
+                features.insert("0".into(), Val::Num(justify));
+            }
+        };
+        let mut stories = std::mem::take(&mut self.stories);
+        for story in &mut stories {
+            let Some(Val::List(runs)) = story.get_mut("0").and_then(|s| s.get_mut("5")).and_then(|p| p.get_mut("0")) else { continue };
+            for entry in runs.iter_mut().filter_map(|run| run.get_mut("0")?.get_mut("0")) {
+                let justify = turned(self, entry);
+                set(entry, justify);
+            }
+        }
+        self.stories = stories;
+        // A sheet that sets neither its alignment nor its direction takes Normal's.
+        let own = |sheet: &Val| sheet.get("5").is_some_and(|features| features.get("0").or(features.get("33")).is_some());
+        let sheets: Vec<Option<f64>> = self.para_sheets.iter().map(|sheet| turned(self, sheet).filter(|_| own(sheet))).collect();
+        for (sheet, justify) in self.para_sheets.iter_mut().zip(sheets) {
+            set(sheet, justify);
+        }
     }
 
     /// Frame `i` of the document, if it is of a kind this reads.
@@ -1509,6 +1556,10 @@ impl Texts {
             // one isn't walked again for every run.
             spacing: ["17", "18", "19"].map(|k| match pick(k).map(Val::list) {
                 Some([a, b, c]) => Some([a.num()?, b.num()?, c.num()?]),
+                _ => None,
+            }),
+            single_word: levels().find_map(|s| match s.get("20") {
+                Some(Val::Num(v)) if [0.0, 1.0, 2.0, 6.0].contains(v) => Some(*v as u8),
                 _ => None,
             }),
             hyphenation: {
@@ -2951,6 +3002,8 @@ fn para_style(p: &Para, scale: f64) -> ParaStyle {
             1 if p.rtl => Justify::Left,
             1 => Justify::Right,
             2 => Justify::Center,
+            3 if p.rtl => Justify::JustifyRight,
+            4 if p.rtl => Justify::JustifyLeft,
             3 => Justify::JustifyLeft,
             4 => Justify::JustifyRight,
             5 => Justify::JustifyCenter,
@@ -2977,7 +3030,14 @@ fn para_style(p: &Para, scale: f64) -> ParaStyle {
                 letter_spacing: letter.map_or(d.letter_spacing, |v| v.map(justification_percent)),
                 glyph_scaling: glyph.map_or(d.glyph_scaling, |v| v.map(justification_percent)),
                 auto_leading: p.auto_leading.map_or(d.auto_leading, justification_percent),
-                ..d
+                single_word: match p.single_word {
+                    Some(0) if p.rtl => SingleWordJustify::AlignRight,
+                    Some(1) if p.rtl => SingleWordJustify::AlignLeft,
+                    Some(0) => SingleWordJustify::AlignLeft,
+                    Some(1) => SingleWordJustify::AlignRight,
+                    Some(2) => SingleWordJustify::AlignCenter,
+                    _ => SingleWordJustify::FullJustify,
+                },
             };
             // Out of range or out of order, as `text.setFormat` would refuse them.
             j.keep_in_range();
@@ -3101,7 +3161,7 @@ const PARA_STYLE_ATTRS: &[(&[&str], &[&str])] = &[
     (&["3"], &["right_indent"]),
     (&["4"], &["space_before"]),
     (&["5"], &["space_after"]),
-    (&["7", "17", "18", "19"], &["justification"]),
+    (&["7", "17", "18", "19", "20"], &["justification"]),
     (&["9"], &["hyphenate"]),
     (&["10", "11", "12", "13", "14", "15"], &["hyphenation"]),
     (&["23"], &["bunri_kinshi"]),
@@ -3362,9 +3422,98 @@ mod tests {
         assert_eq!(justify(b"/0 0"), Justify::Right);
         assert_eq!(justify(b"/0 1 /33 1"), Justify::Left);
         assert_eq!(justify(b"/0 2"), Justify::Center);
+        // The last line of justified type too.
+        assert_eq!(justify(b"/0 3"), Justify::JustifyRight);
+        assert_eq!(justify(b"/0 4"), Justify::JustifyLeft);
         // Left to right keeps them.
         assert_eq!(justify(b"/0 0 /33 0"), Justify::Left);
         assert_eq!(justify(b"/0 1 /33 0"), Justify::Right);
+        assert_eq!(justify(b"/0 3 /33 0"), Justify::JustifyLeft);
+        assert_eq!(justify(b"/0 4 /33 0"), Justify::JustifyRight);
+    }
+
+    /// Key 20 is Single Word Justification, its left and right each other's in a right-to-left
+    /// paragraph. A value that can't be read takes the paragraph style's, and Full Justify is the default.
+    #[test]
+    fn a_paragraph_keeps_its_single_word_justification() {
+        let texts = |normal: &str| with_para_sheets("", &[("Normal", format!("/5 << {normal} >>").as_str())], "/0 3");
+        let single = |normal: &str, own: &str| {
+            let run = read(format!("/5 << {own} >> /6 0").as_bytes()).unwrap();
+            para_style(&texts(normal).para(Some(&run)), 1.0).justification.single_word
+        };
+        for (own, want) in [
+            ("", SingleWordJustify::FullJustify),
+            ("/20 0", SingleWordJustify::AlignLeft),
+            ("/20 1", SingleWordJustify::AlignRight),
+            ("/20 2", SingleWordJustify::AlignCenter),
+            ("/20 6", SingleWordJustify::FullJustify),
+            ("/20 0 /33 1", SingleWordJustify::AlignRight),
+            ("/20 1 /33 1", SingleWordJustify::AlignLeft),
+            ("/20 2 /33 1", SingleWordJustify::AlignCenter),
+        ] {
+            assert_eq!(single("", own), want, "{own}");
+        }
+        for unreadable in ["/20 7", "/20 -1", "/20 0.5", "/20 /nil"] {
+            assert_eq!(single("", unreadable), SingleWordJustify::FullJustify, "{unreadable}");
+            assert_eq!(single("/20 2", unreadable), SingleWordJustify::AlignCenter, "{unreadable}");
+        }
+        assert_eq!(single("/20 2", "/20 6"), SingleWordJustify::FullJustify);
+        // The run's direction turns the style's alignment round.
+        assert_eq!(single("/20 0", "/33 1"), SingleWordJustify::AlignRight);
+    }
+
+    /// Data VectorCraft wrote without its header's mark has the side of a justified paragraph's last
+    /// line by the page in right-to-left paragraphs too, and paragraphs and styles keep that side.
+    /// Marked data and other apps' have it by the paragraph's direction.
+    #[test]
+    fn unmarked_data_keeps_the_side_of_its_last_lines() {
+        use Justify::{Center, JustifyLeft, JustifyRight};
+        let runs = ["", "/0 4", "/33 0", "/0 2"].map(|own| format!("<< /0 << /0 << /0 () /5 << {own} >> /6 0 >> >> /1 1 >>")).join(" ");
+        let document = format!(
+            "/0 << /1 << /0 [ ] >> /6 << /0 [ << /0 << /0 (Normal) /5 << /0 3 /33 1 >> >> >> << /0 << /0 (Latin) /5 << /0 4 /33 0 >> /6 0 >> >> \
+             << /0 << /0 (Plain) /5 << /2 1 >> /6 0 >> >> ] >> /8 << /0 [ ] >> >>\n/1 << /1 [ << /0 << /5 << /0 [ {runs} ] >> >> >> ] /2 << >> >>\n"
+        );
+        let own = crate::ai_editing::CREATOR_TEXT;
+        let mark = format!("%{}\n", crate::ai_editing::LAST_LINES_BY_DIRECTION);
+        let by_direction = ([JustifyRight, JustifyLeft, JustifyLeft, Center], JustifyRight);
+        for (creator, mark, (paras, normal)) in [
+            (own, "", ([JustifyLeft, JustifyRight, JustifyLeft, Center], JustifyLeft)),
+            (own, mark.as_str(), by_direction),
+            ("Some App 1.0", "", by_direction),
+        ] {
+            let data = format!(
+                "%!PS-Adobe-3.0\n%%Creator: {creator}\n{mark}%%EndComments\n%AI11_BeginTextDocument\n/AI11TextDocument : /ASCII85Decode ,\n{}\n%AI11_EndTextDocument\n",
+                crate::ps::ascii85(document.as_bytes())
+            );
+            let texts = Texts::read(data.as_bytes()).unwrap();
+            let runs = texts.stories[0].get("0").and_then(|s| s.get("5")).and_then(|p| p.get("0")).unwrap().list();
+            let read: Vec<_> = runs.iter().map(|run| para_style(&texts.para(run.get("0").and_then(|r| r.get("0"))), 1.0).justify).collect();
+            assert_eq!(read, paras, "{creator} {mark}");
+            let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0);
+            let defined: Vec<_> = defs.iter().map(|def| def.attrs.get("justify").cloned()).collect();
+            assert_eq!(defined, [Some(serde_json::json!(normal)), Some(serde_json::json!(JustifyRight)), None], "{creator} {mark}");
+        }
+    }
+
+    /// A paragraph style of another direction than Normal's also sets the justification options where
+    /// Normal aligns single words left or right, which the direction turns round, and only there.
+    #[test]
+    fn a_style_that_sets_a_direction_turns_normals_single_word_alignment_round() {
+        let options = |normal: &str, own: &str| {
+            let sheets = [("Normal", format!("/5 << {normal} >>")), ("Body", format!("/5 << {own} >> /6 0"))];
+            let texts = with_para_sheets("", &sheets.each_ref().map(|(name, rest)| (*name, rest.as_str())), "");
+            let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0);
+            let body = defs.iter().find(|def| def.name == "Body").unwrap();
+            body.attrs.get("justification").map(|j| serde_json::from_value::<JustificationOptions>(j.clone()).unwrap().single_word)
+        };
+        assert_eq!(options("/20 0", "/33 1"), Some(SingleWordJustify::AlignRight));
+        assert_eq!(options("/20 0 /33 1", "/33 0"), Some(SingleWordJustify::AlignLeft));
+        assert_eq!(options("/20 0 /33 1", "/33 1"), None);
+        assert_eq!(options("/20 0", "/33 0"), None);
+        assert_eq!(options("/20 0", "/2 3"), None);
+        assert_eq!(options("/20 2", "/33 1"), None);
+        assert_eq!(options("", "/33 1"), None);
+        assert_eq!(options("", "/20 1"), Some(SingleWordJustify::AlignRight));
     }
 
     /// Key 7 is the paragraph's auto leading, a share of the type size; one that can't be read

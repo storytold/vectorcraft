@@ -129,7 +129,7 @@ const CHAR_FEATURES: [Key; 26] = [
 ];
 
 /// The paragraph features the reader looks at.
-const PARA_FEATURES: [Key; 26] = [
+const PARA_FEATURES: [Key; 27] = [
     ("Justification", "0", Kind::Other),
     ("FirstLineIndent", "1", Kind::Other),
     ("StartIndent", "2", Kind::Other),
@@ -147,6 +147,7 @@ const PARA_FEATURES: [Key; 26] = [
     ("WordSpacing", "17", Kind::Other),
     ("LetterSpacing", "18", Kind::Other),
     ("GlyphSpacing", "19", Kind::Other),
+    ("SingleWordJustification", "20", Kind::Other),
     ("KeepTogether", "23", Kind::Other),
     ("BurasagariType", "24", Kind::Other),
     ("KinsokuOrder", "25", Kind::Other),

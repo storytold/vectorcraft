@@ -7,11 +7,11 @@ use serde_json::{Map, Value, json};
 use vectorcraft_doc::{HyphenationOptions, JustificationOptions, Kinsoku, ParaStyle, TabStop, TextStyleDef};
 
 use super::sheets::{Attributes, Sheets, copy, overlaid, resource};
-use super::{MAX_LENGTH, MOJIKUMI, TextDoc, V, dict, held_para, hyphenation_entries, justification_entries, tab_entry};
+use super::{MAX_LENGTH, MOJIKUMI, SINGLE_WORD, TextDoc, V, dict, held_para, hyphenation_entries, justification_entries, tab_entry};
 use crate::import::{MAX_PARA_STYLE_TABS, NORMAL_PARA_STYLE};
 
 /// What the text document leaves out of the document's paragraph styles.
-pub(in crate::ai_editing) const PARAGRAPH_STYLES: &str = "attributes of paragraph styles other than alignment, indents, space before and after, hyphenation on or off and its options, justification spacing and auto leading, tab stops (without leaders, decimal ones aligned on a period, and up to the number the editing data has for styles), right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari, Bunri-Kinshi, built-in Mojikumi set and the character attributes that the editing data has for character styles, and paragraph styles without a name, with the name of an earlier one, with a name longer than 256 bytes, past the 4,095th or, with their fonts, past the size the editing data has for styles are left out of the editing data for other apps; a font family or a font style set alone also sets the inherited other, and a stroke set without a weight also sets the inherited weight";
+pub(in crate::ai_editing) const PARAGRAPH_STYLES: &str = "attributes of paragraph styles other than alignment, indents, space before and after, hyphenation on or off and its options, justification spacing and auto leading, Single Word Justification, tab stops (without leaders, decimal ones aligned on a period, and up to the number the editing data has for styles), right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari, Bunri-Kinshi, built-in Mojikumi set and the character attributes that the editing data has for character styles, and paragraph styles without a name, with the name of an earlier one, with a name longer than 256 bytes, past the 4,095th or, with their fonts, past the size the editing data has for styles are left out of the editing data for other apps; a font family or a font style set alone also sets the inherited other, and a stroke set without a weight also sets the inherited weight";
 
 /// The keys of a paragraph style's sheet: its attributes and the sheet it is based on.
 const ATTRIBUTES: u32 = 5;
@@ -73,7 +73,10 @@ impl ParaSheets {
             let left = stops.checked_sub(style.tabs.len())?;
             let mut own = attributes(&style, &style.tabs, at);
             own.extend(unset(&own));
-            own.retain(|(k, _)| sets(&set, *k));
+            // A single word's left or right alignment is written the other way round in a right-to-left
+            // paragraph, so a style with another direction than Normal's sets it too.
+            let turned = |k: u32, v: &V| k == SINGLE_WORD && matches!(v, V::Int(0 | 1)) && style.direction != normal.direction;
+            own.retain(|(k, v)| sets(&set, *k) || turned(*k, v));
             own.sort_by_key(|(k, _)| *k);
             room(&resource(&d.name, &own, ATTRIBUTES, Some(BASED_ON))).then(|| {
                 stops = left;
@@ -136,10 +139,11 @@ fn attributes(p: &ParaStyle, tabs: &[TabStop], scale: f64) -> Attributes {
 }
 
 /// The attributes that `features` leaves out of a paragraph or style ([`TextDoc::para_features`]), at
-/// the values paragraphs without their keys have: the default justification options (7, 17 to 19) and
+/// the values paragraphs without their keys have: the default justification options (7, 17 to 20) and
 /// hyphenation options (10 to 15), no Mojikumi set (28) and no tab stops (30).
 pub(super) fn unset(features: &[(u32, V)]) -> Attributes {
-    justification_entries(&JustificationOptions::default())
+    // Full Justify is the same in either direction.
+    justification_entries(&JustificationOptions::default(), false)
         .into_iter()
         .chain(hyphenation_entries(&HyphenationOptions::default(), 1.0))
         .chain([(MOJIKUMI, V::Name("nil")), tab_entry(&[], 1.0)])
@@ -158,7 +162,7 @@ fn sets(attrs: &Map<String, Value>, key: u32) -> bool {
         3 => &["right_indent"],
         4 => &["space_before"],
         5 => &["space_after"],
-        7 | 17..=19 => &["justification"],
+        7 | 17..=SINGLE_WORD => &["justification"],
         9 => &["hyphenate"],
         10..=15 => &["hyphenation"],
         23 => &["bunri_kinshi"],

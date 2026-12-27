@@ -417,7 +417,7 @@ private editing data. VectorCraft:
   point; only in horizontal Rainbow type spaced above 0 at Baseline or below 0 at Ascender alignment, where its path
   bends one way and the number is at most 1000, and on a large canvas, where one of the number is ten points, only
   where it moves the spacing no further than that quarter: other spacing is left out with a warning); other character
-  and paragraph attributes are left out with a warning. Tab leaders, a decimal tab's character other than a period, Single Word Justification,
+  and paragraph attributes are left out with a warning. Tab leaders, a decimal tab's character other than a period,
   kerning before a line's first character and a language the reader has no number for are among those left out. Area type with Dynamic Text (Block) is
   written with its word gap as the word spacing of its paragraphs. A story that the text document has no room for with its manual kerning,
   language, hyphenation options, justification options, tab stops and Mojikumi set is written without them, with the
@@ -434,7 +434,7 @@ private editing data. VectorCraft:
   tracking, baseline shift, rotation, kerning of 0 or Optical, capitals, position, Insert Aki, Tate-chu-yoko, Standard
   Vertical Roman Alignment, language, solid fill and solid stroke with its weight, cap, join, miter limit and overprint are
   written, the colors with their links to spot colors, global process colors and Registration. A paragraph style's
-  hyphenation options, justification spacing, Auto Leading and tab stops (those of all the styles up to 65,536) are
+  hyphenation options, justification spacing, Auto Leading, Single Word Justification and tab stops (those of all the styles up to 65,536) are
   written too. A character style's language that the text document has no number for, another manual kerning,
   small caps and a position at other proportions than Document Setup's, stroke attributes without a stroke and the
   Normal style's Standard Vertical Roman Alignment are not held. A style without a name, with the name of an earlier one (written or left out), with a

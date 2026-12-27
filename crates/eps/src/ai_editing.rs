@@ -20,7 +20,8 @@
 //!   `%AI7_GridSettings` (§2.1.1), and the version comment `%%AI8_CreatorVersion`
 //!   ([`CREATOR_VERSION`]); with patterns, `%%VectorCraftPatternRasterSpace: CanvasOrigin`
 //!   ([`PATTERN_RASTER_CANVAS`]); in an EPS, `%%VectorCraftTemplateLayers: Flagged`
-//!   ([`TEMPLATE_LAYERS_FLAGGED`]).
+//!   ([`TEMPLATE_LAYERS_FLAGGED`]); with a text document, `%%VectorCraftLastLines: Direction`
+//!   ([`LAST_LINES_BY_DIRECTION`]).
 //! - Setup: the gradients the art uses as `n Bn` and a definition of each (§3.5: `%AI5_BeginGradient:
 //!   (name)`, `(name) type stops Bd`, `[`, each stop on a `%_` line as `color style opacity 6 midpoint
 //!   rampPoint Bs`, `BD`, `%AI5_EndGradient`), those only the swatches use in a non-printing block
@@ -368,7 +369,7 @@ mod read_symbols;
 mod writer;
 mod zstd;
 pub(crate) use vectorcraft_eps_read::ai_editing::{
-    COMPACT_UNLINKED_MASK, CREATOR_TEXT, LAYER_MASK_KEY, PATTERN_RASTER_CANVAS, SUBLAYER_KEY, TEMPLATE_LAYERS_FLAGGED,
+    COMPACT_UNLINKED_MASK, CREATOR_TEXT, LAST_LINES_BY_DIRECTION, LAYER_MASK_KEY, PATTERN_RASTER_CANVAS, SUBLAYER_KEY, TEMPLATE_LAYERS_FLAGGED,
 };
 
 use program::Program;
@@ -1884,6 +1885,9 @@ fn header(doc: &Document, o: &AiEditingOptions, w: &Writer, art: Rect, first: Re
     }
     if w.template_settings {
         let _ = writeln!(s, "%{TEMPLATE_LAYERS_FLAGGED}");
+    }
+    if !w.texts.is_empty() {
+        let _ = writeln!(s, "%{LAST_LINES_BY_DIRECTION}");
     }
     // The user and the organization (§2.1.1).
     ps::push_comment(&mut s, "%%For: ", &format!("{} ()", ps::bytes(doc.metadata.author.as_bytes())));

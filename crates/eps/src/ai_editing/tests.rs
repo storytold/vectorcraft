@@ -11679,12 +11679,12 @@ fn the_language_of_type_comes_back() {
 
 /// A paragraph's hyphenation options (keys 10 to 15) and justification spacing and Auto Leading
 /// (keys 17 to 19 and 7) come back, at the ends of their ranges too, with nothing reported; a
-/// paragraph with the defaults writes none of these keys. Single Word Justification, an Auto Leading
-/// of 0 and hyphenation options out of the reader's ranges are reported and come back as the
-/// defaults, the options next to them as they were.
+/// paragraph with the defaults writes none of these keys. An Auto Leading of 0 and hyphenation
+/// options out of the reader's ranges are reported and come back as the defaults, the options next to
+/// them as they were.
 #[test]
 fn hyphenation_and_justification_options_come_back() {
-    use vectorcraft_doc::{HyphenationOptions, JustificationOptions, ParaStyle, SingleWordJustify, TextObject};
+    use vectorcraft_doc::{HyphenationOptions, JustificationOptions, ParaStyle, TextObject};
     let point = |text: &str| TextObject::point(craft_geom::Point::new(20.0, 40.0), text, style(14.0, Color::BLACK));
     let own = |hyphenation: HyphenationOptions, justification: JustificationOptions| ParaStyle { hyphenation, justification, ..ParaStyle::default() };
     let (h, j) = (HyphenationOptions::default(), JustificationOptions::default());
@@ -11738,7 +11738,6 @@ fn hyphenation_and_justification_options_come_back() {
     assert_eq!((read.letter_spacing, read.auto_leading), ([0.0, 33.3333, 50.0], 114.9902));
     // What the reader doesn't read, and what comes back in its place.
     let cases = [
-        (h.clone(), JustificationOptions { single_word: SingleWordJustify::AlignLeft, ..j.clone() }, h.clone(), j.clone()),
         (h.clone(), JustificationOptions { auto_leading: 0.0, ..j.clone() }, h.clone(), j.clone()),
         (
             HyphenationOptions { words_longer_than: 26, hyphen_limit: 2, ..h.clone() },
@@ -11760,6 +11759,70 @@ fn hyphenation_and_justification_options_come_back() {
         let back = only_text(&read_back(&doc));
         assert_eq!((back.para.hyphenation.clone(), back.para.justification.clone()), (read_h, read_j), "{label}");
     }
+}
+
+/// Single Word Justification (key 20) and the side of a justified paragraph's last line (key 0) come
+/// back with nothing reported. A right-to-left paragraph's left and right are written as each other's,
+/// as other apps read them.
+#[test]
+fn single_word_justification_and_the_last_lines_side_come_back() {
+    use vectorcraft_doc::{JustificationOptions, Justify, ParaDirection, ParaStyle, SingleWordJustify, TextObject};
+    let rtl = Some(ParaDirection::RightToLeft);
+    let para = |justify: Justify, single_word: SingleWordJustify, direction: Option<ParaDirection>| ParaStyle {
+        justify,
+        direction,
+        justification: JustificationOptions { single_word, ..JustificationOptions::default() },
+        ..ParaStyle::default()
+    };
+    for (justify, single_word, direction, side, single) in [
+        (Justify::JustifyLeft, SingleWordJustify::AlignLeft, None, 3, 0),
+        (Justify::JustifyRight, SingleWordJustify::AlignRight, None, 4, 1),
+        (Justify::JustifyCenter, SingleWordJustify::AlignCenter, None, 5, 2),
+        (Justify::JustifyRight, SingleWordJustify::AlignRight, rtl, 3, 0),
+        (Justify::JustifyLeft, SingleWordJustify::AlignLeft, rtl, 4, 1),
+        (Justify::JustifyCenter, SingleWordJustify::AlignCenter, rtl, 5, 2),
+    ] {
+        let own = para(justify, single_word, direction);
+        let label = format!("{justify:?} {single_word:?} {direction:?}");
+        let mut t = TextObject::point(craft_geom::Point::new(20.0, 40.0), "Word", style(14.0, Color::BLACK));
+        t.set_all_paras(own.clone());
+        let doc = one_text(t);
+        let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+        assert!(warnings.is_empty(), "{label}: {warnings:?}");
+        let back = only_text(&read_back(&doc)).para.clone();
+        assert_eq!((back.justify, back.justification, back.direction), (own.justify, own.justification, own.direction), "{label}");
+        let decoded = text_document(&program(&doc));
+        assert!(decoded.contains(&format!("/5 << /0 {side} ")), "{label}: {decoded}");
+        assert!(decoded.contains(&format!("/19 [ 1.0 1.0 1.0 ] /20 {single} ")), "{label}: {decoded}");
+    }
+}
+
+/// A paragraph style that sets only a direction, over a Normal that aligns single words left, writes
+/// that alignment turned round for its direction: it and its paragraphs keep it. A paragraph in the
+/// style with Full Justify keeps that.
+#[test]
+fn single_word_justification_keeps_its_side_in_a_style_of_the_other_direction() {
+    use serde_json::json;
+    use vectorcraft_doc::{JustificationOptions, ParaDirection, ParaStyle, SingleWordJustify};
+    let options = |single_word| JustificationOptions { single_word, ..JustificationOptions::default() };
+    let left = options(SingleWordJustify::AlignLeft);
+    let styles = [(NORMAL_PARAGRAPH, json!({"justification": left})), ("Arabic", json!({"direction": ParaDirection::RightToLeft}))];
+    let arabic = |justification: JustificationOptions| ParaStyle {
+        style_name: Some("Arabic".into()),
+        direction: Some(ParaDirection::RightToLeft),
+        justification,
+        ..ParaStyle::default()
+    };
+    let paras = [ParaStyle { justification: left.clone(), ..ParaStyle::default() }, arabic(left.clone()), arabic(JustificationOptions::default())];
+    let doc = in_paragraph_styles((200.0, 100.0), &styles, &paras);
+    let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let back = read_back(&doc);
+    for name in [NORMAL_PARAGRAPH, "Arabic"] {
+        assert_eq!(numbers(&paragraph_style_attr(&back, name, "justification")), numbers(&json!(left)), "{name}");
+    }
+    let held = |p: &ParaStyle| (p.style_name.clone(), p.direction, p.justification.clone());
+    assert_eq!(first_type(&back).paragraph_styles().iter().map(held).collect::<Vec<_>>(), paras.iter().map(held).collect::<Vec<_>>());
 }
 
 /// A paragraph's tab stops come back at their positions with their alignments, with nothing reported
@@ -12467,7 +12530,7 @@ fn paragraph_style_attributes_the_data_cant_hold_are_reported() {
         HyphenationOptions, JustificationOptions, Mojikumi, MojikumiSet, ParaDirection, ParaStyle, SingleWordJustify, TabAlign, TabStop,
     };
     let stop = |position: f64, align: TabAlign, leader: &str, align_on: char| TabStop { position, align, leader: leader.into(), align_on };
-    let leading = JustificationOptions { auto_leading: 150.0, ..JustificationOptions::default() };
+    let single_word = JustificationOptions { single_word: SingleWordJustify::AlignLeft, ..JustificationOptions::default() };
     for (attrs, set) in [
         (json!({"roman_hanging": true, "left_indent": 7.0, "space_after": 4.0}), json!({"left_indent": 7.0, "space_after": 4.0})),
         (
@@ -12479,10 +12542,7 @@ fn paragraph_style_attributes_the_data_cant_hold_are_reported() {
         (json!({"left_indent": 7.0, "no_such_attribute": 1, "space_after": 4.0}), json!({"left_indent": 7.0, "space_after": 4.0})),
         (json!({"tabs": [stop(30.0, TabAlign::Right, ". ", '.')]}), json!({"tabs": [stop(30.0, TabAlign::Right, "", '.')]})),
         (json!({"tabs": [stop(40.0, TabAlign::Decimal, "", ',')]}), json!({"tabs": [stop(40.0, TabAlign::Decimal, "", '.')]})),
-        (
-            json!({"justification": JustificationOptions { single_word: SingleWordJustify::AlignLeft, ..leading.clone() }}),
-            json!({"justification": leading}),
-        ),
+        (json!({"justification": JustificationOptions { auto_leading: 0.0, ..single_word.clone() }}), json!({"justification": single_word})),
         (
             json!({"hyphenation": HyphenationOptions { words_longer_than: 26, after_first: 2, ..HyphenationOptions::default() }}),
             json!({"hyphenation": HyphenationOptions { after_first: 2, ..HyphenationOptions::default() }}),
@@ -12497,7 +12557,9 @@ fn paragraph_style_attributes_the_data_cant_hold_are_reported() {
         assert_eq!(set_attributes(&read_back(&doc).para_styles, "Body"), numbers(&set), "{attrs}");
     }
     // The warning lists the options and tab stops as held.
-    for held in ["hyphenation on or off and its options", "justification spacing and auto leading", "tab stops (without leaders"] {
+    for held in
+        ["hyphenation on or off and its options", "justification spacing and auto leading, Single Word Justification", "tab stops (without leaders"]
+    {
         assert!(writer::PARAGRAPH_STYLES.contains(held), "{held}: {}", writer::PARAGRAPH_STYLES);
     }
 }
