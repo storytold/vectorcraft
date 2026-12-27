@@ -568,6 +568,13 @@ pub(crate) fn needs_black_coverage(opts: &RenderOptions) -> bool {
     opts.rich_black && crate::proof::preserving(opts).is_none()
 }
 
+/// Whether a pixel of the ink planes `cmy` and `k` holds black ink alone at 100%: the only pixels
+/// [`compose`] darkens by their black coverage, so a picture without one needs no coverage pass.
+pub(crate) fn holds_pure_black(cmy: &[u8], k: &[u8]) -> bool {
+    let mut planes = cmy.as_chunks::<4>().0.iter().zip(k.as_chunks::<4>().0);
+    planes.any(|(p, q)| p[3] > 0 && p[..3].iter().all(|v| *v >= p[3]) && q[3] > 0 && q[0] == 0)
+}
+
 /// The coverage pass paints complemented eligibility, with the same alpha and compositing as
 /// the artwork: black for vector paints with pure black ink, white for other paints and all image pixels.
 pub(crate) fn black_coverage(pixels: &[u8]) -> Vec<u8> {

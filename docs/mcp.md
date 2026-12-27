@@ -18866,15 +18866,16 @@ stroke as a stroke, and opening a file reads the outlines it defines
 it writes ordinary character strokes with their lobes and warns. Outlining type preserves the trimmed appearance.
 Inside- and outside-aligned character strokes are written as outlines. With trimming off, a plain, solid, centered
 stroke paints up to half its width along the curve's normals. `blackOnScreen`
-(Appearance of Black › On Screen, `accurate` by default) sets how the canvas shows pure CMYK black, black ink alone
+(Appearance of Black › On Screen, `rich` by default) sets how the canvas shows pure CMYK black, black ink alone
 at 100%: `accurate` shows it through the CMYK profile, a dark grey, and `rich` shows it as RGB black. Rich blacks,
 black tints and images show the same either way, and exports are unchanged. `blackOutput` (Appearance of Black ›
-Printing / Exporting, `accurate` by default) does the same for RGB raster exports (`document.export`,
+Printing / Exporting, `rich` by default) does the same for RGB raster exports (`document.export`,
 `document.serialize`, `document.exportSelection`, `document.exportForScreens`, `document.exportForOffice`,
 `document.exportForWeb`), for the artboard renders of `screenshot`, `render_preview` and `document.compare`, which
 draw as a PNG export does, for Print as Bitmap, and for the art's colors (not its images or art the job draws as pixels) in a print job of a CMYK
 document written with `documentColors: "srgb"`: `rich` draws pure CMYK black as RGB black in the pixels; CMYK ink
-exports and the document's colours stay as they are. `antiAliasedBitmaps` (off by default;
+exports and the document's colours stay as they are. Preferences saved before `defaultsVersion` 2 switch both to
+`rich` once. `antiAliasedBitmaps` (off by default;
 desktop app): in View › Pixel Preview, on softens placed and embedded bitmaps; off, their pixels stay hard-edged.
 `smoothBitmaps` (Display Bitmaps as Anti-aliased Images, off by default): the same choice for the canvas unless
 Pixel Preview draws its own pixel raster, which requires a document pixel larger than a screen pixel and a region

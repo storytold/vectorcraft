@@ -408,6 +408,7 @@ fn rich_black_reaches_the_files() {
             .get_pixel(10, 10)
             .0
     };
+    s.execute("prefs.set", &json!({"key": "blackOutput", "value": "accurate"})).unwrap();
     let accurate = px(&export(&mut s, p.clone()));
     assert!(accurate[0] > 10, "accurate: dark grey, {accurate:?}");
     s.execute("prefs.set", &json!({"key": "blackOutput", "value": "rich"})).unwrap();

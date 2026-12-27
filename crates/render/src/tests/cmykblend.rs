@@ -1490,6 +1490,33 @@ fn rich_black_keeps_raw_inks_and_preserved_proof_numbers() {
     assert_eq!(r.render(&d, 20, 20, Affine::IDENTITY, &rich).pixels, r.render(&d, 20, 20, Affine::IDENTITY, &off).pixels);
 }
 
+/// Rich black draws the coverage pass only for a frame with a pixel of black ink alone at 100%,
+/// opaque or translucent. A frame without one is drawn as with the setting off.
+#[test]
+fn rich_black_draws_no_coverage_pass_without_pure_black() {
+    let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+    for (color, opacity, passes) in
+        [(black, 1.0, 3), (black, 0.5, 3), (Color::cmyk(0.0, 0.0, 0.0, 0.9), 1.0, 2), (Color::cmyk(0.6, 0.4, 0.4, 1.0), 1.0, 2)]
+    {
+        let d = doc(ColorMode::Cmyk, None, color, Blend::Normal, opacity);
+        let opts = RenderOptions { rich_black: true, background: None, artboards: false, ..Default::default() };
+        let before = crate::renderer::frame_draws();
+        let rich = Renderer::new().render(&d, 20, 20, Affine::IDENTITY, &opts);
+        assert_eq!(crate::renderer::frame_draws() - before, passes, "{color:?} at {opacity}");
+        let accurate = Renderer::new().render(&d, 20, 20, Affine::IDENTITY, &RenderOptions { rich_black: false, ..opts });
+        assert_eq!(rich.pixels == accurate.pixels, passes == 2, "{color:?} at {opacity}");
+        if passes == 3 {
+            assert_eq!(rich.pixel(10, 10)[..3], [0, 0, 0], "{color:?} at {opacity}");
+        }
+        // On white paper, a thumbnail shows the art as the page does.
+        let art = d.layers[0].children().unwrap()[0].clone();
+        let opts = RenderOptions { rich_black: true, background: Some([255; 4]), ..Default::default() };
+        let page = Renderer::new().render(&d, 20, 20, Affine::IDENTITY, &opts).pixel(10, 10);
+        let thumbnail = Renderer::new().render_node_thumbnail_with(&d, &art, 20, Some([255; 4]), &opts).unwrap().pixel(10, 10);
+        assert!(near(thumbnail, page, 1), "{color:?} at {opacity}: {thumbnail:?}, the page's {page:?}");
+    }
+}
+
 #[test]
 fn native_black_image_thumbnails_keep_their_profile_black() {
     let mut d = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);

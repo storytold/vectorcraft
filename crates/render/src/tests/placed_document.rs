@@ -3552,6 +3552,29 @@ fn a_bitmap_smooths_its_images_when_the_frame_does() {
     assert_eq!(placed_document::scheduled("checker-1"), 2, "one for each");
 }
 
+/// A placed file's bitmap shows pure CMYK black as the frame does (Appearance of Black › On
+/// Screen): as RGB black with rich black, else through the CMYK profile. Frames with and without
+/// rich black ask for bitmaps of their own.
+#[test]
+fn a_bitmap_shows_pure_black_as_the_frame_does() {
+    let _serial = serial();
+    let d = doc_with("rich-black-1", b"black-plate");
+    let black = |rich_black: bool| {
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: true, rich_black, ..Default::default() };
+        Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+        settle();
+        Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(50, 30)
+    };
+    let accurate = Color::cmyk(0.0, 0.0, 0.0, 1.0).to_rgba8(1.0);
+    assert!(accurate[0] > 10, "the profile's black is a dark gray: {accurate:?}");
+    for (rich_black, want) in [(true, [0, 0, 0, 255]), (false, accurate), (true, [0, 0, 0, 255])] {
+        let got = black(rich_black);
+        let off = got.iter().zip(want).map(|(a, b)| a.abs_diff(b)).max();
+        assert!(off <= Some(1), "rich black {rich_black}: {got:?} for {want:?}");
+    }
+    assert_eq!(placed_document::scheduled("rich-black-1"), 2, "one for each");
+}
+
 /// On screen, a placed document whose file uses a plug-in shows a bitmap made again once that
 /// plug-in is installed, and again once it is removed. The plug-in draws a triangle in place of
 /// the file's black square, leaving its lower right corner to the blue page.

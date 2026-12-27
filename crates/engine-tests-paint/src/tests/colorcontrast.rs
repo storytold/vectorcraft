@@ -1452,6 +1452,7 @@ fn the_backdrop_shows_black_as_the_appearance_of_black_setting_does() {
     let cms = vectorcraft_color::cms::active();
     let mut s = Session::new();
     let p = json!({"color": serde_json::to_value(k).unwrap(), "against": "#ffffff"});
+    s.prefs.black_on_screen = "accurate".into();
     let (accurate, backdrop) = crate::cmd::contrast_measure(&s, &p).unwrap();
     assert_ne!(backdrop.shown(&cms, &k), [[0.0; 3]; 3]);
     s.prefs.black_on_screen = "rich".into();

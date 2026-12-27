@@ -956,8 +956,9 @@ pub const CONVERT_TO_ARTBOARDS_OFFSET_RANGE: (f64, f64) = (-1296.0, 1296.0);
 pub const TOOL_SETTINGS_VERSION: u32 = 1;
 
 /// The version of the defaults these preferences are saved with ([`Prefs::defaults_version`]).
-/// Version 1 turns Display Bitmaps as Anti-aliased Images off.
-pub const DEFAULTS_VERSION: u32 = 1;
+/// Version 1 turns Display Bitmaps as Anti-aliased Images off. Version 2 sets both rows of
+/// Appearance of Black to rich black.
+pub const DEFAULTS_VERSION: u32 = 2;
 
 fn is_zero(v: &u32) -> bool {
     *v == 0
@@ -1003,11 +1004,16 @@ impl Prefs {
 
     /// Update preferences saved with an earlier version's defaults to [`DEFAULTS_VERSION`], once.
     /// Every preference is saved with its value, changed or not, so before version 1 a saved
-    /// `smoothBitmaps` was the old default unless it was off: it becomes off. A version newer than
-    /// this one is kept.
+    /// `smoothBitmaps` was the old default unless it was off: it becomes off. Before version 2 a
+    /// saved `blackOnScreen` or `blackOutput` was the old default, `accurate`, unless it was
+    /// `rich`: both become `rich`. A version newer than this one is kept.
     pub fn migrate_defaults(&mut self) {
         if self.defaults_version < 1 {
             self.smooth_bitmaps = false;
+        }
+        if self.defaults_version < 2 {
+            self.black_on_screen = "rich".into();
+            self.black_output = "rich".into();
         }
         self.defaults_version = self.defaults_version.max(DEFAULTS_VERSION);
     }
@@ -1299,8 +1305,8 @@ impl Default for Prefs {
             copy_aicb: false,
             aicb_mode: s("preserveAppearance"),
             paste_text_formatting: s("keep"),
-            black_on_screen: s("accurate"),
-            black_output: s("accurate"),
+            black_on_screen: s("rich"),
+            black_output: s("rich"),
             touch_workspace: true,
             touch_gestures: true,
             override_char_color: true,
