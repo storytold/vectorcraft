@@ -1545,8 +1545,14 @@ fn a_stroke_over_a_glyph_whose_text_is_on_an_earlier_line_of_the_span_is_an_outl
     for (show, types, want) in [
         (format!("{fills} {c}"), vec![line("A", false), line("B", false)], vec![over, (BlendMode::Normal, "stroke", blue)]),
         (format!("{fills} {c} {b}"), vec![line("A", false), line("B", true)], vec![over, (BlendMode::Normal, "stroke", blue)]),
-        // The text went to `A` before the blend mode changed.
-        (format!("0 0 1 RG 2 Tr {a} /M gs 0 0 0 RG {c}"), vec![line("AB", true)], vec![(BlendMode::Multiply, "stroke", black)]),
+        // A change of blend mode waits with the glyphs: each takes its part of the text.
+        (format!("0 0 1 RG 2 Tr {a} /M gs 0 0 0 RG {c}"), vec![line("A", true), (1.0, vec![drawn("B", true, Some((false, 3.0)))])], vec![]),
+        // The text went to `A` before the path was drawn.
+        (
+            format!("0 0 1 RG 2 Tr {a} ET 0 0 1 1 re f BT /M gs 0 0 0 RG {c}"),
+            vec![line("AB", true)],
+            vec![(BlendMode::Normal, "fill", Some(Color::rgb(1.0, 1.0, 0.8))), (BlendMode::Multiply, "stroke", black)],
+        ),
     ] {
         let content = in_span("AB", &show);
         let d = with_states("/M << /BM /Multiply >>", &content);
@@ -1572,17 +1578,26 @@ fn the_text_of_an_invisible_glyph_of_a_span_goes_to_the_visible_one_after_it() {
     }
 }
 
-/// A glyph of a span drawn after a change of blend mode, when an invisible one has the text, is an outline
-/// at the place of that one or at another. The invisible type stays, and the text comes in once.
+/// A glyph of a span drawn after a path, when an invisible one has the text, is an outline at the place of
+/// that one or at another. The invisible type stays, and the text comes in once. After a change of blend
+/// mode alone the visible glyph takes the text.
 #[test]
 fn a_visible_glyph_after_the_text_of_a_span_went_to_an_invisible_one_is_an_outline() {
     for x in [20, 60] {
         for (mode, want) in [(0, vec!["fill"]), (1, vec!["stroke"]), (2, vec!["fill", "stroke"])] {
-            let content = in_span("A", &format!("3 Tr (A) Tj /M gs {mode} Tr 1 0 0 1 {x} 80 Tm (A) Tj"));
+            let shown = format!("/M gs {mode} Tr 1 0 0 1 {x} 80 Tm (A) Tj");
+            let content = in_span("A", &format!("3 Tr (A) Tj ET 0 0 1 1 re f BT {shown}"));
             let d = with_states("/M << /BM /Multiply >>", &content);
             assert_eq!(drawn_types(&d), [(1.0, vec![drawn("A", false, None)])], "{content}");
             let kinds: Vec<&str> = outlines(&d).into_iter().map(|(_, kind, _)| kind).collect();
-            assert_eq!(kinds, want, "{content}");
+            // The path between the glyphs is first.
+            assert_eq!(kinds.split_first(), Some((&"fill", want.as_slice())), "{content}");
+
+            let content = in_span("A", &format!("3 Tr (A) Tj {shown}"));
+            let d = with_states("/M << /BM /Multiply >>", &content);
+            let stroke = want.contains(&"stroke").then_some((false, 3.0));
+            assert_eq!(drawn_types(&d), [(1.0, vec![drawn("A", want.contains(&"fill"), stroke)])], "{content}");
+            assert_eq!(outlines(&d).len(), 0, "{content}");
         }
     }
 }
