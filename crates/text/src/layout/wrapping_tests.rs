@@ -30,6 +30,7 @@ fn synthetic_glyphs(specs: &[(usize, usize, f64, char)]) -> Vec<SGlyph> {
             spacing: 0.0,
             bshift: 0.0,
             rotation: 0.0,
+            turns_in_cell: false,
             turn: None,
             flat_turn_center: None,
             ascent: 8.0,

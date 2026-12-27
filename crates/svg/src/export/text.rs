@@ -226,13 +226,16 @@ impl Writer<'_> {
         if unwritable_hyphen {
             self.warn("type with a hyphen without a printable character is exported as outlines");
         }
+        // A `<tspan>` turns one character about its own pen. A turned letter with marks, a turned
+        // ligature and a turned glyph that Glyph Scaling stretches along the line need more.
         let turned_cluster = !t.vertical && t.runs.iter().any(|r| r.style.rotation != 0.0) && {
             let plain = t.plain_text();
             lay.glyphs.iter().enumerate().any(|(i, g)| {
                 g.len > 0
                     && t.runs.get(g.run).is_some_and(|r| {
                         r.style.rotation != 0.0
-                            && (plain.get(g.byte..g.byte + g.len).is_some_and(|src| shown_text(src, &r.style).chars().count() > 1)
+                            && ((g.scale - 1.0).abs() > 1e-9
+                                || plain.get(g.byte..g.byte + g.len).is_some_and(|src| shown_text(src, &r.style).chars().count() > 1)
                                 || lay.glyphs.get(i + 1).is_some_and(|h| h.len > 0 && h.byte == g.byte))
                     })
             })
@@ -243,7 +246,7 @@ impl Writer<'_> {
         if turned_decoration && !self.opts.outline_text {
             self.warn("type with rotated characters and text decorations is exported as outlines to preserve straight bars");
         } else if turned_cluster && !self.opts.outline_text {
-            self.warn("type with rotated clusters is exported as outlines to preserve glyph placement");
+            self.warn("type with rotated marks, ligatures or Glyph Scaling is exported as outlines to keep its look");
         }
         let outlined = self.opts.outline_text
             || t.vertical
@@ -1533,10 +1536,7 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
         // Each cluster's advance and drawing offset as a reader gives them, by its byte offset.
         // Justification…'s Desired word and letter spacing and glyph scaling move characters from
         // where a reader draws them, on every line (Block's word gap among them).
-        let mut glyphs = lay.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or_default();
-        let scaled_turns =
-            fewer && glyphs.iter().any(|g| g.scale != 1.0) && glyphs.iter().any(|g| t.runs.get(g.run).is_some_and(|r| r.style.rotation != 0.0));
-        let spaced = scaled_turns || (!fewer && !t.layout_justification(style).desired_is_default());
+        let spaced = !fewer && !t.layout_justification(style).desired_is_default();
         let mojikumi = !style.mojikumi.is_none() || style.mojikumi_roman_spacing() != (0, 0);
         let reader = if aki || split_words || spaced || (!fewer && mojikumi) {
             Some(&*kerned.get_or_insert_with(|| reader_advances(t, lay, true)))
@@ -1554,6 +1554,7 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
             lay.marker_text(i)
                 .unwrap_or_else(|| if g.len == 0 { drawn_hyphen(g).unwrap_or("-") } else { plain.get(g.byte..g.byte + g.len).unwrap_or("") })
         };
+        let mut glyphs = lay.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or_default();
         // Spaces where the line wrapped (it doesn't end its paragraph) don't belong to the line.
         if plain.get(line.end..).is_some_and(|rest| !rest.is_empty() && !rest.starts_with('\n')) {
             while let Some((_, rest)) =
@@ -1588,7 +1589,7 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
             // A glyph that stands for no character (a list marker before the paragraph's first
             // character) starts no cluster.
             cluster = (g.len > 0).then_some(g.byte);
-            let turned = g.len > 0
+            let turned = (g.len > 0 || lay.marker_of(line.glyph_start + k).is_none())
                 && run.style.rotation != 0.0
                 && !lay.vertical
                 && source(line.glyph_start + k, g)
@@ -1622,11 +1623,16 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
             // reader does not know: the text after it is placed anew.
             let brk = turned || piece == "\t" || (split_words && !piece.is_empty() && piece.chars().all(char::is_whitespace)) || repeat.is_some();
             // A glyph Glyph Scaling widens or narrows is a segment of its own, stretched to its width.
-            let scale = if (turned || reader.is_some()) && (g.scale - 1.0).abs() > 1e-9 && g.scale.is_finite() { g.scale } else { 1.0 };
+            let scale = if reader.is_some() && (g.scale - 1.0).abs() > 1e-9 && g.scale.is_finite() { g.scale } else { 1.0 };
             let turn_dy = if turned {
                 let at = g.xf * g.pivot;
                 x = at.x;
-                if (uneven_scale(&run.style) || scale != 1.0)
+                if g.len == 0 {
+                    // A hyphen the layout adds: its own width, without the cell it turns in.
+                    if let Some(face) = vectorcraft_text::FontDb::global().face_by_id(g.font_id) {
+                        advance = face.advance(g.gid) * (g.xf * g.unturned).as_coeffs()[0];
+                    }
+                } else if uneven_scale(&run.style)
                     && let Some(&(width, _)) = unkerned.get_or_insert_with(|| reader_advances(t, lay, false)).get(&g.byte)
                 {
                     advance = width;

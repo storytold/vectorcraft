@@ -2342,12 +2342,6 @@ impl Ctx {
         let mut rest = vec![];
         if let Some((tp, followed)) = path {
             let bp = &followed.path;
-            if !vertical
-                && cells.iter().any(|c| c.style.rotation != 0.0)
-                && !matches!(bp.elements(), [kurbo::PathEl::MoveTo(_), kurbo::PathEl::LineTo(_)])
-            {
-                warnings.push(format!("{label}: rotated text on this textPath may shift from its original positions"));
-            }
             // Along the path: dx is extra advance, dy shifts off the path.
             let mut off = 0.0;
             for i in 0..n {
@@ -2443,6 +2437,13 @@ impl Ctx {
                 }
                 None => TextKind::OnPath { path, start, end: None },
             };
+            // Glyphs whose middle lies before the path's start are not drawn, and the spacing that
+            // keeps turned glyphs in place moves that middle.
+            let before = matches!(obj.kind, TextKind::OnPath { start, .. } if start < 0.0);
+            let straight = matches!(bp.elements(), [kurbo::PathEl::MoveTo(_), kurbo::PathEl::LineTo(_)]);
+            if !vertical && (before || !straight) && cells.iter().any(|c| c.style.rotation != 0.0) {
+                warnings.push(format!("{label}: rotated text on this textPath may shift from its original positions"));
+            }
             obj.xf = Affine::IDENTITY;
         } else if vertical {
             // Type on a vertical path: dy is extra advance, dx shifts across the column.
@@ -2624,7 +2625,7 @@ fn place(
 ) -> (Vec<Break>, Vec<ParaStyle>, Vec<usize>) {
     let mut breaks = vec![];
     let mut para_styles = vec![];
-    let origin = Point::new(x[0].unwrap_or(0.0) + dx[0], y[0].unwrap_or(0.0) + dy[0]);
+    let origin = Point::new(x[0].unwrap_or(0.0) + dx[0], line_y(&cells[0], y[0], y[0].unwrap_or(0.0) + dy[0], dy_moves_lines(x, y, dy)));
     let (justify, left, starts, unplaced) = lines(cells, x, y, dx, dy, drop, anchor_of, pin, origin.x, &mut breaks, ys);
     obj.para.justify = justify;
     obj.xf = Affine::translate((finite(left), finite(origin.y + drop[0])));
@@ -2646,6 +2647,19 @@ fn place(
         }
     }
     (breaks, para_styles, unplaced)
+}
+
+/// Does `dy` move the lines of the text? It does when a character with an x of its own has a `dy`
+/// and no y, or goes back to the first character's position.
+fn dy_moves_lines(x: &[Option<f64>], y: &[Option<f64>], dy: &[f64]) -> bool {
+    (1..x.len()).any(|i| x[i].is_some() && dy[i] != 0.0 && (y[i].is_none() || (x[i] == x[0] && y[i] == y[0])))
+}
+
+/// The baseline that a character drawn at `pen` gives its line. A turned character's own `y` is
+/// that baseline, and its `dy` (its turn and baseline shift) moves only the character, unless
+/// `by_dy` ([`dy_moves_lines`]).
+fn line_y(cell: &Cell, y: Option<f64>, pen: f64, by_dy: bool) -> f64 {
+    y.filter(|_| cell.style.rotation != 0.0 && !by_dy && pen.is_finite()).unwrap_or(pen)
 }
 
 /// Gives `obj` the runs of `cells` with `breaks`, its paragraph styles and its paragraph
@@ -2909,12 +2923,11 @@ fn lines(
 ) -> (Justify, f64, Vec<LineStart>, Vec<usize>) {
     let n = cells.len();
     let y0 = y[0].unwrap_or(0.0) + dy[0];
-    let (mut base, mut cur) = (y0, y0);
-    // A turned pen's dy moves its drawing without moving its line.
-    let break_y = |i: usize, cell: &Cell, pen_y| if cell.style.rotation != 0.0 { y[i].unwrap_or(pen_y) } else { pen_y };
-    let mut line_y = break_y(0, &cells[0], y0);
+    let by_dy = dy_moves_lines(x, y, dy);
+    let (mut base, mut cur) = (line_y(&cells[0], y[0], y0, by_dy), y0);
+    cells[0].style.baseline_shift += finite(base - cur);
     ys.clear();
-    ys.push((y0, y0));
+    ys.push((base, cur));
     // Line starts (first character, anchor x) and absolutely placed characters (index, x).
     let mut lines = vec![(0, x0)];
     let mut targets: Vec<(usize, f64)> = vec![];
@@ -2924,13 +2937,11 @@ fn lines(
     for i in 1..n {
         let ny = y[i].unwrap_or(cur) + dy[i];
         let lead = cells[i].style.effective_leading();
-        let next_y = break_y(i, &cells[i], ny);
+        let next = line_y(&cells[i], y[i], ny, by_dy);
         // From baseline to baseline. A character placed far enough below the line starts another,
         // unless its baseline isn't below the line's, as a line can't have that leading.
-        let drop_change = drop[i] - line_drop;
-        let line_gap = next_y - line_y + drop_change;
-        let gap = ny - base + drop_change;
-        if let Some(ax) = x[i].filter(|_| gap.is_finite() && gap > 0.0 && line_gap.is_finite() && line_gap > 0.0 && next_y - line_y > lead * 0.5) {
+        let gap = next - base + (drop[i] - line_drop);
+        if let Some(ax) = x[i].filter(|_| gap.is_finite() && gap > 0.0 && next - base > lead * 0.5) {
             // Whole multiples of the auto leading add blank lines (not without limit: a far-off y
             // mustn't ask for billions); other spacing is one break.
             let count = (gap / lead).round().clamp(1.0, MAX_LINE_GAP);
@@ -2939,8 +2950,8 @@ fn lines(
             added += count as usize - 1;
             breaks.push(Break { at: i, count: count as usize, leading: gap / count });
             lines.push((i, ax + dx[i]));
-            (base, cur) = (ny, ny);
-            line_y = next_y;
+            (base, cur) = (next, ny);
+            cells[i].style.baseline_shift += finite(base - cur);
             line_drop = drop[i];
             ys.push((base, cur));
             continue;

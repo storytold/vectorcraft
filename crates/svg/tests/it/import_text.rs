@@ -1159,6 +1159,45 @@ fn different_rotations_split_a_ligature_at_its_placed_characters() {
     }
 }
 
+/// The second line starts with a character turned upside down whose `dy` puts it above the first
+/// line's baseline.
+#[test]
+fn a_line_that_starts_with_a_raised_turned_character_stays_a_line() {
+    let d = open(
+        r#"<text font-size="12"><tspan x="10" y="50">ab</tspan><tspan x="10" y="58" dy="-10" rotate="-180">c</tspan><tspan x="30" y="58">d</tspan></text>"#,
+    );
+    let t = only_text(&d);
+    assert_eq!(t.plain_text(), "ab\ncd");
+    let lay = layout(FontDb::global(), t);
+    let pens: Vec<_> = lay.glyphs.iter().filter(|g| g.byte > 2).map(|g| t.xf * (g.xf * g.pivot)).collect();
+    assert_eq!(pens.len(), 2);
+    assert!(pens[0].distance(Point::new(10.0, 48.0)) < 0.02 && pens[1].distance(Point::new(30.0, 58.0)) < 0.02, "{pens:?}");
+    // A turned character's baseline shift is in its `dy` too, at the start of a line or in it.
+    for (first, second) in [(-9.0, 0.0), (0.0, 12.0)] {
+        let d = open(&format!(
+            r#"<text font-size="12"><tspan x="10" y="50" dy="{first}" rotate="-30">H</tspan><tspan x="20" y="50" dy="{second}" rotate="-30">E</tspan><tspan x="30" y="50">LLO</tspan></text>"#
+        ));
+        let t = only_text(&d);
+        assert_eq!(t.plain_text(), "HELLO");
+        let lay = layout(FontDb::global(), t);
+        let pens: Vec<_> = lay.glyphs.iter().take(3).map(|g| t.xf * (g.xf * g.pivot)).collect();
+        for (pen, at) in pens.iter().zip([(10.0, 50.0 + first), (20.0, 50.0 + second), (30.0, 50.0)]) {
+            assert!(pen.distance(Point::new(at.0, at.1)) < 0.02, "{pens:?}");
+        }
+    }
+    // A `dy` moves the line of a character back at the text's start or without a y.
+    for (y, dy) in [(r#"y="20""#, 40), ("", 20)] {
+        let d = open(&format!(
+            r#"<text y="20" font-size="16" rotate="30"><tspan x="0" y="20" dy="20">ab</tspan><tspan x="0" {y} dy="{dy}">cd</tspan></text>"#
+        ));
+        let t = only_text(&d);
+        assert_eq!(t.plain_text(), "ab\ncd");
+        let lay = layout(FontDb::global(), t);
+        let c = lay.glyphs.iter().find(|g| g.byte == 3).unwrap();
+        assert!((t.xf * (c.xf * c.pivot)).distance(Point::new(0.0, 60.0)) < 0.02);
+    }
+}
+
 #[test]
 fn rotated_rtl_text_keeps_its_drawn_pens() {
     let pens = |turns: &str| {

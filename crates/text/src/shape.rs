@@ -70,6 +70,8 @@ pub(crate) struct SGlyph {
     pub bshift: f64,
     /// Counterclockwise rotation in degrees.
     pub rotation: f64,
+    /// Character Rotation turns the character about the middle of a cell of its own.
+    pub turns_in_cell: bool,
     /// Placement within a turned horizontal cluster.
     pub turn: Option<Turn>,
     /// Distance in points from the pen to the prospective center of an unturned cluster.
@@ -366,7 +368,19 @@ pub(crate) fn hyphen_glyph(g: &SGlyph) -> SGlyph {
     }
     h.tracking = 0.0;
     h.spacing = 0.0;
-    h.turn = None;
+    // Among turned letters the hyphen turns in a cell of its own, as they do.
+    let (width, height) = (h.adv, h.sy * h.face.upem);
+    let (sin, cos) = g.rotation.to_radians().sin_cos();
+    let cell = (width * cos).abs() + (height * sin).abs();
+    h.turn = (g.turns_in_cell && g.rotation != 0.0 && width > 0.0 && cell.is_finite()).then(|| Turn {
+        cell: cell * 0.5,
+        own: width * 0.5,
+        up: h.face.cap_height() * h.sy * 0.5,
+        width: cell,
+    });
+    if h.turn.is_some() {
+        h.adv = cell;
+    }
     h.flat_turn_center = None;
     h.dx = 0.0;
     h.dy = 0.0;
@@ -1808,6 +1822,7 @@ fn inline_glyph(
         spacing: if adv.is_finite() { adv - width } else { 0.0 },
         bshift: if st.baseline_shift.is_finite() { st.baseline_shift } else { 0.0 },
         rotation: 0.0,
+        turns_in_cell: false,
         turn: None,
         flat_turn_center: None,
         ascent: ascent.max(mid + h * 0.5),
@@ -2399,6 +2414,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
             spacing,
             bshift: gst.baseline_shift + pos_shift,
             rotation: gst.rotation,
+            turns_in_cell: uses_turn_cell(gst),
             turn: None,
             flat_turn_center: None,
             ascent,

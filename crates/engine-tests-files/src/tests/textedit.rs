@@ -3601,6 +3601,36 @@ fn touch_type_rtl_moves_a_turned_character_without_pair_placement() {
     assert_eq!(obj(&s, id), original);
 }
 
+/// One call that moves and turns a right-to-left character gives what a turn and then a move give.
+#[test]
+fn touch_type_rtl_moves_and_turns_a_character_in_one_call() {
+    use vectorcraft_text::test_fonts::{PAIR_KERNING_FAMILY, RIGHT_TO_LEFT_OPTICAL_FAMILY, pair_kerning_font, right_to_left_optical_font};
+    let db = vectorcraft_text::FontDb::global();
+    db.add_font(right_to_left_optical_font().unwrap());
+    db.add_font(pair_kerning_font().unwrap());
+    let pens = |text: &str, font: &str, start: usize, calls: &[Value]| {
+        let mut s = session();
+        let created = s.execute("text.create", &json!({"x": 300, "y": 250, "text": text, "size": 100, "font": font}));
+        let id = NodeId(created.unwrap()["id"].as_u64().unwrap());
+        for call in calls {
+            let mut call = call.clone();
+            call["id"] = json!(id.0);
+            call["start"] = json!(start);
+            s.execute("text.touchType", &call).unwrap();
+        }
+        assert!(obj(&s, id).runs.iter().all(|r| r.style.baseline_shift.abs() < 1e-6), "nothing raises the character");
+        glyph_pens(&s, id)
+    };
+    // The second font moves a character of a pair along the line when it kerns the pair.
+    for (text, font, bytes) in [("אבא", RIGHT_TO_LEFT_OPTICAL_FAMILY, [0, 2, 4]), ("\u{202e}SSS\u{202c}", PAIR_KERNING_FAMILY, [3, 4, 5])] {
+        let once = pens(text, font, bytes[1], &[json!({"dx": 5, "rotation": 90})]);
+        let twice = pens(text, font, bytes[1], &[json!({"rotation": 90}), json!({"dx": 5})]);
+        for byte in bytes {
+            assert!(near(moved_by(&twice, &once, byte), (0.0, 0.0)), "{font}, byte {byte}: {:?}", moved_by(&twice, &once, byte));
+        }
+    }
+}
+
 #[test]
 fn touch_type_rtl_moves_rotated_characters_in_aligned_and_transformed_text() {
     use craft_geom::{Affine, Vec2};

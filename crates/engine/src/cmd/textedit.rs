@@ -2118,13 +2118,22 @@ fn touch_type(s: &mut Session, p: &Value) -> Result<Value> {
         at.to_vec2().dot(along)
     };
     // Scaling or rotation in the same call may intentionally turn the glyph's font placement
-    // about its pen. Keep that change while compensating placement lost to manual kerning.
+    // about its pen, and the pen about the middle of the character. Keep that change while
+    // compensating placement lost to manual kerning.
     let intrinsic_delta = if drawn_move && ["hScale", "vScale", "rotation"].iter().any(|key| super::given(p, key).is_some()) {
         let mut trial = t.clone();
         touch(&mut trial, None, None, 0.0);
         let l = vectorcraft_text::layout(db, &trial);
-        let intrinsic = |h: &vectorcraft_text::PositionedGlyph| h.xf * Point::ZERO - h.xf * h.pivot;
-        same(&l).map_or(Vec2::ZERO, |h| intrinsic(&h) - intrinsic(g))
+        let intrinsic = |h: &vectorcraft_text::PositionedGlyph, turned: bool| {
+            let pen = h.xf * h.unturned * h.pivot;
+            // A turned character is centered in its cell: measure from the start of its width.
+            let start = if turned { (h.origin - pen).dot(d) + h.width_start } else { 0.0 };
+            h.xf * Point::ZERO - (pen + d * start)
+        };
+        same(&l).map_or(Vec2::ZERO, |h| {
+            let turned = [&h, g].iter().any(|g| g.unturned != Affine::IDENTITY);
+            intrinsic(&h, turned) - intrinsic(g, turned)
+        })
     } else {
         Vec2::ZERO
     };
@@ -2138,8 +2147,9 @@ fn touch_type(s: &mut Session, p: &Value) -> Result<Value> {
         edit::style_range(&mut alone.runs, 0, b - a, |st| change.apply(st));
         (advance(&alone) - old) * lay.fit_scale
     };
-    // Move the character by `moved` and the next one by the change in advance.
-    let goal = pen(g) + moved + intrinsic_delta.dot(along);
+    // Move the character by `moved` and the next one by the change in advance. A right-to-left
+    // character's pen is at its far end, which the change moves too.
+    let goal = pen(g) + moved + intrinsic_delta.dot(along) + if g.rtl { grown } else { 0.0 };
     let next_goal = lay.glyphs.iter().find(|h| h.byte == b && h.len > 0 && h.line == g.line).map(|h| pen(h) + grown);
     let prev_goal = prev.map(pen);
     let mut k = if moved != 0.0 { (em_prev.map(|ep| moved / ep * 1000.0), Some(-moved / em * 1000.0)) } else { (None, None) };

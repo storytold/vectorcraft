@@ -1463,6 +1463,20 @@ fn rotated_characters_round_trip_at_their_drawn_pens() {
 }
 
 #[test]
+fn the_hyphen_after_turned_letters_is_written_where_it_is_drawn() {
+    for (rotation, h_scale) in [(90.0, 100.0), (30.0, 150.0)] {
+        let turned = CharStyle { rotation, h_scale, ..style(20.0) };
+        let d = area_doc(vec![run("tele\u{ad}phone", turned)], 130.0, Justify::Left);
+        let svg = export(&d, &ExportOptions::default());
+        let (canvas, faces) = canvas_glyph_positions(&d);
+        let viewer = viewer_glyph_positions(&svg, &faces);
+        let hyphen = |drawn: &[Drawn]| drawn.iter().find(|(s, _, _)| s == "-").map(|(_, at, scale)| (*at, *scale)).expect("the word breaks");
+        let ((v, v_scale), (c, c_scale)) = (hyphen(&viewer), hyphen(&canvas));
+        assert!(v.distance(c) < 0.05 && (v_scale - c_scale).abs() < 1e-4, "{v:?} vs {c:?}: {svg}");
+    }
+}
+
+#[test]
 fn a_half_turned_first_character_round_trips_on_the_same_line() {
     let turned = CharStyle { rotation: 180.0, ..style(40.0) };
     let d = area_doc(vec![run("H", turned.clone()), run("ELLO", style(40.0))], 260.0, Justify::Left);
