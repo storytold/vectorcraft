@@ -34,6 +34,7 @@ const FILE_ACCESS: &[&str] = &[
     "crates/script/src/files.rs",
     "crates/script/src/folder.rs",
     "crates/script/src/include.rs",
+    "crates/ui-dialogs/src/io/",
     "crates/ui-egui/src/io/",
 ];
 

@@ -1,5 +1,7 @@
 //! The app as the dialogs of `vectorcraft-ui-dialogs` see it.
 
+use std::borrow::Cow;
+
 use craft::color_ui::ui::PickerSwatches;
 use craft::ui::dialog::DialogId;
 use craft_geom::Rect;
@@ -39,6 +41,26 @@ impl Catalog for Catalogs {
 
     fn message(&self, lang: Lang, s: &str) -> String {
         i18n::message(lang, s)
+    }
+
+    fn msg(&self, s: &str) -> String {
+        i18n::msg(s)
+    }
+
+    fn trn(&self, lang: Lang, n: u64, one: &str, other: &str) -> String {
+        i18n::trn(lang, n, one, other)
+    }
+
+    fn effect_name(&self, lang: Lang, id: &str) -> Option<String> {
+        i18n::effect_name(lang, id)
+    }
+
+    fn numbered_label<'a>(&self, lang: Lang, s: &'a str) -> Cow<'a, str> {
+        i18n::numbered_label(lang, s)
+    }
+
+    fn in_language(&self, lang: Lang, f: &mut dyn FnMut()) {
+        i18n::in_language(lang, f);
     }
 }
 

@@ -7,6 +7,7 @@ use egui::{FontFamily, FontId};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, LazyLock};
 use vectorcraft_engine::Prefs;
+pub use vectorcraft_ui_dialogs::theme::Accent;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Brightness {
@@ -37,53 +38,6 @@ impl Brightness {
     }
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|b| b.id().eq_ignore_ascii_case(s) || b.label().eq_ignore_ascii_case(s))
-    }
-}
-
-/// User Interface › Accent Color: the one colour for what is on, chosen or focused. Coral, the
-/// default, is the app icon's.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Accent {
-    #[default]
-    Coral,
-    Blue,
-    Violet,
-    Green,
-    Amber,
-    Pink,
-}
-
-impl Accent {
-    pub const ALL: [Accent; 6] = [Accent::Coral, Accent::Blue, Accent::Violet, Accent::Green, Accent::Amber, Accent::Pink];
-    pub fn id(self) -> &'static str {
-        match self {
-            Accent::Coral => "coral",
-            Accent::Blue => "blue",
-            Accent::Violet => "violet",
-            Accent::Green => "green",
-            Accent::Amber => "amber",
-            Accent::Pink => "pink",
-        }
-    }
-    pub fn parse(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|a| a.id().eq_ignore_ascii_case(s))
-    }
-    /// The accent's seed colour (`0xRRGGBB`) on dark panels and on light ones.
-    pub(crate) fn seed_hex(self, dark: bool) -> u32 {
-        match (self, dark) {
-            (Accent::Coral, true) => 0xf06a52,
-            (Accent::Coral, false) => 0xd9472f,
-            (Accent::Blue, true) => 0x5b96ff,
-            (Accent::Blue, false) => 0x2563eb,
-            (Accent::Violet, true) => 0xa98bff,
-            (Accent::Violet, false) => 0x7146dc,
-            (Accent::Green, true) => 0x3fcf8e,
-            (Accent::Green, false) => 0x16955a,
-            (Accent::Amber, true) => 0xf5b544,
-            (Accent::Amber, false) => 0xb06d06,
-            (Accent::Pink, true) => 0xf36aa3,
-            (Accent::Pink, false) => 0xcc3672,
-        }
     }
 }
 
