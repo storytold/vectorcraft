@@ -183,6 +183,7 @@ impl<'p> Builder<'p> {
             route,
             unsure: false,
             marked: vec![],
+            marked_round: vec![],
             mixed: HashMap::new(),
             nested: 0,
             image_scope: None,
@@ -299,6 +300,7 @@ impl<'p> Builder<'p> {
         self.mask = None;
         self.masked = Default::default();
         self.marked.clear();
+        self.marked_round.clear();
         self.actual = Default::default();
         (self.scan, self.tag_at, self.aligned, self.paint_at) = (scan, 0, true, 0);
         if self.scan.incomplete_indexed_images {

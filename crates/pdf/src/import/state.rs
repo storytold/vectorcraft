@@ -971,12 +971,15 @@ pub(super) struct Builder<'p> {
     /// Some groups are hidden or don't print: art in marked content whose group can't be told
     /// (once the scan and the interpreter part) is [`UNSORTED`] rather than the page's.
     pub(super) unsure: bool,
-    /// The marked-content sequences open: the group each marks, and the innermost group marked
-    /// at or around it (kept per level, so art drawn deep in sequences finds its group at once).
+    /// The marked-content sequences open, and the forms and images with a group of their own: the
+    /// group each marks, and the innermost group marked at or around it (kept per level, so art
+    /// drawn deep in sequences finds its group at once).
     pub(super) marked: Vec<(Option<usize>, Option<usize>)>,
     /// The clip groups, and those of [`Self::plain_groups`], with art on layers that don't all show
     /// alike ([`Shows`]), until they reach the page ([`Builder::split_mixed`]).
     pub(super) mixed: HashMap<NodeId, MixedClip>,
+    /// For each form and image in [`Self::marked`], how many of those are around it.
+    pub(super) marked_round: Vec<usize>,
     pub(super) nested: u32,
     /// The active resource scope for diagnostics while importing nested artwork.
     pub(super) image_scope: Option<ImageScope>,

@@ -8,9 +8,9 @@ use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with_catalog};
 use crate::tests_import_fidelity::stream;
 use crate::*;
 
-const RED: &str = "1 0 0 rg 10 10 20 20 re f";
-const GREEN: &str = "0 1 0 rg 40 40 20 20 re f";
-const BLUE: &str = "0 0 1 rg 70 70 20 20 re f";
+pub(super) const RED: &str = "1 0 0 rg 10 10 20 20 re f";
+pub(super) const GREEN: &str = "0 1 0 rg 40 40 20 20 re f";
+pub(super) const BLUE: &str = "0 0 1 rg 70 70 20 20 re f";
 
 /// A page drawing `content` in groups named and used as `groups` says (`/G0`, `/G1` … on the page), with
 /// the default configuration `config`. `{0}`, `{1}` … stand for the groups in `config` and `extra`.
@@ -51,7 +51,7 @@ fn rows_of(nodes: &[std::sync::Arc<Node>], depth: usize, out: &mut Vec<String>) 
 
 /// The layers and the art of `d` in paint order: the depth, a layer's name with its states, or the
 /// color of the art.
-fn rows(d: &Document) -> Vec<String> {
+pub(super) fn rows(d: &Document) -> Vec<String> {
     let mut out = vec![];
     rows_of(&d.layers, 0, &mut out);
     out
@@ -63,7 +63,7 @@ fn open(bytes: &[u8]) -> (Vec<String>, bool) {
     (rows(&r.document), r.warnings.iter().any(|w| w.contains("hidden layers")))
 }
 
-const NESTED: &str = "/Order [{0} [{1}]]";
+pub(super) const NESTED: &str = "/Order [{0} [{1}]]";
 const PARENT_AND_CHILD: [(&str, &str); 2] = [("Parent", ""), ("Child", "")];
 
 /// The parent draws red. Its child draws blue, outside the parent's content.

@@ -3920,6 +3920,10 @@ listed under one that is off, or that doesn't print, comes in on a layer of that
 Art that a group draws inside content that doesn't print comes in on a layer of that group that doesn't print.
 Where the file's layer order already lists that group under a visible layer that doesn't print, it comes in on the group's own sublayer there,
 which the layer round it keeps out of prints.
+Art of a form or image whose own group (or membership dictionary) doesn't print comes in the same way, also when nothing
+round it is marked; one whose own group has a view state that is off comes in on the hidden layer of that group. One whose own
+group leaves it as the art round it shows and prints stays on that art's layer, and so does one that a membership dictionary
+would hide by a view state alone.
 A clip around the art of several layers comes in as a clip group on each of them for each run of objects drawn on it. A gradient
 that fills the whole clip comes in as one path in the clip's shape. In a transparency group that is see-through, blended, masked or
 a knockout group, the clipped art stays together on one layer. A rectangular clip that cuts nothing off is left out. When a file
