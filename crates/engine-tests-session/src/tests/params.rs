@@ -884,7 +884,7 @@ fn on_art_effects_refuse_guides_and_clipping_paths() {
         s.execute("file.new", &json!({})).unwrap();
         let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap()["id"].as_u64().unwrap();
         s.edit("Set path flags", |d, _| {
-            let NodeKind::Path { guide, clipping, .. } = &mut d.node_mut(NodeId(id)).unwrap().kind else { unreachable!() };
+            let NodeKind::Path { guide, clipping, .. } = &mut d.node_mut(NodeId(id)).unwrap().kind else { panic!("a path") };
             *guide = is_guide;
             *clipping = is_clip;
             Ok(())

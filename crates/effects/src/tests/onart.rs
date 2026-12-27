@@ -20,10 +20,12 @@ fn square(id: &str, params: Value) -> Node {
     n
 }
 
-/// The bounds of each path and compound path of the art of `n`, bottom first, and what it paints with:
-/// whether each item is a fill, and its color.
-fn drawn(n: &Node) -> Vec<(Rect, Vec<(bool, Option<Color>)>)> {
-    fn add(n: &Node, out: &mut Vec<(Rect, Vec<(bool, Option<Color>)>)>) {
+/// What a path paints with: whether each item is a fill, and its color.
+type Paints = Vec<(bool, Option<Color>)>;
+
+/// The bounds of each path and compound path of the art of `n`, bottom first, and what it paints with.
+fn drawn(n: &Node) -> Vec<(Rect, Paints)> {
+    fn add(n: &Node, out: &mut Vec<(Rect, Paints)>) {
         if let NodeKind::Group { children, .. } = &n.kind {
             children.iter().for_each(|c| add(c, out));
             return;
@@ -171,12 +173,12 @@ fn scribble_on_art_closes_every_open_fill_contour() {
     let params = json!({"onArt": true, "angle": 0.0, "overlapVariation": 0.0, "spacingVariation": 0.0});
     let mut n = square("stylize.scribble", params);
     n.appearance.items.truncate(1);
-    let NodeKind::Path { path, rule, .. } = &mut n.kind else { unreachable!() };
+    let NodeKind::Path { path, rule, .. } = &mut n.kind else { panic!("a path") };
     *rule = FillRule::EvenOdd;
     path.subpaths.extend(shapes::rectangle(Rect::new(0.0, 120.0, 100.0, 220.0)).subpaths);
     let closed = drawn(&n);
     assert!(closed.iter().any(|(bounds, _)| bounds.y0 < 100.0 && bounds.y1 > 120.0));
-    let NodeKind::Path { path, .. } = &mut n.kind else { unreachable!() };
+    let NodeKind::Path { path, .. } = &mut n.kind else { panic!("a path") };
     for contour in &mut path.subpaths {
         contour.closed = false;
     }
@@ -201,11 +203,11 @@ fn scribble_on_art_hatches_nonzero_regions_with_nested_or_crossing_contours() {
     nested.subpaths.extend(shapes::rectangle(Rect::new(25.0, 25.0, 75.0, 75.0)).subpaths);
     let star = SubPath::polyline(&[(50.0, 0.0), (80.0, 100.0), (0.0, 38.0), (100.0, 38.0), (20.0, 100.0)].map(Point::from), true);
     for path in [nested, PathData::single(star)] {
-        let NodeKind::Path { path: target, rule, .. } = &mut n.kind else { unreachable!() };
+        let NodeKind::Path { path: target, rule, .. } = &mut n.kind else { panic!("a path") };
         *target = path;
         *rule = FillRule::NonZero;
         assert!(ink_at_center(&n));
-        let NodeKind::Path { rule, .. } = &mut n.kind else { unreachable!() };
+        let NodeKind::Path { rule, .. } = &mut n.kind else { panic!("a path") };
         *rule = FillRule::EvenOdd;
         assert!(!ink_at_center(&n));
     }
@@ -234,7 +236,7 @@ fn convert_to_shape_on_art_excludes_a_contour_that_fills_no_area() {
     let mut n = square("convertToShape.rectangle", params);
     n.appearance.items.truncate(1);
     let expected = drawn(&n);
-    let NodeKind::Path { path, .. } = &mut n.kind else { unreachable!() };
+    let NodeKind::Path { path, .. } = &mut n.kind else { panic!("a path") };
     path.subpaths.push(SubPath::polyline(&[Point::new(200.0, 0.0), Point::new(300.0, 0.0)], false));
     let art = drawn(&n);
     let ([(actual, paint)], [(expected, expected_paint)]) = (art.as_slice(), expected.as_slice()) else { panic!("{art:?}") };
@@ -249,7 +251,7 @@ fn convert_to_shape_on_art_ignores_a_fill_without_area() {
     n.appearance.items.reverse();
     n.appearance.stroke_mut().unwrap().dash = Some(Dash { pattern: vec![20.0, 200.0], offset: 0.0, align_corners: false });
     for end in [Point::new(100.0, 0.0), Point::new(100.0, 100.0)] {
-        let NodeKind::Path { path, .. } = &mut n.kind else { unreachable!() };
+        let NodeKind::Path { path, .. } = &mut n.kind else { panic!("a path") };
         *path = PathData::single(SubPath::polyline(&[Point::ZERO, end], false));
         let mut stroke_only = n.clone();
         stroke_only.appearance.items.truncate(1);
