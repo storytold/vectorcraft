@@ -60,6 +60,7 @@ impl<'a> Exporter<'a> {
             doc,
             symbols: doc.symbol_boxes().quick().with_brush_art(),
             warnings: vec![],
+            has_spot_plate: Default::default(),
             images: HashMap::new(),
             image_left_out: None,
             unseen_art: false,

@@ -1352,7 +1352,10 @@ fn in_rip(d: &Document, output: serde_json::Value, level: Level) -> EpsOutput {
     for (key, value) in output.as_object().unwrap() {
         settings["output"][key] = value.clone();
     }
-    let settings = serde_json::from_value(settings).unwrap();
+    planned_postscript(d, serde_json::from_value(settings).unwrap(), level)
+}
+
+fn planned_postscript(d: &Document, settings: vectorcraft_pdf::PrintSettings, level: Level) -> EpsOutput {
     let plan = vectorcraft_pdf::plan(d, &vectorcraft_pdf::PrintOptions { settings, postscript: true, ..Default::default() }).unwrap();
     let ink =
         |i: &vectorcraft_pdf::PrintInk| DeviceInk { name: i.name.clone(), spot: i.spot, print: i.print, frequency: i.frequency, angle: i.angle };
@@ -1364,6 +1367,20 @@ fn in_rip(d: &Document, output: serde_json::Value, level: Level) -> EpsOutput {
     };
     let job = PrintJob { level, device_inks: plan.device_inks.iter().map(ink).collect(), ..PrintJob::default() };
     print(&[sheet], &[0], &job).unwrap()
+}
+
+#[test]
+fn a_printed_mesh_with_a_geometry_effect_warns_about_lost_registration_in_rip_only() {
+    use crate::tests::{REGISTRATION_MESH_WARNING, mesh_doc};
+
+    let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    let d = mesh_doc(&Paint::registration(), &cyan, true, true);
+    let separated = in_rip(&d, serde_json::json!({}), Level::Three);
+    let composite = planned_postscript(&d, Default::default(), Level::Three);
+    for (out, expected) in [(separated, 1), (composite, 0)] {
+        assert!(text(&out).contains("\nf\n"), "the mesh is drawn");
+        assert_eq!(out.warnings.iter().filter(|w| w.contains(REGISTRATION_MESH_WARNING)).count(), expected, "{:?}", out.warnings);
+    }
 }
 
 /// What `ps` writes between its only `true op` and the `false op` after it.

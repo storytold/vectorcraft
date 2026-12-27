@@ -4169,8 +4169,8 @@ Method (the Gradient panel's menu): `classic` (the default) mixes the colours be
 neighboring stops linked to two different spot swatches show the two inks printed over each other, in any gradient but a
 freeform one. Vector art that SVG and CSS exports, Expand and transparency flattening write mixes the display colors
 evenly there. Raster exports in color show the overprint, and so does an image that SVG, PDF, EPS and metafile exports
-write for the gradient itself, such as an SVG export's image of a dithered fill. A PDF shading that can't keep the spot
-inks, as in PDF/A or with more inks than the PDF version allows, shows it too. A color image a raster effect makes
+write for the gradient itself, such as an SVG export's image of a dithered fill. A PDF or EPS shading that can't keep
+the spot inks, as in PDF/A, in PostScript Level 2 or with more inks than the file's version allows, shows it too. A color image a raster effect makes
 shows it too, unless a file keeps each spot ink on a plate of its own there. When one of the two swatches is named
 `Cyan`, `Magenta`, `Yellow` or `Black`, like a process plate, the colors between the stops mix evenly instead. A swatch
 library's spot color of such a name shows the overprint when it takes a numbered name in the document, such as
@@ -16441,7 +16441,12 @@ the canvas, a closed subpath, a locked or hidden path, and an `id` that is not a
 Every document has the built-in `[Registration]` swatch (listed after None by `swatch.list`): a colour that prints on
 every plate, process and spot. `paint.setStroke {swatch: "[Registration]"}` applies it; it can't be edited, moved,
 duplicated, merged or deleted. Separations Preview shows it on each plate and PDF export writes it as
-`/Separation /All`. `object.createTrimMarks {style?, allArtboards?}` draws trim marks in Registration around the
+`/Separation /All`. A gradient with a Registration stop is written in PDF, and in EPS at Level 3, in a DeviceN space
+of the four process inks and every spot ink of the document, and the stop's tint prints in each of them. The export
+warns when a spot plate goes without it: when those inks are too many for one space, in PDF/A and EPS Level 2, and for
+gradients along or across strokes, Freeform gradients from their stops, Contour gradients, and EPS gradients that are
+not Classic. EPS export writes the patches of a gradient mesh that mix Registration or a spot color with another color in
+process colors, with a warning. A composite print job writes it in process colors. `object.createTrimMarks {style?, allArtboards?}` draws trim marks in Registration around the
 selection, or around every artboard when nothing is selected; `effect.apply {effect: "cropMarks"}` adds live crop
 marks that follow the object. Both use Japanese marks (double lines at the trim and bleed edges, centre marks) when
 the preference `japaneseCropMarks` is on or `style: "japanese"` is given.
@@ -29177,7 +29182,8 @@ way to colour or fade several points at once. `object.mesh.setPointColor` and `o
 by `swatch` instead of `color`, at `tint` % of a global or spot one; a swatch that does not exist, and a `tint` without
 `swatch`, are refused. Points colored from a global or spot swatch (by these commands, by `paint.setFill` on picked
 points, or by `object.mesh.create` on an object filled with it) stay linked to it: an edit of the swatch recolors them
-at their tint, separations print a spot ink's tints on its plate, and new lines between them take the tint between.
+at their tint, separations print a spot ink's tints on its plate, also when a geometry effect cuts the mesh into pieces
+that mix it with other colors, and new lines between them take the tint between.
 Smooth PDF shadings preserve spot inks in a supported Separation or DeviceN space; a DeviceN shading holds at most
 8 inks in PDF 1.3 and 1.4 files and 32 in later versions, process inks included, and writes RGB and Lab points in their
 CMYK amounts. A mesh that draws with more is written in process colors, with a warning. A mesh that mixes a

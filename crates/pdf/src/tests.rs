@@ -39,6 +39,7 @@ mod long_clip;
 mod marks;
 mod measuring;
 mod mesh_export;
+mod mesh_plates;
 mod nested_patterns;
 mod output;
 mod pattern_overprint;

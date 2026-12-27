@@ -62,6 +62,9 @@ const SPOT_GRADIENTS_L2: &str =
 const SPOT_GRADIENTS_SHARED: &str = "gradients whose spot inks can't share a DeviceN color space are written without the spot inks";
 const SPOT_GRADIENTS_PERCEPTUAL: &str = "Perceptual gradients of spot colors are written in process colors";
 const SPOT_GRADIENTS_HUE: &str = "gradients of spot colors mixed around the hue wheel are written in process colors";
+const REGISTRATION_SPOTS: &str = "gradients with a Registration stop are written without it on one or more spot plates";
+const REGISTRATION_MESHES: &str = "gradient meshes that mix Registration with other colors are written without it on the spot plates there";
+const SPOT_MESHES: &str = "gradient meshes that mix a spot color with other colors are written without the spot ink there";
 const CONIC_WEDGES: &str = "conic gradients are written as solid wedges (EPS has no conic shading)";
 const DIAMOND_QUADRANTS: &str = "diamond gradients are written as four linear gradients (EPS has no diamond shading)";
 const SPREAD_CAPPED: &str =
@@ -422,6 +425,11 @@ fn has_process_named_ink(doc: &Document, g: &vectorcraft_color::Gradient, reache
     g.stops.iter().zip(reached).any(|(s, &r)| r && spot_stop_prints(s) && spot_link(doc, s).and_then(process_plate).is_some())
 }
 
+struct MeshSpotPlates {
+    has_spot_swatch: bool,
+    has_own_plate: bool,
+}
+
 pub(crate) struct Scene<'a> {
     doc: &'a Document,
     discard_white: OnceCell<DiscardWhite>,
@@ -509,6 +517,8 @@ pub(crate) struct Scene<'a> {
     separates_cmyk_images: bool,
     /// The ink amounts of the CMYK images ([`Self::cmyk_samples`]), made for the first one.
     cmyk_images: OnceCell<CmykImages>,
+    /// The document's spot swatches and plates, checked for the first mesh piece with source inks.
+    mesh_spot_plates: OnceCell<MeshSpotPlates>,
     /// Why the plates or the ink amounts of an image weren't read: the job was canceled, or there
     /// wasn't enough memory for them. Nothing more is drawn, and [`crate::print::print`] discards
     /// the page.
@@ -579,6 +589,7 @@ impl<'a> Scene<'a> {
             in_rip: false,
             separates_cmyk_images: false,
             cmyk_images: OnceCell::new(),
+            mesh_spot_plates: OnceCell::new(),
             stopped: None,
             keep_below: false,
             process_rgb_mixes: false,
@@ -986,7 +997,7 @@ impl<'a> Scene<'a> {
         }
         self.note_losses(n);
         let (was, placed, codes, glyphs) = (self.body.len(), self.placements.len(), self.codes.len(), self.used_order.len());
-        let (size, painted, warned) = (self.size(), self.painted, self.warned_undistorted());
+        let (size, painted, warnings) = (self.size(), self.painted, self.warnings.len());
         let outer_short = std::mem::take(&mut self.cut_short);
         match &n.kind {
             NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
@@ -1059,7 +1070,8 @@ impl<'a> Scene<'a> {
             | NodeKind::Intertwine { .. }
             | NodeKind::Image(_) => {
                 let written = vectorcraft_effects::WrittenArt { clear: false, masks: false, ..Default::default() };
-                let (g, copies) = self.live_art(n, written);
+                // The pieces of a mesh keep the inks of their patch, for `warn_mesh_ink_loss`.
+                let (g, copies) = vectorcraft_doc::symbol_overrides::with_source_inks(|| self.live_art(n, written));
                 let groups = std::mem::replace(&mut self.undistorted_groups, copies == vectorcraft_effects::UndistortedCopies::Groups);
                 for c in g.children().into_iter().flatten() {
                     self.node(c, false);
@@ -1085,9 +1097,7 @@ impl<'a> Scene<'a> {
             self.unplace(placed);
             self.forget_codes(codes);
             self.forget_glyphs(glyphs);
-            if !warned {
-                self.warnings.retain(|w| w != vectorcraft_effects::REPEATER_UNDISTORTED);
-            }
+            self.forget_paint_warnings(warnings);
             self.warn(TOO_LARGE);
         }
     }
@@ -1123,9 +1133,14 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// Whether a Repeater written without its distortion was reported already.
-    fn warned_undistorted(&self) -> bool {
-        self.warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED)
+    /// Remove warnings added by discarded paint about Repeater distortion or lost mesh inks.
+    fn forget_paint_warnings(&mut self, first: usize) {
+        let mut index = 0;
+        self.warnings.retain(|w| {
+            let keep = index < first || !matches!(w.as_str(), vectorcraft_effects::REPEATER_UNDISTORTED | REGISTRATION_MESHES | SPOT_MESHES);
+            index += 1;
+            keep
+        });
     }
 
     /// Take the glyphs `used` gained after its first `n` back out of it.
@@ -1217,6 +1232,7 @@ impl<'a> Scene<'a> {
                     self.note_item(fl.opacity, fl.blend);
                     let overprint = self.overprints(fl.overprint, &fl.paint);
                     self.fill(bp, rule, &fl.paint, bounds, overprint);
+                    self.warn_mesh_ink_loss(n);
                 }
                 AppearanceItem::Stroke(st) if st.visible && !st.paint.is_none() && st.width > 0.0 && st.width.is_finite() => {
                     self.stroke(bp, rule, st, bounds);
@@ -1562,6 +1578,10 @@ impl<'a> Scene<'a> {
                     if ws.simplified {
                         self.warn(SPREAD_SIMPLIFIED);
                     }
+                    // Only a slice that ends at a stop has that stop's swatch.
+                    if let Paint::Gradient(g) = &st.paint {
+                        self.warn_registration(&g.gradient);
+                    }
                     self.line("q");
                     self.push_path(&ws.clip);
                     self.body.push_str(clip_op(FillRule::NonZero));
@@ -1861,6 +1881,7 @@ impl<'a> Scene<'a> {
         let (space, raw) = match self.ink_stops(g) {
             Some(inks) => inks,
             None => {
+                self.warn_registration(g);
                 let (space, raw) = self.process_stops(g);
                 (GradientSpace::Process(space), raw)
             }
@@ -1886,10 +1907,67 @@ impl<'a> Scene<'a> {
         (space, out)
     }
 
+    /// Does stop `s` print its tint in every ink of the gradient's space: is it linked to
+    /// Registration, where the page has plates? The slices of a stroke and a composite print job
+    /// ([`Self::process_rgb_mixes`]) are in process colors instead, except on a page that the output
+    /// device separates.
+    fn fills_every_plate(&self, s: &vectorcraft_color::GradientStop) -> bool {
+        (self.in_rip || !self.process_rgb_mixes) && s.swatch.as_deref() == Some(vectorcraft_color::swatch::REGISTRATION)
+    }
+
+    /// The document's spot inks with a plate of their own, which a Registration stop of `g` prints
+    /// as well ([`Self::fills_every_plate`]). A spot ink named like a process ink prints on that
+    /// ink's plate. Empty when no such stop above a tint of 0 colors a stretch.
+    fn registration_spots(&self, g: &vectorcraft_color::Gradient) -> Vec<String> {
+        let prints = |s: &vectorcraft_color::GradientStop| self.fills_every_plate(s) && unit(s.tint) > 0.0;
+        if !g.stops.iter().any(prints) || !g.stops.iter().zip(g.reached_stops()).any(|(s, r)| r && prints(s)) {
+            return vec![];
+        }
+        self.doc.spot_ink_names().into_iter().filter(|n| !PROCESS_PLATES.contains(&n.as_str())).collect()
+    }
+
+    /// Warn when a Registration stop of `g`, written in process colors, would print on spot plates.
+    fn warn_registration(&mut self, g: &vectorcraft_color::Gradient) {
+        if !self.registration_spots(g).is_empty() {
+            self.warn(REGISTRATION_SPOTS);
+        }
+    }
+
+    /// Warn when `n` is a piece of a gradient mesh written in process colors because its patch mixes
+    /// a spot ink, or Registration in a document with spot plates, with another color. A plate has
+    /// its ink's amounts already, and no plate is made of a composite print job.
+    fn warn_mesh_ink_loss(&mut self, n: &Node) {
+        let Some(sources) = n.extras().mesh_ink_sources.as_deref() else { return };
+        if self.plate || (self.process_rgb_mixes && !self.in_rip) {
+            return;
+        }
+        let spot_plates = self.mesh_spot_plates.get_or_init(|| {
+            let has_spot_swatch = self.doc.swatches_iter().any(|s| s.spot);
+            let has_own_plate = has_spot_swatch && self.doc.spot_ink_names().iter().any(|n| !PROCESS_PLATES.contains(&n.as_str()));
+            MeshSpotPlates { has_spot_swatch, has_own_plate }
+        });
+        if !spot_plates.has_spot_swatch {
+            return;
+        }
+        let new = |w: &str| !self.warnings.iter().any(|x| x == w);
+        let registration = |name: &String| name == vectorcraft_color::swatch::REGISTRATION;
+        let mut names = sources.iter().filter_map(|(_, name)| name.as_ref());
+        let plates = spot_plates.has_own_plate && new(REGISTRATION_MESHES) && names.clone().any(registration);
+        let spots = new(SPOT_MESHES) && names.any(|name| !registration(name) && self.doc.swatch(name).is_some_and(|w| w.spot));
+        if plates {
+            self.warn(REGISTRATION_MESHES);
+        }
+        if spots {
+            self.warn(SPOT_MESHES);
+        }
+    }
+
     /// The stops of a gradient linked to spot swatches as tints of its inks: a Separation space
     /// when every stop is a tint of one spot ink or paper white, or (at Level 3) a DeviceN space for other
     /// mixes with spot plates. DeviceN lists process inks in CMYK order, then spot inks in the order
-    /// the stops name them. Paper white adds no ink, a gray stop is black ink, and a spot stop's
+    /// the stops name them. A Registration stop prints in every ink, the document's other spot inks
+    /// included ([`Self::registration_spots`]), with a warning when those are too many for the space.
+    /// Paper white adds no ink, a gray stop is black ink, and a spot stop's
     /// process plates print with its ink. A spot ink named for a process plate is that process ink in a gradient
     /// with other inks, its tint layered over the stop's amount of it
     /// ([`vectorcraft_doc::inks::stop_inks`]); a mix of it with process inks alone is in CMYK at
@@ -1907,14 +1985,17 @@ impl<'a> Scene<'a> {
     /// to be written in RGB ([`GradientSpace::Overprint`]), so both levels have the same colors.
     fn ink_stops(&mut self, g: &vectorcraft_color::Gradient) -> Option<(GradientSpace, RawStops)> {
         let reached = g.reached_stops();
-        let (names, plate_named) = self.gradient_spots(g, &reached);
+        let (mut names, plate_named) = self.gradient_spots(g, &reached);
+        let named = !names.is_empty();
+        self.add_registration_spots(g, &mut names);
         // A stop with empty process plates names no ink, but is written with none.
         if names.is_empty() && !has_spot_link(self.doc, g, &reached) {
             return None;
         }
         let process_named_ink = has_process_named_ink(self.doc, g, &reached);
         if !g.method.is_classic() {
-            if !names.is_empty() || process_named_ink {
+            // One whose only link is Registration has the warning of `warn_registration`.
+            if named || process_named_ink {
                 self.warn(if g.method.is_hue() { SPOT_GRADIENTS_HUE } else { SPOT_GRADIENTS_PERCEPTUAL });
             }
             return None;
@@ -1986,15 +2067,20 @@ impl<'a> Scene<'a> {
                 }
             }
         }
-        // On a page that the output device separates, a stop in Registration prints on every plate:
-        // the document's spot inks take part too, but one named like a process ink prints on that
-        // ink's plate.
-        let registration =
-            |s: &vectorcraft_color::GradientStop| self.in_rip && s.swatch.as_deref() == Some(vectorcraft_color::swatch::REGISTRATION) && s.tint > 0.0;
-        if g.stops.iter().zip(reached).any(|(s, &r)| r && registration(s)) {
-            names.extend(doc.spot_ink_names().into_iter().filter(|n| !seen.contains(n.as_str()) && spot_color(doc, n).is_some()));
-        }
         (names, plate_named)
+    }
+
+    /// Add the document's other spot inks to `names`, the ones the stops of `g` name, when a stop in
+    /// Registration prints on every plate ([`Self::registration_spots`]). With a warning, none is
+    /// added when they are too many for one space.
+    fn add_registration_spots(&mut self, g: &vectorcraft_color::Gradient, names: &mut Vec<String>) {
+        let mut others = self.registration_spots(g);
+        others.retain(|n| !names.contains(n) && spot_color(self.doc, n).is_some());
+        if PROCESS_PLATES.len() + names.len() + others.len() <= MAX_DEVICE_N {
+            names.extend(others);
+        } else if !others.is_empty() {
+            self.warn(REGISTRATION_SPOTS);
+        }
     }
 
     /// The ink coverage of each stop of `g`: the four process inks, then a tint of each spot ink in
@@ -2018,7 +2104,7 @@ impl<'a> Scene<'a> {
             let mut v = vec![0.0; 4 + names.len()];
             match spot_link(doc, s) {
                 _ if !r => {}
-                _ if self.in_rip && s.swatch.as_deref() == Some(vectorcraft_color::swatch::REGISTRATION) => v.fill(unit(s.tint)),
+                _ if self.fills_every_plate(s) => v.fill(unit(s.tint)),
                 Some(_) if !spot_stop_has_ink(s) => {}
                 Some(n) if process_plate(n).is_some() => {
                     v[..4].copy_from_slice(&stop_inks(doc, &self.cms, &s.color, Some((n, s.tint)), s.plates, intent).cmyk);
@@ -2188,8 +2274,16 @@ impl<'a> Scene<'a> {
     }
 
     /// The process color space a gradient's stops are written in, and its stops in it (midpoints
-    /// as stops of their own, black ink alone between two amounts of it).
+    /// as stops of their own, black ink alone between two amounts of it). Two spot inks side by side
+    /// are printed over each other, as the canvas shows them
+    /// ([`vectorcraft_doc::inks::shown_gradient`]), in at most
+    /// [`vectorcraft_color::gradient::MAX_SPREAD_STOPS`] stops.
     fn process_stops(&mut self, g: &vectorcraft_color::Gradient) -> (Space, RawStops) {
+        // These are the stops of one run, whatever the spread. `fitted` would repeat them.
+        let shown = vectorcraft_doc::inks::shown_gradient(self.doc, g)
+            .map(|shown| vectorcraft_color::Gradient { spread: vectorcraft_color::GradientSpread::Pad, ..shown });
+        let fitted = shown.as_ref().map(|shown| shown.fitted(vectorcraft_color::gradient::MAX_SPREAD_STOPS));
+        let g = fitted.as_deref().unwrap_or(g);
         let black = g.with_black_midpoints();
         let stops = black.as_ref().unwrap_or(g).expanded_stops();
         let space = if self.cmyk || stops.iter().any(|(_, c, _)| matches!(c, Color::Cmyk { .. })) {
@@ -2222,19 +2316,16 @@ impl<'a> Scene<'a> {
         let geom = g.resolve(bounds);
         // One mixed around the hue wheel that reflects is repeated from its curve's stops, which
         // keep no swatch links: the warning [`Self::ink_stops`] gives the others.
-        let doc = self.doc;
-        let prints_spot =
-            || g.gradient.stops.iter().zip(g.gradient.reached_stops()).any(|(s, r)| r && spot_stop_prints(s) && spot_link(doc, s).is_some());
-        if g.gradient.method.is_hue() && g.gradient.is_spread() && g.gradient.spread == vectorcraft_color::GradientSpread::Reflect && prints_spot() {
-            self.warn(SPOT_GRADIENTS_HUE);
+        if g.gradient.method.is_hue() && g.gradient.is_spread() && g.gradient.spread == vectorcraft_color::GradientSpread::Reflect {
+            let doc = self.doc;
+            if g.gradient.stops.iter().zip(g.gradient.reached_stops()).any(|(s, r)| r && spot_stop_prints(s) && spot_link(doc, s).is_some()) {
+                self.warn(SPOT_GRADIENTS_HUE);
+            }
+            self.warn_registration(&g.gradient);
         }
         // A linear, radial or diamond gradient that repeats or reflects: PostScript's shadings
-        // pad past their ends, so its stops are repeated as many times as the area needs. The
-        // stops on the curves of its midpoints keep the amounts of ink of its CMYK and gray stops.
-        let in_inks = g.gradient.has_ink_colors();
-        let most = vectorcraft_color::gradient::MAX_SPREAD_STOPS;
-        let padded = if in_inks { g.gradient.padded_within(&geom, area, most) } else { g.gradient.padded_over(&geom, area) };
-        if let Some(padded) = padded {
+        // pad past their ends, so its stops are repeated as many times as the area needs.
+        if let Some(padded) = self.repeated(&g.gradient, &geom, area) {
             if padded.capped {
                 self.warn(SPREAD_CAPPED);
             }
@@ -2252,7 +2343,7 @@ impl<'a> Scene<'a> {
         // repeated along the vector, padding past it.
         if g.gradient.is_spread() && g.gradient.kind != GradientKind::Conic {
             self.warn(SPREAD_CAPPED);
-            let (unrolled, simplified) = g.gradient.unrolled_simplified(in_inks);
+            let (unrolled, simplified) = g.gradient.unrolled_simplified(g.gradient.has_ink_colors());
             let paint = GradientPaint { gradient: unrolled.into_owned(), ..g.clone() };
             if paint.gradient.straightens(&g.gradient) {
                 self.warn(SPREAD_STRAIGHTENED);
@@ -2280,6 +2371,41 @@ impl<'a> Scene<'a> {
             self.gradient_in(g, &geom, area, &ink, &amounts);
         }
         self.keep_below = keep;
+    }
+
+    /// Gradient `g`, placed at `geom`, with its stops repeated over `area`
+    /// ([`vectorcraft_color::Gradient::padded_over`]). The stops on the curves of its midpoints keep
+    /// the amounts of ink of its CMYK and gray stops
+    /// ([`vectorcraft_color::Gradient::padded_within`]). Where its spot inks can't be kept, the stops
+    /// the canvas shows between two of them ([`vectorcraft_doc::inks::shown_gradient`]) are added
+    /// before that, so they are worked out once and count toward the limit on repeated stops. The
+    /// result then has colors without swatch links. If the added stops change the place or number of
+    /// the runs, [`Self::process_stops`] adds them after the repetition.
+    fn repeated(
+        &mut self,
+        g: &vectorcraft_color::Gradient,
+        geom: &vectorcraft_color::GradientGeom,
+        area: Rect,
+    ) -> Option<vectorcraft_color::gradient::Padded> {
+        let most = vectorcraft_color::gradient::MAX_SPREAD_STOPS;
+        let pad = |g: &vectorcraft_color::Gradient| if g.has_ink_colors() { g.padded_within(geom, area, most) } else { g.padded_over(geom, area) };
+        let own = pad(g)?;
+        if g.links_two_inks()
+            && self.ink_stops(&own.gradient).is_none()
+            && let Some(mut shown) = vectorcraft_doc::inks::shown_gradient(self.doc, g).and_then(|shown| pad(&shown))
+            && shown.geom == own.geom
+            && shown.first == own.first
+            && shown.runs == own.runs
+        {
+            self.warn_registration(g);
+            for stop in &mut shown.gradient.stops {
+                stop.swatch = None;
+                stop.tint = 1.0;
+                stop.plates = None;
+            }
+            return Some(shown);
+        }
+        Some(own)
     }
 
     /// Whether linear, radial and diamond gradients are written as smooth shadings, else as stepped fills.
@@ -2748,12 +2874,15 @@ impl<'a> Scene<'a> {
         if g.gradient.stops.iter().any(|s| s.swatch.as_deref().and_then(|name| self.doc.swatch(name)).is_some_and(|w| w.spot)) {
             self.warn("contour gradients are exported without their spot inks");
         }
+        self.warn_registration(&g.gradient);
         Some(())
     }
 
     /// Paint all of `area` with an image of freeform gradient `g` placed on `bounds`, sampled at
     /// the document's raster effects resolution (at most [`MAX_FIELD_PX`] a side). Its colors at the
-    /// edge of `bounds` run on past it, as on the canvas.
+    /// edge of `bounds` run on past it, as on the canvas. Where that limit would make the image
+    /// coarser, it covers only what the region shows of `area`
+    /// ([`vectorcraft_color::gradient::image_area`]).
     fn field_image(&mut self, g: &GradientPaint, bounds: Rect, area: Rect) {
         use vectorcraft_color::cms::Model;
         use vectorcraft_color::freeform::{painted_box, spread_scale};
@@ -2763,6 +2892,11 @@ impl<'a> Scene<'a> {
         if !(long > 1e-9 && long.is_finite()) {
             return;
         }
+        // As fine across and down as the size a tile's placement draws the image at asks for.
+        let [xx, xy, yx, yy, ..] = self.placed.as_coeffs();
+        let (across, down) = (xx.hypot(xy), yx.hypot(yy));
+        let density = self.doc.raster_effects_ppi / 72.0;
+        let Some(area) = vectorcraft_color::gradient::image_area(area, self.region, [across, down], density, MAX_FIELD_PX) else { return };
         let place = Affine::translate(area.origin().to_vec2()) * Affine::scale_non_uniform(area.width(), area.height());
         if !self.draws_through(place) {
             return;
@@ -2774,10 +2908,8 @@ impl<'a> Scene<'a> {
         if self.in_rip && self.overprinting {
             self.warn(IMAGE_GRADIENTS_KNOCK_OUT);
         }
-        // As fine across and down as the size a tile's placement draws the image at asks for.
-        let [xx, xy, yx, yy, ..] = self.placed.as_coeffs();
-        let (width, height) = (area.width() * xx.hypot(xy), area.height() * yx.hypot(yy));
-        let k = (self.doc.raster_effects_ppi / 72.0).min(MAX_FIELD_PX / width.max(height));
+        let (width, height) = (area.width() * across, area.height() * down);
+        let k = density.min(MAX_FIELD_PX / width.max(height));
         let along = |len: f64| (len * k).ceil().clamp(1.0, MAX_FIELD_PX) as u16;
         let (cols, rows) = (along(width), along(height));
         let points = g.freeform_on(b);
@@ -2871,7 +3003,10 @@ impl<'a> Scene<'a> {
             self.line("q");
             self.clip_path(bp, FillRule::NonZero);
         }
-        self.place_field(image, place);
+        // Points of its own have no swatches; the automatic ones have the colors of its stops.
+        if self.place_field(image, place) && !g.has_freeform_points() {
+            self.warn_registration(&g.gradient);
+        }
         if cells.is_some() {
             self.line("Q");
         }

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Color, Paint};
 
 mod layers;
+mod mesh_inks;
 mod profile;
 mod stroke_style;
 
@@ -12,6 +13,8 @@ pub(crate) use layers::read_miter_limit;
 pub use layers::{
     Effect, FillLayer, StrokeGradientMode, StrokeLayer, miter_limit_in_range, normalize_profile_start, stroke_paint_bounds, stroke_width_in_range,
 };
+pub use mesh_inks::{MeshCorner, MeshInks, with_mesh_inks};
+pub(crate) use mesh_inks::{kept_corners, kept_links};
 pub use profile::{AngleProfile, PressureProfile, ProfilePreset, SavedProfile, StepClusters, WidthProfile};
 pub use stroke_style::{ArrowAlign, Arrowhead, CustomArrowhead, Dash, LineCap, LineJoin, StrokeAlign};
 

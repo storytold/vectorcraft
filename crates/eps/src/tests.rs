@@ -2205,8 +2205,9 @@ fn a_gradient_between_two_spot_inks_defined_in_rgb_opens_with_its_colors_between
 }
 
 /// Level 2 writes a gradient between two spot inks in process colors, and Level 3 in a DeviceN
-/// space. All along it both show what the document shows in RGB, the inks printed over each other,
-/// and the even mix of the inks' amounts in CMYK.
+/// space. All along it both show the inks printed over each other, as the document does, for inks
+/// defined in RGB. For inks defined in CMYK Level 2 does too, and Level 3 has the even mix of the
+/// inks' amounts.
 #[test]
 fn a_gradient_between_two_spot_inks_has_the_same_middle_at_both_levels() {
     let (navy, moss) = (Color::rgb(0.0, 0.0, 0.3), Color::rgb(0.0, 0.3, 0.0));
@@ -2247,10 +2248,229 @@ fn a_gradient_between_two_spot_inks_has_the_same_middle_at_both_levels() {
             };
             holds(&read, &|t| channels(shown.sample(t).0));
 
-            let (read, _) = bands(vec![spot_stop(0.0, "Gold Ink", GOLD, 1.0), spot_stop(1.0, "Leaf Ink", LEAF, 1.0)]);
-            holds(&read, &|t| channels(GOLD).iter().zip(channels(LEAF)).map(|(a, b)| a + (b - a) * t).collect());
+            let (read, d) = bands(vec![spot_stop(0.0, "Gold Ink", GOLD, 1.0), spot_stop(1.0, "Leaf Ink", LEAF, 1.0)]);
+            let even = |t: f32| -> Vec<f32> { channels(GOLD).iter().zip(channels(LEAF)).map(|(a, b)| a + (b - a) * t).collect() };
+            if level == Level::Three {
+                holds(&read, &even);
+            } else {
+                let Some(Paint::Gradient(g)) = fill_paints(&d).pop() else { panic!("the document has the gradient") };
+                let shown = vectorcraft_doc::inks::shown_gradient(&d, &g.gradient).unwrap();
+                holds(&read, &|t| channels(shown.sample_keep_model(t).0));
+            }
         }
     }
+}
+
+/// Two spot inks that Level 2 can't keep have a stop halfway with half of each printed over the
+/// other: 0.5 × 0.8 of the first and 0.5 × 1 of the second leave 0.6 × 0.5 of the light on the yellow
+/// plate, where the even mix of the two colors has 0.9 of the ink.
+#[test]
+fn two_spot_inks_in_process_colors_have_a_stop_with_both_inks_halfway() {
+    let d = spot_gradient_doc(vec![spot_stop(0.0, "Gold Ink", GOLD, 1.0), spot_stop(1.0, "Leaf Ink", LEAF, 1.0)]);
+    let out = export(&d, &EpsOptions { level: Level::Two, compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
+    assert!(!text(&out).contains("/DeviceN ["));
+    let color = color_at(&import(&out.bytes).unwrap().document, Point::new(100.0, 70.0));
+    let Some(Color::Cmyk { c, m, y, k }) = color else { panic!("CMYK halfway, not {color:?}") };
+    for (amount, want) in [(c, 0.5), (m, 0.1), (y, 0.7), (k, 0.05)] {
+        assert!((amount - want).abs() < 2e-2, "{amount}, not {want}, in {color:?}");
+    }
+}
+
+/// A stop of Registration at `offset`.
+fn registration_stop(offset: f32, tint: f32) -> GradientStop {
+    let swatch = Some(vectorcraft_color::swatch::REGISTRATION.into());
+    GradientStop { swatch, tint, ..GradientStop::new(offset, Color::cmyk(tint, tint, tint, tint)) }
+}
+
+/// A gradient from Registration to a spot ink prints Registration on the plate of every spot ink of
+/// the document, also those that no other stop names.
+#[test]
+fn a_registration_gradient_stop_prints_on_every_plate() {
+    let d = spot_gradient_doc(vec![registration_stop(0.0, 0.5), spot_stop(1.0, "Gold Ink", GOLD, 1.0)]);
+    let out = export(&d, &opts(&d), None, None).unwrap();
+    let ps = text(&out);
+    assert!(ps.contains("/VCdn0 [/DeviceN [/Cyan /Magenta /Yellow /Black (Gold Ink) cvn (Leaf Ink) cvn ]"), "{ps}");
+    assert!(checked_page(&ps).contains("/C0 [0.5 0.5 0.5 0.5 0.5 0.5] /C1 [0 0 0 0 1 0]"), "{ps}");
+    assert_eq!(warned(&out.warnings, REGISTRATION_WARNING), 0, "{:?}", out.warnings);
+
+    // Level 2 has no DeviceN space.
+    let out = export(&d, &EpsOptions { level: Level::Two, ..opts(&d) }, None, None).unwrap();
+    assert!(!text(&out).contains("/DeviceN ["));
+    assert_eq!(warned(&out.warnings, REGISTRATION_WARNING), 1, "{:?}", out.warnings);
+}
+
+const REGISTRATION_WARNING: &str = "gradients with a Registration stop are written without it";
+
+/// Where Registration reaches the process plates alone, the export warns: a freeform gradient whose
+/// points come from the stops, a gradient that reflects and is mixed around the hue wheel, a
+/// Perceptual one, and the slices of one along a stroke. No stop has a spot ink, so the warnings
+/// about gradients of spot colors are left out.
+#[test]
+fn a_registration_gradient_in_process_colors_warns() {
+    let stops = || vec![registration_stop(0.0, 1.0), GradientStop::new(1.0, Color::cmyk(1.0, 0.0, 0.0, 0.0))];
+    let freeform = Gradient::new(GradientKind::Freeform, stops());
+    let reflected = Gradient {
+        method: GradientMethod::HueClockwise,
+        spread: vectorcraft_color::GradientSpread::Reflect,
+        repeats: 2,
+        ..Gradient::new(GradientKind::Linear, stops())
+    };
+    let perceptual = Gradient { method: GradientMethod::Perceptual, ..Gradient::new(GradientKind::Linear, stops()) };
+    let mut along = spot_gradient_doc(vec![]);
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops()))));
+    let mut ring = path(&mut along, shapes::ellipse(Rect::new(40.0, 40.0, 160.0, 160.0)), Paint::None, paint, 8.0);
+    ring.appearance.stroke_mut().unwrap().gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+    let layer = along.layers[0].id;
+    along.insert(Some(layer), 0, ring).unwrap();
+    for (d, what) in [
+        (spot_gradient_doc_of(freeform), "freeform"),
+        (spot_gradient_doc_of(reflected), "reflected, around the hue wheel"),
+        (spot_gradient_doc_of(perceptual), "Perceptual"),
+        (along, "along a stroke"),
+    ] {
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        assert_eq!(warned(&out.warnings, REGISTRATION_WARNING), 1, "{what}: {:?}", out.warnings);
+        assert_eq!(warned(&out.warnings, "gradients of spot colors"), 0, "{what}: {:?}", out.warnings);
+    }
+}
+
+/// Each run of a repeated gradient between two spot inks shows them printed over each other.
+#[test]
+fn a_repeated_gradient_in_process_colors_overlaps_its_spot_inks_in_each_run() {
+    let mut g = GradientPaint::new(Gradient {
+        spread: vectorcraft_color::GradientSpread::Repeat,
+        ..Gradient::new(GradientKind::Linear, vec![spot_stop(0.0, "Gold Ink", GOLD, 1.0), spot_stop(1.0, "Leaf Ink", LEAF, 1.0)])
+    });
+    let geom = vectorcraft_color::GradientGeom { start: Point::new(20.0, 70.0), end: Point::new(100.0, 70.0), aspect: 1.0, focal: None };
+    g.geom = Some(geom);
+    let mut d = spot_gradient_doc(vec![]);
+    let runs = path(&mut d, shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 120.0)), Paint::Gradient(Box::new(g)), Paint::None, 0.0);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), usize::MAX, runs).unwrap();
+    let out = export(&d, &EpsOptions { level: Level::Two, compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
+    let read = import(&out.bytes).unwrap().document;
+    for x in [60.0, 140.0] {
+        let color = color_at(&read, Point::new(x, 70.0));
+        let Some(Color::Cmyk { c, m, y, k }) = color else { panic!("CMYK at {x}, not {color:?}") };
+        for (amount, want) in [(c, 0.5), (m, 0.1), (y, 0.7), (k, 0.05)] {
+            assert!((amount - want).abs() < 3e-2, "at {x}: {amount}, not {want}, in {color:?}");
+        }
+    }
+}
+
+/// With more spot inks in the document than one space holds beside the process inks, the gradient
+/// keeps the inks of its own stops, with a warning. Without a spot ink there is no plate to miss.
+#[test]
+fn a_registration_gradient_stop_keeps_the_gradients_own_inks_when_the_document_has_too_many() {
+    for (inks, plates) in [(28, 28), (29, 1)] {
+        let mut d = spot_gradient_doc(vec![registration_stop(0.0, 1.0), spot_stop(1.0, "Ink 00", LEAF, 1.0)]);
+        d.swatches.retain(|s| !s.spot);
+        d.swatches.extend((0..inks).map(|i| spot_swatch(&format!("Ink {i:02}"), LEAF)));
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        let ps = text(&out);
+        let names: String = (0..plates).map(|i| format!("(Ink {i:02}) cvn ")).collect();
+        assert!(ps.contains(&format!("/VCdn0 [/DeviceN [/Cyan /Magenta /Yellow /Black {names}]")), "{inks} inks: {ps}");
+        assert_eq!(warned(&out.warnings, REGISTRATION_WARNING), usize::from(inks > plates), "{inks} inks: {:?}", out.warnings);
+    }
+    let mut d = spot_gradient_doc(vec![registration_stop(0.0, 1.0), GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 0.0, 0.0))]);
+    d.swatches.retain(|s| !s.spot);
+    let out = export(&d, &opts(&d), None, None).unwrap();
+    assert!(!text(&out).contains("/DeviceN ["));
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+}
+
+/// A 200 × 200 pt document with a gradient mesh whose left points have the paint `left` and whose right
+/// points have `right`, and the spot swatch Gold Ink when `spot` is true. The mesh has a geometry
+/// effect when `baked` is true.
+pub(super) fn mesh_doc(left: &Paint, right: &Paint, spot: bool, baked: bool) -> Document {
+    let bounds = shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0));
+    let appearance = vectorcraft_doc::live::MeshAppearance::Flat;
+    let mut mesh = vectorcraft_doc::live::GradientMesh::for_path(&bounds, 1, 1, GOLD, appearance, 0.0).unwrap();
+    for r in 0..=1 {
+        for (c, paint) in [left, right].into_iter().enumerate() {
+            let i = mesh.idx(r, c);
+            mesh.points[i].set_paint(paint);
+        }
+    }
+    let mut d = doc_with(|d| {
+        let mut n = Node::new(d.alloc_id(), NodeKind::Mesh(mesh));
+        if baked {
+            let params = serde_json::json!({"offset": 1});
+            n.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params, visible: true });
+        }
+        vec![n]
+    });
+    d.swatches.retain(|s| !s.spot);
+    if spot {
+        d.swatches.push(spot_swatch("Gold Ink", GOLD));
+    }
+    d
+}
+
+pub(super) const REGISTRATION_MESH_WARNING: &str = "gradient meshes that mix Registration with other colors are written without it";
+const SPOT_MESH_WARNING: &str = "gradient meshes that mix a spot color with other colors are written without the spot ink";
+
+/// A gradient mesh is written as flat pieces. Where a patch mixes Registration or a spot ink with
+/// another color its pieces are in process colors, with a warning, also when a geometry effect made
+/// them. Registration needs a spot plate to miss, and a patch in one swatch keeps it.
+#[test]
+fn a_gradient_mesh_warns_about_the_inks_its_pieces_lose() {
+    let gold = Paint::Solid { color: GOLD, swatch: Some("Gold Ink".into()), tint: 1.0 };
+    let (registration, cyan) = (Paint::registration(), Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)));
+    for baked in [false, true] {
+        for (left, right, spot, warns) in [
+            (&registration, &cyan, true, (1, 0)),
+            (&registration, &cyan, false, (0, 0)),
+            (&registration, &registration, true, (0, 0)),
+            (&registration, &gold, true, (1, 1)),
+            (&gold, &cyan, true, (0, 1)),
+            (&gold, &gold, true, (0, 0)),
+            (&cyan, &cyan, true, (0, 0)),
+        ] {
+            let d = mesh_doc(left, right, spot, baked);
+            let out = export(&d, &opts(&d), None, None).unwrap();
+            let found = (warned(&out.warnings, REGISTRATION_MESH_WARNING), warned(&out.warnings, SPOT_MESH_WARNING));
+            assert_eq!(found, warns, "{left:?} to {right:?}, spot {spot}, baked {baked}: {:?}", out.warnings);
+            let kept = left == right && left != &cyan;
+            assert_eq!(text(&out).contains("/Separation"), kept, "{left:?} to {right:?}, spot {spot}, baked {baked}");
+        }
+    }
+}
+
+/// A mesh that mixes Registration with another color warns on a page that the output device
+/// separates, and not in a composite print job or on a plate that is separated already.
+#[test]
+fn a_registration_mesh_warns_only_where_the_page_has_plates() {
+    let d = mesh_doc(&Paint::registration(), &Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), true, false);
+    let o = opts(&d);
+    let scene = || crate::scene::Scene::new(&d, &o);
+    for (scene, warns, what) in [
+        (scene(), 1, "export"),
+        (scene().in_rip(true), 1, "in-RIP"),
+        (scene().on_composite(true), 0, "composite"),
+        (scene().on_plate(true), 0, "plate"),
+    ] {
+        let page = scene.run();
+        assert!(!page.body.is_empty(), "{what}: the mesh is drawn");
+        assert_eq!(warned(&page.warnings, REGISTRATION_MESH_WARNING), warns, "{what}: {:?}", page.warnings);
+    }
+}
+
+#[test]
+fn a_mesh_that_does_not_fit_warns_about_the_page_size_only() {
+    let gold = Paint::Solid { color: GOLD, swatch: Some("Gold Ink".into()), tint: 1.0 };
+    let d = mesh_doc(&Paint::registration(), &gold, true, false);
+    let o = opts(&d);
+    let scene = || crate::scene::Scene::new(&d, &o);
+    let full = scene().run();
+    assert_eq!(warned(&full.warnings, REGISTRATION_MESH_WARNING), 1);
+    assert_eq!(warned(&full.warnings, SPOT_MESH_WARNING), 1);
+
+    let limited = scene().with_max_body(1).run();
+    assert!(limited.body.is_empty());
+    assert_eq!(warned(&limited.warnings, "the artwork is too large for EPS"), 1);
+    assert_eq!(warned(&limited.warnings, REGISTRATION_MESH_WARNING), 0);
+    assert_eq!(warned(&limited.warnings, SPOT_MESH_WARNING), 0);
 }
 
 #[test]
@@ -3511,6 +3731,26 @@ fn freeform_square(d: &mut Document, x: f64, y: f64, side: f64, a: Color, b: Col
     let mid = y + side / 2.0;
     let paint = freeform(&[(x + side / 5.0, mid, a), (x + side * 0.8, mid, b)]);
     path(d, shapes::rectangle(Rect::new(x, y, x + side, y + side)), paint, Paint::None, 0.0)
+}
+
+/// The image of a freeform fill ten times as wide and high as the page has the pixels a point of one
+/// the page's size, and shows the same part of the gradient as the canvas.
+#[test]
+fn a_freeform_fill_larger_than_the_page_keeps_the_images_resolution() {
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let page_size = doc_with(|d| vec![freeform_square(d, 0.0, 0.0, 200.0, red, blue)]);
+    assert!(page_of(&page_size, &opts(&page_size)).contains("/Width 200 /Height 200"));
+    let large = doc_with(|d| vec![freeform_square(d, -900.0, -900.0, 2000.0, red, blue)]);
+    let out = export(&large, &opts(&large), None, None).unwrap();
+    // The page and a point on each side.
+    let ps = text(&out);
+    assert!(checked_page(&ps).contains("/Width 202 /Height 202"), "{ps}");
+    vectorcraft_testkit::raster::assert_similar(
+        &vectorcraft_testkit::raster::render_artboard(&large),
+        &vectorcraft_testkit::raster::render_artboard(&import(&out.bytes).unwrap().document),
+        6.0,
+        0.02,
+    );
 }
 
 /// A freeform gradient on a shape and on a moved copy of it is sampled the same for both: its

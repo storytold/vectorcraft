@@ -1830,7 +1830,8 @@ pub fn flatten_raster_effects(doc: &Document) -> Option<Document> {
 
 /// [`flatten_raster_effects`] for a print job with the settings `set`. Where the job separates, the
 /// images of art whose spot inks all print on plates of their own keep those inks whatever the
-/// blending modes in it ([`spots::Spots::for_plates`]).
+/// blending modes in it ([`spots::Spots::for_plates`]), and the pieces of gradient meshes keep the
+/// inks they mix ([`vectorcraft_pdf::keeping_mesh_inks`]).
 pub fn flatten_raster_effects_for_print(doc: &Document, set: &vectorcraft_pdf::PrintSettings) -> Option<Document> {
     flatten_raster_effects_noting(doc, Some(set)).0
 }
@@ -1845,12 +1846,16 @@ pub(super) fn flatten_raster_effects_noting(doc: &Document, print: Option<&vecto
         report.spot_plates = vectorcraft_pdf::print_inks(doc, set).0.into_iter().filter(|ink| ink.spot).map(|ink| ink.name).collect();
     }
     let masked = if report.spot_plates.is_empty() { None } else { masks::own_definitions(doc) };
-    match masked {
+    let run = || match masked {
         Some((masked, names)) => {
             report.mask_definitions = names;
             flatten_noting(&masked, &mut report)
         }
         None => flatten_noting(doc, &mut report),
+    };
+    match print {
+        Some(set) => vectorcraft_pdf::keeping_mesh_inks(doc, set, run),
+        None => run(),
     }
 }
 

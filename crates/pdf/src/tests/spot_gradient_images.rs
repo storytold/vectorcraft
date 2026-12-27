@@ -12,6 +12,7 @@ use vectorcraft_color::gradient::MAX_INK_IMAGE_STOPS;
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::{Appearance, ColorMode, Document, Node, NodeKind, OpacityMask, StrokeGradientMode};
 
+use crate::export::paint::registration_image_plates;
 use crate::*;
 
 const GOLD: Color = Color::Cmyk { c: 0.0, m: 0.2, y: 0.8, k: 0.1 };
@@ -418,6 +419,115 @@ fn a_dithered_spot_gradient_keeps_its_plate_in_in_rip_separations() {
     let (least, most) = found[0].tints.iter().fold((255, 0), |(a, b), &v| (v.min(a), v.max(b)));
     assert!(least < 16 && most > 239, "from paper to the full ink, {least} to {most}");
     assert!(!job.warnings.iter().any(|w| w.contains(IN_PROCESS)), "{:?}", job.warnings);
+}
+
+const REGISTRATION_WARNING: &str = "with a Registration color are exported without it";
+const EVERY_PROCESS_INK: [&str; 4] = ["Cyan", "Magenta", "Yellow", "Black"];
+
+/// The export of a square with a gradient from half a tint of Registration to Gold, in a document
+/// with `more` other spot swatches, "Spot0" on.
+fn registration_to_gold(dither: bool, more: usize, settings: Value) -> ExportReport {
+    let half = GradientStop {
+        swatch: Some(vectorcraft_color::swatch::REGISTRATION.into()),
+        tint: 0.5,
+        ..GradientStop::new(0.0, Color::cmyk(0.5, 0.5, 0.5, 0.5))
+    };
+    let g = Gradient { dither, ..Gradient::new(GradientKind::Linear, vec![half, gold(1.0, 1.0)]) };
+    let swatches = (0..more).map(|i| Swatch { name: format!("Spot{i}"), paint: Paint::solid(GOLD), global: true, spot: true }).collect();
+    exported(Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(g))), Paint::None, 0.0), settings, swatches)
+}
+
+/// The colorant `All` stands for every plate of a device (ISO 32000-1, 8.6.6.4) and can't be in a
+/// DeviceN space, so the image lists each ink: Registration tints them all, with the spot inks no
+/// stop names among them.
+#[test]
+fn a_dithered_gradient_from_registration_to_a_spot_ink_fills_every_plate() {
+    let report = registration_to_gold(true, 1, json!({}));
+    let image = kept(&report, "Registration to Gold");
+    assert_eq!(image.inks, [&EVERY_PROCESS_INK[..], &["Gold", "Spot0"]].concat());
+    for (i, ink) in image.inks.iter().enumerate() {
+        let off = off(&image.row(i, 50), |t| if ink == "Gold" { 0.5 + 0.5 * t } else { 0.5 - 0.5 * t });
+        assert!(off <= 1.5 + 1e-3, "{ink}: {off} levels from the gradient");
+    }
+    assert!(!report.warnings.iter().any(|w| w.contains(REGISTRATION_WARNING)), "{:?}", report.warnings);
+}
+
+/// A shading has the same inks as the image.
+#[test]
+fn a_gradient_from_registration_to_a_spot_ink_is_a_shading_on_every_plate() {
+    let report = registration_to_gold(false, 1, json!({}));
+    let text = String::from_utf8_lossy(&report.bytes);
+    assert!(text.contains("/DeviceN[/Cyan/Magenta/Yellow/Black/Gold/Spot0]") && text.contains("/ShadingType 2"));
+    assert!(!report.warnings.iter().any(|w| w.contains(REGISTRATION_WARNING)), "{:?}", report.warnings);
+}
+
+/// The process inks and five spot inks are past the eight colorants of PDF 1.4: Registration prints
+/// on the plates of the gradient's own inks, with a warning. PDF/A writes process colors.
+#[test]
+fn a_registration_gradient_warns_when_a_spot_plate_goes_without() {
+    for (more, spots) in [(3, 4), (4, 1)] {
+        let report = registration_to_gold(true, more, json!({"compatibility": "1.4"}));
+        let image = kept(&report, "Registration to Gold in PDF 1.4");
+        assert_eq!(image.inks.len(), 4 + spots, "{more} other spot inks: {:?}", image.inks);
+        let gold = image.inks.iter().position(|n| n == "Gold").unwrap();
+        assert!(off(&image.row(gold, 50), |t| 0.5 + 0.5 * t) <= 1.5 + 1e-3, "{more} other spot inks: Gold starts at half its ink");
+        let warned = report.warnings.iter().any(|w| w.contains(REGISTRATION_WARNING));
+        assert_eq!(warned, spots <= more, "{more} other spot inks: {:?}", report.warnings);
+    }
+    let report = registration_to_gold(true, 1, json!({"standard": "pdfA2b"}));
+    assert!(plates(&report.bytes).is_empty(), "no DeviceN image");
+    assert!(report.warnings.iter().any(|w| w.contains(REGISTRATION_WARNING)), "{:?}", report.warnings);
+}
+
+#[test]
+fn a_registration_image_prefers_named_spots_when_the_full_plate_set_exceeds_the_budget() {
+    let colorants = Some(6);
+    let pixels = 10;
+    assert_eq!(registration_image_plates(true, colorants, pixels, 70), Some(true), "room for all six inks and opacity");
+    assert_eq!(registration_image_plates(false, colorants, pixels, 70), Some(true), "Registration alone can use all inks");
+    assert_eq!(registration_image_plates(true, colorants, pixels, 69), Some(false), "keep the gradient's own inks");
+    assert_eq!(registration_image_plates(false, colorants, pixels, 69), None, "use process colors without a named spot ink");
+}
+
+/// A process amount of a spot stop that isn't a number prints no ink, and the other amounts and the
+/// stop beside it keep theirs.
+#[test]
+fn a_process_amount_that_is_not_a_number_prints_no_ink() {
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let stops = vec![
+            GradientStop { plates: Some([bad, 0.5, 0.0, 0.0]), ..gold(0.0, 1.0) },
+            GradientStop { plates: Some([0.5, 0.0, 0.0, 0.0]), ..gold(1.0, 1.0) },
+        ];
+        let image = kept(&filled(dithered(GradientKind::Linear, stops), json!({})), "an amount that isn't a number");
+        assert_eq!(image.inks, ["Cyan", "Magenta", "Gold"], "{bad}");
+        assert!(off(&image.row(0, 50), |t| 0.5 * t) <= 1.5 + 1e-3, "{bad}: cyan from no ink");
+        assert!(off(&image.row(1, 50), |t| 0.5 - 0.5 * t) <= 1.5 + 1e-3, "{bad}: magenta as it is");
+        assert!(off(&image.row(2, 50), |_| 1.0) <= 1.5 + 1e-3, "{bad}: Gold as it is");
+    }
+}
+
+/// The image of a fill ten times as wide and high as the page has the pixels a point of one the
+/// page's size, and the page shows the same part of the gradient.
+#[test]
+fn a_fill_larger_than_the_page_keeps_the_images_resolution() {
+    let image = |square: Rect| {
+        let mut d = Document::new_with_mode(100.0, 100.0, ColorMode::Cmyk);
+        d.raster_effects_ppi = 720.0;
+        d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(GOLD), global: true, spot: true });
+        let fill = Paint::Gradient(Box::new(GradientPaint::new(dithered(GradientKind::Linear, gold_to_paper()))));
+        let square = Node::path(d.alloc_id(), shapes::rectangle(square), Appearance::basic(fill, Paint::None, 0.0));
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, square).unwrap();
+        kept(&export_with_report(&d, &PdfOptions::default()).unwrap(), "a gradient at ten pixels a point").tints
+    };
+    assert_eq!(image(Rect::new(0.0, 0.0, 100.0, 100.0)).len(), 1000 * 1000);
+    // The page and a point on each side: 45% to 55% of the way along the gradient.
+    let tints = image(Rect::new(-450.0, -450.0, 550.0, 550.0));
+    assert_eq!(tints.len(), 1020 * 1020);
+    for (x, &tint) in tints.iter().take(1020).enumerate() {
+        let want = 255.0 * (1.0 - (449.0 + (x as f64 + 0.5) / 10.0) / 1000.0);
+        assert!((f64::from(tint) - want).abs() <= 1.5 + 1e-3, "pixel {x}: {tint}, not {want}");
+    }
 }
 
 /// The image opens again as an image in the spot ink, with the tints it was written with.

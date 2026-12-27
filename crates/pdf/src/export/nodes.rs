@@ -14,7 +14,7 @@ use super::clip::ArtClip;
 use super::exporter::{
     UNDECODED, address, blend, color, constant_mask, cover, covers, ctm, in_range, norm, rects_overlap, rects_share_area, rule, to_path, writable, xf,
 };
-use super::paint::{CellOverprint, GRADIENTS_KNOCK_OUT};
+use super::paint::{CellOverprint, GRADIENTS_KNOCK_OUT, process_ink};
 use super::tile_inks::TileInks;
 use super::transparency::{draws_members, isolates};
 use super::{
@@ -1692,8 +1692,11 @@ impl Exporter<'_> {
             return;
         }
         if n.extras().mesh_ink_sources.as_ref().is_some_and(|sources| {
-            sources.iter().any(|(_, name)| {
-                name.as_deref().is_some_and(|name| name == vectorcraft_color::swatch::REGISTRATION || self.doc.swatch(name).is_some_and(|w| w.spot))
+            sources.iter().filter_map(|(_, name)| name.as_deref()).any(|name| match name {
+                vectorcraft_color::swatch::REGISTRATION => {
+                    *self.has_spot_plate.get_or_init(|| self.doc.spot_ink_names().iter().any(|name| process_ink(name).is_none()))
+                }
+                _ => self.doc.swatch(name).is_some_and(|w| w.spot),
             })
         }) {
             self.warn("expanded gradient meshes that mix a spot color with other colors are exported without the spot ink there");
@@ -1892,7 +1895,7 @@ impl Exporter<'_> {
         }
         if let Paint::Gradient(g) = p {
             let outer_overprint = self.gradient_overprint(opacity < 1.0, false);
-            self.gradient_area(s, g, bounds, area, fill);
+            self.gradient_area(s, g, bounds, area, fill, page);
             self.tiles_overprint = outer_overprint;
         }
         for _ in 0..pushes {
@@ -1920,12 +1923,12 @@ impl Exporter<'_> {
 
     /// [`Self::area`] of gradient `g`, which has no contours, clipped by the caller.
     #[inline(never)]
-    fn gradient_area(&mut self, s: &mut Surface, g: &vectorcraft_color::GradientPaint, bounds: Rect, area: Rect, fill: bool) {
+    fn gradient_area(&mut self, s: &mut Surface, g: &vectorcraft_color::GradientPaint, bounds: Rect, area: Rect, fill: bool, page: Rect) {
         let pixels = g.draws_as_pixels(fill) && !self.perceptual_spot(g, fill);
         // A linear or radial gradient that repeats or reflects is drawn by `padded`.
         let drawn = !pixels && self.padded(s, g, bounds, area);
         if !drawn && (pixels || g.gradient.kind != GradientKind::Diamond || !self.diamond(s, g, bounds, area)) {
-            self.field_image(s, g, bounds, area, fill);
+            self.field_image(s, g, bounds, area, fill, page);
         }
     }
 
@@ -2712,6 +2715,7 @@ impl Exporter<'_> {
             && let Some(clip) = self.art_path(s, &ws.clip, 0.0, shown)
         {
             self.warn("gradients along or across strokes are exported as slices of linear gradients");
+            self.warn_registration(&g.gradient);
             self.warn_straightened(ws.straightened);
             self.warn_simplified(ws.simplified);
             if let Some(inks) = &mut inks {
