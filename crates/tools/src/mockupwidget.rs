@@ -297,8 +297,9 @@ mod tests {
 
         assert!(t.pointer(&pressed, &ev(PointerKind::Down, corner)).is_empty());
         previewed(&t.pointer(&pressed, &ev(PointerKind::Drag, to)));
-        previewed(&t.pointer(&changed, &ev(PointerKind::Drag, to + Vec2::new(5.0, 0.0))));
-        assert_eq!(t.pointer(&changed, &ev(PointerKind::Up, to)), vec![Action::Commit]);
+        let on = to + Vec2::new(5.0, 0.0);
+        previewed(&t.pointer(&changed, &ev(PointerKind::Drag, on)));
+        assert_eq!(t.pointer(&changed, &ev(PointerKind::Up, on)), vec![Action::Commit]);
     }
 
     #[test]

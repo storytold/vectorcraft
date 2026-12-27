@@ -255,6 +255,21 @@ fn an_edit_that_changes_nothing_or_is_refused_records_no_step() {
     assert_eq!((undo_steps(&s), info(&mut s, id)), (steps, at));
 }
 
+/// `object.mockup.info` rounds the corners. Given back, they change nothing, also on a photo that was
+/// stretched after they were set.
+#[test]
+fn the_corners_that_info_reports_change_nothing_when_they_are_set() {
+    let (mut s, photo, _, id) = mockup();
+    let third = 1.0 / 3.0;
+    let corners = json!([[100.0 + third, 100.0], [200.0 + third, 100.0], [200.0 + third, 200.0 + third], [100.0 + third, 200.0 + third]]);
+    s.execute("object.mockup.set", &json!({"id": id.0, "corners": corners, "placement": {"width": 50, "height": 20, "rotation": 30}})).unwrap();
+    select(&mut s, &[photo]);
+    s.execute("object.setBounds", &json!({"x": 0, "y": 0, "width": 800, "height": 400, "reference": 0})).unwrap();
+    let (steps, at, lies) = (undo_steps(&s), info(&mut s, id), artwork(&mut s, id));
+    s.execute("object.mockup.set", &json!({"id": id.0, "corners": at["corners"]})).unwrap();
+    assert_eq!((undo_steps(&s), info(&mut s, id), artwork(&mut s, id)), (steps, at, lies));
+}
+
 /// The surface shapes the envelope, so its mesh points do not move on their own.
 #[test]
 fn a_mesh_point_of_a_mockup_is_not_moved_alone() {
@@ -338,7 +353,7 @@ fn a_mockup_given_by_id_needs_no_selection() {
 
     let params = json!({"ids": [replacement.0]});
     select(&mut s, &[]);
-    refused(&mut s, replace, params.clone(), "select one Mockup");
+    refused(&mut s, replace, params.clone(), "select a Mockup");
     select(&mut s, &[id]);
     s.execute(replace, &params).unwrap();
 

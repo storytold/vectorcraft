@@ -48,7 +48,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Mockup Relief",
             [],
             None,
-            "{id?: a Mockup or an object in it (default: the selected one), source: photo (the folds that the light and dark of the photo show)|depth (a depth picture of the same view, white nearest)|none (a smooth surface), depth?: id of the image to read as the depth picture, stretched over the photo (required with depth; it can be deleted afterward), strength?: 0 to 100 (default: the current strength, 50 at first, halved to avoid folds; errors if no tried strength works)} let the artwork follow the relief of the photographed surface → {id}",
+            "{id?: a Mockup or an object in it (default: the selected one), source: photo (the folds that the light and dark of the photo show)|depth (a depth picture of the same view, white nearest)|none (a smooth surface), depth?: id of the image to read as the depth picture (stretched over the photo; required with depth; it can be deleted afterward), strength?: 0 to 100 (default: the current strength, 50 at first, halved to avoid folds; errors if no tried strength works)} let the artwork follow the relief of the photographed surface → {id}",
             has_doc,
             relief
         ),
@@ -57,7 +57,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace Artwork",
             ["Object", "Mockup"],
             None,
-            "{id?: a Mockup (default: the selected one), ids?: the new artwork (default: the other selected objects)} lay other artwork on the surface in place of the artwork there, about the same center and turned the same way, with its own proportions → {id}",
+            "{id: a Mockup, ids?: the new artwork (default: the other selected objects)} or {ids?: the new artwork for the selected Mockup} lay other artwork on the surface in place of the artwork there, about the same center and turned the same way, with its own proportions → {id}",
             can_replace,
             replace_artwork
         ),
@@ -289,7 +289,12 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     let (image, _, now) = s.doc()?.doc.node(id).and_then(parts).ok_or(EngineError::NoNode(id))?;
     let mut spec = now.clone();
     if let Some(corners) = corners_param(p, image, C)? {
-        spec.corners = corners;
+        // A corner given as `object.mockup.info` reports it, which rounds it, stays as it is.
+        for (corner, new) in spec.corners.iter_mut().zip(corners) {
+            if reported(image, new) != reported(image, *corner) {
+                *corner = new;
+            }
+        }
         if spec.corners != now.corners {
             spec = spec.measured(image);
         }
@@ -444,14 +449,18 @@ fn tidy(v: f64) -> f64 {
     (v * 1e6).round() / 1e6
 }
 
+/// The place in the document that `object.mockup.info` gives for the point `share` of the photo `image`.
+fn reported(image: &Node, share: Point) -> Option<[f64; 2]> {
+    let NodeKind::Image(im) = &image.kind else { return None };
+    let p = image.image_map()?.apply(Point::new(share.x * f64::from(im.width), share.y * f64::from(im.height)))?;
+    Some([tidy(p.x), tidy(p.y)])
+}
+
 fn info(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.mockup.info";
     let id = target(s, p, C)?;
     let (image, envelope, spec) = s.doc()?.doc.node(id).and_then(parts).ok_or(EngineError::NoNode(id))?;
-    let NodeKind::Image(im) = &image.kind else { return Err(EngineError::NoNode(image.id)) };
-    let map = image.image_map().ok_or(EngineError::NoNode(image.id))?;
-    let on_page = |c: &Point| map.apply(Point::new(c.x * f64::from(im.width), c.y * f64::from(im.height))).map(|p| [tidy(p.x), tidy(p.y)]);
-    let corners: Vec<_> = spec.corners.iter().map(on_page).collect();
+    let corners = spec.corners.map(|c| reported(image, c));
     let q = spec.placement;
     let percent = |v: f64| tidy(v * 100.0);
     Ok(json!({
