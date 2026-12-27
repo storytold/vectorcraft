@@ -46,8 +46,9 @@ impl MockupWidget {
             return None;
         }
         let [id] = selection.objects.as_slice() else { return None };
-        let (image, _, spec) = parts(doc.node(*id)?)?;
-        if !doc.is_editable(*id) {
+        let (image, envelope, spec) = parts(doc.node(*id)?)?;
+        // A drag changes the group and the envelope around the artwork.
+        if !doc.is_editable(*id) || !doc.is_editable(envelope.id) {
             return None;
         }
         let artwork = spec.center(image).map(|p| (MockupHandle::Artwork, p));
@@ -84,10 +85,18 @@ pub struct MockupDrag {
     /// The photo and the surface at the press. The drag's own previews do not change its start.
     image: Node,
     spec: MockupSpec,
+    /// The document's revision at the press.
+    revision: (u64, u64),
     began: bool,
 }
 
 impl MockupDrag {
+    /// The document changed after the press and before the drag began, so the photo and the
+    /// surface kept here are out of date.
+    pub fn stale(&self, cx: &ToolContext) -> bool {
+        !self.began && self.revision != cx.revision
+    }
+
     /// The drag has left the click.
     pub fn adjusting(&self) -> bool {
         self.began
@@ -98,7 +107,8 @@ impl MockupDrag {
         let (id, handle, at) = MockupWidget::at_point(cx, ev.pos)?;
         let (image, _, spec) = parts(cx.doc.node(id)?)?;
         let (image, spec) = (image.clone(), spec.clone());
-        Some(Self { id, handle, grip: at - ev.pos, start: ev.pos, at: ev.pos, keys: Vec2::ZERO, image, spec, began: false })
+        let revision = cx.revision;
+        Some(Self { id, handle, grip: at - ev.pos, start: ev.pos, at: ev.pos, keys: Vec2::ZERO, image, spec, revision, began: false })
     }
 
     /// The Mockup's settings with the handle at the document's point `p`, and the parameters that
@@ -153,6 +163,9 @@ impl MockupDrag {
     /// An arrow key during the drag: `dx` pixels right and `dy` down on the screen (each times ten
     /// when `big`).
     pub fn step(&mut self, cx: &ToolContext, (dx, dy): (f64, f64), big: bool) -> Vec<Action> {
+        if self.stale(cx) {
+            return vec![];
+        }
         let (right, down) = match cx.screen {
             Some(s) => (s.right, s.down),
             None => (Vec2::new(cx.tol(1.0), 0.0), Vec2::new(0.0, cx.tol(1.0))),
@@ -264,6 +277,30 @@ mod tests {
         assert_eq!(t.deactivate(&c), vec![Action::Cancel]);
     }
 
+    /// The document changes between the press and the first move: the drag, or the arrow key, does
+    /// not put the surface of the press back. A drag that began goes on over its own previews.
+    #[test]
+    fn a_press_is_dropped_when_the_document_changes_before_the_drag() {
+        let (d, _, s) = mockup_doc();
+        let p = paint();
+        let pressed = cx(&d, &s, &p);
+        let changed = ToolContext { revision: (0, 1), ..cx(&d, &s, &p) };
+        let (corner, to) = (Point::new(300.0, 100.0), Point::new(330.0, 110.0));
+        let mut t = SelectionTool::default();
+        assert!(t.pointer(&pressed, &ev(PointerKind::Down, corner)).is_empty());
+        assert_eq!(t.pointer(&changed, &ev(PointerKind::Drag, to)), vec![]);
+        assert_eq!(t.pointer(&changed, &ev(PointerKind::Up, to)), vec![]);
+
+        assert!(t.pointer(&pressed, &ev(PointerKind::Down, corner)).is_empty());
+        assert_eq!(t.key(&changed, ToolKey::Right, Default::default()), vec![]);
+        assert_eq!(t.pointer(&changed, &ev(PointerKind::Up, corner)), vec![]);
+
+        assert!(t.pointer(&pressed, &ev(PointerKind::Down, corner)).is_empty());
+        previewed(&t.pointer(&pressed, &ev(PointerKind::Drag, to)));
+        previewed(&t.pointer(&changed, &ev(PointerKind::Drag, to + Vec2::new(5.0, 0.0))));
+        assert_eq!(t.pointer(&changed, &ev(PointerKind::Up, to)), vec![Action::Commit]);
+    }
+
     #[test]
     fn a_click_on_a_handle_changes_nothing_and_only_an_editable_mockup_has_handles() {
         let (mut d, id, s) = mockup_doc();
@@ -279,6 +316,14 @@ mod tests {
         d.node_mut(id).unwrap().locked = true;
         assert_eq!(MockupWidget::of(&d, &s), None, "locked");
         d.node_mut(id).unwrap().locked = false;
+        assert!(MockupWidget::of(&d, &s).is_some());
+        let envelope = parts(d.node(id).unwrap()).unwrap().1.id;
+        d.node_mut(envelope).unwrap().locked = true;
+        assert_eq!(MockupWidget::of(&d, &s), None, "locked artwork");
+        d.node_mut(envelope).unwrap().locked = false;
+        d.node_mut(envelope).unwrap().visible = false;
+        assert_eq!(MockupWidget::of(&d, &s), None, "hidden artwork");
+        d.node_mut(envelope).unwrap().visible = true;
         assert!(MockupWidget::of(&d, &s).is_some());
         d.node_mut(id).unwrap().extras_mut().mockup = None;
         assert_eq!(MockupWidget::of(&d, &s), None, "a plain group");

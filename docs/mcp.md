@@ -29771,7 +29771,8 @@ artwork. `corners` are the surface's corners in the document, top left, top righ
 them the surface is the artwork's box when all of it lies on the photo, so the artwork stays where it is, and the
 middle of the photo otherwise. `bend` is `[down, across]` from -100 to 100: how far the middle of the surface bows out
 of its corners. `placement` is `{x, y, width, height, rotation}`: the artwork's center and size in percent of the
-surface, and its rotation in degrees clockwise. Original and replacement artwork need a width and a height.
+surface, and its rotation in degrees clockwise. Original and replacement artwork need a width and a height. Artwork so
+long and thin that, in its own proportions, a side is less than 0.1% of the surface is an error.
 
 - `object.mockup.set {id?, corners?, bend?, placement?, strength?}` changes the surface and the artwork's place on it. A
   value left out stays, and a call that changes nothing records no undo step.

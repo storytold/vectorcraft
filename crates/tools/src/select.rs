@@ -2420,6 +2420,16 @@ impl SelectionTool {
         }
     }
 
+    /// The document changed after a press on a box edge or a Mockup's handle and before its drag
+    /// began, so what the press kept of the art is out of date.
+    fn press_is_stale(&self, cx: &ToolContext) -> bool {
+        match &self.state {
+            State::Shearing { revision, .. } => self.last_box_pos.is_none() && *revision != cx.revision,
+            State::Mockup(d) => d.stale(cx),
+            _ => false,
+        }
+    }
+
     /// Each press, whatever takes it, starts with no Select Behind of its own, and the double-click
     /// that follows one comes where that press is released, with the document as the release left
     /// it, before the pointer moves away; a press that drags or is released away is not a click
@@ -2643,11 +2653,7 @@ impl Tool for SelectionTool {
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         // An external edit can change the box before this press has begun an interaction.
         // Drop the whole pending gesture, including release-only drags, without canceling edits.
-        if matches!(ev.kind, PointerKind::Drag | PointerKind::Up)
-            && self.last_box_pos.is_none()
-            && let State::Shearing { revision, .. } = self.state
-            && revision != cx.revision
-        {
+        if matches!(ev.kind, PointerKind::Drag | PointerKind::Up) && self.press_is_stale(cx) {
             self.state = State::Idle;
             return vec![];
         }

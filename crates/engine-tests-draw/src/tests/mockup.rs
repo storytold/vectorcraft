@@ -124,6 +124,39 @@ fn making_a_mockup_and_replacing_its_artwork_require_two_dimensions() {
     for line in lines {
         refused(&mut s, "object.mockup.replaceArtwork", json!({"id": id.0, "ids": [line.0]}), reason);
     }
+    // A slanted line has both, so it lies on the surface like other artwork.
+    let slanted = id_of(&s.execute("shape.line", &json!({"x1": 100, "y1": 100, "x2": 200, "y2": 200})).unwrap());
+    s.execute("object.mockup.replaceArtwork", &json!({"id": id.0, "ids": [slanted.0]})).unwrap();
+    let b = artwork(&mut s, id);
+    assert!(near(b, Rect::new(100.0, 100.0, 200.0, 200.0)), "{b:?}");
+}
+
+/// Artwork too long and thin for the surface is refused, not made thicker.
+#[test]
+fn artwork_too_thin_for_the_surface_is_refused() {
+    let (mut s, photo, _, id) = mockup();
+    let thin = rect(&mut s, 0.0, 500.0, 2000.0, 1.0);
+    let reason = "at least 0.1% of the surface";
+    refused(&mut s, "object.mockup.replaceArtwork", json!({"id": id.0, "ids": [thin.0]}), reason);
+    s.execute("object.mockup.release", &json!({"id": id.0})).unwrap();
+    refused(&mut s, "object.mockup.make", json!({"photo": photo.0, "ids": [thin.0]}), reason);
+}
+
+/// A command that changes the surface between the press on a corner handle and the first move is
+/// kept: the press is dropped and records no step.
+#[test]
+fn a_pressed_corner_does_not_undo_a_command_that_came_before_the_drag() {
+    let (mut s, _, _, id) = mockup();
+    let view = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    s.select_tool("selection", view).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 200.0, 100.0), view).unwrap();
+    s.execute("object.mockup.set", &json!({"id": id.0, "corners": [[100, 100], [200, 100], [240, 230], [100, 200]]})).unwrap();
+    let (changed, steps) = (info(&mut s, id), undo_steps(&s));
+    for kind in [PointerKind::Drag, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 220.0, 90.0), view).unwrap();
+        assert_eq!(info(&mut s, id), changed, "{kind:?}");
+    }
+    assert_eq!(undo_steps(&s), steps);
 }
 
 /// Moving the photo inside the Mockup, or the whole Mockup, takes the artwork along once.
