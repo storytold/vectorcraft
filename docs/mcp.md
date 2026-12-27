@@ -1561,7 +1561,7 @@ the suite) keep the agent to the folders you give it:
 - The same error refuses, before any file or folder is written, every output of these commands and
   `document.exportPdf` that carries the native document (the native file or template, EPS, `.ai`, `.ait` and
   PDF files the JavaScript rule above lists, with `selectedOnly` and `document.exportSelection` the selected
-  objects' document) when that document names a file outside the read roots: a linked image or placed file, the
+  objects' document, with only the resources they use) when that document names a file outside the read roots: a linked image or placed file, the
   relative path kept of one (taken from the document's folder), or a data set's image, in every symbol,
   pattern, graph design and brush, used or not. A stored brush entry that does not read as a brush is refused
   too, since its links cannot be checked. A file that also holds the art of placed documents is refused when a
@@ -3600,6 +3600,16 @@ exporter plug-in's parameters. Other formats are written at once. OK writes the 
 OK returns what `file.exportAs` returns, which has no `format` or `bounds` (Text Export Options: `{path}`). Any
 option skips the options dialog, but without `path` the save panel still picks the file. To write without a
 dialog, pass `path`. `file.exportAs {path, exportSelection: true, …options}` writes the selection the same way.
+
+A file of some objects has only the document resources that those objects use, directly or through another resource:
+symbols, patterns, swatches, graphic, character and paragraph styles, brushes, graph designs, composite fonts,
+Kinsoku Shori and Mojikumi sets and SVG filters. The Default Graphic Style and the Normal text styles always stay
+with the resources they use. Saved selections, collected assets, slices, variables and data sets are kept as far as
+they are about the exported objects. Saved views, print and export settings, the document's
+material and Repeater style lists and the data that plug-ins stored in the document are left out. This holds for
+`document.exportSelection`, `selectedOnly`, `assets.export` and `document.exportForScreens` with `selection`,
+`layers` or `assets`, in every format, and for the native document that a PDF, `.ai`, EPS or SVG file carries for
+editing. With `selectedOnly`, the file keeps the document's artboards and all its slices.
 
 `file.exportAs` without `path` opens Export As. A `format` or `useArtboards` left out starts as in the last Export As
 that wrote its file, PNG and off before the first one. A `range` left out starts as all artboards. A canceled export or

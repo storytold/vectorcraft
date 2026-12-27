@@ -252,6 +252,42 @@ fn a_selection_of_the_arts_bounds_carries_no_editing_data() {
     }
 }
 
+/// The document in a file of some objects, a native file or the editing copy of a PDF, has the symbols
+/// that the objects show and not the document's others, whichever command writes it.
+#[test]
+fn a_file_of_some_objects_holds_only_the_symbols_they_use() {
+    let mut s = session();
+    let mut placed = vec![];
+    for name in ["Dot", "Other"] {
+        let art = dot(&mut s, (20.0, 20.0));
+        placed.push(id(&run(&mut s, "symbol.new", json!({"name": name, "ids": [art]}))));
+    }
+    // Card shows Dot inside it.
+    let card = id(&run(&mut s, "symbol.new", json!({"name": "Card", "ids": [placed[0]]})));
+    let asset = run(&mut s, "assets.add", json!({"ids": [card]}))["assets"][0].as_u64().unwrap();
+    run(&mut s, "select.set", json!({"ids": [card]}));
+    let before = s.doc().unwrap().doc.clone();
+    for row in [json!({"format": "vectorcraft"}), json!({"format": "pdf", "preserveEditing": true})] {
+        let mut whole = row.clone();
+        whole["selectedOnly"] = json!(true);
+        let files = [
+            ("Export Selection", run(&mut s, "document.exportSelection", row.clone())),
+            ("Selected Only", run(&mut s, "document.export", whole)),
+            ("Export for Screens", run(&mut s, "document.exportForScreens", json!({"selection": "one", "formats": [row]}))["files"][0].clone()),
+            ("Asset Export", run(&mut s, "assets.export", json!({"assets": [asset], "formats": [row]}))["files"][0].clone()),
+        ];
+        for (command, file) in files {
+            let bytes = b64(&file);
+            let native = if row["format"] == "pdf" { vectorcraft_pdf::editing(&bytes).unwrap().data } else { bytes };
+            let written = vectorcraft_format::load(&native).unwrap();
+            let mut symbols: Vec<&str> = written.symbols.iter().map(|symbol| symbol.name.as_str()).collect();
+            symbols.sort_unstable();
+            assert_eq!(symbols, ["Card", "Dot"], "{command}, {row}");
+        }
+    }
+    assert_eq!(s.doc().unwrap().doc.symbols, before.symbols, "the open document keeps its symbols");
+}
+
 /// DXF, DWG, WMF, PICT and CMX write clipped art whole, so they are measured without the clips, also
 /// when the clip group itself is selected; HP-GL cuts it.
 #[test]
