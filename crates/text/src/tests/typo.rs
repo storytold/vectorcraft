@@ -2019,7 +2019,7 @@ fn restyling_one_character_keeps_its_kerning_with_its_neighbors() {
     let unkerned = pens(&TextObject::point(Point::ZERO, "AVAV", CharStyle { kerning: Some(0.0), ..style(40.0) }));
     assert!((plain[0].2 - unkerned[0].2).abs() > 0.1, "the font kerns A and V: {plain:?} {unkerned:?}");
     type Restyle = fn(&mut CharStyle);
-    let restyles: [(&str, Restyle); 9] = [
+    let restyles: [(&str, Restyle); _] = [
         ("fill", |s| s.fill = Default::default()),
         ("stroke", |s| {
             s.stroke = s.fill.clone();

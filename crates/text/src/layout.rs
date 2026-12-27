@@ -171,8 +171,8 @@ fn turn_points(g: &SGlyph, shift: Affine, placed: Affine, local: Affine) -> (Poi
         pivot
     };
     let unturned = if g.inline.is_none() && g.rotation != 0.0 && g.sx != 0.0 && g.sy != 0.0 {
-        let angle = g.rotation.to_radians();
-        let undo = g.turn.map_or_else(|| Affine::rotate(angle), |t| Affine::rotate_about(angle, Point::new(t.own, -t.up)));
+        let about = g.turn.map_or(Vec2::ZERO, |t| Vec2::new(t.own, -t.up));
+        let undo = Affine::translate(about) * craft_geom::rotate_deg(g.rotation) * Affine::translate(-about);
         placed.inverse() * undo * placed
     } else {
         Affine::IDENTITY
@@ -597,7 +597,7 @@ impl Ctx<'_> {
         let upright = self.vertical && g.tcy.is_none() && stands_upright(g) && !(self.on_path && g.inline.is_some());
         let (lead, kern_shift) = if upright { (0.0, 0.0) } else { (g.lead, g.kern_shift) };
         let shift = Affine::translate((kern_shift - lead, -g.bshift));
-        let spin = Affine::rotate(-g.rotation.to_radians());
+        let spin = craft_geom::rotate_deg(-g.rotation);
         let placed = Affine::translate((g.dx, g.dy)) * Affine::scale_non_uniform(g.sx, g.sy);
         let pen = match g.turn {
             Some(t) => shift * Affine::translate((t.cell, -t.up)) * spin * Affine::translate((-t.own, t.up)),

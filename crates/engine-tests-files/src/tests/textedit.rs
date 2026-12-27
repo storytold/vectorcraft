@@ -3618,7 +3618,8 @@ fn touch_type_rtl_moves_and_turns_a_character_in_one_call() {
             call["start"] = json!(start);
             s.execute("text.touchType", &call).unwrap();
         }
-        assert!(obj(&s, id).runs.iter().all(|r| r.style.baseline_shift.abs() < 1e-6), "nothing raises the character");
+        let raised = obj(&s, id).runs.iter().map(|r| r.style.baseline_shift.abs()).fold(0.0, f64::max);
+        assert!(raised < 1e-6, "nothing raises the character: {raised}");
         glyph_pens(&s, id)
     };
     // The second font moves a character of a pair along the line when it kerns the pair.
