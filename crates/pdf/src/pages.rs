@@ -899,26 +899,32 @@ fn repeats_a_notice(page: &Page<'_>) -> bool {
         return false;
     }
     let Some(content) = page.raw().get::<Stream<'_>>(b"Contents").and_then(|s| inflated(&s, NOTICE_CONTENT).ok()) else { return false };
-    let (mut draws, mut places) = (0, vec![]);
-    let mut ops = TypedIter::new(&content);
+    let Some(places) = form_draws(&content, &objects) else { return false };
+    let distinct = |i: usize| places.iter().map(|m| m[i].to_bits()).collect::<HashSet<_>>().len();
+    places.len() == NOTICE_DRAWS && places.iter().all(|m| m[..4] == [1.0, 0.0, 0.0, -1.0]) && (distinct(4), distinct(5)) == (2, 4)
+}
+
+/// The transformation matrix each draw of one of `objects` has in `content`, from every `cm` in effect there
+/// (ISO 32000-1 §8.4.2 and §8.4.4). `None` when `content` does more than clip and draw them, each placed by
+/// one `cm` of its own.
+fn form_draws(content: &[u8], objects: &Dict<'_>) -> Option<Vec<[f64; 6]>> {
+    let (mut ctm, mut saved, mut draws, mut own) = (Affine::IDENTITY, vec![], vec![], vec![]);
+    let mut ops = TypedIter::new(content);
     while let Some(op) = ops.next() {
         match op {
-            TypedInstruction::XObject(x) if objects.contains_key(x.0) => draws += 1,
-            TypedInstruction::Transform(t) => places.push(crate::import_scan::cm_matrix(&t).as_coeffs()),
-            TypedInstruction::SaveState(_)
-            | TypedInstruction::RestoreState(_)
-            | TypedInstruction::RectPath(_)
-            | TypedInstruction::ClipNonZero(_)
-            | TypedInstruction::EndPath(_)
-            | TypedInstruction::TextLeading(_) => {}
-            _ => return false,
+            TypedInstruction::XObject(x) if objects.contains_key(x.0) => draws.push(ctm.as_coeffs()),
+            TypedInstruction::Transform(t) => {
+                let m = crate::import_scan::cm_matrix(&t);
+                own.push(m.as_coeffs());
+                ctm *= m;
+            }
+            TypedInstruction::SaveState(_) => saved.push(ctm),
+            TypedInstruction::RestoreState(_) => ctm = saved.pop().unwrap_or(ctm),
+            TypedInstruction::RectPath(_) | TypedInstruction::ClipNonZero(_) | TypedInstruction::EndPath(_) | TypedInstruction::TextLeading(_) => {}
+            _ => return None,
         }
     }
-    let distinct = |i: usize| places.iter().map(|m| m[i].to_bits()).collect::<HashSet<_>>().len();
-    draws == NOTICE_DRAWS
-        && places.len() == NOTICE_DRAWS
-        && places.iter().all(|m| m[..4] == [1.0, 0.0, 0.0, -1.0])
-        && (distinct(4), distinct(5)) == (2, 4)
+    (draws == own).then_some(draws)
 }
 
 /// Does `page`'s `PieceInfo` hold a key starting with one of `prefixes`, up to four dictionaries in?

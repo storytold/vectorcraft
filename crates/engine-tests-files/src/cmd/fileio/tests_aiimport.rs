@@ -1758,8 +1758,13 @@ fn an_ai_file_saved_without_its_pdf_part_opens_from_its_editing_data() {
 /// of type in two columns of four, each placed by `turn` (the first four numbers of its matrix). `resources` and
 /// `form` are more entries of the page's resources and the form.
 fn repeated_form_ai(data: &[u8], turn: &str, resources: &str, form: &str) -> Vec<u8> {
+    let draws: String = (0..8).map(|i| format!("q {turn} {} {} cm 0 TL/Fm0 Do Q\n", 50 + 100 * (i / 4), 14 + 24 * (i % 4))).collect();
+    drawn_form_ai(data, &draws, resources, form)
+}
+
+/// [`repeated_form_ai`] with `draws` as the operators that draw the form, `/Fm0`.
+fn drawn_form_ai(data: &[u8], draws: &str, resources: &str, form: &str) -> Vec<u8> {
     let first = first_extra(1);
-    let content: String = (0..8).map(|i| format!("q {turn} {} {} cm 0 TL/Fm0 Do Q\n", 50 + 100 * (i / 4), 14 + 24 * (i % 4))).collect();
     let page = PdfPage {
         media: [-10.0, -10.0, 210.0, 110.0],
         bleed: Some([-10.0, -10.0, 210.0, 110.0]),
@@ -1767,7 +1772,7 @@ fn repeated_form_ai(data: &[u8], turn: &str, resources: &str, form: &str) -> Vec
         art: Some([10.0, 10.0, 190.0, 90.0]),
         resources: format!("/XObject << /Fm0 {} 0 R >> {resources}", first + 1),
         entries: format!("/PieceInfo << /Illustrator << /Private << /AIPrivateData1 {first} 0 R /NumBlock 1 >> >> >>"),
-        content: format!("q 0 0 200 100 re W n\n{content}Q"),
+        content: format!("q 0 0 200 100 re W n\n{draws}Q"),
         ..Default::default()
     };
     // The data can be binary: it takes the place of as many `#` once the file is written.
@@ -1807,6 +1812,35 @@ fn a_notice_repeated_over_a_page_with_art_boxes_is_not_the_art() {
     assert!(e.contains("without PDF compatibility") && e.contains("zlib"), "{e}");
 }
 
+/// Checks that the open document holds the eight labels of a page of [`drawn_form_ai`], as type (or its outlines,
+/// without the font) at any depth, and that the leftmost starts near `x`, wherever its font's ink does.
+fn check_labels(s: &Session, x: f64, what: &str) {
+    let (mut count, mut left) = (0, f64::INFINITY);
+    s.doc().unwrap().doc.layers[0].walk(&mut |n| {
+        if matches!(n.kind, NodeKind::Text(_)) || n.name.as_deref() == Some("<Text Outlines>") {
+            count += 1;
+            left = left.min(n.geometric_bounds().unwrap().x0);
+        }
+    });
+    assert_eq!(count, 8, "{what}");
+    assert!((left - x).abs() < 3.0, "{what}: {left}");
+}
+
+/// The matrices of a form's draws add up without `q` and `Q` between them: numbers that would place a notice's
+/// form one by one place every second label upright, and the page is art. So is one that turns its whole page
+/// over, then places each label.
+#[test]
+fn a_form_of_type_drawn_by_matrices_that_add_up_opens_as_the_page() {
+    let steps = [(30, 50), (20, 10), (20, 20), (20, 30), (20, 10), (20, 20), (20, 30), (20, 10)];
+    let added: String = steps.iter().map(|(x, y)| format!("{NOTICE_TURN} {x} {y} cm 0 TL/Fm0 Do\n")).collect();
+    let placed: String = (0..8).map(|i| format!("q 1 0 0 1 {} {} cm 0 TL/Fm0 Do Q\n", 50 + 100 * (i / 4), 14 + 24 * (i % 4))).collect();
+    for (draws, x) in [(added, 18.0), (format!("{NOTICE_TURN} 0 100 cm\n{placed}"), 38.0)] {
+        let mut s = Session::new();
+        let r = open(&mut s, "text.ai", &drawn_form_ai(b"%AI12_CompressedData not zlib", &draws, "", ""), json!({})).unwrap();
+        check_labels(&s, x, &format!("{draws}: {r}"));
+    }
+}
+
 /// A page with art boxes whose form of type stands as it is drawn (a sheet of eight labels), is a transparency
 /// group, or comes with other resources is art: it opens when the editing data can't be read.
 #[test]
@@ -1821,7 +1855,7 @@ fn a_form_of_type_that_is_no_notice_opens_as_the_page() {
         let file = repeated_form_ai(b"%AI12_CompressedData not zlib", turn, resources, form);
         let mut s = Session::new();
         let r = open(&mut s, "text.ai", &file, json!({})).unwrap();
-        assert!(s.doc().unwrap().doc.art_bounds().is_some(), "{turn} {resources} {form}: {r}");
+        check_labels(&s, 38.0, &format!("{turn} {resources} {form}: {r}"));
     }
 }
 

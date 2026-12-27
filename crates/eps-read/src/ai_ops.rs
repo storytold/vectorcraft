@@ -409,18 +409,24 @@ pub fn tile_flip(height: f64) -> Affine {
 }
 
 /// Does a pattern placed by `m` still place once `m` is written ([`matrix`]), as the
-/// reader takes it: are its numbers finite and can it be inverted?
+/// reader takes it: are its numbers finite and can it be inverted? A flat `m` places nothing, even
+/// when its rounded numbers no longer are flat.
 pub fn written_places(m: Affine) -> bool {
     let written = Affine::new(m.as_coeffs().map(|v| (v * 1e10).round() / 1e10));
     let det = written.determinant();
-    written.as_coeffs().iter().all(|v| v.is_finite()) && det.is_finite() && det.abs() >= 1e-12
+    m.determinant() != 0.0 && written.as_coeffs().iter().all(|v| v.is_finite()) && det.is_finite() && det.abs() >= 1e-12
 }
 
-/// Does a pattern placed by `m` draw nothing once `m` is written ([`matrix`]), as the reader takes it:
-/// are its numbers finite, and do they flatten the tiles?
-pub fn written_flat(m: Affine) -> bool {
-    let written = Affine::new(m.as_coeffs().map(|v| (v * 1e10).round() / 1e10));
-    written.is_finite() && written.determinant() == 0.0
+/// The matrix that places a pattern as the flat `m` does, drawing nothing, once it is written
+/// ([`matrix`]): `m` itself, or its longer axis alone when rounding makes `m` a thin placement. `None`
+/// when its numbers can't be written.
+pub fn written_flat(m: Affine) -> Option<Affine> {
+    let [a, b, c, d, e, f] = m.as_coeffs();
+    let axis = if a.hypot(b) >= c.hypot(d) { [a, b, 0.0, 0.0, e, f] } else { [0.0, 0.0, c, d, e, f] };
+    [m, Affine::new(axis)].into_iter().find(|m| {
+        let written = Affine::new(m.as_coeffs().map(|v| (v * 1e10).round() / 1e10));
+        written.is_finite() && written.determinant() == 0.0
+    })
 }
 
 /// A plain AI stroke, including the reader's dash-list limit. Other strokes use filled outlines.

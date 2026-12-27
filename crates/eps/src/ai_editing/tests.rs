@@ -7966,6 +7966,7 @@ fn a_pattern_is_placed_by_its_tiles_written_height() {
 fn a_pattern_swatch_that_places_nothing_is_reported_left_out() {
     let odd = [
         ("flat", Affine::scale_non_uniform(1.0, 0.0)),
+        ("flat until its numbers are rounded", Affine::new([1.0 / 3.0, 2.0 / 3.0, 1.0, 2.0, 0.0, 0.0])),
         ("not a number", Affine::translate((f64::NAN, 0.0))),
         ("too large", Affine::scale(1e200)),
         ("too small", Affine::scale(1e-7)),
@@ -19657,22 +19658,34 @@ fn symbol_pattern_matrices_stay_readable_or_use_the_bounded_fallback() {
 /// placement: the file read back has no color in its place.
 #[test]
 fn a_path_with_a_flat_pattern_reads_back_with_it() {
-    let mut doc = tiled_document(200.0, 100.0, &["Dots"]);
-    let flat = Affine::new([0.0, 0.0, 0.0, 0.0, 30.0, 40.0]);
-    for (fill, stroke, width) in [(patterned("Dots", flat), Paint::None, 0.0), (Paint::None, patterned("Dots", flat), 2.0)] {
-        let art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), Appearance::basic(fill, stroke, width));
-        put(&mut doc, art);
-    }
-    let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(!out.warnings.iter().any(|w| w == writer::PATTERN_PLACEMENT), "{:?}", out.warnings);
-    let back = read_back(&doc);
-    let mut paints = vec![];
-    vectorcraft_doc::swatches::walk_with_masks(&back.layers[0], &mut |n| {
-        paints.extend(n.appearance.items.iter().map(|i| i.paint().clone()).filter(|p| !p.is_none()));
-    });
-    assert_eq!(paints.len(), 2, "{paints:?}");
-    for p in &paints {
-        assert!(matches!(p, Paint::Pattern { pattern, xf } if pattern == "Dots" && xf.determinant() == 0.0), "{p:?}");
+    for (flat, written) in [
+        ([0.0, 0.0, 0.0, 0.0, 30.0, 40.0], "[0 0 0 0 30 -40]"),
+        ([1.0, 2.0, 2.0, 4.0, 0.0, 0.0], "[1 -2 -2 4 20 -40]"),
+        // Rounded to ten decimals, the four numbers of these two would no longer be flat: the longer axis is.
+        ([1.0 / 3.0, 2.0 / 3.0, 1.0, 2.0, 0.0, 0.0], "[0 0 -1 2 10 -20]"),
+        ([1.0, 2.0, 1.0 / 3.0, 2.0 / 3.0, 5.0, 6.0], "[1 -2 0 0 8.3333333333 -12.6666666667]"),
+    ] {
+        let mut doc = tiled_document(200.0, 100.0, &["Dots"]);
+        let flat = Affine::new(flat);
+        for (fill, stroke, width) in [(patterned("Dots", flat), Paint::None, 0.0), (Paint::None, patterned("Dots", flat), 2.0)] {
+            let art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), Appearance::basic(fill, stroke, width));
+            put(&mut doc, art);
+        }
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::PATTERN_PLACEMENT), "{written}: {:?}", out.warnings);
+        let text = program(&doc);
+        for op in ["p", "P"] {
+            assert!(text.contains(&format!("(Dots) 0 0 1 1 0 0 0 0 0 {written} {op}\n")), "{written} {op}: {text}");
+        }
+        let back = read_back(&doc);
+        let mut paints = vec![];
+        vectorcraft_doc::swatches::walk_with_masks(&back.layers[0], &mut |n| {
+            paints.extend(n.appearance.items.iter().map(|i| i.paint().clone()).filter(|p| !p.is_none()));
+        });
+        assert_eq!(paints.len(), 2, "{written}: {paints:?}");
+        for p in &paints {
+            assert!(matches!(p, Paint::Pattern { pattern, xf } if pattern == "Dots" && xf.determinant() == 0.0), "{written}: {p:?}");
+        }
     }
 }
 

@@ -1274,7 +1274,7 @@ impl Writer<'_> {
         let m = self.to_art * xf * tile_flip(h);
         // Keep a definition's reference readable after serialization; a rounded-flat paint must not
         // make the reader discard the entire symbol that contains it, or make its pattern disappear.
-        (written_places(m) || (xf.determinant() == 0.0 && written_flat(m))).then_some(m)
+        if xf.determinant() == 0.0 { written_flat(m) } else { written_places(m).then_some(m) }
     }
 
     /// The box of pattern `name`'s definition as its header holds it ([`written_tile`]): its tile or one
