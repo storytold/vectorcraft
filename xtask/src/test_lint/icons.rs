@@ -1,9 +1,9 @@
 //! The `icons` step: every button that shows a command has an icon, read from the text of the sources.
 //!
 //! - A command that a toolbar made with New Toolbar can hold, which is a Command Palette result or an item
-//!   of the menu bar, has a row in `ICONS` of [`ICONS_RS`], or belongs to a numbered family, the Align
-//!   commands, the Pathfinder commands or the tools, which show the icons of their panels. A button that
-//!   shows text on purpose is listed in [`TEXT`].
+//!   of the menu bar, has a row in `ICONS` of [`ICONS_RS`], or belongs to a numbered family up to its last
+//!   number, the Align commands, the Pathfinder commands or the tools, which show the icons of their panels.
+//!   A button that shows text on purpose is listed in [`TEXT`].
 //! - A panel of the Window menu is in `ICON_PANELS` or is a dock tab, which give its icon.
 //! - A `Button`, `ToggleButton` or `Segmented` entry in the Control bar, the bars at the selection and the
 //!   Properties panel gets its `.icon(…)`, or is one of [`WORD_BUTTONS`]. A default Quick Action has an icon as a toolbar's
@@ -27,8 +27,8 @@ use super::catalog_rows::Source;
 use super::command_specs;
 use super::flow::{self, Span, arguments, unborrowed};
 use super::{
-    Lines, calls_at, contains, in_regions, is_assignment, is_ident, is_test_file, literals_in, macro_args, matching, parallel, read_all,
-    skip_turbofish, skip_ws, split_args, statement_end, test_regions, tests_in, words,
+    Lines, calls_at, contains, impl_self_type, in_regions, is_assignment, is_ident, is_test_file, literals_in, macro_args, matching, parallel,
+    read_all, skip_turbofish, skip_ws, split_args, statement_end, test_regions, tests_in, words,
 };
 
 /// The interface's own reader of a params doc.
@@ -59,6 +59,8 @@ const EFFECT_COLOR: &str = "crates/effects/src/addons/color.rs";
 const EFFECT_HALFTONE: &str = "crates/effects/src/addons/halftone.rs";
 const EFFECT_PATH: &str = "crates/effects/src/addons/path.rs";
 const DRAWINGS: &str = "assets/icons/";
+/// The document's types. Some of them declare the last number of a numbered family.
+const DOC: &str = "crates/doc/src/";
 
 /// The framework's crate that holds the shared icon catalog, `icons/icons.toml`.
 const CATALOG: &str = "craft-ui-contract";
@@ -140,9 +142,12 @@ pub fn run(root: &Path) -> Result<(), String> {
     let drawing = |path: &&String| path.starts_with(DRAWINGS) && path.ends_with(".svg");
     let sources = read_all(root, &files.iter().filter(declares).cloned().collect::<Vec<_>>())?;
     let drawings = read_all(root, &files.iter().filter(drawing).cloned().collect::<Vec<_>>())?;
-    let text = std::fs::read_to_string(root.join(TEXT)).map_err(|e| format!("icons: {TEXT}: {e}"))?;
+    let limit = |path: &&String| path.starts_with(DOC) && path.ends_with(".rs") && !is_test_file(path);
+    let limits = read_all(root, &files.iter().filter(limit).cloned().collect::<Vec<_>>())?;
+    let text = std::fs::read_to_string(root.join(TEXT)).map_err(|e| moved(&format!("{TEXT} was not read ({e})"), TEXT))?;
     let input = Input {
         sources: &sources,
+        limits: &limits,
         drawings: drawings.iter().map(|(path, svg)| (path.as_str(), svg.as_str())).collect(),
         framework: framework_icons(root)?,
         text: &text,
@@ -167,6 +172,17 @@ fn in_interface(path: &str) -> Option<&str> {
     path.strip_prefix(UI).or_else(|| path.strip_prefix(DIALOGS))
 }
 
+/// Whether a file of the interface belongs to an entry of [`BARS`].
+fn in_bar(path: &str, bar: &str) -> bool {
+    path.strip_prefix(bar).is_some_and(|rest| rest == ".rs" || rest.starts_with('/'))
+}
+
+/// The error for a file, or for a list or a function in it, that is not where a constant of this step says.
+fn moved(problem: &str, path: &str) -> String {
+    let declared = if path == crate::ui_commands::SOURCE { "xtask/src/ui_commands.rs" } else { file!() };
+    format!("icons: {problem}. If it moved, correct the path `{path}` in {declared}. `is_source` in {} has the crates that the step reads", file!())
+}
+
 /// The names of the framework's icons, from the checkout that Cargo builds.
 fn framework_icons(root: &Path) -> Result<BTreeSet<String>, String> {
     let metadata = crate::pdf_deps::resolved(root)?;
@@ -189,6 +205,8 @@ fn names_in(toml: &str) -> BTreeSet<String> {
 struct Input<'a> {
     /// The path and the text of each source.
     sources: &'a [(String, String)],
+    /// The sources in [`DOC`], which are read only for the last numbers of the numbered families.
+    limits: &'a [(String, String)],
     /// The SVG files of [`DRAWINGS`], by path.
     drawings: HashMap<&'a str, &'a str>,
     framework: BTreeSet<String>,
@@ -207,7 +225,10 @@ struct Checked {
 
 /// Checks the icons. An error when a list is not where this file says.
 fn check(input: &Input) -> Result<Checked, String> {
-    let app = App { files: parallel::map(input.sources, |(path, src)| File::new(path, src)) };
+    let app = App {
+        files: parallel::map(input.sources, |(path, src)| File::new(path, src)),
+        limits: parallel::map(input.limits, |(path, src)| File::new(path, src)),
+    };
     let mut hits = vec![];
     let icons = app.icons(&mut hits)?;
     let rows = app.menu_rows();
@@ -224,6 +245,8 @@ fn check(input: &Input) -> Result<Checked, String> {
 /// The app's sources.
 struct App<'a> {
     files: Vec<File<'a>>,
+    /// The files of [`Input::limits`].
+    limits: Vec<File<'a>>,
 }
 
 struct File<'a> {
@@ -239,19 +262,35 @@ struct File<'a> {
 struct Icons {
     /// The icon of each button, with its place, by the button's id.
     buttons: BTreeMap<String, (String, String)>,
-    /// The start of the ids of each numbered family, its icon and its place.
-    families: Vec<(String, String, String)>,
+    families: Vec<Family>,
     /// The commands of the Align and Pathfinder panels, whose buttons show the panels' icons.
     of_panels: BTreeSet<String>,
+}
+
+/// A numbered family, a row of `SLOT_ICONS`.
+struct Family {
+    /// The start of the ids, before the number.
+    start: String,
+    /// The last number that has the icon. The first is 1.
+    last: usize,
+    icon: String,
+    at: String,
+}
+
+impl Family {
+    /// Whether `id` is one of the family, as `slot` in [`ICONS_RS`] decides it.
+    fn has(&self, id: &str) -> bool {
+        let number = id.strip_prefix(self.start.as_str()).filter(|n| !n.starts_with('0') && n.bytes().all(|c| c.is_ascii_digit()));
+        number.and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| n <= self.last)
+    }
 }
 
 impl Icons {
     /// Whether the button `id` has an icon, where a `*` in the id stands for a value that is not written out.
     fn has(&self, id: &str) -> bool {
-        let mut numbered = self.families.iter().filter_map(|(start, ..)| id.strip_prefix(start.as_str()));
         self.buttons.contains_key(id)
             || self.of_panels.contains(id)
-            || numbered.any(|n| !n.is_empty() && !n.starts_with('0') && n.bytes().all(|c| c.is_ascii_digit()))
+            || self.families.iter().any(|family| family.has(id))
             || id.starts_with("object.align {")
             || id.starts_with("tool.select {")
             || (id.contains('*') && self.buttons.keys().any(|button| matches(id, button)))
@@ -321,6 +360,66 @@ impl<'a> File<'a> {
         let close = matching(m, from).filter(|_| m[from] == b'(');
         close.map_or(vec![], |close| parts(m, split_args(m, from + 1, close)))
     }
+
+    /// The body of the function `name`.
+    fn function(&self, name: &str) -> Result<Span, String> {
+        let path = self.source.path;
+        self.source.function(name).ok_or_else(|| moved(&format!("{path} has no function `{name}`"), path))
+    }
+
+    /// The value of each constant `name` outside tests: of the type `owner`, or of no type. `None` for a value
+    /// that is not a number.
+    fn numbers(&self, owner: Option<&str>, name: &str) -> Vec<Option<usize>> {
+        let m = &self.source.m;
+        let declared = |at: &usize| {
+            m[..*at].trim_ascii_end().ends_with(b"const") && !in_regions(&self.tests, *at) && impl_self_type(m, *at) == owner.map(str::as_bytes)
+        };
+        let value = |at: usize| {
+            let end = statement_end(m, at);
+            let equals = at + m[at..end].iter().position(|&c| c == b'=')?;
+            let (from, to) = unborrowed(m, (equals + 1, end));
+            whole(self.source.src.get(from..to)?)
+        };
+        words(m, name.as_bytes(), 0, m.len()).into_iter().filter(declared).map(value).collect()
+    }
+}
+
+/// What `read` finds in the own file of the module `path`, else in the files in its folder, else in every file.
+fn nearest<'f, 'a: 'f, T>(files: impl Iterator<Item = &'f File<'a>> + Clone, path: &[&str], read: impl Fn(&'f File<'a>) -> Vec<T>) -> Vec<T> {
+    let module = format!("/{}", path.join("/"));
+    let (own, inside) = (format!("{module}.rs"), format!("{module}/"));
+    let places: [&dyn Fn(&str) -> bool; 3] = [&|path| path.ends_with(&own), &|path| path.contains(&inside), &|_| true];
+    let mut found = places.into_iter().map(|place| files.clone().filter(|file| place(file.source.path)).flat_map(&read).collect::<Vec<T>>());
+    found.find(|found| !found.is_empty()).unwrap_or_default()
+}
+
+/// The number that a decimal literal such as `25`, `1_000` or `25usize` writes.
+fn whole(literal: &str) -> Option<usize> {
+    literal.strip_suffix("usize").unwrap_or(literal).replace('_', "").parse().ok()
+}
+
+/// The parts of the tuple that is all of `span`. `None` for any other pattern or expression.
+fn tuple(m: &[u8], span: Span) -> Option<Vec<Span>> {
+    let (from, to) = unborrowed(m, span);
+    let close = matching(m, from).filter(|close| m[from] == b'(' && close + 1 == to)?;
+    Some(parts(m, split_args(m, from + 1, close)))
+}
+
+/// The part of a `let` pattern that gets the part of `value` at `at`: `second` for the `b` in
+/// `(first, second) = (a, b)`. The whole pattern when one of the two is no tuple, and `None` for a part that
+/// `..` leaves out.
+fn bound(m: &[u8], mut pattern: Span, mut value: Span, at: usize) -> Option<Span> {
+    while let (Some(names), Some(values)) = (tuple(m, pattern), tuple(m, value)) {
+        let index = values.iter().position(|&(from, to)| (from..to).contains(&at))?;
+        let rest = names.iter().position(|&(from, to)| &m[from..to] == b"..");
+        // The names after a `..` count from the end.
+        let name = match rest {
+            Some(rest) if rest <= index => (index + names.len()).checked_sub(values.len()).filter(|&name| name > rest)?,
+            _ => index,
+        };
+        (pattern, value) = (*names.get(name)?, values[index]);
+    }
+    Some(pattern)
 }
 
 /// `spans` without the space, the `&` and the attributes before them, less the empty ones.
@@ -360,7 +459,7 @@ fn key(params: Option<&Params>) -> String {
 
 impl App<'_> {
     fn file(&self, path: &str) -> Result<&File<'_>, String> {
-        self.files.iter().find(|file| file.source.path == path).ok_or_else(|| format!("icons: {path} was not found"))
+        self.files.iter().find(|file| file.source.path == path).ok_or_else(|| moved(&format!("{path} was not found"), path))
     }
 
     /// The rows of the list `name` of a file.
@@ -377,7 +476,7 @@ impl App<'_> {
             let close = matching(m, open).filter(|_| m[open] == b'[')?;
             Some(parts(m, split_args(m, open + 1, close)))
         });
-        Ok((file, list.ok_or_else(|| format!("icons: {path} has no list `{name}`"))?))
+        Ok((file, list.ok_or_else(|| moved(&format!("{path} has no list `{name}`"), path))?))
     }
 
     /// The texts of the list `name`: of its rows, or of the field at an index of each row.
@@ -410,18 +509,29 @@ impl App<'_> {
         {
             return Some(text.clone());
         }
-        let module = format!("/{}", path.join("/"));
-        let (own, inside) = (format!("{module}.rs"), format!("{module}/"));
-        // The module's own file, then the files in its folder, then every file.
-        let places: [&dyn Fn(&str) -> bool; 3] = [&|path| path.ends_with(&own), &|path| path.contains(&inside), &|_| true];
-        for place in places {
-            let mut found: BTreeSet<&String> =
-                self.files.iter().filter(|file| place(file.source.path)).filter_map(|file| file.consts.get(name)).collect();
-            if let Some(text) = found.pop_first() {
-                return found.is_empty().then(|| text.clone());
-            }
+        let found = nearest(self.files.iter(), &path, |file| file.consts.get(name).into_iter().collect());
+        let (first, others) = found.split_first()?;
+        others.iter().all(|text| text == first).then(|| (*first).clone())
+    }
+
+    /// The number of a literal or a constant. A constant is looked for as in [`Self::text`], and in
+    /// [`App::limits`] too.
+    fn number(&self, file: &File, span: Span) -> Option<usize> {
+        let (from, to) = unborrowed(&file.source.m, span);
+        let written = file.source.src.get(from..to)?;
+        if let Some(number) = whole(written) {
+            return Some(number);
         }
-        None
+        let mut path: Vec<&str> = written.split("::").map(str::trim).collect();
+        let name = path.pop()?;
+        let mut found = if path.is_empty() { file.numbers(None, name) } else { vec![] };
+        if found.is_empty() {
+            let owner = path.pop_if(|part| part.starts_with(|c: char| c.is_ascii_uppercase()));
+            path.retain(|part| !["crate", "self", "super"].contains(part));
+            found = nearest(self.files.iter().chain(&self.limits), &path, |file| file.numbers(owner, name));
+        }
+        let first = *found.first()?;
+        first.filter(|_| found.iter().all(|number| *number == first))
     }
 
     /// The icon name and where it is written.
@@ -478,7 +588,15 @@ impl App<'_> {
                 }
             }
         }
-        let families = families.into_iter().map(|row| read(row, 2)).collect::<Result<_, _>>()?;
+        let family = |row: Span| {
+            let (start, icon, at) = read(row, 2)?;
+            let last = file.fields(row).get(1).and_then(|&last| self.number(file, last));
+            let last = last.ok_or_else(|| {
+                format!("icons: {at}: the last number of `{start}` is not read. Write a decimal number, or a constant whose own value is one")
+            })?;
+            Ok::<_, String>(Family { start, last, icon, at })
+        };
+        let families = families.into_iter().map(family).collect::<Result<_, _>>()?;
         let mut of_panels = self.texts(ALIGN, "COMMANDS", Some(0))?;
         of_panels.extend(self.texts(ALIGN, "ALIGN_TO_COMMANDS", Some(0))?);
         for list in ["SHAPE_MODES", "PATHFINDERS"] {
@@ -614,7 +732,7 @@ impl App<'_> {
     /// The commands of the Variables panel that open a dialog for their values.
     fn dialogs_of_variables(&self) -> Result<BTreeSet<String>, String> {
         let file = self.file(VARIABLES)?;
-        let (from, to) = file.source.function("opened").ok_or_else(|| format!("icons: {VARIABLES} has no function `opened`"))?;
+        let (from, to) = file.function("opened")?;
         let texts = literals_in(file.source.src.as_bytes(), &file.source.m, from, to);
         // The other literals are the titles of the dialogs.
         Ok(texts.into_iter().filter_map(|text| String::from_utf8(text).ok()).filter(|text| text.contains('.')).collect())
@@ -663,7 +781,7 @@ impl App<'_> {
     fn quick_action_icons(&self) -> Result<Vec<(Vec<String>, String, String)>, String> {
         let file = self.file(QUICK_ACTIONS)?;
         let m = &file.source.m;
-        let (from, to) = file.source.function("action_icon").ok_or_else(|| format!("icons: {QUICK_ACTIONS} has no function `action_icon`"))?;
+        let (from, to) = file.function("action_icon")?;
         let mut arms = vec![];
         for at in words(m, b"match", from, to) {
             let Some(open) = m[at..to].iter().position(|&c| c == b'{').map(|i| at + i) else { continue };
@@ -687,7 +805,7 @@ impl App<'_> {
     fn quick_actions_without_an_icon(&self, icons: &Icons) -> Result<Vec<String>, String> {
         let drawn: BTreeSet<String> = self.quick_action_icons()?.into_iter().flat_map(|(ids, ..)| ids).collect();
         let file = self.file(PROPERTIES)?;
-        let list = file.source.function("default_actions").ok_or_else(|| format!("icons: {PROPERTIES} has no function `default_actions`"))?;
+        let list = file.function("default_actions")?;
         let mut hits = vec![];
         for (at, ..) in file.calls().filter(|(at, name, method)| in_regions(&[list], *at) && name == "add" && !method) {
             // `add(shown, label, command)`.
@@ -704,7 +822,7 @@ impl App<'_> {
         let (file, mut rows) = self.table(STATE, "ICON_PANELS")?;
         let m = &file.source.m;
         // The arms of `DockTab::info`.
-        let (from, to) = file.source.function("info").ok_or_else(|| format!("icons: {STATE} has no function `info`"))?;
+        let (from, to) = file.function("info")?;
         rows.extend(m[from..to].windows(2).enumerate().filter(|(_, pair)| *pair == b"=>").map(|(at, _)| (skip_ws(m, from + at + 2), to)));
         let read = |row: Span| {
             let fields = file.fields(row);
@@ -737,7 +855,7 @@ impl App<'_> {
             [(EFFECTS, "effect_catalog", &["g", "r"][..]), (EFFECT_COLOR, "catalog", &["e"]), (EFFECT_PATH, "catalog", &["entry"])]
         {
             let file = self.file(path)?;
-            let body = file.source.function(function).ok_or_else(|| format!("icons: {path} has no function `{function}`"))?;
+            let body = file.function(function)?;
             for (at, ..) in file.calls().filter(|(at, name, method)| !method && in_regions(&[body], *at) && makers.contains(&name.as_str())) {
                 if let Some(&span) = arguments(&file.source.m, at).first() {
                     check(file, span, at);
@@ -753,7 +871,7 @@ impl App<'_> {
         self.warp_effects(&mut check)?;
         let halftone = self.file(EFFECT_HALFTONE)?;
         let m = &halftone.source.m;
-        let (from, to) = halftone.source.function("catalog").ok_or_else(|| format!("icons: {EFFECT_HALFTONE} has no function `catalog`"))?;
+        let (from, to) = halftone.function("catalog")?;
         for at in words(m, b"EffectInfo", from, to) {
             let open = skip_ws(m, at + "EffectInfo".len());
             let Some(close) = matching(m, open).filter(|_| m[open] == b'{') else { continue };
@@ -844,7 +962,7 @@ impl App<'_> {
                 literals.push(named);
             }
         }
-        let of_buttons = icons.buttons.values().cloned().chain(icons.families.iter().map(|(_, icon, at)| (icon.clone(), at.clone())));
+        let of_buttons = icons.buttons.values().cloned().chain(icons.families.iter().map(|family| (family.icon.clone(), family.at.clone())));
         let of_buttons: Vec<(String, String)> = of_buttons.collect();
         let of_panels = self.panels()?.into_iter().map(|(_, icon, at)| (icon, at));
         let of_actions = self.quick_action_icons()?.into_iter().map(|(_, icon, at)| (icon, at));
@@ -887,7 +1005,7 @@ impl App<'_> {
         let (mut hits, mut used) = (vec![], BTreeSet::new());
         for file in &self.files {
             let Some(path) = in_interface(file.source.path) else { continue };
-            if !BARS.iter().any(|&bar| path.strip_prefix(bar).is_some_and(|rest| rest == ".rs" || rest.starts_with('/'))) {
+            if !BARS.iter().any(|bar| in_bar(path, bar)) {
                 continue;
             }
             let segmented = file.segmented_entries();
@@ -917,7 +1035,15 @@ impl App<'_> {
                 ));
             }
         }
+        hits.extend(self.bars_without_a_file());
         hits
+    }
+
+    /// The entries of [`BARS`] that no file of the interface belongs to, so that their buttons are not checked.
+    fn bars_without_a_file(&self) -> impl Iterator<Item = String> + '_ {
+        let found = |bar: &str| self.files.iter().filter_map(|file| in_interface(file.source.path)).any(|path| in_bar(path, bar));
+        let missing = BARS.iter().filter(move |bar| !found(bar));
+        missing.map(|bar| format!("{}: `BARS` lists `{bar}`, and the interface has no such file. If it moved, correct the entry", file!()))
     }
 }
 
@@ -963,7 +1089,11 @@ impl File<'_> {
         let m = &self.source.m;
         let lets = words(m, b"let", 0, at);
         let Some((from, end)) = lets.into_iter().rev().map(|from| (from, statement_end(m, from))).find(|&(_, end)| end > at) else { return false };
-        let mut from = skip_ws(m, from + "let".len());
+        let from = skip_ws(m, from + "let".len());
+        let pattern = (from, matching(m, from).map_or(from, |close| close + 1));
+        // The `=` after the pattern and its type.
+        let Some(equals) = m[pattern.1..end].iter().position(|&c| c == b'=').map(|i| pattern.1 + i) else { return false };
+        let Some((mut from, _)) = bound(m, pattern, (equals + 1, end), at) else { return false };
         if m[from..].starts_with(b"mut") && m.get(from + "mut".len()).is_some_and(u8::is_ascii_whitespace) {
             from = skip_ws(m, from + "mut".len());
         }

@@ -27,6 +27,7 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-close", include_bytes!("../../../../assets/icons/dc-close.svg")),
     ("dc-recent", include_bytes!("../../../../assets/icons/dc-recent.svg")),
 ];
+const MAX: usize = 1;
 "#,
     ),
     (
@@ -180,16 +181,33 @@ const TEXT_BUTTONS: &str = "# Buttons that show text.\nreason: one choice from a
 
 const BY_DESIGN: &[Words] = &[Words { why: WIDE, file: "panels/properties.rs", labels: &[r#"tl!("Close File")"#] }];
 
-/// What the check says of [`APP`] after each of `edits`, a file with the text to replace and the new one.
-fn checked(edits: &[(&str, &str, &str)], text: &str, close: &str) -> Checked {
+/// Two types with a limit of the same name.
+const LIMITS: &str = "impl SavedView {\n    pub const MAX: usize = 0;\n}\nimpl SavedSelection {\n    pub const MAX: usize = 1;\n}\n";
+
+/// The files of [`APP`] after each of `edits`, a file with the text to replace and the new one, and an empty
+/// file for each of the other bars.
+fn edited(edits: &[(&str, &str, &str)]) -> Vec<(String, String)> {
     let mut sources: Vec<(String, String)> = APP.iter().map(|(path, src)| ((*path).to_owned(), (*src).to_owned())).collect();
+    let others = BARS.iter().map(|bar| format!("{UI}{bar}.rs")).filter(|path| path != BAR);
+    sources.extend(others.map(|path| (path, String::new())));
     for (path, from, to) in edits {
         let (_, src) = sources.iter_mut().find(|(found, _)| found == path).unwrap();
         assert!(src.contains(from), "{path} has no {from}");
         *src = src.replace(from, to);
     }
+    sources
+}
+
+/// What the check says of [`edited`].
+fn checked(edits: &[(&str, &str, &str)], text: &str, close: &str) -> Checked {
+    check_sources(&edited(edits), text, close).unwrap()
+}
+
+fn check_sources(sources: &[(String, String)], text: &str, close: &str) -> Result<Checked, String> {
+    let limits = [(format!("{DOC}records.rs"), LIMITS.to_owned())];
     let input = Input {
-        sources: &sources,
+        sources,
+        limits: &limits,
         drawings: HashMap::from([
             ("assets/icons/dc-blur.svg", "<svg>blur</svg>"),
             ("assets/icons/dc-close.svg", close),
@@ -213,7 +231,12 @@ fn checked(edits: &[(&str, &str, &str)], text: &str, close: &str) -> Checked {
         text,
         words: BY_DESIGN,
     };
-    check(&input).unwrap()
+    check(&input)
+}
+
+/// The error that stops the check of `sources`.
+fn error(sources: &[(String, String)]) -> String {
+    check_sources(sources, TEXT_BUTTONS, "<svg>close</svg>").unwrap_err()
 }
 
 /// The first sentence of each problem that one edit makes.
@@ -420,6 +443,96 @@ fn a_button_shown_in_a_block_does_not_get_the_icon_of_the_blocks_button() {
     let button = button.icon(IconId::new("search"));
     button.show(ui);"#;
     assert_eq!(hits(BAR, from, block), [format!("{BAR}:3: the button `tl!(\"First\")` has no icon")]);
+}
+
+#[test]
+fn a_button_of_a_tuple_gets_the_icon_of_its_own_name() {
+    let from = "Button::new(tl!(\"Edit\")).icon(IconId::new(\"search\")).show(ui);";
+    let pair = r#"let (first, mut second) = (
+        Button::new(tl!("First")),
+        Button::new(tl!("Second")),
+    );
+    first.icon(IconId::new("search")).show(ui);
+    second = second.icon(IconId::new("layers"));
+    second.show(ui);"#;
+    assert_eq!(hits(BAR, from, pair), Vec::<String>::new());
+    let no_icon = |line: usize, label: &str| format!("{BAR}:{line}: the button `tl!(\"{label}\")` has no icon");
+    assert_eq!(hits(BAR, from, &pair.replace("first.icon", "other.icon")), [no_icon(3, "First")]);
+    assert_eq!(hits(BAR, from, &pair.replace("second.icon", "other.icon")), [no_icon(4, "Second")]);
+
+    let nested = r#"let ((first, _), .., last): (Pair, u8, Button, Button) = (
+        (Button::new(tl!("First")), 1),
+        2,
+        Button::new(tl!("Left Out")),
+        Button::new(tl!("Last")),
+    );
+    first.icon(IconId::new("search")).show(ui);
+    last.icon(IconId::new("layers")).show(ui);"#;
+    assert_eq!(hits(BAR, from, nested), [no_icon(5, "Left Out")]);
+    assert_eq!(hits(BAR, from, &nested.replace("last.icon", "other.icon")), [no_icon(5, "Left Out"), no_icon(6, "Last")]);
+}
+
+#[test]
+fn a_numbered_family_ends_at_its_last_number() {
+    let family = Family { start: "file.openRecent".to_owned(), last: 10, icon: String::new(), at: String::new() };
+    let numbers = ["1", "9", "10", "", "0", "01", "11", "x", "+1", "99999999999999999999999"];
+    let of_family = numbers.map(|number| family.has(&format!("file.openRecent{number}")));
+    assert_eq!(of_family, [true, true, true, false, false, false, false, false, false, false]);
+
+    let without = [format!("{ENGINE}:6: `file.openRecent1` has no icon, so a custom toolbar shows its label")];
+    assert_eq!(hits(ICONS_RS, "MAX: usize = 1", "MAX: usize = 0"), without);
+    for last in ["0", "0usize", "engine::doc::SavedView::MAX"] {
+        assert_eq!(hits(ICONS_RS, "MAX, \"dc", &format!("{last}, \"dc")), without, "{last}");
+    }
+    for last in ["1", "1_0", "engine::doc::SavedSelection::MAX"] {
+        assert_eq!(hits(ICONS_RS, "MAX, \"dc", &format!("{last}, \"dc")), Vec::<String>::new(), "{last}");
+    }
+    let elsewhere = |value: &str| {
+        let constant = format!("const LAST: usize = {value};\npub const CLOSE");
+        edited(&[(ICONS_RS, "MAX, \"dc", "crate::panels::LAST, \"dc"), (DIALOG_PANEL, "pub const CLOSE", &constant)])
+    };
+    let checked = check_sources(&elsewhere("0"), TEXT_BUTTONS, "<svg>close</svg>").unwrap();
+    assert_eq!(first_sentences(checked), without);
+    let same_name = edited(&[
+        (ICONS_RS, "MAX, \"dc", "crate::graph::LAST, \"dc"),
+        (DIALOG_PANEL, "pub const CLOSE", "const LAST: usize = 0;\npub const CLOSE"),
+        (PALETTE, "const WRAPPED", "const LAST: usize = 5;\nconst WRAPPED"),
+    ]);
+    let checked = check_sources(&same_name, TEXT_BUTTONS, "<svg>close</svg>").unwrap();
+    assert_eq!(first_sentences(checked), without, "the constant of the module that the path names");
+
+    let unread = format!("icons: {ICONS_RS}:11: the last number of `file.openRecent` is not read");
+    let first = |error: String| error.split(". ").next().unwrap_or_default().to_owned();
+    assert_eq!(first(error(&elsewhere("limit()"))), unread, "a value that is not a number");
+    assert_eq!(first(error(&elsewhere("2;\nconst LAST: usize = 3"))), unread, "two constants that differ");
+    assert_eq!(first(error(&edited(&[(ICONS_RS, "MAX, \"dc", "NONE, \"dc")]))), unread, "no such constant");
+}
+
+#[test]
+fn a_moved_file_list_or_function_is_named_with_the_constant_to_correct() {
+    let icons_rs = file!().replace("icons/tests.rs", "icons.rs").replace("icons\\tests.rs", "icons.rs");
+    let place = |path: &str, declared: &str| {
+        format!("If it moved, correct the path `{path}` in {declared}. `is_source` in {icons_rs} has the crates that the step reads")
+    };
+    let ui = crate::ui_commands::SOURCE;
+    for (path, declared) in [(VARIABLES, icons_rs.as_str()), (EFFECT_PATH, &icons_rs), (ui, "xtask/src/ui_commands.rs")] {
+        let mut sources = edited(&[]);
+        sources.retain(|(found, _)| found != path);
+        assert_eq!(error(&sources), format!("icons: {path} was not found. {}", place(path, declared)));
+    }
+    let list = error(&edited(&[(OPTION_ROWS, "const ROWS", "const MOVED")]));
+    assert_eq!(list, format!("icons: {OPTION_ROWS} has no list `ROWS`. {}", place(OPTION_ROWS, &icons_rs)));
+    let function = error(&edited(&[(VARIABLES, "fn opened", "fn moved")]));
+    assert_eq!(function, format!("icons: {VARIABLES} has no function `opened`. {}", place(VARIABLES, &icons_rs)));
+}
+
+#[test]
+fn a_bar_without_a_file_is_found() {
+    let mut sources = edited(&[]);
+    sources.retain(|(path, _)| !path.contains("canvas/task_bar"));
+    let checked = check_sources(&sources, TEXT_BUTTONS, "<svg>close</svg>").unwrap();
+    let icons_rs = file!().replace("icons/tests.rs", "icons.rs").replace("icons\\tests.rs", "icons.rs");
+    assert_eq!(first_sentences(checked), [format!("{icons_rs}: `BARS` lists `canvas/task_bar`, and the interface has no such file")]);
 }
 
 #[test]
