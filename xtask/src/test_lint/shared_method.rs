@@ -19,6 +19,7 @@ use std::path::Path;
 use super::double_borrow::has_left;
 use super::flow::{Callable, KEYWORDS, callables};
 use super::loops::shipped;
+use super::name_scopes::binders;
 use super::reach::param_spans;
 use super::thread_spawn::{Import, builds, ends_with_word, imports, parameter_list};
 use super::{
@@ -399,6 +400,9 @@ impl Names<'_> {
         if absolute {
             return path == target;
         }
+        if path.len() == 1 && binders(m).let_declares(name.as_bytes(), at) {
+            return false;
+        }
         (path.len() > 1 || !self.is_local(name, at)) && self.leads(&path, at, target, STEPS, true)
     }
 
@@ -436,7 +440,8 @@ impl Names<'_> {
             });
         }
         let is_here = path.len() == 1 && self.declares(first, at);
-        path == target
+        // A module of that name hides the crate from a path without a leading `::`.
+        path == target && !self.declares_module(first, at)
             || self.is_item([&module, path].concat(), target, steps)
             || globs
                 && !is_here
@@ -447,14 +452,24 @@ impl Names<'_> {
     }
 
     /// Whether the path `full`, which starts at the crate, names `target`, itself or through an import of a
-    /// module of this file.
+    /// module of this file. What the module declares or imports by name hides what a `*` brings in.
     fn is_item(&self, full: Vec<String>, target: &[&str], steps: usize) -> bool {
         full == target
-            || self.imports.iter().any(|i| {
-                let module = self.module_at(i.span.0);
-                let rest = full.strip_prefix(module.as_slice()).and_then(<[String]>::split_first);
-                self.is_of_a_module(i)
-                    && rest.is_some_and(|(first, rest)| *first == i.name && self.leads(&[&i.path, rest].concat(), i.span.0, target, steps, false))
+            || self.imports.iter().filter(|i| self.is_of_a_module(i)).any(|i| {
+                let (from, module) = (i.span.0, self.module_at(i.span.0));
+                let Some(inside) = full.strip_prefix(module.as_slice()) else { return false };
+                let Some((first, rest)) = inside.split_first() else { return false };
+                let leads = |rest: &[String]| {
+                    let through = [&i.path, rest].concat();
+                    if i.absolute { through == target } else { self.leads(&through, from, target, steps, false) }
+                };
+                if *first == i.name {
+                    return leads(rest);
+                }
+                i.name == "*"
+                    && leads(inside)
+                    && !(if rest.is_empty() { self.declares(first, from) } else { self.declares_module(first, from) })
+                    && !self.imports.iter().any(|named| named.name == *first && self.is_of_a_module(named) && self.module_at(named.span.0) == module)
             })
     }
 
@@ -472,6 +487,17 @@ impl Names<'_> {
     /// Whether the import is not inside a function.
     fn is_of_a_module(&self, import: &Import) -> bool {
         import.block.is_none_or(|open| inline_module_name(&self.m[..open]).is_some())
+    }
+
+    /// Whether the code at `at` sees a `mod name` of its module or of a block around it.
+    fn declares_module(&self, name: &str, at: usize) -> bool {
+        let m = self.m;
+        let sees = |&own: &usize| {
+            ends_with_word(m[..own].trim_ascii_end(), "mod")
+                && enclosing_block(m, own).is_none_or(|(open, _)| open < at && matching(m, open).is_some_and(|close| at < close))
+                && self.module_at(own) == self.module_at(at)
+        };
+        words(m, name.as_bytes(), 0, m.len()).iter().any(sees)
     }
 
     /// Whether the module around `at` declares a value named `name`.
@@ -597,6 +623,37 @@ mod tests {
         for (src, line) in cases.iter().zip([2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 4, 3, 4, 5]) {
             assert_eq!(lines("crates/engine/src/cmd.rs", src), [line], "{src}");
         }
+    }
+
+    #[test]
+    fn a_glob_import_in_an_inline_module_is_followed() {
+        let through = |items: &str| format!("mod layers {{\n    {items}\n}}\nfn f() {{\n    layers::layer(1);\n}}\n");
+        for items in ["pub use craft_doc::*;", "pub use ::craft_doc::*;", "pub use craft_doc::layer;", "use craft_doc as d; pub use d::*;"] {
+            assert_eq!(lines("crates/engine/src/cmd.rs", &through(items)), [5], "{items}");
+        }
+        for items in ["pub use craft_doc::*; pub fn layer(n: u8) {}", "pub use craft_doc::*; pub use other::layer;", "pub use other::*;"] {
+            assert_eq!(lines("crates/engine/src/cmd.rs", &through(items)), [0; 0], "{items}");
+        }
+    }
+
+    #[test]
+    fn a_module_of_the_file_hides_the_crate_of_its_name() {
+        let own = "mod craft_doc {\n    pub fn layer(n: u8) {}\n}\n";
+        let call = |path: &str| format!("{own}fn f() {{\n    {path}(1);\n}}\n");
+        assert_eq!(lines("crates/engine/src/cmd.rs", &call("craft_doc::layer")), [0; 0]);
+        assert_eq!(lines("crates/engine/src/cmd.rs", &call("::craft_doc::layer")), [5]);
+        let inside = format!("{own}mod a {{\n    fn f() {{\n        craft_doc::layer(1);\n    }}\n}}\n");
+        assert_eq!(lines("crates/engine/src/cmd.rs", &inside), [6], "another module does not see it");
+        let imported = format!("{own}pub use ::craft_doc::layer;\nfn f() {{\n    self::layer(1);\n}}\n");
+        assert_eq!(lines("crates/engine/src/cmd.rs", &imported), [6], "the import names the crate");
+    }
+
+    #[test]
+    fn a_pattern_that_binds_the_name_is_no_use() {
+        let bound = |code: &str| lines("crates/engine/src/cmd.rs", &format!("use craft_doc::layer;\nfn f() {{\n    {code}\n}}\n"));
+        assert_eq!(bound("let (layer, count) = (1, 2);\n    show(layer, count);"), [0; 0]);
+        assert_eq!(bound("let Some(layer) = one else { return };"), [0; 0]);
+        assert_eq!(bound("let (layer, count) = (layer(1), 2);"), [3], "the initializer names the function");
     }
 
     #[test]
