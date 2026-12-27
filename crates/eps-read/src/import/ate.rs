@@ -2878,11 +2878,11 @@ impl Story {
             return false;
         }
         // A shaped frame can drop the line below its first baseline to where it has room, so the two
-        // differ by more than the file's line moves: the file's distance from the frame's top is
-        // taken when the line goes there with it.
+        // differ by more than the file's line moves: the file's distance from the inset-adjusted
+        // top is taken when the line goes there with it.
         if !t.vertical
             && let TextKind::Area { frame } = &probe.kind
-            && let Some(top) = frame.bounds().map(|b| b.y0)
+            && let Some(top) = frame.bounds().map(|b| b.y0 + t.area.inset.max(0.0))
             && (first.baseline - top - first.first_baseline).abs() > 1e-6
             && want - top > 0.0
         {
