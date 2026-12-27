@@ -173,8 +173,10 @@ pub struct NodeExtras {
     pub series_index: Option<u32>,
     /// This object is a generated copy of a graph column or marker design.
     pub graph_design_art: bool,
-    /// The group holds the glyph outlines of type. Geometry effects that reshape it move and scale
-    /// the placed gradients in it with the outlines.
+    /// Marks glyph outlines of type. Transform also marks copies of the outlines.
+    /// Reshaping uses the group bounds for its gradients. It uses separate bounds when
+    /// the group has gradient-bearing children and each is marked or holds type copies.
+    /// Inline graphics are excluded.
     pub type_outlines: bool,
     /// Child indices of the appearance rows under the characters in temporary raster effect art.
     /// The range starts after any painted type frame. Documents do not save it.
