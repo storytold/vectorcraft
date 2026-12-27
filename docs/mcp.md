@@ -119,7 +119,7 @@ and optional `sizes`: 1 to 12 distinct point sizes from 4 to 288, by default
 headings, captions, code-point labels, and sample glyphs as vector outlines.
 The sample at each size wraps to the page width. The specimen shows the first
 sample line that is not blank at the minimum, default, and maximum of each variation axis and
-at each named weight instance, and includes a grid of every mapped glyph.
+at each named instance, and includes a grid of every mapped glyph.
 The result gives `pages` and `glyphs` along with the file or `dataBase64`, and
 reports the sample point sizes as `sizes`. The axis comparisons use the largest of those sizes up to
 24 pt that fits or the smallest larger size that fits, reported as `comparisonSize`
@@ -358,19 +358,22 @@ outline order and leaves the authored artwork unchanged. See the
 [Glyphs Handbook outline compatibility](https://handbook.glyphsapp.com/interpolation/outline-compatibility/).
 `document.auditFontOutlines` accepts optional `sequence`, `baseline`,
 `autoSpace`, `margin`, `masterCharacter`, `masterSource`, and `features` with `weightMasters`,
-`intermediateMasters`, `glyphMetrics`, `components`, `baseAnchors`,
-`markAnchors` and `trueTypeBearings`, and uses the saved settings for omitted
-options. A supplied `features` object replaces the saved features: its omitted
-fields use their defaults, so include the saved fields you want to keep, and
-`features: {}` checks without any. With `autoSpace` on, glyphs with
-`glyphMetrics` keep their custom advance and only their origin is fitted to the
-margin. Their outlines are checked against TrueType limits at their custom
-bearing, whatever the other glyphs report. It returns `issues`, each with
+`intermediateMasters`, `opticalSize`, `locationMasters`, `glyphMetrics`, `components`, `baseAnchors`,
+`markAnchors`, `trueTypeBearings`, `widthAxis` and `slantAxis`, and uses the saved
+settings for omitted options. The audit uses `widthAxis` and `slantAxis` for the
+same whole-font check that export makes. This check runs when no other problem
+stops export. A supplied `features` object replaces the saved features.
+Omitted fields use their defaults, and `features: {}` checks without any.
+With `autoSpace` on, glyphs with `glyphMetrics` keep their custom advance and
+only their origin is fitted to the margin. Their outlines are checked against
+TrueType limits at their custom bearing, whatever the other glyphs report.
+It returns `issues`, each with
 `character`, the zero-based artboard `index`, `message` and `detail`;
 `weightError`, which holds an invalid weight master rule; and `componentError`,
-which holds a component recipe, anchor or glyph metrics error that names no
-mapped glyph. A spacing glyph whose weight master has no advance is reported on
-that glyph, and its other masters and the other glyphs are still compared.
+which holds a component recipe, anchor, glyph metrics or other export check error
+that names no mapped glyph. A spacing glyph whose weight master has no advance
+is reported on that glyph, and its other masters and the other glyphs are still
+compared.
 When `masterCharacter` names the regular glyph of a valid weight master family
 and `weightError` is null, the result also includes `masterCompatibility` with the base character, the source
 characters, and `regular` and `comparison` entries. Each outline entry has a
@@ -832,6 +835,28 @@ font-unit values across all axis positions. Export these fonts as TTF, OTF,
 WOFF or WOFF2. The `features` object accepts `widthAxis`, `slantAxis`,
 `previewWidth` and `previewSlant`.
 
+Open **Optical size** on the **Style** tab to add drawings for other point
+sizes. `features.opticalSize` is the size of the regular drawings, from 1 to
+1,000 points, 12 by default. `features.locationMasters` lists up to 16 weights and
+sizes with their master rules, as in
+`[{"weight":400,"opticalSize":72,"rules":"A=C"},{"weight":900,"opticalSize":72,"rules":"A=D"}]`.
+`weight` runs from 400 to 900 and is 400 when omitted. `opticalSize` must differ
+from the size of the regular drawings. The font gets an optical size axis from
+the smallest to the largest size. A glyph that has a master smaller or larger
+than the regular drawings needs one at weight 400 at that end of the axis. A
+master at another weight needs a heavy master of the glyph in `weightMasters`.
+The changes of a weight and of a size add up where a glyph has no master for
+both, and an export stops with an error if that leaves the glyph no advance.
+Glyphs without optical size masters look the same at every size. The width and
+slant axes adjust the drawings of every size.
+Use `features.locationInstances` for named instances at another size, as in
+`[{"weight":700,"opticalSize":72,"name":"Display Bold"}]`. Their sizes stay within
+the axis, and a font has up to 20 instances together with `weightInstances`.
+An export stops with an error when one glyph has more variations than fonts of
+its format can hold in every application: 32 with TrueType outlines and 64
+with OpenType outlines. The width and slant axes multiply the variations of
+each master.
+
 To package a family in one file, open the drawings of two to four styles, save
 the settings in each one, choose **TTC collection** or **OTC collection** in
 **Export format**.
@@ -1040,8 +1065,12 @@ or `ss01`. Contextual alternates are enabled by default in the proof.
 
 Set `previewWeight` from 400 to 900 and `previewAlternate` from 0 to 32 for the
 editor preview or PNG proof. The defaults are 400 and 0. Zero keeps the
-original glyph. Applications that use the exported font control these
-settings independently.
+original glyph. Set `previewOpticalSize` to a whole number of points from 1 to
+1,000 to show the font at that optical size. Within that range, a size past an
+end of the font's optical size axis shows that end. Without the setting the
+preview uses the size of the regular drawings. Each preview setting applies on
+its own. Applications that use the exported font control these settings
+independently.
 
 ## Missing-link canvas markers
 

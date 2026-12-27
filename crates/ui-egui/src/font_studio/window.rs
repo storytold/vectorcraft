@@ -693,9 +693,12 @@ impl Contents<'_> {
             Text::new(tr("Match the regular and heavy outlines point for point. Export variable fonts as TTF, OTF, WOFF or WOFF2.")).show(ui);
             changed |= captioned_slider(ui, &mut f.preview_weight, 400..=900, tr("Preview weight"));
         }
+        changed |= optical_masters::show(ui, s, lang);
+        let f = &mut s.features;
         changed |= captioned_text(ui, &layers, &mut f.layers);
         changed |= edit_palettes(ui, s, &st.doc, lang);
-        if !s.features.weight_masters.trim().is_empty() || !s.features.intermediate_masters.is_empty() {
+        let f = &s.features;
+        if !f.weight_masters.trim().is_empty() || !f.intermediate_masters.is_empty() || !f.location_masters.is_empty() {
             let (inspect, jump) = s.master_view.show(ui, lang);
             if inspect {
                 self.asked.action = Some("master-view");

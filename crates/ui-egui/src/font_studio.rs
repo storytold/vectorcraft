@@ -42,6 +42,7 @@ mod kerning_classes;
 mod letter_grid;
 mod live_preview;
 mod master_view;
+mod optical_masters;
 mod preview_well;
 mod window;
 
@@ -235,6 +236,8 @@ pub(crate) struct Studio {
     kern_delta: i16,
     #[serde(skip)]
     kerning_classes: kerning_classes::State,
+    #[serde(skip)]
+    optical_masters: optical_masters::State,
     #[serde(skip)]
     palette_notice: Option<(bool, String)>,
     #[serde(skip)]
@@ -700,11 +703,7 @@ impl Studio {
                         telling(write, drawing, COMMAND, export_name("fea"))
                     };
                     // A file in the UFO folder that an open drawing was imported from can hold rules that the import left out.
-                    let source = app.session.documents().iter().find_map(|st| {
-                        let source = fileio::lossy_source(st, &params).filter(|source| fileio::source_overwrite_losses(source, &path).is_some());
-                        source.map(|source| (st.uid, source))
-                    });
-                    if let Some((uid, source)) = source {
+                    if let Some((uid, source)) = imports_replaced(app, &path, &params) {
                         let mut params = params.clone();
                         params["acknowledgeLoss"] = true.into();
                         let (mut write, target) = (writing(params), path.clone());
@@ -911,6 +910,9 @@ impl Studio {
     /// Shows `error` below the settings and scrolls it into view.
     fn fail(&mut self, error: String) {
         self.error = error;
+        // A field that took a value back removes only its own error, also when another one has the same text.
+        self.kerning_classes.refused.clear();
+        self.optical_masters.refused.clear();
         self.show_message = Some(Message::Error);
     }
 
@@ -1054,11 +1056,15 @@ impl Studio {
                 "features": {
                     "weightMasters": self.features.weight_masters,
                     "intermediateMasters": self.features.intermediate_masters,
+                    "opticalSize": self.features.optical_size,
+                    "locationMasters": self.features.location_masters,
                     "glyphMetrics": self.features.glyph_metrics,
                     "components": self.features.components,
                     "baseAnchors": self.features.base_anchors,
                     "markAnchors": self.features.mark_anchors,
                     "trueTypeBearings": self.features.true_type_bearings,
+                    "widthAxis": self.features.width_axis,
+                    "slantAxis": self.features.slant_axis,
                     "variationSequences": self.features.variation_sequences
                 }
             });
@@ -1315,6 +1321,23 @@ fn export_name(ext: &str) -> &'static str {
     }
 }
 
+/// The first open drawing that writing `path` takes something from for good, because the drawing was imported from that
+/// file or from the folder around it, and what the imports of all such drawings left out. One answer counts for them all.
+fn imports_replaced(app: &VectorcraftApp, path: &str, params: &serde_json::Value) -> Option<(u64, vectorcraft_engine::cmd::fileio::LossySource)> {
+    use vectorcraft_engine::cmd::fileio;
+
+    let mut sources = app.session.documents().iter().filter_map(|st| {
+        let source = fileio::lossy_source(st, params)?;
+        fileio::source_overwrite_losses(&source, path)?;
+        Some((st.uid, source))
+    });
+    let (uid, mut all) = sources.next()?;
+    for (_, source) in sources {
+        all.add_losses(path, &source);
+    }
+    Some((uid, all))
+}
+
 /// Shows the error of the save named `export` in the open Create Font panel.
 fn show_in_panel(app: &mut VectorcraftApp, command: &str, export: &'static str, error: &str) {
     show_panel_error(app, command, Some(export), error);
@@ -1497,12 +1520,14 @@ fn captioned_number<N: egui::emath::Numeric>(ui: &mut egui::Ui, caption: &str, v
 
 /// A list of controls that scrolls once its rows are taller than `height`. It takes the same height wherever it lies in the
 /// dialog's view, so a list of a few wrapped rows never cuts one off. `rows` gets the part of the screen the list shows
-/// its rows in, for [`reveal_in_list`].
+/// its rows in, for [`reveal_in_list`]. The rows get their ids under `salt`, so two lists can use the same row keys.
 fn control_list(ui: &mut egui::Ui, salt: &str, height: f32, rows: impl FnOnce(&mut egui::Ui, egui::Rect)) {
-    let list = egui::ScrollArea::vertical().id_salt(salt).max_height(height).min_scrolled_height(height);
-    list.show_viewport(ui, |ui, view| {
-        let view = view.translate(ui.max_rect().min.to_vec2());
-        rows(ui, view);
+    let list = egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height);
+    ui.push_id(salt, |ui| {
+        list.show_viewport(ui, |ui, view| {
+            let view = view.translate(ui.max_rect().min.to_vec2());
+            rows(ui, view);
+        });
     });
 }
 
@@ -2491,7 +2516,7 @@ mod tests {
     use super::*;
     use craft_geom::{Rect, Shape, shapes};
     use vectorcraft_doc::{Appearance, Artboard, Document, Node};
-    use vectorcraft_engine::font_export::collect;
+    use vectorcraft_engine::font_export::{LocationInstance, LocationMaster, collect};
 
     include!("tests/support/font_studio/tests.rs");
 
@@ -2779,6 +2804,31 @@ mod tests {
             let written = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
             assert_eq!(written.contains("-20"), proceed, "{written}");
         }
+        Ok(())
+    }
+
+    /// One answer replaces a file that two drawings were imported from, so the question names the losses of both.
+    #[test]
+    fn a_file_that_two_drawings_came_from_names_the_losses_of_both() -> Result<(), String> {
+        let folder = crate::tests_folder::Folder::new("font-feature-sources");
+        let [source, path, other] = ["Test.ufo", "Test.ufo/features.fea", "Other.fea"].map(|name| folder.join(name).to_string_lossy().into_owned());
+        std::fs::create_dir_all(&source).map_err(|error| error.to_string())?;
+        std::fs::write(&path, "# source\n").map_err(|error| error.to_string())?;
+        let mut app = app_with_artboards(&[]);
+        let first = app.session.active().ok_or("Missing drawing")?.uid;
+        app.session.add_document(Document::new(275., 275.), None);
+        for (index, losses) in [["OpenType features", "Anchors"], ["Images", "Anchors"]].into_iter().enumerate() {
+            app.session.set_active(index);
+            let state = app.session.active_mut().ok_or("Missing drawing")?;
+            state.imported_from = Some(source.clone());
+            state.import_losses = losses.map(String::from).to_vec();
+        }
+        let params = serde_json::json!({});
+        let (uid, found) = imports_replaced(&app, &path, &params).ok_or("No losses")?;
+        assert_eq!(uid, first);
+        let losses = vectorcraft_engine::cmd::fileio::source_overwrite_losses(&found, &path).ok_or("No losses of the file")?;
+        assert_eq!(losses, ["OpenType features", "Anchors", "Images"]);
+        assert!(imports_replaced(&app, &other, &params).is_none());
         Ok(())
     }
 
@@ -5100,6 +5150,12 @@ mod tests {
         studio.features.width_axis = true;
         studio.features.preview_width = 90;
         studio.features.slant_axis = true;
+        let master = LocationMaster { weight: 400, optical_size: 72, rules: "A=B".into() };
+        studio.features.set_location_master(master).unwrap();
+        // Set master takes the focus once there are rules to set.
+        studio.optical_masters.master.rules = "A=C".into();
+        let instance = LocationInstance { weight: 400, optical_size: 72, name: "Display".into() };
+        studio.features.set_location_instance(instance).unwrap();
         studio.features.glyph_metrics.insert('A', GlyphMetrics { advance: 600, left_bearing: 20 });
         let classes = &mut studio.features.kerning_classes;
         classes.add_class(true, "Round", "A").unwrap();
@@ -5182,7 +5238,7 @@ mod tests {
             ),
             (
                 "Style",
-                &["Color palettes"],
+                &["Optical size", "Color palettes"],
                 &["Family style"],
                 &[
                     "Style",
@@ -5196,6 +5252,19 @@ mod tests {
                     "Preview slant (degrees)",
                     "Weight masters (A=B)",
                     "Preview weight",
+                    "Size of the regular drawings (pt)",
+                    "Master weight",
+                    "Master size (pt)",
+                    "Master rules at this weight and size (A=B)",
+                    "Set master",
+                    "Edit master 400, 72 pt",
+                    "Remove master 400, 72 pt",
+                    "Instance weight",
+                    "Instance size (pt)",
+                    "Instance name",
+                    "Set named instance",
+                    "Remove instance 400, 72 pt Display",
+                    "Preview size (pt)",
                     "Move A layer 1 up",
                     "Move A layer 1 down",
                     "Preview palette",
@@ -5207,7 +5276,7 @@ mod tests {
                     "Regular glyph",
                     "Compare masters",
                 ],
-                &["Preview width (%)", "Preview slant (degrees)", "Preview weight"],
+                &["Preview width (%)", "Preview slant (degrees)", "Preview weight", "Preview size (pt)"],
             ),
             (
                 "Features",

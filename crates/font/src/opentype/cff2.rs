@@ -1,6 +1,7 @@
 //! CFF2 variable export using the authored cubic outlines and the same design axes as TrueType.
 
-use super::{AdvanceVariations, Letters, Plan, WIDTH, normalized_weight, shear};
+use super::masters::{AdvanceChanges, DrawnMaster, REGULAR_REGION, check_between, influences};
+use super::{AdvanceVariations, Letters, Plan, WIDTH, shear, too_many_masters};
 use craft_font_cff2::{AxisRegion, CubicCommand, Glyph, GlyphVariation};
 use craft_geom::{Affine, BezPath, PathEl, Rect, Shape};
 use std::collections::BTreeMap;
@@ -59,6 +60,25 @@ impl Design {
             }
         }
         Ok(Self { verbs: first.verbs.clone(), points, metrics })
+    }
+
+    /// The points, each with its two coordinates.
+    fn pairs(&self) -> Vec<[f64; 2]> {
+        self.points.as_chunks::<2>().0.iter().map(|point| point.map(f64::from)).collect()
+    }
+
+    /// Takes away what the `earlier` changes, each with its share, already add. Font readers round half a unit up.
+    fn subtract(&mut self, earlier: &[(&Self, f64)]) {
+        let added = |value: &dyn Fn(&Self) -> Option<i32>| {
+            let sum: f64 = earlier.iter().filter_map(|(design, share)| Some(f64::from(value(design)?) * share)).sum();
+            (sum + 0.5).floor() as i32
+        };
+        for (index, point) in self.points.iter_mut().enumerate() {
+            *point -= added(&|design| design.points.get(index).copied());
+        }
+        for (index, metric) in self.metrics.iter_mut().enumerate() {
+            *metric -= added(&|design| design.metrics.get(index).copied());
+        }
     }
 }
 
@@ -123,22 +143,23 @@ fn authored_outline(path: &BezPath, bearing_offset: i32) -> Result<BezPath, Stri
     Ok(outline)
 }
 
-fn weight_region(start: F2Dot14, peak: F2Dot14, end: F2Dot14) -> AxisRegion {
-    AxisRegion { start: start.to_bits(), peak: peak.to_bits(), end: end.to_bits() }
-}
-
-fn region(plan: &Plan, weight: Option<AxisRegion>, combination: u8) -> Vec<AxisRegion> {
+/// The region of a drawing on every axis of the font. `drawn` is its region on the weight and optical size axes.
+fn region(plan: &Plan, drawn: [AxisRegion; 2], combination: u8) -> Vec<AxisRegion> {
     let zero = AxisRegion { start: 0, peak: 0, end: 0 };
     let negative = AxisRegion { start: -16384, peak: -16384, end: 0 };
+    let [weight, optical] = drawn;
     let mut axes = Vec::new();
     if !plan.masters.is_empty() {
-        axes.push(weight.unwrap_or(zero));
+        axes.push(weight);
     }
     if plan.width_axis {
         axes.push(if combination & WIDTH_AXIS != 0 { negative } else { zero });
     }
     if plan.slant_axis {
         axes.push(if combination & SLANT_AXIS != 0 { negative } else { zero });
+    }
+    if plan.optical.is_some() {
+        axes.push(optical);
     }
     axes
 }
@@ -161,36 +182,57 @@ impl Regions {
     }
 }
 
+/// The most variation regions of one glyph that every reader of the font takes. Some leave out a glyph that has more.
+const MAX_GLYPH_REGIONS: usize = 64;
+
+/// The designs of one drawing at each combination of the width and slant axes, or their changes there.
+type Designs = BTreeMap<u8, Design>;
+
+/// A drawing for another weight or optical size.
+struct Master<'a> {
+    designs: &'a Designs,
+    region: [AxisRegion; 2],
+    /// The changes of the drawings before this one that also count at its place, each with its share.
+    earlier: Vec<(&'a Designs, f64)>,
+}
+
 /// Compute the residual for each axis combination. At a combined peak, summing the
 /// individual and residual regions reproduces the positioned master's rounded cubic
 /// outline and advance. Positive width scaling also reproduces the side bearings.
+/// Returns the residuals of `master`.
 fn variations(
     plan: &Plan,
-    base: &BTreeMap<u8, Design>,
-    master: Option<(&BTreeMap<u8, Design>, AxisRegion)>,
+    base: &Designs,
+    master: Option<&Master<'_>>,
     regions: &mut Regions,
     glyph: &mut Glyph,
     mut carets: Option<&mut AdvanceVariations>,
-) -> Result<(), String> {
+) -> Result<Designs, String> {
+    let mut residuals = Designs::new();
     for &combination in base.keys() {
         if master.is_none() && combination == 0 {
             continue;
         }
-        let mut terms = Vec::new();
-        for (&part, default) in base {
-            if part & combination != part {
-                continue;
-            }
-            let factor = if (part ^ combination).count_ones() % 2 == 0 { 1 } else { -1 };
-            if let Some((other, _)) = master {
-                terms.push((other.get(&part).ok_or("Missing CFF2 master axis design.")?, factor));
-                terms.push((default, -factor));
-            } else {
-                terms.push((default, factor));
-            }
-        }
+        // The residuals of the combinations inside this one count here too, so this one adds only what they leave.
+        let inside = |part: u8| part & combination == part;
+        let regular = &base[&combination];
+        let (target, from) = match master {
+            Some(master) => (master.designs.get(&combination).ok_or("Missing CFF2 master axis design.")?, regular),
+            None => (regular, &base[&0]),
+        };
+        let mut terms = vec![(target, 1), (from, -1)];
+        terms.extend(residuals.iter().filter(|&(&part, _)| inside(part)).map(|(_, residual)| (residual, -1)));
         let mut delta = Design::combine(&terms)?;
-        if plan.slant_axis || !plan.masters.is_empty() {
+        if let Some(master) = master.filter(|master| !master.earlier.is_empty()) {
+            // A font reader adds the changes of all these combinations and rounds their sum once.
+            let earlier: Vec<_> = master
+                .earlier
+                .iter()
+                .flat_map(|&(changes, share)| changes.iter().filter(move |&(&part, _)| inside(part)).map(move |(_, change)| (change, share)))
+                .collect();
+            delta.subtract(&earlier);
+        }
+        if plan.slant_axis || plan.has_drawn_masters() {
             // The point defining an outline extremum can change between masters.
             // CFF2 provides the actual side bearings from the interpolated outline.
             delta.metrics[1..].fill(0);
@@ -200,9 +242,10 @@ fn variations(
         // GDEF can use a zero-advance region to round proportional caret positions.
         let caret_region = carets.is_some() && combination & SLANT_AXIS == 0;
         if !caret_region && !has_glyph_delta {
+            residuals.insert(combination, delta);
             continue;
         }
-        let axes = region(plan, master.map(|(_, weight)| weight), combination);
+        let axes = region(plan, master.map_or(REGULAR_REGION, |master| master.region), combination);
         let metric = |index| i16::try_from(delta.metrics[index]).map_err(|_| "A CFF2 metric delta is out of range.".to_owned());
         let advance_delta = metric(0)?;
         if let Some(carets) = carets.as_deref_mut().filter(|_| caret_region) {
@@ -221,8 +264,36 @@ fn variations(
                 right_bearing_delta: metric(2)?,
             });
         }
+        residuals.insert(combination, delta);
     }
-    Ok(())
+    Ok(residuals)
+}
+
+fn check_fitted_masters(
+    letters: &Letters,
+    character: char,
+    drawn: &[DrawnMaster],
+    regular: &Design,
+    base_changes: &Designs,
+    residuals: &[Designs],
+) -> Result<(), String> {
+    if !drawn.iter().any(DrawnMaster::is_optical) {
+        return Ok(());
+    }
+    let width_delta = |changes: &Designs| changes.get(&WIDTH_AXIS).map_or(0, |delta| delta.metrics[0]);
+    let advance = regular.metrics[0];
+    let advances = AdvanceChanges {
+        regular: [advance, advance + width_delta(base_changes)],
+        changes: residuals
+            .iter()
+            .map(|added| {
+                let advance = added[&0].metrics[0];
+                [advance, advance + width_delta(added)]
+            })
+            .collect(),
+    };
+    let changes: Vec<_> = residuals.iter().map(|added| added[&0].pairs()).collect();
+    check_between(letters, character, drawn, &regular.pairs(), &changes, &advances)
 }
 
 pub(super) fn add(font: &mut FontBuilder<'_>, letters: &Letters, axis_count: u16) -> Result<(u16, BTreeMap<char, AdvanceVariations>), String> {
@@ -242,29 +313,27 @@ pub(super) fn add(font: &mut FontBuilder<'_>, letters: &Letters, axis_count: u16
         let base = designs(&outline, *advance, enabled).map_err(|error| format!("{error}\n{character}"))?;
         let mut glyph = Glyph { outline: base[&0].commands()?, variations: Vec::new() };
         let mut carets = plan.ligature_carets.contains_key(&character).then(Vec::new);
-        variations(plan, &base, None, &mut regions, &mut glyph, carets.as_mut())?;
-        if let Some(&heavy) = plan.masters.get(&character) {
-            let mut add_master = |master, weight| {
-                let (master_path, master_advance) = &letters[&master];
-                let master_outline =
-                    authored_outline(master_path, plan.bearing_offset(master)).map_err(|error| format!("{error}\n{character}={master}"))?;
-                if !crate::design::matching_master_winding(path, master_path) || !crate::design::matching_master_winding(&outline, &master_outline) {
-                    return Err(format!("Match the winding of corresponding weight contours.\n{character}={master}"));
-                }
-                let width = if plan.anchors.attaches(character) { *advance } else { *master_advance };
-                let design = designs(&master_outline, width, enabled)?;
-                variations(plan, &base, Some((&design, weight)), &mut regions, &mut glyph, carets.as_mut())
-                    .map_err(|error| format!("{error}\n{character}={master}"))
-            };
-            let mut start = normalized_weight(400);
-            if let Some(intermediate) = plan.intermediate_masters.get(&character) {
-                for ((&weight, &master), end) in intermediate.iter().zip(intermediate.keys().copied().skip(1).chain([900])) {
-                    add_master(master, weight_region(start, normalized_weight(weight), normalized_weight(end)))?;
-                    start = normalized_weight(weight);
-                }
+        let base_changes = variations(plan, &base, None, &mut regions, &mut glyph, carets.as_mut())?;
+        let drawn = plan.drawn_masters(character);
+        let mut residuals: Vec<Designs> = Vec::with_capacity(drawn.len());
+        for (index, &DrawnMaster { character: master, region, .. }) in drawn.iter().enumerate() {
+            let (master_path, master_advance) = &letters[&master];
+            let master_outline =
+                authored_outline(master_path, plan.bearing_offset(master)).map_err(|error| format!("{error}\n{character}={master}"))?;
+            if !crate::design::matching_master_winding(path, master_path) || !crate::design::matching_master_winding(&outline, &master_outline) {
+                return Err(format!("Match the winding of corresponding weight contours.\n{character}={master}"));
             }
-            let peak = normalized_weight(900);
-            add_master(heavy, weight_region(start, peak, peak))?;
+            let width = if plan.anchors.attaches(character) { *advance } else { *master_advance };
+            let designs = designs(&master_outline, width, enabled)?;
+            let earlier = influences(&drawn, index).into_iter().filter_map(|(other, share)| Some((residuals.get(other)?, share))).collect();
+            let located = Master { designs: &designs, region, earlier };
+            let added = variations(plan, &base, Some(&located), &mut regions, &mut glyph, carets.as_mut())
+                .map_err(|error| format!("{error}\n{character}={master}"))?;
+            residuals.push(added);
+        }
+        check_fitted_masters(letters, character, &drawn, &base[&0], &base_changes, &residuals)?;
+        if glyph.variations.len() > MAX_GLYPH_REGIONS {
+            return Err(too_many_masters(character));
         }
         if let Some(carets) = carets {
             caret_variations.insert(character, carets);
@@ -278,7 +347,7 @@ pub(super) fn add(font: &mut FontBuilder<'_>, letters: &Letters, axis_count: u16
         variations(plan, &base, None, &mut regions, &mut glyph, None)?;
         glyphs.push(glyph);
     }
-    let encode = if plan.slant_axis || !plan.masters.is_empty() { craft_font_cff2::encode_advance_only } else { craft_font_cff2::encode };
+    let encode = if plan.slant_axis || plan.has_drawn_masters() { craft_font_cff2::encode_advance_only } else { craft_font_cff2::encode };
     let tables = encode(axis_count, &regions.axes, &glyphs, crate::MAX_FONT_COLLECTION_BYTES)?;
     font.add_raw(Tag::new(b"CFF2"), tables.cff2);
     font.add_raw(Tag::new(b"HVAR"), tables.hvar);

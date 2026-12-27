@@ -138,6 +138,20 @@ impl LossySource {
         Some(FileLosses { file: real_path(listed.unwrap_or(target)), losses: losses.to_vec() })
     }
 
+    /// Adds what writing the file `target` would lose of `other`, the files of another document, so
+    /// that one question names the losses of both.
+    pub fn add_losses(&mut self, target: &str, other: &Self) {
+        let Some(added) = other.losses(target) else { return };
+        let mut losses = self.losses(target).unwrap_or_default().to_vec();
+        for loss in added {
+            if !losses.contains(loss) {
+                losses.push(loss.clone());
+            }
+        }
+        // The first entry with the real path of the file is the one that `lost_in` finds.
+        self.files.insert(0, FileLosses { file: real_path(target), losses });
+    }
+
     fn lost_in(&self, target: &str) -> Option<(Option<&str>, &[String])> {
         let files = self.files.iter().map(|f| (f.file.as_str(), f.losses.as_slice()));
         lost_in(files, &self.unlisted, &self.replaced, &self.acknowledged, target)

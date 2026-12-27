@@ -8,7 +8,7 @@ pub use crate::font_design::{Letters, MAX_MAPPED_GLYPHS, error_subject, is_reser
 pub use crate::font_import::{MAX_FONT_IMPORT_BYTES, MAX_IMPORT_BYTES, MAX_IMPORT_GLYPHS, MAX_IMPORT_SOURCES};
 pub use crate::font_kerning::{KerningClass, KerningClasses, PairAdjustment};
 pub use crate::font_metadata::FontMetadata;
-pub use crate::font_opentype::{Features, GlyphMetrics, Style, VariationSequence};
+pub use crate::font_opentype::{Features, GlyphMetrics, LocationInstance, LocationMaster, OPTICAL_SIZES, OpticalRange, Style, VariationSequence};
 pub use craft_font_metrics::{Link as MetricLink, Links as MetricLinks, Metric};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, Shape};
 use serde_json::{Value, json};
@@ -965,6 +965,9 @@ pub(crate) fn proof_instance(
     if features.slant_axis {
         set_variation(b"slnt", f32::from(features.preview_slant))?;
     }
+    if let Some(range) = letters.plan.optical {
+        set_variation(b"opsz", range.coordinate_value(features.preview_optical_size.unwrap_or(range.default)))?;
+    }
     // Use the outline parser's normalized coordinates in axis order for shaping, too.
     let coords = face.variation_coordinates().iter().map(|coord| harfrust::NormalizedCoord::from_bits(coord.get()));
     Ok(harfrust::ShaperInstance::from_coords(hb, coords))
@@ -1300,8 +1303,9 @@ pub fn spacing_proof(bytes: &[u8], sample: &str, letters: &Letters, features: &F
     let hb = harfrust::FontRef::from_index(bytes, 0).map_err(|e| e.to_string())?;
     let instance = proof_instance(&mut face, &hb, letters, features)?;
     let layers = proof_layers(letters, &face);
-    let default_face =
-        if face.is_variable() && face.tables().hvar.is_none() { Some(ttf_parser::Face::parse(bytes, 0).map_err(|e| e.to_string())?) } else { None };
+    let default_face = if face.is_variable() { Some(ttf_parser::Face::parse(bytes, 0).map_err(|e| e.to_string())?) } else { None };
+    // A font whose bearing changes are not stored varies them with its outlines.
+    let stores_bearing = |glyph| face.tables().hvar.is_some_and(|hvar| hvar.left_side_bearing_offset(glyph, face.variation_coordinates()).is_some());
     let lines = proof_lines(sample, false)?;
     let mut rows = Vec::new();
     let mut layer_bounds = std::collections::BTreeMap::new();
@@ -1311,7 +1315,8 @@ pub fn spacing_proof(bytes: &[u8], sample: &str, letters: &Letters, features: &F
             let advance = placement.nominal_advance;
             let mut left = i32::from(face.glyph_hor_side_bearing(glyph).ok_or("The glyph has no left side bearing.")?);
             let bounds = face.glyph_bounding_box(glyph);
-            if let (Some(bounds), Some(default)) = (bounds, default_face.as_ref().and_then(|face| face.glyph_bounding_box(glyph))) {
+            let default_face = default_face.as_ref().filter(|_| !stores_bearing(glyph));
+            if let (Some(bounds), Some(default)) = (bounds, default_face.and_then(|face| face.glyph_bounding_box(glyph))) {
                 left += i32::from(bounds.x_min) - i32::from(default.x_min);
             }
             let mut width = bounds.map_or(0, |b| i32::from(b.x_max) - i32::from(b.x_min));
@@ -6460,12 +6465,45 @@ mod tests {
         let mut letters = Letters::from([('A', (regular, 500)), ('B', (heavy, 650))]);
         let features = Features { weight_masters: "A=B".into(), preview_weight: 900, ..Default::default() };
         features.apply(&mut letters)?;
-        let bytes = export(&letters, "Proof", "", "ttf")?;
-        let rows = spacing_proof(&bytes, "A", &letters, &features)?;
-        assert_eq!((rows[0].advance, rows[0].left_bearing, rows[0].right_bearing), (650, 90, 100));
-        for preview_weight in [401, 501, 751, 899] {
-            let rows = spacing_proof(&bytes, "A", &letters, &Features { preview_weight, ..features.clone() })?;
-            assert_eq!(i32::from(rows[0].advance), rows[0].shaped_advance);
+        for format in ["ttf", "otf"] {
+            let bytes = export(&letters, "Proof", "", format)?;
+            let rows = spacing_proof(&bytes, "A", &letters, &features)?;
+            assert_eq!((rows[0].advance, rows[0].left_bearing, rows[0].right_bearing), (650, 90, 100), "{format}");
+            for preview_weight in [401, 501, 751, 899] {
+                let rows = spacing_proof(&bytes, "A", &letters, &Features { preview_weight, ..features.clone() })?;
+                assert_eq!(i32::from(rows[0].advance), rows[0].shaped_advance);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spacing_proof_follows_the_previewed_optical_size() -> Result<(), String> {
+        let rect = |left, right| craft_geom::Rect::new(left, 0., right, 600.).to_path(0.1);
+        let mut letters = Letters::from([('A', (rect(30., 380.), 500)), ('B', (rect(90., 550.), 650)), ('C', (rect(10., 300.), 400))]);
+        let at = |weight, optical_size, rules: &str| LocationMaster { weight, optical_size, rules: rules.into() };
+        let features = Features {
+            weight_masters: "A=B".into(),
+            optical_size: 11,
+            location_masters: vec![at(400, 72, "A=C"), at(400, 8, "A=B")],
+            ..Default::default()
+        };
+        features.apply(&mut letters)?;
+        for format in ["ttf", "otf"] {
+            let bytes = export(&letters, "Proof", "", format)?;
+            let measured = |preview_optical_size| -> Result<_, String> {
+                let rows = spacing_proof(&bytes, "A", &letters, &Features { preview_optical_size, ..features.clone() })?;
+                assert_eq!(i32::from(rows[0].advance), rows[0].shaped_advance, "{format} at {preview_optical_size:?}");
+                Ok((rows[0].advance, rows[0].left_bearing, rows[0].right_bearing))
+            };
+            assert_eq!(measured(None)?, (500, 30, 120), "{format}: a proof starts at the size of the regular drawings");
+            assert_eq!(measured(Some(11))?, (500, 30, 120), "{format}");
+            assert_eq!(measured(Some(72))?, (400, 10, 100), "{format}");
+            assert_eq!(measured(Some(300))?, (400, 10, 100), "{format}: a size past the axis shows its end");
+            assert_eq!(measured(Some(8))?, (650, 90, 100), "{format}");
+            for size in [9, 10, 12, 31, 71] {
+                measured(Some(size))?;
+            }
         }
         Ok(())
     }
