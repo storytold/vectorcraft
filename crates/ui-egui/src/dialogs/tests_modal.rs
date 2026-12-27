@@ -588,3 +588,77 @@ fn path_sliders_cancel_preserves_a_selection_drag_before_its_first_preview() {
         assert_eq!(app.session.doc().unwrap().history.undo.len(), undo_len + 1, "{key}");
     }
 }
+
+/// Object › Path › Smooth opens at level 0 without altering the path, Auto-Smooth moves to an
+/// adaptive level and previews it, Escape restores the original path, and confirming keeps one
+/// undo step.
+#[test]
+fn smooth_slider_opens_at_zero_untouched_and_auto_smooth_adapts() {
+    let mut app = window(VectorcraftApp::new(Session::new(), Default::default()));
+    app.run("file.new", json!({"width": 500, "height": 400})).unwrap();
+    let anchors: Vec<_> =
+        (0..=40).map(|i| json!({"x": 30 + i * 9, "y": 180.0 + 40.0 * (f64::from(i) / 6.0).sin() + if i % 2 == 0 { 4.0 } else { -4.0 }})).collect();
+    app.run("path.create", json!({"anchors": anchors})).unwrap();
+    let before = app.session.active().unwrap().doc.clone();
+    let undo_len = app.session.doc().unwrap().history.undo.len();
+
+    crate::menus::invoke(&mut app, "object.path.smooth", json!({}));
+    settle(&mut app);
+    assert!(smooth_slider::showing(&app));
+    let open = inspected_dialog(&mut app, "smoothSlider").expect("smoothSlider in ui.inspect");
+    assert_eq!(open["fields"]["level"], json!(0.0), "Smooth opens untouched at level 0");
+    assert_eq!(app.session.active().unwrap().doc, before, "opening Smooth at 0 does not alter the path");
+
+    // Confirming at level 0 closes without recording an undo step.
+    frame(&mut app, vec![key(egui::Key::Enter)]);
+    assert!(!smooth_slider::showing(&app) && !app.session.in_interaction());
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo_len);
+    assert_eq!(app.session.active().unwrap().doc, before);
+
+    // Re-open, run Auto-Smooth, and verify adaptive level + preview + Escape cancel.
+    crate::menus::invoke(&mut app, "object.path.smooth", json!({}));
+    settle(&mut app);
+    let auto = smooth_slider::auto(&mut app).unwrap();
+    let level = auto["level"].as_f64().unwrap();
+    assert!((25.0..=65.0).contains(&level), "jagged wave gets adaptive level: {level}");
+    assert_ne!(app.session.active().unwrap().doc, before, "Auto-Smooth previews immediately");
+    frame(&mut app, vec![key(egui::Key::Escape)]);
+    assert!(!smooth_slider::showing(&app) && !app.session.in_interaction());
+    assert_eq!(app.session.active().unwrap().doc, before);
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo_len);
+
+    // Re-open, set high smoothing, drag the move grip to reposition the strip, then click Close.
+    crate::menus::invoke(&mut app, "object.path.smooth", json!({}));
+    settle(&mut app);
+    let r = control(&mut app, "ui.dialog.set", json!({"dialog": "smoothSlider", "field": "level", "value": 90}));
+    assert_eq!(r["ok"], true, "{r}");
+    let out = frame(&mut app, vec![]);
+    let update = out.platform_output.accesskit_update.expect("an accessibility tree");
+    let find_bounds = |u: &egui::accesskit::TreeUpdate, role: Role, label: &str| {
+        let (_, node) = u
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == role && node.label().is_some_and(|name| name == label))
+            .unwrap_or_else(|| panic!("{label} node missing"));
+        let b = node.bounds().expect("node bounds");
+        Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32))
+    };
+    let slider_before = find_bounds(&update, Role::Slider, "Smooth");
+    let grip = find_bounds(&update, Role::Image, "Move");
+    drag(&mut app, grip.center(), vec2(60.0, -30.0));
+    settle(&mut app);
+    let out = frame(&mut app, vec![]);
+    let update = out.platform_output.accesskit_update.expect("an accessibility tree");
+    let slider_after = find_bounds(&update, Role::Slider, "Smooth");
+    assert!(
+        (slider_after.center().x - slider_before.center().x - 60.0).abs() < 4.0
+            && (slider_after.center().y - slider_before.center().y + 30.0).abs() < 4.0,
+        "dragging Move grip should reposition slider: {slider_before:?} -> {slider_after:?}"
+    );
+    let close = find_bounds(&update, Role::Button, "Close");
+    click(&mut app, close.center());
+    assert!(!smooth_slider::showing(&app) && !app.session.in_interaction());
+    assert_ne!(app.session.active().unwrap().doc, before);
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo_len + 1);
+    assert_eq!(app.session.doc().unwrap().history.undo.last().map(|s| s.label.as_str()), Some("Smooth"));
+}
