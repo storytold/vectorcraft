@@ -35,7 +35,7 @@ use vectorcraft_doc::{Node, NodeId, NodeKind};
 use crate::direct::hit_handle_over;
 use crate::draw2::{anchor_in, hit_segment, segment_in, shown_paths};
 use crate::guides::{DrawSnap, Leave};
-use crate::pen::{PulledHandles, active_path, close_drag, continue_from, end_point, first_anchor, last_anchor, open_end_at};
+use crate::pen::{PulledHandles, active_path, close_drag, continue_from, end_point, first_anchor, open_end_at, placed_anchor};
 use crate::select::past_mark;
 use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, drawn};
 
@@ -636,7 +636,7 @@ impl Tool for SmartPenTool {
         // an Alt-drag pulls a handle out of.
         let shaped = self.press.as_ref().filter(|pr| pr.dragged).and_then(|pr| match pr.what {
             Target::Close { id, si, .. } => Some((id, si, 0)),
-            Target::Place(Place { path: Some((id, si)), .. }) => last_anchor(cx, id, Some(si)).map(|(si, ai)| (id, si, ai)),
+            Target::Place(Place { path: Some((id, si)), .. }) => placed_anchor(cx, id, Some(si)),
             Target::Point { id, si, ai, .. } if pr.mods.alt => Some((id, si, ai)),
             _ => None,
         });

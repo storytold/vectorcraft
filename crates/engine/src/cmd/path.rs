@@ -65,7 +65,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Direction Handle",
             [],
             None,
-            "{id (a path, or type on a path), subpath?, anchor, which: \"in\"|\"out\", x, y, independent?: bool, symmetric?: bool, link?: bool, proportional?: bool, at?: [x,y], drawn?: bool (true: as in path.moveAnchor)} move a direction handle; independent moves only that side and makes the anchor a corner; symmetric mirrors the other handle about the anchor without changing its kind (not at an open end, where no segment leaves the anchor on that side); link makes the anchor smooth with the other handle in line at its own length (a retracted one is pulled out to the moved handle's length where a segment leaves the anchor on its side); proportional keeps the handle on its line, at the point nearest (x, y), and scales the other handle along its own line by the same factor, without changing the anchor's kind (past the anchor both retract; a retracted other handle stays so; a handle with no length is refused); independent and symmetric cannot both be true, link cannot go with either, and proportional cannot go with any of the three; all default false; with link false, at moves the anchor and both handles before placing the chosen handle",
+            "{id (a path, or type on a path), subpath?, anchor, which: \"in\"|\"out\", x, y, independent?: bool, symmetric?: bool, link?: bool, proportional?: bool, at?: [x,y], drawn?: bool (true: as in path.moveAnchor)} move a direction handle; independent moves only that side and makes the anchor a corner; symmetric mirrors the other handle about the anchor without changing its kind (not at an open end, where no segment leaves the anchor on that side); link makes the anchor smooth with the other handle in line at its own length (a retracted one is pulled out to the moved handle's length where a segment leaves the anchor on its side); proportional keeps the handle on its line, at the point nearest (x, y), and scales the other handle along its own line by the same factor, without changing the anchor's kind (past the anchor both retract; a retracted other handle stays so; a handle with no length is refused); independent and symmetric cannot both be true, link cannot go with either, and proportional cannot go with any of the three; all default false; at moves the anchor and both handles before placing the chosen handle",
             has_doc,
             |s, p| on_canvas(s, p, "path.setHandle", set_handle)
         ),
@@ -1019,12 +1019,25 @@ fn line_up_handles(a: &mut Anchor, out: bool, inn: bool) -> bool {
     true
 }
 
-/// The `at` param of `path.setHandle`: where the anchor goes, its handles with it, first.
-fn handle_at_param(p: &Value) -> Result<Option<Point>> {
-    match p.get("at").filter(|v| !v.is_null()) {
-        None => Ok(None),
-        Some(v) => finite_numbers(v).map(|[x, y]| Some(Point::new(x, y))).ok_or_else(|| bad("path.setHandle", "`at` must be [x, y]")),
+/// Read `at`, where the anchor and its handles move before shaping.
+/// Reject coordinates more than 1e9 pt from the origin along either axis.
+pub(crate) fn anchor_at_param(p: &Value, cmd: &str) -> Result<Option<Point>> {
+    let Some(v) = p.get("at").filter(|v| !v.is_null()) else { return Ok(None) };
+    let [x, y] = finite_numbers(v).ok_or_else(|| bad(cmd, "`at` must be [x, y]"))?;
+    if x.abs() <= 1e9 && y.abs() <= 1e9 { Ok(Some(Point::new(x, y))) } else { Err(out_of_range(cmd)) }
+}
+
+/// Move the anchor `a` to exactly `to`, its handles with it.
+pub(crate) fn place_anchor(a: &mut Anchor, to: Point) {
+    if a.p == to {
+        return;
     }
+    // The handles take the anchor's own offset, as a move of the anchor adds it. A retracted one stays
+    // exactly on the anchor.
+    let delta = to - a.p;
+    let moved = |h: Point| if h == a.p { to } else { h + delta };
+    (a.h_in, a.h_out) = (moved(a.h_in), moved(a.h_out));
+    a.p = to;
 }
 
 /// The `proportional` param of a command that places a direction handle: scale both handles by one
@@ -1061,10 +1074,10 @@ pub(crate) fn out_of_range(cmd: &str) -> EngineError {
 /// no undo step.
 fn scale_handle_pair(s: &mut Session, p: &Value, id: NodeId, si: usize, ai: usize, out: bool, pos: Point) -> Result<Value> {
     const C: &str = "path.setHandle";
-    let at = handle_at_param(p)?;
+    let at = anchor_at_param(p, C)?;
     let scaled = |mut a: Anchor| {
         if let Some(to) = at {
-            a.translate(to - a.p);
+            place_anchor(&mut a, to);
         }
         vectorcraft_doc::handles::scale_handles(a, out, pos).ok_or_else(|| no_handle_to_scale(C))
     };
@@ -1107,7 +1120,7 @@ fn set_handle(s: &mut Session, p: &Value) -> Result<Value> {
     // The other handle is mirrored only where a segment leaves the anchor on its side: at an open
     // end the handle moves as it would without `symmetric`.
     let symmetric = symmetric && has_segment(s, id, si, ai, !out)?;
-    let at = handle_at_param(p)?;
+    let at = anchor_at_param(p, "path.setHandle")?;
     // A handle already there, on an anchor already of the kind it would get, changes nothing and
     // records no undo step. The handle is compared directly: `set_handle` would recompute the
     // other handle of a smooth anchor, which need not give back the same value.
@@ -1119,44 +1132,48 @@ fn set_handle(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return ok();
     }
-    s.edit("Reshape", |d, _| {
-        super::draw2::with_anchor_path(d, id, |path| {
-            let a = path.anchor_mut(si, ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
-            let old_point = a.p;
-            let old_handle = if out { a.h_out } else { a.h_in };
-            if let Some(to) = at {
-                a.translate(to - a.p);
-            }
-            let handle = if out { a.h_out } else { a.h_in };
-            let kind_changes = independent && a.kind != AnchorKind::Corner;
-            // Ordinary decimal moves can round `at - old_point` differently from the handle's
-            // translation. Within that calculation's roundoff, place the selected point exactly
-            // without realigning the other stored Smooth handle. Real edits still use set_handle.
-            let translation_roundoff = at.is_some_and(|to| {
-                let matches = |actual: f64, requested: f64, owner: f64, old: f64, new: f64| {
-                    let scale = owner.abs().max(old.abs()).max(new.abs()).max(requested.abs()).max(1.0);
-                    (actual - requested).abs() <= 4.0 * f64::EPSILON * scale
-                };
-                to != old_point
-                    && matches(handle.x, pos.x, old_point.x, old_handle.x, to.x)
-                    && matches(handle.y, pos.y, old_point.y, old_handle.y, to.y)
-            });
-            if !kind_changes && (handle == pos || translation_roundoff) {
-                if out {
-                    a.h_out = pos;
-                } else {
-                    a.h_in = pos;
+    s.edit_with_unselected_geometry(
+        "Reshape",
+        |d, _| {
+            super::draw2::with_anchor_path(d, id, |path| {
+                let a = path.anchor_mut(si, ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
+                let old_point = a.p;
+                let old_handle = if out { a.h_out } else { a.h_in };
+                if let Some(to) = at {
+                    place_anchor(a, to);
                 }
-            } else {
-                a.set_handle(out, pos, independent);
-            }
-            if symmetric {
-                let opposite = a.p - (pos - a.p);
-                if out { a.h_in = opposite } else { a.h_out = opposite }
-            }
-            Ok(())
-        })
-    })?;
+                let handle = if out { a.h_out } else { a.h_in };
+                let kind_changes = independent && a.kind != AnchorKind::Corner;
+                // Ordinary decimal moves can round `at - old_point` differently from the handle's
+                // translation. Within that calculation's roundoff, place the selected point exactly
+                // without realigning the other stored Smooth handle. Real edits still use set_handle.
+                let translation_roundoff = at.is_some_and(|to| {
+                    let matches = |actual: f64, requested: f64, owner: f64, old: f64, new: f64| {
+                        let scale = owner.abs().max(old.abs()).max(new.abs()).max(requested.abs()).max(1.0);
+                        (actual - requested).abs() <= 4.0 * f64::EPSILON * scale
+                    };
+                    to != old_point
+                        && matches(handle.x, pos.x, old_point.x, old_handle.x, to.x)
+                        && matches(handle.y, pos.y, old_point.y, old_handle.y, to.y)
+                });
+                if !kind_changes && (handle == pos || translation_roundoff) {
+                    if out {
+                        a.h_out = pos;
+                    } else {
+                        a.h_in = pos;
+                    }
+                } else {
+                    a.set_handle(out, pos, independent);
+                }
+                if symmetric {
+                    let opposite = a.p - (pos - a.p);
+                    if out { a.h_in = opposite } else { a.h_out = opposite }
+                }
+                Ok(())
+            })
+        },
+        |_| Some(id),
+    )?;
     ok()
 }
 
@@ -1254,8 +1271,8 @@ fn move_handles(s: &mut Session, p: &Value) -> Result<Value> {
 /// `path.setHandle` with `link` (the Anchor Point tool's Alt-drag on a handle): the handle goes to
 /// (x, y) and the anchor becomes smooth, its other handle turned in line at its own length. A
 /// retracted other handle is pulled out to the moved handle's length when a segment leaves the
-/// anchor on its side, and stays retracted at an open end. An anchor the edit would leave as it
-/// is records no undo step.
+/// anchor on its side, and stays retracted at an open end. `at` moves the anchor and its handles
+/// before shaping. An unchanged anchor records no undo step.
 fn link_handle(s: &mut Session, p: &Value, id: NodeId, si: usize, ai: usize, out: bool, pos: Point) -> Result<Value> {
     const C: &str = "path.setHandle";
     if switch_or(p, "independent", false, C)? {
@@ -1267,12 +1284,13 @@ fn link_handle(s: &mut Session, p: &Value, id: NodeId, si: usize, ai: usize, out
     if !(pos.x.abs() < 1e9 && pos.y.abs() < 1e9) {
         return Err(bad(C, "x and y must be finite"));
     }
+    let at = anchor_at_param(p, C)?;
     if s.script_running() {
         return Err(EngineError::Busy);
     }
     let unchanged = s.doc()?.doc.node(id).and_then(Node::anchor_path).is_some_and(|pd| {
         pd.subpaths.get(si).is_some_and(|sp| {
-            sp.anchors.get(ai).is_some_and(|a| {
+            sp.anchors.get(ai).filter(|a| at.is_none_or(|to| to == a.p)).is_some_and(|a| {
                 let mut linked = *a;
                 linked.link_handle(out, pos, sp.has_segment(ai, !out));
                 linked == *a || ((if out { a.has_in() } else { a.has_out() }) && linked_already(a, out, pos))
@@ -1282,15 +1300,22 @@ fn link_handle(s: &mut Session, p: &Value, id: NodeId, si: usize, ai: usize, out
     if unchanged {
         return ok();
     }
-    s.edit("Reshape", |d, _| {
-        super::draw2::with_anchor_path(d, id, |path| {
-            let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
-            let pull_out = sp.has_segment(ai, !out);
-            let a = sp.anchors.get_mut(ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
-            a.link_handle(out, pos, pull_out);
-            Ok(())
-        })
-    })?;
+    s.edit_with_unselected_geometry(
+        "Reshape",
+        |d, _| {
+            super::draw2::with_anchor_path(d, id, |path| {
+                let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
+                let pull_out = sp.has_segment(ai, !out);
+                let a = sp.anchors.get_mut(ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
+                if let Some(to) = at {
+                    place_anchor(a, to);
+                }
+                a.link_handle(out, pos, pull_out);
+                Ok(())
+            })
+        },
+        |_| Some(id),
+    )?;
     ok()
 }
 

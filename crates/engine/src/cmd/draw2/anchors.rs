@@ -409,26 +409,35 @@ pub(super) fn convert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     if target.is_some_and(|q| !within_input_bound(q)) {
         return Err(bad(C, "x and y must be finite"));
     }
-    s.edit("Convert Anchor Point", |d, _| {
-        with_anchor_path(d, id, |path| {
-            let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
-            if smooth && target.is_none() {
-                if ai >= sp.anchors.len() {
-                    return Err(EngineError::Other("no such anchor".into()));
+    let at = crate::cmd::path::anchor_at_param(p, C)?;
+    s.edit_with_unselected_geometry(
+        "Convert Anchor Point",
+        |d, _| {
+            with_anchor_path(d, id, |path| {
+                let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
+                if let Some(to) = at {
+                    let a = sp.anchors.get_mut(ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
+                    crate::cmd::path::place_anchor(a, to);
                 }
-                // Without a handle position the anchor curves as the Curvature tool curves a point; one
-                // with no direction to take stays as it is.
-                vectorcraft_tools::draw2::curvature_smooth(sp, ai);
-                return Ok(());
-            }
-            let a = sp.anchors.get_mut(ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
-            match target {
-                Some(t) if smooth && t.distance(a.p) > 1e-9 => *a = Anchor::smooth(a.p, t),
-                _ => a.retract(),
-            }
-            Ok(())
-        })
-    })?;
+                if smooth && target.is_none() {
+                    if ai >= sp.anchors.len() {
+                        return Err(EngineError::Other("no such anchor".into()));
+                    }
+                    // Without a handle position the anchor curves as the Curvature tool curves a point; one
+                    // with no direction to take stays as it is.
+                    vectorcraft_tools::draw2::curvature_smooth(sp, ai);
+                    return Ok(());
+                }
+                let a = sp.anchors.get_mut(ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
+                match target {
+                    Some(t) if smooth && t.distance(a.p) > 1e-9 => *a = Anchor::smooth(a.p, t),
+                    _ => a.retract(),
+                }
+                Ok(())
+            })
+        },
+        |_| Some(id),
+    )?;
     ok()
 }
 

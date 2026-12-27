@@ -1542,22 +1542,26 @@ fn pen_and_smart_pen_show_only_the_first_anchors_handles_during_a_closing_drag()
 }
 
 /// An anchor added to a path inside a selected compound path shows its handles while a drag pulls
-/// them out.
+/// them out. Until the document holds the new anchor, the anchor before it shows none.
 #[test]
 fn pen_and_smart_pen_show_the_handles_of_an_anchor_added_in_a_compound_path() {
     let last = Point::new(200.0, 400.0);
-    let (d, id, s) = drawing_in_compound(craft_geom::SubPath::polyline(&[Point::new(100.0, 300.0), last], false));
+    let before = Anchor::smooth(last, Point::new(220.0, 420.0));
+    let (d, id, s) = drawing_in_compound(craft_geom::SubPath::new(vec![Anchor::corner(Point::new(100.0, 300.0)), before], false));
     let p = paint();
     let (at, end) = (Point::new(300.0, 300.0), Point::new(330.0, 280.0));
     for mut tool in pens_drawing_from(last, &plain(&d, &s, &p)) {
+        let began = &d;
         let mut d = d.clone();
         tool.pointer(&plain(&d, &s, &p), &PointerEvent::new(PointerKind::Down, at.x, at.y));
         let acts = tool.pointer(&plain(&d, &s, &p), &PointerEvent::new(PointerKind::Drag, end.x, end.y));
         assert!(acts.iter().any(|a| matches!(a, Action::Preview(cmd, _) if cmd == "path.appendAnchor" || cmd == "addon.pen.append")));
+        let pending = ToolContext { handles_multiple: false, interaction_doc: Some(began), ..plain(&d, &s, &p) };
+        assert!(handle_marks(&*tool, &pending).is_empty(), "{}", tool.id());
         // Apply the preview before asking for overlays.
         let added = Anchor::smooth(at, end);
         d.node_mut(id).unwrap().path_data_mut().unwrap().subpaths[0].anchors.push(added);
-        let c = ToolContext { handles_multiple: false, ..plain(&d, &s, &p) };
+        let c = ToolContext { handles_multiple: false, interaction_doc: Some(began), ..plain(&d, &s, &p) };
         assert_eq!(handle_marks(&*tool, &c), [added.h_in, added.h_out], "{}", tool.id());
     }
 }
