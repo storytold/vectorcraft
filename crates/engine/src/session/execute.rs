@@ -461,7 +461,7 @@ impl Session {
             "type.changeCase" => given.is_none() && has("selectedText"),
             "graph.setData" | "graph.setType" | "graph.column" | "graph.marker" | "object.mockup.release" => has("id"),
             "object.mockup.make" => has("photo"),
-            "object.mockup.replaceArtwork" => has("id") || has("ids"),
+            "object.mockup.replaceArtwork" => has("id") || (has("ids") && cmd::mockup::selected_mockup(self).is_some()),
             _ => false,
         };
         if names_its_target {

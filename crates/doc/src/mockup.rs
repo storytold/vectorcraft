@@ -58,7 +58,8 @@ impl Placement {
 
     /// This placement for artwork of the proportions `art` (width over height) on a surface of
     /// `surface` (width over height). The longer side keeps its length, and artwork no larger than
-    /// the surface stays so.
+    /// the surface stays so. Artwork so long and thin that a side leaves the sizes a mockup takes
+    /// keeps its proportions, and [`MockupSpec::check`] refuses it.
     #[must_use]
     pub fn fitting(self, art: f64, surface: f64) -> Self {
         if [art, surface].iter().any(|v| !v.is_finite() || *v <= 0.0) {
@@ -71,7 +72,7 @@ impl Placement {
             let shrink = (1.0 / width).min(1.0 / height).min(1.0);
             (width, height) = (width * shrink, height * shrink);
         }
-        Self { width: width.clamp(MIN_SIZE, MAX_REACH), height: height.clamp(MIN_SIZE, MAX_REACH), ..self }
+        Self { width, height, ..self }
     }
 }
 
@@ -550,6 +551,12 @@ mod tests {
         let small = Placement { width: 0.4, height: 0.4, ..Placement::FULL };
         let back = small.fitting(2.0, 1.0).fitting(0.5, 1.0).fitting(1.0, 1.0);
         assert!((back.width - 0.4).abs() < 1e-9 && (back.height - 0.4).abs() < 1e-9, "{back:?}");
+        // Too thin for the surface: refused, not made thicker.
+        for (art, surface) in [(2000.0, 1.0), (1.0 / 2000.0, 1.0)] {
+            let placement = Placement::FULL.fitting(art, surface);
+            assert!((placement.width / placement.height / art - 1.0).abs() < 1e-9, "{placement:?}");
+            assert!(MockupSpec { placement, ..spec() }.check().is_err(), "{placement:?}");
+        }
     }
 
     #[test]

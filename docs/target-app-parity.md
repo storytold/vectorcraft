@@ -968,7 +968,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- the Mockup panel finds no surface by itself: the surface is set by hand, or read from the photo's folds or a depth picture (`docs/progress/mockup-artwork-on-a-photo.md`);
+- the Mockup panel finds no surface by itself: its corners are set by hand, and the photo's folds or a depth picture only add relief to it (`docs/progress/mockup-artwork-on-a-photo.md`);
 
 - Image Trace preview of an untraced image in the web app
 
