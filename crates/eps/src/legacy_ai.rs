@@ -83,6 +83,7 @@
 //! meaning in PostScript, so the file also prints and previews as a PostScript program (its
 //! gradients flat, without its type, which apps that read the format draw).
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
@@ -1744,6 +1745,24 @@ fn writes_live_object(n: &Node, hidden: HiddenObjects, in_hidden: bool) -> bool 
     }
 }
 
+/// `doc` with the type that starts before its path at the path's start, where it is written, for the box
+/// of the art.
+fn with_type_on_its_path(doc: &Document) -> Cow<'_, Document> {
+    let leads = |n: &Node| matches!(&n.kind, NodeKind::Text(t) if t.kind.starts_before_path());
+    if !doc.any_node(leads) {
+        return Cow::Borrowed(doc);
+    }
+    let mut placed = doc.clone();
+    placed.edit_nodes_where(leads, |n| {
+        if let NodeKind::Text(t) = &mut n.kind
+            && let vectorcraft_doc::TextKind::OnPath { start, .. } = &mut t.kind
+        {
+            *start = 0.0;
+        }
+    });
+    Cow::Owned(placed)
+}
+
 /// Write the legacy editing program and its PostScript wrapper, with the graphs drawn with graph designs
 /// or series patterns as their art unless `designs_live`. With it comes a count its objects are never above, 0 when it
 /// defines no design or pattern.
@@ -1790,6 +1809,8 @@ fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions, designs_live: boo
     if prepared.hidden_omitted && !w.setting_notes.iter().any(|note| note == HIDDEN) {
         w.setting_notes.push(HIDDEN.into());
     }
+    let placed = with_type_on_its_path(doc);
+    let doc = &*placed;
     let symbols = doc.symbol_boxes();
     let art = doc
         .layers
