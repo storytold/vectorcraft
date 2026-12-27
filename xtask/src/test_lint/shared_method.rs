@@ -42,7 +42,7 @@ struct Row {
     calls: &'static [&'static str],
     /// The start of the paths of the files that the row applies to.
     within: &'static [&'static str],
-    /// Whether the row applies to test code too.
+    /// Include test code and look up names with the imports of all builds together.
     tests: bool,
     /// The shared method.
     instead: &'static str,
@@ -66,7 +66,7 @@ const ROWS: &[Row] = &[
         within: &["crates/ui-egui/src/", "apps/"],
         tests: false,
         instead: "`VectorcraftApp::status(text)`",
-        reason: "it counts the message, so a job that ends later does not replace it, and clears the details of the one before",
+        reason: "it counts the message so a job that ends later does not replace it, and clears the previous message's command warnings, print details, and reveal error",
         keeps: &[
             Keep { file: "crates/ui-egui/src/app/commands.rs", function: "status", why: "it is the shared method" },
             Keep {
@@ -113,22 +113,27 @@ pub(super) fn check(root: &Path, files: &[String]) -> Result<(), String> {
     if !files.iter().any(|path| path == TABLE) {
         return Ok(());
     }
-    let covered: Vec<&String> = files.iter().filter(|path| ROWS.iter().any(|row| row.covers(path))).collect();
-    let mut found: Vec<Direct> = parallel::map(&covered, |path| read_small(root, path).map_or(vec![], |src| direct_calls(ROWS, path, &src, &[])))
+    check_rows(root, files, ROWS)
+}
+
+/// [`check`] with the table `rows`.
+fn check_rows(root: &Path, files: &[String], rows: &[Row]) -> Result<(), String> {
+    let covered: Vec<&String> = files.iter().filter(|path| rows.iter().any(|row| row.covers(path))).collect();
+    let mut found: Vec<Direct> = parallel::map(&covered, |path| read_small(root, path).map_or(vec![], |src| direct_calls(rows, path, &src, &[])))
         .into_iter()
         .flatten()
         .collect();
-    let mut paths: Vec<String> = found.iter().filter(|direct| !direct.is_kept(ROWS)).map(|direct| direct.path.clone()).collect();
+    let mut paths: Vec<String> = found.iter().map(|direct| direct.path.clone()).collect();
     paths.dedup();
     if !paths.is_empty() {
         // A `cfg` on the `mod` of a file is in another file, so those files are read again with it.
         let read = cached_read(|path| read_small(root, path));
         let cfgs = module_cfgs(&paths, &read, &with_root_routes(discover_path_overrides(root, None, &read), files));
         found.retain(|direct| !cfgs.contains_key(&direct.path));
-        found.extend(cfgs.iter().flat_map(|(path, preds)| read(path).map_or(vec![], |src| direct_calls(ROWS, path, &src, preds))));
+        found.extend(cfgs.iter().flat_map(|(path, preds)| read(path).map_or(vec![], |src| direct_calls(rows, path, &src, preds))));
         found.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
     }
-    let problems = problems(ROWS, &found);
+    let problems = problems(rows, &found);
     if problems.is_empty() { Ok(()) } else { Err(problems.join("\n")) }
 }
 
@@ -481,7 +486,8 @@ fn file_module(path: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Direct, Keep, Row, TABLE, check, direct_calls, problems};
+    use super::super::{git, run};
+    use super::{Call, Direct, Keep, Row, TABLE, check, check_rows, direct_calls, is_ident, problems};
 
     const ROWS: &[Row] = &[
         Row {
@@ -513,6 +519,36 @@ mod tests {
     /// The line of each hit in `src` at `path`.
     fn lines(path: &str, src: &str) -> Vec<usize> {
         direct_calls(ROWS, path, src, &[]).iter().map(|direct| direct.line).collect()
+    }
+
+    fn has_call_form(text: &'static str) -> bool {
+        fn ident(name: &str) -> bool {
+            name.as_bytes().first().is_some_and(|&c| c.is_ascii_alphabetic() || c == b'_') && name.bytes().all(is_ident)
+        }
+        match Call::of(text) {
+            Call::Path(parts) => parts.into_iter().all(ident),
+            Call::Method(name) => ident(name),
+            Call::Assigned(fields) => fields.strip_prefix(&[""]).unwrap_or(&fields).iter().all(|name| ident(name)),
+        }
+    }
+
+    #[test]
+    fn the_table_uses_the_documented_call_forms() {
+        for row in super::ROWS {
+            for &call in row.calls {
+                assert!(has_call_form(call), "{call}");
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_call_forms_are_rejected() {
+        for valid in ["a::b::name", ".guess()", "a.b =", ".a.b ="] {
+            assert!(has_call_form(valid), "{valid}");
+        }
+        for invalid in ["", ".guess", "a.b", "a::", "a::2b", ".()", "a.b=", "..a.b =", "a. ="] {
+            assert!(!has_call_form(invalid), "{invalid}");
+        }
     }
 
     #[test]
@@ -609,6 +645,61 @@ mod tests {
         assert_eq!(lines("crates/doc/src/tests.rs", "fn f(r: Reader) {\n    craft_doc::layer(1);\n    r.guess();\n}\n"), [3]);
         let src = "fn f(app: &mut App) {\n    #[cfg(any(test, feature = \"testing\"))]\n    app.ui.status = a();\n    app.ui.status = b();\n}\n";
         assert_eq!(lines("crates/ui-egui/src/a.rs", src), [4]);
+    }
+
+    #[test]
+    fn a_kept_call_becomes_unused_when_its_module_moves_to_tests() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let parent = "crates/ui-egui/src/lib.rs";
+        let kept = ROWS[0].keeps[0].file;
+        std::fs::create_dir_all(root.join("crates/ui-egui/src")).unwrap();
+        std::fs::write(root.join(parent), "mod app;\n").unwrap();
+        std::fs::write(root.join(kept), "impl App {\n    fn status(&mut self, s: String) {\n        self.ui.status = s;\n    }\n}\n").unwrap();
+        let files = [parent.to_owned(), kept.to_owned()];
+        let check = || check_rows(root, &files, ROWS);
+        assert_eq!(check(), Ok(()));
+
+        std::fs::write(root.join(parent), "#[cfg(test)]\nmod app;\n").unwrap();
+        let failed = check().unwrap_err();
+        assert!(failed.contains(&format!("`status` of {kept} no longer has `.ui.status =`")), "{failed}");
+    }
+
+    const SHARED_HIT: &str = "crates/x/src/lib.rs:2: [shared-method] in `read_layer`: `craft_doc::pcraft_layer_rgba`";
+    const TEST_FILE: &str = "crates/x/tests/waits.rs";
+
+    fn run_with_shared_hit(add_sleep: bool) -> String {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(".cargo/config.toml", "[env]\nPROPTEST_RNG_SEED = \"7\"\n");
+        write(TABLE, "");
+        write("crates/x/src/lib.rs", "fn read_layer() {\n    craft_doc::pcraft_layer_rgba(1);\n}\n");
+        write(TEST_FILE, "#[test]\nfn waits() {\n    assert_eq!(read(), 1);\n}\n");
+        git(root, &["init", "--quiet"]).unwrap();
+        git(root, &["add", "."]).unwrap();
+        let tree = git(root, &["write-tree"]).unwrap();
+        let base = git(root, &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit-tree", &tree, "-m", "base"]).unwrap();
+        if add_sleep {
+            write(TEST_FILE, "#[test]\nfn waits() {\n    std::thread::sleep(WAIT);\n    assert_eq!(read(), 1);\n}\n");
+        }
+        run(root, &["--base", &base]).unwrap_err()
+    }
+
+    #[test]
+    fn run_reports_a_shared_method_hit_in_an_unchanged_file() {
+        let failed = run_with_shared_hit(false);
+        assert!(failed.contains(SHARED_HIT), "{failed}");
+    }
+
+    #[test]
+    fn run_reports_both_a_shared_method_hit_and_a_changed_line_hit() {
+        let failed = run_with_shared_hit(true);
+        assert!(failed.contains(SHARED_HIT) && failed.contains(&format!("{TEST_FILE}:3: [sleep]")), "{failed}");
     }
 
     #[test]

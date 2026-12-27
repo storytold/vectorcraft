@@ -99,6 +99,7 @@ pub(super) struct Import {
     pub(super) block: Option<usize>,
     /// `*` for every name of the path.
     pub(super) name: String,
+    /// Path segments, with a leading `::` in `absolute` and a trailing `*` in `name`.
     pub(super) path: Vec<String>,
     /// Whether the path starts with `::`, so that its first name is always a crate.
     pub(super) absolute: bool,
