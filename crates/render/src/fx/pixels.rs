@@ -1141,7 +1141,7 @@ impl Renderer {
         }
         if hashed.images {
             let o = f.opts;
-            (doc.images, self.dim_images.map(f32::to_bits), o.smooth_images, o.trace_views, o.progressive_placed).hash(&mut h);
+            (doc.images, self.image_fade().map(f32::to_bits), o.smooth_images, o.trace_views, o.progressive_placed).hash(&mut h);
             self.shows_outline_images(f).hash(&mut h);
             o.trace_source.as_deref().hash(&mut h);
             (o.mark_undecoded_images, o.hard_image_masks).hash(&mut h);

@@ -155,6 +155,74 @@ fn nested_template_layers_dim_to_the_smallest_percentage() {
     }
 }
 
+/// Mixing non-template image-only Dim Images with a template sublayer (or the reverse) fades
+/// images once to the smallest percentage instead of applying both dims.
+#[test]
+fn mixed_template_and_image_dimming_applies_the_minimum_once() {
+    let check = |outer: (bool, u8), inner: (bool, u8)| {
+        let mut d = doc(|k| {
+            if let NodeKind::Layer { template, dim_images, .. } = k {
+                (*template, *dim_images) = (outer.0, Some(outer.1));
+            }
+        });
+        let l = d.layers[0].id;
+        let sub = Node::layer(d.alloc_id(), "Inner", vectorcraft_doc::LayerColor::Preset(0));
+        let sub_id = d.insert(Some(l), 0, sub).unwrap();
+        if let NodeKind::Layer { template, dim_images, .. } = &mut d.node_mut(sub_id).unwrap().kind {
+            (*template, *dim_images) = (inner.0, Some(inner.1));
+        }
+        let mut im = Node::new(
+            NodeId(0),
+            NodeKind::Image(Box::new(ImageObject {
+                key: "red".into(),
+                width: 30,
+                height: 30,
+                xf: Affine::translate((50.0, 60.0)),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            })),
+        );
+        im.id = d.alloc_id();
+        d.insert(Some(sub_id), 0, im).unwrap();
+        render(&d, false).pixel(65, 75)
+    };
+    // 50% target: red halfway to white (~128).
+    let [r, g, b, _] = check((false, 50), (true, 50));
+    assert!(r == 255 && (120..=135).contains(&g) && g == b, "image(50) > template(50): {r} {g} {b}");
+    let [r, g, b, _] = check((true, 50), (false, 50));
+    assert!(r == 255 && (120..=135).contains(&g) && g == b, "template(50) > image(50): {r} {g} {b}");
+    let [r, g, b, _] = check((true, 50), (false, 80));
+    assert!(r == 255 && (120..=135).contains(&g) && g == b, "template(50) > image(80): {r} {g} {b}");
+    // 20% target: red a fifth of its strength (~204).
+    let [r, g, b, _] = check((false, 20), (true, 50));
+    assert!(r == 255 && (198..=212).contains(&g) && g == b, "image(20) > template(50): {r} {g} {b}");
+    let [r, g, b, _] = check((true, 50), (false, 20));
+    assert!(r == 255 && (198..=212).contains(&g) && g == b, "template(50) > image(20): {r} {g} {b}");
+}
+
+/// A template layer's dimming group preserves blend modes against the art below it, and leaves
+/// output unchanged at 100%.
+#[test]
+fn template_layer_preserves_inner_blend_mode() {
+    let mut d = Document::new(100.0, 100.0);
+    let bg = d.layers[0].id;
+    let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let bg_sq = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), red);
+    d.insert(Some(bg), 0, bg_sq).unwrap();
+    let tpl = d.add_layer(Some("Template"));
+    if let NodeKind::Layer { template, dim_images, .. } = &mut d.node_mut(tpl).unwrap().kind {
+        (*template, *dim_images) = (true, Some(50));
+    }
+    let blue = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+    let mut sq = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 50.0)), blue);
+    sq.blend = vectorcraft_color::BlendMode::Multiply;
+    d.insert(Some(tpl), 0, sq).unwrap();
+    // Red (255,0,0) multiplied by Blue (0,0,255) is Black (0,0,0); blended at 50% over Red is (~128,0,0).
+    let [r, g, b, _] = render(&d, false).pixel(30, 30);
+    assert!((120..=135).contains(&r) && g <= 5 && b <= 5, "multiply through template group: {r} {g} {b}");
+}
+
 /// In Outline view a template layer still draws in Preview, dimmed, so its picture can be traced;
 /// the layer above it draws in outline (#1486).
 #[test]

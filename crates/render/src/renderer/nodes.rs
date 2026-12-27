@@ -1001,8 +1001,13 @@ impl Renderer {
                     let base = outer.unwrap_or(1.0);
                     let eff = base.min(dim);
                     self.template_dim = Some(eff);
-                    let comp = Composite { opacity: if base > 0.0 { eff / base } else { 0.0 }, ..Default::default() };
-                    self.group(ctx, f, comp, &mut |r, c, fr| r.draw_layer_node(c, fr, n));
+                    if base > 0.0 && eff >= base {
+                        self.draw_layer_node(ctx, f, n);
+                    } else {
+                        let blends = self.blends_through(f.symbols, n);
+                        let comp = Composite { opacity: if base > 0.0 { eff / base } else { 0.0 }, blends, ..Default::default() };
+                        self.group(ctx, f, comp, &mut |r, c, fr| r.draw_layer_node(c, fr, n));
+                    }
                     self.template_dim = outer;
                     return;
                 }
@@ -1033,6 +1038,18 @@ impl Renderer {
             return;
         }
         self.draw_layer_node(ctx, f, n);
+    }
+
+    /// The white fade still to apply to images inside the current Layer Options, after any
+    /// enclosing template group's opacity has already dimmed the whole layer.
+    pub(crate) fn image_fade(&self) -> Option<f32> {
+        let img = self.dim_images?;
+        let fade = match self.template_dim {
+            Some(tpl) if img < tpl && tpl > 0.0 => img / tpl,
+            Some(_) => 1.0,
+            None => img,
+        };
+        (fade < 1.0).then_some(fade)
     }
 
     /// [`Self::draw_node`] after culling and Layer Options.

@@ -314,7 +314,7 @@ impl Renderer {
             }
             ctx.reset_paint_transform();
             // A dimmed layer's images: white over them, so they show at that opacity on paper.
-            if let Some(dim) = self.dim_images.filter(|d| *d < 1.0 && !outline) {
+            if let Some(dim) = self.image_fade().filter(|_| !outline) {
                 ctx.set_paint(f.ink.fixed([255, 255, 255, ((1.0 - dim) * 255.0).round() as u8]));
                 match area {
                     Some((bp, rule)) => {
