@@ -3414,6 +3414,39 @@ impl Writer<'_> {
         self.line("</g>");
     }
 
+    /// The image `im` of `n`, which isn't distorted.
+    fn image_node(&mut self, n: &Node, im: &vectorcraft_doc::ImageObject) {
+        let shown = self.doc.shown_image(n, im);
+        let im = &*shown;
+        if let Some(Paint::Solid { color, swatch, .. }) = n.extras().colorize.as_deref()
+            && let Some(blob) = self.doc.image_blob(im)
+            && blob.gray_source().is_some()
+        {
+            self.colorized_image(n, im, *color, swatch.as_deref(), blob);
+            return;
+        }
+        if matches!(n.extras().colorize.as_deref(), Some(Paint::Solid { .. })) && self.doc.image_blob(im).is_none_or(|b| b.bytes.is_empty()) {
+            // Missing pixels cannot show the original file in place of a colorized image.
+            self.warn(UNDECODED);
+            return;
+        }
+        let id = self.id_attr(n);
+        let m = self.matrix(self.xf * im.xf);
+        let mut props = css::transparency(n);
+        if n.extras().pixelated {
+            props.push(("image-rendering", "pixelated".into()));
+        }
+        let a = self.attrs(&props);
+        // A CMYK document draws every image's inks through its own profile.
+        let embedded = n.extras().embedded_profile && self.doc.color_mode != vectorcraft_doc::ColorMode::Cmyk;
+        let Some(ImageTag { name, size, aspect, href }) = self.placed_image_tag(im, embedded) else {
+            // The image has neither pixels nor a file to name.
+            self.warn(UNDECODED);
+            return;
+        };
+        self.line(&format!("<{name}{id}{size} transform=\"{m}\"{aspect}{a} xlink:href=\"{href}\"/>"));
+    }
+
     pub(super) fn node_body(&mut self, n: &Node) {
         let isolated = std::mem::take(&mut self.wrapped);
         // Hidden layers and objects are left out, unless the options keep them (hidden). Template
@@ -3556,37 +3589,7 @@ impl Writer<'_> {
                 self.shape(n, &d.join(" "), None, &paths, *rule, export_shape_bounds(n));
             }
             NodeKind::Text(t) => self.text_node(n, t),
-            NodeKind::Image(im) if !n.is_distorted_image() => {
-                let shown = self.doc.shown_image(n, im);
-                let im = &*shown;
-                if let Some(Paint::Solid { color, swatch, .. }) = n.extras().colorize.as_deref()
-                    && let Some(blob) = self.doc.image_blob(im)
-                    && blob.gray_source().is_some()
-                {
-                    self.colorized_image(n, im, *color, swatch.as_deref(), blob);
-                    return;
-                }
-                if matches!(n.extras().colorize.as_deref(), Some(Paint::Solid { .. })) && self.doc.image_blob(im).is_none_or(|b| b.bytes.is_empty()) {
-                    // Missing pixels cannot show the original file in place of a colorized image.
-                    self.warn(UNDECODED);
-                    return;
-                }
-                let id = self.id_attr(n);
-                let m = self.matrix(self.xf * im.xf);
-                let mut props = css::transparency(n);
-                if n.extras().pixelated {
-                    props.push(("image-rendering", "pixelated".into()));
-                }
-                let a = self.attrs(&props);
-                // A CMYK document draws every image's inks through its own profile.
-                let embedded = n.extras().embedded_profile && self.doc.color_mode != vectorcraft_doc::ColorMode::Cmyk;
-                let Some(ImageTag { name, size, aspect, href }) = self.placed_image_tag(im, embedded) else {
-                    // The image has neither pixels nor a file to name.
-                    self.warn(UNDECODED);
-                    return;
-                };
-                self.line(&format!("<{name}{id}{size} transform=\"{m}\"{aspect}{a} xlink:href=\"{href}\"/>"));
-            }
+            NodeKind::Image(im) if !n.is_distorted_image() => self.image_node(n, im),
             NodeKind::SymbolInstance { symbol, xf } => {
                 let doc = self.doc;
                 // The instances nested in an inline graphic's art are ordinary instances again.

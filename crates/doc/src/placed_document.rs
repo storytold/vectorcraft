@@ -5460,9 +5460,11 @@ pub(crate) mod tests {
             let _access = ReadAccess::some_files();
             GUARDED.set(true);
             assert_ne!(read_access(), outside);
+            // test-lint: allow thread-limit the test is that `GUARDED` holds on the other thread too
             assert_eq!(there(), (read_access(), true));
             GUARDED.set(false);
         }
+        // test-lint: allow thread-limit the test is that the other thread follows `GUARDED` here
         assert_eq!(there(), (outside, false));
     }
 

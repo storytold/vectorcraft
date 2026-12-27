@@ -2737,6 +2737,7 @@ fn an_envelope_bends_type_without_the_crop_marks_of_its_unpainted_frame() {
             crate::expanded_live_group(Some(&d), envelope)
         };
         let mut boxes = vec![];
+        // test-lint: allow unpainted-bounds the letters that clip have no paint, and their places count too
         art.walk(&mut |n| boxes.extend(n.path_data().and_then(|path| path.bounds())));
         boxes
     }

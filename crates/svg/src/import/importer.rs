@@ -81,6 +81,16 @@ impl Importer {
         }
     }
 
+    /// Warn of what the images and the files of the SVG leave out, and of its `unread` colors.
+    pub(super) fn note_files(&mut self, unread: super::colors::Unread) {
+        if self.files.nested_text() {
+            self.warn("text inside an SVG image isn't imported".into());
+        }
+        for note in self.files.left_out().into_iter().chain(self.files.unread_colors(unread)) {
+            self.warn(note);
+        }
+    }
+
     /// The one node of `art` when it only wraps art: an id-less group that leaves it as it is (but
     /// for a transform) and isn't a text.
     pub(super) fn wrapper<'g>(&self, art: &'g [usvg::Node]) -> Option<&'g usvg::Group> {
