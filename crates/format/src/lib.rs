@@ -70,7 +70,7 @@ use vectorcraft_doc::{Document, ImageBlob};
 pub use atomic::sync_parent;
 #[cfg(not(target_arch = "wasm32"))]
 pub use atomic::{
-    OverwriteError, keep_permissions, name_taken, overwrite_cut_short, put_in_place, read_only_location, sync_file, write_atomic,
+    OverwriteError, keep_permissions, name_taken, overwrite_cut_short, parent_flushed, put_in_place, read_only_location, sync_file, write_atomic,
     write_atomic_checked, write_atomic_with, write_new_checked, write_new_with,
 };
 use craft_gzip::Gz;

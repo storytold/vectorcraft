@@ -403,7 +403,7 @@ fn insert_finished(
         let mut n = Node::new(id, kind);
         look.apply(d, &mut n);
         if align {
-            super::object::align_new_object(d, &mut n);
+            look.align(d, &mut n);
         }
         n.name = name;
         n.bbox_angle = bbox_angle;
@@ -1174,7 +1174,7 @@ fn grid_group(s: &mut Session, label: &str, (paths, bbox_angle): (Vec<PathData>,
                         Node::path(d.alloc_id(), pd, Appearance::default())
                     };
                     look.apply(d, &mut n);
-                    super::object::align_new_object(d, &mut n);
+                    look.align(d, &mut n);
                     n.bbox_angle = bbox_angle;
                     std::sync::Arc::new(n)
                 })

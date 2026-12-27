@@ -646,6 +646,49 @@ pub(super) fn rasterized_fallbacks(d: &Document, node: &Node) -> (PrintedFallbac
     (walk.fallbacks.unwrap_or_default(), walk.raster_inputs.unwrap_or_default())
 }
 
+/// The warnings of an export about the linked files that it draws from their previews, for `d` as
+/// [`super::place::document::full_documents`] prepares it. `all` is what that gave for all the art
+/// of the document: with none, there is nothing to look for. Only the previews in the art of `d`
+/// over `areas` (document space; `None`: the whole of it) and in `extra`, art that the file holds
+/// besides, count, found as [`printed_art`] finds them for Print. `hidden` names the hidden objects
+/// the export writes anyway.
+pub(super) fn drawn_preview_warnings(
+    all: &[String],
+    d: &Document,
+    extra: &[Arc<Node>],
+    areas: Option<&[Rect]>,
+    hidden: HiddenArtwork,
+) -> Vec<String> {
+    drawn_preview_warnings_with_trace_views(all, d, extra, areas, hidden, None)
+}
+
+/// Counts previews in printed art and in the hidden source images the trace views draw.
+pub(super) fn drawn_preview_warnings_with_trace_views(
+    all: &[String],
+    d: &Document,
+    extra: &[Arc<Node>],
+    areas: Option<&[Rect]>,
+    hidden: HiddenArtwork,
+    trace_options: Option<&vectorcraft_render::RenderOptions>,
+) -> Vec<String> {
+    if all.is_empty() {
+        return vec![];
+    }
+    let d = d.without_edit_modes();
+    let d = d.with_open_fills_hidden();
+    let _reads = d.nest_placed_reads();
+    let scoped = vectorcraft_brush::with_placed_brushes(&d);
+    let mounted = scoped.with_placed_art();
+    let mut walk = Printed::new(&mounted);
+    walk.fallbacks = Some(PrintedFallbacks::default());
+    walk.hidden = hidden;
+    walk.trace_options = trace_options;
+    let areas = areas.map(PrintAreas::Sheet);
+    walk.children(&mounted.layers, areas.as_ref());
+    walk.children(extra, areas.as_ref());
+    super::print::fallback_warnings(&walk.fallbacks.unwrap_or_default())
+}
+
 /// The warning of an export that draws `layers` of `d` over `areas` (document space; `None`: the
 /// whole of them) about the area type and type on a path that it draws and whose text doesn't fit,
 /// found as [`printed_art`] finds them for Print: visible objects of the document that aren't on
@@ -871,6 +914,7 @@ struct Printed<'a> {
     /// Whether the object walked next is in the art of an object whose 3D effect draws the strokes in
     /// that art without their brushes ([`vectorcraft_render::solid_hides_brushes`]).
     in_solid: bool,
+    trace_options: Option<&'a vectorcraft_render::RenderOptions>,
 }
 
 /// Intersect a query with the sheet, clip bounds and lower knockout art only as needed. Each
@@ -1079,6 +1123,7 @@ impl<'a> Printed<'a> {
             owner: None,
             hidden: HiddenArtwork::Omitted,
             in_solid: false,
+            trace_options: None,
         }
     }
 
@@ -1386,12 +1431,18 @@ impl<'a> Printed<'a> {
                 let offset = print_move(n);
                 self.enter_drawn(n, moved, offset);
                 self.enter_container(n, offset, children, *clip);
+                let shifted = translated_areas(areas, offset);
+                let areas = shifted.as_ref().or(areas);
+                // Exports crop the members of a painted group one by one unless an image holds them all.
+                let crop_members = self.makes_image.is_some() && self.own && !self.in_effect;
+                let whole = moved && (offset.is_none() || (own_paint && !crop_members));
+                if let Some(source) = self.trace_options.and_then(|opts| opts.trace_view_source(n)).filter(|source| !source.visible) {
+                    self.node_contents(source, if whole { None } else { areas }, true);
+                }
                 // A hidden clipping path still clips, with its type's glyph outlines.
                 let mask = n.clipping_path().filter(|_| *clip);
                 let hidden_clip = mask.filter(|c| !c.visible && self.hidden != HiddenArtwork::Included);
-                // Exports crop the members of a painted group one by one unless an image holds them all.
-                let crop_members = self.makes_image.is_some() && self.own && !self.in_effect;
-                if moved && (offset.is_none() || (own_paint && !crop_members)) {
+                if whole {
                     match (hidden_clip, mask) {
                         (Some(c), _) => self.clip_fonts(c),
                         (None, Some(c)) => self.template_clip_fonts(c, false, None),
@@ -1400,8 +1451,6 @@ impl<'a> Printed<'a> {
                     self.children(children, None);
                     return;
                 }
-                let shifted = translated_areas(areas, offset);
-                let areas = shifted.as_ref().or(areas);
                 // The measured bounds include the move. Bring them back to child coordinates
                 // so the clip is intersected before the query is translated to its parent.
                 let clipped = bounds.filter(|_| *clip).map(|bounds| PrintAreas::Clip(bounds + -offset.unwrap_or(Vec2::ZERO), areas));
