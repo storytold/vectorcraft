@@ -3915,11 +3915,18 @@ or a view state that is off), print state and lock, nested as sublayers the way 
 keeps how it looks, with sublayers between the art of their layer; when no order of the shown layers does that, or there are too many objects
 to compare, they stay as marked and the import warns with the names of the layers. Hidden layers alone cause no new order and no warning:
 their art keeps its order only where the shown layers and the limit on comparisons allow it, so it can be stacked in another order than in
-the file once such a layer is shown. Art that is off comes in as a hidden layer. A clip around the art of several layers
-comes in as a clip group on each of them, or as one path where the art on a layer is one gradient that fills the clip. It stays one clip
-group on one layer in a transparency group that is see-through, blended, masked or a knockout group. Past a limit on the copies of clips,
-the shown art shares one clip group, or, when there is room for one more, one for its art that prints and one for its art that doesn't; the
-hidden art opens on its layers without that clip, and the import warns. When the layers cannot keep that art
+the file once such a layer is shown. Art that is off comes in as a hidden layer. Art that shows or prints while its group is
+listed under one that is off, or that doesn't print, comes in on a layer of that group outside the other one's layer.
+Art that a group draws inside content that doesn't print comes in on a layer of that group that doesn't print.
+Where the file's layer order already lists that group under a visible layer that doesn't print, it comes in on the group's own sublayer there,
+which the layer round it keeps out of prints.
+A clip around the art of several layers comes in as a clip group on each of them for each run of objects drawn on it. A gradient
+that fills the whole clip comes in as one path in the clip's shape. In a transparency group that is see-through, blended, masked or
+a knockout group, the clipped art stays together on one layer. A rectangular clip that cuts nothing off is left out. When a file
+needs too many copies of its clips, or too long ones, the import warns: the art that shows can then share one clip group on one
+layer, or, when there is room for one more, have one for its art that prints and one for its art that doesn't, and other art, such as that of
+hidden layers, can come in without the clip.
+When the layers cannot keep that art
 hidden and the other art showing, for example when a visible layer's group draws inside art that is off or a transparency
 group holds both, the art that is off is left out and the import warns
 that the art of hidden layers was left out. A transparency group that

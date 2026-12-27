@@ -346,12 +346,16 @@ fn art_outside_the_groups_beside_a_layer_that_does_not_print_prints() {
 }
 
 /// A layer that prints, nested in one that doesn't, doesn't print either: art outside the layers
-/// doesn't go to it.
+/// doesn't go to it. The art of the sublayer is inside the content of the layer round it, which keeps it
+/// there: on its own it would print, on a layer outside that one.
 #[test]
 fn art_outside_the_groups_beside_a_sublayer_of_a_layer_that_does_not_print_prints() {
     let (objs, catalog, [a, b]) = groups(1, "");
     let catalog = catalog.replace(&format!("/Order [{a} 0 R {b} 0 R]"), &format!("/Order [{b} 0 R [{a} 0 R]]"));
-    let page = PdfPage { resources: format!("/Properties << /MC1 {a} 0 R >>"), ..PdfPage::new(100.0, 100.0, &format!("q {CLIP} {NOTE} {ONE} Q")) };
+    let page = PdfPage {
+        resources: format!("/Properties << /MC1 {a} 0 R /MC2 {b} 0 R >>"),
+        ..PdfPage::new(100.0, 100.0, &format!("q {CLIP} /OC /MC2 BDC {NOTE} EMC {ONE} Q"))
+    };
     let d = import(&pdf_with_catalog(&[page], &[&objs[0], &objs[1]], &catalog, None)).unwrap();
     let parent = d.layers.iter().find(|l| l.name.as_deref() == Some("Hidden")).unwrap();
     assert!(parent.children().unwrap().iter().any(|l| l.name.as_deref() == Some("Shapes") && printable(l)), "{parent:?}");
