@@ -23,6 +23,7 @@ const LOSSES: &[&str] = &[
     ": textPath has no usable path",
     "unicode-bidi",
     "the rest show their text without the properties the <use> passes on",
+    "doesn't take the properties the <use> passes on",
     "scaled more in one direction than in the other came in with one width",
     "the style sheet is too large to match against every element",
     "CSS rules that select by an attribute with a variable may not apply",
