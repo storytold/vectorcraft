@@ -2035,12 +2035,12 @@ fn extra_samples_tiff_pixels(bytes: &[u8], rgb: impl Fn([f32; 4]) -> [f32; 3], k
 /// Why a TIFF compressed with CCITT Group 3 wasn't read ([`group3_tiff_rgba`]).
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum Group3Error {
-    /// Its pixels would take more than [`crate::raster_allowance`] as RGBA, or than the free memory.
+    /// Its pixels would take more than [`crate::MAX_RASTER_ALLOC`] as RGBA, or than the free memory.
     #[error("an image of {w} × {h} pixels is too large to draw")]
     TooLarge { w: u32, h: u32 },
     /// A strip or tile ends before its last row or can't be decoded (it holds a code the decoder
     /// doesn't read, such as T.4's uncompressed mode, or a row of the wrong width), or a tile is
-    /// larger than [`crate::raster_allowance`] allows as RGBA, or is wider than
+    /// larger than [`crate::MAX_RASTER_ALLOC`] allows as RGBA, or is wider than
     /// [`craft_stream_codecs::MAX_CCITT_COLUMNS`].
     #[error("could not decode image: {}", damage(*.0))]
     Damaged(craft_stream_codecs::CcittErrorKind),
@@ -2065,7 +2065,7 @@ fn damage(kind: craft_stream_codecs::CcittErrorKind) -> &'static str {
 /// runs are 1 bits, as libtiff writes them, and PhotometricInterpretation 0 shows 0 bits as white
 /// and 1 shows them as black. FillOrder 2 (each byte's lowest bit first) is read too. Together, the
 /// strips and tiles are read from at most as many bytes as the file has. `None` for other images;
-/// an error when the pixels would take more than [`crate::raster_allowance`] or than the free
+/// an error when the pixels would take more than [`crate::MAX_RASTER_ALLOC`] or than the free
 /// memory as RGBA, a tile is larger than that allowance, or a strip or tile can't be decoded or
 /// ends before its last row.
 pub fn group3_tiff_rgba(bytes: &[u8]) -> Option<Result<image::RgbaImage, Group3Error>> {
@@ -2083,8 +2083,7 @@ pub fn group3_tiff_rgba(bytes: &[u8]) -> Option<Result<image::RgbaImage, Group3E
         Some(1) => 0,
         _ => return None,
     };
-    let most = crate::raster_allowance(bytes) / 4;
-    if u64::from(w) * u64::from(h) > most {
+    if u64::from(w) * u64::from(h) > crate::MAX_RASTER_ALLOC / 4 {
         return Some(Err(Group3Error::TooLarge { w, h }));
     }
     let t4_options = d.find_tag_unsigned::<u32>(Tag::Unknown(292)).ok().flatten().unwrap_or(0);
@@ -2103,7 +2102,7 @@ pub fn group3_tiff_rgba(bytes: &[u8]) -> Option<Result<image::RgbaImage, Group3E
     };
     let damaged = |e: DecodeError| Some(Err(Group3Error::Damaged(e)));
     // A tile is held to the allowance the image is held to; a strip is no larger than the image.
-    if u64::from(cw) * u64::from(ch) > most {
+    if u64::from(cw) * u64::from(ch) > crate::MAX_RASTER_ALLOC / 4 {
         return damaged(DecodeError::Overflow);
     }
     let offsets = d.find_tag_unsigned_vec::<u64>(offsets).ok().flatten().unwrap_or_default();
