@@ -551,6 +551,8 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                         ])
                         .collect(),
                 ),
+                c("Fit Text to Path", "type.fitTextToPath"),
+                c("Break Path Text Apart", "type.breakPathText"),
                 c("Dynamic Text", "type.dynamicText"),
                 sub(
                     "Dynamic Text Presets",
@@ -829,6 +831,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
             window_items.extend([
                 c("Control", "window.control"),
                 c("Document Bar", "window.documentBar"),
+                c("Status Bar", "window.statusBar"),
                 c("Help Bar", "window.helpBar"),
                 c("Contextual Task Bar", "window.taskBar"),
                 c("Quick Pen Toolbar", "window.quickPenToolbar"),

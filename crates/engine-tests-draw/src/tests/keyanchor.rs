@@ -719,6 +719,17 @@ fn smooth_keeps_the_key_on_the_surviving_coincident_turn() {
 }
 
 #[test]
+fn smooth_keeps_the_key_on_a_closed_hairpin_turn() {
+    let mut s = session();
+    // Closed path with a hairpin turn at anchor 2 (40, 0) where segments 1->2 and 2->3 turn back 180 deg,
+    // plus collinear midpoints so smoothing modifies the path.
+    let id = keyed(&mut s, "M0 0 L20 0 L40 0 L20 0 L10 30 L0 15 Z", json!([[0, 2], [0, 4]]), [0, 2]);
+    s.execute("object.path.smooth", &json!({"ids": [id.0], "level": 50})).unwrap();
+    assert_eq!(key_at(&s), Some((40.0, 0.0)));
+    assert!(key_anchor(&s).is_some());
+}
+
+#[test]
 fn simplify_keeps_the_key_on_the_restored_closed_path_start() {
     let mut s = session();
     let id = keyed(&mut s, "M50 0 L75 0 L100 0 L100 100 L0 100 L0 0 L25 0 Z", json!([[0, 0], [0, 2]]), [0, 0]);

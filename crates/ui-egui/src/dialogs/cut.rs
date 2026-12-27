@@ -853,7 +853,7 @@ fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFiel
         // now are the ones written: the panel and the question can answer after another document,
         // or another selection, is active, or after that document has closed.
         let st = app.session.active().ok_or("no document")?;
-        let (uid, source) = (st.uid, fileio::lossy_source(st, &p));
+        let source = fileio::lossy_source(st, &p);
         let at = app.session.journal.len();
         let mut reply = app.session.execute("cut.export", &p).map_err(|e| e.to_string())?;
         // The cutter language comes from the job settings. The picked file's extension does not select it.
@@ -877,7 +877,7 @@ fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFiel
             };
             let (later, path) = ((bytes.clone(), reply.clone(), recorded.clone()), picked.clone());
             let then: crate::dialogs::confirm::Then = Box::new(move |app| write(app, path, later, None));
-            if let Some(asked) = io::save::ask_before_losing_then(app, uid, source.as_ref(), &picked, then) {
+            if let Some(asked) = io::save::ask_before_losing_then(app, source.as_ref(), &picked, then) {
                 return Ok(asked);
             }
             write(app, picked, (bytes, reply, recorded), source)

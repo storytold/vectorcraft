@@ -6,8 +6,29 @@ use craft::automation::{ControlRequest, Reply};
 
 use super::handle;
 use crate::{Services, VectorcraftApp};
+use vectorcraft_ui_dialogs::control::testing::{leave_out_unreadable_params, unreadable_absolute};
 
 include!("../tests/support/control/tests.rs");
+
+/// A person can give a layer or a document any name, also the one that a request for a hidden control asks for instead.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_control_that_is_not_there_has_a_name_and_an_id_that_nothing_else_has() {
+    let first = super::NoSuchControl::beside(&[], "");
+    let taken = [format!("Layer {}", first.name.to_uppercase()), first.id.clone()];
+    let second = super::NoSuchControl::beside(&taken, "");
+    assert!(second.name != first.name && second.id != first.id);
+    let request = json!({"name": "Lake 1", "within": second.name}).to_string();
+    let mut third = super::NoSuchControl::beside(&taken, &request);
+    assert!(third.name != first.name && third.name != second.name, "{}", third.name);
+
+    let mut target = json!({"name": "Lake \"1\"", "within": second.name});
+    let asked = third.replace_in(&mut target);
+    assert_eq!((asked.as_str(), &target["name"]), ("Lake \"1\"", &json!(third.name)));
+    third.name = "none".into();
+    let Reply::Done(answer) = third.named_again(Reply::Done(json!({"error": "no `none`, no \"none\""})), &asked) else { panic!("an answer") };
+    assert_eq!(answer["error"], "no `Lake \"1\"`, no \"Lake \\\"1\\\"\"");
+}
 
 /// A reply hides a hidden library's id and path at every occurrence, in an error that wraps them in
 /// spaces, brackets or quotes, follows them with more path text, or quotes the path with `{:?}`.
@@ -294,19 +315,19 @@ fn an_absolute_path_outside_the_read_root_is_unreadable() {
     let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&base.join("in")], &[]).unwrap();
     let inside = base.join("in").join("a.svg").to_string_lossy().into_owned();
     vectorcraft_engine::file_access::confine(roots.as_ref(), || {
-        assert!(super::unreadable_absolute("/outside/root/x"));
-        assert!(super::unreadable_absolute("file:///outside/root/x"));
-        assert!(super::unreadable_absolute("FILE:///outside/root/x"));
-        assert!(super::unreadable_absolute("file://other-host/share/x"));
+        assert!(unreadable_absolute("/outside/root/x"));
+        assert!(unreadable_absolute("file:///outside/root/x"));
+        assert!(unreadable_absolute("FILE:///outside/root/x"));
+        assert!(unreadable_absolute("file://other-host/share/x"));
         let url = if inside.starts_with('/') { format!("File://{inside}") } else { format!("File:///{}", inside.replace('\\', "/")) };
-        assert!(!super::unreadable_absolute(&url), "{url}");
+        assert!(!unreadable_absolute(&url), "{url}");
         assert!(super::readable_value(&url), "{url}");
         let escaped = url.replacen("/in/a.svg", "/%69n/a.svg", 1);
-        assert!(!super::unreadable_absolute(&escaped) && super::readable_value(&escaped), "{escaped}");
-        assert!(super::unreadable_absolute("file:///outside%2Froot/x"));
-        assert!(!super::unreadable_absolute(""));
-        assert!(!super::unreadable_absolute("keep"));
-        assert!(!super::unreadable_absolute(&inside));
+        assert!(!unreadable_absolute(&escaped) && super::readable_value(&escaped), "{escaped}");
+        assert!(unreadable_absolute("file:///outside%2Froot/x"));
+        assert!(!unreadable_absolute(""));
+        assert!(!unreadable_absolute("keep"));
+        assert!(!unreadable_absolute(&inside));
     });
 }
 
@@ -323,7 +344,7 @@ fn a_spaced_absolute_path_outside_the_read_root_is_left_out() {
         assert!(super::unreadable_path_like(" /outside/root/x"));
         assert!(super::unreadable_path_like("\tfile:///outside/root/x "));
         assert!(!super::unreadable_path_like(&inside), "{inside}");
-        super::leave_out_unreadable_params(params.as_object_mut().unwrap(), vectorcraft_engine::cmd::ParamsPlace::top(None));
+        leave_out_unreadable_params(params.as_object_mut().unwrap(), vectorcraft_engine::cmd::ParamsPlace::top(None));
     });
     assert_eq!(params, json!({"keep": inside, "list": []}));
 }
@@ -350,11 +371,11 @@ fn an_empty_path_param_stays_under_a_read_root() {
 /// it.
 #[test]
 fn a_url_naming_another_host_stays_without_a_read_root() {
-    assert!(!super::unreadable_absolute("file://host/share/a.svg"));
+    assert!(!unreadable_absolute("file://host/share/a.svg"));
     assert!(super::readable_value("file://host/share/a.svg"));
     let mut params = json!({"path": "file://host/share/a.svg", "list": ["file://host/share/b.svg"]});
     let fields = params.as_object_mut().unwrap();
-    super::leave_out_unreadable_params(fields, vectorcraft_engine::cmd::ParamsPlace::top(None));
+    leave_out_unreadable_params(fields, vectorcraft_engine::cmd::ParamsPlace::top(None));
     assert_eq!(params, json!({"path": "file://host/share/a.svg", "list": ["file://host/share/b.svg"]}));
 }
 
@@ -384,7 +405,7 @@ fn recorded_steps_filter_only_unreadable_locations() {
             .iter()
             .map(|(id, params)| {
                 let mut params = params.clone();
-                super::leave_out_unreadable_params(params.as_object_mut().unwrap(), ParamsPlace::of(id));
+                leave_out_unreadable_params(params.as_object_mut().unwrap(), ParamsPlace::of(id));
                 params
             })
             .collect()
@@ -744,7 +765,7 @@ fn another_platforms_absolute_path_is_unreadable() {
     let path = r"C:\Users\someone\private.svg";
     let mut sent = Vec::new();
     vectorcraft_engine::file_access::confine(roots.as_ref(), || {
-        assert!(!super::readable(path) && super::unreadable_absolute(path));
+        assert!(!super::readable(path) && unreadable_absolute(path));
         super::sent_paths(&json!({"list": [path]}), &mut sent);
     });
     assert_eq!(sent, [(format!("loaded/{path}"), "loaded/private.svg".to_string())]);

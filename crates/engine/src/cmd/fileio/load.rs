@@ -3470,6 +3470,8 @@ fn finish_type(
     // be named like this one's fonts.
     crate::cmd::compositefonts::filter_loaded(&mut loaded.doc);
     let _composites = db.lend_document_composite_fonts(&loaded.doc.composite_fonts);
+    let reads_lines = use_fonts && matches!(loaded.format.id, "cdr" | "cdt");
+    let line_heights = if reads_lines { line_heights(&loaded.doc) } else { Default::default() };
     let fonts = use_fonts.then(|| crate::cmd::documentfonts::load(&loaded.doc, path)).flatten();
     vectorcraft_doc::cancel::check()?;
     let fonts_loaded = fonts.as_ref().is_some_and(|(held, _, _)| held.is_some());
@@ -3478,6 +3480,7 @@ fn finish_type(
         if loaded.format.id == "freehand" {
             seat_shapes(&mut loaded.doc);
         }
+        fit_leading(&mut loaded.doc, line_heights);
     }
     redraw_dimensions(&mut loaded.doc);
     let notes = Session::refresh_text_bounds_after_font_load(&mut loaded.doc, fonts_loaded);
@@ -3491,6 +3494,59 @@ fn seat_shapes(doc: &mut Document) {
     for tree in crate::session::text_trees_mut(doc) {
         crate::session::each_text_where(tree, &mut |text| text.runs.iter().any(|run| run.inline.is_some()), &mut |text| {
             text.runs.iter_mut().for_each(super::seat_shape);
+        });
+    }
+}
+
+/// The family and style name of a font.
+type FontName = (String, String);
+
+/// The font of `run`, when the run has a leading of its own.
+fn font_with_leading(run: &TextRun) -> Option<FontName> {
+    run.style.leading.map(|_| (run.style.font_family.clone(), run.style.font_style.clone()))
+}
+
+/// The line heights, as fractions of the size, of the fonts of the type in `doc` with a leading of its
+/// own, in the fonts available now. A `.cdr` drawing gives its leading in line heights.
+fn line_heights(doc: &Document) -> HashMap<FontName, f64> {
+    let mut heights = HashMap::new();
+    for tree in crate::session::text_trees(doc) {
+        // Picks nothing, so that every type object is looked at.
+        crate::session::has_text_where(tree, &mut |text| {
+            for run in &text.runs {
+                if let Some(font) = font_with_leading(run) {
+                    heights.entry(font).or_insert_with(|| super::cdr::line_height(&run.style));
+                }
+            }
+            false
+        });
+    }
+    heights
+}
+
+/// Fit the leading of the type in `doc` to its fonts after some were loaded: `before` holds the
+/// line heights the leading was made with.
+fn fit_leading(doc: &mut Document, before: HashMap<FontName, f64>) {
+    let ratios: HashMap<FontName, f64> = before
+        .into_iter()
+        .filter_map(|(font, before)| {
+            let style = CharStyle { font_family: font.0.clone(), font_style: font.1.clone(), ..CharStyle::default() };
+            let ratio = super::cdr::line_height(&style) / before;
+            (ratio != 1.0).then_some((font, ratio))
+        })
+        .collect();
+    if ratios.is_empty() {
+        return;
+    }
+    let ratio_of = |run: &TextRun| ratios.get(&font_with_leading(run)?).copied();
+    for tree in crate::session::text_trees_mut(doc) {
+        crate::session::each_text_where(tree, &mut |text| text.runs.iter().any(|run| ratio_of(run).is_some()), &mut |text| {
+            for run in &mut text.runs {
+                if let (Some(ratio), Some(leading)) = (ratio_of(run), &mut run.style.leading) {
+                    *leading *= ratio;
+                }
+            }
+            text.keep_type_values_in_range();
         });
     }
 }
@@ -3850,7 +3906,8 @@ pub fn lossy_source(st: &crate::DocState, p: &Value) -> Option<LossySource> {
 }
 
 /// What writing the file `target` would lose for good, for a [`lossy_source`] taken earlier: the
-/// losses of `target` when it is one of its files. Checks a write after the document may have closed.
+/// losses of `target` when it is one of its files or lies in a folder that is one of them. Checks a
+/// write after the document may have closed.
 pub fn source_overwrite_losses<'a>(source: &'a LossySource, target: &str) -> Option<&'a [String]> {
     source.losses(target)
 }
@@ -3865,9 +3922,9 @@ pub(crate) fn check_files_not_lossy_overwrite<'a>(source: &LossySource, targets:
 }
 
 /// What writing the file `target` for document `st` would lose for good: the notes of what reading
-/// it left out when `target` is a file `st` was read from, unless `p` has `acknowledgeLoss: true`
-/// or a list with that file. The UI asks before such a write and repeats it with `acknowledgeLoss`
-/// ([`check_not_lossy_overwrite`]).
+/// it left out when `target` is a file `st` was read from, or lies in a folder it was read from,
+/// unless `p` has `acknowledgeLoss: true` or a list with that file. The UI asks before such a write
+/// and repeats it with `acknowledgeLoss` ([`check_not_lossy_overwrite`]).
 pub fn overwrite_losses<'a>(st: &'a crate::DocState, target: &str, p: &Value) -> Option<&'a [String]> {
     if bool_or(p, "acknowledgeLoss", false) { None } else { document_losses(st, target, p) }
 }
@@ -3941,6 +3998,16 @@ impl<'a> ResolvedFile<'a> {
         }
     }
 
+    /// Does it lie in the folder `folder`, or can it be another name (a hard link) of a file there? A
+    /// UFO font is read from a folder.
+    pub(super) fn is_inside(&self, folder: &str) -> bool {
+        let Some((real, folder)) = self.real().zip(real_file(folder.as_ref())) else { return false };
+        if real == folder {
+            return false;
+        }
+        real.starts_with(&folder) || file_identity(real).is_some_and(|(id, names)| names > 1 && folder_has_file(&folder, id) != Some(false))
+    }
+
     /// Is `other` still a canonical name for this file?
     pub(super) fn is_canonical(&self, other: &str) -> bool {
         let other = std::path::Path::new(other);
@@ -3998,16 +4065,59 @@ impl KnownFiles {
     }
 
     /// Whether the file `path`, when it is there, is one of them, or of the files that have
-    /// replaced them since at the same paths.
+    /// replaced them since at the same paths, or lies in a folder that is one of them, also by
+    /// another name as far as the folder can be listed.
     pub(crate) fn contains(&self, path: &std::path::Path) -> bool {
         let Some(path) = real_file(path) else { return false };
-        if self.paths.contains(&path) {
+        if path.ancestors().any(|at| self.paths.contains(at)) {
             return true;
         }
         let Some((id, names)) = file_identity(&path) else { return false };
         // Only a file with several names can be one of them by another name.
-        self.ids.contains(&id) || (names > 1 && self.paths.iter().any(|p| file_id(p) == Some(id)))
+        self.ids.contains(&id) || (names > 1 && self.paths.iter().any(|p| file_id(p) == Some(id) || folder_has_file(p, id) == Some(true)))
     }
+}
+
+/// The most files and folders [`folder_has_file`] looks at.
+const MAX_FOLDER_ENTRIES: usize = 200_000;
+
+/// Whether a file in the folder `folder`, at any depth, has the [`file_id`] `id`. `None` when it was
+/// not found and a folder can't be listed or a file can't be compared (as outside the read roots), or
+/// there are more than [`MAX_FOLDER_ENTRIES`]. Links to folders are not followed. No for a file.
+fn folder_has_file(folder: &std::path::Path, id: (u64, u64)) -> Option<bool> {
+    if !folder.is_dir() {
+        return Some(false);
+    }
+    let mut folders = vec![folder.to_path_buf()];
+    let mut seen = 0_usize;
+    let mut whole = true;
+    let readable = |path: &std::path::Path| path.to_str().is_some_and(|path| crate::file_access::check_read(path).is_ok());
+    while let Some(folder) = folders.pop() {
+        let Some(entries) = readable(&folder).then(|| std::fs::read_dir(&folder).ok()).flatten() else {
+            whole = false;
+            continue;
+        };
+        for entry in entries {
+            seen += 1;
+            if seen > MAX_FOLDER_ENTRIES {
+                return None;
+            }
+            let Some((path, kind)) = entry.ok().and_then(|entry| Some((entry.path(), entry.file_type().ok()?))) else {
+                whole = false;
+                continue;
+            };
+            if kind.is_file() {
+                match readable(&path).then(|| file_id(&path)).flatten() {
+                    Some(found) if found == id => return Some(true),
+                    Some(_) => {}
+                    None => whole = false,
+                }
+            } else if kind.is_dir() {
+                folders.push(path);
+            }
+        }
+    }
+    whole.then_some(false)
 }
 
 /// What the names of the file at `path` (hard links) have in common: its device and inode on Unix,
@@ -4077,6 +4187,10 @@ mod document_font_tests {
     fn a_canceled_font_search_is_retried_without_reading_the_links_again() {
         use vectorcraft_doc::cancel::{CancelToken, scope};
 
+        if !crate::tests::in_own_process("cmd::fileio::load::document_font_tests::a_canceled_font_search_is_retried_without_reading_the_links_again")
+        {
+            return;
+        }
         let dir = vectorcraft_testkit::TempDir::new("beside-canceled-search");
         std::fs::create_dir(dir.join("Fonts")).unwrap();
         let family = "Beside Canceled Sans";
@@ -4107,6 +4221,11 @@ mod document_font_tests {
     fn a_composite_font_of_the_document_in_front_is_still_missing_in_the_file_read() {
         use vectorcraft_text::MISSING_FONTS_NOTE;
 
+        if !crate::tests::in_own_process(
+            "cmd::fileio::load::document_font_tests::a_composite_font_of_the_document_in_front_is_still_missing_in_the_file_read",
+        ) {
+            return;
+        }
         let dir = vectorcraft_testkit::TempDir::new("beside-composite-note");
         std::fs::create_dir(dir.join("Fonts")).unwrap();
         let (beside, composite) = ("Beside Noted Sans", "Beside Noted Composite");
@@ -4196,6 +4315,9 @@ mod document_font_tests {
     fn redrawing_dimensions_keeps_the_loaded_fonts_on_retry() {
         use vectorcraft_doc::cancel::{CancelToken, scope};
 
+        if !crate::tests::in_own_process("cmd::fileio::load::document_font_tests::redrawing_dimensions_keeps_the_loaded_fonts_on_retry") {
+            return;
+        }
         let dir = vectorcraft_testkit::TempDir::new("beside-dimension-redraw");
         let folder = dir.join("Fonts");
         std::fs::create_dir(&folder).unwrap();
@@ -4252,6 +4374,9 @@ mod document_font_tests {
 
     #[test]
     fn reading_a_pdf_remeasures_cached_type_when_document_fonts_load() {
+        if !crate::tests::in_own_process("cmd::fileio::load::document_font_tests::reading_a_pdf_remeasures_cached_type_when_document_fonts_load") {
+            return;
+        }
         let dir = vectorcraft_testkit::TempDir::new("beside-pdf-measurement");
         let folder = dir.join("Fonts");
         std::fs::create_dir(&folder).unwrap();

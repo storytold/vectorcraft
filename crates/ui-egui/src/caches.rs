@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::SystemTime;
+pub use vectorcraft_ui_dialogs::caches::ArtboardThumbsCache;
 
 use craft_geom::{BezPath, Point, Vec2};
 use serde_json::Value;
@@ -93,6 +94,10 @@ impl HoverOutlineCache {
 pub struct CanvasCache {
     /// A contour drawn with its first stop in the most recent full canvas frame.
     pub(crate) contour_fallback: bool,
+    /// A contour gradient drawn at a lower resolution than the view's
+    /// ([`vectorcraft_render::FrameStats::contour_reduced`]) in the most recent full canvas frame that
+    /// was not a frame of an interaction, or in one since.
+    pub(crate) contour_reduced: bool,
     pub renderer: vectorcraft_render::Renderer,
     pub texture: Option<egui::TextureHandle>,
     pub key: Option<CacheKey>,
@@ -601,9 +606,6 @@ pub type PrintTilingCache = (((u64, u64), Option<crate::print::PpdStamp>, u64), 
 /// [`CanvasCache::shape_angle`]: the selected live shape's angle, for (document uid, revision, kind
 /// of shape).
 pub type ShapeAngleCache = ((u64, u64, std::mem::Discriminant<vectorcraft_doc::LiveShape>), Option<f64>);
-
-/// [`CanvasCache::artboard_thumbs`]: thumbnails keyed by document UID, revision, and stroke trimming key.
-pub type ArtboardThumbsCache = ((u64, u64, u64), Vec<Option<egui::TextureHandle>>);
 
 /// [`CanvasCache::recently_added`]: the font generation, when it was asked, the families and the
 /// newest install time among them.

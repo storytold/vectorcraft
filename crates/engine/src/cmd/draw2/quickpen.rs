@@ -139,6 +139,7 @@ pub(super) fn quick_pen(s: &mut Session, p: &Value) -> Result<Value> {
     let to = connect(d, p, (id, si))?;
     let out = qp::build(&base, &pieces, closed);
     let top = compound_or_self(d, id);
+    let fit = s.swatch_fit(id);
     let draw = |d: &mut Document, out: SubPath| -> Result<()> {
         let slot = path_mut(d, id)?.subpaths.get_mut(si).ok_or_else(|| crate::EngineError::Other("no such subpath".into()))?;
         *slot = out;
@@ -161,10 +162,12 @@ pub(super) fn quick_pen(s: &mut Session, p: &Value) -> Result<Value> {
             }
             draw(d, out)?;
             sel.set([join_pair(d, (id, si), (other, osi), (false, at_end), None)?]);
+            fit.refit(d);
             Ok(())
         })?,
         None => s.edit("Quick Pen", |d, sel| {
             draw(d, out)?;
+            fit.refit(d);
             sel.set([top]);
             Ok(())
         })?,
@@ -218,9 +221,11 @@ pub(super) fn quick_pen_length(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({ "id": id.0, "kind": kind, "length": piece.length }));
     }
     let top = compound_or_self(d, id);
+    let fit = s.swatch_fit(id);
     s.edit("Quick Pen", |d, sel| {
         let slot = path_mut(d, id)?.subpaths.get_mut(si).ok_or_else(|| crate::EngineError::Other("no such subpath".into()))?;
         *slot = out;
+        fit.refit(d);
         sel.set([top]);
         Ok(())
     })?;

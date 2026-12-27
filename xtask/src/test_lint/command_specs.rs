@@ -31,14 +31,22 @@ pub(super) struct Spec {
     pub(super) code: usize,
     /// What runs it: a function by its path, or a closure.
     pub(super) run: Span,
+    /// Where its id is in the code.
+    pub(super) at: usize,
+    /// Whether it only answers: undo and scripts do not record it.
+    pub(super) query: bool,
+    /// Whether it has a default shortcut.
+    pub(super) shortcut: bool,
 }
 
-/// Where a function that gives a `CommandSpec` takes the id, the text and what runs the command.
+/// Where a function that gives a `CommandSpec` takes the id, the text and what runs the command, and
+/// whether undo and scripts record it. Such a command has no default shortcut.
 struct Maker {
     name: String,
     id: usize,
     params: usize,
     run: usize,
+    journal: Option<usize>,
 }
 
 /// A macro with one rule, whose pattern is a list of `$name:kind` and `label: $name:kind`.
@@ -56,6 +64,9 @@ struct Declared {
     /// `None` when the text cannot be read.
     text: Option<String>,
     run: Span,
+    at: usize,
+    query: bool,
+    shortcut: bool,
 }
 
 /// Whether the file can declare commands of the engine.
@@ -66,7 +77,10 @@ pub(super) fn declares(path: &str) -> bool {
 /// The commands that `files` declare, and the code that declares them.
 pub(super) fn specs(files: &[(String, String)]) -> (Vec<Code>, Vec<Spec>) {
     let (codes, found) = declared_in(files);
-    let spec = |(code, declared): (usize, Declared)| Some(Spec { id: declared.id, text: declared.text?, code, run: declared.run });
+    let spec = |(code, declared): (usize, Declared)| {
+        let Declared { id, text, run, at, query, shortcut } = declared;
+        Some(Spec { id, text: text?, code, run, at, query, shortcut })
+    };
     (codes, found.into_iter().filter_map(spec).collect())
 }
 
@@ -110,21 +124,24 @@ fn in_code(code: &Code, makers: &[Maker], consts: &HashMap<String, String>) -> V
     let (src, m) = (code.src.as_str(), &code.m);
     let mut found = vec![];
     for (at, name, method) in calls_at(m, 0, m.len()) {
-        let (id, text, run) = if name == "cmd!" {
+        let (id, text, run, query, shortcut) = if name == "cmd!" {
             let Some((open, close)) = macro_args(m, at) else { continue };
             let args = split_args(m, open + 1, close);
-            let [first, _, _, _, text, _, run, ..] = args[..] else { continue };
+            let [first, _, _, shortcut, text, _, run, ..] = args[..] else { continue };
             let from = skip_ws(m, first.0);
-            let id = if m[from..].starts_with(b"query") { from + "query".len() } else { from };
-            ((id, first.1), text, run)
+            let query = m[from..].starts_with(b"query");
+            let id = if query { from + "query".len() } else { from };
+            ((id, first.1), text, run, query, m[shortcut.0..shortcut.1].trim_ascii() != b"None")
         } else {
             let Some(maker) = makers.iter().find(|maker| !method && maker.name == name) else { continue };
             let args = arguments(m, at);
             let (Some(&id), Some(&text), Some(&run)) = (args.get(maker.id), args.get(maker.params), args.get(maker.run)) else { continue };
-            (id, text, run)
+            let journal = maker.journal.and_then(|journal| args.get(journal));
+            (id, text, run, journal.is_some_and(|&(from, to)| m[from..to].trim_ascii() == b"false"), false)
         };
+        let at = skip_ws(m, id.0);
         if let Some(id) = text_of(src, m, id, consts, 0) {
-            found.push(Declared { id, text: text_of(src, m, text, consts, 0), run });
+            found.push(Declared { id, text: text_of(src, m, text, consts, 0), run, at, query, shortcut });
         }
     }
     found
@@ -140,7 +157,7 @@ fn makers(m: &[u8]) -> Vec<Maker> {
     functions
         .filter_map(|c| {
             let at = |name: &str| c.params.iter().position(|p| p == name);
-            Some(Maker { id: at("id")?, params: at("params")?, run: at("run")?, name: c.name })
+            Some(Maker { id: at("id")?, params: at("params")?, run: at("run")?, journal: at("journal"), name: c.name })
         })
         .collect()
 }

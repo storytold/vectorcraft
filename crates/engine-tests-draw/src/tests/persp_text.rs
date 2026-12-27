@@ -1549,6 +1549,27 @@ fn edit_text_whose_flat_view_would_overflow_is_refused() {
     assert_eq!(s.doc().unwrap().isolation, None, "not in isolation mode");
 }
 
+/// Edit Text refuses type named by `id` that is hidden or locked, or on a locked artboard.
+#[test]
+fn edit_text_refuses_named_type_that_cannot_be_edited() {
+    for state in ["locked", "hidden", "on a locked artboard"] {
+        let (mut s, _) = persp_session();
+        let id = persp_text(&mut s);
+        s.execute("select.none", &json!({})).unwrap();
+        let (command, params) = match state {
+            "locked" => ("object.setProps", json!({"ids": [id.0], "locked": true})),
+            "hidden" => ("object.setProps", json!({"ids": [id.0], "visible": false})),
+            _ => ("artboard.setProps", json!({"index": 0, "locked": true})),
+        };
+        s.execute(command, &params).unwrap();
+        let before = (node(&s, id), undo_len(&s));
+        let e = s.execute("perspective.editText", &json!({"id": id.0})).unwrap_err().to_string();
+        assert!(e.ends_with(&format!("object {} is hidden or locked, or on a locked artboard", id.0)), "{state}: {e}");
+        assert_eq!((node(&s, id), undo_len(&s)), before, "{state}: the document is unchanged");
+        assert_eq!(s.doc().unwrap().isolation, None, "{state}: not in isolation mode");
+    }
+}
+
 /// Edit Text, which shows the type in isolation mode, is off while an opacity mask is edited.
 #[test]
 fn edit_text_is_off_while_an_opacity_mask_is_edited() {

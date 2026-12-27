@@ -480,7 +480,7 @@ mod tests {
         now += SAVE_EVERY;
         save_tick(&mut app, &store, &mut unsaved, now);
         assert_eq!(app.ui.status, "Opened", "a recent file is not a preference");
-        app.ui.glyphs_panel.recent.push("A".to_string());
+        app.ui.glyphs_panel.recent.push("A".into());
         now += SAVE_EVERY;
         save_tick(&mut app, &store, &mut unsaved, now);
         assert_eq!(app.ui.status, "Opened", "a recent glyph is not a preference");

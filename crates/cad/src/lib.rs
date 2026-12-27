@@ -500,6 +500,9 @@ fn export_drawings_with(
     // Where every stroke is a line, the two strokes a blend step can draw for one would be the same
     // line twice, which a machine would cut twice.
     let _single = vectorcraft_doc::blend::SingleStrokes::set(opts.preserve == Preserve::Editability && !opts.alter_paths);
+    // R12 writes a fill as the lines of its path, so filled and stroked type is drawn along the
+    // outside of its letters, without the lines where the contours of one letter overlap.
+    let _shapes = (!opts.version.handles()).then(vectorcraft_effects::TypeOnOnePath::enter);
     let baked = with_baked_lobe_fallbacks(|| bake(&drawn));
     let doc = baked.as_ref().unwrap_or(&drawn);
     drawings

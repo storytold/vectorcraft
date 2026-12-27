@@ -3,12 +3,13 @@ use crate::cmd::{
     newdoc::{side_error, side_in_range},
 };
 pub use crate::font_audit::{GlyphFilter, MasterCompatibility, MasterOutline, NamedOutlineIssue, OutlineAudit, OutlineIssue, outline_audit};
-use crate::font_design::{GLYPH_LIMIT_ERROR, empty_glyph};
-pub use crate::font_design::{Letters, MAX_MAPPED_GLYPHS, error_subject, is_reserved_glyph_name};
-pub use crate::font_import::{MAX_FONT_IMPORT_BYTES, MAX_IMPORT_BYTES, MAX_IMPORT_GLYPHS, MAX_IMPORT_SOURCES};
+use crate::font_design::GLYPH_LIMIT_ERROR;
+pub use crate::font_design::{Letters, MAX_MAPPED_GLYPHS, empty_glyph, error_subject, is_reserved_glyph_name};
+pub use crate::font_import::{MAX_FONT_IMPORT_BYTES, MAX_IMPORT_BYTES, MAX_IMPORT_GLYPHS, MAX_IMPORT_SOURCES, mixed_import_warning};
 pub use crate::font_kerning::{KerningClass, KerningClasses, PairAdjustment};
 pub use crate::font_metadata::FontMetadata;
-pub use crate::font_opentype::{Features, GlyphMetrics, Style, VariationSequence};
+pub use crate::font_opentype::{Features, GlyphMetrics, LocationInstance, LocationMaster, OPTICAL_SIZES, OpticalRange, Style, VariationSequence};
+pub use crate::font_vertical::{VerticalGlyphMetrics, VerticalWriting};
 pub use craft_font_metrics::{Link as MetricLink, Links as MetricLinks, Metric};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, Shape};
 use serde_json::{Value, json};
@@ -965,6 +966,9 @@ pub(crate) fn proof_instance(
     if features.slant_axis {
         set_variation(b"slnt", f32::from(features.preview_slant))?;
     }
+    if let Some(range) = letters.plan.optical {
+        set_variation(b"opsz", range.coordinate_value(features.preview_optical_size.unwrap_or(range.default)))?;
+    }
     // Use the outline parser's normalized coordinates in axis order for shaping, too.
     let coords = face.variation_coordinates().iter().map(|coord| harfrust::NormalizedCoord::from_bits(coord.get()));
     Ok(harfrust::ShaperInstance::from_coords(hb, coords))
@@ -1032,27 +1036,117 @@ pub(crate) fn shape_glyphs(
     letters: &Letters,
     features: &Features,
 ) -> Result<(Vec<Shaped>, f32, String), String> {
-    let mut positions = Vec::new();
-    let mut missing = String::new();
-    let x = shape_runs(face, shaper, bidi, line, features, |placement| {
+    let mut placed = PlacedGlyphs::default();
+    let x = shape_runs(face, shaper, bidi, line, features, |placement| placed.add(face, data, letters, features, &placement))?;
+    Ok((placed.positions, x as f32, placed.missing))
+}
+
+/// The glyphs of `line` set from top to bottom by `shaper`, as [`shape_glyphs`] gives them, and the length of the line in
+/// font units. The line starts at height zero and runs down, and the middle of each glyph's advance is at zero.
+pub(crate) fn shape_vertical_glyphs(
+    face: &ttf_parser::Face<'_>,
+    shaper: &harfrust::Shaper<'_>,
+    data: &ShapeData<'_>,
+    line: &str,
+    letters: &Letters,
+    features: &Features,
+) -> Result<(Vec<Shaped>, f32, String), String> {
+    let mut placed = PlacedGlyphs::default();
+    let mut y = 0;
+    for range in crate::font_opentype::script_runs(line, 0..line.len(), false) {
+        let run = &line[range];
+        let mut buffer = harfrust::UnicodeBuffer::new();
+        buffer.push_str(run);
+        buffer.set_direction(harfrust::Direction::TopToBottom);
+        buffer.guess_segment_properties();
+        let options = preview_shaping(features);
+        let mut metrics = VerticalOrigins(face);
+        let shaped = shaper.shape(buffer, harfrust::ShapeOptions::new().features(&options).font_funcs(Some(&mut metrics)));
+        for (info, pos) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
+            let placement = Placement {
+                glyph: ttf_parser::GlyphId(info.glyph_id as u16),
+                cluster: cluster_text(run, &shaped, info.cluster),
+                x: pos.x_offset,
+                y: y + pos.y_offset,
+                advance: pos.y_advance,
+                nominal_advance: 0,
+                gap_before: 0,
+            };
+            placed.add(face, data, letters, features, &placement)?;
+            y += pos.y_advance;
+        }
+    }
+    Ok((placed.positions, -y as f32, placed.missing))
+}
+
+/// The glyphs of a line as [`shape_glyphs`] collects them.
+#[derive(Default)]
+struct PlacedGlyphs {
+    positions: Vec<Shaped>,
+    /// The text of the line without a glyph, in a preview.
+    missing: String,
+}
+
+impl PlacedGlyphs {
+    /// Adds a glyph, or its color layers in the preview palette. Outside a preview a missing glyph is an error.
+    fn add(
+        &mut self,
+        face: &ttf_parser::Face<'_>,
+        data: &ShapeData<'_>,
+        letters: &Letters,
+        features: &Features,
+        placement: &Placement<'_>,
+    ) -> Result<(), String> {
         if letters.stand_ins.is_none() {
             placement.check()?;
         } else if placement.glyph.0 == 0 {
-            missing.push_str(placement.cluster);
+            self.missing.push_str(placement.cluster);
         }
         let origin = placement.x as f32;
         let offset = placement.y as f32;
         if let Some((base, colors)) = data.layers.get(&placement.glyph.0) {
             for (index, &(layer, color)) in colors.iter().enumerate() {
                 let paint = crate::font_gradients::proof_paint(letters, features.preview_palette, *base, index, layer, color);
-                positions.push((face.glyph_index(layer).ok_or("A color layer is missing.")?, origin, offset, Some(paint)));
+                self.positions.push((face.glyph_index(layer).ok_or("A color layer is missing.")?, origin, offset, Some(paint)));
             }
         } else {
-            positions.push((placement.glyph, origin, offset, None));
+            self.positions.push((placement.glyph, origin, offset, None));
         }
         Ok(())
-    })?;
-    Ok((positions, x as f32, missing))
+    }
+}
+
+/// The part of `run` that the glyphs of the cluster at `start` stand for.
+fn cluster_text<'t>(run: &'t str, shaped: &harfrust::GlyphBuffer, start: u32) -> &'t str {
+    let end = shaped.glyph_infos().iter().map(|glyph| glyph.cluster).filter(|&offset| offset > start).min();
+    run.get(start as usize..end.map_or(run.len(), |end| end as usize)).unwrap_or(run)
+}
+
+/// The OpenType features that the previews of `features` turn on.
+fn preview_shaping(features: &Features) -> Vec<harfrust::Feature> {
+    let mut options = vec![harfrust::Feature::new(harfrust::Tag::new(b"salt"), u32::from(features.preview_alternate), ..)];
+    options.extend(features.preview_features.iter().filter_map(|tag| {
+        let bytes: &[u8; 4] = tag.as_bytes().try_into().ok()?;
+        Some(harfrust::Feature::new(harfrust::Tag::new(bytes), 1, ..))
+    }));
+    options
+}
+
+/// The vertical origins of a font whose glyphs keep one origin on every variation axis. The shaper measures the outline at
+/// the chosen place on the axes, which would move the origin of a TrueType glyph with its top.
+struct VerticalOrigins<'a>(&'a ttf_parser::Face<'a>);
+
+impl harfrust::font::FontFuncs for VerticalOrigins<'_> {
+    fn vertical_origin(&mut self, builtin: &harfrust::font::BuiltinFontFuncs<'_>, glyph: harfrust::GlyphId) -> (i32, i32) {
+        let (x, y) = builtin.vertical_origin(glyph);
+        let tables = self.0.tables();
+        let own = || {
+            let id = ttf_parser::GlyphId(u16::try_from(glyph.to_u32()).ok()?);
+            let top = tables.glyf?.bbox(id)?.y_max;
+            Some(i32::from(top) + i32::from(tables.vmtx?.side_bearing(id)?))
+        };
+        (x, own().unwrap_or(y))
+    }
 }
 
 struct Placement<'a> {
@@ -1159,11 +1253,7 @@ fn shape_runs<'t>(
             buffer.push_str(run);
             buffer.set_direction(if levels[range.start].is_rtl() { harfrust::Direction::RightToLeft } else { harfrust::Direction::LeftToRight });
             buffer.guess_segment_properties();
-            let mut options = vec![harfrust::Feature::new(harfrust::Tag::new(b"salt"), u32::from(features.preview_alternate), ..)];
-            options.extend(features.preview_features.iter().filter_map(|tag| {
-                let bytes: &[u8; 4] = tag.as_bytes().try_into().ok()?;
-                Some(harfrust::Feature::new(harfrust::Tag::new(bytes), 1, ..))
-            }));
+            let options = preview_shaping(features);
             let mut metrics = ProofMetrics::default();
             let shaped = shaper.shape(buffer, harfrust::ShapeOptions::new().features(&options).font_funcs(Some(&mut metrics)));
             // Kerning between runs pairs spacing glyphs and skips positioned marks.
@@ -1180,8 +1270,7 @@ fn shape_runs<'t>(
             previous = shaped.glyph_infos().iter().rfind(kerning_glyph).map(|g| ttf_parser::GlyphId(g.glyph_id as u16));
             for (index, (info, pos)) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()).enumerate() {
                 let id = ttf_parser::GlyphId(info.glyph_id as u16);
-                let end = shaped.glyph_infos().iter().map(|g| g.cluster).filter(|&offset| offset > info.cluster).min();
-                let cluster = run.get(info.cluster as usize..end.map_or(run.len(), |n| n as usize)).unwrap_or(run);
+                let cluster = cluster_text(run, &shaped, info.cluster);
                 let nominal_advance = metrics
                     .0
                     .get(&info.glyph_id)
@@ -1300,8 +1389,9 @@ pub fn spacing_proof(bytes: &[u8], sample: &str, letters: &Letters, features: &F
     let hb = harfrust::FontRef::from_index(bytes, 0).map_err(|e| e.to_string())?;
     let instance = proof_instance(&mut face, &hb, letters, features)?;
     let layers = proof_layers(letters, &face);
-    let default_face =
-        if face.is_variable() && face.tables().hvar.is_none() { Some(ttf_parser::Face::parse(bytes, 0).map_err(|e| e.to_string())?) } else { None };
+    let default_face = if face.is_variable() { Some(ttf_parser::Face::parse(bytes, 0).map_err(|e| e.to_string())?) } else { None };
+    // A font whose bearing changes are not stored varies them with its outlines.
+    let stores_bearing = |glyph| face.tables().hvar.is_some_and(|hvar| hvar.left_side_bearing_offset(glyph, face.variation_coordinates()).is_some());
     let lines = proof_lines(sample, false)?;
     let mut rows = Vec::new();
     let mut layer_bounds = std::collections::BTreeMap::new();
@@ -1311,7 +1401,8 @@ pub fn spacing_proof(bytes: &[u8], sample: &str, letters: &Letters, features: &F
             let advance = placement.nominal_advance;
             let mut left = i32::from(face.glyph_hor_side_bearing(glyph).ok_or("The glyph has no left side bearing.")?);
             let bounds = face.glyph_bounding_box(glyph);
-            if let (Some(bounds), Some(default)) = (bounds, default_face.as_ref().and_then(|face| face.glyph_bounding_box(glyph))) {
+            let default_face = default_face.as_ref().filter(|_| !stores_bearing(glyph));
+            if let (Some(bounds), Some(default)) = (bounds, default_face.and_then(|face| face.glyph_bounding_box(glyph))) {
                 left += i32::from(bounds.x_min) - i32::from(default.x_min);
             }
             let mut width = bounds.map_or(0, |b| i32::from(b.x_max) - i32::from(b.x_min));
@@ -1424,7 +1515,11 @@ fn web_sample_lines(sample: &str) -> Result<Vec<&str>, String> {
     Ok(lines)
 }
 
+/// The proof of `sample`: rows of 840 by 180 pixels, or one square of 840 pixels while `features` preview vertical writing.
 pub fn proof_sample(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> Result<tiny_skia::Pixmap, String> {
+    if features.vertical_writing.previews() {
+        return crate::font_sample::vertical_proof(bytes, sample, letters, features);
+    }
     let lines = proof_lines(sample, true)?;
     if lines.len() == 1 {
         return proof(bytes, lines[0], letters, features);
@@ -1690,12 +1785,12 @@ pub(crate) fn update_linked_metrics(session: &mut crate::Session, p: &Value) -> 
         for &ch in features.glyph_metric_links.keys() {
             if !features.glyph_metrics.contains_key(&ch) {
                 let glyphs = collect_for_metric_defaults(doc, sequence, baseline, auto_space, margin, &features, ch)?;
-                let (outline, advance) = glyphs.get(&ch).ok_or("Enter one mapped character.")?;
+                let (outline, _) = glyphs.get(&ch).ok_or("Enter one mapped character.")?;
                 if outline.is_empty() {
                     return Err("Draw the glyph before linking its metrics.".into());
                 }
-                let left_bearing = features.default_bearing(&glyphs, ch)?;
-                features.glyph_metrics.insert(ch, GlyphMetrics { advance: *advance, left_bearing });
+                let metrics = features.default_metrics(&glyphs, ch)?;
+                features.glyph_metrics.insert(ch, metrics);
             }
         }
         let format = if features.true_type_bearings == Some(false) { "otf" } else { "ttf" };
@@ -1756,7 +1851,7 @@ pub fn export(letters: &Letters, family: &str, pairs: &str, format: &str) -> Res
     crate::font_formats::export(letters, family, pairs, format)
 }
 
-pub use crate::font_formats::export_with_warnings;
+pub use crate::font_formats::{export_with_warnings, proof_font};
 
 pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
     let result = output(session, p, "document.exportFont", false)?;
@@ -1930,6 +2025,8 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
         let mapped: BTreeSet<char> = glyph_artboards(&st.doc, sequence).map_err(|e| bad(cmd, e))?.into_iter().map(|(ch, _)| ch).collect();
         features.glyph_metrics.retain(|ch, _| mapped.contains(ch));
         features.kerning_classes.retain_mapped(|ch| mapped.contains(&ch));
+        // Horizontal kerning does not depend on the metrics of vertical lines.
+        features.vertical_writing.enabled = false;
     }
     if suggest {
         // Suggestions check the font metrics as Save Settings and export check them.
@@ -1979,7 +2076,7 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
             let zip = fileio::zip::store(&files).map_err(|e| bad(cmd, e))?;
             return fileio::write_or_return(path, &zip, json!({"format":format,"glyphs":letters.len()+letters.named_glyphs.len(),"files":names}));
         }
-        let ttf = export(&letters, family, pairs, "ttf").map_err(|e| bad(cmd, e))?;
+        let ttf = proof_font(&letters, family, pairs).map_err(|e| bad(cmd, e))?;
         let bytes = if format == "csv" {
             spacing_csv(&spacing_proof(&ttf, sample, &letters, &features).map_err(|e| bad(cmd, e))?)
         } else {
@@ -2083,6 +2180,16 @@ pub fn collect_for_metric_defaults(
     character: char,
 ) -> Result<Letters, String> {
     collect_outlines(doc, sequence, baseline, auto_space, margin, OutlineUse::MetricDefaults(character), features)
+}
+
+/// Whether a component recipe names this glyph, even while other recipes are being edited.
+pub fn has_component_recipe(components: &str, character: char) -> bool {
+    match crate::font_components::targets(components) {
+        Ok(targets) => targets.contains(&character),
+        Err(_) => components
+            .split(',')
+            .any(|rule| rule.split_once('=').and_then(|(target, _)| crate::font_components::glyph_character(target)) == Some(character)),
+    }
 }
 
 /// Collects outlines for a preview: a mapped glyph that is not drawn yet gets a box in place of its drawing
@@ -3836,6 +3943,25 @@ mod tests {
     }
 
     #[test]
+    fn a_link_of_one_bearing_of_a_positioned_mark_exports() -> crate::Result<()> {
+        let doc = component_artboards(&[('A', Some(Rect::new(0., 0., 200., 600.))), ('\u{301}', Some(Rect::new(0., 0., 60., 80.)))])?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        for side in ["left", "right"] {
+            let features = json!({
+                "baseAnchors": "A=top:220:700",
+                "markAnchors": "\u{301}=top:30:0",
+                "glyphMetricLinks": {"\u{301}": {side: {"glyph": "A", "metric": side, "offset": 10}}},
+            });
+            let result = session.execute("document.updateLinkedFontMetrics", &json!({"features": features}))?;
+            let updated = &result["features"];
+            assert_eq!(updated["glyphMetrics"]["\u{301}"]["advance"], 0, "{side}: {updated}");
+            session.execute("document.exportFont", &json!({"format": "ttf", "family": "Marks", "features": updated}))?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn fitted_margins_move_composed_glyphs_and_their_anchors() -> crate::Result<()> {
         let command = "document.exportFont";
         let base = Some(Rect::new(0., 0., 200., 600.));
@@ -3954,6 +4080,37 @@ mod tests {
         session.add_document(metric_artboards([('A', tall)])?, None);
         let result = session.execute(command, &json!({"format":"ufoz","family":"Tall"}))?;
         assert_eq!(result["warnings"], json!(["UFOZ omits Windows ascent above 65,535 font units."]));
+        Ok(())
+    }
+
+    #[test]
+    fn saved_vertical_writing_reaches_the_export_and_is_one_undo_step() -> crate::Result<()> {
+        let (save, command) = ("document.setFontSettings", "document.exportFont");
+        let block = Rect::new(0., 0., 200., 200.).to_path(0.1);
+        let mut session = crate::Session::new();
+        session.add_document(metric_artboards([('A', block.clone()), ('V', block.clone()), ('B', block)])?, None);
+        let wrong = json!({"family":"Down","features":{"verticalWriting":{"advance":0}}});
+        assert!(session.execute(save, &wrong).is_err(), "a value out of range is rejected while the metrics are off too");
+        let settings = |vertical| json!({"family":"Down","features":{"verticalWriting":vertical}});
+        let vertical = json!({"enabled":true,"advance":1200,"lineGap":-40,"glyphMetrics":{"B":{"advance":900,"topBearing":-10}}});
+        assert_eq!(session.execute(save, &settings(vertical.clone()))?, json!({"changed":true}));
+        // Saving the same settings again adds no step, so one undo removes them.
+        assert_eq!(session.execute(save, &settings(vertical))?, json!({"changed":false}));
+
+        let advances = |session: &mut crate::Session| -> crate::Result<_> {
+            let result = session.execute(command, &json!({"format":"ttf","family":"Down"}))?;
+            let bytes = result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad(command, "Missing font."))?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad(command, error.to_string()))?;
+            Ok(['A', 'B'].map(|ch| face.glyph_index(ch).and_then(|id| face.glyph_ver_advance(id))))
+        };
+        assert_eq!(advances(&mut session)?, [Some(1200), Some(900)]);
+        // Kerning does not need the vertical metrics of a character that another sequence leaves out.
+        session.execute("document.suggestKerning", &json!({"sample":"AV","sequence":"AVC"}))?;
+        assert!(session.execute(command, &json!({"format":"ttf","sequence":"AVC"})).is_err(), "an export checks every character");
+        session.execute("edit.undo", &json!({}))?;
+        assert_eq!(advances(&mut session)?, [None, None]);
+        session.execute("edit.redo", &json!({}))?;
+        assert_eq!(advances(&mut session)?, [Some(1200), Some(900)]);
         Ok(())
     }
 
@@ -6460,12 +6617,45 @@ mod tests {
         let mut letters = Letters::from([('A', (regular, 500)), ('B', (heavy, 650))]);
         let features = Features { weight_masters: "A=B".into(), preview_weight: 900, ..Default::default() };
         features.apply(&mut letters)?;
-        let bytes = export(&letters, "Proof", "", "ttf")?;
-        let rows = spacing_proof(&bytes, "A", &letters, &features)?;
-        assert_eq!((rows[0].advance, rows[0].left_bearing, rows[0].right_bearing), (650, 90, 100));
-        for preview_weight in [401, 501, 751, 899] {
-            let rows = spacing_proof(&bytes, "A", &letters, &Features { preview_weight, ..features.clone() })?;
-            assert_eq!(i32::from(rows[0].advance), rows[0].shaped_advance);
+        for format in ["ttf", "otf"] {
+            let bytes = export(&letters, "Proof", "", format)?;
+            let rows = spacing_proof(&bytes, "A", &letters, &features)?;
+            assert_eq!((rows[0].advance, rows[0].left_bearing, rows[0].right_bearing), (650, 90, 100), "{format}");
+            for preview_weight in [401, 501, 751, 899] {
+                let rows = spacing_proof(&bytes, "A", &letters, &Features { preview_weight, ..features.clone() })?;
+                assert_eq!(i32::from(rows[0].advance), rows[0].shaped_advance);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spacing_proof_follows_the_previewed_optical_size() -> Result<(), String> {
+        let rect = |left, right| craft_geom::Rect::new(left, 0., right, 600.).to_path(0.1);
+        let mut letters = Letters::from([('A', (rect(30., 380.), 500)), ('B', (rect(90., 550.), 650)), ('C', (rect(10., 300.), 400))]);
+        let at = |weight, optical_size, rules: &str| LocationMaster { weight, optical_size, rules: rules.into() };
+        let features = Features {
+            weight_masters: "A=B".into(),
+            optical_size: 11,
+            location_masters: vec![at(400, 72, "A=C"), at(400, 8, "A=B")],
+            ..Default::default()
+        };
+        features.apply(&mut letters)?;
+        for format in ["ttf", "otf"] {
+            let bytes = export(&letters, "Proof", "", format)?;
+            let measured = |preview_optical_size| -> Result<_, String> {
+                let rows = spacing_proof(&bytes, "A", &letters, &Features { preview_optical_size, ..features.clone() })?;
+                assert_eq!(i32::from(rows[0].advance), rows[0].shaped_advance, "{format} at {preview_optical_size:?}");
+                Ok((rows[0].advance, rows[0].left_bearing, rows[0].right_bearing))
+            };
+            assert_eq!(measured(None)?, (500, 30, 120), "{format}: a proof starts at the size of the regular drawings");
+            assert_eq!(measured(Some(11))?, (500, 30, 120), "{format}");
+            assert_eq!(measured(Some(72))?, (400, 10, 100), "{format}");
+            assert_eq!(measured(Some(300))?, (400, 10, 100), "{format}: a size past the axis shows its end");
+            assert_eq!(measured(Some(8))?, (650, 90, 100), "{format}");
+            for size in [9, 10, 12, 31, 71] {
+                measured(Some(size))?;
+            }
         }
         Ok(())
     }

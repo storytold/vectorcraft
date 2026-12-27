@@ -37,7 +37,7 @@ use super::preview_folders;
 use crate::file_asks::{self, Owner};
 use crate::{VectorcraftApp, io};
 
-pub(super) mod color_table;
+pub(super) use vectorcraft_ui_dialogs::save_for_web::color_table;
 pub(crate) mod output_settings;
 
 pub const KIND: &str = "saveForWeb";

@@ -9,7 +9,8 @@ use craft_geom::{PathData, SubPath};
 use craft_pathops::addons as po;
 use vectorcraft_doc::appearance::AppearanceItem;
 use vectorcraft_doc::live::generation_refusals;
-use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, RepeatSpec, Selection};
+use vectorcraft_doc::repeater_template::template_name_in;
+use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, RepeatKind, RepeatSpec, Selection};
 
 use super::super::super::edit::outermost;
 use super::super::super::layer::{empty_artboards, remove_artboards};
@@ -109,7 +110,11 @@ impl Kind {
             Kind::TinyHandles => reshape(d, scope, |_, p| p.subpaths.iter_mut().map(|sp| po::retract_tiny_handles(sp, NEAR)).sum()),
             Kind::CollinearAnchors => renumber(d, sel, scope, |sp| po::remove_collinear_anchors_mapped(sp, COLLINEAR)),
             Kind::NearlyClosed => renumber(d, sel, scope, close_ends),
-            Kind::FilledOpenPaths => reshape(d, scope, close_filled),
+            // Closing a path whose fill Don't Fill Open Paths keeps from drawing would make it draw.
+            Kind::FilledOpenPaths => {
+                let hidden: HashSet<NodeId> = objects(d, scope).iter().map(|(n, _)| n.id).filter(|id| d.hides_open_fill_of(*id)).collect();
+                reshape(d, scope, |n, p| if hidden.contains(&n.id) { 0 } else { close_filled(n, p) })
+            }
             Kind::NearPoints => near_points(d, scope),
             Kind::EmptyArtboards => artboards(d, sel, scope),
             _ => restructure(d, scope, self),
@@ -157,17 +162,27 @@ fn is_repeater_boundary(cx: &Context, n: &Node) -> bool {
 /// places a source by its name and fits its box to the area
 /// ([`vectorcraft_doc::RepeatSpec::as_template_source`]). When `n` is a source, `left` has to be one
 /// source for the same area with the same box, and otherwise `left` can hold no source, also when
-/// another shape fills the area now. An object whose unwrapping changes the sources is not needless.
+/// another shape fills the area now. An object whose unwrapping changes the sources is not needless,
+/// and neither is one that has an area's name but no box to place ([`named_for_an_area`]).
 fn unwrapping_changes_sources(cx: &Context, n: &Node, left: &[Node]) -> bool {
     let Some(spec) = repeat_around(cx, n).filter(|spec| spec.template_layout()) else { return false };
     let source = |node: &Node| spec.as_template_source(&Arc::new(node.clone()), &cx.symbols);
     match (source(n), left) {
-        (None, left) => left.iter().any(|l| source(l).is_some()),
+        (None, left) => named_for_an_area(cx, spec, n) || left.iter().any(|l| source(l).is_some()),
         // The box is not known.
         (Some((_, None)), _) => true,
+        // The Repeater fits a clip group by its clipping path, which the art on its own would lose.
+        (Some(_), _) if matches!(n.kind, NodeKind::Group { clip: true, .. }) => true,
         (placed, [one]) => source(one) != placed,
         _ => true,
     }
+}
+
+/// Does `n` have the name of an area of `spec`, the Template Repeater around it?
+fn named_for_an_area(cx: &Context, spec: &RepeatSpec, n: &Node) -> bool {
+    let RepeatKind::Repeater(grid) = &spec.kind else { return false };
+    let Some(name) = template_name_in(n, Some(cx.d)) else { return false };
+    grid.template.as_deref().is_some_and(|t| t.areas().iter().any(|area| area.name == name))
 }
 
 fn is_guide_or_clip(n: &Node) -> bool {

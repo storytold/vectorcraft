@@ -36,7 +36,7 @@ mod tests {
         app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
         let mut panel = Panel::new(app, crate::tests::picks::dialogs);
         panel.room(egui::vec2(900.0, 900.0));
-        open(&mut panel.app());
+        open(&mut *panel.app());
         let full_red = Color::rgb(1.0, 0.5, 0.5);
         let [own, front] = behind_an_srgb_drawing(&mut panel.app(), full_red);
         panel.frame();

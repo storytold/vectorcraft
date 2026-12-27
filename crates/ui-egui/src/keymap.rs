@@ -13,7 +13,10 @@
 //! `Comma`, `Period`, `~` for the backtick key, `=` for Plus with modifiers). Inside an [`Overrides`] keys and texts are the crate's.
 
 use std::collections::HashSet;
-use std::sync::{OnceLock, RwLock};
+use std::sync::OnceLock;
+pub(crate) use vectorcraft_ui_dialogs::keymap::chord_text;
+pub use vectorcraft_ui_dialogs::keymap::platform;
+use vectorcraft_ui_dialogs::keymap::{WEB_PLATFORM, plus_rule};
 
 use craft::keymap::{Binding, Chord, CommandDef, CommandKind, CommandRef, Key, Mods, Overrides, Platform, Scope};
 use craft::ui::runtime::commands::{self, ChromeCommand, CommandSet as _};
@@ -208,28 +211,12 @@ pub fn entry_of_stored(key: &str) -> String {
 
 // ---------- chord texts ----------
 
-/// Plus alone is Plus; with modifiers the key is Equals (`+` is Shift+`=` on many layouts, so a
-/// `Cmd+=` chord answers `+` however it is typed). Every reader of a chord's key goes through it.
-fn plus_rule(mods: Mods, key: Key) -> Key {
-    match key {
-        Key::Plus | Key::Equals if mods.is_none() => Key::Plus,
-        Key::Plus | Key::Equals => Key::Equals,
-        k => k,
-    }
-}
-
 /// The chord a key press with `modifiers` makes on `platform`; `None` for a key the crate does
 /// not name.
 pub fn chord_of_press(key: egui::Key, modifiers: egui::Modifiers, platform: Platform) -> Option<Chord> {
     let key = Key::from_egui(key)?;
     let mods = Mods::from_egui(&modifiers, platform);
     Some(Chord::new(mods, plus_rule(mods, key)))
-}
-
-/// A VectorCraft chord text as the menus show it on this platform; text that is no chord is
-/// shown as written.
-pub(crate) fn chord_text(s: &str) -> String {
-    stored::parse_vc(s).map_or_else(|| s.to_string(), |c| c.display(platform()))
 }
 
 // ---------- catalogue ----------
@@ -322,16 +309,6 @@ fn default_aliases(key: &str, p: Platform) -> &'static [&'static str] {
 pub(crate) const EDIT_FUNCTION_KEYS: [(&str, &str, &str); 3] =
     [("edit.cut", "Cmd+X", "F2"), ("edit.copy", "Cmd+C", "F3"), ("edit.paste", "Cmd+V", "F4")];
 
-/// On the web, the browser's operating system once egui reports it ([`note_os`]).
-static WEB_PLATFORM: RwLock<Option<Platform>> = RwLock::new(None);
-
-/// The platform shortcuts follow: the build's, and on the web the browser's operating system, so
-/// Cmd shortcuts work in a browser on a Mac and Windows' reserved chords stay free on Windows.
-pub fn platform() -> Platform {
-    let web = if cfg!(target_arch = "wasm32") { WEB_PLATFORM.read().ok().and_then(|p| *p) } else { None };
-    web.unwrap_or_else(Platform::current)
-}
-
 /// Records the operating system egui reports, which the web build reads from the browser.
 pub fn note_os(ctx: &egui::Context) {
     if cfg!(target_arch = "wasm32") {
@@ -349,11 +326,12 @@ pub fn note_os(ctx: &egui::Context) {
 /// `shortcut_holds`), in VectorCraft's own spelling. Loading never fails: what cannot be used is
 /// dropped or kept for `Keymap::problems`, and only an entry's first text is kept.
 pub(crate) mod stored {
-    use craft::keymap::{Binding, Chord, CommandRef, Key, Mods, Overrides, Platform, Profiles, Scope};
+    use craft::keymap::{Binding, CommandRef, Overrides, Platform, Profiles, Scope};
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use serde_json::{Map, Value};
+    pub(crate) use vectorcraft_ui_dialogs::keymap::parse_vc;
 
-    use super::{EDIT_FUNCTION_KEYS, entry_of_stored, plus_rule, stored_key, vc_binding};
+    use super::{EDIT_FUNCTION_KEYS, entry_of_stored, stored_key, vc_binding};
     use crate::shortcut_editor;
 
     /// Serde `with` module of the saved [`Profiles`]: the crate's own form.
@@ -524,30 +502,6 @@ pub(crate) mod stored {
             return DefaultPin::Nothing;
         }
         if overrides.insert(command, kept) { DefaultPin::Added } else { DefaultPin::Full }
-    }
-
-    /// Reads VectorCraft chord text. `~` is the backtick key; `+` and `=` are one key: Plus alone,
-    /// Equals with modifiers.
-    pub(crate) fn parse_vc(text: &str) -> Option<Chord> {
-        let text = text.trim();
-        let (prefix, key) = if text == "+" {
-            ("", "+")
-        } else if let Some(mods) = text.strip_suffix("++") {
-            (mods.trim_end_matches('+'), "+")
-        } else {
-            text.rsplit_once('+').unwrap_or(("", text))
-        };
-        let with = |k: &str| if prefix.is_empty() { k.to_string() } else { format!("{prefix}+{k}") };
-        let chord = match key {
-            "+" | "=" => {
-                let mods =
-                    if prefix.is_empty() { Mods { cmd: false, ctrl: false, alt: false, shift: false } } else { Chord::parse(&with("A")).ok()?.mods };
-                Chord::new(mods, Key::Equals)
-            }
-            "~" => Chord::parse(&with("`")).ok()?,
-            _ => Chord::parse(text).ok()?,
-        };
-        Some(Chord::new(chord.mods, plus_rule(chord.mods, chord.key)))
     }
 
     /// VectorCraft text → the crate's. Text both read as one chord stays as written (`Comma`,

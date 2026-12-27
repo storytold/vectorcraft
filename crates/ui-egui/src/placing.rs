@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+pub(crate) use vectorcraft_ui_dialogs::placing::Taken;
 
 use craft::ui::dialog::{DialogId, dialog_id};
 use serde_json::{Value, json};
@@ -965,18 +966,21 @@ impl Placed {
         Placed { warnings, clip_group: false }
     }
 
-    /// Show it in the status bar: the first warning, with how many there are, and all of them in the
-    /// status bar's hover ([`crate::io::show_with_notes`]). Art placed in a clip group also says how
-    /// to edit its contents or release it. A place without warnings outside a clip group shows nothing.
+    /// Show it in the status bar: [`Self::counted`], with all the warnings in the status bar's hover
+    /// ([`crate::io::show_with_notes`]). Art placed in a clip group also says how to edit its contents
+    /// or release it. A place without warnings outside a clip group shows nothing.
     pub(crate) fn report(self, app: &mut VectorcraftApp) {
-        let Placed { warnings, clip_group } = self;
-        let Some(first) = warnings.first() else {
-            if clip_group {
-                app.status(PLACED_CLIP_GROUP);
-            }
-            return;
-        };
-        let (one, other) = if clip_group {
+        if let Some(status) = self.counted() {
+            crate::io::show_with_notes(app, status, self.warnings);
+        } else if self.clip_group {
+            app.status(PLACED_CLIP_GROUP);
+        }
+    }
+
+    /// The message with the first warning and how many there are. `None` without warnings.
+    pub(crate) fn counted(&self) -> Option<String> {
+        let first = self.warnings.first()?;
+        let (one, other) = if self.clip_group {
             (
                 "Placed in a clip group (double-click it to edit its contents, or use Object › Clipping Mask › Release) with {n} note: {first}",
                 "Placed in a clip group (double-click it to edit its contents, or use Object › Clipping Mask › Release) with {n} notes: {first}",
@@ -984,8 +988,7 @@ impl Placed {
         } else {
             ("Placed with {n} note: {first}", "Placed with {n} notes: {first}")
         };
-        let status = crate::i18n::msg_n(warnings.len() as u64, one, other, &[("first", first)]);
-        crate::io::show_with_notes(app, status, warnings);
+        Some(crate::i18n::msg_n(self.warnings.len() as u64, one, other, &[("first", first)]))
     }
 }
 
@@ -1144,16 +1147,6 @@ pub(crate) fn cancel_swatch_paste(app: &mut VectorcraftApp) {
         }
         finish_chain(app, waiting.chain);
     }
-}
-
-/// What a question a deferred paste waits on answered this pass.
-pub(crate) enum Taken {
-    /// The user answered; the value has the keys `command`, `params`, `deferred` and `asked`.
-    Answered(Value),
-    /// The question closed without an answer.
-    Cancelled,
-    /// The question is still open.
-    Open,
 }
 
 /// The questions a paste asks before it runs, which differ in the param that holds the answer and

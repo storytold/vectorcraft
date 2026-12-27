@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
+pub use vectorcraft_ui_dialogs::place::PlaceOptions;
 
 use craft::behavior::CanvasView;
 use craft::behavior::{Input, Metrics, Sense};
@@ -41,6 +42,24 @@ pub struct PlaceArrival {
 }
 
 pub type PlaceInbox = Arc<Mutex<Vec<PlaceArrival>>>;
+
+/// A font dropped on Create Font, by its row in the list of its import.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FontRow(pub(crate) u64);
+
+/// What a browser does with a dropped file before it reads it ([`VectorcraftApp::font_drop`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontDrop {
+    /// Create Font does not take the file. It goes where [`VectorcraftApp::drop_target`] says.
+    Other,
+    /// Create Font shows why it does not take the font, which is not read.
+    Refused,
+    /// The font is listed in this row, which waits for its bytes in a [`FontInbox`].
+    Reads(FontRow),
+}
+
+/// The fonts dropped on Create Font that a browser has read, each `None` when it could not be read.
+pub type FontInbox = Arc<Mutex<Vec<(FontRow, Option<Vec<u8>>)>>>;
 
 /// Where files dropped on a canvas land: document `doc` ([`vectorcraft_engine::DocState::uid`]) at
 /// `at` (document coordinates), embedded when Shift was held. The document is kept because the web
@@ -151,32 +170,6 @@ const SET_ASIDE: &str = "__placeCursorOptions";
 struct Thumb {
     source_index: usize,
     image: std::sync::Arc<egui::ColorImage>,
-}
-
-/// The Place dialog's options, as OK answers them.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct PlaceOptions {
-    /// Keep a link to the file.
-    pub link: bool,
-    /// Place onto a template layer.
-    pub template: bool,
-    /// Replace the selected object.
-    pub replace: bool,
-    /// Ask for each file's import options.
-    pub show_import_options: bool,
-}
-
-impl PlaceOptions {
-    /// The option the dialog field `key` names, for the dialog's rows and its `ui.dialog.set`.
-    pub(crate) fn flag(&mut self, key: &str) -> Option<&mut bool> {
-        match key {
-            "link" => Some(&mut self.link),
-            "template" => Some(&mut self.template),
-            "replace" => Some(&mut self.replace),
-            "showImportOptions" => Some(&mut self.show_import_options),
-            _ => None,
-        }
-    }
 }
 
 impl PlaceState {

@@ -22,7 +22,7 @@ use vectorcraft_text::retype::{GlyphMatch, MAX_FACES, MAX_NEAR_KEYS, RetypeIndex
 
 use super::super::Result;
 use super::image::{self, grouped, reading_order};
-use super::touching::{self, Cut, Room, Search, Touching};
+use super::touching::{self, Cut, Room, Search, Touching, UnitedInk};
 use super::{
     MAX_PIECES, MAX_SPLIT_CONTOURS, MAX_SPLIT_ELEMENTS, MAX_SPLIT_TOTAL_CONTOURS, Piece, candidates, paints_once, split_groups_with_limit,
     traced_candidates,
@@ -47,6 +47,10 @@ pub(super) struct United {
     piece: usize,
     /// Its letters. Each matches glyphs of the same fonts.
     letters: Vec<Letter>,
+    /// The ids of the fonts compared, first to last.
+    order: Arc<[u32]>,
+    /// How far a letter may lie from its glyph.
+    tolerance: f64,
 }
 
 impl United {
@@ -57,8 +61,13 @@ impl United {
     }
 
     /// The font to set the letters in: of those they all fit, the one with the most of `votes`
-    /// ([`super::face_votes`]), then the least distance there, then the closest to these letters.
+    /// ([`super::face_votes`]), then the least distance there, then the closest to these letters. Without a
+    /// vote for any of them, the [`touching::preferred_face`].
     fn font(&self, votes: &[(u32, usize, f64)]) -> Option<u32> {
+        let voted = |m: &GlyphMatch| votes.iter().any(|(face, ..)| *face == m.face.id());
+        if !self.letters.first()?.1.iter().any(voted) {
+            return touching::preferred_face(self.letters.iter().map(|(_, ms)| ms.as_slice()), &self.order, self.tolerance);
+        }
         let rank = |face: u32| {
             let (count, distance) = votes.iter().find(|(f, ..)| *f == face).map_or((0, f64::INFINITY), |v| (v.1, v.2));
             let own: f64 =
@@ -140,9 +149,12 @@ pub(super) fn read(s: &Search, room: &mut Room, any_paint: bool, faces: impl FnO
         pc.keeps_outline = !open.contains(&k);
     }
     let fitted: Vec<touching::Fitted> = whole.iter().map(|w| touching::fitted(std::slice::from_ref(&w.upright))).collect();
+    let order: Arc<[u32]> = faces.iter().map(|f| f.id()).collect();
     let search = Search { pieces: &ink, fitted: &fitted, ..*s };
     let verified: Vec<_> = whole.iter().map(|w| w.upright.as_slice()).collect();
-    let (cut, cut_limited) = touching::read_cuts(&search, room, Some(&verified), None, || faces)?;
+    let unread = |cut: &HashMap<usize, Cut>| unread_ink(&search, &shapes, &whole, cut);
+    let united = UnitedInk { verified: &verified, unread: &unread };
+    let (cut, cut_limited) = touching::read_cuts(&search, room, Some(united), None, || faces)?;
     limited |= cut_limited;
     let cut: HashMap<usize, Cut> = cut.into_iter().map(|c| (c.piece(), c)).collect();
     let mut out = vec![];
@@ -156,7 +168,7 @@ pub(super) fn read(s: &Search, room: &mut Room, any_paint: bool, faces: impl FnO
         match room.pieces.checked_sub(letters.len().saturating_sub(1)) {
             Some(left) => {
                 room.pieces = left;
-                out.push(United { piece: shape.piece, letters });
+                out.push(United { piece: shape.piece, letters, order: order.clone(), tolerance: s.tolerance });
             }
             None => limited = true,
         }
@@ -351,6 +363,11 @@ fn read_shape(s: &Search, shape: &Joined, whole: &[Whole], cut: &HashMap<usize, 
         }
     }
     Some(closest)
+}
+
+/// The pieces of ink of the `shapes` that do not read with the readings in `cut`.
+fn unread_ink(s: &Search, shapes: &[Joined], whole: &[Whole], cut: &HashMap<usize, Cut>) -> HashSet<usize> {
+    shapes.iter().filter(|shape| read_shape(s, shape, whole, cut).is_none()).flat_map(|shape| shape.ink.clone()).collect()
 }
 
 /// Whether the cut or font limits may leave part of this shape unread.
