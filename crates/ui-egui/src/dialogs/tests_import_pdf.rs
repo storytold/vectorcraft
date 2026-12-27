@@ -496,6 +496,37 @@ fn ok_places_the_file_its_path_was_set_to() {
     assert_eq!(placed_width(&mut app), 200.0);
 }
 
+/// A place whose `path` was changed takes the text default of the file placed, not the one shown for the file
+/// the dialog read. A choice set in the dialog stays, also when it is the one shown.
+#[test]
+fn a_place_takes_the_text_default_of_the_file_its_path_was_set_to() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-place-other-text");
+    let [plain, other, ai] = ["plain.pdf", "other.pdf", "art.ai"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    for path in [&plain, &other, &ai] {
+        std::fs::write(path, text_pages(2)).unwrap();
+    }
+    for (read, set_to, shown, picked, type_left) in [
+        (&plain, &ai, "outlines", None, 1),
+        (&ai, &plain, "text", None, 0),
+        (&plain, &other, "outlines", Some("text"), 1),
+        (&ai, &other, "text", Some("outlines"), 0),
+        (&ai, &other, "text", Some("text"), 1),
+    ] {
+        let case = format!("{read} to {set_to}, picked {picked:?}");
+        let mut app = app_with_files();
+        set_pdf_text(&mut app, "outlines");
+        crate::place::run_for_user(&mut app, &json!({"path": read, "link": false})).unwrap();
+        assert_eq!(field(&app, "textAs"), shown, "{case}");
+        if let Some(choice) = picked {
+            set(&mut app, "textAs", json!(choice));
+        }
+        set(&mut app, "path", json!(set_to));
+        confirm(&mut app).unwrap();
+        opened(&mut app);
+        assert_eq!(type_objects(&app), type_left, "{case}");
+    }
+}
+
 /// A page placed linked through the dialog keeps the time of a file that did not change, so the file
 /// is not read again to tell.
 #[test]
