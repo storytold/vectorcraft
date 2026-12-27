@@ -499,8 +499,8 @@ impl Canvas {
 
     /// A table that turns the darkest `dark` (0..1) of the object's tones black and the lightest
     /// `light` white, and spreads those between. A tone that fills all between is among the darkest,
-    /// unless it is white. One plate of a CMYK object doesn't tell whether its tone is dark beside
-    /// the rest, so there it stays (see [`Self::stretch`]).
+    /// unless it is white or a pure hue such as red. One plate of a CMYK object doesn't tell whether
+    /// its tone is dark beside the rest, so there it stays (see [`Self::stretch`]).
     pub(super) fn crush(&self, tone: &[u8], dark: f64, light: f64) -> [f32; 256] {
         if matches!(self.channels, Channels::CmyPlane | Channels::KPlane) {
             return self.stretch(tone, dark, light);

@@ -134,8 +134,8 @@ colors.
   colours.
 - Fresco (Brush Size 1–10, default 2; Brush Detail 0–10, default 8; Texture 1–3, default 1): short, coarse
   dabs on dark plaster. The darkest fifth of the object's tones turns black and the lightest fifth white, and
-  busy areas darken, more with Texture. A tone that fills over four fifths of the object turns black, unless it
-  is white.
+  busy areas darken, more with Texture. A tone that fills over four fifths of the object turns black in RGB unless
+  it is white or a pure hue such as red. In a CMYK document that tone stays.
 - Paint Daubs (Brush Size 1–50, default 8; Sharpness 0–40, default 7; Brush Type): thick dabs in which lighter
   paint covers darker. The two rough brushes add light or dark bristle marks, the two wide ones paint flatter,
   wider dabs, which become square as the view is rotated towards the diagonal, and Sparkle adds bright specks

@@ -469,7 +469,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "artistic.fresco",
             "Fresco…",
             ARTISTIC,
-            "{brushSize: 1..10 (2; wider brush dabs), brushDetail: 0..10 (8; more detail paints narrower dabs), texture: 1..3 (1; busy areas darken more)} repaints the object in short, coarse dabs on dark plaster: the darkest fifth of its tones turns black, the lightest fifth white, and busy areas darken. The transparent part of the object's bounds counts as white among its tones. A tone that fills over four fifths of the object turns black in RGB unless it is white. In a CMYK document that tone stays. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
+            "{brushSize: 1..10 (2; wider brush dabs), brushDetail: 0..10 (8; more detail paints narrower dabs), texture: 1..3 (1; busy areas darken more)} repaints the object in short, coarse dabs on dark plaster: the darkest fifth of its tones turns black, the lightest fifth white, and busy areas darken. The transparent part of the object's bounds counts as white among its tones. A tone that fills over four fifths of the object turns black in RGB unless it is white or a pure hue such as red. In a CMYK document that tone stays. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
             json!({"brushSize": 2.0, "brushDetail": 8.0, "texture": 1.0}),
         ),
         r(
