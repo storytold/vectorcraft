@@ -540,6 +540,9 @@ pub(crate) struct BatchStash {
     pub(crate) open: Vec<u64>,
     /// The documents of `open` that its steps closed or replaced (Revert).
     pub(crate) docs: Vec<crate::DocState>,
+    /// The documents of `open` that library items were opened in and that had no file of their own when it started
+    /// ([`crate::cmd::library::Libraries::opened`]).
+    pub(crate) item_docs: Vec<u64>,
     /// The journal as it was before the first `edit.undoGroup.end {cancel: true}` step that took entries out of it.
     /// `None` until then, so other batches copy nothing.
     pub(crate) journal: Option<crate::Journal>,

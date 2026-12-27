@@ -1988,9 +1988,11 @@ fn layer_notes(layer: &Node, notes: &mut Vec<String>) {
 }
 
 /// Whether a document without a file of its own is open to edit `item`, whether or not the library
-/// still has the item.
+/// still has the item. In a running batch, one that a step closed or saved to a file counts too: an
+/// error puts it back ([`crate::interaction::BatchStash::item_docs`]).
 fn open_to_edit(s: &Session, item: &EditedItem) -> bool {
-    s.docs.iter().any(|st| st.path.is_none() && s.libraries.edits.get(&st.uid).and_then(Option::as_ref) == Some(item))
+    let edits_it = |uid: &u64| s.libraries.edits.get(uid).and_then(Option::as_ref) == Some(item);
+    s.docs.iter().any(|st| st.path.is_none() && edits_it(&st.uid)) || s.batch_stash.iter().flat_map(|stash| &stash.item_docs).any(edits_it)
 }
 
 /// Documents open to edit item `item` of library `library` (`None`: any of its items), which was
