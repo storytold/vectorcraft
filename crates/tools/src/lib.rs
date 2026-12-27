@@ -325,8 +325,9 @@ pub trait Tool: Send {
     fn wants_text(&self) -> bool {
         false
     }
-    /// The tool a gradient stop's one-shot pick switches back to after its click (the Eyedropper
-    /// armed by the Gradient panel's eyedropper); None when no such pick is armed.
+    /// The tool a one-shot pick for a gradient stop, a freeform point or the active fill or stroke
+    /// switches back to after its click (the Eyedropper armed by the Gradient panel's or the Fill and
+    /// Stroke popover's eyedropper); None when no such pick is armed.
     fn returns_to(&self) -> Option<&str> {
         None
     }

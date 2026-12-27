@@ -11495,7 +11495,8 @@ already walks Image Trace. Short agent entry points:
   that stroke as it does with nothing selected, and with New Art Has Basic Appearance off the selection's appearance
   does not replace them after a command. They are also the fill and stroke for new art, so another tool chosen
   afterwards keeps them until a command or a new selection changes them. All of this also holds while a Cmd/Ctrl-click
-  with the bucket uses the Selection tool, and while the Eyedropper samples into a stop of the bucket's gradient for
+  with the bucket uses the Selection tool, while the Eyedropper armed with `paint: "livePaintBucket"` samples into the
+  bucket's active color, and while the Eyedropper samples into a stop of the bucket's gradient for
   the Gradient panel's eyedropper (`tool.select {tool: "eyedropper"}`, then
   `tool.setOption {tool: "eyedropper", values: {stop: "livePaintBucket"}}`): the stop
   stays selected, and the click's `paint.sampleColor {color, stop}` recolors that stop of the bucket's gradient and
@@ -14578,8 +14579,13 @@ not sampled, also in a pattern's tiles: a click that samples a color takes the a
 on the path with the pattern still copies from the path. What a live effect such as a drop shadow draws outside its object, and brush art away from its stroke, are not sampled,
 also when the object is in a pattern's tile or a symbol's art: the click takes the art or paper under them. A click where
 no art shows samples no paper, and does nothing, on the transparency grid, outside every artboard, with Alt, while a pick
-is armed (`stop`, `freeformPoint` or `brushKeyColor`), while a pattern is edited, while View Opacity Mask shows a mask,
+is armed (`stop`, `freeformPoint`, `paint` or `brushKeyColor`), while a pattern is edited, while View Opacity Mask shows a mask,
 or for a fill while gradient mesh points are picked. An Alt-click or an armed pick on art works as usual.
+With the option `paint` set to the id of a tool (`tool.select {tool: "eyedropper"}`, then
+`tool.setOption {tool: "eyedropper", values: {paint: "selection"}}`), the next click on art samples only the color there
+into the active fill or stroke through `paint.sampleColor {color}`, also with Shift or Alt held, and switches to that
+tool. A Cmd/Ctrl-click still uses the selection tool and leaves the pick armed. Escape switches to the tool without sampling. `stop`, `freeformPoint` and `paint` disarm one another: the last one set
+takes the click. The eyedroppers of the Fill and Stroke chips' popover and of the Appearance panel's swatches set `paint`.
 The Eyedropper converts gray and RGB pixels with a usable embedded ICC profile to sRGB before averaging them.
 Color sampling of solid path fills and strokes combines paint opacity with the artwork beneath,
 for both native and placed art. CMYK samples combine ink amounts. In preview, translucent fills use their generated

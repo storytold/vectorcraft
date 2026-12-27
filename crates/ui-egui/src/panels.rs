@@ -76,7 +76,7 @@ pub(crate) use vectorcraft_ui_dialogs::panels::{c32, color_key, label_or_name, p
 
 use craft::behavior::{CancelReason, EditEvent, GestureId, IconId, Mixed, Selection};
 use craft::color_ui::GrayModel;
-use craft::color_ui::ui::{ChannelRule, HarmonyCommand};
+use craft::color_ui::ui::{ChannelRule, DropperButton, HarmonyCommand};
 use craft::color_ui::ui::{PaintChip, PaintChipSize, PairWell, SwatchPair, SwatchPairOutput, Well};
 use craft::keymap::CommandRef;
 use craft::theme::Srgba;
@@ -1780,11 +1780,13 @@ fn paint_chip_with_host(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool, pai
 /// CMYK, Web Safe RGB), Invert, Complement and the rest (#4249). The mixer is a dock column wide and keeps its own
 /// Hide Options and Show Recent Colors ([`color::Place`]). It edits the gradient stop selected in the Gradient view,
 /// and a double-click on a stop there opens its color. Swatches keeps its own view, and the Gradient pop-up always
-/// shows its options and presets ([`popup_view`]).
+/// shows its options and presets ([`popup_view`]). The eyedropper of Swatches and the mixer ([`paint_dropper`]) closes
+/// the popover.
 fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
     let view = app.ui.paint_popover.map_or(ChipView::Swatches, |p| p.view);
     let mixer = view == ChipView::Mixer;
     let mut picked = None;
+    let mut sampled = None;
     Row::new().show(ui, |ui, _| {
         let views = [
             ("swatch-book", tl!("Swatches"), ChipView::Swatches),
@@ -1796,6 +1798,7 @@ fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
                 picked = Some(v);
             }
         }
+        sampled = paint_dropper(app, ui, view);
         match view {
             ChipView::Mixer => popup_view::menu_button(ui, color::popup_menu_rows),
             ChipView::Swatches => popup_view::menu_button(ui, swatches::popup_menu_rows),
@@ -1826,6 +1829,65 @@ fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
     if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
         app.ui.paint_popover_size = (if mixer { popup_view } else { sized_for }, size);
     }
+    // After the body, which commits a field left by the click on the eyedropper.
+    if let Some(target) = sampled {
+        app.ui.paint_popover = None;
+        sample_into(app, &target);
+    }
+}
+
+/// The eyedropper of a Fill/Stroke chip popover. A click gives what the next click on the art recolors
+/// ([`sample_into`]): in Swatches the active fill or stroke, as a click on a swatch there does, and in the mixer what its
+/// sliders edit, which can be a gradient stop or a freeform point. The Gradient view shows none here: its stop row has
+/// its own.
+fn paint_dropper(app: &VectorcraftApp, ui: &mut Ui, view: ChipView) -> Option<color::Target> {
+    let target = match view {
+        ChipView::Swatches => color::Target::Paint(None, None),
+        ChipView::Mixer => color::target_now(app),
+        ChipView::Gradient => return None,
+    };
+    let tip = match &target {
+        color::Target::Stop { .. } => tl!("Eyedropper: click the art to sample the stop's colour"),
+        color::Target::Point { .. } => tl!("Eyedropper: click the art to sample the point's colour"),
+        color::Target::Paint(..) => paint_dropper_tip(app.session.fill_active),
+    };
+    dropper_button(app, ui, tip).then_some(target)
+}
+
+/// The tooltip of an eyedropper that samples into a fill (`fill`) or a stroke.
+fn paint_dropper_tip(fill: bool) -> &'static str {
+    if fill { tl!("Eyedropper: click the art to sample the fill's color") } else { tl!("Eyedropper: click the art to sample the stroke's color") }
+}
+
+/// An eyedropper button with the tooltip `tip`, dimmed while nothing can be painted; whether it was clicked.
+fn dropper_button(app: &VectorcraftApp, ui: &mut Ui, tip: &str) -> bool {
+    let dropper = DropperButton::new(tip.to_owned(), Bind::given(false));
+    let out = if paint_controls_enabled(app) {
+        dropper.show(ui)
+    } else {
+        craft::ui::runtime::env::with_env(ui, |env| env.enabled = Some(false), |ui| dropper.show(ui))
+    };
+    out.request.is_some()
+}
+
+/// Arms the Eyedropper for one pick into `target`. A stop or point the mixer shows without one selected is selected
+/// first, for the pick to recolor it. When it can't be selected, as a stop of a picked part of a symbol instance's art
+/// can't, the status line says why and no pick is armed.
+fn sample_into(app: &mut VectorcraftApp, target: &color::Target) {
+    let (option, select) = match target {
+        color::Target::Stop { index, .. } => ("stop", (app.session.selected_stop() != Some(*index)).then_some(("gradient.selectStop", *index))),
+        color::Target::Point { index, .. } => {
+            ("freeformPoint", (app.session.selected_freeform_point() != Some(*index)).then_some(("paint.freeform.selectPoint", *index)))
+        }
+        color::Target::Paint(..) => ("paint", None),
+    };
+    if let Some((cmd, index)) = select
+        && let Err(error) = app.run(cmd, json!({ "index": index }))
+    {
+        app.status(error);
+        return;
+    }
+    gradient::arm_eyedropper(app, option);
 }
 
 /// The largest size a popover body has taken, with an option to let its height settle again.

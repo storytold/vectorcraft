@@ -1786,7 +1786,8 @@ fn show_row_popup(app: &mut VectorcraftApp, ui: &mut Ui, links: &[(RowKey, egui:
 }
 
 /// The swatches a row's swatch shows (`swatches`: the swatches shown, with what they paint and the swatch their paint
-/// comes from), with that swatch chosen; a pick or a press outside puts them away, as does the row leaving the view.
+/// comes from), with that swatch chosen, under an eyedropper that samples a color from the art into the same paint
+/// ([`sampled_paint`]); a pick, the eyedropper or a press outside puts them away, as does the row leaving the view.
 fn show_swatch_popup(app: &mut VectorcraftApp, ui: &mut Ui, swatches: &[(RowKey, Painted, Option<String>, egui::Response)]) {
     let panel = &mut app.ui.appearance_panel;
     let Some(row) = panel.swatches_for else { return };
@@ -1798,13 +1799,56 @@ fn show_swatch_popup(app: &mut VectorcraftApp, ui: &mut Ui, swatches: &[(RowKey,
     };
     let reveal = std::mem::take(&mut panel.reveal_swatch);
     let mut open = true;
+    let mut sampled = false;
     let picked = Popover::new(tl!("Swatches"), Bind::bound(&mut open))
         .opened_by(opener)
-        .show(ui, |ui, _| swatch_picker(app, ui, *target, current.as_deref(), reveal))
+        .show(ui, |ui, _| {
+            sampled = sampled_paint(app, *target).is_some_and(|fill| super::dropper_button(app, ui, super::paint_dropper_tip(fill)));
+            swatch_picker(app, ui, *target, current.as_deref(), reveal)
+        })
         .inner;
-    if !open || picked == Some(true) {
+    if !open || sampled || picked == Some(true) {
         app.ui.appearance_panel.swatches_for = None;
     }
+    if sampled {
+        sample_into(app, *target);
+    }
+}
+
+/// Returns `Some(true)` for a fill eyedropper, `Some(false)` for a stroke eyedropper, or `None` if hidden.
+/// Highlighted characters take precedence over object fill and stroke rows when sampling.
+/// The Characters row offers an eyedropper for type selected alone with no fill row of its own.
+/// On selected art, the eyedropper is hidden when the active tool uses the color for its own paint.
+fn sampled_paint(app: &VectorcraftApp, target: Painted) -> Option<bool> {
+    let on_art = |fill: &bool| !app.session.tool_paints(!*fill);
+    match target {
+        Painted::Item(_) if app.session.proxy_text_selection().is_some() => None,
+        Painted::Item(index) => first_subject(app)?.appearance.items.get(index).map(AppearanceItem::is_fill).filter(on_art),
+        Painted::NewArt { fill } => Some(fill),
+        Painted::CharactersFill { node, .. } => {
+            let st = app.session.active()?;
+            let own_fill = st.doc.node(node)?.appearance.items.iter().any(AppearanceItem::is_fill);
+            (!own_fill && st.selection.subjects() == [node]).then_some(true).filter(on_art)
+        }
+    }
+}
+
+/// Arms the Eyedropper for one pick into `target`, whose row becomes the active one.
+fn sample_into(app: &mut VectorcraftApp, target: Painted) {
+    let (cmd, params) = match target {
+        Painted::Item(index) => {
+            select_row(app, Sel::Item(index));
+            // An active row stays active when the other proxy comes to the front: this brings the row's own forward.
+            ("appearance.setActiveItem", json!({ "index": index }))
+        }
+        Painted::NewArt { fill } => ("paint.toggleActive", json!({ "fill": fill })),
+        Painted::CharactersFill { .. } => {
+            select_row(app, Sel::Contents);
+            ("paint.toggleActive", json!({ "fill": true }))
+        }
+    };
+    super::run_or_report(app, cmd, params);
+    super::gradient::arm_eyedropper(app, "paint");
 }
 
 /// Does the effect have a dialog (any parameters, or a Pathfinder effect's Pathfinder Options)?

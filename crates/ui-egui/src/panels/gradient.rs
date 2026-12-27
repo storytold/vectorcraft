@@ -2388,18 +2388,22 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
 /// selected stop, then hands back to the current tool (or, while a pick is already armed, to the
 /// tool that armed it).
 pub(crate) fn stop_eyedropper(app: &mut VectorcraftApp) {
-    gradient_eyedropper(app, "stop");
+    arm_eyedropper(app, "stop");
 }
 
 pub(crate) fn point_eyedropper(app: &mut VectorcraftApp) {
-    gradient_eyedropper(app, "freeformPoint");
+    arm_eyedropper(app, "freeformPoint");
 }
 
-fn gradient_eyedropper(app: &mut VectorcraftApp, option: &str) {
+/// Chooses the Eyedropper tool for one pick and sets its `option`, which names what the pick recolors, to the tool to
+/// return to. When the Eyedropper can't be chosen, the status line says why and no option is set.
+pub(super) fn arm_eyedropper(app: &mut VectorcraftApp, option: &str) {
     let tool = app.session.tool_id();
     let back = (tool == "eyedropper").then(|| app.session.tool_returns_to()).flatten().unwrap_or_else(|| tool.to_string());
-    app.select_tool("eyedropper");
-    app.session.set_tool_option(option, &json!(back));
+    match app.try_select_tool("eyedropper") {
+        Ok(()) => app.session.set_tool_option(option, &json!(back)),
+        Err(error) => app.status(error),
+    }
 }
 
 /// Open the stop popover for stop `i`, which it selects, under `opener`, the screen rect of the control that opened it.

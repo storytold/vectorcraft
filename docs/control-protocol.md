@@ -651,7 +651,10 @@ note under System Title Bar says that the desktop draws the title bar with Syste
 
 Fill/Stroke chips and panel shortcuts: the Control bar's and Properties' Fill and Stroke chips bring their proxy
 forward (`paint.toggleActive {fill}`) and open a popover with the Swatches panel (Shift-click: the Color panel's mixer);
-a swatch clicked there runs `paint.setFill` / `paint.setStroke`. The Properties panel has them with nothing selected
+a swatch clicked there runs `paint.setFill` / `paint.setStroke`. The popover's eyedropper closes it and selects the
+Eyedropper tool with the tool option `paint` (the tool to return to): the next click on art samples the color there into
+that fill or stroke (`paint.sampleColor {color}`) and switches back. In the mixer, while it edits a gradient stop or a
+freeform point, it sets `stop` or `freeformPoint` for that stop or point. The Properties panel has the chips with nothing selected
 too (they set up the next object), with the Control bar's Stroke link (the Stroke panel as a popover) and weight
 spinner. Panel keys (Brushes F5, Color F6, Layers F7, Color Guide Shift+F3, Graphic Styles Shift+F5, Appearance
 Shift+F6, Align Shift+F7, Transform Shift+F8, Info Cmd+F8, Gradient Cmd+F9, Pathfinder Cmd+Shift+F9, Stroke Cmd+F10,
