@@ -4106,6 +4106,19 @@ fn a_press_takes_no_handle_of_more_anchors_than_the_canvas_marks() {
     assert_eq!(taken(&d, &anchors_of(arch, &[(0, 0)])), Some((arch, 0, 0, true)), "a selected anchor's handle shows");
 }
 
+/// The selected anchors of a path are marked in its order. A selection can still name an anchor that the path
+/// lost, and that one is left out.
+#[test]
+fn marked_anchors_are_the_selected_ones_that_the_path_has() {
+    let (d, arch) = arch_doc();
+    let marked = |s: &Selection| marked_anchors(&d, s).into_iter().map(|(id, si, ai, _)| (id, si, ai)).collect::<Vec<_>>();
+    assert_eq!(marked(&anchors_of(arch, &[(1, 0), (0, 9), (0, 1), (0, 0)])), [(arch, 0, 0), (arch, 0, 1)]);
+    let mut whole = Selection::default();
+    whole.set([arch]);
+    let count = d.node(arch).unwrap().path_data().unwrap().anchors().count();
+    assert_eq!(marked(&whole).len(), count);
+}
+
 /// On a path with too many points to mark, only the selected anchors show. One that does not show
 /// leaves the handle end under it to the press, and a selected one takes the press.
 #[test]

@@ -1268,7 +1268,10 @@ pub fn marked_anchors(doc: &Document, selection: &Selection) -> Vec<(NodeId, usi
     for &id in &selection.objects {
         let Some(pd) = drawn::drawn_part(doc, id, handle_path) else { continue };
         let shown = selection.partial(id);
-        let picked = pd.anchors().filter(|(si, ai, _)| shown.is_none_or(|set| set.contains(&(*si, *ai))));
+        // The picked anchors are looked up, so that a few of a long path do not take a pass over all of it.
+        let every = shown.is_none().then(|| pd.anchors()).into_iter().flatten();
+        let named = shown.into_iter().flatten().filter_map(|&(si, ai)| Some((si, ai, pd.subpaths.get(si)?.anchors.get(ai)?)));
+        let picked = every.chain(named);
         // One past the limit is enough to know that there are too many.
         v.extend(picked.take(MAX_MARKED_ANCHORS + 1 - v.len()).map(|(si, ai, a)| {
             let mut a = *a;
