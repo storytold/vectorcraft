@@ -7,8 +7,8 @@ use craft_image_codecs::{ChannelLayout, CodecError, EncodeOptions, Format, Image
 
 use crate::cmyk::{copied, reserved};
 
-/// The minimum sample size in bytes for [`png_by_rows`]. Writing in bands uses up to about 16 MiB
-/// beyond the samples and compressed PNG, regardless of image size.
+/// The minimum size of the samples, in bytes, for which importers use [`png_by_rows`]. It uses up to
+/// about 16 MiB beside the samples and the PNG, or more if a row is longer than 4 MiB.
 pub const LARGE_IMAGE_BYTES: usize = 32 << 20;
 
 /// About how many bytes of rows are compressed together. The writer splits them over the processor's
@@ -61,6 +61,7 @@ impl PngParts {
 impl Write for PngParts {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         if self.0.last().is_none_or(|part| part.len() >= PART_BYTES) {
+            self.0.try_reserve(1).map_err(|_| Error::other(NO_MEMORY))?;
             self.0.push(reserved(PART_BYTES).map_err(|_| Error::other(NO_MEMORY))?);
         }
         let Some(part) = self.0.last_mut() else { return Ok(0) };

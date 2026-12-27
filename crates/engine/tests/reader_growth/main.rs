@@ -196,11 +196,12 @@ fn the_svg_of_many_gradients_opens_with_all_of_them() {
 /// the file, less than one time more. The image is past the 64 MiB the PDF reader keeps decoded.
 #[test]
 fn one_large_image_opens_without_a_second_copy_of_its_png() {
+    type MakeFile = fn(u32, &[u8]) -> Vec<u8>;
     const SIDE: u32 = 5000;
     let _one = measuring();
     set_up();
     let samples = files::noise(SIDE);
-    let files: [(&str, fn(u32, &[u8]) -> Vec<u8>, f64); 2] = [("a.tif", files::tiff_image, 3.0), ("a.pdf", files::pdf_image, 3.75)];
+    let files: [(&str, MakeFile, f64); 2] = [("a.tif", files::tiff_image, 3.0), ("a.pdf", files::pdf_image, 3.75)];
     for (name, file, most) in files {
         // What the process makes once isn't part of a read.
         Reader::Open(name).prepare(file(8, &samples[..8 * 8 * 3]))().map(drop).unwrap();
@@ -211,6 +212,9 @@ fn one_large_image_opens_without_a_second_copy_of_its_png() {
         assert_eq!(sizes, [Some((SIDE, SIDE))], "{name}");
         let held = read.peak as f64 / samples.len() as f64;
         assert!(held < most, "{name}: {held:.2} times the samples");
+        let png = &doc.images.values().next().unwrap().bytes;
+        let rgb = image::load_from_memory_with_format(png, image::ImageFormat::Png).unwrap().into_rgb8();
+        assert!(rgb.as_raw() == &samples, "{name}: RGB pixels differ");
     }
 }
 
