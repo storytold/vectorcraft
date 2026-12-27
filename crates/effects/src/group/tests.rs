@@ -6341,6 +6341,55 @@ fn an_effect_without_its_raised_areas_is_incomplete() {
         assert_eq!(whole(id, &live, usize::MAX), Ok(true), "{id}");
     }
     assert_eq!(whole("pathfinder.add", &expanded, usize::MAX), Ok(true));
+    // Hard Mix uses the areas only for the transparency of the member in front.
+    assert_eq!(whole("pathfinder.hardMix", &expanded, usize::MAX), Ok(true));
+    let mut clear = expanded.clone();
+    clear[1].opacity = 0.5;
+    assert_eq!(whole("pathfinder.hardMix", &clear, usize::MAX), Err(crate::IncompleteEffect));
+}
+
+/// An effect that an edit gives the clipping path of an expanded copy reshapes the area where the member
+/// is raised, as it reshapes what the canvas shows of the copy.
+#[test]
+fn an_effect_on_the_clipping_path_of_a_copy_moves_the_raised_area() {
+    let mut expanded = {
+        let _marks = MarkRaised::enter();
+        vectorcraft_doc::intertwine::expand(red_under_blue(Some(UPPER_HALF)).children().unwrap())
+    };
+    let clip = Arc::make_mut(&mut expanded[2].children_mut().unwrap()[0]);
+    *clip = with_effect(clip.clone(), effect("distort.transform", serde_json::json!({"moveV": 5})));
+    // The area reaches over the whole overlap now.
+    assert_eq!(red_and_blue(&Document::new(100.0, 100.0), "pathfinder.divide", expanded), (100.0, 50.0, 3));
+}
+
+/// The areas of marked copies are made only until they have more segments than an operation takes, and none
+/// of them raises a member then. An effect that goes by no order makes none.
+#[test]
+fn the_areas_of_copies_are_made_up_to_the_budget() {
+    const SEGMENTS: usize = PATHFINDER_MAX_SEGMENTS / 2;
+    let turn = |i: usize| std::f64::consts::TAU * i as f64 / SEGMENTS as f64;
+    let points = (0..SEGMENTS).map(|i| Point::new(7.5 + 9.0 * turn(i).cos(), -4.0 + 9.0 * turn(i).sin()));
+    let area = PathData { subpaths: vec![craft_geom::SubPath { anchors: points.map(craft_geom::Anchor::corner).collect(), closed: true }] };
+    let mut red = Node::clone(&sq(1, 0.0, RED));
+    red.extras_mut().intertwine_tiers = vec![area; 5];
+    let expanded = {
+        let _marks = MarkRaised::enter();
+        vectorcraft_doc::intertwine::expand(&[Arc::new(red), sq(2, 5.0, BLUE)])
+    };
+    let members: Vec<Arc<Node>> = expanded.iter().cloned().map(Arc::new).collect();
+    assert_eq!(members.len(), 7, "two squares and five copies");
+    // Without the blue square there is nothing to raise the red one over.
+    let alone: Vec<Arc<Node>> = [&members[..1], &members[2..]].concat();
+    // The third area is the first that does not fit.
+    for (op, members, made) in
+        [(PathfinderOp::Divide, &members, (2, 3 * SEGMENTS)), (PathfinderOp::Unite, &members, (2, 0)), (PathfinderOp::Divide, &alone, (1, 0))]
+    {
+        let (mut found, paint) = (vec![], OwnPaint::for_op(op));
+        leaves_of_each(None, members, None, &SymbolNodes::default(), Some(&paint), &mut found);
+        assert_eq!((found.len(), paint.area_segments.get()), made, "{op:?}");
+        assert_eq!(paint.take_raised().len(), 0, "{op:?}");
+    }
+    assert_eq!(red_and_blue(&Document::new(100.0, 100.0), "pathfinder.divide", expanded), (50.0, 100.0, 3));
 }
 
 /// The art drawn for a raised instance counts once more for each of its copies, with its anchors. Past the

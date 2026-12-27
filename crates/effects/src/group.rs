@@ -586,13 +586,24 @@ struct OwnPaint {
     /// Have the areas of some marked copies been left out of `raised` for a limit
     /// ([`SymbolNodes::refused_copies`])?
     unraised: Cell<bool>,
+    /// The segments of the areas of marked copies so far. Past [`PATHFINDER_MAX_SEGMENTS`] no operation
+    /// takes them.
+    area_segments: Cell<usize>,
+    /// Does the operation give the same whichever member is in front ([`paints_by_order`])?
+    unordered: bool,
 }
 
 impl OwnPaint {
     /// For the operands of `op`. The shape modes take the members of a clip group whole. The other
     /// operations keep the pieces of each member apart, and take what the clip group shows.
     fn for_op(op: PathfinderOp) -> Self {
-        OwnPaint { shown: !is_shape_mode(op), lines: op == PathfinderOp::Divide, crops: op == PathfinderOp::Crop, ..Default::default() }
+        OwnPaint {
+            shown: !is_shape_mode(op),
+            lines: op == PathfinderOp::Divide,
+            crops: op == PathfinderOp::Crop,
+            unordered: !paints_by_order(op),
+            ..Default::default()
+        }
     }
 
     /// The region of the clip group in front of `leaves`, those of one member with their places `order`
@@ -652,8 +663,12 @@ impl OwnPaint {
     /// Add the areas where the marked copies among `members` raise some of them, whose leaves are in
     /// `parts`. The search for the member of each copy counts in `nodes`. Once `nodes` refuses some copies,
     /// none of `members` is raised: without some of the copies, a member could be raised over one that is
-    /// raised higher.
+    /// raised higher. No more areas are made once those of the copies are more than an operation takes
+    /// ([`Self::area_segments`]), nor for one that [has no use](Self::unordered) for them.
     fn raise_copies<'a>(&self, members: impl Iterator<Item = &'a Arc<Node>>, parts: &mut [&mut [Node]], nodes: &SymbolNodes) {
+        if self.unordered {
+            return;
+        }
         let members: Vec<Arc<Node>> = members.cloned().collect();
         if !members.iter().any(|c| c.visible && c.extras().raised_copy) {
             return;
@@ -665,22 +680,45 @@ impl OwnPaint {
         }
         for run in runs {
             let first = run.members.start;
-            let raised = run.copies.iter().filter_map(|&(copy, member)| {
-                let (area, rule) = geometry(members.get(copy)?.children()?.first()?)?;
-                Some(po::Raised { part: member - first, area, rule })
-            });
-            self.weave(parts.get_mut(run.members).unwrap_or_default(), raised.collect());
+            let parts = parts.get_mut(run.members).unwrap_or_default();
+            // A member with no other one to pass over needs no areas.
+            if parts.iter().filter(|leaves| !leaves.is_empty()).count() < 2 {
+                continue;
+            }
+            let mut raised = vec![];
+            for (copy, member) in run.copies {
+                if self.area_segments.get() > PATHFINDER_MAX_SEGMENTS {
+                    return;
+                }
+                let area = members.get(copy).and_then(|c| clipped_area(c.clipping_path()?));
+                if let Some((area, rule)) = area {
+                    let segments = area.subpaths.iter().map(|sp| sp.segment_count()).sum::<usize>();
+                    self.area_segments.set(self.area_segments.get() + segments);
+                    raised.push(po::Raised { part: member - first, area, rule });
+                }
+            }
+            self.weave(parts, raised);
         }
     }
 
     /// The areas where members are raised, for an operation that uses them. It is reported as incomplete
-    /// when some are missing.
+    /// when some are missing, and gets none when those of the copies are too many ([`Self::area_segments`]).
     fn take_raised(&self) -> Vec<Vec<po::Raised>> {
-        if self.unraised.get() {
+        let too_many = self.area_segments.get() > PATHFINDER_MAX_SEGMENTS;
+        if self.unraised.get() || too_many {
             crate::note_incomplete_effect();
         }
-        self.raised.take()
+        if too_many { vec![] } else { self.raised.take() }
     }
+}
+
+/// The area that `clip`, the clipping path of a marked copy, shows of it. An edit can have given that path
+/// effects, which reshape the area as on the canvas ([`crate::clip::clip_outline`]).
+fn clipped_area(clip: &Node) -> Option<(PathData, FillRule)> {
+    if clip.appearance.effects.is_empty() && clip.appearance.items.is_empty() {
+        return geometry(clip);
+    }
+    crate::clip::clip_outline(clip).map(|(path, rule)| (PathData::from_bezpath(&path), rule))
 }
 
 /// Is `op` one of the shape modes, which make one shape of each member and one result of them all?
@@ -2456,6 +2494,17 @@ fn paints_by_order(op: PathfinderOp) -> bool {
     matches!(op, Divide | Trim | Merge | Crop | HardMix | SoftMix)
 }
 
+/// Does what `op` gives of `leaves` depend on which of them is in front in a place? Hard Mix mixes the same
+/// color in any order, and the shape in front gives only its transparency.
+fn depends_on_order<'a>(op: PathfinderOp, leaves: impl Iterator<Item = &'a Node>) -> bool {
+    if op != PathfinderOp::HardMix {
+        return paints_by_order(op);
+    }
+    let mut looks = leaves.map(|l| (l.opacity, l.blend));
+    let first = looks.next();
+    looks.any(|look| Some(look) != first)
+}
+
 /// `leaves` without the marks of the members they are part of ([`vectorcraft_doc::NodeExtras::woven`]),
 /// which mean nothing outside the operation that took them.
 fn unmarked(mut leaves: Vec<Node>) -> Vec<Node> {
@@ -2507,12 +2556,10 @@ fn weaves_of<'a>(raised: &[Vec<po::Raised>], by_paint: bool, stack: impl Iterato
 }
 
 /// [`weaves_of`] the stack `shapes`, which `op` takes and whose keys index `sources`. None when nothing that
-/// `op` gives depends on which shape is in front.
+/// `op` gives depends on which shape is in front ([`depends_on_order`]).
 fn weaves_of_shapes(op: PathfinderOp, raised: &[Vec<po::Raised>], by_paint: bool, shapes: &[po::Shape], sources: &[Node]) -> Vec<po::Weave> {
     let taken: Vec<&Node> = shapes.iter().filter_map(|s| sources.get(s.key as usize)).collect();
-    // Hard Mix mixes the same color in any order. The shape in front gives only its transparency.
-    let look = |n: &Node| (n.opacity, n.blend);
-    if op == PathfinderOp::HardMix && taken.windows(2).all(|w| look(w[0]) == look(w[1])) {
+    if !depends_on_order(op, taken.iter().copied()) {
         return vec![];
     }
     // Crop cuts the others to its last shape and gives nothing of that one, wherever it is raised.
@@ -2968,8 +3015,12 @@ fn pathfinder_pieces(
                 (shaped_leaves(doc, lv, &mut segments), order)
             })
             .unzip();
-        paint.raise_copies(stack.iter(), &mut all.iter_mut().map(Vec::as_mut_slice).collect::<Vec<_>>(), nodes);
-        let raised = if paints_by_order(op) { paint.take_raised() } else { vec![] };
+        let raised = if depends_on_order(op, all.iter().flatten().filter(|l| !has_no_points(l))) {
+            paint.raise_copies(stack.iter(), &mut all.iter_mut().map(Vec::as_mut_slice).collect::<Vec<_>>(), nodes);
+            paint.take_raised()
+        } else {
+            vec![]
+        };
         let Some(raised) = fitting_raised(all.iter().flatten().chain(&crop_region), raised, nodes) else {
             return past_budget(all.into_iter().flatten().collect(), members, nodes, taken_in);
         };
