@@ -419,6 +419,7 @@ impl<'a> Device<'a> for Builder<'_> {
         // of a nonuniform stroke whose path is outside the artboard.
         let visible_off_page = self.uneven_off_page_stroke(path, &bp, transform, draw_mode);
         if visible_off_page.is_none() && self.hold_glyph_stroke(path, transform, paint, draw_mode, walked) {
+            self.actual.end_pass();
             return;
         }
         self.flush_text();
