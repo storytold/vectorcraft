@@ -493,6 +493,7 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
             let options = vectorcraft_eps::AiEditingOptions {
                 title: doc.info_title().to_owned(),
                 created: doc.metadata.created.or(created),
+                effect_pixels: true,
                 ..Default::default()
             };
             // Colors are worked out in the document's own spaces, whichever document is in front.

@@ -27,6 +27,7 @@ mod assets;
 mod blends;
 mod brushes;
 mod copies;
+mod effect_looks;
 mod envelopes;
 mod expanded;
 mod folds;
@@ -125,6 +126,8 @@ pub(super) const MASKED_SUBLAYERS: &str = "sublayers of layers with opacity mask
 pub(super) const DEEP_MASKS: &str =
     "opacity masks more than 8 deep in opacity masks, symbols, live objects and pattern tiles are left out of the editing data for other apps";
 pub(super) const EFFECTS: &str = "live effects other than geometry effects are left out of the editing data for other apps";
+pub(super) const EFFECT_LOOKS: &str = "some shadows, glows, feathers and blurs show in other apps only once their object is edited: those of images, symbol instances, meshes, blends and envelopes, of the members of a group with effects or a style, of brushed strokes, strokes of varying width and dashes aligned to corners, of objects with patterns, several gradients, effects on a fill or stroke, other live effects beside them or two shadows, glows or blurs, and those past the first 33,554,432 pixels of them. Looks that need opacity masks nested too deep keep only their vector art. Feather looks that keep a gradient may show sharp color edges";
+pub(super) const CMYK_EFFECT_LOOKS: &str = "some effect looks in this CMYK document use RGB pixels and lose their original inks";
 pub(super) const HIDDEN_EFFECTS: &str = "hidden objects in a group, layer or compound shape with a Pathfinder operation are written without the effects that change its shape or place, and those other than plain paths are left out of symbols and patterns, in the editing data for other apps";
 pub(super) const SWATCHES: &str = "freeform gradient swatches, gradient swatches of more than 256 stops, and pattern swatches whose patterns the data can't define, are left out of the editing data for other apps";
 pub(super) const SYMBOL_LIMIT: &str = "symbol instances past 16,000,000 objects of symbol art in all are left out of the editing data for other apps";
@@ -783,6 +786,12 @@ pub(super) struct Writer<'a> {
     /// An object's drawn look is being written: no object in it is written with a style, and its
     /// effects are the style's.
     in_look: bool,
+    /// Drawn looks hold what shadows, glows, feathers and blurs draw ([`effect_looks`]).
+    pub(super) effect_pixels: bool,
+    /// How many more pixels of them the looks may hold.
+    look_pixels_left: usize,
+    /// The document they are drawn in, made for the first of them.
+    effect_stage: Option<Box<effect_looks::EffectStage>>,
     /// How many parts of art drawn for an object (a live object's art, a symbol instance's art, a
     /// brushed stroke's pieces) the art being written is in. Text wrap options are written only
     /// outside them, since only the document's own objects wrap type.
@@ -1087,6 +1096,9 @@ impl<'a> Writer<'a> {
             applied_groups: HashSet::new(),
             styles: styles::Styles::new(doc),
             in_look: false,
+            effect_pixels: false,
+            look_pixels_left: effect_looks::MAX_LOOK_PIXELS,
+            effect_stage: None,
             drawn: 0,
             wrap_moved: false,
             brush_set: brushes::Brushes::default(),

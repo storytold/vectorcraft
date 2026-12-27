@@ -13,6 +13,7 @@ use vectorcraft_doc::{
 use super::*;
 
 mod copies;
+mod effect_pixels;
 mod expanded;
 mod on_path;
 mod placed_brushes;
@@ -22729,7 +22730,7 @@ fn effects_in_a_styled_objects_mask_are_warned_about() {
         Rect::new(10.0, 10.0, 40.0, 25.0),
         solid(Color::gray(0.0)),
         Paint::None,
-        vec![fx("blur.gaussian", serde_json::json!({}))],
+        vec![fx("blur.gaussian", serde_json::json!({"linear": true}))],
     );
     n.extras_mut().mask = Some(OpacityMask { art: Arc::new(blurred), clip: true, invert: false, disabled: false, linked: true }.into());
     doc.insert(Some(layer), usize::MAX, n).unwrap();
@@ -29875,7 +29876,7 @@ fn appearances_written_as_their_drawn_look() {
                 g
             }),
         ),
-        ("an effect the style doesn't hold", Box::new(|doc| plain_rect(doc, "B", vec![fx("blur.gaussian", serde_json::json!({}))]))),
+        ("an effect the style doesn't hold", Box::new(|doc| plain_rect(doc, "B", vec![fx("blur.gaussian", serde_json::json!({"linear": true}))]))),
         (
             "a group whose member's stroke is written as its outline",
             Box::new(|doc| {
@@ -30928,7 +30929,7 @@ fn effects_in_a_pattern_a_styled_look_uses_are_warned_about() {
         Rect::new(2.0, 2.0, 8.0, 8.0),
         solid(Color::BLACK),
         Paint::None,
-        vec![fx("blur.gaussian", serde_json::json!({}))],
+        vec![fx("blur.gaussian", serde_json::json!({"linear": true}))],
     );
     let mut grid = vectorcraft_doc::PatternDef::new("Grid", vec![Arc::new(dot)]);
     grid.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
@@ -30956,7 +30957,7 @@ fn a_style_that_isnt_written_defines_no_gradient() {
             AppearanceItem::Fill(FillLayer { visible: false, ..FillLayer::new(graded) }),
             AppearanceItem::Stroke(StrokeLayer::new(solid(Color::BLACK), 2.0)),
         ],
-        effects: vec![fx("blur.gaussian", serde_json::json!({}))],
+        effects: vec![fx("blur.gaussian", serde_json::json!({"linear": true}))],
         contents_index: None,
     };
     let n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), ap);
