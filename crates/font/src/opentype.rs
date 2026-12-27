@@ -307,7 +307,7 @@ pub struct Plan {
     pub(crate) vertical_writing: Option<VerticalWriting>,
     bearing_placements: BTreeMap<char, BearingPlacement>,
     pub(crate) palettes: Vec<BTreeMap<[u8; 3], [u8; 3]>>,
-    /// Whether the font has color layers and also takes them as SVG glyphs.
+    /// Whether the font also takes its color layers as SVG glyphs.
     pub(crate) svg_glyphs: bool,
     replacements: BTreeMap<Tag, BTreeMap<char, char>>,
     fractions: BTreeMap<Vec<char>, char>,
@@ -1571,7 +1571,7 @@ impl Features {
         plan.drop_unused_axes();
         plan.width_axis = self.width_axis;
         plan.slant_axis = self.slant_axis;
-        plan.svg_glyphs = self.svg_glyphs && !plan.layers.is_empty();
+        plan.svg_glyphs = self.svg_glyphs;
         let mut add_replacements = |tag, text: &str| -> Result<(), String> {
             let mut substitutions = BTreeMap::new();
             for (input, output) in rules(text)? {

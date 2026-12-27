@@ -544,8 +544,11 @@ pub(crate) fn compile_proof(letters: &Letters, family: &str, pairs: &str) -> Res
     sfnt(letters, family, pairs, Flavor::Proof)
 }
 
-enum Flavor {
+/// What a font is compiled for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Flavor {
     TrueType,
+    /// A TrueType font that proofs and previews are drawn from.
     Proof,
     Web,
     Cff,
@@ -844,9 +847,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     };
     let mut font = FontBuilder::new();
     let gdef = crate::opentype::add_tables(&mut font, &mut name, letters, &ids, &named_ids, cff)?;
-    if letters.plan.svg_glyphs && !matches!(flavor, Flavor::Proof) {
-        crate::svg_glyphs::add_table(&mut font, letters, &ids, cff)?;
-    }
+    crate::svg_glyphs::add_table(&mut font, letters, &ids, flavor)?;
     name.name_record.sort();
     font.add_table(&head)
         .and_then(|f| f.add_table(&hhea))

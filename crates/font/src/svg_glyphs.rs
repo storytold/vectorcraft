@@ -1,5 +1,5 @@
 //! The `SVG ` table: the color layers of each glyph as an SVG document, for programs that do not draw COLR.
-use crate::design::Letters;
+use crate::design::{Flavor, Letters};
 use crate::gradients::{positioned, stop_rgb};
 use craft_geom::{Affine, BezPath};
 use std::collections::BTreeMap;
@@ -14,10 +14,14 @@ const HEADER_BYTES: usize = 10;
 /// The bytes of one record of the document list.
 const RECORD_BYTES: usize = 12;
 
-/// Adds the `SVG ` table with a document for each glyph with color layers, in the colors of the original palette.
-/// `ids` are the glyphs of the font by character. The layers have the outlines that the font has for them, which are
-/// cubic when `cff` is set.
-pub(crate) fn add_table(font: &mut write_fonts::FontBuilder<'_>, letters: &Letters, ids: &BTreeMap<char, u16>, cff: bool) -> Result<(), String> {
+/// Adds the `SVG ` table with a document for each glyph with color layers, in the colors of the original palette, when
+/// the font takes SVG glyphs and is not for a proof. `ids` are the glyphs of the font by character. The layers have the
+/// outlines that the font of this `flavor` has for them.
+pub(crate) fn add_table(font: &mut write_fonts::FontBuilder<'_>, letters: &Letters, ids: &BTreeMap<char, u16>, flavor: Flavor) -> Result<(), String> {
+    if !letters.plan.svg_glyphs || letters.plan.layers.is_empty() || flavor == Flavor::Proof {
+        return Ok(());
+    }
+    let cff = flavor == Flavor::Cff;
     if letters.plan.is_variable() {
         return Err("SVG color glyphs cannot change along an axis. Turn them off or remove the variable axes.".into());
     }
