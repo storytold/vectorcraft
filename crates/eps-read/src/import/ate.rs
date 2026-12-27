@@ -19,12 +19,15 @@
 //! offset from it. A right-to-left paragraph (key `33` of its attributes) swaps the two: its
 //! "left"-aligned lines end at the anchor and its "right"-aligned ones start there. The frame of the
 //! story gives a matrix that carries that layout onto the canvas of the app, which is 16383 points a
-//! side; the canvas's centre, 8191.5, is the centre of the file's `%AI3_TemplateBox`. A story without
-//! a layout has its point type's anchor at its frame's point. See [`Story::place`].
+//! side, with its centre at 8191.5. The `/RulerOrigin` entry after the text document's characters is the
+//! canvas point of the art's origin; a file without one has the canvas's centre at the centre of its
+//! `%AI3_TemplateBox` ([`type_center`]). A story without a layout has its point type's anchor at its
+//! frame's point. See [`Story::place`].
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use craft_eps::ai_lex::{Lexer, Tok};
 use craft_geom::path::measured_arclen;
 use craft_geom::{Affine, PathData, Point, Rect};
 use kurbo::{BezPath, CubicBez, Line, ParamCurve, ParamCurveArclen, ParamCurveDeriv, PathEl, PathSeg, QuadBez};
@@ -36,7 +39,7 @@ use vectorcraft_doc::{
     TextStyleDef,
 };
 
-use super::ai::TypePaint;
+use super::ai::{MAX_AI_ART_COORD, TypePaint};
 
 mod names;
 
@@ -1211,20 +1214,15 @@ impl Texts {
 
     /// The text document in the editing copy `data`, if it has one that can be read.
     pub(super) fn read(data: &[u8]) -> Option<Texts> {
-        fn find(h: &[u8], n: &[u8], from: usize) -> Option<usize> {
-            h.get(from..)?.windows(n.len()).position(|w| w == n).map(|p| p + from)
-        }
         #[cfg(test)]
         TEXTS_READS.set(TEXTS_READS.get() + 1);
-        let start = find(data, b"%AI11_BeginTextDocument", 0)?;
-        let from = find(data, b"/ASCII85Decode", start)? + b"/ASCII85Decode".len();
-        // Each line after the first starts with a `%`, and the end may be split across two of them.
-        let end = super::lex::ascii85_end(data.get(from..)?)?.end + from;
+        let (packed, _) = packed_document(data)?;
         // ASCII85 makes at most four bytes of a character (`z`): more than this would be over `MAX_BYTES`.
-        if end - from > MAX_BYTES / 4 {
+        if packed.len() > MAX_BYTES / 4 {
             return None;
         }
-        let packed: String = String::from_utf8_lossy(data.get(from..end)?)
+        // Each line after the first starts with a `%`, and the end may be split across two of them.
+        let packed: String = String::from_utf8_lossy(packed)
             .split(['\r', '\n'])
             .enumerate()
             .map(|(i, l)| if i > 0 { l.strip_prefix('%').unwrap_or(l) } else { l })
@@ -1738,8 +1736,73 @@ fn laid_out_lines(found: &[&Val], text: &str) -> Vec<(usize, bool)> {
     out
 }
 
-/// A point of the canvas (y down) in the units of the art (y up), given the centre `template` of
-/// the file's template box.
+/// The ASCII85 data of the text document in the editing copy `data`, its `~>` included, and what follows it.
+fn packed_document(data: &[u8]) -> Option<(&[u8], &[u8])> {
+    const KEY: &[u8] = b"/ASCII85Decode";
+    let section = data.get(super::lex::find(data, b"%AI11_BeginTextDocument")?..)?;
+    let packed = section.get(super::lex::find(section, KEY)? + KEY.len()..)?;
+    packed.split_at_checked(super::lex::ascii85_end(packed)?.end)
+}
+
+/// The canvas's centre in the units of the art, as the text document in the editing copy `data` is laid out: its
+/// `x y /RulerOrigin` entry, which follows its characters, is the canvas point of the art's origin. Without a
+/// readable one that puts the centre within [`MAX_AI_ART_COORD`] of the art's origin, the centre of the file's
+/// template box `template`. The two agree in files saved for version 14 and later. A file saved for versions 11 to 13
+/// has the template box round its artboard, and its text document stays where it was when the artboard is resized or
+/// moved.
+pub(super) fn type_center(data: &[u8], template: Option<[f64; 4]>) -> Option<(f64, f64)> {
+    let origin = packed_document(data).and_then(|(_, rest)| ruler_origin(rest));
+    let center = origin.map(|(x, y)| (CANVAS_CENTRE - x, y - CANVAS_CENTRE));
+    center.filter(|(x, y)| x.abs().max(y.abs()) <= MAX_AI_ART_COORD).or_else(|| template.map(box_center))
+}
+
+/// The centre of the box `[x0, y0, x1, y1]`.
+pub(super) fn box_center([x0, y0, x1, y1]: [f64; 4]) -> (f64, f64) {
+    ((x0 + x1) / 2.0, (y0 + y1) / 2.0)
+}
+
+/// The `x y /RulerOrigin` entry in the text document's own dictionary. Scan what follows its characters in `rest`
+/// up to the `;` that ends that dictionary, the end of its section or the start of another one.
+fn ruler_origin(rest: &[u8]) -> Option<(f64, f64)> {
+    let mut lex = Lexer::new(rest);
+    let mut depth = 0usize;
+    let mut array_depth = 0usize;
+    let mut entry = Vec::with_capacity(3);
+    let mut invalid = false;
+    while let Some(t) = lex.next_token() {
+        match t.tok {
+            Tok::Word(b":") => {
+                depth = depth.saturating_add(1);
+                invalid = true;
+            }
+            Tok::Word(b";") if depth != 0 => depth -= 1,
+            Tok::Word(b"[") if depth == 0 => {
+                array_depth = array_depth.saturating_add(1);
+                invalid = true;
+            }
+            Tok::Word(b"]") if depth == 0 && array_depth != 0 => array_depth -= 1,
+            Tok::Word(b";") if array_depth != 0 => break,
+            Tok::Word(b";" | b",") if depth == 0 && array_depth == 0 => {
+                if !invalid && let [Tok::Num(x), Tok::Num(y), Tok::Name(b"RulerOrigin")] = entry.as_slice() {
+                    return Some((*x, *y));
+                }
+                if matches!(t.tok, Tok::Word(b";")) {
+                    break;
+                }
+                entry.clear();
+                invalid = false;
+            }
+            Tok::Comment(c) if c.starts_with(b"AI11_EndTextDocument") || c.starts_with(b"AI11_BeginTextDocument") => return None,
+            Tok::Comment(_) => {}
+            tok if !invalid && entry.len() < 3 => entry.push(tok),
+            _ => invalid = true,
+        }
+    }
+    None
+}
+
+/// A point of the canvas (y down) in the units of the art (y up), given the canvas's centre
+/// `template` there ([`type_center`]).
 fn to_art((x, y): (f64, f64), template: (f64, f64)) -> (f64, f64) {
     (x - CANVAS_CENTRE + template.0, CANVAS_CENTRE + template.1 - y)
 }
@@ -2451,7 +2514,7 @@ impl Story {
     }
 
     /// The anchor of the story on the file's canvas: `(x, y)` in the units of the art, y up, given
-    /// the centre `(tx, ty)` of the file's template box.
+    /// the canvas's centre `(tx, ty)` there ([`type_center`]).
     pub(super) fn place(&self, template: (f64, f64)) -> (f64, f64) {
         let [a, b, c, d, e, f] = self.matrix();
         to_art((a * self.anchor.0 + c * self.anchor.1 + e, b * self.anchor.0 + d * self.anchor.1 + f), template)
@@ -4986,6 +5049,53 @@ mod tests {
         assert_eq!(one.get("3"), Some(&Val::Bool(true)));
         assert!(one.is_node("Name"));
         assert_eq!(v.get("0").unwrap().str(), Some("a)b\n"));
+    }
+
+    /// The canvas's centre comes from the `/RulerOrigin` entry of the text document's own dictionary, else from the
+    /// template box.
+    #[test]
+    fn the_canvas_centre_is_the_text_documents_own_when_it_gives_one() {
+        let section =
+            |entry: &str| format!("%AI11_BeginTextDocument\r/AI11TextDocument : /ASCII85Decode ,\r%zz~>\r{entry};\r%AI11_EndTextDocument\r");
+        let template = Some([90.0, 40.0, 110.0, 60.0]);
+        let center = |data: &str| type_center(data.as_bytes(), template);
+        let own = section("7591 8251.25 /RulerOrigin ,\r");
+        assert_eq!(center(&own), Some((600.5, 59.75)));
+        assert_eq!(type_center(own.as_bytes(), None), Some((600.5, 59.75)), "a file without a template box");
+        for same in [
+            "%_7591 8251.25 /RulerOrigin ,\r",
+            "7591 8251.25\r% a comment\r/RulerOrigin ,\r",
+            "/Nested : 1 /Value , ; /Other ,\r7591 8251.25 /RulerOrigin ,\r",
+            "7591 8251.25 /RulerOrigin ",
+        ] {
+            assert_eq!(center(&section(same)), Some((600.5, 59.75)), "{same}");
+        }
+        let of_another = section("") + "7591 8251 /RulerOrigin ,\r";
+        let after_the_dictionary = section(";\r7591 8251 /RulerOrigin ,\r");
+        let after_the_section = section("").replace(";\r", "") + "7591 8251 /RulerOrigin ,\r";
+        let before_another = section("").replace(";\r%AI11_EndTextDocument\r", "") + &own;
+        for bad in [
+            after_the_section,
+            section("7591 8251 /RulerOrigin\r").replace(";\r", ""),
+            section("/Nested : 7591 8251 /RulerOrigin , ;\r"),
+            section("[ 7591 8251 /RulerOrigin ] /Other ,\r"),
+            section("7591 8251 /RulerOrigin /Other ,\r"),
+            section("1 7591 8251 /RulerOrigin ,\r"),
+            section("% 7591 8251 /RulerOrigin ,\r"),
+            section(""),
+            section("8251 /RulerOrigin ,\r"),
+            section("x 8251 /RulerOrigin ,\r"),
+            section("7591 inf /RulerOrigin ,\r"),
+            section("7591 8000000 /RulerOrigin ,\r"),
+            section("-8000000 8251 /RulerOrigin ,\r"),
+            before_another,
+            of_another,
+            after_the_dictionary,
+            String::new(),
+        ] {
+            assert_eq!(center(&bad), Some((100.0, 50.0)), "{bad}");
+        }
+        assert_eq!(type_center(b"", None), None);
     }
 
     #[test]

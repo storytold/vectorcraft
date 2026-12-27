@@ -26,7 +26,7 @@ pub(super) struct MaskPlaces<'a> {
     pub(super) own: &'a HashMap<NodeId, Option<BezPath>>,
     /// The frames and paths by story and frame ([`super::ai::text_frames`]).
     pub(super) scanned: &'a HashMap<(u32, usize), BezPath>,
-    /// The center of the file's template box.
+    /// The text document's canvas center in the units of the art, y up ([`type_center`](crate::import::ate::type_center)).
     pub(super) template: Option<(f64, f64)>,
     /// Art space → the document, or the patterns' space.
     pub(super) to_doc: Affine,
