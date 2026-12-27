@@ -190,11 +190,22 @@ struct Comparison<'a> {
     steps_differ: bool,
     /// Are the steps of a blend left out, and only its keys compared?
     only_keys: bool,
+    /// Are the objects compared now in the source of a repeat? Copies keep Random there
+    /// ([`crate::random_transform::settle_deep`]).
+    in_source: bool,
 }
 
 impl<'a> Comparison<'a> {
     fn new(compared: &'a Cell<usize>) -> Self {
-        Self { compared, settled: HashMap::new(), weights: HashMap::new(), grouped: HashMap::new(), steps_differ: false, only_keys: false }
+        Self {
+            compared,
+            settled: HashMap::new(),
+            weights: HashMap::new(),
+            grouped: HashMap::new(),
+            steps_differ: false,
+            only_keys: false,
+            in_source: false,
+        }
     }
 }
 
@@ -221,10 +232,10 @@ impl Comparison<'_> {
         None
     }
 
-    /// Do `a`, a member, and `b`, the art of a copy, hold the same shapes with the same paint, opacity and
-    /// blend mode, and with the same effects if `effects` says so? Their ids, names and opacity masks are
-    /// not compared: a copy holds other ids, and the values that the member takes from its random Transform
-    /// effects.
+    /// Do `a`, a member, and `b`, the art of a copy, hold the same shapes with the same paint, opacity,
+    /// blend mode and isolated blending, and with the same effects if `effects` says so? Their ids, names
+    /// and opacity masks are not compared: a copy holds other ids, and the values that the member takes from
+    /// its random Transform effects.
     fn draws_alike(&mut self, a: &Node, b: &Node, effects: bool) -> bool {
         if !self.takes(1) {
             return false;
@@ -232,7 +243,9 @@ impl Comparison<'_> {
         if std::ptr::eq(a, b) {
             return true;
         }
-        if a.visible != b.visible || a.opacity != b.opacity || a.blend != b.blend || a.appearance.items.len() != b.appearance.items.len() {
+        if (a.visible, a.opacity, a.blend, a.isolate) != (b.visible, b.opacity, b.blend, b.isolate)
+            || a.appearance.items.len() != b.appearance.items.len()
+        {
             return false;
         }
         // The points first: they tell most paths apart at the first anchor.
@@ -245,9 +258,16 @@ impl Comparison<'_> {
         if !self.takes(steps) {
             return false;
         }
-        let settled = self.settled(a);
+        let settled = if self.in_source { None } else { self.settled(a) };
         let a = settled.as_deref().unwrap_or(a);
-        looks_alike(&a.appearance, &b.appearance, effects) && self.holds_alike(a, b, effects)
+        if !looks_alike(&a.appearance, &b.appearance, effects) {
+            return false;
+        }
+        let around = self.in_source;
+        self.in_source |= matches!(a.kind, NodeKind::Repeat(_));
+        let alike = self.holds_alike(a, b, effects);
+        self.in_source = around;
+        alike
     }
 
     /// The part of [`Self::draws_alike`] for the kinds of `a` and `b` and the objects in them.
@@ -258,16 +278,18 @@ impl Comparison<'_> {
                 (rule, clipping, guide) == (r, c, g)
             }
             // A blend whose keys take random values is copied as the group of its keys and steps.
-            (NodeKind::Blend { children: keys, .. }, NodeKind::Group { children: art, clip: false }) => {
-                let ends = [(keys.first(), art.first()), (keys.last(), art.last())];
-                let same_ends =
-                    keys.len() <= art.len() && ends.into_iter().all(|(key, end)| key.zip(end).is_some_and(|(k, e)| self.draws_alike(k, e, effects)));
-                if !same_ends {
+            (NodeKind::Blend { children: keys, spec }, NodeKind::Group { children: art, clip: false }) => {
+                // The group holds the keys where the blend draws them, which a spine can move and turn.
+                let placed = spec.spine.is_some() || spec.orientation == crate::live::BlendOrientation::AlignToPath;
+                if keys.len() > art.len() || (!placed && !self.same_ends(keys, art, effects)) {
                     return false;
                 }
                 // The keys tell what they can where the group is refused.
-                let Some(group) = self.grouped(a) else { return true };
+                let Some(group) = self.grouped(a) else { return !placed || self.same_ends(keys, art, effects) };
                 let made = group.children().map_or(&[][..], Vec::as_slice);
+                if placed && !self.same_ends(made, art, effects) {
+                    return false;
+                }
                 if self.only_keys {
                     // The steps have no ids, and the keys keep theirs.
                     let mut rest = art.iter();
@@ -296,10 +318,16 @@ impl Comparison<'_> {
                                 && self.draws_alike(j, k, effects)
                         })
                 }
-                (None, None) => x == y && placed_alike(a, b),
+                (None, None) => x == y && a.projection() == b.projection() && placed_alike(a, b),
                 _ => false,
             },
         }
+    }
+
+    /// Are the first of `keys` and of `art` alike, and the last of both?
+    fn same_ends(&mut self, keys: &[Arc<Node>], art: &[Arc<Node>], effects: bool) -> bool {
+        let ends = [(keys.first(), art.first()), (keys.last(), art.last())];
+        ends.into_iter().all(|(key, end)| key.zip(end).is_some_and(|(k, e)| self.draws_alike(k, e, effects)))
     }
 
     /// The group that `blend` draws as ([`crate::live::blend_as_group_to_compare`]).
@@ -1062,6 +1090,38 @@ mod tests {
         assert_eq!(copies_among(&art, &Cell::new(0)), [(2, 0)]);
     }
 
+    /// Of two repeats that differ only in the random move of the path they repeat, a copy belongs to the one
+    /// with its settings, which both of them keep as they are.
+    #[test]
+    fn a_copy_belongs_to_the_repeat_with_its_random_source() {
+        let repeat = |id: u64, by: f64| {
+            let mut source = Node::clone(&moved(&square(id + 1, 0.0)));
+            source.appearance.effects[0].params["moveH"] = by.into();
+            Node::new(NodeId(id), NodeKind::Repeat(crate::RepeatSpec::repeater(vec![Arc::new(source)], square(id + 2, 0.0))))
+        };
+        let art = marked_art(&[Arc::new(repeat(10, 10.0)), raise(repeat(20, 30.0)), square(3, 5.0)]);
+        assert_eq!(copies_among(&art, &Cell::new(0)), [(3, 1)]);
+    }
+
+    /// The copy of a blend whose spine turns its last key belongs to that blend, and not to one below it
+    /// that keeps the direction of its keys.
+    #[test]
+    fn a_copy_belongs_to_the_blend_whose_spine_turns_its_keys() {
+        use crate::live::{BlendOrientation, BlendSpacing, BlendSpec};
+        let blend = |id: u64, orientation: BlendOrientation| {
+            let bent = [Point::new(5.0, 5.0), Point::new(25.0, -35.0), Point::new(45.0, 5.0)];
+            let spine = PathData::single(craft_geom::SubPath::polyline(&bent, false));
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(1), orientation, spine: Some(spine), key_anchors: vec![0, 2], ..Default::default() };
+            let keys = vec![moved(&square(id + 1, 0.0)), square(id + 2, 40.0)];
+            Node::new(NodeId(id), NodeKind::Blend { children: keys, spec: Box::new(spec) })
+        };
+        let members = [Arc::new(blend(10, BlendOrientation::AlignToPage)), raise(blend(20, BlendOrientation::AlignToPath)), square(3, 5.0)];
+        let art = marked_art(&members);
+        let last = |n: &Node| n.children().unwrap().last().unwrap().path_data().unwrap().subpaths[0].anchors[0].p;
+        assert!(last(&art[3].children().unwrap()[1]).distance(last(&members[1])) > 1.0, "the copy holds the turned key");
+        assert_eq!(copies_among(&art, &Cell::new(0)), [(3, 1)]);
+    }
+
     /// A member whose effect holds an image as text has room for its copy.
     #[test]
     fn a_copy_belongs_to_a_member_whose_effect_holds_an_image() {
@@ -1175,7 +1235,17 @@ mod tests {
             let fill = Some(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
             n.extras_mut().symbol_overrides = vec![crate::SymbolOverride { fill, ..Default::default() }];
         };
-        let cases: [(&str, [Node; 2], Change); 4] = [
+        let multiplied = |id: u64| {
+            let mut child = Node::clone(&square(id + 1, 0.0));
+            child.blend = vectorcraft_color::BlendMode::Multiply;
+            Node::group(NodeId(id), vec![Arc::new(child)])
+        };
+        let cases: [(&str, [Node; 2], Change); 6] = [
+            ("isolated blending", [multiplied(10), multiplied(20)], |n| n.isolate = true),
+            ("a perspective", [instance(10), instance(20)], |n| {
+                let projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.01, 0.0, 1.0]);
+                n.extras_mut().perspective = Some(Box::new(crate::PerspectiveAttachment { projection, ..Default::default() }));
+            }),
             ("a recolored object", [instance(10), instance(20)], recolor),
             ("a stroke scale", [instance(10), instance(20)], |n| n.extras_mut().art_stroke_scale = Some(2.0)),
             ("a Repeater color", [instance(10), instance(20)], |n| {

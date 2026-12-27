@@ -3696,12 +3696,20 @@ impl SymbolNodes {
     }
 
     /// Run `f`, which evaluates art outside the region and the envelope that this count is used in now
-    /// with an outline hook of its own, on the same count.
+    /// with an outline hook of its own, on the same counts.
     fn apart<T>(&self, f: impl FnOnce(&Self) -> T) -> T {
-        let inner = Self { count: self.count.clone(), measured: self.measured.clone(), ..Self::default() };
+        let inner = Self {
+            count: self.count.clone(),
+            measured: self.measured.clone(),
+            compared: self.compared.clone(),
+            copied: self.copied.clone(),
+            ..Self::default()
+        };
         let out = f(&inner);
         self.count.set(inner.count.get());
         self.measured.set(inner.measured.get());
+        self.compared.set(inner.compared.get());
+        self.copied.set(inner.copied.get());
         out
     }
 
@@ -14370,6 +14378,22 @@ mod inline_member_tests {
 #[cfg(test)]
 mod copy_measure_tests {
     use super::*;
+
+    /// Art evaluated apart goes on with the steps taken to compare raised copies and with the size of the
+    /// art given to them, and what it adds or refuses holds after it.
+    #[test]
+    fn art_evaluated_apart_shares_the_limits_on_raised_copies() {
+        let nodes = SymbolNodes::default();
+        nodes.compared.set(5);
+        assert!(nodes.charge_copies(SYMBOL_ART_MAX_NODES - 1));
+        nodes.apart(|inner| {
+            assert_eq!(inner.compared.replace(7), 5);
+            assert!(inner.charge_copies(1));
+        });
+        assert_eq!((nodes.compared.get(), nodes.copied.get(), nodes.refused_copies()), (7, SYMBOL_ART_MAX_NODES, false));
+        assert!(!nodes.apart(|inner| inner.charge_copies(1)));
+        assert!(nodes.refused_copies());
+    }
 
     /// The symbol art made to count the anchors of a blend's steps stays within one limit for all of
     /// them, and blends whose steps fit are drawn as they are without a limit on copies.

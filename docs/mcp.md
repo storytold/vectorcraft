@@ -14571,6 +14571,8 @@ the edge, or its edge lies more than 10,000 rings from its middle, the command g
 no traps. A pattern spreads into the color or
 gradient next to it: the trap goes on with the same tiles, at `tintReduction` percent opacity, and
 `trapsWithProcessColor` leaves the pattern's inks as they are. Between two patterns the one in front spreads.
+With the effect, that is the one an Intertwine raises over the other wherever their overlap shows, else the later one
+in the stack.
 `reverseTraps` turns each of these around, but a color or gradient does not spread where it has a rich black along the
 edge. Two fills make no trap when they have the same colors along the edge, from the same swatches in the same
 amounts: a spot color still traps next to a process color that looks the same. Two objects painted
