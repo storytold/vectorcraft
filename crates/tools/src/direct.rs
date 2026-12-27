@@ -2392,16 +2392,8 @@ impl Tool for DirectSelectionTool {
                     self.settle_mesh_points(cx, ev, points, Some(&[id]), &out);
                     return out;
                 }
-                // An unselected object's center point (Show Center) where no art is painted (an
-                // unfilled shape): the press selects the whole object and moves it by the point.
-                // Shift and Alt keep their marquees.
-                if !ev.mods.shift
-                    && !ev.mods.alt
-                    && let Some((id, center)) = unselected_center_at(cx, p, point, true)
-                {
-                    self.state = State::MoveObject { start: p, grab: None, hold: center, edge: false, began: false, deselect: None };
-                    self.frame.clear();
-                    return vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))];
+                if let Some(out) = self.press_unselected_center(cx, ev, p, point) {
+                    return out;
                 }
                 // The spine points picked before stay picked while the marquee is drawn: its
                 // release replaces them (with Shift, toggles them), and Escape keeps them.
@@ -3116,6 +3108,19 @@ impl DirectSelectionTool {
     fn pick_spine_points(&mut self, cx: &ToolContext, focus: Option<(NodeId, usize)>, more: Vec<usize>) {
         self.spine_numbers = focus.and_then(|(id, _)| SpineNumbers::of(cx.doc, id));
         (self.spine, self.spine_more) = (focus, more);
+    }
+
+    /// A press on an unselected object's center point (Show Center) where no art is painted (an
+    /// unfilled shape) selects the whole object and moves it by the point. Shift and Alt keep their
+    /// marquees.
+    fn press_unselected_center(&mut self, cx: &ToolContext, ev: &PointerEvent, p: Point, point: f64) -> Option<Vec<Action>> {
+        if ev.mods.shift || ev.mods.alt {
+            return None;
+        }
+        let (id, center) = unselected_center_at(cx, p, point, true)?;
+        self.state = State::MoveObject { start: p, grab: None, hold: center, edge: false, began: false, deselect: None };
+        self.frame.clear();
+        Some(vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))])
     }
 
     /// A press at `p` on a segment of a selected blend's spine: a curved one reshapes, as a path's
