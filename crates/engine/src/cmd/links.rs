@@ -712,6 +712,17 @@ pub(crate) fn located_path(link: &LinkInfo, base: LinkBase) -> Option<String> {
     locate(link, base).map(|f| f.path)
 }
 
+/// The current caller's roots, falling back to the document opener's roots.
+fn caller_roots(st: &crate::DocState) -> Option<Arc<crate::file_access::AutomationRoots>> {
+    crate::file_access::current().or_else(|| st.opened_by.clone())
+}
+
+/// Run `f` within the read scope of the current caller or document opener.
+fn as_caller<T>(st: &crate::DocState, f: impl FnOnce() -> T) -> T {
+    let roots = caller_roots(st);
+    crate::file_access::confine(roots.as_ref(), f)
+}
+
 /// The files the links of `d` (a document looking from `base`) lead to now: where [`locate`]
 /// finds each linked image's and placed document's file from `base` and from no document (as
 /// output reads them, [`full_linked_images`]), the plate files of their own of images placed from
@@ -3655,22 +3666,44 @@ fn set_links(d: &mut Document, ids: &[NodeId], link: &LinkInfo) {
     }
 }
 
+/// Whether `link` resolves to `path` within the caller's read scope.
+fn leads_to(st: &crate::DocState, link: &LinkInfo, path: &str) -> bool {
+    let is_path = |place: String| Path::new(&place) == Path::new(path);
+    let base = LinkBase::of(st);
+    places(link, base).any(is_path) && as_caller(st, || located_path(link, base)).is_some_and(is_path)
+}
+
+/// Whether any placement resolves to `path` from another stored path, and the IDs of all
+/// placements that store `path` or resolve there.
+fn placed_targets(st: &crate::DocState, path: &str) -> (bool, Vec<NodeId>) {
+    let mut found_elsewhere = false;
+    let mut ids = vec![];
+    with_brush_art(&st.doc).visit_placed(|node, placed| {
+        if placed.link.path == path {
+            ids.push(node.id);
+        } else if leads_to(st, &placed.link, path) {
+            found_elsewhere = true;
+            ids.push(node.id);
+        }
+    });
+    (found_elsewhere, ids)
+}
+
 /// Placed documents of the document saved at `path` (document `saved` of `s`) in the other open
 /// documents, in the layers, symbols, graph designs, patterns, opacity masks and the art of the
-/// stored brushes: read again from the new file, each as one Update Links step of its document.
+/// stored brushes: refresh all matching placements ([`placed_targets`]) in a single Update Links
+/// step per document.
 pub(crate) fn refresh_placed(s: &mut Session, saved: u64, path: &str) {
     let path = absolute_path(path);
-    let targets: Vec<usize> = s
+    let targets: Vec<_> = s
         .documents()
         .iter()
         .enumerate()
         .filter(|(_, st)| st.uid != saved)
-        .filter(|(_, st)| {
-            let mut placed = false;
-            with_brush_art(&st.doc).visit_placed(|_, p| placed |= p.link.path == path);
-            placed
+        .filter_map(|(i, st)| {
+            let (found_elsewhere, ids) = placed_targets(st, &path);
+            (!ids.is_empty()).then_some((i, found_elsewhere, ids))
         })
-        .map(|(i, _)| i)
         .collect();
     if targets.is_empty() {
         return;
@@ -3678,11 +3711,16 @@ pub(crate) fn refresh_placed(s: &mut Session, saved: u64, path: &str) {
     // Each document is updated as the active one, through its own profiles, without switching
     // tools.
     let back = s.active;
-    for i in targets {
+    for (i, found_elsewhere, ids) in targets {
         s.active = Some(i);
         s.sync_front_profiles();
         // A file that can't be read leaves what its objects show: links.check reports it.
-        let _ = update_where(s, None, Some(&path));
+        if found_elsewhere {
+            let roots = caller_roots(&s.documents()[i]);
+            let _ = crate::file_access::confine(roots.as_ref(), || update_where(s, Some(ids), None));
+        } else {
+            let _ = update_where(s, None, Some(&path));
+        }
     }
     s.active = back;
     s.sync_front_profiles();
@@ -6015,13 +6053,21 @@ impl Session {
         self.embed_hand_off = read;
     }
 
-    /// Checks the stored path used by Edit Original within the caller's file access scope.
-    pub fn edit_original_file_exists(&self, path: &str) -> bool {
-        let Some(st) = self.active() else { return false };
-        let roots = crate::file_access::current().or_else(|| st.opened_by.clone());
-        crate::file_access::confine(roots.as_ref(), || {
-            fileio::document_path(path, LinkBase::of(st).doc).is_ok() && fileio::read_file_head(path, 1).is_ok()
-        })
+    /// The file that image or placed document `id` of the active document links to, at the place
+    /// where `links.info` finds it now, which can differ from the stored path. `None` for an object
+    /// without a link, and when no file is found that the caller may read.
+    pub fn linked_file(&self, id: u64) -> Option<String> {
+        let st = self.active()?;
+        let doc = with_brush_art(&st.doc);
+        let (link, ..) = linked(stored(&doc, NodeId(id))?)?;
+        as_caller(st, || located_path(link, LinkBase::of(st)))
+    }
+
+    /// Whether Edit Original can open the file of `link`, a link of the active document: it is found
+    /// ([`Self::linked_file`]) and can be read.
+    pub fn edit_original_file_exists(&self, link: &LinkInfo) -> bool {
+        self.active()
+            .is_some_and(|st| as_caller(st, || located_path(link, LinkBase::of(st)).is_some_and(|path| fileio::read_file_head(&path, 1).is_ok())))
     }
 
     /// List links for a desktop view using the worker’s DCS content checks.
