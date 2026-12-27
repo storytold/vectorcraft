@@ -383,17 +383,25 @@ impl MojikumiDialog {
         Ok(())
     }
 
-    /// Gives a set without `from` that has the name of a set of the document that name as its `from`, as the command
-    /// reads it, unless another one replaces that set. A rename in the dialog then keeps the paragraphs that use it.
-    fn name_sources(&mut self) {
-        for i in 0..self.drafts.len() {
-            let name = self.drafts[i].set.name.trim().to_lowercase();
-            let Some(own) = self.opened.iter().find(|set| set.name.to_lowercase() == name).map(|set| set.name.clone()) else { continue };
-            let replaced = self.drafts.iter().any(|draft| draft.from.as_ref().is_some_and(|from| from.trim().to_lowercase() == name));
-            if self.drafts[i].from.is_none() && !replaced {
-                self.drafts[i].from = Some(own);
+    /// Gives a set of `drafts` without `from` that has the name of a set of the document that name as its `from`, as the
+    /// command reads it. A rename in the dialog then keeps the paragraphs that use it. The dialog must still have that set
+    /// under its name, and no other one of `drafts` may replace it: otherwise the set is a new one, which
+    /// [`Self::free_name`] refuses.
+    fn name_sources(&self, drafts: &mut [Draft]) -> Result<(), String> {
+        let is = |text: &str, name: &str| text.trim().to_lowercase() == name;
+        let replaces = |draft: &Draft, name: &str| draft.from.as_deref().is_some_and(|from| is(from, name));
+        for i in 0..drafts.len() {
+            if drafts[i].from.is_some() {
+                continue;
+            }
+            let name = drafts[i].set.name.trim().to_lowercase();
+            let kept = self.drafts.iter().find(|draft| is(&draft.set.name, &name) && replaces(draft, &name));
+            match kept {
+                Some(kept) if !drafts.iter().any(|draft| replaces(draft, &name)) => drafts[i].from.clone_from(&kept.from),
+                _ => self.free_name(&name)?,
             }
         }
+        Ok(())
     }
 
     /// A value changed: a refusal shown so far ends.
@@ -774,9 +782,13 @@ impl StackDialog for MojikumiDialog {
         let refused = || FieldRefusal::Rejects(&value).message(field);
         match field {
             "sets" => {
-                self.drafts = value.as_array().and_then(|sets| sets.iter().map(Draft::read).collect()).ok_or_else(refused)?;
+                if value.as_array().is_some_and(|sets| sets.len() > KINSOKU_SETS_MAX) {
+                    return Err("a document can have up to 256 Mojikumi sets".into());
+                }
+                let mut drafts: Vec<_> = value.as_array().and_then(|sets| sets.iter().map(Draft::read).collect()).ok_or_else(refused)?;
+                self.name_sources(&mut drafts)?;
+                self.drafts = drafts;
                 self.waiting_row = None;
-                self.name_sources();
                 self.list_keys();
                 self.rows = rows_of(&self.drafts);
                 if !self.rows.contains(&self.row) {

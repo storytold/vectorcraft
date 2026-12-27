@@ -487,6 +487,7 @@ fn automation_sets_the_fields_or_none_of_them() {
     for refused in [
         ("sets", json!([{"name": "Odd", "base": "none", "spacing": 5}])),
         ("sets", json!("Tight")),
+        ("sets", (0..=KINSOKU_SETS_MAX).map(|i| json!({"name": format!("Set {i}"), "base": "none"})).collect()),
         ("selected", json!(2)),
         ("base", json!("no such set")),
         ("nothing", json!(1)),
@@ -513,6 +514,35 @@ fn a_set_given_without_its_source_keeps_its_users_through_a_rename() {
     ok(&mut app);
     let NodeKind::Text(text) = &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("not text") };
     assert_eq!(text.para.mojikumi_set.as_deref(), Some(&MojikumiSet::new("Book".into(), Mojikumi::None)));
+}
+
+/// `sets` refuses a new set under the name of a set of the document that the dialog deleted or renamed, as New does, and
+/// changes nothing. With `from`, the set stands for the document's one again.
+#[test]
+fn sets_cannot_give_a_new_set_the_name_of_a_deleted_or_renamed_one() {
+    let mut app = app();
+    let id = app.run("text.create", json!({"text": "本文", "x": 40, "y": 50})).unwrap()["id"].as_u64().unwrap();
+    app.run("text.setFormat", json!({"id": id, "mojikumi": "Editorial"})).unwrap();
+    open(&mut app).unwrap();
+    let ctx = crate::testing::ui_context();
+    let reused = json!([{"name": " EDITORIAL ", "base": "none"}]);
+    let renamed = json!([{"name": "Book", "from": "Editorial", "base": "lineEndHalf"}]);
+    let both = json!([{"name": "Editorial", "base": "none"}, {"name": "Book", "from": "Editorial", "base": "lineEndHalf"}]);
+    let restored = json!([{"name": "Editorial", "from": "Editorial", "base": "tsumeGumi"}]);
+    dialog(&app, |dialog| {
+        assert!(dialog.set_json_field(&ctx, "sets", both).is_err());
+        for before in [renamed, json!([])] {
+            dialog.set_json_field(&ctx, "sets", before).unwrap();
+            let fields = dialog.json_fields();
+            let refusal = dialog.set_json_field(&ctx, "sets", reused.clone()).unwrap_err();
+            assert_eq!(refusal, dialog.free_name("Editorial").unwrap_err());
+            assert_eq!(dialog.json_fields(), fields);
+        }
+        dialog.set_json_field(&ctx, "sets", restored).unwrap();
+    });
+    ok(&mut app);
+    let NodeKind::Text(text) = &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("not text") };
+    assert_eq!(text.para.mojikumi_set.as_deref(), Some(&MojikumiSet::new("Editorial".into(), Mojikumi::TsumeGumi)));
 }
 
 /// Duplicate Set, then the fields of the first row by keyboard: OK adds the copy with the typed spacing, and the set it was

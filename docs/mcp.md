@@ -25970,7 +25970,9 @@ that the document has until OK, including one renamed or deleted in the dialog.
 `ui.menuDialog {command: "type.mojikumiSets.set"}` opens the dialog. `ui.dialog.set` (with the dialog's `id` from
 `ui.inspect`, or `top`) takes `sets` (as the command does), `selected` (the index of the set picked), `name` (renames it)
 and `base` (what New starts from: a value listed above, or the name of a set of the dialog, in uppercase when a value
-above is spelled the same).
+above is spelled the same). A set of `sets` without `from` is the document's set of that name while the dialog still has
+it under that name. After it is renamed or deleted in the dialog, such a set is a new one and is refused. Give `from` to
+bring the document's set back.
 
 ```json
 {"name":"run_command","arguments":{"command":"type.mojikumiSets.set","params":{"sets":[{"name":"Editorial","base":"yakumonoHankaku","rules":{"ideographic":{"westernLetter":{"minimum":125,"desired":250,"maximum":500,"priority":1}}}}]}}}
