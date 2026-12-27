@@ -50,8 +50,8 @@ pub extern "C" fn vc_alloc(size: u32) -> u32 {
     ptr as u32
 }
 
-/// Answers one event of a gesture: `{"event", "state", "objects", "objectsOmitted"}` in,
-/// `{"objects", "guides"}` out.
+/// Answers one event: `{"event", "state"}` in, `{"objects", "guides"}` out for an event of a gesture
+/// and `{"guides"}` out for a hover event.
 ///
 /// # Safety
 /// The host guarantees both blocks came from `vc_alloc` and hold `*_len` bytes.

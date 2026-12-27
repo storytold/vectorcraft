@@ -333,6 +333,13 @@ fn a_plugin_tool_hovers_until_the_pointer_leaves_or_a_popup_opens() {
     }
     step(&mut app, false, moved(6.0));
     assert_eq!(guides(&mut app), 1, "the popup closed");
+    app.ui.screen_mode = 3;
+    step(&mut app, false, moved(9.0));
+    assert_eq!(guides(&mut app), 0, "Presentation Mode");
+    app.ui.screen_mode = 0;
+    step(&mut app, false, vec![]);
+    step(&mut app, false, moved(12.0));
+    assert_eq!(guides(&mut app), 1, "back from it");
     step(&mut app, false, vec![egui::Event::PointerGone]);
     assert_eq!(guides(&mut app), 0, "the pointer left");
     app.run("plugin.remove", serde_json::json!({"id": id})).unwrap();

@@ -28110,7 +28110,7 @@ granted by the slider. A tool plug-in, whose manifest declares `api: 8`
 ([plug-ins](plugins.md#tools)), adds the tool its `plugin.list` entry names in `tool`, `plugin.<id>`, which
 `ui.tool.list` lists in its last group: `select_tool` chooses it, `tool.setOption {key: "params", value: {…}}` sets its
 parameters, keeping the ones not named, and `pointer_gesture` draws with it. A `move` event reaches a tool whose
-manifest lists `ui.hover` ([hover events](plugins.md#hover-events-api-level-10)). What a gesture draws is one undo step
+manifest declares `api: 10` and lists `ui.hover` ([hover events](plugins.md#hover-events-api-level-10)). What a gesture draws is one undo step
 named after the plug-in. A gesture whose plug-in fails leaves the document as it was, and the status bar says why
 (headless, a `status` in the reply's `requests` does). A failing plug-in of another kind
 returns an error and leaves the document as it was (an export writes

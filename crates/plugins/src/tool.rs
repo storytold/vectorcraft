@@ -624,14 +624,17 @@ mod tests {
     /// for.
     #[test]
     fn few_objects_are_written_to_be_left_out() {
-        for (above, given) in [(MAX_TOO_LARGE_OBJECTS - 1, 1), (MAX_TOO_LARGE_OBJECTS, 0)] {
-            let (mut doc, mut ids) = squares(above, MAX_INPUT_OBJECT_BYTES / 10);
+        let (written, skipped) = (MAX_INPUT_OBJECT_BYTES / 10, MAX_INPUT_OBJECT_BYTES / MIN_ANCHOR_BYTES + 1);
+        for (above, anchors, given) in
+            [(MAX_TOO_LARGE_OBJECTS - 1, written, 1), (MAX_TOO_LARGE_OBJECTS, written, 0), (MAX_TOO_LARGE_OBJECTS, skipped, 1)]
+        {
+            let (mut doc, mut ids) = squares(above, anchors);
             let small = doc.alloc_id();
             let path: PathData = serde_json::from_value(json!({"subpaths": [{"closed": true, "anchors": [{"p": [0, 0]}, {"p": [9, 9]}]}]})).unwrap();
             let layer = doc.default_layer();
             ids.insert(0, doc.insert(layer, 0, Node::path(small, path, Appearance::default())).unwrap());
             let v = input_of(Some((&doc, &ids)));
-            assert_eq!((v["objects"].as_array().unwrap().len(), &v["objectsOmitted"]), (given, &json!(true)), "under {above}");
+            assert_eq!((v["objects"].as_array().unwrap().len(), &v["objectsOmitted"]), (given, &json!(true)), "under {above} of {anchors} anchors");
         }
     }
 

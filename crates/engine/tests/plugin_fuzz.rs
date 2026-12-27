@@ -634,8 +634,8 @@ fn arb_input() -> impl Strategy<Value = Input> {
 }
 
 /// Sends `inputs` to the tool of the plug-in `id`, which answers its events (down, drag, up, key,
-/// double-click) with `texts` and a move with no button held as a drag, then chooses the Selection
-/// tool: the gesture ends as undo steps of its own or as nothing. → the undo steps it made. Every
+/// double-click) with `texts` and its `hover` and `hoverEnd` events with the texts for the drag and
+/// the release, then moves the pointer off the canvas and chooses the Selection tool: the gesture ends as undo steps of its own or as nothing. → the undo steps it made. Every
 /// session shares the installed plug-ins, so each test has its own `id`.
 fn tool_gesture(mut s: Session, id: &str, texts: &[String], inputs: &[Input]) -> Result<usize, TestCaseError> {
     s.allow_plugin_grants_from_requests();
@@ -644,7 +644,7 @@ fn tool_gesture(mut s: Session, id: &str, texts: &[String], inputs: &[Input]) ->
         "id": id, "name": "Fuzz", "version": "1", "abi": 1, "api": 10, "kind": "tool", "toolGroup": "rectangle", "permissions": permissions,
     });
     let mut events: Vec<(&str, &str)> = ["down", "drag", "up", "key", "doubleClick"].into_iter().zip(texts.iter().map(String::as_str)).collect();
-    events.push(("hover", texts[1].as_str()));
+    events.extend([("hover", texts[1].as_str()), ("hoverEnd", texts[2].as_str())]);
     let data = vectorcraft_format::base64_encode(&wat::parse_str(tpl::tool(&manifest.to_string(), &events)).unwrap());
     s.execute("plugin.install", &json!({"dataBase64": data, "grant": permissions, "replace": true})).unwrap();
     let view = ViewInfo::default();
@@ -661,6 +661,8 @@ fn tool_gesture(mut s: Session, id: &str, texts: &[String], inputs: &[Input]) ->
                 return Err(e);
             }
         }
+        // The pointer leaves the canvas.
+        s.tool_hover_ended(view);
         s.select_tool("selection", view)
     });
     match r {

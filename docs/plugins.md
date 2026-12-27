@@ -577,7 +577,7 @@ hover events.
 | Answer | 1 MiB of JSON, 1,000 `objects`, 256 `guides` with 10,000 points together |
 | `state` | 64 KiB of JSON |
 | Options | 64 KiB of JSON; a manifest whose defaults take more is refused |
-| `objects` in the input | 64, with 64 KiB of JSON together; the search for ones that fit ends after 16 that don't |
+| `objects` in the input | 64, with 64 KiB of JSON together; the search for ones that fit ends after 16 whose JSON was written and is too large (an object with more anchors than could fit is skipped unwritten and doesn't count) |
 
 **Automation.** `tool.select {"tool": "plugin.<id>"}` chooses the tool, `tool.setOption {"key": "params", "value":
 {"rays": 5}}` sets its options and keeps the ones not named (an unknown name or a value out of range is an error), and
@@ -616,9 +616,10 @@ every zoom:
             {"points": [[146, 116], [154, 116], [154, 124], [146, 124]], "closed": true}]}
 ```
 
-The app sends at most one `hover` a frame, for the latest position, and none for a position it already sent. It sends none during a
-gesture, over a panel, in Presentation Mode or while a menu or another popup is open. When the pointer moves over the
-canvas with a popup open, the tool gets its `hoverEnd`. A hover event has a smaller budget than the events of a gesture
+The app sends at most one `hover` a frame, for the latest position, and none for a position it already sent. It sends none while a
+button is held, over a panel, in Presentation Mode, which also clears the guides, or while a menu or another popup is
+open in the canvas's window. When the pointer moves over the canvas with a popup open, the tool gets its `hoverEnd`; a
+popup counts from the frame after the one it opens in. A hover event has a smaller budget than the events of a gesture
 ([limits](#tools)). One that fails, `error` included, clears the guides and keeps `state`. It counts toward the three
 failures in a row after which the tool stops, and only the one that stops the tool shows its message in the status bar. When that one is the `hoverEnd`, the message
 shows at the next move or press. Over MCP, a `move` event of [`pointer_gesture`](mcp.md) is a hover. It has no event for

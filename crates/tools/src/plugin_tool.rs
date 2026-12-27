@@ -506,7 +506,7 @@ impl Tool for PluginTool {
         self.id
     }
 
-    /// Each event the plug-in is told carries the pressure.
+    /// Each event of a gesture carries the pressure.
     fn reads_pen(&self) -> bool {
         true
     }
@@ -561,7 +561,19 @@ impl Tool for PluginTool {
         self.drag.is_some() && matches!(key, ToolKey::Escape | ToolKey::Right | ToolKey::Left | ToolKey::Up | ToolKey::Down)
     }
 
+    /// Another tool took the press: the hover ends.
+    fn press_elsewhere(&mut self) {
+        if self.drag.is_none() {
+            self.hovered = None;
+            self.guides.clear();
+        }
+    }
+
     fn overlays(&self, _cx: &ToolContext) -> Vec<Overlay> {
+        // The guides of a plug-in that was replaced or removed since go with it.
+        if self.guides.is_empty() || !self.plugin().is_ok_and(|p| p.serial() == self.serial) {
+            return vec![];
+        }
         self.guides
             .iter()
             .filter_map(|g| {
@@ -762,7 +774,8 @@ mod tests {
         assert_eq!(first["event"], json!({"type": "hover", "pos": [12.0, 12.0], "modifiers": none, "tolerance": cx.pick_tol()}));
         assert_eq!((&first["state"], &first["objects"][0]["id"]), (&Value::Null, &json!(id.0)));
         t.pointer(&cx, &ev(PointerKind::Move, 12.0, 12.0));
-        assert_eq!(t.state.1, first, "the same place isn't told twice");
+        t.pointer(&cx, &PointerEvent { pressure: 0.3, ..ev(PointerKind::Move, 12.0, 12.0) });
+        assert_eq!(t.state.1, first, "the same place isn't told twice, nor a pen's new pressure there");
         let shift = PointerEvent { mods: Mods { shift: true, ..Mods::default() }, ..ev(PointerKind::Move, 190.0, 190.0) };
         t.pointer(&cx, &shift);
         assert_eq!((&t.state.1["event"]["modifiers"]["shift"], &t.state.1["objects"]), (&json!(true), &json!([])), "far from the square");
@@ -817,9 +830,6 @@ mod tests {
         let (d, s, p) = (Document::new(100.0, 100.0), Selection::default(), Default::default());
         let cx = cx(&d, &s, &p);
         assert!(t.pointer(&cx, &ev(PointerKind::Move, 40.0, 40.0)).is_empty());
-        let told = t.hovered;
-        t.pointer(&cx, &PointerEvent { pressure: 0.3, ..ev(PointerKind::Move, 40.0, 40.0) });
-        assert!(told.is_some() && t.hovered == told, "a pen that only changes its pressure has not moved");
         assert!(matches!(t.overlays(&cx).as_slice(), [Overlay::Path { dashed: true, .. }]));
         t.pointer(&cx, &ev(PointerKind::Down, 40.0, 40.0));
         assert!(t.overlays(&cx).is_empty(), "the press answered without guides");
@@ -870,6 +880,53 @@ mod tests {
         assert!(status(&back).starts_with("Ray: "), "why it stopped shows when the pointer is back: {}", status(&back));
         assert!(t.pointer(&cx, &ev(PointerKind::Move, 3.0, 3.0)).is_empty(), "once");
         assert_eq!(status(&t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0))), STOPPED);
+        t.chosen_again(&cx);
+        for _ in 0..MAX_FAILURES - 1 {
+            t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0));
+        }
+        t.pointer(&cx, &ev(PointerKind::Move, 1.0, 1.0));
+        t.hover_ended(&cx);
+        let pressed = t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0));
+        assert!(status(&pressed).starts_with("Ray: ") && !t.busy(), "a press shows it too: {}", status(&pressed));
+        assert_eq!(status(&t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0))), STOPPED, "once");
+    }
+
+    /// A hover event or a gesture that succeeds takes back the hover events that failed before it.
+    #[test]
+    fn a_success_takes_back_the_failed_hovers() {
+        let (d, s, p) = (Document::new(100.0, 100.0), Selection::default(), Default::default());
+        let cx = cx(&d, &s, &p);
+        let guide = r#"{"guides":[{"points":[[0,0],[5,5]]}]}"#;
+        let mut t = answering("tools.hover.recovers", hovering(&[]), &[("hover", guide), ("hoverEnd", "")]);
+        for _ in 0..=MAX_FAILURES {
+            assert!(t.pointer(&cx, &ev(PointerKind::Move, 1.0, 1.0)).is_empty());
+            assert_eq!(t.overlays(&cx).len(), 1, "it still runs");
+            t.hover_ended(&cx);
+        }
+        let mut t = answering("tools.hover.clicks", hovering(&[]), &[("down", "{}"), ("up", "{}"), ("hover", "")]);
+        let fail = |t: &mut Box<dyn Tool>, x: u32| t.pointer(&cx, &ev(PointerKind::Move, f64::from(x), 1.0));
+        assert!((1..MAX_FAILURES).all(|x| fail(&mut t, x).is_empty()));
+        t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0));
+        t.pointer(&cx, &ev(PointerKind::Up, 1.0, 1.0));
+        assert!((1..MAX_FAILURES).all(|x| fail(&mut t, x).is_empty()), "the click started the count again");
+        assert_eq!(names(&fail(&mut t, MAX_FAILURES)), ["status"]);
+    }
+
+    /// A press that goes to another tool and a plug-in that was replaced leave no hover guide.
+    #[test]
+    fn a_hover_guide_goes_with_the_press_elsewhere_and_the_plugin() {
+        let (d, s, p) = (Document::new(100.0, 100.0), Selection::default(), Default::default());
+        let cx = cx(&d, &s, &p);
+        let answers = [("hover", r#"{"guides":[{"points":[[0,0],[5,5]]}]}"#)];
+        let mut t = answering("tools.hover.goes", hovering(&[]), &answers);
+        t.pointer(&cx, &ev(PointerKind::Move, 1.0, 1.0));
+        assert_eq!(t.overlays(&cx).len(), 1);
+        t.press_elsewhere();
+        assert!(t.overlays(&cx).is_empty());
+        t.pointer(&cx, &ev(PointerKind::Move, 1.0, 1.0));
+        assert_eq!(t.overlays(&cx).len(), 1, "the same place is told again");
+        install(&module::tool(&manifest("tools.hover.goes", json!({})), &answers));
+        assert!(t.overlays(&cx).is_empty());
     }
 
     /// An event that returns nothing takes back the preview, and a release that returns nothing

@@ -686,6 +686,10 @@ impl CanvasTool for SessionTool<'_> {
     fn hover(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
         self.send_samples();
         let mut app = self.app();
+        // Presentation Mode shows no guides of a plug-in's tool ([`run`]).
+        if app.ui.screen_mode == 3 && plugin_tool(&app) {
+            return;
+        }
         if hover_withheld(&app, &self.ctx) {
             app.canvas.tool_hover = ToolHover::Pending;
             app.session.tool_hover_ended(self.view);
@@ -1333,6 +1337,13 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
             }
         }
     }
+    // The guides a plug-in's tool showed before Presentation Mode go without running it, and come back after it.
+    if app.ui.screen_mode == 3 && plugin_tool(app) {
+        app.session.tool_press_elsewhere();
+        if app.canvas.tool_hover != ToolHover::None {
+            app.canvas.tool_hover = ToolHover::Pending;
+        }
+    }
     // Rearrange waiting for its click: dropped with its document or tool, and from the next pass Enter places it.
     if crate::dialogs::rearrange_artboards::refresh_placement(app) {
         crate::dialogs::rearrange_artboards::arm(app);
@@ -1395,10 +1406,14 @@ fn work_held_brush(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass, view: Vie
 }
 
 /// Whether the tool in use isn't told that the pointer hovers over the canvas: a plug-in's tool, whose code each hover
-/// runs, while a menu, list or other popup is open anywhere or in Presentation Mode.
+/// runs, while a button is held or while a menu, list or other popup is open in the canvas's window.
 fn hover_withheld(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
+    plugin_tool(app) && (ctx.input(|i| i.pointer.any_down()) || !craft::ui::runtime::overlay::open_popups(ctx).is_empty())
+}
+
+/// Whether the tool in use is a plug-in's.
+fn plugin_tool(app: &VectorcraftApp) -> bool {
     vectorcraft_tools::plugin_tool::plugin_id(app.session.tool_id()).is_some()
-        && (app.ui.screen_mode == 3 || !craft::ui::runtime::overlay::open_popups(ctx).is_empty())
 }
 
 /// Drops the press the canvas gave the tool ([`crate::caches::CanvasCache::grab`]) when neither its release nor a
