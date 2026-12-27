@@ -169,7 +169,12 @@ fn run_reports_errors() {
 #[test]
 fn a_missing_font_folder_is_reported() {
     let empty = empty_dir(tmp("no-font-folder"));
-    let out = Command::new(crate::bin()).env("VECTORCRAFT_FONTS_DIR", &empty).args(["run", "--cmd", "text.fontList"]).output().unwrap();
+    let out = Command::new(crate::bin())
+        .env("VECTORCRAFT_FONTS_DIR", &empty)
+        .env("VECTORCRAFT_CONFIG_DIR", config_dir("no-font-folder"))
+        .args(["run", "--cmd", "text.fontList"])
+        .output()
+        .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stderr}");
     let lines = json_lines(&out.stdout);
@@ -892,7 +897,7 @@ fn saved_pdf_presets_and_loaded_profiles_survive_a_restart() {
 fn runs_without_preferences_remember_nothing() {
     let config = config_dir("noprefs");
     let out = Command::new(crate::bin())
-        .args(["run", "--cmd", "pdf.preset.save", "--params", r#"{"name":"Press"}"#])
+        .args(["run", "--cmd", "pdf.preset.save", "--params", r#"{"name":"Press"}"#, "--cmd", "text.fontList"])
         .env("VECTORCRAFT_CONFIG_DIR", &config)
         .env("VECTORCRAFT_NO_PREFS", "1")
         .output()
