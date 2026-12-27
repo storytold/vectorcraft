@@ -24,7 +24,7 @@ use super::unknown_command::{drops_error, in_app, statement};
 use super::{File, Hit, Rule, calls_at, contains, literals_in};
 
 /// The commands of the app that open a dialog and whose ids do not start with `ui.`.
-const OPENERS: &[&str] = &["edit.preferences", "effect.dialog", "file.documentSetup", "tool.options"];
+const OPENERS: &[&str] = &["edit.preferences", "effect.dialog", "file.documentSetup", "plugin.dialog", "tool.options"];
 
 /// The functions of the panels that return why a live edit is refused.
 const LIVE_EDITS: &[&str] = &["edit_stop", "try_edit_point", "try_live_run", "try_set_stops"];
@@ -61,13 +61,15 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
 /// The id that the `run` at `at` gets, when it is a literal and the command opens a dialog.
 fn opened(file: &File, m: &[u8], at: usize) -> Option<String> {
     let (from, to) = *arguments(m, at).first()?;
-    // `"ui.x"`, `r"ui.x"` or `r#"ui.x"#`.
-    let argument = m[from..to].trim_ascii();
-    let quoted = argument.strip_prefix(b"r").unwrap_or(argument).iter().find(|&&c| c != b'#');
-    if quoted != Some(&b'"') {
+    // Only a literal: `"ui.x"`, `r"ui.x"` or `r#"ui.x"#`.
+    let argument = String::from_utf8_lossy(&m[from..to]);
+    let argument = argument.trim();
+    let quoted = argument.strip_prefix('r').unwrap_or(argument).trim_matches('#');
+    if !(quoted.starts_with('"') && quoted.ends_with('"')) {
         return None;
     }
-    let id = String::from_utf8(literals_in(file.src, m, from, to).into_iter().next()?).ok()?;
+    let [id] = &literals_in(file.src, m, from, to)[..] else { return None };
+    let id = String::from_utf8(id.clone()).ok()?;
     (id.starts_with("ui.") || OPENERS.contains(&id.as_str())).then_some(id)
 }
 
@@ -123,6 +125,8 @@ mod tests {
             "app.run(\"swatch.duplicate\", p).ok();",
             "app.run(\"view.setZoom\", p).ok();",
             "app.run(command, json!({\"next\": \"ui.swatchOptions\"})).ok();",
+            "app.run(\"ui.file.close\".trim_start_matches(\"ui.\"), p).ok();",
+            "app.run(\"ui.file.close\".split_at(3).1, p).ok();",
             "let _ = preview.run(app, on, \"ui.swatchOptions\", CMD, &p);",
             "if let Err(e) = try_live_run(app, \"Angle\", \"gradient.set\", p, phase) {\n    app.status(e);\n}",
         ] {

@@ -494,9 +494,10 @@ pub fn poll(app: &mut VectorcraftApp) {
 }
 
 /// Clears the refusal that the status line shows of a command that came while a run held the documents, or while no
-/// worker was free for its run. Once a run or an install check has ended, it no longer applies.
+/// worker was free for its run, when neither is the case any more.
 fn clear_refusal(app: &mut VectorcraftApp) {
-    if !holds_documents(app) && app.ui.status == EngineError::PluginBusy.to_string() {
+    let busy = holds_documents(app) || app.plugin_runs.in_workers() >= MAX_WORKERS;
+    if !busy && app.ui.status == EngineError::PluginBusy.to_string() {
         app.ui.status.clear();
     }
 }

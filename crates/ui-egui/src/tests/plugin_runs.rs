@@ -457,6 +457,9 @@ fn on_the_web_an_install_check_that_ends_during_a_press_waits_for_the_release() 
         app.run("ui.installPlugin", json!({"dataBase64": vectorcraft_format::base64_encode(&good)})).unwrap();
     }
     assert_eq!(fake.started.borrow().len(), plugin_runs::MAX_WORKERS + 1);
+    app.status(busy.clone());
+    plugin_runs::poll(&mut app);
+    assert_eq!(app.ui.status, busy, "every worker is taken again");
     release(&mut app);
     plugin_runs::poll(&mut app);
     assert!(registry::get(id).is_some(), "{}", app.ui.status);
