@@ -67,7 +67,7 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
             // above either.
             let (first, line) = (at.min(copy.at), at.max(copy.at));
             let last = file.lines.of(at.max(copy.end));
-            Some(Hit { first: file.lines.of(first), last, ..file.hit(line, Rule::CopiedFile, "", note) })
+            Some(Hit { first: file.lines.of(first), last, column: file.lines.column(line), ..file.hit(line, Rule::CopiedFile, "", note) })
         })
         .collect()
 }
