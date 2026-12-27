@@ -86,7 +86,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
                 Some(v @ Value::Object(_)) => v.clone(),
                 Some(_) => return Err("`params` must be an object".into()),
             };
-            let method = if name == "invoke_menu" && b.has_ui() { "ui.menu.invoke" } else { "engine.execute" };
+            let method = if name == "invoke_menu" && b.ui()? { "ui.menu.invoke" } else { "engine.execute" };
             j(b.call(method, json!({"command": cmd, "params": params}))?)
         }
         "doc_inspect" | "inspect_document" => {
@@ -199,7 +199,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
             }
             // The app writes the file before it replies, even with Background Save on, so a failed
             // save is this call's error.
-            if b.has_ui() {
+            if b.ui()? {
                 p["wait"] = json!(true);
             }
             j(b.call("app.save", p)?)

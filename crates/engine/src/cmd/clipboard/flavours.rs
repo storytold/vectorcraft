@@ -270,6 +270,11 @@ const MAX_TEXT: usize = 1 << 20;
 /// data than this offers its SVG under its own type and its PNG, not as text.
 const COPY_TEXT_IMAGE_BYTES: usize = 1 << 20;
 
+/// Bytes of the images SVG markup `svg` embeds as base64.
+fn embedded_image_bytes(svg: &str) -> usize {
+    svg.split(";base64,").skip(1).map(|t| t.find('"').unwrap_or(t.len()) / 4 * 3).sum()
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -449,7 +454,7 @@ impl Clipboard {
     /// when there are no objects or their visual bounds have no area.
     fn cropped(&self) -> Option<(Document, Rect, Vec<String>)> {
         let visual = self.bounds().filter(has_area)?;
-        let doc = self.picture_document();
+        let doc = self.shown_document();
         // The visual bounds, with room for rounding.
         let whole = visual.inflate(0.01, 0.01);
         let (b, notes) = match fileio::svg_art_page_bounds(&doc, false).filter(has_area) {
@@ -473,7 +478,7 @@ impl Clipboard {
     /// color settings: those of the payload when it is a fallback in one.
     #[cfg(feature = "craft-objects")]
     pub(super) fn png_over(&self, b: Rect, scale: f64) -> Result<Png> {
-        png_of(&fileio::with_single_artboard(self.picture_document(), b, "Clipboard"), b, scale)
+        png_of(&fileio::with_single_artboard(self.shown_document(), b, "Clipboard"), b, scale)
     }
 
     /// The PNG Copy offers, at [`png_scale`], with the encoder's warnings. Brush art and effects can
@@ -608,14 +613,16 @@ impl Clipboard {
 
     /// One of [`Self::flavour_types`], made; without data when it can't be made (art too large to
     /// render, which the PNG's notes say). `svg` makes the SVG markup, which the SVG and, for art
-    /// other than type, the text are.
+    /// other than type, the text are. Markup with more than [`COPY_TEXT_IMAGE_BYTES`] of images makes
+    /// no text: [`Self::flavour_types`] counts the images the objects show, and the markup also holds
+    /// those of the effects drawn as pixels.
     pub fn flavour_data(&self, mime: &str, svg: impl FnOnce() -> Option<String>) -> MadeFlavour {
         let text = |text: Option<String>| MadeFlavour { data: text.map(String::into_bytes), ..MadeFlavour::default() };
         let split = |made: Option<(Vec<u8>, Vec<String>)>| {
             made.map_or_else(MadeFlavour::default, |(bytes, notes)| MadeFlavour { data: Some(bytes), notes, changes_look: false })
         };
         match mime {
-            TEXT => text(self.text().or_else(svg)),
+            TEXT => text(self.text().or_else(|| svg().filter(|s| embedded_image_bytes(s) <= COPY_TEXT_IMAGE_BYTES))),
             SVG => text(svg()),
             AICB => MadeFlavour { data: self.legacy_paths(), ..MadeFlavour::default() },
             PDF => split(self.pdf().inspect_err(|e| log::warn!("clipboard PDF: {e}")).ok().flatten()),

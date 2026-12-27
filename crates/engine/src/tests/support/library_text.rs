@@ -36,6 +36,11 @@ fn sale() -> (Session, NodeId) {
 fn opened(s: &mut Session, item: &str) -> NodeId {
     let r = run(s, "library.editText", json!({"item": item}));
     assert_eq!((&r["item"], &r["title"], &r["warnings"]), (&json!(item), &json!(item), &json!([])), "{r}");
+    type_object(s)
+}
+
+/// The one type object of the front document, opened for editing.
+fn type_object(s: &Session) -> NodeId {
     let mut found = vec![];
     s.doc().unwrap().doc.walk(|n| {
         if matches!(n.kind, NodeKind::Text(_)) {

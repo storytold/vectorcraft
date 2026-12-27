@@ -3233,6 +3233,11 @@ impl RepeatSpec {
     }
 
     fn template_sources(&self, count: &NestedCount) -> Option<TemplateSources<'_>> {
+        self.template_sources_in(self.repeated(), count)
+    }
+
+    /// `nodes` as the sources of this Template Repeater.
+    fn template_sources_in(&self, nodes: &[Arc<Node>], count: &NestedCount) -> Option<TemplateSources<'_>> {
         let RepeatKind::Repeater(grid) = &self.kind else { return None };
         if grid.geometry != RepeaterGeometry::Template {
             return None;
@@ -3243,8 +3248,7 @@ impl RepeatSpec {
         };
         let names: HashSet<_> = template.areas().iter().map(|area| area.name.as_str()).collect();
         let interrupted = Cell::new(false);
-        let tiles = self
-            .repeated()
+        let tiles = nodes
             .iter()
             .map(|node| {
                 let name = count.template_name(node).and_then(|name| names.get(name).copied()).unwrap_or_default();

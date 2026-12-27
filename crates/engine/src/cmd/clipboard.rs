@@ -28,8 +28,8 @@ use serde_json::{Value, json};
 use vectorcraft_brush::Brush;
 use vectorcraft_color::Swatch;
 use vectorcraft_doc::{
-    ColorMode, Document, EmptyInstances, GraphDesign, GraphicStyle, ImageBlob, Node, NodeId, NodeKind, PatternDef, Selection, Symbol, TextObject,
-    TextStyleDef, TypeFragment, name_template_sources, name_template_sources_in,
+    ColorMode, ColorProfiles, Document, EmptyInstances, GraphDesign, GraphicStyle, ImageBlob, Node, NodeId, NodeKind, PatternDef,
+    RasterEffectsSettings, Selection, Symbol, TextObject, TextStyleDef, TypeFragment, name_template_sources, name_template_sources_in,
 };
 
 #[cfg(feature = "craft-objects")]
@@ -221,6 +221,10 @@ pub struct Clipboard {
     /// offers other apps draws their open paths without fills. The objects keep the fills, and a
     /// paste follows the setting of the document it goes to.
     pub dont_fill_open_paths: bool,
+    /// The color and raster effects settings of the document the objects came from, which what Copy
+    /// offers other apps is drawn with ([`Self::shown_document`]). A paste follows the settings of
+    /// the document it goes to.
+    pub source_settings: SourceSettings,
     /// The type a Copy or Cut in the Type tool took, at its size in the document, for a paste
     /// into type being edited; none for copied objects. [`Self::nodes`] then holds it as point
     /// type.
@@ -236,11 +240,66 @@ pub struct Clipboard {
     /// The canvas of the document the objects came from: its coordinate limit bounds the Auto Size
     /// frames measured again here.
     pub source_canvas: vectorcraft_doc::CanvasKind,
-    /// The color mode of the document the objects came from: a CMYK document shows a CMYK image
-    /// through its own profile, never through the one the image embeds.
-    pub source_color_mode: vectorcraft_doc::ColorMode,
     /// The `clipboard.import*` command that put the objects here; none for a copy.
     pub import: ImportStamp,
+}
+
+/// The settings of a document that its colors and raster effects (shadows, glows, blurs) are drawn
+/// and exported with.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct SourceSettings {
+    /// A CMYK document shows a CMYK image through its own profile, never through the one the image
+    /// embeds.
+    pub color_mode: ColorMode,
+    pub color_profiles: ColorProfiles,
+    /// Keeps the bytes of [`Self::color_profiles`] the document's file carried
+    /// ([`Document::profile_owners`]).
+    #[serde(skip)]
+    pub profile_owners: vectorcraft_color::cms::ProfileOwners,
+    pub raster_effects: RasterEffectsSettings,
+    pub raster_effects_ppi: f64,
+}
+
+impl SourceSettings {
+    fn of(d: &Document) -> Self {
+        Self {
+            color_mode: d.color_mode,
+            color_profiles: d.color_profiles.clone(),
+            profile_owners: d.profile_owners.clone(),
+            raster_effects: d.raster_effects.clone(),
+            raster_effects_ppi: d.raster_effects_ppi,
+        }
+    }
+
+    /// Settings read from another process, within the limits a document's file is held to.
+    fn within_limits(mut self) -> Self {
+        let around = self.raster_effects.add_around;
+        self.raster_effects.add_around = around.clamp(0.0, vectorcraft_doc::rastersettings::MAX_ADD_AROUND);
+        self.raster_effects_ppi = Some(self.raster_effects_ppi).filter(|v| v.is_finite()).unwrap_or(72.0).clamp(1.0, 2400.0);
+        self
+    }
+
+    fn give(&self, d: &mut Document) {
+        d.color_mode = self.color_mode;
+        d.color_profiles = self.color_profiles.clone();
+        d.profile_owners = self.profile_owners.clone();
+        d.raster_effects = self.raster_effects.clone();
+        d.raster_effects_ppi = self.raster_effects_ppi;
+    }
+}
+
+/// The settings of a new document.
+impl Default for SourceSettings {
+    fn default() -> Self {
+        Self {
+            color_mode: ColorMode::default(),
+            color_profiles: ColorProfiles::default(),
+            profile_owners: Default::default(),
+            raster_effects: RasterEffectsSettings::default(),
+            raster_effects_ppi: 72.0,
+        }
+    }
 }
 
 /// Names the `clipboard.import*` command that filled a [`Clipboard`], so a host with a system
@@ -732,24 +791,17 @@ impl Clipboard {
         self.conflicts(&st.doc, &self.used(&st.doc))
     }
 
-    /// [`Self::to_document`] for a picture other apps get: it is an RGB document, so the CMYK images
-    /// of a CMYK document don't show through the profiles they embed in it either.
-    fn picture_document(&self) -> Document {
-        let mut d = self.to_document();
-        if self.source_color_mode == vectorcraft_doc::ColorMode::Cmyk {
-            d.edit_nodes_where(|n| n.extras().embedded_profile, |n| n.extras_mut().embedded_profile = false);
-        }
-        d
-    }
-
-    /// Runs `f` with the profiles the objects were copied with ([`Self::source_profiles`]), so a
-    /// picture of them looks the same whichever document is in front; with the active color
-    /// settings when the clipboard has none.
+    /// Runs `f` with the profiles the objects were copied with, so a picture of them looks the same
+    /// whichever document is in front: those assigned to the document they came from
+    /// ([`Self::source_settings`]), else the ones its colors showed through
+    /// ([`Self::source_profiles`]); with the active color settings when the clipboard has none.
     fn in_source_colors<R>(&self, f: impl FnOnce() -> R) -> R {
         use vectorcraft_color::cms;
-        match &self.source_profiles {
-            Some([rgb, cmyk]) => cms::with_active(cms::for_document(Some(rgb), Some(cmyk)), f),
-            None => f(),
+        let own = &self.source_settings.color_profiles;
+        let [rgb, cmyk] = self.source_profiles.as_ref().map_or([None, None], |p| p.each_ref().map(|name| Some(name.as_str())));
+        match (own.rgb.as_deref().or(rgb), own.cmyk.as_deref().or(cmyk)) {
+            (None, None) => f(),
+            (rgb, cmyk) => cms::with_active(cms::for_document(rgb, cmyk), f),
         }
     }
 
@@ -835,6 +887,14 @@ impl Clipboard {
         d
     }
 
+    /// [`Self::to_document`] with the color and raster effects settings of the document the objects
+    /// came from, so a copy in another format draws them as that document's export does.
+    pub(super) fn shown_document(&self) -> Document {
+        let mut d = self.to_document();
+        self.source_settings.give(&mut d);
+        d
+    }
+
     /// A document to measure the type of the clipboard in, for [`Self::with_type_of`]: the objects as
     /// the clipboard holds them, with the variants among its symbols linked. The base symbol of one,
     /// when the clipboard leaves it out, is there without art, after the clipboard's symbols.
@@ -917,12 +977,12 @@ impl Clipboard {
             foreign: self.foreign,
             units: self.units,
             dont_fill_open_paths: self.dont_fill_open_paths,
+            source_settings: self.source_settings.clone(),
             type_range: self.type_range.clone(),
             imported: self.imported.clone(),
             read_warnings: self.read_warnings.clone(),
             type_measured: self.type_measured.clone(),
             source_canvas: self.source_canvas,
-            source_color_mode: self.source_color_mode,
             import: self.import,
         }
     }
@@ -963,10 +1023,23 @@ impl Clipboard {
 
     /// The objects as standalone SVG (`None` when there are none).
     pub fn svg(&self) -> Option<String> {
+        self.svg_of(self.shown_document())
+    }
+
+    /// [`Self::svg`] with the effects drawn as pixels at 72 ppi, for a Copy that has to make the
+    /// markup at once and has no other format to offer.
+    pub fn quick_svg(&self) -> Option<String> {
+        let mut d = self.shown_document();
+        d.raster_effects_ppi = 72.0;
+        self.svg_of(d)
+    }
+
+    /// `d`, the clipboard's document, as SVG, its colors converted through its own profiles
+    /// ([`Self::in_source_colors`]).
+    fn svg_of(&self, mut d: Document) -> Option<String> {
         if !self.has_art() {
             return None;
         }
-        let mut d = self.picture_document();
         // Sized in the source document's units, so SVG readers that treat unitless lengths as
         // CSS pixels (96 per inch) read a millimeter document's art at its size.
         d.units = self.units;

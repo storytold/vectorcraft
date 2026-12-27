@@ -127,6 +127,40 @@ fn a_failed_move_that_added_nothing_takes_nothing_back() {
     assert_eq!((names_in(&mut s, &from, "charStyles"), names_in(&mut s, &to, "charStyles")), (vec!["A".into()], vec!["A".into()]));
 }
 
+/// A folder that does not answer in time is not known to be flushed: a move leaves the items where
+/// they are, and a copy, which takes nothing away, is made.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_move_waits_for_a_folder_known_to_be_flushed() {
+    use crate::cmd::fileio::FOLDERS_SILENT;
+    for (command, silent, from_has, to_has) in [
+        ("library.moveItems", true, vec!["A", "B"], vec!["C"]),
+        ("library.moveItems", false, vec!["B"], vec!["C", "A"]),
+        ("library.copyItems", true, vec!["A", "B"], vec!["C", "A"]),
+    ] {
+        let case = format!("{command}, silent: {silent}");
+        let dir = vectorcraft_testkit::TempDir::new("library-folder-silent");
+        let folder = dir.to_string_lossy().to_string();
+        let mut s = session();
+        s.libraries.set_dir(Some(folder.clone()));
+        let from = import(&mut s, "From", json!({"charStyles": styles(&[("A", 1.0), ("B", 2.0)])}));
+        let to = import(&mut s, "To", json!({"charStyles": styles(&[("C", 3.0)])}));
+        FOLDERS_SILENT.set(silent);
+        let r = s.execute(command, &json!({"library": from, "items": [{"kind": "charStyle", "item": "A"}], "to": to}));
+        FOLDERS_SILENT.set(false);
+        if let Err(e) = &r {
+            assert!(e.to_string().contains("the items were not moved"), "{case}: {e}");
+        }
+        assert_eq!(r.is_err(), silent && command == "library.moveItems", "{case}: {r:?}");
+        let mut t = session();
+        t.libraries.set_dir(Some(folder));
+        for s in [&mut s, &mut t] {
+            assert_eq!(names_in(s, &from, "charStyles"), from_has, "{case}");
+            assert_eq!(names_in(s, &to, "charStyles"), to_has, "{case}");
+        }
+    }
+}
+
 /// A new library whose file was written, though its folder could not be flushed, is made.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]

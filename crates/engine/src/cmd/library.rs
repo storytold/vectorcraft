@@ -385,15 +385,21 @@ impl Libraries {
     /// Item `from` of library `library`, keyed by its name, is called `name` now: the document open
     /// to edit it saves to it under that name.
     fn follow_rename(&mut self, library: &str, from: &ItemRef, name: &str) {
-        for at in self.edits.values_mut().flatten().filter(|at| at.library == library && at.item == *from) {
-            at.item.item = name.to_string();
-        }
         let old = EditedItem { library: library.to_string(), item: from.clone() };
         let new = EditedItem { library: library.to_string(), item: ItemRef { kind: from.kind, item: name.to_string() } };
-        match self.saved_at.remove(&old) {
-            Some(n) => self.saved_at.insert(new, n),
-            None => self.saved_at.remove(&new),
-        };
+        self.follow_item(&old, new);
+    }
+
+    /// Graphic or text item `was` is `now` from here on: a save of a document opened from it changes
+    /// it there. The saves of an earlier item of that key don't count.
+    fn follow_item(&mut self, was: &EditedItem, now: EditedItem) {
+        for link in self.edits.values_mut().flatten().filter(|at| *at == was) {
+            link.clone_from(&now);
+        }
+        self.saved_at.remove(&now);
+        if let Some(saves) = self.saved_at.remove(was) {
+            self.saved_at.insert(now, saves);
+        }
     }
 
     /// Library `key` by id, else by name (ignoring case).
@@ -474,6 +480,12 @@ impl Libraries {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// An error unless the folder of the file of library `id`, which was just saved, is known to be
+    /// flushed. [`Libraries::save`] doesn't wait for a folder that is slow to answer.
+    fn flushed(&self, id: &str) -> Result<()> {
+        self.path(id).map_or(Ok(()), |path| super::fileio::folder_flushed(&path))
     }
 
     /// Change library `id` with `f` and save it; when `f` fails, or the save does, the change is
@@ -1307,7 +1319,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Copy Library Items",
             [],
             None,
-            "{library?: id or name (default: the current library), items: [{kind, item: name (graphic: id or name)}], to: id or name of another library} copy items to another library, after its items of their kinds and in none of its groups; the originals stay; an item `to` has already (same kind, name and contents) is not added again; a name another item of its kind has there gets a number (`Blue 2`), and an item `to` has under such a numbered name with the same contents is not added again either, unless another of `items` is that one; all are copied or, on an error, none; not undoable → {library, to: its id, items: [{kind, item: name in `to` (graphic: id), name, existing: bool}]}",
+            "{library?: id or name (default: the current library), items: [{kind, item: name (graphic: id or name)}], to: id or name of another library (one kept in the same file is an error)} copy items to another library, after its items of their kinds and in none of its groups; the originals stay; an item `to` has already (same kind, name and contents) is not added again; a name another item of its kind has there gets a number (`Blue 2`), and an item `to` has under such a numbered name with the same contents is not added again either, unless another of `items` is that one; all are copied or, on an error, none; not undoable → {library, to: its id, items: [{kind, item: name in `to` (graphic: id), name, existing: bool}]}",
             always,
             copy_items
         ),
@@ -1316,7 +1328,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Library Items",
             [],
             None,
-            "{library?: id or name (default: the current library), items: [{kind, item: name (graphic: id or name)}], to: id or name of another library} move items to another library: they are added there as library.copyItems adds them, then removed from the library they were in and from its groups; all are moved or, on an error, none (both libraries keep them when the file of the first is left damaged or the file of `to` can't be written again); not undoable → {library, to: its id, items: [{kind, item: name in `to` (graphic: id), name, existing: bool}]}",
+            "{library?: id or name (default: the current library), items: [{kind, item: name (graphic: id or name)}], to: id or name of another library (one kept in the same file is an error)} move items to another library: they are added there as library.copyItems adds them, then, once its file is known to be flushed, removed from the library they were in and from its groups; a document open to edit one of them keeps saving to it, or has no file from then on when `to` had the item already; all are moved or, on an error, none (both libraries keep them when the file of the first is left damaged or the file of `to` can't be written again); not undoable → {library, to: its id, items: [{kind, item: name in `to` (graphic: id), name, existing: bool}]}",
             always,
             move_items
         ),
@@ -1976,8 +1988,9 @@ fn open_to_edit(s: &Session, item: &EditedItem) -> bool {
 }
 
 /// Documents open to edit item `item` of library `library` (`None`: any of its items), which was
-/// deleted, moved to another library, or changed by another program, are documents without a file
-/// from now on. Their art or text may be the only copy, so they count as not saved.
+/// deleted, joined to one another library had already, or changed by another program, are documents
+/// without a file from now on. No item is saved from them any more, and their art or text may be the
+/// only copy, so they count as not saved.
 fn end_edits(s: &mut Session, library: &str, item: Option<&ItemRef>) {
     for (uid, link) in &mut s.libraries.edits {
         if link.take_if(|at| at.library == library && item.is_none_or(|r| at.item == *r)).is_some()
@@ -2488,7 +2501,8 @@ fn move_items(s: &mut Session, p: &Value) -> Result<Value> {
 /// Copy the `items` of the library `p` names to its library `to`, and take them out of the first
 /// one when `leave`. All of them go, or on an error none do, except that `to` keeps them when the
 /// file they were in was left damaged or the file of `to` can't be written again. A document open to
-/// edit an item that leaves is a document without a file from then on, as after a delete.
+/// edit an item that leaves saves to it in `to` from then on. Where `to` had the item already, it is a
+/// document without a file, as after a delete.
 fn to_library(s: &mut Session, p: &Value, cmd: &str, leave: bool) -> Result<Value> {
     let from = library_id(s, p, cmd)?;
     let key = key_param(p, "to", cmd)?.ok_or_else(|| bad(cmd, "missing `to` (a library's id or name)"))?;
@@ -2507,13 +2521,15 @@ fn to_library(s: &mut Session, p: &Value, cmd: &str, leave: bool) -> Result<Valu
     let lib = s.libraries.get(&from).ok_or_else(|| bad(cmd, format!("no library `{from}`")))?;
     let refs = lib.item_refs(&wanted, cmd)?;
     let items = lib.picked(&refs);
+    let picked: Vec<ItemRef> = items.items().map(|(kind, key, _)| ItemRef { kind, item: key.to_string() }).collect();
     // The file is written also when `to` has every item already: another program may have changed it.
     let (got, unflushed) = s.libraries.change_noting(&to, |lib| lib.receive(items, cmd)).map_err(|e| e.error)?;
     if leave {
-        let left = match unflushed {
+        let flushed = unflushed.map_or_else(|| s.libraries.flushed(&to), Err);
+        let left = match flushed {
             // A power cut could still lose the items in `to`: they don't leave the other library.
-            Some(error) => Err(EngineError::Other(format!("the items were not moved: {error}")).into()),
-            None => s.libraries.change_noting(&from, |lib| {
+            Err(error) => Err(EngineError::Other(format!("the items were not moved: {error}")).into()),
+            Ok(()) => s.libraries.change_noting(&from, |lib| {
                 lib.remove_items(&refs);
                 Ok(())
             }),
@@ -2538,8 +2554,16 @@ fn to_library(s: &mut Session, p: &Value, cmd: &str, leave: bool) -> Result<Valu
                 _ => error,
             });
         }
-        for r in &refs {
-            end_edits(s, &from, Some(r));
+        // `got` has the items in the order they were picked.
+        for (item, now) in picked.into_iter().zip(&got).filter(|(r, _)| matches!(r.kind, ItemKind::Graphic | ItemKind::Text)) {
+            // Where `to` had the item already, another document may be open for it, and one document
+            // edits an item: that of the moved item is a document without a file from now on.
+            if now.existing {
+                end_edits(s, &from, Some(&item));
+            } else {
+                let there = EditedItem { library: to.clone(), item: now.r.clone() };
+                s.libraries.follow_item(&EditedItem { library: from.clone(), item }, there);
+            }
         }
     }
     let items: Vec<Value> = got.iter().map(|x| json!({ "kind": x.r.kind, "item": x.r.item, "name": x.name, "existing": x.existing })).collect();
