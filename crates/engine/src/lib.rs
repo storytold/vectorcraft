@@ -680,9 +680,13 @@ pub struct Session {
     /// an interaction opened since ([`Session::tool_drag_ended`]).
     pub(crate) tool_drag: Option<u64>,
     /// The tool closed its drag while the press goes on, so a drag the same press starts over does not
-    /// join an interaction opened since. Cleared when that drag opens its own interaction and when the
-    /// press ends.
+    /// join an interaction opened since. Also set when the drag ends in a caller's interaction it joined, which
+    /// stays open ([`Session::leave_joined_interaction`]). Cleared when that drag opens its own interaction and when
+    /// the press ends.
     pub(crate) ended_gesture: bool,
+    /// The documents the press under way found, while it names points or segments by number and has not begun its drag
+    /// ([`Session::drop_renumbered_press`]).
+    pub(crate) pressed_art_in: Option<tooling::PressDocuments>,
     /// The press under way, from its press to its release, also after a move that shows the button
     /// was let go elsewhere ([`Self::pointer_held`] is false from there on).
     pub(crate) press_drag: Option<tooling::PressDrag>,

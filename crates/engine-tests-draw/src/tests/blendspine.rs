@@ -39,8 +39,11 @@ fn center(n: &Node) -> Point {
 fn blend(s: &mut Session) -> (NodeId, NodeId, NodeId) {
     let a = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap());
     let b = id_of(&s.execute("shape.rectangle", &json!({"x": 100, "y": 0, "width": 10, "height": 10})).unwrap());
-    let g = id_of(&s.execute("object.blend.make", &json!({"ids": [a.0, b.0], "steps": 1})).unwrap());
-    (a, b, g)
+    (a, b, make_blend(s, a, b))
+}
+
+fn make_blend(s: &mut Session, a: NodeId, b: NodeId) -> NodeId {
+    id_of(&s.execute("object.blend.make", &json!({"ids": [a.0, b.0], "steps": 1})).unwrap())
 }
 
 fn steps(s: &Session, g: NodeId) -> Vec<Node> {
@@ -171,6 +174,594 @@ fn arrow_keys_nudge_picked_spine_points_and_the_key_between_them() {
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(spec(&s, g), before);
+}
+
+/// A point picked on a blend's spine is let go once a command that adds a spine point commits, and stays let go
+/// when another command brings the number of points back. A canceled preview keeps it picked.
+#[test]
+fn a_picked_spine_point_is_let_go_when_another_edit_adds_one() {
+    use vectorcraft_tools::{PointerEvent, PointerKind, ToolKey};
+
+    let mut s = session();
+    let (_, _, g) = blend(&mut s);
+    s.execute("object.blend.spine.addAnchor", &json!({"id": g.0, "x": 55, "y": 5})).unwrap();
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    let view = ViewInfo::default();
+    s.select_tool("directSelection", view).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 55.0, 5.0), view).unwrap();
+    }
+    assert!(s.tool_claims_key(ToolKey::Down, view));
+    for commit in [false, true] {
+        s.begin_interaction("Add Spine Point").unwrap();
+        s.preview("object.blend.spine.addAnchor", &json!({"id": g.0, "x": 30, "y": 5})).unwrap();
+        if commit { s.commit_interaction() } else { s.cancel_interaction() }.unwrap();
+        assert_eq!(s.tool_claims_key(ToolKey::Down, view), !commit);
+    }
+    s.execute("object.blend.spine.removeAnchor", &json!({"id": g.0, "anchor": 2})).unwrap();
+    assert_eq!(spec(&s, g).spine.unwrap().subpaths[0].anchors.len(), 3);
+    assert!(!s.tool_claims_key(ToolKey::Down, view), "the picked point is gone, and another has its number");
+}
+
+/// The same while a Shift marquee, which keeps the picked points, is drawn.
+#[test]
+fn a_picked_spine_point_is_let_go_when_an_edit_adds_one_during_a_shift_marquee() {
+    use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
+
+    let mut s = session();
+    let (_, _, g) = blend(&mut s);
+    s.execute("object.blend.spine.addAnchor", &json!({"id": g.0, "x": 55, "y": 5})).unwrap();
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    let view = ViewInfo::default();
+    s.select_tool("directSelection", view).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 55.0, 5.0), view).unwrap();
+    }
+    let shift = Mods { shift: true, ..Mods::default() };
+    s.pointer(&PointerEvent::new(PointerKind::Down, 300.0, 300.0).with_mods(shift), view).unwrap();
+    s.execute("object.blend.spine.addAnchor", &json!({"id": g.0, "x": 30, "y": 5})).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, 300.0, 300.0).with_mods(shift), view).unwrap();
+    s.execute("object.blend.spine.removeAnchor", &json!({"id": g.0, "anchor": 2})).unwrap();
+    assert_eq!(spec(&s, g).spine.unwrap().subpaths[0].anchors.len(), 3);
+    assert!(!s.tool_claims_key(ToolKey::Down, view), "the picked point is gone, and another has its number");
+}
+
+/// The points of blend `g`'s spine where the canvas draws them.
+fn drawn_points(s: &Session, g: NodeId) -> Vec<Point> {
+    let NodeKind::Blend { children, spec } = node(s, g).kind else { panic!("not a blend") };
+    let (path, _) = vectorcraft_doc::live::blend_spine(&children, &spec).unwrap();
+    path.subpaths[0].anchors.iter().map(|a| a.p).collect()
+}
+
+/// Click at `at` with the active tool.
+fn click(s: &mut Session, at: Point) {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, at.x, at.y), ViewInfo::default()).unwrap();
+    }
+}
+
+/// The `document.patch` that draws blend `g`'s spine from its other end, with the key objects where they are. It
+/// replaces the blend, or `group`, which holds it.
+fn reverse_spine_patch(s: &mut Session, g: NodeId, group: Option<NodeId>) -> Value {
+    let mut blend = node(s, g);
+    let NodeKind::Blend { spec, .. } = &mut blend.kind else { panic!("not a blend") };
+    spec.spine.as_mut().unwrap().reverse();
+    let last = spec.spine.as_ref().unwrap().subpaths[0].anchors.len() as u32 - 1;
+    spec.key_anchors.iter_mut().for_each(|a| *a = last - *a);
+    let replacement = if let Some(group) = group {
+        let mut group = node(s, group);
+        let child = group.children_mut().unwrap().iter_mut().find(|child| child.id == g).unwrap();
+        *child = Arc::new(blend);
+        group
+    } else {
+        blend
+    };
+    let base = s.execute("document.inspect", &json!({})).unwrap();
+    json!({"uid": base["uid"], "revision": base["revision"], "identity": base["identity"], "replace": [replacement]})
+}
+
+/// A selected blend whose spine has a point at (55, 5) and a curved second segment, with `tool` chosen.
+fn curved_blend(s: &mut Session, tool: &str) -> NodeId {
+    let (_, _, g) = blend(s);
+    s.execute("object.blend.spine.addAnchor", &json!({"id": g.0, "x": 55, "y": 5})).unwrap();
+    s.execute("object.blend.spine.reshapeSegment", &json!({"id": g.0, "segment": 1, "t": 0.5, "dx": 0, "dy": 40})).unwrap();
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    s.select_tool(tool, ViewInfo::default()).unwrap();
+    g
+}
+
+/// The middle of the second segment of blend `g`'s spine.
+fn on_second_segment(s: &Session, g: NodeId) -> Point {
+    use craft_geom::ParamCurve;
+    spec(s, g).spine.unwrap().subpaths[0].segment(1).eval(0.5)
+}
+
+/// Send one pointer event at `y` points below `at`.
+fn point_below(s: &mut Session, kind: vectorcraft_tools::PointerKind, at: Point, y: f64) {
+    s.pointer(&vectorcraft_tools::PointerEvent::new(kind, at.x, at.y + y), ViewInfo::default()).unwrap();
+}
+
+/// A command that adds a spine point before the segment, point or handle held by the pointer ends the press or the
+/// drag. The rest of the gesture edits nothing, with Real-time Drawing on or off.
+#[test]
+fn a_command_that_renumbers_the_spine_ends_the_press_or_drag_on_it() {
+    use vectorcraft_tools::{PointerKind, ToolKey};
+
+    // The tool, what it holds and whether the drag has begun when the command runs.
+    let cases = [
+        ("directSelection", "segment", false),
+        ("directSelection", "segment", true),
+        ("directSelection", "point", true),
+        ("directSelection", "handle", false),
+        ("directSelection", "handle", true),
+        ("anchorPoint", "segment", true),
+        ("anchorPoint", "segment", false),
+        ("anchorPoint", "point", false),
+        ("anchorPoint", "handle", false),
+    ];
+    for (tool, held, dragged) in cases {
+        for real_time in [true, false] {
+            let what = format!("{tool}, {held}, dragged {dragged}, real time {real_time}");
+            let mut s = session();
+            s.prefs.real_time_drawing = real_time;
+            let g = curved_blend(&mut s, tool);
+            let before = spec(&s, g);
+            let point = before.spine.as_ref().unwrap().subpaths[0].anchors[1];
+            let at = match held {
+                "segment" => on_second_segment(&s, g),
+                "point" => point.p,
+                _ => {
+                    // Anchor Point shows the handles of a selected blend's spine without a click.
+                    if tool == "directSelection" {
+                        click(&mut s, point.p);
+                    }
+                    point.h_out
+                }
+            };
+            let depth = s.doc().unwrap().history.undo.len();
+            point_below(&mut s, PointerKind::Down, at, 0.0);
+            if dragged {
+                point_below(&mut s, PointerKind::Drag, at, 10.0);
+                assert!(s.doc().unwrap().interaction.is_some(), "{what}: the drag is under way");
+            }
+            s.execute("object.blend.spine.addAnchor", &json!({"id": g.0, "x": 30, "y": 5})).unwrap();
+            assert!(s.doc().unwrap().interaction.is_none(), "{what}: the command ends the drag");
+            let after = spec(&s, g);
+            assert_eq!(after.spine.as_ref().unwrap().subpaths[0].anchors.len(), 4, "{what}");
+
+            point_below(&mut s, PointerKind::Drag, at, 20.0);
+            point_below(&mut s, PointerKind::Up, at, 20.0);
+            assert_eq!(spec(&s, g), after, "{what}: the rest of the gesture edits nothing");
+            assert!(!s.tool_claims_key(ToolKey::Down, ViewInfo::default()), "{what}: no point stays picked");
+            assert_eq!(s.doc().unwrap().history.undo.len(), depth + 1, "{what}: the command is the one step");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(spec(&s, g), before, "{what}: the drag left nothing");
+        }
+    }
+}
+
+/// A `document.patch` applies beneath an open drag. One that draws the spine from its other end ends a drag that has
+/// changed nothing yet, and the patch stays: a pressed handle, or a drag with Real-time Drawing off.
+#[test]
+fn a_patch_that_renumbers_the_spine_beneath_a_drag_ends_it() {
+    use vectorcraft_tools::{PointerKind, ToolKey};
+
+    for (tool, handle) in [("directSelection", true), ("directSelection", false), ("anchorPoint", false)] {
+        let what = format!("{tool}, a handle: {handle}");
+        let mut s = session();
+        s.prefs.real_time_drawing = false;
+        let g = curved_blend(&mut s, tool);
+        let mut at = on_second_segment(&s, g);
+        if handle {
+            let point = spec(&s, g).spine.unwrap().subpaths[0].anchors[1];
+            click(&mut s, point.p);
+            at = point.h_out;
+        }
+        point_below(&mut s, PointerKind::Down, at, 0.0);
+        if !handle {
+            point_below(&mut s, PointerKind::Drag, at, 10.0);
+        }
+        assert!(s.doc().unwrap().interaction.is_some(), "{what}: the drag is under way");
+        let mut reversed = drawn_points(&s, g);
+        reversed.reverse();
+        let patch = reverse_spine_patch(&mut s, g, None);
+        s.execute("document.patch", &patch).unwrap();
+        let after = spec(&s, g);
+        assert_eq!(drawn_points(&s, g), reversed, "{what}");
+        assert!(s.doc().unwrap().interaction.is_none(), "{what}: the patch ends the drag");
+
+        point_below(&mut s, PointerKind::Drag, at, 20.0);
+        point_below(&mut s, PointerKind::Up, at, 20.0);
+        assert_eq!(spec(&s, g), after, "{what}: the rest of the gesture edits nothing");
+        assert!(!s.tool_claims_key(ToolKey::Down, ViewInfo::default()), "{what}: no point stays picked");
+    }
+}
+
+/// A press on a spine handle joins the interaction of a panel that previews an edit of another object. A patch, or a
+/// command under a panel field's preview, that numbers the spine's points anew ends the press alone: the rest of the
+/// gesture edits nothing, and the panel's preview stays open until the panel keeps it.
+#[test]
+fn a_spine_press_ended_in_a_panels_interaction_leaves_the_panels_preview() {
+    use vectorcraft_tools::{Mods, PointerKind, ToolKey};
+
+    for (field, end) in
+        [(false, "release"), (false, "escape"), (false, "dropped press"), (true, "release"), (true, "escape"), (true, "dropped press")]
+    {
+        let what = format!("a panel field: {field}, {end}");
+        let mut s = session();
+        let g = curved_blend(&mut s, "directSelection");
+        let other = id_of(&s.execute("shape.rectangle", &json!({"x": 300, "y": 300, "width": 10, "height": 10})).unwrap());
+        s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+        let point = spec(&s, g).spine.unwrap().subpaths[0].anchors[1];
+        click(&mut s, point.p);
+        s.begin_interaction("Panel").unwrap();
+        if field {
+            let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+            (it.dialog, it.field_preview) = (true, true);
+        }
+        s.preview("path.moveAnchor", &json!({"id": other.0, "subpath": 0, "anchor": 0, "x": 280, "y": 280})).unwrap();
+        let opened = s.doc().unwrap().interaction.as_ref().unwrap().id;
+        let shown = node(&s, other);
+
+        point_below(&mut s, PointerKind::Down, point.h_out, 0.0);
+        if field {
+            s.execute("object.blend.spine.addAnchor", &json!({"id": g.0, "x": 30, "y": 5})).unwrap();
+        } else {
+            let patch = reverse_spine_patch(&mut s, g, None);
+            s.execute("document.patch", &patch).unwrap();
+        }
+        let after = spec(&s, g);
+        match end {
+            "escape" => drop(s.tool_key(ToolKey::Escape, Mods::default(), ViewInfo::default()).unwrap()),
+            "dropped press" => s.drop_tool_press(ViewInfo::default()).unwrap(),
+            _ => point_below(&mut s, PointerKind::Drag, point.h_out, 20.0),
+        }
+        point_below(&mut s, PointerKind::Up, point.h_out, 20.0);
+
+        let open = s.doc().unwrap().interaction.as_ref().map(|it| it.id);
+        assert_eq!(open, Some(opened), "{what}: the panel's interaction stays open");
+        assert_eq!(node(&s, other), shown, "{what}: its preview stays on show");
+        s.commit_interaction().unwrap();
+        assert_eq!(node(&s, other), shown, "{what}: the panel keeps its edit");
+        assert_eq!(spec(&s, g), after, "{what}: the gesture edits nothing");
+    }
+}
+
+/// With Real-time Drawing off, the queued preview of a spine drag has taken the place of the panel's preview in the
+/// interaction it joined. A patch that numbers the spine's points anew cancels that interaction, so nothing
+/// commits the queued edit under the old number.
+#[test]
+fn a_patch_cancels_a_joined_interaction_that_holds_the_spine_drags_own_preview() {
+    use vectorcraft_tools::PointerKind;
+
+    let mut s = session();
+    s.prefs.real_time_drawing = false;
+    let g = curved_blend(&mut s, "directSelection");
+    let point = spec(&s, g).spine.unwrap().subpaths[0].anchors[1];
+    click(&mut s, point.p);
+    s.begin_interaction("Panel").unwrap();
+    point_below(&mut s, PointerKind::Down, point.h_out, 0.0);
+    point_below(&mut s, PointerKind::Drag, point.h_out, 20.0);
+    assert!(s.doc().unwrap().interaction.as_ref().is_some_and(|it| it.preview.is_some()), "the drag's edit is queued");
+    let patch = reverse_spine_patch(&mut s, g, None);
+    s.execute("document.patch", &patch).unwrap();
+    assert!(s.doc().unwrap().interaction.is_none());
+    let after = spec(&s, g);
+    point_below(&mut s, PointerKind::Up, point.h_out, 20.0);
+    s.commit_interaction().unwrap();
+    assert_eq!(spec(&s, g), after);
+}
+
+/// A patch leaves out a blend that the drag's preview has changed, so the spine keeps its numbers and the drag goes on.
+#[test]
+fn a_patch_of_a_blend_that_the_drag_has_changed_is_skipped_and_the_drag_goes_on() {
+    use vectorcraft_tools::PointerKind;
+
+    let mut s = session();
+    let g = curved_blend(&mut s, "directSelection");
+    let at = on_second_segment(&s, g);
+    let depth = s.doc().unwrap().history.undo.len();
+    point_below(&mut s, PointerKind::Down, at, 0.0);
+    point_below(&mut s, PointerKind::Drag, at, 10.0);
+    let patch = reverse_spine_patch(&mut s, g, None);
+    let reply = s.execute("document.patch", &patch).unwrap();
+    assert_eq!(reply["skipped"], json!([g.0]));
+    assert!(s.doc().unwrap().interaction.is_some());
+    point_below(&mut s, PointerKind::Drag, at, 20.0);
+    point_below(&mut s, PointerKind::Up, at, 20.0);
+    let landed = on_second_segment(&s, g);
+    assert!(landed.y > at.y + 10.0, "the drag moved the segment: {landed:?}");
+    assert_eq!(s.doc().unwrap().history.undo.len(), depth + 1);
+}
+
+/// A second press during an Anchor Point drag holds the spine of another blend while the preview still names the
+/// first one. A command that adds a point to the first spine ends the drag, so its preview edits nothing there.
+#[test]
+fn a_command_that_renumbers_the_previewed_spine_ends_the_drag_after_a_press_on_another_blend() {
+    use vectorcraft_tools::PointerKind;
+
+    let mut s = session();
+    let g = curved_blend(&mut s, "anchorPoint");
+    let keys = [0, 100].map(|x| id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": 300, "width": 10, "height": 10})).unwrap()));
+    let other = make_blend(&mut s, keys[0], keys[1]);
+    s.execute("select.set", &json!({"ids": [g.0, other.0]})).unwrap();
+    let at = on_second_segment(&s, g);
+    point_below(&mut s, PointerKind::Down, at, 0.0);
+    point_below(&mut s, PointerKind::Drag, at, 10.0);
+    let second = Point::new(30.0, 305.0);
+    point_below(&mut s, PointerKind::Down, second, 0.0);
+    assert!(s.doc().unwrap().interaction.as_ref().is_some_and(|it| it.preview.is_some()), "the first drag's preview is open");
+    s.execute("object.blend.spine.addAnchor", &json!({"id": g.0, "x": 30, "y": 5})).unwrap();
+    assert!(s.doc().unwrap().interaction.is_none(), "the command ends the drag");
+    let after = spec(&s, g);
+    assert_eq!(after.spine.as_ref().unwrap().subpaths[0].anchors.len(), 4);
+    point_below(&mut s, PointerKind::Up, second, 0.0);
+    assert_eq!(spec(&s, g), after);
+}
+
+/// An Anchor Point drag whose last preview was refused still holds its segment by number, so a command that adds a
+/// spine point before it ends the drag.
+#[test]
+fn a_command_that_renumbers_the_spine_ends_a_drag_whose_preview_failed() {
+    use vectorcraft_tools::PointerKind;
+
+    let mut s = session();
+    let g = curved_blend(&mut s, "anchorPoint");
+    let at = on_second_segment(&s, g);
+    point_below(&mut s, PointerKind::Down, at, 0.0);
+    // Farther than a segment can be dragged.
+    point_below(&mut s, PointerKind::Drag, at, 2e9);
+    assert!(s.doc().unwrap().interaction.as_ref().is_some_and(|it| it.preview.is_none()), "the preview is refused");
+    s.execute("object.blend.spine.addAnchor", &json!({"id": g.0, "x": 30, "y": 5})).unwrap();
+    assert!(s.doc().unwrap().interaction.is_none(), "the command ends the drag");
+    let after = spec(&s, g);
+    point_below(&mut s, PointerKind::Drag, at, 20.0);
+    point_below(&mut s, PointerKind::Up, at, 20.0);
+    assert_eq!(spec(&s, g), after);
+}
+
+/// Replace Spine while a handle of the old spine is pressed selects the blend alone, and the end of the press keeps
+/// that selection.
+#[test]
+fn replacing_the_spine_during_a_press_on_its_handle_keeps_the_new_selection() {
+    use vectorcraft_tools::PointerKind;
+
+    let mut s = session();
+    let g = curved_blend(&mut s, "directSelection");
+    let line = id_of(&s.execute("path.create", &json!({"d": "M0 200 L150 200"})).unwrap());
+    let other = id_of(&s.execute("shape.rectangle", &json!({"x": 300, "y": 300, "width": 10, "height": 10})).unwrap());
+    s.execute("select.set", &json!({"ids": [g.0, line.0, other.0]})).unwrap();
+    let point = spec(&s, g).spine.unwrap().subpaths[0].anchors[1];
+    click(&mut s, point.p);
+    point_below(&mut s, PointerKind::Down, point.h_out, 0.0);
+    assert!(s.doc().unwrap().interaction.is_some(), "the press begins the drag");
+    s.execute("object.blend.replaceSpine", &json!({})).unwrap();
+    assert!(s.doc().unwrap().interaction.is_none(), "the command ends the drag");
+    let after = spec(&s, g);
+    point_below(&mut s, PointerKind::Drag, point.h_out, 20.0);
+    point_below(&mut s, PointerKind::Up, point.h_out, 20.0);
+    assert_eq!(s.doc().unwrap().selection.objects, [g]);
+    assert_eq!(spec(&s, g), after);
+}
+
+/// A command that moves the whole blend during a drag of a spine segment keeps the numbers, so the drag goes on and
+/// is a step of its own.
+#[test]
+fn a_move_of_the_blend_keeps_the_drag_of_its_spine_segment() {
+    use vectorcraft_tools::PointerKind;
+
+    let mut s = session();
+    let g = curved_blend(&mut s, "directSelection");
+    let at = on_second_segment(&s, g);
+    let depth = s.doc().unwrap().history.undo.len();
+    point_below(&mut s, PointerKind::Down, at, 0.0);
+    point_below(&mut s, PointerKind::Drag, at, 10.0);
+    s.execute("object.move", &json!({"ids": [g.0], "dx": 0, "dy": 50})).unwrap();
+    assert!(s.doc().unwrap().interaction.is_some());
+    point_below(&mut s, PointerKind::Drag, at, 20.0);
+    point_below(&mut s, PointerKind::Up, at, 20.0);
+    let landed = on_second_segment(&s, g);
+    assert!(landed.y > at.y + 60.0, "moved by the command and by the drag: {landed:?}");
+    assert_eq!(s.doc().unwrap().history.undo.len(), depth + 2);
+}
+
+/// A `document.patch` that moves the whole blend keeps the numbers of its spine too, so the drag beneath which it
+/// applies goes on.
+#[test]
+fn a_patch_that_moves_the_blend_keeps_the_drag_of_its_spine_segment() {
+    use vectorcraft_tools::PointerKind;
+
+    let mut s = session();
+    s.prefs.real_time_drawing = false;
+    let g = curved_blend(&mut s, "directSelection");
+    let at = on_second_segment(&s, g);
+    s.execute("object.move", &json!({"ids": [g.0], "dx": 0, "dy": 50})).unwrap();
+    let lower = node(&s, g);
+    s.execute("edit.undo", &json!({})).unwrap();
+    let numbering = spec(&s, g).spine_numbering;
+    let depth = s.doc().unwrap().history.undo.len();
+    point_below(&mut s, PointerKind::Down, at, 0.0);
+    point_below(&mut s, PointerKind::Drag, at, 10.0);
+    let base = s.execute("document.inspect", &json!({})).unwrap();
+    let patch = json!({"uid": base["uid"], "revision": base["revision"], "identity": base["identity"], "replace": [lower]});
+    s.execute("document.patch", &patch).unwrap();
+    assert!((on_second_segment(&s, g).y - at.y - 50.0).abs() < 1e-6, "the patch moved the spine");
+    assert!(spec(&s, g).spine_numbering.is(numbering), "the points keep their numbers");
+    assert!(s.doc().unwrap().interaction.is_some(), "the drag goes on");
+    point_below(&mut s, PointerKind::Drag, at, 20.0);
+    point_below(&mut s, PointerKind::Up, at, 20.0);
+    let landed = on_second_segment(&s, g);
+    assert!(landed.y > at.y + 60.0, "moved by the patch and by the drag: {landed:?}");
+    assert_eq!(s.doc().unwrap().history.undo.len(), depth + 1);
+}
+
+/// The first drag of a point on a spine from Replace Spine gives the key object on it a point of its own. Undo during
+/// that drag takes the drag back, and the rest of the drag edits nothing and leaves no point picked.
+#[test]
+fn undo_during_a_drag_that_adds_a_key_point_takes_the_drag_back() {
+    use vectorcraft_tools::{PointerKind, ToolKey};
+
+    let mut s = session();
+    let keys = [0, 100, 200].map(|x| id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 10, "height": 10})).unwrap()).0);
+    let g = id_of(&s.execute("object.blend.make", &json!({"ids": keys, "steps": 1})).unwrap());
+    let line = id_of(&s.execute("path.create", &json!({"d": "M0 0 L150 0 L200 0"})).unwrap());
+    s.execute("select.set", &json!({"ids": [g.0, line.0]})).unwrap();
+    s.execute("object.blend.replaceSpine", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    s.select_tool("directSelection", ViewInfo::default()).unwrap();
+    let before = spec(&s, g);
+    let at = Point::new(150.0, 0.0);
+    point_below(&mut s, PointerKind::Down, at, 0.0);
+    point_below(&mut s, PointerKind::Drag, at, 20.0);
+    assert_eq!(drawn_points(&s, g).len(), 4, "the preview adds the key's point");
+    s.execute("edit.undo", &json!({})).unwrap();
+    point_below(&mut s, PointerKind::Up, at, 20.0);
+    assert_eq!(spec(&s, g), before);
+    assert!(!s.tool_claims_key(ToolKey::Down, ViewInfo::default()), "no point stays picked");
+}
+
+/// A point picked on a blend's spine is let go once a command gives its number to another point and the spine has
+/// as many points as before: one that reverses the spine or the key objects, restacks a key object, replaces the
+/// spine, writes another in the blend's JSON, or adds a point and removes one. Undo lets go of a point picked after
+/// that command. A move of the whole blend keeps the point picked.
+#[test]
+fn a_picked_spine_point_is_let_go_when_its_number_goes_to_another_point() {
+    use vectorcraft_tools::ToolKey;
+
+    let view = ViewInfo::default();
+    // The command, whether the spine has a point between its ends, and the number of the point picked.
+    let cases = [
+        ("object.blend.reverseSpine", false, 0),
+        ("object.blend.reverseSpine", true, 0),
+        ("object.blend.reverseFrontToBack", false, 0),
+        ("object.blend.reverseFrontToBack", true, 0),
+        ("object.blend.replaceSpine", false, 0),
+        ("object.arrange.bringToFront", false, 0),
+        ("document.patch", true, 0),
+        ("command.batch", false, 0),
+        ("command.batch", true, 1),
+    ];
+    for (cmd, drawn, picked) in cases {
+        let what = format!("{cmd}, a drawn spine: {drawn}");
+        let mut s = session();
+        let (bottom, _, g) = blend(&mut s);
+        if drawn {
+            s.execute("object.blend.spine.addAnchor", &json!({"id": g.0, "x": 40, "y": 5})).unwrap();
+        }
+        s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+        s.select_tool("directSelection", view).unwrap();
+        let before = drawn_points(&s, g);
+        click(&mut s, before[picked]);
+        s.execute("object.move", &json!({"dx": 0, "dy": 50})).unwrap();
+        assert!(s.tool_claims_key(ToolKey::Down, view), "{what}: moved with the blend");
+
+        let params = match cmd {
+            "object.blend.replaceSpine" => {
+                let line = id_of(&s.execute("path.create", &json!({"d": "M0 200 L150 200"})).unwrap());
+                s.execute("select.set", &json!({"ids": [g.0, line.0]})).unwrap();
+                json!({})
+            }
+            "object.arrange.bringToFront" => json!({"ids": [bottom.0]}),
+            "document.patch" => reverse_spine_patch(&mut s, g, None),
+            // The spine gets points of its own while the key objects are the other way round.
+            "command.batch" if !drawn => json!({"commands": [
+                {"command": "object.arrange.bringToFront", "params": {"ids": [bottom.0]}},
+                {"command": "object.blend.spine.moveAnchor", "params": {"id": g.0, "anchor": 0, "x": 105, "y": 90}},
+                {"command": "object.arrange.sendToBack", "params": {"ids": [bottom.0]}},
+            ]}),
+            "command.batch" => json!({"commands": [
+                {"command": "object.blend.spine.addAnchor", "params": {"id": g.0, "x": 20, "y": 55}},
+                {"command": "object.blend.spine.removeAnchor", "params": {"id": g.0, "anchor": 2}},
+            ]}),
+            _ => json!({}),
+        };
+        s.execute(cmd, &params).unwrap();
+        s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+        let after = drawn_points(&s, g);
+        assert_eq!(after.len(), before.len(), "{what}");
+        assert!(!s.tool_claims_key(ToolKey::Down, view), "{what}: picked before it");
+
+        click(&mut s, after[picked]);
+        assert!(s.tool_claims_key(ToolKey::Down, view), "{what}: picked after it");
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+        assert!(!s.tool_claims_key(ToolKey::Down, view), "{what}: picked before Undo");
+    }
+}
+
+/// Replacing a group with JSON that draws the spine of a blend in it from the other end numbers the spine anew.
+#[test]
+fn replacing_a_group_renumbers_its_reversed_blend_spine() {
+    let mut s = session();
+    let (_, _, g) = blend(&mut s);
+    s.execute("object.blend.spine.addAnchor", &json!({"id": g.0, "x": 40, "y": 5})).unwrap();
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    let before = spec(&s, g).spine_numbering;
+    let mut points = drawn_points(&s, g);
+    points.reverse();
+    let patch = reverse_spine_patch(&mut s, g, Some(group));
+    s.execute("document.patch", &patch).unwrap();
+    assert_eq!(drawn_points(&s, g), points);
+    let after = spec(&s, g).spine_numbering;
+    assert!(!after.is(before));
+    assert!(!after.is(BlendSpec::default().spine_numbering));
+}
+
+/// Undo of Make Blend gives the blend's id to the next one made. A point picked on the first one's spine is not
+/// picked on the next one's.
+#[test]
+fn a_picked_spine_point_is_let_go_when_its_blend_is_gone() {
+    use vectorcraft_tools::ToolKey;
+
+    let mut s = session();
+    let (a, b, g) = blend(&mut s);
+    s.select_tool("directSelection", ViewInfo::default()).unwrap();
+    let start = drawn_points(&s, g)[0];
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    click(&mut s, start);
+    assert!(s.tool_claims_key(ToolKey::Down, ViewInfo::default()));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(g).is_none());
+    let next = make_blend(&mut s, a, b);
+    s.execute("select.set", &json!({"ids": [next.0]})).unwrap();
+    assert_eq!(next, g);
+    assert!(!s.tool_claims_key(ToolKey::Down, ViewInfo::default()));
+}
+
+/// On a spine from Replace Spine with a key object moved off it, the point the key sits on is where the lengths of
+/// the spine's segments put it. Scaling the blend can take that point past a corner, and a picked corner is let go,
+/// also when the same batch then edits the spine, which stores the point where it is.
+#[test]
+fn a_picked_spine_corner_is_let_go_when_scaling_takes_a_key_point_past_it() {
+    use vectorcraft_tools::ToolKey;
+
+    for edited in [false, true] {
+        let mut s = session();
+        let keys = [0, 100, 200].map(|x| id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 10, "height": 10})).unwrap()).0);
+        let g = id_of(&s.execute("object.blend.make", &json!({"ids": keys, "steps": 1})).unwrap());
+        let corner = id_of(&s.execute("path.create", &json!({"d": "M0 0 L80 0 L80 20"})).unwrap());
+        s.execute("select.set", &json!({"ids": [g.0, corner.0]})).unwrap();
+        s.execute("object.blend.replaceSpine", &json!({})).unwrap();
+        s.execute("object.move", &json!({"ids": [keys[1]], "dx": 0, "dy": -10})).unwrap();
+        s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+        let view = ViewInfo::default();
+        s.select_tool("directSelection", view).unwrap();
+        let before = drawn_points(&s, g);
+        assert!(before.len() == 4 && before[2].distance(Point::new(80.0, 0.0)) < 0.01, "the key's point is before the corner: {before:?}");
+        click(&mut s, before[2]);
+        assert!(s.tool_claims_key(ToolKey::Down, view));
+        // The second segment is now the longer one, and the middle of the spine is on it.
+        let mut commands = vec![json!({"command": "object.transform", "params": {"ids": [g.0], "matrix": [1, 0, 0, 10, 0, 0]}})];
+        if edited {
+            commands.push(json!({"command": "object.blend.spine.moveAnchor", "params": {"id": g.0, "anchor": 3, "x": 80, "y": 250}}));
+        }
+        s.execute("command.batch", &json!({"commands": commands})).unwrap();
+        let after = drawn_points(&s, g);
+        assert!(after.len() == 4 && after[1].distance(Point::new(80.0, 0.0)) < 0.01, "the key's point is after the corner: {after:?}");
+        assert!(!s.tool_claims_key(ToolKey::Down, view), "the spine edited too: {edited}");
+    }
 }
 
 #[test]

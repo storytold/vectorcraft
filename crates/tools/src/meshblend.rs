@@ -529,6 +529,7 @@ impl Tool for MeshTool {
                             dragged.push(g.id);
                         }
                         if dragged.len() != cx.selection.objects.len() || dragged.iter().any(|id| !cx.selection.contains(*id)) {
+                            self.edit.set_joins_selection(false);
                             let ids: Vec<_> = dragged.into_iter().map(|id| id.0).collect();
                             out.push(Action::Exec("select.set".into(), json!({"ids": ids})));
                         }
@@ -627,6 +628,12 @@ impl Tool for MeshTool {
     }
     fn keep_mesh_points(&mut self, picked: crate::meshedit::MeshPointSelection) {
         self.edit.keep(picked);
+    }
+    fn mesh_points_join_selection(&self) -> bool {
+        self.edit.joins_selection()
+    }
+    fn set_mesh_points_join_selection(&mut self, join: bool) {
+        self.edit.set_joins_selection(join);
     }
     /// Pick the gradient mesh points the tool chosen before held (`meshPoints`).
     fn set_option(&mut self, key: &str, value: &serde_json::Value) {

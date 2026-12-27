@@ -56,7 +56,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Anchors",
             [],
             None,
-            "{dx, dy (a move by 0, or one that the pixel-grid snap of pixel-aligned paths takes back, changes nothing and records no undo step), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the objects that move whole; default: prefs transformPatternTiles), interpolate?: bool (Interpolate Control Points: the handles of each segment with one moved end are re-mapped by the turn, scale and move that take its old ends to its new ends; default: prefs interpolateControlPoints), drawn?: bool (false; true: (dx, dy) is a move on the canvas: anchors in a blend key that the blend draws turned are moved so that each is drawn (dx, dy) from where it was, also with keys turned differently, and the key keeps its turn and its other points), with?: [{id, anchors: [[subpath, anchor], ...]}, ...] (anchors of other paths that move with the selection and join it in the same undo step, as the Shared Points tool sends; a locked or hidden path is refused)} move direct-selected anchors (whole paths if fully selected); with Live Corners that store a radius (rounded, or straightened by an earlier move), each selected anchor's uncut corner moves by (dx, dy) and is recut at its radius, so a grabbed arc end can move off a snap target, and a straightened corner that bends again rounds again; refused while an object of a symbol instance's art is selected",
+            "{dx, dy (a move by 0, or one that the pixel-grid snap of pixel-aligned paths takes back, changes nothing and records no undo step), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the objects that move whole; default: prefs transformPatternTiles), interpolate?: bool (Interpolate Control Points: the handles of each segment with one moved end are re-mapped by the turn, scale and move that take its old ends to its new ends; default: prefs interpolateControlPoints), drawn?: bool (false; true: (dx, dy) is a move on the canvas: anchors in a blend key that the blend draws turned are moved so that each is drawn (dx, dy) from where it was, also with keys turned differently, and the key keeps its turn and its other points), with?: [{id, anchors: [[subpath, anchor], ...]}, ...] (anchors of other paths that move with the selection and join it in the same undo step, as the Shared Points tool sends; a locked or hidden path is refused), meshPoints?: [{id, index | points: [index…]}…] (points of gradient meshes or mesh, warp or top object envelopes, numbered as in object.mesh.movePoints: they move in the same undo step and the other points of those objects stay, as a Direct Selection drag of mesh points picked with anchors sends them; a point that is not there and a locked or hidden object are refused, and Transform Again does not repeat such a move)} move direct-selected anchors (whole paths if fully selected); with Live Corners that store a radius (rounded, or straightened by an earlier move), each selected anchor's uncut corner moves by (dx, dy) and is recut at its radius, so a grabbed arc end can move off a snap target, and a straightened corner that bends again rounds again; refused while an object of a symbol instance's art is selected",
             has_selection,
             move_anchors
         ),
@@ -501,13 +501,15 @@ fn moved_with(s: &mut Session, p: &Value, cmd: &str) -> Result<Vec<(NodeId, Join
 /// selected whole, and its ruler guides (by `guides` when given). The anchors `with` lists join the
 /// selection first. With `bend`, each selected curved segment bends instead and its anchors stay,
 /// except an anchor that also ends a selected straight segment, which moves with it, and the curves
-/// `with` lists bend too, without joining the selection. The undo step is `label`, or Reshape when a segment bends.
+/// `with` lists bend too, without joining the selection. Of a mesh or an envelope that `meshPoints` lists,
+/// the listed points move and the others stay. The undo step is `label`, or Reshape when a segment bends.
 fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, label: &str) -> Result<Value> {
     const C: &str = "path.moveAnchors";
     let d = Vec2::new(number_or(p, "dx", 0.0, C)?, number_or(p, "dy", 0.0, C)?);
     check_switches(p, &["patterns", "interpolate"], C)?;
     let drawn = switch_or(p, "drawn", false, C)?;
     let with = moved_with(s, p, C)?;
+    let mut points = super::live::listed_points(s, p, C)?;
     // An object selected in a symbol instance's art stays where the symbol puts it.
     super::edit::refuse_symbol_part(s)?;
     // A move by 0 changes nothing, and the document and its undo history stay as they are.
@@ -539,6 +541,9 @@ fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, l
     }
     super::select::select_anchor_items(&st.doc, &mut selection, with, "add", false);
     let mut sel = selection.clone();
+    // A mesh listed by its points stays, and those points move.
+    let by_points: BTreeSet<NodeId> = points.iter().map(|(id, _)| *id).collect();
+    sel.objects.retain(|id| !by_points.contains(id));
     // The guides that move by an offset of their own; one moved along its own line stays as it is.
     let by_guides = guides.unwrap_or(d);
     let mut guides = std::mem::take(&mut sel.guides);
@@ -555,6 +560,9 @@ fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, l
         sel.anchors.entry(id).or_default().extend(set);
     }
     let whole = sel.whole();
+    // The points of a mesh in an object that moves whole go along with it.
+    points.retain(|(id, set)| !set.is_empty() && !st.doc.ancestry(*id).is_some_and(|around| around.iter().any(|id| whole.contains(id))));
+    let point_moves: HashMap<NodeId, Vec2> = points.iter().map(|(id, _)| (*id, offset(&st.doc, *id))).collect();
     let picked: BTreeSet<(NodeId, SegmentRef)> = bends.iter().map(|&(id, si, seg, _)| (id, (si, seg))).collect();
     for (id, (si, seg)) in bent_beside {
         let Some(sp) = st.doc.node(id).and_then(Node::path_data).and_then(|path| path.subpaths.get(si)) else { continue };
@@ -573,8 +581,10 @@ fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, l
     // the segment indices found above stay valid.
     let plain: BTreeSet<NodeId> =
         bends.iter().map(|b| b.0).chain(sel.anchors.iter().filter(|(id, set)| selection.anchors.get(id) != Some(*set)).map(|(id, _)| *id)).collect();
-    // Segments that hold their anchors and don't bend, with nothing else to move, change nothing.
-    if held && bends.is_empty() && whole.is_empty() && guides.is_empty() && sel.anchors.values().all(BTreeSet::is_empty) {
+    // Segments that hold their anchors and don't bend, and meshes listed without points, change nothing when
+    // there is nothing else to move.
+    let still = points.is_empty() && bends.is_empty() && whole.is_empty() && guides.is_empty() && sel.anchors.values().all(BTreeSet::is_empty);
+    if still && (held || !by_points.is_empty()) {
         return ok();
     }
     // Objects selected whole move as objects, and their pattern tiles move with them when
@@ -603,7 +613,7 @@ fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, l
         for &guide in &guides {
             doc.edit_ruler_guide(guide, |g| *g = g.moved(by_guides));
         }
-        Ok(())
+        super::live::move_points(doc, &points, |id| point_moves.get(&id).copied().unwrap_or(d), C)
     };
     // Anchors and objects selected whole that the pixel-grid snap puts back where they were change
     // nothing, and record no undo step.
@@ -620,14 +630,15 @@ fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, l
     let label = if bends.is_empty() { label } else { "Reshape" };
     let edit = |s: &mut Session| s.edit_with_mesh_effect(label, super::globaledit::MeshEffect::Transform(&transform_mesh), apply);
     if drawn {
-        holding(s, sel.objects.iter().copied().chain(bent_paths()), edit)?;
+        holding(s, sel.objects.iter().copied().chain(bent_paths()).chain(points.iter().map(|(id, _)| *id)), edit)?;
     } else {
         edit(s)?;
     }
     // Transform Again repeats a move that moved something; a drag records it when it commits. A
-    // move that held segments' anchors or bent a curve is not one move of the selection.
+    // move that held segments' anchors, bent a curve or left other points of a mesh in place is not one
+    // move of the selection.
     let st = s.doc_mut()?;
-    if !held && bends.is_empty() && st.interaction.is_none() && (d.x != 0.0 || d.y != 0.0) {
+    if !held && bends.is_empty() && by_points.is_empty() && st.interaction.is_none() && (d.x != 0.0 || d.y != 0.0) {
         let mut options = json!({ "copy": false, "patterns": sc.patterns, "interpolate": interpolate });
         if drawn {
             options["drawn"] = json!(true);

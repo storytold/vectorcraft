@@ -295,6 +295,39 @@ fn move_params(cx: &ToolContext, items: &[(NodeId, Vec<usize>)], d: Vec2) -> Val
     on_canvas(cx, items.iter().map(|(id, _)| *id), params)
 }
 
+/// How the points were picked, which decides whether the rest of the selection moves with them.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum PickedWith {
+    /// By a press without Shift: they move without the rest of the selection.
+    Alone,
+    /// By clicks of another tool or by Shift-clicks: direct-selected path anchors move with them, and objects
+    /// selected whole move only with those anchors.
+    #[default]
+    Anchors,
+    /// Together with the selection (by a marquee or a Lasso loop): everything selected moves with them.
+    Selection,
+}
+
+/// The picked points [`MeshEdit::let_go`] gave up, for [`MeshEdit::take_back`] and [`MeshEdit::pick_again`].
+#[derive(Clone)]
+pub(crate) struct LetGo {
+    focus: Option<(NodeId, usize)>,
+    picked: MeshPointSelection,
+    picked_with: PickedWith,
+}
+
+impl LetGo {
+    /// Are any points of an object in `ids` among them?
+    pub(crate) fn picks_any(&self, ids: &[NodeId]) -> bool {
+        self.picked.iter().any(|(id, _)| ids.contains(id))
+    }
+
+    /// Are all the points `points` of mesh `id` among them?
+    pub(crate) fn picks_all(&self, id: NodeId, points: &[usize]) -> bool {
+        points.iter().all(|i| self.picked.contains(&(id, *i)))
+    }
+}
+
 /// Mesh point picks and point and handle drags on meshes.
 #[derive(Default)]
 pub struct MeshEdit {
@@ -304,6 +337,7 @@ pub struct MeshEdit {
     lost_focus: Option<(NodeId, usize)>,
     /// The picked points (the focused one among them).
     picked: MeshPointSelection,
+    picked_with: PickedWith,
     drag: Option<ActiveDrag>,
     /// Pressed without Shift on points already picked among others: a click (no drag) picks
     /// these alone, as a drag moves every picked point.
@@ -410,6 +444,11 @@ impl MeshEdit {
         let keys: Vec<(NodeId, usize)> = points.iter().map(|i| (id, *i)).collect();
         let all = keys.iter().all(|k| self.picked.contains(k));
         self.click = None;
+        if !shift && !all {
+            self.picked_with = PickedWith::Alone;
+        } else if self.picked.is_empty() || (shift && self.picked_with == PickedWith::Alone) {
+            self.picked_with = PickedWith::Anchors;
+        }
         if shift && all {
             let picked = Arc::make_mut(&mut self.picked);
             for k in &keys {
@@ -486,9 +525,145 @@ impl MeshEdit {
             if select_group_objects {
                 return Some(vec![Action::CommitMeshClick { id, points }]);
             }
-            self.picked = Arc::new(points.into_iter().map(|i| (id, i)).collect());
+            self.pick_alone(id, points);
         }
         Some(vec![Action::Commit])
+    }
+
+    fn pick_alone(&mut self, id: NodeId, points: Vec<usize>) {
+        self.picked = Arc::new(points.into_iter().map(|i| (id, i)).collect());
+        self.picked_with = PickedWith::Alone;
+    }
+
+    /// A press on `grab`, a picked point that moves with the rest of the selection: where the point is, for a
+    /// drag of the selection by it. A click ([`Self::end_press_with_selection`]) picks it alone. `None` for a
+    /// handle, a point not picked, and picks that move without the selection.
+    pub(crate) fn press_with_selection(&mut self, cx: &ToolContext, grab: MeshGrab) -> Option<Point> {
+        let key = (grab.id, grab.index);
+        if grab.handle.is_some() || !self.picked.contains(&key) || !self.takes_selection_along(cx) {
+            return None;
+        }
+        let (at, _) = EditPoints::drawn(cx.doc, grab.id)?.get(grab.index)?;
+        (self.lost_focus, self.lost_click) = (None, None);
+        self.focus = Some(key);
+        self.click = Some((grab.id, vec![grab.index]));
+        Some(at)
+    }
+
+    /// [`Self::press_with_selection`] for a press on a mesh line or patch between the picked points `points` of mesh
+    /// `id`: does it move the rest of the selection? A click picks those points alone.
+    pub(crate) fn press_part_with_selection(&mut self, cx: &ToolContext, id: NodeId, points: &[usize]) -> bool {
+        if !points.iter().all(|i| self.picked.contains(&(id, *i))) || !self.takes_selection_along(cx) {
+            return false;
+        }
+        (self.focus, self.lost_focus, self.lost_click) = (None, None, None);
+        self.click = Some((id, points.to_vec()));
+        true
+    }
+
+    /// Where the picked point that [`Self::press_with_selection`] took is in the art of `cx`, until that press ends.
+    pub(crate) fn pressed_with_selection(&self, cx: &ToolContext) -> Option<Point> {
+        let (id, points) = self.click.as_ref()?;
+        EditPoints::drawn(cx.doc, *id)?.get(*points.first()?).map(|(at, _)| at)
+    }
+
+    /// Were the points unpicked ([`Self::keep`]) that a press which moves the selection took? Forgets that press.
+    pub(crate) fn lost_press_with_selection(&mut self) -> bool {
+        self.drag.is_none() && self.lost_click.take().is_some()
+    }
+
+    /// The end of a press on a picked point that [`Self::press_with_selection`] took; a click (no drag, not
+    /// `dragged`) picks the point alone. Was there such a press?
+    pub(crate) fn end_press_with_selection(&mut self, dragged: bool) -> bool {
+        self.lost_click = None;
+        let Some((id, points)) = self.click.take() else { return false };
+        if !dragged {
+            self.pick_alone(id, points);
+        }
+        true
+    }
+
+    /// Does a drag of a picked point, or an arrow key, move what else is selected too?
+    pub(crate) fn takes_selection_along(&self, cx: &ToolContext) -> bool {
+        if self.picked.is_empty() {
+            return false;
+        }
+        let anchors = !cx.selection.anchors.is_empty();
+        match self.picked_with {
+            PickedWith::Alone => false,
+            PickedWith::Anchors => anchors,
+            PickedWith::Selection => anchors || !cx.selection.guides.is_empty() || cx.selection.objects.iter().any(|id| !self.picks(*id)),
+        }
+    }
+
+    /// Do the picked points move, instead of their whole meshes, in a drag that moves the selection? The meshes
+    /// move whole when only whole objects are selected and the points were not picked together with them.
+    fn move_with_selection(&self, cx: &ToolContext) -> bool {
+        self.picked_with == PickedWith::Selection || !cx.selection.anchors.is_empty()
+    }
+
+    /// The picked points that a drag of the selection moves instead of their whole meshes, as the `meshPoints`
+    /// of `path.moveAnchors`.
+    pub(crate) fn moving_with_selection(&self, cx: &ToolContext) -> Vec<Value> {
+        if self.picked.is_empty() || !self.move_with_selection(cx) {
+            return vec![];
+        }
+        let points = self.live(cx, &|id| cx.selection.contains(id));
+        points.into_iter().map(|(id, points)| json!({"id": id.0, "points": points})).collect()
+    }
+
+    /// The meshes with picked points.
+    pub(crate) fn picked_meshes(&self) -> impl Iterator<Item = NodeId> + '_ {
+        let mut last = None;
+        self.picked.iter().map(|(id, _)| *id).filter(move |id| last.replace(*id) != Some(*id))
+    }
+
+    /// [`Self::unfocus`] for a press that may turn out to move the selection, which gives the points back
+    /// ([`Self::take_back`]).
+    pub(crate) fn let_go(&mut self) -> LetGo {
+        let held = LetGo { focus: self.focus, picked: self.picked.clone(), picked_with: self.picked_with };
+        self.unfocus();
+        held
+    }
+
+    /// Pick the points of `held` again, as they were picked, for a press on a mesh line or patch between them.
+    pub(crate) fn pick_again(&mut self, held: LetGo) {
+        (self.picked, self.picked_with) = (held.picked, held.picked_with);
+    }
+
+    /// Pick the points of `held` again after a press that moves the selection. They stay let go when their meshes
+    /// move whole ([`Self::move_with_selection`]).
+    pub(crate) fn take_back(&mut self, cx: &ToolContext, held: LetGo) {
+        if held.picked.is_empty() {
+            return;
+        }
+        (self.focus, self.picked, self.picked_with) = (held.focus, held.picked, held.picked_with);
+        if !self.move_with_selection(cx) {
+            self.unfocus();
+        }
+    }
+
+    /// A Shift-press outside the meshes, or a Shift marquee or Lasso loop, adds to the selection, and the points
+    /// picked before belong to it.
+    pub(crate) fn join_selection(&mut self) {
+        if !self.picked.is_empty() {
+            self.picked_with = PickedWith::Selection;
+        }
+    }
+
+    /// Were the points picked together with the selection ([`crate::Tool::mesh_points_join_selection`])?
+    pub(crate) fn joins_selection(&self) -> bool {
+        self.picked_with == PickedWith::Selection
+    }
+
+    /// Take over from another tool whether the points were picked together with the selection, also while a
+    /// preview leaves none picked: canceling it picks them again ([`Self::keep`]).
+    pub(crate) fn set_joins_selection(&mut self, join: bool) {
+        if join {
+            self.picked_with = PickedWith::Selection;
+        } else if self.joins_selection() {
+            self.picked_with = PickedWith::default();
+        }
     }
 
     /// Cancel a drag: the point or handle goes back (`None` when nothing was being dragged).
@@ -511,7 +686,7 @@ impl MeshEdit {
     /// Forget the focused and the picked points.
     pub fn unfocus(&mut self) {
         (self.focus, self.lost_focus, self.click, self.lost_click) = (None, None, None, None);
-        self.picked = Arc::default();
+        (self.picked, self.picked_with) = (Arc::default(), PickedWith::default());
     }
 
     /// A marquee's picks: the points `inside` it are picked (with `toggle`, those picked are
@@ -520,6 +695,9 @@ impl MeshEdit {
     pub fn marquee(&mut self, inside: &[(NodeId, usize)], toggle: bool) -> Vec<(NodeId, bool)> {
         self.lost_focus = None;
         self.lost_click = None;
+        if !toggle || !inside.is_empty() {
+            self.picked_with = PickedWith::Selection;
+        }
         if !toggle {
             self.picked = Arc::new(inside.iter().copied().collect());
         } else if !inside.is_empty() {
@@ -604,10 +782,12 @@ impl MeshEdit {
             return;
         }
         self.picked = Arc::new(points_of(value).into_iter().collect());
+        self.picked_with = PickedWith::default();
         (self.focus, self.lost_focus, self.click, self.lost_click) = (None, None, None, None);
     }
 
-    /// Pick the points `picked` alone, during a drag too. The focused point and a click that waits
+    /// Replace the picked points with `picked`, during a drag too. Whether they move with the selection stays as it
+    /// was ([`Self::set_joins_selection`]). The focused point and a click that waits
     /// for its release stay when their points are among them. A dropped focus comes back when
     /// the picks grow to include it again and no other point is focused, and a dropped click comes
     /// back during the same drag when its points come back.

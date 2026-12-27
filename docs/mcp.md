@@ -1687,7 +1687,9 @@ definition still does, as with other edits: a locked instance shows its symbol's
 locked dimension loses its link when the art it measures is removed.
 
 A patch sent during an interaction (a drag) applies beneath it and records no undo step: undoing the drag keeps it. It
-also leaves out what the drag changed, and reports that as skipped, without a `keep`.
+also leaves out what the drag changed, and reports that as skipped, without a `keep`. A patch that reshapes a path or
+a mesh, or gives the points of a blend's spine other numbers, ends a tool's drag of those points without keeping the
+drag. One that only moves the path, mesh or blend as a whole does not end the drag.
 
 On a large document, drill instead of dumping: `inspect_document {depth: 0}` (or `run_command document.inspect
 {depth?, childLimit?}`, same rules) is the skeleton (artboards with top layers and counts), `run_command
@@ -15744,6 +15746,12 @@ direct-selected, and refuses it otherwise; a path in it that has a selected curv
 and that segment bends, or moves when both its ends are listed. Its `with` also takes `segments: [[subpath, segment], ...]`
 in place of or beside `anchors`: curved segments that bend as a selected one does, without joining the selection. One
 whose path or both ends move goes along with them, and a segment that is not there or is straight is refused.
+Both commands take `meshPoints: [{id, index | points: [index, ...]}, ...]`, points of gradient meshes and envelopes
+numbered as in `object.mesh.movePoints`: those points move in the same undo step, and the other points of a listed
+object stay, also when the object is selected. A listed object inside one that moves whole goes along with it. A point
+that is not there and an object that is locked or hidden are refused; an object locked or hidden during a drag stays,
+and the drag goes on without it. `object.transformAgain` does not repeat a move with `meshPoints`. `object.nudge`
+refuses them with `objects: false` or `typeAreas: true`, and with `copy: true` unless anchors are selected.
 `path.insertAnchor` takes
 `with: [{id, subpath?, segment, reversed?}]`, segments that get an anchor at `t` too (at `1 - t` with `reversed: true`),
 each once, in the same undo step. With `selectAnchor: true`, or when the path `id` was not selected, the new anchors of
@@ -19037,7 +19045,8 @@ the next gridline when Snap to Grid is on. Whole artwork uses the Transform pane
 and selected anchors use the center of their bounds. An arrow moves only along its indicated axis.
 When Align to Pixel Grid would put the artwork back where it was, the arrow passes that gridline and moves toward the
 first one that lets it leave, usually half a point or more away. The artwork then stops on the pixel nearest its new place, which can be off the gridline.
-Modified arrows, ruler guides, selected segments and a nonzero Constrain Angle keep their usual increment.
+Modified arrows, ruler guides, selected segments, and a nonzero Constrain Angle keep their usual increment.
+Picked mesh points also keep that increment when no path anchors are selected, even if whole objects move with them.
 Preferences › Guides & Grid › Grid › Force Snap to Grid (`forceSnapToGrid`, on by default; its category is Smart Guides) pulls to the nearest grid line
 at any distance. Turn it off to leave edits free until they come within two pixels on screen of a grid line.
 Prioritize Snap Targets Over Grid (`preferSnapTargetsOverGrid`, off by default; its category is Smart Guides) lets nearby Snap to Point and Smart Guide targets take priority.
@@ -29830,9 +29839,21 @@ inside it (Shift toggles them) and selects their meshes, as does a Lasso loop ro
 away); its click on a gradient mesh's line picks the line's two
 ends, and a click inside a patch picks the four points around it. The picked points show filled. Dragging one of them
 moves them all as one undo step (`object.mesh.movePoints`), a click on one of several picked points picks it alone,
-and the arrow keys nudge them by the keyboard increment. The active tool lists them in its options
+and the arrow keys nudge them by the keyboard increment. With Direct Selection, points that a marquee or a Lasso loop
+picked together with path anchors or other objects move with them: a drag of a selected anchor, a selected object, a
+picked point or a gradient mesh's line or patch whose points are all picked, or an arrow key, moves them all in one
+undo step (`path.moveAnchors` or `object.nudge` with `meshPoints`), and the other
+points of the meshes stay. An Alt-drag from any of them copies the selected objects whole and leaves the originals and
+their points in place (`object.transform` with `copy: true`), except that an Alt-press on a path with only some of its
+anchors selected selects that path alone, and the drag copies only it; an Alt-drag from a picked mesh point copies that
+path with the rest. Alt with an arrow key also copies the selected objects whole when no path anchors
+are selected (`object.nudge` with `copy: true` and without `meshPoints`). With path anchors selected, an arrow key
+moves the anchors and the points with or without Alt. A press without Shift on a point that is not picked picks it alone, and it then moves alone;
+with Shift the press adds it to the picked points, and a drag moves them all. Points picked only with clicks of another
+tool or with Shift-clicks move with selected anchors, and not with objects that are only selected whole. Points picked
+together with the selection still move with it after a switch to another tool that keeps them picked and back. The active tool lists them in its options
 (`tool.setOption {}` returns them as `meshPoints: [{id, index}…]`). Switching between the Mesh tool, Direct Selection,
-the Lasso, the Polygonal Lasso and the Eyedropper keeps them picked, and so does a Cmd/Ctrl-click with the selection
+Shared Points, the Lasso, the Polygonal Lasso and the Eyedropper keeps them picked, and so does a Cmd/Ctrl-click with the selection
 tool one of them lends; any other tool, Group Selection included, drops them. A plain Lasso click away from the art
 (`select.none`) unpicks them, and so do the commands that find the objects to select, which select them whole:
 `select.all`, `select.allOnArtboard`, `select.inverse`, `select.nextAbove`, `select.nextBelow`, `select.same.*`,

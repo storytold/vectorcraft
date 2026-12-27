@@ -1313,10 +1313,13 @@ pub(super) fn place_outline_point(
 /// Most mesh points one command names, over all its meshes.
 const MAX_POINTS: usize = 1 << 20;
 
+/// A mesh or envelope with the indexes of points of it.
+pub(in crate::cmd) type PointItem = (NodeId, BTreeSet<usize>);
+
 /// The mesh points `p` names: `{id, index}`, `{id, points: [index…]}` or `{items: [{id, index |
 /// points}…]}`. Each mesh comes once, with its points in order and without repeats.
-pub(in crate::cmd) fn point_items(p: &Value, cmd: &str) -> Result<Vec<(NodeId, BTreeSet<usize>)>> {
-    let one = |q: &Value| -> Result<(NodeId, BTreeSet<usize>)> {
+pub(in crate::cmd) fn point_items(p: &Value, cmd: &str) -> Result<Vec<PointItem>> {
+    let one = |q: &Value| -> Result<PointItem> {
         let id = object_param(q, "id", cmd)?.ok_or_else(|| bad(cmd, "missing `id`"))?;
         let points = match q.get("points") {
             None | Some(Value::Null) => BTreeSet::from([index_param(q, "index", cmd)?]),
@@ -1328,7 +1331,7 @@ pub(in crate::cmd) fn point_items(p: &Value, cmd: &str) -> Result<Vec<(NodeId, B
         };
         Ok((id, points))
     };
-    let items: Vec<(NodeId, BTreeSet<usize>)> = match p.get("items") {
+    let items: Vec<PointItem> = match p.get("items") {
         None | Some(Value::Null) => vec![one(p)?],
         Some(Value::Array(v)) if v.len() <= MAX_POINTS => v.iter().map(one).collect::<Result<_>>()?,
         Some(_) => return Err(bad(cmd, "`items` must be a list of {id, points}")),
@@ -1343,13 +1346,91 @@ pub(in crate::cmd) fn point_items(p: &Value, cmd: &str) -> Result<Vec<(NodeId, B
     Ok(merged.into_iter().collect())
 }
 
+/// The mesh and envelope points the `meshPoints` of `p` lists, as [`point_items`] reads `items`. An index out of range
+/// and an object without points, locked, hidden or outside the isolated object are refused. During a drag, which a
+/// command can lock or hide an object in, that object is left out instead, there and in the journal.
+pub(in crate::cmd) fn listed_points(s: &mut Session, p: &Value, cmd: &str) -> Result<Vec<PointItem>> {
+    let Some(list) = super::super::given(p, "meshPoints") else { return Ok(vec![]) };
+    if !list.is_array() {
+        return Err(bad(cmd, "`meshPoints` must be a list of {id, points}"));
+    }
+    let mut items = point_items(&json!({ "items": list }), cmd)?;
+    let count = items.len();
+    let previewing = s.previewing;
+    {
+        let st = s.doc()?;
+        let in_scope = st.editable_in_isolation();
+        if previewing {
+            items.retain(|(id, _)| in_scope(*id));
+        }
+        for (id, points) in &items {
+            let n = st.doc.node(*id).ok_or(EngineError::NoNode(*id))?;
+            if !in_scope(*id) {
+                return Err(bad(cmd, format!("meshPoints: object {id} is locked, hidden or outside the isolated object")));
+            }
+            if is_top_object(n) {
+                edit_anchors(&mut n.clone(), points, cmd, &|_, _| Ok(()))?;
+                continue;
+            }
+            let grid = grid_to_edit(&st.doc, *id, cmd, true)?;
+            if points.last().is_some_and(|i| *i >= grid.points.len()) {
+                return Err(bad(cmd, "index out of range"));
+            }
+        }
+    }
+    if items.len() < count {
+        let kept: Vec<Value> = items.iter().map(|(id, points)| json!({"id": id.0, "points": points})).collect();
+        s.note_journal("meshPoints", Value::Array(kept));
+    }
+    Ok(items)
+}
+
+/// Move the points `items` names of meshes and envelopes of `d`, their handles with them, by the offset `by` gives
+/// their object. A move past the canvas's coordinate range is an error.
+pub(in crate::cmd) fn move_points(d: &mut Document, items: &[PointItem], by: impl Fn(NodeId) -> Vec2, cmd: &str) -> Result<()> {
+    let anchors = |id: NodeId, a: &mut Anchor| {
+        a.translate(by(id));
+        Ok(())
+    };
+    edit_points(d, items, cmd, Some(&anchors), |id, pt| {
+        pt.p += by(id);
+        Ok(())
+    })
+}
+
+/// [`with_points`]'s edit of `d`.
+fn edit_points(
+    d: &mut Document,
+    items: &[PointItem],
+    cmd: &str,
+    anchors: Option<AnchorEdit>,
+    mut f: impl FnMut(NodeId, &mut live::MeshPoint) -> Result<()>,
+) -> Result<()> {
+    for (id, points) in items {
+        if let Some(anchors) = anchors
+            && let Some(n) = d.node_mut(*id).filter(|n| is_top_object(n))
+        {
+            edit_anchors(n, points, cmd, anchors)?;
+            continue;
+        }
+        edit_grid(d, *id, cmd, anchors.is_some(), |m| {
+            for i in points {
+                f(*id, m.points.get_mut(*i).ok_or_else(|| bad(cmd, "index out of range"))?)?;
+            }
+            Ok(())
+        })?;
+    }
+    let ids: Vec<_> = items.iter().map(|(id, _)| *id).collect();
+    check_edited_mesh_bounds(d, &ids, cmd)
+}
+
 /// Run `f` on each mesh point `items` names, with its mesh's id, as one undo step `label` (an
 /// index out of range fails it, changing nothing); with `anchors`, on warp and mesh envelopes'
 /// points too, and `anchors` on each anchor `items` names of a top object envelope's outline. When
 /// they change no point, nothing changes and no undo step is recorded.
 fn with_points(
     s: &mut Session,
-    items: &[(NodeId, BTreeSet<usize>)],
+    items: &[PointItem],
     cmd: &str,
     label: &str,
     anchors: Option<AnchorEdit>,
@@ -1381,24 +1462,7 @@ fn with_points(
     if !changes {
         return Ok(());
     }
-    s.edit(label, |d, _| {
-        for (id, points) in items {
-            if let Some(anchors) = anchors
-                && let Some(n) = d.node_mut(*id).filter(|n| is_top_object(n))
-            {
-                edit_anchors(n, points, cmd, anchors)?;
-                continue;
-            }
-            edit_grid(d, *id, cmd, envelopes, |m| {
-                for i in points {
-                    f(*id, m.points.get_mut(*i).ok_or_else(|| bad(cmd, "index out of range"))?)?;
-                }
-                Ok(())
-            })?;
-        }
-        let ids: Vec<_> = items.iter().map(|(id, _)| *id).collect();
-        check_edited_mesh_bounds(d, &ids, cmd)
-    })
+    s.edit(label, |d, _| edit_points(d, items, cmd, anchors, f))
 }
 
 /// The `handle` parameter (0 right, 1 left, 2 down, 3 up), if any.
