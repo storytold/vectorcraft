@@ -1285,7 +1285,8 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     // A brush tip too large for a cursor image, or partly under a panel, keeps its center mark in the ring's own frame.
     root.values.set(BrushTipMarks::WithRing);
     root.sizes = theme::app_sizes_for(prefs.compact_tabs);
-    root.set_added_icons(&crate::plugin_icons::installed());
+    let brightness = theme::Brightness::parse(&prefs.ui_brightness).unwrap_or_default();
+    root.set_added_icons(&crate::plugin_icons::installed(brightness));
     root.values.set(view::zoom_scheme(print, native_ppp, vectorcraft_engine::doc::CanvasKind::Standard));
     root.values.set(if prefs.scrub_numeric_fields { ScrubDrags::LabelOnly } else { ScrubDrags::Off });
     // Number fields as production drew them: the value and its unit one run at the start ("720 pt"), percentages

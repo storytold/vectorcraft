@@ -428,7 +428,7 @@ fn outline(el: &El) -> Result<BezPath> {
                 return Err(refused("`points` has an odd number of coordinates"));
             }
             let mut d: String =
-                points.chunks_exact(2).enumerate().map(|(i, p)| format!("{}{} {}", if i == 0 { "M" } else { "L" }, p[0], p[1])).collect();
+                points.as_chunks::<2>().0.iter().enumerate().map(|(i, p)| format!("{}{} {}", if i == 0 { "M" } else { "L" }, p[0], p[1])).collect();
             if el.name == "polygon" && !d.is_empty() {
                 d.push('Z');
             }

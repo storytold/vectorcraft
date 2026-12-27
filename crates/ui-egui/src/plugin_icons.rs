@@ -2,33 +2,36 @@
 //! them. Each goes by its tool's id, and `crate::app::root_env` hands the installed ones to the
 //! framework with the other values of a frame.
 //!
-//! A drawing names its colors ([`IconColor`]), and this module gives each name one shade for dark
-//! interfaces and one for light ones ([`shade`]).
+//! A drawing names its colors ([`IconColor`]), and this module gives each name one shade for each
+//! brightness of the interface ([`shade`]).
 
 use std::sync::{Arc, Mutex};
 
-use craft::theme::Mode;
 use craft::ui::style::{AddedIcon, AddedIcons};
 use vectorcraft_plugins::tool_icon::{IconColor, ToolIcon};
 use vectorcraft_plugins::{Kind, registry};
 
-/// The shade (`0xRRGGBB`) of `color` on an interface in `mode`. Each has at least the 3:1 contrast
-/// that WCAG 2.2 asks of graphics
+use crate::theme::Brightness;
+
+/// The shade (`0xRRGGBB`) of `color` on an interface of `brightness`. Each has at least the 3:1
+/// contrast that WCAG 2.2 asks of graphics
 /// (<https://www.w3.org/WAI/WCAG22/Understanding/non-text-contrast.html>) on every background an
-/// icon has in that mode.
-pub(crate) const fn shade(color: IconColor, mode: Mode) -> u32 {
-    let (dark, light) = match color {
-        IconColor::Red => (0xfc425d, 0xac011a),
-        IconColor::Orange => (0xfb9512, 0xac5102),
-        IconColor::Yellow => (0xfdd506, 0x746b17),
-        IconColor::Green => (0x1dd274, 0x115702),
-        IconColor::Teal => (0x52f0fd, 0x087970),
-        IconColor::Blue => (0x0593e6, 0x0256a9),
-        IconColor::Purple => (0xc4a4fe, 0x90108b),
+/// icon has at that brightness.
+pub(crate) const fn shade(color: IconColor, brightness: Brightness) -> u32 {
+    let [dark, medium_dark, medium_light, light] = match color {
+        IconColor::Red => [0xfea6a0, 0xfdc8c9, 0xac011a, 0xac011a],
+        IconColor::Orange => [0xfead55, 0xffcd9c, 0x8d3d00, 0xa74a04],
+        IconColor::Yellow => [0xfdd506, 0xfdd506, 0x6b550a, 0x746b17],
+        IconColor::Green => [0x06da76, 0x1af486, 0x115702, 0x115702],
+        IconColor::Teal => [0x52f0fd, 0x52f0fd, 0x05605a, 0x0d736a],
+        IconColor::Blue => [0x82c5fd, 0xb3d9fe, 0x0256a9, 0x0256a9],
+        IconColor::Purple => [0xd0affe, 0xedc7ff, 0x90108b, 0x90108b],
     };
-    match mode {
-        Mode::Dark => dark,
-        Mode::Light => light,
+    match brightness {
+        Brightness::Dark => dark,
+        Brightness::MediumDark => medium_dark,
+        Brightness::MediumLight => medium_light,
+        Brightness::Light => light,
     }
 }
 
@@ -36,15 +39,16 @@ pub(crate) const fn shade(color: IconColor, mode: Mode) -> u32 {
 const PLACEHOLDER: &str =
     r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16"/></svg>"#;
 
-/// The icons the installed tool plug-ins draw themselves. They are read again only after a plug-in
-/// was installed or removed, so a frame gets the same allocation as the one before.
-pub(crate) fn installed() -> Arc<AddedIcons> {
-    static LAST: Mutex<Option<(u64, Arc<AddedIcons>)>> = Mutex::new(None);
+/// The icons the installed tool plug-ins draw themselves, in the shades for `brightness`. They are
+/// read again only after a plug-in was installed or removed or the brightness changed, so a frame
+/// gets the same allocation as the one before.
+pub(crate) fn installed(brightness: Brightness) -> Arc<AddedIcons> {
+    static LAST: Mutex<Option<(u64, Brightness, Arc<AddedIcons>)>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     // Read before the list: a plug-in installed in between changes it again, and the next frame reads the list anew.
     let revision = registry::revision();
-    if let Some((of, icons)) = last.as_ref()
-        && *of == revision
+    if let Some((of, at, icons)) = last.as_ref()
+        && (*of, *at) == (revision, brightness)
     {
         return Arc::clone(icons);
     }
@@ -52,22 +56,27 @@ pub(crate) fn installed() -> Arc<AddedIcons> {
         let m = p.manifest();
         let svg = m.icon_svg.as_deref().filter(|_| m.kind == Kind::Tool)?;
         let id = vectorcraft_tools::plugin_tool::tool_id(&m.id);
-        added(id, svg)
+        added(id, svg, brightness)
             .or_else(|e| {
                 log::warn!("the icon of plug-in {} can't be drawn: {e}", m.id);
-                added(id, PLACEHOLDER)
+                added(id, PLACEHOLDER, brightness)
             })
             .ok()
     })));
-    *last = Some((revision, Arc::clone(&icons)));
+    *last = Some((revision, brightness, Arc::clone(&icons)));
     icons
 }
 
-/// The drawing `svg` as the icon `id`, in the shades of each mode.
-fn added(id: &str, svg: &str) -> Result<AddedIcon, String> {
+/// The drawing `svg` as the icon `id`, in the shades for `brightness`. A part of the interface that
+/// is in the other mode takes the shades for Dark or Light.
+fn added(id: &str, svg: &str, brightness: Brightness) -> Result<AddedIcon, String> {
     let icon = ToolIcon::parse(svg).map_err(|e| e.to_string())?;
-    let drawn = |mode| icon.to_svg(|color| shade(color, mode));
-    AddedIcon::new(id, &drawn(Mode::Dark), &drawn(Mode::Light))
+    let drawn = |at| icon.to_svg(|color| shade(color, at));
+    let (dark, light) = match brightness {
+        Brightness::Dark | Brightness::MediumDark => (brightness, Brightness::Light),
+        Brightness::MediumLight | Brightness::Light => (Brightness::Dark, brightness),
+    };
+    AddedIcon::new(id, &drawn(dark), &drawn(light))
 }
 
 #[cfg(test)]
@@ -83,18 +92,16 @@ mod tests {
 
     use super::*;
     use crate::icons::ToolIcons;
-    use crate::theme::{Accent, Brightness, Scheme};
+    use crate::theme::{Accent, Scheme};
 
-    /// The tokens the interface has under `prefs`, and its mode.
-    fn tokens(prefs: &Prefs) -> (Arc<Tokens>, Mode) {
+    /// The tokens the interface has under `prefs`.
+    fn tokens(prefs: &Prefs) -> Arc<Tokens> {
         let seen = Rc::new(RefCell::new(None));
         let seen_in = Rc::clone(&seen);
         let mut fixture = Fixture::new(move |ui| *seen_in.borrow_mut() = Some(Arc::clone(Env::of(ui).tokens.tokens())));
         fixture.root(crate::app::root_env(prefs, 1.0, None));
         fixture.frame(vec![]);
-        let tokens = seen.take().expect("the fixture drew a frame");
-        let dark = matches!(Brightness::parse(&prefs.ui_brightness).unwrap(), Brightness::Dark | Brightness::MediumDark);
-        (tokens, if dark { Mode::Dark } else { Mode::Light })
+        seen.take().expect("the fixture drew a frame")
     }
 
     /// Every background a tool's icon stands on: the surfaces of the toolbars, menus, dialogs and
@@ -119,7 +126,7 @@ mod tests {
     /// The four brightness levels in both color schemes with every accent, at both contrasts. The
     /// backgrounds come from the theme, so a change to it that hides a color fails here.
     #[test]
-    fn every_color_reads_on_every_background_of_its_mode() {
+    fn every_color_reads_on_every_background_of_its_brightness() {
         let mut low = Vec::new();
         for brightness in Brightness::ALL {
             for (scheme, accents) in [(Scheme::Classic, &Accent::ALL[..1]), (Scheme::Modern, &Accent::ALL[..])] {
@@ -132,10 +139,9 @@ mod tests {
                             ui_contrast: contrast.into(),
                             ..Default::default()
                         };
-                        let (tokens, mode) = tokens(&prefs);
-                        for (name, background) in backgrounds(&tokens) {
+                        for (name, background) in backgrounds(&tokens(&prefs)) {
                             for color in IconColor::ALL {
-                                let rgb = shade(color, mode);
+                                let rgb = shade(color, brightness);
                                 let ink = Rgba::rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
                                 let ratio = contrast_ratio(ink, background);
                                 if ratio < 3.0 {
@@ -167,23 +173,27 @@ mod tests {
     }
 
     /// Both icon sets show a tool's own drawing under the tool's id, the root of a frame holds the
-    /// drawing in the shades of each mode, and a version without one shows the named icon again.
+    /// drawing in the shades for the brightness, and a version without one shows the named icon again.
     #[test]
     fn a_tool_shows_the_icon_its_plugin_draws() {
         const ID: &str = "plugin.icons.own";
         let drawing = |color: &str| format!(r#"<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="{color}"/></svg>"#);
-        let shown = || {
-            let root = crate::app::root_env(&Prefs::default(), 1.0, None);
+        let shown = |brightness: Brightness| {
+            let root = crate::app::root_env(&Prefs { ui_brightness: brightness.id().into(), ..Default::default() }, 1.0, None);
             let own = root.loaded_added_icons().iter().find(|icon| icon.name() == ID).cloned();
             (ToolIcons::Classic.of_tool(ID), ToolIcons::Current.of_tool(ID), own)
         };
+        let expected = |color: &str, brightness| Some(added(ID, &drawing(color), brightness).unwrap());
         install("icons.own", json!({"icon": "star", "iconSvg": drawing("teal")}));
-        assert_eq!(shown(), (ID, ID, Some(added(ID, &drawing("teal")).unwrap())));
+        assert_eq!(shown(Brightness::Dark), (ID, ID, expected("teal", Brightness::Dark)));
         install("icons.own", json!({"icon": "star", "iconSvg": drawing("red")}));
-        assert_eq!(shown().2, Some(added(ID, &drawing("red")).unwrap()), "a replaced plug-in's new drawing");
-        assert_ne!(added(ID, &drawing("red")), added(ID, &drawing("teal")));
+        for brightness in Brightness::ALL {
+            assert_eq!(shown(brightness).2, expected("red", brightness), "a replaced plug-in's new drawing in {brightness:?}");
+        }
+        assert_ne!(expected("red", Brightness::Dark), expected("red", Brightness::MediumDark));
+        assert_ne!(expected("red", Brightness::Dark), expected("teal", Brightness::Dark));
         install("icons.own", json!({"icon": "star"}));
-        assert_eq!(shown(), ("star", "star", None));
-        added(ID, PLACEHOLDER).expect("the placeholder can be drawn");
+        assert_eq!(shown(Brightness::Dark), ("star", "star", None));
+        added(ID, PLACEHOLDER, Brightness::Dark).expect("the placeholder can be drawn");
     }
 }

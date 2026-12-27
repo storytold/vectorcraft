@@ -596,22 +596,22 @@ Command Palette.
 ```
 
 `fill` and `stroke` take `none`, `currentColor` or one of seven names. `currentColor` is the ink of the app's own icons,
-and it is also the fill of a shape that names none. The drawing gives no color values: the app draws each name in a
-shade for dark interfaces or one for light ones, and changes it with User Interface › Brightness. Each shade has a
-contrast of at least 3:1 on the backgrounds of the interface.
+and it is also the fill of a shape that names none. The drawing gives no color values: the app draws each name in one
+shade for each choice of User Interface › Brightness. Each shade has a contrast of at least 3:1 on the backgrounds the
+interface has at that brightness, so the shades for Medium Dark are pale.
 
-| Name | Medium Dark and Dark | Medium Light and Light |
-|---|---|---|
-| `red` | `#fc425d` | `#ac011a` |
-| `orange` | `#fb9512` | `#ac5102` |
-| `yellow` | `#fdd506` | `#746b17` |
-| `green` | `#1dd274` | `#115702` |
-| `teal` | `#52f0fd` | `#087970` |
-| `blue` | `#0593e6` | `#0256a9` |
-| `purple` | `#c4a4fe` | `#90108b` |
+| Name | Dark | Medium Dark | Medium Light | Light |
+|---|---|---|---|---|
+| `red` | `#fea6a0` | `#fdc8c9` | `#ac011a` | `#ac011a` |
+| `orange` | `#fead55` | `#ffcd9c` | `#8d3d00` | `#a74a04` |
+| `yellow` | `#fdd506` | `#fdd506` | `#6b550a` | `#746b17` |
+| `green` | `#06da76` | `#1af486` | `#115702` | `#115702` |
+| `teal` | `#52f0fd` | `#52f0fd` | `#05605a` | `#0d736a` |
+| `blue` | `#82c5fd` | `#b3d9fe` | `#0256a9` | `#0256a9` |
+| `purple` | `#d0affe` | `#edc7ff` | `#90108b` | `#90108b` |
 
-Do not tell two things apart by color alone. On a light interface orange, yellow and green look alike to people with
-red-weak or green-weak color vision, so give the parts different shapes too.
+Do not tell two things apart by color alone. Some of the shades look alike to people with red-weak, green-weak or
+blue-weak color vision, and the pale ones are close to each other for everyone, so give the parts different shapes too.
 
 - Elements: `svg`, `g`, `path`, `rect`, `circle`, `ellipse`, `line`, `polyline` and `polygon`.
 - Attributes: the ones that give a shape's geometry, `transform`, `fill`, `fill-rule`, `stroke`, `stroke-width`,
