@@ -8,6 +8,7 @@ mod layers;
 mod mesh_inks;
 mod profile;
 mod stroke_style;
+mod wire;
 
 pub(crate) use layers::read_miter_limit;
 pub use layers::{
@@ -30,7 +31,7 @@ pub type PaintSources = Option<std::sync::Arc<Vec<(Color, Option<String>)>>>;
 /// One entry of the appearance stack.
 // Stroke layers are larger than fills; an appearance holds a few of each.
 #[allow(clippy::large_enum_variant)]
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum AppearanceItem {
     Fill(FillLayer),
