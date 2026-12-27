@@ -28,6 +28,11 @@ impl OpacityMask {
         Self { art: Arc::new(art), clip, invert: false, disabled: false, linked: true }
     }
 
+    /// The art as an enabled mask draws it: its root object draws also when it is hidden.
+    pub fn drawn_art(&self) -> Arc<Node> {
+        if self.art.visible { Arc::clone(&self.art) } else { Arc::new(Node { visible: true, ..(*self.art).clone() }) }
+    }
+
     /// What identifies this mask while its art stays in memory.
     pub fn id(&self) -> MaskId {
         MaskId { art: Arc::as_ptr(&self.art) as usize, clip: self.clip, invert: self.invert }

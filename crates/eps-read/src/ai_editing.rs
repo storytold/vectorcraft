@@ -1,0 +1,63 @@
+//! What the `.ai` reader knows editing data VectorCraft wrote by, and the entries of its own that
+//! data holds. The writer is `vectorcraft-eps`'s `ai_editing`.
+
+/// Private Boolean key in an AI9_Mask dictionary whose unlinked art uses the layer's units.
+pub const COMPACT_UNLINKED_MASK: &str = "VectorCraftCompactUnlinkedMask";
+
+/// Private Boolean key in the dictionary of a group that is all of a layer's art: the group's opacity
+/// mask is the layer's.
+pub const LAYER_MASK_KEY: &str = "VectorCraftLayerMask";
+
+/// Private string key in the dictionary of a group that is a sublayer in the group of a masked layer's
+/// art: the settings that only layers have, as JSON (`[color, template, print, preview, dim images]`).
+pub const SUBLAYER_KEY: &str = "VectorCraftSublayer";
+
+/// `%%Creator`: the creator line VectorCraft writes in the header of the editing data. It names
+/// VectorCraft and the format's app, and holds no version number; the version is written on its
+/// own in `%%AI8_CreatorVersion`. In an older version's data the version number
+/// follows it. The reader reads the symbols of data with this creator at their own
+/// size, as the writer writes them on a large canvas.
+pub const CREATOR_TEXT: &str = "VectorCraft, editing data for Illustrator"; // brand-ok: the creator line VectorCraft writes
+
+/// Is `creator` the creator line of data VectorCraft wrote: [`CREATOR_TEXT`], or it and a version
+/// number?
+pub(crate) fn own_creator(creator: &[u8]) -> bool {
+    creator.strip_prefix(CREATOR_TEXT.as_bytes()).is_some_and(|rest| matches!(rest, [] | [b' ', ..]))
+}
+
+/// The header comment (after the `%` the reader's lexer takes off) that marks VectorCraft's data
+/// whose pattern tiles' images are written about the canvas point of art space's origin, as
+/// Illustrator writes them. Data VectorCraft wrote without it has them in the tile's own space.
+pub const PATTERN_RASTER_CANVAS: &str = "%VectorCraftPatternRasterSpace: CanvasOrigin";
+
+/// The header comment (after the `%` the reader's lexer takes off) that marks an EPS's data whose
+/// template layers have the template flag. Data VectorCraft wrote without it can have them as dimmed
+/// layers that don't print.
+pub const TEMPLATE_LAYERS_FLAGGED: &str = "%VectorCraftTemplateLayers: Flagged";
+
+/// The entry in an ink image's dictionary that marks it opaque ([`Node::colorize_opaque`]): 1, or 2
+/// when its white pixels are clear on the canvas ([`Node::colorize_clear_on_screen`]).
+///
+/// [`Node::colorize_opaque`]: vectorcraft_doc::Node::colorize_opaque
+/// [`Node::colorize_clear_on_screen`]: vectorcraft_doc::Node::colorize_clear_on_screen
+pub const OPAQUE_INK_KEY: &str = "VectorCraftOpaqueInk";
+
+/// The entry that marks a symbol whose instances can be changed (a dynamic symbol).
+pub const DYNAMIC_KEY: &str = "VectorCraftDynamicSymbol";
+/// The entry of a dynamic symbol's instance that holds its changes, as hexadecimal digits.
+pub const OVERRIDES_KEY: &str = "VectorCraftSymbolOverrides";
+/// What makes a symbol the base symbol's art with nested symbols replaced ([`vectorcraft_doc::SymbolVariant`]).
+pub const VARIANT_KEY: &str = "VectorCraftSymbolVariant";
+/// Version 1 declares that pattern matrices in this definition use its art coordinates.
+/// Foreign definitions without that declaration retain the reader's conservative fallback.
+pub const PATTERN_SPACE_KEY: &str = "VectorCraftSymbolPatternSpace";
+/// The most bytes an instance's changes may take.
+pub const MAX_OVERRIDES_BYTES: usize = 1 << 20;
+
+/// The bytes the hexadecimal digits `s` give, at most [`MAX_OVERRIDES_BYTES`].
+pub(crate) fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) || s.len() / 2 > MAX_OVERRIDES_BYTES {
+        return None;
+    }
+    s.as_bytes().chunks(2).map(|c| u8::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok()).collect()
+}

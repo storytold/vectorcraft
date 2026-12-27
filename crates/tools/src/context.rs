@@ -28,7 +28,7 @@ pub struct PaintDefaults {
     /// The document `style` is in (its session id): new art in another document is not linked.
     pub style_doc: Option<u64>,
     /// The template is the last selection's appearance (New Art Has Basic Appearance off): with
-    /// the option on again, new art takes only its basic fill and stroke.
+    /// the option on again, new art takes nothing from it ([`PaintDefaults::template`]).
     pub inherited: bool,
     /// The patterns taken out of these paints while the document in front lacks them
     /// ([`PaintDefaults::settle_patterns`]), and whether the fill and stroke are untouched defaults
@@ -40,6 +40,14 @@ impl Default for PaintDefaults {
     /// White fill, 1 pt black stroke, nothing else, in RGB ([`PaintDefaults::for_mode`]).
     fn default() -> Self {
         Self::for_mode(vectorcraft_doc::ColorMode::Rgb)
+    }
+}
+
+impl PaintDefaults {
+    /// The template as new art takes it now: with New Art Has Basic Appearance on (`basic`), one
+    /// inherited from a selection gives new art nothing, so it gets one plain fill and stroke.
+    pub fn template(&self, basic: bool) -> Option<&vectorcraft_doc::Appearance> {
+        self.appearance.as_ref().filter(|_| !(basic && self.inherited))
     }
 }
 
@@ -74,7 +82,7 @@ impl ScreenFrame {
     pub fn to_screen(&self, p: Point) -> Option<(f64, f64)> {
         let (r, d, v) = (self.right, self.down, p - self.origin);
         let det = r.x * d.y - d.x * r.y;
-        (det.is_finite() && det.abs() > 1e-12).then(|| ((v.x * d.y - d.x * v.y) / det, (r.x * v.y - v.x * r.y) / det))
+        (det.is_finite() && det.abs() > 1e-12).then_some(((v.x * d.y - d.x * v.y) / det, (r.x * v.y - v.x * r.y) / det))
     }
 }
 
@@ -195,14 +203,22 @@ pub const DEFAULT_THEME_HANDLE_SIDE: f64 = 8.0;
 /// Selection & Anchor Display › Size make it: VectorCraft's own limit.
 const MIN_BOX_HANDLE_SIDE: f64 = 1.0;
 
+/// Points added to (or subtracted from) the default mark size at `anchor_size` (Selection & Anchor
+/// Display › Size, 1 to 7; default 3): steps down by 1.5 pt per step below Size 3 (`-3.0` at
+/// Size 1, `-1.5` at Size 2) and up by 1.0 pt per step above (`+1.0`..`+4.0`).
+pub fn anchor_size_delta(anchor_size: u32) -> f64 {
+    let step = f64::from(anchor_size.clamp(1, 7)) - 3.0;
+    if step < 0.0 { step * 1.5 } else { step }
+}
+
 /// The side (screen points) the canvas draws the selection's bounding-box handles at:
 /// `theme_side` (the theme's `size.handle.md`) at the default Selection & Anchor Display › Size 3,
-/// one point bigger or smaller per step of `anchor_size` (1 to 7), as the anchors grow, and never
-/// less than 1 point. A `theme_side` that is not a positive finite number counts as
+/// stepped by [`anchor_size_delta`] for `anchor_size` (1 to 7) as the anchors grow, and never less
+/// than 1 point. A `theme_side` that is not a positive finite number counts as
 /// [`DEFAULT_THEME_HANDLE_SIDE`], as the canvas's handles fall back to the theme's own side.
 pub fn box_handle_side(theme_side: f64, anchor_size: u32) -> f64 {
     let theme_side = if theme_side.is_finite() && theme_side > 0.0 { theme_side } else { DEFAULT_THEME_HANDLE_SIDE };
-    (theme_side + f64::from(anchor_size.clamp(1, 7)) - 3.0).max(MIN_BOX_HANDLE_SIDE)
+    (theme_side + anchor_size_delta(anchor_size)).max(MIN_BOX_HANDLE_SIDE)
 }
 
 /// Read-only context a tool sees.
@@ -228,7 +244,15 @@ pub struct ToolContext<'a> {
     pub marquee_mode: MarqueeMode,
     pub isolation: Option<NodeId>,
     pub paint: &'a PaintDefaults,
+    /// New Art Has Basic Appearance is on ([`PaintDefaults::template`]).
+    pub new_art_basic: bool,
     pub outline: bool,
+    /// View → Show Artboards: the canvas draws the artboard backgrounds.
+    pub show_artboards: bool,
+    /// The transparency grid replaces the artboard paper outside Outline view.
+    pub show_transparency_grid: bool,
+    /// View Opacity Mask: the canvas shows only the edited opacity mask, in grayscale.
+    pub mask_view: bool,
     pub smart_guides: bool,
     /// A marked width and height used by selection resize snapping.
     pub snap_size_reference: Option<[f64; 2]>,
@@ -316,6 +340,12 @@ pub struct ToolContext<'a> {
     /// selected as an object (not inside a selected group) by the ink of its glyphs
     /// ([`vectorcraft_effects::preview::Measure`]).
     pub glyph_bounds: bool,
+    /// General → Keep Bounding Box Square to the Page: the bounding box, its handles and the axes
+    /// of the tools that follow it are square to the page, also for objects that keep an angle
+    /// after a rotation ([`vectorcraft_doc::Node::bbox_angle`]).
+    pub square_box: bool,
+    /// The selection box measured from the pending preview for the tool's overlays.
+    pub deferred_box: Option<vectorcraft_doc::OrientedBox>,
     /// The session's memo of the selection tools' measurements for the document as it is
     /// ([`select::PreviewMemo`]); without one they measure on every call.
     pub preview_memo: Option<&'a select::PreviewMemo>,
@@ -328,7 +358,9 @@ pub struct ToolContext<'a> {
     pub paste_plain_text: bool,
     /// The text given to [`crate::Tool::text_input`] was typed on the keyboard (a key or an IME
     /// commit), not inserted from the Glyphs panel or a paste: a lone typed `”` may then take the
-    /// document's opening quote ([`vectorcraft_doc::Quotes::typed_as_straight`]).
+    /// document's opening quote ([`vectorcraft_doc::Quotes::typed_as_straight`]), a letter may make
+    /// the closing quote before it an apostrophe, and text the Type tool copied is typed without its
+    /// formatting.
     pub typed_from_keyboard: bool,
     /// Units ▸ Numbers Without Units Are Points: a bare number typed for a length in picas counts
     /// points ([`Self::bare_unit`]).
@@ -344,13 +376,10 @@ pub struct ToolContext<'a> {
     /// and the type tools select again what was selected before a new path or type object once it
     /// is finished.
     pub select_new_art: bool,
-    /// Selection & Anchor Display → Cut Width Profiles with Scissors (Shift+Alt) (off by default):
-    /// on, Shift+Alt with the Scissors tool splits/rotates variable-width profiles.
-    pub scissors_cut_width_profile: bool,
     /// Selection & Anchor Display → Select Paths Edited with Width Tool (off by default): on,
     /// modifying an unselected path's variable-width stroke with the Width tool selects it.
     pub select_width_edited_paths: bool,
-    /// Selection & Anchor Display → Show a Start Arrow with the Width Tool (off by default): on, the
+    /// Control bar with the Width tool → Start Arrow (off by default): on, the
     /// Width tool shows a triangle beside each closed subpath of a selected or hovered stroke with a
     /// width profile, which drags where the profile starts.
     pub width_start_arrow: bool,
@@ -380,7 +409,7 @@ pub struct ToolContext<'a> {
     /// General → Double-Click Adds Anchor Points: a plain double-click on a path segment with Direct
     /// Selection adds an anchor there.
     pub double_click_adds_anchor: bool,
-    /// General → Paintbrush Click Draws a Dot: a Paintbrush click that does not drag, with no named
+    /// Paintbrush Tool Options → Paintbrush Click Draws a Dot: a Paintbrush click that does not drag, with no named
     /// brush, draws a dot at the click (`path.freehand` with `dot: true`).
     pub paintbrush_click_dot: bool,
     /// Selection & Anchor Display → Command Click to Select Objects Behind: once a Cmd/Ctrl press
@@ -408,6 +437,14 @@ pub struct ToolContext<'a> {
     /// default): on, a Direct Selection Cmd/Ctrl-drag of a direction handle scales both of its
     /// anchor's handles by one factor, each on its own line, instead of mirroring the opposite one.
     pub cmd_drag_scales_handles: bool,
+    /// Selection & Anchor Display → Alt-Drag Keeps the Copy When Alt Is Released First (off by
+    /// default): on, a drag that has shown a copy goes on copying once Alt is let go
+    /// ([`Self::drag_copies`]).
+    pub alt_drag_keeps_copy: bool,
+    /// The drag in progress has shown a copy to keep. It has shown none while each preview that asked for
+    /// one failed (a perspective move whose pointer is past the plane's horizon, for one), made no copy,
+    /// or came in the batch of samples being handled now.
+    pub copy_shown: bool,
     /// Selection & Anchor Display → Hide Corner Widget for angles greater than (degrees): corners
     /// wider than this show no Live Corners widget.
     pub corner_widget_max_angle: f64,
@@ -436,7 +473,7 @@ pub struct ToolContext<'a> {
     pub anchor_path_labels: bool,
     /// Smart Guides → Measurement Labels: the size and offset readouts while drawing and moving.
     pub measurement_labels: bool,
-    pub measure_curve_normals: bool,
+    /// Measure & Inspect Tool Options → Curve Normal Divisions: the equal steps of a segment that Shift shows normals at.
     pub measure_curve_normal_divisions: u32,
     /// Smart Guides → Transform Tools: the readouts while scaling, rotating and shearing.
     pub transform_tools_guides: bool,
@@ -500,21 +537,37 @@ pub struct ToolContext<'a> {
     /// which each preview of the interaction replaces the document with before it applies. None
     /// outside an interaction.
     pub interaction_doc: Option<&'a Document>,
+    /// While an interaction is in progress: the selection its previews start from, without the objects
+    /// that a command run during it removed, hid or locked, and the document revision
+    /// ([`Self::revision`]) at which it began or such a command last changed [`Self::interaction_doc`].
+    pub interaction_base: Option<(&'a Selection, u64)>,
 }
 
 impl<'a> ToolContext<'a> {
     /// The art snap targets are gathered from: the document, limited as Smart Guides › Snapping
-    /// Scope asks ([`Self::snap_scope`]).
+    /// Scope asks ([`Self::snap_scope`]), with the art its clipping masks show in the current view.
     pub fn snap_art(&self) -> guides::SnapArt<'a> {
-        guides::SnapArt { doc: self.doc, scope: self.snap_scope }
+        guides::SnapArt { doc: self.doc, scope: self.snap_scope, masks: self.hit_options() }
     }
 }
 
 impl ToolContext<'_> {
+    /// Whether a drag that copies while Alt is down copies now: `alt`, whether Alt is down;
+    /// `copied`, whether the drag's last preview asked for a copy, which
+    /// [`Self::alt_drag_keeps_copy`] keeps until the drag ends once one has shown
+    /// ([`Self::copy_shown`]).
+    pub fn drag_copies(&self, alt: bool, copied: bool) -> bool {
+        alt || (copied && self.alt_drag_keeps_copy && self.copy_shown)
+    }
     /// How the bounding box measures the selection: [`Self::preview_bounds`] and
     /// [`Self::glyph_bounds`].
     pub fn bounds_measure(&self) -> vectorcraft_effects::preview::Measure {
         vectorcraft_effects::preview::Measure { preview: self.preview_bounds, glyphs: self.glyph_bounds }
+    }
+    /// The geometric edges of the box [`Self::bounds_measure`] measures, which Smart Guides line up
+    /// in a resize and on whole pixels: the same measure without Use Preview Bounds.
+    pub(crate) fn edges_measure(&self) -> vectorcraft_effects::preview::Measure {
+        vectorcraft_effects::preview::Measure { preview: false, ..self.bounds_measure() }
     }
     /// The side (screen points) of the bounding box's handles as the canvas draws them:
     /// [`box_handle_side`] of [`Self::theme_handle_side`] and [`Self::anchor_size`].
@@ -632,8 +685,8 @@ impl ToolContext<'_> {
     /// selection tolerance, but at least 2 px past the drawn point, so a point is easy to catch
     /// and wins over the segments through it, which are tested after it (#593).
     pub fn point_tol(&self) -> f64 {
-        // Anchors are drawn 5 px wide at the default Size 3, a pixel more or less per step.
-        let half = (5.0 + f64::from(self.anchor_size.clamp(1, 7)) - 3.0) / 2.0;
+        // Anchors are drawn 5 px wide at the default Size 3, stepped by `anchor_size_delta`.
+        let half = (5.0 + anchor_size_delta(self.anchor_size)) / 2.0;
         self.tol(self.selection_tolerance.max(half + 2.0))
     }
     /// Whether a tool that looks for art under its gesture may change an object: it is editable
@@ -651,6 +704,7 @@ impl ToolContext<'_> {
             fill_only: false,
             painted_coverage: false,
             hides_below: false,
+            erases_below: false,
             hide_templates: false,
             type_path_only: self.type_path_only,
             scope: self.isolation,

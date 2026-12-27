@@ -49,11 +49,12 @@ fn texts(d: &Document) -> Vec<String> {
     out
 }
 
-/// The bounds of the paths of `d` (the outlines type imports as), all together.
+/// The bounds of the paths of `d` that draw (the outlines type imports as), all together.
 fn ink(d: &Document) -> Rect {
     let mut b: Option<Rect> = None;
     d.walk(|n| {
         if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+            && (n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke())
             && let Some(r) = n.geometric_bounds()
         {
             b = Some(b.map_or(r, |b| b.union(r)));
@@ -730,6 +731,16 @@ fn subset_thresholds_below_100_percent_are_accepted_with_a_warning() {
     assert_eq!(texts(&import_as(&r.bytes, TextAs::Text)), ["Subset"]);
 }
 
+/// The outlines in `d` draw, and all of its paths, also those without paint, are below y = 100.
+fn assert_only_the_visible_line(d: &Document, what: &str) {
+    let drawn = ink(d);
+    assert!(drawn.y0 > 100.0, "{what}: {drawn:?}");
+    d.walk(|n| {
+        let path = n.path_data().and_then(|p| p.bounds());
+        assert!(path.is_none_or(|b| b.y0 > 100.0), "{what}: an outline of the invisible text: {path:?}");
+    });
+}
+
 /// Characters with neither fill nor stroke (a scanned page's recognized text, as a PDF opens) are
 /// written as invisible text, in rendering mode 3: searchable, drawing nothing, and type without
 /// paint again when the file opens. Compressed or not, in PDF/X-1a and PDF/A too (#2675).
@@ -765,13 +776,12 @@ fn type_without_paint_is_written_as_invisible_text() {
         });
         assert_eq!(paints, [true, false], "{what}: only the recognized text has no paint");
         // It draws nothing: as outlines, only the visible text is there (its baseline on 160).
-        let drawn = ink(&import_as(&bytes, TextAs::Outlines));
-        assert!(drawn.y0 > 100.0, "{what}: {drawn:?}");
+        assert_only_the_visible_line(&import_as(&bytes, TextAs::Outlines), what);
     }
     // Text exported as outlines has no invisible text: there is nothing to draw.
     let outlined = import_as(&pdf(&d, true).bytes, TextAs::Text);
     assert!(texts(&outlined).is_empty());
-    assert!(ink(&outlined).y0 > 100.0);
+    assert_only_the_visible_line(&outlined, "outlined");
 }
 
 #[test]
@@ -1334,6 +1344,40 @@ fn type_styled_by_a_fill_under_a_stroke_is_written_as_filled_and_stroked_text() 
     assert!(!under.contains("2 Tr") && under.contains("3 Tr"), "a stroke under the fill stays outlines with invisible text");
 }
 
+/// Type whose characters have no paint, styled by a see-through solid fill under (or over) a
+/// stroke, is written as text filled at that opacity, with the stroke as a path, not as outlines
+/// with invisible text. An overprinting fill, which text isn't written for, stays outlines.
+#[test]
+fn type_with_a_see_through_fill_of_its_own_is_written_as_filled_text() {
+    let styled = |overprint| {
+        let mut d = fill_under_stroke(vec![unpainted("Styled", 24.0)], 24.0, 1.0, 1.5);
+        let id = d.layers[0].children().unwrap()[0].id;
+        if let vectorcraft_doc::AppearanceItem::Fill(f) = &mut d.node_mut(id).unwrap().appearance.items[0] {
+            (f.opacity, f.overprint) = (0.5, overprint);
+        }
+        d
+    };
+    let d = styled(false);
+    assert!(!ops(&d).contains("3 Tr"), "no invisible copy");
+    let mut filled = vec![];
+    import_as(&pdf(&d, false).bytes, TextAs::Text).walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            filled.push((t.plain_text(), t.first_style().fill.color()));
+        }
+    });
+    assert_eq!(filled.len(), 1, "one type object: {filled:?}");
+    assert_eq!(filled[0].0, "Styled");
+    assert!(filled[0].1.is_some(), "the text itself is filled");
+    assert!(ops(&styled(true)).contains("3 Tr"), "an overprinting fill stays outlines with invisible text");
+    // The stroke under the characters, the fill over them.
+    let mut under = styled(false);
+    let id = under.layers[0].children().unwrap()[0].id;
+    let ap = &mut under.node_mut(id).unwrap().appearance;
+    ap.items.swap(0, 1);
+    ap.set_contents_at(1);
+    assert!(!ops(&under).contains("3 Tr"), "no invisible copy over a stroke either");
+}
+
 /// The style's stroke paints over every fill. A strikethrough bar is a path: it is filled before
 /// the text and stroked after it, so its fill doesn't cover the glyphs' stroke. Type whose glyphs
 /// overlap, stroke included, stays outlines, where one path takes the fill and then the stroke.
@@ -1451,4 +1495,26 @@ fn a_filled_and_stroked_line_too_long_to_write_as_text_is_drawn_as_outlines() {
     let drawn = ink(&import_as(&pdf(&d, false).bytes, TextAs::Outlines));
     let outlined = ink(&import_as(&pdf(&d, true).bytes, TextAs::Outlines));
     assert!(drawn.width() > outlined.width() * 0.99, "{drawn:?} against {outlined:?}");
+}
+
+/// The see-through fill of a line real text leaves out is drawn as outlines too, not lost: a fill
+/// of the object's own that the characters' text would stand in for.
+#[test]
+fn a_see_through_line_too_long_to_write_as_text_keeps_its_fill() {
+    let mut d = fill_under_stroke(vec![unpainted(&"H".repeat(16_000), 100_000.0)], 100_000.0, 1e-4, 1.0);
+    let id = d.layers[0].children().unwrap()[0].id;
+    if let vectorcraft_doc::AppearanceItem::Fill(f) = &mut d.node_mut(id).unwrap().appearance.items[0] {
+        f.opacity = 0.5;
+    }
+    let filled = |outline_text| {
+        let mut widths = vec![];
+        import_as(&pdf(&d, outline_text).bytes, TextAs::Outlines).walk(|n| {
+            if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && n.appearance.fill().is_some() {
+                widths.extend(n.geometric_bounds().map(|b| b.width()));
+            }
+        });
+        widths.into_iter().fold(0.0, f64::max)
+    };
+    let (drawn, outlined) = (filled(false), filled(true));
+    assert!(outlined > 400.0 && drawn > outlined * 0.99, "{drawn} against {outlined}");
 }

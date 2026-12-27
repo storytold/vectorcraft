@@ -1,341 +1,65 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
+use vectorcraft_flatten::{Targets, flattenable, flattens_whole, report_targets, whole_document};
+use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_trim_inner_lobes};
 
-use super::apply::{Plan, needs_selected_repeat_placement, opaque, place_selected_repeat_sources, plan, plan_placed_sources, stroked};
-use super::options::FlattenOptions;
 use super::{
-    Appearance, Color, Deserialize, Document, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Serialize, Session, Value, bad, isolated_doc,
-    json, roots_of, shape_node, str_param, targets,
+    Document, FlattenOptions, FlattenReport, Highlight, Node, NodeId, Overprints, Result, Session, Value, bad, named_ids, outermost, roots_of,
+    str_param, switch_or, targets,
 };
-use crate::cmd::{named_ids, switch_or};
 
-/// The top-level objects among `ids` (or the selection), in paint order: layers stand for their
-/// contents, those of their sublayers included; hidden and locked objects and clipping paths are
-/// left alone.
-pub(super) fn target_roots(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
+/// The top-level objects among `ids` (or the selection), in paint order: a layer with transparency
+/// of its own is one object ([`flattens_whole`]), other layers stand for their contents, those of
+/// their sublayers included; hidden and locked objects and clipping paths are left alone. A layer
+/// with transparency of its own that is targeted in the Layers panel counts with the selection while
+/// all of its art is selected.
+pub(super) fn target_roots(s: &Session, p: &Value) -> Result<Targets> {
     // Ruler guides are not art: they stay where they are.
-    fn objects(n: &Node, layers: &mut HashSet<NodeId>, out: &mut Vec<NodeId>) {
-        if n.is_layer() {
-            if layers.insert(n.id) {
-                n.children().into_iter().flatten().for_each(|c| objects(c, layers, out));
+    fn objects(d: &Document, n: &Node, layers: &mut HashSet<NodeId>, whole: &mut Vec<NodeId>, out: &mut Vec<NodeId>) {
+        if !n.is_layer() {
+            if !n.is_ruler_guide() {
+                out.push(n.id);
             }
-        } else if !n.is_ruler_guide() {
-            out.push(n.id);
+            return;
+        }
+        if !layers.insert(n.id) {
+            return;
+        }
+        if flattens_whole(d, n) {
+            whole.push(n.id);
+        } else {
+            n.children().into_iter().flatten().for_each(|c| objects(d, c, layers, whole, out));
         }
     }
-    let d = &s.doc()?.doc;
-    let (mut layers, mut ids) = (HashSet::new(), vec![]);
-    for id in targets(s, p)? {
+    let st = s.doc()?;
+    let d = &st.doc;
+    let mut named = targets(s, p)?;
+    if named_ids(p)?.is_none()
+        && let Some(layer) = st.selection.target.and_then(|id| d.node(id)).filter(|n| n.is_layer() && flattens_whole(d, n))
+    {
+        let selected: HashSet<NodeId> = named.iter().copied().collect();
+        // Paths made into guides leave the selection while guides are locked.
+        if layer.layer_art(true).iter().all(|id| selected.contains(id) || d.node(*id).is_some_and(Node::is_guide)) {
+            named.push(layer.id);
+        }
+    }
+    let (mut layers, mut whole, mut ids) = (HashSet::new(), vec![], vec![]);
+    for id in named {
         if let Some(n) = d.node(id) {
-            objects(n, &mut layers, &mut ids);
+            objects(d, n, &mut layers, &mut whole, &mut ids);
         }
     }
     let mut keyed: Vec<(Vec<usize>, NodeId)> = ids.into_iter().filter_map(|id| d.index_path(id).map(|p| (p, id))).collect();
     keyed.sort();
     keyed.dedup();
-    Ok(flattenable(d, roots_of(d, keyed.into_iter().map(|(_, id)| id).collect())))
-}
-
-/// What a report on the whole of `d` flattens, in paint order: the objects and sublayers directly
-/// in its layers, each sublayer one object, as an export flattens them. Hidden and locked ones and
-/// clipping paths are left out.
-fn document_roots(d: &Document) -> Vec<NodeId> {
-    let held = d.layers.iter().flat_map(|l| l.children().into_iter().flatten());
-    flattenable(d, held.filter(|c| !c.is_ruler_guide()).map(|c| c.id).collect())
-}
-
-/// `roots` of `d` without the hidden and locked ones, and without clipping paths, which stay where
-/// they clip.
-fn flattenable(d: &Document, mut roots: Vec<NodeId>) -> Vec<NodeId> {
-    let clipping = |id: NodeId| {
-        d.parent_of(id).and_then(|p| d.node(p)).is_some_and(|p| p.clips() && p.children().and_then(|c| c.first()).is_some_and(|c| c.id == id))
-    };
-    let editable = d.editable();
-    roots.retain(|id| d.is_visible(*id) && editable(*id) && !clipping(*id));
-    roots
-}
-
-// ---------- preview ----------
-
-/// What the Flattener Preview highlights.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Highlight {
-    /// Nothing: the art in colour.
-    #[default]
-    None,
-    /// Areas the raster/vector balance rasterizes whole.
-    RasterizedRegions,
-    /// Objects with transparency of their own.
-    TransparentObjects,
-    /// Every object flattening changes.
-    AllAffected,
-    /// Objects with pattern paint in the flattened art.
-    ExpandedPatterns,
-    /// Strokes that become filled outlines.
-    OutlinedStrokes,
-    /// Type that becomes outlines.
-    OutlinedText,
-    /// Every area that becomes an image.
-    AllRasterized,
-}
-
-impl Highlight {
-    pub const ALL: [Self; 8] = [
-        Self::None,
-        Self::RasterizedRegions,
-        Self::TransparentObjects,
-        Self::AllAffected,
-        Self::ExpandedPatterns,
-        Self::OutlinedStrokes,
-        Self::OutlinedText,
-        Self::AllRasterized,
-    ];
-
-    /// The id `flattener.preview` takes.
-    pub fn id(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::RasterizedRegions => "rasterizedRegions",
-            Self::TransparentObjects => "transparentObjects",
-            Self::AllAffected => "allAffected",
-            Self::ExpandedPatterns => "expandedPatterns",
-            Self::OutlinedStrokes => "outlinedStrokes",
-            Self::OutlinedText => "outlinedText",
-            Self::AllRasterized => "allRasterized",
-        }
+    let mut roots = roots_of(d, keyed.into_iter().map(|(_, id)| id).collect());
+    if !whole.is_empty() {
+        roots.append(&mut whole);
+        roots = outermost(d, roots);
+        roots.sort_by_key(|id| d.index_path(*id));
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::None => "None (Color Preview)",
-            Self::RasterizedRegions => "Rasterized Complex Regions",
-            Self::TransparentObjects => "Transparent Objects",
-            Self::AllAffected => "All Affected Objects",
-            Self::ExpandedPatterns => "Expanded Patterns",
-            Self::OutlinedStrokes => "Outlined Strokes",
-            Self::OutlinedText => "Outlined Text",
-            Self::AllRasterized => "All Rasterized Regions",
-        }
-    }
-
-    /// A highlight by id or label, any case.
-    pub fn parse(s: &str) -> Option<Self> {
-        let s = s.trim();
-        Self::ALL.into_iter().find(|h| h.id().eq_ignore_ascii_case(s) || h.label().eq_ignore_ascii_case(s))
-    }
-}
-
-/// How the Flattener Preview treats overprints: kept as they are, simulated in the preview, or
-/// dropped; only Preserve flattens with Preserve Overprints and Spot Colors.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Overprints {
-    #[default]
-    Preserve,
-    Simulate,
-    Discard,
-}
-
-impl Overprints {
-    pub const ALL: [Self; 3] = [Self::Preserve, Self::Simulate, Self::Discard];
-
-    pub fn id(self) -> &'static str {
-        match self {
-            Self::Preserve => "preserve",
-            Self::Simulate => "simulate",
-            Self::Discard => "discard",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Preserve => "Preserve",
-            Self::Simulate => "Simulate",
-            Self::Discard => "Discard",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|o| o.id().eq_ignore_ascii_case(s.trim()) || o.label().eq_ignore_ascii_case(s.trim()))
-    }
-}
-
-/// What flattening would do (Window → Flattener Preview, `flattener.preview`).
-#[derive(Clone, Debug, Default)]
-pub struct FlattenReport {
-    /// The document the report was made from, when it is not the live one: without its template
-    /// layers, or with selected Repeat source copies placed.
-    prepared: Option<Document>,
-    /// Top-level objects with transparency of their own.
-    pub transparent: Vec<NodeId>,
-    /// Top-level objects flattening changes: the overlapping groups with transparency, and those
-    /// the outline and overprint options change.
-    pub affected: Vec<NodeId>,
-    /// Objects with pattern paint in the flattened art.
-    pub patterns: Vec<NodeId>,
-    /// Paths whose strokes become filled outlines.
-    pub strokes: Vec<NodeId>,
-    /// Type that becomes outlines.
-    pub text: Vec<NodeId>,
-    /// Areas the raster/vector balance rasterizes whole.
-    pub complex: Vec<PathData>,
-    /// Every area that becomes an image.
-    pub rasterized: Vec<PathData>,
-    /// Flat-colour regions made.
-    pub vector: usize,
-    /// Warning when the plan used an outline that kept its inner lobes.
-    pub warning: Option<&'static str>,
-}
-
-impl FlattenReport {
-    /// The objects `h` highlights.
-    pub fn objects(&self, h: Highlight) -> &[NodeId] {
-        match h {
-            Highlight::TransparentObjects => &self.transparent,
-            Highlight::AllAffected => &self.affected,
-            Highlight::ExpandedPatterns => &self.patterns,
-            Highlight::OutlinedStrokes => &self.strokes,
-            Highlight::OutlinedText => &self.text,
-            _ => &[],
-        }
-    }
-
-    /// The areas `h` highlights.
-    pub fn areas(&self, h: Highlight) -> &[PathData] {
-        match h {
-            Highlight::RasterizedRegions => &self.complex,
-            Highlight::AllRasterized => &self.rasterized,
-            _ => &[],
-        }
-    }
-
-    /// How many objects or areas each highlight shows.
-    pub fn counts(&self) -> Value {
-        json!({
-            "transparentObjects": self.transparent.len(),
-            "allAffected": self.affected.len(),
-            "expandedPatterns": self.patterns.len(),
-            "outlinedStrokes": self.strokes.len(),
-            "outlinedText": self.text.len(),
-            "rasterizedRegions": self.complex.len(),
-            "allRasterized": self.rasterized.len(),
-            "vectorRegions": self.vector,
-        })
-    }
-
-    /// The report as `flattener.preview` answers: the highlighted objects (or areas) of `doc` and
-    /// the counts, with a warning if an outline kept its inner lobes.
-    pub fn to_json(&self, doc: &Document, h: Highlight) -> Value {
-        let art = self.prepared.as_ref().unwrap_or(doc);
-        let symbols = art.symbol_boxes();
-        let ids = self.objects(h);
-        let live_paths = (self.prepared.is_some() && !ids.is_empty()).then(|| doc.index_paths(ids.iter().copied()));
-        let rect = |r: Rect| json!({"x": r.x0, "y": r.y0, "width": r.width(), "height": r.height()});
-        // An object that holds other art too is measured without its symbol instances that draw nothing.
-        let mut drawn: Vec<_> = ids.iter().filter_map(|id| art.node_arc(*id).cloned()).collect();
-        art.empty_artless_objects(&mut drawn);
-        let objects = drawn.iter().filter_map(|n| {
-            let bounds = rect(n.visual_bounds_with(&symbols).or_else(|| art.node(n.id)?.visual_bounds_with(&symbols))?);
-            Some(if live_paths.as_ref().is_none_or(|paths| paths.contains_key(&n.id)) {
-                json!({"id": n.id.0, "bounds": bounds})
-            } else {
-                json!({"bounds": bounds})
-            })
-        });
-        let areas = self.areas(h).iter().filter_map(|p| Some(json!({ "bounds": rect(p.bounds()?) })));
-        let mut out = json!({"highlight": h.id(), "regions": objects.chain(areas).collect::<Vec<_>>(), "counts": self.counts()});
-        if let Some(warning) = self.warning {
-            out["warning"] = json!(warning);
-        }
-        out
-    }
-
-    /// The art `h` highlights, opaque, alone in a copy of `doc`: the objects and the areas (filled
-    /// black). Its coverage is the highlight. `None` when nothing is highlighted.
-    pub fn highlight_art(&self, doc: &Document, h: Highlight) -> Option<Document> {
-        let doc = self.prepared.as_ref().unwrap_or(doc);
-        let (ids, areas) = (self.objects(h), self.areas(h));
-        if ids.is_empty() && areas.is_empty() {
-            return None;
-        }
-        let mut tmp = doc.clone();
-        let mut art: Vec<Node> = ids.iter().filter_map(|id| doc.node(*id).cloned()).collect();
-        art.iter_mut().for_each(opaque);
-        for path in areas {
-            let mut n = shape_node(&mut tmp, path.clone(), None);
-            n.appearance = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 0.0)), Paint::None, 0.0).into();
-            art.push(n);
-        }
-        Some(isolated_doc(&tmp, art))
-    }
-}
-
-/// What flattening `roots` of `doc` with `o` would do.
-pub fn report(doc: &Document, roots: &[NodeId], o: &FlattenOptions) -> Result<FlattenReport> {
-    if needs_selected_repeat_placement(doc, roots, o) {
-        let mut prepared = doc.clone();
-        let mut placed = std::collections::HashSet::new();
-        let mut expansion = crate::cmd::patterncmds::RepeatExpansion::new(&mut placed);
-        let roots = place_selected_repeat_sources(&mut prepared, roots.to_vec(), o, &mut expansion)?;
-        let mut result = report_with_plan(&prepared, || plan_placed_sources(&prepared, &roots, o, false))?;
-        result.prepared = Some(prepared);
-        return Ok(result);
-    }
-    report_with_plan(doc, || plan(doc, roots, o, false, None))
-}
-
-/// Build the preview plan, collecting any stroke outline fallback for the report.
-fn report_with_plan(doc: &Document, make_plan: impl FnOnce() -> Result<Plan>) -> Result<FlattenReport> {
-    let (plan, fallback) = with_lobe_fallback(make_plan);
-    let plan = plan?;
-    let mut r = FlattenReport { transparent: plan.transparent, ..Default::default() };
-    // Every object under `id` (but a compound path's own pieces), visible ones only.
-    fn visit(n: &Node, f: &mut dyn FnMut(&Node)) {
-        if !n.visible {
-            return;
-        }
-        f(n);
-        if !matches!(n.kind, NodeKind::Compound { .. }) {
-            for c in n.children().into_iter().flatten() {
-                visit(c, f);
-            }
-        }
-    }
-    let pattern = |n: &Node| n.appearance.items.iter().any(|i| i.visible() && matches!(i.paint(), Paint::Pattern { .. }));
-    for f in &plan.flat {
-        r.affected.extend(&f.roots);
-        r.vector += f.regions.len();
-        for root in f.roots.iter().filter_map(|id| doc.node(*id)) {
-            visit(root, &mut |n| {
-                // Flattened art is outlined throughout and its patterns become part of the image.
-                if matches!(n.kind, NodeKind::Text(_)) {
-                    r.text.push(n.id);
-                } else if stroked(n) {
-                    r.strokes.push(n.id);
-                }
-                if pattern(n) {
-                    r.patterns.push(n.id);
-                }
-            });
-        }
-        if let Some(a) = &f.area {
-            if a.whole {
-                r.complex.push(a.outline());
-            }
-            r.rasterized.push(a.outline());
-        }
-    }
-    for k in plan.work.iter().filter(|k| k.changes) {
-        r.affected.push(k.id);
-        r.text.extend(&k.shown_text);
-        r.strokes.extend(&k.shown_strokes);
-    }
-    r.warning = (fallback && !r.affected.is_empty()).then_some(STROKE_OUTLINE_LOBES);
-    r.affected.sort_by_key(|id| doc.index_path(*id));
-    Ok(r)
+    Ok(flattenable(d, roots))
 }
 
 impl Session {
@@ -347,76 +71,39 @@ impl Session {
         let mut o = self.flatten_options(p).map_err(|m| bad(C, m))?;
         if let Some(v) = str_param(p, "overprints") {
             let ov = Overprints::parse(v).ok_or_else(|| bad(C, format!("unknown overprints `{v}` (preserve, simulate or discard)")))?;
+            o.discards_overprints = o.preserve_overprints && ov == Overprints::Discard;
             o.preserve_overprints = ov == Overprints::Preserve;
         }
         let doc = &*self.doc()?.doc;
         // Objects given by id flatten as Object › Flatten Transparency flattens them. The whole
         // document flattens as an export flattens it, without its template layers.
-        let (roots, art) = if named_ids(p)?.is_some() {
-            (target_roots(self, p)?, Cow::Borrowed(doc))
-        } else {
-            let mut roots = document_roots(doc);
-            let art = doc.without_template_layers();
-            if matches!(art, Cow::Owned(_)) {
-                // A layer, group, live object or symbol instance whose art is all in template layers
-                // has nothing left to flatten.
-                let (before, after) = (doc.symbol_boxes(), art.symbol_boxes());
-                let (mut held, mut left) = (std::collections::HashMap::new(), std::collections::HashMap::new());
-                roots.retain(|&id| {
-                    art.is_visible(id)
-                        && (art.node(id).is_some_and(|n| after.holds_art(n, &mut left))
-                            || !doc.node(id).is_some_and(|n| before.holds_art(n, &mut held)))
-                });
+        o.in_layers = named_ids(p)?.is_some();
+        let r = with_trim_inner_lobes(trim, || -> Result<FlattenReport> {
+            let (targets, groups, art) = match o.in_layers {
+                true => (target_roots(self, p)?, HashMap::new(), Cow::Borrowed(doc)),
+                false => whole_document(doc, &o),
+            };
+            let mut r = report_targets(&art, targets, &groups, &o)?;
+            // The highlight and its bounds leave out the template layers too.
+            if let Cow::Owned(art) = art {
+                r.prepared.get_or_insert(art);
             }
-            (roots, art)
-        };
-        let mut r = with_trim_inner_lobes(trim, || report(&art, &roots, &o))?;
-        // The highlight and its bounds leave out the template layers too.
-        if let Cow::Owned(art) = art {
-            r.prepared.get_or_insert(art);
-        }
+            Ok(r)
+        })?;
         Ok((o, r))
     }
 }
 
 pub(super) fn preview(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "flattener.preview";
     let h = match str_param(p, "highlight") {
-        Some(v) => Highlight::parse(v).ok_or_else(|| bad("flattener.preview", format!("unknown highlight `{v}`")))?,
+        Some(v) => Highlight::parse(v).ok_or_else(|| bad(C, format!("unknown highlight `{v}`")))?,
         None => Highlight::None,
     };
     let (o, r) = s.flattener_report(p)?;
-    let mut out = r.to_json(&s.doc()?.doc, h);
+    let trim = switch_or(p, "trimInnerStrokeLobes", trims_inner_lobes(), C)?;
+    let doc = &s.doc()?.doc;
+    let mut out = with_trim_inner_lobes(trim, || r.to_json(doc, h));
     out["options"] = serde_json::to_value(&o).unwrap_or_default();
     Ok(out)
-}
-
-/// A fallback appears in the preview only when flattening would change the document.
-#[cfg(test)]
-#[test]
-fn preview_reports_stroke_outline_fallbacks() {
-    use vectorcraft_render::effects::stroke::{note_lobe_fallback, with_trim_inner_lobes};
-
-    let mut doc = Document::new(100.0, 100.0);
-    let id = doc.alloc_id();
-    let shape = craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 50.0));
-    let n = Node::path(id, shape, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0));
-    doc.insert(Some(doc.layers[0].id), 0, n).unwrap();
-    with_trim_inner_lobes(true, || {
-        let preview = |strokes_to_outlines| {
-            report_with_plan(&doc, || {
-                note_lobe_fallback();
-                let options = FlattenOptions { strokes_to_outlines, ..Default::default() };
-                plan(&doc, &[id], &options, false, None)
-            })
-            .unwrap()
-        };
-        let r = preview(true);
-        assert_eq!(r.warning, Some(STROKE_OUTLINE_LOBES));
-        assert_eq!(r.to_json(&doc, Highlight::None)["warning"], STROKE_OUTLINE_LOBES);
-
-        let r = preview(false);
-        assert!(r.to_json(&doc, Highlight::None).get("warning").is_none());
-        let r = report(&doc, &[id], &FlattenOptions { strokes_to_outlines: true, ..Default::default() }).unwrap();
-        assert!(r.to_json(&doc, Highlight::None).get("warning").is_none());
-    });
 }

@@ -7,10 +7,11 @@
 //! whole number of periods, stretched or squeezed to fit, starting and ending in the middle of the
 //! first dash, so a dash is centred on every corner and on both ends of an open path.
 
+use crate::segment_length::{segment_kink, segment_length, segment_param, segment_part, segment_point, segment_tangent};
 use crate::{Dash, LineCap};
-use kurbo::{BezPath, ParamCurve, ParamCurveArclen, PathSeg, Point, Shape, Vec2};
+use kurbo::{BezPath, ParamCurve, PathSeg, Point, Shape, Vec2};
 
-use super::{ARCLEN_ACCURACY, kink, push_seg, segments, subpaths, tangent};
+use super::{ARCLEN_ACCURACY, push_seg, segments, subpaths};
 
 /// More dashes than this (a tiny pattern on a long path) draws the line solid instead.
 const MAX_DASHES: f64 = 200_000.0;
@@ -25,6 +26,8 @@ pub const MIN_ENTRY: f64 = 1e-6;
 const MIN_RUN: f64 = 1e-6;
 /// Arc-length tolerance of the generator.
 const EPS: f64 = 1e-9;
+/// Dots no farther apart than this are one.
+const SAME_DOT: f64 = 1e-6;
 
 /// A zero-length dash: where it sits and the path's direction there.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -58,9 +61,15 @@ thread_local! {
     pub(super) static DASH_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// About how many dashes [`dash`] cuts `bp` into with the pattern `d`, without making them; 0 for a
+/// line it leaves solid.
+pub fn dash_count(bp: &BezPath, d: &Dash) -> usize {
+    Layout::of(bp, d).map_or(0, |l| l.dashes(d.offset))
+}
+
 /// Apply dash pattern `d` to `bp`. `None` when the pattern is invalid (a negative or non-finite
-/// entry, as in SVG and PDF) or has no positive length (the line is solid), or is too fine to draw
-/// (then the line is drawn solid too).
+/// entry, as in SVG and PDF) or has no positive length (the line is solid), or is too fine to draw,
+/// or `bp` has a coordinate that is not finite (then the line is drawn solid too).
 pub fn dash(bp: &BezPath, d: &Dash) -> Option<Dashed> {
     dash_kept(bp, d, &|_| true)
 }
@@ -70,42 +79,13 @@ pub fn dash(bp: &BezPath, d: &Dash) -> Option<Dashed> {
 /// running onto a segment left out ends where that segment starts and goes on from where the next
 /// kept segment starts. Segments left out still count toward the limit on the number of dashes.
 pub fn dash_kept(bp: &BezPath, d: &Dash, keep: &dyn Fn(&PathSeg) -> bool) -> Option<Dashed> {
-    if d.pattern.iter().any(|v| !v.is_finite() || *v < 0.0) || !d.offset.is_finite() {
-        return None;
-    }
-    let mut pat = d.pattern.clone();
-    if !pat.iter().any(|v| *v > MIN_ENTRY) {
-        return None;
-    }
-    // An odd pattern repeats with dashes and gaps swapped (as in SVG and PDF).
-    if pat.len() % 2 == 1 {
-        pat.extend_from_within(..);
-    }
-    let period: f64 = pat.iter().sum();
-    // Finite entries can still sum to infinity, which would never leave the phase loop below.
-    if !period.is_finite() {
-        return None;
-    }
     #[cfg(test)]
     DASH_BUILDS.with(|builds| builds.set(builds.get() + 1));
-    let plans: Vec<Plan> = subpaths(bp)
-        .into_iter()
-        .map(|(r, closed)| {
-            let segs = segments(&bp.elements()[r]);
-            let lens = segs.iter().map(|s| s.arclen(ARCLEN_ACCURACY)).collect();
-            if d.align_corners { Plan::fitted(segs, lens, closed, period) } else { Plan::exact(segs, lens, closed, period) }
-        })
-        .collect();
-    if plans.iter().map(|p| p.periods).sum::<f64>() * pat.len() as f64 > MAX_DASHES {
-        return None;
-    }
-    let restarts = |p: &Plan| p.restart.iter().filter(|r| **r).count() as f64;
-    if plans.iter().map(|p| (p.periods.ceil().max(1.0) + restarts(p)) * pat.len() as f64).sum::<f64>() > MAX_STEPS {
-        return None;
-    }
+    let Layout { pat, period, plans } = Layout::of(bp, d)?;
     // Where an exact pattern starts: `offset` into it.
     let mut off = d.offset.rem_euclid(period);
     let mut ix0 = 0;
+    #[allow(clippy::while_float, reason = "`off` is less than the sum of the entries, so about one round of them uses it up")]
     while off > pat[ix0] {
         off -= pat[ix0];
         ix0 = (ix0 + 1) % pat.len();
@@ -123,6 +103,111 @@ pub fn dash_kept(bp: &BezPath, d: &Dash, keep: &dyn Fn(&PathSeg) -> bool) -> Opt
         out.dot_sub.resize(out.dots.len(), sub_ix);
     }
     Some(out)
+}
+
+/// How a pattern runs along a path.
+struct Layout {
+    /// The pattern's entries, a dash first and an even number of them.
+    pat: Vec<f64>,
+    /// Their sum.
+    period: f64,
+    /// Each subpath's part.
+    plans: Vec<Plan>,
+}
+
+impl Layout {
+    /// How `d` runs along `bp`; `None` for a line that is drawn solid ([`dash`]).
+    fn of(bp: &BezPath, d: &Dash) -> Option<Self> {
+        if d.pattern.iter().any(|v| !v.is_finite() || *v < 0.0) || !d.offset.is_finite() {
+            return None;
+        }
+        let mut pat = d.pattern.clone();
+        if !pat.iter().any(|v| *v > MIN_ENTRY) {
+            return None;
+        }
+        // An odd pattern repeats with dashes and gaps swapped (as in SVG and PDF).
+        if pat.len() % 2 == 1 {
+            pat.extend_from_within(..);
+        }
+        let period: f64 = pat.iter().sum();
+        // Finite entries can still sum to infinity, which has no phase for the pattern's offset.
+        if !period.is_finite() {
+            return None;
+        }
+        // A segment without a finite length has no place in the pattern.
+        if !bp.is_finite() {
+            return None;
+        }
+        let plans = subpaths(bp)
+            .into_iter()
+            .map(|(r, closed)| {
+                let segs = segments(&bp.elements()[r]);
+                let lens = segs.iter().map(|s| segment_length(s, ARCLEN_ACCURACY)).collect();
+                if d.align_corners { Plan::fitted(segs, lens, closed, period) } else { Plan::exact(segs, lens, closed, period) }
+            })
+            .collect();
+        let layout = Self { pat, period, plans };
+        let restarts = |p: &Plan| p.restart.iter().filter(|r| **r).count() as f64;
+        let steps: f64 = layout.plans.iter().map(|p| (p.periods.ceil().max(1.0) + restarts(p)) * layout.pat.len() as f64).sum();
+        (layout.entries() <= MAX_DASHES && steps <= MAX_STEPS).then_some(layout)
+    }
+
+    /// About how many of the pattern's entries, dashes and gaps, the path holds.
+    fn entries(&self) -> f64 {
+        self.plans.iter().map(|p| p.periods).sum::<f64>() * self.pat.len() as f64
+    }
+
+    /// How many dashes and dots the path holds, give or take one for each subpath. An exact pattern
+    /// starts `offset` into it.
+    fn dashes(&self, offset: f64) -> usize {
+        // Where each dash of a period starts and ends. Dots in one place are one ([`push_dot`]), also
+        // the last of a period and the first of the next.
+        let (mut starts, mut ends) = (Vec::with_capacity(self.pat.len() / 2), Vec::with_capacity(self.pat.len() / 2));
+        let (mut at, mut last_dot) = (0.0, None);
+        let first_dot: f64 = self.pat.as_chunks::<2>().0.iter().take_while(|[dash, _]| *dash > 0.0).flatten().sum();
+        for [dash, gap] in self.pat.as_chunks::<2>().0 {
+            let dot = *dash <= 0.0;
+            let again = dot && (last_dot.is_some_and(|dot| at - dot <= SAME_DOT) || (at > first_dot && first_dot + self.period - at <= SAME_DOT));
+            if !again {
+                starts.push(at);
+                ends.push(at + dash);
+                last_dot = if dot { Some(at) } else { last_dot };
+            }
+            at += dash + gap;
+        }
+        // How many dashes start before `x`, a place along the repeated pattern, and whether it lies
+        // past the start of one, within it.
+        let before = |x: f64| {
+            let whole = (x / self.period).floor().max(0.0);
+            let x = x - whole * self.period;
+            let started = starts.partition_point(|s| *s < x);
+            let within = started > 0 && ends[started - 1] > x;
+            ((whole as usize).saturating_mul(starts.len()).saturating_add(started), within)
+        };
+        let mut count = 0usize;
+        for plan in &self.plans {
+            let (mut i, mut joins) = (0, false);
+            while i < plan.segs.len() {
+                let j = (i + 1..plan.segs.len()).find(|&j| plan.restart[j]).unwrap_or(plan.segs.len());
+                let from = if plan.restart[i] { self.pat[0] / 2.0 } else { offset.rem_euclid(self.period) };
+                let run: f64 = plan.lens[i..j].iter().sum();
+                let (first, starts_within) = before(from);
+                let (last, ends_within) = before(from + run / plan.scale[i] - EPS);
+                count = count.saturating_add(last.saturating_sub(first));
+                // A dash runs on into the next run between corners, and through the start of a closed
+                // subpath.
+                if i == 0 {
+                    count = count.saturating_add(usize::from(starts_within));
+                    joins = plan.closed && (starts_within || starts.contains(&from));
+                }
+                if j == plan.segs.len() && joins && ends_within {
+                    count = count.saturating_sub(1);
+                }
+                i = j;
+            }
+        }
+        count
+    }
 }
 
 /// How the pattern runs along one subpath.
@@ -157,10 +242,10 @@ impl Plan {
         }
         // Corners: where segments with length meet at a kink (zero-length ones have no direction).
         let live: Vec<usize> = (0..n).filter(|&i| lens[i] > EPS).collect();
-        let mut corners: Vec<usize> = live.windows(2).filter(|w| kink(&segs[w[0]], &segs[w[1]])).map(|w| w[1]).collect();
+        let mut corners: Vec<usize> = live.windows(2).filter(|w| segment_kink(&segs[w[0]], &segs[w[1]])).map(|w| w[1]).collect();
         let mut rot = 0;
         if closed && let (Some(&first), Some(&last)) = (live.first(), live.last()) {
-            if kink(&segs[last], &segs[first]) {
+            if segment_kink(&segs[last], &segs[first]) {
                 corners.insert(0, first);
             }
             // Start at a corner so that no run crosses the start point.
@@ -276,7 +361,11 @@ fn dash_subpath(out: &mut Dashed, plan: &Plan, pat: &[f64], mut ph: Phase, keep:
                     }
                 } else {
                     let t = param(seg, len, end);
-                    push_dot(out, first_dot, Dot { at: seg.eval(t), dir: tangent(seg, t), t: frac(acc + end), closed: plan.closed });
+                    push_dot(
+                        out,
+                        first_dot,
+                        Dot { at: segment_point(seg, t), dir: segment_tangent(seg, t), t: frac(acc + end), closed: plan.closed },
+                    );
                 }
             }
             let Some(rest) = budget.checked_sub(1) else { return false };
@@ -296,7 +385,7 @@ fn dash_subpath(out: &mut Dashed, plan: &Plan, pat: &[f64], mut ph: Phase, keep:
         && let Some(seg) = plan.segs.last()
         && keep(seg)
     {
-        push_dot(out, first_dot, Dot { at: seg.end(), dir: tangent(seg, 1.0), t: 1.0, closed: false });
+        push_dot(out, first_dot, Dot { at: seg.end(), dir: segment_tangent(seg, 1.0), t: 1.0, closed: false });
     }
     let ends_on = !cur.segs.is_empty();
     if ends_on {
@@ -336,7 +425,7 @@ fn dash_subpath(out: &mut Dashed, plan: &Plan, pat: &[f64], mut ph: Phase, keep:
 /// Add `dot` unless the subpath's last dot (from index `first`) is already there: a run ending on
 /// a dot meets the next one starting on it.
 fn push_dot(out: &mut Dashed, first: usize, dot: Dot) {
-    if out.dots[first..].last().is_none_or(|d| d.at.distance(dot.at) > 1e-6) {
+    if out.dots[first..].last().is_none_or(|d| d.at.distance(dot.at) > SAME_DOT) {
         out.dots.push(dot);
     }
 }
@@ -351,20 +440,12 @@ fn write(out: &mut BezPath, segs: &[PathSeg]) {
 
 /// Curve parameter at arc length `s` along `seg` (of total length `len`).
 fn param(seg: &PathSeg, len: f64, s: f64) -> f64 {
-    if s <= 0.0 {
-        0.0
-    } else if s >= len {
-        1.0
-    } else if let PathSeg::Line(_) = seg {
-        s / len
-    } else {
-        seg.inv_arclen(s, ARCLEN_ACCURACY)
-    }
+    segment_param(seg, len, s, ARCLEN_ACCURACY)
 }
 
 /// The part of `seg` between arc lengths `s0` and `s1`.
 fn sub(seg: &PathSeg, len: f64, s0: f64, s1: f64) -> PathSeg {
-    seg.subsegment(param(seg, len, s0)..param(seg, len, s1))
+    segment_part(seg, param(seg, len, s0)..param(seg, len, s1))
 }
 
 /// Outlines of `dots` for a stroke of `width` with `cap`: discs (round), squares turned along the

@@ -2,14 +2,13 @@ name: SonarCloud
 
 # Main is analyzed once a day, at the commit the nightly builds: Stage 2 admits a nightly only on
 # that commit's own analysis, and nightly-dispatch.yml waits for it before dispatching the signer.
+# Pull requests are not analyzed.
 on:
   workflow_dispatch:
   workflow_run:
     workflows: [VectorCraft unsigned nightly]
     types: [requested]
     branches: [main]
-  pull_request:
-    types: [opened, synchronize, reopened]
 
 permissions:
   contents: read

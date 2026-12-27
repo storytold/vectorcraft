@@ -173,6 +173,7 @@ fn a_graphic_is_shaded_with_the_surface() {
         shades.iter().sum::<f32>() / shades.len() as f32
     };
     assert!(mean(true) > mean(false) + 0.05, "{} {}", mean(true), mean(false));
+    assert!(all.len() >= 2, "a bar on each side");
     assert!(all.iter().all(|(_, s)| s.iter().all(|r| *r < 0.999)));
 }
 
@@ -340,6 +341,37 @@ fn graphics_cut_into_too_many_parts_are_refused_on_the_object_and_on_a_fill() {
     assert!(e.contains("too complex for this surface"), "{e}");
 }
 
+/// The work a check counts grows with what the check does: with the faces the art is cut at, with
+/// the copies of the graphic and with the outlines of its dashes.
+#[test]
+fn the_work_of_checking_graphics_is_counted() {
+    let mut d = document();
+    let mut line = BezPath::new();
+    line.move_to((0.0, 0.0));
+    line.line_to((300.0, 0.0));
+    let mut art = Node::path(NodeId(0), PathData::from_bezpath(&line), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+    d.symbols.push(Symbol { dynamic: false, name: "Line".into(), art: Arc::new(art.clone()) });
+    if let Some(AppearanceItem::Stroke(s)) = art.appearance.items.iter_mut().find(|i| matches!(i, AppearanceItem::Stroke(_))) {
+        s.dash = Some(vectorcraft_doc::Dash { pattern: vec![1.0, 1.0], ..Default::default() });
+    }
+    d.symbols.push(Symbol { dynamic: false, name: "Dashes".into(), art: Arc::new(art) });
+    let n = revolved(&CYLINDER, json!({}));
+    let work = |p: Value| {
+        let before = crate::graphics_work();
+        assert_eq!(validate_revolve_in(Some(&d), &n, &p), Ok(()));
+        crate::graphics_work() - before
+    };
+    assert_eq!(work(json!({})), 0);
+    let coarse = work(json!({"segments": 16, "graphics": [{"symbol": "Wide"}]}));
+    assert!(coarse > 0);
+    let fine = work(json!({"segments": 128, "graphics": [{"symbol": "Wide"}]}));
+    assert!(fine > coarse, "{fine} with more faces, {coarse} with fewer");
+    let twice = work(json!({"segments": 128, "graphics": [{"symbol": "Wide"}, {"symbol": "Wide"}]}));
+    assert!(twice > fine, "{twice} for two graphics, {fine} for one");
+    let (line, dashes) = (work(json!({"graphics": [{"symbol": "Line"}]})), work(json!({"graphics": [{"symbol": "Dashes"}]})));
+    assert!(dashes > 4 * line, "{dashes} with 150 dashes, {line} without");
+}
+
 #[test]
 fn without_the_document_nothing_is_drawn_and_expand_keeps_the_graphics() {
     let d = document();
@@ -434,7 +466,9 @@ fn a_full_turn_draws_a_graphic_on_either_side_of_the_cut_at_the_back() {
     // the viewer, a graphic just inside either end is drawn.
     for x in [155.0, -155.0] {
         let n = revolved(&CYLINDER, json!({"rotationY": 180.0, "graphics": [{"symbol": "Thin", "x": x}]}));
-        assert!(!parts(&revolve_art_in(Some(&d), &n).unwrap(), false).is_empty(), "x {x}");
+        // Half a turn about the axis at x 0 puts a point `x` along the side at -50 sin(x / 50).
+        let drawn = reach(&parts(&revolve_art_in(Some(&d), &n).unwrap(), false));
+        assert!(near(drawn.center().x, -50.0 * (x / 50.0f64).sin(), 0.15), "x {x}: {drawn:?}");
     }
 }
 

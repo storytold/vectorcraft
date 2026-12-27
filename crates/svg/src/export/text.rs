@@ -1,11 +1,15 @@
+use super::nodes::OutlineScale;
 use super::output::{xml_attr_escape, xml_text};
 use super::{
-    Affine, AppearanceItem, Arc, BTreeSet, BezPath, BlendMode, CharStyle, FillRule, FontDb, FontFace, GradientKind, HashMap, ImageTag, Justify, Node,
-    NodeId, NodeKind, Paint, PathData, Props, Rect, StrokeAlign, StrokeSpace, Styling, TextKind, TextObject, Writer, base64_encode, css, css_string,
-    fmt_num,
+    Affine, AppearanceItem, Arc, BTreeMap, BTreeSet, BezPath, BlendMode, CharStyle, FillRule, FontDb, FontFace, GradientKind, HashMap, ImageTag,
+    Justify, Node, NodeId, NodeKind, Paint, PathData, Props, Rect, StrokeAlign, StrokeSpace, Styling, TextKind, TextObject, Writer, base64_encode,
+    css, css_string, fmt_num,
 };
 
 use crate::import::FACE;
+use vectorcraft_text::DecorationMetrics;
+
+mod own_paint;
 
 /// `chars` (sorted) as a CSS `unicode-range` (`U+41-5A,U+61`).
 fn unicode_range(chars: &BTreeSet<char>) -> String {
@@ -20,8 +24,36 @@ fn unicode_range(chars: &BTreeSet<char>) -> String {
     runs.into_iter().map(one).collect::<Vec<_>>().join(",")
 }
 
-/// A font type names: its family, style, version and Variable Font settings, their values as bits.
-pub(super) type FaceKey = (String, String, Option<String>, Vec<(String, u64)>);
+/// A font type names: its family, style, version and Variable Font settings, their values as bits, and
+/// the id of the font only the document carries that draws it ([`CarriedFace`]).
+pub(super) type FaceKey = (String, String, Option<String>, Vec<(String, u64)>, Option<u32>);
+
+/// A family and style of a type object, and the font only the document carries that draws them
+/// ([`vectorcraft_doc::FileFonts`]).
+pub(super) type CarriedFace = (String, String, Arc<FontFace>);
+
+/// The families and styles of `t` that fonts only the document carries draw.
+fn carried_faces(db: &FontDb, t: &TextObject) -> Vec<CarriedFace> {
+    let mut out: Vec<CarriedFace> = Vec::new();
+    for (r, face) in t.runs.iter().zip(db.file_faces(t)) {
+        let (family, style) = (&r.style.font_family, &r.style.font_style);
+        if let Some(face) = face
+            && !out.iter().any(|(f, s, _)| f == family && s == style)
+        {
+            out.push((family.clone(), style.clone(), face));
+        }
+    }
+    out
+}
+
+/// Why the fonts embedded in a file don't hold one its type uses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeftOut {
+    /// The font's license doesn't allow embedding.
+    License,
+    /// The font can only be embedded whole, and [`crate::ExportOptions::may_embed_whole`] refuses it.
+    Refused,
+}
 
 /// The characters type uses from one face, under one `@font-face` description: the first family
 /// the type names ([`css::FaceNames::first`]) and the weight, italic and width its style asks for.
@@ -35,27 +67,67 @@ pub(super) struct FontUse {
     chars: BTreeSet<char>,
 }
 
+/// What tells a [`FontUse`] from the others: its font's id, weight, italic, width and family, without
+/// the family's case ([`css::folded_family`]).
+pub(super) type FontPlace = (u32, u16, bool, Option<u64>, String);
+
 impl Writer<'_> {
     /// How the face of character style `st` is named, looked up once for each font. The warning
     /// for a face that viewers can take another for is given unless the file embeds the fonts, whose
-    /// `@font-face` rules then name the faces ([`Self::font_faces`] warns about those that clash).
+    /// `@font-face` rules then name each face apart from the others ([`Self::name_apart`]).
     fn face_names(&mut self, st: &CharStyle) -> Arc<css::FaceNames> {
         let axes = st.font_axes.iter().map(|(tag, v)| (tag.clone(), v.to_bits())).collect();
-        let names = self
-            .face_names
-            .entry((st.font_family.clone(), st.font_style.clone(), st.font_version.clone(), axes))
-            .or_insert_with(|| Arc::new(css::FaceNames::of(st)))
-            .clone();
+        let carried =
+            self.carried.iter().find(|(family, style, _)| *family == st.font_family && *style == st.font_style).map(|(.., face)| face.clone());
+        let id = carried.as_ref().map(|face| face.id());
+        let key: FaceKey = (st.font_family.clone(), st.font_style.clone(), st.font_version.clone(), axes, id);
+        let names = match self.face_names.get(&key) {
+            Some(names) => names.clone(),
+            None => {
+                let mut names = carried.map_or_else(|| css::FaceNames::of(st), |face| css::FaceNames::drawn_in(st, Some(face)));
+                if self.opts.embed_fonts && !self.tiny() {
+                    self.name_apart(&mut names, st);
+                }
+                let names = Arc::new(names);
+                self.face_names.insert(key, names.clone());
+                names
+            }
+        };
         if let Some(warning) = names.warning.as_deref().filter(|_| !self.opts.embed_fonts || self.tiny()) {
             self.warn(warning);
         }
         names
     }
 
+    /// Give `names`, the names of the face of style `st`, a family of its own in the file when
+    /// another embedded font already has its family, weight, slant and width: a reader draws type
+    /// in the font of the one `@font-face` rule that fits
+    /// (<https://www.w3.org/TR/css-fonts-4/#font-style-matching>).
+    ///
+    /// The name leads to no installed font of another family, which a reader would take the type for where
+    /// the file's font isn't used. A face's own full name can read the same.
+    fn name_apart(&self, names: &mut css::FaceNames, st: &CharStyle) {
+        let taken = |first: &str| self.face_names.values().any(|other| other.clashes(names, first));
+        if !taken(names.first()) {
+            return;
+        }
+        let db = FontDb::global();
+        let family = db.canonical(&st.font_family, "").0;
+        let elsewhere = |name: &str| db.has_family(name) && !db.canonical(name, "").0.eq_ignore_ascii_case(&family);
+        let named = format!("{} {}", st.font_family, st.font_style);
+        let mut own = named.clone();
+        let mut n = self.face_names.len();
+        while taken(&own) || elsewhere(&own) {
+            n += 1;
+            own = format!("{named} {n}");
+        }
+        names.go_by(own);
+    }
+
     /// The `<text>`/`<tspan>` properties of a character style. `space`: the text's layout bounds
     /// and the map from text space to user space, which character gradients resolve against
-    /// (as on the canvas).
-    fn char_props(&mut self, st: &CharStyle, space: (Rect, Affine)) -> Props {
+    /// (as on the canvas). `lines`: how the canvas draws the underline and strikethrough.
+    fn char_props(&mut self, st: &CharStyle, space: (Rect, Affine), lines: Option<DecorationMetrics>) -> Props {
         let decimals = self.decimals;
         // Only presentation attributes take a bare number (in user units). Written as CSS, a
         // length needs its unit, a user unit being a `px`: a browser drops `font-size:8.6` (#3209).
@@ -77,8 +149,11 @@ impl Writer<'_> {
         {
             self.warn("dithered gradients on characters are written without dither");
         }
-        let fill = self.paint(&st.fill, Some(bounds));
+        let (fill, opacity) = self.paint_at_opacity(&st.fill, Some(bounds), 1.0);
         p.push(("fill", fill));
+        if opacity < 1.0 {
+            p.push(("fill-opacity", fmt_num(f64::from(opacity), 3)));
+        }
         // An inside or outside stroke is drawn on the glyph outlines instead
         // ([`Self::aligned_char_strokes`]): SVG strokes text centred only.
         if st.has_stroke() && !aligned(st) {
@@ -91,14 +166,16 @@ impl Writer<'_> {
             self.stroke_props(&layer, layer.width, Some(layer.paint_bounds(bounds)), &mut p);
         }
         self.xf = saved;
-        p.extend(css::type_props(st, &len));
+        p.extend(css::type_props(st, &face, lines, &len));
         p
     }
 
     /// Type: its characters (live text, or glyph outlines when text is exported as outlines) and,
     /// as the canvas paints them, the object's own fills and strokes on the glyph outlines: those
     /// below the Characters row under the characters, the others over them. The type path paints
-    /// behind the characters through the path writer, including its stack filters.
+    /// behind the characters through the path writer, including its stack filters. The object's own
+    /// fill and stroke over characters without paint, and its own stroke under or over filled ones,
+    /// are the paint of the live text where that draws the same picture ([`own_paint::own_paint`]).
     ///
     /// Inline graphics ([`vectorcraft_doc::TextRun::inline`]) are written after the characters as
     /// instances of their symbols (a `<use>` of the symbol's def where it can be shared), all in
@@ -157,16 +234,57 @@ impl Writer<'_> {
         if lay.ruby_omitted {
             self.warn("Ruby readings were omitted to keep text layout bounded");
         }
-        let chars = |w: &mut Self, n: &Node| if outlined { w.text_outlines(n, t, &lay) } else { w.text(n, t, &lay) };
-        let painted = n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none());
+        // Fonts the file was to embed that can't be, or that draw the type differently once they are,
+        // leave the own paint on the outlines, and so do substitute fonts in a file without embedded fonts.
+        let to_user = self.xf * t.xf;
+        let own = (!outlined && !self.tiny()).then(|| own_paint::own_paint(n, t, &lay, to_user, self.opts.fewer_tspans)).flatten().filter(|_| {
+            if self.opts.embed_fonts {
+                self.left_out_font(db, &lay, |_| true).is_none() && embedded_fonts_draw(t, &lay) && own_paint::settings_suit_other_fonts(t, &lay)
+            } else {
+                own_paint::named_fonts_draw(t, &lay)
+            }
+        });
+        let t = own.as_ref().map_or(t, |own| &own.text);
+        let fade = own.as_ref().map_or(1.0, |own| own.opacity);
+        let stroke_first = own.as_ref().is_some_and(|own| own.stroke_first);
+        // Text that stands for the outlines is placed as exactly as they are, as type on a path always is.
+        let [a, b, c, d, ..] = to_user.as_coeffs();
+        let exact = own.is_some() && !matches!(t.kind, TextKind::OnPath { .. }) && [a, b, c, d] != [1.0, 0.0, 0.0, 1.0];
+        // A reader adds up the size and the letter spacing over a line, and their rounding with them:
+        // two lengths for each glyph.
+        let summed = || lay.glyphs.len().saturating_mul(2).saturating_sub(1).checked_ilog10().map_or(0, |d| d as u8 + 1);
+        let scaled = stroke_scale(to_user).filter(|_| exact).map_or(0, |s| s.extra_decimals);
+        let extra_decimals = if own.is_some() { summed().saturating_add(scaled) } else { 0 };
+        let chars = |w: &mut Self, n: &Node| {
+            let saved = (w.stroke_first, w.exact_type, w.decimals);
+            (w.stroke_first, w.exact_type) = (stroke_first, exact);
+            w.decimals = w.decimals.saturating_add(extra_decimals);
+            let carried = std::mem::replace(&mut w.carried, carried_faces(db, t));
+            if outlined {
+                w.text_outlines(n, t, &lay);
+            } else {
+                w.text(n, t, &lay);
+            }
+            w.carried = carried;
+            (w.stroke_first, w.exact_type, w.decimals) = saved;
+        };
+        let painted = own.is_none() && n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none());
         // Live type with an inside or outside character stroke writes that stroke apart from the
         // text, in the group.
         let apart = !outlined && t.runs.iter().any(|r| aligned(&r.style));
         // The type path's own fills and strokes paint behind the characters, in the group.
         let framed = n.type_path_shape();
-        if !painted && !inline && !apart && framed.is_none() {
+        // SVG Source shows the object's opacity alone on the element that stands for the object, so
+        // the opacity of its fill or stroke goes on the text inside a group there.
+        let nested = self.opts.editor_markers && fade < 1.0;
+        if !painted && !inline && !apart && !nested && framed.is_none() {
             #[cfg(test)]
             DRAW_HANDED.with(|d| d.set(true));
+            if fade < 1.0 {
+                let mut faded = n.clone();
+                faded.opacity *= fade;
+                return chars(self, &faded);
+            }
             return chars(self, n);
         }
         let id = self.id_attr(n);
@@ -186,7 +304,7 @@ impl Writer<'_> {
         let pd = PathData::from_bezpath(&all).transformed(t.xf);
         let d = self.path_d(&pd, self.xf);
         let tb = Some(t.xf.transform_rect_bbox(lay.bounds));
-        let (below, above) = n.appearance.split_contents();
+        let (below, above) = if own.is_none() { n.appearance.split_contents() } else { (&[][..], &[][..]) };
         let glyphs = |w: &mut Self, items: &[AppearanceItem]| {
             if !items.is_empty() {
                 let ap = vectorcraft_doc::Appearance { items: items.to_vec(), ..Default::default() };
@@ -198,16 +316,14 @@ impl Writer<'_> {
         glyphs(self, below);
         // The group carries the id and the object's transparency.
         let mut bare = n.clone();
-        (bare.opacity, bare.blend, bare.isolate) = (1.0, BlendMode::Normal, false);
+        (bare.opacity, bare.blend, bare.isolate) = (fade, BlendMode::Normal, false);
         let anonymous = std::mem::replace(&mut self.anonymous, true);
         chars(self, &bare);
         for ig in &lay.inlines {
             let Some(art) = t.runs.get(ig.run).and_then(|r| r.inline.as_ref()) else { continue };
-            let inst = Node::new(
-                NodeId(u64::MAX),
-                NodeKind::SymbolInstance { symbol: art.symbol.clone(), xf: t.xf * ig.xf * doc.symbol_natural_xf(&art.symbol) },
-            );
-            let inline = std::mem::replace(&mut self.inline_graphic, true);
+            let placement = doc.inline_placement(&art.symbol, t.xf * ig.xf);
+            let inst = Node::new(NodeId(u64::MAX), NodeKind::SymbolInstance { symbol: art.symbol.clone(), xf: placement.xf });
+            let inline = self.inline_graphic.replace(placement.stroke_scale);
             self.node(&inst);
             self.inline_graphic = inline;
         }
@@ -220,9 +336,10 @@ impl Writer<'_> {
     /// The warning for type `t`, laid out as `lay`, that must be written as outlines because it is
     /// drawn in a font only the document carries ([`vectorcraft_doc::FileFonts`]), which a reader
     /// can't find by its name. `None` when no glyph comes from such a font, or when the file embeds
-    /// it with every one of those glyphs: the font's license allows embedding, no glyph has color
-    /// art, and none stands for several characters in a font embedded as a subset (subsets hold no
-    /// ligatures or other layout features; a font embedded whole keeps them).
+    /// it with every one of those glyphs: the font's license allows embedding, its whole file may go
+    /// into the SVG where it has to ([`Self::whole_font_refused`]), no glyph has color art, and none
+    /// stands for several characters in a font embedded as a subset (subsets hold no ligatures or
+    /// other layout features; a font embedded whole keeps them).
     fn carried_font_outlines(&self, db: &FontDb, t: &TextObject, lay: &vectorcraft_text::TextLayout) -> Option<&'static str> {
         use vectorcraft_text::embed::Embedding;
         t.file_fonts.as_ref()?;
@@ -233,6 +350,11 @@ impl Writer<'_> {
         }
         if self.tiny() {
             return Some("type in a font only the document carries is exported as outlines: SVG Tiny 1.2 has no web fonts");
+        }
+        if self.left_out_font(db, lay, |g| db.is_file_font(g.font_id)) == Some(LeftOut::Refused) {
+            return Some(
+                "type in a font only the document carries is exported as outlines: the font can only be embedded whole, and its file is outside the allowed read scope",
+            );
         }
         let plain = t.plain_text();
         // The license of each font once: neighboring glyphs mostly share one.
@@ -256,6 +378,30 @@ impl Writer<'_> {
             }
         }
         None
+    }
+
+    /// Whether [`crate::ExportOptions::may_embed_whole`] refuses the whole file of `face`.
+    fn whole_font_refused(&self, face: &FontFace) -> bool {
+        self.opts.may_embed_whole.is_some_and(|check| !(check.0)(face))
+    }
+
+    /// Why [`Self::font_faces`] leaves the font of a glyph of `lay` that `of` picks out of the file,
+    /// by the font's license. Color glyphs are never drawn from an embedded font, so theirs don't
+    /// count.
+    fn left_out_font(
+        &self,
+        db: &FontDb,
+        lay: &vectorcraft_text::TextLayout,
+        of: impl Fn(&vectorcraft_text::PositionedGlyph) -> bool,
+    ) -> Option<LeftOut> {
+        use vectorcraft_text::embed::Embedding;
+        let drawn = lay.glyphs.iter().filter(|g| g.image.is_none() && g.colour.is_none() && of(g));
+        let ids: BTreeSet<u32> = drawn.map(|g| g.font_id).collect();
+        ids.into_iter().filter_map(|id| db.face_by_id(id)).find_map(|face| match face.embedding() {
+            Embedding::Forbidden => Some(LeftOut::License),
+            Embedding::Whole if self.whole_font_refused(&face) => Some(LeftOut::Refused),
+            Embedding::Whole | Embedding::Subset => None,
+        })
     }
 
     /// Text as glyph outlines: one compound path per run, painted like the run (gradients span
@@ -335,7 +481,11 @@ impl Writer<'_> {
                 self.depth += 1;
                 self.glyph_space(xf, scale);
             }
-            self.glyphs_path(bp, run.style.appearance(), lay.bounds, scale);
+            let mut appearance = run.style.appearance();
+            if self.stroke_first {
+                appearance.items.reverse();
+            }
+            self.glyphs_path(bp, appearance, lay.bounds, scale);
             if matrix.is_some() {
                 (self.xf, self.decimals) = (xf, saved.1);
                 self.depth -= 1;
@@ -353,16 +503,36 @@ impl Writer<'_> {
     /// differs; other lines are placed where each style run (and, justified, each word) starts.
     /// `lay` is the layout of `t`.
     fn text(&mut self, n: &Node, t: &TextObject, lay: &vectorcraft_text::TextLayout) {
-        // Live SVG text is written in logical order from left-aligned pieces: bidirectional text
-        // (and right-to-left paragraphs) keep their look as outlines until it is written with
-        // `direction`/`unicode-bidi`. So do runs set Right to Left (Character Direction), whose
-        // `direction="rtl"` would anchor their pieces at the right end.
         let mut again = None;
         let lay = handed(t, lay, &mut again);
+        // Bidirectional text (a character drawn right to left, a right-to-left paragraph, or a run
+        // set Right to Left) is live where a reader's bidi algorithm draws each line as the layout
+        // does ([`bidi_lines`]). Otherwise, and on a path, it keeps its look as outlines.
         let rtl_runs = t.runs.iter().any(|r| r.style.char_direction == Some(vectorcraft_doc::ParaDirection::RightToLeft));
-        if lay.glyphs.iter().any(|g| g.rtl) || lay.lines.iter().any(|l| l.rtl) || rtl_runs {
-            self.warn("bidirectional text is outlined to preserve shaping and visual order");
-            return self.text_outlines(n, t, lay);
+        // A line without glyphs has no look to keep, unless it is on a path with no room for its
+        // text, which live type would write.
+        let unfit = matches!(t.kind, TextKind::OnPath { .. }) && t.runs.iter().any(|r| !r.text.is_empty());
+        let rtl_lines = lay.lines.iter().any(|l| l.rtl && (unfit || l.glyph_start < l.glyph_end));
+        if lay.glyphs.iter().any(|g| g.rtl) || rtl_lines || rtl_runs {
+            let embedded = self.opts.embed_fonts && !self.tiny();
+            let Some((rtl, lines)) = bidi_lines(t, lay).filter(|_| !embedded || embedded_fonts_draw_bidi(t, lay)) else {
+                self.warn("bidirectional text is outlined to preserve shaping and visual order");
+                return self.text_outlines(n, t, lay);
+            };
+            if let Some(why) = self.carried_font_outlines(FontDb::global(), t, lay) {
+                self.warn(why);
+                return self.text_outlines(n, t, lay);
+            }
+            if let Some(why) = embedded.then(|| self.left_out_font(FontDb::global(), lay, |_| true)).flatten() {
+                self.warn(match why {
+                    LeftOut::License => "bidirectional text is exported as outlines: its font's license doesn't allow embedding",
+                    LeftOut::Refused => {
+                        "bidirectional text is exported as outlines: its font can only be embedded whole, and its file is outside the allowed read scope"
+                    }
+                });
+                return self.text_outlines(n, t, lay);
+            }
+            return self.bidi_text(n, t, lay, rtl, &lines);
         }
         let on_path = if let TextKind::OnPath { path, start, end } = &t.kind {
             // A reader lays a `<textPath>`'s glyphs straight: joined glyphs bent along the path
@@ -372,9 +542,30 @@ impl Writer<'_> {
                 return self.text_outlines(n, t, lay);
             }
             // `<textPath>` has a start offset only: an end bracket, Align to Path and Spacing
-            // keep their look as outlines.
-            if end.is_some() || t.path_align != vectorcraft_doc::PathAlign::Baseline || t.path_spacing != 0.0 {
+            // keep their look as outlines. An end bracket that takes the type once round a closed
+            // path draws type that fits as type with no end bracket. Type that overflows it is cut
+            // before the first glyph that ends past the bracket, and starts at the start bracket
+            // also when centered or right-aligned; a reader cuts a `<textPath>` by the glyphs'
+            // middles and aligns the whole text.
+            let once_round = path.is_closed() && t.kind.path_span().is_some_and(|(from, to)| to - from >= 1.0 - 1e-9);
+            if (end.is_some() && (!once_round || lay.overflow)) || t.path_align != vectorcraft_doc::PathAlign::Baseline || t.path_spacing != 0.0 {
                 self.warn("type on a path with an end bracket, Align to Path or Spacing is outlined to keep its look");
+                return self.text_outlines(n, t, lay);
+            }
+            // A line that runs on past a closed path's start is outlined, with an end bracket or
+            // without one: an SVG 1.1 reader draws no glyph past the path's end.
+            if once_round && !stays_on_closed_path(path, lay) {
+                self.warn("type on a closed path that runs on past the path's start is outlined to keep its look");
+                return self.text_outlines(n, t, lay);
+            }
+            // The `<textPath>` writes a paragraph break as a space, for which the layout leaves no
+            // room: the space moves the type after it and can take it past the path's end. A break
+            // that ends the text moves only a line that is centered or right-aligned.
+            let plain = t.plain_text();
+            let from_end = matches!(t.para_at(0).justify, Justify::Center | Justify::JustifyCenter | Justify::Right | Justify::JustifyRight);
+            let broken = if from_end { plain.as_str() } else { plain.trim_end_matches('\n') };
+            if once_round && broken.contains('\n') {
+                self.warn("type on a closed path with a paragraph break is outlined to keep its look");
                 return self.text_outlines(n, t, lay);
             }
             // A reader turns each `<textPath>` glyph with the path, as Rainbow does: Skew, 3D
@@ -410,6 +601,16 @@ impl Writer<'_> {
             // Tsume does as well.
             if t.runs.iter().any(|r| r.style.tsume != 0.0) {
                 self.warn("type on a path with Tsume is outlined to keep its look");
+                return self.text_outlines(n, t, lay);
+            }
+            // Optical kerning is the layout's own: a reader sets the font's. A kerning value replaces it.
+            if t.runs.iter().any(|r| !r.text.is_empty() && r.style.optical_kerning && r.style.kerning.is_none()) {
+                self.warn("type on a path with Optical kerning is outlined to keep its look");
+                return self.text_outlines(n, t, lay);
+            }
+            // Whole-point advances are the layout's: a reader sets the font's own widths.
+            if t.system_layout || !t.fractional_widths {
+                self.warn("type on a path with System Layout on or Fractional Widths off is outlined to keep its look");
                 return self.text_outlines(n, t, lay);
             }
             // The font size, which carries the Vertical Scale, widens the characters as well: type
@@ -478,28 +679,17 @@ impl Writer<'_> {
         let space = (lay.bounds, Affine::IDENTITY);
         // The base paint belongs to a written segment, not an inline placeholder or empty run.
         let Some(first) = lines.first().and_then(|line| line.segs.first()).and_then(|seg| drawn.runs.get(seg.run)) else { return };
-        let mut base_props = self.char_props(&first.style, space);
+        let mut base_props = self.char_props(&first.style, space, None);
         // A `<tspan>` cannot undo an ancestor's decoration. Keep it on each run, including
         // when the base style comes from a decorated run after an empty run or inline graphic.
-        base_props.retain(|(k, _)| *k != "text-decoration");
+        base_props.retain(|(k, _)| !k.starts_with("text-decoration"));
         let base = TextBase { props: base_props, space, anchored: uniform.is_some() };
         let mut props = base.props.clone();
         if let Some((a, _)) = uniform {
             props.push(("text-anchor", a.into()));
         }
-        props.extend(css::transparency(n));
-        let id = self.id_attr(n);
-        let a = self.attrs(&props);
-        let m = self.xf * t.xf;
-        let tr = if m == Affine::IDENTITY { String::new() } else { format!(" transform=\"{}\"", self.matrix(m)) };
         let starts: Vec<Option<(f64, f64)>> = lines.iter().zip(&anchors).map(|(l, a)| line_start(&l.segs, a.map(|a| a.1))).collect();
-        // The `<text>` carries the first line's position too, so readers that place text by its
-        // own x/y start where the first line does.
-        let at = match starts.iter().flatten().next() {
-            Some((x, y)) => format!(" x=\"{}\" y=\"{}\"", self.num(*x), self.num(*y)),
-            None => String::new(),
-        };
-        let mut s = format!("<text{id}{tr}{at} xml:space=\"preserve\"{a}>");
+        let mut s = self.text_tag(n, t, props, starts.iter().flatten().next().copied());
         for ((line, start), anchor) in lines.iter().zip(starts).zip(&anchors) {
             let Some(start) = start else { continue };
             match anchor.filter(|_| uniform.is_none()) {
@@ -512,6 +702,71 @@ impl Writer<'_> {
                 }
                 None => self.text_line(&mut s, drawn, &line.segs, start, &base, true),
             }
+        }
+        s.push_str("</text>");
+        self.line(&s);
+        self.aligned_char_strokes(t, lay);
+    }
+
+    /// The start tag of the `<text>` of type `t` with the properties `props` and the object's
+    /// transparency. It carries the first line's position `at` too, so readers that place text by
+    /// its own x/y start where the first line does.
+    fn text_tag(&mut self, n: &Node, t: &TextObject, mut props: Props, at: Option<(f64, f64)>) -> String {
+        self.paint_order(&mut props);
+        props.extend(css::transparency(n));
+        let id = self.id_attr(n);
+        let a = self.attrs(&props);
+        let m = self.xf * t.xf;
+        let matrix = if self.exact_type { super::paint::exact_matrix(m) } else { self.matrix(m) };
+        let tr = if m == Affine::IDENTITY { String::new() } else { format!(" transform=\"{matrix}\"") };
+        let at = match at {
+            Some((x, y)) => format!(" x=\"{}\" y=\"{}\"", self.num(x), self.num(y)),
+            None => String::new(),
+        };
+        format!("<text{id}{tr}{at} xml:space=\"preserve\"{a}>")
+    }
+
+    /// Paint the stroke of a `<text>` under its fill, when the type being written has it there
+    /// (<https://www.w3.org/TR/SVG2/painting.html#PaintOrder>).
+    fn paint_order(&self, props: &mut Props) {
+        if self.stroke_first {
+            props.push(("paint-order", "stroke".into()));
+        }
+    }
+
+    /// Bidirectional point and area type `t`, laid out as `lay`: its `lines` ([`bidi_lines`]) in
+    /// logical order, each a `<tspan>` placed once, with its runs nested in it. The `<text>` has
+    /// the base direction (`rtl`) and each run its Character Direction ([`direction_props`]), from
+    /// which a reader puts the characters in visual order
+    /// (https://www.w3.org/TR/SVG11/text.html#RelationshipWithBi-directionality).
+    fn bidi_text(&mut self, n: &Node, t: &TextObject, lay: &vectorcraft_text::TextLayout, rtl: bool, lines: &[BidiLine]) {
+        self.note_fonts(t, lay);
+        // As for left-to-right text: the styles the layout draws, in text space, without decorations
+        // on the `<text>`.
+        let fitted = (lay.fit_scale != 1.0).then(|| vectorcraft_text::scaled(t, lay.fit_scale));
+        let drawn = fitted.as_ref().unwrap_or(t);
+        let space = (lay.bounds, Affine::IDENTITY);
+        let Some(first_line) = lines.first() else { return };
+        let Some(first) = first_line.segs.first().and_then(|seg| drawn.runs.get(seg.run)) else { return };
+        let mut base_props = self.char_props(&first.style, space, None);
+        base_props.retain(|(k, _)| !k.starts_with("text-decoration"));
+        let mut props = base_props.clone();
+        if rtl {
+            props.push(("direction", "rtl".into()));
+        }
+        // Lines anchored alike: the <text> carries the anchor.
+        let uniform = lines.iter().all(|l| l.anchor == first_line.anchor);
+        if uniform && first_line.anchor != "start" {
+            props.push(("text-anchor", first_line.anchor.into()));
+        }
+        let base = TextBase { props: base_props, space, anchored: true };
+        let mut s = self.text_tag(n, t, props, Some(first_line.at));
+        for line in lines {
+            let (x, y) = line.at;
+            let anchor = if uniform { String::new() } else { format!(" text-anchor=\"{}\"", line.anchor) };
+            s.push_str(&format!("<tspan x=\"{}\" y=\"{}\"{anchor}>", self.num(x), self.num(y)));
+            self.text_line(&mut s, drawn, &line.segs, line.at, &base, false);
+            s.push_str("</tspan>");
         }
         s.push_str("</text>");
         self.line(&s);
@@ -573,9 +828,14 @@ impl Writer<'_> {
         let suppressed = std::mem::replace(&mut self.suppress_identity, true);
         // Character strokes are outlined in text space before the instance transforms them.
         let saved_stroke_space = std::mem::replace(&mut self.stroke_space, StrokeSpace::Text);
+        let saved_group_xf = std::mem::replace(&mut self.group_xf, scale.map_or(Affine::IDENTITY, |s| s.group_xf));
         let path = PathData::from_bezpath(path);
         let glyphs = Node::path(NodeId(u64::MAX), path.clone(), appearance);
+        let around = self.around_stretch;
+        self.around_stretch *= scale.map_or(1.0, |s| s.stretch);
         self.glyph_shape(&glyphs, &path, bounds, scale.and_then(|s| s.outline_scale));
+        self.around_stretch = around;
+        self.group_xf = saved_group_xf;
         self.stroke_space = saved_stroke_space;
         self.suppress_identity = suppressed;
     }
@@ -583,7 +843,8 @@ impl Writer<'_> {
     /// One line of laid-out text starting at `start`. Default: a positioned `<tspan>` per segment with
     /// characters in the file (only the first such segment of an anchored line). Fewer tspans: one positioned `<tspan>` per line with
     /// the style changes nested in it, positioned again only after tabs and inline graphics.
-    /// Baseline shifts are relative (`dy`), undone by the next segment that isn't shifted.
+    /// Baseline shifts are relative (`dy`), undone by the next segment that isn't shifted. So is how
+    /// far Character Alignment moves characters from the baseline of the last position given.
     /// `positioned`: false when the caller already positioned the line (an outer `<tspan>`).
     fn text_line(&mut self, s: &mut String, t: &TextObject, line: &[Segment], start: (f64, f64), base: &TextBase, positioned: bool) {
         let fewer = self.opts.fewer_tspans && positioned;
@@ -591,8 +852,8 @@ impl Writer<'_> {
             s.push_str(&format!("<tspan x=\"{}\" y=\"{}\">", self.num(start.0), self.num(start.1)));
         }
         let mut place = !fewer && positioned;
-        // The baseline shift the current text position carries.
-        let mut shift = 0.0;
+        // The last position's `y`, and how far above it the current text position is.
+        let (mut placed_y, mut shift) = (start.1, 0.0);
         for seg in line {
             let Some(run_style) = t.runs.get(seg.run).map(|r| &r.style) else { continue };
             let marker_style;
@@ -610,10 +871,10 @@ impl Writer<'_> {
                 if place {
                     let (x, y) = if base.anchored { start } else { (seg.x, seg.y) };
                     attrs.push_str(&format!(" x=\"{}\" y=\"{}\"", self.num(x), self.num(y)));
-                    shift = 0.0;
+                    (placed_y, shift) = (y, 0.0);
                     place = false;
                 }
-                attrs.push_str(&self.shift_dy(&mut shift, st));
+                attrs.push_str(&self.shift_dy(&mut shift, st.baseline_shift + (placed_y - seg.y)));
             }
             // After a tab, an inline graphic or a justified word space, and before a character that a
             // reader would draw elsewhere, the next segment is placed.
@@ -626,7 +887,7 @@ impl Writer<'_> {
                 attrs.push_str(&format!(" rotate=\"{}\"", self.num(-st.rotation)));
             }
             self.note_sources(&st.fill, &st.fill_source_inks);
-            let mut diff = run_diff(&base.props, self.char_props(st, base.space));
+            let mut diff = run_diff(&base.props, self.char_props(st, base.space, seg.decoration_metrics(st)));
             diff.extend(direction_props(st));
             attrs.push_str(&self.attrs(&diff));
             write_run_language(&mut attrs, st);
@@ -641,16 +902,26 @@ impl Writer<'_> {
         }
     }
 
-    /// The `dy` that takes text from baseline shift `shift` to that of `st`; empty where they are the
-    /// same at the file's precision. On a path, `dy` moves the text off the path. `shift` becomes
+    /// The `dy` that takes text from `shift` above its baseline to `to` above it; empty where they are
+    /// the same at the file's precision. On a path, `dy` moves the text off the path. `shift` becomes
     /// what the file has written, so rounding doesn't add up over many changes.
-    fn shift_dy(&self, shift: &mut f64, st: &CharStyle) -> String {
-        let dy = self.num(*shift - st.baseline_shift);
+    fn shift_dy(&self, shift: &mut f64, to: f64) -> String {
+        let dy = self.num(*shift - to);
         if dy == "0" {
             return String::new();
         }
         *shift -= dy.parse::<f64>().unwrap_or(0.0);
         format!(" dy=\"{dy}\"")
+    }
+
+    /// The place in [`Self::fonts`] of `face` as `names` describes it, added when it isn't there yet.
+    fn font_place(&mut self, face: &Arc<FontFace>, names: &css::FaceNames) -> usize {
+        let (family, weight, italic, stretch) = names.description();
+        let place: FontPlace = (face.id(), weight, italic, stretch, css::folded_family(family).collect());
+        *self.font_places.entry(place).or_insert_with(|| {
+            self.fonts.push(FontUse { family: family.to_string(), weight, italic, stretch, face: face.clone(), chars: BTreeSet::new() });
+            self.fonts.len() - 1
+        })
     }
 
     /// Record the characters of laid-out type `t` under the faces that supply them, for
@@ -667,6 +938,8 @@ impl Writer<'_> {
         let mut face: Option<Arc<FontFace>> = None;
         // The names of the run the glyphs are in: a run's glyphs mostly follow each other.
         let mut run_names: Option<(usize, Arc<css::FaceNames>)> = None;
+        // The run and font of the last glyph, and their place in `self.fonts`.
+        let mut last: Option<(usize, u32, usize)> = None;
         for (i, g) in lay.glyphs.iter().enumerate() {
             let Some(st) = t.runs.get(g.run).map(|r| &r.style) else { continue };
             // A colour font's subset would hold no bitmaps or COLR layers: its emoji are left to the
@@ -687,16 +960,14 @@ impl Writer<'_> {
                     names
                 }
             };
-            let (family, weight, italic) = (names.first(), names.weight, names.italic);
-            let stretch = css::font_stretch(st).map(f64::to_bits);
-            let at = self
-                .fonts
-                .iter()
-                .position(|u| u.face.id() == f.id() && (u.weight, u.italic, u.stretch) == (weight, italic, stretch) && u.family == family);
-            let at = at.unwrap_or_else(|| {
-                self.fonts.push(FontUse { family: family.to_string(), weight, italic, stretch, face: f.clone(), chars: BTreeSet::new() });
-                self.fonts.len() - 1
-            });
+            let at = match last {
+                Some((run, id, at)) if (run, id) == (g.run, f.id()) => at,
+                _ => {
+                    let at = self.font_place(f, &names);
+                    last = Some((g.run, f.id(), at));
+                    at
+                }
+            };
             let Some(chars) = self.fonts.get_mut(at).map(|u| &mut u.chars) else { continue };
             // As written: a list marker's characters, a hyphen where a line breaks, capitals for All
             // Caps, the style's Digits, the character a repeat mark is drawn as.
@@ -717,14 +988,16 @@ impl Writer<'_> {
 
     /// The `@font-face` rules of the faces type uses ([`ExportOptions::embed_fonts`]): each face
     /// subset to its characters (whole when its licence forbids subsetting, left out with a
-    /// warning when it forbids embedding). Faces sharing a description cover their own
-    /// characters (`unicode-range`); where two of them share characters as well, a warning says
+    /// warning when it forbids embedding or [`ExportOptions::may_embed_whole`] refuses it). Faces
+    /// sharing a description, as a face and those drawn for the characters it lacks do, cover their
+    /// own characters (`unicode-range`); where two of them share characters as well, a warning says
     /// that browsers draw those in one of the faces.
     pub(super) fn font_faces(&mut self) -> Vec<String> {
         let uses = std::mem::take(&mut self.fonts);
+        self.font_places.clear();
         let mut rules = Vec::new();
-        fn described(u: &FontUse) -> (&str, u16, bool, Option<u64>) {
-            (&u.family, u.weight, u.italic, u.stretch)
+        fn described_alike(a: &FontUse, b: &FontUse) -> bool {
+            (a.weight, a.italic, a.stretch) == (b.weight, b.italic, b.stretch) && css::same_family(&a.family, &b.family)
         }
         let mut clashing: Vec<&String> = vec![];
         for (i, u) in uses.iter().enumerate() {
@@ -732,8 +1005,8 @@ impl Writer<'_> {
                 .get(..i)
                 .unwrap_or_default()
                 .iter()
-                .any(|o| described(o) == described(u) && o.face.id() != u.face.id() && !o.chars.is_disjoint(&u.chars));
-            if clash && !clashing.contains(&&u.family) {
+                .any(|o| described_alike(o, u) && o.face.id() != u.face.id() && !o.chars.is_disjoint(&u.chars));
+            if clash && !clashing.iter().any(|f| css::same_family(f, &u.family)) {
                 clashing.push(&u.family);
             }
         }
@@ -750,9 +1023,15 @@ impl Writer<'_> {
                 continue;
             };
             if !font.subset {
+                if self.whole_font_refused(&u.face) {
+                    self.warn(&format!(
+                        "the font {name} can only be embedded whole, and its file is outside the allowed read scope: viewers show its type in their own fonts"
+                    ));
+                    continue;
+                }
                 self.note_setting(&format!("the font {name} is embedded whole: its licence doesn't allow subsetting"));
             }
-            let shared = uses.iter().filter(|o| described(o) == described(u)).count() > 1;
+            let shared = uses.iter().filter(|o| described_alike(o, u)).count() > 1;
             let range = if shared { format!(";unicode-range:{}", unicode_range(&u.chars)) } else { String::new() };
             let stretch = u.stretch.map(|w| format!(";font-stretch:{}%", fmt_num(f64::from_bits(w), 3))).unwrap_or_default();
             let (mime, format) = if font.cff { ("font/otf", "opentype") } else { ("font/ttf", "truetype") };
@@ -797,10 +1076,12 @@ impl Writer<'_> {
             self.decimals = decimals;
             return;
         };
-        let mut base = self.char_props(&first_run.style, space);
+        // The canvas draws no underline or strikethrough on a path, so there are no lines to measure.
+        let mut base = self.char_props(&first_run.style, space, None);
         // As for straight text, decorations belong to individual runs, not their ancestor.
-        base.retain(|(k, _)| *k != "text-decoration");
+        base.retain(|(k, _)| !k.starts_with("text-decoration"));
         let mut props = base.clone();
+        self.paint_order(&mut props);
         let (from, to) = t.kind.path_span().unwrap_or((start, 1.0));
         // Type on an open path may start before the path: a negative `startOffset`, and a reader
         // does not draw the characters before the path's start, as the layout does not.
@@ -825,12 +1106,24 @@ impl Writer<'_> {
             }
             _ => from,
         };
-        // A closed path's span runs past its start point; `startOffset` can't, so wrap it. On an
+        // A closed path's span runs past its start point; `startOffset` can't, so it is counted from
+        // the turn the line starts in, and wrapped when the anchor is past that turn. A line that
+        // ends at the path's end keeps its end there, and one that starts there starts at 0. On an
         // open path the tracking can take the anchor past the path's end.
-        let at = if path.is_closed() && !(0.0..=1.0).contains(&at) { at.rem_euclid(1.0) } else { at };
+        let at = if path.is_closed() {
+            let at = at - turns_before(lay, len);
+            if (-SAME_TURN..=1.0 + SAME_TURN).contains(&at) { at.clamp(0.0, 1.0) } else { at.rem_euclid(1.0) }
+        } else {
+            at
+        };
         props.extend(css::transparency(n));
         let a = self.attrs(&props);
-        let offset = fmt_num(at * 100.0, 3);
+        // On a closed path the offset is written as closely as `stays_on_closed_path` judges the
+        // line, so rounding takes no glyph's middle past the path's end.
+        let offset = fmt_num(at * 100.0, if path.is_closed() { 8 } else { 3 });
+        if self.tiny() {
+            self.warn("SVG Tiny 1.2 has no type on a path: viewers limited to it leave the type out");
+        }
         let mut s = format!("<text{id}{tr} xml:space=\"preserve\"{a}><textPath xlink:href=\"#{pid}\" startOffset=\"{offset}%\">");
         let plain = drawn.plain_text();
         // The space before the first character (`kerningBefore`) moves the text along the path.
@@ -839,7 +1132,7 @@ impl Writer<'_> {
         let mut shift = 0.0;
         for run in drawn.runs.iter().filter(|r| !r.text.is_empty()) {
             self.note_sources(&run.style.fill, &run.style.fill_source_inks);
-            let mut diff = run_diff(&base, self.char_props(&run.style, space));
+            let mut diff = run_diff(&base, self.char_props(&run.style, space, None));
             diff.extend(direction_props(&run.style));
             let mut a = self.attrs(&diff);
             write_run_language(&mut a, &run.style);
@@ -850,7 +1143,7 @@ impl Writer<'_> {
                 if before != 0.0 && before.is_finite() {
                     a.push_str(&format!(" dx=\"{}\"", self.num(before)));
                 }
-                a.push_str(&self.shift_dy(&mut shift, &run.style));
+                a.push_str(&self.shift_dy(&mut shift, run.style.baseline_shift));
             }
             s.push_str(&format!("<tspan{a}>{text}</tspan>"));
         }
@@ -892,8 +1185,23 @@ fn aligned(st: &CharStyle) -> bool {
 
 #[derive(Clone, Copy)]
 struct StrokeScale {
-    outline_scale: Option<f64>,
+    /// How much the group's transform enlarges what is in it.
+    stretch: f64,
+    /// How strokes on glyph outlines are outlined. `None` for type scaled evenly to a smaller size,
+    /// whose strokes are planned as any others.
+    outline_scale: Option<OutlineScale>,
     extra_decimals: u8,
+    /// [`Writer::group_xf`] in the group the type is written in.
+    group_xf: Affine,
+}
+
+/// How many more decimals coordinates take where `xf` enlarges them.
+pub(super) fn extra_decimals(xf: Affine) -> u8 {
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    // Each local coordinate is rounded independently. Both errors can add in the same
+    // document-space direction, so use the largest absolute row sum of the transform.
+    let coordinate_scale = (a.abs() + c.abs()).max(b.abs() + d.abs());
+    coordinate_scale.log10().ceil().max(0.0) as u8
 }
 
 /// Translation, rotation and reflection preserve both stroke weight and dash lengths.
@@ -905,14 +1213,12 @@ fn stroke_scale(xf: Affine) -> Option<StrokeScale> {
         return None;
     }
     let length = x.max(y);
-    let outline = x == 0.0 || y == 0.0 || (x - y).abs() > EPS * length || dot.abs() > EPS * length * length;
-    // Each local coordinate is rounded independently. Both errors can add in the same
-    // document-space direction, so use the largest absolute row sum of the transform.
-    let coordinate_scale = (a.abs() + c.abs()).max(b.abs() + d.abs());
-    let extra_decimals = coordinate_scale.log10().ceil().max(0.0) as u8;
+    let even = !(x == 0.0 || y == 0.0 || (x - y).abs() > EPS * length || dot.abs() > EPS * length * length);
     let scale = a.hypot(c).max(b.hypot(d));
-    let outline_scale = outline.then_some(if scale.is_finite() { scale } else { 1.0 });
-    Some(StrokeScale { outline_scale, extra_decimals })
+    let scale = if scale.is_finite() { scale } else { 1.0 };
+    let outline_scale = (!even || scale > 1.0).then_some(OutlineScale { scale, even });
+    let stretch = vectorcraft_doc::image_quad::max_stretch(xf);
+    Some(StrokeScale { stretch, outline_scale, extra_decimals: extra_decimals(xf), group_xf: xf })
 }
 
 #[cfg(test)]
@@ -943,6 +1249,34 @@ fn handed<'a>(
     lay
 }
 
+/// Two places on a closed path, as shares of its length, are the same within this.
+const SAME_TURN: f64 = 1e-9;
+
+/// How many whole turns of its closed path, `len` long, lie before the start of the line of type
+/// laid out as `lay`: 1 when its alignment starts it at the path's start again or past it, else 0.
+fn turns_before(lay: &vectorcraft_text::TextLayout, len: f64) -> f64 {
+    lay.path_start.map(|s| (s / len + SAME_TURN).floor()).filter(|n| n.is_finite()).unwrap_or(0.0)
+}
+
+/// Does the line of type laid out as `lay` on the closed path `path` stay between the path's start
+/// and its end, in the turn it starts in? A line that does not runs on past the path's start.
+/// Negative tracking or kerning can take a line past either and back, and can leave a glyph whose
+/// middle is past the path's end an advance that ends before it, so each glyph is looked at.
+fn stays_on_closed_path(path: &PathData, lay: &vectorcraft_text::TextLayout) -> bool {
+    let len = craft_geom::ArcPath::new(path).len();
+    // A path with no length draws no type.
+    let Some(start) = lay.path_start else { return lay.glyphs.is_empty() };
+    let turns = turns_before(lay, len);
+    let on_path = |at: f64| (-SAME_TURN..=1.0 + SAME_TURN).contains(&(at / len - turns));
+    let mut pen = start;
+    on_path(pen)
+        && lay.glyphs.iter().all(|g| {
+            let middle = pen + g.width_start + g.width * 0.5;
+            pen += g.advance;
+            on_path(middle) && on_path(pen)
+        })
+}
+
 /// Does type on a path `t`, laid out as `lay`, hang glyphs outside its brackets? It does when
 /// Optical Margin Alignment or its first paragraph's Roman Hanging Punctuation is on and its
 /// glyphs sit elsewhere with both off.
@@ -963,8 +1297,8 @@ fn hangs_on_path(t: &TextObject, lay: &vectorcraft_text::TextLayout) -> bool {
 
 /// The `direction` and `unicode-bidi` of a `<tspan>` of characters in style `st`: an embedding in
 /// its Character Direction, and nothing without one. Each `<tspan>` of characters with a direction
-/// carries them, and the `<text>` does not. Type with a run set Right to Left is written as
-/// outlines ([`Writer::text`]), so live text writes `direction="ltr"` only.
+/// carries them. The `<text>` carries only the base direction of right-to-left type
+/// ([`Writer::bidi_text`]).
 fn direction_props(st: &CharStyle) -> Props {
     let Some(d) = st.char_direction else { return Props::new() };
     let direction = if d == vectorcraft_doc::ParaDirection::RightToLeft { "rtl" } else { "ltr" };
@@ -996,12 +1330,12 @@ fn initial_value(k: &str) -> Option<&'static str> {
     Some(match k {
         "font-weight" | "font-style" | "font-stretch" | "font-feature-settings" | "font-variation-settings" => "normal",
         "stroke" | "stroke-dasharray" => "none",
-        "stroke-width" | "stroke-opacity" => "1",
+        "fill-opacity" | "stroke-width" | "stroke-opacity" => "1",
         "stroke-linecap" => "butt",
         "stroke-linejoin" => "miter",
         "stroke-miterlimit" => "4",
         "stroke-dashoffset" | "letter-spacing" => "0",
-        "font-kerning" => "auto",
+        "font-kerning" | "font-optical-sizing" => "auto",
         _ => return None,
     })
 }
@@ -1051,6 +1385,43 @@ struct Segment {
     /// A list marker's characters and tab, written in
     /// [`vectorcraft_doc::text::ParaList::marker_style`] of the run's style.
     marker: bool,
+    /// What the canvas draws the run's underline and strikethrough on the line by.
+    lines: Option<LinesBy>,
+}
+
+/// What the underline and strikethrough of a run on a line are drawn by: the [`FontFace::id`] of the
+/// run's first glyph there, and the height the glyph stands at. That has its Baseline Shift, and how
+/// far the font moves it from its letter when it is a mark.
+type LinesBy = (u32, f64);
+
+impl Segment {
+    /// The underline and strikethrough of the segment in style `st`, from the segment's own baseline.
+    /// `None` when it has neither, and for turned characters, whose lines the canvas draws as thick and
+    /// as far off as the first one's turn makes them.
+    fn decoration_metrics(&self, st: &CharStyle) -> Option<DecorationMetrics> {
+        let (font, height) = self.lines.filter(|_| (st.underline || st.strikethrough) && st.rotation == 0.0)?;
+        let mut lines = FontDb::global().face_by_id(font)?.decoration_metrics();
+        let em = st.size * st.v_scale / 100.0;
+        if em > 0.0 {
+            lines.underline_offset += (height - (self.y - st.baseline_shift)) / em;
+        }
+        Some(lines)
+    }
+}
+
+/// For each glyph of line `line` of `lay`, what its underline and strikethrough are drawn by.
+/// [`vectorcraft_text::decorations`] draws one of each for the glyphs of one run in a row, a list
+/// marker's apart, by the first of them.
+fn lines_by(lay: &vectorcraft_text::TextLayout, line: &vectorcraft_text::LineInfo) -> Vec<LinesBy> {
+    let mut row: Option<(usize, bool, LinesBy)> = None;
+    let mut out = Vec::with_capacity(line.glyph_end.saturating_sub(line.glyph_start));
+    for (k, g) in lay.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or_default().iter().enumerate() {
+        let marker = lay.marker_of(line.glyph_start + k).is_some();
+        let by = row.filter(|(run, m, _)| (*run, *m) == (g.run, marker)).map_or((g.font_id, g.xf.translation().y), |(.., by)| by);
+        row = Some((g.run, marker, by));
+        out.push(by);
+    }
+    out
 }
 
 /// How far a reader may draw a character from where the layout draws it before the character is
@@ -1107,6 +1478,7 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
     // Insert Aki and Tsume move characters from where a reader draws them, with `fewer` too.
     let aki = t.runs.iter().any(|r| r.style.aki_left != 0.0 || r.style.aki_right != 0.0 || r.style.tsume != 0.0);
     for line in &lay.lines {
+        let drawn_by = lines_by(lay, line);
         let para = plain.as_bytes().get(..line.start).map_or(0, |b| b.iter().filter(|&&c| c == b'\n').count());
         let style = t.para_at(para);
         let split_words = !fewer && !matches!(style.justify, Justify::Auto | Justify::Left | Justify::Center | Justify::Right);
@@ -1198,6 +1570,9 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
             let moved = reader.is_some()
                 && segs.last().is_some_and(|last| (x - pen).abs() > PLACE_TOLERANCE || (g.origin.y - last.y).abs() > PLACE_TOLERANCE);
             pen = x + advance;
+            // A glyph at another height starts a segment: Character Alignment moves a run's characters
+            // by the face that draws each, and not the hyphen where a line breaks.
+            let level = segs.last().is_none_or(|last| (g.origin.y - last.y).abs() <= PLACE_TOLERANCE);
             // A list marker is a segment of its own, and so is the text after it. In horizontally
             // scaled type a tab is a segment apart from the characters before it, so a reader
             // stretching those characters to their width (`textLength`) stretches them alone.
@@ -1205,7 +1580,9 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
             let tab_apart = piece == "\t" && (run.style.h_scale - run.style.v_scale).abs() > 1e-9;
             match segs.last_mut() {
                 // The character a repeat mark is drawn as is a segment of its own, stretched to its width.
-                Some(last) if last.run == g.run && !last.brk && !fresh && !moved && last.marker == marker && !tab_apart && repeat.is_none() => {
+                Some(last)
+                    if last.run == g.run && !last.brk && !fresh && !moved && level && last.marker == marker && !tab_apart && repeat.is_none() =>
+                {
                     last.text.push_str(&piece);
                     last.advance += advance;
                     last.brk = brk;
@@ -1215,7 +1592,8 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
                         last.brk |= moved || last.marker != marker;
                         end_segment(last, tail, t, lay, &mut unkerned);
                     }
-                    segs.push(Segment { run: g.run, x, y: g.origin.y, text: piece, advance, brk, scale, repeat_widen: widen, marker });
+                    let lines = drawn_by.get(k).copied();
+                    segs.push(Segment { run: g.run, x, y: g.origin.y, text: piece, advance, brk, scale, repeat_widen: widen, marker, lines });
                 }
             }
             tail = set.map(|_| (g.byte, advance));
@@ -1302,6 +1680,354 @@ fn reader_advances(t: &TextObject, lay: &vectorcraft_text::TextLayout, kerning: 
         *advance += g.advance * lay.fit_scale;
     }
     out
+}
+
+/// One line of bidirectional type, written as one text chunk.
+struct BidiLine {
+    /// The line's runs in logical order.
+    segs: Vec<Segment>,
+    /// The point the line is anchored at (text space; the baseline).
+    at: (f64, f64),
+    /// Its `text-anchor`.
+    anchor: &'static str,
+}
+
+/// A line of bidirectional type as the layout sets it, in logical order.
+struct BidiSource {
+    /// Each character a reader draws: its byte offset, its run and what it is drawn as.
+    chars: Vec<(usize, usize, String)>,
+    /// Each cluster that takes room: its byte offset, its left edge, its advance and whether it is
+    /// drawn right to left.
+    clusters: Vec<(usize, f64, f64, bool)>,
+    /// What each run's underline and strikethrough are drawn by ([`runs_lines_by`]).
+    drawn_by: BTreeMap<usize, Option<LinesBy>>,
+    /// The baseline.
+    y: f64,
+    /// The side it is anchored at: its paragraph's alignment, with [`Justify::Auto`] resolved by the
+    /// direction of the line, or the right for a right-to-left line that ends in spaces.
+    justify: Justify,
+}
+
+/// The lines of bidirectional type `t`, laid out as `lay`, for a `<text>` whose base direction is
+/// right to left (true) or left to right. `None` for type on a path, and when a reader would draw a
+/// line differently: in type that is justified, spaced, optically kerned or scaled in ways SVG text
+/// has no form for on such a line, that places something inside it (a tab, an inline graphic, a list
+/// marker), or that a reader's bidi algorithm would put in another order.
+fn bidi_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout) -> Option<(bool, Vec<BidiLine>)> {
+    // On a path each character has its own place and angle, and whole-point advances are the layout's.
+    if matches!(t.kind, TextKind::OnPath { .. }) || !t.fractional_widths || t.system_layout {
+        return None;
+    }
+    let plain = t.plain_text();
+    if lay.vertical || !lay.markers.is_empty() || !lay.repeat_marks.is_empty() || plain.contains('\t') || lay.mojikumi_applies(&plain) {
+        return None;
+    }
+    let placed = |r: &vectorcraft_doc::TextRun| {
+        let st = &r.style;
+        r.inline.is_some()
+            || st.optical_kerning
+            || uneven_scale(st)
+            || [st.rotation, st.kerning_before, st.aki_left, st.aki_right, st.tsume].iter().any(|v| *v != 0.0)
+    };
+    // A Standard composer sets complex scripts without the joining and marks a reader gives them.
+    let composed = |p: &vectorcraft_doc::ParaStyle| {
+        matches!(p.justify, Justify::Auto | Justify::Left | Justify::Center | Justify::Right)
+            && p.composer.shapes_complex_scripts()
+            && t.layout_justification(p).desired_is_default()
+    };
+    if t.runs.iter().any(|r| !r.text.is_empty() && placed(r)) || !(0..t.paragraph_count()).all(|i| composed(t.para_at(i))) {
+        return None;
+    }
+    // Readers differ in the side of a right-to-left character its letter spacing goes to.
+    let tracked = |st: &CharStyle| st.tracking != 0.0 || st.kerning.is_some_and(|k| k != 0.0);
+    let spaced = |g: &vectorcraft_text::PositionedGlyph| g.rtl && t.runs.get(g.run).is_some_and(|r| tracked(&r.style));
+    if lay.glyphs.iter().any(spaced) {
+        return None;
+    }
+    let mut starts = Vec::with_capacity(t.runs.len());
+    let mut end = 0;
+    for r in &t.runs {
+        starts.push(end);
+        end += r.text.len();
+    }
+    let mut lines = Vec::with_capacity(lay.lines.len());
+    for line in &lay.lines {
+        let source = bidi_source(t, lay, &plain, &starts, line)?;
+        if !source.chars.is_empty() {
+            lines.push(source);
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    // Some readers resolve the whole <text> as one paragraph and others each line on its own: both
+    // have to draw every line as the layout does.
+    let drawn =
+        |rtl: bool| reader_draws(t, &lines, rtl) && (lines.len() == 1 || lines.iter().all(|line| reader_draws(t, std::slice::from_ref(line), rtl)));
+    let rtl = [true, false].into_iter().filter(|&rtl| !rtl || lay.lines.iter().any(|l| l.rtl)).find(|&rtl| drawn(rtl))?;
+    Some((rtl, lines.into_iter().map(|line| bidi_line(t, line, rtl)).collect()))
+}
+
+/// Line `line` of the layout `lay` of `t`, whose text is `plain` and whose runs start at the bytes
+/// `starts`. `None` when its glyphs don't share a baseline, or one stands for no character of the
+/// text (a hyphen the layout adds) or takes room for a character SVG text can't hold, or when the
+/// line wraps or changes its run between two letters that may join ([`splits_joined_word`]).
+fn bidi_source(
+    t: &TextObject,
+    lay: &vectorcraft_text::TextLayout,
+    plain: &str,
+    starts: &[usize],
+    line: &vectorcraft_text::LineInfo,
+) -> Option<BidiSource> {
+    if splits_joined_word(plain, line, starts) {
+        return None;
+    }
+    let text = written_text(plain, line)?;
+    let end = line.start + text.len();
+    let mut chars: Vec<(usize, usize, String)> = Vec::with_capacity(text.len());
+    for (i, c) in text.char_indices() {
+        let byte = line.start + i;
+        // The last run that starts at or before the character holds it: empty runs start earlier.
+        let run = starts.partition_point(|&s| s <= byte).checked_sub(1)?;
+        let mut shown = shown_text(c.encode_utf8(&mut [0; 4]), &t.runs.get(run)?.style);
+        shown.retain(craft_xml::is_xml_char);
+        if !shown.is_empty() {
+            chars.push((byte, run, shown));
+        }
+    }
+    let mut y = None;
+    let mut clusters: BTreeMap<usize, (f64, f64, bool)> = BTreeMap::new();
+    for g in lay.glyphs.get(line.glyph_start..line.glyph_end)? {
+        if g.len == 0 {
+            return None;
+        }
+        if g.byte >= end {
+            continue;
+        }
+        if (g.origin.y - *y.get_or_insert(g.origin.y)).abs() > PLACE_TOLERANCE {
+            return None;
+        }
+        let (left, advance, _) = clusters.entry(g.byte).or_insert((g.origin.x, 0.0, g.rtl));
+        *left = left.min(g.origin.x);
+        *advance += g.advance;
+    }
+    let clusters: Vec<_> =
+        clusters.into_iter().filter(|(_, (_, advance, _))| *advance != 0.0).map(|(byte, (left, advance, rtl))| (byte, left, advance, rtl)).collect();
+    if clusters.iter().any(|c| chars.binary_search_by_key(&c.0, |ch| ch.0).is_err()) {
+        return None;
+    }
+    let para = plain.as_bytes().get(..line.start).map_or(0, |b| b.iter().filter(|&&c| c == b'\n').count());
+    // The layout aligns a right-to-left line without the spaces typed at its end, which it draws left
+    // of the line, and a reader anchors the line with them. Only the line's right end is the same.
+    let hangs = line.rtl && text.ends_with(char::is_whitespace);
+    let justify = match t.para_at(para).justify {
+        _ if hangs => Justify::Right,
+        Justify::Auto if line.rtl => Justify::Right,
+        Justify::Auto => Justify::Left,
+        justify => justify,
+    };
+    Some(BidiSource { chars, clusters, drawn_by: runs_lines_by(lay, line), y: y.unwrap_or(line.baseline), justify })
+}
+
+/// For each run on line `line` of `lay`, what its underline and strikethrough are drawn by
+/// ([`lines_by`]). `None` for a run that other characters part, when the canvas draws the lines of its
+/// parts by glyphs of different fonts or heights: the run is one `<tspan>`, which gives one line.
+fn runs_lines_by(lay: &vectorcraft_text::TextLayout, line: &vectorcraft_text::LineInfo) -> BTreeMap<usize, Option<LinesBy>> {
+    let mut out: BTreeMap<usize, Option<LinesBy>> = BTreeMap::new();
+    let glyphs = lay.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or_default();
+    for (g, by) in glyphs.iter().zip(lines_by(lay, line)) {
+        let known = out.entry(g.run).or_insert(Some(by));
+        if known.is_some_and(|(font, height)| font != by.0 || (height - by.1).abs() > PLACE_TOLERANCE) {
+            *known = None;
+        }
+    }
+    out
+}
+
+/// Whether a reader that takes `lines` of `t` as one paragraph with the base direction `rtl` draws
+/// each cluster where the layout does: the clusters of each line one after the other from its left
+/// edge, in the order the bidi algorithm gives them (UAX #9 L1-L2), each in its own direction and
+/// with no other line's between them.
+fn reader_draws(t: &TextObject, lines: &[BidiSource], rtl: bool) -> bool {
+    use unicode_bidi::{BidiInfo, Level};
+    // The text as a reader sees it, a run's `unicode-bidi="embed"` as the embedding controls it
+    // stands for, and where each character is in it.
+    let mut text = String::new();
+    let mut at: HashMap<usize, usize> = HashMap::new();
+    for run in lines.iter().flat_map(|line| line.chars.chunk_by(|a, b| a.1 == b.1)) {
+        let direction = run.first().and_then(|c| t.runs.get(c.1)).and_then(|r| r.style.char_direction);
+        match direction {
+            Some(vectorcraft_doc::ParaDirection::RightToLeft) => text.push('\u{202B}'),
+            Some(vectorcraft_doc::ParaDirection::LeftToRight) => text.push('\u{202A}'),
+            None => {}
+        }
+        for (byte, _, shown) in run {
+            at.insert(*byte, text.len());
+            text.push_str(shown);
+        }
+        if direction.is_some() {
+            text.push('\u{202C}');
+        }
+    }
+    let info = BidiInfo::new(&text, Some(if rtl { Level::rtl() } else { Level::ltr() }));
+    let [para] = info.paragraphs.as_slice() else { return false };
+    let levels = info.reordered_levels(para, para.range.clone());
+    let clusters: Vec<_> = lines.iter().enumerate().flat_map(|(line, source)| source.clusters.iter().map(move |c| (line, c))).collect();
+    let level = |c: &(usize, &(usize, f64, f64, bool))| levels.get(*at.get(&c.1.0)?).copied();
+    let Some(levels) = clusters.iter().map(level).collect::<Option<Vec<Level>>>() else { return false };
+    // Where each line's next cluster goes, once the line has started.
+    let mut pens: Vec<Option<f64>> = vec![None; lines.len()];
+    let mut last = None;
+    BidiInfo::reorder_visual(&levels).into_iter().all(|i| {
+        let (Some(&(line, &(_, left, advance, rtl))), Some(level)) = (clusters.get(i), levels.get(i)) else { return false };
+        let Some(pen) = pens.get_mut(line) else { return false };
+        let from = match (*pen, last == Some(line)) {
+            (Some(pen), true) => pen,
+            // The line's first cluster is its leftmost.
+            (None, _) => lines.get(line).into_iter().flat_map(|l| &l.clusters).map(|c| c.1).fold(left, f64::min),
+            // Characters of another line lie between this line's: a reader leaves their room empty.
+            (Some(_), false) => return false,
+        };
+        *pen = Some(from + advance);
+        last = Some(line);
+        (left - from).abs() <= PLACE_TOLERANCE && rtl == level.is_rtl()
+    })
+}
+
+/// Line `line` of `t` as the text chunk to write in a `<text>` whose base direction is `rtl`. SVG
+/// anchors a chunk at its start or end in the direction of its first character's element, which is
+/// at the right of right-to-left text (https://www.w3.org/TR/SVG2/text.html#TextAnchorProperty).
+fn bidi_line(t: &TextObject, line: BidiSource, rtl: bool) -> BidiLine {
+    let left = line.clusters.iter().map(|c| c.1).reduce(f64::min).unwrap_or(0.0);
+    let width: f64 = line.clusters.iter().map(|c| c.2).sum();
+    let first_rtl = line
+        .chars
+        .first()
+        .and_then(|c| t.runs.get(c.1))
+        .and_then(|r| r.style.char_direction)
+        .map_or(rtl, |d| d == vectorcraft_doc::ParaDirection::RightToLeft);
+    let (x, anchor) = match line.justify {
+        Justify::Center => (left + width / 2.0, "middle"),
+        Justify::Right => (left + width, if first_rtl { "start" } else { "end" }),
+        _ => (left, if first_rtl { "end" } else { "start" }),
+    };
+    let segs = line
+        .chars
+        .chunk_by(|a, b| a.1 == b.1)
+        .filter_map(|run| {
+            let text = run.iter().map(|c| c.2.as_str()).collect();
+            let run = run.first()?.1;
+            let lines = line.drawn_by.get(&run).copied().flatten();
+            Some(Segment { run, x, y: line.y, text, advance: 0.0, brk: false, scale: 1.0, repeat_widen: 0.0, marker: false, lines })
+        })
+        .collect();
+    BidiLine { segs, at: (x, line.y), anchor }
+}
+
+/// Whether the fonts embedded for bidirectional type `t`, laid out as `lay`, draw its characters as
+/// the layout does. A subset holds each character's own glyph and none of the font's layout features
+/// ([`FontFace::embed`]), so it has no joined, mirrored or combined forms, no ligatures or kerning
+/// and no marks placed on their letters. A line is one text chunk: a left-to-right word drawn wider
+/// or narrower would move the right-to-left characters beside it too, and the runs after its own. A
+/// left-to-right line of one run has neither: it is drawn as in left-to-right type, which is live with
+/// a subset whether the font kerns it or not.
+fn embedded_fonts_draw_bidi(t: &TextObject, lay: &vectorcraft_text::TextLayout) -> bool {
+    embedded_fonts_draw_lines(t, lay, |line| line.iter().all(|g| !g.rtl) && line.windows(2).all(|w| matches!(w, [a, b] if a.run == b.run)))
+}
+
+/// Whether the embedded fonts draw every character of type `t` as its layout `lay` does, as
+/// [`embedded_fonts_draw_bidi`] asks of all but its plain lines.
+fn embedded_fonts_draw(t: &TextObject, lay: &vectorcraft_text::TextLayout) -> bool {
+    !lay.lines.is_empty() && embedded_fonts_draw_lines(t, lay, |_| false)
+}
+
+/// [`embedded_fonts_draw_bidi`], with the lines that `spared` picks out taken to be drawn alike.
+fn embedded_fonts_draw_lines(
+    t: &TextObject,
+    lay: &vectorcraft_text::TextLayout,
+    spared: impl Fn(&[&vectorcraft_text::PositionedGlyph]) -> bool,
+) -> bool {
+    use vectorcraft_text::embed::Embedding;
+    let db = FontDb::global();
+    let plain = t.plain_text();
+    // The face of the glyph before, and whether it is embedded without its layout features.
+    let mut last: Option<(Arc<FontFace>, bool)> = None;
+    let mut draws = |line: &[&vectorcraft_text::PositionedGlyph], i: usize, g: &vectorcraft_text::PositionedGlyph| {
+        // Color glyphs are not embedded, and a character without ink or room (a direction mark, a
+        // soft return, a soft hyphen) looks the same in any font.
+        if g.image.is_some() || g.colour.is_some() || (g.outline.elements().is_empty() && g.advance.abs() <= PLACE_TOLERANCE) {
+            return true;
+        }
+        if last.as_ref().is_none_or(|(face, _)| face.id() != g.font_id) {
+            last = db.face_by_id(g.font_id).map(|face| {
+                let bare = match face.embedding() {
+                    Embedding::Subset => true,
+                    Embedding::Whole => !face.variations().is_empty(),
+                    Embedding::Forbidden => false,
+                };
+                (face, bare)
+            });
+        }
+        let Some((face, _)) = last.as_ref().filter(|(_, bare)| *bare) else { return true };
+        let Some(st) = t.runs.get(g.run).map(|r| &r.style) else { return false };
+        let shown = shown_text(plain.get(g.byte..g.byte + g.len).unwrap_or(""), st);
+        // A character shown as several (`ß` in All Caps) has a glyph for each of them, in order.
+        let before = line.iter().take(i).rev().take_while(|o| o.byte == g.byte).count();
+        let after = line.iter().skip(i + 1).take_while(|o| o.byte == g.byte).count();
+        let count = shown.chars().count();
+        let Some(c) = shown.chars().nth(before).filter(|_| before + 1 + after == count) else { return false };
+        // The tracking and manual kerning written as `letter-spacing`, which a reader adds after
+        // each character, and the layout once after all that one character is shown as.
+        let spacing = (st.tracking + st.kerning.unwrap_or(0.0)) / 1000.0 * st.size * lay.fit_scale * vectorcraft_text::spacing_scale(st, false);
+        if count > 1 && (g.rtl || spacing != 0.0) {
+            return false;
+        }
+        // The font's kerning is in the advance after the glyph's own width, or moves the glyph along
+        // it. A mark moved up or down alone is drawn off its pen position ([`PositionedGlyph::pivot`]).
+        let unkerned = (g.advance - g.width - spacing).abs() <= PLACE_TOLERANCE && g.width_start.abs() <= PLACE_TOLERANCE;
+        let at_pen = (g.xf * g.pivot - g.xf.translation().to_point()).hypot() <= PLACE_TOLERANCE;
+        // A subset leaves out a character the font has no glyph for, and a viewer draws it in another font.
+        unkerned && at_pen && g.gid != 0 && face.glyph_for(c) == g.gid
+    };
+    lay.lines.iter().all(|line| {
+        let end = line.start + written_text(&plain, line).unwrap_or("").len();
+        let glyphs = lay.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or_default();
+        let written: Vec<_> = glyphs.iter().filter(|g| g.byte < end).collect();
+        spared(&written) || written.iter().enumerate().all(|(i, g)| draws(&written, i, g))
+    })
+}
+
+/// Whether line `line` of a layout of `plain`, whose runs start at the bytes `starts`, wraps or goes
+/// from one run to the next between two letters that may join ([`inside_joined_word`]). The layout
+/// keeps their joined forms, and some readers draw the final and initial forms on the two sides of a
+/// line end or of a `<tspan>`.
+fn splits_joined_word(plain: &str, line: &vectorcraft_text::LineInfo, starts: &[usize]) -> bool {
+    let runs = starts.iter().copied().filter(|&at| line.start < at && at < line.end).map(|at| (at, line.end));
+    runs.chain([(line.end, plain.len())]).any(|(at, end)| match (plain.get(line.start..at), plain.get(at..end)) {
+        (Some(before), Some(after)) => inside_joined_word(before, after),
+        _ => false,
+    })
+}
+
+/// Whether two letters of a right-to-left script whose letters may join, any but Hebrew, stand on
+/// both sides of the place between `before` and `after`.
+fn inside_joined_word(before: &str, after: &str) -> bool {
+    use unicode_bidi::{BidiClass, bidi_class};
+    let joins = |c: char| {
+        c.is_alphabetic() && matches!(bidi_class(c), BidiClass::R | BidiClass::AL) && !matches!(c, '\u{590}'..='\u{5FF}' | '\u{FB1D}'..='\u{FB4F}')
+    };
+    // Joining goes on across marks and invisible format characters, and stops at a zero width non-joiner.
+    let skipped =
+        |c: &char| *c != '\u{200C}' && (matches!(bidi_class(*c), BidiClass::NSM | BidiClass::BN) || matches!(c, '\u{200E}' | '\u{200F}' | '\u{61C}'));
+    before.chars().rev().find(|c| !skipped(c)).is_some_and(joins) && after.chars().find(|c| !skipped(c)).is_some_and(joins)
+}
+
+/// The text of line `line` of a layout of `plain` that is written: without the spaces where the
+/// line wrapped (it doesn't end its paragraph), which don't belong to it.
+fn written_text<'a>(plain: &'a str, line: &vectorcraft_text::LineInfo) -> Option<&'a str> {
+    let text = plain.get(line.start..line.end)?;
+    let wrapped = plain.get(line.end..).is_some_and(|rest| !rest.is_empty() && !rest.starts_with('\n'));
+    Some(if wrapped { text.trim_end() } else { text })
 }
 
 /// Where a line of segments starts: where its first segment starts or, `anchor`ed (0.5: center, 1:

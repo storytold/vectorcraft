@@ -5,7 +5,8 @@
 
 use craft_geom::{Point, Rect, shapes};
 use serde_json::{Value, json};
-use vectorcraft_color::{Color, Paint, cms::Model};
+use vectorcraft_color::cms::{self, Model};
+use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AreaFit, Node, NodeKind, TextKind, TextObject};
 
 use super::super::super::{CommandSpec, bad, cmd, has_doc};
@@ -17,7 +18,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Create Swatch Legend",
         ["Object", "Plug-ins", "Color Effects"],
         None,
-        "{names?: [swatch name…] (default: every colour swatch of the document, in panel order), columns?: 1..50 (4), size?: chip side in pt 8..1000 (72), gap?: pt 0..1000 (12), values?: [hex|rgb|cmyk|lab|gray…] (each at most once; default: each swatch's own colour model; spot swatches also say spot), x?, y? (the legend's top-left; default: the first artboard's, inset by `gap`)} draw a legend of colour swatches: one square chip per swatch filled with it (linked to it), labelled inside with the swatch name and the values asked for, in black on light chips and white on dark ones, as one group in one undo step; the group is selected → {id, count} (#4919)",
+        "{names?: [swatch name…] (default: every colour swatch of the document, in panel order), columns?: 1..50 (4), size?: chip side in pt 8..1000 (72), gap?: pt 0..1000 (12), values?: [hex|rgb|cmyk|lab|gray…] (each at most once; default: each swatch's own colour model; spot swatches also say spot; rgb and cmyk are the color's values through the document's color profiles, as in the Color panel, each rounded to a whole number), x?, y? (the legend's top-left; default: the first artboard's, inset by `gap`)} draw a legend of colour swatches: one square chip per swatch filled with it (linked to it), labelled inside with the swatch name and the values asked for, in black on light chips and white on dark ones, as one group in one undo step; the group is selected → {id, count} (#4919)",
         has_doc,
         legend
     )]
@@ -55,11 +56,14 @@ fn value_lines(c: Color, values: &[String], spot: bool) -> Vec<String> {
         .map(|v| match v {
             "hex" => c.to_hex().to_uppercase(),
             "rgb" => {
-                let [r, g, b] = c.to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as i32);
+                // The numbers of the working RGB space, as in the Color panel, rounded.
+                let cms = cms::active();
+                let rgb = cms.convert(&c, Model::Rgb, cms.settings().intent).to_rgb_uncalibrated();
+                let [r, g, b] = rgb.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as i32);
                 format!("R={r} G={g} B={b}")
             }
             "cmyk" => {
-                let [cy, m, y, k] = c.to_cmyk().map(|v| pct(v.clamp(0.0, 1.0)));
+                let [cy, m, y, k] = c.inks().map(|v| pct(v.clamp(0.0, 1.0)));
                 format!("C={cy} M={m} Y={y} K={k}")
             }
             "lab" => {
@@ -143,24 +147,36 @@ fn legend(s: &mut Session, p: &Value) -> Result<Value> {
     // spot swatch then recolours the legend too.
     let fills: Vec<Paint> =
         swatches.iter().map(|w| super::super::super::paint::swatch_solid(doc, &w.name, None).unwrap_or_else(|_| w.paint.clone())).collect();
+    // The text and its color of each chip, through this document's own profiles.
+    let labels: Vec<_> = cms::with_active(crate::cmd::colormgmt::doc_cms(doc), || {
+        swatches
+            .iter()
+            .map(|w| {
+                w.paint.color().map(|c| {
+                    let mut lines = vec![w.name.clone()];
+                    lines.extend(value_lines(c, &values, w.spot));
+                    let color = if c.to_lab().l < 50.0 { Color::WHITE } else { Color::BLACK };
+                    (lines.join("\n"), color)
+                })
+            })
+            .collect()
+    });
     let gid = s.edit("Create Swatch Legend", |d, sel| {
         let mut children = Vec::with_capacity(count * 2);
-        for (i, (w, fill)) in swatches.iter().zip(fills).enumerate() {
-            let Some(c) = w.paint.color() else { continue };
+        for (i, ((w, fill), label)) in swatches.iter().zip(fills).zip(labels).enumerate() {
+            let Some((text, color)) = label else { continue };
             let (col, row) = (i % columns, i / columns);
             let (x, y) = (x0 + col as f64 * (size + gap), y0 + row as f64 * (size + gap));
             let mut chip =
                 Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, y, x + size, y + size)), Appearance::basic(fill, Paint::None, 0.0));
             chip.name = Some(w.name.clone());
             children.push(std::sync::Arc::new(chip));
-            let mut lines = vec![w.name.clone()];
-            lines.extend(value_lines(c, &values, w.spot));
             let mut label_style = style.clone();
-            label_style.fill = Paint::solid(if c.to_lab().l < 50.0 { Color::WHITE } else { Color::BLACK });
+            label_style.fill = Paint::solid(color);
             label_style.stroke = Paint::None;
             // Area type the size of the chip (less its inset) that shrinks text to fit, so a long
             // name or value line stays on its chip.
-            let mut t = TextObject::point(Point::new(x + pad, y + pad), &lines.join("\n"), label_style);
+            let mut t = TextObject::point(Point::new(x + pad, y + pad), &text, label_style);
             let inner = (size - 2.0 * pad).max(1.0);
             t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, inner, inner)) };
             t.area.fit = AreaFit::ShrinkText { min_percent: AreaFit::MIN_PERCENT };

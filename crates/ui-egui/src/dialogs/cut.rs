@@ -863,7 +863,7 @@ fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFiel
         // The cutter language comes from the job settings. The picked file's extension does not select it.
         let recorded = io::export::take_back_step(app, at, "cut.export", None);
         let bytes = io::export::take_output(&mut reply)?;
-        io::save::target_path(app, None, ext, move |app, picked| {
+        io::save::made_file_path(app, ext, move |app, picked| {
             let write = |app: &mut VectorcraftApp, picked: String, bytes: &[u8], reply: Value, recorded: Option<(String, Value, WriteSnapshot)>| {
                 let step = io::export::written_step(app, recorded.as_ref(), &picked)?;
                 io::save::write_reporting(app, &picked, bytes)?;
@@ -956,7 +956,8 @@ fn start_send(app: &mut VectorcraftApp) -> Result<(), String> {
     if let Some(file) = &file {
         vectorcraft_engine::file_access::check_write(file)?;
     }
-    let (plan, program) = vectorcraft_engine::cmd::cutjob::program(&app.session, &p, file.as_deref()).map_err(|e| e.to_string())?;
+    let made = app.session.with_layout_now(|s| vectorcraft_engine::cmd::cutjob::program(s, &p, file.as_deref()));
+    let (plan, program) = made.map_err(|e| e.to_string())?;
     let (before_registration_wait, _) = program.split_at_registration();
     if file.is_some() && !before_registration_wait.is_empty() {
         return Err(vectorcraft_cut::send::SendError::NoReplies.to_string());

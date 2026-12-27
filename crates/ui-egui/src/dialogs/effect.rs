@@ -75,6 +75,8 @@ pub(crate) struct Open {
     edit_target: Value,
     /// The applied effect being edited; none for a new one.
     index: Option<usize>,
+    /// What the edit read in its objects when the dialog, or the question before it, opened; none for a new effect.
+    read: Option<ReadEffects>,
     /// The item the command names: the edited effect's, or the one the caller gave.
     item: Option<Value>,
     /// A shared row of a mixed selection: OK edits each object's own copy.
@@ -89,6 +91,9 @@ pub(crate) struct Open {
     pub cx: EffectCx,
     /// Whether the Edit or Add New question is still open.
     asking: bool,
+    /// When opened from Action Studio's Effect Settings…, `(doc_uid, reverts, entry_id)`:
+    /// OK updates that entry's params in place instead of recording a new effect command.
+    action_studio_entry: Option<(u64, u64, u64)>,
 }
 
 /// The interaction and preview last written by this opening.
@@ -115,6 +120,19 @@ impl Open {
         } else {
             Err(tl!("Return to the original drawing to apply the effect").into())
         }
+    }
+
+    /// What answering the question with `choice` opens a dialog on: the values of the applied effect for Edit, which the
+    /// dialog shows and OK edits, and none for Add New or Cancel. The refusal when the drawing is no longer the one the
+    /// question was asked in, or, for Edit, once what the question read has changed.
+    fn answered(&self, app: &VectorcraftApp, choice: PromptChoice) -> Result<Option<Map<String, Value>>, String> {
+        if choice == PromptChoice::Cancel {
+            return Ok(None);
+        }
+        self.check_source(app)?;
+        let (PromptChoice::Proceed, Some(index)) = (choice, self.index) else { return Ok(None) };
+        let read = self.read.as_ref().filter(|read| read.unchanged(app, &self.edit_target));
+        read.and_then(|read| read.effect(&self.edit_target, index)).map(params_of).map(Some).ok_or_else(|| changed().into())
     }
 
     fn owns_preview(&self, app: &VectorcraftApp) -> bool {
@@ -203,6 +221,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         target: target.clone(),
         edit_target,
         index: None,
+        read: None,
         item: given,
         aligned: p.get("aligned").and_then(Value::as_bool) == Some(true),
         opened: Map::new(),
@@ -210,6 +229,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         preview_owner: None,
         cx: EffectCx::new(app, id, false),
         asking: false,
+        action_studio_entry: None,
     };
     match p.get("index").and_then(Value::as_u64) {
         Some(k) => {
@@ -219,6 +239,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
                 return Err(format!("effect {k} is `{}`, not `{id}`", e.id));
             }
             open.index = Some(k);
+            open.read = Some(ReadEffects::of(app, &open.edit_target).ok_or_else(|| format!("no effect at index {k}"))?);
             open.item = Some(target);
             open.cx.editing = true;
             launch(app, open, params_of(e), Map::new())
@@ -242,6 +263,8 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
                         }
                     }
                 }
+                // The question is about this effect: Edit opens it only while it is still there.
+                open.read = Some(ReadEffects::of(app, &open.edit_target).ok_or_else(|| format!("no effect at index {k}"))?);
                 ask(app, open)
             }
             None => launch(app, open, defaults_of(id), Map::new()),
@@ -262,6 +285,9 @@ fn keep_warps_at(app: &VectorcraftApp, target: &mut Value, index: usize) {
 }
 
 /// Last Effect…: a new dialog of `effect` opened with the values it was last applied with.
+/// `params` is those values, or a recorded step's whole params (Action Studio's Effect Settings…
+/// passes those): an object under `params` unwraps to the effect's own values, so the step's
+/// `effect` and `ids` never become dialog fields that `effect.apply` would refuse.
 pub(crate) fn open_last(app: &mut VectorcraftApp, effect: &str, params: Value) -> Result<Value, String> {
     vectorcraft_effects::effect_info(effect).ok_or_else(|| format!("unknown effect `{effect}`"))?;
     check_target(app, effect)?;
@@ -272,6 +298,7 @@ pub(crate) fn open_last(app: &mut VectorcraftApp, effect: &str, params: Value) -
         target: Value::Null,
         edit_target: json!({}),
         index: None,
+        read: None,
         item: None,
         aligned: false,
         opened: Map::new(),
@@ -279,8 +306,80 @@ pub(crate) fn open_last(app: &mut VectorcraftApp, effect: &str, params: Value) -
         preview_owner: None,
         cx: EffectCx::new(app, effect, false),
         asking: false,
+        action_studio_entry: None,
     };
-    launch(app, open, defaults_of(effect), params.as_object().cloned().unwrap_or_default())
+    let seed = match params.get("params").and_then(Value::as_object) {
+        Some(inner) => inner.clone(),
+        None => {
+            let mut m = params.as_object().cloned().unwrap_or_default();
+            m.remove("effect");
+            m.remove("ids");
+            m
+        }
+    };
+    launch(app, open, defaults_of(effect), seed)
+}
+
+/// Action Studio › Effect Settings…: opens `effect` prefilled from the recorded entry's params.
+/// OK updates that entry via `actionStudio.setParams` instead of applying or recording a new step.
+pub(crate) fn open_for_action_studio(app: &mut VectorcraftApp, entry_id: u64, effect: &str, params: Value) -> Result<Value, String> {
+    vectorcraft_effects::effect_info(effect).ok_or_else(|| format!("unknown effect `{effect}`"))?;
+    let (doc_uid, reverts) = active_drawing(app).ok_or("no document open")?;
+    let open = Open {
+        id: DialogId::NULL,
+        opening: Arc::new(()),
+        source: Some((doc_uid, reverts)),
+        target: Value::Null,
+        edit_target: json!({}),
+        index: None,
+        read: None,
+        item: None,
+        aligned: false,
+        opened: Map::new(),
+        preview: LivePreview::default(),
+        preview_owner: None,
+        cx: EffectCx::new(app, effect, true),
+        asking: false,
+        action_studio_entry: Some((doc_uid, reverts, entry_id)),
+    };
+    let seed = match params.get("params").and_then(Value::as_object) {
+        Some(inner) => inner.clone(),
+        None => {
+            let mut m = params.as_object().cloned().unwrap_or_default();
+            m.remove("effect");
+            m.remove("ids");
+            m
+        }
+    };
+    launch(app, open, defaults_of(effect), seed)
+}
+
+/// Update an Action Studio effect entry's stored params in place (no new entry or undo step).
+pub(super) fn update_action_studio_effect(
+    app: &mut VectorcraftApp,
+    entry_id: u64,
+    effect_id: &str,
+    edited: Map<String, Value>,
+    warp_style: Option<String>,
+) -> Result<(), String> {
+    let mut outer = app
+        .session
+        .active()
+        .and_then(|st| st.action_studio.find_entry(entry_id))
+        .and_then(|e| e.params.as_object().cloned())
+        .ok_or_else(|| tl!("The Action Studio entry is no longer available").to_string())?;
+    if let Some(style) = warp_style
+        && super::warp_effect::is_warp(effect_id)
+    {
+        outer.insert("effect".to_string(), json!(format!("warp.{style}")));
+    }
+    let mut inner = outer.get("params").and_then(Value::as_object).cloned().unwrap_or_default();
+    inner.extend(edited);
+    let inner_val = Value::Object(inner);
+    let validated_id = outer.get("effect").and_then(Value::as_str).unwrap_or(effect_id);
+    vectorcraft_engine::cmd::validate_effect_params("effect.apply", validated_id, &inner_val).map_err(|e| e.to_string())?;
+    outer.insert("params".to_string(), inner_val);
+    app.run("actionStudio.setParams", json!({ "id": entry_id, "params": Value::Object(outer) })).map(|_| ())
 }
 
 /// The function returns target parameters and effects at `item` (an index or null).
@@ -332,6 +431,13 @@ fn defaults_of(id: &str) -> Map<String, Value> {
     vectorcraft_effects::default_params(id).and_then(|v| v.as_object().cloned()).unwrap_or_default()
 }
 
+/// The values that applying effect `id` with `recorded` params uses, as its dialog's rows show them: `recorded` over the
+/// effect's defaults.
+pub(super) fn step_values(app: &VectorcraftApp, id: &str, recorded: Map<String, Value>) -> Map<String, Value> {
+    let values = vectorcraft_effects::merged_params(id, &Value::Object(recorded));
+    normalized(app, id, values.as_object().cloned().unwrap_or_default(), true)
+}
+
 /// `values` as the dialog's rows show them: in the effect's current form, a Pathfinder effect's
 /// options filled in, Duotone's tones padded, Radial Blur's centre within its bounds and Rasterize's
 /// resolution as its preset.
@@ -356,6 +462,11 @@ fn normalized(app: &VectorcraftApp, id: &str, values: Map<String, Value>, fresh:
 /// The params `rows` show for `fields`, as the effect `id` takes them: Rasterize's preset back to its resolution.
 pub(crate) fn params_of_rows(id: &str, rows: &[Param], fields: &DialogFields) -> Map<String, Value> {
     let mut params = form::json_of(rows, fields);
+    // Drop the slider table's custom row key only for the built-in adjustment dialogs that add it;
+    // plug-ins may declare parameters named `sliders` or `effect`.
+    if vectorcraft_plugins::effect::installed(id).is_none() && rows.iter().any(|r| r.key == super::effect_adjust::SLIDERS_ROW) {
+        params.remove(super::effect_adjust::SLIDERS_ROW);
+    }
     if id == vectorcraft_effects::RASTERIZE {
         super::raster_effects::resolution_of(&mut params);
     }
@@ -401,7 +512,10 @@ fn launch(app: &mut VectorcraftApp, mut open: Open, baseline: Map<String, Value>
         if let Some(index) = open.index {
             record["index"] = json!(index);
         }
-        return super::three_d::open(app, &record);
+        if let Some((_, _, entry_id)) = open.action_studio_entry {
+            record["actionStudioEntry"] = json!(entry_id);
+        }
+        return super::three_d::open(app, &record, open.read);
     }
     let (baseline, shown) = (normalized(app, &id, baseline, fresh), normalized(app, &id, shown, fresh));
     let rows = effect_params(&open.cx, &DialogFields::new());
@@ -409,8 +523,9 @@ fn launch(app: &mut VectorcraftApp, mut open: Open, baseline: Map<String, Value>
     let fields = form::fields_of(&rows, &shown);
 
     let (cx, title) = (open.cx.clone(), heading(&open.cx));
-    // A new effect's dialog opens with the values it was last confirmed with; an edit shows the applied effect's.
-    let remember = if fresh { remember_key(&id) } else { None };
+    // A new effect's dialog opens with the values it was last confirmed with; an edit (or an
+    // Action Studio entry's Effect Settings…) shows the item's own values.
+    let remember = if fresh && open.action_studio_entry.is_none() { remember_key(&id) } else { None };
     // Free Distort's Reset puts the corners back on the box, wherever they were when it opened.
     let reset_to = (id == super::free_distort::FREE_DISTORT)
         .then(|| form::fields_of(&rows, &Map::from_iter([("corners".to_string(), json!(super::free_distort::IDENTITY))])));
@@ -465,6 +580,24 @@ fn finish(app: &mut VectorcraftApp, ctx: &egui::Context, opening: &Arc<()>, resu
         app.effect_dialogs.effect = Some(open);
         return Err(why);
     }
+    if let Err(why) = ReadEffects::check(open.read.as_ref(), app, &open.edit_target) {
+        app.effect_dialogs.effect = Some(open);
+        return Err(why);
+    }
+    if let Some((_, _, entry_id)) = open.action_studio_entry {
+        let rows = effect_params(&open.cx, &result.fields);
+        let mut edited = params_of_rows(&open.cx.id, &rows, &result.fields);
+        let style = take_warp_style(&open.cx.id, &result.fields, &mut edited);
+        if super::effect_params::loads_texture(&open.cx.id) {
+            edited.remove("texturePath");
+        }
+        if let Err(why) = update_action_studio_effect(app, entry_id, &open.cx.id, edited, style) {
+            app.effect_dialogs.effect = Some(open);
+            return Err(why);
+        }
+        open.cancel_preview(app);
+        return Ok(());
+    }
     let (cmd, params) = command(&open, &result.fields);
     // An edit that sends nothing changes nothing and records no step: the preview rolls back.
     if cmd == "effect.setParams" && params.get("warpStyle").is_none() && params["params"].as_object().is_some_and(Map::is_empty) {
@@ -502,6 +635,63 @@ fn finish(app: &mut VectorcraftApp, ctx: &egui::Context, opening: &Arc<()>, resu
             Err(e)
         }
     }
+}
+
+/// What an edit of an applied effect read in the objects it names, kept to tell at OK whether the command would still
+/// edit what the dialog shows. The command finds its effects by position: in the first object by the index, and in each
+/// other object through the first one's, by equal effects for an object's own effects and by equal fills and strokes
+/// for a row's. So an edit of the objects' own effects keeps those lists, and an edit of a row's effects keeps the
+/// fills and strokes with their effects; what the edit does not look at may change.
+#[derive(Clone)]
+pub struct ReadEffects {
+    /// Whether the edit is of a fill's or stroke's effects.
+    rows: bool,
+    /// The appearance of each named object, the one the dialog shows first.
+    objects: Vec<vectorcraft_doc::Shared<vectorcraft_doc::Appearance>>,
+}
+
+impl ReadEffects {
+    /// What the edit `edit_target` names reads now, in the drawing as it shows, which is where the dialog's rows come
+    /// from; `None` when an object is gone.
+    fn of(app: &VectorcraftApp, edit_target: &Value) -> Option<Self> {
+        let doc = &app.session.active()?.doc;
+        let ids = edit_target["ids"].as_array().into_iter().flatten();
+        let objects = ids.map(|id| Some(doc.node(vectorcraft_doc::NodeId(id.as_u64()?))?.appearance.clone())).collect::<Option<_>>()?;
+        Some(Self { rows: edit_target["item"].is_u64(), objects })
+    }
+
+    /// The effect at `index` of the list the edit names in the first object, as it was read.
+    fn effect(&self, edit_target: &Value, index: usize) -> Option<&vectorcraft_doc::Effect> {
+        let item = edit_target["item"].as_u64().and_then(|item| usize::try_from(item).ok());
+        self.objects.first()?.effects_at(item)?.get(index)
+    }
+
+    /// Whether the objects are all in the confirmed drawing with what was read as it was. While a preview runs, the
+    /// drawing on show has the preview's edit, the dialog's own included: the confirmed drawing is the one the
+    /// interaction began with. A preview that another dialog showed when this one read its rows, and that opening
+    /// this one canceled, is a change too.
+    fn unchanged(&self, app: &VectorcraftApp, edit_target: &Value) -> bool {
+        let Some(state) = app.session.active() else { return false };
+        let doc = state.interaction.as_ref().map_or(&state.doc, |interaction| &interaction.doc);
+        let ids = edit_target["ids"].as_array().map_or(&[][..], Vec::as_slice);
+        ids.len() == self.objects.len()
+            && ids.iter().zip(&self.objects).all(|(id, read)| {
+                let now = id.as_u64().and_then(|id| doc.node(vectorcraft_doc::NodeId(id)));
+                now.is_some_and(|now| if self.rows { now.appearance.items == read.items } else { now.appearance.effects == read.effects })
+            })
+    }
+
+    /// Refuses the OK of an edit when what it read has changed: a command from outside the dialog (the control port,
+    /// an agent) removed the effect, changed it, put another one in its place or deleted an object. A new effect's
+    /// dialog read nothing.
+    pub(crate) fn check(read: Option<&Self>, app: &VectorcraftApp, edit_target: &Value) -> Result<(), String> {
+        if read.is_none_or(|read| read.unchanged(app, edit_target)) { Ok(()) } else { Err(changed().into()) }
+    }
+}
+
+/// What a dialog says when the effects it read have changed.
+fn changed() -> &'static str {
+    tl!("The effects of the artwork changed while this dialog was open. Reopen this dialog to continue.")
 }
 
 /// What OK runs: `effect.setParams` on the edited effect, else `effect.apply` of the dialog's
@@ -592,23 +782,23 @@ fn answer(app: &mut VectorcraftApp, mut open: Open) {
         return;
     }
     let choice = result.and_then(|result| result.ok()).map_or(PromptChoice::Cancel, |answer| answer.choice);
-    if choice != PromptChoice::Cancel
-        && let Err(why) = open.check_source(app)
-    {
-        app.status(why);
-        return;
-    }
+    let stored = match open.answered(app, choice) {
+        Ok(stored) => stored,
+        Err(why) => {
+            app.status(why);
+            return;
+        }
+    };
     let id = open.cx.id.clone();
-    let launched = match (choice, open.index) {
-        (PromptChoice::Proceed, Some(k)) => {
-            let applied = app.session.appearance_effect_target(&open.edit_target).map(|(_, effects)| effects.to_vec()).unwrap_or_default();
-            let stored = applied.get(k).map(params_of).unwrap_or_default();
+    let launched = match (choice, stored) {
+        (PromptChoice::Proceed, Some(stored)) => {
             open.item = Some(open.target.clone());
             open.cx.editing = true;
             launch(app, open, stored, Map::new())
         }
         (PromptChoice::Alternate, _) => {
             open.index = None;
+            open.read = None;
             launch(app, open, defaults_of(&id), Map::new())
         }
         _ => return,
@@ -616,6 +806,27 @@ fn answer(app: &mut VectorcraftApp, mut open: Open) {
     if let Err(e) = launched {
         app.status(e);
     }
+}
+
+/// The reason `ui.dialog.confirm` with `params` fails, when it would give the question an answer that opens no dialog
+/// ([`Open::answered`]): the reply would otherwise be a success with no dialog open. The question stays open. Also
+/// the reason when it would confirm a 3D dialog whose effects changed ([`super::three_d::check_confirm`]).
+pub(crate) fn check_confirm(app: &VectorcraftApp, host: &craft::ui::dialog::DialogHost, params: &Value) -> Result<(), String> {
+    use craft::ui::dialog::StackDialog as _;
+    let Ok(id) = craft::automation::dialogs::dialog_id(host, params) else { return Ok(()) };
+    super::three_d::check_confirm(app, id)?;
+    let Some(open) = app.effect_dialogs.effect.as_ref().filter(|open| open.asking && open.id == id) else { return Ok(()) };
+    // The confirm's own `choice` is set on the question before OK, so it is the answer given, not the one stored.
+    let choice = match params.get("choice") {
+        Some(choice) => choice.clone(),
+        None => match host.get_by_id::<StandardPrompt>(id).and_then(|prompt| prompt.json_fields()) {
+            Some(fields) => fields["choice"].clone(),
+            None => return Ok(()),
+        },
+    };
+    // A choice the question does not have is the framework's to refuse.
+    let Ok(choice) = serde_json::from_value::<PromptChoice>(choice) else { return Ok(()) };
+    open.answered(app, choice).map(|_| ())
 }
 
 /// The fields show what the effect stores, also for a value set while the dialog is open: Scribble's 270° angle
@@ -650,6 +861,8 @@ fn drive(app: &mut VectorcraftApp, mut open: Open) {
         app.effect_dialogs.effect = Some(open);
         return;
     };
+    // Nothing previews on an effect that is not the one the dialog read: OK would refuse what the canvas showed.
+    let previewing = previewing && ReadEffects::check(open.read.as_ref(), app, &open.edit_target).is_ok();
     if previewing || open.owns_preview(app) {
         match open.ready_to_edit(app) {
             Ok(true) => {
@@ -744,48 +957,7 @@ mod tests {
     use super::super::effect_params::{DROP_SHADOW, GLASS, RADIAL_BLUR, ROUGH_PASTELS, TEXTURIZER, choices, own_choices};
     use super::*;
 
-    fn app() -> VectorcraftApp {
-        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        app
-    }
-
-    fn rect(app: &mut VectorcraftApp, x: u32) -> u64 {
-        app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap()
-    }
-
-    fn id(app: &VectorcraftApp) -> DialogId {
-        app.effect_dialogs.effect.as_ref().unwrap().id
-    }
-
-    fn set(app: &mut VectorcraftApp, key: &str, value: Value) {
-        let (ctx, id) = (app.ui_ctx.clone().unwrap(), id(app));
-        app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, id, key, value)).unwrap();
-    }
-
-    fn number(app: &mut VectorcraftApp, key: &str) -> Option<f64> {
-        let id = id(app);
-        fields(app, id).number(key)
-    }
-
-    fn ok(app: &mut VectorcraftApp) {
-        let (ctx, id) = (app.ui_ctx.clone().unwrap(), id(app));
-        app.dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, id));
-        super::super::host::pump(app, &ctx);
-    }
-
-    /// The values of the open dialog `id`.
-    fn fields(app: &VectorcraftApp, id: DialogId) -> DialogFields {
-        app.dialogs().unwrap().with(|h| h.get_mut_by_id::<HostedParamDialog>(id).unwrap().fields().clone())
-    }
-
-    fn params(app: &VectorcraftApp, node: u64) -> Value {
-        app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(node)).unwrap().appearance.effects[0].params.clone()
-    }
-
-    fn steps(app: &VectorcraftApp) -> usize {
-        app.session.doc().unwrap().history.undo.len()
-    }
+    include!("../tests/support/dialogs/effect/tests.rs");
 
     #[test]
     fn drop_shadow_opacity_is_a_bounded_percentage() {
@@ -836,86 +1008,26 @@ mod tests {
         assert_eq!(fields(&app, id(&app)).text("style"), Some("gridDots"));
     }
 
-    /// A new Vector Halftone effect opens with the values its last applied OK confirmed, a hidden
-    /// row's included, and OK applies them; Cancel keeps nothing, and editing an applied effect
-    /// shows that effect's own values and keeps nothing either (#11930).
+    /// Reopening Hue/Saturation from a recorded step's whole params (Action Studio's Effect
+    /// Settings… passes those) seeds the dialog with the step's effect values: the step's own
+    /// `effect` and `ids` must not become effect values that `effect.apply` refuses.
     #[test]
-    fn a_new_halftone_effect_opens_with_the_last_applied_values() {
-        let effect = vectorcraft_effects::addons::halftone::HALFTONE;
+    fn open_last_unwraps_a_recorded_step_to_the_effect_values() {
         let mut app = app();
-        rect(&mut app, 10);
-        app.run("effect.dialog", json!({"effect": effect, "item": null})).unwrap();
-        assert_eq!(number(&mut app, "frequency"), Some(20.0), "the first dialog opens at the default");
-        set(&mut app, "frequency", json!(33));
-        set(&mut app, "shape", json!("diamond"));
-        set(&mut app, "color", json!([1.0, 0.0, 0.0]));
-        // Dot Color from Art hides the Color row; its value is still kept.
-        set(&mut app, "fromArt", json!(true));
+        let node = rect(&mut app, 10);
+        app.run("select.set", json!({"ids": [node]})).unwrap();
+        super::open_last(&mut app, "adjust.hueSaturation", json!({"ids": [node], "effect": "adjust.hueSaturation", "params": {"hue": 15.0}}))
+            .unwrap();
+        assert_eq!(number(&mut app, "hue"), Some(15.0), "the dialog opens on the step's values");
+        set(&mut app, "saturation", json!(-10.0));
         ok(&mut app);
-        assert!(app.effect_dialogs.effect.is_none(), "OK applied the effect");
-
-        rect(&mut app, 80);
-        app.run("effect.dialog", json!({"effect": effect, "item": null})).unwrap();
-        let shown = fields(&app, id(&app));
-        assert_eq!((shown.number("frequency"), shown.text("shape"), shown.bool("fromArt")), (Some(33.0), Some("diamond"), Some(true)));
-        set(&mut app, "frequency", json!(50));
-        let (ctx, dialog) = (app.ui_ctx.clone().unwrap(), id(&app));
-        assert!(app.dialogs().unwrap().with(|host| host.cancel_by_id(&ctx, dialog)));
-        super::super::host::pump(&mut app, &ctx);
-
-        let edited = rect(&mut app, 140);
-        app.run("effect.apply", json!({"ids": [edited], "effect": effect, "item": null, "params": {"frequency": 12}})).unwrap();
-        app.run("select.set", json!({"ids": [edited]})).unwrap();
-        app.run("effect.dialog", json!({"effect": effect, "index": 0, "item": null})).unwrap();
-        let shown = fields(&app, id(&app));
-        assert_eq!((shown.number("frequency"), shown.text("shape")), (Some(12.0), Some("circle")), "an edit shows the applied effect's values");
-        set(&mut app, "frequency", json!(14));
-        ok(&mut app);
-        assert_eq!(params(&app, edited)["frequency"].as_f64(), Some(14.0), "OK applied the edit");
-
-        let last = rect(&mut app, 20);
-        app.run("effect.dialog", json!({"effect": effect, "item": null})).unwrap();
-        assert_eq!(number(&mut app, "frequency"), Some(33.0), "Cancel and an edit's OK keep the last applied values");
-        set(&mut app, "fromArt", json!(false));
-        ok(&mut app);
-        let applied = params(&app, last);
-        assert_eq!(
-            (applied["frequency"].as_f64(), applied["shape"].as_str(), applied["color"].as_str()),
-            (Some(33.0), Some("diamond"), Some("#ff0000")),
-            "OK applies the remembered values, the hidden Color included: {applied}"
+        assert!(app.effect_dialogs.effect.is_none(), "OK applies the reopened effect");
+        let stored = params(&app, node);
+        assert_eq!((stored["hue"].as_f64(), stored["saturation"].as_f64()), (Some(15.0), Some(-10.0)));
+        assert!(
+            stored.get("effect").is_none() && stored.get("ids").is_none() && stored.get("params").is_none() && stored.get("sliders").is_none(),
+            "no step or UI-only keys leak into effect params: {stored}"
         );
-    }
-
-    /// A new Vector Halftone effect whose OK fails keeps the values of the last OK that applied,
-    /// the hidden Color included (#11930).
-    #[test]
-    fn a_failed_halftone_ok_keeps_the_last_applied_values() {
-        let effect = vectorcraft_effects::addons::halftone::HALFTONE;
-        let mut app = app();
-        rect(&mut app, 10);
-        app.run("effect.dialog", json!({"effect": effect, "item": null})).unwrap();
-        set(&mut app, "frequency", json!(33));
-        set(&mut app, "color", json!([1.0, 0.0, 0.0]));
-        set(&mut app, "fromArt", json!(true));
-        ok(&mut app);
-        assert!(app.effect_dialogs.effect.is_none(), "OK applied the effect");
-
-        rect(&mut app, 80);
-        app.run("effect.dialog", json!({"effect": effect, "item": null})).unwrap();
-        set(&mut app, "frequency", json!(50));
-        app.run("select.none", json!({})).unwrap();
-        ok(&mut app);
-        assert!(app.effect_dialogs.effect.is_some(), "OK with nothing selected fails and the dialog stays open");
-        let (ctx, dialog) = (app.ui_ctx.clone().unwrap(), id(&app));
-        assert!(app.dialogs().unwrap().with(|host| host.cancel_by_id(&ctx, dialog)));
-        super::super::host::pump(&mut app, &ctx);
-
-        let last = rect(&mut app, 140);
-        app.run("effect.dialog", json!({"effect": effect, "item": null})).unwrap();
-        assert_eq!(number(&mut app, "frequency"), Some(33.0), "the failed OK kept the last applied values");
-        set(&mut app, "fromArt", json!(false));
-        ok(&mut app);
-        assert_eq!(params(&app, last)["color"].as_str(), Some("#ff0000"), "the hidden Color is kept too");
     }
 
     #[test]
@@ -953,21 +1065,6 @@ mod tests {
 
     const CONTROL_ADD_NEW: &str = r#"ui.dialog.set {field: "choice", value: "alternate"}"#;
 
-    #[test]
-    fn effect_dialog_rejects_non_boolean_alignment_before_opening() {
-        for aligned in [json!("true"), json!(1), json!([]), json!({}), Value::Null] {
-            let mut app = app();
-            rect(&mut app, 10);
-            let before = app.session.active().unwrap().doc.clone();
-            let undo = steps(&app);
-            let error = app.run("effect.dialog", json!({"effect": "distort.roughen", "aligned": aligned})).unwrap_err();
-            assert!(error.contains("aligned"), "{error}");
-            assert!(app.effect_dialogs.effect.is_none(), "an invalid request must not open a dialog");
-            assert_eq!(app.session.active().unwrap().doc, before);
-            assert_eq!(steps(&app), undo);
-        }
-    }
-
     /// The requests docs/control-protocol.md gives for the `effectExists` question, sent as an agent sends them:
     /// confirm alone edits the applied effect, and the Add New choice opens a fresh dialog.
     #[test]
@@ -993,176 +1090,6 @@ mod tests {
             assert!(!open.asking);
             assert_eq!(open.cx.editing, editing, "edits the applied effect: {editing}");
         }
-    }
-
-    /// An applied effect's dialog opened on a shared row of a mixed selection (`aligned`) edits
-    /// each object's own copy on OK: the row changed is sent, every other value stays as stored.
-    #[test]
-    fn a_shared_rows_dialog_edits_each_objects_copy() {
-        let mut app = app();
-        let (a, b) = (rect(&mut app, 10), rect(&mut app, 80));
-        for (node, detail) in [(a, 3), (b, 8)] {
-            app.run("effect.apply", json!({"ids": [node], "effect": "distort.roughen", "item": null, "params": {"size": 5, "detail": detail}}))
-                .unwrap();
-        }
-        app.run("select.set", json!({"ids": [a, b]})).unwrap();
-        app.run("effect.dialog", json!({"effect": "distort.roughen", "index": 0, "item": null, "aligned": true})).unwrap();
-        set(&mut app, "size", json!(20));
-        ok(&mut app);
-        let (pa, pb) = (params(&app, a), params(&app, b));
-        assert_eq!((pa["size"].as_f64(), pb["size"].as_f64()), (Some(20.0), Some(20.0)));
-        assert_eq!((pa["detail"].as_f64(), pb["detail"].as_f64()), (Some(3.0), Some(8.0)), "each keeps its untouched value");
-    }
-
-    /// Chooses `effect` as the Effect menu does, with nothing but the effect's ID, and answers Edit to the question.
-    fn edit_from_the_menu(app: &mut VectorcraftApp, effect: &str) {
-        assert_eq!(app.run("effect.dialog", json!({"effect": effect})).unwrap(), json!({"pending": "effectExists"}));
-        let (ctx, question) = (app.ui_ctx.clone().unwrap(), id(app));
-        app.dialogs().unwrap().with(|h| {
-            h.set_json_field(&ctx, question, "choice", json!("proceed")).unwrap();
-            assert!(h.confirm_by_id(&ctx, question));
-        });
-        effect_frame(app);
-    }
-
-    /// The effects of `node`: its own, or those of its fill or stroke `item`.
-    fn effects_of(app: &VectorcraftApp, node: u64, item: Option<usize>) -> Vec<vectorcraft_doc::Effect> {
-        app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(node)).unwrap().appearance.effects_at(item).unwrap().clone()
-    }
-
-    /// Edit, answered to an effect chosen again from the Effect menu with several objects selected, changes the effect
-    /// the dialog shows, the backmost object's, and the same effect of another object, which keeps the settings the
-    /// dialog did not change. An object that has another effect at that index keeps it.
-    #[test]
-    fn edit_from_the_effect_menu_leaves_another_objects_other_effect_alone() {
-        let mut app = app();
-        let [back, middle, front] = [10, 80, 140].map(|x| rect(&mut app, x));
-        for (node, effect, params) in [
-            (back, "distort.roughen", json!({"size": 5, "detail": 3})),
-            (middle, "distort.zigZag", json!({"size": 7})),
-            (front, "distort.roughen", json!({"size": 6, "detail": 8})),
-        ] {
-            app.run("effect.apply", json!({"ids": [node], "effect": effect, "item": null, "params": params})).unwrap();
-        }
-        app.run("select.set", json!({"ids": [front, middle, back]})).unwrap();
-        let (zig_zag, details) = (params(&app, middle), [back, front].map(|node| params(&app, node)["detail"].clone()));
-        edit_from_the_menu(&mut app, "distort.roughen");
-        assert_eq!(number(&mut app, "detail"), details[0].as_f64(), "the dialog shows the backmost object's Roughen");
-        set(&mut app, "size", json!(20));
-        ok(&mut app);
-        let (b, f) = (params(&app, back), params(&app, front));
-        assert_eq!((b["size"].as_f64(), f["size"].as_f64()), (Some(20.0), Some(20.0)), "both Roughens take the size");
-        assert_eq!([b["detail"].clone(), f["detail"].clone()], details, "each keeps the setting the dialog did not change");
-        assert_eq!(params(&app, middle), zig_zag, "a Zig Zag is not the Roughen the dialog showed");
-    }
-
-    /// An effect of a fill, looked for by naming the fill and no `index`, is edited like one found in the active row:
-    /// in the same fill of an object where that fill has another colour, and not where it has another effect.
-    #[test]
-    fn edit_of_an_effect_found_in_a_named_row_leaves_another_objects_other_effect_alone() {
-        let radius = |app: &VectorcraftApp, node: u64| effects_of(app, node, Some(0))[0].params["radius"].as_f64();
-        let mut app = app();
-        let [back, recoloured, front] = [10, 80, 140].map(|x| rect(&mut app, x));
-        app.run("paint.setFill", json!({"ids": [recoloured], "color": "#336699"})).unwrap();
-        app.run("effect.apply", json!({"ids": [back], "effect": "blur.gaussian", "item": 0})).unwrap();
-        app.run("effect.apply", json!({"ids": [recoloured], "effect": "blur.gaussian", "item": 0, "params": {"radius": 8}})).unwrap();
-        app.run("effect.apply", json!({"ids": [front], "effect": "stylize.feather", "item": 0, "params": {"radius": 3}})).unwrap();
-        app.run("select.set", json!({"ids": [front, recoloured, back]})).unwrap();
-        let feather = effects_of(&app, front, Some(0));
-        assert_eq!(app.run("effect.dialog", json!({"effect": "blur.gaussian", "item": 0})).unwrap(), json!({"pending": "effectExists"}));
-        let (ctx, question) = (app.ui_ctx.clone().unwrap(), id(&app));
-        app.dialogs().unwrap().with(|h| assert!(h.confirm_by_id(&ctx, question)));
-        effect_frame(&mut app);
-        set(&mut app, "radius", json!(12));
-        ok(&mut app);
-        assert_eq!((radius(&app, back), radius(&app, recoloured)), (Some(12.0), Some(12.0)), "the fill in another colour has the Blur too");
-        assert_eq!(effects_of(&app, front, Some(0)), feather, "a Feather is not the Gaussian Blur the dialog showed");
-    }
-
-    /// A caller that asks for `aligned` itself and names a row gets what it asked for: the row of the first selected
-    /// object and the rows equal to it. The same fill in another colour is not that row, and its effect stays.
-    #[test]
-    fn an_aligned_dialog_for_a_named_row_leaves_an_unequal_row_alone() {
-        let mut app = app();
-        let [recoloured, first] = [10, 80].map(|x| rect(&mut app, x));
-        app.run("paint.setFill", json!({"ids": [recoloured], "color": "#336699"})).unwrap();
-        app.run("effect.apply", json!({"ids": [first], "effect": "blur.gaussian", "item": 0})).unwrap();
-        app.run("effect.apply", json!({"ids": [recoloured], "effect": "blur.gaussian", "item": 0, "params": {"radius": 8}})).unwrap();
-        app.run("select.set", json!({"ids": [first, recoloured]})).unwrap();
-        let (edited, other) = (effects_of(&app, first, Some(0)), effects_of(&app, recoloured, Some(0)));
-        let asked = app.run("effect.dialog", json!({"effect": "blur.gaussian", "item": 0, "aligned": true})).unwrap();
-        assert_eq!(asked, json!({"pending": "effectExists"}));
-        let (ctx, question) = (app.ui_ctx.clone().unwrap(), id(&app));
-        app.dialogs().unwrap().with(|h| assert!(h.confirm_by_id(&ctx, question)));
-        effect_frame(&mut app);
-        set(&mut app, "radius", json!(12));
-        ok(&mut app);
-        assert_ne!(effects_of(&app, first, Some(0)), edited);
-        assert_eq!(effects_of(&app, recoloured, Some(0)), other, "a fill in another colour is not the row that was named");
-    }
-
-    /// Warp Options, opened from the Effect menu or for a named row, edits the Warp each object has at the index of
-    /// the one it found, whatever its style, and not another effect that an object has there.
-    #[test]
-    fn warp_options_from_the_effect_menu_leaves_another_objects_other_effect_alone() {
-        for item in [None, Some(0)] {
-            let bend = |app: &VectorcraftApp, node: u64| effects_of(app, node, item)[0].params.get("bend").cloned();
-            let mut app = app();
-            let [back, middle, front] = [10, 80, 140].map(|x| rect(&mut app, x));
-            for (node, effect) in [(back, "warp.arc"), (middle, "stylize.feather"), (front, "warp.flag")] {
-                app.run("effect.apply", json!({"ids": [node], "effect": effect, "item": item})).unwrap();
-            }
-            app.run("select.set", json!({"ids": [front, middle, back]})).unwrap();
-            let (feather, before) = (effects_of(&app, middle, item), bend(&app, back));
-            let mut p = json!({"effect": "warp.arc"});
-            if let Some(item) = item {
-                p["item"] = json!(item);
-            }
-            assert_eq!(app.run("effect.dialog", p).unwrap(), json!({"pending": "effectExists"}), "item {item:?}");
-            let (ctx, question) = (app.ui_ctx.clone().unwrap(), id(&app));
-            app.dialogs().unwrap().with(|h| assert!(h.confirm_by_id(&ctx, question)));
-            effect_frame(&mut app);
-            set(&mut app, "bend", json!(25));
-            ok(&mut app);
-            assert_ne!(bend(&app, back), before, "item {item:?}: the Arc is edited");
-            assert_eq!(bend(&app, front), bend(&app, back), "item {item:?}: a Flag is a Warp too");
-            assert_eq!(effects_of(&app, middle, item), feather, "item {item:?}: a Feather takes no Bend");
-        }
-    }
-
-    /// A 3D effect has a dialog of its own, which is handed the same target: Edit from the Effect menu changes the
-    /// Extrude the dialog shows and the same Extrude of another object, wherever it is in that object's list, and not
-    /// another effect that an object has at the index of the one shown.
-    #[test]
-    fn edit_of_a_3d_effect_from_the_effect_menu_leaves_another_objects_other_effect_alone() {
-        use craft::ui::dialog::StackDialog as _;
-
-        let extrude = vectorcraft_effects::EXTRUDE;
-        let angle = |app: &VectorcraftApp, node: u64, index: usize| effects_of(app, node, None)[index].params["rotationX"].as_f64();
-        let mut app = app();
-        let [back, middle, front] = [10, 80, 140].map(|x| rect(&mut app, x));
-        // The Extrude is first in the back object's list and second in the front object's.
-        for (node, effect, params) in [
-            (back, extrude, json!({"rotationX": 12})),
-            (middle, "distort.zigZag", json!({"size": 7})),
-            (front, "distort.zigZag", json!({"size": 9})),
-            (front, extrude, json!({"rotationX": 12})),
-        ] {
-            app.run("effect.apply", json!({"ids": [node], "effect": effect, "item": null, "params": params})).unwrap();
-        }
-        app.run("select.set", json!({"ids": [front, middle, back]})).unwrap();
-        let (zig_zags, was) = ([middle, front].map(|node| effects_of(&app, node, None)[0].clone()), angle(&app, front, 1));
-        edit_from_the_menu(&mut app, extrude);
-        let ctx = app.ui_ctx.clone().unwrap();
-        let turned = super::super::three_d::with_fields(&mut app, |d| (d.id(), d.set_json_field(&ctx, "rotationX", json!(25))));
-        let (dialog, Ok(())) = turned.expect("Edit opens the 3D dialog") else { panic!("the 3D dialog refused the angle") };
-        // The 3D dialog holds its OK until the next frame, which runs it.
-        app.dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, dialog));
-        effect_frame(&mut app);
-        assert!(app.three_d_dialog.is_none(), "OK was not refused");
-        assert_ne!(angle(&app, front, 1), was, "the other object's Extrude is edited");
-        assert_eq!(angle(&app, front, 1), angle(&app, back, 0), "to the angle of the Extrude the dialog showed");
-        assert_eq!([middle, front].map(|node| effects_of(&app, node, None)[0].clone()), zig_zags, "a Zig Zag is not that Extrude");
     }
 
     /// Zig Zag's Ridges per segment is a plain count and Roughen's Detail a count per inch: neither row shows a
@@ -1323,92 +1250,6 @@ mod tests {
         }
     }
 
-    /// A Pathfinder effect opens with its own Pathfinder Options (or, saved without them, the
-    /// values it evaluates with); OK with nothing changed records no step, a change one step.
-    #[test]
-    fn a_pathfinder_effect_opens_pathfinder_options_with_its_own_values() {
-        let mut app = app();
-        rect(&mut app, 10);
-        rect(&mut app, 40);
-        app.run("select.all", json!({})).unwrap();
-        app.run("effect.apply", json!({"effect": "pathfinder.add", "params": {"precision": 0.5}})).unwrap();
-        let g = app.session.doc().unwrap().selection.objects[0];
-        let open = |app: &mut VectorcraftApp| app.run("effect.dialog", json!({"effect": "pathfinder.add", "index": 0, "item": null})).unwrap();
-        open(&mut app);
-        let dialog = id(&app);
-        let values = fields(&app, dialog);
-        assert!(values.contains("removeRedundantPoints") && values.contains("removeUnpainted"));
-        assert_eq!(values.number("precision"), Some(0.5));
-        let before = steps(&app);
-        ok(&mut app);
-        assert_eq!(steps(&app), before, "OK with nothing changed records no step");
-        open(&mut app);
-        set(&mut app, "removeRedundantPoints", json!(true));
-        ok(&mut app);
-        assert_eq!(steps(&app), before + 1, "one step");
-        assert_eq!(app.session.doc().unwrap().doc.node(g).unwrap().appearance.effects[0].params["removeRedundantPoints"], json!(true));
-        // Saved without options, it opens with the values it evaluates with.
-        app.session
-            .edit("t", |d, _| {
-                d.node_mut(g).unwrap().appearance.effects[0].params = json!({});
-                Ok(())
-            })
-            .unwrap();
-        open(&mut app);
-        let dialog = id(&app);
-        let values = fields(&app, dialog);
-        assert_eq!(
-            (values.number("precision"), values.bool("removeRedundantPoints"), values.bool("removeUnpainted")),
-            (Some(0.01), Some(false), Some(false))
-        );
-        // A new Soft Mix takes the panel's options and shows Mixing Rate beside them.
-        app.run("object.pathfinder.options", json!({"removeUnpainted": true})).unwrap();
-        app.run("effect.dialog", json!({"effect": "pathfinder.softMix"})).unwrap();
-        let dialog = id(&app);
-        let values = fields(&app, dialog);
-        assert!(values.contains("mixingRate") || values.contains("rate"), "Mixing Rate beside the options");
-        assert_eq!(values.bool("removeUnpainted"), Some(true));
-    }
-
-    /// A Pathfinder effect whose precision Scale Strokes & Effects took past the range opens at
-    /// the bound it evaluates at. OK with nothing changed or another option changed keeps the
-    /// stored precision, and a precision that differs from the opened one replaces it; typing the
-    /// bound itself is the opened value, so the stored one stays.
-    #[test]
-    fn a_pathfinder_precision_scaled_past_its_range_opens_at_the_bound_and_ok_keeps_it() {
-        let mut app = app();
-        rect(&mut app, 10);
-        rect(&mut app, 40);
-        app.run("select.all", json!({})).unwrap();
-        app.run("effect.apply", json!({"effect": "pathfinder.add", "params": {"precision": 8}})).unwrap();
-        let g = app.session.doc().unwrap().selection.objects[0];
-        app.run("object.scale", json!({"sx": 200, "strokes": true})).unwrap();
-        let stored = |app: &VectorcraftApp| app.session.doc().unwrap().doc.node(g).unwrap().appearance.effects[0].params.clone();
-        assert_eq!(stored(&app)["precision"].as_f64(), Some(16.0));
-        let open = |app: &mut VectorcraftApp| {
-            app.run("effect.dialog", json!({"effect": "pathfinder.add", "index": 0, "item": null})).unwrap();
-            assert_eq!(number(app, "precision"), Some(10.0));
-        };
-        open(&mut app);
-        let before = steps(&app);
-        ok(&mut app);
-        assert_eq!((steps(&app), stored(&app)["precision"].as_f64()), (before, Some(16.0)), "OK with nothing changed");
-        open(&mut app);
-        set(&mut app, "removeRedundantPoints", json!(true));
-        ok(&mut app);
-        assert_eq!((stored(&app)["precision"].as_f64(), &stored(&app)["removeRedundantPoints"]), (Some(16.0), &json!(true)));
-        open(&mut app);
-        set(&mut app, "precision", json!(2.5));
-        ok(&mut app);
-        assert_eq!(stored(&app)["precision"].as_f64(), Some(2.5));
-        app.run("object.scale", json!({"sx": 800, "strokes": true})).unwrap();
-        assert_eq!(stored(&app)["precision"].as_f64(), Some(20.0));
-        open(&mut app);
-        set(&mut app, "precision", json!(10.0));
-        ok(&mut app);
-        assert_eq!(stored(&app)["precision"].as_f64(), Some(20.0), "the bound typed is the opened value, which is not sent");
-    }
-
     /// A Radial Blur whose saved Blur Center lies outside the object's bounds opens with the
     /// center at the nearest edge. OK with nothing changed sends no center, so the stored value is
     /// neither refused nor rewritten; a typed center replaces it.
@@ -1437,17 +1278,6 @@ mod tests {
         set(&mut app, "centerX", json!(0.5));
         ok(&mut app);
         assert_eq!(params(&app, node)["centerX"].as_f64(), Some(0.5));
-    }
-
-    fn standalone_effect_source(app: &mut VectorcraftApp) {
-        app.run("effect.dialog", json!({"effect": "distort.roughen"})).unwrap();
-        set(app, "size", json!(16.0));
-        set(app, "preview", json!(true));
-    }
-
-    fn effect_frame(app: &mut VectorcraftApp) {
-        let ctx = app.ui_ctx.clone().unwrap();
-        super::super::host::pump(app, &ctx);
     }
 
     #[test]
@@ -1492,43 +1322,6 @@ mod tests {
         assert_eq!(steps(&app), undo + 1);
         app.run("document.activate", json!({"index": 0})).unwrap();
         assert!(app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(first)).unwrap().appearance.effects.is_empty());
-    }
-
-    #[test]
-    fn standalone_effect_preview_stays_with_the_opening_drawing() {
-        let mut app = app();
-        let original = rect(&mut app, 10);
-        standalone_effect_source(&mut app);
-        effect_frame(&mut app);
-        assert_eq!(params(&app, original)["size"], 16.0);
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        rect(&mut app, 80);
-        let other = app.session.active().unwrap().doc.clone();
-        effect_frame(&mut app);
-        assert!(app.session.active().unwrap().doc == other, "effect preview reached the other drawing");
-        assert!(!app.session.in_interaction());
-        app.run("document.activate", json!({"index": 0})).unwrap();
-        effect_frame(&mut app);
-        assert_eq!(params(&app, original)["size"], 16.0, "preview resumes on the opening drawing");
-    }
-
-    #[test]
-    fn standalone_effect_ok_can_be_retried_on_the_opening_drawing() {
-        let mut app = app();
-        let original = rect(&mut app, 10);
-        standalone_effect_source(&mut app);
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        rect(&mut app, 80);
-        let before = app.session.active().unwrap().doc.clone();
-        let history = steps(&app);
-        ok(&mut app);
-        assert!(app.session.active().unwrap().doc == before, "effect OK reached the other drawing");
-        assert_eq!(steps(&app), history);
-        app.run("document.activate", json!({"index": 0})).unwrap();
-        let history = steps(&app);
-        ok(&mut app);
-        assert_eq!(params(&app, original)["size"], 16.0);
-        assert_eq!(steps(&app), history + 1);
     }
 
     #[test]
@@ -1591,104 +1384,102 @@ mod tests {
         }
     }
 
+    /// A dialog that edits several objects read an effect in each of them. One of those replaced, in an object other
+    /// than the one the dialog shows, refuses OK too: the command names the index, and would write the changed row into
+    /// the Zig Zag there.
     #[test]
-    fn standalone_effect_cancel_preserves_the_other_drawings_edit() {
+    fn ok_leaves_a_replacement_in_another_of_the_dialogs_objects_alone() {
         let mut app = app();
-        rect(&mut app, 10);
-        standalone_effect_source(&mut app);
-        effect_frame(&mut app);
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        rect(&mut app, 80);
-        app.session.begin_interaction("Other drawing's edit").unwrap();
-        app.session.preview("paint.setFill", &json!({"color": "#00aa00"})).unwrap();
-        let before = app.session.active().unwrap().doc.clone();
-        let (ctx, id) = (app.ui_ctx.clone().unwrap(), id(&app));
-        assert!(app.dialogs().unwrap().with(|host| host.cancel_by_id(&ctx, id)));
-        effect_frame(&mut app);
-        assert!(app.session.in_interaction(), "effect Cancel ended the other drawing's edit");
-        assert!(app.session.active().unwrap().doc == before);
+        let (a, b) = (rect(&mut app, 10), rect(&mut app, 80));
+        for node in [a, b] {
+            app.run("effect.apply", json!({"ids": [node], "effect": "distort.roughen", "item": null, "params": {"size": 5, "detail": 3}})).unwrap();
+        }
+        app.run("select.set", json!({"ids": [a, b]})).unwrap();
+        app.run("effect.dialog", json!({"effect": "distort.roughen", "index": 0, "item": null})).unwrap();
+        let shown = app.effect_dialogs.effect.as_ref().unwrap().edit_target["ids"][0].as_u64().unwrap();
+        let other = if shown == a { b } else { a };
+        replace_first_effect(&mut app, other, "distort.zigZag", json!({"size": 7}));
+        let before = [a, b].map(|node| effects_of(&app, node, None));
+        set(&mut app, "size", json!(20));
+        ok(&mut app);
+        assert_eq!([a, b].map(|node| effects_of(&app, node, None)), before, "OK edited an object after another one's effect was replaced");
+        assert!(asks_to_reopen(&app), "{}", app.ui.status);
     }
 
+    /// The control port's confirm of that question does not reply success with no dialog open: it fails with the
+    /// sentence, alone or as a set's `action`, and the question stays open for Add New, which reads no applied effect.
     #[test]
-    fn standalone_effect_cancel_preserves_a_replaced_preview_in_the_same_drawing() {
-        let mut app = app();
-        rect(&mut app, 10);
-        standalone_effect_source(&mut app);
-        effect_frame(&mut app);
-        app.session.preview("paint.setFill", &json!({"color": "#00aa00"})).unwrap();
-        let before = app.session.active().unwrap().doc.clone();
-        let (ctx, id) = (app.ui_ctx.clone().unwrap(), id(&app));
-        assert!(app.dialogs().unwrap().with(|host| host.cancel_by_id(&ctx, id)));
-        effect_frame(&mut app);
-        assert!(app.session.in_interaction(), "effect Cancel ended a different preview on the same interaction");
-        assert!(app.session.active().unwrap().doc == before);
+    fn a_control_confirm_of_edit_after_the_effect_was_replaced_fails_and_keeps_the_question() {
+        for request in [("ui.dialog.confirm", json!({})), ("ui.dialog.set", json!({"field": "choice", "value": "proceed", "action": "confirm"}))] {
+            let mut app = app();
+            let node = roughened(&mut app);
+            assert_eq!(app.run("effect.dialog", json!({"effect": "distort.roughen"})).unwrap(), json!({"pending": "effectExists"}));
+            replace_first_effect(&mut app, node, "distort.zigZag", json!({"size": 7}));
+            let (method, params) = request;
+            let r = crate::testing::control_reply(&mut app, method, params);
+            assert!(r["ok"] == false && r["error"].as_str().is_some_and(|e| e.contains("Reopen this dialog")), "{method}: {r}");
+            effect_frame(&mut app);
+            assert!(app.effect_dialogs.effect.as_ref().is_some_and(|open| open.asking), "{method}: the question closed");
+            let add = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": "choice", "value": "alternate", "action": "confirm"}));
+            assert_eq!(add["ok"], true, "{method}: {add}");
+            effect_frame(&mut app);
+            assert!(app.effect_dialogs.effect.as_ref().is_some_and(|open| !open.asking && !open.cx.editing), "{method}: Add New opened no dialog");
+        }
     }
 
+    /// A confirm that names its `choice` is checked on that answer, not on the one the question holds: Add New over a
+    /// held Edit opens a fresh dialog on a changed effect, and Edit over a held Add New fails and keeps the question.
     #[test]
-    fn standalone_effect_replacement_keeps_its_own_preview() {
-        let mut app = app();
-        let node = rect(&mut app, 10);
-        standalone_effect_source(&mut app);
-        effect_frame(&mut app);
-        app.run("effect.dialog", json!({"effect": "distort.zigZag"})).unwrap();
-        set(&mut app, "size", json!(12.0));
-        set(&mut app, "preview", json!(true));
-        effect_frame(&mut app);
-        assert!(app.effect_dialogs.effect.is_some(), "a replaced dialog's Cancel removed the new opening");
-        assert_eq!(params(&app, node)["size"], 12.0);
-        ok(&mut app);
-        assert_eq!(params(&app, node)["size"], 12.0);
+    fn a_control_confirm_is_checked_on_the_choice_it_names_and_not_the_one_the_question_holds() {
+        for (held, named, opens) in [("proceed", "alternate", true), ("alternate", "proceed", false)] {
+            let at = format!("{named} over a held {held}");
+            let mut app = app();
+            let node = roughened(&mut app);
+            assert_eq!(app.run("effect.dialog", json!({"effect": "distort.roughen"})).unwrap(), json!({"pending": "effectExists"}));
+            replace_first_effect(&mut app, node, "distort.zigZag", json!({"size": 7}));
+            let set = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": "choice", "value": held}));
+            assert_eq!(set["ok"], true, "{at}: {set}");
+            let r = crate::testing::control_reply(&mut app, "ui.dialog.confirm", json!({"choice": named}));
+            effect_frame(&mut app);
+            let open = app.effect_dialogs.effect.as_ref();
+            if opens {
+                assert_eq!(r["ok"], true, "{at}: {r}");
+                assert!(open.is_some_and(|open| !open.asking && !open.cx.editing), "{at}: Add New opened no dialog");
+            } else {
+                assert!(r["ok"] == false && r["error"].as_str().is_some_and(|e| e.contains("Reopen this dialog")), "{at}: {r}");
+                assert!(open.is_some_and(|open| open.asking), "{at}: the question closed");
+            }
+        }
     }
 
+    /// Neither answer of the question opens a dialog once the drawing was reverted, even to the same effects, or is not
+    /// the active one: the control port's confirm fails with the reason the answer would show, and not with a success
+    /// or with the changed effects' sentence.
     #[test]
-    fn a_new_graphics_context_rolls_back_the_old_effect_preview_and_keeps_the_new_opening() {
-        let mut app = app();
-        let node = rect(&mut app, 10);
-        standalone_effect_source(&mut app);
-        effect_frame(&mut app);
-        assert_eq!(params(&app, node)["size"], 16.0);
-        let history = steps(&app);
-
-        app.adopt_context(&crate::testing::ui_context());
-        effect_frame(&mut app);
-        assert!(!app.session.in_interaction(), "the old context's effect preview is still running");
-        assert!(app.effect_dialogs.effect.is_none());
-        assert!(app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(node)).unwrap().appearance.effects.is_empty());
-
-        standalone_effect_source(&mut app);
-        effect_frame(&mut app);
-        assert!(app.effect_dialogs.effect.is_some(), "the old opening's Cancel removed the new opening");
-        ok(&mut app);
-        assert_eq!(params(&app, node)["size"], 16.0);
-        assert_eq!(steps(&app), history + 1);
-    }
-
-    #[test]
-    fn standalone_effect_ok_cannot_change_the_reloaded_drawing() {
-        let mut app = app();
-        app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
-        app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
-        let folder = vectorcraft_testkit::TempDir::new("effect-opening-revert");
-        let path = folder.join("drawing.vectorcraft");
-        let original = rect(&mut app, 10);
-        app.run("file.saveAs", json!({"path": path})).unwrap();
-        rect(&mut app, 80);
-        app.run("select.set", json!({"ids": [original]})).unwrap();
-        let source = app.session.active().unwrap();
-        let (uid, generation) = (source.uid, source.reverts);
-        standalone_effect_source(&mut app);
-        app.run("file.revert", json!({"confirmed": true})).unwrap();
-        let reloaded = app.session.active().unwrap();
-        assert_eq!(reloaded.uid, uid);
-        assert_ne!(reloaded.reverts, generation);
-        app.run("select.set", json!({"ids": [original]})).unwrap();
-        let before = app.session.active().unwrap().doc.clone();
-        let history = steps(&app);
-        ok(&mut app);
-        assert!(app.session.active().unwrap().doc == before, "effect OK reached the reloaded drawing");
-        assert_eq!(steps(&app), history);
-        standalone_effect_source(&mut app);
-        ok(&mut app);
-        assert_eq!(params(&app, original)["size"], 16.0, "a fresh opening applies to the restored drawing");
+    fn a_control_confirm_of_the_question_fails_after_a_revert_or_in_another_drawing() {
+        for (revert, choice) in [(true, "proceed"), (true, "alternate"), (false, "proceed"), (false, "alternate")] {
+            let at = format!("revert {revert}, {choice}");
+            let mut app = app();
+            app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+            app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+            let folder = vectorcraft_testkit::TempDir::new("effect-question-source");
+            let node = roughened(&mut app);
+            app.run("file.saveAs", json!({"path": folder.join("drawing.vectorcraft")})).unwrap();
+            rect(&mut app, 80);
+            app.run("select.set", json!({"ids": [node]})).unwrap();
+            assert_eq!(app.run("effect.dialog", json!({"effect": "distort.roughen"})).unwrap(), json!({"pending": "effectExists"}));
+            let reason = if revert {
+                app.run("file.revert", json!({"confirmed": true})).unwrap();
+                app.run("select.set", json!({"ids": [node]})).unwrap();
+                "The document was reverted"
+            } else {
+                app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+                "Return to the original drawing"
+            };
+            let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": "choice", "value": choice, "action": "confirm"}));
+            assert!(r["ok"] == false && r["error"].as_str().is_some_and(|e| e.contains(reason)), "{at}: {r}");
+            effect_frame(&mut app);
+            assert!(app.effect_dialogs.effect.as_ref().is_some_and(|open| open.asking), "{at}: the question closed");
+        }
     }
 }

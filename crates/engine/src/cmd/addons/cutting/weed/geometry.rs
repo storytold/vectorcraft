@@ -122,7 +122,7 @@ impl<'a> Reader<'a> {
             NodeKind::PlacedDocument(p) => {
                 // The art of the file it shows; a file that can't be read shows its preview in its
                 // box, which may be rotated.
-                if vectorcraft_doc::placed_document::read_cached(p).is_none() {
+                if p.art_read(Some(self.doc)).0.is_none() {
                     return self.polygon(&p.corners());
                 }
                 let art = vectorcraft_render::effects::expand_live_deep(Some(self.doc), n);
@@ -341,7 +341,7 @@ fn intersected(a: &[(f64, f64)], b: &[(f64, f64)]) -> Vec<(f64, f64)> {
 /// line counts as past it.
 fn crosses(a: Point, b: Point, vertical: bool, c: f64) -> Option<(f64, i32)> {
     let ((u0, v0), (u1, v1)) = (uv(a, vertical), uv(b, vertical));
-    ((v0 <= c && v1 > c) || (v1 <= c && v0 > c)).then(|| (u0 + (c - v0) * (u1 - u0) / (v1 - v0), if v1 > v0 { 1 } else { -1 }))
+    ((v0 <= c && v1 > c) || (v1 <= c && v0 > c)).then_some((u0 + (c - v0) * (u1 - u0) / (v1 - v0), if v1 > v0 { 1 } else { -1 }))
 }
 
 /// The stretches inside an area filled by `rule`, from where its outlines cross a line, sorted

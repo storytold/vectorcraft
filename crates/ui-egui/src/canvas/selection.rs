@@ -41,8 +41,6 @@ use super::{BodyKind, VectorcraftApp, Win};
 const ANCHOR_AT_DEFAULT_SIZE: f32 = 5.0;
 /// How many points smaller the anchor squares are under a tool that does not edit anchors, such as the Selection tool.
 const SELECTING_ANCHOR_SHRINK: f32 = 1.0;
-/// The default of Selection & Anchor Display › Size.
-const DEFAULT_SIZE: u32 = 3;
 /// How many points bigger than the other selected anchors the key anchor's square is drawn.
 const KEY_ANCHOR_GROW: f32 = 2.0;
 /// The gap between the key anchor's square and the frame drawn around it.
@@ -132,9 +130,10 @@ pub(super) fn outline_revision(paths: &[BezPath], key: Option<&BezPath>, extra: 
     hasher.finish()
 }
 
-/// The Path Options the anchors layer draws with under `tool`: Selection & Anchor Display › Size (1–7, one point per
-/// step) and Handles. Anchors are [`SELECTING_ANCHOR_SHRINK`] smaller under a tool that does not edit anchors. One
-/// builder, so every overlay reads the preference the same way.
+/// The Path Options the anchors layer draws with under `tool`: Selection & Anchor Display › Size (1–7: 1.5 pt per step
+/// below the default Size 3 so Size 1 reaches 2.0 pt, and 1.0 pt per step above up to 9.0 pt) and Handles. Anchors are
+/// [`SELECTING_ANCHOR_SHRINK`] smaller under a tool that does not edit anchors. One builder, so every overlay reads
+/// the preference the same way.
 #[allow(clippy::field_reassign_with_default)] // `PathOptionsSettings` is non-exhaustive: no struct literal outside its crate
 pub(super) fn path_options(prefs: &Prefs, tool: &str) -> PathOptionsSettings {
     let mut options = PathOptionsSettings::default();
@@ -149,15 +148,16 @@ pub(super) fn path_options(prefs: &Prefs, tool: &str) -> PathOptionsSettings {
 }
 
 /// The side of the bounding box's corner and side handles: `theme_side` (the theme's `size.handle.md`) at the default
-/// Size, one point bigger or smaller per step of Selection & Anchor Display › Size, as the anchors grow. The tools take
-/// a press on the handles at the same side ([`vectorcraft_tools::box_handle_side`]).
+/// Size, stepped by [`vectorcraft_tools::anchor_size_delta`] for Selection & Anchor Display › Size, as the anchors grow.
+/// The tools take a press on the handles at the same side ([`vectorcraft_tools::box_handle_side`]).
 pub(super) fn box_handle_side(prefs: &Prefs, theme_side: f32) -> f32 {
     vectorcraft_tools::box_handle_side(f64::from(theme_side), prefs.anchor_size) as f32
 }
 
-/// Points bigger (or smaller) than the default size, per step of Size.
+/// Points bigger (or smaller) than the default size (Size 3 = 5.0 pt): steps down by 1.5 pt for Sizes 1–2
+/// (`2.0 pt` and `3.5 pt`) and up by 1.0 pt for Sizes 4–7 (`6.0–9.0 pt`).
 fn grow(prefs: &Prefs) -> f32 {
-    prefs.anchor_size.clamp(1, 7) as f32 - DEFAULT_SIZE as f32
+    vectorcraft_tools::anchor_size_delta(prefs.anchor_size) as f32
 }
 
 /// An ordinary symbol instance in a visible layer or group whose artwork is outlined.
@@ -217,26 +217,26 @@ fn registration_shapes(center: egui::Pos2, arm: f32, color: Color32) -> [Shape; 
     [vec2(arm, 0.0), vec2(0.0, arm)].map(|arm| Shape::line_segment([center - arm, center + arm], stroke))
 }
 
-/// The small registration marks in Outline view also show when selection edges are hidden. Keep the
-/// document positions between frames, separately for Preview and Outline, as the other document memos do.
-pub(super) fn show_outline_registrations(app: &VectorcraftApp, ui: &egui::Ui, space: &CanvasSpace) {
-    let Some(st) = app.session.active() else { return };
+/// The small registration marks of window `win`'s document in Outline view also show when selection edges are hidden.
+/// Keep the document positions between frames, separately for Preview and Outline, as the other document memos do.
+pub(super) fn show_outline_registrations(app: &VectorcraftApp, ui: &egui::Ui, space: &CanvasSpace, win: Win) {
+    let (Some(st), Some(shown)) = (app.session.documents().get(win.0), crate::doc_windows::view(app, win)) else { return };
     if st.doc.symbols.is_empty()
-        || super::revolve_editing(app)
+        || (super::shows_current(app, win) && super::revolve_editing(app))
         || st.isolation.is_some()
         || st.doc.pattern_edit.is_some()
         || st.doc.symbol_edit.is_some()
         || st.doc.mask_edit.is_some()
         || app.ui.screen_mode == 3
         || app.ui.view.trim_view
-        || hidden(app)
+        || hidden(app, st)
     {
         return;
     }
     thread_local! {
         static MARKS: std::cell::RefCell<[Memo<Document, Vec<OutlineRegistration>>; 2]> = Default::default();
     }
-    let outline = app.outline_view();
+    let outline = shown.outline;
     let marks = MARKS.with(|memo| memo.borrow_mut()[usize::from(outline)].get(&st.doc, st.revision, || outline_registrations(&st.doc, outline)));
     let painter = ui.painter().with_clip_rect(space.view.rect);
     let near = space.view.rect.expand(3.0);
@@ -250,9 +250,10 @@ pub(super) fn show_outline_registrations(app: &VectorcraftApp, ui: &egui::Ui, sp
     }
 }
 
-/// The mark rules do not apply: Halftone Preview selects its dots, whose marks would hide the art.
-fn hidden(app: &VectorcraftApp) -> bool {
-    crate::dialogs::halftone::previewing(app)
+/// The mark rules do not apply to document `st`: it is the current one, and Halftone Preview selects its dots, whose
+/// marks would hide the art.
+fn hidden(app: &VectorcraftApp, st: &DocState) -> bool {
+    app.session.active().is_some_and(|current| current.uid == st.uid) && crate::dialogs::halftone::previewing(app)
 }
 
 /// Whether the selection has too many points to outline and cross in `app`'s view: its bounds stand for it.
@@ -285,7 +286,7 @@ fn group(out: &mut Vec<Outlined>, color: Color32) -> &mut Outlined {
 /// bounds when it has too many points). Nothing during Halftone Preview.
 pub(super) fn outlines(app: &VectorcraftApp, st: &DocState) -> Vec<Outlined> {
     let mut out: Vec<Outlined> = vec![];
-    if hidden(app) {
+    if hidden(app, st) {
         return out;
     }
     let (sel, symbols, hides) = (&st.selection, st.doc.symbol_boxes(), ViewHides::of(app));
@@ -382,20 +383,23 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
     let curvature = tool == "curvature";
     let drags_handles = vectorcraft_tools::catalog::edits_anchors(tool);
     let prefs = &app.session.prefs;
+    // Shared points that a press of the Shared Points tool picks together count as one anchor.
+    let one_point = || tool == vectorcraft_tools::shared::ID && vectorcraft_tools::shared::shows_one_point(&st.doc, &st.selection);
+    let shows_handles = prefs.show_handles_multiple_anchors || one_point();
     let mut out = Anchors {
         paths: vec![],
         selection: PathSelection::default(),
         plain: vec![],
         plain_selection: PathSelection::default(),
         shown: if curvature { AnchorsShown::Curvature } else { AnchorsShown::All },
-        handles: if prefs.show_handles_multiple_anchors { HandlesShown::Selected } else { HandlesShown::OneAnchor },
+        handles: if shows_handles { HandlesShown::Selected } else { HandlesShown::OneAnchor },
         segment_mark: SegmentMark::Line,
         options: path_options(prefs, tool),
     };
     // `outlines` strokes each selected path once; the anchors layer adds no line of its own over it, only the selected
     // segment's.
     out.options.thickness = Some(0.0);
-    if hidden(app) || too_many_to_mark(app, st) || (curvature && tool_points) {
+    if hidden(app, st) || too_many_to_mark(app, st) || (curvature && tool_points) {
         return out;
     }
     let (sel, hides) = (&st.selection, ViewHides::of(app));
@@ -522,7 +526,7 @@ pub(super) fn hover(app: &VectorcraftApp, st: &DocState, tool: &str, at: Point, 
     if !still || !prefs.allow_snapping || !view.smart_guides || !prefs.object_highlighting || view.snap_to_grid || view.pixel_preview {
         return None;
     }
-    if app.session.tool_busy() || !matches!(tool, "selection" | "directSelection" | "groupSelection") {
+    if app.session.tool_busy() || !vectorcraft_tools::catalog::is_selection_tool(tool) {
         return None;
     }
     let hit = selection_hit_at(app, at, zoom)?;
@@ -722,7 +726,7 @@ fn hover_object_at(app: &mut VectorcraftApp, at: Point, mods: Mods, view: ViewIn
 /// The dots of the selection: point type's origin, the centre of each object that shows it, and the key anchor.
 pub(super) fn dots(app: &VectorcraftApp, st: &DocState) -> Dots {
     let mut out = Dots { grow: grow(&app.session.prefs), ..Dots::default() };
-    if hidden(app) || too_big(app, st) {
+    if hidden(app, st) || too_big(app, st) {
         return out;
     }
     let symbols = st.doc.symbol_boxes();
@@ -983,19 +987,20 @@ impl KeptMesh {
         if sides.iter().any(|side| *side <= 2.0 * feathering) {
             return false;
         }
-        // At or below this width or height the tessellator draws a square's edge, `look.thin` wide and inside the
+        // At or below this width or height the tessellator draws a square's edge, `edge` wide and inside the
         // square, as a fill of the whole square.
-        let covers = |r: &Rect| r.size().min_elem() <= 2.0 * key.look.thin + 0.5 * feathering;
+        let covers = |r: &Rect, edge: f32| r.size().min_elem() <= 2.0 * edge + 0.5 * feathering;
         for p in points {
             let (from, to) = (screen(p), screen(p + by));
             if !(area.contains(from) && area.contains(to) && whole(from.x, to.x, pixels[0]) && whole(from.y, to.y, pixels[1])) {
                 return false;
             }
             for side in sides {
+                let edge = mark_edge_width(side, &key.look);
                 let (a, b) = (Rect::from_center_size(from, egui::Vec2::splat(side)), Rect::from_center_size(to, egui::Vec2::splat(side)));
                 // The tessellator tests the built square's `f32` width and height, which can come out below `side` and
                 // differ before and after the move by their rounding.
-                if covers(&a) != covers(&b)
+                if covers(&a, edge) != covers(&b, edge)
                     || [a, b].iter().any(|r| r.width() <= 2.0 * feathering || r.height() <= 2.0 * feathering)
                     || !(lands(a.min.x, b.min.x, pixels[0])
                         && lands(a.max.x, b.max.x, pixels[0])
@@ -1205,6 +1210,13 @@ enum MarkFill {
     Path,
 }
 
+/// Edge stroke width for a mark of `side` pt: keeps `look.thin` at Size 2+ (`>= 3.0 pt`), and
+/// narrows proportionally on compact Size 1 marks (`< 3.0 pt`) so an inside stroke never covers
+/// the entire interior fill, keeping selected and unselected anchors distinguishable.
+fn mark_edge_width(side: f32, look: &MarkLook) -> f32 {
+    if side < 3.0 { look.thin.min((side * 0.25).max(0.25)) } else { look.thin }
+}
+
 /// The side of an anchor's mark, then of a direction handle's end, under `options`.
 fn mark_sides(options: &PathOptionsSettings, look: &MarkLook) -> [f32; 2] {
     let anchor = options.anchor_size.unwrap_or(look.anchor);
@@ -1213,7 +1225,7 @@ fn mark_sides(options: &PathOptionsSettings, look: &MarkLook) -> [f32; 2] {
 
 /// The halo extends from the mark's outer edge: square strokes are inside, circle strokes outside.
 fn halo_side(side: f32, circle: bool, look: &MarkLook) -> f32 {
-    side + if circle { 2.0 * look.thin } else { 0.0 } + 2.0 * look.halo_width
+    side + if circle { 2.0 * mark_edge_width(side, look) } else { 0.0 } + 2.0 * look.halo_width
 }
 
 /// The side of a direction handle's end beside anchors `anchor` wide, so that Selection & Anchor Display › Size sizes
@@ -1289,7 +1301,7 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
             MarkFill::Look => look.fill,
             MarkFill::Path => color.unwrap_or(look.line),
         };
-        let edge = Stroke::new(look.thin, color.unwrap_or(look.edge));
+        let edge = Stroke::new(mark_edge_width(side, look), color.unwrap_or(look.edge));
         let shape = |side: f32, fill: Color32, stroke: Stroke| {
             if circle {
                 Shape::Circle(egui::epaint::CircleShape { center: at, radius: side / 2.0, fill, stroke })
@@ -1481,31 +1493,31 @@ fn tool_draws_points(app: &mut VectorcraftApp) -> bool {
     app.session.overlays(view).iter().any(|o| matches!(o, vectorcraft_tools::Overlay::CurvePoint { .. }))
 }
 
-/// Shows the selection's marks in the canvas body, in the order the old canvas drew them: the hover outline, the
-/// outlines, the anchors, then the dots. They show only with the edges on and outside a Revolve edit. A `Pane` body is
-/// display-only, so it shows no hover.
-pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace, _win: Win, kind: BodyKind) {
-    if !app.ui.view.edges || super::revolve_editing(app) {
+/// Shows the marks of the selection in window `win`'s document in the canvas body, in the order the old canvas drew
+/// them: the hover outline, the outlines, the anchors, then the dots. They show only with the edges on, and not on the
+/// document of a Revolve edit. A `Pane` body is display-only, so it shows no hover.
+pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace, win: Win, kind: BodyKind) {
+    let current = super::shows_current(app, win);
+    if !app.ui.view.edges || (current && super::revolve_editing(app)) {
         return;
     }
     let rect = space.view.rect;
     // Measured once per revision and kept; `outlines` reads it.
-    app.selection_bounds();
-    let tool_points = tool_draws_points(app);
-    let still = {
+    app.selection_bounds_of(win.0);
+    let tool_points = current && tool_draws_points(app);
+    // While Cmd is held, the marks of the selection tool a press borrows.
+    let tool = super::shown_tool(app, ui.ctx());
+    let hovered = if kind == BodyKind::Live {
+        // The pointer hovers in the live view alone, so only that view's moves hold the hover back.
         let wait = super::cursor::hover_wait(&mut app.canvas.view_moved, ViewKey::of(&space.view), craft::ui::runtime::frame::clock(ui.ctx()));
         if let Some(secs) = wait {
             ui.ctx().request_repaint_after_secs(secs as f32);
         }
-        wait.is_none()
+        app.hover_doc.and_then(|at| hover_target(app, tool, at, super::held_mods(ui.ctx()), space.view.zoom, wait.is_none()))
+    } else {
+        None
     };
-    // While Cmd is held, the marks of the selection tool a press borrows.
-    let tool = super::shown_tool(app, ui.ctx());
-    let hovered = match (kind, app.hover_doc) {
-        (BodyKind::Pane, _) | (_, None) => None,
-        (_, Some(at)) => hover_target(app, tool, at, super::held_mods(ui.ctx()), space.view.zoom, still),
-    };
-    let Some(st) = app.session.active() else { return };
+    let Some(st) = app.session.documents().get(win.0) else { return };
     if let Some((h, arrow)) = hovered {
         HoverOutline::new("Object highlight", Some(HoverShape::Path(h.path))).color(DataColor::new(h.color)).show_at(ui, rect);
         if let Some(arrow) = arrow {
@@ -1657,7 +1669,7 @@ fn marks_key(app: &VectorcraftApp, st: &DocState, tool: &str, tool_points: bool)
 fn view_key(app: &VectorcraftApp, st: &DocState, tool: &str, tool_points: bool) -> u64 {
     let mut h = DefaultHasher::new();
     let hides = ViewHides::of(app);
-    (st.uid, hides.templates, hides.guides, hidden(app), tool, tool_points).hash(&mut h);
+    (st.uid, hides.templates, hides.guides, hidden(app, st), tool, tool_points).hash(&mut h);
     let prefs = &app.session.prefs;
     (prefs.anchor_size, prefs.show_handles_multiple_anchors, prefs.handle_style.as_str()).hash(&mut h);
     h.finish()

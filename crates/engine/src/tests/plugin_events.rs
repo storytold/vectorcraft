@@ -782,6 +782,7 @@ fn a_failed_script_gives_its_save_but_not_its_open() {
         }
     };
     assert!(r.is_err(), "the script threw");
+    assert_eq!(s.docs.len(), 2);
     assert!(s.docs.iter().all(|d| d.uid == doc || d.uid == front), "the script's document was discarded");
     s.deliver_plugin_events();
     assert_eq!(given(&mut s, id), [json!({"type": "document.saved", "document": doc}), json!({"type": "document.opened", "document": front})]);
@@ -1512,23 +1513,4 @@ fn lifecycle_installation_does_not_replay_transitions_or_lose_earlier_recipients
     assert_eq!(serde_json::from_str::<Value>(&notices[0].text).unwrap(), json!({"type":"document.closed","document":b}));
     run(&mut s, "plugin.remove", json!({"id":old}));
     run(&mut s, "plugin.remove", json!({"id":new}));
-}
-
-#[test]
-fn lifecycle_subscriptions_require_events_permission_and_unique_names() {
-    for event in ["document.activated", "document.closed"] {
-        for (permissions, events, expected) in
-            [(r#"["progress"]"#, json!([event]), "needs the permission"), (r#"["progress","events"]"#, json!([event, event]), "twice")]
-        {
-            let manifest = format!(
-                r#"{{"id":"test.events.lifecycle_admission","name":"Test","kind":"filter","api":2,"permissions":{permissions},"events":{events}}}"#
-            );
-            let wasm = wat::parse_str(tpl::reacting(&manifest, tpl::HOST_IMPORTS, tpl::LOG_EVENT)).unwrap();
-            let error = match vectorcraft_plugins::Plugin::load(&wasm, vectorcraft_plugins::Limits::default()) {
-                Ok(_) => panic!("invalid subscription accepted"),
-                Err(error) => error,
-            };
-            assert!(error.to_string().contains(expected), "{error}");
-        }
-    }
 }

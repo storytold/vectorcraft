@@ -9,8 +9,8 @@ use craft_geom::{PathData, Point, Rect, Shape, SubPath};
 use craft_pathops::addons as po;
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::appearance::AppearanceItem;
-use vectorcraft_doc::live::is_live;
-use vectorcraft_doc::{Appearance, Document, Knockout, Node, NodeExtras, NodeId, NodeKind, Selection, SymbolBoxes};
+use vectorcraft_doc::live::{generation_refusals, is_live};
+use vectorcraft_doc::{Appearance, Document, Knockout, Node, NodeExtras, NodeId, NodeKind, RepeatSpec, Selection, SymbolBoxes};
 use vectorcraft_tools::addons::box3d::CustomShape;
 
 use super::super::super::edit::outermost;
@@ -137,6 +137,38 @@ impl Kind {
             Kind::NeedlessClipGroups if !place.clips => needless_clip_group(cx, n),
             _ => None,
         }
+        .filter(|left| !is_repeater_boundary(cx, n) && (left.is_empty() || !unwrapping_changes_sources(cx, n, left)))
+    }
+}
+
+/// The Repeat that `n` is a shape of.
+fn repeat_around<'a>(cx: &Context<'a>, n: &Node) -> Option<&'a RepeatSpec> {
+    match &cx.d.node(cx.d.parent_of(n.id)?)?.kind {
+        NodeKind::Repeat(spec) => Some(spec),
+        _ => None,
+    }
+}
+
+/// Is `n` the boundary of a Repeater? The document refuses to remove or replace one, also by a path,
+/// so it is no issue to fix.
+fn is_repeater_boundary(cx: &Context, n: &Node) -> bool {
+    repeat_around(cx, n).and_then(RepeatSpec::boundary).is_some_and(|b| b.id == n.id)
+}
+
+/// Does putting `left` in the place of `n` change what the Template Repeater around `n` can place? It
+/// places a source by its name and fits its box to the area
+/// ([`vectorcraft_doc::RepeatSpec::as_template_source`]). When `n` is a source, `left` has to be one
+/// source for the same area with the same box, and otherwise `left` can hold no source, also when
+/// another shape fills the area now. An object whose unwrapping changes the sources is not needless.
+fn unwrapping_changes_sources(cx: &Context, n: &Node, left: &[Node]) -> bool {
+    let Some(spec) = repeat_around(cx, n).filter(|spec| spec.template_layout()) else { return false };
+    let source = |node: &Node| spec.as_template_source(&Arc::new(node.clone()), &cx.symbols);
+    match (source(n), left) {
+        (None, left) => left.iter().any(|l| source(l).is_some()),
+        // The box is not known.
+        (Some((_, None)), _) => true,
+        (placed, [one]) => source(one) != placed,
+        _ => true,
     }
 }
 
@@ -173,6 +205,8 @@ struct Context<'a> {
     symbols: SymbolBoxes<'a>,
     /// The symbols looked at so far, and whether [`holds_unmeasured_clip`] is true of each one's art.
     unmeasured: RefCell<HashMap<String, bool>>,
+    /// [`generation_refusals`] when the pass began.
+    refusals: u64,
 }
 
 /// The visible, unlocked objects in `scope` with where they sit, in paint order: groups, layers,
@@ -284,12 +318,13 @@ fn same_art(a: &NodeKind, b: &NodeKind) -> bool {
             let ([a0, a1, a2, a3, ax, ay], [b0, b1, b2, b3, bx, by]) = (a.xf.as_coeffs(), b.xf.as_coeffs());
             [a0, a1, a2, a3] == [b0, b1, b2, b3] && (ax - bx).hypot(ay - by) <= DOUBLED_TYPE && {
                 // `b` placed on `a`, with `a`'s layout caches (they are in document space).
-                let mut moved = (**b).clone();
+                let mut moved = b.without_new_type();
                 moved.xf = a.xf;
                 moved.cached_bounds = a.cached_bounds;
                 moved.cached_baselines.clone_from(&a.cached_baselines);
                 moved.cached_ink = a.cached_ink;
-                **a == moved
+                moved.cached_fit = a.cached_fit;
+                a.without_new_type() == moved
             }
         }
         _ => false,
@@ -304,19 +339,33 @@ fn meets(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
 }
 
-/// Does `n` lie wholly off every artboard (a document without artboards has none off them)?
+/// Does `n` lie wholly off every artboard (a document without artboards has none off them)? Not when
+/// live art too large to evaluate leaves what it draws unknown.
 fn off_artboards(cx: &Context, n: &Node) -> bool {
+    let refusals = generation_refusals();
     // As Delete Empty Artboards measures: a millionth of a point covers rounding at the edges.
     let off = |b| !cx.d.artboards.iter().any(|a| meets(a.rect.inflate(1e-6, 1e-6), b));
     !cx.d.artboards.is_empty()
         && n.visual_bounds_with(&cx.symbols).is_some_and(off)
         && drawn_box(cx, n).is_none_or(off)
         && !holds_unmeasured_clip(cx, n)
+        && !refused_since(cx, refusals, n)
+}
+
+/// Was some live art of `n` too large to evaluate, counting the refusals ([`generation_refusals`])
+/// since there were `refusals`? The measurements of a symbol are kept for all its instances, so a
+/// refusal anywhere in the pass counts for an object that holds an instance.
+fn refused_since(cx: &Context, refusals: u64, n: &Node) -> bool {
+    fn holds_instance(n: &Node) -> bool {
+        matches!(n.kind, NodeKind::SymbolInstance { .. }) || n.children().is_some_and(|c| c.iter().any(|c| holds_instance(c)))
+    }
+    let now = generation_refusals();
+    now != refusals || (now != cx.refusals && holds_instance(n))
 }
 
 /// A box around what `n` draws with its live effects, which can be away from its own box. The
-/// clip groups in its plain groups are measured by the regions they show: with the effects on their
-/// clipping paths, and by the glyphs of the type that clips.
+/// clip groups in its plain groups are measured by the regions they show, with the effects on their
+/// clipping paths and by the glyphs of the type that clips, and by what those clipping paths paint.
 fn drawn_box(cx: &Context, n: &Node) -> Option<Rect> {
     let children = match &n.kind {
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children,
@@ -327,7 +376,9 @@ fn drawn_box(cx: &Context, n: &Node) -> Option<Rect> {
         let clip = children.first().filter(|clip| n.clips() && moves_clip(clip));
         let region = clip.and_then(|clip| vectorcraft_render::effects::clip_outline(clip));
         let region = region.filter(|(path, _)| !path.elements().is_empty()).map(|(path, _)| path.bounding_box());
-        let paint = clip.and_then(|clip| vectorcraft_render::drawn_bounds_with(&cx.symbols, clip));
+        // The box of an unpainted live object covers all that its effects can reach.
+        let painted = clip.filter(|clip| vectorcraft_render::effects::clip_paints(clip));
+        let paint = painted.and_then(|clip| vectorcraft_render::drawn_bounds_with(&cx.symbols, clip));
         return craft_geom::union_opt(craft_geom::union_opt(own, region), paint);
     }
     shown_members(n, children).fold(None, |acc, c| craft_geom::union_opt(acc, drawn_box(cx, c)))
@@ -355,8 +406,8 @@ fn stray_boxes(clip: &Node) -> Vec<Rect> {
 
 /// Does `n` hold a clip group whose region [`drawn_box`] cannot place? That is one in a symbol, in a
 /// live object (a blend, envelope, repeat or intertwine) or in a group with paint or effects, whose
-/// clipping path has effects, type or a blend in it. A symbol that holds an instance of itself
-/// counts as one.
+/// clipping path has effects, type, a blend or a compound shape in it, or effects in a live object it
+/// holds. A symbol that holds an instance of itself counts as one.
 fn holds_unmeasured_clip(cx: &Context, n: &Node) -> bool {
     fn holds(cx: &Context, n: &Node, moved: bool) -> bool {
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
@@ -380,7 +431,19 @@ fn holds_unmeasured_clip(cx: &Context, n: &Node) -> bool {
 
 /// Can the region `clip` clips to lie outside its own box?
 fn moves_clip(clip: &Node) -> bool {
-    vectorcraft_render::effects::clip_has_effects(clip) || leaves_box(clip)
+    vectorcraft_render::effects::clip_has_effects(clip) || leaves_box(clip) || clips_past_members(clip)
+}
+
+/// Does `clip` clip by a compound shape, or by a live object whose contents have effects or a
+/// compound shape, itself or as a member of its groups? Effects in a live object reshape the region,
+/// and the area of a compound shape takes the art that a clip group in it hides. The box of the
+/// object leaves both out.
+fn clips_past_members(clip: &Node) -> bool {
+    let reshapes = |c: &Node| c.is_compound_shape() || !c.appearance.effects.is_empty() || c.appearance.items.iter().any(|i| !i.effects().is_empty());
+    if is_live(clip) {
+        return clip.live_clip_has_effects(&reshapes);
+    }
+    clip.is_compound_shape() || vectorcraft_render::effects::clip_members(clip).any(|(_, c)| clips_past_members(c))
 }
 
 /// Does `n` hold type, whose glyphs can stand outside its path or frame, or a blend, whose steps can
@@ -428,8 +491,13 @@ fn needless_clip_group(cx: &Context, n: &Node) -> Option<Vec<Node>> {
         return None;
     }
     // Deletion needs the evaluated clipping bounds. An empty evaluated region hides all art;
-    // an evaluated rectangle's bounding box alone cannot prove that unwrapping preserves it.
+    // an evaluated rectangle's bounding box alone cannot prove that unwrapping preserves it. A
+    // region or art too large to evaluate is not known to be empty.
+    let refusals = generation_refusals();
     let evaluated = vectorcraft_render::effects::reshaped_clip_outline(clip);
+    if generation_refusals() != refusals {
+        return None;
+    }
     let clip_box = match &evaluated {
         Some(Some((bp, _))) => bp.bounding_box(),
         Some(None) => return Some(vec![]),
@@ -441,7 +509,7 @@ fn needless_clip_group(cx: &Context, n: &Node) -> Option<Vec<Node>> {
     let clear = |region: Rect| !boxes.iter().any(|b| meets(region, *b));
     let away = clear(clip_box) && (evaluated.is_some() || stray_boxes(clip).into_iter().all(clear));
     let whole = !away && evaluated.is_none() && is_rectangle(clip) && boxes.iter().all(|b| inside(*b, clip_box.inflate(1e-6, 1e-6)));
-    if !(away || whole) || art.iter().any(|a| holds_unmeasured_clip(cx, a)) {
+    if !(away || whole) || art.iter().any(|a| holds_unmeasured_clip(cx, a)) || refused_since(cx, refusals, n) {
         return None;
     }
     Some(if whole { art.iter().map(|a| (**a).clone()).collect() } else { vec![] })
@@ -462,7 +530,7 @@ fn restructure(d: &mut Document, scope: &mut Scope, kind: Kind) -> Result<Outcom
     for _ in 0..MAX_PASSES {
         let found: Vec<(NodeId, Vec<Node>)> = {
             let d: &Document = d;
-            let cx = Context { d, symbols: d.symbol_boxes(), unmeasured: RefCell::default() };
+            let cx = Context { d, symbols: d.symbol_boxes(), unmeasured: RefCell::default(), refusals: generation_refusals() };
             let all: Vec<(NodeId, Vec<Node>)> =
                 objects(d, scope).into_iter().filter_map(|(n, pl)| Some((n.id, kind.replacement(&cx, n, pl)?))).collect();
             let keep: HashSet<NodeId> = outermost(d, all.iter().map(|(id, _)| *id).collect()).into_iter().collect();

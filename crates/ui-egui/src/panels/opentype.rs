@@ -160,7 +160,7 @@ fn feature_reader() -> impl Fn(&TextObject, &CharStyle) -> (OtFeatures, bool) {
                     && font.style == style.font_style
                     && text.file_fonts.as_ref().and_then(|f| f.face(&font.key)).is_some()
             })
-            && FontDb::global().resolve(&style.font_family, &style.font_style).is_none_or(|(_, m)| m != vectorcraft_text::FontMatch::Exact);
+            && !FontDb::global().overrides_file_font(&style.font_family, &style.font_style);
         OtFeatures::for_style(style, retained)
     }
 }
@@ -718,6 +718,35 @@ mod tests {
 
     fn features(app: &VectorcraftApp) -> OtFeatures {
         OtFeatures::from_tags(text_style(app).unwrap().0.features.iter().map(String::as_str))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_document_folder_font_does_not_hide_embedded_ligature_settings() {
+        use vectorcraft_doc::{FILE_FONT_MIME, FileFont, FileFonts, ImageBlob};
+        use vectorcraft_text::{FILE_NO_LIGATURE, FileFontInfo, FileGlyph, build_file_font};
+
+        let family = "Embedded Ligature Panel Fixture";
+        let info = FileFontInfo { family: family.into(), style: "Regular".into(), ..Default::default() };
+        let outline = craft_geom::Shape::to_path(&craft_geom::Rect::new(50.0, 0.0, 450.0, 700.0), 0.1);
+        let bytes = build_file_font(&info, &[FileGlyph { ch: 'x', outline, advance: 500.0 }]).unwrap();
+        let dir = crate::tests_folder::Folder::adopt(vectorcraft_testkit::temp_dir("embedded-ligature-panel"));
+        let path = dir.join("Folder.ttf");
+        std::fs::write(&path, &bytes).unwrap();
+        let db = FontDb::global();
+        // Open documents count their font users from 1.
+        let user = u64::MAX;
+        assert!(db.use_document_fonts(user, db.read_unloaded_file(&path, u64::MAX).faces));
+
+        let style = CharStyle { font_family: family.into(), features: vec![FILE_NO_LIGATURE.into()], ..Default::default() };
+        let mut text = TextObject::point(craft_geom::Point::ZERO, "x", style);
+        text.file_fonts =
+            Some(Box::new(FileFonts::new(vec![FileFont { family: family.into(), style: "Regular".into(), key: "carried".into() }], "x")));
+        let blob = ImageBlob::new(FILE_FONT_MIME, bytes);
+        assert!(db.bind_file_fonts(&mut text, |_| Some(&blob)));
+        let (features, _) = feature_reader()(&text, &text.runs[0].style);
+        db.release_document_fonts(user);
+        assert!(!features.ligatures);
     }
 
     /// Every row of the panel, and every Figure and Position entry, changes the selected text's

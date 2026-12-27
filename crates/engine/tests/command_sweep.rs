@@ -393,11 +393,13 @@ const LOCATION_KEYS: &[(&str, Location)] = &[
 ];
 
 /// Param keys that read like a file or folder key ([`reads_like_a_location`]) and name neither:
-/// web links, an export's grouping of its files, and choices and switches.
+/// web links, an export's grouping of its files, the name of a folder beside a page, and choices and
+/// switches.
 const NOT_LOCATIONS: &[&str] = &[
     "url",
     "copyrightUrl",
     "folders",
+    "imagesFolder",
     "alignToPath",
     "wholePaths",
     "emptyTextPaths",
@@ -412,6 +414,7 @@ const NOT_LOCATIONS: &[&str] = &[
     "offsetPath",
     "rotateByPath",
     "scaledPath",
+    "dontFillOpenPaths",
 ];
 
 /// Commands and the key in [`LOCATION_KEYS`] that, at the top of their params, names part of the
@@ -424,6 +427,7 @@ const DOCUMENT_PARTS: &[(&str, &str)] = &[
     ("text.createInPath", "path"),
     ("symbol.instance.setAppearance", "path"),
     ("symbol.instance.selectPart", "path"),
+    ("symbol.replace", "path"),
     ("object.objectsOnPath.attach", "path"),
     ("svgInteractivity.info", "files"),
     ("addon.cleanup.rejoin", "paths"),
@@ -1494,6 +1498,7 @@ fn every_command_undoes_exactly() {
 /// Data Recovery reads whatever its store holds: damaged copies and details fail cleanly, and junk
 /// params never panic.
 #[test]
+// test-lint: allow census fuzz test over junk params and a damaged store; it fails on a panic or when check_session finds a broken document
 fn recovery_commands_with_a_damaged_store_and_junk_params() {
     use std::sync::Arc;
     use vectorcraft_engine::cmd::recovery::{MemoryStore, RecoveryStore};

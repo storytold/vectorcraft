@@ -142,9 +142,14 @@ impl Renderer {
     }
 
     /// Draw `part` of what a clipping path paints, whose parts share the masks in `shared`.
-    pub(crate) fn draw_clip_part(&mut self, ctx: &mut RenderContext, f: &Frame, part: &Arc<Node>, shared: &mut SharedMasks) {
+    pub(crate) fn draw_clip_part(&mut self, ctx: &mut RenderContext, f: &Frame, part: &Arc<Node>, shared: &mut SharedMasks, source: Option<&Node>) {
         std::mem::swap(&mut self.shared_masks, shared);
-        self.draw_arc(ctx, f, part);
+        if let Some(source) = source.filter(|_| crate::fx::draws_type_rows(part)) {
+            let art = crate::frame::SourceArt::new(source);
+            self.draw_arc(ctx, &Frame { unseparated_art: Some(&art), ..*f }, part);
+        } else {
+            self.draw_arc(ctx, f, part);
+        }
         std::mem::swap(&mut self.shared_masks, shared);
     }
 
@@ -174,7 +179,7 @@ impl Renderer {
             let failure = if values.is_none() && work > 0 {
                 let failure = MaskFailure { decodes: decodes.take(), patterns: crate::pattern::images_left_out() - patterns };
                 self.image_left_out = image_left_out;
-                crate::pattern::restore_tile_counts(patterns, crate::pattern::stills_in_draft());
+                crate::pattern::restore_images_left_out(patterns);
                 if matches!(self.rasterize_band, Some(crate::RasterizeBand::Rejected)) {
                     self.rasterize_band = band;
                 }
@@ -182,7 +187,9 @@ impl Renderer {
             } else {
                 None
             };
-            self.shared_masks.keep(id, KeptMask { work, values, failure: failure.clone() });
+            if !crate::effects::render_allowance::refused() {
+                self.shared_masks.keep(id, KeptMask { work, values, failure: failure.clone() });
+            }
             (work, own, failure)
         };
         // A mask with none in its art is drawn at most once more for each part.
@@ -196,7 +203,7 @@ impl Renderer {
         if let Some(failure) = failure {
             self.image_left_out = self.image_left_out.map(|_| true);
             failure.decodes.count_again();
-            crate::pattern::restore_tile_counts(crate::pattern::images_left_out() + failure.patterns, crate::pattern::stills_in_draft());
+            crate::pattern::restore_images_left_out(crate::pattern::images_left_out() + failure.patterns);
             if matches!(self.rasterize_band, Some(crate::RasterizeBand::Drawing)) {
                 self.rasterize_band = Some(crate::RasterizeBand::Rejected);
             }

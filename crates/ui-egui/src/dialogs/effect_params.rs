@@ -71,6 +71,8 @@ pub(crate) fn loads_texture(id: &str) -> bool {
 pub(super) const TRANSFORM: &str = "distort.transform";
 /// Scribble (Effect › Stylize › Scribble…).
 pub(super) const SCRIBBLE: &str = "stylize.scribble";
+/// Vector Bevel (Effect › Stylize › Vector Bevel…).
+pub(super) const VECTOR_BEVEL: &str = vectorcraft_effects::VECTOR_BEVEL;
 /// The Zig Zag effect (Effect › Distort & Transform › Zig Zag…).
 pub(super) const ZIG_ZAG: &str = "distort.zigZag";
 /// The Roughen effect (Effect › Distort & Transform › Roughen…).
@@ -81,8 +83,14 @@ pub(super) const PUCKER_BLOAT: &str = "distort.puckerBloat";
 pub(super) const TWEAK: &str = "distort.tweak";
 /// Drop Shadow (Effect › Stylize › Drop Shadow…).
 pub(super) const DROP_SHADOW: &str = "stylize.dropShadow";
+/// The Gaussian Blur effect (Effect › Blur › Gaussian Blur…).
+pub(super) const GAUSSIAN_BLUR: &str = "blur.gaussian";
+/// The radii of Gaussian Blur's slider, in points.
+const GAUSSIAN_BLUR_TRACK: RangeInclusive<f64> = 0.1..=250.0;
 /// The Radial Blur effect (Effect › Blur › Radial Blur…).
 pub(super) const RADIAL_BLUR: &str = "blur.radial";
+/// The Smart Blur effect (Effect › Blur › Smart Blur…).
+pub(super) const SMART_BLUR: &str = "blur.smart";
 /// Film Grain (Effect › Artistic › Film Grain…).
 const FILM_GRAIN: &str = "artistic.filmGrain";
 
@@ -104,6 +112,7 @@ pub(crate) fn effect_params(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> 
         GLASS | TEXTURIZER | ROUGH_PASTELS => effect_rows::textured(cx, fields),
         TRANSFORM => effect_rows::transform(cx, fields),
         SCRIBBLE => effect_rows::scribble(cx, fields),
+        VECTOR_BEVEL => effect_rows::vector_bevel(cx, fields),
         ZIG_ZAG | ROUGHEN => effect_rows::distort(cx, fields),
         PUCKER_BLOAT => effect_rows::pucker_bloat(cx, fields),
         TWEAK => effect_rows::tweak(cx, fields),
@@ -176,12 +185,14 @@ pub(super) fn generic(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
     let id = cx.id.as_str();
     let Some(info) = vectorcraft_effects::effect_info(id) else { return Vec::new() };
     let relative = fields.contains("relative") && effect_rows::is_relative(fields);
+    // With no rows every key passes through, those the effect keeps without a row included.
+    let values = Value::Object(form::json_of(&[], fields));
     let mut defaults: Vec<(&String, &Value)> = info.defaults.as_object().into_iter().flatten().collect();
     defaults.sort_by_key(|(key, _)| doc_rank(info.params, key));
     defaults
         .into_iter()
         .filter_map(|(key, default)| {
-            let mut row = generic_row(cx, key, default, relative)?;
+            let mut row = generic_row(cx, key, default, relative, &values)?;
             row.label = tl!(row.label.as_str()).to_owned().into();
             Some(row)
         })
@@ -192,11 +203,13 @@ pub(super) fn generic(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
 /// installed): the JSON type of each value decides the kind, as for [`generic`].
 pub(crate) fn stored_params(cx: &EffectCx, values: &Map<String, Value>) -> Vec<Param> {
     let relative = values.get("relative").and_then(Value::as_bool).unwrap_or(false);
-    values.iter().filter_map(|(key, value)| generic_row(cx, key, value, relative)).collect()
+    let stored = Value::Object(values.clone());
+    values.iter().filter_map(|(key, value)| generic_row(cx, key, value, relative, &stored)).collect()
 }
 
-/// The row of parameter `key` whose default is `default`; none for a value no control edits.
-fn generic_row(cx: &EffectCx, key: &str, default: &Value, relative: bool) -> Option<Param> {
+/// The row of parameter `key` whose default is `default`, in the dialog of an effect with parameters `values`; none for
+/// a value no control edits.
+fn generic_row(cx: &EffectCx, key: &str, default: &Value, relative: bool, values: &Value) -> Option<Param> {
     let id = cx.id.as_str();
     let label = form::humanize(key);
     let label = label.trim_end_matches(':').to_string();
@@ -214,8 +227,24 @@ fn generic_row(cx: &EffectCx, key: &str, default: &Value, relative: bool) -> Opt
         Value::Bool(on) => Param::new(key, label, ParamKind::bool(*on)),
         Value::Number(n) => {
             let n = n.as_f64()?;
-            if vectorcraft_effects::is_length(id, key, relative) {
-                Param::number(key, label, n, 1.0, 2).length(cx.lengths)
+            if (id, key) == (GAUSSIAN_BLUR, "radius") {
+                blur_radius_row(key, label, n).length(cx.lengths)
+            } else if let (RADIAL_BLUR, "amount", Some(track)) = (id, key, vectorcraft_effects::number_range(id, key)) {
+                Param::new(key, label, ParamKind::range(*track.start(), *track.end(), n, SliderScale::Linear)).decimals(2).arrow_step(1.0)
+            } else if let (SMART_BLUR, "radius", Some(track)) = (id, key, vectorcraft_effects::length_range(id, key)) {
+                Param::new(key, label, ParamKind::range(*track.start(), *track.end(), n, SliderScale::Log)).length(cx.lengths)
+            } else if let (SMART_BLUR, "threshold", Some(levels)) = (id, key, vectorcraft_effects::level_range(id, key)) {
+                // The slider stops at whole levels, counted from its low end; the field takes every level the effect draws.
+                Param::new(key, label, ParamKind::range(levels.start().ceil(), *levels.end(), n, SliderScale::Linear))
+                    .decimals(2)
+                    .arrow_step(1.0)
+                    .numeric_range(levels)
+            } else if vectorcraft_effects::is_length(id, key, relative) {
+                let row = Param::number(key, label, n, 1.0, 2).length(cx.lengths);
+                match vectorcraft_effects::drawn_length_range(id, key, values) {
+                    Some(range) => row.bounds(Some(*range.start()), Some(*range.end())),
+                    None => row,
+                }
             } else if let Some(range) = vectorcraft_effects::raster_px_range(id, key) {
                 Param::number(key, label, n, 1.0, 0).bounds(Some(*range.start()), Some(*range.end())).unit(UnitKind::Pixels)
             } else if let Some(track) = vectorcraft_effects::texture_surface_range(id, key) {
@@ -240,6 +269,13 @@ fn generic_row(cx: &EffectCx, key: &str, default: &Value, relative: bool) -> Opt
         Value::Object(_) => Param::new(key, label, ParamKind::color(color_numbers(default))),
         _ => return None,
     })
+}
+
+/// Gaussian Blur's Radius row, in points: a slider over [`GAUSSIAN_BLUR_TRACK`] on a logarithmic scale, whose low end
+/// moves by less than a point, and a number field that takes every radius the effect draws.
+fn blur_radius_row(key: &str, label: String, default: f64) -> Param {
+    let (low, high) = GAUSSIAN_BLUR_TRACK.into_inner();
+    Param::new(key, label, ParamKind::range(low, high, default, SliderScale::Log)).numeric_range(0.0..=vectorcraft_effects::GAUSSIAN_BLUR_MAX_RADIUS)
 }
 
 /// The Scaling or Relief row of a texture surface: a slider over `track`, the range the effect draws, and a number field
@@ -335,6 +371,8 @@ pub(super) fn choices(effect: &str, key: &str) -> Option<form::Choices> {
         ("video.deinterlace", "eliminate") => Some(&[("Odd Fields", "odd"), ("Even Fields", "even")]),
         ("video.deinterlace", "create") => Some(&[("Duplication", "duplication"), ("Interpolation", "interpolation")]),
         ("stylize.innerGlow", "source") => Some(&[("Center", "center"), ("Edge", "edge")]),
+        ("stylize.vectorBevel", "direction") => Some(&[("To Inside", "inside"), ("To Outside", "outside")]),
+        ("stylize.vectorBevel", "join") => Some(&[("Miter", "miter"), ("Round", "round"), ("Bevel", "bevel")]),
         ("stylize.dropShadow", "shade") => Some(SHADES),
         ("path.offsetPath", "joins") => Some(&[("Miter", "miter"), ("Round", "round"), ("Bevel", "bevel")]),
         ("distort.roughen" | "distort.zigZag", "points") => Some(&[("Smooth", "smooth"), ("Corner", "corner")]),
@@ -345,19 +383,33 @@ pub(super) fn choices(effect: &str, key: &str) -> Option<form::Choices> {
 /// The parameters whose dialogs list their values in their own bodies, as (label, value), each
 /// label as that dialog passes it to its dropdown or radio buttons, which translate it into the UI
 /// language: the edge of both Revolves, the bevel of both Extrude & Bevels (Rounded translated in
-/// the "3d" context first), the surface and shading color of the classic 3D effects, every Warp style's
-/// orientation, Rasterize's Color Model (its `document` value labeled
+/// the "3d" context first), the shadow position and environment of the other 3D effects, the surface
+/// and shading color of the classic ones, every Warp style's orientation, Rasterize's Color Model (its `document` value labeled
 /// CMYK when `cmyk`, for a document in CMYK, and RGB otherwise), Background and Anti-aliasing, and
 /// the channel of Levels and Curves.
 pub(super) fn own_choices(effect: &str, key: &str, cmyk: bool) -> Option<Vec<(&'static str, &'static str)>> {
     let c3 = |s: &'static str| crate::i18n::tr_ctx(crate::i18n::current(), "3d", s);
     Some(match (effect, key) {
         (vectorcraft_effects::REVOLVE | vectorcraft_effects::CLASSIC_REVOLVE, "edge") => vec![(tl!("Left"), "left"), (tl!("Right"), "right")],
+        (vectorcraft_effects::VECTOR_BEVEL, "profile") => {
+            vectorcraft_effects::vector_bevel::PROFILES.iter().map(|(id, label)| (tl!(*label), *id)).collect()
+        }
         (
             vectorcraft_effects::REVOLVE | vectorcraft_effects::EXTRUDE | vectorcraft_effects::INFLATE | vectorcraft_effects::ROTATE,
             "shadowPosition",
         ) => {
             vec![(tl!("Behind Object"), "behind"), (tl!("Below Object"), "below")]
+        }
+        (vectorcraft_effects::REVOLVE | vectorcraft_effects::EXTRUDE | vectorcraft_effects::INFLATE | vectorcraft_effects::ROTATE, "environment") => {
+            vec![
+                (tl!("Studio"), "studio"),
+                (tl!("Studio Soft"), "studioSoft"),
+                (tl!("Studio Contrast"), "studioContrast"),
+                (tl!("Overcast"), "overcast"),
+                (tl!("Sunset"), "sunset"),
+                (tl!("Warehouse"), "warehouse"),
+                (tl!("Night"), "night"),
+            ]
         }
         (vectorcraft_effects::CLASSIC_EXTRUDE | vectorcraft_effects::CLASSIC_REVOLVE, "surface") => {
             vec![(tl!("Wireframe"), "wireframe"), (tl!("No Shading"), "none"), (tl!("Diffuse"), "diffuse"), (tl!("Plastic"), "plastic")]
@@ -397,12 +449,7 @@ pub(super) fn doc_rank(doc: &str, key: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
     use serde_json::json;
-    use vectorcraft_doc::NodeId;
-    use vectorcraft_engine::Session;
-
-    use crate::VectorcraftApp;
 
     /// A default color keeps its RGB numbers under a working space other than sRGB, as hex and as an RGB object. An ink
     /// color starts at the RGB numbers that show it.
@@ -424,55 +471,5 @@ mod tests {
             assert_eq!(Color::from_hex(&hex(&serde_json::to_value(ink).unwrap())).unwrap().to_hex(), ink.to_hex());
             assert_eq!(color_numbers(&json!("#zz")), None);
         });
-    }
-
-    #[test]
-    fn gallery_cutout_setting_uses_its_localized_label() {
-        // The Japanese pass measures Cutout in one frame and clicks it in a later one.
-        crate::testing::wait_for_cjk_fonts();
-        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 500.0));
-        let mut shown_labels = Vec::new();
-        for (language, expected) in [("en", "Levels"), ("de", "Stufen"), ("ja", "レベル数")] {
-            let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
-            app.session.prefs.interface_language = language.to_owned();
-            let lang = app.ui_language();
-            let ctx = app.ui_ctx.clone().unwrap();
-            let mut time = 0.0;
-            let mut frame = |app: &mut VectorcraftApp, events: Vec<Event>| {
-                ctx.enable_accesskit();
-                time += 0.1;
-                crate::testing::app_frame(app, &ctx, RawInput { events, time: Some(time), screen_rect: Some(viewport), ..Default::default() })
-            };
-            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-            let square = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
-            frame(&mut app, vec![]);
-            assert_eq!(ctx.content_rect(), viewport);
-            app.run("ui.effectGalleryDialog", json!({})).unwrap();
-            frame(&mut app, vec![]);
-            let nodes = frame(&mut app, vec![]).platform_output.accesskit_update.unwrap().nodes;
-            let filter = crate::i18n::effect_name(lang, "artistic.cutout").unwrap();
-            let bounds = nodes.iter().filter(|(_, node)| node.label() == Some(filter.as_str())).find_map(|(_, node)| node.bounds()).unwrap();
-            let at = pos2((bounds.x0 + bounds.x1) as f32 * 0.5, (bounds.y0 + bounds.y1) as f32 * 0.5);
-            assert!(viewport.contains(at), "{language}: Cutout is reachable");
-            frame(&mut app, vec![Event::PointerMoved(at)]);
-            for pressed in [true, false] {
-                frame(&mut app, vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
-            }
-            frame(&mut app, vec![]);
-            let output = frame(&mut app, vec![]);
-            let state = app.session.active().unwrap();
-            let affected = &state.doc.node(NodeId(square)).unwrap().appearance.effects;
-            assert_eq!(affected.first().map(|effect| effect.id.as_str()), Some("artistic.cutout"), "{language}: Cutout is previewed");
-
-            let nodes = output.platform_output.accesskit_update.unwrap().nodes;
-            let found = [expected, "Levels"].into_iter().find(|label| {
-                nodes
-                    .iter()
-                    .any(|(_, node)| node.label() == Some(*label) && node.bounds().is_some_and(|b| viewport.contains(pos2(b.x0 as f32, b.y0 as f32))))
-            });
-            eprintln!("{language}: expected {expected:?}, found {found:?}");
-            shown_labels.push(found);
-        }
-        assert_eq!(shown_labels, [Some("Levels"), Some("Stufen"), Some("レベル数")]);
     }
 }

@@ -73,7 +73,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         && answer.choice == PromptChoice::Proceed
         && let Some(Opened { scope, automated }) = answer.take_tag::<Opened>()
     {
-        let retried = scope.run(|| crate::file_asks::as_automated(app, automated, |app| app.run("plugin.retry", json!({}))));
+        let retried = crate::file_asks::as_answered(app, scope, automated, |app| app.run("plugin.retry", json!({})));
         report_retry(app, retried);
     }
 }

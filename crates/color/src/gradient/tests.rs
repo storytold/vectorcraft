@@ -374,7 +374,7 @@ fn converted_curve_preserves_short_segment_opacity() {
         let mut g = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, Color::gray(0.0)), GradientStop::new(width, Color::gray(1.0))]);
         g.stops[0].midpoint = 0.13;
         g.stops[1].opacity = 0.0;
-        let curve = g.in_inks(Color::to_cmyk).unwrap();
+        let curve = g.with_black_midpoints().unwrap();
         let positions = [0.0, width * 0.065, width * 0.13, width * 0.565, width];
         let batch = curve.sample_increasing_with(positions, Color::lerp_keep_model);
         assert_eq!(batch.len(), positions.len(), "ordered sampling returns every requested position");
@@ -446,10 +446,80 @@ fn short_spans_keep_interior_stops() {
     }
 }
 
+/// Midpoints between two amounts of black ink alone are half of each one's black, in the model the
+/// two stops share, and the stops keep their links; the other midpoints stay display colors.
+#[test]
+fn black_midpoints_are_black_ink_alone() {
+    let (white, black) = (Color::cmyk(0.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    for (a, b, half) in [
+        (Color::gray(0.0), Color::gray(1.0), Color::gray(0.5)),
+        (white, black, Color::cmyk(0.0, 0.0, 0.0, 0.5)),
+        (Color::gray(0.2), Color::cmyk(0.0, 0.0, 0.0, 0.6), Color::cmyk(0.0, 0.0, 0.0, 0.4)),
+    ] {
+        let mut g = two_stops(a, b, GradientMethod::Classic);
+        (g.stops[0].midpoint, g.stops[1].opacity) = (0.25, 0.0);
+        g.stops[0].swatch = Some("Ink".into());
+        let inked = g.with_black_midpoints().unwrap_or_else(|| panic!("{a:?} to {b:?}: a moved midpoint"));
+        let [first, middle, last] = &inked.stops[..] else { panic!("one stop added: {:?}", inked.stops) };
+        assert_eq!((first.color, first.midpoint, first.swatch.as_deref()), (a, 0.5, Some("Ink")));
+        assert_eq!((middle.offset, middle.opacity, middle.swatch.as_deref()), (0.25, 0.5, None));
+        assert_eq!(middle.color.model(), half.model(), "{a:?} to {b:?}");
+        assert!(apart(ink_amounts(&middle.color), ink_amounts(&half)) < 1e-5, "{a:?} to {b:?}: {:?}", middle.color);
+        assert_eq!(last.color, b);
+    }
+    // Beside a color with other inks, that pair's midpoint is the display mix.
+    let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+    let mut g = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, white), GradientStop::new(0.5, black), GradientStop::new(1.0, cyan)]);
+    (g.stops[0].midpoint, g.stops[1].midpoint) = (0.3, 0.3);
+    let inked = g.with_black_midpoints().expect("a moved black midpoint");
+    assert_eq!(inked.stops.len(), 5);
+    let mid = &inked.stops[3];
+    assert_eq!((mid.color, mid.opacity), g.sample(mid.offset), "the midpoint is the gradient's own color at its offset");
+    // The offset is rounded to an `f32`, half an ulp (EPSILON / 4) at 0.65. Over a span of 0.5 and
+    // up to a midpoint of 0.3 that moves the mix position by up to 0.83 EPSILON, and rounding the
+    // steps after it adds less than 2 EPSILON. No channel moves further than the mix position.
+    let half = Color::lerp(&black, &cyan, 0.5).to_rgb();
+    assert!(apart(mid.color.to_rgb(), half) <= 4.0 * f32::EPSILON, "{:?} is not the half mix {half:?}", mid.color);
+    let separated = g.in_inks(ink_amounts).expect("the other midpoint needs separation");
+    assert!(apart(ink_amounts(&separated.stops[1].color), [0.0, 0.0, 0.0, 0.5]) < 1e-5, "{:?}", separated.stops[1].color);
+}
+
+/// Gradients that move no midpoint between two amounts of black ink stay as they are.
+#[test]
+fn other_gradients_have_no_black_midpoints() {
+    let moved = |a: Color, b: Color, method| {
+        let mut g = two_stops(a, b, method);
+        g.stops[0].midpoint = 0.25;
+        g
+    };
+    let (white, black) = (Color::gray(0.0), Color::gray(1.0));
+    assert_eq!(moved(Color::rgb(1.0, 1.0, 1.0), Color::rgb(0.0, 0.0, 0.0), GradientMethod::Classic).with_black_midpoints(), None, "RGB");
+    assert_eq!(moved(Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 0.0, 1.0), GradientMethod::Classic).with_black_midpoints(), None, "cyan");
+    assert_eq!(moved(white, black, GradientMethod::Perceptual).with_black_midpoints(), None, "Perceptual");
+    assert_eq!(moved(black, black, GradientMethod::Classic).with_black_midpoints(), None, "one color");
+    assert_eq!(two_stops(white, black, GradientMethod::Classic).with_black_midpoints(), None, "a centered midpoint");
+    let freeform = Gradient { kind: GradientKind::Freeform, ..moved(white, black, GradientMethod::Classic) };
+    assert_eq!(freeform.with_black_midpoints(), None, "freeform");
+}
+
+/// The CMYK amounts of `c`, a gray as black ink.
+fn ink_amounts(c: &Color) -> [f32; 4] {
+    c.black_ink().map_or_else(|| c.to_cmyk(), |k| [0.0, 0.0, 0.0, k])
+}
+
+/// A Classic midpoint between two amounts of black mixes as inks already.
+#[test]
+fn a_moved_midpoint_between_grays_mixes_as_inks() {
+    let mut g = two_stops(Color::gray(0.0), Color::gray(1.0), GradientMethod::Classic);
+    g.stops[0].midpoint = 0.3;
+    assert!(g.mixes_as_inks() && g.in_inks(Color::to_cmyk).is_none());
+}
+
 /// A Classic midpoint can introduce display RGB even between native ink colors.
 #[test]
 fn in_inks_accounts_for_generated_midpoint_colors() {
-    for (a, b) in [(Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 0.0, 1.0)), (Color::gray(0.0), Color::gray(1.0))] {
+    let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+    for (a, b) in [(cyan, Color::cmyk(0.0, 0.0, 0.0, 1.0)), (cyan, Color::cmyk(0.0, 0.0, 1.0, 0.0))] {
         let mut g = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, a), GradientStop::new(1.0, b)]);
         g.stops[0].midpoint = 0.3;
         g.stops[1].opacity = 0.4;
@@ -524,7 +594,8 @@ fn stop_reach_matches_scanning_the_stops() {
         let reach = StopReach::new(&g.stops);
         for t in (-4..=44).map(|k| k as f32 / 40.0).chain([f32::NAN, f32::INFINITY, f32::NEG_INFINITY]) {
             // Compared as printed: a NaN offset mixes NaN colours, which are equal only so.
-            let (got, want) = (reach.sample_with(&g.stops, t, &Color::lerp_keep_model), g.sample_with(t, Color::lerp_keep_model));
+            let (got, want) =
+                (reach.sample_with(&g.stops, t, MidpointCurve::Straight, &Color::lerp_keep_model), g.sample_with(t, Color::lerp_keep_model));
             assert_eq!(format!("{got:?}"), format!("{want:?}"), "{offsets:?} at {t}");
         }
     }
@@ -1612,6 +1683,7 @@ fn hue_segments_expand_into_stops_on_the_curve() {
             g.stops[1].opacity = 0.5;
             let ex: Vec<_> = g.expanded().collect();
             assert!((3..=600).contains(&ex.len()), "{method:?} {a:?} → {b:?}: {} stops", ex.len());
+            // test-lint: allow all-unguarded the line above asserts at least 3 stops
             assert!(ex.windows(2).all(|w| w[0].0 < w[1].0), "in order");
             assert!(ex.iter().any(|s| s.3 == Some(0.3) && (s.0 - 0.3).abs() < 1e-6), "a stop stands for the midpoint");
             let ramp = Ramp::new(&g, &Color::to_rgb);
@@ -1815,6 +1887,34 @@ fn ink_mixes_follow_the_perceptual_curve() {
     let n = MAX_INK_TINTS + 1;
     g.stops = (0..n).map(|i| GradientStop::new(i as f32 / (n - 1) as f32, if i % 2 == 0 { magenta } else { Color::WHITE })).collect();
     assert_eq!(g.ink_mixes(), None);
+}
+
+/// Between two spot inks of one color, the weights follow a Smooth midpoint's curve, though the
+/// colors shown need no stops for it.
+#[test]
+fn ink_mixes_of_two_inks_of_one_color_follow_the_curve() {
+    let ink = |offset: f32, name: &str| GradientStop {
+        midpoint: 0.8,
+        swatch: Some(name.into()),
+        ..GradientStop::new(offset, Color::cmyk(0.0, 0.4, 0.9, 0.1))
+    };
+    let g = Gradient {
+        method: GradientMethod::Perceptual,
+        midpoints: MidpointCurve::Smooth,
+        ..Gradient::new(GradientKind::Linear, vec![ink(0.0, "Gold Ink"), ink(1.0, "Leaf Ink")])
+    };
+    assert_eq!(g.expanded_stops().len(), 3, "the colors shown");
+    let mixes = g.ink_mixes().expect("the curve");
+    // The last stop has weight 0 of the stop after it, which is weight 1 of itself.
+    let points: Vec<(f32, f32)> = mixes.iter().map(|&(t, i, w, _)| (t, w + i as f32)).collect();
+    let weight = |t: f32| {
+        let w = points.windows(2).find(|w| w[0].0 <= t && t <= w[1].0).expect("a span");
+        w[0].1 + (w[1].1 - w[0].1) * (t - w[0].0) / (w[1].0 - w[0].0)
+    };
+    for t in [0.25, 0.5, 0.7, 0.9] {
+        let want = MidpointCurve::Smooth.mix_at(&g.stops[0], &g.stops[1], t);
+        assert!((weight(t) - want).abs() < 0.003, "at {t}: {} vs {want}", weight(t));
+    }
 }
 
 /// From red to blue the display RGB mix darkens past blue's lightness and comes back, so a
@@ -2072,6 +2172,7 @@ fn a_conic_with_no_extent_or_bad_numbers_still_sweeps() {
         conic_at(c, f64::INFINITY, 1.0),
         GradientGeom { end: Point::new(f64::NAN, 3.0), ..conic_at(c, 30.0, 1.0) },
     ] {
+        // test-lint: allow all-unguarded an affine transform has 6 coefficients
         assert!(g.conic_frame().as_coeffs().iter().all(|v| v.is_finite()), "{g:?}");
         let t = |x: f64, y: f64| g.param_at(GradientKind::Conic, Point::new(x, y));
         assert!(t(90.0, 50.0).abs() < 1e-12, "{g:?}");

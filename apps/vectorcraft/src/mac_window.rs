@@ -15,10 +15,6 @@ use objc2_app_kit::{NSView, NSWindowButton, NSWindowStyleMask};
 use objc2_foundation::NSPoint;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-/// The room the app bar keeps at its left for the buttons in AppKit's own place, before they are
-/// centred (and in full screen, where AppKit shows them elsewhere): their width and a gap.
-pub const DEFAULT_INSET: f32 = 78.0;
-
 /// Differences below this (in points) leave a frame as it is, so a frame in place isn't set again.
 const SLACK: f64 = 0.25;
 

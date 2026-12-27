@@ -8,7 +8,10 @@ mod layers;
 mod profile;
 mod stroke_style;
 
-pub use layers::{Effect, FillLayer, StrokeGradientMode, StrokeLayer, normalize_profile_start, stroke_paint_bounds};
+pub(crate) use layers::read_miter_limit;
+pub use layers::{
+    Effect, FillLayer, StrokeGradientMode, StrokeLayer, miter_limit_in_range, normalize_profile_start, stroke_paint_bounds, stroke_width_in_range,
+};
 pub use profile::{AngleProfile, PressureProfile, ProfilePreset, SavedProfile, StepClusters, WidthProfile};
 pub use stroke_style::{ArrowAlign, Arrowhead, CustomArrowhead, Dash, LineCap, LineJoin, StrokeAlign};
 
@@ -62,6 +65,19 @@ impl AppearanceItem {
             AppearanceItem::Fill(f) => f.blend,
             AppearanceItem::Stroke(s) => s.blend,
         }
+    }
+    /// Whether [`Self::blend`] is Darken in place of Normal because the item overprints
+    /// ([`FillLayer::darkened`]).
+    pub fn darkened(&self) -> bool {
+        match self {
+            AppearanceItem::Fill(f) => f.darkened,
+            AppearanceItem::Stroke(s) => s.darkened,
+        }
+    }
+    /// The blend mode the document gives the item: Normal for a [`Self::darkened`] one. Art made
+    /// from the item's paint that does not overprint, such as the faces of a 3D effect, takes it.
+    pub fn knockout_blend(&self) -> BlendMode {
+        if self.darkened() { BlendMode::Normal } else { self.blend() }
     }
     /// The item's own live effects (applied to this fill or stroke only).
     pub fn effects(&self) -> &Vec<Effect> {
@@ -358,6 +374,14 @@ impl Appearance {
             }
         }
     }
+    /// Keeps the numbers of every stroke within their ranges ([`StrokeLayer::keep_in_range`]).
+    pub fn keep_strokes_in_range(&mut self) {
+        for i in &mut self.items {
+            if let AppearanceItem::Stroke(st) = i {
+                st.keep_in_range();
+            }
+        }
+    }
     /// Scale the distance parameters of every effect (the object's and each fill's and stroke's)
     /// by `s` with `scale` (the effects catalogue knows which parameters are distances).
     pub fn scale_effects(&mut self, s: f64, scale: fn(&mut Effect, f64)) {
@@ -469,8 +493,9 @@ impl Appearance {
     }
     /// Does a fill or stroke carry a gradient that is drawn at a place in document space: a placed
     /// one, or a freeform gradient with points of its own whose vector is fitted to the bounds?
+    /// Includes gradients kept for a separation plate.
     pub fn has_positioned_gradient(&self) -> bool {
-        self.gradients().any(|g| g.is_placed() || g.has_freeform_points())
+        self.drawing_gradients().any(|g| g.is_placed() || g.has_freeform_points())
     }
     /// Fix unplaced gradients to their fit on `bounds` (the object's geometric bounds; strokes fit
     /// the stroke-inflated box), so they can follow transforms that refitting wouldn't reproduce.
@@ -508,6 +533,17 @@ impl Appearance {
                         g.rebase(f, t);
                     }
                 }
+            }
+        }
+    }
+    /// Fit the gradients to the object's box again that `source`, the appearance this one was pinned
+    /// and warped from, fits to it, each at the angle that the warp gave it. As in every fitted
+    /// gradient, a radial one is round, whatever the warp made of it.
+    pub fn refit_gradients_of(&mut self, source: &Appearance) {
+        for (g, fitted) in self.drawing_gradients_mut().zip(source.drawing_gradients()) {
+            if !fitted.is_positioned() {
+                let angle = g.geom.map_or(fitted.angle, |geom| geom.angle_deg());
+                *g = vectorcraft_color::GradientPaint { angle, ..fitted.clone() };
             }
         }
     }
@@ -605,6 +641,12 @@ impl Appearance {
             show(i.effects_mut());
         }
         had
+    }
+
+    /// The effects that the group of the art of an object with this appearance carries, for an object
+    /// that is no group or layer ([`Effect::goes_on_art`]).
+    pub fn effects_on_art(&self) -> Vec<Effect> {
+        self.effects.iter().filter(|e| e.goes_on_art()).cloned().collect()
     }
 }
 

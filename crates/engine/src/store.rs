@@ -46,6 +46,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::SystemTime;
 
 use serde_json::Value;
+pub(crate) use vectorcraft_engine_base::LockedFile;
 use vectorcraft_pdf::{APP, PdfPreset, builtin_preset};
 use vectorcraft_plugins::loader::{Job, Loads};
 use vectorcraft_plugins::permissions::GrantToken;
@@ -682,31 +683,6 @@ fn write_atomic(_: &Path, _: &[u8]) -> std::io::Result<()> {
     Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "no file system"))
 }
 
-/// A lock file this process locked, unlocked when it is dropped. A child process that any thread
-/// starts holds a copy of the file's handle until it runs its program, and the lock is only freed
-/// by closing every copy or by unlocking.
-pub(crate) struct LockedFile(std::fs::File);
-
-impl LockedFile {
-    /// `file`, which the caller has locked.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn new(file: std::fs::File) -> Self {
-        LockedFile(file)
-    }
-
-    /// The locked file.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn file(&self) -> &std::fs::File {
-        &self.0
-    }
-}
-
-impl Drop for LockedFile {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
-
 /// [`DISABLED_LOCK`] in the plug-in store `dir`, locked until it is dropped, waiting while
 /// another window or process holds it, or another handle in this process. The file is opened for
 /// reading and writing (a handle that only appends can't be locked on Windows) and is never
@@ -1260,37 +1236,21 @@ impl Session {
     /// Lays every document out again when the installed Language packs changed since the last
     /// call (an install in the background ended, or a pack was removed), since spelling and
     /// hyphenation in their languages change → whether an install or index fetch is still running,
-    /// so the app looks again. The app calls it as its frames go by.
+    /// so the app looks again. The type is measured as after a change of the fonts
+    /// ([`Session::poll_fonts`]), so a document with an interaction open waits until it ends. The
+    /// app calls it as its frames go by.
     pub fn poll_language_packs(&mut self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            // Busy first: an install moves the generation on before it ends, so when none is
-            // running any more its change is read below.
+            // Busy first: an install counts its change before it ends, so when none is running any
+            // more its change is measured below.
             let busy = crate::packs::busy();
-            let now = crate::packs::generation();
-            if now != self.packs_seen {
-                self.packs_seen = now;
-                for index in 0..self.docs.len() {
-                    // A document in the back is measured in its own composite fonts, lent for the
-                    // measuring, as `measure_back_document` does: the front document's are the
-                    // ones registered, and one of the same name may differ.
-                    let back_fonts = (self.active != Some(index)).then(|| self.docs.get(index).map(|st| st.doc.composite_fonts.clone())).flatten();
-                    let lent = back_fonts.as_ref().map(|fonts| vectorcraft_text::FontDb::global().lend_document_composite_fonts(fonts));
-                    // Type in a language of its own may break its lines elsewhere now: it is
-                    // measured again (not an edit), so its selection box and hits follow.
-                    self.refresh_document_text_bounds(index, |t| t.runs.iter().any(|r| r.style.language.is_some()));
-                    drop(lent);
-                    if let Some(st) = self.docs.get_mut(index) {
-                        st.revision += 1;
-                    }
-                }
-            }
+            self.poll_fonts();
             busy
         }
         // The web build has no packs.
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = self.packs_seen;
             false
         }
     }

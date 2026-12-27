@@ -2,7 +2,8 @@
 //! `prefs.export`, `prefs.import`.
 //!
 //! [`PREF_SPECS`] is the single source of truth for every preference: its category, section,
-//! label and value kind. The Preferences dialog renders from it and `prefs.set` validates with it.
+//! label, value kind and where people change it ([`PrefControl`]). The Preferences dialog renders from it and
+//! `prefs.set` validates with it.
 
 use std::path::PathBuf;
 
@@ -12,6 +13,7 @@ use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, str_par
 use crate::units::Measure;
 use crate::{CONVERT_TO_ARTBOARDS_OFFSET_RANGE, ConfinedFolder, Prefs};
 use vectorcraft_doc::{GridPrefs, Unit};
+use vectorcraft_tools::addons::measure_inspect::DIVISIONS_RANGE;
 
 /// What kind of value a preference holds.
 #[derive(Clone, Copy, Debug)]
@@ -50,6 +52,29 @@ pub struct PrefSpec {
     pub section: &'static str,
     pub label: &'static str,
     pub kind: PrefKind,
+    /// Where people change it.
+    pub control: PrefControl,
+}
+
+/// Where people change a preference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefControl {
+    /// A row in the Preferences window. The window leaves the row out where the preference has no effect.
+    Row,
+    /// Another control, named here in English. The app still reads the preference.
+    At(&'static str),
+    /// A gesture that always works, named here in English. The preference is stored and nothing reads it.
+    Always(&'static str),
+}
+
+impl PrefControl {
+    /// The English name of the control or gesture that replaces the Preferences window's row, `None` for a row.
+    pub fn place(self) -> Option<&'static str> {
+        match self {
+            PrefControl::Row => None,
+            PrefControl::At(place) | PrefControl::Always(place) => Some(place),
+        }
+    }
 }
 
 /// Categories in Illustrator's order.
@@ -105,6 +130,16 @@ pub const EAST_ASIAN_UNITS: &[(&str, &str)] = &{
     out
 };
 const LINE_STYLE: &[(&str, &str)] = &[("lines", "Lines"), ("dots", "Dots")];
+/// The sets of Smart Guides › Construction Guide Angles (`constructionAngles`), as (value, label). The first one is the
+/// default.
+pub const CONSTRUCTION_ANGLES: &[(&str, &str)] = &[
+    ("90° & 45° Angles", "90° & 45° Angles"),
+    ("30° Angles", "30° Angles"),
+    ("45° Angles", "45° Angles"),
+    ("60° Angles", "60° Angles"),
+    ("90° Angles", "90° Angles"),
+    ("90° & 45° & 30° Angles", "90° & 45° & 30° Angles"),
+];
 /// Performance › Graphics Processor (`gpuPreference`), read by the desktop app at startup. The
 /// values are WebGPU's power preferences plus `automatic`; 0.5.0's default, `powerSaving`, reads as
 /// `automatic` (#502).
@@ -120,29 +155,48 @@ const LINUX_DISPLAY_SERVERS: &[(&str, &str)] =
 const BLACK: &[(&str, &str)] = &[("accurate", "Display All Blacks Accurately"), ("rich", "Display All Blacks as Rich Black")];
 const BLACK_OUT: &[(&str, &str)] = &[("accurate", "Output All Blacks Accurately"), ("rich", "Output All Blacks as Rich Black")];
 
+/// One [`PREF_SPECS`] entry: `p!(key, category, section, label, kind)`, with a row in the Preferences window.
+/// `p!(at "place", …)` is changed by the control named and has no row; `p!(always "gesture", …)` is stored
+/// but no longer read, because the gesture named always works ([`PrefControl`]).
 macro_rules! p {
+    (at $place:literal, $($rest:tt)*) => {
+        PrefSpec { control: PrefControl::At($place), ..p!($($rest)*) }
+    };
+    (always $gesture:literal, $($rest:tt)*) => {
+        PrefSpec { control: PrefControl::Always($gesture), ..p!($($rest)*) }
+    };
     ($key:literal, $cat:literal, $sec:literal, $label:literal, bool) => {
-        PrefSpec { key: $key, category: $cat, section: $sec, label: $label, kind: PrefKind::Bool }
+        p!(@row $key, $cat, $sec, $label, PrefKind::Bool)
     };
     ($key:literal, $cat:literal, $sec:literal, $label:literal, num($min:expr, $max:expr, $unit:literal)) => {
-        PrefSpec { key: $key, category: $cat, section: $sec, label: $label, kind: PrefKind::Num { min: $min, max: $max, unit: $unit } }
+        p!(@row $key, $cat, $sec, $label, PrefKind::Num { min: $min, max: $max, unit: $unit })
     };
     ($key:literal, $cat:literal, $sec:literal, $label:literal, len($min:expr, $max:expr, $m:ident)) => {
-        PrefSpec { key: $key, category: $cat, section: $sec, label: $label, kind: PrefKind::Length { min: $min, max: $max, measure: Measure::$m } }
+        p!(@row $key, $cat, $sec, $label, PrefKind::Length { min: $min, max: $max, measure: Measure::$m })
     };
     ($key:literal, $cat:literal, $sec:literal, $label:literal, int($min:expr, $max:expr)) => {
-        PrefSpec { key: $key, category: $cat, section: $sec, label: $label, kind: PrefKind::Int { min: $min, max: $max } }
+        p!(@row $key, $cat, $sec, $label, PrefKind::Int { min: $min, max: $max })
     };
     ($key:literal, $cat:literal, $sec:literal, $label:literal, choice($c:expr)) => {
-        PrefSpec { key: $key, category: $cat, section: $sec, label: $label, kind: PrefKind::Choice($c) }
+        p!(@row $key, $cat, $sec, $label, PrefKind::Choice($c))
     };
     ($key:literal, $cat:literal, $sec:literal, $label:literal, color) => {
-        PrefSpec { key: $key, category: $cat, section: $sec, label: $label, kind: PrefKind::Color }
+        p!(@row $key, $cat, $sec, $label, PrefKind::Color)
     };
     ($key:literal, $cat:literal, $sec:literal, $label:literal, text) => {
-        PrefSpec { key: $key, category: $cat, section: $sec, label: $label, kind: PrefKind::Text }
+        p!(@row $key, $cat, $sec, $label, PrefKind::Text)
+    };
+    (@row $key:expr, $cat:expr, $sec:expr, $label:expr, $kind:expr) => {
+        PrefSpec { key: $key, category: $cat, section: $sec, label: $label, kind: $kind, control: PrefControl::Row }
     };
 }
+
+/// A preference of each kind that has no row in the Preferences window, for the tests of [`PrefControl`].
+#[cfg(test)]
+pub(crate) const ROWLESS_SAMPLES: [PrefSpec; 2] = [
+    p!(at "Layers panel menu", "showToolTips", "General", "Options", "Show Tool Tips", bool),
+    p!(always "Shift+Click with the Pen tool", "cornerRadius", "General", "", "Corner Radius", len(0.0, 1296.0, General)),
+];
 
 pub const PREF_SPECS: &[PrefSpec] = &[
     // General
@@ -154,13 +208,19 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("interpolateControlPoints", "General", "Options", "Interpolate Control Points When Moving Anchors", bool),
     p!("deleteKeepsPathsJoined", "General", "Options", "Delete Removes Anchor Points and Keeps Paths Joined", bool),
     p!("doubleClickAddsAnchorPoints", "General", "Options", "Double-Click Adds Anchor Points", bool),
-    p!("easeArcEnds", "General", "Options", "Ease Arc Ends Toward the Chord", bool),
-    p!("keepEllipseAnchorsLive", "General", "Options", "Keep Ellipses with Other Anchor Counts Live", bool),
-    p!("paintbrushClickDrawsDot", "General", "Options", "Paintbrush Click Draws a Dot", bool),
+    p!(at "Arc Segment Tool Options", "easeArcEnds", "General", "Options", "Ease Arc Ends Toward the Chord", bool),
+    p!(at "Ellipse Tool Options", "keepEllipseAnchorsLive", "General", "Options", "Keep Ellipses with Other Anchor Counts Live", bool),
+    p!(at "Paintbrush Tool Options", "paintbrushClickDrawsDot", "General", "Options", "Paintbrush Click Draws a Dot", bool),
     p!("repeatOptionsOnMake", "General", "Repeat", "Open Repeat Options After Making a Repeat", bool),
     p!("repeaterLastSettings", "General", "Repeat", "Start New Repeaters From the Last Settings", bool),
-    p!("repeatPreviewRadialMirror", "General", "Repeat", "Preview in Radial and Mirror Repeat Options", bool),
-    p!("repeaterResizeChangesCount", "General", "Repeat", "Resize Repeater Grids by Changing the Copy Count", bool),
+    p!(
+        at "Repeater panel: Resize Changes Copy Count",
+        "repeaterResizeChangesCount",
+        "General",
+        "Repeat",
+        "Resize Repeater Grids by Changing the Copy Count",
+        bool
+    ),
     p!("usePreciseCursors", "General", "Options", "Use Precise Cursors", bool),
     p!("showToolTips", "General", "Options", "Show Tool Tips", bool),
     p!("showToolCards", "General", "Options", "Show Tool Cards", bool),
@@ -173,6 +233,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("repeaterReleaseSelectsShapes", "General", "Repeat", "Select Only the Shapes When Releasing a Repeater", bool),
     p!("selectSameTintPercent", "General", "Options", "Select Same Tint %", bool),
     p!("showHomeScreen", "General", "Options", "Show the Home Screen When No Documents Are Open", bool),
+    p!("actionStudioAutoRecord", "General", "Options", "Start Action Studio Recording Automatically", bool),
     p!("newDocumentClipboardPreset", "General", "New Document", "Offer a Clipboard Preset Sized to Copied Art", bool),
     p!("usePreviewBounds", "General", "Options", "Use Preview Bounds", bool),
     p!("alignOpticalCenters", "General", "Options", "Align by Optical Center", bool),
@@ -187,12 +248,20 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("scaleSymbolArtStrokes", "General", "Options", "Scale Strokes in Symbol Instances", bool),
     p!("trimInnerStrokeLobes", "General", "Options", "Trim Inner Stroke Lobes on Tight Curves", bool),
     p!("transformAgainFollowsHistory", "General", "Options", "Transform Again Follows Undo History", bool),
-    p!("wireframesTraceStrokesAsLines", "General", "Options", "Expand as Wireframes Traces Strokes as Single Lines", bool),
+    p!(
+        at "3D and Materials panel: Trace Strokes as Single Lines",
+        "wireframesTraceStrokesAsLines",
+        "General",
+        "Options",
+        "Expand as Wireframes Traces Strokes as Single Lines",
+        bool
+    ),
     p!("zoomWithMouseWheel", "General", "Options", "Zoom with Mouse Wheel", bool),
     p!("ctrlWheelScrollsSideways", "General", "Options", "Scroll Sideways with Cmd/Ctrl + Wheel", bool),
     p!("altSelectsMenuBar", "General", "Options", "Alt Key Selects the Menu Bar", bool),
     p!("scrubNumericFields", "General", "Options", "Scrub Numeric Fields by Dragging", bool),
     p!("wholeInkPercents", "General", "Options", "Show CMYK and Gray Percents as Whole Numbers", bool),
+    p!("showSelectionCountInControlBar", "General", "Options", "Show Selection Count in Control Bar", bool),
     p!("trackpadRotateView", "General", "Options", "Trackpad Gesture to Rotate View", bool),
     p!("panWithSpaceWithoutClick", "General", "Options", "Pan Without Clicking While Holding Space", bool),
     p!("holdToolKeys", "General", "Options", "Hold a Tool Shortcut to Use the Tool Temporarily", bool),
@@ -200,6 +269,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("keyHoldDelay", "General", "Options", "Hold Shortcut Delay", num(0.2, 1.0, "s")),
     p!("escapeDeselects", "General", "Options", "Escape Deselects", bool),
     p!("boundingBoxWhileMovingAndDrawing", "General", "Options", "Show Bounding Box While Moving and Drawing", bool),
+    p!("boundingBoxStaysSquare", "General", "Options", "Keep Bounding Box Square to the Page", bool),
     // Selection & Anchor Display
     p!("selectionTolerance", "Selection & Anchor Display", "Selection", "Tolerance", num(1.0, 8.0, "px")),
     p!(
@@ -213,9 +283,23 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("selectBlendsAndEnvelopesByArt", "Selection & Anchor Display", "Selection", "Select Blends and Envelopes by Artwork", bool),
     p!("selectInsideUnfilledShapes", "Selection & Anchor Display", "Selection", "Select Inside Unfilled Shapes", bool),
     p!("selectNewlyDrawnObjects", "Selection & Anchor Display", "Selection", "Select Newly Drawn Objects", bool),
-    p!("scissorsCutWidthProfile", "Selection & Anchor Display", "Selection", "Cut Width Profiles with Scissors (Shift+Alt)", bool),
+    p!(
+        always "Shift+Alt+Click with the Scissors tool",
+        "scissorsCutWidthProfile",
+        "Selection & Anchor Display",
+        "Selection",
+        "Cut Width Profiles with Scissors (Shift+Alt)",
+        bool
+    ),
     p!("selectWidthEditedPaths", "Selection & Anchor Display", "Selection", "Select Paths Edited with Width Tool", bool),
-    p!("widthToolStartArrow", "Selection & Anchor Display", "Selection", "Show a Start Arrow with the Width Tool", bool),
+    p!(
+        at "Control bar with the Width tool: Start Arrow",
+        "widthToolStartArrow",
+        "Selection & Anchor Display",
+        "Selection",
+        "Show a Start Arrow with the Width Tool",
+        bool
+    ),
     p!("highlightSimilarObjects", "Selection & Anchor Display", "Selection", "Highlight Similar Objects", bool),
     p!("snapToPointTolerance", "Selection & Anchor Display", "Selection", "Snap to Point", num(1.0, 8.0, "px")),
     p!("ctrlClickSelectsBehind", "Selection & Anchor Display", "Selection", "Cmd/Ctrl-Click to Select Objects Behind", bool),
@@ -227,9 +311,17 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         bool
     ),
     p!("zoomToSelection", "Selection & Anchor Display", "Selection", "Zoom to Selection", bool),
+    p!(
+        "arrowKeysNudgeAfterLayersClick",
+        "Selection & Anchor Display",
+        "Selection",
+        "Arrow Keys Nudge Artwork After a Click in the Layers Panel",
+        bool
+    ),
     p!("moveLockedWithArtboard", "Selection & Anchor Display", "Selection", "Move Locked and Hidden Artwork with Artboard", bool),
     p!("reshapeKeepsHandleAngles", "Selection & Anchor Display", "Selection", "Keep Handle Angles When Reshaping Segments", bool),
     p!("cmdDragScalesHandles", "Selection & Anchor Display", "Selection", "Cmd/Ctrl-Drag Scales Both Handles in Proportion", bool),
+    p!("altDragKeepsCopy", "Selection & Anchor Display", "Selection", "Alt-Drag Keeps the Copy When Alt Is Released First", bool),
     p!("anchorSize", "Selection & Anchor Display", "Anchor Points, Handle, and Bounding Box Display", "Anchor Size", int(1, 7)),
     p!(
         "handleStyle",
@@ -291,6 +383,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("placeholderText", "Type", "Options", "Fill New Type Objects With Placeholder Text", bool),
     p!("typedLists", "Type", "Options", "Start Lists From Typed Markers", bool),
     p!("fontsFolder", "Type", "Options", "Additional Fonts Folder", text),
+    p!("loadDocumentFonts", "Type", "Options", "Load Fonts From the Document's Fonts Folder", bool),
     // Units
     p!("unitsGeneral", "Units", "", "General", choice(UNITS)),
     p!("unitsStroke", "Units", "", "Stroke", choice(UNITS)),
@@ -317,25 +410,26 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("objectHighlighting", "Smart Guides", "Display Options", "Object Highlighting", bool),
     p!("transformToolsGuides", "Smart Guides", "Display Options", "Transform Tools", bool),
     p!("constructionGuides", "Smart Guides", "Display Options", "Construction Guides", bool),
-    p!(
-        "constructionAngles",
-        "Smart Guides",
-        "Display Options",
-        "Construction Guide Angles",
-        choice(&[
-            ("90° & 45° Angles", "90° & 45° Angles"),
-            ("30° Angles", "30° Angles"),
-            ("45° Angles", "45° Angles"),
-            ("60° Angles", "60° Angles"),
-            ("90° Angles", "90° Angles"),
-            ("90° & 45° & 30° Angles", "90° & 45° & 30° Angles"),
-        ])
-    ),
+    p!("constructionAngles", "Smart Guides", "Display Options", "Construction Guide Angles", choice(CONSTRUCTION_ANGLES)),
     p!("typePathAngleTicks", "Smart Guides", "Display Options", "Angle Ticks for Type on a Path", bool),
     p!("anchorPathLabels", "Smart Guides", "Display Options", "Anchor/Path Labels", bool),
     p!("measurementLabels", "Smart Guides", "Display Options", "Measurement Labels", bool),
-    p!("measureCurveNormals", "Smart Guides", "Measure & Inspect", "Show Curve Normals", bool),
-    p!("measureCurveNormalDivisions", "Smart Guides", "Measure & Inspect", "Curve Normal Divisions", int(2, 1000)),
+    p!(
+        always "holding Shift or Alt over a curve with the Measure & Inspect tool",
+        "measureCurveNormals",
+        "Smart Guides",
+        "Measure & Inspect",
+        "Show Curve Normals",
+        bool
+    ),
+    p!(
+        at "Measure & Inspect Tool Options: Curve Normal Divisions",
+        "measureCurveNormalDivisions",
+        "Smart Guides",
+        "Measure & Inspect",
+        "Curve Normal Divisions",
+        int(DIVISIONS_RANGE.0 as i64, DIVISIONS_RANGE.1 as i64)
+    ),
     p!("spacingGuides", "Smart Guides", "Display Options", "Spacing Guides", bool),
     p!("drawingSpacingGuides", "Smart Guides", "Display Options", "Drawing Spacing Guides", bool),
     p!("distanceGuides", "Smart Guides", "Display Options", "Invoke Distance Guides", bool),
@@ -344,7 +438,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("snapToLastLocation", "Smart Guides", "Display Options", "Snap to Last Location", bool),
     p!("snapMovedNearest", "Smart Guides", "Display Options", "Snap Moved Objects by Nearest Point", bool),
     p!("allowSnapping", "Smart Guides", "", "Allow Snapping", bool),
-    p!("snapToSizeReference", "Smart Guides", "", "Snap to Size Reference", bool),
+    p!(at "Snapping menu: Mark Size Reference and Clear Size Reference", "snapToSizeReference", "Smart Guides", "", "Snap to Size Reference", bool),
     p!("snapToSlices", "Smart Guides", "", "Snap to Slices", bool),
     p!("forceSnapToGrid", "Smart Guides", "", "Force Snap to Grid", bool),
     p!("preferSnapTargetsOverGrid", "Smart Guides", "", "Prioritize Snap Targets Over Grid", bool),
@@ -366,20 +460,34 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         choice(&[
             ("en-US", "English: USA"),
             ("en-GB", "English: UK"),
+            ("en-CA", "English: Canadian"),
             ("de", "German"),
             ("de-CH", "German: Swiss"),
             ("fr", "French"),
+            ("fr-CA", "French: Canadian"),
             ("it", "Italian"),
             ("es", "Spanish"),
             ("ca", "Catalan"),
             ("pt", "Portuguese"),
+            ("pt-BR", "Portuguese: Brazilian"),
             ("nl", "Dutch"),
             ("da", "Danish"),
             ("sv", "Swedish"),
             ("fi", "Finnish"),
             ("nb", "Norwegian"),
+            ("nn", "Norwegian: Nynorsk"),
+            ("is", "Icelandic"),
+            ("et", "Estonian"),
+            ("lv", "Latvian"),
+            ("lt", "Lithuanian"),
             ("pl", "Polish"),
             ("cs", "Czech"),
+            ("sk", "Slovak"),
+            ("sl", "Slovenian"),
+            ("hu", "Hungarian"),
+            ("ro", "Romanian"),
+            ("el", "Greek"),
+            ("uk", "Ukrainian"),
             ("ru", "Russian"),
             ("bg", "Bulgarian"),
             ("sr-Cyrl", "Serbian: Cyrillic"),
@@ -403,14 +511,17 @@ pub const PREF_SPECS: &[PrefSpec] = &[
             ("ur", "Urdu"),
             ("ne", "Nepali"),
             ("kok", "Konkani"),
-            ("sd", "Sindhi")
+            ("sd", "Sindhi"),
+            ("mai", "Maithili"),
+            ("bho", "Bhojpuri"),
+            ("ks", "Kashmiri: Arabic"),
+            ("ks-Deva", "Kashmiri: Devanagari")
         ])
     ),
     p!("hyphenationExceptions", "Hyphenation", "", "Exceptions", text),
     // Plug-ins & Scratch Disks
     p!("pluginsFolder", "Plug-ins & Scratch Disks", "Plug-ins", "Additional Plug-ins Folder", text),
     p!("pluginZipArchives", "Plug-ins & Scratch Disks", "Plug-ins", "Look Inside ZIP Archives", bool),
-    p!("showCenterlineCommand", "Plug-ins & Scratch Disks", "Plug-ins", "Show Centerline Command", bool),
     // The instructions each object filter run gets: Large gives at least 250 M besides those for each byte of input.
     p!(
         "pluginInstructionBudget",
@@ -430,7 +541,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         choice(&[("dark", "Dark"), ("mediumDark", "Medium Dark"), ("mediumLight", "Medium Light"), ("light", "Light")])
     ),
     p!("uiColorScheme", "User Interface", "", "Color Scheme", choice(&[("modern", "Modern"), ("classic", "Classic")])),
-    p!("uiContrast", "User Interface", "", "Contrast", choice(&[("standard", "Standard"), ("high", "High")])),
+    p!("uiContrast", "User Interface", "", "Contrast", choice(&[("standard", "Standard"), ("high", "High"), ("system", "System")])),
     p!(
         "uiAccent",
         "User Interface",
@@ -456,7 +567,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("taskBarPaintPopover", "User Interface", "", "Task Bar Fill and Stroke Popovers", bool),
     p!("hideStatusBarSnapping", "User Interface", "", "Hide Snapping Controls in the Status Bar", bool),
     p!("hidePropertiesSnapOptions", "User Interface", "", "Hide Snap Options in the Properties Panel", bool),
-    p!("swatchGroupFolders", "User Interface", "", "Open Swatch Color Groups as Folders", bool),
+    p!(at "Swatches panel menu", "swatchGroupFolders", "User Interface", "", "Open Swatch Color Groups as Folders", bool),
     p!("toolGroupLabels", "User Interface", "", "Show Tool Group Labels", bool),
     p!("toolStripsInRow", "User Interface", "", "Torn-Off Tool Groups in a Row", bool),
     p!("addToolSubmenus", "User Interface", "", "Add Tool… Menu in Submenus", bool),
@@ -464,6 +575,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("toolIconSize", "User Interface", "", "Tool Icon Size", choice(&[("regular", "Regular"), ("large", "Large"), ("extraLarge", "Extra Large")])),
     p!("openDocumentsAsTabs", "User Interface", "", "Open Documents As Tabs", bool),
     p!("largeTabs", "User Interface", "", "Large Tabs", bool),
+    p!("compactTabs", "User Interface", "", "Compact Tabs", bool),
     p!("regularWidthTabTitles", "User Interface", "", "Regular-Width Tab Titles", bool),
     p!("menuToggleCheckmarks", "User Interface", "Menus", "Use Checkmarks for Menu Toggles", bool),
     p!("systemTitleBar", "User Interface", "", "System Title Bar", bool),
@@ -495,8 +607,23 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("backgroundSave", "File Handling", "", "Enable Background Save", bool),
     p!("backgroundExport", "File Handling", "", "Enable Background Export", bool),
     p!("exportAsRasterOptions", "File Handling", "", "Show Raster Options in Export As", bool),
-    p!("exportForScreensExtended", "File Handling", "", "Export for Screens: Show Extended Options", bool),
-    p!("exportSelectionPerObject", "File Handling", "", "Export Selection: One Asset Per Object", bool),
+    p!(
+        at "Export for Screens: More Options",
+        "exportForScreensExtended",
+        "File Handling",
+        "",
+        "Export for Screens: Show Extended Options",
+        bool
+    ),
+    p!(
+        at "File › Export Selection as Multiple Assets…",
+        "exportSelectionPerObject",
+        "File Handling",
+        "",
+        "Export Selection: One Asset Per Object",
+        bool
+    ),
+    p!("warnTypeOverArtboardEdge", "File Handling", "", "Warn When Type Runs Over an Artboard's Edge", bool),
     p!("autosaveRecovery", "File Handling", "Data Recovery", "Automatically Save Recovery Data", bool),
     p!("autosaveInterval", "File Handling", "Data Recovery", "Save Every", int(1, 60)),
     p!("recoveryFolder", "File Handling", "Data Recovery", "Recovery Folder", text),
@@ -601,6 +728,8 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         "Convert to Artboards Offset",
         len(CONVERT_TO_ARTBOARDS_OFFSET_RANGE.0, CONVERT_TO_ARTBOARDS_OFFSET_RANGE.1, General)
     ),
+    // The Artboards panel: a plain click on a row also chooses the Artboard tool.
+    p!("artboardsPanelSelectsTool", "General", "Artboards Panel", "Artboards Panel Click Selects the Artboard Tool", bool),
 ];
 
 pub fn spec(key: &str) -> Option<&'static PrefSpec> {
@@ -890,6 +1019,17 @@ impl Session {
         std::mem::take(&mut self.prefs_resets)
     }
 
+    /// Give every open document the grid of the preferences, also one that opened with a grid of its own.
+    fn apply_grid_to_documents(&mut self) {
+        let grid = self.prefs.grid();
+        for st in &mut self.docs {
+            if st.doc.grid != grid {
+                std::sync::Arc::make_mut(&mut st.doc).grid = grid.clone();
+                st.revision += 1;
+            }
+        }
+    }
+
     /// Replace the preferences and push the ones with engine-side consumers into open documents
     /// and the renderer (grid, history depth, render threads).
     pub fn apply_prefs(&mut self, p: Prefs) {
@@ -1027,12 +1167,12 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Preference",
             [],
             None,
-            "{key, value} or {values: {key: value, …}, documentUnits?: bool=true} set preferences (validated; see prefs.list; lengths in pt or strings with a unit; unitsGeneral also sets the active document's units, one undo step, unless documentUnits is false; the eyedropper group takes a partial object, as eyedropper.setOptions, and a group given anything but an object is an error; a new recoveryFolder must be a folder that can be listed and written in, and a new pluginsFolder a folder that can be listed: otherwise an error, and nothing changes; an empty value is not checked) → {key: stored value, …, warnings?: [string]}; warnings is present when regularWidthTabTitles is set on a build without the condensed tab-title font, where the preference is stored but cannot change tab titles, when pluginZipArchives is set on the web build, where the preference is stored but .zip archives are not read, or when invertTextSelection is turned on without a window that can invert the colors under selected text",
+            "{key, value} or {values: {key: value, …}, documentUnits?: bool=true} set preferences (validated; see prefs.list; lengths in pt or strings with a unit; unitsGeneral also sets the active document's units, one undo step, unless documentUnits is false; gridlineEvery or gridSubdivisions, also when given the value it has, gives every open document the grid of both, without an undo step; the eyedropper group takes a partial object, as eyedropper.setOptions, and a group given anything but an object is an error; a new recoveryFolder must be a folder that can be listed and written in, and a new pluginsFolder a folder that can be listed: otherwise an error, and nothing changes; an empty value is not checked) → {key: stored value, …, warnings?: [string]}; warnings is present when regularWidthTabTitles is set on a build without the condensed tab-title font, where the preference is stored but cannot change tab titles, when pluginZipArchives is set on the web build, where the preference is stored but .zip archives are not read, or when invertTextSelection is turned on without a window that can invert the colors under selected text; it also names each preference set that is stored but no longer read, because a gesture replaces it",
             always,
             set
         ),
         cmd!(query "prefs.reset", "Reset Preferences", [], None, "{category?: string} reset one category (or everything, with category left out) to defaults; an unknown category or one that is not a string is an error", always, reset),
-        cmd!(query "prefs.list", "List Preferences", [], None, "{} → [{key, category, section, label, kind, value, …}] every preference; under automation read roots a folder preference's value outside them is null; on a build without the condensed tab-title font, the regularWidthTabTitles row also has warnings: [string]; on the web build the pluginZipArchives row has warnings because the web build does not read .zip archives; the invertTextSelection row has warnings while it is on without a window that can invert colors", always, list),
+        cmd!(query "prefs.list", "List Preferences", [], None, "{} → [{key, category, section, label, kind, value, control?, …}] every preference; control names, in English, the control or gesture that replaced the preference's row in the Preferences window; under automation read roots a folder preference's value outside them is null; on a build without the condensed tab-title font, the regularWidthTabTitles row also has warnings: [string]; on the web build the pluginZipArchives row has warnings because the web build does not read .zip archives; the invertTextSelection row has warnings while it is on without a window that can invert colors", always, list),
         cmd!(
             query "prefs.export",
             "Export Preferences",
@@ -1047,7 +1187,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Preferences",
             [],
             None,
-            "{path? | data?: the file's text} apply the preferences of a file prefs.export wrote (at most 1 MB). Every value is checked first, as prefs.set checks it: another format, a newer version, an unknown preference, a value of the wrong type or out of range, or a folder preference (for scratchPrimary and scratchSecondary, a folder; the choices Startup and None are read) is an error, and nothing changes. A preference an earlier version had (addToolMenuBeside) is skipped and not counted; a file that holds nothing else is an error, as an empty one is. Preferences the file leaves out keep their values; the open document's units stay as they are; no undo step; not a command.batch step or a dialog's preview → {imported: count, warnings?: [string]}. The reply includes warnings when the file sets regularWidthTabTitles to true on a build without the condensed tab-title face, includes pluginZipArchives on the web build, which does not read .zip archives, or sets invertTextSelection to true without a window that can invert the colors under selected text.",
+            "{path? | data?: the file's text} apply the preferences of a file prefs.export wrote (at most 1 MB). Every value is checked first, as prefs.set checks it: another format, a newer version, an unknown preference, a value of the wrong type or out of range, or a folder preference (for scratchPrimary and scratchSecondary, a folder; the choices Startup and None are read) is an error, and nothing changes. A preference an earlier version had (addToolMenuBeside, cornerToolUsesLastRadius, repeatPreviewRadialMirror, showCenterlineCommand) is skipped and not counted; a file that holds nothing else is an error, as an empty one is. Preferences the file leaves out keep their values; the open document's units stay as they are; no undo step; not a command.batch step or a dialog's preview → {imported: count, warnings?: [string]}. The reply includes warnings when the file sets regularWidthTabTitles to true on a build without the condensed tab-title face, includes pluginZipArchives on the web build, which does not read .zip archives, or sets invertTextSelection to true without a window that can invert the colors under selected text.",
             always,
             import
         ),
@@ -1072,7 +1212,7 @@ pub const FOLDER_PREFS: [&str; 6] = ["fontsFolder", "pluginsFolder", "scratchPri
 pub const CONFINED_FOLDERS: [&str; 2] = ["fontsFolderConfined", "pluginsFolderConfined"];
 
 /// Preferences that earlier versions had. Their files name these keys, and `prefs.import` skips them.
-const REMOVED_PREFS: [&str; 1] = ["addToolMenuBeside"];
+const REMOVED_PREFS: [&str; 4] = ["addToolMenuBeside", "cornerToolUsesLastRadius", "repeatPreviewRadialMirror", "showCenterlineCommand"];
 
 /// The scratch disk choices that are not folders.
 pub const SCRATCH_CHOICES: [&str; 2] = ["Startup", "None"];
@@ -1183,14 +1323,17 @@ pub(crate) fn import_for_build(s: &mut Session, p: &Value, face_embedded: bool, 
 
 /// The preferences as `prefs.get`, `prefs.list`, `prefs.set` and `prefs.reset` show them to the
 /// request being served. Under automation read roots, a folder preference ([`FOLDER_PREFS`]) outside
-/// them is `null`, as `ui.inspect` leaves it out, and an export preset's `folder` outside them is
-/// left out. An empty value (the default folder) and a scratch
+/// them is `null`, as `ui.inspect` leaves it out, an export preset's `folder` outside them is
+/// left out, and a page background image outside them in Save for Web's settings and presets is
+/// empty ([`super::webexport::leave_out_hidden_backgrounds`]), as one a script's command may not read is. An empty value (the default folder) and a scratch
 /// disk choice ([`SCRATCH_CHOICES`]) are shown. Without roots the preferences are shown as they are,
 /// without the records of who chose a folder ([`CONFINED_FOLDERS`]).
 fn shown_prefs(prefs: &Prefs) -> Value {
     let mut all = prefs.to_json();
     if let Some(all) = all.as_object_mut() {
         all.retain(|key, _| !CONFINED_FOLDERS.contains(&key.as_str()));
+        // Also for a script's command, which `webExport.settings` answers by the same rule.
+        super::webexport::leave_out_hidden_backgrounds(all);
     }
     if crate::file_access::current().is_none() {
         return all;
@@ -1240,6 +1383,14 @@ fn preference_warning(s: &Session, key: &str, face_embedded: bool, web_build: bo
     }
 }
 
+/// Says that a preference replaced by a gesture that always works ([`PrefControl::Always`]) is stored but has no effect.
+pub(crate) fn unread_warning(sp: &PrefSpec) -> Option<String> {
+    match sp.control {
+        PrefControl::Always(gesture) => Some(format!("{} is stored but has no effect: {gesture} always works.", sp.key)),
+        PrefControl::Row | PrefControl::At(_) => None,
+    }
+}
+
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
     set_for_build(s, p, vectorcraft_text::craft_fonts::has_tab_title_face(), cfg!(target_arch = "wasm32"))
 }
@@ -1261,6 +1412,10 @@ pub(crate) fn set_for_build(s: &mut Session, p: &Value, face_embedded: bool, web
     }
     s.prefs.check_folders(&values).map_err(EngineError::Other)?;
     s.apply_prefs_with_trimming(next, values.contains_key("trimInnerStrokeLobes"));
+    // A grid set to the size the preferences already have still replaces the one a document was saved with.
+    if values.contains_key("gridlineEvery") || values.contains_key("gridSubdivisions") {
+        s.apply_grid_to_documents();
+    }
     // Units ▸ General is also the open document's units (as Document Setup sets them).
     if document_units && values.contains_key("unitsGeneral") && s.active().is_some() {
         s.set_document_units(s.default_units())?;
@@ -1268,7 +1423,9 @@ pub(crate) fn set_for_build(s: &mut Session, p: &Value, face_embedded: bool, web
     let all = shown_prefs(&s.prefs);
     let mut out: serde_json::Map<String, Value> = values.keys().map(|k| (k.clone(), all[k.as_str()].clone())).collect();
     // A preference that cannot take effect in this build or window is still stored; the reply says so beside the values.
-    let warnings: Vec<&str> = values.keys().filter_map(|k| preference_warning(s, k, face_embedded, web_build)).collect();
+    let mut warnings: Vec<String> = values.keys().filter_map(|k| preference_warning(s, k, face_embedded, web_build)).map(str::to_string).collect();
+    // `prefs.import` gives no such warning: every exported file holds every preference.
+    warnings.extend(values.keys().filter_map(|k| spec(k)).filter_map(unread_warning));
     if !warnings.is_empty() {
         out.insert("warnings".into(), json!(warnings));
     }
@@ -1294,6 +1451,42 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     list_for_build(s, p, vectorcraft_text::craft_fonts::has_tab_title_face(), cfg!(target_arch = "wasm32"))
 }
 
+/// What `prefs.list` says of the preference `sp`, whose value is `value`, without warnings.
+pub(crate) fn list_row(sp: &PrefSpec, value: &Value) -> Value {
+    let mut o = json!({"key": sp.key, "category": sp.category, "section": sp.section, "label": sp.label, "value": value});
+    match sp.kind {
+        PrefKind::Bool => o["kind"] = json!("bool"),
+        PrefKind::Num { min, max, unit } => {
+            o["kind"] = json!("number");
+            o["min"] = json!(min);
+            o["max"] = json!(max);
+            o["unit"] = json!(unit);
+        }
+        PrefKind::Length { min, max, measure } => {
+            o["kind"] = json!("number");
+            o["min"] = json!(min);
+            o["max"] = json!(max);
+            o["unit"] = json!("pt");
+            o["measure"] = json!(measure.name());
+        }
+        PrefKind::Int { min, max } => {
+            o["kind"] = json!("integer");
+            o["min"] = json!(min);
+            o["max"] = json!(max);
+        }
+        PrefKind::Choice(c) => {
+            o["kind"] = json!("choice");
+            o["options"] = json!(c.iter().map(|x| x.0).collect::<Vec<_>>());
+        }
+        PrefKind::Color => o["kind"] = json!("color"),
+        PrefKind::Text => o["kind"] = json!("text"),
+    }
+    if let Some(place) = sp.control.place() {
+        o["control"] = json!(place);
+    }
+    o
+}
+
 /// Lists preferences with warnings for the given build.
 pub(crate) fn list_for_build(s: &mut Session, _: &Value, face_embedded: bool, web_build: bool) -> Result<Value> {
     s.refresh_stroke_trimming();
@@ -1302,34 +1495,7 @@ pub(crate) fn list_for_build(s: &mut Session, _: &Value, face_embedded: bool, we
         PREF_SPECS
             .iter()
             .map(|sp| {
-                let mut o = json!({"key": sp.key, "category": sp.category, "section": sp.section, "label": sp.label, "value": all[sp.key]});
-                match sp.kind {
-                    PrefKind::Bool => o["kind"] = json!("bool"),
-                    PrefKind::Num { min, max, unit } => {
-                        o["kind"] = json!("number");
-                        o["min"] = json!(min);
-                        o["max"] = json!(max);
-                        o["unit"] = json!(unit);
-                    }
-                    PrefKind::Length { min, max, measure } => {
-                        o["kind"] = json!("number");
-                        o["min"] = json!(min);
-                        o["max"] = json!(max);
-                        o["unit"] = json!("pt");
-                        o["measure"] = json!(measure.name());
-                    }
-                    PrefKind::Int { min, max } => {
-                        o["kind"] = json!("integer");
-                        o["min"] = json!(min);
-                        o["max"] = json!(max);
-                    }
-                    PrefKind::Choice(c) => {
-                        o["kind"] = json!("choice");
-                        o["options"] = json!(c.iter().map(|x| x.0).collect::<Vec<_>>());
-                    }
-                    PrefKind::Color => o["kind"] = json!("color"),
-                    PrefKind::Text => o["kind"] = json!("text"),
-                }
+                let mut o = list_row(sp, &all[sp.key]);
                 if let Some(warning) = preference_warning(s, sp.key, face_embedded, web_build) {
                     o["warnings"] = json!([warning]);
                 }

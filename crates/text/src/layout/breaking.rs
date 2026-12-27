@@ -1164,7 +1164,7 @@ fn push_in(
 /// a tab or an inline graphic before it, nor inside an inseparable pair that Bunri-Kinshi keeps
 /// together. Zero-width format controls take no gap: the gap is the one between the visible
 /// characters on either side, before `end`, as the layout justifies it.
-fn closes(g: &[SGlyph], a: usize, end: usize) -> bool {
+pub(super) fn closes(g: &[SGlyph], a: usize, end: usize) -> bool {
     let Some(p) = g.get(a).filter(|p| !is_format_control(p.ch)) else { return false };
     let Some(n) = g.get(a + 1..end).and_then(|rest| rest.iter().find(|n| !is_format_control(n.ch))) else { return false };
     p.len > 0

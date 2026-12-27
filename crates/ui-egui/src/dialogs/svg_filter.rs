@@ -498,6 +498,8 @@ mod tests {
     use crate::tests::picks::{answer_dialog, open_dialogs, poll, scripted};
     use vectorcraft_engine::Session;
 
+    include!("../tests/support/dialogs/svg_filter/tests.rs");
+
     const SHIFT: &str = r#"<filter id="Shift"><feOffset dx="3"/></filter>"#;
 
     #[test]
@@ -517,16 +519,6 @@ mod tests {
             assert_eq!(fields(&app)[SELECTED], "café");
             assert_eq!(app.session.active().unwrap().history.undo.len(), 1);
         }
-    }
-
-    fn app() -> VectorcraftApp {
-        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
-        app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
-        app
-    }
-
-    fn rect(app: &mut VectorcraftApp) -> u64 {
-        app.session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap()
     }
 
     /// The fields of the open dialog, as automation lists them.
@@ -637,18 +629,6 @@ mod tests {
     }
 
     #[test]
-    fn the_dialog_draws_its_filters_and_buttons() {
-        let mut app = app();
-        rect(&mut app);
-        let mut p = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
-        crate::menus::invoke(&mut p.app(), "ui.svgFilterDialog", json!({}));
-        p.frame();
-        for name in [DEFAULT_FILTERS[0].name, "New", "OK", "Cancel"] {
-            assert!(p.shows(name), "{name} is drawn");
-        }
-    }
-
-    #[test]
     fn opened_for_an_applied_filter_ok_replaces_it() {
         let mut app = app();
         app.session.execute("svgFilter.define", &json!({"xml": SHIFT})).unwrap();
@@ -673,7 +653,6 @@ mod tests {
         answer_dialog(&mut app, dialog, &[(SELECTED, json!("Other"))], false);
         // Deleted: shown as missing, nothing selected, OK off.
         app.session.execute("svgFilter.delete", &json!({"name": "Other"})).unwrap();
-        app.session.execute("svgFilter.apply", &json!({"name": "Other", "index": 0, "item": null, "xml": ""})).ok();
         let gone = vectorcraft_doc::Effect { id: "svg.filter".into(), params: json!({"name": "Gone"}), visible: true };
         app.session
             .edit("Plant", |d, _| {

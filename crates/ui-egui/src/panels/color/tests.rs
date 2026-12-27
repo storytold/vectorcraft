@@ -1,6 +1,8 @@
 use super::*;
 use vectorcraft_engine::Session;
 
+include!("../../tests/support/panels/color/tests.rs");
+
 #[test]
 fn create_new_swatch_requires_a_drawing_but_copy_color_remains_available() {
     let enabled = |app: &VectorcraftApp, command| {
@@ -24,18 +26,6 @@ fn create_new_swatch_requires_a_drawing_but_copy_color_remains_available() {
         assert!(!enabled(&app, ColorPanelCommand::NewSwatch));
         assert!(app.run(&new_swatch, json!({})).is_err());
     }
-}
-
-fn app() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
-    app
-}
-
-fn paints_hex(app: &VectorcraftApp) -> (String, String) {
-    let (f, s) = crate::panels::current_paints(app);
-    (f.color().map(|c| c.to_hex()).unwrap_or_default(), s.color().map(|c| c.to_hex()).unwrap_or_default())
 }
 
 #[test]
@@ -237,38 +227,6 @@ fn a_color_panel_recent_chip_reapplies_its_lab_values() {
     }
 }
 
-/// Each Recent Colors chip of the Color and Swatches panels is named by its color's values in the color's own model, and
-/// hovering it shows them: hex only for an RGB color (#11408).
-#[test]
-fn a_recent_chip_shows_its_color_in_its_own_model() {
-    use crate::tests::panel_harness::Panel;
-    use craft::ui::contract::Role;
-
-    for (name, show) in [("Color", show as fn(&mut VectorcraftApp, &mut Ui)), ("Swatches", crate::panels::swatches::show)] {
-        let mut app = app();
-        app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
-        app.run("select.none", json!({})).unwrap();
-        app.session.recent_colors.clear();
-        let colors = [Color::rgb8(35, 91, 176), Color::Gray { k: 0.4 }, Color::lab(52.0, 70.0, -30.0), Color::cmyk(0.0, 1.0, 0.0, 0.0)];
-        for color in colors {
-            app.run("paint.setFill", json!({"color": color_json(&color), "keepModel": true})).unwrap();
-        }
-        assert_eq!(app.session.recent_colors.iter().copied().rev().collect::<Vec<_>>(), colors, "{name}: the stored colors");
-
-        let mut panel = Panel::new(app, show);
-        for value in ["C 0% M 100% Y 0% K 0%", "K 40%", "L 52 a 70 b -30", "#235bb0"] {
-            panel.frame();
-            assert!(panel.shows_role(value, Role::LIST_BOX_OPTION), "{name}: a chip named {value}");
-            assert!(panel.painted(value).is_empty(), "{name}: {value} is not painted before the chip is hovered");
-            panel.hover(value);
-            panel.advance(2.0);
-            panel.frame();
-            panel.frame();
-            assert!(!panel.painted(value).is_empty(), "{name}: the tooltip shows {value}");
-        }
-    }
-}
-
 /// A printable color is mapped once under the color settings in use, whatever asks for it, and again under others. RGB
 /// and Lab colors with the same components are kept apart, and a document that is not CMYK maps nothing.
 #[test]
@@ -381,7 +339,8 @@ fn web_safe_sliders_keep_the_color_picked_on_the_spectrum() {
                     assert_eq!(shown_mode(&panel.app()), Some(ColorPanelMode::WebColorSliders));
                 }
             }
-            let snapped = convert_to(ColorPanelMode::WebColorSliders, &Color::from_hex(&picked[0]).unwrap()).to_hex();
+            let [r, g, b] = craft::color_ui::web_safe(working_rgb(&Color::from_hex(&picked[0]).unwrap()));
+            let snapped = Color::rgb(r, g, b).to_hex();
             assert_ne!(picked[0], snapped, "the spectrum pick is outside the web-safe grid");
             assert_eq!(picked[0], picked[1], "both slider modes preserve the same spectrum pick");
         }
@@ -720,31 +679,6 @@ fn each_menus_check_follows_its_own_place() {
     }
 }
 
-/// The panel's view and the pop-ups' come back after a restart. Preferences saved without the pop-ups' view, or with
-/// one that does not read, show the pop-ups' options and Recent Colors whatever the panel's view is.
-#[test]
-fn the_pop_ups_view_comes_back_after_a_restart() {
-    let restart = |saved: &Value| {
-        let bytes = serde_json::to_vec(saved).unwrap();
-        crate::UiState::read_preferences(&bytes).expect("the preferences read").ui
-    };
-    let mut app = app();
-    app.run("ui.colorPanel", json!({"options": false})).unwrap();
-    app.run("ui.colorPanel", json!({"popup": true, "recentColors": false})).unwrap();
-    let mut saved = serde_json::to_value(&app.ui).unwrap();
-    let back = restart(&saved);
-    assert!(back.color_panel.hide_options && back.color_panel.recent_colors);
-    assert_eq!(back.color_popup, PopupView { hide_options: false, recent_colors: false });
-    for junk in [json!("hidden"), json!({"hideOptions": 1, "recentColors": "no"}), Value::Null] {
-        saved["color_popup"] = junk;
-        let back = restart(&saved);
-        assert_eq!(back.color_popup, PopupView::default());
-        assert!(back.color_panel.hide_options, "the rest of the preferences still load");
-    }
-    saved.as_object_mut().unwrap().remove("color_popup");
-    assert_eq!(restart(&saved).color_popup, PopupView::default());
-}
-
 #[test]
 fn lab_colours_show_lab_sliders_with_signed_ranges() {
     let lab = Color::lab(50.0, -20.0, 30.0);
@@ -868,8 +802,7 @@ fn a_color_picked_after_undoing_a_stop_move_recolors_the_moved_stop() {
 }
 
 /// What the panel reports runs the app's commands: a picked colour recolours the selected gradient
-/// stop and becomes the Color Guide's base, a recolour click recolours the stop in place, and a
-/// mode change converts the colour.
+/// stop and becomes the Color Guide's base, and a recolour click recolours the stop in place.
 #[test]
 fn color_panel_events_run_their_commands() {
     let mut app = app();
@@ -891,12 +824,7 @@ fn color_panel_events_run_their_commands() {
     let tgt = target_now(&app);
     recolor(&mut app, &tgt, true, false).unwrap();
     assert_eq!(stop_hexes(&app), ["#ffffff", "#00ffff"]);
-    // A mode change converts the colour.
     app.run("paint.setFill", json!({"color": "#336699"})).unwrap();
-    let tgt = target_now(&app);
-    set_mode(&mut app, &tgt, ColorPanelMode::CmykSliders).unwrap();
-    assert_eq!(picked_mode(app.ui.color_panel.mode), Some(ColorPanelMode::CmykSliders));
-    assert!(matches!(crate::panels::current_paints(&app).0.color(), Some(Color::Cmyk { .. })), "CMYK converts the colour");
     // A pick for the inactive proxy leaves the fill alone.
     let fill = paints_hex(&app).0;
     let tgt = target_now(&app);
@@ -939,7 +867,7 @@ fn rgb_percent_switches_the_units_through_the_commands() {
 }
 
 /// `ui.colorPanel {mode}` picks a mode as the panel menu does: HSB shows an RGB fill as H, S and
-/// B, and CMYK converts it as one undo step.
+/// B, and CMYK shows it as inks without editing it.
 #[test]
 fn ui_color_panel_picks_a_mode_as_the_menu_does() {
     let mut app = app();
@@ -949,12 +877,12 @@ fn ui_color_panel_picks_a_mode_as_the_menu_does() {
     assert_eq!(shown_mode(&app), Some(ColorPanelMode::HsbSliders));
     assert_eq!(app.ui.color_panel.mode, ColorPanelMode::HsbSliders);
     assert_eq!(paints_hex(&app).0, "#336699", "HSB keeps the RGB color");
+    let (paints, undo) = (crate::panels::current_paints(&app), undo_len(&app));
     assert_eq!(app.run("ui.colorPanel", json!({"mode": "cmyk"})).unwrap()["shown"], "cmyk");
-    assert!(matches!(crate::panels::current_paints(&app).0.color(), Some(Color::Cmyk { .. })), "CMYK converts the color");
-    app.run("edit.undo", json!({})).unwrap();
-    assert!(matches!(crate::panels::current_paints(&app).0.color(), Some(Color::Rgb { .. })), "undo restores it");
-    assert_eq!(paints_hex(&app).0, "#336699");
-    // `{}` reads the settings: CMYK stays picked, and the RGB fill shows in its own model.
+    assert_eq!((crate::panels::current_paints(&app), undo_len(&app)), (paints, undo), "CMYK only shows the color");
+    assert_eq!(app.run("ui.colorPanel", json!({})).unwrap()["shown"], "cmyk", "the mode stays for this color");
+    // `{}` reads the settings: CMYK stays picked, and another RGB fill shows in its own model.
+    app.run("paint.setFill", json!({"color": "#996633"})).unwrap();
     assert_eq!(
         app.run("ui.colorPanel", json!({})).unwrap(),
         json!({"mode": "cmyk", "options": true, "recentColors": true, "rgbPercent": false, "shown": "rgb"})
@@ -978,21 +906,9 @@ fn ui_color_panel_answers_an_error_for_a_mode_off_the_menu() {
     assert_eq!((picked_mode(app.ui.color_panel.mode), app.ui.color_panel.hide_options), (None, false));
 }
 
-/// `ui.colorPanel` answers every junk parameter, with and without a document, without a panic.
+/// A stop of a symbol instance's part takes no color edit, and a mode still shows its color.
 #[test]
-fn ui_color_panel_answers_junk_params_without_a_panic() {
-    let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == "ui.colorPanel").expect("registered").3;
-    let mut app = app();
-    app.run("paint.setFill", json!({"color": "#336699"})).unwrap();
-    for p in vectorcraft_testkit::strategies::junk_params(doc, "/nonexistent").into_iter().chain(vectorcraft_testkit::strategies::junk_values()) {
-        let _ = app.run("ui.colorPanel", p);
-    }
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    assert_eq!(app.run("ui.colorPanel", json!({"mode": "cmyk"})).unwrap()["mode"], "cmyk");
-}
-
-#[test]
-fn ui_color_panel_keeps_its_mode_when_a_symbol_part_rejects_the_conversion() {
+fn ui_color_panel_shows_a_mode_for_a_symbol_part_that_takes_no_edit() {
     let mut app = app();
     app.run("paint.editGradient", json!({"stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]})).unwrap();
     app.run("shape.rectangle", json!({"x": 90, "y": 10, "width": 50, "height": 50})).unwrap();
@@ -1002,11 +918,244 @@ fn ui_color_panel_keeps_its_mode_when_a_symbol_part_rejects_the_conversion() {
     assert!(matches!(target_now(&app), Target::Stop { .. }));
     app.ui.color_panel.mode = ColorPanelMode::RgbSliders;
     let before = crate::panels::current_paints(&app);
-    let undo = app.session.active().unwrap().history.undo.len();
-    assert!(app.run("ui.colorPanel", json!({"mode": "grayscale"})).unwrap_err().contains("symbol"));
+    let undo = undo_len(&app);
+    assert_eq!(app.run("ui.colorPanel", json!({"mode": "grayscale"})).unwrap()["shown"], "grayscale");
     assert_eq!(crate::panels::current_paints(&app), before);
-    assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
-    assert_eq!(app.ui.color_panel.mode, ColorPanelMode::RgbSliders);
+    assert_eq!(undo_len(&app), undo);
+}
+
+/// The values the panel's rows show for the current target.
+fn values_now(app: &VectorcraftApp) -> ModelValues {
+    let tgt = target_now(app);
+    shown_values(app, &shown(app, &tgt), &tgt.color().expect("a color"))
+}
+
+fn undo_len(app: &VectorcraftApp) -> usize {
+    app.session.active().unwrap().history.undo.len()
+}
+
+/// `c` in `model`, as the document's color settings convert it.
+fn converted(app: &VectorcraftApp, c: &Color, model: cms::Model) -> Color {
+    let profiles = vectorcraft_engine::cmd::colormgmt::doc_cms(&app.session.active().unwrap().doc);
+    profiles.convert(c, model, profiles.settings().intent)
+}
+
+/// Switching the sliders between RGB and CMYK edits nothing, however often: each mode shows the same values every time,
+/// and the CMYK ones are what the document's color settings give.
+#[test]
+fn switching_modes_there_and_back_keeps_the_color_and_its_values() {
+    for (color, own, other) in [("#0000ff", "rgb", "cmyk"), ("#336699", "rgb", "grayscale"), ("#336699", "rgb", "websafe")] {
+        let mut app = app();
+        app.run("paint.setFill", json!({"color": color, "keepModel": true})).unwrap();
+        app.run("ui.colorPanel", json!({"mode": own})).unwrap();
+        let stored = target_now(&app).color().unwrap();
+        let (paints, undo, first) = (crate::panels::current_paints(&app), undo_len(&app), values_now(&app));
+        assert_eq!(first, model_values(&stored), "{color}");
+        let mut seen = None;
+        for _ in 0..3 {
+            assert_eq!(app.run("ui.colorPanel", json!({"mode": other})).unwrap()["shown"], other);
+            let there = values_now(&app);
+            assert_eq!(*seen.get_or_insert(there), there, "{color} in {other} shows the same values each time");
+            assert_eq!(app.run("ui.colorPanel", json!({"mode": own})).unwrap()["shown"], own);
+            assert_eq!(values_now(&app), first, "{color} is back in {own}");
+        }
+        assert_eq!((crate::panels::current_paints(&app), undo_len(&app)), (paints, undo), "{color} in {other} edits nothing");
+        let there = match other {
+            "cmyk" => model_values(&converted(&app, &stored, cms::Model::Cmyk)),
+            "grayscale" => model_values(&converted(&app, &stored, cms::Model::Gray)),
+            _ => first,
+        };
+        assert_eq!(seen, Some(there), "{color} in {other}");
+    }
+}
+
+/// A CMYK color goes to the RGB sliders and back with its own inks, which a conversion would not give back.
+#[test]
+fn a_cmyk_color_keeps_its_inks_through_the_rgb_sliders() {
+    let mut app = app();
+    app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    app.run("paint.setFill", json!({"color": {"c": 10, "m": 90, "y": 70, "k": 40}})).unwrap();
+    let ink = target_now(&app).color().unwrap();
+    let undo = undo_len(&app);
+    let rgb = converted(&app, &ink, cms::Model::Rgb);
+    assert_ne!(converted(&app, &rgb, cms::Model::Cmyk), ink, "the round trip through RGB changes the inks");
+    assert_eq!(app.run("ui.colorPanel", json!({"mode": "rgb"})).unwrap()["shown"], "rgb");
+    assert_eq!(values_now(&app), model_values(&rgb));
+    assert_eq!(app.run("ui.colorPanel", json!({"mode": "cmyk"})).unwrap()["shown"], "cmyk");
+    assert_eq!(values_now(&app), model_values(&ink));
+    assert_eq!((target_now(&app).color(), undo_len(&app)), (Some(ink), undo));
+}
+
+/// A slider moved after a mode pick sets the color from the values the sliders show, as one undo step, and undoing it
+/// shows the same sliders again.
+#[test]
+fn a_slider_edit_after_a_mode_pick_starts_from_the_shown_inks() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let mut app = app();
+    app.run("paint.toggleActive", json!({"fill": true})).unwrap();
+    app.run("paint.setFill", json!({"color": "#336699", "keepModel": true})).unwrap();
+    let stored = target_now(&app).color().unwrap();
+    app.run("ui.colorPanel", json!({"mode": "cmyk"})).unwrap();
+    let (inks, undo) = (values_now(&app), undo_len(&app));
+    let mut panel = Panel::new(app, show);
+    let black = panel.part_rect_role("Black", Role::SLIDER, craft::behavior::PartKey::new("groove")).unwrap();
+    panel.drag_between(black.lerp_inside(egui::vec2(0.1, 0.5)), black.lerp_inside(egui::vec2(0.7, 0.5)), egui::Modifiers::NONE);
+    let mut app = panel.app();
+    let edited = target_now(&app).color().unwrap();
+    assert!(matches!(edited, Color::Cmyk { .. }), "{edited:?}");
+    let now = model_values(&edited);
+    for i in 0..3 {
+        assert!((now.values[i] - inks.values[i]).abs() < 0.01, "ink {i} keeps its shown value: {:?} from {:?}", now.values, inks.values);
+    }
+    assert!((now.values[3] - inks.values[3]).abs() > 1.0, "black changes");
+    assert_eq!(undo_len(&app), undo + 1, "one undo step");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(target_now(&app).color(), Some(stored));
+    assert_eq!((shown_mode(&app), values_now(&app)), (Some(ColorPanelMode::CmykSliders), inks));
+}
+
+/// Invert and Complement keep the picked mode, on a fill and on a gradient stop, and change the color in its own model.
+#[test]
+fn invert_and_complement_keep_the_picked_mode() {
+    let stops = json!([{"offset": 0, "color": "#336699"}, {"offset": 1, "color": "#ffffff"}]);
+    for (paint, stop) in [(json!({"color": "#336699", "keepModel": true}), false), (json!({"gradient": {"stops": stops}}), true)] {
+        for invert in [true, false] {
+            let mut app = app();
+            app.run("paint.setFill", paint.clone()).unwrap();
+            if stop {
+                app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+            }
+            app.run("ui.colorPanel", json!({"mode": "cmyk"})).unwrap();
+            let tgt = target_now(&app);
+            assert_eq!(matches!(tgt, Target::Stop { .. }), stop);
+            let before = tgt.color().unwrap();
+            recolor(&mut app, &tgt, invert, false).unwrap();
+            let after = target_now(&app).color().unwrap();
+            assert_ne!(after, before, "stop {stop}, invert {invert}");
+            assert!(matches!(after, Color::Rgb { .. }), "{after:?}");
+            assert_eq!(shown_mode(&app), Some(ColorPanelMode::CmykSliders), "stop {stop}, invert {invert}");
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(target_now(&app).color(), Some(before));
+            assert_eq!(shown_mode(&app), Some(ColorPanelMode::CmykSliders), "undone: stop {stop}, invert {invert}");
+        }
+    }
+}
+
+/// A slider in the Web Color mode gives a web-safe color, also from a color that was not one and when it passes a
+/// recent color.
+#[test]
+fn a_web_color_slider_gives_a_web_safe_color() {
+    let mut app = app();
+    for color in ["#666598", "#996598", "#cc6598", "#326598"] {
+        app.run("paint.setFill", json!({"color": color})).unwrap();
+    }
+    app.run("ui.colorPanel", json!({"mode": "websafe"})).unwrap();
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    let red = panel.part_rect_role("Red", craft::ui::contract::Role::SLIDER, craft::behavior::PartKey::new("groove")).unwrap();
+    panel.drag_between(red.lerp_inside(egui::vec2(0.2, 0.5)), red.lerp_inside(egui::vec2(0.6, 0.5)), egui::Modifiers::NONE);
+    let hex = target_now(&panel.app()).color().unwrap().to_hex();
+    assert!(hex.ends_with("6699"), "green and blue snap too: {hex}");
+    assert!(["#666699", "#996699", "#cc6699"].contains(&hex.as_str()), "red moved to a web level: {hex}");
+}
+
+/// A Recent Colors chip clicked in the Web Color mode sets its own color, which is not made web-safe.
+#[test]
+fn a_recent_chip_keeps_its_color_in_the_web_color_mode() {
+    let mut app = app();
+    for color in [json!({"c": 25, "m": 75, "y": 50, "k": 12.5}), json!("#326598"), json!("#cc3344")] {
+        app.run("paint.setFill", json!({"color": color, "keepModel": true})).unwrap();
+    }
+    app.run("ui.colorPanel", json!({"mode": "websafe"})).unwrap();
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    panel.click("#326598");
+    assert_eq!(target_now(&panel.app()).color().unwrap().to_hex(), "#326598");
+    panel.app().run("ui.colorPanel", json!({"mode": "websafe"})).unwrap();
+    panel.frame();
+    panel.click("C 25% M 75% Y 50% K 13%");
+    assert_eq!(target_now(&panel.app()).color(), Some(Color::cmyk(0.25, 0.75, 0.5, 0.125)));
+}
+
+/// A Shift-click on the spectrum moves on from the mode the panel shows, also to the mode picked last.
+#[test]
+fn a_shift_click_on_the_spectrum_picks_the_mode_after_the_shown_one() {
+    let mut app = app();
+    app.run("paint.setFill", json!({"color": {"c": 10, "m": 90, "y": 70, "k": 40}, "keepModel": true})).unwrap();
+    app.ui.color_panel.mode = ColorPanelMode::WebColorSliders;
+    assert_eq!(shown_mode(&app), Some(ColorPanelMode::CmykSliders), "the color shows in its own model");
+    let (paints, undo) = (crate::panels::current_paints(&app), undo_len(&app));
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    let bar = panel.part_rect_role("Color Ramp", craft::ui::contract::Role::GROUP, craft::behavior::PartKey::new("bar")).unwrap();
+    for next in [ColorPanelMode::WebColorSliders, ColorPanelMode::GrayscaleSlider] {
+        panel.click_at_with(bar.lerp_inside(egui::vec2(0.4, 0.5)), egui::Modifiers::SHIFT);
+        panel.frame();
+        assert_eq!(shown_mode(&panel.app()), Some(next));
+        assert_eq!(panel.app().ui.color_panel.mode, next);
+    }
+    let app = panel.app();
+    assert_eq!((crate::panels::current_paints(&app), undo_len(&app)), (paints, undo), "and edits nothing");
+}
+
+/// The picked mode goes with the color: another stop of the gradient that has it shows the same sliders, and one with
+/// another color shows its own model.
+#[test]
+fn a_picked_mode_shows_on_every_stop_of_that_color() {
+    let mut app = app();
+    let stops = json!([{"offset": 0, "color": "#336699"}, {"offset": 0.5, "color": "#336699"}, {"offset": 1, "color": "#ffffff"}]);
+    app.run("paint.setFill", json!({"gradient": {"stops": stops}})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+    app.run("ui.colorPanel", json!({"mode": "cmyk"})).unwrap();
+    for (index, mode) in [(1, ColorPanelMode::CmykSliders), (2, ColorPanelMode::RgbSliders), (0, ColorPanelMode::CmykSliders)] {
+        app.run("gradient.selectStop", json!({"index": index})).unwrap();
+        assert!(matches!(target_now(&app), Target::Stop { .. }));
+        assert_eq!(shown_mode(&app), Some(mode), "stop {index}");
+    }
+}
+
+/// A tint of a global swatch shows its values in the picked mode and keeps its link. The Tint row comes back when the
+/// object is selected again, and an edit in the sliders makes it a process color.
+#[test]
+fn a_mode_pick_keeps_a_tints_swatch_link_until_an_edit() {
+    let mut app = app();
+    app.run("swatch.new", json!({"name": "Ink", "color": {"c": 0, "m": 1, "y": 0, "k": 0}, "global": true})).unwrap();
+    app.run("paint.setFill", json!({"swatch": "Ink", "tint": 50})).unwrap();
+    let object = app.session.active().unwrap().selection.objects[0].0;
+    let (paints, undo) = (crate::panels::current_paints(&app), undo_len(&app));
+    assert!(matches!(shown(&app, &target_now(&app)), ColorPanelShown::Tint(_)));
+    assert_eq!(app.run("ui.colorPanel", json!({"mode": "cmyk"})).unwrap()["shown"], "cmyk");
+    assert_eq!(app.run("ui.colorPanel", json!({"mode": "rgb"})).unwrap()["shown"], "rgb");
+    assert_eq!((crate::panels::current_paints(&app), undo_len(&app)), (paints, undo), "the link and the tint stay");
+
+    app.run("select.none", json!({})).unwrap();
+    app.run("select.set", json!({"ids": [object]})).unwrap();
+    assert!(matches!(shown(&app, &target_now(&app)), ColorPanelShown::Tint(_)), "selected again, it is a tint");
+
+    app.run("ui.colorPanel", json!({"mode": "cmyk"})).unwrap();
+    let tgt = target_now(&app);
+    let mut values = values_now(&app);
+    values.values[3] = 25.0;
+    apply(&mut app, &tgt, color_of_values(&values), Live::Released, false);
+    let Paint::Solid { color, swatch, .. } = crate::panels::current_paints(&app).0 else { panic!("a solid fill") };
+    assert_eq!(swatch, None, "an edit makes it a process color");
+    assert_eq!(model_values(&color).values[3], 25.0);
+}
+
+/// With Show CMYK and Gray Percents as Whole Numbers on, the CMYK sliders show a converted color in whole percents and
+/// the color stays as it is.
+#[test]
+fn whole_ink_percents_round_the_shown_inks_only() {
+    let mut app = app();
+    app.run("prefs.set", json!({"key": "wholeInkPercents", "value": true})).unwrap();
+    app.run("paint.setFill", json!({"color": "#336699", "keepModel": true})).unwrap();
+    let stored = target_now(&app).color().unwrap();
+    let exact = model_values(&converted(&app, &stored, cms::Model::Cmyk));
+    assert!(exact.values[..4].iter().any(|v| (v - v.round()).abs() > 0.05), "the inks are not whole: {:?}", exact.values);
+    app.run("ui.colorPanel", json!({"mode": "cmyk"})).unwrap();
+    for (shown, exact) in values_now(&app).values[..4].iter().zip(exact.values) {
+        assert!((shown - exact.round()).abs() < 1e-3, "{shown} for {exact}");
+    }
+    assert_eq!(target_now(&app).color(), Some(stored));
 }
 
 #[test]
@@ -1142,175 +1291,34 @@ fn the_stroke_well_is_a_ring_as_in_the_tools_proxy() {
     assert_eq!(looks(show), (true, false), "the Color panel paints the stroke as a ring, not a filled square");
 }
 
-/// With the Color or the Gradient panel open as a pop-out, each frame at rest runs one pass of the window: no frame
-/// runs a second pass that egui discards.
+/// Two selected objects whose fills and strokes both differ: the Fill and the Stroke each show "?", and the Stroke keeps
+/// its ring, so the two are told apart (#14303). When only the strokes differ, only the Stroke shows "?".
 #[test]
-fn an_open_color_or_gradient_pop_out_runs_one_pass_a_frame() {
-    for panel in ["color", "gradient"] {
+fn mixed_wells_show_a_question_mark_and_the_stroke_keeps_its_ring() {
+    use crate::tests::panel_harness::{Panel, assert_mixed_fill_and_ring, assert_only_the_stroke_mixed};
+    let selected = |second_fill: &str| {
         let mut app = app();
-        app.run("window.panel", json!({"panel": panel})).unwrap();
-        let ctx = crate::testing::ui_context();
-        let mut time = 0.0;
-        let mut passes = |app: &mut VectorcraftApp| {
-            time += 1.0 / 60.0;
-            let raw = egui::RawInput {
-                time: Some(time),
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
-                focused: true,
-                ..Default::default()
-            };
-            let before = ctx.cumulative_pass_nr();
-            let _ = crate::testing::app_frame(app, &ctx, raw);
-            ctx.cumulative_pass_nr() - before
-        };
-        for _ in 0..4 {
-            passes(&mut app);
+        let first = app.session.active().unwrap().selection.objects[0].0;
+        let second = app.run("shape.rectangle", json!({"x": 80, "y": 10, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+        for (id, fill, stroke) in [(first, "#336699", "#cc3311"), (second, second_fill, "#118833")] {
+            app.run("paint.setFill", json!({"ids": [id], "color": fill})).unwrap();
+            app.run("paint.setStroke", json!({"ids": [id], "color": stroke})).unwrap();
         }
-        assert_eq!(app.ui.open_panel.as_deref(), Some(panel), "the {panel} pop-out is open");
-        let counted: Vec<u64> = (0..10).map(|_| passes(&mut app)).collect();
-        assert_eq!(counted, vec![1; 10], "the {panel} pop-out: one pass in each of 10 frames at rest");
-    }
-}
-
-#[test]
-fn the_color_panel_edits_the_selected_stroke_well_without_changing_fill() {
-    use crate::tests::panel_harness::Panel;
-    use craft::ui::contract::Role;
-
-    let mut app = app();
-    app.run("paint.setFill", json!({"color": "#224466"})).unwrap();
-    app.run("paint.setStroke", json!({"color": "#aa5522"})).unwrap();
-    app.run("paint.toggleActive", json!({"fill": true})).unwrap();
-    let mut panel = Panel::new(app, show);
-    let (fill, stroke) = paints_hex(&panel.app());
-    let fill_well = panel.rect_role_with_value(Role::RADIO_BUTTON, &fill);
-    let stroke_well = panel.rect_role_with_value(Role::RADIO_BUTTON, &stroke);
-    let stroke_hit = egui::pos2(stroke_well.center().x, (fill_well.bottom() + stroke_well.bottom()) / 2.0);
-    assert!(stroke_well.contains(stroke_hit) && !fill_well.contains(stroke_hit), "click the exposed part of Stroke");
-    panel.click_at(stroke_hit);
-    assert!(!panel.app().session.fill_active, "the Color panel made Stroke active");
-    panel.click("Black");
-    assert_eq!(paints_hex(&panel.app()), (fill.clone(), "#000000".into()));
-    assert_ne!(stroke, "#000000");
-
-    panel.click_with("White", egui::Modifiers::ALT);
-    assert_eq!(paints_hex(&panel.app()), ("#ffffff".into(), "#000000".into()));
-    assert!(!panel.app().session.fill_active, "Alt edits Fill without activating it");
-
-    panel.click("None");
-    assert_eq!(paints_hex(&panel.app()), ("#ffffff".into(), String::new()));
-
-    let fill_hit = egui::pos2(fill_well.center().x, (fill_well.top() + stroke_well.top()) / 2.0);
-    assert!(fill_well.contains(fill_hit) && !stroke_well.contains(fill_hit), "click the exposed part of Fill");
-    panel.click_at(fill_hit);
-    assert!(panel.app().session.fill_active);
-    panel.click("Black");
-    assert_eq!(paints_hex(&panel.app()), ("#000000".into(), String::new()));
-}
-
-/// A double click in the units cell right of the R field switches the RGB rows between 0 to 255 and percent, as
-/// `ui.colorRgbPercent` does, without changing the paint or recording an undo step. A single click switches nothing.
-#[test]
-fn a_double_click_right_of_r_switches_the_rgb_units() {
-    use crate::tests::panel_harness::Panel;
-    use craft::theme::Tokens;
-    use craft::ui::contract::Role;
-    use craft::ui::runtime::env::Env;
-
-    let mut tokens = None;
-    crate::testing::ui_context().run_ui(Default::default(), |ui| tokens = Some(Tokens::clone(Env::of(ui).tokens.tokens()))).textures_delta.clear();
-    let tokens = tokens.expect("the pass ran");
-
-    let mut app = app();
-    app.run("paint.toggleActive", json!({"fill": true})).unwrap();
-    app.run("paint.setFill", json!({"color": "#336699", "keepModel": true})).unwrap();
-    app.run("ui.colorPanel", json!({"mode": "rgb", "rgbPercent": false})).unwrap();
-    let paints = paints_hex(&app);
-    let undo = app.session.active().unwrap().history.undo.len();
-    let mut panel = Panel::new(app, show);
-    let range_end = |panel: &Panel| *panel.numeric_role("Red", Role::SPIN_BUTTON).expect("the R field's value and range").range.end();
-    assert!(range_end(&panel) > 100.0, "R counts 0 to 255 to begin with");
-
-    // The units cell follows the R field after the row's tight gap and is a small glyph wide.
-    let field = panel.rect_role("Red", Role::SPIN_BUTTON);
-    let cell = egui::pos2(field.right() + tokens.space.gap.tight + tokens.size.icon.glyph_sm / 2.0, field.center().y);
-
-    panel.click_at(cell);
-    panel.advance(1.0);
-    panel.frame();
-    assert!(!panel.app().ui.color_panel.rgb_percent, "a single click switches nothing");
-
-    panel.double_click_at(cell);
-    assert!(panel.app().ui.color_panel.rgb_percent, "a double click right of R switches the rows to percent");
-    panel.frame();
-    assert!(range_end(&panel) <= 100.0, "R counts percent after the switch");
-    assert_eq!(paints_hex(&panel.app()), paints, "the switch leaves the paints as they were");
-    assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo, "the switch records no undo step");
-
-    panel.advance(1.0);
-    panel.double_click_at(cell);
-    assert!(!panel.app().ui.color_panel.rgb_percent, "a second double click switches back to 0 to 255");
-}
-
-/// Every RGB units button exposes its current units and switches them through keyboard and accessibility actions.
-#[test]
-fn rgb_units_buttons_switch_from_the_keyboard_and_accessibility() {
-    use crate::tests::panel_harness::Panel;
-    use craft::ui::contract::Role;
-    use craft::ui::testing::focus::AccessActionKind;
-
-    let mut app = app();
-    app.run("paint.toggleActive", json!({"fill": true})).unwrap();
-    app.run("paint.setFill", json!({"color": "#336699", "keepModel": true})).unwrap();
-    app.run("ui.colorPanel", json!({"mode": "rgb", "rgbPercent": false})).unwrap();
-    let paints = paints_hex(&app);
-    let undo = app.session.active().unwrap().history.undo.len();
-    let mut panel = Panel::new(app, show);
-    for (channel, units) in [("Red", "Red units"), ("Green", "Green units"), ("Blue", "Blue units")] {
-        assert_eq!(panel.value_role(units, Role::BUTTON).as_deref(), Some("0 to 255"));
-        panel.access_role(channel, Role::SPIN_BUTTON, AccessActionKind::Focus);
-        panel.key(egui::Key::Tab, egui::Modifiers::NONE);
-        assert!(panel.focused_role(units, Role::BUTTON), "Tab from {channel} reaches its units button");
-        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
-        assert!(panel.app().ui.color_panel.rgb_percent, "Enter switches to percent");
-        for name in ["Red units", "Green units", "Blue units"] {
-            assert_eq!(panel.value_role(name, Role::BUTTON).as_deref(), Some("Percent"));
-        }
-        panel.key(egui::Key::Space, egui::Modifiers::NONE);
-        assert!(!panel.app().ui.color_panel.rgb_percent, "Space switches back");
-        panel.access_role(units, Role::BUTTON, AccessActionKind::Click);
-        assert!(panel.app().ui.color_panel.rgb_percent, "accessibility activation switches to percent");
-        panel.access_role(units, Role::BUTTON, AccessActionKind::Click);
-        assert!(!panel.app().ui.color_panel.rgb_percent, "accessibility activation switches back");
-    }
-    assert_eq!(paints_hex(&panel.app()), paints, "units activation leaves the paints unchanged");
-    assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo, "units activation adds no undo step");
-}
-
-/// A mixed selection has no editable color, so its units buttons reject pointer and accessibility activation.
-#[test]
-fn disabled_rgb_units_buttons_reject_activation() {
-    use crate::tests::panel_harness::Panel;
-    use craft::ui::contract::Role;
-    use craft::ui::testing::focus::AccessActionKind;
-
-    let mut app = app();
-    app.run("paint.toggleActive", json!({"fill": true})).unwrap();
-    let second = app.run("shape.rectangle", json!({"x": 80, "y": 10, "width": 50, "height": 50})).unwrap()["id"].clone();
-    app.run("select.all", json!({})).unwrap();
-    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
-    app.run("paint.setFill", json!({"color": "#00ff00", "ids": [second]})).unwrap();
-    app.run("ui.colorPanel", json!({"mode": "rgb", "rgbPercent": false})).unwrap();
-    let mut panel = Panel::new(app, show);
-    for name in ["Red units", "Green units", "Blue units"] {
-        assert!(!panel.enabled_role(name, Role::BUTTON), "{name} is disabled for mixed paints");
-        let cell = panel.rect_role(name, Role::BUTTON).center();
-        panel.advance(1.0);
-        panel.double_click_at(cell);
-        assert!(!panel.app().ui.color_panel.rgb_percent, "disabled pointer activation changes nothing");
-        panel.access_role(name, Role::BUTTON, AccessActionKind::Click);
-        assert!(!panel.app().ui.color_panel.rgb_percent, "disabled accessibility activation changes nothing");
-    }
+        app.run("select.set", json!({"ids": [first, second]})).unwrap();
+        app
+    };
+    let check = |view: &str, draw: fn(&mut VectorcraftApp, &mut Ui)| {
+        let (both, _) = Panel::new(selected("#ffcc00"), draw).paint_at(1.0);
+        assert_mixed_fill_and_ring(&both, view);
+        let (strokes, _) = Panel::new(selected("#336699"), draw).paint_at(1.0);
+        assert_only_the_stroke_mixed(&strokes, &both, view);
+    };
+    check("the Tools proxy", crate::panels::proxy);
+    check("the Color panel", show);
+    check("the Control bar's chips", |app, ui| {
+        crate::panels::paint_chip(app, ui, false);
+        crate::panels::paint_chip(app, ui, true);
+    });
 }
 
 /// A Color drag of the stop a preview shows moved past its neighbor keeps recoloring that stop on every update,
@@ -1370,7 +1378,7 @@ fn a_color_drag_over_a_dialog_preview_records_its_own_step() {
             assert_eq!(it.label, "Color", "marked: {marked}");
             assert!(!it.dialog, "commands from outside run inside the drag, marked: {marked}");
         }
-        preview.clone().cancel(&mut panel.app());
+        preview.clone().cancel(&mut *panel.app());
         assert!(panel.app().session.in_interaction(), "the dialog's Cancel leaves the drag running, marked: {marked}");
         panel.release();
         let dragged = paints_hex(&panel.app()).0;
@@ -1383,8 +1391,8 @@ fn a_color_drag_over_a_dialog_preview_records_its_own_step() {
         }
 
         let mut app = panel.app();
-        assert!(matches!(preview.run(&mut app, true, "Move", "object.move", &moved), Some(Ok(_))), "the dialog previews again, marked: {marked}");
-        preview.cancel(&mut app);
+        assert!(matches!(preview.run(&mut *app, true, "Move", "object.move", &moved), Some(Ok(_))), "the dialog previews again, marked: {marked}");
+        preview.cancel(&mut *app);
         assert!(!app.session.in_interaction(), "marked: {marked}");
         assert_eq!(paints_hex(&app).0, dragged, "Cancel keeps the drag's color, marked: {marked}");
         assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1, "marked: {marked}");

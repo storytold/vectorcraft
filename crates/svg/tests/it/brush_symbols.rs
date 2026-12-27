@@ -222,7 +222,7 @@ fn brush_art_deeper_in_an_instance_is_as_thick_as_on_the_canvas() {
 fn inline_lines(brush: Option<&str>, outer: Option<Affine>) -> Document {
     let mut d = page();
     let mut art = lines(&mut d, brush, natural().inverse());
-    art.appearance.stroke_mut().unwrap().width = 1.5;
+    art.appearance.stroke_mut().unwrap().width = 8.0;
     symbol(&mut d, "Lines", art);
     d.unknown.insert(SYMBOL_SIZES.into(), json!({ "Lines": [170.0, 120.0] }));
     let style = CharStyle { size: 60.0, ..Default::default() };

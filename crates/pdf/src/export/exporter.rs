@@ -8,9 +8,6 @@ use super::{
 
 pub(super) use crate::surface::xf;
 
-/// How deep tiling patterns nest: deeper pattern fills are written as their tiles.
-pub(super) const MAX_PATTERN_DEPTH: u32 = 4;
-
 /// The warning for an image left out because it can't be decoded: the note raster exports give
 /// (`vectorcraft-engine`'s `rasterfx::undecoded_warning`).
 pub(super) const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
@@ -18,6 +15,15 @@ pub(super) const UNDECODED: &str = "an image couldn't be decoded and is missing 
 /// The warning for an image left out because its colors can't be converted as the Output
 /// settings ask, although it could be written in its own colors.
 pub(super) const UNCONVERTED: &str = "an image couldn't be converted to the Output destination and is missing from the picture";
+
+/// [`UNCONVERTED`] for a CMYK image whose inks there isn't enough memory for
+/// ([`crate::images::Recoded::no_memory`]).
+pub(super) const UNCONVERTED_NO_MEMORY: &str =
+    "there isn't enough memory to convert the inks of a CMYK image to the Output destination: it is missing from the picture";
+
+/// The warning for an image that a print job in sRGB ([`Exporter::plain_rgb`]) can't convert, and
+/// prints as it is.
+pub(super) const OWN_COLORS: &str = "an image couldn't be converted to sRGB: it prints in its own colors";
 
 /// The warning for an image of `w` × `h` pixels left out because decoding and resampling it
 /// would hold more than the memory budget of one image allows
@@ -41,6 +47,11 @@ pub(super) fn too_large((w, h): (u32, u32)) -> String {
 /// The warning for an image whose placement cannot be written.
 pub(super) const UNWRITABLE_IMAGE: &str = "an image couldn't be written and is missing from the picture";
 
+/// The warning for opacity mask art past [`MAX_COORD`]: the masked object is left out, as the mask
+/// without that art would hide other parts of it.
+pub(super) const UNWRITABLE_MASK_ART: &str =
+    "art in an opacity mask is too large or too far away to write, and the object with that mask is missing from the picture";
+
 impl<'a> Exporter<'a> {
     /// An exporter of `doc` writing images as `set` says; layers whose Print option is off are
     /// left out.
@@ -51,20 +62,31 @@ impl<'a> Exporter<'a> {
             warnings: vec![],
             images: HashMap::new(),
             image_left_out: None,
+            unseen_art: false,
+            lacks_inks: false,
             shared_masks: HashMap::new(),
             piece_image: None,
             mask_alphas: HashMap::new(),
             warp_size: None,
+            tile_placement: craft_geom::Affine::IDENTITY,
+            cell_space: craft_geom::Affine::IDENTITY,
+            drawn_share: 1.0,
+            art_parts: vec![],
+            art_clips: vec![],
             brushes: Default::default(),
             brush_plate: doc.brush_plate.as_ref().filter(|plate| !plate.is_postscript()),
+            brush_colors: None,
             mounted_origin: craft_geom::Vec2::ZERO,
             knockout: doc.page_knockout,
             lab_spots: vec![],
             rgb_spots: vec![],
             interpolate: set.standard != Standard::PdfA2b,
             pdf13: set.pdf13(),
+            flattened: false,
+            masked: false,
             translucent_contour: false,
-            sweeps: set.standard != Standard::PdfA2b,
+            calculators: set.standard != Standard::PdfA2b,
+            shown_colors: false,
             // PDF 1.3 and 1.4 files are written with the PDF 1.4 settings ([`Writer::new`]).
             sixteen_bit: !matches!(set.compatibility, Compatibility::Pdf13 | Compatibility::Pdf14),
             compression: &set.compression,
@@ -72,8 +94,12 @@ impl<'a> Exporter<'a> {
             intent: vectorcraft_color::cms::active().settings().intent,
             see_through: HashMap::new(),
             opaque_images: HashMap::new(),
+            repeats_left: None,
             out: Arc::default(),
             convert: true,
+            plain_rgb: false,
+            rich_black: false,
+            ink_colors: false,
             rgb_in_cmyk: RgbInCmyk::default(),
             outline_text: set.advanced.outline_text,
             fonts: HashMap::new(),
@@ -81,6 +107,7 @@ impl<'a> Exporter<'a> {
             layer_index: crate::forms::pdf_layers(doc).iter().enumerate().map(|(i, l)| (address(l.node), i)).collect(),
             in_layer: 0,
             paper: Rect::ZERO,
+            shown: None,
             page_unit: 1.0,
             page_height: 0.0,
             symbol_nodes: 0,
@@ -90,6 +117,10 @@ impl<'a> Exporter<'a> {
             mask_objects: 0,
             mask_art_left_out: false,
             overprint: false,
+            tiles_overprint: false,
+            tiles_knock_out: false,
+            tile_inks: HashMap::new(),
+            blending_stand_ins: HashMap::new(),
             darken_overprints: false,
             discard_white: None,
             overprinted: false,
@@ -98,8 +129,17 @@ impl<'a> Exporter<'a> {
             tags: vec![],
             inline_depth: 0,
             pattern_depth: 0,
+            tile_work: Default::default(),
+            mask_tile_work: Default::default(),
+            nested_mask_tiles: 0,
             left_out: HashSet::new(),
         }
+    }
+
+    /// The current drawing space of `s` → points on the page, without the page's y flip: through the
+    /// cell of the tiling pattern being drawn and the page's unit. Images of gradients are sized by it.
+    pub(super) fn on_page(&self, s: &Surface) -> Affine {
+        Affine::scale(self.page_unit) * self.cell_space * ctm(s)
     }
 }
 
@@ -148,7 +188,11 @@ pub(super) fn in_range(values: &[f64]) -> bool {
 /// Can art spanning `b`, in the space `space` maps into the one `s` draws in, be written: `b`, the
 /// transform of `s` followed by `space`, and `b` through that transform all within [`MAX_COORD`]?
 pub(super) fn writable(s: &Surface, space: Affine, b: Rect) -> bool {
-    let t = ctm(s) * space;
+    writable_through(ctm(s) * space, b)
+}
+
+/// [`writable`] for art drawn under the transform `t`.
+pub(super) fn writable_through(t: Affine, b: Rect) -> bool {
     let to = t.transform_rect_bbox(b);
     in_range(&t.as_coeffs()) && in_range(&[b.x0, b.y0, b.x1, b.y1, to.x0, to.y0, to.x1, to.y1])
 }
@@ -239,14 +283,26 @@ pub(super) fn cover(s: &mut Surface, page: Rect, level: u8, opacity: f32) {
 /// group of that opacity that, unlike the writer's opacity groups, is not isolated.
 /// The cover is white, so a reader that takes every soft mask as a luminosity mask shows the same.
 pub(super) fn constant_mask(s: &mut Surface, page: Rect, alpha: f32) -> krilla::mask::Mask {
+    alpha_mask(s, |ms| cover(ms, page, 255, alpha))
+}
+
+/// A mask that shows art drawn through it on `s` where `draw` paints, as opaque as `draw` paints there.
+/// `draw` paints in the current drawing space of `s`, in white: a reader that takes every soft mask as
+/// a luminosity mask then shows the same.
+pub(super) fn alpha_mask(s: &mut Surface, draw: impl FnOnce(&mut Surface)) -> krilla::mask::Mask {
     let transform = s.group_transform();
     let mut sb = s.stream_builder();
     let mut ms = Surface::stream(sb.surface());
     ms.push_transform(&transform);
-    cover(&mut ms, page, 255, alpha);
+    draw(&mut ms);
     ms.pop();
     ms.finish();
     krilla::mask::Mask::new(sb.finish(), krilla::mask::MaskType::Alpha)
+}
+
+/// The white that the masks of [`alpha_mask`] are painted in.
+pub(super) fn white() -> krilla::paint::Paint {
+    rgb::Color::new(255, 255, 255).into()
 }
 
 /// A node's address, to tell the very node apart from equal ones.
@@ -256,4 +312,11 @@ pub(super) fn address(n: &Node) -> usize {
 
 pub(super) fn rects_overlap(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
+}
+
+/// Whether `a` and `b` have some area in common. Boxes that only touch have none, and neither has a
+/// box without an area.
+pub(super) fn rects_share_area(a: Rect, b: Rect) -> bool {
+    let shared = a.intersect(b);
+    shared.x0 < shared.x1 && shared.y0 < shared.y1
 }

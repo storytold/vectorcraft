@@ -18,15 +18,15 @@ use crate::{AppearanceItem, Document, Node, NodeId, NodeKind};
 
 #[cfg(any(test, feature = "swatch-scans"))]
 thread_local! {
-    /// How many swatches and color groups [`Document::swatch`] and [`Document::swatch_name_taken`] have compared by
-    /// name on this thread.
+    /// How many swatches and color groups [`Document::swatch`], [`Document::swatches_named`] and
+    /// [`Document::swatch_name_taken`] have compared by name on this thread.
     static SWATCH_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// How many swatches and color groups [`Document::swatch`] and [`Document::swatch_name_taken`] have compared by
-/// name on this thread, for other crates' tests that count how much work their lookups by name do (the
-/// `swatch-scans` feature, dev-dependencies only). A lookup compares the swatches up to the one it finds, or all of
-/// them for a name the document does not hold.
+/// How many swatches and color groups [`Document::swatch`], [`Document::swatches_named`] and
+/// [`Document::swatch_name_taken`] have compared by name on this thread, for other crates' tests that count how much
+/// work their lookups by name do (the `swatch-scans` feature, dev-dependencies only). A lookup compares the swatches
+/// up to the one it finds (the last one, for several names), or all of them for a name the document does not hold.
 #[cfg(any(test, feature = "swatch-scans"))]
 #[doc(hidden)]
 pub fn swatch_scans() -> usize {
@@ -51,13 +51,41 @@ impl Document {
         });
         found.or_else(|| (name == REGISTRATION).then(vectorcraft_color::swatch::registration))
     }
+    /// [`Document::swatch`] for each of `names`, found in one pass over the swatches that ends once
+    /// each has been found; it reads them all when the document holds no swatch of one of the names.
+    /// A name [`Document::swatch`] finds nothing for is left out.
+    pub fn swatches_named<'n>(&self, names: impl IntoIterator<Item = &'n str>) -> HashMap<&str, &Swatch> {
+        let mut wanted: HashSet<&str> = names.into_iter().collect();
+        let mut found: HashMap<&str, &Swatch> = HashMap::new();
+        let mut swatches = self.swatches_iter();
+        while !wanted.is_empty()
+            && let Some(w) = swatches.next()
+        {
+            #[cfg(any(test, feature = "swatch-scans"))]
+            SWATCH_SCANS.with(|c| c.set(c.get() + 1));
+            // Only the first swatch of a name is found by it.
+            if wanted.remove(w.name.as_str()) {
+                found.insert(w.name.as_str(), w);
+            }
+        }
+        if wanted.contains(REGISTRATION) {
+            found.insert(REGISTRATION, vectorcraft_color::swatch::registration());
+        }
+        found
+    }
     pub fn swatch_mut(&mut self, name: &str) -> Option<&mut Swatch> {
         self.swatches_iter_mut().find(|s| s.name == name)
     }
     /// The colour of global (or spot) swatch `name`, which its tints scale ([`Document::linked_color`]
     /// of its own); `None` when `name` isn't a global solid colour of its own (a tint swatch isn't).
     pub fn global_color(&self, name: &str) -> Option<Color> {
-        let w = self.swatch(name).filter(|w| w.global)?;
+        self.own_color(self.swatch(name)?)
+    }
+    /// [`Document::global_color`] for `w`, a swatch of this document.
+    pub fn own_color(&self, w: &Swatch) -> Option<Color> {
+        if !w.global {
+            return None;
+        }
         match &w.paint {
             Paint::Solid { color, swatch: None, .. } => Some(self.linked_color(*color, w.spot)),
             _ => None,
@@ -90,8 +118,13 @@ impl Document {
         let tint = tint.clamp(0.0, 1.0);
         Some(Paint::Solid { color: self.global_color(name)?.tinted(tint), swatch: Some(name.to_string()), tint })
     }
-    /// Index of the colour group holding swatch `name` (`None` when ungrouped or missing).
+    /// Index of the colour group holding swatch `name` (`None` when ungrouped or missing). Several
+    /// swatches can have one name in an opened file; the name stands for the first, as in
+    /// [`Document::swatch`], so it is ungrouped when one outside the groups has it.
     pub fn swatch_group_of(&self, name: &str) -> Option<usize> {
+        if self.swatches.iter().any(|s| s.name == name) {
+            return None;
+        }
         self.swatch_groups.iter().position(|g| g.swatches.iter().any(|s| s.name == name))
     }
     /// Is `name` used by a swatch or a colour group (they share one namespace)?
@@ -146,8 +179,8 @@ impl Document {
     /// Visit every color that can link to a swatch (solid paints and gradient stops of fills,
     /// strokes and text runs, and the gradient mesh points that do link to one) in the art (opacity masks included), symbol definitions, graph
     /// designs, pattern tiles and the tile that pattern editing's Cancel puts back, graphic styles,
-    /// character styles' fill and stroke and the swatches themselves (tint swatches, gradient
-    /// swatches' stops).
+    /// character styles' fill and stroke, those paragraph styles give their characters, and the
+    /// swatches themselves (tint swatches, gradient swatches' stops).
     /// `f(colour, link, tint)` may change them and returns true when it did
     /// ([`Paint::map_links`]). Only nodes holding a changed paint (and the paths to them) are
     /// copied. Returns the number of changed paints.
@@ -161,10 +194,19 @@ impl Document {
         for w in self.swatches_iter_mut() {
             n += usize::from(w.paint.map_links(f));
         }
-        let mut g = relink(f);
-        for def in &mut self.char_styles {
+        n + self.map_style_paints(&mut relink(f))
+    }
+
+    /// Apply `f` to the fill and stroke of the character styles, and to those the paragraph styles
+    /// give their characters. Returns the number of changed paints.
+    fn map_style_paints(&mut self, f: &mut PaintFn) -> usize {
+        let mut n = 0;
+        // Paragraph styles without character attributes stay shared with other copies.
+        let held = self.para_styles.iter().any(|s| !s.char_attrs.is_empty());
+        let paras: &mut [crate::TextStyleDef] = if held { &mut self.para_styles } else { &mut [] };
+        for attrs in self.char_styles.iter_mut().map(|s| &mut s.attrs).chain(paras.iter_mut().map(|s| &mut s.char_attrs)) {
             for key in ["fill", "stroke"] {
-                n += usize::from(map_style_paint(&mut def.attrs, key, &mut g));
+                n += usize::from(map_style_paint(attrs, key, f));
             }
         }
         n
@@ -173,8 +215,8 @@ impl Document {
     /// Visit every paint in the places [`Document::map_solid_paints`] visits (fills, strokes, text
     /// runs, image colorize paints, dynamic symbol instances' own paints and graphs' stored series and
     /// label paints in the art, opacity masks included, symbol definitions, graph designs, pattern tiles and the tile that pattern
-    /// editing's Cancel puts back; graphic styles; the swatches; character styles' fill and
-    /// stroke), whatever its kind, and the color of each gradient mesh point linked to a swatch as a
+    /// editing's Cancel puts back; graphic styles; the swatches; character and paragraph styles'
+    /// fill and stroke), whatever its kind, and the color of each gradient mesh point linked to a swatch as a
     /// solid paint. `f(paint)` gives the paint to put in its place (a mesh point takes a solid one
     /// only), or `None` to keep it. Only nodes holding a changed paint (and the paths to them) are copied. Returns the number
     /// of changed paints.
@@ -188,12 +230,36 @@ impl Document {
         for w in self.swatches_iter_mut() {
             n += usize::from(replace_paint(&mut w.paint, f));
         }
-        for def in &mut self.char_styles {
-            for key in ["fill", "stroke"] {
-                n += usize::from(map_style_paint(&mut def.attrs, key, f));
+        n + self.map_style_paints(f)
+    }
+
+    /// Limits how many swatches the paints that [`Document::map_paints`] visits link to, the art's
+    /// first: the first `max` linked keep their links, and a paint, gradient stop or gradient linked
+    /// to another keeps its color without the link. Links to Registration stay and don't count.
+    /// Returns the names still linked and the names of the links removed.
+    pub fn limit_linked_swatches(&mut self, max: usize) -> (HashSet<String>, HashSet<String>) {
+        let (mut kept, mut cut) = (HashSet::new(), HashSet::new());
+        let mut limit = |link: &mut Option<String>| {
+            let Some(name) = link.as_deref() else { return false };
+            if name == REGISTRATION || kept.contains(name) {
+                return false;
             }
-        }
-        n
+            if kept.len() < max {
+                kept.insert(name.to_string());
+                return false;
+            }
+            cut.extend(link.take());
+            true
+        };
+        self.map_paints(&mut |p| {
+            let mut p = p.clone();
+            let mut changed = p.map_links(&mut |_, link, _| limit(link));
+            if let Paint::Gradient(g) = &mut p {
+                changed |= limit(&mut g.swatch);
+            }
+            changed.then_some(p)
+        });
+        (kept, cut)
     }
 
     /// [`Document::map_paints`] limited to the node trees: the art, symbol definitions, graph
@@ -238,23 +304,46 @@ impl Document {
     /// tiles and graphic styles (fills, strokes and text runs), and the colour of every
     /// gradient-mesh point as a solid paint. A graph's default black legend fill is left out.
     pub fn visit_paints(&self, f: &mut dyn FnMut(&Paint)) {
-        let mut tree = |n: &Node| {
-            walk_with_masks(n, &mut |m| {
-                node_paints(m).chain(override_paints(m)).for_each(&mut *f);
-                let default_legend = default_legend_fill(m);
-                graph_paints(m).enumerate().filter(|(i, _)| Some(*i) != default_legend).for_each(|(_, p)| f(p));
-                if let NodeKind::Mesh(mesh) = &m.kind {
-                    mesh.points.iter().for_each(|p| f(&p.paint()));
-                }
-            })
-        };
         self.layers
             .iter()
             .chain(self.symbols.iter().map(|s| &s.art))
             .chain(self.graph_designs.iter().map(|g| &g.art))
             .chain(self.patterns.iter().flat_map(|p| &p.art))
-            .for_each(|n| tree(n));
+            .for_each(|n| visit_node_paints(n, f));
         self.graphic_styles.iter().flat_map(|gs| &gs.appearance.items).for_each(|it| f(item_paint(it)));
+    }
+}
+
+/// [`Document::visit_paints`] for art a document keeps outside its trees, such as the art of a
+/// brush: every paint of `n` and its subtree (opacity masks included).
+pub fn visit_node_paints(n: &Node, f: &mut dyn FnMut(&Paint)) {
+    walk_with_masks(n, &mut |m| {
+        node_paints(m).chain(override_paints(m)).for_each(&mut *f);
+        let default_legend = default_legend_fill(m);
+        graph_paints(m).enumerate().filter(|(i, _)| Some(*i) != default_legend).for_each(|(_, p)| f(p));
+        if let NodeKind::Mesh(mesh) = &m.kind {
+            mesh.points.iter().for_each(|p| f(&p.paint()));
+        }
+    });
+}
+
+/// Can `paint` colorize a grayscale image with an alpha channel: a color linked to a spot swatch
+/// of `d`, black or white?
+pub fn colorizes_transparency(d: &Document, paint: &Paint) -> bool {
+    match paint {
+        Paint::Solid { color, swatch, .. } => swatch.as_deref().and_then(|name| d.swatch(name)).is_some_and(|w| w.spot) || black_or_white(color),
+        _ => true,
+    }
+}
+
+/// Is `c` black or white (white, or black alone at 100%)?
+fn black_or_white(c: &Color) -> bool {
+    let (none, full) = (|v: f32| v <= 0.0, |v: f32| v >= 1.0);
+    match *c {
+        Color::Gray { k } => none(k) || full(k),
+        Color::Cmyk { c, m, y, k } => none(c) && none(m) && none(y) && (none(k) || full(k)),
+        Color::Rgb { r, g, b } => [r, g, b].into_iter().all(none) || [r, g, b].into_iter().all(full),
+        Color::Lab { .. } => false,
     }
 }
 
@@ -635,6 +724,11 @@ pub fn map_node_paints(n: &mut Node, f: &mut PaintFn) -> usize {
     }
 }
 
+/// [`map_node_paints`] for a shared node, which stays shared when no paint changes.
+pub fn map_shared_paints(n: &mut Arc<Node>, f: &mut PaintFn) -> usize {
+    map_tree(n, f)
+}
+
 fn map_tree(n: &mut Arc<Node>, f: &mut PaintFn) -> usize {
     match map_node(n, f) {
         Some((new, count)) => {
@@ -659,6 +753,62 @@ mod tests {
 
     fn linked(color: Color, name: &str) -> Paint {
         Paint::Solid { color, swatch: Some(name.into()), tint: 1.0 }
+    }
+
+    /// A name stands for its first swatch, which is an ungrouped one before one in a color group.
+    #[test]
+    fn a_name_is_in_the_group_of_its_first_swatch() {
+        let named = |name: &str| Swatch { name: name.into(), paint: Paint::solid(Color::BLACK), global: true, spot: false };
+        let mut d = Document::new(100.0, 100.0);
+        d.swatches.push(named("Twin"));
+        for (group, swatches) in [("First", vec![named("Twin"), named("Pair")]), ("Second", vec![named("Pair")])] {
+            d.swatch_groups.push(SwatchGroup { name: group.into(), swatches });
+        }
+        let group = |d: &Document, name: &str| d.swatch_group_of(name).map(|g| d.swatch_groups[g].name.clone());
+        assert_eq!((group(&d, "Twin"), group(&d, "Pair"), group(&d, "None")), (None, Some("First".into()), None));
+        d.remove_swatch("Twin").unwrap();
+        assert_eq!(group(&d, "Twin"), Some("First".into()), "the grouped one is left");
+    }
+
+    /// The first swatches linked keep their links, Registration's always, and a swatch linked again
+    /// counts once. Past the limit a paint, a gradient stop and a gradient keep their colors only.
+    #[test]
+    fn swatch_links_past_the_limit_are_removed() {
+        let red = Color::rgb(1.0, 0.0, 0.0);
+        let mut stops = vec![vectorcraft_color::GradientStop::new(0.0, red), vectorcraft_color::GradientStop::new(1.0, red)];
+        stops[0].swatch = Some("A".into());
+        stops[1].swatch = Some("D".into());
+        let mut gradient = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::new(vectorcraft_color::GradientKind::Linear, stops));
+        gradient.swatch = Some("Fade".into());
+        let half = Paint::Solid { color: red, swatch: Some("C".into()), tint: 0.5 };
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.layers[0].id;
+        let mut ids = vec![];
+        for paint in [
+            linked(red, "A"),
+            linked(red, REGISTRATION),
+            linked(red, "A"),
+            linked(red, "B"),
+            half,
+            Paint::Gradient(Box::new(gradient)),
+            linked(red, "B"),
+        ] {
+            let id = d.alloc_id();
+            let r = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+            d.insert(Some(layer), usize::MAX, Node::path(id, r, Appearance::basic(paint, Paint::None, 0.0))).unwrap();
+            ids.push(id);
+        }
+
+        let (kept, cut) = d.limit_linked_swatches(2);
+        assert_eq!(kept, HashSet::from(["A", "B"].map(String::from)));
+        assert_eq!(cut, HashSet::from(["C", "D", "Fade"].map(String::from)));
+        let paint = |i: usize| node_paints(d.node(ids[i]).unwrap()).next().unwrap().clone();
+        let links = [(0, "A"), (1, REGISTRATION), (2, "A"), (3, "B"), (6, "B")];
+        assert!(links.iter().all(|(i, name)| paint(*i) == linked(red, name)));
+        assert_eq!(paint(4), Paint::solid(red));
+        let Paint::Gradient(g) = paint(5) else { panic!("{:?}", paint(5)) };
+        assert_eq!(g.swatch, None);
+        assert_eq!(g.gradient.stops.iter().map(|s| s.swatch.as_deref()).collect::<Vec<_>>(), [Some("A"), None]);
     }
 
     /// A document with a grouped global swatch "Brand", a rectangle filled with it and an unlinked one.
@@ -692,6 +842,33 @@ mod tests {
         assert!(d.swatch_name_taken("Mine") && d.swatch_name_taken("Brand") && !d.swatch_name_taken("Nope"));
         assert_eq!(d.remove_swatch("Brand").map(|s| s.name), Some("Brand".into()));
         assert!(d.swatch("Brand").is_none() && d.remove_swatch("Brand").is_none());
+    }
+
+    /// Several names at once give what [`Document::swatch`] gives for each: the first swatch of a
+    /// name held twice, one in a color group, and the built-in Registration swatch. The swatches are
+    /// read once for all the names, and no further than the last one looked for.
+    #[test]
+    fn swatches_named_finds_what_swatch_finds() {
+        let (mut d, _, _) = doc();
+        let ink = |k: f32| Swatch { name: "Ink".into(), paint: Paint::solid(Color::gray(k)), global: true, spot: true };
+        let before_ink = d.swatches.len();
+        d.swatches.extend([ink(0.2), ink(0.8)]);
+        let names = ["Ink", "Brand", REGISTRATION, "Nope"];
+        let before = swatch_scans();
+        let found = d.swatches_named(names);
+        assert_eq!(swatch_scans() - before, d.swatches_iter().count());
+        assert_eq!(found.len(), 3);
+        assert_eq!(found.get("Ink").copied(), Some(&ink(0.2)));
+        for name in names {
+            assert_eq!(found.get(name).copied(), d.swatch(name), "{name}");
+        }
+
+        let before = swatch_scans();
+        assert!(d.swatches_named([]).is_empty());
+        assert_eq!(swatch_scans() - before, 0);
+        let one = d.swatches_named(["Ink"]);
+        assert_eq!(swatch_scans() - before, before_ink + 1);
+        assert_eq!(one, HashMap::from([("Ink", &ink(0.2))]));
     }
 
     #[test]
@@ -854,6 +1031,7 @@ mod tests {
         assert_eq!(g.label_styles.ring_rows.unwrap().paint.stroke, Some(linked(blue, "Brand")));
         let mut cleared = |p: &Paint| (*p == linked(blue, "Brand")).then_some(Paint::None);
         assert_eq!(d.map_paints(&mut cleared), 7, "the fill and the graph's six");
+        assert_eq!(graph_paints(d.node(a).unwrap()).count(), 7, "the graph's six and the legend's stroke");
         assert!(graph_paints(d.node(a).unwrap()).all(Paint::is_none));
     }
 

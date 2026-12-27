@@ -8,8 +8,10 @@
 //!
 //! Field: `fonts` (2 to 6 of `{font, style?}`, as `text.compareFonts` takes them).
 
+use std::sync::Arc;
+
 use craft::behavior::IconId;
-use craft::font_manager::picker::{FontFilters, FontPicker, FontPickerSettings};
+use craft::font_manager::picker::{FamilySet, FontFilters, FontPicker, FontPickerSettings};
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{Bind, Entry, Politeness, Props as _, Show as _, ShowContainer as _, announce};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, StackDialog, dialog_id};
@@ -26,6 +28,7 @@ use vectorcraft_text::FontDb;
 
 use crate::VectorcraftApp;
 use crate::canvas::font_comparison;
+use crate::font_library::LibraryFonts;
 use crate::font_menu::{picker_settings, sample_text, store_picker_settings};
 
 /// The command that opens the dialog; the dialog's key.
@@ -107,6 +110,7 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         font_stored: font.clone(),
         font,
         filters: FontFilters::default(),
+        library: crate::font_library::fonts(app),
     };
     for _ in 0..*FONTS.start() {
         add_font(&mut dialog.values, &dialog.offered);
@@ -152,6 +156,8 @@ struct CompareFontsDialog {
     font: FontPickerSettings,
     font_stored: FontPickerSettings,
     filters: FontFilters,
+    /// The user's font library, whose filters the font list offers. [`pump`] keeps it current.
+    library: Arc<LibraryFonts>,
 }
 
 struct CompareAnswer {
@@ -180,6 +186,7 @@ impl CompareFontsDialog {
 struct Lists<'a> {
     settings: &'a mut FontPickerSettings,
     filters: &'a mut FontFilters,
+    sets: &'a [FamilySet<'a>],
     sample: Option<&'a str>,
 }
 
@@ -194,6 +201,7 @@ fn font_row(ui: &mut Ui, n: usize, font: &mut FontChoice, lists: &mut Lists<'_>,
             let mut picker = FontPicker::new(name.clone(), Bind::given(font.font.clone()), db.catalog())
                 .settings(Bind::bound(&mut *lists.settings))
                 .filters(Bind::bound(&mut *lists.filters))
+                .sets(lists.sets)
                 .properties(true);
             if let Some(sample) = lists.sample {
                 picker = picker.preview_text(sample);
@@ -264,13 +272,14 @@ impl StackDialog for CompareFontsDialog {
 
     fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<CompareAnswer>> {
         let problem = self.values.problem();
-        let CompareFontsDialog { open, values, offered, sample, font, filters, .. } = self;
+        let CompareFontsDialog { open, values, offered, sample, font, filters, library, .. } = self;
+        let sets: Vec<_> = library.family_sets().collect();
         let mut form = FormDialog::new(tl!("Compare Fonts"), Bind::bound(values)).opened(Bind::bound(open)).ok_label(tl!("Compare"));
         if let Some(reason) = problem {
             form = form.ok_reason(reason);
         }
         let shown = form.show(ui, |ui, _, v| {
-            let mut lists = Lists { settings: &mut *font, filters: &mut *filters, sample: sample.as_deref() };
+            let mut lists = Lists { settings: &mut *font, filters: &mut *filters, sets: &sets, sample: sample.as_deref() };
             FieldGroup::new(tl!("Fonts")).show(ui, |ui, _| body(ui, v, offered, &mut lists));
             v.problem().is_none()
         });
@@ -315,7 +324,16 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
         }
         return;
     }
-    let changed = dialogs.with(|host| host.get_mut_by_id::<CompareFontsDialog>(dialog_id(CMD)).and_then(CompareFontsDialog::font_change));
+    let library = app.font_library.current();
+    let changed = dialogs.with(|host| {
+        let dialog = host.get_mut_by_id::<CompareFontsDialog>(dialog_id(CMD))?;
+        if !Arc::ptr_eq(&dialog.library, library) {
+            dialog.library = Arc::clone(library);
+            library.keep_known_sets(&mut dialog.filters.sets);
+            ctx.request_repaint();
+        }
+        dialog.font_change()
+    });
     if let Some((before, after)) = changed {
         store_picker_settings(app, &before, after);
     }

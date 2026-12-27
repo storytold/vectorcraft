@@ -3,8 +3,11 @@
 //! CMYK images are drawn from their inks, and an image without a usable gray or RGB profile keeps
 //! its samples as they are.
 
+use std::cell::RefCell;
+use std::sync::Arc;
+
 use image::DynamicImage;
-use vectorcraft_color::cms::{IccProfile, Intent};
+use vectorcraft_color::cms::{Cms, IccProfile, Intent};
 
 /// The converter processes this many pixels at a time.
 const RUN: usize = 4096;
@@ -31,10 +34,165 @@ pub fn source_profile(icc: Option<&[u8]>, color: bool) -> Option<IccProfile> {
     (!is_srgb(icc, &profile, color)).then_some(profile)
 }
 
+/// The profile gray (`color` false) or RGB samples are in: `icc` when it is one [`source_profile`]
+/// can read, an sRGB one included.
+pub fn sample_profile(icc: Option<&[u8]>, color: bool) -> Option<IccProfile> {
+    read_profile(icc, color).map(|(_, profile)| profile)
+}
+
+/// Whether RGB samples can be stored as they are beside `icc`, which `profile` was read from: a
+/// well-formed RGB profile an image can be tagged with ([`crate::cmyk::valid_icc`]) that converts
+/// with the relative colorimetric intent, as the image's readers convert it.
+pub fn carries_rgb(icc: &[u8], profile: &IccProfile) -> bool {
+    crate::cmyk::valid_icc(icc, *b"RGB ") && profile.to_srgb(&[1.0; 3], Intent::RelativeColorimetric).is_some()
+}
+
 fn read_profile(icc: Option<&[u8]>, color: bool) -> Option<(&[u8], IccProfile)> {
     let space = if color { *b"RGB " } else { *b"GRAY" };
     let icc = icc.filter(|icc| crate::cmyk::valid_icc(icc, space))?;
     Some((icc, IccProfile::from_bytes(None, icc).ok()?))
+}
+
+/// The color settings that turn the inks of a file into RGB: the active ones, with `icc`, the
+/// profile the file embeds, as their CMYK space when it is a well-formed CMYK profile
+/// ([`crate::cmyk::valid_icc`]) with a usable transform. The active ones alone otherwise.
+pub fn cmyk_source(icc: Option<&[u8]>) -> Arc<Cms> {
+    let active = vectorcraft_color::cms::active();
+    let own = icc.filter(|icc| crate::cmyk::valid_icc(icc, *b"CMYK")).and_then(|icc| active.with_cmyk_icc(icc).ok());
+    note(&InkSource::one_way(&active, own.is_some()), false);
+    own.map_or(active, Arc::new)
+}
+
+/// Adds `inks` to what [`watch_inks`] notes on this thread: art read earlier, used now in place of a
+/// new read, whose inks became RGB through them. Nothing outside a watch.
+pub fn note_inks(inks: &InkSource) {
+    note(inks, false);
+}
+
+/// Notes, for [`watch_inks_and_previews`], that a CMYK image's inks were converted to the colors shown
+/// with the active settings, through the profile its file embeds with `own`.
+pub fn note_ink_preview(own: bool) {
+    note(&InkSource::one_way(&vectorcraft_color::cms::active(), own), true);
+}
+
+/// Adds `inks` to what the read watched on this thread notes, a `preview` only when it counts them. One
+/// read can turn the inks of several files into RGB, each through a space of its own: the first of each
+/// kind is kept.
+fn note(inks: &InkSource, preview: bool) {
+    WATCHED.with(|watched| {
+        if let Some((previews, noted)) = watched.borrow_mut().as_mut()
+            && (!preview || *previews)
+        {
+            let noted = noted.get_or_insert_default();
+            if let Some(settings) = &inks.settings {
+                noted.settings.get_or_insert_with(|| Arc::clone(settings));
+            }
+            if let Some(bpc) = inks.own_bpc {
+                noted.own_bpc.get_or_insert(bpc);
+            }
+        }
+    });
+}
+
+/// The color settings a read turned ink amounts into RGB with ([`watch_inks`]).
+#[derive(Clone, Default)]
+pub struct InkSource {
+    /// The settings whose CMYK space inks went through. `None` when none did.
+    settings: Option<Arc<Cms>>,
+    /// The black-point compensation inks went through a profile their own file embeds with. `None`
+    /// when none did.
+    own_bpc: Option<bool>,
+}
+
+impl InkSource {
+    /// Inks that went through the settings `active`, with `own` through the profile their file embeds.
+    fn one_way(active: &Arc<Cms>, own: bool) -> Self {
+        Self { settings: (!own).then(|| Arc::clone(active)), own_bpc: own.then_some(active.settings().bpc) }
+    }
+
+    /// Inks that went through `cms`, both through its CMYK space and through a profile of their file.
+    pub(crate) fn through(cms: Arc<Cms>) -> Self {
+        Self { own_bpc: Some(cms.settings().bpc), settings: Some(cms) }
+    }
+
+    /// Would some of the inks become other colors in the color settings `now`? For those that went
+    /// through their file's own profile, only black-point compensation counts.
+    pub fn changed(&self, now: &Cms) -> bool {
+        self.settings.as_ref().is_some_and(|through| !through.shows_inks_as(now)) || self.own_bpc.is_some_and(|bpc| bpc != now.settings().bpc)
+    }
+}
+
+/// Whether previews count, and the settings noted so far.
+type Watched = Option<(bool, Option<InkSource>)>;
+
+std::thread_local! {
+    static WATCHED: RefCell<Watched> = const { RefCell::new(None) };
+}
+
+/// Runs `read` → its result, and the color settings [`cmyk_source`] gave it on this thread, or
+/// [`note_inks`] added: `None` when it turned no inks into RGB. When it used both the CMYK space of
+/// the settings and a profile of a file, both are noted. A watch around this one is not told.
+pub fn watch_inks<R>(read: impl FnOnce() -> R) -> (R, Option<InkSource>) {
+    watch(false, read)
+}
+
+/// Like [`watch_inks`], with the settings used for linked image previews also counted.
+pub fn watch_inks_and_previews<R>(read: impl FnOnce() -> R) -> (R, Option<InkSource>) {
+    watch(true, read)
+}
+
+fn watch<R>(previews: bool, read: impl FnOnce() -> R) -> (R, Option<InkSource>) {
+    /// Puts back what was noted around this call, when it returns or unwinds.
+    struct Restore(Watched);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WATCHED.with(|watched| *watched.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(WATCHED.with(|watched| watched.borrow_mut().replace((previews, None))));
+    let r = read();
+    let noted = WATCHED.with(|watched| watched.borrow_mut().take()).and_then(|(_, noted)| noted);
+    (r, noted)
+}
+
+/// The color settings in effect on a thread that hands work over to another one
+/// ([`crate::depth::with_deep_stack`]), and whether it watches the inks that become RGB.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct Handed {
+    /// The settings of [`vectorcraft_color::cms::with_active`], if the thread is inside it.
+    settings: Option<Arc<Cms>>,
+    /// Whether previews count too, if the thread watches the inks.
+    watched: Option<bool>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Handed {
+    /// Those of this thread.
+    pub(crate) fn over() -> Self {
+        let watched = WATCHED.with(|watched| watched.borrow().as_ref().map(|(previews, _)| *previews));
+        Self { settings: vectorcraft_color::cms::scoped(), watched }
+    }
+
+    /// Runs `work` on the other thread under them → its result, and the inks noted there for
+    /// [`Self::take_back`].
+    pub(crate) fn run<R>(self, work: impl FnOnce() -> R) -> (R, Option<InkSource>) {
+        let work = || match self.settings {
+            Some(settings) => vectorcraft_color::cms::with_active(settings, work),
+            None => work(),
+        };
+        match self.watched {
+            Some(previews) => watch(previews, work),
+            None => (work(), None),
+        }
+    }
+
+    /// Notes, on the thread that handed the work over, the inks [`Self::run`] noted.
+    pub(crate) fn take_back(inks: Option<InkSource>) {
+        if let Some(inks) = inks {
+            // The watch there left out the previews that this one doesn't count.
+            note(&inks, false);
+        }
+    }
 }
 
 /// How image-derived artwork reads RGB or gray samples in the active document. A matching
@@ -60,6 +218,11 @@ impl SampleProfile {
     /// Whether the source has a nonmatching profile that needs display conversion.
     pub fn needs_conversion(&self) -> bool {
         self.source.is_some()
+    }
+
+    /// The profile the samples are converted from to sRGB, when they need it.
+    pub fn into_source(self) -> Option<IccProfile> {
+        self.source
     }
 
     /// Convert a bounded run in place, keeping its alpha. If no transform is available, the
@@ -118,6 +281,20 @@ pub fn in_srgb(mut img: DynamicImage, icc: Option<&[u8]>) -> DynamicImage {
     img
 }
 
+/// Decoded image `img` as straight 8-bit RGBA in sRGB, its gray or RGB samples converted from the
+/// ICC profile it carries by the rules of [`in_srgb`].
+pub fn shown_rgba8(img: &craft_image_codecs::Image) -> Vec<u8> {
+    use craft_image_codecs::ChannelLayout;
+
+    let gray = matches!(img.layout(), ChannelLayout::Gray | ChannelLayout::GrayA);
+    let mut rgba = img.to_rgba8();
+    if let Some(profile) = source_profile(img.icc.as_deref(), !gray) {
+        // A failed conversion fails on its first run, before any sample changed.
+        let _converted = rgba_in_srgb(rgba.as_chunks_mut::<4>().0, &profile, gray, &mut Scratch::default());
+    }
+    rgba
+}
+
 /// Converts an image in place using the same rules as [`in_srgb`].
 pub(crate) fn convert_image(img: &mut DynamicImage, p: &IccProfile) {
     let (to8, to16) = (|v: f32| v.round() as u8, |v: f32| v.round() as u16);
@@ -149,6 +326,11 @@ pub fn rgba_in_srgb(rgba: &mut [[u8; 4]], p: &IccProfile, gray: bool, scratch: &
 pub fn rgba16_in_srgb(rgba: &mut [[u16; 4]], p: &IccProfile, gray: bool, scratch: &mut Scratch) -> Option<()> {
     let n = if gray { 1 } else { 3 };
     scratch.convert(rgba.as_flattened_mut(), [n, 4, 3], p, 65_535.0, |v| v.round() as u16)
+}
+
+/// The mean of the sRGB channels, used to keep a converted gray sample neutral.
+pub fn neutral_srgb(rgb: &[f32; 3]) -> f32 {
+    rgb.iter().sum::<f32>() / 3.0
 }
 
 /// Convert the first `n` samples (1: gray, 3: RGB) of each pixel of `samples`, `stride` samples a
@@ -195,7 +377,7 @@ impl Scratch {
             let rgb = self.dst.get_mut(..self.src.len() / n * 3)?;
             p.to_srgb_pixels(&self.src, rgb, Intent::RelativeColorimetric)?;
             for (px, rgb) in run.chunks_exact_mut(stride).zip(rgb.as_chunks::<3>().0) {
-                let gray = rgb.iter().sum::<f32>() / 3.0;
+                let gray = neutral_srgb(rgb);
                 for (i, v) in px.iter_mut().take(out).enumerate() {
                     let c = if n == 1 { gray } else { rgb.get(i).copied().unwrap_or(gray) };
                     *v = back(c.clamp(0.0, 1.0) * max);
@@ -218,6 +400,89 @@ mod tests {
         assert!(source_profile(Some(&srgb), true).is_none(), "sRGB");
         let wide = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
         assert!(source_profile(Some(&wide), true).is_some(), "wide-gamut RGB");
+    }
+
+    /// A read of several files depends on the CMYK space of the settings when one of them has no
+    /// profile, and on black-point compensation when one has its own, in either order. The device
+    /// space doesn't use black-point compensation.
+    #[test]
+    fn a_read_of_several_files_notes_each_way_their_inks_became_rgb() {
+        let settings = |cmyk: &str, bpc| Arc::new(Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), bpc, ..Default::default() }).unwrap());
+        let own = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+        let (untagged, tagged) = (None, Some(&own[..]));
+        /// The profiles of the files, and whether their inks change with the compensation and with the CMYK space.
+        type Case<'a> = (&'a [Option<&'a [u8]>], [bool; 2]);
+        let cases: [Case; 4] =
+            [(&[untagged], [false, true]), (&[tagged], [true, false]), (&[untagged, tagged], [true, true]), (&[tagged, untagged], [true, true])];
+        for (files, changes) in cases {
+            let read = || files.iter().for_each(|icc| drop(cmyk_source(*icc)));
+            let ((), noted) = cms::with_active(settings(cms::DEVICE_CMYK, true), || watch_inks(read));
+            let noted = noted.unwrap();
+            let tags: Vec<_> = files.iter().map(|icc| icc.is_some()).collect();
+            assert!(!noted.changed(&settings(cms::DEVICE_CMYK, true)), "{tags:?}: the same settings");
+            let changed = [(cms::DEVICE_CMYK, false), (cms::FOGRA51_CMYK, true)].map(|(cmyk, bpc)| noted.changed(&settings(cmyk, bpc)));
+            assert_eq!(changed, changes, "{tags:?}");
+        }
+    }
+
+    /// Work moved to a thread with a deep stack turns inks into RGB with the color settings in effect
+    /// where it was moved from, and what it notes of them is noted there.
+    #[test]
+    fn a_deep_stack_thread_keeps_the_color_settings_and_the_watch_of_the_inks() {
+        let settings = |cmyk: &str| Arc::new(Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap());
+        let magenta = || cmyk_source(None).cmyk_to_srgb([0.0, 1.0, 0.0, 0.0], false).map(|v| (v * 255.0).round() as u8);
+        let moved = || crate::depth::with_deep_stack(magenta);
+        let (shown, noted) = cms::with_active(settings(cms::DEVICE_CMYK), || watch_inks(moved));
+        assert_eq!(shown, [255, 0, 255]);
+        let noted = noted.expect("noted where the work was moved from");
+        assert!(!noted.changed(&settings(cms::DEVICE_CMYK)) && noted.changed(&settings(cms::GENERIC_CMYK)));
+        let (read, noted) = watch_inks(|| crate::depth::with_deep_stack(|| 1));
+        assert!(read == 1 && noted.is_none(), "no inks became RGB");
+    }
+
+    /// Art read earlier depends on the same settings where it is used again: a watch told of its inks
+    /// notes the CMYK space and the compensation they went through, and only its own watch does.
+    #[test]
+    fn a_watch_told_of_inks_read_earlier_notes_their_settings() {
+        let settings = |cmyk: &str, bpc| Arc::new(Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), bpc, ..Default::default() }).unwrap());
+        let own = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+        for (icc, changes) in [(None, [false, true]), (Some(&own[..]), [true, false])] {
+            let read = || watch_inks(|| drop(cmyk_source(icc))).1;
+            let (kept, around) = cms::with_active(settings(cms::DEVICE_CMYK, true), || watch_inks(read));
+            let kept = kept.unwrap();
+            assert!(around.is_none(), "a watch around another is not told");
+            let ((), told) = cms::with_active(settings(cms::GENERIC_CMYK, true), || watch_inks(|| note_inks(&kept)));
+            let told = told.unwrap();
+            let changed = [(cms::DEVICE_CMYK, false), (cms::FOGRA51_CMYK, true)].map(|(cmyk, bpc)| told.changed(&settings(cmyk, bpc)));
+            assert_eq!(changed, changes, "its own profile: {}", icc.is_some());
+        }
+    }
+
+    /// Only a well-formed RGB profile is stored beside RGB samples.
+    #[test]
+    fn rgb_samples_are_stored_beside_an_rgb_profile_alone() {
+        let carried = |icc: &[u8]| carries_rgb(icc, &IccProfile::from_bytes(None, icc).unwrap());
+        let wide = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+        assert!(carried(&wide) && carried(&cms::icc_bytes(cms::SRGB).unwrap()));
+        assert!(!carried(&cms::icc_bytes(cms::GRAY).unwrap()), "gray");
+        // Bytes past the size the header declares.
+        assert!(!carries_rgb(&[&wide[..], &[0; 4]].concat(), &IccProfile::from_bytes(None, &wide).unwrap()), "padded");
+    }
+
+    /// The pixels an image shows are converted from its profile, their alpha kept, and are its
+    /// numbers without one.
+    #[test]
+    fn shown_pixels_are_converted_from_the_embedded_profile() {
+        use craft_image_codecs::{ChannelLayout, Image};
+        let numbers = vec![200u8, 40, 90, 128, 255, 255, 255, 0];
+        let img = Image::from_u8(2, 1, ChannelLayout::Rgba, numbers.clone()).unwrap();
+        assert_eq!(shown_rgba8(&img), numbers);
+        let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+        let shown = shown_rgba8(&img.with_icc(Some(icc.clone())));
+        let rgba = image::RgbaImage::from_raw(2, 1, numbers.clone()).unwrap();
+        assert_eq!(shown, in_srgb(DynamicImage::ImageRgba8(rgba), Some(&icc)).into_bytes());
+        assert_ne!(shown[..3], numbers[..3]);
+        assert_eq!((shown[3], shown[7]), (128, 0));
     }
 
     /// A profile with a lookup-table tag is not taken as sRGB, though its curves match sRGB's.

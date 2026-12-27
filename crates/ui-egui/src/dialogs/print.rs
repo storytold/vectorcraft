@@ -46,7 +46,7 @@ use craft_geom::{Affine, Rect as DRect, Vec2};
 use serde_json::{Map, Value, json};
 use vectorcraft_color::cms::Intent;
 use vectorcraft_doc::Unit;
-use vectorcraft_engine::cmd::print::{IMAGE_CHECK_RETRY, PAPER, PreviewArtCache, preview_with_art};
+use vectorcraft_engine::cmd::print::{IMAGE_CHECK_RETRY, PAPER, PreviewArtCache, document_inks, preview_with_art};
 use vectorcraft_engine::cmd::printpresets::DEFAULT_PRESET;
 use vectorcraft_pdf::{
     Choice, Emulsion, FontDownload, Media, Orientation, Origin, OutputMode, PostScriptLevel, PrintArtboards, PrintDataFormat, PrintImage,
@@ -145,6 +145,8 @@ struct Open {
     image_warning: bool,
     /// The sheet layout and shared artwork for these settings and document.
     preview: Option<(Stamp, ShownPreview)>,
+    /// The document's inks while the preview is refused (`Null`: none to list).
+    refused_inks: Value,
     preview_art: PreviewArtCache,
     links_checked: Option<crate::print::PpdInstant>,
     submission: Option<SubmissionCheck>,
@@ -181,7 +183,7 @@ struct Open {
     ppd_failed: Option<crate::print::PpdInstant>,
 }
 
-/// The settings, output format, document identity and paths, external PPD state, and stroke trimming key of a cached preview.
+/// The settings, output format, document identity and paths, external PPD state, stroke trimming key and fonts of a cached preview.
 #[derive(PartialEq)]
 struct Stamp {
     settings: Value,
@@ -191,6 +193,8 @@ struct Stamp {
     path: Option<String>,
     links_from: Option<String>,
     trim: u64,
+    /// The fonts now, while a tool keeps the open document from being laid out in them.
+    fonts: Option<u64>,
 }
 type Preview = vectorcraft_engine::cmd::print::PreviewArtwork;
 type ShownPreview = Arc<Result<Preview, String>>;
@@ -407,11 +411,15 @@ fn own_media() -> Vec<(String, String)> {
 
 /// The Size choices for a printer whose driver offers `papers`, with `current` (the row's choice) kept when it is one of
 /// the dialog's own papers. A paper the dialog has itself, by size, keeps the dialog's id (so `letter` stays `letter`)
-/// under the driver's name; the others are `printer:<keyword>`. Custom is always offered. No papers: the dialog's own
-/// list.
+/// under the driver's name; the others are `printer:<keyword>`. Custom is always offered. No papers of the driver's: the
+/// dialog's own list. The sizes the user saved in macOS follow under their names, before Custom.
 fn media_choices(papers: &[Paper], current: &str) -> Vec<(String, String)> {
-    let mut out = if papers.is_empty() {
-        own_media()
+    let custom = Media::Custom.id();
+    let mut out = if papers.iter().all(|p| p.saved) {
+        let mut out = own_media();
+        let at = out.iter().position(|(i, _)| i == custom).unwrap_or(out.len());
+        out.splice(at..at, papers.iter().map(|p| (format!("{PRINTER_PAPER}{}", p.key), p.label.clone())));
+        out
     } else {
         let mut out: Vec<(String, String)> = Vec::new();
         for p in papers {
@@ -420,7 +428,7 @@ fn media_choices(papers: &[Paper], current: &str) -> Vec<(String, String)> {
                 out.push((id, p.label.clone()));
             }
         }
-        out.push((Media::Custom.id().to_string(), tl!(Media::Custom.label()).to_string()));
+        out.push((custom.to_string(), tl!(Media::Custom.label()).to_string()));
         out
     };
     if !current.is_empty() && !current.starts_with(PRINTER_PAPER) && out.iter().all(|(i, _)| i != current) {
@@ -431,8 +439,12 @@ fn media_choices(papers: &[Paper], current: &str) -> Vec<(String, String)> {
     out
 }
 
-/// The dialog's own paper of the size of `p`, either way up, to within half a point.
+/// The dialog's own paper of the size of `p`, either way up, to within half a point. None for a size the user saved in
+/// macOS, which keeps its name.
 fn own_media_of(p: &Paper) -> Option<Media> {
+    if p.saved {
+        return None;
+    }
     let (w, h) = (p.width.min(p.height), p.width.max(p.height));
     Media::ALL.iter().copied().find(|m| m.size().is_some_and(|(mw, mh)| (mw.min(mh) - w).abs() <= 0.5 && (mw.max(mh) - h).abs() <= 0.5))
 }
@@ -452,13 +464,14 @@ fn printer_paper<'a>(fields: &DialogFields, papers: &'a [Paper]) -> Option<&'a P
 
 /// The driver's keyword for the paper the Size row names, for the job to ask the queue for: the printer's own paper
 /// (`printer:CR80`), or the driver's paper of the size of one of the dialog's own papers (`letter` on a driver that lists
-/// `Letter`). `None` when the driver lists no such paper, or names it with characters a keyword can't hold.
+/// `Letter`), or CUPS's custom size for one the user saved in macOS. `None` when the driver lists no such paper, or names
+/// it with characters a keyword can't hold.
 fn driver_paper_key<'a>(fields: &DialogFields, papers: &'a [Paper]) -> Option<&'a str> {
     let paper = printer_paper(fields, papers).or_else(|| {
         let own = Media::from_name(fields.text("media")?).filter(|m| *m != Media::Custom)?;
         papers.iter().find(|p| own_media_of(p) == Some(own))
     })?;
-    crate::print::is_paper_keyword(&paper.key).then_some(paper.key.as_str())
+    paper.saved_keyword().or_else(|| crate::print::is_paper_keyword(&paper.key).then_some(paper.key.as_str()))
 }
 
 /// The driver's keyword for the paper of the PPD page size `preview` (`print.preview`) lays the job out on, either way
@@ -490,9 +503,10 @@ fn same_size(a: &Paper, b: &Paper) -> bool {
 
 /// The paper of `papers` with the name and size of `old`. A Windows paper's key is its name, or its name and size when
 /// the printer lists that name at more than one size, so one printer's key can differ from another's for the same paper.
+/// A size saved in macOS has the same key on every printer.
 fn same_paper<'a>(old: &Paper, papers: &'a [Paper]) -> Option<&'a Paper> {
     let name = |p: &Paper| p.key.split('\t').next().unwrap_or_default().to_string();
-    papers.iter().find(|p| name(p) == name(old) && same_size(old, p))
+    papers.iter().find(|p| if old.saved || p.saved { *p == old } else { name(p) == name(old) && same_size(old, p) })
 }
 
 /// The print settings of `fields`, with Width and Height at the size of the printer's paper the Size row names.
@@ -659,6 +673,7 @@ fn start(
         marks_warning: false,
         image_warning: false,
         preview: None,
+        refused_inks: Value::Null,
         preview_art: Default::default(),
         links_checked: None,
         submission: None,
@@ -1182,7 +1197,7 @@ fn write_summary(
         // The dialog was drawn before this pass, so the next frame shows the new text.
         ctx.request_repaint();
     }
-    let inks = pv.ok().and_then(|v| v.get("documentInks")).cloned().unwrap_or(Value::Null);
+    let inks = pv.map_or(&open.refused_inks, |v| &v["documentInks"]).clone();
     let [pages, options, warnings] = summary_texts(pv, settings, has_doc, open.unit);
     on(dialogs, |p| {
         p.set_field("__summary.pages", pages.into());
@@ -1384,6 +1399,7 @@ fn load_preview(
 ) -> bool {
     let trim = trim_key();
     check_preview_links(app, open, now);
+    app.session.poll_fonts();
     let state = app.session.active();
     let stamp = Stamp {
         settings: settings.clone(),
@@ -1393,22 +1409,30 @@ fn load_preview(
         path: state.and_then(|state| state.path.clone()),
         links_from: state.and_then(|state| state.links_from.clone()),
         trim,
+        fonts: app.session.fonts_not_laid_out_in(),
     };
     let has_ppd = settings["ppd"]["path"].as_str().is_some_and(|path| !path.trim().is_empty());
     let changed = open.preview.as_ref().is_none_or(|(s, _)| *s != stamp)
         || (has_ppd && crate::print::ppd_retry_due(open.preview_failed, now))
         || open.preview_art.found_undecodable();
     if changed {
-        app.session.poll_fonts();
         let format = if postscript { "postscript" } else { "pdf" };
         // The prepared preview is what prints, so a driver option the dialog took back is cleared in it too.
         let params = json!({ "settings": with_dropped_cleared(app, open, settings.clone()), "format": format });
-        let result =
-            with_trim_inner_lobes(trim & 1 != 0, || preview_with_art(&app.session, &params, &mut open.preview_art)).map_err(|e| e.to_string());
+        let art = &mut open.preview_art;
+        let (result, refused_inks) = app.session.with_layout_now(|session| {
+            let result = with_trim_inner_lobes(trim & 1 != 0, || preview_with_art(session, &params, art)).map_err(|e| e.to_string());
+            let refused_inks = match &result {
+                Ok(_) => Value::Null,
+                Err(_) => with_trim_inner_lobes(trim & 1 != 0, || document_inks(session, &params, art)).unwrap_or_default(),
+            };
+            (result, refused_inks)
+        });
         let previous_art = open.preview.as_ref().and_then(|(_, p)| p.as_ref().as_ref().ok()).map(|(_, art)| art);
         if !previous_art.zip(result.as_ref().ok()).is_some_and(|(previous, (_, art))| Arc::ptr_eq(previous, art)) {
             clear_preview_textures(open);
         }
+        open.refused_inks = refused_inks;
         open.preview_failed = (has_ppd && result.is_err()).then_some(now);
         open.preview = Some((stamp, Arc::new(result)));
     }
@@ -1800,7 +1824,10 @@ fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usi
         Some(ink) => Some((serde_json::from_value::<PrintSettings>(pv["settings"].clone()).ok()?, ink)),
         None => None,
     };
-    let simulate = plate.is_none() && pv["settings"]["advanced"]["overprints"].as_str() == Some(PrintOverprints::Simulate.id());
+    // In-RIP Separations print a page without a plate and don't use the Overprints option.
+    let simulate = plate.is_none()
+        && !separates(pv["settings"]["output"]["mode"].as_str())
+        && pv["settings"]["advanced"]["overprints"].as_str() == Some(PrintOverprints::Simulate.id());
     // With copies per sheet, `copies` holds each copy's artboard on the page.
     let copies: Vec<egui::Rect> =
         sheet["copies"].as_array().map(|a| a.iter().filter_map(rect_of).map(|r| egui_rect(&r)).collect()).unwrap_or_default();
@@ -1938,7 +1965,7 @@ pub(super) fn art_image(
     }
     if let Some((set, ink)) = plate {
         // Printing renders raster effects before applying print settings and separating inks.
-        doc = vectorcraft_engine::flatten_raster_effects(&doc).unwrap_or(doc);
+        doc = vectorcraft_effects::keeping_spot_blends(|| vectorcraft_engine::flatten_raster_effects_for_print(&doc, set)).unwrap_or(doc);
         doc = vectorcraft_pdf::plate_document(&doc, set, ink);
     } else if simulate {
         // Use the document prepared by the writer so the same overprinting art darkens the composite preview.
@@ -2040,9 +2067,14 @@ const BITMAP_ON: &str = "__bitmap.on";
 /// Set by the pump while `advanced.bitmapResolution` is 0: the note on the raster effects resolution shows.
 const BITMAP_AT_DOCUMENT: &str = "__bitmap.atDocument";
 
+/// Whether output mode `mode` separates into inks ([`OutputMode::separates`]).
+fn separates(mode: Option<&str>) -> bool {
+    OutputMode::separating_ids().any(|id| Some(id) == mode)
+}
+
 /// The values of [`BITMAP_ON`] and [`BITMAP_AT_DOCUMENT`] for the print settings `settings`.
 fn bitmap_companions(settings: &Value) -> [(&'static str, bool); 2] {
-    let composite = settings["output"]["mode"].as_str() != Some(OutputMode::Separations.id());
+    let composite = !separates(settings["output"]["mode"].as_str());
     let on = composite && settings["advanced"]["printAsBitmap"].as_bool() == Some(true);
     // 0, the default, leaves the resolution to the document.
     let at_document = settings["advanced"]["bitmapResolution"].as_f64().is_none_or(|ppi| ppi == 0.0);
@@ -2073,8 +2105,7 @@ fn sections(lists: &Lists, units: LengthUnits, unit: Unit) -> Vec<PrintSection> 
     let unit_choices = Unit::ALL.iter().map(|u| (u.label().to_string(), tl!(u.label()).into())).collect();
     let tiles = scaling_ids(true);
     let flat = scaling_ids(false);
-    let separations = OutputMode::Separations.id();
-    let composite: Vec<&str> = OutputMode::IDS.iter().copied().filter(|i| *i != separations).collect();
+    let composite = [OutputMode::Composite.id()];
     let scaling_on: Vec<&str> = tiles.iter().copied().chain([PrintScaling::Custom.id()]).collect();
     let counts: Vec<i64> = (2..=i64::from(vectorcraft_pdf::MAX_COPIES)).collect();
     let media = if lists.media.is_empty() { own_media() } else { lists.media.clone() };
@@ -2189,8 +2220,8 @@ fn sections(lists: &Lists, units: LengthUnits, unit: Unit) -> Vec<PrintSection> 
         pick::<OutputMode>("output.mode", tl!("Mode:")),
         pick::<Emulsion>("output.emulsion", tl!("Emulsion:")),
         pick::<PrintImage>("output.image", tl!("Image:")),
-        flag("output.spotsToProcess", tl!("Convert All Spot Colors to Process")).enabled_when("output.mode", separations),
-        flag("output.overprintBlack", tl!("Overprint Black")).enabled_when("output.mode", separations),
+        flag("output.spotsToProcess", tl!("Convert All Spot Colors to Process")).enabled_when_in("output.mode", OutputMode::separating_ids()),
+        flag("output.overprintBlack", tl!("Overprint Black")).enabled_when_in("output.mode", OutputMode::separating_ids()),
         Param::section(tl!("Document Ink Options")),
         Param::custom("output.inks", "", ink_table),
     ];
@@ -2217,11 +2248,11 @@ fn sections(lists: &Lists, units: LengthUnits, unit: Unit) -> Vec<PrintSection> 
         .collect();
     let color = vec![
         Param::new("color.profile", tl!("Printer profile:"), ParamKind::choice(profiles, None)),
-        note("profileNote", tl!("Composite colours are converted to it; separations separate with it when it is a CMYK profile.")),
+        note("profileNote", tl!("Composite colors are converted to it; separations separate with it when it is a CMYK profile.")),
         Param::new("color.intent", tl!("Rendering intent:"), ParamKind::choice(intents, None)),
-        note("intentNote", tl!("How colours outside the press's gamut are separated.")),
+        note("intentNote", tl!("How colors outside the press's gamut are separated.")),
         flag("color.preserveNumbers", tl!("Preserve CMYK Numbers")),
-        note("preserveNote", tl!("CMYK colours print with their own values; off, they go through the colour settings too.")),
+        note("preserveNote", tl!("CMYK colors print with their own values; off, they go through the color settings too.")),
     ];
     let flatteners: Vec<(String, _)> = std::iter::once((String::new(), tl!(KEEP_TRANSPARENCY).into()))
         .chain(lists.flatteners.iter().map(|p| (p.clone(), p.clone().into())))
@@ -2236,7 +2267,7 @@ fn sections(lists: &Lists, units: LengthUnits, unit: Unit) -> Vec<PrintSection> 
             tl!("The PPD's imageable area sets the unprintable edges. The margin applies to a PPD page size without an imageable area."),
         )
         .shown(ppd),
-        flag("advanced.printAsBitmap", tl!("Print as Bitmap")).enabled_when_in("output.mode", composite.clone()),
+        flag("advanced.printAsBitmap", tl!("Print as Bitmap")).enabled_when_in("output.mode", composite),
         Param::number("advanced.bitmapResolution", tl!("Resolution:"), 0.0, 1.0, 0)
             .bounds(Some(0.0), Some(vectorcraft_pdf::MAX_BITMAP_RESOLUTION))
             .unit(UnitKind::PixelsPerInch)
@@ -2306,14 +2337,15 @@ fn marks_and_bleed(units: LengthUnits, step: f64) -> Vec<Param> {
     ]
 }
 
-/// The Document Ink table: every ink of the document (the pump writes them into `__inks` from the preview), the spot
-/// inks printing as process included. Nothing but a note unless the output is separations and there are inks.
+/// The Document Ink table: every ink of the document (the pump writes them into `__inks`, also while the preview is
+/// refused), the spot inks printing as process included. Nothing but a note unless the output separates into inks and
+/// there are some.
 fn ink_table(ui: &mut egui::Ui, fields: &mut DialogFields, _: &mut craft::ui::patterns::form_dialogs::CustomContext) -> egui::Response {
     let inks = match fields.get("__inks") {
         Some(FieldValue::Json(v)) => v.as_array().cloned().unwrap_or_default(),
         _ => Vec::new(),
     };
-    if fields.text("output.mode") != Some(OutputMode::Separations.id()) || inks.is_empty() {
+    if !separates(fields.text("output.mode")) || inks.is_empty() {
         return Text::new(tl!("Separations list the document's inks here: one page per ink that prints.")).shade(Shade::Muted).show(ui);
     }
     let all_spots = fields.bool("output.spotsToProcess") == Some(true);
@@ -2595,6 +2627,17 @@ mod plate_cache_tests {
                 update.nodes.iter().filter(|(_, node)| announces(node)).count()
             })
             .sum()
+    }
+
+    #[test]
+    fn sizes_saved_in_macos_follow_the_other_papers_before_custom() {
+        for (driver, first) in [("", Media::LABELS[0]), ("*PaperDimension CR80/CR80 Card: \"153 243\"\n", "CR80 Card")] {
+            let mut papers = crate::print::ppd_papers(driver);
+            crate::print::add_saved_papers(&mut papers, [("Jar".to_string(), 144.5, 72.0)]);
+            let labels: Vec<String> = super::media_choices(&papers, "").into_iter().map(|(_, label)| label).collect();
+            assert_eq!(labels.first().map(String::as_str), Some(first), "{labels:?}");
+            assert_eq!(labels[labels.len() - 2..], ["Jar", Media::Custom.label()], "{labels:?}");
+        }
     }
 
     /// Done checks the settings without decoding the images that nothing has tried to decode.
@@ -3315,6 +3358,49 @@ mod plate_cache_tests {
         assert!(image.contains_rect(egui_rect(&off_paper)), "the image retains the off-paper part of the copy while it moves");
         assert!(paint.size.iter().all(|side| *side <= ART_PX as usize), "the copy grid never exceeds the preview resolution");
         assert_eq!(paint.pixels.first(), Some(&egui::Color32::RED), "the off-paper corner retains its source pixels");
+    }
+
+    /// The art the dialog prepares is what prints. While the Dimension tool waits for its second
+    /// point, it is made from the type laid out in the fonts now, and the open document stays.
+    #[test]
+    fn the_prepared_art_has_type_laid_out_in_the_fonts_now_between_a_tools_clicks() {
+        use vectorcraft_doc::{Document, NodeId, NodeKind, TextKind};
+        use vectorcraft_engine::ViewInfo;
+        use vectorcraft_engine::tools::{PointerEvent, PointerKind};
+        let height = |doc: &Document, id: NodeId| {
+            let Some(NodeKind::Text(text)) = doc.node(id).map(|node| &node.kind) else { panic!("no type object {id:?}") };
+            let TextKind::Area { frame } = &text.kind else { panic!("{id:?} is not area type") };
+            frame.bounds().unwrap().height()
+        };
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        app.run("file.new", json!({"width": 600, "height": 600})).unwrap();
+        let area = json!({"width": 170, "height": 40, "fit": "autoHeight"});
+        let story = json!({"x": 10, "y": 10, "text": "word ".repeat(40), "size": 13, "area": area});
+        let id = NodeId(app.run("text.create", story).unwrap()["id"].as_u64().unwrap());
+        let laid_out = height(&app.session.doc().unwrap().doc, id);
+        app.run("file.print", json!({})).unwrap();
+        let mut open = app.print_dialog.open.take().unwrap();
+        let view = ViewInfo::default();
+        app.session.select_tool("dimension", view).unwrap();
+        for kind in [PointerKind::Down, PointerKind::Drag, PointerKind::Up] {
+            app.session.pointer(&PointerEvent::new(kind, 400.0, 400.0), view).unwrap();
+        }
+        assert!(app.session.tool_busy(), "the first point waits for the second");
+        // A frame as other fonts sized it.
+        let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+        if let Some(NodeKind::Text(text)) = doc.node_mut(id).map(|node| &mut node.kind)
+            && let TextKind::Area { frame } = &mut text.kind
+        {
+            *frame = craft_geom::PathData::from_bezpath(&craft_geom::Shape::to_path(&DRect::new(0.0, 0.0, 170.0, 500.0), 0.1));
+        }
+        doc.type_measured.set(0);
+        let shown = app.session.doc().unwrap().doc.clone();
+        assert_ne!(height(&shown, id), laid_out);
+        dialog_preview(&mut app, &mut open, &json!({}));
+        let preview = open.preview.as_ref().unwrap().1.clone();
+        let (_, art) = preview.as_ref().as_ref().unwrap();
+        assert!((height(art, id) - laid_out).abs() < 0.01, "the sheet has the frame the other fonts sized: {}", height(art, id));
+        assert!(app.session.tool_busy() && Arc::ptr_eq(&app.session.doc().unwrap().doc, &shown), "the open document was replaced");
     }
 
     #[test]

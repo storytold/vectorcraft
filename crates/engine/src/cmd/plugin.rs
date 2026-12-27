@@ -15,8 +15,11 @@
 //! ([`crate::script::refused_to_scripts`]).
 //!
 //! A filter may ask for a heavy budget (`Budget::Heavy`: minutes rather than a minute, for routing,
-//! packing or simulation). It installs only once a person agrees, which loading a folder doesn't
-//! ask, so folders skip it; the app runs it in the background with Cancel ([`FilterRun`]).
+//! packing or simulation), and so may an exporter (more instructions per export, for a machine file
+//! that takes far more work than drawing the document). Either installs only once a person agrees,
+//! which loading a folder doesn't ask, so folders skip it; the app runs a heavy filter in the
+//! background with Cancel ([`FilterRun`]), and a heavy exporter gets its budget wherever the export
+//! runs ([`vectorcraft_plugins::export::HEAVY_FUEL`]).
 //!
 //! A plug-in whose manifest lists permissions installs once a person grants them (recorded with
 //! the module's hash and kept in the plug-in store), and a filter does only what they allow:
@@ -50,6 +53,9 @@
 //! among them it may change: type's runs and paragraph styles, an image's transform and opacity,
 //! an instance's symbol and transform, and each one's name ([`objects::decode_output_writing`]).
 //!
+//! The paths and compound paths a filter or a panel is given come with the anchors and segments
+//! picked on them with Direct Selection ([`objects::encode_input_picked`]).
+//!
 //! A filter, or a live effect's command, whose manifest lists `context` (plug-in API level 3) is
 //! also given the parts of the active document it names in `_context.document`, whether or not
 //! anything is selected: the settings, artboards, layers and swatches, as plain values
@@ -64,6 +70,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Document, Effect, Node, NodeKind};
+use vectorcraft_plugins::gradients::GivenGradients;
 use vectorcraft_plugins::{Budget, Command, InputScope, Kind, PanelEvent, Plugin, effect, export, objects, panel, registry, safe_mode};
 
 use super::{CommandSpec, EngineError, NodeId, Result, Session, always, bad, cmd, has_doc, ids_param, str_param, switch_or};
@@ -73,7 +80,12 @@ use vectorcraft_plugins::permissions::{self, Grant, GrantToken, Permission};
 use vectorcraft_plugins::picked::PickedFiles;
 
 mod context;
+mod mapped_art;
 pub use context::{CONTEXT_FUEL_PER_ITEM, MAX_CONTEXT_BYTES, MAX_CONTEXT_ITEMS};
+#[cfg(test)]
+pub(crate) use mapped_art::GeometryLimit;
+use mapped_art::GivenSymbols;
+pub(crate) use mapped_art::MappedArt;
 
 /// What a plug-in error looks like to the user. A run the caller cancelled changed nothing.
 fn err(e: vectorcraft_plugins::Error) -> EngineError {
@@ -235,13 +247,20 @@ pub struct FilterRun {
     params: Vec<u8>,
     /// The objects the plug-in is given, and the container new objects go in.
     inputs: Vec<NodeId>,
+    /// The symbols that the 3D effects of those objects name as the plug-in is given them: a command
+    /// it calls may rename one before its output is applied.
+    given_symbols: GivenSymbols,
+    /// The settings of the gradients of those objects as the plug-in is given them: a command it
+    /// calls may replace a gradient before its output, which may return it, is applied.
+    given_gradients: GivenGradients,
     /// Objects whose editability depends on retaining newly drawn art on locked artboards.
     locked_new_art: Vec<NodeId>,
     /// The type, images and symbol instances among them (a filter that asks for them): its output
     /// must return each one as `input` gives it. These are their places in `input`.
     read_only: objects::ReadOnlySpans,
     parent: Option<NodeId>,
-    /// The document it was made from, and that document's revision then.
+    /// The document it was made from, and that document's revision then, which a change of its
+    /// selection moves on too.
     document: (u64, u64),
     scope: InputScope,
     active_layer: Option<NodeId>,
@@ -453,14 +472,15 @@ impl FilterRun {
             charged = (given.items as u64).saturating_mul(context::CONTEXT_FUEL_PER_ITEM);
         }
         let params = serde_json::to_vec(&params).map_err(|e| bad(c, e.to_string()))?;
-        // The input and the parameters may use half the plug-in's memory together.
-        let capacity = (plugin.limits().max_memory_bytes / 2).min(i32::MAX as usize).saturating_sub(params.len());
-        let (input, read_only) = objects::encode_input_with(&st.doc, &inputs, &kinds, capacity).map_err(|error| match error {
-            vectorcraft_plugins::Error::Limit(ref message) if message == InputScope::Selection.too_large() => {
-                err(vectorcraft_plugins::Error::Limit(scope.too_large().into()))
-            }
-            other => err(other),
-        })?;
+        // The input and the parameters share what a run takes.
+        let capacity = plugin.max_input_bytes().saturating_sub(params.len());
+        let (input, read_only) =
+            objects::encode_input_picked(&st.doc, &inputs, &kinds, Some(&st.selection), capacity).map_err(|error| match error {
+                vectorcraft_plugins::Error::Limit(ref message) if message == InputScope::Selection.too_large() => {
+                    err(vectorcraft_plugins::Error::Limit(scope.too_large().into()))
+                }
+                other => err(other),
+            })?;
         if !scope.is_selection() && !plugin.takes(input.len().saturating_add(params.len())) {
             return Err(err(vectorcraft_plugins::Error::Limit(scope.too_large().into())));
         }
@@ -470,12 +490,16 @@ impl FilterRun {
             crate::PluginBudget::Large => plugin.large_limits(),
         };
         limits.fuel_base = limits.fuel_base.saturating_sub(charged);
+        let given_symbols = GivenSymbols::of(&st.doc, inputs.iter().filter_map(|id| st.doc.node(*id)));
+        let given_gradients = GivenGradients::of_objects(inputs.iter().filter_map(|id| st.doc.node(*id)));
         Ok(FilterRun {
             plugin,
             command,
             input,
             params,
             inputs,
+            given_symbols,
+            given_gradients,
             locked_new_art,
             read_only,
             parent,
@@ -508,8 +532,10 @@ impl FilterRun {
         self.document.0
     }
 
-    /// Does it still apply: is the active document the one it was made from, unchanged since, and
-    /// the plug-in still installed as it was?
+    /// Does it still apply: is the active document the one it was made from, it and its selection
+    /// (the picked anchors and segments included) unchanged since, and the plug-in still installed
+    /// as it was? An edit the active tool computes on another thread is not in the document yet:
+    /// apply it first ([`Session::finish_tool_edit`]).
     pub fn current(&self, s: &Session) -> bool {
         let installed = registry::get(self.plugin.id()).is_some_and(|p| p.serial() == self.plugin.serial());
         installed
@@ -567,7 +593,7 @@ impl FilterRun {
         let may = r.plugin.manifest().permissions();
         let calls = super::plugin_call::Calls::of(s, may.contains(&Permission::DocRead), may.contains(&Permission::DocWrite));
         let job = r.job();
-        s.plugin_calling = Some(Calling { cmd: c.to_string(), params: p.clone(), run: r, calls, tx });
+        s.plugin_calling = Some(Box::new(Calling { cmd: c.to_string(), params: p.clone(), run: r, calls, tx }));
         Ok(job)
     }
 
@@ -594,17 +620,18 @@ impl FilterRun {
     }
 
     /// Runs the plug-in in `s`, making the command calls it asks for on the active document
-    /// ([`super::plugin_call::call`]) → its output.
-    fn run_calling(&self, s: &mut Session) -> Result<Vec<u8>> {
+    /// ([`GivenSymbols::call`]) → its output.
+    fn run_calling(&mut self, s: &mut Session) -> Result<Vec<u8>> {
         let may = self.plugin.manifest().permissions();
         let calls = super::plugin_call::Calls::of(s, may.contains(&Permission::DocRead), may.contains(&Permission::DocWrite));
-        let mut bridge = |id: &str, args: &Value| super::plugin_call::call(s, &calls, id, args);
+        let given = &mut self.given_symbols;
+        let mut bridge = |id: &str, args: &Value| given.call(s, &calls, id, args);
         self.plugin.run_picked(&self.input, &self.params, &self.limits, self.files.as_ref(), Some(&mut bridge)).0.map_err(err)
     }
 
     /// Runs a plug-in that calls commands and applies its output: the calls and the output are one
     /// undo step, and a run that fails changes nothing ([`super::plugin_call::transaction`]).
-    fn run_with_calls(self, s: &mut Session) -> Result<Value> {
+    fn run_with_calls(mut self, s: &mut Session) -> Result<Value> {
         let label = self.label();
         super::plugin_call::transaction(s, &label, |s| {
             let output = self.run_calling(s)?;
@@ -635,7 +662,9 @@ impl FilterRun {
     /// it keeps with the document from now on. An output its permissions don't allow, and one that
     /// changes or leaves out a read-only object it was given, is refused, and the document stays as
     /// it was. An output that changes neither the objects nor the kept data records no undo step and
-    /// leaves the document unmodified; its objects are still selected.
+    /// leaves the document unmodified; its objects are still selected. Either way the anchors and
+    /// segments picked on them stay picked where the output kept their numbers
+    /// ([`vectorcraft_doc::Selection::set_keeping_picks`]), so the next run is given them again.
     fn finish(self, s: &mut Session, output: &[u8]) -> Result<Value> {
         let m = self.plugin.manifest();
         let may = m.permissions();
@@ -665,10 +694,13 @@ impl FilterRun {
         }
         let data = out.document_data;
         // The output applied to `now`, with the checks that refuse it.
-        let build = |now: &Document, objects: Vec<objects::OutObject>| -> Result<(Document, Vec<NodeId>)> {
+        let build = |now: &Document, mut objects: Vec<objects::OutObject>| -> Result<(Document, Vec<NodeId>)> {
+            self.given_symbols.follow_renames(now, &mut objects);
             let mut d = now.clone();
             let before = (!may_write).then(|| d.layers.clone());
-            let ids = objects::apply_output(&mut d, &inputs, objects, parent, &admit_effects).map_err(err)?;
+            let art = self.given_symbols.mapped_art();
+            let admit = |d: &Document, fx: &[Effect], n: &Node| admit_effects("plugin.run", &art, d, fx, n);
+            let ids = objects::apply_output_given(&mut d, &inputs, &self.given_gradients, objects, parent, &admit).map_err(err)?;
             if before.is_some_and(|b| b != d.layers) {
                 return Err(not_granted(&m.name, Permission::DocWrite));
             }
@@ -706,7 +738,7 @@ impl FilterRun {
         if same_art(&d.layers, &now.layers) && d.plugin_data(&m.id) == now.plugin_data(&m.id) {
             let st = s.doc()?;
             let mut sel = st.selection.clone();
-            sel.set(selectable(&st.doc));
+            sel.set_keeping_picks(selectable(&st.doc), &st.doc, &st.doc);
             if sel != st.selection {
                 s.select(|_, selection| *selection = sel)?;
             }
@@ -714,8 +746,8 @@ impl FilterRun {
             // The document is shared with `now` no longer, so `s.edit` does not copy it again.
             drop(now);
             s.edit(&label, |doc, sel| {
+                sel.set_keeping_picks(selectable(&d), doc, &d);
                 *doc = d;
-                sel.set(selectable(doc));
                 Ok(())
             })?;
         }
@@ -895,7 +927,9 @@ fn panel_event(s: &mut Session, p: &Value) -> Result<Value> {
         None => (None, Value::Null),
     };
     let objects = s.active().zip(targets.as_deref()).map(|(st, ids)| (&*st.doc, ids));
-    let answer = panel::run(&plugin, panel::Given { event: &event, state: &state, values: &values, objects, document_data }).map_err(err)?;
+    let selection = s.active().map(|st| &st.selection);
+    let answer =
+        panel::run(&plugin, panel::Given { event: &event, state: &state, values: &values, objects, selection, document_data }).map_err(err)?;
     // Commands that select would send the panel another selection event, and so on.
     if event == panel::Event::Selection && !answer.commands.is_empty() {
         return Err(bad(C, format!("{} may not run commands in answer to a selection event: they could change the selection again", m.name)));
@@ -967,7 +1001,7 @@ fn end_held(s: &mut Session, c: &str, p: &Value, handed: &mut Option<HandedIn>) 
         s.plugin_calling = Some(held);
         return Some(Err(EngineError::PluginBusy));
     };
-    let Calling { cmd, run, calls, tx, .. } = held;
+    let Calling { cmd, run, calls, tx, .. } = *held;
     // A panic applying the output still ends the run, so what its calls did is undone.
     let r = if calls.kept(s) {
         crate::guard::catch_panic(|| run.finish(s, &h.output)).unwrap_or_else(|msg| Err(EngineError::Internal { cmd, msg }))
@@ -1237,6 +1271,7 @@ pub const DESKTOP_MENU_ITEMS: &[(&[&str], &str)] = &[
     (&["Type"], "Dynamic Text Presets"),
     (&["Type"], "Threaded Text"),
     (&["Type"], "Create Font…"),
+    (&["Type"], "Add Selection as Characters…"),
     (&["Type"], "Find Font…"),
     (&["Type"], "Compare Fonts…"),
     (&["Type"], "Change Case"),
@@ -1298,6 +1333,7 @@ pub const DESKTOP_MENU_ITEMS: &[(&[&str], &str)] = &[
     (&["View"], "Rulers"),
     (&["View"], "Hide Bounding Box"),
     (&["View"], "Show Bounding Box"),
+    (&["View"], "Keep Bounding Box Square to the Page"),
     (&["View"], "Hide Text Threads"),
     (&["View"], "Show Text Threads"),
     (&["View"], "Hide Gradient Annotator"),
@@ -1446,16 +1482,16 @@ fn run_plugin_command(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
 /// as `effect.apply` would apply them: each new record a known effect (one of ours, or an installed
 /// live-effect plug-in) with parameters it takes, filled in to their defaults. A record the object
 /// already had stays as it was. An object takes one 3D effect (its fills' and strokes' own
-/// counted), which must fit it, and the `textureImage` of an effect with Load Texture (Glass,
+/// counted), which must fit it and, with those of the whole output, the limit on building them
+/// ([`MappedArt::within_geometry`]), and the `textureImage` of an effect with Load Texture (Glass,
 /// Texturizer, Rough Pastels) comes as the effect stores it, never as a file to read: a plug-in
 /// can't have the host read one.
-fn admit_effects(fx: &[Effect], n: &Node) -> std::result::Result<Vec<Effect>, String> {
-    admit_effects_for("plugin.run", fx, n)
-}
-
-/// [`admit_effects`] for command `cmd`, which bad parameters name: `plugin.run`, or `document.open`
-/// for the objects an importer plug-in returns.
-pub(crate) fn admit_effects_for(cmd: &str, fx: &[Effect], n: &Node) -> std::result::Result<Vec<Effect>, String> {
+///
+/// The symbols a 3D effect's graphics and Map Art name are those of `doc`, the document the object
+/// goes into: each has to be there, unless the art `art` was made from already names it
+/// ([`MappedArt::missing`]), and the art of a visible effect's symbols has to fit the limits, those
+/// of `art` over the whole output included. Bad parameters name command `cmd`.
+pub(crate) fn admit_effects(cmd: &str, art: &MappedArt, doc: &Document, fx: &[Effect], n: &Node) -> std::result::Result<Vec<Effect>, String> {
     use vectorcraft_render::effects;
     let mut out = Vec::with_capacity(fx.len());
     for (j, e) in fx.iter().enumerate() {
@@ -1479,7 +1515,18 @@ pub(crate) fn admit_effects_for(cmd: &str, fx: &[Effect], n: &Node) -> std::resu
         }
         let mut admitted = effects::new_effect(&e.id, &params).ok_or_else(|| refuse("no such effect".into()))?;
         if effects::is_three_d(&e.id) {
-            effects::validate_three_d(n, &e.id, &admitted.params).map_err(refuse)?;
+            // A hidden effect draws nothing: its symbols' art is not read, only looked up.
+            let named = mapped_art::names(&admitted.params);
+            let reads = e.visible && !named.is_empty();
+            let before = effects::graphics_work();
+            // The solids are built from the shape after the geometry effects before this one.
+            let mut shape = n.clone();
+            shape.appearance.effects.clone_from(&out);
+            art.within_geometry(|| effects::validate_three_d_in(reads.then_some(doc), &shape, &e.id, &admitted.params)).map_err(refuse)?;
+            art.charge(effects::graphics_work().saturating_sub(before)).map_err(refuse)?;
+            if let Some(name) = art.missing(doc, &named) {
+                return Err(refuse(format!("no symbol named `{name}`")));
+            }
         }
         admitted.visible = e.visible;
         out.push(admitted);
@@ -1658,7 +1705,7 @@ impl Session {
     /// for, as a call of that run on the page makes it → its result, or why it didn't run. With no
     /// such run, nothing runs.
     pub fn plugin_call(&mut self, id: &str, args: &Value) -> std::result::Result<Value, vectorcraft_plugins::host::CallFailure> {
-        let Some(c) = self.plugin_calling.take() else {
+        let Some(mut c) = self.plugin_calling.take() else {
             return Err(vectorcraft_plugins::host::CallFailure {
                 code: vectorcraft_plugins::host::CALL_NO_CONTEXT,
                 why: EngineError::Cancelled.to_string(),
@@ -1667,7 +1714,7 @@ impl Session {
         // As a step of `plugin.run`: not journaled on its own, and a panic fails the call.
         let depth = self.depth;
         self.depth += 1;
-        let r = crate::guard::catch_panic(|| super::plugin_call::call(self, &c.calls, id, args));
+        let r = crate::guard::catch_panic(|| c.run.given_symbols.call(self, &c.calls, id, args));
         self.depth = depth;
         self.plugin_calling = Some(c);
         r.unwrap_or_else(|msg| {
@@ -1865,8 +1912,16 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
     let unknown: Vec<String> = unknown.into_iter().map(str::to_string).collect();
     // A heavy plug-in is installed once a person agrees.
     if plugin.manifest().budget == Budget::Heavy && !allow_heavy {
-        let (minutes, times) = vectorcraft_plugins::heavy_terms();
+        let (minutes, times) = vectorcraft_plugins::heavy_terms(plugin.manifest().kind);
         let name = permissions::display_text(&plugin.manifest().name, permissions::MAX_SHOWN_NAME);
+        if plugin.manifest().kind == Kind::Exporter {
+            return Err(bad(
+                C,
+                format!(
+                    "“{name}” asks for a heavy budget (each export up to {minutes} minutes and up to {times} times an export's usual instructions): a person has to approve it in the desktop app, or pass `allowHeavy: true` in a session started with --allow-plugin-grants"
+                ),
+            ));
+        }
         return Err(bad(
             C,
             format!(
@@ -3160,7 +3215,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "List Plug-ins",
             [],
             None,
-            "{} → {plugins: [{id, name, version, kind: \"filter\"|\"effect\"|\"exporter\"|\"importer\"|\"generator\"|\"panel\"|\"tool\" (a generator draws art from its parameters, see plugin.generate; a panel has a panel of its own, see plugin.panelEvent; a tool adds a tool for the canvas), author, description, params (doc), paramsSchema, effect? (the effect id of a live effect: plugin.<id>), format? and extensions? (an exporter's or importer's format id, plugin.<id>, for document.export or document.open's importer, and its file extensions), place?: true (an importer whose files file.place also reads, see file.place's importer), outputKinds?: [\"type\"|\"image\"|\"layer\"|\"artboard\"] (what an importer at API level 4 returns besides paths, see docs/plugins.md), tool?, toolGroup?, icon? and cursor? (a tool's id, plugin.<id>, for tool.select and tool.setOption, the first tool of the toolbar group it joins, its toolbar icon and its pointer over the canvas), budget?: \"heavy\" (a filter that may compute for longer, see plugin.install's allowHeavy), inputs?: [\"type\"|\"image\"|\"symbolInstance\"] (the objects besides paths a filter reads, see plugin.run), writes?: [\"type\"|\"image\"|\"symbolInstance\"] (the kinds among inputs a filter may change, see plugin.run), deleteInputs?: [\"type\"|\"image\"|\"symbolInstance\"] (typed input kinds a filter may explicitly delete), context?: [\"settings\"|\"artboards\"|\"layers\"|\"swatches\"] (the parts of the active document a filter's runs and its or a live effect's commands are given in _context.document, with or without a selection, see docs/plugins.md), size, source, permissions: [name] (what it may do: the ones its manifest lists, else the ones its kind implies; progress: it may report its progress, see Cancel and write log lines; settings: it may keep settings of its own; cache: it may keep a cache of its own; commands: a filter may run the commands its commandAllowlist names, see docs/plugins.md; events: it reacts to the events it names, see events; files.read: a run a person starts in its dialog may read the files they chose there), commandAllowlist?: [command id] (the commands a filter with the commands permission may run while it runs, with vc_call), hash (the module's SHA-256), api (the plug-in API level it was built for, 1 to 9), runtime?: \"js\" and script?: its .js file name (a JavaScript filter, see docs/plugins.md), paintOutput?: true (a live effect whose pieces have paints of their own, see docs/plugins.md), appearanceOutput?: true (a live effect whose pieces, fills and strokes may also have opacity, a blending mode and effects), events?: [\"selection.changed\"|\"document.opened\"|\"document.saved\"|\"layer.changed\"|\"document.changed\"|\"document.activated\"|\"document.closed\"] (the events its vc_event handler is given after each change of that kind, see docs/plugins.md), cacheBytes (the bytes its cache holds; see plugin.clearCache), commands?: [{id, command (its command id, plugin.<id>.<command id>, which runs it), label, params (doc), paramsSchema, menu?: {path?: [menu label], after?: item label (escaped), placed?: false (it stays in its plug-in's submenu: its label reads like a built-in item or submenu of that menu or another plug-in command placed there), context?: [{menu: \"canvas\"|\"layers\", when?: \"selection\"|\"oneObject\"|\"typeObject\"|\"layerRow\"}] (the context menus that also list it)} (the menu its manifest places it in, see docs/plugins.md)}] (the menu commands a filter or live effect adds)}], folder: the Additional Plug-ins Folder load report {folder, loaded, failed: [{file, error}], leftOut} | null (under automation read roots, a folder outside them is null, and a failed file and a plug-in's source outside them are named by their file name), failed: [{file, error, from: \"store\"|\"folder\"}] (the plug-in files that didn't load in this process and that plugin.retry loads again: those of the plug-in store that didn't install, until they install or the store is loaded again, then those of the folder report's failed, without the disabled ones and ones skipped because another install or removal of their id came first), safeMode: bool (no plug-in loads or runs, see plugin.safeMode), disabled: [{id, file, name, label}] (turned off for the next launch, see plugin.setEnabled)}",
+            "{} → {plugins: [{id, name, version, kind: \"filter\"|\"effect\"|\"exporter\"|\"importer\"|\"generator\"|\"panel\"|\"tool\" (a generator draws art from its parameters, see plugin.generate; a panel has a panel of its own, see plugin.panelEvent; a tool adds a tool for the canvas), author, description, params (doc), paramsSchema, effect? (the effect id of a live effect: plugin.<id>), format? and extensions? (an exporter's or importer's format id, plugin.<id>, for document.export or document.open's importer, and its file extensions), place?: true (an importer whose files file.place also reads, see file.place's importer), outputKinds?: [\"type\"|\"image\"|\"layer\"|\"artboard\"] (what an importer at API level 4 returns besides paths, see docs/plugins.md), tool?, toolGroup?, icon? and cursor? (a tool's id, plugin.<id>, for tool.select and tool.setOption, the first tool of the toolbar group it joins, its toolbar icon and its pointer over the canvas), budget?: \"heavy\" (a filter or an exporter that may compute for longer, see plugin.install's allowHeavy), inputs?: [\"type\"|\"image\"|\"symbolInstance\"] (the objects besides paths a filter reads, see plugin.run), writes?: [\"type\"|\"image\"|\"symbolInstance\"] (the kinds among inputs a filter may change, see plugin.run), deleteInputs?: [\"type\"|\"image\"|\"symbolInstance\"] (typed input kinds a filter may explicitly delete), context?: [\"settings\"|\"artboards\"|\"layers\"|\"swatches\"] (the parts of the active document a filter's runs and its or a live effect's commands are given in _context.document, with or without a selection, see docs/plugins.md), size, source, permissions: [name] (what it may do: the ones its manifest lists, else the ones its kind implies; progress: it may report its progress, see Cancel and write log lines; settings: it may keep settings of its own; cache: it may keep a cache of its own; commands: a filter may run the commands its commandAllowlist names, see docs/plugins.md; events: it reacts to the events it names, see events; files.read: a run a person starts in its dialog may read the files they chose there), commandAllowlist?: [command id] (the commands a filter with the commands permission may run while it runs, with vc_call), hash (the module's SHA-256), api (the plug-in API level it was built for, 1 to 9), runtime?: \"js\" and script?: its .js file name (a JavaScript filter, see docs/plugins.md), paintOutput?: true (a live effect whose pieces have paints of their own, see docs/plugins.md), appearanceOutput?: true (a live effect whose pieces, fills and strokes may also have opacity, a blending mode and effects), events?: [\"selection.changed\"|\"document.opened\"|\"document.saved\"|\"layer.changed\"|\"document.changed\"|\"document.activated\"|\"document.closed\"] (the events its vc_event handler is given after each change of that kind, see docs/plugins.md), cacheBytes (the bytes its cache holds; see plugin.clearCache), commands?: [{id, command (its command id, plugin.<id>.<command id>, which runs it), label, params (doc), paramsSchema, menu?: {path?: [menu label], after?: item label (escaped), placed?: false (it stays in its plug-in's submenu: its label reads like a built-in item or submenu of that menu or another plug-in command placed there), context?: [{menu: \"canvas\"|\"layers\", when?: \"selection\"|\"oneObject\"|\"typeObject\"|\"layerRow\"}] (the context menus that also list it)} (the menu its manifest places it in, see docs/plugins.md)}] (the menu commands a filter or live effect adds)}], folder: the Additional Plug-ins Folder load report {folder, loaded, failed: [{file, error}], leftOut} | null (under automation read roots, a folder outside them is null, and a failed file and a plug-in's source outside them are named by their file name), failed: [{file, error, from: \"store\"|\"folder\"}] (the plug-in files that didn't load in this process and that plugin.retry loads again: those of the plug-in store that didn't install, until they install or the store is loaded again, then those of the folder report's failed, without the disabled ones and ones skipped because another install or removal of their id came first), safeMode: bool (no plug-in loads or runs, see plugin.safeMode), disabled: [{id, file, name, label}] (turned off for the next launch, see plugin.setEnabled)}",
             always,
             list
         ),
@@ -3196,7 +3251,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Install Plug-in",
             [],
             None,
-            "{path: a .wasm file or a JavaScript plug-in's .vcplugin manifest (read with the .js file its script names) or a .zip archive holding one (desktop with pluginZipArchives enabled, at most 64 MiB and 4096 entries. The entry and archiveHash options require a .zip path and are refused with dataBase64) | dataBase64: the module or a JavaScript plug-in as one JSON object (its manifest, with the script's text in source), entry?: the .wasm or .vcplugin entry name in the .zip archive (required when it contains several plug-ins. A .vcplugin entry's script is read from the same folder in the archive), archiveHash?: the lowercase hexadecimal SHA-256 of the .zip archive path names (an archive with other bytes is refused), replace?: bool (true once the user agreed: a module with other bytes than the plug-in installed with its id, or with none installed, one whose id has settings or a cache in the plug-in store, installs only with it, takes that plug-in's place and gets its settings and cache; false: one whose id is installed is refused; left out, the same module installs again), name?: file name (with dataBase64), allowHeavy?: bool (a filter whose manifest asks for a heavy budget, budget \"heavy\" in plugin.inspect, installs only with it), grant?: [permission] (a plug-in whose manifest lists permissions, needsApproval in plugin.inspect, installs only when grant holds every one of them; the grant is recorded with the module's hash and covers only that module, so a module with other bytes needs a new grant even when it lists the same permissions; installing a module that lists no permissions forgets the grant held for its id; a refused install keeps the grant, a failed write of the module to the plug-in store leaves the grant in the store, and a stored module that is disabled or not read in Safe Mode keeps the grant for its id; with a plug-in store attached, only the grants kept there count, and a grants.json without VectorCraft's MAC for that folder grants nothing; when the system key store can't be reached, the grant lasts for this session only; a request's allowHeavy and grant are refused unless the session was started with vectorcraft-cli --allow-plugin-grants: in the desktop app a person approves the install, see ui.installPlugin, and a module whose hash is already recorded, by a person's approval or by a grant accepted under that flag, needs no grant), hash?: string (the module's SHA-256 as plugin.inspect gave it: a module with other bytes is refused)} validate and install a plug-in for this session (with a plug-in store, the install waits while another window or process changes the store and writes the module and its grant before that window or process changes it again; when the store's disabled.lock can't be locked, nothing is installed) (a module whose commandAllowlist names a command no plug-in may call, such as one that reads or writes files, is refused) → its plugin.list entry, plus unknownCommands?: [id] (commandAllowlist ids no command has; a call of one fails)",
+            "{path: a .wasm file or a JavaScript plug-in's .vcplugin manifest (read with the .js file its script names) or a .zip archive holding one (desktop with pluginZipArchives enabled, at most 64 MiB and 4096 entries. The entry and archiveHash options require a .zip path and are refused with dataBase64) | dataBase64: the module or a JavaScript plug-in as one JSON object (its manifest, with the script's text in source), entry?: the .wasm or .vcplugin entry name in the .zip archive (required when it contains several plug-ins. A .vcplugin entry's script is read from the same folder in the archive), archiveHash?: the lowercase hexadecimal SHA-256 of the .zip archive path names (an archive with other bytes is refused), replace?: bool (true once the user agreed: a module with other bytes than the plug-in installed with its id, or with none installed, one whose id has settings or a cache in the plug-in store, installs only with it, takes that plug-in's place and gets its settings and cache; false: one whose id is installed is refused; left out, the same module installs again), name?: file name (with dataBase64), allowHeavy?: bool (a filter or an exporter whose manifest asks for a heavy budget, budget \"heavy\" in plugin.inspect, installs only with it), grant?: [permission] (a plug-in whose manifest lists permissions, needsApproval in plugin.inspect, installs only when grant holds every one of them; the grant is recorded with the module's hash and covers only that module, so a module with other bytes needs a new grant even when it lists the same permissions; installing a module that lists no permissions forgets the grant held for its id; a refused install keeps the grant, a failed write of the module to the plug-in store leaves the grant in the store, and a stored module that is disabled or not read in Safe Mode keeps the grant for its id; with a plug-in store attached, only the grants kept there count, and a grants.json without VectorCraft's MAC for that folder grants nothing; when the system key store can't be reached, the grant lasts for this session only; a request's allowHeavy and grant are refused unless the session was started with vectorcraft-cli --allow-plugin-grants: in the desktop app a person approves the install, see ui.installPlugin, and a module whose hash is already recorded, by a person's approval or by a grant accepted under that flag, needs no grant), hash?: string (the module's SHA-256 as plugin.inspect gave it: a module with other bytes is refused)} validate and install a plug-in for this session (with a plug-in store, the install waits while another window or process changes the store and writes the module and its grant before that window or process changes it again; when the store's disabled.lock can't be locked, nothing is installed) (a module whose commandAllowlist names a command no plug-in may call, such as one that reads or writes files, is refused) → its plugin.list entry, plus unknownCommands?: [id] (commandAllowlist ids no command has; a call of one fails)",
             always,
             install
         ),
@@ -3232,7 +3287,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reload Plug-ins",
             ["Object", "Plug-ins"],
             None,
-            "{path?: a folder (default: the Additional Plug-ins Folder preference)} install every *.wasm and *.vcplugin in it, the first 1,000 by file name (desktop; a bad module, one that isn't a regular file, and one disabled with plugin.setEnabled, is reported and skipped, and so are a heavy filter and a plug-in that lists permissions the user hasn't granted this very module, its bytes included; an error in Safe Mode) → {folder, loaded: [id], failed: [{file, error}], leftOut: the count of *.wasm and *.vcplugin files past the first 1,000, not tried}",
+            "{path?: a folder (default: the Additional Plug-ins Folder preference)} install every *.wasm and *.vcplugin in it, the first 1,000 by file name (desktop; a bad module, one that isn't a regular file, and one disabled with plugin.setEnabled, is reported and skipped, and so are a heavy filter or exporter and a plug-in that lists permissions the user hasn't granted this very module, its bytes included; an error in Safe Mode) → {folder, loaded: [id], failed: [{file, error}], leftOut: the count of *.wasm and *.vcplugin files past the first 1,000, not tried}",
             always,
             reload
         ),

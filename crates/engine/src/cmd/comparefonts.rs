@@ -46,7 +46,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Keep Font",
             [],
             None,
-            "{id?: a text object (default: the one object selected), font: family (any of its names), style?} set all the text of the object, and of every frame of its thread, in one font as text.compareFonts shows it. Without style each character keeps its own style or the closest one the family has. Matching faces keep their stored names, variation axes and font version unless the family is missing or an explicit style replaces a substituted style; other runs lose their axes and version. One undo step, none when nothing changes. An error when neither the object nor any frame of its thread holds text. The other errors are the same as for text.compareFonts → {ids: [the object, or every frame of its thread], overflow?: [ids whose text no longer fits], warning?}",
+            "{id?: a text object (default: the one object selected), font: family (any of its names), style?} set all the text of the object, and of every frame of its thread, in one font as text.compareFonts shows it. Without style each character keeps its own style or the closest one the family has. Matching faces keep their stored names, variation axes and font version unless the family is missing or an explicit style replaces a substituted style; other runs lose their axes and version. One undo step, none when nothing changes. An error when neither the object nor any frame of its thread holds text. The other errors are the same as for text.compareFonts → {ids: [the object, or every frame of its thread], overflow?: [ids whose text no longer fits], fontChanged: bool (as text.setStyle), warning?}",
             has_doc,
             keep
         ),
@@ -243,7 +243,7 @@ pub fn text_in_font(d: &Document, id: NodeId, font: &FontChoice, protect: bool) 
         changed |= set;
     }
     if changed {
-        super::threads::reflow(d, &mut copy);
+        super::fileio::reflow_edited_threads(d, &mut copy);
     }
     let node = copy.node_arc(id)?.clone();
     let bounds = comparison_bounds(&copy, &node, text_of(&copy, id)?);
@@ -264,7 +264,7 @@ fn comparison_bounds(doc: &Document, node: &Node, text: &TextObject) -> Option<R
                 .any(|i| vectorcraft_render::effects::draws_effects(n, i) && i.opacity() > 0.0 && i.effects().iter().any(|e| e.visible))
     };
     if has_effects(node) || frame.as_ref().is_some_and(has_effects) {
-        return vectorcraft_render::painted_bounds(doc, node);
+        return vectorcraft_render::painted_extent(doc, node);
     }
     let frame_paints = frame.as_ref().is_some_and(|frame| appearance_paints(&frame.appearance));
     let text = doc.inline_resolved(text);
@@ -279,7 +279,7 @@ fn comparison_bounds(doc: &Document, node: &Node, text: &TextObject) -> Option<R
         return None;
     }
     if object_paints || frame_paints || node.projection().is_some() || text.runs.iter().any(|r| r.inline.is_some()) {
-        return vectorcraft_render::painted_bounds(doc, node);
+        return vectorcraft_render::painted_extent(doc, node);
     }
     let reach = text.char_paint_reach();
     union_opt(ink.map(|ink| ink.inflate(reach, reach)), color)
@@ -485,15 +485,18 @@ fn keep(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = frames(&doc, id);
     let protect = s.prefs.missing_glyph_protection;
     let mut set = BTreeSet::new();
+    let mut taken = super::textedit::FamilyTaken::default();
     edit_if_nodes_changed(s, "Character", &ids, |d| {
         let mut changed_ids = Vec::new();
         let mut changes = FontChanges::new();
         for &id in &ids {
             let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { continue };
+            let before = t.runs.clone();
             let (changed, kept) = set_frame_font(t, &font, protect, &mut changes, |_| {});
             if changed {
                 changed_ids.push(id);
             }
+            taken.add(&before, t, &kept);
             if kept.is_empty() {
                 set.extend(t.runs.iter().flat_map(run_fonts));
             } else {
@@ -509,6 +512,7 @@ fn keep(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(((), labels_changed))
     })?;
     let mut out = with_overflow(s, &ids, json!({ "ids": ids.iter().map(|id| id.0).collect::<Vec<_>>() }));
+    out["fontChanged"] = json!(taken.any());
     if let Some(warning) = set_font_warning(set) {
         out["warning"] = json!(warning);
     }

@@ -2,7 +2,9 @@
 //!
 //! Exactly: the art read from the file ([`vectorcraft_doc::placed_document::read`]) drawn with its
 //! own resources, through a view that maps its artboard into the object's box (nothing is copied
-//! into the document).
+//! into the document). Art that an effect or a live object makes of a placed document is drawn with
+//! a copy of the document that also holds the file's resources
+//! ([`Renderer::with_placed_resources`]).
 //!
 //! On screen ([`RenderOptions::progressive_placed`]): a placed document can't be edited, so what
 //! it shows is cached as a bitmap per file, color context and zoom step (a power of two, in device
@@ -21,25 +23,33 @@
 //! it is drawn exactly. An outline frame draws only its box, crossed from corner to corner, unless
 //! Document Setup → Show Images in Outline Mode is on.
 //!
+//! Art that an effect or a live object makes of a placed document needs the file read, not a
+//! bitmap. A frame on screen that finds the file not read yet asks a background worker to read it,
+//! with the files placed in it, and draws without it; [`generation`], [`made_between`] and [`busy`]
+//! tell of that read as they do of a bitmap ([`Renderer::ask_for_placed_files`]).
+//!
 //! A document opened with only its placed documents' previews ([`ImageBlob::is_proxy`]) shows them
 //! up to their resolution; past it the file is read again in the background
 //! ([`vectorcraft_doc::placed_document::full_bytes`]), the preview standing in until then (and for
 //! good when the file can't be found). Placed documents inside a placed document are drawn the
 //! same way, up to [`MAX_DEPTH`] deep; deeper ones show their previews.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use craft_geom::{Affine, Rect};
-use vectorcraft_doc::placed_document::MAX_DEPTH;
-use vectorcraft_doc::{ImageBlob, Node, PlacedDocument};
+use vectorcraft_doc::placed_document::{MAX_DEPTH, MAX_PLACED_READS, RESOURCE_PREFIX, ReadDocument};
+use vectorcraft_doc::{Document, ImageBlob, Node, NodeKind, PlacedDocument, SymbolBoxes};
 use vello_cpu::{Pixmap, RenderContext, kurbo, peniko};
 
+use crate::effects::any_placed_document;
 use crate::effects::stroke::{trim_key, trims_inner_lobes, with_trim_inner_lobes};
 use crate::ink::Ink;
-use crate::{Frame, Renderer};
+use crate::{Frame, RenderOptions, Renderer};
 
 /// The longest side of a cached bitmap (pixels); larger steps draw exactly.
 pub const MAX_SIDE: f64 = 4096.0;
@@ -67,11 +77,13 @@ type Images = (bool, bool, bool);
 /// ([`crate::effects::plugin_revision`]) when the file draws a plug-in effect, and the fonts and
 /// hyphenation exceptions ([`vectorcraft_text::shared_layout_inputs`], which leaves out the
 /// composite fonts lent on the thread drawing the frame: the file's own are lent while it draws)
-/// when it draws type ([`reads_outside`]), and the stroke trimming key. All are taken
+/// when it draws type ([`reads_outside`]), the stroke trimming key, and whether the files linked
+/// to it were found ([`vectorcraft_doc::placed_document::stand_ins_revision`]). All are taken
 /// before the art is drawn. A bitmap whose inputs have changed since, also while it was drawn,
 /// is made again, and shown until the new one is ready. A bitmap scaled from the file's saved
 /// preview reads none of these and counts as up to date. It records whether it stands in for a
-/// file that could not be read ([`Bitmaps::keep_drawn`]).
+/// file that could not be read ([`Bitmaps::keep_drawn`]). A bitmap drawn without an image for want
+/// of memory for its inks is never up to date, so the image is drawn once there is memory.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Inputs {
     plugins: Option<u64>,
@@ -79,19 +91,32 @@ struct Inputs {
     /// The stroke trimming key ([`crate::effects::stroke::trim_key`]) for a
     /// bitmap drawn from its file.
     trim: Option<u64>,
+    /// The revision of the art that stands in while a linked file is gone, for a bitmap drawn from
+    /// its file.
+    stand_ins: Option<u64>,
     /// Scaled from the preview because the file could not be read.
     unread: bool,
+    /// Drawn without a CMYK image, for want of memory for its inks
+    /// ([`DecodeFailures::no_memory_for_inks`](crate::DecodeFailures::no_memory_for_inks)).
+    no_inks: bool,
 }
 
 impl Inputs {
-    /// Are these the plug-in revision, the layout inputs and the stroke trimming key now, where
-    /// the art read them?
+    /// Are these the plug-in revision, the layout inputs, the stroke trimming key and the
+    /// stand-in revision now, where the art read them, and was there memory for the inks of its
+    /// images?
     fn current(self) -> bool {
-        self.plugins.is_none_or(|r| r == crate::effects::plugin_revision())
+        !self.no_inks
+            && self.plugins.is_none_or(|r| r == crate::effects::plugin_revision())
             && self.fonts.is_none_or(|g| g == vectorcraft_text::shared_layout_inputs())
             && self.trim.is_none_or(|g| g == trim_key())
+            && self.stand_ins.is_none_or(|g| g == vectorcraft_doc::placed_document::stand_ins_revision())
     }
 }
+
+/// The plug-in revision, layout inputs, stroke trimming key and stand-in revision at one time
+/// ([`Inputs`]).
+type InputsNow = (u64, u64, u64, u64);
 
 struct Bitmap {
     pm: Arc<Pixmap>,
@@ -108,7 +133,7 @@ struct Bitmaps {
 }
 
 static BITMAPS: LazyLock<Mutex<Bitmaps>> = LazyLock::new(Default::default);
-/// Bitmaps being made.
+/// Bitmaps being made, and files being read ([`read_key`]).
 static PENDING: LazyLock<Mutex<HashSet<BitmapKey>>> = LazyLock::new(Default::default);
 /// Bitmaps asked for again while being made.
 static RETRY: LazyLock<Mutex<HashSet<BitmapKey>>> = LazyLock::new(Default::default);
@@ -124,7 +149,28 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 static MADE: LazyLock<Mutex<VecDeque<(u64, String)>>> = LazyLock::new(Default::default);
 /// How many bitmaps [`MADE`] keeps.
 const MADE_KEPT: usize = 256;
-/// How many bitmaps of each file were asked for (tests).
+/// What came of reading each file for the art that effects and live objects make of it, by
+/// [`unread_key`].
+static FILE_READS: LazyLock<Mutex<HashMap<(String, String), FileReads>>> = LazyLock::new(Default::default);
+/// The most times a file is read in the background after its read was let go, so that files too
+/// large to be kept read together are not read without end.
+const MOST_READS: u32 = 32;
+/// The most files [`FILE_READS`] tells of: more than a document shows at once.
+const FILE_READS_KEPT: usize = 65_536;
+/// The files that a background job is reading ([`ReadTurn`]), each with the bytes that job could not
+/// read.
+static READING: LazyLock<Mutex<HashMap<String, Arc<Unreadable>>>> = LazyLock::new(Default::default);
+/// The bytes of a file that a background job could not read, once it has tried.
+type Unreadable = OnceLock<Arc<Vec<u8>>>;
+/// Signaled, under [`READING`]'s lock, when a file is no longer being read.
+static READ_ENDED: Condvar = Condvar::new();
+/// Each background read of a file that has begun (true) or waits for another to end (tests).
+#[cfg(test)]
+static ARRIVED: Mutex<Vec<(String, bool)>> = Mutex::new(vec![]);
+/// Signaled when [`ARRIVED`] grows.
+#[cfg(test)]
+static ARRIVES: Condvar = Condvar::new();
+/// How many bitmaps and reads of each file were asked for (tests).
 #[cfg(test)]
 static SCHEDULED: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Default::default);
 /// The files whose bitmaps [`schedule`] makes on the calling thread, as where no worker starts
@@ -173,19 +219,26 @@ pub fn made_between(from: u64, to: u64) -> Option<HashSet<String>> {
     Some(made.iter().filter(|(g, _)| *g > from && *g <= to).map(|(_, key)| key.clone()).collect())
 }
 
-/// A bitmap of file `key` is ready: the generation changes, and [`MADE`] records which file
-/// changed it. Both happen under [`MADE`]'s lock, so a generation read is in [`MADE`] by the time
-/// [`made_between`] reads it.
+/// The key that the document on screen has for the file that shows file `key`: `key` itself, or for
+/// a file placed in another ([`PlacedDocument::within`]) that of the outermost one.
+fn outermost(key: &str) -> &str {
+    let inner = key.trim_start_matches(RESOURCE_PREFIX);
+    if inner.len() == key.len() { key } else { inner.split('/').next().unwrap_or(inner) }
+}
+
+/// A bitmap or the read of file `key` is ready: the generation changes, and [`MADE`] records which
+/// file of the document changed it ([`outermost`]). Both happen under [`MADE`]'s lock, so a
+/// generation read is in [`MADE`] by the time [`made_between`] reads it.
 fn made(key: &str) {
     let mut made = lock(&MADE);
     let g = GENERATION.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-    made.push_back((g, key.to_owned()));
+    made.push_back((g, outermost(key).to_owned()));
     while made.len() > MADE_KEPT {
         made.pop_front();
     }
 }
 
-/// Are bitmaps being made in the background?
+/// Are bitmaps being made, or files read, in the background?
 pub fn busy() -> bool {
     !lock(&PENDING).is_empty()
 }
@@ -261,14 +314,16 @@ impl Bitmaps {
     }
 
     /// The nearest zoom step for the same file, image options and color context. Prefer the
-    /// requested trimming setting. An exact preview yields only if there is a cross-setting render.
-    fn nearest(&mut self, key: &BitmapKey, has_exact_preview: bool) -> Option<(Arc<Pixmap>, f64)> {
+    /// requested trimming setting. An exact preview yields only if there is a cross-setting render,
+    /// and never to one that lacks an image for want of memory for its inks. The bitmap with its zoom
+    /// step and whether it lacks such an image.
+    fn nearest(&mut self, key: &BitmapKey, has_exact_preview: bool) -> Option<(Arc<Pixmap>, f64, bool)> {
         let (name, step, images, colors, trim) = key;
         let step = f64::from_bits(*step);
-        let candidates = self
-            .map
-            .iter()
-            .filter(|((k, _, m, c, t), b)| k == name && m == images && c == colors && (b.inputs.trim.is_some() || (!has_exact_preview && t == trim)));
+        let candidates = self.map.iter().filter(|((k, _, m, c, t), b)| {
+            let suits = if has_exact_preview { b.inputs.trim.is_some() && !b.inputs.no_inks } else { b.inputs.trim.is_some() || t == trim };
+            k == name && m == images && c == colors && suits
+        });
         if has_exact_preview && !candidates.clone().any(|((_, _, _, _, t), _)| t != trim) {
             return None;
         }
@@ -280,36 +335,47 @@ impl Bitmaps {
         let b = self.map.get_mut(&selected)?;
         self.clock += 1;
         b.used = self.clock;
-        Some((b.pm.clone(), b.step))
+        Some((b.pm.clone(), b.step, b.inputs.no_inks))
     }
 
-    /// The bitmap to display and whether to read its file again. Keep the exact read result
-    /// current in the cache even when an older render supplies the pixels.
-    fn for_display(&mut self, key: &BitmapKey) -> Option<(Arc<Pixmap>, bool)> {
+    /// The bitmap to display, whether to read its file again, and whether the bitmap lacks an image
+    /// for want of memory for its inks. Keep the exact read result current in the cache even when an
+    /// older render supplies the pixels.
+    fn for_display(&mut self, key: &BitmapKey) -> Option<(Arc<Pixmap>, bool, bool)> {
         let (exact, inputs) = self.get(key)?;
-        let pm = if inputs.unread
-            && let Some((rendered, _)) = self.nearest(key, true)
+        let (pm, no_inks) = if inputs.unread
+            && let Some((rendered, _, no_inks)) = self.nearest(key, true)
         {
-            rendered
+            (rendered, no_inks)
         } else {
-            exact
+            (exact, inputs.no_inks)
         };
-        Some((pm, !inputs.current()))
+        Some((pm, !inputs.current(), no_inks))
     }
 
     /// Keep bitmap `k`, drawn from its file, when the file can't be read to make it again: it
-    /// records the plug-in revision, layout inputs and stroke trimming key read before the
-    /// attempt where it recorded them before, so changes during the attempt still make it out of
-    /// date. Return its updated inputs, or `None` when there is no such bitmap, or it was itself
-    /// scaled from the preview.
-    fn keep_drawn(&mut self, k: &BitmapKey, (plugins, fonts, trim): (u64, u64, u64)) -> Option<Inputs> {
-        let b = self.map.get_mut(k).filter(|b| !b.inputs.unread)?;
+    /// records the plug-in revision, layout inputs, stroke trimming key and stand-in revision read
+    /// before the attempt where it recorded them before, so changes during the attempt still make
+    /// it out of date. One without an image for want of memory for its inks counts as up to date,
+    /// since the image can't be drawn without the file. Return its updated inputs, or `None` when
+    /// there is no such bitmap, or it was itself scaled from the preview, or it lacks an image and
+    /// there is a `preview` to replace it.
+    fn keep_drawn(&mut self, k: &BitmapKey, (plugins, fonts, trim, stand_ins): InputsNow, preview: bool) -> Option<Inputs> {
+        let b = self.map.get_mut(k).filter(|b| !(b.inputs.unread || preview && b.inputs.no_inks))?;
         self.clock += 1;
+        b.inputs.no_inks = false;
         b.inputs.plugins = b.inputs.plugins.map(|_| plugins);
         b.inputs.fonts = b.inputs.fonts.map(|_| fonts);
         b.inputs.trim = b.inputs.trim.map(|_| trim);
+        b.inputs.stand_ins = b.inputs.stand_ins.map(|_| stand_ins);
         b.used = self.clock;
         Some(b.inputs)
+    }
+
+    /// Whether bitmap `k` made again as `pm` with `inputs` still lacks an image for want of memory
+    /// for its inks, and shows the same pixels as before.
+    fn still_lacks_inks(&self, k: &BitmapKey, (pm, inputs): &(Pixmap, Inputs)) -> bool {
+        inputs.no_inks && self.map.get(k).is_some_and(|b| b.inputs.no_inks && b.pm.data_as_u8_slice() == pm.data_as_u8_slice())
     }
 
     /// Keep `pm`, drawn with `inputs`, as bitmap `k` (in place of an older one), and past `budget`
@@ -359,7 +425,8 @@ struct Job {
     object: PlacedDocument,
     blob: ImageBlob,
     step: f64,
-    /// The bitmap clock when the frame that asked for it began ([`Bitmaps::insert`]).
+    /// The bitmap clock when the frame that asked for it began ([`Bitmaps::insert`]). For the read
+    /// of a file, its [`reads_state`] when it was asked for.
     keep: u64,
     /// The scheduler's file-access scope, which the worker runs the job in.
     scope: Option<Scoped>,
@@ -417,6 +484,11 @@ fn depth() -> usize {
     DEPTH.with(Cell::get)
 }
 
+/// Is this thread drawing inside a placed document?
+pub(crate) fn is_inside() -> bool {
+    depth() > 0
+}
+
 /// How a frame draws art ([`Renderer::layer_mode`]): whether Layer Options apply (on screen;
 /// exports and thumbnails ignore them), whether the art draws in Outline mode, and whether Show
 /// Images in Outline Mode is on for it ([`Renderer::shows_outline_images`]). Layers are measured
@@ -435,6 +507,9 @@ thread_local! {
 }
 
 impl LayerMode {
+    /// How an export draws art: in Preview, without Layer Options.
+    pub(crate) const EXPORT: Self = Self { options: false, outline: false, images: false };
+
     /// The mode layer `n` draws its art in when its Layer Options change it: a template layer stays
     /// in Preview in Outline mode (#1486), and a layer whose Preview is off draws in outline.
     /// `None` for other objects and for a layer that draws in this mode.
@@ -461,16 +536,19 @@ impl LayerMode {
     /// Draw and measure in this mode on this thread until the guard returned is dropped.
     pub(crate) fn enter(self) -> InMode {
         let crossed = vectorcraft_doc::placed_document::Crossed::set(self.outline && !self.images);
-        InMode { was: MODE.with(|m| m.replace(Some(self))), _crossed: crossed }
+        let brushes = vectorcraft_doc::placed_document::BrushOwners::name();
+        InMode { was: MODE.with(|m| m.replace(Some(self))), _crossed: crossed, _brushes: brushes }
     }
 }
 
-/// While alive: art on this thread is drawn and measured in a [`LayerMode`]; once dropped, in the
-/// mode before it.
+/// While alive: art on this thread is drawn and measured in a [`LayerMode`], and the art made of a
+/// placed document with the brushes of its file ([`vectorcraft_doc::placed_document::BrushOwners`]);
+/// once dropped, in the mode before it.
 #[must_use]
 pub(crate) struct InMode {
     was: Option<LayerMode>,
     _crossed: vectorcraft_doc::placed_document::Crossed,
+    _brushes: vectorcraft_doc::placed_document::BrushOwners,
 }
 
 impl Drop for InMode {
@@ -510,6 +588,7 @@ fn render_inside_marked(
     let _reads = doc.use_prepared_placed_reads();
     // The file's own composite fonts, and none of a document drawn on this thread meanwhile.
     let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&doc.composite_fonts);
+    read_reshaped_files(&doc.symbol_boxes(), art);
     let opts = crate::RenderOptions { mark_undecoded_images, smooth_images, hard_image_masks, ..Default::default() };
     // Cached placements are used only in display frames. Keep the source document's mode for
     // effects, and use the display ink inherited by an exact placement in that frame.
@@ -524,13 +603,9 @@ fn render_inside_marked(
 fn make(r: &mut Renderer, object: &PlacedDocument, blob: &ImageBlob, step: f64, images: Images) -> Option<(Pixmap, Inputs)> {
     let (w, h) = (pixels(object.width * step), pixels(object.height * step));
     let preview = if blob.is_proxy() { Some(blob.bytes.clone()) } else { blob.proxy.clone() };
-    let (full, wanted_file) = match blob.is_proxy() {
-        true if step <= preview_density(object, &blob.bytes) * 1.01 => (None, false),
-        true => (vectorcraft_doc::placed_document::full_bytes(object, blob), true),
-        false => (Some(blob.bytes.clone()), true),
-    };
-    let read = full.and_then(|bytes| vectorcraft_doc::placed_document::read(object, &bytes));
-    let Some(e) = read else {
+    let wanted_file = !blob.is_proxy() || step > preview_density(object, &blob.bytes) * 1.01;
+    let stand_ins = Some(vectorcraft_doc::placed_document::stand_ins_revision());
+    let Some(e) = wanted_file.then(|| read_in_turn(object, blob)).flatten() else {
         return crate::paint::decode_pixmap_fit(&preview?, w, h).map(|pm| (pm, Inputs { unread: wanted_file, ..Inputs::default() }));
     };
     draft_sensitive(&object.key, &e);
@@ -541,13 +616,15 @@ fn make(r: &mut Renderer, object: &PlacedDocument, blob: &ImageBlob, step: f64, 
     let f = e.frame;
     let (sx, sy) = (w as f64 / f.width(), h as f64 / f.height());
     let view = Affine::scale_non_uniform(sx, sy) * Affine::translate((-f.x0, -f.y0));
+    let failed = crate::decode_failures();
     let img = render_inside_marked(r, &e.doc, &e.art, w, h, view, images)?;
+    let no_inks = crate::DecodeFailures::since(failed).no_memory_for_inks();
     #[cfg(test)]
     if let Some(f) = AFTER_DRAW.take() {
         f();
     }
     let data = img.pixels.as_chunks::<4>().0.iter().map(|&[r, g, b, a]| vello_cpu::color::PremulRgba8 { r, g, b, a }).collect();
-    Some((Pixmap::from_parts(data, w, h), Inputs { plugins, fonts, trim, unread: false }))
+    Some((Pixmap::from_parts(data, w, h), Inputs { plugins, fonts, trim, stand_ins, unread: false, no_inks }))
 }
 
 /// Whether the art read for a file (`e`) draws a plug-in effect and whether it draws type: in its
@@ -568,7 +645,8 @@ fn pixels(v: f64) -> u16 {
 
 /// Make `job`'s bitmap and keep it (or remember that it was not kept), or remember that it can't
 /// be made. The generation changes before the job stops being pending, so a screen that sees
-/// nothing pending sees the change. When the file can't be read and the bitmap drawn from it
+/// nothing pending sees the change. It stays when a bitmap without an image, for want of memory
+/// for the image's inks, comes out the same again ([`Bitmaps::still_lacks_inks`]). When the file can't be read and the bitmap drawn from it
 /// before stays ([`Bitmaps::keep_drawn`]), its inputs are updated without changing the generation,
 /// even when the saved preview is missing or cannot be decoded. The key is not marked as failed.
 /// A bitmap asked for again while it is being made, and out of date when it is done (using the
@@ -579,22 +657,37 @@ fn run(r: &mut Renderer, mut job: Job) {
     let cms = job.cms.clone();
     let trim = job.key.4;
     let mut body = || {
+        if job.key == read_key(&job.object) {
+            read_file(&job.object, &job.blob, true);
+            // The frame that asked drew without the file, also when something else read it before
+            // this job began.
+            if reads_state(&job.object) != job.keep {
+                made(&job.key.0);
+            }
+            return finish(&job.key);
+        }
         for attempt in 0..4 {
-            let inputs_before = (crate::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs(), trim_key());
+            let stand_ins = vectorcraft_doc::placed_document::stand_ins_revision();
+            let inputs_before = (crate::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs(), trim_key(), stand_ins);
             let bitmap = make(r, &job.object, &job.blob, job.step, job.key.2);
-            let kept = bitmap.as_ref().filter(|(_, inputs)| inputs.unread).and_then(|_| lock(&BITMAPS).keep_drawn(&job.key, inputs_before));
+            let kept = bitmap.as_ref().filter(|(_, inputs)| inputs.unread).and_then(|_| lock(&BITMAPS).keep_drawn(&job.key, inputs_before, true));
             let inputs = match (bitmap, kept) {
                 (_, Some(inputs)) => Some(inputs),
                 (Some(made_bitmap), None) => {
                     let inputs = made_bitmap.1;
+                    // Telling the screen of it would draw it again, and ask for this bitmap again,
+                    // for as long as memory is short.
+                    let unchanged = lock(&BITMAPS).still_lacks_inks(&job.key, &made_bitmap);
                     if !lock(&BITMAPS).insert(job.key.clone(), made_bitmap, job.step, job.keep, (BUDGET, MAX_BYTES)) {
                         lock(&UNKEPT).insert(job.key.clone());
                     }
-                    made(&job.key.0);
+                    if !unchanged {
+                        made(&job.key.0);
+                    }
                     Some(inputs)
                 }
                 (None, None) => {
-                    let kept = lock(&BITMAPS).keep_drawn(&job.key, inputs_before);
+                    let kept = lock(&BITMAPS).keep_drawn(&job.key, inputs_before, false);
                     if kept.is_none() {
                         lock(&FAILED).insert(job.key.clone());
                     }
@@ -687,10 +780,14 @@ fn schedule(job: Job) {
 }
 
 /// [`run`] `job` on this thread. When it panics, its bitmap failed (it is not asked for again)
-/// and stops being pending, and the panic goes on to the caller.
+/// and stops being pending, and the panic goes on to the caller. As on a worker, the images it could
+/// not draw are not counted in the frame that asked for it, which may show another bitmap.
 fn run_here(job: Job) {
     let key = job.key.clone();
-    if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut Renderer::new(), job))) {
+    let failures = crate::paint::DecodeMark::now();
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut Renderer::new(), job)));
+    failures.restore();
+    if let Err(panic) = ran {
         lock(&FAILED).insert(key.clone());
         finish(&key);
         std::panic::resume_unwind(panic);
@@ -729,6 +826,355 @@ fn read_placed_at_depth(p: &PlacedDocument, blob: &ImageBlob, depth: usize) -> O
     full.and_then(|bytes| vectorcraft_doc::placed_document::read(p, &bytes))
 }
 
+/// While alive, the only background read of the file of its key.
+struct ReadTurn {
+    key: String,
+    /// What this job tells those that wait for it.
+    unreadable: Arc<Unreadable>,
+    /// What the job this one waited for could not read.
+    told: Option<Arc<Vec<u8>>>,
+}
+
+impl ReadTurn {
+    /// The turn to read file `key`, once no other background job is reading it.
+    fn wait(key: &str) -> Self {
+        let mut reading = lock(&READING);
+        #[cfg(test)]
+        if reading.contains_key(key) {
+            arrived(key, false);
+        }
+        let mut told = None;
+        while let Some(other) = reading.get(key).cloned() {
+            reading = READ_ENDED.wait(reading).unwrap_or_else(PoisonError::into_inner);
+            told = other.get().cloned().or(told);
+        }
+        let unreadable = Arc::new(Unreadable::new());
+        reading.insert(key.to_string(), unreadable.clone());
+        Self { key: key.to_string(), unreadable, told }
+    }
+}
+
+impl Drop for ReadTurn {
+    fn drop(&mut self) {
+        lock(&READING).remove(&self.key);
+        READ_ENDED.notify_all();
+    }
+}
+
+/// `p`'s file (`blob`) read for a background job, again when only its preview is stored: a bitmap
+/// and an effect that ask for one file at once have it read once, and the later job takes that read,
+/// or does not try the bytes again when the one it waited for could not read them.
+/// A job holds one turn at a time, and none while it draws.
+fn read_in_turn(p: &PlacedDocument, blob: &ImageBlob) -> Option<Arc<ReadDocument>> {
+    let turn = ReadTurn::wait(&p.key);
+    let bytes = vectorcraft_doc::placed_document::full_bytes(p, blob)?;
+    let read = if turn.told.as_ref() == Some(&bytes) { None } else { vectorcraft_doc::placed_document::read(p, &bytes) };
+    // A job that was canceled tells nothing of the file.
+    if read.is_none() && !vectorcraft_doc::cancel::is_cancelled() {
+        // Set once: each job has a turn of its own.
+        let _ = turn.unreadable.set(bytes);
+    }
+    read
+}
+
+/// Record that a background read of file `key` has begun to load it (`loads`), or waits for another.
+#[cfg(test)]
+pub(crate) fn arrived(key: &str, loads: bool) {
+    lock(&ARRIVED).push((key.to_string(), loads));
+    ARRIVES.notify_all();
+}
+
+/// Wait until `count` background reads of file `key` have [`arrived`].
+#[cfg(test)]
+pub(crate) fn wait_arrived(key: &str, count: usize) {
+    let mut reads = lock(&ARRIVED);
+    while reads.iter().filter(|(k, _)| k == key).count() < count {
+        reads = ARRIVES.wait(reads).unwrap_or_else(PoisonError::into_inner);
+    }
+}
+
+/// How many times file `key` was loaded, of the reads that have [`arrived`].
+#[cfg(test)]
+pub(crate) fn loads(key: &str) -> usize {
+    lock(&ARRIVED).iter().filter(|(k, loads)| k == key && *loads).count()
+}
+
+/// Read `p`'s file (`blob`) on this thread as a background job does for an effect ([`read_file`]).
+#[cfg(test)]
+pub(crate) fn read_for_effect(p: &PlacedDocument, blob: &ImageBlob) {
+    read_file(p, blob, true);
+}
+
+thread_local! {
+    /// The number of the draw of a pattern tile on this thread ([`tile_draw`]), and what the tile
+    /// shows without having it read.
+    static UNREAD: RefCell<Option<(u64, Unread)>> = const { RefCell::new(None) };
+}
+
+/// The keys of placed files that a pattern tile shows without having them read, each with whether
+/// it can show the file only while its bytes are at hand too
+/// ([`vectorcraft_doc::placed_document::bytes_read_again`]): one drawn as it is, of which only the
+/// preview is stored. An effect makes art of the file's read alone.
+pub(crate) type Unread = HashMap<String, bool>;
+
+/// Run `draw`, which draws a pattern tile, and list the placed files that it draws from their saved
+/// previews, or leaves out, because they are not read: once one is ([`any_read`]), the tile is out of
+/// date.
+pub(crate) fn with_unread<T>(draw: impl FnOnce() -> T) -> (T, Unread) {
+    /// The list of the tile around this one, put back when dropped, also when the draw panics.
+    struct Outer(Option<(u64, Unread)>);
+    impl Drop for Outer {
+        fn drop(&mut self) {
+            UNREAD.set(self.0.take());
+        }
+    }
+    static DRAWS: AtomicU64 = AtomicU64::new(1);
+    let outer = Outer(UNREAD.replace(Some((DRAWS.fetch_add(1, Ordering::Relaxed), Unread::new()))));
+    let out = draw();
+    let unread = UNREAD.take().map(|(_, unread)| unread).unwrap_or_default();
+    drop(outer);
+    note_all_unread(&unread);
+    (out, unread)
+}
+
+/// The number of the draw of a pattern tile that this thread is in ([`with_unread`]), a new one each
+/// time a tile is drawn; `None` outside tiles.
+pub(crate) fn tile_draw() -> Option<u64> {
+    UNREAD.with_borrow(|unread| unread.as_ref().map(|(draw, _)| *draw))
+}
+
+/// Is a pattern tile being drawn on this thread ([`with_unread`])?
+fn draws_tile() -> bool {
+    tile_draw().is_some()
+}
+
+/// The tile being drawn on this thread, if any, shows the file of `key` without having it read
+/// ([`Unread`]).
+fn note_unread(key: &str, needs_bytes: bool) {
+    UNREAD.with_borrow_mut(|unread| {
+        if let Some((_, unread)) = unread {
+            *unread.entry(key.to_string()).or_insert(needs_bytes) &= needs_bytes;
+        }
+    });
+}
+
+/// The tile being drawn on this thread, if any, shows a tile that shows `files` without having them
+/// read.
+pub(crate) fn note_all_unread(files: &Unread) {
+    files.iter().for_each(|(key, needs_bytes)| note_unread(key, *needs_bytes));
+}
+
+/// Can the file of `key` be shown now ([`Unread`])?
+fn can_show(key: &str, needs_bytes: bool) -> bool {
+    use vectorcraft_doc::placed_document::{bytes_read_again, read_cached_key};
+    read_cached_key(key).is_some_and(|read| !read.is_preview()) && (!needs_bytes || bytes_read_again(key).is_some())
+}
+
+/// Can one of `files` be shown now, so that a tile drawn without it is out of date?
+pub(crate) fn any_read(files: &Unread) -> bool {
+    files.iter().any(|(key, needs_bytes)| can_show(key, *needs_bytes))
+}
+
+/// What came of reading a file for the art that effects and live objects make of it.
+#[derive(Default)]
+struct FileReads {
+    /// The read whose nested files have been read too.
+    whole: Weak<ReadDocument>,
+    /// The reads of those nested files, or of the saved preview of a file that could not be read,
+    /// each gone once it is let go.
+    nested: Vec<Weak<ReadDocument>>,
+    /// The keys of those of the files that could not be read.
+    unread: Vec<String>,
+    /// How many times it was read in the background, [`MOST_READS`] once it could not be; from then
+    /// on, only its saved preview is, as many times again.
+    times: u32,
+}
+
+/// The [`PENDING`] entry of the read of `p`'s file: no bitmap has a zoom step of 0.
+fn read_key(p: &PlacedDocument) -> BitmapKey {
+    (p.key.clone(), 0, (false, false, false), 0, false)
+}
+
+/// `p`'s file as read already, but not its saved preview.
+fn read_of_file(p: &PlacedDocument) -> Option<Arc<ReadDocument>> {
+    vectorcraft_doc::placed_document::read_cached(p).filter(|read| !read.is_preview())
+}
+
+/// Whether `p`'s file is still to be read ([`read_file`]): it is not read, or files can be placed in
+/// it that were not read with it or have been let go since. In the `background`, false for a file
+/// that could not be read, or that was read [`MOST_READS`] times.
+fn wants_read(p: &PlacedDocument, background: bool) -> bool {
+    let read = read_of_file(p);
+    let known = lock(&FILE_READS);
+    let Some(known) = known.get(&unread_key(p)) else {
+        // Files placed in it are among its images.
+        return read.is_none_or(|read| !read.doc.images.is_empty());
+    };
+    let again = !background || known.times < MOST_READS;
+    match read {
+        Some(read) if read.doc.images.is_empty() => false,
+        Some(read) if std::ptr::eq(known.whole.as_ptr(), Arc::as_ptr(&read)) => again && known.nested.iter().any(|n| n.strong_count() == 0),
+        Some(_) => true,
+        // Its saved preview, kept in place of the file, was let go.
+        None => again || (known.times < 2 * MOST_READS && known.nested.iter().any(|n| n.strong_count() == 0)),
+    }
+}
+
+/// Note the files that the last read of `p`'s could not read ([`FileReads::unread`]) for the pattern
+/// tile being drawn on this thread ([`note_unread`]), without trying them again.
+fn note_known_unread(p: &PlacedDocument) {
+    if !draws_tile() {
+        return;
+    }
+    let unread = lock(&FILE_READS).get(&unread_key(p)).map(|known| known.unread.clone()).unwrap_or_default();
+    unread.iter().filter(|key| !can_show(key, false)).for_each(|key| note_unread(key, false));
+}
+
+/// What effects and live objects make art of `p` from now: a number that changes once its file, or
+/// one placed in it, is read or let go of.
+fn reads_state(p: &PlacedDocument) -> u64 {
+    let mut h = DefaultHasher::new();
+    let address = |read: Arc<ReadDocument>| Arc::as_ptr(&read) as usize;
+    vectorcraft_doc::placed_document::read_cached(p).map(address).hash(&mut h);
+    if let Some(known) = lock(&FILE_READS).get(&unread_key(p)) {
+        known.nested.iter().for_each(|read| read.upgrade().map(address).hash(&mut h));
+    }
+    h.finish()
+}
+
+/// Read `p`'s file (`blob`), and the files placed in it under the names that art made of `p` shows
+/// them by ([`PlacedDocument::within`]), up to [`MAX_DEPTH`] deep from where this thread draws and at
+/// most [`MAX_PLACED_READS`] of them. A file that can't be read has its saved preview read. With
+/// `background` files are read again where only their previews are stored, as inside another placed
+/// document ([`read_placed`]), one job at a time for each file ([`read_in_turn`]), and `p`'s is not
+/// tried again when it can't be.
+fn read_file(p: &PlacedDocument, blob: &ImageBlob, background: bool) {
+    use vectorcraft_doc::placed_document::{full_bytes, full_bytes_cached, read, read_saved_preview};
+    let given_up = background && lock(&FILE_READS).get(&unread_key(p)).is_some_and(|k| k.times >= MOST_READS);
+    let (mut whole, mut nested, mut unread, mut files) = (None, vec![], vec![], 0);
+    let mut seen = HashSet::from([p.key.clone()]);
+    let mut left = VecDeque::from([(p.clone(), blob.clone(), depth())]);
+    // Those in pattern tiles are read after all others.
+    let mut tiles = VecDeque::new();
+    // Whether a file that is not at hand was left out, which a background read gets.
+    let mut left_out = false;
+    while let Some((q, blob, at)) = left.pop_front().or_else(|| tiles.pop_front()) {
+        let outer = q.key == p.key;
+        // Used last, it stays read when there is no room for all the files placed in it.
+        let _ = read_of_file(p);
+        let file = if (outer && given_up) || (!outer && (at >= MAX_DEPTH || files >= MAX_PLACED_READS)) {
+            None
+        } else if background {
+            read_in_turn(&q, &blob)
+        } else {
+            let bytes = if depth() > 0 { full_bytes(&q, &blob) } else { full_bytes_cached(&q, &blob) };
+            left_out |= depth() == 0 && bytes.is_none();
+            bytes.and_then(|bytes| read(&q, &bytes))
+        };
+        files += usize::from(!outer);
+        let Some(file) = file.or_else(|| read_of_file(&q)) else {
+            note_unread(&q.key, false);
+            nested.extend(read_saved_preview(&q, &blob).map(|read| Arc::downgrade(&read)));
+            unread.push(q.key);
+            continue;
+        };
+        if !file.doc.images.is_empty() {
+            let symbols = file.doc.symbol_boxes();
+            let mut place = |art: &Node, files: &mut VecDeque<_>| {
+                any_placed_document(&symbols, art, &mut |inner| {
+                    let named = inner.within(&q);
+                    if let Some(blob) = file.doc.images.get(&inner.key)
+                        && seen.insert(named.key.clone())
+                    {
+                        files.push_back((named, blob.clone(), at + 1));
+                    }
+                    false
+                });
+            };
+            place(&file.art, &mut left);
+            file.doc.patterns.iter().flat_map(|p| p.art.iter()).for_each(|a| place(a, &mut tiles));
+        }
+        if outer {
+            whole = Some(Arc::downgrade(&file));
+        } else {
+            nested.push(Arc::downgrade(&file));
+        }
+    }
+    if (whole.is_some() && !left_out) || background {
+        let mut known = lock(&FILE_READS);
+        if known.len() >= FILE_READS_KEPT {
+            known.clear();
+        }
+        let k = known.entry(unread_key(p)).or_default();
+        k.times = match background {
+            true if whole.is_some() || given_up => k.times.saturating_add(1),
+            true => MOST_READS,
+            false => k.times,
+        };
+        (k.whole, k.nested, k.unread) = (whole.unwrap_or_default(), nested, unread);
+    }
+}
+
+/// Read the files that effects and live objects in `art` make art of ([`read_file`]), where `art` is
+/// shown by a placed document or a pattern tile with the resources of `symbols`. Files placed
+/// without them are read when they are drawn ([`Renderer::draw_placed`]).
+pub(crate) fn read_reshaped_files(symbols: &SymbolBoxes, art: &Node) {
+    let doc = symbols.document();
+    if doc.images.is_empty() || depth() >= MAX_DEPTH {
+        return;
+    }
+    let mut found = vec![];
+    let mut seen = HashSet::new();
+    let mut left = vec![art];
+    while let Some(n) = left.pop() {
+        if !n.visible {
+            continue;
+        }
+        let live = !matches!(n.kind, NodeKind::PlacedDocument(_)) && vectorcraft_doc::live::is_drawn_live(n);
+        if live || crate::fx::has_object_fx(n) || crate::effects::has_pathfinder(n) {
+            found.extend(unread_files(symbols, n, false));
+            continue;
+        }
+        let mut symbol = |name: &str| {
+            if let Some(s) = symbols.symbol(name)
+                && seen.insert(Arc::as_ptr(&s.art))
+            {
+                left.push(&s.art);
+            }
+        };
+        match &n.kind {
+            NodeKind::SymbolInstance { symbol: name, .. } => symbol(name),
+            NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|i| symbol(&i.symbol)),
+            _ => {}
+        }
+        left.extend(n.extras().mask.as_ref().map(|m| &*m.art));
+        left.extend(n.children().into_iter().flatten().map(|c| &**c));
+    }
+    for p in found {
+        // An object before it can show the same file.
+        if let Some(blob) = doc.images.get(&p.key).filter(|_| wants_read(&p, false)) {
+            read_file(&p, blob, false);
+        }
+    }
+}
+
+/// The placed documents that `n` shows ([`any_placed_document`]) whose files are still to be read
+/// (in the `background`: [`wants_read`]), one for each file.
+fn unread_files(symbols: &SymbolBoxes, n: &Node, background: bool) -> Vec<PlacedDocument> {
+    let mut unread: Vec<PlacedDocument> = vec![];
+    any_placed_document(symbols, n, &mut |p| {
+        if !unread.iter().any(|u| u.key == p.key) && !symbols.document().prepared_placement(&p.key) {
+            if wants_read(p, background) {
+                unread.push(p.clone());
+            } else {
+                note_known_unread(p);
+            }
+        }
+        false
+    });
+    unread
+}
+
 /// The art selected for exact bitmap drawing of a placement.
 pub enum ExactPlacedArt {
     Document { read: Arc<vectorcraft_doc::placed_document::ReadDocument>, saved_preview: bool },
@@ -740,14 +1186,91 @@ pub fn exact_placed_art(p: &PlacedDocument, blob: &ImageBlob, depth: usize) -> O
     placed_art(p, blob, depth, || None)
 }
 
+/// Read the files that exact drawing of `doc` shows ([`exact_placed_art`]), those placed in their
+/// art and in the art of its brushes included, into the cache of files read: what is measured of
+/// `doc` before it is drawn then holds the same art as what is measured after, while the cache holds
+/// them all ([`vectorcraft_doc::placed_document::read_cached`]). Hidden objects and template layers
+/// are left out. Every symbol, pattern and graph design of `doc` counts as drawn.
+pub fn read_drawn_files(doc: &Document) {
+    /// A file tried at a depth: its key, the path it is linked by, whether just its preview is stored,
+    /// and the depth. When it can't be read, another link to it or a copy of its bytes may give it.
+    type Tried = (String, String, bool, usize);
+    fn read(doc: &Document, art: Option<&Node>, depth: usize, seen: &mut HashSet<Tried>) {
+        for p in &drawn_placements(doc, art, false) {
+            let Some(blob) = doc.images.get(&p.key) else { continue };
+            if !seen.insert((p.key.clone(), p.link.path.clone(), blob.is_proxy(), depth)) {
+                continue;
+            }
+            if let Some(ExactPlacedArt::Document { read: file, saved_preview: false }) = exact_placed_art(p, blob, depth) {
+                let _reads = file.doc.use_prepared_placed_reads();
+                read(&file.doc, Some(&file.art), depth + 1, seen);
+            }
+        }
+    }
+    read(doc, None, 0, &mut HashSet::new());
+}
+
+/// The placed documents that drawing `doc` and `art` of it shows, without opening their files, as
+/// [`read_drawn_files`] counts them; with `hidden_in_brushes`, the hidden ones in the art of the
+/// brushes drawn with too.
+pub(crate) fn drawn_placements(doc: &Document, art: Option<&Node>, hidden_in_brushes: bool) -> Vec<PlacedDocument> {
+    /// The placed documents in `n` that are hidden, by address.
+    fn hidden(n: &Node, out: &mut HashSet<*const Node>) {
+        let mut placed = |n: &Node, held: bool| {
+            if matches!(n.kind, NodeKind::PlacedDocument(_)) {
+                if held {
+                    out.insert(std::ptr::from_ref(n));
+                } else {
+                    out.remove(&std::ptr::from_ref(n));
+                }
+            }
+        };
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| placed(c, true));
+        vectorcraft_brush::walk_shown(n, false, &mut |c| placed(c, false));
+    }
+    let drawn: Vec<&Node> = doc.layers.iter().map(Arc::as_ref).chain(art).collect();
+    let mut left_out = HashSet::new();
+    drawn.iter().for_each(|n| hidden(n, &mut left_out));
+    let mut placed = vec![];
+    let mut found = |n: &Node, p: &PlacedDocument| {
+        if !left_out.contains(&std::ptr::from_ref(n)) {
+            placed.push(p.clone());
+        }
+    };
+    doc.visit_placed(&mut found);
+    if let Some(art) = art {
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+            if let NodeKind::PlacedDocument(p) = &n.kind {
+                found(n, p);
+            }
+        });
+    }
+    let resources: Vec<&Node> = doc
+        .symbols
+        .iter()
+        .map(|s| s.art.as_ref())
+        .chain(doc.graph_designs.iter().map(|g| g.art.as_ref()))
+        .chain(doc.patterns.iter().flat_map(|p| p.art.iter().map(Arc::as_ref)))
+        .collect();
+    placed.extend(vectorcraft_brush::drawn_brush_dependencies(doc, &drawn, &resources, hidden_in_brushes));
+    placed
+}
+
 fn placed_art(
     p: &PlacedDocument,
     blob: &ImageBlob,
     depth: usize,
     read_again: impl FnOnce() -> Option<Arc<vectorcraft_doc::placed_document::ReadDocument>>,
 ) -> Option<ExactPlacedArt> {
+    // Found before the file is tried: one read from here on makes a tile drawn without it out of date.
+    // One that could be shown already is not tried again and again.
+    let needs_bytes = blob.is_proxy();
+    let unread = draws_tile() && !can_show(&p.key, needs_bytes);
     if let Some(read) = read_placed_at_depth(p, blob, depth).or_else(read_again) {
         return Some(ExactPlacedArt::Document { read, saved_preview: false });
+    }
+    if unread {
+        note_unread(&p.key, needs_bytes);
     }
     if blob.is_proxy() {
         p.preview_image(&blob.bytes).map(|im| ExactPlacedArt::Preview(Box::new(im)))
@@ -827,10 +1350,141 @@ pub(crate) struct PlacedProof {
     plates: Option<Arc<crate::proof::PlateLut>>,
     doc: Option<Arc<vectorcraft_doc::Document>>,
     source: Option<Arc<vectorcraft_doc::Document>>,
+    /// The swatches of the document showing the file that `source` was made with.
+    inks: Option<crate::proof::HostInks>,
     source_art: Option<crate::proof::Prepared>,
 }
 
+/// What the art an effect or a live object makes of `a` is drawn with when `a` shows a placed
+/// document: the document of `symbols` with the resources of the files read
+/// ([`SymbolBoxes::placed_resources`]). `None` when `a` shows no placed document or the document of
+/// `symbols` holds those resources.
+pub(crate) fn shown_resources(symbols: &SymbolBoxes, a: &Node) -> Option<Arc<Document>> {
+    if !crate::effects::shows_placed_document(symbols, a) {
+        return None;
+    }
+    symbols.placed_resources()
+}
+
+/// Prepare only the appended symbols and patterns, with the mounted document's inks and images.
+/// The layers and preexisting resources already have the paints and blends for this frame.
+#[inline(never)]
+fn proof_mounted_resources(
+    mounted: &mut Arc<Document>,
+    base: &Document,
+    opts: &RenderOptions,
+    kept: &mut Option<crate::proof::Prepared>,
+    source_colors: bool,
+) {
+    if mounted.symbols.len() == base.symbols.len() && mounted.patterns.len() == base.patterns.len() {
+        return;
+    }
+    let mut added = (**mounted).clone();
+    added.layers.clear();
+    added.symbols = added.symbols.split_off(base.symbols.len());
+    added.patterns = added.patterns.split_off(base.patterns.len());
+    let prepared = if source_colors {
+        crate::proof::source_colors(&added, opts, kept).unwrap_or(std::borrow::Cow::Borrowed(&added))
+    } else {
+        crate::proof::prepare(&added, opts, kept)
+    };
+    let doc = Arc::make_mut(mounted);
+    for (symbol, prepared) in doc.symbols[base.symbols.len()..].iter_mut().zip(&prepared.symbols) {
+        symbol.art = prepared.art.clone();
+    }
+    for (pattern, prepared) in doc.patterns[base.patterns.len()..].iter_mut().zip(&prepared.patterns) {
+        pattern.art.clone_from(&prepared.art);
+    }
+}
+
 impl Renderer {
+    /// Calls `draw` with the frame that draws the art made of `a` by its effects or its evaluation:
+    /// `f`, with the resources of the placed files that `a` shows added to its documents
+    /// ([`shown_resources`]). Those files' images, patterns and symbols have names of their own in
+    /// that art, which `f`'s documents do not hold.
+    pub(crate) fn with_placed_resources(&mut self, f: &Frame, a: &Node, draw: impl FnOnce(&mut Self, &Frame)) {
+        match shown_resources(f.symbols, a) {
+            Some(doc) => self.with_resources_of(doc, f, draw),
+            None => draw(self, f),
+        }
+    }
+
+    /// [`Self::with_placed_resources`] with `doc`, the resources of the placed files that the object
+    /// shows. Its frame and documents take stack only while such an object is drawn: the functions
+    /// that call it are on the stack once for each file placed in another.
+    #[inline(never)]
+    fn with_resources_of(&mut self, mut doc: Arc<Document>, f: &Frame, draw: impl FnOnce(&mut Self, &Frame)) {
+        fn boxes(doc: &Option<Arc<Document>>) -> Option<SymbolBoxes<'_>> {
+            doc.as_deref().map(|d| d.symbol_boxes().quick())
+        }
+        let mut sources = [f.unseparated, f.bitmap_source, f.mask_source].map(|s| s.and_then(SymbolBoxes::placed_resources));
+        if crate::proof::overprints(f.opts) {
+            proof_mounted_resources(&mut doc, f.symbols.document(), f.opts, &mut self.mounted_proof_art, false);
+            if let (Some(bitmap), Some(base)) = (&mut sources[1], f.bitmap_source) {
+                proof_mounted_resources(bitmap, base.document(), f.opts, &mut self.mounted_proof_source_art, true);
+            }
+        }
+        let symbols = doc.symbol_boxes().quick();
+        let [unseparated, bitmap_source, mask_source] = sources.each_ref().map(boxes);
+        let frame = Frame {
+            doc: &doc,
+            symbols: &symbols,
+            unseparated: unseparated.as_ref().or(f.unseparated),
+            bitmap_source: bitmap_source.as_ref().or(f.bitmap_source),
+            mask_source: mask_source.as_ref().or(f.mask_source),
+            ..*f
+        };
+        let (inputs, images) = (std::mem::take(&mut self.doc_inputs), self.live.images.take());
+        draw(self, &frame);
+        // What was found for these documents is found by their addresses, which other documents can
+        // take once these are dropped.
+        (self.doc_inputs, self.live.images) = (inputs, images);
+        self.brushes.forget_document();
+    }
+
+    /// On screen, have the files read in the background ([`read_file`]) that `art`, what the effects
+    /// or the evaluation of `a` made of it, was made without. A file whose placed document is still
+    /// one in `art` is left out: it draws from its bitmap ([`Self::draw_placed`]).
+    #[inline(never)]
+    pub(crate) fn ask_for_placed_files(&mut self, f: &Frame, a: &Node, art: &[Arc<Node>]) {
+        if !f.opts.progressive_placed || depth() > 0 || f.doc.images.is_empty() || self.crosses_placed(f) {
+            return;
+        }
+        let mut unread = unread_files(f.symbols, a, true);
+        for n in art {
+            if unread.is_empty() {
+                return;
+            }
+            any_placed_document(f.symbols, n, &mut |p| {
+                unread.retain(|u| u.key != p.key);
+                unread.is_empty()
+            });
+        }
+        for p in unread {
+            let key = read_key(&p);
+            // Found first: a file that something else reads from here on is told of.
+            let keep = reads_state(&p);
+            // A read that ended since it was found unread is not asked for again.
+            if lock(&PENDING).contains(&key) || lock(&FAILED).contains(&key) || !wants_read(&p, true) {
+                continue;
+            }
+            let Some(blob) = f.doc.images.get(&p.key).cloned() else { continue };
+            let (scope, cms) = (SCOPE_CAPTURE.get().map(|capture| capture()), vectorcraft_color::cms::active());
+            schedule(Job { key, object: p, blob, step: 0.0, keep, scope, cms });
+        }
+    }
+
+    /// Clear addresses added during a prepared placement's draw and keep the cached input values.
+    fn clear_placed_input_addresses(&mut self, input_keys: Option<[Option<(u64, usize)>; 2]>) {
+        if let Some(input_keys) = input_keys {
+            for (key, _) in self.doc_inputs.iter_mut().flatten() {
+                if !input_keys.contains(&Some(*key)) {
+                    key.1 = 0;
+                }
+            }
+        }
+    }
+
     /// Draw placed document `p` in frame `f`: from a cached bitmap on screen, else exactly; in
     /// Outline mode without Document Setup → Show Images in Outline Mode, its box crossed from
     /// corner to corner ([`Self::draw_crossed_box`]) and none of its art.
@@ -872,6 +1526,17 @@ impl Renderer {
         if !k.is_finite() || k <= 1e-12 {
             return;
         }
+        if let Some(art) = e.replaced_art() {
+            // The art as this document prints it, with the resources mounted here.
+            let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&e.doc.composite_fonts);
+            let visible = m.inverse().transform_rect_bbox(f.visible);
+            // The IDs in it can be those of this document's own objects.
+            let source = f.unseparated.and_then(|symbols| symbols.document().mounted_placement(p)?.replaced_art());
+            let source = source.map(|art| crate::frame::SourceArt::new(art));
+            let unseparated_art = source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes);
+            let inner = Frame { exact_pans: true, view: f.view * m, visible, px: f.px / k, output: f.output * m, unseparated_art, ..*f };
+            return self.draw_art_inside(ctx, f, &inner, art);
+        }
         // The art in its own coordinates, with its own resources (its composite fonts included, and
         // none of the host document's).
         let _reads = e.doc.use_prepared_placed_reads();
@@ -883,10 +1548,14 @@ impl Renderer {
         if f.opts.proof.as_ref().is_some_and(|proof| proof.separations.is_some()) {
             let kept = self.placed_proof_art.entry(p.key.clone()).or_default();
             kept.stamp = self.stamp;
-            if kept.source.as_ref().is_none_or(|doc| !Arc::ptr_eq(&doc.layers[0], &e.art)) {
-                let mut doc = (*e.doc).clone();
+            // The file's colors take the inks its swatch names have in the document that shows it.
+            let inks = crate::proof::HostInks::of(f.doc);
+            let current = kept.inks.as_ref() == Some(&inks);
+            if !current || kept.source.as_ref().is_none_or(|doc| !Arc::ptr_eq(&doc.layers[0], &e.art)) {
+                let mut doc = inks.applied_to(&e.doc);
                 doc.layers.push(e.art.clone());
                 kept.source = Some(Arc::new(doc));
+                kept.inks = Some(inks);
             }
             source = kept.source.clone();
             if let Some(original) = source.as_ref() {
@@ -897,7 +1566,7 @@ impl Renderer {
                     std::borrow::Cow::Borrowed(_) => original.clone(),
                 });
             }
-            child_plates = crate::proof::plate_lut_kept(f.opts, &e.doc, kept.plates.as_ref());
+            child_plates = crate::proof::plate_lut_kept(f.opts, source.as_deref().unwrap_or(&e.doc), kept.plates.as_ref());
             kept.plates.clone_from(&child_plates);
         }
         let doc = proof_doc.as_deref().unwrap_or(&e.doc);
@@ -921,10 +1590,27 @@ impl Renderer {
             unseparated_art: None,
             ..*f
         };
+        if mounted.is_none() {
+            let _inside = Inside::enter();
+            read_reshaped_files(&symbols, art);
+        }
+        // The host keeps the read document alive while it is placed. The prepared proof document
+        // can be replaced between draws in a frame, so clear new input addresses after its draw
+        // while keeping the inputs for comparison in later frames.
+        let input_keys = proof_doc.is_some().then(|| self.doc_inputs.each_ref().map(|entry| entry.as_ref().map(|(key, _)| *key)));
+        self.draw_art_inside(ctx, f, &inner, art);
+        self.clear_placed_input_addresses(input_keys);
+    }
+
+    /// Draw `art`, that of a placed document of frame `f`, in frame `inner`.
+    fn draw_art_inside(&mut self, ctx: &mut RenderContext, f: &Frame, inner: &Frame, art: &Arc<Node>) {
         let _inside = Inside::enter();
         // Its art follows this document's Show Images in Outline Mode, not the file's.
         let host = self.host_outline_images.replace(self.shows_outline_images(f));
-        self.draw_arc(ctx, &inner, art);
+        // The placed document has its own node IDs. Save the host's image hash too.
+        let (stage_instance, images) = (self.fx_stage_instance.take(), self.live.images.take());
+        self.draw_arc(ctx, inner, art);
+        (self.fx_stage_instance, self.live.images) = (stage_instance, images);
         self.host_outline_images = host;
     }
 
@@ -972,21 +1658,28 @@ impl Renderer {
             let nearest = if found.is_none() { b.nearest(&key, false) } else { None };
             (found, nearest, keep)
         };
+        // Each bitmap with whether it lacks an image for want of memory for its inks.
+        let nearest = nearest.map(|(pm, _, no_inks)| (pm, no_inks));
         // A bitmap drawn with older inputs is made again and shown until the new one is ready.
         let (found, stale) = match found {
-            Some((pm, stale)) => (Some(pm), stale),
+            Some((pm, stale, no_inks)) => (Some((pm, no_inks)), stale),
             None => (None, false),
         };
         let shown = match found {
-            Some(pm) if !stale => Some(pm),
-            // It can't be made: the one made before, another step's, or the placeholder.
-            _ if lock(&FAILED).contains(&key) => found.or(nearest.map(|n| n.0)),
+            Some(shown) if !stale => Some(shown),
+            // It can't be made: the one made before, another step's, or the placeholder. Another
+            // step's doesn't count as lacking an image: drawing again wouldn't make it either.
+            _ if lock(&FAILED).contains(&key) => found.or(nearest.map(|(pm, _)| (pm, false))),
             _ => {
                 schedule(Job { key: key.clone(), object: p.clone(), blob, step, keep, scope: SCOPE_CAPTURE.get().map(|capture| capture()), cms });
-                // Made here and now (no threads), or meanwhile the one made before or another step's.
+                // Made here and now (no threads), or meanwhile the one made before or another step's,
+                // or one made now that is already out of date.
                 let mut b = lock(&BITMAPS);
-                let made_now = b.for_display(&key).filter(|(_, stale)| !stale).map(|(pm, _)| pm);
-                made_now.or(found).or(nearest.map(|n| n.0))
+                let (made, stale) = match b.for_display(&key) {
+                    Some((pm, stale, no_inks)) => (Some((pm, no_inks)), stale),
+                    None => (None, false),
+                };
+                if stale { found.or(nearest).or(made) } else { made.or(found).or(nearest) }
             }
         };
         // A draft of a file first read by the job just scheduled draws it exactly once that read
@@ -997,7 +1690,12 @@ impl Renderer {
         }
         let rect = Rect::new(0.0, 0.0, p.width, p.height);
         match shown {
-            Some(pm) => {
+            Some((pm, no_inks)) => {
+                // A raster kept with a bitmap that lacks an image for want of memory for its inks,
+                // another step's too, is drawn again, as one that lacks the image itself is.
+                if no_inks {
+                    crate::paint::refuse_inks(&Arc::from(p.key.as_str()));
+                }
                 let (sx, sy) = (p.width / pm.width().max(1) as f64, p.height / pm.height().max(1) as f64);
                 // With image smoothing off a bitmap (or a saved preview standing in for the file)
                 // keeps hard pixel edges when it is scaled.
@@ -1033,6 +1731,14 @@ mod tests {
         assert_eq!(step(1e-9), Some(MIN_STEP));
         assert_eq!(step(f64::NAN), None);
         assert_eq!(step(0.0), None);
+    }
+
+    /// A file placed in other files is told of under the key of the one the document holds.
+    #[test]
+    fn a_nested_file_is_made_for_the_outermost_one() {
+        for key in ["a-1", "placed:a-1/b-1", "placed:placed:a-1/b-1/c-1"] {
+            assert_eq!(outermost(key), "a-1", "{key}");
+        }
     }
 
     /// Past the budget, the bitmaps drawn least recently are dropped, but not those drawn since
@@ -1102,13 +1808,13 @@ mod tests {
             }
             let frame = b.clock;
             let render = b.map[&other].pm.clone();
-            let displayed = if exact_preview { b.for_display(&current) } else { b.nearest(&current, false).map(|(pm, _)| (pm, false)) };
-            assert!(Arc::ptr_eq(&displayed.unwrap().0, &render));
+            let displayed = if exact_preview { b.for_display(&current).map(|d| d.0) } else { b.nearest(&current, false).map(|n| n.0) };
+            assert!(Arc::ptr_eq(&displayed.unwrap(), &render));
             assert!(b.insert(key("new", 1.0, true), (Pixmap::new(10, 10), inputs), 1.0, frame, limits));
             assert!(b.map.get(&other).is_some_and(|b| Arc::ptr_eq(&b.pm, &render)), "the displayed render survives eviction");
             if exact_preview {
                 assert!(b.map.get(&current).is_some_and(|b| b.inputs.unread), "the completed read attempt survives eviction");
-                let (shown, stale) = b.for_display(&current).unwrap();
+                let (shown, stale, _) = b.for_display(&current).unwrap();
                 assert!(!stale && Arc::ptr_eq(&shown, &render), "the next frame can use the same render without another read");
             }
         }
@@ -1148,11 +1854,33 @@ mod tests {
             assert!(Arc::ptr_eq(&matching, &b.for_display(&current).unwrap().0));
 
             assert!(b.insert(current.clone(), (Pixmap::new(10, 10), fresh), 1.0, 0, limits));
-            let (shown, stale) = b.for_display(&current).unwrap();
+            let (shown, stale, _) = b.for_display(&current).unwrap();
             assert!(!stale);
             assert!(Arc::ptr_eq(&shown, &b.get(&current).unwrap().0));
             assert!(!Arc::ptr_eq(&shown, &matching));
         });
+    }
+
+    /// A bitmap without an image, for want of memory for its inks, gives way to the saved preview when
+    /// the file can't be read to draw the image. Without a preview it stays, up to date.
+    #[test]
+    fn an_unread_file_shows_its_preview_rather_than_a_bitmap_without_an_image() {
+        let mut b = Bitmaps::default();
+        let limits = (BUDGET, MAX_BYTES);
+        let key = |step: f64| ("a".into(), step.to_bits(), (false, true, true), 0, false);
+        let lacking = Inputs { trim: Some(trim_key()), no_inks: true, ..Inputs::default() };
+        assert!(b.insert(key(1.0), (Pixmap::new(10, 10), lacking), 1.0, 0, limits));
+        let unread = Inputs { unread: true, ..Inputs::default() };
+        assert!(b.insert(key(2.0), (Pixmap::new(20, 20), unread), 2.0, 0, limits));
+        let (shown, stale, no_inks) = b.for_display(&key(2.0)).unwrap();
+        assert_eq!((shown.width(), stale, no_inks), (20, false, false), "the preview, not the other step's bitmap");
+        assert!(b.for_display(&key(1.0)).unwrap().2, "that one lacks an image");
+        let stand_ins = vectorcraft_doc::placed_document::stand_ins_revision();
+        let now = (crate::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs(), trim_key(), stand_ins);
+        assert!(b.keep_drawn(&key(1.0), now, true).is_none(), "the preview replaces it");
+        assert!(!b.map[&key(1.0)].inputs.current(), "nothing changed yet");
+        let kept = b.keep_drawn(&key(1.0), now, false).expect("there is nothing better to show");
+        assert!(kept.current() && !b.for_display(&key(1.0)).unwrap().1, "it is not made again for nothing");
     }
 
     /// A bitmap drawn before the stroke trimming setting changed is out of date, even if the
@@ -1173,14 +1901,15 @@ mod tests {
         let mut b = Bitmaps::default();
         let limits = (BUDGET, MAX_BYTES);
         let k: BitmapKey = ("a".into(), 1f64.to_bits(), (false, true, true), 0, false);
-        assert!(b.keep_drawn(&k, (7, 9, 3)).is_none(), "there is no bitmap to keep");
+        assert!(b.keep_drawn(&k, (7, 9, 3, 5), true).is_none(), "there is no bitmap to keep");
         let then = 8;
-        let out_of_date = Inputs { fonts: Some(then), trim: Some(2), ..Inputs::default() };
+        let out_of_date = Inputs { fonts: Some(then), trim: Some(2), stand_ins: Some(4), ..Inputs::default() };
         assert!(b.insert(k.clone(), (Pixmap::new(10, 10), out_of_date), 1.0, 0, limits));
         let unread = Inputs { unread: true, ..Inputs::default() };
-        let kept = b.keep_drawn(&k, (7, 9, 3)).expect("the bitmap drawn from the file stays");
+        let kept = b.keep_drawn(&k, (7, 9, 3, 5), true).expect("the bitmap drawn from the file stays");
         assert_eq!(kept.fonts, Some(9), "the font inputs read before the attempt are stored");
         assert_eq!(kept.trim, Some(3), "and the stroke trimming key");
+        assert_eq!(kept.stand_ins, Some(5), "and the revision of the art that stands in");
         assert_eq!(kept.plugins, None);
         assert!(!kept.unread);
         let (pm, inputs) = b.get(&k).expect("kept");
@@ -1190,7 +1919,7 @@ mod tests {
         b.map.clear();
         b.bytes = 0;
         assert!(b.insert(k.clone(), (Pixmap::new(4, 4), unread), 1.0, 0, limits));
-        assert!(b.keep_drawn(&k, (7, 9, 4)).is_none(), "the bitmap itself is unread");
+        assert!(b.keep_drawn(&k, (7, 9, 4, 5), true).is_none(), "the bitmap itself is unread");
         assert!(b.insert(k.clone(), (Pixmap::new(10, 10), Inputs::default()), 1.0, 0, limits));
         assert_eq!(b.get(&k).map(|(pm, _)| pm.width()), Some(10), "drawn from the file in place of the preview");
         assert_eq!(b.bytes, 400);

@@ -5,22 +5,12 @@ use serde_json::json;
 use vectorcraft_engine::Session;
 use vectorcraft_tools::addons::parametric_shape::ShapeKind;
 
-use super::{ID, KIND, readout};
+use super::{KIND, readout};
+use crate::VectorcraftApp;
 use crate::addons::dialogs::tests as host;
-use crate::panel_docking::PANEL_MIN_WIDTH;
-use crate::tests::panel_harness::{Panel, Place, floated};
-use crate::{VectorcraftApp, menus};
+use crate::tests::panel_harness::Panel;
 
-fn app() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
-    app
-}
-
-/// An app with a window, which the dialogs open in.
-fn app_with_window() -> VectorcraftApp {
-    crate::testing::windowed(app())
-}
+include!("../../tests/support/addons/pathtools/tests.rs");
 
 #[test]
 fn the_inspector_shows_the_selected_anchor_and_its_buttons_edit() {
@@ -44,6 +34,7 @@ fn the_inspector_shows_the_selected_anchor_and_its_buttons_edit() {
     // Make Smooth gives the anchor handles, which the readout then shows.
     app.run("addon.pathtools.smooth", json!({})).unwrap();
     let a = readout(&app).anchor.unwrap();
+    // test-lint: allow all-unguarded the readout always holds two handle lengths and two angles
     assert!(a.lengths.iter().all(|l| *l > 0.0) && a.angles.iter().all(|d| d.is_some()), "{:?} {:?}", a.lengths, a.angles);
 }
 
@@ -70,6 +61,7 @@ fn a_short_anchor_inspector_scrolls_to_the_selected_anchors_actions() {
     panel.focus("Make Smooth");
     panel.click("Make Smooth");
     let anchor = readout(&panel.app()).anchor.unwrap();
+    // test-lint: allow all-unguarded the readout always holds two handle lengths
     assert!(anchor.lengths.iter().all(|length| *length > 0.0));
 }
 
@@ -83,21 +75,6 @@ const ANCHOR_TYPED: [(&str, usize, &str); 6] = [
     ("Length: Outgoing handle", 0, "25"),
     ("Angle: Outgoing handle", 0, "200"),
 ];
-
-/// An app whose open path's middle anchor is direct-selected and has both handles, from Make Smooth.
-fn app_with_smooth_anchor() -> VectorcraftApp {
-    let mut app = app();
-    let r = app.run("path.create", json!({"anchors": [{"x": 10, "y": 10}, {"x": 110, "y": 10}, {"x": 110, "y": 110}], "closed": false})).unwrap();
-    let id = vectorcraft_doc::NodeId(r["id"].as_u64().unwrap());
-    app.session
-        .select(|_, sel| {
-            sel.set([id]);
-            sel.anchors.insert(id, [(0, 1)].into_iter().collect());
-        })
-        .unwrap();
-    app.run("addon.pathtools.smooth", json!({})).unwrap();
-    app
-}
 
 #[test]
 fn handle_fields_have_distinct_accessible_names_and_edit_the_named_handle() {
@@ -205,21 +182,6 @@ fn the_anchor_inspector_paints_only_characters_the_interface_fonts_draw() {
     }
 }
 
-/// In German at the narrowest panel width, each Close Path button shows its whole label: a button the line has no
-/// room for goes to the next line instead of being cut short.
-#[test]
-fn the_close_path_buttons_keep_their_labels_in_a_narrow_panel_in_german() {
-    let names = ["Keep Handles", "Straight", "Smooth"];
-    let wide = floated(app_with_smooth_anchor(), ID, "de", Place::Floating(600.0), &names);
-    let cut = floated(app_with_smooth_anchor(), ID, "de", Place::Floating(PANEL_MIN_WIDTH), &names).cut_off(&wide, &names);
-    assert!(cut.is_empty(), "cut off: {cut:?}");
-}
-
-/// Runs `f` on the held options dialog, `None` when none is open.
-fn held<R>(app: &VectorcraftApp, f: impl FnOnce(Option<&mut HostedParamDialog>) -> R) -> R {
-    app.dialogs().expect("the window's dialogs").with(|h| f(h.get_mut::<HostedParamDialog>()))
-}
-
 #[test]
 fn double_clicking_the_brush_opens_its_options_and_ok_sets_them() {
     let mut app = app_with_window();
@@ -271,53 +233,78 @@ fn double_clicking_the_brush_opens_its_options_and_ok_sets_them() {
         (o["radius"].clone(), o["addPoints"].clone(), o["askRadius"].clone(), o["autoUpdateDefault"].clone()),
         (json!(12.5), json!(true), json!(true), json!(false))
     );
-    assert!(app.run("tool.options", json!({"tool": "measureInspect"})).is_err());
     assert_eq!(KIND, "pathToolOptions");
 }
 
-/// The Tangent Circle tool's options dialog shows the preview and snapping options, OK sets them,
-/// and a value the tool refuses sets none of them and keeps the dialog open.
+/// Presses OK of the open options dialog with `divisions`, as its field keeps it unchecked.
+fn ok_divisions(app: &mut VectorcraftApp, divisions: i64) {
+    let ctx = host::ctx(app);
+    held(app, |d| d.expect("the held dialog").set_field(super::CURVE_NORMAL_DIVISIONS, FieldValue::Int(divisions)));
+    app.dialogs().expect("the window's dialogs").with(|h| h.confirm::<HostedParamDialog>(&ctx));
+    crate::dialogs::host::pump(app, &ctx);
+    crate::tests_synthetic::key_frame(app, &ctx, vec![]);
+}
+
+/// A double-click on Measure & Inspect opens a dialog with the number of divisions alone, a measurement made with the
+/// tool left out. OK stores the number, which Shift over a curve then uses, without an undo step.
 #[test]
-fn the_tangent_circle_options_set_the_preview_and_snapping() {
+fn measure_and_inspect_options_set_the_curve_normal_divisions() {
+    use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
     let mut app = app_with_window();
-    let ctx = host::ctx(&app);
-    let ok = |app: &mut VectorcraftApp, set: &[(&str, FieldValue)]| {
-        held(app, |d| {
-            let d = d.expect("the held dialog");
-            for (key, value) in set {
-                d.set_field(*key, value.clone());
-            }
-        });
-        app.dialogs().expect("the window's dialogs").with(|h| h.confirm::<HostedParamDialog>(&ctx));
-        crate::dialogs::host::pump(app, &ctx);
-        crate::tests_synthetic::key_frame(app, &ctx, vec![]);
-    };
-    app.run("tool.options", json!({"tool": "tangentCircle"})).unwrap();
+    app.run("shape.ellipse", json!({"x": 50, "y": 50, "width": 200, "height": 200})).unwrap();
+    app.select_tool("measureInspect");
+    let view = app.view_info();
+    for (kind, x) in [(PointerKind::Down, 100.0), (PointerKind::Drag, 140.0), (PointerKind::Up, 140.0)] {
+        app.session.pointer(&PointerEvent::new(kind, x, 150.0), view).unwrap();
+    }
+    assert!(app.session.tool_options_of("measureInspect")["distance"].is_number(), "the tool holds a measurement");
+    let steps = undo_len(&app);
+
+    crate::toolbar::double_click_options(&mut app, "measureInspect");
     let shown = held(&app, |d| {
-        let f = d.expect("the held dialog").fields();
-        (f.bool("center"), f.bool("radii"), f.text("color").map(str::to_owned), f.number("snapTolerance"), f.bool("snapWithoutGuides"))
+        let fields = d.expect("the held dialog").fields();
+        fields.iter().map(|(key, value)| (key.to_owned(), value.clone())).collect::<Vec<_>>()
     });
-    assert_eq!(shown, (Some(true), Some(true), Some("red".to_owned()), Some(3.0), Some(true)));
-    ok(
-        &mut app,
-        &[
-            ("center", FieldValue::Bool(false)),
-            ("radii", FieldValue::Bool(false)),
-            ("color", FieldValue::Text("magenta".into())),
-            ("snapTolerance", FieldValue::Number(9.0)),
-            ("snapWithoutGuides", FieldValue::Bool(false)),
-        ],
-    );
+    assert_eq!(shown, [(super::CURVE_NORMAL_DIVISIONS.to_owned(), FieldValue::Int(20))], "the number alone");
+    let rows = super::options_params("measureInspect", crate::canvas::rulers::general_lengths(&app));
+    assert_eq!(rows.iter().map(|row| row.label.as_str()).collect::<Vec<_>>(), ["Curve Normal Divisions"]);
+    ok_divisions(&mut app, 7);
     assert!(held(&app, |d| d.is_none()), "OK closes the dialog");
-    let o = app.session.tool_options_of("tangentCircle");
-    assert_eq!((&o["center"], &o["radii"], &o["color"], &o["snapWithoutGuides"]), (&json!(false), &json!(false), &json!("magenta"), &json!(false)));
-    assert_eq!(o["snapTolerance"].as_f64(), Some(9.0));
-    // A negative tolerance is refused: nothing changes and the dialog stays open.
-    app.run("tool.options", json!({"tool": "tangentCircle"})).unwrap();
-    ok(&mut app, &[("center", FieldValue::Bool(true)), ("snapTolerance", FieldValue::Number(-2.0))]);
+    assert_eq!((app.session.prefs.measure_curve_normal_divisions, undo_len(&app)), (7, steps));
+
+    // The middle of the ellipse's upper right quarter.
+    let on_curve = 100.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let hover = |app: &mut VectorcraftApp, shift| {
+        let event = PointerEvent::new(PointerKind::Move, 150.0 + on_curve, 150.0 - on_curve).with_mods(Mods { shift, ..Mods::default() });
+        app.session.pointer(&event, view).unwrap();
+        lines(app)
+    };
+    let measurement = hover(&mut app, false);
+    assert_eq!(hover(&mut app, true) - measurement, 8, "a normal at both ends and between the seven divisions");
+}
+
+/// A number past the range is never stored: the field refuses it, and an OK that carries one keeps the dialog open.
+/// Cancel leaves the stored number. The dialog opens without a document too, and a stored number past the range shows as
+/// the one the tool draws with.
+#[test]
+fn measure_and_inspect_options_keep_the_stored_number_when_refused_or_canceled() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    let ctx = host::ctx(&app);
+    app.run("tool.options", json!({"tool": "measureInspect"})).unwrap();
+    let id = host::dialog_id(&app);
+    let typed = app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, id, super::CURVE_NORMAL_DIVISIONS, json!(1)));
+    assert!(typed.is_err(), "the field refuses 1");
+    ok_divisions(&mut app, 1);
     assert!(held(&app, |d| d.is_some()), "a refusal keeps the dialog open");
-    let o = app.session.tool_options_of("tangentCircle");
-    assert_eq!((&o["center"], o["snapTolerance"].as_f64()), (&json!(false), Some(9.0)));
+    assert_eq!(app.session.prefs.measure_curve_normal_divisions, 20);
+    host::cancel(&app, id);
+    host::frame(&mut app);
+    assert!(held(&app, |d| d.is_none()), "Cancel closes the dialog");
+    assert_eq!(app.session.prefs.measure_curve_normal_divisions, 20);
+
+    app.session.prefs.measure_curve_normal_divisions = 5000;
+    app.run("tool.options", json!({"tool": "measureInspect"})).unwrap();
+    assert_eq!(held(&app, |d| d.expect("the held dialog").fields().int(super::CURVE_NORMAL_DIVISIONS)), Some(1000));
 }
 
 /// The Tangent Circle tool's options dialog has a row for each option, a fractional snapping
@@ -381,76 +368,6 @@ fn the_parametric_shape_panel_edits_the_selected_shape_or_the_tools_next_one() {
     assert!(id.is_none() && super::shape::plain_selected(&app));
 }
 
-/// The panel's W and H use the shared reference index in the box's stored orientation,
-/// including for shapes created with a rotated outline.
-#[test]
-fn the_parametric_shape_panels_size_fields_keep_the_shared_reference_point() {
-    for (refi, rotation) in [(0usize, 0.0), (8, 0.0), (2, 30.0), (0, 180.0)] {
-        let mut app = app();
-        let params = json!({"kind": "rectangle", "center": [150, 150], "width": 100, "height": 60, "rotation": rotation});
-        let id = vectorcraft_doc::NodeId(app.run("addon.pathtools.shape.create", params).unwrap()["id"].as_u64().unwrap());
-        let shape =
-            |app: &VectorcraftApp| vectorcraft_tools::addons::parametric_shape::read(app.session.active().unwrap().doc.node(id).unwrap()).unwrap();
-        app.ui.transform_panel.reference_point = refi;
-        let (before, was) = (shape(&app), app.selection_box().unwrap().reference_point(refi));
-        let mut panel = Panel::new(app, super::shape::show);
-        panel.type_into("W", "160");
-        panel.type_into("H", "20");
-        let mut app = panel.app();
-        let after = shape(&app);
-        assert!(after.width > before.width && after.height < before.height, "reference {refi}: W and H took {after:?}");
-        let moved = app.selection_box().unwrap().reference_point(refi).distance(was);
-        assert!(moved < 1e-6, "reference {refi}, rotation {rotation}: the reference point moved {moved} pt");
-    }
-    // With an anchor direct-selected the locator shows the anchors' box, so W keeps the shape's center.
-    let mut app = app();
-    let params = json!({"kind": "rectangle", "center": [150, 150], "width": 100, "height": 60});
-    let id = vectorcraft_doc::NodeId(app.run("addon.pathtools.shape.create", params).unwrap()["id"].as_u64().unwrap());
-    app.session
-        .select(|_, sel| {
-            sel.anchors.insert(id, [(0, 1)].into_iter().collect());
-        })
-        .unwrap();
-    app.ui.transform_panel.reference_point = 0;
-    let mut panel = Panel::new(app, super::shape::show);
-    panel.type_into("W", "160");
-    let app = panel.app();
-    let after = vectorcraft_tools::addons::parametric_shape::read(app.session.active().unwrap().doc.node(id).unwrap()).unwrap();
-    assert!((after.width - 160.0).abs() < 1e-6 && after.center.distance(craft_geom::Point::new(150.0, 150.0)) < 1e-6, "{after:?}");
-}
-
-/// The Corner Tool and Shared Edge Merge Tool items leave a floating Anchor Inspector showing
-/// instead of closing it, and in Presentation Mode they choose the tool without failing.
-#[test]
-fn the_tool_items_keep_a_floating_anchor_inspector_showing() {
-    let mut app = app();
-    app.run("window.panel.float", json!({ "panel": ID })).unwrap();
-    assert!(crate::panel_docking::visible(&app, ID));
-    for command in [super::corner::COMMAND, super::shared_edge::COMMAND] {
-        app.run(command, json!({})).unwrap();
-        assert!(crate::panel_docking::visible(&app, ID), "{command} leaves the panel showing");
-    }
-    app.ui.screen_mode = 3;
-    app.run(super::corner::COMMAND, json!({})).unwrap();
-    assert_eq!(app.session.tool_id(), "cornerTool");
-    app.ui.screen_mode = 0;
-    assert!(crate::panel_docking::visible(&app, ID), "the panel shows when Presentation Mode ends");
-}
-
-/// A double-click on the Corner, Shared Edge Merge, Parametric Shape or Smart Pen tool
-/// (`tool.options`) shows the panel that holds the tool's options.
-#[test]
-fn the_tools_with_panel_options_show_their_panel() {
-    for (tool, panel) in [("cornerTool", ID), ("sharedEdge", ID), ("parametricShape", super::shape::ID), ("smartPen", crate::addons::pen::ID)] {
-        let mut app = app();
-        assert!(!crate::panel_docking::visible(&app, panel), "{panel} starts hidden");
-        app.run("tool.options", json!({ "tool": tool })).unwrap_or_else(|e| panic!("{tool}: {e}"));
-        assert!(crate::panel_docking::visible(&app, panel), "{tool} shows {panel}");
-    }
-    let err = app().run("tool.options", json!({"tool": "slideAnchor"})).unwrap_err();
-    assert_eq!(err, "the slideAnchor tool has no options");
-}
-
 #[test]
 fn the_corner_section_counts_the_corners_apply_would_edit_and_applies_the_tools_values() {
     let mut app = app();
@@ -493,93 +410,6 @@ fn the_effect_choices_offer_the_effects_default_and_only_values_its_params_name(
         assert!(options.iter().any(|(_, value)| *value == default), "{effect} {key}");
         assert!(options.iter().all(|(_, value)| doc.params.contains(&format!("\"{value}\""))), "{effect} {key}");
     }
-}
-
-/// Common Tangents… on a point and an ellipse: every Tangents choice previews the same two lines
-/// from the point, OK keeps them as one step, and a point inside the ellipse changes nothing and
-/// says why.
-#[test]
-fn common_tangents_on_a_point_gives_the_same_lines_for_every_choice() {
-    let mut app = app_with_window();
-    let oval = app.run("shape.ellipse", json!({"x": 180.0, "y": 120.0, "width": 80.0, "height": 60.0})).unwrap()["id"].as_u64().unwrap();
-    let point =
-        |app: &mut VectorcraftApp, x: f64, y: f64| app.run("path.create", json!({"anchors": [{"x": x, "y": y}]})).unwrap()["id"].as_u64().unwrap();
-    let dot = point(&mut app, 40.0, 150.0);
-    app.run("select.set", json!({"ids": [oval, dot]})).unwrap();
-    let steps = |app: &VectorcraftApp| app.session.doc().unwrap().history.undo.len();
-    let count = |app: &VectorcraftApp| app.session.doc().unwrap().doc.node_count();
-    // The end points of every two-anchor path in the document, rounded and sorted.
-    let lines = |app: &VectorcraftApp| {
-        let mut ends = Vec::new();
-        app.session.doc().unwrap().doc.walk(|node| {
-            if let Some(path) = node.path_data() {
-                for sub in &path.subpaths {
-                    if sub.anchors.len() == 2 {
-                        let mut pair: Vec<(i64, i64)> =
-                            sub.anchors.iter().map(|a| ((a.p.x * 1e6).round() as i64, (a.p.y * 1e6).round() as i64)).collect();
-                        pair.sort();
-                        ends.push(pair);
-                    }
-                }
-            }
-        });
-        ends.sort();
-        ends
-    };
-    let (start, n, nodes) = (app.session.doc().unwrap().doc.clone(), steps(&app), count(&app));
-    let open = |app: &mut VectorcraftApp| {
-        host::open_item(app, "Path Precision Tools", "Common Tangents…");
-        host::dialog_id(app)
-    };
-
-    // Each choice previews the same two lines, and OK with that choice keeps them as one step;
-    // undo puts the document back as it was.
-    let mut first: Option<Vec<Vec<(i64, i64)>>> = None;
-    for (_, kind) in super::TANGENT_KINDS {
-        let id = open(&mut app);
-        host::set(&app, id, "preview", json!(true));
-        host::set(&app, id, "tangents", json!(kind));
-        host::frame(&mut app);
-        assert_eq!(count(&app), nodes + 2, "{kind}: the two lines from the point");
-        let previewed = lines(&app);
-        assert_eq!(previewed.len(), 2, "{kind}");
-        let first = first.get_or_insert_with(|| previewed.clone());
-        assert_eq!(&previewed, first, "{kind}: the same lines as the first choice");
-        assert!(host::confirm(&app, id), "{kind}: OK is enabled");
-        host::frame(&mut app);
-        assert_eq!((steps(&app), count(&app)), (n + 1, nodes + 2), "{kind}: one undo step");
-        assert_eq!(&lines(&app), first, "{kind}: OK keeps the previewed lines");
-        app.run("edit.undo", json!({})).unwrap();
-        app.run("select.set", json!({"ids": [oval, dot]})).unwrap();
-        assert_eq!((steps(&app), count(&app)), (n, nodes), "{kind}: undone");
-        assert_eq!(app.session.doc().unwrap().doc, start, "{kind}: undo restores the document");
-    }
-    let first = first.unwrap();
-
-    // Switching the choice while the preview is on keeps the same two lines on the canvas.
-    let id = open(&mut app);
-    host::set(&app, id, "preview", json!(true));
-    host::frame(&mut app);
-    for (_, kind) in super::TANGENT_KINDS.iter().rev() {
-        host::set(&app, id, "tangents", json!(kind));
-        host::frame(&mut app);
-        assert_eq!(count(&app), nodes + 2, "{kind}: switched in place");
-        assert_eq!(lines(&app), first, "{kind}: the same lines after the switch");
-    }
-    host::cancel(&app, id);
-    host::frame(&mut app);
-    assert_eq!(app.session.doc().unwrap().doc, start, "Cancel takes the preview away");
-    assert_eq!(steps(&app), n, "and adds no undo step");
-
-    // A point inside the ellipse: nothing changes, and a message says why.
-    let inside = point(&mut app, 220.0, 150.0);
-    app.run("select.set", json!({"ids": [oval, inside]})).unwrap();
-    let (n, nodes) = (steps(&app), count(&app));
-    let id = open(&mut app);
-    assert!(host::confirm(&app, id));
-    host::frame(&mut app);
-    assert_eq!((steps(&app), count(&app)), (n, nodes));
-    assert!(app.ui.status.contains("The point lies inside the path"), "{}", app.ui.status);
 }
 
 /// A percentage typed alone into a size field (the Corner Tool's radius, a shape's W and Corner Radius, a handle's
@@ -639,42 +469,4 @@ fn a_bare_number_in_a_panels_picas_field_follows_numbers_without_units_are_point
     let (points, picas) = (radius_typed(true), radius_typed(false));
     assert!((points - 12.0).abs() < 1e-6, "on: {points} pt");
     assert!((picas - 144.0).abs() < 1e-6, "off: {picas} pt");
-}
-
-#[test]
-fn add_inscribed_circle_draws_its_circles_without_a_dialog() {
-    let mut app = app_with_window();
-    let find = |app: &VectorcraftApp| {
-        let entries = menus::menu_entries(app);
-        entries
-            .into_iter()
-            .find(|e| e.path == ["Object", "Plug-ins", "Path Precision Tools"] && e.label == "Add Inscribed Circle")
-            .expect("Add Inscribed Circle")
-    };
-    let item = find(&app);
-    assert_eq!((item.command.as_deref(), &item.params), (Some(super::INSCRIBED_CIRCLE), &json!({})));
-    assert!(!item.enabled, "with nothing selected");
-    let a = app.run("shape.rectangle", json!({"x": 10, "y": 20, "width": 30, "height": 40})).unwrap()["id"].as_u64().unwrap();
-    let b = app.run("shape.rectangle", json!({"x": 100, "y": 20, "width": 20, "height": 40})).unwrap()["id"].as_u64().unwrap();
-    app.run("select.set", json!({"ids": [a, b]})).unwrap();
-    let (steps, nodes) = (app.session.doc().unwrap().history.undo.len(), app.session.doc().unwrap().doc.node_count());
-    let item = find(&app);
-    assert!(item.enabled);
-    let (cmd, p) = menus::click_target(&item.label, item.command.as_deref().unwrap(), &item.params);
-    menus::invoke(&mut app, &cmd, p);
-    assert!(held(&app, |d| d.is_none()), "no dialog opens");
-    let st = app.session.doc().unwrap();
-    assert_eq!((st.history.undo.len(), st.doc.node_count()), (steps + 1, nodes + 2), "a circle in each rectangle, one undo step");
-    let made = &st.selection.objects;
-    assert_eq!(made.len(), 2, "the two circles are selected: {made:?}");
-    for (id, inside) in made.iter().zip([[10.0, 20.0, 40.0, 60.0], [100.0, 20.0, 120.0, 60.0]]) {
-        assert!(id.0 != a && id.0 != b, "{id:?} is a new object");
-        let live = match &st.doc.node(*id).unwrap().kind {
-            vectorcraft_doc::NodeKind::Path { live, .. } => live.as_deref(),
-            _ => None,
-        };
-        assert!(matches!(live, Some(vectorcraft_doc::LiveShape::Ellipse { w, h, .. }) if w == h), "{id:?} is a live circle");
-        let r = st.doc.bounds_of(&[*id], false).unwrap();
-        assert!(r.x0 >= inside[0] && r.y0 >= inside[1] && r.x1 <= inside[2] && r.y1 <= inside[3], "{r:?} inside {inside:?}");
-    }
 }

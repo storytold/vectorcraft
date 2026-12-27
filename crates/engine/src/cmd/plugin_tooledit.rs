@@ -9,7 +9,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
+use vectorcraft_color::Paint;
 use vectorcraft_doc::{Document, NodeId};
+use vectorcraft_plugins::gradients::GivenGradients;
 use vectorcraft_plugins::objects;
 use vectorcraft_plugins::permissions::Permission;
 use vectorcraft_tools::plugin_tool::{COMMAND, editable_paths};
@@ -60,8 +62,16 @@ fn tool_edit(s: &mut Session, p: &Value) -> Result<Value> {
 
     let mut d: Document = (*before).clone();
     let group = inside.map(|target| create::draw_inside_group(&mut d, target)).transpose()?;
-    let admit = |fx: &[vectorcraft_doc::Effect], n: &vectorcraft_doc::Node| super::plugin::admit_effects_for(COMMAND, fx, n);
-    let ids = objects::apply_output(&mut d, &changed, out, group.or(parent), &admit).map_err(err)?;
+    // A tool may copy the effects and the gradients of any object it can be given.
+    let gradient = |p: &Paint| matches!(p, Paint::Gradient(_));
+    let copies = |o: &objects::OutObject| {
+        o.effects.is_some() || o.fills.iter().flatten().any(gradient) || o.strokes.iter().flatten().any(|s| gradient(&s.paint))
+    };
+    let given = if out.iter().any(copies) { editable_paths(&before, st.isolation) } else { vec![] };
+    let gradients = GivenGradients::of_objects(given.iter().filter_map(|id| before.node(*id)));
+    let art = super::plugin::MappedArt::from_art(given.iter().filter_map(|id| before.node(*id)));
+    let admit = |d: &Document, fx: &[vectorcraft_doc::Effect], n: &vectorcraft_doc::Node| super::plugin::admit_effects(COMMAND, &art, d, fx, n);
+    let ids = objects::apply_output_given(&mut d, &changed, &gradients, out, group.or(parent), &admit).map_err(err)?;
     for (id, _) in ids.iter().zip(&unpainted).filter(|(_, u)| **u) {
         let Some(mut n) = d.node(*id).cloned() else { continue };
         look.apply(&mut d, &mut n);
@@ -82,7 +92,7 @@ fn tool_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let made: Vec<NodeId> = ids.iter().copied().filter(|id| d.node(*id).is_some_and(objects::selectable)).collect();
     if super::plugin::same_art(&d.layers, &before.layers) {
         let mut sel = s.doc()?.selection.clone();
-        sel.set(made);
+        sel.set_keeping_picks(made, &before, &before);
         if sel != s.doc()?.selection {
             s.select(|_, selection| *selection = sel)?;
         }
@@ -90,8 +100,9 @@ fn tool_edit(s: &mut Session, p: &Value) -> Result<Value> {
         let label = vectorcraft_plugins::safe_mode::display_name(&m.name);
         drop::<Arc<Document>>(before);
         s.edit(&label, |doc, sel| {
+            // The next gesture is given the picks again.
+            sel.set_keeping_picks(made, doc, &d);
             *doc = d;
-            sel.set(made);
             Ok(())
         })?;
         if let (Some(target), Some(group)) = (inside, group) {

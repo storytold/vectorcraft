@@ -189,12 +189,13 @@ fn shape_around(d: &Document, symbols: &SymbolBoxes, ids: &[NodeId], kind: Kind,
 
 /// Adds to `out` points on the outline of `n`, as its geometric bounds measure it: the points of
 /// its paths ([`curve_points`]); the objects in the clipping path of a clip group, or of a sublayer
-/// that clips its contents, that clip ([`Node::clip_objects`]); the shown contents of a sublayer (a
-/// layer that an opened file put inside a group); the corners of an image; and the corners of the
-/// geometric bounding box of anything else, a clip group that clips by the overlap of its clipping
-/// path's members included. A group or layer `depth` levels below the selected object that is nested
-/// deeper than a document holds ([`vectorcraft_doc::MAX_DEPTH`]) counts by the corners of its
-/// geometric bounding box.
+/// that clips its contents, that clip ([`Node::clip_objects`]), a live one that clips only in part
+/// ([`Node::clips_in_part`]) by the corners of the box of what clips; the shown contents of a
+/// sublayer (a layer that an opened file put inside a group); the corners of an image; and the
+/// corners of the geometric bounding box of anything else, a clip group that clips by the overlap of
+/// its clipping path's members included. A group or layer `depth` levels below the selected object
+/// that is nested deeper than a document holds ([`vectorcraft_doc::MAX_DEPTH`]) counts by the
+/// corners of its geometric bounding box.
 fn outline_points(n: &Node, symbols: &SymbolBoxes, out: &mut Gathered, depth: usize) {
     let nests = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Compound { .. });
     if nests && depth >= vectorcraft_doc::MAX_DEPTH {
@@ -222,7 +223,11 @@ fn outline_points(n: &Node, symbols: &SymbolBoxes, out: &mut Gathered, depth: us
                 return;
             }
             for c in children.first().into_iter().flat_map(|c| c.clip_objects()) {
-                outline_points(c, symbols, out, depth + 1);
+                if c.clips_in_part() {
+                    out.points.extend(c.clip_box(Some(symbols)).map(corners).into_iter().flatten());
+                } else {
+                    outline_points(c, symbols, out, depth + 1);
+                }
                 out.compact();
             }
         }

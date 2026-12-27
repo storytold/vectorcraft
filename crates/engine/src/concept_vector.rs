@@ -89,9 +89,10 @@ pub struct Request {
 #[derive(Clone, Debug, PartialEq)]
 pub struct VectorPath {
     pub path: PathData,
-    /// The fill color (sRGB), if it is filled.
+    /// The fill color (sRGB unless [`Variation::working_rgb`]), if it is filled.
     pub fill: Option<[u8; 3]>,
-    /// The stroke color (sRGB) and width in pixels, if it is stroked.
+    /// The stroke color (sRGB unless [`Variation::working_rgb`]) and width in pixels, if it is
+    /// stroked.
     pub stroke: Option<([u8; 3], f64)>,
     /// Stroked: the stroke's ends are square (cut straight half the width past the path's end);
     /// otherwise round.
@@ -105,6 +106,9 @@ pub struct Variation {
     pub style: String,
     /// Its paths, bottom-most first.
     pub paths: Vec<VectorPath>,
+    /// Its colors are numbers of the document's RGB color space, as the image's own pixels are.
+    /// Otherwise they are sRGB.
+    pub working_rgb: bool,
     /// Notes for the person who asked (a scaled-down image, nothing traced).
     pub warnings: Vec<String>,
 }

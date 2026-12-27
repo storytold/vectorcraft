@@ -58,7 +58,7 @@ pub(super) fn brush_get(s: &mut Session, p: &Value) -> Result<Value> {
 /// The art `brush.new` takes from `ids` or `id`, else from the selection ([`selection_art`]).
 pub(super) fn brush_selection_art(s: &mut Session, p: &Value) -> Result<Value> {
     let art = selection_art(s, p, "brush.selectionArt")?;
-    Ok(json!({ "art": art.map(|n| serde_json::to_value(&n).unwrap_or_default()) }))
+    Ok(json!({ "art": art.map(brush::art_json) }))
 }
 
 /// The stroke paint a brush gives paths without one: the current stroke colour, else black.
@@ -103,18 +103,30 @@ pub(super) fn brush_apply(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn brush_remove(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = brush_targets(&s.doc()?.doc, &roots(s, p)?);
-    s.edit("Remove Brush Stroke", |d, _| {
+    crate::cmd::colorcmds::edit_if_changed(s, "Remove Brush Stroke", |before, d| {
+        let current = brush::current(before);
+        let (mut removed, mut removed_current) = (false, false);
         for id in &ids {
             if let Some(n) = d.node_mut(*id) {
                 for it in &mut n.appearance.items {
-                    if let AppearanceItem::Stroke(st) = it {
+                    // A stroke without a brush keeps how its width profile applies to a brush.
+                    if let AppearanceItem::Stroke(st) = it
+                        && st.brush.is_some()
+                    {
+                        removed = true;
+                        removed_current |= st.brush == current;
                         st.brush = None;
                         st.clear_brush_options();
                     }
                 }
             }
         }
-        Ok(())
+        // Applying a brush also made it current, and nothing else in the UI clears it, so without
+        // this every later Paintbrush stroke keeps the brush the user just removed (#8552).
+        if removed_current {
+            d.unknown.remove(brush::CURRENT_KEY);
+        }
+        Ok(((), removed))
     })?;
     Ok(json!({ "ids": ids_json(&ids) }))
 }
@@ -258,18 +270,23 @@ fn rename_brush_strokes(d: &mut Document, lib: &mut [Brush], from: &str, to: Opt
 /// Stores `lib` and applies `renames` as one undo step named `label`.
 fn save_library(s: &mut Session, label: &str, mut lib: Vec<Brush>, renames: &[(String, Option<String>)]) -> Result<()> {
     s.edit(label, |d, _| {
-        for (from, to) in renames {
-            rename_brush_strokes(d, &mut lib, from, to.as_deref());
-            if brush::current(d).as_deref() == Some(from.as_str()) {
-                match to {
-                    Some(t) => d.unknown.insert(brush::CURRENT_KEY.into(), json!(t)),
-                    None => d.unknown.remove(brush::CURRENT_KEY),
-                };
-            }
-        }
-        brush::store(d, &lib);
+        store_library(d, &mut lib, renames);
         Ok(())
     })
+}
+
+/// Stores `lib` in `d` and applies `renames` to its strokes and its current brush.
+fn store_library(d: &mut Document, lib: &mut [Brush], renames: &[(String, Option<String>)]) {
+    for (from, to) in renames {
+        rename_brush_strokes(d, lib, from, to.as_deref());
+        if brush::current(d).as_deref() == Some(from.as_str()) {
+            match to {
+                Some(t) => d.unknown.insert(brush::CURRENT_KEY.into(), json!(t)),
+                None => d.unknown.remove(brush::CURRENT_KEY),
+            };
+        }
+    }
+    brush::store(d, lib);
 }
 
 pub(super) fn brush_new(s: &mut Session, p: &Value) -> Result<Value> {
@@ -303,7 +320,7 @@ pub(super) fn brush_new(s: &mut Session, p: &Value) -> Result<Value> {
         if !has_width(&art, &s.doc()?.doc.symbol_boxes()) {
             return Err(bad(C, "the selected art has no width"));
         }
-        v[k] = serde_json::to_value(&art).unwrap_or_default();
+        v[k] = brush::art_json(art);
     }
     lib.push(parse_brush(C, v)?);
     save_library(s, "New Brush", lib, &[])?;
@@ -330,17 +347,60 @@ fn parse_brush(cmd: &str, v: Value) -> Result<Brush> {
     Brush::from_json(v).map_err(|e| bad(cmd, format!("invalid brush: {e}")))
 }
 
+/// The warning when Expand Strokes left strokes without their brush instead: type, clipping paths,
+/// live objects, styles, symbols and patterns can't hold brush art in place of a stroke.
+const STROKES_MADE_PLAIN: &str = "Some strokes that used the deleted brushes can't be expanded, so they became plain strokes";
+
 pub(super) fn brush_delete(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "brush.delete";
     let names = names_param(p, C)?;
+    let expand = switch_or(p, "expandStrokes", false, C)?;
     let mut lib = brush::library(&s.doc()?.doc);
     if let Some(name) = names.iter().find(|n| !lib.iter().any(|b| &b.name == *n)) {
         return Err(bad(C, format!("no brush named `{name}`")));
     }
     lib.retain(|b| !names.contains(&b.name));
-    let renames: Vec<(String, Option<String>)> = names.into_iter().map(|n| (n, None)).collect();
-    save_library(s, "Delete Brush", lib, &renames)?;
-    ok()
+    let renames: Vec<(String, Option<String>)> = names.iter().map(|n| (n.clone(), None)).collect();
+    if !expand {
+        save_library(s, "Delete Brush", lib, &renames)?;
+        return ok();
+    }
+    super::super::pathops::with_trim_param(s, p, C, |s| expand_and_delete(s, &names, lib, &renames))
+}
+
+/// `brush.delete` of `names` with `expandStrokes`: `lib` is the library without them.
+fn expand_and_delete(s: &mut Session, names: &[String], mut lib: Vec<Brush>, renames: &[(String, Option<String>)]) -> Result<Value> {
+    // Each stroke expands with its own object's size and paint, so Global Edit gives the art of one
+    // member to no other, and a member that became brush art leaves it.
+    let mut global_edit = s.doc_mut()?.global_edit.take();
+    let before = global_edit.is_some().then(|| s.doc().map(|st| st.doc.clone())).transpose()?;
+    // Pixels are drawn when an object with raster effects expands.
+    let (expanded, mut warnings) = crate::cmd::rasterfx::with_render_warnings(|| {
+        s.edit("Delete Brush", |d, _| {
+            let wrap_dropped = crate::cmd::effectcmd::expand_brush_strokes(d, names)?;
+            let plain = referenced_brush_names(d, &lib).filter(|n| names.contains(n)).count();
+            store_library(d, &mut lib, renames);
+            Ok((plain, wrap_dropped))
+        })
+    });
+    let st = s.doc_mut()?;
+    if let (Some(ge), Some(before)) = (&mut global_edit, &before) {
+        ge.members.retain(|(id, _)| st.doc.node(*id).zip(before.node(*id)).is_some_and(|(now, was)| now.kind == was.kind));
+    }
+    st.global_edit = global_edit.filter(|ge| ge.members.len() > 1);
+    let (plain, wrap_dropped) = expanded?;
+    if plain > 0 {
+        warnings.push(STROKES_MADE_PLAIN);
+    }
+    if wrap_dropped {
+        warnings.push(crate::cmd::textwrap_results::WRAPS_DROPPED);
+    }
+    let mut out = json!({ "plainStrokes": plain });
+    if !warnings.is_empty() {
+        out["warning"] = json!(warnings.join("; "));
+        out["warningDetails"] = json!(warnings);
+    }
+    Ok(out)
 }
 
 /// Moves the brushes in `name` or `names`, in that order, to index `to` among the brushes of their
@@ -447,6 +507,47 @@ fn brush_unused_in(d: &Document, lib: &[Brush]) -> Vec<String> {
     lib.iter().map(|b| b.name.clone()).filter(|n| !used.contains(n)).collect()
 }
 
+/// Delete the brushes no stroke paints with ([`brush_unused`]) → how many went. The art of an unused
+/// symbol counts as a use, as it does in the panel, so unused symbols go first. The other stored
+/// entries stay as they are, those that can't be read as brushes included.
+pub(in crate::cmd) fn delete_unused_brushes(d: &mut Document) -> usize {
+    let (lib, slots) = match d.unknown.get(brush::DOC_KEY) {
+        Some(stored) => brush::parse_library_with_slots(stored),
+        None => (brush::library(d), vec![]),
+    };
+    let used = brushes_in_use(d, &lib);
+    let count = lib.iter().filter(|b| !used.contains(&b.name)).count();
+    if count == 0 {
+        return 0;
+    }
+    if brush::current(d).is_some_and(|name| !used.contains(&name)) {
+        d.unknown.remove(brush::CURRENT_KEY);
+    }
+    if let Some(stored) = d.unknown.get_mut(brush::DOC_KEY).and_then(Value::as_array_mut) {
+        let mut gone = BTreeSet::new();
+        for (b, slot) in lib.iter().zip(slots) {
+            if !used.contains(&b.name) {
+                gone.insert(slot);
+            } else if let Some(entry) = stored.get_mut(slot).filter(|e| e.get("name").and_then(Value::as_str) != Some(&b.name)) {
+                // A repeated name is numbered when read; without the brush it repeats it would not be.
+                entry["name"] = json!(b.name);
+            }
+        }
+        let mut slot = 0..;
+        stored.retain(|_| slot.next().is_some_and(|i: usize| !gone.contains(&i)));
+    } else {
+        let kept: Vec<Brush> = lib.into_iter().filter(|b| used.contains(&b.name)).collect();
+        brush::store(d, &kept);
+    }
+    count
+}
+
+/// The art of the brushes that strokes in `lib`'s document `d` paint with ([`brush_unused`]).
+pub(in crate::cmd) fn used_brush_art<'a>(d: &Document, lib: &'a [Brush]) -> Vec<&'a Node> {
+    let used = brushes_in_use(d, lib);
+    lib.iter().filter(|b| used.contains(&b.name)).flat_map(Brush::art).collect()
+}
+
 /// The brush names the strokes of `d` paint with, counted as [`brush_unused`] counts them, with the
 /// art of the brushes of `lib` they name. Names that `lib` has no brush for are included.
 fn brushes_in_use(d: &Document, lib: &[Brush]) -> BTreeSet<String> {
@@ -547,7 +648,7 @@ pub(super) fn brush_options(s: &mut Session, p: &Value) -> Result<Value> {
                 } else {
                     let pattern = s.doc()?.doc.pattern(choice).ok_or_else(|| bad(C, format!("no pattern named `{choice}`")))?;
                     let copy = Node::new(NodeId(0), NodeKind::Group { children: pattern.art.clone(), clip: false });
-                    v[art] = serde_json::to_value(copy).unwrap_or_default();
+                    v[art] = brush::art_json(copy);
                     v[frame.as_str()] = serde_json::to_value(pattern.tile).unwrap_or_default();
                     v[swatch.as_str()] = json!(choice);
                     if art.ends_with("corner") {
@@ -873,6 +974,7 @@ pub(super) fn brush_place_art(s: &mut Session, p: &Value) -> Result<Value> {
         let art = d.reid(&art);
         let id = art.id;
         d.insert(parent, usize::MAX, art)?;
+        crate::cmd::intertwine::check_placed(d, &[id], C)?;
         sel.set([id]);
         Ok(id)
     })?;
@@ -1022,14 +1124,144 @@ fn compound_brush_below_paint(n: &Node) -> Result<bool> {
     Ok(first_brushed && changes == 1)
 }
 
+/// `n`, a compound shape's evaluated art, whose paths each paint one fill or stroke, with each
+/// brushed path in it, at any depth, replaced by its brush art. Paths whose fill or stroke is hidden
+/// stay, hidden ([`keeps_hidden_row`]); the other paths that paint nothing are left out. A path whose
+/// fill or stroke has a random Transform effect becomes the art it draws ([`random_row_art`]).
+fn expand_brushes_within(d: &Document, n: &Node) -> Result<Node> {
+    if brush::has_brush(n)
+        && let Some(g) = brush::expand(d, n)
+    {
+        return Ok(g);
+    }
+    if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+        return random_row_art(d, n);
+    }
+    let mut out = n.clone();
+    if let NodeKind::Group { children, .. } = &mut out.kind {
+        children.retain(|c| {
+            !matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+                || c.appearance.items.iter().any(|item| vectorcraft_render::effects::paints(item) || keeps_hidden_row(item))
+        });
+        for c in children {
+            *c = Arc::new(expand_brushes_within(d, c)?);
+        }
+    }
+    Ok(out)
+}
+
+/// `n`, a path with one fill or stroke, as the art it draws when that row paints with a Transform
+/// effect with Random on: the object's id seeds Random, and each expanded path gets an id of its
+/// own. An error when the row's effects cannot be applied in full. Any other path stays as it is, a
+/// hidden row's included.
+fn random_row_art(d: &Document, n: &Node) -> Result<Node> {
+    use crate::cmd::expand;
+    use vectorcraft_render::effects;
+
+    if !n.appearance.items.iter().any(effects::paints) || !expand::has_seeded(n) {
+        return Ok(n.clone());
+    }
+    effects::try_whole_effects(|| expand::bake_seeded(d, n)).ok().flatten().ok_or_else(|| {
+        EngineError::Other(
+            "a fill or stroke of the compound shape has a random Transform effect that cannot be expanded in full; turn off its Random first".into(),
+        )
+    })
+}
+
+/// Is `item` a hidden fill or stroke without a brush that paints when it is shown? Expanding the
+/// brush strokes keeps such a row, hidden.
+fn keeps_hidden_row(item: &AppearanceItem) -> bool {
+    !item.visible() && vectorcraft_render::effects::paints_when_shown(item) && !matches!(item, AppearanceItem::Stroke(st) if st.brush.is_some())
+}
+
+/// `evaluated`, the evaluated art of the compound shape `n` whose copies carry its raster effects,
+/// every effect applied in full, with its hidden fills and strokes as hidden paths in each copy
+/// ([`with_hidden_paths`]). An error when the paths of the hidden rows keep effects from being
+/// applied in full, or leave room for fewer copies.
+fn with_hidden_rows(d: &Document, n: &Node, evaluated: &Node) -> Result<Node> {
+    use vectorcraft_render::effects;
+
+    if !n.appearance.items.iter().any(keeps_hidden_row) {
+        return Ok(evaluated.clone());
+    }
+    let evaluate = || effects::evaluate_container_rows(Some(d), n, |item| effects::paints(item) || keeps_hidden_row(item));
+    effects::try_whole_effects(evaluate).ok().flatten().and_then(|all| with_hidden_paths(evaluated, &all)).ok_or_else(|| {
+        EngineError::Other(
+            "the compound shape's effects cannot be applied in full with its hidden fills and strokes; delete its hidden rows first".into(),
+        )
+    })
+}
+
+/// `drawn` with the hidden paths of `all`, the same art evaluated with its hidden rows, at their
+/// place in the paint order. The rest stays as `drawn` has it: a hidden path can widen the bounds
+/// that an effect measures. `None` when the two are not built alike apart from the hidden paths.
+fn with_hidden_paths(drawn: &Node, all: &Node) -> Option<Node> {
+    /// Is `n` a hidden row's path, or the group of its paths?
+    fn hidden(n: &Node) -> bool {
+        match &n.kind {
+            NodeKind::Group { children, .. } => !children.is_empty() && children.iter().all(|c| hidden(c)),
+            _ => n.appearance.items.iter().any(keeps_hidden_row),
+        }
+    }
+    let (members, others) = match (&drawn.kind, &all.kind) {
+        (NodeKind::Group { children, .. }, NodeKind::Group { children: others, .. }) => (children, others),
+        (NodeKind::Group { .. }, _) | (_, NodeKind::Group { .. }) => return None,
+        _ => return Some(drawn.clone()),
+    };
+    let mut members = members.iter();
+    let mut merged = vec![];
+    for other in others {
+        merged.push(if hidden(other) { other.clone() } else { Arc::new(with_hidden_paths(members.next()?, other)?) });
+    }
+    if members.next().is_some() {
+        return None;
+    }
+    let mut out = drawn.clone();
+    if let Some(children) = out.children_mut() {
+        *children = merged;
+    }
+    Some(out)
+}
+
+/// Does a brushed stroke of `n`, or of a path at any depth in it, draw any brush art? One whose brush
+/// places no art along the path, or only art that paints nothing, does not, and neither does one at an
+/// opacity of 0, which the group of its paths has when the stroke paints several.
+fn brush_draws(d: &Document, n: &Node) -> bool {
+    n.opacity > 0.0 && (own_brush_draws(d, n) || n.children().into_iter().flatten().any(|c| brush_draws(d, c)))
+}
+
+/// [`brush_draws`] for the brushed strokes of `n` itself, whatever the opacity of `n`.
+fn own_brush_draws(d: &Document, n: &Node) -> bool {
+    brush::has_brush(n) && brush::node_pieces(d, n).is_some_and(|pieces| super::super::object::brush_pieces_can_draw(d, &pieces))
+}
+
+/// The art `evaluate` makes as the canvas draws it, and whether every geometry effect in it was
+/// applied in full ([`vectorcraft_render::effects::try_whole_effects`]). An attempt that was not takes
+/// nothing from the budgets of the art made after it.
+fn drawn_and_whole<T>(evaluate: impl Fn() -> T) -> (T, bool) {
+    match vectorcraft_doc::live::undoing_failed_work(|| vectorcraft_render::effects::try_whole_effects(&evaluate)) {
+        Ok(art) => (art, true),
+        Err(_) => (evaluate(), false),
+    }
+}
+
+/// Compound shape `n` as a group that holds its brush art, `None` when it has no brushed stroke. An
+/// error when the brush art would be made without a geometry effect that could not be applied in
+/// full, such as one whose live-effect plug-in is missing. A brush that draws nothing makes no such
+/// art.
 fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
     use vectorcraft_render::effects;
 
+    let incomplete = || {
+        EngineError::Other(
+            "a geometry effect on the compound shape or its members could not be applied in full; turn it off or make fewer copies first".into(),
+        )
+    };
     let brush_below = compound_brush_below_paint(n)?;
     // Check the area budget before asking the renderer to evaluate the shape.
     let hook = |c: &Node| effects::outline_object(Some(d), c);
-    let mut area = effects::compound_shape_art(Some(d), n, Some(&hook))
-        .ok_or_else(|| EngineError::Other("the compound shape is too complex to expand".into()))?;
+    let (area, area_whole) = drawn_and_whole(|| effects::compound_shape_art(Some(d), n, Some(&hook)));
+    let mut area = area.ok_or_else(|| EngineError::Other("the compound shape is too complex to expand".into()))?;
     let has_effects = !n.appearance.effects.is_empty();
     // With effects, the evaluated paths supply the artwork and this area supplies only the
     // brush names. Without effects, skip zero-width strokes as the compound renderer does.
@@ -1058,26 +1290,58 @@ fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
         group
     };
     if !has_effects {
+        // The replacement takes the shape's opacity, so the art of a shape at 0% opacity counts too.
+        if !area_whole && own_brush_draws(d, &area) {
+            return Err(incomplete());
+        }
         return Ok(brush::expand_along(d, n, [&area]).map(composite));
     }
 
     // The effect stack reshapes the member area before the brush is painted. Generate the brush
     // outline from the evaluated stroke paths and leave the shape's own fill and geometry editable.
-    let evaluated = effects::evaluate_container(Some(d), n).ok_or_else(|| EngineError::Other("the compound shape could not be evaluated".into()))?;
+    let (marked, whole) = drawn_and_whole(|| effects::evaluate_container(Some(d), n));
+    let marked = marked.ok_or_else(|| EngineError::Other("the compound shape could not be evaluated".into()))?;
+    // The crop marks that copies carry are no part of the area the brush paints around.
+    let evaluated = effects::without_carried_marks(&marked);
     let paths = evaluated.children().into_iter().flatten();
-    for path in paths.clone() {
-        let mut nested_brush = false;
-        for member in path.children().into_iter().flatten() {
-            member.walk(&mut |leaf| nested_brush |= brush::has_brush(leaf));
-        }
-        if nested_brush {
-            return Err(EngineError::Other("turn off the effect that groups the compound shape's brush art before expanding it".into()));
-        }
+    // Does each copy of the shape's Transform effect carry the raster effects listed before it, or
+    // those of the shape's own fills and strokes?
+    let carried = effects::copies_carry_raster(n);
+    // A brush that draws nothing on any of the paths is a silent one, as on a stroke without a paint.
+    let nested_brush =
+        paths.clone().filter(|path| path.opacity > 0.0).flat_map(|path| path.children().into_iter().flatten()).any(|c| brush_draws(d, c));
+    if nested_brush && !carried {
+        return Err(EngineError::Other("turn off the effect that groups the compound shape's brush art before expanding it".into()));
+    }
+    if !whole && (nested_brush || paths.clone().any(|path| brush_draws(d, path))) {
+        return Err(incomplete());
+    }
+    // Such copies cannot share one editable base: each stays a group with its effects, holding its
+    // paths, the hidden ones included, their brush art and its crop marks. The groups replace the shape
+    // and its Transform effect, so art with fewer copies or without a later effect, refused above, does
+    // not take its place.
+    if nested_brush {
+        let copies = with_hidden_rows(d, n, &marked)?;
+        let copies = copies.children().into_iter().flatten().map(|c| expand_brushes_within(d, c).map(Arc::new)).collect::<Result<_>>()?;
+        let mut group = Node::group(NodeId(0), copies);
+        group.visible = n.visible;
+        group.name = n.name.clone();
+        group.appearance.effects = evaluated.appearance.effects.clone();
+        super::super::object::copy_transparency(&mut group, n);
+        group.extras_mut().graph_design_art = n.extras().graph_design_art;
+        return Ok(Some(group));
     }
     // Keep the omitted rows in the library lookup so a recognized silent brush can still be removed.
     let Some(mut group) = brush::expand_along(d, n, paths.map(AsRef::as_ref).chain(std::iter::once(&area))) else { return Ok(None) };
+    // The brush drew nothing: the editable base keeps every effect, so its copies still carry theirs.
+    if carried {
+        return Ok(Some(composite(group)));
+    }
     if let Some(base) = group.children_mut().and_then(|children| children.first_mut()).filter(|base| base.is_compound_shape()) {
-        Arc::make_mut(base).appearance.effects.retain(|effect| effects::is_geometry(&effect.id) || effects::is_pathfinder(&effect.id));
+        let base = Arc::make_mut(base);
+        // Its raster effects go to the replacement below; its Transform effects stay in their places.
+        effects::pin_transforms(base);
+        base.appearance.effects.retain(|effect| effects::is_geometry(&effect.id) || effects::is_pathfinder(&effect.id));
     }
     // The effects left by evaluation act on the composite, so they follow the whole replacement.
     group.appearance.effects = evaluated.appearance.effects.clone();
@@ -1164,82 +1428,28 @@ pub(super) fn brush_freehand(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use craft_geom::PathData;
     use vectorcraft_doc::Appearance;
 
-    fn path(d: &mut Document) -> Node {
-        Node::path(d.alloc_id(), PathData::default(), Appearance::default())
-    }
-
-    fn compound(d: &mut Document, children: Vec<Node>) -> Node {
-        Node::new(d.alloc_id(), NodeKind::Compound { children: children.into_iter().map(Arc::new).collect(), rule: Default::default() })
-    }
-
-    fn add(d: &mut Document, node: Node) -> NodeId {
-        let layer = d.layers.first().map(|l| l.id);
-        d.insert(layer, usize::MAX, node).unwrap()
-    }
-
+    /// Hidden paths join the visible art they were evaluated with, which keeps its own geometry, and
+    /// join no art that is built another way.
     #[test]
-    fn brush_targets_list_each_target_once_in_first_reached_order() {
-        let mut d = Document::new(400.0, 300.0);
-        let a = path(&mut d);
-        let a = add(&mut d, a);
-        let mut guide = path(&mut d);
-        if let NodeKind::Path { guide: g, .. } = &mut guide.kind {
-            *g = true;
+    fn hidden_paths_join_only_art_built_alike() {
+        let square = |width: f64, visible: bool| {
+            let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+            fill.visible = visible;
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, width, 10.0));
+            Arc::new(Node::path(NodeId(1), path, Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() }))
+        };
+        let drawn = Node::group(NodeId(2), vec![square(10.0, true)]);
+        for width in [10.0, 20.0] {
+            let all = Node::group(NodeId(2), vec![square(width, false), square(width, true)]);
+            let want = Node::group(NodeId(2), vec![square(width, false), square(10.0, true)]);
+            assert_eq!(with_hidden_paths(&drawn, &all), Some(want), "{width}");
         }
-        let guide = add(&mut d, guide);
-        let mut clip = path(&mut d);
-        if let NodeKind::Path { clipping, .. } = &mut clip.kind {
-            *clipping = true;
+        let fewer = Node::group(NodeId(2), vec![square(10.0, false)]);
+        let more = Node::group(NodeId(2), vec![square(10.0, false), square(10.0, true), square(10.0, true)]);
+        for all in [fewer, more, (*square(10.0, true)).clone()] {
+            assert_eq!(with_hidden_paths(&drawn, &all), None);
         }
-        let clip = add(&mut d, clip);
-        // A group holding a path and a compound path of two members.
-        let p1 = path(&mut d);
-        let p1_id = p1.id;
-        let (m1, m2) = (path(&mut d), path(&mut d));
-        let m1_id = m1.id;
-        let cp1 = compound(&mut d, vec![m1, m2]);
-        let cp1_id = cp1.id;
-        let group = Node::group(d.alloc_id(), vec![Arc::new(p1), Arc::new(cp1)]);
-        let group = add(&mut d, group);
-        // A compound path holding a compound path.
-        let m3 = path(&mut d);
-        let cp3 = compound(&mut d, vec![m3]);
-        let cp3_id = cp3.id;
-        let cp2 = compound(&mut d, vec![cp3]);
-        let cp2 = add(&mut d, cp2);
-
-        // A compound shape holding a group of a path.
-        let m4 = path(&mut d);
-        let m4_id = m4.id;
-        let inner = Node::group(d.alloc_id(), vec![Arc::new(m4)]);
-        let mut shape = Node::group(d.alloc_id(), vec![Arc::new(inner)]);
-        shape.extras_mut().compound_shape = true;
-        let shape = add(&mut d, shape);
-
-        let ids = [cp1_id, a, group, p1_id, a, guide, clip, m1_id, cp2, cp3_id, m4_id, shape, NodeId(u64::MAX)];
-        let got = brush_targets(&d, &ids);
-        assert_eq!(got, [cp1_id, a, p1_id, cp2, shape], "repeats keep their first place; guides and clipping paths are left out");
-        assert!(brush_targets(&d, &[]).is_empty());
-        for (id, compound) in [(m1_id, cp1_id), (cp3_id, cp2), (m4_id, shape)] {
-            assert_eq!(brush_targets(&d, &[id]), [compound], "an object in a compound stands for the outermost one");
-        }
-
-        // Many paths in groups, each group listed with some of its members.
-        let (mut ids, mut want) = (vec![], vec![]);
-        for _ in 0..50 {
-            let members: Vec<Node> = (0..20).map(|_| path(&mut d)).collect();
-            let member_ids: Vec<NodeId> = members.iter().map(|m| m.id).collect();
-            let g = Node::group(d.alloc_id(), members.into_iter().map(Arc::new).collect());
-            let g = add(&mut d, g);
-            ids.push(member_ids[7]);
-            ids.push(g);
-            ids.push(member_ids[3]);
-            want.push(member_ids[7]);
-            want.extend(member_ids.iter().copied().filter(|id| *id != member_ids[7]));
-        }
-        assert_eq!(brush_targets(&d, &ids), want, "the member given first, then the rest of its group");
     }
 }

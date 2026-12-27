@@ -240,6 +240,30 @@ fn a_device_n_gradient_of_a_spot_ink_over_a_process_plate_keeps_both_inks() {
     }
 }
 
+/// GUARDS: a shading's background that never shows, as the gradient covers the shape: its inks aren't
+/// used in the document, so they add no swatch and no warning.
+#[test]
+fn a_shading_background_that_does_not_show_uses_no_inks() {
+    let space = format!("[/DeviceN [/Gold /Cyan] /DeviceCMYK {} 0 R]", first_extra(1));
+    let func = "<< /FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1] /Length 17 >>\nstream\n{ exch 0 exch 0 }\nendstream";
+    // The swatches, and whether a color that mixes inks was noted.
+    let opens = |entries: &str| {
+        let shading = format!(
+            "<< /ShadingType 2 /ColorSpace {space} /Coords [10 0 40 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [0 0.1] /C1 [0 0.8] /N 1 >> {entries} >>"
+        );
+        let resources = format!("/Pattern << /P0 << /PatternType 2 /Shading {shading} >> >>");
+        let page = PdfPage { resources, ..PdfPage::new(100.0, 50.0, "/Pattern cs /P0 scn 0 0 50 50 re f") };
+        let r = import_with_report(&pdf_with(&[page], &[func], None), &ImportOptions::default()).unwrap();
+        let names: Vec<String> = r.document.swatches.iter().map(|s| s.name.clone()).collect();
+        (names, r.warnings.iter().any(|w| w.contains("several inks")))
+    };
+    let plain = opens("/Extend [true true]");
+    assert!(!plain.1);
+    assert_eq!(opens("/Extend [true true] /Background [1 0.5]"), plain);
+    // Past the ends of this one it shows, and mixes its two inks.
+    assert!(opens("/Background [1 0.5]").1);
+}
+
 #[test]
 fn a_spot_ink_only_between_a_shadings_stops_keeps_its_swatch() {
     // Varnish and Cyan → CMYK (cyan, 0, 0, 0): Varnish draws nothing, so the shading's RGB is one
@@ -1230,6 +1254,7 @@ fn a_document_read_another_way_takes_the_cmyk_profile_an_import_of_the_pages_wou
     let (mask_art, alpha_mask, alpha_stencil) = masked("Alpha", stencil);
     let (_, luminosity_mask, luminosity_stencil) = masked("Luminosity", stencil);
     let (_, _, alpha_path) = masked("Alpha", icc_fill);
+    let (_, _, alpha_shaded) = masked("Alpha", "/Pattern cs /P0 scn q 10 0 0 10 0 0 cm BI /W 8 /H 1 /IM true /BPC 1 /F /AHx ID 0F> EI Q");
     let (_, _, alpha_cell) = masked("Alpha", "/Pattern cs /P0 scn 0 0 10 10 re f");
     // Two groups, the second off, and a membership shown while any of them is off.
     let (on, any_off) = ("<< /Type /OCG /Name (On) >>".to_string(), format!("<< /Type /OCMD /OCGs [{} 0 R {} 0 R] /P /AnyOff >>", f + 1, f + 2));
@@ -1253,7 +1278,16 @@ fn a_document_read_another_way_takes_the_cmyk_profile_an_import_of_the_pages_wou
         ),
         ("fill", "/CS0 cs 0 1 1 0 scn 0 0 10 10 re f".into(), String::new(), vec![group.clone()], "", true),
         ("stroke", "/CS0 CS 0 1 1 0 SCN 0 0 10 10 re S".into(), String::new(), vec![group.clone()], "", true),
-        ("gradient", "/Pattern cs /P0 scn 0 0 10 10 re f".into(), format!("/Pattern << /P0 {} 0 R >>", f + 1), vec![shading], "", true),
+        ("gradient", "/Pattern cs /P0 scn 0 0 10 10 re f".into(), format!("/Pattern << /P0 {} 0 R >>", f + 1), vec![shading.clone()], "", true),
+        (
+            "stencil painted with a gradient",
+            "/Pattern cs /P0 scn q 10 0 0 10 0 0 cm BI /W 8 /H 1 /IM true /BPC 1 /F /AHx ID 0F> EI Q".into(),
+            format!("/Pattern << /P0 {} 0 R >>", f + 1),
+            vec![shading.clone()],
+            "",
+            true,
+        ),
+        ("stencil painted with a gradient in an alpha mask", mask_art.clone(), alpha_mask.clone(), vec![alpha_shaded, shading], "", true),
         ("pattern cell", "/Pattern cs /P0 scn 0 0 10 10 re f".into(), format!("/Pattern << /P0 {} 0 R >>", f + 1), vec![icc_cell], "", true),
         (
             "layer that is off",
@@ -1273,7 +1307,7 @@ fn a_document_read_another_way_takes_the_cmyk_profile_an_import_of_the_pages_wou
         ),
         ("stencil in an alpha mask", mask_art.clone(), alpha_mask.clone(), vec![alpha_stencil, group.clone()], "", false),
         ("path in an alpha mask", mask_art.clone(), alpha_mask.clone(), vec![alpha_path, group.clone()], "", true),
-        ("stencil in a cell in an alpha mask", mask_art.clone(), alpha_mask, vec![alpha_cell, stencil_cell], "", true),
+        ("stencil in a cell in an alpha mask", mask_art.clone(), alpha_mask, vec![alpha_cell, stencil_cell], "", false),
         ("stencil in a luminosity mask", mask_art, luminosity_mask, vec![luminosity_stencil, group], "", true),
         (
             "uncoloured cell in another colour first",

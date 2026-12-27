@@ -3,7 +3,7 @@
 //! without self-intersections, and covering the end of the stroke under it.
 
 use crate::{ArrowAlign, Arrowhead, LineCap, StrokeLayer};
-use kurbo::{BezPath, PathEl, Point, Shape};
+use kurbo::{BezPath, ParamCurve, PathEl, Point, Shape};
 use vectorcraft_color::{Color, Paint};
 
 use super::{line_outline, stroke_pieces};
@@ -155,6 +155,66 @@ fn the_line_under_the_notched_arrow_stays_inside_it_in_front_of_the_notch() {
             }
         }
         assert!(covered > 500, "{cap:?}: the line reaches under the head ({covered} samples)");
+    }
+}
+
+/// kurbo's search for the end of the trimmed line never ends on a curve this long.
+#[test]
+fn a_far_curve_is_trimmed_by_its_length() {
+    let mut curve = BezPath::new();
+    curve.move_to((0.0, 0.0));
+    curve.curve_to((4e13, 0.0), (8e13, 0.0), (4e14, 0.0));
+    // A solid head's inset is twice the weight, half the length of the curve.
+    let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 1e14);
+    (st.arrow_align, st.cap) = (ArrowAlign::Tip, LineCap::Butt);
+    for at_start in [true, false] {
+        let kind = Some(Arrowhead::Triangle);
+        (st.start_arrow, st.end_arrow) = if at_start { (kind, None) } else { (None, kind) };
+        let p = stroke_pieces(&curve, &st);
+        assert!((p.heads[0].inset / 2e14 - 1.0).abs() < 1e-9, "inset {}", p.heads[0].inset);
+        let seg = p.line.segments().next().unwrap();
+        let cut = if at_start { seg.start() } else { seg.end() };
+        assert!((cut.x / 2e14 - 1.0).abs() < 1e-9, "at start {at_start}: {cut:?}");
+    }
+}
+
+/// kurbo's points on this curve are not numbers: their sums pass the largest one.
+#[test]
+fn a_curve_near_the_largest_number_is_trimmed_at_real_points() {
+    let mut curve = BezPath::new();
+    curve.move_to((-8e307, 0.0));
+    curve.curve_to((-7e307, 0.0), (7e307, 0.0), (8e307, 0.0));
+    let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 1e306);
+    st.cap = LineCap::Butt;
+    (st.start_arrow, st.end_arrow) = (Some(Arrowhead::Triangle), Some(Arrowhead::Triangle));
+    for align in [ArrowAlign::Tip, ArrowAlign::Extend] {
+        st.arrow_align = align;
+        let p = stroke_pieces(&curve, &st);
+        assert!((p.heads[0].dir.x + 1.0).abs() < 1e-9 && (p.heads[1].dir.x - 1.0).abs() < 1e-9, "{align:?}: {:?}", p.heads);
+        let seg = p.line.segments().next().unwrap();
+        // With the tips on the end points, the line stops an inset of 2e306 pt short of each.
+        let end = if align == ArrowAlign::Tip { 78.0 } else { 80.0 };
+        let ends = (seg.start().x / 1e306, seg.end().x / 1e306);
+        assert!((ends.0 + end).abs() < 1e-9 && (ends.1 - end).abs() < 1e-9, "{align:?}: {ends:?}");
+    }
+}
+
+/// An arrowhead points along a 100 pt handle, however long the rest of the curve is.
+#[test]
+fn an_arrowhead_follows_a_short_handle_of_a_very_long_curve() {
+    let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
+    (st.arrow_align, st.cap) = (ArrowAlign::Extend, LineCap::Butt);
+    let points = [(0.0, 0.0), (0.0, 100.0), (1e200, 1e200), (1e200, 1e200)];
+    for at_start in [true, false] {
+        let kind = Some(Arrowhead::Triangle);
+        (st.start_arrow, st.end_arrow) = if at_start { (kind, None) } else { (None, kind) };
+        let [a, b, c, d] = if at_start { points } else { [points[3], points[2], points[1], points[0]] };
+        let mut curve = BezPath::new();
+        curve.move_to(a);
+        curve.curve_to(b, c, d);
+        let p = stroke_pieces(&curve, &st);
+        // A solid head 4 pt long, straight up from the end at the origin.
+        assert!(p.heads[0].tip.distance(Point::new(0.0, -4.0)) < 1e-9, "at start {at_start}: {:?}", p.heads[0].tip);
     }
 }
 

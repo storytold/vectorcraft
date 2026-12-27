@@ -4,16 +4,19 @@
 //! picker, Open Location after Export, Create Sub-folders by scale or by format; the web downloads
 //! instead), Export PDFs As (one file of every artboard or a file each), and the format rows
 //! ([`screen_formats::rows`]: scale, suffix, format, the iOS and Android rows, the format presets
-//! and Format Settings); below, how many items are selected and how many files the export writes.
+//! and Format Settings); below, More Options, how many items are selected and how many files the export writes.
 //! It opens on the settings the document last exported with, except that while the Artboard tool
 //! is in use the artboards it has selected are the ones chosen. On the desktop with Background
 //! Export on, the files are encoded and written on the background thread ([`crate::background`])
-//! after the dialog closes. With the File Handling preference `exportForScreensExtended` on, the
-//! dialog also shows the extended options of [`screen_extended`].
+//! after the dialog closes. More Options opens and closes the extended options of [`screen_extended`]; the preference
+//! `exportForScreensExtended` keeps whether they are open.
 //!
 //! The dialog lives on the window's dialog host. Its `show` gets no app, so [`pump`] gives it what
 //! it shows from the app (the document, the artboard thumbnails, the presets) and runs what it asks
-//! for (a preset pick, an artboard or asset rename, the export on OK).
+//! for (a preset pick, an artboard or asset rename, opening or closing the extended options, the export on OK).
+//!
+//! The Assets tab lists the 3D assets too, marked 3D with their mesh format. OK writes the checked ones as mesh files
+//! (`assets.export3D`) beside the other assets' pictures; the format rows are off while only 3D assets are checked.
 //!
 //! `document.exportForScreens` also supports layers, the selection and custom counter settings in scripts.
 //!
@@ -34,14 +37,14 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::{Arc, OnceLock};
 
-use craft::behavior::{ColumnKey, ColumnWidth, DisplayOrder, GesturePhase, IconId, ItemSource, Selection, SelectionChange};
+use craft::behavior::{ColumnKey, ColumnWidth, DisplayOrder, GesturePhase, IconId, ItemSource, Selection};
 use craft::host::PickRequest;
 use craft::theme::Srgba;
-use craft::ui::buttons::Button;
+use craft::ui::buttons::{Button, ToggleButton};
 use craft::ui::choice::{Checkbox, Radio, RadioGroup, Segmented};
 use craft::ui::contract::{
-    Bind, CollectionEvent, ColumnSpec, Entry, LeastWidth, Pad, Props as _, Show as _, ShowCollection as _, ShowContainer as _, SpaceAction,
-    SweepApply, SweepStep, ToggleColumn,
+    Bind, CollectionEvent, ColumnSpec, Entry, LeastWidth, Pad, Politeness, Props as _, Show as _, ShowCollection as _, ShowContainer as _,
+    SpaceAction, SweepApply, SweepStep, ToggleColumn, announce,
 };
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, DrawnColors, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
 use craft::ui::display::{Shade, Text};
@@ -63,12 +66,13 @@ use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Document, ExportAsset};
 use vectorcraft_engine::cmd::FlattenerPreset;
 use vectorcraft_engine::cmd::fileio::{self, ArtboardPick, pdf};
-use vectorcraft_engine::cmd::params::drop_unread_row_options;
+use vectorcraft_engine::cmd::params::{drop_unread_format_settings, drop_unread_row_options};
 use vectorcraft_pdf::PdfPreset;
 
 use super::screen_extended;
 use super::screen_formats::{self, PresetPick, SETTINGS};
 use super::{png_options, svg_options};
+use crate::panels::asset_export;
 use crate::{VectorcraftApp, io};
 
 /// The dialog's key on the host.
@@ -107,9 +111,14 @@ const SETTABLE: [&str; 23] = [
 /// Naming settings that may already be present in a document or export preset.
 pub(super) const NAMING_KEYS: [&str; 4] = ["name", "counterStart", "counterPer", "date"];
 
-/// The check column of the list view and its name column.
+/// Where a pass keeps whether More Options was turned on or off, for [`pump`] to set the preference. It is in the
+/// context's memory because the host drops a dialog that closes in the pass of the press before the pump runs.
+const EXTENDED_PICKED: &str = "vectorcraft.export-for-screens.extended-picked";
+
+/// The check column of the list view, its name column and, with 3D assets, their mesh formats.
 const CHECK: ColumnKey = ColumnKey::new("check");
 const NAME: ColumnKey = ColumnKey::new("name");
+const MESH: ColumnKey = ColumnKey::new("mesh");
 /// How many items the list view and the grid view hold before they scroll, and how tall they are with fewer: a
 /// missing item counts a control row, so the pane stays about as tall as the options column's first sections with
 /// one artboard. The framework counts a grid's items, not its rows of tiles.
@@ -150,17 +159,29 @@ pub(crate) fn saved_rows(saved: &Map<String, Value>) -> (Vec<Value>, Option<&str
 /// Open the dialog on its Assets tab with `checked` assets checked (every asset when `None`).
 pub(crate) fn open_assets(app: &mut VectorcraftApp, checked: Option<&[u64]>) {
     open(app);
-    let shown: Vec<u64> = active_doc(app).map(|doc| picture_assets(doc).map(|a| a.id).collect()).unwrap_or_default();
+    // The list scrolls to the first checked asset it shows: new assets land at its end.
+    let first = active_doc(app).and_then(|doc| checked?.iter().copied().find(|id| doc.asset(*id).is_some()));
     let Some(dialogs) = app.dialogs() else { return };
     dialogs.with(|host| {
         let Some(d) = host.get_mut_by_id::<ExportForScreensDialog>(dialog_id(KIND)) else { return };
         d.fields.insert("tab".into(), json!("assets"));
         if let Some(c) = checked {
             d.fields.insert("assets".into(), json!(c));
-            // The list scrolls to the first of them it shows: new assets land at its end.
-            if let Some(first) = c.iter().find(|id| shown.contains(id)) {
-                d.fields.insert("__scrollTo".into(), json!(first));
-            }
+        }
+        if let Some(first) = first {
+            d.fields.insert("__scrollTo".into(), json!(first));
+        }
+    });
+}
+
+/// Turns off the preset applied in the open dialog when it is `gone`, and keeps the dialog's settings.
+pub(crate) fn drop_preset(app: &VectorcraftApp, gone: impl Fn(&str) -> bool) {
+    let Some(dialogs) = app.dialogs() else { return };
+    dialogs.with(|host| {
+        let Some(d) = host.get_mut_by_id::<ExportForScreensDialog>(dialog_id(KIND)) else { return };
+        let applied = text(&d.fields, "exportPreset");
+        if !applied.is_empty() && gone(applied) {
+            d.fields.insert("exportPreset".into(), json!(""));
         }
     });
 }
@@ -171,7 +192,7 @@ pub(crate) fn open_assets(app: &mut VectorcraftApp, checked: Option<&[u64]>) {
 /// chosen instead.
 pub fn open(app: &mut VectorcraftApp) {
     let (n, saved, assets) = active_doc(app)
-        .map(|doc| (doc.artboards.len(), doc.export_settings.clone(), picture_assets(doc).map(|a| a.id).collect::<Vec<_>>()))
+        .map(|doc| (doc.artboards.len(), doc.export_settings.clone(), doc.assets.iter().map(|a| a.id).collect::<Vec<_>>()))
         .unwrap_or_default();
     let get = |k: &str| saved.get(k).filter(|v| !v.is_null());
     let flag = |k: &str, default: bool| get(k).and_then(Value::as_bool).unwrap_or(default);
@@ -247,6 +268,8 @@ pub fn open(app: &mut VectorcraftApp) {
         pdf_presets: pdf::presets(&app.session),
         files: None,
         files_computed_at: None,
+        mesh_files: 0,
+        mesh_counts: MeshCounts::default(),
         pending: None,
         focus_preset_name: false,
         renaming_in: None,
@@ -271,6 +294,7 @@ pub fn open(app: &mut VectorcraftApp) {
         example_time: None,
         example_computed_at: None,
         example_changed: false,
+        in_use: None,
         #[cfg(test)]
         example_computations: 0,
     };
@@ -310,15 +334,15 @@ pub(crate) fn saved_options(app: &VectorcraftApp, saved: &Map<String, Value>, id
     }
     if let Some(o) = saved.get("settings").and_then(|v| v.get(id)).and_then(Value::as_object) {
         let mut o = o.clone();
-        drop_unread_row_options(&mut o);
+        drop_unread_format_settings(&mut o);
         options.extend(o);
     }
     options
 }
 
 /// Export settings `settings` (as `document.exportSettings` or a preset holds them) without the
-/// keys the export no longer reads in its rows and per-format settings, and without settings for a
-/// format it doesn't write.
+/// keys the export no longer reads in its rows, those it doesn't use in its per-format settings (a
+/// resolution or size, which the rows set), and settings for a format it doesn't write.
 pub(crate) fn drop_unread_screen_settings(settings: &mut Map<String, Value>) {
     if let Some(rows) = settings.get_mut("formats").and_then(Value::as_array_mut) {
         rows.iter_mut().filter_map(Value::as_object_mut).for_each(drop_unread_row_options);
@@ -326,7 +350,7 @@ pub(crate) fn drop_unread_screen_settings(settings: &mut Map<String, Value>) {
     if let Some(all) = settings.get_mut("settings").and_then(Value::as_object_mut) {
         let formats = vectorcraft_engine::cmd::params::screen_formats();
         all.retain(|id, _| formats.contains(&id.as_str()));
-        all.values_mut().filter_map(Value::as_object_mut).for_each(drop_unread_row_options);
+        all.values_mut().filter_map(Value::as_object_mut).for_each(drop_unread_format_settings);
     }
 }
 
@@ -376,53 +400,92 @@ pub(super) fn export_presets(app: &mut VectorcraftApp) -> Value {
     app.run("document.exportPresets.list", json!({})).ok().and_then(|r| r.get("presets").cloned()).unwrap_or_else(|| json!([]))
 }
 
-/// The `document.exportForScreens` params the dialog's `fields` describe (the web: no folder, one
-/// ZIP for several files).
-pub(super) fn params(app: &VectorcraftApp, fields: &Map<String, Value>) -> Result<Value, String> {
-    let mut p = settings_params(active_doc(app), fields)?;
-    if io::is_web(app) {
-        let files = file_count(&app.session, &p);
-        p.insert("zip".into(), json!(files > 1));
+/// What OK runs: the params of `assets.export3D` for the checked 3D assets, and those of `document.exportForScreens`
+/// for everything else. At least one is there.
+#[derive(Debug)]
+pub(super) struct Exports {
+    pub(super) meshes: Option<Value>,
+    pub(super) pictures: Option<Value>,
+}
+
+/// The exports the dialog's `fields` describe, both to the same folder (the web: no folder, one ZIP each for several
+/// files).
+pub(super) fn params(app: &VectorcraftApp, fields: &Map<String, Value>) -> Result<Exports, String> {
+    let doc = active_doc(app);
+    let Chosen { pictures, meshes, .. } = selection_params(doc, fields)?;
+    let folder = if io::is_web(app) {
+        None
     } else {
         let folder = text(fields, "folder").trim();
         if folder.is_empty() {
             return Err("choose a folder to export to".into());
         }
-        p.insert("folder".into(), json!(folder));
-        p.insert("openLocation".into(), json!(flag(fields, "openLocation")));
+        Some((folder, flag(fields, "openLocation")))
+    };
+    let pictures = pictures.map(|mut p| {
+        if let Some((folder, open_location)) = folder {
+            p.insert("folder".into(), json!(folder));
+            p.insert("openLocation".into(), json!(open_location));
+        } else {
+            let files = file_count(&app.session, &p);
+            p.insert("zip".into(), json!(files > 1));
+        }
+        Value::Object(p)
+    });
+    let meshes = doc.filter(|_| !meshes.is_empty()).map(|doc| asset_export::mesh_params(doc, &meshes, folder));
+    Ok(Exports { meshes, pictures })
+}
+
+/// Runs the exports the dialog's `fields` describe. After 3D assets alone the document remembers the folder and Open
+/// Location, and its other export settings, which do not apply to a mesh file, stay as they were.
+fn export(app: &mut VectorcraftApp, fields: &Map<String, Value>) -> Result<(), String> {
+    let Exports { meshes, pictures } = params(app, fields)?;
+    if let (Some(meshes), None, false) = (&meshes, &pictures, io::is_web(app)) {
+        return io::export::export_screen_meshes(app, meshes.clone()).map(drop);
     }
-    Ok(Value::Object(p))
+    asset_export::write_assets(app, meshes, pictures.map(|p| ("document.exportForScreens", p)))
 }
 
-/// The params of [`params`] without the destination (what is exported, at which sizes, and how the
-/// files are named and sorted).
-fn settings_params(doc: Option<&Document>, fields: &Map<String, Value>) -> Result<Map<String, Value>, String> {
-    let (p, _) = selection_params(doc, fields)?;
-    Ok(p)
-}
-
-/// How many files an export with the settings `p` ([`settings_params`]) writes: the files the
+/// How many picture files an export with the settings `p` ([`Chosen::pictures`]) writes: the files the
 /// export itself names, so rows that make the same file count once (0 when it would refuse them).
 fn file_count(session: &vectorcraft_engine::Session, p: &Map<String, Value>) -> usize {
     fileio::screen_file_names(session, &Value::Object(p.clone())).map_or(0, |files| files.len())
 }
 
-/// [`settings_params`] and how many artboards or assets are chosen.
-fn selection_params(doc: Option<&Document>, fields: &Map<String, Value>) -> Result<(Map<String, Value>, usize), String> {
+/// What the dialog's fields choose to export.
+struct Chosen {
+    /// The `document.exportForScreens` params without the destination (what is exported, at which sizes, and how the
+    /// files are named and sorted); `None` with 3D assets alone.
+    pictures: Option<Map<String, Value>>,
+    /// The checked 3D assets, in panel order.
+    meshes: Vec<u64>,
+    /// How many artboards or assets are chosen.
+    pieces: usize,
+}
+
+/// What `fields` choose to export of `doc`, or why they choose nothing that can be exported. The format rows only
+/// matter to pictures.
+fn selection_params(doc: Option<&Document>, fields: &Map<String, Value>) -> Result<Chosen, String> {
     let n = doc.map_or(0, |doc| doc.artboards.len());
+    // What each row writes a file of: the checked assets that are not 3D, else the artboards.
+    let artboards = text(fields, "tab") != "assets";
+    let (meshes, checked) = match doc {
+        Some(doc) if !artboards => asset_export::split_3d(doc, checked_assets(Some(doc), fields)),
+        _ => Default::default(),
+    };
+    if checked.is_empty() && !meshes.is_empty() {
+        return Ok(Chosen { pictures: None, pieces: meshes.len(), meshes });
+    }
     let rows = fields.get("formats").and_then(Value::as_array).cloned().unwrap_or_default();
     if rows.is_empty() {
         return Err("add a format to export".into());
     }
     let mut p = Map::new();
-    // What each row writes a file of: the checked assets, else the artboards.
-    let artboards = text(fields, "tab") != "assets";
     let pieces = if !artboards {
-        let checked = checked_assets(doc, fields);
         if checked.is_empty() {
             return Err("check an asset to export".into());
         }
-        let count = checked.len();
+        let count = checked.len() + meshes.len();
         p.insert("assets".into(), json!(checked));
         count
     } else {
@@ -461,7 +524,7 @@ fn selection_params(doc: Option<&Document>, fields: &Map<String, Value>) -> Resu
     }
     p.insert("formats".into(), Value::Array(rows));
     p.insert("settings".into(), fields.get("settings").cloned().unwrap_or(json!({})));
-    Ok((p, pieces))
+    Ok(Chosen { pictures: Some(p), meshes, pieces })
 }
 
 /// Whether format row `row` writes a PDF.
@@ -484,6 +547,12 @@ pub(super) fn folders(fields: &Map<String, Value>) -> &'static str {
     }
 }
 
+/// Whether the Format Settings of a format show in place of the export options.
+fn settings_shown(fields: &Map<String, Value>) -> bool {
+    let wanted = text(fields, "__settings");
+    SETTINGS.iter().any(|(id, _)| *id == wanted)
+}
+
 /// Whether the export settings contain a PDF row.
 fn has_pdf_row(settings: &Map<String, Value>) -> bool {
     settings.get("formats").and_then(Value::as_array).is_some_and(|rows| rows.iter().any(is_pdf_row))
@@ -497,7 +566,7 @@ fn pdfs_enabled(fields: &Map<String, Value>) -> bool {
 /// How many artboards or assets are chosen.
 fn picked(doc: Option<&Document>, fields: &Map<String, Value>) -> usize {
     match selection_params(doc, fields) {
-        Ok((_, pieces)) => pieces,
+        Ok(chosen) => chosen.pieces,
         Err(_) if text(fields, "tab") == "assets" => checked_assets(doc, fields).len(),
         Err(_) => 0,
     }
@@ -526,16 +595,10 @@ fn boards(n: usize, fields: &Map<String, Value>) -> Vec<bool> {
     boards
 }
 
-/// The document's assets exported as pictures, in panel order: 3D assets export as mesh files from
-/// the Asset Export panel (`assets.export3D`).
-fn picture_assets(doc: &Document) -> impl Iterator<Item = &ExportAsset> {
-    doc.assets.iter().filter(|a| a.format_3d.is_none())
-}
-
-/// The checked picture assets that are still in the document, in panel order.
+/// The checked assets, 3D ones included, that are still in the document, in panel order.
 fn checked_assets(doc: Option<&Document>, fields: &Map<String, Value>) -> Vec<u64> {
     let on: HashSet<u64> = fields.get("assets").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
-    doc.map(|doc| picture_assets(doc).map(|a| a.id).filter(|id| on.contains(id)).collect()).unwrap_or_default()
+    doc.map(|doc| doc.assets.iter().map(|a| a.id).filter(|id| on.contains(id)).collect()).unwrap_or_default()
 }
 
 /// Renames the artboard with id `board` to `text` (trimmed); an empty or unchanged name does nothing.
@@ -566,7 +629,7 @@ fn rename_asset(app: &mut VectorcraftApp, asset: u64, text: &str) {
 enum Renamed {
     /// The artboard with this id.
     Artboard(u32),
-    /// The picture asset with this id.
+    /// The asset with this id.
     Asset(u64),
 }
 
@@ -630,13 +693,7 @@ struct Shown {
     doc: Arc<Document>,
     /// Display names and key indexes, built only when their tab is shown. They belong to this document snapshot.
     artboards: OnceLock<Items<u64>>,
-    assets: OnceLock<AssetItems>,
-}
-
-struct AssetItems {
-    items: Items<u64>,
-    /// Positions in `Document::assets`, keeping the picture-only shelf in panel order.
-    positions: Vec<usize>,
+    assets: OnceLock<Items<u64>>,
 }
 
 /// The saved presets, plug-in registry revision, and profile catalog generation that affect how
@@ -673,7 +730,7 @@ impl ExampleExportInputs {
     }
 }
 
-/// The export settings ([`settings_params`], `None` while they choose nothing to export), the
+/// The export settings ([`Chosen::pictures`], `None` while they choose no picture to export), the
 /// active document's uid and revision, and the export inputs a file count was made from.
 struct FileCountInputs {
     settings: Option<Map<String, Value>>,
@@ -695,11 +752,15 @@ pub(crate) struct ExportForScreensDialog {
     presets: Value,
     /// The PDF preset names Format Settings offers, from the pump.
     pdf_presets: Vec<String>,
-    /// How many files the export writes ([`file_count`]), from the pump, with what it was counted from.
+    /// How many picture files the export writes ([`file_count`]), from the pump, with what it was counted from.
     files: Option<(FileCountInputs, usize)>,
     /// The egui input time of the last count. If counting fails for settings with a PDF row,
     /// the pump waits at least a second before retrying the same inputs.
     files_computed_at: Option<f64>,
+    /// How many mesh files the checked 3D assets write, from the pump.
+    mesh_files: usize,
+    /// The mesh files each 3D asset counted so far writes.
+    mesh_counts: MeshCounts,
     /// What the format presets menu asked for, for the pump to run.
     pending: Option<PresetPick>,
     /// Whether the preset's Name field should take keyboard focus when it next appears.
@@ -723,14 +784,14 @@ pub(crate) struct ExportForScreensDialog {
     coloring: Option<&'static str>,
     /// The color each Format Settings swatch draws in place of its own, for a format that writes CMYK.
     drawn_colors: Option<DrawnColors>,
-    /// The File Handling preference `exportForScreensExtended`, from the pump: the extended options show.
+    /// The preference `exportForScreensExtended`, from the pump: the extended options show.
     extended: bool,
-    /// The first file the export writes, for the extended options' example ("" while the settings
-    /// choose nothing to export), from the pump; `None` before the pump first made it.
+    /// The first picture file the export writes, for the extended options' example ("" while the settings
+    /// choose no picture to export), from the pump; `None` before the pump first made it.
     example: Option<String>,
     /// The dialog fields from which `example_settings` was made.
     example_fields: Option<Map<String, Value>>,
-    /// The export settings and file count `example` was made from (`None` while they choose nothing to export).
+    /// The export settings and file count `example` was made from (`None` while they choose no picture to export).
     example_settings: Option<(Map<String, Value>, usize)>,
     /// The active document's saved path when the example was made.
     example_path: Option<String>,
@@ -748,8 +809,65 @@ pub(crate) struct ExportForScreensDialog {
     example_computed_at: Option<f64>,
     /// The example changed since the last pass, for the next pass to announce.
     example_changed: bool,
+    /// The line of the closed More Options' choices that the last pass showed, announced when it changes.
+    in_use: Option<String>,
     #[cfg(test)]
     pub(super) example_computations: usize,
+}
+
+/// How many mesh files 3D assets write. Counting can build an asset's mesh and draw its textures, so the counts stay until
+/// the art or a document setting changes: renaming an asset or an artboard in the dialog counts nothing again, and neither
+/// do new export settings.
+#[derive(Default)]
+pub(super) struct MeshCounts {
+    /// The document the counts were last checked against, with its uid and revision.
+    document: Option<((u64, u64), Arc<Document>)>,
+    /// Each counted asset, as it was then, with its files.
+    assets: HashMap<u64, (ExportAsset, usize)>,
+    #[cfg(test)]
+    pub(super) counted: usize,
+}
+
+impl MeshCounts {
+    /// How many files the 3D assets `ids` of `doc`, at `document`, write together.
+    pub(super) fn files(&mut self, document: (u64, u64), doc: &Arc<Document>, ids: Vec<u64>) -> usize {
+        if self.document.as_ref().is_none_or(|(at, _)| *at != document) {
+            if self.document.as_ref().is_none_or(|((uid, _), was)| *uid != document.0 || !Self::draws_alike(was, doc)) {
+                self.assets.clear();
+            }
+            self.document = Some((document, doc.clone()));
+        }
+        let ids: HashSet<u64> = ids.into_iter().collect();
+        let mut files = 0;
+        for a in doc.assets.iter().filter(|a| ids.contains(&a.id)) {
+            files += match self.assets.get(&a.id) {
+                Some((counted, n)) if counted.nodes == a.nodes && counted.format_3d == a.format_3d => *n,
+                _ => {
+                    #[cfg(test)]
+                    {
+                        self.counted += 1;
+                    }
+                    let n = vectorcraft_engine::cmd::mesh_file_count(doc, a).unwrap_or(0);
+                    self.assets.insert(a.id, (a.clone(), n));
+                    n
+                }
+            };
+        }
+        files
+    }
+
+    /// Whether `doc` holds the art of `was` and everything that can change how it draws: all but the assets and the
+    /// artboards, which the dialog renames, and the export settings, which an export remembers.
+    fn draws_alike(was: &Document, doc: &Document) -> bool {
+        let mut updated = was.clone();
+        updated.assets.clone_from(&doc.assets);
+        updated.artboards.clone_from(&doc.artboards);
+        updated.export_settings.clone_from(&doc.export_settings);
+        was.layers.len() == doc.layers.len()
+            && was.layers.iter().zip(&doc.layers).all(|(a, b)| Arc::ptr_eq(a, b))
+            && updated.same_outside_layers(doc)
+            && was.symbols.iter().zip(&doc.symbols).all(|(a, b)| a.dynamic == b.dynamic)
+    }
 }
 
 impl ExportForScreensDialog {
@@ -761,10 +879,17 @@ impl ExportForScreensDialog {
     /// Counts the files the export writes when the export settings, the document or the export
     /// inputs changed since the last count, and shows the new count. If counting fails for settings
     /// with a PDF row, requests a repaint after a second and retries when at least a second has passed.
+    /// A 3D asset's mesh files are counted again only when [`MeshCounts`] says so (0 when its textures can't be drawn).
     fn update_file_count(&mut self, session: &vectorcraft_engine::Session, ctx: &Context) {
         let active = session.active();
-        let settings = settings_params(active.map(|st| &*st.doc), &self.fields).ok();
+        let (settings, meshes) =
+            selection_params(active.map(|st| &*st.doc), &self.fields).map_or((None, vec![]), |chosen| (chosen.pictures, chosen.meshes));
         let document = active.map(|st| (st.uid, st.revision));
+        let mesh_files = active.map_or(0, |st| self.mesh_counts.files((st.uid, st.revision), &st.doc, meshes));
+        if self.mesh_files != mesh_files {
+            self.mesh_files = mesh_files;
+            ctx.request_repaint();
+        }
         let uses_profiles = settings.as_ref().is_some_and(has_pdf_row);
         let now = ctx.input(|i| i.time);
         let expired = uses_profiles && self.file_count() == 0 && self.files_computed_at.is_none_or(|last| now - last >= 1.0);
@@ -783,7 +908,7 @@ impl ExportForScreensDialog {
         }
     }
 
-    /// How many files the export writes, as the pump last counted them (0 before it first did).
+    /// How many picture files the export writes, as the pump last counted them (0 before it first did).
     fn file_count(&self) -> usize {
         self.files.as_ref().map_or(0, |(_, files)| *files)
     }
@@ -798,7 +923,8 @@ impl ExportForScreensDialog {
         let document_changed = self.example_document != document;
         let fields_changed = self.example_fields.as_ref() != Some(&self.fields);
         let (settings_changed, previous_settings) = if document_changed || fields_changed {
-            let settings = settings_params(active.map(|st| &*st.doc), &self.fields).ok().map(|p| (p, self.file_count()));
+            let chosen = selection_params(active.map(|st| &*st.doc), &self.fields).ok();
+            let settings = chosen.and_then(|chosen| chosen.pictures).map(|p| (p, self.file_count()));
             let changed = self.example_settings != settings;
             let previous = std::mem::replace(&mut self.example_settings, settings);
             self.example_uses_clock = self
@@ -908,19 +1034,7 @@ impl ExportForScreensDialog {
                 self.items_focus == Some(id)
                     || self.items_view_rect.is_some_and(|rect| ui.ctx().read_response(id).is_some_and(|r| rect.contains(r.rect.center())))
             });
-        let titles = Items::new(vec![(0, tl!("Artboards").to_string()), (1, tl!("Assets").to_string())]);
-        let mut strip = TabStrip::new(tl!("Export for Screens")).id_salt("efs-tabs").kind(TabKind::Text).shown(tab).natural_height(true);
-        if interrupted {
-            strip = strip.request_focus(FocusRequest::Take);
-        }
-        let strip = strip.show_items(ui, &titles, &mut |k, _| Tab::new(titles.name(*k)).id_salt(("efs-tab", *k)));
-        let picked = strip.response.events.into_iter().find_map(|e| match e {
-            CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => keys.last().copied(),
-            _ => None,
-        });
-        if let Some(k) = picked.and_then(|k| TABS.get(k)) {
-            fields.insert("tab".into(), json!(k));
-        }
+        item_tabs(ui, fields, interrupted);
         self.tab_shown = TABS.iter().position(|k| *k == text(fields, "tab")).or(Some(0));
         self.items_view_rect = None;
         if text(fields, "tab") == "assets" {
@@ -928,6 +1042,7 @@ impl ExportForScreensDialog {
         } else {
             self.artboard_items(ui, fields);
         }
+        let names_off = self.only_3d(fields).then(asset_export::only_3d_names_reason);
         Row::new().show(ui, |ui, _| {
             let views = [
                 Entry::new("grid".to_string(), tl!("Grid View")).icon(IconId::new("layout-grid")),
@@ -943,9 +1058,8 @@ impl ExportForScreensDialog {
             }
             Text::new(tl!("Prefix:")).shade(Shade::Muted).show(ui);
             let prefix = text(fields, "prefix").to_string();
-            if let Some(p) =
-                TextField::new(tl!("Prefix:"), Bind::given(prefix.clone())).id_salt("efs-prefix").show(ui).value().filter(|p| **p != prefix)
-            {
+            let field = TextField::new(tl!("Prefix:"), Bind::given(prefix.clone())).id_salt("efs-prefix");
+            if let Some(p) = screen_formats::off_for(field, names_off).show(ui).value().filter(|p| **p != prefix) {
                 fields.insert("prefix".into(), json!(p));
             }
         });
@@ -953,7 +1067,8 @@ impl ExportForScreensDialog {
             let label = tl!("Filename Pattern");
             Text::new(label).shade(Shade::Muted).show(ui);
             let pattern = text(fields, "name").to_owned();
-            let edited = TextField::new(label, Bind::given(pattern.clone())).id_salt("efs-name").placeholder("<name>-####").show(ui);
+            let field = TextField::new(label, Bind::given(pattern.clone())).id_salt("efs-name").placeholder("<name>-####");
+            let edited = screen_formats::off_for(field, names_off).show(ui);
             if let Some(pattern) = edited.value().filter(|value| **value != pattern) {
                 fields.insert("name".into(), json!(pattern));
             }
@@ -961,7 +1076,7 @@ impl ExportForScreensDialog {
         if self.extended {
             // A measuring run announces nothing, so it leaves the change for the run that draws.
             let changed = !measure::active(ui.ctx()) && std::mem::take(&mut self.example_changed);
-            screen_extended::naming_row(ui, fields, self.example.as_deref().unwrap_or_default(), changed);
+            screen_extended::naming_row(ui, fields, self.example.as_deref().unwrap_or_default(), changed, names_off);
         }
     }
 
@@ -992,6 +1107,8 @@ impl ExportForScreensDialog {
             reveal: None,
             caption: &caption,
             checked: &checked,
+            mesh: None,
+            empty: None,
             paint: &paint,
         };
         let picks = shelf.show(ui, text(fields, "view") == "list", &mut self.leads[0], &mut self.items_focus);
@@ -1017,27 +1134,34 @@ impl ExportForScreensDialog {
         }
     }
 
-    /// The Assets tab: each picture asset's thumbnail with its checkbox and name. A name committed in
-    /// the rename editor goes to the pump with the document it was typed in, as an artboard's does.
+    /// The Assets tab: each asset's thumbnail with its checkbox and name, a 3D asset's marked 3D with its mesh
+    /// format; a note without assets. A name committed in the rename editor goes to the pump with the document it was
+    /// typed in, as an artboard's does.
     fn asset_items(&mut self, ui: &mut Ui, fields: &mut Map<String, Value>) {
         let Some(shown) = &self.doc else { return };
         let (key, reverts, doc) = (shown.key, shown.reverts, &*shown.doc);
         let mut on = checked_assets(Some(doc), fields);
         let checked_ids: HashSet<_> = on.iter().copied().collect();
-        let AssetItems { items, positions } = shown.assets.get_or_init(|| {
-            let (rows, positions) =
-                doc.assets.iter().enumerate().filter(|(_, a)| a.format_3d.is_none()).map(|(at, a)| ((a.id, a.name.clone()), at)).unzip();
-            AssetItems { items: Items::new(rows), positions }
-        });
+        let items = shown.assets.get_or_init(|| Items::new(doc.assets.iter().map(|a| (a.id, a.name.clone())).collect()));
         let caption = |at: usize| items.rows.get(at).map(|(_, name)| name.clone()).unwrap_or_default();
         let paint = |at: usize, cx: &ContentPainterCx, rect: egui::Rect| {
-            if let Some(a) = positions.get(at).and_then(|at| doc.assets.get(*at)) {
+            if let Some(a) = doc.assets.get(at) {
                 crate::panels::asset_export::paint_thumb(&cx.painter, (key.0, key.1), doc, a, rect);
             }
         };
         let checked = |at: usize| items.rows.get(at).is_some_and(|(id, _)| checked_ids.contains(id));
-        let reveal = fields.get("__scrollTo").and_then(Value::as_u64).filter(|id| items.index_of(id).is_some());
-        let shelf = Shelf { tab: "assets", items, enabled: true, reveal, caption: &caption, checked: &checked, paint: &paint };
+        let mesh: &dyn Fn(usize) -> Option<&'static str> = &|at| doc.assets.get(at).and_then(|a| a.format_3d.as_deref()).map(fileio::format_3d_label);
+        let shelf = Shelf {
+            tab: "assets",
+            items,
+            enabled: true,
+            reveal: fields.get("__scrollTo").and_then(Value::as_u64).filter(|id| items.index_of(id).is_some()),
+            caption: &caption,
+            checked: &checked,
+            mesh: doc.assets.iter().any(|a| a.format_3d.is_some()).then_some(mesh),
+            empty: Some(tl!("No assets to export. Collect artwork in the Asset Export panel.")),
+            paint: &paint,
+        };
         let picks = shelf.show(ui, text(fields, "view") == "list", &mut self.leads[1], &mut self.items_focus);
         self.items_view_rect = picks.view_rect;
         if picks.rename_began {
@@ -1061,11 +1185,22 @@ impl ExportForScreensDialog {
         }
     }
 
+    /// Whether the Assets tab would export 3D assets alone: every checked asset is one or, with nothing checked, every
+    /// asset listed. The settings of pictures (format rows, names and sub-folders) then apply to nothing and are off.
+    fn only_3d(&self, fields: &Map<String, Value>) -> bool {
+        let doc = self.doc.as_ref().map(|s| &*s.doc).filter(|_| text(fields, "tab") == "assets");
+        doc.is_some_and(|doc| asset_export::only_3d(doc, &checked_assets(Some(doc), fields)))
+    }
+
     /// The right column: Select, Export to, Export PDFs As, the format rows and Save Preset's name; or
-    /// the Format Settings while `__settings` names a format.
+    /// the Format Settings while `__settings` names a format. The settings close when only 3D assets are left checked.
     fn options_pane(&mut self, ui: &mut Ui, fields: &mut Map<String, Value>) {
-        let wanted = text(fields, "__settings");
-        if SETTINGS.iter().any(|(id, _)| *id == wanted) {
+        let only_3d = self.only_3d(fields);
+        let off = only_3d.then(asset_export::only_3d_reason);
+        if only_3d && !text(fields, "__settings").is_empty() {
+            fields.insert("__settings".into(), json!(""));
+        }
+        if settings_shown(fields) {
             let picking = screen_formats::settings(ui, fields, &self.pdf_presets, self.drawn_colors.as_ref());
             // A second pass of the frame has no press: only a request replaces what the first pass asked for.
             if picking.is_some() {
@@ -1081,17 +1216,19 @@ impl ExportForScreensDialog {
             crate::panels::section(tl!("Select:")).show(ui, |ui, _| select_options(ui, fields, n));
         }
         let web = self.web;
-        crate::panels::section(tl!("Export to:")).show(ui, |ui, _| destination(ui, fields, web, extended));
+        crate::panels::section(tl!("Export to:")).show(ui, |ui, _| {
+            destination(ui, fields, web, extended, only_3d.then(asset_export::only_3d_names_reason));
+        });
         pdf_mode(ui, fields);
         if extended {
-            screen_extended::platform_row(ui, fields);
+            screen_extended::platform_row(ui, fields, off);
         }
         let mut menu = |ui: &mut Ui, fields: &mut Map<String, Value>| {
             if let Some(pick) = screen_formats::preset_menu_of(presets, ui, fields) {
                 picked = Some(pick);
             }
         };
-        screen_formats::rows(ui, fields, Some(&mut menu));
+        screen_formats::rows(ui, fields, Some(&mut menu), off);
         let saved = screen_formats::save_preset_row(ui, fields, &mut self.focus_preset_name);
         if let Some(pick) = picked.or(saved) {
             self.pending = Some(pick);
@@ -1125,6 +1262,10 @@ struct Shelf<'a> {
     reveal: Option<u64>,
     caption: &'a dyn Fn(usize) -> String,
     checked: &'a dyn Fn(usize) -> bool,
+    /// The mesh format of a 3D item, with items that can be 3D.
+    mesh: Option<&'a dyn Fn(usize) -> Option<&'static str>>,
+    /// What it says without items.
+    empty: Option<&'static str>,
     paint: &'a dyn Fn(usize, &ContentPainterCx, egui::Rect),
 }
 
@@ -1133,15 +1274,19 @@ impl Shelf<'_> {
     /// selected → what the user did to them. `lead` holds the selection's lead and anchor from pass to pass; its
     /// items are the checked ones.
     fn show(self, ui: &mut Ui, list: bool, lead: &mut Selection<u64>, focus: &mut Option<egui::Id>) -> Picks {
-        let Shelf { tab, items, enabled, reveal, caption, checked, paint } = self;
+        let Shelf { tab, items, enabled, reveal, caption, checked, mesh, empty, paint } = self;
+        let mesh_of = |at: usize| mesh.and_then(|mesh| mesh(at));
         let mut picks = Picks::default();
         let at = |key: &u64| items.index_of(key).unwrap_or(usize::MAX);
         let state = |at: usize| if checked(at) { ToggleState::On } else { ToggleState::Off };
         let mut selection = Selection::new((0..items.len()).filter(|at| checked(*at)).map(|at| items.key(at)).collect(), lead.lead, lead.anchor);
         let view_rect = if list {
-            let columns =
+            let mut columns =
                 vec![ColumnSpec::toggle(CHECK, Label::Empty, ToggleColumn::default()), ColumnSpec::new(NAME, Label::Empty, ColumnWidth::fill(1.0))];
-            let view = List::<u64>::new(tl!("Export for Screens"))
+            if mesh.is_some() {
+                columns.push(ColumnSpec::new(MESH, Label::Empty, ColumnWidth::Content));
+            }
+            let mut view = List::<u64>::new(tl!("Export for Screens"))
                 .id_salt(("efs-items", tab, "list"))
                 .surface(SurfaceKind::Sunken)
                 .pad(Pad::Control)
@@ -1154,13 +1299,20 @@ impl Shelf<'_> {
                 .min_rows(LIST_ROWS)
                 .max_rows(LIST_ROWS)
                 .selection(Bind::bound(&mut selection));
+            if let Some(empty) = empty {
+                view = view.empty(empty);
+            }
             let out = view.show_items(ui, items, &mut |key, icx| {
                 let at = at(key);
                 let name = caption(at);
-                ListRow::new(name.clone())
+                let row = ListRow::new(name.clone())
                     .cells(icx.cells())
                     .toggle(ToggleCell::check(CHECK, state(at), name))
-                    .thumb(ThumbSize::Medium, move |cx, rect| paint(at, cx, rect))
+                    .thumb(ThumbSize::Medium, move |cx, rect| paint(at, cx, rect));
+                match mesh_of(at) {
+                    Some(format) => row.cell(MESH, format!("3D {format}")),
+                    None => row,
+                }
             });
             for event in out.events {
                 match event {
@@ -1180,6 +1332,7 @@ impl Shelf<'_> {
                 .pad(Pad::Control)
                 .checks(true)
                 .rename(true)
+                .label_double_click_rename(true)
                 .enabled(enabled)
                 .min_rows(GRID_ITEMS)
                 .max_rows(GRID_ITEMS)
@@ -1187,9 +1340,20 @@ impl Shelf<'_> {
             if let Some(key) = reveal {
                 grid = grid.reveal(key);
             }
+            // Every tile keeps the line a 3D asset's format takes, so the tiles stay the same height.
+            if mesh.is_some() {
+                grid = grid.detail_line();
+            }
+            if let Some(empty) = empty {
+                grid = grid.empty(empty);
+            }
             let out = grid.show_items(ui, items, &mut |key, _| {
                 let at = at(key);
-                Tile::new(caption(at)).check(state(at)).thumb(ThumbAspect::SQUARE, move |cx, rect| paint(at, cx, rect))
+                let tile = Tile::new(caption(at)).check(state(at)).thumb(ThumbAspect::SQUARE, move |cx, rect| paint(at, cx, rect));
+                match mesh_of(at) {
+                    Some(format) => tile.badge(asset_export::badge_3d()).detail(format),
+                    None => tile,
+                }
             });
             for event in out.response.events {
                 match event {
@@ -1246,8 +1410,8 @@ fn select_options(ui: &mut Ui, fields: &mut Map<String, Value>, n: usize) {
                 range = typed.value().filter(|r| **r != shown).cloned();
             });
             Row::new().show(ui, |ui, _| {
-                check(ui, fields, "includeBleed", tl!("Include Bleed"));
-                check(ui, fields, "includeArtboardFill", tl!("Include Artboard Fill"));
+                check(ui, fields, "includeBleed", tl!("Include Bleed"), None);
+                check(ui, fields, "includeArtboardFill", tl!("Include Artboard Fill"), None);
             });
             Radio::new("full".to_string()).label(tl!("Full Document")).show(ui);
         });
@@ -1267,10 +1431,10 @@ fn select_options(ui: &mut Ui, fields: &mut Map<String, Value>, n: usize) {
     }
 }
 
-/// A check box over flag `key`.
-fn check(ui: &mut Ui, fields: &mut Map<String, Value>, key: &str, label: &'static str) {
+/// A check box over flag `key`, disabled for the reason in `off`.
+fn check(ui: &mut Ui, fields: &mut Map<String, Value>, key: &str, label: &'static str, off: Option<&'static str>) {
     let mut on = flag(fields, key);
-    Checkbox::new(Bind::bound(&mut on)).label(label).show(ui);
+    screen_formats::off_for(Checkbox::new(Bind::bound(&mut on)).label(label), off).show(ui);
     if on != flag(fields, key) {
         fields.insert(key.into(), json!(on));
     }
@@ -1278,8 +1442,9 @@ fn check(ui: &mut Ui, fields: &mut Map<String, Value>, key: &str, label: &'stati
 
 /// Export to: the folder (typed or picked), Open Location after Export, and Create Sub-folders,
 /// a folder per scale or per format; the web downloads instead. With the `extended` options, the
-/// Folders list of every folder mode takes the place of Create Sub-folders.
-fn destination(ui: &mut Ui, fields: &mut Map<String, Value>, web: bool, extended: bool) {
+/// Folders list of every folder mode takes the place of Create Sub-folders. With `off` the sub-folder
+/// controls are disabled for that reason.
+fn destination(ui: &mut Ui, fields: &mut Map<String, Value>, web: bool, extended: bool, off: Option<&'static str>) {
     if web {
         Text::new(tl!("Your browser downloads the files (several as one .zip).")).shade(Shade::Muted).show(ui);
     } else {
@@ -1291,26 +1456,35 @@ fn destination(ui: &mut Ui, fields: &mut Map<String, Value>, web: bool, extended
         if folder != text(fields, "folder") {
             fields.insert("folder".into(), json!(folder));
         }
-        check(ui, fields, "openLocation", tl!("Open Location after Export"));
+        check(ui, fields, "openLocation", tl!("Open Location after Export"), None);
     }
     if extended {
-        screen_extended::folders_row(ui, fields);
+        screen_extended::folders_row(ui, fields, off);
         return;
     }
     let before = (flag(fields, "subfolders"), text(fields, "subfolderBy").to_string());
-    check(ui, fields, "subfolders", tl!("Create Sub-folders"));
-    let mut by = if before.1 == "format" { "format" } else { "scale" }.to_string();
-    RadioGroup::new(tl!("Create Sub-folders"), Bind::bound(&mut by)).enabled(flag(fields, "subfolders")).show(ui, |ui, _| {
+    check(ui, fields, "subfolders", tl!("Create Sub-folders"), off);
+    // The item folders of More Options are neither Scale nor Format: neither is selected, and a click on either one
+    // replaces them.
+    let shown = match folders(fields) {
+        "item" | "itemFormat" => "",
+        _ if before.1 == "format" => "format",
+        _ => "scale",
+    };
+    let mut by = shown.to_string();
+    let choice = RadioGroup::new(tl!("Create Sub-folders"), Bind::bound(&mut by)).enabled(flag(fields, "subfolders"));
+    screen_formats::off_for(choice, off).show(ui, |ui, _| {
         Row::new().show(ui, |ui, _| {
             Radio::new("scale".to_string()).label(tl!("Scale")).show(ui);
             Radio::new("format".to_string()).label(tl!("Format")).show(ui);
         });
     });
-    if by != before.1 {
+    let picked = by != shown;
+    if by != before.1 && !by.is_empty() {
         fields.insert("subfolderBy".into(), json!(by));
     }
     // A change to the sub-folder controls replaces an applied preset's item folders.
-    if (flag(fields, "subfolders"), text(fields, "subfolderBy")) != (before.0, before.1.as_str()) {
+    if picked || flag(fields, "subfolders") != before.0 {
         fields.remove("__itemFolders");
     }
 }
@@ -1383,6 +1557,8 @@ impl StackDialog for ExportForScreensDialog {
         Some(Value::Object(fields))
     }
 
+    super::batch::sets_all_or_none!(fields);
+
     /// For `ui.dialog.set`: `exportPreset` applies the preset it names as the ☰ menu does, and an
     /// unknown name leaves the dialog as it was; `subfolders` and `subfolderBy` end an applied
     /// preset's item folders.
@@ -1445,12 +1621,33 @@ impl StackDialog for ExportForScreensDialog {
                 Stack::new().least_width(LeastWidth::DockColumn).show(ui, |ui, _| self.options_pane(ui, fields));
             });
             let picked = picked(doc.as_deref(), fields);
-            let files = self.file_count();
+            let files = self.file_count() + self.mesh_files;
             let status = crate::i18n::fmt(
                 tl!("Selected: {n}, Total number of files to export: {m}"),
                 &[("n", &picked.to_string()), ("m", &files.to_string())],
             );
-            Text::new(status).shade(Shade::Muted).show(ui);
+            Row::new().wrap(true).show(ui, |ui, _| {
+                let more = ToggleButton::new(tl!("More Options"), Bind::given(self.extended))
+                    .icon(IconId::new("chevron_down"))
+                    .on_icon(IconId::new("chevron_up"))
+                    .tooltip(crate::prefs_dialog::moved::description("exportForScreensExtended"))
+                    // The options it opens are not on the page of Format Settings.
+                    .enabled(!settings_shown(fields))
+                    .show(ui);
+                // A second pass of the frame has no press: only a press replaces what the first pass asked for.
+                if let Some(&on) = more.value() {
+                    ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique(EXTENDED_PICKED), on));
+                }
+                Text::new(status.clone()).shade(Shade::Muted).show(ui);
+            });
+            let in_use = if self.extended { None } else { screen_extended::choices_in_use(fields) };
+            if let Some(line) = &in_use {
+                if self.in_use != in_use {
+                    announce(ui.ctx(), line.clone(), Politeness::Polite);
+                }
+                Text::new(line.clone()).shade(Shade::Muted).show(ui);
+            }
+            self.in_use = in_use;
             selection_params(doc.as_deref(), fields).is_ok()
         });
         self.fields = fields;
@@ -1475,6 +1672,13 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
     let key = app.session.active().map(|st| (st.uid, st.revision, vectorcraft_render::effects::stroke::trim_key()));
     let contents = app.session.active().map(|st| (st.uid, st.reverts));
     let pdf_presets = pdf::presets(&app.session);
+    // Set before the dialog reads the preference below, so the options show in the next pass.
+    if let Some(on) = ctx.data_mut(|data| data.remove_temp::<bool>(egui::Id::unique(EXTENDED_PICKED))) {
+        if let Err(e) = crate::prefs_dialog::moved::set(app, "exportForScreensExtended", on) {
+            app.status(e);
+        }
+        ctx.request_repaint();
+    }
     let saved = &app.session.prefs.screen_export_presets;
     let extended = app.session.prefs.export_for_screens_extended;
     let Some((shown, shown_contents, pending, rename, filed)) = dialogs.with(|host| {
@@ -1525,7 +1729,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
     if let Some(fields) = filed {
         // OK validated its selection against the loaded contents shown before refreshing.
         let answer = if shown_contents == contents {
-            params(app, &fields).and_then(|p| io::export_for_screens(app, p)).map(drop).map_err(Label::from)
+            export(app, &fields).map_err(Label::from)
         } else {
             Err(Label::from(tl!("The active document changed. Review the export selection and try again.")))
         };
@@ -1534,6 +1738,20 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
                 d.held.answer(answer);
             }
         });
+    }
+}
+
+/// The Artboards and Assets tabs; a pick writes `tab`. The strip takes the keyboard focus when `take_focus`.
+pub(super) fn item_tabs(ui: &mut Ui, fields: &mut Map<String, Value>, take_focus: bool) {
+    let shown = TABS.iter().position(|k| *k == text(fields, "tab")).unwrap_or(0);
+    let titles = Items::new(vec![(0, tl!("Artboards").to_string()), (1, tl!("Assets").to_string())]);
+    let mut strip = TabStrip::new(tl!("Export for Screens")).id_salt("efs-tabs").kind(TabKind::Text).shown(shown).natural_height(true);
+    if take_focus {
+        strip = strip.request_focus(FocusRequest::Take);
+    }
+    let out = strip.show_items(ui, &titles, &mut |k, _| Tab::new(titles.name(*k)).id_salt(("efs-tab", *k)));
+    if let Some(k) = crate::tab_picks::picked_tab(out, Some(&shown)).and_then(|k| TABS.get(k)) {
+        fields.insert("tab".into(), json!(k));
     }
 }
 

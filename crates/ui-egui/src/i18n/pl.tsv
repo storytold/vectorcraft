@@ -3021,9 +3021,9 @@ digits	Malayalam	Malajalam
 	Auto-Rotate (turn the paper to each artboard)	Automatyczny obrót (obróć papier do każdego obszaru kompozycji)
 	Automatic flatness	Automatyczna płaskość
 	Can't print these settings: see the Summary	Nie można drukować z tymi ustawieniami: zobacz Podsumowanie
-	CMYK colours print with their own values; off, they go through the colour settings too.	Kolory CMYK drukują się z własnymi wartościami; po wyłączeniu również przechodzą przez ustawienia kolorów.
+	CMYK colors print with their own values; off, they go through the color settings too.	Kolory CMYK drukują się z własnymi wartościami; po wyłączeniu również przechodzą przez ustawienia kolorów.
 	Collate	Sortuj
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	Kolory kompozytowe są do niego konwertowane; rozbarwienia korzystają z niego, gdy jest profilem CMYK.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	Kolory kompozytowe są do niego konwertowane; rozbarwienia korzystają z niego, gdy jest profilem CMYK.
 	Convert All Spot Colors to Process	Konwertuj wszystkie kolory dodatkowe na triadowe
 	Convert {name} to process	Konwertuj {name} na kolor triadowy
 	Keep {name} as spot	Zachowaj {name} jako kolor dodatkowy
@@ -3038,7 +3038,7 @@ digits	Malayalam	Malajalam
 	Flatness:	Płaskość:
 	Frequencies and angles are the output device's to apply.	Liniatury i kąty stosuje urządzenie wyjściowe.
 	General › Placement › X	Ogólne › Położenie › X
-	How colours outside the press's gamut are separated.	Sposób rozbarwiania kolorów spoza gamutu maszyny drukarskiej.
+	How colors outside the press's gamut are separated.	Sposób rozbarwiania kolorów spoza gamutu maszyny drukarskiej.
 	Ignore Artboards (all the art as one page)	Ignoruj obszary kompozycji (cała kompozycja jako jedna strona)
 	Image:	Obraz:
 	Marks and Bleed	Znaczniki i spad
@@ -4440,6 +4440,186 @@ effect	Points	Punkty
 	Difference	Różnica
 	Flatten Transparency	Spłaszcz przezroczystość
 	Fonts	Czcionki
+# Fonts panel (draft translations; native review welcome).
+	Apply {style}	Zastosuj {style}
+	Available to all apps	Dostępne we wszystkich aplikacjach
+	Cancel the download	Anuluj pobieranie
+	Cancel the download of {style}	Anuluj pobieranie stylu {style}
+	Couldn't save where this family should be available: {error}	Nie udało się zapisać, gdzie ta rodzina ma być dostępna: {error}
+	Left in your system's fonts folder because the copies changed: {files}	Pozostawiono w systemowym folderze czcionek, ponieważ kopie zostały zmienione: {files}
+	Couldn't copy to your system's fonts folder: {error}	Nie udało się skopiować do systemowego folderu czcionek: {error}
+	Not copied to your system's fonts folder: {file} is in the way	Nie skopiowano do systemowego folderu czcionek: istnieje już plik {file}
+	Not copied to your system's fonts folder: {file} already has the font name {name}	Nie skopiowano do systemowego folderu czcionek: plik {file} zawiera już czcionkę o nazwie {name}
+	Couldn't download	Nie udało się pobrać
+	Couldn't install	Nie udało się zainstalować
+	Couldn't remove	Nie udało się usunąć
+	Couldn't update system fonts	Nie udało się zaktualizować czcionek systemowych
+	Designed by {designer}	Projekt: {designer}
+	Downloading	Pobieranie
+	Install All	Instaluj wszystkie
+	Install for All Apps	Instaluj dla wszystkich aplikacji
+	More Install All options	Więcej opcji polecenia Instaluj wszystkie
+	Install for Craft Apps Only	Instaluj tylko dla aplikacji Craft
+	Install {style}	Instaluj {style}
+	Installed on this system	Zainstalowana w tym systemie
+	Installing	Instalowanie
+	Keep in Craft apps only	Zachowaj tylko w aplikacjach Craft
+	Kept in Craft apps only	Tylko w aplikacjach Craft
+	Languages · {n}	Języki · {n}
+	{list} and {n} more	{list} i jeszcze {n}
+	License	Licencja
+	License text	Tekst licencji
+	Loading…	Wczytywanie…
+	Make available to all apps	Udostępnij wszystkim aplikacjom
+	No styles	Brak stylów
+	Not curated	Niezweryfikowane
+	This family comes from a source you added ({url}). Craft doesn't review its fonts or their licenses.	Ta rodzina pochodzi z dodanego przez Ciebie źródła ({url}). Craft nie sprawdza jego czcionek ani ich licencji.
+	Select a font to see its styles.	Zaznacz czcionkę, aby zobaczyć jej style.
+	Notice	Informacja prawna
+	Only in Craft apps: {reason}	Tylko w aplikacjach Craft: {reason}
+	Preview downloads this font ({size}) for this session without installing it.	Podgląd pobiera tę czcionkę ({size}) na czas tej sesji, bez instalowania.
+	{what} {percent}	{what} {percent}
+	{what}…	{what}…
+	Remove All	Usuń wszystkie
+	Remove {style}	Usuń {style}
+	Removing	Usuwanie
+	Retry	Ponów próbę
+	Show License Text	Pokaż tekst licencji
+	Show Notice	Pokaż informację prawną
+@plural	{n} style|{n} styles	{n} styl|{n} style|{n} stylów
+	{styles}, {size}	{styles}, {size}
+@plural	{n} style installed|{n} styles installed	Zainstalowano {n} styl|Zainstalowano {n} style|Zainstalowano {n} stylów
+	Some styles haven't been copied to your system's fonts folder yet	Niektórych stylów nie skopiowano jeszcze do systemowego folderu czcionek
+	System fonts are removed with your system's own font tools.	Czcionki systemowe usuwa się za pomocą narzędzi do czcionek dostępnych w systemie.
+	Remove it with your system's font tools	Usuń ją za pomocą systemowych narzędzi do czcionek
+	Updating system fonts	Aktualizowanie czcionek systemowych
+	Upstream: {url}	Projekt źródłowy: {url}
+	Couldn't remove copies from your system's fonts folder: {error}	Nie udało się usunąć kopii z systemowego folderu czcionek: {error}
+	Preview of {family} unavailable	Podgląd rodziny {family} jest niedostępny
+	Unavailable	Niedostępny
+	Add a source	Dodaj źródło
+	A source you add isn't reviewed: add only indexes you trust. Every font is still checked against its index before it is used.	Dodawane źródła nie są weryfikowane: dodawaj tylko indeksy, którym ufasz. Każda czcionka i tak jest przed użyciem sprawdzana z indeksem.
+	Added. It downloads once downloads are allowed.	Dodano. Źródło zostanie pobrane, gdy zezwolisz na pobieranie.
+	Allow downloads to update	Aby zaktualizować, zezwól na pobieranie
+	Changed since added	Zmienione od dodania
+	The index at this address isn't the one first downloaded from it. Check the source before installing from it.	Indeks pod tym adresem różni się od pobranego stąd za pierwszym razem. Sprawdź źródło, zanim coś z niego zainstalujesz.
+	The source couldn't be added: {error}	Nie udało się dodać źródła: {error}
+	The source couldn't be removed: {error}	Nie udało się usunąć źródła: {error}
+	Downloading the sources…	Pobieranie źródeł…
+@plural	{n} family|{n} families	{n} rodzina|{n} rodziny|{n} rodzin
+	Index address	Adres indeksu
+	Font list from {date}	Lista czcionek z dnia {date}
+	Remove {source}	Usuń {source}
+	Font sources	Źródła czcionek
+	Update sources	Aktualizuj źródła
+	All categories	Wszystkie kategorie
+	All sources	Wszystkie źródła
+	Allow Downloads	Zezwól na pobieranie
+	Allow font downloads	Zezwalaj na pobieranie czcionek
+	Alphabet	Alfabet
+	Answer the question about downloads first.	Najpierw odpowiedz na pytanie o pobieranie.
+	Any language	Dowolny język
+	Any script	Dowolne pismo
+	Apply {family}	Zastosuj {family}
+	Cancel the download of {family}	Anuluj pobieranie rodziny {family}
+	Families	Rodziny czcionek
+	Clear Filters	Wyczyść filtry
+	Clear Search	Wyczyść wyszukiwanie
+	Keep fonts in Craft apps only	Przechowuj czcionki tylko w aplikacjach Craft
+	Off: Install also copies fonts to your system's fonts folder, for all apps. Fonts already installed keep their own setting.	Wyłączone: przycisk Instaluj kopiuje czcionki także do systemowego folderu czcionek, dla wszystkich aplikacji. Czcionki już zainstalowane zachowują własne ustawienie.
+	From each font's source, only when you install or preview a font.	Ze źródła danej czcionki i tylko wtedy, gdy ją instalujesz lub wyświetlasz jej podgląd.
+	Downloads are off	Pobieranie jest wyłączone
+	Fonts that aren't installed show a sample once you preview them. Nothing is downloaded until you allow it.	Próbka niezainstalowanej czcionki pojawia się dopiero po wyświetleniu jej podglądu. Nic nie zostanie pobrane, dopóki na to nie zezwolisz.
+	{what}: {error}	{what}: {error}
+	Filters are narrowing the list. Clear them to search every font.	Filtry zawężają listę. Wyczyść je, aby przeszukać wszystkie czcionki.
+@plural	Filters: {n} on|Filters: {n} on	Filtry: {n} włączony|Filtry: {n} włączone|Filtry: {n} włączonych
+	Hide installed fonts	Ukryj zainstalowane czcionki
+	The font indexes can't be read: {error}	Nie można odczytać indeksów czcionek: {error}
+	Install {family}	Instaluj {family}
+	Fonts you install from Browse go here, for every Craft app.	Tu trafiają czcionki instalowane z karty Przeglądaj, dostępne dla każdej aplikacji Craft.
+	Installed from {source}	Zainstalowana ze źródła {source}
+	The {source} family of this name is installed. Install offers to replace it.	Zainstalowana jest rodzina o tej nazwie ze źródła {source}. Przycisk Instaluj zaproponuje jej zastąpienie.
+	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	Wszystkie aplikacje Craft używają czcionek z magazynu czcionek. Czcionki systemowe dodaje się i usuwa za pomocą narzędzi do czcionek dostępnych w systemie.
+	Nothing is installed until you allow downloads.	Nic nie zostanie zainstalowane, dopóki nie zezwolisz na pobieranie.
+	Can't open the font list	Nie można otworzyć listy czcionek
+	The list on this computer is damaged. Your installed fonts still work.	Lista na tym komputerze jest uszkodzona. Zainstalowane czcionki nadal działają.
+	A newer font list couldn't be used in full, so the list in use stays.	Nowszej listy czcionek nie dało się użyć w całości, więc pozostaje dotychczasowa.
+	A newer font list needs an app update.	Nowsza lista czcionek wymaga aktualizacji aplikacji.
+	A newer font list failed its check, so it wasn't used.	Nowsza lista czcionek nie przeszła kontroli, więc nie została użyta.
+	The font list offered is older than the one in use, so it wasn't used.	Oferowana lista czcionek jest starsza niż używana, więc nie została użyta.
+	Couldn't check for a newer font list. Showing the built-in list.	Nie udało się sprawdzić, czy jest nowsza lista czcionek. Wyświetlana jest lista wbudowana.
+	Couldn't check for a newer font list. Showing the list from {date}.	Nie udało się sprawdzić, czy jest nowsza lista czcionek. Wyświetlana jest lista z dnia {date}.
+	Loading fonts…	Wczytywanie czcionek…
+	Looking for installed fonts…	Wyszukiwanie zainstalowanych czcionek…
+	More options for {family}	Więcej opcji rodziny {family}
+	{shown} of {total} families	Rodziny: {shown} z {total}
+	No installed fonts match	Brak pasujących zainstalowanych czcionek
+	No fonts match	Brak pasujących czcionek
+	No fonts match “{text}”	Brak czcionek pasujących do „{text}”
+	This family comes from a source you added. Craft doesn't review it.	Ta rodzina pochodzi z dodanego przez Ciebie źródła. Craft jej nie sprawdza.
+	You're offline	Jesteś offline
+	Samples load when you reconnect.	Próbki wczytają się po ponownym połączeniu.
+	Font previews are unavailable	Podglądy czcionek są niedostępne
+	Can't reach the preview server {server}: {error}. Check the address in Settings → Advanced.	Brak połączenia z serwerem podglądów {server}: {error}. Sprawdź adres w sekcji Ustawienia → Zaawansowany.
+	{what} {percent} %	{what} {percent} %
+	{what}, {percent}% of {size}	{what}, {percent}% z {size}
+	Remove…	Usuń…
+	Try {family} again	Ponów próbę dla {family}
+	Same name installed	Zainstalowano czcionkę o tej nazwie
+	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Tę nazwę ma czcionka zainstalowana poza magazynem czcionek. Aby zainstalować tę czcionkę, usuń tamtą za pomocą systemowych narzędzi do czcionek.
+	Sample Text	Przykładowy tekst
+@id	fontsBrowse.script	Pismo
+	Browse	Przeglądaj
+	Category	Kategoria
+	Install	Instaluj
+	Installed	Zainstalowana
+@id	fontsBrowse.tabInstalled	Zainstalowane
+	Source	Źródło
+	Sample	Próbka
+@id	fontsPanel.display	Tytułowe
+@id	fontPicker.scriptFilter	Pismo
+@id	fontPicker.classScript	Pisane
+	Search fonts	Szukaj czcionek
+	Search installed fonts	Szukaj zainstalowanych czcionek
+	Selected text	Zaznaczony tekst
+	Sentence	Zdanie
+	Show Details	Pokaż szczegóły
+	Show Installed	Pokaż zainstalowane
+	{source}: {error}	{source}: {error}
+@plural	{n} font source couldn't be loaded|{n} font sources couldn't be loaded	Nie udało się wczytać {n} źródła czcionek|Nie udało się wczytać {n} źródeł czcionek|Nie udało się wczytać {n} źródeł czcionek
+	Try Again	Spróbuj ponownie
+	Try another name.	Spróbuj innej nazwy.
+	Your text	Twój tekst
+	{family} is {size} from {source}. Your answer applies to every ArtCraft app.	Rodzina {family} ma rozmiar {size} i pochodzi ze źródła {source}. Twoja odpowiedź dotyczy wszystkich aplikacji ArtCraft.
+	{family} is {size} from {host}, the server of {source}, a source you added. Your answer applies to every ArtCraft app.	Rodzina {family} ma rozmiar {size} i pochodzi z {host}, serwera dodanego przez Ciebie źródła {source}. Twoja odpowiedź dotyczy wszystkich aplikacji ArtCraft.
+	Allow font downloads?	Zezwolić na pobieranie czcionek?
+	Downloads stay allowed until you turn them off.	Pobieranie pozostanie dozwolone, dopóki go nie wyłączysz.
+	Craft Font Manager downloads {family} ({size}) from {source}, and checks every file before using it.	Craft Font Manager pobiera rodzinę {family} ({size}) ze źródła {source} i sprawdza każdy plik przed użyciem.
+	Craft Font Manager downloads {family} ({size}) from {host}, the server of {source}, a source you added, and checks every file before using it.	Craft Font Manager pobiera rodzinę {family} ({size}) z {host}, serwera dodanego przez Ciebie źródła {source}, i sprawdza każdy plik przed użyciem.
+	Download from {source}?	Pobrać ze źródła {source}?
+	The Craft apps only setting couldn't be applied: {error}	Nie udało się zastosować ustawienia „tylko w aplikacjach Craft”: {error}
+	Download canceled.	Anulowano pobieranie.
+	{family} is installed.	Rodzina {family} jest zainstalowana.
+	Font store	Magazyn czcionek
+	Handwriting	Odręczne
+	Monospace	O stałej szerokości
+	There are no font files to remove.	Brak plików czcionek do usunięcia.
+	Not Now	Nie teraz
+	Only you can make this change, with your own click or key press. An automation client can't.	Tę zmianę możesz wprowadzić tylko osobiście, własnym kliknięciem lub naciśnięciem klawisza. Klient automatyzacji nie może tego zrobić.
+	{family} couldn't be removed: {error}	Nie udało się usunąć rodziny {family}: {error}
+	Craft apps stop using this font. Documents that use it show another font in its place.	Aplikacje Craft przestaną używać tej czcionki. W dokumentach, które z niej korzystają, zamiast niej pojawi się inna czcionka.
+	Remove {family}?	Usunąć {family}?
+	{family} is already installed from {installed}. Replace it with the {source} version?	Rodzina {family} jest już zainstalowana ze źródła {installed}. Zastąpić ją wersją ze źródła {source}?
+	Replace {family}?	Zastąpić {family}?
+	{family} from {installed} is being installed. When that is done, you can replace it with the {source} version.	Trwa instalowanie rodziny {family} ze źródła {installed}. Po zakończeniu możesz zastąpić ją wersją ze źródła {source}.
+	A font from {installed} is being removed. Try again when that finishes.	Trwa usuwanie czcionki ze źródła {installed}. Spróbuj ponownie po zakończeniu.
+	A font installed outside the font store already has the name of {family} or of one of its styles, and the font store can't replace it. To install the {source} version, first remove that font with your system's font tools.	Czcionka zainstalowana poza magazynem czcionek ma już nazwę rodziny {family} lub jednego z jej stylów, a magazyn czcionek nie może jej zastąpić. Aby zainstalować wersję ze źródła {source}, najpierw usuń tamtą czcionkę za pomocą systemowych narzędzi do czcionek.
+	{family} can't be installed	Nie można zainstalować rodziny {family}
+	Sans serif	Bezszeryfowe
+	Serif	Szeryfowe
+	The download setting couldn't be saved: {error}	Nie udało się zapisać ustawienia pobierania: {error}
+	The fonts for {families} couldn't be updated in your system's fonts folder. Open a family to see why.	Nie udało się zaktualizować w systemowym folderze czcionek tych rodzin: {families}. Otwórz rodzinę, aby poznać przyczynę.
+	Your system's fonts folder couldn't be updated: {error}	Nie udało się zaktualizować systemowego folderu czcionek: {error}
 	Off	Wył.
 	above	powyżej
 	Square	Kwadrat
@@ -4611,7 +4791,7 @@ effect	Regular	Normalny
 	System	System
 	  — substituted by {style}	  — zastąpiona przez {style}
 	  — {n} characters from another font	  — znaki z innej czcionki: {n}
-	All Scripts	Wszystkie skrypty
+	All Scripts	Wszystkie pisma
 	Any Kind	Dowolny rodzaj
 	Font Technology	Technologia czcionek
 font-technology	Variable	Zmienne

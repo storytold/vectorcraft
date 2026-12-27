@@ -10,19 +10,7 @@ use vectorcraft_text::FontDb;
 
 use super::*;
 
-/// The Type tool editing `text` in a new document.
-fn editing(text: &str, vertical: bool) -> (VectorcraftApp, Value) {
-    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
-    app.session.select_tool("type", Default::default()).unwrap();
-    let id = app.run("text.create", json!({"x": 120, "y": 80, "text": text, "vertical": vertical})).unwrap()["id"].clone();
-    app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
-    (app, id)
-}
-
-fn select(app: &mut VectorcraftApp, start: usize, end: usize) {
-    app.session.set_tool_option("select", &json!({"start": start, "end": end}));
-}
+include!("../../tests/support/canvas/alternates_bar/tests.rs");
 
 const SCREEN: Rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(800.0, 600.0));
 
@@ -137,7 +125,28 @@ fn a_letter_of_a_joined_word_keeps_the_word_joined() {
     assert_eq!(glyph_ids(&app, &id), [g('B'), g('x'), g('M')], "the neighbors keep their initial and final forms");
     let NodeKind::Text(text) = &app.session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().kind else { panic!("text") };
     assert_eq!(text.plain_text(), "\u{628}\u{62A}\u{646}");
+    assert_eq!(text.runs.len(), 3, "the letter with the feature has a run of its own");
     assert!(text.runs.iter().all(|r| r.style.glyph_alternate.is_none()), "a feature draws it, not a glyph choice");
+}
+
+/// The row offers a ligature on its first character, and a pick draws both characters with it as one undo step. The row then
+/// offers the separate glyph, which takes the ligature apart.
+#[test]
+fn the_row_offers_a_ligature_and_takes_it_apart() {
+    use vectorcraft_text::test_fonts::{SUBSTITUTIONS_IN_TEXT_FAMILY, source_sans_gid, substitutions_in_text_font};
+    FontDb::global().add_font(substitutions_in_text_font().expect("the test font builds"));
+    let g = |c| u32::from(source_sans_gid(c).expect("a glyph"));
+    let (mut app, id) = editing("fia", false);
+    app.run("text.setRangeStyle", json!({"id": id, "font": SUBSTITUTIONS_IN_TEXT_FAMILY})).unwrap();
+    select(&mut app, 0, 1);
+    let undo = undo_steps(&app);
+    for (step, offer, drawn) in [(1, 'W', vec![g('W'), g('a')]), (2, 'f', vec![g('f'), g('i'), g('a')])] {
+        assert_eq!(offered(&mut app), Some((vec![g(offer)], false)));
+        let found = glyphs::on_canvas(&mut app).expect("offered");
+        found.pick(&mut app, 0);
+        assert_eq!(undo_steps(&app), undo + step, "status: {}", app.ui.status);
+        assert_eq!(glyph_ids(&app, &id), drawn);
+    }
 }
 
 /// [`side`]: under horizontal type, over it when the task bar lies under the character's column; on the physical right of
@@ -158,34 +167,4 @@ fn the_row_is_placed_on_the_side_that_has_room() {
     let on_right = Rect::from_min_max(pos2(220.0, 90.0), pos2(400.0, 140.0));
     assert_eq!(side(sel, true, Some(on_right), Direction::Ltr), left_of_sel, "the task bar is on the right: the left");
     assert_eq!(side(sel, true, Some(on_right), Direction::Rtl), right_of_sel, "mirrored under RTL");
-}
-
-#[test]
-fn vertical_character_alternates_stay_clear_of_a_wide_pinned_task_bar() {
-    use crate::tests::taskbar::{BAR, on_canvas};
-    use craft::ui::canvas_controls::TaskBarPlace;
-    use vectorcraft_text::test_fonts::{alternates_family, alternates_font};
-
-    crate::i18n::set_current(crate::i18n::Lang::EN);
-    FontDb::global().add_font(alternates_font(true).expect("the test font builds"));
-    let (mut app, id) = editing("xay", true);
-    app.run("text.setRangeStyle", json!({"id": id, "font": alternates_family(true)})).unwrap();
-    select(&mut app, 1, 2);
-    app.ui.task_bar = true;
-    let key = (app.session.active().unwrap().uid, false);
-    app.ui.task_bar_place.set(key, TaskBarPlace::new(true, Some([0.0, 0.0])));
-
-    on_canvas(&mut app, |rig| {
-        let bar_at_origin = rig.target(BAR).expect("the Contextual Task Bar shows").rect;
-        let alternates = rig.target("Character Alternates").expect("the selected vertical letter has alternates").rect;
-        let overlap = (bar_at_origin.width() / 8.0).min(alternates.width() / 2.0);
-        let desired = pos2(alternates.left() + overlap - bar_at_origin.width(), alternates.top());
-        let offset = desired - bar_at_origin.min;
-        rig.app().ui.task_bar_place.set(key, TaskBarPlace::new(true, Some(offset.into())));
-
-        let bar = rig.target(BAR).expect("the pinned task bar still shows").rect;
-        assert!(bar.intersects(alternates), "the pinned task bar reaches where the alternates were: {bar:?} and {alternates:?}");
-        let moved = rig.target("Character Alternates").expect("the alternate glyphs stay visible").rect;
-        assert!(!bar.intersects(moved), "the row stays clear of the pinned task bar: {moved:?} and {bar:?}");
-    });
 }

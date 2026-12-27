@@ -9,7 +9,7 @@ use vectorcraft_doc::{Effect, Node};
 use vectorcraft_render::effects;
 
 use super::super::appearance::{edit_targets, index_param, item_target};
-use super::super::brushsym::{normalize, selection_art, store_symbol};
+use super::super::brushsym::{normalize, selection_art, store_symbol, unreferenced_symbol_name};
 use super::super::{CommandSpec, EngineError, NodeId, Result, Session, bad, cmd, has_doc, has_selection, str_param};
 use super::{effect_targets, ids_json};
 
@@ -20,7 +20,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Add as Single Graphic",
             [],
             None,
-            "{name?: string (default Graphic; made unique), ids?|id?} keep the selection's art (several objects in their stacking order, whatever the order ids list them in; an id that names no object is an error) as a new document symbol, listed among the 3D and Materials panel's Graphics; the selection stays as it is → {name}",
+            "{name?: string (made unique among the symbols; default Graphic, or the first Graphic N, N from 2, that no symbol has and no 3D effect (a type path's or a graphic style's included), instance or inline graphic in the document, symbols' art included, still names), ids?|id?} keep the selection's art (several objects in their stacking order, whatever the order ids list them in; an id that names no object is an error) as a new document symbol, listed among the 3D and Materials panel's Graphics; the selection stays as it is → {name}",
             has_selection,
             add_graphic
         ),
@@ -58,7 +58,11 @@ fn add_graphic(s: &mut Session, p: &Value) -> Result<Value> {
     let mut art = selection_art(s, p, C)?.ok_or_else(|| EngineError::Other("nothing selected".into()))?;
     crate::cmd::threads::keep_shown_text(&s.doc()?.doc, &mut art);
     let (art, size, _) = normalize(art)?;
-    let name = s.doc()?.doc.unique_symbol_name(str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Graphic"));
+    let d = &s.doc()?.doc;
+    let name = match str_param(p, "name").map(str::trim) {
+        Some(name) => d.unique_symbol_name(name),
+        None => unreferenced_symbol_name(d, "Graphic"),
+    };
     s.edit("Add as Single Graphic", |d, _| {
         store_symbol(d, &art, &name, size);
         Ok(())
@@ -115,6 +119,7 @@ fn map_graphic(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "select an object with a 3D effect"));
     }
     let mut edits = Vec::with_capacity(targets.len());
+    let within = effects::three_d_document(d, targets.iter().filter_map(|(id, ..)| d.node(*id)));
     for &(id, item, index) in &targets {
         let n = d.node(id).ok_or(EngineError::NoNode(id))?;
         let Some(effect) = n.appearance.effects_at(item).and_then(|fx| fx.get(index)).filter(|e| effects::is_three_d(&e.id)) else {
@@ -149,16 +154,16 @@ fn map_graphic(s: &mut Session, p: &Value) -> Result<Value> {
             // A graphic on the side starts fitting inside the side unrolled about x = 0, short of
             // its cut; one on a cap inside the object's bounds.
             let fit = if side {
-                effects::graphic_side_size(Some(d), n, item, index).map(|(w, h)| effects::graphic_fitting_scale(w, h, art))
+                effects::graphic_side_size(Some(&within), n, item, index).map(|(w, h)| effects::graphic_fitting_scale(w, h, art))
             } else {
-                effects::graphic_frame_at(Some(d), n, item, index).map(|frame| frame.fitting_scale(art))
+                effects::graphic_frame_at(Some(&within), n, item, index).map(|frame| frame.fitting_scale(art))
             };
             if let Some(fit) = fit {
                 graphic.scale = fit;
             }
         }
         let params = effects::with_graphic(&effects::merged_params(&effect.id, &effect.params), &graphic);
-        effects::validate_three_d_at_in(Some(d), n, &effect.id, &params, (item, index)).map_err(|e| bad(C, e))?;
+        effects::validate_three_d_at_in(Some(&within), n, &effect.id, &params, (item, index)).map_err(|e| bad(C, e))?;
         edits.push((id, item, index, graphic));
     }
     let first = edits.first().map(|(.., g)| g.to_value());
@@ -246,6 +251,7 @@ fn map_art(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "select an object with a 3D effect"));
     }
     let mut edits = Vec::with_capacity(targets.len());
+    let within = effects::three_d_document(d, targets.iter().filter_map(|(id, ..)| d.node(*id)));
     for &(id, item, index) in &targets {
         let n = d.node(id).ok_or(EngineError::NoNode(id))?;
         let Some(effect) = n.appearance.effects_at(item).and_then(|fx| fx.get(index)).filter(|e| effects::is_three_d(&e.id)) else {
@@ -261,10 +267,10 @@ fn map_art(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let Some(surface) = surface {
             // Art that can't be built has no surfaces: the effect's own check says why.
-            let surfaces = match effects::map_surfaces_at(Some(d), n, item, index) {
+            let surfaces = match effects::map_surfaces_at(Some(&within), n, item, index) {
                 Some(surfaces) => surfaces,
                 None => {
-                    effects::validate_three_d_at_in(Some(d), n, &effect.id, &merged, (item, index)).map_err(|e| bad(C, e))?;
+                    effects::validate_three_d_at_in(Some(&within), n, &effect.id, &merged, (item, index)).map_err(|e| bad(C, e))?;
                     vec![]
                 }
             };
@@ -310,7 +316,7 @@ fn map_art(s: &mut Session, p: &Value) -> Result<Value> {
                 params[key] = json!(on);
             }
         }
-        effects::validate_three_d_at_in(Some(d), n, &effect.id, &params, (item, index)).map_err(|e| bad(C, e))?;
+        effects::validate_three_d_at_in(Some(&within), n, &effect.id, &params, (item, index)).map_err(|e| bad(C, e))?;
         let state = |p: &Value| {
             let on = |key: &str| p.get(key).and_then(Value::as_bool).unwrap_or(false);
             (effects::surface_maps(p), on(effects::MAP_SHADE), on(effects::MAP_INVISIBLE))
@@ -346,7 +352,3 @@ fn map_art(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(test)]
 #[path = "graphics_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "map_art_tests.rs"]
-mod map_art_tests;

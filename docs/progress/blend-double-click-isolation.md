@@ -1,0 +1,1 @@
+With Double Click To Isolate on (on by default), a Selection-tool double-click enters isolation on a live blend to edit its existing keys; spacing, orientation and a curved spine are kept (#6618). Scores and estimates unchanged.

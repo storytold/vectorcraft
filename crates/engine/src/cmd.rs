@@ -7,7 +7,9 @@ pub(crate) mod appearance;
 pub mod arrowheads;
 mod artboardalign;
 mod assets;
-pub use assets::{collects_art, export_file_names as asset_export_file_names};
+pub use assets::{ASSET_STEP, MeshExport, collects_art, export_file_names as asset_export_file_names, mesh_file_count};
+pub mod actionstudio;
+pub(crate) use vectorcraft_flatten::names::unique_name;
 mod attributes;
 pub mod bevels;
 pub mod bookmarks;
@@ -34,6 +36,7 @@ pub(crate) mod distortcmds;
 mod docinfo;
 mod docmenu;
 pub(crate) mod docsetup;
+pub mod documentfonts;
 mod draw2;
 mod edit;
 pub(crate) mod effectcmd;
@@ -44,6 +47,7 @@ pub mod findfiles;
 pub mod flare;
 pub mod flatten;
 pub mod fontfiles;
+pub mod fontfromart;
 pub(crate) mod fonts;
 pub(crate) mod freeform;
 pub mod globaledit;
@@ -56,7 +60,9 @@ pub mod importmatches;
 mod info;
 pub(crate) mod inline;
 mod interactivity;
-mod intertwine;
+pub(crate) mod intertwine;
+#[cfg(test)]
+pub(crate) use intertwine::expand_intertwines;
 pub mod kinsokusets;
 pub(crate) mod layer;
 mod layerpanel;
@@ -82,14 +88,15 @@ pub mod package;
 pub mod packs;
 mod paint;
 mod panelcmds;
-pub(crate) use panelcmds::{FONT_REFLOW_SELECTION_WARNING, font_reflow_selection, restore_font_reflow_selection, story_frames_in};
+pub use panelcmds::FONT_REFLOW_SELECTION_WARNING;
+pub(crate) use panelcmds::{follow_paste, font_reflow_selection, paste_place, restore_font_reflow_selection, story_frames_in};
 pub mod params;
 pub mod patch;
 mod path;
 pub use path::can_join_selection;
 pub(crate) use path::forget_lost_points;
 pub(crate) mod pathops;
-mod patterncmds;
+pub(crate) mod patterncmds;
 pub mod patternlib;
 pub mod pdfcmds;
 pub mod perspgrid;
@@ -132,15 +139,18 @@ pub(crate) mod tags;
 mod textedit;
 
 pub use textedit::effective_kerning;
+pub(crate) use textedit::selection_scope;
 mod retype;
 mod stepandrepeat;
 pub mod textstyles;
 pub(crate) mod textwrap;
+mod textwrap_results;
 pub(crate) mod threads;
 pub mod toast;
 pub(crate) mod typecmd;
 mod typemenu;
 pub(crate) mod typepath;
+mod unused;
 mod variablecmds;
 pub(crate) use variablecmds::csv_escape;
 pub(crate) mod views;
@@ -153,8 +163,11 @@ use craft_geom::{Affine, Point};
 use serde::Serialize;
 use serde_json::Value;
 use vectorcraft_color::Color;
+pub(crate) use vectorcraft_color::value::hex_with_alpha;
+pub use vectorcraft_color::value::{color_is_finite, color_value};
 pub(crate) use vectorcraft_doc::owns_members_appearance;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+pub(crate) use vectorcraft_engine_base::{bad, str_param};
 
 use crate::{EngineError, Result, Session};
 
@@ -382,10 +395,12 @@ pub fn command_specs() -> &'static [CommandSpec] {
         let mut v = Vec::new();
         v.extend(edit::specs());
         v.extend(bookmarks::specs());
+        v.extend(actionstudio::specs());
         v.extend(patch::specs());
         v.extend(clipboard::specs());
         v.extend(recolor::specs());
         v.extend(fileio::specs());
+        v.extend(fontfromart::specs());
         v.extend(create::specs());
         v.extend(dimension::specs());
         v.extend(object::specs());
@@ -417,6 +432,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(typecmd::specs());
         v.extend(retype::specs());
         v.extend(retype::fonts::specs());
+        v.extend(retype::scan::specs());
         v.extend(retype::similar::specs());
         v.extend(menucmds::specs());
         v.extend(live::specs());
@@ -434,6 +450,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(kinsokusets::specs());
         v.extend(mojikumi_sets::specs());
         v.extend(fontfiles::specs());
+        v.extend(documentfonts::specs());
         v.extend(help::specs());
         v.extend(toast::specs());
         v.extend(threads::specs());
@@ -468,6 +485,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(stylelib::specs());
         v.extend(symbollib::specs());
         v.extend(brushlib::specs());
+        v.extend(unused::specs());
         v.extend(library::specs());
         v.extend(expand::specs());
         v.extend(attributes::specs());
@@ -477,6 +495,9 @@ pub fn command_specs() -> &'static [CommandSpec] {
         // Language packs need a font store, which the web build has none of.
         #[cfg(not(target_arch = "wasm32"))]
         v.extend(packs::specs());
+        // Installed fonts need one too.
+        #[cfg(not(target_arch = "wasm32"))]
+        v.extend(crate::font_install::specs());
         v.extend(svgfilter::specs());
         v.extend(svg_source::specs());
         v.extend(newart::specs());
@@ -599,9 +620,6 @@ pub(crate) fn passed_on(p: &Value, keys: &[&str]) -> Value {
     Value::Object(keys.iter().filter_map(|k| Some((k.to_string(), p.get(*k)?.clone()))).collect())
 }
 
-pub(crate) fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
-    EngineError::BadParams { cmd: cmd.into(), msg: msg.into() }
-}
 pub(crate) fn f64_or(p: &Value, key: &str, default: f64) -> f64 {
     p.get(key).and_then(Value::as_f64).unwrap_or(default)
 }
@@ -656,9 +674,6 @@ pub(crate) fn check_switches(p: &Value, keys: &[&str], cmd: &str) -> Result<()> 
         switch_or(p, key, false, cmd)?;
     }
     Ok(())
-}
-pub(crate) fn str_param<'a>(p: &'a Value, key: &str) -> Option<&'a str> {
-    p.get(key).and_then(Value::as_str)
 }
 /// The string `p` gives for `key`, or `None` when `p` leaves it out. Any other value, null and `5`
 /// included, is an error: "`{key}` must be a string".
@@ -810,60 +825,6 @@ pub fn matrix_param(p: &Value, key: &str) -> Option<Affine> {
     }
     Some(Affine::new(c))
 }
-/// A colour from `"#rrggbb"`, a colour key (`"cmyk 0 100 100 0"`, `"lab 55 60 40"`), `[r,g,b]` (0..1),
-/// `{"c":..,"m":..,"y":..,"k":..}` (percent when any component is above 1, else 0..1), `{"gray":..}` or `{"l":..,"a":..,"b":..}` (CIE Lab: L 0..100, a and b about
-/// −128..127). `None` for a hex color with an alpha part (`#rrggbbaa` or `#rgba`, with or without the `#`),
-/// and for a color with a component too large to store ([`color_is_finite`]).
-pub fn color_value(v: &Value) -> Option<Color> {
-    given_color(v).filter(color_is_finite)
-}
-
-/// Is every component of `c` finite? A number past `f32::MAX`, such as `{"c": 1e300}`, is stored
-/// as an infinity.
-pub fn color_is_finite(c: &Color) -> bool {
-    match *c {
-        Color::Rgb { r, g, b } | Color::Lab { l: r, a: g, b } => [r, g, b].iter().all(|x| x.is_finite()),
-        Color::Cmyk { c, m, y, k } => [c, m, y, k].iter().all(|x| x.is_finite()),
-        Color::Gray { k } => k.is_finite(),
-    }
-}
-
-/// The color `v` gives, as [`color_value`] reads it, with its components unchecked.
-fn given_color(v: &Value) -> Option<Color> {
-    match v {
-        Value::String(s) if hex_with_alpha(s) => None,
-        // A hex, or a colour key ("cmyk 0 100 100 0", as Recolor Artwork lists colours).
-        Value::String(s) => Color::from_hex(s).or_else(|| vectorcraft_color::recolor::ColorKey::parse(s).map(|k| k.color())),
-        Value::Array(a) if a.len() >= 3 => Some(Color::rgb(a[0].as_f64()? as f32, a[1].as_f64()? as f32, a[2].as_f64()? as f32)),
-        Value::Object(o) => {
-            if let (Some(c), Some(m), Some(y), Some(k)) = (o.get("c"), o.get("m"), o.get("y"), o.get("k")) {
-                // One scale for the whole colour: percent when any component is above 1, else 0..1.
-                // Deciding per component read {c: 18, k: 0.79} as K 79 %.
-                let v = [c.as_f64()?, m.as_f64()?, y.as_f64()?, k.as_f64()?];
-                let scale = if v.iter().any(|x| *x > 1.0) { 100.0 } else { 1.0 };
-                let f = |x: f64| (x / scale) as f32;
-                return Some(Color::cmyk(f(v[0]), f(v[1]), f(v[2]), f(v[3])));
-            }
-            if let Some(g) = o.get("gray") {
-                let g = g.as_f64()?;
-                return Some(Color::gray(if g > 1.0 { g / 100.0 } else { g } as f32));
-            }
-            if let (Some(l), Some(a), Some(b), None) = (o.get("l"), o.get("a"), o.get("b"), o.get("model")) {
-                return Some(Color::lab(l.as_f64()? as f32, a.as_f64()? as f32, b.as_f64()? as f32));
-            }
-            serde_json::from_value(v.clone()).ok()
-        }
-        _ => None,
-    }
-}
-
-/// Is `s` a hex color with an alpha part: eight or four hex digits, with or without the `#`?
-/// [`Color::from_hex`] reads `#rrggbbaa` as `#rrggbb`, without the alpha.
-pub(crate) fn hex_with_alpha(s: &str) -> bool {
-    let s = s.trim();
-    let h = s.strip_prefix('#').unwrap_or(s);
-    matches!(h.len(), 4 | 8) && h.chars().all(|c| c.is_ascii_hexdigit())
-}
 
 /// The color `p` gives for `key`, read by [`color_value`]: `None` when `p` leaves it out. Any other
 /// value that is not a color, null included, is an error: "bad color {v}".
@@ -1001,14 +962,6 @@ pub(crate) fn paint_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     leaf_targets(s, &targets(s, p)?)
 }
 
-/// `base` if `taken` doesn't claim it, else the first free "base 2", "base 3", …
-pub(crate) fn unique_name(base: &str, taken: impl Fn(&str) -> bool) -> String {
-    if !taken(base) {
-        return base.to_string();
-    }
-    (2..).map(|i| format!("{base} {i}")).find(|n| !taken(n)).unwrap_or_else(|| base.to_string())
-}
-
 /// [`unique_name`] for names given one after another (an import): `next` keeps, per base (in
 /// any case), the number after the last one tried, so a run of one name doesn't count up from 2
 /// again for each copy. Names only become taken meanwhile, so the result is the same.
@@ -1034,7 +987,9 @@ pub(crate) use effectcmd::effect_lists_matched;
 
 /// A centerline traced off the UI thread for the dialog's preview, and what it traced.
 pub use addons::{CenterlineFound, CenterlineRun};
-pub(crate) use addons::{DecodedImages, refresh_color_masks};
+pub(crate) use addons::{
+    DecodedImages, MaskPixels, hides_its_colors, mask_colors_in_numbers_of, recolored_color_mask, refresh_color_masks, set_hidden_colors,
+};
 /// Packaging Tools' blanks and the objects their print leaves out, for the Fold Preview window.
 pub use addons::{FoldAngles, fold_source, print_hidden, selection_fold_angles, selection_fold_lines};
 pub use addons::{selection_has_corner_target, selection_has_edit_points_target, selection_has_releasable_container};
@@ -1044,16 +999,18 @@ pub use colorcmds::{Backdrop, contrast_measure, contrast_pick_backdrop, contrast
 pub use docinfo::{CATEGORIES, OBJECT_LABELS, byte_size, ppi_number};
 pub use docmenu::guide_indexes;
 pub(crate) use edit::{Unrecorded, artboard_tool_picks, has_remaining_clip_art, outermost, put_unrecorded, settle_interaction, typing_in_progress};
-/// The Layers panel refuses the drops `layer.move` refuses: into a locked layer or group.
-pub use layer::{can_toggle_layer_clip, locked_within};
-pub(crate) use object::{bounds_rewrite, can_resize_repeater_extent, repeater_extent_option, transform_with_snap_warning};
-pub(crate) use object::{keep_aligned_in, refresh_pixel_aligned, refresh_positional_masks};
+/// The Layers panel refuses the drops `layer.move` refuses, into a locked layer or group, and turns
+/// its menus' entries off where the command would refuse.
+pub use layer::{can_collect_in_new, can_collect_selection, can_toggle_layer_clip, locked_within};
+pub use layerpanel::{RowsTaken, can_release_to_layers, rows_taken};
+pub(crate) use object::{add_flat_warning, bounds_rewrite, can_resize_repeater_extent, repeater_extent_option, transform_with_snap_warning};
+pub(crate) use object::{aligned_symbols, keep_aligned_in, refresh_pixel_aligned, refresh_positional_masks, snaps_after_edit};
 #[cfg(test)]
 pub(crate) use object::{lengths_measured, transform_character_tiles};
 /// The rules `object.scale`, `object.reflect` and `object.shear` check their params with.
 pub use object::{reflect_axis, scale_factors, shear_tangent};
 pub use object::{selection_has_clipping_release_target, selection_has_ungroup_target};
-pub(crate) use paint::painting_tool_of;
+pub(crate) use paint::{colorized_images, painting_tool_of};
 pub use plugin_call::{Location, ParamsPlace, key_location, location_in, location_keys};
 pub use select::SIMILAR;
 pub(crate) use vectorcraft_doc::range::parse_range;
@@ -1069,6 +1026,7 @@ pub(crate) use paint::SelectionPaints;
 /// The faces and edges of Live Paint groups among objects that count with their group
 /// ([`crate::DocState::live_paint_covered_kept`] keeps an empty answer).
 pub(crate) use paint::live_paint_covered;
+pub(crate) use paint::picked_mesh_points_of;
 #[cfg(test)]
 pub(crate) use paint::{PAINTS_READ, WEIGHTS_READ};
 #[cfg(test)]
@@ -1119,7 +1077,7 @@ pub use repeater::last::{RepeaterStartKey, repeater_start_key};
 pub use pathops::{PATHFINDER_PRECISION_RANGE, PathfinderOptions};
 
 /// The Pathfinder Options a new Pathfinder effect takes (`effect.apply`).
-pub use effectcmd::pathfinder_effect_options;
+pub use effectcmd::{pathfinder_effect_options, validate_effect_params};
 
 /// The Attributes panel's state ([`Session::attributes_info`]) and how many recent URLs it keeps.
 pub use attributes::RECENT_URLS;
@@ -1143,6 +1101,11 @@ pub use buildcmds::{TRACE_PRESET_EXTS, TRACE_PRESET_FORMAT, TRACE_PRESET_MAX_BYT
 
 /// An Image Trace made off the UI thread, and what it traced (#3098).
 pub use buildcmds::{TraceRun, Traced, image_trace_target};
+
+/// AI Enlarge in Image Trace: what the app enlarges a small image with, and what came of it.
+pub use buildcmds::{
+    ENLARGE_FAILED, ENLARGE_MAX_SIDE, ENLARGE_REFUSED, EnlargeFault, EnlargeOutcome, NotEnlarged, TraceEnlarger, TraceImage, trace_not_enlarged,
+};
 
 /// Retype's search of the installed fonts, made off the UI thread.
 pub use retype::{RetypeFound, RetypeRun, RetypeSearch};
@@ -1184,6 +1147,16 @@ pub use brushsym::{brush_targets, drawn_brush};
 /// The Symbols panel's current symbol, as `symbol.list` answers it (the panel reads it on every
 /// frame without running the command).
 pub use brushsym::current_symbol;
+/// Whether anything Delete Symbol would change places a symbol, for the question it asks.
+pub use brushsym::symbol_in_use;
+
+/// Whether a symbol instance has changes of its own (Reset Symbol Instance undoes them), and the
+/// symbol that the nested symbol instance selected with Direct Selection shows (the Symbols panel
+/// and the Control bar read them).
+pub use brushsym::{instance_changed, picked_nested_symbol};
+
+/// The variants of dynamic symbols worked out again after an edit, and those nothing draws deleted.
+pub(crate) use brushsym::{drop_unused_variants, refresh_symbol_variants};
 
 /// The byte order of UTF-16 text without a byte-order mark, by Import Data Sets' rule (the Graph
 /// Data window reads files by it too).

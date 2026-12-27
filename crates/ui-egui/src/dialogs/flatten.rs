@@ -1,7 +1,8 @@
 //! Object → Flatten Transparency: a preset, the raster/vector balance, the resolutions and the
 //! outline and preserve options, previewed live on the canvas (off at first: flattening complex
 //! art takes a while); OK keeps the result as one undo step (`object.flattenTransparency`). The
-//! presets row saves the options as a preset (`flattener.presets.save`).
+//! presets row saves the options as a preset, and renames or deletes a saved one (`flattener.presets.save`,
+//! `flattener.presets.delete`).
 //!
 //! Fields: `preset` (a built-in or saved preset's name: setting it loads its options), the option
 //! keys of [`FlattenOptions`] (`balance`, `lineArtPpi`, `gradientPpi`, `textToOutlines`,
@@ -381,12 +382,27 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         app.flatten_dialog.open = Some(open);
     }
     for event in events {
-        if let NamedPresetEvent::Create { name, .. } = event {
-            match &options {
+        match event {
+            NamedPresetEvent::Create { name, .. } => match &options {
                 Ok(p) => create(app, ctx, id, p.clone(), &name),
                 Err(e) => app.status(e.clone()),
-            }
+            },
+            NamedPresetEvent::Rename { key, text, .. } => edit(app, id, "flattener.presets.save", json!({"name": key, "newName": text})),
+            NamedPresetEvent::Delete(name) => edit(app, id, "flattener.presets.delete", json!({"name": name})),
+            _ => {}
         }
+    }
+}
+
+/// Runs the preset command `command` and lists the presets it leaves in the dialog `id`; a refusal goes to the status
+/// bar.
+fn edit(app: &mut VectorcraftApp, id: DialogId, command: &str, params: Value) {
+    if let Err(e) = app.run(command, params) {
+        app.status(e);
+        return;
+    }
+    if let Some(dialogs) = app.dialogs() {
+        dialogs.with(|host| list_presets(app, host, id));
     }
 }
 

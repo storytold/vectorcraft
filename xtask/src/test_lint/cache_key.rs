@@ -18,7 +18,7 @@
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::flow::{Callable, Source, Span, arguments, callables, called, calls_of, holder, locals, path_start, plain_let, source, unborrowed};
+use super::flow::{Callable, Source, Span, arguments, callables, called, calls_of, holder, locals, never_runs, path_start, runs, source, unborrowed};
 use super::shared_process::{Scope, ignored, isolated, literal, one_item};
 use super::{
     File, Hit, Rule, annotation_start, block_close, calls_at, contains, enclosing_open, in_regions, is_ident, let_pattern_end, matching, norm,
@@ -137,16 +137,20 @@ impl Search<'_> {
         let Some((Some(key), _)) = self.key_field(self.all[callee].body) else { return vec![] };
         let mut key = unborrowed(m, without_conversions(m, key));
         // Through the locals of the function: this call alone gives its parameter.
-        for _ in 0..STEPS {
-            match std::str::from_utf8(&m[key.0..key.1]).ok().and_then(|name| source(m, &self.all, name, key.0)) {
-                Some(Source::Param(owner, param)) if owner == callee => {
-                    return arguments(m, last).get(param).map_or(vec![], |&given| self.keys(given, at, steps + 1));
+        for _ in 0..=STEPS {
+            let given = match std::str::from_utf8(&m[key.0..key.1]).ok().and_then(|name| source(m, &self.all, name, key.0)) {
+                Some(Source::Param(owner, param)) if owner == callee => arguments(m, last).get(param).copied(),
+                Some(Source::Let(value)) => {
+                    key = unborrowed(m, without_conversions(m, value));
+                    continue;
                 }
-                Some(Source::Let(value)) => key = unborrowed(m, without_conversions(m, value)),
-                _ => break,
-            }
+                _ => Some(key),
+            };
+            let mut keys = given.map_or(vec![], |given| self.keys(given, at, steps + 1));
+            keys.iter_mut().for_each(|key| key.through.push(self.all[callee].span));
+            return keys;
         }
-        self.keys(key, at, steps + 1)
+        vec![]
     }
 
     /// The value of `key` in the `PlacedDocument { … }` that the expression holds, or the `..base` of
@@ -236,65 +240,18 @@ impl Search<'_> {
             return Some(held);
         }
         route.push(own);
-        let around = self.runs(own).into_iter().filter_map(|run| self.held(callee, run, route)).reduce(|a, b| &a & &b);
+        let around = runs(self.file, &self.all, own).into_iter().filter_map(|run| self.held(callee, run, route)).reduce(|a, b| &a & &b);
         route.pop();
         around.map(|around| &around | &held)
-    }
-
-    /// Where the function or the closure `own` runs: its calls, and for one in a function of the file
-    /// also where its name is a value (`list.iter().for_each(put)`).
-    fn runs(&self, own: usize) -> Vec<usize> {
-        let (m, Callable { name, span, body, scope, .. }) = (&self.file.m, &self.all[own]);
-        let nested = || self.all.iter().any(|c| c.body.0 < span.0 && span.1 < c.body.1);
-        let scope = scope.or_else(|| enclosing_open(m, span.0).filter(|_| nested()).map(|open| (open + 1, block_close(m, span.0))));
-        let value = |at: usize| match source(m, &self.all, name, at) {
-            Some(Source::Let((from, to))) => from <= body.0 && body.0 < to,
-            Some(Source::Param(..)) => false,
-            None => m[span.0..].starts_with(b"fn"),
-        };
-        let values = scope.map_or(vec![], |scope| locals(m, scope)).into_iter().filter(|(at, own)| own == name && value(*at));
-        let calls = calls_of(self.file, &self.all, own).into_iter().map(|(at, _)| at);
-        calls.chain(values.flat_map(|(at, _)| self.value_runs(name, at, 0))).collect()
-    }
-
-    /// Where the function or the closure runs that `name` at `at` is as a value: at `at`, or where the
-    /// local that a `let` gives it to runs. `drop(put)` and a local that nothing uses do not run it.
-    fn value_runs(&self, name: &str, at: usize, steps: usize) -> Vec<usize> {
-        let m = &self.file.m;
-        let own = (at, at + name.len());
-        let head = m[..at].trim_ascii_end();
-        // The name after `let` or `let mut`; `&mut put` is a value.
-        let bound = head.strip_suffix(b"mut").unwrap_or(head).trim_ascii_end().ends_with(b"let");
-        let mutable = head.strip_suffix(b"mut").map(|head| head.trim_ascii_end()).filter(|head| head.ends_with(b"&"));
-        let borrowed = mutable.unwrap_or(head);
-        let given = borrowed.strip_suffix(b"&").map_or(borrowed, |head| head.trim_ascii_end());
-        let dropped = given.strip_suffix(b"(").is_some_and(|head| {
-            let word = head.trim_ascii_end().strip_suffix(b"drop");
-            word.is_some_and(|before| !before.last().copied().is_some_and(is_ident)) && m.get(skip_ws(m, own.1)) == Some(&b')')
-        });
-        if bound || dropped || steps > STEPS {
-            return vec![];
-        }
-        let start = skip_ws(m, statement_start(m, 0, at));
-        let given = m[start..].starts_with(b"let ").then(|| plain_let(m, start)).flatten();
-        let Some((alias, value)) = given.filter(|&(_, value)| unborrowed(m, value) == own) else { return vec![at] };
-        if alias == "_" {
-            return vec![];
-        }
-        let scope = (value.1, block_close(m, start));
-        let same = |at: usize| source(m, &self.all, &alias, at) == Some(Source::Let(value));
-        let calls = calls_at(m, scope.0, scope.1).into_iter().filter(|(at, name, method)| !method && *name == alias && path_start(m, *at) == *at);
-        let mut found: Vec<usize> = calls.map(|(at, ..)| at).filter(|&at| same(at)).collect();
-        for (at, _) in locals(m, scope).into_iter().filter(|(at, name)| *name == alias && same(*at)) {
-            found.extend(self.value_runs(&alias, at, steps + 1));
-        }
-        found
     }
 
     /// The tests that come to `at` with the locks `held`. `route` holds the functions between `at`
     /// and the key, and `through` those of every route.
     fn tests(&self, at: usize, held: &BTreeSet<String>, route: &mut Vec<usize>, through: &mut Vec<Span>) -> Tests {
         let file = self.file;
+        if never_runs(file, &self.all, at) {
+            return Tests::new();
+        }
         let own = holder(&self.all, at);
         // Code in a closure or a function of the test counts where that runs.
         let direct = |open: usize| own.is_none_or(|own| self.all[own].body.0 <= open);
@@ -317,7 +274,7 @@ impl Search<'_> {
         let held = held | &self.guards(&file.m, (body.0, at));
         let mut found = Tests::new();
         route.push(own);
-        for run in self.runs(own) {
+        for run in runs(self.file, &self.all, own) {
             add(&mut found, self.tests(run, &held, route, through));
         }
         route.pop();
@@ -548,6 +505,27 @@ mod tests {
             assert_eq!(pair(&file, k, "let p = file(\"k\");\nassert_eq!(p.width, 1.0);"), 0, "{key}");
             assert_eq!(pair(&file, k, "prime(&file(\"other\"), bytes, read);"), 0, "{key}");
         }
+        // As many locals as the rule follows, and one more.
+        for (count, found) in [(8, 1), (9, 0)] {
+            let locals: String = (1..count).map(|i| format!("let own{} = own{i};\n", i + 1)).collect();
+            let file =
+                format!("fn file(key: &str) -> PlacedDocument {{\nlet own1 = key;\n{locals}PlacedDocument {{ key: own{count}, width: 1.0 }}\n}}\n");
+            let k = "prime(&file(\"k\"), bytes, read);";
+            assert_eq!(pair(&file, k, k), found, "{count} locals");
+            assert_eq!(pair(&file, k, "let p = file(\"k\");\nassert_eq!(p.width, 1.0);"), 0, "{count} locals");
+        }
+    }
+
+    #[test]
+    fn a_change_of_the_function_that_makes_the_document_counts() {
+        for key in ["key.into()", "\"k\".into()"] {
+            let file = format!("fn file(key: &str) -> PlacedDocument {{\nPlacedDocument {{\nkey: {key},\nwidth: 1.0,\n}}\n}}\nfn other() {{}}\n");
+            let k = "prime(&file(\"k\"), bytes, read);";
+            let hit = hits(&format!("{file}#[test]\nfn a() {{\n{k}\n}}\n#[test]\nfn b() {{\n{k}\n}}\n")).remove(0);
+            for (line, changed) in [(3, true), (7, false)] {
+                assert_eq!(touches(&hit, Some(&BTreeSet::from([line]))), changed, "{key}, line {line}");
+            }
+        }
     }
 
     #[test]
@@ -698,9 +676,22 @@ mod tests {
             ("let put = 1;\nuse_it(put);", 0),
             ("drop(put);", 0),
             ("std::mem::drop(&put);", 0),
+            ("use std::mem::drop;\ndrop(put);", 0),
+            ("impl Drop for Guard {\nfn drop(&mut self) {}\n}\ndrop(put);", 0),
+            ("callbacks::drop(put);", 1),
+            ("pool.drop(put);", 1),
+            ("use callbacks::drop;\ndrop(put);", 1),
+            ("fn drop(f: impl FnOnce()) {\nf();\n}\ndrop(put);", 1),
+            ("let drop = |f: &dyn Fn()| f();\ndrop(&put);", 1),
+            ("let (put, _) = (noop, ());\nlist.iter().for_each(put);", 0),
             ("let unused = put;", 0),
             ("let _ = put;", 0),
             ("let kept = &put;\ndrop(kept);", 0),
+            ("let unused = Some(put);", 0),
+            ("let kept = Some(Box::new(put));\ndrop(kept);", 0),
+            ("let kept = Some(put);\nkept.unwrap()();", 1),
+            ("mod mem {\npub fn drop(f: impl FnOnce()) {\nf();\n}\n}\nmem::drop(put);", 1),
+            ("use std::mem;\nmem::drop(put);", 0),
             ("let kept = put;\nkept();", 1),
             ("let kept = put;\nlet again = &kept;\nlist.iter().for_each(again);", 1),
             ("let put = noop;\nput();", 0),
@@ -709,9 +700,23 @@ mod tests {
             assert_eq!(with(&format!("fn put() {{\n{k}\n}}\n{run}")), found, "a function and {run:?}");
         }
         let own_process = format!("let put = || {{\nif in_own_process(\"tests::b\") {{\n{k}\n}}\n}};\nput();");
+        // An import or a function that the call does not see leaves `drop` the one of the standard library.
+        let dropped = format!("let put = || {{\n{k}\n}};\ndrop(put);");
+        for (other, found) in [
+            ("mod other {\nuse core::ptr::drop_in_place as drop;\n}\n", 0),
+            ("fn other() {\nuse callbacks::drop;\n}\n", 0),
+            ("mod other {\nfn drop(f: impl FnOnce()) {\nf();\n}\n}\n", 0),
+            ("use std::mem::drop;\n", 0),
+            ("use callbacks::drop;\n", 1),
+            ("fn drop(f: impl FnOnce()) {\nf();\n}\n", 1),
+        ] {
+            assert_eq!(pair(&format!("{LOCKS}{other}"), k, &dropped), found, "{other}");
+        }
         assert_eq!(with(&own_process), 0, "in a process of its own");
         assert_eq!(with("let put = |key: &str| {\nlet late = || prime(&file(key), bytes, read);\n};\nput(\"k\");"), 0);
         assert_eq!(with(&format!("list.iter().for_each(|_| {k});").replace(";)", ")")), 1, "a closure without a name");
+        let closure = format!("|| {}", k.trim_end_matches(';'));
+        assert_eq!([with(&format!("let unused = Some({closure});")), with(&format!("run(Some({closure}));"))], [0, 1], "one in a `Some`");
     }
 
     #[test]

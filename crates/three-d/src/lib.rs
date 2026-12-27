@@ -14,21 +14,28 @@ mod solid;
 mod visibility;
 pub use solid::{
     Bevel, BevelProfile, BevelShape, DepthPlane, Extrude, FaceMap, Facet, Inflate, MapCell, MeshFace, PlanarFace, SolidSurface, SurfaceKind,
-    TOO_COMPLEX_SOLID, View, extrude, extrude_face_map, extrude_mesh_face, extrude_side_size, extrude_surfaces, inflate, inflate_each,
-    inflate_together, plane, plane_face_map, plane_lines, plane_mesh_face,
+    TOO_COMPLEX_SOLID, View, extrude, extrude_face_map, extrude_mesh_art, extrude_mesh_face, extrude_side_size, extrude_surfaces, inflate,
+    inflate_each, inflate_mesh_art, inflate_together, plane, plane_face_map, plane_lines, plane_mesh_art, plane_mesh_face, revolve_mesh_art,
 };
 pub use visibility::{VisibleFace, visible_faces};
+mod work;
+pub use work::{
+    geometry_work, segment_boxes, spend_boolean_work, spend_face_work, spend_geometry_work, spend_overlap_work, spend_union_work,
+    whole_geometry_work, within_geometry_work,
+};
 mod shading;
 pub use shading::{ClassicShading, ClassicSurface, LightGradient, RgbGradient, ShadeGradient};
 mod lights;
 pub use lights::{Light, Lights, MAX_LIGHTS};
+mod environment;
+pub use environment::{Environment, EnvironmentLevel, EnvironmentSource};
 mod material;
 pub use material::{Highlight, Material};
 mod caps;
 mod mesh;
 pub use mesh::{
-    Mesh, MeshPart, MeshProjection, MeshedSolid, extrude_mesh, extrude_meshed, inflate_meshed, inflate_meshes, plane_mesh, plane_meshed,
-    revolve_mesh, revolve_mesh_projection, revolve_mesh_surface,
+    Mesh, MeshPart, MeshProjection, MeshedSolid, NumberedMesh, SurfaceMesh, extrude_mesh, extrude_meshed, inflate_meshed, inflate_meshes, plane_mesh,
+    plane_meshed, revolve_mesh, revolve_mesh_projection, revolve_mesh_surface,
 };
 mod shadow;
 pub use shadow::{
@@ -38,6 +45,7 @@ pub use shadow::{
 
 use craft_geom::kurbo::{ParamCurveArclen, ParamCurveDeriv};
 use craft_geom::{BezPath, FillRule, ParamCurve, PathData, Point, Rect, Shape, Vec2};
+use work::{FACE, POINT, charge, charge_union};
 
 /// Resource limits shared by desktop, CLI and browser evaluation.
 const MAX_PROFILE_POINTS: usize = 16_384;
@@ -113,6 +121,10 @@ pub struct Revolve {
     /// The surface's Roughness and Metallic. [`Material::DEFAULT`] shades as before they existed;
     /// any other material adds its specular light ([`Highlight`]).
     pub material: Material,
+    /// The surroundings the surface reflects, scaled by [`Revolve::ambient`]. With
+    /// [`Environment::DEFAULT`] a surface of [`Material::DEFAULT`] reflects nothing; any other
+    /// environment is reflected by every material.
+    pub environment: Environment,
     /// Interpolate profile normals using vector gradients. Enabled by default.
     pub smooth_shading: bool,
     /// Close circular endpoint rings of open profiles (sectors on a partial sweep), and the two
@@ -157,6 +169,7 @@ impl Default for Revolve {
             ambient: 0.25,
             shade: true,
             material: Material::DEFAULT,
+            environment: Environment::DEFAULT,
             smooth_shading: true,
             cap_ends: true,
             fill_rule: FillRule::NonZero,
@@ -330,6 +343,13 @@ impl Revolve {
                 softness: o.light_softness,
             }],
         }
+    }
+
+    /// Whether the surface shades with its material and environment, which needs RGB shading for its
+    /// highlight ([`Highlight`]) and a metal's tint: Shading is on, and the material is not
+    /// [`Material::DEFAULT`] or an environment other than [`Environment::DEFAULT`] gives light.
+    pub fn shades_material(&self) -> bool {
+        material::shades(self)
     }
 
     /// Light-direction orbits as (centre, cosine basis, sine basis), in view space.
@@ -557,7 +577,7 @@ fn along_profile(profile: &[Point], axis: f64, closed: bool) -> Vec<[f64; 2]> {
             .find_map(|k| {
                 let [a, b] = *out.get(k)?;
                 let (p, q) = (profile.get(k)?, profile.get(k + 1)?);
-                (b >= middle).then(|| p.y + (q.y - p.y) * if b > a { (middle - a) / (b - a) } else { 0.0 })
+                (b >= middle).then_some(p.y + (q.y - p.y) * if b > a { (middle - a) / (b - a) } else { 0.0 })
             })
             .unwrap_or(first)
     } else {
@@ -888,6 +908,7 @@ pub fn revolve_curve_samples<'a>(paths: impl IntoIterator<Item = &'a PathData>, 
         if anchors > MAX_PROFILE_POINTS || contours > MAX_PROFILE_POINTS {
             return Err(TOO_COMPLEX_PROFILE.into());
         }
+        charge(sp.anchors.len())?;
         let segments = if sp.closed { sp.anchors.len() } else { sp.anchors.len().saturating_sub(1) };
         for i in 0..segments {
             if sp.segment_is_line(i) {
@@ -990,6 +1011,7 @@ impl HoleSearch {
     }
 
     fn spend(&mut self, n: usize) -> Result<(), String> {
+        charge(n)?;
         self.work = self.work.saturating_add(n);
         if self.work > MAX_HOLE_WORK { Err(TOO_COMPLEX_PROFILE.to_string()) } else { Ok(()) }
     }
@@ -1240,9 +1262,21 @@ fn keep_profile(
 /// each piece of its profile ([`along_profile`]) and the surface angle at each end of a step.
 type SurfaceLayout<'a> = (&'a [[f64; 2]], &'a dyn Fn(usize) -> [f64; 2]);
 
-/// Where the corners of the faces of Revolve's mesh lie on its side surface: the index of a face
-/// among the faces kept, and the surface point of each of its four corners, in order.
+/// Where the corners of the faces of the mesh of Revolve or Extrude & Bevel lie on its side
+/// unrolled: the index of a face among the faces kept, and the surface point of each of its four
+/// corners, in order.
 pub(crate) type SurfaceQuads = Vec<(usize, [Point; 4])>;
+
+/// Where the corners of the faces of Extrude & Bevel's mesh lie on its surfaces laid out flat.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LaidOut {
+    /// On the side unrolled, with [`Extrude::map_surface`].
+    pub(crate) side: SurfaceQuads,
+    /// On the numbered walls and bevels, with [`Extrude::map_surfaces`].
+    pub(crate) numbered: SurfaceQuads,
+    /// The surface each of `numbered` lies on, as [`MapCell::surface`] counts them.
+    pub(crate) surfaces: Vec<usize>,
+}
 
 /// Twice the signed area of the polygon `ring`.
 fn ring_area(ring: &[Point]) -> f64 {
@@ -1254,15 +1288,17 @@ fn ring_area(ring: &[Point]) -> f64 {
 /// closed along the axis at `axis` from its last end back to its first. An open contour whose ends
 /// meet is taken as closed. The region is given as the loops the nonzero rule fills, so one that
 /// crosses itself, such as a bow tie, gives a loop for each part it encloses. None when the contour
-/// encloses no area.
-fn cut_region(points: &[Point], closed: bool, axis: f64) -> Vec<Vec<Point>> {
+/// encloses no area. An error when finding its crossings takes more steps than are left
+/// ([`work::charge_union`]).
+fn cut_region(points: &[Point], closed: bool, axis: f64) -> Result<Vec<Vec<Point>>, String> {
     let ring = cut_ring(points, closed, axis);
     if ring.len() < 3 {
-        return vec![];
+        return Ok(vec![]);
     }
     let crossed = PathData::new(vec![craft_geom::SubPath::polyline(&ring, true)]);
+    charge_union(&crossed)?;
     // A loop thinner than 0.000001 pt is left out, as the solids' rings leave out such debris.
-    match craft_pathops::try_unite_all_with(&[(&crossed, FillRule::NonZero)], 1e-6) {
+    Ok(match craft_pathops::try_unite_all_with(&[(&crossed, FillRule::NonZero)], 1e-6) {
         Ok(loops) => loops
             .subpaths
             .iter()
@@ -1273,7 +1309,7 @@ fn cut_region(points: &[Point], closed: bool, axis: f64) -> Vec<Vec<Point>> {
         // rings keep theirs.
         Err(_) if ring_area(&ring).abs() > 1e-10 => vec![ring],
         Err(_) => vec![],
-    }
+    })
 }
 
 /// The ring around the region of one contour's profile `points` ([`cut_region`]), without repeated
@@ -1355,6 +1391,9 @@ fn cut_face(at: &Sweeping, regions: &[&Vec<Point>], step: usize, eye: Option<f64
 /// Both cut sides of a partial sweep drawn, a face for each outline among `regions` with its holes
 /// ([`cut_face`]), those seen edge on left out; none for no regions.
 fn cut_faces(at: &Sweeping, regions: &[Vec<Point>], eye: Option<f64>, light: V3) -> Result<Vec<Face>, String> {
+    // Each hole is looked for in every outline at most, and each corner is turned to both sides.
+    let points = regions.iter().map(Vec::len).fold(0usize, usize::saturating_add);
+    charge(points.saturating_mul(regions.len().saturating_add(2 * POINT)))?;
     let groups = cut_groups(regions);
     let mut out = vec![];
     for (step, _) in cut_sides(at) {
@@ -1401,15 +1440,16 @@ fn cut_loops(contours: &[(Vec<Point>, bool)], rule: FillRule, axis: f64) -> Resu
         if *closed {
             rings.push(points);
         } else {
-            out.extend(outlined(cut_region(points, false, axis)));
+            out.extend(outlined(cut_region(points, false, axis)?));
         }
     }
     match rings.as_slice() {
         [] => {}
-        [one] => out.extend(outlined(cut_region(one, true, axis))),
+        [one] => out.extend(outlined(cut_region(one, true, axis)?)),
         _ => {
             let subpaths = rings.iter().map(|r| cut_ring(r, true, axis)).filter(|r| r.len() >= 3).map(|r| craft_geom::SubPath::polyline(&r, true));
             let path = PathData::new(subpaths.collect());
+            charge_union(&path)?;
             let filled = craft_pathops::try_unite_all_with(&[(&path, rule)], 1e-6).map_err(|_| TOO_COMPLEX_PROFILE.to_string())?;
             // The union gives outlines counterclockwise and holes clockwise. A loop thinner than
             // 0.000001 pt is left out, as in [`cut_region`].
@@ -1620,6 +1660,7 @@ fn revolve_sweep(
         for i in 0..segments {
             let curve = sp.segment(i);
             let samples = if sp.segment_is_line(i) { 1 } else { curve_samples };
+            charge(samples.saturating_mul(POINT))?;
             for k in 1..=samples {
                 let t0 = (k - 1) as f64 / samples as f64;
                 let t1 = k as f64 / samples as f64;
@@ -1682,6 +1723,7 @@ fn revolve_sweep(
                 if let Some(end) = end
                     && (end.x - axis).abs() > 1e-10
                 {
+                    charge(steps.saturating_mul(FACE))?;
                     *ring = Some(caps::Ring::new(*end, bounds, o, steps, &mut curve_budget)?);
                 }
             }
@@ -1714,7 +1756,10 @@ fn revolve_sweep(
             }
             turn
         };
+        // The faces swept from a profile of `points` points, two triangles for each edge and step.
+        let swept = |points: usize| points.saturating_mul(steps).saturating_mul(2 * FACE);
         if let Some(m) = mesh.as_deref_mut() {
+            charge(swept(kept.points.len()))?;
             let turn = prepare(&mut kept);
             cuts.add(&kept, sp.closed, true);
             let caps: Vec<usize> = rings.iter().enumerate().filter_map(|(i, r)| r.as_ref().map(|_| i)).collect();
@@ -1734,6 +1779,7 @@ fn revolve_sweep(
         if !draw {
             continue;
         }
+        charge(swept(drawn.points.len()))?;
         let turn = prepare(&mut drawn);
         cuts.add(&drawn, sp.closed, false);
         let profile = &drawn.points;

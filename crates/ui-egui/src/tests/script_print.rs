@@ -16,54 +16,7 @@ use crate::print::{PrintJob, PrintService, Printer};
 use crate::script_palettes::PaletteWindow;
 use crate::{Services, VectorcraftApp, menus, script_runs};
 
-/// What the service was sent: (printer, title, bytes).
-type Sent = Rc<RefCell<Vec<(Option<String>, String, Vec<u8>)>>>;
-
-/// A print service that records the jobs it is sent, with the printers `names` (the first one the
-/// default), which lets scripts print when `scripts` is true.
-struct Spool {
-    sent: Sent,
-    names: Rc<RefCell<Vec<String>>>,
-    scripts: bool,
-    /// When set, jobs go to the desktop's worker, which fails to spool them with this message, or
-    /// sends them when it is empty.
-    spool_error: Option<&'static str>,
-    /// How many times the printers were listed.
-    lists: Rc<std::cell::Cell<usize>>,
-}
-
-impl PrintService for Spool {
-    fn printers(&mut self) -> Vec<Printer> {
-        self.lists.set(self.lists.get() + 1);
-        self.names.borrow().iter().enumerate().map(|(i, name)| Printer::new(name.clone()).is_default(i == 0)).collect()
-    }
-
-    fn print(&mut self, job: &PrintJob) -> Result<String, String> {
-        self.sent.borrow_mut().push((job.printer.map(str::to_string), job.title.to_string(), job.pdf.to_vec()));
-        Ok(format!("Sent to {}", job.printer.unwrap_or("the default printer")))
-    }
-
-    fn scripts_may_print(&self) -> bool {
-        self.scripts
-    }
-
-    fn shared_print(&self) -> Option<crate::print::SharedPrintFn> {
-        let error = self.spool_error?;
-        Some(std::sync::Arc::new(move |_| if error.is_empty() { Ok("Sent".to_string()) } else { Err(error.to_string()) }))
-    }
-}
-
-/// An app in a window, with a document, a print service listing Office (the default) and Lab, and
-/// no warning before a script runs.
-fn print_app(scripts: bool) -> (VectorcraftApp, Sent, Rc<RefCell<Vec<String>>>) {
-    let sent = Sent::default();
-    let names = Rc::new(RefCell::new(vec!["Office".to_string(), "Lab".to_string()]));
-    let spool = Spool { sent: sent.clone(), names: names.clone(), scripts, spool_error: None, lists: Default::default() };
-    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services { print: Some(Box::new(spool)), ..Default::default() }));
-    app.run("file.new", json!({})).unwrap();
-    app.session.prefs.show_external_script_warning = false;
-    (app, sent, names)
-}
+include!("../tests/support/tests/script_print.rs");
 
 fn objects(app: &VectorcraftApp) -> usize {
     app.session.doc().unwrap().doc.layers.iter().map(|l| l.children().map_or(0, Vec::len)).sum()
@@ -269,6 +222,145 @@ fn the_print_question_waits_while_a_text_field_has_the_keyboard() {
     script_runs::poll(&mut app);
     assert!(asking(&app));
     assert!(sent.borrow().is_empty());
+}
+
+/// Text the run gives back to the Type tool is not being typed, so the question opens as the run
+/// ends. A key the person presses in the text before the question can open keeps it waiting, also
+/// with the caret back where the run left it, and so does a Copy of the text.
+#[test]
+fn the_print_question_opens_over_text_the_run_left_in_edit() {
+    for used in ["", "keys", "copy"] {
+        let (mut app, sent, _) = print_app(true);
+        let id = app.session.execute("text.create", &json!({"x": 20, "y": 80, "text": "one two", "size": 12})).unwrap()["id"].clone();
+        app.session.select_tool("type", vectorcraft_engine::ViewInfo::default()).unwrap();
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 3}));
+        menus::run_ui_command(&mut app, "ui.runScript", &json!({"source": "app.activeDocument.print();", "name": "p.js"})).unwrap().unwrap();
+        // The slices without the frame's poll, so the person can type before the question opens.
+        (0..10_000).find(|_| {
+            app.session.script_pump();
+            !app.session.script_running()
+        });
+        assert!(app.session.script_prints_waiting());
+        assert_eq!(app.session.tool_options()["editing"], id);
+        let left = app.session.tool_options();
+        match used {
+            "keys" => {
+                for key in [vectorcraft_tools::ToolKey::Left, vectorcraft_tools::ToolKey::Right] {
+                    let mods = vectorcraft_tools::Mods { shift: true, ..Default::default() };
+                    app.session.tool_key(key, mods, vectorcraft_engine::ViewInfo::default()).unwrap();
+                }
+            }
+            "copy" => assert!(crate::panels::character::text_copy(&mut app, false)),
+            _ => {}
+        }
+        for key in ["anchor", "caret"] {
+            assert_eq!(app.session.tool_options()[key], left[key], "{used}: the {key} is where the run left it");
+        }
+        script_runs::poll(&mut app);
+        assert!(!asking(&app), "{used}: the text takes the frame's input first");
+        let ctx = app.ui_ctx.clone().unwrap();
+        script_run::ask_print_over_text(&mut app, &ctx);
+        assert_eq!(asking(&app), used.is_empty(), "{used}");
+        assert!(sent.borrow().is_empty());
+    }
+}
+
+/// A character typed in the frame the question could open in goes to the text the run left in edit, and the
+/// question waits: the frame draws the canvas before it asks. Input that leaves the text as it was holds
+/// the question back for its own frame, and a window that is minimized asks although it draws no canvas.
+#[test]
+fn input_in_the_frame_the_print_question_could_open_in_goes_to_the_text() {
+    let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+    // The input, whether the window is minimized, the text after the frame, and whether the question is open
+    // after that frame and after one without input. The pointer button is still held in that one.
+    let status_bar = Pos2::new(4.0, 796.0);
+    let held = egui::Event::PointerButton { pos: status_bar, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() };
+    for (events, minimized, text, now, next) in [
+        (vec![egui::Event::PointerMoved(status_bar), held], false, "one two", false, false),
+        (vec![], false, "one two", true, true),
+        (vec![], true, "one two", true, true),
+        (vec![egui::Event::Text("a".into())], false, "a two", false, false),
+        // The A key also chooses a tool, which would end the edit. A browser sends the text before its key.
+        (vec![key(egui::Key::A, true), egui::Event::Text("a".into()), key(egui::Key::A, false)], false, "a two", false, false),
+        (vec![egui::Event::Text("a".into()), key(egui::Key::A, true), key(egui::Key::A, false)], false, "a two", false, false),
+        (vec![egui::Event::Text("a".into()), key(egui::Key::Backspace, true), egui::Event::Text("b".into())], false, "b two", false, false),
+        (vec![key(egui::Key::A, false)], false, "one two", false, true),
+        (vec![key(egui::Key::Escape, true)], false, "one two", false, true),
+    ] {
+        let (mut app, sent, _) = print_app(true);
+        let ctx = app.ui_ctx.clone().unwrap();
+        let mut time = 0.0;
+        let mut frame = |app: &mut VectorcraftApp, events: Vec<egui::Event>, minimized: bool| {
+            time += 0.1;
+            let rect = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
+            let mut raw = egui::RawInput { screen_rect: Some(rect), time: Some(time), events, ..Default::default() };
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(minimized);
+            if minimized {
+                crate::testing::part_frame(app, &ctx, raw, |app, ui| app.tick(ui.ctx()));
+            } else {
+                crate::testing::app_frame(app, &ctx, raw);
+            }
+        };
+        let id = app.session.execute("text.create", &json!({"x": 20, "y": 80, "text": "one two", "size": 12})).unwrap()["id"].clone();
+        app.session.select_tool("type", vectorcraft_engine::ViewInfo::default()).unwrap();
+        frame(&mut app, vec![], false);
+        frame(&mut app, vec![], false);
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 3}));
+        menus::run_ui_command(&mut app, "ui.runScript", &json!({"source": "app.activeDocument.print();", "name": "p.js"})).unwrap().unwrap();
+        (0..10_000).find(|_| {
+            app.session.script_pump();
+            !app.session.script_running()
+        });
+        assert!(app.session.script_prints_waiting());
+        frame(&mut app, events.clone(), minimized);
+        app.session.keep_typing().unwrap();
+        let st = app.session.active().unwrap();
+        assert_eq!(st.doc.story_text(vectorcraft_doc::NodeId(id.as_u64().unwrap())), text, "{events:?}");
+        assert_eq!(asking(&app), now, "{events:?} {minimized}");
+        frame(&mut app, vec![], minimized);
+        assert_eq!(asking(&app), next, "{events:?} {minimized}");
+        assert!(sent.borrow().is_empty());
+    }
+}
+
+/// A chord that waits until the frame that types the first text ends is still told from AltGr by the right Alt key's
+/// state at its place, also when another chord ran the pass again and the key was released in the frame.
+#[test]
+fn the_right_alt_state_of_the_first_typed_text_outlasts_its_pass() {
+    use craft::keymap::{CommandRef, Mods};
+    use craft::ui::runtime::commands::{FirePhase, FireSource, Fired};
+    use egui::{Key, Modifiers};
+    // Cmd+Alt+Y is Pixel Preview: it runs in the first pass, which is then discarded.
+    let events = [
+        tap(Key::A, Modifiers::NONE, Some("a")),
+        tap(Key::Y, cmd_alt(), None),
+        vec![right_alt(true)],
+        tap(Key::U, cmd_alt(), None),
+        vec![right_alt(false)],
+    ];
+    let mut passes = vec![];
+    let (mut app, _) = frame_of_first_text(events.concat(), |app, ctx| {
+        passes.push((craft::ui::runtime::keys::pass_events(ctx).len(), app.canvas.typed_first_text.clone()));
+    });
+    assert!(app.ui.view.pixel_preview);
+    let [(first, _), .., (last, kept)] = &passes[..] else { panic!("the pass did not run again") };
+    assert!(*first > 0);
+    assert_eq!(*last, 0, "the pass that ran again has no events");
+    let kept = kept.as_ref().unwrap();
+    let [(down, true), (up, false)] = kept.changes[..] else { panic!("{kept:?}") };
+    // The chord waits as in a browser on Windows, where AltGr comes as Ctrl and Alt held, and as in a desktop window.
+    let ctx = app.ui_ctx.clone().unwrap();
+    for (as_ctrl_alt, place, runs) in [(true, down, true), (true, down + 1, false), (true, up + 1, true), (false, down + 1, true)] {
+        app.canvas.typed_first_text = Some(crate::shortcuts::RightAlt { as_ctrl_alt, ..kept.clone() });
+        let mods = Mods { alt: true, ..Mods::CMD };
+        let mut chord = Fired::new(CommandRef::new("view.pixelPreview"), FireSource::Key, FirePhase::Press, 0.3).mods(mods);
+        chord.place = Some(place);
+        let before = app.ui.view.pixel_preview;
+        let mut out = craft::ui::runtime::frame::take_output(&ctx);
+        out.fired.push(chord);
+        let _ = app.frame_input(out);
+        assert_eq!(app.ui.view.pixel_preview != before, runs, "{as_ctrl_alt} {place}: {kept:?}");
+    }
 }
 
 /// A palette's click waits while the last run's print jobs wait for their answer, and runs after it.

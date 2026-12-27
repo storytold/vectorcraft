@@ -1,0 +1,1 @@
+A pattern tile that showed the saved preview of a placed file is drawn again once the file is read, with an effect on the placed document or without, and so is a tile whose art is filled with that pattern.

@@ -21,7 +21,7 @@ use craft::pdf::interpret::{
 use craft::pdf::syntax::Pdf;
 use craft::pdf::syntax::content::TypedIter;
 use craft::pdf::syntax::content::ops::TypedInstruction;
-use craft::pdf::syntax::object::{Array, Dict, FromBytes, MaybeRef, Name, Object, ObjectIdentifier, Stream, dict_or_stream};
+use craft::pdf::syntax::object::{Array, Dict, FromBytes, MaybeRef, Name, Number, Object, ObjectIdentifier, Stream, dict_or_stream};
 use craft::pdf::syntax::page::{Page, Resources};
 use kurbo::{Affine, BezPath, Rect};
 
@@ -32,7 +32,7 @@ use crate::import_color::ink_names;
 pub(crate) const MAX_DEPTH: u32 = 50;
 
 /// The most graphics states saved at once (PDF's own limit for nesting is 28; files nest far deeper).
-const MAX_STATES: usize = 65_536;
+pub(crate) const MAX_STATES: usize = 65_536;
 /// The interpreter's limit on saved graphics states.
 const MAX_INTERPRETER_SAVED_STATES: usize = 4_096;
 /// The most content operators walked per page (a guard against forms drawn within each other
@@ -452,6 +452,8 @@ pub(crate) struct Scan<'p> {
     /// The groups of [`Self::tags`] on hidden layers, in a file read with them off: none of their
     /// art is drawn.
     pub undrawn: HashSet<usize>,
+    /// The groups of [`Self::tags`] on hidden layers, whether their art is drawn or not.
+    pub hidden: HashSet<usize>,
     /// Content was incomplete or a scan limit was reached. No document may be returned from
     /// this scan, since its routing no longer describes every object the interpreter draws.
     pub cut: bool,
@@ -507,6 +509,9 @@ pub(crate) struct Scan<'p> {
     text_inks: Changes<[Option<u32>; 2]>,
     /// Type 3 glyph cache key -> (font cache key, whether font has /ToUnicode).
     pub type3_cache_map: HashMap<u128, (u128, bool)>,
+    /// The Type 3 fonts the page's content selects, by their cache key: content that begins text
+    /// and selects the font, the resources it is named in, and how many glyphs it has.
+    pub type3_selections: HashMap<u128, (Vec<u8>, Resources<'p>, usize)>,
 }
 
 impl Scan<'_> {
@@ -762,6 +767,8 @@ struct State<'p> {
     fill: bool,
     /// Overprint mode 1 (nonzero overprint).
     nonzero: bool,
+    /// Lines have round caps (`J` or `LC` 1).
+    round_caps: bool,
     /// The inks of fills and of strokes.
     inks: [Inks; 2],
     transfer: bool,
@@ -771,6 +778,9 @@ struct State<'p> {
     frames: usize,
     /// The current transformation matrix.
     ctm: Affine,
+    /// A box in the page's user space that holds all the clips set leave of it (`None`: no clip is
+    /// set).
+    clip: Option<Rect>,
     images: ImageState<'p>,
 }
 
@@ -881,25 +891,141 @@ impl PathShape {
     }
 }
 
+/// The path being built, as far as it tells what the interpreter draws of it.
+#[derive(Default)]
+struct BuiltPath {
+    /// `re` or `m` began a path ([`path_paint`]).
+    begun: bool,
+    /// Where the last subpath starts, in user space. `None`: the path is empty.
+    start: Option<kurbo::Point>,
+    /// The last subpath has a segment, or is closed.
+    built: bool,
+    /// The last subpath has a point other than its start.
+    leaves: bool,
+    /// The last subpath is closed: a segment after it begins another one at the same start.
+    closed: bool,
+    /// A subpath before the last is drawn by a stroke whatever its caps.
+    drawn: bool,
+    /// A box in user space that holds all the path's points, those of its curves' control points
+    /// included (`None`: the path is empty).
+    bounds: Option<Rect>,
+    /// The [`Self::bounds`] of the path that ended last.
+    ended: Option<Rect>,
+}
+
+impl BuiltPath {
+    /// Follow `op`. `true`: it strokes the path and the interpreter draws that stroke, whose line
+    /// caps are `round` or not. It draws none of an empty path, nor, unless the caps are round, of
+    /// one whose subpaths, closed or with segments, all stay at a point (ISO 32000-1 §8.5.3.2).
+    fn follow(&mut self, op: &TypedInstruction<'_, '_>, round: bool) -> bool {
+        let point = |x: f64, y: f64| kurbo::Point::new(x, y);
+        let strokes = match op {
+            TypedInstruction::MoveTo(m) => {
+                self.begin(point(m.0.as_f64(), m.1.as_f64()));
+                return false;
+            }
+            TypedInstruction::RectPath(r) => {
+                let (x, y) = (r.0.as_f64(), r.1.as_f64());
+                self.begin(point(x, y));
+                self.segment([point(x + r.2.as_f64(), y + r.3.as_f64())]);
+                self.close();
+                return false;
+            }
+            TypedInstruction::LineTo(l) => {
+                self.segment([point(l.0.as_f64(), l.1.as_f64())]);
+                return false;
+            }
+            TypedInstruction::CubicTo(c) => {
+                self.segment([point(c.0.as_f64(), c.1.as_f64()), point(c.2.as_f64(), c.3.as_f64()), point(c.4.as_f64(), c.5.as_f64())]);
+                return false;
+            }
+            TypedInstruction::CubicStartTo(c) => {
+                self.segment([point(c.0.as_f64(), c.1.as_f64()), point(c.2.as_f64(), c.3.as_f64())]);
+                return false;
+            }
+            TypedInstruction::CubicEndTo(c) => {
+                self.segment([point(c.0.as_f64(), c.1.as_f64()), point(c.2.as_f64(), c.3.as_f64())]);
+                return false;
+            }
+            TypedInstruction::ClosePath(_) => {
+                self.close();
+                return false;
+            }
+            TypedInstruction::CloseAndStrokePath(_)
+            | TypedInstruction::CloseFillAndStrokeEvenOdd(_)
+            | TypedInstruction::CloseFillAndStrokeNonZero(_) => {
+                self.close();
+                true
+            }
+            TypedInstruction::StrokePath(_) | TypedInstruction::FillAndStrokeEvenOdd(_) | TypedInstruction::FillAndStrokeNonZero(_) => true,
+            TypedInstruction::EndPath(_)
+            | TypedInstruction::FillPathEvenOdd(_)
+            | TypedInstruction::FillPathNonZero(_)
+            | TypedInstruction::FillPathNonZeroCompatibility(_) => false,
+            _ => return false,
+        };
+        // The path ends here. `begun` is [`path_paint`]'s to end.
+        let path = std::mem::replace(self, Self { begun: self.begun, ended: self.bounds, ..Self::default() });
+        strokes && path.start.is_some() && (round || path.drawn || path.last_drawn())
+    }
+
+    /// Does a stroke draw the last subpath whatever its caps? One of a start alone is still handed
+    /// to the device.
+    fn last_drawn(&self) -> bool {
+        self.start.is_some() && (self.leaves || !self.built)
+    }
+
+    fn begin(&mut self, start: kurbo::Point) {
+        self.drawn |= self.last_drawn();
+        (self.start, self.built, self.leaves, self.closed) = (Some(start), false, false, false);
+        self.reach(start);
+    }
+
+    /// The path has `point`.
+    fn reach(&mut self, point: kurbo::Point) {
+        self.bounds = Some(self.bounds.map_or(Rect::from_points(point, point), |b| b.union_pt(point)));
+    }
+
+    /// A segment through `points`. The interpreter leaves out one with no point before it.
+    fn segment<const N: usize>(&mut self, points: [kurbo::Point; N]) {
+        let Some(start) = self.start else { return };
+        if self.closed {
+            self.begin(start);
+        }
+        self.built = true;
+        self.leaves |= points.iter().any(|p| *p != start);
+        points.into_iter().for_each(|p| self.reach(p));
+    }
+
+    fn close(&mut self) {
+        if self.start.is_some() {
+            (self.built, self.closed) = (true, true);
+        }
+    }
+}
+
 /// Tracks whether an open text object has shown glyphs in a clipping mode.
 #[derive(Default)]
-struct TextClip(Option<bool>);
+struct TextClip {
+    /// `None`: no text object is open.
+    pending: Option<bool>,
+}
 
 impl TextClip {
     fn begin(&mut self) {
-        self.0 = Some(false);
+        self.pending = Some(false);
     }
 
     fn show(&mut self, mode: i64) {
         if (4..=7).contains(&mode)
-            && let Some(pending) = &mut self.0
+            && let Some(pending) = &mut self.pending
         {
             *pending = true;
         }
     }
 
     fn end(&mut self) -> bool {
-        self.0.take().unwrap_or_default()
+        self.pending.take().unwrap_or_default()
     }
 }
 
@@ -1079,6 +1205,10 @@ pub(crate) struct Walker<'w, 'p> {
     transfer_restore_uncertain: bool,
     /// The text shown since the last painted path.
     text: TextOverprint,
+    /// The path being built.
+    path: BuiltPath,
+    /// How many states were saved when the content stream walked now began ([`Self::saves`]).
+    stream_floor: (usize, usize),
     /// The inks of the text shown since the last painted path: of its fills, of its strokes.
     text_inks: [RunInk; 2],
     /// The index in [`Scan::inks`] of each list of colorant names.
@@ -1305,8 +1435,11 @@ impl<'p> Walker<'_, 'p> {
         // checked where art is drawn, so a tag that draws nothing does not block the reopen.
         let layer_on = self.ocgs.layer_visible(group);
         self.reopen_route(dict, id, Some(layer_on));
-        if !self.all_on && !layer_on {
-            self.out.undrawn.extend(group);
+        if !layer_on {
+            self.out.hidden.extend(group);
+            if !self.all_on {
+                self.out.undrawn.extend(group);
+            }
         }
         group
     }
@@ -1534,6 +1667,26 @@ impl<'p> Walker<'_, 'p> {
         }
     }
 
+    /// `Q`. The interpreter ignores one with no `q` before it in its content stream.
+    fn restore_in_stream(&mut self) {
+        let (states, unkept) = self.stream_floor;
+        if self.unkept > unkept || self.states.len() > states {
+            self.restore();
+        }
+    }
+
+    /// How many states are saved now: those kept, and those past [`MAX_STATES`].
+    fn saves(&self) -> (usize, usize) {
+        (self.states.len(), self.unkept)
+    }
+
+    /// A content stream ends: restore what it left saved, down to the `saves` before it
+    /// ([`Self::saves`]).
+    fn end_stream(&mut self, saves: (usize, usize)) {
+        self.states.truncate(saves.0);
+        self.unkept = saves.1;
+    }
+
     /// A clip is set in the current state, or a form's box clips its content ([`Self::open_frame`]).
     fn open_state_frame(&mut self, covers_page: bool) {
         self.open_frame(covers_page);
@@ -1546,6 +1699,23 @@ impl<'p> Walker<'_, 'p> {
     fn overprinting(&mut self, on: bool) {
         self.out.overprints |= on;
         self.out.zero_mode |= on && !self.state().nonzero;
+    }
+
+    /// Lines stroked now have round caps, or not.
+    fn set_round_caps(&mut self, round: bool) {
+        if let Some(state) = self.states.last_mut() {
+            state.round_caps = round;
+        }
+    }
+
+    /// A path operator draws the current path: its fill, its stroke, or one after the other.
+    fn path_drawn(&mut self, fills: bool, strokes: bool) {
+        if fills {
+            self.painted(false);
+        }
+        if strokes {
+            self.painted(true);
+        }
     }
 
     /// The interpreter draws a path: a fill (or a `stroke`) of the current one.
@@ -1563,11 +1733,14 @@ impl<'p> Walker<'_, 'p> {
         self.inks_cut |= !self.out.text_inks.set(k, std::mem::take(&mut self.text_inks).map(RunInk::ink));
     }
 
-    /// The interpreter shows text.
+    /// The interpreter shows text. An operator without a glyph (`() Tj`) draws nothing: its graphics
+    /// state counts for none of the text around it.
     fn shown(&mut self, op: &TypedInstruction<'_, '_>, res: &Resources<'p>, depth: u32, text_clip: &mut TextClip) {
+        if !shows_glyphs(op) {
+            return;
+        }
         if self.check_reopen
             && self.reopen_level().0
-            && shows_glyphs(op)
             && let Some(state) = self.states.last()
         {
             let mode = state.images.text_mode;
@@ -2169,21 +2342,26 @@ impl<'p> Walker<'_, 'p> {
         self.note_fonts(res);
         // The interpreter saves the state for each content stream, and restores what the stream
         // left saved when it ends.
-        let saved = self.states.len();
+        let saves = self.saves();
         self.save();
         let mut mask = self.state().images.mask;
         self.enter_form_mask(dict, &mut mask);
-        if self.states.len() > saved
+        if self.states.len() > saves.0
             && let Some(state) = self.states.last_mut()
         {
             state.images.mask = mask;
         }
-        let mut has_path = false;
+        // The interpreter has one path for a page and its forms: a form starts without one, and
+        // what it leaves goes on after it.
+        self.path = BuiltPath::default();
         let mut shape = PathShape::default();
         let mut text_clip = TextClip::default();
-        self.walk_ops(&mut iter, res, depth, &mut has_path, &mut shape, &mut text_clip);
+        let own = self.saves();
+        let floor = std::mem::replace(&mut self.stream_floor, own);
+        self.walk_ops(&mut iter, res, depth, &mut shape, &mut text_clip);
+        self.stream_floor = floor;
         self.out.cut |= !blank_tail(data.get(iter.committed()..).unwrap_or_default());
-        self.states.truncate(saved);
+        self.end_stream(saves);
     }
 
     /// Scan the same stream windows as the interpreter without materializing the page.
@@ -2191,19 +2369,19 @@ impl<'p> Walker<'_, 'p> {
     fn page(&mut self, page: &Page<'p>) {
         let resources = page.resources();
         self.note_fonts(resources);
-        let saved = self.states.len();
+        let saves = self.saves();
         self.save();
+        self.stream_floor = self.saves();
         let mut content = page.content_reader();
         let mut window = Vec::new();
         let limit = max_window();
         let mut exhausted = false;
-        let mut has_path = false;
         let mut shape = PathShape::default();
         let mut text_clip = TextClip::default();
         loop {
             let (committed, needs_more) = {
                 let mut ops = TypedIter::new_window(&window, exhausted);
-                self.walk_ops(&mut ops, resources, 0, &mut has_path, &mut shape, &mut text_clip);
+                self.walk_ops(&mut ops, resources, 0, &mut shape, &mut text_clip);
                 (ops.committed(), ops.needs_more())
             };
             if committed > window.len() {
@@ -2234,7 +2412,7 @@ impl<'p> Walker<'_, 'p> {
             }
         }
         self.out.cut |= content.truncated();
-        self.states.truncate(saved);
+        self.end_stream(saves);
         self.close_frames(self.state().frames);
     }
 
@@ -2264,6 +2442,32 @@ impl<'p> Walker<'_, 'p> {
         }
     }
 
+    /// Does the walk know which graphics state the interpreter draws with, past its limits too?
+    fn follows_state(&self) -> bool {
+        !self.ctm_lost && self.unkept == 0 && self.states.len() < MAX_INTERPRETER_SAVED_STATES
+    }
+
+    /// The path that just ended is a clip from now on, if `W` or `W*` made it one (`clips`; ISO
+    /// 32000-1 §8.5.4). Followed as the interpreter keeps the box round what its clips leave: a
+    /// form's `/BBox` isn't one of them.
+    fn clip_to_path(&mut self, clips: bool) {
+        let followed = self.follows_state();
+        let (true, Some(bounds), Some(state)) = (clips, self.path.ended, self.states.last_mut()) else { return };
+        let clip = state.ctm.transform_rect_bbox(bounds);
+        // The interpreter widens a clip with no width or no height, but not both, to a pixel.
+        let flat = (bounds.width() == 0.0) != (bounds.height() == 0.0);
+        if !followed || flat || !clip.is_finite() {
+            return;
+        }
+        state.clip = Some(state.clip.map_or(clip, |before| before.intersect(clip)));
+    }
+
+    /// The clips set leave no area: the interpreter skips the forms drawn there.
+    fn skips_forms(&self) -> bool {
+        let clip = self.states.last().and_then(|s| s.clip);
+        self.follows_state() && clip.is_some_and(|c| c.width() <= 0.0 || c.height() <= 0.0)
+    }
+
     fn walk_xobject(&mut self, s: &Stream<'p>, res: &Resources<'p>, depth: u32) {
         if !self.is_visible() {
             self.hidden_xobject(s, res, depth, self.state().images.text_mode, self.ctm());
@@ -2281,7 +2485,7 @@ impl<'p> Walker<'_, 'p> {
         if d.get::<Name<'_>>(b"Subtype").as_deref() != Some(b"Form") || d.get::<[f32; 4]>(b"BBox").is_none() {
             return;
         }
-        if !self.note_xobject_visibility(d, (true, true)) {
+        if self.skips_forms() || !self.note_xobject_visibility(d, (true, true)) {
             return;
         }
         if depth >= MAX_DEPTH {
@@ -2321,15 +2525,7 @@ impl<'p> Walker<'_, 'p> {
         }
     }
 
-    fn walk_ops(
-        &mut self,
-        iter: &mut TypedIter<'_>,
-        res: &Resources<'p>,
-        depth: u32,
-        has_path: &mut bool,
-        shape: &mut PathShape,
-        text_clip: &mut TextClip,
-    ) {
+    fn walk_ops(&mut self, iter: &mut TypedIter<'_>, res: &Resources<'p>, depth: u32, shape: &mut PathShape, text_clip: &mut TextClip) {
         while let Some(op) = iter.next() {
             self.ops += 1;
             if self.ops > self.max_ops || self.out.tags.len() >= MAX_TAGS {
@@ -2339,8 +2535,10 @@ impl<'p> Walker<'_, 'p> {
             if self.check_reopen {
                 shape.follow(&op, self.to_page(self.ctm()));
             }
-            if let Some(sides) = path_paint(&op, has_path) {
+            let strokes = self.path.follow(&op, self.states.last().is_some_and(|s| s.round_caps));
+            if let Some(sides) = path_paint(&op, &mut self.path.begun) {
                 self.follow_path_paint(sides, res);
+                self.clip_to_path(shape.clip);
                 if let Some(covers_page) = self.frame_clips(shape) {
                     self.open_state_frame(covers_page);
                 }
@@ -2381,11 +2579,12 @@ impl<'p> Walker<'_, 'p> {
                         state.variable_storage |= mode.0.as_f32() >= 4.0;
                     }
                 }
+                TypedInstruction::LineCap(cap) => self.set_round_caps(cap.0.as_i64() == 1),
                 TypedInstruction::BeginText(_) => text_clip.begin(),
                 TypedInstruction::EndText(_) if text_clip.end() => self.open_state_frame(false),
                 TypedInstruction::Transform(t) => self.concat(cm_matrix(&t)),
                 TypedInstruction::SaveState(_) => self.save(),
-                TypedInstruction::RestoreState(_) => self.restore(),
+                TypedInstruction::RestoreState(_) => self.restore_in_stream(),
                 TypedInstruction::SetGraphicsState(gs) => {
                     if let Some(d) = res.get_ext_g_state(gs.0) {
                         let mut selection = self.state().images;
@@ -2397,6 +2596,7 @@ impl<'p> Walker<'_, 'p> {
                         // Without `/op`, `/OP` sets both.
                         s.fill = d.get::<bool>(b"op").or(stroke).unwrap_or(s.fill);
                         s.nonzero = d.get::<u8>(b"OPM").map_or(s.nonzero, |m| m != 0);
+                        s.round_caps = d.get::<Number>(b"LC").map_or(s.round_caps, |cap| cap.as_i64() == 1);
                         s.variable_storage |= d.get::<Object<'_>>(b"D").is_some();
                         if let Some(transfer) = d.get::<Object<'_>>(b"TR2").or_else(|| d.get::<Object<'_>>(b"TR")) {
                             s.transfer = !matches!(transfer, Object::Name(_));
@@ -2414,16 +2614,17 @@ impl<'p> Walker<'_, 'p> {
                         state.images.font = font;
                     }
                 }
-                TypedInstruction::FillPathEvenOdd(_) | TypedInstruction::FillPathNonZero(_) | TypedInstruction::FillPathNonZeroCompatibility(_) => {
-                    self.painted(false);
-                }
-                TypedInstruction::StrokePath(_) | TypedInstruction::CloseAndStrokePath(_) => self.painted(true),
-                TypedInstruction::FillAndStrokeEvenOdd(_)
+                TypedInstruction::FillPathEvenOdd(_)
+                | TypedInstruction::FillPathNonZero(_)
+                | TypedInstruction::FillPathNonZeroCompatibility(_)
+                | TypedInstruction::StrokePath(_)
+                | TypedInstruction::CloseAndStrokePath(_)
+                | TypedInstruction::FillAndStrokeEvenOdd(_)
                 | TypedInstruction::FillAndStrokeNonZero(_)
                 | TypedInstruction::CloseFillAndStrokeEvenOdd(_)
                 | TypedInstruction::CloseFillAndStrokeNonZero(_) => {
-                    self.painted(false);
-                    self.painted(true);
+                    let fills = !matches!(op, TypedInstruction::StrokePath(_) | TypedInstruction::CloseAndStrokePath(_));
+                    self.path_drawn(fills, strokes);
                 }
                 // Drawn when the interpreter can read the shading (the page's count tells), as a
                 // fill in a state of its own, in the shading's ink.
@@ -2804,7 +3005,15 @@ pub(crate) fn scan_page<'p>(
     let walked = walk_page(page, ocgs, all_on, None, fonts, max_form_bytes);
     #[cfg(any(test, feature = "read-count"))]
     FORM_CONTENT_WALKED.with(|n| n.set(n.get().saturating_add(walked.form_content)));
-    let scan = walked.out;
+    let mut scan = walked.out;
+    scan.type3_selections = walked
+        .selected_fonts
+        .into_iter()
+        .map(|(key, font)| {
+            let glyphs = font.font.get::<Dict<'_>>(b"CharProcs").map_or(0, |procedures| procedures.len());
+            (key, (font.select, font.resources, glyphs))
+        })
+        .collect();
     if scan.cut { Err(incomplete_content()) } else { Ok(scan) }
 }
 
@@ -2871,6 +3080,8 @@ pub(crate) fn walk_page<'w, 'p>(
         transfer_seen: false,
         transfer_restore_uncertain: false,
         text: TextOverprint::None,
+        path: BuiltPath::default(),
+        stream_floor: (0, 0),
         text_inks: [RunInk::None; 2],
         ink_index: HashMap::new(),
         inks_cut: false,

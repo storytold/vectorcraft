@@ -16,6 +16,7 @@ mod ico;
 mod layers;
 mod pdf_deps;
 mod pngsuite;
+mod reader_growth;
 mod rustc_lock;
 mod script_corpus;
 mod sha256;
@@ -44,15 +45,20 @@ commands:
                   is_ok/is_some checks, unguarded .all(), no assertion, early returns, unset env
                   gates, constant echoes, exact pixels... (xtask/src/test_lint.rs); --all lists every hit
                   by crate and never fails
+  command-params  check the params texts of the engine's commands: fail on a parameter that a command's
+                  code reads, or a test gives it, and its text does not list, and on an id that a test
+                  runs and no command has
+  catalog-rows    check the language catalogs for the rows that tests need: fail on a string in a list such as
+                  UI_STRINGS that a catalog has no row for (xtask/src/test_lint/catalog_rows.rs)
   i18n-report     list the strings each language's catalog lacks, shown in English (fails only on a
                   broken scan; ci runs it too)
   ui-commands     regenerate crates/mcp/src/ui_catalog.rs from desktop UI_COMMANDS; --check fails on drift
-  pdf-deps        verify immutable shared PDF writer and patched Krilla sources
+  pdf-deps        verify immutable shared PDF writer, patched Krilla and patched usvg sources
   layers          enforce the crate dependency layering (plan/architecture.md §3)
   wasm            cargo check --target wasm32-unknown-unknown for the wasm-safe crates, the web app and its plug-in worker;
                   a lint warning in a workspace crate fails it
   test            the workspace tests (cargo nextest when installed, else cargo test), then the doctests
-  ci              fmt --check, clippy -D warnings, test, doctests, no-bundled-fonts, no-bundled-fonts-tests, font-folder-tests, pdf-deps, assets, brands, grant-sites, cursors (warnings only), test-lint, ui-commands --check, layers, wasm (stops at first failure)
+  ci              fmt --check, clippy -D warnings, test, doctests, no-bundled-fonts, no-bundled-fonts-tests, font-folder-tests, pdf-deps, assets, brands, grant-sites, cursors (warnings only), test-lint, command-params, catalog-rows, ui-commands --check, layers, wasm (stops at first failure)
   ci shard        shard $GATE_SHARD of $GATE_SHARDS of ci's tests (xtask/src/shards.rs): from the
                   nextest archive in $NEXTEST_ARCHIVE_FILE when set, otherwise it builds them and
                   also runs the doctests of its crates
@@ -84,6 +90,14 @@ commands:
                   VECTORCRAFT_BUILD_SHA
   ico <out.ico> <png>...
                   pack PNGs into a Windows .ico (used by packaging/icons.sh)
+  reader-growth [<words in a case's name>]
+                  read files of repeated parts with every file reader in release mode, each at two
+                  sizes, one with four times the parts of the other; fails when the larger file
+                  takes more than 8 times as long or asks for more than 8 times the memory, what
+                  a file of one part takes left out. It also fails if the larger file holds more
+                  than its case allows or is refused for a reason the case doesn't name.
+                  A larger file that takes under 100 ms is too quick to compare times
+                  (not part of ci: it compares times)
   scripts --pass-rate [--report <path>]
                   run each script in corpus/scripts headless in a process of its own and report how
                   many pass, as JSON (default target/script-corpus/report-<time>-<pid>.json, a new
@@ -103,7 +117,13 @@ fn main() -> ExitCode {
     if let Some(lock) = std::env::var_os(rustc_lock::LOCK_ENV).filter(|l| !l.is_empty()) {
         return rustc_lock::wrap(Path::new(&lock), &std::env::args_os().skip(1).collect::<Vec<_>>());
     }
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = match std::env::args_os().skip(1).map(std::ffi::OsString::into_string).collect() {
+        Ok(args) => args,
+        Err(arg) => {
+            eprintln!("error: the argument {} is not Unicode", arg.display());
+            return ExitCode::FAILURE;
+        }
+    };
     let rest: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
     let result = match args.first().map(String::as_str) {
         Some("assets") => assets::run(&root()),
@@ -111,6 +131,8 @@ fn main() -> ExitCode {
         Some("cursors") => cursors::run(&root()),
         Some("grant-sites") => grant_sites::run(&root()),
         Some("test-lint") => test_lint::run(&root(), &rest),
+        Some("command-params") => test_lint::command_reads::run(&root()),
+        Some("catalog-rows") => test_lint::catalog_rows::run(&root()),
         Some("i18n-report") => cmd_i18n_report(),
         Some("ui-commands") => ui_commands::run(&root(), rest.contains(&"--check")),
         Some("layers") => cmd_layers(),
@@ -125,6 +147,7 @@ fn main() -> ExitCode {
         Some("ci") => cmd_ci(),
         Some("shards") => shards::run().map(drop),
         Some("corpus") => cmd_corpus_args(&rest),
+        Some("reader-growth") => reader_growth::run(&rest),
         Some("scripts") => script_corpus::scripts(&rest),
         Some("bundle") => bundle::run(&root()),
         Some("font-folder") => font_folder::run(&root(), &rest),
@@ -249,6 +272,7 @@ fn cmd_layers() -> Result<(), String> {
         println!("{:<28} {:<14} {}", c.name, layers::describe(layers::classify(&c.name)), ws.join(", "));
     }
     let mut violations: Vec<String> = layers::check(&crates).iter().map(ToString::to_string).collect();
+    violations.extend(layers::harness_in_a_product(&meta)?);
     violations.extend(doc_tests::check(&meta)?);
     println!();
     if violations.is_empty() {
@@ -264,7 +288,7 @@ fn cmd_layers() -> Result<(), String> {
 }
 
 /// Workspace packages that must build for wasm32: all L0–L5 crates, the egui
-/// shell, and the web app and its plug-in worker (their wasm-only code is compiled by nothing
+/// shell and its dialogs, and the web app and its plug-in worker (their wasm-only code is compiled by nothing
 /// else). Each comes with its
 /// package id, which `-p` takes where the name would be ambiguous: craft-libs builds against this
 /// repo's geom and pathops by git, so the graph can hold a second, older copy of a workspace crate.
@@ -275,7 +299,7 @@ fn wasm_set() -> Result<Vec<(String, String)>, String> {
     layers::from_metadata(&meta)?
         .into_iter()
         .filter(|c| match layers::classify(&c.name) {
-            Some(layers::Class::Layer(l)) => l <= 5 || layers::short_name(&c.name) == "ui-egui",
+            Some(layers::Class::Layer(l)) => l <= 5 || matches!(layers::short_name(&c.name), "ui-egui" | "ui-dialogs"),
             Some(layers::Class::Standalone) => true,
             _ => matches!(layers::short_name(&c.name), "web" | "plugin-worker"),
         })
@@ -493,9 +517,8 @@ fn cmd_ci_shard() -> Result<(), String> {
 /// binaries with a filterset. A split's later parts run the same binaries as part 1, so their
 /// archive is a copy of part 1's.
 ///
-/// The build runs its compiles through [`rustc_lock`], so the library test harnesses of
-/// vectorcraft-engine and vectorcraft-ui-egui (about 13 and 10 GiB of memory each to compile)
-/// each compile alone, and the build fits in the 16 GB hosted runner.
+/// The build runs its compiles through [`rustc_lock`], which starts one only while its memory fits
+/// beside the compiles already running, so the build fits in the 16 GB hosted runner.
 ///
 /// In a leg that saves the cache, the build records its units in `CRAFT_CACHE_UNITS`
 /// (xtask/src/cache_units.rs), xtask's own build included, except the integration tests'
@@ -517,9 +540,9 @@ fn cmd_ci_archive() -> Result<(), String> {
     if all.len() < archived_crates(&archived).len() {
         let _ = WITHOUT_LIBRARY.set(members_without_library(&metadata()?));
     }
-    let lock = rustc_lock::lock_file();
-    let built = archive_build(&all, &lock).and_then(|(c, what)| cache_units::run_split(c, &what));
-    let _ = std::fs::remove_file(&lock);
+    let lock = rustc_lock::lock_folder()?;
+    let built = archive_build(&all, lock.path()).and_then(|(c, what)| cache_units::run_split(c, &what));
+    drop(lock);
     let integration = built?;
     for (i, (shard, r)) in checked.iter().zip(archived).enumerate() {
         let file = dir.join((i + 1).to_string()).join(&name);
@@ -647,8 +670,8 @@ fn archive_selection(runs: &[&shards::Run], skip: &[String], what: &str) -> Vec<
 }
 
 /// The `cargo test --no-run` command that builds the library, binary and integration tests of
-/// `crates` (every shard's), with its compiles going through [`rustc_lock`] and the lock file
-/// `lock`, and its description.
+/// `crates` (every shard's), with its compiles going through [`rustc_lock`] and its lock files in
+/// the folder `lock`, and its description.
 fn archive_build(crates: &[shards::Member], lock: &Path) -> Result<(Command, String), String> {
     let targets = all_targets(crates);
     let mut c = archive_cargo();
@@ -949,6 +972,8 @@ fn ci_steps() -> Vec<Step> {
         ("grant-sites", Box::new(|| grant_sites::run(&root()))),
         ("cursors", Box::new(|| cursors::run(&root()))),
         ("test-lint", Box::new(|| test_lint::run(&root(), &[]))),
+        ("command-params", Box::new(|| test_lint::command_reads::run(&root()))),
+        ("catalog-rows", Box::new(|| test_lint::catalog_rows::run(&root()))),
         ("i18n-report", Box::new(cmd_ci_i18n_report)),
         ("ui-commands", Box::new(|| ui_commands::run(&root(), true))),
         ("layers", Box::new(cmd_layers)),
@@ -1024,18 +1049,52 @@ fn i18n_report_packages(select: &[String], shown: &str) -> Result<(), String> {
 }
 
 /// [`cmd_ci_i18n_report`] from the nextest archive `file` of a `ci shard` that tests
-/// vectorcraft-ui-egui.
+/// vectorcraft-ui-egui. The archive of a pull request that changes only vectorcraft-ui-egui-tests
+/// leaves that crate out, and then there is no report to run.
 fn i18n_report_archive(file: &Path) -> Result<(), String> {
-    let mut c = cargo();
-    c.args(["nextest", "run", "--archive-file"]).arg(file).arg("--workspace-remap").arg(root());
+    let nextest = |sub: &str| {
+        let mut c = cargo();
+        c.args(["nextest", sub, "--archive-file"]).arg(file).arg("--workspace-remap").arg(root());
+        c
+    };
+    let shown = format!("--archive-file {}", file.display());
+    let mut c = nextest("list");
+    c.args(["--color", "never", "--list-type", "binaries-only", "--message-format", "json"]);
+    let out = c.stderr(Stdio::inherit()).output().map_err(|e| format!("cargo nextest list {shown}: failed to spawn: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("cargo nextest list {shown}: exited with {}", out.status));
+    }
+    if !lists_binary(&String::from_utf8_lossy(&out.stdout), "vectorcraft-ui-egui").map_err(|e| format!("cargo nextest list {shown}: {e}"))? {
+        eprintln!("i18n-report: skipped, the archive has no tests of vectorcraft-ui-egui");
+        return Ok(());
+    }
+    let mut c = nextest("run");
     c.args(["--no-capture", "-E", "test(=i18n::tests::untranslated_report)"]);
-    run(c, &format!("cargo nextest run --archive-file {} --no-capture -E 'test(=i18n::tests::untranslated_report)'", file.display()))
+    run(c, &format!("cargo nextest run {shown} --no-capture -E 'test(=i18n::tests::untranslated_report)'"))
+}
+
+/// Whether `list`, the output of `cargo nextest list --list-type binaries-only --message-format json`, has the test binary
+/// `id`. The library tests of a package have the package's name.
+fn lists_binary(list: &str, id: &str) -> Result<bool, String> {
+    let list: serde_json::Value = serde_json::from_str(list).map_err(|e| format!("invalid JSON listing: {e}"))?;
+    let binaries = list.get("rust-binaries").and_then(serde_json::Value::as_object).ok_or("JSON listing has no `rust-binaries` map")?;
+    Ok(binaries.contains_key(id))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use shards::{Group, Split, Targets};
+
+    #[test]
+    fn the_i18n_report_looks_for_the_interfaces_own_tests_in_the_archive() {
+        let ui = "vectorcraft-ui-egui";
+        let whole = r#"{"rust-binaries":{"vectorcraft-ui-egui":{},"vectorcraft-ui-egui-tests":{}}}"#;
+        assert_eq!(lists_binary(whole, ui), Ok(true));
+        assert_eq!(lists_binary(r#"{"rust-binaries":{"vectorcraft-ui-egui-tests":{},"vectorcraft-ui-egui::safe_mode":{}}}"#, ui), Ok(false));
+        assert!(lists_binary("{}", ui).is_err());
+        assert!(lists_binary("invalid JSON", ui).is_err());
+    }
 
     /// Check the panels and each browser binary separately so Cargo feature unification
     /// cannot hide a missing random source in one of them.
@@ -1094,9 +1153,9 @@ mod tests {
         let all = archived_crates(&archived);
         assert_eq!(all, members, "every crate once, from the runs that name it");
         let args = |c: &Command| c.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
-        let lock = Path::new("/tmp/rustc.lock");
+        let lock = Path::new("/tmp/rustc-locks");
         let (build, what) = archive_build(&all, lock).unwrap();
-        // Its compiles go through xtask's lock, which keeps the largest test harnesses apart.
+        // Its compiles go through xtask, which keeps the memory they need together within the runner's.
         let env = |key: &str| build.get_envs().find(|(k, _)| *k == key).and_then(|(_, v)| v);
         assert_eq!(env(rustc_lock::LOCK_ENV), Some(lock.as_os_str()));
         assert_eq!(env("RUSTC_WRAPPER"), Some(std::env::current_exe().unwrap().as_os_str()));
@@ -1240,7 +1299,8 @@ mod tests {
     fn compiled_and_fresh(stdout: &str) -> (Vec<String>, Vec<String>) {
         let (fresh, compiled): (Vec<_>, Vec<_>) = stdout
             .lines()
-            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|l| l.starts_with('{'))
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
             .filter(|m| m["reason"] == "compiler-artifact")
             .partition(|m| m["fresh"] == true);
         let names = |ms: Vec<serde_json::Value>| ms.iter().map(|m| m["target"]["name"].as_str().unwrap().to_owned()).collect();

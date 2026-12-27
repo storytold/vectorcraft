@@ -14,6 +14,7 @@ use vectorcraft_tools::addons::parametric_shape::{CREATE, EDIT, KEY, apply, read
 use super::super::super::edit::{copy_above, outermost, refuse_symbol_part};
 use super::super::super::menucmds::whole_or;
 use super::super::super::object::{self, same_corner_anchor};
+use super::super::super::oncanvas::drawing_into;
 use super::super::super::{CommandSpec, bad, check_switches, checked_id, checked_ids_or_selection, cmd, given, has_doc, has_selection};
 use crate::{EngineError, Result, Session};
 
@@ -40,7 +41,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Parametric Shape",
             [],
             None,
-            "{id, kind?, center?, width?, height?, rotation?: degrees clockwise (0: upright), count?, a?, b?, radius?, sliceStart?, sliceEnd?, reference?: 0..8 (a point on the bounding box's 9-point grid, measured using the box's stored angle, which may differ from the shape's rotation), strokes?, symbolArtStrokes?, patterns?: bool (Scale Strokes & Effects, its scaling of symbol instances' art strokes and Transform Patterns, as object.scale takes them; default: the preferences)} change a parametric shape's numbers (as addon.pathtools.shape.create takes them; a new kind takes its own defaults for the values not given), as one undo step; a new center, size or rotation moves, scales or turns the object as a transform does, so a linked opacity mask, placed gradients and (with `patterns`) pattern tiles go with it, and with `strokes` its strokes and effects scale; with `reference` and no `center`, that point of the bounding box keeps its place (as object.setBounds keeps it; snapping to the pixel grid and an attachment to a path apply afterwards), with `center` the shape's center moves to it, otherwise the center stays; with none, or the same ones, nothing changes → {id, shape (its numbers now; null when snapping to the pixel grid left a plain path)}",
+            "{id, kind?, center?, width?, height?, rotation?: degrees clockwise (0: upright), count?, a?, b?, radius?, sliceStart?, sliceEnd?, reference?: 0..8 (a point on the bounding box's 9-point grid, measured using the box's stored angle, which may differ from the shape's rotation), basis?: \"box\"|\"page\" (the bounding box that reference is a point of: box, the default, the one at the stored angle; page, the one square to the page), strokes?, symbolArtStrokes?, patterns?: bool (Scale Strokes & Effects, its scaling of symbol instances' art strokes and Transform Patterns, as object.scale takes them; default: the preferences)} change a parametric shape's numbers (as addon.pathtools.shape.create takes them; a new kind takes its own defaults for the values not given), as one undo step; a new center, size or rotation moves, scales or turns the object as a transform does, so a linked opacity mask, placed gradients and (with `patterns`) pattern tiles go with it, and with `strokes` its strokes and effects scale; with `reference` and no `center`, that point of the bounding box keeps its place (as object.setBounds keeps it; snapping to the pixel grid and an attachment to a path apply afterwards), with `center` the shape's center moves to it, otherwise the center stays; with none, or the same ones, nothing changes → {id, shape (its numbers now; null when snapping to the pixel grid left a plain path)}",
             has_doc,
             set
         ),
@@ -110,6 +111,7 @@ fn reshape(n: &mut Node, old: &ParametricShape, new: &ParametricShape, sc: Scali
     let path = outline(new, cmd)?;
     if let Some(xf) = carry(old, new) {
         n.transform(xf, sc);
+        n.drop_plain_port_frame();
     }
     shape_node(n, new, path);
     Ok(())
@@ -169,16 +171,22 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let parent = s.doc()?.target_parent()?;
     let look = s.new_art_look(s.paint.fill.clone(), s.paint.stroke.clone(), s.paint.stroke_width);
     // shortcut: always on top of the insertion layer, as Draw Normal; honour Draw Behind/Inside if asked.
-    let id = s.edit(CREATE, |d, sel| {
-        let id = d.alloc_id();
-        let mut n = Node::new(id, NodeKind::Path { path: PathData::default(), rule: FillRule::NonZero, live: None, clipping: false, guide: false });
-        shape_node(&mut n, &shape, path);
-        look.apply(d, &mut n);
-        d.insert(parent, usize::MAX, n)?;
-        sel.set([id]);
-        Ok(id)
+    let id = drawing_into(s, parent, |s, art| {
+        s.edit(CREATE, |d, sel| {
+            let id = d.alloc_id();
+            let mut n =
+                Node::new(id, NodeKind::Path { path: PathData::default(), rule: FillRule::NonZero, live: None, clipping: false, guide: false });
+            shape_node(&mut n, &shape, path);
+            look.apply(d, &mut n);
+            art.store(&mut n);
+            d.insert(parent, usize::MAX, n)?;
+            sel.set([id]);
+            Ok(id)
+        })
     })?;
-    Ok(json!({ "id": id.0, "shape": to_json(&shape) }))
+    // The numbers as they are stored, which `addon.pathtools.shape.set` takes.
+    let made = s.doc()?.doc.node(id).and_then(read);
+    Ok(json!({ "id": id.0, "shape": made.map_or(Value::Null, |c| to_json(&c)) }))
 }
 
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
@@ -197,13 +205,15 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         },
         None => None,
     };
+    let page = object::choice(p, C, "basis", &["box", "page"])? == Some("page");
     let shape = apply(old, p).map_err(|e| bad(C, e))?;
     if shape != old {
-        // Keep the reference point in the box's stored orientation. Measure the new outline the
-        // same way, using geometric bounds if preview bounds were unavailable.
+        // Keep the reference point in the box's stored orientation, or with `basis` "page" on the box
+        // square to the page. Measure the new outline the same way, using geometric bounds if preview
+        // bounds were unavailable.
         let how = s.bounds_measure();
         let geometric = effects::preview::Measure { preview: false, ..how };
-        let boxed = |d: &Document, m: effects::preview::Measure| effects::preview::oriented_bounds_with(d, &[id], m).map(|b| (m, b));
+        let boxed = |d: &Document, m: effects::preview::Measure| effects::preview::box_bounds_with(d, &[id], m, page).map(|b| (m, b));
         let keep = match reference.filter(|_| p.get("center").is_none_or(Value::is_null)) {
             Some(i) => {
                 let d = &s.doc()?.doc;

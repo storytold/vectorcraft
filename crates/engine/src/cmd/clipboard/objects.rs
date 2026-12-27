@@ -11,6 +11,8 @@
 //! per-node transform; images keep theirs) and returns a [`Clipboard`] the existing paste path
 //! takes as it takes a same-app copy.
 
+mod budget;
+mod images;
 mod read;
 mod text;
 mod write;
@@ -50,6 +52,8 @@ pub enum Requirement {
     GradientSpread,
     /// How a gradient interpolates colors.
     GradientMethod,
+    /// A gradient's smooth mix through its midpoints.
+    GradientMidpoints,
     /// How a gradient follows or crosses a stroke.
     StrokeGradient,
     /// A brush applied to a stroke.
@@ -133,6 +137,7 @@ pub fn requirement(name: &str) -> Option<Requirement> {
         needs::DIAMOND_GRADIENT => Requirement::DiamondGradient,
         needs::GRADIENT_SPREAD => Requirement::GradientSpread,
         needs::GRADIENT_METHOD => Requirement::GradientMethod,
+        needs::GRADIENT_MIDPOINTS => Requirement::GradientMidpoints,
         needs::STROKE_GRADIENT => Requirement::StrokeGradient,
         needs::BRUSH => Requirement::Brush,
         needs::WIDTH_PROFILE => Requirement::WidthProfile,
@@ -177,7 +182,10 @@ fn to_objects(clip: &Clipboard) -> Payload {
 }
 
 pub(super) fn to_objects_with_limit(clip: &Clipboard, offer_limit: usize) -> Option<Payload> {
-    let writer = write::Writer::new(clip, offer_limit);
+    // Another app draws the objects as their document does (VectorCraft's own copy keeps the fills).
+    let drawn = clip.dont_fill_open_paths.then(|| clip.with_document(&clip.own_document().with_open_fills_hidden()));
+    let writer = write::Writer::new(drawn.as_ref().unwrap_or(clip), offer_limit);
+    let _profiles = vectorcraft_render::keep_cmyk_profiles();
     vectorcraft_color::cms::with_active(writer.color_spaces(), || writer.payload())
 }
 
