@@ -532,7 +532,7 @@ fn piece_gradient_expands(d: &Document, l: &Node) -> bool {
     })
 }
 
-/// What [`expand_painting`] runs on a selected object of the document that holds a group with fills or
+/// What `expand_painting` runs on a selected object of the document that holds a group with fills or
 /// strokes of its own.
 pub(crate) type PaintGroups<'a> = dyn FnMut(&mut Document, NodeId) -> Result<()> + 'a;
 
@@ -547,6 +547,7 @@ fn expand(s: &mut Session, p: &Value) -> Result<Value> {
 /// of symbol instances. Expansion fails if replacing a symbol instance or placed document changes
 /// what a group paints. Blends become steps while their keys are still live. Live objects discard
 /// their own unused paint only when their effects cannot read it.
+#[cfg(feature = "craft-objects")]
 pub(crate) fn expand_painting(s: &mut Session, p: &Value, paint: &mut PaintGroups<'_>) -> Result<Value> {
     expand_with(s, p, Some(paint))
 }
