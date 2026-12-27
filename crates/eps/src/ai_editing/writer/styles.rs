@@ -2381,7 +2381,7 @@ impl Writer<'_> {
         let patterns = patterned.then(|| self.style_patterns(&orig.appearance));
         let text = text
             .filter(|_| !brushed || self.brush_seeds_fit(orig))
-            .filter(|t| object_reads(doc, orig, t, &mut self.styles.parsed, patterns.as_ref()))
+            .filter(|t| object_reads(doc, orig, t, &mut self.styles.parsed, patterns.as_ref(), Some((n, &mut self.stroke_bound_pairs))))
             .filter(|t| !brushed || (self.shades_as_drawn(orig) && self.brushed_style_reads(t, parts, orig)));
         let checks = self.checks_left;
         let text = text.filter(|t| !compared || draws_as_look(doc, n, orig, t, &mut self.styles.parsed, &mut self.checks_left));
@@ -2409,7 +2409,7 @@ impl Writer<'_> {
             self.styles.wanted.insert(id);
             return None;
         };
-        let reads = object_reads(doc, orig, text, &mut self.styles.parsed, None)
+        let reads = object_reads(doc, orig, text, &mut self.styles.parsed, None, Some((n, &mut self.stroke_bound_pairs)))
             && (!compared || draws_as_look(doc, n, orig, text, &mut self.styles.parsed, &mut self.checks_left));
         reads.then(|| name.clone())
     }
@@ -2429,7 +2429,7 @@ impl Writer<'_> {
         let Some(text) = self.style_text(&plain(appearance), Xy::of(orig), on) else { return false };
         let mut stand_in = orig.clone();
         stand_in.appearance = plain(&orig.appearance).into();
-        object_reads(self.doc, &stand_in, &text, &mut self.styles.parsed, None)
+        object_reads(self.doc, &stand_in, &text, &mut self.styles.parsed, None, None)
     }
 
     /// Define the patterns that `n`'s own fills and strokes paint with. False when one can't be
@@ -5031,7 +5031,14 @@ fn in_document_colors<'a>(doc: &Document, ap: &'a Appearance) -> Cow<'a, Appeara
 /// ([`distorts_apart`]) is read as it is on type only, which stays type with a warning
 /// ([`Writer::with_style`]). `parsed` holds the texts already parsed, and `patterns` the patterns that
 /// type's style paints with.
-fn object_reads(doc: &Document, n: &Node, text: &str, parsed: &mut Parsed, patterns: Option<&StylePatterns>) -> bool {
+fn object_reads(
+    doc: &Document,
+    n: &Node,
+    text: &str,
+    parsed: &mut Parsed,
+    patterns: Option<&StylePatterns>,
+    look: Option<(&Node, &mut usize)>,
+) -> bool {
     if !matches!(n.kind, NodeKind::Text(_)) && distorts_apart(&n.appearance) {
         return false;
     }
@@ -5067,6 +5074,21 @@ fn object_reads(doc: &Document, n: &Node, text: &str, parsed: &mut Parsed, patte
     let colors = in_document_colors(doc, &n.appearance);
     let mut expected = appearance_in_path_coords(&colors, node_closure(n));
     leave_out_brush_settings(&mut expected);
+    let measured = |e: &Effect| e.visible && vectorcraft_effects::takes_stroke_bounds(&e.id);
+    let key = vectorcraft_effects::STROKE_BOUNDS;
+    if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && read.appearance.effects.iter().any(measured) {
+        if let Some((look, left)) = look {
+            if *left > 0 && read.appearance.has_drawn_stroke() {
+                // The parsed style starts with stroke bounds off.
+                crate::import::measure_with_strokes(n, &mut read.appearance, &strokes_as_written(look), &HashSet::new(), left);
+            }
+        } else {
+            // The pattern preflight checks only the style text.
+            for e in expected.to_mut().effects.iter_mut().filter(|e| measured(e) && e.params[key].as_bool() == Some(true)) {
+                e.params[key] = false.into();
+            }
+        }
+    }
     same_appearance(&read.appearance, &expected)
 }
 
@@ -5274,7 +5296,8 @@ pub(in crate::ai_editing) fn same_appearance(a: &Appearance, b: &Appearance) -> 
 /// `#rrggbb`. A Warp's or Free Distort's map `version` is left out: the file holds the effect's
 /// settings, and the reader gives every one it reads the newest map, so a warp saved before the
 /// version existed is written with its settings as before. An object whose Free Distort would draw
-/// another way is told apart by [`distorts_apart`]. A Pathfinder effect's Pathfinder Options are the
+/// another way is told apart by [`distorts_apart`]. A Warp's or Twist's `strokeBounds` counts only when
+/// it is on: the reader infers it from the drawn look. A Pathfinder effect's Pathfinder Options are the
 /// ones it draws with, the defaults where it holds none, and no Divide and Outline Will Remove
 /// Unpainted Artwork for an operation that doesn't use it. Its precision is the text of the number
 /// written for it, which [`near`] compares exactly: precisions a few thousandths of a point apart are
@@ -5293,6 +5316,12 @@ fn normalized_params(e: &Effect) -> Value {
         && let Value::Object(m) = &mut p
     {
         m.remove("version");
+    }
+    if vectorcraft_effects::takes_stroke_bounds(&e.id)
+        && let Value::Object(m) = &mut p
+        && m.get(vectorcraft_effects::STROKE_BOUNDS) != Some(&Value::Bool(true))
+    {
+        m.remove(vectorcraft_effects::STROKE_BOUNDS);
     }
     if let Some(m) = word(&p, "mode") {
         p["mode"] = Value::String(m);
@@ -5516,6 +5545,21 @@ mod tests {
         w.checks_left = 1;
         assert!(w.object_style(&at(220.0), &orig).is_none());
         assert_eq!(w.checks_left, 1);
+    }
+
+    #[test]
+    fn a_warp_style_requires_the_drawn_look_to_show_stroke_bounds() {
+        let doc = Document::new(200.0, 200.0);
+        let black = Paint::solid(vectorcraft_color::Color::BLACK);
+        let mut ap = Appearance::basic(black.clone(), black, 30.0);
+        ap.effects.push(vectorcraft_effects::new_effect("warp.arc", &serde_json::json!({"bend": 50.0})).unwrap());
+        let mut path = Node::path(NodeId(8), craft_geom::shapes::rectangle(Rect::new(30.0, 30.0, 130.0, 110.0)), ap);
+        let plain = vectorcraft_effects::bake_appearance(None, &path).unwrap();
+        path.appearance.effects[0].params[vectorcraft_effects::STROKE_BOUNDS] = true.into();
+        let stroked = vectorcraft_effects::bake_appearance(None, &path).unwrap();
+        let mut writer = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+        assert!(writer.object_style(&plain, &path).is_none());
+        assert!(writer.object_style(&stroked, &path).is_some());
     }
 
     /// A path with a Warp that the object limit leaves out gives back what it took of the page: the

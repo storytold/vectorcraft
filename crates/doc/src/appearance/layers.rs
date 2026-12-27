@@ -131,6 +131,9 @@ pub struct StrokeLayer {
     /// Transient owner of a linked brush. Its name stays local to that file.
     #[serde(skip)]
     pub brush_placement: Option<std::sync::Arc<str>>,
+    /// Hidden in the clipping path's fill pass but still used for stroke bounds.
+    #[serde(skip)]
+    pub measure_in_clip_fill: bool,
     /// Weight in points.
     pub width: f64,
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
@@ -282,6 +285,7 @@ impl StrokeLayer {
             source_inks: None,
             plate_source: None,
             brush_placement: None,
+            measure_in_clip_fill: false,
             width,
             cap: LineCap::Butt,
             join: LineJoin::Miter,

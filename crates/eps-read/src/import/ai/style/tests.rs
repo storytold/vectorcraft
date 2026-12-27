@@ -152,7 +152,6 @@ fn a_drop_shadow_with_settings_not_read_keeps_the_drawn_look() {
         full.replace("2 /Int (blnd)", "2 /Real (blnd)"),
         full.replace("0.43 /Real (opac)", "1.5 /Real (opac)"),
         full.replace("11 /Real (horz) ,\n", ""),
-        full.replace(&color_entry("sclr", "0 1 0"), ""),
         full.replace("0 1 0 0 0 Xy", "2 0.5 0 0 0 Xy"),
         format!("{full}1 /Real (spread) ,\n"),
         format!("{full}0 /Bool (pair) ,\n"),
@@ -166,6 +165,82 @@ fn a_drop_shadow_with_settings_not_read_keeps_the_drawn_look() {
     }
     let observed = format!("{full}1 /Bool (pair) ,\n1 /Bool (usePSLBlur) ,\n16 /Int (Adobe Effect Expand Before Version) ,\n");
     assert!(shadow_style(&observed).plain);
+}
+
+/// A shadow or outer glow whose dictionary has no color is black and an inner glow without one is
+/// white; a color of another kind keeps the drawn look.
+#[test]
+fn a_shadow_or_glow_without_a_color_takes_the_effects_own() {
+    // GUARDS: an effect applied with its color left out came in as its drawn look.
+    let settings = "1 /Int (blnd) ,\n0.5 /Real (opac) ,\n5 /Real (blur) ,\n";
+    let shadow = format!("{settings}7 /Real (horz) ,\n7 /Real (vert) ,\n0 /Int (csrc) ,\n");
+    let inner = format!("{settings}1 /Int (gtyp) ,\n");
+    for (name, keys, color_key, color) in [
+        ("Adobe Drop Shadow", shadow.as_str(), "sclr", Color::BLACK), // brand-ok: the filter's name in the files
+        ("Adobe Outer Glow", settings, "sclr", Color::BLACK),         // brand-ok: the filter's name in the files
+        ("Adobe Inner Glow", inner.as_str(), "gclr", Color::WHITE),   // brand-ok: the filter's name in the files
+    ] {
+        assert_eq!(only_effect(&effect_style(name, keys)).params["color"], json!(color), "{name}");
+        assert!(!effect_style(name, &format!("{keys}3 /Int ({color_key}) ,\n")).plain, "{name}: a number for the color");
+    }
+}
+
+/// An inner glow without a color on a stroked object keeps the drawn look, where the glow covers the
+/// stroke; on an object without a stroke, and with a color, it is read.
+#[test]
+fn an_inner_glow_without_a_color_on_a_stroke_keeps_the_drawn_look() {
+    let settings = "1 /Int (blnd) ,\n0.5 /Real (opac) ,\n5 /Real (blur) ,\n1 /Int (gtyp) ,\n";
+    let colored = format!("{settings}{}", color_entry("gclr", "1 0 0"));
+    let stroke = |on: u8| format!("/StrokeStyle : 0 1 0 0 0 Xy\n0 J 0 j 2 w 10 M []0 d0 XR\n0 0 0 1 0 0 0 XA\n{on} 0 Xd\n/Def ;\n (StrokeStyle) ,\n");
+    let read = |keys: &str, on: u8| {
+        let rows = [basic("Stroke Style Filter", &stroke(on)), fill("0 0 0 0 1 0 0 Xa"), basic("Conduit Filter", "")];
+        let glow = basic("Adobe Inner Glow", keys); // brand-ok: the filter's name in the files
+        let root = compound("Chain Style Filter", &[glow, compound("Stack Style Filter", &rows)]);
+        art_styles(format!("/KnownStyle :\n(S) /Name ,\n/ActiveStyle :\n{root}\n/Execution ;\n /Def ;\n").as_bytes()).remove("S").unwrap()
+    };
+    for (what, keys, on, plain) in
+        [("a stroke", settings, 1, false), ("no stroke", settings, 0, true), ("a color of its own", colored.as_str(), 1, true)]
+    {
+        assert_eq!(read(keys, on).plain, plain, "{what}");
+    }
+}
+
+#[test]
+fn crop_marks_and_rasterize_are_read_as_an_objects_only_effect() {
+    // GUARDS: both came in as the drawn look.
+    let marks = "0 /Int (styl) ,\n";
+    let raster = |anti_alias: u8, mask: u8| {
+        format!("16 /Int (optn) ,\n36 /Real (padd) ,\n150 /Int (dpi.) ,\n4 /Int (colr) ,\n{anti_alias} /Bool (alis) ,\n{mask} /Bool (mask) ,\n")
+    };
+    let read = |name: &str, keys: &str| only_effect(&effect_style(name, keys)).clone();
+    let (trim, rasterize) = ("Adobe Trim Marks", "Adobe Rasterize"); // brand-ok: the filters' names in the files
+    let crop = read(trim, marks);
+    assert_eq!((crop.id.as_str(), &crop.params), ("cropMarks", &json!({"style": "roman"})));
+    for (anti_alias, mask, method) in [(1, 0, "art"), (0, 1, "none")] {
+        let e = read(rasterize, &raster(anti_alias, mask));
+        assert_eq!(e.id, "rasterize");
+        assert_eq!((&e.params["antiAlias"], &e.params["clippingMask"]), (&json!(method), &json!(mask == 1)));
+        assert_eq!((&e.params["background"], &e.params["useDocumentResolution"]), (&json!("transparent"), &json!(false)));
+        near(&e.params, "resolution", 150.0);
+        near(&e.params, "addAround", 36.0);
+    }
+    let full = raster(1, 0);
+    for (name, keys) in [
+        (trim, "1 /Int (styl) ,\n".to_string()),
+        (trim, String::new()),
+        (rasterize, full.replace("16 /Int (optn)", "17 /Int (optn)")),
+        (rasterize, full.replace("4 /Int (colr)", "1 /Int (colr)")),
+        (rasterize, full.replace("150 /Int (dpi.)", "0 /Int (dpi.)")),
+        (rasterize, full.replace("150 /Int (dpi.)", "150 /Real (dpi.)")),
+        (rasterize, full.replace("36 /Real (padd) ,\n", "")),
+        (rasterize, format!("{full}1 /Int (spot) ,\n")),
+    ] {
+        assert!(!effect_style(name, &keys).plain, "{name}: {keys}");
+    }
+    // Beside another effect the look stays.
+    let both = compound("Chain Style Filter", &[basic(trim, marks), basic("Adobe Round Corners", "4 /Real (radius) ,\n")]); // brand-ok: the filter's name in the files
+    let st = art_styles(format!("/KnownStyle :\n(Fx) /Name ,\n/ActiveStyle :\n{both}").as_bytes()).remove("Fx").unwrap();
+    assert_eq!((st.effects.len(), st.plain), (2, false));
 }
 
 #[test]

@@ -145,6 +145,7 @@ pub use ai::{LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEnc
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::{MAX_BRUSH_CHECKS, PAINTED_VISITS, use_test_draw_work, use_test_look_comparisons};
 pub use ai::{MAX_DASH_CHECKS, aligns_dashes, dashed_path_opens_live, dashed_type_opens_live};
+pub use ai::{MAX_FILE_LOOK_PAIRS, measure_with_strokes};
 pub use ai::{blurs_follow, image_checks};
 pub use ate::{
     MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_KERN_RUNS, MAX_PARA_STYLE_TABS, MAX_SEGMENTS, MAX_SHEETS as MAX_TEXT_SHEETS, MAX_SPACING_NUMBER,

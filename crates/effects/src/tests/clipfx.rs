@@ -1195,6 +1195,20 @@ fn a_fills_geometry_effect_shapes_the_clip_before_the_effects_around_it() {
 }
 
 #[test]
+fn a_stroke_measured_warp_bends_the_clipping_path_and_its_fill_alike() {
+    let mut clip = clipping_path(3, vec![fx("warp.arc", json!({"bend": 50, "version": 1, "strokeBounds": true}))]);
+    clip.appearance.items = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 30.0).items;
+    let fill = clip.clip_paint().fill.unwrap();
+    assert!(!fill.appearance.has_drawn_stroke());
+    let region = bounds(&clip);
+    let painted = crate::bake::leaf_base(&fill).unwrap().0.bounds().unwrap();
+    assert!(
+        [region.x0 - painted.x0, region.y0 - painted.y0, region.x1 - painted.x1, region.y1 - painted.y1].iter().all(|d| d.abs() < 1e-6),
+        "{region:?} {painted:?}"
+    );
+}
+
+#[test]
 fn a_painted_clipping_paths_fill_and_stroke_effects_apply_before_the_effects_around_it() {
     // A clipping path with a black fill grown by Offset Path 10 and a 2 pt blue stroke moved 30 pt
     // right by a Transform, in a group that its Transform scales to 50 %: the fill paints the grown

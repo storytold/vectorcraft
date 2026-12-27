@@ -1311,6 +1311,7 @@ impl<'a> Reader<'a> {
         sub.envelope_spent = std::mem::take(&mut self.envelope_spent);
         sub.dash_checks = self.dash_checks;
         sub.move_checks = self.move_checks;
+        sub.look_pairs = self.look_pairs;
         sub.outlines.left = self.outlines.left;
         sub.outlines.scale = if self.pattern.is_some() || self.symbol.is_some() {
             self.outlines.scale
@@ -1353,6 +1354,7 @@ impl<'a> Reader<'a> {
         self.envelope_spent = std::mem::take(&mut sub.envelope_spent);
         self.dash_checks = sub.dash_checks;
         self.move_checks = sub.move_checks;
+        self.look_pairs = sub.look_pairs;
         self.outlines.left = sub.outlines.left;
         self.copy_checks = sub.copy_checks;
         self.brush_checks = sub.brush_checks;

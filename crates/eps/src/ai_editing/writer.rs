@@ -855,6 +855,8 @@ pub(super) struct Writer<'a> {
     /// The comparisons of paths and type with a Warp with their drawn looks, once there is one
     /// ([`Self::path_reads`], [`Self::warp_reads`]).
     warped_type: Option<crate::import::WarpedTypeSave>,
+    /// Work left for inferring stroke bounds from drawn looks.
+    stroke_bound_pairs: usize,
     /// How many more strokes of type with an Art brush may be written live, and how much more brush
     /// art they may draw: what the reader has for one file ([`crate::import::MAX_BRUSHED_TYPE`],
     /// [`crate::import::MAX_BRUSHED_ART`]).
@@ -1108,6 +1110,7 @@ impl<'a> Writer<'a> {
             deform: false,
             checks_left: crate::import::ENVELOPE_CHECKS,
             warped_type: None,
+            stroke_bound_pairs: crate::import::MAX_FILE_LOOK_PAIRS,
             art_left: (crate::import::MAX_BRUSHED_TYPE, crate::import::MAX_BRUSHED_ART),
             flow_left: crate::import::MAX_FLOWED_TEXT,
             dash_checks_left: crate::import::MAX_DASH_CHECKS,

@@ -1108,7 +1108,7 @@ impl<'a> Reader<'a> {
             let st = read?;
             let appearance =
                 styled(object, look, st, &paints, outlines).filter(|_| shaded_as_look(object, look, st, &paints, paints.copies, look_comparisons));
-            appearance.filter(|_| !unread).map(|mut appearance| {
+            appearance.filter(|_| !unread).and_then(|mut appearance| {
                 // Strokes and effects at the document's scale, as the art (a Large Canvas copy's is scaled up).
                 let k = space.determinant().abs().sqrt();
                 if k.is_finite() && k > 0.0 && (k - 1.0).abs() > 1e-9 {
@@ -1116,7 +1116,7 @@ impl<'a> Reader<'a> {
                     appearance.scale_effects(k, crate::import::data_effect_scaling(own_size));
                 }
                 appearance.keep_strokes_in_range();
-                appearance
+                rasterize_fits(object, &appearance).then_some(appearance)
             })
         };
         let mut appearance = painted(put_back.as_ref().map_or(object, |p| &p.group));
@@ -1130,6 +1130,10 @@ impl<'a> Reader<'a> {
         if more {
             let layer = self.doc.alloc_id();
             let shared = Shared { patterns: &self.doc.patterns, images: &self.doc.images, brushes: &[], ppi: self.styles_ppi };
+            let none = HashSet::new();
+            if let Some(ap) = appearance.as_mut().filter(|_| !self.in_brush_art && self.move_checks > 0) {
+                measure_with_strokes(object, ap, look, if hidden { &none } else { &self.hidden_ids }, &mut self.look_pairs);
+            }
             let checks = (&mut self.move_checks, &mut self.copy_checks);
             appearance = appearance
                 .filter(|ap| !self.in_brush_art && moved_as_look(object, ap, (look, hidden), centered, (ids, states), (layer, &shared), checks));
@@ -1212,7 +1216,11 @@ impl<'a> Reader<'a> {
         let appearance = match appearance {
             // Compared above.
             Some(ap) if moved => Some(ap),
-            Some(ap) if is_reshaped_image(object, &ap) || is_warped_path(object, &ap) => {
+            Some(mut ap) if is_reshaped_image(object, &ap) || is_warped_path(object, &ap) => {
+                let none = HashSet::new();
+                if self.envelope_checks > 0 {
+                    measure_with_strokes(object, &mut ap, look, if hidden { &none } else { &self.hidden_ids }, &mut self.look_pairs);
+                }
                 let compared = compared_art(object, &ap, look, self.alpha_masked.contains(&object.id));
                 let alike = compared.filter(|(_, needed)| self.envelope_checks >= *needed).is_some_and(|(bare, needed)| {
                     self.envelope_checks -= needed;
@@ -2233,11 +2241,98 @@ fn moves_plainly(object: &Node, gradient: bool) -> bool {
 
 /// Does `appearance`, on `object`, have an effect that moves the outline and more to move than
 /// outlines and solid colors ([`moves_plainly`]), so that it is read only where it draws as the
-/// object's drawn look ([`moved_alike`])? Type keeps such an effect without a check.
+/// object's drawn look ([`moved_alike`])? So is a path or compound path with a stroke under a Twist,
+/// which the file measures with the stroke ([`measure_with_strokes`]). Type keeps such an effect
+/// without a check.
 fn moves_more(object: &Node, appearance: &Appearance) -> bool {
+    let twisted_stroke = || {
+        matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+            && paints_stroke(appearance)
+            && appearance.effects.iter().any(|e| e.visible && e.id == "distort.twist")
+    };
     slot_of(object.name.as_deref()).is_none()
         && appearance.effects.iter().any(crate::import::ai::style::moves_outline)
-        && !moves_plainly(object, appearance.items.iter().any(|i| placed_paint(i.paint())))
+        && (twisted_stroke() || !moves_plainly(object, appearance.items.iter().any(|i| placed_paint(i.paint()))))
+}
+
+/// Does `appearance` have a stroke that shows?
+fn paints_stroke(appearance: &Appearance) -> bool {
+    appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.visible && s.opacity > 0.0 && s.width > 0.0 && !s.paint.is_none()))
+}
+
+/// The most points of a drawn look that [`measure_with_strokes`] measures from.
+const MAX_LOOK_POINTS: usize = 512;
+
+/// The most point-to-segment distances that [`measure_with_strokes`] works out for one outline.
+const MAX_LOOK_PAIRS: usize = 4_000_000;
+
+/// The most of them for all the objects of one import, definitions included: 16 outlines' worth.
+pub const MAX_FILE_LOOK_PAIRS: usize = 16 * MAX_LOOK_PAIRS;
+
+/// Measure the shown Warps and Twists on path or compound path `object`, whose `appearance` paints a
+/// stroke, from the bounds with the strokes where that puts its outline closer to the points of its
+/// drawn look `look` ([`vectorcraft_effects::STROKE_BOUNDS`]). The points of the look's `copies`, on
+/// `%_` lines, are left out. The effects stay as they are where the look has no points, where a fill or
+/// stroke has an effect of its own that gives it another outline, and where either outline is too
+/// detailed ([`MAX_LOOK_PAIRS`]) or needs more distances than are `left`, which they are taken from.
+pub fn measure_with_strokes(object: &Node, appearance: &mut Appearance, look: &Node, copies: &HashSet<NodeId>, left: &mut usize) {
+    /// Add the anchors of the paths in `n`, but for those in `copies`, to `out`.
+    fn anchors(n: &Node, copies: &HashSet<NodeId>, depth: usize, out: &mut Vec<kurbo::Point>) {
+        if depth > MAX_DEPTH || copies.contains(&n.id) {
+            return;
+        }
+        if let Some(path) = n.path_data() {
+            out.extend(path.subpaths.iter().flat_map(|s| s.anchors.iter().map(|a| a.p)));
+        }
+        n.children().into_iter().flatten().for_each(|c| anchors(c, copies, depth + 1, out));
+    }
+    let measured = |e: &Effect| e.visible && vectorcraft_effects::takes_stroke_bounds(&e.id);
+    let reshaped = appearance.items.iter().any(|i| i.visible() && vectorcraft_effects::has_geometry(i.effects()));
+    if *left == 0 || reshaped || !paints_stroke(appearance) || !appearance.effects.iter().any(measured) {
+        return;
+    }
+    let Some((path, _)) = whole_path(object) else { return };
+    let Some(bounds) = path.bounds() else { return };
+    let mut points = vec![];
+    anchors(look, copies, 0, &mut points);
+    let points: Vec<kurbo::Point> = points.iter().copied().step_by(points.len().div_ceil(MAX_LOOK_POINTS).max(1)).collect();
+    if points.is_empty() {
+        return;
+    }
+    // The sum of the distances from the look's points to the outline that `appearance` draws.
+    let mut away = |appearance: &Appearance| {
+        use kurbo::{ParamCurve, ParamCurveNearest};
+        let mut n = object.clone();
+        n.appearance = appearance.clone().into();
+        let drawn = vectorcraft_effects::apply_geometry_with(&appearance.effects, &path, bounds, &vectorcraft_effects::GeomContext::of(&n));
+        let most = MAX_LOOK_PAIRS.min(*left) / points.len();
+        let mut lines: Vec<kurbo::Line> = vec![];
+        for segment in drawn.to_bezpath().segments() {
+            let mut from = segment.start();
+            craft_geom::flatten([kurbo::PathEl::MoveTo(from), segment.as_path_el()], OUTLINE_FLATNESS, |el| {
+                if let kurbo::PathEl::LineTo(to) = el {
+                    lines.push(kurbo::Line::new(from, to));
+                    from = to;
+                }
+            });
+            if lines.len() > most {
+                *left = left.saturating_sub(lines.len().saturating_mul(points.len()));
+                return None;
+            }
+        }
+        *left = left.saturating_sub(lines.len().saturating_mul(points.len()));
+        let nearest = |p: &kurbo::Point| lines.iter().map(|l| l.nearest(*p, 1e-6).distance_sq).fold(f64::INFINITY, f64::min).sqrt();
+        Some(points.iter().map(nearest).sum::<f64>()).filter(|sum| sum.is_finite())
+    };
+    let mut stroked = appearance.clone();
+    for e in stroked.effects.iter_mut().filter(|e| measured(e)) {
+        e.params[vectorcraft_effects::STROKE_BOUNDS] = true.into();
+    }
+    if let (Some(plain), Some(with)) = (away(appearance), away(&stroked))
+        && with < plain
+    {
+        *appearance = stroked;
+    }
 }
 
 /// Add to `out` the shown objects in `n` (to [`MAX_DEPTH`]) that have more to move than their
@@ -2479,7 +2574,15 @@ const MAX_STRAIGHT_TWIST: f64 = 180.0;
 /// live that keep it from this, or that draws unlike its drawn look with them, is asked about again
 /// with their drawn looks in their places ([`super::member_looks`]).
 fn moves_with(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool {
+    moves_as_style(object, st, false)
+}
+
+/// [`moves_with`], and with `compared`, for a caller that compares the object with its drawn look, also
+/// on a path or compound path that `st` strokes under a Twist ([`moves_more`]) or a shown Transform that
+/// makes copies ([`makes_copies`]).
+fn moves_as_style(object: &Node, st: &crate::import::ai::style::ArtStyle, compared: bool) -> bool {
     use crate::import::ai::style::StyleItem;
+    let compared = compared && matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
     let stroked = st.items.iter().any(|i| matches!(i, StyleItem::Stroke { paint, .. } if !paint.is_none()))
         || object.children().into_iter().flatten().any(|c| strokes(c, 1));
     let placed_paints = || paints_gradient(st) || object.children().into_iter().flatten().any(|c| paints_placed(c, 1));
@@ -2489,7 +2592,7 @@ fn moves_with(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool {
         && st.effects.iter().all(|e| match e.id.as_str() {
             "distort.twist" => {
                 let within = |limit: f64| e.params["angle"].as_f64().is_some_and(|a| a.abs() <= limit);
-                !stroked
+                (!stroked || (compared && e.visible))
                     && !placed_paints()
                     && if straight(object) {
                         within(MAX_STRAIGHT_TWIST) && (e.params["angle"].as_f64() == Some(0.0) || !guides_reach_past(object))
@@ -2503,7 +2606,8 @@ fn moves_with(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool {
                 // paints with no pattern (`simple`), and what Transform Patterns does to a member's is
                 // checked against the drawn look (`moves_more`).
                 let placed = p["objects"].as_bool() != Some(false);
-                !transform_measures(p) || (!stroked && (!placed || !guides_reach_past(object)))
+                let copied = compared && placed && e.visible && p["copies"].as_i64().is_some_and(|n| n > 0);
+                !transform_measures(p) || ((!stroked || copied) && (!placed || !guides_reach_past(object)))
             }
             "distort.freeDistort" => {
                 !matches!(object.kind, NodeKind::Group { .. }) || !free_distort_measures(&e.params) || !guides_reach_past(object)
@@ -3616,9 +3720,63 @@ fn takes_style(object: &Node, st: &crate::import::ai::style::ArtStyle, slot: boo
     let unread = !slot && !st.simple && !stacked && !image_shape && !st.uneven;
     let on_members = object.is_container() && !slot && !matches!(object.kind, NodeKind::Compound { .. }) && !bare && !group_paints(object, st);
     let joins = st.pathfinder && (slot || !bare || object.is_compound_shape() || !matches!(object.kind, NodeKind::Group { clip: false, .. }));
-    let moves = !slot && !image_shape && st.moves_outline() && !moves_with(object, st);
+    // The caller compares the ones that `moves_with` alone doesn't take.
+    let moves = !slot && !image_shape && st.moves_outline() && !moves_as_style(object, st, true);
     let unplaced = slot && st.unplaced_gradient_stroke();
-    st.plain && !stains && !unread && !on_members && !joins && !moves && !unplaced
+    let glows_on_strokes = st.default_inner_glow
+        && (matches!(object.kind, NodeKind::SymbolInstance { .. })
+            || matches!(object.kind, NodeKind::Group { .. }) && object.drawn_children().any(|c| member_has_stroke(c, 1)));
+    st.plain && !stains && !unread && !on_members && !joins && !moves && !unplaced && !glows_on_strokes
+}
+
+/// Is the art of this object unknown until symbols or text are resolved?
+fn unresolved_art(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::SymbolInstance { .. }) || slot_of(n.name.as_deref()).is_some()
+}
+
+/// Does `n`, a member of a group, or anything in it (to [`MAX_DEPTH`], past which it counts as yes),
+/// show a stroke or have unresolved art that could show one?
+fn member_has_stroke(n: &Node, depth: usize) -> bool {
+    n.visible
+        && n.opacity > 0.0
+        && !n.is_guide()
+        && (depth > MAX_DEPTH
+            || unresolved_art(n)
+            || n.appearance.has_drawn_stroke()
+            || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.has_stroke()))
+            || (!matches!(n.kind, NodeKind::Compound { .. }) && n.drawn_children().any(|c| member_has_stroke(c, depth + 1))))
+}
+
+/// Can `object` be drawn at the resolution of the Rasterize effect in `appearance`: is the image at
+/// most 64 million pixels and [`vectorcraft_render::MAX_RASTER_SIDE`] to a side? `true` without one.
+/// Unresolved art, effects under Rasterize, or missing bounds keep the drawn look.
+fn rasterize_fits(object: &Node, appearance: &Appearance) -> bool {
+    let Some(effect) = appearance.effects.iter().find(|e| e.visible && e.id == vectorcraft_effects::RASTERIZE) else { return true };
+    fn has_item_effects(appearance: &Appearance) -> bool {
+        appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(|e| e.visible))
+    }
+    fn unknown_bounds(n: &Node, depth: usize) -> bool {
+        depth > MAX_DEPTH
+            || unresolved_art(n)
+            || (depth > 0 && (n.appearance.effects.iter().any(|e| e.visible) || has_item_effects(&n.appearance)))
+            || n.children().into_iter().flatten().any(|c| unknown_bounds(c, depth + 1))
+    }
+    if has_item_effects(appearance) || unknown_bounds(object, 0) {
+        return false;
+    }
+    let effects = vectorcraft_effects::raster_effects(std::slice::from_ref(effect));
+    let [vectorcraft_effects::RasterFx::Rasterize(raster)] = effects.as_slice() else { return false };
+    let mut source = object.clone();
+    source.appearance = Appearance { effects: vec![], ..appearance.clone() }.into();
+    source.visual_bounds().is_some_and(|bounds| {
+        let cell = raster.cell(1.0);
+        let padding = 2.0 * raster.add_around;
+        let pixels = |side| vectorcraft_effects::Rasterize::whole_pixels((side + padding) / cell);
+        let (cols, rows) = (pixels(bounds.width()), pixels(bounds.height()));
+        let side = f64::from(vectorcraft_render::MAX_RASTER_SIDE);
+        // The catalog's pixel limit includes banded rendering.
+        cols <= side && rows <= side && cols * rows <= 64_000_000.0
+    })
 }
 
 /// `object`'s appearance with style `st`, its drawn look `look`: `None` when the style isn't one
@@ -3799,12 +3957,66 @@ fn styled(
             drawn.scale_strokes(k);
             drawn.scale_effects(k, vectorcraft_effects::scale_effect);
         }
-        let compared = |n: &Node| puckers || if as_look { paints.drawn_in(look, n) } else { !paints.copied(n) };
-        if !brushed && !draws_look_outline(object, &drawn, look, &compared, whole || as_look, outlines) {
+        let compared = |look: &Node, n: &Node| puckers || if as_look { paints.drawn_in(look, n) } else { !paints.copied(n) };
+        let alike =
+            |look: &Node, outlines: &mut OutlineChecks| draws_look_outline(object, &drawn, look, &|n| compared(look, n), whole || as_look, outlines);
+        if !brushed && !alike(look, outlines) && !with_last_ridges(object, &drawn, look, outlines).is_some_and(|ridged| alike(&ridged, outlines)) {
             return None;
         }
     }
     heads_placed(object, look, appearance, paints.space)
+}
+
+/// Drawn look `look` of path `object`, whose only shown geometry effect in `appearance` is Zig Zag,
+/// with the last ridge of its closed outlines where Zig Zag puts it: files can draw that one ridge
+/// almost flat, between the points beside it. `None` without such a ridge, for another object or
+/// effect, and for more points than [`MAX_OUTLINE_LINES`] or than `checks` has left, which the points
+/// are taken from.
+fn with_last_ridges(object: &Node, appearance: &Appearance, look: &Node, checks: &mut OutlineChecks) -> Option<Node> {
+    /// Move the last points of the paths in `n` drawn as `live` that lie near the line between the
+    /// points beside them, as do the handles there, a quarter of the ridge's height at most, onto
+    /// `live`'s. Were there any?
+    fn ridged(n: &mut Node, live: &PathData, depth: usize) -> bool {
+        use kurbo::ParamCurveNearest;
+        // How far the last point lies from that line, and the furthest that it or a handle does.
+        let height = |anchors: &craft_geom::Anchors| {
+            let (last, before, first) = (anchors.last()?, anchors.get(anchors.len().checked_sub(2)?)?, anchors.first()?);
+            let line = kurbo::Line::new(before.p, first.p);
+            let off = |p: kurbo::Point| line.nearest(p, 1e-6).distance_sq.sqrt();
+            Some((off(last.p), [last.p, last.h_in, last.h_out, before.h_out, first.h_in].map(off).into_iter().fold(0.0, f64::max)))
+        };
+        let mut found = false;
+        if let NodeKind::Path { path, .. } = &mut n.kind
+            && path.subpaths.len() == live.subpaths.len()
+        {
+            for (drawn, live) in path.subpaths.iter_mut().zip(&live.subpaths) {
+                let same = drawn.closed && live.closed && drawn.anchors.len() == live.anchors.len();
+                let flat = same && height(&drawn.anchors).zip(height(&live.anchors)).is_some_and(|((_, own), (ridge, _))| own < ridge / 4.0);
+                if let (true, Some(to), Some(last)) = (flat, live.anchors.last(), drawn.anchors.last_mut()) {
+                    *last = *to;
+                    found = true;
+                }
+            }
+        }
+        if depth < MAX_DEPTH {
+            for c in n.children_mut().into_iter().flatten() {
+                found |= ridged(Arc::make_mut(c), live, depth + 1);
+            }
+        }
+        found
+    }
+    let NodeKind::Path { path, .. } = &object.kind else { return None };
+    let mut shown = appearance.effects.iter().filter(|e| e.visible && vectorcraft_effects::is_geometry(&e.id));
+    let zig_zag = shown.next().filter(|e| e.id == "distort.zigZag")?;
+    let ridges = zig_zag.params["ridges"].as_f64().filter(|r| *r >= 1.0)?;
+    let points = path_size(object).0 as f64 * (ridges + 1.0);
+    if shown.next().is_some() || checks.left.pairs == 0 || points > MAX_OUTLINE_LINES.min(checks.left.lines) as f64 {
+        return None;
+    }
+    checks.left.lines = checks.left.lines.saturating_sub(points as usize);
+    let live = vectorcraft_effects::apply_geometry(std::slice::from_ref(zig_zag), path, path.bounds()?);
+    let mut look = look.clone();
+    ridged(&mut look, &live, 0).then_some(look)
 }
 
 /// Is one of `effects` a shown Pucker & Bloat that moves the outline, read only on the objects

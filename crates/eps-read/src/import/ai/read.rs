@@ -209,8 +209,8 @@ pub(crate) use ops::LOOKS_LIMIT;
 #[cfg(test)]
 pub(crate) use ops::array_slots;
 pub use ops::{
-    ParsedStyle, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_gradient, parsed_type_pattern, puckers_outline, read_panel_style,
-    read_parsed_style, read_style_list, reshapes_whole,
+    MAX_FILE_LOOK_PAIRS, ParsedStyle, measure_with_strokes, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_gradient,
+    parsed_type_pattern, puckers_outline, read_panel_style, read_parsed_style, read_style_list, reshapes_whole,
 };
 pub(crate) use ops::{show_look_members, take_attributes};
 pub(crate) use perspective::{scale_perspective, take_plane};
@@ -498,6 +498,7 @@ impl<'a> Reader<'a> {
     fn make_no_checks(&mut self) {
         (self.envelope_checks, self.dash_checks, self.move_checks, self.copy_checks) = Default::default();
         (self.look_comparisons, self.member_looks.left, self.member_looks.paint_left, self.type_cut_work) = (0, 0, 0, 0);
+        self.look_pairs = 0;
         self.brush_checks = super::brush::ChecksLeft::NONE;
         self.outlines = ops::OutlineChecks::default();
     }
@@ -1138,6 +1139,9 @@ struct Reader<'a> {
     /// How much more this import may check objects whose effect moves more than their outline
     /// ([`super::MAX_MOVE_CHECKS`]).
     move_checks: usize,
+    /// How many more distances this import may work out to find whether Warps and Twists are measured
+    /// with an object's strokes ([`ops::MAX_FILE_LOOK_PAIRS`]).
+    look_pairs: usize,
     /// Whether this reader reads only what comes before the first layer (swatches, brushes, styles,
     /// symbols) for a file whose layers another reader reads: it makes no more checks once it
     /// reaches the layers, so it spends none of theirs.
@@ -1685,6 +1689,7 @@ impl<'a> Reader<'a> {
             placed_parts: Some(placed_pdf::PlacedParts::default()),
             copy_checks: super::CopyChecks::ALL,
             move_checks: super::MAX_MOVE_CHECKS,
+            look_pairs: ops::MAX_FILE_LOOK_PAIRS,
             defs_only: false,
             mode_assumed: false,
             typed_tile_left_out: false,

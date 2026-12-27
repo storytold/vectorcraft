@@ -254,6 +254,10 @@ const KNOWN_BITS: i64 = 0b111 | 1 << 16 | 1 << 17;
 pub(crate) const MAX_SOLID: f64 = 0.03;
 /// More of the inked pixels than this differing at all, and the envelope doesn't come out as drawn.
 pub(crate) const MAX_ANY: f64 = 0.1;
+/// [`MAX_ANY`] for a path or compound path with a visible stroke under a Twist ([`moved_alike`]).
+/// Files hold the drawn look of a twisted stroke in whole points, so more pixels along its edges
+/// differ. The patches of differing pixels keep to [`MAX_SOLID`].
+const MAX_TWISTED: f64 = 0.2;
 
 /// The whole number of entry `key`: `None` when it is missing, `Some(None)` when it isn't one.
 fn whole(o: &Obj, key: &str) -> Option<Option<i64>> {
@@ -2802,7 +2806,14 @@ pub(super) fn alike_within(
         return false;
     }
     let share = |n: usize| n as f64 / counted;
-    if share(solid) > MAX_SOLID || share(any) > MAX_ANY {
+    let twisted = moved.is_some()
+        && live.visible
+        && live.opacity > 0.0
+        && matches!(live.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+        && live.appearance.has_drawn_stroke()
+        && live.appearance.effects.iter().any(|e| e.visible && e.id == "distort.twist");
+    let most = if twisted { MAX_TWISTED } else { MAX_ANY };
+    if share(solid) > MAX_SOLID || share(any) > most {
         return false;
     }
     within_share(&x, &y, region, pages, spent, false)
