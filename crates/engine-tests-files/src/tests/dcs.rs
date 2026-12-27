@@ -1025,6 +1025,65 @@ fn update_and_relink_warn_of_a_swatch_kept_for_a_new_spot_plate() {
     assert!(s.execute("links.update", &json!({ "ids": [id.0] })).unwrap().get("warnings").is_some(), "every read warns");
 }
 
+/// An older `.ai` names a linked file by its path alone, so only the file shows that it is a DCS
+/// file: opening the `.ai` reads it as an image of its plates, over the box the record gives.
+#[test]
+fn a_dcs_file_that_an_older_ai_names_opens_as_an_image_of_its_plates() {
+    let dir = temp_dir("legacy-named");
+    let named = dir.join("pic.eps").to_string_lossy().replace('\\', "/");
+    let program = format!(
+        "%!PS-Adobe-3.0\n%%Creator: a script\n%%BoundingBox: 10 10 50 30\n%AI5_FileFormat 4.0\n%AI3_TemplateBox: 100 50 100 50\n\
+         %AI5_ArtSize: 200 100\n%%EndComments\n%%BeginProlog\n%%EndProlog\n%%BeginSetup\n%%EndSetup\n%AI5_BeginLayer\n\
+         1 1 1 1 0 0 0 79 128 255 Lb\n(Art) Ln\n0 A\n[2 0 0 2 10 10] 0 0 20 10 ({named}) `\n%%IncludeFile: {named}\n~\nLB\n\
+         %AI5_EndLayer--\n%%PageTrailer\n%%Trailer\n%%EOF\n"
+    );
+    let path = write(&dir, "poster.ai", program.as_bytes());
+    let mut s = Session::new();
+    let r = s.execute("file.open", &json!({ "path": path })).unwrap();
+    let node = &s.doc().unwrap().doc.layers[0].children().unwrap()[0];
+    let id = node.id;
+    assert_eq!(r["missingLinks"][0]["ids"], json!([id.0]), "{r}");
+    assert!(matches!(node.kind, NodeKind::PlacedDocument(_)));
+
+    let incomplete = b"%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%EndComments\nshowpage\n";
+    let eps = write(&dir, "pic.eps", incomplete);
+    let r = s.execute("links.update", &json!({ "ids": [id.0] })).unwrap();
+    assert_eq!(r["missing"], json!([id.0]), "{r}");
+    assert!(matches!(s.doc().unwrap().doc.node(id).unwrap().kind, NodeKind::PlacedDocument(_)));
+
+    let mut relinked = Session::new();
+    let r = relinked.execute("file.open", &json!({ "path": path })).unwrap();
+    let node = &relinked.doc().unwrap().doc.layers[0].children().unwrap()[0];
+    let relink_id = node.id.0;
+    assert_eq!(r["missingLinks"][0]["ids"], json!([relink_id]), "{r}");
+    assert!(matches!(node.kind, NodeKind::PlacedDocument(_)));
+
+    std::fs::write(&eps, two_plates()).unwrap();
+    let r = s.execute("file.print", &json!({ "format": "postscript", "settings": { "output": { "mode": "separations" } } })).unwrap();
+    let ps = vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap();
+    assert!(String::from_utf8_lossy(&ps).contains("%%PlateColor: PANTONE 185 C\n"));
+    assert!(matches!(s.doc().unwrap().doc.node(id).unwrap().kind, NodeKind::PlacedDocument(_)));
+    let r = s.execute("links.update", &json!({ "ids": [id.0] })).unwrap();
+    assert_eq!(r["updated"], json!([id.0]), "{r}");
+    let square = write(&dir, "square.eps", &two_plates_square());
+    let r = relinked.execute("links.relink", &json!({ "ids": [relink_id], "path": square, "preserve": "transforms" })).unwrap();
+    assert_eq!(r["relinked"], json!([relink_id]), "{r}");
+    let mut opened = Session::new();
+    let r = opened.execute("file.open", &json!({ "path": path })).unwrap();
+    assert_eq!(r["missingLinks"], json!([]), "{r}");
+    let open_id = opened.doc().unwrap().doc.layers[0].children().unwrap()[0].id.0;
+    // At 200%, the 20 × 20 pt file makes a 40 × 40 pt box centered at (30, 80).
+    for (s, id, (top, bottom)) in [(&s, id.0, (70.0, 90.0)), (&relinked, relink_id, (60.0, 100.0)), (&opened, open_id, (70.0, 90.0))] {
+        let image = image_of(s, &json!(id));
+        let NodeKind::Image(im) = &image.kind else { not_an_image() };
+        assert_eq!(im.link.as_ref().unwrap().page, None);
+        let plates = s.doc().unwrap().doc.images[&im.key].separated().expect("its plates are kept");
+        assert_eq!(plates.plates.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Cyan", "PANTONE 185 C"]);
+        let b = image.geometric_bounds().unwrap();
+        assert!([b.x0 - 10.0, b.y0 - top, b.x1 - 50.0, b.y1 - bottom].iter().all(|v| v.abs() < 1e-6), "{b:?}");
+    }
+}
+
 #[test]
 fn a_deleted_dcs_image_leaves_its_spot_swatch_unused() {
     let dir = temp_dir("unused");

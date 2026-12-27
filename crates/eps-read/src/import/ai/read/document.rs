@@ -494,6 +494,14 @@ pub(crate) fn slot_frame(name: Option<&str>) -> usize {
 /// story, as [`slot_of`] reads it.
 pub(crate) const LOOK_SLOT: &str = "\u{0}text:look";
 
+/// The artboard that the header of the legacy program `ps` of a `.ai` gives, in art space: the one
+/// its layers are read with ([`Reader::first_board`]). `None` without one.
+pub(crate) fn program_artboard(ps: &[u8]) -> Option<Rect> {
+    let mut header = Reader::header_of(ps, NameEncoding::default());
+    header.legacy_ai = true;
+    header.first_board().filter(|board| board.width() > 0.0 && board.height() > 0.0)
+}
+
 /// The artboards (names, and rects in art space) of the editing data `data` that [`read`] can't
 /// read as a whole, as far as it gets: where to put the pages of its PDF part instead, and what to
 /// call them (#1068); and the index among them of the active artboard (`CropAreaActive`). `names`

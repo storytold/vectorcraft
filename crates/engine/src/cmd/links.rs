@@ -779,7 +779,7 @@ fn missing(g: &Group, base: LinkBase) -> bool {
     fileio::read_file_head(&f.path, 0).is_err()
 }
 
-/// Is image `key` of `d` showing its preview (its file not read)?
+/// Does `d` lack the full file content for `key`?
 pub(crate) fn previewing(d: &Document, key: &str) -> bool {
     d.images.get(key).is_none_or(ImageBlob::is_proxy)
 }
@@ -825,7 +825,7 @@ pub(crate) fn read_blob<'a>(d: &'a Document, key: &str, placed_document: bool) -
     d.images.get(key).filter(|blob| placed_document || !blob.is_proxy())
 }
 
-/// Whether the group has no stored content that counts as read.
+/// Whether the group needs to reread an unchanged file. A placed document can keep its preview.
 fn stale(d: &Document, g: &Group) -> bool {
     read_blob(d, &g.key, g.document.is_some()).is_none()
 }
@@ -1903,22 +1903,34 @@ impl Read {
 
 /// The file at `f` read for group `g` of `d`: its image, or the artboard or page `g` shows.
 fn read_for(d: &Document, f: &mut Found, g: &Group, cmd: &str, reads: &mut ImageReads) -> Result<Read> {
-    let Some((bounding, page_box)) = g.document else {
-        return read_image(f, &g.link, Some(&ShownInks::in_document(d, g.own_profile)), reads).map(Read::Image);
-    };
-    let bytes = f.read()?;
-    let page = g.link.page.unwrap_or(1);
-    let src = super::place::document::source(&f.path, &bytes, Some(&f.path), page, bounding, page_box, cmd)?;
-    Ok(Read::Document(f.link(&bytes, &g.link), src))
+    if let Some((bounding, page_box)) = g.document
+        && !(is_unread(d, &g.link, &g.key, true) && is_dcs_file(f))
+    {
+        let bytes = f.read()?;
+        let page = g.link.page.unwrap_or(1);
+        let src = super::place::document::source(&f.path, &bytes, Some(&f.path), page, bounding, page_box, cmd)?;
+        return Ok(Read::Document(f.link(&bytes, &g.link), src));
+    }
+    read_image(f, &g.link, Some(&ShownInks::in_document(d, g.own_profile)), reads).map(Read::Image)
 }
 
 /// Objects `ids` show what was read (see [`install`], [`install_document`]), and with `also`, the
 /// objects outside the layer tree that show group `also`'s content.
 fn install_read(d: &mut Document, ids: &[NodeId], read: Read, force: Option<Preserve>, also: Option<&Group>) -> Result<()> {
-    let also = also.map(|g| (g.link.path.as_str(), g.key.as_str()));
+    let content = also.map(|g| (g.link.path.as_str(), g.key.as_str()));
     match read {
-        Read::Image(r) => install(d, ids, r, force, also),
-        Read::Document(link, src) => install_document(d, ids, &link, &src, force, also),
+        Read::Image((mut link, img)) => {
+            let convert = also.map_or_else(
+                || ids.iter().any(|id| matches!(stored(d, *id).map(|n| &n.kind), Some(NodeKind::PlacedDocument(_)))),
+                |g| g.document.is_some(),
+            );
+            if convert {
+                show_as_images(d, ids, content);
+                link.page = None;
+            }
+            install(d, ids, (link, img), force, content)
+        }
+        Read::Document(link, src) => install_document(d, ids, &link, &src, force, content),
     }
 }
 
@@ -3191,7 +3203,7 @@ pub(crate) fn linked_import_previews(d: &Document) -> ImportPreviews {
         {
             if placed.is_none() && vectorcraft_eps::is_page_picture(key) {
                 shows.page_picture = true;
-            } else if placed.is_none() && blob.bytes.as_slice() == placeholder.as_slice() {
+            } else if blob.bytes.as_slice() == placeholder.as_slice() {
                 shows.placeholder = true;
             } else {
                 shows.preview = true;
@@ -3263,14 +3275,42 @@ fn noting_inks<R>(inks: &mut BTreeMap<String, InkSource>, path: &str, read: impl
     r
 }
 
-/// Whether the link has never been read and the objects show a preview.
-fn is_unread(d: &Document, g: &Group) -> bool {
-    g.link.hash.is_none()
-        && g.link.size.is_none()
-        && match g.document {
-            None => previewing(d, &g.key),
-            Some(_) => d.images.get(&g.key).is_some_and(ImageBlob::is_proxy),
+/// The linked image of `link`, `width` × `height` pixels, over the box of placed document `p`.
+fn placed_image(p: &PlacedDocument, width: u32, height: u32, mut link: LinkInfo) -> Box<ImageObject> {
+    let xf = p.xf * Affine::scale_non_uniform(p.width / f64::from(width), p.height / f64::from(height));
+    link.page = None;
+    Box::new(ImageObject { key: p.key.clone(), width, height, xf, link: Some(link), placement: p.placement, pixels: None })
+}
+
+/// Turns the placed documents into images in the same boxes before installing their plates.
+fn show_as_images(d: &mut Document, ids: &[NodeId], also: Option<(&str, &str)>) {
+    let convert = |n: &mut Node| {
+        if let NodeKind::PlacedDocument(p) = &n.kind {
+            let pixels = |points: f64| points.round().max(1.0) as u32;
+            n.kind = NodeKind::Image(placed_image(p, pixels(p.width), pixels(p.height), p.link.clone()));
         }
+    };
+    let nested = nested_ids(d, ids);
+    if also.is_some() || !nested.is_empty() {
+        let pick =
+            |n: &Node| matches!(n.kind, NodeKind::PlacedDocument(_)) && (nested.contains(&n.id) || also.is_some_and(|also| shows(n, also, true)));
+        let mut make = |n: &Node, _: Option<(&PathData, FillRule)>| {
+            let mut n = n.clone();
+            convert(&mut n);
+            (n, ClipTo::Keep)
+        };
+        Nested { pick: &pick, make: &mut make, next: 0 }.run(d);
+    }
+    for id in ids {
+        if let Some(n) = d.node_mut(*id) {
+            convert(n);
+        }
+    }
+}
+
+/// Whether the link has never been read and the objects show a preview.
+fn is_unread(d: &Document, link: &LinkInfo, key: &str, placed: bool) -> bool {
+    link.hash.is_none() && link.size.is_none() && d.images.get(key).map_or(!placed, ImageBlob::is_proxy)
 }
 
 /// Whether the first path is gone and the file at `path` has different content. `document` is the path
@@ -3304,7 +3344,7 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
         }
         let Some(g) = groups.next() else { break };
         let row = rows(std::iter::once(&g), base.doc);
-        let unread = is_unread(d, &g);
+        let unread = is_unread(d, &g.link, &g.key, g.document.is_some());
         let eps_preview = keep_eps_preview(low_res_proxy_eps, &g, d);
         let (status, mut found) = probe(&g, base);
         if let Some(f) = &mut found
@@ -3543,12 +3583,20 @@ pub(crate) fn give_back<I: IntoIterator<Item = NodeId>>(
 /// [`give_back`] → whether they do. A CMYK image gets a preview in the colors its inks show in `d`, and
 /// each object keeps its choice of the profile they show through.
 fn show_again(d: &mut Document, g: &Group, first: &Document, was: &Node, laid_out_again: bool) -> bool {
-    let force = (laid_out_again || is_unread(d, g)).then_some(Preserve::Bounds);
+    let unread = is_unread(d, &g.link, &g.key, g.document.is_some());
+    let force = (laid_out_again || unread).then_some(Preserve::Bounds);
     match &was.kind {
-        NodeKind::Image(im) if g.document.is_none() => {
+        NodeKind::Image(im) if g.document.is_none() || unread => {
             let (Some(link), Some(blob)) = (im.link.clone(), read_blob(first, &im.key, false).cloned()) else { return false };
+            let also = Some((g.link.path.as_str(), g.key.as_str()));
+            if g.document.is_some() {
+                if !blob.is_separated() {
+                    return false;
+                }
+                show_as_images(d, &g.ids, also);
+            }
             let blob = ShownInks::in_document(d, g.own_profile).preview(blob);
-            if im.key == g.key {
+            if im.key == g.key && g.document.is_none() {
                 store_image(d, &g.key, blob, true);
                 return true;
             }
@@ -3563,7 +3611,7 @@ fn show_again(d: &mut Document, g: &Group, first: &Document, was: &Node, laid_ou
                 embedded_profile: None,
                 blob,
             };
-            install(d, &g.ids, (link, img), force, Some((&g.link.path, &g.key))).is_ok()
+            install(d, &g.ids, (link, img), force, also).is_ok()
         }
         NodeKind::PlacedDocument(p) if g.document.is_some() => {
             let Some(blob) = read_blob(first, &p.key, true).cloned() else { return false };
@@ -3585,6 +3633,31 @@ fn link_mut(n: &mut Node) -> Option<&mut LinkInfo> {
         NodeKind::PlacedDocument(p) => Some(&mut p.link),
         _ => None,
     }
+}
+
+/// The DCS file `bytes` that a placed document links, read for output as an image of its plates.
+pub(super) fn read_placed_plates(bytes: &[u8], link: LinkInfo) -> Result<FileRead> {
+    let img = linked_image(bytes, Some(&link.path), None)?;
+    rename_link_image((link, img))
+}
+
+/// Fit recovered plates to the placeholder's box in the output copy.
+pub(super) fn use_placed_plates(d: &mut Document, key: &str, (link, img): FileRead) {
+    let pick = |n: &Node| matches!(&n.kind, NodeKind::PlacedDocument(p) if p.key == key);
+    editing_brush_art(d, |d| {
+        let mut make = |n: &Node, held: Option<(&PathData, FillRule)>| {
+            let mut out = n.clone();
+            let NodeKind::PlacedDocument(p) = &n.kind else { return (out, ClipTo::Keep) };
+            let im = placed_image(p, img.width, img.height, link.clone());
+            let clip = clip_to(p.xf, None, None, &img, im.xf, held);
+            out.kind = NodeKind::Image(im);
+            (out, clip)
+        };
+        Nested { pick: &pick, make: &mut make, next: 0 }.run_in_layers(d);
+        super::place::dcs::add_spot_swatches(d, &img.blob.spot_plates());
+        d.images.insert(key.to_owned(), img.blob);
+        super::refresh_color_masks(None, d);
+    });
 }
 
 /// Retarget all instances sharing a recovered placed document's bytes in the output copy.
@@ -3901,7 +3974,7 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(f) = found.filter(|f| f.path != g.link.path) {
             note_path(&mut row, "found", &f.path, doc_path);
         }
-        if stale(&st.doc, g) {
+        if previewing(&st.doc, &g.key) {
             row["preview"] = json!(true);
         }
         links.push(row);
@@ -4280,11 +4353,17 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     let mut checked = vec![];
     for (ids, path) in files {
         let bytes = read_file(&path)?;
+        let mut dcs = None;
         // Images show the file; placed documents each show their artboard or page of it.
         let mut images = RelinkImageGroups::new();
         let mut documents: Vec<((u32, bool, PageBox), Vec<NodeId>)> = vec![];
         for id in ids {
             match stored(&doc, id).map(|n| &n.kind) {
+                Some(NodeKind::PlacedDocument(pl))
+                    if is_unread(&doc, &pl.link, &pl.key, true) && *dcs.get_or_insert_with(|| super::place::dcs::is_dcs(&bytes)) =>
+                {
+                    images.entry(pl.link.plate_names.clone()).or_default().push(id);
+                }
                 Some(NodeKind::PlacedDocument(pl)) => {
                     let k = (pl.page(), pl.bounding, pl.page_box);
                     match documents.iter_mut().find(|(e, _)| *e == k) {
@@ -4545,7 +4624,7 @@ fn linked_param(st: &crate::DocState, doc: &Document, p: &Value, cmd: &str) -> R
 
 /// Per linked image or placed document of `st`, wherever it is stored (its copies in the art of symbol
 /// variants too): its file's status, where it was found when away from its path, and whether the image
-/// shows its preview (each file probed once).
+/// or placed document shows its preview (each file probed once).
 pub(crate) fn statuses(st: &crate::DocState) -> BTreeMap<NodeId, (Status, Option<String>, bool)> {
     statuses_with_plates(st, None)
 }
@@ -4563,7 +4642,7 @@ pub(super) fn document_statuses(
     for g in groups(doc, None).iter().filter(|g| g.drawn_ids().next().is_some()) {
         let (status, found) = probe_with_plates(g, base, scanned);
         let found = found.map(|f| f.path).filter(|p| *p != g.link.path);
-        let preview = stale(doc, g);
+        let preview = previewing(doc, &g.key);
         out.extend(g.drawn_ids().map(|id| (id, (status, found.clone(), preview))));
     }
     out

@@ -73,6 +73,11 @@
 //!   its file found or not; its box is the
 //!   file's bounding box, which the matrix takes from the file's own space (y up) into art space,
 //!   as in the version 7 form.
+//!   A program in the legacy format writes a linked raster file with `%%FileType: 1` and
+//!   `%%IncludeFile:` and no preview, and its page draws nothing there ([`read_program`]): the
+//!   matrix takes the box, y down, into art space (the lines of version 8 files), and the file is a
+//!   linked image showing a placeholder there until it is found. An EPS file that such a program
+//!   only names is one too, its box taken with y up.
 //!   Operands of any other shape, a second `` ` `` before `~` or an included document that
 //!   doesn't end leave the placed file unread.
 //! - Art with an appearance the format can't write as plain art (several fills or strokes,
@@ -197,7 +202,7 @@ pub use document::{
     BindingRef, Brushes, GraphicStyles, PaletteSwatches, Symbols, VariableRead, active_artboard, artboards, bindings_note, brushes, graphic_styles,
     palette, symbols, variables,
 };
-pub(crate) use document::{free_swatch_name, link_copies, linked_styles, slot_frame, slot_of};
+pub(crate) use document::{free_swatch_name, link_copies, linked_styles, program_artboard, slot_frame, slot_of};
 use graph::Graph;
 pub(crate) use graph::{GraphLabels, settle_label_styles};
 #[cfg(test)]
@@ -424,14 +429,14 @@ pub(crate) fn read_locks(data: &[u8], names: NameEncoding) -> Result<Box<Structu
     })
 }
 
-/// [`read_in`] (or [`read_over_page`] when `page_art`) for the program of a `.ai` in the legacy
-/// format: one of versions 3 and 4 that has a template box but no art size has a US Letter
-/// artboard ([`Reader::sized_board`]).
-pub(crate) fn read_program(data: &[u8], large_canvas: bool, page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
+/// [`read_in`] (or [`read_over_page`] when `page_art`) for a program in the legacy format, whose
+/// page draws nothing for a placed file that it only names. That of a `.ai` (`ai_file`) of versions
+/// 3 and 4 that has a template box but no art size has a US Letter artboard ([`Reader::sized_board`]).
+pub(crate) fn read_program(data: &[u8], page_art: bool, ai_file: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
     with_known_black(|mode| {
-        Reader::read_as(large_canvas, page_art, || {
+        Reader::read_as(true, page_art, || {
             let mut r = Reader::boxed(data, names, &[], mode);
-            r.legacy_ai = true;
+            (r.legacy_program, r.legacy_ai) = (true, ai_file);
             r
         })
     })
@@ -548,7 +553,7 @@ impl<'a> Reader<'a> {
 /// the graph designs it makes among them.
 pub fn designs_read_within(data: &[u8], max_objects: usize) -> bool {
     let mut r = Reader::boxed(data, NameEncoding::default(), &[], None);
-    r.legacy_ai = true;
+    (r.legacy_program, r.legacy_ai) = (true, true);
     r.run().is_ok() && r.nodes <= max_objects && !r.design_past_limit && !r.designs_cut_art()
 }
 
@@ -1392,6 +1397,9 @@ struct Reader<'a> {
     /// The data is the program of a `.ai` in the legacy format ([`read_program`]), not an EPS's:
     /// without an art size, its artboard can be US Letter ([`Reader::sized_board`]).
     legacy_ai: bool,
+    /// The data is a program in the legacy format ([`read_program`]), a `.ai`'s or an EPS's: its page
+    /// has no art of a placed file that it only names ([`Reader::end_place`]).
+    legacy_program: bool,
     /// The header has `%AI5_FileFormat`, which files of version 5 and later write.
     file_format: bool,
     /// `%AI24_LargeCanvasScale`: a Large Canvas document's editing data is written at 1/N scale
@@ -1778,6 +1786,7 @@ impl<'a> Reader<'a> {
             art_size: None,
             template_center: None,
             legacy_ai: false,
+            legacy_program: false,
             file_format: false,
             large_canvas: None,
             page_art: false,

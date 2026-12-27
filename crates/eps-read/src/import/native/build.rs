@@ -125,7 +125,7 @@ pub(super) fn build(
     // space, as its PDF part may (#2031).
     let large_canvas = page.of_art();
     let mut structure = match page {
-        Page::Program => ai::read_program(data, large_canvas, visible.is_some(), names)?,
+        Page::Program | Page::Art => ai::read_program(data, visible.is_some(), matches!(page, Page::Program), names)?,
         _ if visible.is_some() => ai::read_over_page(data, large_canvas, names)?,
         _ => ai::read_in(data, large_canvas, names)?,
     };

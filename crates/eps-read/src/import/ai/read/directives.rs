@@ -232,9 +232,18 @@ impl<'a> Reader<'a> {
                 self.skipped += 1;
                 self.unreadable("placed files", open.hidden);
             }
+        } else if let Some(kind) = line.strip_prefix("%FileType:") {
+            if let Some(p) = self.place.as_mut() {
+                p.raster = kind.trim() == "1";
+            }
+        } else if line.starts_with("%IncludeFile:") {
+            if let Some(p) = self.place.as_mut() {
+                p.named = true;
+            }
         } else if line.starts_with("AI5_EndPlace") {
             // One that `~` didn't end isn't read.
-            if self.place.is_some() {
+            if let Some(p) = self.place.as_mut() {
+                p.named = false;
                 self.end_place(hidden)?;
             }
         } else if m == "BeginPlacedRelativePath" {

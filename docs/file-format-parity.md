@@ -122,6 +122,9 @@ private editing data. VectorCraft:
   layer when it has no layers (Illustrator 3, and image editors' exported paths: storytold/photocraft#6036).
   A file without layers whose program runs opens through that layer too, compared with its page, so its
   objects keep what only the format records (locks, for example); it opens as its page when the layer can't be used.
+  Opened as its page, a `.ai` keeps the artboard its header gives. A linked file that such a program only names
+  shows a placeholder until the file is found: a raster file, or a DCS file once it is read, is a linked image, and an EPS, PDF
+  or `.ai` file is a placed document.
   A multi-layer mask (`Mb` … `Md` … `MB`) comes in as a clipping group in each layer it covers, each
   clipped by a copy of the mask's path.
   An opacity mask's art of one shown object, other than a guide or a clipping path, opens as that object in the
