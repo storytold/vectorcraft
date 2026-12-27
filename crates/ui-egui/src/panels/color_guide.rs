@@ -809,7 +809,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             if let Some(palette) = limit {
                 panel = panel.limit(palette);
             }
-            let out = panel.show(ui);
+            // With no document open the guide has nothing to paint: its rule, swatches and tiles are dimmed.
+            let out = if super::paint_controls_enabled(shared) {
+                panel.show(ui)
+            } else {
+                craft::ui::runtime::env::with_env(ui, |env| env.enabled = Some(false), |ui| panel.show(ui))
+            };
             (cell, plain, base_clicked) = (out.chosen, out.plain, out.set_base);
             tile_action = None;
             if let Some((tile, response)) = out.context {
@@ -1266,6 +1271,21 @@ mod tests {
             assert!(matches!(&*dragged, PanelDrag::Paint { paint, .. } if *paint == carried), "{name}: {dragged:?}");
             panel.release();
         }
+    }
+
+    /// With no document open there is nothing to paint: the guide's base and its None, Black and White swatches are off,
+    /// and on again once a document opens.
+    #[test]
+    fn the_guide_is_off_without_a_document() {
+        use crate::tests::panel_harness::Panel;
+
+        let names = ["Set base color to the current color", "None", "Black", "White"];
+        let mut panel = Panel::new(crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default())), show);
+        panel.room(egui::vec2(360.0, 900.0)).frame();
+        assert_eq!(names.map(|name| panel.enabled(name)), [false; 4]);
+        panel.app().run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        panel.frame();
+        assert_eq!(names.map(|name| panel.enabled(name)), [true; 4]);
     }
 
     /// Show None, Black and White is in the panel menu, checked at first. It hides and shows the swatches, `ui.inspect`
