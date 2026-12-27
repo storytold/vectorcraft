@@ -710,12 +710,13 @@ fn entries(app: &VectorcraftApp, lang: Lang) -> Vec<HelpEntry> {
     entries_with(app, lang, app.session.prefs.search_finds_settings).0
 }
 
-/// What the palette's entries are built from besides the tool homes: the catalog's generation
-/// (the language, the plug-ins, the Scripts folder, the shortcuts and the fonts), whether the
-/// homes follow the native menu bar, and what the settings inside windows are listed from.
+/// What the palette's entries are built from besides the tool homes: the catalog's generation,
+/// the Scripts folder's listing for Add Command, whether the homes follow the native menu bar,
+/// and what the settings inside windows are listed from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BuildKey {
     catalog: u64,
+    scripts: u64,
     native: bool,
     /// The host state the settings inside windows are listed by, while they are (`searchFindsSettings`).
     settings: Option<crate::prefs_dialog::SettingsHost>,
@@ -726,6 +727,7 @@ impl BuildKey {
     fn of(app: &VectorcraftApp) -> BuildKey {
         BuildKey {
             catalog: app.menus.catalog_generation(),
+            scripts: crate::scripts_menu::revision(),
             native: app.services.native_menu.is_some(),
             settings: app.session.prefs.search_finds_settings.then(|| crate::prefs_dialog::settings_host(app)),
         }
@@ -804,8 +806,7 @@ fn index_of(ui: &egui::Ui, entries: &[HelpEntry]) -> SearchIndex {
 /// ([`button_text`]).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ButtonText {
-    /// The result's label in the interface language, without the menu path in front of it and
-    /// without a closing ellipsis.
+    /// The button label in the interface language. Script labels keep the file stem's punctuation.
     pub label: String,
     /// The result's full name in the interface language: its menu path and its label.
     pub name: String,

@@ -2155,18 +2155,23 @@ pub(crate) fn move_type_copies(overrides: &mut Overrides, p: craft::keymap::Plat
     true
 }
 
-/// Moves each shortcut saved for a script by its whole path (`{path}`) to the script's row, unless the row has one
-/// ([`crate::scripts_menu::key_of_saved_path`]). Returns whether any moved.
+/// Removes whole-path script entries and moves their shortcuts to the script's row if that row has
+/// no entry. Returns whether any whole-path entries were removed.
 pub(crate) fn move_script_paths(overrides: &mut Overrides) -> bool {
-    let row_of = |(key, texts): (&str, &[String])| Some((key.to_string(), crate::scripts_menu::key_of_saved_path(key)?, texts.to_vec()));
-    let saved: Vec<(String, String, Vec<String>)> = overrides.iter().filter_map(row_of).collect();
-    for (key, row, texts) in &saved {
-        overrides.remove(key);
-        if overrides.get(row).is_none() {
-            let _ = overrides.insert(row.clone(), texts.clone());
+    let saved: Vec<_> = overrides.iter().filter_map(|(key, _)| Some((key.to_string(), crate::scripts_menu::key_of_saved_path(key)?))).collect();
+    if saved.is_empty() {
+        return false;
+    }
+    // Parsing the keys gives the same command key for every spelling of a row.
+    let mut commands: HashSet<_> = overrides.iter().filter_map(|(key, _)| CommandRef::parse_key(key).map(|command| command.key())).collect();
+    for (key, row) in saved {
+        if let Some(texts) = overrides.remove(&key)
+            && commands.insert(row.clone())
+        {
+            let _ = overrides.insert(row, texts);
         }
     }
-    !saved.is_empty()
+    true
 }
 
 /// [`clean_saved_sets`] when a set has a shortcut saved for a script by its whole path, which [`move_script_paths`]

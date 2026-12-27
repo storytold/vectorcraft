@@ -108,6 +108,8 @@ fn a_key_given_to_a_script_runs_it_after_a_restart_too() {
 
 #[test]
 fn the_key_of_a_renamed_script_runs_nothing_until_the_file_is_back() {
+    use crate::custom_toolbars::items::{menu_bar_items, search_entries};
+
     let dir = folder("key-renamed");
     let (mut app, ctx) = with_key(&dir);
     let file = dir.join("Scripts").join("Tools").join("Draw.jsx");
@@ -116,6 +118,8 @@ fn the_key_of_a_renamed_script_runs_nothing_until_the_file_is_back() {
     read(&mut app, &ctx);
     let ids: Vec<String> = listed(&mut app).into_iter().map(|(id, _)| id).collect();
     assert_eq!(ids, [ROW.replace("Draw", "Renamed"), ROW.to_string()], "the row stays while it has a key");
+    assert!(menu_bar_items().find(ROW).is_some());
+    assert!(!search_entries(Lang::EN).iter().any(|entry| entry.command().key() == ROW));
     assert_eq!(press(&mut app, &ctx), 0);
     assert_eq!(app.ui.status, NOT_LISTED);
     std::fs::rename(&renamed, &file).unwrap();
@@ -154,7 +158,9 @@ fn a_shortcut_saved_with_a_scripts_whole_path_moves_to_its_row() {
     let (mut app, ctx) = (app(&dir), ctx());
     let mut set = craft::keymap::Overrides::new();
     let saved = CommandRef::with_params(scripts_menu::COMMAND, json!({ "path": path }));
+    let both = CommandRef::with_params(scripts_menu::COMMAND, json!({ "path": path, "script": "Tools/Draw.jsx" })).key();
     assert!(set.insert(saved.key(), vec!["Shift+F11".to_string()]));
+    assert!(set.insert(both.clone(), vec!["Shift+F12".to_string()]));
     app.ui.shortcut_sets.save_as("Mine", set, &shortcut_editor::BUILTINS).unwrap();
     shortcut_editor::use_active_set(&mut app);
     key_frame(&mut app, &ctx, vec![]);
@@ -163,8 +169,26 @@ fn a_shortcut_saved_with_a_scripts_whole_path_moves_to_its_row() {
     for set in [&*app.shortcut_overrides, app.ui.shortcut_sets.active_overrides(&shortcut_editor::BUILTINS)] {
         assert_eq!(set.get(ROW), Some(&["Shift+F11".to_string()][..]));
         assert!(set.get(&saved.key()).is_none());
+        assert_eq!(set.get(&both), Some(&["Shift+F12".to_string()][..]));
     }
     assert_eq!(press(&mut app, &ctx), 2, "{}", app.ui.status);
+}
+
+#[test]
+fn a_scripts_own_row_wins_over_its_whole_path_with_spaces_in_the_key() {
+    let dir = folder("key-path-spaces");
+    let path = write(&dir, "Tools/Draw.jsx", DRAW);
+    let (mut app, ctx) = (app(&dir), ctx());
+    read(&mut app, &ctx);
+    let saved = CommandRef::with_params(scripts_menu::COMMAND, json!({ "path": path })).key();
+    let spaced = r#"ui.runInstalledScript { "script": "Tools/Draw.jsx" }"#;
+    for texts in [vec!["Shift+F12".to_string()], vec![]] {
+        let mut set = craft::keymap::Overrides::new();
+        assert!(set.insert(saved.clone(), vec!["Shift+F11".to_string()]));
+        assert!(set.insert(spaced, texts.clone()));
+        assert!(shortcut_editor::move_script_paths(&mut set));
+        assert_eq!(set.iter().collect::<Vec<_>>(), [(spaced, texts.as_slice())]);
+    }
 }
 
 #[test]
@@ -198,8 +222,50 @@ fn the_shortcut_list_under_a_read_root_leaves_out_scripts_outside_it() {
 }
 
 #[test]
+fn shortcut_text_and_csv_under_a_read_root_leave_out_scripts_outside_it() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine};
+
+    let dir = folder("key-export-read-root");
+    let (mut app, _) = with_key(&dir);
+    let work = dir.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let outside = AutomationRoots::new(&[&work], &[&work]).unwrap().unwrap();
+    let inside = AutomationRoots::new(&[&dir], &[&work]).unwrap().unwrap();
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    for (format, extension, row) in [("text", "txt", "Draw\t"), ("csv", "csv", "Scripts › Tools › Draw,")] {
+        let path = work.join(format!("shortcuts.{extension}"));
+        for (roots, visible) in [(&outside, false), (&inside, true)] {
+            confine(Some(roots), || app.run("shortcuts.exportText", json!({ "format": format, "path": path }))).unwrap();
+            let exported = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(exported.contains(row), visible, "{format}");
+        }
+    }
+}
+
+#[test]
+fn a_script_with_a_long_key_runs_from_the_menu() {
+    let dir = folder("long-key");
+    // Three bytes a character: over the key's limit in bytes, under the path limit Windows counts in characters.
+    let script = format!("{}/{}/Draw.jsx", "あ".repeat(40), "い".repeat(40));
+    write(&dir, &script, DRAW);
+    let (mut app, ctx) = (app(&dir), ctx());
+    read(&mut app, &ctx);
+    let item = menus::menu_entries(&app).into_iter().find(|item| item.command.as_deref() == Some(scripts_menu::COMMAND)).unwrap();
+    assert_eq!(&item.path[..2], ["File", "Scripts"]);
+    assert_eq!(item.params, json!({ "script": script }));
+    let id = CommandRef::with_params(scripts_menu::COMMAND, item.params.clone()).key();
+    assert!(id.len() > 256);
+    assert!(shortcut_editor::entry(&id).is_none());
+    app.run("window.toolbar.new", json!({ "name": "Mine" })).unwrap();
+    assert!(app.run("toolbar.addCommand", json!({ "command": id, "toolbar": "Mine" })).is_err());
+    menus::invoke(&mut app, scripts_menu::COMMAND, item.params);
+    finish(&mut app);
+    assert_eq!(started(&app), ["Draw.jsx"]);
+}
+
+#[test]
 fn a_toolbar_button_runs_its_script_and_stays_while_the_file_is_away() {
-    use crate::custom_toolbars::items::{Row, menu_bar_items};
+    use crate::custom_toolbars::items::{Row, button_text, menu_bar_items, search_entries};
 
     fn holds(rows: &[Row], at: usize) -> bool {
         rows.iter().any(|row| match row {
@@ -209,35 +275,50 @@ fn a_toolbar_button_runs_its_script_and_stays_while_the_file_is_away() {
     }
 
     let dir = folder("button");
-    let (mut app, ctx) = with_key(&dir);
+    let file = write(&dir, "Tools/Draw….jsx", DRAW);
+    let id = r#"ui.runInstalledScript {"script":"Tools/Draw….jsx"}"#;
+    let (mut app, ctx) = (app(&dir), ctx());
+    read(&mut app, &ctx);
     app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
-    app.run("toolbar.addCommand", json!({"command": ROW, "toolbar": "Mine"})).unwrap();
+    app.run("toolbar.addCommand", json!({"command": id, "toolbar": "Mine"})).unwrap();
+    assert_eq!(button_text(id, None).unwrap().label, "Draw…");
     let in_add_menu = || {
         let items = menu_bar_items();
-        let at = items.items.iter().position(|item| item.command.key() == ROW).expect("the button's item");
+        let at = items.items.iter().position(|item| item.command.key() == id).expect("the button's item");
         holds(&items.rows, at)
+    };
+    let in_search = |app: &mut VectorcraftApp, visible| {
+        assert_eq!(search_entries(Lang::EN).iter().any(|entry| entry.command().key() == id), visible);
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let found = crate::palette::command_matches(app, ui, "Draw", 100);
+            assert_eq!(found.iter().any(|(key, _)| key == id), visible);
+        });
+        drop(out);
     };
     let click = |app: &mut VectorcraftApp| {
         let items = menu_bar_items();
-        let run = items.find(ROW).expect("the button's item").run();
+        let run = items.find(id).expect("the button's item").run();
         menus::invoke(app, &run.id, run.params);
         finish(app);
     };
     let listed = scripts_menu::rows();
     assert!(in_add_menu());
+    in_search(&mut app, true);
     click(&mut app);
-    assert_eq!(started(&app), ["Draw.jsx"]);
-    std::fs::remove_file(dir.join("Scripts").join("Tools").join("Draw.jsx")).unwrap();
+    assert_eq!(started(&app), ["Draw….jsx"]);
+    std::fs::remove_file(file).unwrap();
     read(&mut app, &ctx);
     assert_eq!(shape(&scripts_menu::items()), FIXED);
     assert!(!in_add_menu());
+    in_search(&mut app, false);
     assert_ne!(scripts_menu::rows(), listed);
     click(&mut app);
     assert_eq!(app.ui.status, NOT_LISTED);
-    assert_eq!(started(&app), ["Draw.jsx"]);
-    write(&dir, "Tools/Draw.jsx", DRAW);
+    assert_eq!(started(&app), ["Draw….jsx"]);
+    write(&dir, "Tools/Draw….jsx", DRAW);
     read(&mut app, &ctx);
     assert!(in_add_menu());
+    in_search(&mut app, true);
 }
 
 /// A script and a folder named like the app's own menus keep their names in Keyboard Shortcuts and on a button.

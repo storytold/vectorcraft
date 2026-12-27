@@ -20,8 +20,9 @@
 //! folders (`Export/PNG.jsx`). That is also the script's row in Edit › Keyboard Shortcuts and its
 //! button on a toolbar made with New Toolbar ([`rows`]), so a saved shortcut names the same script
 //! when the settings folder moves and in an exported set. A script a shortcut or a button names keeps
-//! its row while its file is away, or before the first listing; running it then says it is not in the
-//! folder.
+//! its row while its file is away and before the first listing. A shortcut runs its script before
+//! the first listing if the file is there. The missing-script message appears only if the file is
+//! absent or is no longer a script of the folder.
 
 // PLAN: needs craft-menu, craft-host and craft-platform in crates/ui-egui/Cargo.toml (shell owner).
 use std::collections::{HashMap, HashSet};
@@ -229,11 +230,11 @@ fn saved_script(key: &str) -> Option<String> {
     script_of(&command.id, &command.params).map(str::to_string)
 }
 
-/// The key now of a shortcut saved for a script by its whole path (`{path}`), when the file is below
-/// the Scripts folder.
+/// The relative key for a shortcut saved with only a string `path` below the Scripts folder.
 pub(crate) fn key_of_saved_path(key: &str) -> Option<String> {
-    let command = CommandRef::parse_key(key.starts_with(COMMAND).then_some(key)?)?;
-    let path = command.params.get("path")?.as_str()?;
+    let command = CommandRef::parse_key(key.strip_prefix(COMMAND)?.starts_with(' ').then_some(key)?)?;
+    let params = command.params.as_object().filter(|params| params.len() == 1)?;
+    let path = params.get("path")?.as_str()?;
     let script = relative(state().root.as_deref()?, Path::new(path))?;
     ScriptRow::away(&script).map(|row| row.command.key())
 }

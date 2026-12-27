@@ -90,7 +90,8 @@ impl MenuBarItem {
     fn text(&self, lang: Lang) -> ButtonText {
         let full = self.shown_label(lang);
         let name = format!("{} › {full}", self.shown_path(lang).join(" › "));
-        ButtonText { label: palette::without_ellipsis(&full).to_string(), name, command: self.run() }
+        let label = if self.is_script() { full } else { palette::without_ellipsis(&full).to_string() };
+        ButtonText { label, name, command: self.run() }
     }
 }
 
@@ -107,8 +108,10 @@ pub(crate) enum Row {
 /// The menu bar's items that a toolbar can hold.
 #[derive(Debug)]
 pub(crate) struct MenuBarItems {
-    /// Each item once per place it has in the menu bar, in the bar's order.
+    /// Items in menu bar order, followed by scripts named only by a shortcut or button.
     pub items: Vec<MenuBarItem>,
+    /// How many items are listed in the menu bar, before any unlisted scripts.
+    listed: usize,
     /// The menus as Add Menu Item shows them: those of the platform's menu bar.
     pub rows: Vec<Row>,
     /// The place in `items` of the first item with each id.
@@ -122,11 +125,18 @@ pub(crate) struct MenuBarItems {
 impl MenuBarItems {
     /// The items of `menus`, a menu bar's menus by their titles, with the rows `target` shows.
     fn of(menus: Vec<(&'static str, Vec<Node>)>, target: Target) -> MenuBarItems {
-        let mut out =
-            MenuBarItems { items: Vec::new(), rows: Vec::new(), by_id: HashMap::new(), by_path: HashMap::new(), by_command: HashMap::new() };
+        let mut out = MenuBarItems {
+            items: Vec::new(),
+            listed: 0,
+            rows: Vec::new(),
+            by_id: HashMap::new(),
+            by_path: HashMap::new(),
+            by_command: HashMap::new(),
+        };
         for (title, nodes) in &menus {
             out.add_all(nodes, &mut vec![title.to_string()]);
         }
+        out.listed = out.items.len();
         let bar = MenuBar::new(menus.into_iter().map(|(title, nodes)| Menu::new(title, nodes).role(menus::model::role(title))).collect());
         for menu in layout(&bar, target, &LayoutOptions::new(menus::model::APP_NAME)).bar.menus {
             let rows = rows_of(&menu.children, &out.by_command);
@@ -291,13 +301,12 @@ pub(crate) fn can_hold(id: &str) -> bool {
     palette::is_command(id) || menu_bar_items().find(id).is_some()
 }
 
-/// The menu bar's items that are no results of the Command Palette, one entry per id in `lang`, for
-/// Add Command's search.
+/// The listed menu bar items that the Command Palette omits, one entry per id in `lang`, for Add
+/// Command's search.
 pub(crate) fn search_entries(lang: Lang) -> Vec<HelpEntry> {
     let items = menu_bar_items();
     let mut seen = HashSet::new();
-    items
-        .items
+    items.items[..items.listed]
         .iter()
         .filter(|item| !palette::is_command(&item.id) && seen.insert(item.id.as_str()))
         .map(|item| {
