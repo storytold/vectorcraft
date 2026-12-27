@@ -17,7 +17,7 @@ use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeKind, Patte
 use super::folds::{Fold, NestedForm, TileForm};
 use super::texts::TextMark;
 use super::{Charges, MAX_NEST, SAVE_LIMITS, Writer, Xy};
-use crate::ai_ops::{self, average, keep_flat, tile_flip, unit, written_inverts, written_places};
+use crate::ai_ops::{self, average, tile_flip, unit, written_inverts, written_placement};
 use crate::gradient_key::gradient_key;
 use crate::gradient_midpoints::{rounds_midpoints, written_midpoints, written_runs};
 use crate::ps;
@@ -1232,7 +1232,7 @@ impl Writer<'_> {
             .filter(|p| p.used)
             .take(crate::import::MAX_PATTERNS)
             .find(|p| p.name == name)
-            .is_some_and(|p| written_places(keep_flat(xf, self.to_art * xf) * tile_flip(p.tile.height())))
+            .is_some_and(|p| written_placement(xf, self.to_art, p.tile.height()).is_some())
     }
 
     /// Set the fill (or with `stroke`, the stroke) to pattern `name` placed by `xf` (the pattern's
@@ -1271,11 +1271,9 @@ impl Writer<'_> {
     /// it. Before the definition is written, the height its box will have takes its place.
     pub(super) fn pattern_matrix(&self, name: &str, xf: Affine) -> Option<Affine> {
         let h = self.patterns.tile(name).or_else(|| self.pattern_cell(name))?.height();
-        // Flattened before the flip, which would move a point's origin to the tile's other corner.
-        let m = keep_flat(xf, self.to_art * xf) * tile_flip(h);
         // Keep a definition's reference readable after serialization; a rounded-flat paint must not
         // make the reader discard the entire symbol that contains it.
-        written_places(m).then_some(m)
+        written_placement(xf, self.to_art, h)
     }
 
     /// The box of pattern `name`'s definition as its header holds it ([`written_tile`]): its tile or one

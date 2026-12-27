@@ -823,7 +823,7 @@ impl CharStyle {
         for paint in [&mut self.fill, &mut self.stroke] {
             match paint {
                 Paint::Gradient(g) => g.transform(a),
-                Paint::Pattern { xf, .. } => *xf = a * *xf,
+                Paint::Pattern { xf, .. } => *xf = crate::pattern::moved_placement(a, *xf),
                 Paint::None | Paint::Solid { .. } => {}
             }
         }

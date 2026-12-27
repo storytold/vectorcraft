@@ -10390,6 +10390,39 @@ fn a_pattern_that_paints_nothing_is_kept_on_type_and_on_a_path() {
     assert_eq!(back.layers[0].children().unwrap().iter().filter(flat).count(), 1, "{:?}", lines(&back));
 }
 
+/// A pattern whose matrix is flat but for its last digit paints, so a path isn't written with a flat
+/// matrix for it: it is gray, with a warning. A flat matrix is written as it is.
+#[test]
+fn a_pattern_that_is_nearly_flat_is_not_written_as_one_that_paints_nothing() {
+    for (last, written) in [(1.0, true), (1.0 + f64::EPSILON, false)] {
+        let mut doc = named_patterns(&["Dots"], vec![]);
+        let fill = patterned("Dots", Affine::new([1.0, 1.0, 1.0, last, 0.0, 0.0]));
+        let n = painted(&mut doc, shapes::rectangle(Rect::new(100.0, 100.0, 140.0, 140.0)), vec![AppearanceItem::Fill(FillLayer::new(fill))]);
+        put(&mut doc, n);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        // GUARDS: the nearly flat matrix was written as zeros, with no warning.
+        assert_eq!(out.warnings.iter().any(|w| w == writer::PATTERN_PLACEMENT), !written, "{last}: {:?}", out.warnings);
+        let text = program(&doc);
+        // The swatch and the document's first rectangle have the pattern unscaled.
+        let fills: Vec<[f64; 4]> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("(Dots) 0 0 1 1 0 0 0 0 0 [")?.strip_suffix("] p"))
+            .map(|m| m.split(' ').map(|v| v.parse::<f64>().unwrap()).collect::<Vec<_>>())
+            .map(|m| [m[0], m[1], m[2], m[3]])
+            .filter(|m| *m != [1.0, 0.0, 0.0, 1.0])
+            .collect();
+        assert_eq!(fills.len(), usize::from(written), "{last}: {fills:?}");
+        assert!(fills.iter().all(|[a, b, c, d]| a * d == b * c && *a != 0.0), "{last}: {fills:?}");
+        let back = read_back(&doc);
+        let paints: Vec<Paint> = back.layers[0].children().unwrap().iter().map(|n| n.appearance.fill_paint()).collect();
+        let [Paint::Pattern { .. }, paint] = &paints[..] else { panic!("{last}: {paints:?}") };
+        match paint {
+            Paint::Pattern { pattern, xf } => assert!(written && pattern == "Dots" && xf.determinant() == 0.0, "{last}: {xf:?}"),
+            other => assert!(!written && *other == solid(Color::gray(0.5)), "{last}: {other:?}"),
+        }
+    }
+}
+
 /// On a large canvas, whose art is written at a tenth of its size, type keeps its patterns where
 /// they were.
 #[test]

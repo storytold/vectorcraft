@@ -1379,6 +1379,15 @@ pub fn transform_pattern_paints(n: &mut Node, m: Affine) {
     }
 }
 
+/// The pattern placement `xf` moved by `m`: `m * xf`. A placement that flattens its tile to a line or
+/// a point paints nothing, and still does once moved: where rounding would make a thin sliver of it,
+/// which paints, it becomes a point at its origin.
+pub fn moved_placement(m: Affine, xf: Affine) -> Affine {
+    let moved = m * xf;
+    let sliver = xf.is_finite() && xf.determinant() == 0.0 && moved.is_finite() && moved.determinant() != 0.0;
+    if sliver { Affine::scale(0.0).then_translate(moved.translation()) } else { moved }
+}
+
 /// Apply `m`, a transform of the space `n` is stored in, to the pattern placement of every pattern
 /// paint of the characters of type `n`, which stay where they are. A placement is in the type's own
 /// space, so it takes `m` through the type's transform; type flattened to a line or a point has no
@@ -1397,7 +1406,7 @@ pub fn transform_character_patterns(n: &mut Node, m: Affine) {
         let sources = [style.fill_plate_source.as_deref_mut(), style.stroke_plate_source.as_deref_mut()].into_iter().flatten();
         for p in [&mut style.fill, &mut style.stroke].into_iter().chain(sources) {
             if let Paint::Pattern { xf, .. } = p {
-                *xf = in_type * *xf;
+                *xf = moved_placement(in_type, *xf);
             }
         }
     }
@@ -1408,7 +1417,7 @@ pub fn transform_character_patterns(n: &mut Node, m: Affine) {
 pub fn move_pattern_tiles<'a>(items: impl Iterator<Item = &'a mut AppearanceItem>, m: Affine) {
     let transform = |p: &mut Paint| {
         if let Paint::Pattern { xf, .. } = p {
-            *xf = m * *xf;
+            *xf = moved_placement(m, *xf);
         }
     };
     for it in items {
@@ -4803,6 +4812,23 @@ mod tests {
         }
         assert!(cycled.iter().filter_map(|copy| copy.children()?.first()?.name.as_deref()).any(|name| name == "First"));
         assert!(cycled.iter().filter_map(|copy| copy.children()?.first()?.name.as_deref()).any(|name| name == "Second"));
+    }
+
+    /// A placement that flattens its tile to a line stays flat when it is moved, and one that is not
+    /// flat takes the move as it is, however thin it is.
+    #[test]
+    fn a_moved_flat_placement_stays_flat() {
+        let line = Affine::new([1.0, 3.0, 3.0, 9.0, 5.0, 6.0]);
+        let tenth = Affine::scale(0.1);
+        // GUARDS: the products round apart, and the line became a sliver that paints.
+        assert_ne!((tenth * line).determinant(), 0.0);
+        let moved = moved_placement(tenth, line);
+        assert_eq!(moved.determinant(), 0.0);
+        assert_eq!(moved.translation(), (tenth * line).translation());
+        let thin = Affine::new([1.0, 1.0, 1.0, 1.0 + f64::EPSILON, 5.0, 6.0]);
+        assert_eq!(moved_placement(tenth, thin), tenth * thin);
+        let infinite = Affine::scale(f64::INFINITY);
+        assert!(!moved_placement(infinite, line).is_finite());
     }
 
     /// The tiles on characters take a transform of the document through the type's own transform;

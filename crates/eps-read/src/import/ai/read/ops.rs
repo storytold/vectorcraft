@@ -14,7 +14,7 @@ use super::{
     HashMap, HashSet, Instance, Knockout, LayerColor, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, Reader, Rect, ShownNames, StrokeLayer, V,
     obj, paint,
 };
-use crate::ai_ops::keep_flat;
+use crate::ai_ops::keep_read_flat;
 use crate::import::ai::envelope::{Shared, WeighedStroke, aligns_dashes, show_members};
 use craft_geom::{PathData, Vec2};
 use vectorcraft_doc::{ArrowAlign, Arrowhead, Effect};
@@ -1826,7 +1826,7 @@ pub(super) fn carried_pattern(
     let tile = tiles.get(name).copied()?;
     let own = matrix.and_then(|m| paint::affine(&m)).unwrap_or(Affine::IDENTITY);
     let controls = if v7.contains(name) { pattern_controls(controls)? } else { Affine::IDENTITY };
-    let xf = keep_flat(controls, keep_flat(own, tile_xf(space, Some(own * controls), tile)));
+    let xf = keep_read_flat(controls, keep_read_flat(own, tile_xf(space, Some(own * controls), tile)));
     Some(Paint::Pattern { pattern: names.get(Global::Pattern, name).to_string(), xf })
 }
 
@@ -1836,7 +1836,7 @@ pub(super) fn carried_pattern(
 pub(super) fn place_character_patterns(runs: &mut [vectorcraft_doc::TextRun], to_type: Affine) {
     for paint in runs.iter_mut().flat_map(|r| [&mut r.style.fill, &mut r.style.stroke]) {
         if let Paint::Pattern { xf, .. } = paint {
-            let placed = keep_flat(*xf, to_type * *xf);
+            let placed = keep_read_flat(*xf, to_type * *xf);
             if placed.is_finite() {
                 *xf = placed;
             }

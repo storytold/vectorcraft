@@ -905,7 +905,7 @@ pub(crate) fn keep_paint_places(doc: &mut Document, frames: &[(NodeId, craft_geo
         let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind) else { continue };
         for p in t.runs.iter_mut().flat_map(|r| [&mut r.style.fill, &mut r.style.stroke]).filter(|p| placed(p)) {
             match p {
-                Paint::Pattern { xf, .. } => *xf = *to_frame * *xf,
+                Paint::Pattern { xf, .. } => *xf = vectorcraft_doc::pattern::moved_placement(*to_frame, *xf),
                 Paint::Gradient(g) => g.transform(*to_frame),
                 _ => {}
             }

@@ -4008,7 +4008,7 @@ fn scale_own_effect(e: &mut vectorcraft_doc::Effect, s: f64) {
 pub(super) fn transform_style_patterns(style: &mut vectorcraft_doc::GraphicStyle, transform: Affine) {
     for item in &mut style.appearance.items {
         if let vectorcraft_color::Paint::Pattern { xf, .. } = item.paint_mut() {
-            *xf = transform * *xf;
+            *xf = vectorcraft_doc::pattern::moved_placement(transform, *xf);
         }
     }
 }

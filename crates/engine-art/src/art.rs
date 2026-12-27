@@ -119,7 +119,7 @@ pub fn place_override_tiles(n: &mut Node, m: Affine) {
     let mut extras = n.extras_mut();
     for paint in extras.symbol_overrides.iter_mut().flat_map(|o| [&mut o.fill, &mut o.stroke]).flatten() {
         if let Paint::Pattern { xf, .. } = paint {
-            *xf = m * *xf;
+            *xf = vectorcraft_doc::pattern::moved_placement(m, *xf);
         }
     }
 }
