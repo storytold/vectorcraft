@@ -1719,8 +1719,8 @@ impl ImageBlob {
     }
 
     /// Whether [`Self::try_cmyk`] refuses this 16-bit CMYK TIFF however much memory is free, because
-    /// its samples take more than [`crate::MAX_RASTER_ALLOC`] and decoding it whole more than
-    /// [`crate::max_raster_alloc`]. Reads only the file's header.
+    /// its samples take more than [`crate::MAX_RASTER_ALLOC`] and reading its inks, whole or in groups
+    /// of rows, more than [`crate::max_raster_alloc`]. Reads only the file's header.
     pub fn inks_past_limit(&self) -> bool {
         let bytes = self.bytes.as_slice();
         if has_cmyk_alpha(bytes) {
@@ -1728,11 +1728,7 @@ impl ImageBlob {
         }
         cmyk_page(bytes).and_then(|page| page.deep_size().map(|size| (page.index, size))).is_some_and(|(index, size)| {
             let samples = (u64::from(size.0) * u64::from(size.1)).saturating_mul(8);
-            if samples <= crate::MAX_RASTER_ALLOC {
-                return false;
-            }
-            let DeepRead { bands, held } = deep_read(bytes, index, size);
-            bands.is_none() && check_deep_inks_room(samples, held).is_err()
+            samples > crate::MAX_RASTER_ALLOC && check_deep_inks_room(samples, deep_read(bytes, index, size).held).is_err()
         })
     }
 
@@ -1986,7 +1982,13 @@ fn page_inks(bytes: &[u8]) -> Option<Result<Inks, TooLarge>> {
     let held = if let Some(size) = page.deep_size().filter(within) {
         let DeepRead { bands, held } = deep_read(bytes, page.index, size);
         if let Some(mut bands) = bands {
-            return banded_inks(&mut bands);
+            // The inks and a group of rows take no more than the samples, but the metadata held beside
+            // them can pass the limit.
+            let samples = (u64::from(size.0) * u64::from(size.1)).saturating_mul(8);
+            return match check_deep_inks_room(samples, held) {
+                Ok(()) => banded_inks(&mut bands),
+                Err(e) => Some(Err(e)),
+            };
         }
         held
     } else {
@@ -3723,6 +3725,46 @@ mod tests {
             assert_eq!(check_deep_inks_room(samples, limit), Ok(()));
             assert_eq!(check_deep_inks_room(samples, limit + 1), Err(TooLarge));
         });
+    }
+
+    /// Past the usual limit, the metadata counts for a 16-bit CMYK TIFF read in groups of rows too: the
+    /// inks, a group and the profile must fit one image's limit before memory for the inks is asked for.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn inks_read_in_groups_past_the_limit_with_their_metadata_are_refused() {
+        // Three Deflate strips, the first two just short of half of the rows. Their data isn't decoded: they
+        // point at the profile, which is long enough for that many samples.
+        let (width, height, rows, profile) = (32_768u64, 8193u64, 4096u64, 1u64 << 20);
+        let entries = [
+            (256, 4, vec![width]),
+            (257, 4, vec![height]),
+            (258, 3, vec![16; 4]),
+            (259, 3, vec![8]),
+            (262, 3, vec![5]),
+            (273, 4, vec![8; 3]),
+            (277, 3, vec![4]),
+            (278, 4, vec![rows]),
+            (279, 4, vec![profile; 3]),
+            (34675, 7, vec![7; 1 << 20]),
+        ];
+        let blob = ImageBlob::new("image/tiff", tiff_file(false, &entries, &[0; 8]));
+        let samples = width * height * 8;
+        let held = width * height * 4 + width * rows * 8 + profile;
+        assert!(samples > crate::MAX_RASTER_ALLOC && held > samples);
+        let page = cmyk_page(&blob.bytes).unwrap();
+        let read = deep_read(&blob.bytes, page.index, page.deep_size().unwrap());
+        assert!(read.bands.is_some(), "read in groups");
+        assert_eq!(read.held, held);
+        // Without memory for the inks, the bytes asked for show whether the read got that far.
+        let asked = |max| {
+            crate::with_max_raster_alloc(max, || {
+                BYTES_ASKED.set(0);
+                assert_eq!(with_image_room(0, || blob.try_cmyk()), Err(TooLarge));
+                (blob.inks_past_limit(), BYTES_ASKED.get())
+            })
+        };
+        assert_eq!(asked(held - 1), (true, 0));
+        assert_eq!(asked(held), (false, samples / 2));
     }
 
     /// A TIFF with an extra channel that isn't read is decoded within the usual limit, one with alpha
