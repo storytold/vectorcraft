@@ -16205,6 +16205,73 @@ fn objects_with_a_gaussian_blur_come_in_as_themselves_unless_a_style_gradient_ne
 }
 
 #[test]
+fn a_path_whose_look_is_images_opens_with_the_effects_on_its_fills_and_strokes() {
+    // GUARDS: a blur, shadow or feather on one fill or stroke left the path its drawn look, a group of images.
+    let chain =
+        |paint: String, effect: &str| format!("/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n{paint}{effect};\n /Part ,\n");
+    let feather =
+        "/BasicFilter :\n(Adobe Fuzzy Mask) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n3 /Real (Radius) ,\n; /Dict ;\n /Part ,\n"; // brand-ok: the filter's name in the files
+    let raster = raster7("", "[ 60 0 0 60 10 80 ]", (1, 1), "XI", "%FF0000\n") + "N\n";
+    let own = format!("{}n", rect_path(10.0, 20.0, 70.0, 80.0));
+    let read_with = |fill: &str, own: &str| {
+        // Top first: a plain stroke over a blurred one over a feathered fill.
+        let rows = [stroke_filter(1.0), chain(stroke_filter(5.0), &gaussian_blur(4.0)), chain(fill_filter(fill), feather)];
+        let gradient = "%AI5_BeginGradient: (G)\n(G) 0 2 Bd\n[\n<00FF>\n0\n%_0 0 0 0 1 0 0 2 1 6 50 0 Bs\n%_0 0 0 0 0 0 1 2 1 6 50 100 Bs\nBD\n%AI5_EndGradient\n";
+        let r = read_ok(&format!("{}{gradient}{}", stacked_style(&rows), stacked_object(&raster, own)));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{a:#?}");
+        (a[0].clone(), r.warnings.iter().any(|w| w.contains("drawn look")))
+    };
+    let (path, drawn) = read_with("0 1 1 0 1 0 0 Xa", &own);
+    assert!(matches!(path.kind, NodeKind::Path { .. }) && !drawn, "{path:#?}");
+    let ring = format!("*u\n{own}\n{}n\n*U", rect_path(30.0, 40.0, 50.0, 60.0));
+    let (compound, drawn) = read_with("0 1 1 0 1 0 0 Xa", &ring);
+    assert!(matches!(&compound.kind, NodeKind::Compound { children, .. } if children.len() == 2) && !drawn, "{compound:#?}");
+    let radius = |i: &AppearanceItem| i.effects().iter().map(|e| (e.id.clone(), e.params["radius"].as_f64())).collect::<Vec<_>>();
+    for node in [path, compound] {
+        let [AppearanceItem::Fill(_), AppearanceItem::Stroke(wide), AppearanceItem::Stroke(thin)] = node.appearance.items.as_slice() else {
+            panic!("a fill and two strokes: {node:#?}");
+        };
+        assert!(wide.width > thin.width, "{node:#?}");
+        let effects: Vec<_> = node.appearance.items.iter().map(radius).collect();
+        assert_eq!(effects, [vec![("stylize.feather".to_string(), Some(3.0))], vec![("blur.gaussian".to_string(), Some(4.0))], vec![]]);
+        assert!(node.appearance.effects.is_empty(), "{:?}", node.appearance.effects);
+    }
+    // The images don't say where a gradient fill's gradient lies, so the look stays.
+    let (kept, drawn) = read_with("Bb\n2 (G) 0 0 30 1 1 0 0 1 0 0 1 Bg\n0 BB", &own);
+    assert!(drawn && !matches!(kept.kind, NodeKind::Path { .. }), "{kept:#?}");
+}
+
+#[test]
+fn a_large_canvas_path_keeps_its_drawn_look_when_its_feather_scales_past_the_limit() {
+    // GUARDS: a Feather that the document's scale takes past 1000 pt came in live and drew at 1000 pt.
+    use crate::import::tests_native::native_large_canvas;
+    let raster = raster7("", "[ 60 0 0 60 10 80 ]", (1, 1), "XI", "%FF0000\n") + "N\n";
+    let own = format!("{}n", rect_path(10.0, 20.0, 70.0, 80.0));
+    let object = stacked_object(&raster, &own);
+    let fill = fill_filter("0 1 1 0 1 0 0 Xa");
+    for (radius, scaled) in [(90, Some(900.0)), (110, None)] {
+        let feather = format!(
+            "/BasicFilter :\n(Adobe Fuzzy Mask) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n{radius} /Real (Radius) ,\n; /Dict ;\n /Part ,\n"
+        );
+        let row = format!("/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n{fill}{feather};\n /Part ,\n");
+        let data = native_large_canvas(100.0, 10.0, &format!("{}{object}", stacked_style(&[row])));
+        // Read at the document's scale, and at the file's size, as a `.ai` is before it is scaled.
+        for (applied, size) in [(true, 1.0), (false, 10.0)] {
+            let r = super::read(data.as_bytes(), applied).unwrap();
+            let a = art(&r.doc);
+            assert_eq!(a.len(), 1, "{radius}: {a:#?}");
+            let effects = a[0].appearance.items.iter().flat_map(|i| i.effects());
+            let radii: Vec<_> = effects.map(|e| (e.id.as_str(), e.params["radius"].as_f64().map(|v| v * size))).collect();
+            let live: Vec<_> = scaled.map(|v| ("stylize.feather", Some(v))).into_iter().collect();
+            assert_eq!(radii, live, "{radius}, scale applied: {applied}");
+            assert_eq!(matches!(a[0].kind, NodeKind::Path { .. }), scaled.is_some(), "{radius}: {a:#?}");
+            assert_eq!(r.warnings.iter().any(|w| w.contains("drawn look")), scaled.is_none(), "{radius}: {:?}", r.warnings);
+        }
+    }
+}
+
+#[test]
 fn a_blur_with_a_radius_that_isnt_read_keeps_the_drawn_look() {
     // GUARDS: a missing radius came in as 5 pt and one past 1000 pt as 1000, live, in place of the look.
     for (radius, live) in [("2 /Real (blur) ,\n", true), ("", false), ("1000 /Real (blur) ,\n", false), ("-1 /Real (blur) ,\n", false)] {
@@ -16680,6 +16747,29 @@ fn a_warped_path_in_a_brushs_art_stays_the_drawn_outline() {
         let vectorcraft_brush::BrushKind::Art(ribbon) = brush_named(&lib, "Ribbon") else { panic!("art") };
         assert!(brush::art_bends(&ribbon.art), "{:#?}", ribbon.art);
     }
+}
+
+/// A path with a Feather that is off on its fill stays its drawn look in a brush's art, an outline the
+/// brush can bend, though the same path on the page comes in live.
+#[test]
+fn a_path_with_an_effect_on_its_fill_in_a_brushs_art_stays_the_drawn_outline() {
+    // GUARDS: an effect on a fill in an Art brush's art, shown or not, leaves the brush unable to bend it.
+    let feather =
+        "/BasicFilter :\n(Adobe Fuzzy Mask) 1 0 /Filter ,\n0 /Visible ,\n/Dictionary : /NotRecorded ,\n3 /Real (Radius) ,\n; /Dict ;\n /Part ,\n"; // brand-ok: the filter's name in the files
+    let fill = fill_filter("0 1 1 0 1 0 0 Xa");
+    let row = format!("/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n{fill}{feather};\n /Part ,\n");
+    let outline = rect_path(0.0, 3.0, 40.0, 7.0);
+    let own: String = format!("{outline}f\n").lines().map(|l| format!("%_{l}\n")).collect();
+    let styled = format!("0 A\nu\n0 1 1 0 1 0 0 Xa\n{outline}f\nU\n{own}1 (Stacked) XW\n");
+    let brush = format!("%AI8_BeginBrushPattern\n(Ribbon art)\n{styled}%AI8_EndBrushPattern\n{}", plugin_object(ART_BRUSH, "Ribbon", RIBBON));
+    let r = read_ok(&format!("{}{brush}{}", stacked_style(&[row]), layer(&styled)));
+    let a = art(&r.doc);
+    let [object] = a.as_slice() else { panic!("{a:#?}") };
+    let off: Vec<_> = object.appearance.items.iter().flat_map(|i| i.effects()).map(|e| (e.id.as_str(), e.visible)).collect();
+    assert_eq!(off, [("stylize.feather", false)], "{object:#?}");
+    let lib = vectorcraft_brush::library(&r.doc);
+    let vectorcraft_brush::BrushKind::Art(ribbon) = brush_named(&lib, "Ribbon") else { panic!("art") };
+    assert!(brush::art_bends(&ribbon.art), "{:#?}", ribbon.art);
 }
 
 /// Only a Stroke Style filter's widths written as one centered array are held to the drawn look, and

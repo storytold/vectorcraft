@@ -237,10 +237,12 @@ pub(super) struct ArtStyle {
     /// It would be [`Self::simple`] but for being [`Self::centered`].
     pub uneven: bool,
     /// It is several fills and strokes in solid colours, gradients or patterns (strokes without a
-    /// brush, a gradient or a pattern), each with its own visibility, opacity and blend mode but no effects of its own, under
+    /// brush, a gradient or a pattern), each with its own visibility, opacity and blend mode, under
     /// only the effects any object takes that don't move the outline, and under none when a pattern
-    /// paints: what a path or compound path is read with when each gradient and pattern is placed as
-    /// its drawn look has it (`read::ops`' `styled`).
+    /// paints. A fill or stroke has no effects of its own, or [`RASTER_EFFECTS`] that draw in the
+    /// file's order ([`row_effects_in_order`]) where no pattern paints and no effect shows on the
+    /// object. It is what a path or compound path is read with when each gradient and pattern is
+    /// placed as its drawn look has it (`read::ops`' `styled`).
     pub stacked: bool,
     /// It has a Warp on the whole object or on a fill or stroke, [`MAX_PATH_WARPS`] of them at most,
     /// over fills and strokes in solid colors or gradients, but no freeform one (strokes without a
@@ -2370,6 +2372,51 @@ fn blur_in_order(effects: &[Effect], image: bool) -> bool {
         })
 }
 
+/// The least width of a Drop Shadow, in widths of a blur listed before it on the same fill or stroke,
+/// that draws the same from the unblurred art: blurring the art first widens it by 3% at most.
+const WIDE_SHADOW: f64 = 4.0;
+
+/// Are `effects`, those of one fill or stroke, [`RASTER_EFFECTS`] alone that VectorCraft draws in the
+/// order they are listed in: without a blur out of order ([`blur_in_order`]) or with one blur before
+/// wide Drop Shadows ([`blur_before_wide_shadows`]), and with shadows and glows in order
+/// ([`casts_in_order`])?
+fn row_effects_in_order(effects: &[Effect]) -> bool {
+    effects.iter().all(|e| RASTER_EFFECTS.contains(&e.id.as_str()))
+        && casts_in_order(effects)
+        && (blur_in_order(effects, false) || blur_before_wide_shadows(effects))
+}
+
+/// Do the shadows and glows of `effects` that show draw in the order they are listed in? VectorCraft
+/// casts Drop Shadows and Outer Glows from the fill or stroke without its Feather and Inner Glows,
+/// leaves all of them unfeathered, and draws an Inner Glow inside the fill's or stroke's own outline.
+/// So they draw in order only where at most one of these three kinds shows.
+fn casts_in_order(effects: &[Effect]) -> bool {
+    let shows = |ids: &[&str]| effects.iter().any(|e| e.visible && ids.contains(&e.id.as_str()));
+    let kinds: [&[&str]; 3] = [&["stylize.dropShadow", "stylize.outerGlow"], &["stylize.innerGlow"], &["stylize.feather"]];
+    kinds.into_iter().filter(|ids| shows(ids)).count() <= 1
+}
+
+/// Are the effects of `effects` that show one Gaussian Blur and then Drop Shadows in a color,
+/// [`WIDE_SHADOW`] times as wide as it or more? A shadow with Darkness takes the art's colors, which
+/// a blur mixes. An Outer Glow isn't taken at any width: it is cast from all that the art covers,
+/// however faintly, and a blur makes that larger.
+fn blur_before_wide_shadows(effects: &[Effect]) -> bool {
+    let mut shown = effects.iter().filter(|e| e.visible);
+    let Some(radius) = shown.next().filter(|e| e.id == "blur.gaussian").and_then(|e| e.params["radius"].as_f64()) else { return false };
+    let wide = |e: &Effect| e.params["blur"].as_f64().is_some_and(|b| b >= WIDE_SHADOW * radius);
+    shown.all(|e| e.id == "stylize.dropShadow" && e.params["shade"].as_str() != Some("darkness") && wide(e))
+}
+
+/// Does `st` have effects of its own on a fill or stroke that a path or compound path isn't read with
+/// ([`ArtStyle::stacked`])?
+fn row_effects_unread(st: &ArtStyle) -> bool {
+    if st.looks.iter().all(|l| l.effects.is_empty()) {
+        return false;
+    }
+    let patterned = st.items.iter().any(|i| matches!(i, StyleItem::Pattern { .. }));
+    patterned || st.effects.iter().any(|e| e.visible) || !st.looks.iter().all(|l| row_effects_in_order(&l.effects))
+}
+
 /// Does Transform `e` scale the object by the same factor in every direction, mirrored or not, or not
 /// at all with Transform Objects off? VectorCraft scales a blur's radius by one factor, and what the
 /// blur painted scaled more one way than the other isn't such a blur.
@@ -2486,7 +2533,7 @@ fn style(filters: &[Filter]) -> ArtStyle {
             matches!(i, StyleItem::Fill(_) | StyleItem::Freeform(_) | StyleItem::Gradient { .. } | StyleItem::Pattern { .. } | StyleItem::Stroke { brush: None, pattern: None, .. })
         })
         && !st.items.iter().any(gradient_stroke)
-        && st.looks.iter().all(|l| l.effects.is_empty())
+        && !row_effects_unread(&st)
         && st.effects.iter().all(any_object_takes)
         // A pattern fill under the object's effects keeps the drawn look, a conservative rule: in
         // one file a Scribble over a pattern fill drew unlike its look, its tiles placed as the

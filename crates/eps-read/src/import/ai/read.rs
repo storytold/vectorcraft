@@ -1473,8 +1473,9 @@ struct Reader<'a> {
     /// The brush art sections read so far, repeated names included.
     brush_art_sections: usize,
     /// Whether this reader reads a brush's art, where a stroke with one centered width array keeps
-    /// its drawn look, an outline that the brush can bend ([`super::brush::art_bends`]), and so does
-    /// an object checked for what its effect moves ([`super::MAX_MOVE_CHECKS`]).
+    /// its drawn look, an outline that the brush can bend ([`super::brush::art_bends`]), and so do an
+    /// object checked for what its effect moves ([`super::MAX_MOVE_CHECKS`]) and a path or compound
+    /// path with a Warp or with an effect on a fill or stroke.
     in_brush_art: bool,
     /// What the brushes and brush art read so far give a brushed stroke.
     brushes_kept: BrushesKept,

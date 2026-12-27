@@ -902,6 +902,54 @@ fn ids(effects: &[Effect]) -> Vec<&str> {
 }
 
 #[test]
+fn a_path_takes_raster_effects_on_single_fills_and_strokes() {
+    // GUARDS: a shadow, glow, feather or blur on one fill or stroke left the path its drawn look.
+    let blur = |deviation: f64| basic("Adobe PSL Gaussian Blur", &format!("{deviation} /Real (blur) ,\n")); // brand-ok: the filter's name in the files
+    let shadow = || basic("Adobe Drop Shadow", &shadow_keys("0 /Int (csrc) ,\n")); // brand-ok: the filter's name in the files
+    let dark = || basic("Adobe Drop Shadow", &shadow_keys("1 /Int (csrc) ,\n")); // brand-ok: the filter's name in the files
+    let feather = || basic("Adobe Fuzzy Mask", "2 /Real (Radius) ,\n"); // brand-ok: the filter's name in the files
+    let round = || basic("Adobe Round Corners", "5 /Real (radius) ,\n"); // brand-ok: the filter's name in the files
+    let glow_keys = |color: &str| format!("0 /Int (blnd) ,\n0.4 /Real (opac) ,\n17 /Real (blur) ,\n{}", color_entry(color, "0 0 1"));
+    let outer = || basic("Adobe Outer Glow", &glow_keys("sclr")); // brand-ok: the filter's name in the files
+    let inner = || basic("Adobe Inner Glow", &format!("{}1 /Int (gtyp) ,\n", glow_keys("gclr"))); // brand-ok: the filter's name in the files
+    let hidden = |effect: String| effect.replacen("1 /Visible", "0 /Visible", 1);
+    // The shadow and the outer glow are 34 points wide, and a blur twice its saved deviation.
+    let cases = [
+        ("a shadow", vec![], vec![shadow()], vec![], true),
+        ("a feather on the fill and a blur on the stroke", vec![], vec![feather()], vec![blur(3.0)], true),
+        ("a blur and a shadow more than 4 times as wide", vec![], vec![blur(4.0), shadow()], vec![], true),
+        ("a blur and a shadow less than 4 times as wide", vec![], vec![blur(4.5), shadow()], vec![], false),
+        ("a shadow and a blur of both", vec![], vec![shadow(), blur(3.0)], vec![], false),
+        ("a blur and an outer glow of the blurred art", vec![], vec![blur(1.0), outer()], vec![], false),
+        ("a blur and a feather to the blurred art", vec![], vec![blur(3.0), feather()], vec![], false),
+        ("a feather and a blur of the feathered art", vec![], vec![feather(), blur(3.0)], vec![], true),
+        ("a blur and a shadow in the blurred art's colors", vec![], vec![blur(4.0), dark()], vec![], false),
+        ("a shadow in the art's colors", vec![], vec![dark()], vec![], true),
+        ("a shadow and an outer glow", vec![], vec![shadow(), outer()], vec![inner()], true),
+        ("an inner glow and a shadow of both", vec![], vec![inner(), shadow()], vec![], false),
+        ("a shadow and an inner glow of both", vec![], vec![shadow(), inner()], vec![], false),
+        ("a shadow of the feathered art", vec![], vec![feather(), shadow()], vec![], false),
+        ("an inner glow and a feather of both", vec![], vec![inner(), feather()], vec![], false),
+        ("a shadow and a feather that is off", vec![], vec![hidden(feather()), shadow()], vec![], true),
+        ("an effect that reshapes the fill", vec![], vec![round()], vec![], false),
+        ("an effect on the object too", vec![round()], vec![shadow()], vec![], false),
+        ("an effect on the object that is off", vec![hidden(round())], vec![shadow()], vec![], true),
+    ];
+    for (what, on_object, on_fill, on_stroke, taken) in cases {
+        let st = path_style(&on_object, &[], &on_fill, &[], &on_stroke);
+        assert_eq!((st.plain, st.simple, st.stacked), (true, false, taken), "{what}: {st:?}");
+        // Bottom first: the fill, then the stroke.
+        let read: Vec<usize> = st.looks.iter().map(|l| l.effects.len()).collect();
+        assert_eq!(read, [on_fill.len(), on_stroke.len()], "{what}");
+    }
+    let dots = compound("Chain Style Filter", &[fill("(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p"), shadow()]);
+    let stack = compound("Stack Style Filter", &[dots, basic("Conduit Filter", "")]);
+    let data = format!("/KnownStyle :\n(Fx) /Name ,\n/ActiveStyle :\n{}", compound("Chain Style Filter", &[stack]));
+    let st = &art_styles(data.as_bytes())["Fx"];
+    assert_eq!((st.plain, st.stacked), (true, false), "a pattern fill: {st:?}");
+}
+
+#[test]
 fn offset_path_on_the_object_is_read_with_its_settings() {
     // GUARDS: an object with Offset Path kept its drawn look, and the effect was read only on type.
     let st = path_style(&[offset(4.0, 1, 6.0)], &[], &[], &[], &[]);
