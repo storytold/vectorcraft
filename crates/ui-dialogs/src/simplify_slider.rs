@@ -492,9 +492,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, view: &CanvasView) {
         }
         None => {
             let params = strip.params();
+            let is_auto = params.get("auto").and_then(Value::as_bool) == Some(true);
             let answer = strip.preview.run(app, true, kind.label(), kind.cmd(), &params);
-            if let Some(Ok(v)) = &answer
-                && strip.auto.is_some()
+            if !is_auto {
+                strip.auto = None;
+            } else if let Some(Ok(v)) = &answer
                 && let Some(level) = v["level"].as_f64()
             {
                 strip.level = level;

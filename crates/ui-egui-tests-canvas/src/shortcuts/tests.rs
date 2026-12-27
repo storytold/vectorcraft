@@ -975,9 +975,12 @@ fn smooth_on_a_single_key_waits_for_its_slider() {
     assert_eq!(undo_len(&app), before, "the path is not smoothed yet");
     crate::dialogs::smooth_slider::auto(&mut app).unwrap();
     idle(&mut app, &ctx, 1);
+    assert_eq!(undo_len(&app), before, "Auto-Smooth previews without committing an undo step");
+    let previewed = app.session.active().unwrap().doc.clone();
     key_frame(&mut app, &ctx, press(Key::Enter, Modifiers::NONE));
     idle(&mut app, &ctx, 1);
     assert!(!crate::dialogs::smooth_slider::showing(&app));
+    assert_eq!(app.session.active().unwrap().doc, previewed, "Enter keeps the previewed geometry");
     assert_eq!(undo_len(&app), before + 1, "the slider's result is one undo step");
 }
 

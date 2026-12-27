@@ -367,6 +367,14 @@ fn smooth_slider_opens_at_zero_untouched_and_auto_smooth_adapts() {
     let level = auto["level"].as_f64().unwrap();
     assert!((25.0..=65.0).contains(&level), "jagged wave gets adaptive level: {level}");
     assert_ne!(app.session.active().unwrap().doc, before, "Auto-Smooth previews immediately");
+    // Moving the slider manually after Auto-Smooth must stick and not snap back to the Auto level.
+    let manual = if (level - 60.0).abs() > 5.0 { 60.0 } else { 80.0 };
+    let r = control(&mut app, "ui.dialog.set", json!({"dialog": "smoothSlider", "field": "level", "value": manual}));
+    assert_eq!(r["ok"], true, "{r}");
+    settle(&mut app);
+    settle(&mut app);
+    let after_drag = inspected_dialog(&mut app, "smoothSlider").expect("smoothSlider in ui.inspect");
+    assert_eq!(after_drag["fields"]["level"], json!(manual), "manual level stays after Auto-Smooth");
     frame(&mut app, vec![key(egui::Key::Escape)]);
     assert!(!simplify_slider::showing_of(&app, simplify_slider::StripKind::Smooth) && !app.session.in_interaction());
     assert_eq!(app.session.active().unwrap().doc, before);

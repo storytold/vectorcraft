@@ -16,7 +16,7 @@ use std::f64::consts::{PI, TAU};
 
 use craft_geom::kurbo::{CubicBez, Line, ParamCurve, ParamCurveArclen, ParamCurveNearest, Point, Vec2};
 use craft_geom::{Anchor, AnchorKind, PathData, SubPath};
-use craft_pathops::{START_SNAP, SimplifiedPart, fit_cubics, start_nearest};
+use craft_pathops::{START_SNAP, SimplifiedPart, fit_cubics, start_nearest_with_anchors};
 
 /// Default level when `object.path.smooth` is called without `level` or `auto`.
 pub(crate) const SMOOTH_DEFAULT_LEVEL: f64 = 50.0;
@@ -586,7 +586,9 @@ fn smooth_subpath_with_origins(sp: &SubPath, level: f64, tol: f64) -> (SubPath, 
         let mut cuts: Vec<usize> = hairpins.iter().map(|&h| (h + n - hairpins[0]) % n).collect();
         cuts.push(n);
         let mut out = Vec::new();
+        let mut kept_raw: Vec<(usize, Option<usize>)> = Vec::new();
         for w in cuts.windows(2) {
+            kept_raw.push(((hairpins[0] + w[0]) % n, Some(out.len())));
             let piece = &rotated[w[0]..w[1]];
             match smooth_open_run(piece, flow, tol, None, None) {
                 Some(fit) => out.extend(fit),
@@ -594,11 +596,23 @@ fn smooth_subpath_with_origins(sp: &SubPath, level: f64, tol: f64) -> (SubPath, 
             }
         }
         let Some(fit) = segs_to_subpath(&out, true) else { return identity() };
+        let mut mapped: Vec<Option<usize>> = kept_raw.iter().map(|&(_, idx)| idx).collect();
         let fit = match sp.anchors.first() {
-            Some(a) => start_nearest(fit, a.p, sp),
+            Some(a) => start_nearest_with_anchors(fit, a.p, sp, &mut mapped),
             None => fit,
         };
-        let kept = if fit == *sp { (0..sp.anchors.len()).map(|i| (i, i)).collect() } else { Vec::new() };
+        let kept = if fit == *sp {
+            (0..sp.anchors.len()).map(|i| (i, i)).collect()
+        } else {
+            kept_raw
+                .into_iter()
+                .zip(mapped)
+                .filter_map(|((old, _), new)| {
+                    let new = new?;
+                    sp.anchors.get(old).zip(fit.anchors.get(new)).is_some_and(|(o, f)| o.p == f.p).then_some((old, new))
+                })
+                .collect()
+        };
         return (fit, kept);
     }
     // Open subpath: cut only at hairpin turn-backs.
