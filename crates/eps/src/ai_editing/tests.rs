@@ -16478,6 +16478,22 @@ fn hidden_paint_that_cant_be_written_is_reported() {
             let out = export_ai_editing(&doc, &opts()).unwrap();
             assert_eq!(out.warnings, [writer::TYPE], "{what}");
             assert!(!shown(&out.program).contains("/AI11Text :"), "{what}");
+            // Each type object comes back as paths where its characters are.
+            let back = crate::ai_alone(&out.program).unwrap().0;
+            let (typed, read) = (doc.layers[0].children().unwrap(), back.layers[0].children().unwrap());
+            for n in typed {
+                let mut plain = Node::clone(n);
+                plain.appearance = Appearance::default().into();
+                let want = vectorcraft_effects::outline_text(&plain).and_then(|o| o.visual_bounds()).unwrap();
+                let outlines = read.iter().find(|r| r.name == n.name).unwrap_or_else(|| panic!("{what}: no {:?}", n.name));
+                let mut paths = 0;
+                outlines.walk(&mut |r| paths += usize::from(matches!(r.kind, NodeKind::Path { .. })));
+                assert!(paths > 0, "{what}: {:?}", n.name);
+                let got = outlines.visual_bounds().unwrap();
+                for (got, want) in [(got.x0, want.x0), (got.y0, want.y0), (got.x1, want.x1), (got.y1, want.y1)] {
+                    assert!((got - want).abs() < 0.05, "{what}: {:?} at {got}, not {want}", n.name);
+                }
+            }
         }
     }
 }
