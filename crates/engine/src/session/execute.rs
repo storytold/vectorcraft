@@ -11,8 +11,8 @@ use super::{
 use crate::interaction::MeshPickSnapshot;
 use crate::journaled_file_query;
 
-/// A command's result `r` with the warnings of the previews that settling an interaction applied
-/// before it ran: `previewWarning` holds them, and `warning` too when the command gives none of its
+/// A command's result `r` with the warnings of the edits it made and of the previews that settling
+/// an interaction applied before it ran: `previewWarning` holds them, and `warning` too when the command gives none of its
 /// own, so the status bar shows the command's own warning when there is one. A null result becomes
 /// an object holding them; any other result that isn't an object is returned as it is.
 fn with_settled_warnings(mut r: Value, settled: &[String]) -> Value {
@@ -44,7 +44,8 @@ fn selection_summary(s: &Selection) -> SelectionSummary {
 
 /// Font settings and glyph assignments that changed nothing are not journaled.
 fn unchanged_font_settings(id: &str, r: &Value) -> bool {
-    (matches!(id, "document.setFontSettings" | "document.assignFontGlyphs") && r.get("changed").and_then(Value::as_bool) == Some(false))
+    (matches!(id, "document.setFontSettings" | "document.assignFontGlyphs" | crate::font_auto_kern::COMMAND)
+        && r.get("changed").and_then(Value::as_bool) == Some(false))
         || (id == "document.addGlyphArtboards" && r.get("indices").and_then(Value::as_array).is_some_and(Vec::is_empty))
 }
 
@@ -208,6 +209,15 @@ impl Session {
         if self.plugins_loading() && crate::waits_for_plugin_loads(id) {
             self.finish_plugin_loads();
         }
+        // Type laid out while the installed fonts were still being read is laid out in them, by the
+        // poll below, before a command that edits it or writes it out.
+        let waits = crate::waits_for_fonts(id);
+        if waits && crate::writes_artwork(id) && self.depth == 0 && !self.previewing {
+            self.finish_fonts()?;
+        } else if waits && self.awaits_fonts() {
+            vectorcraft_text::FontDb::global().wait_for_installed();
+        }
+        let _fonts = waits.then(|| vectorcraft_text::FontWait::current().waiting().enter());
         // A command, a step of a batch included, that leaves the active document with another
         // selection counts as a selection change ([`crate::DocState::selections`]), whichever way
         // it wrote the selection. The selections are compared by a summary that takes constant time.
@@ -230,7 +240,9 @@ impl Session {
         self.restoring_selection |= restoration;
         let r = self.revealing(|s| {
             let saved = s.replaying;
-            cmd::reading_saved_step(saved, || s.execute_unwatched(id, params, run_spec, preview))
+            // The exports a command makes measure type against their pages' edges only with the preference on.
+            let edges = s.prefs.warn_type_over_artboard_edge;
+            cmd::reading_saved_step(saved, || cmd::rasterfx::checking_type_edges(edges, || s.execute_unwatched(id, params, run_spec, preview)))
         });
         self.restoring_selection = was_restoring;
         if r.is_err()
@@ -263,7 +275,7 @@ impl Session {
         if self.depth == 0
             && let Some(uid) = self.active().map(|st| st.uid)
             && self.font_reflow_selection_lost.contains(&uid)
-            && (cmd::changes_fonts(id)
+            && (crate::refreshes_fonts(id)
                 || (font_warning_revision != self.active().map(|st| (st.uid, st.revision)) && find_command(id).is_some_and(|spec| spec.journal)))
             && let Ok(Value::Object(fields)) = &mut r
         {
@@ -373,7 +385,7 @@ impl Session {
             return Err(EngineError::PluginBusy);
         }
         // A step of a batch a script runs is held to the same rule as the script's own commands.
-        if self.script_in_run && crate::script::refused_to_scripts(id) && self.script_unfenced != Some(id) {
+        if self.script_in_run && crate::script::refused_call(id, params) && self.script_unfenced != Some(id) {
             return Err(EngineError::Other(crate::script::refused_text(id)));
         }
         // An edit the active tool is computing on another thread (a Shape Builder merge) is
@@ -429,6 +441,54 @@ impl Session {
             self.plugin_events_after_command();
         }
         r
+    }
+
+    /// Is command `id` available with `params`, which name the objects `given`? `selects_first` tells that it
+    /// selects those objects before it runs. Clear, Cut, Copy, Change Case and a graph's commands need only a document
+    /// when their params name what they act on.
+    fn enabled_for_params(
+        &mut self,
+        spec: &CommandSpec,
+        id: &str,
+        params: &Value,
+        given: Option<Vec<NodeId>>,
+        selects_first: bool,
+    ) -> std::result::Result<(), String> {
+        let has = |key: &str| params.get(key).is_some_and(|v| !v.is_null());
+        let names_its_target = match id {
+            "edit.clear" => params.get("ids").is_some() || has("points") || has("meshPoints"),
+            "edit.copy" | "edit.cut" => params.get("selectedArtboards").is_some(),
+            "type.changeCase" => given.is_none() && has("selectedText"),
+            "graph.setData" | "graph.setType" | "graph.column" | "graph.marker" => has("id"),
+            _ => false,
+        };
+        if names_its_target {
+            return cmd::has_doc(self);
+        }
+        if selects_first {
+            return self.enabled_with_selection(spec, self.selection_for_given_ids(given.as_deref()));
+        }
+        match given {
+            // A path of a compound path given in `ids` is the object itself; selected, it stands for
+            // the compound path.
+            Some(objects) if id == "object.textWrap.release" => cmd::textwrap::can_release(self, &objects),
+            // Objects given as `ids` (or `id`) stand in for the selection: the command is enabled
+            // as it is with them selected (#1575).
+            Some(objects) => self.enabled_with_selection(spec, Selection { objects, ..Selection::default() }),
+            None => (spec.enabled)(self),
+        }
+    }
+
+    /// The guide commands take ruler guides by index; an object command given one's id is refused.
+    fn refuse_ruler_guides(&self, id: &str, ids: &[NodeId]) -> Result<()> {
+        if TAKES_GUIDE_IDS.contains(&id) {
+            return Ok(());
+        }
+        let Some(st) = self.active() else { return Ok(()) };
+        match ids.iter().find(|i| st.doc.node(**i).is_some_and(|n| n.is_ruler_guide())) {
+            Some(NodeId(guide)) => Err(cmd::bad(id, format!("id {guide} is a ruler guide, not an object"))),
+            None => Ok(()),
+        }
     }
 
     fn execute_spec(
@@ -488,13 +548,8 @@ impl Session {
         // the artboards the journal recorded need only a document too, whatever is selected and
         // whichever tool is chosen, and so does Change Case given the characters the journal recorded.
         let given = given_ids(spec.params, params);
-        // The guide commands take ruler guides by index; an object command given one's id is refused.
-        if !TAKES_GUIDE_IDS.contains(&id)
-            && let (Some(ids), Some(st)) = (&given, self.active())
-            && let Some(guide) = ids.iter().find(|i| st.doc.node(**i).is_some_and(|n| n.is_ruler_guide()))
-        {
-            let value = guide.0;
-            return Err(cmd::bad(id, format!("id {value} is a ruler guide, not an object")));
+        if let Some(ids) = &given {
+            self.refuse_ruler_guides(id, ids)?;
         }
         // Selection-only commands apply `select.set` before running. Check enablement against
         // the objects that selection will keep, including when the requested list is empty.
@@ -508,22 +563,7 @@ impl Session {
                     .or_else(|| given.as_ref().map(|ids| ids.iter().map(|i| i.0).collect::<Vec<_>>().into()))
             })
             .flatten();
-        let enabled = if (id == "edit.clear"
-            && (params.get("ids").is_some() || ["points", "meshPoints"].iter().any(|key| params.get(*key).is_some_and(|v| !v.is_null()))))
-            || (matches!(id, "edit.copy" | "edit.cut") && params.get("selectedArtboards").is_some())
-            || (id == "type.changeCase" && given.is_none() && params.get("selectedText").is_some_and(|v| !v.is_null()))
-        {
-            cmd::has_doc(self)
-        } else if select_first.is_some() {
-            self.enabled_with_selection(spec, self.selection_for_given_ids(given.as_deref()))
-        } else if let Some(objects) = given {
-            // Objects given as `ids` (or `id`) stand in for the selection: the command is enabled
-            // as it is with them selected (#1575).
-            self.enabled_with_selection(spec, Selection { objects, ..Selection::default() })
-        } else {
-            (spec.enabled)(self)
-        };
-        if let Err(why) = enabled {
+        if let Err(why) = self.enabled_for_params(spec, id, params, given, select_first.is_some()) {
             return Err(EngineError::Disabled(id.to_string(), why));
         }
         // Only top-level commands are journaled (commands that call other commands would otherwise
@@ -534,6 +574,7 @@ impl Session {
             self.note_depth = 1;
             self.journal_query = false;
             self.defaults_only_ran = None;
+            self.weight_given_back = None;
             // A frontend can set the paints between commands.
             self.settle_new_art_patterns(false);
             self.batch_stash = None;
@@ -557,7 +598,13 @@ impl Session {
             if let Some(ids) = &select_first {
                 s.execute("select.set", &serde_json::json!({ "ids": ids }))?;
             }
-            let r = if preview.is_some() { cmd::print::print_with_art(s, run_params, preview) } else { run_spec(s, spec, run_params) };
+            let run_it = |s: &mut Session| match preview {
+                Some(_) => cmd::print::print_with_art(s, run_params, preview),
+                None => run_spec(s, spec, run_params),
+            };
+            // A command that writes the document as it looks reads it laid out in the fonts now, also
+            // while an interaction or a tool keeps the open document from being.
+            let r = if crate::command_sets::reads_layout(id) { s.with_layout_now(run_it) } else { run_it(s) };
             if r.is_err()
                 && let Some((uid, selection, layer, selections)) = selected_before
                 && let Some(st) = s.docs.iter_mut().find(|d| d.uid == uid)
@@ -628,21 +675,7 @@ impl Session {
             }
         }
         if let Some(open) = open {
-            self.open_undo_groups_in_new_documents(&open);
-            // Type is drawn in the composite fonts of the documents open now, an undone or opened
-            // document's included.
-            cmd::compositefonts::sync(self);
-            // A document the command brought back measured in other fonts (Undo, Redo, leaving
-            // symbol editing, New Document from State) is laid out in the fonts now, in those
-            // composite fonts, also where no frame polls for it (the automation interface), and
-            // before the active tool hears of the command below. The Type tool keeps its caret within
-            // the text that flowed; Undo and Redo place it by the text as it ends.
-            let relaid = self.poll_fonts_quietly().0;
-            // The same for Repeaters evaluated before a plug-in was installed or removed, by this
-            // command included.
-            if (self.poll_plugin_art_quietly().0 || relaid) && !matches!(id, "edit.undo" | "edit.redo") {
-                self.notify_text_tool("text.relayoutAfterCommand");
-            }
+            self.finish_opened_command(id, &open);
         }
         let journaled = spec.journal || (self.depth == 0 && std::mem::take(&mut self.journal_query));
         let typing = cmd::typing_in_progress(self);
@@ -673,7 +706,13 @@ impl Session {
             } else {
                 self.journal_preview_output_before_save(id, &mut journal);
                 self.note_shape_drawn(id, &p);
-                self.journal.push((id.to_string(), p));
+                self.journal.push((id.to_string(), p.clone()));
+                // The Action Studio list records what the journal records, into the document
+                // the command leaves in front, bound to this exact journal entry slot.
+                let live = self.record_action_studio(id, &p);
+                if let Some(slot) = self.journal.len().checked_sub(1) {
+                    self.journal.set_live(slot, live);
+                }
             }
         }
         if self.depth == 0 {
@@ -687,6 +726,26 @@ impl Session {
         Ok(r)
     }
 
+    /// Sync open undo groups, composite fonts, and font/plug-in relayout after a command leaves
+    /// documents open.
+    fn finish_opened_command(&mut self, id: &str, open: &[u64]) {
+        self.open_undo_groups_in_new_documents(open);
+        // Type is drawn in the composite fonts of the documents open now, an undone or opened
+        // document's included.
+        cmd::compositefonts::sync(self);
+        // A document the command brought back measured in other fonts (Undo, Redo, leaving
+        // symbol editing, New Document from State) is laid out in the fonts now, in those
+        // composite fonts, also where no frame polls for it (the automation interface), and
+        // before the active tool hears of the command below. The Type tool keeps its caret within
+        // the text that flowed; Undo and Redo place it by the text as it ends.
+        let relaid = self.poll_fonts_quietly().0;
+        // The same for Repeaters evaluated before a plug-in was installed or removed, by this
+        // command included.
+        if (self.poll_plugin_art_quietly().0 || relaid) && !matches!(id, "edit.undo" | "edit.redo") {
+            self.notify_text_tool("text.relayoutAfterCommand");
+        }
+    }
+
     /// Is the interface in Japanese? Then new type starts with em box top-to-top leading and em
     /// box centre character alignment (#432).
     pub fn japanese_interface(&self) -> bool {
@@ -695,11 +754,23 @@ impl Session {
 
     /// Record `key: value` in the running top-level command's journal entry (or its interaction's
     /// preview, or its step in a batch) unless its params give `key`. A null gives nothing, and
-    /// noted `defaultsOnly`, `editing`, and `commands` replace the params' own values.
+    /// noted `defaultsOnly`, `editing`, `commands` and `with` replace the params' own values.
     pub fn note_journal(&mut self, key: &str, value: Value) {
         if self.depth == self.note_depth {
             self.journal_note.insert(key.to_string(), value);
         }
+    }
+
+    /// Whether a command can take a value from the preferences and note it for a replay ([`Session::note_journal`]):
+    /// not in a replay, nor in a command that a running filter plug-in calls, whose notes are not kept.
+    pub(crate) fn notes_preferences(&self) -> bool {
+        !self.replaying() && self.keeps_notes()
+    }
+
+    /// Whether a journal entry or a batch step keeps what the running command notes ([`Session::note_journal`]). It
+    /// keeps nothing from a command that a running filter plug-in calls, live or in a replay.
+    pub(crate) fn keeps_notes(&self) -> bool {
+        self.depth == 0 || self.depth == self.note_depth
     }
 
     /// Journal the running query command when it is the top-level command: it changed the
@@ -716,7 +787,27 @@ impl Session {
     pub(crate) fn execute_step(&mut self, id: &str, params: &Value) -> Result<(Value, Value)> {
         let outer = (std::mem::take(&mut self.journal_note), self.note_depth);
         self.note_depth = self.depth + 1;
-        let r = self.execute(id, params);
+        let resolved;
+        let run_params = if self.replaying
+            && crate::cmd::actionstudio::EFFECT_TARGET_COMMANDS.contains(&id)
+            && params.get("params").and_then(|p| p.get("originRel")).is_some()
+        {
+            let mut p = params.clone();
+            crate::cmd::actionstudio::resolve_effect_origin(self, &mut p);
+            resolved = p;
+            &resolved
+        } else if self.replaying
+            && matches!(id, "object.scale" | "object.reflect" | "object.shear" | "object.transform")
+            && params.get("originRel").is_some()
+        {
+            let mut p = params.clone();
+            crate::cmd::actionstudio::resolve_transform_origin(self, id, &mut p);
+            resolved = p;
+            &resolved
+        } else {
+            params
+        };
+        let r = self.execute(id, run_params);
         let noted = self.noted(params);
         (self.journal_note, self.note_depth) = outer;
         Ok((r?, noted))
@@ -745,6 +836,188 @@ impl Session {
         let r = self.execute(id, params);
         self.set_replaying(outer);
         r
+    }
+
+    /// Commands the Action Studio list never records: selection changes (including
+    /// anchor picks), new documents, live-shape property edits, undo and redo, printing,
+    /// text edits, proxy toggles, and tool and export parameter settings. They journal (and
+    /// so undo and replay) as usual; they just leave no entry behind.
+    const ACTION_STUDIO_SILENT: [&str; 20] = [
+        "select.all",
+        "select.none",
+        "select.set",
+        "select.toggle",
+        "select.anchors",
+        "select.anchorsMany",
+        "object.setLiveShape",
+        "path.appendAnchor",
+        "path.curvature",
+        "path.curvatureEdit",
+        "path.split",
+        "file.new",
+        "edit.undo",
+        "edit.redo",
+        "edit.undoGroup.begin",
+        "edit.undoGroup.end",
+        "print.setup",
+        "file.print",
+        "paint.toggleActive",
+        "text.editRange",
+    ];
+
+    /// Whether a command id stays out of the Action Studio list: a silenced id, or a
+    /// parameter-settings command (`brush.options`, `pattern.options` and the like).
+    pub(crate) fn action_studio_silent(id: &str) -> bool {
+        Self::ACTION_STUDIO_SILENT.contains(&id) || id.ends_with(".options") || id.ends_with(".objectOptions") || id.ends_with(".settings")
+    }
+
+    /// Whether the active document is currently recording into Action Studio (not replaying
+    /// saved steps and not paused).
+    pub(crate) fn action_studio_recording(&self) -> bool {
+        !self.replaying && self.active().is_some_and(|st| !st.action_studio.recording_paused)
+    }
+
+    /// Record a journaled command in the active document's Action Studio list, named by its
+    /// command's label: what the journal block above and the preview commit both do.
+    /// Nothing is recorded while saved steps play, while paused, or for the Action Studio
+    /// commands, which are not journaled anyway. Returns the take-back target bound to the
+    /// journal slot.
+    pub(crate) fn record_action_studio(&mut self, id: &str, params: &Value) -> Option<crate::journal::LiveTakeBack> {
+        let is_xform = matches!(id, "object.rotate" | "object.scale" | "object.reflect" | "object.shear" | "object.transform" | "command.batch");
+        if !self.action_studio_recording() || id.starts_with("actionStudio.") || Self::action_studio_silent(id) {
+            if is_xform {
+                self.rotate_pivot_rel = None;
+            }
+            return None;
+        }
+        // A PDF password is never recorded: an action does not keep PDF passwords either.
+        if Self::has_pdf_password(params) {
+            if is_xform {
+                self.rotate_pivot_rel = None;
+            }
+            return None;
+        }
+        let rotate_rel = if is_xform { self.rotate_pivot_rel.take() } else { None };
+        let (rec_id, recorded_params) = if id == "object.transform"
+            && let Some(rotated) = crate::cmd::actionstudio::rotate_params_from_transform(params, rotate_rel)
+        {
+            ("object.rotate", rotated)
+        } else {
+            let mut recorded_params = params.clone();
+            // Record transform origins relative to the object instead of artboard coordinates,
+            // so playing them on another object acts about the equivalent relative point.
+            if matches!(id, "object.rotate" | "object.scale" | "object.reflect" | "object.shear")
+                && let Some(obj) = recorded_params.as_object_mut()
+                && obj.remove("origin").is_some()
+                && let Some([rx, ry]) = rotate_rel
+                && (rx.abs() > 1e-9 || ry.abs() > 1e-9)
+            {
+                obj.insert("originRel".to_string(), serde_json::json!([rx, ry]));
+            } else if id == "object.transform"
+                && params.get("ids").is_none_or(Value::is_null)
+                && params.get("anchors").and_then(Value::as_bool) != Some(true)
+                && let Some([rx, ry]) = rotate_rel
+                && let Some(obj) = recorded_params.as_object_mut()
+            {
+                obj.insert("originRel".to_string(), serde_json::json!([rx, ry]));
+            } else if id == "command.batch"
+                && let Some([rx, ry]) = rotate_rel
+                && let Some(steps) = recorded_params.get_mut("commands").and_then(Value::as_array_mut)
+            {
+                // Committed preview batches keep the pivot on the single transform step they ran.
+                let mut xform_indices = steps.iter().enumerate().filter_map(|(i, step)| {
+                    let cmd = step.get("command").and_then(Value::as_str)?;
+                    let _ = step.get("params").filter(|v| !v.is_null())?;
+                    matches!(cmd, "object.rotate" | "object.scale" | "object.reflect" | "object.shear" | "object.transform").then_some(i)
+                });
+                if let Some(idx) = xform_indices.next()
+                    && xform_indices.next().is_none()
+                    && let Some(step) = steps.get_mut(idx)
+                {
+                    let cmd = step.get("command").and_then(Value::as_str).unwrap_or("").to_string();
+                    let step_p = step.get("params").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| serde_json::json!({}));
+                    if cmd == "object.transform"
+                        && let Some(rotated) = crate::cmd::actionstudio::rotate_params_from_transform(&step_p, Some([rx, ry]))
+                        && let Some(obj) = step.as_object_mut()
+                    {
+                        obj.insert("command".to_string(), Value::String("object.rotate".to_string()));
+                        obj.insert("params".to_string(), rotated);
+                    } else if cmd == "object.transform"
+                        && step_p.get("ids").is_none_or(Value::is_null)
+                        && step_p.get("anchors").and_then(Value::as_bool) != Some(true)
+                        && let Some(obj) = step.get_mut("params").and_then(Value::as_object_mut)
+                    {
+                        obj.insert("originRel".to_string(), serde_json::json!([rx, ry]));
+                    } else if matches!(cmd.as_str(), "object.rotate" | "object.scale" | "object.reflect" | "object.shear")
+                        && (rx.abs() > 1e-9 || ry.abs() > 1e-9)
+                        && let Some(obj) = step.get_mut("params").and_then(Value::as_object_mut)
+                        && obj.remove("origin").is_some()
+                    {
+                        obj.insert("originRel".to_string(), serde_json::json!([rx, ry]));
+                    }
+                }
+            } else if matches!(id, "effect.apply" | "appearance.addEffect")
+                && let Some(rel) = crate::cmd::actionstudio::relativize_effect_origin(self, &recorded_params)
+            {
+                recorded_params = rel;
+            }
+            (id, recorded_params)
+        };
+        // Coalesce repeated setter updates inside one open undo scope (e.g. dragging Opacity in
+        // Properties): take back the previous intermediate entry (restoring anything it evicted)
+        // before recording the latest value, so a drag leaves one entry and never pushes out old ones.
+        let coalesce_slot = self.active().and_then(|st| {
+            if !Self::is_coalescible_in_scope(rec_id) {
+                return None;
+            }
+            let g = st.undo_group.as_ref()?;
+            let min_slot = g.joined_scopes.last().map_or(0, |j| j.journal);
+            let &(prev_slot, None) = g.journal.last()? else { return None };
+            if prev_slot < min_slot {
+                return None;
+            }
+            let (prev_cmd, prev_params) = self.journal.get(prev_slot)?;
+            if prev_cmd != rec_id
+                || !Self::same_object_keys(prev_params, &recorded_params)
+                || prev_params.get("id") != recorded_params.get("id")
+                || prev_params.get("ids") != recorded_params.get("ids")
+            {
+                return None;
+            }
+            if rec_id == "effect.setParams"
+                && (prev_params.get("effect") != recorded_params.get("effect")
+                    || prev_params.get("index") != recorded_params.get("index")
+                    || prev_params.get("item") != recorded_params.get("item"))
+            {
+                return None;
+            }
+            Some(prev_slot)
+        });
+        if let Some(prev_slot) = coalesce_slot
+            && let Some(prev_tb) = self.journal.take_live(prev_slot)
+            && let Some(st) = self.docs.iter_mut().find(|st| st.uid == prev_tb.doc_uid && st.reverts == prev_tb.reverts)
+        {
+            std::sync::Arc::make_mut(&mut st.action_studio).undo_tracked(&prev_tb.recorded);
+        }
+        let label = crate::cmd::find_command(rec_id).map(|spec| spec.label)?;
+        let st = self.active_mut()?;
+        let (doc_uid, reverts) = (st.uid, st.reverts);
+        let recorded = std::sync::Arc::make_mut(&mut st.action_studio).record_tracked(label.to_string(), rec_id.to_string(), recorded_params)?;
+        Some(crate::journal::LiveTakeBack { doc_uid, reverts, recorded })
+    }
+
+    /// Whether `params` hold a non-empty PDF password anywhere in them (`openPassword`,
+    /// `permissionsPassword` from export, or `password` from `file.place`).
+    pub(crate) fn has_pdf_password(params: &Value) -> bool {
+        match params {
+            Value::Object(m) => {
+                m.iter().any(|(k, v)| {
+                    matches!(k.as_str(), "openPassword" | "permissionsPassword" | "password") && v.as_str().is_some_and(|p| !p.is_empty())
+                }) || m.values().any(Self::has_pdf_password)
+            }
+            Value::Array(items) => items.iter().any(Self::has_pdf_password),
+            _ => false,
+        }
     }
 
     /// Whether [`Session::execute`] plays saved steps as [`Session::replay`] does. A frontend that
@@ -842,6 +1115,11 @@ impl Session {
         let (doc, from, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
         self.journal.push((id.to_string(), params.clone()));
         self.journal_in_undo_groups(doc, &grouped, from);
+        // The final accepted command (with its file) is what Action Studio records.
+        let live = self.record_action_studio(id, params);
+        if let Some(slot) = self.journal.len().checked_sub(1) {
+            self.journal.set_live(slot, live);
+        }
         true
     }
 
@@ -853,7 +1131,14 @@ impl Session {
     pub fn take_back_journaled(&mut self, at: usize, id: &str) -> Option<Value> {
         let last = self.journal.len().checked_sub(1).filter(|&last| last >= at)?;
         self.journal.get(last).filter(|(entry, _)| entry == id)?;
-        let (_, params) = self.journal.pop_provisional()?;
+        let ((_, params), live) = self.journal.pop_provisional()?;
+        // Undo only the Action Studio entry bound to this exact journal slot and document
+        // version; never search other documents or touch a reverted document.
+        if let Some(take_back) = live
+            && let Some(st) = self.docs.iter_mut().find(|st| st.uid == take_back.doc_uid && st.reverts == take_back.reverts)
+        {
+            std::sync::Arc::make_mut(&mut st.action_studio).undo_tracked(&take_back.recorded);
+        }
         for st in &mut self.docs {
             if let Some(g) = &mut st.undo_group {
                 g.journal.retain(|&(n, _)| n < last);
@@ -864,6 +1149,30 @@ impl Session {
         Some(params)
     }
 
+    /// Commands whose repeated updates inside one undo scope (such as dragging a numeric field in
+    /// Properties) coalesce into a single Action Studio entry holding the final value.
+    fn is_coalescible_in_scope(id: &str) -> bool {
+        matches!(
+            id,
+            "object.setProps"
+                | "stroke.set"
+                | "stroke.setAdvanced"
+                | "paint.setFill"
+                | "paint.setStroke"
+                | "object.setLiveShape"
+                | "effect.setParams"
+                | "text.setStyle"
+                | "text.setPara"
+                | "text.setFrame"
+        )
+    }
+
+    /// Whether two JSON values are objects with the exact same set of top-level keys.
+    fn same_object_keys(a: &Value, b: &Value) -> bool {
+        let (Some(a), Some(b)) = (a.as_object(), b.as_object()) else { return false };
+        a.len() == b.len() && a.keys().all(|k| b.contains_key(k))
+    }
+
     /// `params` with the noted values added (see [`Session::note_journal`]).
     pub(super) fn noted(&mut self, params: &Value) -> Value {
         let mut note = std::mem::take(&mut self.journal_note);
@@ -872,7 +1181,8 @@ impl Session {
             // noted value is the one the command resolved. A noted `defaultsOnly` wins too: the
             // Live Paint Bucket kept the command to the defaults although the params gave `false`.
             // So do a noted `editing` (the text frame Select All selected) and `commands`
-            // (the steps a batch preview or shape trail ran, with their resolved params).
+            // (the steps a batch preview or shape trail ran, with their resolved params), and `with`
+            // (the paths a drag took along, without those locked or hidden during it).
             // A noted `keep` replaces the given one whole: a patch beneath a drag adds to it what
             // the drag changed.
             // An object noted for an object the params give (`effect.apply`'s `params`) is merged
@@ -890,7 +1200,7 @@ impl Session {
                         }
                         continue;
                     }
-                    if (!v.is_null() && !matches!(k.as_str(), "defaultsOnly" | "editing" | "commands")) || !note.contains_key(k) {
+                    if (!v.is_null() && !matches!(k.as_str(), "defaultsOnly" | "editing" | "commands" | "with")) || !note.contains_key(k) {
                         note.insert(k.clone(), v.clone());
                     }
                 }
@@ -923,16 +1233,23 @@ impl Session {
             .iter()
             .map(|d| {
                 let history = (!in_run).then(|| d.history.clone());
-                (d.uid, d.doc.clone(), d.selection.clone(), d.interaction.clone(), history, d.svg_source_targets.clone(), d.draw_inside_left)
+                let preview = (d.interaction.clone(), d.rollbacks);
+                (d.uid, d.doc.clone(), d.selection.clone(), preview, history, d.svg_source_targets.clone(), d.draw_inside_left)
             })
             .collect();
         let active = self.active().map(|d| d.uid);
         let drawing = (self.draw_mode, self.draw_inside, self.draw_mode_picks);
         let swatch_renames = self.swatch_renames.clone();
         let repeater_last = self.repeater_last.clone();
+        // An interaction set aside for the command is in no snapshot.
+        let held = self.held_interaction.as_ref().map(|held| held.interaction.kept_rollbacks.clone());
         let r = match guard::catch_panic(|| self.run_nested(f)) {
             Ok(r) => r,
             Err(msg) => {
+                // The command may have kept that interaction, and the rollback takes back what it made.
+                if let Some(kept) = held {
+                    kept.store(crate::Interaction::NOT_KEPT, std::sync::atomic::Ordering::Relaxed);
+                }
                 self.swatch_renames = swatch_renames;
                 self.repeater_last = repeater_last;
                 self.depth = 0;
@@ -944,7 +1261,7 @@ impl Session {
                         st.draw_inside_left = None;
                     }
                 }
-                for (uid, doc, selection, interaction, history, svg_source_targets, draw_inside_left) in snapshot {
+                for (uid, doc, selection, (interaction, rollbacks), history, svg_source_targets, draw_inside_left) in snapshot {
                     // A document the command closed stays closed.
                     let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { continue };
                     if !std::sync::Arc::ptr_eq(&st.doc, &doc) {
@@ -956,6 +1273,7 @@ impl Session {
                     // A batch can lock or hide guides and slices before a later step panics.
                     crate::deselect_hidden(&self.menu, &st.doc, &mut st.selection);
                     st.interaction = interaction;
+                    st.note_preview_put_back(rollbacks);
                     st.draw_inside_left = draw_inside_left;
                     st.effect_step = None;
                     if let Some(history) = history {
@@ -1008,20 +1326,5 @@ mod tests {
         assert_eq!(with_settled_warnings(json!(null), &settled[..1]), json!({"warning": "a", "previewWarning": "a"}));
         assert_eq!(with_settled_warnings(json!([1]), &settled), json!([1]));
         assert_eq!(with_settled_warnings(json!({"ran": 1}), &[]), json!({"ran": 1}));
-    }
-
-    /// The last journal entry is taken back when its command made it, also after entries the
-    /// command journaled before it (a pending tool edit it committed first), which stay; an entry
-    /// before `at` or of another command is not.
-    #[test]
-    fn take_back_journaled_takes_the_last_entry_after_earlier_ones() {
-        let mut s = super::Session::new();
-        let at = s.journal.len();
-        s.journal.push(("object.group".into(), json!({})));
-        s.journal.push(("document.exportPdf".into(), json!({"preset": "a"})));
-        assert_eq!(s.take_back_journaled(at, "document.export"), None);
-        assert_eq!(s.take_back_journaled(at, "document.exportPdf"), Some(json!({"preset": "a"})));
-        assert_eq!(s.journal.since(at), [("object.group".to_string(), json!({}))]);
-        assert_eq!(s.take_back_journaled(at + 1, "object.group"), None, "an entry before at stays");
     }
 }

@@ -15,8 +15,8 @@
 //! `overprints: "preserve"`, `flattenerPreset: "medium"` or a saved preset's name, `level: 3`).
 //! A native file's Version is a menu of the versions VectorCraft writes
 //! (`version`, named by the releases that read each). A
-//! `.ai` file's Version comes first: PDF-compatible, the same with version 14's editing data
-//! (`aiVersion: "14"`), or legacy version 7 (`aiVersion: "7"`, a file per artboard), which takes
+//! `.ai` file's Version comes first: PDF-compatible, the same with the editing data of version 16,
+//! 15 or 14 (`aiVersion: "16"`, `"15"`, `"14"`), or legacy version 7 (`aiVersion: "7"`, a file per artboard), which takes
 //! only Transparent Images (`transparentImages`), Hidden Objects (`hiddenObjects`: a hidden layer,
 //! omitted or made visible), Text (`outlineText`: editable or outlines) and, with several artboards,
 //! a picker of the artboards to save (thumbnails to check, field `boards`, saved as `range`).
@@ -283,7 +283,15 @@ fn option_rows(f: &Format, o: &FormatOption, menus: &Arc<Menus>, legacy: bool) -
     let row = |kind| Param::new(o.name, label.clone(), kind).tooltip(o.description);
     let fixed = |entries: &[(&str, &'static str)]| vec![row(menu(entries))];
     match o.name {
-        "aiVersion" => return fixed(&[("pdf", tl!("PDF-compatible")), ("14", tl!("PDF-compatible (version 14)")), ("7", tl!("Legacy (version 7)"))]),
+        "aiVersion" => {
+            return fixed(&[
+                ("pdf", tl!("PDF-compatible")),
+                ("16", tl!("PDF-compatible (version 16)")),
+                ("15", tl!("PDF-compatible (version 15)")),
+                ("14", tl!("PDF-compatible (version 14)")),
+                ("7", tl!("Legacy (version 7)")),
+            ]);
+        }
         "transparentImages" => return fixed(&[("flatten", tl!("Flatten")), ("omit", tl!("Omit"))]),
         "hiddenObjects" => return fixed(&[("layer", tl!("Hidden Layer")), ("omit", tl!("Omit")), ("visible", tl!("Make Visible"))]),
         "outlineText" if legacy => return fixed(&[("false", tl!("Editable")), ("true", tl!("Outlines"))]),

@@ -1,9 +1,8 @@
 use crate::cmd::{bad, fileio};
 use crate::font_export::{Style, export_saved, saved_family_style};
 use serde_json::{Value, json};
+pub use vectorcraft_font::MAX_FONT_COLLECTION_BYTES;
 
-/// The largest TTC or OTC file `document.exportFontCollection` writes.
-pub const MAX_FONT_COLLECTION_BYTES: usize = 128 * 1024 * 1024;
 const CMD: &str = "document.exportFontCollection";
 /// The family styles a collection can hold, in face order.
 pub const STYLES: [Style; 4] = [Style::Regular, Style::Italic, Style::Bold, Style::BoldItalic];

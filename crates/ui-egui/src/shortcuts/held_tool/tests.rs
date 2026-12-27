@@ -4,29 +4,9 @@ use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use super::*;
 
-/// A keyboard on one context, so egui keeps the keys held down from frame to frame and marks a
-/// held key's later presses as repeats, with the frame times the test sets. A frame runs the app's own
-/// `tick` and `ui`.
-struct Keyboard {
-    ctx: egui::Context,
-}
+include!("../../tests/support/shortcuts/held_tool/tests.rs");
 
 impl Keyboard {
-    fn new() -> Self {
-        Self { ctx: crate::testing::ui_context() }
-    }
-
-    /// One frame at `time` seconds delivering `events`.
-    fn frame(&self, app: &mut VectorcraftApp, time: f64, events: Vec<egui::Event>) {
-        self.frame_with_focus(app, time, events, true);
-    }
-
-    /// [`Self::frame`], with the window having the keyboard (`focused`) or not.
-    fn frame_with_focus(&self, app: &mut VectorcraftApp, time: f64, events: Vec<egui::Event>, focused: bool) {
-        let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)));
-        crate::testing::app_frame(app, &self.ctx, egui::RawInput { events, screen_rect, time: Some(time), focused, ..Default::default() });
-    }
-
     /// [`Self::frame`] without the window's parts: the app's tick and its held tools' returns only, so a
     /// pointer press reaches no canvas.
     fn off_canvas(&self, app: &mut VectorcraftApp, time: f64, events: Vec<egui::Event>) {
@@ -37,41 +17,6 @@ impl Keyboard {
             crate::shortcuts::follow_holds(app, ui.ctx());
         });
     }
-
-    /// `key` pressed (or repeated while it is down) at `time`, typing `letter`, then the pass the app
-    /// asks for after it, 10 ms later.
-    fn press(&self, app: &mut VectorcraftApp, time: f64, key: Key, letter: &str) {
-        self.frame(app, time, vec![key_event(key, true), egui::Event::Text(letter.into())]);
-        if self.ctx.has_requested_repaint() {
-            self.frame(app, time + 0.01, vec![]);
-        }
-    }
-
-    fn release(&self, app: &mut VectorcraftApp, time: f64, key: Key) {
-        self.frame(app, time, vec![key_event(key, false)]);
-    }
-
-    fn press_s(&self, app: &mut VectorcraftApp, time: f64) {
-        self.press(app, time, Key::S, "s");
-    }
-
-    fn release_s(&self, app: &mut VectorcraftApp, time: f64) {
-        self.release(app, time, Key::S);
-    }
-}
-
-/// The press or release of `key`.
-fn key_event(key: Key, pressed: bool) -> egui::Event {
-    egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: egui::Modifiers::NONE }
-}
-
-/// A document with a selected rectangle and the Pen tool chosen.
-fn pen_app() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 50})).unwrap();
-    app.select_tool("pen");
-    app
 }
 
 /// S let go while the update prompt is open leaves Scale chosen until the prompt closes.
@@ -89,17 +34,6 @@ fn a_tool_key_let_go_behind_the_update_prompt_returns_after_it() {
     keys.frame(&mut app, 1.1, vec![]);
     keys.frame(&mut app, 1.15, vec![]);
     assert_eq!(app.session.tool_id(), "pen", "the Pen is back after the prompt");
-}
-
-/// S held from 0 s, its repeats at `repeats`, let go at `release`.
-fn hold_s(app: &mut VectorcraftApp, keys: &Keyboard, repeats: &[f64], release: f64) {
-    keys.press_s(app, 0.0);
-    assert_eq!(app.session.tool_id(), "scale", "the press chooses Scale");
-    for &t in repeats {
-        keys.press_s(app, t);
-        assert_eq!(app.session.tool_id(), "scale", "a repeat at {t} s keeps Scale");
-    }
-    keys.release_s(app, release);
 }
 
 /// A quick press of S chooses Scale for good.
@@ -311,131 +245,14 @@ fn a_press_in_the_frame_that_lets_go_waits_for_the_canvas() {
     }
 }
 
-/// With S held and then V held, a click with the Selection tool uses Selection only: V let go
-/// quickly returns to Scale, and S let go quickly then keeps Scale.
+/// Scale's Tools button or menu row, chosen while S is held, keeps Scale when S is let go.
 #[test]
-fn a_click_uses_only_the_tool_of_the_key_held_last() {
+fn the_held_tools_own_button_keeps_it_when_the_key_is_let_go() {
     let mut app = pen_app();
     let keys = Keyboard::new();
     keys.press_s(&mut app, 0.0);
-    keys.press(&mut app, 0.02, Key::V, "v");
-    let view = app.view_info();
-    for kind in [PointerKind::Down, PointerKind::Up] {
-        crate::canvas::dispatch(&mut app, &PointerEvent::new(kind, 150.0, 125.0), view);
-    }
-    keys.release(&mut app, 0.05, Key::V);
-    assert_eq!(app.session.tool_id(), "scale", "V was used, so Scale is back");
-    keys.release_s(&mut app, 0.1);
-    assert_eq!(app.session.tool_id(), "scale", "Scale was not used, so it stays");
-}
-
-/// Enter with S down opens the Scale dialog, and with V down the Move dialog; the key let go quickly
-/// while the dialog is open returns to the Pen once the dialog closes.
-#[test]
-fn a_dialog_opened_during_the_hold_counts_as_using_the_tool() {
-    for (key, letter, tool, dialog) in [(Key::S, "s", "scale", "scale"), (Key::V, "v", "selection", "move")] {
-        let mut app = pen_app();
-        let keys = Keyboard::new();
-        keys.press(&mut app, 0.0, key, letter);
-        let enter =
-            egui::Event::Key { key: Key::Enter, physical_key: Some(Key::Enter), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
-        keys.frame(&mut app, 0.05, vec![enter]);
-        let top = crate::tests::picks::open_dialogs(&app).pop().and_then(|d| d.key);
-        assert_eq!(top, Some(format!("object.{dialog}")), "Enter opens the {dialog} dialog");
-        keys.release(&mut app, 0.1, key);
-        assert_eq!(app.session.tool_id(), tool, "{tool} stays while its dialog is open");
-        crate::shortcuts::tests::close_top_dialog(&mut app, false);
-        keys.frame(&mut app, 0.15, vec![]);
-        assert_eq!(app.session.tool_id(), "pen", "after the {dialog} dialog");
-    }
-}
-
-/// Another dialog (New Document) opened while S is down and S let go quickly while it is open: Scale
-/// was not used, so it stays once the dialog closes.
-#[test]
-fn another_dialog_opened_during_the_hold_does_not_use_the_tool() {
-    let mut app = pen_app();
-    let keys = Keyboard::new();
-    keys.press_s(&mut app, 0.0);
-    // PLAN: Preferences is its own viewport and `any_dialog_open()` does not count it; New Document is a dialog of the host.
-    app.run("file.newDialog", json!({})).unwrap();
-    keys.frame(&mut app, 0.05, vec![]);
-    keys.release_s(&mut app, 0.1);
-    crate::shortcuts::tests::close_top_dialog(&mut app, false);
-    keys.frame(&mut app, 0.15, vec![]);
-    assert_eq!(app.session.tool_id(), "scale");
-}
-
-/// With General › Hold a Tool Shortcut to Use the Tool Temporarily off, a held S chooses Scale for
-/// good, as a quick press does.
-#[test]
-fn with_the_preference_off_a_held_tool_key_chooses_the_tool_for_good() {
-    let mut app = pen_app();
-    app.run("prefs.set", json!({"key": "holdToolKeys", "value": false})).unwrap();
-    let keys = Keyboard::new();
-    hold_s(&mut app, &keys, &[0.1, 0.2, 0.3, 0.4], 0.5);
-    assert_eq!(app.session.tool_id(), "scale");
-}
-
-/// With the preference off, each repeat of a held S chooses Scale again, as before: a tool chosen in
-/// between gives way to Scale. With it on, a repeat chooses nothing.
-#[test]
-fn with_the_preference_off_each_repeat_chooses_the_tool_again() {
-    for hold in [false, true] {
-        let mut app = pen_app();
-        app.run("prefs.set", json!({"key": "holdToolKeys", "value": hold})).unwrap();
-        let keys = Keyboard::new();
-        keys.press_s(&mut app, 0.0);
-        app.select_tool("rectangle");
-        keys.press_s(&mut app, 0.3);
-        let chosen = if hold { "rectangle" } else { "scale" };
-        assert_eq!(app.session.tool_id(), chosen, "holdToolKeys: {hold}");
-    }
-}
-
-/// Scale chosen again on the toolbar while S is held stays chosen when S is let go.
-#[test]
-fn the_held_tool_chosen_again_stays_when_the_key_is_let_go() {
-    let mut app = pen_app();
-    let keys = Keyboard::new();
-    keys.press_s(&mut app, 0.0);
-    app.select_tool("scale");
-    // The repeats of S, still down, choose nothing.
-    keys.press_s(&mut app, 0.3);
+    let click = Fired::new(craft::keymap::CommandRef::new("tool:scale"), FireSource::Menu, FirePhase::Press, 0.3);
+    choose(&mut app, &keys.ctx, &click);
     keys.release_s(&mut app, 0.5);
     assert_eq!(app.session.tool_id(), "scale");
-}
-
-/// The window losing the keyboard while S is held, also during a drag, ends the hold: Scale stays.
-#[test]
-fn losing_the_keyboard_ends_the_hold() {
-    for drag in [false, true] {
-        let mut app = pen_app();
-        let keys = Keyboard::new();
-        keys.press_s(&mut app, 0.0);
-        let view = app.view_info();
-        if drag {
-            app.session.pointer(&PointerEvent::new(PointerKind::Down, 200.0, 150.0), view).unwrap();
-            app.session.pointer(&PointerEvent::new(PointerKind::Drag, 260.0, 190.0), view).unwrap();
-        }
-        keys.frame_with_focus(&mut app, 0.3, vec![egui::Event::WindowFocused(false)], false);
-        if drag {
-            app.session.pointer(&PointerEvent::new(PointerKind::Up, 260.0, 190.0), view).unwrap();
-        }
-        keys.frame(&mut app, 0.5, vec![egui::Event::WindowFocused(true)]);
-        keys.release_s(&mut app, 0.6);
-        assert_eq!(app.session.tool_id(), "scale", "drag {drag}: Scale stays");
-    }
-}
-
-/// Another tool chosen while S is held stays chosen when S is let go.
-#[test]
-fn a_tool_chosen_during_the_hold_stays_when_the_key_is_let_go() {
-    let mut app = pen_app();
-    let keys = Keyboard::new();
-    keys.press_s(&mut app, 0.0);
-    app.select_tool("rectangle");
-    keys.frame(&mut app, 0.3, vec![]);
-    keys.release_s(&mut app, 0.5);
-    assert_eq!(app.session.tool_id(), "rectangle");
 }

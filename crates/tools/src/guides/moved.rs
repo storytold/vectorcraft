@@ -4,8 +4,9 @@
 //! tangent to them, however it was grabbed ([`Targets::touch_moved`]).
 
 use vectorcraft_doc::SymbolBoxes;
+use vectorcraft_doc::hit::AncestorClips;
 
-use super::targets::{BUDGET, Kind, box_corners, segment_target, straight, with_drawn_children, within};
+use super::targets::{BUDGET, Kind, Visited, box_corners, segment_target, straight, with_bounds, with_drawn_children, within};
 use super::touch::Outline;
 use super::{Arc, HashSet, Line, Node, NodeId, NodeKind, Overlay, ParamCurve, ParamCurveNearest, PathSeg, Point, Rect, Targets, ToolContext, Vec2};
 use crate::drawn::shown_selection;
@@ -21,6 +22,10 @@ pub(super) const WORK: usize = 200_000;
 
 /// What measuring from a point to a segment costs of [`WORK`].
 const MEASURE: usize = 100;
+
+/// How many anchors, and as many segments, of each moved path are looked at. Those a clipping mask hides
+/// take no room among the [`BUDGET`] gathered, but each is measured against it.
+const LOOKED_AT: usize = 3 * BUDGET;
 
 /// How much nearer (document units) than lining up the art must be to land: closer than that, they are
 /// as near.
@@ -46,24 +51,26 @@ pub(crate) struct MovedArt {
     /// the move: Lock Guides deselects those, so they stay behind, while one inside a selected group
     /// still moves with it. None when it holds none.
     without_locked: Option<Box<MovedArt>>,
-    /// The guide objects selected themselves.
-    own_guides: Vec<NodeId>,
 }
 
 impl MovedArt {
     /// The visible art of the selection of `cx` as the canvas shows it, at most [`BUDGET`] points and
     /// as many segments, with its outline for landing `tangent`. The contents of an envelope are left
-    /// out, as the canvas shows them bent.
+    /// out, as the canvas shows them bent, and so is what a clipping mask that moves with the art hides.
+    /// Art that moves under a mask that stays behind counts whole: what shows of it changes on the way.
     pub(crate) fn of(cx: &ToolContext, tangent: bool) -> Self {
         let doc = shown_selection(cx.doc, cx.selection);
         let selected: HashSet<NodeId> = cx.selection.objects.iter().copied().collect();
         let symbols = doc.symbol_boxes();
+        let (view, unmasked) = (cx.hit_options(), AncestorClips::default());
         let gather = |selected: &HashSet<NodeId>, guides: bool| {
             let (mut art, mut held) = (Self::default(), HashSet::new());
             let shown = |n: &Node| n.visible && !n.hidden_by_view(cx.hide_templates, !guides);
-            each_selected(&doc.layers, selected, &shown, &mut |n| {
-                held.extend(n.is_guide().then_some(n.id));
-                art.push(n, &symbols);
+            each_selected(&doc.layers, None, selected, &shown, &mut |visited| {
+                held.extend(visited.node.is_guide().then_some(visited.node.id));
+                if !visited.node.is_container() {
+                    art.push(visited.node, &symbols, visited.masks(view).as_deref().unwrap_or(&unmasked));
+                }
             });
             if tangent {
                 art.outline = Outline::of(&art.segments);
@@ -74,20 +81,17 @@ impl MovedArt {
         let unlocked: HashSet<NodeId> = selected.difference(&guides).copied().collect();
         art.without_guides = (!guides.is_empty()).then(|| Box::new(gather(&selected, false).0));
         art.without_locked = (unlocked.len() < selected.len()).then(|| Box::new(gather(&unlocked, true).0));
-        art.own_guides = selected.intersection(&guides).copied().collect();
         art
     }
 
     /// This art as `cx` moves and shows it: without its guide objects while the guides are hidden, and
     /// without the ones selected themselves while the guides are locked. Each preview of the move starts
-    /// from the selection the drag began with, so once the guides are unlocked those move again. One that
-    /// a command deleted, hid or locked during the move stays behind, and then none of them counts.
+    /// from the selection the drag began with, so once the guides are unlocked those move again.
     pub(crate) fn shown(&self, cx: &ToolContext) -> &Self {
-        let moves = |id: NodeId| cx.doc.ancestry(id).is_some_and(|a| a.iter().all(|i| cx.doc.node(*i).is_some_and(|n| n.visible && !n.locked)));
         let left_out = match (cx.guides_visible, cx.guides) {
             (false, _) => &self.without_guides,
-            (true, guides) if !guides || !self.own_guides.iter().all(|id| moves(*id)) => &self.without_locked,
-            (true, _) => &None,
+            (true, false) => &self.without_locked,
+            (true, true) => &None,
         };
         left_out.as_deref().unwrap_or(self)
     }
@@ -100,42 +104,53 @@ impl MovedArt {
         self
     }
 
-    /// Add the points and segments of `n` itself, not of what it holds.
-    fn push(&mut self, n: &Node, symbols: &SymbolBoxes) {
-        if n.is_container() {
-            return;
-        }
-        let left = BUDGET.saturating_sub(self.points.len());
+    /// Add the points and segments of `n`, which is no container, that `masks` show, as far as there is
+    /// room for them among the first [`LOOKED_AT`].
+    fn push(&mut self, n: &Node, symbols: &SymbolBoxes, masks: &AncestorClips) {
+        let room = BUDGET.saturating_sub(self.points.len());
+        let shows = |(p, _): &(Point, Kind)| p.is_finite() && masks.contains_inclusive(*p);
         if let NodeKind::Path { path, .. } = &n.kind {
-            self.points.extend(path.anchors().map(|(_, _, a)| (a.p, Kind::Anchor)).filter(|(p, _)| p.is_finite()).take(left));
-            let segments = path.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(move |seg| segment_target(sp, seg)));
-            self.segments.extend(segments.filter(|(b, _)| b.is_finite()).take(BUDGET.saturating_sub(self.segments.len())));
+            self.points.extend(path.anchors().map(|(_, _, a)| (a.p, Kind::Anchor)).take(LOOKED_AT).filter(shows).take(room));
+            let segments = path.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(move |seg| segment_target(sp, seg).1));
+            // A mask can cut a segment into many pieces, so those count.
+            let room = BUDGET.saturating_sub(self.segments.len());
+            let pieces = segments.take(LOOKED_AT).flat_map(|seg| masks.clip_segment(seg)).map(with_bounds);
+            self.segments.extend(pieces.filter(|(b, _)| b.is_finite()).take(room));
         } else if let Some(corners) = box_corners(n, symbols) {
-            self.points.extend(corners.map(|c| (c, Kind::Corner)).into_iter().take(left));
+            self.points.extend(corners.map(|c| (c, Kind::Corner)).into_iter().filter(shows).take(room));
         }
     }
 }
 
-/// Pass each node of `nodes` that is `selected`, and everything inside it, to `f` once: only what is
-/// `shown`, and not the contents of envelopes.
-fn each_selected<S: Fn(&Node) -> bool, F: FnMut(&Node)>(nodes: &[Arc<Node>], selected: &HashSet<NodeId>, shown: &S, f: &mut F) {
+/// Pass each node of `nodes`, the children of `holder` (`None` for the layers), that is `selected`, and
+/// everything inside it, to `f` once: only what is `shown`, and not the contents of envelopes. Only the
+/// masks that are selected or inside selected art count for the nodes.
+fn each_selected<S: Fn(&Node) -> bool, F: FnMut(&Visited)>(
+    nodes: &[Arc<Node>],
+    holder: Option<&Visited>,
+    selected: &HashSet<NodeId>,
+    shown: &S,
+    f: &mut F,
+) {
     for n in nodes.iter().filter(|n| shown(n)) {
         if selected.contains(&n.id) {
-            each_shown(n, shown, f);
+            each_shown(n, holder, shown, f);
         } else if let Some(children) = n.children() {
-            each_selected(children, selected, shown, f);
+            let mask_moves = children.first().is_some_and(|mask| selected.contains(&mask.id));
+            each_selected(children, Some(&Visited::new(n, holder, mask_moves)), selected, shown, f);
         }
     }
 }
 
 /// Pass `n` and everything inside it that is `shown` to `f`, but the contents of envelopes.
-fn each_shown<S: Fn(&Node) -> bool, F: FnMut(&Node)>(n: &Node, shown: &S, f: &mut F) {
+fn each_shown<S: Fn(&Node) -> bool, F: FnMut(&Visited)>(n: &Node, holder: Option<&Visited>, shown: &S, f: &mut F) {
     if !shown(n) {
         return;
     }
-    f(n);
+    let visited = Visited::new(n, holder, true);
+    f(&visited);
     if !matches!(n.kind, NodeKind::Envelope { .. }) {
-        with_drawn_children(n, |children| children.iter().for_each(|c| each_shown(c, shown, f)));
+        with_drawn_children(n, |children| children.iter().for_each(|c| each_shown(c, Some(&visited), shown, f)));
     }
 }
 
@@ -553,6 +568,78 @@ mod tests {
         assert_eq!(points, [&ring[..], &image[..]].concat());
         assert_eq!(art.segments.len(), 8, "the edges of the compound path alone");
         assert_eq!(art.bounds, Some(Rect::new(0.0, 0.0, 320.0, 10.0)));
+    }
+
+    /// The pieces that a mask cuts the segments of a moved clip group into count for the most gathered.
+    #[test]
+    fn the_pieces_a_mask_cuts_of_moved_art_stay_within_the_budget() {
+        use crate::testutil::{cx, paint};
+        use vectorcraft_doc::Selection;
+
+        let (d, [group, _]) = super::super::tests::cut_by_strips();
+        let (mut s, p) = (Selection::default(), paint());
+        s.add(group);
+        assert_eq!(MovedArt::of(&cx(&d, &s, &p), false).segments.len(), BUDGET);
+    }
+
+    /// What a clipping mask hides of a moved path takes no room from what shows of it after that, within
+    /// the first anchors and segments looked at. A path in front is gathered either way.
+    #[test]
+    fn what_a_mask_hides_of_moved_art_takes_no_room() {
+        use crate::testutil::{cx, paint};
+        use vectorcraft_doc::Selection;
+
+        let mask = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0));
+        // The mask's 4 anchors and sides, the line that shows after the hidden art, and the line in front.
+        for (name, hidden, gathered) in [("within", BUDGET + 10, (8, 6)), ("past", LOOKED_AT + 10, (6, 5))] {
+            let zigzag: Vec<Point> = (0..=hidden).map(|i| Point::new(60.0 + (i % 2) as f64 * 10.0, 10.0 + i as f64 * 1e-4)).collect();
+            let mut art = craft_geom::PathData::single(craft_geom::SubPath::polyline(&zigzag, false));
+            let line = craft_geom::shapes::line(Point::new(10.0, 10.0), Point::new(40.0, 40.0));
+            art.subpaths.extend(line.subpaths.clone());
+            let (mut d, id) = super::super::tests::masked_by(mask.clone(), Node::path(NodeId(0), art, Default::default()).kind);
+            let front = Node::path(d.alloc_id(), line, Default::default());
+            let (mut s, p) = (Selection::default(), paint());
+            s.add(d.ancestry(id).unwrap()[1]);
+            s.add(front.id);
+            d.insert(Some(d.layers[0].id), 1, front).unwrap();
+            let found = MovedArt::of(&cx(&d, &s, &p), false);
+            assert_eq!((found.points.len(), found.segments.len()), gathered, "{name}");
+        }
+    }
+
+    /// What a clipping mask hides of a moved clip group is no part of the moved art, and its edges are cut
+    /// where the mask cuts them. Outline view shows all of it. Art moved out from under a mask that stays
+    /// behind counts whole; with the mask selected too, it does not.
+    #[test]
+    fn a_mask_that_moves_along_hides_moved_art() {
+        use crate::testutil::{cx, paint};
+        use vectorcraft_doc::{Appearance, Document, Selection};
+
+        let mut d = Document::new(500.0, 500.0);
+        let l = d.layers[0].id;
+        let square = |d: &mut Document, r: Rect| Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), Appearance::default_art());
+        let mask = square(&mut d, Rect::new(0.0, 0.0, 50.0, 50.0));
+        let masked = square(&mut d, Rect::new(20.0, 20.0, 80.0, 80.0));
+        let (mask_id, masked_id) = (mask.id, masked.id);
+        let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(masked)], clip: true });
+        let id = group.id;
+        d.insert(Some(l), 0, group).unwrap();
+        let p = paint();
+        let (whole, shown) = (Rect::new(0.0, 0.0, 80.0, 80.0), Rect::new(0.0, 0.0, 50.0, 50.0));
+        let hidden = Rect::new(20.0, 20.0, 80.0, 80.0);
+        for (name, ids, outline, anchors, segments, bounds) in [
+            ("the clip group", vec![id], false, 5, 6, shown),
+            ("the clip group in Outline view", vec![id], true, 8, 8, whole),
+            ("the art alone", vec![masked_id], false, 4, 4, hidden),
+            ("the art and its mask", vec![mask_id, masked_id], false, 5, 6, shown),
+        ] {
+            let mut s = Selection::default();
+            ids.into_iter().for_each(|id| s.add(id));
+            let art = MovedArt::of(&ToolContext { outline, ..cx(&d, &s, &p) }, false);
+            assert_eq!((art.points.len(), art.segments.len()), (anchors, segments), "{name}");
+            let b = art.bounds.unwrap();
+            assert!((b.origin() - bounds.origin()).hypot() < 1e-6 && (b.size() - bounds.size()).to_vec2().hypot() < 1e-6, "{name}: {b:?}");
+        }
     }
 
     /// Of a corner near a path and an edge near an anchor, the nearer lands; as near, the corner does.

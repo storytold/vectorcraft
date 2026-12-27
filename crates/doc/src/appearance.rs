@@ -5,12 +5,24 @@ use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Color, Paint};
 
 mod layers;
+mod mesh_inks;
 mod profile;
 mod stroke_style;
 
-pub use layers::{Effect, FillLayer, StrokeGradientMode, StrokeLayer, normalize_profile_start, stroke_paint_bounds};
+pub(crate) use layers::read_miter_limit;
+pub use layers::{
+    Effect, FillLayer, StrokeGradientMode, StrokeLayer, miter_limit_in_range, normalize_profile_start, stroke_paint_bounds, stroke_width_in_range,
+};
+pub use mesh_inks::{MeshCorner, MeshInks, with_mesh_inks};
+pub(crate) use mesh_inks::{kept_corners, kept_links};
 pub use profile::{AngleProfile, PressureProfile, ProfilePreset, SavedProfile, StepClusters, WidthProfile};
 pub use stroke_style::{ArrowAlign, Arrowhead, CustomArrowhead, Dash, LineCap, LineJoin, StrokeAlign};
+
+/// The Rasterize effect ID.
+pub const RASTERIZE: &str = "rasterize";
+
+/// The renderer draws at most this many Rasterize effects in a stack, counting from the end.
+pub const MAX_RASTERIZE: usize = 16;
 
 /// Source inks of a transient generated paint, retained only for export diagnostics.
 pub type PaintSources = Option<std::sync::Arc<Vec<(Color, Option<String>)>>>;
@@ -63,6 +75,19 @@ impl AppearanceItem {
             AppearanceItem::Stroke(s) => s.blend,
         }
     }
+    /// Whether [`Self::blend`] is Darken in place of Normal because the item overprints
+    /// ([`FillLayer::darkened`]).
+    pub fn darkened(&self) -> bool {
+        match self {
+            AppearanceItem::Fill(f) => f.darkened,
+            AppearanceItem::Stroke(s) => s.darkened,
+        }
+    }
+    /// The blend mode the document gives the item: Normal for a [`Self::darkened`] one. Art made
+    /// from the item's paint that does not overprint, such as the faces of a 3D effect, takes it.
+    pub fn knockout_blend(&self) -> BlendMode {
+        if self.darkened() { BlendMode::Normal } else { self.blend() }
+    }
     /// The item's own live effects (applied to this fill or stroke only).
     pub fn effects(&self) -> &Vec<Effect> {
         match self {
@@ -75,6 +100,37 @@ impl AppearanceItem {
             AppearanceItem::Fill(f) => &mut f.effects,
             AppearanceItem::Stroke(s) => &mut s.effects,
         }
+    }
+    /// Whether this visible fill or stroke with a paint has effects of its own that can create pixels
+    /// without painted input ([`Effect::paints_without_input`]), as those of a stroke of no weight have
+    /// to. A Rasterize with Create Clipping Mask clips to an outline without area then, which leaves
+    /// nothing, unless an earlier Rasterize on white drew an image for it to clip to. Only the last
+    /// [`MAX_RASTERIZE`] visible Rasterize effects count.
+    pub fn paints_without_input(&self) -> bool {
+        self.paints_without_input_with(|_| true)
+    }
+    /// [`Self::paints_without_input`], where an effect that `reads` refuses draws nothing, such as an
+    /// SVG filter that cannot be read.
+    pub fn paints_without_input_with(&self, reads: impl Fn(&Effect) -> bool) -> bool {
+        if !self.visible() || self.paint().is_none() {
+            return false;
+        }
+        let visible = self.effects().iter().filter(|e| e.visible);
+        let mut left_out = visible.clone().filter(|e| e.id == "rasterize").count().saturating_sub(MAX_RASTERIZE);
+        let (mut drawn, mut image) = (false, false);
+        for e in visible {
+            if e.id == "rasterize" && left_out > 0 {
+                left_out -= 1;
+                continue;
+            }
+            if e.clips_to_outline() {
+                drawn &= image;
+            } else if e.paints_without_input() && reads(e) {
+                drawn = true;
+                image |= e.id == "rasterize";
+            }
+        }
+        drawn
     }
     /// Whether this fill or stroke overprints.
     pub fn overprint(&self) -> bool {
@@ -358,6 +414,14 @@ impl Appearance {
             }
         }
     }
+    /// Keeps the numbers of every stroke within their ranges ([`StrokeLayer::keep_in_range`]).
+    pub fn keep_strokes_in_range(&mut self) {
+        for i in &mut self.items {
+            if let AppearanceItem::Stroke(st) = i {
+                st.keep_in_range();
+            }
+        }
+    }
     /// Scale the distance parameters of every effect (the object's and each fill's and stroke's)
     /// by `s` with `scale` (the effects catalogue knows which parameters are distances).
     pub fn scale_effects(&mut self, s: f64, scale: fn(&mut Effect, f64)) {
@@ -372,6 +436,12 @@ impl Appearance {
     /// Does any effect (the object's or a fill's or stroke's) hold an SVG filter?
     pub fn has_svg_filter(&self) -> bool {
         self.effects.iter().chain(self.items.iter().flat_map(|i| i.effects().iter())).any(|e| e.id == Self::SVG_FILTER)
+    }
+
+    /// Does the object have a visible Crop Marks effect, which draws its marks around the object
+    /// even when no fill or stroke paints?
+    pub fn has_crop_marks(&self) -> bool {
+        self.effects.iter().any(|e| e.visible && e.id == crate::marks::CROP_MARKS)
     }
 
     /// Move the `origin` of every SVG filter effect (where its user space starts in the document)
@@ -450,6 +520,24 @@ impl Appearance {
         }
         a == *other
     }
+    /// Is this appearance, a graphic style's, the one of `object`, as [`Self::approx_eq`] compares
+    /// them? A gradient of the object that is fitted to its bounds may also name a swatch where the
+    /// style's names none.
+    pub fn is_style_of(&self, object: &Appearance) -> bool {
+        if self.approx_eq(object) {
+            return true;
+        }
+        let mut style = self.clone();
+        for (from, on) in style.items.iter_mut().zip(&object.items) {
+            if let (Paint::Gradient(from), Paint::Gradient(on)) = (from.paint_mut(), on.paint())
+                && from.swatch.is_none()
+                && !on.is_placed()
+            {
+                from.swatch.clone_from(&on.swatch);
+            }
+        }
+        style.approx_eq(object)
+    }
     /// Does a fill or stroke carry a gradient whose placement `placed` is (some: placed in document
     /// space; none: fitted to the bounds on each render)?
     fn has_gradient(&self, placed: bool) -> bool {
@@ -469,8 +557,9 @@ impl Appearance {
     }
     /// Does a fill or stroke carry a gradient that is drawn at a place in document space: a placed
     /// one, or a freeform gradient with points of its own whose vector is fitted to the bounds?
+    /// Includes gradients kept for a separation plate.
     pub fn has_positioned_gradient(&self) -> bool {
-        self.gradients().any(|g| g.is_placed() || g.has_freeform_points())
+        self.drawing_gradients().any(|g| g.is_placed() || g.has_freeform_points())
     }
     /// Fix unplaced gradients to their fit on `bounds` (the object's geometric bounds; strokes fit
     /// the stroke-inflated box), so they can follow transforms that refitting wouldn't reproduce.
@@ -508,6 +597,17 @@ impl Appearance {
                         g.rebase(f, t);
                     }
                 }
+            }
+        }
+    }
+    /// Fit the gradients to the object's box again that `source`, the appearance this one was pinned
+    /// and warped from, fits to it, each at the angle that the warp gave it. As in every fitted
+    /// gradient, a radial one is round, whatever the warp made of it.
+    pub fn refit_gradients_of(&mut self, source: &Appearance) {
+        for (g, fitted) in self.drawing_gradients_mut().zip(source.drawing_gradients()) {
+            if !fitted.is_positioned() {
+                let angle = g.geom.map_or(fitted.angle, |geom| geom.angle_deg());
+                *g = vectorcraft_color::GradientPaint { angle, ..fitted.clone() };
             }
         }
     }
@@ -605,6 +705,12 @@ impl Appearance {
             show(i.effects_mut());
         }
         had
+    }
+
+    /// The effects that the group of the art of an object with this appearance carries, for an object
+    /// that is no group or layer ([`Effect::goes_on_art`]).
+    pub fn effects_on_art(&self) -> Vec<Effect> {
+        self.effects.iter().filter(|e| e.goes_on_art()).cloned().collect()
     }
 }
 

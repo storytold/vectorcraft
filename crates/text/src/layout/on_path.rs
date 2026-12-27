@@ -450,8 +450,9 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
     cx.out.on_path = true;
     // Type on a path is one line: the first paragraph's attributes align it.
     let para = t.para_at(0);
-    // The first paragraph's direction aligns the line (Auto) and sets the caret's.
-    let mut rtl = None;
+    // The first paragraph's direction. In horizontal type it aligns the line (Auto) and sets the
+    // caret's.
+    let mut para_rtl = None;
     let mut shaped = Vec::new();
     let markers = list_markers(t, paras);
     // The Desired Glyph Scaling each scaled glyph is drawn at, by its byte offset.
@@ -459,7 +460,7 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
     for (pi, pr) in paras.iter().enumerate() {
         let text = cx.text;
         let bidi = para_bidi_with(text.get(pr.clone()).unwrap_or_default(), para.direction, &cx.char_directions(pr));
-        rtl.get_or_insert(is_rtl(bidi.as_ref()) && !cx.vertical);
+        para_rtl.get_or_insert(is_rtl(bidi.as_ref(), para.direction));
         let mut glyphs = cx.shape_para(pr.clone(), bidi.as_ref(), t.para_at(pi));
         // Justification…, before anything measures the glyphs along the path.
         set_desired(cx, t, pi, &mut glyphs, &mut scales);
@@ -467,13 +468,14 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
         // the paragraph continues from the frame before in its thread.
         if pi > 0 || !t.first_para_continues {
             let marker_text = markers.get(pi).and_then(Option::as_deref);
-            cx.prepend_marker(pr, t.para_at(pi), marker_text, is_rtl(bidi.as_ref()) && !cx.vertical, &mut glyphs);
+            cx.prepend_marker(pr, t.para_at(pi), marker_text, is_rtl(bidi.as_ref(), para.direction) && !cx.vertical, &mut glyphs);
         }
         shaped.push((pr.clone(), bidi.filter(|b| b.has_rtl() && !cx.vertical), glyphs));
     }
     // Kurikaeshi Moji Shori: the repeat mark that starts the line, recorded when its glyph is drawn.
     let mut repeat = shaped.first_mut().and_then(|(pr, _, glyphs)| line_start_repeat(cx, t, pr, glyphs));
-    let rtl = rtl.unwrap_or(false);
+    let para_rtl = para_rtl.unwrap_or(false);
+    let rtl = para_rtl && !cx.vertical;
     // The text before byte `cut` in visual order, as area type reorders each line it breaks.
     let visual = |cut: usize| {
         let mut sg = Vec::new();
@@ -506,6 +508,7 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
         cx.out.overflow = !sg.is_empty();
         cx.out.lines.push(LineInfo {
             rtl,
+            para_rtl,
             baseline: 0.0,
             x0: 0.0,
             x1: 0.0,
@@ -844,6 +847,7 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
     let (pe, _) = ap.at(s0 + x);
     cx.out.lines.push(LineInfo {
         rtl,
+        para_rtl,
         baseline: ps.y,
         x0: ps.x,
         x1: pe.x,

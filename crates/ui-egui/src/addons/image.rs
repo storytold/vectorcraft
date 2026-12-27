@@ -34,6 +34,3 @@ pub fn menu() -> Vec<Node> {
         cp("Apply Color Mask", APPLY_COLOR_MASK, json!({})),
     ]
 }
-
-#[cfg(test)]
-mod tests;

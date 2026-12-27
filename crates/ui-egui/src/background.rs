@@ -20,8 +20,10 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
 use vectorcraft_engine::DocState;
-use vectorcraft_engine::cmd::fileio::progress::Progress;
+use vectorcraft_engine::cmd::fileio::{self, progress::Progress};
 use vectorcraft_engine::file_access::ScopeHandle;
+#[cfg(not(target_arch = "wasm32"))]
+use vectorcraft_engine::font_install::Cancel;
 
 use crate::{VectorcraftApp, export_progress};
 
@@ -113,7 +115,7 @@ impl Lane {
             if !state.running {
                 return None;
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testing"))]
             if let Some(waiting) = ON_WAIT.with_borrow_mut(Option::take) {
                 waiting();
             }
@@ -271,10 +273,19 @@ struct Queued {
     /// It runs the write of its document's save flow ([`Background::has_flow`]).
     #[cfg(not(target_arch = "wasm32"))]
     flow: bool,
+    /// Tells it apart from the other work in the queue, wherever it moves there.
+    #[cfg(not(target_arch = "wasm32"))]
+    id: u64,
+    /// Something follows the save it goes on with ([`Background::holds_followed`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    followed: bool,
     /// The file-access scope of the request.
     scope: ScopeHandle,
     /// A control client asked for it.
     automated: bool,
+    /// It goes on from a control request's answer, with no reply that tells what fails
+    /// ([`crate::app::DialogWork::after_reply`]).
+    after_reply: bool,
     /// The files a replace question allowed the request to replace.
     allowance: crate::io::save::Allowance,
     start: Start,
@@ -297,15 +308,50 @@ pub struct Background {
     /// Jobs in the order they were started (the lane runs them in that order).
     pub jobs: Vec<Job>,
     next_id: u64,
+    /// The [`Queued::id`] of the work asked for last that waits or waited in the queue.
+    #[cfg(not(target_arch = "wasm32"))]
+    last_queued: u64,
+    /// How many saves and exports were put in the queue.
+    #[cfg(not(target_arch = "wasm32"))]
+    queued_count: u64,
     /// Work started while this is set runs at once, whatever the preferences ([`in_foreground`]).
     foreground: bool,
     /// [`crate::state::UiState::status_sets`] right after Cancel Save set its line, or after a save
     /// it reached set the line that followed it; `None` before any Cancel Save.
     pub(crate) save_cancel_line: Option<u64>,
+    /// The same for Cancel Export and the exports it reached.
+    pub(crate) export_cancel_line: Option<u64>,
     /// The completing job's starting generation and pending line, and the refusal's generation.
     displaced_status: Option<(u64, String, u64)>,
     /// Lookups started with [`look_up`] that have not reported.
-    lookups: Vec<(Receiver<Lookup>, Lost)>,
+    lookups: Vec<Pending>,
+    /// Work started with [`look_up_to_the_end`] that has not reported. Quit waits for it.
+    #[cfg(not(target_arch = "wasm32"))]
+    awaited: Vec<Pending>,
+}
+
+/// A lookup that has not reported.
+struct Pending {
+    /// Where its result arrives.
+    rx: Receiver<Lookup>,
+    lost: Lost,
+    /// [`export_progress::now`] when it started.
+    #[cfg(not(target_arch = "wasm32"))]
+    started: f64,
+    /// Stops work started with [`look_up_to_the_end`] until it begins to write ([`Cancel::begin_commit`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    stop: Cancel,
+}
+
+impl Pending {
+    /// Waits for the result and applies it.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    fn wait(self, app: &mut VectorcraftApp) {
+        match self.rx.recv() {
+            Ok(found) => found(app),
+            Err(_) => (self.lost)(app),
+        }
+    }
 }
 
 /// What a [`look_up`] found, applied to the app on the UI thread.
@@ -351,6 +397,12 @@ impl Background {
         self.from_queue.is_none() && self.queue.iter().any(|q| q.doc == uid)
     }
 
+    /// Is the request `key` for document `uid` queued by a person ([`queue_once`])?
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn queued_once(&self, uid: u64, key: &str) -> bool {
+        self.queue.iter().any(|q| q.doc == uid && q.key == key && !q.automated)
+    }
+
     /// Is a save that can give document `uid` another file, or make its content the saved one, running,
     /// or queued before one asked for now? `canceled` counts one that was canceled and has not ended.
     #[cfg(not(target_arch = "wasm32"))]
@@ -365,12 +417,46 @@ impl Background {
         self.runs_flow(uid) || self.queue.iter().any(|q| q.doc == uid && q.flow)
     }
 
-    /// Notes that the save just queued runs the write of its document's save flow.
+    /// Notes that the save just queued runs the write of its document's save flow, which goes before the work that waited
+    /// for that flow ([`Self::goes_first`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn queued_flow(&mut self) {
         if let Some(queued) = self.just_queued() {
             queued.flow = true;
         }
+        self.goes_first();
+    }
+
+    /// Moves the document's queued saves and packages that waited for its save flow ([`ready`]) behind the save or export
+    /// just queued, which goes on with that flow: they were asked for later, and each may start a flow of its own. A copy
+    /// keeps its turn, since it holds the document as it was when it was asked for.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn goes_first(&mut self) {
+        let next = self.from_queue.unwrap_or(self.queue.len()).min(self.queue.len());
+        let mut before = std::mem::take(&mut self.queue);
+        let behind = before.split_off(next);
+        let queued = before.pop();
+        let doc = queued.as_ref().map(|q| q.doc);
+        let (waiting, before): (Vec<Queued>, Vec<Queued>) =
+            before.into_iter().partition(|q| Some(q.doc) == doc && !q.key.is_empty() && q.key != "copy");
+        self.from_queue = self.from_queue.map(|at| at.saturating_sub(waiting.len()));
+        self.queue = before.into_iter().chain(queued).chain(waiting).chain(behind).collect();
+    }
+
+    /// Notes that something follows the save asked for last, which waits in the queue ([`Self::holds_followed`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn follow_queued(&mut self) {
+        let last = self.last_queued;
+        if let Some(queued) = self.queue.iter_mut().find(|q| q.id == last) {
+            queued.followed = true;
+        }
+    }
+
+    /// Does a save of document `uid` that something follows still wait in the queue? Another save of the document that
+    /// ends or fails to start meanwhile is not the one it follows.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn holds_followed(&self, uid: u64) -> bool {
+        self.queue.iter().any(|q| q.doc == uid && q.followed)
     }
 
     /// Notes that the copy just queued also waits while a save before it compares its file or asks about it.
@@ -400,14 +486,37 @@ impl Background {
         }
     }
 
-    /// When the oldest job in progress started ([`export_progress::now`]).
+    /// When the oldest job in progress started ([`export_progress::now`]). With no job and nothing queued, when the
+    /// oldest work that Quit also waits for ([`look_up_to_the_end`]) did.
     pub(crate) fn oldest(&self) -> Option<f64> {
-        self.jobs.iter().map(|j| j.started).reduce(f64::min)
+        let oldest = self.jobs.iter().map(|j| j.started).reduce(f64::min);
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.queue.is_empty() {
+            return oldest.or_else(|| self.awaited.iter().map(|lookup| lookup.started).reduce(f64::min));
+        }
+        oldest
     }
 
-    /// Is no job running and nothing queued?
+    /// Is no job running, nothing queued and no work started with [`look_up_to_the_end`] running?
     pub(crate) fn idle(&self) -> bool {
-        self.jobs.is_empty() && self.queue.is_empty()
+        self.jobs.is_empty() && self.queue.is_empty() && !self.awaits()
+    }
+
+    /// Is work started with [`look_up_to_the_end`] running?
+    #[cfg(not(target_arch = "wasm32"))]
+    fn awaits(&self) -> bool {
+        !self.awaited.is_empty()
+    }
+
+    /// The web build has no such work.
+    #[cfg(target_arch = "wasm32")]
+    fn awaits(&self) -> bool {
+        false
+    }
+
+    /// Is work started with [`look_up_to_the_end`] all that Quit still waits for?
+    pub(crate) fn only_awaits(&self) -> bool {
+        self.jobs.is_empty() && self.queue.is_empty() && self.awaits()
     }
 
     /// The labels of the saves and exports that wait in the queue.
@@ -442,9 +551,16 @@ impl Background {
         self.hide(Kind::Save)
     }
 
+    /// Hides document `uid`'s saves in progress from the progress window (they go on).
+    pub(crate) fn hide_saves_of(&mut self, uid: u64) {
+        for j in self.jobs.iter_mut().filter(|j| j.kind == Kind::Save && j.doc == Some(uid)) {
+            j.hidden = true;
+        }
+    }
+
     /// Has a [`look_up`] not reported yet?
     pub(crate) fn looking_up(&self) -> bool {
-        !self.lookups.is_empty()
+        self.awaits() || !self.lookups.is_empty()
     }
 
     /// Is a job of `kind` in progress that can still be canceled, or one queued?
@@ -514,6 +630,12 @@ pub fn run_saving(
     start(app, enabled, label, Some(doc), Some(progress), Kind::Save, work, then)
 }
 
+/// Whether an enabled job goes to the worker now: false on the web, in tests without a shared
+/// writer and in [`in_foreground`], where [`run`] does the work at once.
+pub(crate) fn has_worker(app: &VectorcraftApp) -> bool {
+    app.services.write_shared.is_some() && !app.background.foreground && app.services.download.is_none()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn start(
     app: &mut VectorcraftApp,
@@ -526,7 +648,7 @@ fn start(
     then: impl FnOnce(&mut VectorcraftApp, Result<Value, String>) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
     let work: Work = Box::new(work);
-    let shared = app.services.write_shared.clone().filter(|_| enabled && !app.background.foreground && app.services.download.is_none());
+    let shared = app.services.write_shared.clone().filter(|_| enabled && has_worker(app));
     if let Some(write) = shared {
         let id = app.background.next_id;
         let jobs = app.jobs();
@@ -542,8 +664,10 @@ fn start(
             &*jobs,
             "vectorcraft-save",
             Box::new(move |lane| {
+                let mut write = |p: &str, b: &[u8]| write(p, b).inspect(|()| fileio::settle_new(p));
+                let work = || fileio::NewNames::default().run(|| work(&mut write));
                 let r = scope
-                    .run(|| vectorcraft_engine::guard::catch_panic(|| work(&mut |p: &str, b: &[u8]| write(p, b))))
+                    .run(|| vectorcraft_engine::guard::catch_panic(work))
                     .unwrap_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)")));
                 // The app may have quit meanwhile: nothing to hand it to.
                 let _ = tx.send((id, r));
@@ -574,7 +698,7 @@ fn start(
         return Ok(json!({ "background": true, "status": status }));
     }
     let services = &mut app.services;
-    let r = work(&mut |p: &str, b: &[u8]| crate::io::write_to(services, p, b));
+    let r = fileio::NewNames::default().run(|| work(&mut |p: &str, b: &[u8]| crate::io::write_to(services, p, b)));
     then(app, r)
 }
 
@@ -604,9 +728,10 @@ pub fn in_foreground<T>(app: &mut VectorcraftApp, f: impl FnOnce(&mut Vectorcraf
 }
 
 /// Whether a control client asked for what runs now, and waits for its answer: the work that has to
-/// follow the jobs in progress blocks until they are done instead of being queued.
+/// follow the jobs in progress blocks until they are done instead of being queued. No client waits for what a
+/// dialog pump runs after a request ([`crate::app::DialogWork::after_reply`]).
 pub(crate) fn answers_client(app: &VectorcraftApp) -> bool {
-    app.background.foreground || app.automation_asked()
+    app.background.foreground || (app.automation_asked() && !app.dialog_work.after_reply())
 }
 
 /// Whether a save or an export of the document in front has to be queued ([`queue`]) behind the jobs
@@ -651,6 +776,18 @@ pub(crate) fn queue(
     Ok(queued_reply())
 }
 
+/// Runs `f` ahead of the queued work: what it starts does not wait for that work, and what it queues comes before it.
+pub(crate) fn ahead<T>(app: &mut VectorcraftApp, f: impl FnOnce(&mut VectorcraftApp) -> T) -> T {
+    if app.background.from_queue.is_some() {
+        return f(app);
+    }
+    app.background.from_queue = Some(0);
+    // After a panic that is caught further up, later work waits behind the queued work again.
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(app)));
+    app.background.from_queue = None;
+    r.unwrap_or_else(|e| std::panic::resume_unwind(e))
+}
+
 /// Work that has to be done before the command returns ([`in_foreground`]) can't be queued.
 fn may_queue(app: &VectorcraftApp) -> Result<(), String> {
     if app.background.foreground {
@@ -659,8 +796,8 @@ fn may_queue(app: &VectorcraftApp) -> Result<(), String> {
     Ok(())
 }
 
-/// [`queue`], unless the person asked for the same request (`key`) of the document in front and it is queued
-/// already. A control client's request is made with its own file access, so it stands for no other one.
+/// [`queue`], unless the same request (`key`) for the document in front is already queued. The queued save
+/// takes any replace allowance from the repeat. Control requests queue separately under their own file access.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn queue_once(
     app: &mut VectorcraftApp,
@@ -672,12 +809,19 @@ pub(crate) fn queue_once(
 ) -> Result<Value, String> {
     let doc = app.session.active().ok_or("no document")?.uid;
     may_queue(app)?;
-    let repeats = !app.automation_asked() && app.background.queue.iter().any(|q| q.doc == doc && q.key == key && !q.automated);
-    if !repeats {
-        queue_for(app, doc, waits, kind, label, start);
-        if let Some(added) = app.background.just_queued() {
-            added.key = key;
+    if !app.automation_asked()
+        && let Some(at) = app.background.queue.iter().position(|q| q.doc == doc && q.key == key && !q.automated)
+    {
+        app.background.last_queued = app.background.queue[at].id;
+        if !app.saves.replace_files_ok.is_empty() {
+            let allowance = crate::io::save::take_allowance(app);
+            app.background.queue[at].allowance.join(allowance);
         }
+        return Ok(queued_reply());
+    }
+    queue_for(app, doc, waits, kind, label, start);
+    if let Some(added) = app.background.just_queued() {
+        added.key = key;
     }
     Ok(queued_reply())
 }
@@ -695,6 +839,13 @@ pub(crate) fn queue_for(
     let allowance = crate::io::save::take_allowance(app);
     let scope = ScopeHandle::capture();
     let automated = app.automation_asked();
+    let after_reply = automated && !app.file_asks.automated() && app.dialog_work.after_reply();
+    #[cfg(not(target_arch = "wasm32"))]
+    let id = {
+        app.background.queued_count += 1;
+        app.background.last_queued = app.background.queued_count;
+        app.background.queued_count
+    };
     let queued = Queued {
         waits,
         kind,
@@ -705,8 +856,13 @@ pub(crate) fn queue_for(
         key: String::new(),
         #[cfg(not(target_arch = "wasm32"))]
         flow: false,
+        #[cfg(not(target_arch = "wasm32"))]
+        id,
+        #[cfg(not(target_arch = "wasm32"))]
+        followed: false,
         scope,
         automated,
+        after_reply,
         allowance,
         start: Box::new(start),
     };
@@ -746,9 +902,12 @@ fn ready(app: &VectorcraftApp, i: usize) -> bool {
         Waits::All => !bg.jobs.is_empty() || !before.is_empty(),
         Waits::Document => bg.running_for(queued.doc) || before.iter().any(|q| q.doc == queued.doc),
     };
-    // A save that starts a flow, or a copy, follows the save that still compares its file or asks about it.
+    // A save that starts a flow, or a copy, follows the save that still compares its file or asks about it, and one
+    // whose question a package waits for.
     #[cfg(not(target_arch = "wasm32"))]
-    let busy = busy || (!queued.key.is_empty() && crate::io::save::flow_asks(app, queued.doc));
+    let busy = busy
+        || !queued.key.is_empty()
+            && (crate::io::save::flow_asks(app, queued.doc) || crate::io::save::asked(app, queued.doc) || app.file_asks.holds_save(queued.doc));
     !busy && !crate::io::save::held(app, queued.doc)
 }
 
@@ -756,7 +915,7 @@ fn ready(app: &VectorcraftApp, i: usize) -> bool {
 /// in front comes back unless the work asks a question first. The work was asked for before the request
 /// being answered and the action that records now, so neither takes it for its own.
 fn run_queued(app: &mut VectorcraftApp, at: usize, queued: Queued) {
-    let Queued { doc, scope, automated, allowance, start, view, .. } = queued;
+    let Queued { doc, scope, automated, after_reply, allowance, start, view, .. } = queued;
     let position = |app: &VectorcraftApp, uid: u64| app.session.documents().iter().position(|d| d.uid == uid);
     let Some(index) = position(app, doc) else {
         app.status(crate::file_asks::closed());
@@ -775,14 +934,15 @@ fn run_queued(app: &mut VectorcraftApp, at: usize, queued: Queued) {
     // A panic caught further up still leaves this state as it was.
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         scope.run(|| {
-            crate::file_asks::as_automated(app, automated, |app| {
+            let start = |app: &mut VectorcraftApp| {
                 crate::io::save::give_allowance(app, allowance);
                 let r = start(app)?;
                 if view {
                     crate::io::save::view_written(app, &r);
                 }
                 Ok::<_, String>(r)
-            })
+            };
+            app.after_reply(after_reply, |app| crate::file_asks::as_automated(app, automated && !after_reply, start))
         })
     }));
     app.ui.recording = recording;
@@ -811,6 +971,30 @@ fn run_queued(app: &mut VectorcraftApp, at: usize, queued: Queued) {
 /// returns is applied on the UI thread by the first [`poll`] after it ends. [`wait_all`] does not wait
 /// for it. When it panics, or the host drops its job without running it, `lost` is applied instead.
 pub(crate) fn look_up(app: &mut VectorcraftApp, name: &'static str, lost: Lost, work: impl FnOnce() -> Lookup + Send + 'static) {
+    let pending = spawn_lookup(app, name, lost, work);
+    app.background.lookups.push(pending);
+}
+
+/// [`look_up`] for work the user asked for, which quitting must not cut short: Quit waits for it, as for a file
+/// that is still being written ([`Background::idle`]). The work asks [`Cancel::begin_commit`] of `stop`, a flag from
+/// [`Cancel::with_commit_notification`], right before it writes: a Quit that no longer waits stops it until then
+/// ([`wait_awaited_within`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn look_up_to_the_end(
+    app: &mut VectorcraftApp,
+    name: &'static str,
+    lost: Lost,
+    stop: Cancel,
+    work: impl FnOnce() -> Lookup + Send + 'static,
+) {
+    let pending = Pending { stop, ..spawn_lookup(app, name, lost, work) };
+    app.background.awaited.push(pending);
+}
+
+/// Starts `work` on a job of its own.
+fn spawn_lookup(app: &VectorcraftApp, name: &'static str, lost: Lost, work: impl FnOnce() -> Lookup + Send + 'static) -> Pending {
+    #[cfg(not(target_arch = "wasm32"))]
+    let started = export_progress::now(app);
     let (tx, rx) = channel();
     let scope = ScopeHandle::capture();
     app.jobs().spawn(
@@ -822,7 +1006,25 @@ pub(crate) fn look_up(app: &mut VectorcraftApp, name: &'static str, lost: Lost, 
             }
         }),
     );
-    app.background.lookups.push((rx, lost));
+    Pending {
+        rx,
+        lost,
+        #[cfg(not(target_arch = "wasm32"))]
+        started,
+        #[cfg(not(target_arch = "wasm32"))]
+        stop: Cancel::new(),
+    }
+}
+
+/// Takes the results that arrived out of `pending`.
+fn arrived(pending: &mut Vec<Pending>, ended: &mut Vec<Lost>) {
+    for lookup in std::mem::take(pending) {
+        match lookup.rx.try_recv() {
+            Ok(found) => ended.push(found),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => ended.push(lookup.lost),
+            Err(std::sync::mpsc::TryRecvError::Empty) => pending.push(lookup),
+        }
+    }
 }
 
 /// Apply the results that arrived, then start the queued work that no longer has to wait (each frame).
@@ -832,13 +1034,9 @@ pub fn poll(app: &mut VectorcraftApp) {
     }
     start_queued(app);
     let mut ended: Vec<Lost> = vec![];
-    for (rx, lost) in std::mem::take(&mut app.background.lookups) {
-        match rx.try_recv() {
-            Ok(found) => ended.push(found),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => ended.push(lost),
-            Err(std::sync::mpsc::TryRecvError::Empty) => app.background.lookups.push((rx, lost)),
-        }
-    }
+    arrived(&mut app.background.lookups, &mut ended);
+    #[cfg(not(target_arch = "wasm32"))]
+    arrived(&mut app.background.awaited, &mut ended);
     for f in ended {
         f(app);
     }
@@ -847,12 +1045,10 @@ pub fn poll(app: &mut VectorcraftApp) {
 /// Apply every [`look_up`]'s result, waiting for those still running.
 #[cfg(test)]
 pub(crate) fn wait_lookups(app: &mut VectorcraftApp) {
+    #[cfg(not(target_arch = "wasm32"))]
+    wait_awaited(app);
     while !app.background.lookups.is_empty() {
-        let (rx, lost) = app.background.lookups.remove(0);
-        match rx.recv() {
-            Ok(found) => found(app),
-            Err(_) => lost(app),
-        }
+        app.background.lookups.remove(0).wait(app);
     }
 }
 
@@ -867,24 +1063,101 @@ pub fn wait_all(app: &mut VectorcraftApp) {
     }
 }
 
+/// [`wait_all`] that ends once no file of document `uid` is being written or queued: jobs started later
+/// may still run. A queued file waits for the running jobs and the queued work that can start, those of
+/// other documents too. Without a file of `uid` it does nothing.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn wait_for_files_of(app: &mut VectorcraftApp, uid: u64) {
+    while app.background.writes_for(uid) {
+        wait_until(app, |app| !app.background.writes_for(uid));
+        if app.background.writes_for(uid) && !start_queued(app) {
+            return;
+        }
+    }
+}
+
 /// [`wait_all`] for work of the document in front, which is in front again afterwards, also when the
-/// queued work of another document asks something.
-fn wait_all_behind(app: &mut VectorcraftApp) {
+/// queued work of another document asks something → that document, which had come to the front.
+pub(crate) fn wait_all_behind(app: &mut VectorcraftApp) -> Option<u64> {
     let front = app.session.active().map(|d| d.uid);
     wait_all(app);
-    if let Some(front) = front
-        && app.session.active().is_none_or(|d| d.uid != front)
-        && let Some(index) = app.session.documents().iter().position(|d| d.uid == front)
+    let asks = app.session.active().map(|d| d.uid).filter(|asks| Some(*asks) != front);
+    if let Some(front) = front {
+        bring_to_front(app, front);
+    }
+    asks
+}
+
+/// Bring document `uid` to the front, when it is still open.
+pub(crate) fn bring_to_front(app: &mut VectorcraftApp, uid: u64) {
+    if app.session.active().is_none_or(|d| d.uid != uid)
+        && let Some(index) = app.session.documents().iter().position(|d| d.uid == uid)
     {
         app.session.set_active(index);
     }
 }
 
-#[cfg(test)]
+/// [`wait_all`], and for the work started with [`look_up_to_the_end`] too (before a control client's Quit).
+pub(crate) fn wait_before_quit(app: &mut VectorcraftApp) {
+    wait_all(app);
+    #[cfg(not(target_arch = "wasm32"))]
+    wait_awaited(app);
+}
+
+/// How long [`wait_awaited_within`] waits for work that writes already, so that a disk that does not answer can't keep the
+/// app from quitting.
+#[cfg(not(target_arch = "wasm32"))]
+const WRITE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Gives the work started with [`look_up_to_the_end`] `limit` to end before the app quits without waiting for it. Then it
+/// stops the work that has not begun to write, which writes nothing any more, and waits for the rest up to [`WRITE_WAIT`],
+/// so that the end of the process does not cut a change to the font store short. The results of work that was not stopped
+/// are dropped: applying one scans the fonts again, which has no limit, and nothing shows it any more.
+pub(crate) fn wait_awaited_within(app: &mut VectorcraftApp, limit: std::time::Duration) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::sync::mpsc::RecvTimeoutError;
+        let runs = |lookup: &Pending, end: std::time::Instant| {
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            matches!(lookup.rx.recv_timeout(left), Err(RecvTimeoutError::Timeout))
+        };
+        let awaited = &mut app.background.awaited;
+        let end = std::time::Instant::now() + limit;
+        awaited.retain(|lookup| runs(lookup, end));
+        for lookup in awaited.iter() {
+            lookup.stop.cancel();
+        }
+        #[cfg(any(test, feature = "testing"))]
+        if awaited.iter().any(|lookup| !lookup.stop.is_cancelled())
+            && let Some(waiting) = ON_WAIT.with_borrow_mut(Option::take)
+        {
+            waiting();
+        }
+        let end = std::time::Instant::now() + WRITE_WAIT;
+        for lookup in awaited.iter().filter(|lookup| !lookup.stop.is_cancelled()) {
+            let _ = runs(lookup, end);
+        }
+        // Work that was stopped changed nothing, so its result scans no fonts.
+        awaited.retain(|lookup| lookup.stop.is_cancelled());
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (app, limit);
+}
+
+/// Applies the result of all work started with [`look_up_to_the_end`], waiting for what still runs.
+#[cfg(not(target_arch = "wasm32"))]
+fn wait_awaited(app: &mut VectorcraftApp) {
+    while !app.background.awaited.is_empty() {
+        app.background.awaited.remove(0).wait(app);
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
 thread_local! {
-    /// Runs once with the lane locked, immediately before [`Lane::wait_for`] first blocks.
+    /// Runs once with the lane locked, immediately before [`Lane::wait_for`] first blocks, or before
+    /// [`wait_awaited_within`] waits for work that writes already.
     /// The hook can signal a held job to proceed.
-    pub(crate) static ON_WAIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    pub static ON_WAIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Apply the jobs' results as they arrive (in the order the jobs were started) until `ready` holds
@@ -950,6 +1223,8 @@ pub(crate) fn show_print_failure(app: &mut VectorcraftApp, show: impl FnOnce(&mu
 /// the callback can report a new line with the refusal in its notes. A failure without a new line
 /// goes in the refusal's notes.
 fn apply(app: &mut VectorcraftApp, job: Job, r: Result<Value, String>) {
+    // The line an export sets in place of Cancel Export's is replaced by the next export it reached.
+    let cancel_line = job.kind == Kind::Export && job.cancelled() && app.background.export_cancel_line == Some(app.ui.status_sets);
     let Job { label, sets, line, failure_note_at, then, .. } = job;
     let shown = status_unchanged(app, sets, &line);
     let before = app.ui.status_sets;
@@ -958,6 +1233,9 @@ fn apply(app: &mut VectorcraftApp, job: Job, r: Result<Value, String>) {
     let previous = std::mem::replace(&mut app.background.displaced_status, displaced);
     let result = then(app, r);
     app.background.displaced_status = previous;
+    if cancel_line {
+        app.background.export_cancel_line = Some(app.ui.status_sets);
+    }
 
     let Some((_, refusal)) = refusal else {
         if let Err(e) = result
@@ -975,6 +1253,11 @@ fn apply(app: &mut VectorcraftApp, job: Job, r: Result<Value, String>) {
     } else {
         return;
     };
+    add_note(app, note);
+}
+
+/// Insert `note` after the current status message and update the indexes of existing notes.
+pub(crate) fn add_note(app: &mut VectorcraftApp, note: String) {
     let status = app.ui.status.clone();
     let mut notes = app
         .ui
@@ -1026,7 +1309,13 @@ pub(crate) fn shown(app: &VectorcraftApp) -> Option<export_progress::Shown> {
                 (Some(share), None)
             } else if total > 1 {
                 // One step says nothing a spinner doesn't: the bar would sit at 0 % until the file is written.
-                let step = if progress.counts_files() { tl!("File {n} of {total}") } else { tl!("Artboard {n} of {total}") };
+                let step = if progress.counts_assets() {
+                    tl!("Asset {n} of {total}")
+                } else if progress.counts_files() {
+                    tl!("File {n} of {total}")
+                } else {
+                    tl!("Artboard {n} of {total}")
+                };
                 let counts = crate::i18n::fmt(step, &[("n", &(done + 1).min(total).to_string()), ("total", &total.to_string())]);
                 (Some(share), Some(counts.to_string()))
             } else {
@@ -1042,7 +1331,7 @@ pub(crate) fn shown(app: &VectorcraftApp) -> Option<export_progress::Shown> {
         }
     };
     Some(export_progress::Shown {
-        title: format!("{}…", crate::i18n::msg(&first.label)),
+        title: format!("{}…", crate::i18n::msg_job(&first.label)),
         step: tl!("Encoding and writing the file…").to_string(),
         fraction,
         counts,

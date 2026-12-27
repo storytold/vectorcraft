@@ -419,7 +419,7 @@ fn inflate_lighting_has_no_polygon_steps_and_stays_vector_after_expansion() {
         for x in (110..290).step_by(9) {
             let a = live.pixel(x, y);
             let b = roundtrip.pixel(x, y);
-            assert!(a.into_iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 6), "batched SVG ({x},{y}): {a:?} vs {b:?}");
+            assert!((0..4).all(|c| a[c].abs_diff(b[c]) <= 6), "batched SVG ({x},{y}): {a:?} vs {b:?}");
         }
     }
     let before = doc(&s).clone();
@@ -445,7 +445,7 @@ fn inflate_lighting_has_no_polygon_steps_and_stays_vector_after_expansion() {
         for x in (155..245).step_by(9) {
             let a = live.pixel(x, y);
             let b = roundtrip.pixel(x, y);
-            assert!(a.into_iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 6), "SVG ({x},{y}): {a:?} vs {b:?}");
+            assert!((0..4).all(|c| a[c].abs_diff(b[c]) <= 6), "SVG ({x},{y}): {a:?} vs {b:?}");
         }
     }
     let before = doc(&s).clone();

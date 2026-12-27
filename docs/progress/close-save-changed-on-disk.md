@@ -1,0 +1,1 @@
+Save in the Save Changes question of Close, Close All and Quit asks before it writes over a file that another app changed since the document was opened or last saved, as File › Save does. Cancel leaves that file as it is and the document open. The Image Trace panel opens tall enough to show the heading of its Advanced section.

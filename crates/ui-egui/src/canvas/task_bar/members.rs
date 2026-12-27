@@ -11,7 +11,7 @@ use craft::ui::contract::{Bind, Gap, MemoKey, MemoProps, MemoView, Outbox, Popup
 use craft::ui::display::Text;
 use craft::ui::layout_components::Row;
 use craft::ui::popover::Popover;
-use craft::ui::primitives::IconSpec;
+use craft::ui::primitives::{IconSpec, MixedMark};
 use craft::ui::runtime::env::Env;
 use craft::ui::style::UiTokens;
 use egui::Ui;
@@ -105,10 +105,13 @@ impl MemoProps for Live {
 fn type_shown(app: &mut VectorcraftApp, ctx: &egui::Context) -> Option<u64> {
     let style = character::font_field_style(app)?;
     let hold = font_menu::hold(app);
+    // A document in a window of its own shows its bar there.
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::font_library::follow_menu(app, ctx);
     let fonts = (
         (style.font_family, style.font_style),
         focus_off_canvas(app, ctx).then(|| font_menu::sample_text(app)),
-        (hold.settings, hold.filters, hold.document, hold.recently_added),
+        (hold.settings, hold.filters, hold.document, hold.recently_added, hold.library),
         app.session.prefs.font_preview,
         vectorcraft_text::layout_inputs(),
     );
@@ -276,6 +279,7 @@ fn row(p: &mut MembersProps<'_>, ui: &mut Ui) -> bool {
                 let chip = PaintChip::new(chip.label(offer.shape.is_some()), Bind::given(value), Srgba::BLACK)
                     .popover(false)
                     .ring(stroke)
+                    .mixed_mark(MixedMark::Question)
                     .chip_size(PaintChipSize::Compact)
                     .selected(app.session.fill_active != stroke)
                     .show(ui);

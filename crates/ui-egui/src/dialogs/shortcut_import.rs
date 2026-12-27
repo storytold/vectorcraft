@@ -121,7 +121,12 @@ pub(crate) fn foreign_set(read: &Value) -> (ForeignSet, ImportOptions) {
             if target.starts_with("tool:") {
                 entry = entry.tool();
             }
-            remembered.insert(entry.remember_key(), (!target.is_empty()).then(|| crate::keymap::command_of(target)));
+            // An answer saved with the Type tool's copy of a command, which the editor does not list, is that command.
+            let answer = (!target.is_empty()).then(|| {
+                let command = crate::keymap::command_of(target);
+                crate::type_editing::copied_command(&command).map_or(command, crate::keymap::command_of)
+            });
+            remembered.insert(entry.remember_key(), answer);
         }
         entries.push(entry);
     }

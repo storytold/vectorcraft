@@ -3,6 +3,10 @@
 //! and the order of its sets; the commands keep action names unique ([`model::action_name_taken`]).
 
 use std::collections::BTreeSet;
+pub(crate) use vectorcraft_ui_dialogs::panels::actions::edits::select_object_params;
+pub use vectorcraft_ui_dialogs::panels::actions::edits::{
+    ACTION_OPTIONS, INSERT_MENU_ITEM, INSERT_SELECT_OBJECT, INSERT_STOP, NEW_ACTION, SELECT_OBJECT_STEP,
+};
 
 use craft::automation::actions::{Action, ActionColor, ActionListError, ActionStep};
 use craft::automation::ui::actions::{ActionSelection, ActionsWords, LibraryPrompt};
@@ -40,24 +44,12 @@ type Place = (usize, usize, Option<usize>);
 pub const INCLUDE_STEPS: &str = "ui.action.stepsIncluded";
 /// The command that renames an action ([`rename_action`]).
 pub const RENAME_ACTION: &str = "ui.action.rename";
-/// The command that makes an action and records into it ([`new_action`]).
-pub const NEW_ACTION: &str = "ui.action.new";
-/// The command that changes an action's name, function key and color ([`action_options`]).
-pub const ACTION_OPTIONS: &str = "ui.action.options";
 /// The command behind the panel menu's Button Mode ([`button_mode`]).
 pub const BUTTON_MODE: &str = "ui.action.buttonMode";
-/// The command that inserts a stop ([`insert_stop`]).
-pub const INSERT_STOP: &str = "ui.action.insertStop";
-/// The command that inserts a menu item's command as a step ([`insert_menu_item`]).
-pub const INSERT_MENU_ITEM: &str = "ui.action.insertMenuItem";
 /// The command that inserts a Select Path step ([`insert_select_path`]).
 pub const INSERT_SELECT_PATH: &str = "ui.action.insertSelectPath";
 /// The command id of a Select Path step, with {id, fingerprint} as its params.
 pub const SELECT_PATH_STEP: &str = "select.storedPath";
-/// The command a Select Object step runs, with {note, caseSensitive, wholeWord} as its params.
-pub const SELECT_OBJECT_STEP: &str = "select.byNote";
-/// The command that inserts a Select Object step ([`insert_select_object`]).
-pub const INSERT_SELECT_OBJECT: &str = "ui.action.insertSelectObject";
 /// The command that deletes one step of an action ([`delete_step`]).
 pub const DELETE_STEP: &str = "ui.action.deleteStep";
 /// The command that moves one step of an action ([`move_step`]).
@@ -71,15 +63,12 @@ pub const RESET: &str = "ui.actionSet.reset";
 /// The command that deletes every action set in the panel ([`clear`]).
 pub const CLEAR: &str = "ui.actionSet.clear";
 
-/// The longest note a Select Object step searches for, in bytes, as `select.byNote` takes it.
-const MAX_SELECT_NOTE: usize = 1024;
-
 fn index(p: &Value, key: &str) -> Option<usize> {
     p.get(key).and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok())
 }
 
 /// The refusal text of a list edit; a taken name has the command surface's own words.
-fn list_error(e: ActionListError) -> String {
+pub(super) fn list_error(e: ActionListError) -> String {
     match e {
         ActionListError::NameTaken(_) => "an action with this name already exists".into(),
         e => e.to_string(),
@@ -252,6 +241,44 @@ pub(super) fn follow_step_dialogs(app: &VectorcraftApp, set: usize, action: usiz
     });
 }
 
+/// The steps that a command's `{set, action?, step?}` params name: every step of a set, every step of one action, or one
+/// step.
+pub(super) struct StepTargets {
+    pub(super) set: usize,
+    /// The set's name.
+    pub(super) name: String,
+    /// The index of the action in its set.
+    pub(super) action: Option<usize>,
+    pub(super) step: Option<usize>,
+    /// The list indexes of the actions the steps are in.
+    pub(super) targets: Vec<usize>,
+}
+
+impl StepTargets {
+    /// An error for an index past the last set, action or step, one that is not a whole number, and `step` without
+    /// `action`.
+    pub(super) fn of(app: &VectorcraftApp, p: &Value) -> Result<Self, String> {
+        let set = index(p, "set").ok_or("no such action set")?;
+        let action = if p.get("action").is_some() { Some(index(p, "action").ok_or("no such action")?) } else { None };
+        let step = if p.get("step").is_some() { Some(index(p, "step").ok_or("no such action step")?) } else { None };
+        if step.is_some() && action.is_none() {
+            return Err("no such action step".into());
+        }
+        let name = set_named(app, set)?;
+        let members = model::members(&app.ui.actions, &name);
+        let targets = match action {
+            None => members,
+            Some(at) => vec![*members.get(at).ok_or("no such action")?],
+        };
+        if let Some(step) = step
+            && targets.first().is_none_or(|&flat| step >= app.ui.actions.step_count(flat))
+        {
+            return Err("no such action step".into());
+        }
+        Ok(Self { set, name, action, step, targets })
+    }
+}
+
 /// `{set, action?, step?, included, others?}` includes or excludes all steps of a set, all steps
 /// of one action, or one step. With `step` and `others: true`, leaves that step as it was and
 /// applies `included` to the other steps of its action. Invalid indexes change nothing. So does an
@@ -259,27 +286,14 @@ pub(super) fn follow_step_dialogs(app: &VectorcraftApp, set: usize, action: usiz
 /// Actions… reads, counting the steps that the recording in progress adds to the set; it is an
 /// error. A change that leaves the file as large or makes it smaller is never refused.
 pub fn include_steps(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
-    let set = index(p, "set").ok_or("no such action set")?;
     let included = p.get("included").and_then(Value::as_bool).ok_or("included must be true or false")?;
     let others = match p.get("others") {
         None => false,
         Some(Value::Bool(value)) => *value,
         _ => return Err("others must be true or false".into()),
     };
-    let action = if p.get("action").is_some() { Some(index(p, "action").ok_or("no such action")?) } else { None };
-    let step = if p.get("step").is_some() { Some(index(p, "step").ok_or("no such action step")?) } else { None };
-    if (step.is_some() && action.is_none()) || (others && step.is_none()) {
-        return Err("no such action step".into());
-    }
-    let name = set_named(app, set)?;
-    let members = model::members(&app.ui.actions, &name);
-    let targets: Vec<usize> = match action {
-        None => members.clone(),
-        Some(at) => vec![*members.get(at).ok_or("no such action")?],
-    };
-    if let (Some(&flat), Some(si)) = (targets.first().filter(|_| action.is_some()), step)
-        && si >= app.ui.actions.step_count(flat)
-    {
+    let StepTargets { set, name, action, step, targets } = StepTargets::of(app, p)?;
+    if others && step.is_none() {
         return Err("no such action step".into());
     }
     // The exclusions each action gets, worked out before any of them changes.
@@ -499,7 +513,7 @@ pub fn insert_stop(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String>
 /// an Object › Repeat › Release step holds `selectShapesOnly` as General › Repeat › Select Only
 /// the Shapes When Releasing a Repeater sets it then, and a Convert to Artboards step holds `offset` as
 /// General › Artboards › Convert to Artboards Offset sets it then. The step keeps these values for playback.
-/// A View menu item that the app runs itself
+/// A View or Window menu item that the app runs itself
 /// ([`crate::menus::plays_in_app`]) plays on its own, with no undo step. The place is as
 /// [`insert_stop`] takes it, and the step is selected as a stop is. A command and params that no such
 /// item has, a param of another type, params that are not an object, or a place [`insert_stop`]
@@ -563,33 +577,6 @@ pub fn insert_select_path(app: &mut VectorcraftApp, p: &Value) -> Result<Value, 
     let st = app.session.active().ok_or("no document open")?;
     let params = vectorcraft_engine::stored_path_step(st)?;
     insert(app, p, ActionStep::new(SELECT_PATH_STEP, params))
-}
-
-/// The note, Case Sensitive and Whole Word in a Select Object step's params, the note without its
-/// leading and trailing spaces. Case Sensitive and Whole Word may be left out. No note, an empty
-/// note or one longer than 1,024 bytes, a value of another type, or params that are not an object
-/// is an error.
-pub(crate) fn select_object_params(p: &Value) -> Result<(String, bool, bool), String> {
-    if !p.is_object() {
-        return Err("`params` must be an object".into());
-    }
-    let key = "note";
-    let note = match p.get(key) {
-        None | Some(Value::Null) => "",
-        Some(v) => v.as_str().ok_or_else(|| format!("`{key}` must be a string"))?,
-    }
-    .trim();
-    if note.is_empty() {
-        return Err("the note is empty".into());
-    }
-    if note.len() > MAX_SELECT_NOTE {
-        return Err("the note is longer than 1,024 bytes".into());
-    }
-    let flag = |key: &str| match p.get(key) {
-        None | Some(Value::Null) => Ok(false),
-        Some(v) => v.as_bool().ok_or_else(|| format!("`{key}` must be true or false")),
-    };
-    Ok((note.to_string(), flag("caseSensitive")?, flag("wholeWord")?))
 }
 
 /// `ui.action.insertSelectObject {set?, action?, step?, note, caseSensitive?, wholeWord?}`: inserts

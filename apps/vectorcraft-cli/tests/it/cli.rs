@@ -260,7 +260,7 @@ fn run_refuses_malformed_commands_naming_the_step() {
         let path = tmp(name);
         std::fs::write(&path, text).unwrap();
         let (e, printed) = fails(&["run", "--cmd", "file.new", "--commands", path.to_str().unwrap()]);
-        assert!(wanted.iter().all(|w| e.contains(w)), "{name}: {e}");
+        assert!(!wanted.is_empty() && wanted.iter().all(|w| e.contains(w)), "{name}: {e}");
         assert_eq!(printed, 0, "{name}: nothing runs");
     };
     bad("number.json", b"[1]", &["step 1 (entry 1)", "must be an object"]);
@@ -884,7 +884,9 @@ fn runs_without_preferences_remember_nothing() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(!config.exists(), "nothing written");
     let r = run_in(&config, &[("pdf.preset.list", json!({}))]);
-    assert!(r[0]["presets"].as_array().unwrap().iter().all(|p| p["builtIn"] == true));
+    let presets = r[0]["presets"].as_array().unwrap();
+    assert!(!presets.is_empty(), "the built-in presets");
+    assert!(presets.iter().all(|p| p["builtIn"] == true));
 }
 
 /// Plain `mcp` takes `--when-closed` for the open window only, and `--connect` still works for one

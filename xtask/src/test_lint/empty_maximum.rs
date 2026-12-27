@@ -142,7 +142,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
 }
 
 /// The parts of a condition that `&&` joins, or none when a `||` does.
-fn parts(m: &[u8], (from, to): Span) -> Vec<Span> {
+pub(super) fn parts(m: &[u8], (from, to): Span) -> Vec<Span> {
     let text = String::from_utf8_lossy(&m[from..to]);
     // Text outside ASCII is only in names, and a lossy copy of it could move the offsets.
     if text.len() != to - from || !top_level_at(&text, "||").is_empty() {
@@ -274,19 +274,19 @@ fn is_chain(m: &[u8], (from, to): Span) -> bool {
 }
 
 /// The end of the call whose name starts at `at`.
-fn call_end(m: &[u8], at: usize) -> Option<usize> {
+pub(super) fn call_end(m: &[u8], at: usize) -> Option<usize> {
     let name = m[at..].iter().take_while(|&&c| is_ident(c)).count();
     let open = skip_turbofish(m, skip_ws(m, at + name));
     matching(m, open).filter(|_| m[open] == b'(').map(|close| close + 1)
 }
 
 /// The name that the expression is.
-fn plain(m: &[u8], (from, to): Span) -> Option<&str> {
+pub(super) fn plain(m: &[u8], (from, to): Span) -> Option<&str> {
     std::str::from_utf8(&m[from..to]).ok().filter(|name| name.bytes().all(is_ident) && !name.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 /// The last expression of a function or a closure, after its statements.
-fn last_value(m: &[u8], own: &Callable) -> Option<Span> {
+pub(super) fn last_value(m: &[u8], own: &Callable) -> Option<Span> {
     let (open, close) = own.body;
     value_in(m, (if own.scope.is_some() { closure_body_start(m, open, close + 1) } else { open }, close + 1))
 }

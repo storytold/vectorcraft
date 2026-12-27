@@ -888,7 +888,7 @@ fn swap_marks(text: &str, decimal: char) -> String {
 }
 
 /// The box among `overlays`: its cells.
-fn cells(overlays: &[Overlay]) -> Option<&[ValueCell]> {
+pub(crate) fn cells(overlays: &[Overlay]) -> Option<&[ValueCell]> {
     overlays.iter().find_map(|o| match o {
         Overlay::ValueBox { cells, .. } => Some(cells.as_slice()),
         _ => None,

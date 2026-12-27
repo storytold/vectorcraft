@@ -1,8 +1,8 @@
 use proptest::prelude::*;
 
 use crate::{
-    BinaryOp, Binding, Expr, ExprId, ForInTarget, FunctionKind, Options, Program, PropertyValue, Stmt, StmtId, SyntaxError, TOO_DEEP, TokenKind,
-    VarDecl, parse, tokenize,
+    BinaryOp, Binding, DirectiveName, Expr, ExprId, ForInTarget, FunctionKind, Options, Program, PropertyValue, Stmt, StmtId, SyntaxError, TOO_DEEP,
+    TokenKind, VarDecl, parse, tokenize,
 };
 
 /// The name a declaration binds; a pattern fails the test.
@@ -532,6 +532,17 @@ fn no_pattern_syntax_or_white_space_character_is_an_identifier_character() {
 }
 
 #[test]
+fn an_identifier_name_follows_the_identifier_characters() {
+    for name in ["library", "$lib", "_", "a9", "cafe\u{301}", "\u{939}\u{93F}\u{928}\u{94D}\u{926}\u{940}"] {
+        assert!(crate::is_identifier_name(name), "{name}");
+        assert!(parse(&format!("var {name};"), &Options::default()).is_ok(), "{name}");
+    }
+    for name in ["", "9a", "a b", "a.b", "a-b", "a\u{BD}", "\u{301}a", "\"a\""] {
+        assert!(!crate::is_identifier_name(name), "{name}");
+    }
+}
+
+#[test]
 fn identifier_characters_are_unicode_17_id_start_and_id_continue() {
     use crate::chars::{is_id_part, is_id_start};
     use unicode_properties::{GeneralCategory as G, UnicodeGeneralCategory};
@@ -727,6 +738,14 @@ fn a_hash_away_from_the_start_of_a_line_is_an_error() {
     assert!(parse("/* c */ #include x", &with_preprocessor()).is_err());
     // A comment naming no directive stays a comment.
     assert!(parse("//@other\n", &with_preprocessor()).unwrap().directives.is_empty());
+    assert!(parse("//@engines\n", &with_preprocessor()).unwrap().directives.is_empty());
+}
+
+#[test]
+fn the_engine_line_is_a_known_directive_in_both_forms() {
+    let p = parse("#engine library\n//@engine \"$lib\"\n", &with_preprocessor()).unwrap();
+    let read: Vec<(Option<DirectiveName>, &str, &str)> = p.directives.iter().map(|d| (d.known, d.form, d.value.as_str())).collect();
+    assert_eq!(read, [(Some(DirectiveName::Engine), "#", "library"), (Some(DirectiveName::Engine), "//@", "\"$lib\"")]);
 }
 
 #[test]
@@ -941,6 +960,7 @@ pub(crate) const FRAGMENTS: &[&str] = &[
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
+    // test-lint: allow no-assertion a fuzz test: any text may parse or not; it only must not panic
     #[test]
     fn arbitrary_text_never_panics(src in ".{0,200}") {
         let _ = parse(&src, &Options::default());
@@ -962,6 +982,7 @@ proptest! {
         }
     }
 
+    // test-lint: allow no-assertion a fuzz test: any UTF-16 may parse or not; it only must not panic
     #[test]
     fn arbitrary_utf16_never_panics(units in proptest::collection::vec(any::<u16>(), 0..120)) {
         let _ = crate::parse_utf16(&units, &Options::default());

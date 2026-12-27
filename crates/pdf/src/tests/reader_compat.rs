@@ -1,7 +1,7 @@
 //! Current-main import contracts across the shared reader's older Device API.
 
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Document, NodeKind};
+use vectorcraft_doc::{AppearanceItem, Document, NodeKind};
 
 use crate::{ImportOptions, TextAs, import_with_report};
 
@@ -125,27 +125,33 @@ pub(crate) fn text_order_contract() {
     let mut texts = vec![];
     live.walk(|node| {
         if let NodeKind::Text(text) = &node.kind {
-            texts.push((node.opacity, text.plain_text(), text.first_style().clone()));
+            texts.push((node.opacity, text.plain_text(), node.appearance.items.clone()));
         }
     });
-    assert_eq!(texts.len(), 2, "the filled and stroked AB runs retain separate alpha: {texts:?}");
-    assert_eq!((texts[0].0, texts[0].1.as_str()), (64.0 / 255.0, "AB"));
-    assert_eq!((texts[1].0, texts[1].1.as_str()), (191.0 / 255.0, "AB"));
-    assert!(texts[0].2.stroke.is_none() && !texts[0].2.fill.is_none());
-    assert!(texts[1].2.fill.is_none() && !texts[1].2.stroke.is_none());
+    assert_eq!(texts.len(), 1, "the filled and stroked AB is one type object: {texts:?}");
+    assert_eq!((texts[0].0, texts[0].1.as_str()), (1.0, "AB"));
+    let [AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke)] = texts[0].2.as_slice() else { panic!("a fill under a stroke: {texts:?}") };
+    assert_eq!((fill.opacity, stroke.opacity), (64.0 / 255.0, 191.0 / 255.0), "the fill and the stroke retain separate alpha");
 
     let outlined = text_document(2, false, TextAs::Outlines);
     let mut paints = vec![];
+    // The fill and the stroke are one element, in a knockout group: their opacities are those of
+    // its paths.
+    let mut knockouts = vec![];
     outlined.walk(|node| {
+        if node.knockout == vectorcraft_doc::Knockout::On {
+            knockouts.push((node.opacity, node.children().map_or(0, |c| c.len())));
+        }
         if matches!(node.kind, NodeKind::Path { clipping: false, .. }) {
             if let Some(fill) = node.appearance.fill() {
-                paints.push(('F', fill.opacity, fill.paint.clone()));
+                paints.push(('F', node.opacity * fill.opacity, fill.paint.clone()));
             }
             if let Some(stroke) = node.appearance.stroke() {
-                paints.push(('S', stroke.opacity, stroke.paint.clone()));
+                paints.push(('S', node.opacity * stroke.opacity, stroke.paint.clone()));
             }
         }
     });
+    assert_eq!(knockouts, [(1.0, 2)], "one group, of the fill and the stroke");
     assert_eq!(paints.len(), 3, "one whole-run fill, one whole-run stroke, then the green rectangle");
     assert_eq!((paints[0].0, paints[0].1), ('F', 64.0 / 255.0));
     assert_eq!((paints[1].0, paints[1].1), ('S', 191.0 / 255.0));
