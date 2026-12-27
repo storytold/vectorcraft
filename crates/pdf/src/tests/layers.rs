@@ -649,6 +649,26 @@ fn a_layers_form_bounds_what_the_layer_shows_on_the_page() {
     }
 }
 
+/// A drop shadow falls outside the path that casts it: the box takes in the shadow and its blur.
+#[test]
+fn a_layers_form_takes_in_a_drop_shadow() {
+    let mut d = Document::new(200.0, 100.0);
+    d.layers.clear();
+    let mut art = rect(&mut d, 10.0, RED);
+    let params = json!({"mode": "normal", "opacity": 100.0, "x": 30.0, "y": 20.0, "blur": 6.0});
+    art.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
+    let layer = layer_of(&mut d, "Art", vec![art]);
+    d.layers.push(layer.into());
+
+    let bytes = with_layers(&d);
+    let text = String::from_utf8_lossy(&bytes);
+    let bbox: Vec<f64> = only_layer_form(&text).0.split_ascii_whitespace().map(|v| v.parse().unwrap()).collect();
+    let [x0, y0, x1, y1] = bbox[..] else { panic!("layer box: {bbox:?}") };
+    // The path is at 10 60 40 90 and its shadow at 40 40 70 70, with half of the blur round it.
+    assert!(x0 <= 10.0 && y0 <= 37.0 && x1 >= 73.0 && y1 >= 90.0, "{bbox:?}");
+    assert!(x1 < 200.0 && y0 > 0.0, "smaller than the page: {bbox:?}");
+}
+
 /// A hidden sublayer is written, and can be shown: the box of its layer's form takes in its art too.
 #[test]
 fn a_layers_form_takes_in_its_hidden_sublayers() {
