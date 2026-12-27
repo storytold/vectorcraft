@@ -2791,8 +2791,9 @@ fn an_image_of_type_in_a_symbol_counts_the_images_around_its_instance() {
         let mut d = in_symbol(&typed);
         first_mut(&mut d).appearance.effects = (0..images).flat_map(|_| around()).map(effect).collect();
         let r = draw(&d, 1.0, 100);
-        // A corner of the box of the turned letter, which only the upright image covers.
-        let corner = Point::new(b.x0 + f64::from(images) + 2.0, b.y0 + 2.0);
+        // The bottom left corner of the box of the turned letter, which only the upright image covers. The
+        // turned image reaches past the letter and covers the top left one.
+        let corner = Point::new(b.x0 + f64::from(images) + 2.0, b.y1 - 2.0);
         assert!(r.pixels.chunks(4).any(|p| p[3] == 255 && p[0] > p[1]), "{images} images around: the red letter is drawn");
         assert_eq!(pixel(&r, corner.x as usize, corner.y as usize)[3], if upright { 255 } else { 0 }, "{images} images around");
     }

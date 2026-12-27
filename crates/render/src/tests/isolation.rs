@@ -298,9 +298,10 @@ fn a_group_around_symbols_that_hold_each_other_is_drawn() {
     assert!(drawn[3] == 255 && rgb(drawn).iter().zip(once).filter(|(got, most)| **got <= most + 2).count() == 3, "{drawn:?}, at most {once:?}");
 }
 
-/// A 100 × 100 file placed in place under `key`, read as `art`.
-fn placed_as(d: &mut Document, key: &str, file: Document, art: Node) -> Node {
+/// A 100 × 100 file placed in place under `key`, read as `art`. A read file holds no layers of its own.
+fn placed_as(d: &mut Document, key: &str, mut file: Document, art: Node) -> Node {
     use vectorcraft_doc::{ImageBlob, LinkInfo, PlacedDocument, placed_document};
+    file.layers.clear();
     let p = PlacedDocument {
         link: LinkInfo::new("/art/card.vectorcraft"),
         key: key.into(),
@@ -646,10 +647,14 @@ fn an_instance_masked_by_its_own_symbol_shows_through_the_mask() {
     use vectorcraft_doc::live::EnvelopeKind;
     for what in ["plain", "blurred", "roughened", "envelope"] {
         let d = doc(|d| {
-            let art = rect(d, Rect::new(20.0, 20.0, 80.0, 80.0), [1.0; 3]);
+            // The art fills the 20 × 20 square that an envelope measures an instance by, and the instance
+            // shows it from 20 to 80.
+            let art = rect(d, Rect::new(-10.0, -10.0, 10.0, 10.0), [1.0; 3]);
             let mut n = instance_of(d, "Mark", art);
+            let shown = |x: f64| NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::translate((x, 50.0)) * Affine::scale(3.0) };
+            n.kind = shown(50.0);
             // The mask shows the art from x 50 on.
-            let over = NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::translate((30.0, 0.0)) };
+            let over = shown(80.0);
             n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(Node::new(d.alloc_id(), over), true)));
             let effect = match what {
                 "blurred" => Some(("blur.gaussian", serde_json::json!({"radius": 1}))),
