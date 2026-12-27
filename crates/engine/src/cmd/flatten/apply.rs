@@ -6700,7 +6700,7 @@ mod tests {
         };
         let mut doc = Document::new(300.0, 300.0);
         doc.images.insert("flatten-clip-frame-small-art".into(), vectorcraft_doc::ImageBlob::new("application/json", vec![]));
-        doc.symbols.push(Symbol { name: "Far".into(), art: Arc::new(square(20,Rect::new(200.0, 200.0, 250.0, 250.0))), dynamic: false });
+        doc.symbols.push(Symbol { name: "Far".into(), art: Arc::new(square(20, Rect::new(200.0, 200.0, 250.0, 250.0))), dynamic: false });
         let instance = Node::new(NodeId(904), NodeKind::SymbolInstance { symbol: "Far".into(), xf: Affine::IDENTITY });
         let clip = Node::group(NodeId(901), vec![Arc::new(square(902, Rect::new(0.0, 0.0, 10.0, 10.0))), placed(903), Arc::new(instance)]);
         let mut masked = Node::group(NodeId(900), vec![Arc::new(clip), placed(905)]);
