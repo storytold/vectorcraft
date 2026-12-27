@@ -119,7 +119,7 @@ and optional `sizes`: 1 to 12 distinct point sizes from 4 to 288, by default
 headings, captions, code-point labels, and sample glyphs as vector outlines.
 The sample at each size wraps to the page width. The specimen shows the first
 sample line that is not blank at the minimum, default, and maximum of each variation axis and
-at each named weight instance, and includes a grid of every mapped glyph.
+at each named instance, and includes a grid of every mapped glyph.
 The result gives `pages` and `glyphs` along with the file or `dataBase64`, and
 reports the sample point sizes as `sizes`. The axis comparisons use the largest of those sizes up to
 24 pt that fits or the smallest larger size that fits, reported as `comparisonSize`
@@ -145,9 +145,11 @@ The original artwork stays in place.
 
 In **Create Font**, open the **Features** tab and choose **Import Feature File**
 or **Export Feature File** to exchange `.fea` files of up to 2 MiB. The supported
-blocks are `liga`, `salt`, `smcp`, `calt`, `kern`, and `ss01` through `ss20`.
+blocks are `liga`, `salt`, `smcp`, `calt`, `kern`, `vert`, and `ss01` through `ss20`.
 Each block in an import replaces that block's draft rules. A `kern` block also
-clears `features.kerningClasses`. Omitted blocks and other font settings stay
+clears `features.kerningClasses`, and a `vert` block with rules turns on
+`features.verticalWriting`. Export writes a `vert` block only while vertical
+writing is on. Omitted blocks and other font settings stay
 intact. Imported rules use glyphs mapped to artboards, and unsupported rules
 are refused. Export writes production glyph names.
 
@@ -291,6 +293,49 @@ The PNG proof scales each line so that the ascender, the descender and the outli
 SVG stores ascender, descender, cap height, x-height, and space advance.
 Set line gap to zero before exporting SVG.
 
+### Vertical writing
+
+Open **Vertical writing** on the **Spacing** tab and turn on **Add vertical
+metrics to the font** for text that runs from top to bottom. The settings are:
+
+- **Vertical advance** is the default length down the line for characters
+  without metrics of their own. It is 1,000 units at first. A glyph with a
+  horizontal advance of 0 keeps 0 unless it has metrics of its own.
+- **Vertical origin** is the height above the baseline where each glyph
+  starts. Without it, a glyph starts at the top of its artboard.
+- **Vertical line gap** is the space between two vertical lines.
+- **Vertical space advance** gives the space an advance of its own.
+- **Vertical forms** are rules such as `。=︒`. In vertical lines, the font
+  shows the glyph of the second character in place of the first.
+- **Set vertical metrics** gives one character its own advance and top
+  bearing, the distance from the origin down to the top of its outline. The
+  bearing is negative when the outline starts above the origin.
+
+Turn on **Preview vertical lines** to set the preview and the PNG proof from
+top to bottom, with the lines from right to left and every letter upright.
+The PNG proof is then a square of 840 pixels. The spacing proof, the PDF
+specimen and the web font package keep horizontal lines.
+
+Automation uses `features.verticalWriting` with `enabled`, `advance` from 1 to
+16,000, `origin` from -16,000 to 16,000 or null, `lineGap` from -999 to 16,000,
+`spaceAdvance` from 0 to 16,000 or null, `substitutes`, `preview`, and
+`glyphMetrics`, which maps characters to
+`{"advance": 1200, "topBearing": 40}`. The space uses `spaceAdvance` when set
+and `advance` otherwise. An advance in `glyphMetrics` is from 0 to 16,000
+and a bearing from -16,000 to 16,000. While `enabled` is false, the font has
+no vertical metrics and no vertical forms, and the other values stay saved.
+
+TTF, OTF, WOFF and WOFF2 store the metrics in `vhea` and `vmtx` and the forms
+in the `vert` feature. OTF also has a `VORG` table. The horizontal metrics do
+not change. A variable font has the same vertical advance and origin at every
+place on its axes. UFOZ stores the glyph heights, the origins and the line
+gap. SVG stores the advances and the origins. Set the vertical line gap to
+zero before exporting SVG. SVG and UFOZ exports refuse vertical forms.
+
+Vertical type in a document uses an advance above 100 and below 4,000
+units and an origin less than 4,000 units from the baseline. Otherwise, the
+glyph uses the same cell as type without vertical metrics.
+
 Open **Glyph coverage** on the **Glyphs** tab to search by character or Unicode code point and
 go to its artboard. Enter a set of required characters or leave the field
 empty to check the sample text. When glyphs are mapped by artboard name,
@@ -341,7 +386,8 @@ the glyphs that use that glyph name it, and the other recipes are still built.
 A component list that cannot be read stops every recipe, as it does in export.
 Components use the custom advance of a glyph with custom metrics, and custom
 metrics on a composed glyph are reported on that glyph. A combining mark anchor
-without a matching base anchor is reported on the mark. Composed glyphs whose
+without a matching base anchor on a base glyph, or on a mark that reaches one,
+is reported on the mark. Composed glyphs whose
 components have custom glyph metrics are listed: their masters are not compared
 and their outlines are not checked against TrueType limits. When the audit
 finds nothing else that stops export, it runs export's checks of component
@@ -359,19 +405,22 @@ outline order and leaves the authored artwork unchanged. See the
 [Glyphs Handbook outline compatibility](https://handbook.glyphsapp.com/interpolation/outline-compatibility/).
 `document.auditFontOutlines` accepts optional `sequence`, `baseline`,
 `autoSpace`, `margin`, `masterCharacter`, `masterSource`, and `features` with `weightMasters`,
-`intermediateMasters`, `glyphMetrics`, `components`, `baseAnchors`,
-`markAnchors` and `trueTypeBearings`, and uses the saved settings for omitted
-options. A supplied `features` object replaces the saved features: its omitted
-fields use their defaults, so include the saved fields you want to keep, and
-`features: {}` checks without any. With `autoSpace` on, glyphs with
-`glyphMetrics` keep their custom advance and only their origin is fitted to the
-margin. Their outlines are checked against TrueType limits at their custom
-bearing, whatever the other glyphs report. It returns `issues`, each with
+`intermediateMasters`, `opticalSize`, `locationMasters`, `glyphMetrics`, `components`, `baseAnchors`,
+`markAnchors`, `trueTypeBearings`, `widthAxis` and `slantAxis`, and uses the saved
+settings for omitted options. The audit uses `widthAxis` and `slantAxis` for the
+same whole-font check that export makes. This check runs when no other problem
+stops export. A supplied `features` object replaces the saved features.
+Omitted fields use their defaults, and `features: {}` checks without any.
+With `autoSpace` on, glyphs with `glyphMetrics` keep their custom advance and
+only their origin is fitted to the margin. Their outlines are checked against
+TrueType limits at their custom bearing, whatever the other glyphs report.
+It returns `issues`, each with
 `character`, the zero-based artboard `index`, `message` and `detail`;
 `weightError`, which holds an invalid weight master rule; and `componentError`,
-which holds a component recipe, anchor or glyph metrics error that names no
-mapped glyph. A spacing glyph whose weight master has no advance is reported on
-that glyph, and its other masters and the other glyphs are still compared.
+which holds a component recipe, anchor, glyph metrics or other export check error
+that names no mapped glyph. A spacing glyph whose weight master has no advance
+is reported on that glyph, and its other masters and the other glyphs are still
+compared.
 When `masterCharacter` names the regular glyph of a valid weight master family
 and `weightError` is null, the result also includes `masterCompatibility` with the base character, the source
 characters, and `regular` and `comparison` entries. Each outline entry has a
@@ -663,6 +712,17 @@ metrics for a drawn glyph. Import reads the
 default outlines and metrics of each face. Layout rules, variable axes and
 color layers require separate authoring.
 
+Import turns on vertical writing when a chosen character has vertical metrics.
+They can come from the `vhea` and `vmtx` tables or from vertical line metrics in
+a UFO source. A UFO glyph with `public.verticalOrigin` also has them, even when
+its height is zero. A height alone does not turn it on. The most common advance
+and origin of the chosen characters become those of the font, and every other
+character gets metrics of its own. A character whose horizontal or vertical
+advance is zero does not count toward that advance, which is 1,000 when no
+other character is chosen. Import preserves the line spacing and
+space advance of the first font that supplies vertical metrics for a chosen
+character. Import omits vertical forms and the vertical metrics of named glyphs.
+
 Import also reads UFO 3 sources: a UFOZ archive of up to 32 MiB, or a UFO
 folder. The grid shows the glyphs that have a name and no character in a
 group of their own.
@@ -767,7 +827,11 @@ numeric `scale` (default 1) and `offset` (default 0 font units). Font Studio's
 **Linked glyph metrics** controls apply new links and explicitly update saved
 links from the current artwork and numeric metrics. Use **Save Settings** to
 keep the updated rules and values in the drawing. Linked values keep the
-measured ink width fixed. An update with a missing or undrawn source, a cycle,
+measured ink width fixed. In a font that positions marks, a combining
+mark with a link of only one side keeps an advance of 0, and its other side
+changes. When that link follows the mark's own other side, the update keeps the
+other side and calculates the advance from the link. An update with an advance
+other than 0 for such a mark, a missing or undrawn source, any other cycle,
 an inconsistent set of three links or an out-of-range result leaves the previous
 metrics and rules intact. Removing a link keeps its last numeric values. Resetting
 custom metrics for its target also removes that target's links. Export uses the
@@ -833,6 +897,29 @@ font-unit values across all axis positions. Export these fonts as TTF, OTF,
 WOFF or WOFF2. The `features` object accepts `widthAxis`, `slantAxis`,
 `previewWidth` and `previewSlant`.
 
+Open **Optical size** on the **Style** tab to add drawings for other point
+sizes. `features.opticalSize` is the size of the regular drawings, from 1 to
+1,000 points, 12 by default. `features.locationMasters` lists up to 16 weights and
+sizes with their master rules, as in
+`[{"weight":400,"opticalSize":72,"rules":"A=C"},{"weight":900,"opticalSize":72,"rules":"A=D"}]`.
+`weight` runs from 400 to 900 and is 400 when omitted. `opticalSize` must differ
+from the size of the regular drawings. The font gets an optical size axis from
+the smallest to the largest size. A glyph that has a master smaller or larger
+than the regular drawings needs one at weight 400 at that end of the axis. A
+master at another weight needs a heavy master of the glyph in `weightMasters`.
+The changes of a weight and of a size add up where a glyph has no master for
+both, and an export stops with an error if that leaves the glyph no advance.
+Glyphs without optical size masters look the same at every size. The width and
+slant axes adjust the drawings of every size.
+Use `features.locationInstances` for named instances at another size, as in
+`[{"weight":700,"opticalSize":72,"name":"Display Bold"}]`. Their sizes stay within
+the axis, and a font has up to 20 instances together with `weightInstances`.
+An instance at a weight other than 400 needs `weightMasters`.
+An export stops with an error when one glyph has more variations than fonts of
+its format can hold in every application: 32 with TrueType outlines and 64
+with OpenType outlines. The width and slant axes multiply the variations of
+each master.
+
 To package a family in one file, open the drawings of two to four styles, save
 the settings in each one, choose **TTC collection** or **OTC collection** in
 **Export format**.
@@ -894,6 +981,19 @@ combining mark itself, such as U+0301, and assign it a mark anchor. Export the
 positioning with TTF, OTF, WOFF, or WOFF2. A positioned combining mark has
 a zero advance, so custom metrics for it must use an advance of 0. Mark
 positioning cannot be combined with the width or slant axis.
+To stack combining marks, give the lower mark a base anchor as well as its
+mark anchor. With `A=top:300:700,\u{302}=top:40:120` in **Base anchors** and
+`\u{302}=top:40:0,\u{301}=top:40:0` in **Mark anchors**, an acute typed after
+a circumflex attaches to the circumflex. `Ấ=A+\u{302}@anchor+\u{301}@anchor`
+stacks them in the same way: `@anchor` uses the closest earlier combining mark
+that has an anchor for that position, when that mark has a base anchor for it,
+and the first component otherwise. Every combining mark with a mark anchor must
+reach a base glyph, directly or through other marks. A mark that has anchors only for the other
+position does not separate two stacked marks. Recipes keep the order in which
+you enter the components; text can sort marks before they attach, such as a
+dot below before a circumflex. In text, one stack can go from a bottom mark back to a top mark on it up to
+three times. Marks after a fourth time can be drawn at the wrong height.
+Only a combining mark can have both a base anchor and a mark anchor.
 Spacing accent glyphs keep their artboard advances when used as components.
 Anchors move horizontally with their source outlines when automatic margins
 or a custom left bearing move the outline.
@@ -902,7 +1002,8 @@ A spacing glyph must start with a component with a nonzero advance. Save
 Settings checks custom advances inherited through nested component recipes.
 If you assign a weight master to a spacing glyph, the master must have a nonzero advance.
 When the font positions marks, custom metrics for any combining mark, including
-a mark without an anchor, must use an advance of 0. When a glyph or its weight
+a mark without an anchor, must use an advance of 0. A mark with only base
+anchors counts as a base glyph and can have an advance. When a glyph or its weight
 master, or the first component it is composed from, has a custom left bearing, Save Settings skips the horizontal anchor
 comparison, and preview and export compare the anchors after applying the
 bearings.
@@ -921,7 +1022,7 @@ up to 4,096 bytes. Each component recipe can use up to eight parts and
 eight levels of nesting. Use a Unicode escape such as `\u{002B}` for a
 plus glyph. Kerning suggestions calculate component placements for the sample
 and its component sources. Use **Check** to check all placements. When the font positions marks,
-suggestions skip mapped nonspacing marks that are not bases. Manual
+suggestions skip mapped nonspacing marks, except a mark with only base anchors. Manual
 kerning pairs require glyphs outside that mark class.
 SVG and UFOZ can export the combined outlines
 when the font uses no mark positioning.
@@ -980,8 +1081,8 @@ with a ligature or alternate, enter the replacement character in the sample.
 | `ligatures` | `fi=ﬁ,ffi=ﬃ` | The font substitutes a glyph for 2 to 32 characters. Longer matches take priority. Scripts that disable `liga`, including Devanagari and Khmer, use required ligatures (`rlig`). |
 | `alternates` | `A=BC` | The `salt` feature offers B and C as alternate forms of A. |
 | `layers` | `A=B#FF0000+C@gradient` | COLR and CPAL draw B in red and then C with the gradient drawn on its artboard. The A outline is the monochrome fallback. Solid colors also accept `C#0066FF`. |
-| `ligatureCarets` | `ﬁ=150,ﬃ=200+400` | The `GDEF` ligature caret list places the text cursor inside a ligature glyph at these x positions in font units. A ligature of N characters takes N−1 increasing positions between 0 and the glyph's advance. `GDEF` keeps one caret list per glyph, so text that sets the ligature upright in a vertical line reads the same values as heights above the baseline. When saving settings, the glyph supplies its own advance unless it is built from `components`, in which case saving follows the first component of each nested recipe to the last glyph. If the glyph or any first component along that path is an attached mark, saving uses an advance of 0. Otherwise, saving accepts caret positions below 16,000 font units if the glyph supplying the advance is auto-fitted (`autoSpace: true` and no `glyphMetrics` entry for that glyph), and uses that glyph's advance in all other cases. OpenType export checks the final advance. When the font positions combining marks, saving and export reject carets on a glyph the font classes as a combining mark, since shaping gives that glyph no advance. A letter followed by combining marks counts as one character. Carets may be set on a ligature or fraction output, on an alternate of either output, or on a glyph that replaces any of those glyphs through one or more later contextual, small-cap or stylistic-set substitutions. An alternate of a fraction output counts as a source from that fraction: most text applies `salt` before `frac`, but shapers that apply features in stages, such as the Arabic and Indic shapers, apply `frac` first. All source sequences for that glyph must have the same number of characters. A contextual substitution counts as a source whether or not its neighboring glyphs can occur, so a contextual rule whose context never forms can still make the counts conflict. Each feature can be on or off independently. With `frac` on, each fraction input glyph can come from a typed character, an alternate of a typed character, a ligature, or an alternate of a ligature. Ligatures and alternates can each apply to any part of the text. When the fraction output reaches the caret glyph only through an alternate, the fraction input glyphs come from typed characters or ligatures without an alternate step. The source text must fit in one script run. Validation counts every such source text that can reach the glyph, including text that shaping would normalize. Fonts with conflicting source counts may need those ligatures or fractions to map to separate glyphs. Each validation shares a budget of 4,096 candidate source sequences across all fraction rules and caret entries. Reusing a fraction result for the same input and the same allowance for input alternates uses none of that budget. Validation reports “Use fewer overlapping ligatures or alternates when setting carets for fractions.” if it needs to examine another candidate after using the budget. In a variable font each caret follows the glyph's advance proportionally and stays in the same position as slant changes. At each variation peak, export tries the nearest eligible integer rounding first. In regions whose advance delta is zero, export tries an eligible all-zero correction first without using the search budget. It can revisit earlier rounding choices to keep carets at least one font unit apart and one unit inside the glyph advance at every combination of axis breakpoints. Export reports a spacing error if it finds no fit within 4,096 candidate tuple assignments per glyph. |
-| `kerningClasses` | `{"left": [{"name": "A", "glyphs": ["A", "Á"]}], "right": [{"name": "V", "glyphs": ["V", "W"]}], "pairs": [{"left": "A", "right": "V", "amount": -80}]}` | The `GPOS` kerning moves every pair of a character in the left class and one in the right class by the same amount. An entry in `pairs` text replaces the class adjustment of its two characters, also when it is 0. A character can be in one class per side. Each side takes up to 128 classes and 2,048 characters. UFOZ keeps the classes. SVG keeps their adjustments as `hkern` elements, without the class names or the classes that have no adjustment. A `kern` block in an imported feature file clears them, and feature file export refuses them. |
+| `ligatureCarets` | `ﬁ=150,ﬃ=200+400` | The `GDEF` ligature caret list places the text cursor inside a ligature glyph at these x positions in font units. A ligature of N characters takes N−1 increasing positions between 0 and the glyph's advance. `GDEF` keeps one caret list per glyph, so text that sets the ligature upright in a vertical line reads the same values as heights above the baseline. When saving settings, the glyph supplies its own advance unless it is built from `components`, in which case saving follows the first component of each nested recipe to the last glyph. If the glyph or any first component along that path is an attached mark, saving uses an advance of 0. Otherwise, saving accepts caret positions below 16,000 font units if the glyph supplying the advance is auto-fitted (`autoSpace: true` and no `glyphMetrics` entry for that glyph), and uses that glyph's advance in all other cases. OpenType export checks the final advance. When the font positions combining marks, saving and export reject carets on a glyph the font classes as a combining mark, since shaping gives that glyph no advance. A letter followed by combining marks counts as one character. Carets may be set on a ligature or fraction output, on an alternate of either output, or on a glyph that replaces any of those glyphs through one or more later contextual, small-cap, stylistic-set or vertical form substitutions. An alternate of a fraction output counts as a source from that fraction: most text applies `salt` before `frac`, but shapers that apply features in stages, such as the Arabic and Indic shapers, apply `frac` first. All source sequences for that glyph must have the same number of characters. A contextual substitution counts as a source whether or not its neighboring glyphs can occur, so a contextual rule whose context never forms can still make the counts conflict. Each feature can be on or off independently. With `frac` on, each fraction input glyph can come from a typed character, an alternate of a typed character, a ligature, or an alternate of a ligature. Ligatures and alternates can each apply to any part of the text. When the fraction output reaches the caret glyph only through an alternate, the fraction input glyphs come from typed characters or ligatures without an alternate step. The source text must fit in one script run. Validation counts every such source text that can reach the glyph, including text that shaping would normalize. Fonts with conflicting source counts may need those ligatures or fractions to map to separate glyphs. Each validation shares a budget of 4,096 candidate source sequences across all fraction rules and caret entries. Reusing a fraction result for the same input and the same allowance for input alternates uses none of that budget. Validation reports “Use fewer overlapping ligatures or alternates when setting carets for fractions.” if it needs to examine another candidate after using the budget. In a variable font each caret follows the glyph's advance proportionally and stays in the same position as slant changes. At each variation peak, export tries the nearest eligible integer rounding first. In regions whose advance delta is zero, export tries an eligible all-zero correction first without using the search budget. It can revisit earlier rounding choices to keep carets at least one font unit apart and one unit inside the glyph advance at every combination of axis breakpoints. Export reports a spacing error if it finds no fit within 4,096 candidate tuple assignments per glyph. |
+| `kerningClasses` | `{"left": [{"name": "A", "glyphs": ["A", "Á"]}], "right": [{"name": "V", "glyphs": ["V", "W"]}], "pairs": [{"left": "A", "right": "V", "amount": -80}]}` | The `GPOS` kerning moves every pair of a character in the left class and one in the right class by the same amount. An entry in `pairs` text replaces the class adjustment of its two characters, also when it is 0. A character can be in one class per side. Each side takes up to 128 classes and 2,048 characters. UFOZ keeps the classes by name as kerning groups. SVG keeps the adjustments between classes as `hkern` lists of glyphs, without class names or classes that have no adjustment. A `kern` block in an imported feature file clears them, and feature file export refuses them. |
 | `weightMasters` | `A=B,V=W` | The `wght` axis interpolates from the original glyph at 400 to the second drawing at 900. |
 
 For color layers, align the artboards and keep automatic margins off to
@@ -1027,6 +1128,16 @@ For example, `[{"FF0000":[0,128,255]}]` replaces red with blue in the
 first additional palette. Set `previewPalette` to 0 for the original
 palette or to the 1-based position of an additional palette.
 
+Turn on **Add SVG color glyphs to the font** in **Color palettes**, or set
+`features.svgGlyphs` to true, for programs that read OpenType SVG and not
+COLR. TTF, OTF, WOFF and WOFF2 then have an `SVG ` table next to COLR and
+CPAL, with a document for each glyph in `layers`. The glyph's own outline
+stays the monochrome fallback. SVG glyphs show the original palette only and
+keep the opacity of gradient stops. Font export refuses color layers with a
+conic gradient or with variable axes while the setting is on. PNG, PDF and
+CSV proofs take both. A font without color layers gets no `SVG ` table. The
+document of a glyph takes up to 1 MiB and the table up to 32 MiB.
+
 Open **Small caps, fractions and contextual alternates** to author mapped
 glyph replacements. Map `smallCaps` as `a=ᴀ` and set a numbered entry in
 `stylisticSets` to rules such as `A=B`. Set `fractions` to rules such
@@ -1041,8 +1152,12 @@ or `ss01`. Contextual alternates are enabled by default in the proof.
 
 Set `previewWeight` from 400 to 900 and `previewAlternate` from 0 to 32 for the
 editor preview or PNG proof. The defaults are 400 and 0. Zero keeps the
-original glyph. Applications that use the exported font control these
-settings independently.
+original glyph. Set `previewOpticalSize` to a whole number of points from 1 to
+1,000 to show the font at that optical size. Within that range, a size past an
+end of the font's optical size axis shows that end. Without the setting the
+preview uses the size of the regular drawings. Each preview setting applies on
+its own. Applications that use the exported font control these settings
+independently.
 
 ## Missing-link canvas markers
 
