@@ -515,6 +515,31 @@ impl ArtBrush {
             _ => (self.width, self.width),
         }
     }
+
+    /// The base width (%) without pen samples, before applying any active width profile.
+    pub fn unrecorded_width(&self, stroke: &StrokeLayer) -> f64 {
+        if warp::active_profile(stroke).is_some() {
+            return self.width;
+        }
+        let (light, heavy) = self.width_range();
+        (light + heavy) / 2.0
+    }
+
+    /// Does the pen recording of `stroke` change the drawn width? A stroke without one is drawn half
+    /// way between the two widths, and one that follows its width profile doesn't read the recording.
+    pub fn moved_by_recording(&self, stroke: &StrokeLayer) -> bool {
+        let (light, heavy) = self.width_range();
+        let Some(mode) = self.width_mode.filter(|_| warp::active_profile(stroke).is_none()) else { return false };
+        // A round nib as wide as the art moves with the same samples.
+        let nib = Calligraphic {
+            angle: 0.0,
+            roundness: 100.0,
+            size: (light + heavy) / 2.0,
+            variation: [0.0, 0.0, (heavy - light).abs() / 2.0],
+            modes: Some([Variation::Fixed, Variation::Fixed, mode]),
+        };
+        nib.moved_by_recording(stroke)
+    }
 }
 
 impl Default for ArtBrush {

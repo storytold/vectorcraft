@@ -14,6 +14,7 @@
 //! that keeps its brush multiplies the brush's size, and the layers' strokes are written at the canvas's
 //! scale, so such a stroke opens at its size, and one brush serves the layers and the art of symbols.
 
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -31,7 +32,7 @@ use crate::ai_ops;
 use crate::ps;
 
 pub(in crate::ai_editing) const BRUSH_SEEDS: &str = "Calligraphic brushes with random values that have another name in the document than in the file they come from get other random values when the editing data for other apps is opened";
-pub(in crate::ai_editing) const BRUSHES: &str = "Pattern and Bristle brushes, Art brushes that don't run their art from left to right, that overlap or whose width follows the pen, Scatter and Art brushes in Hue Shift, brushes whose art or its opacity masks' art holds an empty path or group or more than paths, compound paths and groups with one solid fill and one plain stroke each, or opacity masks on a compound path's members or more than seven deep in one another's art, brushes whose names hold a slash or repeat an earlier brush's name, brushes that would open with other settings, and brushes past the number or the amount of art one file's brushes can hold are left out of the Brushes panel in the editing data for other apps";
+pub(in crate::ai_editing) const BRUSHES: &str = "Pattern and Bristle brushes, Art brushes that don't run their art from left to right or that overlap, Scatter and Art brushes in Hue Shift, brushes whose art or its opacity masks' art holds an empty path or group or more than paths, compound paths and groups with one solid fill and one plain stroke each, or opacity masks on a compound path's members or more than seven deep in one another's art, brushes whose names hold a slash or repeat an earlier brush's name, brushes that would open with other settings, and brushes past the number or the amount of art one file's brushes can hold are left out of the Brushes panel in the editing data for other apps";
 
 pub(in crate::ai_editing) const BRUSH_EFFECTS: &str = "brushed paths with Feather or Inner Glow keep their effects in their live styles, but their drawn looks omit these two; reopening the editing data in VectorCraft keeps those looks and loses the paths' brushes and live effects";
 
@@ -283,11 +284,12 @@ fn scatter_params(s: &Scatter, art: &str) -> Option<String> {
 
 /// An Art brush's settings as its parameters' numbers 2 to 15 give them and a brushed stroke's filter
 /// holds them ([`ART_SETTINGS`]): `None` for options the reader doesn't read (it reads an Art brush
-/// that runs its art from left to right without overlap, at a fixed width, in Tints, in Tints and
-/// Shades or keeping its colors). The guides of Stretch Between Guides are the lengths of the art
+/// that runs its art from left to right without overlap, at a fixed width or one that follows the pen,
+/// in Tints, in Tints and Shades or keeping its colors). `Scaling` is half way between the two widths of
+/// one that follows the pen, as such files have it. The guides of Stretch Between Guides are the lengths of the art
 /// before the first and after the second, measured before the art is flipped along the path.
 fn art_settings(a: &ArtBrush) -> Option<[f64; 14]> {
-    if a.direction != Direction::LeftToRight || a.width_mode.is_some() || a.overlap {
+    if a.direction != Direction::LeftToRight || a.width_mode.is_some_and(|m| !m.follows_pen()) || a.overlap {
         return None;
     }
     let length = a.art.geometric_bounds().map_or(0.0, |b| b.width());
@@ -301,19 +303,19 @@ fn art_settings(a: &ArtBrush) -> Option<[f64; 14]> {
         }
         ArtScale::BetweenGuides { .. } => return None,
     };
-    let scaling = a.width / 100.0;
+    let (least, most) = a.width_range();
     let flip = |on: bool| f64::from(u8::from(on));
     Some([
         colorization_code(a.colorization)?,
-        scaling,
+        (least + most) / 200.0,
         0.0,
         1.0,
         flip(a.flip_along),
         flip(a.flip_across),
         proportional,
-        scaling,
-        scaling,
-        0.0,
+        least / 100.0,
+        most / 100.0,
+        a.width_mode.map_or(0.0, code),
         segmented,
         before,
         after,
@@ -339,6 +341,14 @@ const ART_SETTINGS: [(&str, &str); 14] = [
     ("EndSegmentLength", "Real"),
     ("FoldAdjustment", "Bool"),
 ];
+
+fn pressure_width_dictionary(d: &mut String, settings: &[f64; 14]) {
+    d.push_str("/Dictionary : /NotRecorded ,\n1 /Int (BSWidthSource) ,\n");
+    for (key, value) in [("BSScale", settings[1]), ("BSScaleMin", settings[7]), ("BSScaleMax", settings[8])] {
+        let _ = writeln!(d, "{} /Real ({key}) ,", nums6(&[value]));
+    }
+    d.push_str("1 /Int (BSAdvStrokeDictionaryVersion) ,\n0 /Int (BSTabletDataSource) ,\n; (kAIBeautifulStrokesParamsDictKey) ,\n");
+}
 
 /// An Art brush's parameters, its art the section `art`: `None` for options the reader doesn't read
 /// ([`art_settings`]). The `newest` files have a field, `0 0`, that older versions' don't.
@@ -469,7 +479,11 @@ fn same_settings(a: &Brush, b: &Brush) -> bool {
                 s.modes = Some(s.modes());
                 s.art = none();
             }
-            BrushKind::Art(a) => a.art = none(),
+            BrushKind::Art(a) => {
+                a.art = none();
+                // A fixed width leaves the second one out of what is drawn.
+                a.width_max = a.width_mode.map(|_| a.width_range().1);
+            }
             BrushKind::Pattern(_) | BrushKind::Bristle(_) => {}
         }
         serde_json::to_value(&b).unwrap_or(serde_json::Value::Null)
@@ -736,9 +750,9 @@ impl Writer<'_> {
     /// along the path where the stroke's width profile gives it, the stroke's style and the brush by
     /// name. `closed`: as [`super::styles::path_profile`] takes it. `None` when the brush isn't
     /// written live, for settings or a profile that aren't written, for a Calligraphic stroke that
-    /// follows its width points or that what the pen recorded changes
-    /// ([`Calligraphic::moved_by_recording`]), and for a weight too thin for the written decimals
-    /// ([`weight_fits`]).
+    /// follows its width points or a stroke that what the pen recorded changes
+    /// ([`Calligraphic::moved_by_recording`], [`ArtBrush::moved_by_recording`]), and for a weight too
+    /// thin for the written decimals ([`weight_fits`]).
     pub(super) fn brush_filter(&mut self, s: &mut String, st: &StrokeLayer, visible: bool, closed: Option<bool>) -> Option<()> {
         let name = st.brush.as_deref()?;
         self.brush_set();
@@ -756,6 +770,7 @@ impl Writer<'_> {
             BrushKind::Calligraphic(_) if st.brush_uses_width_profile && st.profile.is_some() => return None,
             // The file holds no pen recording: the reader draws the brush as without one.
             BrushKind::Calligraphic(c) if c.moved_by_recording(st) => return None,
+            BrushKind::Art(a) if a.moved_by_recording(st) => return None,
             BrushKind::Calligraphic(c) => {
                 let modes = c.modes().map(code);
                 for (key, value, variation, mode) in [
@@ -771,11 +786,17 @@ impl Writer<'_> {
             }
             BrushKind::Art(a) => {
                 d.push_str("15 /Int (Adobe Effect Expand Before Version) ,\n"); // brand-ok: the entry's name in the files
-                for ((key, kind), value) in ART_SETTINGS.iter().zip(art_settings(a)?) {
+                let settings = art_settings(a)?;
+                for ((key, kind), value) in ART_SETTINGS.iter().zip(settings) {
                     let _ = writeln!(d, "{} /{kind} ({key}) ,", nums6(&[value]));
                 }
-                if let Some(p) = super::styles::varying_profile(st).filter(|_| st.brush_uses_width_profile) {
-                    let points = &super::styles::path_profile(st, p, closed)?.points;
+                // Without its profile, a stroke whose width follows the pen is drawn at another width.
+                let follows_pen = a.width_mode.is_some_and(Variation::follows_pen);
+                let profile = if follows_pen { st.profile.as_ref() } else { super::styles::varying_profile(st) };
+                if let Some(p) = profile.filter(|_| st.brush_uses_width_profile) {
+                    // Constant widths on each side draw the same at any start on mixed subpaths.
+                    let profile = if closed.is_none() && p.is_even() { Cow::Borrowed(p) } else { super::styles::path_profile(st, p, closed)? };
+                    let points = &profile.points;
                     d.push_str("/Dictionary : /NotRecorded ,\n2 /Int (BSWidthSource) ,\n1 /Int (BSAdvStrokeDictionaryVersion) ,\n");
                     super::styles::real_array(&mut d, "BSVariableWidthTValuesArray", points.iter().map(|q| q.0));
                     if points.iter().all(|(_, left, right)| left == right) {
@@ -785,6 +806,9 @@ impl Writer<'_> {
                         super::styles::real_array(&mut d, "BSRightWidthsArray", points.iter().map(|q| q.2));
                     }
                     d.push_str("; (kAIBeautifulStrokesParamsDictKey) ,\n");
+                } else if a.width_mode == Some(Variation::Pressure) {
+                    // Other pen inputs use only the filter settings because their tablet source codes are unknown.
+                    pressure_width_dictionary(&mut d, &settings);
                 }
             }
             _ => return None,

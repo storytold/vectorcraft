@@ -31553,12 +31553,106 @@ fn a_calligraphic_path_that_its_pen_recording_changes_is_written_as_drawn() {
     }
 }
 
-/// Art brushes at another width, flipped along or across, scaled proportionately or stretched
-/// between guides (flipped along too, or at guides the written numbers round) are written with those
-/// options, and a path with each comes back as the path with the brush on its stroke.
+/// A path whose Art brush takes its width from the pen comes back with the brush, or with the width it
+/// has of its own, when it has no recording, one that is half way, or a width profile that the brush
+/// follows. One whose recording changes the width is written as it is drawn, with a warning.
+#[test]
+fn an_art_brushed_path_comes_back_brushed_unless_its_pen_recording_changes_the_width() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Variation};
+    let flat = |v: f64| vectorcraft_doc::PressureProfile { points: vec![(0.0, v), (1.0, v)] };
+    let kind = BrushKind::Art(ArtBrush {
+        art: brush_art_node(),
+        width: 50.0,
+        width_mode: Some(Variation::Pressure),
+        width_max: Some(200.0),
+        ..ArtBrush::default()
+    });
+    let ribbon = Brush { name: "Ribbon".into(), kind };
+    let board = Rect::new(0.0, 0.0, 300.0, 200.0);
+    let own_width = serde_json::json!({"width": 100.0, "width_mode": Variation::Tilt, "width_max": 300.0});
+    for own in [serde_json::json!({}), own_width] {
+        let written = |v: Option<f64>| {
+            own_settings_line(board, &ribbon, &own, &|_, line| {
+                let st = line.appearance.stroke_mut().unwrap();
+                (st.pressure, st.tilt) = (v.map(flat), v.map(flat));
+            })
+        };
+        for v in [None, Some(0.5)] {
+            let (n, warned) = written(v);
+            assert!(!warned, "{own} {v:?}");
+            let st = n.appearance.stroke().unwrap();
+            assert_eq!((st.brush.as_deref(), &serde_json::Value::Object(st.brush_options.clone())), (Some("Ribbon"), &own), "{v:?}");
+        }
+        let (n, warned) = written(Some(1.0));
+        assert!(warned && n.appearance.stroke().is_none_or(|s| s.brush.is_none()), "{own}: {n:#?}");
+    }
+    // A fixed width of the path's own: the brush's second width doesn't draw.
+    let (n, warned) = own_settings_line(board, &ribbon, &serde_json::json!({"width_mode": null}), &|_, _| {});
+    let st = n.appearance.stroke().unwrap();
+    let fixed = serde_json::json!({"width": 50.0, "width_mode": null, "width_max": null});
+    assert_eq!((warned, st.brush.as_deref(), serde_json::Value::Object(st.brush_options.clone())), (false, Some("Ribbon"), fixed));
+    // A width profile the brush follows takes the place of the pen's width, an even one too.
+    for (widths, mixed) in [([1.0, 1.0], false), ([1.0, 2.0], false), ([1.0, 1.0], true), ([1.5, 1.5], true)] {
+        let points = vec![(0.0, widths[0], widths[0]), (1.0, widths[1], widths[1])];
+        let (n, warned) = own_settings_line(board, &ribbon, &serde_json::json!({}), &|_, line| {
+            if mixed {
+                let closed = shapes::rectangle(Rect::new(60.0, 100.0, 180.0, 150.0));
+                line.path_data_mut().unwrap().subpaths.extend(closed.subpaths);
+            }
+            let st = line.appearance.stroke_mut().unwrap();
+            st.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: points.clone() }));
+            (st.brush_uses_width_profile, st.pressure) = (true, Some(flat(1.0)));
+            if mixed {
+                st.profile_start = 0.25;
+            }
+        });
+        assert!(!warned, "{widths:?}");
+        let st = n.appearance.stroke().unwrap();
+        assert_eq!((st.brush.as_deref(), st.brush_uses_width_profile), (Some("Ribbon"), true), "{widths:?}");
+        assert_eq!(st.profile.as_ref().map(|p| &p.points), Some(&points));
+        assert_eq!(st.profile_start_norm(), 0.0);
+    }
+}
+
+/// A pressure stroke writes its pen width dictionary. Pressure and tilt strokes reopen with the brush.
+#[test]
+fn an_art_brushed_path_writes_a_pen_width_dictionary_for_pressure() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Variation};
+    let dictionary = "/Dictionary : /NotRecorded ,\n\
+        1 /Int (BSWidthSource) ,\n\
+        1.25 /Real (BSScale) ,\n\
+        0.5 /Real (BSScaleMin) ,\n\
+        2 /Real (BSScaleMax) ,\n\
+        1 /Int (BSAdvStrokeDictionaryVersion) ,\n\
+        0 /Int (BSTabletDataSource) ,\n\
+        ; (kAIBeautifulStrokesParamsDictKey) ,\n";
+    for mode in [Variation::Pressure, Variation::Tilt] {
+        let mut doc = Document::new(300.0, 200.0);
+        let kind =
+            BrushKind::Art(ArtBrush { art: brush_art_node(), width: 50.0, width_mode: Some(mode), width_max: Some(200.0), ..ArtBrush::default() });
+        vectorcraft_brush::store(&mut doc, &[Brush { name: "Ribbon".into(), kind }]);
+        brushed(&mut doc, "Ribbon", (20.0, 50.0), (280.0, 60.0), 1.0);
+        let text = program(&doc);
+        if mode == Variation::Pressure {
+            assert!(text.contains(dictionary));
+        } else {
+            assert!(!text.contains("(BSWidthSource)"));
+        }
+        let back = read_back(&doc);
+        let paths = back.layers[0].children().unwrap();
+        assert_eq!(paths.len(), 1);
+        assert!(matches!(paths[0].kind, NodeKind::Path { .. }), "{mode:?}");
+        assert_eq!(paths[0].appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Ribbon"), "{mode:?}");
+    }
+}
+
+/// Art brushes at another width or one that follows the pen, flipped along or across, scaled
+/// proportionately or stretched between guides (flipped along too, or at guides the written numbers
+/// round) are written with those options, and a path with each comes back as the path with the brush on
+/// its stroke.
 #[test]
 fn art_brushes_with_options_are_read_back_with_them() {
-    use vectorcraft_brush::{ArtBrush, ArtScale, Brush, BrushKind};
+    use vectorcraft_brush::{ArtBrush, ArtScale, Brush, BrushKind, Variation};
     let thirds = ArtScale::BetweenGuides { start: 1.0 / 3.0, end: 2.0 / 3.0 };
     let options: Vec<(&str, ArtBrush)> = vec![
         ("Wide", ArtBrush { width: 250.0, ..ArtBrush::default() }),
@@ -31568,6 +31662,7 @@ fn art_brushes_with_options_are_read_back_with_them() {
         ("Guides", ArtBrush { scale: ArtScale::BetweenGuides { start: 0.25, end: 0.5 }, ..ArtBrush::default() }),
         ("Guides along", ArtBrush { scale: ArtScale::BetweenGuides { start: 0.25, end: 0.5 }, flip_along: true, ..ArtBrush::default() }),
         ("Thirds", ArtBrush { scale: thirds, flip_along: true, ..ArtBrush::default() }),
+        ("Pen", ArtBrush { width: 50.0, width_mode: Some(Variation::Pressure), width_max: Some(200.0), ..ArtBrush::default() }),
     ];
     let lib: Vec<Brush> = options
         .iter()
@@ -31576,7 +31671,7 @@ fn art_brushes_with_options_are_read_back_with_them() {
     let mut doc = Document::new(300.0, 200.0);
     vectorcraft_brush::store(&mut doc, &lib);
     for (i, b) in lib.iter().enumerate() {
-        let y = 20.0 + 25.0 * i as f64;
+        let y = 20.0 + 22.0 * i as f64;
         brushed(&mut doc, &b.name, (20.0, y), (280.0, y), 1.0);
     }
     let out = export_ai_editing(&doc, &opts()).unwrap();
@@ -33046,13 +33141,12 @@ fn brushes_write_the_same_bytes_again() {
 /// beside a brush that comes back, and each changed from a brush that comes back by the one setting
 /// that leaves it out: an Art brush whose art is a group with a fill of its own, a Scatter brush whose
 /// art is a path without points, an Art brush whose art is a group without members, Pattern and Bristle
-/// brushes, Art brushes overlapping, with a width that varies, in another direction or with guides
-/// that leave no art between them, Art and Scatter brushes in Hue Shift, a
-/// brush whose name holds a slash and a second brush of a name. A brush left out doesn't take its
+/// brushes, Art brushes overlapping, in another direction or with guides that leave no art between
+/// them, Art and Scatter brushes in Hue Shift, a brush whose name holds a slash and a second brush of a name. A brush left out doesn't take its
 /// name from a later one.
 #[test]
 fn brushes_the_reader_cant_read_are_left_out() {
-    use vectorcraft_brush::{ArtBrush, ArtScale, Bristle, Brush, BrushKind, Colorization, Direction, PatternBrush, Variation};
+    use vectorcraft_brush::{ArtBrush, ArtScale, Bristle, Brush, BrushKind, Colorization, Direction, PatternBrush};
     let lib = brush_library();
     let keep = lib[0].clone();
     let (BrushKind::Scatter(scatter), BrushKind::Art(art)) = (&lib[1].kind, &lib[2].kind) else { panic!("library") };
@@ -33072,7 +33166,6 @@ fn brushes_the_reader_cant_read_are_left_out() {
         ("pattern", BrushKind::Pattern(PatternBrush::default())),
         ("bristle", BrushKind::Bristle(Bristle::default())),
         ("overlap", art_with(&|a| a.overlap = true)),
-        ("width varies", art_with(&|a| a.width_mode = Some(Variation::Pressure))),
         ("direction", art_with(&|a| a.direction = Direction::RightToLeft)),
         ("guides with no art between them", art_with(&|a| a.scale = ArtScale::BetweenGuides { start: 0.5, end: 0.5 })),
         ("art hue shift", art_with(&|a| a.colorization = hue)),

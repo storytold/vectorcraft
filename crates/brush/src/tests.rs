@@ -5471,6 +5471,44 @@ fn a_calligraphic_stroke_is_counted_before_it_is_drawn() {
     assert!(draw_count(&pen, &many, &stroke(1.0), 100_000).is_ok());
 }
 
+#[test]
+fn an_art_brush_uses_its_first_width_with_an_active_profile_and_its_midpoint_without_one() {
+    let mut art = ArtBrush { width: 50.0, width_mode: Some(Variation::Pressure), width_max: Some(200.0), ..Default::default() };
+    let mut st = stroke(1.0);
+    assert_eq!(art.unrecorded_width(&st), 125.0);
+    st.profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.5, 1.5), (1.0, 1.5, 1.5)] });
+    st.brush_uses_width_profile = false;
+    assert_eq!(art.unrecorded_width(&st), 125.0);
+    st.brush_uses_width_profile = true;
+    assert_eq!(art.unrecorded_width(&st), 50.0);
+    art.width_mode = None;
+    st.profile = None;
+    assert_eq!(art.unrecorded_width(&st), 50.0);
+}
+
+/// A pen recording changes the width of an Art brush whose width follows what it records, unless it is
+/// half way or the two widths are the same.
+#[test]
+fn a_recording_half_way_leaves_the_art_as_wide_as_it_is() {
+    let level = |v: f64| Some(vectorcraft_doc::PressureProfile { points: vec![(0.0, 0.5), (1.0, v)] });
+    let recorded = |v: f64| StrokeLayer { pressure: level(v), ..stroke(1.0) };
+    let art = |mode, max| ArtBrush { width: 50.0, width_mode: mode, width_max: Some(max), ..Default::default() };
+    let pressed = art(Some(Variation::Pressure), 200.0);
+    assert!(pressed.moved_by_recording(&recorded(0.9)));
+    assert!(!pressed.moved_by_recording(&recorded(0.5)));
+    assert!(!pressed.moved_by_recording(&stroke(1.0)), "without a recording");
+    // Heavier strokes may be the narrower ones.
+    assert!(art(Some(Variation::Pressure), 10.0).moved_by_recording(&recorded(0.1)));
+    assert!(!art(Some(Variation::Pressure), 50.0).moved_by_recording(&recorded(0.9)), "one width");
+    assert!(!art(Some(Variation::Tilt), 200.0).moved_by_recording(&recorded(0.9)), "another channel");
+    assert!(!art(None, 200.0).moved_by_recording(&recorded(0.9)), "a fixed width");
+    let profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+    for follows in [true, false] {
+        let profiled = StrokeLayer { profile: profile.clone(), brush_uses_width_profile: follows, ..recorded(0.9) };
+        assert_eq!(pressed.moved_by_recording(&profiled), !follows, "the brush follows the profile: {follows}");
+    }
+}
+
 /// A pen recording changes the drawn nib when it moves a value that affects the outline.
 #[test]
 fn a_recording_half_way_leaves_the_nib_as_it_is() {
