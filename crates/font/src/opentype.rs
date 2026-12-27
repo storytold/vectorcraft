@@ -2935,11 +2935,26 @@ fn fit_master_parts(
         let master_advance = if letters.plan.anchors.attaches(ch) { advance } else { letters[&master.character].1 };
         let delta = weight_deltas(regular, outline, advance, master_advance)?;
         let earlier = masters::influences(drawn, index);
+        let known = &fitted;
+        let before = |part: Option<usize>| {
+            earlier.iter().filter_map(move |&(other, share)| {
+                let parts = known.get(other)?;
+                Some((part.map_or_else(|| parts.last(), |part| parts.get(part))?.1.as_slice(), share))
+            })
+        };
+        let default = remaining(&delta, &before(None).collect::<Vec<_>>(), None)?;
         let mut parts = Vec::new();
-        for (part, (end, total)) in combined_axes(axes, &base, &delta).into_iter().chain([(None, delta)]).enumerate() {
-            let before: Vec<_> = earlier.iter().filter_map(|&(other, share)| Some((fitted.get(other)?.get(part)?.1.as_slice(), share))).collect();
-            parts.push((end, remaining(total, &before)?));
+        for (part, (end, total)) in combined_axes(axes, &base, &delta).into_iter().enumerate() {
+            let left = if end == axes.width {
+                let earlier: Vec<_> = before(None).chain(before(Some(part))).collect();
+                remaining(&total, &earlier, Some((&delta, &default)))?
+            } else {
+                // The slant is fitted alone, so it adds no second correction where the width axis is narrow too.
+                remaining(&total, &before(Some(part)).collect::<Vec<_>>(), None)?
+            };
+            parts.push((end, left));
         }
+        parts.push((None, default));
         fitted.push(parts);
     }
     Ok(fitted)
@@ -2995,14 +3010,22 @@ fn too_many_masters(ch: char) -> String {
 }
 
 /// What the `earlier` variations, each with its share at the place of a drawing, leave of the `total` change there.
-fn remaining(total: Vec<GlyphDelta>, earlier: &[(&[GlyphDelta], f64)]) -> Result<Vec<GlyphDelta>, String> {
+/// `default` holds the change without the width and slant axes and the variation for it. A font reader adds that
+/// variation to the one of the width axis and rounds their sum once, so the two are fitted together.
+fn remaining(
+    total: &[GlyphDelta],
+    earlier: &[(&[GlyphDelta], f64)],
+    default: Option<(&[GlyphDelta], &[GlyphDelta])>,
+) -> Result<Vec<GlyphDelta>, String> {
     if earlier.is_empty() {
-        return Ok(total);
+        return Ok(total.to_vec());
     }
     let left = |index: usize, delta: &GlyphDelta, coordinate: fn(&GlyphDelta) -> i16| {
-        let before: f64 = earlier.iter().filter_map(|(deltas, share)| Some(f64::from(coordinate(deltas.get(index)?)) * share)).sum();
+        let at = |deltas: &[GlyphDelta]| deltas.get(index).map_or(0., |delta| f64::from(coordinate(delta)));
+        let before: f64 = earlier.iter().map(|(deltas, share)| at(deltas) * share).sum();
+        let default = default.map_or(0., |(change, fitted)| at(change) - at(fitted));
         // Font readers round half a unit up.
-        let left = f64::from(coordinate(delta)) - (before + 0.5).floor();
+        let left = f64::from(coordinate(delta)) + default - (before + 0.5).floor();
         let fits = (f64::from(i16::MIN)..=f64::from(i16::MAX)).contains(&left);
         fits.then_some(left as i16).ok_or("Draw the masters of a glyph closer together in size.")
     };

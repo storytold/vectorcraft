@@ -3620,9 +3620,14 @@ pub fn lossy_source(st: &crate::DocState, p: &Value) -> Option<LossySource> {
     (!files.is_empty()).then(|| LossySource { files, losses: st.import_losses.clone() })
 }
 
-/// What writing `target` would lose when it matches a file in the snapshot.
+/// What writing `target` would lose when it matches a file in the snapshot or a file inside a folder in it.
 pub fn source_overwrite_losses<'a>(source: &'a LossySource, target: &str) -> Option<&'a [String]> {
-    source.files.iter().any(|file| same_file(file, target)).then_some(source.losses.as_slice())
+    source.files.iter().any(|file| is_source_file(file, target)).then_some(source.losses.as_slice())
+}
+
+/// Is `target` the file `source`, or a file inside the folder `source`? A UFO font is read from a folder.
+fn is_source_file(source: &str, target: &str) -> bool {
+    same_file(source, target) || real_file(source.as_ref()).zip(real_file(target.as_ref())).is_some_and(|(source, target)| target.starts_with(source))
 }
 
 /// Refuses the first target that would overwrite a source file with losses.
@@ -3636,14 +3641,14 @@ pub(crate) fn check_files_not_lossy_overwrite<'a>(source: &LossySource, targets:
 }
 
 /// What writing the file `target` for document `st` would lose for good: the notes of what reading
-/// it left out when `target` is a file `st` was read from, unless `p` has `acknowledgeLoss: true`.
-/// The UI asks before such a write and repeats it with `acknowledgeLoss` ([`check_not_lossy_overwrite`]).
+/// it left out when `target` is a file `st` was read from, or lies in a folder it was read from,
+/// unless `p` has `acknowledgeLoss: true`. The UI asks before such a write and repeats it with `acknowledgeLoss` ([`check_not_lossy_overwrite`]).
 pub fn overwrite_losses<'a>(st: &'a crate::DocState, target: &str, p: &Value) -> Option<&'a [String]> {
     if st.import_losses.is_empty() || bool_or(p, "acknowledgeLoss", false) {
         return None;
     }
     let mut sources = st.imported_from.iter().chain(&st.also_imported_from);
-    sources.any(|source| same_file(source, target)).then_some(st.import_losses.as_slice())
+    sources.any(|source| is_source_file(source, target)).then_some(st.import_losses.as_slice())
 }
 
 /// Up to three of `losses`, quoted, and how many more.
@@ -3718,10 +3723,10 @@ impl KnownFiles {
     }
 
     /// Whether the file `path`, when it is there, is one of them, or of the files that have
-    /// replaced them since at the same paths.
+    /// replaced them since at the same paths, or lies in a folder that is one of them.
     pub(crate) fn contains(&self, path: &std::path::Path) -> bool {
         let Some(path) = real_file(path) else { return false };
-        if self.paths.contains(&path) {
+        if path.ancestors().any(|at| self.paths.contains(at)) {
             return true;
         }
         let Some((id, names)) = file_identity(&path) else { return false };

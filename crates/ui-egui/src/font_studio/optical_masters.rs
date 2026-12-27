@@ -7,7 +7,7 @@ use super::*;
 /// What the fields of the section hold before their buttons use them.
 #[derive(Clone, Debug)]
 pub(super) struct State {
-    master: LocationMaster,
+    pub(super) master: LocationMaster,
     instance: LocationInstance,
 }
 
