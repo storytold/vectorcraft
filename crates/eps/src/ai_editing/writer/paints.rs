@@ -993,9 +993,13 @@ impl Writer<'_> {
         let rebound = self.on_path.rebound;
         let flat = std::mem::replace(&mut self.flat_gradients, true);
         let page_doc = std::mem::replace(&mut self.doc, doc);
+        // A tile is read back on its own, not inside the object that uses it. The reader may put its
+        // art in a clipping group.
+        let depth = std::mem::replace(&mut self.depth, 1);
         for a in folded.as_ref().unwrap_or(&def.art) {
             self.node(a);
         }
+        self.depth = depth;
         self.doc = page_doc;
         self.flat_gradients = flat;
         (self.in_look, self.copied) = used_in;
