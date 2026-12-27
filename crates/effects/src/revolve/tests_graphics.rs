@@ -559,7 +559,8 @@ fn cell_face(page: [Point; 4], outline: Option<PathData>) -> vectorcraft_three_d
         outline,
         cap: false,
         visibility_pieces: None,
-        surface: Some(vectorcraft_three_d::SurfaceCell { page: page.to_vec(), uv: page.to_vec(), outward: true }),
+        surface: Some(vectorcraft_three_d::SurfaceCell { surface: 0, page: page.to_vec(), uv: page.to_vec(), outward: true }),
+        end: None,
         plane: None,
     }
 }
