@@ -941,7 +941,8 @@ fn judge(app: &mut VectorcraftApp, s: &mut State) -> Result<Next, String> {
 
 /// Reads the file at `path`, which a locked dialog's `path` was set to, with the typed password, and
 /// puts it in `s` in place of the file the dialog read; `place` are the place's params. Whether it has
-/// pages to pick ([`State::unlock`]). `s` keeps its file when this one can't be read or unlocked.
+/// pages to pick ([`State::unlock`]). `s` keeps its file when this one can't be read or unlocked, or shows only
+/// the notice of a `.ai` whose editing data can't be read.
 fn unlock_other(app: &mut VectorcraftApp, s: &mut State, place: &Value, path: String) -> Result<bool, String> {
     if !is_pdf_place_extension(&fileio::extension(&path)) {
         return Err(NOT_A_PDF.into());
@@ -970,6 +971,13 @@ fn unlock_other(app: &mut VectorcraftApp, s: &mut State, place: &Value, path: St
         }
         Err(e) => return Err(e.to_string()),
     };
+    // One page that can be placed is enough: a page that can't is refused when it is picked.
+    if let Some(opened) = &opened
+        && !fileio::any_page_holds_art(&bytes, opened)
+    {
+        let options = fileio::LoadOptions { password: Some(password.clone()).filter(|p| !p.is_empty()), ..Default::default() };
+        fileio::check_opens_placeholder(&path, &bytes, opened, &options).map_err(|e| e.to_string())?;
+    }
     s.linkable = can_link_pages(app, &path, &bytes);
     s.file = DialogFile::read_when(bytes, stamp);
     s.name.clone_from(&path);
@@ -1043,10 +1051,14 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
         if let Some(pw) = s.password() {
             p["password"] = json!(pw);
         }
-        // A `textAs` left with the other params is one `file.place` refuses; null leaves it out.
-        if !s.places_linked() && p.get("textAs").is_none_or(Value::is_null) && (!s.ai_preference || s.text_as_given || s.text_as_picked) {
+        // A `textAs` left with the other params is one `file.place` refuses; null leaves it out. A choice only
+        // shown was for the file the dialog read, so another file takes its own default from `file.place`.
+        let chosen = s.text_as_given || s.text_as_picked;
+        let own_file = s.other_path().is_none();
+        let sends_text = !s.places_linked() && p.get("textAs").is_none_or(Value::is_null);
+        if sends_text && (chosen || (own_file && !s.ai_preference)) {
             p["textAs"] = json!(s.text_as.id());
-        } else if !s.places_linked() && s.ai_preference && p.get("textAs").is_none_or(Value::is_null) {
+        } else if sends_text && own_file {
             // The displayed default belongs to this dialog, even if the preference changes before OK.
             if p.get("textAsDefault").is_none_or(Value::is_null) {
                 p["textAsDefault"] = json!(s.text_as.id());

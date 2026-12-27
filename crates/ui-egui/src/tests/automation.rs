@@ -98,7 +98,7 @@ fn the_steps_of_an_action_stay_inside_the_roots_after_the_request() {
 }
 
 /// A request's OK that unlocks a PDF being placed succeeds, and the next request reaches the pages the dialog then shows.
-/// A `path` set outside the read root is refused before the file is read.
+/// A `path` outside the read root is refused as it is set, and the dialog stays locked.
 #[test]
 fn a_confirm_that_unlocks_a_placed_pdf_leaves_its_pages_to_the_next_request() {
     use vectorcraft_testkit::pdf::{PdfPage, pdf};
@@ -111,16 +111,18 @@ fn a_confirm_that_unlocks_a_placed_pdf_leaves_its_pages_to_the_next_request() {
     }
     crate::place::run_for_user(&mut app, &json!({"path": read})).unwrap();
     let before = objects(&app);
-    let unlock = |app: &mut VectorcraftApp, path: &str| {
+    let name = |app: &mut VectorcraftApp, path: &str| {
         let fields = json!([{"field": "path", "value": path}, {"field": "password", "value": "second"}]);
-        assert_eq!(request(app, &tx, "ui.dialog.set", json!({ "fields": fields }))["ok"], true);
-        request(app, &tx, "ui.dialog.confirm", json!({}))
+        request(app, &tx, "ui.dialog.set", json!({ "fields": fields }))
     };
-    let r = unlock(&mut app, &outside);
+    let r = name(&mut app, &outside);
     assert!(r["error"].as_str().is_some_and(|e| e.contains("outside the read root")), "{r}");
-    assert_eq!(dialog_fields(&app).unwrap()["__locked"], true);
+    let fields = dialog_fields(&app).unwrap();
+    assert_eq!((&fields["__locked"], &fields["path"]), (&json!(true), &json!(read)));
 
-    let r = unlock(&mut app, &other);
+    let r = name(&mut app, &other);
+    assert_eq!(r["ok"], true, "{r}");
+    let r = request(&mut app, &tx, "ui.dialog.confirm", json!({}));
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(objects(&app), before, "the dialog asks for the page first");
     let r = request(&mut app, &tx, "ui.dialog.set", json!({"field": "page", "value": 2}));

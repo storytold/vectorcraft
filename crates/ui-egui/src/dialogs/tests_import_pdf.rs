@@ -497,6 +497,36 @@ fn ok_places_the_file_its_path_was_set_to() {
     assert_eq!(placed_width(&mut app), 200.0);
 }
 
+/// A place whose `path` was changed takes the text default of the file placed, not the one shown for the file
+/// the dialog read. A choice picked in the dialog stays.
+#[test]
+fn a_place_takes_the_text_default_of_the_file_its_path_was_set_to() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-place-other-text");
+    let [plain, other, ai] = ["plain.pdf", "other.pdf", "art.ai"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    for path in [&plain, &other, &ai] {
+        std::fs::write(path, text_pages(2)).unwrap();
+    }
+    for (read, set_to, shown, picked, type_left) in [
+        (&plain, &ai, "outlines", None, 1),
+        (&ai, &plain, "text", None, 0),
+        (&plain, &other, "outlines", Some("text"), 1),
+        (&ai, &other, "text", Some("outlines"), 0),
+    ] {
+        let case = format!("{read} to {set_to}, picked {picked:?}");
+        let mut app = app_with_files();
+        set_pdf_text(&mut app, "outlines");
+        crate::place::run_for_user(&mut app, &json!({"path": read, "link": false})).unwrap();
+        assert_eq!(field(&app, "textAs"), shown, "{case}");
+        if let Some(choice) = picked {
+            set(&mut app, "textAs", json!(choice));
+        }
+        set(&mut app, "path", json!(set_to));
+        confirm(&mut app).unwrap();
+        opened(&mut app);
+        assert_eq!(type_objects(&app), type_left, "{case}");
+    }
+}
+
 /// A page placed linked through the dialog keeps the time of a file that did not change, so the file
 /// is not read again to tell.
 #[test]
@@ -1096,15 +1126,20 @@ fn a_locked_place_set_to_a_postscript_ai_stays_locked_when_placement_is_refused(
 #[test]
 fn a_locked_place_keeps_its_file_when_the_path_set_is_refused() {
     let dir = vectorcraft_testkit::TempDir::new("import-pdf-place-path-refused");
-    let [read, svg, txt, missing, damaged] =
-        ["read.pdf", "art.svg", "art.txt", "missing.pdf", "damaged.ai"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    let [read, svg, txt, missing, damaged, notice] =
+        ["read.pdf", "art.svg", "art.txt", "missing.pdf", "damaged.ai", "notice.ai"].map(|name| dir.join(name).to_string_lossy().into_owned());
     std::fs::write(&read, two_pages(false, Some("first"))).unwrap();
     std::fs::write(&svg, r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30"/>"#).unwrap();
     std::fs::write(&txt, two_pages(false, None)).unwrap();
     let mut app = app_with_files();
     crate::place::run_for_user(&mut app, &json!({"path": read, "link": false})).unwrap();
     std::fs::write(&damaged, b"%PDF-1.7\n").unwrap();
-    for (path, reason) in [(&svg, Some("not a PDF")), (&txt, Some("not a PDF")), (&missing, None), (&damaged, None)] {
+    // The page is only a notice, and the editing data it stands for doesn't read.
+    let page = "BT /F1 12 Tf 10 50 Td (Saved without its pages) Tj ET";
+    std::fs::write(&notice, ai::ai(b"%AI12_CompressedData not zlib", page)).unwrap();
+    for (path, reason) in
+        [(&svg, Some("not a PDF")), (&txt, Some("not a PDF")), (&missing, None), (&damaged, None), (&notice, Some("its editing data can't be read"))]
+    {
         set(&mut app, "path", json!(path));
         set(&mut app, "password", json!("first"));
         let refusal = confirm(&mut app).unwrap_err();
@@ -1116,6 +1151,31 @@ fn a_locked_place_keeps_its_file_when_the_path_set_is_refused() {
     set(&mut app, "password", json!("first"));
     confirm(&mut app).unwrap();
     assert_eq!((field(&app, "__locked"), field(&app, "pageCount")), (json!(false), json!(2)));
+}
+
+/// One page with art is enough for a `.ai` a locked place's `path` was set to: the page beside a notice can be
+/// picked, although no page states a box for its art.
+#[test]
+fn a_locked_place_takes_a_file_with_a_notice_beside_a_page_of_art() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-place-path-notice");
+    let [read, other] = ["read.pdf", "other.ai"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    std::fs::write(&read, two_pages(false, Some("first"))).unwrap();
+    let page = |width: f64, content: &str| PdfPage {
+        resources: "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>".into(),
+        entries: "/PieceInfo << /Editor << /Private << /AIPrivateData1 7 /NumBlock 1 >> >> >>".into(),
+        ..PdfPage::new(width, 100.0, content)
+    };
+    let notice = page(100.0, "BT /F1 12 Tf 10 50 Td (Saved without its pages) Tj ET");
+    std::fs::write(&other, pdf(&[notice, page(300.0, "0 g 0 0 300 100 re f")], None)).unwrap();
+    let mut app = app_with_files();
+    crate::place::run_for_user(&mut app, &json!({"path": read, "link": false})).unwrap();
+    set(&mut app, "path", json!(other));
+    set(&mut app, "password", json!("first"));
+    confirm(&mut app).unwrap();
+    assert_eq!((field(&app, "__locked"), field(&app, "pageCount")), (json!(false), json!(2)));
+    set(&mut app, "page", json!(2));
+    confirm(&mut app).unwrap();
+    assert!(!is_open(&app), "the page is placed");
 }
 
 /// A prefix read rejects other content even when the extension suggests PDF or AI.
