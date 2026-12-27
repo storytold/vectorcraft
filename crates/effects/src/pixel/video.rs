@@ -183,33 +183,22 @@ impl KeptLine {
     }
 }
 
-/// NTSC Colors: colours a television's composite signal can't carry are made less saturated,
-/// keeping their brightness. In YIQ, the luma plus the chroma's amplitude must stay within 110 %
-/// of white and the luma minus it above −20 %; a colour past either has its chroma cut to fit.
+/// The largest I and Q (the two axes of a color's chroma in YIQ) that NTSC Colors leaves alone: a
+/// color past the ellipse they span is too saturated for a television's signal.
+const CHROMA: [f32; 2] = [0.4434, 0.5004];
+
+/// NTSC Colors: a color too saturated for a television's composite signal (its chroma in YIQ past
+/// [`CHROMA`]) is darkened, keeping its hue, until its chroma fits: pure red turns to 181, pure
+/// green to 210. Yellow, blue and all less saturated colors stay as they are.
 pub(super) fn ntsc(px: &mut [[u8; 4]]) {
-    for p in px.iter_mut() {
-        let a = f32::from(p[3]) / 255.0;
-        if a <= 0.0 {
-            continue;
-        }
-        // Straight colour (the pixels are premultiplied).
-        let [r, g, b] = [p[0], p[1], p[2]].map(|v| (f32::from(v) / 255.0 / a).min(1.0));
-        let y = 0.299 * r + 0.587 * g + 0.114 * b;
+    for p in px.iter_mut().filter(|p| p[3] > 0) {
+        // Straight color (the pixels are premultiplied).
+        let [r, g, b] = [p[0], p[1], p[2]].map(|v| (f32::from(v) / f32::from(p[3])).min(1.0));
         let (i, q) = (0.596 * r - 0.274 * g - 0.322 * b, 0.211 * r - 0.523 * g + 0.312 * b);
-        let c = i.hypot(q);
-        let mut keep = 1.0f32;
-        if y + c > 1.1 {
-            keep = keep.min((1.1 - y) / c);
+        let chroma = (i / CHROMA[0]).hypot(q / CHROMA[1]);
+        if chroma > 1.0 {
+            let [r, g, b] = [p[0], p[1], p[2]].map(|v| (f32::from(v) / chroma).round() as u8);
+            *p = [r, g, b, p[3]];
         }
-        if y - c < -0.2 {
-            keep = keep.min((y + 0.2) / c);
-        }
-        if keep >= 1.0 || !keep.is_finite() {
-            continue;
-        }
-        let (i, q) = (i * keep.max(0.0), q * keep.max(0.0));
-        let rgb = [y + 0.956 * i + 0.621 * q, y - 0.272 * i - 0.647 * q, y - 1.106 * i + 1.703 * q];
-        let [r, g, b] = rgb.map(|v| (v.clamp(0.0, 1.0) * a * 255.0).round() as u8);
-        *p = [r, g, b, p[3]];
     }
 }

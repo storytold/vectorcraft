@@ -2,41 +2,12 @@
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 
+use super::pixelate::{Place, cell, rand};
 use super::{PixelSpace, Px16, box_blur, pick, to8, to16};
 
 /// Zoom's total spread, in log scale: `amount` 100 scales the content between 1/√2 and √2.
 pub(super) fn zoom_extent(amount: f64) -> f64 {
     (1.0 + amount / 100.0).ln()
-}
-
-/// `buf` (`w` × `h`) sampled bilinearly at pixel index position (`x`, `y`) (pixel centres at
-/// whole coordinates); transparent outside.
-fn bilinear(buf: &[Px16], w: usize, h: usize, x: f64, y: f64) -> [f32; 4] {
-    if !(x > -1.0 && y > -1.0 && x < w as f64 && y < h as f64) {
-        return [0.0; 4];
-    }
-    let (x0, y0) = (x.floor(), y.floor());
-    let (fx, fy) = ((x - x0) as f32, (y - y0) as f32);
-    let (xi, yi) = (x0 as isize, y0 as isize);
-    // Inside the raster, load both adjacent pixels from each row at once.
-    let rows = if xi >= 0 && yi >= 0 && xi as usize + 1 < w && yi as usize + 1 < h {
-        let i = yi as usize * w + xi as usize;
-        buf.get(i..i + 2).zip(buf.get(i + w..i + w + 2))
-    } else {
-        None
-    };
-    let at = |cx: isize, cy: isize| -> [f32; 4] {
-        if cx < 0 || cy < 0 || cx as usize >= w || cy as usize >= h {
-            return [0.0; 4];
-        }
-        buf.get(cy as usize * w + cx as usize).map_or([0.0; 4], |p| p.map(f32::from))
-    };
-    let (a, b, c, d) = match rows {
-        Some(([a, b], [c, d])) => (a.map(f32::from), b.map(f32::from), c.map(f32::from), d.map(f32::from)),
-        _ => (at(xi, yi), at(xi + 1, yi), at(xi, yi + 1), at(xi + 1, yi + 1)),
-    };
-    let (wa, wb, wc, wd) = ((1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy);
-    std::array::from_fn(|i| a[i] * wa + b[i] * wb + c[i] * wc + d[i] * wd)
 }
 
 /// How far Radial Blur's Blur Center `center` (0..1 across and down `bounds`) lies from the
@@ -56,42 +27,88 @@ pub(super) fn blur_center(space: &PixelSpace, center: [f64; 2]) -> Point {
     if shift.x.is_finite() && shift.y.is_finite() { space.center + shift } else { space.center }
 }
 
+/// The seed of Radial Blur's grain.
+const SALT_RADIAL: u64 = 160;
+
+/// How many samples Radial Blur averages at `passes` (its quality): 4 for Draft (4), 16 for Good (6)
+/// and 32 for Best (8).
+fn radial_samples(passes: u32) -> u32 {
+    match passes {
+        0..=4 => 4,
+        5..=6 => 16,
+        _ => 32,
+    }
+}
+
 /// Radial Blur: the average of the content turned (spin) or scaled (zoom) about the Blur Center
-/// (`center`, [`blur_center`]) over evenly spaced steps spanning `amount`. Each pass averages the
-/// previous result with itself turned both ways by half the last step, so `passes` passes average
-/// 2^`passes` samples at two lookups a pixel each.
+/// (`center`, [`blur_center`]) over evenly spaced steps spanning `amount`, [`radial_samples`] of
+/// them. The steps start at a random place in each square point of the object (each pixel when
+/// pixels are larger), so that few samples give a fine grain instead of repeated outlines.
 #[allow(clippy::too_many_arguments)] // the effect's four options
-pub(super) fn radial(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, amount: f64, zoom: bool, passes: u32, center: [f64; 2]) {
-    // The centre in pixel index coordinates (pixel centres at whole numbers).
-    let c = space.to_doc.inverse() * blur_center(space, center) - Vec2::new(0.5, 0.5);
-    if !(c.x.is_finite() && c.y.is_finite()) {
+pub(super) fn radial(data: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, amount: f64, zoom: bool, passes: u32, center: [f64; 2]) {
+    let Some(place) = Place::new(space, w, h) else { return };
+    // Relative to the object's center, as `place` is.
+    let c = blur_center(space, center) - space.center;
+    let total = if zoom { zoom_extent(amount) } else { amount.to_radians() };
+    if !total.is_finite() {
         return;
     }
-    let total = if zoom { zoom_extent(amount) } else { amount.to_radians() };
-    let about = |m: Affine| Affine::translate(c.to_vec2()) * m * Affine::translate(-c.to_vec2());
-    // A pixel's reflection in the view (one axis flipped) only turns the spin the other way,
-    // which a symmetric blur doesn't notice.
-    let step = |d: f64| if zoom { about(Affine::scale(d.exp())) } else { about(Affine::rotate(d)) };
-    let mut cur = to16(px);
-    let mut next = vec![[0u16; 4]; cur.len()];
-    for j in 1..=passes.min(12) {
-        let d = total / f64::powi(2.0, j as i32 + 1);
-        let (fwd, back) = (step(d), step(-d));
-        // Where a pixel's two samples lie moves by a fixed step along a row.
-        let (df, db) = (fwd * Point::new(1.0, 0.0) - fwd * Point::ZERO, back * Point::new(1.0, 0.0) - back * Point::ZERO);
-        for (y, row) in next.chunks_exact_mut(w).enumerate().take(h) {
-            let (mut f, mut b) = (fwd * Point::new(0.0, y as f64), back * Point::new(0.0, y as f64));
-            for out in row.iter_mut() {
-                let (s, t) = (bilinear(&cur, w, h, f.x, f.y), bilinear(&cur, w, h, b.x, b.y));
-                *out = std::array::from_fn(|i| ((s[i] + t[i]) * 0.5).round().clamp(0.0, 65535.0) as u16);
-                (f, b) = (f + df, b + db);
+    let n = radial_samples(passes);
+    let turn = |d: f64| if zoom { Affine::scale(d.exp()) } else { Affine::rotate(d) };
+    let step = turn(total / f64::from(n));
+    // From the way to a sample from the Blur Center to its pixel.
+    let to_px = place.to_px * Affine::translate(c);
+    let grain = place.px.max(1.0);
+    let src = data.to_vec();
+    let mut last = None;
+    place.each(data, |x, y, out| {
+        let q = place.at(x, y);
+        let (Some(i), Some(j)) = (cell(q.x / grain), cell(q.y / grain)) else { return };
+        let first = match last {
+            Some((at, first)) if at == (i, j) => first,
+            _ => turn(total * (rand(SALT_RADIAL, i, j, 0) / f64::from(n) - 0.5)),
+        };
+        last = Some(((i, j), first));
+        let mut way = first * (q - c);
+        let mut sum = [0.0f32; 4];
+        for _ in 0..n {
+            let s = to_px * way;
+            for (sum, v) in sum.iter_mut().zip(bilinear(&src, w, h, s.x - 0.5, s.y - 0.5)) {
+                *sum += v;
             }
+            way = step * way;
         }
-        std::mem::swap(&mut cur, &mut next);
+        *out = sum.map(|v| (v / n as f32).round() as u8);
+    });
+}
+
+/// `src` (`w` × `h`) read between its pixels at (`x`, `y`), whose centers lie at whole numbers;
+/// transparent outside it.
+fn bilinear(src: &[[u8; 4]], w: usize, h: usize, x: f64, y: f64) -> [f32; 4] {
+    if !(x > -1.0 && y > -1.0 && x < w as f64 && y < h as f64) {
+        return [0.0; 4];
     }
-    for (p, q) in px.iter_mut().zip(&cur) {
-        *p = q.map(to8);
-    }
+    // Counted from a pixel before the raster, so that the numbers are not negative.
+    let (i, j) = ((x + 1.0) as usize, (y + 1.0) as usize);
+    let (fx, fy) = ((x + 1.0 - i as f64) as f32, (y + 1.0 - j as f64) as f32);
+    let two = |j: usize| -> [[u8; 4]; 2] {
+        if !(1..=h).contains(&j) {
+            return [[0; 4]; 2];
+        }
+        let row = (j - 1) * w;
+        if (1..w).contains(&i) {
+            // Both pixels lie inside.
+            return src.get(row + i - 1..).and_then(<[_]>::first_chunk).copied().unwrap_or([[0; 4]; 2]);
+        }
+        let at = |i: usize| if (1..=w).contains(&i) { src.get(row + i - 1).copied().unwrap_or([0; 4]) } else { [0; 4] };
+        [at(i), at(i + 1)]
+    };
+    let ([a, b], [c, d]) = (two(j), two(j + 1));
+    let mix = |a: u8, b: u8| f32::from(a) + (f32::from(b) - f32::from(a)) * fx;
+    std::array::from_fn(|k| {
+        let (top, bottom) = (mix(a[k], b[k]), mix(c[k], d[k]));
+        top + (bottom - top) * fy
+    })
 }
 
 /// The largest radius (pixels) Smart Blur looks over: farther neighbours are as good as gone.
@@ -130,7 +147,7 @@ fn close(a: &Px16, b: &Px16, t: i32) -> bool {
     a.iter().zip(b).all(|(a, b)| (*a as i32 - *b as i32).abs() <= t)
 }
 
-/// The offsets Smart Blur looks at around a pixel out to about `r` pixels (up to round(`r`)),
+/// The offsets Smart Blur's edge modes look at around a pixel out to about `r` pixels (up to round(`r`)),
 /// with the radius of the box blur of the copy they are read from (0: the pixels themselves):
 /// every pixel of the square of side 2 · round(`r`) + 1, or `samples` × `samples` points spread
 /// over the square once it is wider than `samples` pixels, read from a copy box-blurred over the
@@ -164,63 +181,178 @@ fn smart_near(src: &[Px16], w: usize, prefilter: usize) -> Option<Vec<Px16>> {
     })
 }
 
-/// Smart Blur (Normal mode): each pixel averaged with itself and the neighbours within `radius`
-/// pixels whose premultiplied channels all lie within `threshold` levels of its own. Wide radii
-/// look at `samples` × `samples` neighbours spread over the disc, read from a copy box-blurred
-/// over the gaps between them so the blur stays smooth (a neighbour counts when both it and its
-/// blurred surroundings are within the threshold, so at most a fringe under the threshold crosses
-/// an edge).
-pub(super) fn smart(px: &mut [[u8; 4]], w: usize, h: usize, radius: f64, threshold: f64, samples: u32) {
-    if radius.is_nan() || radius < 0.5 {
-        return;
+/// How far Smart Blur's passes look, in their standard deviations.
+const SMART_TAIL: f64 = 2.5;
+
+/// The standard deviation (in the units of `radius`, points) of one of Smart Blur's passes: half the
+/// radius up to 3 points, growing with its square root past that.
+fn smart_sigma(radius: f64) -> f64 {
+    if radius <= 3.0 { 0.5 * radius } else { 0.5 * (3.0 * radius).sqrt() }
+}
+
+/// How often Smart Blur goes over the object: 2, 3 or 4 times for 5, 7 or 9 `samples`.
+fn smart_passes(samples: u32) -> u32 {
+    (samples.saturating_sub(1) / 2).clamp(1, 7)
+}
+
+/// How far (points) from a pixel the content that decides Smart Blur's Normal mode lies: each pass
+/// carries colors along the rows and then along the columns.
+pub(super) fn smart_reach(radius: f64, samples: u32) -> f64 {
+    std::f64::consts::SQRT_2 * f64::from(smart_passes(samples)) * SMART_TAIL * smart_sigma(radius)
+}
+
+/// The value of a transparent pixel in [`smart_pass`], too far from every color to count.
+const SMART_CLEAR: f32 = 1e6;
+
+/// How many of the pixels on each side [`smart_pass`] reads one by one, and in how many blocks at most
+/// it reads the ones after them. At 72 ppi and coarser it reads each pixel.
+const SMART_NEAR: usize = 8;
+const SMART_BLOCKS: usize = 16;
+
+/// The pixels on each side that [`smart_pass`] reads, the nearest first.
+struct SmartSteps {
+    /// How many pixels a block holds: a power of two.
+    block: usize,
+    /// How far away each step's pixels begin, how many they are (1 or `block`) and their weight.
+    steps: Vec<(usize, usize, f32)>,
+}
+
+impl SmartSteps {
+    /// The steps out to `look` pixels of a blur of standard deviation `sigma` pixels.
+    fn new(look: usize, sigma: f64) -> Self {
+        let far = look.saturating_sub(SMART_NEAR);
+        let block = far.div_ceil(SMART_BLOCKS).next_power_of_two();
+        let weight = |first: usize, len: usize| {
+            let middle = first as f64 + 0.5 * (len as f64 - 1.0);
+            (len as f64 * (-0.5 * (middle / sigma).powi(2)).exp()) as f32
+        };
+        let near = (1..=look.min(SMART_NEAR)).map(|k| (k, 1));
+        let steps = near.chain((0..far / block).map(|n| (SMART_NEAR + 1 + n * block, block)));
+        Self { block, steps: steps.map(|(first, len)| (first, len, weight(first, len))).collect() }
     }
-    let r = radius.min(MAX_SMART);
-    let (offsets, prefilter) = smart_grid(r, samples);
-    let offsets: Vec<(isize, isize)> =
-        offsets.into_iter().filter(|o| o.hypot() <= r + 0.5 && *o != Vec2::ZERO).map(|o| (o.x as isize, o.y as isize)).collect();
-    let src = to16(px);
-    let blurred = smart_near(&src, w, prefilter);
-    let near = blurred.as_deref().unwrap_or(&src);
-    let t = levels(threshold);
-    for (y, (row, out)) in src.chunks_exact(w).zip(px.chunks_exact_mut(w)).enumerate().take(h) {
-        for (x, (c, o)) in row.iter().zip(out.iter_mut()).enumerate() {
-            let mut acc = c.map(u64::from);
-            let mut count = 1u64;
-            for (dx, dy) in &offsets {
-                let (sx, sy) = (x as isize + dx, y as isize + dy);
-                if sx < 0 || sy < 0 || sx as usize >= w || sy as usize >= h {
-                    continue;
-                }
-                let i = sy as usize * w + sx as usize;
-                let (Some(s), Some(own)) = (near.get(i), src.get(i)) else { continue };
-                // The neighbour itself and its surroundings both close enough: edges stay sharp.
-                if close(own, c, t) && close(s, c, t) {
-                    for (a, v) in acc.iter_mut().zip(s) {
-                        *a += *v as u64;
-                    }
-                    count += 1;
+}
+
+/// Joins `block` values (a power of two) starting at each position along its row or column.
+/// Only positions with a full block are read by [`smart_pass`].
+fn smart_blocks(values: &[f32], w: usize, rows: bool, block: usize, join: impl Fn(f32, f32) -> f32) -> Vec<f32> {
+    let mut values = values.to_vec();
+    let mut ahead = Vec::with_capacity(w);
+    for len in (0..block.ilog2()).map(|k| 1 << k) {
+        for y in 0..values.len() / w {
+            // The other half of the block; the values it is made of are not joined yet.
+            let half = if rows { y * w + len..(y + 1) * w } else { (y + len) * w..(y + len + 1) * w };
+            ahead.clear();
+            ahead.extend_from_slice(values.get(half).unwrap_or_default());
+            for (v, a) in values.iter_mut().skip(y * w).zip(&ahead) {
+                *v = join(*v, *a);
+            }
+        }
+    }
+    values
+}
+
+/// One pass of [`smart`] along the rows of `src` (`w` values each) or its columns: each value
+/// averaged with the values on both sides of it that `steps` names, weighted by their weights and by
+/// how close to it they (all values of a block) are, down to nothing `t` away. The walk each way keeps
+/// the smallest closeness it met, so nothing counts from beyond an edge.
+fn smart_pass(src: &[f32], out: &mut [f32], w: usize, rows: bool, SmartSteps { block, steps }: &SmartSteps, t: f32) {
+    let per_level = 1.0 / t;
+    let blocks = (*block > 1).then(|| {
+        let of = |join: fn(f32, f32) -> f32| smart_blocks(src, w, rows, *block, join);
+        [of(f32::min), of(f32::max), of(|a, b| 0.5 * (a + b))]
+    });
+    // For each value of a row: how close the values met so far on one side are, and the sum of the
+    // weights. The weighted sum of the values builds up in `out`.
+    let (mut kept, mut total) = (vec![1.0f32; w], vec![1.0f32; w]);
+    let h = src.len() / w;
+    for (y, (line, out)) in src.chunks_exact(w).zip(out.chunks_exact_mut(w)).enumerate() {
+        out.copy_from_slice(line);
+        total.fill(1.0);
+        for before in [true, false] {
+            kept.fill(1.0);
+            for (first, len, weight) in steps {
+                let last = first + len - 1;
+                let (skip, from) = match (rows, before) {
+                    (true, _) if last >= w => break,
+                    (true, true) => (last, y * w..(y + 1) * w - last),
+                    (true, false) => (0, y * w + first..(y + 1) * w - (len - 1)),
+                    (false, true) if last > y => break,
+                    (false, true) => (0, (y - last) * w..(y - last + 1) * w),
+                    (false, false) if last >= h - y => break,
+                    (false, false) => (0, (y + first) * w..(y + first + 1) * w),
+                };
+                let [low, high, mean] = blocks.as_ref().filter(|_| *len > 1).map_or([src; 3], |b| b.each_ref().map(Vec::as_slice));
+                let (Some(low), Some(high), Some(mean)) = (low.get(from.clone()), high.get(from.clone()), mean.get(from)) else { break };
+                let sums = kept.iter_mut().zip(&mut total).zip(out.iter_mut()).zip(line).skip(skip);
+                for ((((((kept, total), sum), c), low), high), mean) in sums.zip(low).zip(high).zip(mean) {
+                    *kept = kept.min(1.0 - (high - c).max(c - low) * per_level).max(0.0);
+                    *sum += weight * *kept * mean;
+                    *total += weight * *kept;
                 }
             }
-            *o = acc.map(|a| to8(((a + count / 2) / count).min(65535) as u16));
+        }
+        for (o, total) in out.iter_mut().zip(&total) {
+            *o /= total;
+        }
+    }
+}
+
+/// Smart Blur (Normal mode): blurs the colors within `radius` points where they are closer than
+/// `threshold` levels, so that edges stay sharp. Each channel is blurred by itself in passes along the
+/// rows and then the columns ([`smart_pass`]), as many as `samples` says ([`smart_passes`]). The
+/// object keeps its coverage, and `px` is a pixel's size in points.
+pub(super) fn smart(data: &mut [[u8; 4]], w: usize, h: usize, px: f64, radius: f64, threshold: f64, samples: u32) {
+    let sigma = smart_sigma(radius) / px;
+    let look = (SMART_TAIL * sigma).floor().min(w.max(h) as f64);
+    if w == 0 || look.is_nan() || look < 1.0 {
+        return;
+    }
+    let steps = SmartSteps::new(look as usize, sigma);
+    // Past 25 levels the threshold lets in less and less of what lies farther off.
+    let t = (if threshold <= 25.0 { threshold } else { 5.0 * threshold.sqrt() } / 255.0).max(1e-6) as f32;
+    let mut plane = vec![0.0f32; data.len()];
+    let mut next = vec![0.0f32; data.len()];
+    for k in 0..3 {
+        for (p, v) in data.iter().zip(&mut plane) {
+            let [_, _, _, a] = *p;
+            *v = match p.get(k) {
+                Some(&channel) if a > 0 => (f32::from(channel) / f32::from(a)).min(1.0),
+                _ => SMART_CLEAR,
+            };
+        }
+        for _ in 0..smart_passes(samples) {
+            smart_pass(&plane, &mut next, w, true, &steps, t);
+            smart_pass(&next, &mut plane, w, false, &steps, t);
+        }
+        for (p, &v) in data.iter_mut().zip(&plane) {
+            let [_, _, _, a] = *p;
+            if a > 0
+                && let Some(channel) = p.get_mut(k)
+            {
+                let a = f32::from(a);
+                *channel = (v.clamp(0.0, 1.0) * a).round().min(a) as u8;
+            }
         }
     }
 }
 
 /// Smart Blur's Edge Only (`overlay` false) and Overlay Edge (`overlay` true) modes: the pixels on
 /// an edge drawn white, over black or over the Normal mode's result ([`smart`]). A pixel is on an
-/// edge when one of the pixels the search reads within `radius` pixels of it (transparent beyond
+/// edge when one of the pixels the search reads within `radius` points of it (transparent beyond
 /// the raster) has a premultiplied channel more than `threshold` levels from its own and its
-/// channels add up to at least that pixel's. The search reads the Normal mode's offsets ([`smart_grid`]) for the whole
+/// channels add up to at least that pixel's. The search reads the offsets of [`smart_grid`] for the whole
 /// pixels of `radius`, kept within `radius`, from the pixels and, for a wide radius, from the
 /// box-blurred copy, and always the four nearest pixels. A straight step between two colors gives
 /// a line on the side whose channels add up to more, about `radius` wide (the whole pixels of
 /// `radius` while every pixel within it is read, and at least one pixel), and lines on both sides
-/// when the sums are equal. The white and the black keep the pixel's coverage.
-pub(super) fn smart_edges(px: &mut [[u8; 4]], w: usize, h: usize, radius: f64, threshold: f64, samples: u32, overlay: bool) {
-    let src = to16(px);
+/// when the sums are equal. The white and the black keep the pixel's coverage. `px` is a pixel's
+/// size in points.
+#[allow(clippy::too_many_arguments)] // the effect's four options
+pub(super) fn smart_edges(data: &mut [[u8; 4]], w: usize, h: usize, px: f64, radius: f64, threshold: f64, samples: u32, overlay: bool) {
+    let src = to16(data);
     let t = levels(threshold);
     let sum = |p: &Px16| p.iter().map(|v| u32::from(*v)).sum::<u32>();
-    let r = if radius.is_nan() { 0.0 } else { radius.min(MAX_SMART) };
+    let r = if radius.is_nan() { 0.0 } else { (radius / px).min(MAX_SMART) };
     // Spread over whole pixels, so that the outermost offsets lie within `r` and are kept.
     let (offsets, prefilter) = smart_grid(r.floor(), samples);
     let wide: Vec<(isize, isize)> = offsets.into_iter().filter(|o| o.hypot() > 1.0 && o.hypot() <= r).map(|o| (o.x as isize, o.y as isize)).collect();
@@ -244,29 +376,14 @@ pub(super) fn smart_edges(px: &mut [[u8; 4]], w: usize, h: usize, radius: f64, t
         }
     }
     if overlay {
-        smart(px, w, h, radius, threshold, samples);
+        smart(data, w, h, px, radius, threshold, samples);
     }
-    for ((p, c), on_edge) in px.iter_mut().zip(&src).zip(&edge) {
+    for ((p, c), on_edge) in data.iter_mut().zip(&src).zip(&edge) {
         let a = to8(c[3]);
         if *on_edge {
             *p = [a; 4];
         } else if !overlay {
             *p = [0, 0, 0, a];
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bilinear_samples_interior_edges_and_incomplete_rows() {
-        let pixels = [[4, 8, 12, 16], [20, 24, 28, 32], [36, 40, 44, 48], [52, 56, 60, 64]];
-        assert_eq!(bilinear(&pixels, 2, 2, 0.25, 0.5), [24.0, 28.0, 32.0, 36.0]);
-        assert_eq!(bilinear(&pixels, 2, 2, 1.5, 0.5), [18.0, 20.0, 22.0, 24.0]);
-        assert_eq!(bilinear(&pixels, 2, 2, -0.5, 0.0), [2.0, 4.0, 6.0, 8.0]);
-        assert_eq!(bilinear(&pixels[..3], 2, 2, 0.5, 0.5), [15.0, 18.0, 21.0, 24.0]);
-        assert_eq!(bilinear(&pixels, 2, 2, 2.0, 0.0), [0.0; 4]);
     }
 }

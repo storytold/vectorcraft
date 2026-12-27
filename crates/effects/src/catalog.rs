@@ -562,14 +562,14 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "blur.radial",
             "Radial Blur…",
             BLUR,
-            "{amount: 1..100 (10; spin: an arc of `amount`°, zoom: the content scaled by up to about ±amount/2 %), method: \"spin\"|\"zoom\" (\"spin\"), quality: \"draft\"|\"good\"|\"best\" (\"good\"; 16, 64 or 256 samples), centerX: 0..1 (0.5; the Blur Center across the object's bounds, 0 their left edge), centerY: 0..1 (0.5; the Blur Center down the object's bounds, 0 their top edge)} blurs around the Blur Center, which moves and scales with the object. A centerX or centerY outside 0..1 is refused",
+            "{amount: 1..100 (10; spin: an arc of `amount`°, zoom: the content scaled by up to about ±amount/2 %), method: \"spin\"|\"zoom\" (\"spin\"), quality: \"draft\"|\"good\"|\"best\" (\"good\"; 4, 16 or 32 samples a pixel, the fewer the grainier), centerX: 0..1 (0.5; the Blur Center across the object's bounds, 0 their left edge), centerY: 0..1 (0.5; the Blur Center down the object's bounds, 0 their top edge)} blurs around the Blur Center, which moves and scales with the object. A centerX or centerY outside 0..1 is refused",
             json!({"amount": 10.0, "method": "spin", "quality": "good", "centerX": 0.5, "centerY": 0.5}),
         ),
         r(
             "blur.smart",
             "Smart Blur…",
             BLUR,
-            "{radius: pt 0.1..100 (3), threshold: levels 0.1..100 (25; only colours closer than this blur together, so edges stay sharp), quality: \"low\"|\"medium\"|\"high\" (\"medium\"; 5, 7 or 9 samples across), blurMode: \"normal\"|\"edgeOnly\"|\"overlayEdge\" (\"normal\"; edgeOnly: the edges in white on black, overlayEdge: the edges in white over the blur)}. A pixel is on an edge when one of the pixels the search reads within the radius (all of them for a small radius, a grid of samples for a wide one) or one of its four nearest pixels differs from it by more than the threshold in a channel and its channels (alpha included) add up to at least that pixel's, so a step gives a line about as wide as the radius, and at least one pixel wide, on the side with the larger sum; the white and the black keep each pixel's coverage",
+            "{radius: pt 0.1..100 (3), threshold: levels 0.1..100 (25; only colors closer than this blur together, the closer the more, so edges stay sharp), quality: \"low\"|\"medium\"|\"high\" (\"medium\"; the object is blurred 2, 3 or 4 times over), blurMode: \"normal\"|\"edgeOnly\"|\"overlayEdge\" (\"normal\"; edgeOnly: the edges in white on black, overlayEdge: the edges in white over the blur)}. A pixel is on an edge when one of the pixels the search reads within the radius (all of them for a small radius, a grid of samples for a wide one) or one of its four nearest pixels differs from it by more than the threshold in a channel and its channels (alpha included) add up to at least that pixel's, so a step gives a line about as wide as the radius, and at least one pixel wide, on the side with the larger sum; the white and the black keep each pixel's coverage",
             json!({"radius": 3.0, "threshold": 25.0, "quality": "medium", "blurMode": "normal"}),
         ),
         r(
@@ -780,7 +780,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "pixelate.crystallize",
             "Crystallize…",
             PIXELATE,
-            "{cellSize: pt 3..300 (10)} redraws the object as polygon crystals of solid colour around random points about cellSize apart",
+            "{cellSize: pt 3..300 (10)} redraws the object as polygon crystals of solid color around random points about 0.7 cellSize apart. The object keeps its outline",
             json!({"cellSize": 10.0}),
         ),
         r(
@@ -829,7 +829,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "texture.stainedGlass",
             "Stained Glass…",
             TEXTURE,
-            "{cellSize: pt 2..50 (10), borderThickness: 1..20 (4; the lead between the panes, half a point wide per step, in the foreground colour: black), lightIntensity: 0..10 (3; a light behind the object's centre, fading out towards its corners)} redraws the object as single-coloured panes around random points about cellSize apart",
+            "{cellSize: pt 2..50 (10), borderThickness: 1..20 (4; the lead between the panes and along the object's bounds, 0.8 pt wide per step up to 0.7 of the distance between panes, in the foreground color: black), lightIntensity: 0..10 (3; a light behind the object's center, fading out towards its sides)} redraws the object as single-colored panes 2 cellSize + 2 pt apart. The object keeps its outline",
             json!({"cellSize": 10.0, "borderThickness": 4.0, "lightIntensity": 3.0}),
         ),
         r(
@@ -850,7 +850,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "video.ntscColors",
             "NTSC Colors",
             VIDEO,
-            "{} makes colours a television signal can't carry (luma plus chroma past 110 % of white, or luma minus chroma below −20 %) less saturated, keeping their brightness",
+            "{} darkens colors too saturated for a television signal, keeping their hue, until the signal can carry them: pure red turns to 181 of 255 and pure green to 210",
             json!({}),
         ),
     ];
