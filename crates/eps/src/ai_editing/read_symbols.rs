@@ -275,6 +275,11 @@ fn without_ids_in(n: &Node, places: &HashMap<NodeId, NodeId>) -> Node {
             on_path.members.iter_mut().for_each(|m| name(&mut m.id));
         }
     }
+    if let NodeKind::Text(t) = &mut new.kind
+        && let Some(fitted) = &mut t.fitted
+    {
+        name(&mut fitted.path);
+    }
     if let NodeKind::Blend { spec, .. } = &mut new.kind {
         for pair in &mut spec.matches {
             pair.keys.iter_mut().chain(pair.members.iter_mut().flatten().flatten()).for_each(name);

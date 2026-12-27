@@ -764,6 +764,7 @@ impl ObjectStyle {
             source_lines: t.source_lines.clone(),
             list_level_counts: t.list_level_counts.clone(),
             type_path_paint: t.type_path_paint.clone(),
+            fitted: t.fitted.clone(),
             cached_bounds: None,
             cached_baselines: Vec::new(),
             cached_ink: None,

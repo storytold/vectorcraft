@@ -13,6 +13,7 @@ use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::separated::{InkPlate, MAX_NAME, Separated};
 use vectorcraft_engine_art::clip_group;
 use vectorcraft_render::draws_transparent_bitmap;
+use vectorcraft_tools::builder::is_live_group;
 
 use super::analysis::{
     Clips, Faces, LiveClipWork, OutlineOutput, Scratch, TOO_MANY_GRAPHICS, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, clear_shape, clip_outline_path,
@@ -5179,24 +5180,6 @@ pub fn group_clip_layers(d: &mut Document, roots: Vec<NodeId>, layers: &[NodeId]
     let mut roots: Vec<NodeId> = roots.into_iter().filter(outside).chain(groups.iter().map(|(group, _)| *group)).collect();
     roots.sort_by_cached_key(|id| d.index_path(*id));
     (roots, groups)
-}
-
-/// Whether the members of group `n` are parts of one live object, which can keep hidden parts such
-/// as the source image of an Image Trace object.
-fn is_live_group(n: &Node) -> bool {
-    let x = n.extras();
-    n.is_compound_shape()
-        || x.trace.is_some()
-        || crate::art::is_trace_group(n)
-        || x.shaper.is_some()
-        || x.graph.is_some()
-        || x.dimension.is_some()
-        || x.flare.is_some()
-        || x.objects_on_path.is_some()
-        || x.generated.is_some()
-        || x.live_paint_gaps.is_some()
-        || x.clip_pieces
-        || vectorcraft_tools::builder::is_live_paint(n)
 }
 
 /// Whether `n`, a member of what [`take_unflattened`] takes, clips or shows a sublayer or group that

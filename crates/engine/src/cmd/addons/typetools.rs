@@ -275,7 +275,7 @@ fn pen_at(lay: &vectorcraft_text::TextLayout, (byte, kind, nth): GlyphKey) -> Op
 /// object's own text space, so its transform stays). Type on a Path Options are dropped, and
 /// Dynamic Text is turned off at the sizes it draws the text at. None for other type, or when it
 /// can't be placed.
-fn released_text(t: &TextObject) -> Option<TextObject> {
+pub(in crate::cmd) fn released_text(t: &TextObject) -> Option<TextObject> {
     let TextKind::OnPath { path, .. } = &t.kind else { return None };
     let db = vectorcraft_text::FontDb::global();
     // Where the first drawn character sat; characters before an open path's start come before it
@@ -291,6 +291,7 @@ fn released_text(t: &TextObject) -> Option<TextObject> {
     // Point type has no brackets to fit: it keeps the sizes the path drew it at.
     bake_dynamic_text(&mut out);
     out.kind = TextKind::Point;
+    out.fitted = None;
     out.path_effect = Default::default();
     out.path_align = Default::default();
     out.path_spacing = 0.0;

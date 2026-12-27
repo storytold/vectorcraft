@@ -92,9 +92,10 @@ use vectorcraft_doc::{AnchorRef, Dash, LineCap, Node, NodeId, NodeKind, Selectio
 use crate::bbox::move_delta;
 use crate::corners::{self, CornerDrag};
 use crate::distort::perspective::PerspectiveGrid;
+use crate::fit_text::{TrackingDrag, tracking_overlays};
 use crate::guides::{HandleHover, HandleSnap, HoverScope, Leave, PointSnap, Targets};
 use crate::meshedit::{EditPoints, MeshEdit, is_gradient_mesh, moved_grid_at};
-use crate::pathtype::{self, BracketDrag, near_bracket};
+use crate::pathtype::{self, BracketDrag};
 use crate::rulerguide::GuideEdit;
 use crate::select::{
     MoveSnap, center_still_held, edge_still_held, held_on_path, hit_center, hold_point, is_area_type, is_path_type, matrix_json, release_guide_at,
@@ -241,6 +242,8 @@ enum State {
     Corner(CornerDrag),
     /// Dragging a bracket of type on a path.
     Bracket(BracketDrag),
+    /// The round handle at the end of text that follows a path.
+    Tracking(Box<TrackingDrag>),
     /// Dragging a point of a blend's spine from `from`.
     SpinePoint {
         id: NodeId,
@@ -1185,6 +1188,17 @@ fn over_path_type_anchor(cx: &ToolContext, p: Point) -> bool {
     hit_anchor(cx, p, cx.point_tol()).is_some_and(|(id, ..)| cx.doc.node(id).is_some_and(is_path_type))
 }
 
+/// The drag that a press of `ev` starts on a bracket or on the tracking handle of selected type on
+/// a path, whichever is nearer.
+fn path_type_drag(cx: &ToolContext, ev: &PointerEvent) -> Option<State> {
+    let bracket = pathtype::bracket_distance(cx, ev.pos);
+    let state = match TrackingDrag::hit(cx, ev.pos) {
+        Some((handle, away)) if bracket.is_none_or(|d| away < d) => State::Tracking(Box::new(handle)),
+        _ => State::Bracket(BracketDrag::hit_any(cx, ev)?),
+    };
+    (!over_path_type_anchor(cx, ev.pos)).then_some(state)
+}
+
 /// The anchor of `pd`, the drawn path of object `id`, within `tol` of `p` nearest to it: (subpath,
 /// anchor, where it is). Anchors that a clipping mask hides are left out ([`Masks`]). Of anchors
 /// on top of each other, such as the two ends a cut leaves, a direct-selected one comes first.
@@ -1910,7 +1924,7 @@ impl Tool for DirectSelectionTool {
         if CornerDrag::hit(cx, &ev, true).is_some_and(|c| !(c.on_unpicked() && c.widget_center().is_some_and(|w| yields_to_point(cx, p, w)))) {
             return false;
         }
-        if !over_path_type_anchor(cx, p) && BracketDrag::hit_any(cx, &ev).is_some() {
+        if path_type_drag(cx, &ev).is_some() {
             return false;
         }
         if self.spine.filter(|(id, _)| cx.selection.contains(*id)).and_then(|sel| hit_spine_handle(cx, sel, p, point)).is_some() {
@@ -2087,10 +2101,8 @@ impl Tool for DirectSelectionTool {
                     self.state = State::Corner(c);
                     return vec![];
                 }
-                if !over_path_type_anchor(cx, p)
-                    && let Some(b) = BracketDrag::hit_any(cx, ev)
-                {
-                    self.state = State::Bracket(b);
+                if let Some(drag) = path_type_drag(cx, ev) {
+                    self.state = drag;
                     return vec![];
                 }
                 if let Some(sel) = self.spine.filter(|(id, _)| cx.selection.contains(*id))
@@ -2300,6 +2312,15 @@ impl Tool for DirectSelectionTool {
                 self.state = State::Idle;
                 b.finish()
             }
+            (PointerKind::Drag, State::Tracking(mut t)) => {
+                let out = t.drag(cx, p);
+                self.state = State::Tracking(t);
+                out
+            }
+            (PointerKind::Up, State::Tracking(t)) => {
+                self.state = State::Idle;
+                t.finish()
+            }
             (
                 PointerKind::Up,
                 State::MoveAnchors { began, .. } | State::MoveObject { began, .. } | State::Segment { began, .. } | State::TypeArea { began, .. },
@@ -2342,6 +2363,8 @@ impl Tool for DirectSelectionTool {
                     out.extend(picked_handle_overlays(cx, &self.picked_handles(cx)));
                     let drag = if let State::Bracket(b) = &self.state { Some(b) } else { None };
                     out.extend(pathtype::overlays(cx, self.bracket_hover, drag));
+                    let drag = if let State::Tracking(t) = &self.state { Some(&**t) } else { None };
+                    out.extend(tracking_overlays(cx, drag));
                 }
                 if matches!(self.state, State::Handle { .. } | State::Handles { .. } | State::MoveAnchors { .. } | State::MoveObject { .. }) {
                     out.extend(self.guides.iter().cloned());
@@ -2419,8 +2442,17 @@ impl DirectSelectionTool {
         {
             return Cursor::CornerRadius;
         }
-        if !self.group && (matches!(self.state, State::Bracket(_)) || near_bracket(cx, p) && !over_path_type_anchor(cx, p)) {
-            return Cursor::PathBracket;
+        if !self.group {
+            let hover = || path_type_drag(cx, &PointerEvent::new(PointerKind::Move, p.x, p.y));
+            match &self.state {
+                State::Bracket(_) => return Cursor::PathBracket,
+                State::Tracking(_) => return Cursor::ArrowHollow,
+                _ => match hover() {
+                    Some(State::Bracket(_)) => return Cursor::PathBracket,
+                    Some(_) => return Cursor::ArrowHollow,
+                    None => {}
+                },
+            }
         }
         let rest = if self.group { Cursor::GroupSelection } else { Cursor::ArrowHollow };
         if !self.group {
@@ -2807,7 +2839,7 @@ impl DirectSelectionTool {
     fn press_comes_before_mesh_point(&self, cx: &ToolContext, p: Point, mods: Mods) -> bool {
         let ev = PointerEvent::new(PointerKind::Down, p.x, p.y).with_mods(mods);
         CornerDrag::hit(cx, &ev, true).is_some_and(|c| !(c.on_unpicked() && c.widget_center().is_some_and(|w| yields_to_point(cx, p, w))))
-            || (BracketDrag::hit_any(cx, &ev).is_some() && !over_path_type_anchor(cx, p))
+            || path_type_drag(cx, &ev).is_some()
             || self.over_focused_spine_handle(cx, p)
     }
 
@@ -2933,6 +2965,7 @@ impl DirectSelectionTool {
             }
             State::Corner(c) => *c = c.on_resized(now, ev, true),
             State::Bracket(b) => *b = b.clone().on_resized(now),
+            State::Tracking(t) => **t = (**t).clone().on_resized(now),
             State::Mesh => self.mesh.on_resized(now),
             State::Handle { id, si, ai, out, drag: Some(drag) } => {
                 if let Some((at, handle)) = handle_ends(now, *id, (*si, *ai, *out)) {
