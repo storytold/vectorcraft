@@ -4480,7 +4480,7 @@ mod tests {
 
     #[test]
     fn a_box_grows_by_the_rounding_of_the_space_its_art_is_written_in() {
-        let own = Rect::new(16_384.0, 0.0, 16_384.0009, 1.0);
+        let own = Rect::new(16_384.0, 0.0, 16_384.000_9, 1.0);
         let enlarged = Affine::new([4096.0, 0.0, 0.0, 1.0, -4096.0 * 16_384.0, 0.0]);
         let shown = enlarged.transform_rect_bbox(own);
         // The file holds 16384 for the right edge.
