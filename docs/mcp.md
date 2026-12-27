@@ -2097,7 +2097,7 @@ cannot be captured, the press acts at once.
 | `set_paint` | `{fill?, stroke?, strokeWidth?, ids?}` | Applies to the selection (or `ids`) and becomes the default for new art, as one undo step; when one of them is refused, none is kept. Two or more run as one `command.batch`, which first keeps a drag in progress as its own undo step and drops a dialog's live preview, also when it is then refused. Returns `{applied, objects}`: `objects` is the number of objects painted, as the `objects` of the `paint.setFill`, `paint.setStroke` and `stroke.set` replies (the largest of them): a selected group counts the objects inside it. When it is 0, a `note` says that only the paint for new art changed. When some of those commands painted objects and others painted none (a fill while the Shape Builder is the active tool, say), `unpainted` lists the commands that painted none, with a `note`. |
 | `press_key` | `{key, mods?}` | Remote: a real key event. While a tool's on-canvas value box has the keys, a Paste or Paste Without Formatting shortcut types the first line of the system clipboard's text in the active value; after a Copy or Cut whose formats could not be written to the system clipboard, while the clipboard still holds the text it held then, it types that copy's text instead. A paste pressed while VectorCraft is still writing a Copy or Cut types the clipboard's text after the write, so the reply can come first; a key the box takes before then cancels the paste, and the status bar says so. While the box shows a value, Select All selects the active value's typed text, so the next character replaces it, Copy puts the active value's text as the box shows it on the system clipboard, and Cut does the same and empties a typed value; the document does not change. Headless: runs the command or tool bound to that shortcut, or sends the key to the busy tool (digits too: `5` while dragging with the Perspective Selection tool; `e` while dragging a Selection or Group Selection marquee; `c` and `f` while dragging out an arc; `f`, `v`, `x` and `c` while dragging out a rectangular or polar grid). While a tool's on-canvas value box is open (the Circle tool's Diameter and Angle), a Paste or Paste Without Formatting shortcut fails instead of pasting objects, since headless has no system clipboard; type the value instead. While that box shows a value, a Copy or Cut shortcut fails for the same reason, and a Select All shortcut selects the active value's typed text and replies `{handledBy: "tool"}`. |
 | `type_text` | `{text}` | Remote only. |
-| `answer_dialog` | `{set?: [{field, value?}], action?}` | Remote only. Sets fields of the app's open dialog in the order given with one `ui.dialog.set {fields, action?}` (a missing `value` is `null`). The app stores all of them or none, then answers that same dialog with `action` in the same request: `confirm` (OK) or `cancel`. Another connection cannot open a dialog between the two steps. An app older than 0.24.0 ignores the `action` of a `ui.dialog.set`, so `answer_dialog` then sends a separate `ui.dialog.confirm` or `ui.dialog.cancel`. That request answers whichever dialog is open when it arrives, so a dialog that another client or the user opens between the two requests is answered instead. When the app refuses the `ui.dialog.set`, for example because no dialog is open, the call is an error and the dialog is not confirmed or canceled. `set` takes the fields that `ui.dialog.set` takes ([Control protocol](control-protocol.md)): of the `__` fields, only the dialog's controls held under a `__` name (such as Transform Each's `__constrain` or the Preferences `__search`). A question that asks before a command runs, and the parameter dialog of a command, do not take the command or its fixed parameters as fields: `__command`, `__params` and any other field the dialog does not take are refused (in most dialogs "unknown field `<field>`"), so OK runs what the dialog was opened for. `action` alone is sent as `ui.dialog.confirm` or `ui.dialog.cancel`. Give `set`, `action` or both; `set` holds at most 256 fields. `inspect_ui` shows the open dialog and its fields as `ui.dialog`. Returns `{dialog, result}`: the dialog after the fields were set (or `null`; under a read root, Preferences leaves out the folder preferences outside it, as `inspect_ui` does) and the reply to `confirm` or `cancel` (or `null`). When OK in Swatch Conflict moves to the next conflict, `result` is `null` and the dialog stays open, so use `inspect_ui` to see whether another answer is needed and check the paste separately (for example, with `inspect_document`). After `invoke_menu` `app.quit`, `file.close` or `file.closeAll` replies `{"pending": "saveChanges"}`, `{action: "confirm"}` saves, `{set: [{field: "choice", value: "dontSave"}], action: "confirm"}` closes without saving, and `{action: "cancel"}` cancels the close or quit. `choice` takes `save`, `dontSave` or `cancel`; while more modified documents wait to be asked about, adding `{field: "applyToAll", value: true}` to `set` gives the same answer for each of them. |
+| `answer_dialog` | `{set?: [{field, value?}], action?}` | Remote only. Sets fields of the app's open dialog in the order given with one `ui.dialog.set {fields, action?}` (a missing `value` is `null`). The app stores all of them or none, then answers that same dialog with `action` in the same request: `confirm` (OK) or `cancel`. Another connection cannot open a dialog between the two steps. An app older than 0.24.0 ignores the `action` of a `ui.dialog.set`, so `answer_dialog` then sends a separate `ui.dialog.confirm` or `ui.dialog.cancel`. That request answers whichever dialog is open when it arrives, so a dialog that another client or the user opens between the two requests is answered instead. When the app refuses the `ui.dialog.set`, for example because no dialog is open, the call is an error and the dialog is not confirmed or canceled. `set` takes the fields that `ui.dialog.set` takes ([Control protocol](control-protocol.md)): of the `__` fields, only the dialog's controls held under a `__` name (such as Transform Each's `__constrain` or the Preferences `__search`). A question that asks before a command runs, and the parameter dialog of a command, do not take the command or its fixed parameters as fields: `__command`, `__params` and any other field the dialog does not take are refused (in most dialogs "unknown field `<field>`"), so OK runs what the dialog was opened for. `action` alone is sent as `ui.dialog.confirm` or `ui.dialog.cancel`. Give `set`, `action` or both; `set` holds at most 256 fields. `inspect_ui` shows the open dialog and its fields as `ui.dialog`. Returns `{dialog, result}`: the dialog after the fields were set (or `null`; under a read root, Preferences leaves out the folder preferences outside it, as `inspect_ui` does) and the reply to `confirm` or `cancel` (or `null`). When OK in Swatch Conflict moves to the next conflict, `result` is `null` and the dialog stays open, so use `inspect_ui` to see whether another answer is needed and check the paste separately (for example, with `inspect_document`). After `invoke_menu` `app.quit`, `file.close` or `file.closeAll` replies `{"pending": "saveChanges"}`, `{action: "confirm"}` saves, `{set: [{field: "choice", value: "dontSave"}], action: "confirm"}` closes without saving, and `{action: "cancel"}` cancels the close or quit. When `app.quit` replies `{"pending": "generateImageQuit"}`, a picture of the Generate Image panel is still being made or not private yet, and only the person at the computer can quit in the dialog that opened. `choice` takes `save`, `dontSave` or `cancel`; while more modified documents wait to be asked about, adding `{field: "applyToAll", value: true}` to `set` gives the same answer for each of them. |
 | `invoke_menu` | `{command, params?}` | Invokes a menu item by command id. In the desktop app, while a tool's on-canvas value box has the keys, `edit.paste` and `edit.pasteWithoutFormatting` without `params`, or with `params` null or an empty object, type the first line of the clipboard's text, trimmed, in the box as the menu items do, leaving out the characters the value does not take, and reply `{handledBy: "valueBox"}`, or fail with "The clipboard holds no text to paste", "The value box took none of the pasted text" or, while another app holds the clipboard open, "Couldn't paste from the clipboard: another app is using the clipboard. Try pasting again."; with a non-empty `params` object, and through `run_command`, they paste objects. While the box also shows a value, `select.all`, `edit.copy` and `edit.cut` without `params`, or with `params` null or an empty object, act on its active value as the shortcuts do (`press_key`) and reply `{handledBy: "valueBox"}`, or fail with the tool's error when it refuses the edit; with a non-empty `params` object, and through `run_command`, they act on the document. A paste, `select.all` and `edit.cut` in the box cancel a paste shortcut whose text has not been typed yet, and the status bar says so; `edit.copy` leaves one whose clipboard read is running or done, and cancels one that still waits for an earlier Copy or Cut to be written, which it replaces. UI commands such as `view.*` and `window.*` are in `command_list` with `ui: true`; running them needs the desktop app (`--connect`). With an active document in the desktop app, a plug-in command with parameters opens its own dialog when given no `params` or only `ids`. If no document is active, `invoke_menu` runs the plug-in command directly as `engine.execute` does. The app refuses `attributes.openUrl`, `file.export.svg.browser`, `file.saveForWeb.browser` and `file.showPackage` for every control and MCP request, since each opens another app, so the headless error for them does not suggest `--connect`. |
 | `open_panel` | `{panel}` | Remote only. `panel` is a panel id (`layers`, `swatches`, `colorGuide`, …, as `window.panel` takes) or its display label (`"Color Guide"`), in any case. |
 | `screenshot` | `{path?, scale?, artboard?, window?, max_side?, viewport?, traceViews?}` | Returns MCP image content (`image/png`, base64) plus a text block. Renders the artboard with the pixels of a PNG `export` with `background: "white"` at the same scale; `traceViews:true` draws Image Trace objects in the view set with `imageTrace.setView`, as in the app's window. An artboard render draws linked images and placed documents from their files and the artboard's background color behind its art, leaves out the temporary layer of symbol or opacity mask editing, and its text block has `warnings` when a PNG `export` gives them, in its order and wording: type on the artboard that doesn't fit its frame, a stroke outline drawn with its inner lobes, an image that couldn't be decoded and is missing from the picture, a Rasterize image made at the resolution of the drawing around it, type in a font or style that isn't available, and a linked file that can't be read (its preview is drawn). `window:true` captures the app window (remote only), as `ui_screenshot` does, and `max_side` (1–4096, window captures only) scales the returned image down as described for `ui_screenshot`. `viewport` (window captures only) names the window to capture, as described for `ui_screenshot`. With `path` the backend (the headless session or the app) writes the PNG there too; a window capture written there keeps its full size with `max_side`. An app that does not send the image back writes a window capture without `path` to a file in a new folder inside the system's temporary folder (on Unix only the user can open it); the server reads the file and then removes the folder, also when the capture or the read fails. |
@@ -2188,6 +2188,14 @@ edited kind from the active type path row. Repainting a type path stroke cleared
 weight with `paint.setStroke`, `paint.editGradient` or `paint.setGradientGeom`, keeping its other stroke options.
 `paint.setGradientGeom` also accepts `typePath: objectId` to edit only that selected type path, as a Gradient tool
 click does. It requires a type path selection and no `ids` or `id`; an invalid or unselected id is refused.
+`paint.setFill`, `paint.setStroke`, `stroke.set` and `object.setOverprint` accept `typePaths: true` with `ids` or `id`:
+they then paint the type paths of the named area type and type on a path instead of the characters, whatever is
+selected. Without `item`, `object.setOverprint` edits every row of the kind, and the others edit the topmost one.
+With `aligned: true`, `item` is a row of the first named type path, and a type path without a matching row stays as it is.
+`appearance.setItem` accepts `typePaths` too, and its `index` is then a row of the first named type path. An
+id that has no type path is refused, and so is type that is hidden or locked, in a hidden or locked layer or group, or
+on a locked artboard. `target` makes no difference here: null counts as omitted, and a value other than `object` or
+`contents` is refused.
 In Outline view (`view.outline`), an area type frame or a type on a path's path draws as a black hairline whether or
 not it has paint of its own; type in perspective draws neither.
 The Gradient tool skips art regenerated from a graph design. Editable series paths can still show their gradients.
@@ -2489,9 +2497,17 @@ store the rest of a graphic style's look (more fill and stroke rows, effects, an
 loses it when the graph is drawn again. When the graph is drawn again, columns, bars, wedges, areas, markers and legend
 swatches take the stored fill and stroke. A thin line takes the stored stroke and has no fill. A Filled Lines band takes
 the stored fill, or the stored stroke when no fill is stored and that stroke has paint, and has a 0.25 pt black
-outline, so these commands do not store a stroke paint or weight for a series that draws a band. They do not store its
-caps, joins, miter limit or dashes either, and `stroke.set` and Global Edit store none of these. This also holds for a
-stroke set on a marker or the legend swatch of such a series, which loses it when the graph is drawn again. Except for
+outline, so these commands do not store a stroke paint or weight set on a band. They do not store its
+caps, joins, miter limit or dashes either, and `stroke.set` and Global Edit store none of these. A stroke set on a
+marker or the legend swatch beside a band is stored: the markers and the swatch take it when the graph is drawn again,
+and so does the series' line once Draw Filled Lines is turned off. The band keeps the fill it had, which the graph saves
+as `bandFill` in its series paints until the series stores a fill, or a stroke set while it draws no band.
+The graph saves the band's outline overprint as `bandOverprint` when a marker or swatch edit changes the shared stroke
+overprint. An outline edit updates `bandOverprint` if it exists, or creates it if the series keeps a painted stroke and
+the outline's new setting differs from the shared setting. Without a saved `bandOverprint` or a kept painted stroke,
+an outline edit sets the shared stroke overprint. Taking the marker's stroke away clears the stored one, and the line
+then has its default stroke. These are VectorCraft's own rules.
+Except for
 `paint.swap`, these commands still store a stroke opacity and blend mode set on a band, and the band's outline takes them. Graph
 designs keep their own paint. A row that had no
 paint before the command and has none after it does not change the paint the graph stores. `paint.setFill`,
@@ -3660,11 +3676,14 @@ conflict if a retained embedded font cannot draw the glyphs shown in that line. 
 the retained font can draw only as separate letters. The replacement of a span that covers several lines or styles is
 divided over them by VectorCraft's own rule: where the glyphs draw its characters, each line and style takes those its
 glyphs draw, and otherwise each takes a share of its whole words, or lines alone take whole characters when there are
-fewer words than lines. A replacement that can't be divided goes to the first line or style that shows something. Where
+fewer words than lines. A replacement that can't be divided goes to the first line or style that shows something, and
+the text of an invisible glyph goes to the visible one after it. Where the visible glyphs are in a retained embedded
+font and can't draw the whole replacement, the invisible glyphs keep all of it, and the visible ones, before or after
+them, come in as outlines. Where
 other art, a clip or a transparency change comes between its glyphs, only the glyphs before that share the replacement.
-A stroke drawn after that over the first glyph of a part comes in as editable type of its own with the text of that
-part. One over only the other glyphs of the part comes in as an outline, and so does one in a retained embedded font
-that doesn't draw all of the part.
+Strokes drawn after that over every glyph of a part, all alike, come in as editable type of their own with the text of
+that part. Strokes over only some glyphs of the part, or unlike each other, come in as outlines, and so does a glyph
+drawn after that whose text only invisible glyphs have.
 A glyph with ink in a retained embedded font stays as outlines on a line that doesn't hold its characters. If the
 conflicting line has no painted ink, the importer reports the conflict and adds no artwork for the line. A line that also
 contains a Type 3 glyph keeps its existing text import behavior and does not report a retained-font glyph conflict.
@@ -3875,6 +3894,12 @@ other in the file (text knockout off, or glyphs of two text objects) comes in as
 Where only see-through strokes overlap, over opaque fills with replacement text (`ActualText`) or, with text knockout
 off, over fills that come in as type apart from them, they stay type, and a warning says that they can look different.
 With replacement text, a line whose overlapping strokes have more than eight opacities can still come in as outlines.
+For type that is both filled and stroked with text knockout off, see-through strokes that reach other letters are no reason
+for this when the fills do not overlap: a warning says that the letters do not show through each other there as in the file.
+See-through strokes that overlap are no reason for this on a line with replacement text (`ActualText`) and opaque fills,
+at up to eight stroke opacities: it stays type, with a warning that the strokes are over the fills of all its letters.
+See-through text that one operator fills and strokes with text knockout off also stays type where only its strokes
+overlap, with or without `ActualText`. A warning says that the letters don't show through each other there.
 `textAs: "outlines"` keeps the glyph outlines the file draws instead
 (its embedded fonts, installed or not). Without `textAs`, `textAsDefault` (`text` or `outlines`) decides the text of
 a PDF that carries neither an editor's copy of its art nor a VectorCraft document and is not opened with `linkPages`
@@ -5721,8 +5746,9 @@ through `$`:
   entry `[i]` gives. Each page item
   (https://ai-scripting.docsforadobe.dev/jsobjref/PageItem/) has `typename`, `parent`, `name`, `note` (the
   Attributes panel's note, trimmed as `attributes.set` trims it), `hidden`, `locked`, `selected` (assigning it adds
-  or removes only that object, as `select.add` and `select.toggle` do, and the other objects stay selected as they
-  were), `opacity` (0 to
+  or removes only that object, as `select.add` with `whole: true` and `select.toggle` do, and the other objects stay
+  selected as they were; a path with only some anchors or segments selected reads `true`, and assigning `true` selects
+  it whole, which is VectorCraft's own rule), `opacity` (0 to
   100), `blendingMode` (the object's own blend mode as a `BlendModes` value such as `"BlendModes.MULTIPLY"`
   (https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/), set with `object.setProps`; `COLORBLEND` and `SATURATIONBLEND` are the Color and Saturation modes, and any other value
   throws `blendingMode needs a BlendModes value`), `position`, `left`, `top`, `width`, `height`, `geometricBounds`, `visibleBounds`, `controlBounds` (the
@@ -5968,7 +5994,7 @@ through `$`:
   beside it from 1 at the bottom, leaving out art; each scan counts toward the script's operation budget.
   `zOrder` with `BRINGFORWARD` or `SENDBACKWARD` moves it past
   the next layer beside it and any art between them.
-  `hasSelectedArtwork = true` adds the layer's shown, unlocked art to the selection (`select.add`), and `false`
+  `hasSelectedArtwork = true` adds the layer's shown, unlocked art to the selection, each object whole (`select.add` with `whole: true`), and `false`
   deselects only the layer's art (`select.toggle`); the rest of the selection, ruler guides included, stays. A layer
   with nothing to add or deselect runs no command. Each assignment counts the current selection toward the script's
   operation budget, and `true` also counts every node of the layer it looks at, hidden and locked ones included.
@@ -6612,8 +6638,11 @@ through `$`:
   selected anchors and segments that the path no longer has are deselected, and the path is deselected when none of
   its selected anchors is left or it has no points. `path.setAnchors` does the same, run on its own or played again
   from an action, and refuses new geometry whose bounds reach past the document's coordinate limit (4000000 points
-  from the origin on either axis, 1000000000 on an infinite canvas), whether or not the path is selected. With Global Edit on, the change is passed on to the other
-  members from what is still selected after the lost points are deselected.
+  from the origin on either axis, 1000000000 on an infinite canvas), whether or not the path is selected. It takes area
+  type and type on a path outside perspective too, and replaces their type path: each subpath then needs at least two
+  anchors, a new height along the frame's own axes turns Auto Size off, and subpaths equal to the ones the type has
+  record no undo step. With Global Edit on, the change is passed on to the other members from what is still selected
+  after the lost points are deselected.
   `PathPoint.remove()` keeps the rest of the direct selection: selected anchors after the removed point are renumbered and stay
   selected, except that a selected segment that starts or ends at the removed point is deselected, and so is its other
   anchor unless another selected segment still uses it. When every anchor left is selected and no segment is, the
@@ -6870,9 +6899,10 @@ through `$`:
     the curve's own parameter in that segment, so 1.5 is halfway through the second segment's parameter range, and the
     number of segments is the end of the path. A value below 0 or past that number throws. `endTValue` of type with no
     end bracket reads the number of segments on an open path and the start's place on a closed one, where it moves with
-    the start; setting `endTValue` on a closed path always gives it a bracket, which stays. Type that starts
-    before an open path's start reads 0, and setting `startTValue` to 0 runs the command and brings it to the path's
-    start.
+    the start; setting `endTValue` on a closed path always gives it a bracket, which stays. On a closed path, an end less
+    than a billionth of the path's length past the start is at the start, and the type goes all the way round. Type that
+    starts before an open path's start reads 0, and setting `startTValue` to 0 runs the command and brings it to the
+    path's start.
   - `anchor` is `[x, y]`, where point type's first baseline starts, in script coordinates; setting it moves the type
     with `object.move`. Type in perspective gives the place it is drawn at.
   - `opticalAlignment` is Optical Margin Alignment (`type.opticalMarginAlignment`), set on every frame of the frame's
@@ -6886,7 +6916,43 @@ through `$`:
 
   The area members throw for a frame that is not area type, the path members for one that is not type on a path, and
   `anchor` for one that is not point type, read or set. A bad value throws and changes nothing. These ranges, the meaning
-  of a T value and the errors are VectorCraft's own rules. A `TextRange`
+  of a T value and the errors are VectorCraft's own rules.
+
+  `TextFrame.textPath` is read-only: the `TextPath` (https://ai-scripting.docsforadobe.dev/jsobjref/TextPath/) of area
+  type or type on a path. It has:
+  - `pathPoints`, `closed`, `area` and `setEntirePath()`, which work as a `PathItem`'s do and are written with
+    `path.setAnchors`;
+  - `position`, `left`, `top`, `width` and `height`, the box of the path without its stroke. Setting one moves or scales
+    the path alone, and the characters keep their size;
+  - the fill, stroke and overprint members of a `PathItem`, which are the type path's own paint; the characters keep
+    theirs;
+  - `selectedPathPoints` and `selected` of a point. The points of a type path are selected together. All of them read
+    `ANCHORPOINT` while the type is selected, as a type path or as an object, or a group that holds it is, and
+    `NOSELECTION` otherwise. Assigning `ANCHORPOINT` selects the type path (`select.typePath`) next to other selected type
+    paths, or adds the type (`select.add`) when anything else is selected, ruler guides included, which stay selected.
+    `NOSELECTION` deselects it (`select.remove`). A loop that gives the points different values leaves all of them with
+    the last value it assigned. Assigning `ANCHORPOINT` throws for type that cannot be selected, and `NOSELECTION` throws
+    in a selected group. Assigning the frame to `document.selection`, or `true` to its `selected` or its layer's
+    `hasSelectedArtwork`, selects the type itself when only its type path is selected. Each `select.add` here also turns
+    the other selected type paths into their type, because type paths are selected only next to each other;
+  - `evenodd`, `opacity` and `blendingMode`, which read `false`, `100` and `BlendModes.NORMAL`. A type path fills by the
+    nonzero rule and has no opacity or blend mode of its own. Assigning the value it reads does nothing, and another value
+    throws. The text frame's `opacity` and `blendingMode` change the path and the characters together;
+  - `parent` (the frame's), `editable` and `typename`.
+
+  These are VectorCraft's own rules: `textPath` of point type and of type in perspective throws. A width or height is more
+  than 0 and at most 3,999,856 points, on an infinite canvas too. A size or position in range still throws when the path
+  would reach past the document's coordinate limit (4,000,000 points from the origin on either axis, 1,000,000,000 on an
+  infinite canvas). A size the path does not have, such as the height of a level line, cannot be set. A change to the
+  height of an area type frame along the frame's own axes turns Auto Size off. For a frame turned by 90 degrees, a new
+  `width` makes that change and a new `height` does not. Setting the height the path already has leaves Auto Size on. A
+  type path keeps at least two points in each subpath: `setEntirePath()` with fewer throws, and so does writing the
+  points of a path left with fewer, which keeps the points it had. Opening a closed path removes an end bracket before
+  the start or within 1e-9 of the path's length after it, and moves a start at the path's end to its start. A `TextPath` stops working (`Stale page item`) when its frame is deleted or becomes point type. A
+  hidden or locked frame can be read, and a change to its path throws `Cannot edit`. `clipping`, `guides`, `note`,
+  `polarity` and `resolution` throw an error that says they are not available yet.
+
+  A `TextRange`
   (https://ai-scripting.docsforadobe.dev/jsobjref/TextRange/) has
   `contents`, `start`, `end`, `characterOffset` (the same as `start`), `length`, `parent` (its frame), `characters`,
   `words`, `paragraphs`, `characterAttributes`, `paragraphAttributes`, `getParagraphLength()`, `getTextRunLength()`,
@@ -6964,7 +7030,7 @@ through `$`:
   itself throws. Such a move, a copy or move of an empty range and a case change that changes no character add no step
   for `app.undo()`, which then takes back the edit before them. Every other call is one step, also when the text
   then reads the same, as when the first character of `aa` moves to the end, and one that throws changes nothing. Members
-  the help pages list that are not here, such as `TextFrame.textPath` and `TextRange.kerning`, throw an error that says
+  the help pages list that are not here, such as `TextRange.kerning`, throw an error that says
   they are not available yet, and `start`,
   `end`, `characterOffset` and `orientation` cannot be set yet.
 - Selected text: `TextRange.select(addToDocument?)` selects the range's text and `TextRange.deSelect()` takes the
@@ -8774,6 +8840,9 @@ source art stays at its bottom.
 `select.set {ids}` replaces the selection, `select.add {ids}` adds to it,
 `select.toggle {id}` or `select.toggle {ids}` toggles each target, and `select.remove {id}` or `select.remove {ids}`
 takes each target out of the selection.
+`select.add` leaves a listed object that is selected already as it is, with only the anchors or segments picked on it;
+`whole: true` selects each listed object whole and clears the picks on it and on the paths inside it. The key object,
+guide or anchor stays.
 `select.remove` also takes out an object inside a selected group or compound path and keeps the rest of the group
 selected: the outermost selected object around it leaves the selection, and the objects inside it on the way down to
 the target are selected in its place, except hidden and locked objects and a Shaper Group's original shapes. When one
@@ -20886,13 +20955,14 @@ its end, as its result is left out too. A field that its story (the main text, a
 note, a header or a footer) doesn't end is none: its text is placed, without its instructions.
 A package with more than 10,000 files, an XML part that unpacks to more than 16 MiB or nests elements more than 256
 deep, and a document with more than 4 MiB of text (markers placed as text included; those a list draws are not text),
-100,000 paragraphs or runs (those of its text boxes, notes, headers and footers and blank ones that are left out
-included) or 10,000 text boxes are refused, except that a document whose numbering part is too large, nested too deep or
-damaged is placed without its lists, with a warning, one whose notes, headers or footers can't be read is placed
-without them, and one whose font table can't be read has its symbols and list numbers placed without it, as below. One
-whose settings part can't be read is placed too, with a warning when it has notes with automatic numbers, which are then
-those of a document without settings (one whose package doesn't have the part has them without this warning), one when a section has a header or footer for even pages, which then have none of their own, and one when the
-document has a page background other than plain white, which its pages may show. A document that names a numbering,
+100,000 paragraphs or stretches of text in one formatting (those of its text boxes, notes, headers and footers and blank
+ones that are left out included) or 10,000 text boxes are refused, except that a document whose numbering part is too
+large, nested too deep or damaged is placed without its lists, with a warning, one whose notes, headers or footers can't
+be read is placed without them, and one whose font table can't be read has its symbols and list numbers placed without
+it, as below. One whose settings part can't be read is placed too, with a warning when it has notes with automatic
+numbers, which are then those of a document without settings (one whose package doesn't have the part has them without
+this warning), one when a section has a header or footer for even pages, which then have none of their own, and one when
+the document has a page background other than plain white, which its pages may show. A document that names a numbering,
 styles or theme part its package doesn't have is placed without its lists, its styles or its theme's fonts, with a warning for
 each. List definitions past 16 MiB of them are ignored, with a warning, and a marker is cut to 256 bytes. `file.place`
 answers `format: "docx"`.
@@ -20905,17 +20975,29 @@ available). The number of a list paragraph whose line starts with a character at
 one of those symbol fonts, is text unless the number is in the same font. A symbol without a font, or whose code isn't
 one to four hexadecimal digits or is a control character or half of a surrogate pair, is left out, and `warnings` says so;
 it also says when a symbol or the number of a list that needs the font table was placed without it, because it can't be
-read. A symbol in alternate content (`mc:AlternateContent`) that is not in a text box there is not read. These rules are
-VectorCraft's own.
+read. These rules are VectorCraft's own. An extended symbol (`w16se:symEx`), which an emoji can be held as, places in the same way, and its
+code can have eight digits.
+
+Of content that a Word document holds in several forms (`mc:AlternateContent`), among its paragraphs, table rows and
+cells, runs, paragraph, section or run properties or what a run holds, one form is read, in the formatting around it:
+the first `mc:Choice` whose `Requires` names only namespaces that are read, else the `mc:Fallback`. Those are the namespaces of the document's
+text and drawings, of its shapes, groups and drawing canvases, locked ones included, and of extended symbols. When there is no such form, or
+it is empty, nothing is placed. In a run, a form that holds only drawings or symbols that can't be placed leaves its place
+to the next form, and a Choice of other namespaces that holds only drawings is taken when one of them can be read.
+Run properties in a form (`w:rPr`) format what that form holds. Those of the first form whose namespaces are read also
+format what the run holds outside its forms.
+Alternate content inside such a Choice counts by the forms that would be taken there: text in a later one, which stands
+for its pictures, neither rules the Choice out nor is placed from it. These rules are VectorCraft's own. A Choice is
+never taken when its `Requires` names no prefix, more than 16 or one that isn't declared.
 
 The text of a Word document's text boxes, those in groups and drawing canvases included, is placed after the main text
 with its formatting, in the order of their anchors: each text box starts a new paragraph, a text box inside another
 comes right after it, and blank paragraphs at its end are left out. Where the text goes is VectorCraft's own rule, and
 `warnings` says that text boxes were placed after the text. A text box anchored in hidden or deleted text or in a
-field's instructions is left out with that text, and so is a hidden one. A text box or picture that the file holds in two
-forms (`mc:AlternateContent`) is placed once. When a form's only pictures fill
-shapes, the text of the next form that has some is placed if it has none, and the fills of the next form that has one are
-placed if none of its own can be read.
+field's instructions is left out with that text, and so is a hidden one. Of a text box or picture that the file holds in
+several forms (`mc:AlternateContent`), at most one form is placed. A drawing can take its fills and its text from two
+forms: when a form's only pictures fill shapes, the text of the next form that has some is placed if it has none, and the
+fills of the next form that has one are placed if none of its own can be read.
 
 The text of a shape in a locked canvas (`lc:lockedCanvas`), which is DrawingML, is placed as that of a text box, in the
 same order and within the same limits. Its size, font, bold, italic, underline, strikethrough, caps, superscript and
@@ -20957,9 +21039,10 @@ unpacked, in that order, each notes part with its relationships: a notes part th
 it leave is left out. With a main text's part of 4 MiB and notes parts of 7 MiB each, the footnotes are placed and the
 endnotes are left out. A notes part that the text doesn't refer to, or that is itself left out for its size, takes none
 of the 16 MiB. References in hidden or deleted text, in a field's instructions and in a cell merged into another don't
-count here, nor does one in a form of a drawing (`mc:AlternateContent`) that isn't placed because an earlier form is. In a
-document with picture bullets, or whose theme has pictures, one in a form that a picture in an earlier form takes the
-place of does count. When the footnotes or the endnotes that the text refers to can be read, the document's settings take
+count here, nor does one in a form of `mc:AlternateContent` that isn't taken. In a document with picture bullets, or whose
+theme has pictures, one in a form that a picture in an earlier form takes the place of does count. In such a document,
+when a picture in a form decides which references are read, every reference counts if a form of what is in a run holds
+a field character. When the footnotes or the endnotes that the text refers to can be read, the document's settings take
 theirs after the endnotes.
 
 The headers and footers of a Word document come after its notes with their formatting, each from a new paragraph and each
@@ -21039,9 +21122,15 @@ numbers and bullets are left out. Its main
 text is read, then the text of its text boxes, each from a new paragraph after the main text, in the order of their
 anchors (text boxes in a group have none of their own and come last), then its footnotes and then its endnotes, each
 from a new paragraph in the order of their references. The reference of an automatically numbered note, and the place of
-the number in the note's text, are placed as numbers counted through the document: 1, 2, 3 for footnotes and i, ii, iii
-for endnotes (in digits past 3,999, as in numbered lists), whatever number format, starting number or restarts the
-document sets. A note whose own text is blank or hidden still counts when its reference is placed. The headers and footers come last, each from a new paragraph and each one once, not once for each page: for each section its headers and then its footers,
+the number in the note's text, are placed as the note's number, with the number format, the starting number and the
+restarts the document gives the notes of each section, or 1, 2, 3 for footnotes and i, ii, iii for endnotes when it
+gives none. In files of Word 2002 and later, the numbers of a section that restart start at 1 whatever its starting
+number is. The notes whose references are placed are counted, also ones whose own text is blank or hidden, and letters
+and roman numerals past 3,999 are digits, as in numbered lists. With a warning, numbers in a format other than digits (01, 02, 03 included), letters and roman numerals are placed as 1, 2, 3 or i, ii, iii,
+numbers that restart on each page restart at each section instead, and settings of the numbers that can't be read are
+the ones of a document that gives none. In files up to Word 2000, which give the numbers for the whole document, sections
+that can't be read lose only the restarts. The headers and footers come last,
+each from a new paragraph and each one once, not once for each page: for each section its headers and then its footers,
 those of the first page, of odd pages (every page, when even pages have none of their own) and of even pages. One that a
 section takes from the section before it is not placed again, a header that several sections each hold a copy of places
 once for each copy, and one for first or even pages that no section uses is left out, with a warning when it has text.
@@ -21054,7 +21143,7 @@ all caps and small caps. In a font the file marks as a symbol font, the codes 0x
 U+F0FF. The type keeps that font and character when the font isn't installed or doesn't have the character
 (`text.missingFonts` lists fonts that aren't available).
 Text that names a symbol but that the file doesn't mark as one places as it is, with a warning. Hidden and deleted
-text, field instructions, drawn shapes, pictures in a group or filling a shape,
+text, field instructions, drawn shapes,
 symbols whose font or character can't be read and comments are left out, and so are a text box anchored in text that is left out, a note referred to in
 such text or at the start of a field with no result, and text boxes, notes, headers and footers that can't be read (one damaged text box leaves out every text box of the main text, or every one of the headers and footers, one damaged note every note of its kind, and one damaged header or footer all headers and footers); the text boxes of headers and footers that
 can't be read are left out with them, and so are the headers and footers of a document with more than 100,000 sections.
@@ -21065,10 +21154,9 @@ size, or is missing or empty though the main text has anchors, and otherwise for
 position that holds no anchor; the text boxes of headers and footers have a list of their own. Anchors in placed text
 that no text box takes are those of floating pictures and shapes. A text box, note, header or footer with only blank text places nothing, and no
 warning says that it was placed; an automatic number that shows in a note's own text is not blank.
-`warnings` names the kinds of content left out or changed (drawn shapes, with the floating pictures in a
-group or filling a shape, floating pictures and shapes that can't be read, symbols that can't be read, text that
-names a symbol but isn't marked as one, fields, tracked
-changes, tables, text boxes, footnotes, endnotes, headers and footers, and comments), each warning once; content of one kind
+`warnings` names the kinds of content left out or changed (drawn shapes, floating pictures and shapes that can't be read, symbols that can't be read, text that names
+a symbol but isn't marked as one, fields, tracked changes, tables, text boxes, footnotes, endnotes, note numbers that
+differ from the document's, headers and footers, and comments), each warning once; content of one kind
 that was partly placed and partly left out has a warning for each, except the text boxes left out with a header or
 footer that is not placed, and a field with no result is left out with its own warning. An inline picture, and the picture
 an embedded object shows, is an inline graphic as in a `.docx` document, with the same rules, limits and warnings; the
@@ -21084,14 +21172,20 @@ where its anchor is in the main text or in a placed header or footer, at the siz
 with three exceptions. The shape holds the file or gives its number among the files of the document's drawings, which can be past 256. A floating picture
 whose shape is damaged or has more than 256 records is left out under the warning about floating pictures and shapes that can't be read. The file counts
 towards the 64 MiB of the stream that holds it, and a document with a larger stream is refused. No more than 65,536
-records of the document's drawings are read, and floating pictures and shapes after those are left out. A document last saved with fast save places as it was
+records of the document's drawings are read, and floating pictures and shapes after those are left out. The pictures in a group
+are inline graphics where its anchor is, one after the other in the file's order, each at the size, turn and flip the groups around it give it, and
+the shapes in it that can't be read or are in more than 32 groups are left out under that same warning. The records of a group count towards the
+65,536 each time it is placed, with each full set of 256 property entries in a member shape counting as one more record.
+A picture that is stretched to fill a shape, floating, inline or in a group, is placed at the shape's size, turn and
+flip and at the fill's opacity, whatever the shape's outline. As in a `.docx` document, a picture that fills a shape as tiles, behind a picture of the
+shape's own, at a size or place of its own, or without turning with a turned shape is left out with a warning. A document last saved with fast save places as it was
 last saved, with the formatting its piece table gives the changed text. Documents saved by Word 6.0 or Word 95 and encrypted or password-protected documents
 are refused, and so are a stream of text, formatting or floating pictures larger than 64 MiB, a document with more than 4 MiB of text, 100,000 pieces,
 16,384 pages of properties, 100,000 runs of character or of paragraph properties, 16 MiB of properties in its styles,
 sections, property runs and piece table (a piece's paragraph properties count once for each paragraph they change, and
 properties that depend on the text's own formatting once for each run), or 100,000 paragraphs (hidden and deleted ones
 and those in field instructions counted) or runs of
-placed type (blank paragraphs dropped at the end of the main text, of a text box, of a note or of a header or footer count toward the paragraphs of the whole document, and toward the placed characters and runs of that one alone; the characters the document stores are added up over all of these before anything is dropped, so a blank one, or a header or footer that no section uses, can still take a document past the most it may store, 4,194,304 UTF-16 code units, but text boxes, footnotes, endnotes, or headers and footers whose own lists are missing or damaged are left out before their characters are counted), one whose main text holds half of a surrogate pair in 16-bit text, one whose structures lie outside their streams (text boxes, footnotes, endnotes, or headers and footers with either fault are left out as ones that can't be read, and the rest is placed with a warning), one whose property pages are out of order, listed twice or overlap, one whose
+placed type (blank paragraphs dropped at the end of the main text, of a text box, of a note or of a header or footer count toward the paragraphs of the whole document, and toward the placed runs of that one alone; the characters the document stores are added up over all of these before anything is dropped, so a blank one, or a header or footer that no section uses, can still take a document past the most it may store, 4,194,304 UTF-16 code units, but text boxes, footnotes, endnotes, or headers and footers whose own lists are missing or damaged are left out before their characters are counted), one whose main text holds half of a surrogate pair in 16-bit text, one whose structures lie outside their streams (text boxes, footnotes, endnotes, or headers and footers with either fault are left out as ones that can't be read, and the rest is placed with a warning), one whose property pages are out of order, listed twice or overlap, one whose
 style sheet counts 4,094 styles or more or holds fewer styles than it counts, and one whose styles are based on each
 other in a loop.
 Of cells merged into one, only the first gives its text, as in a `.docx` document: one merged into the cell to its left
@@ -24195,7 +24289,10 @@ Pressing Escape while dragging out a new type frame cancels the drag and keeps t
 As in the reference app, dragging a bounding-box handle of area type resizes its type area instead of scaling the
 type: the Selection tool sends `object.transform {matrix, typeAreas: true}`, which reshapes the frame of each area
 type object it transforms (other objects, type inside groups and point type transform as usual) and reflows the
-text at its size, through its thread too. `text.reshapeArea {id, anchors: [[subpath, anchor]…], dx, dy}` moves
+text at its size, through its thread too. The document's coordinate limit applies to the frame as it is on the page,
+also when the type is scaled. A frame of type scaled down so far that its points lie more than 1,000,000,000 points
+out in the type's own space is refused too, because no text is laid out there. A transform that would take a frame past
+either limit is an error and changes nothing. `text.reshapeArea {id, anchors: [[subpath, anchor]…], dx, dy}` moves
 frame anchors with their handles (Direct Selection dragging a corner, an edge's two ends or the frame anchors its
 marquee selected, and the arrow keys nudging those); `{items: [{id, anchors}…], dx, dy}` moves the anchors of several
 frames in one step, `guides: [dx, dy]` moves the selected ruler guides too (Direct Selection moving picked frame anchors), and
@@ -30418,7 +30515,12 @@ and an optional arrowhead. A bound end follows its shape when it moves, scales, 
 Direct Selection detaches that end. Deleting a target leaves its endpoint where it was. Leaving Edit Contents
 on an envelope keeps existing attachments to its source artwork. Inserting an anchor along a flattened straight
 line keeps its attachments. Releasing an opacity mask keeps the connector's drawn route and links within the
-released artwork. The connector reroutes when a retained port moves.
+released artwork. The connector reroutes when a retained port moves. The ports of a compound path, a line, a
+parametric shape or any other path that is not a live rectangle, ellipse, polygon or star turn with its box under
+Rotate Bounding Box until the path is scaled, rotated, reflected, sheared or resized. After that they stay where they
+are on the art, also when a later edit gives the path its first size again. A drag that resizes the path and puts it
+back before it ends is no edit: the ports turn, or stay, as they did before the drag. A line lengthened from zero
+length starts over: its ports turn with its box again.
 Placing a file as editable art and Break Link keep a connector attached to the placed copies of its shapes,
 with the drawn route it has in the file. An end whose shape was not placed stays where it is, attached to nothing.
 Break Link to Symbol and expanding an instance keep the drawn route that the instance shows.
@@ -30888,13 +30990,14 @@ the stroke's paint and overprint for the whole series, with the mark's stroke we
 dashes, as it does for `paint.setStroke`. On an axis line, tick mark or radar ring it stores the paint and overprint for
 every line of that kind, and a role given stores the line's stroke weight when the graph kept a weight of 0 for the kind.
 A role given or taken away is then there when the graph is drawn again. A role taken from a hidden stroke changes that
-object alone, as the graph stores the strokes that show. A series that draws
-Filled Lines bands stores no stroke, so its marks lose the role when the graph is drawn again. When giving a role to
-these marks, the result includes their IDs in `notKept` and a `warning`, which the interface shows in the status bar.
+object alone, as the graph stores the strokes that show. A graph stores no stroke for its Filled Lines bands and its drop
+shadows, so they lose the role when the graph is drawn again. When giving a role to these, the result includes their IDs
+in `notKept` and a `warning`, which the interface shows in the status bar. The markers and the legend swatch beside a band
+keep theirs, and the series' line takes it when Draw Filled Lines is turned off.
 Removing a role from a visible stroke also checks the role stored for its series or line kind, so a mark that still
-shows its earlier stroke can clear the stored role before the graph is drawn again. The graph does not store a
-mark's own fold angle. Text, images, symbol instances, the art of graph designs in a graph and other objects are skipped
-and counted. The command fails with an unknown role and when the objects hold no path it can change. One undo step, none
+shows its earlier stroke can clear the stored role before the graph is drawn again. Text, images, symbol instances, the art
+of graph designs in a graph and other objects are skipped and counted. The command fails with an unknown role and when
+the objects hold no path it can change. One undo step, none
 when nothing changes. Result: `{ids, changed, storedChanged, skipped, notKept?, warning?}`. `changed` counts target nodes
 whose appearance changes; `storedChanged` reports whether stored graph strokes change, including when `changed` is 0.
 
@@ -30903,12 +31006,13 @@ foldAngle, ownAngles, storedAngles}`: each role's swatch, whether the document h
 the role. It counts the selection, or every object of the document while nothing is selected and `ids` is left out
 (`scope` says which). Locked and hidden objects are counted in every scope, and an object is counted once when both it
 and its group are given. `foldLines` is how many of the Crease, Partial Cut and Perforation lines among them
-`addon.packaging.setFoldAngle` can change, which leaves out locked and hidden lines; it is 0 while nothing is selected
+`addon.packaging.setFoldAngle` can change, which leaves out locked and hidden lines and, in a graph, the drop shadows and
+the art of graph designs that have no stored angle; it is 0 while nothing is selected
 and `ids` is left out, and while the selection holds only a layer and objects in it. `foldAngle` is the angle in degrees
 those lines all fold at (see Fold angles), or null when they fold at different angles or there are none; `ownAngles` is
-how many of them have an angle of their own, and `storedAngles` how many hold stored angle text, an angle or not, which
-`reset: true` removes. The Fold Lines panel shows these counts; clicking a role gives the selected paths that role. With
-nothing selected the panel says so.
+how many of them have an angle of their own. `storedAngles` counts lines with angle text or a fold angle their graph stores
+for their series or line kind. `reset: true` clears both. The Fold Lines panel shows these counts; clicking a role gives
+the selected paths that role. With nothing selected the panel says so.
 
 `addon.packaging.setRoleSwatch` (`{role, swatch}`) makes another global or spot color swatch carry the role. Objects
 stroked with the old swatch keep their color and no longer have the role. It fails with a missing swatch, a gradient or
@@ -30986,9 +31090,16 @@ panel, whichever panel the window folds about.
 `addon.packaging.setFoldAngle` (`{angle?: -180..180, reset?: false, ids?}`) gives each Crease, Partial Cut and
 Perforation line among the objects (the selection by default), through groups and clip groups, the angle, or with
 `reset: true` takes the line's own angle away. Give exactly one of `angle` and `reset: true`. Locked and hidden objects
-are skipped as `addon.packaging.setRole` skips them; cut lines and objects without a role are skipped and counted. The
+are skipped as `addon.packaging.setRole` skips them; cut lines and objects without a role are skipped and counted. A
+graph stores the angle set on a mark for the whole series, and the one set on an axis line or tick mark, or on a radar
+ring, for every line of that kind, and gives it to them when the graph is drawn again. A reset clears the stored angle.
+The graph saves these as `foldAngle` in its series paints and as `axisFoldAngle` and `ringFoldAngle` in its label styles.
+Its drop shadows and the art of its designs are drawn again without an angle, so an angle for them is skipped and
+counted; `reset: true` takes away one they have. The
 command fails when the objects hold no Crease, Partial Cut or Perforation line it can change, and with an angle outside
-the range or one that is not a number. One undo step, none when nothing changes. Result: `{ids, changed, skipped}`.
+the range or one that is not a number. One undo step, none when nothing changes. Result:
+`{ids, changed, storedChanged, skipped}`, where `storedChanged` reports whether an angle a graph stores changes, including
+when `changed` is 0.
 
 Set Fold Angle… opens its options (`ui.menuDialog {command: "addon.packaging.setFoldAngle"}`, key `addon.packaging.setFoldAngle`) on the
 angle that the selected lines it can change fold at (90° when they differ), shown with every decimal place it has.

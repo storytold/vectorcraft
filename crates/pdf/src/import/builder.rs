@@ -1,11 +1,12 @@
-use super::actual_text::ActualGlyph;
+use super::actual_text::{ActualGlyph, ActualLetter};
 use super::cid::{CidText, FontInfo, comparable, font_chars, identify_glyph, matching_face, replacement, unify_radical};
 use super::entry::{
     AI_VIEW, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, GROUP_TAKEN_APART, MASK_SHARED, MAX_NESTED, OUTLINED_TEXT_NOTE,
-    OVERLAPPING_GLYPHS_NOTE, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, SPAN_STROKES_OVER_FILLS, STROKES_KNOCK_OUT,
-    TEXT_LINE_OUTLINES, TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, UNTOLD_OVERLAPS_NOTE, max_objects,
+    OVERLAPPING_GLYPHS_NOTE, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, SPAN_LETTERS_SHOW_BELOW,
+    SPAN_OUTLINES_OVER_LETTERS, SPAN_STROKES_OVER_FILLS, STROKES_KNOCK_OUT, TEXT_LINE_OUTLINES, TEXT_OUTLINES, TOO_MANY_OBJECTS,
+    UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, UNTOLD_OVERLAPS_NOTE, max_objects,
 };
-use super::overlap::{MAX_OVERLAP_WORK, paint_over_each_other, paint_over_without_strokes};
+use super::overlap::{MAX_OVERLAP_WORK, outlines_cover_later_glyphs, paint_over_each_other, paint_over_without_strokes, strokes_cover_later_glyphs};
 use super::reshaped;
 use super::state::{
     Builder, Cover, Frame, FrameKind, GlyphRun, GlyphText, HeldStroke, KeptGlyphs, MaskCopy, OfText, Painted, PatternReading, Saved, TextElement,
@@ -19,7 +20,7 @@ use super::{
     gray_backdrop, hides_backdrop, holds_blending_cell, is_black_and_white, is_rectangle, luminance, mask_spec, mesh_shading, shading_gradient,
 };
 use crate::import_fonts::program_facts;
-use crate::import_text::{LineFacts, LineStrokes, in_reading_order, outlines_glyph};
+use crate::import_text::{LineFacts, LineStrokes, in_reading_order, outlines_glyph, same_opacity};
 use crate::import_transfer::{TRANSFER_NOTE, Transfer, blends};
 use vectorcraft_doc::TextObject;
 use vectorcraft_doc::stroke_geometry::stretched::{LINE_OUTLINE, shown_scale};
@@ -74,6 +75,14 @@ const MAX_COVER_CORNERS: usize = 1 << 24;
 /// The most open frames looked through in one import for the art below a group
 /// ([`Builder::art_below`]): without enough left for all that are open, there may be some everywhere.
 const MAX_BELOW_FRAMES: usize = 1 << 20;
+
+/// The most glyphs, and other objects, measured or compared in one import to find what a glyph drawn over
+/// others replaces ([`Builder::replaced_from`]), for bounded work on hostile input: past it a warning tells
+/// that the glyph may show them.
+const MAX_REPLACED_LOOKS: usize = 1 << 20;
+
+/// How many points of a path are measured for one of the looks of [`MAX_REPLACED_LOOKS`].
+const POINTS_A_LOOK: usize = 64;
 
 fn is_colour_face(face: &vectorcraft_text::FontFace) -> bool {
     use skrifa::Tag;
@@ -169,6 +178,8 @@ impl<'p> Builder<'p> {
             below_frames_left: MAX_BELOW_FRAMES,
             overlap_work_left: MAX_OVERLAP_WORK,
             line_pairs_left: crate::import_reach::MAX_LINE_PAIRS,
+            replaced_looks_left: MAX_REPLACED_LOOKS,
+            span_art: HashMap::new(),
             open_groups: Default::default(),
             plain_groups: HashMap::new(),
             image_masks: HashSet::new(),
@@ -620,6 +631,26 @@ impl<'p> Builder<'p> {
         }
     }
 
+    /// Add the art `nodes` of a Type 3 glyph of a span with replacement text, read when the glyph was
+    /// drawn, over the type and the art before it.
+    pub(super) fn place_type3_art(&mut self, nodes: Vec<Arc<Node>>) {
+        self.finish_text();
+        self.flush_masked();
+        self.push_type3_nodes(nodes);
+    }
+
+    /// The art that glyph `t3` of a Type 3 font draws in `paint`. `transforms`: those of the page and of
+    /// the glyph. `None` when nested too deeply.
+    pub(super) fn type3_art<'a>(
+        &mut self,
+        t3: &craft::pdf::interpret::font::Type3Glyph<'a>,
+        [transform, glyph_transform]: [Affine; 2],
+        paint: &craft::pdf::interpret::Paint<'a>,
+    ) -> Option<Vec<Arc<Node>>> {
+        let scope = Some(crate::import_scan::ImageScope::Type3(craft::pdf::interpret::CacheKey::cache_key(t3)));
+        self.nested(self.page, self.blend, scope, |b| t3.interpret(b, transform, glyph_transform, paint))
+    }
+
     /// [`Self::flush_masked`] where only an overlap ends the run ([`Self::push_masked`]): the copy of the
     /// mask counts against the limits of such copies ([`Self::has_split_room`]), and so does the group that
     /// the run may need.
@@ -984,7 +1015,7 @@ impl<'p> Builder<'p> {
 
     /// How far `n` paints. A line of type is measured by the glyphs the file draws, which its own
     /// bounds only estimate, and by how far its strokes reach round them, also in a group.
-    fn reach(&self, n: &Node) -> Option<Rect> {
+    pub(super) fn reach(&self, n: &Node) -> Option<Rect> {
         if let NodeKind::Group { children, clip: false } = &n.kind {
             return children.iter().filter_map(|c| self.reach(c)).reduce(|a, b| a.union(b));
         }
@@ -1008,28 +1039,221 @@ impl<'p> Builder<'p> {
     /// composite. One path of all the glyphs next to each other that are drawn alike paints so.
     /// Several such paths that show what is below them and may overlap go in a knockout group.
     fn write_glyphs(&mut self) {
-        for TextElement { runs, line, .. } in std::mem::take(&mut self.glyphs).elements {
+        for e in std::mem::take(&mut self.glyphs).elements {
+            let object = e.object();
+            let TextElement { runs, line, .. } = e;
             let masked_apart = line && self.mask.is_some();
             if masked_apart {
                 self.flush_masked();
             }
+            let Some(runs) = self.replace_below(runs, object) else { continue };
+            let object = object.filter(|_| runs.iter().any(|r| r.text.spanned));
             // The group counts as an object too. Without room for it all, the paths are cut off at
             // the most objects as any others are.
             if runs.iter().any(|r| self.composites(r.opacity)) && may_overlap(&runs) && self.objects_left > runs.len() {
-                self.push_knockout(runs);
+                self.push_knockout(runs, object);
                 if masked_apart {
                     self.flush_masked();
                 }
                 continue;
             }
             for r in runs {
+                let first = !r.text.replaces;
                 let Some(n) = self.outline_node(r) else { continue };
+                self.span_art.extend(object.map(|object| (n.id, (object, first))));
                 self.push_node(n);
                 if masked_apart {
                     self.flush_masked();
                 }
             }
         }
+    }
+
+    /// Groups see-through redraws with earlier glyphs from the same text object so only the last
+    /// drawing shows at each point (ISO 32000-1, 9.3.8). Warns when a replaced glyph may show through
+    /// and returns the runs when it cannot form a group with earlier art.
+    fn replace_below(&mut self, runs: Vec<GlyphRun>, object: Option<usize>) -> Option<Vec<GlyphRun>> {
+        // In a knockout group of the file each object replaces what is below it.
+        if !runs.iter().any(|r| r.text.replaces && self.shows_through(r.opacity)) || self.open_groups.draws_elements() {
+            return Some(runs);
+        }
+        let Some(reach) = runs.iter().map(GlyphRun::reach).reduce(|a, b| a.union(b)) else { return Some(runs) };
+        let (from, complete) = object.map_or((None, false), |object| self.replaced_from(object, reach));
+        let Some((object, from)) = object.zip(from) else {
+            if !complete || !self.batch_has_replaced(&runs) {
+                self.warn(SPAN_LETTERS_SHOW_BELOW);
+            }
+            return Some(runs);
+        };
+        if self.objects_left <= runs.len() {
+            self.warn(SPAN_LETTERS_SHOW_BELOW);
+            return Some(runs);
+        }
+        if !complete {
+            self.warn(SPAN_LETTERS_SHOW_BELOW);
+        }
+        let mut first = false;
+        let mut nodes: Vec<Node> = runs
+            .into_iter()
+            .filter_map(|r| {
+                let replaces = r.text.replaces;
+                let n = self.outline_node(r)?;
+                first |= !replaces;
+                Some(n)
+            })
+            .collect();
+        if nodes.is_empty() {
+            return None;
+        }
+        self.objects_left = self.objects_left.saturating_sub(nodes.len());
+        let (mut elements, first_below) = self.take_replaced(from, object);
+        for n in &mut nodes {
+            lift_opacity(n);
+            if self.blend != BlendMode::Normal {
+                n.blend = self.blend;
+            }
+        }
+        elements.extend(nodes.into_iter().map(Arc::new));
+        let mut g = Node::group(self.id(), elements);
+        g.knockout = Knockout::On;
+        self.objects_left = self.objects_left.saturating_sub(1);
+        self.span_art.insert(g.id, (object, first || first_below));
+        // Each member keeps its blend mode. The search only joins unmasked art.
+        self.emit(Arc::new(g), None);
+        None
+    }
+
+    /// Does each redraw among `runs` touch an earlier run that the span drew first at its place, which may be
+    /// the one it replaces? `false` too when that takes more looks than are left.
+    fn batch_has_replaced(&mut self, runs: &[GlyphRun]) -> bool {
+        let mut first = Vec::with_capacity(runs.len());
+        for run in runs {
+            let reach = run.reach();
+            if !run.text.replaces {
+                first.push(reach);
+                continue;
+            }
+            let Some(left) = self.replaced_looks_left.checked_sub(first.len()) else {
+                self.replaced_looks_left = 0;
+                return false;
+            };
+            self.replaced_looks_left = left;
+            if !first.iter().any(|&before| touches(before, reach)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Takes the knockout group members and records whether they include type or a first drawing.
+    fn take_replaced(&mut self, from: usize, object: usize) -> (Vec<Arc<Node>>, bool) {
+        let mut elements: Vec<Arc<Node>> = vec![];
+        let mut first = false;
+        for mut n in self.take_children(from) {
+            let art = self.span_art.remove(&n.id);
+            first |= art.is_some_and(|(_, first)| first) || self.lines.get(&n.id).and_then(|line| line.knockout_object) == Some(object);
+            let node = Arc::make_mut(&mut n);
+            let (opacity, blend) = (node.opacity, node.blend);
+            match node.children_mut().filter(|_| art.is_some()) {
+                // Move the members into the new group and apply their old group's opacity and blend mode.
+                Some(art) => {
+                    self.objects_left = self.objects_left.saturating_add(1);
+                    if opacity < 1.0 || blend != BlendMode::Normal {
+                        for e in art.iter_mut().map(Arc::make_mut) {
+                            e.opacity *= opacity;
+                            if blend != BlendMode::Normal {
+                                e.blend = blend;
+                            }
+                        }
+                    }
+                    if elements.is_empty() {
+                        elements = std::mem::take(art);
+                    } else {
+                        elements.append(art);
+                    }
+                }
+                None => {
+                    lift_opacity(node);
+                    elements.push(n);
+                }
+            }
+        }
+        (elements, first)
+    }
+
+    /// Returns the lowest index from which all objects can join the knockout group, and whether the
+    /// search was complete. A match must include type or a first drawing of a glyph. The search is
+    /// incomplete if it hits its limit or stops at overlapping art that may contain a replaced glyph.
+    fn replaced_from(&mut self, object: usize, reach: Rect) -> (Option<usize>, bool) {
+        let Some(frame) = self.stack.last().filter(|_| self.mask.is_none()) else { return (None, false) };
+        let groups = if self.stack.len() == 1 { &self.root_groups } else { &frame.child_groups };
+        let group = self.current_group();
+        let mut looks_left = self.replaced_looks_left;
+        let mut from = None;
+        let mut complete = true;
+        let mut first = false;
+        for (i, n) in frame.children.iter().enumerate().rev() {
+            let own = self.span_art.get(&n.id).copied();
+            let line = self.lines.get(&n.id);
+            let known_object = own.map(|(object, _)| object).or_else(|| line?.knockout_object);
+            let of_object = known_object == Some(object);
+            let unknown_line = line.is_some() && known_object.is_none();
+            let masked = n.extras().mask.is_some();
+            if !of_object && !unknown_line && !masked {
+                break;
+            }
+            let joins = of_object && !masked && groups.get(i) == Some(&group);
+            if !self.charge_reach(n, &mut looks_left) {
+                complete = false;
+                break;
+            }
+            let below = self.reach(n).is_some_and(|r| touches(r, reach));
+            if !joins {
+                complete = !below;
+                break;
+            }
+            if below {
+                from = Some(i);
+                first |= line.is_some() || own.is_some_and(|(_, first)| first);
+            }
+        }
+        self.replaced_looks_left = looks_left;
+        (from, complete && (from.is_none() || first))
+    }
+
+    /// Takes the work of [`Self::reach`] for `n` off the looks `left`: one for each object at any depth in it,
+    /// each glyph of its type and each [`POINTS_A_LOOK`] points of its paths. `false`, and none are left, when
+    /// there aren't enough.
+    fn charge_reach(&self, n: &Node, left: &mut usize) -> bool {
+        let mut open = vec![n];
+        while let Some(n) = open.pop() {
+            if *left == 0 {
+                return false;
+            }
+            let glyphs = self.lines.get(&n.id).map_or(0, |line| line.ink.len());
+            let points = n.path_data().map_or(0, PathData::anchor_count);
+            let looks = 1usize.saturating_add(glyphs).saturating_add(points / POINTS_A_LOOK);
+            let Some(rest) = left.checked_sub(looks) else {
+                *left = 0;
+                return false;
+            };
+            *left = rest;
+            open.extend(n.children().into_iter().flatten().map(|child| &**child));
+        }
+        true
+    }
+
+    /// Takes the objects from the one at `from` on out of the open frame.
+    fn take_children(&mut self, from: usize) -> Vec<Arc<Node>> {
+        let root = self.stack.len() == 1;
+        let Some(f) = self.stack.last_mut() else { return vec![] };
+        f.measured = f.measured.min(from);
+        if root {
+            self.root_groups.truncate(from);
+        } else {
+            f.child_groups.truncate(from);
+        }
+        f.children.split_off(from.min(f.children.len()))
     }
 
     /// The elements of a knockout group whose art is `children`: the contents of a knockout group
@@ -1402,8 +1626,23 @@ impl<'p> Builder<'p> {
     }
 
     /// Is art drawn now at `opacity` see-through, blended, or under any soft mask?
-    fn composites(&self, opacity: f32) -> bool {
+    pub(super) fn composites(&self, opacity: f32) -> bool {
         opacity < 0.999 || self.mask.is_some() || self.blend != BlendMode::Normal
+    }
+
+    /// Does art drawn now at `opacity` show what is below it? A soft mask that is only black and white, or
+    /// opaque, does not make it do so.
+    pub(super) fn shows_through(&self, opacity: f32) -> bool {
+        opacity < 0.999 || self.blend != BlendMode::Normal || self.mask_shows_below()
+    }
+
+    /// Warn when a see-through Type 3 glyph shown by `text` at `opacity`, in a span with replacement
+    /// text, is over one that it [replaces](GlyphText::replaces): the type of that one doesn't tell its text
+    /// object, so the two go in no knockout group. `see_through`: its art shows what is below it.
+    pub(super) fn note_type3_over(&mut self, text: GlyphText, opacity: f32, see_through: bool) {
+        if text.replaces && (see_through || self.shows_through(opacity)) && !self.open_groups.draws_elements() {
+            self.warn(SPAN_LETTERS_SHOW_BELOW);
+        }
     }
 
     /// Can the soft mask show art at part of its strength? This includes partial constant opacity and
@@ -1432,6 +1671,8 @@ impl<'p> Builder<'p> {
             see_through,
             stroke_alone: see_through && !blended && show.fill.is_none_or(|opacity| opacity >= 0.999),
             fill_stroke: show.fill.is_some() && show.stroke.is_some(),
+            spanned: false,
+            replaces: false,
         }
     }
 
@@ -1441,6 +1682,13 @@ impl<'p> Builder<'p> {
     /// pass, so no stroke drawn after this goes over a glyph finished before it either: the glyphs
     /// of lines finished before their stroke pass could end are forgotten ([`Self::park_text`]).
     pub(super) fn flush_text(&mut self) {
+        self.finish_text();
+        self.actual.end_pass();
+    }
+
+    /// [`Self::flush_text`] before art of the open span itself, whose glyphs are still compared with
+    /// those drawn after it.
+    fn finish_text(&mut self) {
         self.end_text();
         self.write_glyphs();
         self.lost = None;
@@ -1726,7 +1974,17 @@ impl<'p> Builder<'p> {
                 && line.stroke_filled_at(index, h.opacity, h.stroke, h.overprint)
             {
                 if h.actual.is_some() {
-                    line.note_stroke(h.opacity, || h.glyph.as_ref().map(GlyphRun::ink));
+                    let ink = || h.glyph.as_ref().map(GlyphRun::ink);
+                    let own = h.glyph.as_ref().and_then(|_| line.note_span_stroke(index, glyphs.len()));
+                    let apart = h.apart && h.glyph.is_some();
+                    if apart {
+                        line.strokes_apart.push(glyphs.len());
+                    }
+                    if apart || own.zip(h.glyph.as_ref()).is_some_and(|(own, g)| unlike(glyphs, own, g)) {
+                        line.note_ink_over(ink);
+                    } else {
+                        line.note_stroke(h.opacity, ink);
+                    }
                 }
                 // Its outline goes with the line's, in case the line comes in as outlines.
                 glyphs.extend(h.glyph);
@@ -1735,7 +1993,9 @@ impl<'p> Builder<'p> {
     }
 
     /// Finish `line` of type, whose `glyphs` are its outlines ([`Self::keep_glyph`]), which it may
-    /// be kept as ([`Self::end_text`]).
+    /// be kept as ([`Self::end_text`]). The strokes over glyphs of an ActualText span that its type
+    /// would draw another way come in over it as outlines ([`unlike`]), and so do those that no type shows
+    /// ([`TextLine::strokes_apart`]), also where the line has no text.
     fn end_line(&mut self, mut line: TextLine, glyphs: Vec<GlyphRun>) {
         let held = std::mem::take(&mut line.held);
         let line_file_font = line.file_font;
@@ -1752,6 +2012,10 @@ impl<'p> Builder<'p> {
         // outlines draw nothing, as the file does, where its type would draw the letter.
         let blank = (line.ink.is_empty() || (line.has_actual_text() && !line.has_painted_ink)) && glyphs.is_empty() && !line_type3;
         let conflict = line_conflict && (can_outline || blank);
+        let unlike_type = |&(at, own): &(usize, Option<usize>)| glyphs.get(at).is_some_and(|g| unlike(&glyphs, own, g));
+        let mut over: Vec<usize> = line.strokes_by_type().filter(unlike_type).map(|(at, _)| at).collect();
+        over.append(&mut line.strokes_apart);
+        over.sort_unstable();
         let strokes = line.split_strokes();
         if let Some((mut t, opacity, mut facts)) = line.finish() {
             let as_drawn = facts.as_drawn.take();
@@ -1770,7 +2034,7 @@ impl<'p> Builder<'p> {
             } else {
                 None
             };
-            let note = note.or_else(|| if can_outline { self.overlaps_note(&glyphs, over_fill, &strokes) } else { None });
+            let note = note.or_else(|| if can_outline { self.overlaps_note(&glyphs, over_fill, opacity, &strokes) } else { None });
             if let Some(note) = note {
                 self.outline_line(glyphs, note);
             } else {
@@ -1780,13 +2044,19 @@ impl<'p> Builder<'p> {
                     facts.fill_stroke = glyphs.iter().all(|g| g.text.fill_stroke).then_some((first.text.operator, last.text.operator));
                 }
                 self.push_line(t, opacity, facts, strokes);
+                if !over.is_empty() {
+                    self.note_covering_outlines(&glyphs, &over);
+                    self.outline_line(glyphs_at(glyphs, &over), OUTLINED_TEXT_NOTE);
+                }
             }
+        } else if can_outline && textless {
+            self.outline_line(glyphs, OUTLINED_TEXT_NOTE);
         } else if can_outline && (line_conflict || line_file_font) {
             // No text of its own: in a kept font, the rest of a span whose replacement went to an
             // earlier line (#13142). Type can't draw its glyphs, so they come in as outlines.
             self.outline_line(glyphs, CONFLICTING_GLYPHS_NOTE);
-        } else if can_outline && textless {
-            self.outline_line(glyphs, OUTLINED_TEXT_NOTE);
+        } else if !over.is_empty() {
+            self.outline_line(glyphs_at(glyphs, &over), OUTLINED_TEXT_NOTE);
         }
         // The strokes of its glyphs' outlines, right after it ([`import_lines`] makes them its stroke).
         for n in held {
@@ -1806,8 +2076,14 @@ impl<'p> Builder<'p> {
     /// runs when their line ends.
     /// A line of ActualText spans keeps its replacement text and warns when its glyphs overlap only through
     /// `strokes` (see [`TextLine::split_strokes`]) or the first overlap check is inconclusive.
-    fn overlaps_note(&mut self, glyphs: &[GlyphRun], over_fill: bool, strokes: &LineStrokes) -> Option<&'static str> {
-        if self.open_groups.draws_elements() || !glyphs.iter().any(|g| g.text.see_through) {
+    /// So does one whose glyphs knock each other out, at `opacity`, when those strokes cover later
+    /// glyphs ([`Self::note_covering_strokes`]).
+    fn overlaps_note(&mut self, glyphs: &[GlyphRun], over_fill: bool, opacity: f32, strokes: &LineStrokes) -> Option<&'static str> {
+        if !glyphs.iter().any(|g| g.text.see_through) {
+            return None;
+        }
+        if self.open_groups.draws_elements() {
+            self.note_covering_strokes(glyphs, opacity, strokes, true);
             return None;
         }
         let kept = &self.glyphs;
@@ -1818,11 +2094,15 @@ impl<'p> Builder<'p> {
         // The glyphs of one text object are one element with text knockout on.
         let object = glyphs.first()?.text.object;
         if object.is_some() && glyphs.iter().all(|g| g.text.object == object) {
+            self.note_covering_strokes(glyphs, opacity, strokes, false);
             return None;
         }
         let with_fills = over_fill && glyphs.iter().any(|g| g.text.apart && g.text.fill_stroke);
         let note = match paint_over_each_other(glyphs, with_fills, &mut self.overlap_work_left) {
-            Some(false) => return None,
+            Some(false) => {
+                self.note_covering_strokes(glyphs, opacity, strokes, false);
+                return None;
+            }
             Some(true) => OVERLAPPING_GLYPHS_NOTE,
             None => UNTOLD_OVERLAPS_NOTE,
         };
@@ -1836,6 +2116,34 @@ impl<'p> Builder<'p> {
             return None;
         }
         Some(note)
+    }
+
+    /// Warn when `strokes`, which come off a line of ActualText spans at `opacity`
+    /// ([`TextLine::split_strokes`]), are over `glyphs` of the line that cover them in the file, or when
+    /// that can't be told. The glyphs of one text object are one element with text knockout on, in which
+    /// a later glyph replaces the earlier ones where it paints (ISO 32000-1, 9.3.8): a see-through stroke
+    /// of an earlier glyph shows nothing under a later one. The line stays type with its replacement text
+    /// all the same, which is VectorCraft's own rule. `in_group`: in a knockout group of the file.
+    fn note_covering_strokes(&mut self, glyphs: &[GlyphRun], opacity: f32, strokes: &LineStrokes, in_group: bool) {
+        let opacities = strokes.opacities();
+        if opacities.is_empty() || self.warnings.iter().any(|w| w == SPAN_STROKES_OVER_FILLS) {
+            return;
+        }
+        if strokes_cover_later_glyphs(glyphs, opacity, opacities, in_group, &mut self.overlap_work_left) != Some(false) {
+            self.warn(SPAN_STROKES_OVER_FILLS);
+        }
+    }
+
+    /// Warn when the strokes at `over` among the `glyphs` of a line of ActualText spans, which come in over
+    /// its type as outlines, are over glyphs of the line that cover them in the file, or when that can't be
+    /// told. The line keeps its replacement text whole, which is VectorCraft's own rule.
+    fn note_covering_outlines(&mut self, glyphs: &[GlyphRun], over: &[usize]) {
+        if self.warnings.iter().any(|w| w == SPAN_OUTLINES_OVER_LETTERS) {
+            return;
+        }
+        if outlines_cover_later_glyphs(glyphs, over, &mut self.overlap_work_left) != Some(false) {
+            self.warn(SPAN_OUTLINES_OVER_LETTERS);
+        }
     }
 
     /// Keep glyph `g`, drawn now with text knockout off, as an outline of its own, which no glyph after it
@@ -1984,16 +2292,28 @@ impl<'p> Builder<'p> {
     /// they share: in a knockout group of the file, that makes it one element ([`lift_opacity`]).
     /// Opacities that differ (those of fills and strokes set apart, or changed within a text object)
     /// stay with the paths. A path left alone, the others' lines painting nothing, needs no group.
-    fn push_knockout(&mut self, runs: Vec<GlyphRun>) {
+    /// `object`: the text object they are of, in a span with replacement text ([`Self::span_art`]).
+    fn push_knockout(&mut self, runs: Vec<GlyphRun>, object: Option<usize>) {
         let shared = shared_opacity(&runs);
-        let nodes: Vec<Node> = runs.into_iter().filter_map(|r| self.outline_node(r)).collect();
+        let nodes: Vec<(Node, bool)> = runs
+            .into_iter()
+            .filter_map(|r| {
+                let first = !r.text.replaces;
+                self.outline_node(r).map(|n| (n, first))
+            })
+            .collect();
         if nodes.len() < 2 {
-            nodes.into_iter().for_each(|n| self.push_node(n));
+            for (n, first) in nodes {
+                self.span_art.extend(object.map(|object| (n.id, (object, first))));
+                self.push_node(n);
+            }
             return;
         }
         self.objects_left = self.objects_left.saturating_sub(nodes.len());
         let mut paths = Vec::with_capacity(nodes.len());
-        for mut n in nodes {
+        let mut first = false;
+        for (mut n, first_run) in nodes {
+            first |= first_run;
             lift_opacity(&mut n);
             if shared.is_some() {
                 n.opacity = 1.0;
@@ -2002,6 +2322,7 @@ impl<'p> Builder<'p> {
         }
         let mut g = Node::group(self.id(), paths);
         (g.knockout, g.blend, g.opacity) = (Knockout::On, self.blend, shared.unwrap_or(1.0));
+        self.span_art.extend(object.map(|object| (g.id, (object, first))));
         self.push_node(g);
     }
 
@@ -2386,7 +2707,7 @@ impl<'p> Builder<'p> {
     /// Does each object of `art` hide what is below it wherever it paints? `false` also when that is not
     /// told here: only paths in opaque colors and gradients and images without alpha, in groups and clips
     /// or not, are looked into.
-    fn opaque_art(&self, art: &[Arc<Node>]) -> bool {
+    pub(super) fn opaque_art(&self, art: &[Arc<Node>]) -> bool {
         art.iter().all(|n| match &n.kind {
             // The first child of a clip group is its clip.
             NodeKind::Group { children, clip } => {
@@ -2854,13 +3175,13 @@ impl<'p> Builder<'p> {
     }
 
     /// Type 3 glyph as live type: added to the line being gathered if it has a ToUnicode mapping.
-    /// `false` in a span whose ActualText is empty, as for [`Self::type_glyph`].
-    pub(super) fn type_type3_glyph(
+    /// `false` in a span whose ActualText is empty, as for [`Self::type_glyph`]. `transforms`: those of
+    /// the page and of the glyph.
+    pub(super) fn type_type3_glyph<'a>(
         &mut self,
-        t3: &craft::pdf::interpret::font::Type3Glyph<'_>,
-        m: Affine,
-        ctm: Affine,
-        paint: Option<&craft::pdf::interpret::Paint<'_>>,
+        t3: &craft::pdf::interpret::font::Type3Glyph<'a>,
+        transforms: [Affine; 2],
+        drawn_in: Option<&craft::pdf::interpret::Paint<'a>>,
         stroke: Option<&StrokeProps>,
         overprint: bool,
     ) -> bool {
@@ -2888,7 +3209,8 @@ impl<'p> Builder<'p> {
             Some(BfString::String(s)) => s,
             None => String::new(),
         };
-        let Some(at) = Placement::of(m) else { return false };
+        let [ctm, glyph_transform] = transforms;
+        let Some(at) = Placement::of(ctm * glyph_transform) else { return false };
         if !authored && (text.is_empty() || text.chars().any(|c| c.is_control())) {
             return false;
         }
@@ -2899,12 +3221,12 @@ impl<'p> Builder<'p> {
             return false;
         }
         // Invisible text shows no letters to match: a scan's text layer can draw a plain box for each.
-        let size = if paint.is_some() { self.type3_sizes.size(font_key, &info, at.size) } else { at.size };
+        let size = if drawn_in.is_some() { self.type3_sizes.size(font_key, &info, at.size) } else { at.size };
         let at = Placement { size, ..at };
         if !(at.size > 0.01 && at.size < 1e5) {
             return false;
         }
-        let (paint, opacity) = match paint {
+        let (paint, opacity) = match drawn_in {
             Some(p) => {
                 let (paint, opacity) = self.paint(p, stroke.is_some(), self.walked(true));
                 (Some(paint), opacity)
@@ -2925,7 +3247,13 @@ impl<'p> Builder<'p> {
             stroke,
         };
         if authored {
-            self.actual_type3_glyph(font_key, at, look, opacity, advance, text);
+            let mut letter = ActualLetter { own: text, key: t3_key, art: vec![], reach: None, see_through: false, objects: 0 };
+            if let Some(paint) = drawn_in
+                && !self.read_letter_again(&mut letter, t3, &at, transforms, paint, (&look, opacity))
+            {
+                return true;
+            }
+            self.actual_type3_glyph(font_key, at, look, opacity, advance, letter);
             return true;
         }
         let text = visual_glyph_text(text);
@@ -3109,7 +3437,8 @@ impl<'p> Builder<'p> {
             && stroking
         {
             let glyph = glyph_run(o, m, drawn.clone(), opacity, ctm, overprint, self.glyph_text());
-            let h = HeldStroke { font: key, at, opacity, text: text.clone(), stroke: s.clone(), overprint, glyph, actual: None, first: (0, 0) };
+            let (text, stroke) = (text.clone(), s.clone());
+            let h = HeldStroke { font: key, at, opacity, text, stroke, overprint, glyph, actual: None, apart: false, first: (0, 0) };
             if self.hold_stroke(h) {
                 return true;
             }
@@ -3178,14 +3507,7 @@ impl<'p> Builder<'p> {
         if let Some(f) = self.file_fonts.get(&key) {
             return *f;
         }
-        // Not the interpreter's stand-in for a font the file doesn't carry.
-        let carried = self.embedded_fonts && self.fonts.get(&key).is_some_and(|f| f.embedded) && o.font_data().is_none_or(|d| d.embedded);
-        let font = (carried && !look.family.trim().is_empty() && {
-            let db = vectorcraft_text::FontDb::global();
-            let installed = self.font_names.get(&key).is_some_and(|info| info.face.is_some());
-            !installed && !db.overrides_file_font(&look.family, &look.style)
-        })
-        .then(|| {
+        let font = self.keeps_file_font(key, o, look).then(|| {
             let data = o.font_data();
             let (fs_type, metrics) = data.as_ref().map_or((None, None), |d| program_facts(d.data.as_ref().as_ref(), d.index));
             let name = self.fonts.get(&key).map(|f| f.name.clone()).or_else(|| data.and_then(|d| d.postscript_name)).unwrap_or_default();
@@ -3201,6 +3523,32 @@ impl<'p> Builder<'p> {
         self.file_fonts.insert(key, font);
         font
     }
+
+    /// Whether the font qualifies to be kept with the document.
+    pub(super) fn keeps_file_font(&self, key: u128, o: &craft::pdf::interpret::font::OutlineGlyph, look: &Look) -> bool {
+        self.embedded_fonts
+            && self.fonts.get(&key).is_some_and(|f| f.embedded)
+            && o.font_data().is_none_or(|d| d.embedded)
+            && !look.family.trim().is_empty()
+            && self.font_names.get(&key).is_none_or(|info| info.face.is_none())
+            && !vectorcraft_text::FontDb::global().overrides_file_font(&look.family, &look.style)
+    }
+}
+
+/// Is `stroke`, over a glyph of an ActualText span, unlike the one on the text of the glyph's part, which
+/// is at index `own` of `glyphs` ([`TextLine::strokes_by_type`])? It is when that text has none.
+fn unlike(glyphs: &[GlyphRun], own: Option<usize>, stroke: &GlyphRun) -> bool {
+    // Compare round pens in document space.
+    let line = |g: &GlyphRun| g.stroke.as_ref().map(|pen| type_stroke(g.paint.clone(), pen, g.ctm)).filter(|s| s.round_pen);
+    let alike = |own: &GlyphRun| {
+        same_opacity(own.opacity, stroke.opacity) && own.overprint == stroke.overprint && line(own).zip(line(stroke)).is_some_and(|(a, b)| a == b)
+    };
+    !own.and_then(|own| glyphs.get(own)).is_some_and(|own| own.draws_as(stroke) || alike(own))
+}
+
+/// Those of `glyphs` whose indices are in `at`, which is sorted.
+fn glyphs_at(glyphs: Vec<GlyphRun>, at: &[usize]) -> Vec<GlyphRun> {
+    glyphs.into_iter().enumerate().filter(|(i, _)| at.binary_search(i).is_ok()).map(|(_, g)| g).collect()
 }
 
 /// Glyph `o` placed by `m` and drawn with `drawn` as the outline it is kept as
@@ -3833,6 +4181,36 @@ mod tests {
                 assert_eq!(state(b), (vec![], 4, true), "line {i}");
             }
         });
+    }
+
+    /// The search for a glyph that a later one replaces counts each object it measures, at any depth in a
+    /// group, and the points of long paths. Without enough looks left it stops, and none are left.
+    #[test]
+    fn the_search_for_a_replaced_glyph_counts_objects_at_any_depth() {
+        // A path of so many squares in five groups, one in the other: whether the search was complete, and
+        // how many of the `looks` are left.
+        let searched = |squares: usize, looks: usize| {
+            with_builder(usize::MAX, usize::MAX, |b| {
+                let mut path = BezPath::new();
+                for _ in 0..squares {
+                    path.extend(Rect::new(0.0, 0.0, 5.0, 5.0).to_path(0.1));
+                }
+                let mut n = Node::path(b.id(), PathData::from_bezpath(&path), Appearance::default());
+                for _ in 0..5 {
+                    n = Node::group(b.id(), vec![Arc::new(n)]);
+                }
+                b.span_art.insert(n.id, (1, true));
+                b.replaced_looks_left = looks;
+                b.stack.last_mut().unwrap().children.push(Arc::new(n));
+                let (from, complete) = b.replaced_from(1, Rect::new(50.0, 50.0, 60.0, 60.0));
+                assert_eq!(from, None, "the glyph is clear of the art");
+                (complete, b.replaced_looks_left)
+            })
+        };
+        assert_eq!(searched(1, 10), (true, 4), "five groups and a path");
+        assert_eq!(searched(1, 6), (true, 0));
+        assert_eq!(searched(1, 5), (false, 0));
+        assert_eq!(searched(32, 10), (true, 2), "and two more for 128 points");
     }
 
     /// The strokes of an operator make one element of the lines it filled, whose paths still count: the

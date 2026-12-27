@@ -6,6 +6,12 @@ const WAIT: Duration = Duration::from_secs(60);
 fn app() -> VectorcraftApp {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    place_half_image(&mut app);
+    app.set_trace_off_the_ui_thread(true);
+    app
+}
+
+fn place_half_image(app: &mut VectorcraftApp) {
     let img = image::RgbaImage::from_fn(40, 40, |x, y| image::Rgba(if x < 20 && y < 30 { [0, 0, 0, 255] } else { [255, 255, 255, 255] }));
     let mut png = vec![];
     {
@@ -45,8 +51,6 @@ fn app() -> VectorcraftApp {
     .unwrap();
     let data = vectorcraft_format::base64_encode(&png);
     app.run("file.place", json!({"name": "half.png", "dataBase64": data, "link": false})).unwrap();
-    app.set_trace_off_the_ui_thread(true);
-    app
 }
 
 /// Applies the traces' results as the frames would, until none is left (at most 30 s).
