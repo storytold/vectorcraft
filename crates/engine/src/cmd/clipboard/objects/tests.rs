@@ -2147,8 +2147,11 @@ fn the_paint_of_a_group_in_a_symbol_uses_the_copy_budget() {
         };
         (0..100_u64).find(as_paths).unwrap()
     };
-    let plain = least_room(Node::group(NodeId(10), vec![Arc::new(small_square(11, 0.0))]));
-    let painted = least_room(painted_group(10, blue(), vec![small_square(11, 0.0)]));
+    // Any instance needs room for its art, its group and itself before it expands. With three squares,
+    // the paths of the fill need more than that.
+    let squares = || [11, 12, 13].map(|id| small_square(id, (id - 11) as f64 * 20.0)).to_vec();
+    let plain = least_room(Node::group(NodeId(10), squares().into_iter().map(Arc::new).collect()));
+    let painted = least_room(painted_group(10, blue(), squares()));
     assert!(painted > plain, "{painted} and {plain} objects");
 }
 
