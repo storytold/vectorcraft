@@ -42,6 +42,24 @@ pub struct PlaceArrival {
 
 pub type PlaceInbox = Arc<Mutex<Vec<PlaceArrival>>>;
 
+/// A font dropped on Create Font, by its row in the list of its import.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FontRow(pub(crate) u64);
+
+/// What a browser does with a dropped file before it reads it ([`VectorcraftApp::font_drop`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontDrop {
+    /// Create Font does not take the file. It goes where [`VectorcraftApp::drop_target`] says.
+    Other,
+    /// Create Font shows why it does not take the font, which is not read.
+    Refused,
+    /// The font is listed in this row, which waits for its bytes in a [`FontInbox`].
+    Reads(FontRow),
+}
+
+/// The fonts dropped on Create Font that a browser has read, each `None` when it could not be read.
+pub type FontInbox = Arc<Mutex<Vec<(FontRow, Option<Vec<u8>>)>>>;
+
 /// Where files dropped on a canvas land: document `doc` ([`vectorcraft_engine::DocState::uid`]) at
 /// `at` (document coordinates), embedded when Shift was held. The document is kept because the web
 /// reads dropped files asynchronously: another document may have become active when they arrive.

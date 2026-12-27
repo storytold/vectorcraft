@@ -567,6 +567,7 @@ fn a_font_folder_is_read_where_it_lies_and_never_outside_it() -> Result<(), Stri
     std::fs::write(&beside, "").map_err(io)?;
     assert!(!known.contains(beside.as_ref()));
     session.execute("document.exportFontFeatures", &json!({"path": beside})).map_err(|error| error.to_string())?;
+    std::fs::remove_file(&features).map_err(io)?;
 
     let glyph = folder.file("Test.ufo/glyphs/g0.glif");
     let mut bytes = std::fs::read(&glyph).map_err(io)?;

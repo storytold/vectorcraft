@@ -11,7 +11,7 @@ use vectorcraft_testkit::pdf::PdfPage;
 
 use super::picks::{answer_dialog, open_dialogs, poll, scripted};
 use crate::VectorcraftApp;
-use crate::place::{DropSpot, DropTarget};
+use crate::place::{DropSpot, DropTarget, FontDrop};
 use crate::tests_folder::Folder;
 
 include!("../tests/support/tests/place.rs");
@@ -171,18 +171,21 @@ fn fonts_dropped_on_create_font_join_its_import() {
     assert_eq!(app.session.documents().len(), 1, "the fonts were not opened");
     assert_eq!(app.ui.font_import_error, None);
 
-    // The browser's host reads a dropped file itself and hands it to the app with its target.
+    // A browser tells the size of a file at the drop and reads its bytes later.
+    let (opened, fonts) = (crate::services::Inbox::default(), crate::place::FontInbox::default());
+    (app.services.inbox, app.services.font_inbox) = (Some(opened.clone()), Some(fonts.clone()));
     let bytes = std::fs::read(format!("{folder}JetBrainsMono-Regular.ttf")).unwrap();
-    let target = app.drop_target("JetBrainsMono-Regular.ttf", DropSpot::Unknown, false);
-    crate::place::drop_files(&mut app, vec![(target, ("JetBrainsMono-Regular.ttf".into(), None, bytes))]);
+    let FontDrop::Reads(row) = app.font_drop("JetBrainsMono-Regular.ttf", bytes.len() as f64) else { panic!("Create Font waits for the font") };
+    assert_eq!(app.font_drop("Large.ttf", 33.0 * 1024.0 * 1024.0), FontDrop::Refused);
+    assert_eq!(app.font_drop("Large.svg", 33.0 * 1024.0 * 1024.0), FontDrop::Other);
+    fonts.lock().unwrap().push((row, Some(bytes.clone())));
+    // This font was dropped before Create Font opened, so it does not join the import.
+    opened.lock().unwrap().push(("Earlier.ttf".into(), bytes));
+    app.drain_inbox();
+    crate::background::wait_lookups(&mut app);
     let import = format!("{:?}", app.ui.font_import);
-    assert!(import.contains("JetBrainsMono-Regular.ttf"), "{import}");
-
-    // The browser tells the size before it reads a file.
-    assert!(app.refuse_large_font("Large.ttf", 33.0 * 1024.0 * 1024.0) && !app.refuse_large_font("Small.ttf", 1024.0));
-    assert!(!app.refuse_large_font("Large.svg", 33.0 * 1024.0 * 1024.0));
-    let import = format!("{:?}", app.ui.font_import);
-    assert!(import.contains("Large.ttf") && !import.contains("Small.ttf"), "{import}");
+    assert!(import.contains(r#""JetBrainsMono-Regular.ttf", "Large.ttf"]"#), "{import}");
+    dismiss(&mut app);
 
     // A drawing dropped with a font opens.
     let dir = Folder::new("ui-create-font-mixed-drop");
@@ -203,6 +206,7 @@ fn fonts_dropped_on_create_font_join_its_import() {
     assert!(import.contains("\"Font\""), "{import}");
     app.ui.font_studio.as_mut().unwrap().open = false;
     assert_ne!(app.drop_target("Closed.ttf", DropSpot::Unknown, false), DropTarget::Open, "a closed Create Font takes no fonts");
+    assert_eq!(app.font_drop("Closed.ttf", 1024.0), FontDrop::Other);
 }
 
 /// Browser file names are labels, not unique source identities. Both the bytes and the cursor
