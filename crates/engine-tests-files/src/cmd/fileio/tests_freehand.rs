@@ -199,6 +199,7 @@ fn shapes_in_freehand_text_stay_on_the_baseline_in_a_font_beside_the_drawing() {
     let path = dir.join("label.fh9");
     std::fs::write(&path, shapes_in_text_of(HEIGHT_FAMILY, 9, false, ShapeDamage::None)).unwrap();
     let mut s = Session::new();
+    crate::tests::stop_font_search_clock();
     s.execute("prefs.set", &json!({"key": "loadDocumentFonts", "value": true})).unwrap();
     s.execute("document.open", &json!({"path": path})).unwrap();
     let fonts = s.execute("text.documentFonts", &json!({})).unwrap();
