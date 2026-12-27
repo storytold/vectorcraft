@@ -1287,6 +1287,28 @@ fn an_anchor_drag_ends_when_the_picked_mesh_points_are_renumbered() {
     assert!(points(&s, m).contains(&Point::new(60.0, 10.0)), "the picked point is back where it was");
 }
 
+/// A command that renumbers the mesh's points between the press on a picked point, or on the line between two, and
+/// the first movement drops the press: the path picked with them stays where it is.
+#[test]
+fn a_press_on_picked_mesh_points_is_dropped_when_they_are_renumbered() {
+    let v = ViewInfo::default();
+    for (x, y) in [(60.0, 10.0), (59.0, 35.0)] {
+        for right in [110.0, 160.0] {
+            let (mut s, m, square) = mesh_and_square(Point::new(50.0, -5.0), Point::new(right, 70.0));
+            let path = points(&s, square);
+            s.pointer(&PointerEvent::new(PointerKind::Down, x, y), v).unwrap();
+            s.execute("object.mesh.addLine", &json!({"id": m.0, "x": 35, "y": 35})).unwrap();
+            let mesh = points(&s, m);
+            assert_eq!(mesh.len(), 9);
+            for kind in [PointerKind::Drag, PointerKind::Up] {
+                s.pointer(&PointerEvent::new(kind, x + 23.0, y + 31.0), v).unwrap();
+            }
+            assert!(s.doc().unwrap().interaction.is_none());
+            assert_eq!((points(&s, m), points(&s, square)), (mesh, path), "pressed at ({x}, {y}), marquee to {right}");
+        }
+    }
+}
+
 /// A drag by the fill of a path selected whole ends the same way.
 #[test]
 fn a_whole_path_drag_ends_when_the_picked_mesh_points_are_renumbered() {

@@ -2363,6 +2363,10 @@ impl Tool for DirectSelectionTool {
         if self.pressed_spine_renumbered(cx, ev.kind) {
             return self.let_spine_go();
         }
+        if self.pressed_mesh_part_lost(ev.kind) {
+            self.state = State::Idle;
+            return vec![];
+        }
         match (ev.kind, self.state.clone()) {
             (PointerKind::Down, _) if self.group => self.press_group(cx, ev, p, tol),
             (PointerKind::DoubleClick, _) if self.group => release_guide_at(cx, p, ev.mods).into_iter().collect(),
@@ -3303,6 +3307,14 @@ impl DirectSelectionTool {
             self.spine_checked = Some(base);
             self.spine_renumbered(cx)
         }
+    }
+
+    /// Whether a command unpicked the mesh points that the press holds the selection by, before its drag began.
+    /// A drag then moves nothing.
+    fn pressed_mesh_part_lost(&mut self, kind: PointerKind) -> bool {
+        kind == PointerKind::Drag
+            && matches!(self.state, State::MoveAnchors { began: false, .. } | State::MoveObject { began: false, .. })
+            && self.mesh.lost_press_with_selection()
     }
 
     fn spine_pin_notification(&self) -> Option<Action> {

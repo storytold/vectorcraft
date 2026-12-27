@@ -567,6 +567,11 @@ impl MeshEdit {
         EditPoints::drawn(cx.doc, *id)?.get(*points.first()?).map(|(at, _)| at)
     }
 
+    /// Were the points unpicked ([`Self::keep`]) that a press which moves the selection took? Forgets that press.
+    pub(crate) fn lost_press_with_selection(&mut self) -> bool {
+        self.drag.is_none() && self.lost_click.take().is_some()
+    }
+
     /// The end of a press on a picked point that [`Self::press_with_selection`] took; a click (no drag, not
     /// `dragged`) picks the point alone. Was there such a press?
     pub(crate) fn end_press_with_selection(&mut self, dragged: bool) -> bool {
