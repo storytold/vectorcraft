@@ -462,6 +462,8 @@ fn run_ui_part3(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             let on = !app.session.prefs.bounding_box_stays_square;
             only_params(p, &[]).and_then(|()| crate::prefs_dialog::save_switch(app, "boundingBoxStaysSquare", on)).map(|()| json!(on))
         }
+        id if let Some(option) = super::selection_options::option(id) => super::selection_options::run(app, option, p),
+        id if let Some(option) = super::new_type_options::option(id) => super::new_type_options::run(app, option, p),
         // The preference itself (File Handling › Save Changes to File Automatically), as
         // view.preciseCursors does. The web saves by downloading and makes no automatic saves.
         "file.saveToFileAutomatically" => {
