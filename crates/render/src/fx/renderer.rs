@@ -98,6 +98,11 @@ fn paints_image(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Image(_)) || n.children().and_then(|c| c.first()).is_some_and(holds)
 }
 
+/// Do the Inner Glows of `content` follow the alpha of its pixels, not its outline?
+fn glows_by_alpha(content: &Content) -> bool {
+    content.loose || content.part.painted || paints_image(content.node)
+}
+
 /// Blend object `a` as the group of its steps, the live objects in them kept as the canvas draws
 /// them, when it can knock them out and that shows. `None` for any other object, and under a
 /// Pathfinder effect, which joins the steps.
@@ -2119,7 +2124,8 @@ impl Renderer {
         rfx: &[RasterFx],
         paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
     ) -> bool {
-        let at = effects::last_pass(content.part.painted, rfx);
+        let by_alpha = glows_by_alpha(content);
+        let at = effects::last_pass(by_alpha, rfx);
         if at == 0 || content.part.splits >= MAX_PASS_SPLITS {
             return false;
         }
@@ -2146,7 +2152,7 @@ impl Renderer {
         let whole = device.area() <= pixel_content_budget() && device.width().max(device.height()) < f64::from(crate::MAX_RASTER_SIDE) - 2.0;
         let size = (f64::from(ctx.width()), f64::from(ctx.height()));
         let (size, budget) = margin_view(self.tile_side, size, crop_budget(f.opts.dragging));
-        let around = inner_glows_look_around(painted, after, f.own_px());
+        let around = inner_glows_look_around(painted || by_alpha, after, f.own_px());
         let taken_from = |visible: Rect| {
             let visible = visible.inflate(around, around);
             if whole { reach } else { split_window(visible, reach, after, line, f.own_px(), size, budget) }
@@ -2533,7 +2539,7 @@ impl Renderer {
         let Some((g, rule)) = snapped.as_deref().map(|(g, rule)| (g, *rule)).or(content.outline) else { return };
         let drawn = content.seen_letters_grid();
         let painted = content.part.painted;
-        let pixels = content.loose || painted || paints_image(content.node);
+        let pixels = glows_by_alpha(content);
         // Brush art casts its glow at full opacity, as the outline of paths does.
         let solid = content.loose.then(|| crate::RenderOptions { coverage_opacity: true, ..f.opts.clone() });
         for fx in rfx {

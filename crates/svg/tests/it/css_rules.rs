@@ -543,6 +543,11 @@ fn effects_are_written_in_the_listed_order() {
     assert!(prop(&r, "box-shadow").is_some_and(|s| s.starts_with("inset ")) && r.unsupported.is_none(), "{r:?}");
     let r = rule(vec![blur(), glow()]);
     assert!(prop(&r, "box-shadow").is_none() && r.unsupported.is_some(), "{r:?}");
+    let mut clear = glow();
+    clear.params["opacity"] = 0.into();
+    let r = rule(vec![blur(), clear]);
+    assert_eq!(prop(&r, "filter"), Some("blur(3px)"));
+    assert!(prop(&r, "box-shadow").is_none() && r.unsupported.is_none(), "{r:?}");
     // An Outer Glow falls from the whole shape of blurred art, which `drop-shadow()` does not.
     let outer =
         || Effect { id: "stylize.outerGlow".into(), params: serde_json::json!({"color": "#ff0000", "blur": 4, "opacity": 100}), visible: true };

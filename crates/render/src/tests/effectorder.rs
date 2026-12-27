@@ -58,9 +58,9 @@ fn doc_with(mut n: Node) -> Document {
     d
 }
 
-/// A black 20×20 image with its top-left corner at (14, 40).
-fn image_doc(effects: Vec<Effect>) -> Document {
-    let pixels = [0, 0, 0, 255].repeat(400);
+/// A black 20×20 image with the given alpha and its top-left corner at (14, 40).
+fn image_doc(alpha: u8, effects: Vec<Effect>) -> Document {
+    let pixels = [0, 0, 0, alpha].repeat(400);
     let image = craft_image_codecs::Image::from_raw(20, 20, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, pixels);
     let png = craft_image_codecs::encode(&image.unwrap(), craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default());
     let image = ImageObject {
@@ -94,7 +94,7 @@ fn targets(effects: &[Effect]) -> Vec<(&'static str, Document)> {
         ("group", doc_with(group(square(), effects()))),
         ("layer", layer),
         ("type", doc_with(with_effects(text, effects()))),
-        ("image", image_doc(effects())),
+        ("image", image_doc(255, effects())),
         ("fill", doc_with(fill)),
         ("stroke", doc_with(stroke)),
     ]
@@ -152,6 +152,39 @@ fn a_shadow_after_an_inner_glow_keeps_its_own_color() {
     let ([art, ..], [cast, ..]) = (drawn.pixel(15, 50), drawn.pixel(15 + SHIFT, 50));
     assert!(art > 60, "the glow colors the art's edge: {art}");
     assert_eq!(cast, 0, "and not the shadow");
+}
+
+/// A Darkness shadow cast from blurred red art keeps both its darkened red and its soft edge.
+#[test]
+fn a_darkness_shadow_takes_its_color_and_edge_from_blurred_art() {
+    let mut n = square();
+    n.appearance.fill_mut().unwrap().paint = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let dark =
+        fx("stylize.dropShadow", json!({"shade": "darkness", "darkness": 50, "opacity": 100, "mode": "normal", "x": SHIFT, "y": 0, "blur": 0}));
+    let drawn = render(&doc_with(with_effects(n, vec![blur(), dark])));
+    let [art, ..] = drawn.pixel(24, 50);
+    let [red, green, blue, _] = drawn.pixel(24 + SHIFT, 50);
+    assert!(red < art && red.abs_diff(128) <= 2 && green <= 2 && blue <= 2, "shadow color: {red}, {green}, {blue}");
+    let [_, art_edge, ..] = drawn.pixel(14, 50);
+    let [_, shadow_edge, ..] = drawn.pixel(14 + SHIFT, 50);
+    assert!(shadow_edge > green && shadow_edge < 255 && shadow_edge.abs_diff(art_edge) <= 4, "edge: {shadow_edge}, art: {art_edge}");
+}
+
+/// The second Inner Glow follows the alpha of the image and the first glow together.
+#[test]
+fn a_second_inner_glow_follows_the_first_on_a_translucent_image() {
+    let first = glow("stylize.innerGlow");
+    let mut second = first.clone();
+    second.params["color"] = json!("#0000ff");
+    let listed = render(&image_doc(128, vec![first.clone(), second.clone()]));
+    let mut nested = image_doc(128, vec![first]);
+    let layer = nested.layers[0].id;
+    let image = &mut nested.children_mut(Some(layer)).unwrap()[0];
+    // A group that represents a placed image shares the image's ID and uses its alpha for glows.
+    *image = Arc::new(with_effects(Node::group(image.id, vec![image.clone()]), vec![second]));
+    let nested = render(&nested);
+    let apart = difference(&listed, &nested, 0..SIDE, |x, y| (x, y));
+    assert!(apart <= 4, "the listed and grouped glows differ by {apart}");
 }
 
 /// A list of effects draws what groups around one another draw with one of the effects each.

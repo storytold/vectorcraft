@@ -1119,18 +1119,22 @@ fn places(map: Affine) -> bool {
     det.is_finite() && det.abs() > 1e-12
 }
 
-/// The blending mode of the one fill or stroke that path or compound path `n` paints, which the image
-/// of that fill or stroke takes: rendered alone, over nothing, it can't blend with the art below. `None`
-/// for a mode of Normal, for an object that blends or isolates itself or has raster effects around its
-/// fills and strokes, and with shadows and outer glows, which have modes of their own.
+/// The blend mode that an image of a path or compound path inherits from its single painted fill or
+/// stroke. The object must use Normal blending without isolation or object-level raster effects.
+/// A fill or stroke in Normal returns `None`, as does one with a shadow or outer glow that draws
+/// beside its pixels. A later pixel-changing effect on the same fill or stroke absorbs that shadow
+/// or glow into the image.
 pub(crate) fn row_blend(n: &Node) -> Option<BlendMode> {
     let alone = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
         && n.blend == BlendMode::Normal
         && !n.isolate
-        && effects::raster_effects(&n.appearance.effects).is_empty()
-        && !raster_fx(n).iter().any(RasterFx::is_below);
+        && effects::raster_effects(&n.appearance.effects).is_empty();
     let mut painted = n.appearance.items.iter().filter(|i| effects::paints(i));
     let item = painted.next().filter(|_| alone && painted.next().is_none())?;
+    let fx = effects::raster_effects(item.effects());
+    if effects::beside_pixels(&fx).iter().any(RasterFx::is_below) {
+        return None;
+    }
     Some(item.blend()).filter(|blend| *blend != BlendMode::Normal)
 }
 
@@ -2471,6 +2475,24 @@ mod tests {
         assert!(super::mixes_blends(&n));
         n.appearance.fill_mut().unwrap().blend = BlendMode::Normal;
         assert!(!super::mixes_blends(&n));
+    }
+
+    #[test]
+    fn a_multiply_fill_passes_its_blend_to_an_image_when_its_shadow_is_blurred() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_color::BlendMode;
+        use vectorcraft_doc::{Appearance, Effect, Node, NodeId};
+
+        let mut n = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let fill = n.appearance.fill_mut().unwrap();
+        fill.blend = BlendMode::Multiply;
+        fill.effects = vec![
+            Effect { id: "stylize.dropShadow".into(), params: json!({"mode": "normal", "opacity": 75}), visible: true },
+            Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true },
+        ];
+        assert_eq!(super::row_blend(&n), Some(BlendMode::Multiply));
+        n.appearance.fill_mut().unwrap().effects.reverse();
+        assert_eq!(super::row_blend(&n), None);
     }
 
     /// An export says that Repeaters are not distorted when baking took placed files into other art as

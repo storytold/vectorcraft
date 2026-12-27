@@ -1040,8 +1040,8 @@ impl Rules<'_> {
     /// Shadows and glows as `box-shadow` (type: `text-shadow`), and Gaussian blurs as `filter`, which
     /// blurs the shadows listed before it too. A shadow or outer glow listed after a blur is a
     /// `drop-shadow()` in the filter, cast from the blurred art. The glow is fainter there than on the
-    /// canvas, where it falls from the blurred art's whole shape. A drop shadow with Darkness, and an
-    /// Inner Glow listed after a shadow, glow or blur, are left out and the art marked unsupported.
+    /// canvas, where it falls from the blurred art's whole shape. A drop shadow with Darkness or an
+    /// Inner Glow with positive opacity listed after a shadow, glow or blur marks the art unsupported.
     fn effects(&mut self, n: &Node, text: bool, art: &mut Art) {
         let fx = &n.appearance.effects;
         if fx.iter().any(|e| e.visible && !vectorcraft_effects::is_raster(&e.id)) {
@@ -1076,6 +1076,7 @@ impl Rules<'_> {
                     blurred |= radius > 0.0;
                     continue;
                 }
+                RasterFx::InnerGlow { opacity: 0.0, .. } => continue,
                 RasterFx::InnerGlow { .. } | RasterFx::Feather { .. } => {
                     art.unsupported("inner glows or feathering");
                     continue;
