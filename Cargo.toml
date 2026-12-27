@@ -49,6 +49,7 @@ acadrust = { git = "https://github.com/storytold/acadrust.git", rev = "468b9d8e3
 # WMF, EMF and EMF+ reader (craft-libs#778).
 craft-metafile = { git = "https://github.com/storytold/craft-libs", rev = "d0efba625d6483cb1e1b6772d975814db49fa3bd" }
 craft-xml = { git = "https://github.com/storytold/craft-libs", rev = "d0efba625d6483cb1e1b6772d975814db49fa3bd" }
+craft-html = { git = "https://github.com/storytold/craft-libs", rev = "d0efba625d6483cb1e1b6772d975814db49fa3bd" }
 craft-image-codecs = { git = "https://github.com/storytold/craft-libs", rev = "d0efba625d6483cb1e1b6772d975814db49fa3bd" }
 craft-gif = { git = "https://github.com/storytold/craft-libs", rev = "d0efba625d6483cb1e1b6772d975814db49fa3bd" }
 craft-tiff = { git = "https://github.com/storytold/craft-libs", rev = "d0efba625d6483cb1e1b6772d975814db49fa3bd" }
