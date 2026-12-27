@@ -6286,10 +6286,9 @@ mod tests {
 
     /// A step between a triangle with a wide stroke, whose tip is too sharp for its miter limit, and one
     /// with a thin stroke and a blunter tip draws a longer spike than either. A blend of the two is
-    /// measured with that spike and the shadow around it. In an envelope or a repeat, whose own box
-    /// leaves room for the longest spike a key's stroke could have, the steps count only as far as
-    /// they pass that room: by less than the keys' shadows with the keys' equal miter limits, and by
-    /// more when the wide stroke has the lower limit.
+    /// measured with that spike and the shadow around it. The box of an envelope or a repeat leaves
+    /// room for the longest spike that a step could have, so the shadows of the keys are all that
+    /// draws past it, also when the wide stroke has the lower limit and no key could draw that spike.
     #[test]
     fn the_miter_spikes_of_a_blends_steps_are_measured_with_their_shadows() {
         use vectorcraft_color::{Color, Paint};
@@ -6304,9 +6303,9 @@ mod tests {
         let doc = Document::new(200.0, 200.0);
         let symbols = doc.symbol_boxes();
         let top = |n: &Node| painted_reach(&symbols, n).unwrap().y0;
-        // The tips are 10° and 30° wide. The room is half a key's weight times its miter limit, the
-        // larger of the two.
-        for (limits, room, passes) in [([10.0, 10.0], 100.0, false), ([2.0, 20.0], 20.0, true)] {
+        // The tips are 10° and 30° wide. The room is half the larger weight times the larger miter
+        // limit, which only a step can have together when they are those of different keys.
+        for (limits, room, of_one_key) in [([10.0, 10.0], 100.0, true), ([2.0, 20.0], 200.0, false)] {
             let keys = [triangle(1, 50.0, 8.75, 20.0, limits[0]), triangle(2, 150.0, 26.8, 1.0, limits[1])];
             let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(9), ..Default::default() };
             let highest_key = keys.iter().map(top).fold(f64::INFINITY, f64::min);
@@ -6316,11 +6315,19 @@ mod tests {
             assert!(top(&blend) <= highest_step + 1e-6, "{limits:?}: measured from {}, a step from {highest_step}", top(&blend));
             // The box of a blend whose steps can have a longer spike than either key's stroke leaves
             // room for it.
-            assert!(passes || top(&blend) >= highest_step - 1e-6, "{limits:?}: measured from {}, a step from {highest_step}", top(&blend));
-            // How far the steps draw past the tips at y 50 and the room, or the keys' shadows alone.
+            assert!(of_one_key || top(&blend) <= 50.0 - room + 1e-6, "{limits:?}: measured from {}, with {room} of room", top(&blend));
+            assert!(!of_one_key || top(&blend) >= highest_step - 1e-6, "{limits:?}: measured from {}, a step from {highest_step}", top(&blend));
+            // The steps draw past the tips at y 50 and the room by less than the keys' shadows.
+            let want = 20.0;
             let past = 50.0 - highest_step - room;
-            assert_eq!(past > 20.0, passes, "{limits:?}: the steps pass the room by {past}");
-            let want = past.max(20.0);
+            assert!(past < want, "{limits:?}: the steps pass the room by {past}");
+            for holder in [
+                Node::new(NodeId(94), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(blend.clone())], 10.0, 10.0))),
+                live_holders(&blend)[0].1.clone(),
+            ] {
+                let box_top = holder.visual_bounds_with(&symbols).unwrap().y0;
+                assert!(box_top <= 50.0 - room + 0.5, "{limits:?}: a box from {box_top} without room for the steps of {room}");
+            }
             // The same blend on a spine along the line between the keys' centers.
             let mut on_spine = blend.clone();
             let NodeKind::Blend { spec, .. } = &mut on_spine.kind else { panic!("a blend") };
@@ -6357,8 +6364,9 @@ mod tests {
         }
     }
 
-    /// A blend of two triangles, each with a hard shadow 20 pt to the right, whose steps draw longer
-    /// miter spikes than either ([`steps_pass_keys`]).
+    /// A blend of two triangles, each with a hard shadow 200 pt to the right, whose steps draw longer
+    /// miter spikes than either ([`steps_pass_keys`]). The box of a repeat of it leaves 200 pt for those
+    /// spikes, so they pass it with their shadows.
     fn spiked_blend() -> Node {
         use vectorcraft_color::{Color, Paint};
         let triangle = |id: u64, x: f64, half: f64, weight: f64, limit: f64| {
@@ -6366,7 +6374,7 @@ mod tests {
             let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true));
             let mut n = Node::path(NodeId(id), path, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), weight));
             n.appearance.stroke_mut().unwrap().miter_limit = limit;
-            n.appearance.effects.push(shadow(20.0));
+            n.appearance.effects.push(shadow(200.0));
             Arc::new(n)
         };
         let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(9), ..Default::default() };
@@ -6399,7 +6407,7 @@ mod tests {
         let symbols = doc.symbol_boxes();
         let one = in_grid(spiked_blend());
         let (reach, made) = steps_within(&symbols, &one, MAX_MEASURED_ART);
-        assert!(reach > 20.0, "the steps pass the keys' shadows: {reach}");
+        assert!(reach > 20.0, "the steps pass the box of the grid: {reach}");
         // A copy of the blend and its keys, and the 9 steps with the keys.
         assert!((11..100).contains(&made), "one grid makes {made} objects");
         let nested = in_grid(in_grid(one));
@@ -6414,13 +6422,11 @@ mod tests {
     fn a_turned_over_copy_of_a_grid_repeat_is_measured_with_its_shadow() {
         let doc = Document::new(200.0, 200.0);
         let symbols = doc.symbol_boxes();
-        // The spikes point left. A shadow 20 pt away takes that room on every side.
-        let grid = |flips: bool, shadows: bool| {
+        // The spikes point left. A shadow takes the room of its distance on every side.
+        let grid = |flips: bool, away: f64| {
             let mut blend = spiked_blend();
             blend.transform(Affine::rotate_about(-std::f64::consts::FRAC_PI_2, craft_geom::Point::new(100.0, 100.0)), false);
-            if !shadows {
-                blend.children_mut().unwrap().iter_mut().for_each(|key| Arc::make_mut(key).appearance.effects.clear());
-            }
+            blend.children_mut().unwrap().iter_mut().for_each(|key| Arc::make_mut(key).appearance.effects = vec![shadow(away)]);
             let mut grid = in_grid(blend);
             let NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Grid { flip_cols, .. }, .. }) = &mut grid.kind else { panic!("a grid") };
             *flip_cols = flips;
@@ -6430,13 +6436,13 @@ mod tests {
             let [left, _, right, _] = evaluated_reach(&symbols, live, TypeArt::Live).unwrap();
             (left, right)
         };
-        let (left, right) = sides(&grid(false, true));
+        let (left, right) = sides(&grid(false, 200.0));
         assert!(left > right + 20.0, "one way, the grid reaches {left} to the left and {right} to the right");
-        let both = sides(&grid(true, true));
+        let both = sides(&grid(true, 200.0));
         assert!((both.0 - left).abs() < 1e-6 && (both.1 - left).abs() < 1e-6, "both ways, it reaches {both:?}, not {left} on both sides");
-        let (_, bare) = sides(&grid(true, false));
-        assert!((both.1 - bare - 20.0).abs() < 1e-6, "{} to the right with the shadows, {bare} without", both.1);
-        let (nested, _) = steps_within(&symbols, &in_grid(grid(true, true)), MAX_MEASURED_ART);
+        let (_, farther) = sides(&grid(true, 220.0));
+        assert!((farther - both.1 - 20.0).abs() < 1e-6, "{farther} to the right with shadows 20 pt farther away, {} without", both.1);
+        let (nested, _) = steps_within(&symbols, &in_grid(grid(true, 200.0)), MAX_MEASURED_ART);
         assert!((nested - left).abs() < 1e-6, "{nested} in a grid, {left} alone");
     }
 
