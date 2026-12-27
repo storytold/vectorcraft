@@ -1952,6 +1952,28 @@ fn the_length_fields_step_by_their_units_own_step_with_the_preference_on() {
     }
 }
 
+/// Turning Smaller Steps for X, Y, W and H in Large Units on while the Properties panel is open changes what the next
+/// wheel notch over W does.
+#[test]
+fn the_wheel_follows_the_step_preference_while_the_panel_is_open() {
+    use craft::ui::contract::Role;
+    let mut app = new_app();
+    app.run("document.setUnits", json!({"units": "Centimeters"})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 100, "height": 50})).unwrap();
+    let mut p = Panel::new(app, crate::panels::properties::show);
+    p.room(egui::vec2(400.0, 900.0));
+    let width = |p: &Panel| p.numeric_role("Width", Role::SPIN_BUTTON).and_then(|n| n.value).unwrap();
+    p.type_into("Width", "5");
+    p.wheel_field("Width", 1);
+    p.end_wheel();
+    assert!((width(&p) - 6.0).abs() < 1e-6, "a whole centimeter: {}", width(&p));
+    set_pref(&mut p.app(), "transformUnitSteps", true);
+    p.frame();
+    p.wheel_field("Width", 1);
+    p.end_wheel();
+    assert!((width(&p) - 6.1).abs() < 1e-6, "a tenth of a centimeter: {}", width(&p));
+}
+
 /// #11696: in a document measured in pixels, a W or H typed with a fraction of a pixel sizes a rectangle exactly, in the
 /// panel and the Control bar, with View › Snap to Pixel off and on: Snap to Pixel moves only what the pointer draws or
 /// drags.
