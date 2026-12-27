@@ -34,7 +34,7 @@ fn protected(version: Compatibility, sec: SecuritySettings, native: bool) -> Vec
     let mut opts = PdfOptions::default();
     opts.settings.compatibility = version;
     opts.settings.preserve_editing = native;
-    opts.native = native.then(|| b"{\"native\": true}".to_vec());
+    opts.native = native.then(|| b"{\"native\": true}".to_vec().into());
     let plain = export(&doc(), &opts).unwrap();
     opts.settings.security = sec;
     protect(plain, &opts.settings).unwrap()

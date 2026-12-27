@@ -115,6 +115,8 @@ pub use print::*;
 pub use settings::*;
 pub use tags::check_tagged;
 
+use std::sync::Arc;
+
 use vectorcraft_doc::Document;
 
 /// The application's name, which the built-in presets and their descriptions carry.
@@ -139,8 +141,8 @@ pub struct PdfOptions {
     pub created: Option<i64>,
     /// Modification date as Unix seconds (UTC); `None` = the creation date.
     pub modified: Option<i64>,
-    /// The native document (`.vectorcraft` bytes) Preserve Editing embeds.
-    pub native: Option<Vec<u8>>,
+    /// The native document (`.vectorcraft` bytes) Preserve Editing embeds, shared with the writer.
+    pub native: Option<Arc<Vec<u8>>>,
     /// The editing copy of the art for every page's `PieceInfo`, as a `.ai` file carries it.
     pub private_data: Option<PrivateData>,
     /// The pages drawn small, in page order: what Embed Page Thumbnails embeds (the writer

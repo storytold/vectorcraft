@@ -6,7 +6,7 @@
 //!
 //! A time says nothing in a test run beside others, so the test here compares only what doesn't
 //! depend on the machine: the bytes each reader allocates for a file and for one four times as
-//! large.
+//! large. The memory a native export to a file holds is checked here too, where bytes are counted.
 // Integration tests: unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md › Robustness).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -23,8 +23,10 @@ use std::time::Duration;
 
 use cases::{Case, Output, Reader, SVG_FILTERS};
 use counting::Counts;
+use craft_geom::Affine;
 use serde_json::json;
 use vectorcraft_color::Paint;
+use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind};
 
 /// The time the process has spent on the processor, all its threads together. Other programs that
 /// keep the machine busy hardly change it, unlike the time on the clock.
@@ -189,6 +191,42 @@ fn the_svg_of_many_gradients_opens_with_all_of_them() {
     let mut fills = 0;
     doc.walk(|n| fills += usize::from(matches!(n.appearance.fill_paint(), Paint::Gradient(_))));
     assert_eq!(fills, 2000);
+}
+
+/// Exporting a native file to a path writes the document's images into it as they are held, without
+/// a copy of the file in memory.
+#[test]
+fn a_native_export_to_a_file_holds_no_copy_of_it() {
+    const IMAGE: usize = 32 << 20;
+    let _one = measuring();
+    set_up();
+    let mut png = files::png_rows(1);
+    // Bytes after a PNG's end are left alone, and are saved with it.
+    png.resize(IMAGE, 0);
+    let mut doc = Document::new(100.0, 100.0);
+    doc.images.insert("large".into(), ImageBlob::png(png));
+    let (layer, id) = (doc.default_layer().unwrap(), doc.alloc_id());
+    let xf = Affine::IDENTITY;
+    let picture = ImageObject { key: "large".into(), width: 256, height: 1, xf, link: None, placement: Default::default(), pixels: None };
+    doc.insert(Some(layer), 0, Node::new(id, NodeKind::Image(Box::new(picture)))).unwrap();
+    let mut s = vectorcraft_engine::Session::new();
+    s.add_document(doc, None);
+    s.execute("select.all", &json!({})).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("native-export-memory");
+    for (command, name) in
+        [("document.export", "all.vectorcraft"), ("document.export", "all.vctemplate"), ("document.exportSelection", "selection.vectorcraft")]
+    {
+        let path = dir.join(name);
+        let params = json!({"path": path, "preview": false, "pdfCompatible": false});
+        let r = measure(IMAGE, || s.execute(command, &params).map_err(|e| e.to_string()));
+        let reply = r.output.unwrap();
+        assert!(r.peak < IMAGE, "{command} to {name} held {} bytes more", r.peak);
+        let written = std::fs::read(&path).unwrap();
+        assert_eq!(reply["bytes"], json!(written.len()), "{command} to {name}");
+        let read = vectorcraft_format::load(&written).unwrap();
+        assert!(read.images.values().any(|b| b.bytes.len() == IMAGE), "{command} to {name} left the image out");
+        assert_eq!(read.template, name.ends_with(".vctemplate"), "{name}");
+    }
 }
 
 /// The counts show a reader that copies all it has read for each part.

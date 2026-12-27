@@ -401,7 +401,7 @@ fn fast_web_view_writes_a_linearised_file_whose_hints_check() {
         // With thumbnails and the editing data too (both after the pages).
         o.settings.thumbnails = true;
         o.settings.preserve_editing = true;
-        o.native = Some(br#"{"pages":1}"#.to_vec());
+        o.native = Some(br#"{"pages":1}"#.to_vec().into());
         o.thumbnails = (0..pages).map(|i| thumb(20, 20, i as u8)).collect();
         let r = export_with_report(&d, &o).unwrap();
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
