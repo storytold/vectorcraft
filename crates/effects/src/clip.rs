@@ -1250,19 +1250,8 @@ fn effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, re
         }
         return Some(p);
     }
-    // Type clips by its glyphs; uneven transforms turn painted strokes into extra paths.
-    if let Some(mut o) = crate::reshape::clipping_text_runs(cur) {
-        o.visible = n.visible;
-        o.appearance.effects = n.appearance.effects_on_art();
-        if let Some(e) = crate::group::evaluate_container(None, &o) {
-            // As above, the crop marks that its copies carry clip nothing.
-            let mut e = crate::without_carried_marks(&e).into_owned();
-            if let Some(h) = cur.projection() {
-                crate::reshape::project_leaves(&mut e, &h, None);
-            }
-            let _ = e.take_text_wrap(n);
-            return Some(e);
-        }
+    if let Some(letters) = reshaped_letters(cur, n) {
+        return Some(letters);
     }
     // As with painted type, reshape its flat glyphs before projecting the result.
     let outline = |m: &Node| {
@@ -1284,6 +1273,23 @@ fn effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, re
     }
     let _ = p.take_text_wrap(n);
     Some(p)
+}
+
+/// Clipping type `cur`, `n` with the effects of its members applied, as the glyphs it clips by after the
+/// geometry effects of `n`. Uneven transforms turn painted strokes into extra paths. `None` for any
+/// other object.
+fn reshaped_letters(cur: &Node, n: &Node) -> Option<Node> {
+    let mut o = crate::reshape::clipping_text_runs(cur)?;
+    o.visible = n.visible;
+    o.appearance.effects = n.appearance.effects_on_art();
+    let e = crate::group::evaluate_container(None, &o)?;
+    // The crop marks that its copies carry clip nothing.
+    let mut e = crate::without_carried_marks(&e).into_owned();
+    if let Some(h) = cur.projection() {
+        crate::reshape::project_leaves(&mut e, &h, None);
+    }
+    let _ = e.take_text_wrap(n);
+    Some(e)
 }
 
 /// `n`, a painted path or compound path that clips, with geometry effects of its own and a Transform

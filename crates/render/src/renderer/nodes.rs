@@ -1430,9 +1430,10 @@ impl Renderer {
                         r.piece_clip = None;
                     });
                     self.in_warp_piece = outer_piece;
-                    if let Some(stroke) = &stroke {
-                        self.draw_clip_part(ctx, f, stroke, &mut shared, source.as_ref().and_then(|p| p.stroke.as_ref()));
-                    }
+                    self.draw_clip_stroke(ctx, f, stroke.as_ref(), &mut shared, source.as_ref());
+                } else if n.clipping_path().is_some_and(|clip| matches!(clip.kind, NodeKind::Text(_))) {
+                    // Type without letters can still have underline and strikethrough bars with a stroke.
+                    self.draw_clip_stroke(ctx, f, stroke.as_ref(), &mut shared, source.as_ref());
                 }
             }
             NodeKind::Path { path, rule, guide, .. } => {
