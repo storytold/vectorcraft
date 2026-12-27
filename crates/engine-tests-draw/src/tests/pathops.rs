@@ -3575,7 +3575,7 @@ fn pathfinder_effect_options_edit_as_one_step_and_refuse_bad_values() {
     })
     .unwrap();
     let before = steps(&s);
-    let defaults = json!({"index": 0, "params": {"precision": 0.01, "removeRedundantPoints": false, "removeUnpainted": false}});
+    let defaults = json!({"index": 0, "params": {"precision": 0.01, "removeRedundantPoints": false, "removeUnpainted": false, "afterPaint": false}});
     assert_eq!(s.execute("effect.setParams", &defaults).unwrap(), json!({"ids": []}));
     assert_eq!(steps(&s), before);
     s.execute("effect.setParams", &json!({"index": 0, "params": {"precision": 2, "removeRedundantPoints": true}})).unwrap();
@@ -3589,6 +3589,7 @@ fn pathfinder_effect_options_edit_as_one_step_and_refuse_bad_values() {
         json!({"precision": null}),
         json!({"removeRedundantPoints": "yes"}),
         json!({"removeUnpainted": 1}),
+        json!({"afterPaint": "yes"}),
     ] {
         assert!(s.execute("effect.setParams", &json!({"index": 0, "params": bad})).is_err(), "setParams {bad}");
         assert!(s.execute("effect.apply", &json!({"effect": "pathfinder.trim", "params": bad})).is_err(), "apply {bad}");

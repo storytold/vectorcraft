@@ -47,6 +47,18 @@ impl Effect {
     pub fn goes_on_art(&self) -> bool {
         !(self.visible && self.id.starts_with("pathfinder."))
     }
+
+    /// Whether this Pathfinder effect has the parameter that applies it after the fills and strokes of
+    /// its group.
+    pub fn is_after_paint(&self) -> bool {
+        self.params.get("afterPaint").and_then(serde_json::Value::as_bool) == Some(true)
+    }
+
+    /// Whether this is a Subtract or Minus Back that applies after the paint, which leaves the members
+    /// as they are.
+    pub fn leaves_members(&self) -> bool {
+        matches!(self.id.as_str(), "pathfinder.subtract" | "pathfinder.minusBack") && self.is_after_paint()
+    }
 }
 
 fn yes() -> bool {

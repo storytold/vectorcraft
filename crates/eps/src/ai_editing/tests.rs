@@ -24257,6 +24257,53 @@ fn a_default_add_is_written_with_the_default_pathfinder_dictionary() {
     assert!(p.contains(dictionary), "{p}");
 }
 
+/// A Pathfinder effect that applies to the members is written before the stack of the group's chain,
+/// and one that applies after the paint is written after it with its name. Both are read back as they
+/// were, with a drop shadow after them too.
+#[test]
+fn a_pathfinder_effect_is_written_on_its_side_of_the_paint() {
+    use serde_json::json;
+    for (id, label) in [("pathfinder.subtract", "Subtract"), ("pathfinder.minusBack", "Minus Back"), ("pathfinder.crop", "Crop")] {
+        for after in [false, true] {
+            let effects = vec![fx(id, if after { json!({"afterPaint": true}) } else { json!({}) }), drop_shadow()];
+            let (n, warnings, p) = read_one(|doc| squares_with(doc, 0.0, effects.clone()));
+            let what = format!("{id}, after the paint: {after}");
+            assert!(!warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {warnings:?}");
+            // Is the filter `name` past the stack of its chain?
+            let past_stack = |name: &str| {
+                let (chain, _) = p.split_once(name).unwrap_or_else(|| panic!("{what}: no {name} in {p}"));
+                chain.rfind("(Stack Style Filter)") > chain.rfind("(Chain Style Filter)")
+            };
+            assert_eq!(past_stack("(Adobe Pathfinder)"), after, "{what}: {p}");
+            assert!(past_stack("(Adobe Drop Shadow)"), "{what}: {p}");
+            assert_eq!(p.contains(&format!("\n({label}) /UnicodeString (DisplayString) ,")), after, "{what}: {p}");
+            assert!(writer::same_appearance(&n.appearance, &Appearance { effects, ..Appearance::default() }), "{what}: {:?}", n.appearance);
+        }
+    }
+    // Add after the paint draws nothing, and the group keeps it.
+    let nothing = fx("pathfinder.add", json!({"afterPaint": true}));
+    let (n, warnings, _) = read_one(|doc| squares_with(doc, 0.0, vec![nothing.clone()]));
+    assert!(!warnings.iter().any(|w| w == writer::EFFECTS), "{warnings:?}");
+    assert_eq!(n.appearance.effects.as_slice(), [nothing]);
+    // One that takes the members can't follow one that takes the paint.
+    let (n, _, p) = read_one(|doc| squares_with(doc, 0.0, vec![fx("pathfinder.crop", json!({"afterPaint": true})), fx("pathfinder.add", json!({}))]));
+    assert!(!p.contains("(Adobe Pathfinder)"), "{p}");
+    assert!(n.appearance.effects.is_empty(), "{:?}", n.appearance.effects);
+
+    // The group's own fill paints over what Crop leaves.
+    let green = Color::rgb(0.0, 1.0, 0.0);
+    let (n, _, p) = read_one(|doc| {
+        let mut g = squares_with(doc, 0.0, vec![fx("pathfinder.crop", json!({"afterPaint": true}))]);
+        g.appearance.set_fill(solid(green));
+        g
+    });
+    assert!(!p.contains("(Adobe Pathfinder)"), "{p}");
+    assert!(n.appearance.effects.is_empty(), "{:?}", n.appearance.effects);
+    let mut paths = vec![];
+    filled_paths(&[n], &mut paths);
+    assert!(paths.iter().any(|(_, color)| color.to_rgb() == green.to_rgb()), "{paths:?}");
+}
+
 /// The pieces that the Pathfinder effects of group `g` leave.
 fn pieces_of(g: &Node) -> Vec<Arc<Node>> {
     vectorcraft_effects::pathfinder_children(None, g, None).unwrap()

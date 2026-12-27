@@ -4092,7 +4092,7 @@ fn outlines_type(n: &Node) -> bool {
             effects::has_geometry(own) || n.projection().is_some() || effects::has_item_geometry(n) || effects::has_solid(n) || n.combines_letters()
         }
         NodeKind::Group { .. } | NodeKind::Layer { .. } => {
-            let cuts = || effects::has_pathfinder(n) && own.iter().any(|e| e.visible && effects::takes_pathfinder_options(&e.id));
+            let cuts = || effects::cuts_members(n);
             // A 3D effect on one of its own fills or strokes leaves its members as they are.
             let solid = || own.iter().any(|e| e.visible && effects::is_three_d(&e.id));
             !n.is_compound_shape() && (effects::has_geometry(own) || cuts() || solid())

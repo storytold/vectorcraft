@@ -2287,6 +2287,15 @@ fn groups_of_a_type_path_leave_out_the_types_pathfinder_effects() {
     assert_eq!(characters(&n), std::slice::from_ref(&add));
     assert_eq!(n.clip_paint().background.unwrap().appearance.effects, kept);
 
+    // After the paint, Subtract leaves the letters as they are, and no group carries it.
+    let mut subtract = effect("pathfinder.subtract", true);
+    subtract.params = serde_json::json!({"afterPaint": true});
+    n.appearance.effects = vec![subtract.clone()];
+    assert!(!n.combines_letters());
+    assert!(n.appearance.effects_on_art().is_empty());
+    n.appearance.effects = vec![subtract, add.clone()];
+    assert!(n.combines_letters());
+
     n.appearance.effects = vec![add.clone()];
     assert!(n.separate_type_path().unwrap().appearance.effects.is_empty());
     let background = n.clip_paint().background.unwrap();

@@ -14441,6 +14441,18 @@ a Pathfinder effect's name or a double-click on its row in the Appearance panel 
 Mix's dialog also has Mixing Rate). A stored precision out of range opens at the bound, and OK keeps the stored value
 unless Precision is set.
 
+Hard Mix and Soft Mix mix the top fill that paints of each member that covers a face. When all the fills are gray they mix
+as gray, when they are RGB or gray they mix as RGB, and otherwise they mix as CMYK. Hard Mix takes the highest amount of
+each ink, which in RGB is the lowest value of each of red, green and blue. Soft Mix averages the fills: the front one
+counts in full, and each one behind it counts `mixingRate` percent as much as the one in front of it. A face that one
+fill covers keeps that fill, and one with a gradient or pattern in front keeps the front fill. Outline draws its edges as
+hairlines of 0.25 pt.
+
+`afterPaint` (true or false, false when it is missing) applies a Pathfinder effect after the group's fills and strokes, as
+a `.ai` file can hold it. Add, Intersect and Exclude then draw nothing. Subtract and Minus Back leave the members as they
+are. Crop leaves the front object without its stroke, or what it crops when that object has no fill. The other
+operations ignore it. The group's own fills and strokes still paint over what the operation leaves.
+
 On type, a Pathfinder effect combines the letters, with the underlines and strikethroughs, each in the paint of its
 run: the canvas, exports, `effect.expandAppearance` and `type.createOutlines` have the shapes it leaves, and the type
 stays editable. The art of color glyphs, inline graphics and the painted frame or path of the type take no part. The

@@ -1578,14 +1578,14 @@ impl<'a> Reader<'a> {
         r.global_names = names;
         r.names = colors;
         r.styles_ppi = ppi.unwrap_or(super::style::DEFAULT_PPI);
+        let mut header = Self::header_of(data, encoding);
         if let Some(section) = styles {
-            r.styles = super::style::art_styles_in(section, &mut r.names, r.styles_ppi);
+            r.styles = super::style::art_styles_in(section, &mut r.names, r.styles_ppi, header.symbols_own_size);
         }
         if r.names.cmyk {
             let of_type: Vec<_> =
                 r.type_colors().into_iter().filter_map(|(_, (_, named))| named.as_ref()).map(|n| (n.name.clone(), n.color)).collect();
             r.names.add_inks(of_type.into_iter());
-            let mut header = Self::header_of(data, encoding);
             header.extend_custom_colors(program_colors.iter().cloned());
             // An RGB one keeps its place, as its swatch does: [`obj::Names::ink`] gives only CMYK colors.
             r.names.add_inks(header.custom_colors.into_iter().map(|n| (n.name, n.color)));

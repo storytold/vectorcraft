@@ -1300,10 +1300,11 @@ fn pathfinder_edit_changes_nothing(e: &Effect, params: &Value) -> bool {
     }
     // Two integers compare exactly, and a float compares with any number by value.
     let same_value = |a: &Value, b: &Value| a == b || ((a.is_f64() || b.is_f64()) && a.as_f64().is_some_and(|x| b.as_f64() == Some(x)));
-    let others_same = given
-        .iter()
-        .filter(|(k, _)| !effects::PATHFINDER_OPTION_KEYS.contains(&k.as_str()))
-        .all(|(k, v)| current.get(k).is_some_and(|c| same_value(c, v)));
+    let others_same = given.iter().filter(|(k, _)| !effects::PATHFINDER_OPTION_KEYS.contains(&k.as_str())).all(|(k, v)| match current.get(k) {
+        Some(c) => same_value(c, v),
+        // An effect without it applies to the members, as with false.
+        None => k == effects::PATHFINDER_AFTER_PAINT && *v == Value::Bool(false),
+    });
     let stored_same = given
         .iter()
         .filter(|(k, _)| effects::PATHFINDER_OPTION_KEYS.contains(&k.as_str()))

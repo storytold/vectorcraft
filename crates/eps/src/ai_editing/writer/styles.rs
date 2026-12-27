@@ -691,6 +691,10 @@ fn pathfinder_changes(n: &Node, members: &[Arc<Node>]) -> bool {
     if mixes && paths.iter().any(|(p, _)| super::visible_items(p).iter().any(|i| super::translucent(i))) {
         return true;
     }
+    // After the group's paint, Subtract and Minus Back leave each path its own.
+    if vectorcraft_effects::applies_after_paint(effect) {
+        return split;
+    }
     let front_changes = || members.iter().rev().find_map(source_changes).unwrap_or(false);
     match effect.id.as_str() {
         "pathfinder.subtract" => members.iter().find_map(source_changes).unwrap_or(false),
@@ -1492,6 +1496,10 @@ impl Entries {
     fn bool(&mut self, key: &str, v: bool) {
         let _ = writeln!(self.0, "{} /Bool {} ,", u8::from(v), ps::bytes(key.as_bytes()));
     }
+
+    fn text(&mut self, key: &str, v: &str) {
+        let _ = writeln!(self.0, "{} /UnicodeString {} ,", ps::bytes(v.as_bytes()), ps::bytes(key.as_bytes()));
+    }
 }
 
 /// Decimals of a Gaussian Blur's standard deviation ([`blur_deviation`]). At 1 ppi the reader
@@ -1835,16 +1843,29 @@ impl Writer<'_> {
 
     /// The text of a style of appearance `ap` and transparency `xy` (after its name): the chain
     /// of its stack (the fills and strokes that paint, the top one first, the contents among them
-    /// where the appearance puts them), its effects and its blend filter. Its fills and strokes paint
-    /// on `on` ([`Self::fill_filter`], [`Self::stroke_filter`]). `None` when a fill, stroke or effect
-    /// isn't one written here.
+    /// where the appearance puts them), its effects and its blend filter. The Pathfinder effects that
+    /// apply to the members come before the stack, and the other effects after it. Its fills and strokes
+    /// paint on `on` ([`Self::fill_filter`], [`Self::stroke_filter`]). `None` when a fill, stroke or
+    /// effect isn't one written here.
     pub(super) fn style_text(&mut self, ap: &Appearance, xy: Xy, on: PaintOn<'_>) -> Option<String> {
-        let mut s = String::from(
-            "/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
-             /CompoundFilter :\n(Stack Style Filter) 0 0 /Filter ,\n1 /Visible ,\n",
-        );
-        let ci = ap.contents_index.unwrap_or(0).min(ap.items.len());
+        let mut s = String::from("/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n");
+        let on_members = |e: &Effect| vectorcraft_effects::is_pathfinder(&e.id) && !vectorcraft_effects::applies_after_paint(e);
+        let first = ap.effects.iter().take_while(|e| on_members(e)).count();
+        let (before, after) = ap.effects.split_at(first);
+        // An operation that takes the members can't come after one that takes the paint.
+        if after.iter().any(|e| vectorcraft_effects::after_paint_matters(&e.id) && on_members(e)) {
+            return None;
+        }
         let painting: Vec<(usize, &AppearanceItem)> = ap.items.iter().enumerate().filter(|(_, i)| !i.paint().is_none()).collect();
+        // Crop after the stack would drop the group's own paint in the file.
+        if !painting.is_empty() && after.iter().any(|e| e.visible && e.id == "pathfinder.crop" && vectorcraft_effects::applies_after_paint(e)) {
+            return None;
+        }
+        for e in before {
+            s.push_str(&self.effect_filter(e)?);
+        }
+        s.push_str("/CompoundFilter :\n(Stack Style Filter) 0 0 /Filter ,\n1 /Visible ,\n");
+        let ci = ap.contents_index.unwrap_or(0).min(ap.items.len());
         let below = painting.iter().filter(|(at, _)| *at < ci).count();
         // Found once for the stack, and only for a stroke that needs it: it reads the whole outline.
         let slid = painting.iter().any(|(_, i)| matches!(i, AppearanceItem::Stroke(st) if st.profile.is_some() && st.profile_start_norm() != 0.0));
@@ -1863,7 +1884,7 @@ impl Writer<'_> {
             s.push_str(CONDUIT);
         }
         s.push_str(";\n /Part ,\n");
-        for e in &ap.effects {
+        for e in after {
             s.push_str(&self.effect_filter(e)?);
         }
         blend_filter(&mut s, xy);
@@ -1995,6 +2016,12 @@ impl Writer<'_> {
                 let options = vectorcraft_effects::PathfinderEffectOptions::from_params(p);
                 d.int("Command", crate::import::pathfinder_command(id)?);
                 d.bool("ConvertCustom", true);
+                // The reader takes one after the stack without this text for one that an earlier version
+                // wrote there, which applies to the members.
+                if flag(p, vectorcraft_effects::PATHFINDER_AFTER_PAINT) == Some(true) && vectorcraft_effects::after_paint_matters(id) {
+                    let (_, label, _) = vectorcraft_effects::PATHFINDER_EFFECTS.iter().find(|(listed, ..)| *listed == id)?;
+                    d.text("DisplayString", label);
+                }
                 d.bool("ExtractUnpainted", options.remove_unpainted || !crate::import::pathfinder_removes_unpainted(id));
                 d.real("Mix", if id == "pathfinder.softMix" { num(p, "mixingRate")? / 100.0 } else { 0.5 });
                 d.real("Precision", crate::import::pathfinder_precision(options.precision));
@@ -5321,6 +5348,7 @@ fn normalized_params(e: &Effect) -> Value {
             m.extend(options);
         }
         p["precision"] = Value::String(format!("{:.4}", crate::import::pathfinder_precision(options.precision)));
+        p[vectorcraft_effects::PATHFINDER_AFTER_PAINT] = Value::Bool(vectorcraft_effects::applies_after_paint(e));
     }
     if vectorcraft_effects::takes_map_version(&e.id)
         && let Value::Object(m) = &mut p

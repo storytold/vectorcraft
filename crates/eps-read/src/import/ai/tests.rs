@@ -17023,6 +17023,38 @@ fn a_group_with_other_pathfinder_options_keeps_its_members_and_the_options() {
     }
 }
 
+/// A Pathfinder effect listed after the stack of the group's chain applies after its paint, for the
+/// operations that draw another way there. In VectorCraft's own data one without a `DisplayString`,
+/// as earlier versions wrote each, applies to the members.
+#[test]
+fn a_pathfinder_effect_after_the_stack_applies_after_the_paint() {
+    let own = |data: String| data.replacen("%%Creator: test", &format!("%%Creator: {}", crate::ai_editing::CREATOR_TEXT), 1);
+    let params = |data: String| {
+        let r = read(data.as_bytes()).unwrap();
+        let a = art(&r.doc);
+        let [g] = a.as_slice() else { panic!("{a:#?}") };
+        let [e] = g.appearance.effects.as_slice() else { panic!("{:?}", g.appearance) };
+        e.params.clone()
+    };
+    let (none, after) = (serde_json::json!({}), serde_json::json!({"afterPaint": true}));
+    for (command, matters) in [(0, true), (1, true), (2, true), (3, true), (4, true), (7, false), (8, false), (9, true), (10, false)] {
+        let before = pathfinder_styles(command, 0.5);
+        let (start, end) = (before.find("/BasicFilter :\n(Adobe Pathfinder)").unwrap(), before.find("/CompoundFilter :\n(Stack").unwrap());
+        let filter = &before[start..end];
+        let chain_end = ";\n%AI9_EndArtStyles";
+        let past = before.replacen(filter, "", 1).replacen(chain_end, &format!("{filter}{chain_end}"), 1);
+        let bare = past.replacen("(Op) /UnicodeString (DisplayString) ,\n", "", 1);
+        assert_ne!(past, bare);
+        let data = |styles: &str| stream(&format!("{styles}{}", layer(&pathfinder_group())));
+        let want = if matters { &after } else { &none };
+        assert_eq!(&params(data(&before)), &none, "{command}: before the stack");
+        assert_eq!(&params(data(&past)), want, "{command}: after the stack");
+        assert_eq!(&params(data(&bare)), want, "{command}: after the stack, without its name");
+        assert_eq!(&params(own(data(&past))), want, "{command}: after the stack in the app's own data");
+        assert_eq!(&params(own(data(&bare))), &none, "{command}: as earlier versions wrote it");
+    }
+}
+
 #[test]
 fn a_pathfinder_style_this_does_not_read_keeps_the_drawn_look() {
     // Trap, a Precision past the effect's range, and another trap tint.

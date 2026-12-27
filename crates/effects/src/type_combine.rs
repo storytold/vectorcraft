@@ -63,7 +63,7 @@ fn combined_shapes(n: &Node, t: &TextObject, layout: &TextLayout, db: &FontDb) -
     let similarity = is_similarity(t.xf);
     let effects: Vec<Effect> = n.appearance.effects.iter().filter(|e| !e.goes_on_art()).cloned().collect();
     let trap_only = effects.iter().all(|e| e.id == crate::trap::TRAP);
-    // Outline can use a character stroke's paint for a new 1 pt edge in the document.
+    // Outline can use a character stroke's paint for a new hairline edge in the document.
     let edges = effects.iter().any(|e| e.visible && e.id == "pathfinder.outline");
     let looks = t.runs.iter().map(|run| placed_look(n, &run.style, layout, t.xf, similarity, edges));
     let mut runs: Vec<_> = looks.map(|look| (look, vec![])).collect();
@@ -175,7 +175,7 @@ fn piece_with_rows(shape: &Node) -> Node {
 }
 
 /// Keep the placed fill and stroke of `shape`. If a character stroke is still in text space, place
-/// the area it paints as a separate node. Outline's edges are already 1 pt wide in the document.
+/// the area it paints as a separate node. Outline's edges are already hairlines in the document.
 fn placed_piece(shape: &Node, xf: Affine, stroke_placed: bool) -> (Node, Option<Node>) {
     let mut piece = piece_with_rows(shape);
     if stroke_placed {

@@ -671,9 +671,10 @@ fn leaves_nothing(d: &Document, n: &Node, left: &dyn Fn(&Node) -> Option<Vec<Nod
     }
 }
 
-/// Is `e` a visible Pathfinder effect that gives the members other shapes? Trap does not.
+/// Is `e` a visible Pathfinder effect that gives the members other shapes
+/// ([`vectorcraft_render::effects::replaces_members`])? Trap does not.
 fn operates(e: &Effect) -> bool {
-    e.visible && vectorcraft_render::effects::takes_pathfinder_options(&e.id)
+    vectorcraft_render::effects::replaces_members(e)
 }
 
 /// The place among the effects of `n` of the last one that [`operates`]; `None` when the canvas
@@ -2306,10 +2307,10 @@ fn makes_art_with_others(d: &Document, n: &Node) -> bool {
 }
 
 /// Does a Pathfinder operation make what group `n` draws from the paths in it, without the looks of
-/// the groups in it: is it a compound shape, or has it a Pathfinder effect other than Trap?
+/// the groups in it: is it a compound shape, or has it a Pathfinder effect that replaces its members
+/// ([`vectorcraft_render::effects::replaces_members`])?
 pub(super) fn cuts_members(n: &Node) -> bool {
-    let cuts = |e: &Effect| e.visible && vectorcraft_render::effects::takes_pathfinder_options(&e.id);
-    n.is_compound_shape() || (vectorcraft_render::effects::has_pathfinder(n) && n.appearance.effects.iter().any(cuts))
+    vectorcraft_render::effects::cuts_members(n)
 }
 
 /// Where an object is among the groups that Pathfinder operations take the paths of.

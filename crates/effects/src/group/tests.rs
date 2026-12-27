@@ -105,13 +105,35 @@ fn a_groups_own_fills_count_toward_the_work_limit() {
 
 #[test]
 fn a_clipping_layer_stops_clipping_when_pathfinder_replaces_its_members() {
-    for (id, clips) in [(crate::trap::TRAP, true), ("pathfinder.add", false)] {
+    let after = serde_json::json!({"afterPaint": true});
+    for (id, params, clips) in [
+        (crate::trap::TRAP, serde_json::json!({}), true),
+        ("pathfinder.add", serde_json::json!({}), false),
+        ("pathfinder.subtract", serde_json::json!({}), false),
+        ("pathfinder.subtract", serde_json::json!({"afterPaint": 1}), false),
+        ("pathfinder.subtract", serde_json::json!({"afterPaint": -2.5}), false),
+        // After the paint, it leaves the members as they are.
+        ("pathfinder.subtract", after, true),
+    ] {
         let mut layer = Node::layer(NodeId(10), "Clipping Layer", vectorcraft_doc::LayerColor::Preset(1));
         layer.set_clips(true);
         layer.children_mut().unwrap().extend([sq(1, 0.0, Color::BLACK), sq(2, 20.0, Color::BLACK)]);
-        layer.appearance.effects = vec![effect(id, serde_json::json!({})), offset_10()];
+        layer.appearance.effects = vec![effect(id, params.clone()), offset_10()];
         let art = crate::drawn_container(None, &layer).unwrap();
-        assert_eq!(art.clips(), clips, "{id}");
+        assert_eq!(art.clips(), clips, "{id} {params}");
+    }
+}
+
+#[test]
+fn subtract_and_minus_back_after_the_paint_leave_traps_trailing() {
+    let trap = effect(crate::trap::TRAP, serde_json::json!({}));
+    let add = effect("pathfinder.add", serde_json::json!({}));
+    for id in ["pathfinder.subtract", "pathfinder.minusBack"] {
+        let after = effect(id, serde_json::json!({"afterPaint": true}));
+        let mut effects = [trap.clone(), add.clone(), trap.clone(), after.clone()];
+        assert_eq!(without_trailing_traps(&effects), Some(vec![trap.clone(), add.clone(), after]), "{id}");
+        effects[3].params = serde_json::json!({"afterPaint": false});
+        assert_eq!(without_trailing_traps(&effects), None, "{id} before the paint");
     }
 }
 
@@ -207,12 +229,171 @@ fn hard_mix_takes_the_highest_of_each_cmyk_channel_and_drops_strokes() {
     assert!((c - 0.4).abs() < 0.02 && (m - 0.66).abs() < 0.02 && (y - 0.4).abs() < 0.02 && (k - 0.1).abs() < 0.02, "{c} {m} {y} {k}");
 }
 
+/// Soft Mix averages the fills: the front one counts in full and the one behind it by the rate.
 #[test]
-fn soft_mix_blends_cmyk_bottom_to_top_and_drops_strokes() {
-    let mut g = two_overlapping_cmyk_squares();
-    g.appearance.effects.push(Effect { id: "pathfinder.softMix".into(), params: serde_json::json!({"mixingRate": 50.0}), visible: true });
-    let [c, m, y, k] = overlap_cmyk(&g);
-    assert!((c - 0.3).abs() < 0.02 && (m - 0.43).abs() < 0.02 && (y - 0.35).abs() < 0.02 && (k - 0.05).abs() < 0.02, "{c} {m} {y} {k}");
+fn soft_mix_weighs_the_fill_behind_by_the_rate_and_drops_strokes() {
+    for (rate, want) in [(25.0, [0.36, 0.292, 0.32, 0.08]), (50.0, [0.3333, 0.3533, 0.3333, 0.0667]), (100.0, [0.3, 0.43, 0.35, 0.05])] {
+        let mut g = two_overlapping_cmyk_squares();
+        g.appearance.effects.push(effect("pathfinder.softMix", serde_json::json!({"mixingRate": rate})));
+        assert_near(overlap_cmyk(&g), want, &format!("rate {rate}"));
+    }
+}
+
+fn assert_near(got: [f32; 4], want: [f32; 4], what: &str) {
+    for (g, w) in got.iter().zip(want) {
+        assert!((g - w).abs() < 1e-3, "{what}: {got:?}, not {want:?}");
+    }
+}
+
+/// The paint of the one face that the mix `id` leaves of squares with `fills`, back to front, all in one
+/// place.
+fn mixed_paint(id: &str, rate: f64, fills: &[Paint]) -> Paint {
+    let square = |(at, fill): (usize, &Paint)| {
+        let look = Appearance::basic(fill.clone(), Paint::None, 0.0);
+        Arc::new(Node::path(NodeId(at as u64 + 1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look))
+    };
+    let g = Node::group(NodeId(10), fills.iter().enumerate().map(square).collect());
+    let out = pathfinder_children(None, &with_effect(g, effect(id, serde_json::json!({"mixingRate": rate}))), None).unwrap();
+    let [face] = out.as_slice() else { panic!("one face: {out:#?}") };
+    face.appearance.fill_paint().clone()
+}
+
+/// Each fill of a Soft Mix counts by the rate as often as there are fills in front of it.
+#[test]
+fn soft_mix_weighs_a_third_fill_by_the_rate_twice() {
+    let fills = [Color::cmyk(0.2, 0.66, 0.4, 0.0), Color::cmyk(0.4, 0.2, 0.3, 0.1), Color::cmyk(0.0, 0.0, 0.9, 0.2)].map(Paint::solid);
+    for (rate, want) in [(50.0, [0.1429, 0.1514, 0.6571, 0.1429]), (100.0, [0.2, 0.2867, 0.5333, 0.1])] {
+        let color = mixed_paint("pathfinder.softMix", rate, &fills).color().unwrap();
+        assert_near(color.to_cmyk(), want, &format!("rate {rate}"));
+    }
+}
+
+/// RGB fills mix as RGB: Hard Mix takes the least of each of red, green and blue, and Soft Mix their
+/// average. A gray mixes with them as RGB, grays alone mix as gray, and a CMYK fill makes the mix CMYK.
+#[test]
+fn mixes_take_the_color_model_of_the_fills() {
+    let rgb = |r: f32, g: f32, b: f32| Color::rgb(r / 255.0, g / 255.0, b / 255.0);
+    let (red, green, gray) = (rgb(200.0, 40.0, 90.0), rgb(40.0, 180.0, 10.0), Color::gray(0.5));
+    let (hard, soft) = ("pathfinder.hardMix", "pathfinder.softMix");
+    for (id, back, front, want) in [
+        (hard, red, green, rgb(40.0, 40.0, 10.0)),
+        (soft, red, green, rgb(93.33, 133.33, 36.67)),
+        (hard, gray, green, rgb(40.0, 127.5, 10.0)),
+        (soft, gray, green, rgb(69.17, 162.5, 49.17)),
+        (hard, Color::Gray { k: 0.2 }, Color::Gray { k: 0.6 }, Color::Gray { k: 0.6 }),
+        (soft, Color::Gray { k: 0.3 }, Color::Gray { k: 0.6 }, Color::Gray { k: 0.5 }),
+        (hard, Color::Gray { k: 0.6 }, Color::cmyk(0.5, 0.0, 0.2, 0.1), Color::cmyk(0.5, 0.0, 0.2, 0.6)),
+    ] {
+        let got = mixed_paint(id, 50.0, &[Paint::solid(back), Paint::solid(front)]).color().unwrap();
+        let what = format!("{id}: {got:?}, not {want:?}");
+        assert_eq!(std::mem::discriminant(&got), std::mem::discriminant(&want), "{what}");
+        let parts = |c: Color| match c {
+            Color::Rgb { r, g, b } => [r, g, b, 0.0],
+            _ => c.to_cmyk(),
+        };
+        assert_near(parts(got), parts(want), &what);
+    }
+}
+
+/// A face with one fill keeps that fill, its swatch and tint included. A gradient in front of a solid
+/// fill stays in its place on its whole shape, and one behind it adds no color.
+#[test]
+fn mixes_keep_a_fill_that_mixes_with_no_other() {
+    let swatch = Paint::Solid { color: Color::rgb(0.2, 0.4, 0.6), swatch: Some("Sky".into()), tint: 0.5 };
+    let across = |x: f64| {
+        let mut g = GradientPaint::new(Default::default());
+        g.pin(Rect::new(x, 0.0, x + 10.0, 10.0));
+        Paint::Gradient(Box::new(g))
+    };
+    let gradient = across(0.0);
+    let unplaced = Paint::Gradient(Box::new(GradientPaint::new(Default::default())));
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    for id in ["pathfinder.hardMix", "pathfinder.softMix"] {
+        for (fills, want) in [
+            (vec![swatch.clone()], &swatch),
+            (vec![swatch.clone(), Paint::None], &swatch),
+            (vec![red.clone(), unplaced.clone()], &gradient),
+            (vec![unplaced.clone(), red.clone()], &red),
+        ] {
+            assert_eq!(&mixed_paint(id, 50.0, &fills), want, "{id}: {fills:?}");
+        }
+        // Two faces of the square in front, one over the square behind and one beside it.
+        let mut g = Node::group(NodeId(10), vec![sq(1, 0.0, Color::BLACK), sq(2, 5.0, Color::BLACK)]);
+        Arc::make_mut(&mut g.children_mut().unwrap()[1]).appearance.set_fill(unplaced.clone());
+        let out = pathfinder_children(None, &with_effect(g, effect(id, serde_json::json!({}))), None).unwrap();
+        let front: Vec<Paint> = out.iter().filter(|n| n.id == NodeId(2)).map(|n| n.appearance.fill_paint()).collect();
+        assert_eq!(front, [across(5.0), across(5.0)], "{id}");
+    }
+}
+
+/// Applied after the group's paint, Add, Intersect and Exclude leave nothing, Subtract and Minus Back
+/// leave the members with their strokes, and Crop leaves the front member without its stroke.
+#[test]
+fn a_pathfinder_effect_after_the_paint_takes_the_painted_members() {
+    let run = |id: &str, after: bool, front_fill: Paint| {
+        let member = |id: u64, x: f64, fill: Paint| {
+            let look = Appearance::basic(fill, Paint::solid(Color::BLACK), 2.0);
+            Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), look))
+        };
+        let g = Node::group(NodeId(10), vec![member(1, 0.0, Paint::solid(Color::rgb(1.0, 0.0, 0.0))), member(2, 5.0, front_fill)]);
+        let out = pathfinder_children(None, &with_effect(g, effect(id, serde_json::json!({"afterPaint": after}))), None).unwrap();
+        out.iter().map(|n| (n.id.0, area(n).round(), !n.appearance.stroke_paint().is_none())).collect::<Vec<_>>()
+    };
+    let blue = || Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    for id in ["pathfinder.add", "pathfinder.intersect", "pathfinder.exclude"] {
+        assert!(run(id, true, blue()).is_empty(), "{id}");
+        assert!(!run(id, false, blue()).is_empty(), "{id}");
+    }
+    for id in ["pathfinder.subtract", "pathfinder.minusBack"] {
+        assert_eq!(run(id, true, blue()), [(1, 100.0, true), (2, 100.0, true)], "{id}");
+        assert_eq!(run(id, false, blue()).len(), 1, "{id}");
+    }
+    assert_eq!(run("pathfinder.crop", true, blue()), [(2, 100.0, false)]);
+    let cropped = [(1, 50.0, false)];
+    assert_eq!(run("pathfinder.crop", false, blue()), cropped);
+    assert_eq!(run("pathfinder.crop", true, Paint::None), cropped, "a front member without a fill crops");
+    assert_eq!(run("pathfinder.divide", true, blue()), run("pathfinder.divide", false, blue()), "Divide draws the same");
+    // A translucent group stays one group.
+    let faded = Arc::new(half(Node::group(NodeId(11), vec![sq(1, 0.0, Color::BLACK), sq(2, 5.0, Color::BLACK)])));
+    let g = Node::group(NodeId(10), vec![faded.clone(), sq(3, 20.0, Color::BLACK)]);
+    let out = pathfinder_children(None, &with_effect(g, effect("pathfinder.subtract", serde_json::json!({"afterPaint": true}))), None).unwrap();
+    assert_eq!(out.first(), Some(&faded));
+}
+
+#[test]
+fn crop_after_the_paint_uses_an_unfilled_open_front_path_to_crop() {
+    let path = craft_geom::SubPath::polyline(&[Point::new(1.0, 1.0), Point::new(9.0, 1.0), Point::new(1.0, 9.0)], false);
+    let front = Node::path(NodeId(2), PathData::single(path), Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+    let back = sq(1, 0.0, Color::BLACK);
+    let back_area = area(&back);
+    let mut g = with_effect(Node::group(NodeId(10), vec![back, Arc::new(front)]), effect("pathfinder.crop", serde_json::json!({"afterPaint": true})));
+    let mut doc = Document::new(100.0, 100.0);
+    let result = |doc: &Document, g: &Node| {
+        let drawn = doc.with_open_fills_hidden_in(g);
+        let out = pathfinder_children(Some(doc), &drawn, None).unwrap();
+        assert_eq!(out.len(), 1);
+        (out[0].appearance.fill_paint().color(), area(&out[0]))
+    };
+    assert_eq!(result(&doc, &g).0, Some(Color::WHITE));
+    doc.setup.dont_fill_open_paths = true;
+    let (fill, cropped_area) = result(&doc, &g);
+    assert_eq!(fill, Some(Color::BLACK));
+    assert!(cropped_area > 0.0 && cropped_area < back_area);
+    g.appearance.effects[0].params = serde_json::json!({"afterPaint": false});
+    assert_eq!(result(&doc, &g), (fill, cropped_area));
+}
+
+/// After the group's paint, Crop leaves each filled run of the type in front in its own color.
+#[test]
+fn crop_after_the_paint_leaves_the_runs_of_the_type_in_front() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let (green, blue) = (Color::rgb(0.0, 1.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let mut g = square_and(Some(type_hi(Paint::solid(green), Paint::solid(blue))), "pathfinder.crop");
+    g.appearance.effects[0].params = serde_json::json!({"afterPaint": true});
+    let colors: Vec<_> = results(&g).iter().map(|n| n.appearance.fill_paint().color()).collect();
+    assert_eq!(colors, [Some(green), Some(blue)]);
 }
 
 /// Soft Mix and Hard Mix mix the top fill that paints: a hidden fill above it adds no color.
@@ -749,7 +930,7 @@ fn merge_keeps_a_member_that_isolates_its_shadow_apart() {
     assert_eq!(areas("normal"), [150.0]);
 }
 
-/// Outline strokes each edge with the top fill that paints, keeping that fill's opacity, blend
+/// Outline strokes each edge with a hairline of the top fill that paints, keeping that fill's opacity, blend
 /// mode and overprint. A hidden fill or a fill of no paint gives the edges nothing; with no fill
 /// that paints, the edges take the top stroke that paints, which skips hidden and 0 pt strokes.
 #[test]
@@ -787,6 +968,7 @@ fn outline_edges_keep_the_fill_layers_opacity_blend_and_overprint() {
         assert!(!edges.is_empty(), "{out:#?}");
         for n in edges {
             let [AppearanceItem::Stroke(s)] = n.appearance.items.as_slice() else { panic!("one stroke: {n:#?}") };
+            assert_eq!(s.width, HAIRLINE);
             match &want {
                 Some(paint) => {
                     assert_eq!(&s.paint, paint);
@@ -8796,6 +8978,18 @@ fn a_nested_compound_shape_past_its_budget_takes_part_as_its_members() {
         let own = member_leaves(None, &shape, None);
         assert_eq!(own.len(), 260, "{id}");
         assert!(own.iter().all(|n| n.appearance.fill_paint() == red), "{id}: the members' own fill");
+    }
+}
+
+#[test]
+fn a_compound_shape_fallback_can_skip_subtraction_after_the_paint() {
+    for id in ["pathfinder.subtract", "pathfinder.minusBack"] {
+        let mut shape = group_with(id);
+        shape.extras_mut().compound_shape = true;
+        shape.appearance.effects[0].params = serde_json::json!({"afterPaint": true});
+        assert_eq!(crate::try_whole_effects(|| note_left_out_operations(&shape)), Ok(()), "{id}");
+        shape.appearance.effects[0].params = serde_json::json!({"afterPaint": false});
+        assert_eq!(crate::try_whole_effects(|| note_left_out_operations(&shape)), Err(crate::IncompleteEffect), "{id}");
     }
 }
 

@@ -35,6 +35,7 @@ use vectorcraft_doc::color::{BlendMode, Color, Paint};
 use vectorcraft_doc::intertwine::{MarkRaised, without_raised_copies};
 use vectorcraft_doc::live::{RepeaterCharges, generation_refusals, without_second_charge};
 use vectorcraft_doc::open_fills;
+use vectorcraft_doc::stroke_geometry::stretched::HAIRLINE;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, ShapeMode, StrokeLayer};
 use vectorcraft_three_d::{spend_geometry_work, spend_union_work};
 
@@ -82,10 +83,29 @@ pub fn takes_pathfinder_options(id: &str) -> bool {
     op_of(id).is_some()
 }
 
+/// The parameter of a Pathfinder effect that applies it after the group's fills and strokes
+/// ([`applies_after_paint`]).
+pub const PATHFINDER_AFTER_PAINT: &str = "afterPaint";
+
+/// Does an effect `id` with [`PATHFINDER_AFTER_PAINT`] draw something else than without it? The other
+/// operations draw the same either way.
+pub fn after_paint_matters(id: &str) -> bool {
+    use PathfinderOp::{Crop, Exclude, Intersect, MinusBack, MinusFront, Unite};
+    matches!(op_of(id), Some(Unite | Intersect | Exclude | MinusFront | MinusBack | Crop))
+}
+
+/// Does Pathfinder effect `e` apply after the group's fills and strokes, where unpainted copies of the
+/// members lie in front of them? The object that gives Add, Intersect and Exclude their paint is then
+/// such a copy, so they draw nothing. Subtract and Minus Back leave the members as they are, and Crop
+/// leaves the front object, or what it crops when it has no fill.
+pub fn applies_after_paint(e: &Effect) -> bool {
+    after_paint_matters(&e.id) && e.is_after_paint()
+}
+
 /// The effect list without Trap overlays that no visible Pathfinder operation takes as operands.
 /// Returns `None` when there are no such Trap effects to remove.
 pub(crate) fn without_trailing_traps(effects: &[Effect]) -> Option<Vec<Effect>> {
-    let start = effects.iter().rposition(|e| e.visible && takes_pathfinder_options(&e.id)).map_or(0, |i| i + 1);
+    let start = effects.iter().rposition(replaces_members).map_or(0, |i| i + 1);
     let (operated, trailing) = effects.split_at(start);
     let trap = |e: &Effect| e.id == crate::trap::TRAP;
     trailing.iter().any(trap).then(|| operated.iter().chain(trailing.iter().filter(|e| !trap(e))).cloned().collect())
@@ -115,11 +135,20 @@ macro_rules! members_doc {
 }
 
 /// The parameters of a Pathfinder effect other than Soft Mix.
-pub const PATHFINDER_PARAMS_DOC: &str = concat!("{", options_doc!(), "}", members_doc!());
+pub const PATHFINDER_PARAMS_DOC: &str = concat!(
+    "{",
+    options_doc!(),
+    ", afterPaint?: bool (false; true applies the operation after the group's fills and strokes, as a .ai file can hold it: Add, Intersect and Exclude then draw nothing, Subtract and Minus Back leave the members as they are, and Crop leaves the front object, or what it crops when it has no fill; the other operations ignore it)}",
+    members_doc!()
+);
 
 /// The parameters of Effect › Pathfinder › Soft Mix.
-pub const SOFT_MIX_PARAMS_DOC: &str =
-    concat!("{mixingRate?: 1..100 % (50), ", options_doc!(), "} blend overlapping fills in CMYK bottom to top", members_doc!());
+pub const SOFT_MIX_PARAMS_DOC: &str = concat!(
+    "{mixingRate?: 1..100 % (50), ",
+    options_doc!(),
+    "} mix the fills of overlapping members: the front one counts in full, and each one behind it mixingRate times as much as the one in front of it, so 100 % gives their average; RGB fills mix as RGB, grays as gray, and others as CMYK",
+    members_doc!()
+);
 
 /// The Pathfinder Options a Pathfinder effect evaluates with, read from its parameters. An effect
 /// without them (saved before effects kept their own) evaluates as it did then: the default
@@ -188,10 +217,16 @@ pub fn holds_pathfinder(n: &Node) -> bool {
 }
 
 /// Does a Pathfinder operation replace the members of `n`: is it a compound shape, or a group or layer
-/// with a visible Pathfinder effect other than Trap, which only adds traps over its members? Its
+/// with a Pathfinder effect that gives them other shapes ([`replaces_members`])? Its
 /// hidden members, at any depth of its groups, are not among the art that replaces them.
 pub fn cuts_members(n: &Node) -> bool {
-    n.is_compound_shape() || (has_pathfinder(n) && n.appearance.effects.iter().any(|e| e.visible && op_of(&e.id).is_some()))
+    n.is_compound_shape() || (has_pathfinder(n) && n.appearance.effects.iter().any(replaces_members))
+}
+
+/// Is `e` a visible Pathfinder effect whose operation gives the members other shapes? Trap does not, and
+/// neither does a Subtract or Minus Back that applies after the paint ([`Effect::leaves_members`]).
+pub fn replaces_members(e: &Effect) -> bool {
+    e.visible && op_of(&e.id).is_some() && !e.leaves_members()
 }
 
 /// Make evaluated art `n` art of a document: the copies of raised members keep their marks where a
@@ -1977,22 +2012,16 @@ fn own_effects_of_area(n: &Node) -> Vec<vectorcraft_doc::Effect> {
 }
 
 /// Does compound shape `n` take part as the pieces that a live-effect plug-in in its own effect list
-/// paints ([`crate::reshape::paints_pieces`])? Not with a visible Pathfinder effect other than Trap in
-/// that list: the plug-in then only reshapes the path of its area.
+/// paints ([`crate::reshape::paints_pieces`])? A Pathfinder effect that replaces members limits the
+/// plug-in to reshaping the path of its area.
 fn gives_pieces(n: &Node) -> bool {
     let effects = &n.appearance.effects;
-    crate::reshape::paints_pieces(effects) && !effects.iter().any(|e| e.visible && op_of(&e.id).is_some())
+    crate::reshape::paints_pieces(effects) && !effects.iter().any(replaces_members)
 }
 
-/// The operations of the visible Pathfinder effects other than Trap in `n`'s own effect list.
-fn own_operations(n: &Node) -> impl Iterator<Item = PathfinderOp> + '_ {
-    n.appearance.effects.iter().filter(|e| e.visible).filter_map(|e| op_of(&e.id))
-}
-
-/// The members of `n` take part in place of its area: when `n` is a compound shape, the operations of its
-/// own are left out, and the evaluation is incomplete.
+/// The members take part in place of the compound shape's area, so operations that change it are left out.
 fn note_left_out_operations(n: &Node) {
-    if n.is_compound_shape() && own_operations(n).next().is_some() {
+    if n.is_compound_shape() && n.appearance.effects.iter().any(replaces_members) {
         crate::note_incomplete_effect();
     }
 }
@@ -2005,7 +2034,7 @@ fn note_left_out_operations(n: &Node) {
 /// the area that Outline took. Past the budget of the effects it is the whole area, and the evaluation
 /// is incomplete.
 fn take_drawn_area(n: &Node, path: &mut PathData) -> bool {
-    if own_operations(n).next().is_none() {
+    if !n.appearance.effects.iter().any(replaces_members) {
         return true;
     }
     let mut shape = n.clone();
@@ -2104,10 +2133,10 @@ fn compound_shape_operand(doc: Option<&Document>, n: &Node) -> Option<Node> {
 fn styled(src: &Node, path: PathData, outline: bool) -> Node {
     let mut appearance = Appearance { items: src.appearance.items.clone(), ..Default::default() };
     if outline {
-        // The edges take the paint, opacity, blend mode and overprint of the top fill that paints,
-        // or of the top stroke that paints when no fill does.
+        // The edges are hairlines with the paint, opacity, blend mode and overprint of the top fill
+        // that paints, or of the top stroke that paints when no fill does.
         let layer = shown_item(&src.appearance);
-        let mut stroke = StrokeLayer::new(layer.map_or(Paint::None, |i| i.paint().clone()), 1.0);
+        let mut stroke = StrokeLayer::new(layer.map_or(Paint::None, |i| i.paint().clone()), HAIRLINE);
         if let Some(i) = layer {
             (stroke.opacity, stroke.blend) = (i.opacity(), i.blend());
             (stroke.overprint, stroke.darkened) = (i.overprint(), i.darkened());
@@ -2174,6 +2203,23 @@ fn front_shapes_at(leaves: &[Node]) -> usize {
         Some(front) => leaves.iter().rposition(|l| object(l) != Some(front)).map_or(0, |i| i + 1),
         None => leaves.len().saturating_sub(1),
     }
+}
+
+/// The filled shapes of the object in front of `leaves`, each with its own paint and its path as `tidy`
+/// makes it: what Crop leaves when it applies after the paint ([`applies_after_paint`]). Empty when the
+/// object has no fill.
+fn filled_front_object(leaves: &[Node], tidy: impl Fn(PathData) -> PathData) -> Vec<Arc<Node>> {
+    let stroke = |l: &Node| l.extras().shape_source.is_some_and(|s| s.stroke);
+    let shapes = leaves.iter().skip(front_shapes_at(leaves)).filter(|l| has_visible_fill(l) && !stroke(l));
+    let kept = shapes.filter_map(|l| {
+        let (path, path_rule) = geometry(l)?;
+        let mut shape = styled(l, tidy(path), false);
+        if let NodeKind::Path { rule, .. } = &mut shape.kind {
+            *rule = path_rule;
+        }
+        Some(Arc::new(shape))
+    });
+    kept.collect()
 }
 
 /// The shapes that Crop crops to when the object in front of `leaves` draws only strokes that are
@@ -2555,7 +2601,7 @@ fn pathfinder_pieces(
 ) -> Result<Vec<Arc<Node>>, Vec<Node>> {
     // The members' shapes, kept for a later effect that passes the budget.
     let mut members: Option<Vec<Node>> = None;
-    let several = shared.is_some() && group.appearance.effects.iter().filter(|e| e.visible && op_of(&e.id).is_some()).count() > 1;
+    let several = shared.is_some() && group.appearance.effects.iter().filter(|e| replaces_members(e)).count() > 1;
     let for_mix = MIXING.get();
     let before = (PlacedTotal::placed(), crate::bake::nested_counts(), RepeaterCharges::now());
     let counted = CountedArt::now(shared.unwrap_or(&SymbolNodes::default()));
@@ -2653,6 +2699,12 @@ fn pathfinder_pieces(
             continue;
         }
         let Some(op) = op_of(&e.id) else { continue };
+        let after_paint = applies_after_paint(e);
+        match op {
+            PathfinderOp::Unite | PathfinderOp::Intersect | PathfinderOp::Exclude if after_paint => return Ok(vec![]),
+            PathfinderOp::MinusFront | PathfinderOp::MinusBack if after_paint => continue,
+            _ => {}
+        }
         let options = PathfinderEffectOptions::from_params(&e.params);
         let shape_mode = is_shape_mode(op);
         let own = SymbolNodes::default();
@@ -2694,6 +2746,7 @@ fn pathfinder_pieces(
         // Keys of the group operands whose art has no area left at the precision, and of the operands
         // that their own effects left nothing of.
         let mut collapsed: Vec<u64> = vec![];
+        let front_is_object = crop_region.is_none();
         if op == PathfinderOp::Crop {
             match crop_region {
                 Some(region) => all.push(vec![region]),
@@ -2711,6 +2764,15 @@ fn pathfinder_pieces(
                 let cropping = if front == Some(i) { front_strokes(lv) } else { vec![] };
                 remove_strokes(lv);
                 lv.extend(cropping);
+            }
+        }
+        // Remove Redundant Points: each result loses the anchors that don't change its shape.
+        let tidy = |path: PathData| if options.remove_redundant_points { po::remove_redundant_points(&path, options.precision) } else { path };
+        if after_paint && front_is_object {
+            let kept = front.and_then(|i| all.get(i)).map(|lv| filled_front_object(lv, tidy)).unwrap_or_default();
+            if !kept.is_empty() {
+                stack = kept;
+                continue;
             }
         }
         if let Some(front) = front.and_then(|i| all.get_mut(i))
@@ -2774,8 +2836,6 @@ fn pathfinder_pieces(
         if shapes.is_empty() {
             return Ok(vec![]);
         }
-        // Remove Redundant Points: each result loses the anchors that don't change its shape.
-        let tidy = |path: PathData| if options.remove_redundant_points { po::remove_redundant_points(&path, options.precision) } else { path };
         stack = if op == PathfinderOp::SoftMix {
             let rate = mixing_rate(&e.params);
             po::regions_with(&shapes, options.precision)
@@ -2826,47 +2886,103 @@ fn mixing_rate(params: &Value) -> f64 {
 
 fn fill_cmyk(src: &Node) -> Option<[f32; 4]> {
     // The top fill that paints: a hidden fill adds no color.
-    let paint = top_painting_fill(&src.appearance)?.paint().clone();
-    let color = paint.color()?;
-    let tinted = match paint {
-        Paint::Solid { tint, .. } => color.tinted(tint),
-        _ => color,
-    };
-    Some(tinted.to_cmyk())
+    tinted_color(top_painting_fill(&src.appearance)?.paint()).map(|c| c.to_cmyk())
 }
 
-/// One face of a Soft Mix: CMYK blended bottom to top at `rate`; no stroke.
-fn soft_mix_face(path: PathData, covering: &[usize], rate: f64, shapes: &[po::Shape], sources: &[Node]) -> Node {
-    let rate = rate as f32;
-    let mut cmyk: Option<[f32; 4]> = None;
-    for &si in covering {
-        let Some(ch) = fill_cmyk(&sources[shapes[si].key as usize]) else { continue };
-        cmyk = Some(match cmyk {
-            None => ch,
-            Some(acc) => {
-                let t = rate;
-                let u = 1.0 - t;
-                [acc[0] * u + ch[0] * t, acc[1] * u + ch[1] * t, acc[2] * u + ch[2] * t, acc[3] * u + ch[3] * t]
-            }
-        });
+/// The color that a solid `paint` shows, at its tint.
+fn tinted_color(paint: &Paint) -> Option<Color> {
+    match paint {
+        Paint::Solid { color, tint, .. } => Some(color.tinted(*tint)),
+        _ => None,
     }
-    let fill = cmyk.map(|c| Paint::solid(Color::cmyk(c[0], c[1], c[2], c[3]))).unwrap_or(Paint::None);
-    soft_mix_styled(path, covering, shapes, sources, fill)
 }
 
-/// One face of a Hard Mix: the max of each CMYK channel over every covering shape's fill; no stroke.
-fn hard_mix_face(path: PathData, covering: &[usize], shapes: &[po::Shape], sources: &[Node]) -> Node {
-    let mut cmyk = [0.0f32; 4];
-    let mut painted = false;
-    for &si in covering {
-        let Some(ch) = fill_cmyk(&sources[shapes[si].key as usize]) else { continue };
-        for (out, v) in cmyk.iter_mut().zip(ch) {
-            *out = out.max(v);
+/// The color model that overlapping fills mix in: gray when all are gray, RGB when the others are RGB,
+/// and CMYK otherwise.
+#[derive(Clone, Copy)]
+enum MixModel {
+    Gray,
+    Rgb,
+    Cmyk,
+}
+
+impl MixModel {
+    fn of(colors: &[Color]) -> Self {
+        if colors.iter().all(|c| matches!(c, Color::Gray { .. })) {
+            Self::Gray
+        } else if colors.iter().all(|c| matches!(c, Color::Gray { .. } | Color::Rgb { .. })) {
+            Self::Rgb
+        } else {
+            Self::Cmyk
         }
-        painted = true;
     }
-    let fill = if painted { Paint::solid(Color::cmyk(cmyk[0], cmyk[1], cmyk[2], cmyk[3])) } else { Paint::None };
-    soft_mix_styled(path, covering, shapes, sources, fill)
+
+    /// The amounts of ink in `color`: CMYK, black alone for gray, and what an RGB color lacks of red,
+    /// green and blue.
+    fn inks(self, color: Color) -> [f32; 4] {
+        match (self, color) {
+            (Self::Rgb, Color::Rgb { r, g, b }) => [1.0 - r, 1.0 - g, 1.0 - b, 0.0],
+            (Self::Rgb, Color::Gray { k }) => [k, k, k, 0.0],
+            _ => color.to_cmyk(),
+        }
+    }
+
+    /// The color with the amounts of ink `inks` ([`Self::inks`]).
+    fn color(self, [c, m, y, k]: [f32; 4]) -> Color {
+        match self {
+            Self::Gray => Color::Gray { k },
+            Self::Rgb => Color::rgb(1.0 - c, 1.0 - m, 1.0 - y),
+            Self::Cmyk => Color::cmyk(c, m, y, k),
+        }
+    }
+}
+
+/// The fill of a mixed face: the fills of the shapes `covering` it, back to front, in solid colors,
+/// mixed by `mix` from their amounts of ink. A face with one fill keeps it, and so does one with a
+/// gradient or pattern in front. A gradient keeps its place on the whole shape it comes from.
+fn mixed_fill(covering: &[usize], shapes: &[po::Shape], sources: &[Node], mix: impl Fn(&[[f32; 4]]) -> [f32; 4]) -> Paint {
+    let painting = |&si: &usize| {
+        let src = &sources[shapes[si].key as usize];
+        top_painting_fill(&src.appearance).map(|fill| (src, fill.paint()))
+    };
+    let fills: Vec<(&Node, &Paint)> = covering.iter().filter_map(painting).collect();
+    let Some((src, front)) = fills.last() else { return Paint::None };
+    let colors: Vec<Color> = fills.iter().filter_map(|(_, p)| tinted_color(p)).collect();
+    if colors.len() < 2 || front.color().is_none() {
+        let mut paint = (*front).clone();
+        if let Paint::Gradient(g) = &mut paint
+            && let Some(bounds) = src.geometric_bounds()
+        {
+            g.pin(bounds);
+        }
+        return paint;
+    }
+    let model = MixModel::of(&colors);
+    let inks: Vec<[f32; 4]> = colors.iter().map(|c| model.inks(*c)).collect();
+    Paint::solid(model.color(mix(&inks)))
+}
+
+/// One face of a Soft Mix: the average of the fills, in which each fill weighs `rate` times as much as
+/// the one in front of it; no stroke.
+fn soft_mix_face(path: PathData, covering: &[usize], rate: f64, shapes: &[po::Shape], sources: &[Node]) -> Node {
+    let mix = |inks: &[[f32; 4]]| {
+        let (mut weight, mut total, mut sum) = (1.0f64, 0.0f64, [0.0f64; 4]);
+        for ink in inks.iter().rev() {
+            for (out, v) in sum.iter_mut().zip(ink) {
+                *out += weight * f64::from(*v);
+            }
+            total += weight;
+            weight *= rate;
+        }
+        sum.map(|v| (v / total) as f32)
+    };
+    soft_mix_styled(path, covering, shapes, sources, mixed_fill(covering, shapes, sources, mix))
+}
+
+/// One face of a Hard Mix: the highest amount of each ink in any of the fills; no stroke.
+fn hard_mix_face(path: PathData, covering: &[usize], shapes: &[po::Shape], sources: &[Node]) -> Node {
+    let mix = |inks: &[[f32; 4]]| inks.iter().fold([0.0f32; 4], |most, ink| std::array::from_fn(|i| most[i].max(ink[i])));
+    soft_mix_styled(path, covering, shapes, sources, mixed_fill(covering, shapes, sources, mix))
 }
 
 fn soft_mix_styled(path: PathData, covering: &[usize], shapes: &[po::Shape], sources: &[Node], fill: Paint) -> Node {

@@ -161,7 +161,7 @@ impl<'a> Reader<'a> {
                 // Art read so far may paint with the patterns of the styles this section replaces.
                 let painted: Vec<String> = self.style_patterns().cloned().collect();
                 self.painted_patterns.extend(painted);
-                self.styles = crate::import::ai::style::art_styles_in(section, &mut self.names, self.styles_ppi);
+                self.styles = crate::import::ai::style::art_styles_in(section, &mut self.names, self.styles_ppi, self.symbols_own_size);
                 self.read_arrowheads();
             }
             return Ok(());

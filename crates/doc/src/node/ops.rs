@@ -191,10 +191,11 @@ impl Node {
     /// Is this type with a visible Pathfinder effect that combines its letters? With a 3D effect it
     /// combines the faces of the type instead ([`Node::has_faces`]), and a clipping path clips by all
     /// its letters. The outlines of the type are then the shapes the effect leaves, so the group of
-    /// those outlines does not carry it ([`crate::Effect::goes_on_art`]).
+    /// those outlines does not carry it ([`crate::Effect::goes_on_art`]). An effect that leaves the
+    /// letters as they are does not combine them ([`crate::Effect::leaves_members`]).
     pub fn combines_letters(&self) -> bool {
         matches!(self.kind, NodeKind::Text(_))
-            && self.appearance.effects.iter().any(|e| !e.goes_on_art())
+            && self.appearance.effects.iter().any(|e| !e.goes_on_art() && !e.leaves_members())
             && !self.is_clipping_path()
             && !self.has_faces()
     }

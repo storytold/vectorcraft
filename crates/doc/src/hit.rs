@@ -1152,7 +1152,7 @@ fn evaluate_drawn(symbols: &SymbolBoxes, n: &Node) -> Option<(Rc<Vec<Node>>, Dra
 /// on clipping, and so does a layer while nothing is registered that evaluates its art
 /// ([`set_drawn_art`]).
 fn combines_mask(n: &Node) -> bool {
-    n.is_layer() && n.clips() && DRAWN_ART.get().is_some() && crate::open_fills::joins_members(n)
+    n.is_layer() && n.clips() && DRAWN_ART.get().is_some() && crate::open_fills::replaces_members(n)
 }
 
 /// Leaves out of `art`, the art object `n` draws, the pieces without paint that a Pathfinder effect
