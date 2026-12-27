@@ -18,7 +18,7 @@
 use std::path::Path;
 
 use super::{File, Hit, MAX_FILE, Rule, cfg_requires_test, cfgs_at, in_regions, is_ident, matching, read_small, skip_ws, words, workflow_code};
-use crate::test_seed::VAR;
+use crate::test_seed::{VAR, fixed};
 
 /// Generators, and constructors of them, that take their seed from the system.
 const SYSTEM: &[&str] = &["thread_rng", "ThreadRng", "from_entropy", "from_os_rng", "try_from_os_rng", "hardware_rng", "OsRng", "SysRng"];
@@ -40,7 +40,7 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     let system = SYSTEM.iter().flat_map(|name| words(m, name.as_bytes(), 0, m.len()).into_iter().map(move |at| (at, (*name).to_owned())));
     let members = MEMBERS.iter().flat_map(|&(owner, names)| {
         let owners = words(m, owner.as_bytes(), 0, m.len()).into_iter();
-        owners.filter_map(move |at| member(m, at + owner.len(), names).map(|(at, name)| (at, format!("{owner}::{name}"))))
+        owners.flat_map(move |at| members_at(m, at + owner.len(), names).into_iter().map(move |(at, name)| (at, format!("{owner}::{name}"))))
     });
     // With an import that only the tests have, `#[cfg(test)] use rand::rng;`.
     let in_tests = |at| in_regions(&file.regions, at) || cfgs_at(&file.cfgs, at).iter().any(|(pred, _, _)| cfg_requires_test(pred.as_bytes()));
@@ -54,17 +54,22 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
         .collect()
 }
 
-/// The first of `names` that the path going on at `from` names, with its place: `::rng`, or
-/// `::{Rng, rng}` in a `use`.
-fn member(m: &[u8], from: usize, names: &[&'static str]) -> Option<(usize, &'static str)> {
+/// Those of `names` that the path going on at `from` names, with their places: `::rng`, or each one
+/// in the `::{Rng, random, rng}` of a `use`, whose lines can change one by one.
+fn members_at(m: &[u8], from: usize, names: &[&'static str]) -> Vec<(usize, &'static str)> {
     let colons = skip_ws(m, from);
-    let at = skip_ws(m, colons + m.get(colons..)?.strip_prefix(b"::").map(|_| "::".len())?);
+    if !m[colons..].starts_with(b"::") {
+        return vec![];
+    }
+    let at = skip_ws(m, colons + "::".len());
     if m.get(at) == Some(&b'{') {
-        let close = matching(m, at)?;
-        return names.iter().find_map(|&name| words(m, name.as_bytes(), at, close).first().map(|&at| (at, name)));
+        let Some(close) = matching(m, at) else { return vec![] };
+        let found = names.iter().flat_map(|&name| words(m, name.as_bytes(), at, close).into_iter().map(move |at| (at, name)));
+        // `Rng as random` imports `Rng`.
+        return found.filter(|&(at, _)| !m[..at].trim_ascii_end().ends_with(b" as")).collect();
     }
     let len = m[at..].iter().take_while(|&&c| is_ident(c)).count();
-    names.iter().find(|name| name.as_bytes() == &m[at..at + len]).map(|&name| (at, name))
+    names.iter().filter(|name| name.as_bytes() == &m[at..at + len]).map(|&name| (at, name)).collect()
 }
 
 /// Fails when a test run of a pull request or of a push would not get the fixed seed. `files` are the
@@ -85,13 +90,14 @@ fn is_workflow(path: &str) -> bool {
 
 fn problems(texts: &[(&str, String)]) -> Vec<String> {
     let mut problems = vec![];
-    if !texts.iter().any(|(path, text)| *path == CONFIG && has_fixed_seed(text)) {
+    if !texts.iter().any(|(path, text)| *path == CONFIG && fixed(text).is_some()) {
         problems.push(format!(
             "{CONFIG}: `[env]` has no line `{VAR} = \"<number>\"`, so the property tests of a pull request get new random inputs on every run"
         ));
     }
     for (path, text) in texts.iter().filter(|(path, text)| is_workflow(path) && runs_on_changes(text)) {
-        problems.extend(text.lines().enumerate().filter(|(_, line)| replaces_seed(workflow_code(line))).map(|(i, _)| {
+        let writes_env = text.contains("GITHUB_ENV");
+        problems.extend(text.lines().enumerate().filter(|(_, line)| replaces_seed(workflow_code(line), writes_env)).map(|(i, _)| {
             format!(
                 "{path}:{}: sets {VAR} to something other than a number, in a workflow that a pull request or a push starts. Leave it out: {CONFIG} has the fixed seed, and `cargo xtask` gives a scheduled run a new one",
                 i + 1
@@ -99,21 +105,6 @@ fn problems(texts: &[(&str, String)]) -> Vec<String> {
         }));
     }
     problems
-}
-
-/// Whether the text of a Cargo configuration sets the seed to a number that the environment can
-/// replace, which the scheduled runs do.
-fn has_fixed_seed(config: &str) -> bool {
-    let mut in_env = false;
-    for line in config.lines().map(|line| line.split('#').next().unwrap_or_default().trim()) {
-        if line.starts_with('[') {
-            in_env = line == "[env]";
-        } else if let Some(value) = line.strip_prefix(VAR).and_then(|rest| rest.trim_start().strip_prefix('=')).filter(|_| in_env) {
-            let number = value.trim().strip_prefix('"').and_then(|value| value.strip_suffix('"'));
-            return number.is_some_and(|number| number.parse::<u64>().is_ok());
-        }
-    }
-    false
 }
 
 /// Whether a pull request, a push or another workflow starts the workflow.
@@ -129,12 +120,22 @@ fn runs_on_changes(workflow: &str) -> bool {
 }
 
 /// Whether a line of a workflow sets the seed to something other than a number. A line that removes
-/// it (`unset`) leaves the one of `.cargo/config.toml`.
-fn replaces_seed(line: &str) -> bool {
+/// it (`unset`) leaves the one of `.cargo/config.toml`, and so does one that only prints text. With
+/// `writes_env`, the workflow names `GITHUB_ENV`, and a printed `NAME=value` can go there, also from
+/// a `{ …; } >> "$GITHUB_ENV"` over several lines.
+fn replaces_seed(line: &str, writes_env: bool) -> bool {
     let quotes = ['"', '\''];
     line.match_indices(VAR).any(|(at, _)| {
         let rest = line[at + VAR.len()..].trim_start_matches(quotes).trim_start();
         let Some(value) = rest.strip_prefix([':', '=']) else { return false };
+        let shell = rest.starts_with('=');
+        // A command substitution, `$(echo …)`, can give the printed text to an `export`.
+        let substitutes = line[..at].contains(['(', '`']);
+        let command = line[..at].rsplit([';', '&', '|']).next().unwrap_or_default();
+        let program = command.split_whitespace().find(|word| !matches!(*word, "-" | "run:" | "{"));
+        if matches!(program, Some("echo" | "printf")) && !substitutes && !(shell && writes_env) {
+            return false;
+        }
         let value = value.trim_start();
         let value = match value.strip_prefix(quotes) {
             // A quoted value keeps its spaces, and proptest refuses a number with one.
@@ -142,8 +143,8 @@ fn replaces_seed(line: &str) -> bool {
             None => value.split(|c: char| c.is_whitespace() || quotes.contains(&c) || matches!(c, ',' | ';')).next(),
         }
         .unwrap_or_default();
-        // The seed itself, as in a line that prints it.
-        let same = value.strip_prefix('$').is_some_and(|name| name.trim_matches(['{', '}']) == VAR);
+        // The seed itself. Only a shell expands it: in the `env` of a workflow it stays this text.
+        let same = shell && value.strip_prefix('$').is_some_and(|name| name.trim_matches(['{', '}']) == VAR);
         !same && value.trim_end_matches('}').parse::<u64>().is_err()
     })
 }
@@ -190,6 +191,7 @@ mod tests {
             "let mut rng = StdRng::seed_from_u64(7);",
             "let mut rng = rand::rngs::StdRng::seed_from_u64(7);",
             "use rand::{Rng as _, rngs::StdRng};",
+            "use rand::{Rng as random, rngs::StdRng};",
             "let refused = seed_from(Err(getrandom::Error::UNSUPPORTED));",
             "let text = \"rand::rng()\"; // thread_rng",
         ] {
@@ -201,6 +203,12 @@ mod tests {
     fn a_name_added_to_a_long_import_is_a_change_of_the_hit() {
         let src = "use rand::{\n    Rng as _,\n    rng,\n};\n#[test]\nfn t() {\n    assert_eq!(f(rng()), 1);\n}\n";
         assert_eq!(hits_in("crates/x/src/tests.rs", src).iter().map(|h| h.line).collect::<Vec<_>>(), [3]);
+        // Each name has a hit on its own line, so one added below another is reported too.
+        let src = "use getrandom::{\n    Error,\n    fill,\n    u64,\n};\n#[test]\nfn t() {\n    assert_eq!(f(u64()), 1);\n}\n";
+        let found = hits_in("crates/x/src/tests.rs", src);
+        assert_eq!(found.iter().map(|h| h.line).collect::<Vec<_>>(), [3, 4]);
+        assert!(found.iter().any(|h| touches(h, Some(&[4].into()))));
+        assert!(!found.iter().any(|h| touches(h, Some(&[2].into()))));
     }
 
     #[test]
@@ -260,6 +268,14 @@ mod tests {
             "PROPTEST_RNG_SEED: \"42 \"",
             "- run: PROPTEST_RNG_SEED=$RANDOM cargo test",
             "- run: echo \"PROPTEST_RNG_SEED=$GITHUB_RUN_ID\" >> \"$GITHUB_ENV\"",
+            "- run: |\n        {\n          echo \"PROPTEST_RNG_SEED=$RANDOM\"\n        } >> \"$GITHUB_ENV\"",
+            "- run: echo start; PROPTEST_RNG_SEED=$RANDOM cargo test",
+            "- run: LABEL=\"an echo here\" PROPTEST_RNG_SEED=$RANDOM cargo test",
+            "- run: export \"$(echo PROPTEST_RNG_SEED=$RANDOM)\"",
+            "- run: echo $(PROPTEST_RNG_SEED=$RANDOM cargo test)",
+            // No shell expands these.
+            "PROPTEST_RNG_SEED: $PROPTEST_RNG_SEED",
+            "env: { PROPTEST_RNG_SEED: \"${PROPTEST_RNG_SEED}\" }",
         ] {
             for on in ["on:\n  pull_request:\n    paths: [a]", "on:\n  push:", "\"on\": [push, pull_request]", "on: pull_request"] {
                 let found = lines(on, line);
@@ -272,6 +288,9 @@ mod tests {
             "- run: PROPTEST_RNG_SEED=7 cargo test",
             "- run: cargo test # PROPTEST_RNG_SEED=$RANDOM",
             "- run: echo \"PROPTEST_RNG_SEED=$PROPTEST_RNG_SEED\"",
+            "- run: echo \"PROPTEST_RNG_SEED=$PROPTEST_RNG_SEED\" >> \"$GITHUB_ENV\"",
+            "- run: echo \"PROPTEST_RNG_SEED=$RANDOM\"",
+            "- run: printf 'PROPTEST_RNG_SEED: %s' \"$PROPTEST_RNG_SEED\"",
             "- run: env -u PROPTEST_RNG_SEED cargo test",
         ] {
             assert_eq!(lines("on: pull_request", line), [""; 0], "{line}");
