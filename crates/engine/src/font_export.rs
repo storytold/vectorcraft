@@ -4,8 +4,9 @@ use crate::cmd::{
 };
 pub use crate::font_audit::{GlyphFilter, MasterCompatibility, MasterOutline, NamedOutlineIssue, OutlineAudit, OutlineIssue, outline_audit};
 use crate::font_design::{GLYPH_LIMIT_ERROR, empty_glyph};
-pub use crate::font_design::{Letters, MAX_MAPPED_GLYPHS, error_subject};
-pub use crate::font_import::MAX_FONT_IMPORT_BYTES;
+pub use crate::font_design::{Letters, MAX_MAPPED_GLYPHS, error_subject, is_reserved_glyph_name};
+pub use crate::font_import::{MAX_FONT_IMPORT_BYTES, MAX_IMPORT_BYTES, MAX_IMPORT_GLYPHS, MAX_IMPORT_SOURCES};
+pub use crate::font_kerning::{KerningClass, KerningClasses, PairAdjustment};
 pub use crate::font_metadata::FontMetadata;
 pub use crate::font_opentype::{Features, GlyphMetrics, Style, VariationSequence};
 pub use craft_font_metrics::{Link as MetricLink, Links as MetricLinks, Metric};
@@ -13,7 +14,7 @@ use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, Shape};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Range, RangeInclusive};
-use vectorcraft_doc::{ARTBOARD_GAP, Appearance, ArtboardSide, Document, Node, NodeKind, SymbolBoxes};
+use vectorcraft_doc::{ARTBOARD_GAP, Appearance, ArtboardSide, Document, Node, NodeKind, SymbolBoxes, TextObject};
 use write_fonts::tables::glyf::SimpleGlyph;
 
 pub const KEY: &str = "vectorcraftFontDesign";
@@ -84,6 +85,11 @@ fn artboard_character(name: &str) -> Result<Option<char>, String> {
     Ok(name.chars().next().filter(|_| name.chars().count() == 1))
 }
 
+/// Whether a glyph without a character can have `name`.
+pub fn is_glyph_name(name: &str) -> bool {
+    (1..=63).contains(&name.len()) && !name.starts_with('.') && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_'))
+}
+
 /// Artboards with an explicit `glyph:` name identify glyphs independently of the Unicode cmap.
 /// Such glyphs can be reused by several variation sequences without creating nominal mappings.
 pub fn named_glyph_artboards(doc: &Document) -> Result<BTreeMap<&str, usize>, String> {
@@ -91,11 +97,7 @@ pub fn named_glyph_artboards(doc: &Document) -> Result<BTreeMap<&str, usize>, St
     for (index, board) in doc.artboards.iter().enumerate() {
         let Some(name) = board.name.trim().strip_prefix("glyph:") else { continue };
         let name = name.trim();
-        if name.is_empty()
-            || name.len() > 63
-            || name.starts_with('.')
-            || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_'))
-        {
+        if !is_glyph_name(name) {
             return Err(format!("Use a glyph name of 1 to 63 letters, digits, underscores or periods, starting without a period.\n{name}"));
         }
         if glyphs.insert(name, index).is_some() {
@@ -642,32 +644,45 @@ pub(crate) fn glyph_artwork_bounds(doc: &Document) -> Vec<Rect> {
     let limit = doc.coord_limit();
     let canvas = Rect::new(-limit, -limit, limit, limit);
     let symbols = doc.symbol_boxes();
+    let mut last_paint = None;
     let sources = outline_sources(
         doc,
         &symbols,
         |node| {
             if has_visible_outline_effects(node) {
-                container_bounds.extend(vectorcraft_render::painted_bounds_with(&symbols, node).filter(Rect::is_finite));
+                container_bounds.extend(vectorcraft_render::painted_extent_with(&symbols, node).filter(Rect::is_finite));
             }
         },
         |source, strokes| {
+            if !source.bounds.is_finite() {
+                return None;
+            }
+            // The parts of a node arrive together with the same enclosing strokes.
+            if let Some((id, paint)) = last_paint
+                && id == source.node.id
+            {
+                return Some((source.bounds, paint, false));
+            }
             let mut paint = source.node.visual_bounds_with(&symbols);
             for appearance in strokes {
                 paint = craft_geom::union_opt(paint, source.node.painted_by_container(appearance, Some(&symbols)));
             }
-            (source.bounds, paint)
+            let paint = paint.filter(Rect::is_finite);
+            last_paint = Some((source.node.id, paint));
+            Some((source.bounds, paint, true))
         },
     );
-    for (bounds, paint) in sources {
-        if !bounds.is_finite() {
-            continue;
-        }
+    for (bounds, paint, first) in sources.flatten() {
         let center = bounds.center();
         // A line can have a zero-area geometric box and still supply artwork to the glyph.
         let bounds = if bounds.is_zero_area() { bounds.inflate(0.01, 0.01) } else { bounds };
-        obstacles.push(paint.filter(Rect::is_finite).map_or(bounds, |paint| bounds.union(paint)));
+        if first {
+            obstacles.push(paint.map_or(bounds, |paint| bounds.union(paint)));
+        } else if paint.is_none_or(|paint| paint.union(bounds) != paint) {
+            obstacles.push(bounds);
+        }
         // Export uses half-open bounds and a center can round to the right or bottom edge.
-        if !bounds.contains(center) && canvas.contains(center) {
+        if !bounds.contains(center) && canvas.contains(center) && !paint.is_some_and(|paint| paint.contains(center)) {
             obstacles.push(Rect::new(center.x, center.y, center.x.next_up(), center.y.next_up()));
         }
     }
@@ -1094,6 +1109,24 @@ fn shape_proof(
     shape_runs(face, &shaper, &bidi, 0..text.len(), features, visit).map(|_| ())
 }
 
+/// The kerning of two glyphs in the `GPOS` table of a font that this module compiled. As in a shaper, the first subtable
+/// that has the pair decides, so an individual pair comes before the classes of its glyphs, also when it is zero.
+fn pair_kerning(face: &ttf_parser::Face<'_>, left: ttf_parser::GlyphId, right: ttf_parser::GlyphId) -> i16 {
+    use ttf_parser::gpos::{PairAdjustment, PositioningSubtable};
+    let lookups = face.tables().gpos.into_iter().flat_map(|gpos| gpos.lookups);
+    let mut subtables = lookups.flat_map(|lookup| lookup.subtables.into_iter::<PositioningSubtable<'_>>());
+    let adjustment = |subtable: PositioningSubtable<'_>| {
+        let PositioningSubtable::Pair(pair) = subtable else { return None };
+        let index = pair.coverage().get(left)?;
+        let (first, _) = match pair {
+            PairAdjustment::Format1 { sets, .. } => sets.get(index)?.get(right)?,
+            PairAdjustment::Format2 { classes, matrix, .. } => matrix.get((classes.0.get(left), classes.1.get(right)))?,
+        };
+        Some(first.x_advance)
+    };
+    subtables.find_map(adjustment).unwrap_or(0)
+}
+
 /// Shape `line` of the text `bidi` analyzes with `shaper`, passing each glyph to `visit` in visual
 /// order → the line's advance in font units. Glyph 0 is a part of the text the font has no glyph for.
 fn shape_runs<'t>(
@@ -1139,13 +1172,9 @@ fn shape_runs<'t>(
                     != Some(ttf_parser::gdef::GlyphClass::Mark)
             };
             let first_spacing = shaped.glyph_infos().iter().position(|glyph| kerning_glyph(&glyph)).unwrap_or(0);
-            let gap_before = if let (Some(left_id), Some(first)) = (previous, shaped.glyph_infos().get(first_spacing))
-                && let Some(kern) = face.tables().kern.and_then(|k| k.subtables.into_iter().next())
-                && let Some(amount) = kern.glyphs_kerning(left_id, ttf_parser::GlyphId(first.glyph_id as u16))
-            {
-                amount
-            } else {
-                0
+            let gap_before = match (previous, shaped.glyph_infos().get(first_spacing)) {
+                (Some(left), Some(first)) => pair_kerning(face, left, ttf_parser::GlyphId(first.glyph_id as u16)),
+                _ => 0,
             };
             x += i32::from(gap_before);
             previous = shaped.glyph_infos().iter().rfind(kerning_glyph).map(|g| ttf_parser::GlyphId(g.glyph_id as u16));
@@ -1896,10 +1925,11 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
     let FontOptions { family, sequence, pairs, sample, baseline, auto_space, margin, mut features } =
         parse_font_options(p, saved, cmd, false, suggest || matches!(format, "png" | "csv" | "web"))?;
     if suggest && p.get("features").is_none() {
-        // Saved metrics for characters a sequence override leaves unmapped do not
+        // Saved metrics and kerning classes for characters a sequence override leaves unmapped do not
         // affect the outlines; suggestions list those characters as unmapped.
         let mapped: BTreeSet<char> = glyph_artboards(&st.doc, sequence).map_err(|e| bad(cmd, e))?.into_iter().map(|(ch, _)| ch).collect();
         features.glyph_metrics.retain(|ch, _| mapped.contains(ch));
+        features.kerning_classes.retain_mapped(|ch| mapped.contains(&ch));
     }
     if suggest {
         // Suggestions check the font metrics as Save Settings and export check them.
@@ -1929,7 +1959,8 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
             sample.clone()
         };
         validate(&letters, "Proof", pairs).map_err(|e| bad(cmd, e))?;
-        let pairs = crate::font_spacing::suggest_pairs(&letters, &spacing_sample, pairs, gap as u16).map_err(|e| bad(cmd, e))?;
+        let classes = &letters.plan.kerning_classes;
+        let pairs = crate::font_spacing::suggest_pairs(&letters, &spacing_sample, pairs, classes, gap as u16).map_err(|e| bad(cmd, e))?;
         validate(&letters, "Proof", &pairs).map_err(|e| bad(cmd, e))?;
         // Exported fonts give the nonbreaking space the space glyph, so neither counts as unmapped.
         let unmapped: String =
@@ -2292,8 +2323,8 @@ pub(crate) fn outline_path(node: &Node) -> Option<BezPath> {
     node.stroke_path()
 }
 
-fn has_outline_fill(node: &Node) -> bool {
-    node.appearance.items.iter().any(|item| {
+fn has_outline_fill(appearance: &Appearance) -> bool {
+    appearance.items.iter().any(|item| {
         let vectorcraft_doc::AppearanceItem::Fill(fill) = item else { return false };
         if !fill.visible || fill.opacity <= 0. || fill.paint.is_none() {
             return false;
@@ -2309,6 +2340,16 @@ fn has_outline_fill(node: &Node) -> bool {
     })
 }
 
+/// Returns whether the appearance has a visible outline fill and whether it draws a fill or stroke.
+fn outline_paint(appearance: &Appearance) -> (bool, bool) {
+    let filled = has_outline_fill(appearance);
+    (filled, filled || appearance.has_drawn_stroke())
+}
+
+fn run_has_paint(style: &vectorcraft_doc::CharStyle) -> bool {
+    outline_paint(&style.appearance()).1
+}
+
 fn has_unsupported_outline_appearance(node: &Node) -> bool {
     node.clips()
         || node.is_compound_shape()
@@ -2322,32 +2363,144 @@ fn has_visible_outline_effects(node: &Node) -> bool {
         || node.appearance.items.iter().any(|item| item.visible() && item.effects().iter().any(|effect| effect.visible))
 }
 
-/// Artwork export can assign to a glyph, including objects that would produce an export error.
+/// Measures the outlines of painted letters, ruby letters, and decoration bars, plus the boxes of images, color glyphs,
+/// and inline graphics. Applies the type's transform and perspective. Bitmap glyphs use their projected image corners
+/// and keep their flat bounds if any corner cannot be projected. The type's own paint adds one box around all letter,
+/// ruby, and bar paths. The boxes measure geometry before stroke expansion. With `all`, letters without paint count too.
+fn letter_boxes(node: &Node, text: &TextObject, all: bool) -> Vec<Rect> {
+    let fonts = vectorcraft_text::FontDb::global();
+    let layout = vectorcraft_text::layout(fonts, text);
+    let run_paint: Vec<_> = text.runs.iter().map(|run| all || run_has_paint(&run.style)).collect();
+    let painted = |run: usize| run_paint.get(run).or_else(|| run_paint.first()).copied().unwrap_or_else(|| all || run_has_paint(&text.first_style()));
+    let outline = |path: &BezPath| PathData::from_bezpath(path).transformed(text.xf);
+    let mut paths: Vec<_> = layout.glyphs.iter().chain(&layout.ruby).map(|glyph| (outline(&glyph.outline), painted(glyph.run))).collect();
+    paths.extend(vectorcraft_text::decorations(&layout, fonts, text).iter().map(|(run, bar)| (outline(bar), painted(*run))));
+    let mut boxes: Vec<Rect> = layout.inlines.iter().map(|inline| text.xf.transform_rect_bbox(inline.bounds)).collect();
+    let projection = node.projection();
+    let mut images = Vec::new();
+    for glyph in &layout.glyphs {
+        if let Some(image) = glyph.placed_image_node(text.xf)
+            && let Some(flat) = image.geometric_bounds()
+        {
+            let projected = match projection.and_then(|h| image.image_corners().map(|corners| corners.map(|p| h.apply(p)))) {
+                Some([Some(a), Some(b), Some(c), Some(d)]) => Rect::from_points(a, b).union(Rect::from_points(c, d)),
+                _ => flat,
+            };
+            images.push((flat, projected));
+        }
+        boxes.extend(glyph.placed_colour(text.xf).and_then(|art| art.geometric_bounds()));
+    }
+    if let Some(projection) = projection {
+        // The pieces that Create Outlines cuts the curves into before it projects them.
+        let flat = paths.iter().filter_map(|(path, _)| path.bounds()).chain(boxes.iter().copied()).chain(images.iter().map(|&(flat, _)| flat));
+        let flat = flat.reduce(|a, b| a.union(b));
+        let piece = flat.map_or(1., |flat| (flat.width().max(flat.height()) / 64.).max(0.25));
+        for (path, _) in &mut paths {
+            *path = vectorcraft_doc::live::map_nonlinear(path, piece, |point| projection.apply(point).unwrap_or(point));
+        }
+        for flat in &mut boxes {
+            *flat = projection.map_rect_bbox(*flat).unwrap_or(*flat);
+        }
+    }
+    boxes.extend(images.into_iter().map(|(_, projected)| projected));
+    let own_paint = outline_paint(&node.appearance).1;
+    let mut whole = None;
+    for (path, painted) in paths {
+        if let Some(bounds) = path.bounds() {
+            if painted {
+                boxes.push(bounds);
+            }
+            if own_paint {
+                whole = craft_geom::union_opt(whole, Some(bounds));
+            }
+        }
+    }
+    boxes.extend(whole);
+    boxes
+}
+
+/// The box of the letters of `text` in one step from its measured ink, or `None` when only some of its art counts or it is
+/// in perspective, where [`letter_boxes`] measures it. Blank type gives `Some(None)`. With `all`, letters without paint
+/// count too.
+fn whole_ink(node: &Node, text: &TextObject, all: bool) -> Option<Option<Rect>> {
+    let whole = node.projection().is_none() && (all || text.runs.iter().all(|run| run_has_paint(&run.style)));
+    whole.then(|| vectorcraft_render::effects::preview::text_ink_in(text, Affine::IDENTITY))
+}
+
+/// The box of the frame or path of the type `node` when it has a visible fill or stroke, as font artwork needs.
+fn painted_frame_bounds(node: &Node) -> Option<Rect> {
+    node.type_path_shape().filter(|frame| outline_paint(&frame.appearance).1).and_then(|frame| frame.geometric_bounds())
+}
+
+/// Whether a group or layer with `appearance` paints the letters of the type in it, those without paint included.
+pub(crate) fn paints_letters_inside(appearance: &Appearance) -> bool {
+    appearance.has_drawn_stroke() || has_outline_fill(appearance)
+}
+
+/// Measures type before stroke expansion for placement on the baseline. Unpainted letters still give type a box
+/// when it has no painted letters, and count as well when a group or layer around the type paints them (`group_paint`).
+/// Blank type without a painted frame has no box.
+pub(crate) fn drawn_type_bounds(node: &Node, text: &TextObject, group_paint: bool) -> Option<Rect> {
+    let letters = whole_ink(node, text, group_paint).unwrap_or_else(|| {
+        letter_boxes(node, text, group_paint).into_iter().reduce(|a, b| a.union(b)).or_else(|| {
+            let projection = node.projection().map(|projection| (projection, Affine::IDENTITY));
+            vectorcraft_text::envelope_ink(text, text.xf, projection)
+        })
+    });
+    craft_geom::union_opt(letters, painted_frame_bounds(node))
+}
+
+/// Places painted letters and the painted frame on glyph artboards. Uses one box for flat letters when every run
+/// has paint and no artboard edge crosses their bounds. Type that draws nothing uses the center of its layout box.
+/// Letters without paint count as well when a group or layer around the type paints them (`group_paint`).
+fn type_boxes(doc: &Document, node: &Node, text: &TextObject, layout: Rect, group_paint: bool) -> Vec<Rect> {
+    let crossed = |letters: Rect| {
+        doc.artboards.iter().any(|board| {
+            let shared = board.rect.intersect(letters);
+            shared != letters && shared.width() > 0. && shared.height() > 0.
+        })
+    };
+    let mut boxes = match whole_ink(node, text, group_paint) {
+        Some(letters) if !letters.is_some_and(crossed) => letters.into_iter().collect(),
+        _ => letter_boxes(node, text, group_paint),
+    };
+    boxes.extend(painted_frame_bounds(node));
+    if boxes.is_empty() {
+        boxes.push(Rect::from_points(layout.center(), layout.center()));
+    }
+    boxes
+}
+
+/// Artwork export can assign to a glyph, including objects that would produce an export error. Type can come several
+/// times, for the parts of it that can belong to different glyphs ([`type_boxes`]).
 pub(crate) fn outline_sources<'a, T>(
     doc: &'a Document,
     symbols: &'a SymbolBoxes<'_>,
     mut visit_container: impl FnMut(&'a Node) + 'a,
     mut map: impl FnMut(OutlineSource<'a>, &[&Appearance]) -> T + 'a,
 ) -> impl Iterator<Item = T> + 'a {
-    let mut stack: Vec<_> = doc.layers.iter().map(|node| (node, false, 0)).collect();
+    let mut stack: Vec<_> = doc.layers.iter().map(|node| (node, false, false, 0)).collect();
     let mut strokes: Vec<&Appearance> = Vec::new();
+    // The other parts of the type that came last.
+    let mut parts: Vec<OutlineSource<'a>> = Vec::new();
     std::iter::from_fn(move || {
-        while let Some((node, clipped, stroke_depth)) = stack.pop() {
+        if let Some(source) = parts.pop() {
+            return Some(map(source, &strokes));
+        }
+        while let Some((node, clipped, group_paint, stroke_depth)) = stack.pop() {
             // Restore the enclosing strokes when the traversal moves to a sibling.
             strokes.truncate(stroke_depth);
             if !node.visible || node.opacity <= 0. || node.is_guide() || node.is_template() {
                 continue;
             }
             let clipped = clipped || has_unsupported_outline_appearance(node);
-            let filled = has_outline_fill(node);
             if matches!(&node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
                 visit_container(node);
-                let stroked = node.appearance.has_drawn_stroke();
-                if stroked {
+                if node.appearance.has_drawn_stroke() {
                     strokes.push(&node.appearance);
                 }
-                let unsupported = clipped || filled || stroked;
-                stack.extend(node.drawn_children().map(|child| (child, unsupported, strokes.len())));
+                let paints = group_paint || paints_letters_inside(&node.appearance);
+                stack.extend(node.drawn_children().map(|child| (child, clipped || paints, paints, strokes.len())));
                 continue;
             }
             let Some(bounds) = node.geometric_bounds_with(symbols) else { continue };
@@ -2355,10 +2508,16 @@ pub(crate) fn outline_sources<'a, T>(
                 NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. } => Some(*rule),
                 _ => None,
             };
-            if !clipped && rule.is_some() && !filled && !node.appearance.has_drawn_stroke() {
+            let (filled, painted) = outline_paint(&node.appearance);
+            if !clipped && rule.is_some() && !painted {
                 continue;
             }
-            return Some(map(OutlineSource { bounds, rule, node, clipped, filled }, &strokes));
+            let source = |bounds| OutlineSource { bounds, rule, node, clipped, filled };
+            let NodeKind::Text(text) = &node.kind else { return Some(map(source(bounds), &strokes)) };
+            parts.extend(type_boxes(doc, node, text, bounds, group_paint).into_iter().map(source));
+            if let Some(part) = parts.pop() {
+                return Some(map(part, &strokes));
+            }
         }
         None
     })
@@ -6690,6 +6849,87 @@ mod tests {
         let draw = |pairs: &str| proof(&export(&letters, "Proof", pairs, "ttf")?, "AΩ", &letters, &Features::default());
         assert!(draw("")? != draw("AΩ -60")?);
         Ok(())
+    }
+
+    /// A, V and Ω with 500-unit advances. V and Ω are one right class, -80 after A.
+    fn classed_letters() -> Result<Letters, String> {
+        let block = (Rect::new(20., 0., 320., 600.).to_path(0.1), 500);
+        let mut letters = Letters::from([('A', block.clone()), ('V', block.clone()), ('Ω', block)]);
+        let mut features = Features::default();
+        features.kerning_classes.add_class(true, "A", "A")?;
+        features.kerning_classes.add_class(false, "V", "VΩ")?;
+        features.kerning_classes.pairs.push(PairAdjustment { left: "A".into(), right: "V".into(), amount: -80 });
+        features.apply(&mut letters)?;
+        Ok(letters)
+    }
+
+    #[test]
+    fn spacing_proof_reads_kerning_classes_and_their_exceptions() -> Result<(), String> {
+        let letters = classed_letters()?;
+        // V follows A in one run of text. Ω starts a run of another script, which the shaper does not kern with A.
+        for (pairs, sample, second) in
+            [("", "AV", 420), ("", "AΩ", 420), ("AV 0", "AV", 500), ("AΩ 0", "AΩ", 500), ("AV 0", "AΩ", 420), ("", "VA", 500)]
+        {
+            let bytes = export(&letters, "Proof", pairs, "ttf")?;
+            let rows = spacing_proof(&bytes, sample, &letters, &Features::default())?;
+            assert_eq!(rows[1].origin, second, "{sample} with the pairs {pairs:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn suggestions_leave_out_saved_class_members_that_another_sequence_does_not_map() -> crate::Result<()> {
+        let block = Rect::new(0., 0., 200., 200.).to_path(0.1);
+        let mut session = crate::Session::new();
+        session.add_document(metric_artboards([('A', block.clone()), ('V', block)])?, None);
+        let features = json!({"kerningClasses": {
+            "left": [{"name": "A", "glyphs": ["A"]}],
+            "right": [{"name": "V", "glyphs": ["V"]}],
+            "pairs": [{"left": "A", "right": "V", "amount": -30}],
+        }});
+        session.execute("document.setFontSettings", &json!({"family": "Proof", "features": features}))?;
+        // W takes the place of V on the second artboard.
+        let result = session.execute("document.suggestKerning", &json!({"sequence": "AW", "sample": "AWV"}))?;
+        assert_eq!(result["unmapped"], "V");
+        // Classes that the request itself gives must fit its mapping.
+        assert!(session.execute("document.suggestKerning", &json!({"sequence": "AW", "sample": "AW", "features": features})).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn font_settings_keep_kerning_classes_and_refuse_unusable_ones() {
+        let mut doc = Document::new(100., 100.);
+        doc.artboards[0].name = "A".into();
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let settings = |classes: Value| json!({"family": "Proof", "features": {"kerningClasses": classes}});
+        let saved = |session: &crate::Session| session.doc().unwrap().doc.unknown.get(KEY).cloned();
+
+        let classes = json!({
+            "left": [{"name": "Diagonal", "glyphs": ["A"]}],
+            "right": [{"name": "Diagonal", "glyphs": ["A"]}],
+            "pairs": [{"left": "Diagonal", "right": "Diagonal", "amount": -30}],
+        });
+        assert_eq!(session.execute("document.setFontSettings", &settings(classes.clone())).unwrap()["changed"], true);
+        assert_eq!(saved(&session).unwrap()["features"]["kerningClasses"], classes);
+        assert_eq!(session.execute("document.setFontSettings", &settings(classes.clone())).unwrap()["changed"], false);
+
+        let before = saved(&session);
+        for (unusable, message) in [
+            (json!(null), "object"),
+            (json!({"groups": []}), "groups"),
+            (json!({"left": [{"name": "B", "glyphs": ["B"]}]}), "\nB"),
+            (json!({"left": [{"name": "A", "glyphs": ["A"]}, {"name": "Also A", "glyphs": ["A"]}]}), "\nA"),
+            (json!({"pairs": [{"left": "None", "right": "None", "amount": -30}]}), "\nNone"),
+        ] {
+            let error = session.execute("document.setFontSettings", &settings(unusable)).unwrap_err().to_string();
+            assert!(error.contains(message), "{message:?} in {error}");
+        }
+        assert_eq!(saved(&session), before);
+
+        // Settings without the field clear the classes and are saved without it.
+        session.execute("document.setFontSettings", &json!({"family": "Proof"})).unwrap();
+        assert!(saved(&session).unwrap()["features"].get("kerningClasses").is_none());
     }
 
     #[test]

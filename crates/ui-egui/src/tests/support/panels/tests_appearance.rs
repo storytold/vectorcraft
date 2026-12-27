@@ -35,12 +35,21 @@ pub(super) fn frame_raw(
         .collect()
 }
 
-/// Click at `pos` over three frames of `f` (hover, press, release).
-pub(super) fn click(ctx: &egui::Context, app: &mut VectorcraftApp, pos: egui::Pos2, mut f: impl FnMut(&mut VectorcraftApp, &mut egui::Ui)) {
-    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-    for e in [egui::Event::PointerMoved(pos), button(true), button(false)] {
-        frame_events(ctx, app, vec![e], &mut f);
-    }
+/// The id of the open effect dialog.
+fn effect_dialog_id(app: &VectorcraftApp) -> DialogId {
+    // PLAN: assumed `Open::id` of ef.C1's record
+    app.effect_dialog_id().expect("an open effect dialog")
+}
+
+/// Whether an effect dialog is open.
+pub(super) fn dialog_open(app: &VectorcraftApp) -> bool {
+    app.effect_dialog_id().is_some()
+}
+
+/// Runs `f` on the window's dialog host with the window's context.
+pub(super) fn with_host<R>(app: &VectorcraftApp, f: impl FnOnce(&mut DialogHost, &egui::Context) -> R) -> R {
+    let ctx = app.ui_ctx().clone().expect("a window context");
+    app.dialogs().expect("the window's dialog host").with(|host| f(host, &ctx))
 }
 
 /// A point of the row named by the link `name`, past the link's text: a press on the link follows it, so

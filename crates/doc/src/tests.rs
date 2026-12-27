@@ -1094,6 +1094,29 @@ fn edit_mode_layers_are_dropped_as_sublayers_too() {
     assert!(saved.mask_edit.is_none() && saved.symbol_edit.is_none());
 }
 
+/// A symbol instance whose override paints the clipping path of its symbol's art holds art, wherever
+/// the path lies among its clip's members; one whose override paints another member doesn't by that.
+#[test]
+fn an_instance_that_paints_its_symbols_clipping_path_holds_art() {
+    use vectorcraft_color::{Color, Paint};
+
+    for mask_at in [0, 1] {
+        let mut mask = Node::path(NodeId(11), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        mask.set_clipping_path(true);
+        let mut children = vec![Arc::new(Node::group(NodeId(12), vec![]))];
+        children.insert(mask_at, Arc::new(mask));
+        let art = Node::new(NodeId(10), NodeKind::Group { children, clip: true });
+        let mut d = Document::new(100.0, 100.0);
+        d.symbols.push(Symbol { name: "s".into(), art: Arc::new(art), dynamic: true });
+        for painted in [0, 1] {
+            let mut inst = Node::new(NodeId(20), NodeKind::SymbolInstance { symbol: "s".into(), xf: Default::default() });
+            let fill = Some(Paint::solid(Color::BLACK));
+            inst.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![painted as u32], fill, ..Default::default() }];
+            assert_eq!(d.symbol_boxes().holds_art(&inst, &mut Default::default()), painted == mask_at, "{mask_at} {painted}");
+        }
+    }
+}
+
 /// A template layer is emptied for output when a layer or group that holds it, at any depth, has a
 /// visible fill, stroke or effect; it keeps its place. Without one, the document is borrowed.
 #[test]
@@ -1769,6 +1792,27 @@ fn template_sublayers_in_the_mask_of_a_path_or_layer_are_emptied() {
     }
 }
 
+/// Type that shows a symbol inline keeps the size of the graphic when output empties the template
+/// layers in the symbol's art.
+#[test]
+fn inline_graphics_keep_their_size_when_template_sublayers_are_emptied() {
+    let mut d = Document::new(100.0, 100.0);
+    let (notes, held) = group_with_template(&mut d);
+    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default());
+    let art = Node::group(d.alloc_id(), vec![Arc::new(square), Arc::new(notes)]);
+    d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(art), dynamic: false });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Default::default() });
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, instance).unwrap();
+    let effect = Effect { id: "distort.transform".into(), params: serde_json::json!({}), visible: true };
+    d.node_mut(layer).unwrap().appearance.effects.push(effect);
+
+    let out = d.without_template_sublayers();
+    assert_eq!(held_in(&out.symbols[0].art, held), Some(0));
+    assert_eq!(out.symbol_art_bounds("Art"), Some(Rect::new(0.0, 0.0, 5.0, 5.0)));
+    assert_eq!(out.inline_art_bounds("Art"), Some(Rect::new(0.0, 0.0, 10.0, 10.0)));
+}
+
 /// The template layers of a symbol are emptied when an appearance around an instance reads its art:
 /// an effect reads every instance, and a fill the instances in compound shapes, also through another
 /// symbol. In the art of a symbol with 9-slice guides a guide path keeps the box of the art, also in
@@ -2066,4 +2110,19 @@ fn mask_edit_naming_art_leaves_it() {
     d.drop_edit_modes();
     assert!(d.node(a).is_some() && d.node(b).is_some());
     assert_eq!(d.mask_edit, None);
+}
+
+/// The debug text of a document leaves out the counts of font and plug-in changes it was last
+/// evaluated at, and still shows a change of its content.
+#[test]
+fn debug_text_leaves_out_the_font_and_plugin_counts() {
+    let (mut d, a, _) = doc_with_rects();
+    let before = format!("{d:?}");
+    d.type_measured.set(7);
+    assert_eq!(format!("{d:?}"), before);
+    d.plugins_evaluated.set(9);
+    assert_eq!(format!("{d:?}"), before);
+    assert_eq!((d.type_measured.get(), d.plugins_evaluated.get()), (7, 9));
+    d.node_mut(a).unwrap().name = Some("renamed".into());
+    assert_ne!(format!("{d:?}"), before);
 }

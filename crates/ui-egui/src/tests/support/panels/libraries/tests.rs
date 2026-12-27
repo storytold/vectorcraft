@@ -26,18 +26,3 @@ fn last_dialog(app: &VectorcraftApp) -> (craft::ui::dialog::DialogId, Value) {
 fn sale(app: &mut VectorcraftApp) -> NodeId {
     NodeId(app.run("text.create", json!({"x": 10, "y": 80, "text": "Sale", "size": 31})).unwrap()["id"].as_u64().unwrap())
 }
-
-/// The panel on a library whose one graphic, Logo, is on the first document too.
-fn with_logo() -> Harness {
-    let mut app = app();
-    app.run("library.create", json!({"name": "Brand"})).unwrap();
-    art(&mut app, 0.0, Some("Logo"));
-    let mut panel = Harness::new(app, show);
-    panel.frame();
-    panel
-}
-
-/// The stored art of the library's graphic.
-fn logo_data(panel: &Harness) -> String {
-    panel.app().session.libraries.get("Brand").unwrap().graphics[0].data.clone()
-}

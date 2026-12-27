@@ -54,29 +54,30 @@ fn wait(app: &mut VectorcraftApp) {
     assert!(app.plugin_runs.running.is_empty(), "still running");
 }
 
-/// Draws and selects 40 overlapping squares and points the Shape Builder at an overlap, so that
-/// [`click_overlap`] merges them on another thread.
-fn point_at_overlap(app: &mut VectorcraftApp) {
-    let ids: Vec<_> = (0..40)
-        .map(|k| app.run("shape.rectangle", json!({"x": f64::from(k) * 10.0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone())
-        .collect();
-    app.run("select.set", json!({ "ids": ids })).unwrap();
-    let v = app.view_info();
-    app.session.select_tool("shapeBuilder", v).unwrap();
-    app.session.pointer(&PointerEvent::new(PointerKind::Move, 15.0, 10.0), v).unwrap();
-    app.session.tool_poll(v, true).unwrap();
+/// The id of the dialog the host shows, if one is open.
+fn open_id(app: &VectorcraftApp) -> Option<DialogId> {
+    // PLAN: assumed `OpenDialog::id: DialogId`
+    app.dialogs().and_then(|d| d.with(|host| host.open_dialogs().first().map(|o| o.id)))
 }
 
-/// Clicks the overlap of [`point_at_overlap`]: the merge is being computed on another thread, and
-/// the document is as it was.
-fn click_overlap(app: &mut VectorcraftApp) {
-    let v = app.view_info();
-    let revision = app.session.doc().unwrap().revision;
-    for kind in [PointerKind::Down, PointerKind::Up] {
-        app.session.pointer(&PointerEvent::new(kind, 15.0, 10.0), v).unwrap();
-    }
-    assert!(app.session.tool_editing(), "the merge is being computed");
-    assert_eq!(app.session.doc().unwrap().revision, revision, "the merge is not applied yet");
+/// Whether the host shows no dialog.
+fn none_open(app: &VectorcraftApp) -> bool {
+    open_id(app).is_none()
+}
+
+/// One whole app frame of the window, and the pump of the dialogs' answers.
+fn frame(h: &mut Harness<'static, VectorcraftApp>) {
+    super::plugins::app_step(h);
+    let ctx = h.state().ui_ctx().clone().unwrap();
+    dialogs::host::pump(h.state_mut(), &ctx);
+}
+
+/// Answers the open dialog: OK when `ok`, else Cancel; then a frame, so the pump acts on it.
+fn answer(h: &mut Harness<'static, VectorcraftApp>, ok: bool) {
+    let ctx = h.state().ui_ctx().clone().unwrap();
+    let id = open_id(h.state()).unwrap();
+    h.state().dialogs().unwrap().with(|host| if ok { host.confirm_by_id(&ctx, id) } else { host.cancel_by_id(&ctx, id) });
+    frame(h);
 }
 
 /// The triangle the light test filters return.
@@ -173,6 +174,15 @@ fn web_app() -> (VectorcraftApp, Fake) {
     (app, fake)
 }
 
+/// A [`web_app`], set up by `prepare`, whose filter run, which calls commands, then holds the documents while it waits
+/// for its worker: every command except its Cancel is refused with `PluginBusy`, and no interaction can begin.
+pub(crate) fn held_by_a_run(prepare: impl FnOnce(&mut VectorcraftApp)) -> VectorcraftApp {
+    let (mut app, _) = web_app();
+    prepare(&mut app);
+    hold(&mut app);
+    app
+}
+
 /// Starts a filter run in `app`, a [`web_app`], that calls commands, so it holds the documents while it waits for its
 /// worker, the first the app starts.
 fn hold(app: &mut VectorcraftApp) {
@@ -191,6 +201,24 @@ fn hold(app: &mut VectorcraftApp) {
     assert!(plugin_runs::holds_documents(app), "the run holds the documents");
 }
 
+/// The frame's pump of the dialogs' answers, for a [`web_app`].
+fn pump(app: &mut VectorcraftApp) {
+    let ctx = app.ui_ctx().clone().unwrap();
+    dialogs::host::pump(app, &ctx);
+}
+
+/// Answers the open dialog of a [`web_app`]: OK when `ok`, else Cancel; then the pump acts on it.
+fn answer_open(app: &mut VectorcraftApp, ok: bool) {
+    let ctx = app.ui_ctx().clone().unwrap();
+    let id = open_id(app).unwrap();
+    app.dialogs().unwrap().with(|host| if ok { host.confirm_by_id(&ctx, id) } else { host.cancel_by_id(&ctx, id) });
+    pump(app);
+    if ok && app.dialogs().unwrap().with(|host| host.held_state(id)) == Some(craft::ui::dialog::HeldOk::Accepted) {
+        assert!(app.dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, id)));
+        pump(app);
+    }
+}
+
 /// Installs filter `id`, which calls `select.all` and then returns `output`, granted as the user
 /// would grant it.
 fn install_caller(app: &mut VectorcraftApp, id: &str, output: &str) {
@@ -202,4 +230,10 @@ fn install_caller(app: &mut VectorcraftApp, id: &str, output: &str) {
     let first = "(drop (call $vc_call (i32.const 0x2000) (i32.const 10) (i32.const 0x2100) (i32.const 2)))";
     let wasm = wat::parse_str(tpl::with_imports(&manifest, imports, first, output)).unwrap();
     app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant})).unwrap();
+}
+
+/// A dialog that some other part of the app opened, on a [`web_app`]'s dialog host.
+fn open_dialog(app: &VectorcraftApp) {
+    let other = craft::ui::dialog::StandardPrompt::custom("Other").button(craft::ui::dialog::PromptChoice::Proceed, "OK");
+    app.dialogs().unwrap().with(|host| host.open(other));
 }

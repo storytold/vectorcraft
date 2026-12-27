@@ -125,7 +125,8 @@ fn every_spec_matches_a_prefs_field_and_back() {
         // Defaults validate against their own spec.
         assert!(validate(sp.key, &obj[sp.key]).is_ok(), "default of `{}` fails validation", sp.key);
     }
-    for k in obj.keys() {
+    // `defaultsVersion` says which defaults the file was saved with; it is not a preference to set.
+    for k in obj.keys().filter(|k| *k != "defaultsVersion") {
         assert!(PREF_SPECS.iter().any(|s| s.key == k) || PREF_GROUPS.contains(&k.as_str()), "Prefs field `{k}` has no spec");
     }
     for c in PREF_CATEGORIES {
@@ -246,6 +247,26 @@ fn grid_prefs_apply_to_open_documents() {
     s.execute("prefs.set", &json!({"values": {"gridlineEvery": 36, "gridSubdivisions": 4}})).unwrap();
     let g = &s.doc().unwrap().doc.grid;
     assert_eq!((g.spacing, g.subdivisions), (36.0, 4));
+}
+
+/// A native document keeps the grid it was saved with until a grid preference is set, also to the value the preference
+/// has. Another preference leaves the document's grid alone.
+#[test]
+fn setting_a_grid_pref_again_replaces_a_documents_own_grid() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    s.execute("prefs.set", &json!({"values": {"gridlineEvery": 18, "gridSubdivisions": 3}})).unwrap();
+    let native = vectorcraft_format::save(&s.doc().unwrap().doc, false);
+    s.execute("prefs.set", &json!({"values": {"gridlineEvery": 36, "gridSubdivisions": 4}})).unwrap();
+    s.execute("document.open", &json!({"name": "saved.vectorcraft", "dataBase64": vectorcraft_format::base64_encode(&native)})).unwrap();
+    let grid = |s: &Session| {
+        let g = &s.doc().unwrap().doc.grid;
+        (g.spacing, g.subdivisions)
+    };
+    s.execute("prefs.set", &json!({"key": "gridsInBack", "value": false})).unwrap();
+    assert_eq!(grid(&s), (18.0, 3));
+    s.execute("prefs.set", &json!({"key": "gridlineEvery", "value": 36})).unwrap();
+    assert_eq!(grid(&s), (36.0, 4));
 }
 
 /// The grid preferences are not an undo step in the documents they apply to, so undo and redo
@@ -1205,6 +1226,8 @@ fn default_language_is_the_language_of_new_type() {
     assert_eq!(s.prefs.hyphenation_language, "de", "a name is stored as its tag");
     assert_eq!(new_type(&mut s).1.as_deref(), Some("de"));
     assert_eq!(type_language(&s, before), None, "type already there stays as it is");
+    set_pref(&mut s, "hyphenationLanguage", json!("Kashmiri: Devanagari"));
+    assert_eq!(new_type(&mut s).1.as_deref(), Some("ks-Deva"), "the tag keeps its script");
 
     s.execute("document.setup", &json!({"language": "French"})).unwrap();
     assert_eq!(new_type(&mut s).1.as_deref(), Some("fr"), "the document's own language comes first");
@@ -1417,6 +1440,51 @@ fn a_failed_batch_puts_back_the_size_reference_and_its_snap() {
         s.execute("command.batch", &failing("select.clearSizeReference")).unwrap_err();
         assert_eq!(resized_to_62(&mut s, target), 60.0, "discard: {discard}");
     }
+}
+
+/// A failed batch puts Lock Guides back only when its steps changed Lock Guides by Default: a `view.guides.lock`
+/// step leaves the lock as it set it.
+#[test]
+fn a_failed_batch_keeps_a_guide_lock_no_preference_set() {
+    let mut s = new_doc();
+    let before = s.prefs.keyboard_increment;
+    let fails = json!({"command": "select.set", "params": {"ids": [999_999]}});
+    let lock = json!({"command": "view.guides.lock", "params": {"locked": true}});
+    let steps = json!([lock, {"command": "prefs.set", "params": {"key": "keyboardIncrement", "value": 7}}, fails]);
+    s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+    assert!(s.guides_locked());
+    assert_eq!(s.prefs.keyboard_increment, before);
+}
+
+/// The lock a `view.guides.lock` step set stays when the batch fails, also when steps before and after it changed Lock
+/// Guides by Default and with it the lock.
+#[test]
+fn a_failed_batch_keeps_the_guide_lock_set_between_changes_of_the_preference() {
+    for by_view in [true, false] {
+        let mut s = new_doc();
+        s.execute("view.guides.lock", &json!({"locked": !by_view})).unwrap();
+        let steps = json!([
+            {"command": "prefs.set", "params": {"key": "lockGuidesByDefault", "value": true}},
+            {"command": "view.guides.lock", "params": {"locked": by_view}},
+            {"command": "prefs.set", "params": {"key": "lockGuidesByDefault", "value": false}},
+            {"command": "select.set", "params": {"ids": [999_999]}},
+        ]);
+        s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+        assert_eq!(s.guides_locked(), by_view);
+        assert!(!s.prefs.lock_guides_by_default);
+    }
+}
+
+/// Steps that change Lock Guides by Default and change it back unlock the guides. When the batch then fails, they
+/// are locked again, as View › Guides › Lock Guides left them.
+#[test]
+fn a_failed_batch_locks_the_guides_again_when_the_preference_ends_as_it_was() {
+    let mut s = new_doc();
+    s.execute("view.guides.lock", &json!({"locked": true})).unwrap();
+    let set = |on: bool| json!({"command": "prefs.set", "params": {"key": "lockGuidesByDefault", "value": on}});
+    let fails = json!({"command": "select.set", "params": {"ids": [999_999]}});
+    s.execute("command.batch", &json!({"commands": [set(true), set(false), fails]})).unwrap_err();
+    assert!(s.guides_locked());
 }
 
 /// Snap to Slices: a moved object lines up with a user slice's edge only while the preference and
@@ -3632,6 +3700,71 @@ fn hyphenation_exceptions_preference_reaches_the_hyphenator() {
     assert!(vectorcraft_text::hyphenation_exceptions().is_empty());
 }
 
+/// A failed batch takes back the hyphenation exceptions and the Additional Fonts Folder its step set also where type is
+/// laid out, not only in the preferences.
+#[test]
+fn a_failed_batch_puts_back_the_hyphenation_and_the_fonts_folder() {
+    // Both are the whole process's: other tests lay out type through them.
+    if !crate::tests::in_own_process("tests::prefs::a_failed_batch_puts_back_the_hyphenation_and_the_fonts_folder") {
+        return;
+    }
+    let fonts = crate::tests_links::Folder::new("batch-fonts-folder");
+    let mut s = new_doc();
+    set_pref(&mut s, "hyphenationExceptions", json!("hap-pen"));
+    let dirs = vectorcraft_text::user_font_dirs();
+    let values = json!({"hyphenationExceptions": "ty-pog", "fontsFolder": fonts.0.display().to_string()});
+    let steps = json!([{"command": "prefs.set", "params": {"values": values}}, {"command": "select.set", "params": {"ids": [999_999]}}]);
+    s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+    assert_eq!(vectorcraft_text::hyphenation_exceptions(), "hap-pen");
+    assert_eq!(vectorcraft_text::user_font_dirs(), dirs);
+}
+
+/// The hyphenation exceptions and the Additional Fonts Folder that a failed batch puts back are the process's from
+/// before it, which another session set, not this session's own older ones, also when its steps leave its preferences as
+/// they were.
+#[test]
+fn a_failed_batch_puts_back_the_hyphenation_and_the_fonts_folder_of_another_session() {
+    // Both are the whole process's: other tests lay out type through them.
+    if !crate::tests::in_own_process("tests::prefs::a_failed_batch_puts_back_the_hyphenation_and_the_fonts_folder_of_another_session") {
+        return;
+    }
+    let (theirs, own) = (crate::tests_links::Folder::new("batch-fonts-theirs"), crate::tests_links::Folder::new("batch-fonts-own"));
+    let values = |exceptions: &str, folder: &str| json!({"values": {"hyphenationExceptions": exceptions, "fontsFolder": folder}});
+    let (mut s, mut other) = (new_doc(), new_doc());
+    other.execute("prefs.set", &values("hap-pen", &theirs.0.display().to_string())).unwrap();
+    let set = json!({"command": "prefs.set", "params": values("ty-pog", &own.0.display().to_string())});
+    let clear = json!({"command": "prefs.set", "params": values("", "")});
+    let fails = json!({"command": "select.set", "params": {"ids": [999_999]}});
+    for steps in [json!([set, fails]), json!([set, clear, fails])] {
+        s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+        assert_eq!((s.prefs.hyphenation_exceptions.as_str(), s.prefs.fonts_folder.as_str()), ("", ""), "{steps}");
+        assert_eq!(vectorcraft_text::hyphenation_exceptions(), "hap-pen", "{steps}");
+        assert_eq!(vectorcraft_text::user_font_dirs(), std::slice::from_ref(&theirs.0), "{steps}");
+    }
+}
+
+/// A failed batch leaves the render thread count that another session set, whether its steps changed no
+/// preference that is applied, applied another one, which publishes this session's own count, or set the count.
+#[test]
+fn a_failed_batch_leaves_the_render_threads_of_another_session() {
+    // The count is the whole process's.
+    if !crate::tests::in_own_process("tests::prefs::a_failed_batch_leaves_the_render_threads_of_another_session") {
+        return;
+    }
+    let (mut s, mut other) = (new_doc(), new_doc());
+    set_pref(&mut other, "renderThreads", json!(0));
+    let fails = json!({"command": "select.set", "params": {"ids": [999_999]}});
+    for step in [
+        json!({"command": "imageTrace.presets.save", "params": {"name": "A"}}),
+        json!({"command": "prefs.set", "params": {"key": "keyboardIncrement", "value": 7}}),
+        json!({"command": "prefs.set", "params": {"key": "renderThreads", "value": 2}}),
+    ] {
+        s.execute("command.batch", &json!({"commands": [step, fails]})).unwrap_err();
+        assert_eq!(s.prefs.render_threads, -1, "{step}");
+        assert_eq!(vectorcraft_render::default_threads_override(), Some(0), "{step}");
+    }
+}
+
 /// #1274: View › Snap to Point lands the anchor a selection is grabbed by (a press within a few
 /// pixels of it) on another object's anchor, with Smart Guides on or off, not the pressed spot
 /// beside it.
@@ -3893,6 +4026,7 @@ fn the_document_fonts_preference_reaches_the_open_options() {
     let mut s = Session::new();
     let loads = |s: &Session, p: &Value| LoadOptions::from_params("x", &s.prefs.with_open_import_choices(p)).unwrap().load_document_fonts;
     assert!(!loads(&s, &json!({})), "off by default");
+    // test-lint: allow shared-state the test opens no document, so it loads no font
     s.execute("prefs.set", &json!({"key": "loadDocumentFonts", "value": true})).unwrap();
     assert!(loads(&s, &json!({"page": 2})) && loads(&s, &Value::Null));
     assert!(!loads(&s, &json!({"loadDocumentFonts": false})), "the call's own choice wins");
@@ -3991,6 +4125,20 @@ fn saved_preferences_with_the_removed_add_tool_menu_setting_load() {
     }
     let mut s = Session::new();
     assert!(s.execute("prefs.set", &json!({"key": "addToolMenuBeside", "value": true})).is_err(), "there is no such setting");
+}
+
+/// Preferences saved with `showCenterlineCommand` and `repeatPreviewRadialMirror`, settings there no longer are, load
+/// with their other settings, and neither key is saved again.
+#[test]
+fn saved_preferences_with_the_removed_centerline_and_repeat_preview_settings_load() {
+    let saved = json!({"showCenterlineCommand": false, "repeatPreviewRadialMirror": true, "repeatOptionsOnMake": true});
+    let read: Prefs = serde_json::from_value(saved).unwrap();
+    assert!(read.repeat_options_on_make, "the other settings are read");
+    let mut s = Session::new();
+    for key in ["showCenterlineCommand", "repeatPreviewRadialMirror"] {
+        assert!(read.to_json().get(key).is_none(), "{key} is not saved again");
+        assert!(s.execute("prefs.set", &json!({"key": key, "value": true})).is_err(), "there is no setting {key}");
+    }
 }
 
 /// User Interface › Direction is Language by default and in preferences saved before it existed. Right to Left, once

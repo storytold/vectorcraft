@@ -2152,6 +2152,219 @@ fn a_doc_note_referred_to_at_the_start_of_a_field_without_a_result_is_left_out()
     assert_eq!(place_doc(&mut session(), &doc), Ok(("ab*c1d\n* q\n1 r".into(), warnings)));
 }
 
+/// A document of one paragraph for each section, which refers to as many automatically numbered notes
+/// of `kind` (0: footnotes, 1: endnotes) as `counts` says, each with a comma after it. The notes' text
+/// is their number. The sections have the default properties, and `nFibNew` is that of Word 2002.
+fn numbered(kind: usize, counts: &[usize]) -> Word97 {
+    let (mut main, mut section_cps) = (String::new(), vec![]);
+    for n in counts {
+        section_cps.push(main.len() as u32);
+        main.push_str(&"\u{2},".repeat(*n));
+        main.push('\r');
+    }
+    let notes = counts.iter().sum::<usize>() as u32;
+    let mut doc = Word97 {
+        pieces: vec![(format!("{main}{}\r", "\u{2}\r".repeat(notes as usize)).leak(), true)],
+        ccp_text: Some(main.len() as u32),
+        sections: vec![None; counts.len()],
+        section_cps,
+        nfib_new: 0x0101,
+        ..Word97::default()
+    };
+    doc.stories[[0, 3][kind]] = 2 * notes + 1;
+    doc.note_refs[kind] = (0u32..).zip(main.chars()).filter(|(_, c)| *c == '\u{2}').map(|(cp, _)| (cp, 1)).collect();
+    doc.note_cps[kind] = (0..=notes).map(|i| 2 * i).chain([2 * notes + 1]).collect();
+    doc
+}
+
+/// Places `doc`, which [`numbered`] built with `sections` sections: the notes' numbers, which are the
+/// same at the references and in the notes, and the warnings.
+fn numbers_of(s: &mut Session, doc: &Word97, sections: usize) -> (String, Value) {
+    let (text, warnings) = place_doc(s, doc).unwrap();
+    let lines: Vec<&str> = text.split('\n').collect();
+    let (main, notes) = lines.split_at(sections);
+    let references: Vec<&str> = main.iter().flat_map(|line| line.split_terminator(',')).collect();
+    assert_eq!(references, notes);
+    (notes.join(" "), warnings)
+}
+
+/// How a section or a document numbers the notes of one kind: the format, the starting number and
+/// where the numbers restart.
+type NoteNumbers = (u16, u16, u8);
+
+/// Sections that number the notes of one kind: how many notes each refers to, and its numbers.
+type NoteSections = &'static [(usize, NoteNumbers)];
+
+/// The section properties that number the notes of `kind`.
+fn number_prls(kind: usize, (format, start, restart): NoteNumbers) -> Vec<u8> {
+    let [nfc, n, rnc] = [[0x5040, 0x503F, 0x303C], [0x5042, 0x5041, 0x303E]][kind];
+    prls(&[(nfc, &format.to_le_bytes()), (n, &start.to_le_bytes()), (rnc, &[restart])])
+}
+
+/// The warning that the notes `name` were placed, numbered from `from` when their numbers run on.
+fn notes_placed(name: &str, from: Option<&str>) -> String {
+    let numbered = from.map(|n| format!(", numbered from {n}")).unwrap_or_default();
+    format!("the Word document's {name} were placed after its text{numbered}")
+}
+
+const NOTE_KINDS: [&str; 2] = ["footnotes", "endnotes"];
+
+#[test]
+fn doc_notes_have_the_numbers_their_sections_give_them() {
+    let mut s = session();
+    let cases: [(&str, NoteSections, &str, Option<&str>); _] = [
+        ("formats", &[(2, (1, 1, 0)), (2, (3, 1, 0)), (1, (4, 1, 0)), (2, (0x16, 1, 0))], "I II C D e 06 07", None),
+        ("a starting number", &[(2, (0, 5, 0)), (1, (0, 5, 0))], "5 6 7", Some("5")),
+        ("a starting number in the second section", &[(2, (0, 1, 0)), (1, (0, 5, 0))], "1 2 7", None),
+        ("restarts, which ignore the starting number", &[(2, (0, 9, 1)), (1, (0, 9, 1))], "1 2 1", None),
+        ("a restart, then numbers that run on from it", &[(1, (0, 1, 0)), (2, (0, 1, 1)), (1, (0, 3, 0))], "1 1 2 5", None),
+        ("a starting number of 0", &[(2, (0, 0, 0)), (1, (0, 0, 0))], "0 1 2", Some("0")),
+        ("a starting number of 0 in letters", &[(2, (4, 0, 0))], "0 a", Some("0")),
+        ("starting numbers out of range", &[(1, (0, 16_384, 0)), (1, (0, 16_384, 0))], "1 2", Some("1")),
+        ("the largest starting number", &[(1, (0, 16_383, 0)), (1, (0, 16_383, 0))], "16383 16384", Some("16383")),
+        ("a restart of no kind", &[(1, (0, 1, 3)), (1, (0, 1, 3))], "1 2", Some("1")),
+        ("page restarts with one note", &[(0, (0, 1, 2)), (1, (0, 1, 2))], "1", Some("1")),
+    ];
+    for (kind, name) in NOTE_KINDS.into_iter().enumerate() {
+        let doc = |sections: &[(usize, NoteNumbers)]| Word97 {
+            sections: sections.iter().map(|(_, n)| Some(number_prls(kind, *n))).collect(),
+            ..numbered(kind, &sections.iter().map(|(count, _)| *count).collect::<Vec<_>>())
+        };
+        for (case, sections, numbers, from) in cases {
+            let warnings = json!([notes_placed(name, from)]);
+            assert_eq!(numbers_of(&mut s, &doc(sections), sections.len()), (numbers.into(), warnings), "{name}: {case}");
+        }
+        // Without settings, and with settings for the other kind.
+        let (first, both) = [("1", "1 2"), ("i", "i ii")][kind];
+        let warnings = json!([notes_placed(name, Some(first))]);
+        let other = Word97 { sections: vec![Some(number_prls(1 - kind, (3, 7, 1))); 2], ..numbered(kind, &[1, 1]) };
+        for doc in [numbered(kind, &[1, 1]), other] {
+            assert_eq!(numbers_of(&mut s, &doc, 2), (both.into(), warnings.clone()), "{name}");
+        }
+        // Restarts on each page, which can hold notes of more than one section.
+        let paged = format!("the Word document's {name} that restart their numbers on each page were numbered through each section instead");
+        let warnings = json!([notes_placed(name, None), paged]);
+        for (first, numbers) in [(1, "1 1"), (2, "1 2 1")] {
+            assert_eq!(numbers_of(&mut s, &doc(&[(first, (0, 1, 2)), (1, (0, 1, 2))]), 2), (numbers.into(), warnings.clone()), "{name}");
+        }
+        // Ordinals, and no numbers at all.
+        let style = ["1, 2, 3", "i, ii, iii"][kind];
+        let replaced = format!("the Word document's {name} in a number format VectorCraft doesn't have were numbered {style}");
+        let warnings = json!([notes_placed(name, Some(first)), replaced]);
+        for format in [0x05, 0xFF] {
+            assert_eq!(numbers_of(&mut s, &doc(&[(2, (format, 1, 0))]), 1), (both.into(), warnings.clone()), "{name}: {format}");
+        }
+    }
+}
+
+#[test]
+fn notes_of_docs_up_to_word_2000_have_the_numbers_of_the_document_properties() {
+    let mut s = session();
+    let dop = |kind: usize, (format, start, restart): NoteNumbers| {
+        let mut dop = vec![0; 500];
+        // nfcEdnRef: lower roman numerals.
+        dop[494] = 2;
+        let (numbers, nfc) = [(2, 492), (52, 494)][kind];
+        dop[numbers..numbers + 2].copy_from_slice(&((start << 2) | u16::from(restart)).to_le_bytes());
+        dop[nfc..nfc + 2].copy_from_slice(&format.to_le_bytes());
+        Some(dop)
+    };
+    for (kind, name) in NOTE_KINDS.into_iter().enumerate() {
+        let (first, both) = [("1", "1 2 3"), ("i", "i ii iii")][kind];
+        // Sections that say otherwise, which these documents don't use.
+        let sections = vec![Some(number_prls(kind, (1, 9, 0))); 2];
+        for nfib_new in [0, 0x00D9] {
+            let old = || Word97 { sections: sections.clone(), nfib_new, ..numbered(kind, &[2, 1]) };
+            for (case, numbers, expected, from) in [
+                ("a format and a starting number", (3, 4, 0), "D E F", Some("D")),
+                ("restarts at the starting number", (0, 4, 1), "4 5 4", None),
+                ("a starting number of 0", (0, 0, 0), "1 2 3", Some("1")),
+            ] {
+                let doc = Word97 { dop: dop(kind, numbers), ..old() };
+                let warnings = json!([notes_placed(name, from)]);
+                assert_eq!(numbers_of(&mut s, &doc, 2), (expected.into(), warnings), "{name}, {nfib_new:#x}: {case}");
+            }
+            let paged = format!("the Word document's {name} that restart their numbers on each page were numbered through each section instead");
+            let doc = Word97 { dop: dop(kind, (0, 4, 2)), ..old() };
+            assert_eq!(numbers_of(&mut s, &doc, 2), ("4 5 4".into(), json!([notes_placed(name, None), paged])), "{name}, {nfib_new:#x}");
+            let warnings = json!([notes_placed(name, Some(first))]);
+            assert_eq!(numbers_of(&mut s, &old(), 2), (both.into(), warnings), "{name}, {nfib_new:#x}: no document properties");
+        }
+        // Newer documents don't use the document's.
+        let new = Word97 { dop: dop(kind, (3, 4, 1)), ..numbered(kind, &[2, 1]) };
+        assert_eq!(numbers_of(&mut s, &new, 2), (both.into(), json!([notes_placed(name, Some(first))])), "{name}");
+    }
+}
+
+#[test]
+fn doc_notes_whose_number_settings_cant_be_read_are_numbered_with_a_warning() {
+    let mut s = session();
+    let dop = |restart: u8| {
+        let mut dop = vec![0; 500];
+        dop[2] = (5 << 2) | restart;
+        Some(dop)
+    };
+    let new = || Word97 { sections: vec![Some(number_prls(0, (1, 9, 1))); 2], ..numbered(0, &[2, 1]) };
+    let old = |restart| Word97 { nfib_new: 0, dop: dop(restart), ..new() };
+    let outside = Some(0x00FF_0000);
+    // The format of the sections' numbers is there, and the starting number after it is cut short.
+    let cut = |doc: Word97| {
+        let section = [prls(&[(0x5040, &[1, 0])]), vec![0x3F, 0x50, 9]].concat();
+        Word97 { sections: vec![Some(section); 2], ..doc }
+    };
+    let unread = "the Word document's settings for the numbers of its footnotes can't all be read, so its own numbers may be others";
+    for (case, doc, numbers, from, warned) in [
+        ("no list of sections", Word97 { sections: vec![], ..new() }, "1 2 3", "1", false),
+        ("section properties outside the file", Word97 { fc_sepx: outside, ..new() }, "1 2 3", "1", true),
+        ("sections that fall", Word97 { section_cps: vec![5, 0], ..new() }, "1 2 3", "1", true),
+        ("sections that start together", Word97 { section_cps: vec![0, 0], ..new() }, "1 2 3", "1", true),
+        ("sections that start after the text does", Word97 { section_cps: vec![1, 5], ..new() }, "1 2 3", "1", true),
+        ("sections that end before the text does", Word97 { section_cps: vec![0, 5, 7], ..new() }, "1 2 3", "1", true),
+        ("section properties cut short", cut(new()), "I II III", "I", true),
+        ("a document's own numbers, and section properties cut short", cut(old(0)), "5 6 7", "5", false),
+        ("document properties cut short", Word97 { dop: Some(vec![0x15; 495]), ..old(0) }, "1 2 3", "1", true),
+        ("a document's own numbers, which need no sections", Word97 { fc_sepx: outside, ..old(0) }, "5 6 7", "5", false),
+        ("a document's own restarts, which need to know where they start", Word97 { section_cps: vec![5, 0], ..old(1) }, "5 6 7", "5", true),
+    ] {
+        let warnings = [notes_placed("footnotes", Some(from))].into_iter().chain(warned.then(|| unread.to_string())).collect::<Vec<_>>();
+        assert_eq!(numbers_of(&mut s, &doc, 2), (numbers.into(), json!(warnings)), "{case}");
+    }
+    // A section whose properties have a size below 0 has the default numbers, and the other keeps its own.
+    let (damaged, good) = (Some(vec![0; 0x8000]), Some(number_prls(0, (1, 9, 1))));
+    let warnings = json!([notes_placed("footnotes", None), unread]);
+    for (sections, numbers) in [(vec![damaged.clone(), good.clone()], "1 2 I"), (vec![good, damaged], "I II 3")] {
+        assert_eq!(numbers_of(&mut s, &Word97 { sections, ..new() }, 2), (numbers.into(), warnings.clone()));
+    }
+    // A document's own restarts don't need the sections' properties.
+    let restarts = Word97 { fc_sepx: outside, ..old(1) };
+    assert_eq!(numbers_of(&mut s, &restarts, 2), ("5 6 5".into(), json!([notes_placed("footnotes", None)])));
+    // Neither do its numbers: more than 16 MB of properties, in 513 sections that share one list, refuse
+    // only a document that takes its numbers from them.
+    let properties = [&[0x08, 0xD6, 0xFC, 0x7F][..], &[0; 32_763]].concat();
+    let counts = [vec![0; 512], vec![1]].concat();
+    let shared = |nfib_new| Word97 { sections: vec![Some(properties.clone()); 513], nfib_new, dop: dop(0), ..numbered(0, &counts) };
+    assert_eq!(place_doc(&mut s, &shared(0)).map(|r| r.0.trim_start().to_string()), Ok("5,\n5".into()));
+    let e = place_doc(&mut s, &shared(0x0101)).unwrap_err();
+    assert!(e.contains("more than 16 MB of formatting properties"), "{e}");
+    // Neither do they when the places of the sections can't be read.
+    let unplaced = Word97 { section_cps: vec![0; 513], ..shared(0x0101) };
+    assert_eq!(place_doc(&mut s, &unplaced).map(|r| r.0.trim_start().to_string()), Ok("1,\n1".into()));
+    // Notes whose lists or text are damaged or that are marked with text of their own don't take numbers
+    // either.
+    let mut own_marks = shared(0x0101);
+    own_marks.note_refs[0].iter_mut().for_each(|r| r.1 = 0);
+    let main: &str = format!("{}\u{2},\r", "\r".repeat(512)).leak();
+    let half = Word97 { pieces: vec![(main, true), ("\u{2}\u{FFFF}\r", false)], ..shared(0x0101) };
+    for doc in [Word97 { note_cps: Default::default(), ..shared(0x0101) }, half, own_marks] {
+        assert!(place_doc(&mut s, &doc).is_ok_and(|r| r.0.trim_start().starts_with(',')));
+    }
+    // Notes marked with text of their own have no numbers to warn about.
+    let mut marked = Word97 { fc_sepx: outside, ..new() };
+    marked.note_refs[0].iter_mut().for_each(|r| r.1 = 0);
+    let warnings = place_doc(&mut s, &Word97 { pieces: vec![("*,*,\r*,\r*\r*\r*\r\r", true)], ..marked }).unwrap().1;
+    assert_eq!(warnings, json!([notes_placed("footnotes", None)]));
+}
+
 #[test]
 fn a_doc_whose_notes_are_damaged_places_its_other_text() {
     let mut s = session();
@@ -2560,6 +2773,14 @@ fn doc_headers_count_toward_the_limits_of_the_main_text() {
     let e = place_doc(&mut s, &shared(513)).unwrap_err();
     assert!(e.contains("more than 16 MB of formatting properties"), "{e}");
     assert_eq!(place_doc(&mut s, &shared(512)), Ok(("Main\nTop".into(), json!([HEADERS_PLACED]))));
+    // The properties aren't read when the list of the headers and footers can't be, or after ones that
+    // are cut short.
+    let unlisted = Word97 { header_cps: vec![], ..shared(513) };
+    let cut = [vec![Some(vec![0x0A, 0x30])], vec![Some(properties.clone()); 513]].concat();
+    for doc in [unlisted, Word97 { sections: cut, ..shared(514) }] {
+        let left_out = json!(["the Word document's headers and footers were left out"]);
+        assert_eq!(place_doc(&mut s, &doc), Ok(("Main".into(), left_out)));
+    }
 }
 
 #[test]

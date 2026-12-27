@@ -31,9 +31,14 @@ impl SharedSignIn for Listed {
         Ok(())
     }
 
-    fn listed(&self) -> Result<Option<(String, String)>, Error> {
-        Ok(self.0.then(|| ("user_1".into(), "mira".into())))
+    fn listed(&self) -> Result<Option<ListedAccount>, Error> {
+        Ok(self.0.then(mira))
     }
+}
+
+/// The account on the list.
+fn mira() -> ListedAccount {
+    ListedAccount { id: "user_1".into(), name: "mira".into(), sign_in: 0 }
 }
 
 /// Time that does not move.
@@ -58,6 +63,7 @@ pub(crate) fn unread(app: &mut VectorcraftApp, listed: bool) {
         store: Arc::new(Listed(listed)),
         open_page: Arc::new(|_| panic!("no test opens the browser")),
         installation: Installation::Shared,
+        folders: None,
     });
     app.artcraft_account.account = None;
 }
@@ -70,7 +76,7 @@ pub(crate) fn person(app: &mut VectorcraftApp, signed_in: bool) {
     } else {
         Account::SignedOut(SignedOut::ByChoice)
     });
-    app.artcraft_account.listed_id = signed_in.then(|| "user_1".into());
+    app.artcraft_account.on_list = signed_in.then(mira);
 }
 
 /// Another Craft app signs somebody in, or out: the shared list changes, and the window has not looked at it.

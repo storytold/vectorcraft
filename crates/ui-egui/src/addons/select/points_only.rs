@@ -46,6 +46,3 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         ParamDialog::new(COMMAND, tl!("Edit Points Only"), Cow::Owned(rows())).previews(true).values(Bind::bound(fields))
     })
 }
-
-#[cfg(test)]
-mod tests;

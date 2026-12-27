@@ -7,6 +7,7 @@ use craft_geom::{Affine, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{ColorMode, Document, Node, NodeId, NodeKind, RepeatKind, RepeatSpec};
+use vectorcraft_engine_art::type_layout::drawn_runs;
 use vectorcraft_text::embed::Embedding;
 
 use super::{CommandSpec, Result, Session, bad, bool_or, cmd, has_doc, has_selection, str_param, targets};
@@ -274,7 +275,7 @@ impl ImageRow {
 /// `None` when neither names a known format.
 fn image_format(d: &Document, im: &vectorcraft_doc::ImageObject) -> Option<&'static str> {
     use super::fileio;
-    if im.link.is_some() && d.images.get(&im.key).is_some_and(vectorcraft_doc::ImageBlob::is_separated) {
+    if im.link.is_some() && d.images.get(&im.key).is_some_and(|b| b.is_separated() && !b.is_psd_separated()) {
         return Some("DCS");
     }
     im.link
@@ -622,17 +623,6 @@ fn painted_runs<'a>(d: &Document, spots: &HashSet<&str>, n: &'a Node) -> Option<
         return None;
     }
     Some((t, drawn_runs(d, t)))
-}
-
-/// The runs of type `t` that its layout draws: those with a glyph outline (list markers and ruby
-/// included) or an underline or strikethrough bar, laid out as the renderer lays it out.
-fn drawn_runs(d: &Document, t: &vectorcraft_doc::TextObject) -> BTreeSet<usize> {
-    let db = vectorcraft_text::FontDb::global();
-    let resolved = d.inline_resolved(t);
-    let lay = vectorcraft_text::layout(db, &resolved);
-    let mut painted: BTreeSet<usize> = lay.glyphs.iter().chain(&lay.ruby).filter(|g| !g.outline.elements().is_empty()).map(|g| g.run).collect();
-    painted.extend(vectorcraft_text::decorations(&lay, db, &resolved).into_iter().map(|(run, _)| run));
-    painted
 }
 
 /// The names a paint is listed by in a Document Info category: its spot colors, its pattern or its

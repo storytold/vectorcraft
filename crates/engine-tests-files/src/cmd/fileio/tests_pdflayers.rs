@@ -91,3 +91,45 @@ fn ai_files_write_their_layers_and_sublayers_as_pdf_layers() {
     let v = s.execute("document.export", &json!({"format": "ai", "createLayers": false})).unwrap();
     assert_eq!(vectorcraft_pdf::import(&b64(&v)).unwrap().layers.len(), 1);
 }
+
+/// A clipping layer whose clipping path has a fill and a stroke looks the same after its sublayers are
+/// written as PDF layers and opened again, where the layer has that path as its clipping path.
+#[test]
+fn a_clipping_layer_with_sublayers_reopens_with_the_same_picture() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, LayerColor, Node, NodeKind};
+
+    let mut d = Document::new(120.0, 60.0);
+    d.layers.clear();
+    let look = |fill: Color, stroke: Paint| Appearance::basic(Paint::solid(fill), stroke, 4.0);
+    let oval = shapes::ellipse(Rect::new(20.0, 10.0, 100.0, 50.0));
+    let mut oval = Node::path(d.alloc_id(), oval, look(Color::rgb(1.0, 0.8, 0.0), Paint::solid(Color::rgb(0.0, 0.0, 0.0))));
+    oval.set_clipping_path(true);
+    let mut art = vec![oval];
+    for (name, x, color) in [("Below", 10.0, Color::rgb(1.0, 0.0, 0.0)), ("Above", 70.0, Color::rgb(0.0, 0.0, 1.0))] {
+        let square = shapes::rectangle(Rect::new(x, 15.0, x + 40.0, 35.0));
+        let square = Node::path(d.alloc_id(), square, look(color, Paint::None));
+        let mut sublayer = Node::layer(d.alloc_id(), name, LayerColor::Preset(0));
+        if let NodeKind::Layer { children, .. } = &mut sublayer.kind {
+            children.push(square.into());
+        }
+        art.push(sublayer);
+    }
+    let mut main = Node::layer(d.alloc_id(), "Main", LayerColor::Preset(0));
+    if let NodeKind::Layer { children, clip, .. } = &mut main.kind {
+        children.extend(art.into_iter().map(std::sync::Arc::new));
+        *clip = true;
+    }
+    d.layers.push(main.into());
+
+    let settings: vectorcraft_pdf::PdfSettings = serde_json::from_value(json!({"createLayers": true})).unwrap();
+    let file = vectorcraft_pdf::export_with_report(&d, &vectorcraft_pdf::PdfOptions { settings, ..Default::default() }).unwrap();
+    let back = vectorcraft_pdf::import(&file.bytes).unwrap();
+    assert!(matches!(back.layers[0].kind, NodeKind::Layer { clip: true, .. }), "{:?}", back.layers[0].kind);
+    let picture = |d: &Document| vectorcraft_render::Renderer::new().render_region(d, Rect::new(0.0, 0.0, 120.0, 60.0), 2.0, true).pixels;
+    let (drawn, reopened) = (picture(&d), picture(&back));
+    assert_eq!(drawn.len(), reopened.len());
+    let off = drawn.iter().zip(&reopened).filter(|(a, b)| a.abs_diff(**b) > 8).count();
+    assert!(off * 200 < drawn.len(), "{off} of {} values differ", drawn.len());
+}

@@ -29,6 +29,32 @@ fn spent(src: &str, failed: bool) -> u64 {
     max_ops() + 64 * src.len() as u64 - it.ops_left()
 }
 
+/// Type drawn before the budget ends in the middle of its string stays in the document, so it warns
+/// that its characters may differ from the file's: characters placed one by one (`yshow`), and text
+/// objects too far apart for tracking (`xshow`).
+#[test]
+fn type_drawn_before_a_show_runs_out_of_budget_warns_of_its_cmap() {
+    for show in ["[0 30] yshow", "[300 0] xshow"] {
+        // The loop costs more than the budget that the program's length adds.
+        let src = format!("10000 {{0 pop}} repeat /X /78-RKSJ-H [/Ryumin-Light] composefont 20 scalefont setfont 10 20 moveto <93fa93fa> {show}");
+        let budget = 64 * src.len() as u64;
+        let (it, end) = ran(&src);
+        assert_eq!(end, Ok(()), "{show}");
+        let used = max_ops() + budget - it.ops_left();
+        let mut cut_short = 0;
+        // Setting one of the characters costs 492 operations.
+        for short in (0..1000).step_by(100) {
+            let (it, end) = with_ops_limit(used - budget - short, || ran(&src));
+            if it.out.drawn.is_empty() {
+                continue;
+            }
+            assert!(it.out.warnings.iter().any(|w| w == super::text::NEAR_CMAP), "{show}, {short} short: {:?}", it.out.warnings);
+            cut_short += usize::from(end.is_err() && it.out.drawn.len() == 1);
+        }
+        assert!(cut_short > 0, "{show}: no budget ends between the two characters");
+    }
+}
+
 fn hex(data: &[u8]) -> String {
     data.iter().map(|b| format!("{b:02x}")).collect()
 }

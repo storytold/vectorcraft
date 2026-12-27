@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
+use vectorcraft_doc::appearance::MAX_RASTERIZE;
 use vectorcraft_doc::color::{BlendMode, Color};
 use vectorcraft_doc::random_transform::RASTER_BEFORE;
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
@@ -17,8 +18,7 @@ use crate::merged_params;
 use crate::pixel::{self, PixelFx, PixelSpace};
 use crate::util::{flag, num, text};
 
-/// Effect › Rasterize's id.
-pub const RASTERIZE: &str = "rasterize";
+pub use vectorcraft_doc::appearance::RASTERIZE;
 
 /// The largest Gaussian Blur radius drawn, in points; a larger stored radius is drawn as this one.
 pub const GAUSSIAN_BLUR_MAX_RADIUS: f64 = 1000.0;
@@ -236,6 +236,11 @@ impl Rasterize {
         let area = bounds.inflate(self.add_around, self.add_around);
         let (cols, rows) = (Self::whole_pixels(area.width() / cell), Self::whole_pixels(area.height() / cell));
         Rect::new(area.x0, area.y0, area.x0 + cols * cell, area.y0 + rows * cell)
+    }
+
+    /// The document → the pixels of the image that covers `image` ([`Self::image`]).
+    pub fn to_pixels(&self, image: Rect, line: f64) -> Affine {
+        Affine::scale(1.0 / self.cell(line)) * Affine::translate(-image.origin().to_vec2())
     }
 
     /// The columns or rows of an image whose art is `pixels` wide or tall: the whole pixels that hold
@@ -530,6 +535,38 @@ fn opacity(p: &Value) -> f32 {
     (num(p, "opacity", 75.0) / 100.0).clamp(0.0, 1.0) as f32
 }
 
+/// The blend mode raster effect `e` paints with (`None`: not a raster effect, or one without).
+pub fn effect_mode(e: &Effect) -> Option<BlendMode> {
+    raster_effects(std::slice::from_ref(e)).first().and_then(RasterFx::mode)
+}
+
+/// The raster effects of `n` and its painted fills and strokes below `row`.
+/// Guides and clipping paths that paint nothing have no raster effects.
+pub fn raster_fx_below(n: &Node, row: usize) -> Vec<RasterFx> {
+    if matches!(n.kind, NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. }) {
+        return vec![];
+    }
+    let rows = n.appearance.items.iter().take(row).filter(|i| crate::draws_effects(n, i)).map(AppearanceItem::effects);
+    std::iter::once(&n.appearance.effects).chain(rows).flat_map(|e| raster_effects_of(e, n.id.0)).collect()
+}
+
+/// Whether all raster effects paint below their source, with no effect on a row at or above `over`.
+pub fn below_only_from(n: &Node, over: usize) -> bool {
+    let over = n.appearance.items.iter().skip(over).filter(|i| crate::draws_effects(n, i));
+    raster_fx_below(n, n.appearance.items.len()).iter().all(RasterFx::is_below) && over.flat_map(|i| raster_effects(i.effects())).next().is_none()
+}
+
+/// The index of the first appearance row with art below it, ignoring the painted type frame.
+pub fn over_art_without_frame(n: &Node) -> usize {
+    let items = &n.appearance.items;
+    let painted = items.iter().position(crate::draws).map_or(items.len(), |i| i + 1);
+    if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Text(_)) {
+        painted.min(n.appearance.contents_at())
+    } else {
+        painted
+    }
+}
+
 /// The visible raster effects of `effects`, in stack order, each following the Transform effects
 /// listed after it ([`followed`]). This is for lists whose Transform effects have been applied, and
 /// for asking which effects there are: one listed before a Transform effect with Random on is read as
@@ -594,6 +631,16 @@ pub fn has_raster_effects(n: &Node) -> bool {
     raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| i.visible() && raster(i.effects()))
 }
 
+/// Whether visible raster effects can create pixels without painted input.
+pub(crate) fn paints_without_input(effects: &[Effect]) -> bool {
+    effects.iter().any(|e| e.paints_without_input() && can_be_read(e))
+}
+
+/// Is `e` anything but an SVG filter that cannot be read, which draws nothing?
+pub(crate) fn can_be_read(e: &Effect) -> bool {
+    e.id != crate::SVG_FILTER || crate::svg_filter::SvgFilterFx::parse(&merged_params(&e.id, &e.params)).is_some()
+}
+
 /// Do the raster effects of `n`, or of its fills and strokes, draw anything, so that a file without
 /// them shows `n` changed? `drawn` says whether the art of `n` draws. Where the art they apply to
 /// draws nothing, a fill or stroke at 0% opacity included, only a white Rasterize background and an
@@ -605,7 +652,7 @@ pub fn raster_effects_draw(doc: &Document, n: &Node, drawn: bool, left: &mut usi
         if drawn {
             return effects.iter().any(|e| e.visible && crate::is_raster(&e.id));
         }
-        raster_effects(effects).iter().any(|fx| matches!(fx, RasterFx::Rasterize(Rasterize { white: true, .. }) | RasterFx::Pixel(PixelFx::Svg(_))))
+        paints_without_input(effects)
     };
     let mut item_draws = |i: &AppearanceItem| {
         // A symbol instance's art takes the effects of its fill and stroke above 0% opacity,
@@ -890,9 +937,9 @@ impl ImageDraws {
         self.draws.saturating_mul(self.paints.saturating_add(1))
     }
 
-    /// Whether these stay within [`MAX_IMAGE_DEPTH`], [`MAX_IMAGE_PLACES`] and [`MAX_IMAGE_DRAWS`].
-    fn fit(&self) -> bool {
-        self.depth <= MAX_IMAGE_DEPTH && self.places <= MAX_IMAGE_PLACES && self.drawn() <= MAX_IMAGE_DRAWS
+    /// Whether these stay within [`MAX_IMAGE_PLACES`] and what `room` has left.
+    fn fit(&self, room: &ImageRoom) -> bool {
+        self.places <= MAX_IMAGE_PLACES && room.left_after(self.drawn(), self.depth).is_some()
     }
 
     /// The draws for the effects `steps`. Those from `end` on are listed after the last run.
@@ -973,15 +1020,17 @@ fn image_steps(effects: &[Effect], moves_art: &[usize], seed: u64) -> Option<Vec
 /// The last run of Transform effects of `effects`, those of the object `seed` names, that moves the
 /// image of the Rasterize effects before it instead of the art they are made from: the indices of
 /// those Transform effects, which no other visible effect is listed between, and the visible effects
-/// after them. Those at `moves_art` move the art ([`image_steps`]). `None` when there is no such run,
-/// and when it takes more places or draws than [`ImageDraws::fit`] allows.
-fn last_image_run(effects: &[Effect], moves_art: &[usize], seed: u64) -> Option<ImageRun> {
+/// after them. Those at `moves_art` move the art ([`image_steps`]). Past what `room` has left, the
+/// first runs move the art too, and as many of the last ones as fit keep their images. `None` when
+/// there is no such run, and when the last one takes more places or draws on its own than
+/// [`ImageDraws::fit`] allows.
+fn last_image_run(effects: &[Effect], moves_art: &[usize], seed: u64, room: &ImageRoom) -> Option<ImageRun> {
     let mut steps = image_steps(effects, moves_art, seed)?;
     let is_run = |s: &ImageStep| matches!(s, ImageStep::Move(_));
     let end = 1 + steps.iter().rposition(|(_, s)| is_run(s))?;
     let start = steps[..end].iter().rposition(|(_, s)| !is_run(s)).map_or(0, |before| before + 1);
     let mut art = vec![];
-    if !ImageDraws::of(&steps, end).fit() {
+    if !ImageDraws::of(&steps, end).fit(room) {
         // The images that hold what earlier runs place, the last one first: each is made by the first
         // Rasterize effect after a run. The earliest one within the limits with the images after it
         // is made without images placed in it.
@@ -993,7 +1042,7 @@ fn last_image_run(effects: &[Effect], moves_art: &[usize], seed: u64) -> Option<
                 images.push(i);
             }
         }
-        let fits = |image: &usize| ImageDraws::of(&steps[*image..], end - image).fit();
+        let fits = |image: &usize| ImageDraws::of(&steps[*image..], end - image).fit(room);
         let image = images.into_iter().rev().take(MAX_IMAGE_DEPTH + 1).take_while(fits).last()?;
         art = steps[..image].iter().filter(|(_, s)| is_run(s)).map(|(i, _)| *i).collect();
     }
@@ -1004,13 +1053,22 @@ fn last_image_run(effects: &[Effect], moves_art: &[usize], seed: u64) -> Option<
 
 /// The Transform effects of `effects`, those of the object `seed` names, that move the art a later
 /// image is made of, for the image that their last run of Transform effects moves
-/// ([`last_image_run`]): those at `moves_art`, and past the limits on the images placed in it those
-/// before the first image within the limits. Their indices, in order.
-fn within_image_limits(effects: &[Effect], moves_art: &[usize], seed: u64) -> Vec<usize> {
-    let mut all = last_image_run(effects, moves_art, seed).map(|run| run.art).unwrap_or_default();
+/// ([`last_image_run`]): those at `moves_art`, and past what `room` has left for the images placed in
+/// it those before the first image within the limits. Their indices, in order.
+fn within_image_limits(effects: &[Effect], moves_art: &[usize], seed: u64, room: &ImageRoom) -> Vec<usize> {
+    let mut all = last_image_run(effects, moves_art, seed, room).map(|run| run.art).unwrap_or_default();
     all.extend_from_slice(moves_art);
     all.sort_unstable();
     all
+}
+
+/// The index of the first Transform effect of `effects`, those of a fill or stroke of the object `seed`
+/// names, that moves or copies the image of a Rasterize effect before it ([`image_steps`]). One before
+/// an effect that reshapes the art moves the art instead.
+pub(crate) fn first_image_move(effects: &[Effect], seed: u64) -> Option<usize> {
+    let steps = image_steps(effects, &[], seed)?;
+    let reshaped = steps.iter().rposition(|(_, step)| matches!(step, ImageStep::Other)).map_or(0, |last| last + 1);
+    steps[reshaped..].iter().find_map(|(i, step)| matches!(step, ImageStep::Move(_)).then_some(*i))
 }
 
 /// Is `e` a visible Transform effect, which can move the image of a Rasterize effect before it?
@@ -1028,16 +1086,62 @@ pub(crate) fn moves_art(n: &Node) -> &[usize] {
 }
 
 /// The marks of `n` ([`ImageMarks`]) with the Transform effects of its own list that place no image
-/// within the limits ([`within_image_limits`]). [`staged`] and [`crate::placed_image_group`] count on
-/// from its draws.
+/// within the limits ([`within_image_limits`]), those with the images around a symbol instance or
+/// inline graphic whose art `n` is in included ([`ImageRoom::in_symbols`]). [`staged`] and
+/// [`crate::placed_image_group`] count on from its draws.
 pub(crate) fn image_marks_within(n: &Node) -> ImageMarks {
     let mut marks = n.extras().image_marks.as_deref().cloned().unwrap_or_default();
-    marks.moves_art = within_image_limits(&n.appearance.effects, &marks.moves_art, n.id.0);
+    marks.moves_art = within_image_limits(&n.appearance.effects, &marks.moves_art, n.id.0, &ImageRoom::in_symbols(n));
     marks
 }
 
-/// What is left of [`MAX_IMAGE_DRAWS`] and [`MAX_IMAGE_DEPTH`] for the images that the fills and
-/// strokes of one object place.
+/// The blend mode that the pixels of `n`'s own raster effects are drawn with ([`ImageMarks::blend`]):
+/// Normal but in the art made to place the image of a fill or stroke ([`crate::item_image_group`]).
+pub fn pixels_blend(n: &Node) -> BlendMode {
+    n.extras().image_marks.as_ref().map_or(BlendMode::Normal, |marks| marks.blend)
+}
+
+/// Draw the image that the effects of `n` make with the blend mode `blend` of the fill or stroke that
+/// `n` is: as the mode of `n`, or as that of its pixels alone ([`pixels_blend`]) when shadows or glows
+/// with modes of their own draw beside the image. A Rasterize effect takes earlier shadows and glows
+/// into its image. An effect that changes pixels after the last Transform effect that places the
+/// image ([`placed_image_end`]) also takes the shadows and glows before that placement into its pixels.
+pub(crate) fn blend_image(n: &mut Node, blend: BlendMode) {
+    if blend == BlendMode::Normal {
+        return;
+    }
+    let effects = &n.appearance.effects;
+    let fx = placed_image_end(n)
+        .map(|end| raster_effects(&effects[end..]))
+        .filter(|tail| tail.iter().any(changes_pixels))
+        .unwrap_or_else(|| raster_effects(effects));
+    let beside = fx.iter().rev().take_while(|fx| !matches!(fx, RasterFx::Rasterize(_))).any(paints_with_mode);
+    if beside {
+        n.extras_mut().image_marks.get_or_insert_default().blend = blend;
+    } else {
+        n.blend = blend;
+    }
+}
+
+/// Does `fx` paint a shadow or glow that shows, which has a blend mode of its own?
+pub fn paints_with_mode(fx: &RasterFx) -> bool {
+    match fx {
+        RasterFx::DropShadow { opacity, .. } | RasterFx::OuterGlow { opacity, .. } | RasterFx::InnerGlow { opacity, .. } => *opacity > 0.0,
+        _ => false,
+    }
+}
+
+/// Does `fx` draw the content as pixels instead of letting it draw directly?
+pub fn changes_pixels(fx: &RasterFx) -> bool {
+    match fx {
+        RasterFx::Feather { radius } | RasterFx::GaussianBlur { radius, .. } => *radius > 0.0,
+        RasterFx::Pixel(_) | RasterFx::Rasterize(_) => true,
+        _ => false,
+    }
+}
+
+/// What is left of [`MAX_IMAGE_DRAWS`] and [`MAX_IMAGE_DEPTH`] for the images that an object, or its
+/// fills and strokes, place.
 pub(crate) struct ImageRoom {
     /// The draws left, those of the images around the object and of its own raster effects counted.
     draws: usize,
@@ -1048,6 +1152,19 @@ pub(crate) struct ImageRoom {
 }
 
 impl ImageRoom {
+    /// The room for a list of effects that no other image is around.
+    const WHOLE: Self = Self { draws: MAX_IMAGE_DRAWS, each: 1, images: 0 };
+
+    /// The room for the images that the own effects of `n` place, next to those around the symbol
+    /// instances and inline graphics whose art `n` is in ([`ImageMarks::symbol_images`]). All of it when
+    /// no such image is around `n`: the list `n` had before its images were placed was counted as a whole.
+    fn in_symbols(n: &Node) -> Self {
+        match n.extras().image_marks.as_deref().filter(|marks| marks.symbol_images > 0) {
+            Some(marks) => Self { draws: MAX_IMAGE_DRAWS, each: marks.draws.max(1), images: marks.symbol_images },
+            None => Self::WHOLE,
+        }
+    }
+
     /// The room for `n`, whose fills and strokes `paints` raster effects are drawn around. The marks on
     /// `n` ([`ImageMarks`]) count the images around it.
     pub(crate) fn of(n: &Node, paints: usize) -> Self {
@@ -1055,12 +1172,24 @@ impl ImageRoom {
         Self { draws: MAX_IMAGE_DRAWS, each: draws.saturating_mul(paints.saturating_add(1)), images }
     }
 
+    /// The draws left after images that draw the innermost one `draws` times, with `inside` images nested
+    /// in the last one. `None` when they do not fit.
+    fn left_after(&self, draws: usize, inside: usize) -> Option<usize> {
+        self.draws.checked_sub(draws.saturating_mul(self.each)).filter(|_| self.images.saturating_add(inside) <= MAX_IMAGE_DEPTH)
+    }
+
+    /// The Transform effects of `effects`, those of the object `seed` names, that move the art a later
+    /// image is made of when the images placed in this room are as many of the last ones as fit:
+    /// those at `moves_art` are among them ([`within_image_limits`]).
+    pub(crate) fn moves_art(&self, effects: &[Effect], moves_art: &[usize], seed: u64) -> Vec<usize> {
+        within_image_limits(effects, moves_art, seed, self)
+    }
+
     /// Take the room for the images that the effects of `image` place. `false`, with nothing taken, when
     /// they place none or do not fit.
     pub(crate) fn take(&mut self, image: &Node) -> bool {
         let Some((draws, inside)) = image_draws(&image.appearance.effects, moves_art(image), image.id.0) else { return false };
-        let left = self.draws.checked_sub(draws.saturating_mul(self.each));
-        let Some(left) = left.filter(|_| self.images.saturating_add(inside) <= MAX_IMAGE_DEPTH) else { return false };
+        let Some(left) = self.left_after(draws, inside) else { return false };
         self.draws = left;
         true
     }
@@ -1071,13 +1200,43 @@ impl ImageRoom {
 /// one. Those at `moves_art` move the art ([`within_image_limits`]). `None` when they place none
 /// ([`rasterize_stage`], [`placed_image_end`]).
 pub(crate) fn image_draws(effects: &[Effect], moves_art: &[usize], seed: u64) -> Option<(usize, usize)> {
-    let run = last_image_run(effects, moves_art, seed)?;
+    let run = last_image_run(effects, moves_art, seed, &ImageRoom::WHOLE)?;
     if !run.tail.iter().all(|s| matches!(s, ImageStep::Paint | ImageStep::Image)) {
         return None;
     }
-    let steps = image_steps(effects, &within_image_limits(effects, moves_art, seed), seed)?;
+    let steps = image_steps(effects, &within_image_limits(effects, moves_art, seed, &ImageRoom::WHOLE), seed)?;
     let draws = ImageDraws::of(&steps, steps.len());
     Some((draws.drawn(), draws.depth))
+}
+
+/// Gives the visible Rasterize effects of `effects` pixels `k` times as large. One that takes the
+/// document's resolution, `ppi`, gets a resolution of its own. Returns `None` if the new resolution
+/// or the room scaled by the placement falls outside the Rasterize options' ranges.
+pub(crate) fn scale_pixels(effects: &mut [Effect], k: f64, ppi: f64) -> Option<()> {
+    const ROUNDING: f64 = 1e-9;
+    if (k - 1.0).abs() <= ROUNDING {
+        return Some(());
+    }
+    for e in effects.iter_mut().filter(|e| e.visible && e.id == RASTERIZE) {
+        let params = merged_params(&e.id, &e.params);
+        let image = Rasterize::parse(&params);
+        let resolution = image.ppi.unwrap_or(ppi) / k;
+        if !(1.0 - ROUNDING..=2400.0 * (1.0 + ROUNDING)).contains(&resolution)
+            || !(0.0..=MAX_ADD_AROUND * (1.0 + ROUNDING)).contains(&(image.add_around * k))
+        {
+            return None;
+        }
+        if !e.params.is_object() {
+            e.params = Value::Object(Map::new());
+        }
+        e.params["useDocumentResolution"] = json!(false);
+        e.params["resolution"] = json!(resolution);
+        // Placement scales the room the image draws.
+        if num(&params, "addAround", 0.0) != image.add_around {
+            e.params["addAround"] = json!(image.add_around);
+        }
+    }
+    Some(())
 }
 
 /// The Transform effects in `n`'s own list that move the image of its Rasterize effect instead of the
@@ -1089,25 +1248,34 @@ pub(crate) fn image_draws(effects: &[Effect], moves_art: &[usize], seed: u64) ->
 /// effects and moves with them, its pixel grid and room around the art included, with what the
 /// raster effects between the two paint; each copy, and each copy of a copy, carries the same image
 /// ([`stage_maps`]). `None` when there is no such Transform effect, when another visible effect is
-/// listed after them ([`placed_image_end`]), or when their copies pass that limit.
+/// listed after them ([`placed_image_end`]), when their copies pass that limit, or when `n` is in the
+/// art of a symbol instance or inline graphic that images are placed of and even its last image does
+/// not fit in the limits with those images.
 pub fn rasterize_stage(n: &Node) -> Option<Vec<usize>> {
-    last_image_run(&n.appearance.effects, moves_art(n), n.id.0).and_then(|run| run.tail.is_empty().then_some(run.at))
+    let run = last_run_of(n)?;
+    run.tail.is_empty().then_some(run.at)
+}
+
+/// The last run of Transform effects of `n` that moves an image ([`last_image_run`]), within the limits
+/// with the images around the symbol instances and inline graphics whose art `n` is in
+/// ([`ImageRoom::in_symbols`]).
+fn last_run_of(n: &Node) -> Option<ImageRun> {
+    last_image_run(&n.appearance.effects, moves_art(n), n.id.0, &ImageRoom::in_symbols(n))
 }
 
 /// Where the effects of `n` split when raster effects are listed after the Transform effects that move
 /// the image of a Rasterize effect ([`rasterize_stage`]): the index after the last of those Transform
 /// effects. The effects before it place the image, and the raster effects from it on paint around
 /// what they place ([`crate::placed_image_group`]). `None` when no raster effect is listed after
-/// them, and past [`MAX_IMAGE_DRAWS`]. Also `None` when any other effect is: a geometry effect
+/// them, and past [`MAX_IMAGE_DRAWS`], the images around a symbol instance or inline graphic whose art
+/// `n` is in counted. Also `None` when any other effect is: a geometry effect
 /// listed there reshapes the art, not its pixels, so the image is made of the reshaped art, as when
 /// no Transform effect is listed between the Rasterize effect and that one.
 pub(crate) fn placed_image_end(n: &Node) -> Option<usize> {
-    let ImageRun { at, tail, .. } = last_image_run(&n.appearance.effects, moves_art(n), n.id.0)?;
-    (!tail.is_empty() && tail.iter().all(|s| matches!(s, ImageStep::Paint | ImageStep::Image))).then(|| at.last().map(|i| i + 1)).flatten()
+    let ImageRun { at, tail, .. } = last_run_of(n)?;
+    let paints = !tail.is_empty() && tail.iter().all(|s| matches!(s, ImageStep::Paint | ImageStep::Image));
+    paints.then(|| at.last().map(|i| i + 1)).flatten()
 }
-
-/// The renderer draws at most this many of an object's Rasterize effects, the last ones.
-const MAX_RASTERIZE: usize = 16;
 
 /// `fx` without the Rasterize effects before the last [`MAX_RASTERIZE`].
 pub(crate) fn drawn_rasterize(fx: &[RasterFx]) -> Cow<'_, [RasterFx]> {
@@ -1327,9 +1495,38 @@ fn hide(effects: &mut [Effect], at: &[usize]) {
 /// for fail an evaluation that requires whole effects ([`crate::try_whole_effects`]). `None` when
 /// the geometry before those Transform effects is empty or a map is not a number.
 pub fn stage_maps(n: &Node, at: &[usize], geometry: &dyn Fn(&[Effect]) -> (PathData, Carry)) -> Option<Vec<Affine>> {
-    let (mut maps, _) = placed_art((&n.appearance.effects, moves_art(n)), at, geometry, n.id.0)?;
+    stage_maps_with(n, at, geometry, &mut |_, _| Some(()))
+}
+
+/// [`stage_maps`], or `None` when it would give more than `most` maps. No copy after the first one past
+/// `most` is made to find that out, and no map of the Transform effect that makes it.
+pub(crate) fn stage_maps_within(n: &Node, at: &[usize], geometry: &dyn Fn(&[Effect]) -> (PathData, Carry), most: usize) -> Option<Vec<Affine>> {
+    let moves_art = image_marks_within(n).moves_art;
+    let (maps, _) = placed_art((&n.appearance.effects, &moves_art), at, geometry, n.id.0, (most, &mut |_, _| Some(())))?;
+    lowest_first(maps)
+}
+
+/// What [`placed_art`] calls for each Transform effect: with its merged params, which the call can change
+/// before the effect applies, and the map they give for the next copy or the move. `None` stops there.
+type EachStep<'a> = &'a mut dyn FnMut(&mut Value, Affine) -> Option<()>;
+
+/// [`stage_maps`] that calls `each` for each of the Transform effects, in order.
+pub(crate) fn stage_maps_with(n: &Node, at: &[usize], geometry: &dyn Fn(&[Effect]) -> (PathData, Carry), each: EachStep<'_>) -> Option<Vec<Affine>> {
+    let moves_art = image_marks_within(n).moves_art;
+    let (maps, _) = placed_art((&n.appearance.effects, &moves_art), at, geometry, n.id.0, (usize::MAX, each))?;
+    lowest_first(maps)
+}
+
+/// `maps` of [`placed_art`] in the order the images paint, or `None` when one is not a number.
+fn lowest_first(mut maps: Vec<Affine>) -> Option<Vec<Affine>> {
     maps.reverse();
     maps.iter().all(|m| m.is_finite()).then_some(maps)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many maps [`placed_art`] made for copies.
+    pub(crate) static COPY_MAPS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The geometry a Transform effect that moves a Rasterize image takes, to measure its reference
@@ -1349,9 +1546,9 @@ impl StagedArt {
     /// places ([`placed_art`]); those at `moves_art` move the art ([`within_image_limits`]).
     fn of((effects, moves_art): (&[Effect], &[usize]), geometry: &dyn Fn(&[Effect]) -> (PathData, Carry), seed: u64) -> Option<Self> {
         let paints = |s: &ImageStep| matches!(s, ImageStep::Paint | ImageStep::Image);
-        let inner = last_image_run(effects, moves_art, seed).filter(|run| run.tail.iter().all(paints));
+        let inner = last_image_run(effects, moves_art, seed, &ImageRoom::WHOLE).filter(|run| run.tail.iter().all(paints));
         match inner {
-            Some(run) => placed_art((effects, moves_art), &run.at, geometry, seed).map(|(_, art)| art),
+            Some(run) => placed_art((effects, moves_art), &run.at, geometry, seed, (usize::MAX, &mut |_, _| Some(()))).map(|(_, art)| art),
             None => {
                 let (path, carry) = geometry(effects);
                 Some(StagedArt { path, places: vec![Affine::IDENTITY], carry })
@@ -1411,16 +1608,21 @@ impl StagedArt {
 
 /// The maps of [`stage_maps`], the original's first and then each copy's, and the art with those
 /// Transform effects applied. The Transform effects of `effects` at `moves_art` move the art
-/// ([`within_image_limits`]).
+/// ([`within_image_limits`]). `None` past `most` maps ([`stage_maps_within`]). `each` is called for
+/// each of the Transform effects at `at`.
 fn placed_art(
     (effects, moves_art): (&[Effect], &[usize]),
     at: &[usize],
     geometry: &dyn Fn(&[Effect]) -> (PathData, Carry),
     seed: u64,
+    (most, each): (usize, EachStep<'_>),
 ) -> Option<(Vec<Affine>, StagedArt)> {
+    if most == 0 {
+        return None;
+    }
     let mut stage = effects.to_vec();
     hide(&mut stage, at);
-    let mut art = StagedArt::of((&stage, &within_image_limits(effects, moves_art, seed)), geometry, seed)?;
+    let mut art = StagedArt::of((&stage, &within_image_limits(effects, moves_art, seed, &ImageRoom::WHOLE)), geometry, seed)?;
     let mut b = art.bounds()?;
     // The raster effects before a Transform effect that was left out stay as the art does.
     let mut ran = Cow::Borrowed(effects);
@@ -1432,12 +1634,22 @@ fn placed_art(
         let e = ran.get(i)?;
         let mut p = geometry_params(&ran, e, None, seed);
         crate::distort::pin_reference(&e.id, &mut p, seed, |back| art.bounds_moved(back));
+        let (step, _) = crate::distort::transform_map(b, &p, seed);
+        each(&mut p, step)?;
         let (m, copies) = crate::distort::transform_map(b, &p, seed);
         if copies == 0 {
             maps.iter_mut().for_each(|x| *x = m * *x);
             art.transform(m);
         } else {
-            let made = art.copy(&p, b, (m, copies), seed);
+            // The fewest copies that pass `most`: the reach of the copies can still stop them before that.
+            let past = most / maps.len();
+            if copies >= past {
+                p["copies"] = json!(past);
+            }
+            let made = art.copy(&p, b, (m, copies.min(past)), seed);
+            if made >= past {
+                return None;
+            }
             if made < copies && !vectorcraft_doc::live::copies_left_out() {
                 crate::note_incomplete_effect();
             }
@@ -1446,6 +1658,8 @@ fn placed_art(
             for _ in 0..made {
                 xf = m * xf;
                 maps.extend(placed.iter().map(|x| xf * *x));
+                #[cfg(test)]
+                COPY_MAPS_MADE.set(COPY_MAPS_MADE.get() + placed.len());
             }
         }
         b = art.bounds().unwrap_or(b);
@@ -1474,13 +1688,20 @@ pub(crate) fn paints_on_copies(e: &Effect) -> bool {
     e.visible && (follows(&e.id) || (e.id == crate::SVG_FILTER && crate::svg_filter::draws(&e.params)))
 }
 
-/// Do the copies that a Transform effect makes carry the raster effects among `before`, the effects
-/// listed before it, and with `rows` those of the object's fills and strokes? They do when every
-/// visible effect in `before` is a geometry effect or one that copies carry ([`carried`]), and there
-/// is a raster effect that paints: one in `before` ([`paints_on_copies`]) or, with `rows`, one on a
-/// fill or stroke.
+/// Is `e` a visible effect that each copy carries: a raster effect ([`carried`]) or Crop Marks?
+pub(crate) fn on_copies(e: &Effect) -> bool {
+    (e.visible && carried(&e.id)) || crate::marks::draws_marks(e)
+}
+
+/// Do the copies that a Transform effect makes carry the raster effects and Crop Marks among
+/// `before`, the effects listed before it, and with `rows` the raster effects of the object's fills
+/// and strokes? They do when every visible effect in `before` is a geometry effect, a color
+/// adjustment, which recolors all the copies, or one that copies carry ([`on_copies`]), and there is
+/// one that paints: a raster effect ([`paints_on_copies`]) or Crop Marks in `before` or, with `rows`,
+/// a raster effect on a fill or stroke.
 pub(crate) fn carried_by_copies<'a>(before: impl Iterator<Item = &'a Effect> + Clone, rows: bool) -> bool {
-    before.clone().all(|e| !e.visible || crate::is_geometry(&e.id) || carried(&e.id)) && (rows || before.clone().any(paints_on_copies))
+    before.clone().all(|e| !e.visible || crate::is_geometry(&e.id) || crate::is_adjustment(&e.id) || on_copies(e))
+        && (rows || before.clone().any(|e| paints_on_copies(e) || crate::marks::draws_marks(e)))
 }
 
 /// Read a stored [`RASTER_BEFORE`]: a list of raster effects ([`follows`]) and Transform effects, none
@@ -1687,7 +1908,7 @@ pub(crate) fn pinned_in_image(effects: &[Effect], moves_art: &[usize], end: usiz
     let mut later = effects.to_vec();
     pin_list(&mut later);
     later.drain(..end.min(effects.len()));
-    let run = last_image_run(effects, moves_art, seed).map(|run| run.at).unwrap_or_default();
+    let run = last_image_run(effects, moves_art, seed, &ImageRoom::WHOLE).map(|run| run.at).unwrap_or_default();
     let run: Vec<Effect> = run.into_iter().filter_map(|i| effects.get(i).cloned()).collect();
     if let Some(a) = contents_step(&run, seed)
         && a.determinant().abs() > 1e-12
@@ -1741,13 +1962,17 @@ thread_local! {
     /// the members are evaluated: the members' light and stroke directions are rounded for them as
     /// well ([`follow_transform`]).
     static LATER_GROUPS: std::cell::Cell<Affine> = const { std::cell::Cell::new(Affine::IDENTITY) };
+    /// Whether those groups, layers and live objects have an Offset Path effect ([`LaterGroups::offsets`]).
+    static LATER_OFFSET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The Transform effects of a group, layer or live object whose members are being evaluated before
-/// its own effects are applied to them, added to [`LATER_GROUPS`] until it is dropped. An Outline
-/// Stroke effect among those effects counts until then too ([`crate::reshape::OutlinedMembers`]).
+/// its own effects are applied to them, added to [`LATER_GROUPS`] until it is dropped. An Offset Path
+/// effect among those effects ([`LATER_OFFSET`]) and an Outline Stroke effect
+/// ([`crate::reshape::OutlinedMembers`]) count until then too.
 pub(crate) struct LaterGroups {
     was: Affine,
+    offset: bool,
     _outlined: crate::reshape::OutlinedMembers,
 }
 
@@ -1760,23 +1985,31 @@ impl LaterGroups {
 
     /// [`Self::enter`] for `effects`, applied to the art of the object `seed` names.
     pub(crate) fn enter_effects(effects: &[Effect], seed: u64) -> Self {
-        let was = LATER_GROUPS.with(|l| l.get());
+        let (was, offset) = (LATER_GROUPS.with(|l| l.get()), LATER_OFFSET.with(|l| l.get()));
+        LATER_OFFSET.with(|l| l.set(offset || crate::offset::offsets(effects)));
         if let Some(step) = contents_step(effects, seed) {
             LATER_GROUPS.with(|l| l.set(was * step));
         }
-        LaterGroups { was, _outlined: crate::reshape::OutlinedMembers::enter(effects) }
+        LaterGroups { was, offset, _outlined: crate::reshape::OutlinedMembers::enter(effects) }
     }
 
     /// [`Self::enter_effects`] for `fx`, visible effects picked from that object's list, in order.
     pub(crate) fn enter_listed(fx: &[&Effect], seed: u64) -> Self {
-        let counted: Vec<Effect> = fx.iter().copied().filter(|e| matches!(&*e.id, "distort.transform" | "path.outlineStroke")).cloned().collect();
+        let counted = |e: &&Effect| matches!(&*e.id, "distort.transform" | "path.offsetPath" | "path.outlineStroke");
+        let counted: Vec<Effect> = fx.iter().copied().filter(counted).cloned().collect();
         Self::enter_effects(&counted, seed)
+    }
+
+    /// Whether an Offset Path of one of those objects still offsets the members being evaluated.
+    pub(crate) fn offsets() -> bool {
+        LATER_OFFSET.with(|l| l.get())
     }
 }
 
 impl Drop for LaterGroups {
     fn drop(&mut self) {
         LATER_GROUPS.with(|l| l.set(self.was));
+        LATER_OFFSET.with(|l| l.set(self.offset));
     }
 }
 

@@ -26,16 +26,19 @@ use vectorcraft_engine::font_collection::{STYLES, collection_documents, export_c
 use vectorcraft_engine::font_export::GlyphFilter;
 use vectorcraft_engine::font_export::{
     ARTBOARD_NAME_MAPPING_GUIDANCE, CHARACTER_SETS, Features, GlyphMetrics, KEY, Letters, MAX_ADDED_GLYPH_ARTBOARDS, MAX_CUSTOM_CHARACTER_SETS,
-    MAX_FONT_FEATURE_FILE_BYTES, MAX_KERNING_PAIRS, MAX_MAPPED_GLYPHS, Metric, MetricLink, Style, builtin_character_set, character_set_coverage,
-    collect_for_metric_defaults, collect_with_metrics, export, glyph_artboards, glyph_coverage, kerning_pairs, require_saved_artboard_name_mapping,
-    spacing_csv, validate_character_set, validate_png_sample, validate_web_sample, web_package,
+    MAX_FONT_FEATURE_FILE_BYTES, MAX_IMPORT_GLYPHS, MAX_KERNING_PAIRS, MAX_MAPPED_GLYPHS, Metric, MetricLink, Style, builtin_character_set,
+    character_set_coverage, collect_for_metric_defaults, collect_with_metrics, export, glyph_artboards, glyph_coverage, kerning_pairs,
+    require_saved_artboard_name_mapping, spacing_csv, validate_character_set, validate_png_sample, validate_web_sample, web_package,
 };
+use vectorcraft_engine::font_metric_guides::GuideSettings;
 use vectorcraft_engine::font_specimen::{COMMAND as SPECIMEN_COMMAND, DEFAULT_SIZES, check_sample_limits, specimen};
 
 pub(crate) mod add_art;
 pub(crate) mod auto_kern;
+pub(crate) mod import_fonts;
 #[cfg(not(target_arch = "wasm32"))]
 mod install;
+mod kerning_classes;
 mod letter_grid;
 mod live_preview;
 mod master_view;
@@ -70,98 +73,6 @@ struct PaletteColors {
     profiles_generation: u64,
     colors: Vec<(String, [u8; 3])>,
     error: Option<String>,
-}
-
-/// The picked path or browser contents, and the exact collection the face list describes.
-#[derive(Clone)]
-pub(crate) struct PendingCollection {
-    params: std::sync::Arc<serde_json::Map<String, serde_json::Value>>,
-    faces: Vec<CollectionFace>,
-    selected: Option<u32>,
-    scope: vectorcraft_engine::file_access::ScopeHandle,
-    automated: bool,
-}
-
-impl std::fmt::Debug for PendingCollection {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PendingCollection").field("faces", &self.faces.len()).field("selected", &self.selected).finish_non_exhaustive()
-    }
-}
-
-#[derive(Clone, Debug, serde::Deserialize)]
-struct CollectionFace {
-    index: u32,
-    family: Option<String>,
-    style: Option<String>,
-    format: Option<String>,
-}
-
-#[derive(Clone, Debug)]
-enum CoverageImport {
-    Inline,
-    NativeCollection(PendingCollection),
-    NativeStandalone,
-}
-
-/// The captured font and the current character selection in the coverage browser.
-#[derive(Clone, Debug)]
-pub(crate) struct PendingFontCoverage {
-    font: vectorcraft_engine::FontOutlineBrowse,
-    import: CoverageImport,
-    face: Option<u32>,
-    coverage: Option<vectorcraft_engine::FontOutlineCoverage>,
-    chosen: Vec<char>,
-    find: String,
-    filtered: Option<Vec<char>>,
-    page: usize,
-    error: Option<String>,
-}
-
-impl PendingFontCoverage {
-    fn new(font: vectorcraft_engine::FontOutlineBrowse, import: CoverageImport) -> Result<Self, String> {
-        let (face, coverage) =
-            if font.faces().is_some() { (None, None) } else { (Some(0), Some(font.coverage(0).map_err(|error| error.to_string())?)) };
-        Ok(Self { font, import, face, coverage, chosen: vec![], find: String::new(), filtered: None, page: 0, error: None })
-    }
-
-    fn select_face(&mut self, face: Option<u32>) {
-        self.face = face;
-        self.chosen.clear();
-        self.find.clear();
-        self.filtered = None;
-        self.page = 0;
-        self.error = None;
-        self.coverage = face.and_then(|index| match self.font.coverage(index) {
-            Ok(coverage) => Some(coverage),
-            Err(error) => {
-                self.error = Some(error.to_string());
-                None
-            }
-        });
-    }
-
-    fn find_characters(&mut self) {
-        self.page = 0;
-        let Some(coverage) = &self.coverage else { return };
-        let find = self.find.trim();
-        self.filtered = if find.is_empty() {
-            None
-        } else {
-            let mut wanted: Vec<char> = if let Some(code) = find.strip_prefix("U+").or_else(|| find.strip_prefix("u+")) {
-                u32::from_str_radix(code, 16).ok().and_then(char::from_u32).into_iter().collect()
-            } else {
-                find.chars().collect()
-            };
-            wanted.sort_unstable();
-            wanted.dedup();
-            wanted.retain(|ch| coverage.characters.binary_search(ch).is_ok());
-            Some(wanted)
-        };
-    }
-
-    fn characters(&self) -> &[char] {
-        self.filtered.as_deref().or_else(|| self.coverage.as_ref().map(|coverage| coverage.characters.as_slice())).unwrap_or_default()
-    }
 }
 
 /// The result to scroll into view.
@@ -266,8 +177,6 @@ pub(crate) struct Studio {
     #[serde(skip)]
     mapped: String,
     #[serde(skip)]
-    import_characters: String,
-    #[serde(skip)]
     metric_character: String,
     #[serde(skip)]
     metric_link_target: Option<Metric>,
@@ -324,6 +233,8 @@ pub(crate) struct Studio {
     kern_right: String,
     #[serde(skip)]
     kern_delta: i16,
+    #[serde(skip)]
+    kerning_classes: kerning_classes::State,
     #[serde(skip)]
     palette_notice: Option<(bool, String)>,
     #[serde(skip)]
@@ -775,11 +686,15 @@ impl Studio {
                 |path| path.to_str().map(str::to_owned).ok_or_else(|| "Choose a Unicode file name.".into()),
                 Some(|app: &mut VectorcraftApp, error: &str| show_in_panel(app, COMMAND, export_name("fea"), error)),
                 move |app, path| {
-                    if app.session.tool_editing() || app.session.active().map(|st| (st.uid, st.revision)) != document {
-                        return Err("The font project changed. Export the feature file again.".into());
-                    }
-                    params["path"] = path.into();
-                    app.run(COMMAND, params)
+                    let source = app.session.active().map(|st| (st.uid, st.reverts));
+                    let write = move |app: &mut VectorcraftApp, path: &str| {
+                        if app.session.tool_editing() || app.session.active().map(|st| (st.uid, st.revision)) != document {
+                            return Err("The font project changed. Export the feature file again.".into());
+                        }
+                        params["path"] = path.into();
+                        app.run(COMMAND, params.clone())
+                    };
+                    crate::io::save::write_asking(app, path, telling(write, source, COMMAND, export_name("fea")), |_, _, result| Ok(result))
                 },
             );
         }
@@ -817,6 +732,14 @@ impl Studio {
         self.live.restart();
         #[cfg(not(target_arch = "wasm32"))]
         self.install.changed();
+    }
+
+    /// Stops the kerning run and the automatic update of the installed font, as their drawing was closed. Dropping the
+    /// settings is not enough, because the saved preferences can hold a copy of them.
+    fn document_closed(&mut self) {
+        self.auto_kern.cancel();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.install.cancel_update();
     }
 
     /// Drops everything made from the settings before the user changed them.
@@ -933,9 +856,9 @@ impl Studio {
             app.ui.font_specimen_exports += 1;
             self.specimen_export = Some(app.ui.font_specimen_exports);
         }
-        if matches!(action, "import" | "browse") {
+        if matches!(action, "import" | "import-folder") {
             clear_panel_error(app);
-            let error = self.build(app, action).err();
+            let error = import_fonts::pick(app, action == "import-folder").err();
             set_import_error(app, error);
             return;
         }
@@ -1061,44 +984,6 @@ impl Studio {
         }
         if ext == "web" {
             validate_web_sample(&self.sample)?;
-        }
-        if matches!(ext, "import" | "browse") {
-            let browse = ext == "browse";
-            let characters = self.import_characters.clone();
-            if !browse && (characters.is_empty() || characters.chars().take(257).count() > 256) {
-                return Err("Enter 1 to 256 characters to import.".into());
-            }
-            if !file_asks::can(app, PickKind::Open) {
-                return Err("No file picker is available.".into());
-            }
-            let request = PickRequest::open("font outlines").filter("Font", &["ttf", "otf", "woff", "woff2", "ttc", "otc"]);
-            let limit = vectorcraft_engine::font_export::MAX_FONT_IMPORT_BYTES;
-            app.ui.font_import_collection = None;
-            app.ui.font_import_coverage = None;
-            let ticket = std::sync::Arc::new(());
-            app.ui.font_import_pick = Some(ticket.clone());
-            let pending = file_asks::ask_reading_at_most(app, request, limit, Owner::Free, move |app, picked| {
-                if !app.ui.font_import_pick.as_ref().is_some_and(|current| std::sync::Arc::ptr_eq(current, &ticket)) {
-                    return Ok(serde_json::Value::Null);
-                }
-                app.ui.font_import_pick = None;
-                if !app.ui.font_studio.as_ref().is_some_and(|studio| studio.open) {
-                    return Ok(serde_json::Value::Null);
-                }
-                let result = if browse { browse_picked_font(app, picked) } else { import_picked_font(app, &characters, picked) };
-                if let Err(error) = &result
-                    && app.ui.font_studio.as_ref().is_some_and(|studio| studio.open)
-                {
-                    clear_panel_error(app);
-                    set_import_error(app, Some(error.clone()));
-                }
-                result
-            });
-            if pending.is_null() {
-                app.ui.font_import_pick = None;
-                return Err("No file picker is available.".into());
-            }
-            return Ok(());
         }
         if ext == "kern" {
             let params = serde_json::json!({
@@ -1272,22 +1157,27 @@ impl Studio {
                 |path| path.to_str().map(str::to_owned).ok_or_else(|| "Choose a Unicode file name.".into()),
                 Some(move |app: &mut VectorcraftApp, error: &str| show_in_panel(app, command, label, error)),
                 move |app, path| {
-                    if app.session.tool_editing() {
-                        return Err("Finish the current tool edit before working with the font.".into());
-                    }
-                    if app.session.active().map(|st| (st.uid, st.revision)) != document {
-                        return Err("The document changed. Export the font again.".into());
-                    }
-                    params["path"] = path.into();
-                    let result = app.run(command, params)?;
-                    if command == SPECIMEN_COMMAND
-                        && let Some(sizes) = result["sizes"].as_array().and_then(|sizes| sizes.iter().map(serde_json::Value::as_f64).collect())
-                    {
-                        record_specimen_sizes(app, uid, specimen_export, sizes);
-                    }
-                    let warnings = result["warnings"].as_array().map(Vec::as_slice).unwrap_or_default();
-                    show_export_warnings(app, exporting, warnings.iter().filter_map(serde_json::Value::as_str));
-                    Ok(result)
+                    let source = app.session.active().map(|st| (st.uid, st.reverts));
+                    let write = move |app: &mut VectorcraftApp, path: &str| {
+                        if app.session.tool_editing() {
+                            return Err("Finish the current tool edit before working with the font.".into());
+                        }
+                        if app.session.active().map(|st| (st.uid, st.revision)) != document {
+                            return Err("The document changed. Export the font again.".into());
+                        }
+                        params["path"] = path.into();
+                        app.run(command, params.clone())
+                    };
+                    crate::io::save::write_asking(app, path, telling(write, source, command, label), move |app, _, result| {
+                        if command == SPECIMEN_COMMAND
+                            && let Some(sizes) = result["sizes"].as_array().and_then(|sizes| sizes.iter().map(serde_json::Value::as_f64).collect())
+                        {
+                            record_specimen_sizes(app, uid, specimen_export, sizes);
+                        }
+                        let warnings = result["warnings"].as_array().map(Vec::as_slice).unwrap_or_default();
+                        show_export_warnings(app, exporting, warnings.iter().filter_map(serde_json::Value::as_str));
+                        Ok(result)
+                    })
                 },
             );
         }
@@ -1362,19 +1252,21 @@ impl Studio {
                 return Err(error);
             }
             let Some(path) = picked.first_path() else { return Ok(serde_json::Value::Null) };
-            let result = if app.session.tool_editing() {
-                Err("Finish the current tool edit before working with the font.".into())
-            } else {
-                match (members(app), path.to_str()) {
-                    (None, _) => Err("The drawings changed. Export the family collection again.".into()),
-                    (Some(_), None) => Err("Choose a Unicode file name.".into()),
-                    (Some(documents), Some(path)) => app.run(command, serde_json::json!({"format":format,"documents":documents,"path":path})),
-                }
-            };
-            if let Err(error) = &result {
+            let Some(path) = path.to_str().map(str::to_owned) else {
+                let error = "Choose a Unicode file name.";
                 show_in_panel(app, command, export, error);
-            }
-            result
+                return Err(error.into());
+            };
+            crate::io::save::replaces_unasked(app, &path, &path, move |app, path| {
+                let write = move |app: &mut VectorcraftApp, path: &str| {
+                    if app.session.tool_editing() {
+                        return Err("Finish the current tool edit before working with the font.".into());
+                    }
+                    let documents = members(app).ok_or("The drawings changed. Export the family collection again.")?;
+                    app.run(command, serde_json::json!({"format":format,"documents":documents,"path":path}))
+                };
+                crate::io::save::write_asking(app, path, telling(write, None, command, export), |_, _, result| Ok(result))
+            })
         });
         Ok(())
     }
@@ -1403,6 +1295,30 @@ fn export_name(ext: &str) -> &'static str {
 /// Shows the error of the save named `export` in the open Create Font panel.
 fn show_in_panel(app: &mut VectorcraftApp, command: &str, export: &'static str, error: &str) {
     show_panel_error(app, command, Some(export), error);
+}
+
+/// Returns to the original drawing, when `source` names one, and runs `write`. The open Create Font panel shows failures with the name of the
+/// `export`, unless a question asks about the file the writer finds ([`crate::io::save::write_asking`]).
+fn telling(
+    mut write: impl FnMut(&mut VectorcraftApp, &str) -> Result<serde_json::Value, String>,
+    source: Option<(u64, u64)>,
+    command: &'static str,
+    export: &'static str,
+) -> impl FnMut(&mut VectorcraftApp, &str) -> Result<serde_json::Value, String> {
+    move |app, path| {
+        if let Some(why) = source.and_then(|source| file_asks::return_to(app, source).err()) {
+            // The panel gets the English text and translates it where it draws it.
+            show_in_panel(app, command, export, &why);
+            return Err(tl!(&why).into());
+        }
+        let written = write(app, path);
+        if let Err(error) = &written
+            && !vectorcraft_engine::cmd::fileio::asks_about_taken()
+        {
+            show_in_panel(app, command, export, error);
+        }
+        written
+    }
 }
 
 /// Shows an import error, which names no export, in the open Create Font panel.
@@ -1505,172 +1421,6 @@ fn show_export_warnings<'a>(app: &mut VectorcraftApp, uid: Option<u64>, warnings
 
 fn spacing_csv_request() -> PickRequest {
     PickRequest::save("font spacing proof").file_name("font-spacing.csv").suggested_extension("csv").filter("CSV", &["csv"])
-}
-
-fn browse_picked_font(app: &mut VectorcraftApp, picked: Picked) -> Result<serde_json::Value, String> {
-    use vectorcraft_engine::FontOutlineBrowse;
-    let (font, import) = match picked {
-        Picked::Failed(error) => {
-            let limit = vectorcraft_engine::font_export::MAX_FONT_IMPORT_BYTES;
-            return Err(if error.starts_with(&format!("Choose a file no larger than {limit} bytes.")) {
-                "Choose a font file of at most 32 MiB.".into()
-            } else {
-                error
-            });
-        }
-        Picked::Contents(files) => {
-            let Some((name, bytes)) = files.into_iter().next() else { return Ok(serde_json::Value::Null) };
-            (FontOutlineBrowse::from_captured(name, bytes).map_err(|error| error.to_string())?, CoverageImport::Inline)
-        }
-        picked @ Picked::Paths(_) => {
-            let Some(params) = file_asks::open_params(&picked) else { return Ok(serde_json::Value::Null) };
-            let font = FontOutlineBrowse::read(&params.into()).map_err(|error| error.to_string())?;
-            let import = if let Some(hash) = font.collection_sha256() {
-                // The existing native collection chooser captures the chosen path and verifies its
-                // collection identity during import. The coverage must describe that same file.
-                import_picked_font(app, "", picked)?;
-                let collection = app.ui.font_import_collection.take().ok_or("Could not list the font collection's faces.")?;
-                if collection.params.get("collectionSha256").and_then(serde_json::Value::as_str) != Some(hash.as_str()) {
-                    return Err("The selected font collection changed. Choose it again.".into());
-                }
-                CoverageImport::NativeCollection(collection)
-            } else {
-                CoverageImport::NativeStandalone
-            };
-            (font, import)
-        }
-        _ => return Ok(serde_json::Value::Null),
-    };
-    app.ui.font_import_coverage = Some(PendingFontCoverage::new(font, import)?);
-    if let Some(ctx) = &app.ui_ctx {
-        ctx.request_repaint();
-    }
-    Ok(serde_json::Value::Null)
-}
-
-fn import_picked_font(app: &mut VectorcraftApp, characters: &str, picked: Picked) -> Result<serde_json::Value, String> {
-    let limit = vectorcraft_engine::font_export::MAX_FONT_IMPORT_BYTES;
-    if let Picked::Failed(error) = picked {
-        // The browser picker refuses a file over the read limit before reading it, with its own English sentence.
-        if error.starts_with(&format!("Choose a file no larger than {limit} bytes.")) {
-            return Err("Choose a font file of at most 32 MiB.".into());
-        }
-        return Err(error);
-    }
-    if let Picked::Contents(files) = &picked
-        && files.first().is_some_and(|(_, bytes)| bytes.len() > limit)
-    {
-        return Err("Choose a font file of at most 32 MiB.".into());
-    }
-    let Some(mut params) = file_asks::open_params(&picked) else { return Ok(serde_json::Value::Null) };
-    let may_be_collection = match &picked {
-        Picked::Contents(files) => files.first().is_some_and(|(_, bytes)| bytes.starts_with(b"ttcf")),
-        _ => true,
-    };
-    if may_be_collection {
-        let listed = app.run("document.fontCollectionFaces", serde_json::Value::Object(params.clone()))?;
-        if listed["collection"] == true {
-            let faces = serde_json::from_value(listed["faces"].clone()).map_err(|_| "Could not list the font collection's faces.")?;
-            let hash = listed["sha256"].as_str().ok_or("Could not read the font collection.")?;
-            params.insert("characters".into(), characters.into());
-            params.insert("collectionSha256".into(), hash.into());
-            // The picker belongs to the modeless Create Font window. If it closed, there is no
-            // longer a place to ask the user to choose a face.
-            if app.ui.font_studio.as_ref().is_some_and(|studio| studio.open) {
-                app.ui.font_import_collection = Some(PendingCollection {
-                    params: std::sync::Arc::new(params),
-                    faces,
-                    selected: None,
-                    scope: vectorcraft_engine::file_access::ScopeHandle::capture(),
-                    automated: app.automation_asked(),
-                });
-                if let Some(ctx) = &app.ui_ctx {
-                    ctx.request_repaint();
-                }
-            }
-            return Ok(serde_json::Value::Null);
-        }
-    }
-    params.insert("characters".into(), characters.into());
-    import_font_params(app, params)
-}
-
-fn import_font_params(app: &mut VectorcraftApp, params: serde_json::Map<String, serde_json::Value>) -> Result<serde_json::Value, String> {
-    let result = app.run("document.importFontOutlines", params.into())?;
-    if let Some(warning) = result["warning"].as_str() {
-        let warning = crate::i18n::tr(app.ui_language(), warning).to_owned();
-        app.status(warning);
-    }
-    Ok(result)
-}
-
-fn choose_collection_face(ui: &mut egui::Ui, pending: &mut PendingCollection, lang: crate::i18n::Lang) -> Option<bool> {
-    let tr = |text: &'static str| crate::i18n::tr(lang, text);
-    if let Some(characters) = pending.params.get("characters").and_then(serde_json::Value::as_str) {
-        Text::new(format!("{}: {characters}", tr("Characters to import"))).show(ui);
-    }
-    let mut entries = vec![Entry::new(None, tr("Choose a face").to_owned())];
-    entries.extend(pending.faces.iter().map(|face| {
-        let family = face.family.as_deref().unwrap_or_else(|| tr("Unknown family"));
-        let style = face.style.as_deref().unwrap_or_else(|| tr("Unknown style"));
-        let format = face.format.as_deref().unwrap_or_else(|| tr("Unsupported outlines"));
-        let label = format!("{} — {} ({}, {})", family, style, face.index + 1, format);
-        Entry::new(Some(face.index), label).enabled(face.format.is_some())
-    }));
-    let faces = Select::new(tr("Font collection face"), Bind::given(pending.selected), &entries);
-    if let Some(&choice) = fitted_select(ui, faces).show(ui).events.committed() {
-        pending.selected = choice;
-    }
-    ui.horizontal_wrapped(|ui| {
-        if Button::new(tr("Import selected face")).enabled(pending.selected.is_some()).show(ui).clicked() {
-            Some(true)
-        } else if Button::new(tr("Cancel")).show(ui).clicked() {
-            Some(false)
-        } else {
-            None
-        }
-    })
-    .inner
-}
-
-fn choose_font_characters(ui: &mut egui::Ui, pending: &mut PendingFontCoverage, lang: crate::i18n::Lang) -> Option<bool> {
-    let tr = |text: &'static str| crate::i18n::tr(lang, text);
-    Text::new(pending.font.name().to_owned()).show(ui);
-    if let Some(faces) = pending.font.faces() {
-        let mut entries = vec![Entry::new(None, tr("Choose a face").to_owned())];
-        entries.extend(faces.iter().map(|face| {
-            let family = face.family.as_deref().unwrap_or_else(|| tr("Unknown family"));
-            let style = face.style.as_deref().unwrap_or_else(|| tr("Unknown style"));
-            let format = face.sfnt_format.map(|format| format.extension()).unwrap_or_else(|| tr("Unsupported outlines"));
-            Entry::new(Some(face.index), format!("{family} — {style} ({}, {format})", face.index + 1)).enabled(face.sfnt_format.is_some())
-        }));
-        let faces = Select::new(tr("Font collection face"), Bind::given(pending.face), &entries);
-        if let Some(&face) = fitted_select(ui, faces).show(ui).events.committed()
-            && face != pending.face
-        {
-            pending.select_face(face);
-        }
-    }
-    if let Some(error) = &pending.error {
-        show_error(ui, lang, error);
-    }
-    show_coverage_page(ui, pending, lang);
-    let import_label = if matches!(&pending.import, CoverageImport::NativeStandalone) {
-        Text::new(tr("The selected characters will be entered for outline import. Choose the font file again to import them.")).show(ui);
-        tr("Choose font for import")
-    } else {
-        tr("Import selected characters")
-    };
-    ui.horizontal_wrapped(|ui| {
-        if Button::new(import_label).enabled(pending.face.is_some() && !pending.chosen.is_empty()).show(ui).clicked() {
-            Some(true)
-        } else if Button::new(tr("Cancel")).show(ui).clicked() {
-            Some(false)
-        } else {
-            None
-        }
-    })
-    .inner
 }
 
 /// A section of the dialog over `body` that starts closed.
@@ -1791,134 +1541,6 @@ fn captioned_slider<N: egui::emath::Numeric>(ui: &mut egui::Ui, value: &mut N, r
         .show(ui);
     *value = N::from_f64(number.round());
     *value != before
-}
-
-fn show_coverage_page(ui: &mut egui::Ui, pending: &mut PendingFontCoverage, lang: crate::i18n::Lang) {
-    const PAGE: usize = 24;
-    let tr = |text: &'static str| crate::i18n::tr(lang, text);
-    let Some(coverage) = &pending.coverage else { return };
-    if coverage.partial {
-        Text::new(tr("This font's nominal character coverage is incomplete.")).show(ui);
-    }
-    Text::new(format!("{} {}", coverage.characters.len(), tr("mapped characters"))).show(ui);
-    Text::new(tr("Mapped characters. Visible outlines are checked when importing.")).show(ui);
-    let previous = pending.find.clone();
-    TextField::new(tr("Find character or U+ code point"), Bind::bound(&mut pending.find)).limit(Some(32)).show(ui);
-    if pending.find != previous {
-        pending.find_characters();
-    }
-    let count = pending.characters().len();
-    let pages = count.div_ceil(PAGE).max(1);
-    pending.page = pending.page.min(pages - 1);
-    ui.horizontal_wrapped(|ui| {
-        if Button::new(tr("Previous")).enabled(pending.page > 0).show(ui).clicked() {
-            pending.page -= 1;
-        }
-        Text::new(format!("{} / {pages}", pending.page + 1)).show(ui);
-        if Button::new(tr("Next")).enabled(pending.page + 1 < pages).show(ui).clicked() {
-            pending.page += 1;
-        }
-    });
-    let start = pending.page * PAGE;
-    let page = pending.characters()[start..(start + PAGE).min(count)].to_vec();
-    egui::Grid::new("font-file-coverage").num_columns(2).show(ui, |ui| {
-        for (i, ch) in page.into_iter().enumerate() {
-            let allowed = !ch.is_whitespace() && !ch.is_control() && !matches!(ch, '\u{fffe}' | '\u{ffff}');
-            let selected = pending.chosen.contains(&ch);
-            let label = if allowed { format!("U+{:04X}  {ch}", u32::from(ch)) } else { format!("U+{:04X}", u32::from(ch)) };
-            if let Some(next) = Checkbox::new(Bind::given(selected))
-                .label(label)
-                .id_salt(u32::from(ch))
-                .enabled(allowed && (selected || pending.chosen.len() < 256))
-                .show(ui)
-                .value()
-                .copied()
-            {
-                if next && !selected {
-                    pending.chosen.push(ch);
-                    pending.error = None;
-                } else if !next && selected {
-                    pending.chosen.retain(|chosen| *chosen != ch);
-                    pending.error = None;
-                }
-            }
-            if i % 2 == 1 {
-                ui.end_row();
-            }
-        }
-    });
-    ui.horizontal_wrapped(|ui| {
-        Text::new(format!("{} / 256 {}", pending.chosen.len(), tr("selected"))).show(ui);
-        if Button::new(tr("Clear selection")).enabled(!pending.chosen.is_empty()).show(ui).clicked() {
-            pending.chosen.clear();
-            pending.error = None;
-        }
-    });
-    if !pending.chosen.is_empty() {
-        Text::new(pending.chosen.iter().collect::<String>()).show(ui);
-    }
-}
-
-fn apply_coverage_action(app: &mut VectorcraftApp, studio: &mut Studio, ctx: &egui::Context, action: Option<bool>, open: bool) {
-    let Some(import) = action else { return };
-    let Some(mut pending) = app.ui.font_import_coverage.take() else { return };
-    if import && open {
-        clear_panel_error(app);
-        let result = if app.session.tool_editing() {
-            Err("Finish the current tool edit before working with the font.".into())
-        } else if let Some(face) = pending.face {
-            let characters: String = pending.chosen.iter().collect();
-            match &pending.import {
-                CoverageImport::Inline => import_font_params(app, pending.font.import_params(face, &characters)),
-                CoverageImport::NativeCollection(collection) => {
-                    let mut collection = collection.clone();
-                    collection.selected = Some(face);
-                    std::sync::Arc::make_mut(&mut collection.params).insert("characters".into(), characters.into());
-                    finish_collection_import(app, collection)
-                }
-                CoverageImport::NativeStandalone => {
-                    studio.import_characters = characters;
-                    studio.perform_action(app, "import");
-                    Ok(serde_json::Value::Null)
-                }
-            }
-        } else {
-            Err("Choose a face from the font collection.".into())
-        };
-        if let Err(error) = result {
-            pending.error = Some(error);
-            app.ui.font_import_coverage = Some(pending);
-        }
-    }
-    ctx.request_repaint();
-}
-
-fn apply_collection_action(app: &mut VectorcraftApp, ctx: &egui::Context, action: Option<bool>, open: bool) {
-    if let Some(import) = action {
-        if let Some(pending) = app.ui.font_import_collection.take()
-            && import
-            && open
-        {
-            clear_panel_error(app);
-            let error = finish_collection_import(app, pending).err();
-            set_import_error(app, error);
-        }
-        ctx.request_repaint();
-    }
-}
-
-fn finish_collection_import(app: &mut VectorcraftApp, pending: PendingCollection) -> Result<serde_json::Value, String> {
-    if app.session.tool_editing() {
-        return Err("Finish the current tool edit before working with the font.".into());
-    }
-    let chosen = pending
-        .selected
-        .filter(|index| pending.faces.iter().any(|face| face.index == *index && face.format.is_some()))
-        .ok_or("Choose a supported face from the font collection.")?;
-    let mut params = std::sync::Arc::unwrap_or_clone(pending.params);
-    params.insert("faceIndex".into(), chosen.into());
-    let automated = pending.automated || app.automation_asked();
-    pending.scope.within_current().run(|| file_asks::as_automated(app, automated, |app| import_font_params(app, params)))
 }
 
 fn show_error(ui: &mut egui::Ui, lang: crate::i18n::Lang, error: &str) -> egui::Response {
@@ -2348,7 +1970,9 @@ fn kerning_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::Doc
         }
         let Some((left, right)) = studio.pair else { return };
         let index = pairs.iter().position(|&(a, b, _)| a == left && b == right);
-        let mut delta = index.map_or(0, |i| pairs[i].2);
+        // A pair without an adjustment of its own has that of its classes.
+        let by_class = || studio.features.kerning_classes.adjustment(left, right);
+        let mut delta = index.map(|i| pairs[i].2).or_else(by_class).unwrap_or(0);
         // Each pair has a field of its own, so a number being typed is not carried to another pair.
         let edited = ui.push_id((left, right), |ui| captioned_number(ui, tr("Kerning adjustment in font units"), &mut delta, i16::MIN..=i16::MAX));
         if edited.inner {
@@ -2367,8 +1991,8 @@ fn kerning_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::Doc
 /// Drops the import choices of a closed Create Font, and stops its kerning runs and the updates of its installed font.
 fn window_closed(app: &mut VectorcraftApp) {
     app.ui.font_import_pick = None;
-    app.ui.font_import_collection = None;
-    app.ui.font_import_coverage = None;
+    app.ui.font_import = None;
+    app.ui.font_studio_view.auto_kern.clear();
     for studio in app.ui.font_studio.iter_mut().chain(app.ui.font_drafts.values_mut()) {
         studio.auto_kern.cancel();
     }
@@ -2376,13 +2000,15 @@ fn window_closed(app: &mut VectorcraftApp) {
     install::window_closed(app);
 }
 
-/// Drops the drafts and export warnings of closed documents, and stops their kerning runs.
+/// Drops the drafts, export warnings and requested kerning runs of closed documents, and stops the kerning runs and
+/// automatic font updates of the drafts.
 fn forget_closed_documents(app: &mut VectorcraftApp) {
+    app.ui.font_studio_view.auto_kern.retain(|uid| app.session.documents().iter().any(|doc| doc.uid == *uid));
     if !app.ui.font_drafts.is_empty() {
         app.ui.font_drafts.retain(|uid, studio| {
             let open = app.session.documents().iter().any(|doc| doc.uid == *uid);
             if !open {
-                studio.auto_kern.cancel();
+                studio.document_closed();
             }
             open
         });
@@ -2392,17 +2018,26 @@ fn forget_closed_documents(app: &mut VectorcraftApp) {
     }
 }
 
+/// The settings that Create Font shows for the drawing `st`, to place its metric guides. `None` while the window is
+/// closed or shows another drawing, or when it has not read the drawing's settings since they were last saved: the saved
+/// ones count then.
+pub(crate) fn guide_settings<'a>(state: &'a crate::state::UiState, st: &vectorcraft_engine::DocState) -> Option<GuideSettings<'a>> {
+    let studio = state.font_studio.as_ref().filter(|studio| studio.open && studio.uid == Some(st.uid))?;
+    (studio.saved.as_ref() == st.doc.unknown.get(KEY)).then(|| GuideSettings {
+        sequence: studio.sequence.as_str().into(),
+        baseline: studio.baseline.unwrap_or(800),
+        metrics: studio.features.font_metrics,
+    })
+}
+
 /// Shows Create Font as a modeless dialog layer of the window, so the pointer and the wheel over it stay in it.
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     forget_closed_documents(app);
     if !app.ui.font_studio.as_ref().is_some_and(|s| s.open) {
         window_closed(app);
-        app.ui.font_studio_view.follow_import(false);
         return;
     }
-    let choosing = app.ui.font_import_collection.is_some() || app.ui.font_import_coverage.is_some();
-    app.ui.font_studio_view.follow_import(choosing);
     let Some(mut s) = app.ui.font_studio.take() else { return };
     let st = app.session.active();
     let uid = st.map(|st| st.uid);
@@ -2413,6 +2048,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             s.drop_preview();
             s.live.leave();
             app.ui.font_drafts.insert(uid, s);
+        } else {
+            s.document_closed();
         }
         s = uid.and_then(|uid| app.ui.font_drafts.remove(&uid)).unwrap_or_default();
     }
@@ -2448,6 +2085,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         }
         s.uid = uid;
         s.saved = saved.cloned();
+        // The canvas is drawn before this window, with the metric guides of the settings it had until now.
+        ctx.request_repaint();
     }
     if let Some(st) = st
         && s.revision != st.revision
@@ -2493,6 +2132,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         None => dialog,
     };
     let manual_preview = app.jobs().runs_inline();
+    let picks_folders = file_asks::can(app, PickKind::Folder);
     #[cfg(not(target_arch = "wasm32"))]
     let install = install::shown(&mut s, app);
     let mut contents = window::Contents {
@@ -2503,6 +2143,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         active_board,
         lang,
         manual_preview,
+        picks_folders,
         #[cfg(not(target_arch = "wasm32"))]
         install,
         revealed: false,
@@ -2511,8 +2152,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     // The settings scroll inside the dialog, so a control that takes the focus scrolls into view.
     let mut measured_width = width;
     let mut measured_rect = fit_rect;
-    let mut dropped_art = None;
+    let (mut dropped_art, mut dropped_fonts) = (None, None);
     dialog.show(ui, |ui, _| {
+        dropped_fonts = dropped_fonts.take().or_else(|| import_fonts::dropped(ui));
         dropped_art = dropped_art.take().or_else(|| add_art::dropped(ui, st.map(|st| (st.uid, st.reverts))?));
         let body_width = ui.max_rect().width();
         // The tabs and the open settings can take less than the contents need for their wide layout.
@@ -2545,7 +2187,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     });
     #[cfg(not(target_arch = "wasm32"))]
     let asked_install = contents.asked.install;
-    let window::Asked { preview, action, collection, coverage, mut jump, add, assign, add_art, .. } = contents.asked;
+    let window::Asked { preview, action, import, mut jump, add, assign, add_art, .. } = contents.asked;
     if measured_width != width {
         s.min_dialog_width = measured_width;
         ctx.request_repaint();
@@ -2613,13 +2255,16 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     if open {
         auto_kern::save_result(&mut s, app, &ctx);
     }
-    let kern_asked = std::mem::take(&mut app.ui.font_studio_view.auto_kern) && uid.is_some() && open;
-    if let Some(ext) = action.or(kern_asked.then_some("auto-kern")) {
+    // One action runs in a frame, so a run that the command asked for waits for the next frame after another action.
+    let mut kern_asked = || open && uid.is_some_and(|uid| app.ui.font_studio_view.auto_kern.remove(&uid));
+    if let Some(ext) = action.or_else(|| kern_asked().then_some("auto-kern")) {
         s.perform_action(app, ext);
     }
-    apply_collection_action(app, &ctx, collection, open);
-    apply_coverage_action(app, &mut s, &ctx, coverage, open);
+    if let Some(files) = dropped_fonts {
+        import_fonts::add_dropped(app, files);
+    }
     if open {
+        import_fonts::apply(app, import, &ctx);
         live_preview::update(&mut s, app, &ctx, preview);
         letter_grid::update(&mut s, app, &ctx, preview);
         #[cfg(not(target_arch = "wasm32"))]
@@ -3031,6 +2676,50 @@ mod tests {
                 picker.cancel();
                 file_asks::poll(&mut app);
                 assert!(app.ui.font_import_error.is_none(), "browser={browser}: canceling {action} stays silent");
+            }
+        }
+        Ok(())
+    }
+
+    /// A file that only the writer finds at the name picked for a feature file or a font is kept until the
+    /// replace question's OK. OK returns to the original drawing, and the panel reports a change that prevents export.
+    #[test]
+    fn an_export_asks_about_a_file_that_only_its_writer_finds() -> Result<(), String> {
+        use crate::tests::picks::{answer_replace, replace_asked, scripted};
+
+        for (action, name) in [("fea-export", "rules.fea"), ("ttf", "Poster.ttf")] {
+            for (proceed, changed, switch) in [(false, false, false), (true, false, false), (true, true, false), (true, false, true)] {
+                let dir = vectorcraft_testkit::TempDir::new("font-export-writer");
+                let path = dir.join(name);
+                std::fs::write(&path, b"another program's file").unwrap();
+                let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+                let mut studio = family_drawing(&mut app, "regular")?;
+                studio.pairs = "AA -20".into();
+                let picker = scripted(&mut app);
+                // The file is not there yet when the save panel's answer is checked.
+                app.services.exists = Some(std::sync::Arc::new(|_: &str| false));
+                app.ui.font_studio = Some(Studio { open: true, ..Default::default() });
+                studio.perform_action(&mut app, action);
+                assert!(studio.error.is_empty(), "{action}: {}", studio.error);
+                picker.answer_saved(&path.to_string_lossy(), None);
+                file_asks::poll(&mut app);
+                assert_eq!(replace_asked(&app).as_deref(), Some(name), "{}", app.ui.status);
+                assert!(app.ui.font_import_error.is_none(), "{action}: the question is not an error");
+                if changed {
+                    app.session.active_mut().unwrap().revision += 1;
+                }
+                let original = app.session.active_index();
+                if switch {
+                    app.session.add_document(Document::new(100., 100.), None);
+                    assert_ne!(app.session.active_index(), original);
+                }
+                answer_replace(&mut app, proceed);
+                if switch {
+                    assert_eq!(app.session.active_index(), original);
+                }
+                let kept = std::fs::read(&path).unwrap() == b"another program's file";
+                assert_eq!(kept, !proceed || changed, "{action}: {}", app.ui.status);
+                assert_eq!(app.ui.font_import_error.is_some(), changed, "{action}");
             }
         }
         Ok(())
@@ -3501,6 +3190,52 @@ mod tests {
         picker.fail("Could not save Poster.ttc");
         file_asks::poll(&mut app);
         assert_eq!(app.ui.font_import_error.as_deref(), Some("Could not save Poster.ttc"));
+        Ok(())
+    }
+
+    /// A file that only the writer finds at the collection's name is kept until the replace question's OK. OK writes the
+    /// collection whichever drawing is active, and refuses when a member changed meanwhile.
+    #[test]
+    fn a_family_collection_asks_about_a_file_that_only_its_writer_finds() -> Result<(), String> {
+        use crate::tests::picks::{answer_replace, replace_asked, scripted};
+
+        for ext in ["ttc", "otc"] {
+            for (proceed, changed) in [(false, false), (true, false), (true, true)] {
+                let dir = vectorcraft_testkit::TempDir::new("font-collection-writer");
+                let name = format!("Poster.{ext}");
+                let path = dir.join(&name);
+                std::fs::write(&path, b"another program's file").unwrap();
+                let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+                family_drawing(&mut app, "bold")?;
+                let mut studio = family_drawing(&mut app, "regular")?;
+                let picker = scripted(&mut app);
+                // The file is not there yet when the save panel's answer is checked.
+                app.services.exists = Some(std::sync::Arc::new(|_: &str| false));
+                app.ui.font_studio = Some(Studio { open: true, ..Default::default() });
+                studio.perform_action(&mut app, ext);
+                assert!(studio.error.is_empty(), "{ext}: {}", studio.error);
+                picker.answer_saved(&path.to_string_lossy(), None);
+                file_asks::poll(&mut app);
+                assert_eq!(replace_asked(&app).as_deref(), Some(name.as_str()), "{}", app.ui.status);
+                assert!(app.ui.font_import_error.is_none(), "{ext}: the question is not an error");
+                assert_eq!(std::fs::read(&path).unwrap(), b"another program's file", "{ext}: kept while the question is open");
+                if changed {
+                    app.session.active_mut().unwrap().revision += 1;
+                }
+                app.session.add_document(Document::new(100., 100.), None);
+                let active = app.session.active_index();
+                answer_replace(&mut app, proceed);
+                assert_eq!(app.session.active_index(), active, "{ext}: the collection does not activate a drawing");
+                let data = std::fs::read(&path).unwrap();
+                if proceed && !changed {
+                    assert_eq!(face_count(&data), Some(2), "{ext}: {}", app.ui.status);
+                } else {
+                    assert_eq!(data, b"another program's file", "{ext}");
+                }
+                let error = changed.then_some("The drawings changed. Export the family collection again.");
+                assert_eq!(app.ui.font_import_error.as_deref(), error, "{ext}");
+            }
+        }
         Ok(())
     }
 
@@ -4451,7 +4186,7 @@ mod tests {
     }
 
     #[test]
-    fn outline_import_announces_picker_and_command_failures_with_status_hidden() {
+    fn outline_import_announces_picker_failures_with_status_hidden() {
         use crate::tests::{panel_harness::Panel, picks};
         use craft::host::ScriptedFiles;
         use craft::ui::contract::Role;
@@ -4461,22 +4196,14 @@ mod tests {
         crate::i18n::set_current(crate::i18n::Lang::EN);
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
         app.ui.status_bar = false;
-        app.services.read = Some(Box::new(|_| Err("Test font path could not be read.".into())));
         let picker = Arc::new(ScriptedFiles::held().in_browser());
         picks::install_window_files(&mut app, Arc::clone(&picker));
         app.run("type.createFont", json!({})).unwrap();
         let mut panel = Panel::showing(app, show);
         panel.room(egui::vec2(800., 800.));
-        open_section(&mut panel, "Import font outlines");
-        panel.type_into("Characters to import", "A");
-        let choose = "Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC";
+        let choose = "Import Fonts…";
         panel.focus(choose);
-        for picked in [
-            Picked::Failed("Test font read failed.".into()),
-            Picked::Contents(vec![("invalid.ttf".into(), b"invalid".to_vec())]),
-            Picked::Paths(vec!["unreadable.ttf".into()]),
-            Picked::Unavailable("Test picker unavailable.".into()),
-        ] {
+        for picked in [Picked::Failed("Test font read failed.".into()), Picked::Unavailable("Test picker unavailable.".into())] {
             panel.key(egui::Key::Enter, egui::Modifiers::NONE);
             picker.answer(picked);
             file_asks::poll(&mut panel.app());
@@ -4572,11 +4299,9 @@ mod tests {
         app.run("type.createFont", json!({})).unwrap();
         let mut panel = Panel::showing(app, show);
         panel.room(egui::vec2(800., 800.));
-        open_section(&mut panel, "Import font outlines");
-        panel.type_into("Characters to import", "A");
         let limit = vectorcraft_engine::font_export::MAX_FONT_IMPORT_BYTES;
 
-        panel.click("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC");
+        panel.click("Import Fonts…");
         assert_eq!(files.limits(), [Some(limit)]);
         picker.answer(Picked::Failed(format!("Choose a file no larger than {limit} bytes. large.ttf exceeds this limit.")));
         file_asks::poll(&mut panel.app());
@@ -4584,7 +4309,7 @@ mod tests {
         assert_eq!(panel.app().ui.font_import_error.as_deref(), Some("Choose a font file of at most 32 MiB."));
         assert!(panel.app().session.documents().is_empty());
 
-        panel.click("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC");
+        panel.click("Import Fonts…");
         assert_eq!(files.limits(), [Some(limit), Some(limit)]);
         picker.answer(Picked::Cancelled);
         file_asks::poll(&mut panel.app());
@@ -4592,128 +4317,15 @@ mod tests {
         assert!(panel.app().session.documents().is_empty());
     }
 
-    #[test]
-    fn outline_import_works_from_an_empty_session_and_outlives_the_active_drawing() {
-        use crate::tests::{panel_harness::Panel, picks};
-        use craft::ui::contract::Role;
-        use serde_json::json;
-
-        crate::i18n::set_current(crate::i18n::Lang::EN);
-        let mut glyph = Document::new(300., 500.);
-        glyph.artboards[0].name = "A".into();
-        let layer = glyph.layers[0].id;
-        let path = shapes::rectangle(Rect::new(20., 50., 260., 420.));
-        let node = Node::path(glyph.alloc_id(), path, Appearance::default_art());
-        glyph.insert(Some(layer), 0, node).unwrap();
-        let font = export(&collect(&glyph, "", 800).unwrap(), "Outline Import Test", "", "ttf").unwrap();
-
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        let picker = picks::scripted_browser(&mut app);
-        app.run("type.createFont", json!({})).unwrap();
-        let mut panel = Panel::showing(app, show);
-        panel.room(egui::vec2(800., 800.));
-        assert!(!panel.shows("More font actions"));
-        open_section(&mut panel, "Import font outlines");
-        assert!(panel.shows_role("Characters to import", Role::TEXT_INPUT));
-        panel.focus("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC");
-        assert!(panel.focused("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC"));
-        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
-        assert!(picker.requests().is_empty());
-        assert!(panel.shows_role("Enter 1 to 256 characters to import.", Role::ALERT));
-
-        panel.type_into("Characters to import", "A");
-        panel.click("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC");
-        assert_eq!(picker.requests()[0].filters[0].extensions, ["ttf", "otf", "woff", "woff2", "ttc", "otc"]);
-        picker.cancel();
-        file_asks::poll(&mut panel.app());
-        assert!(panel.app().session.documents().is_empty());
-        panel.click("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC");
-        picker.fail("Test font read failed.");
-        file_asks::poll(&mut panel.app());
-        assert!(panel.app().ui.status.contains("Test font read failed."));
-        assert!(panel.app().session.documents().is_empty());
-
-        panel.click("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC");
-        picker.answer_contents(&[("proof.ttf", &font)]);
-        file_asks::poll(&mut panel.app());
-        panel.frame();
-        assert_eq!(panel.app().session.active().unwrap().doc.artboards[0].name, "U+0041");
-        assert!(panel.shows("Family and characters"));
-
-        // With a drawing, the import is below the letter grid, where the settings scroll: each control takes the focus,
-        // which scrolls it into view, before the pointer uses it.
-        panel.focus_role("Import font outlines", Role::BUTTON);
-        settle_preview(&mut panel);
-        open_section(&mut panel, "Import font outlines");
-        panel.focus_role("Characters to import", Role::TEXT_INPUT);
-        settle_preview(&mut panel);
-        panel.type_into("Characters to import", "A");
-        panel.focus("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC");
-        settle_preview(&mut panel);
-        panel.click("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC");
-        assert!(panel.app().session.close_document(0));
-        panel.frame();
-        assert!(panel.shows("Import font outlines"));
-        assert!(!panel.shows("Family and characters"));
-        picker.answer_contents(&[("proof.ttf", &font)]);
-        file_asks::poll(&mut panel.app());
-        panel.frame();
-        assert_eq!(panel.app().session.active().unwrap().doc.artboards[0].name, "U+0041");
-    }
-
-    #[test]
-    fn collection_import_waits_for_a_face_choice_and_can_be_cancelled() -> Result<(), String> {
-        use crate::tests::{panel_harness::Panel, picks};
-        use craft::ui::contract::Role;
-        use serde_json::json;
-
-        crate::i18n::set_current(crate::i18n::Lang::EN);
+    /// The Regular and the Bold of a family with the character A, in one collection file.
+    pub(super) fn collection_fixture() -> Result<Vec<u8>, String> {
         let mut source = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
         family_drawing(&mut source, "regular")?;
         family_drawing(&mut source, "bold")?;
-        let data = export_collection(&source.session, "ttc", None)?.bytes;
-
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        let picker = picks::scripted_browser(&mut app);
-        app.run("type.createFont", json!({}))?;
-        let mut panel = Panel::showing(app, show);
-        panel.room(egui::vec2(800., 800.));
-        open_section(&mut panel, "Import font outlines");
-        panel.type_into("Characters to import", "A");
-        let choose = "Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC";
-        for cancel in [true, false] {
-            panel.click(choose);
-            picker.answer_contents(&[("Poster.ttc", &data)]);
-            file_asks::poll(&mut panel.app());
-            panel.frame();
-            assert!(panel.app().session.documents().is_empty());
-            assert!(!panel.enabled("Import selected face"));
-            let app = panel.app();
-            let pending = app.ui.font_import_collection.as_ref().ok_or("Missing face picker")?;
-            assert_eq!(
-                pending.faces.iter().map(|face| (face.index, face.style.as_deref())).collect::<Vec<_>>(),
-                [(0, Some("Regular")), (1, Some("Bold"))]
-            );
-            drop(app);
-            if cancel {
-                panel.click("Cancel");
-                assert!(panel.app().ui.font_import_collection.is_none());
-                assert!(panel.app().session.documents().is_empty());
-            } else {
-                panel.click_role("Font collection face", Role::COMBO_BOX);
-                panel.click("Poster — Bold (2, ttf)");
-                panel.frame();
-                assert_eq!(panel.app().ui.font_import_collection.as_ref().and_then(|pending| pending.selected), Some(1));
-                assert!(panel.enabled("Import selected face"));
-                panel.click("Import selected face");
-                assert!(panel.app().ui.font_import_collection.is_none());
-                assert_eq!(panel.app().session.documents().len(), 1);
-                assert_eq!(panel.app().session.active().ok_or("Missing imported drawing")?.doc.artboards[0].name, "U+0041");
-            }
-        }
-        Ok(())
+        Ok(export_collection(&source.session, "ttc", None)?.bytes)
     }
 
+    /// A font of the family Browse Test that draws a box for each of `characters`.
     pub(super) fn coverage_fixture(characters: &str) -> Result<Vec<u8>, String> {
         let mut doc = Document::new(300., 500.);
         let layer = doc.layers[0].id;
@@ -4735,293 +4347,23 @@ mod tests {
         export(&collect(&doc, "", 800)?, "Browse Test", "", "ttf")
     }
 
-    #[test]
-    fn browsing_font_characters_creates_only_the_chosen_outline_artboards() -> Result<(), String> {
-        use crate::tests::{panel_harness::Panel, picks};
-        use craft::ui::contract::Role;
-        use serde_json::json;
-
-        let font = coverage_fixture("AB")?;
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        let picker = picks::scripted_browser(&mut app);
-        app.run("type.createFont", json!({}))?;
-        let mut panel = Panel::showing(app, show);
-        panel.room(egui::vec2(800., 800.));
-        panel.click("Import from a Font…");
-        picker.answer_contents(&[("Browse.ttf", &font)]);
-        file_asks::poll(&mut panel.app());
-        panel.frame();
-        assert!(panel.app().session.documents().is_empty());
-        assert!(!panel.enabled("Import selected characters"));
-        panel.type_into("Find character or U+ code point", "U+0042");
-        panel.frame();
-        assert!(!panel.shows("U+0041  A"));
-        panel.click_role("U+0042  B", Role::CHECK_BOX);
-        assert!(panel.enabled("Import selected characters"));
-        panel.click_role("Find character or U+ code point", Role::TEXT_INPUT);
-        panel.key(egui::Key::A, egui::Modifiers::COMMAND);
-        panel.key(egui::Key::Backspace, egui::Modifiers::NONE);
-        panel.frame();
-        panel.click_role("U+0041  A", Role::CHECK_BOX);
-        assert_eq!(panel.app().ui.font_import_coverage.as_ref().ok_or("Missing font browser")?.chosen, ['B', 'A']);
-        assert!(panel.app().session.documents().is_empty());
-        panel.click("Import selected characters");
-        assert!(panel.app().ui.font_import_coverage.is_none());
-        let app = panel.app();
-        let doc = &app.session.active().ok_or("Missing imported drawing")?.doc;
-        assert_eq!(doc.artboards.iter().map(|board| board.name.as_str()).collect::<Vec<_>>(), ["U+0042", "U+0041"]);
-        Ok(())
-    }
-
-    #[test]
-    fn browsing_a_font_collection_requires_a_face_and_cancel_creates_no_drawing() -> Result<(), String> {
-        use crate::tests::{panel_harness::Panel, picks};
-        use craft::ui::contract::Role;
-        use serde_json::json;
-
-        let mut source = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        family_drawing(&mut source, "regular")?;
-        family_drawing(&mut source, "bold")?;
-        let data = export_collection(&source.session, "ttc", None)?.bytes;
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        let picker = picks::scripted_browser(&mut app);
-        app.run("type.createFont", json!({}))?;
-        let mut panel = Panel::showing(app, show);
-        panel.room(egui::vec2(800., 800.));
-        for cancel in [true, false] {
-            panel.click("Import from a Font…");
-            picker.answer_contents(&[("Poster.ttc", &data)]);
-            file_asks::poll(&mut panel.app());
-            panel.frame();
-            assert!(!panel.enabled("Import selected characters"));
-            assert!(panel.app().session.documents().is_empty());
-            panel.click_role("Font collection face", Role::COMBO_BOX);
-            panel.click("Poster — Bold (2, ttf)");
-            panel.frame();
-            assert_eq!(panel.app().ui.font_import_coverage.as_ref().and_then(|pending| pending.face), Some(1));
-            panel.click_role("U+0041  A", Role::CHECK_BOX);
-            if cancel {
-                panel.click("Cancel");
-                assert!(panel.app().session.documents().is_empty());
-            } else {
-                panel.click("Import selected characters");
-                assert_eq!(panel.app().session.active().ok_or("Missing imported face")?.doc.artboards[0].name, "U+0041");
-            }
-            assert!(panel.app().ui.font_import_coverage.is_none());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn browsing_a_native_standalone_font_asks_again_before_importing_the_selected_characters() -> Result<(), String> {
-        use crate::tests::{panel_harness::Panel, picks};
-        use craft::ui::contract::Role;
-        use serde_json::json;
-
-        let font = coverage_fixture("A")?;
-        let folder = crate::tests_folder::Folder::new("font-browse-standalone");
-        let path = folder.join("Browse.ttf");
-        std::fs::write(&path, font).map_err(|error| error.to_string())?;
-        let path = path.to_str().ok_or("Expected a Unicode test path")?;
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|error| error.to_string())));
-        let picker = picks::scripted(&mut app);
-        app.run("type.createFont", json!({}))?;
-        let mut panel = Panel::showing(app, show);
-        panel.room(egui::vec2(800., 800.));
-        panel.click("Import from a Font…");
-        picker.answer(&[path]);
-        file_asks::poll(&mut panel.app());
-        panel.frame();
-        panel.click_role("U+0041  A", Role::CHECK_BOX);
-        panel.click("Choose font for import");
-        assert_eq!(picker.requests().len(), 2);
-        assert!(panel.app().session.documents().is_empty());
-        assert_eq!(panel.app().ui.font_studio.as_ref().map(|studio| studio.import_characters.clone()).as_deref(), Some("A"));
-        picker.answer(&[path]);
-        file_asks::poll(&mut panel.app());
-        panel.frame();
-        let app = panel.app();
-        let imported = app.session.active().ok_or("Missing imported font")?;
-        assert_eq!(imported.doc.artboards[0].name, "U+0041");
-        assert_eq!(imported.imported_from.as_deref(), Some(path));
-        Ok(())
-    }
-
-    #[test]
-    fn browsing_a_native_collection_uses_the_existing_verified_face_import() -> Result<(), String> {
-        use crate::tests::{panel_harness::Panel, picks};
-        use craft::ui::contract::Role;
-        use serde_json::json;
-
-        let mut source = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        family_drawing(&mut source, "regular")?;
-        family_drawing(&mut source, "bold")?;
-        let data = export_collection(&source.session, "ttc", None)?.bytes;
-        let folder = crate::tests_folder::Folder::new("font-browse-collection");
-        let path = folder.join("Poster.ttc");
-        std::fs::write(&path, &data).map_err(|error| error.to_string())?;
-        let path = path.to_str().ok_or("Expected a Unicode test path")?;
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|error| error.to_string())));
-        let picker = picks::scripted(&mut app);
-        app.run("type.createFont", json!({}))?;
-        let mut panel = Panel::showing(app, show);
-        panel.room(egui::vec2(800., 800.));
-        panel.click("Import from a Font…");
-        picker.answer(&[path]);
-        file_asks::poll(&mut panel.app());
-        panel.frame();
-        panel.click_role("Font collection face", Role::COMBO_BOX);
-        panel.click("Poster — Bold (2, ttf)");
-        panel.frame();
-        panel.click_role("U+0041  A", Role::CHECK_BOX);
-        std::fs::write(path, b"changed").map_err(|error| error.to_string())?;
-        panel.click("Import selected characters");
-        assert!(panel.app().session.documents().is_empty());
-        assert!(
-            panel
-                .app()
-                .ui
-                .font_import_coverage
-                .as_ref()
-                .and_then(|pending| pending.error.as_deref())
-                .is_some_and(|error| error.contains("collection changed"))
-        );
-        std::fs::write(path, data).map_err(|error| error.to_string())?;
-        panel.click("Import selected characters");
-        let app = panel.app();
-        let imported = app.session.active().ok_or("Missing imported font")?;
-        assert_eq!(imported.doc.artboards[0].name, "U+0041");
-        assert_eq!(imported.imported_from.as_deref(), Some(path));
-        assert!(app.ui.font_import_coverage.is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn collection_selection_outcome_clears_an_earlier_export_name() -> Result<(), String> {
-        use crate::tests::{panel_harness::Panel, picks};
-        use serde_json::json;
-
-        let mut source = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        family_drawing(&mut source, "regular")?;
-        family_drawing(&mut source, "bold")?;
-        let data = export_collection(&source.session, "ttc", None)?.bytes;
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        let picker = picks::scripted_browser(&mut app);
-        app.run("type.createFont", json!({}))?;
-        let mut panel = Panel::showing(app, show);
-        panel.room(egui::vec2(800., 800.));
-        open_section(&mut panel, "Import font outlines");
-        panel.type_into("Characters to import", "A");
-        for chosen in [None, Some(1)] {
-            panel.click("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC");
-            picker.answer_contents(&[("Poster.ttc", &data)]);
-            file_asks::poll(&mut panel.app());
-            let mut app = panel.app();
-            app.ui.font_import_collection.as_mut().ok_or("Missing collection picker")?.selected = chosen;
-            app.ui.font_import_error = Some("Previous failure".into());
-            app.ui.font_import_error_export = Some("PDF specimen");
-            app.ui.scroll_to_font_import_error = true;
-            apply_collection_action(&mut app, &egui::Context::default(), Some(true), true);
-            assert_eq!(app.ui.font_import_error_export, None);
-            assert_eq!(app.ui.scroll_to_font_import_error, chosen.is_none(), "only a new error scrolls into view");
-            assert!(app.ui.font_import_collection.is_none());
-            if chosen.is_none() {
-                let error = app.ui.font_import_error.as_deref().ok_or("Missing collection selection error")?;
-                assert_eq!(error, "Choose a supported face from the font collection.");
-                assert_eq!(panel_error_text(crate::i18n::Lang::EN, app.ui.font_import_error_export, error), error);
-                assert!(app.session.documents().is_empty());
-            } else {
-                assert!(app.ui.font_import_error.is_none());
-                assert_eq!(app.session.documents().len(), 1);
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn collection_import_rechecks_the_picked_file_and_its_access_scope() -> Result<(), String> {
-        use vectorcraft_engine::file_access::{AutomationRoots, confine};
-
-        let mut source = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        family_drawing(&mut source, "regular")?;
-        family_drawing(&mut source, "bold")?;
-        let data = export_collection(&source.session, "ttc", None)?.bytes;
-        let folder = crate::tests_folder::Folder::new("collection-import-path");
-        let other = crate::tests_folder::Folder::new("collection-import-other");
-        let path = folder.join("Poster.ttc");
-        let other_path = other.join("unused");
-        let roots = AutomationRoots::new(&[path.parent().ok_or("Missing parent")?], &[])?;
-        let others = AutomationRoots::new(&[other_path.parent().ok_or("Missing parent")?], &[])?;
-        std::fs::write(&path, &data).map_err(|error| error.to_string())?;
-
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        app.ui.font_studio = Some(Studio { open: true, ..Default::default() });
-        let pick = |app: &mut VectorcraftApp| -> Result<PendingCollection, String> {
-            confine(roots.as_ref(), || import_picked_font(app, "A", Picked::Paths(vec![path.clone()])))?;
-            let mut pending = app.ui.font_import_collection.take().ok_or("Missing face picker")?;
-            pending.selected = Some(1);
-            Ok(pending)
+    /// Writes a UFO folder with the character A and the glyph A.alt, each a box.
+    pub(super) fn write_ufo(folder: &std::path::Path) -> std::io::Result<()> {
+        let plist = |body: &str| format!("<?xml version='1.0'?><plist version='1.0'>{body}</plist>");
+        let glyph = |name: &str, unicode: &str| {
+            let points = [(50, 0), (250, 0), (250, 350), (50, 350)].map(|(x, y)| format!("<point x='{x}' y='{y}' type='line'/>")).concat();
+            format!("<glyph name='{name}' format='2'><advance width='300'/>{unicode}<outline><contour>{points}</contour></outline></glyph>")
         };
-
-        let pending = pick(&mut app)?;
-        std::fs::write(&path, b"replaced").map_err(|error| error.to_string())?;
-        let error = finish_collection_import(&mut app, pending).expect_err("A replacement file must be selected again");
-        assert!(error.contains("The selected font collection changed."));
-        assert!(app.session.documents().is_empty());
-        std::fs::write(&path, data).map_err(|error| error.to_string())?;
-
-        let pending = pick(&mut app)?;
-        assert!(confine(others.as_ref(), || finish_collection_import(&mut app, pending)).is_err());
-        assert!(app.session.documents().is_empty());
-        let pending = pick(&mut app)?;
-        finish_collection_import(&mut app, pending)?;
-        assert_eq!(app.session.documents().len(), 1);
-        assert_eq!(app.session.active().and_then(|doc| doc.imported_from.as_deref()), path.to_str());
-        Ok(())
-    }
-
-    #[test]
-    fn old_collection_reads_cannot_replace_a_new_choice_or_reopen_a_closed_picker() -> Result<(), String> {
-        use crate::tests::{panel_harness::Panel, picks};
-        use craft::host::ScriptedFiles;
-        use std::sync::Arc;
-
-        let mut source = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        family_drawing(&mut source, "regular")?;
-        family_drawing(&mut source, "bold")?;
-        let data = export_collection(&source.session, "ttc", None)?.bytes;
-        let answer = || Picked::Contents(vec![("Poster.ttc".into(), data.clone())]);
-
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        let picker = Arc::new(ScriptedFiles::held().in_browser());
-        picks::install_window_files(&mut app, picker.clone());
-        app.ui.font_studio = Some(Studio { open: true, ..Default::default() });
-        let mut studio = Studio { import_characters: "A".into(), ..Default::default() };
-        studio.perform_action(&mut app, "import");
-        studio.import_characters = "B".into();
-        studio.perform_action(&mut app, "import");
-        assert_eq!(picker.open(), 2);
-        picker.answer(answer());
-        file_asks::poll(&mut app);
-        assert_eq!(app.ui.font_import_collection.as_ref().ok_or("Missing current face picker")?.params["characters"], "B");
-        picker.answer(answer());
-        file_asks::poll(&mut app);
-        assert_eq!(app.ui.font_import_collection.as_ref().ok_or("Missing current face picker")?.params["characters"], "B");
-        assert!(app.session.documents().is_empty());
-
-        studio.perform_action(&mut app, "import");
-        let mut panel = Panel::showing(app, show);
-        panel.app().ui.font_studio.as_mut().ok_or("Missing Create Font")?.open = false;
-        panel.frame();
-        panel.app().ui.font_studio.as_mut().ok_or("Missing Create Font")?.open = true;
-        picker.answer(answer());
-        file_asks::poll(&mut panel.app());
-        panel.frame();
-        assert!(panel.app().ui.font_import_collection.is_none());
-        assert!(panel.app().ui.font_import_pick.is_none());
-        assert!(panel.app().session.documents().is_empty());
+        std::fs::create_dir_all(folder.join("glyphs"))?;
+        for (name, text) in [
+            ("metainfo.plist", plist("<dict><key>formatVersion</key><integer>3</integer></dict>")),
+            ("layercontents.plist", plist("<array><array><string>public.default</string><string>glyphs</string></array></array>")),
+            ("glyphs/contents.plist", plist("<dict><key>A</key><string>A_.glif</string><key>A.alt</key><string>A_.alt.glif</string></dict>")),
+            ("glyphs/A_.glif", glyph("A", "<unicode hex='0041'/>")),
+            ("glyphs/A_.alt.glif", glyph("A.alt", "")),
+        ] {
+            std::fs::write(folder.join(name), text)?;
+        }
         Ok(())
     }
 
@@ -5374,11 +4716,12 @@ mod tests {
         assert_eq!(app.ui.font_import_error_export, Some("TTF font"));
 
         // An import error names no export.
-        studio.import_characters.clear();
         studio.perform_action(&mut app, "import");
+        picker.fail("Could not open the file.");
+        file_asks::poll(&mut app);
         let error = app.ui.font_import_error.as_deref().ok_or("Missing import error")?;
         assert_eq!(app.ui.font_import_error_export, None);
-        assert_eq!(panel_error_text(Lang::EN, None, error), "Enter 1 to 256 characters to import.");
+        assert_eq!(panel_error_text(Lang::EN, None, error), "Could not open the file.");
         Ok(())
     }
 
@@ -5665,8 +5008,8 @@ mod tests {
         panel.exact_window(egui::vec2(320., 1600.)).frame();
         panel.frame();
 
-        panel.focus_role("Import font outlines", Role::BUTTON);
-        assert!(panel.focused_role("Import font outlines", Role::BUTTON), "Import font outlines receives focus");
+        panel.focus_role("Glyph components and anchors", Role::BUTTON);
+        assert!(panel.focused_role("Glyph components and anchors", Role::BUTTON), "Glyph components and anchors receives focus");
         for action in ["More font actions", "Export TTF"] {
             let mut path = Vec::new();
             for _ in 0..200 {
@@ -5701,25 +5044,21 @@ mod tests {
         studio.features.preview_width = 90;
         studio.features.slant_axis = true;
         studio.features.glyph_metrics.insert('A', GlyphMetrics { advance: 600, left_bearing: 20 });
+        let classes = &mut studio.features.kerning_classes;
+        classes.add_class(true, "Round", "A").unwrap();
+        classes.add_class(false, "Flat", "A").unwrap();
+        classes.pairs.push(vectorcraft_engine::font_export::PairAdjustment { left: "Round".into(), right: "Flat".into(), amount: -10 });
         drop(app);
         panel.frame();
         type TabControls = (&'static str, &'static [&'static str], &'static [&'static str], &'static [&'static str], &'static [&'static str]);
         let tabs: [TabControls; 6] = [
             (
                 "Glyphs",
-                &[
-                    "Import font outlines",
-                    "Glyph components and anchors",
-                    "Assign glyph artboards",
-                    "Family and characters",
-                    "Glyph coverage",
-                    "Character set coverage",
-                ],
+                &["Glyph components and anchors", "Assign glyph artboards", "Family and characters", "Glyph coverage", "Character set coverage"],
                 &[],
                 &[
-                    "Import Letters…",
+                    "Import Fonts…",
                     "Letters",
-                    "Characters to import",
                     "Components (Á=A+´@300:720)",
                     "Mark anchors (choose top or bottom)",
                     "Family",
@@ -5759,7 +5098,7 @@ mod tests {
             ),
             (
                 "Kerning",
-                &["Edit kerning pairs", "Apply kerning to groups"],
+                &["Edit kerning pairs", "Apply kerning to groups", "Kerning classes"],
                 &[],
                 &[
                     "Target gap",
@@ -5769,6 +5108,18 @@ mod tests {
                     "Left characters",
                     "Right characters",
                     "Set all combinations",
+                    "Class side",
+                    "Class name",
+                    "Class characters",
+                    "Set class",
+                    "Edit class First character: Round",
+                    "Remove class Second character: Flat",
+                    "First class",
+                    "Second class",
+                    "Class kerning in font units",
+                    "Set class kerning",
+                    "Kerning Round, Flat",
+                    "Remove class kerning Round, Flat",
                 ],
                 &["Target gap", "Kerning adjustment in font units"],
             ),
@@ -6333,6 +5684,42 @@ mod tests {
         let mut panel = crate::tests::panel_harness::Panel::showing(app, show);
         panel.room(egui::vec2(800., 1600.)).frame();
         panel
+    }
+
+    /// The checkbox under Font metrics shows the metric guides. They follow the settings in the open window, and the saved
+    /// ones once it is closed or the drawing's settings are changed outside it.
+    #[test]
+    fn metric_guides_follow_the_open_settings() {
+        use crate::canvas::marks::marks_of;
+        use crate::tests::panel_harness::Panel;
+
+        let mut panel = studio_with_a_clean_glyph();
+        let view = craft::behavior::CanvasView::new(
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.)),
+            craft_geom::Point::new(150., 250.),
+            1.,
+        );
+        let heights =
+            |panel: &Panel| -> Vec<f64> { marks_of(&mut panel.app(), &view).metric_guides.iter().map(|guide| guide.line.0.y.round()).collect() };
+        open_tab(&mut panel, "Spacing");
+        open_section(&mut panel, "Font metrics");
+        assert!(heights(&panel).is_empty(), "off at first");
+        panel.click("Show Font Metric Guides");
+        assert_eq!(heights(&panel), [400., 0., 500.], "the baseline, the ascender and the descender");
+        panel.app().ui.font_studio.as_mut().unwrap().baseline = Some(600);
+        panel.app().ui.font_studio.as_mut().unwrap().features.font_metrics.x_height = Some(400);
+        assert_eq!(heights(&panel), [300., 100., 0., 500.], "the baseline and the x-height that are not saved");
+        panel.app().ui.font_studio.as_mut().unwrap().features.font_metrics.x_height = Some(20_000);
+        assert!(heights(&panel).is_empty(), "an x-height out of range");
+        assert!(!panel.app().ui.status.is_empty(), "the status bar gives the reason");
+        let uid = panel.app().ui.font_studio.as_mut().unwrap().uid.take();
+        assert_eq!(heights(&panel), [400., 0., 500.], "the settings of another drawing do not count");
+        panel.app().ui.font_studio.as_mut().unwrap().uid = uid;
+        panel.app().ui.font_studio.as_mut().unwrap().open = false;
+        assert_eq!(heights(&panel), [400., 0., 500.], "the closed window's settings do not count");
+        panel.app().ui.font_studio.as_mut().unwrap().open = true;
+        panel.app().run("document.setFontSettings", serde_json::json!({"family": "Proof", "baseline": 700})).unwrap();
+        assert_eq!(heights(&panel), [350., 0., 500.], "settings saved outside the window");
     }
 
     #[test]

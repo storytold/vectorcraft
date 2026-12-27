@@ -34,11 +34,12 @@ mod variables;
 
 pub(crate) use images::SHARED_IMAGE;
 use images::{ImageLog, ImageTag};
-use nodes::{BlendSearch, BlendsInside, MaskLog, SharedMasks, ShownArt, SymbolDef, SymbolKey};
+use nodes::{BlendSearch, BlendsInside, Links, MaskLog, PaintReach, SharedMasks, ShownArt, SymbolDef, SymbolKey};
 pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse, UNPAINTED};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
-use text::{FaceKey, FontUse};
+pub(crate) use paint::{one_place, smooth_offset_decimals};
+use text::{CarriedFace, FaceKey, FontPlace, FontUse};
 
 /// The space in which a stroke's weight and turns are measured.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -95,9 +96,11 @@ fn export_scoped(
     // An instance of a symbol whose art has such effects is written as that art placed by the
     // instance and then baked, as the canvas draws it; other symbols keep one `<symbol>` def.
     // Hidden layers and objects are written when the options keep them; layers that do not print
-    // always are. `native` (Preserve Editing) is the document as it is, with its live effects.
+    // always are. SVG Tiny files hold no opacity masks. `native` (Preserve Editing) is the document
+    // as it is, with its live effects.
     let hidden = opts.hidden_layers;
-    let layers = vectorcraft_effects::WrittenLayers { hidden, non_printing: true, hidden_objects: hidden };
+    let masks = opts.profile != Profile::Tiny12;
+    let layers = vectorcraft_effects::WrittenLayers { hidden, non_printing: true, hidden_objects: hidden, masks, tiles: true };
     let baked = vectorcraft_effects::bake_document_placing_symbols(&vectorcraft_brush::with_placed_brushes(doc), true, layers);
     let doc = baked.as_ref().unwrap_or(doc);
     let unique = opts.object_ids == ObjectIds::Unique;
@@ -226,9 +229,11 @@ fn write(
         body: String::new(),
         defs: String::new(),
         classes: Vec::new(),
+        class_text: 0,
         class_ids: HashMap::new(),
         user_class_prefixes: HashSet::new(),
         used_ids: HashSet::new(),
+        identified: HashSet::new(),
         next_suffix: HashMap::new(),
         next_fresh: HashMap::new(),
         linked_names: HashSet::new(),
@@ -253,11 +258,13 @@ fn write(
         definition_blends: None,
         shared_blends: HashMap::new(),
         blends_inside: Default::default(),
+        changed_paths: Default::default(),
         symbol_blends: Default::default(),
         blend_search: Default::default(),
         inline_runs: Default::default(),
         anonymous: false,
         suppress_identity: false,
+        links: Links::default(),
         knockout_filters: HashMap::new(),
         masks: MaskLog::default(),
         shared_masks: SharedMasks::new(),
@@ -269,19 +276,29 @@ fn write(
         linked: Vec::new(),
         observe_image,
         instance_xf: Affine::IDENTITY,
+        outer_xf: Affine::IDENTITY,
+        placed_patterns: 0,
+        placed_symbols: 0,
+        warp_patterns: HashMap::new(),
         stroke_instance_xf: Affine::IDENTITY,
         around_stretch: 1.0,
+        fine_clips: 0,
         stroke_space: StrokeSpace::Placed,
+        group_xf: Affine::IDENTITY,
         stroke_first: false,
         exact_type: false,
         symbols: HashMap::new(),
         symbol_has_placements: HashMap::new(),
-        symbol_lookup: doc.symbol_boxes(),
+        symbol_lookup: doc.symbol_boxes().with_brush_check(vectorcraft_brush::is_brush).with_drawn_tiles(vectorcraft_brush::drawn_tile),
         symbol_nest: 0,
         symbol_nodes: 0,
+        symbol_text: 0,
+        symbol_objects: 0,
         inline_graphic: None,
         fonts: Vec::new(),
+        font_places: HashMap::new(),
         face_names: HashMap::new(),
+        carried: Vec::new(),
         images: ImageLog::default(),
         colorized: HashMap::new(),
         layer_nest: 0,
@@ -533,6 +550,9 @@ impl PatternNesting {
     }
 }
 
+/// A container, with the blend modes found in it.
+type ContainerBlends = (Arc<Node>, BlendsInside);
+
 struct Writer<'a> {
     doc: &'a Document,
     opts: &'a ExportOptions,
@@ -544,10 +564,14 @@ struct Writer<'a> {
     defs: String,
     /// Unique CSS declaration blocks, in first-use order (used for deterministic output).
     classes: Vec<String>,
+    /// The bytes in `classes`.
+    class_text: usize,
     /// 1-based class/entity number by declaration; avoids a linear scan for each style.
     class_ids: HashMap<String, usize>,
     user_class_prefixes: HashSet<String>,
     used_ids: HashSet<String>,
+    /// The objects whose id an element has already ([`Self::id_attr`]).
+    identified: HashSet<NodeId>,
     /// The next suffix to try for a base name, so a repeated name doesn't probe the ones taken again.
     next_suffix: HashMap<String, usize>,
     /// The next number [`Writer::fresh_id`] tries for a prefix (every lower one is taken).
@@ -558,7 +582,8 @@ struct Writer<'a> {
     depth: usize,
     /// `<pattern>` def ids by pattern name + placement, each with how deep its content nests (one
     /// whose patterns were cut at the depth limit serves only the depth it was written at) and the
-    /// [`Self::around_stretch`] it was written for (1 except in SVG Tiny).
+    /// [`Self::around_stretch`] its clips outside strokes were written for: infinite when it has none
+    /// ([`Self::fine_clips`]).
     patterns: HashMap<String, Vec<(String, PatternNesting, f64)>>,
     /// Gradient def ids by content (everything but the id).
     gradients: HashMap<String, String>,
@@ -603,13 +628,15 @@ struct Writer<'a> {
     definition_blends: Option<Vec<(&'static str, bool)>>,
     /// Those warnings by the id of the definition, for the ones that have any.
     shared_blends: HashMap<String, Vec<(&'static str, bool)>>,
-    /// What [`Writer::blends_of`] found in each container it looked at, by address. The container is
-    /// kept with it, so no other one takes the address.
-    blends_inside: std::cell::RefCell<HashMap<usize, (Arc<Node>, BlendsInside)>>,
-    /// What [`Writer::symbol_blends`] found in the art of each symbol it looked at, with the overrides
-    /// on it.
+    /// What [`Writer::blends_of`] found in each container, by address and whether all brush tiles
+    /// count. The container is kept with the result to preserve its address.
+    blends_inside: std::cell::RefCell<HashMap<(usize, bool), ContainerBlends>>,
+    /// Whether blend detection is visiting members whose stroke paths can differ when drawn.
+    changed_paths: std::cell::Cell<bool>,
+    /// What [`Writer::art_blends`] found in the art of each symbol it looked at, with the overrides on
+    /// it, and of each placed file and brush.
     symbol_blends: std::cell::RefCell<HashMap<ShownArt, BlendsInside>>,
-    /// The search of symbol art under way ([`Writer::search_symbol_art`]).
+    /// The search of symbol, file and brush art under way ([`Writer::search_symbol_art`]).
     blend_search: std::cell::RefCell<Option<BlendSearch>>,
     /// What [`Writer::drawn_inline_runs`] found in the type of each object it laid out, with that type.
     inline_runs: std::cell::RefCell<HashMap<vectorcraft_doc::NodeId, (vectorcraft_doc::TextObject, Vec<usize>)>>,
@@ -617,6 +644,9 @@ struct Writer<'a> {
     anonymous: bool,
     /// Suppress duplicate object identity while retaining character links.
     suppress_identity: bool,
+    /// The links around the object being written. Opacity masks, knockout shapes and pattern tiles
+    /// are pictures of their own and start without any.
+    links: Links,
     /// The filters that paint knockout shapes black (knockout masks), by the region attributes
     /// they were defined with and the opacity they were made for.
     knockout_filters: HashMap<String, String>,
@@ -628,7 +658,7 @@ struct Writer<'a> {
     /// The document's symbol boxes, measured once for every mask and filter region.
     region_boxes: Option<vectorcraft_doc::SymbolBoxes<'a>>,
     /// How far each symbol's art paints past its box, by name, once measured for a region.
-    art_reach: HashMap<String, f64>,
+    art_reach: HashMap<String, PaintReach>,
     /// The brushes of the document and of its placed files, each looked up when a stroke names it.
     brushes: vectorcraft_brush::BrushLookup,
     /// Features written approximately (once each).
@@ -643,14 +673,30 @@ struct Writer<'a> {
     /// The transform of the symbol instances written out as their own art around the object
     /// being written (document space; identity outside them, in symbol defs and in pattern tiles).
     instance_xf: Affine,
+    /// How the user space being written in is placed on the page: the transforms of the pattern
+    /// tiles, groups and text elements around it (in a symbol def, the size and turn it is written
+    /// for).
+    outer_xf: Affine,
+    /// How many pattern defs were written for a placement of their own ([`Writer::pattern_def`]).
+    placed_patterns: u32,
+    /// How many symbol defs were written for a size or turn of their own ([`Writer::symbol_use`]).
+    placed_symbols: u32,
+    /// Whether the art of each pattern looked at so far can hold the pieces of a bent image.
+    warp_patterns: HashMap<String, bool>,
     /// The placement of the instances written out as their own art around the current art, relative
     /// to the current definition. Art placed before it is written starts again from identity.
     stroke_instance_xf: Affine,
     /// How much the patterns and the groups of scaled type around the current art enlarge it, which
     /// [`Self::xf`] leaves out: clips outside strokes are as fine as both ask for.
     around_stretch: f64,
+    /// The clips outside strokes that depend on [`Self::around_stretch`], written or used again so far
+    /// (SVG Tiny).
+    fine_clips: usize,
     /// How the strokes of the current art follow its placement.
     stroke_space: StrokeSpace,
+    /// The transform of the group that type is being written in (the identity outside such a group):
+    /// images of gradients are sampled for the size it draws them at.
+    group_xf: Affine,
     /// Whether the characters being written have their stroke under their fill.
     stroke_first: bool,
     /// Whether the `<text>` being written has its transform at full precision.
@@ -668,14 +714,23 @@ struct Writer<'a> {
     /// The objects in the placed art of the 9-slice instances written so far (see
     /// [`vectorcraft_doc::charge_symbol_art`]).
     symbol_nodes: u64,
+    /// The text that copies of symbol art have added to the file
+    /// ([`Writer::start_symbol_copy`]).
+    symbol_text: usize,
+    /// The objects in those copies, which count as a byte each toward the same limit.
+    symbol_objects: usize,
     /// An inline graphic in type is being written, and its type scales the strokes in its art by
     /// this ([`vectorcraft_doc::InlinePlacement::stroke_scale`]). Its symbol's 9-slice guides do not
     /// apply, as on the canvas.
     inline_graphic: Option<f64>,
     /// The characters type uses from each face ([`ExportOptions::embed_fonts`]).
     fonts: Vec<FontUse>,
+    /// Where each face and description is in [`Self::fonts`].
+    font_places: HashMap<FontPlace, usize>,
     /// How each font that type names is written ([`Writer::face_names`]).
     face_names: HashMap<FaceKey, Arc<css::FaceNames>>,
+    /// The fonts only the document carries that draw the type being written.
+    carried: Vec<CarriedFace>,
     /// The images written, which the ones drawn more than once share.
     images: ImageLog,
     /// The generated PNGs of gray images, keyed by source, size and baked RGB, each with whether

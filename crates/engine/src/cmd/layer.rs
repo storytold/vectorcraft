@@ -15,6 +15,7 @@ use vectorcraft_doc::{Appearance, Artboard, ArtboardSide, Document, LAYER_COLORS
 use vectorcraft_tools::builder::{is_live_paint, node_outline, sources};
 
 use super::buildcmds::LivePaintMove;
+use super::layerpanel::{ClippingPathsAround, is_clipping_path};
 use super::{
     CommandSpec, Result, Session, bad, bool_or, check_numbers, check_switches, checked_id, checked_ids_param, checked_node, checked_nodes_param, cmd,
     color_value, f64_or, has_doc, has_selection, ids_param, index, object_param, ok, str_param, switch_or,
@@ -94,7 +95,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Collect in New Layer",
             ["Window", "Layers"],
             None,
-            "{ids?} move rows (default: the highlighted rows, else the selected objects) into a new layer where the topmost of them was (a sublayer when they are in a layer), deselecting every selected object left hidden or locked (the key object too). Rows that leave a Live Paint group's paths or an Intertwine group change that group as layer.move does. Refused for a clipping path, for the sources group of a Live Paint group or a Shaper Group, and while an opacity mask is edited → {id}",
+            "{ids?} move rows (default: the highlighted rows, else the selected objects) into a new layer where the topmost of them was (a sublayer when they are in a layer), deselecting every selected object left hidden or locked (the key object too). Rows that leave a Live Paint group's paths or an Intertwine group change that group as layer.move does. Refused for a clipping path, for art that would leave a clipping path or go into one (rows can be collected across layers and plain groups of one clipping path when those are shown and have no effects, and nothing up to and including the clipping path has a clipping mask of its own; a live object such as a compound shape or a Live Paint group is not a plain group), for art of a clipping path that a Pathfinder effect other than Trap combines, for the sources group of a Live Paint group or a Shaper Group, and while an opacity mask is edited → {id}",
             super::maskedit::outside_mask_editing,
             collect
         ),
@@ -175,7 +176,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fit to Artwork Bounds",
             ["Object", "Artboards"],
             None,
-            "{index?: n | indices?: [n…] (0-based; the app passes the selected artboards: the Artboard tool's, else the active one; default: the first)} each artboard fits the art on it that shows (with its strokes and effects; hidden objects and layers, guides and template layers don't count), in one undo step (none when every artboard already fits): an object counts for every artboard its bounds overlap, and a group or clipping layer counts as one object; an artboard with no art, or a locked one, stays as it is, and the command fails when every artboard it names is locked or none has art",
+            "{index?: n | indices?: [n…] (0-based; the app passes the selected artboards: the Artboard tool's, else the active one; default: the first)} each artboard fits the art on it that shows (with its strokes, brush art and effects; hidden objects and layers, guides and template layers don't count), in one undo step (none when every artboard already fits): an object counts for every artboard its bounds overlap, and a group or clipping layer counts as one object; an artboard with no art, or a locked one, stays as it is, and the command fails when every artboard it names is locked or none has art",
             has_doc,
             artboard_fit_art
         ),
@@ -184,7 +185,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fit to Selected Art",
             ["Object", "Artboards"],
             None,
-            "{index?: n (0-based; the app passes the active artboard; default: the first)} the artboard fits the selected art (with its strokes); a locked artboard stays as it is (an error when the fit would change it)",
+            "{index?: n (0-based; the app passes the active artboard; default: the first)} the artboard fits the selected art (with its strokes, brush art and effects); a locked artboard stays as it is (an error when the fit would change it)",
             has_selection,
             artboard_fit_sel
         ),
@@ -816,15 +817,20 @@ fn collect(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Plan [`collect_rows`] for `ids` and `top`, before anything changes. Refuses the clipping path of a
 /// clip group or a clipping layer, without which the next object up would become the clipping path,
-/// and the sources group of a Shaper Group or a Live Paint group
-/// ([`super::shaper::keep_source_groups`], [`LivePaintMove::plan`]).
+/// rows that would leave a clipping path or go into one ([`ClippingPathsAround::keep_shape`]), and the
+/// sources group of a Shaper Group or a Live Paint group ([`super::shaper::keep_source_groups`],
+/// [`LivePaintMove::plan`]).
 fn collect_plan(d: &Document, ids: &[NodeId], top: NodeId) -> Result<LivePaintMove> {
-    let clips = |id: &NodeId| {
-        let holder = d.parent_of(*id).and_then(|p| d.node(p)).filter(|p| p.clips());
-        holder.and_then(Node::children).and_then(|c| c.first()).is_some_and(|c| c.id == *id)
-    };
-    if ids.iter().any(clips) {
-        return Err(bad("layer.collectInNew", "a clipping path stays at the bottom of its layer or clip group; release the clipping mask first"));
+    const C: &str = "layer.collectInNew";
+    if ids.iter().any(|id| is_clipping_path(d, *id)) {
+        return Err(bad(C, "a clipping path stays at the bottom of its layer or clip group; release the clipping mask first"));
+    }
+    // The layer the new layer goes in; none beside a top-level layer.
+    let into = ClippingPathsAround::of(d, d.parent_of(top).and_then(|p| d.layer_containing(p)));
+    // A ruler guide adds nothing to a clipping region.
+    let guide = |id: &NodeId| d.node(*id).is_some_and(Node::is_ruler_guide);
+    if !ids.iter().all(|id| guide(id) || into.keep_shape(&ClippingPathsAround::of(d, d.parent_of(*id)))) {
+        return Err(bad(C, "this can change the shape of a clipping path; release the clipping mask first"));
     }
     super::shaper::keep_source_groups(d, ids)?;
     LivePaintMove::plan(d, ids, d.layer_containing(top), false)
@@ -1140,7 +1146,12 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
                 for id in &ids {
                     let n = d.node(*id).cloned().ok_or(EngineError::NoNode(*id))?;
                     // A copied layer's ruler guides are copied with it.
-                    nodes.push(Arc::new(d.reid(&n)));
+                    let mut n = d.reid(&n);
+                    // A copy outside the live object or compound path the row is in has its text wrap.
+                    if let Some(wrap) = d.parent_of(*id).and_then(|from| super::textwrap::wrap_to_take_along(d, *id, from, parent)) {
+                        n.extras_mut().wrap = Some(wrap);
+                    }
+                    nodes.push(Arc::new(n));
                 }
                 nodes
             } else {
@@ -1767,11 +1778,11 @@ fn rect_map(from: Rect, to: Rect) -> Option<Affine> {
 }
 
 /// Each artboard of `index` or `indices` (default: the first) fits the art on it that exports
-/// draw ([`vectorcraft_render::encode::art_bounds_on`]): hidden objects and layers, guides and
-/// template layers don't count, nor do template sublayers in the Pathfinder effect of the layer that
-/// holds them or in the effects of a clipping one. An artboard with no art on it, or a locked one,
-/// stays as it is, and the command fails when every one it names is locked or none has art. The fits
-/// are one undo step named Artboard Options.
+/// draw ([`vectorcraft_render::encode::art_bounds_on`]), with the brush art of brushed strokes:
+/// hidden objects and layers, guides and template layers don't count, nor do template sublayers in
+/// the Pathfinder effect of the layer that holds them or in the effects of a clipping one. An
+/// artboard with no art on it, or a locked one, stays as it is, and the command fails when every one
+/// it names is locked or none has art. The fits are one undo step named Artboard Options.
 fn artboard_fit_art(s: &mut Session, p: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
     let indices =
@@ -1815,10 +1826,11 @@ fn artboard_fit_art(s: &mut Session, p: &Value) -> Result<Value> {
     ok()
 }
 
+/// Artboard `index` (default: the first) fits the selected art ([`crate::DocState::selected_art_bounds`]).
 fn artboard_fit_sel(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let i = if p.get("index").is_none() { 0 } else { super::panelcmds::artboard_index(&st.doc, p, "artboard.fitToSelection")? };
-    let b = st.doc.bounds_of(&st.selection.objects, true).ok_or_else(|| EngineError::Other("no selection bounds".into()))?;
+    let b = st.selected_art_bounds().ok_or_else(|| EngineError::Other("no selection bounds".into()))?;
     s.execute("artboard.setProps", &json!({"index": i, "x": b.x0, "y": b.y0, "width": b.width(), "height": b.height()}))
 }
 

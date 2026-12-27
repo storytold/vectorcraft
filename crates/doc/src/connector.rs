@@ -94,7 +94,7 @@ impl PortFrame {
             chain.windows(2).any(|pair| {
                 doc.node(pair[0]).is_some_and(|parent| {
                     !existing && matches!(parent.kind, NodeKind::Envelope { editing: false, .. })
-                        || parent.clips() && parent.children().and_then(|children| children.first()).is_some_and(|mask| mask.id == pair[1])
+                        || parent.clipping_path().is_some_and(|mask| mask.id == pair[1])
                 })
             })
         }) {
@@ -161,8 +161,7 @@ impl PortFrame {
 }
 
 fn path_port_frame(node: &Node, symbols: &SymbolBoxes) -> Option<(PortGeometry, Affine)> {
-    let box_frame = || crate::orient::OrientedBox { angle: node.bbox_angle, rect: Rect::ZERO }.to_doc();
-    let xf = node.extras().port_frame.unwrap_or_else(box_frame);
+    let xf = node.extras().port_frame.unwrap_or_else(|| node.box_port_frame());
     if !xf.is_finite() {
         return None;
     }

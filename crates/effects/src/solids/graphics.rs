@@ -33,7 +33,11 @@ use craft_geom::kurbo::{CubicBez, ParamCurve, PathEl, Shape};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, SubPath, Vec2};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::color::{BlendMode, GradientPaint, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, Symbol, SymbolBoxes, VariantBases};
+use vectorcraft_doc::pattern::MaskScope;
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, Document, FillLayer, InlineBounds, InlinePlacement, Node, NodeId, NodeKind, Scaling, Symbol, SymbolBoxes,
+    VariantBases,
+};
 use vectorcraft_three_d::{DepthPlane, FaceMap, Facet, PlanarFace};
 
 use map_art::{MeshMap, SurfaceMap};
@@ -90,10 +94,6 @@ const MAX_SURFACE_POINTS: usize = 2_000_000;
 /// The most points of Revolve's graphics cut at its faces together, counted before each cut whether
 /// or not it keeps any of them. Past it no graphic is drawn on that surface.
 const MAX_SURFACE_CUTS: usize = 32 * MAX_SURFACE_POINTS;
-
-/// The width of the stroke of the same paint around each opaque part of a graphic on Revolve's
-/// side, which covers the seams between the parts on neighboring faces.
-const SURFACE_SEAM: f64 = 0.3;
 
 /// The size range of a graphic, as a percentage of its symbol's own size.
 pub const SCALE_RANGE: (f64, f64) = (1.0, 10_000.0);
@@ -365,6 +365,18 @@ fn anchors(path: &PathData) -> usize {
     path.subpaths.iter().map(|s| s.anchors.len()).sum()
 }
 
+/// The anchors that placing a copy of `art` moves: those of all its objects, hidden ones included,
+/// and of the art of the opacity masks that move with them ([`MaskScope`]).
+fn placed_anchors(art: &Node) -> usize {
+    fn count(n: &Node, outer: MaskScope) -> usize {
+        let scope = outer.at(n);
+        let mask = n.extras().mask.as_ref().filter(|m| scope.moves(m)).map_or(0, |m| count(&m.art, scope.mask_art()));
+        let own = n.own_anchors().saturating_add(mask);
+        n.children().into_iter().flatten().fold(own, |sum, c| sum.saturating_add(count(c, scope)))
+    }
+    count(art, MaskScope::default())
+}
+
 /// Cached symbol reads for one effect evaluation, or for the texture pictures of one 3D export
 /// ([`mesh_graphics_art`]). All reads share a work budget, and a read that exhausts it leaves later
 /// uncached reads without capacity.
@@ -377,12 +389,15 @@ pub struct SymbolArt<'a> {
     boxes: Option<SymbolBoxes<'a>>,
     /// The symbols whose art `boxes` may measure, already charged to `work`.
     measured: HashSet<String>,
+    /// The bounds that type lays its inline graphics out with, measured once for all reads.
+    inline_bounds: Option<InlineBounds<'a>>,
 }
 
 impl<'a> SymbolArt<'a> {
     /// Start an evaluation with the document that supplies its symbols, if available.
     pub fn new(doc: Option<&'a Document>) -> Self {
-        Self { doc, work: 0, read: HashMap::new(), boxes: doc.map(|d| d.symbol_boxes().quick()), measured: HashSet::new() }
+        let boxes = doc.map(|d| d.symbol_boxes().quick());
+        Self { doc, work: 0, read: HashMap::new(), boxes, measured: HashSet::new(), inline_bounds: doc.map(Document::inline_bounds) }
     }
 
     /// The document used to resolve the effect's graphics.
@@ -395,13 +410,12 @@ impl<'a> SymbolArt<'a> {
         if let Some(read) = self.read.get(name) {
             return Some(read.clone());
         }
-        let (doc, boxes) = (self.doc?, self.boxes.as_ref()?);
+        let (doc, boxes, inline_bounds) = (self.doc?, self.boxes.as_ref()?, self.inline_bounds.as_ref()?);
         worked(doc.symbols.len());
         let symbol = doc.symbols.iter().find(|s| s.name == name)?;
         let before = self.work;
         // Keep the work spent even when the read fails. Exceeding the limit exhausts the budget.
-        let mut reading = Reading { work: &mut self.work, boxes, measured: &mut self.measured, blanks: HashMap::new() };
-        let read = pieces_in(doc, symbol, &mut reading).map(Arc::new);
+        let read = pieces_in(doc, symbol, &mut Reading::new(&mut self.work, boxes, inline_bounds, &mut self.measured)).map(Arc::new);
         worked(self.work.saturating_sub(before).saturating_mul(ANCHOR_WORK));
         self.read.insert(symbol.name.as_str(), read.clone());
         Some(read)
@@ -409,19 +423,21 @@ impl<'a> SymbolArt<'a> {
 }
 
 /// The areas the art of `symbol` paints, back to front, at the symbol's natural size: the fills of
-/// its paths, compound paths and type (as outlines), and its strokes' outlines, through the symbol
-/// instances it holds (with their changes to dynamic symbols, and through 9-slice guides). Hidden
-/// objects in the art, the original shapes of its Shaper groups, guides, clipping paths and images
-/// are left out, and clipping groups draw their art unclipped. The root of a symbol's art counts as
-/// visible, as an instance draws it.
+/// its paths, compound paths and type (as outlines, with the art of its inline graphics), and its
+/// strokes' outlines, through the symbol instances it holds (with their changes to dynamic symbols,
+/// and through 9-slice guides). Hidden objects in the art, the original shapes of its Shaper groups,
+/// guides, clipping paths and images are left out, and clipping groups draw their art unclipped. The
+/// root of a symbol's art counts as visible, as an instance draws it.
 ///
 /// The work of `cx` counts the objects visited so far, hidden ones included, the members of each
-/// compound path, and for each symbol instance the objects of the symbol's art, counted before that
-/// art is copied, plus the estimated objects created by 9-slice placement. The first instance of a
-/// symbol with 9-slice guides also counts the objects of every symbol art its guides are measured
-/// from, hidden ones included, once for all reads that share `cx`'s boxes. Callers that read several
-/// graphics share the count. Exceeding [`MAX_WORK`] exhausts the budget and returns an error,
-/// whether or not the art paints anything.
+/// compound path, and for each symbol instance and inline graphic the objects of the symbol's art,
+/// counted before that art is copied, plus the estimated objects created by 9-slice placement. The
+/// first instance of a symbol with 9-slice guides also counts the objects of every symbol art its
+/// guides are measured from, hidden ones included, once for all reads that share `cx`'s boxes. The
+/// first inline graphic of a symbol also counts what the layout copies and reads to measure it
+/// ([`InlineBounds::measure_within`]), whether or not the graphic is drawn, once for all reads that
+/// share `cx`'s inline bounds. Callers that read several graphics share the count. Exceeding
+/// [`MAX_WORK`] exhausts the budget and returns an error, whether or not the art paints anything.
 fn pieces_in(doc: &Document, symbol: &Symbol, cx: &mut Reading<'_, '_>) -> Result<Vec<Piece>, String> {
     fn spend(work: &mut usize, steps: u64) -> Result<(), String> {
         let total = u64::try_from(*work).unwrap_or(u64::MAX).saturating_add(steps);
@@ -508,12 +524,47 @@ fn pieces_in(doc: &Document, symbol: &Symbol, cx: &mut Reading<'_, '_>) -> Resul
                 spend(cx.work, u64::try_from(children.len()).unwrap_or(u64::MAX))?;
                 Some((PathData::new(children.iter().filter_map(|c| c.path_data()).flat_map(|p| p.subpaths.iter().cloned()).collect()), *rule))
             }
-            NodeKind::Text(_) => {
-                if let Some(mut outlined) = crate::outline_text(n) {
+            NodeKind::Text(t) => {
+                let _paths = crate::reshape::PathShapes::enter();
+                // The layout measures every inline graphic, those left out below included.
+                let room = u64::try_from(MAX_WORK.saturating_sub(*cx.work)).unwrap_or(u64::MAX);
+                spend(cx.work, cx.inline_bounds.measure_within(t, room).unwrap_or(u64::MAX))?;
+                // The type is placed before it is outlined: the strokes of its characters and of its
+                // inline graphics scale with it, and those of the object keep their width.
+                let mut placed = n.clone();
+                // The outlines do not use the type's opacity mask, whose art would be placed too.
+                if placed.extras().mask.is_some() {
+                    placed.extras_mut().mask = None;
+                }
+                placed.transform(xf, Scaling { patterns: true, ..Default::default() });
+                // Each inline graphic that the type lays out is its symbol's art, charged before it
+                // is copied, whose symbol instances and type are read where the walk meets them.
+                // Graphics nested deeper than type draws them are left out, and so are those of a
+                // clipping path without a fill or stroke of its own, as on the canvas.
+                let left_out = cx.only_clips || cx.inlines >= vectorcraft_doc::MAX_INLINE_DEPTH;
+                let place = |art: &Node, placement: InlinePlacement| -> Result<Option<Arc<Node>>, String> {
+                    if left_out {
+                        return Ok(None);
+                    }
+                    spend_on_art(cx.work, art, &mut |_| {})?;
+                    worked(placed_anchors(art).saturating_mul(ANCHOR_WORK));
+                    let mut art = art.clone();
+                    // The canvas draws an inline graphic whatever the visibility of its symbol's art.
+                    art.visible = true;
+                    // Its patterns are placed with it, as those of all the art here are.
+                    art.transform(placement.xf, Scaling { patterns: true, ..placement.scaling() });
+                    let mut graphic = Node::group(n.id, vec![Arc::new(art)]);
+                    graphic.extras_mut().inline_art = true;
+                    Ok(Some(Arc::new(graphic)))
+                };
+                let rows = crate::InstanceRowEffects::default();
+                if let Some(mut outlined) =
+                    crate::outline_text_with_inlines(cx.boxes, cx.inline_bounds, &placed, &rows, |_| Ok::<_, String>(()), place)?
+                {
                     // The outlines take the type's place, with its opacity.
                     outlined.visible = true;
                     outlined.opacity = n.opacity;
-                    walk(doc, &outlined, outer, xf, (depth, level + 1), out, cx)?;
+                    walk(doc, &outlined, outer, Affine::IDENTITY, (depth, level + 1), out, cx)?;
                 }
                 None
             }
@@ -545,9 +596,17 @@ fn pieces_in(doc: &Document, symbol: &Symbol, cx: &mut Reading<'_, '_>) -> Resul
                 None
             }
             _ => {
-                for c in n.editing_children() {
+                let (inlines, only_clips) = (cx.inlines, cx.only_clips);
+                cx.inlines += u32::from(n.extras().inline_art);
+                let clip = n.clipping_path_index();
+                for (i, c) in n.editing_children().iter().enumerate() {
+                    if Some(i) == clip && !only_clips {
+                        cx.only_clips = !c.paints_as_clip();
+                    }
                     walk(doc, c, opacity, xf, (depth, level + 1), out, cx)?;
+                    cx.only_clips = only_clips;
                 }
+                cx.inlines = inlines;
                 None
             }
         };
@@ -601,6 +660,19 @@ struct Reading<'r, 'a> {
     measured: &'r mut HashSet<String>,
     /// Whether the tile of each pattern met so far is [`blank`].
     blanks: HashMap<String, bool>,
+    /// The bounds that type lays its inline graphics out with.
+    inline_bounds: &'r InlineBounds<'a>,
+    /// How many inline graphics, one inside another, hold the art being read.
+    inlines: u32,
+    /// Whether the art being read is a clipping path that paints no fill or stroke.
+    only_clips: bool,
+}
+
+impl<'r, 'a> Reading<'r, 'a> {
+    /// Start a read of one symbol that charges `work`, with the measurements that reads share.
+    fn new(work: &'r mut usize, boxes: &'r SymbolBoxes<'a>, inline_bounds: &'r InlineBounds<'a>, measured: &'r mut HashSet<String>) -> Self {
+        Self { work, boxes, measured, blanks: HashMap::new(), inline_bounds, inlines: 0, only_clips: false }
+    }
 }
 
 /// `path` through `map`: exactly for an affine map, otherwise with each curve cut into
@@ -1044,12 +1116,22 @@ pub(crate) trait SurfaceFace {
     /// its curved outline, when its edges along an end are curved, or the outline of a piece cut
     /// from a larger face.
     fn curved(&self) -> Option<Cow<'_, PathData>>;
+    /// The width of the stroke the face is drawn with over the seams between it and its neighbors.
+    fn seam(&self) -> f64;
+    /// The material's highlight over the face and the parts on it.
+    fn highlight(&self) -> Option<vectorcraft_three_d::Highlight>;
     fn rgb_light(&self) -> Option<vectorcraft_three_d::RgbGradient>;
     fn light(&self) -> [f64; 3];
     fn outline_path(&self) -> PathData;
 }
 
 impl SurfaceFace for vectorcraft_three_d::Face {
+    fn seam(&self) -> f64 {
+        crate::revolve::SEAM_WIDTH
+    }
+    fn highlight(&self) -> Option<vectorcraft_three_d::Highlight> {
+        self.highlight
+    }
     fn outer_cell(&self) -> Option<&vectorcraft_three_d::SurfaceCell> {
         self.surface.as_ref().filter(|c| c.outward && !self.cap)
     }
@@ -1069,6 +1151,12 @@ impl SurfaceFace for vectorcraft_three_d::Face {
 
 /// A piece of Extrude & Bevel's side ([`Facet::surface`]).
 impl SurfaceFace for Facet {
+    fn seam(&self) -> f64 {
+        super::seam_width(self)
+    }
+    fn highlight(&self) -> Option<vectorcraft_three_d::Highlight> {
+        self.highlight
+    }
     fn outer_cell(&self) -> Option<&vectorcraft_three_d::SurfaceCell> {
         self.surface.as_ref().filter(|c| c.outward)
     }
@@ -1098,6 +1186,12 @@ pub(crate) struct OnFace<'a> {
 }
 
 impl SurfaceFace for OnFace<'_> {
+    fn seam(&self) -> f64 {
+        super::seam_width(self.facet)
+    }
+    fn highlight(&self) -> Option<vectorcraft_three_d::Highlight> {
+        self.facet.highlight
+    }
     fn outer_cell(&self) -> Option<&vectorcraft_three_d::SurfaceCell> {
         self.facet.surface.as_ref().filter(|c| c.outward && self.facet.membrane == Some(self.face))
     }
@@ -1119,6 +1213,11 @@ impl SurfaceFace for OnFace<'_> {
     fn outline_path(&self) -> PathData {
         self.facet.path()
     }
+}
+
+/// The face's drawable triangle or quadrilateral cell.
+fn drawn_cell<F: SurfaceFace>(face: &F) -> Option<&vectorcraft_three_d::SurfaceCell> {
+    face.outer_cell().filter(|cell| cell.uv.len() == cell.page.len() && (3..=4).contains(&cell.uv.len()))
 }
 
 /// The parts of the graphics on `face` of `graphics` (the front of Revolve; Extrude & Bevel's side;
@@ -1157,30 +1256,68 @@ pub(crate) fn surface_parts<F: SurfaceFace>(
     let mut seen = vec![usize::MAX; pieces.len()];
     let mut drawn = 0usize;
     let mut cut_points = 0usize;
+    let mut clear_work = 0usize;
     // The pieces looked at to find those near each face.
     let mut looked = 0usize;
     let copied = *copies;
     let mut triangle_id = 0usize;
-    for (face, parts) in faces.iter().zip(out.iter_mut()) {
-        let Some(cell) = face.outer_cell() else { continue };
-        if cell.uv.len() != cell.page.len() || !(3..=4).contains(&cell.uv.len()) {
-            continue;
+    let mut edges = lap::Edges::default();
+    for face in faces {
+        if let Some(cell) = drawn_cell(face) {
+            edges.add(lap::Face { surface: 0, uv: &cell.uv, page: &cell.page, outline: face.curved().as_deref(), highlighted: false });
         }
+    }
+    for (face, parts) in faces.iter().zip(out.iter_mut()) {
+        let Some(cell) = drawn_cell(face) else { continue };
         let triangles: &[[usize; 3]] = if cell.uv.len() == 3 { &[[0, 1, 2]] } else { &[[0, 1, 2], [0, 2, 3]] };
         let curved = face.curved();
-        for corners in triangles {
-            triangle_id += 1;
+        // How far an opaque part reaches, and one under clear art.
+        let highlighted = crate::lighting::shows_highlight(face.highlight());
+        let reaching = edges.reach(lap::Face { surface: 0, uv: &cell.uv, page: &cell.page, outline: curved.as_deref(), highlighted }, face.seam());
+        let mut mapped = triangles.iter().filter_map(|corners| {
             let pick = |of: &[Point]| corners.iter().map(|k| of.get(*k).copied()).collect::<Option<Vec<Point>>>();
-            let (Some(uv), Some(page)) = (pick(&cell.uv), pick(&cell.page)) else { continue };
-            let (Some(map), Some(window)) = (triangle_map(&uv, &page), counterclockwise(&uv)) else { continue };
+            let (uv, page) = (pick(&cell.uv)?, pick(&cell.page)?);
+            if lap::turn(&page) == 0.0 {
+                return None;
+            }
+            Some((corners, triangle_map(&uv, &page)?, counterclockwise(&uv)?, page))
+        });
+        let mapped = [mapped.next(), mapped.next()];
+        let split = mapped.get(1).is_some_and(Option::is_some);
+        for (half, (corners, map, window, page)) in mapped.into_iter().flatten().enumerate() {
+            triangle_id += 1;
             // A face along an end cap's ring has that edge curved on the page: its parts are cut
             // from a larger triangle and then to the face's own outline, so they reach the curve
-            // where the graphic runs past the end of the profile. A four-cornered face is cut into
-            // two triangles along its diagonal from corner 0 to corner 2: each takes the part of
-            // the outline on its own side of it.
+            // where the graphic runs past the end of the profile. Two drawable triangles split
+            // the outline along the diagonal from corner 0 to corner 2.
             let window = if curved.is_some() { grown(window, 3.0) } else { window };
+            let own = corners.iter().find(|k| **k != 0 && **k != 2).and_then(|k| cell.page.get(*k)).filter(|_| split);
+            let diagonal = own.zip(cell.page.first().zip(cell.page.get(2))).map(|(own, (a, b))| (*a, *b, *own));
+            // An opaque part takes the part of the lapped face on the triangle's side of the
+            // diagonal, and the second triangle's reach past it, over the first one's.
+            let past = |lap: f64| if half > 0 { lap.min(lap::thickness(&page) / 2.0) } else { 0.0 };
+            let windows = reaching.each_ref().map(|reach| {
+                let part = match (&reach.page, diagonal) {
+                    _ if curved.is_some() => None,
+                    (Some(face), Some(line)) => Some(lap::beside(face, lap::moved(line, past(reach.diagonal)))),
+                    (Some(face), None) => Some(face.clone()),
+                    (None, _) => reach.triangle(&cell.page, *corners, past(reach.diagonal)),
+                };
+                let back = map.inverse();
+                let mut lapped: Vec<Point> = part.into_iter().flatten().map(|p| back * p).collect();
+                if lap::turn(&lapped) < 0.0 {
+                    lapped.reverse();
+                }
+                if lapped.len() >= 3 && lapped.iter().all(|p| p.is_finite()) {
+                    lapped
+                } else if curved.is_some() && reach.most() > 0.0 {
+                    reaching_laps(window, map, reach)
+                } else {
+                    window.to_vec()
+                }
+            });
             // The pieces are looked up over the whole of the window they are cut to.
-            let Some(reach) = window.iter().map(|p| Rect::from_points(*p, *p)).reduce(|a, b| a.union(b)) else { continue };
+            let Some(reach) = windows.iter().flatten().map(|p| Rect::from_points(*p, *p)).reduce(|a, b| a.union(b)) else { continue };
             if reach.x1 < all.x0 || reach.x0 > all.x1 || reach.y1 < all.y0 || reach.y0 > all.y1 {
                 continue;
             }
@@ -1205,24 +1342,53 @@ pub(crate) fn surface_parts<F: SurfaceFace>(
                 continue;
             }
             near.sort_unstable();
-            let own = corners.iter().find(|k| **k != 0 && **k != 2).and_then(|k| cell.page.get(*k)).filter(|_| triangles.len() == 2);
-            let rim = curved.as_deref().map(|outline| match (own, cell.page.first(), cell.page.get(2)) {
-                (Some(&toward), Some(&a), Some(&b)) => {
-                    let side = side_of(a, b, toward);
-                    craft_pathops::boolean(outline, FillRule::NonZero, &side, FillRule::NonZero, craft_pathops::BoolOp::Intersect)
+            // The part of an outline on the triangle's side of the diagonal, `lap` past it.
+            let half_of = |outline: &PathData, lap: f64| match diagonal {
+                Some(line) => {
+                    use craft_pathops::{BoolOp, DEFAULT_PRECISION, try_boolean};
+
+                    let side = side_of(lap::moved(line, past(lap)));
+                    try_boolean(outline, FillRule::NonZero, &side, FillRule::NonZero, BoolOp::Intersect, DEFAULT_PRECISION).ok()
                 }
-                _ => outline.clone(),
-            });
-            let rim = rim.as_ref();
-            for k in near {
+                None => Some(outline.clone()),
+            };
+            let exact_rim = curved.as_deref().map(|outline| half_of(outline, 0.0).unwrap_or_default());
+            // The pieces before the last one that is not opaque lie under clear art.
+            let opaque = |k: &usize| pieces.get(*k).is_some_and(takes_lap);
+            let clear = near.iter().rposition(|k| !opaque(k));
+            let used = [clear.is_none_or(|c| c + 1 < near.len()), clear.is_some_and(|c| near.iter().take(c).any(opaque))];
+            let mut rims = [None, None];
+            // Whether the windows need no outline, or have one.
+            let mut kept = [true, true];
+            for ((rim, kept), (reach, used)) in rims.iter_mut().zip(&mut kept).zip(reaching.iter().zip(used)) {
+                if used
+                    && (reach.page.is_some() || !reach.curves.is_empty())
+                    && let Some(outline) = lap::with_strips(curved.as_deref(), &cell.page, reach)
+                    // With nothing moved, `exact_rim` is the cut.
+                    && (past(reach.diagonal) > 0.0 || curved.as_deref() != Some(&outline))
+                {
+                    // The cut along the diagonal counts as a sweep of the outline and four corners.
+                    if diagonal.is_none() || lap::charge_sweep(anchors(&outline).saturating_add(4), &mut clear_work) {
+                        *rim = half_of(&outline, reach.diagonal);
+                    }
+                    *kept = rim.is_some();
+                }
+            }
+            for (place, k) in near.into_iter().enumerate() {
                 let Some(piece) = pieces.get(k) else { continue };
-                let mut path = BezPath::new();
+                let level = takes_lap(piece).then(|| usize::from(clear.is_some_and(|c| place < c)));
+                let own = window.as_slice();
+                let lapped = level.filter(|l| kept.get(*l).is_some_and(|kept| *kept));
+                let window = lapped.and_then(|l| windows.get(l)).map_or(own, Vec::as_slice);
+                let rim = level.and_then(|l| rims.get(l)).and_then(Option::as_ref).or(exact_rim.as_ref());
                 // Each contour is cut only where its own bounds reach the triangle. Each bounds test
                 // counts as one point cut, whether or not the contour reaches it.
                 cut_points = cut_points.saturating_add(piece.boxes.len());
                 if cut_points > MAX_SURFACE_CUTS {
                     return None;
                 }
+                let mut contours = vec![];
+                let mut points = 0usize;
                 for (polygon, b) in piece.polygons.iter().zip(&piece.boxes) {
                     if b.x1 < reach.x0 || b.x0 > reach.x1 || b.y1 < reach.y0 || b.y0 > reach.y1 {
                         continue;
@@ -1231,41 +1397,32 @@ pub(crate) fn surface_parts<F: SurfaceFace>(
                     if cut_points > MAX_SURFACE_CUTS {
                         return None;
                     }
-                    let cut = clip_to(polygon, &window);
-                    let Some((first, rest)) = cut.split_first() else { continue };
-                    path.move_to(map * *first);
-                    rest.iter().for_each(|q| path.line_to(map * *q));
-                    path.close_path();
-                    drawn = drawn.saturating_add(cut.len());
+                    let cut = map_art::clip_convex(polygon, window);
+                    if !cut.is_empty() {
+                        points = points.saturating_add(cut.len());
+                        contours.push(cut);
+                    }
                 }
+                drawn = drawn.saturating_add(points);
                 if drawn > MAX_SURFACE_POINTS {
                     return None;
                 }
+                let cuts = vec![lap::Cuts { contours, window, own }];
+                let (path, rule) = lap::part(cuts, &|_, q| map * q, piece.rule, (rim, exact_rim.as_ref()), (&mut cut_points, &mut clear_work))?;
                 if path.elements().is_empty() {
                     continue;
                 }
-                let (path, rule) = match rim {
-                    Some(outline) => {
-                        let cut = craft_pathops::boolean(
-                            &PathData::from_bezpath(&path),
-                            piece.rule,
-                            outline,
-                            FillRule::NonZero,
-                            craft_pathops::BoolOp::Intersect,
-                        );
-                        (cut.to_bezpath(), FillRule::NonZero)
-                    }
-                    None => (path, piece.rule),
-                };
-                if path.elements().is_empty() {
-                    continue;
-                }
-                // Each part copies its paint into its fill, and into the stroke over its seams when
-                // it takes one.
-                if !crate::revolve::paint_copies_add(copies, 1 + usize::from(takes_seam(piece)), &piece.paint) {
+                let path = PathData::from_bezpath(&path);
+                drawn = drawn.saturating_add(anchors(&path).saturating_sub(points));
+                if drawn > MAX_SURFACE_POINTS {
                     return None;
                 }
-                parts.push(Arc::new(surface_piece(id, piece, (path, rule), map, face, shade)));
+                // Each part copies its paint into its fill.
+                if !crate::revolve::paint_copies_add(copies, 1, &piece.paint) {
+                    return None;
+                }
+                let reaches = level.and_then(|l| reaching.get(l)).map_or(0.0, |reach| reach.most().max(past(reach.diagonal)));
+                parts.push(Arc::new(surface_piece(id, piece, (path, rule), (map, reaches), face, shade)));
             }
         }
     }
@@ -1275,35 +1432,28 @@ pub(crate) fn surface_parts<F: SurfaceFace>(
 }
 
 /// The node of the part `path` (on the page, filled under `rule`) of `piece`, which `map` takes
-/// from the unrolled surface onto `face`.
+/// from the unrolled surface onto `face`, and which reaches at most `over` points past the edges of
+/// the face.
 fn surface_piece<F: SurfaceFace>(
     id: NodeId,
     piece: &Unrolled,
-    (path, rule): (BezPath, FillRule),
-    map: Affine,
+    (path, rule): (PathData, FillRule),
+    (map, over): (Affine, f64),
     face: &F,
     shade: &dyn Fn(&F, vectorcraft_doc::color::Color) -> Paint,
 ) -> Node {
     let gradient_map = map * piece.place;
     // Under several lights a face's light varies across it in each channel: a solid color draws
-    // as the face's own lit art in that color, clipped to the part. An opaque part also draws that
-    // art clipped to a band of the seam stroke's width around its edges, as the other parts take
-    // a stroke over their seams.
+    // as the face's own lit art in that color, clipped to the part. That art reaches as far past
+    // the face as the part does, its corners included.
     if let (Some(c), Some(light)) = (piece.paint.color().filter(|_| matches!(piece.paint, Paint::Solid { .. })), face.rgb_light()) {
-        let lit = Arc::new(crate::lighting::rgb_gradient_art(id, &face.outline_path(), &Paint::solid(c), light));
-        let clipped = |area: &BezPath, rule: FillRule| {
-            let mut clip = Node::path(id, PathData::from_bezpath(area), Appearance::default());
-            if let NodeKind::Path { rule: r, .. } = &mut clip.kind {
-                *r = rule;
-            }
-            Node::new(id, NodeKind::Group { children: vec![Arc::new(clip), lit.clone()], clip: true })
-        };
-        let mut group = clipped(&path, rule);
-        if takes_seam(piece) {
-            let style = craft_geom::kurbo::Stroke::new(SURFACE_SEAM).with_join(craft_geom::kurbo::Join::Round);
-            let band = crate::stroke::expand(&path, &style, SURFACE_TOLERANCE);
-            group = Node::group(id, vec![Arc::new(group), Arc::new(clipped(&band, FillRule::NonZero))]);
+        let seam = (4.0 * over).max(crate::revolve::SEAM_WIDTH);
+        let lit = crate::lighting::rgb_gradient_art(id, &face.outline_path(), &Paint::solid(c), light, seam);
+        let mut clip = Node::path(id, path, Appearance::default());
+        if let NodeKind::Path { rule: r, .. } = &mut clip.kind {
+            *r = rule;
         }
+        let mut group = Node::new(id, NodeKind::Group { children: vec![Arc::new(clip), Arc::new(lit)], clip: true });
         group.opacity = piece.opacity;
         group.blend = piece.blend;
         return group;
@@ -1328,26 +1478,18 @@ fn surface_piece<F: SurfaceFace>(
             }
         }
     }
-    // Parts on neighboring faces meet edge to edge: an opaque part takes a narrow stroke of its
-    // paint over the seam, as the faces do.
-    if takes_seam(piece)
-        && let Some(AppearanceItem::Fill(f)) = appearance.items.first()
-    {
-        let mut seam = vectorcraft_doc::StrokeLayer::new(f.paint.clone(), SURFACE_SEAM);
-        seam.join = vectorcraft_doc::LineJoin::Round;
-        appearance.items.push(AppearanceItem::Stroke(seam));
-    }
-    let mut node = Node::path(id, PathData::from_bezpath(&path), appearance);
+    let mut node = Node::path(id, path, appearance);
     if let NodeKind::Path { rule: r, .. } = &mut node.kind {
         *r = rule;
     }
     node
 }
 
-/// Does each part of `piece` take a stroke of its paint over its seams? Only an opaque part does:
-/// the overlap of a transparent one, of one whose gradient has a stop or a freeform point that is
-/// not fully opaque, or of a pattern, whose tile may hold transparent art, would show.
-fn takes_seam(piece: &Unrolled) -> bool {
+/// Does each part of `piece` reach over the parts on the faces beside its own ([`lap`])? Only an
+/// opaque part does: the overlap of a transparent one, of one whose gradient has a stop or a
+/// freeform point that is not fully opaque, or of a pattern, whose tile may hold transparent art,
+/// would show.
+fn takes_lap(piece: &Unrolled) -> bool {
     let clear = match &piece.paint {
         Paint::Gradient(g) => {
             g.gradient.stops.iter().any(|s| s.opacity < 1.0) || g.freeform.as_ref().is_some_and(|f| f.points.iter().any(|p| p.opacity < 1.0))
@@ -1361,7 +1503,7 @@ fn takes_seam(piece: &Unrolled) -> bool {
 /// A region far larger than the face on the side of the line through `a` and `b` that `toward` is
 /// on: a rectangle with one edge along the line, reaching a thousand times the line's length past
 /// its ends and away from it.
-fn side_of(a: Point, b: Point, toward: Point) -> PathData {
+fn side_of((a, b, toward): (Point, Point, Point)) -> PathData {
     let along = b - a;
     let mut across = Vec2::new(-along.y, along.x);
     if across.dot(toward - a) < 0.0 {
@@ -1375,6 +1517,30 @@ fn side_of(a: Point, b: Point, toward: Point) -> PathData {
     out.line_to(a - wide + far);
     out.close_path();
     PathData::from_bezpath(&out)
+}
+
+/// The triangle's window grown to reach the laps along its face's shared edges.
+fn reaching_laps(window: [Point; 3], map: Affine, reach: &lap::Reach) -> Vec<Point> {
+    let mut page = window.map(|p| map * p);
+    let reversed = lap::turn(&page) < 0.0;
+    if reversed {
+        page.reverse();
+    }
+    let mut extra = reach.most();
+    for (curve, past) in &reach.curves {
+        craft_geom::kurbo::flatten(curve.iter(), SURFACE_TOLERANCE, |el| {
+            if let PathEl::MoveTo(p) | PathEl::LineTo(p) = el {
+                extra = extra.max(map_art::beyond(&page, p, &|_, _| true) + past.lap + 2.0 * SURFACE_TOLERANCE);
+            }
+        });
+    }
+    let back = map.inverse();
+    let mut grown = map_art::grown_window(&page, extra, &|_, _| true);
+    if reversed {
+        grown.reverse();
+    }
+    grown.iter_mut().for_each(|p| *p = back * *p);
+    if grown.len() == window.len() && grown.iter().all(|p| p.is_finite()) { grown } else { window.to_vec() }
 }
 
 /// Triangle `t` scaled by `factor` about its centroid, wound as it was.
@@ -1398,37 +1564,11 @@ fn triangle_map(from: &[Point], to: &[Point]) -> Option<Affine> {
     xf.as_coeffs().iter().all(|v| v.is_finite()).then_some(xf)
 }
 
-/// Triangle `t` wound counterclockwise (y up), as [`clip_to`] reads its window. `None` without
+/// Triangle `t` wound counterclockwise (y up), as [`map_art::clip_convex`] reads its window. `None` without
 /// three corners.
 fn counterclockwise(t: &[Point]) -> Option<[Point; 3]> {
     let [a, b, c] = <[Point; 3]>::try_from(t).ok()?;
     Some(if (b - a).cross(c - a) < 0.0 { [a, c, b] } else { [a, b, c] })
-}
-
-/// The part of `polygon` inside the convex `window` (one step of Sutherland and Hodgman's clip for
-/// each of its edges). A polygon that is not convex keeps its area, with edges along the window's
-/// sides where it leaves and comes back.
-fn clip_to(polygon: &[Point], window: &[Point; 3]) -> Vec<Point> {
-    let mut out = polygon.to_vec();
-    for k in 0..3 {
-        let (a, b) = (window[k], window[(k + 1) % 3]);
-        let side = |p: Point| (b - a).cross(p - a);
-        let input = std::mem::take(&mut out);
-        for (i, &p) in input.iter().enumerate() {
-            let q = input[(i + 1) % input.len()];
-            let (sp, sq) = (side(p), side(q));
-            if sp >= 0.0 {
-                out.push(p);
-            }
-            if (sp >= 0.0) != (sq >= 0.0) {
-                out.push(p.lerp(q, sp / (sp - sq)));
-            }
-        }
-        if out.len() < 3 {
-            return vec![];
-        }
-    }
-    out
 }
 
 /// The bounds of the art symbol `name` of `doc` draws as a graphic, in the symbol's coordinates.
@@ -1878,6 +2018,9 @@ pub fn with_graphic(p: &Value, g: &MappedGraphic) -> Value {
     out.insert(GRAPHICS.into(), Value::Array(list));
     Value::Object(out)
 }
+
+#[path = "lap.rs"]
+mod lap;
 
 #[path = "map_art.rs"]
 pub(crate) mod map_art;

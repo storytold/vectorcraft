@@ -70,6 +70,9 @@ fn a_copy_the_fonts_change_under_as_it_is_restored_is_laid_out_again() {
         }
     }
 
+    if !crate::tests::in_own_process("tests::recovery::a_copy_the_fonts_change_under_as_it_is_restored_is_laid_out_again") {
+        return;
+    }
     let (mut s, store) = session();
     s.execute("file.recovery.save", &json!({})).unwrap();
     drop(s);
