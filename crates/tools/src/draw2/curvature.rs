@@ -11,7 +11,8 @@
 //!
 //! It edits any selected path too, whatever drew it, keeping its shape except where edited
 //! (#798). A click on one of its points makes that the current point (direct-selected); a drag
-//! moves it and re-curves through its smooth neighbours ([`curvature_move_reflow`]); double-click, or
+//! moves it and re-solves the handles of every smooth curvature-style point on the subpath
+//! ([`curvature_move_reflow`]); double-click, or
 //! Alt-click on any point but an end of an open path, toggles it between smooth and corner. An
 //! Alt-click on an end of an open path makes it the current point without changing it, so the
 //! next click goes on from it. Backspace/Delete removes the current point, the curve
@@ -21,12 +22,14 @@
 //! on from it ([`curvature_extend`]): the old segments keep their shape, the new ones curve
 //! through the new points, and a click on the path's other end closes it. Each edit is one
 //! `path.curvatureEdit`, `path.convertAnchor` or `path.removeAnchor` (one undo step).
+//! Double-clicking an unselected path selects it whole for editing (inside its group or compound
+//! path when it has one); a point of a selected path still toggles between smooth and corner.
 
 use std::borrow::Cow;
 
 use craft_geom::{Anchor, AnchorKind, BezPath, Point, SubPath, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::{NodeId, Selection};
+use vectorcraft_doc::{NodeId, NodeKind, Selection};
 
 use super::{FEEDBACK, anchor_in, curvature_spline, editable_paths, end_handle, segment_in, smooth_handles};
 use crate::guides::{DrawSnap, Leave, Targets};
@@ -320,10 +323,27 @@ pub fn curvature_move(sp: &mut SubPath, i: usize, q: Point) -> bool {
     move_point(sp, i, q, false)
 }
 
-/// Move an existing Curvature point and recompute both handles of its adjacent smooth anchors.
-/// Their positions, corners, and anchors past those neighbours keep their existing geometry.
+/// Move an existing Curvature point and re-solve the handles of every smooth curvature-style
+/// point on the whole subpath, so the whole curve relaxes. Corners keep their kind and handles
+/// (apart from the chord scaling the adjacent ones already get), and smooth points with authored
+/// Pen handles keep their handles except for the adjacent smooth blend. False when there is no
+/// anchor `i`.
 pub fn curvature_move_reflow(sp: &mut SubPath, i: usize, q: Point) -> bool {
     move_point(sp, i, q, true)
+}
+
+/// Whether anchor `i` of `sp` curves by the Curvature tool's own rule: a smooth point with two
+/// distinct neighbours whose handles are exactly [`smooth_handles`] for them. Authored Pen
+/// handles, and points made by another tool, do not match and are left alone by a full reflow.
+fn is_curvature_smooth(sp: &SubPath, i: usize) -> bool {
+    let Some(&a) = sp.anchors.get(i) else { return false };
+    let [Some(prev), Some(next)] = neighbours(sp, i) else { return false };
+    if a.kind != AnchorKind::Smooth || prev == next {
+        return false;
+    }
+    let Some((h_in, h_out)) = smooth_handles(sp.anchors[prev].p, a.p, sp.anchors[next].p) else { return false };
+    let tol = 1e-6 * (1.0 + a.p.distance(a.h_in).max(a.p.distance(a.h_out)));
+    a.h_in.distance(h_in) <= tol && a.h_out.distance(h_out) <= tol
 }
 
 fn move_point(sp: &mut SubPath, i: usize, q: Point, reflow: bool) -> bool {
@@ -333,6 +353,7 @@ fn move_point(sp: &mut SubPath, i: usize, q: Point, reflow: bool) -> bool {
     }
     let mut own = [a.h_in - a.p, a.h_out - a.p];
     let adjacent = neighbours(sp, i);
+    let curvature_style: Vec<bool> = if reflow { (0..sp.anchors.len()).map(|j| is_curvature_smooth(sp, j)).collect() } else { Vec::new() };
     let previous_fits = if reflow { adjacent.map(|j| j.and_then(|j| neighbor_fit(sp, j).map(|fit| (sp.anchors[j], fit)))) } else { [None, None] };
     for (side, j) in adjacent.into_iter().enumerate() {
         let Some(b) = j.and_then(|j| sp.anchors.get_mut(j)) else { continue };
@@ -345,8 +366,21 @@ fn move_point(sp: &mut SubPath, i: usize, q: Point, reflow: bool) -> bool {
     let mut m = Anchor { p: q, h_in: q + own[0], h_out: q + own[1], kind: a.kind };
     if reflow {
         sp.anchors[i] = m;
+        // Every smooth curvature-style point on the subpath relaxes to the rule from the current
+        // positions; authored Pen handles and corners are left alone.
+        for j in 0..sp.anchors.len() {
+            if j == i || !curvature_style.get(j).copied().unwrap_or(false) {
+                continue;
+            }
+            if let Some(([h_in, h_out], _)) = neighbor_fit(sp, j) {
+                let b = &mut sp.anchors[j];
+                (b.h_in, b.h_out) = (h_in, h_out);
+            }
+        }
         for (j, before) in adjacent.into_iter().zip(previous_fits) {
-            if let Some((j, (original, before))) = j.zip(before) {
+            if let Some((j, (original, before))) = j.zip(before)
+                && !curvature_style.get(j).copied().unwrap_or(false)
+            {
                 refit_neighbor(sp, j, original, before, a.p.distance(q));
             }
         }
@@ -711,6 +745,16 @@ fn current_end(cx: &ToolContext) -> Option<End> {
     let start = ai == 0 && n > 1;
     let (p, other) = if start { (first, last) } else { (last, first) };
     Some(End { id, si, start, anchors: n, p, other })
+}
+
+/// The topmost editable path under `p`, with the part of a compound path at `p`: the path a
+/// double-click selects. None where the art under `p` is not a path (or a compound path's part).
+fn path_under(cx: &ToolContext, p: Point) -> Option<NodeId> {
+    let hit = vectorcraft_doc::hit::hit_test(cx.doc, p, cx.selection_hit_options())?;
+    let path = vectorcraft_doc::hit::compound_part_hit(cx.doc, hit.leaf, p, cx.pick_tol()).unwrap_or(hit.leaf);
+    let editable = cx.doc.editable();
+    let is_path = cx.doc.node(path).is_some_and(|n| matches!(n.kind, NodeKind::Path { guide: false, .. }));
+    (is_path && editable(path) && crate::in_isolation(cx.doc, cx.isolation, path)).then_some(path)
 }
 
 /// Make anchor `(id, si, ai)` the current point.
@@ -1189,7 +1233,13 @@ impl Tool for CurvatureTool {
             }
             PointerKind::DoubleClick => {
                 if active.is_none() {
-                    return anchor_in(cx, editable_paths(cx), p, point_tol(cx)).and_then(|hit| toggle(cx, hit)).into_iter().collect();
+                    if let Some(hit) = anchor_in(cx, editable_paths(cx), p, point_tol(cx)) {
+                        return toggle(cx, hit).into_iter().collect();
+                    }
+                    // An unselected path is selected whole for editing; a selected path away from its
+                    // points keeps its selection.
+                    let path = path_under(cx, p).filter(|id| !cx.selection.contains(*id));
+                    return path.map(|id| Action::Exec("select.set".into(), json!({"ids": [id.0]}))).into_iter().collect();
                 }
                 let Some(i) = self.drawing(cx).and_then(|d| d.hit_point(cx, p)) else { return vec![] };
                 self.pts[i].1 = !self.pts[i].1;

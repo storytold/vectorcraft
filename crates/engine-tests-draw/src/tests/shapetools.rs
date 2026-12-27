@@ -3152,6 +3152,37 @@ fn canceling_a_drawing_group_keeps_a_batch_preference_change_before_switching_do
     assert_eq!(replay.prefs.select_newly_drawn_objects, s.prefs.select_newly_drawn_objects);
 }
 
+/// Switching from the Pen to the Curvature tool clears the Pen's automatic endpoint pick while
+/// keeping the drawn path selected: a click on a segment inserts a point and a drag on that point
+/// edits it instead of extending the path from the last Pen anchor.
+#[test]
+fn switching_from_the_pen_to_curvature_edits_the_path_instead_of_extending_it() {
+    let mut s = new_doc();
+    s.select_tool("pen", view()).unwrap();
+    pen_clicks(&mut s, &[(100.0, 300.0), (200.0, 200.0), (300.0, 300.0)]);
+    let path = newest(&s);
+    assert_eq!(selected(&s), [path]);
+    assert_eq!(s.doc().unwrap().selection.pen_endpoint.0, Some((path, (0, 2))));
+
+    s.select_tool("curvature", view()).unwrap();
+    let selection = &s.doc().unwrap().selection;
+    assert_eq!(selection.objects, [path]);
+    assert!(selection.anchors.is_empty(), "the automatic endpoint pick is cleared");
+    assert_eq!(selection.pen_endpoint.0, None);
+
+    // A click on a segment adds a point; the path does not extend.
+    gesture(&mut s, NONE, &[(PointerKind::Down, 150.0, 250.0), (PointerKind::Up, 150.0, 250.0)]);
+    let anchors = |s: &Session| s.doc().unwrap().doc.node(path).and_then(|n| n.path_data()).map(|p| p.subpaths[0].anchors.clone()).unwrap();
+    assert_eq!(anchors(&s).len(), 4, "the click inserts a point");
+    assert!(anchors(&s)[1].p.distance(Point::new(150.0, 250.0)) < 1e-6);
+
+    // Dragging the new point edits it, and the path still has four anchors.
+    gesture(&mut s, NONE, &[(PointerKind::Down, 150.0, 250.0), (PointerKind::Drag, 150.0, 320.0), (PointerKind::Up, 150.0, 320.0)]);
+    assert_eq!(anchors(&s).len(), 4);
+    assert!(anchors(&s)[1].p.distance(Point::new(150.0, 320.0)) < 1e-6);
+    assert_eq!(selected(&s), [path]);
+}
+
 /// The Curvature tool: Enter, or a click on the first point that closes the path, ends the path;
 /// with the preference off the selection from before it comes back.
 #[test]

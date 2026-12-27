@@ -403,6 +403,22 @@ fn appended_anchor(cx: &ToolContext, id: NodeId, subpath: Option<usize>) -> Opti
     (path == id && Some(anchor) == last_anchor(cx, id, subpath)).then_some(anchor)
 }
 
+/// The action that keeps the selection whole while clearing the automatic endpoint pick the Pen
+/// left on the path it drew. None when no automatic pick is there, or explicit anchors or segments
+/// were picked.
+fn clear_pen_endpoint_pick(cx: &ToolContext) -> Option<Action> {
+    let (path, anchor) = cx.selection.pen_endpoint.0?;
+    let picks = cx.selection.anchors.get(&path)?;
+    if cx.selection.anchors.len() != 1 || picks.len() != 1 || !picks.contains(&anchor) || !cx.selection.segments.is_empty() {
+        return None;
+    }
+    let whole = cx.selection.objects.as_slice() == [path]
+        || cx.doc.parent_of(path).is_some_and(|parent| {
+            cx.selection.objects.as_slice() == [parent] && cx.doc.node(parent).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }))
+        });
+    whole.then(|| Action::Exec("select.set".into(), json!({"ids": crate::json_ids(&cx.selection.objects)})))
+}
+
 fn reselect_after_close(cx: &ToolContext, before: DrawingSelection, id: NodeId, subpath: Option<usize>, at_press: &Selection) -> Option<Action> {
     let path = cx.doc.node(id)?.path_data()?;
     let closing = subpath.and_then(|si| path.subpaths.get(si)).or_else(|| path.subpaths.last())?;
@@ -797,6 +813,10 @@ impl Tool for PenTool {
             && cx.doc.node(parent).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }))
         {
             acts.push(Action::Exec("select.set".into(), json!({"ids": [parent.0]})));
+            return acts;
+        }
+        if let Some(action) = clear_pen_endpoint_pick(cx) {
+            acts.push(action);
         }
         acts
     }

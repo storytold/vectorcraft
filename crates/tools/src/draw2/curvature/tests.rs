@@ -203,6 +203,71 @@ fn reflow_turns_adjacent_smooth_anchors_and_stops_at_corners() {
     }
 }
 
+/// A full reflow relaxes every smooth curvature-style point on the subpath to the rule, keeps
+/// corners and authored Pen handles as they are, and changes segments well away from the drag.
+#[test]
+fn reflow_relaxes_the_whole_subpath_and_keeps_corners_and_authored_handles() {
+    let points: Vec<_> = [(0.0, 80.0), (70.0, 30.0), (144.0, 75.0), (217.0, 120.0), (300.0, 72.0), (375.0, 45.0), (450.0, 102.0), (520.0, 60.0)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (x, y))| (pt(x, y), i == 5))
+        .collect();
+    let mut original = curvature_spline(&points, false);
+    // Give the smooth point after the corner authored Pen handles, off the Curvature rule.
+    let authored = Anchor::with_handles(pt(450.0, 102.0), pt(420.0, 80.0), pt(480.0, 140.0));
+    original.anchors[6] = authored;
+    let authored_is_curvature = is_curvature_smooth(&original, 6);
+    assert!(!authored_is_curvature);
+    let curvature: Vec<usize> = (0..original.anchors.len()).filter(|&j| is_curvature_smooth(&original, j)).collect();
+    assert!(curvature.contains(&1) && curvature.contains(&2) && curvature.contains(&3) && curvature.contains(&4), "{curvature:?}");
+    let corner_before = original.anchors[5];
+    let mut edited = original.clone();
+    let moved = pt(206.0, 196.0);
+    assert!(curvature_move_reflow(&mut edited, 3, moved));
+    for (i, (before, after)) in original.anchors.iter().zip(&edited.anchors).enumerate() {
+        assert_eq!(after.p, if i == 3 { moved } else { before.p });
+        assert_eq!(after.kind, before.kind);
+    }
+    // Every smooth curvature-style point now follows the rule for its neighbours.
+    for &j in &curvature {
+        if j == 3 {
+            continue;
+        }
+        let prev = neighbours(&edited, j)[0].unwrap();
+        let next = neighbours(&edited, j)[1].unwrap();
+        let want = smooth_handles(edited.anchors[prev].p, edited.anchors[j].p, edited.anchors[next].p).unwrap();
+        let a = edited.anchors[j];
+        let tol = 1e-6 * (1.0 + a.p.distance(a.h_in).max(a.p.distance(a.h_out)));
+        assert!(a.h_in.distance(want.0) <= tol && a.h_out.distance(want.1) <= tol, "point {j}: {a:?} != {want:?}");
+    }
+    // The corner and the authored handle stay as they were.
+    assert_eq!(edited.anchors[5], corner_before);
+    assert_eq!(edited.anchors[6], authored);
+    // Segments away from the dragged point change too: its neighbours' far sides changed.
+    assert_ne!(edited.segment(1), original.segment(1));
+    assert_ne!(edited.segment(4), original.segment(4));
+    assert_eq!(edited.segment(0), original.segment(0), "a segment whose two positions and handles did not change stays");
+}
+
+/// Even a tiny nudge fully relaxes adjacent curvature-style points at once, not only as the move
+/// grows large.
+#[test]
+fn reflow_fully_relaxes_curvature_points_on_a_small_nudge() {
+    let points = [(0.0, 80.0), (70.0, 30.0), (144.0, 75.0), (217.0, 120.0), (300.0, 72.0), (375.0, 45.0), (450.0, 102.0)];
+    let original = curvature_spline(&points.map(|(x, y)| (pt(x, y), false)), true);
+    let mut edited = original.clone();
+    assert!(curvature_move_reflow(&mut edited, 3, pt(217.001, 120.001)));
+    for j in 0..edited.anchors.len() {
+        if j == 3 || !is_curvature_smooth(&original, j) {
+            continue;
+        }
+        let prev = neighbours(&edited, j)[0].unwrap();
+        let next = neighbours(&edited, j)[1].unwrap();
+        let (h_in, h_out) = smooth_handles(edited.anchors[prev].p, edited.anchors[j].p, edited.anchors[next].p).unwrap();
+        assert_eq!((edited.anchors[j].h_in, edited.anchors[j].h_out), (h_in, h_out), "point {j}");
+    }
+}
+
 #[test]
 fn reflow_fits_the_dragged_point_to_the_new_neighbor_tangents() {
     let original = wave();
@@ -591,6 +656,55 @@ fn double_click_on_a_curved_end_makes_it_a_corner() {
     let cx = quiet(&d, &s, &p);
     let a = CurvatureTool::default().pointer(&cx, &PointerEvent::new(PointerKind::DoubleClick, 100.0, 300.0));
     assert!(a.iter().any(|a| matches!(a, Action::Exec(c, v) if c == "path.convertAnchor" && v["anchor"] == 0 && v["to"] == "corner")), "{a:?}");
+}
+
+/// Double-clicking an unselected path selects it whole for editing, without toggling a point.
+#[test]
+fn double_click_on_an_unselected_path_selects_it() {
+    let sp = wave();
+    let (d, id) = doc_with(sp.clone());
+    let (s, p) = (Selection::default(), paint());
+    let cx = quiet(&d, &s, &p);
+    let at = sp.segment(1).eval(0.5);
+    let a = CurvatureTool::default().pointer(&cx, &PointerEvent::new(PointerKind::DoubleClick, at.x, at.y));
+    assert_eq!(a, vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))], "{a:?}");
+}
+
+/// A double-click on a path inside a group selects the path itself, entering the group context.
+#[test]
+fn double_click_on_a_path_in_a_group_selects_the_path() {
+    let mut d = Document::new(800.0, 600.0);
+    let l = d.layers[0].id;
+    let (group, id) = (d.alloc_id(), d.alloc_id());
+    let sp = SubPath::polyline(&[pt(100.0, 300.0), pt(300.0, 300.0)], false);
+    let path = Node::path(id, PathData::single(sp), Appearance::default_art());
+    d.insert(Some(l), 0, Node::new(group, vectorcraft_doc::NodeKind::Group { children: vec![std::sync::Arc::new(path)], clip: false })).unwrap();
+    let (s, p) = (Selection::default(), paint());
+    let cx = quiet(&d, &s, &p);
+    let a = CurvatureTool::default().pointer(&cx, &PointerEvent::new(PointerKind::DoubleClick, 200.0, 300.0));
+    assert_eq!(a, vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))], "{a:?}");
+}
+
+/// A double-click on a compound path's part selects that part for editing.
+#[test]
+fn double_click_on_a_compound_path_part_selects_the_part() {
+    let mut d = Document::new(800.0, 600.0);
+    let l = d.layers[0].id;
+    let (compound, a_id, b_id) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+    let part = |id, y| {
+        let sp = SubPath::polyline(&[pt(100.0, y), pt(300.0, y)], false);
+        std::sync::Arc::new(Node::path(id, PathData::single(sp), Appearance::default_art()))
+    };
+    let mut node = Node::new(
+        compound,
+        vectorcraft_doc::NodeKind::Compound { children: vec![part(a_id, 300.0), part(b_id, 200.0)], rule: craft_geom::FillRule::NonZero },
+    );
+    node.appearance = Appearance::default_art().into();
+    d.insert(Some(l), 0, node).unwrap();
+    let (s, p) = (Selection::default(), paint());
+    let cx = quiet(&d, &s, &p);
+    let a = CurvatureTool::default().pointer(&cx, &PointerEvent::new(PointerKind::DoubleClick, 200.0, 300.0));
+    assert_eq!(a, vec![Action::Exec("select.set".into(), json!({"ids": [a_id.0]}))], "{a:?}");
 }
 
 /// An Alt-click on either end of a selected open path makes it the current point without
