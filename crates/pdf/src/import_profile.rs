@@ -371,10 +371,12 @@ pub(crate) fn adopt_cmyk(pdf: &Pdf, painted: impl FnOnce() -> bool, doc: &mut Do
 /// Tag `doc` with the profile `bytes` a file holds for its colours of `model` (registered as the
 /// document's own unless a profile already available has those bytes) and keep it with the document
 /// → an error, `doc` left as it was, when the profile can't be used or is not one of that model.
-/// Another file of the sRGB profile tags `doc` with the built-in one, whose colours are the same.
+/// Another file of the sRGB profile, one whose header gives another size included, tags `doc` with the
+/// built-in one, whose colours are the same.
 pub fn tag_icc(doc: &mut Document, bytes: &[u8], model: ColorMode) -> Result<(), cms::CmsError> {
     let mut name = cms::IccProfile::from_bytes(None, bytes)?.name;
-    if model == ColorMode::Rgb && valid_icc(bytes, *b"RGB ") && source_profile(Some(bytes), true).is_none() {
+    let sized = cms::icc::sized(bytes);
+    if model == ColorMode::Rgb && valid_icc(&sized, *b"RGB ") && source_profile(Some(&sized), true).is_none() {
         doc.color_profiles.rgb = Some(cms::SRGB.to_string());
         return Ok(());
     }
