@@ -75,6 +75,15 @@ pub fn color_settings_key(cms: &vectorcraft_color::cms::Cms) -> u64 {
     h.finish()
 }
 
+/// Whether `n` is a CMYK image `doc` shows through the CMYK profile its file embeds, when that one
+/// is usable: an RGB document does with [`vectorcraft_doc::NodeExtras::embedded_profile`], and a
+/// CMYK document draws every image's inks through its own profile. For [`cmyk_rgba`].
+pub fn shows_embedded_profile(doc: &Document, n: &Node) -> bool {
+    n.extras().embedded_profile
+        && doc.color_mode != vectorcraft_doc::ColorMode::Cmyk
+        && matches!(&n.kind, NodeKind::Image(im) if doc.image_blob(im).is_some_and(vectorcraft_doc::ImageBlob::is_cmyk))
+}
+
 /// Art made to measure an object ([`Renderer::measured`]): the object, its art, and the key of
 /// what the art read from outside the object (`None`: nothing), with its warnings.
 type MeasuredArt = (Arc<Node>, Arc<Node>, Option<u64>, frame::FxArtWarnings);
@@ -579,6 +588,13 @@ pub struct Renderer {
     /// The stack of the image node being drawn, set for [`Self::draw_image_in`] by its caller
     /// ([`Self::stack_of`]).
     stacked: Option<stacked::Stack>,
+    /// While the image of a mesh-warped image's piece is drawn through a clip layer or a mask, the
+    /// piece's outline in the document: all that shows of the image. It stays until the piece is
+    /// done, because a knockout group draws the image twice.
+    piece_clip: Option<BezPath>,
+    /// The kept tiles that the tiny pieces of the bent images in this frame share, one for each level
+    /// of an image: neighboring pieces can draw from different levels.
+    kept_tiles: Vec<renderer::KeptTiles>,
     /// The address of the document whose page is being drawn ([`Self::draw_page`]), 0 when none:
     /// images are drawn as stacks only there ([`Self::stack_of`]).
     stacked_page: usize,
@@ -634,8 +650,8 @@ mod view_items;
 
 pub use bounds::{
     drawn_bounds, drawn_bounds_with, drawn_bounds_with_brush_art, drawn_outline, drawn_outlines, effect_bounds, effect_bounds_without_brush_art,
-    effect_source_bounds, export_bounds, output_bounds, painted_bounds, painted_bounds_with, rasterize_bounds, rasterize_bounds_with,
-    rasterize_stage, rasterizes_in,
+    effect_source_bounds, export_bounds, output_bounds, painted_bounds, painted_bounds_with, painted_extent, painted_extent_with, rasterize_bounds,
+    rasterize_bounds_with, rasterize_stage, rasterizes_in,
 };
 pub use frame::FrameStats;
 use frame::{

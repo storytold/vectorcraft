@@ -29,7 +29,8 @@ use crate::import_scan::{
     FontNames, MAX_NESTING, Ocgs, Scan, TextKnockout, TextOverprint, Walked, all_on, reopen_changes_visibility, scan_page, tag_key,
 };
 use crate::import_shading::{
-    FunctionBudget, FunctionPaint, clipped, extend_clip, fold_stop_opacity, function_paint, gradient_shape, mesh_shading, shading_gradient,
+    FunctionBudget, FunctionPaint, background_paint, box_clip, clipped, extend_clip, fold_stop_opacity, function_paint, gradient_shape, mesh_shading,
+    shading_gradient,
 };
 use crate::import_text::{Families, LineFacts, Look, Placement, TextLine, TypeStroke, Upright};
 use crate::{CropTo, ImportOptions, ImportReport, PdfError, TextAs};
@@ -38,11 +39,13 @@ mod actual_text;
 mod actual_text_parts;
 mod builder;
 mod cid;
+mod cover;
 mod device;
 mod entry;
 mod reshaped;
 mod state;
 mod stretched;
+mod type3_size;
 
 pub(crate) use cid::replacement;
 #[cfg(test)]

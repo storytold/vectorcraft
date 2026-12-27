@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
-use vectorcraft_color::Paint;
+use vectorcraft_color::{Paint, cms};
 use vectorcraft_doc::links::hash_bytes;
 use vectorcraft_doc::placed_document::{PREVIEW_MAX, PREVIEW_PX_PER_PT, ReadDocument, key_for};
 use vectorcraft_doc::{Appearance, ColorMode, Document, ImageBlob, LinkInfo, Node, NodeKind, PageBox, PlacedDocument, PlacementOptions};
@@ -206,8 +206,9 @@ fn loaded_art(
     if let Some(base) = base
         && let Some(_reading) = Reading::enter(bytes)
     {
-        super::super::links::resolve(&mut l.doc, base, false, false);
+        let links = super::super::links::resolve(&mut l.doc, base, false, false);
         l.clear_resolved_link_warnings();
+        l.warnings.extend(links.warnings);
     }
     vectorcraft_doc::cancel::check()?;
     l.doc.drop_edit_modes();
@@ -382,6 +383,10 @@ pub(crate) struct Source {
     pub warnings: Vec<String>,
     /// The colour mode the file's art was read in (a PDF page painted mostly in CMYK reads in CMYK).
     pub color_mode: ColorMode,
+    /// The receiving color settings when reading the placed file resolved PSD spot channels.
+    pub spot_psd_settings: Option<cms::ColorSettings>,
+    /// Resolved ICC identities, which can change independently of the profile names.
+    spot_psd_profile_ids: (Option<u64>, Option<u64>),
     /// [`DocumentArt::editing_data`].
     pub editing_data: bool,
 }
@@ -442,10 +447,22 @@ fn read_source(
     let opened = shared.map(|f| f.opened);
     let shared = shared.map(|f| f.bytes);
     let key = document_key(name, bytes, hash, page, bounding, page_box);
+    let active = cms::active();
     // Resolving its links depends on where the file is and on what the caller may read, so a hit
-    // needs the same path, and nothing is shared with or from a confined (automation) caller.
+    // needs the same path. Spot PSDs also depend on the receiving color settings.
     let confined = crate::file_access::current().is_some();
-    if !confined && let Some((_, mut s)) = lock_memo().iter().find(|(at, s)| s.key == key && at.as_deref() == path).cloned() {
+    if !confined
+        && let Some((_, _, mut s)) = lock_memo()
+            .iter()
+            .find(|(at, cached_key, s)| {
+                *cached_key == key
+                    && at.as_deref() == path
+                    && s.spot_psd_settings
+                        .as_ref()
+                        .is_none_or(|settings| settings == active.settings() && s.spot_psd_profile_ids == active.resolved_profile_ids())
+            })
+            .cloned()
+    {
         // The same bytes: the copy given is kept instead, so the pages that share it go on sharing.
         if let Some(b) = shared {
             s.blob.bytes = b.clone();
@@ -454,6 +471,15 @@ fn read_source(
         return Ok(s);
     }
     let a = opened_document_art(name, (bytes, opened, shared.is_some()), Some(LinkBase::file(path)), page, bounding, page_box, cmd)?;
+    let spot_psd_settings = a.doc.images.values().any(ImageBlob::is_psd_separated).then(|| active.settings().clone());
+    let spot_psd_profile_ids = spot_psd_settings.as_ref().map_or((None, None), |_| active.resolved_profile_ids());
+    // Two placements of the same bytes can hold different PSD process values and swatches.
+    let placed_key = if let Some(encoded) = spot_psd_settings.as_ref().and_then(|settings| serde_json::to_vec(&(settings, spot_psd_profile_ids)).ok())
+    {
+        format!("{key}-{}", hash_bytes(&encoded))
+    } else {
+        key.clone()
+    };
     // Primed reads are the same as reads through the loader.
     let (doc, art) = for_drawing(a.doc, group(a.nodes, a.clip));
     let (doc, art) = doc.read_with_open_fills_hidden(art);
@@ -461,7 +487,7 @@ fn read_source(
     let mut blob = ImageBlob { mime: mime(name, &bytes).into(), bytes, proxy: None, file_font: Default::default() };
     let shown = PlacedDocument {
         link: LinkInfo { page: Some(page), ..LinkInfo::new(path.unwrap_or(name)) },
-        key: key.clone(),
+        key: placed_key.clone(),
         bounding,
         page_box,
         width: a.frame.width(),
@@ -474,14 +500,24 @@ fn read_source(
     // Drawing it needn't read it again.
     vectorcraft_doc::cancel::check()?;
     vectorcraft_doc::placed_document::prime(&shown, blob.bytes.clone(), (doc, art, a.frame));
-    let s = Source { blob, key, page_box, frame: a.frame, warnings: a.warnings, color_mode, editing_data };
+    let s = Source {
+        blob,
+        key: placed_key,
+        page_box,
+        frame: a.frame,
+        warnings: a.warnings,
+        color_mode,
+        spot_psd_settings,
+        spot_psd_profile_ids,
+        editing_data,
+    };
     if !confined {
         let mut m = lock_memo();
         vectorcraft_doc::cancel::check()?;
         if m.len() >= MEMO_SIZE {
             m.remove(0);
         }
-        m.push((path.map(str::to_string), s.clone()));
+        m.push((path.map(str::to_string), key, s.clone()));
     }
     Ok(s)
 }
@@ -489,10 +525,12 @@ fn read_source(
 /// The most files remembered.
 const MEMO_SIZE: usize = 32;
 
-/// Files read lately for placing, by key.
-static MEMO: std::sync::Mutex<Vec<(Option<String>, Source)>> = std::sync::Mutex::new(Vec::new());
+/// Files read lately for placing, by path and file/page key.
+type Sources = Vec<(Option<String>, String, Source)>;
 
-fn lock_memo() -> std::sync::MutexGuard<'static, Vec<(Option<String>, Source)>> {
+static MEMO: std::sync::Mutex<Sources> = std::sync::Mutex::new(Vec::new());
+
+fn lock_memo() -> std::sync::MutexGuard<'static, Sources> {
     // Entries are only pushed and removed: a panic while held leaves it whole.
     MEMO.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }

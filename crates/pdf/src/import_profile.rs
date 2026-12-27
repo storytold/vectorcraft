@@ -197,7 +197,7 @@ struct Probe {
     /// How many times each art was read for the setting that colours it.
     settings: HashMap<u128, u32>,
     nested: u32,
-    /// Inside an alpha soft mask, where an import reads stencils as white (but for a shading that paints one).
+    /// Inside an alpha soft mask, where an import reads stencils as white, and the area of a pattern that paints one.
     white_images: bool,
     found: bool,
 }
@@ -244,15 +244,18 @@ impl Probe {
             Paint::Pattern(p) => match p.as_ref() {
                 Pattern::Shading(sp) => self.found = is_icc_cmyk(&sp.shading.color_space),
                 Pattern::Tiling(t) => {
-                    // A cell keeps its colours in an alpha mask too, as in an import.
-                    let outer = std::mem::take(&mut self.white_images);
                     let setting = setting(paint);
-                    let key = Nested { art: t.cache_key(), paint: (0, false), setting, stroke: stroke && setting.is_some(), white_images: false };
+                    let key = Nested {
+                        art: t.cache_key(),
+                        paint: (0, false),
+                        setting,
+                        stroke: stroke && setting.is_some(),
+                        white_images: self.white_images,
+                    };
                     // A cell whose content can't be decoded is empty.
                     self.nested(key, |p| {
                         let _ = t.interpret(p, Affine::IDENTITY, stroke);
                     });
-                    self.white_images = outer;
                 }
             },
         }
@@ -308,11 +311,10 @@ impl<'a> Device<'a> for Probe {
     }
     fn draw_image(&mut self, image: Image<'a, '_>, _: Affine) {
         if let Image::Stencil(s) = image {
-            // Read as white, only a shading's own area is read with it.
-            let shading = |paint: &Paint<'_>| matches!(paint, Paint::Pattern(p) if matches!(p.as_ref(), Pattern::Shading(_)));
+            // Read as white, one painted in a colour takes nothing from it.
             s.with_stencil(
                 |_, paint| {
-                    if !self.white_images || shading(paint) {
+                    if !self.white_images || matches!(paint, Paint::Pattern(_)) {
                         self.paint(paint, false);
                     }
                 },

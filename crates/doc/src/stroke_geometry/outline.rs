@@ -22,7 +22,8 @@ use super::expand::expand_lobes;
 use super::width::{corner_outline, flatten, starts_along};
 use super::{
     StrokePieces, aligned_width, is_closed, line_outline, line_outline_pieces, line_outline_untrimmed, lobe_outline, note_lobe_fallback,
-    note_trimmed_outline, outline_by, plain_outline, profile_outline, stroke_pieces, trim_key, trims_inner_lobes, width_outline_untrimmed,
+    note_trimmed_outline, outline_by, plain_outline, point_dots, profile_outline, stroke_pieces, trim_key, trims_inner_lobes,
+    width_outline_untrimmed,
 };
 
 /// Flattening/fitting tolerance of written and outlined strokes (document points).
@@ -702,6 +703,27 @@ impl Written {
                 path_bounds.inflate(r, r)
             }
             WrittenShape::Fill(fills) => fills.iter().map(Shape::bounding_box).fold(path_bounds, |a, b| a.union(b)),
+        }
+    }
+
+    /// The stroke for PDF and PostScript, whose stroke operators paint a subpath that never leaves
+    /// its first point only with round caps (ISO 32000-1, 8.5.3.2): one that would lose the square
+    /// dot of a projecting cap there is its filled outline. With `all_dots`, for a file that can't
+    /// hold the stroke of a path all in one point, so is one with the round dot of such a path.
+    /// Dashed strokes have no dots there on the canvas either ([`line_outline`]). `bp` and `st` are
+    /// those given to [`for_writer`].
+    pub fn with_dots(self, bp: &BezPath, st: &StrokeLayer, all_dots: bool) -> Self {
+        let dashed = st.dash.as_ref().is_some_and(|d| d.is_dashed());
+        let lost = match st.cap {
+            LineCap::Butt => false,
+            LineCap::Round => all_dots,
+            LineCap::Square => all_dots || !point_dots(bp).is_empty(),
+        };
+        match self.shape {
+            WrittenShape::Stroke { width } if lost && !dashed => {
+                Self { shape: WrittenShape::Fill(vec![line_outline(bp, st, width, OUTLINE_TOL)]), ..self }
+            }
+            _ => self,
         }
     }
 }

@@ -99,7 +99,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "showSelectionCountInControlBar",
-        "When two or more objects are selected, prefixes the Control bar's object label with the number of selected objects in parentheses.",
+        "When two or more objects are selected, prefixes the Control bar's object label with the number of selected objects in parentheses, and shows selected anchor point, closed path, and open path counts on hover.",
     ),
     ("trackpadRotateView", "A two-finger rotate gesture on a trackpad rotates the canvas view."),
     ("panWithSpaceWithoutClick", "Move the pointer to pan while holding Space. When off, hold Space and drag with the primary button."),
@@ -179,6 +179,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "artboardsPanelSelectsTool",
         "Clicking an unlocked artboard's row in the Artboards panel also chooses the Artboard tool; off, the click only makes the artboard active.",
     ),
+    ("actionStudioAutoRecord", "Starts Action Studio recording automatically when VectorCraft opens; off, recording starts paused."),
     // Type
     (
         "typeSizeIncrement",
@@ -517,6 +518,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "From now on, documents you open or create open as tabs; off, each opens in a floating window. Documents already open stay where they are.",
     ),
     ("largeTabs", "Makes the document tabs taller. Their names keep their size."),
+    ("compactTabs", "Makes document tabs and panel tabs shorter to save vertical space. Large Tabs keep their height."),
     ("regularWidthTabTitles", "Shows document tab names in the regular semibold interface face instead of the narrower condensed face."),
     (
         "systemTitleBar",
@@ -577,6 +579,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "exportForScreensExtended",
         "Export for Screens also shows Export Preset with Save and Delete buttons, Folders in place of Create Sub-folders, Insert for filename tokens, Start at, an example file name and a Preset list for the format rows; off, it shows the standard controls only.",
+    ),
+    (
+        "warnTypeOverArtboardEdge",
+        "An export that crops to its artboards or pages warns about type whose letters run over an edge, naming the objects, as the part past the edge isn't drawn; off, type isn't checked against the edges.",
     ),
     (
         "autosaveRecovery",

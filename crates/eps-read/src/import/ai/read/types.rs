@@ -775,6 +775,10 @@ pub(super) const EPS_MIME: &str = "application/postscript";
 pub const LINKED_PREVIEWS: &str =
     "linked pictures show the low-resolution preview saved in the file until their files are found: relink them in the Links panel";
 
+/// What the open result says of placed files the file's page has the pixels of: they show those.
+pub const LINKED_PAGE_PICTURES: &str =
+    "linked pictures show the copy in the file's PDF part until their files are found: relink them in the Links panel";
+
 /// What the open result says of linked images the data keeps no pixels of (`XF`): they show a
 /// placeholder.
 pub const LINKED_PLACEHOLDERS: &str =

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use vectorcraft_brush::BrushLookup;
 use vectorcraft_brush::serde_json::{Value, to_value};
-use vectorcraft_color::cms::{self, Cms, Model, ProfileKind};
+use vectorcraft_color::cms::{self, Cms, CmykLut, Model, PROCESS_PLATES, ProfileKind};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientStop, Paint};
 use vectorcraft_doc::inks::{Link, StopPlates, inks, plates, spot_color, stop_inks, tree_blends_on_spot_ink, visit_node_colors};
@@ -18,6 +18,7 @@ use vectorcraft_doc::overprint::{
 };
 use vectorcraft_doc::placed_document::RESOURCE_PREFIX;
 use vectorcraft_doc::repeater_template::template_name_in;
+use vectorcraft_doc::separated::{InkPlate, Separated};
 use vectorcraft_doc::swatches::{node_paints, override_paints};
 use vectorcraft_doc::{
     AppearanceItem, ColorMode, CopiedArtIds, Document, ImageBlob, Node, NodeKind, PatternDef, PlacedDocument, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE,
@@ -110,11 +111,8 @@ pub fn document_inks(doc: &Document, set: &PrintSettings) -> (Vec<PrintInk>, Vec
 /// The most names a warning of [`print_inks`] lists.
 const MAX_NAMED: usize = 10;
 
-/// The colour settings separations of `doc` convert with: the document's colour spaces
-/// ([`crate::output::document_cms`]), with the printer profile as their CMYK profile when it is a
-/// CMYK one.
-fn separation_cms(doc: &Document, set: &PrintSettings) -> Arc<Cms> {
-    let (own, _) = crate::output::document_cms(doc);
+/// The document's colour settings with the CMYK printer profile when one was selected.
+fn separation_cms(own: Arc<Cms>, set: &PrintSettings) -> Arc<Cms> {
     match cms::profile(set.color.profile.trim()) {
         Some(p) if p.kind == ProfileKind::Cmyk && cms::canonical_name(&own.settings().cmyk) != p.name => {
             let settings = cms::ColorSettings { cmyk: p.name, ..own.settings().clone() };
@@ -124,11 +122,12 @@ fn separation_cms(doc: &Document, set: &PrintSettings) -> Arc<Cms> {
     }
 }
 
+type ProcessImages<'a> = BTreeMap<&'a str, [Option<ImageBlob>; 4]>;
 /// Run `write` with the color settings that separations of `doc` convert with ([`separation_cms`],
 /// at the job's rendering intent) as the active ones: a writer that draws a page for
 /// [`OutputMode::InRip`] converts the colors of images and brushes with them.
 pub fn in_separation_spaces<T>(doc: &Document, set: &PrintSettings, write: impl FnOnce() -> T) -> T {
-    let own = separation_cms(doc, set);
+    let own = separation_cms(crate::output::document_cms(doc).0, set);
     let settings = cms::ColorSettings { intent: set.color.intent, ..own.settings().clone() };
     let own = if settings == *own.settings() { own } else { Cms::new(&settings).map_or(own, Arc::new) };
     cms::with_active(own, write)
@@ -558,6 +557,8 @@ fn overprints_throughout(n: &Node, discard_white: &DiscardWhite) -> bool {
 pub(super) struct Separator<'a> {
     pub doc: &'a Document,
     colors: Arc<PlateColors>,
+    document_cms: Arc<Cms>,
+    spots: BTreeSet<String>,
     mask_brushes: std::cell::OnceCell<MaskBrushes>,
     brush_swatches: std::cell::OnceCell<Arc<Document>>,
     cmyk_images: CmykImages,
@@ -619,20 +620,25 @@ impl<'a> InklessImages<'a> {
 
 impl<'a> Separator<'a> {
     pub fn new(doc: &'a Document, set: &PrintSettings, postscript: bool) -> Self {
+        let (document_cms, _) = crate::output::document_cms(doc);
         let colors = PlateColors {
-            cms: separation_cms(doc, set),
+            cms: separation_cms(document_cms.clone(), set),
             intent: set.color.intent,
             preserve_numbers: set.color.preserve_numbers,
             spots_to_process: set.output.spots_to_process,
             converted: ink_options(set).into_iter().filter(|(_, o)| o.convert_to_process).map(|(name, _)| name.to_owned()).collect(),
         };
-        Self::with_colors(doc, Arc::new(colors), postscript)
+        let spots = plates(doc).into_iter().filter(|p| p.spot && !colors.converts(&p.name)).map(|p| p.name).collect();
+        let separator = Self::with_colors(doc, Arc::new(colors), postscript);
+        Self { document_cms, spots, ..separator }
     }
 
     fn with_colors(doc: &'a Document, colors: Arc<PlateColors>, postscript: bool) -> Self {
         let cmyk_images = CmykImages::new(colors.cms.clone(), colors.intent, !colors.preserve_numbers);
         Self {
             doc,
+            document_cms: colors.cms.clone(),
+            spots: BTreeSet::new(),
             colors,
             mask_brushes: Default::default(),
             brush_swatches: Default::default(),
@@ -842,23 +848,98 @@ impl<'a> Separator<'a> {
         }
     }
 
+    /// Process components of PSDs for a CMYK print destination, mixed and converted once
+    /// per image. The named ink planes are still extracted directly when their plates are drawn.
+    pub fn psd_process_images<'ink>(&self, print_inks: impl IntoIterator<Item = &'ink str>) -> Result<ProcessImages<'_>, cancel::Cancelled> {
+        let mut requested = [false; 4];
+        for name in print_inks {
+            if let Some(i) = PROCESS_PLATES.iter().position(|process| *process == name) {
+                requested[i] = true;
+            }
+        }
+        let mut result = BTreeMap::new();
+        if self.colors.preserve_numbers || !requested.contains(&true) {
+            return Ok(result);
+        }
+        let intent = self.colors.intent;
+        let own = |name: &str| self.spots.contains(name);
+        let mut profiles = HashMap::new();
+        for (key, blob) in &self.doc.images {
+            cancel::check()?;
+            if !blob.is_psd_separated() {
+                continue;
+            }
+            // Without a CMYK printer profile the destination is the document itself. Only
+            // a file with its own profile could need conversion in that case.
+            let icc = blob.cmyk_icc_profile();
+            if icc.is_none() && Arc::ptr_eq(&self.colors.cms, &self.document_cms) {
+                continue;
+            }
+            let Some(separated) = blob.separated_cancellable()? else { continue };
+            // An older tagged image lacks equivalents in the embedded space.
+            if icc.is_some() && !separated.has_psd_equivalents() {
+                continue;
+            }
+            let profile = profiles.entry(icc.clone()).or_insert_with(|| {
+                let embedded = match icc.as_deref() {
+                    Some(bytes) if !self.document_cms.has_cmyk_icc(bytes) => Some(self.document_cms.with_cmyk_icc(bytes).ok()?),
+                    _ => None,
+                };
+                let source = embedded.as_ref().unwrap_or(&self.document_cms);
+                let dest = &self.colors.cms;
+                let same = icc.as_deref().map_or_else(|| Arc::ptr_eq(dest, &self.document_cms), |bytes| dest.has_cmyk_icc(bytes));
+                let transform = (!same).then(|| CmykLut::build(|[c, m, y, k]| source.inks_in(dest, &Color::cmyk(c, m, y, k), intent)));
+                Some((embedded, transform))
+            });
+            let Some((embedded, transform)) = profile else { continue };
+            let equivalent = |p: &InkPlate| self.psd_equivalent(&separated, p, embedded.as_ref());
+            let mut samples = separated.process_inks(&own, &equivalent).data;
+            if let Some(transform) = transform {
+                for pixel in samples.as_chunks_mut::<4>().0 {
+                    // Untouched paper in a spot-only image must not print a process screen.
+                    if *pixel != [0; 4] {
+                        *pixel = transform.apply8(*pixel);
+                    }
+                }
+            }
+            let images = std::array::from_fn(|i| {
+                if !requested[i] {
+                    return None;
+                }
+                separated.coverage_png(samples.as_chunks::<4>().0.iter().map(|pixel| pixel[i]).collect())
+            });
+            result.insert(key.as_str(), images);
+        }
+        Ok(result)
+    }
+
+    fn psd_equivalent(&self, plates: &Separated, p: &InkPlate, embedded: Option<&Cms>) -> [f32; 4] {
+        let swatch = self.doc.swatch(&p.name).and_then(|w| Some(self.doc.linked_color(w.paint.color()?, w.spot)));
+        match (embedded, swatch) {
+            (Some(space), Some(color)) => self.document_cms.inks_in(space, &color, self.colors.intent),
+            (None, Some(color)) => self.document_cms.to_cmyk(&color, self.colors.intent),
+            (_, None) => plates.psd_equivalent(&p.name).unwrap_or(p.cmyk),
+        }
+    }
+
     /// The document as plate `plate`: art, symbols, pattern tiles and images in the grey of the
     /// ink's coverage. Opacity masks keep their source pixels. Overprinting fills and strokes
     /// darken so the underlying plate shows through where they have none of this ink. On a spot
     /// ink's plate, art blends with the modes the ink takes ([`BlendMode::on_spot_ink`]).
     pub fn plate(&self, plate: &str) -> Document {
-        self.plate_inner(plate, false)
+        let process_images = cancel::quiet(|| self.psd_process_images([plate])).unwrap_or_default();
+        self.plate_inner(plate, &process_images, false)
     }
 
     /// Print planning stops between native plane reads and returns no partial document.
-    pub fn plate_cancellable(&self, plate: &str) -> Result<Document, cancel::Cancelled> {
+    pub fn plate_cancellable(&self, plate: &str, process_images: &ProcessImages<'_>) -> Result<Document, cancel::Cancelled> {
         cancel::check()?;
-        let document = self.plate_inner(plate, true);
+        let document = self.plate_inner(plate, process_images, true);
         cancel::check()?;
         Ok(document)
     }
 
-    fn plate_inner(&self, plate: &str, cancellable: bool) -> Document {
+    fn plate_inner(&self, plate: &str, process_images: &ProcessImages<'_>, cancellable: bool) -> Document {
         let mask_brushes = self.mask_brushes.get_or_init(|| MaskBrushes::new(self.doc));
         let source = self.doc;
         let mut d = source.clone();
@@ -910,21 +991,17 @@ impl<'a> Separator<'a> {
             self.node(plate, Arc::make_mut(n));
             keep_colorized_pixels(n, &d.images, &mut colorized, &mut masks.taken);
         }
-        // A DCS file's image prints its own plates: a spot plate on its ink when the job prints
-        // that ink as a spot ink, else as its process equivalent.
-        let spots: BTreeSet<String> = plates(self.doc).into_iter().filter(|p| p.spot && !self.colors.converts(&p.name)).map(|p| p.name).collect();
-        let own = |name: &str| spots.contains(name);
-        // A spot plate printing as process prints as the document's swatch of its ink does, when
-        // there is one; else as the process equivalent its file gives.
-        let equivalent = |p: &vectorcraft_doc::separated::InkPlate| match self.doc.swatch(&p.name).and_then(|w| Some((w.paint.color()?, w.spot))) {
-            Some((c, spot)) => {
-                let c = self.doc.linked_color(c, spot);
-                cms::PROCESS_PLATES.map(|q| self.colors.ink(self.doc, q, &c, None))
-            }
-            None => p.cmyk,
-        };
+        // A separated image prints its named plates, or mixes their equivalents onto process.
+        let own = |name: &str| self.spots.contains(name);
+        let process_index = PROCESS_PLATES.iter().position(|name| *name == plate);
         let mut warned = BTreeMap::new();
         for (key, blob) in &mut d.images {
+            if let Some(index) = process_index
+                && let Some(image) = process_images.get(key.as_str()).and_then(|images| images[index].as_ref())
+            {
+                *blob = image.clone();
+                continue;
+            }
             let separated = if cancellable {
                 match blob.separated_cancellable() {
                     Ok(planes) => planes,
@@ -935,6 +1012,22 @@ impl<'a> Separator<'a> {
                 blob.separated()
             };
             if let Some(s) = separated {
+                let document_space_psd = blob.is_psd_separated() && blob.cmyk_icc_profile().is_none();
+                let embedded = process_index
+                    .filter(|_| s.has_psd_equivalents())
+                    .and_then(|_| blob.cmyk_icc_profile())
+                    .filter(|icc| !self.document_cms.has_cmyk_icc(icc))
+                    .and_then(|icc| self.document_cms.with_cmyk_icc(&icc).ok());
+                let equivalent = |p: &InkPlate| {
+                    if s.has_psd_equivalents() || document_space_psd {
+                        return self.psd_equivalent(&s, p, embedded.as_ref());
+                    }
+                    let swatch = self.doc.swatch(&p.name).and_then(|w| Some(self.doc.linked_color(w.paint.color()?, w.spot)));
+                    swatch.map_or_else(
+                        || s.psd_equivalent(&p.name).unwrap_or(p.cmyk),
+                        |color| PROCESS_PLATES.map(|q| self.colors.ink(self.doc, q, &color, None)),
+                    )
+                };
                 if let Some(gray) = s.plate_png(plate, &own, &equivalent) {
                     *blob = gray;
                 }

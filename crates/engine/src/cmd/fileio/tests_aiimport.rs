@@ -1464,3 +1464,45 @@ fn a_repeated_frame_keeps_the_fonts_of_its_first_thread() {
     assert_eq!(repeated_frame.file_fonts_in_use(), [first]);
     assert_eq!(imported_frame(&doc, c).file_fonts_in_use(), [later]);
 }
+
+/// Area type that keeps the lines its file laid it out in, broken line by line there: opening it
+/// settles on the Single-line Composer, saving and opening it again keeps its lines, and typing in
+/// its last line leaves the lines above alone.
+#[test]
+fn area_type_from_a_file_keeps_its_lines_through_saving_and_an_edit() {
+    use vectorcraft_doc::{Composer, TextKind, TextObject};
+    const TEXT: &str = "Small wooden boats leave the harbor twice a day and circle the outer lighthouse before lunch. Bring a warm jacket, \
+                        because the afternoon wind can be surprisingly cold even when the morning looks perfectly calm and bright.";
+    let db = vectorcraft_text::FontDb::global();
+    let ends = |t: &TextObject| -> Vec<usize> { vectorcraft_text::layout(db, t).lines.iter().map(|l| l.end).collect() };
+    let made = |width: f64, composer| {
+        let mut t = TextObject::point(kurbo::Point::ZERO, TEXT, vectorcraft_doc::CharStyle::default());
+        t.xf = kurbo::Affine::IDENTITY;
+        t.kind = TextKind::Area { frame: craft_geom::PathData::from_bezpath(&kurbo::Shape::to_path(&kurbo::Rect::new(0.0, 0.0, width, 400.0), 0.1)) };
+        t.para.composer = composer;
+        t
+    };
+    let (mut t, lines) = (150..260)
+        .map(|w| (made(f64::from(w), Composer::EveryLine), ends(&made(f64::from(w), Composer::SingleLine))))
+        .find(|(t, single)| ends(t) != *single)
+        .expect("a width the composers differ at");
+    t.keep_source_lines(lines.clone(), vec![]);
+    let mut doc = Document::new(400.0, 500.0);
+    let id = doc.alloc_id();
+    let layer = Arc::make_mut(&mut doc.layers[0]);
+    layer.children_mut().unwrap().push(Arc::new(Node::new(id, NodeKind::Text(Box::new(t)))));
+
+    let mut s = Session::new();
+    for round in 0..2 {
+        let saved = vectorcraft_format::save(&doc, false);
+        open(&mut s, "lines.vectorcraft", &saved, json!({})).unwrap();
+        doc = (*s.doc().unwrap().doc).clone();
+        let t = imported_frame(&doc, id);
+        assert_eq!((t.para.composer, ends(t)), (Composer::SingleLine, lines.clone()), "opened {round}");
+    }
+    s.execute("text.setText", &json!({"id": id.0, "text": format!("{TEXT} Yes!")})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let t = imported_frame(doc, id);
+    assert!(t.source_lines_in_use().is_none(), "its text isn't the file's any more");
+    assert_eq!(ends(t)[..lines.len() - 1], lines[..lines.len() - 1]);
+}
