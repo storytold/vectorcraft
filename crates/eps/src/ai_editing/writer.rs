@@ -2156,11 +2156,6 @@ impl<'a> Writer<'a> {
         }
         // A member written without its own live effects would lose them for the effects of its group.
         if at_group && !self.in_look && self.has_effects(n) {
-            // An instance without room for its style leaves the limit's warning to what is written in its
-            // place, and nothing is here.
-            if !self.has_room(styles::STYLED_INSTANCE) {
-                self.warn(OBJECT_LIMIT);
-            }
             self.member_lost = true;
             return;
         }

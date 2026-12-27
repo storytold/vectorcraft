@@ -51,7 +51,7 @@ pub(in crate::ai_editing) const STYLE_LINKS: &str = "links to graphic styles are
 
 /// The objects of a symbol instance written with an art style: its drawn look's group, the instance
 /// in it and the instance itself.
-pub(super) const STYLED_INSTANCE: usize = 3;
+const STYLED_INSTANCE: usize = 3;
 
 /// Where a symbol's art is written ([`Writer::live_envelopes`]).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -3671,9 +3671,18 @@ impl Writer<'_> {
     /// written. The definition for an instance that baking made into its art is written last
     /// ([`Self::define_styled`]). Its style's name (`n` is the instance as baking left it), or `None`.
     /// An instance that only lacks that room is written without a style, with the limit's warning;
-    /// without room for any object it isn't looked at, and is left out as other objects are.
+    /// without room for any object it isn't looked at, and is left out as other objects are. A member
+    /// with live effects of a group being written with an art style isn't written then
+    /// ([`Self::member_lost`]), so it has the limit's warning here.
     fn styled_instance(&mut self, n: &Node, orig: &Node, symbol: &str, xf: Affine) -> Option<String> {
-        if self.in_symbol || self.objects >= self.max_objects || vectorcraft_effects::needs_bake(&without_effects(orig)) {
+        if self.in_symbol || vectorcraft_effects::needs_bake(&without_effects(orig)) {
+            return None;
+        }
+        let member = self.at_group() && !orig.appearance.effects.is_empty();
+        if self.objects >= self.max_objects {
+            if member {
+                self.warn(super::OBJECT_LIMIT);
+            }
             return None;
         }
         let style = self.found_style(n, orig)?;
@@ -3687,7 +3696,7 @@ impl Writer<'_> {
         if baked && kept < STYLED_INSTANCE {
             // The warning is for the style that the limit costs it: none is lost where it is written as
             // its art with any room.
-            if self.instance_with_room(orig, symbol, xf) {
+            if member || self.instance_with_room(orig, symbol, xf) {
                 self.warn(super::OBJECT_LIMIT);
             }
             return None;
