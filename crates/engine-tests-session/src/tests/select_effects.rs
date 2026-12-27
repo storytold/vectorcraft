@@ -863,6 +863,8 @@ fn placed_red_square(s: &mut Session) -> NodeId {
     let art = Node::group(NodeId(0), vec![std::sync::Arc::new(Node::path(NodeId(0), square, red))]);
     vectorcraft_doc::placed_document::prime(&placed, Default::default(), (Document::new(20.0, 20.0), art, Rect::new(0.0, 0.0, 20.0, 20.0)));
     let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    // The document holds the bytes that were read.
+    doc.images.insert(placed.key.clone(), vectorcraft_doc::ImageBlob::new("application/json", vec![]));
     let (id, layer) = (doc.alloc_id(), doc.layers[0].id);
     doc.insert(Some(layer), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(placed)))).unwrap()
 }

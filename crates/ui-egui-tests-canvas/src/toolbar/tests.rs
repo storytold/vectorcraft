@@ -123,8 +123,7 @@ fn type_on_a_path_tools_open_options_for_the_selected_type_on_a_path() {
         assert_eq!(open_options(&mut app, tool), Err("nothing selected".into()), "{tool}");
         let path = app.run("path.create", json!({"d": "M100 200 L500 200"})).unwrap()["id"].as_u64().unwrap();
         app.run("select.set", json!({"ids": [path]})).unwrap();
-        let e = open_options(&mut app, tool).unwrap_err();
-        assert!(e.contains("`type.pathOptions`: no text objects selected"), "{tool}: {e}");
+        assert_eq!(open_options(&mut app, tool), Err("no text objects selected".into()), "{tool}");
         let r = app.run("text.createInPath", json!({"path": path, "mode": "onPath", "text": "Along", "at": [300, 210]})).unwrap();
         app.run("select.set", json!({"ids": [r["id"]]})).unwrap();
         open_options(&mut app, tool).unwrap_or_else(|e| panic!("{tool}: {e}"));

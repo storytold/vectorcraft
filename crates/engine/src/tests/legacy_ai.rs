@@ -197,6 +197,139 @@ fn a_repeat_past_the_budget_stays_live() {
     }
 }
 
+/// A blend and a repeat of squares with a colorized image pattern fill keep their attributes and
+/// stored shape mode when the pattern fills are expanded.
+#[test]
+fn live_objects_keep_their_attributes_and_shape_mode_when_their_patterns_are_expanded() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Node, NodeKind, RepeatSpec, ShapeMode};
+
+    let mut s = colorized_pattern_over_blue();
+    let square = pattern_square(&s);
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let layer = d.layers[0].id;
+    let square = d.node(square).unwrap().clone();
+    let keys = vec![Arc::new(d.reid(&square)), Arc::new(d.reid(&square))];
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+    let blend = NodeKind::Blend { children: keys, spec };
+    let repeat = NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(d.reid(&square))], 5.0, 5.0));
+    let mut members = vec![Arc::new(d.reid(&square))];
+    for (kind, name) in [(blend, "blend"), (repeat, "repeat")] {
+        let mut n = Node::new(d.alloc_id(), kind);
+        n.edit_attrs(|a| {
+            a.url = format!("https://example.com/{name}");
+            a.svg_id = Some(format!("the-{name}"));
+            a.classes = vec![format!("kind-{name}")];
+            a.data = vec![("part".into(), name.into())];
+            a.events = vec![("onclick".into(), format!("show('{name}')"))];
+        });
+        n.extras_mut().shape_mode = ShapeMode::Subtract;
+        members.push(Arc::new(n));
+    }
+    let attrs = [members[1].extras().attrs.clone(), members[2].extras().attrs.clone()];
+    let group = Node::group(d.alloc_id(), members);
+    let id = d.insert(Some(layer), 0, group).unwrap();
+
+    crate::cmd::expand::expand_transparent_image_patterns(d, layer, &Default::default(), &|_, _| true).unwrap();
+
+    let [_, blend, repeat] = d.node(id).unwrap().children().unwrap().as_slice() else { panic!("three members") };
+    for (member, attrs) in [blend, repeat].into_iter().zip(attrs) {
+        assert!(matches!(member.kind, NodeKind::Group { .. }), "{member:?}");
+        assert!(attrs.is_some());
+        assert_eq!(member.extras().attrs, attrs);
+        assert_eq!(member.extras().shape_mode, ShapeMode::Subtract);
+    }
+}
+
+/// A path with a colorized image pattern fill, set to Subtract in a compound shape: the hole it cuts stays
+/// the size of the path when the pattern fills are expanded, with tiles that reach outside the path.
+#[test]
+fn a_subtracted_path_keeps_its_hole_when_pattern_fills_are_expanded() {
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node, NodeKind, ShapeMode};
+
+    let mut s = colorized_pattern_over_blue();
+    let square = pattern_square(&s);
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let layer = d.layers[0].id;
+    let square = d.node(square).unwrap().clone();
+    let mut hole = d.reid(&square);
+    let NodeKind::Path { path, live, .. } = &mut hole.kind else { panic!("a path") };
+    (*path, *live) = (craft_geom::shapes::rectangle(craft_geom::Rect::new(70.0, 70.0, 110.0, 110.0)), None);
+    hole.extras_mut().shape_mode = ShapeMode::Subtract;
+    let green = Appearance::basic(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::None, 0.0);
+    let area = craft_geom::shapes::rectangle(craft_geom::Rect::new(20.0, 20.0, 180.0, 180.0));
+    let base = Node::path(d.alloc_id(), area, green.clone());
+    let mut shape = Node::group(d.alloc_id(), vec![Arc::new(base), Arc::new(hole)]);
+    shape.appearance = green.into();
+    shape.extras_mut().compound_shape = true;
+    Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().clear();
+    d.insert(Some(layer), 0, shape).unwrap();
+    // In the hole, and between its edge and that of the 32 pt tile at (64, 64).
+    let drawn = |d: &vectorcraft_doc::Document| [colour_at(d, 90.0, 90.0), colour_at(d, 67.0, 90.0)];
+    assert_eq!(drawn(d), [[255, 255, 255], [0, 255, 0]]);
+
+    crate::cmd::expand::expand_transparent_image_patterns(d, layer, &Default::default(), &|_, _| true).unwrap();
+
+    assert_eq!(drawn(d), [[255, 255, 255], [0, 255, 0]]);
+}
+
+#[test]
+fn a_blend_in_a_compound_shape_stays_live_when_pattern_fills_are_expanded() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Node, NodeKind};
+
+    let mut s = colorized_pattern_over_blue();
+    let square = pattern_square(&s);
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let layer = d.layers[0].id;
+    let square = d.remove(square).unwrap();
+    let children = vec![Arc::new(d.reid(&square)), Arc::new(d.reid(&square))];
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+    let blend = Arc::new(Node::new(d.alloc_id(), NodeKind::Blend { children, spec }));
+    let mut shape = Node::group(d.alloc_id(), vec![square, Arc::clone(&blend)]);
+    shape.extras_mut().compound_shape = true;
+    d.insert(Some(layer), 0, shape).unwrap();
+
+    let changed = crate::cmd::expand::expand_transparent_image_patterns(d, layer, &Default::default(), &|_, _| true).unwrap();
+
+    assert_eq!(changed, 0);
+    assert!(std::ptr::eq(d.node(blend.id).unwrap(), blend.as_ref()));
+}
+
+/// A blend with an effect and a colorized image pattern fill: expanding the pattern applies Offset Path to
+/// the shapes, so the tiles cover them as drawn, and leaves a drop shadow live on the group of the steps.
+#[test]
+fn a_blend_keeps_its_effects_when_its_patterns_are_expanded() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect, Node, NodeKind};
+
+    let offset = Effect { id: "path.offsetPath".into(), params: json!({"offset": 10}), visible: true };
+    let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({"x": 30, "y": 0, "blur": 0}), visible: true };
+    for (effect, live) in [(offset, vec![]), (shadow.clone(), vec![shadow])] {
+        let mut s = colorized_pattern_over_blue();
+        let id = pattern_square(&s);
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let square = d.node(id).unwrap().clone();
+        let children = vec![Arc::new(d.reid(&square)), Arc::new(d.reid(&square))];
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+        let mut blend = Node::new(id, NodeKind::Blend { children, spec });
+        blend.appearance.effects.push(effect);
+        *d.node_mut(id).unwrap() = blend;
+        // Outside the squares (40 to 168), in a colored part of the tiles.
+        let before = colour_at(d, 34.0, 100.0);
+        let layer = d.layers[0].id;
+
+        let changed = crate::cmd::expand::expand_transparent_image_patterns(d, layer, &Default::default(), &|_, _| true).unwrap();
+
+        assert!(changed > 1, "the blend and its patterns are expanded: {changed}");
+        assert_eq!(d.node(id).unwrap().appearance.effects, live);
+        assert_eq!(colour_at(d, 34.0, 100.0), before);
+        assert_eq!(before, if live.is_empty() { [255, 0, 0] } else { [255, 255, 255] });
+    }
+}
+
 /// [`colorized_pattern_over_blue`] with the square filled with a pattern named `outer` whose tile
 /// art is a 32 pt square filled with the colorized image pattern.
 fn nested_colorized_pattern_over_blue() -> Session {

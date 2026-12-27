@@ -20,6 +20,7 @@ use serde_json::{Map, Value, json};
 
 use super::swatch_options::NO_WINDOW;
 use crate::VectorcraftApp;
+use crate::panels::character::{TYPE_PASTE, type_paste_into};
 use crate::placing::Taken;
 
 /// The dialog kind of Swatch Conflict.
@@ -298,7 +299,8 @@ pub(crate) fn changed(app: &mut VectorcraftApp, command: &str, params: &Value, a
 
 /// The swatch conflicts paste `command` with `params` raises (`clipboard.conflicts`), with the
 /// swatches as the paste brings them: converted from another profile when it converts, and for
-/// Paste on All Artboards without the backgrounds of copied artboards, which it leaves behind.
+/// Paste on All Artboards without the backgrounds of copied artboards, which it leaves behind. A paste into type
+/// ([`TYPE_PASTE`]) asks about the characters it brings there.
 fn found(app: &mut VectorcraftApp, command: &str, params: &Value) -> Option<Vec<Value>> {
     let mut q = json!({});
     if let Some(m) = params.get("profileMismatch") {
@@ -306,6 +308,9 @@ fn found(app: &mut VectorcraftApp, command: &str, params: &Value) -> Option<Vec<
     }
     if command == "edit.pasteOnAllArtboards" {
         q["allArtboards"] = json!(true);
+    }
+    if command == TYPE_PASTE {
+        q["into"] = type_paste_into(params);
     }
     let found = app.session.execute("clipboard.conflicts", &q).ok()?;
     found["swatches"].as_array().cloned()

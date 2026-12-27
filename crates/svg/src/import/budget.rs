@@ -199,7 +199,12 @@ const ELEMENTS: [&str; 53] = [
 /// [`ELEMENTS`].
 pub(super) fn svg_name<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
     let name = n.tag_name();
-    (n.is_element() && matches!(name.namespace(), None | Some(SVG_NS)) && ELEMENTS.contains(&name.name())).then(|| name.name())
+    (n.is_element() && matches!(name.namespace(), None | Some(SVG_NS)) && is_svg_name(name.name())).then(|| name.name())
+}
+
+/// Does usvg read elements of SVG's named `name`?
+pub(super) fn is_svg_name(name: &str) -> bool {
+    ELEMENTS.contains(&name)
 }
 
 /// Does usvg take `n` for a part of the element it stands in? It skips the elements it doesn't
@@ -1608,7 +1613,7 @@ mod tests {
         let read = |path: &str| path.ends_with("a.svg").then(|| (linked.clone().into_bytes(), vectorcraft_doc::LinkInfo::new(path)));
         let folder = std::env::temp_dir().join("vectorcraft-svg-budget");
         let folder = folder.to_string_lossy();
-        let opts = crate::ImportOptions { folder: Some(&folder), read: Some(&read) };
+        let opts = crate::ImportOptions { folder: Some(&folder), file: None, read: Some(&read) };
         let before = super::super::css::selector_tests();
         let err = super::super::import(&svg("<image href='a.svg' width='10' height='10'/>"), &opts, MAX_NODES).err();
         assert!(matches!(err, Some(SvgError::StylesTooLarge(64))), "{err:?}");

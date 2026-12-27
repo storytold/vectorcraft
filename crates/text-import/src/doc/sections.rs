@@ -1,0 +1,142 @@
+//! The sections of a Word 97-2003 document's main text, read as \[MS-DOC\] describes the PlcfSed
+//! (§2.8.26,
+//! <https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/68a959a6-11e0-4f3e-9a99-76ca8cc4dddc>)
+//! and the section properties (§2.6.4,
+//! <https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/46c3ec54-53ff-4c0a-b0d6-07ad15d2546e>).
+//!
+//! - A section's first page has its own header and footer when `sprmSFTitlePage` says so.
+//! - `sprmSNfcFtnRef` and `sprmSNfcEdnRef` give the format of the numbers of its footnotes and of its
+//!   endnotes, and `sprmSRncFtn` and `sprmSRncEdn` where they restart. In a section whose numbers
+//!   don't restart, `sprmSNFtn` and `sprmSNEdn`, minus one, are added to them; in others these two are
+//!   ignored.
+
+use super::boxes::entries;
+use super::numbers::{DEFAULTS, Numbers, Restart};
+use super::{Fib, Result, bytes_at, each_prl, spend, u16_at, u32_at};
+
+/// The FibRgFcLcb97 pair of the sections.
+const PLCF_SED: usize = 6;
+/// The sizes of a CP and of a Sed.
+const CP: usize = 4;
+const SED: usize = 12;
+/// `Sed.fcSepx` of a section with the default properties.
+const NO_SEPX: u32 = u32::MAX;
+/// The most sections read.
+const MAX_SECTIONS: usize = 100_000;
+/// The largest value of `sprmSNFtn` and `sprmSNEdn`.
+const MAX_START: u16 = 16_383;
+
+/// The sections of the main text.
+pub(super) struct Sections {
+    /// The CP each one starts at; None when they don't rise from 0 to the main text's end or past it.
+    pub(super) starts: Option<Vec<u32>>,
+    /// Their properties; None when nothing needs them or they can't be read.
+    pub(super) list: Option<Vec<Section>>,
+}
+
+/// What needs the sections' properties. When nothing does, only where the sections start is read.
+#[derive(Clone, Copy)]
+pub(super) struct Needed {
+    /// The numbers of the notes, which the properties that can be read still give when others can't,
+    /// but not without the places of the sections.
+    pub(super) notes: bool,
+    /// The headers and footers, which can't be read without all of the properties.
+    pub(super) headers: bool,
+}
+
+/// The properties of a section.
+pub(super) struct Section {
+    /// Its first page has its own header and footer.
+    pub(super) title_page: bool,
+    /// How its footnotes and its endnotes are numbered.
+    pub(super) numbers: [Numbers; 2],
+    /// Its properties lie outside the file, or one of them is cut short: that one and the ones after it
+    /// aren't read.
+    pub(super) cut_short: bool,
+}
+
+impl Default for Section {
+    fn default() -> Self {
+        Self { title_page: false, numbers: DEFAULTS, cut_short: false }
+    }
+}
+
+impl Section {
+    /// The section with the properties `grpprl`.
+    fn of(grpprl: &[u8]) -> Self {
+        let Self { mut title_page, numbers: [mut footnotes, mut endnotes], .. } = Self::default();
+        let whole = each_prl(grpprl, |sprm, op| {
+            let byte = op.first().copied().unwrap_or_default();
+            let word = u16_at(op, 0).unwrap_or_default();
+            match sprm {
+                // sprmSFTitlePage.
+                0x300A => title_page = byte != 0,
+                // sprmSRncFtn and sprmSRncEdn.
+                0x303C => footnotes.restart = Restart::of(byte).unwrap_or(footnotes.restart),
+                0x303E => endnotes.restart = Restart::of(byte).unwrap_or(endnotes.restart),
+                // sprmSNFtn and sprmSNEdn.
+                0x503F if word <= MAX_START => footnotes.start = word,
+                0x5041 if word <= MAX_START => endnotes.start = word,
+                // sprmSNfcFtnRef and sprmSNfcEdnRef.
+                0x5040 => footnotes.format = word,
+                0x5042 => endnotes.format = word,
+                _ => {}
+            }
+        });
+        let numbers = [footnotes, endnotes].map(|n| if n.restart == Restart::Never { n } else { Numbers { start: 1, ..n } });
+        Self { title_page, numbers, cut_short: !whole }
+    }
+}
+
+/// Whether the document whose tables are in the stream `table` lists its sections, readable or not.
+pub(super) fn has_list(table: &[u8], fib: &Fib, cmd: &str) -> bool {
+    !matches!(fib.part(table, PLCF_SED, cmd), Ok(None))
+}
+
+/// How many sections the list of the document whose tables are in the stream `table` has; None when
+/// there is no list, its size is wrong, or it has more than [`MAX_SECTIONS`].
+pub(super) fn count(table: &[u8], fib: &Fib, cmd: &str) -> Option<usize> {
+    entries(fib.part(table, PLCF_SED, cmd).ok()??, SED).filter(|n| *n <= MAX_SECTIONS)
+}
+
+/// The sections of the document of the WordDocument stream `wd`, whose tables are in the stream
+/// `table`; their properties, when they are `needed`, are taken from `prl_left`. None when there is no
+/// list of them, it is damaged, or there are more than [`MAX_SECTIONS`].
+pub(super) fn read((wd, table): (&[u8], &[u8]), fib: &Fib, needed: Needed, prl_left: &mut usize, cmd: &str) -> Result<Option<Sections>> {
+    let Ok(Some(plc)) = fib.part(table, PLCF_SED, cmd) else { return Ok(None) };
+    let Some(n) = count(table, fib, cmd) else { return Ok(None) };
+    // The last CP is at the end of the main text or past it, and starts no section.
+    let cps = (0..=n).map(|i| u32_at(plc, CP * i)).collect::<Option<Vec<_>>>();
+    let covers = |cps: &Vec<u32>| cps.first() == Some(&0) && cps.is_sorted_by(|a, b| a < b) && cps.last().is_some_and(|end| *end >= fib.ccp_text);
+    let mut starts = cps.filter(covers);
+    if let Some(cps) = &mut starts {
+        cps.pop();
+    }
+    let by_notes = needed.notes && starts.is_some();
+    let list = if by_notes || needed.headers { properties(wd, plc, n, by_notes, prl_left, cmd)? } else { None };
+    Ok(Some(Sections { starts, list }))
+}
+
+/// The properties of the `n` sections that the PlcfSed `plc` lists. Unless `all` are wanted whatever
+/// they are, None when those of one lie outside the stream `wd` or are cut short; the ones after it
+/// aren't read then.
+fn properties(wd: &[u8], plc: &[u8], n: usize, all: bool, prl_left: &mut usize, cmd: &str) -> Result<Option<Vec<Section>>> {
+    let mut list = Vec::with_capacity(n);
+    for i in 0..n {
+        let Some(fc) = u32_at(plc, CP * (n + 1) + SED * i + 2) else { return Ok(None) };
+        if fc == NO_SEPX {
+            list.push(Section::default());
+            continue;
+        }
+        // A Sepx: the size of its Prls, a signed integer, then the Prls.
+        let at = fc as usize;
+        let grpprl = u16_at(wd, at).filter(|cb| *cb <= 0x7FFF).and_then(|cb| bytes_at(wd, at + 2, usize::from(cb)));
+        spend(prl_left, grpprl.map_or(0, <[u8]>::len), cmd)?;
+        let section = grpprl.map_or_else(|| Section { cut_short: true, ..Section::default() }, Section::of);
+        if section.cut_short && !all {
+            return Ok(None);
+        }
+        list.push(section);
+    }
+    Ok(Some(list))
+}

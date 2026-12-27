@@ -1,7 +1,7 @@
 //! File → Export → Export As…: the format and Use Artboards (All or a range: one file per
 //! artboard, after a central file of the whole document for EPS with two or more when art shows,
 //! or one page each in a PDF); without artboards the export covers the visible art. OK
-//! picks the file, then the format's options dialog follows (PNG/JPEG/WebP/PNG-8/GIF Options, SVG
+//! picks the file, then the format's options dialog follows (PNG/JPEG/WebP/JPEG XL/PNG-8/GIF Options, SVG
 //! Options, Text Export Options, DXF Options, DWG Options, EPS Options, HP-GL Options, and Save
 //! PDF), else the file is written. The formats are listed by name, those of
 //! installed exporter plug-ins among them. A plug-in's format writes the whole document (from
