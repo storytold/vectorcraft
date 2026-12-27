@@ -289,7 +289,8 @@ private editing data. VectorCraft:
   gradient or pattern strokes, with a conic, diamond or freeform gradient or one that has a position of its own, mixes a spot ink with process inks, has a Smooth midpoint
   between two stops at different places below 13% or above 87% or a Straight midpoint that can't be written as a stop of its own, with a pattern that isn't written as a pattern, lacks a symbol's art at the limit of 16,000,000 objects of symbol art or is past the 4,096 patterns the reader reads, with other fills, strokes or effects the reader doesn't read back, with a name another style has, with names over 1,024
   bytes and past 4,096 styles are left out with a warning. A panel with no style written opens with a new document's
-  styles, with a warning. On a large canvas only the art styles of type on the layers are written, without its link to a graphic style. The Brushes panel's Calligraphic brushes, and its
+  styles, with a warning. On a large canvas the art styles of objects on the layers and in their opacity masks, and the graphic styles, are
+  written at the canvas's scale and open at their size; type in symbols, objects in the opacity masks of symbols and patterns, symbol instances, gradient meshes, blends, envelopes, and objects with several fills, a gradient among them, have none there. The Brushes panel's Calligraphic brushes, and its
   Scatter and Art brushes with their art, are written in its order: Scatter and Art brushes in Tints, in Tints and Shades or keeping their
   art's colors, Art brushes that run their art from left to right without overlap at a fixed width, with their
   width, flips and scale (Stretch Between Guides with guides that leave art between them), and art of paths and
@@ -298,7 +299,7 @@ private editing data. VectorCraft:
   with their options, and an Art brush whose art holds one is written with its strokes as their drawn look. Other
   brushes,
   Pattern and Bristle brushes among them, and brushes past the number or the art VectorCraft's reader reads are left
-  out with a warning; no brush is written on a large canvas. A path or compound path with a Calligraphic brush, or
+  out with a warning. A path or compound path with a Calligraphic brush, or
   with an Art brush whose art bends along the path and that doesn't scale its art proportionately, keeps the brush
   on its stroke, with the settings the stroke gives the brush and the width profile an Art brush follows, for as
   many such paths as one file's reading checks (256); a path whose own Calligraphic settings vary at random or
@@ -476,7 +477,7 @@ private editing data. VectorCraft:
   stack with a gradient fill also needs an outline that the object's effects don't leave empty, and room in the file's
   4,000,000 objects for its drawn look, its outline and its opacity mask. Other
   paths, those in symbols and pattern tiles, those in a graph that stays live, those that define a knockout shape,
-  clipping paths, those on a large canvas, and an object with one shown fill or stroke that type wraps around are written
+  clipping paths, and an object with one shown fill or stroke that type wraps around are written
   with a path for each fill and stroke that has its opacity and blending mode. The paths of a clipping path's fills and
   strokes have its opacity mask and visibility variables too. Area type that wraps around a path or compound path whose
   several solid fills and strokes, or whose fill and stroke with an opacity or a blending mode of their own, are kept in

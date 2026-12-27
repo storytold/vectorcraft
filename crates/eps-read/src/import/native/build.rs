@@ -641,7 +641,7 @@ pub(super) fn build_weighing(
     let unit = scaled.unwrap_or(unit);
     let small = visible.filter(|_| scaled.is_some()).map(|v| {
         let mut v = Box::new(v.clone());
-        scale_document(&mut v, 1.0 / unit, false);
+        scale_document(&mut v, 1.0 / unit, false, symbols_own_size);
         v
     });
     let steps = StepsRead { drawn: &drawn_steps, pages: &mut placed_pages, eps: &mut placed_eps, elsewhere: &mut placed_elsewhere };
@@ -3711,12 +3711,13 @@ fn drop_guides_off_boards(doc: &mut Document) {
 }
 
 /// Draw `doc`'s layers ([`scale_art`]), artboards, guides and perspective grid `k` times as large, from
-/// the origin, and with `styles` the strokes and effects of its graphic styles.
-pub fn scale_document(doc: &mut Document, k: f64, styles: bool) {
+/// the origin, and with `styles` the strokes and effects of its graphic styles. `own`: as
+/// [`data_effect_scaling`] takes it.
+pub fn scale_document(doc: &mut Document, k: f64, styles: bool, own: bool) {
     let a = Affine::scale(k);
     for layer in &mut doc.layers {
         let layer = Arc::make_mut(layer);
-        scale_art(layer, k);
+        scale_art(layer, k, own);
         // A transform leaves ruler guides where they are: their positions scale here.
         layer.map_ruler_guide_positions(&mut |_, pos| *pos *= k);
     }
@@ -3726,24 +3727,47 @@ pub fn scale_document(doc: &mut Document, k: f64, styles: bool) {
     ai::scale_perspective(doc, k);
     if styles {
         for g in doc.graphic_styles.iter_mut() {
-            scale_style(g, k);
+            scale_style(g, k, own);
         }
     }
 }
 
 /// Draw `n` `k` times as large, from the origin, with its strokes, effects, pattern tiles, text wrap
 /// offsets and the distances its blends are spaced by. The art of an opacity mask that doesn't move
-/// with its object stays as it is.
-pub fn scale_art(n: &mut Node, k: f64) {
-    n.transform(Affine::scale(k), document_scaling());
+/// with its object stays as it is. `own`: as [`data_effect_scaling`] takes it.
+pub fn scale_art(n: &mut Node, k: f64, own: bool) {
+    n.transform(Affine::scale(k), document_scaling(own));
     scale_wrap_offsets(n, k);
     scale_blend_distances(n, k);
 }
 
-pub(super) fn scale_style(style: &mut vectorcraft_doc::GraphicStyle, scale: f64) {
+pub(super) fn scale_style(style: &mut vectorcraft_doc::GraphicStyle, scale: f64, own: bool) {
     style.appearance.scale_strokes(scale);
-    style.appearance.scale_effects(scale, vectorcraft_effects::scale_effect);
+    style.appearance.scale_effects(scale, data_effect_scaling(own));
     transform_style_patterns(style, Affine::scale(scale));
+}
+
+/// What scales the effects of editing data between its units and the document's points. `own`: the
+/// data is VectorCraft's own, which holds the default Precision of a Pathfinder effect whatever its
+/// canvas's scale is ([`scale_own_effect`]). Other data holds every length in its units.
+pub(crate) fn data_effect_scaling(own: bool) -> fn(&mut vectorcraft_doc::Effect, f64) {
+    if own { scale_own_effect } else { vectorcraft_effects::scale_effect }
+}
+
+/// Scales the lengths of `e` by `s` as [`vectorcraft_effects::scale_effect`] does, but keeps the
+/// Precision of a Pathfinder effect, which is in the document's points.
+fn scale_own_effect(e: &mut vectorcraft_doc::Effect, s: f64) {
+    let precision = vectorcraft_effects::takes_pathfinder_options(&e.id).then(|| e.params.get("precision").cloned());
+    vectorcraft_effects::scale_effect(e, s);
+    let (Some(precision), Some(params)) = (precision, e.params.as_object_mut()) else { return };
+    match precision {
+        Some(p) => {
+            params.insert("precision".to_string(), p);
+        }
+        None => {
+            params.remove("precision");
+        }
+    }
 }
 
 pub(super) fn transform_style_patterns(style: &mut vectorcraft_doc::GraphicStyle, transform: Affine) {
@@ -3755,9 +3779,9 @@ pub(super) fn transform_style_patterns(style: &mut vectorcraft_doc::GraphicStyle
 }
 
 /// What [`scale_document`] and [`scale_symbols`] scale with the art: strokes, effects and pattern
-/// tiles.
-fn document_scaling() -> Scaling {
-    Scaling { strokes: true, effects: Some(vectorcraft_effects::scale_effect), patterns: true, ..Default::default() }
+/// tiles. `own`: as [`data_effect_scaling`] takes it.
+fn document_scaling(own: bool) -> Scaling {
+    Scaling { strokes: true, effects: Some(data_effect_scaling(own)), patterns: true, ..Default::default() }
 }
 
 /// A document read in units of `1/k` points drawn at its size: [`scale_document`], and its wrapped
@@ -3768,7 +3792,7 @@ fn document_scaling() -> Scaling {
 /// ([`Node::keep_strokes_in_range`]). `notes` also says when some type in symbols and masks was left
 /// without wrap ([`relayout_stored`]).
 fn scale_read_document(doc: &mut Document, k: f64, styles: bool, own_size: bool, notes: &mut Vec<String>) {
-    scale_document(doc, k, styles);
+    scale_document(doc, k, styles, own_size);
     if styles {
         for g in doc.graphic_styles.iter_mut() {
             g.appearance.keep_strokes_in_range();
@@ -3780,7 +3804,7 @@ fn scale_read_document(doc: &mut Document, k: f64, styles: bool, own_size: bool,
     }
     if !own_size || compact_masks_present(doc) {
         for layer in &mut doc.layers {
-            transform_unlinked_masks(Arc::make_mut(layer), Affine::scale(k), document_scaling(), own_size);
+            transform_unlinked_masks(Arc::make_mut(layer), Affine::scale(k), document_scaling(own_size), own_size);
         }
     }
     for layer in &mut doc.layers {
@@ -3845,8 +3869,8 @@ pub(crate) fn scale_symbol_art(symbols: &mut [Symbol], k: f64) {
     let (a, back) = (Affine::scale(k), Affine::scale(1.0 / k));
     for s in symbols {
         let art = Arc::make_mut(&mut s.art);
-        scale_art(art, k);
-        transform_unlinked_masks(art, a, document_scaling(), false);
+        scale_art(art, k, false);
+        transform_unlinked_masks(art, a, document_scaling(false), false);
         art.keep_strokes_in_range();
         scale_mask_wrap_offsets(art, k, false, true);
         place_instances_by(&mut s.art, back);
@@ -3884,7 +3908,7 @@ fn compact_masks_present(doc: &Document) -> bool {
 pub(super) fn clear_compact_masks(doc: &mut Document) {
     if compact_masks_present(doc) {
         for layer in &mut doc.layers {
-            transform_unlinked_masks(Arc::make_mut(layer), Affine::IDENTITY, document_scaling(), true);
+            transform_unlinked_masks(Arc::make_mut(layer), Affine::IDENTITY, document_scaling(false), true);
         }
     }
 }
@@ -5218,7 +5242,7 @@ mod candidate_tests {
             doc.insert(Some(doc.layers[0].id), 0, n).unwrap();
             ids.push(id);
         }
-        scale_document(&mut doc, 10.0, false);
+        scale_document(&mut doc, 10.0, false, false);
         let offsets: Vec<_> = ids.iter().map(|id| doc.node(*id).and_then(|n| n.extras().wrap)).collect();
         let wrap = |offset| Some(vectorcraft_doc::TextWrap { offset, invert: true });
         assert_eq!(offsets, [wrap(60.0), wrap(1000.0), wrap(-1000.0)]);
@@ -5322,9 +5346,9 @@ mod candidate_tests {
         };
         let at = |d: f64| (BlendSpacing::Distance(d), vec![9]);
         assert_eq!(read(&art), [at(3.0), at(3.0), at(3.0)]);
-        scale_art(&mut art, 0.1);
+        scale_art(&mut art, 0.1, false);
         assert_eq!(read(&art), [at(0.3), at(0.3), at(3.0)]);
-        scale_art(&mut art, 10.0);
+        scale_art(&mut art, 10.0, false);
         assert_eq!(read(&art), [at(3.0), at(3.0), at(3.0)]);
     }
 
@@ -5388,6 +5412,22 @@ mod candidate_tests {
             let (was, now) = (art.children().unwrap(), now.children().unwrap());
             assert!(Arc::ptr_eq(&was[0], &now[0]), "the object without wrap options");
             assert_eq!(now[1].extras().wrap.map(|w| w.offset), if scaled { Some(60.0) } else { offset });
+        }
+    }
+
+    /// The Precision of a Pathfinder effect is in the document's points in VectorCraft's own data, set
+    /// or missing, and in the data's units in other files, as an effect's other lengths are in both.
+    #[test]
+    fn only_other_apps_data_scales_a_pathfinder_precision() {
+        let scaled = |own: bool, id: &str, params: serde_json::Value, key: &str| {
+            let mut e = vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+            data_effect_scaling(own)(&mut e, 10.0);
+            e.params.get(key).and_then(serde_json::Value::as_f64)
+        };
+        for (own, set, missing) in [(true, Some(0.5), None), (false, Some(5.0), Some(0.1))] {
+            assert_eq!(scaled(own, "pathfinder.add", serde_json::json!({"precision": 0.5}), "precision"), set, "own: {own}");
+            assert_eq!(scaled(own, "pathfinder.add", serde_json::json!({}), "precision"), missing, "own: {own}");
+            assert_eq!(scaled(own, "stylize.feather", serde_json::json!({"radius": 2.0}), "radius"), Some(20.0), "own: {own}");
         }
     }
 

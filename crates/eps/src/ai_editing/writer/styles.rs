@@ -32,8 +32,8 @@ use super::{ImageEffects, ImageRoom, MAX_NEST, Writer, Xy, blend_code, clip_path
 use crate::ai_ops;
 use crate::ps;
 
-pub(in crate::ai_editing) const LARGE_CANVAS_STYLES: &str = "on a large canvas, no graphic styles and no art styles of objects other than type on the layers are written: other objects with live effects are written with their geometry effects applied to the artwork, where they can no longer be edited, and their other effects are left out of the editing data for other apps";
 pub(in crate::ai_editing) const PANEL_STYLES: &str = "graphic styles with fills, strokes or effects the editing data can't hold as a graphic style (gradient and pattern strokes and gradients with a position of their own among them), with a name another style has, with names over 1,024 bytes, or past 4,096 styles, are left out of the editing data for other apps";
+pub(in crate::ai_editing) const LARGE_CANVAS_STYLES: &str = "on a large canvas, type in symbols, objects in the opacity masks of symbols and patterns, and objects whose appearance the editing data can't hold at the canvas's scale are written without an art style: their geometry effects are applied to the artwork, where they can no longer be edited, and their other effects are left out of the editing data for other apps";
 pub(in crate::ai_editing) const PANEL_EMPTY: &str =
     "a Graphic Styles panel with no style written opens from the editing data with a new document's styles";
 pub(in crate::ai_editing) const PANEL_DISTORTS: &str = "graphic styles with a Free Distort that bends the whole outline open from the editing data with one that moves each anchor and handle by itself, so they can draw another outline";
@@ -77,12 +77,6 @@ pub(in crate::ai_editing) fn style_links(doc: &Document) -> usize {
 /// compound path with points, and no other member needs a style of its own ([`clips_plain_art`]).
 pub(in crate::ai_editing) fn styled_objects(doc: &Document) -> StyledMap {
     styled_in(&doc.layers, |_| true, true)
-}
-
-/// The type among [`styled_objects`] that is on the layers themselves, outside opacity masks' art:
-/// the objects a large canvas is written with art styles of.
-pub(in crate::ai_editing) fn styled_layer_type(doc: &Document) -> StyledMap {
-    styled_in(&doc.layers, is_type, false)
 }
 
 /// The objects that may be written with an art style, by id, as they are before baking.
@@ -186,11 +180,12 @@ fn links_in_envelopes(n: &Node, linked: &mut HashSet<u32>) {
     n.children().into_iter().flatten().for_each(|m| links_in_envelopes(m, linked));
 }
 
-/// The groups of `doc`'s art with a visible Pathfinder effect, by id, whatever their members are: baking
-/// leaves the pieces its operation makes, which [`Writer::applied_style`] may give a style of the
-/// group's other effects. Compound shapes, whose area their own fills and strokes paint, and the
-/// members of containers that baking changes ([`bakes_members`]) are not among them.
-pub(in crate::ai_editing) fn applied_groups(doc: &Document) -> HashSet<NodeId> {
+/// The groups of `doc`'s layers, and with `definitions` of its symbols' and patterns' art, with a
+/// visible Pathfinder effect, by id, whatever their members are: baking leaves the pieces its
+/// operation makes, which [`Writer::applied_style`] may give a style of the group's other effects.
+/// Compound shapes, whose area their own fills and strokes paint, and the members of containers that
+/// baking changes ([`bakes_members`]) are not among them.
+pub(in crate::ai_editing) fn applied_groups(doc: &Document, definitions: bool) -> HashSet<NodeId> {
     fn walk(n: &Node, out: &mut HashSet<NodeId>) {
         if matches!(n.kind, NodeKind::Group { .. }) && !n.is_compound_shape() && vectorcraft_effects::has_pathfinder(n) {
             out.insert(n.id);
@@ -205,8 +200,10 @@ pub(in crate::ai_editing) fn applied_groups(doc: &Document) -> HashSet<NodeId> {
         }
     }
     let mut out = HashSet::new();
-    let definitions = doc.symbols.iter().map(|s| &s.art).chain(doc.patterns.iter().flat_map(|p| p.art.iter()));
-    doc.layers.iter().chain(definitions).for_each(|n| walk(n, &mut out));
+    doc.layers.iter().for_each(|n| walk(n, &mut out));
+    if definitions {
+        doc.symbols.iter().map(|s| &s.art).chain(doc.patterns.iter().flat_map(|p| p.art.iter())).for_each(|n| walk(n, &mut out));
+    }
     out
 }
 
@@ -552,6 +549,14 @@ fn paint_stack(n: &Node) -> bool {
 /// Is `n` a stack ([`paint_stack`]) with a gradient fill?
 fn graded_stack(n: &Node) -> bool {
     paint_stack(n) && n.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Gradient(_)))
+}
+
+/// Is `orig`, one of the [`styled_objects`], written without an art style on a large canvas: a symbol
+/// instance, a gradient mesh, a blend, an envelope, or a stack with a gradient fill
+/// ([`graded_stack`]) on an object other than type?
+fn drawn_on_large_canvas(orig: &Node) -> bool {
+    let live = matches!(orig.kind, NodeKind::SymbolInstance { .. } | NodeKind::Mesh(_) | NodeKind::Blend { .. } | NodeKind::Envelope { .. });
+    live || (!is_type(orig) && graded_stack(orig))
 }
 
 /// Has `n`, one of the [`styled_objects`], an art style only for its fills and strokes
@@ -1419,13 +1424,14 @@ impl Writer<'_> {
     }
 
     /// The Graphic Styles panel's styles that the reader reads as they are: each checked, and
-    /// the others left out with a warning. Their names are taken before the art's styles are. Those
+    /// the others left out with a warning. Their names are taken before the art's styles are. `own`:
+    /// the document's styles are not a new document's. Those
     /// with pattern fills wait for [`Self::patterned_panel_styles`], apart from those of the names in
     /// `refused`, which are left out. The list holds the first [`crate::import::MAX_LISTED`] styles in
     /// the panel's order that can be written: where those that wait decide whether it has a place for
     /// another style, that one waits too, unless an object is linked to it and may be written with it;
     /// one of a name in `past` waits also then.
-    pub(in crate::ai_editing) fn panel_styles(&mut self, refused: &HashSet<String>, past: &HashSet<String>) {
+    pub(in crate::ai_editing) fn panel_styles(&mut self, own: bool, refused: &HashSet<String>, past: &HashSet<String>) {
         let doc = self.doc;
         // A new document's styles are what the reader gives a file without a style list; they are
         // still written when an object is linked to one of them, so that it keeps its link.
@@ -1433,7 +1439,7 @@ impl Writer<'_> {
         let mut linked: HashSet<u32> = self.styled.values().chain(definitions).filter_map(|n| n.extras().graphic_style).collect();
         // Type in envelopes' contents is only among the styled objects while these are written.
         doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).for_each(|n| links_in_envelopes(n, &mut linked));
-        if linked.is_empty() && doc.graphic_styles == Document::new(1.0, 1.0).graphic_styles {
+        if linked.is_empty() && !own {
             return;
         }
         for g in doc.graphic_styles.iter() {
@@ -1656,8 +1662,12 @@ impl Writer<'_> {
     /// to take. A style of its own that isn't written leaves no gradient definition or warning behind.
     /// An image with Transforms, or with a Warp and other effects or an opacity mask, has one only where
     /// it draws as its drawn look `n` ([`draws_as_look`]); a comparison that finds it doesn't takes its
-    /// checks from those left, so a save makes no more of them than the reader.
+    /// checks from those left, so a save makes no more of them than the reader. On a large canvas,
+    /// [`drawn_on_large_canvas`] tells which objects have none.
     fn found_style(&mut self, n: &Node, orig: &Node) -> Option<FoundStyle> {
+        if self.canvas_scale != 1.0 && drawn_on_large_canvas(orig) {
+            return None;
+        }
         // An instance's members are its symbol's art, which the reader has from the definition.
         let symbols = self.symbol_doc;
         let members = match &orig.kind {
@@ -1711,6 +1721,7 @@ impl Writer<'_> {
         let parts = path.as_ref().map_or(0, |p| subpaths(p).len());
         let text = self
             .style_text(&orig.appearance, Xy::of(orig), PaintOn::Object(path.as_ref().map(|p| (p, rule))))
+            .filter(|_| !brushed || self.brush_seeds_fit(orig))
             .filter(|t| object_reads(doc, orig, t, &mut self.styles.parsed))
             .filter(|t| !brushed || (self.shades_as_drawn(orig) && self.brushed_style_reads(t, parts, orig)))
             .filter(|t| !compared || draws_as_look(doc, n, orig, t, &mut self.styles.parsed, &mut self.checks_left));
@@ -1761,6 +1772,7 @@ impl Writer<'_> {
             // looked for again when the art it is in is taken out and written once more. In a graph
             // written as a graph none is looked for on images.
             if shaped_image(&orig) && !(self.in_graph && self.hidden == 0) {
+                self.lost_large_style(n.id);
                 let entry = self.styled.remove(&orig.id);
                 self.node(n);
                 self.styled.extend(entry.map(|e| (orig.id, e)));
@@ -1776,6 +1788,35 @@ impl Writer<'_> {
         let Some((applied, name)) = self.applied_style(n) else { return false };
         self.hidden_effects(n);
         self.with_applied_style(n, &applied, &name)
+    }
+
+    /// Writes object `n`, on the layers or in an opacity mask's art (a symbol's and a pattern tile's
+    /// included) and outside art cut to a clipping object, with its art style, when it has one
+    /// ([`Self::with_any_style`]: nothing of a graph written as a graph has one but its type and its
+    /// opacity masks' art). So is type of its own in a symbol's art, in an instance written as its art
+    /// and in an envelope's contents. `graph`: `n` is a graph written with its records. False, for the
+    /// caller to write it without one.
+    pub(super) fn placed_with_style(&mut self, n: &Node, graph: bool) -> bool {
+        let placed = (self.hidden == 0 && self.nest == 0 && !self.in_symbol) || self.mask_level == Some((self.hidden, self.nest));
+        let drawn_graph = graph || (self.in_graph && self.mask_level.is_none());
+        if self.clip.is_none() && ((placed && self.with_any_style(n, drawn_graph)) || self.styled_symbol_type(n)) {
+            return true;
+        }
+        if placed {
+            self.lost_large_style(n.id);
+        }
+        false
+    }
+
+    /// Warns that object `id` is written without its art style, when it is one of the
+    /// [`styled_objects`] of a large canvas with live effects or a paint stack. Type has warnings of its
+    /// own, and a brushed stroke written as its brush's art has the one it has on any canvas
+    /// ([`super::STROKES`]).
+    fn lost_large_style(&mut self, id: NodeId) {
+        let lost = |n: &Arc<Node>| !is_type(n) && (!n.appearance.effects.is_empty() || paint_stack(n));
+        if self.mask_canvas_scale != 1.0 && self.styled.get(&id).is_some_and(lost) {
+            self.warn(LARGE_CANVAS_STYLES);
+        }
     }
 
     /// Write group `n`, with its Pathfinder effects applied, with the style `name` of `applied`

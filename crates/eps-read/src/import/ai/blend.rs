@@ -189,7 +189,7 @@ pub fn same_steps_scaled(blend: &NodeKind, k: f64) -> bool {
 /// for another kind of object.
 fn steps_scaled(blend: &NodeKind, k: f64) -> Vec<usize> {
     let mut scaled = Node::new(NodeId(0), blend.clone());
-    crate::import::scale_art(&mut scaled, k);
+    crate::import::scale_art(&mut scaled, k, false);
     if let NodeKind::Blend { children, spec } = &scaled.kind { blend_steps(children, spec) } else { vec![] }
 }
 
@@ -1519,7 +1519,7 @@ pub fn blend_reads(
     let NodeKind::Blend { spec, .. } = live_blend(&edit, &drawn, &record, &roles, budget)? else { return None };
     if grown != 1.0 {
         let grow = |mut n: Node| {
-            crate::import::scale_art(&mut n, grown);
+            crate::import::scale_art(&mut n, grown, false);
             n
         };
         let mut record = record;

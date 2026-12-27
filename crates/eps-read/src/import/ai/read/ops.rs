@@ -1098,8 +1098,9 @@ impl<'a> Reader<'a> {
         // A drawn look with something in it that isn't read stays, whatever the style: the page's art
         // comes in in place of the look, and without it the layers can't be used.
         let unread = self.unread.any_in(look);
+        let own_size = self.symbols_own_size;
         let (look_comparisons, outlines) = (&mut self.look_comparisons, &mut self.outlines);
-        let mut painted = |object: &Node| {
+        let mut painted =|object: &Node| {
             let st = read?;
             let appearance =
                 styled(object, look, st, &paints, outlines).filter(|_| shaded_as_look(object, look, st, &paints, paints.copies, look_comparisons));
@@ -1108,7 +1109,7 @@ impl<'a> Reader<'a> {
                 let k = space.determinant().abs().sqrt();
                 if k.is_finite() && k > 0.0 && (k - 1.0).abs() > 1e-9 {
                     appearance.scale_strokes(k);
-                    appearance.scale_effects(k, vectorcraft_effects::scale_effect);
+                    appearance.scale_effects(k, crate::import::data_effect_scaling(own_size));
                 }
                 appearance.keep_strokes_in_range();
                 appearance

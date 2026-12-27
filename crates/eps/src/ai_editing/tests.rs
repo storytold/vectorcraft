@@ -19708,26 +19708,119 @@ fn the_nested_mask_of_a_styled_object_is_written_as_it_draws() {
     }
 }
 
-/// On a large canvas no art style of an object other than type is written: paths with effects are
-/// written as their vector art with their geometry effects applied, with a warning. Type's colors keep
-/// their swatch links there: the styles of swatch links hold no lengths.
-#[test]
-fn a_large_canvas_writes_only_the_art_styles_of_type_colors() {
-    let mut doc = Document::new(20000.0, 100.0);
-    let n = styled_rect(
-        &mut doc,
-        "Far",
-        Rect::new(10.0, 10.0, 40.0, 40.0),
-        solid(Color::BLACK),
-        Paint::None,
-        vec![fx("stylize.feather", serde_json::json!({}))],
-    );
-    let layer = doc.layers[0].id;
-    doc.insert(Some(layer), usize::MAX, n).unwrap();
-    let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(out.warnings.iter().any(|w| w == writer::LARGE_CANVAS_STYLES), "{:?}", out.warnings);
-    assert!(!String::from_utf8(out.program).unwrap().contains("ArtStyle"));
+/// Are the warnings of `out` about art styles, effects or links to graphic styles left out?
+fn loses_styles(out: &AiEditingOutput) -> bool {
+    let lost = [writer::LARGE_CANVAS_STYLES, writer::EFFECTS, writer::STYLE_LINKS, writer::WARPED_IMAGES];
+    out.warnings.iter().any(|w| lost.contains(&w.as_str()))
+}
 
+/// Paths, a compound path and groups with live effects, several strokes, opacity masks or a link to a
+/// graphic style, and the graphic styles, come back with the same settings from a large canvas as
+/// from an ordinary one, a Pathfinder effect at its default Precision among them.
+#[test]
+fn art_styles_on_a_large_canvas_come_back_at_their_size() {
+    for large in [false, true] {
+        let mut doc = if large { on_large_canvas(styles_document()) } else { styles_document() };
+        let strokes = [(solid(SKY), 8.0), (solid(Color::BLACK), 2.5)].map(|(paint, width)| AppearanceItem::Stroke(StrokeLayer::new(paint, width)));
+        let two = Appearance { items: strokes.to_vec(), effects: vec![drop_shadow()], contents_index: None };
+        let n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(240.0, 130.0, 290.0, 170.0)), two);
+        put(&mut doc, named(n, "Two strokes"));
+        let soft = vec![fx("stylize.feather", serde_json::json!({"radius": 3.5}))];
+        let n = ring(&mut doc, Appearance { effects: soft, ..Appearance::basic(black_fill(), Paint::None, 0.0) });
+        put(&mut doc, named(n, "Ring"));
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!loses_styles(&out), "large canvas: {large}, {:?}", out.warnings);
+        assert_eq!(shown(&out.program).contains("%AI24_LargeCanvasScale: 10\n"), large);
+        let back = read_back(&doc);
+        same_styles(&back, &doc);
+        let (got, want) = (back.graphic_style("Layered").expect("the style"), doc.graphic_style("Layered").unwrap());
+        assert!(writer::same_appearance(&got.appearance, &want.appearance), "large canvas: {large}, {:?}", got.appearance);
+    }
+}
+
+/// An image with a shadow, with a Transform, with both, copies included, with a Gaussian Blur and
+/// with a Warp comes back from a large canvas as the image at its place with the same effects.
+#[test]
+fn images_on_a_large_canvas_keep_their_effects() {
+    let moved = || fx("distort.transform", serde_json::json!({"moveH": 30.0, "moveV": -4.5, "rotate": 30.0, "scaleH": 50.0, "scaleV": 75.0}));
+    let copied = || fx("distort.transform", serde_json::json!({"moveH": 25.0, "copies": 2, "scaleH": 80.0}));
+    let blurred = || fx("blur.gaussian", serde_json::json!({"radius": 6.0}));
+    let bent = || fx("warp.arc", serde_json::json!({"bend": 40.0}));
+    for effects in [vec![drop_shadow()], vec![moved()], vec![copied(), drop_shadow()], vec![blurred()], vec![bent()]] {
+        for large in [false, true] {
+            let ids: Vec<&str> = effects.iter().map(|e| e.id.as_str()).collect();
+            let what = format!("{ids:?}, large canvas: {large}");
+            let doc = photo_doc(|d| warped_photo(d, effects.clone()));
+            let doc = if large { on_large_canvas(doc) } else { doc };
+            let out = export_ai_editing(&doc, &opts()).unwrap();
+            assert!(!loses_styles(&out), "{what}: {:?}", out.warnings);
+            let back = read_back(&doc);
+            let [n] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:#?}", lines(&back)) };
+            let NodeKind::Image(im) = &n.kind else { panic!("{what}: {:?}", n.kind) };
+            let at = im.xf.as_coeffs();
+            let near = at.iter().zip([10.0, 0.0, 0.0, 10.0, 20.0, 10.0]).filter(|(g, w)| (*g - w).abs() < 1e-2).count();
+            assert_eq!(near, 6, "{what}: {at:?}");
+            assert!(writer::same_appearance(&n.appearance, &doc.layers[0].children().unwrap()[0].appearance), "{what}: {:?}", n.appearance);
+        }
+    }
+}
+
+/// The art of an opacity mask keeps its live effect on a large canvas, at its size and place, when
+/// the mask moves with its object and when it doesn't, on an object without an art style of its own
+/// and on one with a shadow.
+#[test]
+fn opacity_mask_art_on_a_large_canvas_keeps_its_effect() {
+    let cases = [(false, true, false), (false, false, true), (true, true, false), (true, false, false), (true, true, true), (true, false, true)];
+    for (large, linked, shaded) in cases {
+        let what = format!("large canvas: {large}, linked: {linked}, shaded: {shaded}");
+        let mut doc = Document::new(200.0, 100.0);
+        if large {
+            doc = on_large_canvas(doc);
+        }
+        let grow = fx("path.offsetPath", serde_json::json!({"offset": 3.0}));
+        let bounds = Rect::new(25.0, 20.0, 45.0, 40.0);
+        let grown = styled_rect(&mut doc, "Grown", bounds, black_fill(), Paint::None, vec![grow]);
+        let mut n = masked_square(&mut doc, grown);
+        n.extras_mut().mask.as_mut().unwrap().linked = linked;
+        if shaded {
+            n.appearance.effects.push(drop_shadow());
+        }
+        put(&mut doc, n);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!loses_styles(&out), "{what}: {:?}", out.warnings);
+        let back = read_back(&doc);
+        let owner = &back.layers[0].children().unwrap()[0];
+        assert_eq!(owner.appearance.effects.len(), usize::from(shaded), "{what}");
+        let art = mask_art_in(owner).expect("an opacity mask");
+        let offset = offset_path_of(&art).unwrap_or_else(|| panic!("{what}: {:?}", art.appearance.effects));
+        assert!((offset - 3.0).abs() < 1e-3, "{what}: {offset}");
+        let got = art.geometric_bounds().unwrap();
+        let apart = [got.x0 - bounds.x0, got.y0 - bounds.y0, got.x1 - bounds.x1, got.y1 - bounds.y1];
+        assert!(apart.into_iter().all(|d| d.abs() < 1e-2), "{what}: {got:?}");
+    }
+}
+
+/// An object whose effect the editing data can't hold at a large canvas's scale (a Scribble with a
+/// Stroke Width of 0.05 pt, under the least the reader reads there) is written without an art style,
+/// with a warning, and keeps it on an ordinary canvas.
+#[test]
+fn an_effect_too_small_for_a_large_canvas_is_applied_with_a_warning() {
+    for large in [false, true] {
+        let doc = Document::new(200.0, 100.0);
+        let mut doc = if large { on_large_canvas(doc) } else { doc };
+        let n = plain_rect(&mut doc, "Fine", vec![fx("stylize.scribble", serde_json::json!({"strokeWidth": 0.05}))]);
+        put(&mut doc, n);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::LARGE_CANVAS_STYLES), large, "{:?}", out.warnings);
+        assert_eq!(shown(&out.program).contains("1 (Anon 1) XW"), !large);
+        assert_eq!(read_back(&doc).layers[0].children().unwrap()[0].appearance.effects.len(), usize::from(!large));
+    }
+}
+
+/// Type's colors keep their swatch links on a large canvas: the styles of swatch links hold no
+/// lengths.
+#[test]
+fn a_large_canvas_writes_the_art_styles_of_type_colors() {
     let mut typed = Document::new(20000.0, 100.0);
     let red = Color::cmyk(0.0, 1.0, 1.0, 0.0);
     let mut swatches: Vec<Swatch> = typed.swatches.iter().cloned().collect();
@@ -26646,35 +26739,34 @@ fn a_styled_objects_gradient_is_placed_as_a_plain_objects_is() {
     }
 }
 
-/// On a large canvas a document with only graphic styles, an object linked to one and an object with
-/// an effect all warn, and the object comes back as its drawn look at its place.
+/// On a large canvas the graphic styles of a document with nothing else come back at their size, a new
+/// document's own styles aren't written, and an object that no longer has its graphic style's
+/// appearance loses its link with the warning about links alone.
 #[test]
-fn a_large_canvas_writes_every_object_as_its_look() {
-    let warns = |doc: &Document| export_ai_editing(doc, &opts()).unwrap().warnings.iter().any(|w| w == writer::LARGE_CANVAS_STYLES);
+fn a_large_canvas_keeps_the_graphic_styles_panel() {
     let mut styles_only = Document::new(20000.0, 100.0);
-    styles_only.graphic_styles.push(vectorcraft_doc::GraphicStyle::new("Mine", Appearance::basic(black_fill(), Paint::None, 0.0)));
-    assert!(warns(&styles_only));
-    assert_eq!(read_back(&styles_only).graphic_style("Mine"), None);
+    let mine = Appearance { effects: vec![drop_shadow()], ..Appearance::basic(black_fill(), solid(SKY), 4.0) };
+    styles_only.graphic_styles.push(vectorcraft_doc::GraphicStyle::new("Mine", mine.clone()));
+    let out = export_ai_editing(&styles_only, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::LARGE_CANVAS_STYLES || w == writer::PANEL_STYLES), "{:?}", out.warnings);
+    let back = read_back(&styles_only);
+    let got = &back.graphic_style("Mine").expect("the style").appearance;
+    assert!(writer::same_appearance(got, &mine), "{got:?}");
     let mut plain = Document::new(20000.0, 100.0);
     let n = plain_rect(&mut plain, "None", vec![]);
     put(&mut plain, n);
-    assert!(!warns(&plain));
+    let out = export_ai_editing(&plain, &opts()).unwrap();
+    assert!(!loses_styles(&out), "{:?}", out.warnings);
+    assert!(!shown(&out.program).contains("ArtStyle"));
     let mut linked_doc = Document::new(20000.0, 100.0);
     let id = linked_doc.graphic_style("Sunshine").unwrap().id;
     let mut n = plain_rect(&mut linked_doc, "Linked", vec![]);
     n.extras_mut().graphic_style = Some(id);
     put(&mut linked_doc, n);
-    assert!(warns(&linked_doc));
+    let out = export_ai_editing(&linked_doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::STYLE_LINKS), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == writer::LARGE_CANVAS_STYLES), "{:?}", out.warnings);
     assert_eq!(read_back(&linked_doc).layers[0].children().unwrap()[0].extras().graphic_style, None);
-    let mut shaded = Document::new(20000.0, 100.0);
-    let n = plain_rect(&mut shaded, "Shaded", vec![drop_shadow()]);
-    put(&mut shaded, n);
-    assert!(warns(&shaded));
-    let back = read_back(&shaded);
-    let n = &back.layers[0].children().unwrap()[0];
-    assert!(n.appearance.effects.is_empty());
-    let p = n.path_data().unwrap().subpaths[0].anchors[0].p;
-    assert!((p.x - 10.0).abs() < 1e-2 && (p.y - 10.0).abs() < 1e-2, "{p:?}");
 }
 
 // ---------- brushes ----------
@@ -28418,18 +28510,188 @@ fn a_new_documents_brush_on_a_path_past_the_object_limit_writes_no_brushes() {
     assert!(!String::from_utf8(out.program).unwrap().contains("%AI8_BeginPluginObject"));
 }
 
-/// On a large canvas the brushes are left out with a warning, and brushed paths come back as their
-/// drawn look.
+/// Brush `b` as a tree to compare with [`same_tree`]: its settings, its modes as it draws with them, and
+/// its art ([`art_tree`]).
+fn brush_tree(b: &vectorcraft_brush::Brush) -> serde_json::Value {
+    use vectorcraft_brush::BrushKind;
+    let art: Vec<serde_json::Value> = b.art().into_iter().map(art_tree).collect();
+    let none = || Node::group(vectorcraft_doc::NodeId(0), vec![]);
+    let mut settings = b.clone();
+    match &mut settings.kind {
+        BrushKind::Calligraphic(c) => c.modes = Some(c.modes()),
+        BrushKind::Scatter(s) => {
+            s.modes = Some(s.modes());
+            s.art = none();
+        }
+        BrushKind::Art(a) => a.art = none(),
+        BrushKind::Pattern(_) | BrushKind::Bristle(_) => {}
+    }
+    serde_json::json!({"settings": settings, "art": art})
+}
+
+/// The bounds of what the stroke of path `n` draws with its brush in `doc`.
+fn brushed_bounds(doc: &Document, n: &Node) -> Rect {
+    let st = n.appearance.stroke().unwrap();
+    let brush = vectorcraft_brush::find(doc, st.brush.as_deref().unwrap()).unwrap();
+    let path = n.path_data().unwrap().to_bezpath();
+    let pieces = vectorcraft_brush::stroke_pieces(doc, &brush, &path, st);
+    pieces.iter().filter_map(|p| p.visual_bounds()).reduce(|a, b| a.union(b)).unwrap()
+}
+
+/// On a large canvas, as on an ordinary one, the brushes come back with their settings and art, and
+/// paths with Calligraphic and Art brushes come back with their brush, at their stroke's weight and as
+/// large as they were drawn, read from the editing data alone and beside the page.
 #[test]
-fn a_large_canvas_leaves_the_brushes_out() {
-    let mut doc = Document::new(20000.0, 100.0);
-    vectorcraft_brush::store(&mut doc, &brush_library());
-    brushed(&mut doc, "Nib", (20.0, 50.0), (280.0, 60.0), 2.0);
-    let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(out.warnings.iter().any(|w| w == writer::BRUSHES), "{:?}", out.warnings);
-    assert!(!program(&doc).contains("%AI8_BeginPluginObject"));
-    assert!(matches!(read_back(&doc).layers[0].children().unwrap()[0].kind, NodeKind::Group { .. }));
-    // An empty panel is kept, without a warning.
+fn a_large_canvas_keeps_the_brushes_and_brushed_paths() {
+    use vectorcraft_brush::{ArtBrush, ArtScale, Brush, BrushKind};
+    let mut lib = brush_library();
+    let guides = ArtBrush { art: brush_art_node(), scale: ArtScale::BetweenGuides { start: 0.25, end: 0.5 }, width: 250.0, ..ArtBrush::default() };
+    lib.push(Brush { name: "Guides".into(), kind: BrushKind::Art(guides) });
+    for large in [false, true] {
+        let mut doc = Document::new(300.0, 200.0);
+        vectorcraft_brush::store(&mut doc, &lib);
+        let strokes = [("Nib", 2.0), ("Ribbon", 1.5), ("Plain ribbon", 1.0), ("Guides", 0.5), ("Nib", 0.75)];
+        for (i, (brush, width)) in strokes.into_iter().enumerate() {
+            let y = 10.0 + 15.0 * i as f64;
+            brushed(&mut doc, brush, (20.0, y), (280.0, y + 10.0), width);
+        }
+        // A width profile the last path's brush doesn't follow.
+        let last = doc.layers[0].children().unwrap()[4].id;
+        let st = doc.node_mut(last).unwrap().appearance.stroke_mut().unwrap();
+        st.profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 4.0, 4.0), (1.0, 1.0, 1.0)] });
+        st.brush_uses_width_profile = false;
+        let doc = if large { on_large_canvas(doc) } else { doc };
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        for lost in [writer::BRUSHES, writer::STROKES, writer::LARGE_CANVAS_STYLES] {
+            assert!(!out.warnings.iter().any(|w| w == lost), "large canvas: {large}, {:?}", out.warnings);
+        }
+        assert_eq!(shown(&out.program).contains("%AI24_LargeCanvasScale: 10\n"), large);
+        let back = read_back(&doc);
+        let got = vectorcraft_brush::library(&back);
+        assert_eq!(got.len(), lib.len(), "large canvas: {large}");
+        for (g, w) in got.iter().zip(&lib) {
+            let (g, w) = (brush_tree(g), brush_tree(w));
+            assert!(same_tree(&g, &w), "large canvas: {large}, {g:#} for {w:#}");
+        }
+        let alone = back.layers[0].children().unwrap().clone();
+        for (route, art) in [("alone", alone), ("beside its page", read_with_page(&doc).0)] {
+            assert_eq!(art.len(), strokes.len(), "large canvas: {large}, {route}");
+            for ((n, ours), (brush, width)) in art.iter().zip(doc.layers[0].children().unwrap()).zip(strokes) {
+                let what = format!("large canvas: {large}, {route}, {brush} at {width}");
+                assert!(matches!(n.kind, NodeKind::Path { .. }), "{what}: {n:#?}");
+                let st = n.appearance.stroke().unwrap();
+                assert_eq!(st.brush.as_deref(), Some(brush), "{what}");
+                assert!((st.width - width).abs() < 1e-3, "{what}: {}", st.width);
+                let (got, want) = (brushed_bounds(&back, n), brushed_bounds(&doc, ours));
+                let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1].map(f64::abs);
+                assert!(off.into_iter().fold(0.0, f64::max) < 0.05, "{what}: {got:?} for {want:?}");
+            }
+        }
+    }
+}
+
+/// A path with a Scatter brush, or an Art brush that scales its art proportionately, is written on a large
+/// canvas as its brush's art with the warning it has on an ordinary canvas, not the one about art styles at
+/// the canvas's scale. The art opens as large as it was drawn, and the brush stays in the panel.
+#[test]
+fn a_path_drawn_as_brush_art_on_a_large_canvas_has_the_warning_of_an_ordinary_one() {
+    use vectorcraft_brush::{ArtBrush, ArtScale, Brush, BrushKind};
+    let mut lib = brush_library();
+    let proportional = ArtBrush { art: brush_art_node(), scale: ArtScale::Proportional, ..ArtBrush::default() };
+    lib.push(Brush { name: "Proportional".into(), kind: BrushKind::Art(proportional) });
+    for (large, brush) in [(false, "Spray"), (true, "Spray"), (false, "Proportional"), (true, "Proportional")] {
+        let what = format!("large canvas: {large}, {brush}");
+        let mut doc = Document::new(300.0, 200.0);
+        vectorcraft_brush::store(&mut doc, &lib);
+        brushed(&mut doc, brush, (20.0, 50.0), (280.0, 60.0), 1.0);
+        let doc = if large { on_large_canvas(doc) } else { doc };
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::STROKES), "{what}, {:?}", out.warnings);
+        for lost in [writer::BRUSHES, writer::LARGE_CANVAS_STYLES] {
+            assert!(!out.warnings.iter().any(|w| w == lost), "{what}, {:?}", out.warnings);
+        }
+        let back = read_back(&doc);
+        let art = &back.layers[0].children().unwrap()[0];
+        assert!(matches!(art.kind, NodeKind::Group { .. }), "{what}");
+        let (got, want) = (art.visual_bounds().unwrap(), brushed_bounds(&doc, &doc.layers[0].children().unwrap()[0]));
+        let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1].map(f64::abs);
+        assert!(off.into_iter().fold(0.0, f64::max) < 0.1, "{what}: {got:?} for {want:?}");
+        let names: Vec<String> = vectorcraft_brush::library(&back).into_iter().map(|b| b.name).collect();
+        assert_eq!(names, ["Nib", "Spray", "Ribbon", "Plain ribbon", "Proportional"], "{what}");
+    }
+}
+
+/// A path whose weight at the canvas's scale has more decimals than are written, which would open its brush
+/// at another size, is written as its brush's art on a large canvas. On an ordinary one it keeps the brush.
+#[test]
+fn a_brushed_path_too_thin_for_the_written_decimals_is_drawn_on_a_large_canvas() {
+    for large in [false, true] {
+        let mut doc = Document::new(300.0, 200.0);
+        vectorcraft_brush::store(&mut doc, &brush_library());
+        brushed(&mut doc, "Plain ribbon", (20.0, 50.0), (280.0, 60.0), 0.0125);
+        let doc = if large { on_large_canvas(doc) } else { doc };
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::STROKES), large, "large canvas: {large}, {:?}", out.warnings);
+        let back = read_back(&doc);
+        let n = &back.layers[0].children().unwrap()[0];
+        assert_eq!(matches!(n.kind, NodeKind::Group { .. }), large, "large canvas: {large}, {n:#?}");
+    }
+}
+
+#[test]
+fn a_random_nib_stays_live_when_the_written_path_preserves_its_seed() {
+    use vectorcraft_brush::{Brush, BrushKind, Calligraphic};
+    let nib = Brush { name: "Random nib".into(), kind: BrushKind::Calligraphic(Calligraphic { variation: [0.0, 0.0, 2.0], ..Default::default() }) };
+    for (large, x, drawn) in [(false, 20.0077, false), (true, 20.0077, true), (true, 20.007, false)] {
+        let mut doc = Document::new(300.0, 200.0);
+        vectorcraft_brush::store(&mut doc, std::slice::from_ref(&nib));
+        brushed(&mut doc, &nib.name, (x, 50.0), (280.0, 60.0), 1.0);
+        let doc = if large { on_large_canvas(doc) } else { doc };
+        let what = format!("large canvas: {large}, x: {x}");
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::STROKES), drawn, "{what}, {:?}", out.warnings);
+        let back = read_back(&doc);
+        let n = &back.layers[0].children().unwrap()[0];
+        if drawn {
+            assert!(matches!(n.kind, NodeKind::Group { .. }), "{what}: {n:#?}");
+            let (got, want) = (n.visual_bounds().unwrap(), brushed_bounds(&doc, &doc.layers[0].children().unwrap()[0]));
+            let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1].map(f64::abs);
+            assert!(off.into_iter().fold(0.0, f64::max) < 0.01, "{what}: {got:?} for {want:?}");
+        } else {
+            assert_eq!(n.appearance.stroke().unwrap().brush.as_deref(), Some(nib.name.as_str()), "{what}");
+        }
+    }
+}
+
+/// A brush used on a layer and in a symbol's art of a large canvas is written once, at its own size: the
+/// path on the layer keeps it, and the symbol's art, written as the brush draws it, is as large as it was.
+#[test]
+fn a_brush_on_a_layer_and_in_a_symbol_of_a_large_canvas_serves_both() {
+    for large in [false, true] {
+        let mut doc = Document::new(300.0, 200.0);
+        vectorcraft_brush::store(&mut doc, &brush_library()[..1]);
+        brushed(&mut doc, "Nib", (20.0, 50.0), (280.0, 60.0), 2.0);
+        let line = shapes::line((0.0, 0.0).into(), (60.0, 10.0).into());
+        let mut mark = Node::path(doc.alloc_id(), line, Appearance::basic(Paint::None, solid(Color::BLACK), 3.0));
+        mark.appearance.stroke_mut().unwrap().brush = Some("Nib".into());
+        let want = brushed_bounds(&doc, &mark);
+        doc.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(mark) });
+        let doc = if large { on_large_canvas(doc) } else { doc };
+        let back = read_back(&doc);
+        assert_eq!(vectorcraft_brush::library(&back), brush_library()[..1], "large canvas: {large}");
+        let st = back.layers[0].children().unwrap()[0].appearance.stroke().cloned().unwrap();
+        assert_eq!(st.brush.as_deref(), Some("Nib"), "large canvas: {large}");
+        assert!((st.width - 2.0).abs() < 1e-3, "large canvas: {large}, {}", st.width);
+        let art = &back.symbols.iter().find(|s| s.name == "Mark").expect("the symbol").art;
+        let got = art.visual_bounds().unwrap();
+        let off = (got.width() - want.width()).abs().max((got.height() - want.height()).abs());
+        assert!(off < 0.1, "large canvas: {large}, {got:?} for {want:?}");
+    }
+}
+
+/// An empty Brushes panel comes back empty from a large canvas, without a warning.
+#[test]
+fn a_large_canvas_keeps_an_empty_brushes_panel() {
     let mut doc = Document::new(20000.0, 100.0);
     vectorcraft_brush::store(&mut doc, &[]);
     let out = export_ai_editing(&doc, &opts()).unwrap();
@@ -32691,20 +32953,6 @@ fn area_type_wrapped_by_objects_with_art_styles_stays_type() {
     }
 }
 
-/// On a large canvas no path has an art style: area type wrapped by a path with a half opaque fill
-/// and a stroke, which is a group of two there, is written as outlines.
-#[test]
-fn area_type_wrapped_by_a_split_path_on_a_large_canvas_is_written_as_outlines() {
-    let doc = wrapped_body(20_000.0, 20_000.0, Rect::new(1000.0, 1000.0, 9000.0, 9000.0), |doc| {
-        let items = vec![clear_fill(solid(Color::gray(0.5)), 0.5, BlendMode::Normal), clear_stroke(solid(Color::BLACK), 1.0, BlendMode::Normal)];
-        vec![wrapped(painted(doc, shapes::rectangle(Rect::new(3000.0, 3000.0, 5000.0, 6000.0)), items), 12.5, false)]
-    });
-    assert_eq!(area_type(&doc).unwrap().2, 1);
-    let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
-    assert!(area_type(&read_back(&doc)).is_none());
-}
-
 /// Whether a wrap object has an art style is asked once for each object that may have one, however
 /// many frames of area type it wraps; when one has none, the frames under it are not held; and past
 /// the reader's limit on wrap shapes nothing is asked.
@@ -32961,29 +33209,30 @@ fn area_type_wrapped_past_the_object_limit_is_written_as_outlines() {
 
 /// On a large canvas, area type wrapped by a plain path is written as type and reopens with the
 /// same wrap shapes, the offset at its size; and so is type wrapped by a path with an opaque fill
-/// under a hidden one, which is one path there, without an art style or its hidden fill.
+/// under a hidden one, or with a half opaque fill and a stroke, which keep them in an art style.
 #[test]
 fn area_type_wrapped_on_a_large_canvas_stays_type() {
-    for hidden in [false, true] {
+    let half = || clear_fill(solid(Color::gray(0.5)), 0.5, BlendMode::Normal);
+    let line = || clear_stroke(solid(Color::BLACK), 1.0, BlendMode::Normal);
+    let gray = || AppearanceItem::Fill(FillLayer::new(solid(Color::gray(0.5))));
+    let hidden = || AppearanceItem::Fill(FillLayer { visible: false, ..FillLayer::new(solid(Color::BLACK)) });
+    let cases = [("plain", vec![gray()], false), ("a hidden fill", vec![gray(), hidden()], true), ("split", vec![half(), line()], true)];
+    for (name, items, styled) in cases {
         let doc = wrapped_body(20_000.0, 20_000.0, Rect::new(1000.0, 1000.0, 9000.0, 9000.0), |doc| {
-            let mut n = square(doc, Rect::new(3000.0, 3000.0, 5000.0, 6000.0), Color::gray(0.5));
-            if hidden {
-                let fill = FillLayer { visible: false, ..FillLayer::new(solid(Color::BLACK)) };
-                n.appearance.items.push(AppearanceItem::Fill(fill));
-            }
-            vec![wrapped(n, -12.5, true)]
+            vec![wrapped(painted(doc, shapes::rectangle(Rect::new(3000.0, 3000.0, 5000.0, 6000.0)), items), -12.5, true)]
         });
-        let over = doc.layers[0].children().unwrap()[1].id;
-        assert_eq!(writer::styled_objects(&doc).contains_key(&over), hidden, "may have an art style");
+        let over = doc.layers[0].children().unwrap()[1].clone();
+        assert_eq!(writer::styled_objects(&doc).contains_key(&over.id), styled, "{name}: may have an art style");
         let before = area_type(&doc).unwrap();
-        assert_ne!(before.2, 0, "hidden: {hidden}");
+        assert_ne!(before.2, 0, "{name}");
         let out = export_ai_editing(&doc, &opts()).unwrap();
-        assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "hidden: {hidden}, {:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{name}: {:?}", out.warnings);
         let back = read_back(&doc);
         let after = area_type(&back).expect("area type");
-        assert_eq!((after.0.as_str(), after.2), (before.0.as_str(), before.2), "hidden: {hidden}");
+        assert_eq!((after.0.as_str(), after.2), (before.0.as_str(), before.2), "{name}");
         let path = &back.layers[0].children().unwrap()[1];
-        assert!(matches!(path.kind, NodeKind::Path { .. }), "hidden: {hidden}, {path:?}");
+        assert!(matches!(path.kind, NodeKind::Path { .. }), "{name}: {path:?}");
+        assert!(writer::same_appearance(&path.appearance, &over.appearance), "{name}: {:?}", path.appearance);
         let (b, a) = (area_wrap_region(&doc), area_wrap_region(&back));
         let close = b.len() == a.len()
             && b.iter().zip(&a).all(|(b, a)| {
@@ -32992,7 +33241,7 @@ fn area_type_wrapped_on_a_large_canvas_stays_type() {
                     && (b.1 - a.1).abs() < 1e-3
                     && b.2 == a.2
             });
-        assert!(close, "hidden: {hidden}, {b:?}\n{a:?}");
+        assert!(close, "{name}: {b:?}\n{a:?}");
     }
 }
 
