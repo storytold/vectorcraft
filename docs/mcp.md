@@ -19751,7 +19751,9 @@ pixels still decode. Both keep the decoded pixels (except a CMYK JPEG's) in the 
 that draws the image does not decode the file again.
 Opaque CMYK PSD/PSB merged images retain their 8-bit or 16-bit ink samples, CMYK ICC profile, resolution, and
 clipping path when placed, linked, relinked, updated, or embedded. `file.place.info`, `image.info`, and `links.info`
-report CMYK for these images. VectorCraft's native CMYK limit is 536,870,912 pixels (134,217,728 on the web). Composites with transparency,
+report CMYK for these images. VectorCraft's native CMYK limit is 536,870,912 pixels (134,217,728 on the web), or up to
+1,056,964,607 on a computer where one image may take more than 2 GiB. Opaque composites whose inks don't fit are read
+as RGB only up to 2 GiB. Composites with transparency,
 images beyond that limit, and native samples beyond the allocation allowance use the RGB import path, subject to
 its allocation limit; their inks convert through the CMYK profile the file embeds or, without a usable one, the
 active color settings. With `layers: true`, the layers of an 8-bit or 16-bit CMYK file keep their inks as described
@@ -21534,7 +21536,8 @@ opacity mask holds it, `index` a brush's place in the library as `brush.list` li
 that holds it: `side`, `outerCorner`, `innerCorner`, `start` or `end`; `note`: the image takes more than the decode allowance (2 GiB,
 or a fifth of installed memory, on Linux of the process's cgroup memory limit where that is lower, when that is more and the file
 is long enough for the size it declares; 512 MiB in the web app;
-32-bit builds keep 2 GiB, as do gray or CMYK TIFFs whose alpha or other extra channels don't fit), as RGBA or as decoded, and it is drawn at the largest size within the allowance ("shown at
+32-bit builds keep 2 GiB, as do gray or CMYK TIFFs whose alpha or other extra channels don't fit; an image with a side over
+65,535 pixels is drawn within 2 GiB at most, whatever its format), as RGBA or as decoded, and it is drawn at the largest size within the allowance ("shown at
 reduced size"; the document keeps the whole file) or, when it can't be read that way or has more pixels than the
 allowance has bytes, drawn as a crossed gray box on the canvas and left out of exports ("too large to draw", with the memory it needs and the allowance); `document.open` and `file.place` say the same in their `warnings`, which also count a TIFF's extra channels that aren't shown: those besides one alpha channel). `links.info {id?}` is the Link Info: `image.info`'s fields plus
 `status`, `format`, the file's `ppi` and the `effectivePpi`, `scale` (% of 100%), `rotation` (degrees,
@@ -23674,7 +23677,8 @@ The rest are VectorCraft's own rules:
   covers the compressed writer's worst case, including its growing output buffer; otherwise it stays uncompressed.
   Layers with a missing ink channel, layers whose pixels have transparency, layers past the native CMYK pixel limit,
   layers whose inks need more memory than allowed, and merged layers are read as RGB, converted with the color settings'
-  CMYK, within the RGB path's own memory allowance.
+  CMYK, within the RGB path's own memory allowance. An opaque layer whose inks don't fit is read as RGB only up to 2 GiB,
+  also where one image may take more; past that the file's layers aren't read, as for any layer too large to read.
   A warning counts the CMYK layers read as RGB because their inks exceed the pixel or memory limit.
 - An Invert, Threshold or Posterize adjustment layer (`nvrt`, `thrs` and `post` in the PSD file format
   specification) is merged with the visible layers below it in its group, which it changes. Clipped to a layer, it

@@ -146,6 +146,7 @@ const MAX_CHANNELS: usize = 56;
 const MIN_RECORD: usize = 34;
 const DAMAGED: &str = "the PSD file's layer records are damaged";
 const OVER_ALLOWANCE: &str = "the PSD file's layers take more memory to read than allowed";
+const LAYER_TOO_LARGE: &str = "a layer of the PSD file is too large to read";
 /// Fixed room the TIFF writer's `estimated_size` reserves beside samples, tag payloads and strip
 /// tables for an uncompressed image.
 const TIFF_HEADROOM: u64 = 1 << 20;
@@ -1586,7 +1587,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
 
     /// Refuse to allocate `bytes` past the memory allowed.
     fn fits(&self, bytes: u64) -> Result<(), String> {
-        if bytes > self.max_alloc { Err("a layer of the PSD file is too large to read".into()) } else { Ok(()) }
+        if bytes > self.max_alloc { Err(LAYER_TOO_LARGE.into()) } else { Ok(()) }
     }
 
     /// Count `bytes` of decoded pixels, or of a canvas a merge makes, against the whole import's
@@ -1801,6 +1802,16 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         Ok(Some((i64::from(rec.bounds.left), i64::from(rec.bounds.top), img)))
     }
 
+    /// An opaque layer whose inks don't fit, read as RGBA instead, which takes `bytes` bytes: an
+    /// error past [`vectorcraft_doc::MAX_RASTER_ALLOC`], however much more one image may take, as
+    /// for the merged image of a CMYK file.
+    fn opaque_as_rgb(&self, alpha: Option<Vec<u8>>, bytes: u64) -> Result<Inks, String> {
+        if bytes > vectorcraft_doc::MAX_RASTER_ALLOC {
+            return Err(LAYER_TOO_LARGE.into());
+        }
+        Ok(Inks::Rgb(alpha, true))
+    }
+
     /// Record `i`'s pixels as their ink amounts, at their place on the canvas, in a CMYK file of 8
     /// or 16 bits: a layer that stores its four inks and either no transparency or transparency that
     /// is opaque everywhere, at the file's depth, or a solid color fill drawn over the canvas in a
@@ -1830,7 +1841,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                     return Ok(Inks::Rgb(None, false));
                 }
                 if too_many(bytes) || encoded(bytes) > self.max_alloc {
-                    return Ok(Inks::Rgb(None, true));
+                    return self.opaque_as_rgb(None, pixels(self.color_place(rec)).saturating_mul(4));
                 }
                 self.spend(bytes)?;
                 let data = ink.map(byte).repeat(w * rows);
@@ -1876,7 +1887,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
             None
         };
         if !native_fits {
-            return Ok(Inks::Rgb(alpha, true));
+            return self.opaque_as_rgb(alpha, self.rgba_bytes(w, rows));
         }
         drop(alpha);
         let planes = inked.into_iter().map(|data| layer_channel(data, rows, row, h.psb, h.depth)).collect::<Result<Vec<_>, _>>()?;
