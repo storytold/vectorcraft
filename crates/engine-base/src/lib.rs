@@ -1,6 +1,6 @@
 //! What `vectorcraft-engine` and the crates split from it share: the engine's error type, the panic
-//! guard, the description of a file format, the folders automation may read and write, and the limits
-//! both use. `vectorcraft-engine` re-exports them under its own name.
+//! guard, the readers of a command's params, the description of a file format, the folders automation
+//! may read and write, and the limits both use. `vectorcraft-engine` re-exports them under its own name.
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
@@ -9,6 +9,7 @@ pub mod file_access;
 mod format;
 pub mod guard;
 mod locked_file;
+pub mod params;
 pub mod paths;
 
 pub use error::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY};

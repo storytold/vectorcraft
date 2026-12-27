@@ -67,6 +67,8 @@ vectorcraft-render = { workspace = true }
 vectorcraft-engine-art = { workspace = true }
 vectorcraft-engine-base = { workspace = true }
 vectorcraft-graph = { workspace = true }
+# The add-ons' geometry, pixels, checks and document edits (cmd/addons.rs has their commands).
+vectorcraft-addons = { workspace = true }
 # The readers of plain text, RTF and Word files, placed and opened as type.
 vectorcraft-text-import = { workspace = true }
 craft-pathops = { workspace = true }
@@ -186,6 +188,8 @@ vectorcraft-flatten = { workspace = true, features = ["test-access"] }
 # The layouts that a type refresh runs, and what the graph tests read of vectorcraft-graph.
 vectorcraft-engine-art = { workspace = true, features = ["test-counts"] }
 vectorcraft-graph = { workspace = true, features = ["test-access"] }
+# The counters and internals that the tests of the add-on commands read.
+vectorcraft-addons = { workspace = true, features = ["test-access"] }
 # The paths a check looks up, and the limits, clocks and file failures that the script tests set.
 vectorcraft-engine-base = { workspace = true, features = ["test-access"] }
 vectorcraft-script = { workspace = true, features = ["test-access"] }
