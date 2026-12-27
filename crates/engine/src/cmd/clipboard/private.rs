@@ -6,7 +6,7 @@
 //! All numbers are little-endian. The lengths let a read ignore the zero bytes a Windows read may
 //! return past the data.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::sync::Arc;
 
@@ -21,6 +21,8 @@ use craft_objects::Report;
 use super::{Clipboard, NormalType, SourceLayer, SourceSettings, SymbolOptions};
 #[cfg(feature = "craft-objects")]
 use super::{OBJECTS, objects};
+use crate::cmd::repeater::stored_art_has_wrap;
+use crate::cmd::textwrap::{refresh_stored_alone_after_measurement, track_rewrapped_designs};
 use crate::cmd::{Result, bad};
 
 /// The private flavour's MIME type.
@@ -71,6 +73,9 @@ struct Side {
     /// A new document's in a copy from a version that did not write them.
     #[serde(default)]
     source_settings: SourceSettings,
+    /// Graph designs whose instances need to redraw on paste.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    rewrapped_designs: BTreeSet<String>,
 }
 
 /// Returning an error stops serialization instead of allocating data that the clipboard must drop.
@@ -156,6 +161,7 @@ impl Clipboard {
             source_canvas: self.source_canvas,
             source_color_mode: self.source_color_mode,
             source_settings: self.source_settings.clone(),
+            rewrapped_designs: self.rewrapped_designs.clone(),
         };
         // A read takes a side record up to a limit of its own.
         let max_side = usize::try_from(MAX_SIDE).map_or(usize::MAX, |side| side.saturating_add(HEADER));
@@ -212,13 +218,18 @@ impl Clipboard {
         if side.source_canvas == CanvasKind::Infinite {
             d.canvas = CanvasKind::Infinite;
         }
-        // The copy stores no bounds for its type, which a paste centers on. The type keeps its wrap
-        // shapes: the copy holds objects of several layers in one.
-        {
+        // The copy stores no bounds for its type, which a paste centers on. The objects' own type keeps
+        // its wrap shapes: the copy holds objects of several layers in one. Symbols, graph designs,
+        // patterns and opacity masks are copied whole, so the type in them wraps in the fonts now.
+        let mut rewrapped_designs = side.rewrapped_designs;
+        let kept_shapes = {
+            let _limit = vectorcraft_doc::canvas::CoordLimit::set(d.coord_limit());
             let own = d.composite_fonts.clone();
             let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&own);
+            let before = stored_art_has_wrap(&d).then(|| d.clone());
             crate::Session::refresh_text_bounds_keeping_wrap(&mut d, false);
-        }
+            before.and_then(|before| track_rewrapped_designs(&mut d, &mut rewrapped_designs, |d| refresh_stored_alone_after_measurement(&before, d)))
+        };
         d.type_measured.set(fonts);
         let symbol_options = side.symbol_options.into_iter().map(|name| (SymbolOptions::of(&d, &name), name)).map(|(o, n)| (n, o)).collect();
         let here = Clipboard {
@@ -238,9 +249,11 @@ impl Clipboard {
             type_range: side.type_range.map(Arc::new),
             normal_type: side.normal_type,
             type_measured: d.type_measured.clone(),
+            rewrapped_designs,
             source_canvas: side.source_canvas,
             source_color_mode: side.source_color_mode,
             source_settings,
+            read_warnings: kept_shapes.into_iter().map(str::to_string).collect(),
             ..Clipboard::default()
         };
         Ok(here.with_document(&d))
