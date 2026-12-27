@@ -21327,7 +21327,8 @@ fn a_blend_on_a_curved_spine_comes_in_with_its_steps_where_drawn() {
     let by_parameter = |t: f64| curve.eval(t);
     assert!(by_length(0.5).distance(by_parameter(0.5)) > 5.0);
     let between = |t: f64| by_length(t).midpoint(by_parameter(t));
-    let places: [(&str, &dyn Fn(f64) -> Point, Option<bool>); 3] =
+    type Place<'a> = &'a dyn Fn(f64) -> Point;
+    let places: [(&str, Place, Option<bool>); 3] =
         [("arc length", &by_length, Some(false)), ("parameter", &by_parameter, Some(true)), ("neither", &between, None)];
     for (what, place, even) in places {
         let (blend, warnings) = read_blend(&at_steps(place));
