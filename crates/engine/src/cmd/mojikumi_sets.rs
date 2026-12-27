@@ -116,16 +116,21 @@ fn renamed(set: &MojikumiSet, name: &str) -> MojikumiSet {
 pub fn add_file_sets(own: &mut Vec<MojikumiSet>, sets: &[MojikumiSet], reserved: impl Fn(&str) -> bool) -> Vec<usize> {
     let before = own.len();
     let mut places = Vec::with_capacity(sets.len());
+    // The places in `own` of each name, in lowercase.
+    let mut named: HashMap<String, Vec<usize>> = HashMap::new();
+    for (at, other) in own.iter().enumerate() {
+        named.entry(other.name.to_lowercase()).or_default().push(at);
+    }
     for set in sets {
         let taken = |name: &str| {
             let key = name.to_lowercase();
-            names_preset(&key) || reserved(&key) || own.iter().any(|other| other.name.to_lowercase() == key)
+            names_preset(&key) || reserved(&key) || named.contains_key(&key)
         };
         let renames = taken(&set.name);
-        let key = set.name.to_lowercase();
-        let there = own
-            .iter()
-            .position(|other| other.name.to_lowercase() == key && other.has_same_spacing(set))
+        let same = |at: &usize| own.get(*at).is_some_and(|other| other.has_same_spacing(set));
+        let there = named
+            .get(&set.name.to_lowercase())
+            .and_then(|places| places.iter().copied().find(same))
             .or_else(|| if renames { own.iter().take(before).position(|other| added_before(other, set)) } else { None });
         if let Some(at) = there {
             places.push(at);
@@ -135,6 +140,7 @@ pub fn add_file_sets(own: &mut Vec<MojikumiSet>, sets: &[MojikumiSet], reserved:
         let numbered = || (2..).map(|number| format!("{start} {number}")).find(|name| !taken(name));
         let name = renames.then(numbered).flatten().unwrap_or_else(|| set.name.clone());
         places.push(own.len());
+        named.entry(name.to_lowercase()).or_default().push(own.len());
         own.push(renamed(set, &name));
     }
     places

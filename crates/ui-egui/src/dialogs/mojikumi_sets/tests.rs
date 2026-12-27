@@ -151,7 +151,8 @@ fn a_set_goes_through_an_mjk_file_and_reaches_the_document_on_ok() {
         assert_eq!(dialog.drafts.iter().map(|draft| draft.set.name.as_str()).collect::<Vec<_>>(), ["Editorial", "Editorial 2"]);
         assert_eq!((dialog.selected, dialog.rule), (1, [10.0, 20.0, 30.0, 1.0].map(Some)));
     });
-    assert_eq!((doc_sets(&panel.app()).len(), steps(&panel.app())), (1, undo));
+    let added = doc_sets(&panel.app()).len();
+    assert_eq!((added, steps(&panel.app())), (1, undo));
 
     // Its unchanged file adds nothing more, also when it has the name of the copy.
     let copy = dialog(&panel.app(), |dialog| file_bytes(std::slice::from_ref(&dialog.drafts[1].set)).unwrap().0);
