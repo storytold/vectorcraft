@@ -3,7 +3,7 @@
 //! in the background reaches the documents once it ends.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 
 use serde_json::json;
 
@@ -26,7 +26,9 @@ fn write_swedish_pack(packs: &Path) {
 
 #[test]
 fn a_pack_in_the_font_store_checks_its_language_until_it_is_removed() {
-    let _turn = packs_lock();
+    if !crate::tests::in_own_process("tests::packs::a_pack_in_the_font_store_checks_its_language_until_it_is_removed") {
+        return;
+    }
     let root = folder("store");
     let _reset = Reset(root.clone());
     let mut s = dutch_session();
@@ -153,7 +155,9 @@ fn a_three_letter_code_needs_its_pack_to_hyphenate() {
 /// plain Portuguese is among them, which leaves the list for it.
 #[test]
 fn a_region_of_portuguese_past_the_limit_is_offered_before_plain_portuguese() {
-    let _turn = packs_lock();
+    if !crate::tests::in_own_process("tests::packs::a_region_of_portuguese_past_the_limit_is_offered_before_plain_portuguese") {
+        return;
+    }
     let root = folder("portuguese-limit");
     let _reset = Reset(root.clone());
     // Private-use codes: no system has a dictionary for them.
@@ -195,7 +199,9 @@ fn a_region_of_portuguese_past_the_limit_is_offered_before_plain_portuguese() {
 fn portuguese_with_no_region_is_offered_and_reads_the_brazilian_pack() {
     use craft_proof::ProofLang;
 
-    let _turn = packs_lock();
+    if !crate::tests::in_own_process("tests::packs::portuguese_with_no_region_is_offered_and_reads_the_brazilian_pack") {
+        return;
+    }
     let root = folder("portuguese");
     let _reset = Reset(root.clone());
     let index = ["pt-br", "pt-pt", "qaa"].map(listed_pack);
@@ -261,7 +267,9 @@ fn portuguese_with_no_region_is_offered_and_reads_the_brazilian_pack() {
 /// once it is removed: a renderer that drew it before draws what a new one does, both times.
 #[test]
 fn hyphenated_type_is_laid_out_again_when_its_pack_changes() {
-    let _turn = packs_lock();
+    if !crate::tests::in_own_process("tests::packs::hyphenated_type_is_laid_out_again_when_its_pack_changes") {
+        return;
+    }
     let root = folder("hyphenation");
     let _reset = Reset(root.clone());
     let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
@@ -294,7 +302,9 @@ fn hyphenated_type_is_laid_out_again_when_its_pack_changes() {
 /// word moves at the next change of the fonts.
 #[test]
 fn a_word_at_a_frame_boundary_moves_when_its_pack_changes() {
-    let _turn = packs_lock();
+    if !crate::tests::in_own_process("tests::packs::a_word_at_a_frame_boundary_moves_when_its_pack_changes") {
+        return;
+    }
     let root = folder("thread-boundary");
     let _reset = Reset(root.clone());
     let store = packs::font_store_in(root.clone());
@@ -333,7 +343,9 @@ fn a_word_at_a_frame_boundary_moves_when_its_pack_changes() {
 fn a_sanskrit_word_moves_between_frames_when_a_pack_lists_it_as_an_exception() {
     use vectorcraft_doc::{CharStyle, TextObject};
 
-    let _turn = packs_lock();
+    if !crate::tests::in_own_process("tests::packs::a_sanskrit_word_moves_between_frames_when_a_pack_lists_it_as_an_exception") {
+        return;
+    }
     let root = folder("thread-exception");
     let _reset = Reset(root.clone());
     let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
@@ -373,6 +385,10 @@ fn a_sanskrit_word_moves_between_frames_when_a_pack_lists_it_as_an_exception() {
 #[test]
 fn a_copy_the_fonts_change_under_is_not_marked_as_laid_out_in_them() {
     use crate::cmd::fonts::{fonts_changed, generation};
+
+    if !crate::tests::in_own_process("tests::packs::a_copy_the_fonts_change_under_is_not_marked_as_laid_out_in_them") {
+        return;
+    }
     let mut doc = Arc::new(Document::new(200.0, 200.0));
     Session::lay_out_copy(&mut doc, |doc| {
         Arc::make_mut(doc).title = "laid out".into();
@@ -396,7 +412,9 @@ fn frames(s: &Session, ids: [u64; 2]) -> [String; 2] {
 /// makes room for two more words in the first frame. It is not an edit.
 #[test]
 fn a_story_in_linked_frames_flows_again_when_its_pack_changes() {
-    let _turn = packs_lock();
+    if !crate::tests::in_own_process("tests::packs::a_story_in_linked_frames_flows_again_when_its_pack_changes") {
+        return;
+    }
     let root = folder("threads");
     let _reset = Reset(root.clone());
     let store = packs::font_store_in(root.clone());
@@ -430,7 +448,9 @@ fn a_story_in_linked_frames_flows_again_when_its_pack_changes() {
 /// follows its text into the second frame: what is typed next goes right after it.
 #[test]
 fn typing_goes_on_after_the_same_letter_when_a_pack_change_moves_it_to_another_frame() {
-    let _turn = packs_lock();
+    if !crate::tests::in_own_process("tests::packs::typing_goes_on_after_the_same_letter_when_a_pack_change_moves_it_to_another_frame") {
+        return;
+    }
     let root = folder("typing");
     let _reset = Reset(root.clone());
     let store = packs::font_store_in(root.clone());
@@ -466,7 +486,9 @@ fn typing_goes_on_after_the_same_letter_when_a_pack_change_moves_it_to_another_f
 /// (`packs::enable_downloads`); a backend that can't (a stand-in) refuses.
 #[test]
 fn the_persons_click_turns_downloading_on_in_the_shared_store() {
-    let _turn = packs_lock();
+    if !crate::tests::in_own_process("tests::packs::the_persons_click_turns_downloading_on_in_the_shared_store") {
+        return;
+    }
     let root = folder("consent");
     let _reset = Reset(root.clone());
     let mut s = dutch_session();

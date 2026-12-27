@@ -587,7 +587,15 @@ fn save_template(app: &mut VectorcraftApp, picked: PathBuf, fields: Info) -> Res
     app.session.execute("file.info.templates", &json!({ "create": true })).map_err(|e| e.to_string())?;
     let there = std::path::Path::new(&path).exists();
     crate::io::save::replaces_found(app, &picked, &path, there, move |app, path| {
-        app.run("file.info.saveTemplate", json!({ "path": path, "fields": fields }))
+        let asked_in = app.session.active().map(|st| (st.uid, st.reverts));
+        let source = app.session.active().and_then(|st| vectorcraft_engine::cmd::fileio::lossy_source(st, &Value::Null));
+        let write = move |app: &mut VectorcraftApp, path: &str| {
+            if let Some(drawing) = asked_in {
+                file_asks::return_to(app, drawing).map_err(|why| tl!(&why).to_owned())?;
+            }
+            app.run("file.info.saveTemplate", json!({ "path": path, "fields": fields }))
+        };
+        crate::io::save::write_asking_for_source(app, path, source, write, |_, _, saved| Ok(saved))
     })
     .map(|_| ())
 }

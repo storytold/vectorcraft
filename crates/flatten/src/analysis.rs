@@ -2576,8 +2576,9 @@ pub fn in_clipping_path(d: &Document, id: NodeId) -> bool {
 /// `to` (art made from `from`, which is no group or layer) with `from`'s name, transparency, opacity
 /// mask, text wrap options ([`Node::take_text_wrap`]) and effects, without the visible Pathfinder
 /// effects, which do nothing on `from` and would combine its art, unless its 3D effect builds faces
-/// for them ([`effects::take_group_effects`]). `clipping` tells whether `from`, an object for `doc`,
-/// is in a clipping path there.
+/// for them ([`effects::take_group_effects`]). `to` also has `from`'s attributes and mode in a
+/// compound shape ([`Node::stand_in_for`]). `clipping` tells whether `from`, an object for `doc`, is
+/// in a clipping path there.
 pub fn carry(doc: &Document, from: &Node, to: Node, clipping: bool) -> Node {
     carry_with_wrap(doc, from, to, clipping).0
 }
@@ -2592,6 +2593,7 @@ pub fn carry_with_wrap(doc: &Document, from: &Node, mut to: Node, clipping: bool
     to.knockout_shape = from.knockout_shape;
     to.extras_mut().mask = from.extras().mask.clone();
     let dropped = to.take_text_wrap(from);
+    to.stand_in_for(from);
     effects::take_group_effects(doc, &mut to, from, || clipping || from.is_clipping_path());
     (to, dropped)
 }
@@ -2721,7 +2723,7 @@ pub fn painted(n: &Node) -> Option<Rect> {
     }
     let no_symbols = Document::new(0.0, 0.0);
     let symbols = no_symbols.symbol_boxes();
-    let brushed = vectorcraft_brush::reach_within(n) > 0.0;
+    let brushed = vectorcraft_brush::reach_within(&symbols, n) > 0.0;
     let reshaped = if brushed { vectorcraft_render::painted_bounds_with(&symbols, n) } else { vectorcraft_render::effect_bounds(&symbols, n) };
     craft_geom::union_opt(Some(b), reshaped)
 }
@@ -2754,6 +2756,22 @@ pub(super) fn effects_grid(fx: &[effects::RasterFx], bounds: Rect, grid: effects
 pub(super) fn effects_carry(fx: &[effects::RasterFx], bounds: Rect, grid: effects::PixelGrid) -> Vec<f64> {
     let grid = effects_pixels(fx, bounds, grid);
     fx.iter().enumerate().map(|(i, one)| one.carries_on(effects_spread(&fx[..i], bounds), grid.before(&fx[i + 1..]))).collect()
+}
+
+/// How far the raster effects of the group or layer `n`, drawn on `grid`, and those of its fills and
+/// strokes carry what its members paint, and the pixels its members are drawn in. `None` when it
+/// paints nothing.
+pub(super) fn container_carry(symbols: &SymbolBoxes, n: &Node, grid: effects::PixelGrid) -> Option<(f64, effects::PixelGrid)> {
+    let bounds = n.visual_bounds()?;
+    let whole = effects_bounds(symbols, n, bounds);
+    let own = effects::raster_effects_of(&n.appearance.effects, n.id.0);
+    let own_carry = effects_carry(&own, whole, grid).iter().sum::<f64>();
+    let grid = effects_grid(&own, whole, grid);
+    let rows = n.appearance.items.iter().filter(|i| effects::draws_effects(n, i));
+    // Each effect runs on what the ones before it in its list paint. Those of a fill or stroke of
+    // `n` run on that paint alone, so they add nothing to how far the effects of `n` carry.
+    let carried = |fx: &[Effect]| effects_carry(&effects::raster_effects_of(fx, n.id.0), bounds, grid).iter().sum::<f64>();
+    Some((rows.map(|i| carried(i.effects())).fold(own_carry, f64::max), grid))
 }
 
 /// What the raster effects of `n` itself run on, `bounds` being its visual bounds: also what the

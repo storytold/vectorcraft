@@ -897,6 +897,29 @@ fn angled_guide_cursor_rounds_the_combined_guide_and_view_turn() {
     assert_eq!(GuideEdit::default().cursor(&cx, guide.point_at(0.0)), Some(Cursor::ResizeNwSe));
 }
 
+/// The dragged origin keeps its targets while the window stays the same, and gathers them again once
+/// it shows other art.
+#[test]
+fn the_dragged_origin_gathers_its_targets_again_when_the_window_changes() {
+    let (d, _) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    // A window at 100 % whose left edge is at `x`: at 300 the rect, right of 100 and left of 200, is out of it.
+    let window = |x: f64| {
+        let origin = Point::new(x, 0.0);
+        let screen = ScreenFrame { origin, right: Vec2::new(1.0, 0.0), down: Vec2::new(0.0, 1.0), size: (800.0, 600.0), bars: (0.0, 0.0) };
+        ToolContext { screen: Some(screen), ..cx(&d, &s, &p) }
+    };
+    let (away, shown) = (window(300.0), window(0.0));
+    crate::guides::DRAWING_GATHERS.with(|gathers| gathers.set(0));
+    let mut origin = OriginDrag::default();
+    let (at, line) = (Point::new(450.0, 101.0), Point::new(450.0, 100.0));
+    for (c, want, gathers) in [(&away, at, 1), (&away, at, 1), (&shown, line, 2), (&shown, line, 2), (&away, at, 3)] {
+        assert_eq!(origin.pointer(c, Some(at)), Some(want));
+        assert_eq!(origin.overlays().is_empty(), want == at);
+        assert_eq!(crate::guides::DRAWING_GATHERS.with(|gathers| gathers.get()), gathers);
+    }
+}
+
 /// The art's targets are gathered when a guide drag starts with the grid off. Snap to Grid turned
 /// on during the drag takes over from them, unless snap targets take priority over the grid.
 #[test]

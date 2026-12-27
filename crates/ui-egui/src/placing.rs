@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+pub(crate) use vectorcraft_ui_dialogs::placing::Taken;
 
 use craft::ui::dialog::{DialogId, dialog_id};
 use serde_json::{Value, json};
@@ -305,6 +306,13 @@ pub struct Placing {
     /// Unit tests: how many reads run now, and the most that ran at once.
     #[cfg(test)]
     pub(crate) reading: std::sync::Arc<Reading>,
+}
+
+impl Placing {
+    /// Does the paste that runs now take the internal clipboard as it is?
+    pub(crate) fn takes_internal_clipboard(&self) -> bool {
+        self.adopted
+    }
 }
 
 /// Unit tests: how many reads run now and the most that ran at once.
@@ -953,6 +961,11 @@ impl Placed {
         Placed { warnings: warnings(r), clip_group: in_clip_group(app, r) }
     }
 
+    /// A place of art that is no editable clip group, with `warnings`.
+    pub(crate) fn with_warnings(warnings: Vec<String>) -> Self {
+        Placed { warnings, clip_group: false }
+    }
+
     /// Show it in the status bar: the first warning, with how many there are, and all of them in the
     /// status bar's hover ([`crate::io::show_with_notes`]). Art placed in a clip group also says how
     /// to edit its contents or release it. A place without warnings outside a clip group shows nothing.
@@ -1134,16 +1147,6 @@ pub(crate) fn cancel_swatch_paste(app: &mut VectorcraftApp) {
     }
 }
 
-/// What a question a deferred paste waits on answered this pass.
-pub(crate) enum Taken {
-    /// The user answered; the value has the keys `command`, `params`, `deferred` and `asked`.
-    Answered(Value),
-    /// The question closed without an answer.
-    Cancelled,
-    /// The question is still open.
-    Open,
-}
-
 /// The questions a paste asks before it runs, which differ in the param that holds the answer and
 /// in how the changed question is told.
 #[derive(Clone, Copy)]
@@ -1303,6 +1306,14 @@ fn rechecked(app: &mut VectorcraftApp, id: &str, mut params: Value, recheck: Opt
     params
 }
 
+/// Runs paste `id` with the answered `params`: a paste into type goes on in the Type tool.
+fn run_confirmed(app: &mut VectorcraftApp, id: &str, params: Value) -> Result<Value, String> {
+    if id == crate::panels::character::TYPE_PASTE {
+        return crate::panels::character::answered_type_paste(app, &params);
+    }
+    app.run(id, params)
+}
+
 /// Run the command confirmed by the deferred paste's Swatch Conflict or Paste Profile Mismatch
 /// dialog, asking again first when `recheck` finds that the question has changed.
 pub(crate) fn confirm_swatch_paste(
@@ -1318,7 +1329,7 @@ pub(crate) fn confirm_swatch_paste(
             return Err("the deferred paste is no longer available".into());
         }
         let params = rechecked(app, id, params, recheck);
-        return app.run(id, params);
+        return run_confirmed(app, id, params);
     }
     let Some(waiting) = app.placing.swatch_paste.take() else { return app.run(id, params) };
     let Some(index) = app.session.documents().iter().position(|st| st.uid == waiting.doc) else {
@@ -1349,7 +1360,7 @@ pub(crate) fn confirm_swatch_paste(
     // The question checked again with the clipboard and document the paste runs with.
     let params = rechecked(app, id, params, recheck);
     app.placing.adopted = true;
-    let result = app.run(id, params);
+    let result = run_confirmed(app, id, params);
     app.placing.adopted = false;
     // The paste asked again (Swatch Conflict after Paste Profile Mismatch, or the same question
     // about what changed): it stays deferred, in the context it was given in.

@@ -91,6 +91,9 @@ pub(crate) struct Similar {
     download_focus: Option<(Font, egui::Id)>,
     /// Why the search failed, the last download did not start or the font list can't be read.
     refusal: Option<String>,
+    /// The `area` and `members` of the last search.
+    #[cfg(test)]
+    asked: Option<(Option<craft_geom::Rect>, Vec<usize>)>,
 }
 
 impl Similar {
@@ -136,7 +139,8 @@ fn here(font: &Font) -> bool {
 
 /// Looks for fonts like the selection, for the list the panel was just filled with: only when no font matches every
 /// shape, and where fonts can be downloaded. With `area`, for the shapes of the selection in that marquee, in
-/// document points, and with `members`, for those of a group the scan found, by the numbers it gave them.
+/// document points, and with `members`, for those of a group the scan found, by the numbers it gave them. A
+/// marquee has both: its scan numbers the shapes in the marquee.
 pub(super) fn look(app: &mut VectorcraftApp, area: Option<craft_geom::Rect>, members: &[usize]) {
     reset(app);
     let view = &app.ui.retype;
@@ -149,6 +153,10 @@ pub(super) fn look(app: &mut VectorcraftApp, area: Option<craft_geom::Rect>, mem
         return;
     }
     let Ok(search) = SimilarSearch::prepare_in(&app.session, area, members) else { return };
+    #[cfg(test)]
+    {
+        app.similar_fonts.asked = Some((area, members.to_vec()));
+    }
     let token = CancelToken::new();
     let (tx, done) = channel();
     let run = {

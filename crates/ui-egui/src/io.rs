@@ -7,6 +7,7 @@ use vectorcraft_doc::cancel;
 use vectorcraft_engine::EngineError;
 use vectorcraft_engine::cmd::fileio::progress::{self, Progress};
 use vectorcraft_engine::cmd::fileio::{self, Format, SAVE_FORMATS, SaveMode, SavePlan, TEMPLATE_FORMATS};
+pub(crate) use vectorcraft_ui_dialogs::io::dated_settings_filename;
 
 use crate::background::{self, Writer};
 use crate::dialogs::svg_options;
@@ -27,10 +28,6 @@ pub(crate) use export::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use open::open_unasked;
-pub(crate) use open::{
-    EXPORT_PRESETS, being_opened, being_read, document_index_for_path, import_bytes, import_presets, open_notes, open_with_on, opened,
-    opened_after_notice, report_opened, show_opened,
-};
 pub use open::{
     MAX_RECENT_FILES, OpensAs, ask_revert, install_module, install_plugin, new_from_template, note_recent, open_bytes, open_dialog, open_document,
     open_path, open_path_with, open_reporting, open_with, opens_as, place_bytes, recent_files, report_open_error,
@@ -38,6 +35,10 @@ pub use open::{
 #[cfg(test)]
 pub(crate) use open::{RECENT_NOTES, open_file, opened_with_notes, read_for_open};
 pub(crate) use open::{add_session_fonts, caller_notes_recent, open_document_then};
+pub(crate) use open::{
+    being_opened, being_read, document_index_for_path, import_bytes, import_presets, open_notes, open_with_on, opened, opened_after_notice,
+    report_opened, show_opened,
+};
 pub(crate) use open::{host_file_name, install_module_as, open_bytes_reporting, open_page_file_reporting, report_installed};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use open::{install_listed_archive, plugin_exts};
@@ -53,20 +54,6 @@ pub use save::{
 };
 #[cfg(test)]
 pub(crate) use save::{report_write_error, saved_status};
-
-/// Suggested application settings export name, using the local calendar date on desktop
-/// and UTC in the browser. An explicitly chosen path still takes precedence.
-pub(crate) fn dated_settings_filename(stem: &str, extension: &str) -> String {
-    #[cfg(not(target_arch = "wasm32"))]
-    let date = chrono::Local::now().format("%Y-%m-%d").to_string();
-    #[cfg(target_arch = "wasm32")]
-    let date = {
-        let secs = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let [year, month, day, ..] = vectorcraft_doc::metadata::civil(i64::try_from(secs).unwrap_or(i64::MAX));
-        format!("{year:04}-{month:02}-{day:02}")
-    };
-    format!("{stem} {date}.{extension}")
-}
 
 /// Test the exact suggested stem, date shape and extension without a second clock read.
 #[cfg(test)]
@@ -87,6 +74,7 @@ mod tests {
     use super::*;
     use crate::Services;
     use crate::tests::picks::open_dialogs;
+    use crate::{VectorcraftApp, background, dialogs};
 
     include!("tests/support/io/tests.rs");
 

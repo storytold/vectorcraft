@@ -3,8 +3,8 @@
 //! in the background reaches the documents once it ends.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::{Value, json};
 
@@ -74,7 +74,9 @@ fn error(s: &mut Session, id: &str, p: Value) -> String {
 
 #[test]
 fn an_install_needs_downloads_on_and_a_pack_the_index_lists() {
-    let _turn = packs_lock();
+    if !super::in_own_process("tests::packs::an_install_needs_downloads_on_and_a_pack_the_index_lists") {
+        return;
+    }
     let root = folder("fake");
     let _reset = Reset(root.clone());
     let mut s = dutch_session();
@@ -101,7 +103,9 @@ fn an_install_needs_downloads_on_and_a_pack_the_index_lists() {
 
 #[test]
 fn an_install_in_the_background_reaches_the_documents_when_it_ends() {
-    let _turn = packs_lock();
+    if !super::in_own_process("tests::packs::an_install_in_the_background_reaches_the_documents_when_it_ends") {
+        return;
+    }
     let root = folder("background");
     let _reset = Reset(root.clone());
     let mut s = dutch_session();
@@ -125,7 +129,9 @@ fn an_install_in_the_background_reaches_the_documents_when_it_ends() {
 
 #[test]
 fn a_cancelled_background_install_installs_nothing() {
-    let _turn = packs_lock();
+    if !super::in_own_process("tests::packs::a_cancelled_background_install_installs_nothing") {
+        return;
+    }
     let root = folder("cancel");
     let _reset = Reset(root.clone());
     let mut s = dutch_session();
@@ -142,7 +148,9 @@ fn a_cancelled_background_install_installs_nothing() {
 /// the store they are written into is outside its roots.
 #[test]
 fn a_confined_caller_lists_packs_but_cannot_change_them() {
-    let _turn = packs_lock();
+    if !super::in_own_process("tests::packs::a_confined_caller_lists_packs_but_cannot_change_them") {
+        return;
+    }
     let root = folder("confined");
     let _reset = Reset(root.clone());
     let roots_dir = folder("confined-roots");
@@ -167,7 +175,9 @@ fn a_confined_caller_lists_packs_but_cannot_change_them() {
 /// script cannot run the pack commands.
 #[test]
 fn a_script_cannot_install_a_pack() {
-    let _turn = packs_lock();
+    if !super::in_own_process("tests::packs::a_script_cannot_install_a_pack") {
+        return;
+    }
     let root = folder("script");
     let _reset = Reset(root.clone());
     let mut s = dutch_session();
@@ -193,7 +203,9 @@ fn missing(s: &mut Session) -> Vec<(String, Value)> {
 /// fetched index has no pack for, nor English.
 #[test]
 fn the_languages_with_no_dictionary_are_offered_their_pack() {
-    let _turn = packs_lock();
+    if !super::in_own_process("tests::packs::the_languages_with_no_dictionary_are_offered_their_pack") {
+        return;
+    }
     let root = folder("missing");
     let _reset = Reset(root.clone());
     let mut s = Session::new();
@@ -218,7 +230,9 @@ fn the_languages_with_no_dictionary_are_offered_their_pack() {
 /// between aksharas without one, whether or not the index is fetched.
 #[test]
 fn a_missing_language_says_whether_hyphenation_needs_its_pack() {
-    let _turn = packs_lock();
+    if !super::in_own_process("tests::packs::a_missing_language_says_whether_hyphenation_needs_its_pack") {
+        return;
+    }
     let root = folder("missing-hyphenation");
     let _reset = Reset(root.clone());
     let mut s = Session::new();
@@ -236,7 +250,9 @@ fn a_missing_language_says_whether_hyphenation_needs_its_pack() {
 /// patterns, not before.
 #[test]
 fn a_language_only_a_pack_hyphenates_needs_a_listed_pack_with_patterns() {
-    let _turn = packs_lock();
+    if !super::in_own_process("tests::packs::a_language_only_a_pack_hyphenates_needs_a_listed_pack_with_patterns") {
+        return;
+    }
     let root = folder("missing-only-by-pack");
     let _reset = Reset(root.clone());
     let index = |packs: Vec<Pack>| packs::set_backend(Some(Arc::new(Listing { dir: root.clone(), packs })));

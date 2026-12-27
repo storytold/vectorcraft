@@ -1,4 +1,7 @@
 use super::*;
+use crate::VectorcraftApp;
+use craft::ui::patterns::form_dialogs::DialogFields;
+use serde_json::{Map, Value, json};
 // PLAN: assumed paths for the framework items; the hosted dialogs come from type-w21, the pump from hub-w2.
 use crate::dialogs::new_text_style::NewTextStyle;
 use craft::ui::dialog::{DialogHost, DialogId, StackDialog};

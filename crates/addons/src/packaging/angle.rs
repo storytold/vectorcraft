@@ -3,17 +3,12 @@
 use std::collections::HashSet;
 
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
-use vectorcraft_three_d::fold::kept_angle;
+pub use vectorcraft_graph::fold_angle::{KEY, RANGE};
+use vectorcraft_graph::fold_angle::{in_range, write};
+use vectorcraft_graph::{SeriesCounts, in_graph, is_graph_mark, kept_graph_fold_angle};
 
 use crate::packaging::check::kind;
 use crate::packaging::roles::{Role, RoleTable, editable_members, role_targets};
-
-/// Object data key: a fold line's own fold angle, in degrees. Native save keeps it; SVG export
-/// leaves `vc-` keys out.
-pub const KEY: &str = "vc-fold-angle";
-
-/// The range a fold angle may take, in degrees.
-pub const RANGE: std::ops::RangeInclusive<f64> = -180.0..=180.0;
 
 #[cfg(any(test, feature = "test-access"))]
 thread_local! {
@@ -54,7 +49,7 @@ fn any_fold_line(d: &Document, roots: &[NodeId], table: &RoleTable) -> bool {
     #[cfg(any(test, feature = "test-access"))]
     FOLD_ANCESTRY_SCANS.update(|count| count + 1);
 
-    fn find(n: &Node, hit: &dyn Fn(&Node) -> bool) -> bool {
+    fn find(n: &Node, hit: &mut impl FnMut(&Node) -> bool) -> bool {
         match &n.kind {
             // A group's clipping path draws no stroke.
             NodeKind::Group { children, .. } => children.iter().any(|c| !matches!(c.kind, NodeKind::Path { clipping: true, .. }) && find(c, hit)),
@@ -62,7 +57,8 @@ fn any_fold_line(d: &Document, roots: &[NodeId], table: &RoleTable) -> bool {
         }
     }
     let editable = d.editable();
-    let hit = |n: &Node| table.role_of(n).is_some_and(folds) && editable(n.id);
+    let mut counts = SeriesCounts::default();
+    let mut hit = |n: &Node| table.role_of(n).is_some_and(folds) && editable(n.id) && takes_edit(d, n, false, &mut counts);
     let given: HashSet<NodeId> = roots.iter().copied().collect();
     // Each object's place, from the document's lookup of ids.
     let outer = |id: NodeId| -> Option<NodeId> {
@@ -86,7 +82,7 @@ fn any_fold_line(d: &Document, roots: &[NodeId], table: &RoleTable) -> bool {
         .filter(|id| seen.insert(*id))
         .filter_map(|id| d.node(id))
         .filter(|n| !n.is_layer())
-        .any(|n| find(n, &hit))
+        .any(|n| find(n, &mut hit))
 }
 
 /// The text `n`'s data holds under [`KEY`], if any.
@@ -95,10 +91,10 @@ fn stored(n: &Node) -> Option<&str> {
 }
 
 /// `n`'s own fold angle: the number its data holds under [`KEY`], when it is a finite number from
-/// -180 to 180, to the millionth of a degree it folds at ([`kept_angle`]). Anything else reads as
+/// -180 to 180, to the millionth of a degree it folds at ([`in_range`]). Anything else reads as
 /// no angle of its own.
 pub(crate) fn own_angle(n: &Node) -> Option<f64> {
-    stored(n)?.trim().parse::<f64>().ok().filter(|a| a.is_finite() && RANGE.contains(a)).map(kept_angle)
+    in_range(stored(n)?.trim().parse::<f64>().ok()?)
 }
 
 /// Whether a line with `role` folds: every role but Cut.
@@ -108,8 +104,6 @@ pub fn folds(role: Role) -> bool {
 
 /// Writes `angle` (`None`: takes it away) into object `id`'s data → whether its data changed.
 pub fn store(d: &mut Document, id: NodeId, angle: Option<f64>) -> bool {
-    // `+ 0.0` turns -0 into 0, so a line set to 0° reads "0".
-    let text = angle.map(|a| format!("{}", a + 0.0));
     // Read first: taking the node to change it copies it, its geometry included. An angle stored
     // as other text for the same number ("45.0") is kept; a reset removes any stored text.
     let same = |n: &Node| match angle {
@@ -120,14 +114,21 @@ pub fn store(d: &mut Document, id: NodeId, angle: Option<f64>) -> bool {
         return false;
     }
     let Some(n) = d.node_mut(id) else { return false };
-    n.edit_attrs(|a| match text {
-        Some(text) => match a.data.iter_mut().find(|(k, _)| k == KEY) {
-            Some(e) => e.1 = text,
-            None => a.data.push((KEY.into(), text)),
-        },
-        None => a.data.retain(|(k, _)| k != KEY),
-    });
+    write(n, angle);
     true
+}
+
+/// Whether object `id` still has a fold angle set on it once a graph around it is drawn again: any object outside a
+/// graph, and the marks and lines whose graph keeps the angle ([`is_graph_mark`]). A graph makes its drop shadows and
+/// the art of its designs again without one.
+pub fn keeps_angle(d: &Document, id: NodeId, counts: &mut SeriesCounts) -> bool {
+    !in_graph(d, id) || is_graph_mark(d, id, counts)
+}
+
+/// Whether Set Fold Angle can change fold line `n`: set its angle (`sets`) when the line keeps it ([`keeps_angle`]), and
+/// take away any angle a line has, which a file can hold on a graph's drop shadow too.
+pub fn takes_edit(d: &Document, n: &Node, sets: bool, counts: &mut SeriesCounts) -> bool {
+    keeps_angle(d, n.id, counts) || (!sets && stored(n).is_some())
 }
 
 /// What Set Fold Angle can change among the objects `roots` of `d` (through groups and clip
@@ -136,18 +137,20 @@ pub fn store(d: &mut Document, id: NodeId, angle: Option<f64>) -> bool {
 pub struct FoldAngles {
     /// How many lines that fold it can change.
     pub lines: usize,
+    /// How many lines keep an angle set on them.
+    pub settable: usize,
     /// The angle they all fold at (their own or their role's); `None` when they differ or there
     /// are none.
     pub angle: Option<f64>,
     /// How many of them have an angle of their own.
     pub own: usize,
-    /// How many of them hold text under [`KEY`], an angle or not: what `reset: true` takes away.
+    /// How many hold text under [`KEY`] or have a fold angle stored by their graph for their series or line kind.
     pub stored: usize,
 }
 
 /// The lines that fold among the outermost objects `roots` of `d` that Set Fold Angle can change,
 /// with their roles, in order.
-pub fn changeable<'a>(d: &'a Document, roots: &[NodeId]) -> Vec<(&'a Node, Role)> {
+pub fn changeable<'a>(d: &'a Document, roots: &[NodeId], counts: &mut SeriesCounts) -> Vec<(&'a Node, Role)> {
     let table = RoleTable::of(d);
     let editable = d.editable();
     let targets = role_targets(d, &editable_members(d, roots.to_vec()).0, false).0;
@@ -155,19 +158,20 @@ pub fn changeable<'a>(d: &'a Document, roots: &[NodeId]) -> Vec<(&'a Node, Role)
     targets
         .iter()
         .filter_map(|id| d.node(*id))
-        .filter_map(|n| table.role_of(n).filter(|r| folds(*r)).filter(|_| editable(n.id)).map(|r| (n, r)))
+        .filter_map(|n| table.role_of(n).filter(|r| folds(*r)).filter(|_| editable(n.id) && takes_edit(d, n, false, counts)).map(|r| (n, r)))
         .collect()
 }
 
 impl FoldAngles {
     /// Counts line `n`, which has `role` and can be changed; a line that does not fold is left out.
-    pub fn add(&mut self, n: &Node, role: Role) {
+    pub fn add(&mut self, d: &Document, n: &Node, role: Role, counts: &mut SeriesCounts) {
         let Some(default) = kind(role).fold_angle() else { return };
         let own = own_angle(n);
         let a = own.unwrap_or(default);
         self.angle = if self.lines == 0 { Some(a) } else { self.angle.filter(|b| *b == a) };
         self.lines += 1;
+        self.settable += usize::from(keeps_angle(d, n.id, counts));
         self.own += usize::from(own.is_some());
-        self.stored += usize::from(stored(n).is_some());
+        self.stored += usize::from(stored(n).is_some() || kept_graph_fold_angle(d, n.id, counts).is_some());
     }
 }

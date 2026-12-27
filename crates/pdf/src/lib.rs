@@ -87,9 +87,10 @@ pub use editing::{EDITING_FILE, Editing, LEGACY_EDITING_FILE, editing, editing_w
 pub use export::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas, page_art_areas, writes_hidden_layers};
 pub use file_info::{FileInfo, MAX_TEMPLATE_BYTES, file_info, metadata_template, read_template};
 pub use import::{
-    CONFLICTING_GLYPHS_NOTE, INVISIBLE_TEXT_NOTE, MIXED_INKS_NOTE, OFF_ARTBOARD_NOTE, OUTLINED_TEXT_NOTE, OVERLAPPING_GLYPHS_NOTE,
+    CONFLICTING_GLYPHS_NOTE, INVISIBLE_TEXT_NOTE, MIXED_INKS_NOTE, OFF_ARTBOARD_NOTE, OUTLINED_TEXT_NOTE, OVERLAPPING_GLYPHS_NOTE, PAGE_AGAIN_STEP,
     PAGE_EDGE_TOLERANCE, PAGE_STEP, PAST_PAGE_NOTE, RESHAPED_TEXT_NOTE, STOP_INKS_NOTE, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE,
-    holds_outlines, import, import_opened, import_with_report, is_glyph_line_outlines, is_glyph_outlines, is_inks_note, is_outlines_note, page_step,
+    holds_outlines, import, import_opened, import_with_report, is_glyph_line_outlines, is_glyph_outlines, is_inks_note, is_layer_order_note,
+    is_outlines_note, page_step, pages_read_again,
 };
 #[cfg(any(test, feature = "read-count"))]
 pub use import::{form_content_of, function_evaluations_of, imports_of};
@@ -103,7 +104,7 @@ pub use output::{ActiveProfiles, CmykImages, keeps_process_numbers, keeps_spot_p
 pub use page_widths::{FontWidths, PageWidths};
 pub use pages::{
     IllustratorData, Opened, PageInfo, PdfInfo, TrimPages, has_illustrator_data, illustrator_data, illustrator_data_without_pdf_part, info,
-    is_postscript, open_pdf, read_illustrator_data_without_pdf_part, read_illustrator_data_without_pdf_part_with,
+    is_postscript, open_pdf, open_shared_pdf, read_illustrator_data_without_pdf_part, read_illustrator_data_without_pdf_part_with,
 };
 #[cfg(any(test, feature = "read-count"))]
 pub use pages::{read_mark, reads_of, reads_of_since};
@@ -131,7 +132,8 @@ pub struct PdfOptions {
     /// Ask PDF viewers to display the document title instead of the file name.
     pub display_doc_title: bool,
     /// Tag the file: a structure tree with a paragraph (`/P`) for each type object that draws
-    /// content in reading order, and everything else marked as an artifact. Refused in PDF 1.3 files
+    /// content in reading order, an element (`/Link`) for each link annotation, with the type it is
+    /// over in it, and everything else marked as an artifact. Refused in PDF 1.3 files
     /// ([`check_tagged`]).
     pub tagged: bool,
     /// Creation date as Unix seconds (UTC); `None` = now (native) / omitted (wasm). PDF/A needs a date.
@@ -145,6 +147,9 @@ pub struct PdfOptions {
     /// The pages drawn small, in page order: what Embed Page Thumbnails embeds (the writer
     /// doesn't draw; [`page_areas`] says what each page shows).
     pub thumbnails: Vec<Thumbnail>,
+    /// The document whose linked objects the pages' link annotations cover; `None` = the exported
+    /// one. For an exported document whose flattened art takes the place of the linked objects.
+    pub links_from: Option<vectorcraft_doc::Document>,
 }
 
 impl PdfOptions {

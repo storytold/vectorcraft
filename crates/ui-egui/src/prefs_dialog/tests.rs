@@ -754,6 +754,21 @@ fn a_page_reset_resets_the_ui_only_row_of_the_page() {
     assert_eq!(editor(&a)["path"], Value::Null, "File Handling resets the Edit Original choice");
 }
 
+/// A `command.batch` that fails after a `prefs.reset` step leaves the UI-only rows as they were, as it does the
+/// preferences.
+#[test]
+fn a_failed_batch_with_a_reset_keeps_the_ui_only_rows() {
+    let default = ui_rows(&app());
+    let changed = (!default.0, !default.1, !default.2);
+    let mut a = app();
+    a.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    set_ui_rows(&mut a, changed);
+    let steps = json!([{"command": "prefs.reset"}, {"command": "select.set", "params": {"ids": [999_999]}}]);
+    assert!(a.run("command.batch", json!({ "commands": steps })).is_err());
+    apply_prefs_resets(&mut a);
+    assert_eq!(ui_rows(&a), changed);
+}
+
 /// Reset Preferences and `prefs.reset` give Enable Contextual Task Bar the value the current workspace was saved
 /// with, which for a workspace saved with the bar off differs from the default.
 #[test]
@@ -1166,6 +1181,49 @@ fn workspace_picas_enable_the_bare_points_preference() {
         crate::workspaces::set_units(&mut a, &json!({measure: null})).unwrap();
         assert_eq!(row_state(&mut a, key).map(|(enabled, _)| enabled), Some(false));
     }
+}
+
+/// A Selection Options command shows its new value in the open window. A row edited in the window keeps the edit, and OK
+/// saves both.
+#[test]
+fn a_selection_options_command_updates_its_row_in_the_open_window() {
+    let mut a = app();
+    open(&mut a, Some("Selection & Anchor Display"));
+    set_field(&mut a, "selectInsideUnfilledShapes", json!(true)).unwrap();
+    a.run("selectionOptions.boxEnclosed", json!({})).unwrap();
+    a.run("selectionOptions.objectByPathOnly", json!({})).unwrap();
+    assert_eq!(field(&a, "marqueeSelection"), json!("enclosed"));
+    assert_eq!(field(&a, "objectSelectionByPathOnly"), json!(true));
+    // The rule in use already: the row shows it all the same.
+    a.run("prefs.set", json!({"key": "marqueeSelection", "value": "directional"})).unwrap();
+    a.run("selectionOptions.boxDirectional", json!({})).unwrap();
+    assert_eq!(field(&a, "marqueeSelection"), json!("directional"));
+    // The command turns the saved value on and off again; the row's own edit stays on.
+    for on in [true, false] {
+        assert_eq!(a.run("selectionOptions.insideUnfilledShapes", json!({})).unwrap(), json!(on));
+        assert_eq!(field(&a, "selectInsideUnfilledShapes"), json!(true), "the edit stays while the saved value is {on}");
+    }
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.marquee_selection, "directional");
+    assert!(a.session.prefs.object_selection_by_path_only && a.session.prefs.select_inside_unfilled_shapes);
+}
+
+/// A New Type Options command shows its new value in the open window. A row edited in the window keeps the edit, and OK
+/// saves both.
+#[test]
+fn a_new_type_options_command_updates_its_row_in_the_open_window() {
+    let mut a = app();
+    open(&mut a, Some("Type"));
+    assert_eq!(field(&a, "typedLists"), json!(true));
+    a.run("newTypeOptions.typedLists", json!({})).unwrap();
+    assert_eq!(field(&a, "typedLists"), json!(false));
+    set_field(&mut a, "autoSizeAreaType", json!(true)).unwrap();
+    for on in [true, false] {
+        assert_eq!(a.run("newTypeOptions.autoSizeAreaType", json!({})).unwrap(), json!(on));
+        assert_eq!(field(&a, "autoSizeAreaType"), json!(true), "the edit stays while the saved value is {on}");
+    }
+    confirm(&mut a).unwrap();
+    assert!(a.session.prefs.auto_size_area_type && !a.session.prefs.typed_lists, "OK saves the edit and keeps the command's value");
 }
 
 /// Reset Preferences asks first, over Preferences. Cancel shows Preferences again as it was: its

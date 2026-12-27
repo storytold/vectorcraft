@@ -27,6 +27,7 @@ use egui::{Response, Ui};
 use serde_json::{Value, json};
 use vectorcraft_color::harmony::Harmony;
 use vectorcraft_color::{Color, hsb_to_rgb};
+pub(super) use vectorcraft_ui_dialogs::recolor::edit_tab::color_name;
 
 use super::prominent::{ProminentBar, ProminentPart, weights};
 use super::{
@@ -57,11 +58,6 @@ const BAR_ROWS: u16 = 11;
 /// The target of the wheel's right-click menu: `{marker, line, hs}` (row indexes and the hue and
 /// saturation clicked).
 const MENU_AT: &str = "__wheelMenu";
-
-/// The name of row `row` in the wheel's menus, the bars, the chips and the Prominent Colors bar: "Color N".
-pub(super) fn color_name(row: usize) -> String {
-    format!("{} {}", tl!("Color"), row + 1)
-}
 
 /// The display `display` names: the smooth wheel unless it names the segmented wheel or the bars.
 fn shown_display(d: &Fields) -> &'static str {

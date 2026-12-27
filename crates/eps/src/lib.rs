@@ -37,6 +37,8 @@
 #![doc(test(attr(deny(unsafe_code))))]
 
 mod ai_editing;
+#[cfg(test)]
+mod brush_samples;
 mod colorants;
 mod gradient_midpoints;
 mod legacy_ai;
@@ -262,10 +264,11 @@ fn export_inner(doc: &Document, opts: &EpsOptions, preview: Option<&Raster>, thu
     let layers = vectorcraft_effects::WrittenLayers { non_printing: true, tiles: true, ..Default::default() };
     let drawn = doc.with_open_fills_hidden();
     let doc: &Document = &drawn;
-    let baked = vectorcraft_effects::bake_document_placing_symbols(&vectorcraft_brush::with_placed_brushes(doc), true, layers);
+    let baked = vectorcraft_doc::symbol_overrides::with_source_inks(|| {
+        vectorcraft_effects::bake_document_placing_symbols(&vectorcraft_brush::with_placed_brushes(doc), true, layers)
+    });
     let doc = baked.as_ref().unwrap_or(doc);
-    let mut page = scene::Scene::new(doc, opts).run();
-    page.warnings.extend(colorants::Colorants::new(doc).shortened_warnings(page.spots.iter().map(String::as_str)));
+    let page = scene::Scene::new(doc, opts).run();
     let mut setting_notes = vec![];
     let thumb = thumbnail.and_then(|t| match tiff::png(t) {
         Ok(png) => Some(png),
@@ -286,15 +289,19 @@ fn export_inner(doc: &Document, opts: &EpsOptions, preview: Option<&Raster>, thu
             dos_eps(ps.as_bytes(), &tiff)?
         }
     };
-    Ok(EpsOutput { bytes, warnings: page.warnings, setting_notes })
+    let mut warnings = page.warnings;
+    warnings.extend(colorants::shortened_warnings(&page.shortened));
+    Ok(EpsOutput { bytes, warnings, setting_notes })
 }
 
 /// The DSC comments every file of ours has after its version line: creator, title, date,
-/// language level, data, and the spot colours `custom` with their CMYK equivalents.
+/// language level, data, and the spot colours `custom` with their CMYK equivalents. Every line is at
+/// most 255 characters: a longer title is cut, and the names of `custom` are within
+/// [`NameLimit::POSTSCRIPT`](vectorcraft_doc::ink_names::NameLimit::POSTSCRIPT).
 pub(crate) fn comments(s: &mut String, title: &str, created: Option<i64>, level: Level, custom: &[(String, [f32; 4])]) {
     use std::fmt::Write;
     let _ = writeln!(s, "%%Creator: VectorCraft {}", env!("CARGO_PKG_VERSION"));
-    let _ = writeln!(s, "%%Title: {}", ps::string(title));
+    let _ = writeln!(s, "{}", ps::comment("%%Title: ", title));
     if let Some(t) = created {
         let [y, mo, d, h, mi, se] = vectorcraft_doc::metadata::civil(t);
         let _ = writeln!(s, "%%CreationDate: ({y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{se:02} UTC)");
@@ -343,6 +350,7 @@ fn document(o: &EpsOptions, setup: &str, body: &str, custom: &[(String, [f32; 4]
     let _ = writeln!(s, "[1 0 0 -1 {} {}] cm", ps::num(-o.origin.x), ps::num(o.origin.y));
     s.push_str(body);
     s.push_str("Q\nend\nshowpage\n%%PageTrailer\n%%Trailer\n");
+    let mut s = ps::fold_lines(s);
     if let Some(native) = o.native.as_deref() {
         data_section(&mut s, NATIVE, &ps::deflate(native));
     }
