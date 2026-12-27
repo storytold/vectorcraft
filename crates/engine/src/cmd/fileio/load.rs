@@ -2943,38 +2943,48 @@ fn lossy_overwrite(target: &str, losses: &[String], cmd: &str) -> EngineError {
     )
 }
 
-/// The file the document was read from and what reading it left out, when a write to that file
-/// needs `acknowledgeLoss` and `p` does not have it ([`overwrite_losses`]).
-pub fn lossy_source(st: &crate::DocState, p: &Value) -> Option<(String, Vec<String>)> {
-    let source = st.imported_from.as_deref().filter(|_| !st.import_losses.is_empty())?;
-    (!bool_or(p, "acknowledgeLoss", false)).then(|| (source.to_string(), st.import_losses.clone()))
+/// The files read to make a document and the notes about what reading them left out.
+#[derive(Clone, Debug)]
+pub struct LossySource {
+    /// The paths protected from replacement.
+    pub files: Vec<String>,
+    /// The import notes to show before replacing a source file.
+    pub losses: Vec<String>,
 }
 
-/// What writing the file `target` would lose for good, for a [`lossy_source`] taken earlier: its
-/// losses when `target` is its file. Checks a write after the document may have closed.
-pub fn source_overwrite_losses<'a>(source: &'a (String, Vec<String>), target: &str) -> Option<&'a [String]> {
-    same_file(&source.0, target).then_some(source.1.as_slice())
-}
-
-/// None of the files `targets` (every file a save writes, before any is written) is the
-/// `source` file that reading left `losses` out of ([`lossy_source`]).
-pub(crate) fn check_files_not_lossy_overwrite<'a>(
-    source: &(String, Vec<String>),
-    targets: impl IntoIterator<Item = &'a str>,
-    cmd: &str,
-) -> Result<()> {
-    match targets.into_iter().find(|t| same_file(&source.0, t)) {
-        Some(target) => Err(lossy_overwrite(target, &source.1, cmd)),
-        None => Ok(()),
+/// Takes a snapshot of the protected source files when `p` does not acknowledge the loss.
+pub fn lossy_source(st: &crate::DocState, p: &Value) -> Option<LossySource> {
+    if st.import_losses.is_empty() || bool_or(p, "acknowledgeLoss", false) {
+        return None;
     }
+    let files: Vec<_> = st.imported_from.iter().chain(&st.also_imported_from).cloned().collect();
+    (!files.is_empty()).then(|| LossySource { files, losses: st.import_losses.clone() })
+}
+
+/// What writing `target` would lose when it matches a file in the snapshot.
+pub fn source_overwrite_losses<'a>(source: &'a LossySource, target: &str) -> Option<&'a [String]> {
+    source.files.iter().any(|file| same_file(file, target)).then_some(source.losses.as_slice())
+}
+
+/// Refuses the first target that would overwrite a source file with losses.
+pub(crate) fn check_files_not_lossy_overwrite<'a>(source: &LossySource, targets: impl IntoIterator<Item = &'a str>, cmd: &str) -> Result<()> {
+    for target in targets {
+        if let Some(losses) = source_overwrite_losses(source, target) {
+            return Err(lossy_overwrite(target, losses, cmd));
+        }
+    }
+    Ok(())
 }
 
 /// What writing the file `target` for document `st` would lose for good: the notes of what reading
-/// it left out when `target` is the file `st` was read from, unless `p` has `acknowledgeLoss: true`.
+/// it left out when `target` is a file `st` was read from, unless `p` has `acknowledgeLoss: true`.
 /// The UI asks before such a write and repeats it with `acknowledgeLoss` ([`check_not_lossy_overwrite`]).
 pub fn overwrite_losses<'a>(st: &'a crate::DocState, target: &str, p: &Value) -> Option<&'a [String]> {
-    let source = st.imported_from.as_deref().filter(|_| !st.import_losses.is_empty())?;
-    (!bool_or(p, "acknowledgeLoss", false) && same_file(source, target)).then_some(st.import_losses.as_slice())
+    if st.import_losses.is_empty() || bool_or(p, "acknowledgeLoss", false) {
+        return None;
+    }
+    let mut sources = st.imported_from.iter().chain(&st.also_imported_from);
+    sources.any(|source| same_file(source, target)).then_some(st.import_losses.as_slice())
 }
 
 /// Up to three of `losses`, quoted, and how many more.

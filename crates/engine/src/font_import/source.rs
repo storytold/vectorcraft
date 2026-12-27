@@ -2,19 +2,18 @@
 //! archive or a UFO folder becomes a drawing with the font's outlines, components, metrics, kerning and information.
 
 use super::{
-    GlyphSheet, MAX_FONT_IMPORT_BYTES, MAX_IMPORT_ELEMENTS, MAX_OUTLINE_ELEMENTS, check_character, common_baseline, family_name, visible_contours,
+    FontGlyph, GlyphSheet, MAX_FONT_IMPORT_BYTES, MAX_IMPORT_ELEMENTS, MAX_OUTLINE_ELEMENTS, check_character, common_baseline, family_name,
+    visible_contours,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::cmd::fileio;
-use crate::font_export::{Features, FontMetadata, GlyphMetrics, KEY, KerningClass, KerningClasses, PairAdjustment, Style};
+use crate::font_export::{Features, FontMetadata, GlyphMetrics, KerningClass, KerningClasses, PairAdjustment, Style};
 use crate::font_kerning::{MAX_CLASS_NAME, MAX_CLASSES};
 use craft_font_source::{Contour, Error, FontSource, Glyph, Limits, OutlineElement, PointKind};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape, Vec2};
 use craft_plist::Value;
-use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
-use vectorcraft_doc::Document;
 
 #[cfg(test)]
 mod tests;
@@ -35,6 +34,8 @@ pub(super) struct ReadSource {
     pub font: FontSource,
     /// The SHA-256 of the archive, or of the names, lengths and bytes of the files read from a folder.
     pub sha256: String,
+    /// The expanded size of the archive entries, or the bytes read from a folder.
+    pub size: usize,
 }
 
 /// The source in `bytes`, or `None` when they are not a ZIP archive.
@@ -43,7 +44,10 @@ pub(super) fn from_archive(bytes: &[u8]) -> Option<Result<ReadSource, String>> {
     let limits = Limits { max_archive_bytes: MAX_FONT_IMPORT_BYTES, ..Limits::default() };
     archive.then(|| {
         let font = craft_font_source::read_ufoz(bytes, limits).map_err(|error| unreadable(&error))?;
-        Ok(ReadSource { font, sha256: craft_font_store::sha256_hex(bytes) })
+        // An archive whose sizes cannot be listed, such as a ZIP64 one, counts the most bytes it can expand to.
+        let expanded = vectorcraft_zip::Archive::open(bytes, usize::from(u16::MAX)).map(|archive| archive.unpacked_size());
+        let size = expanded.ok().and_then(|size| usize::try_from(size).ok()).unwrap_or(limits.max_total_bytes);
+        Ok(ReadSource { font, sha256: craft_font_store::sha256_hex(bytes), size })
     })
 }
 
@@ -53,7 +57,7 @@ fn unreadable(error: &Error) -> String {
 
 /// The path in `params` when it names a folder.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn folder(params: &serde_json::Value) -> Option<&str> {
+pub(super) fn folder(params: &serde_json::Map<String, serde_json::Value>) -> Option<&str> {
     if params.get("name").is_some() || params.get("dataBase64").is_some() {
         return None;
     }
@@ -62,7 +66,7 @@ pub(super) fn folder(params: &serde_json::Value) -> Option<&str> {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(super) fn folder(_: &serde_json::Value) -> Option<&str> {
+pub(super) fn folder(_: &serde_json::Map<String, serde_json::Value>) -> Option<&str> {
     None
 }
 
@@ -74,6 +78,7 @@ pub(super) fn read_folder(path: &str) -> Result<ReadSource, String> {
     fileio::may_read(path).map_err(|error| error.to_string())?;
     let root = std::fs::canonicalize(path).map_err(|error| format!("{path}: {error}"))?;
     let mut hash = Sha256::new();
+    let mut size = 0;
     let read = |name: &str, max: usize| {
         vectorcraft_doc::cancel::check().map_err(|error| Error::Read(error.to_string()))?;
         let file = match std::fs::canonicalize(root.join(name)) {
@@ -93,10 +98,11 @@ pub(super) fn read_folder(path: &str) -> Result<ReadSource, String> {
         hash.update(name.as_bytes());
         hash.update((bytes.len() as u64).to_be_bytes());
         hash.update(&bytes);
+        size += bytes.len();
         Ok(Some(bytes))
     };
     let font = craft_font_source::read_package(read, Limits::default()).map_err(|error| unreadable(&error))?;
-    Ok(ReadSource { font, sha256: format!("{:x}", hash.finalize()) })
+    Ok(ReadSource { font, sha256: format!("{:x}", hash.finalize()), size })
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -143,84 +149,212 @@ impl Chosen<'_> {
     }
 }
 
-/// A drawing of the glyphs of `source` that `characters` and `names` choose.
-pub(super) fn import(source: &FontSource, characters: &str, names: &[String]) -> Result<Document, String> {
-    let scale = 1000. / number(source.font_info.get("unitsPerEm")).unwrap_or(1000.);
+/// The chosen glyphs of one font source, scaled to 1,000 units per em.
+pub(super) struct SourcePart<'a> {
+    source: &'a FontSource,
+    scale: f64,
+    /// The chosen characters by the name of their glyph.
+    selected: BTreeMap<&'a str, Vec<char>>,
+    glyphs: std::vec::IntoIter<Chosen<'a>>,
+}
+
+/// Reads the glyphs of `source` that `characters` and `names` choose. `elements` counts the path elements of the whole
+/// import, and `rules` collects its component rules.
+pub(super) fn read<'a>(
+    source: &'a FontSource,
+    characters: &str,
+    names: &[String],
+    elements: &mut usize,
+    rules: &mut String,
+) -> Result<SourcePart<'a>, String> {
+    let scale = scale(source);
     let mapped = chosen_characters(source, characters)?;
     let mut selected: BTreeMap<&str, Vec<char>> = BTreeMap::new();
     for &(ch, name) in &mapped {
         selected.entry(name).or_default().push(ch);
     }
-    let mut elements = 0;
     let mut glyphs = Vec::new();
     for (ch, name) in mapped {
-        glyphs.push(read_glyph(source, name, Some(ch), scale, &mut elements)?);
+        glyphs.push(read_glyph(source, name, Some(ch), scale, elements)?);
     }
     for name in names {
         let (name, glyph) = source.glyphs.get_key_value(name).ok_or_else(|| format!("The font source has no glyph of this name.\n{name}"))?;
         if !glyph.unicodes.is_empty() {
             return Err(format!("Import this glyph by its character.\n{name}"));
         }
-        if !crate::font_export::is_glyph_name(name) || crate::font_design::is_reserved_glyph_name(name) {
+        if !can_name(name) {
             return Err(format!(
                 "Use a glyph name of 1 to 63 ASCII letters, digits, underscores or periods. Start with a letter, digit or underscore and avoid reserved names.\n{name}"
             ));
         }
-        glyphs.push(read_glyph(source, name, None, scale, &mut elements)?);
+        glyphs.push(read_glyph(source, name, None, scale, elements)?);
     }
-    let components = compose(source, &mut glyphs, &selected, scale);
-    let info = &source.font_info;
-    let drawn = || glyphs.iter().filter(|glyph| !glyph.composed);
-    let ascender = number(info.get("ascender")).map_or(800., |value| value * scale);
-    let baseline = common_baseline(drawn().map(|glyph| glyph.bounds.center().y), ascender).map_err(|error| {
-        for glyph in drawn() {
-            if let Err(outline_error) = crate::font_formats::cff_glyph(&glyph.path, glyph.advance, 0) {
-                return format!("{outline_error}\n{}", glyph.label());
-            }
-            if common_baseline(std::iter::once(glyph.bounds.center().y), ascender).is_err() {
-                return format!("{error}\n{}", glyph.label());
-            }
-        }
-        error
-    })?;
-    let height = drawn().fold(0_f64, |upper, glyph| upper.max(glyph.bounds.y1)) - drawn().fold(0_f64, |lower, glyph| lower.min(glyph.bounds.y0));
-    let mut sheet = GlyphSheet::new(baseline, height)?;
-    let mut glyph_metrics = BTreeMap::new();
-    for glyph in glyphs {
-        let label = glyph.label();
-        if let Some((ch, metrics)) = place(&mut sheet, glyph).map_err(|error| format!("{error}\n{label}"))? {
-            glyph_metrics.insert(ch, metrics);
-        }
-    }
-    let (pairs, kerning_classes) = kerning(source, &selected, scale)?;
-    let style = style(info);
-    let features = Features {
-        true_type_bearings: Some(false),
-        glyph_metrics,
-        components,
-        style,
-        italic_angle: if style.italic() { within(number(info.get("italicAngle")), -45. ..=45.).unwrap_or(0) as i8 } else { 0 },
-        metadata: metadata(info),
-        font_metrics: font_metrics(source, baseline, scale),
-        kerning_classes,
-        ..Features::default()
-    };
-    let family = family_name(info.get("familyName").and_then(Value::as_str).unwrap_or_default());
-    let mut doc = sheet.doc;
-    let letters = crate::font_export::validated_draft_letters(&doc, "", baseline, false, &features)?;
-    crate::font_design::validate_settings(&letters, &family, &pairs)?;
-    doc.unknown.insert(KEY.into(), json!({"family": family, "baseline": baseline, "pairs": pairs, "features": features}));
-    Ok(doc)
+    compose(source, &mut glyphs, &selected, scale, rules);
+    Ok(SourcePart { source, scale, selected, glyphs: glyphs.into_iter() })
 }
 
-/// Each character of `characters` with the name of its glyph.
-fn chosen_characters<'a>(source: &'a FontSource, characters: &str) -> Result<Vec<(char, &'a str)>, String> {
+impl SourcePart<'_> {
+    fn drawn(&self) -> impl Iterator<Item = &Chosen<'_>> {
+        self.glyphs.as_slice().iter().filter(|glyph| !glyph.composed)
+    }
+
+    /// The lowest and the highest edge of each drawn glyph.
+    pub(super) fn heights(&self) -> impl Iterator<Item = (f64, f64)> {
+        self.drawn().map(|glyph| (glyph.bounds.y0, glyph.bounds.y1))
+    }
+
+    pub(super) fn ascender(&self) -> f64 {
+        number(self.source.font_info.get("ascender")).map_or(800., |value| value * self.scale)
+    }
+
+    pub(super) fn family(&self) -> String {
+        family_name(self.source.font_info.get("familyName").and_then(Value::as_str).unwrap_or_default())
+    }
+
+    /// The first glyph that a drawing with this `ascender` cannot hold, with the reason. `error` is the reason for a glyph
+    /// without a baseline.
+    pub(super) fn misplaced(&self, ascender: f64, error: &str) -> Option<String> {
+        self.drawn().find_map(|glyph| {
+            if let Err(outline_error) = crate::font_formats::cff_glyph(&glyph.path, glyph.advance, 0) {
+                return Some(format!("{outline_error}\n{}", glyph.label()));
+            }
+            let lost = common_baseline(std::iter::once(glyph.bounds.center().y), ascender).is_err();
+            lost.then(|| format!("{error}\n{}", glyph.label()))
+        })
+    }
+
+    /// Draws the next glyph and saves its metrics.
+    pub(super) fn place(&mut self, sheet: &mut GlyphSheet, metrics: &mut BTreeMap<char, GlyphMetrics>) -> Result<(), String> {
+        let Some(glyph) = self.glyphs.next() else { return Ok(()) };
+        let label = glyph.label();
+        metrics.extend(place(sheet, glyph).map_err(|error| format!("{error}\n{label}"))?);
+        Ok(())
+    }
+
+    /// Adds the kerning of the chosen characters to `pairs` and `classes`.
+    pub(super) fn kern(&self, pairs: &mut String, classes: &mut KerningClasses) -> Result<(), String> {
+        let (more, own) = kerning(self.source, &self.selected, self.scale, classes)?;
+        if !pairs.is_empty() && !more.is_empty() {
+            pairs.push_str(", ");
+        }
+        pairs.push_str(&more);
+        add_classes(classes, own);
+        Ok(())
+    }
+
+    /// Sets the style, the names and the vertical metrics of a font that is this source with this `baseline`.
+    pub(super) fn describe(&self, features: &mut Features, baseline: u16) {
+        let info = &self.source.font_info;
+        features.style = style(info);
+        if features.style.italic() {
+            features.italic_angle = within(number(info.get("italicAngle")), -45. ..=45.).unwrap_or(0) as i8;
+        }
+        features.metadata = metadata(info);
+        features.font_metrics = font_metrics(self.source, baseline, self.scale);
+    }
+}
+
+/// Adds the classes and pairs of another font. A class whose name is taken on its side gets a number.
+fn add_classes(classes: &mut KerningClasses, mut more: KerningClasses) {
+    let KerningClasses { left, right, pairs } = &mut more;
+    rename_taken(&classes.left, left, |old, new| {
+        for pair in pairs.iter_mut().filter(|pair| pair.left == old) {
+            pair.left = new.to_owned();
+        }
+    });
+    rename_taken(&classes.right, right, |old, new| {
+        for pair in pairs.iter_mut().filter(|pair| pair.right == old) {
+            pair.right = new.to_owned();
+        }
+    });
+    classes.left.append(left);
+    classes.right.append(right);
+    classes.pairs.append(pairs);
+}
+
+fn rename_taken(taken: &[KerningClass], added: &mut [KerningClass], mut renamed: impl FnMut(&str, &str)) {
+    let mut names: BTreeSet<String> = taken.iter().chain(added.iter()).map(|class| class.name.clone()).collect();
+    for class in added.iter_mut().filter(|class| taken.iter().any(|other| other.name == class.name)) {
+        let name = (2_usize..).find_map(|number| {
+            let number = format!(" {number}");
+            let start: String = class.name.chars().take(MAX_CLASS_NAME - number.len()).collect();
+            Some(format!("{}{number}", start.trim_end())).filter(|name| !names.contains(name))
+        });
+        let Some(name) = name else { continue };
+        renamed(&class.name, &name);
+        names.insert(name.clone());
+        class.name = name;
+    }
+}
+
+/// The scale from the units of `source` to 1,000 units per em.
+fn scale(source: &FontSource) -> f64 {
+    1000. / number(source.font_info.get("unitsPerEm")).unwrap_or(1000.)
+}
+
+fn can_name(name: &str) -> bool {
+    crate::font_export::is_glyph_name(name) && !crate::font_design::is_reserved_glyph_name(name)
+}
+
+/// The names of the glyphs of `source` that have each character.
+fn names_by_character(source: &FontSource) -> BTreeMap<char, Vec<&str>> {
     let mut names: BTreeMap<char, Vec<&str>> = BTreeMap::new();
     for (name, glyph) in &source.glyphs {
         for &ch in &glyph.unicodes {
             names.entry(ch).or_default().push(name);
         }
     }
+    names
+}
+
+/// The name of the one glyph of `source` with the character `ch`.
+pub(super) fn glyph_of(source: &FontSource, ch: char) -> Option<&str> {
+    let mut names = source.glyphs.iter().filter(|(_, glyph)| glyph.unicodes.contains(&ch)).map(|(name, _)| name.as_str());
+    names.next().filter(|_| names.next().is_none())
+}
+
+/// The visible outline of a glyph at 1,000 units per em, or `None` when it is blank.
+pub(super) fn picture(source: &FontSource, name: &str) -> Result<Option<BezPath>, String> {
+    let glyph = source.glyphs.get(name).ok_or_else(|| format!("The font source has no glyph of this name.\n{name}"))?;
+    let mut path = BezPath::new();
+    append_outline(source, glyph, Affine::scale(scale(source)), &mut path).map_err(|error| format!("{error}\n{name}"))?;
+    let (path, _) = visible_contours(&path);
+    Ok(super::face::visible_bounds(&path)?.map(|_| path))
+}
+
+/// Whether a drawing can have `glyph` alone.
+pub(super) fn draws(source: &FontSource, glyph: &FontGlyph) -> bool {
+    let (name, character) = match glyph {
+        FontGlyph::Character(ch) => (glyph_of(source, *ch), Some(*ch)),
+        FontGlyph::Named(name) => {
+            let named = source.glyphs.get(name).is_some_and(|glyph| glyph.unicodes.is_empty()) && can_name(name);
+            (named.then_some(name.as_str()), None)
+        }
+    };
+    let drawn = |name| -> Result<_, String> {
+        let glyph = read_glyph(source, name, character, scale(source), &mut 0)?;
+        crate::font_formats::cff_glyph(&glyph.path, glyph.advance, 0)?;
+        let baseline = common_baseline(std::iter::once(glyph.bounds.center().y), 800.)?;
+        place(&mut GlyphSheet::new(baseline, 0.)?, glyph)
+    };
+    name.is_some_and(|name| drawn(name).is_ok())
+}
+
+/// The characters and the glyphs without a character of `source`, in code-point and name order.
+pub(super) fn glyphs(source: &FontSource) -> impl Iterator<Item = FontGlyph> {
+    let characters = names_by_character(source).into_keys().map(FontGlyph::Character);
+    characters.chain(unencoded(source).into_iter().map(FontGlyph::Named))
+}
+
+/// The family and the style of `source`.
+pub(super) fn names(source: &FontSource) -> (Option<String>, Option<String>) {
+    let text = |key: &str| source.font_info.get(key).and_then(Value::as_str).filter(|name| !name.trim().is_empty()).map(str::to_owned);
+    (text("familyName"), text("styleName"))
+}
+
+/// Each character of `characters` with the name of its glyph.
+fn chosen_characters<'a>(source: &'a FontSource, characters: &str) -> Result<Vec<(char, &'a str)>, String> {
+    let names = names_by_character(source);
     let mut seen = BTreeSet::new();
     characters
         .chars()
@@ -341,8 +475,8 @@ fn contour_path(contour: &Contour) -> Result<BezPath, String> {
 }
 
 /// The component rules of the chosen characters whose glyphs only place other chosen characters. The other glyphs keep
-/// their outlines.
-fn compose(source: &FontSource, glyphs: &mut [Chosen<'_>], selected: &BTreeMap<&str, Vec<char>>, scale: f64) -> String {
+/// their outlines. Adds the rules to those in `rules`.
+fn compose(source: &FontSource, glyphs: &mut [Chosen<'_>], selected: &BTreeMap<&str, Vec<char>>, scale: f64, rules: &mut String) {
     let indices: BTreeMap<_, _> = glyphs.iter().enumerate().map(|(index, glyph)| (glyph.name, index)).collect();
     let mut order: Vec<_> = glyphs
         .iter()
@@ -369,7 +503,6 @@ fn compose(source: &FontSource, glyphs: &mut [Chosen<'_>], selected: &BTreeMap<&
         };
         recipes[index] = recipe(source, &glyphs[index], selected, get_part, scale);
     }
-    let mut rules = String::new();
     for (glyph, recipe) in glyphs.iter_mut().zip(recipes) {
         let (Some(ch), Some((recipe, _))) = (glyph.character, recipe) else { continue };
         let rule = format!("{}={recipe}", rule_character(ch));
@@ -380,7 +513,6 @@ fn compose(source: &FontSource, glyphs: &mut [Chosen<'_>], selected: &BTreeMap<&
             glyph.composed = true;
         }
     }
-    rules
 }
 
 /// Returns a recipe and a box enclosing the control points of either the drawn or the composed outline.
@@ -492,7 +624,8 @@ struct Group {
     class: Option<String>,
 }
 
-fn kerning_groups<'a>(source: &'a FontSource, selected: &BTreeMap<&str, Vec<char>>, prefix: &str) -> BTreeMap<&'a str, Group> {
+/// The kerning groups of one side. `slots` is how many classes that side has room for.
+fn kerning_groups<'a>(source: &'a FontSource, selected: &BTreeMap<&str, Vec<char>>, prefix: &str, slots: usize) -> BTreeMap<&'a str, Group> {
     let mut groups = BTreeMap::new();
     for (key, members) in &source.groups {
         let Some(name) = key.strip_prefix(prefix) else { continue };
@@ -505,18 +638,30 @@ fn kerning_groups<'a>(source: &'a FontSource, selected: &BTreeMap<&str, Vec<char
             groups.insert(key.as_str(), Group { characters, class: usable.then(|| name.to_owned()) });
         }
     }
-    // Keep classes with several chosen characters first, then fill the remaining slots in key order.
-    let multiple = groups.values().filter(|group| group.class.is_some() && group.characters.len() >= 2).count();
-    let single_slots = MAX_CLASSES.saturating_sub(multiple);
-    for group in groups.values_mut().filter(|group| group.class.is_some() && group.characters.len() == 1).skip(single_slots) {
-        group.class = None;
+    // Classes with several chosen characters get the slots first, then the others, both in key order.
+    let mut free = slots;
+    for several in [true, false] {
+        for group in groups.values_mut().filter(|group| group.class.is_some() && (group.characters.len() >= 2) == several) {
+            match free.checked_sub(1) {
+                Some(rest) => free = rest,
+                None => group.class = None,
+            }
+        }
     }
     groups
 }
 
-/// The individual pairs and the kerning classes of the chosen characters.
-fn kerning(source: &FontSource, selected: &BTreeMap<&str, Vec<char>>, scale: f64) -> Result<(String, KerningClasses), String> {
-    let (left, right) = (kerning_groups(source, selected, "public.kern1."), kerning_groups(source, selected, "public.kern2."));
+/// The individual pairs and the kerning classes of the chosen characters, for a drawing that already has the classes
+/// `taken`.
+fn kerning(
+    source: &FontSource,
+    selected: &BTreeMap<&str, Vec<char>>,
+    scale: f64,
+    taken: &KerningClasses,
+) -> Result<(String, KerningClasses), String> {
+    let slots = |classes: &[KerningClass]| MAX_CLASSES.saturating_sub(classes.len());
+    let left = kerning_groups(source, selected, "public.kern1.", slots(&taken.left));
+    let right = kerning_groups(source, selected, "public.kern2.", slots(&taken.right));
     let mut classes = KerningClasses { left: kerning_classes(&left), right: kerning_classes(&right), pairs: Vec::new() };
     // The amount of each pair with the rank of its rule: a pair of two glyphs comes before a glyph and a group, a group
     // and a glyph, and two groups.

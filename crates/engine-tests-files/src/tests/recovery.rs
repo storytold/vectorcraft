@@ -463,6 +463,7 @@ fn a_restored_copy_still_refuses_to_replace_the_file_an_import_left_things_out_o
     let (mut s, store) = session();
     s.doc_mut().unwrap().path = Some("/art/Poster.eps".into());
     s.doc_mut().unwrap().imported_from = Some("/art/Poster.eps".into());
+    s.doc_mut().unwrap().also_imported_from = vec!["/art/Second.ttf".into()];
     s.doc_mut().unwrap().import_losses = vec!["hidden layers have art this can't read".into()];
     s.execute("file.recovery.save", &json!({})).unwrap();
     drop(s);
@@ -471,6 +472,7 @@ fn a_restored_copy_still_refuses_to_replace_the_file_an_import_left_things_out_o
     s.execute("file.recovery.restore", &json!({})).unwrap();
     let st = s.doc().unwrap();
     assert_eq!(st.imported_from.as_deref(), Some("/art/Poster.eps"));
+    assert_eq!(st.also_imported_from, ["/art/Second.ttf"]);
     assert_eq!(st.import_losses, ["hidden layers have art this can't read"]);
 }
 

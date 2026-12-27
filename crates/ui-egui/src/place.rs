@@ -26,6 +26,7 @@ use vectorcraft_doc::NodeKind;
 use vectorcraft_engine::cmd::fileio;
 
 use crate::file_asks::Owner;
+use crate::font_studio::import_fonts;
 use crate::{VectorcraftApp, io};
 
 /// The loaded place cursor's thumbnail size (px on the longer side).
@@ -954,9 +955,10 @@ impl VectorcraftApp {
     /// opens as a tab of its own and a picture or text is placed in the middle of the view. A
     /// library, a presets file, a plug-in, a shortcut set, a script or a file only an importer
     /// plug-in reads opens wherever it is dropped, as File → Open opens it ([`io::opens_as`],
-    /// [`fileio::opens_with_importer`]).
+    /// [`fileio::opens_with_importer`]). A font opens too while Create Font shows, which adds it to
+    /// its import.
     pub fn drop_target(&self, name: &str, spot: DropSpot, shift: bool) -> DropTarget {
-        if io::opens_as(name).is_some() || fileio::opens_with_importer(name) {
+        if io::opens_as(name).is_some() || fileio::opens_with_importer(name) || import_fonts::takes(self, name) {
             return DropTarget::Open;
         }
         let (st, at) = match spot {
@@ -1180,6 +1182,10 @@ pub type DropFile = (String, Option<String>, Vec<u8>);
 pub fn drop_files(app: &mut VectorcraftApp, mut files: Vec<(DropTarget, DropFile)>) {
     files.sort_by_key(|(target, _)| *target == DropTarget::Open);
     for (target, (name, path, bytes)) in files {
+        if target == DropTarget::Open && import_fonts::takes(app, &name) {
+            import_fonts::add_file(app, name, path, bytes);
+            continue;
+        }
         let r = match target {
             DropTarget::Place(DropAt { doc, reverts, at, embed }) => {
                 let mut p = match &path {

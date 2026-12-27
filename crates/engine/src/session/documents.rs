@@ -1076,6 +1076,7 @@ impl Session {
         }
         st.converted = old.converted;
         st.imported_from = old.imported_from.clone();
+        st.also_imported_from = old.also_imported_from.clone();
         st.import_losses = old.import_losses.clone();
         st.view = old.view.clone();
         st.new_type_attrs.clone_from(old.chosen_new_type_attrs());

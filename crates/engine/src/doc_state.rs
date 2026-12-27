@@ -265,6 +265,9 @@ pub struct DocState {
     /// layers it could not read): writing the document over that file would lose those for good,
     /// so an export or save to it asks first ([`cmd::fileio::check_not_lossy_overwrite`]). Not saved.
     pub imported_from: Option<String>,
+    /// The other files it was read from, such as the further fonts of one import. An export asks before it replaces one
+    /// of them too ([`cmd::fileio::overwrite_losses`]).
+    pub also_imported_from: Vec<String>,
     pub import_losses: Vec<String>,
     /// The file its links' stored relative paths name places from: the file the document was read
     /// from, also when that file is not its own (such as a `.ai` file another app wrote). A save
@@ -762,6 +765,7 @@ impl DocState {
             print_tiling: false,
             layers_open,
             imported_from: None,
+            also_imported_from: vec![],
             import_losses: vec![],
             links_from: None,
             opened_text_as: Default::default(),

@@ -591,8 +591,8 @@ pub struct Package {
     links_from: String,
     /// The document's file when `doc` was taken: links are looked for by name beside it.
     links_beside: String,
-    /// The file the document was read from, when reading it left things out: never written over.
-    lossy_source: Option<String>,
+    /// The source files that the package protects from replacement.
+    lossy_source: Option<super::fileio::LossySource>,
     stem: String,
     name: String,
     root: Option<PathBuf>,
@@ -653,7 +653,7 @@ fn prepare(s: &mut Session, p: &Value) -> Result<Package> {
     let doc = st.doc.clone();
     let doc = if let std::borrow::Cow::Owned(kept) = super::fileio::with_readable_settings_folder(&doc) { std::sync::Arc::new(kept) } else { doc };
     let links_from = st.links_from.clone().unwrap_or_else(|| doc_path.clone());
-    let lossy_source = super::fileio::lossy_source(st, &Value::Null).map(|(source, _)| source);
+    let lossy_source = super::fileio::lossy_source(st, &Value::Null);
     let scope = crate::file_access::ScopeHandle::capture();
     // The documents placed in it are read as the package is written, and their type may be drawn in
     // any open document's fonts.
@@ -792,7 +792,8 @@ fn collect_and_write(
         Some(root) => {
             // Never replace the open document, the file it was read from when reading it left things
             // out, or a file it links to: the folder may be the document's own.
-            let sources: Vec<String> = std::iter::once(doc_path).chain(lossy_source).chain(copied_sources).collect();
+            let sources: Vec<String> =
+                std::iter::once(doc_path).chain(lossy_source.into_iter().flat_map(|source| source.files)).chain(copied_sources).collect();
             let paths: Vec<String> = entries.iter().map(|(rel, _)| root.join(rel).to_string_lossy().into_owned()).collect();
             let guard = PackageDestinations { paths: paths.iter().map(PathBuf::from).collect(), sources };
             guard.check_remaining(0)?;

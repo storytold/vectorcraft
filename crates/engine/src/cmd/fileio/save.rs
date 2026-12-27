@@ -111,10 +111,8 @@ pub struct SavePlan {
     /// path, and each key of `options`, that the file the save writes doesn't read
     /// ([`file_reads`]), naming that file.
     pub notes: Vec<String>,
-    /// The file the document was read from and what reading it left out, when the save needs
-    /// `acknowledgeLoss` to write over it and was not given it: every file the save writes is
-    /// checked against it before the first is written.
-    pub lossy_source: Option<(String, Vec<String>)>,
+    /// The protected source files, checked against every destination before writing.
+    pub lossy_source: Option<super::LossySource>,
     /// The `.ai` options the file doesn't read, with the values the document remembers from its
     /// last `.ai` save: not in `options`, they go back into the remembered options once the file
     /// is the document's own.

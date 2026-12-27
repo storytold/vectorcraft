@@ -621,11 +621,21 @@ Neither command needs a download setting: nothing is fetched or sent.
 
 ### Import font outlines
 
-Open **Type > Create Font** with or without a drawing. Under
-**Import font outlines**, enter 1 to 256 distinct characters with outlines,
-then choose a TTF, OTF, WOFF 1.0, WOFF2, TTC, or OTC file. For a collection,
-choose a supported face before importing. The editor creates a new drawing
-with a separate artboard for each character
+Open **Type > Create Font** with or without a drawing. **Import Fonts…**
+opens the file dialog for one or more TTF, OTF, WOFF 1.0, WOFF2, TTC, OTC
+and UFOZ files. On the desktop, the menu beside the button picks a UFO
+folder. Font files and UFO folders can also be dropped on the window.
+The window then lists each font with its name, its kind and its number of
+characters, or the reason why it could not be read. **Add Fonts…** adds
+more. For a collection, tick the faces to add.
+Below the list, one grid shows the glyphs of all fonts that have an
+outline. **Find characters** finds characters, the start of a code such as
+`U+00E`, and glyph names. When several fonts have a character, the first
+one in the list gives it. Drag a font to move it, or select the character
+and pick another font below the grid. Select 1 to 256 glyphs, and choose
+**Import**. The import reads local files again, and stops if one changed.
+**Cancel** creates no drawing.
+The editor creates a new drawing with a separate artboard for each glyph
 and saves the original advances and left bearings scaled to the drawing's
 font units. For a TrueType composite with inherited metrics, the drawing
 saves the inherited advance and the positioned outline's left bearing.
@@ -634,13 +644,12 @@ it adjusts the saved bearing to keep the remaining outline in place.
 Import checks that all retained contours fit at the saved bearing.
 Use **Glyph metrics** to edit these values or set custom
 metrics for a drawn glyph. Import reads the
-default outlines and metrics of one face. Layout rules, variable axes and
+default outlines and metrics of each face. Layout rules, variable axes and
 color layers require separate authoring.
 
 Import also reads UFO 3 sources: a UFOZ archive of up to 32 MiB, or a UFO
-folder. In Create Font, choose a UFOZ archive like any other font, or use
-**Browse UFO font folder** on the desktop. The font browser lists the
-characters, and below them the glyphs that have a name and no character.
+folder. The grid shows the glyphs that have a name and no character in a
+group of their own.
 A character gets a `U+` artboard, and a named glyph gets an artboard named
 `glyph:` and its name, as wide as its advance. A named glyph needs an advance
 above zero and an outline whose center lies inside that advance. The drawing
@@ -665,6 +674,26 @@ of the names of glyphs without a character. `characters` and `glyphs` hold 1
 to 256 together, and either can be left out. Pass the optional
 `sourceSha256` string from `document.fontFileCoverage` to reject a changed
 UFO source. Only UFO sources accept this option.
+To import from several fonts into one drawing, pass `sources`, a list of 1
+to 64 fonts of at most 256 MiB together. WOFF, WOFF2 and UFOZ files count
+both their file size and their expanded size.
+
+```json
+{"sources": [{"path": "Sans.ttf"}, {"path": "Serif.otf", "characters": "&"}],
+ "characters": "ABC&"}
+```
+
+Each entry has a `path`, or a `name` and `dataBase64`, and can have
+`faceIndex`, `sha256`, `characters` and `glyphs`. An entry can have
+`sameFileAs` in place of a file: the zero-based index of an earlier entry,
+whose file it reads too, such as for another face of a collection.
+What an entry lists comes from its font. Anything else in the outer
+`characters` and `glyphs` comes from the first font that has it. The drawing has the characters first and
+then the named glyphs, each with those of the outer list first.
+Each glyph can come from one font only, and an import holds 1 to 256 glyphs
+in all. `sha256` rejects a file that changed. The family comes from the
+first font that gives a glyph. A UFO source there also gives the style and
+the font information.
 For TTC or OTC, call `document.fontCollectionFaces` with the same file
 input. The result has `collection`, and for a collection, `sha256` and
 `faces` with each face's `index`, nullable `family` and `style`,
@@ -684,17 +713,6 @@ physical face index for collections. The query leaves all drawings and
 installed fonts alone.
 It lists up to 131,072 mappings, and `coveragePartial` reports when the
 mapping list is incomplete. A mapped character may have no visible outline.
-In Create Font, **Browse font characters** opens the selected font before
-any drawing is made. Choose its physical face for a collection, search or
-page through the mappings, and select up to 256 distinct characters.
-Import checks the actual outlines. Browser imports use the captured font
-contents, and native collection imports check that the selected collection
-has not changed. For a native standalone font, **Choose font for import**
-enters the selected characters and opens the existing font picker again.
-The user chooses which file to import. For a native UFO source,
-**Import selected glyphs** or **Import selected characters** reads the
-chosen archive or folder again, and stops if it changed. Cancel leaves the current drawing
-untouched. The existing typed-character import remains available.
 WOFF and WOFF2 data may expand to at most 32 MiB. The WOFF2 limit covers
 the table sizes in the WOFF2 table directory, the decompressed table data,
 and the most bytes the rebuilt font can take, which is checked before the
@@ -703,8 +721,8 @@ font collection is rejected, and so is a WOFF2 file that lists a table twice
 or gives a table a transform version the format does not define. A
 transformed `hmtx` table beside a stored `glyf` table is rebuilt from the
 glyph bounds, and a font with short `loca` offsets keeps them.
-In the web build, **Choose TTF, OTF, WOFF, WOFF2, TTC, OTC, or UFOZ** checks the chosen
-file's size before reading it and refuses a file over 32 MiB.
+In the web build, **Import Fonts…** checks the size of each chosen file
+before reading it. When one is over 32 MiB, none of them is added.
 Use `path` for files that would exceed the transport's inline request limit.
 Export to a different file to preserve the original font. An inline
 import stores no source path. An import from `path` requires

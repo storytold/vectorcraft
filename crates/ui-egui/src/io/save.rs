@@ -2342,7 +2342,7 @@ impl ReplaceRules {
 #[derive(Clone, Default)]
 pub(super) struct Losing {
     /// The document's [`fileio::lossy_source`]; none on the web, whose exports are downloads.
-    source: Option<(String, Vec<String>)>,
+    source: Option<fileio::LossySource>,
     /// The paths whose question said what replacing that file loses, and got OK. The OK of a
     /// question about another file that was there doesn't count: the path may lead to the source since.
     allowed: Vec<String>,
@@ -2367,7 +2367,7 @@ pub(super) fn loss_allowed(app: &VectorcraftApp, path: &str) -> bool {
 impl Losing {
     /// For an export with params `p` of a document whose [`fileio::lossy_source`] is `source`, with
     /// what the OK that runs the export again allowed.
-    pub(super) fn new(app: &mut VectorcraftApp, source: Option<(String, Vec<String>)>, p: &Value) -> Self {
+    pub(super) fn new(app: &mut VectorcraftApp, source: Option<fileio::LossySource>, p: &Value) -> Self {
         let ok = std::mem::take(&mut app.saves.replace_losing_ok);
         let acknowledged = ok.any || p["acknowledgeLoss"] == json!(true);
         let source = source.filter(|_| !acknowledged && !is_web(app));
@@ -2401,9 +2401,16 @@ impl Losing {
     pub(super) fn asking(self, files: &[String], again: dialogs::confirm::Then) -> (String, dialogs::confirm::Then) {
         let Self { source, mut allowed, acknowledged } = self;
         // Resolved once: the OK allows exactly the files the note is about.
-        let lost: Vec<&String> = files.iter().filter(|f| source.as_ref().is_some_and(|s| fileio::source_overwrite_losses(s, f).is_some())).collect();
-        let note = source.as_ref().zip(lost.first()).map(|((_, losses), file)| losing_note(file, losses)).unwrap_or_default();
-        allowed.extend(lost.into_iter().cloned());
+        let note = source.map_or_else(String::new, |source| {
+            let mut notes = Vec::new();
+            for file in files {
+                if let Some(losses) = fileio::source_overwrite_losses(&source, file) {
+                    notes.push(losing_note(file, losses));
+                    allowed.push(file.clone());
+                }
+            }
+            notes.join("\n")
+        });
         let again = Box::new(move |app: &mut VectorcraftApp| {
             app.saves.replace_losing_ok = LosingOk { files: allowed, any: acknowledged };
             let r = again(app);
@@ -2546,12 +2553,12 @@ pub(super) fn ask_before_losing_with(
 ) -> Option<Value> {
     let st = app.session.active()?;
     let what = if is_web(app) {
-        let (source, losses) = fileio::lossy_source(st, params)?;
+        let source = fileio::lossy_source(st, params)?;
         let target = host_file_name(path)?;
-        if host_file_name(&source).as_deref() != Some(target.as_str()) {
+        if !source.files.iter().any(|file| host_file_name(file).as_deref() == Some(target.as_str())) {
             return None;
         }
-        fileio::losses_summary(&losses)
+        fileio::losses_summary(&source.losses)
     } else {
         fileio::losses_summary(fileio::overwrite_losses(st, path, params)?)
     };
@@ -2569,7 +2576,7 @@ pub(super) fn ask_before_losing_with(
 pub(crate) fn ask_before_losing_then(
     app: &mut VectorcraftApp,
     uid: u64,
-    source: Option<&(String, Vec<String>)>,
+    source: Option<&fileio::LossySource>,
     path: &str,
     then: dialogs::confirm::Then,
 ) -> Option<Value> {

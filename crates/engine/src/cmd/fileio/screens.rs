@@ -1508,9 +1508,8 @@ pub struct ScreenExport {
     ungrown: Option<Arc<Document>>,
     link_paths: (Option<String>, Option<String>),
     document_fonts: Option<Arc<crate::cmd::documentfonts::DocumentFonts>>,
-    /// The file the document was read from and what reading it left out, while the export may not
-    /// replace that file ([`lossy_source`]).
-    lossy: Option<(String, Vec<String>)>,
+    /// The source files that the export must protect ([`lossy_source`]).
+    lossy: Option<super::LossySource>,
 }
 
 impl Session {

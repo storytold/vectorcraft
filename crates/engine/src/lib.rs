@@ -21,7 +21,7 @@ pub mod font_collection;
 pub mod font_export;
 mod font_gradients;
 mod font_import;
-pub use font_import::{FontOutlineBrowse, FontOutlineCoverage};
+pub use font_import::{FontGlyph, FontNames, FontOutlineBrowse, FontOutlineCoverage, FontOutlineScan};
 #[cfg(not(target_arch = "wasm32"))]
 pub mod font_install;
 pub mod font_letters;
