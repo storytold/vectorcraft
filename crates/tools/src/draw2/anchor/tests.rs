@@ -196,6 +196,25 @@ fn anchor_point_keeps_blend_spine_handles_visible_and_editable_after_switch() {
 }
 
 #[test]
+fn anchor_point_shows_only_the_blend_spine_point_being_converted() {
+    let handles = |tool: &AnchorTool, c: &ToolContext| -> Vec<Point> {
+        tool.overlays(c).into_iter().filter_map(|o| if let Overlay::Handle { p, .. } = o { Some(p) } else { None }).collect()
+    };
+    let (d, _, sel) = blend_spine_doc(false);
+    let p = paint();
+    let c = ToolContext { handles_multiple: false, smart_guides: false, snap_to_point: false, ..cx(&d, &sel, &p) };
+    let mut tool = AnchorTool::new("anchorPoint");
+    tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 160.0, 310.0));
+    let acts = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 190.0, 330.0));
+    assert!(acts.iter().any(|a| matches!(a, Action::Preview(cmd, _) if cmd == "object.blend.spine.convertAnchor")));
+    // The same blend with the preview applied.
+    let (d, _, sel) = blend_spine_doc(true);
+    let c = ToolContext { handles_multiple: false, smart_guides: false, snap_to_point: false, ..cx(&d, &sel, &p) };
+    assert_eq!(handles(&tool, &c), [Point::new(130.0, 290.0), Point::new(190.0, 330.0)]);
+    assert!(handles(&AnchorTool::new("anchorPoint"), &c).is_empty());
+}
+
+#[test]
 fn anchor_point_labels_a_visible_blend_spine_handle() {
     let (d, _, sel) = blend_spine_doc(true);
     let p = paint();
