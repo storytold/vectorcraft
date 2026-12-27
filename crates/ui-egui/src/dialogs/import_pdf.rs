@@ -23,7 +23,9 @@
 //! `password`. `__locked` is set until the password is accepted: OK then unlocks the file, and with
 //! `__passwordOnly` (Place with Show Import Options off) places its first page at once. `__place`
 //! keeps the other `file.place` params (Link, Template, `at`…). The dialog owns the file's bytes; with
-//! `path` set to another file, OK reads that one and unlocks it if the dialog is locked.
+//! `path` set to another file, OK reads that one, inside the roots of the caller that set it, and
+//! unlocks it if the dialog is locked. A `linkPages` or `textAs` that was set then applies to that
+//! file, also when the file the dialog read does not take the links or shows that Text choice already.
 //!
 //! OK is held: the dialog files its values, the pump unlocks, opens or places the file and answers,
 //! and a refusal keeps the dialog open with the reason. An OK that only unlocked a file is accepted
@@ -53,6 +55,7 @@ use craft::ui::text::NumberField;
 use serde_json::{Value, json};
 use vectorcraft_engine::SourceStamp;
 use vectorcraft_engine::cmd::fileio::{self, FileBytes};
+use vectorcraft_engine::file_access::{ScopeHandle, check_read};
 use vectorcraft_pdf::{Choice, CropTo, PdfError, TextAs};
 
 use crate::VectorcraftApp;
@@ -167,6 +170,16 @@ pub(super) fn preview_scale(region: craft_geom::Rect, pixels_per_point: f32) -> 
     PREVIEW_PX * f64::from(pixels_per_point) / region.width().max(region.height()).max(1.0)
 }
 
+/// What the caller that set the dialog's `path` may read.
+#[derive(Clone)]
+struct PathScope(ScopeHandle);
+
+impl PartialEq for PathScope {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.same(&other.0)
+    }
+}
+
 /// Everything the dialog asks and shows: the form's value, and what an OK needs to open or place the file.
 #[derive(Clone, Default, PartialEq)]
 struct State {
@@ -174,6 +187,11 @@ struct State {
     place: Option<Value>,
     name: String,
     path: Option<String>,
+    /// The scope `path` was set in with `ui.dialog.set`.
+    path_scope: Option<PathScope>,
+    /// The scope `file`'s own path was set in, for a file that took the place of the one the dialog
+    /// opened with ([`unlock_other`]).
+    file_scope: Option<PathScope>,
     /// The path `file` was read from.
     read_path: Option<String>,
     open_in_background: bool,
@@ -201,6 +219,9 @@ struct State {
     /// The Text choice was picked in the dialog or set with `ui.dialog.set`: OK keeps it in the
     /// `pdfTextAs` preference.
     text_as_picked: bool,
+    /// The Text choice was set with `ui.dialog.set`, also to the one shown: it stays when the file is
+    /// unlocked, and the file `path` is set to takes it.
+    text_as_set: bool,
 }
 
 impl State {
@@ -212,6 +233,33 @@ impl State {
     /// The path set in the dialog when it is not the one `file` was read from: OK reads the file there.
     fn other_path(&self) -> Option<&str> {
         self.path.as_deref().filter(|_| self.path != self.read_path)
+    }
+
+    /// The scope the file whose path was set in `named` is used in: the caller's, with the roots a place
+    /// keeps from its cursor ([`crate::place::asked_scope`]), narrowed to what the caller that set the path
+    /// may read. That caller may have had roots that the person choosing OK does not.
+    fn scope_of(&self, app: &VectorcraftApp, named: Option<&PathScope>) -> ScopeHandle {
+        let caller = self.place.as_ref().map_or_else(ScopeHandle::capture, |p| crate::place::asked_scope(app, p));
+        match named.cloned() {
+            Some(PathScope(named)) => caller.run(|| named.within_current()),
+            None => caller,
+        }
+    }
+
+    /// The scope `file` is shown in.
+    fn shown_scope(&self, app: &VectorcraftApp) -> ScopeHandle {
+        self.scope_of(app, self.file_scope.as_ref())
+    }
+
+    /// The scope OK runs in: that of the file at [`Self::other_path`], else of `file`.
+    fn ok_scope(&self, app: &VectorcraftApp) -> ScopeHandle {
+        if self.other_path().is_some() { self.scope_of(app, self.path_scope.as_ref()) } else { self.shown_scope(app) }
+    }
+
+    /// The Text choice given with the place, or picked or set in the dialog. `None` for one only shown:
+    /// it was for the file the dialog read, so the file at [`Self::other_path`] takes its own default.
+    fn chosen_text_as(&self) -> Option<TextAs> {
+        (self.text_as_given || self.text_as_picked || self.text_as_set).then_some(self.text_as)
     }
 
     fn password(&self) -> Option<String> {
@@ -279,7 +327,7 @@ impl State {
         if (self.pdf || self.ai_default && self.place.is_none()) && fileio::carries_copy(opened) {
             self.pdf = false;
             self.ai_default = false;
-            if !self.text_as_given && !self.text_as_picked {
+            if self.chosen_text_as().is_none() {
                 self.text_as = TextAs::Text;
             }
         }
@@ -295,7 +343,7 @@ impl State {
     }
 
     /// Starts the Text choice for a file of format id `format`, read as `opened` (`None`: it is locked
-    /// or can't be read as a PDF); a choice given with the place or picked in the dialog stays.
+    /// or can't be read as a PDF); a choice made ([`Self::chosen_text_as`]) stays.
     ///
     /// The Import PDF Text As preference is for PDFs that carry neither an editor's copy of their art nor a
     /// VectorCraft document: a `.ai` or `.ait` file, and such a PDF, start from Editable, as they open
@@ -309,7 +357,7 @@ impl State {
         self.ai_preference =
             format == "ai" && given("textAsDefaultForAi").map_or(app.session.prefs.pdf_text_as_for_ai, |value| value.as_bool().unwrap_or(false));
         self.ai_default = self.ai_preference && (place.is_some() || !copy);
-        if self.text_as_given || self.text_as_picked {
+        if self.chosen_text_as().is_some() {
             return;
         }
         // Without `textAs`, a `textAsDefault` the place gives starts the choice for a PDF in place
@@ -325,7 +373,7 @@ impl State {
 
     /// A place's implicit AI text choice applies only to imported PDF artwork.
     fn preview_uses_default(&self) -> bool {
-        self.ai_preference && self.place.is_some() && !self.text_as_given && !self.text_as_picked
+        self.ai_preference && self.place.is_some() && self.chosen_text_as().is_none()
     }
 
     fn to_json(&self) -> Value {
@@ -385,15 +433,17 @@ impl State {
                 // A pick that changes the choice, as the dropdown counts one.
                 let picked = text_as_of(id);
                 self.text_as_picked |= picked != self.text_as;
+                self.text_as_set = true;
                 self.text_as = picked;
             }
             "password" => self.password = text()?.to_string(),
-            // OK reads the file then named, after checking it against the roots of the caller that gives it. The
-            // roots of the caller that names it can be narrower, so it is checked here too.
+            // OK reads the file then named inside the roots of this caller and of the one that gives it
+            // ([`Self::ok_scope`]). A path outside this caller's is refused at once.
             "path" => {
                 let path = text()?;
-                vectorcraft_engine::file_access::check_read(path)?;
+                check_read(path)?;
                 self.path = Some(path.to_string());
+                self.path_scope = Some(PathScope(ScopeHandle::capture()));
             }
             _ => return Err(format!("no field {field}")),
         }
@@ -762,6 +812,7 @@ fn offer_with(
         name: name.to_string(),
         read_path: path.clone(),
         path,
+        path_scope: None,
         open_in_background: place.is_none() && app.opening.queued_in_background,
         file: DialogFile::read_when(file.to_shared(), stamp),
         page_count: pages,
@@ -982,6 +1033,7 @@ fn unlock_other(app: &mut VectorcraftApp, s: &mut State, place: &Value, path: St
     s.file = DialogFile::read_when(bytes, stamp);
     s.name.clone_from(&path);
     s.read_path = Some(path);
+    s.file_scope = s.path_scope.take();
     s.password = password;
     s.locked = false;
     s.start_text_as(app, format, opened.as_ref());
@@ -998,11 +1050,21 @@ const FORMAT_HEAD: usize = 4096;
 
 const NOT_A_PDF: &str = "the file is not a PDF or .ai file";
 
+/// How `document.open` opens the file the dialog's `path` was set to.
+#[derive(Debug, Default, PartialEq)]
+struct OtherFile {
+    /// Its pages open linked.
+    links: bool,
+    /// It is a PDF the `pdfTextAs` preference applies to, as [`State::pdf`] tells of the file the dialog read.
+    plain_pdf: bool,
+}
+
 /// Checks that `document.open` with `p` opens `bytes`, the file of format id `format` that the dialog's
-/// `path` was set to. Whether its pages open linked, as [`State::links_on`] asks: not when it opens as the
-/// document it carries, when one of the pages picked has no art to link, or when the PDF text preference makes
-/// its text outlines and the box for links was left as it was.
-fn other_links(app: &VectorcraftApp, s: &State, path: &str, format: &str, bytes: &Arc<Vec<u8>>, p: &Value) -> Result<bool, String> {
+/// `path` was set to, and how. Its pages open linked when `linkPages` was set and the password and the Text
+/// choice set in the dialog allow it, whatever the file the dialog read takes; while `linkPages` is `null`, as
+/// [`State::links_on`] shows. They don't when it opens as the document it carries, when one of the pages picked
+/// has no art to link, or when the PDF text preference makes its text outlines and `linkPages` is `null`.
+fn check_other(app: &VectorcraftApp, s: &State, path: &str, format: &str, bytes: &Arc<Vec<u8>>, p: &Value) -> Result<OtherFile, String> {
     // A range selects PDF pages even when the file carries editing data.
     let range = p["pages"].as_str();
     let pages_of = |count: usize| range.map(|range| parse_pages(range, count)).transpose().map_err(|e| e.to_string());
@@ -1010,25 +1072,31 @@ fn other_links(app: &VectorcraftApp, s: &State, path: &str, format: &str, bytes:
     let opened = match vectorcraft_pdf::open_shared_pdf(bytes, s.password().as_deref()) {
         Ok(opened) => opened,
         // PostScript artwork opens whole, as one page.
-        Err(PdfError::PostScript) if format != "pdf" => return pages_of(1).map(|_| false),
+        Err(PdfError::PostScript) if format != "pdf" => return pages_of(1).map(|_| OtherFile::default()),
         Err(e @ (PdfError::NeedsPassword | PdfError::WrongPassword)) => return Err(e.to_string()),
         // The PDF part is damaged: the file opens only from editing data that reads.
-        Err(e) => return fileio::check_opens_without_pdf_part(bytes, &options()?, e).map(|()| false).map_err(|e| e.to_string()),
+        Err(e) => {
+            return fileio::check_opens_without_pdf_part(bytes, &options()?, e).map(|()| OtherFile::default()).map_err(|e| e.to_string());
+        }
     };
     let pages = pages_of(opened.page_count())?;
     fileio::check_opens_placeholder(path, bytes, &opened, &options()?).map_err(|e| e.to_string())?;
-    let prefers_outlines = s.link_pages.is_none()
-        && !s.text_as_picked
-        && fileio::LoadOptions {
-            text_as_default: Some(preferred_text_as(app)),
-            text_as_default_for_ai: app.session.prefs.pdf_text_as_for_ai,
-            ..Default::default()
+    let copy = fileio::carries_copy(&opened);
+    let text_as = s.chosen_text_as();
+    let asks_links = match s.link_pages {
+        Some(on) => on && s.password().is_none() && text_as != Some(TextAs::Outlines),
+        None => {
+            let default = fileio::LoadOptions {
+                text_as_default: Some(preferred_text_as(app)),
+                text_as_default_for_ai: app.session.prefs.pdf_text_as_for_ai,
+                ..Default::default()
+            };
+            s.links_on() && text_as.unwrap_or_else(|| default.text_as_for(format, copy)) == TextAs::Text
         }
-        .text_as_for(format, fileio::carries_copy(&opened))
-            == TextAs::Outlines;
+    };
     let as_document = range.is_none() && opens_as_document(format, &opened, p["cropTo"] == CropTo::Crop.id());
-    let can_link = s.links_on() && !prefers_outlines && !as_document && fileio::pages_can_link(path, bytes);
-    Ok(can_link && fileio::pages_hold_art(bytes, &opened, pages.as_deref()))
+    let links = asks_links && !as_document && can_link_pages(app, path, bytes) && fileio::pages_hold_art(bytes, &opened, pages.as_deref());
+    Ok(OtherFile { links, plain_pdf: format == "pdf" && !copy })
 }
 
 /// OK: open the pages or place the page the held values name. Opening keeps the Text choice only
@@ -1037,7 +1105,9 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
     // Asked only for the password, the dialog showed no Text choice to keep; the choice for a `.ai`
     // or `.ait` file, or a PDF with an editor's copy of its art, is not kept for PDFs, and neither
     // is one the user didn't pick (a place's `textAs`, or the preference it started from).
-    let keeps = !s.places_linked() && !s.password_only && s.pdf && s.text_as_picked;
+    let keepable = !s.places_linked() && !s.password_only && s.text_as_picked;
+    // Another file that opens is told apart by [`check_other`].
+    let mut keeps = keepable && s.pdf;
     let r = if let Some(place) = &s.place {
         let mut p = with_file(place, s.path.as_deref(), &s.name, &s.file);
         // Asked only for the password: a `page` and `crop` given with the file stand.
@@ -1051,12 +1121,11 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
         if let Some(pw) = s.password() {
             p["password"] = json!(pw);
         }
-        // A `textAs` left with the other params is one `file.place` refuses; null leaves it out. A choice only
-        // shown was for the file the dialog read, so another file takes its own default from `file.place`.
-        let chosen = s.text_as_given || s.text_as_picked;
+        // A `textAs` left with the other params is one `file.place` refuses; null leaves it out. Another file takes
+        // its own default from `file.place` unless a choice was made ([`State::chosen_text_as`]).
         let own_file = s.other_path().is_none();
         let sends_text = !s.places_linked() && p.get("textAs").is_none_or(Value::is_null);
-        if sends_text && (chosen || (own_file && !s.ai_preference)) {
+        if sends_text && (s.chosen_text_as().is_some() || (own_file && !s.ai_preference)) {
             p["textAs"] = json!(s.text_as.id());
         } else if sends_text && own_file {
             // The displayed default belongs to this dialog, even if the preference changes before OK.
@@ -1069,7 +1138,7 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
     } else {
         let other_path = s.other_path();
         let mut p = json!({});
-        if s.text_as_picked || (other_path.is_none() && !s.ai_preference) {
+        if s.chosen_text_as().is_some() || (other_path.is_none() && !s.ai_preference) {
             p["textAs"] = json!(s.text_as.id());
         } else if other_path.is_none() {
             // Keep the displayed default on both the synchronous and background paths.
@@ -1091,9 +1160,23 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
         }
         let (mut name, mut file, mut links) = (s.name.as_str(), Arc::clone(&s.file.bytes), s.links_on());
         if let Some(path) = other_path {
-            let Some(bytes) = io::read_other(app, path, &p)? else { return Ok(()) };
-            let format = pdf_format(path, &bytes).ok_or(NOT_A_PDF)?;
-            links = other_links(app, s, path, format, &bytes, &p)?;
+            // Linked pages make another document than the one a tab converted from the file holds, so with links
+            // set, that tab comes to the front only once the file is found to open without them, or not at all.
+            let mut asked = p.clone();
+            if s.link_pages == Some(true) {
+                asked["linkPages"] = json!(true);
+            }
+            let other = io::read_other(app, path, &asked).and_then(|bytes| {
+                let Some(bytes) = bytes else { return Ok(None) };
+                let format = pdf_format(path, &bytes).ok_or(NOT_A_PDF)?;
+                Ok(Some((check_other(app, s, path, format, &bytes, &p)?, bytes)))
+            });
+            let settled = matches!(&other, Ok(file) if file.as_ref().is_none_or(|(other, _)| other.links));
+            if asked != p && !settled && check_read(path).is_ok() && io::show_open(app, path, &p)? {
+                return Ok(());
+            }
+            let Some((other, bytes)) = other? else { return Ok(()) };
+            (links, keeps) = (other.links, keepable && other.plain_pdf);
             (name, file) = (path, bytes);
         }
         if links {
@@ -1173,7 +1256,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
     if let Some(held) = dialogs.with(|host| host.get_mut::<ImportPdfDialog>().and_then(ImportPdfDialog::take_ok)) {
         let mut s = held.clone();
-        let answer = judge(app, &mut s).map_err(Label::from);
+        let answer = held.ok_scope(app).run(|| judge(app, &mut s)).map_err(Label::from);
         dialogs.with(|host| {
             if let Some(dialog) = host.get_mut::<ImportPdfDialog>() {
                 // Keep the unlocked state only when there are pages to show, even if opening or placing failed.
@@ -1203,6 +1286,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     });
     let Some((revision, state)) = wanted else { return };
     let pixels_per_point = ctx.pixels_per_point();
+    let scope = state.shown_scope(app);
     if crate::opening::available() {
         let (sender, pending) = std::sync::mpsc::channel();
         dialogs.with(|host| {
@@ -1211,7 +1295,6 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
             }
         });
         let wake = ctx.clone();
-        let scope = vectorcraft_engine::file_access::ScopeHandle::capture();
         app.jobs().spawn(
             "vectorcraft-pdf-preview",
             Box::new(move || {
@@ -1221,7 +1304,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
             }),
         );
     } else {
-        let image = preview_image(&mut app.canvas.renderer, pixels_per_point, &state);
+        let image = scope.run(|| preview_image(&mut app.canvas.renderer, pixels_per_point, &state));
         dialogs.with(|host| {
             if let Some(dialog) = host.get_mut::<ImportPdfDialog>() {
                 dialog.set_preview(revision, image);
@@ -1253,6 +1336,23 @@ mod tests {
         let mut dialog = ImportPdfDialog::new(State { page_count: 1, ..Default::default() }, false);
         super::super::batch::refused(&mut dialog, &[("textAs", json!("outlines")), ("page", json!("two"))]);
         assert_eq!((dialog.s.text_as, dialog.s.text_as_picked), (TextAs::Text, false));
+    }
+
+    /// Links set in the dialog count for the file `path` was set to, also when the pages of the file the
+    /// dialog read can't be linked. Without a set value, the file opens as the dialog showed.
+    #[test]
+    fn links_set_for_another_file_do_not_depend_on_the_file_read() {
+        use vectorcraft_testkit::pdf::{PdfPage, pdf};
+        let app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        let bytes = Arc::new(pdf(&[PdfPage::new(100.0, 100.0, "0 g 0 0 10 10 re f")], None));
+        let links = |link_pages: Option<bool>, linkable: bool| {
+            let (path, read_path) = (Some("other.pdf".into()), Some("read.pdf".into()));
+            let s = State { path, read_path, link_pages, linkable, all_pages: true, ..Default::default() };
+            check_other(&app, &s, "other.pdf", "pdf", &bytes, &json!({})).unwrap()
+        };
+        for (link_pages, linkable, linked) in [(Some(true), false, true), (None, false, false), (None, true, true), (Some(false), true, false)] {
+            assert_eq!(links(link_pages, linkable), OtherFile { links: linked, plain_pdf: true }, "{link_pages:?}, first file linkable: {linkable}");
+        }
     }
 
     #[test]

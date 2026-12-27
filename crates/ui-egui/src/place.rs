@@ -24,6 +24,7 @@ use egui::{Response, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
 use vectorcraft_engine::cmd::fileio;
+use vectorcraft_engine::file_access::{self, ScopeHandle};
 
 use crate::dialogs::import_pdf::DialogFile;
 use crate::file_asks::Owner;
@@ -234,6 +235,16 @@ pub(crate) fn run_from_dialog(app: &mut VectorcraftApp, p: &Value, path: Option<
     let r = run_for_user(app, p).map(|_| ());
     app.placing.bytes_next = None;
     r
+}
+
+/// The scope [`place_file`] places in for the OK of the import options asked for with the params `p`: the
+/// caller's own, or, when it has no roots, the roots of the place cursor whose click asked ([`ASKED`]).
+pub(crate) fn asked_scope(app: &VectorcraftApp, p: &Value) -> ScopeHandle {
+    let token = p.get(ASKED).and_then(Value::as_u64);
+    match &app.place.asked {
+        Some((asked, roots)) if token == Some(*asked) && file_access::current().is_none() => file_access::confine(Some(roots), ScopeHandle::capture),
+        _ => ScopeHandle::capture(),
+    }
 }
 
 /// How [`place_file`] and [`queue_files`] read files: at once, or for the user, off the UI thread
@@ -1604,6 +1615,28 @@ pub fn control_bar_details(app: &mut VectorcraftApp, ui: &mut egui::Ui) -> bool 
 #[cfg(test)]
 mod source_identity_tests {
     use super::*;
+
+    /// The OK of import options that a click of the cursor asked for runs within the roots the cursor was loaded
+    /// in, unless its caller has roots; another place's OK runs as its caller does.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn asked_scope_keeps_the_cursors_roots() {
+        use file_access::{AutomationRoots, check_read, confine};
+        let dir = vectorcraft_testkit::TempDir::new("place-asked-scope");
+        for folder in ["cursor", "caller"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        let roots = |folder: &str| AutomationRoots::new(&[&dir.join(folder)], &[]).unwrap().unwrap();
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+        app.place.asked = Some((7, roots("cursor")));
+        // Whether the cursor's folder and the caller's folder may be read in the scope for `p`.
+        let reads =
+            |p: &Value| asked_scope(&app, p).run(|| ["cursor", "caller"].map(|folder| check_read(&dir.join(folder).to_string_lossy()).is_ok()));
+        assert_eq!(reads(&json!({ASKED: 7})), [true, false]);
+        assert_eq!(reads(&json!({ASKED: 8})), [true, true]);
+        assert_eq!(reads(&json!({})), [true, true]);
+        assert_eq!(confine(Some(&roots("caller")), || reads(&json!({ASKED: 7}))), [false, true]);
+    }
 
     #[test]
     fn same_named_pdf_sources_keep_independent_password_requirements() {
