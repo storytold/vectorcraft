@@ -209,7 +209,9 @@ private editing data. VectorCraft:
   instances written as their art, shapes with rounded live corners or strokes written as outlines or brush art,
   instances that scale their symbol or the part between its 9-slice guides more than 100 times, instances that stretch
   symbols painted with freeform gradients or turn them by other than quarter turns, and instances on the layers of a
-  large canvas are written as their art. Pattern fills in
+  large canvas are written as their art, with a warning that the artwork can look different when 9-slice guides
+  cut it after effects reshape it, on a large canvas or when the effects must be applied before placement,
+  such as when opacity mask artwork has effects of its own. Pattern fills in
   large-canvas symbol art are written as their tiles cut to the shape. On normal canvases, supported pattern
   fills in symbol definitions retain the shared pattern resource and their affine; VectorCraft declares that
   coordinate convention in its own dictionary entry, while unmarked foreign symbol patterns keep the reader's
@@ -221,7 +223,7 @@ private editing data. VectorCraft:
   are written in VectorCraft's own entries, which VectorCraft reads back and other apps leave out; writing the
   changes gives a warning, and writing the dynamic type alone does not. The changes name the symbol's parts by
   their place, so they are reproduced only where the editing copy keeps the symbol's parts as they are: fill and
-  stroke changes to type, which the copy holds as outlines, are not reproduced (opacity and blend changes are), and
+  stroke changes to type that the copy holds as outlines are not reproduced (opacity and blend changes are), and
   when the copy leaves out an earlier part, such as an empty path, a change applies to a different part or to none. When an instance's
   changes together take more than 1 MiB, none of them is written, without a warning. Paths, compound paths and groups with live effects keep them as art styles: the drawn look, the object
   itself and the style it names, for fills and strokes in solid colors and gradient fills of different gradients (a stroke
@@ -372,7 +374,9 @@ private editing data. VectorCraft:
   written as text count only the anchors of its frame or path, and the names of the objects in these copies don't
   count. In a copy of the art of a symbol, a brush or a pattern, the text and the names count as the rest of that art
   does. An object whose copies don't fit is written without them: a blend as its key objects, and repeated art once.
-  In a copy of a symbol's art, it is left out with that copy. Later objects keep the room that is left.
+  In a copy of a symbol's art, it is left out with that copy, but for type whose own Transform makes the copies in an
+  instance on the layers: that type keeps the Transform, its drawn look is written without the copies, with a warning,
+  and the rest of the instance's art stays. Later objects keep the room that is left.
   Each such object counts as the room it was tried with, and each path and type object left out of a copy of the art of
   a symbol, a brush or a pattern as its own anchors and bytes, at most the limit. Once these add up to twice the limit,
   no more copies are tried.
@@ -443,8 +447,12 @@ private editing data. VectorCraft:
   type with inline graphics or ruby, gradient-painted type in a symbol's definition or an envelope's contents, type painted with a pattern or a gradient in a pattern's tile, type painted
   with a pattern that isn't written as a pattern or a gradient that isn't
   written as a gradient (a freeform one, for example, or a radial one so narrow that the numbers written, to four decimals, don't keep its width), type with fills, strokes or effects of its own that
-  is in perspective, a blend, an opacity mask or a pattern's tile, that is threaded or in an instance's art in a graph, that has geometry
-  effects in an instance written as its symbol's art or effects, gradients or patterns in an envelope, or whose fills, strokes or effects an art style doesn't hold (gradients, patterns,
+  is in perspective, a blend, an opacity mask or a pattern's tile, that is threaded or in an instance's art in a graph, that is in the
+  definition of a symbol where another object has the type's id (objects of a symbol's or a pattern's opacity masks that share an id with each other have no art
+  style either: their geometry effects are applied, without a warning), that has
+  geometry effects and is a clipping path in a symbol's art, that is in the art of an instance in perspective, with
+  geometry effects other than Transforms that move it without copies, or with effects on a fill or stroke of its own, that has
+  effects, gradients or patterns in an envelope, or whose fills, strokes or effects an art style doesn't hold (gradients, patterns,
   brushes, dashes aligned to corners and Warps among them) or that has attributes the text document leaves out (underlines and a painted
   type path among them), every frame of a thread with such a frame, other patterns, other clipping objects and other live
   objects (placed documents included) are written as plain filled and stroked paths, and gradients without stops, with more
@@ -485,8 +493,9 @@ private editing data. VectorCraft:
   one with a brush on a stroke or one with dashes fitted to corners, it is written as outlines. A dynamic symbol's
   instance is written as its art when it changes the fill or stroke of a part written as several paths, of a part with a
   stroke written as its outline, of a part with a gradient written as a gradient mesh or as pieces of its stroke or of type with
-  a fill, stroke or effect on the type object itself, when it gives unstroked type a stroke that isn't 1 pt wide at the size the
-  symbol is written at, or when it changes anything of a part whose one shown fill or stroke has an opacity or a blending mode of
+  a fill, stroke or effect on the type object itself that the symbol's definition holds as outlines, when it changes the
+  fill or stroke of a part that live effects make other art of, such as type in a group with a Warp, when it gives
+  unstroked type a stroke that isn't 1 pt wide at the size the symbol is written at, or when it changes anything of a part whose one shown fill or stroke has an opacity or a blending mode of
   its own, anything in a clipping group whose clipping path's fills are paths of their own, or a clipping path whose
   strokes are paths of their own. A group with a Pathfinder effect is
   written as its drawn look when a path whose paint the effect uses is written as several paths, or has an opacity or a

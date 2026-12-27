@@ -14,7 +14,7 @@ use vectorcraft_color::swatch::{REGISTRATION, Swatch};
 use vectorcraft_color::{BlendMode, Color, GradientKind, Paint};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Document, FillLayer, Knockout, LayerColor, Node, NodeId, NodeKind, OpacityMask, PatternDef, StandIn, StrokeLayer,
-    TextWrap,
+    Symbol, TextWrap,
 };
 use vectorcraft_effects::{TileWork, TileWriter, stroke};
 use vectorcraft_eps_read::ai_editing::PATTERN_SPACE_KEY;
@@ -28,6 +28,7 @@ mod blends;
 mod brushes;
 mod copies;
 mod envelopes;
+mod expanded;
 mod folds;
 mod gradient_art;
 mod images;
@@ -51,6 +52,7 @@ pub(super) use copies::{
 };
 pub(super) use copies::{copied_anchor_limit, instance_ids};
 pub(super) use envelopes::ENVELOPES;
+pub(super) use expanded::{ExpandedType, type_back};
 #[cfg(test)]
 pub(super) use folds::FOLD_LIMIT;
 #[cfg(test)]
@@ -61,7 +63,9 @@ pub(super) use meshes::{MESH_RECORDS, MESHES, REGIONS_CUT};
 #[cfg(test)]
 pub(super) use on_path::ON_PATH;
 pub(super) use on_path::unbaked_on_path;
-pub(super) use styles::{LARGE_CANVAS_STYLES, StyledMap, applied_groups, style_links, styled_definitions, styled_objects};
+pub(super) use styles::{
+    LARGE_CANVAS_STYLES, StyledMap, UnbakedType, applied_groups, style_links, styled_definitions, styled_objects, unbaked_type,
+};
 #[cfg(test)]
 pub(super) use styles::{
     OUTLINES_READ, PANEL_DISTORTS, PANEL_EMPTY, PANEL_STYLES, REPARSE, STYLE_LINKS, TYPE_DISTORTS, TYPE_STYLES_TRIED, WARPED_IMAGES, same_appearance,
@@ -103,7 +107,7 @@ pub(super) const PATTERN_DETAIL: &str =
     "pattern fills whose tiles would take the editing data for other apps past 10,000,000 objects and points are written there as one color";
 pub(super) const PATTERN_TILES: &str = "pattern fills with more tiles than a fill places are written as one color in the editing data for other apps";
 pub(super) const PATTERN_NESTED: &str = "patterns nested more than 4 deep, or 8 deep in symbols, live objects and pattern tiles together, are written as one color in the editing data for other apps";
-pub(super) const TYPE: &str = "threaded type in opacity masks and pattern tiles and type there with attributes the editing data doesn't hold, type in the opacity masks of symbols' art, type in the pattern tiles and symbols of a large canvas, in patterns that an envelope distorts and in art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, point type of only white space, other type of only white space that has a painted frame or path, an underline, a strikethrough, a tab leader or a list marker, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), gradients of type past what the reader reads (67,108,864 bytes in all, each run's counted), gradient-painted type in a symbol's definition or an envelope's contents, type painted with a pattern or a gradient in a pattern's tile, type painted with a pattern that can't be written as a pattern or a gradient that can't be written as a gradient (a freeform or contour one, for example), type with inline graphics or ruby, and type with fills, strokes or effects of the object's own that is in perspective, a blend, an opacity mask or a pattern's tile, that is threaded or in an instance's art in a graph, that has geometry effects in an instance written as its symbol's art or effects, gradients or patterns in an envelope, or whose fills, strokes or effects an art style doesn't hold (gradients, patterns, brushes, dashes aligned to corners and Warps among them), or that has attributes the editing data leaves out (underlines and a painted type path among them), is written as its outlines in the editing data for other apps";
+pub(super) const TYPE: &str = "threaded type in opacity masks and pattern tiles and type there with attributes the editing data doesn't hold, type in the opacity masks of symbols' art, type in the pattern tiles and symbols of a large canvas, in patterns that an envelope distorts and in art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, point type of only white space, other type of only white space that has a painted frame or path, an underline, a strikethrough, a tab leader or a list marker, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), gradients of type past what the reader reads (67,108,864 bytes in all, each run's counted), gradient-painted type in a symbol's definition or an envelope's contents, type painted with a pattern or a gradient in a pattern's tile, type painted with a pattern that can't be written as a pattern or a gradient that can't be written as a gradient (a freeform or contour one, for example), type with inline graphics or ruby, and type with fills, strokes or effects of the object's own that is in perspective, a blend, an opacity mask or a pattern's tile, that is threaded or in an instance's art in a graph, that is in the art of an instance in perspective, with geometry effects other than Transforms that move it without copies, or with effects on a fill or stroke of its own, that is in the definition of a symbol where another object has the type's id, that has geometry effects and is a clipping path in a symbol's art, that has effects, gradients or patterns in an envelope, or whose fills, strokes or effects an art style doesn't hold (gradients, patterns, brushes, dashes aligned to corners and Warps among them), or that has attributes the editing data leaves out (underlines and a painted type path among them), is written as its outlines in the editing data for other apps";
 pub(super) const PATTERN_PLACEMENT: &str =
     "pattern fills and strokes whose placement cannot be read are written gray in the editing data for other apps";
 pub(super) const CLIPPING: &str = "clipping groups and clipping layers whose clipping object isn't a path, and the clipping groups inside them, are written as their art cut to that object in the editing data for other apps";
@@ -121,6 +125,8 @@ pub(super) const EFFECTS: &str = "live effects other than geometry effects are l
 pub(super) const HIDDEN_EFFECTS: &str = "hidden objects in a group, layer or compound shape with a Pathfinder operation are written without the effects that change its shape or place, and those other than plain paths are left out of symbols and patterns, in the editing data for other apps";
 pub(super) const SWATCHES: &str = "freeform gradient swatches, gradient swatches of more than 256 stops, and pattern swatches whose patterns the data can't define, are left out of the editing data for other apps";
 pub(super) const SYMBOL_LIMIT: &str = "symbol instances past 16,000,000 objects of symbol art in all are left out of the editing data for other apps";
+pub(super) const SYMBOL_SLICE_EFFECTS: &str =
+    "symbol artwork can look different in the editing data for other apps when 9-slice guides cut it after effects are applied";
 pub(super) const OBJECT_LIMIT: &str = "art past 4,000,000 objects in all, copies of symbol, brush and pattern art and those made by Transform effects, repeats and blends past 4,000,000 anchor points and bytes of text in all, and the names of the objects in copies of symbol, brush and pattern art past 4,000,000 bytes in all are left out of the editing data for other apps";
 /// The warnings of the limits a save has in all, which art is left out for.
 pub(super) const SAVE_LIMITS: [&str; 3] = [OBJECT_LIMIT, images::IMAGE_DATA, SYMBOL_LIMIT];
@@ -613,6 +619,8 @@ pub(super) struct Writer<'a> {
     /// The document symbols are defined from: on a large canvas, the document at its own size
     /// (symbols' art is in its own space, which the canvas's scale doesn't change).
     pub(super) symbol_doc: &'a Document,
+    /// The document before baking, whose symbols' art the canvas places ([`Self::placing_doc`]).
+    pub(super) live: &'a Document,
     /// The art of a symbol of the document holds type ([`Self::define_mask_symbols`]).
     typed_symbols: bool,
     /// What the art of each symbol that is an inline graphic places ([`Self::define_placed_symbols`]).
@@ -680,6 +688,30 @@ pub(super) struct Writer<'a> {
     /// a definition's art with its own as [`Self::styled`].
     pub(super) symbol_styled: BTreeMap<String, styles::StyledMap>,
     pub(super) pattern_styled: BTreeMap<String, styles::StyledMap>,
+    /// The type in each symbol's art that baking changed, as it was before, by the symbol's name
+    /// ([`styles::unbaked_type`]).
+    pub(super) unbaked_type: BTreeMap<String, styles::UnbakedType>,
+    /// The type in the art that baking made of instances on the layers that may be written with an art
+    /// style, as it was before baking, by the instance's id ([`expanded::type_back`]).
+    pub(super) expanded_type: expanded::ExpandedType,
+    /// The art of the symbols in [`Self::unbaked_type`] with that type, and how many objects baking made
+    /// of it ([`Self::unbaked_art`]). It is kept because [`Self::symbol_omissions`] names its groups by
+    /// their address.
+    unbaked_symbols: HashMap<String, (Arc<Node>, u64)>,
+    /// The type written with an art style so far in the definition being written
+    /// ([`Self::note_definition_type`]), and that of each definition by its symbol's name.
+    definition_type: HashSet<NodeId>,
+    symbol_type: HashMap<String, HashSet<NodeId>>,
+    /// The type of symbols' art whose Transforms' copies didn't fit in an instance's art, by its id in
+    /// the symbol ([`Self::baked_type`]).
+    uncopied_type: HashSet<NodeId>,
+    /// The document that [`Self::scratch_doc`] makes.
+    scratch: Option<Document>,
+    /// The symbols of the live document and its placed files before baking, collected once per writer.
+    /// Swapped into the scratch document while baking placed art.
+    live_symbols: Option<Vec<Symbol>>,
+    /// Names of symbols whose art grew past the symbol budget when baked where an instance placed it.
+    over_budget_baked_symbols: HashSet<String>,
     /// The groups whose pieces may be written with a style of the effects beside their Pathfinder effects
     /// ([`styles::applied_groups`]).
     pub(super) applied_groups: HashSet<NodeId>,
@@ -904,6 +936,7 @@ impl<'a> Writer<'a> {
             symbol_nodes: 0,
             symbols_live: true,
             symbol_doc: doc,
+            live: doc,
             typed_symbols: doc.symbols.iter().any(|s| holds_text(&s.art)),
             inline_symbols: HashMap::new(),
             resource_symbols: None,
@@ -928,6 +961,15 @@ impl<'a> Writer<'a> {
             instance_entries: None,
             styled: HashMap::new(),
             symbol_styled: BTreeMap::new(),
+            unbaked_type: BTreeMap::new(),
+            expanded_type: HashMap::new(),
+            unbaked_symbols: HashMap::new(),
+            definition_type: HashSet::new(),
+            symbol_type: HashMap::new(),
+            uncopied_type: HashSet::new(),
+            scratch: None,
+            live_symbols: None,
+            over_budget_baked_symbols: HashSet::new(),
             pattern_styled: BTreeMap::new(),
             applied_groups: HashSet::new(),
             styles: styles::Styles::new(doc),
@@ -1748,8 +1790,8 @@ impl<'a> Writer<'a> {
     /// One object ([`Self::object`]). An object that baking made of a symbol instance is a copy of the
     /// symbol's art ([`Self::copied`]) with the instance's own name and opacity mask, which are no
     /// part of the copy. When the art is left out, they stay on an empty group, as an instance's that
-    /// is written as its art do. On the layers, type in the copy that baking left as it is keeps its art
-    /// styles ([`styles::styled_copies`]).
+    /// is written as its art do. On the layers, type in the copy keeps its art styles: the type put back
+    /// there ([`expanded::type_back`]), and that which baking left as it is ([`styles::styled_copies`]).
     fn node(&mut self, n: &Node) {
         let knocks_out = self.knocks_out;
         self.knocks_out = n.knockout.resolve(knocks_out);
@@ -1774,7 +1816,13 @@ impl<'a> Writer<'a> {
                 self.styled.extend(entry.map(|e| (n.id, e)));
             }
         } else {
-            let mut lent = if self.on_live_layers() { styles::styled_copies(&[Arc::new(n.clone())]) } else { HashMap::new() };
+            let mut lent = if !self.on_live_layers() {
+                HashMap::new()
+            } else if let Some(put_back) = self.expanded_type.get(&n.id) {
+                put_back.clone()
+            } else {
+                styles::styled_copies(&[Arc::new(n.clone())])
+            };
             // An instance with a style of its own is written with that first ([`Self::with_style`]).
             lent.retain(|id, _| *id != n.id || !self.styled.contains_key(id));
             let lent = self.lend_styles(lent);
@@ -1782,6 +1830,18 @@ impl<'a> Writer<'a> {
             self.styles_back(lent);
         }
         self.copied = around;
+    }
+
+    /// The document that tells how the canvas places the art of symbol `symbol`: the one before baking
+    /// ([`Self::live`]), or the one being written for a symbol that it doesn't have.
+    fn placing_doc(&self, symbol: &str) -> &'a Document {
+        if self.live.symbols.iter().any(|s| s.name == symbol) {
+            self.live
+        } else if self.places_at_full_size(symbol) {
+            self.symbol_doc
+        } else {
+            self.doc
+        }
     }
 
     /// One object: its state before it, its transparency, and its name and opacity mask after it,
@@ -1874,7 +1934,7 @@ impl<'a> Writer<'a> {
                 // The canvas places an instance inside a symbol's art where the outer instance puts
                 // it (9-slice guides, stains and patterns included), and this art doesn't move with it.
                 self.wrote_fixed |= self.in_symbol;
-                let (doc, xf, full) = self.symbol_placement(symbol, *xf);
+                let (doc, xf, _) = self.symbol_placement(symbol, *xf);
                 if doc.symbols.iter().any(|s| &s.name == symbol) {
                     self.warn(symbols::SYMBOL_ART);
                 } else {
@@ -1888,43 +1948,7 @@ impl<'a> Writer<'a> {
                 {
                     #[cfg(test)]
                     INSTANCES_PLACED.with(|c| c.set(c.get() + 1));
-                    // Stained by the instance's fill, as the canvas draws it.
-                    let stained = vectorcraft_brush::instance_art(&sym.art, n);
-                    // Through the symbol's 9-slice guides when it has them, as the canvas draws it;
-                    // placing through them needs room for the most objects it can make, and the
-                    // objects it makes count.
-                    let map = doc.symbol_slice_map(symbol, xf);
-                    // Art placed at the document's own size is looked through with its opacity masks
-                    // ([`Self::node_on_canvas`]), which count then too.
-                    let masks = map.is_some() || full;
-                    let count = |art: &Node| if masks { art.count_with_masks() } else { art.count() } as u64;
-                    let most = map.map_or_else(|| count(&stained), |m| m.most_placed(&stained, doc));
-                    let placed = vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, most, || {
-                        let art = match map {
-                            Some(m) => m.place(&stained, doc),
-                            None => {
-                                let mut a = stained.clone();
-                                a.transform(xf, false);
-                                a
-                            }
-                        };
-                        let objects = count(&art);
-                        (art, objects)
-                    });
-                    if let Some(mut art) = placed {
-                        art.visible = true;
-                        art.locked = false;
-                        art.name = None;
-                        let on_layers = self.on_live_layers();
-                        self.nest += 1;
-                        self.drawn += 1;
-                        self.placed_symbol_art(art, full, on_layers);
-                        self.drawn -= 1;
-                        self.nest -= 1;
-                    } else {
-                        self.symbols_left_out += 1;
-                        self.warn(SYMBOL_LIMIT);
-                    }
+                    self.expanded_instance(n, symbol, xf, &sym.art);
                 }
                 self.wrap_moved = moved;
                 self.end_group("U", xy);
@@ -1998,16 +2022,16 @@ impl<'a> Writer<'a> {
     }
 
     /// Write `art`, a symbol's art placed for an instance or an inline graphic, where
-    /// [`Self::symbol_placement`] (`full`: true with it) puts it. `on_layers`: as
-    /// [`Self::instance_art`] takes it. True when this copy of the art was written whole
+    /// [`Self::symbol_placement`] (`full`: true with it) puts it. `lent` and `on_layers`: as
+    /// [`Self::instance_art`] takes them. True when this copy of the art was written whole
     /// ([`Self::copy_whole`]).
-    fn placed_symbol_art(&mut self, art: Node, full: bool, on_layers: bool) -> bool {
+    fn placed_symbol_art(&mut self, art: Arc<Node>, lent: StyledMap, full: bool, on_layers: bool) -> bool {
         self.copied += 1;
         let copy = self.copy_start();
         if full {
-            self.node_on_canvas(Arc::new(art));
+            self.node_on_canvas(art);
         } else {
-            self.instance_art(art, on_layers);
+            self.instance_art(&art, lent, on_layers);
         }
         let kept = self.copy_whole(copy);
         self.copied -= 1;
@@ -3500,7 +3524,7 @@ impl<'a> Writer<'a> {
                 (art_node.visible, art_node.locked, art_node.name) = (true, false, None);
                 self.nest += 1;
                 self.drawn += 1;
-                let kept = self.placed_symbol_art(art_node, full, false);
+                let kept = self.placed_symbol_art(Arc::new(art_node), StyledMap::new(), full, false);
                 self.drawn -= 1;
                 self.nest -= 1;
                 if !kept && self.copied > 0 {

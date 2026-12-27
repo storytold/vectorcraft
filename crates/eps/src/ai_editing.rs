@@ -587,10 +587,12 @@ fn export_held_inner(
     let applied_groups = writer::applied_groups(doc, scale == 1.0);
     let mut styled = writer::styled_objects(doc);
     let (mut symbol_styled, mut pattern_styled) = writer::styled_definitions(doc);
+    let mut unbaked_type = writer::unbaked_type(doc);
     let definition_styles = !symbol_styled.is_empty() || !pattern_styled.is_empty();
     if scale != 1.0 {
         symbol_styled.clear();
         pattern_styled.clear();
+        unbaked_type.clear();
     }
     let own_styles = doc.graphic_styles != Document::new(1.0, 1.0).graphic_styles;
     // The blends baking leaves as they are, which may be written live.
@@ -603,10 +605,18 @@ fn export_held_inner(
     // Live geometry effects as their result, as the PDF part draws them, in the masks of the objects
     // with art styles too. The copies they make have the room that the writer has for copies.
     let ((mask_images, mut baked), copies) = vectorcraft_effects::with_copied_anchor_limit(writer::copied_anchor_limit(), || {
-        let kept = std::iter::once(&mut styled).chain(symbol_styled.values_mut()).chain(pattern_styled.values_mut());
-        (bake_styled_masks(doc, kept), baked(doc))
+        let in_symbols = symbol_styled.values_mut().flat_map(HashMap::values_mut);
+        let in_symbols = in_symbols.chain(unbaked_type.values_mut().flat_map(writer::UnbakedType::values_mut));
+        let in_patterns = pattern_styled.values_mut().flat_map(HashMap::values_mut);
+        (bake_styled_masks(doc, styled.values_mut().chain(in_symbols).chain(in_patterns)), baked(doc))
     });
     let expanded = baked.as_ref().map(|baked| ExpandedLive::of(doc, baked)).unwrap_or_default();
+    // The type in the art baking made of the instances on the layers. A large canvas has them as their
+    // outlines.
+    let mut expanded_type = match &mut baked {
+        Some(baked) if scale == 1.0 => writer::type_back(doc, baked, copies),
+        _ => writer::ExpandedType::new(),
+    };
     if !mask_images.is_empty() {
         baked.get_or_insert_with(|| doc.clone()).images.extend(mask_images);
     }
@@ -614,17 +624,21 @@ fn export_held_inner(
     let mut unbaked = Cow::Borrowed(doc);
     if let Some((_, copies)) = &apart {
         use read_symbols::Tree;
-        let on_layers = styled.values_mut().map(|n| (Tree::Layers, n));
+        let put_back = expanded_type.values_mut().flat_map(HashMap::values_mut);
+        let on_layers = styled.values_mut().chain(put_back).map(|n| (Tree::Layers, n));
         let in_symbols = symbol_styled.iter_mut().flat_map(|(name, m)| m.values_mut().map(move |n| (Tree::Symbol(name), n)));
+        let unbaked_in_symbols = unbaked_type.iter_mut().flat_map(|(name, m)| m.values_mut().map(move |n| (Tree::Symbol(name), n)));
         let in_patterns = pattern_styled.iter_mut().flat_map(|(name, m)| m.values_mut().map(move |n| (Tree::Pattern(name), n)));
-        let kept = on_layers.chain(in_symbols).chain(in_patterns);
+        let kept = on_layers.chain(in_symbols).chain(unbaked_in_symbols).chain(in_patterns);
         let left_out = read_symbols::join(baked.get_or_insert_with(|| doc.clone()), &drawn, copies, kept);
         symbol_styled.retain(|name, _| !left_out.contains(name));
+        unbaked_type.retain(|name, _| !left_out.contains(name));
         unbaked.to_mut().symbols.retain(|s| !left_out.contains(&s.name));
     }
     let links = writer::style_links(&unbaked);
     // The meshes the document holds, before baking copies them.
     let own_meshes = writer::own_meshes(&unbaked);
+    let live = doc;
     let doc = baked.as_ref().unwrap_or(doc);
     let reduced = (scale != 1.0).then(|| {
         let mut d = doc.clone();
@@ -688,6 +702,7 @@ fn export_held_inner(
     w.instances = instances;
     w.take_baked_copies(copies);
     w.symbol_doc = symbol_doc;
+    w.live = live;
     w.symbol_grids = crate::symbol_guides::grids(symbol_doc, &symbol_cuts, &|n| writer::outlined_stroke(n, o.version));
     w.texts.set_para_styles(doc, scale);
     if w.texts.loses_para_styles() {
@@ -701,6 +716,7 @@ fn export_held_inner(
     w.applied_groups = applied_groups;
     w.styled = styled.clone();
     (w.symbol_styled, w.pattern_styled) = (symbol_styled, pattern_styled);
+    (w.unbaked_type, w.expanded_type) = (unbaked_type, expanded_type);
     w.distorted_patterns = writer::distorted_patterns(doc);
     w.panel_styles(own_styles, &refused.names, &refused.past);
     if scale != 1.0 && definition_styles {
@@ -1373,6 +1389,28 @@ impl ExpandedLive {
     }
 }
 
+/// Bakes `n` as in [`bake_keeping_hidden`]. The document holds `n` as its sole layer while it is baked.
+/// `rounds` is the maximum number of additional rounds for baking hidden members left out by Pathfinder.
+fn bake_art_keeping_hidden(doc: &mut Document, n: &Arc<Node>, rounds: u32) -> Option<Arc<Node>> {
+    let layers = std::mem::replace(&mut doc.layers, vec![n.clone()]);
+    let baked = vectorcraft_effects::bake_art(doc, n);
+    doc.layers = layers;
+    let baked = baked?;
+    let mut lost = vec![];
+    let mut held = HashMap::new();
+    hidden_members(n, doc, None, &mut lost, &mut held);
+    if rounds > 0 && !lost.is_empty() {
+        let group = Arc::new(Node::group(NodeId(0), lost.clone()));
+        if let Some(baked) = bake_art_keeping_hidden(doc, &group, rounds - 1)
+            && let Some(children) = baked.children()
+            && children.len() == lost.len()
+        {
+            lost.clone_from(children);
+        }
+    }
+    Some(with_hidden_members(&baked, &mut held, &lost).unwrap_or_else(|| Arc::new(baked)))
+}
+
 /// [`baked_whole`] for the layers, symbols and patterns, leaving opacity masks' art as it is.
 fn baked_art(doc: &Document) -> Option<Document> {
     let baked = bake_keeping_hidden(doc, &[], writer::MAX_NEST);
@@ -1473,7 +1511,7 @@ fn baked_masks(doc: &Document, definitions: bool) -> Option<Document> {
 /// style holds them. Returns the images that color adjustments make for the masks and `doc` doesn't
 /// hold, by key: a group's Pathfinder effect removes its members' masks from the baked document,
 /// which then lacks their images.
-fn bake_styled_masks<'a>(doc: &Document, styled: impl Iterator<Item = &'a mut writer::StyledMap>) -> BTreeMap<String, vectorcraft_doc::ImageBlob> {
+fn bake_styled_masks<'a>(doc: &Document, styled: impl Iterator<Item = &'a mut Arc<Node>>) -> BTreeMap<String, vectorcraft_doc::ImageBlob> {
     /// Adds to `out` the masks of `n` and of its members, each on an empty group in the place of
     /// its object. `seen` holds the objects looked at, and `arts` the masks' art: a group's member
     /// can be in `styled` itself too, and so can a mask's art.
@@ -1504,7 +1542,7 @@ fn bake_styled_masks<'a>(doc: &Document, styled: impl Iterator<Item = &'a mut wr
         known.insert(Arc::as_ptr(n), new.clone());
         new
     }
-    let mut objects: Vec<&mut Arc<Node>> = styled.flat_map(|m| m.values_mut()).collect();
+    let mut objects: Vec<&mut Arc<Node>> = styled.collect();
     // The order of the ids, as a map's own order changes from one save to the next. The sort is
     // stable: objects with one id, in the art of several definitions, keep the order of `styled`.
     objects.sort_by_key(|n| n.id.0);
