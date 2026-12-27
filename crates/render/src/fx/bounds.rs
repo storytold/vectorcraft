@@ -2009,6 +2009,40 @@ fn halftone_cull_bounds(symbols: &SymbolBoxes, n: &Node, drawn: bool, held: impl
     craft_geom::union_opt(b, inverted)
 }
 
+/// [`cull_bounds_in`] of `n`, a group or layer with an appearance of its own: its evaluated art, and as
+/// far as its raster effects reach past that.
+fn container_cull_bounds(
+    symbols: &SymbolBoxes,
+    n: &Node,
+    after_reshape: bool,
+    brush: bool,
+    painted_results: bool,
+    work: &OutputWork,
+) -> Option<Rect> {
+    // Source IDs identify nested operations after geometry has removed their effects.
+    // Viewport measurements keep their unpainted result geometry.
+    let mut art = effects::measuring_three_d_members(|| effects::evaluate_container(Some(symbols.document()), n));
+    if painted_results && let Some(art) = art.as_mut() {
+        crate::bounds::retain_painted_results(symbols.document(), n, art);
+    }
+    let art = art.as_ref().unwrap_or(n);
+    let painted_results = painted_results && !crate::bounds::needs_result_source(art);
+    let filter_results = painted_results && effects::has_pathfinder(n);
+    let b = if art.clips() {
+        match letters_clip_bounds(symbols, art, after_reshape, painted_results, work) {
+            Some(b) => b,
+            None => art.visual_bounds_with(symbols).map(|b| with_clip_region(symbols, art, b, work.drawn)),
+        }
+    } else {
+        art.children()?
+            .iter()
+            .filter(|c| !filter_results || crate::bounds::result_piece_paints(c))
+            .fold(None, |acc, c| craft_geom::union_opt(acc, member_cull_bounds(symbols, c, after_reshape, brush, painted_results, work)))
+    }?;
+    let o = outset(symbols, &effects::raster_effects_of(&effects::drawn_outer_effects(n, art), n.id.0), b);
+    Some(b.inflate(o, o))
+}
+
 /// [`cull_bounds_in`] of `n`, measured as its visibility asks.
 fn measured_cull_bounds_in(
     symbols: &SymbolBoxes,
@@ -2066,30 +2100,7 @@ fn measured_cull_bounds_in(
             bounds.map(|b| with_reach_around(symbols, around, n.id, b))
         }
         // The evaluated art (its fills, strokes and geometry effects) and the raster effects' reach.
-        _ if effects::has_container_appearance(n) => {
-            // Source IDs identify nested operations after geometry has removed their effects.
-            // Viewport measurements keep their unpainted result geometry.
-            let mut art = effects::measuring_three_d_members(|| effects::evaluate_container(Some(symbols.document()), n));
-            if painted_results && let Some(art) = art.as_mut() {
-                crate::bounds::retain_painted_results(symbols.document(), n, art);
-            }
-            let art = art.as_ref().unwrap_or(n);
-            let painted_results = painted_results && !crate::bounds::needs_result_source(art);
-            let filter_results = painted_results && effects::has_pathfinder(n);
-            let b = if art.clips() {
-                match letters_clip_bounds(symbols, art, after_reshape, painted_results, work) {
-                    Some(b) => b,
-                    None => art.visual_bounds_with(symbols).map(|b| with_clip_region(symbols, art, b, work.drawn)),
-                }
-            } else {
-                art.children()?
-                    .iter()
-                    .filter(|c| !filter_results || crate::bounds::result_piece_paints(c))
-                    .fold(None, |acc, c| craft_geom::union_opt(acc, member_cull_bounds(symbols, c, after_reshape, brush, painted_results, work)))
-            }?;
-            let o = outset(symbols, &effects::raster_effects_of(&effects::drawn_outer_effects(n, art), n.id.0), b);
-            Some(b.inflate(o, o))
-        }
+        _ if effects::has_container_appearance(n) => container_cull_bounds(symbols, n, after_reshape, brush, painted_results, work),
         NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
             // Culling keeps the source art of a Shaper group, which paints nothing.
             let members = children
