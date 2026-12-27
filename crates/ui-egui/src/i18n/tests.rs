@@ -1536,7 +1536,8 @@ fn literal_spans(code: &str) -> Vec<(usize, usize)> {
 }
 
 /// For translators, `cargo test -p vectorcraft-ui-egui dump_source_strings -- --ignored` writes every
-/// English interface string to `VECTORCRAFT_I18N_DUMP=<file>`, and every status and error message as a
+/// English interface string to `VECTORCRAFT_I18N_DUMP=<file>`, with the forms given to [`trn`] as their `@plural` row
+/// `one|other`, and every status and error message as a
 /// catalog template that [`untranslated_report`] checks to `VECTORCRAFT_I18N_DUMP_MESSAGES=<file>`,
 /// one per line.
 #[test]
@@ -1551,7 +1552,7 @@ fn dump_source_strings() {
         all.extend(crate::panels::history::SUBJECT_TEMPLATES.map(String::from));
         let (one, other) = crate::panels::history::SUBJECT_PLURAL;
         all.extend([one.to_string(), other.to_string()]);
-        all.extend(plural_literals().iter().flat_map(|key| key.split('|')).map(String::from));
+        all.extend(plural_literals());
         all.extend(runtime_choice_names());
         all.extend(TEXT_ITEM_LOSSES.map(String::from));
         let text: String = all.iter().map(|s| format!("{}\n", s.replace('\\', "\\\\").replace('\n', "\\n").replace('\t', "\\t"))).collect();
