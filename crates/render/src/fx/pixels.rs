@@ -18,6 +18,8 @@ use super::{
 };
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback, without_lobe_fallback};
 use crate::pattern::with_nesting;
+use crate::thin::Outline;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::OnceLock;
 use vello_cpu::Pixmap;
@@ -1675,6 +1677,7 @@ impl Renderer {
         // The silhouette Feather and Create Clipping Mask clip to: the content's, or after a Rasterize
         // on white without a clipping mask, its image.
         let mut image_outline: Option<BezPath> = None;
+        let own_pixels = matches!(grid, SourceGrid::Image(..) | SourceGrid::Composed);
         for (i, fx) in chain.iter().enumerate() {
             let before = bounds;
             bounds = fx.spread(before, space.line);
@@ -1690,8 +1693,9 @@ impl Renderer {
                 RasterFx::Feather { radius } => {
                     let art = art.as_ref().filter(|_| image_outline.is_none());
                     effects::pixel::gaussian_rgba(pm.data_as_u8_slice_mut(), wz, hz, radius / 2.0 / space.px);
-                    if let Some((g, rule)) = outline {
-                        self.feather_pixels(pm, frame, (g, rule), art, radius / space.px);
+                    if let Some(outline) = outline {
+                        let (g, rule) = self.cut_outline(frame, own_pixels, outline);
+                        self.feather_pixels(pm, frame, (&g, rule), art, radius / space.px);
                     }
                 }
                 RasterFx::Pixel(p) => p.apply(pm.data_as_u8_slice_mut(), wz, hz, space),
@@ -1712,8 +1716,9 @@ impl Renderer {
                     if bitmap {
                         coverage.bitmap_step(pm.data_as_u8_slice_mut(), native, r.cell(space.line) >= space.px);
                     }
-                    if let Some((g, rule)) = outline.filter(|_| r.clipping_mask) {
-                        self.clip_pixels(pm, frame, g, rule);
+                    if let Some(outline) = outline.filter(|_| r.clipping_mask) {
+                        let (g, rule) = self.cut_outline(frame, own_pixels, outline);
+                        self.clip_pixels(pm, frame, &g, rule);
                     }
                     if r.white && !r.clipping_mask {
                         image_outline = Some(bounds.to_path(0.1));
@@ -1938,6 +1943,13 @@ impl Renderer {
         true
     }
 
+    /// The outline that an effect cuts art in `frame` to, from the art's own outline `g` filled by `rule`: the
+    /// one the frame draws. An image that Rasterize made on pixels of its own (`own_pixels`) shows its thin
+    /// shapes no thicker, so it is cut to their own edges.
+    fn cut_outline<'p>(&self, frame: &Frame, own_pixels: bool, (g, rule): (&'p BezPath, FillRule)) -> (Cow<'p, BezPath>, FillRule) {
+        if own_pixels { (Cow::Borrowed(g), rule) } else { self.shown_under(frame.view, frame, Cow::Borrowed(g), Outline::Fill(rule)) }
+    }
+
     /// The silhouette of `g` filled by `rule` as `frame` draws it, on a grid the size of `pm`.
     fn silhouette(&mut self, pm: &vello_cpu::Pixmap, frame: &Frame, g: &BezPath, rule: FillRule) -> vello_cpu::Pixmap {
         let mut m = frame.offscreen_context(pm.width(), pm.height());
@@ -1951,7 +1963,8 @@ impl Renderer {
         mask
     }
 
-    /// Keep `pm`'s pixels only inside `g` filled by `rule` as `frame` draws it (Feather's clip).
+    /// Keep `pm`'s pixels only inside `g` filled by `rule` as `frame` draws it (the clipping mask of
+    /// Rasterize).
     fn clip_pixels(&mut self, pm: &mut vello_cpu::Pixmap, frame: &Frame, g: &BezPath, rule: FillRule) {
         let mask = self.silhouette(pm, frame, g, rule);
         scale_pixels(pm, mask.data().iter().map(|c| c.a));

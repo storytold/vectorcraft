@@ -121,6 +121,19 @@ fn an_outside_stroke_and_an_inner_glow_follow_a_thin_fill() {
     }
 }
 
+/// Feather fades a thin fill and a thin stroke from the edges they are drawn with.
+#[test]
+fn a_feathered_thin_line_shows() {
+    let opts = RenderOptions { supersample_by: Some(2), ..smooth() };
+    let sliver = shapes::rectangle(Rect::new(20.0, 49.9, 80.0, 50.1));
+    let lines = [("fill", sliver,Appearance::basic(black(), Paint::None, 0.0)), ("stroke", across(), Appearance::basic(Paint::None, black(), 0.2))];
+    for (what, path, mut look) in lines {
+        look.effects.push(Effect { id: "stylize.feather".into(), params: serde_json::json!({ "radius": 0.5 }), visible: true });
+        let (least, most) = range(&exported(path, look, &opts));
+        assert!(least > 0.0 && most < 1.0, "{what}: between {least} and {most} of a pixel in a column");
+    }
+}
+
 /// A dot far smaller than a pixel shows in the corner between four of them.
 #[test]
 fn a_tiny_dot_shows_between_pixels() {

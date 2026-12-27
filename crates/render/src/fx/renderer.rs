@@ -28,7 +28,7 @@ use super::raster::{
 use super::work::{MAX_REPEAT_LEVELS, ShortShadow};
 use super::{
     Affine, Arc, BezPath, FillRule, Frame, GeomContext, Node, NodeKind, RasterFx, Rect, RenderContext, Renderer, Shape, SymbolBoxes, Vec2,
-    blend_mode, effects, peniko,
+    blend_mode, effects, fill_rule, peniko,
 };
 
 #[cfg(test)]
@@ -2419,7 +2419,8 @@ impl Renderer {
             ctx.push_layer(None, Some(blend_mode(*mode)), Some(*opacity), None, None);
             ctx.set_transform(f.view);
             // The pixels that the fill paints.
-            let clip = self.shown(ctx, f, Cow::Borrowed(g), Outline::Fill(rule));
+            let (clip, clip_rule) = self.shown_under(f.view, f, Cow::Borrowed(g), Outline::Fill(rule));
+            ctx.set_fill_rule(fill_rule(clip_rule));
             ctx.push_clip_layer(&clip);
             let before = content.loose.then(|| self.draw_work());
             // The area that the source of the glow is culled to, which can differ from the frame's.
@@ -2432,6 +2433,11 @@ impl Renderer {
                 c.set_transform(fr.view);
                 c.push_layer(None, None, None, None, Some(filter));
                 c.set_paint(peniko::Color::BLACK);
+                if !pixels && fr.px > f.px && r.widens(fr) {
+                    // The outline is as thick as the clip, which can be less than a pixel of the coarser
+                    // source: smooth edges keep how much of such a pixel it covers.
+                    c.set_aliasing_threshold(None);
+                }
                 if pixels {
                     if !*center {
                         // Everything around the visible pixels, so the glow bleeds in from their edges.
@@ -2447,24 +2453,23 @@ impl Renderer {
                         c.pop_layer();
                     }
                 } else if *center {
-                    r.fill_shown(c, fr, Cow::Borrowed(g), Outline::Fill(rule));
+                    c.set_fill_rule(fill_rule(clip_rule));
+                    c.fill_path(&clip);
                 } else {
                     // Everything outside the shape, so the glow bleeds in from the edges.
-                    let shape = Cow::Borrowed(g);
-                    let (g, rule) = if r.widens(fr) { crate::thin::shown(fr.view, shape, Outline::Fill(rule)) } else { (shape, rule) };
                     let pad = blur * 2.0 + 4.0 * fr.own_px();
-                    let around = g.bounding_box().inflate(pad, pad);
-                    let subpaths = g.elements().iter().filter(|e| matches!(e, craft_geom::PathEl::MoveTo(_))).count();
-                    if rule == FillRule::NonZero && subpaths > 1 {
+                    let around = clip.bounding_box().inflate(pad, pad);
+                    let subpaths = clip.elements().iter().filter(|e| matches!(e, craft_geom::PathEl::MoveTo(_))).count();
+                    if clip_rule == FillRule::NonZero && subpaths > 1 {
                         // Subpaths that overlap, as the places of an image can, are cut out as one.
                         c.fill_rect(&around);
                         c.push_layer(None, Some(peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::DestOut)), None, None, None);
                         c.set_fill_rule(peniko::Fill::NonZero);
-                        c.fill_path(&g);
+                        c.fill_path(&clip);
                         c.pop_layer();
                     } else {
                         let mut inv = around.to_path(0.1);
-                        inv.extend(g.iter());
+                        inv.extend(clip.iter());
                         c.set_fill_rule(peniko::Fill::EvenOdd);
                         c.fill_path(&inv);
                     }

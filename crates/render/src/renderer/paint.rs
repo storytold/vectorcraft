@@ -60,9 +60,14 @@ impl Renderer {
 
     /// `path` as it is filled with the transform of `ctx` ([`Self::widens`]). Sets the rule that fills it.
     pub(crate) fn shown<'p>(&self, ctx: &mut RenderContext, f: &Frame, path: Cow<'p, BezPath>, outline: Outline) -> Cow<'p, BezPath> {
-        let (path, rule) = if self.widens(f) { crate::thin::shown(*ctx.transform(), path, outline) } else { (path, outline.rule()) };
+        let (path, rule) = self.shown_under(*ctx.transform(), f, path, outline);
         ctx.set_fill_rule(fill_rule(rule));
         path
+    }
+
+    /// `path` as frame `f` fills it under the transform `view` ([`Self::widens`]), and the rule that fills it.
+    pub(crate) fn shown_under<'p>(&self, view: Affine, f: &Frame, path: Cow<'p, BezPath>, outline: Outline) -> (Cow<'p, BezPath>, FillRule) {
+        if self.widens(f) { crate::thin::shown(view, path, outline) } else { (path, outline.rule()) }
     }
 
     /// Fill `path` with the paint of `ctx`, as [`Self::shown`].

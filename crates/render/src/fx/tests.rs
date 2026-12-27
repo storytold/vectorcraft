@@ -1775,6 +1775,50 @@ fn feather_fades_to_nothing_at_the_outline_on_a_coarse_grid() {
     assert!(row.windows(2).all(|w| w[1] <= w[0]), "it darkens all the way in: {row:?}");
 }
 
+/// In a supersampled export, the inner glow of a fill thinner than a pixel starts from the outline that
+/// clips it, also when it is drawn on a coarser grid: the fill is no wider there, so a glow from the
+/// center is no darker and one from the edge no lighter.
+#[test]
+fn the_inner_glow_of_a_thin_fill_is_cast_by_no_wider_a_shape_on_a_coarse_grid() {
+    use super::raster::FILTER_PIXEL_BUDGET;
+    let opts = RenderOptions { background: Some([255; 4]), precise: true, supersample: true, supersample_by: Some(2), ..Default::default() };
+    // How dark the glow makes the red fill, which lies evenly across two rows of the larger drawing.
+    let glow = |source: &str, budget: f64| {
+        let params = json!({"mode": "normal", "opacity": 100, "blur": 1, "color": "#000000", "source": source});
+        let d = doc_with(Rect::new(20.0, 49.9, 80.0, 50.1), Color::rgb(1.0, 0.0, 0.0), vec![("stylize.innerGlow", params)]);
+        let kept = FILTER_PIXEL_BUDGET.replace(budget);
+        let r = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+        FILTER_PIXEL_BUDGET.set(kept);
+        (45..55).map(|y| 255 - i32::from(r.pixel(50, y)[0])).sum::<i32>()
+    };
+    let (full, coarse) = (glow("center", PIXEL_BUDGET), glow("center", 100.0));
+    assert!(coarse > 0 && coarse <= full, "from the center: {coarse} on the coarse grid, {full} at full size");
+    let (full, coarse) = (glow("edge", PIXEL_BUDGET), glow("edge", 100.0));
+    assert!(full > 0 && coarse >= full, "from the edge: {coarse} on the coarse grid, {full} at full size");
+}
+
+/// The clipping mask of a Rasterize that draws on the pixels of a supersampled export, its image being too
+/// large for pixels of its own, keeps a fill thinner than one of them.
+#[test]
+fn the_clipping_mask_of_rasterize_keeps_a_thin_fill_on_the_pixels_of_an_export() {
+    use super::raster::RASTERIZE_BUDGET;
+    let opts = RenderOptions {
+        background: Some([255; 4]),
+        precise: true,
+        supersample: true,
+        supersample_by: Some(2),
+        rasterize_bands: false,
+        ..Default::default()
+    };
+    let params = json!({"background": "transparent", "useDocumentResolution": false, "resolution": 144, "clippingMask": true});
+    let d = doc_with(Rect::new(20.0, 49.9, 80.0, 50.1), Color::BLACK, vec![("rasterize", params)]);
+    let kept = RASTERIZE_BUDGET.replace(1.0);
+    let r = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+    RASTERIZE_BUDGET.set(kept);
+    let ink: u32 = (45..55).map(|y| WHITE - lum(r.pixel(50, y))).sum();
+    assert!(ink > 0 && ink <= WHITE, "a line no thicker than a pixel: {ink}");
+}
+
 /// Feather on a stroke that scatters a clip group fades a faint patch of the art as it fades an
 /// opaque one, also where the raster is cropped to a view that leaves the opaque patch out.
 #[test]
