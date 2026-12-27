@@ -819,6 +819,16 @@ impl Renderer {
         }
     }
 
+    /// Marks those that [`Self::keep_letters_grid`] kept for the members of `n`, at any depth, as used in
+    /// this frame, while the unused ones are dropped. A frame that draws `n` from its kept raster, made
+    /// through `view`, doesn't draw the members, and nothing works out their grids again once they are
+    /// gone.
+    pub(crate) fn keep_member_grids(&mut self, n: &Node, view: Affine) {
+        if self.letters_grids.crowded() {
+            self.find_member_grids(n, view, &mut MemberGrids::default());
+        }
+    }
+
     /// Adds to `grids` those that [`Self::keep_letters_grid`] kept for the members of `n`, at any depth,
     /// while `n` was drawn through `view`.
     fn find_member_grids(&mut self, n: &Node, view: Affine, grids: &mut MemberGrids) {

@@ -2266,6 +2266,27 @@ fn clipping_type_parts_keep_only_their_own_source_paints() {
     assert_eq!(stroked.stroke_plate_source.as_deref(), Some(&stroke));
 }
 
+/// The fill and stroke of type that clips have none of its visible Pathfinder effects, whether the type is
+/// marked as a clipping path or clips as the first member: they would combine its letters once the paint is
+/// art of its own. The other effects and the mark stay.
+#[test]
+fn the_paint_of_clipping_type_leaves_out_its_pathfinder_effects() {
+    let effect = |id: &str, visible| crate::Effect { id: id.into(), params: serde_json::json!({}), visible };
+    let (fill, stroke) = (Paint::solid(Color::BLACK), Paint::solid(Color::WHITE));
+    let style = crate::CharStyle { fill, stroke, stroke_width: 1.0, ..Default::default() };
+    let mut n = Node::new(NodeId(9), NodeKind::Text(Box::new(crate::TextObject::point(Point::ZERO, "HO", style))));
+    let kept = [effect("pathfinder.divide", false), effect("stylize.dropShadow", true)];
+    n.appearance.effects = vec![effect("pathfinder.add", true), kept[0].clone(), kept[1].clone()];
+    for marked in [false, true] {
+        n.set_clipping_path(marked);
+        let paint = n.clip_paint();
+        for part in [paint.fill.unwrap(), paint.stroke.unwrap()] {
+            assert_eq!(part.appearance.effects, kept, "marked: {marked}");
+            assert_eq!(part.is_clipping_path(), marked);
+        }
+    }
+}
+
 /// The groups made of type's frame, as a clipping path's background and apart from the characters,
 /// carry the type's effects but for its visible Pathfinder effects, which would combine the frame with
 /// the characters. The characters keep those, and no other effect, so that they are combined, except in

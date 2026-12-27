@@ -823,7 +823,7 @@ impl Renderer {
         self.effect_strokes.sweep(g);
         self.clips.sweep(g);
         self.snapped_clips.sweep(g);
-        self.letters_grids.sweep(g);
+        self.letters_grids.sweep_late(g);
         self.clip_paints.sweep(g);
         self.fx_arts.sweep(g);
         // Only the 3D art still kept (in `fx_arts`) keeps its bounds.

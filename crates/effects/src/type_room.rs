@@ -211,7 +211,10 @@ impl<'a, 'd> MovedLetters<'a, 'd> {
             return;
         }
         let doc = self.symbols.document();
-        let placed = charge_symbol_art(&mut self.placed, symbol.art.count() as u64, || {
+        // Through 9-slice guides an object can become many, so those are counted before any is made.
+        let sliced = self.symbols.slice_map(name, xf);
+        let most = sliced.map_or_else(|| symbol.art.count() as u64, |map| map.most_placed_with(&symbol.art, self.symbols));
+        let placed = charge_symbol_art(&mut self.placed, most, || {
             let art = doc.place_symbol_art(name, &instance_art(&symbol.art, n), xf);
             let count = art.as_ref().map_or(0, |art| art.count() as u64);
             (art, count)
@@ -275,4 +278,33 @@ fn moved_letters(symbols: &SymbolBoxes, n: &Node, t: &TextObject, view: Affine, 
 fn row(n: &Node, item: &AppearanceItem) -> (Appearance, Vec<RasterFx>) {
     let fx = raster_effects_of(&item_effects_in(&n.appearance.effects, item.effects(), n.id.0), n.id.0);
     (Appearance { items: vec![item.clone()], ..Default::default() }, fx)
+}
+
+#[cfg(test)]
+mod tests {
+    use vectorcraft_doc::{CharStyle, Document, MAX_SYMBOL_NODES, NodeId, Symbol};
+
+    use super::*;
+
+    /// The art of an instance that 9-slice guides cut is placed only where there is room for all the
+    /// pieces it can become, as where it is drawn, not for its own objects alone.
+    #[test]
+    fn sliced_symbol_art_is_placed_only_with_room_for_its_pieces() {
+        let mut d = Document::new(400.0, 400.0);
+        let t = TextObject::point(craft_geom::Point::new(40.0, 100.0), "Hello", CharStyle::default());
+        let text = Arc::new(Node::new(NodeId(2), NodeKind::Text(Box::new(t))));
+        d.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: Arc::new(Node::group(NodeId(3), vec![text])) });
+        d.set_symbol_nine_slice("Type", Some(Default::default()));
+        let xf = Affine::scale_non_uniform(3.0, 1.0);
+        let instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Type".into(), xf });
+        let symbols = d.symbol_boxes();
+        let most = symbols.slice_map("Type", xf).unwrap().most_placed_with(&d.symbols[0].art, &symbols);
+        for (room, placed) in [(most, true), (most - 1, false)] {
+            let mut letters = MovedLetters::new(&symbols, Affine::IDENTITY, &|_| false);
+            let used = MAX_SYMBOL_NODES - room;
+            letters.placed = used;
+            letters.each(&instance, &mut |_| {});
+            assert_eq!(letters.placed > used, placed, "with room for {room} objects of {most}");
+        }
+    }
 }

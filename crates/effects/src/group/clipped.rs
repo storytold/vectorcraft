@@ -5,7 +5,7 @@ use craft_geom::{BezPath, FillRule, ParamCurve, PathData, Point, Rect, Shape, Su
 use craft_pathops as po;
 use craft_pathops::addons::pathtools;
 use vectorcraft_doc::{Document, Node, NodeKind};
-use vectorcraft_three_d::spend_boolean_work;
+use vectorcraft_three_d::{spend_boolean_work, spend_geometry_work};
 
 use super::{
     ON_SHAPES_ONLY, OwnPaint, PATHFINDER_EFFECT_PRECISION, PATHFINDER_MAX_SEGMENTS, geometry, has_no_points, reshapes, shape_node, shaped_leaf,
@@ -22,7 +22,8 @@ const CLIP_PRECISION: f64 = *PATHFINDER_EFFECT_PRECISION.start();
 /// own: one without a fill, its own or one of `n`, is taken out, as it is no shape by itself and a stroke
 /// adds no area. The others are cut to the region that the clipping path clips to
 /// ([`crate::clip::clip_outline`]), and one that it hides is taken out. A clipping path of more than
-/// [`PATHFINDER_MAX_SEGMENTS`] segments stops the operation, as a shape does. `cropped_before` is
+/// [`PATHFINDER_MAX_SEGMENTS`] segments stops the operation, as a shape does, and so does one that the
+/// steps for 3D geometry leave without its region. `cropped_before` is
 /// [`OwnPaint::crop_to`] before `n`.
 pub(super) fn keep_shown(
     doc: Option<&Document>,
@@ -39,7 +40,8 @@ pub(super) fn keep_shown(
         return;
     }
     let region = ClipRegion::of(n.clipping_path().map(|c| &**c));
-    if region.segments.len() > PATHFINDER_MAX_SEGMENTS {
+    // Once the steps for 3D geometry are spent, a region of several parts is empty, as if it hid the art.
+    if !spend_geometry_work(0) || region.segments.len() > PATHFINDER_MAX_SEGMENTS {
         return nodes.spend();
     }
     if !nodes.charge_count(region.pass() as u64) {

@@ -193,10 +193,12 @@ impl Node {
     /// its letters. The outlines of the type are then the shapes the effect leaves, so the group of
     /// those outlines does not carry it ([`crate::Effect::goes_on_art`]).
     pub fn combines_letters(&self) -> bool {
-        matches!(self.kind, NodeKind::Text(_))
-            && self.appearance.effects.iter().any(|e| !e.goes_on_art())
-            && !self.is_clipping_path()
-            && !self.has_faces()
+        self.would_combine_letters() && !self.is_clipping_path()
+    }
+
+    /// [`Node::combines_letters`], whether or not this is a clipping path.
+    pub(crate) fn would_combine_letters(&self) -> bool {
+        matches!(self.kind, NodeKind::Text(_)) && self.appearance.effects.iter().any(|e| !e.goes_on_art()) && !self.has_faces()
     }
 
     /// Would a visible Pathfinder effect on this object combine the members of the group that takes its
