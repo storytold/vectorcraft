@@ -127,7 +127,7 @@ pub(super) fn remove_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     let si = usize_opt(p, "subpath", C)?.unwrap_or(0);
     let ai = usize_req(p, "anchor", C)?;
     let curvature = switch_or(p, "curvature", false, C)?;
-    let removed = s.edit("Delete Anchor Point", |d, sel| {
+    let remove = |d: &mut Document, sel: &mut Selection| -> Result<bool> {
         if matches!(d.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
             // Type on a path keeps its path: the anchor goes only while two or more stay.
             with_anchor_path(d, id, |path| {
@@ -162,7 +162,9 @@ pub(super) fn remove_anchor(s: &mut Session, p: &Value) -> Result<Value> {
             sel.remove(id);
         }
         Ok(removed)
-    })?;
+    };
+    // The curve refitted where the anchor was can reach farther than it did.
+    let removed = s.edit_with_unselected_geometry("Delete Anchor Point", remove, |_| Some(id))?;
     Ok(json!({ "removedObject": removed }))
 }
 
@@ -484,23 +486,22 @@ pub(super) fn reshape_segment(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let edit = |s: &mut Session| {
-        s.edit("Reshape", |d, _| {
-            for &(id, si, seg, t, dv) in &bends {
-                with_anchor_path(d, id, |path| {
-                    let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
-                    if !bend.apply(sp, seg, t, dv) {
-                        return Err(EngineError::Other("no such segment".into()));
-                    }
-                    Ok(())
-                })?;
-            }
-            // The check after an edit measures the selected paths; those `with` lists need not be selected.
-            let edited: Vec<NodeId> = bends.iter().map(|b| b.0).collect();
-            if edited.len() > 1 && !crate::sanity::objects_in_range(d, &edited) {
-                return Err(bad(C, "result would exceed the canvas (coordinates out of range)"));
-            }
-            Ok(())
-        })
+        s.edit_with_unselected_geometry(
+            "Reshape",
+            |d, _| {
+                for &(id, si, seg, t, dv) in &bends {
+                    with_anchor_path(d, id, |path| {
+                        let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
+                        if !bend.apply(sp, seg, t, dv) {
+                            return Err(EngineError::Other("no such segment".into()));
+                        }
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            },
+            |()| bends.iter().map(|b| b.0).collect::<Vec<_>>(),
+        )
     };
     if drawn {
         holding(s, bends.iter().map(|b| b.0), edit)?

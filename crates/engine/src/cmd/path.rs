@@ -1244,21 +1244,25 @@ fn move_handles(s: &mut Session, p: &Value) -> Result<Value> {
         offsets.entry(id).or_insert_with(|| if drawn { stored_offset(doc, id, d) } else { d });
     }
     let edit = |s: &mut Session| {
-        s.edit("Reshape", |doc, _| {
-            for (&(id, si, ai), &(inn, out)) in &anchors {
-                let d = offsets.get(&id).copied().unwrap_or(d);
-                let a = path_mut(doc, id)?.anchor_mut(si, ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
-                if inn && out {
-                    a.kind = AnchorKind::Corner;
-                    a.h_in += d;
-                    a.h_out += d;
-                } else {
-                    let h = if out { a.h_out } else { a.h_in };
-                    a.set_handle(out, h + d, independent);
+        s.edit_with_unselected_geometry(
+            "Reshape",
+            |doc, _| {
+                for (&(id, si, ai), &(inn, out)) in &anchors {
+                    let d = offsets.get(&id).copied().unwrap_or(d);
+                    let a = path_mut(doc, id)?.anchor_mut(si, ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
+                    if inn && out {
+                        a.kind = AnchorKind::Corner;
+                        a.h_in += d;
+                        a.h_out += d;
+                    } else {
+                        let h = if out { a.h_out } else { a.h_in };
+                        a.set_handle(out, h + d, independent);
+                    }
                 }
-            }
-            Ok(())
-        })
+                Ok(())
+            },
+            |()| offsets.keys().copied().collect::<Vec<_>>(),
+        )
     };
     if drawn {
         holding(s, offsets.keys().copied(), edit)?
@@ -1404,28 +1408,32 @@ fn move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return ok();
     }
-    s.edit("Move", |d, sel| {
-        if matches!(d.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
-            return super::draw2::with_anchor_path(d, id, |path| {
+    s.edit_with_unselected_geometry(
+        "Move",
+        |d, sel| {
+            if matches!(d.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
+                return super::draw2::with_anchor_path(d, id, |path| {
+                    let a = path.anchor_mut(si, ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
+                    *a = a.transform(craft_geom::Affine::translate(pos - a.p));
+                    Ok(())
+                });
+            }
+            let old = d.node(id).and_then(|n| n.path_data()).and_then(|p| p.subpaths.get(si)).and_then(|sp| sp.anchors.get(ai)).map(|a| a.p);
+            let before = corner_sources(d, id);
+            let moved = BTreeSet::from([(si, ai)]);
+            let kept = old.and_then(|p0| transform_live_corner_anchors(d, id, &moved, craft_geom::Affine::translate(pos - p0), false));
+            if kept.is_none() {
+                let path = path_mut(d, id)?;
                 let a = path.anchor_mut(si, ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
                 *a = a.transform(craft_geom::Affine::translate(pos - a.p));
-                Ok(())
-            });
-        }
-        let old = d.node(id).and_then(|n| n.path_data()).and_then(|p| p.subpaths.get(si)).and_then(|sp| sp.anchors.get(ai)).map(|a| a.p);
-        let before = corner_sources(d, id);
-        let moved = BTreeSet::from([(si, ai)]);
-        let kept = old.and_then(|p0| transform_live_corner_anchors(d, id, &moved, craft_geom::Affine::translate(pos - p0), false));
-        if kept.is_none() {
-            let path = path_mut(d, id)?;
-            let a = path.anchor_mut(si, ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
-            *a = a.transform(craft_geom::Affine::translate(pos - a.p));
-        }
-        // A pixel-aligned path, or the pixel-aligned compound path that holds it, snaps to the
-        // pixel grid again, and the selection follows a path whose corners were cut again.
-        snap_keeping_selection(d, id, sel, kept.and(before.as_deref()));
-        Ok(())
-    })?;
+            }
+            // A pixel-aligned path, or the pixel-aligned compound path that holds it, snaps to the
+            // pixel grid again, and the selection follows a path whose corners were cut again.
+            snap_keeping_selection(d, id, sel, kept.and(before.as_deref()));
+            Ok(())
+        },
+        |_| Some(id),
+    )?;
     ok()
 }
 
@@ -3359,7 +3367,7 @@ fn reshape(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    s.edit("Reshape", |d, sel| {
+    let stretch = |d: &mut Document, sel: &mut Selection| -> Result<()> {
         let path = path_mut(d, id)?;
         let (si, seg, t, _, _) = path.nearest(at).ok_or_else(|| EngineError::Other("empty path".into()))?;
         let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("empty path".into()))?;
@@ -3432,7 +3440,8 @@ fn reshape(s: &mut Session, p: &Value) -> Result<Value> {
             a.h_out += v;
         }
         Ok(())
-    })?;
+    };
+    s.edit_with_unselected_geometry("Reshape", stretch, |()| Some(id))?;
     ok()
 }
 

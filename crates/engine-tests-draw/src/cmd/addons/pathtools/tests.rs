@@ -82,6 +82,24 @@ fn the_brush_removes_anchors_under_it_keeping_the_shape() {
 }
 
 #[test]
+fn erasing_an_anchor_that_would_bend_an_unselected_path_past_the_canvas_is_refused() {
+    let mut s = session();
+    let anchors = json!([
+        {"x": 3_999_900, "y": 0, "out": [4_000_080, 0]},
+        {"x": 3_999_900, "y": 100},
+        {"x": 3_999_900, "y": 200, "in": [4_000_080, 200]}
+    ]);
+    let id = id_of(&s.execute("path.create", &json!({"anchors": anchors, "closed": false})).unwrap());
+    s.execute("select.none", &json!({})).unwrap();
+    let (before, n) = (path(&s, id), steps(&s));
+    // Removing the middle anchor puts both outward handles on the same segment.
+    let params = json!({"ids": [id.0], "plain": true, "points": [[3_999_900, 100]], "diameter": 20});
+    let error = s.execute("addon.pathtools.erase", &params).unwrap_err().to_string();
+    assert!(error.contains("coordinates out of range"), "{error}");
+    assert_eq!((path(&s, id), steps(&s)), (before, n));
+}
+
+#[test]
 fn a_long_sweep_does_not_make_packed_steps_refuse_a_stroke() {
     let mut s = session();
     // Three anchors lie on the packed steps. The 12,000 anchors beside them fall in sub-grid
@@ -901,6 +919,48 @@ fn corner_set_cuts_live_corners_as_one_undo_step() {
     assert_eq!(steps(&s), n + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!((path(&s, id), live(&s, id)), (plain, None));
+}
+
+/// Extending a path or sharpening a rounded corner is refused when it takes the path past the canvas,
+/// also on a path that is not selected.
+#[test]
+fn edits_of_an_unselected_path_keep_the_path_within_the_canvas() {
+    let mut s = session();
+    let open = line(&mut s, &[(3_999_800.0, 0.0), (3_999_900.0, 0.0)], false);
+    // The rounded tip is drawn inside the canvas, and the corner it is cut from lies outside.
+    let tip = line(&mut s, &[(3_999_890.0, 0.0), (3_999_990.0, 100.0), (3_999_890.0, 200.0)], true);
+    s.execute("addon.pathtools.cornerSet", &json!({"ids": [tip.0], "anchors": [1], "radius": 30})).unwrap();
+    s.execute("object.move", &json!({"dx": 15, "dy": 0})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let (before, n) = ((path(&s, open), path(&s, tip)), steps(&s));
+    for (command, params) in [
+        ("addon.pathtools.extend", json!({"id": open.0, "end": "end", "length": 200})),
+        ("addon.pathtools.cornerSet", json!({"ids": [tip.0], "anchors": [1], "radius": 1})),
+        ("addon.pathtools.cornerRemove", json!({"items": [{"id": tip.0, "anchors": [1]}]})),
+    ] {
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains("coordinates out of range"), "{command}: {error}");
+        assert_eq!(((path(&s, open), path(&s, tip)), steps(&s)), (before.clone(), n), "{command}");
+    }
+}
+
+/// A selected clipping group measures as its mask. An edit that bends a path it clips past the canvas
+/// is refused too.
+#[test]
+fn edits_of_a_clipped_path_keep_the_path_within_the_canvas() {
+    for (command, params) in [("addon.pathtools.smooth", json!({})), ("addon.pathtools.close", json!({"mode": "handles"}))] {
+        let mut s = session();
+        // The handle before the first anchor ends past the canvas, and only a closing segment follows it.
+        let anchors = json!([{"x": 3_999_800, "y": 0, "in": [4_001_000, 0]}, {"x": 3_999_999, "y": 50}, {"x": 3_999_999, "y": 300}]);
+        let clipped = id_of(&s.execute("path.create", &json!({"anchors": anchors})).unwrap());
+        let mask = id_of(&s.execute("shape.rectangle", &json!({"x": 3_999_700, "y": 0, "width": 50, "height": 50})).unwrap());
+        select(&mut s, &[clipped, mask]);
+        s.execute("object.clippingMask.make", &json!({})).unwrap();
+        let (before, n) = (path(&s, clipped), steps(&s));
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains("coordinates out of range"), "{command}: {error}");
+        assert_eq!((path(&s, clipped), steps(&s)), (before, n), "{command}");
+    }
 }
 
 #[test]
