@@ -373,7 +373,7 @@ enum Read {
 fn tile(lang: crate::i18n::Lang, uid: u64, side: f32, entry: &Entry, read: Read) -> Tile<'_> {
     let text = entry.character.to_string();
     let missing = read == Read::Done && !entry.drawn();
-    let name = if missing { "Letter {letter}, not drawn" } else { "Letter {letter}" };
+    let name = if missing { tl_later!("Letter {letter}, not drawn") } else { tl_later!("Letter {letter}") };
     let tile = Tile::new(text.clone()).accessible_name(crate::i18n::fmt(crate::i18n::tr(lang, name), &[("letter", &text)]));
     if read == Read::Waiting {
         return tile.empty_face(EmptyFace::Waiting);
