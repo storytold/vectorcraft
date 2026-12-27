@@ -5,7 +5,7 @@
 
 use craft_geom::{Point, Rect, shapes};
 use serde_json::{Value, json};
-use vectorcraft_color::cms::{self};
+use vectorcraft_color::cms;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AreaFit, Node, NodeKind, TextKind, TextObject};
 

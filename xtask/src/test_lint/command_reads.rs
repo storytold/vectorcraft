@@ -160,8 +160,9 @@ struct Engine {
     imports: Vec<Imports>,
     /// The imports of each file from other crates.
     foreign: Vec<Vec<Span>>,
-    /// The names that each file imports from the crates of [`SPLIT`], with the file that declares each.
-    split: Vec<HashMap<String, String>>,
+    /// The names that each file imports from the crates of [`SPLIT`], with the file that declares each and the
+    /// scope of the import.
+    split: Vec<HashMap<String, (String, Span)>>,
     /// The names of the constants of each file.
     declared: Vec<HashSet<String>>,
     /// The string constants of each file, and those of all files that have the same text wherever they are.
@@ -348,7 +349,7 @@ impl Engine {
             import_paths(&code.m).into_iter().map(|import| import.path).filter(|&span| is_foreign(&code.m, span)).collect()
         };
         let foreign = codes.iter().map(foreign_of).collect();
-        let split = codes.iter().map(|code| split_names(&code.m)).collect();
+        let split = codes.iter().zip(&imports_of).map(|(code, imports)| split_names(&code.m, imports)).collect();
         Engine {
             codes,
             shipped,
@@ -393,16 +394,24 @@ impl Engine {
         if nearer.is_empty() { all } else { nearer }
     }
 
-    /// The file of a crate of [`SPLIT`] that declares what `path` in `code` names, when an import tells it:
-    /// `use vectorcraft_addons::pathtools::trim::pick;` for `pick`, or for `trim::pick` the one in `trim.rs`.
-    fn split_file(&self, path: &str, code: usize) -> Option<&String> {
-        let Some((modules, name)) = path.rsplit_once("::") else { return self.split[code].get(path) };
+    /// The file of a crate of [`SPLIT`] that declares what `path` at `at` in `code` names, when the path tells
+    /// it or an import does: `use vectorcraft_addons::pathtools::trim::pick;` for `pick`, or for `trim::pick`
+    /// the one in `trim.rs`.
+    fn split_file(&self, path: &str, code: usize, at: usize) -> Option<String> {
+        let imported = |name: &str| {
+            let (file, (from, to)) = self.split[code].get(name)?;
+            (*from <= at && at <= *to).then(|| file.clone())
+        };
+        let Some((modules, name)) = path.rsplit_once("::") else { return imported(path) };
         if modules.starts_with(char::is_uppercase) {
-            return self.split[code].get(modules);
+            return imported(modules);
         }
         let module = modules.rsplit("::").next();
         let of_module = self.codes.iter().zip(&self.split).filter(|(code, _)| code.used_at.is_none() && Some(module_name(&code.path)) == module);
-        of_module.filter_map(|(_, names)| names.get(name)).next()
+        let exported = of_module.filter_map(|(_, names)| names.get(name)).filter(|(_, scope)| scope.0 == 0);
+        let mut files: Vec<&String> = exported.map(|(file, _)| file).collect();
+        files.dedup();
+        declaring_file(path).or_else(|| files.first().filter(|_| files.len() == 1).map(|file| (*file).clone()))
     }
 
     /// The function that the path `path` at `at` in `code` names. `None` when it can name several, or
@@ -410,9 +419,9 @@ impl Engine {
     fn only(&self, path: &str, code: usize, at: usize) -> Option<usize> {
         let mut named = self.named(path, Some(code));
         if named.len() > 1
-            && let Some(file) = self.split_file(path, code)
+            && let Some(file) = self.split_file(path, code, at)
         {
-            named.retain(|&i| self.codes[self.functions[i].code].path == *file);
+            named.retain(|&i| self.codes[self.functions[i].code].path == file);
         }
         (named.len() == 1 && self.is_of_engine(path, named[0], code, at)).then(|| named[0])
     }
@@ -850,20 +859,24 @@ fn import_paths(m: &[u8]) -> Vec<Import> {
     imports(m).into_iter().flat_map(read).collect()
 }
 
-/// The names that the imports of a file take from the files of the crates of [`SPLIT`], each with its file.
-fn split_names(m: &[u8]) -> HashMap<String, String> {
-    let mut names = HashMap::new();
-    for (from, to) in imports(m) {
-        let from = from + "use".len();
-        let root = import_root(m, (from, to));
-        let Some((_, folder)) = SPLIT.iter().find(|(name, _)| *name == root) else { continue };
-        for (path, name) in leaves(m, (from, to), "") {
-            let Some((module, _)) = path.rsplit_once("::") else { continue };
-            let file = module.split_once("::").map_or("lib".to_owned(), |(_, module)| module.replace("::", "/"));
-            names.insert(name, format!("{folder}{file}.rs"));
-        }
-    }
-    names
+/// The names that the file `m` imports from the files of the crates of [`SPLIT`], each with its file and the
+/// scope of the import. One that another import gives too, or that some builds do not have, is left out.
+fn split_names(m: &[u8], imports: &Imports) -> HashMap<String, (String, Span)> {
+    let always = imports.own.iter().filter(|import| import.always);
+    let paths = always.flat_map(|import| leaves(m, import.path, "").into_iter().map(|(path, name)| (path, name, import.scope)));
+    let named = paths.filter_map(|(path, name, scope)| Some((name, (declaring_file(&path)?, scope))));
+    let once = |name: &str| imports.own.iter().chain(&imports.others).filter(|import| gives_name(m, import.path, name)).count() == 1;
+    named.filter(|(name, _)| once(name)).collect()
+}
+
+/// The file of a crate of [`SPLIT`] that declares what `path` names, when the path starts at that crate.
+fn declaring_file(path: &str) -> Option<String> {
+    let (root, rest) = path.split_once("::")?;
+    let (_, folder) = SPLIT.iter().find(|(name, _)| *name == root)?;
+    let modules: Vec<&str> = rest.split("::").take_while(|part| !part.starts_with(char::is_uppercase)).collect();
+    // The last name is that of the function, unless a type is before it.
+    let modules = if modules.len() == rest.split("::").count() { &modules[..modules.len() - 1] } else { &modules[..] };
+    Some(if modules.is_empty() { format!("{folder}lib.rs") } else { format!("{folder}{}.rs", modules.join("/")) })
 }
 
 /// Each path that the import `span` names, after `head`, with the name that it gets in the file.
@@ -1097,10 +1110,13 @@ mod tests {
         let other = "pub fn set(p: &Value) { p.get(\"depth\"); }\n";
         let given = "pub fn given(p: &Value, key: &str) { p.get(key); }\n";
         let read = |import: &str, call: &str| {
-            let src = format!("{import}\npub fn specs() -> Vec<CommandSpec> {{\n    vec![\n{SET}\n    ]\n}}\nfn run(p: &Value) {{ {call}(p); }}\n",)
+            let src = format!("{import}\npub fn specs() -> Vec<CommandSpec> {{\n    vec![\n{SET}\n    ]\n}}\nfn run(p: &Value) {{ {call}(p); }}\n")
                 .replace("ok, set", "ok, |s, p| run(p)");
             let size = format!("use vectorcraft_engine_base::params::given;\n{size}");
+            // A file of the engine with the name of the module.
+            let engine = if import.contains("arrange::size;") { "" } else { other };
             let read = found(&[
+                ("crates/engine/src/cmd/size.rs", engine),
                 ("crates/engine/src/cmd/a.rs", &src),
                 ("crates/addons/src/arrange/size.rs", &size),
                 ("crates/addons/src/arrange/color.rs", other),
@@ -1113,10 +1129,18 @@ mod tests {
             ("use vectorcraft_addons::arrange::{color::{self, Color}, size::{Size, set}};", "set"),
             ("use vectorcraft_addons::arrange::size;", "size::set"),
             ("", "vectorcraft_addons::arrange::size::set"),
+            ("", "use vectorcraft_addons::arrange::size::set; set"),
+            ("use vectorcraft_addons::arrange::size::set;\n#[cfg(test)]\nmod tests {\n    use vectorcraft_addons::arrange::color::set;\n}", "set"),
         ] {
             assert_eq!(read(import, call), ["crates/addons/src/arrange/size.rs height"], "{import} {call}");
         }
-        assert_eq!(read("use super::*;", "set"), [""; 0], "either `set` can be the one called");
+        for (import, call) in [
+            ("use super::*;", "set"),
+            ("use vectorcraft_addons::arrange::size::set;", "use vectorcraft_addons::arrange::color::set; set"),
+            ("#[cfg(unix)]\nuse vectorcraft_addons::arrange::size::set;\n#[cfg(windows)]\nuse vectorcraft_addons::arrange::color::set;", "set"),
+        ] {
+            assert_eq!(read(import, call), [""; 0], "any `set` can be the one called: {import} {call}");
+        }
         let parent = "pub(crate) use vectorcraft_engine_base::params::given;\n";
         let src = format!(
             "pub fn specs() -> Vec<CommandSpec> {{\n    vec![\n{SET}\n    ]\n}}\nfn set(s: &mut Session, p: &Value) {{ crate::cmd::given(p, \"height\"); }}\n"
