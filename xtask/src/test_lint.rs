@@ -236,6 +236,7 @@
 //!   draws ([`private_guides`]).
 //! - `counted-rows`: a long list whose type counts its rows by hand, so two changes that each add a row
 //!   merge into a list that does not compile ([`counted_rows`]).
+//! - `unseeded-random`: random input that the seed of the test run does not set ([`unseeded_random`]).
 //!
 //! Two rules read code that ships, for work that grows with the square of what a file holds:
 //! - `name-scan-in-loop`: a loop that searches a list by name and adds to the same list
@@ -327,6 +328,7 @@ mod unheld_answer;
 mod unknown_command;
 mod unpainted_bounds;
 mod unpainted_stroke;
+mod unseeded_random;
 mod unseen_move;
 mod value_skip;
 mod written_id;
@@ -447,6 +449,7 @@ pub enum Rule {
     CountedRows,
     NameScanInLoop,
     PairedSearch,
+    UnseededRandom,
 }
 
 impl Rule {
@@ -521,6 +524,7 @@ impl Rule {
         Rule::CountedRows,
         Rule::NameScanInLoop,
         Rule::PairedSearch,
+        Rule::UnseededRandom,
     ];
 
     pub fn id(self) -> &'static str {
@@ -595,6 +599,7 @@ impl Rule {
             Rule::CountedRows => "counted-rows",
             Rule::NameScanInLoop => "name-scan-in-loop",
             Rule::PairedSearch => "paired-search",
+            Rule::UnseededRandom => "unseeded-random",
         }
     }
 
@@ -764,6 +769,9 @@ impl Rule {
             Rule::PairedSearch => {
                 "search once for whichever comes first, with `rest.find(['{', ';'])` or a helper like `find_any` in crates/svg/src/import/scan.rs: a text that holds one of them many times makes each pass read all of the rest for the other"
             }
+            Rule::UnseededRandom => {
+                "take the input from a `proptest!` whose config starts from `ProptestConfig::default()` or `with_cases(…)`, or write the seed in the test (`StdRng::seed_from_u64(7)`): new input on every run can fail a change that has nothing to do with the test"
+            }
         }
     }
 
@@ -921,8 +929,12 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections, params, threads };
         let hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         print!("{}", report(&hits, sources.len()));
+        if let Err(problems) = unseeded_random::check(root, &crate::repo_files(root)?) {
+            println!("{problems}");
+        }
         return Ok(());
     }
+    unseeded_random::check(root, &crate::repo_files(root)?)?;
     let base = resolve_base(root, opts.base)?;
     let changed = changed_lines(root, &base)?;
     let changed: BTreeMap<String, Option<BTreeSet<usize>>> = changed.into_iter().filter(|(p, _)| is_scanned(p)).collect();
@@ -3326,6 +3338,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(counted_rows::hits(&file, inherited_cfgs));
     hits.extend(name_scan::hits(&file, inherited_cfgs));
     hits.extend(paired_search::hits(&file, inherited_cfgs));
+    hits.extend(unseeded_random::hits(&file, inherited_cfgs));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
