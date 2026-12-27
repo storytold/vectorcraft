@@ -1253,32 +1253,87 @@ fn hit_frame_edge(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, Vec<A
 }
 
 /// The anchors whose direction handles show, and drag, with the tools that edit anchors
-/// ([`crate::catalog::edits_anchors`]): the direct-selected anchors of a path, every anchor of a
-/// path selected as a whole. Selection & Anchor Display → Show handles when multiple anchors are
-/// selected off, none while more than one anchor is selected.
+/// ([`crate::catalog::edits_anchors`]), a handle that does not show drawn back into its anchor. A
+/// selected segment shows the two handles that shape it. A direct-selected anchor shows its own and
+/// the facing ones of the anchors next to it, and a path selected as a whole shows all of them.
+/// Selection & Anchor Display → Show handles when multiple anchors are selected off, only the
+/// segments' show while several points are selected ([`several_points_selected`]).
 fn handle_anchors(cx: &ToolContext) -> Vec<(NodeId, usize, usize, Anchor)> {
+    let of_anchors = cx.handles_multiple || !several_points_selected(cx.doc, cx.selection);
     let mut v = vec![];
     for &id in &cx.selection.objects {
+        let of_segments = cx.selection.segments.contains_key(&id);
+        if !of_anchors && !of_segments {
+            continue;
+        }
         let Some(pd) = drawn::drawn_part(cx.doc, id, handle_path) else { continue };
-        let shown = cx.selection.partial(id);
-        v.extend(pd.anchors().filter(|(si, ai, _)| shown.is_none_or(|set| set.contains(&(*si, *ai)))).map(|(si, ai, a)| {
-            let mut a = *a;
-            if let Some(sp) = pd.subpaths.get(si) {
-                let (inside, outside) = cx.selection.handle_sides(id, si, ai, sp);
-                if !inside {
-                    a.h_in = a.p;
-                }
-                if !outside {
-                    a.h_out = a.p;
-                }
+        let picked = cx.selection.partial(id);
+        for (si, ai, a) in pd.anchors() {
+            let Some(sp) = pd.subpaths.get(si) else { continue };
+            let (inside, outside) = match picked {
+                _ if of_segments => cx.selection.handle_sides(id, si, ai, sp),
+                Some(picked) => sides_beside(picked, si, ai, sp),
+                None => (true, true),
+            };
+            if !inside && !outside {
+                continue;
             }
-            (id, si, ai, a)
-        }));
-    }
-    if !cx.handles_multiple && v.len() > 1 {
-        v.clear();
+            let mut a = *a;
+            if !inside {
+                a.h_in = a.p;
+            }
+            if !outside {
+                a.h_out = a.p;
+            }
+            v.push((id, si, ai, a));
+        }
     }
     v
+}
+
+/// Which direction handles (in, out) of anchor `ai` of `sp`, subpath `si`, show for the `picked`
+/// anchors: both of a picked one, and the one that faces a picked anchor next to it.
+fn sides_beside(picked: &BTreeSet<AnchorRef>, si: usize, ai: usize, sp: &craft_geom::SubPath) -> (bool, bool) {
+    if picked.contains(&(si, ai)) {
+        return (true, true);
+    }
+    let n = sp.anchors.len();
+    let before = sp.has_segment(ai, false) && picked.contains(&(si, (ai + n - 1) % n));
+    let after = sp.has_segment(ai, true) && picked.contains(&(si, (ai + 1) % n));
+    (before, after)
+}
+
+/// Whether more than one point is selected on the paths whose direction handles show, type on a
+/// path's included: a selected segment, two direct-selected anchors, or a path of several anchors
+/// selected as a whole. Type on a path selected on its own counts as one point, as a press on one
+/// of its anchors selects all of them. The canvas and the tools read it for Selection & Anchor
+/// Display → Show handles when multiple anchors are selected.
+pub fn several_points_selected(doc: &vectorcraft_doc::Document, selection: &Selection) -> bool {
+    if selection.segments.values().any(|segments| !segments.is_empty()) {
+        return true;
+    }
+    if let [id] = selection.objects[..]
+        && doc.node(id).is_some_and(is_path_type)
+    {
+        return false;
+    }
+    let mut points = 0;
+    selection.objects.iter().any(|&id| {
+        let path = match doc.node(id).map(|n| (n, &n.kind)) {
+            Some((_, NodeKind::Path { path, .. })) => path,
+            Some((n, NodeKind::Text(t))) if is_path_type(n) => match &t.kind {
+                vectorcraft_doc::TextKind::OnPath { path, .. } => path,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let exists = |&&(si, ai): &&AnchorRef| path.subpaths.get(si).is_some_and(|sp| ai < sp.anchors.len());
+        points += match selection.partial(id) {
+            Some(picked) => picked.iter().filter(exists).take(2).count(),
+            None => path.anchors().take(2).count(),
+        };
+        points > 1
+    })
 }
 
 /// The path whose direction handles Direct Selection shows and drags on `n` once it is selected:

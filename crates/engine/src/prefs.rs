@@ -327,6 +327,9 @@ pub struct Prefs {
     /// hovering with the Scissors tool, the nearest point a click could cut is highlighted even
     /// while the pointer is not on it.
     pub highlight_nearest_scissors_cut: bool,
+    /// Selection & Anchor Display › Show Handles When Multiple Anchors Are Selected (off by default):
+    /// off, only selected segments and an anchor selected on its own show and drag their direction
+    /// handles.
     pub show_handles_multiple_anchors: bool,
     pub hide_corner_widget_above: f64,
     pub pen_rubber_band: bool,
@@ -1118,7 +1121,7 @@ impl Default for Prefs {
             handle_style: s("solid"),
             highlight_anchors_on_hover: true,
             highlight_nearest_scissors_cut: false,
-            show_handles_multiple_anchors: true,
+            show_handles_multiple_anchors: false,
             hide_corner_widget_above: 177.0,
             pen_rubber_band: true,
             curvature_rubber_band: true,

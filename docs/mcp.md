@@ -18111,9 +18111,12 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
 - `penRubberBand`, `curvatureRubberBand` (on by default): off, the Pen and Curvature tools draw no preview segment to
   the pointer. With either off, the Pen, the Smart Pen (`penRubberBand`) and the Curvature tool (`curvatureRubberBand`)
   still show the D / Angle / dX / dY readout at the pointer while `measurementLabels` is on.
-- `showHandlesMultipleAnchors` (on by default): off, Direct Selection (and the Anchor Point tool, and the Pen with Alt)
-  shows and drags direction handles only while a single anchor is selected. On, the handles of the direct-selected
-  anchors, or of every anchor of a path selected as a whole, show and drag. `handleStyle` (`solid`, `hollow`, `large`) draws their ends (desktop app).
+- `showHandlesMultipleAnchors` (off by default): off, Direct Selection (and the Anchor Point tool, and the Pen with Alt)
+  shows and drags an anchor's direction handles only while no other point is selected, and all the handles of type on a
+  path while only that type is selected. On, the handles of the
+  direct-selected anchors, or of every anchor of a path selected as a whole, show and drag. With a direct-selected
+  anchor's handles, the ones of the anchors next to it that face it show and drag too. A selected segment shows and
+  drags its own two handles, on or off. `handleStyle` (`solid`, `hollow`, `large`) draws their ends (desktop app).
 - `interpolateControlPoints` (General › Interpolate Control Points When Moving Anchors, also the Interpolate switch in
   the Control bar while anchor points are selected, off by default): the default of the `interpolate` param of `path.moveAnchors` (a Direct Selection drag), `object.nudge` (the arrow keys),
   `object.move`, `object.transform` and `object.transformAgain`. It applies when they move direct-selected anchors

@@ -1834,6 +1834,7 @@ fn anchor_point_tool_converts() {
 #[test]
 fn anchor_point_tool_click_on_a_handle_retracts_it() {
     let mut s = session();
+    s.prefs.show_handles_multiple_anchors = true;
     let id = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
     drag(&mut s, "anchorPoint", &[(100.0, 100.0), (130.0, 80.0)], Mods::default());
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
@@ -5818,8 +5819,10 @@ fn curve(s: &mut Session) -> NodeId {
 }
 
 /// Drag the out handle of path `id`'s first anchor with `tool` to `to`, holding `mods`. Direct
-/// Selection clicks the anchor first, so its handles show.
+/// Selection clicks the anchor first; another tool has the whole path selected, whose handles show
+/// with Show Handles When Multiple Anchors Are Selected on.
 fn drag_handle(s: &mut Session, tool: &str, id: NodeId, to: (f64, f64), mods: Mods, v: ViewInfo) {
+    s.prefs.show_handles_multiple_anchors = true;
     let from = path(s, id).subpaths[0].anchors[0].h_out;
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     s.select_tool(tool, v).unwrap();
@@ -6678,8 +6681,11 @@ fn pen_with_alt_moves_one_handle_and_converts_anchors() {
     let anchors = json!([{"x": 100, "y": 200}, {"x": 200, "y": 100, "in": [150, 100], "out": [250, 100]}, {"x": 300, "y": 200}]);
     let id = NodeId(s.execute("path.create", &json!({"anchors": anchors})).unwrap()["id"].as_u64().unwrap());
     s.select_tool("pen", v).unwrap();
+    // The handles of a path selected whole show and drag only with Show Handles When Multiple Anchors Are Selected on.
+    s.prefs.show_handles_multiple_anchors = true;
     // Alt-drag the out handle: it moves alone, the in handle stays.
     assert_eq!(gesture(&mut s, &[(250.0, 100.0), (260.0, 130.0), (275.0, 165.0)], alt), 1);
+    s.prefs.show_handles_multiple_anchors = false;
     assert!(!s.in_interaction());
     let a = path(&s, id).subpaths[0].anchors[1];
     assert_eq!((a.h_in, a.h_out), (Point::new(150.0, 100.0), Point::new(275.0, 165.0)));

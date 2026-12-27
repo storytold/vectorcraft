@@ -1264,7 +1264,7 @@ fn the_control_slot_follows_the_point_options() {
     app.select_tool("directSelection");
     let ctx = crate::testing::ui_context();
     for (key, value) in [
-        ("showHandlesMultipleAnchors", json!(false)),
+        ("showHandlesMultipleAnchors", json!(true)),
         ("deleteKeepsPathsJoined", json!(true)),
         ("doubleClickAddsAnchorPoints", json!(true)),
         ("reshapeKeepsHandleAngles", json!(true)),

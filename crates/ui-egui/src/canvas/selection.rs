@@ -73,7 +73,7 @@ pub(super) struct Anchors {
     /// Every selected segment, by the key of its path in `paths`.
     pub segments: SelectedSegments,
     /// The paths whose anchors show selected without direction handles: paths selected whole, or inside a container
-    /// selected whole, under a tool that does not drag handles, and the paths inside a container selected whole under
+    /// selected whole, under a tool that does not edit anchors, and the paths inside a container selected whole under
     /// one that does ([`vectorcraft_tools::catalog::edits_anchors`]). For a path with selected segments, the ends of the
     /// segments and the anchors selected beside them, each a subpath of one point.
     pub plain: Vec<EditPath>,
@@ -81,8 +81,13 @@ pub(super) struct Anchors {
     pub plain_selection: PathSelection,
     /// Anchors as squares, or as circles under the Curvature tool.
     pub shown: AnchorsShown,
-    /// Whose direction handles show.
+    /// Whose direction handles show, beside the selected segments' ([`Self::segment_handles`]).
     pub handles: HandlesShown,
+    /// Whether selected segments show their direction handles, according to the display preference and the tool.
+    pub segment_handles: bool,
+    /// Whether more than one point is selected ([`vectorcraft_tools::direct::several_points_selected`]):
+    /// `HandlesShown::OneAnchor` then shows no anchor's handles.
+    pub several: bool,
     /// How a selected segment shows.
     pub segment_mark: SegmentMark,
     /// The user's anchor size and handle style.
@@ -380,15 +385,16 @@ fn grid_path(key: u64, points: impl Iterator<Item = Point>, color: Color32) -> E
 
 /// The anchors and handles of the selection. An object selected whole has every anchor selected, and so do the
 /// paths inside a group, compound path or clip group selected whole; with Direct Selection's partial selection only
-/// the chosen anchors are, and a selected segment hollows the others. Direction handles show for a partial selection's
-/// anchors, for a selected segment, and for a path selected whole when `tool` drags handles
-/// ([`vectorcraft_tools::catalog::edits_anchors`]); every other path goes to [`Anchors::plain`], whose anchors show
-/// without handles. `tool_points` is whether the tool draws its own points (the Curvature tool while it draws), which
+/// the chosen anchors are, and a selected segment hollows the others. The handle display preference controls which
+/// handles show. Selected segments also show their handles under tools that drag them
+/// ([`vectorcraft_tools::catalog::drags_segment_handles`]). Partial selections and paths selected whole under a tool
+/// that edits anchors are eligible to show anchor handles. Other paths go to [`Anchors::plain`].
+/// `tool_points` is whether the tool draws its own points (the Curvature tool while it draws), which
 /// leaves nothing here. `tool` is the tool whose marks show ([`super::shown_tool`]). Nothing when the selection has
 /// too many points to mark ([`too_many_to_mark`]), and nothing during Halftone Preview.
 pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_points: bool) -> Anchors {
     let curvature = tool == "curvature";
-    let drags_handles = vectorcraft_tools::catalog::edits_anchors(tool);
+    let edits_anchors = vectorcraft_tools::catalog::edits_anchors(tool);
     let prefs = &app.session.prefs;
     // Shared points that a press of the Shared Points tool picks together count as one anchor.
     let one_point = || tool == vectorcraft_tools::shared::ID && vectorcraft_tools::shared::shows_one_point(&st.doc, &st.selection);
@@ -401,6 +407,8 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
         plain_selection: PathSelection::default(),
         shown: if curvature { AnchorsShown::Curvature } else { AnchorsShown::All },
         handles: if shows_handles { HandlesShown::Selected } else { HandlesShown::OneAnchor },
+        segment_handles: prefs.show_handles_multiple_anchors || vectorcraft_tools::catalog::drags_segment_handles(tool),
+        several: !shows_handles && vectorcraft_tools::direct::several_points_selected(&st.doc, &st.selection),
         segment_mark: SegmentMark::Line,
         options: path_options(prefs, tool),
     };
@@ -436,9 +444,9 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
             }
             let NodeKind::Path { path, .. } = &c.kind else { return };
             let segments = sel.segments.get(&c.id);
-            // The handles the tools drag ([`vectorcraft_tools::direct`]'s `handle_anchors`): a partial selection's, a
-            // selected segment's, and those of a path selected itself under a tool that edits anchors.
-            if partial.is_none() && segments.is_none() && !(drags_handles && c.id == *id) {
+            // Keep partial selections, selected segments, and paths selected whole under an anchor-editing tool
+            // in the mark set that can show handles.
+            if partial.is_none() && segments.is_none() && !(edits_anchors && c.id == *id) {
                 out.plain.push(edit_path(c.id.0, path, color));
                 plain.push((c.id.0, path.anchors().map(|(si, ai, _)| KnotRef::new(si, ai)).collect()));
                 return;
@@ -1045,6 +1053,10 @@ struct MarkSet<'a> {
     /// The selected segments of `paths`, or `None` in a set that marks no segment.
     segments: Option<&'a SelectedSegments>,
     handles: HandlesShown,
+    /// Whether `segments` show their handles.
+    segment_handles: bool,
+    /// Whether more than one point is selected, for `HandlesShown::OneAnchor`.
+    several: bool,
     shown: AnchorsShown,
     segment_mark: SegmentMark,
     options: &'a PathOptionsSettings,
@@ -1059,6 +1071,8 @@ fn mark_sets(anchors: &Anchors) -> [MarkSet<'_>; 2] {
             selection: &anchors.selection,
             segments: Some(&anchors.segments),
             handles: anchors.handles,
+            segment_handles: anchors.segment_handles,
+            several: anchors.several,
             shown: anchors.shown,
             segment_mark: anchors.segment_mark,
             options: &anchors.options,
@@ -1068,6 +1082,8 @@ fn mark_sets(anchors: &Anchors) -> [MarkSet<'_>; 2] {
             selection: &anchors.plain_selection,
             segments: None,
             handles: HandlesShown::OneAnchor,
+            segment_handles: false,
+            several: anchors.plain_selection.selected_len() > 1,
             shown: anchors.shown,
             segment_mark: SegmentMark::default(),
             options: &anchors.options,
@@ -1256,8 +1272,8 @@ fn handle_end_fill(style: HandleStyle) -> MarkFill {
 
 /// The egui shapes `BezierOverlay` paints for `set` under `BezierTool::Anchors`, in its order, except that the handle
 /// ends are sized with the anchors ([`handle_end_side`]) and Solid and Large ends are filled with the path's color
-/// ([`handle_end_fill`]), every selected segment is marked, its ends count as selected points ([`selected_points`]),
-/// and every handle whose line reaches near `rect` is drawn: visible outlines, the selected segments near `rect`, then
+/// ([`handle_end_fill`]), every selected segment is marked and shows its own handles ([`handles_of`]), and
+/// every handle whose line reaches near `rect` is drawn: visible outlines, the selected segments near `rect`, then
 /// of the anchors near `rect` and the handles that reach near it: every handle's line, then every handle's end, then
 /// every anchor. Each anchor and handle end paints over a ring in the halo color just outside its edge, and its fill
 /// and edge are one shape under `joins`.
@@ -1383,14 +1399,13 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
         return;
     }
     // The handles of anchors selected in paths other than the edited one.
-    let count = selected_points(set);
     for path in set.paths {
         if set.selection.path == Some(path.key) || !selected.listed.contains(&path.key) {
             continue;
         }
         let own = PathSelection::new(Some(path.key), Vec::new(), None);
         let listed = |key: u64, knot: KnotRef| selected.others.contains(&(key, knot));
-        for (_, knot, end) in handles_of(std::slice::from_ref(path), &own, None, listed, count, set.handles, view) {
+        for (_, knot, end) in handles_of(std::slice::from_ref(path), &own, None, listed, set.several, set.handles, view) {
             if reaches(path, knot, end) {
                 handle(&mut lines, &mut ends, path, knot, end);
             }
@@ -1449,29 +1464,24 @@ fn picked_segments(segments: Option<&SelectedSegments>, path: u64) -> &[KnotRef]
     segments.and_then(|all| all.get(&path)).map_or(&[], Vec::as_slice)
 }
 
-/// The number of selected points `HandlesShown::OneAnchor` counts: the anchors `set.selection` selects and both ends of
-/// every selected segment, so a selected segment is always more than one.
-fn selected_points(set: &MarkSet<'_>) -> usize {
-    let segments: usize = set.segments.map_or(0, |all| all.values().map(Vec::len).sum());
-    set.selection.selected_len() + 2 * segments
-}
-
 /// The handles that show for `set`, in path order, in then out: each path's index, the knot and the end on screen.
 fn shown_handles(set: &MarkSet<'_>, selected: &Selected, view: &CanvasView) -> Vec<(usize, KnotRef, egui::Pos2)> {
     let has_anchor = |path, knot| selected.has_anchor(path, knot);
-    handles_of(set.paths, set.selection, set.segments, has_anchor, selected_points(set), set.handles, view)
+    let segments = set.segments.filter(|_| set.segment_handles);
+    handles_of(set.paths, set.selection, segments, has_anchor, set.several, set.handles, view)
 }
 
-/// The handles that show, with `segments` the selected segments, `has_anchor` answering whether a knot is a selected
-/// anchor and `count` the number of selected points ([`selected_points`]). A selected segment has two handles, the out
-/// handle of its first anchor and the in handle of its second; `HandlesShown::OneAnchor` shows neither. A retracted handle and the handles of a subpath
-/// the selection does not show are left out.
+/// The handles that show, with `segments` the selected segments that show theirs, `has_anchor` answering whether a knot is a selected
+/// anchor and `several` whether more than one point is selected ([`Anchors::several`]). A selected segment has two
+/// handles, the out handle of its first anchor and the in handle of its second, which show whatever `shown` is;
+/// `HandlesShown::OneAnchor` leaves out the anchors' handles while `several`. A retracted handle and the handles of a
+/// subpath the selection does not show are left out.
 fn handles_of(
     paths: &[EditPath],
     sel: &PathSelection,
     segments: Option<&SelectedSegments>,
     has_anchor: impl Fn(u64, KnotRef) -> bool,
-    count: usize,
+    several: bool,
     shown: HandlesShown,
     view: &CanvasView,
 ) -> Vec<(usize, KnotRef, egui::Pos2)> {
@@ -1488,16 +1498,12 @@ fn handles_of(
         for knot_ref in path.knot_refs().filter(|k| sel.shows(path.key, k.subpath)) {
             let Some(knot) = path.knot(knot_ref) else { continue };
             for side in [HandleSide::In, HandleSide::Out] {
-                let of_selection = || {
-                    has_anchor(path.key, knot_ref)
-                        || next_to_selected(path, &has_anchor, knot_ref, side)
-                        || (side == HandleSide::Out && starts.contains(&knot_ref))
-                        || (side == HandleSide::In && ends.contains(&knot_ref))
-                };
+                let of_anchor = || has_anchor(path.key, knot_ref) || next_to_selected(path, &has_anchor, knot_ref, side);
+                let of_segment = if side == HandleSide::Out { starts.contains(&knot_ref) } else { ends.contains(&knot_ref) };
                 let wanted = match shown {
                     HandlesShown::All => true,
-                    HandlesShown::OneAnchor => count == 1 && of_selection(),
-                    _ => of_selection(),
+                    HandlesShown::OneAnchor => of_segment || (!several && of_anchor()),
+                    _ => of_segment || of_anchor(),
                 };
                 if wanted && !knot.retracted(side) {
                     out.push((index, knot_ref, view.to_screen(knot.handle(side))));
