@@ -1590,7 +1590,12 @@ mod tests {
         let (source, other, link) = (dir.join("source.vectorcraft"), dir.join("other.vectorcraft"), dir.join("link.vectorcraft"));
         std::fs::write(&source, b"source").unwrap();
         std::fs::write(&other, b"other").unwrap();
-        let lossy = (source.to_string_lossy().into_owned(), vec!["hidden layers".to_owned()]);
+        let mut s = Session::new();
+        s.add_document(Document::new(100.0, 100.0), None);
+        let st = s.doc_mut().unwrap();
+        st.imported_from = Some(source.to_string_lossy().into_owned());
+        st.import_losses = vec!["hidden layers".to_owned()];
+        let lossy = super::super::lossy_source(st, &json!({})).unwrap();
         let doc = Document::new(100.0, 100.0);
         let format = super::super::format("vectorcraft").unwrap();
         let path = link.to_string_lossy();
