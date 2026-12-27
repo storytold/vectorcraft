@@ -34,9 +34,9 @@ use craft::ui::style::TypeRole;
 use craft::ui::text::NumberField;
 use craft_geom::{BezPath, Point};
 use serde_json::{Value, json};
-use vectorcraft_doc::Unit;
 use vectorcraft_engine::cmd::newdoc::{ArtboardLayout, ArtboardOrder, rearrange_grid};
 use vectorcraft_tools::Overlay;
+pub(super) use vectorcraft_ui_dialogs::rearrange_artboards::length_kind;
 
 use super::host::preview_canvas;
 use super::layer_options::check;
@@ -150,21 +150,6 @@ impl RearrangeValues {
     /// A grid has a count to set; one row or column has none.
     fn is_grid(&self) -> bool {
         matches!(self.layout, ArtboardLayout::GridByRow | ArtboardLayout::GridByColumn)
-    }
-}
-
-/// The length unit a document unit shows as.
-pub(super) fn length_kind(unit: Unit) -> UnitKind {
-    match unit {
-        Unit::Picas => UnitKind::Picas,
-        Unit::Inches => UnitKind::Inches,
-        Unit::Millimeters => UnitKind::Millimetres,
-        Unit::Centimeters => UnitKind::Centimetres,
-        Unit::Pixels => UnitKind::Pixels,
-        Unit::Meters => UnitKind::Metres,
-        Unit::Yards => UnitKind::Yards,
-        Unit::Feet | Unit::FeetInches => UnitKind::Feet,
-        _ => UnitKind::Points,
     }
 }
 

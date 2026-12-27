@@ -2,6 +2,7 @@ use craft::behavior::dock::Action;
 use craft::ui::canvas::{ViewCommands, ViewRequest};
 use craft::ui::contract::{Politeness, announce};
 use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
+pub(crate) use vectorcraft_ui_dialogs::menus::run::opt_bool;
 
 use super::invoke::open_menu_dialog;
 use super::model::home_key;
@@ -75,15 +76,6 @@ pub(crate) fn only_params(p: &Value, keys: &[&str]) -> Result<(), String> {
             None => Ok(()),
         },
         got => Err(format!("the params must be an object, not {got}")),
-    }
-}
-
-/// An optional `{key?: bool}` param: none when it is omitted or null (the commands then toggle).
-pub(crate) fn opt_bool(p: &Value, key: &str) -> Result<Option<bool>, String> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Bool(b)) => Ok(Some(*b)),
-        Some(_) => Err(format!("`{key}` must be true or false")),
     }
 }
 

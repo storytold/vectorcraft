@@ -9,6 +9,9 @@ use craft::ui::runtime::frame;
 use craft::ui::style::StyleCx;
 use craft_geom::{Affine, Point, Rect, Vec2};
 use egui::{Color32, Ui, pos2, vec2};
+pub(crate) use vectorcraft_ui_dialogs::canvas::raster::color_image_owned;
+#[cfg(test)]
+pub(crate) use vectorcraft_ui_dialogs::canvas::raster::{assert_handed_over, clear_handed_over};
 
 use super::artboards::{artboard_paper, paper_color, shows_artboards, shows_transparency_grid};
 use super::cursor::{INKS_RETRY_SECS, STILL_SECS, still_wait};
@@ -26,22 +29,6 @@ const RENDER_FAILED: &str = "The canvas couldn't draw the document in this view"
 /// [`vectorcraft_render::decode_failures`] was `failed`, for want of memory for its inks.
 fn lacks_inks(failed: u64) -> bool {
     vectorcraft_render::DecodeFailures::since(failed).no_memory_for_inks()
-}
-
-/// The raster `img` rendered in words ([`vectorcraft_render::Renderer::render_words`]) as an egui
-/// image, in the buffer `img` holds: a word and a [`egui::Color32`] are both four bytes aligned to
-/// four, so the pixels are not copied. A raster whose pixels don't match its size gives an empty
-/// image of that size.
-pub(crate) fn color_image_owned(img: vectorcraft_render::Rendered<Vec<u32>>) -> egui::ColorImage {
-    #[cfg(test)]
-    HANDED_OVER.with(|p| p.set(img.pixels.as_ptr() as usize));
-    let size = [img.width as usize, img.height as usize];
-    if size[0].saturating_mul(size[1]) == img.pixels.len() {
-        let pixels: Vec<egui::Color32> = bytemuck::allocation::try_cast_vec(img.pixels).unwrap_or_else(|(_, v)| bytemuck::cast_slice(&v).to_vec());
-        egui::ColorImage::new(size, pixels)
-    } else {
-        egui::ColorImage::new(size, vec![egui::Color32::TRANSPARENT; size[0].saturating_mul(size[1])])
-    }
 }
 
 /// The pixels of the `w`×`h` frame through `view` to render again for `doc`, when only the document
@@ -1748,8 +1735,6 @@ thread_local! {
     pub(crate) static TEST_STACK_BUDGET: std::cell::Cell<u64> = const { std::cell::Cell::new(vectorcraft_render::STACK_WORK_BUDGET) };
     /// The most bytes a drag's layers hold together in unit tests ([`most_layer_bytes`]).
     pub(crate) static TEST_LAYER_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_KEPT_BYTES) };
-    /// The address of the words the last [`color_image_owned`] on this thread was given.
-    static HANDED_OVER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many whole frames [`render_job`] rendered on this thread, the frames without the objects
     /// a drag moves ([`DragLayers`]) included.
     pub(crate) static WHOLE_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1765,22 +1750,6 @@ thread_local! {
 #[cfg(test)]
 fn counted(counter: &'static std::thread::LocalKey<std::cell::Cell<usize>>) {
     counter.with(|c| c.set(c.get() + 1));
-}
-
-/// Clears what [`assert_handed_over`] checks, before the image it checks is made.
-#[cfg(test)]
-pub(crate) fn clear_handed_over() {
-    HANDED_OVER.with(|p| p.set(0));
-}
-
-/// Asserts that `image` was made by [`color_image_owned`] on this thread since
-/// [`clear_handed_over`], in the words it was given: the pixels were handed over, not copied.
-#[cfg(test)]
-#[track_caller]
-pub(crate) fn assert_handed_over(image: &egui::ColorImage, what: &str) {
-    let given = HANDED_OVER.with(std::cell::Cell::get);
-    assert!(given != 0, "{what}: the image is made from words handed over");
-    assert_eq!(image.pixels.as_ptr() as usize, given, "{what}: the image holds the words it was given, not a copy");
 }
 
 /// [`render_ms`] in unit tests: the time [`TEST_RENDER_MS`] holds.

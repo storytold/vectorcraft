@@ -133,7 +133,7 @@ fn add_swatches_pastes_the_characters_with_their_color_at_the_selection() {
     panel.click_role("Add Swatches", Role::RADIO_BUTTON);
     panel.click("OK");
     let mut app = panel.app();
-    assert!(swatch_conflict::id(&app).is_none());
+    assert!(swatch_conflict::id(&*app).is_none());
     assert_eq!(text_at(&app, into), "aHid");
     assert_eq!(fill_of(&app, into, "Hi"), (Some("Brand 2".into()), Color::from_hex("#ff0000").unwrap()));
     assert_eq!(selection(&app), (into, 3, 3));
@@ -170,7 +170,7 @@ fn cancel_pastes_no_characters_and_keeps_the_selection() {
     panel.frame();
     panel.click("Cancel");
     let mut app = panel.app();
-    assert!(swatch_conflict::id(&app).is_none());
+    assert!(swatch_conflict::id(&*app).is_none());
     assert_eq!((type_at(&app, into), brands(&app), undo_steps(&app), selection(&app)), before);
     paste_asks(&mut app);
 }
