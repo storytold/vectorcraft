@@ -21,7 +21,6 @@ vectorcraft-cad = { workspace = true }
 vectorcraft-color = { workspace = true }
 vectorcraft-doc = { workspace = true }
 vectorcraft-engine-base = { workspace = true }
-vectorcraft-format = { workspace = true }
 vectorcraft-js = { workspace = true }
 vectorcraft-pdf = { workspace = true }
 vectorcraft-plugins = { workspace = true }
@@ -37,6 +36,8 @@ js-sys = "0.3"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # The computer's time zone (local_time.rs). Already in Cargo.lock with the crates `clock` uses.
 chrono = { workspace = true, features = ["clock"] }
+# How a script's file is saved (files.rs). The browser has no files to save.
+vectorcraft-format = { workspace = true }
 
 [dev-dependencies]
 # The features the engine's tests turn on, so that this crate's test build is the workspace's (`cargo xtask shards`).
