@@ -97,7 +97,7 @@ fn record(
         | bit(!options.anti_alias, 16)
         | bit(options.preserve_shape == PreserveShape::ClippingMask, 17);
     let _ = writeln!(keys, "{word} /Int (AIDeformOptionsKey) ,");
-    if options.keep_stroke_weight {
+    if options.distort_appearance && options.keep_stroke_weight {
         let _ = writeln!(keys, "1 /Bool ({KEEP_STROKE_WEIGHT_KEY}) ,");
     }
     let _ = writeln!(keys, "{} /Int (AIDeformFidelityKey) ,", fidelity as i64);
