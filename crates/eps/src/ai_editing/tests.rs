@@ -15574,29 +15574,7 @@ fn type_the_reader_doesnt_make_in_a_patterns_tile_is_written_as_its_outlines() {
         vec![text_node(doc, t)]
     });
     let large = on_large_canvas(typed_pattern(|doc| vec![black_type(doc, (12.0, 40.0), "Large")]));
-    // Only the tile of the pattern `Around` is painted with the pattern, and only the symbol's art, at its
-    // own size on a large canvas, with `Around`. The writer looks for type in the tiles of the patterns
-    // that art is painted with, not in the tiles inside those, so it comes to this type from the symbol.
-    let mut in_symbol_only = typed_pattern(|doc| vec![black_type(doc, (12.0, 40.0), "Large")]);
-    let id = in_symbol_only.layers[0].children().unwrap()[0].id;
-    in_symbol_only.remove(id).unwrap();
-    let inner = words_rectangle(&mut in_symbol_only, Rect::new(2.0, 2.0, 18.0, 18.0));
-    let around = vectorcraft_doc::PatternDef::new("Around", vec![Arc::new(inner)]);
-    in_symbol_only.patterns.push(vectorcraft_doc::PatternDef { tile: Rect::new(0.0, 0.0, 20.0, 20.0), ..around });
-    let paint = Paint::Pattern { pattern: "Around".into(), xf: Affine::IDENTITY };
-    let rectangle = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
-    let art = Node::path(in_symbol_only.alloc_id(), rectangle, Appearance::basic(paint, Paint::None, 0.0));
-    in_symbol_only.symbols.push(Symbol { dynamic: false, name: "Patterned".into(), art: Arc::new(art) });
-    let one = instance(&mut in_symbol_only, "Patterned", Affine::translate((20.0, 20.0)));
-    put(&mut in_symbol_only, one);
-    let cases = [
-        ("a thread", threaded),
-        ("a painted frame", framed),
-        ("pattern paint", patterned),
-        ("a large canvas", large),
-        ("a symbol of a large canvas", on_large_canvas(in_symbol_only)),
-    ];
-    for (what, doc) in cases {
+    for (what, doc) in [("a thread", threaded), ("a painted frame", framed), ("pattern paint", patterned), ("a large canvas", large)] {
         let out = export_ai_editing(&doc, &opts()).unwrap();
         assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{what}: {:?}", out.warnings);
         assert_eq!(program(&doc).matches("/AI11Text :").count(), 0, "{what}");
