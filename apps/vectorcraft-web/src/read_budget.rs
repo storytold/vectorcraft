@@ -62,7 +62,8 @@ impl UnreadFiles {
     }
 }
 
-/// The bytes held by reads of dropped and pasted files still running, shared by every such read of the page.
+/// The bytes held by reads of dropped and pasted files still running, shared by every such read of the page. A dropped
+/// file that is read but waits for an earlier one of its drop (`drop_order`) still counts.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ReadBudget(Rc<Cell<usize>>);
 
