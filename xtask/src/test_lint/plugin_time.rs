@@ -328,7 +328,7 @@ impl Imports {
     /// own crate.
     fn is_wat(&self, path: &str, at: usize) -> bool {
         path.strip_suffix("::wat").is_some_and(|name| self.is_crate(name, at))
-            || matches!(self.named(path, at), Some(Named::Module | Named::Glob))
+            || self.named(path, at) == Some(Named::Module)
             || (self.own && path.rsplit("::").next() == Some("wat"))
     }
 
@@ -337,7 +337,7 @@ impl Imports {
         let path = norm(&m[path_start(m, at)..at]);
         match path.trim_end_matches("::") {
             "" => self.named(name, at) == Some(Named::Builder),
-            module => BUILDERS.contains(&name) && self.is_wat(module, at),
+            module => BUILDERS.contains(&name) && (self.is_wat(module, at) || self.named(module, at) == Some(Named::Glob)),
         }
     }
 }
@@ -410,6 +410,8 @@ mod tests {
             ("use crate::fixtures::*;\n", "assert!(wat::tool(\"pen\").is_some());"),
             ("use super::*;\nuse crate::wat;\n", "assert!(wat::tool(\"pen\").is_some());"),
             ("use crate::wat::tool;\n", "assert!(tool(\"pen\").is_some());"),
+            // The `wat` can be a module of the parent.
+            ("use super::*;\nuse wat::tool as make;\n", "assert!(make(\"pen\").is_some());"),
             ("use vectorcraft_plugins::wat as tpl;\n", "app.tool(\"pen\");\ntpl::string(\"a\");"),
             ("use crate::menus as plugins;\n", "assert!(plugins::wat::tool(\"pen\").is_some());"),
             ("use vectorcraft_plugins as plugins;\n", "use crate::menus as plugins;\nassert!(plugins::wat::tool(\"pen\").is_some());"),

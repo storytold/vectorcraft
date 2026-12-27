@@ -324,7 +324,8 @@ fn font_changes(file: &File, t: &TestFn) -> Vec<usize> {
         let options = || {
             enclosing_open(m, at).is_some_and(|open| {
                 let pattern = matching(m, open).is_some_and(|close| m[..close].trim_ascii_end().ends_with(b".."));
-                m[..open].trim_ascii_end().ends_with(b"LoadOptions") && !pattern
+                let before = m[..open].trim_ascii_end().strip_suffix(b"LoadOptions");
+                before.is_some_and(|before| !before.last().is_some_and(|&c| is_ident(c))) && !pattern
             })
         };
         assigned.or_else(|| value.strip_prefix(':').filter(|_| options())).is_some_and(|on| !on.starts_with('=') && !starts_with_literal(on, "false"))
@@ -861,6 +862,7 @@ json!({\"command\": \"text.rescanFonts\"})
             "load_with(\"a.svg\", &bytes, &LoadOptions { native: true, load_document_fonts: false }).unwrap();",
             "assert!(matches!(opts, LoadOptions { load_document_fonts: true, .. }));",
             "let kept = Kept { load_document_fonts: true };",
+            "let shown = PreviewLoadOptions { load_document_fonts: true };",
             "s.execute(\"prefs.get\", &json!({\"key\": \"fontsFolder\"})).unwrap();",
             "assert_eq!(steps(&s), [json!({\"command\": \"text.rescanFonts\"})]);",
             "s.execute(\"command.describe\", &json!({\"id\": \"text.rescanFonts\"})).unwrap();",

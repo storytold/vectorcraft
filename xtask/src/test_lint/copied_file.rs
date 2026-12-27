@@ -209,6 +209,8 @@ mod tests {
             "impl Page {\n    fn read(&self, bytes: &[u8]) {\n        self.keep(Arc::new(Vec::from(bytes)));\n    }\n}\n",
             "fn read<R: Into<Kept>>(\n    bytes: &[u8]) {\n    keep(Arc::new(Vec::from(\n        bytes,\n    )));\n}\n",
             "fn read(app: &mut App) {\n    let keep = |bytes: &[u8]| app.file = Arc::new(bytes.to_vec());\n    keep(&app.icon);\n}\n",
+            // The `>` of the `->` closes no generic list, so `bytes` is the second parameter.
+            "fn keep(_: Result<fn() -> u8, E>, bytes: &[u8]) {\n\n    show(Arc::new(bytes.to_vec()));\n}\n",
             // A closure with the name of its parameter.
             "fn read() {\n    let bytes = |bytes: &[u8]| Arc::new(bytes.to_vec());\n    keep(bytes(&[1, 2, 3]));\n}\n",
             "fn read(bytes: &[u8]) -> Arc<Vec<u8>> {\n\n    Arc::<Vec<u8>>::new(bytes.to_vec())\n}\n",

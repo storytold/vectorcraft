@@ -5458,6 +5458,8 @@ fn closure_param_patterns(params: &str) -> Vec<&str> {
     for (i, &c) in b.iter().enumerate() {
         match c {
             b'(' | b'[' | b'{' | b'<' => depth += 1,
+            // The `>` of a `->` closes nothing.
+            b'>' if i > 0 && b[i - 1] == b'-' => {}
             b')' | b']' | b'}' | b'>' => depth = depth.saturating_sub(1),
             b':' if depth == 0 && !typed && b.get(i + 1) != Some(&b':') && (i == 0 || b[i - 1] != b':') => {
                 out.push(&params[start..i]);
