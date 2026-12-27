@@ -79,7 +79,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert Anchor Point",
             [],
             None,
-            "{id (a path, or type on a path), subpath?, anchor, to: \"corner\"|\"smooth\", x?, y?, drawn?: bool (false; true: as in path.moveAnchor)} (smooth with x/y: out handle there, in handle mirrored; without: as the Curvature tool curves a point, along the circle through it and its neighbours, or at an open end one handle into the curve)",
+            "{id (a path, or type on a path), subpath?, anchor, to: \"corner\"|\"smooth\", x?, y?, at?: [x,y], drawn?: bool (false; true: as in path.moveAnchor)} (smooth with x/y: out handle there, in handle mirrored; without: as the Curvature tool curves a point, along the circle through it and its neighbours, or at an open end one handle into the curve; at moves the anchor and both handles there before it is converted)",
             has_doc,
             |s, p| on_canvas(s, p, "path.convertAnchor", convert_anchor)
         ),

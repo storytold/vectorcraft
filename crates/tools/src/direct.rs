@@ -3447,7 +3447,7 @@ impl DirectSelectionTool {
             if drag.space {
                 // Resume at the accepted handle even when it was snapped away from the pointer.
                 drag.offset = drag.handle - drag.last;
-                self.handle_snap = HandleSnap::default();
+                self.handle_snap.reset_at(drag.translated.then_some(drag.at));
                 self.snapped = false;
                 self.guides.clear();
             }

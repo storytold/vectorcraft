@@ -1849,6 +1849,54 @@ fn anchor_point_tool_click_on_a_handle_retracts_it() {
     assert_eq!(path(&s, id).subpaths[0].anchors[0], smooth);
 }
 
+/// Held Space moves an anchor together with the handles the Anchor Point tool has shaped so far, and
+/// the drag shapes them from the moved anchor once it is let go. Released with Space held or after
+/// it, the drag is one undo step.
+#[test]
+fn anchor_point_tool_space_moves_the_anchor_with_its_shaped_handles() {
+    let v = ViewInfo { snap_to_point: false, snap_to_pixel: false, snap_to_grid: false, ..view() };
+    let space = Mods { space: true, ..Mods::default() };
+    let at = Point::new(220.0, 330.0);
+    // (the press, the last pointer position, the handles after a release with Space held, after it)
+    let cases = [
+        // An anchor: mirrored handles are pulled out.
+        ((200.0, 300.0), (260.0, 350.0), [(190.0, 290.0), (250.0, 370.0)], [(180.0, 310.0), (260.0, 350.0)]),
+        // The outgoing handle: the incoming one only moves with the anchor.
+        ((240.0, 320.0), (280.0, 340.0), [(180.0, 310.0), (250.0, 370.0)], [(180.0, 310.0), (280.0, 340.0)]),
+    ];
+    for (press, last, held, after) in cases {
+        for (let_go, [h_in, h_out]) in [(false, held), (true, after)] {
+            let mut s = session();
+            s.prefs.show_handles_multiple_anchors = true;
+            let anchors = json!([{"x": 100, "y": 300}, {"x": 200, "y": 300, "in": [160, 280], "out": [240, 320]}, {"x": 300, "y": 300}]);
+            let id = NodeId(s.execute("path.create", &json!({"anchors": anchors})).unwrap()["id"].as_u64().unwrap());
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            let (before, undo) = (path(&s, id), undo_steps(&s));
+            s.select_tool("anchorPoint", v).unwrap();
+            s.pointer(&PointerEvent::new(PointerKind::Down, press.0, press.1), v).unwrap();
+            s.pointer(&PointerEvent::new(PointerKind::Drag, 230.0, 340.0), v).unwrap();
+            s.pointer(&PointerEvent::new(PointerKind::Drag, 240.0, 350.0).with_mods(space), v).unwrap();
+            s.pointer(&PointerEvent::new(PointerKind::Drag, 250.0, 370.0).with_mods(space), v).unwrap();
+            if let_go {
+                s.pointer(&PointerEvent::new(PointerKind::Drag, last.0, last.1), v).unwrap();
+                s.pointer(&PointerEvent::new(PointerKind::Up, last.0, last.1), v).unwrap();
+            } else {
+                s.pointer(&PointerEvent::new(PointerKind::Up, 250.0, 370.0).with_mods(space), v).unwrap();
+            }
+            let what = format!("pressed at {press:?}, Space let go: {let_go}");
+            let after = path(&s, id);
+            let a = after.subpaths[0].anchors[1];
+            assert_eq!((a.p, a.h_in, a.h_out), (at, Point::from(h_in), Point::from(h_out)), "{what}");
+            for i in [0, 2] {
+                assert_eq!(after.subpaths[0].anchors[i], before.subpaths[0].anchors[i], "{what}: the other anchors stay");
+            }
+            assert_eq!(undo_steps(&s), undo + 1, "{what}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(path(&s, id), before, "{what}: one undo step");
+        }
+    }
+}
+
 #[test]
 fn scissors_opens_closed_path() {
     let mut s = session();

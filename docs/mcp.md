@@ -15310,7 +15310,13 @@ selection (both ends of one, closing it); anything else is refused. `path.conver
 Scissors tool sends `path.split` with `cutWidthProfile: true`, which also divides an open path's width profile between the
 pieces or rotates a closed path's, so the widths stay in place. The preference `scissorsCutWidthProfile` is stored but no
 longer read. With the Anchor Point tool, a `pointer_gesture` that sets `mods.shift` on `down` moves the anchor; one that leaves Shift off on `down` and sets
-`mods.shift` on later `drag` events pulls out handles at 45° steps round the anchor (General › Constrain Angle). `path.split`,
+`mods.shift` on later `drag` events pulls out handles at 45° steps around the anchor (General › Constrain Angle). While
+`mods.space` is set on `drag` events that shape an anchor's handles, the anchor moves with the handles shaped so far, as far
+as the pointer. Releasing Shift drops the angle constraint, including while Space is held. Later `drag` events without
+Space shape the handles from the moved anchor. The tool sends the move as `at: [x, y]`,
+an optional param of `path.convertAnchor` and `path.setHandle`: the anchor goes there, its handles with it, before they are
+shaped. Omit `at` or pass `null` to leave the anchor in place. Each coordinate must be finite and within 1e9 pt of
+the origin, and the edit must fit the document's canvas. `path.split`,
 at an anchor or at `segment` and `t`, leaves the first anchor of the piece after the cut selected alone, and a Direct
 Selection press on two anchors on top of each other takes the selected one. The paths that `path.cutAtAnchors` and
 `path.split` make keep the source path's fill and stroke settings (weight, paint, caps, joins, dashes, width profile,
@@ -28657,8 +28663,13 @@ so its point at `t` moves by (dx, dy), turning a straight spine into a curve (`p
 Replace Spine also gives each key a point on it. A point put inside a curved segment shortens the handles at the
 segment's ends and keeps the curve: with `proportional` the factor comes from the handle as displayed and applies to
 the shortened handles, and with `proportional` or `link` a handle already where it is displayed records no undo step.
-That edit opens a closed spine at its first point; when it is `moveAnchor` with `handle` on that point, it shapes both
-segments that meet there. Moving a key moves its end of the spine.
+That edit opens a closed spine at its first point; when it is `moveAnchor` with `handle` on that point, or `convertAnchor`
+with `x` and `y` or to `corner`, it shapes both segments that meet there. `at: [x, y]` in `convertAnchor`, and in
+`moveAnchor` with `handle`, first moves the point there with its handles and the key on it. At the first point of a closed
+spine, `at` moves the start and leaves the end and last key in place. With `at` and `handle: "in"`, the incoming
+handle on the end shares the edited start's handle position. A retracted handle stays on its own point. With
+`handle: "out"` or `convertAnchor`, the end takes the handle offsets of the start. Moving a key moves its end of the
+spine.
 A geometry effect (Transform, for example) of a blend, or of a group or layer round it, moves the art but not the spine.
 While the blend or one of its keys is selected, a Direct Selection press (`pointer_gesture`) takes a spine point where
 the spine is. Otherwise it takes one of such a blend only where the effect draws the blend frontmost under the pointer,

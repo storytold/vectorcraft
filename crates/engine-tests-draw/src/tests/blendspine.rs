@@ -557,3 +557,145 @@ fn a_linked_spine_handle_makes_the_point_smooth() {
     assert_eq!(spec(&s, g), before);
     assert_eq!(undo(&s), done);
 }
+
+/// Held Space moves a spine point together with the handles the Anchor Point tool has shaped so
+/// far, and the drag shapes them from the moved point once it is let go, as one undo step.
+#[test]
+fn anchor_point_tool_space_moves_a_spine_point_with_its_shaped_handles() {
+    use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
+
+    let view = ViewInfo { smart_guides: false, snap_to_point: false, snap_to_pixel: false, snap_to_grid: false, ..ViewInfo::default() };
+    let space = Mods { space: true, ..Mods::default() };
+    let at = Point::new(65.0, 35.0);
+    // (the press, the handles after a release with Space held, the handles after a later one)
+    let cases = [
+        // The point: mirrored handles are pulled out.
+        ((55.0, 5.0), [(45.0, 15.0), (85.0, 55.0)], [(35.0, 35.0), (95.0, 35.0)]),
+        // Its outgoing handle: the incoming one only moves with the point.
+        ((55.0, 35.0), [(65.0, 5.0), (85.0, 55.0)], [(65.0, 5.0), (95.0, 35.0)]),
+    ];
+    for (press, held, after) in cases {
+        for (let_go, handles) in [(false, held), (true, after)] {
+            let mut s = session();
+            s.prefs.show_handles_multiple_anchors = true;
+            let (_, _, g) = blend(&mut s);
+            s.execute("object.blend.spine.addAnchor", &json!({"id": g.0, "x": 55, "y": 5})).unwrap();
+            s.execute("object.blend.spine.convertAnchor", &json!({"id": g.0, "anchor": 1, "to": "smooth", "x": 55, "y": 35})).unwrap();
+            s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+            let before = spec(&s, g);
+            s.select_tool("anchorPoint", view).unwrap();
+            s.pointer(&PointerEvent::new(PointerKind::Down, press.0, press.1), view).unwrap();
+            s.pointer(&PointerEvent::new(PointerKind::Drag, 75.0, 25.0), view).unwrap();
+            s.pointer(&PointerEvent::new(PointerKind::Drag, 80.0, 45.0).with_mods(space), view).unwrap();
+            s.pointer(&PointerEvent::new(PointerKind::Drag, 85.0, 55.0).with_mods(space), view).unwrap();
+            if let_go {
+                s.pointer(&PointerEvent::new(PointerKind::Drag, 95.0, 35.0), view).unwrap();
+                s.pointer(&PointerEvent::new(PointerKind::Up, 95.0, 35.0), view).unwrap();
+            } else {
+                s.pointer(&PointerEvent::new(PointerKind::Up, 85.0, 55.0).with_mods(space), view).unwrap();
+            }
+            let a = spec(&s, g).spine.unwrap().subpaths[0].anchors[1];
+            let near = [(a.p, at), (a.h_in, Point::from(handles[0])), (a.h_out, Point::from(handles[1]))];
+            assert!(near.iter().all(|(p, q)| p.distance(*q) < 1e-9), "pressed at {press:?}, Space let go: {let_go}: {a:?}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(spec(&s, g), before, "one undo step");
+        }
+    }
+}
+
+/// `at` moves a spine point, its handles and the key on it before the point is converted or its
+/// handle placed. It needs a point, and `handle` in `moveAnchor`.
+#[test]
+fn a_spine_point_and_its_key_move_to_at_before_its_handles_are_shaped() {
+    let mut s = session();
+    let (a, b, g) = blend(&mut s);
+    let near = |p: Point, x: f64, y: f64| p.distance(Point::new(x, y)) < 1e-9;
+    s.execute("object.blend.spine.convertAnchor", &json!({"id": g.0, "anchor": 0, "to": "smooth", "x": 15, "y": 45, "at": [5, 25]})).unwrap();
+    let start = spec(&s, g).spine.unwrap().subpaths[0].anchors[0];
+    assert!(near(start.p, 5.0, 25.0) && near(start.h_out, 15.0, 45.0) && near(start.h_in, -5.0, 5.0), "{start:?}");
+    assert!(near(center(&node(&s, a)), 5.0, 25.0), "the key goes along");
+    // Linked, the other handle keeps its length and turns opposite the placed one.
+    let link = json!({"id": g.0, "anchor": 0, "handle": "out", "x": 45, "y": 65, "link": true, "at": [15, 25]});
+    s.execute("object.blend.spine.moveAnchor", &link).unwrap();
+    let start = spec(&s, g).spine.unwrap().subpaths[0].anchors[0];
+    let len = 500.0_f64.sqrt();
+    assert!(near(start.p, 15.0, 25.0) && near(start.h_out, 45.0, 65.0), "{start:?}");
+    assert!(near(start.h_in, 15.0 - 0.6 * len, 25.0 - 0.8 * len), "{start:?}");
+    // Scale both translated handles by half.
+    let half = json!({"id": g.0, "anchor": 0, "handle": "out", "x": 40, "y": 45, "proportional": true, "at": [25, 25]});
+    s.execute("object.blend.spine.moveAnchor", &half).unwrap();
+    let start = spec(&s, g).spine.unwrap().subpaths[0].anchors[0];
+    assert!(near(start.p, 25.0, 25.0) && near(start.h_out, 40.0, 45.0), "{start:?}");
+    assert!(near(start.h_in, 25.0 - 0.3 * len, 25.0 - 0.4 * len), "{start:?}");
+    assert!(near(center(&node(&s, a)), 25.0, 25.0) && near(center(&node(&s, b)), 105.0, 5.0));
+
+    let before = spec(&s, g);
+    // The blend is not selected, so only the commands can refuse points past the canvas.
+    s.execute("select.none", &json!({})).unwrap();
+    for (command, params) in [
+        ("object.blend.spine.moveAnchor", json!({"id": g.0, "anchor": 0, "x": 5, "y": 5, "at": [5, 5]})),
+        // The curve to the handle, and the key around the point.
+        ("object.blend.spine.convertAnchor", json!({"id": g.0, "anchor": 0, "to": "smooth", "x": 2e7, "y": 5, "at": [5, 5]})),
+        ("object.blend.spine.convertAnchor", json!({"id": g.0, "anchor": 0, "to": "corner", "at": [4e6 - 1.0, 5]})),
+        ("object.blend.spine.moveAnchor", json!({"id": g.0, "anchor": 0, "handle": "out", "x": 5, "y": 5, "at": [5]})),
+        ("object.blend.spine.moveAnchor", json!({"id": g.0, "anchor": 0, "handle": "out", "x": 5, "y": 5, "at": [5, 5e8]})),
+        ("object.blend.spine.convertAnchor", json!({"id": g.0, "anchor": 0, "to": "corner", "at": "5, 5"})),
+        ("object.blend.spine.convertAnchor", json!({"id": g.0, "anchor": 0, "to": "corner", "at": [5, 5e8]})),
+    ] {
+        assert!(s.execute(command, &params).is_err(), "{command} {params}");
+    }
+    assert_eq!(spec(&s, g), before);
+}
+
+/// The first edit of a closed spine opens it at its first point. Converting that point shapes both
+/// segments that meet there. `at` moves only the start, as a move of the point does, and the handle of
+/// the end is shaped from its own place.
+#[test]
+fn converting_the_first_point_of_a_closed_spine_shapes_both_ends() {
+    for at in [None, Some([20.0, 30.0])] {
+        let mut s = session();
+        let (_, _, g) = blend(&mut s);
+        let spine = id_of(&s.execute("path.create", &json!({"d": "M0 0 L200 0 L100 100 Z"})).unwrap());
+        s.execute("select.set", &json!({"ids": [g.0, spine.0]})).unwrap();
+        s.execute("object.blend.replaceSpine", &json!({})).unwrap();
+        let first = spec(&s, g).spine.unwrap().subpaths[0].anchors[0].p;
+        let mut params = json!({"id": g.0, "anchor": 0, "to": "smooth", "x": 40, "y": -20});
+        if let Some(at) = at {
+            params["at"] = json!(at);
+        }
+        s.execute("object.blend.spine.convertAnchor", &params).unwrap();
+        let path = spec(&s, g).spine.unwrap();
+        let sp = &path.subpaths[0];
+        let start = at.map_or(first, |[x, y]| Point::new(x, y));
+        let out = Point::new(40.0, -20.0);
+        let want = (craft_geom::Anchor::smooth(start, out), craft_geom::Anchor::smooth(first, first + (out - start)));
+        assert!(!sp.closed);
+        assert_eq!((sp.anchors[0], sp.anchors[sp.anchors.len() - 1]), want, "at {at:?}");
+    }
+}
+
+#[test]
+fn moving_the_first_spine_points_incoming_handle_with_at_shapes_the_closing_segment() {
+    let at = Point::new(20.0, 30.0);
+    for handle in [Point::new(40.0, -20.0), at] {
+        let mut s = session();
+        let (a, b, g) = blend(&mut s);
+        let spine = id_of(&s.execute("path.create", &json!({"d": "M0 0 L200 0 L100 100 Z"})).unwrap());
+        s.execute("select.set", &json!({"ids": [g.0, spine.0]})).unwrap();
+        s.execute("object.blend.replaceSpine", &json!({})).unwrap();
+        let first = spec(&s, g).spine.unwrap().subpaths[0].anchors[0].p;
+        let last_key = center(&node(&s, b));
+        let params = json!({"id": g.0, "anchor": 0, "handle": "in", "x": handle.x, "y": handle.y, "at": [at.x, at.y]});
+        s.execute("object.blend.spine.moveAnchor", &params).unwrap();
+        let path = spec(&s, g).spine.unwrap();
+        let sp = &path.subpaths[0];
+        let end = sp.anchors.last().unwrap();
+        assert!(!sp.closed);
+        assert_eq!(sp.anchors[0].p, at);
+        assert_eq!(sp.anchors[0].h_in, handle);
+        assert_eq!(end.p, first);
+        assert_eq!(end.h_in, if handle == at { first } else { handle });
+        assert!(center(&node(&s, a)).distance(at) < 1e-9);
+        assert_eq!(center(&node(&s, b)), last_key);
+    }
+}
