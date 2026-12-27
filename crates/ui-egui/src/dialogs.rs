@@ -271,6 +271,7 @@ pub mod live_paint_gaps {
 }
 pub mod missing_fonts;
 pub mod missing_links;
+pub mod mojikumi_sets;
 pub mod navigator_panel_options;
 pub mod new_brush;
 pub use vectorcraft_ui_dialogs::new_color_group;

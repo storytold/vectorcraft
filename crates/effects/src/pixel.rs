@@ -18,6 +18,7 @@
 mod artistic;
 mod blur;
 mod brushstrokes;
+mod canvas;
 mod distort;
 mod drawn;
 mod edges;
@@ -172,11 +173,14 @@ pub enum PixelFx {
     RoughPastels { length: f64, detail: f64, texture: Texture, scaling: f64, relief: f64, light: Light, invert: bool },
     /// Blur › Radial Blur around its Blur Center, `center` (0..1 across and down the object's
     /// bounds; (0.5, 0.5) the object's centre): along arcs (spin, an arc of `amount`°) or along
-    /// rays (zoom, the content scaled by up to about ±`amount`/2 %), averaging 2^`passes` samples.
+    /// rays (zoom, the content scaled by up to about ±`amount`/2 %), averaging 4, 16 or 32 samples
+    /// a pixel at 4 (Draft), 6 (Good) or 8 (Best) `passes`, which leaves a fine grain.
     RadialBlur { amount: f64, zoom: bool, passes: u32, center: [f64; 2] },
-    /// Blur › Smart Blur (Normal mode): each pixel averaged with the neighbours within `radius`
-    /// whose colour differs from its own by no more than `threshold` levels, over a grid of
-    /// `samples` × `samples` neighbours at most.
+    /// Blur › Smart Blur (Normal mode): the colors blurred over about `radius` where they differ by
+    /// less than the blur limit, within the object's outline; more `samples` (5, 7 or 9) blur
+    /// it more often.
+    /// Above 25, the blur limit grows more slowly at 5 times the square root of `threshold`
+    /// (50 levels at 100), while edge modes compare with the full `threshold`.
     /// The Edge Only `mode` draws the edges that `threshold` and `radius` find (`blur::smart_edges`)
     /// in white on black, and Overlay Edge draws them in white over the Normal result.
     SmartBlur { radius: f64, threshold: f64, samples: u32, mode: SmartBlurMode },
@@ -279,7 +283,8 @@ pub enum PixelFx {
     /// 1 to 4) into dots of up to `max_radius` pixels of the Document Raster Effects resolution
     /// ([`PixelSpace::line`] each), whose area follows the channel's strength.
     ColorHalftone { max_radius: f64, angles: [f64; 4] },
-    /// Pixelate › Crystallize: polygons of solid colour around random points about `cell` apart.
+    /// Pixelate › Crystallize: polygons of solid color around random points about 0.7 `cell` apart,
+    /// within the object's outline.
     Crystallize { cell: f64 },
     /// Pixelate › Mezzotint: every colour channel fully on or off against one random pattern, which
     /// `basis` turns.
@@ -299,8 +304,8 @@ pub enum PixelFx {
     /// Texture › Patchwork: squares `square` + 5 points across of the brightened colour around their
     /// centres, lit from the top as strongly as `relief` (0..25).
     Patchwork { square: f64, relief: f64 },
-    /// Texture › Stained Glass: panes about `cell` across leaded `border` / 2 wide (1..20) in
-    /// black, lit at the centre by `light` (0..10).
+    /// Texture › Stained Glass: panes about 2 `cell` across, leaded in black 0.8 `border` (1..20)
+    /// wide, lit at the center by `light` (0..10), within the object's outline.
     StainedGlass { cell: f64, border: f64, light: f64 },
     /// Texture › Texturizer: a `texture` surface scaled by `scaling` (0.5..2), in relief as strong
     /// as `relief` (0..50), lit from `light`, its heights turned over when `invert`, with its
@@ -309,7 +314,7 @@ pub enum PixelFx {
     /// Video › De-Interlace: the odd (or `even`) field lines made again from the others, by
     /// duplication or, with `interpolate`, by averaging. `basis` turns the lines.
     DeInterlace { even: bool, interpolate: bool, basis: Affine },
-    /// Video › NTSC Colors: colours a television signal can't carry made less saturated.
+    /// Video › NTSC Colors: colors too saturated for a television signal darkened until they fit.
     NtscColors,
     /// Effect › SVG Filters: an SVG `<filter>` element run on the pixels.
     Svg(crate::svg_filter::SvgFilterFx),
@@ -342,15 +347,14 @@ pub struct PixelSpace {
     /// where the Pixelate filters' patterns are anchored (so they move with the object).
     pub center: Point,
     /// The width and height of the object's bounds (document units), centred on `center`: Radial
-    /// Blur's Blur Center lies at a share of them.
+    /// Blur's Blur Center lies at a share of them, and Stained Glass's lead runs along them.
     pub size: Vec2,
     /// What the colour channels hold.
     pub channels: Channels,
     /// The height of a line of the document's raster grid (document units: 72 / Document Raster
     /// Effects Settings › Resolution), the fields De-Interlace works on.
     pub line: f64,
-    /// How far the corners of the object's bounds lie from its centre (document units): Stained
-    /// Glass's light fades out over it.
+    /// How far the corners of the object's bounds lie from its centre (document units).
     pub extent: f64,
 }
 
@@ -685,7 +689,8 @@ impl PixelFx {
                 (far - near).max(0.0)
             }
             PixelFx::RadialBlur { amount, zoom: true, center, .. } => blur::center_reach(bounds, center).0 * (blur::zoom_extent(amount).exp() - 1.0),
-            PixelFx::SmartBlur { radius, .. } => radius,
+            // These keep the object's coverage.
+            PixelFx::SmartBlur { .. } | PixelFx::Crystallize { .. } | PixelFx::StainedGlass { .. } => 0.0,
             // The Brush Strokes filters keep the object's shape.
             PixelFx::AccentedEdges { .. }
             | PixelFx::AngledStrokes { .. }
@@ -735,8 +740,6 @@ impl PixelFx {
             | PixelFx::Texturizer { .. }
             | PixelFx::DeInterlace { .. }
             | PixelFx::NtscColors => 0.0,
-            // A crystal's or pane's point inside the object reaches out by up to its cell.
-            PixelFx::Crystallize { cell } | PixelFx::StainedGlass { cell, .. } => 1.5 * cell,
             PixelFx::Svg(ref f) => f.outset(bounds),
         }
     }
@@ -744,7 +747,8 @@ impl PixelFx {
     /// How far (document units) the effect carries the colors of content that covers `bounds`:
     /// past it ([`Self::outset`]) or, for the Brush Strokes filters, Colored Pencil, Neon Glow,
     /// Plastic Wrap, Poster Edges, Rough Pastels, Underpainting, the Sketch filters that smear or
-    /// soften, Diffuse Glow, Glass, Ocean Ripple and Glowing Edges, within the object's shape.
+    /// soften, Diffuse Glow, Glass, Ocean Ripple, Glowing Edges, Unsharp Mask, Smart Blur,
+    /// Crystallize, Pointillize, Patchwork, Stained Glass and Craquelure, within the object's shape.
     pub fn carries(&self, bounds: Rect) -> f64 {
         match *self {
             PixelFx::ChalkCharcoal { .. } => sketch::chalk_carry(),
@@ -759,6 +763,8 @@ impl PixelFx {
             PixelFx::InkOutlines { length, .. } => brushstrokes::ink_carry(length),
             PixelFx::SumiE { .. } => brushstrokes::sumi_carry(),
             PixelFx::PlasticWrap { .. } => drawn::plastic_wrap_carry(),
+            // Without depth there are neither cracks nor relief.
+            PixelFx::Craquelure { depth, .. } if depth <= 0.0 => 0.0,
             PixelFx::AccentedEdges { .. }
             | PixelFx::AngledStrokes { .. }
             | PixelFx::ColoredPencil { .. }
@@ -772,7 +778,14 @@ impl PixelFx {
             | PixelFx::DiffuseGlow { .. }
             | PixelFx::Glass { .. }
             | PixelFx::OceanRipple { .. }
-            | PixelFx::GlowingEdges { .. } => self.reach(1.0).unwrap_or(0.0),
+            | PixelFx::GlowingEdges { .. }
+            | PixelFx::UnsharpMask { .. }
+            | PixelFx::SmartBlur { .. }
+            | PixelFx::Crystallize { .. }
+            | PixelFx::Pointillize { .. }
+            | PixelFx::Patchwork { .. }
+            | PixelFx::StainedGlass { .. }
+            | PixelFx::Craquelure { .. } => self.reach(1.0).unwrap_or(0.0),
             _ => self.outset(bounds),
         }
     }
@@ -781,12 +794,19 @@ impl PixelFx {
     /// raster grid `line` apart ([`PixelSpace::line`]); `None` when that is anywhere in the object
     /// (Radial Blur, the filters that turn a share of the object's tones black and white, and those
     /// that measure where the object ends). It holds for pixels up to a point in size: larger ones
-    /// reach farther, as the filters read whole pixels.
+    /// reach farther, as the filters read whole pixels. A blur narrower than a pixel reads the
+    /// adjacent pixel beyond this distance ([`super::RasterFx::narrow_blur_extra`]).
     pub fn reach(&self, line: f64) -> Option<f64> {
         match *self {
             PixelFx::RadialBlur { .. } => None,
-            PixelFx::SmartBlur { radius, mode: SmartBlurMode::Normal, .. } => Some(radius),
-            PixelFx::SmartBlur { radius, samples, .. } => Some(blur::edge_reach(radius, samples)),
+            PixelFx::SmartBlur { radius, samples, mode, .. } => {
+                let (blur, edges) = (blur::smart_reach(radius, samples), blur::edge_reach(radius, samples));
+                Some(match mode {
+                    SmartBlurMode::Normal => blur,
+                    SmartBlurMode::EdgeOnly => edges,
+                    SmartBlurMode::OverlayEdge => blur.max(edges),
+                })
+            }
             PixelFx::SmudgeStick { stroke, .. } => Some(paint::smudge_reach(stroke)),
             PixelFx::Sponge { brush, smoothness, .. } => Some(paint::sponge_reach(brush, smoothness)),
             PixelFx::AccentedEdges { width, smoothness, .. } => Some(brushstrokes::accent_reach(width, smoothness)),
@@ -813,7 +833,9 @@ impl PixelFx {
             PixelFx::ColorHalftone { max_radius, .. } => {
                 Some(3.0 * std::f64::consts::SQRT_2 * max_radius * line).filter(|d| d.is_finite()).or(Some(0.0))
             }
-            PixelFx::Crystallize { cell } => Some(1.5 * cell),
+            // The points of the crystals or panes, and the softened color around them.
+            PixelFx::Crystallize { cell } => Some(pixelate::crystallize_reach(cell)),
+            PixelFx::StainedGlass { cell, .. } => Some(texture::glass_reach(cell)),
             PixelFx::ColoredPencil { width, .. } => Some(drawn::colored_pencil_reach(width)),
             PixelFx::FilmGrain { .. } | PixelFx::Mezzotint { .. } => Some(0.0),
             PixelFx::DryBrush { size, detail, .. } => Some(artistic::dry_brush_reach(size, detail)),
@@ -851,13 +873,25 @@ impl PixelFx {
             PixelFx::Grain { .. } | PixelFx::Texturizer { .. } => Some(0.0),
             // The centres of the squares above and below, and the softened colour around them.
             PixelFx::Patchwork { square, .. } => Some(plaster::patchwork_reach(square)),
-            // The pane's point, and the softened colour around it.
-            PixelFx::StainedGlass { cell, .. } => Some(2.5 * cell),
             // The lines on either side, as far as their middle.
             PixelFx::DeInterlace { .. } => Some(2.0 * line.min(video::MAX_LINE)),
             PixelFx::NtscColors => Some(0.0),
             // A filter's object bounding box is the whole object's.
             PixelFx::Svg(_) => None,
+        }
+    }
+
+    /// How far (document units) each step looks where the effect blurs what an earlier step made, or
+    /// reads its blurred colors some way off. [`Self::reach`] holds them all, for pixels narrower than
+    /// each. Empty for the other effects.
+    pub(crate) fn steps(&self) -> Vec<f64> {
+        match *self {
+            PixelFx::Craquelure { spacing, .. } => plaster::craquelure_steps(spacing).to_vec(),
+            PixelFx::ColoredPencil { width, .. } => drawn::colored_pencil_steps(width).to_vec(),
+            PixelFx::RoughPastels { .. } => drawn::rough_pastels_steps().to_vec(),
+            PixelFx::Underpainting { brush_size, .. } => drawn::underpainting_steps(brush_size).to_vec(),
+            PixelFx::Pointillize { .. } | PixelFx::Crystallize { .. } | PixelFx::StainedGlass { .. } => vec![pixelate::CELL_SOFT],
+            _ => vec![],
         }
     }
 
@@ -916,10 +950,10 @@ impl PixelFx {
             }
             PixelFx::RadialBlur { amount, zoom, passes, center } => blur::radial(px, w, h, space, amount, zoom, passes, center),
             PixelFx::SmartBlur { radius, threshold, samples, mode: SmartBlurMode::Normal } => {
-                blur::smart(px, w, h, to_px(radius), threshold, samples)
+                blur::smart(px, w, h, space.px.max(1e-9), radius, threshold, samples)
             }
             PixelFx::SmartBlur { radius, threshold, samples, mode } => {
-                blur::smart_edges(px, w, h, to_px(radius), threshold, samples, mode == SmartBlurMode::OverlayEdge)
+                blur::smart_edges(px, w, h, space.px.max(1e-9), radius, threshold, samples, mode == SmartBlurMode::OverlayEdge)
             }
             PixelFx::AccentedEdges { width, brightness, smoothness } => brushstrokes::accented_edges(px, w, h, space, width, brightness, smoothness),
             PixelFx::AngledStrokes { balance, length, sharpness, basis } => {
@@ -1289,8 +1323,45 @@ fn pixels(data: &mut [u8], w: usize, h: usize) -> Option<&mut [[u8; 4]]> {
 /// The largest box radius the blurs use: wider boxes look the same on any raster we make.
 const MAX_BOX: usize = 1 << 17;
 
-/// Radii of three box blurs approximating a Gaussian of `sigma` pixels.
-pub fn gauss_boxes(sigma: f64) -> [usize; 3] {
+/// The passes along each axis that approximate a Gaussian.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Gauss {
+    /// One pass that takes this share of each of the two pixels beside a pixel and the rest of the
+    /// pixel itself.
+    Near(f64),
+    /// Three box passes of these radii.
+    Boxes([usize; 3]),
+}
+
+impl Gauss {
+    /// The narrowest Gaussian (σ in pixels) that is drawn. A black pixel with white pixels on all
+    /// four sides gains less than half an 8-bit level when blurred in linear light, where a small
+    /// share of white shows most.
+    const NARROWEST: f64 = 1.0 / 128.0;
+
+    /// The passes for a Gaussian of `sigma` pixels; `None` when it is narrower than
+    /// [`Self::NARROWEST`] or isn't a finite number. Up to the width of a box of three pixels, the
+    /// narrowest that whole radii make, the shares of the pixels give the blur its variance.
+    fn of(sigma: f64) -> Option<Self> {
+        if !sigma.is_finite() || sigma < Self::NARROWEST {
+            return None;
+        }
+        let variance = sigma * sigma;
+        Some(if variance < 2.0 / 3.0 { Self::Near(variance / 2.0) } else { Self::Boxes(gauss_boxes(sigma)) })
+    }
+
+    /// How many pixels away the passes along an axis carry a pixel's value.
+    fn spread(self) -> usize {
+        match self {
+            Self::Near(_) => 1,
+            Self::Boxes(radii) => radii.iter().sum(),
+        }
+    }
+}
+
+/// Radii of three box blurs approximating a Gaussian of `sigma` pixels. The radii are all zero up
+/// to a sigma of about 0.58 pixels. [`Gauss::of`] gives the passes for any width.
+fn gauss_boxes(sigma: f64) -> [usize; 3] {
     let sigma = if sigma.is_finite() { sigma.clamp(0.0, MAX_BOX as f64 / 2.0) } else { 0.0 };
     let n = 3.0;
     let w_ideal = (12.0 * sigma * sigma / n + 1.0).sqrt();
@@ -1327,6 +1398,20 @@ fn box_plane(src: &[f32], dst: &mut [f32], w: usize, r: usize) {
     }
 }
 
+/// The pass of [`Gauss::Near`] over the rows of `w` values of a plane, `side` the share of each
+/// neighbor. Past its ends a row goes on in its end values when `held`, else in zeros.
+fn near_plane(src: &[f32], dst: &mut [f32], w: usize, side: f64, held: bool) {
+    let side = side as f32;
+    for (row, out) in src.chunks_exact(w).zip(dst.chunks_exact_mut(w)) {
+        for (x, (&v, o)) in row.iter().zip(out).enumerate() {
+            let past = if held { v } else { 0.0 };
+            let before = x.checked_sub(1).and_then(|i| row.get(i)).copied().unwrap_or(past);
+            let after = row.get(x + 1).copied().unwrap_or(past);
+            *o = v + side * (before + after - 2.0 * v);
+        }
+    }
+}
+
 fn transpose<T: Copy>(src: &[T], dst: &mut [T], w: usize, h: usize) {
     for (y, row) in src.chunks_exact(w).enumerate().take(h) {
         for (x, v) in row.iter().enumerate() {
@@ -1337,18 +1422,27 @@ fn transpose<T: Copy>(src: &[T], dst: &mut [T], w: usize, h: usize) {
     }
 }
 
-/// Gaussian-blur a `w` × `h` plane of values in place (three box passes per axis, zero past the
-/// edges). Does nothing when the sizes don't match.
+/// Gaussian-blur a `w` × `h` plane of values in place, using zero past the edges. On each axis, a
+/// narrow blur mixes each value with its two neighbors in one pass. A wider blur uses three box
+/// passes. Does nothing when the sizes don't match.
 pub fn blur_plane(a: &mut Vec<f32>, w: usize, h: usize, sigma: f64) {
-    if sigma < 0.2 || w == 0 || h == 0 || w.checked_mul(h) != Some(a.len()) {
+    if w == 0 || h == 0 || w.checked_mul(h) != Some(a.len()) {
         return;
     }
-    let boxes = gauss_boxes(sigma);
+    let Some(gauss) = Gauss::of(sigma) else { return };
     let mut tmp = vec![0.0; a.len()];
     for (len, other) in [(w, h), (h, w)] {
-        for r in boxes {
-            box_plane(a, &mut tmp, len, r);
-            std::mem::swap(a, &mut tmp);
+        match gauss {
+            Gauss::Near(side) => {
+                near_plane(a, &mut tmp, len, side, false);
+                std::mem::swap(a, &mut tmp);
+            }
+            Gauss::Boxes(boxes) => {
+                for r in boxes {
+                    box_plane(a, &mut tmp, len, r);
+                    std::mem::swap(a, &mut tmp);
+                }
+            }
         }
         transpose(a, &mut tmp, len, other);
         std::mem::swap(a, &mut tmp);
@@ -1420,6 +1514,21 @@ pub(super) fn to16(px: &[[u8; 4]]) -> Vec<Px16> {
     px.iter().map(|p| p.map(|v| v as u16 * 257)).collect()
 }
 
+/// The `w` × `h` pixels `px` with `margin` clear ones on each side, so that a blur keeps what it
+/// spreads past them.
+fn with_margin<T: Copy + Default>(px: &[[T; 4]], w: usize, h: usize, margin: usize) -> Vec<[T; 4]> {
+    let wide = w + 2 * margin;
+    let mut out = vec![[T::default(); 4]; wide * (h + 2 * margin)];
+    if w > 0 {
+        for (row, line) in px.chunks_exact(w).zip(out.chunks_exact_mut(wide).skip(margin)).take(h) {
+            for (p, o) in row.iter().zip(line.iter_mut().skip(margin)) {
+                *o = *p;
+            }
+        }
+    }
+    out
+}
+
 pub(super) fn to8(v: u16) -> u8 {
     ((v as u32 + 128) / 257).min(255) as u8
 }
@@ -1489,21 +1598,57 @@ pub(super) fn box_blur(px: &mut [Px16], w: usize, r: usize) {
     box_cols(&tmp, px, w, r);
 }
 
-/// Gaussian-blur `w`-wide rows of premultiplied pixels in place (σ = `sigma` pixels, three box
-/// passes per axis, transparent past the edges).
+/// `p` with the share `side` (in 65536ths) of each of its neighbors `before` and `after`,
+/// transparent where there is none.
+fn near(p: &Px16, before: Option<&Px16>, after: Option<&Px16>, side: u64) -> Px16 {
+    let [before, after] = [before, after].map(|q| q.copied().unwrap_or_default());
+    std::array::from_fn(|c| {
+        let sum = u64::from(p[c]) * (65536 - 2 * side) + side * (u64::from(before[c]) + u64::from(after[c]));
+        ((sum + 32768) >> 16) as u16
+    })
+}
+
+/// The pass of [`Gauss::Near`] along the rows of `w` pixels ([`near`]).
+fn near_rows(src: &[Px16], dst: &mut [Px16], w: usize, side: u64) {
+    for (row, out) in src.chunks_exact(w).zip(dst.chunks_exact_mut(w)) {
+        for (x, (p, o)) in row.iter().zip(out).enumerate() {
+            *o = near(p, x.checked_sub(1).and_then(|i| row.get(i)), row.get(x + 1), side);
+        }
+    }
+}
+
+/// The pass of [`Gauss::Near`] down the columns of `w`-wide rows ([`near`]).
+fn near_cols(src: &[Px16], dst: &mut [Px16], w: usize, side: u64) {
+    let src = &src[..src.len() - src.len() % w];
+    for (i, (p, o)) in src.iter().zip(dst).enumerate() {
+        *o = near(p, i.checked_sub(w).and_then(|i| src.get(i)), src.get(i + w), side);
+    }
+}
+
+/// Gaussian-blur `w`-wide rows of premultiplied pixels in place (σ = `sigma` pixels, [`Gauss`],
+/// transparent past the edges).
 pub(super) fn gaussian(px: &mut [Px16], w: usize, sigma: f64) {
-    if sigma < 0.2 || w == 0 {
+    if w == 0 {
         return;
     }
+    let Some(gauss) = Gauss::of(sigma) else { return };
     let mut tmp = vec![[0u16; 4]; px.len()];
-    let [a, b, c] = gauss_boxes(sigma);
-    // Three horizontal then three vertical passes, alternating the two buffers.
-    box_rows(px, &mut tmp, w, a);
-    box_rows(&tmp, px, w, b);
-    box_rows(px, &mut tmp, w, c);
-    box_cols(&tmp, px, w, a);
-    box_cols(px, &mut tmp, w, b);
-    box_cols(&tmp, px, w, c);
+    match gauss {
+        Gauss::Near(side) => {
+            let side = (side * 65536.0).round() as u64;
+            near_rows(px, &mut tmp, w, side);
+            near_cols(&tmp, px, w, side);
+        }
+        Gauss::Boxes([a, b, c]) => {
+            // Three horizontal then three vertical passes, alternating the two buffers.
+            box_rows(px, &mut tmp, w, a);
+            box_rows(&tmp, px, w, b);
+            box_rows(px, &mut tmp, w, c);
+            box_cols(&tmp, px, w, a);
+            box_cols(px, &mut tmp, w, b);
+            box_cols(&tmp, px, w, c);
+        }
+    }
     // The passes visit only whole rows. The old scratch copies zeroed any partial tail.
     let end = px.len() - px.len() % w;
     px[end..].fill([0; 4]);
@@ -1542,7 +1687,7 @@ pub fn feather_fade(coverage: &[u8], w: usize, h: usize, radius: f64) -> Option<
 /// nothing when the sizes don't match.
 pub fn gaussian_rgba(data: &mut [u8], w: usize, h: usize, sigma: f64) {
     if let Some(px) = pixels(data, w, h)
-        && sigma >= 0.2
+        && Gauss::of(sigma).is_some()
     {
         let mut wide = to16(px);
         gaussian(&mut wide, w, sigma);
@@ -1559,7 +1704,7 @@ pub fn gaussian_rgba(data: &mut [u8], w: usize, h: usize, sigma: f64) {
 pub fn gaussian_rgba_linear(data: &mut [u8], w: usize, h: usize, sigma: f64) {
     use vectorcraft_doc::color::cms::lab::{linear_to_srgb, srgb_to_linear};
     if let Some(px) = pixels(data, w, h)
-        && sigma >= 0.2
+        && Gauss::of(sigma).is_some()
     {
         // Each colour is unpremultiplied, decoded (by table) and premultiplied again.
         let decode: Vec<f32> = (0..=255u8).map(|v| srgb_to_linear(f32::from(v) / 255.0)).collect();
@@ -1597,6 +1742,8 @@ pub fn gaussian_rgba_linear(data: &mut [u8], w: usize, h: usize, sigma: f64) {
 mod tests;
 #[cfg(test)]
 mod tests_brush;
+#[cfg(test)]
+mod tests_cells;
 #[cfg(test)]
 mod tests_distort;
 #[cfg(test)]

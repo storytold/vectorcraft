@@ -14,6 +14,61 @@ use super::*;
 
 include!("../../../../engine/src/tests/support/cmd/fileio/tests_aiimport.rs");
 
+/// Part of #868. A printer can hide either layer and a designer can still change the label
+/// inside its nested groups after editing and saving a PDF-compatible `.ai`.
+#[test]
+fn packaging_ai_keeps_ordered_layers_and_editable_groups_and_text() {
+    let fixture = include_bytes!("../../../../engine/tests/fixtures/ai/packaging.ai");
+    let dir = vectorcraft_testkit::TempDir::new("packaging-ai");
+    let path = dir.join("revised.ai");
+    let mut s = Session::new();
+    let opened = open(&mut s, "packaging.ai", fixture, json!({})).unwrap();
+    assert_eq!(opened["restored"], json!(false), "{opened}");
+    let (_, _, text, _) = packaging_art(&s.doc().unwrap().doc, "Mint tea");
+
+    let revised_label = "Mint tea tin";
+    s.execute("text.setText", &json!({"id": text.0, "text": revised_label})).unwrap();
+    s.execute("document.save", &json!({"path": path, "format": "ai"})).unwrap();
+
+    let mut reopened = Session::new();
+    reopened.execute("document.open", &json!({"path": path})).unwrap();
+    packaging_art(&reopened.doc().unwrap().doc, revised_label);
+
+    // The native attachment alone could mask a failure to write the editing copy for other apps.
+    let saved = std::fs::read(&path).unwrap();
+    let loaded = load_with("revised.ai", &saved, &LoadOptions { native: false, ..Default::default() }).unwrap();
+    assert!(loaded.editing_data && !loaded.restored, "{:?}", loaded.warnings);
+    let (artwork, dieline, text, cut) = packaging_art(&loaded.doc, revised_label);
+    let mut handoff = Session::new();
+    handoff.add_document(loaded.doc, None);
+    for (layer, hidden, shown) in [(dieline, cut, text), (artwork, text, cut)] {
+        handoff.execute("layer.setProps", &json!({"id": layer.0, "visible": false})).unwrap();
+        let doc = &handoff.doc().unwrap().doc;
+        assert!(!doc.is_visible(hidden) && doc.is_visible(shown));
+        handoff.execute("layer.setProps", &json!({"id": layer.0, "visible": true})).unwrap();
+    }
+}
+
+/// The dieline sits above the printed artwork. The editable label sits inside two groups,
+/// alongside a path in the inner group and a separate graphic in the outer group.
+fn packaging_art(doc: &Document, label_text: &str) -> (NodeId, NodeId, NodeId, NodeId) {
+    let [artwork, dieline] = doc.layers.as_slice() else { panic!("expected two top-level layers") };
+    assert_eq!(names(&doc.layers), ["Artwork", "Dieline"]);
+    let [background, panel] = artwork.children().unwrap().as_slice() else { panic!("expected a background and a panel") };
+    let [label, rule] = panel.children().unwrap().as_slice() else { panic!("expected a nested label and a rule") };
+    assert_eq!(panel.name.as_deref(), Some("Front panel"));
+    assert_eq!(label.name.as_deref(), Some("Label"));
+    assert!(matches!(panel.kind, NodeKind::Group { .. }) && matches!(label.kind, NodeKind::Group { .. }));
+    let [mark, text] = label.children().unwrap().as_slice() else { panic!("expected a mark and a live text object") };
+    let [cut] = dieline.children().unwrap().as_slice() else { panic!("expected a separate cut path") };
+    assert!(matches!(background.kind, NodeKind::Path { .. }) && matches!(rule.kind, NodeKind::Path { .. }));
+    assert!(matches!(mark.kind, NodeKind::Path { .. }) && matches!(cut.kind, NodeKind::Path { .. }));
+    let NodeKind::Text(label) = &text.kind else { panic!("expected the label to remain live text") };
+    assert_eq!(label.plain_text(), label_text);
+    assert!(doc.is_visible(text.id) && doc.is_visible(cut.id));
+    (artwork.id, dieline.id, text.id, cut.id)
+}
+
 /// The texts in the first layer.
 fn texts(s: &Session) -> Vec<String> {
     let art = s.doc().unwrap().doc.layers[0].children().unwrap();

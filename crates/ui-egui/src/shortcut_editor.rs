@@ -609,6 +609,9 @@ fn shown_label(e: &Entry) -> Cow<'_, str> {
     if plugin {
         return Cow::Borrowed(&e.label);
     }
+    if let Some(tool) = e.key.strip_prefix("tool:").and_then(vectorcraft_tools::tool_info) {
+        return crate::i18n::tool_name(crate::i18n::current(), tool);
+    }
     // A key is `id` or `id {params}`, and an effect's is `effect:<effect id>`.
     let id = e.key.split(' ').next().unwrap_or(&e.key);
     Cow::Borrowed(crate::i18n::t_id(id.strip_prefix("effect:").unwrap_or(id), &e.label))

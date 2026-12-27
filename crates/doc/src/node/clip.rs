@@ -465,8 +465,9 @@ impl Node {
                 if n.extras().wrap.is_some() {
                     n.extras_mut().wrap = None;
                 }
-                // Type clips by all its letters, so its paint is not combined either.
-                if n.combines_letters() {
+                // Type clips by all its letters, so its paint is not combined either, also once it is art
+                // of its own without the mark of a clipping path.
+                if n.would_combine_letters() {
                     n.appearance.effects = n.appearance.effects_on_art();
                 }
                 n

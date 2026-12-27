@@ -93,6 +93,8 @@ pub struct EyedropperTool {
     mesh_points: MeshPointSelection,
     /// The points `meshPoints` was given, in its order; those in [`Self::mesh_points`] are still picked.
     given_mesh_points: Vec<(NodeId, usize)>,
+    /// Were those points picked together with the selection? Held for the tool chosen next.
+    mesh_points_join_selection: bool,
     /// A click where no art shows does nothing ([`Self::art_only`]).
     art_only: bool,
 }
@@ -1538,6 +1540,12 @@ impl Tool for EyedropperTool {
         self.given_mesh_points.extend(picked.iter().filter(|point| !given.contains(*point)).copied());
         self.mesh_points = picked;
     }
+    fn mesh_points_join_selection(&self) -> bool {
+        self.mesh_points_join_selection
+    }
+    fn set_mesh_points_join_selection(&mut self, join: bool) {
+        self.mesh_points_join_selection = join;
+    }
     fn replace_text_reselection(&mut self, before: Option<DrawingSelection>) -> Option<DrawingSelection> {
         self.text_selection.replace_text_reselection(before)
     }
@@ -1569,6 +1577,7 @@ impl Tool for EyedropperTool {
             "meshPoints" => {
                 self.given_mesh_points = crate::meshedit::points_of(value);
                 self.mesh_points = Arc::new(self.given_mesh_points.iter().copied().collect());
+                self.mesh_points_join_selection = false;
             }
             "textSelection" => self.text_selection.set_option(key, value),
             _ => {}

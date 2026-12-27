@@ -112,7 +112,7 @@ pub(super) fn sole_group(app: &VectorcraftApp, sel: &[String]) -> Option<String>
 
 /// Edit or Apply Color Group: Recolor Artwork on colour group `group` (and the selected art).
 pub(super) fn edit_group(app: &mut VectorcraftApp, group: &str) {
-    app.run("ui.recolorDialog", json!({ "group": group })).ok();
+    crate::panels::run_or_report(app, "ui.recolorDialog", json!({ "group": group }));
 }
 
 /// Add to Library: color group `group` as a color theme of the current library. A group the library
@@ -180,7 +180,7 @@ pub(super) fn new_swatch(app: &mut VectorcraftApp, sel: &[String], m: Mods) {
     let group = paint.color().and_then(|_| target_group(app, sel));
     let (spot, global) = (m.cmd && !m.shift, m.cmd && m.shift);
     if !m.alt {
-        app.run("ui.newSwatch", json!({"spot": spot, "global": global, "group": group})).ok();
+        crate::panels::run_or_report(app, "ui.newSwatch", json!({"spot": spot, "global": global, "group": group}));
         return;
     }
     let mut params = crate::panels::swatch_paint_params(&paint);

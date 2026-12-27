@@ -102,12 +102,14 @@ pub(crate) struct FrameCache<K, V, S = PtrBuild> {
     clock: u64,
     /// The frame whose own entries were found to fill the budget: nothing more is kept in it.
     full: Option<u64>,
+    /// The frame since which there are more than `soft` entries ([`Self::sweep_late`]).
+    crowded: Option<u64>,
 }
 
 impl<K: Hash + Eq + Clone, V, S: BuildHasher + Default> FrameCache<K, V, S> {
     /// A cache holding at most `budget` bytes, sweeping entries of past frames beyond `soft` entries.
     pub(crate) fn new(budget: usize, soft: usize) -> Self {
-        Self { map: HashMap::default(), bytes: 0, budget, soft, clock: 0, full: None }
+        Self { map: HashMap::default(), bytes: 0, budget, soft, clock: 0, full: None, crowded: None }
     }
 
     /// The entry for `k`, marked as used in frame `stamp`.
@@ -206,6 +208,20 @@ impl<K: Hash + Eq + Clone, V, S: BuildHasher + Default> FrameCache<K, V, S> {
         }
     }
 
+    /// [`Self::sweep`] for entries that a frame marks as used only while the cache is
+    /// [`Self::crowded`]: their age counts from the frame that crowded it at the earliest.
+    pub(crate) fn sweep_late(&mut self, stamp: u64) {
+        self.crowded = (self.map.len() > self.soft).then(|| self.crowded.unwrap_or(stamp));
+        if self.crowded.is_some_and(|since| stamp.saturating_sub(since) > AGE) {
+            self.sweep(stamp);
+        }
+    }
+
+    /// Does [`Self::sweep_late`] drop the entries that go unused from now on?
+    pub(crate) fn crowded(&self) -> bool {
+        self.crowded.is_some()
+    }
+
     /// Drop the entries whose values `keep` returns false for.
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&V) -> bool) {
         let bytes = &mut self.bytes;
@@ -229,6 +245,7 @@ impl<K: Hash + Eq + Clone, V, S: BuildHasher + Default> FrameCache<K, V, S> {
         self.map.clear();
         self.bytes = 0;
         self.full = None;
+        self.crowded = None;
     }
 
     #[cfg(test)]

@@ -162,6 +162,7 @@ impl VectorcraftApp {
                 print_ppd_watch: Default::default(),
                 live_paint_gaps: None,
                 metric_guides: None,
+                guide_errors: Vec::new(),
                 find_font: None,
                 missing_fonts: vec![],
                 hidden_chars: Default::default(),
@@ -1123,8 +1124,10 @@ impl VectorcraftApp {
         // Whether an action playing waits for this pass to show its last step.
         let step_held = crate::panels::actions::playback_held(self);
         let t0 = monotonic_ms();
+        let status = self.ui.status.clone();
         panels::library_panel::tidy(self);
         panels::plugin_panel::tidy(self);
+        chrome::note_status_before_work(self);
         let given = application_frame::shell_mode(self);
         let mut control_bar_place = chrome::control_bar_place(&self.ui);
         // PLAN: assumed `chrome::window_title(&VectorcraftApp) -> String` (shell-01 A1 names the call, no row gives its signature; shell-w9).
@@ -1189,6 +1192,7 @@ impl VectorcraftApp {
         crate::addons::options_focus::drop_unmet(self);
         panels::learn::locate::tidy(self, &ctx);
         crate::doc_windows::show(self, ui);
+        canvas::marks::end_guide_error(self);
         export_progress::show(self, ui);
         crate::script_palettes::show(self, &ctx);
         // After every window this pass may open, and before the palette's field takes the keyboard.
@@ -1237,6 +1241,11 @@ impl VectorcraftApp {
         // Last, over everything: the screen colour picker's loupe and capture windows.
         screen_color::show(self, ui);
         application_frame::note_layers(self, &ctx);
+        // The status bar draws before the canvas and the windows over it: a message they set or cleared shows in the
+        // next pass, also when no input wakes the window.
+        if self.ui.status != status {
+            ctx.request_repaint();
+        }
         (t0, step_held)
     }
 

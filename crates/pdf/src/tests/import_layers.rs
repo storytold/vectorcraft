@@ -1633,6 +1633,38 @@ fn type_reaching_past_a_larger_clip_of_an_ai_file_is_clipped() {
     assert_eq!(grouped, [((150.0, 110.0), 1)]);
 }
 
+/// The box of a form this app wrote for a layer makes no clip group. The box of another form in optional
+/// content does, and so does a clip put before the layer's form.
+#[test]
+fn only_the_box_of_a_layers_own_form_is_passed_over() {
+    let clips = |entry: &str, content: &str| {
+        let (group, form) = (first_extra(1), first_extra(1) + 1);
+        let dict = format!("/Type /XObject /Subtype /Form /BBox [20 10 40 40]{entry}");
+        // Red reaches past both sides of the box, inside the page.
+        let form_stream = stream(&dict, "1 0 0 rg 5 10 60 30 re f 0 0 1 rg 25 15 10 10 re f");
+        let page = PdfPage {
+            resources: format!(
+                "/Properties << /MC0 {group} 0 R >> /XObject << /X0 {form} 0 R >> \
+                 /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>"
+            ),
+            ..PdfPage::new(100.0, 100.0, content)
+        };
+        let catalog = format!("/OCProperties << /OCGs [{group} 0 R] /D << /Order [{group} 0 R] >> >>");
+        let bytes = pdf_with_catalog(&[page], &["<< /Type /OCG /Name (Art) >>", &form_stream], &catalog, None);
+        document_clips(&import(&bytes).unwrap()).len()
+    };
+    let (plain, artifact) = ("/OC /MC0 BDC /X0 Do EMC", "/OC /MC0 BDC /Artifact BMC /X0 Do EMC EMC");
+    assert_eq!(clips(" /VCLayer true", plain), 0);
+    assert_eq!(clips(" /VCLayer true", artifact), 0);
+    assert!(clips("", plain) > 0, "another form");
+    assert!(clips(" /VCLayer true", "/OC /MC0 BDC q 0 0 30 100 re W n /X0 Do Q EMC") > 0, "a clip before the form");
+    assert!(clips(" /VCLayer true", "q 0 0 30 100 re W /OC /MC0 BDC n /X0 Do EMC Q") > 0, "a clip that the layer's content ends");
+    let glyph_clip = "/OC /MC0 BDC q BT /F1 44 Tf 7 Tr 9 10 Td (H) Tj ET /X0 Do Q EMC";
+    let both = clips("", glyph_clip);
+    assert!(both > 0, "the glyphs clip");
+    assert_eq!(clips(" /VCLayer true", glyph_clip), both, "a glyph clip before the form");
+}
+
 /// Artboards on the bounds of the art stop where the art in a larger clip does.
 #[test]
 fn an_artboard_on_the_art_of_an_ai_file_is_no_larger_than_what_its_clip_shows() {

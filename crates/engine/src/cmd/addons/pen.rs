@@ -170,23 +170,27 @@ fn put_drawn(s: &mut Session, label: &str, id: NodeId, si: usize, sp: SubPath, p
 }
 
 fn put_with(s: &mut Session, label: &str, (id, si): (NodeId, usize), sp: SubPath, pick: Pick, fit: Option<&SwatchFit>) -> Result<()> {
-    s.edit(label, |d, sel| {
-        let slot = path_mut(d, id)?.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
-        *slot = sp;
-        if let Some(fit) = fit {
-            fit.refit(d);
-        }
-        let top = compound_or_self(d, id);
-        match pick {
-            Pick::Keep => {}
-            Pick::Whole => sel.set([top]),
-            Pick::Anchor(ai) => {
-                sel.set([top]);
-                sel.anchors.insert(id, BTreeSet::from([(si, ai)]));
+    s.edit_with_unselected_geometry(
+        label,
+        |d, sel| {
+            let slot = path_mut(d, id)?.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
+            *slot = sp;
+            if let Some(fit) = fit {
+                fit.refit(d);
             }
-        }
-        Ok(())
-    })
+            let top = compound_or_self(d, id);
+            match pick {
+                Pick::Keep => {}
+                Pick::Whole => sel.set([top]),
+                Pick::Anchor(ai) => {
+                    sel.set([top]);
+                    sel.anchors.insert(id, BTreeSet::from([(si, ai)]));
+                }
+            }
+            Ok(())
+        },
+        |()| Some(id),
+    )
 }
 
 /// An optional `[x, y]` param, finite and within [`LIMIT`].

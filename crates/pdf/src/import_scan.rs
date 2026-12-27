@@ -623,6 +623,9 @@ pub(crate) struct Scan<'p> {
     /// its mark and the layer (index into [`Ocgs::list`]) its art goes to. `None`: the layer of the
     /// art round it.
     pub tags: Vec<(Mark, Option<usize>)>,
+    /// The indices in [`Self::tags`] of the optional content that holds the form of a layer this app
+    /// wrote, with no clip before the form.
+    pub layer_forms: HashSet<usize>,
     /// The groups of [`Self::tags`] on hidden layers, in a file read with them off: none of their
     /// art is drawn.
     pub undrawn: HashSet<usize>,
@@ -1288,6 +1291,11 @@ pub(crate) struct Walker<'w, 'p> {
     check_reopen: bool,
     /// The clips and forms open, innermost last ([`Self::open_frame`]).
     frames: Vec<ReopenFrame>,
+    /// Optional content just began: the form drawn next can be a layer's ([`Self::takes_layer_form`]),
+    /// for whose box the builder keeps no group.
+    layer_begins: bool,
+    /// The index in [`Scan::tags`] of the last optional content that began.
+    layer_tag: usize,
     ops: usize,
     max_ops: usize,
     max_form_bytes: usize,
@@ -1370,6 +1378,7 @@ impl<'p> Walker<'_, 'p> {
     }
 
     fn end(&mut self) {
+        self.layer_begins = false;
         self.end_past(self.visible.len().saturating_sub(1));
     }
 
@@ -1461,6 +1470,12 @@ impl<'p> Walker<'_, 'p> {
         self.frames.push(ReopenFrame { one_group, ..ReopenFrame::default() });
     }
 
+    /// Whether the form `dict`, drawn next, is that of a layer this app wrote ([`crate::forms::LAYER_FORM`]),
+    /// the first form in its optional content with no clip before it.
+    fn takes_layer_form(&mut self, dict: &Dict<'_>) -> bool {
+        std::mem::take(&mut self.layer_begins) && dict.get::<bool>(crate::forms::LAYER_FORM.as_bytes()) == Some(true) && !dict.contains_key(b"Group")
+    }
+
     /// Close the clips and forms past the first `keep`. A kept group blocks reopening if its
     /// possible layers include a visible layer for hidden art or a hidden layer for visible art.
     /// A frame with art passes its art and settles the enclosing frame's unsettled claims.
@@ -1526,6 +1541,8 @@ impl<'p> Walker<'_, 'p> {
     fn begin_tagged_content(&mut self, dict: &Dict<'_>, id: ObjectIdentifier) -> Option<usize> {
         let on = self.optional_content_visible(dict, Some(id));
         self.begin(on);
+        self.layer_begins = true;
+        self.layer_tag = self.out.tags.len();
         let group = self.ocgs.group_of(dict, Some(id), self.xref);
         let seen = self.see(dict, Some(id));
         let group = group.map(|g| seen.map_or(g, |seen| self.ocgs.layer_for(g, seen)));
@@ -1908,6 +1925,8 @@ impl<'p> Walker<'_, 'p> {
         if !shows_glyphs(op) {
             return;
         }
+        // Glyphs that clip put a clip before the next form, whether or not reopening is checked.
+        self.layer_begins &= !self.states.last().is_some_and(|state| (4..=7).contains(&state.images.text_mode));
         if self.check_reopen
             && self.reopen_level().0
             && let Some(state) = self.states.last()
@@ -2672,6 +2691,9 @@ impl<'p> Walker<'_, 'p> {
         let inner = Resources::from_scope(own, res.clone());
         let levels = self.begin_xobject(d);
         self.save();
+        if self.takes_layer_form(d) {
+            self.out.layer_forms.insert(self.layer_tag);
+        }
         self.concat(form_matrix(d));
         self.open_state_frame(d.contains_key(b"Group"));
         self.walk_form(data.as_ref(), &inner, d, depth + 1);
@@ -2708,6 +2730,7 @@ impl<'p> Walker<'_, 'p> {
                 self.clip_to_path(clips);
                 // The interpreter sets no clip for an empty path.
                 if clips && self.path.ended.is_some() {
+                    self.layer_begins = false;
                     self.open_state_frame(false);
                 }
             }
@@ -3225,6 +3248,8 @@ pub(crate) fn walk_page<'w, 'p>(
         hidden_content: 0,
         check_reopen,
         frames: Vec::new(),
+        layer_begins: false,
+        layer_tag: 0,
         ops: 0,
         max_ops: max_ops(),
         max_form_bytes,

@@ -975,6 +975,8 @@ struct Measured {
     /// [`ToolContext::square_box`].
     square_box: bool,
     bounds: Option<Option<Rect>>,
+    /// [`selection_page_box`].
+    page_box: Option<Option<Rect>>,
     oriented: Option<Option<OrientedBox>>,
     /// [`stored_selection_box`].
     stored_oriented: Option<Option<OrientedBox>>,
@@ -1145,6 +1147,7 @@ impl PreviewMemo {
             measure: cx.bounds_measure(),
             square_box: cx.square_box,
             bounds: None,
+            page_box: None,
             oriented: None,
             stored_oriented: None,
             by_object: HashMap::new(),
@@ -1259,6 +1262,15 @@ fn hit_under(cx: &ToolContext, p: Point) -> Option<Hit> {
 /// turns or moves is measured where the canvas shows it ([`shown_selection`]).
 pub fn selection_bounds(cx: &ToolContext) -> Option<Rect> {
     remembered(cx, |m| &mut m.bounds, || bounds_of_with(&shown_selection(cx.doc, cx.selection), &measurement_ids(cx), cx.bounds_measure()))
+}
+
+/// The selection's box square to the page whatever angle the objects keep, measured as
+/// [`selection_box`] is and as `object.scale` and `object.reflect` measure the bounds they act about.
+/// [`selection_bounds`] can be larger: it takes the boxes that a Repeater's template copies are fitted
+/// to, and this takes the art in them.
+pub(crate) fn selection_page_box(cx: &ToolContext) -> Option<Rect> {
+    let measure = || box_bounds_with(&shown_selection(cx.doc, cx.selection), &measurement_ids(cx), cx.bounds_measure(), true).map(|b| b.rect);
+    remembered(cx, |m| &mut m.page_box, measure)
 }
 
 /// [`selection_bounds`] square to the selection's own angle: the bounding box the Selection tool

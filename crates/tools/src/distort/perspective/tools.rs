@@ -173,7 +173,8 @@ enum SelDrag {
 /// Alt copies; press 5 while dragging to move perpendicular to the plane) and scales (bounding-box
 /// handles; Shift proportional, Alt from the center) objects within their perspective planes; the
 /// arrow keys nudge them in perspective. Moves and nudges take the whole selection, each object along
-/// its own plane; the handles scale only the objects on the box's plane.
+/// its own plane; the handles scale only the objects on the box's plane. A selected object that reaches
+/// past its plane's horizon stays where it is ([`PerspectiveGrid::left_out`]), and a status message says so.
 #[derive(Default)]
 pub struct PerspectiveSelectionTool {
     drag: SelDrag,
@@ -188,6 +189,12 @@ fn selection_persp_box(cx: &ToolContext, g: &PerspectiveGrid) -> Option<(Plane, 
     let targets = g.selection_targets(cx.doc, &cx.selection.objects);
     let (plane, depth, rect) = g.plane_bounds(cx.doc, &targets)?;
     Some((plane, depth, rect, g.homography_at(plane, depth)?))
+}
+
+/// The status message about the selected objects that a drag leaves out ([`PerspectiveGrid::left_out`]).
+fn left_out_status(cx: &ToolContext, g: &PerspectiveGrid) -> Option<Action> {
+    let out = g.left_out(cx.doc, &g.selection_targets(cx.doc, &cx.selection.objects));
+    super::left_out_message(out.len()).map(Action::Status)
 }
 
 /// The handle of the perspective box (`rect` drawn by `h`) within `tol` of `p`.
@@ -276,21 +283,25 @@ impl Tool for PerspectiveSelectionTool {
                 }
                 if let Some((plane, depth, rect, h)) = selection_persp_box(cx, &g)
                     && let Some(handle) = persp_handle_at(rect, &h, p, cx.tol(5.0))
-                    && let Some(ids) = g.resized_together(cx.doc, &g.selection_targets(cx.doc, &cx.selection.objects))
+                    && let Some(ids) = g.resized_together(cx.doc, &g.editable_together(cx.doc, g.selection_targets(cx.doc, &cx.selection.objects)))
                 {
                     self.drag = SelDrag::Scale { ids, plane, depth, rect, handle };
-                    return vec![Action::Begin("Scale in Perspective".into())];
+                    let mut out = vec![Action::Begin("Scale in Perspective".into())];
+                    out.extend(left_out_status(cx, &g));
+                    return out;
                 }
                 let Some(hit) = vectorcraft_doc::hit::hit_test(cx.doc, p, cx.hit_options()) else {
                     return vec![Action::Exec("select.set".into(), json!({"ids": []}))];
                 };
                 let top = hit.top_object(cx.isolation);
                 let mut acts = vec![];
-                // A selected member represents its compound path when pressed.
                 let pressed = g.selection_targets(cx.doc, &[top]);
-                let selected = g.selection_targets(cx.doc, &cx.selection.objects);
-                let ids = if cx.selection.objects.contains(&top) || pressed.first().is_some_and(|id| selected.contains(id)) {
-                    selected
+                let together = g.editable_together(cx.doc, g.selection_targets(cx.doc, &cx.selection.objects));
+                // A press on one of these objects, or on what goes with one, keeps the selection. A press
+                // on a selected object that an edit leaves out selects it alone.
+                let with_top: Vec<NodeId> = together.iter().copied().chain([top]).collect();
+                let ids = if !together.is_empty() && g.selection_targets(cx.doc, &with_top) == together {
+                    together
                 } else {
                     acts.push(Action::Exec("select.set".into(), json!({"ids": [top.0]})));
                     pressed.clone()
@@ -315,6 +326,7 @@ impl Tool for PerspectiveSelectionTool {
                 let copy = cx.drag_copies(m.alt, began && copied);
                 if !began {
                     out.push(Action::Begin(if copy { "Copy in Perspective" } else { "Move in Perspective" }.into()));
+                    out.extend(left_out_status(cx, &g));
                 }
                 self.drag = SelDrag::Move { ids, from, last: p, plane, began: true, perp, copy, shift: m.shift };
                 out.extend(self.move_preview(cx));

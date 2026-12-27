@@ -22,14 +22,14 @@ use super::{
 
 /// Which objects the file holds.
 #[derive(Clone, Copy)]
-struct Written<'w> {
+pub(super) struct Written<'w> {
     non_printing: bool,
     layer_index: Option<&'w HashMap<usize, usize>>,
 }
 
 impl Written<'_> {
     /// Whether the object is written, including hidden layers with their optional content off.
-    fn writes(self, n: &Node) -> bool {
+    pub(super) fn writes(self, n: &Node) -> bool {
         if let NodeKind::Layer { template, printable, .. } = n.kind {
             if template || !(printable || self.non_printing) {
                 return false;
@@ -41,6 +41,59 @@ impl Written<'_> {
 }
 
 impl Exporter<'_> {
+    pub(super) fn written(&self) -> Written<'_> {
+        Written { non_printing: self.non_printing, layer_index: self.layers.then_some(&self.layer_index) }
+    }
+
+    /// The box of what type object `n` (`t`) of the document paints: the glyphs, underlines and type path
+    /// that have a paint, and not the rest of its frame. `measured`, the box of the whole object, when it
+    /// has effects, is in perspective, or holds color glyphs or inline graphics.
+    pub(super) fn type_box(&self, n: &Node, t: &TextObject, measured: Option<Rect>) -> Option<Rect> {
+        if let Some(known) = self.type_boxes.borrow().get(&address(n)) {
+            return *known;
+        }
+        let painted = self.painted_type_box(n, t, measured);
+        self.type_boxes.borrow_mut().insert(address(n), painted);
+        painted
+    }
+
+    /// [`Self::type_box`], measured. Type that is not an object of the document, such as a part of a
+    /// clipping path, uses this: its address can be given to another object later.
+    pub(super) fn painted_type_box(&self, n: &Node, t: &TextObject, measured: Option<Rect>) -> Option<Rect> {
+        let has_effects = |a: &vectorcraft_doc::Appearance| !a.effects.is_empty() || a.items.iter().any(|i| !i.effects().is_empty());
+        let path = n.type_path_shape();
+        if has_effects(&n.appearance) || path.as_ref().is_some_and(|p| has_effects(&p.appearance)) || n.extras().perspective.is_some() {
+            return measured;
+        }
+        let art = TextArt::new(self.doc, t);
+        if !art.layout.inlines.is_empty() || art.layout.glyphs.iter().any(|g| g.colour.is_some()) {
+            return measured;
+        }
+        // The object's own fills and strokes paint all the characters.
+        let own = n.appearance.items.iter().any(|i| self.item_shows(i));
+        let characters = art.painted_box(|run| {
+            own || art.text.runs.get(run).is_none_or(|r| {
+                let stroke = || r.style.has_stroke().then(|| r.style.stroke_layer());
+                self.paint_shows(&r.style.fill, 1.0) || stroke().is_some_and(|st| self.paint_shows(&st.paint, st.opacity))
+            })
+        });
+        let characters_reach = art.text.char_paint_reach_of(|paint, opacity| self.paint_shows(paint, opacity));
+        let reach = self.shown_outset(&n.appearance).max(characters_reach);
+        let path = path.filter(|p| p.appearance.items.iter().any(|i| self.item_shows(i)));
+        let path = path.and_then(|p| self.shown_box(&p, self.painted_box(&p)));
+        craft_geom::union_opt(characters.map(|b| b.inflate(reach, reach)), path)
+    }
+
+    /// How far the fills and strokes of `a` that show ([`Self::item_shows`]) can paint past any geometry:
+    /// [`vectorcraft_doc::Appearance::outset`] without those that are clear.
+    pub(super) fn shown_outset(&self, a: &vectorcraft_doc::Appearance) -> f64 {
+        let reach = |i: &AppearanceItem| match i {
+            AppearanceItem::Fill(f) => f.paint.contour_outset(),
+            AppearanceItem::Stroke(st) => st.reach(),
+        };
+        a.items.iter().filter(|i| self.item_shows(i)).map(reach).fold(0.0, f64::max)
+    }
+
     /// Whether an object on the page that shows `page`, or art it draws, shows transparency, which
     /// CMYK pages put in a group of its own. Art outside [`Self::shown`] does not count. The page may
     /// draw `room` more symbol objects.
@@ -239,6 +292,18 @@ impl<'a> TextArt<'a> {
         self.layout.glyphs.iter().chain(&self.layout.ruby).map(|g| (g.run, &g.outline)).chain(self.bars.iter().map(|(run, bar)| (*run, bar)))
     }
 
+    /// The box in document space of the outlines of the runs that `painted` picks, and of the images of
+    /// all runs, which draw whatever the paint is. Type far from the origin of its own space, where the
+    /// file places it, grows by what rounds off there.
+    fn painted_box(&self, painted: impl Fn(usize) -> bool) -> Option<Rect> {
+        let xf = self.text.xf;
+        let placed = |own: Rect, shown: Rect| super::nodes::placed_out(own, xf, shown);
+        let outlines = self.outlines().filter(|(run, outline)| !outline.elements().is_empty() && painted(*run));
+        let images = self.layout.glyphs.iter().filter_map(|g| g.placed_image());
+        let images = images.map(|(image, place)| placed(place.transform_rect_bbox(image.rect()), (xf * place).transform_rect_bbox(image.rect())));
+        outlines.map(|(_, outline)| placed(outline.bounding_box(), (xf * outline).bounding_box())).chain(images).reduce(|a, b| a.union(b))
+    }
+
     /// Object appearance strokes are measured in document space.
     fn reaches(&self, page: Option<Rect>, reach: f64) -> bool {
         page.is_none_or(|page| {
@@ -377,10 +442,9 @@ struct Search<'s, 'a> {
 
 impl<'s, 'a> Search<'s, 'a> {
     fn new(ex: &'s Exporter<'a>, sought: Sought, room: u64) -> Self {
-        let written = Written { non_printing: ex.non_printing, layer_index: ex.layers.then_some(&ex.layer_index) };
         Self {
             ex,
-            written,
+            written: ex.written(),
             sought,
             mounted_origin: ex.mounted_origin,
             cropped: false,

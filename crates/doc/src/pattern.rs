@@ -274,6 +274,13 @@ fn with_sides(tile: Rect) -> Rect {
 }
 
 impl PatternDef {
+    /// The pattern that `v` holds. Outside this crate, use this instead of `serde_json::from_value`,
+    /// for the reason [`Node::from_value`] gives.
+    #[inline(never)]
+    pub fn from_value(v: serde_json::Value) -> Result<PatternDef, serde_json::Error> {
+        serde_json::from_value(v)
+    }
+
     /// A pattern of `art` whose tile is the art's bounds, each symbol instance in it measured by its
     /// art in `doc`. A side on which the art has no length is 1 pt.
     pub fn sized_to_art(name: &str, art: Vec<Arc<Node>>, doc: &Document) -> Self {
@@ -893,7 +900,7 @@ impl StandInSearch<'_> {
             NodeKind::Path { .. } | NodeKind::Compound { .. } => None,
             NodeKind::Group { .. } if n.is_compound_shape() => None,
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if n.clips() => {
-                let (path, clipped) = children.split_first()?;
+                let (path, mut clipped) = crate::split_clipping_path(children)?;
                 let paint = path.clip_paint_on(self.plate);
                 if let Some(found) = paint.background.and_then(|b| self.object(&b, clip)) {
                     return Some(found);
@@ -911,7 +918,7 @@ impl StandInSearch<'_> {
                     (b, c) => b.or(c),
                 };
                 if area.is_none_or(|a| !a.is_zero_area())
-                    && let Some(found) = paint.fill.and_then(|f| self.object(&f, area)).or_else(|| clipped.iter().find_map(|c| self.object(c, area)))
+                    && let Some(found) = paint.fill.and_then(|f| self.object(&f, area)).or_else(|| clipped.find_map(|c| self.object(c, area)))
                 {
                     return Some(found);
                 }

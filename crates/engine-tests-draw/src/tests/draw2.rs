@@ -2024,6 +2024,7 @@ fn anchor_point_tool_converts() {
 #[test]
 fn anchor_point_tool_click_on_a_handle_retracts_it() {
     let mut s = session();
+    s.prefs.show_handles_multiple_anchors = true;
     let id = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
     drag(&mut s, "anchorPoint", &[(100.0, 100.0), (130.0, 80.0)], Mods::default());
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
@@ -2036,6 +2037,143 @@ fn anchor_point_tool_click_on_a_handle_retracts_it() {
     assert_eq!(undo_steps(&s), undo + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(path(&s, id).subpaths[0].anchors[0], smooth);
+}
+
+/// An edit that takes a path past the canvas is refused, on a path that is not selected too.
+#[test]
+fn edits_of_an_unselected_path_keep_the_path_within_the_canvas() {
+    let mut s = session();
+    let anchors = json!([{"x": 3_999_900, "y": 0}, {"x": 3_999_900, "y": 100}]);
+    let id = NodeId(s.execute("path.create", &json!({"anchors": anchors})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.none", &json!({})).unwrap();
+    let (before, undo) = (path(&s, id), undo_steps(&s));
+    for (command, params) in [
+        ("path.convertAnchor", json!({"id": id.0, "anchor": 0, "to": "smooth", "x": 4_001_000, "y": 0})),
+        ("path.setHandle", json!({"id": id.0, "anchor": 0, "which": "out", "x": 4_001_000, "y": 0})),
+        ("path.setHandle", json!({"id": id.0, "anchor": 0, "which": "out", "x": 4_001_000, "y": 0, "link": true})),
+        ("path.moveHandles", json!({"handles": [{"id": id.0, "anchor": 0, "which": "out"}], "dx": 1000, "dy": 0})),
+        ("path.moveAnchor", json!({"id": id.0, "anchor": 0, "x": 4_000_100, "y": 0})),
+        ("path.reshapeSegment", json!({"id": id.0, "segment": 0, "dx": 200, "dy": 0})),
+        ("path.reshape", json!({"id": id.0, "x": 3_999_900, "y": 0, "dx": 200, "dy": 0})),
+    ] {
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains("coordinates out of range"), "{command} {params}: {error}");
+        assert_eq!((path(&s, id), undo_steps(&s)), (before.clone(), undo), "{command} {params}");
+    }
+}
+
+/// If a handle move takes either unselected path past the canvas, both paths stay as they were.
+#[test]
+fn moving_handles_on_two_unselected_paths_is_refused_if_either_would_exceed_the_canvas() {
+    let mut s = session();
+    let [a, b] = [100, 3_999_900].map(|x| {
+        let anchors = json!([{"x": x, "y": 0, "out": [x + 20, 0]}, {"x": x, "y": 100}]);
+        NodeId(s.execute("path.create", &json!({"anchors": anchors})).unwrap()["id"].as_u64().unwrap())
+    });
+    s.execute("select.none", &json!({})).unwrap();
+    let before = (path(&s, a), path(&s, b), undo_steps(&s));
+    let params = json!({
+        "handles": [{"id": a.0, "anchor": 0, "which": "out"}, {"id": b.0, "anchor": 0, "which": "out"}],
+        "dx": 1000,
+        "dy": 0
+    });
+    let error = s.execute("path.moveHandles", &params).unwrap_err().to_string();
+    assert!(error.contains("coordinates out of range"), "{error}");
+    assert_eq!((path(&s, a), path(&s, b), undo_steps(&s)), before);
+}
+
+/// Removing a point as the Curvature tool does scales the handle of the corner before it, which can
+/// bend an unselected path past the canvas. The edit is refused.
+#[test]
+fn removing_a_curvature_point_of_an_unselected_path_keeps_the_path_within_the_canvas() {
+    let mut s = session();
+    let anchors = json!([
+        {"x": 3_999_900, "y": 0, "out": [3_999_910, 0]}, {"x": 3_999_900, "y": 1}, {"x": 3_999_900, "y": 100}, {"x": 3_999_800, "y": 100}
+    ]);
+    let id = NodeId(s.execute("path.create", &json!({"anchors": anchors, "closed": true})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.none", &json!({})).unwrap();
+    let (before, undo) = (path(&s, id), undo_steps(&s));
+    let error = s.execute("path.removeAnchor", &json!({"id": id.0, "anchor": 1, "curvature": true})).unwrap_err().to_string();
+    assert!(error.contains("coordinates out of range"), "{error}");
+    assert_eq!((path(&s, id), undo_steps(&s)), (before, undo));
+}
+
+/// With nothing selected, a Smooth drag checks the paths it smooths against the canvas, as it does
+/// a selected path.
+#[test]
+fn smoothing_an_unselected_path_that_reaches_past_the_canvas_is_refused() {
+    let drag = json!({"points": [[90, 200], [250, 200], [410, 200]], "radius": 12, "fidelity": 2.5});
+    for past_canvas in [false, true] {
+        let mut s = session();
+        let id = smooth_test_path(&mut s, &jagged_line_anchors(), false);
+        s.execute("select.none", &json!({})).unwrap();
+        let end = if past_canvas { 4_000_100.0 } else { 3_999_950.0 };
+        s.edit("Add Subpath", |d, _| {
+            if let NodeKind::Path { path, .. } = &mut d.node_mut(id).unwrap().kind {
+                path.subpaths.push(craft_geom::SubPath::polyline(&[Point::new(3_999_900.0, 0.0), Point::new(end, 0.0)], false));
+            }
+            Ok(())
+        })
+        .unwrap();
+        let (before, undo) = (path(&s, id), undo_steps(&s));
+        let smoothed = s.execute("path.smoothRegion", &drag);
+        if past_canvas {
+            let error = smoothed.unwrap_err().to_string();
+            assert!(error.contains("coordinates out of range"), "{error}");
+            assert_eq!((path(&s, id), undo_steps(&s)), (before, undo));
+        } else {
+            assert_eq!(smoothed.unwrap()["ids"], json!([id.0]));
+            assert_eq!(undo_steps(&s), undo + 1);
+        }
+    }
+}
+
+/// Held Space moves an anchor together with the handles the Anchor Point tool has shaped so far, and
+/// the drag shapes them from the moved anchor once it is let go. Released with Space held or after
+/// it, the drag is one undo step.
+#[test]
+fn anchor_point_tool_space_moves_the_anchor_with_its_shaped_handles() {
+    let v = ViewInfo { snap_to_point: false, snap_to_pixel: false, snap_to_grid: false, ..view() };
+    let space = Mods { space: true, ..Mods::default() };
+    let at = Point::new(220.0, 330.0);
+    // (the press, the last pointer position, the handles after a release with Space held, after it)
+    let cases = [
+        // An anchor: mirrored handles are pulled out.
+        ((200.0, 300.0), (260.0, 350.0), [(190.0, 290.0), (250.0, 370.0)], [(180.0, 310.0), (260.0, 350.0)]),
+        // The outgoing handle: the incoming one only moves with the anchor.
+        ((240.0, 320.0), (280.0, 340.0), [(180.0, 310.0), (250.0, 370.0)], [(180.0, 310.0), (280.0, 340.0)]),
+    ];
+    for (press, last, held, after) in cases {
+        for (let_go, [h_in, h_out]) in [(false, held), (true, after)] {
+            let mut s = session();
+            s.prefs.show_handles_multiple_anchors = true;
+            let anchors = json!([{"x": 100, "y": 300}, {"x": 200, "y": 300, "in": [160, 280], "out": [240, 320]}, {"x": 300, "y": 300}]);
+            let id = NodeId(s.execute("path.create", &json!({"anchors": anchors})).unwrap()["id"].as_u64().unwrap());
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            let (before, undo) = (path(&s, id), undo_steps(&s));
+            s.select_tool("anchorPoint", v).unwrap();
+            s.pointer(&PointerEvent::new(PointerKind::Down, press.0, press.1), v).unwrap();
+            s.pointer(&PointerEvent::new(PointerKind::Drag, 230.0, 340.0), v).unwrap();
+            s.pointer(&PointerEvent::new(PointerKind::Drag, 240.0, 350.0).with_mods(space), v).unwrap();
+            s.pointer(&PointerEvent::new(PointerKind::Drag, 250.0, 370.0).with_mods(space), v).unwrap();
+            if let_go {
+                s.pointer(&PointerEvent::new(PointerKind::Drag, last.0, last.1), v).unwrap();
+                s.pointer(&PointerEvent::new(PointerKind::Up, last.0, last.1), v).unwrap();
+            } else {
+                s.pointer(&PointerEvent::new(PointerKind::Up, 250.0, 370.0).with_mods(space), v).unwrap();
+            }
+            let what = format!("pressed at {press:?}, Space let go: {let_go}");
+            let after = path(&s, id);
+            let a = after.subpaths[0].anchors[1];
+            assert_eq!((a.p, a.h_in, a.h_out), (at, Point::from(h_in), Point::from(h_out)), "{what}");
+            for i in [0, 2] {
+                assert_eq!(after.subpaths[0].anchors[i], before.subpaths[0].anchors[i], "{what}: the other anchors stay");
+            }
+            assert_eq!(undo_steps(&s), undo + 1, "{what}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(path(&s, id), before, "{what}: one undo step");
+        }
+    }
 }
 
 #[test]
@@ -5941,8 +6079,9 @@ fn path_commands_refuse_a_boolean_given_as_text() {
 fn path_commands_refuse_a_delta_or_point_of_1e9_pt_or_more() {
     // `path.reshapeSegment` refuses a delta of 1e9 pt or longer, and `path.convertAnchor` and
     // `path.freehand` refuse a point whose x or y is 1e9 pt or more in size, also for a path that is
-    // not selected: the document stays as it was, with no undo step. A delta just under that bound,
-    // at t 0.05 or 0.95, leaves every handle and the path's bounds finite.
+    // not selected: the document stays as it was, with no undo step. A delta just under that bound
+    // takes the path past the canvas and is refused too; one that keeps the path on the canvas, at
+    // t 0.05 or 0.95, leaves every handle and the path's bounds finite.
     let mut s = session();
     let id = curve(&mut s);
     s.execute("select.none", &json!({})).unwrap();
@@ -5969,7 +6108,12 @@ fn path_commands_refuse_a_delta_or_point_of_1e9_pt_or_more() {
         assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{cmd} left an undo step");
     }
     for (t, perpendicular) in [(0.05, false), (0.95, false), (0.05, true), (0.95, true)] {
-        let p = json!({"id": id.0, "segment": 0, "t": t, "dx": 0, "dy": 9.9e8, "perpendicular": perpendicular});
+        let reshape = |dy: f64| json!({"id": id.0, "segment": 0, "t": t, "dx": 0, "dy": dy, "perpendicular": perpendicular});
+        let (before, undo) = (path(&s, id), undo_steps(&s));
+        let e = s.execute("path.reshapeSegment", &reshape(9.9e8)).unwrap_err().to_string();
+        assert!(e.contains("exceed the canvas"), "t {t}, perpendicular {perpendicular}: {e}");
+        assert_eq!((path(&s, id), undo_steps(&s)), (before, undo), "t {t}, perpendicular {perpendicular}");
+        let p = reshape(1e4);
         s.execute("path.reshapeSegment", &p).unwrap();
         assert!(finite(&s), "{p}: {:?}", path(&s, id));
     }
@@ -6009,8 +6153,10 @@ fn curve(s: &mut Session) -> NodeId {
 }
 
 /// Drag the out handle of path `id`'s first anchor with `tool` to `to`, holding `mods`. Direct
-/// Selection clicks the anchor first, so its handles show.
+/// Selection clicks the anchor first; another tool has the whole path selected, whose handles show
+/// with Show Handles When Multiple Anchors Are Selected on.
 fn drag_handle(s: &mut Session, tool: &str, id: NodeId, to: (f64, f64), mods: Mods, v: ViewInfo) {
+    s.prefs.show_handles_multiple_anchors = true;
     let from = path(s, id).subpaths[0].anchors[0].h_out;
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     s.select_tool(tool, v).unwrap();
@@ -6869,8 +7015,11 @@ fn pen_with_alt_moves_one_handle_and_converts_anchors() {
     let anchors = json!([{"x": 100, "y": 200}, {"x": 200, "y": 100, "in": [150, 100], "out": [250, 100]}, {"x": 300, "y": 200}]);
     let id = NodeId(s.execute("path.create", &json!({"anchors": anchors})).unwrap()["id"].as_u64().unwrap());
     s.select_tool("pen", v).unwrap();
+    // The handles of a path selected whole show and drag only with Show Handles When Multiple Anchors Are Selected on.
+    s.prefs.show_handles_multiple_anchors = true;
     // Alt-drag the out handle: it moves alone, the in handle stays.
     assert_eq!(gesture(&mut s, &[(250.0, 100.0), (260.0, 130.0), (275.0, 165.0)], alt), 1);
+    s.prefs.show_handles_multiple_anchors = false;
     assert!(!s.in_interaction());
     let a = path(&s, id).subpaths[0].anchors[1];
     assert_eq!((a.h_in, a.h_out), (Point::new(150.0, 100.0), Point::new(275.0, 165.0)));

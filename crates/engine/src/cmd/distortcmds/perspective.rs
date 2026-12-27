@@ -206,14 +206,77 @@ fn check_perspective_editable(d: &Document, ids: &[NodeId], on_locked_artboard: 
     Ok(())
 }
 
-/// Named roots, which are `given` by [`roots`], or the selection's perspective targets in paint order.
-fn edited_roots(s: &Session, p: &Value, given: Vec<NodeId>) -> Result<Vec<NodeId>> {
+/// The objects an edit of a selection in perspective acts on, and the ones it leaves as they are
+/// ([`PerspectiveGrid::left_out`]).
+type Edited = (Vec<NodeId>, Vec<NodeId>);
+
+/// Whether an edit of the selection leaves out the objects past the horizon: `skipPastHorizon` in `p`, else
+/// true. A saved step without it edits them, as steps did before they left any out.
+fn skips_past_horizon(s: &Session, p: &Value, command: &str) -> Result<bool> {
+    switch_or(p, "skipPastHorizon", !plays_saved_step(s), command)
+}
+
+/// Keep in the journal whether an edit of the selection skips the objects past the horizon, also when none is
+/// selected: the step may be played on another selection. An edit of named objects has no such choice.
+fn note_skip(s: &mut Session, p: &Value, skip: bool) -> Result<()> {
+    if named_ids(p)?.is_none() {
+        s.note_journal("skipPastHorizon", json!(skip));
+    }
+    Ok(())
+}
+
+/// The `targets` of a selection, split into the edited ones and, with `skip`, the ones left as they are.
+fn split_left_out(d: &Document, mut targets: Vec<NodeId>, skip: bool) -> Edited {
+    let left = if skip { grid_of(d).left_out(d, &targets) } else { vec![] };
+    let out: std::collections::HashSet<_> = left.iter().copied().collect();
+    targets.retain(|id| !out.contains(id));
+    (targets, left)
+}
+
+/// `ids`, which are what [`roots`] gives, split. Named objects are all edited. If a member in
+/// perspective is left out, replace its promoted compound root with the surviving member targets.
+/// Drop roots inside left-out targets. Keep the roots in paint order and report every target left out.
+fn moved_roots(s: &Session, p: &Value, mut ids: Vec<NodeId>, skip: bool) -> Result<Edited> {
+    if !skip || named_ids(p)?.is_some() {
+        return Ok((ids, vec![]));
+    }
+    let st = s.doc()?;
+    let d = &st.doc;
+    let (edited, left) = split_left_out(d, grid_of(d).selection_targets(d, &st.selection.objects), true);
+    if !left.is_empty() {
+        let paths = d.index_paths(ids.iter().chain(&edited).chain(&left).copied());
+        let roots: std::collections::HashMap<_, _> = ids.iter().filter_map(|id| Some((paths.get(id)?.as_slice(), *id))).collect();
+        // The root that holds a target, or is it.
+        let root_of = |id: &NodeId| paths.get(id).and_then(|path| (1..=path.len()).find_map(|n| roots.get(&path[..n]).copied()));
+        let stays: std::collections::HashSet<_> = left.iter().filter_map(root_of).collect();
+        let left_paths: std::collections::HashSet<_> = left.iter().filter_map(|id| paths.get(id).map(Vec::as_slice)).collect();
+        ids.retain(|id| !stays.contains(id) && paths.get(id).is_none_or(|path| (1..path.len()).all(|n| !left_paths.contains(&path[..n]))));
+        ids.extend(edited.into_iter().filter(|id| root_of(id).is_some_and(|root| stays.contains(&root))));
+        ids.sort_unstable_by_key(|id| paths.get(id));
+    }
+    Ok((ids, left))
+}
+
+/// Named roots, which are `given` by [`roots`] and all edited, or the selection's perspective targets
+/// in paint order, split.
+fn edited_roots(s: &Session, p: &Value, given: Vec<NodeId>, skip: bool) -> Result<Edited> {
     if named_ids(p)?.is_some() {
-        return Ok(given);
+        return Ok((given, vec![]));
     }
     refuse_symbol_part(s)?;
     let st = s.doc()?;
-    Ok(st.doc.paint_order(grid_of(&st.doc).selection_targets(&st.doc, &st.selection.objects)))
+    let targets = grid_of(&st.doc).selection_targets(&st.doc, &st.selection.objects);
+    Ok(split_left_out(&st.doc, st.doc.paint_order(targets), skip))
+}
+
+/// `reply` with the objects in `out`, which the edit left as they are, in `skipped` and a `warning`,
+/// which the status bar shows.
+fn with_left_out(mut reply: Value, out: &[NodeId]) -> Value {
+    if let Some(warning) = persp::left_out_message(out.len()) {
+        reply["skipped"] = json!(out.iter().map(|id| json!({"id": id.0, "reason": "past the horizon"})).collect::<Vec<_>>());
+        reply["warning"] = json!(warning);
+    }
+    reply
 }
 
 /// Where an object that [`warp_checked`] maps lies: the homographies of the plane it is on already, if
@@ -493,8 +556,10 @@ pub(super) fn persp_move(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "perspective.move";
     let (perp, copy) = (switch_or(p, "perpendicular", false, C)?, switch_or(p, "copy", false, C)?);
     let on_locked_artboard = switch_or(p, "onLockedArtboard", false, C)?;
+    let skip = skips_past_horizon(s, p, C)?;
     let edit = if copy { TargetEdit::Copy } else { TargetEdit::Transform };
-    let ids = roots(s, p, edit, on_locked_artboard, C)?;
+    let given = roots(s, p, edit, on_locked_artboard, C)?;
+    let (ids, left) = moved_roots(s, p, given, skip)?;
     let from = point_param(p, "from").ok_or_else(|| bad(C, "missing from"))?;
     let to = point_param(p, "to").ok_or_else(|| bad(C, "missing to"))?;
     if ![from.x, from.y, to.x, to.y].iter().all(|v| v.is_finite()) {
@@ -586,13 +651,14 @@ pub(super) fn persp_move(s: &mut Session, p: &Value) -> Result<Value> {
             record_again(s, a, first_still.is_none())?;
         }
     }
-    Ok(ids_json(&targets))
+    note_skip(s, p, skip)?;
+    Ok(with_left_out(ids_json(&targets), &left))
 }
 
 /// Named edit targets or selection roots on the plane of the perspective box, as determined by
 /// [`PerspectiveGrid::resized_together`]. With no box, use all those targets or roots. `given` is
 /// what [`roots`] gives.
-fn roots_on_one_plane(s: &Session, p: &Value, given: Vec<NodeId>) -> Result<Vec<NodeId>> {
+fn roots_on_one_plane(s: &Session, p: &Value, given: Vec<NodeId>, skip: bool) -> Result<Edited> {
     let named = named_ids(p)?;
     let st = s.doc()?;
     let d = &st.doc;
@@ -601,15 +667,17 @@ fn roots_on_one_plane(s: &Session, p: &Value, given: Vec<NodeId>) -> Result<Vec<
     if let Some(named) = named {
         // Preserve unknown IDs so the transform rejects them.
         if named.iter().any(|id| d.node(*id).is_none()) {
-            return Ok(given);
+            return Ok((given, vec![]));
         }
-        return Ok(g.resized_together(d, &named).unwrap_or_else(|| g.edit_targets(d, &named)));
+        return Ok((g.resized_together(d, &named).unwrap_or_else(|| g.edit_targets(d, &named)), vec![]));
     }
-    let ids = edited_roots(s, p, given)?;
+    let (mut ids, left) = edited_roots(s, p, given, skip)?;
     let listed = g.selection_targets(d, &st.selection.objects);
-    let Some(kept) = g.resized_together(d, &listed) else { return Ok(ids) };
-    let kept: std::collections::HashSet<_> = kept.into_iter().collect();
-    Ok(ids.into_iter().filter(|id| kept.contains(id)).collect())
+    if let Some(kept) = g.resized_together(d, &listed) {
+        let kept: std::collections::HashSet<_> = kept.into_iter().collect();
+        ids.retain(|id| kept.contains(id));
+    }
+    Ok((ids, left))
 }
 
 pub(super) fn persp_transform(s: &mut Session, p: &Value) -> Result<Value> {
@@ -617,7 +685,7 @@ pub(super) fn persp_transform(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// `perspective.transform`. With `repeat_edited_roots`, a transform on every plane takes [`edited_roots`]
-/// instead of [`roots`], as the drag or the nudge that Transform Again repeats did.
+/// instead of [`moved_roots`], as the drag or the nudge that Transform Again repeats did.
 fn apply_transform(s: &mut Session, p: &Value, repeat_edited_roots: bool) -> Result<Value> {
     const C: &str = "perspective.transform";
     let m = matrix_param(p, "matrix").ok_or_else(|| bad(C, "missing matrix [a,b,c,d,e,f]"))?;
@@ -631,20 +699,22 @@ fn apply_transform(s: &mut Session, p: &Value, repeat_edited_roots: bool) -> Res
     let scales_selection = named_ids(p)?.is_none() && [a, b, c, d] != [1.0, 0.0, 0.0, 1.0];
     let one_plane = switch_or(p, "onePlane", scales_selection && !plays_saved_step(s), C)?;
     let copy = switch_or(p, "copy", false, C)?;
+    let skip = skips_past_horizon(s, p, C)?;
     let edit = if copy { TargetEdit::Copy } else { TargetEdit::Transform };
     let given = roots(s, p, edit, false, C)?;
-    let ids = if one_plane {
-        let ids = roots_on_one_plane(s, p, given)?;
+    let (ids, left) = if one_plane {
+        let edited = roots_on_one_plane(s, p, given, skip)?;
         s.note_journal("onePlane", json!(true));
-        ids
+        edited
     } else if repeat_edited_roots {
         // Kept also when the ordinary selection roots are the same objects now: the step may be played on
         // another selection.
         s.note_journal("onePlane", json!(false));
-        edited_roots(s, p, given)?
+        edited_roots(s, p, given, skip)?
     } else {
-        given
+        moved_roots(s, p, given, skip)?
     };
+    note_skip(s, p, skip)?;
     let fallback = plane_param(&grid_of(&s.doc()?.doc), p, C).ok();
     let step = |g: &PerspectiveGrid, pl: Plane, depth: f64| -> Result<(Homography, f64)> {
         let to = depth + dz;
@@ -663,16 +733,19 @@ fn apply_transform(s: &mut Session, p: &Value, repeat_edited_roots: bool) -> Res
         persp_edit(s, if copy { "Copy in Perspective" } else { "Transform in Perspective" }, &ids, fallback, copy, &step)?.0
     };
     record_again(s, json!({"matrix": matrix_json(m), "depth": dz, "copy": copy, "onePlane": one_plane}), !still)?;
-    Ok(ids_json(&targets))
+    Ok(with_left_out(ids_json(&targets), &left))
 }
 
-/// Repeat a plane-space transform, using its `onePlane` choice unless overridden.
+/// Repeat a plane-space transform, using its `onePlane` choice unless overridden. The selected objects
+/// past the horizon stay out unless `given` turns `skipPastHorizon` off.
 pub(crate) fn transform_again(s: &mut Session, again: &Value, given: &Value) -> Result<Value> {
     let one_plane = switch_or(given, "onePlane", again["onePlane"] == true, "object.transformAgain")?;
+    let skip = skips_past_horizon(s, given, "object.transformAgain")?;
     let mut p = again.clone();
     if let Some(o) = p.as_object_mut() {
         o.remove("ids");
         o.insert("onePlane".into(), json!(one_plane));
+        o.insert("skipPastHorizon".into(), json!(skip));
     }
     // Saved repeats without a choice used ordinary selection roots on multiple planes.
     let legacy_roots = plays_saved_step(s) && given.get("onePlane").is_none_or(Value::is_null);
@@ -790,9 +863,10 @@ pub(super) fn plane_match(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "plane": plane.id(), "offset": depth }))
 }
 
-/// `perspective.nudge`, the arrow keys with the Perspective Selection tool: the selection moves
-/// within its plane by [`nudge_step`](crate::cmd::object::nudge_step), measured on the page at the
-/// centre of its perspective box, without Snap to Grid.
+/// `perspective.nudge` moves the selection like the Perspective Selection tool's arrow keys.
+/// Measure [`nudge_step`](crate::cmd::object::nudge_step) on the page at the center of the
+/// perspective box, with snapping off. Objects on other planes move too. Objects past the horizon
+/// stay where they are ([`PerspectiveGrid::left_out`]).
 pub(super) fn persp_nudge(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "perspective.nudge";
     let (dx, dy) = (number_or(p, "dx", 0.0, C)?, number_or(p, "dy", 0.0, C)?);
@@ -806,12 +880,13 @@ pub(super) fn persp_nudge(s: &mut Session, p: &Value) -> Result<Value> {
     let whole = switch_or(p, "wholeCompounds", plays_saved_step(s), C)?;
     s.note_journal("wholeCompounds", json!(whole));
     refuse_symbol_part(s)?;
-    let roots = if whole { Some(selected_roots(s)?) } else { None };
+    let skip = skips_past_horizon(s, p, C)?;
+    let roots = if whole { Some(moved_roots(s, &json!({}), selected_roots(s)?, skip)?) } else { None };
     // Measure the step on the page at the centre of the selection's perspective box. The objects
     // at the plane and depth of the box come first so Transform Again repeats the move on its plane.
     let st = s.doc()?;
     let g = grid_of(&st.doc);
-    let mut ids = roots.unwrap_or_else(|| g.selection_targets(&st.doc, &st.selection.objects));
+    let (mut ids, left) = roots.unwrap_or_else(|| split_left_out(&st.doc, g.selection_targets(&st.doc, &st.selection.objects), skip));
     let (plane, depth, rect) = g.plane_bounds(&st.doc, &ids).ok_or_else(|| EngineError::Other("the selection isn't in perspective".into()))?;
     if !whole {
         ids.sort_by_key(|id| g.attachment_of(&st.doc, *id) != Some((plane, depth)));
@@ -820,10 +895,12 @@ pub(super) fn persp_nudge(s: &mut Session, p: &Value) -> Result<Value> {
     let to = from + craft_geom::Vec2::new(dx.clamp(-1.0, 1.0), dy.clamp(-1.0, 1.0)) * k;
     // The arrow keys move by the step: Snap to Grid would pull an edge on a gridline back onto it,
     // so a nudge smaller than a quarter cell would move nothing.
-    persp_move(
+    let reply = persp_move(
         s,
         &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "from": [from.x, from.y], "to": [to.x, to.y], "copy": copy, "snap": false}),
-    )
+    )?;
+    s.note_journal("skipPastHorizon", json!(skip));
+    Ok(with_left_out(reply, &left))
 }
 
 pub(super) fn persp_draw(s: &mut Session, p: &Value) -> Result<Value> {

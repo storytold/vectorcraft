@@ -1705,6 +1705,10 @@ pub(super) mod tests {
             assert_eq!(app.run("file.openInBackground", json!({})).unwrap()["hidden"], 1);
             assert!(crate::opening::shown(&mut app).is_none() && !crate::menus::enabled(&app, "file.openInBackground"));
             assert_eq!(app.ui.status, "Converting plan.dwg…");
+            // The status bar counts it as work, so another message shows beside it.
+            app.status("Another message");
+            let shown = crate::testing::background::status_bar_texts(&mut app);
+            assert!(["Converting plan.dwg", "Another message"].iter().all(|text| shown.iter().any(|t| t.starts_with(text))), "{shown:?}");
             finish_conversions(&mut app);
             assert!(host::is_open(&app, KIND));
         });

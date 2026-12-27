@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::{Affine, Point, Rect, Vec2};
+use craft_geom::{Affine, CubicBez, ParamCurve, Point, Rect, Shape, Vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PerspectiveAttachment, SymbolBoxes};
@@ -485,10 +485,10 @@ impl PerspectiveGrid {
         doc.node(id).and_then(attachment).or_else(|| self.attached_plane(id).map(|p| (p, 0.0)))
     }
 
-    /// The plane-space bounds of the attached objects among `ids` lying on the plane of the first
-    /// one: (that plane, the first one's depth, bounds). Type is measured by its own box on the plane,
-    /// symbol instances by the box of their symbols' art there, and images and placed documents by their
-    /// frame.
+    /// The first attached object with bounds on its plane sets the plane and depth. Return these
+    /// with the combined plane-space bounds of the attached objects in `ids` on that plane.
+    /// Type is measured by its own box on the plane, symbol instances by the box of their symbols' art
+    /// there, and images and placed documents by their frame. Leave out objects past the horizon.
     pub fn plane_bounds(&self, doc: &Document, ids: &[NodeId]) -> Option<(Plane, f64, Rect)> {
         let symbols = doc.symbol_boxes();
         let mut out: Option<(Plane, f64, Rect)> = None;
@@ -497,14 +497,48 @@ impl PerspectiveGrid {
             if out.is_some_and(|o| o.0 != pl) {
                 continue;
             }
-            let hi = self.homography_at(pl, depth).and_then(|h| h.inverse());
-            let Some(b) = hi.zip(doc.node(*id)).and_then(|(hi, n)| mapped_bounds(n, &hi, &symbols)) else { continue };
+            let Ok(Some(b)) = self.bounds_at(doc, *id, (pl, depth), &symbols) else { continue };
             out = Some(match out {
                 Some((p, d, r)) => (p, d, r.union(b)),
                 None => (pl, depth, b),
             });
         }
         out
+    }
+
+    /// The bounds of object `id` on the plane and at the depth `at`; `None` when it has no geometry.
+    fn bounds_at(&self, doc: &Document, id: NodeId, at: (Plane, f64), symbols: &SymbolBoxes) -> Result<Option<Rect>, PastHorizon> {
+        let hi = self.homography_at(at.0, at.1).and_then(|h| h.inverse()).ok_or(PastHorizon)?;
+        doc.node(id).map_or(Ok(None), |n| mapped_bounds(n, &hi, symbols))
+    }
+
+    /// The objects among the `targets` of a selection ([`Self::selection_targets`]) that an edit of the
+    /// selection leaves as they are: the ones that reach past the horizon of their plane, which
+    /// [`Self::plane_bounds`] leaves out of the perspective box. None when that leaves no object to
+    /// edit, or only attached ones without geometry. An object that is not in perspective yet counts as
+    /// one before the horizon: the edit attaches it.
+    pub fn left_out(&self, doc: &Document, targets: &[NodeId]) -> Vec<NodeId> {
+        if targets.len() < 2 {
+            return vec![];
+        }
+        let symbols = doc.symbol_boxes();
+        let (mut past, mut others) = (vec![], false);
+        for id in targets {
+            match self.attachment_of(doc, *id).map(|at| self.bounds_at(doc, *id, at, &symbols)) {
+                Some(Err(PastHorizon)) => past.push(*id),
+                Some(Ok(None)) => {}
+                Some(Ok(Some(_))) | None => others = true,
+            }
+        }
+        if others { past } else { vec![] }
+    }
+
+    /// The `targets` of a selection that an edit of the selection acts on: all of them but the ones
+    /// [`Self::left_out`].
+    pub fn editable_together(&self, doc: &Document, mut targets: Vec<NodeId>) -> Vec<NodeId> {
+        let out: HashSet<_> = self.left_out(doc, &targets).into_iter().collect();
+        targets.retain(|id| !out.contains(id));
+        targets
     }
 
     /// The objects that an edit of `ids` in perspective acts on, in the order first listed,
@@ -917,23 +951,49 @@ pub fn release(n: &mut Node) {
     }
 }
 
+/// The message about `n` selected objects that an edit in perspective leaves as they are
+/// ([`PerspectiveGrid::left_out`]); `None` when it leaves none.
+pub fn left_out_message(n: usize) -> Option<String> {
+    match n {
+        0 => None,
+        1 => Some("1 selected object stays as it is: it reaches past the horizon of its perspective plane".into()),
+        _ => Some(format!("{n} selected objects stay as they are: they reach past the horizon of their perspective planes")),
+    }
+}
+
+/// An object reaches past the horizon of its plane, or its plane lies behind the viewer: it has no
+/// bounds on the plane.
+struct PastHorizon;
+
+/// The bounds of `c` mapped by `hi`, halved up to `depth` times until every piece maps with its handles;
+/// `None` when the curve reaches the horizon.
+fn curve_bounds(c: CubicBez, hi: &Homography, depth: u32) -> Option<Rect> {
+    let (a, b) = (hi.apply(c.p0)?, hi.apply(c.p3)?);
+    if let (Some(p), Some(q)) = (hi.apply(c.p1), hi.apply(c.p2)) {
+        return Some(CubicBez::new(a, p, q, b).bounding_box());
+    }
+    let depth = depth.checked_sub(1)?;
+    let (first, second) = c.subdivide();
+    Some(curve_bounds(first, hi, depth)?.union(curve_bounds(second, hi, depth)?))
+}
+
 /// The bounds of `n` mapped by `hi`: paths by their mapped curves, clip groups by their clipping path,
 /// other objects by the corners that [`super::plane_corners`] gives them, which for an envelope are
 /// those of its own shape. Where the projection of a symbol instance puts part of its art behind the
 /// viewer, or `hi` maps part of it beyond the horizon, [`Node::geometric_bounds`] stands in for it,
 /// also in a repeat.
 /// When its shown objects and clipping paths have no box, its clip groups and layers are measured by
-/// all of their members instead, so that it can still be moved. `None` when part of it maps beyond the
-/// horizon. An Intertwine group is measured by its members, and is beyond the horizon when a corner of
-/// its box is.
-fn mapped_bounds(n: &Node, hi: &Homography, symbols: &SymbolBoxes) -> Option<Rect> {
-    let mut mapped = MappedBounds { hi, symbols, shown: true, bounds: None };
-    mapped.add(n)?;
+/// all of their members instead, so that it can still be moved. `None` when `n` has no geometry,
+/// [`PastHorizon`] when part of it maps beyond the horizon. An Intertwine group is measured by its
+/// members, and is beyond the horizon when a corner of its box is.
+fn mapped_bounds(n: &Node, hi: &Homography, symbols: &SymbolBoxes) -> Result<Option<Rect>, PastHorizon> {
+    let mut mapped = MappedBounds { hi, symbols, shown: true, by_handles: false, bounds: None };
+    mapped.add(n).ok_or(PastHorizon)?;
     if mapped.bounds.is_none() {
         mapped.shown = false;
-        mapped.add(n)?;
+        mapped.add(n).ok_or(PastHorizon)?;
     }
-    mapped.bounds
+    Ok(mapped.bounds)
 }
 
 /// The box [`mapped_bounds`] gathers. Each method returns `None` when part of what it adds maps
@@ -943,6 +1003,9 @@ struct MappedBounds<'a, 'd> {
     symbols: &'a SymbolBoxes<'d>,
     /// Whether groups and layers are measured by what they show, else by all of their members.
     shown: bool,
+    /// Whether a path is beyond the horizon already when one of its direction handles is, else only
+    /// when its curve is.
+    by_handles: bool,
     bounds: Option<Rect>,
 }
 
@@ -968,7 +1031,7 @@ impl MappedBounds<'_, '_> {
         if matches!(n.kind, NodeKind::Intertwine { .. }) {
             let mut whole = MappedBounds { bounds: None, ..*self };
             whole.add_whole(n)?;
-            let mut members = MappedBounds { bounds: None, ..*self };
+            let mut members = MappedBounds { by_handles: true, bounds: None, ..*self };
             let measured = super::drawn_members(n).into_iter().flatten().try_for_each(|c| members.add(c));
             self.bounds = craft_geom::union_opt(self.bounds, measured.and(members.bounds).or(whole.bounds));
             return Some(());
@@ -1009,17 +1072,22 @@ impl MappedBounds<'_, '_> {
 
     /// The region clipping path `clip` clips to. A group that clips by its members' overlap adds the
     /// box that the mapped boxes of the shapes of all of them ([`Self::add_clip_shapes`]) and of
-    /// [`Node::clip_box`] share.
+    /// [`Node::clip_box`] share. A member that reaches beyond the horizon does not count where the box
+    /// of the overlap lies in front of it.
     fn add_clip(&mut self, clip: &Arc<Node>) -> Option<()> {
         if let NodeKind::Group { children, clip: true } = &clip.kind {
             return children.first().map_or(Some(()), |c| self.add_clip(c));
         }
         if clip.clips_by_overlap() {
             let Some(overlap) = clip.clip_box(Some(self.symbols)) else { return Some(()) };
-            let mut shared = self.hi.map_rect_bbox(overlap);
+            let overlap = self.hi.map_rect_bbox(overlap);
+            let mut shared = overlap;
             for c in clip.children().into_iter().flatten().filter(|c| c.visible) {
                 let mut member = MappedBounds { bounds: None, ..*self };
-                member.add_clip_shapes(c)?;
+                if member.add_clip_shapes(c).is_none() {
+                    overlap?;
+                    continue;
+                }
                 let Some(b) = member.bounds else { return Some(()) };
                 let a = shared.unwrap_or(b);
                 let (x0, y0) = (a.x0.max(b.x0), a.y0.max(b.y0));
@@ -1050,13 +1118,30 @@ impl MappedBounds<'_, '_> {
     }
 
     fn add_path(&mut self, path: &craft_geom::PathData) -> Option<()> {
-        let mut path = path.clone();
-        for a in path.subpaths.iter_mut().flat_map(|sp| sp.anchors.iter_mut()) {
+        let mut mapped = path.clone();
+        let mut whole = true;
+        for a in mapped.subpaths.iter_mut().flat_map(|sp| sp.anchors.iter_mut()) {
             for q in [&mut a.p, &mut a.h_in, &mut a.h_out] {
-                *q = self.hi.apply(*q)?;
+                match self.hi.apply(*q) {
+                    Some(v) => *q = v,
+                    None => whole = false,
+                }
             }
         }
-        self.bounds = craft_geom::union_opt(self.bounds, path.bounds());
+        if whole {
+            self.bounds = craft_geom::union_opt(self.bounds, mapped.bounds());
+            return Some(());
+        }
+        if self.by_handles {
+            return None;
+        }
+        // A direction handle can reach past the horizon while its curve stays before it.
+        for sp in &path.subpaths {
+            let points = sp.anchors.iter().map(|a| self.hi.apply(a.p).map(|p| Rect::from_points(p, p)));
+            for b in points.chain((0..sp.segment_count()).map(|i| curve_bounds(sp.segment(i), self.hi, 16))) {
+                self.bounds = craft_geom::union_opt(self.bounds, Some(b?));
+            }
+        }
         Some(())
     }
 
@@ -2280,7 +2365,7 @@ mod tests {
             let in_front: Vec<bool> = points.iter().map(|p| h.apply(*p).is_some()).collect();
             assert_eq!(in_front, [true, false, true, true], "{what}");
             assert!(super::super::project_node(&mut n, &h));
-            assert_eq!(mapped_bounds(&n, &hi, &symbols), None, "{what}: the plane cannot measure it");
+            assert!(mapped_bounds(&n, &hi, &symbols).is_err(), "{what}: the plane cannot measure it");
         }
     }
 
@@ -2307,7 +2392,7 @@ mod tests {
         assert_eq!(points, drawn);
         let [a, b, c, e] = drawn.map(|p| hi.apply(p).unwrap());
         let want = Rect::from_points(a, b).union_pt(c).union_pt(e);
-        assert_eq!(mapped_bounds(&n, &hi, &symbols), Some(want));
+        assert_eq!(mapped_bounds(&n, &hi, &symbols).ok(), Some(Some(want)));
         // While Edit Text shows the type flat, the points are still those of its projection.
         let mut flat = n.clone();
         flat.extras_mut().perspective.as_deref_mut().unwrap().editing = true;
@@ -2320,7 +2405,7 @@ mod tests {
         let art = Node::path(vectorcraft_doc::NodeId(900), art, vectorcraft_doc::Appearance::default_art());
         let children = vec![Arc::new(n), Arc::new(art)];
         let clip = Node::new(vectorcraft_doc::NodeId(901), NodeKind::Group { children, clip: true });
-        assert_eq!(mapped_bounds(&clip, &hi, &symbols), Some(want));
+        assert_eq!(mapped_bounds(&clip, &hi, &symbols).ok(), Some(Some(want)));
     }
 
     /// An Intertwine group has the box of its members on a plane while all four corners of its box on
@@ -2340,9 +2425,9 @@ mod tests {
         let woven = Node::new(d.alloc_id(), NodeKind::Intertwine { children: members.to_vec() });
         let plain = Node::group(d.alloc_id(), members.to_vec());
         let symbols = d.symbol_boxes();
-        let on = |n: &Node, hi: &Homography| mapped_bounds(n, hi, &symbols);
+        let on = |n: &Node, hi: &Homography| mapped_bounds(n, hi, &symbols).ok().flatten();
         assert!(on(&plain, &behind).is_some(), "every member is in front of the viewer");
-        assert_eq!(on(&woven, &behind), None);
+        assert!(mapped_bounds(&woven, &behind, &symbols).is_err());
         assert!(on(&plain, &before).is_some());
         assert_eq!(on(&woven, &before), on(&plain, &before));
         // The curve of this member reaches x = 124.4 and its handle x = 180, with the horizon at 150.
@@ -2443,6 +2528,132 @@ mod tests {
             let want = g.plane_bounds(&d, &[none]).expect("the square is before the horizon");
             assert_eq!(g.plane_bounds(&d, &[long]), Some(want), "repeated: {repeated}, beside another: {beside}");
         }
+    }
+
+    /// A path that reaches past the horizon is left out of an edit of it and other objects, and so are
+    /// a group that holds such a path and the members of that group, unless the group clips the path
+    /// before the horizon. Objects on other planes, flat ones and an empty group stay in. A selection of
+    /// nothing else is edited.
+    #[test]
+    fn edits_leave_out_a_path_past_the_horizon_beside_other_objects() {
+        let (mut d, left) = doc_with_rect();
+        let layer = d.layers[0].id;
+        let mut add = |rect: Rect, plane: Option<Plane>| {
+            let id = d.alloc_id();
+            let mut n = Node::path(id, craft_geom::shapes::rectangle(rect), vectorcraft_doc::Appearance::default_art());
+            if let Some(plane) = plane {
+                set_attachment(&mut n, plane, 0.0);
+            }
+            d.insert(Some(layer), 0, n).unwrap();
+            id
+        };
+        // The horizon of the left plane is the upright line through its vanishing point, at x 16.
+        let crossing = add(Rect::new(0.0, 100.0, 60.0, 140.0), Some(Plane::Left));
+        let right = add(Rect::new(500.0, 300.0, 560.0, 340.0), Some(Plane::Right));
+        let flat = add(Rect::new(300.0, 20.0, 340.0, 60.0), None);
+        set_attachment(d.node_mut(left).unwrap(), Plane::Left, 0.0);
+        let mut add_group = |rects: &[Rect], clip: bool| {
+            let children: Vec<_> = rects
+                .iter()
+                .map(|r| Node::path(d.alloc_id(), craft_geom::shapes::rectangle(*r), vectorcraft_doc::Appearance::default_art()))
+                .map(std::sync::Arc::new)
+                .collect();
+            let member = children.first().map(|c| c.id);
+            let mut n = Node::new(d.alloc_id(), NodeKind::Group { children, clip });
+            set_attachment(&mut n, Plane::Left, 0.0);
+            let id = n.id;
+            d.insert(Some(layer), 0, n).unwrap();
+            (id, member)
+        };
+        let (empty, _) = add_group(&[], false);
+        let held = [Rect::new(100.0, 300.0, 140.0, 340.0), Rect::new(0.0, 300.0, 60.0, 340.0)];
+        let (group, member) = add_group(&held, false);
+        let member = member.unwrap();
+        let (clipping, clip_path) = add_group(&held, true);
+        let (clipped, _) = add_group(&[held[1], held[0]], true);
+        let clip_path = clip_path.unwrap();
+        set_attachment(d.node_mut(clip_path).unwrap(), Plane::Left, 0.0);
+        grid(2).store(&mut d);
+        let g = PerspectiveGrid::current(&d);
+        assert_eq!(g.plane_bounds(&d, &[crossing]), None);
+        assert_eq!(g.plane_bounds(&d, &[crossing, left]), g.plane_bounds(&d, &[left]), "the box leaves it out");
+        assert_eq!(g.plane_bounds(&d, &[clipping]), g.plane_bounds(&d, &[clip_path]), "a clip group is measured by its clipping path");
+        let edited = |ids: &[NodeId]| {
+            let targets = g.selection_targets(&d, ids);
+            (g.left_out(&d, &targets), g.editable_together(&d, targets))
+        };
+        assert_eq!(edited(&[crossing, left, right, flat, empty]), (vec![crossing], vec![left, right, flat, empty]));
+        assert_eq!(edited(&[right, crossing]), (vec![crossing], vec![right]));
+        assert_eq!(edited(&[crossing, flat]), (vec![crossing], vec![flat]));
+        assert_eq!(edited(&[member, left, group]), (vec![group], vec![left]), "a member stays with its group");
+        assert_eq!(edited(&[clipping, clipped, left]), (vec![clipped], vec![clipping, left]), "a clipping path decides");
+        for ids in [vec![crossing], vec![group], vec![crossing, empty], vec![flat], vec![]] {
+            assert_eq!(edited(&ids), (vec![], ids));
+        }
+    }
+
+    /// A clip group that clips by the overlap of its members is measured by that overlap when a member
+    /// reaches past the horizon and the overlap does not, so an edit takes it with other objects. It is
+    /// left out when the overlap reaches past the horizon too.
+    #[test]
+    fn a_clip_group_is_measured_by_the_overlap_before_the_horizon() {
+        let (mut d, left) = doc_with_rect();
+        let layer = d.layers[0].id;
+        let boxed =
+            |d: &mut Document, r: Rect| Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), vectorcraft_doc::Appearance::default_art());
+        let add = |d: &mut Document, mut n: Node| {
+            set_attachment(&mut n, Plane::Left, 0.0);
+            d.insert(Some(layer), 0, n).unwrap()
+        };
+        // The horizon of the left plane is the upright line through its vanishing point, at x 16.
+        let crossing = Rect::new(0.0, 300.0, 140.0, 340.0);
+        let mut clip_by = |second: Rect| {
+            let masks = [crossing, second].map(|r| Arc::new(boxed(&mut d, r))).to_vec();
+            let mut masks = Node::group(d.alloc_id(), masks);
+            masks.extras_mut().clip_intersect = true;
+            let children = vec![Arc::new(masks), Arc::new(boxed(&mut d, Rect::new(90.0, 280.0, 220.0, 350.0)))];
+            let clip = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+            add(&mut d, clip)
+        };
+        let before = clip_by(Rect::new(100.0, 290.0, 200.0, 330.0));
+        let past = clip_by(Rect::new(10.0, 290.0, 200.0, 330.0));
+        let overlap = boxed(&mut d, Rect::new(100.0, 300.0, 140.0, 330.0));
+        let overlap = add(&mut d, overlap);
+        set_attachment(d.node_mut(left).unwrap(), Plane::Left, 0.0);
+        grid(2).store(&mut d);
+        let g = PerspectiveGrid::current(&d);
+        let [got, want] = [before, overlap].map(|id| g.plane_bounds(&d, &[id]).expect("the overlap is before the horizon").2);
+        for (a, b) in [(got.x0, want.x0), (got.y0, want.y0), (got.x1, want.x1), (got.y1, want.y1)] {
+            assert!((a - b).abs() < 1e-6, "{got:?}, not {want:?}");
+        }
+        assert_eq!(g.plane_bounds(&d, &[past]), None);
+        assert_eq!(g.left_out(&d, &[before, past, left]), [past]);
+    }
+
+    /// A curve that stays before the horizon has bounds although a direction handle reaches past it. One
+    /// that reaches the horizon has none.
+    #[test]
+    fn a_handle_past_the_horizon_leaves_its_curve_measured() {
+        let g = grid(2);
+        let hi = g.homography(Plane::Left).unwrap().inverse().unwrap();
+        // The horizon of the left plane is the upright line through its vanishing point.
+        let at = |x: f64, y: f64| Point::new(g.vp_left + x, y);
+        let curve = |reach: f64| {
+            let path = craft_geom::PathData::from_bezpath(&{
+                let mut b = craft_geom::BezPath::new();
+                b.move_to(at(60.0, 300.0));
+                b.curve_to(at(reach, 310.0), at(reach, 330.0), at(60.0, 340.0));
+                b
+            });
+            Node::path(NodeId(1), path, vectorcraft_doc::Appearance::default_art())
+        };
+        let measure = |reach: f64| mapped_bounds(&curve(reach), &hi, &Document::new(800.0, 600.0).symbol_boxes()).ok().flatten();
+        // The curve comes three quarters of the way to its handles: to 7.5 before the horizon, then to 7.5 past it.
+        assert!(hi.apply(at(-10.0, 310.0)).is_none(), "the handles are past the horizon");
+        let b = measure(-10.0).expect("the curve stays before the horizon");
+        let tip = hi.apply(at(7.5, 320.0)).unwrap();
+        assert!(b.inflate(1e-6, 1e-6).contains(tip), "{b:?} holds the tip of the curve, {tip:?}");
+        assert_eq!(measure(-30.0), None, "the curve reaches past the horizon");
     }
 
     /// Compound paths are edited whole according to their attachments, including when nested.

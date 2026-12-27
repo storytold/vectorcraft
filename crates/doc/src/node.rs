@@ -61,7 +61,7 @@ fn one() -> f32 {
 /// the objects that have any of it: every undo step of an edit copies the nodes it changed, so a
 /// small node is a cheap step. Files keep the flat field list either way: a node is written field
 /// by field from where each lives, and read through a flat `NodeWire`.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(from = "NodeWire")]
 pub struct Node {
     pub id: NodeId,
@@ -93,6 +93,31 @@ thread_local! {
     pub(crate) static NODES_COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many nodes [`Node::transform`] transformed on this thread, descendants included.
     pub(crate) static NODES_TRANSFORMED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Written out and never inlined: a derived `clone` is `#[inline]`, so every codegen unit that copies
+/// a node compiles this and the copies of all the node holds again.
+impl Clone for Node {
+    #[inline(never)]
+    fn clone(&self) -> Self {
+        // Every field is named, so that a new one is not left out.
+        let Self { id, name, visible, locked, opacity, blend, isolate, knockout, knockout_shape, appearance, kind, bbox_angle, extras } = self;
+        Self {
+            id: *id,
+            name: name.clone(),
+            visible: *visible,
+            locked: *locked,
+            opacity: *opacity,
+            blend: *blend,
+            isolate: *isolate,
+            knockout: *knockout,
+            knockout_shape: *knockout_shape,
+            appearance: appearance.clone(),
+            kind: kind.clone(),
+            bbox_angle: *bbox_angle,
+            extras: extras.clone(),
+        }
+    }
 }
 
 /// A node equals itself without its fields being read, so comparing two copies of a container

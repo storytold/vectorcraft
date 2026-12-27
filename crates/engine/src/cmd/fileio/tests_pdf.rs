@@ -5,6 +5,37 @@ use serde_json::json;
 
 include!("../../tests/support/cmd/fileio/tests_pdf.rs");
 
+/// Blend steps that baking left out of the art of a Repeat or an envelope count only on the pages that
+/// show that object.
+#[test]
+fn omitted_blend_steps_count_where_the_live_object_around_them_shows() {
+    use craft_geom::{Affine, Rect, shapes};
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, EnvelopeKind, Node, NodeId, NodeKind, RepeatSpec, live::EnvelopeOptions};
+
+    let fill = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let square = || Arc::new(Node::path(NodeId(901), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), fill.clone()));
+    let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+    let envelope = NodeKind::Envelope {
+        content: vec![square()],
+        kind: Box::new(warp),
+        frame: Box::new(Affine::IDENTITY),
+        options: EnvelopeOptions::default(),
+        fidelity: 50.0,
+        editing: false,
+    };
+    let lost = std::collections::HashSet::from([NodeId(900)]);
+    for (what, kind) in [("a Grid Repeat", NodeKind::Repeat(RepeatSpec::grid(vec![square()], 0.0, 0.0))), ("an envelope", envelope)] {
+        let mut doc = Document::new(400.0, 400.0);
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, Node::new(NodeId(900), kind)).unwrap();
+        let shows = |x: f64| shows_blend_left_out(&doc, &[Rect::new(x, 0.0, x + 40.0, 40.0)], HiddenArtwork::Omitted, &lost);
+        assert!(shows(0.0), "the page with {what}");
+        assert!(!shows(5_000.0), "a page without {what}");
+    }
+}
+
 /// A non-printing layer in symbol art stays out of the PDF page bounds when an instance has a
 /// geometry effect of its own.
 #[test]

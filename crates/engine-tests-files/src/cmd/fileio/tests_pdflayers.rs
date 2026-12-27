@@ -60,6 +60,24 @@ fn export_pdf_overprint_is_preserved_or_discarded() {
     assert_eq!(overprints(&mut s, json!({"advanced": {"overprint": "discard"}})), 0);
 }
 
+/// The box of a layer's form takes in a drop shadow and its blur, which fall outside the path.
+#[test]
+fn a_pdf_layer_is_as_large_as_its_art_with_its_drop_shadow() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "params": {"x": 30, "y": 20, "blur": 6}})).unwrap();
+    let v = s.execute("document.exportPdf", &json!({"createLayers": true, "preserveEditing": false})).unwrap();
+    let file = b64(&v);
+    let text = String::from_utf8_lossy(&file);
+    let form = text.split("/Subtype/Form").find(|form| form.contains("/VCLayer true")).expect("the layer's form");
+    let bbox: Vec<f64> = form.split("/BBox[").nth(1).unwrap().split(']').next().unwrap().split(' ').map(|v| v.parse().unwrap()).collect();
+    let [x0, y0, x1, y1] = bbox[..] else { panic!("{bbox:?}") };
+    // The path is at 10 60 40 90 and its shadow at 40 40 70 70, with the blur round it.
+    assert!(x0 <= 10.0 && y0 <= 37.0 && x1 >= 73.0 && y1 >= 90.0, "{bbox:?}");
+    assert!(x1 < 200.0 && y0 > 0.0, "smaller than the page: {bbox:?}");
+}
+
 /// A `.ai` file's PDF part, which apps that don't read the native document open, has the layers
 /// and sublayers as PDF layers, the hidden ones with their art (#372).
 #[test]
@@ -82,7 +100,13 @@ fn ai_files_write_their_layers_and_sublayers_as_pdf_layers() {
             .collect()
     }
     let v = s.execute("document.export", &json!({"format": "ai"})).unwrap();
-    let back = vectorcraft_pdf::import(&b64(&v)).unwrap();
+    // Each layer is as large as its art with the 1 pt strokes, y up from the bottom of the page (#15758):
+    // "Layer 1" with its sublayer, "Sketch" and "Notes".
+    let file = b64(&v);
+    for area in ["[9 19 31 71]", "[9 19 31 41]", "[49 49 71 71]"] {
+        assert!(String::from_utf8_lossy(&file).contains(&format!("/BBox{area}")), "{area}");
+    }
+    let back = vectorcraft_pdf::import(&file).unwrap();
     let art = || "art".to_string();
     assert_eq!(rows(&back.layers), [("Layer 1".to_string(), true, vec![art(), "Sketch".into()]), ("Notes".to_string(), false, vec![art()])]);
     let sketch = back.layers.first().and_then(|l| l.children()?.last().cloned()).unwrap();

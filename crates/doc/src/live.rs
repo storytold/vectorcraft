@@ -48,7 +48,7 @@ mod envelope;
 pub(crate) use envelope::{envelope_bounds_with, envelope_content_geometry, envelope_drawn_bounds, geometric_with_drawn_envelopes};
 mod copies;
 pub use copies::{
-    CopiesMade, EffectCopies, copies_fit, copies_left_out, drawn_anchors, dropping_unused_copies, gradient_lines, own_anchors, paint_lines,
+    CopiesMade, CopyRoom, EffectCopies, copies_fit, copies_left_out, drawn_anchors, dropping_unused_copies, gradient_lines, own_anchors, paint_lines,
     path_gradient_boxes, replaces_instance, type_size, unpainted_lines, with_copy_room, with_copy_room_of, without_copies, without_copy_room,
 };
 pub(crate) use copies::{copy_room_limited, take_copy};
@@ -59,7 +59,7 @@ mod warp;
 
 pub use blend_spec::{
     BlendDefaults, BlendEase, BlendEaseType, BlendFold, BlendMatch, BlendOrientation, BlendPairMatches, BlendSpacing, BlendSpec, BlendSpineMode,
-    BlendSplit,
+    BlendSplit, SpineNumbering,
 };
 #[cfg(test)]
 use blend_spec::{blend_color_shift, blend_ramp};

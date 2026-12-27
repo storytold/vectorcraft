@@ -728,7 +728,7 @@ impl Renderer {
 
     /// The region that the clipping path `a` of a clip group clips to in frame `f`: its type clips
     /// where the frame draws it.
-    fn frame_clip_of(&mut self, f: &Frame, a: &Arc<Node>) -> Option<Arc<(BezPath, FillRule)>> {
+    pub(super) fn frame_clip_of(&mut self, f: &Frame, a: &Arc<Node>) -> Option<Arc<(BezPath, FillRule)>> {
         self.clip_on_grid(f.doc, a, (f.opts.anti_alias == AntiAlias::Type).then_some((f.view, AntiAlias::Type)))
     }
 
@@ -828,6 +828,16 @@ impl Renderer {
                 self.letters_grids.insert(key, (Arc::downgrade(a), grid), bytes, self.stamp);
             }
             _ => self.letters_grids.remove(&key),
+        }
+    }
+
+    /// Marks those that [`Self::keep_letters_grid`] kept for the members of `n`, at any depth, as used in
+    /// this frame, while the unused ones are dropped. A frame that draws `n` from its kept raster, made
+    /// through `view`, doesn't draw the members, and nothing works out their grids again once they are
+    /// gone.
+    pub(crate) fn keep_member_grids(&mut self, n: &Node, view: Affine) {
+        if self.letters_grids.crowded() {
+            self.find_member_grids(n, view, &mut MemberGrids::default());
         }
     }
 

@@ -27,6 +27,7 @@ use super::{
 #[cfg(test)]
 pub(crate) use paint::{CONTROL_BOXES_MEASURED, SHAPES_CUT, SLICES_MADE, STROKES_OUTLINED, UNCACHED_DRAW_STROKES, anchors_moved, offset_between};
 
+mod clipped_art;
 mod images;
 pub(crate) use images::{KeptTiles, image_tint};
 mod nodes;
@@ -836,7 +837,7 @@ impl Renderer {
         self.effect_strokes.sweep(g);
         self.clips.sweep(g);
         self.snapped_clips.sweep(g);
-        self.letters_grids.sweep(g);
+        self.letters_grids.sweep_late(g);
         self.clip_paints.sweep(g);
         self.fx_arts.sweep(g);
         // Only the 3D art still kept (in `fx_arts`) keeps its bounds.
@@ -941,6 +942,7 @@ impl Renderer {
         } else {
             draw(self, ctx, f);
         }
+        self.draw_art_outside_clips(ctx, f);
     }
 
     /// The caller has charged the next raster effect image of `root` as one of `pixels`

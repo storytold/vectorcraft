@@ -350,6 +350,47 @@ fn anti_alias_off_draws_distorted_images_without_smoothing() {
     assert_eq!(kept, pieces);
 }
 
+#[test]
+fn pixelated_image_is_not_smoothed_by_envelope_anti_alias() {
+    // Baseline: a normal image is smoothed when envelope Anti-Alias is on.
+    let mut baseline = session();
+    let im = two_color_image(&mut baseline);
+    sel(&mut baseline, &[im]);
+    arch(&mut baseline, 2.0, json!({"antiAlias": true}));
+    let smooth = mixed_pixels(&baseline);
+    assert!(smooth > 400, "expected interpolated colors: {smooth}");
+
+    // Set Pixelated on the source image, keeping envelope Anti-Alias on.
+    let mut s = session();
+    let im = two_color_image(&mut s);
+    s.edit("Set image pixelated", |d, _| {
+        d.node_mut(im).unwrap().extras_mut().pixelated = true;
+        Ok(())
+    })
+    .unwrap();
+
+    sel(&mut s, &[im]);
+    let e = arch(&mut s, 2.0, json!({"antiAlias": true}));
+
+    // Every generated image piece must inherit the Pixelated setting.
+    let (mut images, mut pixelated_images) = (0, 0);
+    for n in evaluated(&s, e) {
+        n.walk(&mut |c| {
+            if matches!(c.kind, NodeKind::Image(_)) {
+                images += 1;
+                pixelated_images += c.extras().pixelated as usize;
+            }
+        });
+    }
+
+    assert!(images >= 32, "expected image pieces: {images}");
+    assert_eq!(pixelated_images, images, "all image pieces must remain Pixelated");
+
+    // The rendered image must retain sharp pixel boundaries.
+    let hard = mixed_pixels(&s);
+    assert!(hard * 50 < smooth, "Pixelated source should not be smoothed: {hard} mixed pixels vs {smooth}");
+}
+
 fn clip_groups_in(nodes: &[Node]) -> usize {
     let mut n = 0;
     for c in nodes {

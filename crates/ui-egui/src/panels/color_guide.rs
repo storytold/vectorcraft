@@ -111,6 +111,17 @@ pub(crate) fn choose_linked_base(app: &mut VectorcraftApp, c: Color, link: Optio
     });
 }
 
+/// Ends a click that applied a swatch or color with the result `applied`: `color`, the solid color clicked if there is
+/// one, becomes the base ([`choose_linked_base`]). After a click that failed, as while a plug-in run holds the
+/// documents, the base stays as it was and the error shows in the status line.
+pub(crate) fn choose_applied_base(app: &mut VectorcraftApp, applied: Result<(), String>, color: Option<Color>, link: Option<(String, f32)>) {
+    match (applied, color) {
+        (Ok(()), Some(c)) => choose_linked_base(app, c, link),
+        (Ok(()), None) => {}
+        (Err(e), _) => app.status(e),
+    }
+}
+
 /// The spot color base before a command runs ([`before_command`]).
 pub(crate) struct LinkBefore {
     /// Its document is the active one.
@@ -635,7 +646,7 @@ fn edit_or_apply(app: &mut VectorcraftApp) {
     if limit_name(app, &app.ui.color_guide_limit).is_some() {
         p["library"] = json!(app.ui.color_guide_limit);
     }
-    app.run("ui.recolorDialog", p).ok();
+    super::run_or_report(app, "ui.recolorDialog", p);
 }
 
 /// The `swatch.new` / `swatch.newGroup` entries of the grid cells at `cells` (row, column), in the
@@ -910,7 +921,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, command: HarmonyCommand) -> Result<(
             save_selected(app, &cells)?;
         }
         Some(HarmonyMenuAction::Options) => {
-            app.run("ui.colorGuideOptions", json!({})).ok();
+            super::run_or_report(app, "ui.colorGuideOptions", json!({}));
         }
         _ => {}
     }
