@@ -24295,6 +24295,12 @@ as a pattern swatch whose first tile starts at the bottom left corner of the obj
 (up to 16,384 pixels and 4,096 rectangles) becomes a tile of paths in the file's two colors, and any other picture a
 tile of an embedded image, where a two-color picture's CMYK and spot colors become RGB with a warning; objects filled
 with the same picture and colors at similar tile sizes and proportions share the swatch, each at its own tile size.
+A vector pattern fill (version 6 and later) opens as a pattern swatch of the paths, fills and outlines of the pattern's
+drawing, clipped to the tile where they reach past it, and objects filled with the same part of one drawing at similar
+tile scales share the swatch. The part of the drawing and the placed tile are each at least 0.01 pt on a side,
+and the swatch stays within the document coordinate range. The drawings copied into these swatches share a budget of
+262,144 objects, subpaths, segments and dashes, excluding the clipping groups added around tiles. After the first
+drawing that does not fit in the rest of it, no more swatches of vector patterns are made.
 These limits are VectorCraft's own: a drawing makes at most 4,096 pattern swatches, a tile is at least
 0.01 pt on a side, one fill lays at most 10,000,000 tiles, and fills and placed bitmaps store at most
 1,073,741,824 pixels of 1-bit pictures again in other colors. A fill or bitmap past a limit is left out.
@@ -24318,7 +24324,7 @@ path are overset. Text that has
 several lines or a frame, is slanted or mirrored, or lies past the ends of its path opens straight, with a warning, and so does
 text whose paths together pass 262,144 subpaths and segments, a path counted for each text on it.
 
-Text of versions before 7, blends, drop shadows, extrusions, other objects the reader doesn't read yet, conical or square fountain fills, hue sweeps, radial fountain fills whose axes are not square, fountain fills before version 13 or on text or bitmaps, vector pattern and PostScript fills, pattern, bitmap and texture fills of text or
+Text of versions before 7, blends, drop shadows, extrusions, other objects the reader doesn't read yet, conical or square fountain fills, hue sweeps, radial fountain fills whose axes are not square, fountain fills before version 13 or on text or bitmaps, PostScript fills, fills inside a vector pattern that are not uniform, pattern, bitmap and texture fills of text or
 without a picture the reader reads, and outline arrowheads are left out. Tiles that the drawing shifts, mirrors or
 changes with their object open as plain tiles, and lenses, graded transparency of other kinds or versions or on text or bitmaps or a clipping container, other transparency and merge modes without a VectorCraft
 blend mode are not applied. The `warnings` of `document.open` name each of these kinds the drawing had, and say when

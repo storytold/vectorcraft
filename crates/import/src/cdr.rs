@@ -1,8 +1,8 @@
 //! `.cdr` drawings of versions 1 to 27 (`.cdr`, and `.cdt` templates): the pages, layers,
 //! guidelines, groups, curves, rectangles, ellipses, arcs and polygons with uniform and fountain
-//! fills, two-color pattern, bitmap and texture fills and outlines, bitmaps, artistic text as point
-//! type or type on a path and paragraph text as area type, their hidden and locked states, fill rules and
-//! uniform transparency that `craft-cdr` reads, mapped to editable VectorCraft art. Pages become
+//! fills, two-color pattern, vector pattern, bitmap and texture fills and outlines, bitmaps,
+//! artistic text as point type or type on a path and paragraph text as area type, their hidden and
+//! locked states, fill rules and uniform transparency that `craft-cdr` reads, mapped to editable VectorCraft art. Pages become
 //! artboards side by side; layers of the same name on different pages become one layer where the
 //! pages stack them in the same order. What the reader leaves out is listed in the warnings, one
 //! line for each kind ([`note`]). `.cmx` exchange
@@ -24,6 +24,7 @@ mod fountain;
 mod shapes;
 mod text;
 mod tiles;
+mod vector_tiles;
 pub use text::line_height;
 
 const UNSUPPORTED_OBJECTS: &str = concat!(
@@ -33,9 +34,10 @@ const UNSUPPORTED_OBJECTS: &str = concat!(
 );
 const UNSUPPORTED_FILLS: &str = concat!(
     "CDR conical or square fountain fills, hue sweeps, radial fountain fills whose axes are not square, fountain fills before ",
-    "version 13 or on text or bitmaps, vector pattern and PostScript fills were left out, and so were two-color pattern, ",
+    "version 13 or on text or bitmaps and PostScript fills were left out, and so were two-color pattern, vector pattern, ",
     "bitmap and texture fills on text and bitmaps, in versions before 6, without a picture VectorCraft reads or past the ",
-    "import limits; tiles that the drawing shifts, mirrors or changes with their object were opened as plain tiles"
+    "import limits, and fills inside a vector pattern that are not uniform; tiles that the drawing shifts, mirrors or changes ",
+    "with their object were opened as plain tiles"
 );
 const FOUNTAIN_APPROXIMATED: &str = "Some CDR fountain fill placements or midpoints were approximated";
 const UNKNOWN_COLORS: &str = "colors in CDR color models VectorCraft doesn't read were opened as black";

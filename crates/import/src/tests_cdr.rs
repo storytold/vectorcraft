@@ -762,11 +762,12 @@ fn tiles_past_a_limit_are_left_out_and_shifted_ones_open_plain() {
     }
 }
 
-/// A vector pattern fill, which the reader gives without a warning, is left out with the warning
-/// that names fills.
+/// A vector pattern fill opens as a pattern swatch: the first tile starts at the bottom left corner
+/// of the shape and shows the part of the pattern's drawing upright, here a page with a red square in
+/// its upper right quarter.
 #[test]
-fn vector_pattern_fills_are_named_in_the_warnings() {
-    use craft_cdr::{model::Object, synth_cmx as cmx};
+fn a_vector_pattern_opens_as_a_swatch_of_its_drawing() {
+    use craft_cdr::synth_cmx as cmx;
     let v = V(1300);
     let mut instructions = vec![cmx::begin_page(Some((2_540_000, 2_540_000))), cmx::begin_layer("Art", None)];
     instructions.push(cmx::square(&cmx::attrs(Some(1), None, false), 0, 0, 127_000));
@@ -778,15 +779,26 @@ fn vector_pattern_fills_are_named_in_the_warnings() {
         vec![synth::mcfg(v, 612.0, 792.0), list(b"filt", vec![chunk(b"fild", fill)]), list(b"vect", vec![synth::vpat(9, &cmx::riff(&parts))])];
     let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "Art", vec![filled_square(1, None, vec![])])]);
     let bytes = synth::riff(1300, &[chunk(b"vrsn", 1300u16.to_le_bytes().to_vec()), list(b"doc ", paints), page]);
-    let read = craft_cdr::read(&bytes, craft_cdr::Limits::default()).unwrap();
-    assert!(read.warnings.is_empty(), "{:?}", read.warnings);
-    let [Object::Shape(s)] = read.pages[0].layers[0].objects.as_slice() else { panic!("{:?}", read.pages) };
-    assert!(s.vector_tiles.is_some(), "{s:?}");
     let (doc, warnings) = super::cdr::import(&bytes).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
     let [square] = paths(&doc).try_into().unwrap_or_else(|p| panic!("{p:?}"));
-    assert!(square.appearance.items.is_empty(), "{:?}", square.appearance);
-    let [w] = warnings.as_slice() else { panic!("{warnings:?}") };
-    assert!(w.starts_with(FILLS_LEFT_OUT), "{w}");
+    let [(name, xf)] = pattern_fills(&square).try_into().unwrap_or_else(|p| panic!("{p:?}"));
+    let [def] = doc.patterns.as_slice() else { panic!("{:?}", doc.patterns) };
+    assert_eq!(def.name, name);
+    // The page's center, where the square's bottom left corner lies, is at (306, 396).
+    let first = xf.transform_rect_bbox(def.tile);
+    let want = craft_geom::Rect::new(306.0, 378.0, 342.0, 396.0);
+    assert!((first.origin() - want.origin()).hypot() < 1e-3 && (first.size() - want.size()).to_vec2().hypot() < 1e-3, "{first:?}");
+    let img = vectorcraft_render::Renderer::new().render_region(&doc, craft_geom::Rect::new(306.0, 356.0, 346.0, 396.0), 1.0, true);
+    let px = img.to_straight();
+    let red = |x: usize, y: usize| {
+        let at = (y * img.width as usize + x) * 4;
+        px[at] > 200 && px[at + 1] < 60 && px[at + 2] < 60 && px[at + 3] > 200
+    };
+    // The middle of each quarter of the first tile, then of the one above it.
+    for (y, right) in [(26, true), (35, false), (8, true), (17, false)] {
+        assert_eq!([red(9, y), red(27, y)], [false, right], "row {y}");
+    }
 }
 
 /// A record of version 1300 holding `body`, as the file nests them: the version, the length, then

@@ -1,6 +1,6 @@
 //! A drawing's objects as VectorCraft art: paths, live rectangles and ellipses, groups, solid and
 //! gradient fills, strokes, and the spot colors they and the text use as swatches. Fills of tiles
-//! are made in [`super::tiles`].
+//! are made in [`super::tiles`] and [`super::vector_tiles`].
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -22,6 +22,8 @@ const MAX_DEPTH: usize = 256;
 /// The width, in points, of a stroke made from an outline of width 0: the width PDF import gives a
 /// line width of 0 (`crates/pdf/src/import/state.rs`).
 const HAIRLINE: f64 = 0.25;
+/// The widest outline the CDR importer draws, in points.
+pub(super) const MAX_OUTLINE_WIDTH: f64 = 1000.0;
 /// Stops of editable gradients placed during a CDR import, master copies included.
 const MAX_FOUNTAIN_STOPS: usize = 262_144;
 
@@ -53,9 +55,10 @@ pub(super) struct Builder {
     /// Hidden guidelines, as guides and guide paths of a hidden layer of their own.
     pub(super) hidden_guides: Vec<Guide>,
     pub(super) hidden_paths: Vec<Arc<Node>>,
-    /// Colors read in each model, which picks the document's color mode.
-    pub(super) cmyk: usize,
-    pub(super) rgb: usize,
+    /// CMYK color uses read for the document's color mode.
+    pub(super) cmyk: u64,
+    /// RGB color uses read for the document's color mode.
+    pub(super) rgb: u64,
     /// The spot colors used, in the order first seen, with their full-strength color and the tint
     /// of the use it was worked out from (`None`: the file stores no color for it).
     spots: Vec<(String, Color, Option<f32>)>,
@@ -71,6 +74,15 @@ pub(super) struct Builder {
     pub(super) recolored_left: u64,
     /// The pattern swatches already made for fills of tiles.
     pub(super) patterns: super::tiles::Made,
+    /// The pattern swatches already made for vector pattern fills.
+    pub(super) vector_patterns: super::vector_tiles::Made,
+    /// The bounds and outlines of each vector pattern drawing.
+    pub(super) pattern_drawings: super::vector_tiles::Drawings,
+    /// What the drawings of vector pattern swatches may still take, excluding tile clipping groups
+    /// ([`super::vector_tiles::MAX_PATTERN_ART`] at the start).
+    pub(super) pattern_art_left: usize,
+    /// Scale from drawing points to the current swatch's points, or 1 on a page.
+    pub(super) pattern_scale: f64,
     /// How many rectangles the tiles of two-color pictures may still take
     /// ([`super::tiles::MAX_ALL_CELLS`] at the start).
     pub(super) cells_left: usize,
@@ -131,6 +143,10 @@ impl Builder {
             bitmaps_seen: HashSet::new(),
             recolored_left: super::bitmaps::MAX_RECOLORED_PIXELS,
             patterns: HashMap::new(),
+            vector_patterns: HashMap::new(),
+            pattern_drawings: HashMap::new(),
+            pattern_art_left: super::vector_tiles::MAX_PATTERN_ART,
+            pattern_scale: 1.0,
             cells_left: super::tiles::MAX_ALL_CELLS,
             pattern_inks_lost: false,
             bitmaps_left_out: 0,
@@ -154,9 +170,13 @@ impl Builder {
         let layers = d.pages.iter().flat_map(|p| &p.layers).chain(&d.master);
         let mut stack: Vec<&cd::Object> = layers.flat_map(|l| &l.objects).collect();
         let mut fountains = HashSet::new();
+        let mut drawings = HashSet::new();
         while let Some(o) = stack.pop() {
             match o {
-                cd::Object::Shape(s) => self.learn_shape_spots(s, &mut fountains),
+                cd::Object::Shape(s) => {
+                    self.learn_shape_spots(s, &mut fountains);
+                    stack.extend(pattern_drawing(s, &mut drawings));
+                }
                 // A bitmap's colors become its pixels, so they add no swatch.
                 cd::Object::Image(_) => {}
                 cd::Object::Text(t) => {
@@ -169,6 +189,7 @@ impl Builder {
                 cd::Object::Group { objects: kids, .. } => stack.extend(kids),
                 cd::Object::Clip { container, objects } => {
                     self.learn_shape_spots(container, &mut fountains);
+                    stack.extend(pattern_drawing(container, &mut drawings));
                     stack.extend(objects);
                 }
             }
@@ -247,7 +268,8 @@ impl Builder {
                     let behind = container.outline.as_ref().is_some_and(|o| o.behind_fill);
                     let (outline, clip) = if behind {
                         // The clipping path takes no graded transparency, so its outline takes none.
-                        let only = cd::Shape { fill: None, fountain: None, tiles: None, opacity_mask: None, ..(**container).clone() };
+                        let only =
+                            cd::Shape { fill: None, fountain: None, tiles: None, vector_tiles: None, opacity_mask: None, ..(**container).clone() };
                         let outline = self.shape(&only, to_doc, false);
                         (outline, self.shape(&cd::Shape { outline: None, ..(**container).clone() }, to_doc, true))
                     } else {
@@ -319,9 +341,9 @@ impl Builder {
             let paint = self.tile_fill(t, to_doc, path.control_bounds().unwrap_or_default());
             items.extend(paint.map(|p| AppearanceItem::Fill(FillLayer::new(p))));
         }
-        // The reader gives the vector pattern it read without a warning, and it is not drawn yet.
-        if s.vector_tiles.is_some() {
-            self.note(Warning::UnsupportedFills);
+        if let Some(t) = &s.vector_tiles {
+            let paint = self.vector_tile_fill(t, to_doc, path.control_bounds().unwrap_or_default());
+            items.extend(paint.map(|p| AppearanceItem::Fill(FillLayer::new(p))));
         }
         // The reader gives the arrowheads it read without a warning.
         if s.arrowheads.start.is_some() || s.arrowheads.end.is_some() {
@@ -470,20 +492,10 @@ impl Builder {
     }
 
     /// The stroke of outline `o`, with width and dash lengths in the drawing's points on the
-    /// page, scaled by `matrix` when the outline scales with the object. Callers drawing in
-    /// another space rescale those lengths.
+    /// page, scaled by `matrix` when the outline scales with the object and by the uniform scale
+    /// of the swatch when drawing one. Callers drawing text convert the lengths to type space.
     pub(super) fn stroke(&mut self, o: &cd::Outline, matrix: &cd::Matrix) -> StrokeLayer {
-        // The width of an outline scaled with the shape is multiplied by the square root of the
-        // matrix's area factor (R50). For a matrix that scales x and y differently, that width is
-        // VectorCraft's own value.
-        let width = if o.scale_with {
-            let [a, b, c, d, _, _] = matrix.0;
-            o.width * (a * d - b * c).abs().sqrt()
-        } else {
-            o.width
-        };
-        // A drawn outline of width 0 shows as a hairline, as a PDF line width of 0 does.
-        let width = if width.is_finite() && width > 0.0 { width.min(1000.0) } else { HAIRLINE };
+        let width = (outline_width(o, matrix) * self.pattern_scale).min(MAX_OUTLINE_WIDTH);
         let mut l = StrokeLayer::new(self.paint(&o.color), width);
         l.cap = match o.cap {
             cd::Cap::Butt => LineCap::Butt,
@@ -601,6 +613,19 @@ impl Builder {
     }
 }
 
+/// The uncapped width of an outline in drawing points, using a hairline for a missing width.
+pub(super) fn outline_width(o: &cd::Outline, matrix: &cd::Matrix) -> f64 {
+    // An outline scaled with its shape uses the square root of the matrix's area factor (R50).
+    // For unequal axis scales, that width is VectorCraft's own value.
+    let width = if o.scale_with {
+        let [a, b, c, d, _, _] = matrix.0;
+        o.width * (a * d - b * c).abs().sqrt()
+    } else {
+        o.width
+    };
+    if width.is_finite() && width > 0.0 { width } else { HAIRLINE }
+}
+
 /// Where the line through `at` along the unit vector `dir` crosses `rect`: the distances along
 /// it to the two edges it meets, the nearer first. None when it misses `rect` or only touches it
 /// at a point.
@@ -642,6 +667,15 @@ pub(super) fn blend(b: cd::Blend) -> BlendMode {
         cd::Blend::Saturation => BlendMode::Saturation,
         cd::Blend::Color => BlendMode::Color,
         cd::Blend::Luminosity => BlendMode::Luminosity,
+    }
+}
+
+/// The objects of the vector pattern that fills `s`, the first time `seen` is asked for its drawing:
+/// many shapes may show one.
+fn pattern_drawing<'a>(s: &'a cd::Shape, seen: &mut HashSet<*const Vec<cd::Object>>) -> &'a [cd::Object] {
+    match &s.vector_tiles {
+        Some(t) if seen.insert(Arc::as_ptr(&t.objects)) => &t.objects,
+        _ => &[],
     }
 }
 
