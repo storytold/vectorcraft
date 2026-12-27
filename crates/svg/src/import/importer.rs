@@ -126,9 +126,12 @@ impl Importer {
 
     /// Whether `g`, which has no name, stays a group around its one object: with `data-*` or event
     /// attributes of its own, as a knockout group, or when it is hidden and so is the object
-    /// (`holds_hidden`), each by itself.
+    /// (`holds_hidden`), each by itself. An `<a>` is no group: export hides it with the object it is
+    /// around, which takes its link.
     fn stays_a_group(&self, g: &usvg::Group, holds_hidden: bool) -> bool {
-        self.data.contains_key(g.id()) || self.events.contains_key(g.id()) || self.knocks_out(g) || holds_hidden && self.hidden.contains(g.id())
+        let id = g.id();
+        let both_hidden = holds_hidden && self.hidden.contains(id) && !self.links.contains_key(id);
+        self.data.contains_key(id) || self.events.contains_key(id) || self.knocks_out(g) || both_hidden
     }
 
     /// The own setting to isolate blending that our export recorded on `g`, a part of a knockout
