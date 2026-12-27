@@ -155,7 +155,8 @@ fn expanding_type_keeps_the_stroke_boundary_after_removing_its_row_shadow() {
         let ordinary = Renderer::new().render(&doc, SIZE, SIZE, Affine::IDENTITY, &opts);
         *doc.node_mut(id).unwrap() = expanded;
         let drawn = Renderer::new().render(&doc, SIZE, SIZE, Affine::IDENTITY, &opts);
-        assert!(dark(&ordinary, 60, 108), "ordinary expansion uses the glyph contours");
+        assert!(!dark(&ordinary, 60, 108), "ordinary expansion strokes the outside of the letter as well");
+        assert!(dark(&ordinary, 50, 108), "ordinary expansion paints the boundary");
         assert!(!dark(&live, 60, 108), "the interior is clear on the canvas");
         assert_eq!(drawn.pixel(60, 108), live.pixel(60, 108), "row stroke {row_stroke}: the buried contour stays clear");
         assert!(dark(&drawn, 50, 108), "row stroke {row_stroke}: the boundary still paints");
