@@ -879,14 +879,19 @@ fn a_named_color_without_cmyk_values_or_in_lab_is_kept_in_a_cmyk_document() {
     assert_eq!(fill(&a[1]).color(), Some(Color::lab(40.0, 60.0, 40.0)));
 }
 
+/// A single-paint style that gives type the named color `ink`.
+fn type_ink_style(ink: &str) -> String {
+    format!(
+        "%AI9_BeginArtStyles\n/KnownStyle :\n(Inked) /Name ,\n/SimpleStyle :\n0 O\n{ink} 0 1 Xx\n0 1 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d\n\
+         0 XR\n0 1 Xd\n/Paint ;\n /Def ;\n%AI9_EndArtStyles\n"
+    )
+}
+
 /// An art style of one paint in an ink defined in RGB, which type takes its color from, has the
 /// ink's CMYK values in a CMYK document.
 #[test]
 fn an_art_styles_ink_defined_in_rgb_takes_its_cmyk_values_in_a_cmyk_document() {
-    let styles = format!(
-        "%AI9_BeginArtStyles\n/KnownStyle :\n(Inked) /Name ,\n/SimpleStyle :\n0 O\n{RGB_INK} 0 1 Xx\n0 1 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d\n\
-         0 XR\n0 1 Xd\n/Paint ;\n /Def ;\n%AI9_EndArtStyles\n"
-    );
+    let styles = type_ink_style(RGB_INK);
     for (model, ink) in [(CMYK_MODEL, INK_CMYK), ("", INK_RGB)] {
         let r = read_ok(&format!("{model}{styles}{}", layer("")));
         let taken = r.text_paints.get("Inked").and_then(|p| p.copy(Affine::IDENTITY));
@@ -898,7 +903,7 @@ fn an_art_styles_ink_defined_in_rgb_takes_its_cmyk_values_in_a_cmyk_document() {
 const RGB_FORM: &str = "0.733333 0 0.078431 /DeviceRGB (Ink Red)";
 
 /// A gradient mesh of one patch in the color space `space`, each corner at `tints`.
-fn mesh_in(space: &str, tints: &str) -> String {
+pub(super) fn mesh_in(space: &str, tints: &str) -> String {
     let corner =
         |x: i32, y: i32, next: (i32, i32), prev: (i32, i32)| format!("%_[{tints} 1 {x} {y} {} {} 1 {} {} 1] /N X#\n", next.0, next.1, prev.0, prev.1);
     format!(
@@ -959,6 +964,142 @@ fn a_color_model_after_the_art_sets_the_inks_of_images_and_meshes() {
     let art_ = brush_art("Dot art", 4.0).replace("0 g\n", &format!("{RGB_INK} 0 1 Xx\n"));
     let r = read_image_in(RGB_FORM, "", &format!("{art_}{}{CMYK_MODEL}", plugin_object(SCATTER, "Spray", SPRAY)), "");
     assert_eq!(image_ink(&r), Some(INK_CMYK), "a brush's art");
+}
+
+#[test]
+fn a_mesh_spot_ink_keeps_its_link_when_a_local_swatch_has_the_same_name() {
+    let palette = "%AI5_BeginPalette\n0 0 Pb\n0 0 0 0.5 k\n(Berry)\nPc\nPB\n%AI5_EndPalette\n";
+    let mesh = mesh_in("[0 1 0 0 /DeviceCMYK (Berry) /Spot]", "0.5");
+    let doc = read_ok(&format!("{palette}{}", layer(&mesh))).doc;
+    let local = doc.swatch("Berry").unwrap();
+    assert!(!local.global && !local.spot, "{local:?}");
+    assert_eq!(local.paint.color(), Some(Color::cmyk(0.0, 0.0, 0.0, 0.5)));
+    let nodes = art(&doc);
+    let NodeKind::Mesh(mesh) = &nodes[0].kind else { panic!("{:?}", nodes[0].kind) };
+    assert_eq!(mesh.points.len(), 4);
+    for point in &mesh.points {
+        let ink = doc.swatch(point.swatch.as_deref().unwrap()).unwrap();
+        assert!(ink.global && ink.spot, "{ink:?}");
+        assert_eq!(ink.paint.color(), Some(Color::cmyk(0.0, 1.0, 0.0, 0.0)));
+        assert_eq!(point.tint, 0.5);
+    }
+}
+
+/// A type color of the name that a mesh spot ink and a local swatch share doesn't keep the ink from a
+/// swatch of its own. A process type color keeps its link and leaves that swatch the mesh's color, and a
+/// spot one defines it.
+#[test]
+fn a_mesh_spot_ink_keeps_its_link_when_a_type_color_and_a_local_swatch_have_the_same_name() {
+    let palette = "%AI5_BeginPalette\n0 0 Pb\n0 0 0 0.5 k\n(Berry)\nPc\nPB\n%AI5_EndPalette\n";
+    let mesh = mesh_in("[0 1 0 0 /DeviceCMYK (Berry) /Spot]", "0.5");
+    let spot = type_ink_style("0 1 0.5 0 1 0 0.5 (Berry)");
+    let process = spot.replace(" Xx\n", " Xk\n");
+    assert_ne!(spot, process);
+    let cases = [("process", process, Color::cmyk(0.0, 1.0, 0.0, 0.0), "Berry"), ("spot", spot, Color::rgb(1.0, 0.0, 0.5), "Berry 2")];
+    for (what, style, want, of_type) in cases {
+        let r = read_ok(&format!("{palette}{style}{}", layer(&mesh)));
+        let Some(Paint::Solid { swatch, .. }) = r.text_paints.get("Inked").and_then(|p| p.copy(Affine::IDENTITY)) else {
+            panic!("{what}: the type's color")
+        };
+        // GUARDS: process type followed the mesh's ink to its spot swatch.
+        assert_eq!(swatch.as_deref(), Some(of_type), "{what}");
+        assert!(!r.warnings.iter().any(|w| w.contains("lose their spot inks")), "{what}: {:?}", r.warnings);
+        let local = r.doc.swatch("Berry").unwrap();
+        assert!(!local.global && !local.spot, "{what}: {local:?}");
+        let nodes = art(&r.doc);
+        let NodeKind::Mesh(mesh) = &nodes[0].kind else { panic!("{:?}", nodes[0].kind) };
+        assert_eq!(mesh.points.len(), 4);
+        for point in &mesh.points {
+            // GUARDS: the points were linked to the local swatch, or to none of the ink's.
+            assert_eq!(point.swatch.as_deref(), Some("Berry 2"), "{what}");
+        }
+        let ink = r.doc.swatch("Berry 2").unwrap();
+        assert!(ink.global && ink.spot, "{what}: {ink:?}");
+        assert_eq!(ink.paint.color(), Some(want), "{what}");
+    }
+}
+
+/// A symbol library gives the swatch that a mesh corner and a type color share the type color's
+/// definition, as a document does. A process type color leaves a mesh's spot ink its swatch.
+#[test]
+fn a_symbol_librarys_type_color_defines_the_swatch_it_shares_with_a_mesh() {
+    let spot_type = type_ink_style(RGB_INK);
+    let process_type = spot_type.replace(" Xx\n", " Xk\n");
+    let mut visible = Document::new(1.0, 1.0);
+    visible.color_mode = ColorMode::Rgb;
+    let swatch = |styles: &str, kind: &str| {
+        let mesh = mesh_in(&format!("[0.5 0.25 0 0 /DeviceCMYK (Ink Red) /{kind}]"), "0.5");
+        let data = stream(&format!("{styles}{}", symbols(&symbol("Net", &mesh, 5))));
+        let read = super::symbols(data.as_bytes(), &visible, &mut Names::default(), |_| None).expect("the library's symbol");
+        let swatch = read.swatches.into_iter().find(|s| s.name == "Ink Red").expect("the shared swatch");
+        (swatch.paint.color(), swatch.spot)
+    };
+    // GUARDS: the swatch had the mesh corner's CMYK color.
+    assert_eq!(swatch(&spot_type, "Process"), (Some(INK_RGB), true));
+    assert_eq!(swatch(&process_type, "Process"), (Some(INK_RGB), false));
+    // GUARDS: the mesh's spot ink became the type's process color.
+    assert_eq!(swatch(&process_type, "Spot"), (Some(Color::cmyk(0.5, 0.25, 0.0, 0.0)), true));
+}
+
+/// A gradient stop that names the same color as a mesh corner leaves the mesh's process swatch in place.
+#[test]
+fn a_gradient_stop_naming_a_mesh_process_color_leaves_its_swatch_process() {
+    let defs = "%AI5_BeginGradient: (Fade)\n(Fade) 0 2 Bd\n[\n<00FF>\n0\n\
+                0.5 0.25 0 0 1 1 6 50 0 %_BS\n\
+                %_0.5 0.25 0 0 (Harbor) 0 0 5 1 6 50 0 Bs\n\
+                %_0 0 0 0 1 0 0 2 1 6 50 100 Bs\nBD\n%AI5_EndGradient\n";
+    let mesh = mesh_in("[0.5 0.25 0 0 /DeviceCMYK (Harbor) /Process]", "0.5");
+    let doc = read_ok(&format!("{defs}{}", layer(&mesh))).doc;
+    let swatch = doc.swatch("Harbor").unwrap();
+    assert!(swatch.global && !swatch.spot, "{swatch:?}");
+    let nodes = art(&doc);
+    let NodeKind::Mesh(mesh) = &nodes[0].kind else { panic!("{:?}", nodes[0].kind) };
+    assert_eq!(mesh.points.len(), 4);
+    for point in &mesh.points {
+        assert_eq!(point.swatch.as_deref(), Some("Harbor"), "{point:?}");
+    }
+}
+
+/// In an RGB document, a path's RGB color defines the swatch of the same name as an earlier CMYK mesh corner.
+#[test]
+fn an_rgb_path_defines_the_swatch_it_shares_with_a_cmyk_mesh() {
+    let mesh = mesh_in("[0.5 0.25 0 0 /DeviceCMYK (Harbor) /Process]", "0.5");
+    let path = format!("0.25 0.5 0.75 (Harbor) 0 1 Xx\n{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let data = stream(&layer(&(mesh + &path))).replace("%%EndComments", "%AI9_ColorModel: 1\n%%EndComments");
+    let doc = read(data.as_bytes()).unwrap().doc;
+    assert_eq!(doc.color_mode, ColorMode::Rgb);
+    let nodes = art(&doc);
+    assert_eq!(nodes.len(), 2);
+    assert!(matches!(nodes[0].kind, NodeKind::Mesh(_)));
+    let rgb = Some(Color::rgb(0.25, 0.5, 0.75));
+    assert_eq!(fill(&nodes[1]).color(), rgb);
+    assert_eq!(doc.swatch("Harbor").unwrap().paint.color(), rgb);
+}
+
+/// A type color defines the swatch of the name it shares with a mesh corner's color.
+#[test]
+fn an_rgb_type_color_defines_the_swatch_it_shares_with_a_cmyk_mesh() {
+    let mesh = mesh_in("[0.5 0.25 0 0 /DeviceCMYK (Ink Red) /Process]", "0.5");
+    let styles = type_ink_style(RGB_INK);
+    let data = stream(&format!("{styles}{}", layer(&mesh))).replace("%%EndComments", "%AI9_ColorModel: 1\n%%EndComments");
+    let r = read(data.as_bytes()).unwrap();
+    assert_eq!(r.text_paints.get("Inked").and_then(|p| p.copy(Affine::IDENTITY)).and_then(|p| p.color()), Some(INK_RGB));
+    assert_eq!(r.doc.swatch("Ink Red").unwrap().paint.color(), Some(INK_RGB));
+}
+
+/// A type color defines the swatch of a name that a mesh corner and a gradient stop have too.
+#[test]
+fn an_rgb_type_color_defines_the_swatch_it_shares_with_a_mesh_and_a_gradient_stop() {
+    let defs = "%AI5_BeginGradient: (Fade)\n(Fade) 0 2 Bd\n[\n<00FF>\n0\n\
+                0.5 0.25 0 0 1 1 6 50 0 %_BS\n\
+                %_0.5 0.25 0 0 (Ink Red) 0 0 5 1 6 50 0 Bs\n\
+                %_0 0 0 0 1 0 0 2 1 6 50 100 Bs\nBD\n%AI5_EndGradient\n";
+    let mesh = mesh_in("[0.5 0.25 0 0 /DeviceCMYK (Ink Red) /Process]", "0.5");
+    let styles = type_ink_style(RGB_INK);
+    let data = stream(&format!("{defs}{styles}{}", layer(&mesh))).replace("%%EndComments", "%AI9_ColorModel: 1\n%%EndComments");
+    let r = read(data.as_bytes()).unwrap();
+    assert_eq!(r.text_paints.get("Inked").and_then(|p| p.copy(Affine::IDENTITY)).and_then(|p| p.color()), Some(INK_RGB));
+    assert_eq!(r.doc.swatch("Ink Red").unwrap().paint.color(), Some(INK_RGB));
 }
 
 /// Images and gradient meshes in an ink given in RGB take its CMYK color in a CMYK document,
@@ -16574,7 +16715,7 @@ fn an_object_with_pucker_bloat_comes_in_as_itself_where_its_look_has_that_outlin
 }
 
 /// Zig Zag's keys for ridges of 3 pt with corner points, one ridge in each segment.
-const ONE_RIDGE: &str = "3 /Real (amount) ,\n1 /Real (absoluteness) ,\n1 /Real (ridges) ,\n0 /Real (roundness) ,\n";
+const RIDGE_SETTINGS: &str = "3 /Real (amount) ,\n1 /Real (absoluteness) ,\n1 /Real (ridges) ,\n0 /Real (roundness) ,\n";
 
 /// An open path through `points`, filled with `color` without closing it.
 fn open_path(color: &str, points: &[[f64; 2]]) -> String {
@@ -16619,12 +16760,12 @@ fn a_group_with_zig_zag_comes_in_as_itself_where_its_look_has_that_outline() {
     let member = format!("u\n{}U\n", styled_with("Own", &blue_once, &open_path("", &line(50.0))));
     let blue_twice = open_path(BLUE, &twice.map(|[x, y]| [x, y + 30.0]));
 
-    let zig = distort_styles("Adobe Zigzag", ONE_RIDGE, None);
+    let zig = distort_styles("Adobe Zigzag", RIDGE_SETTINGS, None);
     let own = |name: &str, keys: &str| {
         let own = distort_styles(name, keys, BLUE_FILL).replace("(Bent)", "(Own)");
         zig.replace("%AI9_EndArtStyles\n", "") + &own.replace("%AI9_BeginArtStyles\n", "")
     };
-    let zig_own = own("Adobe Zigzag", ONE_RIDGE);
+    let zig_own = own("Adobe Zigzag", RIDGE_SETTINGS);
     let read = |styles: &str, look: &str, object: &str| read_ok(&format!("{GRADIENT_G}{styles}{}", layer(&styled_shown("Bent", look, object))));
     let zig_zags = |n: &Node| n.appearance.effects.iter().filter(|e| e.id == "distort.zigZag").count();
 
@@ -16680,7 +16821,7 @@ fn a_group_with_a_hidden_zig_zag_or_pucker_bloat_comes_in_as_itself() {
     // look, as though the effect that draws nothing had to match it.
     let (red, blue) = (open_path(RED, &[[20.0, 20.0], [60.0, 20.0]]), open_path("0 0 1 0 0 0 1 Xa\n", &[[20.0, 50.0], [60.0, 50.0]]));
     for (name, keys, id) in
-        [("Adobe Zigzag", ONE_RIDGE, "distort.zigZag"), ("Adobe Punk and Bloat", "40 /Real (d_factor) ,\n", "distort.puckerBloat")]
+        [("Adobe Zigzag", RIDGE_SETTINGS, "distort.zigZag"), ("Adobe Punk and Bloat", "40 /Real (d_factor) ,\n", "distort.puckerBloat")]
     {
         let shown = distort_styles(name, keys, None);
         let styles = shown.replacen("1 0 /Filter ,\n1 /Visible ,", "1 0 /Filter ,\n0 /Visible ,", 1);
@@ -16702,7 +16843,7 @@ fn a_copy_in_a_zig_zag_groups_look_is_not_compared() {
     let source = open_path(RED, &[[20.0, 20.0], [60.0, 20.0]]);
     let copy: String = source.lines().map(|l| format!("%_{l}\n")).collect();
     let look = format!("{copy}{}", open_path(RED, &[[20.0, 23.0], [40.0, 17.0], [60.0, 23.0]]));
-    let styles = distort_styles("Adobe Zigzag", ONE_RIDGE, None);
+    let styles = distort_styles("Adobe Zigzag", RIDGE_SETTINGS, None);
     let r = read_ok(&format!("{styles}{}", layer(&styled_shown("Bent", &look, &format!("u\n{source}U\n")))));
     assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "{:?}", r.warnings);
     let a = art(&r.doc);
@@ -16716,7 +16857,7 @@ fn a_gradient_under_a_hidden_zig_zag_is_the_objects_own() {
     // GUARDS: a hidden Zig Zag, which draws nothing, took the gradient from the drawn look as a
     // shown one does, in place of the object's own.
     let gradient = Some("Bb\n0 0 0 0 Bh\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n");
-    let shown = distort_styles("Adobe Zigzag", ONE_RIDGE, gradient);
+    let shown = distort_styles("Adobe Zigzag", RIDGE_SETTINGS, gradient);
     let styles = shown.replacen("1 0 /Filter ,\n1 /Visible ,", "1 0 /Filter ,\n0 /Visible ,", 1);
     assert_ne!(styles, shown);
     // The same line filled with `G` from (`x`, 20), 40 pt to the right.
@@ -16738,7 +16879,7 @@ fn a_member_kept_as_its_drawn_look_in_a_live_group_is_noted() {
     const BLUE: &str = "0 0 1 0 0 0 1 Xa\n";
     // The member has a Roughen, which isn't read; its look is the line itself.
     let member = styled_with("Own", &open_path(BLUE, &[[20.0, 50.0], [60.0, 50.0]]), &open_path("", &[[20.0, 50.0], [60.0, 50.0]]));
-    let zig = distort_styles("Adobe Zigzag", ONE_RIDGE, None);
+    let zig = distort_styles("Adobe Zigzag", RIDGE_SETTINGS, None);
     let own = distort_styles("Adobe Roughen", "", BLUE_FILL).replace("(Bent)", "(Own)");
     let styles = zig.replace("%AI9_EndArtStyles\n", "") + &own.replace("%AI9_BeginArtStyles\n", "");
     let look = open_path(BLUE, &[[20.0, 53.0], [40.0, 47.0], [60.0, 53.0]]);
@@ -16755,7 +16896,7 @@ fn zig_zag_in_a_large_canvas_file_is_checked_at_the_documents_scale() {
     // so an object with it always came in as its drawn look.
     let look = open_path("0 0 1 0 0 0 1 Xa\n", &[[20.0, 23.0], [40.0, 17.0], [60.0, 23.0]]);
     let object = styled_shown("Bent", &look, &open_path("", &[[20.0, 20.0], [60.0, 20.0]]));
-    let file = stream(&format!("{}{}", distort_styles("Adobe Zigzag", ONE_RIDGE, BLUE_FILL), layer(&object)));
+    let file = stream(&format!("{}{}", distort_styles("Adobe Zigzag", RIDGE_SETTINGS, BLUE_FILL), layer(&object)));
     let large = file.replacen("%%EndComments", "%AI24_LargeCanvasScale: 10\n%%EndComments", 1);
     for (file, size) in [(&file, 3.0), (&large, 30.0)] {
         let r = read(file.as_bytes()).unwrap();
@@ -22816,10 +22957,11 @@ fn a_compound_path_with_an_art_brush_comes_in_brushed() {
     assert_eq!(a[0].appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Ribbon"));
 }
 
-/// An Art brush draws only art of paths, compound paths and groups in solid fills: not an image, a
-/// mask, an effect, a gradient or pattern, a stroke, or art with no length along the path.
+/// An Art brush draws only art of paths, compound paths and groups in solid colors: not an image, a
+/// mask, an effect, a gradient or pattern, a stroke of a group or with a brush, or art with no length
+/// along the path.
 #[test]
-fn an_art_brush_bends_only_paths_in_solid_fills() {
+fn an_art_brush_bends_only_paths_in_solid_colors() {
     use vectorcraft_color::gradient::{Gradient, GradientPaint, GradientStop};
     use vectorcraft_doc::{Effect, ImageObject, NodeId, OpacityMask};
     let def = format!("{}{}", lopsided_art("Ribbon art"), plugin_object(ART_BRUSH, "Ribbon", RIBBON));
@@ -22850,20 +22992,26 @@ fn an_art_brush_bends_only_paths_in_solid_fills() {
             }),
         ),
         ("a gradient", with(&|n| n.appearance.set_fill(Paint::Gradient(Box::new(gradient.clone()))))),
-        ("a stroke", with(&|n| n.appearance.set_stroke(Paint::solid(Color::BLACK)))),
+        ("a stroke of a group", {
+            let mut group = Node::group(NodeId(90), vec![Arc::new(plain.clone())]);
+            group.appearance.set_stroke(Paint::solid(Color::BLACK));
+            group
+        }),
     ];
     let wrong: Vec<&str> = cases.iter().filter(|(_, art)| brush::art_bends(art)).map(|(why, _)| *why).collect();
     assert!(wrong.is_empty(), "{wrong:?}");
-    // Beside the art, a stroked path that is one point: it draws only with caps that mark it.
-    let beside = |to: f64, cap: LineCap| {
+    // Beside the art, a stroked path.
+    let beside = |to: f64, change: &dyn Fn(&mut vectorcraft_doc::StrokeLayer)| {
         let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::ZERO, Point::new(to, 0.0)], false));
         let mut line = Node::path(NodeId(91), path, vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
-        line.appearance.stroke_mut().unwrap().cap = cap;
+        change(line.appearance.stroke_mut().unwrap());
         brush::art_bends(&Node::group(NodeId(92), vec![Arc::new(plain.clone()), Arc::new(line)]))
     };
-    assert!(beside(0.0, LineCap::Butt), "a point with butt caps");
-    assert!(!beside(0.0, LineCap::Round), "a point with round caps");
-    assert!(!beside(10.0, LineCap::Butt), "a line");
+    assert!(beside(0.0, &|_| {}), "a point with butt caps");
+    assert!(beside(0.0, &|s| s.cap = LineCap::Round), "a point with round caps");
+    assert!(beside(10.0, &|_| {}), "a line");
+    assert!(!beside(10.0, &|s| s.brush = Some("Ribbon".into())), "a line with a brush");
+    assert!(!beside(10.0, &|s| s.effects.push(Effect { id: "stylize.dropShadow".into(), params: Default::default(), visible: true })), "an effect");
 }
 
 /// What a writer counts for a copy of a brush's art in a look is what the reader compares: each
@@ -22917,7 +23065,8 @@ fn ribbon_with(changes: &[(usize, &str)]) -> (String, String) {
 /// fixed), flipped along or across, and Stretch Between Guides, whose guides come in as fractions of
 /// the art as it runs along the path (measured before it is flipped along it, so a flip along swaps
 /// them). Lengths without Stretch Between Guides aren't guides. A brush that scales its art
-/// proportionately comes into the panel with that option, and its path keeps its drawn look.
+/// proportionately comes into the panel with that option, and its path keeps a drawn look that the
+/// brush doesn't draw.
 #[test]
 fn an_art_brush_with_options_comes_in_brushed_with_them() {
     use vectorcraft_brush::{ArtBrush, ArtScale, Colorization};
@@ -23707,11 +23856,189 @@ fn a_path_with_its_own_art_brush_settings_opens_with_them_where_they_draw_its_lo
             assert!(matches!(n.kind, NodeKind::Group { .. }), "{why}, {state}: {n:#?}");
         }
     }
-    // Guides elsewhere than the brush's are no setting of a stroke.
-    let (_, style) = ribbon_with(&[(10, "1"), (11, "5"), (12, "10")]);
-    let (n, checks) = brushed_as(&def, &style, &drawn_with(&def, "Ribbon", &serde_json::json!({}), None));
+}
+
+/// A path that scales its Art brush in another way than the brush does, or between guides of its own,
+/// opens with that scale where the brush then draws its look, and keeps the look where it is drawn at the
+/// brush's scale. Its guides come in as fractions of the art as it runs along the path.
+#[test]
+fn a_path_with_its_own_art_scale_opens_with_it_where_it_draws_its_look() {
+    use serde_json::json;
+    let guides = |start: f64, end: f64| json!({"mode": "betweenGuides", "start": start, "end": end});
+    let guided = [(10, "1"), (11, "10"), (12, "20")];
+    let cases = [
+        ("guides", vec![], guided.to_vec(), json!({"art_scale": guides(0.25, 0.5)})),
+        ("guides, flipped along", vec![], [&guided[..], &[(4, "1")]].concat(), json!({"art_scale": guides(0.5, 0.75), "flip_along": true})),
+        ("other guides than the brush's", guided.to_vec(), vec![(10, "1"), (12, "20")], json!({"art_scale": guides(0.0, 0.5)})),
+        ("its proportions kept", vec![], vec![(6, "1")], json!({"art_scale": {"mode": "proportional"}})),
+        ("stretched, the brush between guides", guided.to_vec(), vec![], json!({"art_scale": {"mode": "stretch"}})),
+        ("stretched, the brush in proportion", vec![(6, "1")], vec![], json!({"art_scale": {"mode": "stretch"}})),
+    ];
+    for (why, brush, path, own) in cases {
+        let ((def, _), (_, style)) = (ribbon_with(&brush), ribbon_with(&path));
+        let (n, checks) = brushed_as(&def, &style, &drawn_with(&def, "Ribbon", &own, None));
+        assert!(matches!(n.kind, NodeKind::Path { .. }), "{why}: {n:#?}");
+        let st = n.appearance.stroke().unwrap();
+        assert_eq!((st.brush.as_deref(), serde_json::Value::Object(st.brush_options.clone())), (Some("Ribbon"), own), "{why}");
+        assert_eq!(checks, 1, "{why}");
+        let (n, checks) = brushed_as(&def, &style, &drawn_with(&def, "Ribbon", &json!({}), None));
+        assert!(matches!(n.kind, NodeKind::Group { .. }), "{why}, drawn at the brush's scale: {n:#?}");
+        assert_eq!(checks, 1, "{why}, drawn at the brush's scale");
+    }
+    // Settings no Art brush draws aren't a path's own either.
+    let (def, _) = ribbon_with(&[]);
+    let look = drawn_with(&def, "Ribbon", &json!({}), None);
+    for (why, path) in [
+        ("guides that leave no art between them", vec![(10, "1"), (11, "25"), (12, "20")]),
+        ("a guide before the art", vec![(10, "1"), (11, "-5"), (12, "10")]),
+        ("in proportion and between guides", vec![(6, "1"), (10, "1"), (11, "10"), (12, "20")]),
+        ("a scale of another value", vec![(6, "2")]),
+    ] {
+        let (n, checks) = brushed_as(&def, &ribbon_with(&path).1, &look);
+        assert!(matches!(n.kind, NodeKind::Group { .. }), "{why}: {n:#?}");
+        assert_eq!(checks, 0, "{why}");
+    }
+}
+
+/// A filled path with a thin brushed stroke opens live when the look uses the path's own brush
+/// settings and keeps the look when it uses the brush's settings.
+#[test]
+fn a_filled_path_compares_its_thin_brushed_stroke_on_its_own() {
+    let (def, _) = ribbon_with(&[]);
+    let (_, style) = ribbon_with(&[(1, "2"), (7, "2"), (8, "2")]);
+    let blue = "0 0 0 0 0 0 1 Xa";
+    let fill_at = style.find("/BasicFilter :\n(Fill Style Filter)").unwrap();
+    let fill_end = style[fill_at..].find(" /Part ,\n").unwrap() + fill_at + " /Part ,\n".len();
+    let style = format!("{}{}{}", &style[..fill_at], fill_filter(blue), &style[fill_end..]);
+
+    let outline = "20 20 m\n20 1620 L\n1620 1620 L\n1620 20 L\n";
+    let mut path = kurbo::BezPath::new();
+    path.move_to((20.0, 80.0));
+    path.line_to((20.0, -1520.0));
+    path.line_to((1620.0, -1520.0));
+    path.line_to((1620.0, 80.0));
+    let hidden: String = outline.lines().map(|line| format!("%_{line}\n")).collect();
+    let read = |settings: &serde_json::Value| {
+        let stroke = drawn_along(&path, &def, "Ribbon", settings, None);
+        let look = format!("{blue}\n{outline}f\n{stroke}");
+        let object = brushed_path_as(&look).replace("%_20 20 m\n%_100 60 L\n", &hidden);
+        let r = read_ok(&format!("{def}{style}{}", layer(&object)));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{a:#?}");
+        a[0].clone()
+    };
+    let own = serde_json::json!({"width": 200.0});
+    let live = read(&own);
+    assert!(matches!(live.kind, NodeKind::Path { .. }) && !fill(&live).is_none(), "{live:#?}");
+    let stroke = live.appearance.stroke().unwrap();
+    assert_eq!((stroke.brush.as_deref(), serde_json::Value::Object(stroke.brush_options.clone())), (Some("Ribbon"), own));
+    let drawn = read(&serde_json::json!({}));
+    assert!(matches!(drawn.kind, NodeKind::Group { .. }), "{drawn:#?}");
+}
+
+/// A path with usable scale settings can open with a brush whose saved guides leave no art between them.
+#[test]
+fn a_path_can_override_unfit_art_brush_guides() {
+    use serde_json::{Value, json};
+    let (def, brush_style) = ribbon_with(&[(10, "1"), (11, "25"), (12, "20")]);
+    let full_span_style = ribbon_with(&[(10, "1")]).1;
+    let cases = [
+        (ribbon_with(&[(10, "1"), (11, "10"), (12, "20")]).1, json!({"art_scale": {"mode": "betweenGuides", "start": 0.25, "end": 0.5}})),
+        (ribbon_with(&[]).1, json!({"art_scale": {"mode": "stretch"}})),
+        (ribbon_with(&[(6, "1")]).1, json!({"art_scale": {"mode": "proportional"}})),
+        (full_span_style.clone(), json!({"art_scale": {"mode": "betweenGuides", "start": 0.0, "end": 1.0}})),
+    ];
+    for (style, own) in cases {
+        let look = drawn_with(&def, "Ribbon", &own, None);
+        let (n, checks) = brushed_as(&def, &style, &look);
+        assert!(matches!(n.kind, NodeKind::Path { .. }), "{own}: {n:#?}");
+        let st = n.appearance.stroke().unwrap();
+        assert_eq!(checks, 1, "{own}");
+        assert_eq!((st.brush.as_deref(), Value::Object(st.brush_options.clone())), (Some("Ribbon"), own));
+    }
+    let look = drawn_with(&def, "Ribbon", &json!({"art_scale": {"mode": "proportional"}}), None);
+    let (n, checks) = brushed_as(&def, &full_span_style, &look);
+    assert!(matches!(n.kind, NodeKind::Group { .. }), "{n:#?}");
+    assert_eq!(checks, 1);
+
+    let look = drawn_with(&def, "Ribbon", &json!({}), None);
+    let (n, checks) = brushed_as(&def, &brush_style, &look);
     assert!(matches!(n.kind, NodeKind::Group { .. }), "{n:#?}");
     assert_eq!(checks, 0);
+}
+
+/// A path keeps its own guides if either moves too far relative to the shorter span of art between
+/// the guides. This also applies when both guides move together and the span stays the same.
+#[test]
+fn a_paths_own_guides_near_the_brushs_count_by_the_art_between_them() {
+    use serde_json::json;
+    let def = ribbon_with(&[(10, "1"), (11, "20"), (12, "19.97")]).0;
+    let own = json!({"art_scale": {"mode": "betweenGuides", "start": 0.5, "end": 1.0 - 19.98 / 40.0}});
+    let look = drawn_with(&def, "Ribbon", &own, None);
+    let (n, checks) = brushed_as(&def, &ribbon_with(&[(10, "1"), (11, "20"), (12, "19.98")]).1, &look);
+    let st = n.appearance.stroke().unwrap();
+    assert_eq!((st.brush.as_deref(), serde_json::Value::Object(st.brush_options.clone()), checks), (Some("Ribbon"), own, 1));
+
+    let def = ribbon_with(&[(10, "1"), (11, "20"), (12, "19.98")]).0;
+    let own = json!({"art_scale": {"mode": "betweenGuides", "start": 20.01 / 40.0, "end": 1.0 - 19.97 / 40.0}});
+    let look = drawn_with(&def, "Ribbon", &own, None);
+    let (n, checks) = brushed_as(&def, &ribbon_with(&[(10, "1"), (11, "20.01"), (12, "19.97")]).1, &look);
+    assert!(matches!(n.kind, NodeKind::Path { .. }), "{n:#?}");
+    let st = n.appearance.stroke().unwrap();
+    assert_eq!((st.brush.as_deref(), serde_json::Value::Object(st.brush_options.clone()), checks), (Some("Ribbon"), own, 1));
+
+    // The same move away from guides that are far apart is within what files round to.
+    let def = ribbon_with(&[(10, "1"), (11, "2"), (12, "19.97")]).0;
+    let look = drawn_with(&def, "Ribbon", &json!({}), None);
+    let (n, checks) = brushed_as(&def, &ribbon_with(&[(10, "1"), (11, "2"), (12, "19.98")]).1, &look);
+    let st = n.appearance.stroke().unwrap();
+    assert_eq!((st.brush.as_deref(), st.brush_options.len(), checks), (Some("Ribbon"), 0, 0));
+}
+
+/// A path whose Art brush scales its art proportionately, at the brush's own settings, opens with the
+/// brush where that draws its look, and keeps the look where the art is stretched.
+#[test]
+fn a_path_with_a_proportional_art_brush_opens_with_it_where_it_draws_its_look() {
+    use serde_json::json;
+    let (def, style) = ribbon_with(&[(6, "1")]);
+    let (n, checks) = brushed_as(&def, &style, &drawn_with(&def, "Ribbon", &json!({}), None));
+    assert!(matches!(n.kind, NodeKind::Path { .. }), "{n:#?}");
+    let st = n.appearance.stroke().unwrap();
+    assert_eq!((st.brush.as_deref(), st.brush_options.len(), checks), (Some("Ribbon"), 0, 1));
+    let stretched = ribbon_with(&[]).0;
+    let (n, checks) = brushed_as(&def, &style, &drawn_with(&stretched, "Ribbon", &json!({}), None));
+    assert!(matches!(n.kind, NodeKind::Group { .. }), "{n:#?}");
+    assert_eq!(checks, 1);
+}
+
+/// The setup of [`ribbon_with`]'s brush with a line beside the art's narrow block, stroked 2 wide in
+/// dashes and gaps of `dash`, and the style of a path with the brush.
+fn dashed_ribbon(dash: f64) -> (String, String) {
+    let (def, style) = ribbon_with(&[]);
+    let line = format!("f\n0 G\n0 J 0 j 2 w 10 M [{dash} {dash}]0 d\n20 6 m\n40 6 L\nS\n%AI8_EndBrushPattern");
+    (def.replace("f\n%AI8_EndBrushPattern", &line), style)
+}
+
+/// A path whose Art brush has a dashed stroke in its art opens with the brush where the stroke,
+/// stretched along the path with the art, draws the path's look. It keeps a look with other dashes.
+#[test]
+fn a_path_whose_art_brush_has_a_stroke_opens_with_it_where_it_draws_its_look() {
+    let none = serde_json::json!({});
+    let (def, style) = dashed_ribbon(10.0);
+    let r = read_ok(&format!("{def}{}", layer("")));
+    let vectorcraft_brush::BrushKind::Art(brush) = brush_named(&vectorcraft_brush::library(&r.doc), "Ribbon").clone() else { panic!("art") };
+    let mut dashes = vec![];
+    brush.art.walk(&mut |n| dashes.extend(n.appearance.stroke().filter(|s| !s.paint.is_none()).and_then(|s| s.dash.clone()).map(|d| d.pattern)));
+    assert_eq!(dashes, [[10.0, 10.0]], "{:#?}", brush.art);
+
+    let (n, checks) = brushed_as(&def, &style, &drawn_with(&def, "Ribbon", &none, None));
+    assert!(matches!(n.kind, NodeKind::Path { .. }), "{n:#?}");
+    let st = n.appearance.stroke().unwrap();
+    assert_eq!((st.brush.as_deref(), st.brush_options.len(), checks), (Some("Ribbon"), 0, 1));
+
+    let (n, checks) = brushed_as(&def, &style, &drawn_with(&dashed_ribbon(2.5).0, "Ribbon", &none, None));
+    assert!(matches!(n.kind, NodeKind::Group { .. }), "{n:#?}");
+    assert_eq!(checks, 1);
 }
 
 /// Array `key` of a filter, holding `values`.
@@ -23835,6 +24162,27 @@ fn paths_with_their_own_settings_of_a_large_brush_past_the_work_keep_the_look() 
     assert_eq!(live, [vec![true; first], vec![false; n - first]].concat());
 }
 
+/// Counting what a path too large for one check takes comes off the import's work
+/// ([`brush::MAX_DRAWN_WORK`]) by the points the counting went through. After 40 paths of 500 wide
+/// curves, a line has no work left and keeps its look, as it does past the checks; after two of them it
+/// opens with the brush.
+#[test]
+fn paths_too_large_to_check_take_the_work_of_counting_them() {
+    let def = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let style = brushed_style("Six D", 1.0, [(12.0, 2.0), (40.0, 10.0), (30.0, 180.0)], [2, 5, 6], 0);
+    let look = drawn_with(&def, "Six D", &serde_json::json!({"size": 12.0}), None);
+    let there_and_back = "%_20 6680 5020 6680 5020 20 C\n%_5020 6680 20 6680 20 20 C\n".repeat(250);
+    let large = format!("0 Ae\nu\n{look}U\n0 0 Xd\n6 () XW\n%_20 20 m\n{there_and_back}%_n\n1 (Inked) XW\n");
+    let live = |n: usize| {
+        brush::BRUSH_CHECKS_MADE.set(0);
+        let r = read_ok(&format!("{def}{style}{}", layer(&format!("{}{}", large.repeat(n), brushed_path_as(&look)))));
+        assert_eq!(brush::BRUSH_CHECKS_MADE.get(), n + 1);
+        paths_among(&r.doc)
+    };
+    assert_eq!(live(2), [false, false, true]);
+    assert_eq!(live(40), [false; 41]);
+}
+
 /// A compound path whose brush could draw more than one check may ([`brush::MAX_PATH_WORK`]) keeps its
 /// look: each subpath of a stroke whose nib follows the pen counts for over 2,000 corners, so ten
 /// lines open with the brush and a hundred don't.
@@ -23882,6 +24230,249 @@ fn a_long_path_whose_brush_art_takes_too_many_points_keeps_the_look() {
         paths_among(&r.doc)
     };
     assert_eq!([live(2000.0), live(6000.0)], [[true], [false]]);
+}
+
+/// A drop shadow 3 pt to the right and 12 pt down, as sharp as the object, in black at 75%.
+const SHARP_SHADOW: &str = "/BasicFilter :\n(Adobe Drop Shadow) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n2 /Int (blnd) ,\n\
+     0.75 /Real (opac) ,\n3 /Real (horz) ,\n12 /Real (vert) ,\n0 /Real (blur) ,\n1 /Int (csrc) ,\n100 /Real (dark) ,\n; /Dict ;\n /Part ,\n";
+
+/// Zig Zag of 3 pt with one ridge per segment and corner points.
+const ONE_RIDGE: &str = "/BasicFilter :\n(Adobe Zigzag) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n3 /Real (amount) ,\n\
+     1 /Real (absoluteness) ,\n1 /Real (ridges) ,\n0 /Real (roundness) ,\n; /Dict ;\n /Part ,\n";
+
+/// `style`, an [`art_style`], with `effects` on its whole object.
+fn with_effects(style: &str, effects: &str) -> String {
+    let chain = "(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n";
+    assert!(style.contains(chain), "{style}");
+    style.replacen(chain, &format!("{chain}{effects}"), 1)
+}
+
+/// A line from (20, 40) to (100, 40) with the drawn look `look` and the style `Inked`.
+fn level_line_as(look: &str) -> String {
+    format!("0 Ae\nu\n{look}U\n0 0 Xd\n6 () XW\n%_20 40 m\n%_100 40 L\n%_n\n1 (Inked) XW\n")
+}
+
+/// The lines through `points`, y down.
+fn lines_through(points: &[(f64, f64)]) -> kurbo::BezPath {
+    let (first, rest) = points.split_first().unwrap();
+    let mut path = kurbo::BezPath::new();
+    path.move_to(*first);
+    for p in rest {
+        path.line_to(*p);
+    }
+    path
+}
+
+/// The line of [`level_line_as`] as it is, y down.
+const LEVEL: [(f64, f64); 2] = [(20.0, 60.0), (100.0, 60.0)];
+
+/// That line under [`ONE_RIDGE`], worked out by hand: its ends 3 pt up the page and its middle 3 pt down.
+const RIDGED: [(f64, f64); 3] = [(20.0, 57.0), (60.0, 63.0), (100.0, 57.0)];
+
+/// The effects that the one object of the file with the setup `def`, the style `style` and
+/// [`level_line_as`] of `look` opens with on its path in the brush `Ribbon`, or `None` when it opens as its
+/// drawn look, with the note about it.
+fn ribbon_line_effects(def: &str, style: &str, look: &str) -> Option<Vec<String>> {
+    let r = read_ok(&format!("{def}{style}{}", layer(&level_line_as(look))));
+    let a = art(&r.doc);
+    assert_eq!(a.len(), 1, "{a:#?}");
+    let noted = r.warnings.iter().any(|w| w.contains("drawn look"));
+    if matches!(a[0].kind, NodeKind::Group { .. }) {
+        assert!(noted, "{:?}", r.warnings);
+        return None;
+    }
+    assert!(matches!(a[0].kind, NodeKind::Path { .. }) && !noted, "{a:#?} {:?}", r.warnings);
+    assert_eq!(a[0].appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Ribbon"));
+    Some(a[0].appearance.effects.iter().map(|e| e.id.clone()).collect())
+}
+
+/// A path with an Art brush and live effects opens with both where the brush, drawn along the path as
+/// Zig Zag leaves it, draws the path's drawn look, and keeps a look drawn along another outline. A
+/// look of paths alone has no shadow in it, so none is looked for.
+#[test]
+fn an_art_brushed_path_opens_with_its_effects_where_they_draw_its_look() {
+    let (def, style) = ribbon_with(&[]);
+    let along = |points: &[(f64, f64)]| drawn_along(&lines_through(points), &def, "Ribbon", &serde_json::json!({}), None);
+    let (level, ridged) = (along(&LEVEL), along(&RIDGED));
+    let both = format!("{ONE_RIDGE}{SHARP_SHADOW}");
+    let hidden = ONE_RIDGE.replacen("/Filter ,\n1 /Visible", "/Filter ,\n0 /Visible", 1);
+    let (zig_zag, shadow) = ("distort.zigZag", "stylize.dropShadow");
+    let cases = [
+        ("a shadow", SHARP_SHADOW, &level, Some(vec![shadow])),
+        ("Zig Zag", ONE_RIDGE, &ridged, Some(vec![zig_zag])),
+        ("both", both.as_str(), &ridged, Some(vec![zig_zag, shadow])),
+        ("a hidden Zig Zag", hidden.as_str(), &level, Some(vec![zig_zag])),
+        ("a hidden Zig Zag, the look along the ridge", hidden.as_str(), &ridged, None),
+        ("a shadow, the look along a ridge", SHARP_SHADOW, &ridged, None),
+        ("Zig Zag, the look along the line", ONE_RIDGE, &level, None),
+        ("both, the look along the line", both.as_str(), &level, None),
+    ];
+    for (what, effects, look, want) in cases {
+        let want = want.map(|ids| ids.into_iter().map(str::to_string).collect::<Vec<_>>());
+        assert_eq!(ribbon_line_effects(&def, &with_effects(&style, effects), look), want, "{what}");
+    }
+}
+
+/// The setup of [`ribbon_with`] with the colorization `colorization` and its style, the brush's art three
+/// blocks side by side, 24 pt high: black, a dark gray and a light one.
+fn tall_ribbon(colorization: &str) -> (String, String) {
+    let (def, style) = ribbon_with(&[(0, colorization)]);
+    let tall = blocks(&[[0.0; 3], [0.25; 3], [0.75; 3]]).replace(" 4 L", " 24 L");
+    assert_eq!(tall.matches(" 24 L").count(), 6, "{tall}");
+    let section = format!("%AI8_BeginBrushPattern\n(Ribbon art)\n0 A\n{tall}%AI8_EndBrushPattern\n");
+    (def.replace(&lopsided_art("Ribbon art"), &section), style)
+}
+
+/// An Art brush in Tints and Shades on a path with Zig Zag and a shadow opens with them where the look
+/// has the brush's shades along the ridge. A look in the brush's Tints there, and one in its shades
+/// along another line, stay.
+#[test]
+fn an_art_brush_in_tints_and_shades_opens_with_effects_where_its_look_has_its_colors() {
+    let (tints, _) = tall_ribbon("1");
+    let (shades, style) = tall_ribbon("2");
+    let style = with_effects(&style, &format!("{ONE_RIDGE}{SHARP_SHADOW}"));
+    let along = |def: &str, points: &[(f64, f64)]| drawn_along(&lines_through(points), def, "Ribbon", &serde_json::json!({}), None);
+    let both = Some(vec!["distort.zigZag".to_string(), "stylize.dropShadow".to_string()]);
+    assert_eq!(ribbon_line_effects(&shades, &style, &along(&shades, &RIDGED)), both);
+    assert_eq!(ribbon_line_effects(&shades, &style, &along(&tints, &RIDGED)), None, "the brush's tints");
+    // The ribbon is 24 pt high, so a line 20 pt away draws most of it elsewhere.
+    let away = LEVEL.map(|(x, y)| (x, y - 20.0));
+    assert_eq!(ribbon_line_effects(&shades, &style, &along(&shades, &away)), None, "along another line");
+}
+
+/// A drawn look that holds the shadow as an image is compared with the path drawn with its shadow: the
+/// path opens with its Art brush and the shadow where the image is where the shadow falls, and keeps
+/// the look where the image is elsewhere, or the brush's colors are others than the look's.
+#[test]
+fn an_art_brushed_path_whose_look_has_an_image_of_its_shadow_opens_where_they_match() {
+    // The ribbon is 24 pt high around the line at y 40, so its shadow fills 23 to 103 across and 16
+    // to 40 up the page, drawn here in pixels of half a point.
+    let shadow_at = |top: f64| {
+        let row = |sample: &str| format!("%{}\n", sample.repeat(160));
+        let (color, alpha) = (row("000000").repeat(48), row("BF").repeat(48));
+        format!("%AI5_File:\n%AI5_BeginRaster\n[ 0.5 0 0 0.5 23 {top} ] 0 0 160 48 160 48 8 3 1 0 0 0 XI\n{color}{alpha}%AI5_EndRaster\nF\n")
+    };
+    let ribbon = |def: &str| drawn_along(&lines_through(&LEVEL), def, "Ribbon", &serde_json::json!({}), None);
+    let (tints, tints_style) = tall_ribbon("1");
+    let (shades, shades_style) = tall_ribbon("2");
+    let shadow = Some(vec!["stylize.dropShadow".to_string()]);
+    let (tinted, shaded) = (ribbon(&tints), ribbon(&shades));
+    let linked = shaded.replacen(" Xa\n", " (Brand ink) 0 1 Xk\n", 1);
+    assert_ne!(linked, shaded);
+    let (there, elsewhere) = (shadow_at(40.0), shadow_at(90.0));
+    let clear = format!("0 0 0 0 0 Xy\n{elsewhere}0 1 0 0 0 Xy\n");
+    let cases = [
+        ("tints", &tints, &tints_style, &there, &tinted, shadow.clone()),
+        ("tints, the shadow elsewhere", &tints, &tints_style, &elsewhere, &tinted, None),
+        ("tints, an image with an opacity of 0 elsewhere", &tints, &tints_style, &clear, &tinted, shadow.clone()),
+        ("tints and shades", &shades, &shades_style, &there, &shaded, shadow),
+        ("tints and shades, the look in tints", &shades, &shades_style, &there, &tinted, None),
+        ("tints and shades, a color of the look in a swatch", &shades, &shades_style, &there, &linked, None),
+    ];
+    for (what, def, style, image, ribbon, want) in cases {
+        let look = format!("{image}{ribbon}");
+        assert_eq!(ribbon_line_effects(def, &with_effects(style, SHARP_SHADOW), &look), want, "{what}");
+    }
+}
+
+/// An image-only look, including a clipped image, preserves a brushed path with Gaussian Blur when the pixels match.
+#[test]
+fn an_art_brushed_path_with_blur_opens_when_its_image_only_look_matches() {
+    let (def, style) = ribbon_with(&[(0, "2")]);
+    let block = blocks(&[[0.0; 3]]).replace(" 4 L", " 24 L");
+    let section = format!("%AI8_BeginBrushPattern\n(Ribbon art)\n0 A\n{block}%AI8_EndBrushPattern\n");
+    let settings = raster_settings("%_72 /Int (dpi.) ,\n");
+    let def = format!("{settings}{}", def.replace(&lopsided_art("Ribbon art"), &section));
+    let style = with_effects(&style, &gaussian_blur(0.0));
+    // Radius zero leaves the 80 by 24 point block black. The image covers the same rectangle.
+    let image = |sample: &str| {
+        let row = format!("%{}\n", sample.repeat(160));
+        format!("%AI5_File:\n%AI5_BeginRaster\n[ 0.5 0 0 0.5 20 52 ] 0 0 160 48 160 48 8 3 0 0 0 0 XI\n{}%AI5_EndRaster\nF\n", row.repeat(48))
+    };
+    let blur = Some(vec!["blur.gaussian".to_string()]);
+    let (black, red) = (image("000000"), image("FF0000"));
+    let clip = rect_path(20.0, 28.0, 100.0, 52.0);
+    let clipped = |paint: &str, art: &str| format!("q\n0 g\n{clip}h\nW\n{paint}\n{art}Q\n");
+    assert_eq!(ribbon_line_effects(&def, &style, &black), blur);
+    assert_eq!(ribbon_line_effects(&def, &style, &red), None);
+    assert_eq!(ribbon_line_effects(&def, &style, &clipped("n", &black)), blur);
+    assert_eq!(ribbon_line_effects(&def, &style, &clipped("n", &red)), None);
+    assert_eq!(ribbon_line_effects(&def, &style, &clipped("f", &black)), None);
+}
+
+#[test]
+fn an_art_brushed_path_uses_raster_settings_that_follow_its_drawn_look() {
+    let (def, style) = ribbon_with(&[(0, "2")]);
+    let block = blocks(&[[0.0; 3]]).replace(" 4 L", " 24 L");
+    let section = format!("%AI8_BeginBrushPattern\n(Ribbon art)\n0 A\n{block}%AI8_EndBrushPattern\n");
+    let def = def.replace(&lopsided_art("Ribbon art"), &section);
+    let style = with_effects(&style, &gaussian_blur(0.0));
+    let rows = format!("%{}\n", "000000".repeat(160)).repeat(48);
+    let image = format!("%AI5_File:\n%AI5_BeginRaster\n[ 0.5 0 0 0.5 20 52 ] 0 0 160 48 160 48 8 3 0 0 0 0 XI\n{rows}%AI5_EndRaster\nF\n");
+    let artwork = layer(&level_line_as(&image));
+    let settings = raster_settings("%_144 /Int (dpi.) ,\n");
+
+    // The zero-radius blur gives a flat image, so check the comparison's resolution directly.
+    super::envelope::LAST_COMPARISON_PPI.set(None);
+    let r = read_ok(&format!("{def}{style}{artwork}{settings}"));
+    assert_eq!(super::envelope::LAST_COMPARISON_PPI.get(), Some(144.0));
+    assert_eq!(r.doc.raster_effects_ppi, 144.0);
+    let a = art(&r.doc);
+    assert_eq!(a.len(), 1, "{a:#?}");
+    assert!(matches!(a[0].kind, NodeKind::Path { .. }), "{a:#?}");
+    assert_eq!(a[0].appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Ribbon"));
+    let [blur] = a[0].appearance.effects.as_slice() else { panic!("{a:#?}") };
+    assert_eq!(blur.id, "blur.gaussian");
+}
+
+/// A path with a Calligraphic brush and Zig Zag opens with both where the brush draws the look along
+/// the ridge, or along the line with Zig Zag hidden, and keeps a look drawn along the other.
+#[test]
+fn a_calligraphic_brushed_path_opens_with_zig_zag_where_the_brush_draws_its_look() {
+    let def = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let hidden = ONE_RIDGE.replacen("/Filter ,\n1 /Visible", "/Filter ,\n0 /Visible", 1);
+    let live = |zig_zag: &str, points: &[(f64, f64)]| {
+        let style = with_effects(&brushed_style("Six D", 1.0, SIX_D_SETTINGS, [2, 5, 6], 0), zig_zag);
+        let look = drawn_along(&lines_through(points), &def, "Six D", &serde_json::json!({}), None);
+        let r = read_ok(&format!("{def}{style}{}", layer(&level_line_as(&look))));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{a:#?}");
+        a[0].appearance.stroke().is_some_and(|s| s.brush.is_some()) && a[0].appearance.effects.len() == 1
+    };
+    assert_eq!([live(ONE_RIDGE, &RIDGED), live(ONE_RIDGE, &LEVEL)], [true, false]);
+    assert_eq!([live(&hidden, &RIDGED), live(&hidden, &LEVEL)], [false, true], "a hidden Zig Zag");
+}
+
+/// Each path with an Art brush and effects takes one of the checks an import has for brushed paths, and
+/// the work of drawing it: the paths past either keep their looks.
+#[test]
+fn art_brushed_paths_with_effects_past_the_checks_keep_the_look() {
+    let (def, style) = ribbon_with(&[]);
+    let look = drawn_along(&lines_through(&RIDGED), &def, "Ribbon", &serde_json::json!({}), None);
+    let n = MAX_BRUSH_CHECKS + 1;
+    brush::BRUSH_CHECKS_MADE.set(0);
+    let r = read_ok(&format!("{def}{}{}", with_effects(&style, ONE_RIDGE), layer(&level_line_as(&look).repeat(n))));
+    let live = paths_among(&r.doc);
+    let first = live.iter().take_while(|l| **l).count();
+    assert!((1..n).contains(&first), "{first}");
+    assert_eq!(live, [vec![true; first], vec![false; n - first]].concat());
+    assert!((first..n).contains(&brush::BRUSH_CHECKS_MADE.get()), "{}", brush::BRUSH_CHECKS_MADE.get());
+}
+
+/// Paths over the reshaping limit keep their looks and leave budget for the next path.
+#[test]
+fn art_brushed_paths_over_the_reshaping_limit_leave_work_for_later_paths() {
+    let (def, style) = ribbon_with(&[]);
+    let look = drawn_along(&lines_through(&RIDGED), &def, "Ribbon", &serde_json::json!({}), None);
+    let path = level_line_as(&look);
+    let many_ridges = ONE_RIDGE.replace("1 /Real (ridges)", "100 /Real (ridges)").repeat(3);
+    let costly = with_effects(&style, &many_ridges).replace("(Inked)", "(Many Ridges)");
+    let costly = costly.strip_suffix("%AI9_EndArtStyles\n").unwrap();
+    let styles = with_effects(&style, ONE_RIDGE).replacen("%AI9_BeginArtStyles\n", costly, 1);
+    let n = brush::MAX_DRAWN_WORK / brush::MAX_PATH_WORK + 1;
+    let paths = path.replace("(Inked)", "(Many Ridges)").repeat(n) + &path;
+    let r = read_ok(&format!("{def}{styles}{}", layer(&paths)));
+    assert_eq!(paths_among(&r.doc), [vec![false; n], vec![true]].concat());
 }
 
 /// An Art brushed path keeps its drawn look when the brush wouldn't draw it the way the file does:
@@ -24442,7 +25033,7 @@ fn a_pattern_fill_in_brush_art_turns_over_with_the_art() {
     }
 }
 
-use read::{GRAPH_PLAIN, GRAPH_UNENDED};
+use read::{GRAPH_PATTERN_UNREAD, GRAPH_PLAIN, GRAPH_UNENDED};
 use vectorcraft_doc::{GraphKind, TickLength};
 
 /// Editing data in the legacy format (version 7 specification, chapter 2): `%AI5_FileFormat 2.0`,
@@ -24700,6 +25291,56 @@ fn a_graph_whose_records_read_whole_keeps_its_data_and_settings() {
     let axes = kids[2].children().unwrap()[0].geometric_bounds().unwrap();
     assert!(same_rect(g.rect, axes), "the plot is where the axes are: {:?} {axes:?}", g.rect);
     assert_eq!(g.placed, a[0].geometric_bounds());
+}
+
+/// A graph whose scale goes below 0 keeps its data with its horizontal axis line at the zero of the scale, on the
+/// top edge of the plot when the whole scale is below 0, and with that line on the plot's bottom edge. With the
+/// line anywhere else it stays plain art, as a graph without values below 0 does with a line above the bottom edge.
+#[test]
+fn a_graph_with_values_below_0_has_its_axis_line_at_the_zero_of_its_scale() {
+    // The plot is from 100 at the bottom to 200 at the top.
+    let left = |y: u32| format!("100 200 m\n100 100 L\nS\n100 {y} m\n300 {y} L\nS\n");
+    let right = |y: u32| format!("300 200 m\n300 100 L\nS\n100 {y} m\n300 {y} L\nS\n");
+    let below = |text: &str| text.replace("(Q1) Gc 5 3", "(Q1) Gc -5 3");
+    let left_limits = |limits: &str| live_graph().replace("%_0 14 0 0 0 2 0 ( units) GA", &format!("%_1 14 {limits} 2 0 ( units) GA"));
+    let on_right = live_graph().replace("44 Gy", "45 Gy").replace("%_0 14 0 0 0 0 0 () GA", "%_1 14 -10 30 10 0 0 () GA");
+    let painted = stroked_axes("%_1 Gp\n%_4 Gi\n%_17 0 Gx\n%_GX\n", "0.5 0 0 0 K\n2 w");
+    let closed_line = "100 200 m\n100 100 L\nS\n100 140 m\n300 140 L\ns\n";
+    let guide = "100 200 m\n100 100 L\nS\n100 140 m\n300 140 L\n(S) *\n";
+    // A closed box around the part of the plot above 0.
+    let boxed = format!("100 200 m\n100 100 L\nS\n{}s\n", rect_path(100.0, 140.0, 300.0, 200.0));
+    // Three sides of that box, open on the right, with a fill.
+    let open_box = "100 200 m\n100 100 L\nS\n0 g\n300 200 m\n100 200 L\n100 140 L\n300 140 L\nB\n";
+    // The series West as a line at 0 from side to side of the plot.
+    let west = west_line().replace("140 120 m\n180 150 L", "100 140 m\n300 140 L");
+    let series_line = below(&customized("%_1 Gl\n%_7 0 0 14 0 1 0 0 6 44 Gy\n%_2 1 Gx\n%_GX\n", [series_bar(110.0), west]));
+    for (what, text, plain) in [
+        // From -5 to 7.5 in steps of 2.5.
+        ("values below 0", with_edges(&below(&live_graph()), &left(140)), false),
+        ("values below 0, a closed line at zero", with_edges(&below(&live_graph()), closed_line), false),
+        ("values below 0, a guide at zero", with_edges(&below(&live_graph()), guide), true),
+        ("values below 0, the line on the bottom edge", below(&live_graph()), false),
+        ("values below 0, the line between the two", with_edges(&below(&live_graph()), &left(120)), true),
+        ("values below 0, painted axis lines", with_edges(&below(&painted), &left(140)), false),
+        ("limits around 0", with_edges(&left_limits("-10 30 10"), &left(125)), false),
+        ("limits around 0 on the right", with_edges(&on_right, &right(125)), false),
+        ("limits below 0", with_edges(&left_limits("-20 -10 5"), &left(200)), false),
+        ("limits below 0, the line in the plot", with_edges(&left_limits("-20 -10 5"), &left(140)), true),
+        ("no values below 0, the line above the bottom edge", with_edges(&live_graph(), &left(140)), true),
+        ("values below 0, a box in place of the axis line", with_edges(&below(&live_graph()), &boxed), true),
+        ("values below 0, an open filled box in place of the axis line", with_edges(&below(&live_graph()), open_box), true),
+        ("values below 0, a series' line along the axis line", with_edges(&series_line, &left(140)), false),
+        ("values below 0, a series' line and no axis line", with_edges(&series_line, "100 200 m\n100 100 L\nS\n"), true),
+    ] {
+        let r = read(stream7(&layer7("Graph", &text)).as_bytes()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let warnings: &[&str] = if plain { &[GRAPH_PLAIN] } else { &[] };
+        assert_eq!(r.warnings, warnings, "{what}");
+        assert_eq!(live_graphs(&r.doc).0.len(), usize::from(!plain), "{what}");
+    }
+    let g = one_live_graph(&with_edges(&below(&painted), &left(140)));
+    assert_eq!(g.cells(), [[Some(-5.0), Some(3.0)], [Some(7.0), None], [Some(4.0), Some(6.0)]]);
+    let stroke = g.label_styles.axis_rows.as_ref().map(|rows| (rows.paint.stroke.clone(), rows.paint.stroke_width));
+    assert_eq!(stroke, Some((Some(Paint::solid(Color::cmyk(0.5, 0.0, 0.0, 0.0))), Some(2.0))));
 }
 
 /// The graph types the records give: 5 grouped column, 6 stacked column, 7 line, 10 area; and the
@@ -25306,15 +25947,57 @@ fn graphs_with_customizations_the_model_cant_keep_stay_plain_art() {
     }
 }
 
+/// A paint style given to a series that is drawn with copies of a design is the paint the series keeps under the design
+/// when every copy is in the design's own paint. With a copy in another paint the graph keeps its drawn art as plain
+/// objects, with one note.
+#[test]
+fn a_paint_style_under_a_design_is_kept_when_the_copies_show_the_design() {
+    let setup = pattern7("Bars", DESIGN_LAYERS);
+    let customs = "%_(Bars) 6 16 0 GD\n%_1 2 Gx\n%_GX\n%_1 Gl\n%_0 1 0 0 k\n%_1 0 1 0 0 Gf\n%_1 Gp\n%_2 0 Gx\n%_GX\n";
+    for (color, live) in [("1 0 0 Xa", true), ("0 0 0 1 k", true), ("0 1 0 0 k", false)] {
+        let west = design_copy(140.0).replace("0 0 0 1 k", color);
+        let s = pattern_read7(&setup, &layer7("Graph", &customized(customs, [design_copy(110.0), west])));
+        let (graphs, _) = live_graphs(&s.doc);
+        if !live {
+            assert_eq!((s.warnings.as_slice(), graphs.len()), (&[GRAPH_PLAIN.to_string()][..], 0), "{color}");
+            continue;
+        }
+        assert_eq!((s.warnings.len(), graphs.len()), (0, 1), "{color}: {:?}", s.warnings);
+        let g = graphs[0].extras().graph.clone().unwrap();
+        assert_eq!(g.series_columns.iter().flatten().filter(|c| c.design == "Bars").count(), 2, "{color}");
+        let kept = vectorcraft_doc::SeriesPaint { fill: Some(Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0))), ..Default::default() };
+        assert_eq!(g.series_paints, [vectorcraft_doc::SeriesPaint::default(), kept], "{color}");
+    }
+    let (design, whole) = customs.split_once("%_1 Gl\n").unwrap();
+    let whole = format!("%_1 Gl\n{whole}");
+    let legend = whole.replace("%_2 0 Gx", "%_19 0 Gx");
+    let marks = whole.replace("%_2 0 Gx", "%_6 0 Gx");
+    let other_marks = marks.replace("%_0 1 0 0 k", "%_1 0 0 0 k");
+    for (what, paints) in [
+        ("whole series then legend", format!("{whole}{legend}")),
+        ("legend then whole series", format!("{legend}{whole}")),
+        ("marks alone", marks),
+        ("whole series then different marks", format!("{whole}{other_marks}")),
+    ] {
+        let s = pattern_read7(&setup, &layer7("Graph", &designed_columns(&format!("{design}{paints}"))));
+        assert_eq!(s.warnings, [GRAPH_PLAIN], "{what}");
+        assert_eq!(live_graphs(&s.doc), (vec![], 0), "{what}");
+    }
+}
+
 /// The one live graph of a file whose layer holds `text`, read without a warning.
 fn one_live_graph(text: &str) -> Box<vectorcraft_doc::GraphSpec> {
     one_live_graph_with_header(text, "")
 }
 
 fn one_live_graph_with_header(text: &str, header: &str) -> Box<vectorcraft_doc::GraphSpec> {
+    one_live_graph_with_notes(text, header, &[])
+}
+
+fn one_live_graph_with_notes(text: &str, header: &str, notes: &[&str]) -> Box<vectorcraft_doc::GraphSpec> {
     let file = stream7(&layer7("Graph", text)).replacen("%%EndComments", &format!("{header}%%EndComments"), 1);
     let r = read(file.as_bytes()).unwrap_or_else(|e| panic!("{text}: {e}"));
-    assert_eq!(r.warnings.len(), 0, "{text}: {:?}", r.warnings);
+    assert_eq!(r.warnings, notes, "{text}");
     let (graphs, tagged) = live_graphs(&r.doc);
     assert_eq!((graphs.len(), tagged), (1, 2), "{text}");
     graphs[0].extras().graph.clone().unwrap_or_else(|| panic!("{text}: a live graph"))
@@ -25580,7 +26263,8 @@ fn a_series_in_its_default_color_takes_the_paint_of_its_customizations() {
         ("a pattern", format!("{red}%_(Bars) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}", apply("1 1", 2)), &stroked),
         ("a color with a long name", format!("{red}%_0 1 0 0 ({long}) 0 x\n{}", apply("1 1", 2)), &stroked),
     ] {
-        let g = one_live_graph(&plain_columns(&customs));
+        let notes: &[_] = if what == "a pattern" { &[GRAPH_PATTERN_UNREAD] } else { &[] };
+        let g = one_live_graph_with_notes(&plain_columns(&customs), "", notes);
         assert_eq!(g.series_paints[0], *want, "{what}");
         assert_eq!(g.series_paints[1], drawn, "{what}: its art isn't in the default color");
     }

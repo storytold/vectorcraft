@@ -1672,7 +1672,7 @@ fn random_brushes_baked<'a>(
 /// brush?
 fn draws_random_art(d: &Document, brushes: &[vectorcraft_brush::Brush], st: &StrokeLayer) -> bool {
     use vectorcraft_brush::{BrushKind, Variation};
-    let Some(brush) = stroke_brush(d, brushes, st) else { return false };
+    let Some((brush, _)) = stroke_brush(d, brushes, st) else { return false };
     let edited = if st.brush_options.is_empty() { None } else { brush.with_stroke_options(&st.brush_options).ok() };
     let b = edited.as_ref().unwrap_or(&brush);
     match &b.kind {

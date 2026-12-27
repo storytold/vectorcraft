@@ -210,13 +210,14 @@ pub(crate) use ops::LOOKS_LIMIT;
 pub(crate) use ops::array_slots;
 pub use ops::{
     ParsedStyle, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_gradient, parsed_type_pattern, puckers_outline, read_panel_style,
-    read_parsed_style, read_style_list,
+    read_parsed_style, read_style_list, reshapes_whole,
 };
 pub(crate) use ops::{show_look_members, take_attributes};
 pub(crate) use perspective::{scale_perspective, take_plane};
 #[cfg(test)]
 pub(crate) use raster::with_image_limits;
 pub(crate) use types::MAX_PLACED_ELSEWHERE;
+pub use types::MAX_SIDE as MAX_AI_ART_COORD;
 pub(crate) use types::default_black;
 pub use types::{BLEND_BUDGET, MAX_NODES, MAX_PATTERNS};
 use types::{
@@ -224,7 +225,7 @@ use types::{
     PlacedTail, Raster, SymbolHead, UnreadMarks,
 };
 #[cfg(test)]
-pub use types::{GRAPH_PLAIN, GRAPH_UNENDED, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, VERSIONED_UNENDED};
+pub use types::{GRAPH_PATTERN_UNREAD, GRAPH_PLAIN, GRAPH_UNENDED, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, VERSIONED_UNENDED};
 pub(crate) use types::{INSTANCE_CHANGES_LEFT_OUT, TYPE_STYLE_UNREAD};
 pub use types::{LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PlacedEps, PlacedPage, STYLES_UNREAD, TypeLeftPlain};
 #[cfg(test)]
@@ -349,8 +350,8 @@ pub struct Structure {
     /// How many objects the library binds that aren't in `bindings` ([`VariableRead::bindings_skipped`]).
     pub bindings_skipped: usize,
     /// The art read loses or may lose inks that its colors mix: a gradient mesh that mixes a spot
-    /// ink with another ink (its points have plain colors), non-native art whose PDF import notes
-    /// mixed inks ([`vectorcraft_pdf::is_inks_note`]) or that has gradients mixing a spot ink with
+    /// ink with another ink (the colors between them are process colors), non-native art whose PDF import
+    /// notes mixed inks ([`vectorcraft_pdf::is_inks_note`]) or that has gradients mixing a spot ink with
     /// another ink and a spot ink that isn't kept (their stops may be unlinked), or a placed file that
     /// shows only its preview, which may lack mixed inks. Only the notes of the file's own page
     /// report them.
@@ -961,10 +962,12 @@ struct Reader<'a> {
     instance: Option<Instance>,
     pending_fill: Option<Paint>,
     pending_stroke: Option<Paint>,
-    /// The named colours the colour operators define (`x`, `Xx`, `Xk`…).
+    /// The named colors defined by color operators and image separation inks.
     spots: Vec<Named>,
-    /// The named colours gradient stops name. A stop doesn't say whether its colour is an ink or
-    /// a global process colour, so these make swatches only for names no colour operator defines.
+    /// The named colors used by mesh corners, after color operators and image inks.
+    mesh_spots: Vec<Named>,
+    /// The colors gradient stops name. A stop doesn't say whether its color is a spot or global
+    /// process color, so these follow color operators, image inks, and mesh corner colors.
     stop_spots: Vec<Named>,
     raster: Option<Raster>,
     /// An image was dropped or replaced before it finished.
@@ -1244,6 +1247,9 @@ struct Reader<'a> {
     turned: Option<(NodeId, f64)>,
     /// The gradient mesh being read (`/Mesh X!` … `/End X!`), and whether it started on a `%_` line.
     mesh: Option<(super::mesh::MeshReader, bool)>,
+    /// The bytes of swatch names that the points of the gradient meshes read so far hold, those in
+    /// definitions included ([`super::mesh::MAX_LINK_BYTES`]).
+    mesh_link_bytes: usize,
     /// [`Structure::mixed_inks`].
     mixed_inks: bool,
     /// A paint that waited for the black of the color mode ([`types::UNSET_BLACK`]) was left out of
@@ -1603,6 +1609,7 @@ impl<'a> Reader<'a> {
             pending_fill: None,
             pending_stroke: None,
             spots: Vec::new(),
+            mesh_spots: Vec::new(),
             stop_spots: Vec::new(),
             raster: None,
             images_incomplete: false,
@@ -1726,6 +1733,7 @@ impl<'a> Reader<'a> {
             placed_tails: vec![],
             unread_elsewhere: vec![],
             mesh: None,
+            mesh_link_bytes: 0,
             mixed_inks: false,
             unset_black_dropped: false,
             clips_shared: types::SharedIn::default(),

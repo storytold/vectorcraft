@@ -37,6 +37,8 @@
 #![doc(test(attr(deny(unsafe_code))))]
 
 mod ai_editing;
+#[cfg(test)]
+mod brush_samples;
 mod colorants;
 mod gradient_midpoints;
 mod legacy_ai;

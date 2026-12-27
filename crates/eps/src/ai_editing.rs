@@ -288,8 +288,9 @@
 //! in all left out), instances of symbols the document doesn't have as empty groups, the 9-slice
 //! guides of symbols whose art has no width, no height, brushed strokes or live effects that change
 //! its shape left out, gradient meshes the reader wouldn't read back as
-//! they are, folded meshes mostly turned over, meshes with a point in a Lab spot color or
-//! in a Lab swatch's color that RGB can't show, and meshes in pattern tiles as their drawn look,
+//! they are, folded meshes mostly turned over, meshes that mix two spot colors, meshes with a point in
+//! Registration, in a Lab spot color or in a Lab swatch's color that RGB can't show, and meshes in
+//! pattern tiles as their drawn look,
 //! blends the reader wouldn't read back live and blends that make another number of steps at a large
 //! canvas's scale as their steps, other live objects (placed
 //! documents included) as their art, strokes a plain line can't draw and the object's art style doesn't hold
@@ -500,12 +501,14 @@ struct Written {
 /// limit, the wrap objects above it may be among what is left out, and the document is written
 /// again with that type as its outlines. When a graph's designs are defined and art is left out, it is
 /// written again with the graphs drawn with designs as their art, so that the definitions take no room
-/// from the art.
+/// from the art. The data holds one brush library, which the brushes of placed files join
+/// ([`vectorcraft_brush::carry_placed_brushes`]).
 fn export_held(source: &Document, o: &AiEditingOptions, max_objects: usize, keep_wraps: bool, eps_page: Option<Rect>) -> Result<Written, String> {
     use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
     let live = (keep_wraps, true, writer::ImageEffects::All);
-    let (out, fallback) = with_lobe_fallback(|| export_held_inner(source, o, max_objects, live, eps_page, &Refused::default()));
+    let source = vectorcraft_brush::carry_placed_brushes(source, false);
+    let (out, fallback) = with_lobe_fallback(|| export_held_inner(&source, o, max_objects, live, eps_page, &Refused::default()));
     let (mut out, _) = out?;
     if fallback {
         out.warnings.push(STROKE_OUTLINE_LOBES.into());

@@ -43,7 +43,7 @@ mod variables;
 pub(super) use blends::FILE_OBJECTS_LOOKED_AT;
 pub(super) use blends::{BLENDS, FileBlends, counted_at_full_size, symbols_at_full_size, unbaked_blends};
 #[cfg(test)]
-pub(super) use brushes::BRUSHES;
+pub(super) use brushes::{BRUSH_EFFECTS, BRUSH_SEEDS, BRUSHES};
 #[cfg(test)]
 pub(super) use copies::{
     COPIED_ANCHOR_LIMIT, COPIED_NAME_LIMIT, DEFINITIONS_WRITTEN, INSTANCES_PLACED, MAX_COPIED_ANCHORS, MAX_COPIED_NAMES, PIECES_MADE, SHORT_TEXT,
@@ -57,7 +57,7 @@ pub(super) use folds::FOLD_LIMIT;
 pub(super) use gradient_art::GRADIENT_ART;
 pub(super) use meshes::own_meshes;
 #[cfg(test)]
-pub(super) use meshes::{MESH_RECORDS, MESHES, REGIONS_CUT};
+pub(super) use meshes::{MESH_LINKS, MESH_RECORDS, MESHES, REGIONS_CUT};
 #[cfg(test)]
 pub(super) use on_path::ON_PATH;
 pub(super) use on_path::unbaked_on_path;
@@ -98,6 +98,8 @@ pub(super) use variables::{ACTIVE, BINDINGS, LIMITS, VALUES};
 pub(super) const MAX_NEST: u32 = 8;
 
 pub(super) const PATTERNS: &str = "pattern fills in another pattern's tile or in a large canvas's symbol, and pattern fills whose tiles aren't a grid or whose art reaches past the tile when one repeat of them is empty, holds more than 20,000 objects or nests too deep, are written as their tiles cut to the shape in the editing data for other apps";
+pub(super) const PATTERN_UNDEFINED: &str =
+    "pattern fills and strokes whose definitions cannot be written are written mid gray in the editing data for other apps";
 pub(super) const PATTERN_FOLDED: &str = "patterns whose tiles aren't a grid or whose art reaches past the tile are written as one repeat of their tiles, cut at its edge, in the editing data for other apps";
 pub(super) const PATTERN_DETAIL: &str =
     "pattern fills whose tiles would take the editing data for other apps past 10,000,000 objects and points are written there as one color";
@@ -112,7 +114,7 @@ pub(super) const LIVE: &str =
     "repeats, placed documents, intertwines and distorted images are written as their art in the editing data for other apps";
 pub(super) const DEEP_DISTORTED: &str = "images changed by Perspective Distort or Free Distort nested 8 deep in opacity masks, symbols, live objects and pattern tiles are written as the nearest parallelogram in the editing data for other apps";
 pub(super) const GRAPHS: &str = "graphs are written as their art, without their data or settings, in the editing data for other apps";
-pub(super) const SERIES_PAINT: &str = "some fills or strokes kept for graph series are left out of the editing data for other apps";
+pub(super) const SERIES_PAINT: &str = "some fills or strokes kept for graph series, gradients among them, are left out of the graph's records in the editing data for other apps, where the drawn art keeps those it shows";
 pub(super) const STROKES: &str = "strokes a plain line can't draw (inside or outside the path, variable width, complex dash patterns, dots, dashes fitted to corners, gradients, patterns, arrowheads) are written as filled outlines, and brushed strokes as their brush's art, in the editing data for other apps";
 pub(super) const MASKED_SUBLAYERS: &str = "sublayers of layers with opacity masks are written as groups, without the color and the Template, Preview, Print and Dim Images settings that only layers have, in the editing data for other apps";
 pub(super) const DEEP_MASKS: &str =
@@ -203,6 +205,8 @@ fn blend_code(b: BlendMode) -> u8 {
 /// ([`Writer::graph_end`]).
 struct LiveGraph {
     records: crate::ai_graph::Records,
+    /// The patterns that paint the series' drawn marks.
+    patterns: Vec<Paint>,
     /// The definitions its designs still need, each with its design's name, and the objects they count as.
     definitions: Vec<(String, String)>,
     objects: usize,
@@ -271,6 +275,11 @@ struct Charges {
     kept_piece_stops: usize,
     /// The length of [`Writer::mesh_order`].
     meshes: usize,
+    /// [`Writer::mesh_link_bytes`], and those of the meshes in the definitions written.
+    mesh_link_bytes: usize,
+    kept_mesh_link_bytes: usize,
+    /// [`Writer::mesh_link_spare`].
+    mesh_link_spare: usize,
     /// The reader's checks of Transform's copies left ([`Writer::copies_left`]), and those that the
     /// definitions written took.
     copies_left: crate::import::CopyChecks,
@@ -300,6 +309,8 @@ pub(super) struct Writer<'a> {
     /// Template layers are written with their own Print and Dim Images settings, as in an EPS's data.
     pub(super) template_settings: bool,
     doc: &'a Document,
+    /// Swatches by name for each document whose linked mesh points need them.
+    mesh_palettes: RefCell<HashMap<*const Document, HashMap<&'a str, &'a Swatch>>>,
     /// The document → art space.
     to_art: Affine,
     /// Which `.ai` files' form the data takes.
@@ -449,6 +460,11 @@ pub(super) struct Writer<'a> {
     /// ([`Self::freeform_patches`], [`Self::piece_stops`]).
     definition_freeform_patches: usize,
     definition_piece_stops: usize,
+    /// The bytes of swatch names of the meshes in those definitions ([`Self::mesh_link_bytes`]).
+    definition_mesh_link_bytes: usize,
+    /// The largest [`Self::mesh_link_spare`] when a definition was written. It stays reserved
+    /// when art that uses the definition is given back.
+    definition_mesh_link_spare: usize,
     /// The reader's checks of Transform's copies that those definitions take ([`Self::copies_left`]).
     definition_copies: crate::import::CopyChecks,
     /// The most objects written ([`Self::take_objects`]): the most the reader reads,
@@ -674,6 +690,12 @@ pub(super) struct Writer<'a> {
     /// them back ([`Self::give_back`]). Those of a definition that stays are not among them
     /// ([`Self::keep_since`]).
     mesh_order: Vec<(NodeId, usize)>,
+    /// The bytes of swatch names the reader keeps at the points of the stitched meshes written so far.
+    mesh_link_bytes: usize,
+    /// The largest excess of the temporary swatch name bound over the kept bytes of any mesh written
+    /// so far. Giving back art restores the previous spare and preserves the spare reserved by
+    /// definitions ([`Self::give_back`]).
+    mesh_link_spare: usize,
     /// The object just written is an envelope's distorted art, which the plugin's `XP` follows
     /// ([`Self::envelope`]).
     deform: bool,
@@ -785,6 +807,7 @@ impl<'a> Writer<'a> {
         Self {
             template_settings: false,
             doc,
+            mesh_palettes: RefCell::new(HashMap::new()),
             to_art,
             version: super::AiVersion::Current,
             mask_canvas_scale: 1.0,
@@ -888,6 +911,8 @@ impl<'a> Writer<'a> {
             piece_stops: gradient_art::MAX_FILE_STOPS,
             own_meshes: HashMap::new(),
             mesh_order: vec![],
+            mesh_link_bytes: 0,
+            mesh_link_spare: 0,
             deform: false,
             checks_left: crate::import::ENVELOPE_CHECKS,
             copies_left: crate::import::CopyChecks::ALL,
@@ -938,6 +963,8 @@ impl<'a> Writer<'a> {
             definition_symbol_nodes: 0,
             definition_freeform_patches: 0,
             definition_piece_stops: 0,
+            definition_mesh_link_bytes: 0,
+            definition_mesh_link_spare: 0,
             tile_work: TileWork::default(),
             definition_tile_work: 0,
             max_objects: crate::import::MAX_EDITING_OBJECTS,
@@ -1101,6 +1128,9 @@ impl<'a> Writer<'a> {
             piece_stops: self.piece_stops,
             kept_piece_stops: self.definition_piece_stops,
             meshes: self.mesh_order.len(),
+            mesh_link_bytes: self.mesh_link_bytes,
+            kept_mesh_link_bytes: self.definition_mesh_link_bytes,
+            mesh_link_spare: self.mesh_link_spare,
             copies_left: self.copies_left,
             kept_copies: self.definition_copies,
         }
@@ -1171,6 +1201,8 @@ impl<'a> Writer<'a> {
         self.definition_undistorted = c.kept_undistorted + (self.undistorted - c.undistorted);
         self.definition_freeform_patches = c.kept_freeform_patches + (c.freeform_patches - self.freeform_patches);
         self.definition_piece_stops = c.kept_piece_stops + (c.piece_stops - self.piece_stops);
+        self.definition_mesh_link_bytes = c.kept_mesh_link_bytes + (self.mesh_link_bytes - c.mesh_link_bytes);
+        self.definition_mesh_link_spare = self.definition_mesh_link_spare.max(self.mesh_link_spare);
         self.definition_copies = c.kept_copies.plus(c.copies_left.less(self.copies_left));
         self.painted = c.painted;
         self.mesh_order.truncate(c.meshes);
@@ -1198,11 +1230,14 @@ impl<'a> Writer<'a> {
     }
 
     /// Art written since `c` as `lines` is not used: the objects, symbol art, pattern tiles and
-    /// anchors of copies charged since, the mesh patches and piece stops its gradients used, the
+    /// anchors of copies charged since, the mesh patches and piece stops its gradients used, the bytes
+    /// of swatch names of its gradient meshes ([`Self::mesh_link_bytes`]), the
     /// objects counted as written with their graphic style or a brush, the reader's work comparing the
     /// colors of brushed paths ([`Self::compare_back`]) and its checks ([`Self::checks_left`],
     /// [`Self::copies_left`]), and the document's own meshes ([`Self::own_meshes`]) are given back,
-    /// except those of the definitions written since, and the images `lines` marks are emptied (the
+    /// except those of the definitions written since. The spare for mesh swatch names
+    /// ([`Self::mesh_link_spare`]) returns to the larger of the spare at `c` and the spare reserved by
+    /// definitions. The images `lines` marks are emptied (the
     /// others keep their indices) and no longer count in [`Self::payload_bytes`]. An image whose whole
     /// copies are all among them is no longer written whole ([`Self::whole_images`]), nor one whose
     /// previews are as a placed file ([`Self::placed_images`]). The warnings of
@@ -1225,6 +1260,8 @@ impl<'a> Writer<'a> {
         self.undistorted = c.undistorted + (self.definition_undistorted - c.kept_undistorted);
         self.freeform_patches = c.freeform_patches - (self.definition_freeform_patches - c.kept_freeform_patches);
         self.piece_stops = c.piece_stops - (self.definition_piece_stops - c.kept_piece_stops);
+        self.mesh_link_bytes = c.mesh_link_bytes + (self.definition_mesh_link_bytes - c.kept_mesh_link_bytes);
+        self.mesh_link_spare = c.mesh_link_spare.max(self.definition_mesh_link_spare);
         self.copies_left = c.copies_left.less(self.definition_copies.less(c.kept_copies));
         self.painted = c.painted;
         for (id, place) in self.mesh_order.drain(c.meshes.min(self.mesh_order.len())..) {
@@ -1918,7 +1955,10 @@ impl<'a> Writer<'a> {
             self.symbol_ahead |= self.symbol_defs.len() > defined;
         }
         let cmyk = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
-        let mut records = crate::ai_graph::records(n, self.to_art, cmyk, &mut self.designs, Some(&kept))?;
+        let writable = |p: &Paint| matches!(p, Paint::Pattern { pattern, .. } if self.pattern_writable(pattern));
+        let patterns: Vec<Paint> = crate::ai_graph::series_patterns(n).into_iter().filter(writable).collect();
+        let form = crate::ai_graph::EditingForm { kept_instances: kept, gradient_strokes: self.version.holds(16), patterns };
+        let mut records = crate::ai_graph::records(n, self.to_art, cmyk, &mut self.designs, Some(&form))?;
         if !records.labels_as_text(n, &|label, t| texts::holds(label, t, false)) {
             self.designs.give_back(&records);
             return None;
@@ -1934,16 +1974,11 @@ impl<'a> Writer<'a> {
             self.color(&st.fill, false);
             (std::mem::replace(&mut self.body, body), crate::legacy_ai::font_line(st))
         });
-        records.paint_series(|p, stroke| {
-            let body = std::mem::take(&mut self.body);
-            self.color(p, stroke);
-            std::mem::replace(&mut self.body, body)
-        });
         let Some((definitions, objects)) = self.design_texts(&records.designs) else {
             self.designs.give_back(&records);
             return None;
         };
-        Some(LiveGraph { records, definitions, objects, outlined })
+        Some(LiveGraph { records, patterns: form.patterns, definitions, objects, outlined })
     }
 
     /// Add to `kept` the symbol instances in the groups of graph `n`, outside series' groups, that are
@@ -2001,15 +2036,22 @@ impl<'a> Writer<'a> {
     /// The graph bound by `id` ([`Self::bound_id`]), whose art was written from `start` on, charged
     /// from `charged`, ends: its records go before the art and `%_GS` after it, and its designs are
     /// defined. When art in it was left out ([`Self::take_objects`]), type in it was outlined while the
-    /// records give the style of its labels, or the definitions have no room beside the art, its `Go`
-    /// lines are taken out and it stays its art, with a warning, bound to no graph variable. The
-    /// definitions are charged after the art, so none of it is left out to make room for them.
+    /// records give the style of its labels, a series pattern is unavailable to the reader, or
+    /// the graph designs have no room beside the art, its `Go` lines are taken out and it stays its
+    /// art, with a warning, bound to no graph variable. The art defines its patterns as it draws them.
+    /// Graph designs are charged after the art.
     fn graph_end(&mut self, id: NodeId, graph: LiveGraph, start: usize, charged: Charges) {
-        let LiveGraph { records, definitions, objects, outlined } = graph;
+        let LiveGraph { mut records, patterns, definitions, objects, outlined } = graph;
         let tags = std::mem::take(&mut self.graph_tags);
         let room = self.objects.saturating_add(objects) <= self.max_objects;
         let labeled = outlined.is_none_or(|before| self.outlined == before);
-        if self.body.len() > start && !self.left_out_since(charged) && room && labeled {
+        let series_painted = patterns.iter().all(|p| matches!(p, Paint::Pattern { pattern, xf } if self.graph_pattern_placed(pattern, *xf)));
+        if self.body.len() > start && !self.left_out_since(charged) && room && labeled && series_painted {
+            records.paint_series(|p, stroke| {
+                let body = std::mem::take(&mut self.body);
+                self.color(p, stroke);
+                std::mem::replace(&mut self.body, body)
+            });
             let before = self.charges();
             self.objects += objects;
             self.keep_since(before);
@@ -2018,6 +2060,9 @@ impl<'a> Writer<'a> {
             self.line(crate::ai_graph::END);
             if records.paint_left_out {
                 self.warn(SERIES_PAINT);
+            }
+            if records.gradient_anchoring_changes {
+                self.warn(crate::ai_graph::SERIES_GRADIENT_ANCHORING);
             }
             return;
         }
@@ -2300,7 +2345,7 @@ impl<'a> Writer<'a> {
             if typed {
                 // One that doesn't fit leaves no art out yet: painting with it counts it.
                 let charges = self.charges();
-                self.define_pattern(&def.name);
+                let _ = self.define_pattern(&def.name);
                 self.forget_left_out(charges);
             }
         }
@@ -3870,4 +3915,56 @@ fn decode_bounded(bytes: &[u8], max: u64) -> Option<image::DynamicImage> {
         return None;
     }
     reader()?.decode().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_geom::Rect;
+    use vectorcraft_doc::Symbol;
+    use vectorcraft_doc::live::{GradientMesh, MeshPoint, grid_points, smooth_handles};
+
+    #[test]
+    fn giving_back_mesh_art_preserves_the_spare_for_definitions() {
+        let mut doc = Document::new(200.0, 100.0);
+        let color = Color::rgb(0.8, 0.3, 0.2);
+        let mut mesh = |name: &str| {
+            doc.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: false });
+            let paint = Paint::Solid { color, swatch: Some(name.into()), tint: 1.0 };
+            let grid = grid_points(Rect::new(20.0, 20.0, 80.0, 60.0), 1, 2);
+            let points = grid
+                .iter()
+                .zip(smooth_handles(1, 2, &grid))
+                .map(|(&p, handles)| {
+                    let mut point = MeshPoint::new(p, color, 1.0, handles);
+                    point.set_paint(&paint);
+                    point
+                })
+                .collect();
+            Node::new(doc.alloc_id(), NodeKind::Mesh(GradientMesh { rows: 1, cols: 2, points }))
+        };
+        let page_mesh = mesh("Longer swatch name");
+        let symbol_mesh = mesh("Ink");
+        doc.symbols.push(Symbol { dynamic: false, name: "Patch".into(), art: Arc::new(symbol_mesh) });
+
+        let mut writer = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+        let before = writer.charges();
+        let initial_spare = writer.mesh_link_spare;
+        writer.node(&page_mesh);
+        let page_spare = writer.mesh_link_spare;
+        assert!(page_spare > initial_spare);
+        let lines = std::mem::take(&mut writer.body);
+        writer.give_back(before, &lines);
+        assert_eq!(writer.mesh_link_spare, initial_spare);
+
+        assert!(writer.define_symbol("Patch"));
+        let definition_spare = writer.mesh_link_spare;
+        assert!(definition_spare > initial_spare && definition_spare < page_spare);
+        let start = writer.body.len();
+        writer.node(&page_mesh);
+        assert_eq!(writer.mesh_link_spare, page_spare);
+        let lines = writer.body.split_off(start);
+        writer.give_back(before, &lines);
+        assert_eq!(writer.mesh_link_spare, definition_spare);
+    }
 }

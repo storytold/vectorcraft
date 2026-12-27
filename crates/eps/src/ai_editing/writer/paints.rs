@@ -17,7 +17,7 @@ use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeKind, Patte
 use super::folds::{Fold, NestedForm, TileForm};
 use super::texts::TextMark;
 use super::{Charges, MAX_NEST, SAVE_LIMITS, Writer, Xy};
-use crate::ai_ops::{self, average, unit};
+use crate::ai_ops::{self, average, tile_flip, unit, written_places};
 use crate::gradient_key::gradient_key;
 use crate::gradient_midpoints::{rounds_midpoints, written_midpoints, written_runs};
 use crate::ps;
@@ -368,6 +368,13 @@ pub(super) fn midpoints_read(g: &Gradient) -> bool {
 pub(super) fn written_tile(tile: Rect) -> Rect {
     let t = Affine::FLIP_Y.transform_rect_bbox(tile);
     Rect::new(ps::written(t.x0), ps::written(t.y0), ps::written(t.x1), ps::written(t.y1))
+}
+
+/// Does the reader read a definition of the tile `tile`? It needs positive area and coordinates within
+/// its limit.
+fn tile_reads(tile: Rect) -> bool {
+    let t = written_tile(tile);
+    [t.x0, t.y0, t.x1, t.y1].iter().all(|v| v.abs() <= crate::import::MAX_AI_ART_COORD) && t.x1 > t.x0 && t.y1 > t.y0
 }
 
 /// Is a gradient of `kind` written as a radial one: a radial gradient, or a diamond (the ellipse
@@ -906,43 +913,48 @@ impl Writer<'_> {
     /// on `%_` lines, `E`, `%AI3_EndPattern`. The definition's tiles make a grid and its box cuts
     /// off its art, so a pattern of other tiles or of art past its tile is written as one period of
     /// its tiling ([`Fold`]), with a warning.
-    /// False when it can't be ([`Self::pattern_writable`]), or when its box and art don't all fit
+    /// Returns a warning when it can't be ([`Self::pattern_writable`]), or when its box and art don't all fit
     /// within the limits ([`Self::take_art`]). Art that didn't fit is written again only when there is
     /// more room than there was for it, or another definition has been written since
     /// ([`Self::still_short`]).
-    pub(super) fn define_pattern(&mut self, name: &str) -> bool {
+    pub(super) fn define_pattern(&mut self, name: &str) -> Result<(), &'static str> {
         if !self.pattern_writable(name) {
-            return false;
+            return Err(super::PATTERNS);
         }
         let used = !self.in_palette;
         if let Some(p) = self.patterns.find(name).and_then(|i| self.patterns.list.get_mut(i)) {
             p.used |= used;
-            return true;
+            return Ok(());
         }
         // Art that didn't fit is written again only when it may fit now.
         let short = self.short_patterns.get(name).copied();
         if self.still_short(short) {
-            return false;
+            return Err(super::PATTERNS);
         }
         // The reader scales the layers of a large canvas, not the definitions.
         let doc = self.symbol_doc;
         // The tile's box is an object of the definition ([`Self::take_objects`]).
         let (before, bound, assets) = (self.charges(), self.bound.len(), self.asset_order.len());
-        let Some(def) = doc.pattern(name) else { return false };
+        let Some(def) = doc.pattern(name) else { return Err(super::PATTERNS) };
         let period = self.tile_form(name).is_some_and(|(form, _)| form == TileForm::Period);
+        // Checked before the art of a period is gathered, which takes long for a large pattern.
+        if period && !tile_reads(def.swatch_bounds()) {
+            return Err(super::PATTERN_UNDEFINED);
+        }
         let fold = if period { Fold::of(def, doc) } else { None };
+        let cell = fold.as_ref().map_or(def.tile, |fold| fold.cell);
+        if !tile_reads(cell) {
+            return Err(super::PATTERN_UNDEFINED);
+        }
         // The anchors of the copies of its art in one period, which count as copies made.
         let repeated = fold.as_ref().and_then(|fold| fold.repeated_anchors(def));
         if repeated.is_some_and(|anchors| !self.take_made(anchors)) {
             let short = self.shortfall(before, short);
             self.short_patterns.insert(name.to_string(), short);
-            return false;
+            return Err(super::PATTERNS);
         }
         let page_doc = std::mem::replace(&mut self.doc, doc);
-        let (cell, folded) = match &fold {
-            Some(fold) => (fold.cell, Some(self.folded_art(def, fold))),
-            None => (def.tile, None),
-        };
+        let folded = fold.as_ref().map(|fold| self.folded_art(def, fold));
         self.doc = page_doc;
         // A pattern is a separate global resource, even when first discovered in symbol art.
         // Charge its objects outside the symbol-art budget and isolate parent dictionaries.
@@ -951,7 +963,7 @@ impl Writer<'_> {
             let short = self.shortfall(before, short);
             self.short_patterns.insert(name.to_string(), short);
             self.in_symbol = in_symbol;
-            return false;
+            return Err(super::PATTERNS);
         }
         #[cfg(test)]
         super::DEFINITIONS_WRITTEN.with(|c| c.set(c.get() + 1));
@@ -1024,7 +1036,7 @@ impl Writer<'_> {
             self.texts_back(texts, typed);
             let short = self.shortfall(before, short);
             self.short_patterns.insert(name.to_string(), short);
-            return false;
+            return Err(super::PATTERNS);
         }
         self.keep_since(before);
         self.typed_definitions += usize::from(self.texts.added_since(texts));
@@ -1049,7 +1061,20 @@ impl Writer<'_> {
         super::hide(&art, &mut text);
         text.push_str("E\n%AI3_EndPattern\n");
         self.patterns.push(PatternOut { name: name.to_string(), written, text, tile, used, whole });
-        true
+        Ok(())
+    }
+
+    /// Whether a graph series can read its pattern at `xf`. Definitions used by art come first,
+    /// with any dependencies before the patterns that use them. Graph designs and palette-only
+    /// patterns follow ([`Self::definitions`]).
+    pub(super) fn graph_pattern_placed(&self, name: &str, xf: Affine) -> bool {
+        self.patterns
+            .list
+            .iter()
+            .filter(|p| p.used)
+            .take(crate::import::MAX_PATTERNS)
+            .find(|p| p.name == name)
+            .is_some_and(|p| written_places(self.to_art * xf * tile_flip(p.tile.height())))
     }
 
     /// Set the fill (or with `stroke`, the stroke) to pattern `name` placed by `xf` (the pattern's
@@ -1075,12 +1100,9 @@ impl Writer<'_> {
     /// `(name) 0 0 1 1 0 0 0 0 0 [matrix] p` (`P` for the stroke; the name its definition is written
     /// under). The warning to give when the pattern can't be defined or placed.
     pub(super) fn pattern_line(&mut self, name: &str, xf: Affine, stroke: bool) -> Result<String, &'static str> {
-        if !self.define_pattern(name) {
-            return Err(super::PATTERNS);
-        }
+        self.define_pattern(name)?;
         let m = self.pattern_matrix(name, xf).ok_or(super::PATTERN_PLACEMENT)?;
-        let written = ps::bytes(self.patterns.written_name(name).unwrap_or(name).as_bytes());
-        Ok(format!("{written} 0 0 1 1 0 0 0 0 0 {} {}\n", super::images::matrix(m), if stroke { 'P' } else { 'p' }))
+        Ok(ai_ops::pattern_paint(self.patterns.written_name(name).unwrap_or(name), m, stroke))
     }
 
     /// The matrix of pattern `name` placed by `xf` ([`Self::pattern_line`]), from the pattern's space
@@ -1147,7 +1169,7 @@ impl Writer<'_> {
         let held = self.without_mixed_inks(&held).unwrap_or(held);
         let name = self.define_gradient(&held, swatch);
         let focal = if written_radial(g.kind) { "0 0 0 0 Bh\n" } else { "" };
-        Some(format!("Bb\n{focal}2 {} 0 0 {} 1 1 0 0 1 0 0 1 Bg\n0 BB\n", ps::bytes(name.as_bytes()), super::images::precise(angle)))
+        Some(format!("Bb\n{focal}2 {} 0 0 {} 1 1 0 0 1 0 0 1 Bg\n0 BB\n", ps::bytes(name.as_bytes()), ai_ops::precise(angle)))
     }
 
     /// A gradient swatch's or pattern swatch's paint in the palette: a gradient's instance
@@ -1163,34 +1185,19 @@ impl Writer<'_> {
                 s.push_str(instance.as_deref().unwrap_or_default());
                 instance.is_some()
             }
-            Paint::Pattern { pattern, xf } if self.define_pattern(pattern) => {
+            Paint::Pattern { pattern, xf } if self.define_pattern(pattern).is_ok() => {
                 let flip = tile_flip(self.patterns.tile(pattern).map_or(0.0, |t| t.height()));
                 let mut placed = flip * *xf * flip;
                 if !written_places(placed) {
                     self.warn(SWATCH_PLACEMENT);
                     placed = Affine::IDENTITY;
                 }
-                let written = ps::bytes(self.patterns.written_name(pattern).unwrap_or(pattern).as_bytes());
-                let _ = writeln!(s, "{written} 0 0 1 1 0 0 0 0 0 {} p", super::images::matrix(placed));
+                s.push_str(&ai_ops::pattern_paint(self.patterns.written_name(pattern).unwrap_or(pattern), placed, false));
                 true
             }
             _ => false,
         }
     }
-}
-
-/// A pattern's space with y up from the lower left corner of its tile, `height` high, → the same
-/// space with y down from the tile's upper left corner, and back: it is its own inverse.
-fn tile_flip(height: f64) -> Affine {
-    Affine::translate((0.0, height)) * Affine::FLIP_Y
-}
-
-/// Does a pattern placed by `m` still place once `m` is written ([`super::images::matrix`]), as the
-/// reader takes it: are its numbers finite and can it be inverted?
-fn written_places(m: Affine) -> bool {
-    let written = Affine::new(m.as_coeffs().map(|v| (v * 1e10).round() / 1e10));
-    let det = written.determinant();
-    written.as_coeffs().iter().all(|v| v.is_finite()) && det.is_finite() && det.abs() >= 1e-12
 }
 
 /// Where `Bg` places a gradient: its `x y angle length` operands, its matrix, and a radial
@@ -1222,7 +1229,8 @@ impl Placement {
 ///
 /// A linear gradient is written with the identity, a radial one with the matrix that takes the
 /// unit circle onto its extent ellipse at the origin (so that its circle there is the unit circle).
-/// [`Placement::UNMOVED`] when the path has no extent along the gradient or the gradient has none.
+/// [`Placement::UNMOVED`] when the path has no extent along the gradient or the gradient has none, with the focal point
+/// of a radial one, which doesn't depend on the path's extent.
 fn placement(geom: &GradientGeom, radial: bool, path: &BezPath, canvas: Affine) -> Placement {
     let s = canvas * geom.start;
     let u = canvas * geom.end - s;
@@ -1252,11 +1260,11 @@ fn placement(geom: &GradientGeom, radial: bool, path: &BezPath, canvas: Affine) 
     let c = back * s;
     let (dx, dy) = (b.x1 - c.x, b.y1 - c.y);
     let unit = ((dx * dx + dy * dy) / 2.0).sqrt();
-    if !(b.width() > 1e-9 && b.height() > 1e-9 && unit > 1e-9 && unit.is_finite()) {
-        return Placement::UNMOVED;
-    }
     let off = geom.focal.map_or(Vec2::ZERO, |f| back * (canvas * f) - c);
     let focal = if off.hypot() > 1e-9 { ((-off.y).atan2(off.x).to_degrees(), off.hypot()) } else { (0.0, 0.0) };
+    if !(b.width() > 1e-9 && b.height() > 1e-9 && unit > 1e-9 && unit.is_finite()) {
+        return Placement { focal, ..Placement::UNMOVED };
+    }
     let bg = [(c.x - b.center().x) / b.width(), (c.y - b.center().y) / b.height(), 0.0, 1.0 / unit];
     Placement { bg, transform: m, focal }
 }

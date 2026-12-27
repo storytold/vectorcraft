@@ -2,7 +2,7 @@
 //! `craft-pathops`: Offset Path, Outline Stroke, Simplify, Add Anchor Points, Split Into Grid,
 //! Clean Up and Divide Objects Below.
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -12,6 +12,7 @@ use craft_pathops::{BoolOp, PathfinderOp};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::appearance::{AppearanceItem, StrokeLayer};
+use vectorcraft_doc::placed_document::BrushOwners;
 use vectorcraft_doc::{
     AnchorRef, Appearance, Document, Effect, Knockout, LockedArtboards, Node, NodeId, NodeKind, OpacityMask, SegmentRef, TextObject,
 };
@@ -2956,20 +2957,77 @@ pub(super) fn without_transparent_strokes(n: &Node) -> std::borrow::Cow<'_, Node
     std::borrow::Cow::Owned(filtered)
 }
 
-/// The brush of stroke `st` of art in `d`: the brush of that name in `brushes`, or in the library of
-/// the placed file whose art holds the stroke ([`StrokeLayer::brush_placement`]). `None` when the
-/// stroke has no brush or its library has none of that name.
+/// A brush of a placed file, and whether its art uses resources of that file
+/// ([`vectorcraft_brush::placed_brush_with_resources`]).
+type FileBrush = Option<(Arc<vectorcraft_brush::Brush>, bool)>;
+type FileBrushes = HashMap<(Arc<str>, String), FileBrush>;
+
+thread_local! {
+    /// The brushes of placed files read while [`PlacedBrushes`] is alive on this thread, by placement
+    /// key and name.
+    static FILE_BRUSHES: RefCell<Option<FileBrushes>> = const { RefCell::new(None) };
+}
+
+/// While alive, the strokes in the art made of a document's placed files on this thread name the file
+/// that holds their brush ([`BrushOwners`]), and [`stroke_brush`] reads each of those brushes once.
+/// It serves one document, whose placed files do not change meanwhile.
+#[must_use]
+pub(super) struct PlacedBrushes {
+    _owners: BrushOwners,
+    outer: Option<FileBrushes>,
+}
+
+impl PlacedBrushes {
+    pub(super) fn name() -> Self {
+        Self { _owners: BrushOwners::name(), outer: FILE_BRUSHES.replace(Some(HashMap::new())) }
+    }
+}
+
+impl Drop for PlacedBrushes {
+    fn drop(&mut self) {
+        FILE_BRUSHES.set(self.outer.take());
+    }
+}
+
+/// The brush `name` of the file placed in `d` under `key`.
+fn file_brush(d: &Document, key: &Arc<str>, name: &str) -> FileBrush {
+    let read = || vectorcraft_brush::placed_brush_with_resources(d, key, name);
+    let at = (key.clone(), name.to_owned());
+    if let Some(found) = FILE_BRUSHES.with_borrow(|known| Some(known.as_ref()?.get(&at).cloned())) {
+        return found.unwrap_or_else(|| {
+            let brush = read();
+            FILE_BRUSHES.with_borrow_mut(|known| {
+                if let Some(known) = known {
+                    known.insert(at, brush.clone());
+                }
+            });
+            brush
+        });
+    }
+    read()
+}
+
+/// The brush of stroke `st` of art in `d`, and the stroke to draw: the brush of that name in
+/// `brushes`, or in the library of the placed file whose art holds the stroke
+/// ([`StrokeLayer::brush_placement`]). A brush of a placed file whose art uses resources that `d` does
+/// not hold gives way to the one in `brushes`, and the stroke given back then names no placed file, as
+/// [`vectorcraft_brush::resolve_stroke`] has it. `None` when the stroke has no brush or its library
+/// has none of that name: a stroke of a placed file does not take a brush of `brushes` that its file
+/// lacks, as on the canvas.
 pub(super) fn stroke_brush<'a>(
     d: &Document,
     brushes: &'a [vectorcraft_brush::Brush],
-    st: &StrokeLayer,
-) -> Option<std::borrow::Cow<'a, vectorcraft_brush::Brush>> {
+    st: &'a StrokeLayer,
+) -> Option<(std::borrow::Cow<'a, vectorcraft_brush::Brush>, std::borrow::Cow<'a, StrokeLayer>)> {
     use std::borrow::Cow;
     let name = st.brush.as_deref()?;
-    match &st.brush_placement {
-        Some(key) => vectorcraft_brush::mounted_brush(d, key, name).map(Cow::Owned),
-        None => brushes.iter().find(|b| b.name == name).map(Cow::Borrowed),
+    let own = || brushes.iter().find(|b| b.name == name).map(Cow::Borrowed);
+    let Some(key) = &st.brush_placement else { return Some((own()?, Cow::Borrowed(st))) };
+    let (brush, uses_resources) = file_brush(d, key, name)?;
+    if uses_resources && !d.holds_placed_resources(key) {
+        return Some((own()?, Cow::Owned(StrokeLayer { brush_placement: None, ..st.clone() })));
     }
+    Some((Cow::Owned(Arc::unwrap_or_clone(brush)), Cow::Borrowed(st)))
 }
 
 /// The art stroke `st` of a path (`path`, `rule`) paints, as fills: its brush art (with the
@@ -2983,9 +3041,9 @@ pub(crate) fn outlined_stroke(
     rule: FillRule,
     st: &StrokeLayer,
 ) -> Result<Option<Node>> {
-    if let Some(b) = stroke_brush(d, brushes, st) {
+    if let Some((b, st)) = stroke_brush(d, brushes, st) {
         // On a print plate the art of the brush takes the plate's ink as it is made.
-        let (mut pieces, blend) = vectorcraft_brush::drawing_pieces(d, &b, &path.to_bezpath(), st, d.brush_plate.as_ref());
+        let (mut pieces, blend) = vectorcraft_brush::drawing_pieces(d, &b, &path.to_bezpath(), &st, d.brush_plate.as_ref());
         let art = match pieces.len() {
             0 => return Ok(None),
             1 => pieces.remove(0),

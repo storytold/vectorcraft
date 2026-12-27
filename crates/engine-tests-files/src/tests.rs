@@ -71,6 +71,7 @@ mod pdfpresets;
 mod pdfraster;
 mod piece_attributes;
 mod place;
+mod placed_brushes;
 mod placed_connectors;
 mod placed_document;
 mod print;
