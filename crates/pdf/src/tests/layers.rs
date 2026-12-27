@@ -542,7 +542,7 @@ fn a_layers_form_contains_the_rounded_art_of_a_distant_artboard() {
 fn a_layers_form_bounds_what_the_layer_shows_on_the_page() {
     type Art = fn(&mut Document) -> Vec<Node>;
     let page = "0 0 200 100";
-    let cases: [(&str, Art, &str); 15] = [
+    let cases: [(&str, Art, &str); _] = [
         (
             "art smaller than its clip",
             |d| {
