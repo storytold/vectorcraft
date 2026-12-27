@@ -290,9 +290,11 @@ fn variation_sequences_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcr
     let mut changed = false;
     section(ui, tr("Unicode variation sequences"), |ui| {
         Text::new(tr("Name an alternate artboard glyph:A.alt. Leave the target name empty for the original glyph.")).show(ui);
-        TextField::new(tr("Variation base character (U+0041)"), Bind::bound(&mut studio.variation_base)).show(ui);
-        TextField::new(tr("Variation selector (U+FE00)"), Bind::bound(&mut studio.variation_selector)).show(ui);
-        TextField::new(tr("Alternate glyph name"), Bind::bound(&mut studio.variation_target)).show(ui);
+        field_pair(ui, "variation-sequence", |ui| {
+            pending_text(ui, tr("Variation base character (U+0041)"), &mut studio.variation_base);
+            pending_text(ui, tr("Variation selector (U+FE00)"), &mut studio.variation_selector);
+        });
+        pending_text(ui, tr("Alternate glyph name"), &mut studio.variation_target);
         if Button::new(tr("Set variation sequence")).show(ui).clicked() {
             let result = vectorcraft_engine::font_export::parse_variation_sequence(
                 &studio.variation_base,
@@ -320,10 +322,10 @@ fn variation_sequences_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcr
         }
         let mut remove = None;
         for (index, sequence) in studio.features.variation_sequences.iter().enumerate() {
-            ui.horizontal_wrapped(|ui| {
-                let pair = format!("U+{:04X} U+{:04X}", u32::from(sequence.base), u32::from(sequence.selector));
-                Text::new(format!("{pair}  {}", sequence.glyph.as_deref().unwrap_or_else(|| tr("Original glyph")))).show(ui);
-                if Button::new(format!("{} {pair}", tr("Remove"))).show(ui).clicked() {
+            let pair = format!("U+{:04X} U+{:04X}", u32::from(sequence.base), u32::from(sequence.selector));
+            let text = format!("{pair}  {}", sequence.glyph.as_deref().unwrap_or_else(|| tr("Original glyph")));
+            button_row(ui, ("variation-sequence", &pair), &text, |ui| {
+                if Button::new(format!("{} {pair}", tr("Remove"))).painted(tr("Remove")).show(ui).clicked() {
                     remove = Some(index);
                 }
             });
@@ -459,7 +461,7 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
                         let mut color = replacements.get(key).copied().unwrap_or(*original);
                         let mut updated = false;
                         for (component, name) in color.iter_mut().zip(["Red", "Green", "Blue"]) {
-                            updated |= listed_number(ui, view, &format!("{} #{key}", tr(name)), component, 0..=255);
+                            updated |= listed_number(ui, view, [tr(name), &format!("{} #{key}", tr(name))], component, 0..=255);
                         }
                         if updated {
                             palette.retain(|code, _| !code.eq_ignore_ascii_case(key));
@@ -512,46 +514,52 @@ fn linked_metrics_ui(ui: &mut egui::Ui, studio: &mut Studio, action: &mut Option
     let mut changed = false;
     section(ui, tr("Linked glyph metrics"), |ui| {
         Text::new(tr("Linked values update when you set a link or select Update linked metrics.")).show(ui);
-        let target_label = tr("Target character");
-        Text::new(target_label).show(ui);
-        let target_field = TextField::new(target_label, Bind::bound(&mut studio.metric_character)).limit(None).escape_keeps().show(ui).response.id;
-        let target = studio.metric_link_target.unwrap_or(Metric::Advance);
-        let source = studio.metric_link_source_kind.unwrap_or(Metric::Advance);
+        let mut target_field = egui::Id::NULL;
         let entries = [Metric::Advance, Metric::Left, Metric::Right].map(|metric| Entry::new(metric, tr(metric_label(metric))));
-        studio.metric_link_target =
-            Some(Select::new(tr("Target metric"), Bind::given(target), &entries).show(ui).events.committed().copied().unwrap_or(target));
-        captioned_text(ui, tr("Source character"), &mut studio.metric_link_source);
-        studio.metric_link_source_kind =
-            Some(Select::new(tr("Source metric"), Bind::given(source), &entries).show(ui).events.committed().copied().unwrap_or(source));
-        ui.horizontal_wrapped(|ui| {
-            let label = tr("Scale");
-            Text::new(label).show(ui);
-            let mut scale = Some(studio.metric_link_scale.unwrap_or(1.0));
-            // A step is a twentieth; a typed scale keeps its decimals.
-            NumberField::new(label, Bind::bound(&mut scale)).range(-100.0..=100.0).step(0.05).typing_decimals(12).id_salt(("number", label)).show(ui);
-            // An emptied field keeps the scale.
-            studio.metric_link_scale = scale.or(studio.metric_link_scale);
-            captioned_number(ui, tr("Offset"), &mut studio.metric_link_offset, -16000..=16000);
+        field_pair(ui, "metric-link-target", |ui| {
+            target_field = wide_text(ui, tr("Target character"), 1, &mut studio.metric_character).0;
+            let target = studio.metric_link_target.unwrap_or(Metric::Advance);
+            studio.metric_link_target = Some(wide_select(ui, tr("Target metric"), &target, &entries).unwrap_or(target));
         });
-        if Button::new(tr("Set metric link")).show(ui).clicked() {
-            *action = Some("metric-link-set");
-        }
-        if Button::new(tr("Update linked metrics")).enabled(!studio.features.glyph_metric_links.is_empty()).show(ui).clicked() {
-            *action = Some("metric-link-update");
-        }
+        field_pair(ui, "metric-link-source", |ui| {
+            wide_text(ui, tr("Source character"), 1, &mut studio.metric_link_source);
+            let source = studio.metric_link_source_kind.unwrap_or(Metric::Advance);
+            studio.metric_link_source_kind = Some(wide_select(ui, tr("Source metric"), &source, &entries).unwrap_or(source));
+        });
+        field_pair(ui, "metric-link-amounts", |ui| {
+            field_cell(ui, "scale", |ui| {
+                let label = tr("Scale");
+                Text::new(label).show(ui);
+                let mut scale = Some(studio.metric_link_scale.unwrap_or(1.0));
+                // A step is a twentieth; a typed scale keeps its decimals.
+                let field = NumberField::new(label, Bind::bound(&mut scale)).range(-100.0..=100.0).step(0.05);
+                field.typing_decimals(12).id_salt(("number", label)).show(ui);
+                // An emptied field keeps the scale.
+                studio.metric_link_scale = scale.or(studio.metric_link_scale);
+            });
+            field_cell(ui, "offset", |ui| {
+                captioned_number(ui, tr("Offset"), &mut studio.metric_link_offset, -16000..=16000);
+            });
+        });
+        list_row(ui, "metric-link-buttons", |ui| {
+            if Button::new(tr("Set metric link")).show(ui).clicked() {
+                *action = Some("metric-link-set");
+            }
+            if Button::new(tr("Update linked metrics")).enabled(!studio.features.glyph_metric_links.is_empty()).show(ui).clicked() {
+                *action = Some("metric-link-update");
+            }
+        });
         let mut remove = None;
         for (&ch, links) in &studio.features.glyph_metric_links {
             for (metric, link) in [(Metric::Advance, &links.advance), (Metric::Left, &links.left), (Metric::Right, &links.right)] {
                 if let Some(link) = link {
-                    ui.push_id((ch, metric as u8), |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            let link_name = format!("{ch} {} = {} {}", tr(metric_label(metric)), link.glyph, tr(metric_label(link.metric)));
-                            Text::new(format!("{link_name} × {} + {}", link.scale, link.offset)).show(ui);
-                            let button = Button::new(format!("{} {link_name}", tr("Remove link"))).painted(tr("Remove link")).show(ui);
-                            if button.clicked() {
-                                remove = Some((ch, metric, button.has_focus()));
-                            }
-                        });
+                    let link_name = format!("{ch} {} = {} {}", tr(metric_label(metric)), link.glyph, tr(metric_label(link.metric)));
+                    let text = format!("{link_name} × {} + {}", link.scale, link.offset);
+                    button_row(ui, ("metric-link", ch, metric as u8), &text, |ui| {
+                        let button = Button::new(format!("{} {link_name}", tr("Remove link"))).painted(tr("Remove link")).show(ui);
+                        if button.clicked() {
+                            remove = Some((ch, metric, button.has_focus()));
+                        }
                     });
                 }
             }
@@ -1438,33 +1446,67 @@ fn section_from<R>(ui: &mut egui::Ui, title: &str, open: bool, mut body: impl Fn
     Section::new(title.to_owned()).initially_open(open).id_salt(("section", title)).show(ui, |ui, _| body(ui));
 }
 
-/// A text field under its caption, which also names it. → whether the text changed.
-fn captioned_text(ui: &mut egui::Ui, caption: &str, value: &mut String) -> bool {
-    let before = value.clone();
-    Text::new(caption.to_owned()).show(ui);
-    TextField::new(caption.to_owned(), Bind::bound(&mut *value)).limit(None).escape_keeps().id_salt(("text", caption)).show(ui);
-    *value != before
-}
+/// Two fields beside each other, which share the width.
+const FIELD_PAIR: [ColumnWidth; 2] = [ColumnWidth::fill(1.), ColumnWidth::fill(1.)];
 
-/// Two fields beside each other, each at least this wide in points.
-const FIELD_PAIR: [ColumnWidth; 2] = [ColumnWidth::fill_at_least(1., 170.), ColumnWidth::fill_at_least(1., 170.)];
+/// The width under which the fields of a [`field_pair`] stand one under the other.
+const NARROW_PAIR: f32 = 350.;
 
 /// The two fields that `fields` shows, beside each other, or one under the other where the dialog is too narrow for both.
 fn field_pair(ui: &mut egui::Ui, key: impl egui::AsIdSalt, mut fields: impl FnMut(&mut egui::Ui)) {
-    Grid::new(&FIELD_PAIR).fill_width().cells(CellAlign::Top).id_salt(key).show(ui, |ui, _| fields(ui));
+    let columns = if ui.available_width() < NARROW_PAIR { 1 } else { 2 };
+    Grid::new(&FIELD_PAIR[..columns]).fill_width().cells(CellAlign::Top).id_salt(key).show(ui, |ui, _| fields(ui));
 }
 
-/// A text field of `lines` lines under its caption, as wide as its place. → its id, and whether the text changed.
+/// A text field of `lines` lines under its caption, as wide as its place. The text is applied as it is typed, so Escape
+/// keeps it. → its id, and whether the text changed.
 fn wide_text(ui: &mut egui::Ui, caption: &str, lines: usize, value: &mut String) -> (egui::Id, bool) {
+    wide_field(ui, caption, value, |field| {
+        let field = field.limit(None).escape_keeps();
+        if lines > 1 { field.lines(lines).tab_inserts(false) } else { field }
+    })
+}
+
+/// A text field like [`wide_text`] whose text a button applies: Escape puts back the text from before the edit.
+fn pending_text(ui: &mut egui::Ui, caption: &str, value: &mut String) {
+    wide_field(ui, caption, value, |field| field);
+}
+
+/// A text field under its caption, as wide as its place, with the options that `set` gives it. → its id, and whether the
+/// text changed.
+fn wide_field(ui: &mut egui::Ui, caption: &str, value: &mut String, set: impl Fn(TextField<'_>) -> TextField<'_>) -> (egui::Id, bool) {
     let before = value.clone();
     let mut id = egui::Id::NULL;
     Stack::new().fill_width().id_salt(("wide-text", caption)).show(ui, |ui, _| {
         Text::new(caption.to_owned()).show(ui);
-        let field = TextField::new(caption.to_owned(), Bind::bound(&mut *value)).limit(None).escape_keeps().sizing(Sizing::FillWidth);
-        let field = if lines > 1 { field.lines(lines).tab_inserts(false) } else { field };
-        id = field.show(ui).response.id;
+        id = set(TextField::new(caption.to_owned(), Bind::bound(&mut *value)).sizing(Sizing::FillWidth)).show(ui).response.id;
     });
     (id, *value != before)
+}
+
+/// One place of a [`field_pair`]: what `add` shows, one control under another.
+fn field_cell(ui: &mut egui::Ui, key: impl egui::AsIdSalt, mut add: impl FnMut(&mut egui::Ui)) {
+    Stack::new().fill_width().id_salt(("field-cell", key)).show(ui, |ui, _| add(ui));
+}
+
+/// A select under its caption, which also names it, as wide as its place. → the entry that was picked.
+fn wide_select<T: craft::behavior::Value>(ui: &mut egui::Ui, caption: &str, current: &T, entries: &[Entry<T>]) -> Option<T> {
+    let mut picked = None;
+    Stack::new().fill_width().id_salt(("wide-select", caption)).show(ui, |ui, _| {
+        Text::new(caption.to_owned()).show(ui);
+        let select = Select::new(caption.to_owned(), Bind::given(current.clone()), entries).sizing(Sizing::FillWidth);
+        picked = select.show(ui).events.committed().cloned();
+    });
+    picked
+}
+
+/// A line of a list: `text`, and the buttons that `buttons` shows in one column at the end of the lines. The ids of the
+/// buttons belong to `key`.
+fn button_row(ui: &mut egui::Ui, key: impl egui::AsIdSalt, text: &str, mut buttons: impl FnMut(&mut egui::Ui)) {
+    Grid::new(&import_fonts::LINE).fill_width().id_salt(key).show(ui, |ui, _| {
+        Text::new(text.to_owned()).show(ui);
+        Row::new().show(ui, |ui, _| buttons(ui));
+    });
 }
 
 /// A check box with its caption. → whether the value changed.
@@ -1526,16 +1568,17 @@ fn reveal_in_list(control: &egui::Response, view: egui::Rect) {
     }
 }
 
-/// A [`captioned_number`] in a [`control_list`] that shows its rows in `view`. → whether the value changed.
+/// A [`number_field`] named `label` after its `caption`, in a [`control_list`] that shows its rows in `view`. `label` also
+/// says what the row is for. → whether the value changed.
 fn listed_number<N: egui::emath::Numeric>(
     ui: &mut egui::Ui,
     view: egui::Rect,
-    caption: &str,
+    [caption, label]: [&str; 2],
     value: &mut N,
     range: std::ops::RangeInclusive<N>,
 ) -> bool {
     Text::new(caption.to_owned()).show(ui);
-    let (field, changed) = number_field(ui, caption, value, range);
+    let (field, changed) = number_field(ui, label, value, range);
     reveal_in_list(&field, view);
     changed
 }
@@ -1545,13 +1588,8 @@ fn listed_number<N: egui::emath::Numeric>(
 /// below its bottom edge.
 const LEAST_DIALOG_WIDTH: f32 = 400.;
 
-/// The width under which a select with long entries takes the width of its dialog and cuts a longer face.
+/// The width under which a form shows its labels above its fields.
 const NARROW_SELECT: f32 = 360.;
-
-/// `select`, as wide as its widest entry, or as the dialog in a narrow dialog: an entry can hold a font's or a set's name.
-fn fitted_select<'a, T: craft::behavior::Value>(ui: &egui::Ui, select: Select<'a, T>) -> Select<'a, T> {
-    if ui.available_width() < NARROW_SELECT { select.sizing(Sizing::FillWidth) } else { select }
-}
 
 /// A slider with its number field under `caption`, which names both. → whether the value changed: a step past an end of
 /// the range leaves the value and is no change.
@@ -1668,11 +1706,8 @@ fn coverage_ui(
     let mut jump = None;
     let mut add = None;
     section(ui, tr("Glyph coverage"), |ui| {
-        let label = tr("Characters to check");
-        Text::new(label).show(ui);
-        let before = studio.coverage.clone();
-        let coverage_input = TextField::new(label, Bind::bound(&mut studio.coverage)).limit(None).escape_keeps().show(ui).response.id;
-        if studio.coverage != before {
+        let (coverage_input, edited) = wide_text(ui, tr("Characters to check"), 1, &mut studio.coverage);
+        if edited {
             studio.character_set = 0;
             studio.missing_page = 0;
         }
@@ -1744,9 +1779,6 @@ fn coverage_ui(
 
 fn filtered_glyphs_ui(ui: &mut egui::Ui, studio: &mut Studio, glyphs: &[(char, usize)], ui_language: crate::i18n::Lang) -> Vec<(char, usize)> {
     let tr = |message: &'static str| crate::i18n::tr(ui_language, message);
-    if captioned_text(ui, tr("Find a glyph by character or code point"), &mut studio.coverage_filter) {
-        studio.coverage_page = 0;
-    }
     let entries = [
         (GlyphFilter::All, "All glyph artboards"),
         (GlyphFilter::EmptyOutline, "Empty outlines"),
@@ -1760,8 +1792,11 @@ fn filtered_glyphs_ui(ui: &mut egui::Ui, studio: &mut Studio, glyphs: &[(char, u
         (GlyphFilter::WeightMastersClear, "Weight master families without findings"),
     ]
     .map(|(filter, label)| Entry::new(filter, tr(label)));
-    let filters = Select::new(tr("Filter glyph artboards"), Bind::given(studio.glyph_filter), &entries);
-    if let Some(&picked) = fitted_select(ui, filters).show(ui).events.committed()
+    if wide_text(ui, tr("Find a glyph by character or code point"), 1, &mut studio.coverage_filter).1 {
+        studio.coverage_page = 0;
+    }
+    // Two of the entries differ only after half of the dialog's width, so the select takes all of it.
+    if let Some(picked) = wide_select(ui, tr("Filter glyph artboards"), &studio.glyph_filter, &entries)
         && picked != studio.glyph_filter
     {
         studio.glyph_filter = picked;
@@ -1850,13 +1885,12 @@ fn character_sets_ui(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::
     if studio.character_set >= entries.len() {
         studio.character_set = 0;
     }
-    let sets = Select::new(tr("Character set"), Bind::given(studio.character_set), &entries);
-    if let Some(&picked) = fitted_select(ui, sets).show(ui).events.committed() {
-        pick_character_set(studio, picked);
-    }
-    let label = tr("Character set name");
-    Text::new(label).show(ui);
-    TextField::new(label, Bind::bound(&mut studio.character_set_name)).show(ui);
+    field_pair(ui, "character-set", |ui| {
+        if let Some(picked) = wide_select(ui, tr("Character set"), &studio.character_set, &entries) {
+            pick_character_set(studio, picked);
+        }
+        pending_text(ui, tr("Character set name"), &mut studio.character_set_name);
+    });
     let name = studio.character_set_name.trim();
     let exists = studio.character_sets.contains_key(name);
     let checked = validate_character_set(name, &studio.coverage);
@@ -1990,25 +2024,30 @@ fn kerning_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::Doc
             studio.pair = choices.first().copied();
         }
         let entries: Vec<_> = choices.into_iter().map(|(a, b)| Entry::new(Some((a, b)), format!("{a}{b}"))).collect();
-        if let Some(picked) = Select::new(tr("Kerning pair"), Bind::given(studio.pair), &entries).show(ui).events.committed().copied() {
-            studio.pair = picked;
-        }
-        let Some((left, right)) = studio.pair else { return };
-        let index = pairs.iter().position(|&(a, b, _)| a == left && b == right);
-        // A pair without an adjustment of its own has that of its classes.
-        let by_class = || studio.features.kerning_classes.adjustment(left, right);
-        let mut delta = index.map(|i| pairs[i].2).or_else(by_class).unwrap_or(0);
-        // Each pair has a field of its own, so a number being typed is not carried to another pair.
-        let edited = ui.push_id((left, right), |ui| captioned_number(ui, tr("Kerning adjustment in font units"), &mut delta, i16::MIN..=i16::MAX));
-        if edited.inner {
-            if let Some(index) = index {
-                pairs[index].2 = delta;
-            } else {
-                pairs.push((left, right, delta));
+        field_pair(ui, "kerning-pair", |ui| {
+            if let Some(picked) = wide_select(ui, tr("Kerning pair"), &studio.pair, &entries) {
+                studio.pair = picked;
             }
-            studio.pairs = pairs.iter().map(|(a, b, value)| format!("{a}{b} {value}")).collect::<Vec<_>>().join(", ");
-            changed = true;
-        }
+            let Some((left, right)) = studio.pair else { return };
+            let index = pairs.iter().position(|&(a, b, _)| a == left && b == right);
+            // A pair without an adjustment of its own has that of its classes.
+            let by_class = || studio.features.kerning_classes.adjustment(left, right);
+            let mut delta = index.map(|i| pairs[i].2).or_else(by_class).unwrap_or(0);
+            let mut edited = false;
+            // Each pair has a field of its own, so a number being typed is not carried to another pair.
+            field_cell(ui, (left, right), |ui| {
+                edited |= captioned_number(ui, tr("Kerning adjustment in font units"), &mut delta, i16::MIN..=i16::MAX);
+            });
+            if edited {
+                if let Some(index) = index {
+                    pairs[index].2 = delta;
+                } else {
+                    pairs.push((left, right, delta));
+                }
+                studio.pairs = pairs.iter().map(|(a, b, value)| format!("{a}{b} {value}")).collect::<Vec<_>>().join(", ");
+                changed = true;
+            }
+        });
     });
     changed
 }
@@ -5309,8 +5348,7 @@ mod tests {
         panel.frame();
 
         for (first, last) in [("Move A layer 1 up", "Move A layer 1 down"), ("Red #FF0000", "Blue #FF0000")] {
-            let top = |text: &str| panel.painted(text).first().unwrap_or_else(|| panic!("{text} is painted")).top();
-            assert!(top(last) > top(first), "{last} wraps below {first}");
+            assert!(panel.rect(last).top() > panel.rect(first).top(), "{last} wraps below {first}");
         }
 
         // The last field is in the last line. The section around the list has no scroll that could show the rest of it.
@@ -5323,8 +5361,7 @@ mod tests {
         // A new color's row goes above the focused field's row.
         panel.app().ui.font_studio.as_mut().unwrap().features.layers = "A=B#FF0000+B#0066FF".into();
         panel.frame();
-        let top = |text: &str| panel.painted(text).first().unwrap_or_else(|| panic!("{text} is painted")).top();
-        assert!(top("Red #0066FF") < top("Red #FF0000"), "the new color's row is above");
+        assert!(panel.rect("Red #0066FF").top() < panel.rect("Red #FF0000").top(), "the new color's row is above");
         assert!(panel.focused(blue), "{blue} keeps the focus when a row is added above its row");
     }
 
