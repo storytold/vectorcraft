@@ -227,11 +227,13 @@ fn an_outline_stroke_on_type_with_a_row_shadow_takes_the_width_of_the_stroke() {
     let characters = CharStyle { fill: red.clone(), stroke: Paint::solid(Color::BLACK), stroke_width: 6.0, ..family() };
     let green = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
     // The outer edge of the left stem is at x 49.6: a 1 pt outline does not cover the pixel. An effect on
-    // the type reshapes the characters' fill and stroke on the one path of the letters' outside.
-    for (what, style, items, own, x) in [
-        ("an effect on the fill", family(), vec![fill(red.clone(), vec![outline(), shadow()]), clear()], vec![], 47),
-        ("an effect on the type", family(), vec![fill(red, vec![shadow()]), clear()], vec![outline()], 47),
-        ("the characters' own stroke", characters, vec![fill(green, vec![shadow()])], vec![outline()], 47),
+    // the type reshapes the characters' fill and stroke on the one path of the letters' outside, so there
+    // the black stroke covers the outline of the fill.
+    let (in_red, in_black) = ([255, 0, 0, 255], [0, 0, 0, 255]);
+    for (what, style, items, own, color) in [
+        ("an effect on the fill", family(), vec![fill(red.clone(), vec![outline(), shadow()]), clear()], vec![], in_red),
+        ("an effect on the type", family(), vec![fill(red, vec![shadow()]), clear()], vec![outline()], in_red),
+        ("the characters' own stroke", characters, vec![fill(green, vec![shadow()])], vec![outline()], in_black),
     ] {
         let (mut doc, id) = text_doc("H", style, items);
         let look = &mut doc.node_mut(id).unwrap().appearance;
@@ -241,7 +243,7 @@ fn an_outline_stroke_on_type_with_a_row_shadow_takes_the_width_of_the_stroke() {
         look.set_contents_at(rows);
         let opts = RenderOptions { background: Some([255; 4]), ..Default::default() };
         let image = Renderer::new().render(&doc, SIZE, SIZE, Affine::IDENTITY, &opts);
-        assert_eq!(image.pixel(x, 108), [255, 0, 0, 255], "{what}");
+        assert_eq!(image.pixel(47, 108), color, "{what}");
     }
 }
 
