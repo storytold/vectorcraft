@@ -450,6 +450,42 @@ fn parse_color(code: &str) -> Option<[u8; 3]> {
     Some([r, g, b])
 }
 
+type LinkedMetric<'a> = (&'a str, craft_font_metrics::Metric);
+
+/// The metrics that `links` work out the metric `metric` of `glyph` from, as [`craft_font_metrics::resolve`] does.
+fn metric_sources<'a>(links: &'a BTreeMap<String, craft_font_metrics::Links>, (glyph, metric): LinkedMetric<'a>) -> [Option<LinkedMetric<'a>>; 2] {
+    use craft_font_metrics::Metric::{Advance, Left, Right};
+
+    let Some(own) = links.get(glyph) else { return [None, None] };
+    let (link, others) = match metric {
+        Advance => (&own.advance, (own.left.is_some() || own.right.is_some()).then_some([Left, Right])),
+        Left => (&own.left, (own.advance.is_some() && own.right.is_some()).then_some([Advance, Right])),
+        Right => (&own.right, own.advance.is_some().then_some([Advance, Left])),
+    };
+    match (link, others) {
+        (Some(link), _) => [Some((link.glyph.as_str(), link.metric)), None],
+        (None, Some(others)) => others.map(|other| Some((glyph, other))),
+        (None, None) => [None, None],
+    }
+}
+
+/// Whether working out `metric` with `links` leads back to it.
+fn depends_on_itself<'a>(links: &'a BTreeMap<String, craft_font_metrics::Links>, metric: LinkedMetric<'a>) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut next = vec![metric];
+    while let Some(at) = next.pop() {
+        for source in metric_sources(links, at).into_iter().flatten() {
+            if source == metric {
+                return true;
+            }
+            if seen.insert(source) {
+                next.push(source);
+            }
+        }
+    }
+    false
+}
+
 /// The `input=output` rules of a feature field, which commas separate.
 pub fn rules(text: &str) -> Result<Vec<(&str, &str)>, String> {
     parse_rules(text, false)
@@ -1969,11 +2005,26 @@ impl Features {
                 measured.insert(ZERO.to_owned(), Spacing { advance: 0, left: 0, right: 0 });
             }
         }
-        let resolved = match resolve(&measured, &fixed) {
-            // The linked bearing of a mark can follow its other bearing. The saved links read that one as measured, and
-            // export then refuses an advance that does not come out as 0.
-            Err(Error::Cycle(..)) => resolve(&measured, &links),
-            resolved => resolved,
+        let resolved = loop {
+            let resolved = resolve(&measured, &fixed);
+            if !matches!(resolved, Err(Error::Cycle(..))) {
+                break resolved;
+            }
+            // The linked bearing of a mark can follow its other bearing. The saved links of that mark read the other one as
+            // measured, and export then refuses an advance that does not come out as 0. Every other mark keeps its advance.
+            let follows_itself = |(name, own): &(&String, &Links)| {
+                let kept = if own.left.is_some() { Metric::Right } else { Metric::Left };
+                own.advance.as_ref().is_some_and(|link| link.glyph == ZERO) && depends_on_itself(&fixed, (name.as_str(), kept))
+            };
+            let cyclic: Vec<String> = fixed.iter().filter(follows_itself).map(|(name, _)| name.clone()).collect();
+            if cyclic.is_empty() {
+                break resolved;
+            }
+            for name in cyclic {
+                if let Some(own) = fixed.get_mut(&name) {
+                    own.advance = None;
+                }
+            }
         };
         let resolved = resolved.map_err(|error| error.to_string())?;
         let mut metrics = self.glyph_metrics.clone();
@@ -3326,6 +3377,29 @@ mod tests {
         let updated = features.updated_linked_metrics(&glyphs)?;
         assert_eq!(updated[&mark], centered);
         assert_eq!(updated[&'B'], GlyphMetrics { advance: 545, left_bearing: -35 });
+        // Another mark keeps its advance of 0 while the first one is centered.
+        let second = '\u{301}';
+        features.glyph_metric_links = BTreeMap::from([
+            (mark, Links { left: link(mark, Metric::Right, 1., 0.), ..Default::default() }),
+            (second, Links { left: link('A', Metric::Left, 1., 10.), ..Default::default() }),
+        ]);
+        features.glyph_metrics = features.updated_linked_metrics(&glyphs)?;
+        assert_eq!(features.glyph_metrics[&mark], centered);
+        assert_eq!(features.glyph_metrics[&second], GlyphMetrics { advance: 0, left_bearing: 30 });
+        features.apply(&mut drawing())?;
+        // The advance that the first mark gets can lead back to the second one, which then reads its bearing as measured too.
+        features.glyph_metrics = BTreeMap::from([(mark, centered), (second, GlyphMetrics { advance: 0, left_bearing: 20 })]);
+        features.glyph_metric_links = BTreeMap::from([
+            (mark, Links { left: link('B', Metric::Advance, 1., 0.), ..Default::default() }),
+            ('B', Links { left: link(mark, Metric::Right, 1., 0.), right: link(second, Metric::Right, 1., 0.), ..Default::default() }),
+            (second, Links { left: link(mark, Metric::Advance, 1., 0.), ..Default::default() }),
+        ]);
+        let updated = features.updated_linked_metrics(&glyphs)?;
+        assert_eq!(updated[&'B'], GlyphMetrics { advance: 375, left_bearing: -35 });
+        assert_eq!(updated[&mark], GlyphMetrics { advance: 410, left_bearing: 375 });
+        assert_eq!(updated[&second], GlyphMetrics { advance: 390, left_bearing: 410 });
+        features.glyph_metrics = BTreeMap::from([(mark, centered)]);
+        features.glyph_metric_links = BTreeMap::from([(mark, Links { left: link('B', Metric::Left, 1., 0.), ..Default::default() })]);
 
         features.glyph_metric_links.insert('B', Links { left: link(mark, Metric::Left, 1., 0.), ..Default::default() });
         assert_eq!(features.updated_linked_metrics(&glyphs), Err(craft_font_metrics::Error::Cycle("B".into(), Metric::Left).to_string()));

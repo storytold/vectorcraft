@@ -911,6 +911,7 @@ slant axes adjust the drawings of every size.
 Use `features.locationInstances` for named instances at another size, as in
 `[{"weight":700,"opticalSize":72,"name":"Display Bold"}]`. Their sizes stay within
 the axis, and a font has up to 20 instances together with `weightInstances`.
+An instance at a weight other than 400 needs `weightMasters`.
 An export stops with an error when one glyph has more variations than fonts of
 its format can hold in every application: 32 with TrueType outlines and 64
 with OpenType outlines. The width and slant axes multiply the variations of

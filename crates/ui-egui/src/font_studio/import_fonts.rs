@@ -1715,14 +1715,21 @@ mod tests {
     #[test]
     fn tab_shows_each_face_of_a_long_collection() -> Result<(), String> {
         let font = coverage_fixture("A")?;
-        let faces = FACE_ROWS + 3;
+        // A row can be lower than a control of the standard height, so the list can show a few faces more.
+        let faces = 2 * FACE_ROWS;
         let collection =
             craft::font_store::encode_font_collection(&vec![font.as_slice(); faces], MAX_FONT_IMPORT_BYTES).map_err(|e| e.to_string())?;
         let (mut panel, picker) = create_font(true);
         pick_files(&mut panel, &picker, "Import Fonts…", &[("Long.ttc", &collection)]);
         let label = |index| state(&panel, |import| import.collections[0].face_title(index, crate::i18n::Lang::EN)).ok_or("Missing face");
         let (first, last) = (label(0)?, label(faces as u32 - 1)?);
-        assert!(panel.in_view(&first) && !panel.in_view(&last), "the list cuts off {last}");
+        // Whether the list and the dialog around it show the whole row.
+        let whole = |panel: &Panel, name: &str| {
+            let row = panel.rect_role(name, Role::CHECK_BOX).shrink(0.5);
+            panel.seen_rect_role(name, Role::CHECK_BOX).is_some_and(|seen| seen.contains_rect(row))
+        };
+        assert!(whole(&panel, &first), "the list starts at {first}");
+        assert!(!whole(&panel, &last), "the list cuts off {last}");
         panel.focus_role(&first, Role::CHECK_BOX);
         for _ in 1..faces {
             panel.key(egui::Key::Tab, egui::Modifiers::NONE);
@@ -1732,7 +1739,8 @@ mod tests {
             panel.frame();
         }
         assert!(panel.focused_role(&last, Role::CHECK_BOX), "{}", panel.focus_stop());
-        assert!(panel.in_view(&last));
+        assert!(whole(&panel, &last), "the list scrolls to {last}");
+        assert!(!whole(&panel, &first), "{first} scrolls out");
         Ok(())
     }
 

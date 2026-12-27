@@ -46,11 +46,22 @@ pub(super) fn from_archive(bytes: &[u8]) -> Option<Result<ReadSource, String>> {
     let limits = Limits { max_archive_bytes: MAX_FONT_IMPORT_BYTES, ..Limits::default() };
     archive.then(|| {
         let font = craft_font_source::read_ufoz(bytes, limits).map_err(|error| unreadable(&error))?;
-        // An archive whose sizes cannot be listed, such as a ZIP64 one, counts the most bytes it can expand to.
-        let expanded = vectorcraft_zip::Archive::open(bytes, usize::from(u16::MAX)).map(|archive| archive.unpacked_size());
-        let size = expanded.ok().and_then(|size| usize::try_from(size).ok()).unwrap_or(limits.max_total_bytes);
+        // An archive whose sizes cannot be listed counts the most bytes it can expand to.
+        let size = expanded_size(bytes, limits).unwrap_or(limits.max_total_bytes);
         Ok(ReadSource { font, sha256: craft_font_store::sha256_hex(bytes), size })
     })
+}
+
+/// The sizes that the files of the ZIP archive `bytes` expand to, as the archive gives them, added up.
+fn expanded_size(bytes: &[u8], limits: Limits) -> Option<usize> {
+    let limits = craft_zip::Limits { max_entries: limits.max_archive_entries, max_total_bytes: limits.max_total_bytes as u64 };
+    let mut archive = craft_zip::Archive::open(bytes, limits).ok()?;
+    let mut total = 0_u64;
+    for index in 0..archive.len() {
+        let (size, _) = archive.entry_sizes(index).ok()??;
+        total = total.checked_add(size)?;
+    }
+    usize::try_from(total).ok()
 }
 
 fn unreadable(error: &Error) -> String {

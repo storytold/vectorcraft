@@ -8,7 +8,7 @@ use super::*;
 #[derive(Clone, Debug)]
 pub(super) struct State {
     pub(super) master: LocationMaster,
-    instance: LocationInstance,
+    pub(super) instance: LocationInstance,
     /// The last error of the two buttons, which their next success takes away.
     pub(super) refused: String,
 }

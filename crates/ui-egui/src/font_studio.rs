@@ -5212,6 +5212,8 @@ mod tests {
         studio.optical_masters.master.rules = "A=C".into();
         let instance = LocationInstance { weight: 400, optical_size: 72, name: "Display".into() };
         studio.features.set_location_instance(instance).unwrap();
+        // Set named instance takes the focus once there is a name to set.
+        studio.optical_masters.instance.name = "Poster".into();
         studio.features.glyph_metrics.insert('A', GlyphMetrics { advance: 600, left_bearing: 20 });
         let vertical = &mut studio.features.vertical_writing;
         vertical.enabled = true;

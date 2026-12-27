@@ -223,16 +223,21 @@ mod tests {
         let layer = doc.layers[0].id;
         let node = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(40., 60., 200., 300.)), appearance.clone());
         doc.insert(Some(layer), 0, node).map_err(|error| error.to_string())?;
-        let node = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(380., 150., 540., 300.)), appearance);
-        doc.insert(Some(layer), 1, node).map_err(|error| error.to_string())?;
+        // The same drawing with outlines of the mark's own, which start 300 units below the origin.
+        let mut outlined = doc.clone();
+        let node = Node::path(outlined.alloc_id(), shapes::rectangle(Rect::new(380., 150., 540., 300.)), appearance);
+        outlined.insert(Some(layer), 1, node).map_err(|error| error.to_string())?;
 
         let mut studio = Studio { margin: 50, ..Default::default() };
         studio.features.vertical_writing.enabled = true;
         studio.features.components = "\u{301}=A@0:100".into();
         studio.features.glyph_metrics.insert('A', GlyphMetrics { advance: 0, left_bearing: 80 });
         studio.vertical_writing.character = "\u{301}".into();
+        let refused = set_metrics(&mut studio, &outlined).err();
+        assert_eq!(refused.as_deref(), Some("Remove drawn outlines from the artboard that uses components.\n\u{301}"), "as an export says");
+        assert!(studio.features.vertical_writing.glyph_metrics.is_empty());
         set_metrics(&mut studio, &doc)?;
-        // The mark's drawing starts 300 units below the origin. The recipe moves A's outline up 100 units, leaving a bearing of 20.
+        // The recipe moves A's outline up 100 units, leaving a bearing of 20.
         assert_eq!(studio.features.vertical_writing.glyph_metrics[&'\u{301}'], VerticalGlyphMetrics { advance: 0, top_bearing: 20 });
         studio.vertical_writing.character = "B".into();
         assert_eq!(set_metrics(&mut studio, &doc).err().as_deref(), Some("Draw the glyph before setting vertical metrics."));
@@ -281,12 +286,14 @@ mod tests {
     #[test]
     fn the_preview_shows_vertical_lines_and_saved_settings_return_after_undo() -> Result<(), String> {
         let mut panel = turned_on();
+        // The preview of the settings before may still run, and the next one starts after it.
+        settle_preview(&mut panel);
         panel.set_text("Sample", "AA");
         panel.click("Preview vertical lines");
         panel.frame();
         settle_preview(&mut panel);
         let studio = panel.app().ui.font_studio.clone().ok_or("Create Font is closed")?;
-        assert_eq!(studio.error, "");
+        assert_eq!((studio.error.as_str(), studio.live.error.as_deref()), ("", None));
         assert!(studio.features.vertical_writing.previews());
         let preview = studio.live.shown.as_ref().ok_or("The preview is missing")?;
         let art = preview.art.fit(400., 400., 80., vectorcraft_color::Color::BLACK)?;

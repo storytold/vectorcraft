@@ -581,6 +581,32 @@ fn only_a_chosen_character_must_have_one_glyph() -> Result<(), String> {
     Ok(())
 }
 
+/// A record can give its sizes in a ZIP64 field while the archive has only the 32-bit end record.
+#[test]
+fn an_archive_counts_the_sizes_in_its_zip64_fields() -> Result<(), String> {
+    let files = font(&[("A", "0041", BOX)], &[]);
+    let expanded = files.iter().map(|(_, bytes)| bytes.len()).sum::<usize>();
+    let mut zip = archive(&files)?;
+    let size = |zip: &[u8]| Ok::<_, String>(from_archive(zip).ok_or("The archive was not recognized.")??.size);
+    assert_eq!(size(&zip)?, expanded);
+
+    // The record of the last file, a 46-byte header and the name, ends at the 22-byte end record.
+    let (name, bytes) = files.last().ok_or("Missing fixture file")?;
+    let end = zip.len() - 22;
+    let record = end - 46 - format!("Test.ufo/{name}").len();
+    let directory = zip[end + 12..end + 16].try_into().map(u32::from_le_bytes).map_err(|_| "Missing directory size")?;
+    zip[end + 12..end + 16].copy_from_slice(&(directory + 20).to_le_bytes());
+    zip[record + 20..record + 28].fill(0xFF);
+    zip[record + 30..record + 32].copy_from_slice(&20_u16.to_le_bytes());
+    // The id and length of the field, then the unpacked and the packed size of the stored file.
+    let mut field = vec![1, 0, 16, 0];
+    field.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    field.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    drop(zip.splice(end..end, field));
+    assert_eq!(size(&zip)?, expanded);
+    Ok(())
+}
+
 #[test]
 fn commands_read_archives_and_check_the_glyph_names() -> Result<(), String> {
     let data = |bytes: &[u8]| vectorcraft_format::base64_encode(bytes);
@@ -659,7 +685,10 @@ fn a_font_folder_is_read_where_it_lies_and_never_outside_it() -> Result<(), Stri
     let features = folder.file("Test.ufo/features.fea");
     std::fs::write(&features, "# source features\n").map_err(io)?;
     let known = crate::cmd::fileio::KnownFiles::new([path.as_str()]);
-    for target in [features.clone(), folder.file("Test.ufo/glyphs/../features.fea")] {
+    // Another name of a file of the source, outside the folder.
+    let linked = folder.file("linked.fea");
+    std::fs::hard_link(&features, &linked).map_err(io)?;
+    for target in [features.clone(), folder.file("Test.ufo/glyphs/../features.fea"), linked] {
         let error = session.execute("document.exportFontFeatures", &json!({"path": target})).err().ok_or("A source file was replaced")?;
         assert!(error.to_string().contains("acknowledgeLoss"), "{error}");
         assert!(known.contains(target.as_ref()), "{target}");
@@ -667,7 +696,18 @@ fn a_font_folder_is_read_where_it_lies_and_never_outside_it() -> Result<(), Stri
     assert_eq!(std::fs::read_to_string(&features).map_err(io)?, "# source features\n");
     let beside = folder.file("Test.ufo.fea");
     std::fs::write(&beside, "").map_err(io)?;
+    std::fs::hard_link(&beside, folder.file("beside.fea")).map_err(io)?;
     assert!(!known.contains(beside.as_ref()));
+    // The font folder is not listed outside the read roots: a file with several names may then be one of the source, so
+    // the export asks, but it is not known to be one.
+    let root = folder.file("");
+    let roots = crate::file_access::AutomationRoots::new(&[], &[std::path::Path::new(&root)])?;
+    crate::file_access::confine(roots.as_ref(), || {
+        let error = session.execute("document.exportFontFeatures", &json!({"path": beside})).err().ok_or("A possible source was replaced")?;
+        assert!(error.to_string().contains("acknowledgeLoss"), "{error}");
+        assert!(!known.contains(beside.as_ref()));
+        Ok::<_, String>(())
+    })?;
     session.execute("document.exportFontFeatures", &json!({"path": beside})).map_err(|error| error.to_string())?;
     std::fs::remove_file(&features).map_err(io)?;
 

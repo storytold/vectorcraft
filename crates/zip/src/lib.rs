@@ -258,11 +258,6 @@ impl<'a> Archive<'a> {
         self.directory
     }
 
-    /// The sizes the archive's files unpack to, as the archive gives them, added up.
-    pub fn unpacked_size(&self) -> u64 {
-        self.entries.iter().map(|e| e.size as u64).sum()
-    }
-
     /// The bytes by which the archive's files are larger packed than unpacked, added up.
     pub fn padding(&self) -> u64 {
         self.entries.iter().map(|e| e.packed.saturating_sub(e.size) as u64).sum()
@@ -418,7 +413,6 @@ mod limit_tests {
         assert_eq!(Archive::open(&store(&[("a", "first"), ("b", "second")]).unwrap(), 8).unwrap().padding(), 0);
         let mut zip = deflate(&[("a", &[0; 100][..]), ("b", b"second")], FIXED_TIME, || false).unwrap();
         assert_eq!(Archive::open(&zip, 8).unwrap().padding(), 0, "a file that packs smaller takes nothing off");
-        assert_eq!(Archive::open(&zip, 8).unwrap().unpacked_size(), 106);
         // The size of the last file, 24 bytes into its record: a 46-byte header and a 1-byte name.
         let at = zip.len() - 22 - 47 + 24;
         zip[at..at + 4].copy_from_slice(&2u32.to_le_bytes());

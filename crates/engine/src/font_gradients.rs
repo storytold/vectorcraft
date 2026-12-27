@@ -225,9 +225,10 @@ mod tests {
                 "stops": [{"offset": 0, "color": "#FF0000"}, {"offset": 1, "color": "#0000FF"}]
             }}),
         )?;
-        for (format, refused) in [("ttf", true), ("png", false), ("csv", false)] {
-            let result = run(&mut session, "document.exportFont", json!({"format": format, "sample": "A"}));
-            assert_eq!(result.is_err(), refused, "{format}: {:?}", result.err());
+        let error = run(&mut session, "document.exportFont", json!({"format": "ttf"})).err().ok_or("A conic SVG glyph was exported")?;
+        assert!(error.contains("SVG color glyphs need linear or radial gradients"), "{error}");
+        for format in ["png", "csv"] {
+            run(&mut session, "document.exportFont", json!({"format": format, "sample": "A"}))?;
         }
         run(&mut session, crate::font_specimen::COMMAND, json!({"sample": "A"}))?;
         Ok(())
