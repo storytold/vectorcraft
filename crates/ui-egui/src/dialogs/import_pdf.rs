@@ -427,7 +427,7 @@ impl ImportPdfDialog {
         self.held.answer(answer);
     }
 
-    /// OK: unlocks a locked file (and shows its pages when it has several), else holds the values for the pump.
+    /// Unlocks the original file or holds the values for the pump to open or place the file.
     fn ok(&mut self) {
         if self.s.locked {
             self.s.password.clone_from(&self.password_input);
@@ -455,7 +455,8 @@ impl ImportPdfDialog {
     }
 
     fn show_locked(&mut self, ui: &mut egui::Ui) -> Option<DialogResult<()>> {
-        let file_name = std::path::Path::new(&self.s.name).file_name().map_or(self.s.name.clone(), |f| f.to_string_lossy().into_owned());
+        let name = if self.s.place.is_none() { self.s.other_path().unwrap_or(&self.s.name) } else { &self.s.name };
+        let file_name = fileio::file_name(name);
         let env = Env::of(ui);
         let words = env.words::<PasswordWords>();
         let message = words.open_message.fill(&[("name", file_name.as_str())]);
@@ -657,11 +658,10 @@ struct Question {
     locked: bool,
 }
 
-/// Whether the file `opened`, of format id `format`, opens as the document it carries, not as its pages.
-/// A file carrying its VectorCraft document (a saved .ai, or a PDF saved with Preserve Editing)
-/// opens as that document, every artboard and layer: there are no pages to pick. So does a .ai
-/// or .ait with its editing data, which holds them all (#6135); a PDF with editing data still
-/// asks, as its pages are what it is.
+/// Whether the file `opened`, of format id `format`, opens as the document it carries when no pages are
+/// picked. A file carrying its VectorCraft document (a saved .ai, or a PDF saved with Preserve Editing)
+/// opens as that document, every artboard and layer. So does a .ai or .ait with its editing data, which
+/// holds them all (#6135); a PDF with editing data opens as its pages.
 fn opens_as_document(format: &str, opened: &vectorcraft_pdf::Opened) -> bool {
     opened.editing().is_some() || (format != "pdf" && opened.has_illustrator_data())
 }
@@ -942,13 +942,22 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
             };
             links = match vectorcraft_pdf::open_shared_pdf(&bytes, s.password().as_deref()) {
                 Ok(opened) => {
-                    let as_document = opens_as_document(format.id, &opened);
-                    if !as_document && let Some(range) = p["pages"].as_str() {
+                    // A range selects PDF pages even when the file carries editing data.
+                    if let Some(range) = p["pages"].as_str() {
                         parse_pages(range, opened.page_count()).map_err(|e| e.to_string())?;
                     }
-                    links && fileio::pages_can_link(path, &bytes) && !as_document
+                    let prefers_outlines = s.link_pages.is_none()
+                        && !s.text_as_picked
+                        && fileio::LoadOptions {
+                            text_as_default: Some(preferred_text_as(app)),
+                            text_as_default_for_ai: app.session.prefs.pdf_text_as_for_ai,
+                            ..Default::default()
+                        }
+                        .text_as_for(format.id, fileio::carries_copy(&opened))
+                            == TextAs::Outlines;
+                    links && !prefers_outlines && fileio::pages_can_link(path, &bytes) && !opens_as_document(format.id, &opened)
                 }
-                Err(e @ (PdfError::NeedsPassword | PdfError::WrongPassword)) => return Err(e.to_string()),
+                Err(e) if format.id == "pdf" || matches!(e, PdfError::NeedsPassword | PdfError::WrongPassword) => return Err(e.to_string()),
                 Err(_) => false,
             };
             (name, file) = (path, bytes);

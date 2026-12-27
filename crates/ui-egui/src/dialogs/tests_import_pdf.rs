@@ -578,27 +578,56 @@ fn ok_opens_the_file_its_path_was_set_to() {
 }
 
 #[test]
-fn ok_refuses_a_range_outside_the_replacement_pdf() {
-    let dir = vectorcraft_testkit::TempDir::new("import-pdf-open-path-range");
+fn ok_refuses_a_truncated_replacement_pdf() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-open-path-truncated");
     let [read, other] = ["read.pdf", "other.pdf"].map(|name| dir.join(name).to_string_lossy().into_owned());
     std::fs::write(&read, pages_to_width(200.0)).unwrap();
-    std::fs::write(&other, pdf(&[PdfPage::new(100.0, 100.0, "")], None)).unwrap();
+    let truncated = b"%PDF-1.7\n";
+    std::fs::write(&other, truncated).unwrap();
+    let error = vectorcraft_pdf::open_pdf(truncated, None).err().unwrap().to_string();
     let open = |background: bool| {
         let mut app = app_with_files();
         let documents = app.session.documents().len();
         io::open_file(&mut app, &read, background).unwrap();
-        let dialog = dialog_id(&app);
-        set(&mut app, "allPages", json!(false));
-        set(&mut app, "range", json!("2"));
+        let dialog = dialog_id(&app).unwrap();
         set(&mut app, "path", json!(other));
         let refusal = confirm(&mut app).unwrap_err();
-        assert!(refusal.contains("page 2 is out of range (1\u{2013}1)"), "{refusal}");
-        assert_eq!(dialog_id(&app), dialog);
+        assert!(refusal.contains(error.as_str()), "{refusal}");
+        assert_eq!(dialog_id(&app), Some(dialog));
         assert_eq!(app.session.documents().len(), documents);
         assert!(app.opening.pending.is_empty());
     };
     open(false);
     crate::opening::tests::with_threads(|| open(true));
+}
+
+#[test]
+fn ok_refuses_a_range_outside_the_replacement_pdf() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-open-path-range");
+    let [read, other] = ["read.pdf", "other.pdf"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    std::fs::write(&read, pages_to_width(200.0)).unwrap();
+    let saved = app().run("document.save", json!({"format": "pdf", "preserveEditing": true})).unwrap();
+    let with_editing = vectorcraft_format::base64_decode(saved["dataBase64"].as_str().unwrap()).unwrap();
+    assert!(vectorcraft_pdf::open_pdf(&with_editing, None).unwrap().editing().is_some());
+    let open = |background: bool| {
+        let mut app = app_with_files();
+        let documents = app.session.documents().len();
+        io::open_file(&mut app, &read, background).unwrap();
+        let dialog = dialog_id(&app).unwrap();
+        set(&mut app, "allPages", json!(false));
+        set(&mut app, "range", json!("2"));
+        set(&mut app, "path", json!(other));
+        let refusal = confirm(&mut app).unwrap_err();
+        assert!(refusal.contains("page 2 is out of range (1\u{2013}1)"), "{refusal}");
+        assert_eq!(dialog_id(&app), Some(dialog));
+        assert_eq!(app.session.documents().len(), documents);
+        assert!(app.opening.pending.is_empty());
+    };
+    for bytes in [pdf(&[PdfPage::new(100.0, 100.0, "")], None), with_editing] {
+        std::fs::write(&other, bytes).unwrap();
+        open(false);
+        crate::opening::tests::with_threads(|| open(true));
+    }
 }
 
 /// OK refuses a `path` it can't read, and one that still waits for its own import options: nothing opens
@@ -929,9 +958,16 @@ fn the_import_dialog_stays_where_there_is_something_to_ask() {
 
 /// `pages` pages, each showing "AB" in a font the file names without embedding it.
 fn text_pages(pages: usize) -> Vec<u8> {
+    text_pdf(pages, false, None)
+}
+
+fn text_pdf(pages: usize, editors_copy: bool, password: Option<&str>) -> Vec<u8> {
     let font = format!("/Font << /F1 {} 0 R >>", first_extra(pages));
-    let page = PdfPage { resources: font, ..PdfPage::new(100.0, 100.0, "BT /F1 20 Tf 1 0 0 1 10 40 Tm (AB) Tj ET") };
-    pdf_with(&vec![page; pages], &["<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"], None)
+    let mut page = PdfPage { resources: font, ..PdfPage::new(100.0, 100.0, "BT /F1 20 Tf 1 0 0 1 10 40 Tm (AB) Tj ET") };
+    if editors_copy {
+        page.entries = "/PieceInfo << /Illustrator << /Private << /AIPDFPrivateData1 7 /NumBlock 1 >> >> >>".into();
+    }
+    pdf_with(&vec![page; pages], &["<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"], password)
 }
 
 /// The type objects of the active document.
@@ -956,13 +992,7 @@ fn ok_keeps_text_editable_in_a_replacement_pdf_with_an_editors_copy() {
     let dir = vectorcraft_testkit::TempDir::new("import-pdf-open-path-text");
     let [read, other] = ["read.pdf", "other.pdf"].map(|name| dir.join(name).to_string_lossy().into_owned());
     std::fs::write(&read, text_pages(2)).unwrap();
-    let page = PdfPage {
-        resources: format!("/Font << /F1 {} 0 R >>", first_extra(2)),
-        entries: "/PieceInfo << /Illustrator << /Private << /AIPDFPrivateData1 7 /NumBlock 1 >> >> >>".into(),
-        ..PdfPage::new(100.0, 100.0, "BT /F1 20 Tf 1 0 0 1 10 40 Tm (AB) Tj ET")
-    };
-    let font = ["<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"];
-    std::fs::write(&other, pdf_with(&[page.clone(), page], &font, None)).unwrap();
+    std::fs::write(&other, text_pdf(2, true, None)).unwrap();
     let open = |background: bool| {
         let mut app = app_with_files();
         set_pdf_text(&mut app, "outlines");
@@ -976,6 +1006,38 @@ fn ok_keeps_text_editable_in_a_replacement_pdf_with_an_editors_copy() {
     };
     open(false);
     crate::opening::tests::with_threads(|| open(true));
+}
+
+#[test]
+fn ok_uses_the_text_preference_for_a_plain_replacement_pdf() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-open-path-outlines");
+    let [read, other] = ["read.pdf", "other.pdf"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    std::fs::write(&read, text_pdf(2, true, None)).unwrap();
+    std::fs::write(&other, text_pages(2)).unwrap();
+    let open = |background: bool, check_links: bool| {
+        let mut app = app_with_files();
+        set_pdf_text(&mut app, "outlines");
+        io::open_file(&mut app, &read, background).unwrap();
+        assert_eq!(field(&app, "textAs"), "text");
+        assert_eq!(field(&app, "linksOn"), true);
+        if check_links {
+            set(&mut app, "linkPages", json!(true));
+        }
+        set(&mut app, "path", json!(other));
+        confirm(&mut app).unwrap();
+        crate::opening::tests::open_ready(&mut app);
+        opened(&mut app);
+        assert_eq!(app.session.documents().len(), 2);
+        assert_eq!(type_objects(&app), 0);
+        assert_eq!(link_statuses(&mut app).is_empty(), !check_links);
+        if !check_links {
+            assert!(vectorcraft_pdf::holds_outlines(&app.session.active().unwrap().doc));
+        }
+    };
+    for check_links in [false, true] {
+        open(false, check_links);
+        crate::opening::tests::with_threads(|| open(true, check_links));
+    }
 }
 
 /// The Text choice starts from the Import PDF Text As preference (Editable by default), Outlines opens the
@@ -1394,13 +1456,7 @@ fn an_empty_password_keeps_a_place_linked() {
 fn a_pdf_with_an_editors_copy_of_its_art_does_not_take_the_pdf_text_preference() {
     let mut app = app();
     set_pdf_text(&mut app, "outlines");
-    let mut page = PdfPage {
-        resources: format!("/Font << /F1 {} 0 R >>", first_extra(2)),
-        ..PdfPage::new(100.0, 100.0, "BT /F1 20 Tf 1 0 0 1 10 40 Tm (AB) Tj ET")
-    };
-    page.entries = "/PieceInfo << /Illustrator << /Private << /AIPDFPrivateData1 7 /NumBlock 1 >> >> >>".into();
-    let font = ["<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"];
-    let two = pdf_with(&[page.clone(), page.clone()], &font, None);
+    let two = text_pdf(2, true, None);
     // In the dialog it starts from Editable; OK opens its text as type and leaves the preference.
     assert!(import_pdf::offer(&mut app, "two.pdf", &two, None, None));
     assert_eq!((field(&app, "textAs"), field(&app, "__pdf")), (json!("text"), json!(false)));
@@ -1409,11 +1465,11 @@ fn a_pdf_with_an_editors_copy_of_its_art_does_not_take_the_pdf_text_preference()
     assert_eq!(type_objects(&app), 2, "its text as type");
     assert_eq!(app.session.prefs.pdf_text_as, "outlines", "the preference stays");
     // Placed without the dialog, the preference does not apply either.
-    let one = pdf_with(std::slice::from_ref(&page), &font, None);
+    let one = text_pdf(1, true, None);
     crate::place::run(&mut app, &json!({"name": "one.pdf", "dataBase64": vectorcraft_format::base64_encode(&one)})).unwrap();
     assert_eq!(type_objects(&app), 3, "placed with its text as type");
     // Encrypted, the copy is found once the file is unlocked: the choice goes back to Editable.
-    let locked = pdf_with(&[page.clone(), page], &font, Some("pw"));
+    let locked = text_pdf(2, true, Some("pw"));
     assert!(import_pdf::offer(&mut app, "two.pdf", &locked, None, None));
     assert_eq!(field(&app, "textAs"), "outlines", "locked: not known yet");
     set(&mut app, "password", json!("pw"));
