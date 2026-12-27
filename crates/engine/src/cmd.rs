@@ -122,6 +122,7 @@ pub(crate) mod select;
 pub(crate) mod shaper;
 pub mod shortcutset;
 pub(crate) mod slices;
+pub(crate) mod smooth;
 pub mod spelling;
 mod stroke;
 mod style;

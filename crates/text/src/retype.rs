@@ -81,7 +81,7 @@ pub const NEAR_WORK: u64 = 2_000_000_000;
 pub const NEAR_SHAPE_WORK: u64 = 50_000_000;
 /// Outlines one shape is near matched against, at most: those closest to it in proportion, each
 /// with every glyph drawn as it is.
-const NEAR_FITS: usize = 256;
+pub const NEAR_FITS: usize = 256;
 /// Outlines with one [`outline_hash`] that near matching compares a glyph's outline with, at most:
 /// past them, a glyph whose outline hashes alike is an outline of its own.
 const MAX_HASH_CLASHES: usize = 4;

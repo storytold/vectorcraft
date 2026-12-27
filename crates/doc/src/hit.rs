@@ -4869,8 +4869,8 @@ fn hit_type_or_placed_document(n: &Node, p: Point, opt: HitOptions, symbols: &Sy
     }
     match &n.kind {
         NodeKind::Text(t) if matches!(t.kind, crate::TextKind::Point) => within_point_type(n, t, p, opt.tol).then_some(HitKind::Bounds),
-        NodeKind::Text(t) if !opt.area_type_interior => {
-            if in_area_type_art(n, t, p, opt.tol).unwrap_or(true)
+        NodeKind::Text(t) => {
+            if in_area_type_art(n, t, p, opt).unwrap_or(true)
                 || on_letter_spike(n, t, p, opt, symbols)
                 || opt.hides_below && on_letters(n, t, p, opt.tol)
             {
@@ -5098,24 +5098,25 @@ fn within_point_type(n: &Node, t: &crate::TextObject, p: Point, tol: f64) -> boo
     corners.into_iter().zip(corners.into_iter().cycle().skip(1)).any(|(a, b)| Line::new(a, b).nearest(p, 1e-9).distance_sq <= tol * tol)
 }
 
-/// Is `p` on area type `t` (in `n`) where it is drawn: within `tol` of its frame's edge or inside
+/// Is `p` on area type `t` (in `n`) where it is drawn: within tolerance of its frame's edge or inside
 /// its laid-out lines ([`crate::TextObject::cached_bounds`], with the characters' strokes)? The
-/// rest of the frame is empty and takes no clicks (#7274). `None` when that is not known: other
-/// type, type in perspective, or area type not laid out yet, which are hit within their bounds.
-fn in_area_type_art(n: &Node, t: &crate::TextObject, p: Point, tol: f64) -> Option<bool> {
+/// Type tool also takes clicks inside the transformed frame. `None` leaves picking to the bounds
+/// for other type, perspective type, or unset layout when the Type tool is not picking the frame.
+fn in_area_type_art(n: &Node, t: &crate::TextObject, p: Point, opt: HitOptions) -> Option<bool> {
     let crate::TextKind::Area { frame } = &t.kind else { return None };
     if n.projection().is_some() {
         return None;
     }
-    if stroke_contains(&frame.transformed(t.xf).to_bezpath(), 0.0, tol, p) {
+    let frame = frame.transformed(t.xf).to_bezpath();
+    if opt.area_type_interior && fill_contains(&frame, FillRule::NonZero, p) || stroke_contains(&frame, 0.0, opt.tol, p) {
         return Some(true);
     }
-    let lines = t.cached_bounds?;
+    let Some(lines) = t.cached_bounds else { return opt.area_type_interior.then_some(false) };
     // No lines (empty type): only the frame's edge.
     if lines.width() <= 0.0 && lines.height() <= 0.0 {
         return Some(false);
     }
-    Some(in_type_box(t, stroked_type_box(t, lines), p, tol) || !ArtOnly::on() && on_letters(n, t, p, tol))
+    Some(in_type_box(t, stroked_type_box(t, lines), p, opt.tol) || !ArtOnly::on() && on_letters(n, t, p, opt.tol))
 }
 
 /// Box `b` in the text space of `t`, grown by the widest of the characters' strokes. Its corners
