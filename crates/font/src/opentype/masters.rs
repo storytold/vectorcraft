@@ -580,6 +580,11 @@ mod tests {
         Ok((face.glyph_bounding_box(id).ok_or("Missing bounds")?.x_max, face.glyph_hor_advance(id).ok_or("Missing advance")?))
     }
 
+    /// The advance of A alone: `ttf_parser` reads no CFF2 outline from a font whose masters all have the same shape.
+    fn advance(face: &ttf_parser::Face<'_>) -> Option<u16> {
+        face.glyph_hor_advance(face.glyph_index('A')?)
+    }
+
     #[test]
     fn each_master_is_drawn_at_its_weight_and_optical_size() -> TestResult {
         let features = features();
@@ -819,7 +824,7 @@ mod tests {
             let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
             set(&mut face, b"wght", 900.)?;
             set(&mut face, b"opsz", 72.)?;
-            assert_eq!(extent(&face)?.1, 2, "{format}");
+            assert_eq!(advance(&face), Some(2), "{format}");
         }
         Ok(())
     }
@@ -836,7 +841,7 @@ mod tests {
             let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
             set(&mut face, b"wght", 650.)?;
             set(&mut face, b"opsz", 72.)?;
-            assert_eq!(extent(&face)?.1, 600, "{format}");
+            assert_eq!(advance(&face), Some(600), "{format}");
         }
         Ok(())
     }
@@ -852,6 +857,49 @@ mod tests {
             let error = export(&letters, "Optical Proof", "", format).expect_err("the advance would be 0");
             assert!(error.contains("leave this glyph no advance there."), "{format}: {error}");
         }
+        Ok(())
+    }
+
+    /// The heavy master reaches the drawing for weight 650 at half its strength, so its change ends in half a unit there.
+    #[test]
+    fn a_drawing_for_a_weight_and_a_size_keeps_its_advance_at_the_narrow_end() -> TestResult {
+        let rect = |advance| (Rect::new(20., 0., 300., 650.).to_path(0.1), advance);
+        for [regular, heavy] in [[601, 602], [600, 605], [1, 4]] {
+            let mut letters = Letters::from([('A', rect(regular)), ('B', rect(heavy)), ('C', rect(regular)), ('D', rect(1))]);
+            let location_masters = vec![master(400, 72, "A=C"), master(650, 72, "A=D")];
+            for slant_axis in [false, true] {
+                let location_masters = location_masters.clone();
+                Features { weight_masters: "A=B".into(), location_masters, width_axis: true, slant_axis, ..Default::default() }
+                    .apply(&mut letters)?;
+                for format in ["ttf", "otf"] {
+                    let bytes = export(&letters, "Optical Proof", "", format)?;
+                    let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+                    set(&mut face, b"wght", 650.)?;
+                    set(&mut face, b"opsz", 72.)?;
+                    for width in [100., 75.] {
+                        set(&mut face, b"wdth", width)?;
+                        assert_eq!(advance(&face), Some(1), "{format} {regular} to {heavy}, width {width}, slant {slant_axis}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_drawing_for_a_size_keeps_its_outline_where_width_and_slant_meet() -> TestResult {
+        let rect = |right, top| (Rect::new(20., 0., right, top).to_path(0.1), 400);
+        let mut letters = Letters::from([('A', rect(301., 650.)), ('B', rect(302., 652.)), ('C', rect(301., 650.))]);
+        let location_masters = vec![master(400, 72, "A=C"), master(525, 72, "A=C")];
+        Features { weight_masters: "A=B".into(), location_masters, width_axis: true, slant_axis: true, ..Default::default() }.apply(&mut letters)?;
+        let bytes = export(&letters, "Optical Proof", "", "ttf")?;
+        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+        let id = face.glyph_index('A').ok_or("Missing A")?;
+        for (tag, value) in [(b"wght", 525.), (b"opsz", 72.), (b"wdth", 75.), (b"slnt", -12.)] {
+            set(&mut face, tag, value)?;
+        }
+        // Width and slant move the top-right corner at (301, 650) to 301 - 75 + 138.
+        assert_eq!(face.glyph_bounding_box(id).map(|bounds| bounds.x_max), Some(364));
         Ok(())
     }
 
