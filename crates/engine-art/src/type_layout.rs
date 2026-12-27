@@ -1,10 +1,11 @@
 //! The layout caches of edited type: Auto Size, Dynamic Text's Block, and the bounds and baselines that
 //! the document keeps for each text object.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use craft_geom::{Affine, PathData};
-use vectorcraft_doc::TextObject;
+use vectorcraft_doc::{Document, TextObject};
 
 mod block;
 pub use block::{SIZES as BLOCK_SIZES, fit_metrics as block_fit_metrics, needed_room};
@@ -14,6 +15,17 @@ pub use block::{SIZES as BLOCK_SIZES, fit_metrics as block_fit_metrics, needed_r
 #[doc(hidden)]
 pub mod testing {
     pub use super::block::{BLOCK_PASSES, SIZES, size_at};
+}
+
+/// The runs of type `t` of `d` that its layout draws: those with a glyph outline (list markers and ruby
+/// included) or an underline or strikethrough bar, laid out as the renderer lays it out.
+pub fn drawn_runs(d: &Document, t: &TextObject) -> BTreeSet<usize> {
+    let db = vectorcraft_text::FontDb::global();
+    let resolved = d.inline_resolved(t);
+    let lay = vectorcraft_text::layout(db, &resolved);
+    let mut painted: BTreeSet<usize> = lay.glyphs.iter().chain(&lay.ruby).filter(|g| !g.outline.elements().is_empty()).map(|g| g.run).collect();
+    painted.extend(vectorcraft_text::decorations(&lay, db, &resolved).into_iter().map(|(run, _)| run));
+    painted
 }
 
 /// Recompute the layout caches (bounds and baselines) after a text edit. Every engine text edit ends here (typing

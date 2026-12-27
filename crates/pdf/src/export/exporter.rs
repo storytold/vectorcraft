@@ -3,7 +3,7 @@ use craft_geom::Point;
 use super::entry::RgbInCmyk;
 use super::{
     Affine, Arc, BTreeSet, BezPath, BlendMode, Color, Compatibility, Document, Exporter, Fill, FillRule, HashMap, HashSet, NameLimit, Node,
-    NormalizedF32, Path, PathBuilder, PathEl, Rect, Shape, ShortenedNames, Standard, Surface, cmyk, krilla, luma, rgb,
+    NormalizedF32, Path, PathBuilder, PathEl, Rect, Shape, ShortenedNames, Standard, Surface, SymbolBoxes, cmyk, krilla, luma, rgb,
 };
 
 pub(super) use crate::surface::xf;
@@ -52,13 +52,19 @@ pub(super) const UNWRITABLE_IMAGE: &str = "an image couldn't be written and is m
 pub(super) const UNWRITABLE_MASK_ART: &str =
     "art in an opacity mask is too large or too far away to write, and the object with that mask is missing from the picture";
 
+/// The art boxes of the symbols of `doc`, with the room that the brush art in them takes.
+pub(super) fn art_boxes(doc: &Document) -> SymbolBoxes<'_> {
+    doc.symbol_boxes().quick().with_brush_art(vectorcraft_brush::instance_reach).with_brush_check(vectorcraft_brush::is_brush)
+}
+
 impl<'a> Exporter<'a> {
     /// An exporter of `doc` writing images as `set` says; layers whose Print option is off are
     /// left out.
     pub(crate) fn new(doc: &'a Document, set: &'a crate::PdfSettings) -> Self {
         Self {
             doc,
-            symbols: doc.symbol_boxes().quick().with_brush_art(vectorcraft_brush::instance_reach).with_brush_check(vectorcraft_brush::is_brush),
+            symbols: art_boxes(doc),
+            links_from: None,
             warnings: vec![],
             has_spot_plate: Default::default(),
             images: HashMap::new(),

@@ -600,10 +600,12 @@ fn carry_look(from: &Node, mut to: Node) -> Node {
     to
 }
 
-/// `art`, what an envelope bends in place of `from`, with the look of `from` ([`carry_look`]), marked
-/// when `from` is type ([`mark_bent_type`]), but not in a clipping path, which clips by flat outlines.
+/// `art`, what an envelope bends in place of `from`, with the look of `from` ([`carry_look`]) and its
+/// attributes ([`Node::stand_in_for`]), marked when `from` is type ([`mark_bent_type`]), but not in a
+/// clipping path, which clips by flat outlines.
 fn art_to_bend(from: &Node, art: Node, clipping: bool) -> Node {
-    let art = carry_look(from, art);
+    let mut art = carry_look(from, art);
+    art.stand_in_for(from);
     if matches!(from.kind, NodeKind::Text(_)) && !clipping { mark_bent_type(from, art) } else { art }
 }
 
@@ -676,9 +678,9 @@ fn combine_item_faces(n: &mut Node, effects: &[crate::Effect]) {
 }
 
 /// The plain art of `n`, a live object or placed document that an envelope bends
-/// ([`expanded_group_hooks`]), with `n`'s own effects that go on its pieces
-/// ([`Node::add_effects_on_pieces`]), which apply as those of type and symbol instances do
-/// ([`carry_look`]). They follow the distortion effects that a Repeater's group keeps from its
+/// ([`expanded_group_hooks`]), with `n`'s attributes ([`Node::stand_in_for`]) and `n`'s own effects
+/// that go on its pieces ([`Node::add_effects_on_pieces`]), which apply as those of type and symbol
+/// instances do ([`carry_look`]). They follow the distortion effects that a Repeater's group keeps from its
 /// boundary. The crossed box that Outline mode shows for a placed document draws flat, so its 3D
 /// effects are left out there ([`crate::placed_document::Crossed`]). In a clipping path they reshape
 /// the region it clips to, and the frame that a placed document clips by has them already.
@@ -691,6 +693,7 @@ fn expanded_member(n: &Node, hooks: Hooks) -> Node {
             group.appearance.effects.retain(|e| !e.id.starts_with("threeD."));
         }
     }
+    group.stand_in_for(n);
     group
 }
 
@@ -940,6 +943,9 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         });
         if let Some(mut o) = bake(flat.as_ref().unwrap_or(n)) {
             o.appearance.effects.append(&mut after);
+            if is_live(n) {
+                o.stand_in_for(n);
+            }
             // The pieces of a path have copies of its own mask. The masks in a solid drawn on the plane
             // are on it already.
             let (plane, member_mask_plane, shown) = if flat.is_some() { (None, None, None) } else { (d.plane, d.mask_plane, d.shown) };
@@ -2079,7 +2085,8 @@ pub fn expand_deep(n: &Node, outline: Outliner) -> Node {
 /// [`Hooks::live_member`] gives as the art they draw with them, or [`Hooks::clip_region`] as the
 /// region they clip to. When `n` itself [`draws_as_one_element`], its group has Knockout Group Off
 /// whatever its own setting, so its parts do not knock each other out in a knockout group either.
-/// The art of a member of a compound shape keeps the member's shape mode.
+/// The art of a live object inside `n` has its attributes and its mode in a compound shape
+/// ([`Node::stand_in_for`]); those of `n` itself are left to the caller.
 pub fn expand_deep_hooks(n: &Node, hooks: Hooks) -> Node {
     expand_deep_drawing(n, hooks, false, true)
 }
@@ -2165,7 +2172,7 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool, enclosing: bo
                     let _entered = hooks.enter_member.and_then(|enter| enter(c));
                     expand_deep_drawing(c, hooks, keep_mounted, knocks_out)
                 });
-                art.take_shape_mode(c);
+                art.stand_in_for(c);
                 *c = Arc::new(art);
             }
         }

@@ -11,8 +11,10 @@ use super::{
 use crate::cmd::textwrap_results::{warn_dropped, with_dropped};
 use crate::cmd::{edit::roots_in_paint_order, textwrap::WrapRefreshBudget};
 use vectorcraft_doc::{VariantBases, VariantLookup};
-pub(crate) use vectorcraft_flatten::symbols::{InstanceClip, MAX_EXPAND_NODES, sampled_instance_stays_linked, set_natural_size, stored_natural_size};
-use vectorcraft_flatten::symbols::{expand_in_place, expanded_bound, expanded_instance, needs_live_instance, take_instance_wrap};
+pub(crate) use vectorcraft_flatten::symbols::{
+    InstanceClip, MAX_EXPAND_NODES, sampled_instance_stays_linked, sampling_makes_art, set_natural_size, stored_natural_size,
+};
+use vectorcraft_flatten::symbols::{expand_in_place, expanded_bound, expanded_instance, take_instance_wrap};
 
 // ---------- symbols ----------
 
@@ -684,12 +686,6 @@ fn break_links_within(d: &mut Document, ids: &[NodeId], left: &mut u64, cmd: &st
     Ok(out)
 }
 
-/// Does expanding a Repeat make art of the copies of symbol instance `n`? Those whose paints are
-/// sampled become art; `recolored` says that the Repeat samples them.
-pub(crate) fn sampling_makes_art(n: &Node, recolored: bool) -> bool {
-    matches!(n.kind, NodeKind::SymbolInstance { .. }) && (recolored || n.extras().repeater_color.is_some()) && !needs_live_instance(n)
-}
-
 /// Object › Expand: the symbol instances under `roots` of `d` ([`expandable_instances`]) replaced
 /// by their art, as Break Link places it, each keeping the instance's id and place. The instances
 /// that art holds stay instances. A hidden or locked instance's art stays hidden or locked. When
@@ -698,7 +694,7 @@ pub(crate) fn sampling_makes_art(n: &Node, recolored: bool) -> bool {
 pub(crate) fn expand_instances_under(d: &mut Document, roots: &[NodeId], kept: &std::collections::HashSet<NodeId>) -> Result<bool> {
     let mut ids = expandable_instances(d, roots);
     ids.retain(|id| !kept.contains(id));
-    if !expansion_fits(ids.iter().filter_map(|id| d.node(*id)).map(|n| expanded_bound(d, n))) {
+    if !instances_fit(d, &ids) {
         return Ok(false);
     }
     let mut any = false;
@@ -706,6 +702,11 @@ pub(crate) fn expand_instances_under(d: &mut Document, roots: &[NodeId], kept: &
         any |= expand_in_place(d, id)?;
     }
     Ok(any)
+}
+
+/// Whether the symbol instances `ids` of `d` together make at most [`MAX_EXPAND_NODES`] objects.
+pub(crate) fn instances_fit<'a>(d: &Document, ids: impl IntoIterator<Item = &'a NodeId>) -> bool {
+    expansion_fits(ids.into_iter().filter_map(|id| d.node(*id)).map(|n| expanded_bound(d, n)))
 }
 
 /// The symbol instances under `roots` of `d` that Object › Expand turns into their art: those

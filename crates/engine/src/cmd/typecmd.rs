@@ -16,7 +16,7 @@ use vectorcraft_doc::{
 use super::edit::selected_roots;
 use super::flatten::Clips;
 use super::oncanvas::{holding, on_canvas, stored_offset};
-use super::pathops::{length_given, number_given, shape_node, with_trim_param};
+use super::pathops::{drop_copied_attributes, length_given, number_given, shape_node, stand_in_once, with_trim_param};
 use super::textwrap_results::{note_dropped, warn_dropped, with_dropped};
 use super::typemenu::{has_selected_text, has_selected_text_kind};
 use super::{
@@ -1242,6 +1242,16 @@ fn outline_children(d: &mut Document, n: &Node, t: &TextObject, lay: &vectorcraf
     children
 }
 
+/// Give `piece`, a part of `text` as it is separated, the attributes of `text` when it is `owner`, and
+/// take them off it when it is not.
+fn give_attributes_to_owner(piece: &mut Node, text: &Node, owner: NodeId) {
+    if piece.id == owner {
+        stand_in_once(piece, text);
+    } else {
+        drop_copied_attributes(piece, text);
+    }
+}
+
 /// Outline `texts`, type among the selected `roots` and what they hold ([`outline_in_one_step`]). The
 /// reply warns once when an outline is too large for the text wrap options of its type.
 fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) -> Result<Value> {
@@ -1314,12 +1324,17 @@ fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) 
                 // Type goes on clipping with its wrap options, which its outlines take below.
                 let clips_as_type = d.node(parts.id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)));
                 note_dropped(parts.wrap_dropped && !clips_as_type);
+                // One piece has the type's attributes: its characters' fills, before their strokes, or
+                // the clipping region when nothing paints.
+                let characters = parts.painted.iter().find(|p| matches!(p.kind, NodeKind::Text(_)));
+                let owner = characters.or(parts.painted.last()).map_or(parts.id, |p| p.id);
                 for id in parts.painted.iter().map(|p| p.id).chain([parts.id]).rev() {
                     if selected.contains(&tid) {
                         selected.insert(id);
                     }
                     pieces.insert(id);
                     let piece = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
+                    give_attributes_to_owner(piece, &n, owner);
                     if matches!(piece.kind, NodeKind::Text(_)) {
                         queue.push_front((id, seed, if id == parts.id { runs.take() } else { None }));
                     } else {
@@ -1367,6 +1382,7 @@ fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) 
                     (empty.name, empty.visible, empty.locked) = (n.name.clone(), n.visible, n.locked);
                     empty.appearance.effects = n.appearance.effects.clone();
                     note_dropped(empty.take_text_wrap(&n));
+                    empty.stand_in_for(&n);
                     d.insert(par, idx, empty)?;
                     out.push(tid);
                     if selected.contains(&tid) {
@@ -1392,6 +1408,7 @@ fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) 
             };
             (g.visible, g.locked) = (n.visible, n.locked);
             note_dropped(g.take_text_wrap(&n));
+            g.stand_in_for(&n);
             if !clipping && pieces.contains(&tid) {
                 g.id = tid;
             }

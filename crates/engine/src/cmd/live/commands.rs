@@ -65,7 +65,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand",
             ["Object", "Blend"],
             None,
-            "{} replace the selected blends by groups of their keys and steps, each keeping the blend's id, name, transparency (knockout and isolation included, except that Knockout Group is off with a visible 3D effect), opacity mask and appearance; a step of one subpath is a plain path, also between compound paths → {ids}",
+            "{} replace the selected blends by groups of their keys and steps, each keeping the blend's id, name, transparency (knockout and isolation included, except that Knockout Group is off with a visible 3D effect), opacity mask and effects (a visible Pathfinder effect only where a 3D effect builds faces from it), but not its own fills and strokes, which the canvas does not draw, unless an effect such as Outline Stroke reads them to shape the faces of a 3D effect; a step of one subpath is a plain path, also between compound paths → {ids}",
             has_blend,
             blend_expand
         ),

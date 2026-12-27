@@ -251,6 +251,10 @@
 //! - `paired-search`: a loop that searches the rest of a text twice on each pass and uses the nearer
 //!   result ([`paired_search`]).
 //!
+//! One reads code that ships for a wrong answer:
+//! - `refused-boolean`: the area of a boolean operation that gives an empty path when it refuses its
+//!   input, so shapes too complex to combine count as shapes that do not overlap ([`refused_boolean`]).
+//!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
 //! or a test function.
@@ -324,6 +328,7 @@ mod parallel;
 mod path_word;
 mod private_guides;
 mod reach;
+mod refused_boolean;
 mod render_origin;
 mod section_name;
 mod session_fonts;
@@ -463,6 +468,7 @@ pub enum Rule {
     SilentCut,
     NameScanInLoop,
     PairedSearch,
+    RefusedBoolean,
 }
 
 impl Rule {
@@ -540,6 +546,7 @@ impl Rule {
         Rule::SilentCut,
         Rule::NameScanInLoop,
         Rule::PairedSearch,
+        Rule::RefusedBoolean,
     ];
 
     pub fn id(self) -> &'static str {
@@ -617,6 +624,7 @@ impl Rule {
             Rule::SilentCut => "silent-cut",
             Rule::NameScanInLoop => "name-scan-in-loop",
             Rule::PairedSearch => "paired-search",
+            Rule::RefusedBoolean => "refused-boolean",
         }
     }
 
@@ -795,6 +803,9 @@ impl Rule {
             Rule::PairedSearch => {
                 "search once for whichever comes first, with `rest.find(['{', ';'])` or a helper like `find_any` in crates/svg/src/import/scan.rs: a text that holds one of them many times makes each pass read all of the rest for the other"
             }
+            Rule::RefusedBoolean => {
+                "use `try_boolean` (`try_boolean_n`) and `try_area`, and decide what their error means: a command that changes art stops with it, and a check that must not lose art takes the shapes to overlap"
+            }
         }
     }
 
@@ -887,9 +898,10 @@ fn route_gate_changed(
 
 /// Whether `hit` is a slow loop, which also counts on an unchanged line when the lint did not report it
 /// at the base: only test builds had the loop, in a module file or in an inline module, or an allow
-/// comment left it out.
+/// comment left it out. The same holds for the hits of `refused-boolean`, which reads the code that
+/// ships too.
 fn is_slow(hit: &Hit) -> bool {
-    matches!(hit.rule, Rule::NameScanInLoop | Rule::PairedSearch)
+    matches!(hit.rule, Rule::NameScanInLoop | Rule::PairedSearch | Rule::RefusedBoolean)
 }
 
 /// The line of a hit at the base: the file there, and the first and last line that hold its code.
@@ -3504,6 +3516,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(silent_cut::hits(&file, inherited_cfgs));
     hits.extend(name_scan::hits(&file, inherited_cfgs));
     hits.extend(paired_search::hits(&file, inherited_cfgs));
+    hits.extend(refused_boolean::hits(&file, inherited_cfgs));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
@@ -22387,6 +22400,9 @@ mod tests {
         let allowed = src.replace("    while", "    // test-lint: allow paired-search a line has at most 80 characters\n    while");
         assert_ne!(src, allowed);
         assert_eq!(counted(src, "mod child;\n", Some(&allowed)), [2], "the change takes the allow comment away");
+        let refused = "fn reaches(a: &PathData, b: &PathData) -> bool {\n    area(&boolean(a, RULE, b, RULE, Intersect), RULE) > 0.0\n}\n";
+        assert_eq!(counted(refused, "#[cfg(test)]\nmod child;\n", Some(refused)), [2], "the area of a refused boolean");
+        assert_eq!(counted(refused, "mod child;\n", Some(refused)), Vec::<usize>::new());
     }
 
     #[test]

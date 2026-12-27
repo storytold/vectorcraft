@@ -61,8 +61,9 @@ use symbolism::symbol_set_density;
 pub(super) use symbols::delete_unused_symbols;
 use symbols::selected_instances;
 pub(crate) use symbols::{
-    DEFAULT_SPRAY_DENSITY, InstanceClip, Placement, SYMBOL_SET, expand_instances_under, expandable_instances, instance_in_place, natural_size,
-    normalize, place_xf, sampled_instance_stays_linked, sampling_makes_art, set_natural_size, set_symbol, store_symbol, unreferenced_symbol_name,
+    DEFAULT_SPRAY_DENSITY, InstanceClip, Placement, SYMBOL_SET, expand_instances_under, expandable_instances, instance_in_place, instances_fit,
+    natural_size, normalize, place_xf, sampled_instance_stays_linked, sampling_makes_art, set_natural_size, set_symbol, store_symbol,
+    unreferenced_symbol_name,
 };
 use symbols::{
     symbol_adjust, symbol_break_link, symbol_delete, symbol_duplicate, symbol_duplicate_linked, symbol_instance_reset_transform, symbol_list,

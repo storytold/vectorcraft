@@ -322,6 +322,25 @@ impl Node {
         matches!(&self.kind, NodeKind::Path { live: Some(l), .. } if !matches!(**l, LiveShape::Line { .. } | LiveShape::Path { .. }))
     }
 
+    /// Give this object, the art that takes the place of the live object or symbol instance `from`,
+    /// what belongs to `from` as an object: its mode in a compound shape, its attributes (its URL,
+    /// SVG id, classes, data and events among them) and its slice options for art that takes its place
+    /// ([`Self::slice_for_art`]). Attributes and slice options that the art already has stay, and a
+    /// group without members takes none.
+    pub fn stand_in_for(&mut self, from: &Node) {
+        let mode = from.extras().shape_mode;
+        if self.extras().shape_mode != mode {
+            self.extras_mut().shape_mode = mode;
+        }
+        let empty = self.children().is_some_and(|c| c.is_empty());
+        if from.extras().attrs.is_some() && self.extras().attrs.is_none() && !empty {
+            self.extras_mut().attrs = from.extras().attrs.clone();
+        }
+        if from.extras().slice.is_some() && self.extras().slice.is_none() && !empty {
+            self.extras_mut().slice = from.slice_for_art();
+        }
+    }
+
     /// Change this object's attributes with `f`; all-default attributes are dropped.
     pub fn edit_attrs<R>(&mut self, f: impl FnOnce(&mut ObjectAttributes) -> R) -> R {
         let mut a = self.extras_mut().attrs.take().unwrap_or_default();

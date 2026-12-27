@@ -82,6 +82,9 @@ pub struct LoadOptions {
     /// The path of the file being read, when available. DXF and DWG use its folder to find external
     /// references. SVG uses the path to recognize links to its own file.
     pub path: Option<String>,
+    /// Keeps the external references that a DXF or DWG drawing's read finds, for a later read with the
+    /// same value.
+    pub xrefs: Option<super::dxfimport::KeptXrefs>,
 }
 
 impl Default for LoadOptions {
@@ -110,6 +113,7 @@ impl Default for LoadOptions {
             link_pages: false,
             load_document_fonts: false,
             path: None,
+            xrefs: None,
         }
     }
 }
@@ -229,6 +233,7 @@ impl LoadOptions {
             link_pages,
             load_document_fonts,
             path: None,
+            xrefs: None,
         })
     }
 

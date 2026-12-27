@@ -8,7 +8,7 @@ use craft_geom::{FillRule, PathData};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::appearance::{AppearanceItem, StrokeLayer};
 use vectorcraft_doc::placed_document::BrushOwners;
-use vectorcraft_doc::{Appearance, Document, Effect, Knockout, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Appearance, Document, Effect, Knockout, Node, NodeId, NodeKind, ObjectAttributes, ShapeMode};
 pub use vectorcraft_engine_art::outlines::{node_path, text_outline};
 use vectorcraft_engine_art::plain_shape;
 use vectorcraft_engine_base::{EngineError, Result};
@@ -403,9 +403,11 @@ fn outlined_image(d: &mut Document, brushes: &[vectorcraft_brush::Brush], image:
 }
 
 /// The art the canvas draws for path `source`, which its effects make into separate objects
-/// ([`reshape`](vectorcraft_render::effects::reshape)), with new ids and its strokes outlined.
+/// ([`reshape`](vectorcraft_render::effects::reshape)), with new ids, its strokes outlined, and the
+/// attributes, slice options and compound shape mode of `source` once ([`stand_in_once`]).
 fn outline_reshaped(d: &mut Document, brushes: &[vectorcraft_brush::Brush], source: &Node) -> Result<Option<Node>> {
     let Some(mut art) = vectorcraft_render::effects::reshape(Some(&*d), source, None) else { return Ok(None) };
+    stand_in_once(&mut art, source);
     outline_member_strokes(d, brushes, &mut art)?;
     Ok(Some(d.reid(&art)))
 }
@@ -436,6 +438,11 @@ fn outline_beside_images(
     (others.opacity, others.blend, others.isolate) = (1.0, BlendMode::Normal, false);
     (others.knockout, others.knockout_shape) = (Knockout::default(), false);
     others.extras_mut().mask = None;
+    // [`assemble`] gives them to the art that these parts are in.
+    drop_copied_attributes(&mut others, source);
+    if others.extras().shape_mode != ShapeMode::Add {
+        others.extras_mut().shape_mode = ShapeMode::Add;
+    }
     let drawn: Vec<usize> = items.iter().enumerate().filter(|(_, i)| draws(i)).map(|(at, _)| at).collect();
     let mut parts = vec![];
     let kind = |at: usize| (images.contains(&at), image_at(strokes, at).is_some());
@@ -489,6 +496,73 @@ pub fn try_outline_strokes_with_retry(d: &mut Document, brushes: &[vectorcraft_b
     }
 }
 
+/// Give `art`, evaluated from path `l`, the attributes and slice options of `l` and its mode in a
+/// compound shape once ([`Node::stand_in_for`]). The parts of `art` are copies of `l`: they lose what
+/// they have from it ([`drop_copies`]).
+pub fn stand_in_once(art: &mut Node, l: &Node) {
+    // An HTML Text slice stays on art that is still type.
+    let slice = if art.extras().slice.is_some() { art.extras_mut().slice.take() } else { None };
+    drop_copies(art, l);
+    if slice.is_some() {
+        art.extras_mut().slice = slice;
+    }
+    take_place(art, l);
+}
+
+/// Take the attributes, slice options and mode in a compound shape that `art` and the objects in it
+/// have from `l` off them ([`drop_copied_attributes`]). A compound shape in `art` keeps the modes of
+/// its members.
+fn drop_copies(art: &mut Node, l: &Node) {
+    fn clear_mode(n: &mut Node, l: &Node) {
+        if n.extras().shape_mode == l.extras().shape_mode {
+            n.extras_mut().shape_mode = ShapeMode::Add;
+        }
+        if n.is_compound_shape() {
+            return;
+        }
+        for c in n.children_mut().into_iter().flatten() {
+            clear_mode(Arc::make_mut(c), l);
+        }
+    }
+    drop_copied_attributes(art, l);
+    if l.extras().shape_mode != ShapeMode::Add {
+        clear_mode(art, l);
+    }
+}
+
+/// Take the attributes and slice options that `art` and the objects in it have from `l` off them. The
+/// data that tools read from a path itself stays ([`ObjectAttributes::tool_data`]), and so do other
+/// attributes and slice options.
+pub fn drop_copied_attributes(art: &mut Node, l: &Node) {
+    let from = l.extras();
+    if from.attrs.is_none() && from.slice.is_none() {
+        return;
+    }
+    if from.attrs.is_some() && art.extras().attrs == from.attrs {
+        art.extras_mut().attrs = tool_data(l);
+    }
+    if from.slice.is_some() && art.extras().slice == from.slice {
+        art.extras_mut().slice = None;
+    }
+    for c in art.children_mut().into_iter().flatten() {
+        drop_copied_attributes(Arc::make_mut(c), l);
+    }
+}
+
+/// The data that tools read from path `l` itself, which copies of it keep.
+fn tool_data(l: &Node) -> Option<Box<ObjectAttributes>> {
+    l.extras().attrs.as_deref().and_then(ObjectAttributes::tool_data)
+}
+
+/// [`Node::stand_in_for`] of `art`, which holds no copies of what `l` has ([`drop_copies`]) but the
+/// tool data: that comes with all the attributes of `l`.
+fn take_place(art: &mut Node, l: &Node) {
+    if l.extras().attrs.is_some() && art.extras().attrs.is_some() && art.extras().attrs == tool_data(l) {
+        art.extras_mut().attrs = None;
+    }
+    art.stand_in_for(l);
+}
+
 /// Outline the strokes of every member of group `n`, however deep ([`try_outline_strokes`]). The
 /// crop marks that a copy in it carries stay lines.
 fn outline_member_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush], n: &mut Node) -> Result<()> {
@@ -505,22 +579,20 @@ fn outline_member_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush]
     Ok(())
 }
 
-/// A plain copy of path `l` (new ids, no transparency, name, mask or slice options) painted with
-/// `items`. The copy is shown and unlocked. Of the attributes it has the data that tools read from a
-/// path itself ([`vectorcraft_doc::ObjectAttributes::tool_data`]).
+/// A plain copy of path `l` (new ids, no transparency, name, mask or slice options, and the default
+/// mode in a compound shape) painted with `items`. The copy is shown and unlocked. Of the attributes
+/// it has the data that tools read from a path itself ([`ObjectAttributes::tool_data`]).
 pub fn styled_copy(d: &mut Document, l: &Node, items: Vec<AppearanceItem>) -> Node {
     let mut f = d.reid(l);
-    // [`assemble`] gives the attributes and slice options to the art that the copy is part of.
-    let tool_data = l.extras().attrs.as_deref().and_then(vectorcraft_doc::ObjectAttributes::tool_data);
-    let mut extras = f.extras_mut();
-    (extras.attrs, extras.slice) = (tool_data, None);
-    drop(extras);
     f.appearance = Appearance { items, ..Default::default() }.into();
     f.opacity = 1.0;
     f.blend = BlendMode::Normal;
     (f.visible, f.locked, f.knockout_shape) = (true, false, false);
     f.name = None;
-    f.extras_mut().mask = None;
+    // [`assemble`] gives the attributes, slice options and mode to the art that the copy is part of.
+    let mut extras = f.extras_mut();
+    (extras.mask, extras.attrs, extras.slice, extras.shape_mode) = (None, tool_data(l), None, ShapeMode::Add);
+    drop(extras);
     if let NodeKind::Path { live, .. } = &mut f.kind {
         *live = None;
     }
@@ -528,25 +600,31 @@ pub fn styled_copy(d: &mut Document, l: &Node, items: Vec<AppearanceItem>) -> No
 }
 
 /// `root`, which takes the place of object `l`, with `l`'s transparency, name, opacity mask, attributes,
-/// slice options, and hidden, locked and knockout-shape states. It keeps its own effects, and isolated
+/// slice options, mode in a compound shape, and hidden, locked and knockout-shape states. What `root`
+/// and the objects in it have of these as copies of `l` goes ([`drop_copies`]), and a `root` with
+/// attributes of its own goes in a group for those of `l`. It keeps its own effects, and isolated
 /// blending when it has it.
-pub fn stand_in(d: &mut Document, l: &Node, root: Node) -> Node {
+pub fn stand_in(d: &mut Document, l: &Node, mut root: Node) -> Node {
+    drop_copies(&mut root, l);
+    if l.extras().attrs.is_some() && root.extras().attrs.is_some() && root.extras().attrs != tool_data(l) {
+        root = Node::group(d.alloc_id(), vec![Arc::new(root)]);
+    }
     let mut root = with_transparency(d, root, l.opacity, l.blend);
     root.isolate |= l.isolate;
     (root.visible, root.locked, root.knockout_shape) = (l.visible, l.locked, l.knockout_shape);
     root.name = l.name.clone();
     root.extras_mut().mask = l.extras().mask.clone();
-    if l.extras().attrs.is_some() || l.extras().slice.is_some() {
-        let mut extras = root.extras_mut();
-        (extras.attrs, extras.slice) = (l.extras().attrs.clone(), l.extras().slice.clone());
+    if l.extras().slice.is_some() {
+        root.extras_mut().slice = l.extras().slice.clone();
     }
+    take_place(&mut root, l);
     root
 }
 
 /// What stands for object `l` once its appearance became `parts` (paint order): the one part (in a
 /// group when it has effects of its own, or transparency that effects of `l` apply to) or a group of
-/// them, with `l`'s transparency, name, opacity mask, attributes, slice options, effects, and hidden,
-/// locked and knockout-shape states ([`stand_in`]). A group leaves out `l`'s visible
+/// them, with `l`'s transparency, name, opacity mask, attributes, slice options, mode in a compound
+/// shape, effects, and hidden, locked and knockout-shape states ([`stand_in`]). A group leaves out `l`'s visible
 /// Pathfinder effects, which do nothing on `l` and would combine the parts, unless its 3D effect
 /// builds faces for them ([`vectorcraft_render::effects::take_group_effects`]). `None` without parts.
 pub fn assemble(d: &mut Document, l: &Node, mut parts: Vec<Node>) -> Option<Node> {

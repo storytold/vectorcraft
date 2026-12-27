@@ -7620,7 +7620,8 @@ fn flattening_a_clipping_layer_counts_patterned_type_clipping_paint() {
             CharStyle { font_family: vectorcraft_text::FALLBACK_FAMILY.into(), size: 60.0, fill, stroke, stroke_width: 6.0, ..Default::default() };
         let mut clip = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point((100.0, 150.0).into(), "H", style))));
         clip.set_clipping_path(true);
-        let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 300.0)), look(BLUE));
+        // The art ends in the letter. A fill that opaque art covers shows nowhere, and gives no warning.
+        let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 120.0, 300.0)), look(BLUE));
         let l = Arc::make_mut(&mut d.layers[0]);
         let layer = l.id;
         *l.children_mut().unwrap() = vec![Arc::new(clip), Arc::new(art)];

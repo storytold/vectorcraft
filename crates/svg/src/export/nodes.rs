@@ -3718,6 +3718,7 @@ impl Writer<'_> {
                 if vectorcraft_doc::live::draws_as_one_element(n) {
                     g.knockout = vectorcraft_doc::live::group_knockout(n, self.knockout);
                 }
+                g.stand_in_for(n);
                 self.wrapped = isolated;
                 match self.links.passed.take() {
                     Some(url) => self.linked(&g, &url, false),

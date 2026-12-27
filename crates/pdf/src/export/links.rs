@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use vectorcraft_doc::{NodeId, SliceKind};
 
-use super::{Affine, Exporter, Node, NodeKind, PdfVersion, Rect, krilla};
+use super::{Affine, Exporter, Node, NodeKind, PdfVersion, Rect, SymbolBoxes, krilla};
 use crate::tags::{Around, CopiedPlaces, Drawn, LinkTag, PageLinks, Tagging};
 
 /// Most links written on one page: the rest are left out with a warning.
@@ -157,17 +157,19 @@ impl Exporter<'_> {
     /// prints, or any layer when non-printing layers are written; not on a template layer), over
     /// its bounds within the clipping groups it is in and within `area` (document space, the art
     /// drawn), mapped onto the page by `to_page`. A group's link comes before its objects', so an
-    /// object's own link lies over it.
+    /// object's own link lies over it. The linked objects are those of
+    /// [`crate::PdfOptions::links_from`] when it is set.
     fn links(&self, area: Rect, to_page: Affine) -> Found {
         let mut found = Found::default();
-        for layer in &self.doc.layers {
-            self.link_node(layer, to_page, Place { within: area, link: None, copied: None, clipping_path: false }, &mut found);
+        let (doc, symbols) = self.links_from.as_ref().map_or((self.doc, &self.symbols), |(doc, symbols)| (*doc, symbols));
+        for layer in &doc.layers {
+            self.link_node(layer, symbols, to_page, Place { within: area, link: None, copied: None, clipping_path: false }, &mut found);
         }
         found
     }
 
-    /// Adds the links of `n` at `place` to `found`.
-    fn link_node(&self, n: &Node, to_page: Affine, place: Place, found: &mut Found) {
+    /// Adds the links of `n` at `place`, in a document whose symbols' art boxes are `symbols`, to `found`.
+    fn link_node(&self, n: &Node, symbols: &SymbolBoxes, to_page: Affine, place: Place, found: &mut Found) {
         let Place { within, mut link, copied, clipping_path } = place;
         if !n.visible || matches!(n.kind, NodeKind::Path { guide: true, .. }) {
             return;
@@ -181,7 +183,7 @@ impl Exporter<'_> {
         let clips = n.clips();
         // Only a link and a clipping group read the box.
         let uri = n.url().filter(|u| opens(u));
-        let bounds = (uri.is_some() || clips).then(|| self.measure_for_links(n)).flatten();
+        let bounds = (uri.is_some() || clips).then(|| measure(n, symbols)).flatten();
         if let (Some(uri), Some(b)) = (uri, bounds) {
             let shown = b.intersect(within);
             if shown.width() > 0.0 && shown.height() > 0.0 {
@@ -220,16 +222,17 @@ impl Exporter<'_> {
                     found.first_members.entry((found.places.root(place), child.id)).or_insert(link);
                 }
             }
-            self.link_node(child, to_page, Place { within, link, copied, clipping_path: clip == Some(i) }, found);
+            self.link_node(child, symbols, to_page, Place { within, link, copied, clipping_path: clip == Some(i) }, found);
         }
     }
+}
 
-    /// The visual box of `n`, when all its coordinates are finite.
-    fn measure_for_links(&self, n: &Node) -> Option<Rect> {
-        #[cfg(test)]
-        super::MEASURES.with(|m| m.set(m.get() + 1));
-        n.visual_bounds_with(&self.symbols).filter(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite()))
-    }
+/// The visual box of `n`, in a document whose symbols' art boxes are `symbols`, when all its
+/// coordinates are finite.
+fn measure(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
+    #[cfg(test)]
+    super::MEASURES.with(|m| m.set(m.get() + 1));
+    n.visual_bounds_with(symbols).filter(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite()))
 }
 
 /// The place that contains the members of `node`, when drawing copies them.

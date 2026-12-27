@@ -1,6 +1,6 @@
 //! Pattern fills as the tiles they paint, and live art with what it draws baked in.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, PathData, Rect};
@@ -12,7 +12,9 @@ use vectorcraft_engine_base::{EngineError, Result};
 use vectorcraft_render::effects::{PlacedImage, is_id_seeded as seeded};
 
 use crate::clipping::as_clipping_path;
-use crate::outline::{assemble, node_path, outlinable, replace_leaves, stand_in, stroke_brush, styled_copy, try_outline_strokes, with_transparency};
+use crate::outline::{
+    assemble, node_path, outlinable, replace_leaves, stand_in, stand_in_once, stroke_brush, styled_copy, try_outline_strokes, with_transparency,
+};
 
 /// The definition and placement of a visible pattern fill whose pattern `d` defines.
 pub fn pattern_fill<'a, 'd>(d: &'d Document, i: &'a AppearanceItem) -> Option<(&'a FillLayer, &'d PatternDef, Affine)> {
@@ -22,6 +24,57 @@ pub fn pattern_fill<'a, 'd>(d: &'d Document, i: &'a AppearanceItem) -> Option<(&
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// Refuse clipboard expansion when retained fills or strokes would paint different shapes in a group.
+pub fn refuse_painted(painted: bool) -> Result<()> {
+    if painted {
+        return Err(EngineError::Other("Expand: a group's own fill or stroke would paint other shapes".into()));
+    }
+    Ok(())
+}
+
+/// Clears the paint rows and the contents position of `n`.
+pub fn clear_own_paint(n: &mut Node) {
+    n.appearance.items.clear();
+    n.appearance.contents_index = None;
+}
+
+/// Has `n` own fills or strokes, and an effect that its group keeps and that can read them: Outline
+/// Stroke, which reads a stroke, or a live-effect plug-in, which can read each? On a live object such an
+/// effect reads those of the paths it draws, but in the faces of a 3D effect those of the object
+/// ([`reads_own_paint`]).
+pub(crate) fn may_read_own_paint(n: &Node) -> bool {
+    if n.appearance.items.is_empty() {
+        return false;
+    }
+    let strokes = n.appearance.stroke().is_some();
+    let reads = |id: &str| (strokes && id == "path.outlineStroke") || vectorcraft_plugins::effect::installed(id).is_some();
+    n.effects_as_group().iter().any(|e| e.visible && reads(&e.id))
+}
+
+/// [`clear_own_paint`] for an object that does not draw its own paint. Clipboard expansion falls back
+/// to an image when the object is visible and an effect can read that paint ([`may_read_own_paint`]).
+pub fn discard_own_paint(n: &mut Node) -> Result<()> {
+    refuse_painted(n.visible && may_read_own_paint(n))?;
+    clear_own_paint(n);
+    Ok(())
+}
+
+/// Do the own fills or strokes of `n`, a live object of `d`, shape faces that a 3D effect on it or
+/// around it builds? The effects before the 3D effect read them there, and a group with the same fills
+/// and strokes in place of `n` does not draw them.
+pub(crate) fn reads_own_paint(d: &Document, n: &Node) -> bool {
+    use vectorcraft_render::effects::{builds_faces, in_faces};
+    may_read_own_paint(n) && (builds_faces(d, n) || in_faces(d, n.id))
+}
+
+/// [`clear_own_paint`] for `n`, a blend or Intertwine group of `d` about to become a group, which would
+/// paint its members, unless the faces of a 3D effect follow that paint ([`reads_own_paint`]).
+pub fn drop_unused_paint(d: &Document, n: &mut Node) {
+    if !reads_own_paint(d, n) {
+        clear_own_paint(n);
     }
 }
 
@@ -47,12 +100,14 @@ pub fn drop_live(n: &mut Node) {
 /// Path `l`, which live-effect plug-ins paint, as the art the canvas draws
 /// ([`reshape`](vectorcraft_render::effects::reshape)) with ids of its own, each piece of the art
 /// replaced by what `expand` makes of it (`expand` gets the piece and how many objects it may become;
-/// `None` keeps the piece with its own paints). `None` when the art would hold more than `budget`
+/// `None` keeps the piece with its own paints). The art has the attributes and compound shape mode of
+/// `l` once ([`stand_in_once`]). `None` when the art would hold more than `budget`
 /// objects or no piece expands.
 pub fn expand_pieces(d: &mut Document, l: &Node, budget: usize, mut expand: impl FnMut(&mut Document, &Node, usize) -> Option<Node>) -> Option<Node> {
     let art = vectorcraft_render::effects::reshape(Some(d), l, None)?;
     let mut art = d.reid(&art);
     art.locked = l.locked;
+    stand_in_once(&mut art, l);
     let mut left = budget.checked_sub(art.count_with_masks())?;
     let mut expanded = false;
     expand_piece_leaves(d, &mut art, &mut left, &mut expanded, &mut expand);
@@ -247,7 +302,8 @@ pub fn fill_effects(l: &Node, f: &FillLayer) -> Vec<vectorcraft_doc::Effect> {
 /// in the tile art, the fill, the shape or a group the shape is in has opacity or a blending
 /// mode. Blends, envelopes, repeats and Intertwine groups that hold such a fill are expanded
 /// first ([`expand_live_with_transparent_image_patterns`]). Hidden shapes and shapes in hidden
-/// groups or layers and in template layers stay as they are. A pattern fill in tile art counts
+/// groups or layers and in template layers stay as they are. Members of compound paths and shapes
+/// stay as they are too ([`only_shapes`]). A pattern fill in tile art counts
 /// too, down to the [`PATTERN_LEVELS`] the canvas draws, and the tile art the expansion makes is
 /// expanded again for it. A pattern fill stays, and a live object stays live, when its art would
 /// take the expanded art past [`MAX_GENERATED`](vectorcraft_doc::live::MAX_GENERATED) objects.
@@ -269,6 +325,19 @@ pub fn expand_transparent_image_patterns_within(
     colorize: &dyn Fn(&Document, &Node) -> bool,
     budget: usize,
 ) -> Result<usize> {
+    expand_transparent_image_patterns_noting(d, root, see_through, colorize, budget, &mut HashSet::new())
+}
+
+/// [`expand_transparent_image_patterns_within`], with the ids of the art that takes the place of the
+/// shapes whose pattern fills it expands added to `expanded`.
+pub(crate) fn expand_transparent_image_patterns_noting(
+    d: &mut Document,
+    root: NodeId,
+    see_through: &BTreeSet<String>,
+    colorize: &dyn Fn(&Document, &Node) -> bool,
+    budget: usize,
+    expanded: &mut HashSet<NodeId>,
+) -> Result<usize> {
     let mut changed = 0;
     let made = std::cell::Cell::new(0usize);
     // Each pass brings the patterns in the expanded tiles' art up one level.
@@ -277,6 +346,9 @@ pub fn expand_transparent_image_patterns_within(
         let (_, n) = replace_leaves(d, root, |d, l| {
             // Past the budget, and for most leaves, which have no pattern fill, skip the ancestry walk.
             if made.get() >= budget || !l.appearance.items.iter().any(|i| pattern_fill(d, i).is_some()) {
+                return Ok(None);
+            }
+            if only_shapes(d, l) {
                 return Ok(None);
             }
             // The expanded art would be shown.
@@ -291,6 +363,7 @@ pub fn expand_transparent_image_patterns_within(
                 return Ok(None);
             }
             made.set(made.get() + count);
+            expanded.insert(art.id);
             Ok(Some(art))
         })?;
         if live + n == 0 {
@@ -369,12 +442,35 @@ pub fn fresh_ids(d: &mut Document, n: &mut Node) {
     });
 }
 
+/// Whether `l` is inside a compound path or shape that paints its area with the compound's appearance
+/// ([`Document::appearance_owner`]). The clipped art a gradient or pattern fill expands to can
+/// reach outside the path, so it would change that area.
+pub fn only_shapes(d: &Document, l: &Node) -> bool {
+    d.appearance_owner(l).id != l.id
+}
+
+/// Live object `n` of `d` as the art its geometry effects make, with its other effects live
+/// ([`reshape`](vectorcraft_render::effects::reshape)), so the tiles of the pattern fills in it cover
+/// the shapes as they are drawn. `None` when it has no visible geometry effect, when one cannot be
+/// applied in full, and with a 3D effect, which builds its faces from the art between them.
+fn reshaped_live(d: &Document, n: &Node) -> Option<Node> {
+    use vectorcraft_render::effects::{is_three_d, reshape, try_whole_effects};
+    if n.appearance.effects.iter().any(|e| e.visible && is_three_d(&e.id)) {
+        return None;
+    }
+    try_whole_effects(|| reshape(Some(d), n, None)).ok().flatten()
+}
+
 /// Expand the shown blends, envelopes, repeats and Intertwine groups under `root` that hold a
 /// pattern fill [`holds_transparent_image_patterns_within`] counts with `levels` into the art the exporters write for
 /// them ([`expand_live_deep`](vectorcraft_render::effects::expand_live_deep), under one budget for
-/// everything nested in each), so the shapes they draw are leaves. The objects that art holds count
-/// in `made`, and an object whose art would take `made` past `budget` stays live. Returns how many
-/// were expanded.
+/// everything nested in each), so the shapes they draw are leaves. Members of compound paths and
+/// shapes stay live ([`only_shapes`]). The art has the object's
+/// attributes, its mode in a compound shape ([`Node::stand_in_for`]) and its effects: the geometry
+/// effects applied ([`reshaped_live`]) and the others live, or all of them live
+/// ([`take_live_effects`](vectorcraft_render::effects::take_live_effects)). The objects that art holds
+/// count in `made`, and an object whose art would take `made` past `budget` stays live. Returns how
+/// many were expanded.
 fn expand_live_with_transparent_image_patterns(
     d: &mut Document,
     root: NodeId,
@@ -384,6 +480,8 @@ fn expand_live_with_transparent_image_patterns(
     made: &std::cell::Cell<usize>,
     budget: usize,
 ) -> Result<usize> {
+    use vectorcraft_render::effects;
+
     fn outermost(
         d: &Document,
         n: &Node,
@@ -397,7 +495,7 @@ fn expand_live_with_transparent_image_patterns(
         }
         match &n.kind {
             NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
-                if holds_transparent_image_patterns_within(d, n, see_through, colorize, levels, false, false) {
+                if !only_shapes(d, n) && holds_transparent_image_patterns_within(d, n, see_through, colorize, levels, false, false) {
                     out.push(n.id);
                 }
             }
@@ -420,7 +518,13 @@ fn expand_live_with_transparent_image_patterns(
         let _marks = crate::intertwine::marks_around(d, *id);
         // Random Transform effects take their seed from the ids: bake them first ([`bake_seeded`]),
         // and leave the object live when that can't be done.
-        let art = crate::intertwine::evaluated_for(d, *id, || Ok(vectorcraft_render::effects::expand_live_deep(Some(d), n)))?;
+        let clipping = crate::analysis::in_clipping_path(d, *id);
+        let mut applied = false;
+        let art = crate::intertwine::evaluated_for(d, *id, || {
+            let reshaped = if clipping { None } else { reshaped_live(d, n) };
+            applied = reshaped.is_some();
+            Ok(reshaped.unwrap_or_else(|| effects::expand_live_deep(Some(d), n)))
+        })?;
         let Some(mut g) = bake_seeded(d, &art) else { continue };
         // An object whose art would take the expanded art past the budget stays live.
         let size = g.count_with_masks();
@@ -432,7 +536,12 @@ fn expand_live_with_transparent_image_patterns(
         if vectorcraft_doc::live::draws_as_one_element(n) {
             g.knockout = vectorcraft_doc::live::group_knockout(n, crate::envelope::in_knockout_group(d, *id));
         }
-        vectorcraft_render::effects::settle_object_pieces(d, &mut g, crate::analysis::in_clipping_path(d, *id));
+        g.stand_in_for(n);
+        if applied {
+            effects::settle_object_pieces(d, &mut g, clipping);
+        } else {
+            effects::take_live_effects(d, &mut g, n, clipping);
+        }
         fresh_ids(d, &mut g);
         *d.node_mut(*id).ok_or(EngineError::NoNode(*id))? = g;
         count += 1;
@@ -768,7 +877,7 @@ fn moves_only(a: Affine) -> bool {
 }
 
 /// Does `n` have a visible Transform effect with Random on, its own or a fill's or stroke's?
-fn seeded_here(n: &Node) -> bool {
+pub(crate) fn seeded_here(n: &Node) -> bool {
     n.appearance.effects.iter().any(seeded) || n.appearance.items.iter().any(|i| i.effects().iter().any(seeded))
 }
 

@@ -4627,8 +4627,14 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   layers can, the inks converted to RGB keep the colors they were last read with, its layers stay, and it opens with a
   warning. A CDR, FreeHand, Affinity, SVG, EPS or PostScript drawing or a Word file with images whose inks were
   converted to RGB when it was read is decoded again the same way, and the linked files of a document are read again
-  when the settings their inks went through changed. When one of them is gone by then, the document keeps its images as
-  they were first read, with the same warning. That is VectorCraft's own rule. It does not cover a CMYK image
+  when the settings their inks went through changed. When one of them is gone by then, the document keeps the image
+  or placed document it first read, with the same warning. Another file of the same name beside the document does
+  not replace a file that is gone. A copy with the same bytes can be read from its new location. A linked file that
+  was read at first and is gone when the policies are applied again also keeps what it was first read with: a warning
+  says that linked files couldn't be read again, `missingLinks` leaves the file out, and the warning about the inks
+  comes only when they would have other colors by then. A linked file that was missing at first and still is stays in
+  `missingLinks`, without that warning. A linked file that changed and is not updated keeps it too and
+  is in `modifiedLinks`. That is VectorCraft's own rule. It does not cover a CMYK image
   with one bit for each ink and up to 33,554,432 pixels in the editing data of a `.ai` file: such an image keeps the
   colors it was first read in. A placed document is read again too when it shows such inks, so each open
   document shows the same file in its own colors. While a file that the placed document links to can't be read,
@@ -4675,7 +4681,10 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   is embedded when it is placed is read again the same way. One that stays linked as a document, such as an EPS file
   placed with `link`, is not: its art is kept apart from the document's color settings. A file that comes without an
   image it had when it is read again, such as one that links to a file that is gone, keeps its images as they were first
-  read, with the same warning. That is VectorCraft's own rule.
+  read, with the same warning. This also applies when a different file of the same name is found beside the drawing.
+  A copy with the same bytes can be read from its new location. That is VectorCraft's own rule. So is this one: a DXF or DWG drawing or an HP-GL plot
+  that is read again because the artboard it is placed on changed since is placed there from what was first read of
+  each of its files that is gone or can't be read by then, with a warning that says so.
   The CMYK bitmaps with transparency of a CDR, FreeHand, Affinity or SVG drawing or a Word file, the files an SVG links
   to included, the 1-bit bitmaps of a CDR drawing that show a CMYK color, and the images of an EPS or PostScript file in
   an indexed, Separation or DeviceN color space whose colors are CMYK are stored as RGB the same way when the file is
@@ -13547,10 +13556,23 @@ it. When that layer prints, shows or is a template where the clipping layer diff
 around the art has opacity, a blend mode or isolation, or the clipping path has a fill,
 the group holds only the art inside the clipping layer, drawn over the fill and over the art below in the same kind of
 layer as its own layers draw it (over nothing with `preserveAlpha`), and the art outside is flattened on its own.
+The same happens when the clipping path of another clip group or clipping layer that holds art between the two has a fill
+and the topmost art overlaps that fill or art over it. Topmost art apart from them is flattened with the art below when
+the flat art can go in the place of art below the fill. It cannot when that art is all in clip groups or clipping layers
+that do not hold the topmost art, or when their layers print, show or are templates differently.
+It also cannot when a layer or group with opacity, a blend mode, an opacity mask or effects holds only one of the two, or
+when an isolated one holds only the topmost art. An isolated layer or group around art below allows it, unless art in it
+above that place blends with the art behind it, or some of the art has to stay in its own layer. When the flat art has no
+place below the fill, the topmost art is flattened on its own as above.
 A layer among the targets that is not flattened as one object stands for the objects in it and in its sublayers. In such
 a layer, the clipping path of a clipping layer stays
-as it is, except when it paints a fill, stroke or type frame with transparency and it and all visible art in the
-layer are targets (the layer's id, or all of its objects). The layer then flattens as a clip group does and stops being
+as it is, except when it paints a fill, stroke or type frame with transparency, or an opaque one that the flat art of a
+layer above would cover, or that would cover flat art of objects that were drawn over it, and it and all visible art in the
+layer are targets (the layer's id, or all of its objects). An opaque clipping path with a fill alone also stays as it is
+when the bounds of all such art over the fill also overlap those of art in the layer, directly or through other targets,
+none of the art that overlaps is below the layer, and the layer has no fills, strokes or effects of its own,
+because the fill is then drawn behind that art.
+In the other cases, the layer flattens as a clip group does and stops being
 a clipping layer. Its visible sublayers become part of the flat art, with their opacity, blend modes and opacity
 masks. Art below it stays out of the layer, and is flattened on its own, when it is in a layer that prints,
 shows or is a template where this one differs, or when one of the two layers or a layer around one of them has
@@ -13561,7 +13583,8 @@ apart from the art of other layers in the same cases. Opaque art over all of the
 a layer stays as it is, and so does the opaque art over it, unless art of another group would then cover it. Opaque art
 on top also stays as it is when see-through art under it is in such a layer. The clipping layer's hidden objects and paths made into guides stay,
 those in its sublayers and groups too: they move to a clip group with an unpainted copy of the path and the layer's
-effects, above the flat art, so a hidden object that is shown again covers that art. Hidden parts of a live object, such as the
+effects, above the flat art, so a hidden object that is shown again covers that art. There, a `distort.transform` with
+`random` on becomes one with the values that it took and `random` off, so the objects keep their place. Hidden parts of a live object, such as the
 source image of an Image Trace object, are not kept. Ruler guides stay in the layer. A locked object in the layer, or a
 visible sublayer that is a template or prints differently from the layer, leaves the clipping path as it is. A hidden
 sublayer is kept whole, with its settings.
@@ -14712,20 +14735,26 @@ and `layerRows`, the rows highlighted in the panel.
   and `layer.clippingMask.toggle`. The footer turns Make/Release Clipping Mask off when its target has no eligible clipping path
   and no mask to release. It turns Delete Selection off when the target rows include every top-level layer or there is nothing to delete.
 - **Panel menu**: `layer.duplicate {ids?}`, `layer.merge {ids?}` (into the layer highlighted last, keeping the
-  stacking order; refused for the clipping path of another clip group or clipping layer, or for a sublayer that
-  is a clipping path, and off in the menu then; the clipping masks of the emptied layers are released, and so is
-  that of the layer merged into when an object or sublayer from outside it moves in: their clipping paths become
-  ordinary objects in their places),
+  stacking order; refused for the clipping path of another clip group or clipping layer, when a sublayer
+  that is a clipping path would be merged into another layer, or when art would leave a clipping path or go into one.
+  A layer inside such a sublayer can be merged into it under the conditions that follow. Rows can merge between shown layers
+  and plain groups of the same clipping path when those have no effects, the clipping path has no Pathfinder effect
+  other than Trap, and neither they nor the clipping path has a clipping mask of its own. A live object, such as a
+  compound shape or a Live Paint group, is not a plain group. The menu turns Merge Selected off when the
+  rows are refused. The clipping masks of the emptied layers are released, and so is that of the layer merged into when
+  an object or sublayer from outside it moves in: their clipping paths become ordinary objects in their places),
   `layer.flatten {id?}` (every other visible layer's art into one layer; hidden layers are deleted, templates stay;
   clipping masks are released as by `layer.merge`),
-  `layer.collectInNew {ids?}` (also in the row menu, for its rows; refused for a clipping path, for the
-  sources group of a Live Paint group or a Shaper Group, for the last path such a group can be drawn from while shown
-  ones with no size stay, for a Shaper Group's last shown path while hidden ones stay, and while an opacity mask is
-  edited; a Live Paint group left with only hidden paths has no faces or edges, as after `layer.move`; in isolation
-  mode both menus turn it off when the new layer would go outside the isolated art), `layer.releaseToLayers {id?, build?}` and
+  `layer.collectInNew {ids?}` (also in the row menu, for its rows; refused for a clipping path, for art that would
+  leave a clipping path or go into one, as by `layer.merge`, for art of a clipping path that a Pathfinder effect other
+  than Trap combines, for the sources group of a Live Paint group or a Shaper Group, for the last path such a group
+  can be drawn from while shown ones with no size stay, for a Shaper Group's last shown path while hidden ones stay,
+  and while an opacity mask is edited; a Live Paint group left with only hidden paths has no faces or edges, as after
+  `layer.move`; in isolation mode both menus turn it off when the new layer would go outside the isolated art), `layer.releaseToLayers {id?, build?}` and
   `layer.releaseToLayersBuild` (each object of a layer or group in a sublayer of its own; Build adds up copies;
   a clipping layer keeps its clipping path below the new sublayers; refused for a group that is a clipping path or is
-  inside one, or when there are no objects to release; the menu turns both off in those cases),
+  inside one, or when there are no objects to release; the menu turns both off in those cases. A plain group in a
+  sublayer that is a clipping path is released where `layer.merge` could take its objects out of it),
   `layer.reverse {ids?}` (two or more rows of one layer or group, or two or more top-level layers; a clipping path
   keeps its place and does not count as one of them; off in the menu when too few are left), `layer.template {ids?, on?}`, `layer.hideOthers` / `layer.showAll`,
   `layer.outlineOthers` / `layer.previewAll` (Ctrl/Cmd+Alt-clicking an eye runs Outline Others for the row's layer, or
@@ -14929,6 +14958,10 @@ gradient and pattern fills as they were because a geometry effect could not be a
 no step changes the art, Expand returns the Expand Appearance error:
 "Expand Appearance: the stroke is too complex to outline" or
 "Expand Appearance: a geometry effect could not be applied in full".
+The fills and strokes of a group or layer can paint other shapes once Object expands a symbol instance, placed document
+or live object in it. Expand then makes paths of them among the members first. When it can't, because the group is not
+selected or its effects reshape its members, those objects stay live: `leftLive` lists their IDs and `warning` gives the
+reason, which is the error when nothing else changes (VectorCraft's own rule).
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.expandAppearance","params":{"ids":[12]}}}
@@ -15055,9 +15088,19 @@ template sublayers out of its `counts`, its `regions` and their bounds. It count
 one object, and each layer with transparency of its own as one object, as a PDF file without transparency flattens them.
 Three kinds of layers at the top of the document are counted the way EPS export and print output flatten them.
 One is a layer whose Isolate Blending or Knockout Group can change how its art looks. The second is a layer with an
-effect that only reshapes its art, such as Transform. The third is a layer whose own visible fills or strokes lose an
-overprint because `overprints` is `discard` or `simulate`, or because `overprints` is not given and
+effect that only reshapes its art, such as Transform. The third is a layer whose own fills or strokes lose an
+overprint that shows because `overprints` is `discard` or `simulate`, or because `overprints` is not given and
 `preserveOverprints` is off. When both are given, `overprints` decides.
+An overprint shows when its fill or stroke is visible, has a paint and an opacity above 0%, and reaches art. A fill or
+stroke of a layer or group reaches the paths, type and area of the clipping path in it, but not an image or a symbol
+instance, and one of type reaches the characters that the type draws, not overset text. Clipping compares the bounds
+of the clipping path with those of the object, or with those of the whole group, layer or live object around it when that
+moves or reshapes its art, as with Transform or in a repeat. Overprints clipped by a path without an area, such as a
+line, do not show. In a blend, the overprint of a hidden key, or of a key's stroke without a width, shows when a step
+draws the fill or stroke with that overprint. In a group with a Pathfinder
+effect, an overprint reaches art
+when the result keeps it; an object of the group named in `ids` is judged by its own paint. An object or layer that only
+loses overprints that do not show is not counted in `allAffected`.
 Overlapping objects in such a layer form a set. If the layer has a clipping mask, an effect, or a gradient or
 pattern in a fill or stroke of its own, all its art forms one set.
 A locked object is in the set of the objects it overlaps. When all the art of the layer forms one set, a locked object
@@ -15067,16 +15110,15 @@ counted.
 A set counts as one object in `transparentObjects` and `allAffected` when an object in the set has transparency.
 It also counts as one object in `allAffected` when a see-through object from another layer overlaps it.
 A set uses the layer's `id`. An object that is alone in its set keeps its own `id`, unless the layer has a clipping mask
-or the options change overprints of a fill or stroke of the layer's own. The `id` of a layer can occur
+or the options change overprints of a fill or stroke of the layer's own that show. The `id` of a layer can occur
 more than once in `regions`, once for each set of overlapping objects. Objects in a set without transparency that
 only the outline or overprint options change are listed with their own `id`, unless the layer has a clipping mask or
-the options also change overprints of its own. `expandedPatterns` lists a pattern in a fill or stroke of the layer's own
+the options also change overprints of its own that show. `expandedPatterns` lists a pattern in a fill or stroke of the layer's own
 with the layer's `id`, also when the set holds one object. When the layer has an effect that only reshapes its art, the
 bounds of a set are where the canvas draws it. An object listed by itself inside a layer, group or set with an effect
 has the bounds it has without that effect. The art of a top layer at 0% opacity is not counted, because EPS export
 and print output do not flatten it. A PDF 1.3, PDF/X-1a or PDF/X-3 export can still flatten the art below such a layer.
-A layer whose art paints nothing is not counted, with transparency of its own or without: the objects in it are. With `overprints: "discard"`,
-for example, the affected object is a path with a hidden overprinting fill, and not its layer. The report takes a layer in
+A layer whose art paints nothing is not counted, with transparency of its own or without: the objects in it are. The report takes a layer in
 `ids` as `object.flattenTransparency` does. A report on `ids` can include the art of template
 layers. The command returns `counts` of transparent objects, all affected objects, patterns, outlined strokes and type, rasterized
 complex regions (areas the raster/vector balance rasterizes whole), all rasterized areas and flat-colour regions, plus
@@ -15300,7 +15342,8 @@ with the art of their opacity masks, when a group or type in its art has a
 Transform effect set to Random, when the pattern is scaled, rotated, reflected, stretched or sheared and its art holds
 a symbol instance (the canvas scales the instance's strokes with the tile), and when the pattern is rotated,
 reflected, stretched or sheared, or scaled while its art has geometry effects, and its art has raster or 3D effects,
-or a geometry effect on a group or type, which the canvas draws turned or scaled with each tile. The geometry effects of a gradient or pattern fill (such as Offset Path)
+or a geometry effect on a group or type, which the canvas draws turned or scaled with each tile. A path in a compound
+shape keeps its gradient and pattern fills, which the compound shape does not paint. The geometry effects of a gradient or pattern fill (such as Offset Path)
 and those of the object shape the outline of the clip group, the gradient fits that outline and the tiles reach its
 box, as the canvas paints the fill; the expanded art does not keep them. With `fill: false` gradient and pattern fills
 stay live. `object.expand.info` answers which options have something to expand in the selection
@@ -15311,8 +15354,9 @@ ruby character, underline or strikethrough, and for a fill of the type object it
 `stroke` and `fill` count the type object's own strokes and pattern fills as well as its characters' (its own
 only when the type has an outline, which type of only spaces does not); `appearance` whether the selection has appearance attributes Expand Appearance expands first,
 for which Object → Expand… is dimmed in the menus; `symbolArt: {fill, stroke, gradient}`, present when the selection
-holds symbol instances that `object` expands, whether only their art holds it, which Fill and Stroke reach only with
-`object` on), and `object.mesh.create` on a gradient-filled object colours the
+holds symbol instances that `object` expands, or when a group whose own fills and strokes `object` turns into paths adds
+a stroke, a gradient fill or a pattern fill that nothing else in the selection has (a solid fill does not count), whether
+only their art or that group holds it, which Fill and Stroke reach only with `object` on), and `object.mesh.create` on a gradient-filled object colours the
 mesh points as the gradient paints them, with the colors Object › Expand gives them.
 `object.expand`, `effect.expandAppearance`, `type.createOutlines` and `object.path.outlineStroke` turn a dimension whose
 art they change into a plain group of that art, in the same undo step. `object.expand`, `effect.expandAppearance` and
@@ -15376,6 +15420,9 @@ overprintStroke?, showCenter?, imageMap?, url?, note?, ids?}` sets them in one u
 paths and compound paths, and `path.reverse {reversed?}` makes subpaths run counter-clockwise (true) or clockwise
 (false). When every subpath of a path or compound path turns alike, its strokes' width profiles (left and right swapped) and pen
 pressure, tilt, bearing, rotation and wheel turn with it, so the strokes draw as before. SVG export wraps an object with a URL in `<a xlink:href>`, and SVG import reads `<a href>` links back.
+A PDF 1.3 file whose transparency is flattened has a link over each object with a web or mail URL, as other PDF files do.
+Expand, Outline Stroke, Create Outlines and Break Link to Symbol give an object's URL and SVG id to the art that
+replaces it, once.
 The image map of a JPEG export (`imageMap`) leaves out, with a warning, an object whose URL is a `javascript:`,
 `vbscript:`, `data:` or `file:` one, and links to any other URL, relative ones such as `page.html` included. When no other object has a link, the export
 writes no image map, and `action.batch` counts the map's name only after a step that can change the URL
@@ -16006,6 +16053,10 @@ roundness and variations do not apply. A width or height of 0 or less, a value t
 `points` and `rect` together is refused, and when nothing is erased no undo step is added. In the desktop app an
 Alt-drag with the Eraser draws the marquee from the press point to the pointer, Alt+Shift keeps it square on its
 larger side, and Escape cancels it.
+
+`path.eraseRegion` and `path.blob` refuse a path that the stroke or the rectangle reaches when it crosses itself too
+often to combine, with "the shapes cross themselves and each other too often to combine". The document does not change
+and no undo step is recorded. `path.blob` does so only for a path that it would merge with.
 
 These commands refuse a string or another value that is not a number with `` `dy` must be a number, not "10" ``,
 naming the key; the document does not change and no undo step is recorded: `t`, `dx` and `dy` in
@@ -22578,7 +22629,9 @@ when the file contains binary blocks. The file follows the DSC: `%%Pages` is the
 each `%%Page` sets its paper size, separations name their ink (`%%PlateColor`) and set its halftone screen
 (`frequency`, `angle`, a round dot), In-RIP Separations ask the output device for theirs, a fixed flatness is written
 (`setflat`), negatives invert the transfer, and the marks print in Registration. PostScript has no transparency: it
-is flattened first with `flattenerPreset` (`medium` by default; `high`, `low` or a saved one), with a warning. An image
+is flattened first with `flattenerPreset` (`medium` by default; `high`, `low` or a saved one), with a warning when
+art on the printed pages is flattened (art at 0% opacity over bare paper, opaque parts that stay paths and gaps in
+the art give none, nor does art that clip groups and clipping layers without effects hide there). An image
 with partly transparent pixels, and at Level 2 one with fully clear pixels, is flattened with the art under it, as in
 EPS export.
 
@@ -29454,7 +29507,9 @@ images interpolate their transforms (type also its colours, stroke weight and si
 symbol switch halfway). New blends are knockout groups (`object.setProps {knockout}` changes it), drawn on the
 canvas as they export. `object.blend.expand` and `object.blend.release` keep the blend's name, transparency,
 opacity mask and appearance (Release on a group around the keys and spine when the blend has any), except that
-Knockout Group is off on the group with a visible 3D effect ([three-d.md](three-d.md)), and `object.expand` with `object: true` expands the blends in the selection, including those inside generated steps. Blends in the opacity mask of an expanded object stay live.
+Knockout Group is off on the group with a visible 3D effect ([three-d.md](three-d.md)). `object.blend.expand` also drops
+the blend's own fills and strokes, which the canvas does not draw, unless an effect such as Outline Stroke reads them
+to shape the faces of a 3D effect. `object.expand` with `object: true` expands the blends in the selection, including those inside generated steps. Blends in the opacity mask of an expanded object stay live.
 
 ## Objects on Path
 
