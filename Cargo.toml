@@ -262,6 +262,9 @@ opt-level = "s"
 [profile.release.package.craft-ui-widgets]
 opt-level = "s"
 
+[profile.release.package.vectorcraft-ui-dialogs]
+opt-level = "s"
+
 [profile.release.package.vectorcraft-ui-egui]
 opt-level = "s"
 
