@@ -17,6 +17,8 @@ pub(super) struct State {
     /// The two classes of the pair fields.
     pair: [Option<String>; 2],
     amount: i16,
+    /// Why the last class could not be set.
+    refused: String,
 }
 
 /// Shows the section of the Kerning tab. → whether a setting changed.
@@ -70,9 +72,23 @@ fn class_fields(ui: &mut egui::Ui, studio: &mut Studio, doc: &Document, lang: cr
         match result {
             Ok(class_changed) => {
                 changed = class_changed;
-                *state = State { right: state.right, pair: state.pair.clone(), amount: state.amount, ..State::default() };
+                // The pair fields keep a class that gets a new name.
+                let mut pair = state.pair.clone();
+                if let Some((_, old)) = edited
+                    && let Some(picked) = pair[usize::from(state.right)].as_mut().filter(|picked| *picked == old)
+                {
+                    *picked = state.name.trim().to_owned();
+                }
+                // The caller clears the error only when a setting changed.
+                if studio.error == state.refused {
+                    studio.error.clear();
+                }
+                *state = State { right: state.right, pair, amount: state.amount, ..State::default() };
             }
-            Err(error) => studio.fail(error),
+            Err(error) => {
+                state.refused.clone_from(&error);
+                studio.fail(error);
+            }
         }
     } else if edited.is_some() && Button::new(tr("Cancel edit")).show(ui).clicked() {
         (state.name, state.characters, state.edited) = Default::default();
@@ -269,6 +285,44 @@ mod tests {
         assert_eq!(studio(&panel).error, KerningClasses::unmapped_character_message('C'));
         assert_unchanged(&panel, "Renamed", "A C");
         assert!(panel.shows("Update class"));
+
+        // The class as it was is valid again, and nothing changes.
+        panel.set_text("Class name", "Round");
+        panel.set_text("Class characters", "A");
+        panel.click("Update class");
+        panel.frame();
+        assert_eq!(studio(&panel).error, "");
+        assert_unchanged(&panel, "", "");
+
+        // An error of another action stays.
+        panel.app().ui.font_studio.as_mut().unwrap().error = "Other".into();
+        panel.click("Edit class First character: Round");
+        panel.frame();
+        panel.click("Update class");
+        panel.frame();
+        assert_eq!(studio(&panel).error, "Other");
+    }
+
+    #[test]
+    fn a_renamed_class_stays_in_the_pair_fields() -> Result<(), String> {
+        let mut panel = studio_with_a_clean_glyph();
+        add_glyph_artboard(&mut panel.app(), 'B', false)?;
+        open_tab(&mut panel, "Kerning");
+        open_section(&mut panel, "Kerning classes");
+        for (right, first, second) in [(false, "Round", "Tall"), (true, "Flat", "Wide")] {
+            add_class(&mut panel, right, first, "A");
+            add_class(&mut panel, right, second, "B");
+        }
+        panel.app().ui.font_studio.as_mut().ok_or("Missing Create Font")?.kerning_classes.pair = [Some("Tall".into()), Some("Wide".into())];
+        for (side, old, name) in [("First character", "Tall", "High"), ("Second character", "Wide", "Broad")] {
+            panel.click(&format!("Edit class {side}: {old}"));
+            panel.frame();
+            panel.set_text("Class name", name);
+            panel.click("Update class");
+            panel.frame();
+        }
+        assert_eq!(studio(&panel).kerning_classes.pair, [Some("High".into()), Some("Broad".into())]);
+        Ok(())
     }
 
     #[test]
