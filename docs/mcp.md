@@ -672,9 +672,14 @@ keeps the family, the vertical metrics, the advances and the kerning of the
 chosen characters. The style becomes Regular, Italic, Bold or Bold Italic:
 the one that `styleName` names, else the one that `styleMapStyleName` names,
 else Italic for a style name that ends in Italic or Oblique, and Regular for
-other names, such as `Light`. The weight class is not kept. Of the font information, the drawing keeps the italic angle of an
-italic style, the version, copyright, trademark, manufacturer, designer,
-description, manufacturer and designer URLs, license and license URL.
+other names, such as `Light`. Without a `styleName`, and with no style that
+`styleMapStyleName` names, a nonzero `italicAngle` gives Italic and anything
+else Regular. The weight class is not kept. An italic style keeps its italic
+angle, rounded to a whole degree; a rounded angle outside -45 to 45 becomes 0.
+The drawing also keeps the version, copyright, trademark, manufacturer, designer,
+description, manufacturer and designer URLs, license and license URL. A field
+that Create Font cannot store, such as a license of more than 2,048 bytes or a
+URL that is not HTTP or HTTPS, is left out without a warning.
 Kerning groups become kerning classes. A group that Create Font cannot store as a class becomes
 individual pairs. A character whose glyph only places other chosen characters becomes a component rule
 with an empty artboard. Named glyphs, scaled, rotated or mirrored components, components
@@ -4370,7 +4375,8 @@ image can keep its plates. This includes dithered fills, diamonds with transluce
 97 stops on their curve, and Perceptual gradients with more than 4,096. These DeviceN images carry the spot and process
 ink tints, with dither's noise in each ink's own tint and the opacity of the stops as a soft mask. Curves with more
 than 65,536 stops and spot gradient images in PDF/A, opacity mask art, composite print jobs, or gradients along or
-across strokes use process colors with a warning. PDF/A also writes mixed-ink gradients in process colors because it
+across strokes use process colors with a warning. So does an image whose own spot and process inks need more than
+2 GiB (512 MiB in the web app), at one byte per pixel for each ink and one for the opacity. PDF/A also writes mixed-ink gradients in process colors because it
 forbids the calculator functions used by DeviceN. In opacity mask art and composite print jobs, a Perceptual gradient
 that mixes a spot color with a stop other than paper white that the file writes in RGB or Lab, or with a tint of a spot
 swatch of one of those four names, also uses a process-color image. Along or
@@ -17888,7 +17894,7 @@ row on the tab.
 Edit › Keyboard Shortcuts › While Held has a row for each setting that a key can invert while it is down: Smart Guides,
 Snap to Grid, Point, Pixel and Glyph, Outline, Pixel Preview, Trim View, Guides, Grid, Rulers, Edges, Artboards,
 Bounding Box, Corner Widget, Shape Widgets, Text Threads, Gradient Annotator, Live Paint Gaps, Curvature Comb, Template
-and Hidden Characters (`ui.whileHeld {"command":"view.smartGuides"}`; no other command is accepted), and
+and Hidden Characters (for example `ui.whileHeld {"command":"view.smartGuides"}`; only these settings' commands are accepted), and
 the on/off preferences about selecting, drawing, type, guides, slices and the clipboard
 (`ui.whileHeld {"preference":"selectInsideUnfilledShapes"}`). The setting changes when the key goes down, also during a
 drag, and gets its own value back when the key is let go. It also goes back when the window loses the keyboard, a dialog
