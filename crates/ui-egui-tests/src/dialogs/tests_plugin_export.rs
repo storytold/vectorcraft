@@ -31,9 +31,35 @@ fn an_exporter_with_parameters_asks_for_them_once_the_file_is_picked() {
     try_confirm(&mut app).unwrap();
     assert!(kind(&app).is_none());
     assert_eq!(names(&written), ["/out/Untitled-1.tup"]);
-    let sent: Value = serde_json::from_slice(&written.borrow()[0].1).unwrap();
+    let mut sent: Value = serde_json::from_slice(&written.borrow()[0].1).unwrap();
+    for key in ["fuel", "timeMs"] {
+        assert!(sent["_context"].as_object_mut().unwrap().remove(key).is_some_and(|f| f.as_u64().is_some()), "{key}: {sent}");
+    }
     assert_eq!(sent, json!({"density": 7.0, "_context": {"mode": "export", "extension": "tup", "name": "Untitled-1"}}));
     app.run("plugin.remove", json!({"id": "test.ui.params"})).unwrap();
+}
+
+/// Export As run at once, with Background Export off, gives a heavy exporter its heavy budget: it
+/// writes its file where a plain exporter of the same work is stopped and writes nothing.
+#[test]
+fn a_heavy_exporter_run_at_once_gets_its_heavy_budget() {
+    let (mut app, written) = app(1);
+    app.session.prefs.background_export = false;
+    let limits = vectorcraft_plugins::Limits { fuel_per_byte: 0, export_fuel: 500_000, heavy_export_fuel: 100_000_000, ..Default::default() };
+    let plain = tpl::exporter("test.ui.plain", r#"["tup"]"#, "{}");
+    let heavy = tpl::exporter("test.ui.heavy", r#"["tuh"]"#, "{}").replace(r#""kind":"exporter""#, r#""kind":"exporter","budget":"heavy""#);
+    for manifest in [&plain, &heavy] {
+        let wasm = wat::parse_str(tpl::spinning(manifest, 1_000_000, r#"{"dataBase64":"SGk="}"#)).unwrap();
+        vectorcraft_plugins::registry::install(vectorcraft_plugins::Plugin::load(&wasm, limits.clone()).unwrap()).unwrap();
+    }
+    let e = crate::io::export(&mut app, Some("plugin.test.ui.plain"), Some("/out/plain.tup".into()), &Value::Null).unwrap_err();
+    assert!(e.contains("instruction budget"), "{e}");
+    assert!(written.borrow().is_empty(), "nothing written");
+    crate::io::export(&mut app, Some("plugin.test.ui.heavy"), Some("/out/heavy.tuh".into()), &Value::Null).unwrap();
+    assert_eq!(names(&written), ["/out/heavy.tuh"]);
+    for id in ["test.ui.plain", "test.ui.heavy"] {
+        app.run("plugin.remove", json!({"id": id})).unwrap();
+    }
 }
 
 /// [`app`] with a second drawing that has no ellipse, the first active and saved in `dir`, so it
@@ -147,7 +173,10 @@ fn an_exporter_is_told_its_file_whatever_the_options_are() {
     crate::io::export(&mut app, Some("plugin.test.ui.nulloptions"), None, &Value::Null).unwrap();
     answer_saves(&mut app);
     assert_eq!(names(&written), ["/out/plotter-job.tnb"]);
-    let sent: Value = serde_json::from_slice(&written.borrow()[0].1).unwrap();
+    let mut sent: Value = serde_json::from_slice(&written.borrow()[0].1).unwrap();
+    for key in ["fuel", "timeMs"] {
+        assert!(sent["_context"].as_object_mut().unwrap().remove(key).is_some_and(|f| f.as_u64().is_some()), "{key}: {sent}");
+    }
     assert_eq!(sent, json!({"_context": {"mode": "export", "extension": "tnb", "name": "plotter-job"}}));
     app.run("plugin.remove", json!({"id": "test.ui.nulloptions"})).unwrap();
 }

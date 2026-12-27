@@ -1073,3 +1073,66 @@ fn label_links_open_their_panels() {
         assert!(!open(&bar), "{name}: a second click closes it");
     }
 }
+
+/// Toggling `showSelectionCountInControlBar` without changing the selection invalidates the
+/// retained Control slot (`control_version`) so a single selected path's hover tooltip updates
+/// immediately even when the Graphic Style group is hidden (#15449).
+#[test]
+fn toggling_selection_count_pref_updates_retained_control_bar_tooltip() {
+    use craft::ui::runtime::env::WindowKey;
+    use craft::ui::shell::AppShell;
+
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let r1 =
+        vectorcraft_doc::NodeId(app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    app.run("select.set", json!({ "ids": [r1] })).unwrap();
+    app.run("window.control.options", json!({ "group": "graphicStyle", "visible": false })).unwrap();
+
+    let mut bar = Shown::new(app, egui::vec2(1600.0, 300.0), |app, ui| {
+        let ctx = ui.ctx().clone();
+        AppShell::new(WindowKey::main())
+            .options_bar(true, |app| crate::chrome::control_version(app, &ctx), |ui, _, app| crate::chrome::control_bar(app, ui))
+            .body(|_, _, _| {})
+            .show(ui, app);
+    });
+
+    let hover_tip = |bar: &mut Shown| -> (Option<String>, Vec<String>) {
+        bar.settle();
+        let at = bar.find("Rectangle").unwrap_or_else(|| panic!("missing `Rectangle` in {:?}", bar.names())).rect.center();
+        let described = bar.find("Rectangle").and_then(|t| bar.tree().description_of(t.node).map(str::to_owned));
+        bar.frame(vec![egui::Event::PointerMoved(at)]);
+        bar.advance(2.0).frame(Vec::new()).frame(Vec::new());
+        let shown: Vec<String> = bar
+            .texts()
+            .into_iter()
+            .filter(|t| t.text.contains("Anchor Points:") || t.text.contains("Closed Paths:") || t.text.contains("Open Paths:"))
+            .map(|t| t.text)
+            .collect();
+        bar.frame(vec![egui::Event::PointerGone]).frame(Vec::new());
+        (described, shown)
+    };
+
+    bar.settle();
+    let v_off = crate::chrome::control_version(&bar.app(), bar.fixture.ctx());
+    assert!(v_off.is_some(), "single selected path with Graphic Style hidden uses the retained Control slot");
+    let (described, shown) = hover_tip(&mut bar);
+    assert!(described.is_none() && shown.is_empty(), "pref off: described={described:?}, shown={shown:?}");
+
+    // Enable the preference without changing the selection.
+    bar.app().run("prefs.set", json!({"key": "showSelectionCountInControlBar", "value": true})).unwrap();
+    let v_on = crate::chrome::control_version(&bar.app(), bar.fixture.ctx());
+    assert!(v_on.is_some() && v_on != v_off, "enabling pref must change control_version ({v_off:?} -> {v_on:?})");
+    let (described, shown) = hover_tip(&mut bar);
+    let expected = "Anchor Points: 4\nClosed Paths: 1";
+    assert_eq!(described.as_deref(), Some(expected));
+    assert!(shown.iter().any(|t| t == expected), "{shown:?}");
+
+    // Disable the preference without changing the selection.
+    bar.app().run("prefs.set", json!({"key": "showSelectionCountInControlBar", "value": false})).unwrap();
+    let v_off2 = crate::chrome::control_version(&bar.app(), bar.fixture.ctx());
+    assert!(v_off2.is_some() && v_off2 != v_on, "disabling pref must change control_version ({v_on:?} -> {v_off2:?})");
+    let (described, shown) = hover_tip(&mut bar);
+    assert!(described.is_none() && shown.is_empty(), "pref off again: described={described:?}, shown={shown:?}");
+}

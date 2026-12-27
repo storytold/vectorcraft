@@ -409,20 +409,6 @@ fn bristle_options_and_an_unknown_brush() {
     assert!(!is_open(&app));
 }
 
-/// A path painted with brush `name`, and the height of the art its stroke draws.
-fn brushed(app: &mut VectorcraftApp, name: &str) -> (vectorcraft_doc::NodeId, f64) {
-    let id = app.run("shape.line", json!({"x1": 20, "y1": 100, "x2": 280, "y2": 100})).unwrap()["id"].as_u64().unwrap();
-    let id = vectorcraft_doc::NodeId(id);
-    app.run("brush.apply", json!({ "name": name, "ids": [id.0] })).unwrap();
-    (id, drawn_height(app, id))
-}
-
-fn drawn_height(app: &VectorcraftApp, id: vectorcraft_doc::NodeId) -> f64 {
-    let st = app.session.active().unwrap();
-    let pieces = vectorcraft_brush::node_pieces(&st.doc, st.doc.node(id).unwrap()).unwrap();
-    vectorcraft_brush::pieces_bounds(&pieces).unwrap().height()
-}
-
 /// With another drawing in front, the Key Color swatches keep the names and colors that the profile of the drawing the
 /// dialog opened on gives them.
 #[test]

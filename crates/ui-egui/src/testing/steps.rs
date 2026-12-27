@@ -364,8 +364,12 @@ pub mod dialogs {
     }
 
     pub mod three_d {
-        pub fn open(app: &mut crate::VectorcraftApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
-            crate::dialogs::three_d::open(app, p)
+        pub fn open(
+            app: &mut crate::VectorcraftApp,
+            p: &serde_json::Value,
+            effects: Option<crate::dialogs::effect::ReadEffects>,
+        ) -> Result<serde_json::Value, String> {
+            crate::dialogs::three_d::open(app, p, effects)
         }
 
         pub fn with_fields<R>(

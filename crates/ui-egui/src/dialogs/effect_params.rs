@@ -71,6 +71,8 @@ pub(crate) fn loads_texture(id: &str) -> bool {
 pub(super) const TRANSFORM: &str = "distort.transform";
 /// Scribble (Effect › Stylize › Scribble…).
 pub(super) const SCRIBBLE: &str = "stylize.scribble";
+/// Vector Bevel (Effect › Stylize › Vector Bevel…).
+pub(super) const VECTOR_BEVEL: &str = vectorcraft_effects::VECTOR_BEVEL;
 /// The Zig Zag effect (Effect › Distort & Transform › Zig Zag…).
 pub(super) const ZIG_ZAG: &str = "distort.zigZag";
 /// The Roughen effect (Effect › Distort & Transform › Roughen…).
@@ -110,6 +112,7 @@ pub(crate) fn effect_params(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> 
         GLASS | TEXTURIZER | ROUGH_PASTELS => effect_rows::textured(cx, fields),
         TRANSFORM => effect_rows::transform(cx, fields),
         SCRIBBLE => effect_rows::scribble(cx, fields),
+        VECTOR_BEVEL => effect_rows::vector_bevel(cx, fields),
         ZIG_ZAG | ROUGHEN => effect_rows::distort(cx, fields),
         PUCKER_BLOAT => effect_rows::pucker_bloat(cx, fields),
         TWEAK => effect_rows::tweak(cx, fields),
@@ -368,6 +371,8 @@ pub(super) fn choices(effect: &str, key: &str) -> Option<form::Choices> {
         ("video.deinterlace", "eliminate") => Some(&[("Odd Fields", "odd"), ("Even Fields", "even")]),
         ("video.deinterlace", "create") => Some(&[("Duplication", "duplication"), ("Interpolation", "interpolation")]),
         ("stylize.innerGlow", "source") => Some(&[("Center", "center"), ("Edge", "edge")]),
+        ("stylize.vectorBevel", "direction") => Some(&[("To Inside", "inside"), ("To Outside", "outside")]),
+        ("stylize.vectorBevel", "join") => Some(&[("Miter", "miter"), ("Round", "round"), ("Bevel", "bevel")]),
         ("stylize.dropShadow", "shade") => Some(SHADES),
         ("path.offsetPath", "joins") => Some(&[("Miter", "miter"), ("Round", "round"), ("Bevel", "bevel")]),
         ("distort.roughen" | "distort.zigZag", "points") => Some(&[("Smooth", "smooth"), ("Corner", "corner")]),
@@ -386,6 +391,9 @@ pub(super) fn own_choices(effect: &str, key: &str, cmyk: bool) -> Option<Vec<(&'
     let c3 = |s: &'static str| crate::i18n::tr_ctx(crate::i18n::current(), "3d", s);
     Some(match (effect, key) {
         (vectorcraft_effects::REVOLVE | vectorcraft_effects::CLASSIC_REVOLVE, "edge") => vec![(tl!("Left"), "left"), (tl!("Right"), "right")],
+        (vectorcraft_effects::VECTOR_BEVEL, "profile") => {
+            vectorcraft_effects::vector_bevel::PROFILES.iter().map(|(id, label)| (tl!(*label), *id)).collect()
+        }
         (
             vectorcraft_effects::REVOLVE | vectorcraft_effects::EXTRUDE | vectorcraft_effects::INFLATE | vectorcraft_effects::ROTATE,
             "shadowPosition",

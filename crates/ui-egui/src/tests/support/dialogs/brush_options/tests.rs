@@ -89,6 +89,20 @@ fn brushed_line(app: &mut VectorcraftApp, y: f64, brush: &str) -> u64 {
     id
 }
 
+/// A path painted with brush `name`, and the height of the art its stroke draws.
+fn brushed(app: &mut VectorcraftApp, name: &str) -> (vectorcraft_doc::NodeId, f64) {
+    let id = app.run("shape.line", json!({"x1": 20, "y1": 100, "x2": 280, "y2": 100})).unwrap()["id"].as_u64().unwrap();
+    let id = vectorcraft_doc::NodeId(id);
+    app.run("brush.apply", json!({ "name": name, "ids": [id.0] })).unwrap();
+    (id, drawn_height(app, id))
+}
+
+fn drawn_height(app: &VectorcraftApp, id: vectorcraft_doc::NodeId) -> f64 {
+    let st = app.session.active().unwrap();
+    let pieces = vectorcraft_brush::node_pieces(&st.doc, st.doc.node(id).unwrap()).unwrap();
+    vectorcraft_brush::pieces_bounds(&pieces).unwrap().height()
+}
+
 /// The own brush settings of the first stroke of path `id`.
 fn own_options(app: &VectorcraftApp, id: u64) -> Value {
     let st = app.session.active().unwrap().doc.node(NodeId(id)).and_then(|n| n.appearance.stroke().cloned()).unwrap();

@@ -2520,6 +2520,154 @@ fn the_control_bar_shows_selected_object_count_only_when_enabled_for_multiple_ob
     assert!(has(&bar, "(2) Mixed Objects"), "{bar:?}");
 }
 
+/// Hovering the Control bar's object label with `showSelectionCountInControlBar` enabled shows
+/// the selection's anchor point, closed path, and open path counts (omitting zero counts), and
+/// shows nothing when the preference is off or when no path geometry is selected (#15449).
+#[test]
+fn the_control_bar_object_label_shows_path_counts_on_hover_when_enabled() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = |v: serde_json::Value| vectorcraft_doc::NodeId(v["id"].as_u64().unwrap());
+    let r1 = id(app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap());
+    let r2 = id(app.run("shape.rectangle", json!({"x": 50, "y": 10, "width": 30, "height": 20})).unwrap());
+    let open = id(app.run("path.create", json!({"d": "M10 60 L40 60 L60 90"})).unwrap());
+    let text = id(app.run("text.create", json!({"x": 10, "y": 130, "text": "Hi"})).unwrap());
+    let intertwine_id = {
+        let st = app.session.active_mut().unwrap();
+        let doc = Arc::make_mut(&mut st.doc);
+        let layer_id = doc.layers[0].id;
+        let ir = doc.node(r1).unwrap().clone();
+        let io = doc.node(open).unwrap().clone();
+        let ir = vectorcraft_doc::Node { id: doc.alloc_id(), ..ir };
+        let io = vectorcraft_doc::Node { id: doc.alloc_id(), ..io };
+        let intertwine_id = doc.alloc_id();
+        doc.insert(
+            Some(layer_id),
+            usize::MAX,
+            vectorcraft_doc::Node::new(intertwine_id, vectorcraft_doc::NodeKind::Intertwine { children: vec![Arc::new(ir), Arc::new(io)] }),
+        )
+        .unwrap();
+        st.revision += 1;
+        intertwine_id
+    };
+    let mut bar = control_shown(app);
+
+    let hover_tip = |bar: &mut Shown, label: &str| -> (Option<String>, Vec<String>) {
+        bar.settle();
+        let at = bar.find(label).unwrap_or_else(|| panic!("missing `{label}` in {:?}", bar.names())).rect.center();
+        let described = bar.find(label).and_then(|t| bar.tree().description_of(t.node).map(str::to_owned));
+        bar.frame(vec![egui::Event::PointerMoved(at)]);
+        bar.advance(2.0).frame(Vec::new()).frame(Vec::new());
+        let shown: Vec<String> = bar
+            .texts()
+            .into_iter()
+            .filter(|t| t.text.contains("Anchor Points:") || t.text.contains("Closed Paths:") || t.text.contains("Open Paths:"))
+            .map(|t| t.text)
+            .collect();
+        bar.frame(vec![egui::Event::PointerGone]).frame(Vec::new());
+        (described, shown)
+    };
+
+    // Preference off: hovering "Mixed Objects" shows no path counts tooltip.
+    bar.app().run("select.set", json!({ "ids": [r1, open] })).unwrap();
+    let (described, shown) = hover_tip(&mut bar, "Mixed Objects");
+    assert!(described.is_none() && shown.is_empty(), "off by default: described={described:?}, shown={shown:?}");
+
+    // Turn preference on.
+    bar.app().run("prefs.set", json!({"key": "showSelectionCountInControlBar", "value": true})).unwrap();
+
+    // Single closed rectangle: Anchor Points + Closed Paths only (no Open Paths).
+    bar.app().run("select.set", json!({ "ids": [r1] })).unwrap();
+    let (described, shown) = hover_tip(&mut bar, "Rectangle");
+    let expected = "Anchor Points: 4\nClosed Paths: 1";
+    assert_eq!(described.as_deref(), Some(expected));
+    assert!(shown.iter().any(|t| t == expected), "{shown:?}");
+
+    // Single open 3-point path: Anchor Points + Open Paths only (no Closed Paths).
+    bar.app().run("select.set", json!({ "ids": [open] })).unwrap();
+    let (described, shown) = hover_tip(&mut bar, "Path");
+    let expected = "Anchor Points: 3\nOpen Paths: 1";
+    assert_eq!(described.as_deref(), Some(expected));
+    assert!(shown.iter().any(|t| t == expected), "{shown:?}");
+
+    // Intertwine object: walks member paths inside the Intertwine container.
+    bar.app().run("select.set", json!({ "ids": [intertwine_id] })).unwrap();
+    let (described, shown) = hover_tip(&mut bar, "Intertwine");
+    let expected = "Anchor Points: 7\nClosed Paths: 1\nOpen Paths: 1";
+    assert_eq!(described.as_deref(), Some(expected));
+    assert!(shown.iter().any(|t| t == expected), "{shown:?}");
+
+    // Blend, Envelope, and Repeat containers: walk `children`, `content`, and `source` via `Node::children`.
+    let b1 = id(bar.app().run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap());
+    let b2 = id(bar.app().run("shape.rectangle", json!({"x": 60, "y": 10, "width": 20, "height": 20})).unwrap());
+    let blend_id = id(bar.app().run("object.blend.make", json!({"ids": [b1.0, b2.0], "steps": 1})).unwrap());
+    bar.app().run("select.set", json!({ "ids": [blend_id] })).unwrap();
+    let (described, shown) = hover_tip(&mut bar, "Blend");
+    let expected = "Anchor Points: 8\nClosed Paths: 2";
+    assert_eq!(described.as_deref(), Some(expected));
+    assert!(shown.iter().any(|t| t == expected), "{shown:?}");
+
+    let e_art = id(bar.app().run("shape.rectangle", json!({"x": 100, "y": 100, "width": 60, "height": 40})).unwrap());
+    let e_top = id(bar.app().run("path.create", json!({"d": "M100 100 L130 80 L160 100 L160 140 L100 140 Z"})).unwrap());
+    bar.app().run("select.set", json!({ "ids": [e_art, e_top] })).unwrap();
+    let env_id = id(bar.app().run("object.envelope.makeWithTopObject", json!({})).unwrap());
+    bar.app().run("select.set", json!({ "ids": [env_id] })).unwrap();
+    let (described, shown) = hover_tip(&mut bar, "Envelope");
+    let expected = "Anchor Points: 4\nClosed Paths: 1";
+    assert_eq!(described.as_deref(), Some(expected));
+    assert!(shown.iter().any(|t| t == expected), "{shown:?}");
+
+    let rep_src = id(bar.app().run("path.create", json!({"d": "M10 10 L40 10 L60 40"})).unwrap());
+    bar.app().run("select.set", json!({ "ids": [rep_src] })).unwrap();
+    let rep_id = id(bar.app().run("object.repeat.mirror", json!({})).unwrap());
+    bar.app().run("select.set", json!({ "ids": [rep_id] })).unwrap();
+    let (described, shown) = hover_tip(&mut bar, "Mirror Repeat");
+    let expected = "Anchor Points: 3\nOpen Paths: 1";
+    assert_eq!(described.as_deref(), Some(expected));
+    assert!(shown.iter().any(|t| t == expected), "{shown:?}");
+
+    // Group of 2 rectangles (plus duplicate child in selection) + open path + text:
+    // 8 + 3 = 11 anchors, 2 closed paths, 1 open path; child is not double-counted.
+    bar.app().run("select.set", json!({ "ids": [r1, r2] })).unwrap();
+    let group_id = id(bar.app().run("object.group", json!({})).unwrap());
+    bar.app().session.active_mut().unwrap().selection.objects = vec![group_id, r1, open, text];
+    let (described, shown) = hover_tip(&mut bar, "(3) Mixed Objects");
+    let expected = "Anchor Points: 11\nClosed Paths: 2\nOpen Paths: 1";
+    assert_eq!(described.as_deref(), Some(expected));
+    assert!(shown.iter().any(|t| t == expected), "{shown:?}");
+
+    // Overlapping appearance subjects (rowless graph series group + one of its child mark paths):
+    // `appearance_selection()` retains both, and the shared visited set ensures the child mark is
+    // counted only once regardless of selection order.
+    let graph_id =
+        id(bar.app().run("graph.create", json!({"type": "column", "x": 10, "y": 10, "width": 100, "height": 80, "csv": ",s1\nQ1,1"})).unwrap());
+    let (series_group, series_mark) = {
+        let app = bar.app();
+        let doc = &app.session.active().unwrap().doc;
+        let graph = doc.node(graph_id).unwrap();
+        let sg = graph.children().unwrap().iter().find(|c| doc.is_graph_series_group(c)).expect("graph has a series group");
+        assert!(sg.appearance.items.is_empty(), "series group is rowless");
+        let mark = sg.children().unwrap().iter().find(|c| matches!(c.kind, vectorcraft_doc::NodeKind::Path { .. })).expect("series has a mark path");
+        (sg.id, mark.id)
+    };
+    bar.app().run("select.set", json!({ "ids": [series_group] })).unwrap();
+    let (sg_desc, sg_shown) = hover_tip(&mut bar, "Group");
+    assert!(sg_desc.is_some() && !sg_shown.is_empty(), "series group has path counts: {sg_desc:?}");
+    for overlapping in [vec![series_group, series_mark], vec![series_mark, series_group]] {
+        bar.app().session.active_mut().unwrap().selection.objects = overlapping;
+        assert_eq!(bar.app().session.appearance_selection().count(), 2);
+        let (described, shown) = hover_tip(&mut bar, "(2) Mixed Objects");
+        assert_eq!(described, sg_desc);
+        assert_eq!(shown, sg_shown);
+    }
+
+    // Single text object (no paths): no path counts tooltip.
+    bar.app().run("select.set", json!({ "ids": [text] })).unwrap();
+    let (described, shown) = hover_tip(&mut bar, "Type");
+    assert!(described.is_none() && shown.is_empty(), "text has no paths: described={described:?}, shown={shown:?}");
+}
+
 /// A group of options that is off takes no room in the Control bar: with Fill and Stroke, Opacity
 /// and Graphic Style off, or Transform off, the Align buttons fit a narrower window, and the panel
 /// menu button still shows there.
@@ -4383,4 +4531,33 @@ fn regular_width_tab_titles_widens_the_document_tabs() {
     let fallback = widths(&mut bar, "regularWidthTabTitles", false);
     assert_eq!(fallback, without_face, "both settings use the label face when the condensed face is absent");
     assert_eq!(fallback, regular, "the fallback widths match the regular-width titles");
+}
+
+/// User Interface › Compact Tabs shrinks standard document tabs while leaving Large Tabs at their own height.
+#[test]
+fn compact_tabs_shrinks_standard_document_tabs_but_not_large_tabs() {
+    use craft::ui::contract::Role;
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 100, "height": 100, "name": "Poster draft one"})).unwrap();
+    app.run("file.new", json!({"width": 100, "height": 100, "name": "Second sheet"})).unwrap();
+    let mut bar = Shown::new(app, egui::vec2(1600.0, 200.0), tabs_with_views);
+    let heights = |bar: &mut Shown, key: &str, on: bool| -> Vec<f32> {
+        bar.app().run("prefs.set", json!({"key": key, "value": on})).unwrap();
+        bar.settle();
+        bar.fixture.by_role(Role::TAB).iter().map(|tab| tab.rect.height()).collect()
+    };
+    let standard = heights(&mut bar, "compactTabs", false);
+    let compact = heights(&mut bar, "compactTabs", true);
+    assert_eq!(standard.len(), 2, "both document tabs are shown: {standard:?}");
+    assert_eq!(compact.len(), 2, "both compact tabs are shown: {compact:?}");
+    for at in 0..2 {
+        assert!(compact[at] < standard[at], "tab {at} shrinks when compactTabs is on: {compact:?} vs {standard:?}");
+    }
+    let large_compact = heights(&mut bar, "largeTabs", true);
+    let large_standard = heights(&mut bar, "compactTabs", false);
+    assert_eq!(large_compact.len(), 2, "both large tabs are shown: {large_compact:?}");
+    for at in 0..2 {
+        assert!((large_compact[at] - large_standard[at]).abs() < 0.01, "large tab {at} keeps its height: {large_compact:?} vs {large_standard:?}");
+    }
 }

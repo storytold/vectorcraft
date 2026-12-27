@@ -1487,6 +1487,54 @@ struct Mixed {
     effect_targets_match: bool,
 }
 
+/// Path geometry counts across the outermost selected objects, cached on [`Summary`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PathCounts {
+    pub anchors: usize,
+    pub closed_paths: usize,
+    pub open_paths: usize,
+}
+
+fn count_path_geometry(n: &Node, counts: &mut PathCounts, seen: &mut HashSet<NodeId>) {
+    if !seen.insert(n.id) {
+        return;
+    }
+    if let vectorcraft_doc::NodeKind::Path { path, guide: false, .. } = &n.kind {
+        for sp in &path.subpaths {
+            if sp.anchors.is_empty() {
+                continue;
+            }
+            counts.anchors += sp.anchors.len();
+            if sp.closed {
+                counts.closed_paths += 1;
+            } else {
+                counts.open_paths += 1;
+            }
+        }
+    } else if let Some(children) = n.children() {
+        for c in children {
+            count_path_geometry(c, counts, seen);
+        }
+    }
+}
+
+fn path_counts(app: &VectorcraftApp) -> PathCounts {
+    let mut counts = PathCounts::default();
+    let mut seen = HashSet::new();
+    if type_paths_selected(app) {
+        for n in app.session.appearance_selection() {
+            if let Some(tp) = type_path_node(n) {
+                count_path_geometry(&tp, &mut counts, &mut seen);
+            }
+        }
+        return counts;
+    }
+    for n in app.session.appearance_selection() {
+        count_path_geometry(n, &mut counts, &mut seen);
+    }
+    counts
+}
+
 /// The selection's [`object_label`] and [`mixed`] summary for the active document as of one
 /// revision and one list of appearance subjects ([`vectorcraft_doc::Selection::subjects`]), shared by
 /// the Control bar and the Appearance panel ([`summary`]).
@@ -1505,12 +1553,19 @@ pub(crate) struct Summary {
     pub(crate) count: usize,
     /// [`mixed`] of these subjects, worked out the first time the Appearance panel asks for it.
     mixed: OnceLock<Option<Mixed>>,
+    /// [`PathCounts`] of these subjects, worked out lazily when the Control bar tooltip asks for it.
+    path_counts: OnceLock<PathCounts>,
 }
 
 impl Summary {
     /// [`mixed`] of the subjects this summary was made for.
     fn mixed<'a>(&'a self, app: &VectorcraftApp) -> Option<&'a Mixed> {
         self.mixed.get_or_init(|| mixed(app)).as_ref()
+    }
+
+    /// Anchor point, closed path, and open path counts across these subjects.
+    pub(crate) fn path_counts(&self, app: &VectorcraftApp) -> PathCounts {
+        *self.path_counts.get_or_init(|| path_counts(app))
     }
 }
 
@@ -1540,6 +1595,7 @@ pub(crate) fn summary(app: &mut VectorcraftApp) -> Option<Arc<Summary>> {
         label,
         count,
         mixed: OnceLock::new(),
+        path_counts: OnceLock::new(),
     });
     app.canvas.appearance_summary = Some(s.clone());
     Some(s)
