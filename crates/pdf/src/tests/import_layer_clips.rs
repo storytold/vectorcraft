@@ -178,6 +178,23 @@ fn one_clip_round_the_sublayers_of_a_layer_is_its_clipping_path() {
     assert_eq!(stroked, ["0 P clipping", "1 clip -/green", "1 A", "2 red/-", "1 B", "2 blue/-"], "with a stroke over it");
 }
 
+/// A layer with a sublayer between its own overlapping art, in one clip round all of it, opens clipping
+/// with that art below and above the sublayer. The fill and the stroke of the clip's outline, the lowest
+/// and the topmost art of the layer, go on the clipping path.
+#[test]
+fn a_clipping_layer_with_a_sublayer_between_its_own_art_opens_clipping() {
+    let blue_on_a = "/OC /MC1 BDC 0 0 1 rg 40 10 30 30 re f EMC";
+    let (red, green) = ("1 0 0 rg 20 10 30 30 re f", "0 1 0 rg 60 10 30 30 re f");
+    let page =
+        |below: &str, above: &str, stroke: &str| opened(&format!("/OC /MC0 BDC {CLIP} {below} {blue_on_a} {above} Q {stroke} EMC"), "[{0} [{1}]]");
+    let expected = ["0 P clipping", "1 clip -/-", "1 red/-", "1 A", "2 blue/-", "1 green/-"];
+    assert_eq!(page(red, green, ""), expected, "own art below and above the sublayer");
+    let filled = format!("0 1 0 rg {TRIANGLE} f");
+    let stroked = format!("0 1 0 RG {TRIANGLE} S");
+    let expected = ["0 P clipping", "1 clip green/green", "1 A", "2 blue/-", "1 red/-"];
+    assert_eq!(page(&filled, red, &stroked), expected, "the outline of the clip filled below the sublayer and stroked over it");
+}
+
 /// One clipping path has one opacity, so a fill of another opacity than the stroke stays art under it.
 #[test]
 fn a_fill_and_a_stroke_of_two_opacities_are_not_both_on_the_clipping_path() {
