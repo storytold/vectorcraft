@@ -152,7 +152,9 @@ fn fit(s: &mut Session, p: &Value) -> Result<Value> {
         (path, ids)
     } else {
         if let Some(key) = ["id", "ids", "at", "start", "distance", "contour"].into_iter().find(|k| given(p, k).is_some()) {
-            return Err(bad(C, format!("`{key}` needs `path`")));
+            // `id` is `ids` of one, so both have one message.
+            let key = if matches!(key, "id" | "ids") { "`id` or `ids`".to_string() } else { format!("`{key}`") };
+            return Err(bad(C, format!("{key} needs `path`")));
         }
         if let Some((text, path)) = selected_pair(s) {
             (path, vec![text])
