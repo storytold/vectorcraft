@@ -634,6 +634,9 @@ mod tests {
     fn graph_design_type_loads_and_keeps_document_fonts() {
         use vectorcraft_doc::{CharStyle, GraphDesign, Node, NodeId, TextObject};
 
+        if !crate::tests::in_own_process("cmd::documentfonts::tests::graph_design_type_loads_and_keeps_document_fonts") {
+            return;
+        }
         let dir = vectorcraft_testkit::TempDir::new("document-font-graph-design");
         std::fs::create_dir(dir.join("Fonts")).unwrap();
         let family = "Beside Graph Design Sans";
@@ -668,6 +671,9 @@ mod tests {
     /// A prepared export of 3D assets still draws in the font next to its document after that document closes.
     #[test]
     fn a_prepared_3d_export_keeps_the_fonts_of_a_closed_document() {
+        if !crate::tests::in_own_process("cmd::documentfonts::tests::a_prepared_3d_export_keeps_the_fonts_of_a_closed_document") {
+            return;
+        }
         let dir = vectorcraft_testkit::TempDir::new("document-font-3d-export");
         std::fs::create_dir(dir.join("Fonts")).unwrap();
         let family = "Beside Extruded Sans";
@@ -697,6 +703,9 @@ mod tests {
     /// came with closes.
     #[test]
     fn a_composite_font_of_the_document_in_front_leaves_the_others_their_fonts() {
+        if !crate::tests::in_own_process("cmd::documentfonts::tests::a_composite_font_of_the_document_in_front_leaves_the_others_their_fonts") {
+            return;
+        }
         let dir = vectorcraft_testkit::TempDir::new("document-font-composite-name");
         std::fs::create_dir(dir.join("Fonts")).unwrap();
         let family = "Beside Composite Name Sans";
@@ -929,7 +938,11 @@ mod tests {
     fn a_font_read_outside_the_read_roots_is_not_given_out_once_a_file_inside_takes_its_path() {
         use crate::file_access::confine;
 
-        let _fonts = crate::adding_fonts();
+        if !crate::tests::in_own_process(
+            "cmd::documentfonts::tests::a_font_read_outside_the_read_roots_is_not_given_out_once_a_file_inside_takes_its_path",
+        ) {
+            return;
+        }
         let swapped = Swapped::new("document-font-given", "Beside Given Sans");
         let (dir, fonts) = (&swapped.dir, swapped.dir.join("allowed/Fonts"));
         std::fs::rename(&fonts, dir.join("kept")).unwrap();
@@ -961,7 +974,9 @@ mod tests {
     fn a_snapshot_keeps_the_copy_its_caller_may_read_when_that_document_closes() {
         use crate::file_access::confine;
 
-        let _fonts = crate::adding_fonts();
+        if !crate::tests::in_own_process("cmd::documentfonts::tests::a_snapshot_keeps_the_copy_its_caller_may_read_when_that_document_closes") {
+            return;
+        }
         let swapped = Swapped::new("document-font-snapshot", "Beside Snapshot Copy Sans");
         let outside = swapped.dir.join("outside/a.ttf");
         std::fs::copy(&swapped.path, &outside).unwrap();
@@ -981,7 +996,11 @@ mod tests {
     fn a_closed_documents_copy_inside_the_read_roots_does_not_give_out_anothers_outside() {
         use crate::file_access::confine;
 
-        let _fonts = crate::adding_fonts();
+        if !crate::tests::in_own_process(
+            "cmd::documentfonts::tests::a_closed_documents_copy_inside_the_read_roots_does_not_give_out_anothers_outside",
+        ) {
+            return;
+        }
         let swapped = Swapped::new("document-font-released", "Beside Released Copy Sans");
         let outside = swapped.dir.join("outside/a.ttf");
         std::fs::copy(&swapped.path, &outside).unwrap();

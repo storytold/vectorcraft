@@ -190,6 +190,9 @@ fn shapes_in_freehand_text_stay_on_the_baseline_in_a_font_beside_the_drawing() {
     use vectorcraft_freehand::synth::{ShapeDamage, shapes_in_text_of};
     use vectorcraft_text::test_fonts::{HEIGHT_FAMILY, height_font};
 
+    if !crate::tests::in_own_process("cmd::fileio::tests_freehand::shapes_in_freehand_text_stay_on_the_baseline_in_a_font_beside_the_drawing") {
+        return;
+    }
     let dir = vectorcraft_testkit::TempDir::new("freehand-shapes-beside-font");
     std::fs::create_dir(dir.join("Fonts")).unwrap();
     std::fs::write(dir.join("Fonts").join("Tall.ttf"), height_font(true).unwrap()).unwrap();
