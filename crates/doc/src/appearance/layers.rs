@@ -58,9 +58,13 @@ impl Effect {
         if self.id != other.id || self.visible != other.visible || !takes_on_art(&self.id) {
             return false;
         }
-        let (Some(a), Some(b)) = (self.params.as_object(), other.params.as_object()) else { return false };
-        let rest = |params: &serde_json::Map<String, serde_json::Value>| params.keys().filter(|key| *key != ON_ART).count();
-        rest(a) == rest(b) && a.iter().all(|(key, value)| key == ON_ART || b.get(key) == Some(value))
+        // An effect saved without parameters has null for them.
+        let (a, b) = (&self.params, &other.params);
+        if ![a, b].iter().all(|params| params.is_object() || params.is_null()) {
+            return false;
+        }
+        let rest = |params: &serde_json::Value| params.as_object().map_or(0, |params| params.keys().filter(|key| *key != ON_ART).count());
+        rest(a) == rest(b) && a.as_object().into_iter().flatten().all(|(key, value)| key == ON_ART || b.get(key) == Some(value))
     }
 }
 

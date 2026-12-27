@@ -1237,7 +1237,16 @@ fn editor_rows(app: &VectorcraftApp, e: &Effect, values: &serde_json::Map<String
         rows.retain(|row| row.key != "texturePath");
     }
     // An effect with no rows of its own (a plug-in since removed) shows its values as they are.
-    if rows.is_empty() { stored_params(&effect, values) } else { rows }
+    if rows.is_empty() {
+        return stored_params(&effect, values);
+    }
+    // The dialogs of Scribble and Convert to Shape have no row for `onArt`.
+    if vectorcraft_effects::takes_on_art(&e.id)
+        && let Some((key, on)) = values.get_key_value(vectorcraft_doc::appearance::ON_ART)
+    {
+        rows.extend(stored_params(&effect, &serde_json::Map::from_iter([(key.clone(), on.clone())])));
+    }
+    rows
 }
 
 /// What the inline editor of effect `id` sends for `rows` edited from `before` to `after`: the

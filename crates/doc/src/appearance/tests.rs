@@ -649,6 +649,9 @@ fn effects_that_differ_only_in_on_art_are_one_shared_row() {
     for other in [turned, more, hidden, Appearance::default()] {
         assert!(!on_path.same_effect_rows(&other) && !other.same_effect_rows(&on_path), "{other:?}");
     }
+    let new = with(effect("path.outlineStroke", serde_json::json!({"onArt": true})));
+    let without_params = with(effect("path.outlineStroke", serde_json::Value::Null));
+    assert!(new.same_effect_rows(&without_params) && without_params.same_effect_rows(&new));
     // Among several, the equal one is the match, and the one that differs in the option only beside it.
     let (on, off) = (on_path.effects[0].clone(), on_group.effects[0].clone());
     let feather = effect("stylize.feather", serde_json::json!({"radius": 5}));
