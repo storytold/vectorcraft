@@ -347,7 +347,8 @@ impl Session {
         // none were. Those picked together with the selection still move with it.
         let mut mesh_points =
             (Self::picks_mesh_points(id) && Self::picks_mesh_points(self.tool.id())).then(|| self.tool.held_mesh_points().cloned()).flatten();
-        let mut join_selection = self.tool.mesh_points_join_selection();
+        // Read before the deactivation, in which the Mesh tool lets its points go.
+        let join_selection = self.tool.mesh_points_join_selection();
         // Transfer the pending restoration with the range. Without a handoff, deactivation
         // can restore the prior selection.
         let before_text = text_selection.as_ref().and_then(|_| self.tool.replace_text_reselection(None));
@@ -364,7 +365,6 @@ impl Session {
             && !restored.is_empty()
         {
             *points = restored.clone();
-            join_selection = self.tool.mesh_points_join_selection();
         }
         self.keep_tool_settings();
         let from = self.tool.id();

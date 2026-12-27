@@ -745,7 +745,8 @@ impl MeshEdit {
         (self.focus, self.lost_focus, self.click, self.lost_click) = (None, None, None, None);
     }
 
-    /// Pick the points `picked` alone, during a drag too. The focused point and a click that waits
+    /// Replace the picked points with `picked`, during a drag too. Whether they move with the selection stays as it
+    /// was ([`Self::set_joins_selection`]). The focused point and a click that waits
     /// for its release stay when their points are among them. A dropped focus comes back when
     /// the picks grow to include it again and no other point is focused, and a dropped click comes
     /// back during the same drag when its points come back.

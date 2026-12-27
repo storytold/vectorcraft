@@ -1004,6 +1004,56 @@ fn a_marquee_of_the_lent_direct_selection_picks_points_with_the_selection() {
     assert_eq!(drag_square(&mut s, m, square), [(60.0, 10.0), (60.0, 60.0)]);
 }
 
+/// Points a marquee picked with a whole path move with it in a drag of one of them by Direct Selection lent to the
+/// Mesh tool.
+#[test]
+fn the_lent_direct_selection_moves_marquee_picks_with_the_selection() {
+    let (mut s, m, square) = mesh_and_square(Point::new(50.0, -5.0), Point::new(160.0, 70.0));
+    let v = ViewInfo::default();
+    s.select_tool("mesh", v).unwrap();
+    let (mesh, path) = (points(&s, m), points(&s, square));
+    for (kind, x, y) in [(PointerKind::Down, 60.0, 10.0), (PointerKind::Drag, 83.0, 41.0), (PointerKind::Up, 83.0, 41.0)] {
+        s.pointer(&PointerEvent::new(kind, x, y).with_mods(Mods { cmd: true, ..Mods::default() }), v).unwrap();
+    }
+    assert_eq!(s.tool_id(), "mesh");
+    let (points_moved, by) = moved(&mesh, &points(&s, m));
+    assert_eq!(points_moved, [(60.0, 10.0), (60.0, 60.0)]);
+    let (anchors_moved, anchors_by) = moved(&path, &points(&s, square));
+    assert_eq!(anchors_moved.len(), 4);
+    assert!((by.unwrap() - anchors_by.unwrap()).hypot() < 1e-9, "{by:?} and {anchors_by:?}");
+}
+
+/// A Shift marquee of the lent Direct Selection that adds a path and no mesh point joins the point picked before to
+/// the selection.
+#[test]
+fn a_shift_marquee_of_the_lent_direct_selection_joins_the_point_picked_before() {
+    let (mut s, m, square) = mesh_and_square(Point::new(300.0, 300.0), Point::new(320.0, 320.0));
+    s.execute("select.set", &json!({"ids": [m.0]})).unwrap();
+    let v = ViewInfo::default();
+    s.select_tool("mesh", v).unwrap();
+    press(&mut s, m, 1, Mods::default());
+    for (kind, x, y) in [(PointerKind::Down, 90.0, -5.0), (PointerKind::Drag, 160.0, 70.0), (PointerKind::Up, 160.0, 70.0)] {
+        s.pointer(&PointerEvent::new(kind, x, y).with_mods(Mods { cmd: true, shift: true, ..Mods::default() }), v).unwrap();
+    }
+    assert_eq!((s.tool_id(), s.tool_mesh_points().unwrap().len()), ("mesh", 1));
+    let selection = &s.doc().unwrap().selection;
+    assert!(selection.contains(square) && selection.anchors.is_empty(), "the square is selected whole");
+    assert_eq!(drag_square(&mut s, m, square), [(60.0, 10.0)]);
+}
+
+/// A Shift loop that adds a mesh point joins it and the point clicked before to the path selected already.
+#[test]
+fn a_shift_loop_round_a_mesh_point_joins_the_points_to_the_selection() {
+    let (mut s, m, square) = mesh_and_square(Point::new(300.0, 300.0), Point::new(320.0, 320.0));
+    s.execute("select.set", &json!({"ids": [m.0]})).unwrap();
+    s.select_tool("mesh", ViewInfo::default()).unwrap();
+    press(&mut s, m, 1, Mods::default());
+    s.execute("select.add", &json!({"ids": [square.0]})).unwrap();
+    lasso(&mut s, Point::new(50.0, 50.0), Point::new(70.0, 70.0), Mods { shift: true, ..Mods::default() });
+    assert_eq!(s.tool_mesh_points().unwrap().len(), 2);
+    assert_eq!(drag_square(&mut s, m, square), [(60.0, 10.0), (60.0, 60.0)]);
+}
+
 /// A point picked alone with the lent Direct Selection is no longer picked with the selection: the mesh moves whole
 /// with the path.
 #[test]
