@@ -453,7 +453,7 @@ mod tests {
                 let black = font.axes().location([("wght", 900.)]);
                 let points = font.gvar().map_err(error)?.phantom_point_deltas(&glyf, &loca, black.coords(), skrifa::GlyphId::new(glyph.0.into()));
                 let points = points.map_err(error)?.ok_or("Missing variations")?;
-                assert!(points[2..].iter().all(|point| (point.x.to_f64(), point.y.to_f64()) == (0., 0.)), "{points:?}");
+                assert_eq!(points[2..].iter().map(|point| (point.x.to_f64(), point.y.to_f64())).collect::<Vec<_>>(), [(0., 0.); 2]);
             }
         }
         Ok(())
