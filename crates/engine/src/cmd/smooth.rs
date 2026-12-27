@@ -556,19 +556,28 @@ fn smooth_open_run(segs: &[Seg], flow: f64, tol: f64, fixed_start: Option<Vec2>,
 
 /// Smooth a whole subpath at slider `level` with refit tolerance `tol`.
 fn smooth_subpath(sp: &SubPath, level: f64, tol: f64) -> SubPath {
+    smooth_subpath_with_origins(sp, level, tol).0
+}
+
+/// Smooth a whole subpath at slider `level` with refit tolerance `tol`, returning surviving
+/// `(original_anchor, new_anchor)` pairs for endpoints and preserved hairpin turn-backs.
+fn smooth_subpath_with_origins(sp: &SubPath, level: f64, tol: f64) -> (SubPath, Vec<(usize, usize)>) {
+    let identity = || (sp.clone(), (0..sp.anchors.len()).map(|i| (i, i)).collect());
     let segs = subpath_segs(sp);
     if segs.is_empty() || tol <= 0.0 {
-        return sp.clone();
+        return identity();
     }
     let n = segs.len();
     if sp.closed {
         let hairpins: Vec<usize> = (0..n).filter(|&i| turn_deg(&segs[(i + n - 1) % n], &segs[i]) > SMOOTH_CORNER_DEG).collect();
         if hairpins.is_empty() {
             let flow = flow_closed_amount(level);
-            let Some(pts) = sample_run(&segs, tol) else { return sp.clone() };
-            let Some(smoothed) = flow_loop(&pts, flow) else { return sp.clone() };
+            let Some(pts) = sample_run(&segs, tol) else { return identity() };
+            let Some(smoothed) = flow_loop(&pts, flow) else { return identity() };
             let fitted = fit_closed_smoothed(&smoothed, tol);
-            return segs_to_subpath(&fitted, true).unwrap_or_else(|| sp.clone());
+            let Some(fit) = segs_to_subpath(&fitted, true) else { return identity() };
+            let kept = if fit == *sp { (0..sp.anchors.len()).map(|i| (i, i)).collect() } else { Vec::new() };
+            return (fit, kept);
         }
         // Cut at hairpin turn-backs and smooth each piece between them as an open run.
         let flow = flow_open_amount(level);
@@ -584,11 +593,13 @@ fn smooth_subpath(sp: &SubPath, level: f64, tol: f64) -> SubPath {
                 None => out.extend_from_slice(piece),
             }
         }
-        let Some(fit) = segs_to_subpath(&out, true) else { return sp.clone() };
-        return match sp.anchors.first() {
+        let Some(fit) = segs_to_subpath(&out, true) else { return identity() };
+        let fit = match sp.anchors.first() {
             Some(a) => start_nearest(fit, a.p, sp),
             None => fit,
         };
+        let kept = if fit == *sp { (0..sp.anchors.len()).map(|i| (i, i)).collect() } else { Vec::new() };
+        return (fit, kept);
     }
     // Open subpath: cut only at hairpin turn-backs.
     let flow = flow_open_amount(level);
@@ -596,14 +607,16 @@ fn smooth_subpath(sp: &SubPath, level: f64, tol: f64) -> SubPath {
     cuts.insert(0, 0);
     cuts.push(n);
     let mut out = Vec::new();
+    let mut kept = vec![(0usize, 0usize)];
     for w in cuts.windows(2) {
         let piece = &segs[w[0]..w[1]];
         match smooth_open_run(piece, flow, tol, None, None) {
             Some(fit) => out.extend(fit),
             None => out.extend_from_slice(piece),
         }
+        kept.push((w[1], out.len()));
     }
-    let Some(mut result) = segs_to_subpath(&out, false) else { return sp.clone() };
+    let Some(mut result) = segs_to_subpath(&out, false) else { return identity() };
     // Guarantee exact open endpoint positions.
     if let (Some(orig_a), Some(new_a)) = (sp.anchors.first(), result.anchors.first_mut()) {
         new_a.p = orig_a.p;
@@ -613,7 +626,8 @@ fn smooth_subpath(sp: &SubPath, level: f64, tol: f64) -> SubPath {
         new_b.p = orig_b.p;
         new_b.h_out = orig_b.p;
     }
-    result
+    kept.retain(|&(old, new)| sp.anchors.get(old).zip(result.anchors.get(new)).is_some_and(|(o, f)| o.p == f.p));
+    (result, kept)
 }
 
 /// `a` with its out (`out`) or in handle replaced by `h`, keeping smooth kind only when handles stay aligned.
@@ -795,26 +809,6 @@ fn identity_part(path: &PathData, segments: Option<&BTreeSet<(usize, usize)>>) -
     SimplifiedPart { path: path.clone(), segments: segs, anchors }
 }
 
-/// Map surviving endpoint anchors after smoothing a whole subpath.
-fn whole_subpath_origins(si: usize, orig: &SubPath, fit: &SubPath, out: &mut BTreeMap<(usize, usize), (usize, usize)>) {
-    if !orig.closed {
-        if let (Some(oa), Some(fa)) = (orig.anchors.first(), fit.anchors.first())
-            && oa.p == fa.p
-        {
-            out.insert((si, 0), (si, 0));
-        }
-        if let (Some(ob), Some(fb)) = (orig.anchors.last(), fit.anchors.last())
-            && ob.p == fb.p
-        {
-            out.insert((si, orig.anchors.len() - 1), (si, fit.anchors.len() - 1));
-        }
-    } else if orig == fit {
-        for i in 0..orig.anchors.len() {
-            out.insert((si, i), (si, i));
-        }
-    }
-}
-
 /// Smooth whole subpaths of `path` at slider `level` (`0..=100`).
 ///
 /// Level `0` returns `path` unchanged.
@@ -842,8 +836,8 @@ pub(crate) fn smooth_level_with_origin(path: &PathData, level: f64) -> Simplifie
     let mut anchors = BTreeMap::new();
     let mut segments = BTreeSet::new();
     for (si, sp) in path.subpaths.iter().enumerate() {
-        let fit = smooth_subpath(sp, level, tol);
-        whole_subpath_origins(si, sp, &fit, &mut anchors);
+        let (fit, kept) = smooth_subpath_with_origins(sp, level, tol);
+        anchors.extend(kept.into_iter().map(|(old, new)| ((si, old), (si, new))));
         segments.extend((0..fit.segment_count()).map(|seg| (si, seg)));
         subpaths.push(fit);
     }
@@ -870,8 +864,8 @@ pub(crate) fn smooth_part(path: &PathData, segments: &BTreeSet<(usize, usize)>, 
             anchors.extend((0..sp.anchors.len()).map(|ai| ((si, ai), (ni, ai))));
             subpaths.push(sp.clone());
         } else if !picked.contains(&false) {
-            let fit = smooth_subpath(sp, level, tol);
-            whole_subpath_origins(si, sp, &fit, &mut anchors);
+            let (fit, kept) = smooth_subpath_with_origins(sp, level, tol);
+            anchors.extend(kept.into_iter().map(|(old, new)| ((si, old), (ni, new))));
             runs.extend((0..fit.segment_count()).map(|i| (ni, i)));
             subpaths.push(fit);
         } else {
