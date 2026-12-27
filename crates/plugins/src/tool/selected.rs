@@ -1,6 +1,6 @@
 //! An event tells a tool with `doc.read` about the selected ruler guides, the selected objects,
-//! the objects inside selected groups, and the anchors of their paths near the pointer. A tool that
-//! answers with a [`Transform`](super::Transform) works out its pivot and its snapping from them.
+//! the objects inside selected groups and layers, and the anchors of their paths near the pointer.
+//! A tool that answers with a [`Transform`](super::Transform) works out its pivot and its snapping from them.
 
 use std::collections::VecDeque;
 
@@ -11,7 +11,7 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind, SymbolBoxes};
 use super::{Gesture, REACH};
 use crate::objects::rect_json;
 
-/// Most objects of the selection one event lists, the ones inside groups included.
+/// The maximum number of objects one event lists, including those inside groups and layers.
 pub const MAX_SELECTION_OBJECTS: usize = 256;
 
 /// Most anchors of the selection one event lists.
@@ -32,8 +32,9 @@ pub struct SelectedArt {
 
 impl SelectedArt {
     /// Measures the selected objects `roots` in paint order. None is inside another selected object.
-    /// The object list skips group members that `hidden` reports as hidden by the view.
-    /// `picked` supplies the selection box when anchors are picked with Direct Selection.
+    /// The object list skips members that `hidden` reports as hidden by the view.
+    /// When anchors are picked with Direct Selection, `picked` supplies the box of the anchors and
+    /// any objects selected whole.
     pub fn new(doc: &Document, roots: &[NodeId], hidden: impl Fn(&Node) -> bool, picked: Option<Rect>) -> Self {
         let symbols = doc.symbol_boxes();
         let (objects, objects_omitted) = listed(doc, roots, &symbols, hidden);
@@ -80,11 +81,13 @@ impl SelectedArt {
     }
 }
 
-/// Lists `roots` before their drawn group members ([`Node::drawn_children`]), level by level.
+/// Lists `roots` before their drawn group and layer members ([`Node::drawn_children`]), level by level.
 /// It skips members hidden by the view and reports whether the limit left any objects out.
 fn listed(doc: &Document, roots: &[NodeId], symbols: &SymbolBoxes, hidden: impl Fn(&Node) -> bool) -> (Vec<Value>, bool) {
     let mut waiting: VecDeque<(&Node, Option<NodeId>)> =
         roots.iter().take(MAX_SELECTION_OBJECTS + 1).filter_map(|id| Some((doc.node(*id)?, None))).collect();
+    // A selected object can be hidden itself, or inside a hidden layer or group.
+    let drawn = |id: NodeId| doc.ancestry(id).is_some_and(|a| a.iter().all(|i| doc.node(*i).is_some_and(|n| n.visible && !hidden(n))));
     let mut objects = Vec::new();
     while let Some((n, parent)) = waiting.pop_front() {
         if objects.len() >= MAX_SELECTION_OBJECTS {
@@ -95,7 +98,7 @@ fn listed(doc: &Document, roots: &[NodeId], symbols: &SymbolBoxes, hidden: impl 
             o["parent"] = json!(parent.0);
         }
         objects.push(o);
-        if matches!(n.kind, NodeKind::Group { .. }) {
+        if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && (parent.is_some() || drawn(n.id)) {
             waiting.extend(n.drawn_children().filter(|c| !hidden(c)).take(MAX_SELECTION_OBJECTS + 1).map(|c| (&**c, Some(n.id))));
         }
     }
@@ -191,10 +194,12 @@ mod tests {
         if let NodeKind::Path { guide, .. } = &mut guide.kind {
             *guide = true;
         }
+        let child = square(&mut doc, 60.0);
+        let child_id = child.id;
         let mut template = Node::layer(doc.alloc_id(), "Template", LayerColor::Preset(0));
         if let NodeKind::Layer { template, children, .. } = &mut template.kind {
             *template = true;
-            children.push(Arc::new(square(&mut doc, 60.0)));
+            children.push(Arc::new(child));
         }
         let (guide_id, template_id, group) = (guide.id, template.id, doc.alloc_id());
         doc.insert(doc.default_layer(), 0, Node::group(group, vec![Arc::new(guide), Arc::new(template)])).unwrap();
@@ -204,13 +209,19 @@ mod tests {
         let shown = art(false, false);
         let hidden = art(true, true);
         let ids = |art: &Value| art["objects"].as_array().unwrap().iter().map(|o| o["id"].as_u64().unwrap()).collect::<Vec<_>>();
-        assert_eq!(ids(&shown), [group.0, guide_id.0, template_id.0]);
+        assert_eq!(ids(&shown), [group.0, guide_id.0, template_id.0, child_id.0]);
+        assert_eq!(shown["objects"][3]["parent"], json!(template_id.0));
         assert_eq!(ids(&art(true, false)), [group.0, guide_id.0]);
-        assert_eq!(ids(&art(false, true)), [group.0, template_id.0]);
+        assert_eq!(ids(&art(false, true)), [group.0, template_id.0, child_id.0]);
         assert_eq!(ids(&hidden), [group.0]);
         assert_eq!(hidden["bounds"], json!([10.0, 10.0, 70.0, 70.0]));
         assert_eq!(hidden["objects"][0]["bounds"], shown["objects"][0]["bounds"]);
         assert_eq!(hidden["objectsOmitted"], json!(false));
+
+        // A template layer selected itself is listed without its contents while the view hides it.
+        let layer = |hide| SelectedArt::new(&doc, &[template_id], |n| n.hidden_by_view(hide, false), None).to_json(&hover(Point::ZERO));
+        assert_eq!(ids(&layer(false)), [template_id.0, child_id.0]);
+        assert_eq!(ids(&layer(true)), [template_id.0]);
     }
 
     #[test]

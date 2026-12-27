@@ -253,10 +253,10 @@ pub struct Given<'a> {
     pub selected: Option<&'a SelectedArt>,
 }
 
-/// What a tool does to the whole selection as it was at the press: `matrix` maps its points, in
-/// document points, y down.
+/// What a tool does to the whole selection as it was at the press.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Transform {
+    /// The affine map from the selection at the press to its new position, in document points with y down.
     pub matrix: Affine,
     /// Transform a copy and leave the selected objects as they are.
     pub copy: bool,
@@ -290,7 +290,7 @@ pub struct Answer {
     pub objects: Vec<Value>,
     /// The ids of the objects among them that were in the document.
     pub ids: Vec<NodeId>,
-    /// What to do to the selection; an answer has this or `objects`, not both.
+    /// What to do to the selection. A transform requires an empty object list.
     pub transform: Option<Transform>,
     pub guides: Vec<Guide>,
     /// What it keeps until its next event: `None` keeps what it kept, `Some(null)` forgets it.

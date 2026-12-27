@@ -25,7 +25,7 @@ use craft_geom::{BezPath, Point, Rect};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::hit::outermost;
 use vectorcraft_doc::{Document, NodeId, Selection};
-use vectorcraft_effects::preview::{Measure, anchor_bounds_with};
+use vectorcraft_effects::preview::{Measure, drawn_anchor_bounds_with};
 use vectorcraft_plugins::permissions::{Permission, TRANSFORM_API};
 use vectorcraft_plugins::safe_mode::display_name;
 use vectorcraft_plugins::tool::{self as plugin, Answer, EventKind, Gesture, Given, MAX_FAILURES, REACH, SelectedArt, Transform};
@@ -591,7 +591,7 @@ fn told_of_selection(cx: &ToolContext, p: &Plugin) -> Option<SelectedArt> {
     }
     let shown = shown_selection(cx.doc, cx.selection);
     let roots = outermost(&shown, &cx.selection.in_paint_order(cx.doc));
-    let picked = anchor_bounds_with(cx.selection, &shown, Measure::default());
+    let picked = drawn_anchor_bounds_with(cx.selection, cx.doc, Measure::default());
     let (anchors, more) = crate::guides::selected_anchors(cx, MOST_ANCHORS);
     let hidden = |n: &vectorcraft_doc::Node| n.hidden_by_view(cx.hide_templates, !cx.guides_visible);
     Some(SelectedArt::new(&shown, &roots, hidden, picked).with_guides(cx.selection.guides.len()).with_anchors(anchors, more))
@@ -784,7 +784,7 @@ mod tests {
     use vectorcraft_plugins::{Limits, wat as module};
 
     use super::*;
-    use crate::testutil::cx;
+    use crate::testutil::{add_turned_blend_key, cx};
 
     const SQUARE: &str = r#"{"path":{"subpaths":[{"closed":true,"anchors":[{"p":[0,0]},{"p":[10,0]},{"p":[10,10]}]}]}}"#;
 
@@ -982,6 +982,34 @@ mod tests {
         let mut t = PluginTool::new("tools.told.not", Map::new());
         t.pointer(&cx(&d, &s, &p), &ev(PointerKind::Down, 12.0, 12.0));
         assert_eq!((t.state.1.get("selection"), t.state.1["objects"].as_array().map(Vec::len)), (None, Some(1)));
+    }
+
+    #[test]
+    fn a_picked_anchor_on_a_selected_blends_key_is_measured_where_drawn() {
+        let mut d = Document::new(400.0, 400.0);
+        let key = d.alloc_id();
+        let stored = Point::new(130.0, 100.0);
+        let line = craft_geom::SubPath::polyline(&[Point::new(70.0, 100.0), stored], false);
+        let turn = add_turned_blend_key(&mut d, Node::path(key, craft_geom::PathData::single(line), Appearance::default_art()));
+        let mut s = Selection::default();
+        s.add(d.parent_of(key).unwrap());
+        s.add(key);
+        s.anchors.insert(key, [(0, 1)].into());
+
+        let id = "tools.told.blend.anchor";
+        install(&module::tool_keeping_input(&manifest(id, transforming())));
+        let mut t = PluginTool::new(id, Map::new());
+        let at = turn * stored;
+        t.pointer(&cx(&d, &s, &Default::default()), &ev(PointerKind::Down, at.x, at.y));
+        let selection = &t.state.1["selection"];
+        let anchors = selection["anchors"].as_array().unwrap();
+        assert_eq!((anchors.len(), &anchors[0]["id"]), (1, &json!(key.0)));
+        let told = Point::new(anchors[0]["p"][0].as_f64().unwrap(), anchors[0]["p"][1].as_f64().unwrap());
+        assert!(told.distance(at) < 1e-6, "{told:?}");
+        let right = selection["bounds"][2].as_f64().unwrap();
+        let bottom = selection["bounds"][3].as_f64().unwrap();
+        assert!(right < stored.x, "the stored anchor is outside the drawn box");
+        assert!(bottom >= at.y - 1e-6, "the drawn anchor is inside the box");
     }
 
     /// A manifest's keys for a tool with `doc.read`, `ui.hover` and `more` permissions.

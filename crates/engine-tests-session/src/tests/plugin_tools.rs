@@ -556,6 +556,49 @@ fn a_transform_of_a_copy_leaves_the_selection_where_it_is() {
     assert!(copies.len() == 1 && copies != [id], "the copy is selected: {copies:?}");
 }
 
+#[test]
+fn a_plugin_named_move_keeps_its_undo_label_when_it_copies() {
+    let mut s = session();
+    square(&mut s);
+    let before = steps(&s);
+    let id = "engine.tool.named.move";
+    let mut manifest: Value = serde_json::from_str(&manifest_at(TRANSFORM_API, id, ALL)).unwrap();
+    manifest["name"] = json!("Move");
+    let copy = r#"{"transform":{"matrix":[1,0,0,1,80,0],"copy":true}}"#;
+    install(&mut s, &module::tool(&manifest.to_string(), &[("down", "{}"), ("drag", "{}"), ("up", copy)]), ALL);
+    s.select_tool(&format!("plugin.{id}"), ViewInfo::default()).unwrap();
+
+    assert!(gesture(&mut s).is_empty());
+    assert_eq!(paths(&s).len(), 2);
+    assert_eq!(steps(&s), [before.as_slice(), &["Move".to_string()]].concat());
+}
+
+#[test]
+fn a_double_click_transforms_the_selection_in_one_step_without_doc_read() {
+    let mut s = session();
+    let square = square(&mut s);
+    let before = steps(&s);
+    let was = boxes(&s, &[square]);
+    let id = "engine.tool.double.click.transform";
+    let permissions = &["ui.tool", "doc.write"];
+    let move_right = r#"{"transform":{"matrix":[1,0,0,1,80,0]}}"#;
+    let answers = [("down", "{}"), ("up", "{}"), ("doubleClick", move_right)];
+    install(&mut s, &module::tool(&manifest_at(TRANSFORM_API, id, permissions), &answers), permissions);
+    s.select_tool(&format!("plugin.{id}"), ViewInfo::default()).unwrap();
+
+    for _ in 0..2 {
+        assert!(send(&mut s, PointerKind::Down, 390.0, 390.0).is_empty());
+        assert!(send(&mut s, PointerKind::Up, 390.0, 390.0).is_empty());
+    }
+    assert_eq!(steps(&s), before);
+    assert!(send(&mut s, PointerKind::DoubleClick, 390.0, 390.0).is_empty());
+    assert_eq!(boxes(&s, &[square]), [Rect::new(180.0, 100.0, 230.0, 150.0)]);
+    assert_eq!(selected(&s), [square]);
+    assert_eq!(steps(&s), [before.as_slice(), &["Ray".to_string()]].concat());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((boxes(&s, &[square]), steps(&s)), (was, before));
+}
+
 /// A transform the document can't take ends the gesture with the reason, and after three in a row
 /// the tool stops, also when the canvas draws only the release.
 #[test]

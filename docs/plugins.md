@@ -610,16 +610,18 @@ selected groups, and selected ruler guides.
   selection by 90 degrees about (100, 100).
 - `copy`: `true` leaves the selection as it is and transforms a copy, which is then selected. The default is `false`.
 
-The document shows the transform as a preview. An event without a `transform` takes the preview back. The transform
-returned for `up` or `doubleClick` is kept as one undo step named after the plug-in, and Object › Transform › Transform
-Again repeats it. An answer with both a `transform` and `objects` is an error, and so is a `transform` in the answer to a
-hover event. The tool needs neither `doc.read` nor an object near the pointer.
+The document shows the transform as a preview. With Real-time Drawing off, the document changes only on release.
+An event without a `transform` takes the preview back. The transform returned for `up` or `doubleClick` is kept as one
+undo step named after the plug-in, and Object › Transform › Transform Again repeats it. A transform that changes
+nothing adds no undo step. An empty `objects` list is allowed with a `transform`. A nonempty `objects` list with a
+`transform` is an error, as is a `transform` in the answer to a hover event. For `transform`, `objects` and `guides`,
+`null` is the same as leaving the key out. The tool needs neither `doc.read` nor an object near the pointer.
 
-When anchors are picked with the Direct Selection tool, the transform moves only those, and with `copy` it copies the
-whole objects. The first `transform` of a gesture ends it with a message in the status bar when nothing is selected, when
-a selected object is locked, hidden, on a locked artboard or outside the isolated object, or when the selection changed
-since the press. These don't count toward the three failures in a row after which the tool stops. A transform that would
-move something past the edge of the canvas does count.
+On a path with anchors picked by the Direct Selection tool, the transform moves those anchors. It also moves any other
+objects selected whole. With `copy` it copies the whole objects. The first `transform` of a gesture ends it with a
+message in the status bar when nothing is selected, when a selected object is locked, hidden, on a locked artboard or
+outside the isolated object, or when the selection changed since the press. These don't count toward the three failures
+in a row after which the tool stops. A transform that would move something past the edge of the canvas does count.
 
 With `doc.read`, `input` has `selection` in every event, hover events included:
 
@@ -634,14 +636,16 @@ With `doc.read`, `input` has `selection` in every event, hover events included:
 
 - `count` is the number of selected objects, excluding objects inside another selected object.
 - `guides` is the number of selected ruler guides.
-- `bounds` is `[left, top, right, bottom]` for the selected objects without strokes and effects, or for the picked anchors.
-  It is `null` when no objects are selected. Group members hidden only by the view still contribute to the box.
-- `objects` lists the selected objects and their drawn group members level by level, with `parent` for the containing
-  group. It skips group members hidden by the view, such as hidden path guides or template layers.
+- `bounds` is `[left, top, right, bottom]` for the picked anchors and the objects selected whole, measured without
+  strokes and effects. It is `null` when no objects are selected. Group and layer members hidden only by the view still
+  contribute to the box.
+- `objects` lists the selected objects and their drawn group and layer members level by level, with `parent` for the
+  containing group or layer. It skips members hidden by the view, such as hidden path guides or template layers.
   `type` is `layer`, `group`, `path`, `compound`, `type`, `image`, `symbolInstance`, `blend`,
   `envelope`, `mesh`, `repeat`, `placedDocument`, `intertwine` or `guide`. `objectsOmitted` is true when some did not fit
   the [limits](#tools). These ids are for reading: only an object in the input's own `objects` can be changed by its id.
-- `anchors` lists the anchors shown for the selected paths, including paths inside groups and compound paths, within
+- `anchors` supplies snap points from the drawn paths in the selection, including paths inside groups and compound
+  paths. It skips envelope contents and anchors hidden by a clipping mask inside the selection. It lists anchors within
   8 times `tolerance` of the press or the pointer, nearest first. When a path is selected on its own inside an unselected
   clipping group, its clipped-out anchors are included because the canvas marks all its points. `id` is the path or
   compound path, and `p` is where the canvas shows the anchor. `anchorsOmitted` is true when there may be more.
