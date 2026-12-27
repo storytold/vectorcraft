@@ -1,11 +1,11 @@
 //! The cells at a row's trailing end: the target circle and the selection square.
 //!
 //! - The target circle targets its layer, group or object, with a row click's modifier rules
-//!   ([`rows::target_click`](super::rows::target_click)); dragging it carries the appearance
+//!   (`rows::target_click`); dragging it carries the appearance
 //!   ([`PanelDrag::Appearance`]) onto another row's circle (Alt copies it) or the trash. A circle
 //!   lights up while another row's appearance is held over it.
 //! - The selection square selects the row's art, with the modifier rules of
-//!   [`rows::art_click`](super::rows::art_click) (Shift selects a range of rows); a row whose art is
+//!   `rows::art_click` (Shift selects a range of rows); a row whose art is
 //!   selected shows it in its layer's colour, a row holding selected art a small one, and dragging
 //!   either onto another row moves the selected art there (Alt copies it).
 //!
@@ -48,7 +48,7 @@ enum CellPick {
     /// The circle was clicked.
     Target(Activation),
     /// The square was clicked: select the row's art, by the rules of
-    /// [`rows::art_click`](super::rows::art_click).
+    /// `rows::art_click`.
     SelectArt(Activation),
     /// Another row's appearance was dropped on the circle (Alt copies it).
     TakeAppearance { source: NodeId, copy: bool },

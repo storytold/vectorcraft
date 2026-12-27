@@ -20,10 +20,8 @@ pub trait HostCalls {
     /// (default: the app default).
     fn save_pdf_open_preset(&mut self, params: &serde_json::Value) -> Result<serde_json::Value, String>;
 
-    /// Whether a dialog or popup is open or a dialog waits to open: a script's dialog opens only over
-    /// nothing. A script's palettes ([`crate::script_palettes`]) stay open beside the documents and a
-    /// panel in an icon column's flyout shows beside them ([`VectorcraftApp::dialog_has_keys`]), so
-    /// neither is counted.
+    /// Whether an open dialog, open popup, or queued dialog blocks a script from opening its dialog.
+    /// Script palettes (`script_palettes`) and panel flyouts (`VectorcraftApp::dialog_has_keys`) can stay open.
     fn script_run_busy(&self) -> bool;
 
     /// Whether the active canvas should give its selection marks to the 3D dialog.
@@ -51,12 +49,12 @@ pub trait HostCalls {
     fn menus_state_enabled(&self, id: &str) -> bool;
 
     /// Makes the set named `name`, empty, and selects it. A name that is empty or taken, or one that would
-    /// give the set a file Load Actions… refuses ([`model::name_keeps_set_loadable`]), is an error.
+    /// give the set a file Load Actions… refuses (`model::name_keeps_set_loadable`), is an error.
     fn panels_actions_edits_new_set(&mut self, name: &str) -> Result<(), String>;
 
     /// Renames the set `set` to `name`; a selection, a collapse, the current set and an open dialog keep
     /// the set. A name that would give the set a file Load Actions… refuses, counting the steps the
-    /// recording in progress adds to it ([`model::name_keeps_set_loadable`]), is an error, and then
+    /// recording in progress adds to it (`model::name_keeps_set_loadable`), is an error, and then
     /// nothing is renamed.
     fn panels_actions_edits_rename_set(&mut self, set: &str, name: &str) -> Result<(), String>;
 

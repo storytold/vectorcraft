@@ -1,6 +1,6 @@
 //! The records of the app that the dialogs and panels of this crate read and change.
 
-/// The app's records, each with a way to read it and a way to change it.
+/// Access to app records, with read or mutable access as needed.
 pub trait HostRecords {
     /// `artboard_thumbs` of the app, to change.
     fn canvas_artboard_thumbs_mut(&mut self) -> &mut Option<crate::caches::ArtboardThumbsCache>;

@@ -145,8 +145,8 @@ impl RowNames {
 
     /// The labels of effect `id`'s dialog in English and in `lang`, including those inside a row that holds several
     /// settings and those of rows shown only for some values, which the dialog may open on.
-    /// A row without a label has an empty one. [`super::three_d::setting_names`] supplies the labels of 3D effects. SVG filters and effects with no default
-    /// values return an empty list here.
+    /// Unlabeled rows use empty labels. The app uses `three_d::setting_names` for 3D effects.
+    /// SVG filters and effects without defaults return an empty list.
     pub fn of(&mut self, lang: crate::i18n::Lang, id: &str) -> Vec<(String, String)> {
         if vectorcraft_effects::is_three_d(id) || id == vectorcraft_effects::SVG_FILTER {
             return Vec::new();
@@ -329,7 +329,7 @@ pub const FILM_GRAIN_FIELDS: [(&str, &str, f64); 3] =
     [("grain", "Grain", 20.0), ("highlightArea", "Highlight Area", 20.0), ("intensity", "Intensity", 10.0)];
 
 /// Paint Daubs › Brush Type labels ([`vectorcraft_effects::pixel::PAINT_DAUB_BRUSH_TYPES`]); extend
-/// [`crate::menus::menu_strings`] with these like [`FILM_GRAIN_FIELDS`].
+/// `menus::menu_strings` with these like [`FILM_GRAIN_FIELDS`].
 pub const PAINT_DAUB_BRUSH_TYPE_LABELS: [&str; 6] = ["Simple", "Light Rough", "Dark Rough", "Wide Sharp", "Wide Blurry", "Sparkle"];
 
 /// What Drop Shadow's shadow takes its color from (`shade`), as (label, value).

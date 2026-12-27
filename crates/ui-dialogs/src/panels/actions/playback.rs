@@ -10,7 +10,6 @@ use serde_json::{Value, json};
 /// steps, since batches do not nest. With Automatic Align To ([`model::automatic_align_to`]), each
 /// `object.align` copy, also one in a recorded Batch run (`action.batch`), gets `to: "auto"` and
 /// loses any stored `artboard`; the stored steps keep their recorded params.
-// PLAN: menus-w13's root `actions.rs` needs `pub(crate) use playback::included_commands` for menus-w20's `dialogs/action_batch.rs`.
 pub(crate) fn included_commands(action: &Action) -> Vec<Value> {
     playback_steps(action).into_iter().map(|s| s.command).collect()
 }
@@ -67,7 +66,7 @@ pub struct PlayStep {
 }
 
 impl PlayStep {
-    /// The step as the playback's snapshot ([`Playing::list`]) holds it.
+    /// The step as the playback's snapshot (`Playing::list`) holds it.
     pub fn into_step(self) -> ActionStep {
         let id = self.command.get("command").and_then(Value::as_str).unwrap_or_default().to_string();
         let params = self.command.get("params").cloned().unwrap_or(Value::Null);
@@ -112,7 +111,7 @@ pub fn has_stop(commands: &[Value]) -> bool {
     commands.iter().any(is_stop)
 }
 
-/// The command that plays on from a stop ([`continue_playback`]).
+/// The command that plays on from a stop (`continue_playback`).
 pub const CONTINUE_PLAYBACK: &str = "ui.action.continue";
 
 /// The speed actions play at (Actions panel menu › Playback Options…).
@@ -147,7 +146,7 @@ impl Default for PlaybackOptions {
     }
 }
 
-/// The command behind Playback Options… ([`playback_options`]).
+/// The command behind Playback Options… (`playback_options`).
 pub const PLAYBACK_OPTIONS: &str = "ui.action.playbackOptions";
 
 /// What the interface's tests read of this module.

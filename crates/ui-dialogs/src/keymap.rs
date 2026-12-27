@@ -43,7 +43,7 @@ pub fn chord_text(s: &str) -> String {
     parse_vc(s).map_or_else(|| s.to_string(), |c| c.display(platform()))
 }
 
-/// On the web, the browser's operating system once egui reports it ([`note_os`]).
+/// On the web, the browser's operating system once egui reports it (`note_os`).
 pub static WEB_PLATFORM: RwLock<Option<Platform>> = RwLock::new(None);
 
 /// The platform shortcuts follow: the build's, and on the web the browser's operating system, so

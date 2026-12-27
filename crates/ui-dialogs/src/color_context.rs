@@ -11,7 +11,7 @@ use crate::panels::color::{WorkingRgb, active_printable};
 
 /// The profiles a dialog bound to a drawing shows that drawing's colors through, whichever drawing is in front.
 /// The dialog's rows and the app hold clones of one handle: the app sets it as the owner's profiles change
-/// ([`super::color_picker`]), and the rows draw inside [`OwnerProfiles::scoped`].
+/// (`color_picker`), and the rows draw inside [`OwnerProfiles::scoped`].
 #[derive(Clone, Default)]
 pub struct OwnerProfiles(Arc<RwLock<Option<Arc<cms::Cms>>>>);
 
@@ -47,7 +47,7 @@ impl OwnerProfiles {
         self.0.read().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
-    /// The printable test of [`crate::panels::color::gamut`] in the owner's CMYK space.
+    /// The printable test of `panels::color::gamut` in the owner's CMYK space.
     pub fn gamut(&self) -> Gamut<'static> {
         let profiles = self.clone();
         Gamut::new(move |c| profiles.scoped(|| active_printable(c)))

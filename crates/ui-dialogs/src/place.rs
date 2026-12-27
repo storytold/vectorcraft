@@ -1,6 +1,6 @@
 //! File → Place: the files picked, one line each about what they are, and the Place options row
 //! (Link, Template, Replace, Show Import Options). OK places one file centred in the view (or in
-//! place of the selected object) or loads the place cursor with several ([`crate::place::confirm`]).
+//! place of the selected object) or loads the place cursor with several (`place::confirm`).
 //!
 //! Fields: `files` (`[{path} | {name}]`), `link`, `template`, `replace`, `showImportOptions` (each
 //! PDF, DXF or text file asks for its import options before it is placed), and `__replace` (one file
@@ -8,7 +8,7 @@
 //! places as one locked object, VectorCraft, PDF, `.ai` and EPS files, are picked; other files are:
 //! what Link's tooltip explains), `__info` (a line per
 //! file; on the desktop the lines are read off the UI thread and are empty until they are read,
-//! [`crate::place::fill_lines`]).
+//! `place::fill_lines`).
 
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};

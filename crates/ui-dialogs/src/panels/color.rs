@@ -90,7 +90,7 @@ thread_local! {
     pub static GAMUT_MAPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// [`indicator_color`] for a painter without the app: `cmyk` is whether the document it shows the colour for is in CMYK
+/// `indicator_color` for a painter without the app. `cmyk` is whether the document it shows the color for is in CMYK
 /// colour mode.
 pub fn printable_color(cmyk: bool, c: Color) -> Color {
     let key = match c {
@@ -133,7 +133,7 @@ fn map_to_gamut(c: Color) -> Color {
     Color::lab(lab.l, lab.a, lab.b)
 }
 
-/// [`indicator_gradient`]'s CMYK reproduction for a painter without the app, with `cmyk` as [`printable_color`] takes it.
+/// `indicator_gradient`'s CMYK reproduction for a painter without the app, with `cmyk` as [`printable_color`] takes it.
 pub fn printable_gradient(cmyk: bool, gradient: &GradientPaint) -> GradientPaint {
     let mut gradient = gradient.clone();
     for stop in &mut gradient.gradient.stops {
@@ -147,7 +147,7 @@ pub fn printable_gradient(cmyk: bool, gradient: &GradientPaint) -> GradientPaint
     gradient
 }
 
-/// [`indicator_paint`]'s CMYK reproduction for a painter without the app, with `cmyk` as [`printable_color`] takes it.
+/// `indicator_paint`'s CMYK reproduction for a painter without the app, with `cmyk` as [`printable_color`] takes it.
 pub fn printable_paint(cmyk: bool, paint: &Paint) -> Paint {
     match paint {
         Paint::Solid { color, .. } => Paint::solid(printable_color(cmyk, *color)),

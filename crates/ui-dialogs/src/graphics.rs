@@ -9,7 +9,7 @@ thread_local! {
 
 /// A per-thread cache holding textures (thumbnails, previews, samples). Textures belong to the
 /// egui context they were uploaded to, so the cache goes back to `T::default()` when the UI moves
-/// to another one ([`forget_textures`]). Used like the `RefCell` it wraps.
+/// to another one (`forget_textures`). Used like the `RefCell` it wraps.
 #[derive(Default)]
 pub struct TexCache<T> {
     epoch: Cell<u64>,

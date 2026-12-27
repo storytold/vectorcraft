@@ -74,7 +74,7 @@ fn check(fields: &InsertMenuItemFields) -> Option<Label> {
     fields.command.is_empty().then(|| label("Pick a menu item"))
 }
 
-/// A row of the list: an item of [`menus::insertable_items`], with what it shows and what Find
+/// A row of the list: an item of `menus::insertable_items`, with what it shows and what Find
 /// matches worked out once.
 pub struct Row {
     /// The item's command.
@@ -97,7 +97,7 @@ impl Row {
 
 /// What the rows were built from: the language, the installed plug-ins, the font name setting, the
 /// loaded fonts, whether the installed fonts are cataloged, the saved proof setups and the names the
-/// menus list ([`menus::Listed`]).
+/// menus list (`menus::Listed`).
 pub type RowsKey = (&'static str, u64, bool, u64, bool, u64, u64);
 
 /// The indices of rows that every word of `find` matches, in menu order.

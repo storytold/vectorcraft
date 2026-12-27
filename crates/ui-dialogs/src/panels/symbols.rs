@@ -101,7 +101,7 @@ fn paint_picture(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Document, name: &s
     thumbs.paint(cx, rect, &state, &ThumbPaint::default().paper(DataColor::new(Color32::WHITE)));
 }
 
-/// Symbol `name`'s thumbnail (keyed by `keys`, [`document_symbols`] or [`library_symbols`] of
+/// Symbol `name`'s thumbnail (keyed by `keys`, [`document_symbols`] or `library_symbols` of
 /// `doc`) on white in `rect`: the panel's tiles and rows, a library panel's, and the 3D dialogs'
 /// graphics.
 // PLAN: ap.AS10 gives `doc: &Arc<Document>`, but a symbol library's document is a plain
@@ -123,7 +123,7 @@ pub(crate) fn paint_symbol_art(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Docu
 }
 
 /// The thumbnail keys of a document version's or a library's symbols, worked out once for it
-/// ([`document_symbols`], [`library_symbols`]): a symbol's key is its name, its art and every
+/// ([`document_symbols`], `library_symbols`): a symbol's key is its name, its art and every
 /// resource the art uses ([`art_resources`]: the symbols it nests, patterns with their options,
 /// swatches and colour groups, gradients, images, styles…), and whether the document is CMYK (drawn
 /// through ink planes), plus the active color settings and profiles, so a thumbnail renders again when one of those changes and stays cached when

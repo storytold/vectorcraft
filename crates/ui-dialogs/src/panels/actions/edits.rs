@@ -3,22 +3,22 @@
 use crate::VectorcraftApp;
 use serde_json::Value;
 
-/// The command that makes an action and records into it ([`new_action`]).
+/// The command that makes an action and records into it (`new_action`).
 pub const NEW_ACTION: &str = "ui.action.new";
 
-/// The command that changes an action's name, function key and color ([`action_options`]).
+/// The command that changes an action's name, function key and color (`action_options`).
 pub const ACTION_OPTIONS: &str = "ui.action.options";
 
-/// The command that inserts a stop ([`insert_stop`]).
+/// The command that inserts a stop (`insert_stop`).
 pub const INSERT_STOP: &str = "ui.action.insertStop";
 
-/// The command that inserts a menu item's command as a step ([`insert_menu_item`]).
+/// The command that inserts a menu item's command as a step (`insert_menu_item`).
 pub const INSERT_MENU_ITEM: &str = "ui.action.insertMenuItem";
 
 /// The command a Select Object step runs, with {note, caseSensitive, wholeWord} as its params.
 pub const SELECT_OBJECT_STEP: &str = "select.byNote";
 
-/// The command that inserts a Select Object step ([`insert_select_object`]).
+/// The command that inserts a Select Object step (`insert_select_object`).
 pub const INSERT_SELECT_OBJECT: &str = "ui.action.insertSelectObject";
 
 /// The longest note a Select Object step searches for, in bytes, as `select.byNote` takes it.
@@ -52,14 +52,14 @@ pub fn select_object_params(p: &Value) -> Result<(String, bool, bool), String> {
 }
 
 /// Makes the set named `name`, empty, and selects it. A name that is empty or taken, or one that would
-/// give the set a file Load Actions… refuses ([`model::name_keeps_set_loadable`]), is an error.
+/// give the set a file Load Actions… refuses (`model::name_keeps_set_loadable`), is an error.
 pub(crate) fn new_set(app: &mut VectorcraftApp, name: &str) -> Result<(), String> {
     app.panels_actions_edits_new_set(name)
 }
 
 /// Renames the set `set` to `name`; a selection, a collapse, the current set and an open dialog keep
 /// the set. A name that would give the set a file Load Actions… refuses, counting the steps the
-/// recording in progress adds to it ([`model::name_keeps_set_loadable`]), is an error, and then
+/// recording in progress adds to it (`model::name_keeps_set_loadable`), is an error, and then
 /// nothing is renamed.
 pub(crate) fn rename_set(app: &mut VectorcraftApp, set: &str, name: &str) -> Result<(), String> {
     app.panels_actions_edits_rename_set(set, name)

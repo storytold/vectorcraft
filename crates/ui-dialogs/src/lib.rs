@@ -1,8 +1,7 @@
-//! Dialogs of VectorCraft's egui frontend that build apart from the app.
+//! Dialogs, panel code, and helpers for VectorCraft's egui frontend.
 //!
-//! A dialog here reaches the app only through [`HostApp`], which `vectorcraft-ui-egui` implements. That crate re-exports
-//! each module at its place under `dialogs`, serves the open dialogs once per frame, and holds the menus and commands
-//! that open them.
+//! This code reaches the app through [`HostApp`]. The `vectorcraft-ui-egui` crate implements the trait,
+//! re-exports items through modules such as `dialogs` and `panels`, and serves open dialogs each frame.
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 #![warn(missing_docs)]

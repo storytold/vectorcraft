@@ -11,7 +11,7 @@ use vectorcraft_doc::repeater::MIN_FIXED_SEGMENT_GAP;
 
 /// The Grid layout's flips: (options key, label, whether it flips alternate grid rows rather than
 /// columns, whether the flip is horizontal rather than vertical along the grid's axes). Each button's
-/// icon and description follow the grid's Angle ([`flip_look`]).
+/// icon and description follow the grid's Angle (`flip_look`).
 pub const FLIPS: [(&str, &str, bool, bool); 4] = [
     ("flipRowsHorizontal", "Flip Alternate Rows Horizontally", true, true),
     ("flipRowsVertical", "Flip Alternate Rows Vertically", true, false),

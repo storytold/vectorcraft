@@ -45,10 +45,7 @@ pub fn close_question() -> CloseQuestion {
     )
 }
 
-/// Whether a dialog or popup is open or a dialog waits to open: a script's dialog opens only over
-/// nothing. A script's palettes ([`crate::script_palettes`]) stay open beside the documents and a
-/// panel in an icon column's flyout shows beside them ([`VectorcraftApp::dialog_has_keys`]), so
-/// neither is counted.
+/// Whether the host blocks a script from opening a dialog (see [`crate::HostCalls::script_run_busy`]).
 pub(crate) fn busy(app: &VectorcraftApp) -> bool {
     app.script_run_busy()
 }

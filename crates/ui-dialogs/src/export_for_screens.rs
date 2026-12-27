@@ -7,7 +7,7 @@
 //! and Format Settings); below, More Options, how many items are selected and how many files the export writes.
 //! It opens on the settings the document last exported with, except that while the Artboard tool
 //! is in use the artboards it has selected are the ones chosen. On the desktop with Background
-//! Export on, the files are encoded and written on the background thread ([`crate::background`])
+//! Export on, the files are encoded and written on the background thread (`background`)
 //! after the dialog closes. More Options opens and closes the extended options of [`screen_extended`]; the preference
 //! `exportForScreensExtended` keeps whether they are open.
 //!

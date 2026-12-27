@@ -19,7 +19,7 @@ pub enum PanelDrag {
     /// moves to where it is dropped.
     /// `source`: the uid and the revert count of the document whose swatches the paint's links name, when it has
     /// any; in another document the paint drops with its colors and without those links, and a pattern is added
-    /// there ([`run_with_pattern`]).
+    /// there (`run_with_pattern`).
     Paint {
         /// The color, pattern or gradient dragged.
         paint: Paint,
@@ -184,7 +184,7 @@ impl PanelDrag {
         Some(unlinked.unwrap_or_else(|| paint.clone()))
     }
 
-    /// The pattern a drop in document `destination` (its uid) finds or adds there first ([`run_with_pattern`]): a
+    /// The pattern a drop in document `destination` (its uid) finds or adds there first (`run_with_pattern`): a
     /// pattern paint from a Fill/Stroke proxy, or a pattern swatch dragged from another document's Swatches panel.
     /// Like a gradient from a proxy, a proxy's pattern carries no placement ([`Self::paint`]); a swatch keeps its own.
     /// None for the other paints and for the destination's own swatch rows, which apply by name.

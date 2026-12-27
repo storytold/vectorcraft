@@ -1,5 +1,5 @@
 //! The Swatches panel's name lookups: the document's swatches and color groups by name, built for one version of the
-//! document's swatch lists and kept in the panel's [`Model`](super::Model) from pass to pass.
+//! document's swatch lists and kept in the panel's `Model` from pass to pass.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
