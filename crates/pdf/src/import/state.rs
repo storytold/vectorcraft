@@ -651,8 +651,9 @@ pub(super) fn may_overlap(runs: &[GlyphRun]) -> bool {
 /// it is part of ([`Builder::hold_stroke`]): the glyph's font, placement, opacity and text, the
 /// stroke, whether it overprints, the glyph's outline as drawn (kept as for a line of type kept
 /// as outlines; none for a glyph that shows nothing), which glyph it is if it is one of an ActualText
-/// span, and the first glyph filled so it may go over, as its line's place among the parked lines and the open
-/// one and its index in the line's filled glyphs.
+/// span, whether no type of that span shows it ([`TextLine::strokes_apart`]), and the first glyph filled so
+/// it may go over, as its line's place among the parked lines and the open one and its index in the line's
+/// filled glyphs.
 pub(super) struct HeldStroke {
     pub(super) font: u128,
     pub(super) at: super::Placement,
@@ -662,6 +663,7 @@ pub(super) struct HeldStroke {
     pub(super) overprint: bool,
     pub(super) glyph: Option<GlyphRun>,
     pub(super) actual: Option<crate::import_text::SpanGlyphId>,
+    pub(super) apart: bool,
     pub(super) first: (usize, usize),
 }
 

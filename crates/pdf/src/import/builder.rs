@@ -1976,7 +1976,11 @@ impl<'p> Builder<'p> {
                 if h.actual.is_some() {
                     let ink = || h.glyph.as_ref().map(GlyphRun::ink);
                     let own = h.glyph.as_ref().and_then(|_| line.note_span_stroke(index, glyphs.len()));
-                    if own.zip(h.glyph.as_ref()).is_some_and(|(own, g)| unlike(glyphs, own, g)) {
+                    let apart = h.apart && h.glyph.is_some();
+                    if apart {
+                        line.strokes_apart.push(glyphs.len());
+                    }
+                    if apart || own.zip(h.glyph.as_ref()).is_some_and(|(own, g)| unlike(glyphs, own, g)) {
                         line.note_ink_over(ink);
                     } else {
                         line.note_stroke(h.opacity, ink);
@@ -1990,7 +1994,8 @@ impl<'p> Builder<'p> {
 
     /// Finish `line` of type, whose `glyphs` are its outlines ([`Self::keep_glyph`]), which it may
     /// be kept as ([`Self::end_text`]). The strokes over glyphs of an ActualText span that its type
-    /// would draw another way come in over it as outlines ([`unlike`]).
+    /// would draw another way come in over it as outlines ([`unlike`]), and so do those that no type shows
+    /// ([`TextLine::strokes_apart`]), also where the line has no text.
     fn end_line(&mut self, mut line: TextLine, glyphs: Vec<GlyphRun>) {
         let held = std::mem::take(&mut line.held);
         let line_file_font = line.file_font;
@@ -2008,7 +2013,9 @@ impl<'p> Builder<'p> {
         let blank = (line.ink.is_empty() || (line.has_actual_text() && !line.has_painted_ink)) && glyphs.is_empty() && !line_type3;
         let conflict = line_conflict && (can_outline || blank);
         let unlike_type = |&(at, own): &(usize, Option<usize>)| glyphs.get(at).is_some_and(|g| unlike(&glyphs, own, g));
-        let over: Vec<usize> = line.strokes_by_type().filter(unlike_type).map(|(at, _)| at).collect();
+        let mut over: Vec<usize> = line.strokes_by_type().filter(unlike_type).map(|(at, _)| at).collect();
+        over.append(&mut line.strokes_apart);
+        over.sort_unstable();
         let strokes = line.split_strokes();
         if let Some((mut t, opacity, mut facts)) = line.finish() {
             let as_drawn = facts.as_drawn.take();
@@ -2039,16 +2046,17 @@ impl<'p> Builder<'p> {
                 self.push_line(t, opacity, facts, strokes);
                 if !over.is_empty() {
                     self.note_covering_outlines(&glyphs, &over);
-                    let over = glyphs.into_iter().enumerate().filter(|(at, _)| over.binary_search(at).is_ok()).map(|(_, g)| g);
-                    self.outline_line(over.collect(), OUTLINED_TEXT_NOTE);
+                    self.outline_line(glyphs_at(glyphs, &over), OUTLINED_TEXT_NOTE);
                 }
             }
+        } else if can_outline && textless {
+            self.outline_line(glyphs, OUTLINED_TEXT_NOTE);
         } else if can_outline && (line_conflict || line_file_font) {
             // No text of its own: in a kept font, the rest of a span whose replacement went to an
             // earlier line (#13142). Type can't draw its glyphs, so they come in as outlines.
             self.outline_line(glyphs, CONFLICTING_GLYPHS_NOTE);
-        } else if can_outline && textless {
-            self.outline_line(glyphs, OUTLINED_TEXT_NOTE);
+        } else if !over.is_empty() {
+            self.outline_line(glyphs_at(glyphs, &over), OUTLINED_TEXT_NOTE);
         }
         // The strokes of its glyphs' outlines, right after it ([`import_lines`] makes them its stroke).
         for n in held {
@@ -3429,7 +3437,8 @@ impl<'p> Builder<'p> {
             && stroking
         {
             let glyph = glyph_run(o, m, drawn.clone(), opacity, ctm, overprint, self.glyph_text());
-            let h = HeldStroke { font: key, at, opacity, text: text.clone(), stroke: s.clone(), overprint, glyph, actual: None, first: (0, 0) };
+            let (text, stroke) = (text.clone(), s.clone());
+            let h = HeldStroke { font: key, at, opacity, text, stroke, overprint, glyph, actual: None, apart: false, first: (0, 0) };
             if self.hold_stroke(h) {
                 return true;
             }
@@ -3498,14 +3507,7 @@ impl<'p> Builder<'p> {
         if let Some(f) = self.file_fonts.get(&key) {
             return *f;
         }
-        // Not the interpreter's stand-in for a font the file doesn't carry.
-        let carried = self.embedded_fonts && self.fonts.get(&key).is_some_and(|f| f.embedded) && o.font_data().is_none_or(|d| d.embedded);
-        let font = (carried && !look.family.trim().is_empty() && {
-            let db = vectorcraft_text::FontDb::global();
-            let installed = self.font_names.get(&key).is_some_and(|info| info.face.is_some());
-            !installed && !db.overrides_file_font(&look.family, &look.style)
-        })
-        .then(|| {
+        let font = self.keeps_file_font(key, o, look).then(|| {
             let data = o.font_data();
             let (fs_type, metrics) = data.as_ref().map_or((None, None), |d| program_facts(d.data.as_ref().as_ref(), d.index));
             let name = self.fonts.get(&key).map(|f| f.name.clone()).or_else(|| data.and_then(|d| d.postscript_name)).unwrap_or_default();
@@ -3521,6 +3523,16 @@ impl<'p> Builder<'p> {
         self.file_fonts.insert(key, font);
         font
     }
+
+    /// Whether the font qualifies to be kept with the document.
+    pub(super) fn keeps_file_font(&self, key: u128, o: &craft::pdf::interpret::font::OutlineGlyph, look: &Look) -> bool {
+        self.embedded_fonts
+            && self.fonts.get(&key).is_some_and(|f| f.embedded)
+            && o.font_data().is_none_or(|d| d.embedded)
+            && !look.family.trim().is_empty()
+            && self.font_names.get(&key).is_none_or(|info| info.face.is_none())
+            && !vectorcraft_text::FontDb::global().overrides_file_font(&look.family, &look.style)
+    }
 }
 
 /// Is `stroke`, over a glyph of an ActualText span, unlike the one on the text of the glyph's part, which
@@ -3532,6 +3544,11 @@ fn unlike(glyphs: &[GlyphRun], own: Option<usize>, stroke: &GlyphRun) -> bool {
         same_opacity(own.opacity, stroke.opacity) && own.overprint == stroke.overprint && line(own).zip(line(stroke)).is_some_and(|(a, b)| a == b)
     };
     !own.and_then(|own| glyphs.get(own)).is_some_and(|own| own.draws_as(stroke) || alike(own))
+}
+
+/// Those of `glyphs` whose indices are in `at`, which is sorted.
+fn glyphs_at(glyphs: Vec<GlyphRun>, at: &[usize]) -> Vec<GlyphRun> {
+    glyphs.into_iter().enumerate().filter(|(i, _)| at.binary_search(i).is_ok()).map(|(_, g)| g).collect()
 }
 
 /// Glyph `o` placed by `m` and drawn with `drawn` as the outline it is kept as

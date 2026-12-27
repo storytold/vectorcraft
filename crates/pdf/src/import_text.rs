@@ -452,6 +452,9 @@ pub(crate) struct TextLine {
     /// as their outlines. The caller adds only such glyphs to it, and it takes no text, which would
     /// be drawn in their place.
     pub textless: bool,
+    /// The outlines, by their index among those kept for the line, of the strokes over glyphs of an
+    /// ActualText span whose text is on an earlier line, where that text doesn't show them.
+    pub strokes_apart: Vec<usize>,
 }
 
 /// A run of replacement text: how far the glyphs of its ActualText span draw its own characters.
@@ -1088,6 +1091,7 @@ impl TextLine {
             has_painted_ink: false,
             over_fill: false,
             textless: false,
+            strokes_apart: vec![],
         }
     }
 

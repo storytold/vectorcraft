@@ -115,7 +115,7 @@ fn type3(first: usize, upm: f64) -> Vec<String> {
 /// A Type 3 font with a ToUnicode CMap. Its `c` is half an em wide and strokes a slanted line with the
 /// pen of the page. Its `d` strokes an `A` of `/F1` ([`page`]) with that pen, in a space twice as wide as
 /// high.
-fn type3_with_to_unicode(first: usize, upm: f64) -> Vec<String> {
+pub(super) fn type3_with_to_unicode(first: usize, upm: f64) -> Vec<String> {
     let s = 1.0 / upm;
     let (h, w) = (upm * 0.5, upm);
     let a = stream("", &format!("{h} 0 0 0 {h} {upm} d1 0 0 {} {} re f", h * 0.8, upm * 0.7));
@@ -748,6 +748,26 @@ fn a_type3_letter_drawn_again_in_an_actual_text_span_comes_in_as_art() {
         for b in &boxes {
             let far = (b.x0 - 20.0).abs().max((b.width() - 8.0).abs()).max((b.height() - 14.0).abs());
             assert!(far < 0.01, "{content}: {boxes:?}");
+        }
+    }
+}
+
+/// A visible glyph of a Type 3 font after an invisible one of the span, in its font or another, stays on
+/// the page: it takes the text, or comes in as its art where the blend mode changed after the invisible one,
+/// which has the text by then.
+#[test]
+fn a_type3_letter_after_an_invisible_one_in_an_actual_text_span_is_kept() {
+    let at = "1 0 0 1 20 50 Tm";
+    for font in ["/T3U", "/F1"] {
+        for (between, art) in [("", 0), ("/M gs", 1)] {
+            let shows = format!("{font} 20 Tf 3 Tr {at} (a) Tj {between} /T3U 20 Tf 0 Tr {at} (a) Tj");
+            let content = format!("1 0 0 rg /Span << /ActualText (X) >> BDC BT {shows} ET EMC");
+            let d = open_as(&page(&content, ""), TextAs::Text);
+            assert_eq!(plain(&d), ["X"], "{content}");
+            assert_eq!(!texts(&d)[0].first_style().fill.is_none(), art == 0, "{content}: the type is visible");
+            let mut paths = 0;
+            d.walk(|n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+            assert_eq!(paths, art, "{content}");
         }
     }
 }
