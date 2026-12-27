@@ -88,10 +88,11 @@ pub use bake::{
     bake_appearance, bake_art, bake_art_within, bake_container_appearance, bake_copies_again, bake_document, bake_document_before_raster,
     bake_document_leaving_files, bake_document_placing_symbols, bake_document_placing_symbols_by_layer, bake_document_without_masks,
     bake_isolated_document, bake_type_appearance, bake_whole_appearance, before_raster, blend_steps_left_out, blends_left_out_since, builds_faces,
-    drawn_patterns, expand_art, expand_carrying_solids, expand_finding_undistorted, expand_leaf, expand_with_undistorted_copies, fresh_ids,
-    fresh_ids_with, group_effects_left_out, holds_distorted_repeater, in_faces, is_undistorted_group, keep_knockout_element, keeping_failed_outlines,
-    keeping_spot_blends, needs_bake, needs_reshaping, separate_type_path, settle_object_pieces, settle_object_pieces_in, take_group_effects,
-    take_live_effects, try_bake_appearance, type_rows_need_frame, with_copied_anchor_limit, written_anchors,
+    drawn_container_before_raster, drawn_patterns, draws_members, evaluating_before_raster, expand_art, expand_carrying_solids,
+    expand_finding_undistorted, expand_leaf, expand_with_undistorted_copies, fresh_ids, fresh_ids_with, group_effects_left_out,
+    holds_distorted_repeater, in_faces, is_undistorted_group, keep_knockout_element, keeping_failed_outlines, keeping_spot_blends, needs_bake,
+    needs_reshaping, separate_type_path, settle_object_pieces, settle_object_pieces_in, take_group_effects, take_live_effects, try_bake_appearance,
+    type_rows_need_frame, with_copied_anchor_limit, written_anchors,
 };
 pub use brush_box::{BrushBox, brush_art_box};
 pub use clip::{

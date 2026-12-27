@@ -8,6 +8,7 @@ use std::sync::Arc;
 use vectorcraft_doc::{Document, ImageBlob, Node, NodeId, NodeKind};
 use vectorcraft_render::DecodeFailures;
 
+use super::placed_rasters::PlacedRasters;
 use super::{ShadowCache, Stored, Which};
 
 pub(super) struct FlattenReport {
@@ -28,6 +29,11 @@ pub(super) struct FlattenReport {
     pub lost: Vec<(NodeId, DecodeFailures)>,
     /// The images that staging makes for later effects to draw.
     pub staged_images: Vec<ImageBlob>,
+    /// The last images that Transform effects place, for copies of the same shape to share.
+    pub placed_rasters: PlacedRasters,
+    /// Staging leaves the effects, fills and strokes of groups and layers live: in the art of a symbol,
+    /// for each instance to apply, and in an object at 0% opacity, which draws none of them.
+    pub groups_live: bool,
     /// Ids from here on are the flattening's own (split appearance items, groups under shadows).
     first_new_id: u64,
     pub svg_previews: Option<SvgPreviews>,
@@ -118,6 +124,8 @@ impl FlattenReport {
             own_resolution: Default::default(),
             lost: vec![],
             staged_images: vec![],
+            placed_rasters: Default::default(),
+            groups_live: false,
             first_new_id: doc.peek_next_id(),
             svg_previews: None,
             repeaters_left: vectorcraft_doc::live::MAX_GENERATED,
@@ -129,6 +137,7 @@ impl FlattenReport {
     /// `mask_definitions`. Keep decode losses under the source IDs, since a copy can lose an image
     /// that the source does not. The source definition reports resolution reductions.
     pub fn in_definition<T>(&mut self, name: &str, make: impl FnOnce(&mut Self) -> T) -> T {
+        self.placed_rasters.clear();
         if !self.mask_definitions.contains(name) {
             return make(self);
         }
@@ -143,7 +152,9 @@ impl FlattenReport {
     pub fn in_mask<T>(&mut self, make: impl FnOnce(&mut Self) -> T) -> T {
         let spot_plates = std::mem::take(&mut self.spot_plates);
         let enclosing = std::mem::replace(&mut self.knocked_out, false);
+        let placed_rasters = std::mem::take(&mut self.placed_rasters);
         let made = make(self);
+        self.placed_rasters = placed_rasters;
         self.knocked_out = enclosing;
         self.spot_plates = spot_plates;
         made
