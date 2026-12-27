@@ -81,11 +81,20 @@ fn canvas_accessibility_exposes_the_font_metric_guides() {
     };
     assert_eq!(guides(&mut app), [false; 4], "off at first");
     app.run("view.fitAll", json!({})).unwrap();
+    // Animated Zoom eases the view there: a second of frames.
+    for _ in 0..60 {
+        guides(&mut app);
+    }
     app.run("view.fontMetricGuides", json!({})).unwrap();
     assert_eq!(guides(&mut app), [true; 4]);
     app.ui.screen_mode = 3;
     assert_eq!(guides(&mut app), [false; 4], "Presentation Mode");
     app.ui.screen_mode = 0;
+    // Presentation Mode fitted the view to the first artboard, with its other guides out of sight.
+    app.run("view.fitAll", json!({})).unwrap();
+    for _ in 0..60 {
+        guides(&mut app);
+    }
     assert_eq!(guides(&mut app), [true; 4]);
 }
 
