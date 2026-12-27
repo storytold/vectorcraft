@@ -23,6 +23,9 @@ const ANYWHERE: AxisRegion = AxisRegion { start: 0, peak: 0, end: 0 };
 /// The region on the weight and optical size axes of a variation that every drawing has.
 pub(super) const REGULAR_REGION: [AxisRegion; 2] = [ANYWHERE; 2];
 
+/// The drawings of each glyph by optical size and weight.
+pub(super) type OpticalDrawings = BTreeMap<char, BTreeMap<(u16, u16), char>>;
+
 fn regular_weight() -> u16 {
     REGULAR_WEIGHT
 }
@@ -454,11 +457,11 @@ impl Features {
         heavy: &BTreeMap<char, char>,
         glyph: &impl Fn(&str) -> Result<char, String>,
         only: Option<char>,
-    ) -> Result<BTreeMap<char, BTreeMap<(u16, u16), char>>, String> {
+    ) -> Result<OpticalDrawings, String> {
         if only.is_none() {
             self.check_optical_values()?;
         }
-        let mut found: BTreeMap<char, BTreeMap<(u16, u16), char>> = BTreeMap::new();
+        let mut found = OpticalDrawings::new();
         for master in self.sorted_location_masters() {
             if master.rules.trim().is_empty() {
                 return Err("Enter master rules for each weight and optical size.".into());

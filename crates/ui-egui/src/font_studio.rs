@@ -1445,12 +1445,14 @@ fn captioned_number<N: egui::emath::Numeric>(ui: &mut egui::Ui, caption: &str, v
 
 /// A list of controls that scrolls once its rows are taller than `height`. It takes the same height wherever it lies in the
 /// dialog's view, so a list of a few wrapped rows never cuts one off. `rows` gets the part of the screen the list shows
-/// its rows in, for [`reveal_in_list`].
+/// its rows in, for [`reveal_in_list`]. The rows get their ids under `salt`, so two lists can use the same row keys.
 fn control_list(ui: &mut egui::Ui, salt: &str, height: f32, rows: impl FnOnce(&mut egui::Ui, egui::Rect)) {
-    let list = egui::ScrollArea::vertical().id_salt(salt).max_height(height).min_scrolled_height(height);
-    list.show_viewport(ui, |ui, view| {
-        let view = view.translate(ui.max_rect().min.to_vec2());
-        rows(ui, view);
+    let list = egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height);
+    ui.push_id(salt, |ui| {
+        list.show_viewport(ui, |ui, view| {
+            let view = view.translate(ui.max_rect().min.to_vec2());
+            rows(ui, view);
+        });
     });
 }
 

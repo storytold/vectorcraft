@@ -310,7 +310,7 @@ pub struct Plan {
     /// The optical size axis, when the font has drawings for other optical sizes.
     pub optical: Option<OpticalRange>,
     /// The drawings of each regular character for other optical sizes, by size and weight.
-    optical_masters: BTreeMap<char, BTreeMap<(u16, u16), char>>,
+    optical_masters: masters::OpticalDrawings,
     /// The named instances at other optical sizes.
     pub location_instances: Vec<LocationInstance>,
     ligature_carets: BTreeMap<char, Vec<i16>>,
