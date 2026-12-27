@@ -2920,8 +2920,9 @@ pub fn outline_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) 
 
 /// [`outline_art`] for the canvas, which draws the art's members with their own effects. In the art of a
 /// symbol instance that neither reshapes nor recolors it, type whose own effects place an image of it
-/// ([`places_own_image`]) stays live when its painted fills and strokes have no visible geometry or
-/// raster effects. Its Transform effects then move that image, as in a group. Clipping paths are outlined.
+/// ([`places_own_image`]), or whose inline graphics hold an object that does, stays live when its painted
+/// fills and strokes have no visible geometry or raster effects. The Transform effects then move that
+/// image, as in a group. Clipping paths are outlined.
 pub fn canvas_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
     let to = if keeps_canvas_type(n) { ArtUse::Canvas } else { ArtUse::Plain };
     outline_art_with(doc, doc, n, symbol_art, &outline_text, (&SymbolNodes::default(), &[], None), (to, OutlinePaint::Standard))
@@ -5129,8 +5130,9 @@ pub(crate) fn outline_nested_text_in(doc: Option<&Document>, n: &mut Node, clipp
 /// are left out throughout the subtree. This applies in a clipping path, under [`PathShapes`],
 /// under a Pathfinder or 3D effect, and under an object with a fill or stroke of its own.
 /// With `keep_images`, type whose own effects place an image of it
-/// ([`places_own_image`]) stays live outside clipping paths and groups with color adjustments, provided
-/// its painted fills and strokes have no visible geometry or raster effects.
+/// ([`places_own_image`]), or whose inline graphics hold an object that does ([`inlines_place_images`]),
+/// stays live outside clipping paths and groups with color adjustments, provided its painted fills and
+/// strokes have no visible geometry or raster effects.
 fn outline_type_in(doc: Option<&Document>, n: &mut Node, clipping: bool, (keep_images, keep_marked_frames): (bool, bool)) {
     let takes_shapes = clipping
         || PathShapes::on()
@@ -5152,7 +5154,7 @@ fn outline_type_in(doc: Option<&Document>, n: &mut Node, clipping: bool, (keep_i
             NodeKind::Text(_)
                 if keep_images
                     && !c.appearance.items.iter().any(|i| crate::paints(i) && i.effects().iter().any(is_visible_row_effect))
-                    && places_own_image(c) =>
+                    && (places_own_image(c) || inlines_place_images(doc, c)) =>
             {
                 continue;
             }
@@ -6603,6 +6605,40 @@ fn places_own_image(n: &Node) -> bool {
     let Some(at) = crate::rasterize_stage(image) else { return false };
     let stage = crate::staged(image, &at);
     !has_transform_art(&stage) || own_image_group(&stage).is_some()
+}
+
+/// Does an inline graphic of type `n` show an object whose own effects place an image of it
+/// ([`places_own_image`])? The symbol instances in the graphic are searched too, each symbol of `doc` once.
+fn inlines_place_images(doc: Option<&Document>, n: &Node) -> bool {
+    let (Some(doc), NodeKind::Text(t)) = (doc, &n.kind) else { return false };
+    let mut left: Vec<String> = t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.clone()).collect();
+    if left.is_empty() {
+        return false;
+    }
+    let symbols = doc.symbol_boxes().quick();
+    let mut seen = HashSet::new();
+    while let Some(name) = left.pop() {
+        if seen.contains(&name) {
+            continue;
+        }
+        let mut places = false;
+        if let Some(symbol) = symbols.symbol(&name) {
+            symbol.art.walk(&mut |c| {
+                let object = places_art_images(c) || matches!(c.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. });
+                places = places || (object && places_own_image(c));
+                match &c.kind {
+                    NodeKind::SymbolInstance { symbol, .. } => left.push(symbol.clone()),
+                    NodeKind::Text(t) => left.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.clone())),
+                    _ => {}
+                }
+            });
+        }
+        if places {
+            return true;
+        }
+        seen.insert(name);
+    }
+    false
 }
 
 /// The group of [`placed_image_group`] for `n`, a path, compound path, type, image or symbol instance,
