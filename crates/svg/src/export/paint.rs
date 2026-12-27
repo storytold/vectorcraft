@@ -1302,17 +1302,36 @@ impl Writer<'_> {
                     flood(color, *opacity)
                 ),
                 RasterFx::InnerGlow { opacity, blur, color, center, .. } => {
+                    // A translucent solid fill still has a solid outline. Like Outer Glow,
+                    // blur and clip against its silhouette, not the paint's fractional alpha.
+                    // Don't solidify images, patterns or the pixels of a preceding raster effect.
+                    let mut paints = n.appearance.items.iter().filter(|i| vectorcraft_effects::paints(i));
+                    let solid = k == 0
+                        && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+                        && matches!(paints.next(), Some(vectorcraft_doc::AppearanceItem::Fill(fill))
+                            if matches!(fill.paint, Paint::Solid { .. })
+                                && fill.opacity > 0.0 && fill.opacity < 1.0
+                                && (!std::ptr::eq(effects, n.appearance.effects.as_slice()) || !has_raster(&fill.effects)))
+                        && paints.next().is_none();
+                    let (silhouette, alpha) = if solid {
+                        (
+                            "<feComponentTransfer in=\"SourceAlpha\" result=\"silhouette\"><feFuncA type=\"linear\" slope=\"255\"/></feComponentTransfer>",
+                            "silhouette",
+                        )
+                    } else {
+                        ("", "SourceAlpha")
+                    };
                     // Edge: the blurred inverse silhouette; Center: the blurred silhouette; both clipped to the shape.
                     let src = if *center {
-                        "<feGaussianBlur in=\"SourceAlpha\" stdDeviation=\"SD\" result=\"glow\"/>".replace("SD", &sd(*blur))
+                        format!("<feGaussianBlur in=\"{alpha}\" stdDeviation=\"{}\" result=\"glow\"/>", sd(*blur))
                     } else {
                         format!(
-                            "<feComponentTransfer in=\"SourceAlpha\"><feFuncA type=\"table\" tableValues=\"1 0\"/></feComponentTransfer><feGaussianBlur stdDeviation=\"{}\" result=\"glow\"/>",
+                            "<feComponentTransfer in=\"{alpha}\"><feFuncA type=\"table\" tableValues=\"1 0\"/></feComponentTransfer><feGaussianBlur stdDeviation=\"{}\" result=\"glow\"/>",
                             sd(*blur)
                         )
                     };
                     format!(
-                        "{src}{}<feComposite in2=\"glow\" operator=\"in\"/><feComposite in2=\"SourceAlpha\" operator=\"in\" result=\"paint\"/><feMerge><feMergeNode in=\"SourceGraphic\"/><feMergeNode in=\"paint\"/></feMerge>",
+                        "{silhouette}{src}{}<feComposite in2=\"glow\" operator=\"in\"/><feComposite in2=\"{alpha}\" operator=\"in\" result=\"paint\"/><feMerge><feMergeNode in=\"SourceGraphic\"/><feMergeNode in=\"paint\"/></feMerge>",
                         flood(color, *opacity)
                     )
                 }
