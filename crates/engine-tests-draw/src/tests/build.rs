@@ -2136,7 +2136,7 @@ fn shape_builder_closes_open_paths_by_the_fill_rows_that_draw() {
         assert_eq!((r["regions"].as_array().unwrap().len(), r["lines"].as_array().unwrap().len()), (0, 1), "{what}, option off: {r}");
         let n = node(&s, p);
         for on in [true, false] {
-            let inputs = vectorcraft_tools::builder::merge_inputs(&[&n], on);
+            let inputs = vectorcraft_tools::builder::merge_inputs(&s.doc().unwrap().doc, &[&n], on);
             assert_eq!(inputs.iter().map(|i| i.fill_closes).collect::<Vec<_>>(), vec![closes && on], "{what}, option {on}");
         }
         let merged = s.execute("shapeBuilder.merge", &json!({"points": [[75, 25]]}));
