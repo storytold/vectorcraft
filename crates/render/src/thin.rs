@@ -135,9 +135,9 @@ impl Ring {
     }
 
     /// Could a thin strip of this ring or of `other` be left where the two cancel each other? They overlap,
-    /// and a side of one box is close to that of the other without being on it.
+    /// and a side of one box is close to that of the other or on it.
     fn may_leave_strip(&self, other: &Ring) -> bool {
-        self.bounds.intersect(other.bounds).area() > 0.0 && self.apart(other).iter().any(|d| *d > 0.0 && *d < 2.0 * LEAST_DOT)
+        self.bounds.intersect(other.bounds).area() > 0.0 && self.apart(other).iter().any(|d| *d < 2.0 * LEAST_DOT)
     }
 }
 
@@ -605,6 +605,18 @@ mod tests {
         let wide = widened(&path, Outline::Fill(FillRule::EvenOdd)).expect("the strip at the left is widened");
         assert!(filled(&wide, -0.2, 25.0) && filled(&wide, 0.6, 25.0));
         assert!(!filled(&wide, 25.0, 25.0) && filled(&wide, 75.0, 25.0));
+
+        // Boxes on each other: a notch 0.4 deep at the top of one square is all that is left.
+        let mut path = BezPath::new();
+        path.move_to((0.0, 0.0));
+        for p in [(10.0, 0.0), (10.0, 0.4), (40.0, 0.4), (40.0, 0.0), (50.0, 0.0), (50.0, 50.0), (0.0, 50.0)] {
+            path.line_to(p);
+        }
+        path.close_path();
+        path.extend(rect(Rect::new(0.0, 0.0, 50.0, 50.0), false));
+        let wide = widened(&path, Outline::Fill(FillRule::EvenOdd)).expect("the notch is widened");
+        assert!(filled(&wide, 25.0, -0.2) && filled(&wide, 25.0, 0.6));
+        assert!(!filled(&wide, 25.0, 25.0));
     }
 
     /// Two thick squares that run opposite ways are no thin ring, though their areas cancel.

@@ -2450,6 +2450,8 @@ impl Renderer {
                     r.fill_shown(c, fr, Cow::Borrowed(g), Outline::Fill(rule));
                 } else {
                     // Everything outside the shape, so the glow bleeds in from the edges.
+                    let shape = Cow::Borrowed(g);
+                    let (g, rule) = if r.widens(fr) { crate::thin::shown(fr.view, shape, Outline::Fill(rule)) } else { (shape, rule) };
                     let pad = blur * 2.0 + 4.0 * fr.own_px();
                     let around = g.bounding_box().inflate(pad, pad);
                     let subpaths = g.elements().iter().filter(|e| matches!(e, craft_geom::PathEl::MoveTo(_))).count();
@@ -2458,7 +2460,7 @@ impl Renderer {
                         c.fill_rect(&around);
                         c.push_layer(None, Some(peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::DestOut)), None, None, None);
                         c.set_fill_rule(peniko::Fill::NonZero);
-                        c.fill_path(g);
+                        c.fill_path(&g);
                         c.pop_layer();
                     } else {
                         let mut inv = around.to_path(0.1);
