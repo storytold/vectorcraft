@@ -191,7 +191,12 @@ pub(crate) fn lasso_select(cx: &ToolContext, mesh: &mut MeshEdit, poly: &[Point]
                 return false;
             }
             let selected: BTreeSet<_> = cx.selection.objects.iter().copied().collect();
-            hits.iter().any(|(id, refs)| !selected.contains(id) || cx.selection.anchors.get(id).is_some_and(|held| !refs.is_subset(held)))
+            // `anchors` holds the ends of selected segments too, and the loop picks those ends themselves.
+            hits.iter().any(|(id, refs)| {
+                !selected.contains(id)
+                    || cx.selection.segments.contains_key(id)
+                    || cx.selection.anchors.get(id).is_some_and(|held| !refs.is_subset(held))
+            })
         };
         if new_points || new_to_selection() {
             mesh.join_selection();

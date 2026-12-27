@@ -952,6 +952,27 @@ fn a_shift_loop_round_a_path_joins_the_points_picked_before() {
     }
 }
 
+#[test]
+fn a_shift_loop_round_selected_segment_endpoints_joins_the_points_picked_before() {
+    let (mut s, m) = mesh_session();
+    let path = NodeId(s.execute("path.create", &json!({"d": "M100 20 L150 20"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [m.0]})).unwrap();
+    let v = ViewInfo::default();
+    s.select_tool("mesh", v).unwrap();
+    press(&mut s, m, 1, Mods::default());
+    s.execute("select.segments", &json!({"id": path.0, "segments": [[0, 0]], "mode": "add"})).unwrap();
+    assert!(s.doc().unwrap().selection.segments.contains_key(&path));
+    assert_eq!(s.tool_mesh_points().unwrap().iter().copied().collect::<Vec<_>>(), [(m, 1)]);
+
+    lasso(&mut s, Point::new(90.0, 10.0), Point::new(160.0, 30.0), Mods { shift: true, ..Mods::default() });
+    s.select_tool("directSelection", v).unwrap();
+    let (mesh, anchors) = (points(&s, m), points(&s, path));
+    s.tool_key(ToolKey::Down, Mods::default(), v).unwrap();
+    let by = Some(Vec2::new(0.0, s.prefs.keyboard_increment));
+    assert_eq!(moved(&mesh, &points(&s, m)), (vec![(60.0, 10.0)], by));
+    assert_eq!(moved(&anchors, &points(&s, path)), (vec![(100.0, 20.0), (150.0, 20.0)], by));
+}
+
 /// An Alt loop that takes one of the points away leaves the other one picked with the selection when a marquee
 /// picked them, and by a click when clicks did.
 #[test]
