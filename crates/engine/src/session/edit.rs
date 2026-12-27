@@ -2447,10 +2447,11 @@ impl Session {
         }
         let transform = if preview.0 == "object.transform" && changed {
             committed_matrix_transform(&preview.1)
-        } else if preview.0 == "path.moveAnchors" && (moved.x != 0.0 || moved.y != 0.0) {
+        } else if preview.0 == "path.moveAnchors" && (moved.x != 0.0 || moved.y != 0.0) && preview.1.get("meshPoints").is_none_or(Value::is_null) {
             // A drag of direct-selected anchors (from an anchor, or from a fill with anchors
             // selected): Transform Again moves the selected anchors and the objects selected whole
-            // by the same distance. A drag that ends where it began leaves the last transform.
+            // by the same distance. A drag that ends where it began leaves the last transform, and so
+            // does one that moved mesh points, whose meshes Transform Again would move whole.
             let mut options = serde_json::json!({ "copy": false });
             for key in ["patterns", "interpolate", "drawn"] {
                 if let Some(v) = preview.1.get(key) {
@@ -3233,10 +3234,12 @@ fn moved_whole(was: &[craft_geom::SubPath], now: &[craft_geom::SubPath]) -> bool
 
 /// The meshes and envelopes whose points the drag preview `cmd` names by index.
 fn previewed_meshes(cmd: &str, params: &Value) -> Vec<NodeId> {
-    if !matches!(cmd, "object.mesh.slidePoint" | "object.mesh.movePoint" | "object.mesh.movePoints") {
-        return vec![];
-    }
-    let items = params.get("items").and_then(Value::as_array).into_iter().flatten();
+    let list = match cmd {
+        "object.mesh.slidePoint" | "object.mesh.movePoint" | "object.mesh.movePoints" => "items",
+        "path.moveAnchors" => "meshPoints",
+        _ => return vec![],
+    };
+    let items = params.get(list).and_then(Value::as_array).into_iter().flatten();
     std::iter::once(params).chain(items).filter_map(|p| p.get("id")?.as_u64()).map(NodeId).collect()
 }
 

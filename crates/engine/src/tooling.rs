@@ -2404,6 +2404,12 @@ impl Session {
         self.with_tool_cx(view, |t, cx| t.nudged_along(cx))
     }
 
+    /// The picked mesh points that an arrow key moves with the rest of the selection, as the `meshPoints` of
+    /// `object.nudge` (see `Tool::nudged_mesh_points`).
+    pub fn tool_nudged_mesh_points(&mut self, view: ViewInfo) -> Vec<Value> {
+        self.with_tool_cx(view, |t, cx| t.nudged_mesh_points(cx))
+    }
+
     /// The current state of a toggle the active tool can change with `key`.
     pub fn tool_key_toggle_state(&mut self, key: ToolKey, view: ViewInfo) -> Option<bool> {
         self.with_tool_cx(view, |t, cx| t.key_toggle_state(cx, key))

@@ -446,6 +446,11 @@ pub trait Tool: Send {
     fn nudged_along(&self, _cx: &ToolContext) -> Vec<Value> {
         vec![]
     }
+    /// The picked mesh points that an arrow key moves with the rest of the selection, instead of their whole
+    /// meshes, as the `meshPoints` of `object.nudge`.
+    fn nudged_mesh_points(&self, _cx: &ToolContext) -> Vec<Value> {
+        vec![]
+    }
     /// A press on the canvas did not reach the tool: it went to the view tools (held Space, the
     /// middle button), or with Cmd/Ctrl held to the selection tool the session lends. The Live Paint Bucket counts it among the clicks a triple-click compares.
     fn press_elsewhere(&mut self) {}

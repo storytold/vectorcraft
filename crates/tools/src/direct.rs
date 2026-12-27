@@ -45,7 +45,8 @@
 //! and of mesh and warp envelopes, and the anchors of a top object envelope's outline, and their
 //! handles ([`MeshEdit`]): Shift-clicks and the marquee pick several,
 //! a click on a gradient mesh's line picks its two ends and one inside a patch the four points
-//! around it, a drag of picked points moves them all, the arrow keys nudge them, and a solid fill
+//! around it, a drag of picked points moves them all, with the anchors and objects picked together
+//! with them, as a drag of those does, the arrow keys nudge them, and a solid fill
 //! colour or the Transparency panel's opacity goes to a gradient mesh's picked points. Dragging a
 //! corner or an edge of area
 //! type's frame reshapes the type area (`text.reshapeArea`): the text reflows at its size. A click
@@ -94,7 +95,7 @@ use crate::bbox::move_delta;
 use crate::corners::{self, CornerDrag};
 use crate::distort::perspective::PerspectiveGrid;
 use crate::guides::{HandleHover, HandleSnap, HoverScope, Leave, PointSnap, Targets};
-use crate::meshedit::{EditPoints, MeshEdit, is_gradient_mesh, moved_grid_at};
+use crate::meshedit::{EditPoints, LetGo, MeshEdit, is_gradient_mesh, moved_grid_at};
 use crate::pathtype::{self, BracketDrag, near_bracket};
 use crate::rulerguide::GuideEdit;
 use crate::select::{
@@ -310,9 +311,12 @@ fn picked_frame_params(cx: &ToolContext, items: &[(NodeId, Vec<AnchorRef>)], d: 
 }
 
 /// The preview of a drag that moves the direct-selected anchors, the ones in `joined` with them, and
-/// the objects selected whole by `d` on the canvas.
-fn move_selected_anchors(cx: &ToolContext, d: Vec2, joined: &SharedAnchors) -> Action {
+/// the objects selected whole by `d` on the canvas; of the meshes `points` lists, only those points.
+fn move_selected_anchors(cx: &ToolContext, d: Vec2, joined: &SharedAnchors, points: &[Value]) -> Action {
     let mut params = json!({"dx": d.x, "dy": d.y});
+    if !points.is_empty() {
+        params["meshPoints"] = json!(points);
+    }
     if !joined.is_empty() {
         params["with"] = shared::items(joined).into();
     }
@@ -439,6 +443,9 @@ pub struct DirectSelectionTool {
     click_segment: Option<(NodeId, usize, usize)>,
     /// The anchors that joined the move in progress as it began ([`shared::take_along`]).
     joined: SharedAnchors,
+    /// The mesh points that move with the selection in the move in progress, as they were when it began
+    /// ([`MeshEdit::moving_with_selection`]): while Alt copies, the selection is the copies.
+    moving_points: Vec<Value>,
     /// A Group Selection click, or an Alt-click on a path selected whole, adds this enclosing
     /// group on release. A drag keeps the selection; an Alt-drag still copies it.
     click_group: Option<NodeId>,
@@ -576,6 +583,7 @@ impl DirectSelectionTool {
             shown_click: None,
             click_segment: None,
             joined: SharedAnchors::new(),
+            moving_points: vec![],
             click_group: None,
             frame: BTreeMap::new(),
             frame_revision: (0, 0),
@@ -657,12 +665,40 @@ impl DirectSelectionTool {
         (!items.is_empty()).then_some((items, d))
     }
 
-    /// An arrow key's nudge of the picked points of the selected meshes.
+    /// An arrow key's nudge of the picked points of the selected meshes. `None` when they move with the rest of the
+    /// selection, which the window nudges with them ([`Tool::nudged_mesh_points`]).
     fn mesh_nudge(&self, cx: &ToolContext, key: ToolKey, mods: Mods) -> Option<Vec<Action>> {
-        if !matches!(self.state, State::Idle) {
+        if !matches!(self.state, State::Idle) || self.mesh.takes_selection_along(cx) {
             return None;
         }
         self.mesh.nudge(cx, key, mods, &|id| cx.selection.contains(id))
+    }
+
+    /// The nudge of the selection by an arrow key when picked mesh points move with it, as the app's window runs it.
+    /// The tool leaves the key to the window ([`Self::mesh_nudge`]), and gets it only without one. Alt copies whole
+    /// objects, so no point moves then.
+    fn selection_nudge(&self, cx: &ToolContext, key: ToolKey, mods: Mods) -> Option<Action> {
+        let points = self.nudged_mesh_points(cx);
+        if points.is_empty() {
+            return None;
+        }
+        let (dx, dy) = match key {
+            ToolKey::Left => (-1, 0),
+            ToolKey::Right => (1, 0),
+            ToolKey::Up => (0, -1),
+            ToolKey::Down => (0, 1),
+            _ => return None,
+        };
+        let mut params = json!({"dx": dx, "dy": dy, "big": mods.shift, "fine": mods.cmd, "copy": mods.alt});
+        let anchors = !cx.selection.anchors.is_empty();
+        if !mods.alt || anchors {
+            params["meshPoints"] = points.into();
+        }
+        let along = if anchors { self.nudged_along(cx) } else { vec![] };
+        if !along.is_empty() {
+            params["with"] = along.into();
+        }
+        Some(Action::Exec("object.nudge".into(), drawn::transform_on_canvas(cx, params)))
     }
 
     /// An arrow key's nudge of the picked points of the selected blend's spine: the blend and the
@@ -1956,7 +1992,11 @@ impl Tool for DirectSelectionTool {
         !matches!(self.state, State::Idle) || self.guide.busy()
     }
     fn dragged_meshes(&self) -> Vec<NodeId> {
-        self.mesh.dragged_meshes()
+        let mut meshes = self.mesh.dragged_meshes();
+        if matches!(self.state, State::MoveAnchors { .. } | State::MoveObject { .. }) {
+            meshes.extend(self.mesh.picked_meshes());
+        }
+        meshes
     }
     fn dragged_paths(&self) -> Vec<NodeId> {
         match &self.state {
@@ -1967,6 +2007,10 @@ impl Tool for DirectSelectionTool {
     }
     fn nudged_along(&self, cx: &ToolContext) -> Vec<Value> {
         if self.shared && matches!(self.state, State::Idle) { shared::nudged_along(cx) } else { vec![] }
+    }
+    fn nudged_mesh_points(&self, cx: &ToolContext) -> Vec<Value> {
+        let along = matches!(self.state, State::Idle) && self.mesh.takes_selection_along(cx);
+        if along { self.mesh.moving_with_selection(cx) } else { vec![] }
     }
     fn edits_on_release(&self) -> bool {
         !matches!(self.state, State::Marquee { .. })
@@ -2044,6 +2088,10 @@ impl Tool for DirectSelectionTool {
         if let Some(out) = self.mesh_nudge(cx, key, mods) {
             self.hover = None;
             return out;
+        }
+        if let Some(nudge) = self.selection_nudge(cx, key, mods) {
+            self.hover = None;
+            return vec![nudge];
         }
         if let Some((items, d)) = self.frame_nudge(cx, key, mods) {
             self.hover = None;
@@ -2222,14 +2270,24 @@ impl Tool for DirectSelectionTool {
                 let more = std::mem::take(&mut self.spine_more);
                 self.snapped = false;
                 if let Some(g) = self.mesh.hit(cx, &cx.selection.objects, p) {
+                    // A point picked with the rest of the selection drags it all, as a selected anchor does.
+                    if !ev.mods.shift
+                        && let Some(grab) = self.mesh.press_with_selection(cx, g)
+                    {
+                        self.state = State::MoveAnchors { start: p, grab, began: false, segment: false };
+                        return vec![];
+                    }
                     self.state = State::Mesh;
                     return self.mesh.press(cx, &cx.selection.objects, g, p, ev.mods.shift);
                 }
-                // Shift keeps the picked mesh points: it adds to the selection.
-                if !ev.mods.shift {
-                    self.mesh.unfocus();
-                }
+                // Shift keeps the picked mesh points: it adds to the selection. A press that moves the
+                // selection gives them back ([`Self::settle_mesh_points`]).
+                let points = (!ev.mods.shift).then(|| self.mesh.let_go());
                 if let Some(handle) = hit_handle(cx, p, point) {
+                    // The selection stays as it is, and so do the points picked with it.
+                    if let Some(points) = points {
+                        self.mesh.take_back(cx, points);
+                    }
                     return self.press_handle(cx, ev, p, handle, picks);
                 }
                 if let Some((id, anchor, from)) = hit_spine_point(cx, p, point) {
@@ -2255,10 +2313,14 @@ impl Tool for DirectSelectionTool {
                     return if cx.selection.contains(id) { vec![] } else { vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))] };
                 }
                 if let Some((id, si, ai, grab)) = hit_anchor(cx, p, point) {
-                    return self.press_anchor(cx, ev, p, (id, si, ai, grab));
+                    let out = self.press_anchor(cx, ev, p, (id, si, ai, grab));
+                    self.settle_mesh_points(cx, ev, points, None, &out);
+                    return out;
                 }
                 if let Some((id, center)) = hit_center(cx, p, point) {
-                    return self.press_center(cx, ev, p, id, center);
+                    let out = self.press_center(cx, ev, p, id, center);
+                    self.settle_mesh_points(cx, ev, points, Some(&[id]), &out);
+                    return out;
                 }
                 if let Some((id, anchors)) = hit_frame_edge(cx, p, tol) {
                     self.frame.clear();
@@ -2282,10 +2344,12 @@ impl Tool for DirectSelectionTool {
                     self.state = State::Idle;
                     return out;
                 }
-                if let Some(out) = self.press_moved_grid_or_drawn(cx, ev, p, tol) {
+                if let Some((out, pressed)) = self.press_moved_grid_or_drawn(cx, ev, p, tol) {
+                    self.settle_mesh_points(cx, ev, points, Some(&pressed), &out);
                     return out;
                 }
-                if let Some(out) = self.press_hidden(cx, ev, p) {
+                if let Some((out, id)) = self.press_hidden(cx, ev, p) {
+                    self.settle_mesh_points(cx, ev, points, Some(&[id]), &out);
                     return out;
                 }
                 // An unselected object's center point (Show Center) where no art is painted (an
@@ -2423,7 +2487,17 @@ impl Tool for DirectSelectionTool {
             (
                 PointerKind::Up,
                 State::MoveAnchors { began, .. } | State::MoveObject { began, .. } | State::Segment { began, .. } | State::TypeArea { began, .. },
-            ) => self.release_move(cx, began),
+            ) => {
+                let moves = matches!(self.state, State::MoveAnchors { .. } | State::MoveObject { .. });
+                let on_point = self.mesh.end_press_with_selection(began);
+                let out = self.release_move(cx, began);
+                // A click that selects something else lets the picked mesh points go; one that makes an anchor
+                // the key anchor keeps the selection.
+                if moves && !on_point && out.iter().any(|a| matches!(a, Action::Exec(cmd, _) if cmd.starts_with("select.") && cmd != "select.key")) {
+                    self.mesh.unfocus();
+                }
+                out
+            }
             (PointerKind::Up, State::SpinePoint { began, .. } | State::SpineSegment { began, .. }) => {
                 let mut actions = self.release_move(cx, began);
                 actions.extend(self.spine_pin_notification());
@@ -3168,14 +3242,29 @@ impl DirectSelectionTool {
 
     /// A press where a clipping mask hides the art of a selected object (picked in the Layers
     /// panel, say) grabs the selection by it, as a press on its visible part does; `None`
-    /// elsewhere, and with Shift (a marquee then adds to the selection).
-    fn press_hidden(&mut self, cx: &ToolContext, ev: &PointerEvent, p: Point) -> Option<Vec<Action>> {
+    /// elsewhere, and with Shift (a marquee then adds to the selection). The object comes with what
+    /// the press does.
+    fn press_hidden(&mut self, cx: &ToolContext, ev: &PointerEvent, p: Point) -> Option<(Vec<Action>, NodeId)> {
         if ev.mods.shift {
             return None;
         }
-        selected_hidden_at(cx.doc, p, cx.selection_hit_options(), &cx.selection.objects)?;
+        let id = selected_hidden_at(cx.doc, p, cx.selection_hit_options(), &cx.selection.objects)?;
         self.state = State::MoveObject { start: p, grab: None, hold: p, edge: false, began: false, deselect: None };
-        Some(vec![])
+        Some((vec![], id))
+    }
+    /// After a press took `points`, the mesh points picked before it, from the tool (`None` with Shift, which keeps
+    /// them): a press that moves the selection as it is, or bends a selected segment, gives them back, so a drag of the
+    /// selection moves them instead of their whole meshes. `pressed` is the object under the pointer and those
+    /// around it, or `None` on an anchor. The points stay let go with Alt, which takes objects whole, and when they
+    /// are on the pressed object, which then moves whole.
+    fn settle_mesh_points(&mut self, cx: &ToolContext, ev: &PointerEvent, points: Option<LetGo>, pressed: Option<&[NodeId]>, out: &[Action]) {
+        if !matches!(self.state, State::MoveAnchors { .. } | State::MoveObject { .. } | State::Segment { .. }) {
+            return;
+        }
+        let Some(points) = points else { return self.mesh.join_selection() };
+        if out.is_empty() && !ev.mods.alt && !pressed.is_some_and(|ids| points.picks_any(ids)) {
+            self.mesh.take_back(cx, points);
+        }
     }
     /// Pick a member or its enclosing group. Shift adds an area frame's type path among selected
     /// type paths, or the whole type object among other selected objects.
@@ -3186,7 +3275,7 @@ impl DirectSelectionTool {
             return out;
         }
         let Some(mut h) = hit_test(cx.doc, p, cx.selection_hit_options()) else {
-            if let Some(out) = self.press_hidden(cx, ev, p) {
+            if let Some((out, _)) = self.press_hidden(cx, ev, p) {
                 return out;
             }
             self.state = State::Marquee { start: p, cur: p, toggle: ev.mods.shift, enclosed: false, whole: false };
@@ -3358,17 +3447,20 @@ impl DirectSelectionTool {
     }
     /// A press on the grid of a selected gradient mesh that its own effects draw elsewhere
     /// ([`moved_grid_at`]) edits the grid ([`DirectSelectionTool::press_mesh_part`]). A press anywhere
-    /// else goes to the object drawn at `p`. `None` where nothing is drawn.
-    fn press_moved_grid_or_drawn(&mut self, cx: &ToolContext, ev: &PointerEvent, p: Point, tol: f64) -> Option<Vec<Action>> {
+    /// else goes to the object drawn at `p`. `None` where nothing is drawn, else what the press does, with the object
+    /// it is on and those around it.
+    fn press_moved_grid_or_drawn(&mut self, cx: &ToolContext, ev: &PointerEvent, p: Point, tol: f64) -> Option<(Vec<Action>, Vec<NodeId>)> {
         let opt = cx.selection_hit_options();
         let hit = hit_test(cx.doc, p, opt);
         let leaf = hit.as_ref().map(|h| h.leaf);
         if let Some(id) = moved_grid_at(cx.doc, cx.selection, p, opt, leaf, is_gradient_mesh)
             && let Some(out) = self.press_mesh_part(cx, ev, p, tol, id)
         {
-            return Some(out);
+            return Some((out, vec![id]));
         }
-        Some(self.press_segment_or_object(cx, ev, tol, hit?))
+        let hit = hit?;
+        let pressed = hit.ancestry.iter().copied().chain([hit.leaf]).collect();
+        Some((self.press_segment_or_object(cx, ev, tol, hit), pressed))
     }
     /// A press on gradient mesh `id` picks the point, the mesh line's two ends or the four points
     /// around the patch under it (Shift toggles them), and selects the mesh; a drag moves the picked
@@ -3660,6 +3752,22 @@ impl DirectSelectionTool {
         out
     }
 
+    /// [`partial_grid`] for a drag of the selection of `moving`, without the meshes that move only by their picked
+    /// points.
+    fn partial_grid_of(&self, moving: &ToolContext) -> MoveSnap {
+        if self.moving_points.is_empty() {
+            return partial_grid(moving);
+        }
+        let mut selection = moving.selection.clone();
+        selection.objects.retain(|id| !self.mesh.picks(*id));
+        // The measurements kept for `moving` are those of its own selection.
+        let cx = ToolContext { selection: &selection, preview_memo: None, ..*moving };
+        if selection.anchors.is_empty() {
+            return MoveSnap::grid_only(selection_bounds(&cx), selection_bounds(&ToolContext { preview_bounds: false, ..cx }));
+        }
+        partial_grid(&cx)
+    }
+
     fn drag_move_anchors(
         &mut self,
         cx: &ToolContext,
@@ -3682,7 +3790,8 @@ impl DirectSelectionTool {
             // A segment held by a point along it lands its anchors on the grid (the box round
             // them, an edge on a gridline on each axis), not that point (#3835).
             let grid = segment && (cx.snap_to_grid || cx.snaps_to_pixel(PixelOp::Moving));
-            self.partial_grid = grid.then(|| partial_grid(&moving));
+            self.moving_points = self.mesh.moving_with_selection(cx);
+            self.partial_grid = grid.then(|| self.partial_grid_of(&moving));
             self.joined = along.anchors;
         }
         let mut d = move_delta(start, p, ev.mods.shift, cx.constrain_angle);
@@ -3710,7 +3819,7 @@ impl DirectSelectionTool {
         }
         self.snapped = snapped(d, unsnapped, ev.mods.shift, &self.guides);
         self.moved = Some(d);
-        out.push(move_selected_anchors(cx, d, &self.joined));
+        out.push(move_selected_anchors(cx, d, &self.joined, &self.moving_points));
         out
     }
     /// A press at `p` on the object hit (`h`) that moves the selection, held where the press took
@@ -3737,14 +3846,16 @@ impl DirectSelectionTool {
             // (Alt, which can go down or up at any time) leaves them out.
             let along = self.take_along(cx);
             let moving = ToolContext { selection: &along.selection, ..*cx };
-            // With direct-selected anchors or segments in the selection, the drag moves
-            // them and the objects selected whole (`path.moveAnchors`), as an anchor drag
-            // does, while it makes no copy; the other anchors of a partly selected path stay in
-            // place. The history names the move or the copy at the end.
-            self.partial_snap = (!cx.selection.anchors.is_empty())
+            // With direct-selected anchors or segments in the selection, or mesh points picked with
+            // it, the drag moves them and the objects selected whole (`path.moveAnchors`), as an
+            // anchor drag does, while it makes no copy; the other anchors of a partly selected path
+            // and the other points of a mesh stay in place. The history names the move or the copy at
+            // the end.
+            self.moving_points = self.mesh.moving_with_selection(cx);
+            self.partial_snap = (!cx.selection.anchors.is_empty() || !self.moving_points.is_empty())
                 .then(|| PointSnap::moving(&moving, || Targets::for_anchor_drag(moving.snap_art(), moving.selection)));
             let grid = self.partial_snap.is_some() && grab.is_none() && (cx.snap_to_grid || cx.snaps_to_pixel(PixelOp::Moving));
-            self.partial_grid = grid.then(|| partial_grid(&moving));
+            self.partial_grid = grid.then(|| self.partial_grid_of(&moving));
             self.joined = along.anchors;
             out.push(Action::Begin(if copy && self.partial_snap.is_none() { "Copy".into() } else { "Move".into() }));
             self.state = State::MoveObject { start, grab, hold, edge, began: true, deselect: None };
@@ -3784,7 +3895,7 @@ impl DirectSelectionTool {
             }
             self.snapped = snapped(d, unsnapped, ev.mods.shift, &self.guides);
             self.moved = Some(d);
-            out.push(move_selected_anchors(cx, d, &self.joined));
+            out.push(move_selected_anchors(cx, d, &self.joined, &self.moving_points));
             return out;
         }
         let snap = if copy { &self.copy_snap } else { &self.anchor_snap };
@@ -4004,6 +4115,10 @@ impl DirectSelectionTool {
             .iter()
             .map(|(id, segs)| Action::Exec("select.segments".into(), json!({"id": id.0, "segments": anchors_json(segs), "mode": mode})));
         let guides = crate::rulerguide::marquee_select(cx, r, false);
+        // With Shift, what the marquee adds joins the mesh points picked before.
+        if toggle && !(sel.is_empty() && joined.is_empty() && crossed.is_empty() && guides.is_none()) {
+            self.mesh.join_selection();
+        }
         // Direct Selection: a marquee that reaches only linked PDF pages, which it selects whole,
         // says why it picks no anchor points.
         let only_pages = !self.group

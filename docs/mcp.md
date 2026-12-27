@@ -15341,6 +15341,12 @@ direct-selected, and refuses it otherwise; a path in it that has a selected curv
 and that segment bends, or moves when both its ends are listed. Its `with` also takes `segments: [[subpath, segment], ...]`
 in place of or beside `anchors`: curved segments that bend as a selected one does, without joining the selection. One
 whose path or both ends move goes along with them, and a segment that is not there or is straight is refused.
+Both commands take `meshPoints: [{id, index | points: [index, ...]}, ...]`, points of gradient meshes and envelopes
+numbered as in `object.mesh.movePoints`: those points move in the same undo step, and the other points of a listed
+object stay, also when the object is selected. A listed object inside one that moves whole goes along with it. A point
+that is not there and an object that is locked or hidden are refused; an object locked or hidden during a drag stays,
+and the drag goes on without it. `object.transformAgain` does not repeat a move with `meshPoints`. `object.nudge`
+refuses them with `objects: false`, and with `copy: true` unless anchors are selected.
 `path.insertAnchor` takes
 `with: [{id, subpath?, segment, reversed?}]`, segments that get an anchor at `t` too (at `1 - t` with `reversed: true`),
 each once, in the same undo step. With `selectAnchor: true`, or when the path `id` was not selected, the new anchors of
@@ -18548,7 +18554,8 @@ the next gridline when Snap to Grid is on. Whole artwork uses the Transform pane
 and selected anchors use the center of their bounds. An arrow moves only along its indicated axis.
 When Align to Pixel Grid would put the artwork back where it was, the arrow passes that gridline and moves toward the
 first one that lets it leave, usually half a point or more away. The artwork then stops on the pixel nearest its new place, which can be off the gridline.
-Modified arrows, ruler guides, selected segments and a nonzero Constrain Angle keep their usual increment.
+Modified arrows, ruler guides, selected segments, and a nonzero Constrain Angle keep their usual increment.
+Picked mesh points also keep that increment when no path anchors are selected, even if whole objects move with them.
 Preferences › Guides & Grid › Grid › Force Snap to Grid (`forceSnapToGrid`, on by default; its category is Smart Guides) pulls to the nearest grid line
 at any distance. Turn it off to leave edits free until they come within two pixels on screen of a grid line.
 Prioritize Snap Targets Over Grid (`preferSnapTargetsOverGrid`, off by default; its category is Smart Guides) lets nearby Snap to Point and Smart Guide targets take priority.
@@ -29087,7 +29094,11 @@ inside it (Shift toggles them) and selects their meshes, as does a Lasso loop ro
 away); its click on a gradient mesh's line picks the line's two
 ends, and a click inside a patch picks the four points around it. The picked points show filled. Dragging one of them
 moves them all as one undo step (`object.mesh.movePoints`), a click on one of several picked points picks it alone,
-and the arrow keys nudge them by the keyboard increment. The active tool lists them in its options
+and the arrow keys nudge them by the keyboard increment. With Direct Selection, points that a marquee picked together
+with path anchors or other objects move with them: a drag of a selected anchor, a selected object or a picked point, or
+an arrow key, moves them all in one undo step (`path.moveAnchors` or `object.nudge` with `meshPoints`), and the other
+points of the meshes stay. A press on a point that is not picked picks it alone, and it then moves alone. Points picked with another tool or with
+Shift-clicks move with selected anchors, and not with objects that are only selected whole. The active tool lists them in its options
 (`tool.setOption {}` returns them as `meshPoints: [{id, index}…]`). Switching between the Mesh tool, Direct Selection,
 the Lasso, the Polygonal Lasso and the Eyedropper keeps them picked, and so does a Cmd/Ctrl-click with the selection
 tool one of them lends; any other tool, Group Selection included, drops them. A plain Lasso click away from the art
