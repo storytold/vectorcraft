@@ -7,9 +7,9 @@ use vectorcraft_color::Paint;
 use vectorcraft_doc::placed_document::MAX_DEPTH;
 use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, InlineArt, MAX_INLINE_DEPTH, Node, NodeId, NodeKind, Symbol, TextObject, TextRun};
 use vectorcraft_flatten::testing::{Files, Holds, places_files};
-use vectorcraft_flatten::{FlattenOptions, LeftArt, apply, plan};
+use vectorcraft_flatten::{Applied, FlattenOptions, apply, plan};
 
-use crate::tests_links::{Folder, session, write};
+use crate::tests_links::{BLUE, Folder, RED, near, session, write};
 
 /// Art past the limit of one flattening is refused before the document changes.
 #[test]
@@ -101,6 +101,47 @@ fn linked_frame(path: &str, title: &str) -> (Document, NodeId) {
     (Document::clone(&s.doc().unwrap().doc), NodeId(id))
 }
 
+/// The parts of a placed document never knock each other out, so the art that takes its place
+/// draws as it did with Knockout Group On, and neutral in a knockout group.
+#[test]
+fn an_opened_file_with_a_knockout_group_draws_the_same() {
+    use vectorcraft_doc::Knockout;
+    let dir = Folder::new("flatten-files-knockout");
+    let src = dir.file("overlap.vectorcraft");
+    let mut file = Document::new(100.0, 50.0);
+    file.title = "flatten-files-knockout".into();
+    for (i, (x, [r, g, b])) in [(10.0, RED), (40.0, BLUE)].into_iter().enumerate() {
+        let look = Appearance::basic(Paint::solid(vectorcraft_color::Color::rgb8(r, g, b)), Paint::None, 0.0);
+        let mut n = Node::path(file.alloc_id(), shapes::rectangle(Rect::new(x, 5.0, x + 50.0, 45.0)), look);
+        n.opacity = 0.5;
+        file.insert(Some(file.layers[0].id), i, n).unwrap();
+    }
+    write(&src, &vectorcraft_format::save_file(&file));
+    // Where the squares overlap, and the blue one alone.
+    let shown = |d: &Document| {
+        let image = vectorcraft_render::Renderer::new().render_region(d, Rect::new(0.0, 0.0, 400.0, 300.0), 1.0, true);
+        [200, 230].map(|x| {
+            let [r, g, b, _] = image.pixel(x, 150);
+            [r, g, b]
+        })
+    };
+    for grouped in [false, true] {
+        let mut s = session();
+        let id = s.execute("file.place", &json!({"path": src, "at": [200, 150]})).unwrap()["ids"][0].as_u64().unwrap();
+        let holder = if grouped { s.execute("object.group", &json!({"ids": [id]})).unwrap()["id"].as_u64().unwrap() } else { id };
+        s.execute("transparency.set", &json!({"ids": [holder], "knockout": "on"})).unwrap();
+        let mut d = Document::clone(&s.doc().unwrap().doc);
+        let before = shown(&d);
+        assert!(!near(before[0], before[1]), "in a knockout group: {grouped}: the red square shows through: {before:?}");
+        Files::new().open(&mut d, NodeId(id), None).unwrap();
+        let art = d.node(NodeId(id)).unwrap();
+        assert_eq!((art.kind_label(), art.knockout), ("Clip Group", Knockout::Off), "in a knockout group: {grouped}");
+        for (got, want) in shown(&d).into_iter().zip(before) {
+            assert!(near(got, want), "in a knockout group: {grouped}: {got:?}, want {want:?}");
+        }
+    }
+}
+
 /// A file that is read when the flattening is planned and can't be read when it is applied
 /// leaves its placed document linked, and the count of those that stay has it.
 #[test]
@@ -111,10 +152,10 @@ fn a_file_lost_after_planning_stays_linked_and_counts() {
     let plan = plan(&d, &[id], &o, true, None).unwrap();
     assert!(plan.work.iter().any(|k| k.changes) && plan.work.iter().all(|k| k.unread == 0), "the file is read for the plan");
     d.images.clear();
-    let mut left = LeftArt::default();
-    apply(&mut d, &mut Default::default(), plan, &o, &mut HashSet::new(), &mut left).unwrap();
+    let mut applied = Applied::default();
+    apply(&mut d, &mut Default::default(), plan, &o, &mut HashSet::new(), &mut applied).unwrap();
     assert!(matches!(d.node(id).unwrap().kind, NodeKind::PlacedDocument(_)));
-    assert_eq!((left.unread, left.live.len()), (1, 0));
+    assert_eq!((applied.unread, applied.live.len()), (1, 0));
 }
 
 /// A Pathfinder effect on a placed document does nothing. The art that takes its place leaves the

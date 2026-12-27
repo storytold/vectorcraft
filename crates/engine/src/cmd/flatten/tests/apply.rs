@@ -10,7 +10,7 @@ use vectorcraft_flatten::testing::{
     GUIDES_SEEN, KEPT_SEEN, Scratch, coverage_document, drop_overprints, expand_see_through, flatten_document, held_guides, opaque, render_raster,
     split_placed_source_groups,
 };
-use vectorcraft_flatten::{FlattenOptions, LeftArt, LiveClipWork, apply, outline_text_in_place, plan, report};
+use vectorcraft_flatten::{Applied, FlattenOptions, LiveClipWork, apply, outline_text_in_place, plan, report};
 use vectorcraft_render::effects;
 
 use crate::Session;
@@ -98,7 +98,7 @@ fn flatten_coverage_keeps_the_region_of_a_clip_group_that_clips() {
         doc = isolated_doc(&doc, vec![outer]);
         let o = FlattenOptions { text_to_outlines: true, ..FlattenOptions::default() };
         let p = plan(&doc, &[id], &o, true, None).unwrap();
-        apply(&mut doc, &mut vectorcraft_doc::Selection::default(), p, &o, &mut HashSet::new(), &mut LeftArt::default()).unwrap();
+        apply(&mut doc, &mut vectorcraft_doc::Selection::default(), p, &o, &mut HashSet::new(), &mut Applied::default()).unwrap();
         let kept = doc.node(id).unwrap().clone();
         for (what, art) in [("coverage", covered), ("plain art", plain), ("kept art", kept)] {
             assert!(outlined(&art.children().unwrap()[0].children().unwrap()[0]), "{name}: {what}");
@@ -386,9 +386,10 @@ fn flatten_coverage_keeps_placed_knockout_and_soft_effects() {
     let placed = s.execute("file.place", &json!({"path": path, "at": [10, 10]})).unwrap();
     let id = NodeId(placed["ids"][0].as_u64().unwrap());
     let doc = s.doc().unwrap().doc.with_placed_art().into_owned();
-    for knockout in [Knockout::On, Knockout::Neutral, Knockout::Off] {
+    // The art of a placement never knocks itself out.
+    for (set, knockout) in [(Knockout::On, Knockout::Off), (Knockout::Neutral, Knockout::Neutral), (Knockout::Off, Knockout::Off)] {
         let mut n = doc.node(id).unwrap().clone();
-        n.knockout = knockout;
+        n.knockout = set;
         let mut scratch = None;
         expand_see_through(&doc, &mut scratch, &mut n);
         assert!(n.is_container(), "translucent source art is exposed");
@@ -704,7 +705,7 @@ fn kept_objects_change_as_a_walk_per_option_changes_them() {
         assert_eq!(sorted(kept.clone()), sorted(roots.clone()), "{o:?}");
         let mut once = doc.clone();
         let mut sel = vectorcraft_doc::Selection::default();
-        let (ids, ..) = apply(&mut once, &mut sel, p, &o, &mut HashSet::new(), &mut LeftArt::default()).unwrap();
+        let (ids, ..) = apply(&mut once, &mut sel, p, &o, &mut HashSet::new(), &mut Applied::default()).unwrap();
         let mut walked = doc.clone();
         let want = outlined_walk_by_walk(&mut walked, &kept, &o);
         assert_eq!(ids, want, "{o:?}");
@@ -772,4 +773,29 @@ fn art_under_the_edge_of_a_long_opaque_image_joins_its_group() {
     let p = plan(doc, &[far, a, longer], &o, false, None).unwrap();
     assert!(p.kept.is_empty(), "{:?}", p.kept);
     assert_eq!(p.flat.iter().map(|f| f.roots.clone()).collect::<Vec<_>>(), vec![vec![far, a, longer]]);
+}
+
+/// The opaque image that a CMYK document prints with covers what is under the edges of its art,
+/// so art under them joins its group. An image with its own transparency, in an RGB document or
+/// with Preserve Alpha, leaves that art as it is.
+#[test]
+fn art_under_the_edge_of_an_image_for_print_joins_its_group() {
+    for (mode, preserve_alpha, joins) in [("cmyk", false, true), ("cmyk", true, false), ("rgb", false, false)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": mode})).unwrap();
+        let mut rect = |x: f64, y: f64, w: f64| {
+            let params = json!({"x": x, "y": y, "width": w, "height": 40});
+            let id = s.execute("shape.rectangle", &params).unwrap()["id"].as_u64().unwrap();
+            s.execute("paint.setStroke", &json!({"none": true, "ids": [id]})).unwrap();
+            NodeId(id)
+        };
+        // A lies over a corner of D, and the see-through T over the far side of A alone.
+        let (d, a, t) = (rect(40.0, 80.0, 25.0), rect(60.0, 50.0, 45.0), rect(100.0, 50.0, 40.0));
+        s.execute("transparency.set", &json!({"ids": [t.0], "opacity": 50})).unwrap();
+        let o = FlattenOptions { ink_images: true, preserve_alpha, ..Default::default() };
+        let p = plan(&s.doc().unwrap().doc, &[d, a, t], &o, false, None).unwrap();
+        let flat: Vec<Vec<NodeId>> = p.flat.iter().map(|f| f.roots.clone()).collect();
+        let want = if joins { (vec![], vec![vec![d, a, t]]) } else { (vec![d], vec![vec![a, t]]) };
+        assert_eq!((p.kept, flat), want, "{mode}, alpha {preserve_alpha}");
+    }
 }

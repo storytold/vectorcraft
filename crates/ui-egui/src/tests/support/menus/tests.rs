@@ -22,6 +22,11 @@ fn command_rows(nodes: &[Node]) -> Vec<(&str, &str, &Value)> {
         .collect()
 }
 
+/// The command ids of the items labelled `label` directly among `nodes`.
+fn ids_labelled(nodes: &[Node], label: &str) -> Vec<String> {
+    command_rows(nodes).into_iter().filter(|(l, ..)| *l == label).map(|(_, id, _)| id.to_string()).collect()
+}
+
 /// The positions of the separators among `nodes`.
 fn separators(nodes: &[Node]) -> Vec<usize> {
     nodes.iter().enumerate().filter(|(_, n)| matches!(n, Node::Separator)).map(|(i, _)| i).collect()

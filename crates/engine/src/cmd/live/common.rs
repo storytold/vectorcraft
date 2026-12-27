@@ -5,7 +5,7 @@ use super::{
     Arc, BlendEase, BlendEaseType, BlendOrientation, BlendSpacing, Document, EngineError, Node, NodeId, NodeKind, Result, Selection, Session, Value,
     bad, check_numbers, has_selection, json, named_ids, selected_roots, switch_or, text_param,
 };
-pub(in super::super) use vectorcraft_flatten::envelope::{fix_ids, keep_own_look};
+pub(in super::super) use vectorcraft_flatten::envelope::{fix_ids, in_knockout_group, keep_own_look};
 
 pub(super) fn ids_json(ids: &[NodeId]) -> Value {
     json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() })
@@ -105,7 +105,7 @@ pub(super) fn wrap(
     }
     crate::cmd::intertwine::check_joining(d, roots, cmd)?;
     let id = d.alloc_id();
-    d.wrap(roots, |nodes| make(id, nodes))?;
+    crate::cmd::textwrap::wrap_objects(d, roots, |nodes| make(id, nodes))?;
     sel.set([id]);
     Ok(id)
 }

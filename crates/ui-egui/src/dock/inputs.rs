@@ -230,7 +230,7 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                 alignment(app),
                 transform(app),
                 (ui.view.snap_to_point, ui.view.snap_to_grid, ui.view.rulers, ui.view.grid, ui.view.guides, ui.view.smart_guides),
-                (prefs.keyboard_increment, prefs.hide_properties_snap_options),
+                (prefs.keyboard_increment, prefs.constrain_angle, prefs.hide_properties_snap_options, ui.properties_panel.grid_options_open),
                 ui.open_panel.clone(),
                 ui.paint_popover,
                 (
@@ -391,7 +391,7 @@ pub(crate) fn transform(app: &VectorcraftApp) -> impl PartialEq + Send + Sync + 
         prefs.transform_pattern_tiles,
         (prefs.scale_corners, prefs.scale_strokes, prefs.show_on_shape_creation),
         prefs.use_preview_bounds,
-        prefs.type_glyph_bounds,
+        (prefs.type_glyph_bounds, prefs.bounding_box_stays_square),
     )
 }
 

@@ -59,8 +59,9 @@ pub fn box_nodes(p: &PlacedDocument, read: &ReadDocument) -> u64 {
 /// Pathfinder effects ([`Node::effects_as_group`]). With `boxed`, art whose
 /// clipping path isn't the box around the placed document ([`box_nodes`]) gets an unpainted path of
 /// that box, so that an envelope around it and type wrapped around it measure what they measured
-/// before. → whether the art has a size to be placed by.
-pub fn expand_read(d: &mut Document, id: NodeId, read: &ReadDocument, boxed: bool, cmd: &str) -> Result<bool> {
+/// before. Art that nests too deep in `d` is merged or left out, as the engine's `expand` does, and
+/// `notes` get what was done, each once. → whether the art has a size to be placed by.
+pub fn expand_read(d: &mut Document, id: NodeId, read: &ReadDocument, boxed: bool, notes: &mut Vec<String>, cmd: &str) -> Result<bool> {
     let n = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
     let NodeKind::PlacedDocument(p) = &n.kind else { return Err(bad(cmd, format!("object {} is not a placed document", id.0))) };
     let Some(m) = p.art_xf(read.frame) else { return Ok(false) };
@@ -85,6 +86,11 @@ pub fn expand_read(d: &mut Document, id: NodeId, read: &ReadDocument, boxed: boo
     out.appearance.contents_index = None;
     out.kind = art.kind;
     out.appearance.effects = n.effects_as_group();
+    // The parts of a placed document never knock each other out.
+    out.knockout = vectorcraft_doc::live::group_knockout(&n, crate::envelope::in_knockout_group(d, id));
+    if let Some(depth) = d.stored_depth(id) {
+        super::limit_placed(d, &mut out, depth, notes)?;
+    }
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = out;
     Ok(true)
 }

@@ -22,7 +22,9 @@
 //! and recorded batches. `dialog: true` keeps a step whose dialog playback shows, and a set with one
 //! uses version 11, so older builds refuse it rather than play the step without its dialog. A step
 //! that says whether a Repeater's copy count follows its size ([`names_a_resize_choice`]) uses version
-//! 12, also in excluded steps and recorded batches, since older builds would ignore the choice.
+//! 12, also in excluded steps and recorded batches, since older builds would ignore the choice. So does
+//! a Window menu step ([`crate::menus::plays_from_window_menu`]), whose params are an object, null or
+//! left out.
 //! Load Actions… also reads the action sets another app saves as text (`.aia`, through
 //! `actionSet.read`): steps with no values by their labels, and the steps recorded with values that
 //! [`super::recorded`] describes.
@@ -188,19 +190,21 @@ fn select_paths_in<'a>(command: &str, params: &'a Value) -> Vec<&'a Value> {
     steps_in(super::SELECT_PATH_STEP, command, params)
 }
 
-/// The params of the View menu steps ([`crate::menus::plays_in_app`]) in a step, as [`stops_in`]
-/// finds stops.
-fn ui_steps_in<'a>(command: &str, params: &'a Value) -> Vec<&'a Value> {
+/// The command and params of the View and Window menu steps ([`crate::menus::plays_in_app`]) in a
+/// step, as [`stops_in`] finds stops.
+fn ui_steps_in<'a>(command: &'a str, params: &'a Value) -> Vec<(&'a str, &'a Value)> {
     if crate::menus::plays_in_app(command) {
-        return vec![params];
+        return vec![(command, params)];
     }
     if command != "command.batch" {
         return vec![];
     }
     let steps = params.get("commands").and_then(Value::as_array).into_iter().flatten();
     steps
-        .filter(|step| step.get("command").and_then(Value::as_str).is_some_and(crate::menus::plays_in_app))
-        .map(|step| step.get("params").unwrap_or(&Value::Null))
+        .filter_map(|step| {
+            let id = step.get("command").and_then(Value::as_str).filter(|id| crate::menus::plays_in_app(id))?;
+            Some((id, step.get("params").unwrap_or(&Value::Null)))
+        })
         .collect()
 }
 
@@ -256,6 +260,7 @@ fn step_version(command: &str, params: &Value) -> u32 {
             .map(|step| step_version(step.get("command").and_then(Value::as_str).unwrap_or_default(), step.get("params").unwrap_or(&Value::Null)))
             .max()
             .unwrap_or(1),
+        id if crate::menus::plays_from_window_menu(id) => 12,
         _ => 1,
     }
 }
@@ -350,7 +355,8 @@ pub fn read_set(text: &str, name: &str) -> Result<(String, Vec<Action>), String>
         return Err("not an action set file".into());
     }
     let mut ui_steps = f.actions.iter().flat_map(|a| &a.steps).flat_map(|s| ui_steps_in(&s.command, &s.params));
-    if ui_steps.any(|p| !p.is_object()) {
+    // Files from before Window menu steps can hold such a command with no params, which play as `{}`.
+    if ui_steps.any(|(id, p)| !p.is_object() && !(p.is_null() && crate::menus::plays_from_window_menu(id))) {
         return Err("not an action set file".into());
     }
     let actions = f

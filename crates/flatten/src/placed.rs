@@ -6,6 +6,7 @@ use std::sync::Arc;
 use craft_geom::{Rect, shapes};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind};
+use vectorcraft_engine_base::{EngineError, Result};
 
 pub mod adopt;
 mod art;
@@ -20,6 +21,39 @@ pub fn clip_path(id: NodeId, r: Rect) -> Node {
         *clipping = true;
     }
     c
+}
+
+/// Does clipping path `clip` paint a fill, a stroke or the art along a type path, hidden or not?
+pub fn clip_paints(clip: &Node) -> bool {
+    let paint = clip.clip_paint();
+    paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some()
+}
+
+/// Does `n` hold a visible object besides clipping paths that paint nothing, whether or not `n`
+/// itself shows? A clipping path counts if it paints or if a container paints its clipping
+/// region (`painted`: one around `n` paints its members), but a hidden one paints nothing of its own.
+pub fn holds_art(n: &Node, painted: bool) -> bool {
+    let Some(held) = n.children() else { return true };
+    let painted = painted || n.appearance.paints_members();
+    let path = n.clipping_path_index();
+    held.iter().enumerate().any(|(i, c)| {
+        let clip = Some(i) == path;
+        (clip && painted) || (c.visible && if clip { clip_paints(c) } else { holds_art(c, painted) })
+    })
+}
+
+/// Brings the art of `group`, placed `depth` deep in `d`, within the caps, with a warning: inside a
+/// group it nests deeper than in the file. Where nothing the group holds can be that deep it stays
+/// as it is, and the edit refuses it. Returns whether anything changed.
+pub fn limit_placed(d: &Document, group: &mut Node, depth: usize, warnings: &mut Vec<String>) -> Result<bool> {
+    let Some(children) = group.children_mut().filter(|_| depth < vectorcraft_doc::MAX_DEPTH) else { return Ok(false) };
+    let changed = d.limit_art_noting(children, depth + 1, warnings);
+    // Placing only empty groups, or the frame that clips the art, is no use, also where a group
+    // around them paints its members.
+    if changed && !holds_art(group, false) {
+        return Err(EngineError::Other(crate::art::TOO_DEEP.into()));
+    }
+    Ok(changed)
 }
 
 /// Copies of `nodes` with ids of `d`, and the `threads` of their document among the copies. Each run

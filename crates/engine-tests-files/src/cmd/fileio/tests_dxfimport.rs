@@ -190,6 +190,38 @@ fn file_place_puts_a_drawing_in_as_one_group() {
     assert!((b.x0 - 0.0).abs() < 0.5 && (b.y1 - 400.0).abs() < 0.5, "{b:?}");
 }
 
+/// A drawing of three lines from the origin: one 100 long on a plain layer, one 300 long on a
+/// frozen layer and one 50 long on a locked layer.
+fn layer_states() -> Vec<u8> {
+    let mut pairs = vec![(0, "SECTION"), (2, "TABLES"), (0, "TABLE"), (2, "LAYER")];
+    for (name, flags) in [("Plain", "0"), ("Frozen", "1"), ("Locked", "4")] {
+        pairs.extend([(0, "LAYER"), (2, name), (70, flags), (62, "1")]);
+    }
+    pairs.extend([(0, "ENDTAB"), (0, "ENDSEC"), (0, "SECTION"), (2, "ENTITIES")]);
+    for (layer, x) in [("Plain", "100"), ("Frozen", "300"), ("Locked", "50")] {
+        pairs.extend([(0, "LINE"), (8, layer), (10, "0"), (20, "0"), (11, x), (21, "0")]);
+    }
+    pairs.extend([(0, "ENDSEC"), (0, "EOF")]);
+    pairs.iter().map(|(c, v)| format!("{c:>3}\n{v}\n")).collect::<String>().into_bytes()
+}
+
+#[test]
+fn placing_with_merged_layers_leaves_hidden_art_out_and_unlocks_the_rest() {
+    for merge in [true, false] {
+        let mut s = page();
+        let dxf = json!({"mergeLayers": merge, "unit": "pt", "scale": 1});
+        s.execute("file.place", &json!({"name": "states.dxf", "dataBase64": b64(&layer_states()), "dxf": dxf})).unwrap();
+        let states: Vec<(bool, bool, f64)> =
+            leaves(&s).iter().map(|n| (n.visible, n.locked, n.geometric_bounds().unwrap().width().round())).collect();
+        assert_eq!(states, [(true, false, 100.0), (true, false, 50.0)], "mergeLayers: {merge}");
+    }
+    // Opened, the same drawing keeps the hidden and locked objects.
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"name": "states.dxf", "dataBase64": b64(&layer_states()), "dxf": {"mergeLayers": true}})).unwrap();
+    let states: Vec<(bool, bool)> = leaves(&s).iter().map(|n| (n.visible, n.locked)).collect();
+    assert_eq!(states, [(true, false), (false, false), (true, true)]);
+}
+
 #[test]
 fn a_drawing_export_writes_opens_again() {
     let mut s = page();

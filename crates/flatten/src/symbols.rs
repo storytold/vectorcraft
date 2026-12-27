@@ -6,6 +6,8 @@ use serde_json::json;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use vectorcraft_engine_base::{EngineError, Result};
 
+use crate::wraps::note_dropped;
+
 /// The natural size `d` records for symbol `name` (`None` when it records none).
 pub fn stored_natural_size(d: &Document, name: &str) -> Option<(f64, f64)> {
     d.unknown.get(SIZES_KEY).and_then(|m| m.get(name)).and_then(|v| Some((v.get(0)?.as_f64()?, v.get(1)?.as_f64()?)))
@@ -64,13 +66,23 @@ pub fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
 }
 
 /// Give `art`, which [`expanded_instance`] made of `inst`, the text wrap options of `inst`
-/// ([`Node::take_text_wrap`]). Art too large for them keeps the options the symbol's art has.
+/// ([`Node::take_text_wrap`]). When the art is a group whose objects share text wrap options, these
+/// objects take the instance's instead, unless they are too large together
+/// ([`Node::replace_shared_text_wrap`]). Art too large for the instance's options keeps those the
+/// symbol's art has, and the loss is noted ([`note_dropped`]) unless those are the same.
 pub fn take_instance_wrap(art: &mut Node, inst: &Node) {
+    if art.replace_shared_text_wrap(inst) {
+        return;
+    }
     let own = art.extras().wrap;
-    art.take_text_wrap(inst);
+    let found = art.found_text_wrap();
+    // Objects that share options keep them only when they are too large for the instance's.
+    let members_too_large = own.is_none() && found.is_some();
+    let dropped = art.take_text_wrap(inst) || members_too_large;
     if own.is_some() && art.extras().wrap.is_none() {
         art.extras_mut().wrap = own;
     }
+    note_dropped(dropped && inst.extras().wrap.is_some() && found != inst.extras().wrap);
 }
 
 /// The placement estimate for instance `inst` in `d`: its
@@ -149,7 +161,9 @@ pub fn expands_as_drawn(inst: &Node) -> bool {
 /// plane or with effects on its fills and strokes, the art drawn for it
 /// ([`crate::analysis::instance_group_as_drawn`]). The estimate of what it makes
 /// ([`expanded_bound`]) comes off `left`, and so do the objects drawn art has past it: the copies of
-/// a Repeat and the outlines of type. → whether it was replaced; `None` when it does not fit.
+/// a Repeat and the outlines of type. The copies of raised members in drawn art keep their marks inside
+/// a compound shape or a Pathfinder effect ([`crate::intertwine::marks_around`]). → whether it was
+/// replaced; `None` when it does not fit.
 pub fn expand_drawn_instance(d: &mut Document, id: NodeId, left: &mut u64) -> Result<Option<bool>> {
     let Some(inst) = d.node(id).cloned() else { return Ok(Some(false)) };
     let bound = expanded_bound(d, &inst);
@@ -159,11 +173,14 @@ pub fn expand_drawn_instance(d: &mut Document, id: NodeId, left: &mut u64) -> Re
         return expand_in_place(d, id).map(Some);
     }
     let faces = crate::analysis::shows_faces(d, &inst);
-    let Some(art) = crate::analysis::instance_group_as_drawn(d, &inst, faces) else { return Ok(Some(false)) };
+    let _marks = crate::intertwine::marks_around(d, id);
+    let Some((mut art, wrap_dropped)) = crate::instance_group_as_drawn(d, &inst, faces) else { return Ok(Some(false)) };
+    vectorcraft_render::effects::settle_object_pieces(d, &mut art, crate::in_clipping_path(d, id));
     let Some(rest) = left.checked_sub((art.count_with_masks() as u64).saturating_sub(bound)) else { return Ok(None) };
     *left = rest;
     let art = Node { id, visible: inst.visible, locked: inst.locked, ..d.reid(&art) };
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = art;
+    note_dropped(wrap_dropped);
     Ok(Some(true))
 }
 

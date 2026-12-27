@@ -47,11 +47,12 @@ fn past_expansion_limit(label: &str) -> EngineError {
     EngineError::Other(format!("{label}: generated artwork exceeds the expansion limit"))
 }
 
-/// Live object `n` as the group that `expanded` holds, with `n`'s own look. Each copy in it gets its
-/// own ids, and what the copy records by id (the objects on a path, a connector's ends) names them.
+/// Live object `n`, its knockout settled ([`crate::envelope::settle_knockouts`]), as the group that
+/// `expanded` holds, with `n`'s own look. Each copy in it gets its own ids, and what the copy records
+/// by id (the objects on a path, a connector's ends) names them.
 fn nested_group(d: &mut Document, n: &Node, expanded: Option<(Node, usize)>, label: &str) -> Result<Node> {
     let (mut group, _) = expanded.ok_or_else(|| past_expansion_limit(label))?;
-    crate::envelope::keep_own_look(n, &mut group);
+    crate::envelope::keep_own_look(n, &mut group, false);
     for copy in group.children_mut().into_iter().flatten() {
         *copy = Arc::new(d.reid_with_connectors(copy));
     }
@@ -90,7 +91,12 @@ impl<'a> RepeatExpansion<'a> {
     /// Place a Repeat, recording new IDs for the source IDs the caller already chose to track.
     /// Flattening a selected descendant uses one placement for all selected source roots.
     pub fn replace_tracking(&mut self, d: &mut Document, id: NodeId, nested: bool, tracked: &mut HashMap<NodeId, Vec<NodeId>>) -> Result<()> {
-        let Some(n) = d.node(id).cloned() else { return Ok(()) };
+        let Some(mut n) = d.node(id).cloned() else { return Ok(()) };
+        // The Repeats in it that become copies too, with `nested`, need their own settings before
+        // they are laid out in it.
+        let enclosing = crate::envelope::in_knockout_group(d, id);
+        crate::envelope::settle_knockouts(&mut n, enclosing, &|r| pattern::is_repeat(r) && (nested || r.id == id));
+        let _marks = crate::intertwine::marks_around(d, id);
         let mut art = self.copies(d, &n, tracked)?;
         let mut final_ids: HashMap<_, _> = tracked.values().flatten().map(|id| (*id, *id)).collect();
         let clip = InstanceClip::of(d, id);
@@ -109,8 +115,9 @@ impl<'a> RepeatExpansion<'a> {
         self.linked_sampled_symbols
     }
 
-    /// Repeat `n` as a group of its copies that draws as `n` did, with `n`'s object effects and
-    /// attributes ([`crate::envelope::keep_own_look`]), for the caller to settle
+    /// Repeat `n`, its knockout settled ([`crate::envelope::settle_knockouts`]), as a group of its
+    /// copies that draws as `n` did, with `n`'s object effects and attributes
+    /// ([`crate::envelope::keep_own_look`]), for the caller to settle
     /// ([`vectorcraft_render::effects::settle_object_pieces`]).
     fn copies(&mut self, d: &mut Document, n: &Node, tracked: &mut HashMap<NodeId, Vec<NodeId>>) -> Result<Node> {
         let expanded = vectorcraft_doc::live::expanded_repeat_group_charged(n, d, &mut self.copies_left);
@@ -133,7 +140,7 @@ impl<'a> RepeatExpansion<'a> {
         tracked: &mut HashMap<NodeId, Vec<NodeId>>,
     ) -> Result<Node> {
         let (mut group, _) = expanded.ok_or_else(|| past_expansion_limit(label))?;
-        crate::envelope::keep_own_look(n, &mut group);
+        crate::envelope::keep_own_look(n, &mut group, false);
         for child in group.children_mut().into_iter().flatten() {
             fix_ids(d, Arc::make_mut(child), self.placed, tracked);
         }
@@ -145,7 +152,10 @@ impl<'a> RepeatExpansion<'a> {
     /// its content, which for a turned Repeat is larger than the box of the copies. So a blend with
     /// a Repeat in its keys becomes its steps first, and an envelope with one in its content becomes
     /// the art it draws. The Pathfinder effects of each of these objects stay on its group only for the
-    /// faces that its 3D effect builds. `label` starts the error of an expansion past the limit.
+    /// faces that its 3D effect builds. The parts that Intertwine groups raise stay marked in a compound
+    /// shape or a group with a Pathfinder effect in `art`; the caller holds
+    /// [`crate::intertwine::marks_around`] for one around it. `label` starts the error of an expansion
+    /// past the limit.
     pub fn expand_nested(&mut self, d: &mut Document, art: &mut Node, label: &str) -> Result<()> {
         let solid = holds_repeat(art) && vectorcraft_render::effects::in_faces(d, art.id);
         self.expand_nested_at(d, art, (false, solid), label)?;
@@ -157,6 +167,21 @@ impl<'a> RepeatExpansion<'a> {
     /// a 3D effect around it builds faces from with `solid`. The copies have new ids, so the document
     /// does not tell their place.
     fn expand_nested_at(&mut self, d: &mut Document, art: &mut Node, (clipping, solid): (bool, bool), label: &str) -> Result<()> {
+        if !holds_repeat(art) {
+            return Ok(());
+        }
+        // The Repeats and the envelopes that become their art below. Other live objects stay as they
+        // are, also those with a Repeat in their opacity mask only.
+        crate::envelope::settle_knockouts(art, false, &|n| match &n.kind {
+            NodeKind::Repeat(_) => true,
+            NodeKind::Envelope { content, .. } => content.iter().any(|member| holds_repeat(member)),
+            _ => false,
+        });
+        self.expand_settled(d, art, (clipping, solid), label)
+    }
+
+    /// [`Self::expand_nested_at`] once the knockout of what becomes copies is settled.
+    fn expand_settled(&mut self, d: &mut Document, art: &mut Node, (clipping, solid): (bool, bool), label: &str) -> Result<()> {
         if !holds_repeat(art) {
             return Ok(());
         }
@@ -177,7 +202,7 @@ impl<'a> RepeatExpansion<'a> {
             }
             NodeKind::Envelope { content, .. } if holds(content) => {
                 let left = &mut self.copies_left;
-                *art = crate::envelope::envelope_art(d, art, (clipping, solid), |d, n| {
+                *art = crate::envelope::envelope_art(d, art, false, (clipping, solid), |d, n| {
                     let expanded = vectorcraft_render::effects::expanded_live_group_charged(Some(d), n, left);
                     expanded.map(|(group, _)| group).ok_or_else(|| past_expansion_limit(label))
                 })?;
@@ -187,11 +212,13 @@ impl<'a> RepeatExpansion<'a> {
         if let Some(mask) = art.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
             self.expand_nested_at(d, Arc::make_mut(&mut mask.art), (false, false), label)?;
         }
+        // `art` need not be in `d`, so what is around its members is known only here.
+        let _marks = vectorcraft_render::effects::holds_pathfinder(art).then(vectorcraft_doc::intertwine::MarkRaised::enter);
         // The art that a clip group clips is in no clipping path, as in `settle_object_pieces`.
         let clips = art.clips();
         for (index, child) in art.children_mut().into_iter().flatten().enumerate() {
             let clipping = if clips { index == 0 } else { clipping };
-            self.expand_nested_at(d, Arc::make_mut(child), (clipping, builds && !clipping), label)?;
+            self.expand_settled(d, Arc::make_mut(child), (clipping, builds && !clipping), label)?;
         }
         Ok(())
     }
@@ -219,6 +246,11 @@ impl<'a> RepeatExpansion<'a> {
             mark_materialized_samples(art, self.placed);
             if let Some(id) = final_ids.get_mut(&original_id) {
                 *id = art.id;
+            }
+            // The Repeats in the symbol's art become copies too. Nothing here tells what is around
+            // the instance, so they get the setting they need in a knockout group.
+            if nested {
+                crate::envelope::settle_knockouts(art, true, &pattern::is_repeat);
             }
         }
         if matches!(art.kind, NodeKind::SymbolInstance { .. }) && art.extras().repeater_color.is_some() {

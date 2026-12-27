@@ -348,9 +348,11 @@ fn expand_live_with_transparent_image_patterns(
             break;
         }
         let Some(n) = d.node(*id) else { continue };
+        let _marks = crate::intertwine::marks_around(d, *id);
         // Random Transform effects take their seed from the ids: bake them first ([`bake_seeded`]),
         // and leave the object live when that can't be done.
-        let Some(mut g) = bake_seeded(d, &vectorcraft_render::effects::expand_live_deep(Some(d), n)) else { continue };
+        let art = crate::intertwine::evaluated_for(d, *id, || Ok(vectorcraft_render::effects::expand_live_deep(Some(d), n)))?;
+        let Some(mut g) = bake_seeded(d, &art) else { continue };
         // An object whose art would take the expanded art past the budget stays live.
         let size = g.count_with_masks();
         if size > budget - made.get() {
@@ -358,6 +360,9 @@ fn expand_live_with_transparent_image_patterns(
         }
         made.set(made.get() + size);
         g.id = *id;
+        if vectorcraft_doc::live::draws_as_one_element(n) {
+            g.knockout = vectorcraft_doc::live::group_knockout(n, crate::envelope::in_knockout_group(d, *id));
+        }
         vectorcraft_render::effects::settle_object_pieces(d, &mut g, crate::analysis::in_clipping_path(d, *id));
         fresh_ids(d, &mut g);
         *d.node_mut(*id).ok_or(EngineError::NoNode(*id))? = g;
@@ -407,12 +412,13 @@ fn blended(n: &Node) -> bool {
 
 /// Whether visible tile art `n` needs flattening: image pixel alpha or colorization, transparent
 /// painted shapes, or pattern fills containing such art down to `levels` patterns. `on` carries
-/// object and group opacity and blending into the art they contain. Hidden art doesn't count.
+/// object and group opacity, blending and opacity masks into the art they contain. Hidden art
+/// doesn't count.
 fn transparent_image(d: &Document, n: &Node, keys: &BTreeSet<String>, colorize: &dyn Fn(&Document, &Node) -> bool, on: bool, levels: u32) -> bool {
     if !n.visible {
         return false;
     }
-    let on = on || blended(n);
+    let on = on || blended(n) || n.extras().mask.as_ref().is_some_and(|m| !m.disabled);
     match &n.kind {
         NodeKind::Image(im) => {
             let shown = d.shown_image(n, im);

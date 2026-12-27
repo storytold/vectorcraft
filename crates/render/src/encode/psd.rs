@@ -537,7 +537,7 @@ pub(crate) const MAX_SLICE_TEXT: usize = 65_536;
 /// "Slices resource format" of the Photoshop File Formats Specification
 /// (<https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/>), version 6: the bounds of all
 /// the slices, the group's name, the count, then one record per slice. `None` when no slice
-/// reaches into `region`. Each rectangle is the slice as laid out ([`Document::slice_layout`]),
+/// reaches into `region`. Each rectangle is the slice as laid out ([`super::slice_layout`]),
 /// clipped to `region` and given in the `size` canvas's pixels at `scale`, at least one pixel
 /// each way. Every slice is written as one the user made (origin 2): an object slice keeps its
 /// rectangle and options. Auto slices aren't written; a reader lays them out again. An HTML Text
@@ -547,11 +547,13 @@ pub(crate) const MAX_SLICE_TEXT: usize = 65_536;
 fn slices(doc: &Document, region: Rect, scale: f64, (w, h): (u32, u32)) -> Result<Option<Vec<u8>>, String> {
     let users: HashMap<NodeId, &SliceOptions> = doc.slices.iter().map(|s| (s.id, &s.options)).collect();
     let mut found = vec![];
-    for area in doc.slice_layout().iter().filter(|a| a.source != SliceSource::Auto) {
+    // The art's size places only auto slices, which aren't written.
+    for area in doc.slice_layout(|_| None).iter().filter(|a| a.source != SliceSource::Auto) {
         let Some(id) = area.id else { continue };
         let r = area.rect;
         if ![r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite()) {
-            let number = area.number;
+            // Its number among all the slices.
+            let number = super::slice_layout(doc).iter().find(|a| a.id == area.id).map_or(area.number, |a| a.number);
             return Err(format!("slice {number} has no finite bounds and can't be written to PSD"));
         }
         let Some(options) = users.get(&id).copied().or_else(|| doc.slice_options(id)) else { continue };
@@ -805,6 +807,12 @@ impl Parts<'_> {
             return Ok(());
         }
         let (below, lost) = (self.below.len(), self.lost.len());
+        if !n.visible {
+            // The merged image doesn't draw it, so the files placed in it are read here, before what
+            // blends in it is measured ([`Self::over`]).
+            self.base.layers = vec![Arc::new(Node { visible: true, ..n.clone() })];
+            crate::placed_document::read_drawn_files(&super::template_sublayers_drawn(&self.base));
+        }
         self.add_parts(n)?;
         if !drawn(n) {
             // Nothing in it shows: it is below nothing, and blends with nothing.
@@ -967,7 +975,7 @@ impl Parts<'_> {
         self.base.layers = vec![Arc::new(layer)];
         let (region, s) = (self.region, self.scale);
         // `base` is drawn as it is held.
-        let bounds = if whole { Some(self.canvas()) } else { super::output_bounds_as_held(&self.base).and_then(|b| self.pixels(b)) };
+        let bounds = if whole { Some(self.canvas()) } else { super::read_output_bounds_as_held(&self.base).and_then(|b| self.pixels(b)) };
         let colors = self.colors();
         let Some(Rect { x0, y0, x1, y1 }) = bounds else { return Record::empty(name, colors) };
         let sub = Rect::new(region.x0 + x0 / s, region.y0 + y0 / s, region.x0 + x1 / s, region.y0 + y1 / s);

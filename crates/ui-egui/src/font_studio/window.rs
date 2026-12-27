@@ -55,8 +55,9 @@ const SAMPLE_LINES: usize = 3;
 pub(crate) struct View {
     /// The tab shown.
     pub(crate) tab: Tab,
-    /// Whether the next frame starts Auto Space and Kern.
-    pub(super) auto_kern: bool,
+    /// The drawings the Auto Space and Kern command was chosen for. A request waits until the window shows its drawing,
+    /// and is dropped when the window or the drawing is closed.
+    pub(super) auto_kern: std::collections::BTreeSet<u64>,
     /// Whether the last frame showed a choice for a font being imported.
     choosing: bool,
     /// Whether the import choices still have to scroll into view.

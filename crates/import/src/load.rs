@@ -33,8 +33,10 @@ pub struct RasterImage {
     /// [`psdread::clipping_path`]).
     pub clip: Option<(craft_geom::PathData, craft_geom::FillRule)>,
     /// What the image leaves out of its file, for Open, Place and the Links commands to warn of: a
-    /// `.pcraft` document read as its reduced preview ([`super::pcraftread`]), an unusable profile,
-    /// unsupported spot channels or the ink plates of a Multichannel PSD or PSB file ([`psdread::MULTICHANNEL_NOTE`]).
+    /// `.pcraft` document read as its reduced preview ([`super::pcraftread`]), unsupported spot
+    /// channels or the ink plates of a Multichannel PSD or PSB file ([`psdread::MULTICHANNEL_NOTE`]),
+    /// or the ICC profile of a PSD or PSB file that can't be used ([`psdread::samples_profile`],
+    /// [`psdread::ink_profile_note`]).
     pub note: Option<String>,
     /// An image of RGB or CMYK samples whose file embeds an ICC profile that `blob`, written again
     /// from those samples, doesn't carry: it is damaged, or a profile of other colors
@@ -176,7 +178,8 @@ fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>) -> Result
             Ok(Some(img)) => Ok(img),
             Ok(None) => psd_composite(bytes, ppi),
             Err(error) => psd_composite(bytes, ppi).map(|mut img| {
-                img.note = Some(error.note());
+                // The composite can have a note about its profile.
+                img.note = Some(std::iter::once(error.note()).chain(img.note.take()).collect::<Vec<_>>().join(". "));
                 img
             }),
         };
@@ -406,7 +409,7 @@ pub fn stored(
 
 /// The keyword of the PNG text chunk holding the clipping path of the file a PNG was made from
 /// ([`png_with_clip`]).
-pub const CLIP_KEYWORD: &str = "VectorCraft clip";
+pub const CLIP_KEYWORD: &str = vectorcraft_doc::cmyk::CLIP_KEYWORD;
 
 /// Longest clipping path a PNG keeps (bytes of its JSON).
 pub const MAX_PNG_CLIP: usize = 16 << 20;
@@ -516,7 +519,7 @@ pub fn image_clip(blob: &ImageBlob) -> Option<craft_geom::PathData> {
         return None;
     }
     use tiff::tags::{Tag, Type, ValueBuffer};
-    let mut d = tiff::decoder::Decoder::new(std::io::Cursor::new(blob.bytes.as_slice())).ok()?;
+    let mut d = tiff::decoder::Decoder::new(vectorcraft_doc::cmyk::shown_image(&blob.bytes)?).ok()?;
     let mut ifd = d.image_ifd();
     let entry = ifd.find_entry(Tag::ImageDescription)?;
     if entry.field_type() != Type::ASCII || entry.count() > (MAX_PNG_CLIP + CLIP_KEYWORD.len() + 2) as u64 {
@@ -571,7 +574,7 @@ pub fn psd_spot_image(bytes: &[u8], ppi: Option<(f64, f64)>, cms: &cms::Cms) -> 
 
 /// A PSD's merged process or RGB image without extra channels.
 pub fn psd_composite(bytes: &[u8], ppi: Option<(f64, f64)>) -> Result<RasterImage> {
-    if let Some(mut native) = psdread::decode_cmyk(bytes, MAX_RASTER_ALLOC).map_err(err)? {
+    if let Some(psdread::InkImage { image: mut native, note }) = psdread::decode_cmyk(bytes, MAX_RASTER_ALLOC).map_err(err)? {
         native.meta.dpi = ppi.map(|(x, y)| (x as f32, y as f32));
         let clip = psdread::clipping_path(bytes).and_then(|path| {
             let json = serde_json::to_string(&path).ok().filter(|j| j.len() <= MAX_PNG_CLIP)?;
@@ -582,11 +585,12 @@ pub fn psd_composite(bytes: &[u8], ppi: Option<(f64, f64)>) -> Result<RasterImag
             craft_image_codecs::encode(&native, craft_image_codecs::Format::Tiff, &craft_image_codecs::EncodeOptions::default()).map_err(err)?;
         let mut img = stored(data, "image/tiff", native.dimensions(), ppi)?;
         img.clip = clip;
+        img.note = note;
         return Ok(img);
     }
-    let (img, icc) = psdread::decode_tagged(bytes, MAX_RASTER_ALLOC).map_err(err)?;
+    let psdread::TaggedImage { img, icc, note } = psdread::decode_tagged(bytes, MAX_RASTER_ALLOC).map_err(err)?;
     let mut img = samples_png(img, icc, ppi)?;
-    img.note = psdread::is_multichannel(bytes).then(|| psdread::MULTICHANNEL_NOTE.into());
+    img.note = if psdread::is_multichannel(bytes) { Some(psdread::MULTICHANNEL_NOTE.into()) } else { note };
     Ok(png_with_clip(img, psdread::clipping_path(bytes)))
 }
 

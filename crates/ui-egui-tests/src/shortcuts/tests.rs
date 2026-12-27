@@ -66,6 +66,7 @@ fn tool_keys_choose_their_tools() {
         (Key::P, Modifiers::NONE, "p", "pen"),
         (Key::V, Modifiers::NONE, "v", "selection"),
         (Key::A, Modifiers::NONE, "a", "directSelection"),
+        (Key::A, Modifiers::SHIFT, "A", vectorcraft_tools::shared::ID),
         (Key::Equals, Modifiers::SHIFT, "+", "addAnchor"),
         (Key::Minus, Modifiers::NONE, "-", "deleteAnchor"),
     ] {

@@ -50,27 +50,37 @@ fn stroked(join: LineJoin) -> CharStyle {
     CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 16.0, stroke_join: join, ..Default::default() }
 }
 
-#[test]
-fn character_and_object_strokes_follow_the_outside_of_overlapping_glyph_contours() {
-    use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
+const OVERLAPPING_GLYPH_FAMILY: &str = "Stroke Contour Test";
+
+fn overlapping_glyph_font() -> Vec<u8> {
+    use vectorcraft_text::{FileFontInfo, FileGlyph, build_file_font};
 
     let mut outline = BezPath::new();
     // An original H with a crossbar whose ends sit inside the two stems.
     for rect in [Rect::new(80.0, 0.0, 210.0, 700.0), Rect::new(490.0, 0.0, 620.0, 700.0), Rect::new(170.0, 280.0, 530.0, 420.0)] {
         outline.extend(rect.to_path(0.1).iter());
     }
-    let family = "Stroke Contour Test";
     let info = FileFontInfo {
-        family: family.into(),
+        family: OVERLAPPING_GLYPH_FAMILY.into(),
         style: "Regular".into(),
         postscript: "StrokeContourTest-Regular".into(),
         ascent: 800.0,
         descent: -200.0,
         ..Default::default()
     };
-    let font = build_file_font(&info, &[FileGlyph { ch: 'H', outline, advance: 700.0 }]).unwrap();
+    build_file_font(&info, &[FileGlyph { ch: 'H', outline, advance: 700.0 }]).unwrap()
+}
+
+fn install_overlapping_glyph_font() {
+    static LOADED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    LOADED.get_or_init(|| assert!(vectorcraft_text::FontDb::global().add_font(overlapping_glyph_font()) > 0));
+}
+
+#[test]
+fn character_and_object_strokes_follow_the_outside_of_overlapping_glyph_contours() {
     let _adding = crate::tests_fontchange::adding_fonts();
-    assert!(FontDb::global().add_font(font) > 0);
+    install_overlapping_glyph_font();
+    let family = OVERLAPPING_GLYPH_FAMILY;
     let fill = CharStyle { font_family: family.into(), fill: Paint::solid(Color::rgb(0.92, 0.86, 0.76)), ..Default::default() };
     let (mut doc, id) = text_doc("H", fill.clone(), vec![]);
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
@@ -108,6 +118,90 @@ fn character_and_object_strokes_follow_the_outside_of_overlapping_glyph_contours
         assert!(contours(&stroked) < contours(&drawn), "run {run}: the glyph's outside alone");
     }
     assert!(geom.run(0).bounding_box().x0 < geom.run(1).bounding_box().x0, "each run has its own glyph");
+}
+
+#[test]
+fn expanding_type_keeps_the_stroke_boundary_after_removing_its_row_shadow() {
+    let _adding = crate::tests_fontchange::adding_fonts();
+    install_overlapping_glyph_font();
+    let fill = Paint::solid(Color::rgb(0.92, 0.86, 0.76));
+    let black = Paint::solid(Color::BLACK);
+    let shadow = vectorcraft_doc::Effect {
+        id: "stylize.dropShadow".into(),
+        params: serde_json::json!({"x": 80, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#0000ff"}),
+        visible: true,
+    };
+    let opts = RenderOptions { background: Some([255; 4]), ..Default::default() };
+    for row_stroke in [false, true] {
+        let mut style = CharStyle { font_family: OVERLAPPING_GLYPH_FAMILY.into(), fill: fill.clone(), ..Default::default() };
+        let row = if row_stroke {
+            style.fill = Paint::None;
+            let mut stroke = vectorcraft_doc::StrokeLayer::new(black.clone(), 3.0);
+            stroke.effects.push(shadow.clone());
+            AppearanceItem::Stroke(stroke)
+        } else {
+            style.stroke = black.clone();
+            style.stroke_width = 3.0;
+            AppearanceItem::Fill(vectorcraft_doc::FillLayer { effects: vec![shadow.clone()], ..vectorcraft_doc::FillLayer::new(fill.clone()) })
+        };
+        let (mut doc, id) = text_doc("H", style, vec![row]);
+        doc.node_mut(id).unwrap().appearance.set_contents_at(1);
+        let live = Renderer::new().render(&doc, SIZE, SIZE, Affine::IDENTITY, &opts);
+        let n = doc.node_mut(id).unwrap();
+        let row_raster = effects::has_type_row_raster(n);
+        n.appearance.items[0].effects_mut().clear();
+        let expanded = effects::expand_outlined_with_type_row_raster(None, n, None, row_raster).unwrap();
+        *n = effects::expand_outlined(None, n, None).unwrap();
+        let ordinary = Renderer::new().render(&doc, SIZE, SIZE, Affine::IDENTITY, &opts);
+        *doc.node_mut(id).unwrap() = expanded;
+        let drawn = Renderer::new().render(&doc, SIZE, SIZE, Affine::IDENTITY, &opts);
+        assert!(dark(&ordinary, 60, 108), "ordinary expansion uses the glyph contours");
+        assert!(!dark(&live, 60, 108), "the interior is clear on the canvas");
+        assert_eq!(drawn.pixel(60, 108), live.pixel(60, 108), "row stroke {row_stroke}: the buried contour stays clear");
+        assert!(dark(&drawn, 50, 108), "row stroke {row_stroke}: the boundary still paints");
+        if row_stroke {
+            assert_eq!(live.pixel(140, 108), [255; 4], "the shadow leaves the buried contour clear too");
+            assert_eq!(live.pixel(130, 108), [0, 0, 255, 255], "the shadow follows the outer boundary");
+        }
+    }
+}
+
+#[test]
+fn type_row_raster_effects_stroke_the_boundary_of_overlapping_glyph_contours() {
+    let _adding = crate::tests_fontchange::adding_fonts();
+    install_overlapping_glyph_font();
+    let style = CharStyle { font_family: OVERLAPPING_GLYPH_FAMILY.into(), fill: Paint::solid(Color::rgb(0.92, 0.86, 0.76)), ..Default::default() };
+    let shadow = vectorcraft_doc::Effect {
+        id: "stylize.dropShadow".into(),
+        params: serde_json::json!({"x": 80, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#0000ff"}),
+        visible: true,
+    };
+    let plain = render_text("H", style.clone(), vec![]);
+    for appearance_stroke in [false, true] {
+        let black = Paint::solid(Color::BLACK);
+        let (style, row) = if appearance_stroke {
+            let mut stroke = vectorcraft_doc::StrokeLayer::new(black, 3.0);
+            stroke.effects.push(shadow.clone());
+            (style.clone(), AppearanceItem::Stroke(stroke))
+        } else {
+            let row = vectorcraft_doc::FillLayer { effects: vec![shadow.clone()], ..vectorcraft_doc::FillLayer::new(style.fill.clone()) };
+            let style = CharStyle { stroke: black, stroke_width: 3.0, ..style.clone() };
+            (style, AppearanceItem::Fill(row))
+        };
+        let (mut doc, id) = text_doc("H", style, vec![row]);
+        if !appearance_stroke {
+            doc.node_mut(id).unwrap().appearance.set_contents_at(1);
+        }
+        let opts = RenderOptions { background: Some([255; 4]), ..Default::default() };
+        let image = Renderer::new().render(&doc, SIZE, SIZE, Affine::IDENTITY, &opts);
+        assert_eq!(image.pixel(60, 108), plain.pixel(60, 108), "the stroke leaves the buried contour unpainted");
+        assert!(dark(&image, 50, 108), "the outer stroke still paints");
+        if appearance_stroke {
+            assert_eq!(image.pixel(140, 108), [255; 4], "the shadow leaves the buried contour unpainted");
+            let [r, _, b, _] = image.pixel(130, 108);
+            assert!(b > r.saturating_add(80), "the outer stroke casts a shadow");
+        }
+    }
 }
 
 #[test]
@@ -574,10 +668,10 @@ fn the_drawn_box_of_an_instance_leaves_out_the_strokes_of_type_in_a_compound_sha
 
 /// The drawn box of a blend, an envelope and a repeat ends at the pixels they paint, to within half the
 /// weight of the characters' strokes, over a clip group whose clipping path is a group with type and
-/// over a compound shape with type: neither paints those strokes. The strokes that are painted stay in
-/// the box: those of type that is the clipping path itself, those a clipping path or a compound shape has
-/// of its own, and those of type that is stretched in a compound shape, which are part of its area. A
-/// blend of compound shapes keeps the room for the strokes, as its steps paint them.
+/// over a compound shape with type: neither paints those strokes, and nor do the steps of a blend
+/// between two of them. The strokes that are painted stay in the box: those of type that is the clipping
+/// path itself, those a clipping path or a compound shape has of its own, and those of type that is
+/// stretched in a compound shape, which are part of its area.
 #[test]
 fn the_drawn_box_of_a_live_object_holds_only_the_type_strokes_it_paints() {
     use vectorcraft_doc::live::EnvelopeKind;
@@ -672,8 +766,7 @@ fn the_drawn_box_of_a_live_object_holds_only_the_type_strokes_it_paints() {
             if over == CompoundOfStretchedType {
                 assert!(ink.x1 > tip + 20.0, "{what}: the art ends past the tip of the wedge {tip}: {ink:?}");
             }
-            // The step between two compound shapes is a plain group. It paints a spike, which ends left of the last key's tip.
-            if paints_spike || (over == Compound && live == "blend") {
+            if paints_spike {
                 assert!(drawn.x1 > tip + 20.0, "{what}: {drawn:?} has room for the spike past the tip of the wedge {tip}");
             } else {
                 assert!(drawn.x1 < ink.x1 + 6.0, "{what}: {drawn:?} ends at the painted pixels {ink:?}");
@@ -955,4 +1048,89 @@ fn a_symbols_character_stroke_keeps_its_miter_spike_in_views_and_groups() {
     let (body, spike) = (grouped.pixel(60, 90), grouped.pixel(125, 90));
     assert!(body[0] < 200, "the group draws the wedge at half strength: {body:?}");
     assert_eq!(spike, body, "the group keeps the spike");
+}
+
+/// Area type whose line starts 20 pt left of its frame, with a 1 pt red stroke painted by a 44 pt
+/// round nib, is drawn in a view that holds only the brush art along the first letter: alone, in a
+/// group, as a symbol's art, and in a repeat of the type or of the symbol.
+#[test]
+fn a_view_of_only_the_brush_art_along_hanging_glyphs_draws_it() {
+    use vectorcraft_doc::{Appearance, RepeatKind, RepeatSpec, Symbol, TileType};
+    let mut d = Document::new(400.0, 100.0);
+    let mut lib = vectorcraft_brush::library(&d);
+    let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+        panic!("the 3 pt. Round brush")
+    };
+    c.size = 44.0;
+    vectorcraft_brush::store(&mut d, &lib);
+    let mut t = TextObject::point(Point::new(0.0, 0.0), "Plan A", CharStyle { size: 20.0, ..Default::default() });
+    t.xf = Affine::IDENTITY;
+    t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(300.0, 10.0, 390.0, 60.0)) };
+    t.para.left_indent = -20.0;
+    t.cached_bounds = None;
+    let mut text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    let mut stroke = Appearance::basic(Paint::None, Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 1.0);
+    stroke.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    text.appearance = stroke.into();
+    let text = Arc::new(text);
+    let kind = RepeatKind::Grid { h_spacing: 0.0, v_spacing: 0.0, rows: 1, cols: 1, grid_type: TileType::Grid, flip_rows: false, flip_cols: false };
+    d.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: text.clone() });
+    let symbol = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Type".into(), xf: Affine::IDENTITY });
+    let repeat = |id, source| Node::new(id, NodeKind::Repeat(RepeatSpec { kind: kind.clone(), source: vec![source] }));
+    let objects = [
+        ("type", (*text).clone()),
+        ("group", Node::group(d.alloc_id(), vec![text.clone()])),
+        ("symbol", symbol.clone()),
+        ("repeat", repeat(d.alloc_id(), text)),
+        ("repeat of the symbol", repeat(d.alloc_id(), Arc::new(symbol))),
+    ];
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let layer = d.layers[0].id;
+    for (what, n) in objects {
+        let mut d = d.clone();
+        d.insert(Some(layer), 0, n).unwrap();
+        // The letters start about 18 pt left of the frame and the nib paints 22 pt past them. The
+        // view ends 36 pt left of the frame.
+        let view = Renderer::new().render(&d, 10, 20, Affine::translate((-254.0, -10.0)), &opts);
+        let p = view.pixel(9, 10);
+        assert!(p[0] > 200 && p[1] < 100, "{what}: {p:?}");
+    }
+}
+
+/// The miter spike of a character stroke in an inline graphic of other type is drawn when only the
+/// spike is in view.
+#[test]
+fn an_inline_graphics_character_stroke_keeps_its_miter_spike_in_a_view() {
+    use vectorcraft_doc::{InlineArt, Symbol, TextRun};
+
+    let _adding = crate::tests_fontchange::adding_fonts();
+    let style = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 8.0, stroke_miter_limit: 10.0, ..Default::default() };
+    let wedge = vectorcraft_text::test_fonts::wedge_type(Point::new(40.0, 100.0), style).unwrap();
+    let mut d = Document::new(f64::from(SIZE), f64::from(SIZE));
+    let art = Node::new(d.alloc_id(), NodeKind::Text(Box::new(wedge)));
+    d.symbols.push(Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(art) });
+    // At its natural size the art's box, stroke weight included, starts at the type's origin, so the
+    // tip is at x 110 and the spike's point at about x 138.
+    let art = d.inline_art_bounds("Wedge").unwrap();
+    let mut t = TextObject::point(Point::new(art.x0, 100.0), "", CharStyle::default());
+    t.runs = vec![TextRun::inline(InlineArt::new("Wedge"), CharStyle { size: art.height(), ..Default::default() })];
+    assert!(d.resolve_text_inline(&mut t));
+    t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).bounds);
+    let host = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    let visual = host.visual_bounds_with(&d.symbol_boxes()).unwrap();
+    assert!(visual.x1 < 120.0, "the spike is outside the type's visual bounds: {visual:?}");
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, host).unwrap();
+
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let mut renderer = Renderer::new();
+    // A miter limit of 1 cuts the spike off, which leaves the art's visual bounds as they are. The
+    // renderer measures the type again when the symbol's art changes.
+    for limit in [1.0, 10.0] {
+        let NodeKind::Text(wedge) = &mut Arc::make_mut(&mut d.symbols[0].art).kind else { panic!("expected type") };
+        wedge.runs[0].style.stroke_miter_limit = limit;
+        let view = renderer.render(&d, 20, SIZE, Affine::translate((-120.0, 0.0)), &opts);
+        let spike = (0..SIZE).any(|y| dark(&view, 5, y));
+        assert_eq!(spike, limit > 1.0, "a view that holds only the spike, miter limit {limit}");
+    }
 }

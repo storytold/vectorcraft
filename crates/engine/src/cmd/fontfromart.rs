@@ -16,8 +16,9 @@ use super::object::{choice, transform_node};
 use super::{CommandSpec, bad, checked_ids_param, cmd, edit, given, has_doc, newdoc, number_or, switch_or, text_param};
 use crate::font_design::GLYPH_LIMIT_ERROR;
 use crate::font_export::{
-    GLYPH_ADVANCE_RANGE, KEY, MAX_ADDED_GLYPH_ARTBOARDS, MAX_MAPPED_GLYPHS, default_baseline, default_margin, glyph_artboard_room, glyph_artboards,
-    glyph_artwork_bounds, glyph_source, new_glyph_artboard, require_saved_artboard_name_mapping, rounded_advance, supported_glyph,
+    GLYPH_ADVANCE_RANGE, KEY, MAX_ADDED_GLYPH_ARTBOARDS, MAX_MAPPED_GLYPHS, default_baseline, default_margin, drawn_type_bounds, glyph_artboard_room,
+    glyph_artboards, glyph_artwork_bounds, glyph_source, new_glyph_artboard, paints_letters_inside, require_saved_artboard_name_mapping,
+    rounded_advance, supported_glyph,
 };
 use crate::{EngineError, Result, Session};
 
@@ -49,7 +50,7 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             "Add Selection as Characters",
             [],
             None,
-            "{characters, ids?, art?: move|copy, scale?: percent, baseline?, margin?, autoSpace?} makes each selected object or group a character of the font, in one undo step. characters has one character for each object, in the order document.selectionCharacterOrder lists them; with ids the characters go to those objects in the order given. Whitespace between the characters is skipped. Each character gets an artboard named by its U+ code, with the margin on both sides, and the artboards go clear of the other artboards and art. The art of a row stands on one baseline: the middle one of the bottoms of its digits and its Latin, Greek and Cyrillic letters without a descender or a mark below, or of all its art when it has none of those. Hidden objects and guides in a group do not count, and type is measured by its letters. All art takes one scale, strokes and effects included. In a drawing without characters the artboards get a height that fits the art, or the width of the widest object when no object has a height; otherwise they have the height of the artboard of the first mapped character, and art that does not fit is made smaller when scale is omitted. scale is from 1 to 10,000. baseline is 0 to 1,000 units from the top of an artboard, margin is 0 to 500 units, and autoSpace is the spacing issues are checked with; when omitted, they are the saved font settings, or 800, 50 and false. Align to Pixel Grid is turned off for the placed art, so that it stays on the baseline, and the ends of smart connectors in it are unlinked from their shapes. move (the default) moves the art, copy leaves it and places copies. The placed art is selected. At most 1,000 objects at a time. When the characters can be added, typing in progress ends first, as an undo step of its own, and they are checked again: the typing stays when the finished text then makes the command report an error. An error, which adds no character and moves no art, when the counts differ, a character is given twice, is unsupported or already has an artboard, an object is locked, hidden, a guide, a layer or part of a clipping group, masked art, a template layer or a live object, the art at this scale does not fit, Global Edit is active, or the font uses a saved character sequence → {characters:[{character, index, id}], scale, issues: [{character, index, message, detail}], warning?}. issues lists what document.auditFontOutlines finds in the new characters with the saved font features, such as open paths, strokes without a fill and live type; warning says why all or a part of that check could not run.",
+            "{characters, ids?, art?: move|copy, scale?: percent, baseline?, margin?, autoSpace?} makes each selected object or group a character of the font, in one undo step. characters has one character for each object, in the order document.selectionCharacterOrder lists them; with ids the characters go to those objects in the order given. Whitespace between the characters is skipped. Each character gets an artboard named by its U+ code, with the margin on both sides, and the artboards go clear of the other artboards and art. The art of a row stands on one baseline: the middle one of the bottoms of its digits and its Latin, Greek and Cyrillic letters without a descender or a mark below, or of all its art when it has none of those. Hidden objects and guides in a group do not count, and type is measured by its painted letters, also those that only the fill or stroke of a group or layer around it paints. All art takes one scale, strokes and effects included. In a drawing without characters the artboards get a height that fits the art, or the width of the widest object when no object has a height; otherwise they have the height of the artboard of the first mapped character, and art that does not fit is made smaller when scale is omitted. scale is from 1 to 10,000. baseline is 0 to 1,000 units from the top of an artboard, margin is 0 to 500 units, and autoSpace is the spacing issues are checked with; when omitted, they are the saved font settings, or 800, 50 and false. Align to Pixel Grid is turned off for the placed art, so that it stays on the baseline, and the ends of smart connectors in it are unlinked from their shapes. move (the default) moves the art, copy leaves it and places copies. The placed art is selected. At most 1,000 objects at a time. When the characters can be added, typing in progress ends first, as an undo step of its own, and they are checked again: the typing stays when the finished text then makes the command report an error. An error, which adds no character and moves no art, when the counts differ, a character is given twice, is unsupported or already has an artboard, an object is locked, hidden, a guide, a layer or part of a clipping group, masked art, a template layer or a live object, the art at this scale does not fit, Global Edit is active, or the font uses a saved character sequence → {characters:[{character, index, id}], scale, issues: [{character, index, message, detail}], warning?}. issues lists what document.auditFontOutlines finds in the new characters with the saved font features, such as open paths, strokes without a fill and live type; warning says why all or a part of that check could not run.",
             has_doc,
             add_command
         ),
@@ -357,10 +358,12 @@ fn characters_of(session: &Session, ids: Vec<NodeId>, cmd: &str) -> Result<Vec<A
             return Err(refuse("is locked or hidden. Unlock and show it first."));
         }
         let up = doc.ancestry(id).unwrap_or_default();
-        if !up.iter().filter(|up| **up != id).filter_map(|up| doc.node(*up)).all(holds_loose_art) {
+        let parents: Vec<&Node> = up.iter().filter(|up| **up != id).filter_map(|up| doc.node(*up)).collect();
+        if !parents.iter().all(|parent| holds_loose_art(parent)) {
             return Err(refuse("is part of a clipping group, masked art, a template layer or a live object. Release that first."));
         }
-        let bounds = drawn_box(node, &symbols)
+        let group_paint = parents.iter().any(|parent| paints_letters_inside(&parent.appearance));
+        let bounds = drawn_box(node, &symbols, group_paint)
             .filter(|bounds| bounds.is_finite() && bounds.width().max(bounds.height()) > 0.)
             .ok_or_else(|| refuse("has no size."))?;
         items.push(ArtItem { id, name: node.display_name(), bounds, row: 0 });
@@ -386,18 +389,18 @@ fn holds_loose_art(parent: &Node) -> bool {
 
 /// The box of what `node` draws, without its strokes. As in font export, hidden objects and guides in a group do not
 /// count. Type is measured by its letters, so that it stands on the baseline once it is converted to paths.
-fn drawn_box(node: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
-    let geometric = node.geometric_bounds_with(symbols);
+/// Its letters without paint count as well when a group or layer around it paints them, as one around `node` does with
+/// `group_paint`.
+fn drawn_box(node: &Node, symbols: &SymbolBoxes, group_paint: bool) -> Option<Rect> {
     match &node.kind {
-        NodeKind::Group { clip: false, .. } => node
-            .drawn_children()
-            .filter(|child| child.opacity > 0. && !child.is_guide())
-            .fold(None, |all, child| craft_geom::union_opt(all, drawn_box(child, symbols))),
-        // Type in perspective keeps its projected box.
-        NodeKind::Text(text) if text.bounds() == geometric => {
-            text.ink().map_or(geometric, |letters| letters.map(|letters| text.xf.transform_rect_bbox(letters)))
+        NodeKind::Group { clip: false, .. } => {
+            let group_paint = group_paint || paints_letters_inside(&node.appearance);
+            node.drawn_children()
+                .filter(|child| child.opacity > 0. && !child.is_guide())
+                .fold(None, |all, child| craft_geom::union_opt(all, drawn_box(child, symbols, group_paint)))
         }
-        _ => geometric,
+        NodeKind::Text(text) => drawn_type_bounds(node, text, group_paint),
+        _ => node.geometric_bounds_with(symbols),
     }
 }
 

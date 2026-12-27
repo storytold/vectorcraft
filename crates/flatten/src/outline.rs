@@ -11,6 +11,7 @@ use vectorcraft_engine_base::{EngineError, Result};
 use vectorcraft_render::effects::is_id_seeded as seeded;
 
 use crate::expand::{fill_shape, reshaped};
+use crate::wraps::note_dropped;
 
 /// Paint identity carried through a Pathfinder operation.
 #[derive(Clone, Debug, PartialEq)]
@@ -184,14 +185,15 @@ pub fn outlined_stroke(
     st: &StrokeLayer,
 ) -> Result<Option<Node>> {
     if let Some(b) = stroke_brush(d, brushes, st) {
-        let mut pieces = vectorcraft_brush::stroke_pieces(d, &b, &path.to_bezpath(), st);
+        // On a print plate the art of the brush takes the plate's ink as it is made.
+        let (mut pieces, blend) = vectorcraft_brush::drawing_pieces(d, &b, &path.to_bezpath(), st, d.brush_plate.as_ref());
         let art = match pieces.len() {
             0 => return Ok(None),
             1 => pieces.remove(0),
             _ => Node::group(NodeId(0), pieces.into_iter().map(Arc::new).collect()),
         };
         let art = d.reid(&art);
-        let mut art = with_transparency(d, art, st.opacity, st.blend);
+        let mut art = with_transparency(d, art, st.opacity, blend);
         if !st.effects.is_empty() {
             if !art.appearance.effects.is_empty() {
                 art = Node::group(d.alloc_id(), vec![Arc::new(art)]);
@@ -342,10 +344,13 @@ pub fn try_outline_strokes_with_retry(d: &mut Document, brushes: &[vectorcraft_b
     }
 }
 
-/// Outline the strokes of every member of group `n`, however deep ([`try_outline_strokes`]).
+/// Outline the strokes of every member of group `n`, however deep ([`try_outline_strokes`]). The
+/// crop marks that a copy in it carries stay lines.
 fn outline_member_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush], n: &mut Node) -> Result<()> {
+    let marked = vectorcraft_render::effects::is_marked_copy(n);
     let Some(children) = n.children_mut() else { return Ok(()) };
-    for c in children.iter_mut() {
+    let drawn = if marked { 1 } else { children.len() };
+    for c in children.iter_mut().take(drawn) {
         if let Some(o) = try_outline_strokes(d, brushes, c)? {
             *c = Arc::new(o);
         } else if c.children().is_some() {
@@ -396,7 +401,8 @@ pub fn assemble(d: &mut Document, l: &Node, mut parts: Vec<Node>) -> Option<Node
 }
 
 /// Replace each leaf shape under `root` ([`leaves`]) by what `f` makes of it (`Ok(None)` keeps it),
-/// which takes the leaf's text wrap options ([`Node::take_text_wrap`]).
+/// which takes the leaf's text wrap options ([`Node::take_text_wrap`]), or notes their loss
+/// ([`note_dropped`]).
 /// Returns the id now standing for `root` and how many leaves changed, or the first error.
 /// On error, earlier replacements stay in place. Call this inside an edit that rolls back.
 pub fn replace_leaves(d: &mut Document, root: NodeId, mut f: impl FnMut(&mut Document, &Node) -> Result<Option<Node>>) -> Result<(NodeId, usize)> {
@@ -406,7 +412,7 @@ pub fn replace_leaves(d: &mut Document, root: NodeId, mut f: impl FnMut(&mut Doc
     let (mut replacement, mut changed) = (root, 0);
     for l in lv {
         let Some(mut new) = f(d, &l)? else { continue };
-        new.take_text_wrap(&l);
+        note_dropped(new.take_text_wrap(&l));
         let nid = new.id;
         let parent = d.parent_of(l.id);
         *d.node_mut(l.id).ok_or(EngineError::NoNode(l.id))? = new;

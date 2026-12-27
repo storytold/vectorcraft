@@ -1,7 +1,7 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use vectorcraft_flatten::{Targets, document_targets, flattenable, flattens_whole, report_targets};
+use vectorcraft_flatten::{Targets, flattenable, flattens_whole, report_targets, whole_document};
 use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_trim_inner_lobes};
 
 use super::{
@@ -71,45 +71,39 @@ impl Session {
         let mut o = self.flatten_options(p).map_err(|m| bad(C, m))?;
         if let Some(v) = str_param(p, "overprints") {
             let ov = Overprints::parse(v).ok_or_else(|| bad(C, format!("unknown overprints `{v}` (preserve, simulate or discard)")))?;
+            o.discards_overprints = o.preserve_overprints && ov == Overprints::Discard;
             o.preserve_overprints = ov == Overprints::Preserve;
         }
         let doc = &*self.doc()?.doc;
         // Objects given by id flatten as Object › Flatten Transparency flattens them. The whole
         // document flattens as an export flattens it, without its template layers.
         o.in_layers = named_ids(p)?.is_some();
-        let (targets, art) = if o.in_layers {
-            (target_roots(self, p)?, Cow::Borrowed(doc))
-        } else {
-            let art = doc.without_template_layers();
-            // The template layers in `art` are hidden, so they keep no clipping layer from flattening.
-            let mut targets = document_targets(&art);
-            if matches!(art, Cow::Owned(_)) {
-                // A layer, group, live object or symbol instance whose art is all in template layers
-                // has nothing left to flatten.
-                let (before, after) = (doc.symbol_boxes(), art.symbol_boxes());
-                let (mut held, mut left) = (std::collections::HashMap::new(), std::collections::HashMap::new());
-                targets.roots.retain(|&id| {
-                    art.node(id).is_some_and(|n| after.holds_art(n, &mut left)) || !doc.node(id).is_some_and(|n| before.holds_art(n, &mut held))
-                });
+        let r = with_trim_inner_lobes(trim, || -> Result<FlattenReport> {
+            let (targets, groups, art) = match o.in_layers {
+                true => (target_roots(self, p)?, HashMap::new(), Cow::Borrowed(doc)),
+                false => whole_document(doc, &o),
+            };
+            let mut r = report_targets(&art, targets, &groups, &o)?;
+            // The highlight and its bounds leave out the template layers too.
+            if let Cow::Owned(art) = art {
+                r.prepared.get_or_insert(art);
             }
-            (targets, art)
-        };
-        let mut r = with_trim_inner_lobes(trim, || report_targets(&art, targets, &o))?;
-        // The highlight and its bounds leave out the template layers too.
-        if let Cow::Owned(art) = art {
-            r.prepared.get_or_insert(art);
-        }
+            Ok(r)
+        })?;
         Ok((o, r))
     }
 }
 
 pub(super) fn preview(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "flattener.preview";
     let h = match str_param(p, "highlight") {
-        Some(v) => Highlight::parse(v).ok_or_else(|| bad("flattener.preview", format!("unknown highlight `{v}`")))?,
+        Some(v) => Highlight::parse(v).ok_or_else(|| bad(C, format!("unknown highlight `{v}`")))?,
         None => Highlight::None,
     };
     let (o, r) = s.flattener_report(p)?;
-    let mut out = r.to_json(&s.doc()?.doc, h);
+    let trim = switch_or(p, "trimInnerStrokeLobes", trims_inner_lobes(), C)?;
+    let doc = &s.doc()?.doc;
+    let mut out = with_trim_inner_lobes(trim, || r.to_json(doc, h));
     out["options"] = serde_json::to_value(&o).unwrap_or_default();
     Ok(out)
 }

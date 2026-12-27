@@ -15,14 +15,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 pub(crate) use vectorcraft_flatten::{
-    Clips, GAPS_COVERED, GRADIENTS_RASTERIZED, LayersShow, LiveClipWork, OutputNotes, brush_art_shows_transparency, carry, clips_by,
-    expand_transparent_tile_images, flatten_document_noting_in, flatten_document_noting_undecoded, flatten_expanded_noting_in,
-    has_transparent_tile_images, holds_graphics, in_clipping_path, live_instance_warning, mask_drops_on, needs_graphics_art, outline_text_in_place,
-    placed_art_shows_transparency, raster_scale, see_through_images, separate_clipping_type, symbol_art_shows_transparency,
+    Clips, GAPS_COVERED, GRADIENTS_RASTERIZED, LayersShow, LiveClipWork, OutputNotes, SPOTS_IN_PROCESS, brush_art_shows_transparency, carry,
+    carry_with_wrap, clips_by, expand_transparent_tile_images, flatten_document_noting_in, flatten_document_noting_undecoded,
+    flatten_expanded_noting_in, has_transparent_tile_images, holds_graphics, in_clipping_path, live_instance_warning, mask_drops_on,
+    needs_graphics_art, outline_text_in_place, placed_art_shows_transparency, raster_scale, see_through_images, separate_clipping_type, shows_faces,
+    symbol_art_shows_transparency, with_three_d_art,
 };
 pub use vectorcraft_flatten::{FlattenOptions, FlattenReport, FlattenerPreset, Highlight, OverWhite, Overprints, PRESET_EXTS, PRESET_FORMAT, report};
 #[cfg(feature = "craft-objects")]
-pub(crate) use vectorcraft_flatten::{instance_group, outlined_text, outlined_text_with_graphics};
+pub(crate) use vectorcraft_flatten::{draws_faces, instance_group, outlined_text, outlined_text_with_marked_graphics};
 
 use super::edit::{outermost, roots_of};
 use super::{CommandSpec, EngineError, Result, Session, always, bad, bool_or, cmd, has_doc, named_ids, str_param, switch_or, targets, unique_name};
@@ -34,6 +35,8 @@ mod report;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(crate) use vectorcraft_flatten::INKS_IN_RGB;
 #[cfg(test)]
 pub(crate) use vectorcraft_flatten::testing::{flatten_document, flatten_expanded, with_clips_ignored, with_every_region, with_source_preparations};
 #[cfg(test)]

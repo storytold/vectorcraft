@@ -76,8 +76,15 @@ pub(crate) struct Exporter<'a> {
     warnings: Vec<String>,
     /// The images made so far (`None`: left out), by what they were made from.
     images: HashMap<images::ImageKey, Option<Image>>,
-    /// `Some` while opacity mask art is written: whether an image in it was left out.
+    /// `Some` while opacity mask art is written: whether an image in it was left out, or other art
+    /// past the coordinates a file holds ([`Exporter::past_limits`]). `None` for [`Self::unseen_art`].
     image_left_out: Option<bool>,
+    /// While art that shows nothing is drawn ([`Exporter::with_unseen`]), the art of the opacity masks
+    /// in it included: what of it is left out changes nothing in the picture.
+    unseen_art: bool,
+    /// Whether a CMYK image of the page's own art ([`Exporter::on_page`]) was left out, or written
+    /// in RGB or without its spot plates, because there isn't enough memory for its inks.
+    pub(crate) lacks_inks: bool,
     /// While a part a clipping path paints is drawn: the opacity masks its parts share
     /// ([`vectorcraft_doc::OpacityMask::shared_by`]). Empty while mask art is drawn.
     shared_masks: nodes::SharedMasks,
@@ -91,13 +98,26 @@ pub(crate) struct Exporter<'a> {
     /// While the pieces of a mesh-warped image are written: the size its pixels are resampled for
     /// ([`Exporter::warp_image_size`]).
     warp_size: Option<images::SharedSize>,
-    /// The placement of the pattern tile (written as an instance or as the cell of a tiling pattern)
-    /// and of the linked file being written, which places the art in it: images are resampled,
-    /// distorted images are cut and strokes are outlined for their size under it.
+    /// The placement of the pattern tile (written as an instance or as the cell of a tiling pattern),
+    /// the linked file and the type being written, which places the art in it: images are resampled,
+    /// distorted images are cut, and strokes and the clips outside them are outlined for their size
+    /// under it.
     tile_placement: craft_geom::Affine,
-    /// How much the text space of the type being drawn enlarges the art, which
-    /// [`Self::tile_placement`] leaves out: clips outside strokes are as fine as both ask for.
-    around_stretch: f64,
+    /// The space of the cell of the tiling pattern being drawn → the page: the cell's stream starts
+    /// without the transform the pattern is painted under ([`Exporter::on_page`]). The identity
+    /// outside of such cells.
+    cell_space: craft_geom::Affine,
+    /// How large the canvas draws the image of the pattern tiles being drawn, as a share of their
+    /// size on the page ([`vectorcraft_doc::PatternDef::drawn_share`]). 1 outside of patterns.
+    drawn_share: f64,
+    /// The parts of the page (or of the form or pattern cell being written) outside which what is drawn
+    /// shows nothing: while opacity mask art is drawn, the box of the masked object, and while the cell
+    /// of a tiling pattern is drawn in mask art, the parts of it that the fill shows. Empty where all of it
+    /// can show.
+    art_parts: Vec<craft_geom::Rect>,
+    /// The clipping paths around what is drawn, each with its space → the space of the page (or of the
+    /// form or pattern cell being written): art outside one of them shows nothing.
+    art_clips: Vec<clip::ArtClip>,
     /// Brush definitions resolved as they are used.
     brushes: vectorcraft_brush::BrushLookup,
     /// Separates brush colors after evaluating the stroke, outside opacity masks.
@@ -125,9 +145,14 @@ pub(crate) struct Exporter<'a> {
     /// transparency group, since [`Writer::page`] started drawing the art of a page.
     masked: bool,
     translucent_contour: bool,
-    /// Conic gradients may be written as sweep shadings, whose PostScript calculator functions
-    /// PDF/A forbids; otherwise they are drawn as images ([`Self::area_paint`]).
-    sweeps: bool,
+    /// The file may hold PostScript calculator functions, which PDF/A forbids. Without them a
+    /// conic gradient is drawn as an image, not a sweep shading ([`Self::area_paint`]), and a
+    /// gradient of several inks has no DeviceN space ([`Self::spot_stops`]).
+    calculators: bool,
+    /// While opacity mask art, a gradient along or across a stroke, or a composite print job is
+    /// written: a gradient or mesh that mixes a spot ink with colors written in RGB or Lab keeps
+    /// those as they show, without the ink ([`Self::spot_stops`]).
+    pub(crate) shown_colors: bool,
     /// Images may have 16 bits a sample (PDF 1.5 and later); in earlier files they are written at
     /// 8 bits ([`embed`]).
     sixteen_bit: bool,

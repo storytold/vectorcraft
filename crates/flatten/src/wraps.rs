@@ -1,9 +1,70 @@
 //! The text wrap options of art that takes the place of several objects.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
+use serde_json::{Value, json};
 use vectorcraft_doc::text::{MAX_TAKEN_WRAP, wrap_members, wrap_outline_units};
 use vectorcraft_doc::{Node, NodeKind, TextWrap};
+
+use crate::Result;
+
+/// The warning of a command whose art goes without the text wrap options of its sources because of
+/// a limit on the work of wrapping type around it: the outline limit of [`Node::take_text_wrap`],
+/// [`pieces_keep`] or the wrap budget of an edit.
+pub const WRAPS_DROPPED: &str = "Text Wrap: wrapping text around the new art would take too much work, so text wrap options were removed from it";
+
+thread_local! {
+    /// Whether [`note_dropped`] was called with `true` in the running [`with_dropped`].
+    static DROPPED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Note for [`with_dropped`] that art put in the document goes without its source's text wrap
+/// options when `dropped`, what [`Node::take_text_wrap`] returned for it.
+pub fn note_dropped(dropped: bool) {
+    DROPPED.set(DROPPED.get() || dropped);
+}
+
+/// What `run` returns, and whether it noted a loss of text wrap options ([`note_dropped`]). A loss
+/// also counts for a `with_dropped` around this one. When `run` fails, its edit is undone and its
+/// losses do not count.
+pub fn with_dropped<T>(run: impl FnOnce() -> Result<T>) -> Result<(T, bool)> {
+    let outer = DROPPED.replace(false);
+    let out = run();
+    let dropped = DROPPED.replace(outer);
+    let out = out?;
+    note_dropped(dropped);
+    Ok((out, dropped))
+}
+
+/// What `run` returns. `run` changes a copy of the document, so the losses it notes
+/// ([`note_dropped`]) do not count.
+pub fn on_copy<T>(run: impl FnOnce() -> T) -> T {
+    let outer = DROPPED.get();
+    let out = run();
+    DROPPED.set(outer);
+    out
+}
+
+/// Append a warning to the joined text and the list of individual warnings.
+pub fn append_warning(reply: &mut Value, warning: &str) {
+    reply["warning"] = match reply["warning"].as_str() {
+        Some(before) if !before.is_empty() => json!(format!("{before}; {warning}")),
+        _ => json!(warning),
+    };
+    if let Some(details) = reply["warningDetails"].as_array_mut() {
+        details.push(json!(warning));
+    } else {
+        reply["warningDetails"] = json!([warning]);
+    }
+}
+
+/// Append [`WRAPS_DROPPED`] to both warning fields when `dropped` and it is absent from `warningDetails`.
+pub fn warn_dropped(reply: &mut Value, dropped: bool) {
+    if dropped && !reply["warningDetails"].as_array().is_some_and(|details| details.iter().any(|detail| detail == WRAPS_DROPPED)) {
+        append_warning(reply, WRAPS_DROPPED);
+    }
+}
 
 /// Whether type looks for wrap objects inside `n`: only groups and layers hold any.
 pub fn holds_objects(n: &Node) -> bool {

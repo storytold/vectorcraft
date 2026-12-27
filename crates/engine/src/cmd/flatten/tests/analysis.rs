@@ -1,8 +1,10 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
 use vectorcraft_color::Color;
 use vectorcraft_doc::{Document, Effect, Knockout, Node, NodeId, NodeKind};
+use vectorcraft_flatten::shows_faces;
 use vectorcraft_flatten::testing::{
     OBJECT_LIMIT, OutlineOutput, Scratch, TOO_MANY_MASK_OBJECTS, TOO_MANY_SYMBOL_OBJECTS, draws_image, graphics_left, layers_show_transparency,
     live_clip_work, painted,
@@ -116,6 +118,43 @@ fn flatten_placed_patterns_are_prepared_once_in_a_shared_scratch() {
         }
     }
     assert_eq!(sc.prepared_placements.len(), 1);
+}
+
+/// A pattern fill of a placed document whose tile holds a 3D object in Rendered mode gives its
+/// tiles, for the see-through pixels of their images, where the file has no transparency. With
+/// shaded faces in the tile, or without that option, the pattern fill stays.
+#[test]
+fn a_placed_pattern_tile_counts_the_see_through_pixels_of_a_rendered_3d_object() {
+    use crate::tests_links::{Folder, place, session, write};
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{Appearance, PatternDef, pattern::pattern_paint};
+
+    fn holds_pattern(n: &Node) -> bool {
+        n.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Pattern { .. })) || n.children().into_iter().flatten().any(|c| holds_pattern(c))
+    }
+    let dir = Folder::new("flatten-placed-rendered-tile");
+    for (rendered, option, counts) in [(true, true, true), (false, true, false), (true, false, false)] {
+        let what = format!("rendered {rendered}, option {option}");
+        let mut source = Document::new(100.0, 50.0);
+        let tile = group_with_solid(&mut source, Rect::new(0.0, 0.0, 50.0, 50.0), rendered);
+        source.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile)]));
+        let shape = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0));
+        let shape = Node::path(source.alloc_id(), shape, Appearance::basic(pattern_paint("Tile"), Paint::None, 0.0));
+        source.insert(Some(source.layers[0].id), 0, shape).unwrap();
+        let path = dir.file(&format!("source-{rendered}-{option}.vectorcraft"));
+        write(&path, &vectorcraft_format::save_file(&source));
+        let mut s = session();
+        let id = place(&mut s, &path);
+        let d = s.doc().unwrap().doc.with_placed_art().into_owned();
+        let n = d.node(id).unwrap().clone();
+        let mut sc = Scratch::new(d, FlattenOptions { no_transparency: option.then(BTreeSet::new), ..Default::default() });
+
+        let plain = sc.plain(&n);
+
+        assert_eq!(holds_pattern(&plain), !counts, "{what}");
+        let keys = sc.o.no_transparency.unwrap_or_default();
+        assert_eq!(draws_image(&plain, &keys), counts, "{what}");
+    }
 }
 
 /// The opacity mask on a placed document keeps its links to the swatches of the document that
@@ -1178,6 +1217,144 @@ fn images_and_paths(n: &Node) -> (usize, usize) {
         paths += usize::from(matches!(&c.kind, NodeKind::Path { .. }));
     });
     (images, paths)
+}
+
+/// The Offset Path of a group reaches the 3D art in it, unless a layer around it has a fill of its own
+/// and a geometry effect, past which the art keeps its 3D effect. A Pathfinder effect takes the paths
+/// there too. The instance in the group converts to the same alone and with its layer.
+#[test]
+fn rendered_members_in_an_offset_group_follow_the_layer_around_it() {
+    use serde_json::json;
+
+    for (layer_effect, painted, image) in [
+        (Some("distort.transform"), false, false),
+        (None, true, false),
+        (Some("distort.transform"), true, true),
+        (Some("path.offsetPath"), true, true),
+        (Some("pathfinder.add"), true, false),
+    ] {
+        let mut d = Document::new(200.0, 200.0);
+        let solid = group_with_solid(&mut d, Rect::new(50.0, 50.0, 100.0, 100.0), true);
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Solid".into(), art: Arc::new(solid), dynamic: false });
+        let effect = |id: &str| Effect { id: id.into(), params: json!({"offset": 2, "moveH": 10}), visible: true };
+        let mut root = instance(&mut d, "Solid");
+        root.appearance.effects.push(effect("distort.transform"));
+        let mut holder = Node::group(d.alloc_id(), vec![Arc::new(root.clone())]);
+        holder.appearance.effects.push(effect("path.offsetPath"));
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, holder).unwrap();
+        if painted {
+            let look = black_square(&mut d, Rect::ZERO).appearance;
+            d.node_mut(layer).unwrap().appearance = look;
+        }
+        d.node_mut(layer).unwrap().appearance.effects.extend(layer_effect.map(effect));
+
+        let alone = Scratch::new(d.clone(), Default::default()).plain_root(&root, &d, root.id, None);
+        let whole = Scratch::new(d.clone(), Default::default()).plain(d.node(layer).unwrap());
+
+        for (how, art) in [("alone", &alone), ("with its layer", &whole)] {
+            let (images, paths) = images_and_paths(art);
+            assert_eq!((images, paths > 0), (usize::from(image), !image), "{layer_effect:?}, painted: {painted}, converted {how}");
+        }
+        assert_eq!(shows_faces(&d, d.node(root.id).unwrap()), !image, "{layer_effect:?}, painted: {painted}");
+    }
+}
+
+/// The art of a symbol instance without geometry effects does not follow the effects of the layer
+/// around the instance: a rendered member in it gives the shaded faces for the Offset Path of a group
+/// in the symbol, and its image without one.
+#[test]
+fn rendered_members_in_a_plain_instance_do_not_follow_the_effects_around_it() {
+    use serde_json::json;
+    use vectorcraft_doc::Symbol;
+
+    let effect = |id: &str| Effect { id: id.into(), params: json!({"offset": 2, "moveH": 10}), visible: true };
+    for (layer_effect, layer_paints, offset_group, image) in
+        [("distort.transform", true, true, false), ("path.offsetPath", false, false, true), ("path.offsetPath", false, true, false)]
+    {
+        let mut d = Document::new(200.0, 200.0);
+        let solid = group_with_solid(&mut d, Rect::new(50.0, 50.0, 100.0, 100.0), true);
+        d.symbols.push(Symbol { name: "Solid".into(), art: Arc::new(solid), dynamic: false });
+        let mut nested = instance(&mut d, "Solid");
+        nested.appearance.effects.push(effect("distort.transform"));
+        let mut holder = Node::group(d.alloc_id(), vec![Arc::new(nested)]);
+        if offset_group {
+            holder.appearance.effects.push(effect("path.offsetPath"));
+        }
+        d.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(holder), dynamic: false });
+        let outer = instance(&mut d, "Outer");
+        let (layer, id) = (d.layers[0].id, outer.id);
+        d.insert(Some(layer), 0, outer.clone()).unwrap();
+        if layer_paints {
+            let look = black_square(&mut d, Rect::ZERO).appearance;
+            d.node_mut(layer).unwrap().appearance = look;
+        }
+        d.node_mut(layer).unwrap().appearance.effects.push(effect(layer_effect));
+
+        let plain = Scratch::new(d.clone(), Default::default()).plain_root(&outer, &d, id, None);
+
+        let (images, paths) = images_and_paths(&plain);
+        let what = format!("{layer_effect}, painted: {layer_paints}, an offset group in the symbol: {offset_group}");
+        assert_eq!((images, paths > 0), (usize::from(image), !image), "{what}");
+    }
+}
+
+/// The Offset Path of a repeat reshapes the paths of its copies, so a rendered member in them gives the
+/// shaded faces, also in a group with a fill of its own and a Transform. That group converts to the
+/// image without the Offset Path.
+#[test]
+fn rendered_members_in_an_offset_repeat_give_their_faces_in_a_painted_group() {
+    use serde_json::json;
+    use vectorcraft_doc::RepeatSpec;
+
+    let effect = |id: &str| Effect { id: id.into(), params: json!({"offset": 2, "moveH": 10}), visible: true };
+    for offset in [false, true] {
+        let mut d = Document::new(200.0, 200.0);
+        let solid = group_with_solid(&mut d, Rect::new(50.0, 50.0, 100.0, 100.0), true);
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Solid".into(), art: Arc::new(solid), dynamic: false });
+        let mut nested = instance(&mut d, "Solid");
+        nested.appearance.effects.push(effect("distort.transform"));
+        let spec = RepeatSpec::grid(vec![Arc::new(nested)], 100.0, 100.0);
+        let mut repeat = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+        if offset {
+            repeat.appearance.effects.push(effect("path.offsetPath"));
+        }
+        let mut holder = Node::group(d.alloc_id(), vec![Arc::new(repeat)]);
+        holder.appearance = black_square(&mut d, Rect::ZERO).appearance;
+        holder.appearance.effects.push(effect("distort.transform"));
+
+        let plain = Scratch::new(d, Default::default()).plain(&holder);
+
+        let (images, paths) = images_and_paths(&plain);
+        assert_eq!((images > 0, paths > 0), (!offset, offset), "Offset Path on the repeat: {offset}");
+    }
+}
+
+/// A symbol instance without effects of its own stays whole under a layer whose effects leave
+/// images as they are, so its art, here an instance with a Transform, keeps the image of a 3D
+/// object in Rendered mode, as the raster draws it.
+#[test]
+fn a_plain_symbol_instance_keeps_its_image_under_the_effects_of_its_layer() {
+    use serde_json::json;
+    use vectorcraft_doc::Symbol;
+
+    let mut d = Document::new(200.0, 200.0);
+    let solid = group_with_solid(&mut d, Rect::new(50.0, 50.0, 100.0, 100.0), true);
+    d.symbols.push(Symbol { name: "Solid".into(), art: Arc::new(solid), dynamic: false });
+    let mut moved = instance(&mut d, "Solid");
+    moved.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+    let outer = Node::group(d.alloc_id(), vec![Arc::new(moved)]);
+    d.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(outer), dynamic: false });
+    let root = instance(&mut d, "Outer");
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, root.clone()).unwrap();
+    let offset = Effect { id: "path.offsetPath".into(), params: json!({"offset": 2}), visible: true };
+    d.node_mut(layer).unwrap().appearance.effects.push(offset);
+    assert!(!effects::needs_bake(&root), "the instance stays live");
+
+    let plain = Scratch::new(d.clone(), Default::default()).plain_root(&root, &d, root.id, None);
+
+    assert_eq!(images_and_paths(&plain), (1, 0));
 }
 
 /// Type on a perspective plane and off it holds the image of an inline graphic's member in Rendered
