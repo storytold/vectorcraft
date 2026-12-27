@@ -458,10 +458,18 @@ fn add_positioning(
         lookups.push(PositionLookup::Pair(Lookup::new(flags, subtables)));
         features.push(FeatureRecord::new(Tag::new(b"kern"), Feature::new(None, vec![0])));
     }
-    if let Some((lookup, classes)) = anchors.positioning(ids) {
-        features.push(FeatureRecord::new(Tag::new(b"mark"), Feature::new(None, vec![lookups.len() as u16])));
-        lookups.push(lookup);
-        gdef.get_or_insert_with(Gdef::default).glyph_class_def = Some(classes).into();
+    if let Some(marks) = anchors.positioning(ids) {
+        for (tag, added) in [(b"mark", vec![marks.to_base]), (b"mkmk", marks.to_marks)] {
+            if added.is_empty() {
+                continue;
+            }
+            let first = lookups.len() as u16;
+            lookups.extend(added);
+            features.push(FeatureRecord::new(Tag::new(tag), Feature::new(None, (first..lookups.len() as u16).collect())));
+        }
+        let gdef = gdef.get_or_insert_with(Gdef::default);
+        gdef.glyph_class_def = Some(marks.glyph_classes).into();
+        gdef.mark_glyph_sets_def = marks.glyph_sets.into();
     }
     if let Some(gdef) = gdef {
         font.add_table(&gdef).map_err(|e| e.to_string())?;

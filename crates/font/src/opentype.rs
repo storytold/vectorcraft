@@ -426,7 +426,7 @@ impl Plan {
 
     /// The longest glyph context any substitution or mark rule reads, counting input and lookahead
     /// glyphs but not backtrack: ligature components, a fraction with the digit after it, a
-    /// contextual alternate with the glyph after it, or a mark with its base.
+    /// contextual alternate with the glyph after it, or a mark with the base or mark it attaches to.
     pub(crate) fn max_context(&self) -> usize {
         let ligatures = self.ligatures.keys().map(Vec::len);
         let fractions = self.fractions.keys().map(|input| input.len() + 1);

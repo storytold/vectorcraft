@@ -413,6 +413,10 @@ impl Contents<'_> {
                 changed |= *value != before;
             }
             Text::new(tr("Use @anchor to align a mark to the first component's matching base anchor.")).show(ui);
+            Text::new(tr(
+                "To stack marks, give the lower combining mark a matching base anchor as well as its mark anchor. @anchor then uses that mark.",
+            ))
+            .show(ui);
             Text::new(tr("Composed glyphs use the first component's advance and metrics.")).show(ui);
         });
         changed
