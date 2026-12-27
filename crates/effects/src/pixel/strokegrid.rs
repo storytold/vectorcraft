@@ -25,6 +25,9 @@ pub(super) const AROUND: [(isize, isize); 8] = [(-1, -1), (0, -1), (1, -1), (-1,
 /// The most cells the clear part of an object's bounds counts for.
 const MOST_CLEAR: f64 = 1e15;
 
+/// The most rows of a turned grid counted one by one for the clear part of an object's bounds.
+const MOST_ROWS: f64 = 1_048_576.0;
+
 /// The most cells a stroke's window reaches each way.
 const MAX_HALF: f64 = 256.0;
 
@@ -405,25 +408,66 @@ impl<'a> Grid<'a> {
     /// How many cells of the object's bounds, `space.size`, hold no paint.
     fn clear(&self, space: &PixelSpace) -> u64 {
         let side = self.cell();
-        let [a, b, c, d, ..] = self.place.to_rel.as_coeffs();
-        let aligned = (b.abs() <= 1e-12 * a.abs() && c.abs() <= 1e-12 * d.abs()) || (a == 0.0 && d == 0.0);
-        let [far_x, far_y] = [space.size.x, space.size.y].map(|size| if aligned { 0.5 * (size + side) - 1e-6 * side } else { size / 2.0 });
-        // On a grid along the document axes every cell that holds some of the bounds counts.
-        let mut painted = 0;
-        self.each(|x, y, _| {
-            let q = self.at(x as usize, y as usize);
-            painted += u64::from(q.x.abs() <= far_x && q.y.abs() <= far_y);
-        });
+        let [a, b, c, d, ..] = self.place.to_rel.as_coeffs().map(f64::abs);
+        // Upright or a quarter turn, up to the rounding of the turn's sine and cosine.
+        let aligned = (b <= 1e-12 * a && c <= 1e-12 * d) || (a <= 1e-12 * b && d <= 1e-12 * c);
+        // On a grid along the document axes every cell that holds some of the bounds counts, on a
+        // turned one every cell with its center in them, on their edge too.
+        let far = [space.size.x, space.size.y].map(|size| if aligned { 0.5 * (size + side) - 1e-6 * side } else { 0.5 * size + 1e-6 * side });
         let all = if aligned {
             // The cells whose centers, `side` apart from `from` on, lie within `far`.
             let within = |from: f64, far: f64| ((far - from) / side).floor() - ((-far - from) / side).ceil() + 1.0;
             let first = self.at(0, 0);
-            within(first.x, far_x).max(0.0) * within(first.y, far_y).max(0.0)
+            within(first.x, far[0]).max(0.0) * within(first.y, far[1]).max(0.0)
         } else {
-            // On a turned grid, the area in cell units gives the number of centers inside, up to a few.
-            space.size.x * space.size.y / (side * side)
+            // The rows of cells the bounds reach, also beyond the raster.
+            let [_, along, _, down, _, mid] = self.place.to_px.as_coeffs();
+            let reach = (along * far[0]).abs() + (down * far[1]).abs();
+            let row = |y: f64| (y + self.phase.1 as f64) / self.step as f64 - 0.5;
+            let (top, bottom) = (row(mid - reach).floor(), row(mid + reach).ceil());
+            if bottom - top <= MOST_ROWS {
+                (top as i64..=bottom as i64).filter_map(|y| self.span(y, far)).map(|[first, last]| last - first + 1.0).sum()
+            } else {
+                // So many rows that the area in cell units is close enough.
+                space.size.x * space.size.y / (side * side)
+            }
         };
+        // The painted cells come from the same spans, so bounds full of paint leave none clear.
+        let painted: u64 = (0..self.h).filter_map(|y| Some(self.painted(y, self.span(y as i64, far)?))).sum();
         if all.is_finite() { (all.round().clamp(0.0, MOST_CLEAR) as u64).saturating_sub(painted) } else { 0 }
+    }
+
+    /// The first and the last cell of row `y`, which may lie beyond the raster, whose centers are
+    /// within `far` of the object's center along each document axis.
+    fn span(&self, y: i64, far: [f64; 2]) -> Option<[f64; 2]> {
+        if far[0] < 0.0 || far[1] < 0.0 {
+            return None;
+        }
+        let step = self.step as f64;
+        let mid = |v: f64, phase: usize| (v + 0.5) * step - phase as f64;
+        let start = self.place.to_rel * Point::new(mid(0.0, self.phase.0), mid(y as f64, self.phase.1));
+        let [a, b, ..] = self.place.to_rel.as_coeffs();
+        let (mut first, mut last) = (f64::NEG_INFINITY, f64::INFINITY);
+        for (from, next, far) in [(start.x, a * step, far[0]), (start.y, b * step, far[1])] {
+            if next.abs() > 1e-12 * self.cell() {
+                let (s, t) = ((-far - from) / next, (far - from) / next);
+                (first, last) = (first.max(s.min(t)), last.min(s.max(t)));
+            } else if from.abs() > far {
+                return None;
+            }
+        }
+        let (first, last) = (first.ceil(), last.floor());
+        (first.is_finite() && last.is_finite() && first <= last).then_some([first, last])
+    }
+
+    /// How many cells of the raster's row `y` from `first` to `last` hold paint.
+    fn painted(&self, y: usize, [first, last]: [f64; 2]) -> u64 {
+        if last < 0.0 {
+            return 0;
+        }
+        let (start, end) = ((first.max(0.0) as usize).min(self.w), (last as usize).saturating_add(1).min(self.w));
+        let cells = self.solid.get(y * self.w + start..y * self.w + end).unwrap_or_default();
+        cells.iter().filter(|s| **s).count() as u64
     }
 
     /// The tones below which `black` (0..1) of the object's bounds lies and above which `white` of

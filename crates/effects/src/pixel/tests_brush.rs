@@ -329,12 +329,15 @@ fn a_clear_column_keeps_rotated_brush_strokes_the_same() {
 }
 
 /// Art that fills bounds of a fractional size leaves nothing clear, so its lightest tone still turns
-/// white. With its middle row clear, that third of the bounds is all of a 20% share.
+/// white. With its middle row clear, that third of the bounds is all of a 20% share. A quarter turn
+/// changes neither.
 #[test]
 fn a_partly_covered_last_row_counts_as_any_other() {
     let (w, h) = (100, 3);
-    let space = PixelSpace { center: Point::new(50.0, 1.2), size: craft_geom::Vec2::new(100.0, 2.4), ..space(w, h) };
-    let light = |middle: bool, white: u8| {
+    let upright = PixelSpace { center: Point::new(50.0, 1.2), size: craft_geom::Vec2::new(100.0, 2.4), ..space(w, h) };
+    let to_doc = Affine::rotate(std::f64::consts::FRAC_PI_2);
+    let turned = PixelSpace { to_doc, center: to_doc * upright.center, size: craft_geom::Vec2::new(2.4, 100.0), ..upright };
+    let light = |space: &PixelSpace, middle: bool, white: u8| {
         let src = image(w, h, |x, y| {
             let tone = gray(if x < 50 { 120 } else { 200 });
             match y {
@@ -343,10 +346,39 @@ fn a_partly_covered_last_row_counts_as_any_other() {
                 _ => tone,
             }
         });
-        run_in("darkStrokes", json!({"blackIntensity": 0, "whiteIntensity": white}), &src, w, &space)[80]
+        run_in("darkStrokes", json!({"blackIntensity": 0, "whiteIntensity": white}), &src, w, space)[80]
     };
-    assert_eq!(light(true, 2), gray(255), "full");
-    assert_eq!(light(false, 4), gray(200), "with a clear row");
+    for (space, name) in [(&upright, "upright"), (&turned, "turned")] {
+        assert_eq!(light(space, true, 2), gray(255), "{name}, full");
+        assert_eq!(light(space, false, 4), gray(200), "{name}, with a clear row");
+    }
+}
+
+/// On a grid turned 45 degrees the clear part of a thin strip is what its cells leave clear, however
+/// far the number of cells in the strip is from its area.
+#[test]
+fn a_turned_strip_counts_its_own_cells() {
+    let w = 46;
+    let to_doc = Affine::rotate(std::f64::consts::FRAC_PI_4);
+    // A strip 60 points long around `center`, painted up to `end` along it: dark in the first half
+    // of the paint and light in the second. The result `at` a pixel.
+    let strip = |center: Point, thick: f64, end: f64, white: u8, at: (usize, usize)| {
+        let center = to_doc * center;
+        let space = PixelSpace { to_doc, center, size: craft_geom::Vec2::new(60.0, thick), ..space(w, w) };
+        let src = image(w, w, |x, y| {
+            let q = to_doc * Point::new(x as f64 + 0.5, y as f64 + 0.5) - center;
+            if q.x.abs() > 30.0 || q.x > end || q.y.abs() > 0.5 * thick + 0.3 {
+                return [0; 4];
+            }
+            gray(if q.x < 0.5 * (end - 30.0) { 120 } else { 200 })
+        });
+        assert_eq!(src[at.1 * w + at.0], gray(200));
+        run_in("darkStrokes", json!({"blackIntensity": 0, "whiteIntensity": white}), &src, w, &space)[at.1 * w + at.0]
+    };
+    // One line of cell centers in the strip, all painted, where the area says two.
+    assert_eq!(strip(Point::new(22.5, 22.5), 1.4, 30.0, 2, (36, 8)), gray(255), "full");
+    // Two lines, painted halfway, where the area says one.
+    assert_eq!(strip(Point::new(22.5, 23.0), 0.75, 0.0, 4, (19, 26)), gray(200), "half clear");
 }
 
 /// Ink Outlines draws the second line on the light side of an edge in a saturated color too, which
