@@ -9464,6 +9464,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "toml",
+ "vectorcraft-addons",
  "vectorcraft-affinity",
  "vectorcraft-doc",
  "vectorcraft-engine",
@@ -9498,6 +9499,32 @@ dependencies = [
  "winsafe",
  "x11rb",
  "zbus",
+]
+
+[[package]]
+name = "vectorcraft-addons"
+version = "0.25.3"
+dependencies = [
+ "craft-geom",
+ "craft-image-codecs",
+ "craft-pathops",
+ "image",
+ "serde_json",
+ "vectorcraft-addons",
+ "vectorcraft-brush",
+ "vectorcraft-color",
+ "vectorcraft-cut",
+ "vectorcraft-doc",
+ "vectorcraft-engine-art",
+ "vectorcraft-engine-base",
+ "vectorcraft-graph",
+ "vectorcraft-import",
+ "vectorcraft-render",
+ "vectorcraft-svg",
+ "vectorcraft-text",
+ "vectorcraft-three-d",
+ "vectorcraft-tools",
+ "vectorcraft-trace",
 ]
 
 [[package]]
@@ -9721,6 +9748,7 @@ dependencies = [
  "unicode-bidi",
  "unicode-normalization",
  "unicode-script",
+ "vectorcraft-addons",
  "vectorcraft-affinity",
  "vectorcraft-apischema",
  "vectorcraft-brush",
@@ -9815,6 +9843,7 @@ dependencies = [
  "image",
  "kurbo 0.13.1",
  "serde_json",
+ "vectorcraft-addons",
  "vectorcraft-affinity",
  "vectorcraft-brush",
  "vectorcraft-cad",
@@ -9870,6 +9899,7 @@ dependencies = [
  "tiff",
  "tiny-skia 0.12.0",
  "ttf-parser",
+ "vectorcraft-addons",
  "vectorcraft-affinity",
  "vectorcraft-brush",
  "vectorcraft-cad",
@@ -9917,6 +9947,7 @@ dependencies = [
  "kurbo 0.13.1",
  "serde_json",
  "tiff",
+ "vectorcraft-addons",
  "vectorcraft-affinity",
  "vectorcraft-brush",
  "vectorcraft-color",
@@ -9958,6 +9989,7 @@ dependencies = [
  "proptest",
  "rustix 1.1.6",
  "serde_json",
+ "vectorcraft-addons",
  "vectorcraft-affinity",
  "vectorcraft-apischema",
  "vectorcraft-brush",

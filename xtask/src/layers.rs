@@ -89,6 +89,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("graph", Class::Layer(4)),
     ("script", Class::Layer(4)),
     ("import", Class::Layer(4)),
+    ("addons", Class::Layer(4)),
     ("flatten", Class::Layer(4)),
     ("text-import", Class::Layer(4)),
 ];
@@ -122,6 +123,11 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     // Outline Object on an image's fill or stroke follows the outline Image Trace makes of its
     // opaque area.
     &["trace", "effects"],
+    // Remove Background and color masks read an image's pixels, Random Fill finds the series of a graph, and
+    // Trim at Crossings plans its cut with the tool's geometry.
+    &["import", "addons"],
+    &["graph", "addons"],
+    &["tools", "addons"],
     // Placed art is moved with the tools' transforms, and an image whose plates are renamed gets a
     // new preview.
     &["tools", "flatten"],

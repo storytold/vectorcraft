@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use craft_geom::shapes::CornerKind;
 use craft_geom::{AnchorKind, PathData, Point};
 use serde_json::{Value, json};
+use vectorcraft_addons::testing::brush::{anchors_beside_the_packed_steps, packed_stroke_with_a_long_sweep};
 use vectorcraft_doc::{LiveCorners, LiveShape, NodeId};
 use vectorcraft_tools::{Action, Overlay, PointerEvent, PointerKind};
 
