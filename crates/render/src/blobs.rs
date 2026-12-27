@@ -140,7 +140,8 @@ fn inside_frame(im: &vectorcraft_doc::ImageObject, region: &BezPath, slack: f64)
     if !(det.abs() > 1e-12 && det.is_finite()) {
         return false;
     }
-    let b = im.xf.inverse().transform_rect_bbox(region.bounding_box());
+    // The bounds in the image's own pixels: those on the page hold more than a sheared image's region.
+    let b = (im.xf.inverse() * region).bounding_box();
     b.x0 >= -slack && b.y0 >= -slack && b.x1 <= im.width as f64 + slack && b.y1 <= im.height as f64 + slack
 }
 
