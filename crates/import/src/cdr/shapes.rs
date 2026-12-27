@@ -46,6 +46,9 @@ pub(super) struct Builder {
     /// What copies of master art onto the pages may still take ([`super::MAX_MASTER_COPIES`] at
     /// the start).
     pub(super) copies_left: usize,
+    /// How many anchors and objects the document may still get ([`super::room::Room::FULL`] at the
+    /// start).
+    pub(super) room: super::room::Room,
     /// Horizontal and vertical guidelines, as guides of the pages' artboards.
     pub(super) guide_list: Vec<Guide>,
     /// Guidelines at other angles, as guide paths.
@@ -78,14 +81,15 @@ pub(super) struct Builder {
     pub(super) pattern_inks_lost: bool,
     /// The names the document's swatches and the drawing's spot colors leave free.
     pub(super) names: FreeSwatchNames,
-    /// How many bitmaps were left out because they lay past the document's range or could not be
-    /// stored.
+    /// How many bitmaps were left out because they lay past the document's range, did not fit
+    /// [`Self::room`] or could not be stored.
     pub(super) bitmaps_left_out: usize,
     /// How many text objects were left out because their matrices placed them nowhere or past the
-    /// document's range.
+    /// document's range, or because they did not fit [`Self::room`].
     pub(super) text_left_out: usize,
-    /// How many shapes were left out because they had no path or lay past the document's range, and
-    /// how many lists of objects because they were nested past [`MAX_DEPTH`].
+    /// How many shapes were left out because they had no path, lay past the document's range or did
+    /// not fit [`Self::room`], how many groups because they did not fit it, and how many lists of
+    /// objects because they were nested past [`MAX_DEPTH`].
     shapes_left_out: usize,
     /// A container was left clipping nothing because its shapes, bitmaps or text were left out.
     pub(super) frames_emptied: bool,
@@ -122,6 +126,7 @@ impl Builder {
             notes: Vec::new(),
             pages_cut: false,
             copies_left: super::MAX_MASTER_COPIES,
+            room: super::room::Room::FULL,
             guide_list: Vec::new(),
             guide_paths: Vec::new(),
             hidden_guides: Vec::new(),
@@ -238,11 +243,7 @@ impl Builder {
                 cd::Object::Image(img) => out.extend(self.image(img, to_doc).map(|n| with_flags(n, img.flags))),
                 cd::Object::Text(t) => out.extend(self.text(t, to_doc).map(|n| with_flags(n, t.flags))),
                 cd::Object::Group { objects: kids, flags } => {
-                    let children = self.objects_at(kids, to_doc, depth + 1);
-                    if !children.is_empty() {
-                        let group = Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: false }));
-                        out.push(with_flags(group, *flags));
-                    }
+                    out.extend(self.group(kids, to_doc, depth).map(|n| with_flags(n, *flags)));
                 }
                 // A clipping group whose clipping path keeps the container's paint: its fill
                 // behind the clipped objects and its outline over them.
@@ -251,13 +252,10 @@ impl Builder {
                     // behind the fill becomes a shape of its own below the clipping group, the
                     // two in a group of their own.
                     let behind = container.outline.as_ref().is_some_and(|o| o.behind_fill);
-                    let (outline, clip) = if behind {
-                        // The clipping path takes no graded transparency, so its outline takes none.
-                        let only = cd::Shape { fill: None, fountain: None, tiles: None, opacity_mask: None, ..(**container).clone() };
-                        let outline = self.shape(&only, to_doc, false);
-                        (outline, self.shape(&cd::Shape { outline: None, ..(**container).clone() }, to_doc, true))
+                    let clip = if behind {
+                        self.grouped(|b| b.shape(&cd::Shape { outline: None, ..(**container).clone() }, to_doc, true))
                     } else {
-                        (None, self.shape(container, to_doc, true))
+                        self.grouped(|b| b.shape(container, to_doc, true))
                     };
                     let Some(clip) = clip else { continue };
                     let mut children = vec![clip];
@@ -266,6 +264,14 @@ impl Builder {
                     if children.len() == 1 && dropped != (self.shapes_left_out, self.bitmaps_left_out, self.text_left_out) {
                         self.frames_emptied = true;
                     }
+                    // The outline takes its room after the clipped objects. The clipping path takes
+                    // no graded transparency, so its outline takes none.
+                    let outline = if behind {
+                        let only = cd::Shape { fill: None, fountain: None, tiles: None, opacity_mask: None, ..(**container).clone() };
+                        self.grouped(|b| b.shape(&only, to_doc, false))
+                    } else {
+                        None
+                    };
                     let mut group = Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: true });
                     // A see-through container's fill knocks out the outline behind it, so the two
                     // parts do not add up their transparency where they overlap; the clipped
@@ -294,11 +300,33 @@ impl Builder {
         out
     }
 
+    /// Makes a group if it has children and fits in the document.
+    fn group(&mut self, kids: &[cd::Object], to_doc: Affine, depth: usize) -> Option<Arc<Node>> {
+        if kids.is_empty() {
+            return None;
+        }
+        let children = self.grouped(|b| Some(b.objects_at(kids, to_doc, depth + 1)).filter(|children| !children.is_empty()))?;
+        Some(Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: false })))
+    }
+
+    /// What `make` gives a group to hold, after taking the room of the group itself, which is given
+    /// back when `make` gives nothing. A group without room counts as left out, and nothing is made
+    /// for it.
+    fn grouped<T>(&mut self, make: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+        if !self.take_room(0, 1) {
+            self.shapes_left_out += 1;
+            return None;
+        }
+        let made = make(self);
+        self.room.objects += usize::from(made.is_none());
+        made
+    }
+
     /// Shape `s` placed by `to_doc`; as a clipping path when `clipping`.
     fn shape(&mut self, s: &cd::Shape, to_doc: Affine, clipping: bool) -> Option<Arc<Node>> {
         let m = to_doc * affine(&s.matrix);
         let (mut path, live) = outline_of(&s.geometry, m)?;
-        if path.is_empty() || !in_range(&path) {
+        if path.is_empty() || !in_range(&path) || !self.take_room(path.anchor_count(), 1) {
             self.shapes_left_out += 1;
             self.note(Warning::TooDeep);
             return None;
@@ -411,6 +439,9 @@ impl Builder {
         }
         if stops.len() == 2 {
             stops[0].midpoint = midpoint;
+        }
+        if !self.take_room(mask_path.anchor_count(), 1) {
+            return None;
         }
         // A mask left out above uses none of the stops and approximates nothing.
         self.fountain_stops_left = left;
@@ -596,6 +627,9 @@ impl Builder {
         let path = PathData::from_bezpath(&bp);
         if !in_range(&path) {
             self.note(Warning::TooDeep);
+            return;
+        }
+        if !self.take_room(path.anchor_count(), 1) {
             return;
         }
         let n = Node::new(self.doc.alloc_id(), NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: false, guide: true });
