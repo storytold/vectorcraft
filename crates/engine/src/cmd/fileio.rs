@@ -109,6 +109,7 @@ use load::is_loss_of;
 pub(crate) use load::is_placeholder;
 pub(crate) use load::is_raster_image;
 pub(crate) use load::load_library_document;
+pub(crate) use load::load_shared_with;
 pub(crate) use load::open_stored;
 pub(crate) use load::page_or_editing_data;
 pub(crate) use load::samples_png;

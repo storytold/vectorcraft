@@ -145,26 +145,26 @@ pub(crate) struct DocumentArt {
 /// page `page` of the PDF or `.ai` file `name`, clipped to its box `page_box` unless `bounding`
 /// ([`super::pdf_art`]); or the art of the EPS or PostScript file `name` ([`is_postscript`]) on
 /// its page `page`, clipped to its bounding box unless `bounding`, as placing it without Link reads
-/// it.
-pub(crate) fn document_art(
+/// it. A PDF the caller shares is read without a copy of it.
+pub(crate) fn document_art<'a>(
     name: &str,
-    bytes: &[u8],
+    bytes: impl Into<fileio::FileBytes<'a>>,
     path: Option<&str>,
     page: u32,
     bounding: bool,
     page_box: PageBox,
     cmd: &str,
 ) -> Result<DocumentArt> {
-    opened_document_art(name, (bytes, None, false), Some(LinkBase::file(path)), page, bounding, page_box, cmd)
+    opened_document_art(name, (bytes.into(), None, false), Some(LinkBase::file(path)), page, bounding, page_box, cmd)
 }
 
-/// [`document_art`] of `bytes` and, for a PDF already read, `opened`: the PDF `bytes` as
+/// [`document_art`] of `source` and, for a PDF already read, `opened`: the PDF `source` as
 /// [`vectorcraft_pdf::open_pdf`] read it without a password, so its page is read without reading
 /// the file again. `linked_pages` means the linked-pages command already checked the file's editing
 /// attachment once, before reading its pages.
 fn opened_document_art(
     name: &str,
-    (bytes, opened, linked_pages): (&[u8], Option<&vectorcraft_pdf::Opened>, bool),
+    (source, opened, linked_pages): (fileio::FileBytes<'_>, Option<&vectorcraft_pdf::Opened>, bool),
     base: Option<LinkBase<'_>>,
     page: u32,
     bounding: bool,
@@ -172,6 +172,7 @@ fn opened_document_art(
     cmd: &str,
 ) -> Result<DocumentArt> {
     let file = fileio::file_name(name);
+    let bytes = source.bytes();
     let pdf = is_pdf(name, bytes);
     if !pdf && !is_native(name, bytes) && !is_postscript(bytes) {
         return Err(bad(cmd, format!("`{file}` isn't a VectorCraft document, a PDF or a PDF-compatible .ai file")));
@@ -181,7 +182,7 @@ fn opened_document_art(
     }
     if pdf {
         let o = fileio::LoadOptions { crop: crop_to(page_box), ..Default::default() };
-        return super::pdf_art(name, (bytes.into(), opened, !linked_pages), base, page as usize, o, bounding, cmd);
+        return super::pdf_art(name, (source, opened, !linked_pages), base, page as usize, o, bounding, cmd);
     }
     // A VectorCraft document, or an EPS or PostScript file: the document our EPS files carry, else
     // what its PostScript draws.
@@ -415,9 +416,19 @@ impl Source {
 
 /// The VectorCraft document `name` (`bytes`, from `path` when there is one) read for showing
 /// artboard `page`, or the PDF or `.ai` file for showing page `page` clipped to its box
-/// `page_box` (its art's bounds when `bounding`).
-pub(crate) fn source(name: &str, bytes: &[u8], path: Option<&str>, page: u32, bounding: bool, page_box: PageBox, cmd: &str) -> Result<Source> {
-    read_source(name, bytes, None, path, (page, bounding, page_box), cmd)
+/// `page_box` (its art's bounds when `bounding`). The blob keeps the bytes of an earlier read of
+/// the same file when they are remembered, else what [`fileio::FileBytes::to_shared`] gives of `bytes`:
+/// the caller's shared buffer, or a copy of borrowed bytes or of a buffer with much spare room.
+pub(crate) fn source<'a>(
+    name: &str,
+    bytes: impl Into<fileio::FileBytes<'a>>,
+    path: Option<&str>,
+    page: u32,
+    bounding: bool,
+    page_box: PageBox,
+    cmd: &str,
+) -> Result<Source> {
+    read_source(name, bytes.into(), None, path, (page, bounding, page_box), cmd)
 }
 
 /// A PDF (or PDF-compatible `.ai`) whose pages are read for placing linked, read once for them all.
@@ -442,7 +453,7 @@ pub(crate) fn shared_source(
     page_box: PageBox,
     cmd: &str,
 ) -> Result<Source> {
-    read_source(name, file.bytes, Some(file), path, (page, bounding, page_box), cmd)
+    read_source(name, file.bytes.into(), Some(file), path, (page, bounding, page_box), cmd)
 }
 
 fn document_key(name: &str, bytes: &[u8], hash: String, page: u32, bounding: bool, page_box: PageBox) -> String {
@@ -453,17 +464,19 @@ fn document_key(name: &str, bytes: &[u8], hash: String, page: u32, bounding: boo
     key_for(&hash, page, bounding, page_box)
 }
 
-/// [`source`], the blob keeping `shared`'s bytes when given (else a copy of `bytes`), its hash
-/// used for the key (else `bytes` hashed) and its pages read from what was read of it; `shown` is
-/// the page (or artboard), whether the art's bounds are shown, and the page's box.
+/// [`source`], the blob keeping `shared`'s bytes when given (else those remembered of the file, else
+/// `file`'s: [`fileio::FileBytes::to_shared`]), its hash used for the key (else `file` hashed) and
+/// its pages read from what was read of it; `shown` is the page (or artboard), whether the art's
+/// bounds are shown, and the page's box.
 fn read_source(
     name: &str,
-    bytes: &[u8],
+    file: fileio::FileBytes<'_>,
     shared: Option<SharedFile<'_>>,
     path: Option<&str>,
     shown: (u32, bool, PageBox),
     cmd: &str,
 ) -> Result<Source> {
+    let bytes = file.bytes();
     let (page, bounding, page_box) = shown;
     let hash = shared.map_or_else(|| hash_bytes(bytes), |f| f.hash.to_string());
     let opened = shared.map(|f| f.opened);
@@ -503,7 +516,7 @@ fn read_source(
     let (read, inks) = watch_inks(|| -> Result<(Source, usize)> {
         // Primed reads are the same as reads through the loader.
         let (art, inks) = watch_inks(|| -> Result<_> {
-            let a = opened_document_art(name, (bytes, opened, shared.is_some()), Some(LinkBase::file(path)), page, bounding, page_box, cmd)?;
+            let a = opened_document_art(name, (file, opened, shared.is_some()), Some(LinkBase::file(path)), page, bounding, page_box, cmd)?;
             let spots = a.doc.images.values().any(ImageBlob::is_psd_separated);
             let (doc, art) = for_drawing(a.doc, group(a.nodes, a.clip));
             let (doc, art) = doc.read_with_open_fills_hidden(art);
@@ -515,7 +528,7 @@ fn read_source(
         // Two placements of the same bytes can hold different PSD process values and swatches.
         let encoded = spot_psd_settings.as_ref().and_then(|settings| serde_json::to_vec(&(settings, spot_psd_profile_ids)).ok());
         let placed_key = encoded.map_or_else(|| key.clone(), |encoded| format!("{key}-{}", hash_bytes(&encoded)));
-        let bytes = shared.cloned().or(kept_bytes).unwrap_or_else(|| Arc::new(bytes.to_vec()));
+        let bytes = shared.cloned().or(kept_bytes).unwrap_or_else(|| file.to_shared());
         let mut blob = ImageBlob { mime: mime(name, &bytes).into(), bytes, proxy: None, file_font: Default::default() };
         let shown = PlacedDocument {
             link: LinkInfo { page: Some(page), ..LinkInfo::new(path.unwrap_or(name)) },
@@ -1007,7 +1020,7 @@ fn load_placed_file(
     #[cfg(test)]
     OUTPUT_LOADS.with_borrow_mut(|keys| keys.push(p.key.clone()));
     // Inspect the saved bytes directly. The canvas loader may have already followed other files.
-    let mut opened = opened_document_art(name, (&bytes, None, false), None, p.page(), p.bounding, p.page_box, "draw").ok()?;
+    let mut opened = opened_document_art(name, ((&bytes).into(), None, false), None, p.page(), p.bounding, p.page_box, "draw").ok()?;
     opened.doc.layers.push(Arc::new(group(std::mem::take(&mut opened.nodes), opened.clip)));
     // Files linked only in the template sublayers that drawing leaves out are not looked for.
     if !matches!(art, super::super::links::OutputArt::Editable { .. }) {
