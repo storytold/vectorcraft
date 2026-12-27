@@ -1007,6 +1007,7 @@ fn last_repeats(waiting: &[SpanGlyph]) -> Vec<usize> {
         };
         let last = match alike {
             Some((last, later)) if repeats(later) => *last,
+            _ => i,
         };
         if let Some(until) = until.get_mut(i) {
             *until = last;

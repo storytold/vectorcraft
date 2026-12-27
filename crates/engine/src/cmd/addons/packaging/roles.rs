@@ -8,7 +8,6 @@
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
-use vectorcraft_color::Paint;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use super::super::super::appearance::{count_changed, series_children_in_paint_order, without_design_art};

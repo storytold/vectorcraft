@@ -537,6 +537,34 @@ fn each_file_the_document_was_read_from_asks_until_it_is_replaced() {
     s.execute("file.saveAs", &json!({"path": second})).unwrap();
 }
 
+/// The files of one import are each asked about until a save replaces that one, also after a revert
+/// of the document's own file, whichever of them is replaced first.
+#[test]
+fn the_other_files_of_one_import_ask_until_each_is_replaced() {
+    let dir = Folder::new("import-of-several");
+    let (own, first, second) = (dir.file("own.svg"), dir.file("first.svg"), dir.file("second.svg"));
+    let copy = "file.saveCopy";
+    for (reverts, replaced, left) in [(false, &first, &second), (false, &second, &first), (true, &first, &second), (true, &second, &first)] {
+        write_as(&first, "the first original");
+        write_as(&second, "the second original");
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        s.execute("file.saveAs", &json!({"path": own})).unwrap();
+        let st = s.doc_mut().unwrap();
+        st.imported_from = Some(first.clone());
+        st.also_imported_from = vec![second.clone()];
+        st.import_losses = vec!["layout rules".into()];
+        if reverts {
+            s.execute("file.revert", &json!({})).unwrap();
+        }
+        s.execute(copy, &json!({"path": replaced, "acknowledgeLoss": true})).unwrap();
+        s.execute(copy, &json!({"path": replaced})).unwrap();
+        assert!(refuses(&mut s, copy, &json!({"path": left})), "reverts: {reverts}, {left}");
+        s.execute(copy, &json!({"path": left, "acknowledgeLoss": true})).unwrap();
+        s.execute(copy, &json!({"path": left})).unwrap();
+    }
+}
+
 /// Writes the files of `job`, as a background save does before it finishes.
 fn write_job(job: &SaveJob) {
     job.write(|path, bytes| {

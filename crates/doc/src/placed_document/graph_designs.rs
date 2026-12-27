@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use super::{ReadDocument, each_mut, rename_resources, unsliced_name, walk_all};
+use super::{ReadDocument, brush_names, each_mut, rename_resources, unsliced_name, walk_all};
 use crate::{Document, GraphDesign, Node, NodeKind};
 
 /// The designs that the graphs of one placed file name for their series and the document has under
@@ -152,8 +152,8 @@ fn rename(n: &mut Node, names: &Names) {
 fn copy(d: &mut Document, design: &GraphDesign, key: &str, used: &BTreeSet<String>, lacking: &BTreeSet<String>) -> Option<String> {
     let mut art = design.art.clone();
     // Its resources are in `d` under these names.
-    let brush_owner = d.placed_reads.brush_dependencies.is_some().then_some(key);
-    rename_resources(Arc::make_mut(&mut art), &d.placed_prefix(key), brush_owner);
+    let brushes = brush_names(Some(d), key, d.placed_reads.brush_dependencies.is_some());
+    rename_resources(Arc::make_mut(&mut art), &d.placed_prefix(key), brushes);
     let stem = GraphDesign::numbered_stem(&design.name);
     let numbered = (2..10_000).map(|i| format!("{stem} {i}")).filter(|name| !used.contains(name));
     for name in std::iter::once(design.name.clone()).chain(numbered).filter(|name| !lacking.contains(name)) {

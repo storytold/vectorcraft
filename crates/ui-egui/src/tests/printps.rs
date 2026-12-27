@@ -1,5 +1,7 @@
 //! Print to a PostScript file through the app: the job is saved, never sent to the printer.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 
 use serde_json::{Value, json};

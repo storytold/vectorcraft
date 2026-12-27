@@ -480,7 +480,9 @@ mod tests {
             let paint =
                 SeriesPaint { band_fill: Some(band_fill.clone()), stroke: stroke.cloned(), stroke_width: Some(3.0), ..SeriesPaint::default() };
             let g = GraphSpec { filled_lines: true, series_paints: vec![paint], ..spec(GraphKind::Line) };
-            let (looks, left_out) = looks(&g, 1, ColorMode::Rgb);
+            let mut doc = Document::new(100.0, 100.0);
+            doc.color_mode = ColorMode::Rgb;
+            let (looks, left_out) = looks(&g, &[], 1, &doc, &[]);
             assert_eq!(left_out, band.is_none(), "{what}");
             let written = looks.first().and_then(|look| look.whole.as_ref()?.fill.as_ref()).map(|(paint, _)| ops(paint, false));
             assert_eq!(written, band, "{what}");
