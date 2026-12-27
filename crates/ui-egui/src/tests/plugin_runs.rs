@@ -4,7 +4,6 @@
 //! light filter that reports its progress runs there too.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use craft::host::{Host, ManualJobs};
 use craft::ui::dialog::DialogId;
@@ -181,7 +180,7 @@ fn cancel_stops_a_heavy_filter_shown_in_its_progress_window() {
     assert_eq!((shown.cancel, shown.hide), ("plugin.cancelRuns", Some("plugin.hideRuns")));
     assert_eq!(app.run("plugin.cancelRuns", json!({})).unwrap()["cancelled"], 1);
     assert!(plugin_runs::shown(&app).is_none(), "a cancelled run isn't shown");
-    wait(&mut app);
+    finish_runs(&mut app);
     assert_eq!(app.session.doc().unwrap().doc, doc);
     assert_eq!(app.ui.status, vectorcraft_engine::EngineError::Cancelled.to_string());
 }
@@ -198,7 +197,7 @@ fn continue_in_background_hides_the_progress_window() {
     assert!(plugin_runs::shown(&app).is_none());
     assert!(app.plugin_runs.running.first().is_some_and(|r| r.hidden), "still running");
     assert_eq!(app.run("plugin.cancelRuns", json!({})).unwrap(), json!({"cancelled": 1}));
-    wait(&mut app);
+    finish_runs(&mut app);
     assert_eq!(app.ui.status, vectorcraft_engine::EngineError::Cancelled.to_string());
 }
 
