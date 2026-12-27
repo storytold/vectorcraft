@@ -8719,6 +8719,37 @@ fn inner_glow_on_a_group_clips_a_member_where_its_rasterize_image_drew_it() {
     }
 }
 
+/// A blurred group that frames draw from its kept raster keeps the grid of a letter in it, also while
+/// the renderer has so many grids that it drops the unused ones. An Inner Glow around the group added
+/// after those frames then ends where a new renderer ends it.
+#[test]
+fn a_kept_raster_keeps_the_letter_grids_of_its_members() {
+    let _fonts = fonts_steady();
+    let image = ("rasterize", json!({"useDocumentResolution": false, "resolution": 72, "antiAlias": "type"}));
+    let glow = ("stylize.innerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 3}));
+    let d = in_group(type_page(Point::new(10.37, 40.61), "H", false, &[image]), ("blur.gaussian", json!({"radius": 1.0})));
+    let member = d.layers[0].children().unwrap()[0].children().unwrap()[0].id;
+    let glowing = in_group(d.clone(), glow);
+    let opts = page_options(crate::AntiAlias::Art);
+    let draw = |r: &mut Renderer, d: &Document| r.render(d, 480, 480, Affine::scale(8.0), &opts).pixels;
+    let (kept, unused, again, new) = with_fonts_unchanged(|| {
+        let mut r = Renderer::new();
+        let _ = draw(&mut r, &d);
+        for i in 0..1100 {
+            r.letters_grids.insert((i, [0; 4], [0; 2]), (std::sync::Weak::new(), (Affine::IDENTITY, crate::AntiAlias::Type)), 1, r.stamp);
+        }
+        for _ in 0..6 {
+            let _ = draw(&mut r, &d);
+        }
+        let kept = r.letters_grids.used_in(r.stamp).filter(|(node, _)| node.upgrade().is_some_and(|n| n.id == member)).count();
+        let unused = r.letters_grids.len();
+        (kept, unused, draw(&mut r, &glowing), draw(&mut Renderer::new(), &glowing))
+    });
+    assert!(unused < 1100, "the grids that no frame used are dropped: {unused} are left");
+    assert_eq!(kept, 1, "the grid of the letter counts as used");
+    assert!(again == new, "the glow ends where a new renderer ends it");
+}
+
 /// Exact-pan frames and screen frames share a filtered source raster on whole-pixel-aligned grids,
 /// in either draw order and after whole-pixel pans.
 #[test]

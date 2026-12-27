@@ -1448,6 +1448,7 @@ impl Renderer {
                     self.repeat_charge = charge;
                 }
                 self.keep_letters_grid(a, (f.view, f.opts.anti_alias), seen.get());
+                self.keep_member_grids(a, seen.get().map_or(f.view, |(view, _)| view));
                 ctx.set_transform(Affine::IDENTITY);
             }
             _ => self.draw_snapped_fx_art(ctx, (made_in, f), a, art),

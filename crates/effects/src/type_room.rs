@@ -3,12 +3,13 @@
 //! ([`vectorcraft_text::TextLayout::snap_to_pixels`]), so a letter at the edge of the art can pass
 //! the edge of an image that is sized from the art before the move.
 
+use std::cell::LazyCell;
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, Rect, Shape};
 use vectorcraft_doc::depth::MAX_DEPTH;
 use vectorcraft_doc::symbol_overrides::instance_art;
-use vectorcraft_doc::{Appearance, AppearanceItem, Node, NodeKind, SymbolBoxes, TextObject, charge_symbol_art};
+use vectorcraft_doc::{Appearance, AppearanceItem, MAX_SYMBOL_NODES, Node, NodeKind, SymbolBoxes, TextObject, charge_symbol_art};
 use vectorcraft_text::{FontDb, PositionedGlyph};
 
 use crate::raster::drawn_rasterize;
@@ -202,7 +203,8 @@ impl<'a, 'd> MovedLetters<'a, 'd> {
             return;
         }
         let Some(symbol) = self.symbols.symbol(name) else { return };
-        if self.inside.len() >= MAX_DEPTH || self.inside.contains(&symbol.name.as_str()) {
+        // With no room left, the art is not even copied to be counted.
+        if self.placed >= MAX_SYMBOL_NODES || self.inside.len() >= MAX_DEPTH || self.inside.contains(&symbol.name.as_str()) {
             return;
         }
         let mut holds_type = false;
@@ -211,8 +213,14 @@ impl<'a, 'd> MovedLetters<'a, 'd> {
             return;
         }
         let doc = self.symbols.document();
-        let placed = charge_symbol_art(&mut self.placed, symbol.art.count() as u64, || {
-            let art = doc.place_symbol_art(name, &instance_art(&symbol.art, n), xf);
+        // The art with the changes of `n` to it, copied only when it is cut or placed.
+        let own = LazyCell::new(|| instance_art(&symbol.art, n));
+        // Through 9-slice guides an object can become many, so those are counted before any is made. A
+        // fill or stroke that `n` changes can change how many.
+        let sliced = self.symbols.slice_map(name, xf);
+        let most = sliced.map_or_else(|| symbol.art.count() as u64, |map| map.most_placed_with(&own, self.symbols));
+        let placed = charge_symbol_art(&mut self.placed, most, || {
+            let art = doc.place_symbol_art(name, &own, xf);
             let count = art.as_ref().map_or(0, |art| art.count() as u64);
             (art, count)
         });
@@ -275,4 +283,66 @@ fn moved_letters(symbols: &SymbolBoxes, n: &Node, t: &TextObject, view: Affine, 
 fn row(n: &Node, item: &AppearanceItem) -> (Appearance, Vec<RasterFx>) {
     let fx = raster_effects_of(&item_effects_in(&n.appearance.effects, item.effects(), n.id.0), n.id.0);
     (Appearance { items: vec![item.clone()], ..Default::default() }, fx)
+}
+
+#[cfg(test)]
+mod tests {
+    use vectorcraft_doc::{CharStyle, Document, NodeId, Symbol, SymbolOverride};
+
+    use super::*;
+
+    /// The art of an instance that 9-slice guides cut is placed only where there is room for all the
+    /// pieces it can become, as where it is drawn, not for its own objects alone.
+    #[test]
+    fn sliced_symbol_art_is_placed_only_with_room_for_its_pieces() {
+        let mut d = Document::new(400.0, 400.0);
+        let t = TextObject::point(craft_geom::Point::new(40.0, 100.0), "Hello", CharStyle::default());
+        let text = Arc::new(Node::new(NodeId(2), NodeKind::Text(Box::new(t))));
+        d.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: Arc::new(Node::group(NodeId(3), vec![text])) });
+        d.set_symbol_nine_slice("Type", Some(Default::default()));
+        let xf = Affine::scale_non_uniform(3.0, 1.0);
+        let instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Type".into(), xf });
+        let symbols = d.symbol_boxes();
+        let most = symbols.slice_map("Type", xf).unwrap().most_placed_with(&d.symbols[0].art, &symbols);
+        for (room, placed) in [(most, true), (most - 1, false)] {
+            let mut letters = MovedLetters::new(&symbols, Affine::IDENTITY, &|_| false);
+            let used = MAX_SYMBOL_NODES - room;
+            letters.placed = used;
+            letters.each(&instance, &mut |_| {});
+            assert_eq!(letters.placed > used, placed, "with room for {room} objects of {most}");
+        }
+    }
+
+    /// The pieces are counted in the art with the instance's own paints on it: a gradient fill is drawn
+    /// in a clip group for each cell, and the solid fill that an instance puts in its place is cut whole.
+    #[test]
+    fn sliced_symbol_art_is_counted_with_the_paints_of_the_instance() {
+        use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
+        let mut d = Document::new(400.0, 400.0);
+        let gradient = Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(Gradient::default()))), Paint::None, 0.0);
+        let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 300.0));
+        let square = Arc::new(Node::path(NodeId(2), square, gradient));
+        // In the middle cell.
+        let t = TextObject::point(craft_geom::Point::new(140.0, 155.0), "Hi", CharStyle::default());
+        let text = Arc::new(Node::new(NodeId(3), NodeKind::Text(Box::new(t))));
+        d.symbols.push(Symbol { dynamic: true, name: "Card".into(), art: Arc::new(Node::group(NodeId(4), vec![square, text])) });
+        d.set_symbol_nine_slice("Card", Some(Default::default()));
+        let xf = Affine::scale_non_uniform(3.0, 1.0);
+        let mut instance = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "Card".into(), xf });
+        let solid = SymbolOverride { path: vec![0], fill: Some(Paint::solid(Color::BLACK)), ..Default::default() };
+        instance.extras_mut().symbol_overrides.push(solid);
+        let symbols = d.symbol_boxes();
+        let map = symbols.slice_map("Card", xf).unwrap();
+        let stored = map.most_placed_with(&d.symbols[0].art, &symbols);
+        // The group, the square and the type.
+        let most = 3;
+        assert!(stored > most, "the gradient square is drawn in {stored} pieces");
+        for (room, placed) in [(most, most), (most - 1, 0)] {
+            let mut letters = MovedLetters::new(&symbols, Affine::IDENTITY, &|_| false);
+            let used = MAX_SYMBOL_NODES - room;
+            letters.placed = used;
+            letters.each(&instance, &mut |_| {});
+            assert_eq!(letters.placed - used, placed, "with room for {room} objects of {most}");
+        }
+    }
 }
