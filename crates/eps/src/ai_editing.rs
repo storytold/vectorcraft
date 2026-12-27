@@ -625,6 +625,8 @@ fn export_held_inner(
     let doc = baked.as_ref().unwrap_or(doc);
     let reduced = (scale != 1.0).then(|| {
         let mut d = doc.clone();
+        // The thinner strokes in the symbols' art leave the layout of type that shows them inline.
+        d.keep_inline_sizes_of(doc);
         // The art of an opacity mask that isn't linked to its object is written at its own size, a
         // graph design copy's too: the reader doesn't scale it with the layers. The layers' symbol
         // instances are written as the symbols' art, placed at the reduced scale.
@@ -1000,6 +1002,8 @@ impl Templates<'_> {
 /// sublayers of `full`, which is `doc` baked with their art, in their places. Of the copies that an
 /// effect makes of a template layer, the lowest one is kept: the farthest from the original.
 fn with_template_sublayers(mut full: Document, mut printed: Document, doc: &Document) -> Document {
+    // The template sublayers left out of a symbol's art count in the size that type gives the symbol.
+    full.keep_inline_sizes_of(doc);
     // `full` has the resources of all the placed art; the art of `printed` can add images.
     for (key, image) in std::mem::take(&mut printed.images) {
         full.images.entry(key).or_insert(image);
@@ -1383,6 +1387,8 @@ fn baked_art(doc: &Document) -> Option<Document> {
     }) else {
         return baked;
     };
+    // Type that shows a symbol inline keeps the layout it has with the art that is not baked.
+    out.keep_inline_sizes_of(d);
     let layers = std::mem::replace(&mut out.layers, d.layers.clone());
     let mut members = layers.iter().map(|l| l.children().cloned().unwrap_or_default());
     for s in out.symbols.iter_mut() {

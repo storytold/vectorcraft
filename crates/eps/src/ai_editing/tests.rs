@@ -2480,6 +2480,48 @@ fn dressed(doc: &mut Document, look: Option<serde_json::Value>, drawn: bool) -> 
     art
 }
 
+/// Type that shows a symbol inline keeps the size of the graphic when a live effect in the symbol's
+/// art is baked.
+#[test]
+fn inline_graphics_keep_their_size_when_symbol_art_is_baked() {
+    let mut doc = Document::new(100.0, 100.0);
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let mut art = Node::path(doc.alloc_id(), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let params = serde_json::json!({"moveH": 30});
+    art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    doc.symbols.push(Symbol { name: "Moved".into(), art: Arc::new(art), dynamic: false });
+    let live = Rect::new(0.0, 0.0, 10.0, 10.0);
+    assert_eq!(doc.inline_art_bounds("Moved"), Some(live));
+
+    let baked = baked_art(&doc).unwrap();
+    let moved = baked.symbol_art_bounds("Moved").unwrap();
+    assert!((moved.x0 - 30.0).abs() < 1e-6, "{moved:?}");
+    assert_eq!(baked.inline_art_bounds("Moved"), Some(live));
+}
+
+/// Type that shows a symbol inline keeps the size of the graphic when the template sublayer of a blend
+/// in the symbol's art is left out, because an effect on an instance reads the symbol.
+#[test]
+fn inline_graphics_keep_their_size_when_a_blend_loses_its_template_art() {
+    let mut doc = Document::new(100.0, 80.0);
+    let mut key = dressed(&mut doc, None, true);
+    key.appearance = Default::default();
+    let other = square(&mut doc, Rect::new(10.0, 40.0, 30.0, 60.0), Color::BLACK);
+    let blend = NodeKind::Blend { children: vec![Arc::new(key), Arc::new(other)], spec: Default::default() };
+    let art = Arc::new(Node::new(doc.alloc_id(), blend));
+    doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art });
+    let mut read = instance(&mut doc, "S", Affine::IDENTITY);
+    let params = serde_json::json!({"moveH": 5});
+    read.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    doc.insert(Some(doc.layers[0].id), 0, read).unwrap();
+    let whole = Some(Rect::new(10.0, 10.0, 80.0, 60.0));
+    assert_eq!(doc.inline_art_bounds("S"), whole);
+
+    let baked = baked(&doc).unwrap();
+    assert_eq!(baked.symbol_art_bounds("S"), Some(Rect::new(10.0, 10.0, 30.0, 60.0)), "without the template sublayer");
+    assert_eq!(baked.inline_art_bounds("S"), whole);
+}
+
 /// The boxes of the paths in `n` that print, in order, to a hundredth of a point, and the layers
 /// that don't print.
 fn printed_boxes(n: &Arc<Node>) -> (Vec<[i64; 4]>, Vec<Arc<Node>>) {

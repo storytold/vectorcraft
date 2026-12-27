@@ -621,6 +621,10 @@ pub struct Document {
     /// saved.
     #[serde(skip)]
     inline_cycles: inline::InlineCycles,
+    /// The sizes that the inline graphics of a copy for output keep
+    /// ([`Document::keep_inline_sizes_of`]), never saved.
+    #[serde(skip)]
+    kept_inline_sizes: inline::KeptInlineSizes,
     /// Art kept elsewhere in the document's data (the art of the stored brushes, which
     /// `vectorcraft-brush` reads from [`Self::unknown`]) while it is set here, each root with the
     /// `owner` the Links panel names for it, so the stored-art lookups ([`StoredRoot::Mounted`])

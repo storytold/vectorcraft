@@ -1740,7 +1740,9 @@ fn staged_document(doc: &Document, report: &mut FlattenReport) -> Option<Documen
     if !holds {
         return None;
     }
-    let mut out = doc.with_placed_art().into_owned();
+    let mounted = doc.with_placed_art();
+    let mut out = Document::clone(&mounted);
+    out.keep_inline_sizes_of(&mounted);
     inks_for(&mut out, report.which);
     let mut changed = false;
     if let Some(layers) = staged_all(&mut out, &doc.layers, report) {
@@ -1919,6 +1921,10 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     let baked = effects::bake_document_before_raster(doc, move |n| imaged(n, which));
     let src = baked.as_ref().unwrap_or(doc);
     let mut out = src.clone();
+    // The images can reach past the art of a symbol, or fall short of it. Type that shows the symbol
+    // inline keeps its layout. The art of placed files is mounted by now, and only staging, which
+    // keeps the sizes itself, has changed the art of symbols.
+    out.keep_inline_sizes_of(src);
     inks_for(&mut out, which);
     if let Some(layers) = walk_all(&mut out, &src.layers, report) {
         out.layers = layers;
@@ -2280,6 +2286,47 @@ mod tests {
             let pdf = super::export_pdf(&doc, &Default::default()).unwrap();
             assert_type_clip_art(&doc, &vectorcraft_pdf::import(&pdf).unwrap());
         }
+    }
+
+    /// The image of a symbol's shadow reaches past the symbol's art. Type that shows the symbol inline
+    /// is still written with the layout it has in the document, so a clip group whose clipping path is
+    /// that type is clipped where the letters are written.
+    #[test]
+    fn clipping_type_with_a_shadowed_inline_symbol_clips_where_its_letters_are_written() {
+        use std::sync::Arc;
+
+        use craft_geom::{Point, Rect, shapes};
+        use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, InlineArt, Node, Symbol, TextObject, TextRun};
+        use vectorcraft_render::effects::clip_outline;
+
+        let mut doc = Document::new(200.0, 100.0);
+        let square = |doc: &mut Document, r: Rect| Node::path(doc.alloc_id(), shapes::rectangle(r), Appearance::default_art());
+        let mut art = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0));
+        art.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({"x": 12, "y": 8, "blur": 0}), visible: true });
+        doc.symbols.push(Symbol { dynamic: false, name: "Shadowed".into(), art: Arc::new(art) });
+        let style = CharStyle { size: 40.0, ..Default::default() };
+        let mut text = TextObject::point(Point::new(20.0, 60.0), "A", style.clone());
+        text.runs.push(TextRun::inline(InlineArt::new("Shadowed"), style.clone()));
+        text.runs.push(TextRun::new("B", style));
+        let clip = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+        let id = clip.id;
+        let covered = square(&mut doc, Rect::new(0.0, 0.0, 200.0, 100.0));
+        let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(covered)], clip: true });
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, group).unwrap();
+        doc.resolve_inline_art();
+
+        let flat = super::flatten_raster_effects(&doc).unwrap();
+        let art_box = |d: &Document| d.symbol_art_bounds("Shadowed").unwrap();
+        assert!(art_box(&flat).x1 > art_box(&doc).x1 + 1.0, "the image of the shadow reaches past the art");
+        let written = flat.node(id).unwrap();
+        let NodeKind::Text(t) = &written.kind else { panic!("the clipping path is still type") };
+        // The writers lay the letters out through this.
+        let letters = Node { kind: NodeKind::Text(Box::new(flat.inline_resolved(t).into_owned())), ..written.clone() };
+        let drawn = clip_outline(&letters).unwrap();
+        let region = clip_outline(written).unwrap();
+        assert!(!region.0.elements().is_empty());
+        assert_eq!(region, drawn);
     }
 
     /// The groups that stand in for a symbol instance while its raster effects become images and
