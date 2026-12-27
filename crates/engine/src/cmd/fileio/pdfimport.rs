@@ -374,6 +374,14 @@ pub fn pages_can_link(name: &str, bytes: &[u8]) -> bool {
     bytes.len() <= document::MAX_FILE && document::is_pdf(name, bytes)
 }
 
+/// Whether the pages of the file `name`, read as `opened`, hold its art: false for a `.ai` or `.ait`
+/// saved without PDF compatibility, which `document.open`'s `linkPages` refuses ([`linked_pages`]).
+/// A page with editing data that states no box for its art counts as the notice such a file shows.
+pub fn pages_hold_art(name: &str, opened: &vectorcraft_pdf::Opened) -> bool {
+    let notice = matches!(super::extension(name).as_str(), "ai" | "ait") && opened.has_illustrator_data() && !opened.states_art();
+    !notice && super::load::editing_only_attachment(opened).is_none()
+}
+
 /// `document.open` with `linkPages`: the pages `o` picks of the PDF (or PDF-compatible `.ai` or
 /// `.ait`) `name`, read from `path`, as a document holding one placed document per page, linked to
 /// that page of the file as File › Place with Link places one ([`document::source`]). Each page
