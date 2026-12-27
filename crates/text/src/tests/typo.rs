@@ -2112,6 +2112,124 @@ fn rotated_clusters_use_their_own_advances() {
     assert!((one.glyphs[2].origin.x - one.glyphs[1].origin.x - st.size).abs() < 1e-6);
 }
 
+/// The font's pair takes 6 pt off the A's advance and moves the V 10 pt left at 100 pt. Both halves
+/// stay before a turned character, and both are off after one.
+#[test]
+fn a_turned_character_keeps_or_drops_both_halves_of_a_pair() {
+    use crate::test_fonts::{PAIR_KERNING_FAMILY, pair_kerning_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(pair_kerning_font().unwrap());
+    let st = CharStyle { font_family: PAIR_KERNING_FAMILY.into(), ..style(100.0) };
+    // The A's advance, and how far the V's turning center is from the middle of its advance.
+    let set = |turned: std::ops::Range<usize>| {
+        let mut t = point("AV", st.clone());
+        edit::style_range(&mut t.runs, turned.start, turned.end, |s| s.rotation = 90.0);
+        let l = layout(&db, &t);
+        assert_eq!(l.glyphs.len(), 2);
+        let v = &l.glyphs[1];
+        (l.glyphs[0].advance, (v.xf * v.turn_center).x - v.origin.x - v.advance * 0.5)
+    };
+    let own = layout(&db, &point("A", st.clone())).glyphs[0].advance;
+    for (turned, advance, shift) in [(0..0, own - 6.0, -10.0), (1..2, own - 6.0, -10.0), (0..1, 100.0, 0.0), (0..2, 100.0, 0.0)] {
+        let (a, v) = set(turned.clone());
+        assert!((a - advance).abs() < 1e-6 && (v - shift).abs() < 1e-6, "{turned:?} turned: {a} and {v}");
+    }
+    // Two pairs with the first V turned: the V and the A after it are no pair, and both pairs stay.
+    let mut t = point("AVAV", st.clone());
+    edit::style_range(&mut t.runs, 1, 2, |s| s.rotation = 90.0);
+    let l = layout(&db, &t);
+    assert_eq!(l.glyphs.len(), 4);
+    let drawn = |i: usize| (l.glyphs[i].xf * l.glyphs[i].turn_center).x - l.glyphs[i].origin.x;
+    assert!((l.glyphs[0].advance - own + 6.0).abs() < 1e-6 && (l.glyphs[2].advance - own + 6.0).abs() < 1e-6);
+    assert!((l.glyphs[1].advance - 100.0).abs() < 1e-6 && (drawn(1) - 40.0).abs() < 1e-6, "{}", drawn(1));
+    assert!((drawn(2) - own * 0.5).abs() < 1e-6 && (drawn(3) - l.glyphs[3].advance * 0.5 + 10.0).abs() < 1e-6, "{} {}", drawn(2), drawn(3));
+}
+
+/// Pair kerning stays the same in text with more turned characters than are shaped at once, and a
+/// turned ß set as SS takes no kerning of its own.
+#[test]
+fn many_turned_characters_keep_the_pairs_before_them() {
+    use crate::test_fonts::{PAIR_KERNING_FAMILY, pair_kerning_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(pair_kerning_font().unwrap());
+    let st = CharStyle { font_family: PAIR_KERNING_FAMILY.into(), ..style(100.0) };
+    let own = layout(&db, &point("A", st.clone())).glyphs[0].advance;
+    let mut t = point("", st.clone());
+    let turned = CharStyle { rotation: 90.0, ..st.clone() };
+    t.runs = (0..200).flat_map(|_| [("A", &st), ("V", &turned)]).map(|(c, s)| TextRun { text: c.into(), style: s.clone(), inline: None }).collect();
+    let l = layout(&db, &t);
+    assert_eq!(l.glyphs.len(), 400);
+    let wrong: Vec<usize> = (0..400).filter(|&i| (l.glyphs[i].advance - if i % 2 == 0 { own - 6.0 } else { 100.0 }).abs() > 1e-6).collect();
+    assert_eq!(wrong, [0usize; 0]);
+    let caps = layout(&db, &point("ß", CharStyle { all_caps: true, ..turned }));
+    assert_eq!(caps.glyphs.len(), 2);
+    assert!((caps.glyphs.iter().map(|g| g.advance).sum::<f64>() - 100.0).abs() < 1e-6);
+}
+
+/// A pair that also lifts its second character by 5 pt at 100 pt lifts it when it turns too.
+#[test]
+fn a_turned_character_keeps_the_rise_of_the_pair_before_it() {
+    use crate::test_fonts::{RAISED_PAIR_FAMILY, raised_pair_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(raised_pair_font().unwrap());
+    let st = CharStyle { font_family: RAISED_PAIR_FAMILY.into(), ..style(100.0) };
+    let center = |text: &str, rotation: f64| {
+        let mut t = point(text, st.clone());
+        let v = text.len() - 1;
+        edit::style_range(&mut t.runs, v, v + 1, |s| s.rotation = rotation);
+        let l = layout(&db, &t);
+        let g = l.glyphs.iter().find(|g| g.byte == v).unwrap();
+        (g.xf * g.turn_center).y
+    };
+    let alone = center("V", 0.0);
+    for rotation in [0.0, 90.0] {
+        let y = center("AV", rotation);
+        assert!((y - alone + 5.0).abs() < 1e-6, "{rotation}: {y} against {alone}");
+    }
+}
+
+/// A character whose glyph depends on the next one (`calt`) keeps that glyph when it turns.
+#[test]
+fn a_turned_character_keeps_its_contextual_glyph() {
+    use crate::test_fonts::{SUBSTITUTIONS_IN_TEXT_FAMILY, substitutions_in_text_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(substitutions_in_text_font().unwrap());
+    let glyphs = |text: &str, rotation: f64| {
+        let mut t = point(text, CharStyle { font_family: SUBSTITUTIONS_IN_TEXT_FAMILY.into(), ..style(40.0) });
+        edit::style_range(&mut t.runs, 0, 1, |s| s.rotation = rotation);
+        layout(&db, &t).glyphs.iter().map(|g| g.gid).collect::<Vec<_>>()
+    };
+    let flat = glyphs("ab", 0.0);
+    assert_eq!(flat.len(), 2);
+    assert_ne!(flat[0], glyphs("a", 0.0)[0], "`calt` changes an a before b");
+    assert_eq!(glyphs("ab", 90.0), flat);
+}
+
+/// A width that a feature other than pair kerning sets counts in the turning center of an unturned
+/// character, which stays where it is as the character starts to turn.
+#[test]
+fn the_turning_center_keeps_the_widths_that_features_set() {
+    use crate::test_fonts::{PROPORTIONAL_PAIR_FAMILY, proportional_pair_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(proportional_pair_font().unwrap());
+    let lay = |proportional_metrics: bool, rotation: f64| {
+        let st = CharStyle { font_family: PROPORTIONAL_PAIR_FAMILY.into(), proportional_metrics, rotation, ..style(100.0) };
+        layout(&db, &point("AV", st))
+    };
+    let (plain, flat, turned) = (lay(false, 0.0), lay(true, 0.0), lay(true, 1e-6));
+    let (g, h) = (&flat.glyphs[0], &turned.glyphs[0]);
+    assert!((plain.glyphs[0].advance - g.advance - 6.0).abs() < 1e-6, "`palt` narrows the A");
+    let center = g.xf * g.turn_center;
+    assert!((center.x - g.origin.x - g.advance * 0.5).abs() < 1e-6, "{center:?}");
+    assert!(center.distance(h.xf * h.turn_center) < 1e-4, "{center:?}");
+    // Turning the A alone leaves out pair kerning, not the 10 pt that `palt` moves the V.
+    let mut t = point("AV", CharStyle { font_family: PROPORTIONAL_PAIR_FAMILY.into(), proportional_metrics: true, ..style(100.0) });
+    edit::style_range(&mut t.runs, 0, 1, |s| s.rotation = 90.0);
+    let l = layout(&db, &t);
+    assert_eq!(l.glyphs.len(), 2);
+    assert!(((l.glyphs[1].xf * Point::ZERO).x - l.glyphs[1].origin.x + 10.0).abs() < 1e-6);
+}
+
 #[test]
 fn a_base_and_its_mark_turn_together() {
     let st = CharStyle { font_family: "Source Sans 3".into(), kerning: Some(0.0), ..style(40.0) };

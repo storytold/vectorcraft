@@ -2725,7 +2725,8 @@ fn restore_turns(obj: &mut TextObject, cells: &mut [Cell], breaks: &[Break], byt
             for cluster in glyphs.chunk_by(|a, b| a.byte == b.byte && (a.len == 0) == (b.len == 0)) {
                 let Some(g) = cluster.first() else { continue };
                 let (Some(&i), Some(&target)) = (cell_at.get(&g.byte), targets.get(&g.byte)) else { continue };
-                if g.len == 0 {
+                // A soft hyphen takes no spacing, so the character before it takes the correction.
+                if g.len == 0 || plain.get(g.byte..).is_some_and(|rest| rest.starts_with(['\u{ad}', '\u{2028}'])) {
                     continue;
                 }
                 let source = i..bytes.partition_point(|&b| b < g.byte + g.len);

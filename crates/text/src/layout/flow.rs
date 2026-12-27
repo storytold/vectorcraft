@@ -1874,7 +1874,7 @@ fn mark_scale(turned: &mut Option<TurnedScale>, cluster: (usize, usize), ahead: 
 /// center.
 fn turned_start(turned: &mut Option<TurnedScale>, glyph: &SGlyph, turn: Turn, scale: f64, x: f64, base_center: Option<f64>) -> f64 {
     let offset = scale * (turn.cell + glyph.kern_shift - glyph.lead);
-    if turn.width != 0.0 {
+    if !turn.follows {
         *turned = Some(((glyph.byte, glyph.len), scale, Some(x + offset)));
         return x;
     }
@@ -1954,14 +1954,14 @@ fn emit_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, paragraph: &ParagraphData
         }
         // A mark takes its base's fitted scale even when it carries spacing.
         let mut base_center = None;
-        if glyph.turn.is_some_and(|turn| turn.width == 0.0) && !is_word_space(glyph) {
+        if glyph.turn.is_some_and(|turn| turn.follows) && !is_word_space(glyph) {
             let cluster = (glyph.byte, glyph.len);
             (scale, base_center) = mark_scale(&mut turned_scale, cluster, || {
                 order[order_index + 1..]
                     .iter()
                     .map(|&offset| index + offset)
                     .take_while(|&j| sg.get(j).is_some_and(|g| (g.byte, g.len) == cluster))
-                    .find(|&j| sg.get(j).and_then(|g| g.turn).is_some_and(|t| t.width != 0.0))
+                    .find(|&j| sg.get(j).and_then(|g| g.turn).is_some_and(|t| !t.follows))
                     .filter(|&j| can_scale(j))
                     .map_or(1.0, |j| justification.fit.glyph_scale(&flex_at(j).1))
             });

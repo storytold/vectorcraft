@@ -166,7 +166,7 @@ fn turn_points(g: &SGlyph, shift: Affine, placed: Affine, local: Affine) -> (Poi
     } else if let Some(t) = g.turn {
         placed.inverse() * Point::new(t.own, -t.up)
     } else if let Some(center) = g.flat_turn_center {
-        placed.inverse() * Point::new(center, -g.face.cap_height() * g.sy * 0.5)
+        placed.inverse() * center
     } else {
         pivot
     };
@@ -600,7 +600,7 @@ impl Ctx<'_> {
         let spin = craft_geom::rotate_deg(-g.rotation);
         let placed = Affine::translate((g.dx, g.dy)) * Affine::scale_non_uniform(g.sx, g.sy);
         let pen = match g.turn {
-            Some(t) => shift * Affine::translate((t.cell, -t.up)) * spin * Affine::translate((-t.own, t.up)),
+            Some(t) => shift * Affine::translate((t.cell, -t.up - t.rise)) * spin * Affine::translate((-t.own, t.up)),
             None => shift * spin,
         };
         let local = g.inline.as_ref().map_or(pen * placed, |ib| shift * ib.xf);
