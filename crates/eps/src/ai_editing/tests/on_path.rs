@@ -114,6 +114,30 @@ fn objects_on_path_groups_are_read_back_live() {
     }
 }
 
+/// A group with a Drop Shadow along the path that fits the object limit only without its art style is
+/// written without it and keeps its place on the path.
+#[test]
+fn an_object_on_a_path_keeps_its_place_without_room_for_its_art_style() {
+    let mut doc = Document::new(200.0, 200.0);
+    let (path, mut members) = (spine(&mut doc, ring()), tags(&mut doc));
+    let last = members.pop().unwrap();
+    let mut shadowed = group(&mut doc, vec![last], false);
+    shadowed.appearance.effects.push(drop_shadow());
+    members.push(shadowed);
+    let g = attached(&mut doc, path, members, CENTER, 0.0);
+    let doc = holding(doc, g);
+    let read = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+    for (room, effects) in [(read, 1), (read - 1, 0)] {
+        let out = export_within(&doc, &opts(), room).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::ON_PATH), "room for {room}: {:?}", out.warnings);
+        let back = crate::ai_alone(&out.program).unwrap().0;
+        let is = first(&back);
+        assert_eq!(record(is).map(|r| r.members.len()), Some(3), "room for {room}");
+        assert_eq!(is.children().unwrap()[3].appearance.effects.len(), effects, "room for {room}");
+        assert_near(&along(is), &along(first(&doc)), "in their places");
+    }
+}
+
 /// The ids and the record are written in the reader's form, the objects' angles counterclockwise in
 /// art space.
 #[test]
@@ -178,6 +202,34 @@ fn a_clipped_objects_on_path_group_starting_at_the_first_anchor_is_read_back_liv
     }
 }
 
+/// The record of a group names only ids its members have: an object whose Pathfinder effect is applied
+/// is written as its pieces alone when it has no room for its shadow and its opacity mask together,
+/// and the group then has no record.
+#[test]
+fn a_record_names_no_id_of_a_member_taken_out_at_the_object_limit() {
+    let mut doc = Document::new(200.0, 200.0);
+    let path = spine(&mut doc, bend());
+    let label = ann(&mut doc);
+    let member = with_member(&mut doc, label, vec![fx("pathfinder.trim", serde_json::json!({})), drop_shadow()]);
+    let row = tags(&mut doc);
+    let art = group(&mut doc, row, false);
+    let g = attached(&mut doc, path, vec![with_mask(member, art)], CENTER, 0.0);
+    let doc = holding(doc, g);
+    let written = |max: usize| {
+        let text = String::from_utf8_lossy(&export_within(&doc, &opts(), max).unwrap().program).into_owned();
+        (text.contains("(Constraint Data)"), text.matches("/String (Persistent ID)").count(), text.contains("(AI9_Mask)"))
+    };
+    let all = crate::import::objects_read(program(&doc).as_bytes()).unwrap();
+    assert_eq!(written(all), (true, 2, true));
+    let mut masks = 0;
+    for max in 1..all {
+        let (record, ids, mask) = written(max);
+        assert!(!record || ids == 2, "room for {max} of {all}: {ids} ids");
+        masks += usize::from(mask);
+    }
+    assert!(masks > 0, "the pieces leave room for the mask");
+}
+
 /// The records written stay within the most the reader reads, a group's own coming after those of the
 /// groups in it.
 #[test]
@@ -198,6 +250,28 @@ fn objects_on_path_records_stay_within_the_readers_limit() {
     let doc = holding(doc, outer);
     assert!(warns(&doc));
     assert_eq!(program(&doc).matches("(Constraint Dict)").count(), crate::import::MAX_ON_PATH_RECORDS);
+}
+
+/// An object of a group on a path that is written without its style, as there is no room for it, keeps
+/// its place in the group: the group opens live, or the save warns that it doesn't.
+#[test]
+fn an_object_on_a_path_cut_at_the_object_limit_keeps_its_place_in_the_group() {
+    // GUARDS: the object's place went with the style taken out, and the group opened plain without
+    // a warning.
+    let mut doc = one_swatch_document(200.0, 200.0);
+    let path = spine(&mut doc, bend());
+    let fills = [sunset(), two_stops(Color::WHITE)].map(|g| AppearanceItem::Fill(FillLayer::new(gradient_paint(g, None, None))));
+    let stack = painted(&mut doc, shapes::rectangle(Rect::new(5.0, 5.0, 25.0, 17.0)), fills.to_vec());
+    let g = attached(&mut doc, path, vec![stack], CENTER, 0.0);
+    let doc = holding(doc, g);
+    let read = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+    for less in 0..=2 {
+        let out = export_within(&doc, &opts(), read - less).unwrap();
+        assert_eq!(shown(&out.program).contains("\n1 (Anon 1) XW\n"), less == 0, "{less} less: {:?}", out.warnings);
+        let back = crate::ai_alone(&out.program).unwrap().0;
+        let warned = out.warnings.iter().any(|w| w == writer::ON_PATH);
+        assert_eq!(record(first(&back)).is_none(), warned, "{less} less: {:?}", out.warnings);
+    }
 }
 
 /// A group the reader would leave plain, or whose objects would move otherwise when its path

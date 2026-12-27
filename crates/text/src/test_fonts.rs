@@ -107,11 +107,12 @@ std::thread_local! {
 /// [`FontDb::generation`](crate::FontDb::generation) change only on this thread: a change on another
 /// thread (a system font loaded for a character no loaded font covers, fonts added, a rescan, a
 /// composite font set or removed) waits until it is dropped, before it publishes anything. So does a
-/// change of the hyphenation exceptions ([`crate::set_hyphenation_exceptions`]), the other input of
-/// [`crate::layout_inputs`]. A change on this thread waits until no other thread holds one, unless
-/// every other thread that holds one is itself waiting to change fonts. Tests hold it to count the
-/// layouts that a cache keyed on the generation keeps. The guards one thread holds count as one,
-/// until the last of them is dropped, in whatever order they are.
+/// change of the hyphenation exceptions ([`crate::set_hyphenation_exceptions`]) or the Language packs
+/// ([`crate::hyphen::change_language_packs`]), the other inputs of [`crate::layout_inputs`]. A change
+/// on this thread waits until no other thread holds one, unless every other thread that holds one is
+/// itself waiting to change fonts. Tests hold it to count the layouts that a cache keyed on the
+/// generation keeps. The guards one thread holds count as one, until the last of them is dropped, in
+/// whatever order they are.
 pub struct SteadyFonts {
     /// Dropped on the thread that made it.
     _thread: std::marker::PhantomData<*const ()>,
@@ -224,6 +225,33 @@ pub(crate) enum GateAsk {
 pub(crate) fn gate_decisions() -> std::sync::MutexGuard<'static, Vec<(std::thread::ThreadId, GateAsk, bool)>> {
     static DECISIONS: std::sync::Mutex<Vec<(std::thread::ThreadId, GateAsk, bool)>> = std::sync::Mutex::new(Vec::new());
     DECISIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A first scan of the installed fonts that waits until this is dropped ([`hold_global_scan`]).
+pub struct HeldScan {
+    _release: std::sync::mpsc::Sender<()>,
+}
+
+/// A database whose scan reads `font_dirs` and nothing else, and doesn't end before the
+/// [`HeldScan`] is dropped. A test that never drops it fails rather than hangs: the scan gives up
+/// waiting in the end.
+pub(crate) fn held_scan(font_dirs: Vec<std::path::PathBuf>) -> (crate::FontDb, HeldScan) {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held);
+    let hold: craft::font_catalog::Lister = std::sync::Arc::new(move || {
+        let held = held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = held.recv_timeout(std::time::Duration::from_secs(120));
+        Vec::new()
+    });
+    (crate::FontDb::with_font_dirs_and_lister(font_dirs, hold), HeldScan { _release: release })
+}
+
+/// Make [`FontDb::global`](crate::FontDb::global) a database whose installed fonts are those in
+/// `font_dirs`, with their first scan held until the [`HeldScan`] is dropped. `None` when the
+/// process has made the global database already: a test that needs it is the only one of its binary.
+pub fn hold_global_scan(font_dirs: Vec<std::path::PathBuf>) -> Option<HeldScan> {
+    let (db, held) = held_scan(font_dirs);
+    crate::FontDb::make_global(db).then_some(held)
 }
 
 /// The family of [`variable_font`].
@@ -2342,6 +2370,38 @@ pub fn limited_font(family: &str, postscript: &str, characters: &str) -> Option<
     remapped_source_sans(family, postscript, &mappings)
 }
 
+/// A Source Sans 3 face that maps each character of `characters`, and no other, to the hyphen's glyph.
+pub fn one_glyph_font(family: &str, postscript: &str, characters: &str) -> Option<Vec<u8>> {
+    let mappings: Vec<_> = characters.chars().map(|c| (c, '-')).collect();
+    remapped_source_sans(family, postscript, &mappings)
+}
+
+/// A limited Source Sans 3 face that also maps U+00AD to the space glyph.
+pub fn blank_soft_hyphen_font(family: &str, postscript: &str, characters: &str) -> Option<Vec<u8>> {
+    let mappings: Vec<_> = characters.chars().map(|c| (c, c)).chain([('\u{00AD}', ' ')]).collect();
+    remapped_source_sans(family, postscript, &mappings)
+}
+
+/// A limited face whose hyphen maps to a blank space glyph.
+pub fn blank_hyphen_font(family: &str, postscript: &str) -> Option<Vec<u8>> {
+    remapped_source_sans(family, postscript, &[('-', ' ')])
+}
+
+/// A face whose hyphen maps to a blank glyph with zero advance.
+pub fn empty_hyphen_font(family: &str, postscript: &str) -> Option<Vec<u8>> {
+    without_advance(blank_hyphen_font(family, postscript)?, '-')
+}
+
+/// The font `data` with an advance of zero for the glyph it maps `ch` to.
+pub fn without_advance(mut data: Vec<u8>, ch: char) -> Option<Vec<u8>> {
+    let font = skrifa::FontRef::new(&data).ok()?;
+    let gid = font.charmap().map(ch)?.to_u32() as usize;
+    let metric = gid.min(usize::from(font.hhea().ok()?.number_of_h_metrics()).checked_sub(1)?);
+    let table = font.table_directory.table_records().iter().find(|r| r.tag() == skrifa::Tag::new(b"hmtx"))?.offset() as usize;
+    data.get_mut(table + metric * 4..table + metric * 4 + 2)?.copy_from_slice(&0u16.to_be_bytes());
+    Some(data)
+}
+
 /// The family of [`large_cmap_font`].
 pub const LARGE_CMAP_FAMILY: &str = "Largecmap Sans";
 
@@ -2869,27 +2929,19 @@ pub fn family_style_version(family: &str, face: FamilyStyle<'_>, version: &str) 
 /// name `postscript`, whose family also has the Japanese name `local` (a Windows Japanese family
 /// record, name ID 1), as fonts made for Japanese have. `None` when it can't be built.
 pub fn localized_font(family: &str, local: &str, style: &str, postscript: &str) -> Option<Vec<u8>> {
-    const SOURCE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
     const ENGLISH: u16 = 0x0409;
     const JAPANESE: u16 = 0x0411;
-    let font = skrifa::FontRef::new(SOURCE).ok()?;
     let full = format!("{family} {style}");
-    let records = [(ENGLISH, 1, family), (ENGLISH, 2, style), (ENGLISH, 4, &full), (ENGLISH, 6, postscript), (JAPANESE, 1, local)];
-    let n = u16::try_from(records.len()).ok()?;
-    let (mut name, mut strings) = (Vec::new(), Vec::new());
-    for v in [0, n, 6 + 12 * n] {
-        name.extend_from_slice(&v.to_be_bytes());
-    }
-    for (language, id, s) in records {
-        let bytes: Vec<u8> = s.encode_utf16().flat_map(u16::to_be_bytes).collect();
-        for v in [3, 1, language, id, u16::try_from(bytes.len()).ok()?, u16::try_from(strings.len()).ok()?] {
-            name.extend_from_slice(&v.to_be_bytes());
-        }
-        strings.extend(bytes);
-    }
-    name.extend(strings);
+    multilingual_font(&[(ENGLISH, 1, family), (ENGLISH, 2, style), (ENGLISH, 4, &full), (ENGLISH, 6, postscript), (JAPANESE, 1, local)])
+}
+
+/// The bundled Source Sans 3 Regular with a `name` table of Windows records (language id, name id,
+/// string), for a font named in several languages. `None` when it can't be built.
+pub fn multilingual_font(records: &[(u16, u16, &str)]) -> Option<Vec<u8>> {
+    const SOURCE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
+    let font = skrifa::FontRef::new(SOURCE).ok()?;
     let mut builder = FontBuilder::new();
-    builder.add_raw(Tag::new(b"name"), name);
+    builder.add_raw(Tag::new(b"name"), crate::file_font::localized_name_table(records)?);
     for r in font.table_directory.table_records() {
         let tag = Tag::new(&r.tag().to_be_bytes());
         if !builder.contains(tag) {
@@ -3202,6 +3254,36 @@ pub fn colr_alpha_font(family: &str, alpha: f32) -> Option<Vec<u8>> {
     let mut colr = Colr::new(0, None, None, 0);
     let paint = Paint::glyph(Paint::solid(0, F2Dot14::from_f32(alpha)), GlyphId16::new(o));
     colr.base_glyph_list = Some(BaseGlyphList::new(1, vec![BaseGlyphPaint::new(GlyphId16::new(base), paint)])).into();
+    colr_font_with(family, &colr)
+}
+
+/// What the color art of [`clear_color_hyphen_font`]'s hyphen is.
+#[derive(Clone, Copy, Debug)]
+pub enum ClearArt {
+    /// The space's empty outline in red.
+    Empty,
+    /// The hyphen's outline in a transparent red.
+    Transparent,
+    /// The hyphen's outline in red, outside the glyph's clip box.
+    Clipped,
+}
+
+/// The bundled Source Sans 3 Regular as `family` with color art that draws nothing for `-`. The
+/// glyph keeps its outline. `None` when it can't be built.
+pub fn clear_color_hyphen_font(family: &str, art: ClearArt) -> Option<Vec<u8>> {
+    use write_fonts::tables::colr::{BaseGlyphList, BaseGlyphPaint, Clip, ClipBox, ClipList, Colr, Paint};
+    use write_fonts::types::{FWord, GlyphId16};
+    let [dash, space] = source_sans_gids(['-', ' '])?;
+    let dash = GlyphId16::new(dash);
+    let mut colr = Colr::new(0, None, None, 0);
+    let shape = if matches!(art, ClearArt::Empty) { GlyphId16::new(space) } else { dash };
+    let alpha = if matches!(art, ClearArt::Transparent) { 0.0 } else { 1.0 };
+    let paint = Paint::glyph(Paint::solid(0, F2Dot14::from_f32(alpha)), shape);
+    colr.base_glyph_list = Some(BaseGlyphList::new(1, vec![BaseGlyphPaint::new(dash, paint)])).into();
+    if matches!(art, ClearArt::Clipped) {
+        let clip = ClipBox::format_1(FWord::new(-900), FWord::new(-900), FWord::new(-800), FWord::new(-800));
+        colr.clip_list = Some(ClipList::new(1, 1, vec![Clip::new(dash, dash, clip)])).into();
+    }
     colr_font_with(family, &colr)
 }
 

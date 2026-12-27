@@ -284,6 +284,29 @@ fn the_painted_box_of_type_on_a_path_holds_the_strokes_of_its_inline_graphics() 
     assert!(painted.y0 <= top + 0.5, "{painted:?}, drawn up to {top}");
 }
 
+/// Dynamic Text enlarges type to fill its path, and the strokes of its inline graphics with it. The
+/// painted box holds them at the size they are drawn at, whether or not the type's layout is cached.
+#[test]
+fn the_painted_box_of_dynamic_text_holds_the_strokes_of_its_inline_graphics() {
+    let (mut s, _) = boxed(4.0, 4.0, 52.0, false);
+    let path = id_of(&exec(&mut s, "path.create", json!({"d": "M100 300 L500 300"})));
+    let id = id_of(&exec(&mut s, "text.createInPath", json!({"path": path.0, "mode": "onPath", "text": "a", "size": 12, "at": [100, 300]})));
+    exec(&mut s, "text.insertInline", json!({"id": id.0, "at": 0, "symbol": "Box"}));
+    exec(&mut s, "type.dynamicText", json!({"ids": [id.0], "on": true}));
+    let mut d = doc(&s);
+    let art = art_rect(&d, id);
+    assert!(art.height() > 24.0, "the type grew to more than twice its 12 pt: {art:?}");
+    // In type of 52 pt, the stroke reaches 50 pt from the center of the graphic.
+    let top = art.center().y - art.height() * 50.0 / 52.0;
+    let painted = |d: &Document| vectorcraft_render::painted_bounds(d, d.node(id).unwrap()).unwrap();
+    let cached = painted(&d);
+    assert!(cached.y0 <= top + 0.5, "{cached:?}, drawn up to {top}");
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("not text") };
+    t.cached_bounds = None;
+    let laid_out = painted(&d);
+    assert!(laid_out.y0 <= top + 0.5, "{laid_out:?}, drawn up to {top}");
+}
+
 /// In symbol art, a stroke of an inline graphic past the type's box takes clicks, as a character's
 /// stroke does.
 #[test]

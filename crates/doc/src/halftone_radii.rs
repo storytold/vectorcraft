@@ -35,21 +35,25 @@ impl Document {
         }
         self.version = FORMAT_VERSION;
         let k = self.raster_ppi() / 72.0;
-        self.each_effect(HALFTONE, &mut |e| rescale(e, k));
+        self.each_effect(HALFTONE, &mut |e| {
+            rescale(e, k);
+        });
     }
 
     /// For a file saved for an app before version 3 (every native file version before today's):
     /// each Color Halftone's Max Radius in pixels becomes the points that draw the same dots,
     /// within the 4 to 127 pt that app takes (a radius under 4 pt, from a fine screen at a high
     /// resolution, draws bigger dots there), and the document becomes version 2, so reopening the
-    /// file here converts them back.
-    pub fn halftone_radii_to_points(&mut self) {
-        if self.version < PIXEL_RADII_SINCE {
-            return;
+    /// file here converts them back. Returns `true` when any radius, a hidden effect's too, is
+    /// outside the 4 to 127 pt.
+    pub fn halftone_radii_to_points(&mut self) -> bool {
+        let mut limited = false;
+        if self.version >= PIXEL_RADII_SINCE {
+            self.version = PIXEL_RADII_SINCE - 1;
+            let k = 72.0 / self.raster_ppi();
+            self.each_effect(HALFTONE, &mut |e| limited |= rescale(e, k));
         }
-        self.version = PIXEL_RADII_SINCE - 1;
-        let k = 72.0 / self.raster_ppi();
-        self.each_effect(HALFTONE, &mut |e| rescale(e, k));
+        limited
     }
 
     /// `fix` each effect `id` in the art, symbols, patterns (and the one being edited as it was),
@@ -113,17 +117,20 @@ fn brushes(v: &mut Value, id: &str, fix: &mut dyn FnMut(&mut Effect)) {
 }
 
 /// `e`'s radius times `k` (pixels a point, or points a pixel), within the effect's range, when it
-/// is a Color Halftone. Its default is 8 in either unit.
-fn rescale(e: &mut Effect, k: f64) {
+/// is a Color Halftone. Its default is 8 in either unit. `true` when the range changes the scaled
+/// radius by more than rounding does (4 pt opened at 300 ppi is a hair off 4 pt again).
+fn rescale(e: &mut Effect, k: f64) -> bool {
     if e.id != HALFTONE {
-        return;
+        return false;
     }
     let pt = e.params.get(RADIUS).and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(OLD_DEFAULT);
     let px = pt.clamp(*RANGE.start(), *RANGE.end()) * k;
     if !e.params.is_object() {
         e.params = Value::Object(Default::default());
     }
-    e.params[RADIUS] = json!(px.clamp(*RANGE.start(), *RANGE.end()));
+    let kept = px.clamp(*RANGE.start(), *RANGE.end());
+    e.params[RADIUS] = json!(kept);
+    (kept - px).abs() > 1e-9
 }
 
 fn has_effect(a: &Appearance, id: &str) -> bool {
@@ -250,6 +257,42 @@ mod tests {
         assert_eq!(d, points, "already in points");
         d.migrate_halftone_radii();
         assert!((r(&d, 0) - 100.0).abs() < 1e-9, "{}", r(&d, 0));
+    }
+
+    /// A radius outside the 4 to 127 pt that an older app takes is reported, one that fits is not:
+    /// those that opened from such an app's file fit again whatever the resolution, rounding aside.
+    #[test]
+    fn radii_an_older_app_cannot_take_are_reported() {
+        let styled = |ppi: f64, radius: Option<f64>, visible: bool| {
+            let mut d = Document::new(100.0, 100.0);
+            d.raster_effects_ppi = ppi;
+            let mut style = d.graphic_styles.first().cloned().unwrap();
+            style.appearance.effects.push(Effect { visible, ..halftone(radius) });
+            d.graphic_styles.push(style);
+            d
+        };
+        for (ppi, px, limited) in [
+            (72.0, Some(4.0), false),
+            (72.0, Some(127.0), false),
+            (300.0, Some(100.0), false),
+            (300.0, Some(8.0), true), // 1.92 pt
+            (300.0, None, true),
+            (36.0, Some(100.0), true), // 200 pt
+        ] {
+            for visible in [true, false] {
+                let mut d = styled(ppi, px, visible);
+                assert_eq!(d.halftone_radii_to_points(), limited, "{px:?} px at {ppi} ppi, visible: {visible}");
+                assert!(!d.halftone_radii_to_points(), "{px:?} px at {ppi} ppi: already in points");
+            }
+        }
+        for ppi in [150.0, 220.0, 300.0, 350.0, 600.0] {
+            for pt in [4.0, 5.0, 7.0] {
+                let mut d = styled(ppi, Some(pt), true);
+                d.version = 1;
+                d.migrate_halftone_radii();
+                assert!(!d.halftone_radii_to_points(), "{pt} pt opened at {ppi} ppi");
+            }
+        }
     }
 
     /// Shaper face and edge edits paint with appearances of their own, and brush definitions keep

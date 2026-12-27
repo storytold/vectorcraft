@@ -3,3 +3,6 @@ paths:
     ignore:
       # actionlint 1.7.12, which packaging-lint.yml runs, does not have this workflow key yet.
       - 'unexpected key "cache-mode" for "workflow" section'
+  .github/workflows/reader-growth.yml:
+    ignore:
+      - 'unexpected key "cache-mode" for "workflow" section'

@@ -1,21 +1,33 @@
-use crate::import_scan::{ImageScope, Walked};
+use crate::import_scan::{Mark, Walked};
+use craft::pdf::syntax::object::Dict;
 use craft_image_codecs::ChannelLayout;
 use vectorcraft_doc::stroke_geometry::stretched::STROKED_FILL;
 
-use super::entry::{INTENT_KEY, INVISIBLE_TEXT_NOTE, MAX_NESTED, OUTLINED_TEXT_NOTE, UNSORTED, WHITE_KEY};
+use super::actual_text::Change;
+use super::entry::{ALPHA_KEY, INTENT_KEY, INVISIBLE_TEXT_NOTE, MAX_NESTED, OUTLINED_TEXT_NOTE, SOFT_MASK_KEY, UNSORTED, WHITE_KEY};
 use super::state::{
     Builder, Decoded, Frame, FrameKind, GlyphRun, blend, fill_rule, gray_png, line_width, mean_scale, opacity_in_range, resize_alpha, rgba_png,
     same_outline, samples_png, stroke_layer, stroke_outline,
 };
 use super::stretched::DrawnLine;
 use super::{
-    Affine, Appearance, AppearanceItem, Arc, BezPath, BlendMode, ClipPath, Device, FillLayer, FillRule, Glyph, GlyphDrawMode, Image, ImageBlob,
-    ImageData, Node, NodeKind, PathData, PathDrawMode, Pattern, Shape, SoftMask, clipped, extend_clip, is_rectangle, mesh_shading, tag_key,
+    Affine, Appearance, AppearanceItem, Arc, BezPath, BlendMode, ClipPath, Device, FillLayer, Glyph, GlyphDrawMode, Image, ImageBlob, ImageData,
+    MaskSpec, Node, NodeKind, PathData, PathDrawMode, Pattern, Shape, SoftMask, StrokeLayer, TextShow, background_paint, box_clip, extend_clip,
+    is_rectangle, mesh_shading, tag_key,
 };
 
 /// How far a side of a clip to a page box can be from the box, in points: a file can round the two
 /// differently.
-const BOX_ROUNDING: f64 = 1.0;
+pub(super) const BOX_ROUNDING: f64 = 1.0;
+
+/// How far inside the artboard a clip that covers it can end, in points.
+pub(super) const PAGE_ROUNDING: f64 = 0.01;
+
+/// Does `path`, one convex polygon, cover the artboard `page`? A `.ai` page's clip to one of its boxes
+/// is left out only when it does.
+pub(super) fn covers_page(path: &BezPath, page: craft_geom::Rect) -> bool {
+    page.area() > 0.0 && craft_geom::hit::polygon_covers_rect(path, page, PAGE_ROUNDING)
+}
 
 /// How far past the artboard a form's box bounds an `sh`, in points. A form with no extent of its
 /// own has a ±32767 box, which stays far larger than the artboard when the form is scaled down.
@@ -61,7 +73,67 @@ fn off_page_stroke_outline(page: craft_geom::Rect, path: &BezPath, transform: Af
     (!off_page(outline.bounding_box())).then_some(outline)
 }
 
+/// Adds the stroke `st` along `path` to `fill`, the object filled with that path. The two are objects
+/// drawn one after the other in the file, each with the blend mode that `fill` has, so (`rows`) the fill
+/// and the stroke take it, and the stroke blends with the fill ([`Builder::blends_rows`]). Else the stroke
+/// replaces the fill, and the object keeps the blend mode.
+fn stroke_filled(fill: &mut Node, path: PathData, mut st: StrokeLayer, rows: bool) {
+    // The stroke's outline: closing it changes the stroke, not the fill.
+    if let Some(p) = fill.path_data_mut() {
+        *p = path;
+    }
+    if rows {
+        st.blend = std::mem::replace(&mut fill.blend, BlendMode::Normal);
+        if let Some(f) = fill.appearance.fill_mut() {
+            f.blend = st.blend;
+        }
+    }
+    fill.appearance.items.push(AppearanceItem::Stroke(st));
+}
+
+/// The opacity (`ca` or `CA`) that the file gives `paint`.
+fn written_opacity(paint: &craft::pdf::interpret::Paint<'_>) -> f32 {
+    match paint {
+        craft::pdf::interpret::Paint::Color(c) => c.opacity(),
+        craft::pdf::interpret::Paint::Pattern(p) => match p.as_ref() {
+            Pattern::Shading(s) => s.opacity,
+            Pattern::Tiling(t) => t.opacity,
+        },
+    }
+}
+
+/// Can `st`, which replaces the fill of `fill` where they overlap, be a stroke of that object? In one
+/// object the fill shows through a see-through stroke. The object takes the shared opacity if the two
+/// values match within `1e-6`, as they are read or as the file gives them (`written`: the fill's and the
+/// stroke's, [`written_opacity`]): a color's is read in 8 bits, and that of a pattern or a shading as it is
+/// written. Zero matches only zero. An opaque stroke hides the fill, but over other art of a knockout group
+/// (`inside`) the opacity of the fill alone would lessen what the object replaces. The reader does not report
+/// `/AIS`, which makes the opacities part of the shape.
+fn takes_replacing_stroke(fill: &mut Node, st: &mut StrokeLayer, written: (f32, f32), inside: bool) -> bool {
+    let Some(f) = fill.appearance.fill_mut() else { return false };
+    let same = |a: f32, b: f32| (a - b).abs() <= 1e-6;
+    let same_opacity =
+        if f.opacity == 0.0 || st.opacity == 0.0 { f.opacity == st.opacity } else { same(f.opacity, st.opacity) || same(written.0, written.1) };
+    if !same_opacity {
+        return same(st.opacity, 1.0) && !inside;
+    }
+    let opacity = f.opacity;
+    (f.opacity, st.opacity) = (1.0, 1.0);
+    fill.opacity *= opacity;
+    true
+}
+
 impl Builder<'_> {
+    /// The part on the page of a stroke whose weight is uneven and whose path (`bp` in document space)
+    /// is outside the page.
+    fn uneven_off_page_stroke(&self, path: &BezPath, bp: &BezPath, transform: Affine, draw_mode: &PathDrawMode) -> Option<BezPath> {
+        let PathDrawMode::Stroke(props) = draw_mode else { return None };
+        if !self.has_uneven_weight(bp, transform, props) {
+            return None;
+        }
+        off_page_stroke_outline(self.page, path, transform, props)
+    }
+
     /// Does `sh` fill `area` with the shading drawn now, which the page's walk counts as `drawn`?
     /// In a nested reading, which the walk doesn't follow, that isn't known: taken as so.
     fn fills_by_sh(&self, area: craft_geom::Rect, drawn: Option<Walked>) -> bool {
@@ -72,30 +144,137 @@ impl Builder<'_> {
         !self.scan.shadings.is_empty() && [self.view, self.clipped_view()].iter().any(|fill| same_rect(area, *fill, 0.1))
     }
 
-    /// The object just filled with the path `bp` itself, unstroked and under the same mask and blend
-    /// mode, which a stroke along `bp` belongs to. The fill is forgotten.
-    fn take_filled(&mut self, bp: &BezPath) -> Option<&mut Node> {
-        let (id, outline) = self.last_fill.take()?;
+    /// The interpreter reaches `mark`, which the page's walk noted with the group its art belongs to.
+    /// The walk also notes the forms and images that the interpreter can't read, so those are passed
+    /// over.
+    fn begin_marked(&mut self, mark: Mark) {
+        let unread = |(noted, _): &&(Mark, Option<usize>)| matches!(noted, Mark::XObject(_)) && *noted != mark;
+        self.tag_at += self.scan.tags.get(self.tag_at..).map_or(0, |rest| rest.iter().take_while(unread).count());
+        let at = self.tag_at;
+        self.tag_at += 1;
+        let group = match self.scan.tags.get(at) {
+            Some((noted, g)) if self.aligned && *noted == mark => *g,
+            _ => {
+                if self.route && self.aligned {
+                    self.aligned = false;
+                    let went = if self.unsure { "a hidden, non-printing layer of its page" } else { "its page's layer" };
+                    self.warn(&format!("some art couldn't be told apart by layer and went to {went}"));
+                }
+                self.unsure.then_some(UNSORTED)
+            }
+        }
+        .filter(|_| self.route);
+        // Only a layer's marked content ends the runs gathered so far: other tags (a span with its
+        // actual text, an artifact) leave a line of type whole.
+        if group.is_some() {
+            self.flush();
+        }
+        self.claim_frame(group);
+        let current = group.or_else(|| self.current_group());
+        self.marked.push((group, current));
+    }
+
+    /// The object just filled with the path `bp` itself, unstroked, in the same optional content group and
+    /// under the same mask and blend mode, which a stroke along `bp` belongs to, and the opacity that
+    /// the file fills it with. The fill is forgotten.
+    fn take_filled(&mut self, bp: &BezPath) -> Option<(&mut Node, f32)> {
+        let current = self.current_group();
+        let (id, outline, _, written) = self.last_fill.take().filter(|(_, _, group, _)| *group == current)?;
         let blend = self.blend;
         let last = match self.mask {
-            Some(_) => self.masked.last_mut(),
+            Some(_) => self.masked.art.last_mut(),
             None => self.stack.last_mut().and_then(|f| f.children.last_mut()),
         }?;
-        // Opacity or a mask of its own came from a transparency group the fill was drawn in and the
-        // stroke wasn't.
+        // Opacity, isolation or a mask of its own came from a transparency group the fill was drawn in
+        // and the stroke wasn't.
         let same = last.id == id
             && last.blend == blend
+            && !last.isolate
             && last.opacity == 1.0
             && last.extras().mask.is_none()
             && last.appearance.stroke().is_none()
             && same_outline(&outline, bp);
-        same.then(move || Arc::make_mut(last))
+        same.then(move || (Arc::make_mut(last), written))
     }
 
     /// The area the clips open now, the boxes of forms among them, leave of what the interpreter
     /// draws.
     fn clipped_view(&self) -> craft_geom::Rect {
         self.clips.last().map_or(self.view, |(area, _)| *area)
+    }
+
+    /// The innermost clip ends.
+    fn close_clip(&mut self) {
+        let to_box = self.clips.pop().is_some_and(|(_, to_box)| to_box);
+        // Text waiting since the inner clip of a pair ended is art of the outer one, which then holds
+        // no unpainted path.
+        if !to_box || self.clip_pair.ended_empty() {
+            self.flush();
+        }
+        if !to_box && matches!(self.stack.last(), Some(Frame { kind: FrameKind::Repeated(_), .. })) {
+            // The inner clip of a pair: the outer one closes next.
+            self.pop_frame();
+            return;
+        }
+        let unpainted = self.clip_pair.closes(self.frame_len());
+        if !to_box {
+            self.pop_frame();
+        }
+        if let Some((path, rule)) = unpainted {
+            let path = PathData::from_bezpath(&path);
+            let id = self.id();
+            self.push_node(Node::new(id, NodeKind::Path { path, rule, live: None, clipping: false, guide: false }));
+        }
+    }
+
+    /// Make `change`, which waited with the glyphs of a span drawn before it, now that they are placed.
+    pub(super) fn change(&mut self, change: Change) {
+        match change {
+            Change::Blend(blend) => self.use_blend(blend),
+            Change::Mask(mask) => self.use_mask(mask),
+            Change::Clip { clip, .. } => self.push_clip_path(&clip),
+            Change::EndClip => self.pop_clip_path(),
+            Change::Group { opacity, mask, blend } => self.open_group(opacity, mask, blend),
+            Change::EndGroup => self.pop_transparency_group(),
+            Change::Ask => self.open_groups.ask(),
+            Change::Knockout => self.set_knockout(),
+            Change::Isolated => self.set_isolated(),
+        }
+    }
+
+    /// What is drawn next has blend mode `blend`.
+    fn use_blend(&mut self, blend: BlendMode) {
+        self.flush_text();
+        self.blend = blend;
+    }
+
+    /// What is drawn next goes through the soft mask `mask`, or none.
+    fn use_mask(&mut self, mask: Option<Arc<MaskSpec>>) {
+        self.flush();
+        self.mask = mask;
+    }
+
+    /// A transparency group begins, drawn with `opacity` and `blend` through `mask`.
+    fn open_group(&mut self, opacity: f32, mask: Option<Arc<MaskSpec>>, blend: BlendMode) {
+        self.flush();
+        self.open_groups.push();
+        let (constant, masked) = match mask.as_deref() {
+            Some(MaskSpec::Opacity(a)) => (*a, false),
+            mask => (1.0, mask.is_some()),
+        };
+        if masked || blend != BlendMode::Normal || opacity * constant < 0.999 {
+            self.open_groups.set_whole();
+        }
+        self.stack.push(Frame::new(FrameKind::Group { opacity, blend, mask, isolate: false, knockout: false }));
+        // Blend mode applies to the group as a whole, not to its children.
+        self.blend = BlendMode::Normal;
+    }
+
+    /// Does a clip to `path` contain the whole page? Only a polygon that really covers it counts: a
+    /// diamond touching the page edges has the page as its bounding box but cuts its corners away
+    /// (#1542).
+    fn covers_page(&self, path: &BezPath) -> bool {
+        path.elements().len() <= 6 && covers_page(path, self.page)
     }
 
     /// `sh` fills the area the clips leave of what the interpreter draws. On a `.ai` page that is
@@ -137,6 +316,84 @@ impl Builder<'_> {
         (area != b).then(|| area.to_path(0.1))
     }
 
+    /// The box of the shading `sp` as a clip path, where it cuts what `draw_mode` paints with it along
+    /// `path`, which is `bp` in document space.
+    fn shading_box(
+        &self,
+        sp: &craft::pdf::interpret::pattern::ShadingPattern,
+        path: &BezPath,
+        bp: &BezPath,
+        transform: Affine,
+        draw_mode: &PathDrawMode,
+    ) -> Option<BezPath> {
+        sp.shading.clip_path.as_ref()?;
+        let outline = match draw_mode {
+            PathDrawMode::Fill(_) => None,
+            // It can open at its average width, in places wider than the file draws it.
+            PathDrawMode::Stroke(p) if self.has_uneven_weight(bp, transform, p) => return sp.shading.clip_path.clone(),
+            PathDrawMode::Stroke(p) => stroke_outline(path, transform, p, true),
+        };
+        box_clip(sp, outline.as_ref().unwrap_or(bp).bounding_box())
+    }
+
+    /// The area an `sh` fills isn't a shape of the file's: it stops at the shading's box instead of being
+    /// clipped to it. The part of the area `bp` in `boxed`, which is taken; empty when they don't meet.
+    /// `None` for other art, whose box stays.
+    fn area_in_box(
+        &self,
+        sp: &craft::pdf::interpret::pattern::ShadingPattern,
+        boxed: &mut Option<BezPath>,
+        bp: &BezPath,
+        draw_mode: &PathDrawMode,
+        drawn: Option<Walked>,
+    ) -> Option<BezPath> {
+        let clip = boxed.take_if(|clip| {
+            matches!(draw_mode, PathDrawMode::Fill(_))
+                && sp.shading.background.is_none()
+                && is_rectangle(clip)
+                && is_rectangle(bp)
+                && self.fills_by_sh(bp.bounding_box(), drawn)
+        })?;
+        let area = bp.bounding_box().intersect(clip.bounding_box());
+        Some(if area.area() > 0.0 { area.to_path(0.1) } else { BezPath::new() })
+    }
+
+    /// The paint of the background of `sp`, which `draw_mode` paints with at `drawn` in the page's walk.
+    /// Only for one that shows: its inks then count as used in the document.
+    fn shading_background(
+        &mut self,
+        sp: &craft::pdf::interpret::pattern::ShadingPattern,
+        draw_mode: &PathDrawMode,
+        drawn: Option<Walked>,
+    ) -> Option<super::Paint> {
+        let inks = drawn.and_then(|w| self.scan.ink(w, matches!(draw_mode, PathDrawMode::Stroke(_)), true));
+        background_paint(sp, &mut self.colors, inks)
+    }
+
+    /// Add the `meshes` of a mesh shading that fill `region`, the area `draw_mode` paints, over its
+    /// `background` and in its box `boxed` ([`Self::push_shaded`]).
+    fn push_meshes(
+        &mut self,
+        meshes: Vec<vectorcraft_doc::live::GradientMesh>,
+        region: &BezPath,
+        draw_mode: &PathDrawMode,
+        opacity: f32,
+        boxed: Option<&BezPath>,
+        background: Option<FillLayer>,
+    ) {
+        let under = background.map(|fill| {
+            let look = Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() };
+            let mut n = Node::path(self.id(), PathData::from_bezpath(region), look);
+            if let (NodeKind::Path { rule: r, .. }, PathDrawMode::Fill(rule)) = (&mut n.kind, draw_mode) {
+                *r = fill_rule(*rule);
+            }
+            (n, opacity)
+        });
+        let opacity = if under.is_some() { 1.0 } else { opacity };
+        let art = self.mesh_art(meshes, region, opacity, matches!(draw_mode, PathDrawMode::Stroke(_)));
+        self.push_shaded(art, None, boxed, under);
+    }
+
     fn warn_nested_raster(&mut self, raster: &craft::pdf::interpret::RasterImage<'_>, key: u128) {
         if let Some(warning) = self.scan.nested_image_warning(self.image_scope, key) {
             self.warn(warning);
@@ -147,32 +404,121 @@ impl Builder<'_> {
             }
         }
     }
+
+    /// Does the image `st`, drawn now, keep the soft mask it has as an opacity mask, whatever its color
+    /// space? In a knockout group it does: a soft mask can be an opacity (ISO 32000-1, 11.6.4.3), which does
+    /// not lessen what the image knocks out, and an alpha in its pixels does. One that is a shape stays apart
+    /// too, at its own resolution ([`Self::placed_image_mask`]).
+    fn keeps_soft_mask_apart(&self, st: &craft::pdf::syntax::object::Stream<'_>) -> bool {
+        self.open_groups.in_knockout() && crate::import_image::has_mask(st) && !crate::import_image::has_explicit_mask(st)
+    }
+
+    /// Draws the image `r` from its decoded samples: RGB, or RGBA when the image has an alpha channel or is
+    /// drawn white. A DeviceGray image keeps one gray channel (with its alpha), so it stays a grayscale
+    /// image: the interpreter gives 8-bit samples with the default or inverted Decode array as gray, and
+    /// other depths and Decode arrays as RGB, kept as RGB when a transfer function tints the grays. With
+    /// `apart` the alpha is an opacity mask and not in the samples ([`Self::keeps_soft_mask_apart`]). `key`
+    /// is the image's cache key, and `varies` says that the samples differ between drawings with that key.
+    fn draw_decoded(&mut self, r: &craft::pdf::interpret::RasterImage<'_>, key: u128, varies: bool, apart: bool, transform: Affine) {
+        let white = self.white_images;
+        let gray_space = !white && crate::import_image::device_gray(r.stream());
+        let mut decoded: Option<(Decoded, ChannelLayout)> = None;
+        let mut soft_mask = None;
+        r.with_rgba(
+            |img, mut alpha| {
+                if apart {
+                    soft_mask = alpha.take();
+                }
+                let (w, h, sf) = (img.width(), img.height(), img.scale_factors());
+                let (data, gray) = match img {
+                    ImageData::Luma(d) => (d.data, true),
+                    ImageData::Rgb(d) => match gray_space.then(|| crate::import_image::neutral_levels(&d.data)).flatten() {
+                        Some(levels) => (levels, true),
+                        None => (d.data, false),
+                    },
+                };
+                let px = match alpha {
+                    _ if white => {
+                        let a = alpha.map(|a| resize_alpha(&a, w, h)).unwrap_or_else(|| vec![255; (w * h) as usize]);
+                        (a.into_iter().flat_map(|a| [255, 255, 255, a]).collect(), ChannelLayout::Rgba)
+                    }
+                    // An opaque image's samples are encoded as they are.
+                    None => (data, if gray { ChannelLayout::Gray } else { ChannelLayout::Rgb }),
+                    Some(a) => {
+                        let a = resize_alpha(&a, w, h);
+                        if gray {
+                            (data.iter().zip(a).flat_map(|(g, a)| [*g, a]).collect(), ChannelLayout::GrayA)
+                        } else {
+                            (data.as_chunks::<3>().0.iter().zip(a).flat_map(|(c, a)| [c[0], c[1], c[2], a]).collect(), ChannelLayout::Rgba)
+                        }
+                    }
+                };
+                decoded = Some(((px.0, w, h, sf), px.1));
+            },
+            None,
+        );
+        let Some(((px, w, h, sf), layout)) = decoded else {
+            self.warn("an image could not be decoded and was skipped");
+            return;
+        };
+        let key = if varies {
+            let soft_mask = soft_mask.as_ref().map(|a| (&a.data, a.width, a.height));
+            crate::import_scan::hash128(&(key, &px, soft_mask, w, h, sf.0.to_bits(), sf.1.to_bits(), layout))
+        } else {
+            key
+        };
+        let mut mask = None;
+        if apart {
+            if self.keep_alpha(key ^ ALPHA_KEY, soft_mask).is_err() {
+                return;
+            }
+            mask = self.placed_image_mask(key ^ ALPHA_KEY, r, transform);
+        }
+        self.raster_scales.insert(key, sf);
+        let xf = transform * Affine::scale_non_uniform(sf.0 as f64, sf.1 as f64);
+        let make = || samples_png(px, w, h, layout).map(|png| (ImageBlob::new("image/png", png), w, h));
+        self.add_image_masked(key, make, xf, mask, None, false);
+    }
 }
 
 impl<'a> Device<'a> for Builder<'_> {
     fn set_soft_mask(&mut self, mask: Option<SoftMask<'a>>) {
         let spec = mask.map(|m| self.soft_mask(&m));
-        let same = match (&spec, &self.mask) {
+        let same = match (&spec, self.next_mask()) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (None, None) => true,
             _ => false,
         };
-        if !same {
-            self.flush();
-            self.mask = spec;
+        if !same && !self.waits(0, || Change::Mask(spec.clone())) {
+            self.use_mask(spec);
         }
     }
 
     fn set_blend_mode(&mut self, blend_mode: craft::pdf::interpret::BlendMode) {
         let b = blend(blend_mode);
-        if b != self.blend {
-            self.flush_text();
-            self.blend = b;
+        if b != self.next_blend() && !self.waits(0, || Change::Blend(b)) {
+            self.use_blend(b);
         }
     }
 
     fn set_overprint(&mut self, fill: bool, _stroke: bool, mode: u8) {
         self.fill_overprint = (fill, mode);
+    }
+
+    fn begin_text_object(&mut self) {
+        self.shown.next_object();
+    }
+
+    fn end_text_object(&mut self) {
+        self.shown.next_object();
+    }
+
+    fn begin_text_show(&mut self, show: TextShow) {
+        self.shown.begin(show);
+    }
+
+    fn end_text_show(&mut self) {
+        self.shown.open.pop();
     }
 
     fn draw_path(&mut self, path: &BezPath, transform: Affine, paint: &craft::pdf::interpret::Paint<'a>, draw_mode: &PathDrawMode) {
@@ -184,13 +530,9 @@ impl<'a> Device<'a> for Builder<'_> {
         // Check the actual stroke before trying to join it to a preceding text fill. That
         // optimization keeps an average-width editable stroke, which may lose the visible part
         // of a nonuniform stroke whose path is outside the artboard.
-        let visible_off_page = match draw_mode {
-            PathDrawMode::Stroke(props) if self.has_uneven_weight(&bp, transform, props) => {
-                off_page_stroke_outline(self.page, path, transform, props)
-            }
-            _ => None,
-        };
+        let visible_off_page = self.uneven_off_page_stroke(path, &bp, transform, draw_mode);
         if visible_off_page.is_none() && self.hold_glyph_stroke(path, transform, paint, draw_mode, walked) {
+            self.actual.end_pass();
             return;
         }
         self.flush_text();
@@ -211,6 +553,14 @@ impl<'a> Device<'a> for Builder<'_> {
         {
             bp = area;
         }
+        // The shading's box clips it, and its background too.
+        let mut boxed = shading.and_then(|sp| self.shading_box(sp, path, &bp, transform, draw_mode));
+        if let Some(area) = shading.and_then(|sp| self.area_in_box(sp, &mut boxed, &bp, draw_mode, walked)) {
+            if area.elements().is_empty() {
+                return;
+            }
+            bp = area;
+        }
         // Patch and triangle meshes are gradient meshes; a stroke's, clipped to the stroke's outline
         // (as Illustrator writes a freeform gradient on a stroke).
         if let Some(sp) = shading {
@@ -219,19 +569,36 @@ impl<'a> Device<'a> for Builder<'_> {
                 PathDrawMode::Fill(_) => None,
             };
             if let Some(meshes) = mesh_shading(sp, &mut self.colors, walked.and_then(|w| self.scan.ink(w, stroke.is_some(), true))) {
-                match stroke {
-                    None => return self.draw_meshes(meshes, &bp, opacity_in_range(sp.opacity), false),
-                    Some(p) => {
-                        if let Some(outline) = stroke_outline(path, transform, p, true) {
-                            return self.draw_meshes(meshes, &outline, opacity_in_range(sp.opacity), true);
-                        }
-                    }
+                let region = match stroke {
+                    None => Some(bp.clone()),
+                    Some(p) => stroke_outline(path, transform, p, true),
+                };
+                if let Some(region) = region {
+                    let background = self.shading_background(sp, draw_mode, walked).map(|paint| {
+                        let mut fill = FillLayer::new(paint);
+                        fill.overprint = overprint;
+                        fill
+                    });
+                    return self.push_meshes(meshes, &region, draw_mode, opacity_in_range(sp.opacity), boxed.as_ref(), background);
                 }
             }
         }
         let pd = PathData::from_bezpath(&bp);
         let stroke = matches!(draw_mode, PathDrawMode::Stroke(_));
-        let (paint, opacity) = self.paint(paint, stroke, walked);
+        let tiled = matches!(paint, craft::pdf::interpret::Paint::Pattern(p) if matches!(p.as_ref(), Pattern::Tiling(_)));
+        let written = written_opacity(paint);
+        let (paint, opacity, cell_blend) = self.path_paint(paint, stroke, walked);
+        // A stroke in a see-through or blending tiling pattern blends with the fill of its path or replaces
+        // it, so the two stay apart. A cell that only shows what is below it does so on the fill of one
+        // object too, but in a knockout group it replaces the fill. A soft mask applies to the two one after
+        // the other.
+        let in_knockout = self.open_groups.draws_elements();
+        let shows = |cell: &String| self.cell_blends.contains_key(cell) || (in_knockout && !self.opaque_cells.contains(cell));
+        let tiled_apart = tiled
+            && (opacity < 0.999 || cell_blend != BlendMode::Normal || matches!(&paint, super::Paint::Pattern { pattern, .. } if shows(pattern)));
+        let masked_apart = !tiled_apart && self.masks_stroke_apart();
+        let apart = tiled_apart || masked_apart;
+        let rows = self.blends_rows();
         // How large the stroke is, or the area it paints instead.
         let mean = mean_scale(transform);
         let (scales, mut outline) = match draw_mode {
@@ -243,7 +610,8 @@ impl<'a> Device<'a> for Builder<'_> {
                     if self.follows_glyph(&bp) {
                         let mut st = stroke_layer(paint, opacity, p, (mean, mean), self.strokes_in_range);
                         st.overprint = overprint;
-                        let n = self.unpainted_line(bp, st);
+                        let mut n = self.unpainted_line(bp, st);
+                        n.blend = cell_blend;
                         self.push_node(n);
                     }
                     return;
@@ -260,19 +628,24 @@ impl<'a> Device<'a> for Builder<'_> {
             }
             (PathDrawMode::Fill(_), None) => bp.bounding_box(),
         };
-        let band = shading.and_then(|sp| extend_clip(sp, area));
+        let band = shading.and_then(|sp| extend_clip(sp, area, true));
         // Preserve a visible strip even if the average-width editable stroke would miss it.
         let strip = visible_off_page.is_some();
         if band.is_none() && outline.is_none() {
             outline = visible_off_page;
         }
-        let wrap = |b: &mut Self, n: Node| match &band {
-            Some(band) => {
-                let clip = b.clip_node(band, FillRule::EvenOdd);
-                let id = b.id();
-                clipped(clip, n, id)
-            }
-            None => n,
+        // A gradient that covers all of the area hides its background.
+        let background = shading.filter(|_| band.is_some()).and_then(|sp| self.shading_background(sp, draw_mode, walked));
+        let (opacity, both) = if background.is_some() { (1.0, opacity) } else { (opacity, 1.0) };
+        // The same shape painted with the background.
+        let under = |b: &mut Self, n: &Node| {
+            background.map(|paint| {
+                let mut under = Node { id: b.id(), ..n.clone() };
+                if let Some(item) = under.appearance.items.first_mut() {
+                    *item.paint_mut() = paint;
+                }
+                (under, both)
+            })
         };
         match draw_mode {
             PathDrawMode::Fill(rule) => {
@@ -282,52 +655,67 @@ impl<'a> Device<'a> for Builder<'_> {
                 if let NodeKind::Path { rule: r, .. } = &mut n.kind {
                     *r = fill_rule(*rule);
                 }
-                self.last_fill = Some((n.id, bp));
-                let n = wrap(self, n);
-                self.push_node(n);
+                n.blend = cell_blend;
+                self.last_fill = (cell_blend == BlendMode::Normal).then(|| (n.id, bp, self.current_group(), written));
+                let under = under(self, &n);
+                self.push_shaded(Some(n), band.as_ref(), boxed.as_ref(), under);
             }
             PathDrawMode::Stroke(props) => {
                 let mut st = stroke_layer(paint, opacity, props, scales, self.strokes_in_range);
                 st.overprint = overprint;
+                let inside = self.open_groups.draws_elements_inside();
                 // The fill just drawn that this strokes the outline of.
-                let filled = self.take_filled(&bp).filter(|_| band.is_none());
+                let filled = self.take_filled(&bp).filter(|_| band.is_none() && boxed.is_none());
                 if let Some(outline) = outline {
-                    if let Some(fill) = filled {
+                    if let Some((fill, _)) = filled {
                         fill.name = Some(STROKED_FILL.into());
                     }
                     // The type's stroke of the mean weight would not reach the page as the strip does.
                     let along = (!strip).then_some(bp);
-                    let n = self.line_outline(&outline, along, st);
-                    let n = wrap(self, n);
-                    self.push_node(n);
+                    let mut n = self.line_outline(&outline, along, st);
+                    n.blend = cell_blend;
+                    let under = under(self, &n);
+                    self.push_shaded(Some(n), band.as_ref(), boxed.as_ref(), under);
                     return;
                 }
                 // Fill-then-stroke of the same path (the `B` operator, or a fill and then a stroke
-                // of the same outline) becomes one object: a path with a fill and a live stroke.
-                if let Some(last) = filled {
-                    // The stroke's outline: closing it changes the stroke, not the fill.
-                    if let Some(p) = last.path_data_mut() {
-                        *p = pd;
-                    }
-                    last.appearance.items.push(AppearanceItem::Stroke(st));
+                // of the same outline) becomes one object: a path with a fill and a live stroke. In a
+                // knockout group, which `B` is (ISO 32000-1, 11.7.4.4), the stroke replaces the fill, and
+                // one that cannot in one object stays an object of its own.
+                let on_fill = filled.is_some();
+                if let Some((last, fill_written)) = filled.filter(|_| !apart)
+                    && (!in_knockout || takes_replacing_stroke(last, &mut st, (fill_written, written), inside))
+                {
+                    stroke_filled(last, pd, st, rows);
+                    self.warn_shared_mask();
                     return;
                 }
-                let n = Node::path(self.id(), pd, Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() });
-                let n = wrap(self, n);
-                self.push_node(n);
+                if on_fill && masked_apart {
+                    self.count_split_stroke();
+                }
+                let mut n = Node::path(self.id(), pd, Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() });
+                n.blend = cell_blend;
+                let under = under(self, &n);
+                self.push_shaded(Some(n), band.as_ref(), boxed.as_ref(), under);
             }
         }
     }
 
     fn push_clip_path(&mut self, clip_path: &ClipPath) {
         let path = &clip_path.path;
-        // Clips that contain the whole page do nothing visible; don't create groups for them. Only
-        // a polygon that really covers it counts: a diamond touching the page edges has the page
-        // as its bounding box but cuts its corners away (#1542). In a `.ai`, whose art past the
-        // artboard opens, only a clip to a box of the page does nothing: another one is kept
-        // where it cuts art (#14127).
-        let covers = path.elements().len() <= 6 && self.page.area() > 0.0 && craft_geom::hit::polygon_covers_rect(path, self.page, 0.01);
+        // Clips that contain the whole page do nothing visible; don't create groups for them. In a
+        // `.ai`, whose art past the artboard opens, only a clip to a box of the page does nothing:
+        // another one is kept where it cuts art (#14127).
+        let covers = self.covers_page(path);
         let to_box = covers && is_rectangle(path) && self.page_boxes.iter().any(|b| same_rect(*b, path.bounding_box(), BOX_ROUNDING));
+        if self.waits(std::mem::size_of_val(path.elements()), || Change::Clip { clip: clip_path.clone(), to_box }) {
+            return;
+        }
+        if self.open_groups.begins_layerless() {
+            let clips = self.clips.len();
+            self.open_groups.layerless.push(clips);
+            self.push_transparency_group(1.0, None, craft::pdf::interpret::BlendMode::Normal);
+        }
         let area = self.clipped_view().intersect(path.bounding_box());
         let around = self.frame_len();
         let rule = fill_rule(clip_path.fill);
@@ -347,7 +735,7 @@ impl<'a> Device<'a> for Builder<'_> {
         }
         self.flush();
         let kind = if !covers {
-            FrameKind::Clip(Box::new(self.clip_node(path, rule)))
+            FrameKind::Clip(Box::new(self.clip_node(path, rule)), self.current_group())
         } else if self.page_boxes.is_empty() {
             FrameKind::Skip
         } else {
@@ -358,12 +746,14 @@ impl<'a> Device<'a> for Builder<'_> {
     }
 
     fn push_transparency_group(&mut self, opacity: f32, mask: Option<SoftMask<'a>>, blend_mode: craft::pdf::interpret::BlendMode) {
-        self.flush();
+        if self.actual.waiting_len() == 0 {
+            self.flush();
+        }
         let mask = mask.map(|m| self.soft_mask(&m));
-        let opacity = opacity_in_range(opacity);
-        self.stack.push(Frame::new(FrameKind::Group { opacity, blend: blend(blend_mode), mask, isolate: false, knockout: false }));
-        // Blend mode applies to the group as a whole, not to its children.
-        self.blend = BlendMode::Normal;
+        let (opacity, blend) = (opacity_in_range(opacity), blend(blend_mode));
+        if !self.waits(0, || Change::Group { opacity, mask: mask.clone(), blend }) {
+            self.open_group(opacity, mask, blend);
+        }
     }
 
     fn draw_glyph(
@@ -384,7 +774,7 @@ impl<'a> Device<'a> for Builder<'_> {
             GlyphDrawMode::Invisible => {
                 let typed = match glyph {
                     Glyph::Outline(o) => self.type_glyph(o, transform * glyph_transform, transform, None, None, false),
-                    Glyph::Type3(t3) => self.type_type3_glyph(t3, transform * glyph_transform, transform, None, None, false),
+                    Glyph::Type3(t3) => self.type_type3_glyph(t3, [transform, glyph_transform], None, None, false),
                 };
                 if !typed {
                     self.warn(INVISIBLE_TEXT_NOTE);
@@ -406,7 +796,7 @@ impl<'a> Device<'a> for Builder<'_> {
                 let mut path = o.outline();
                 path.apply_affine(transform * glyph_transform);
                 let (paint, opacity) = self.paint(paint, stroke.is_some(), self.walked(true));
-                self.outline_glyph(GlyphRun { path, paint, opacity, stroke, ctm: transform, overprint, text: self.glyph_text(opacity) });
+                self.outline_glyph(GlyphRun { path, paint, opacity, stroke, ctm: transform, overprint, text: self.glyph_text() });
                 self.warn(OUTLINED_TEXT_NOTE);
             }
             Glyph::Type3(t3) => {
@@ -415,16 +805,12 @@ impl<'a> Device<'a> for Builder<'_> {
                 }
                 let overprint = self.glyph_overprint(stroke.is_some());
                 // Draw the glyph's artwork below when empty ActualText suppresses live text.
-                if self.type_type3_glyph(t3, transform * glyph_transform, transform, Some(paint), stroke.as_ref(), overprint) {
+                let transforms = [transform, glyph_transform];
+                if self.type_type3_glyph(t3, transforms, Some(paint), stroke.as_ref(), overprint) {
                     return;
                 }
                 self.flush_text();
-                let cache_key = craft::pdf::interpret::CacheKey::cache_key(t3.as_ref());
-                let scope = Some(ImageScope::Type3(cache_key));
-                let art = self.nested(self.page, self.blend, scope, |b| {
-                    t3.interpret(b, transform, glyph_transform, paint);
-                });
-                if let Some(nodes) = art {
+                if let Some(nodes) = self.type3_art(t3, transforms, paint) {
                     self.push_type3_nodes(nodes);
                 }
             }
@@ -482,13 +868,17 @@ impl<'a> Device<'a> for Builder<'_> {
                 if !white && self.objects_left > 0 && self.draw_mixed_raster(key, &r, transform, cs) {
                     return;
                 }
+                // Its decoded pixels, without a soft mask that is kept apart, have a key of their own.
+                let apart = self.keeps_soft_mask_apart(st);
+                let raster_key = key ^ if apart { SOFT_MASK_KEY } else { 0 };
                 // Drawn before: the image is there already, so its pixels aren't converted again.
                 if !transfer
                     && !ambiguous
-                    && let Some(sf) = self.raster_scales.get(&key).copied().filter(|_| self.image_keys.contains_key(&key))
+                    && let Some(sf) = self.raster_scales.get(&raster_key).copied().filter(|_| self.image_keys.contains_key(&raster_key))
                 {
+                    let mask = if apart { self.placed_image_mask(raster_key ^ ALPHA_KEY, &r, transform) } else { None };
                     let xf = transform * Affine::scale_non_uniform(sf.0 as f64, sf.1 as f64);
-                    self.add_image(key, || None, xf);
+                    self.add_image_masked(raster_key, || None, xf, mask, None, false);
                     return;
                 }
                 // CMYK images keep their samples (read once per image).
@@ -505,7 +895,7 @@ impl<'a> Device<'a> for Builder<'_> {
                 if known || cmyk.is_some() {
                     // Its mask (read by the interpreter, whatever its kind) becomes an opacity
                     // mask, so the inks stay as they are.
-                    let Ok(mask) = (if crate::import_image::has_mask(st) { self.alpha_mask(key, &r, w, h, transform) } else { Ok(None) }) else {
+                    let Ok(mask) = (if crate::import_image::has_mask(st) { self.alpha_mask(key, &r, transform) } else { Ok(None) }) else {
                         return;
                     };
                     self.cmyk_keys.insert(key);
@@ -526,7 +916,7 @@ impl<'a> Device<'a> for Builder<'_> {
                         }
                     };
                     if let Some((paint, gray)) = found {
-                        let Ok(mask) = (if crate::import_image::has_mask(st) { self.alpha_mask(key, &r, w, h, transform) } else { Ok(None) }) else {
+                        let Ok(mask) = (if crate::import_image::has_mask(st) { self.alpha_mask(key, &r, transform) } else { Ok(None) }) else {
                             self.separation_paints.remove(&key);
                             return;
                         };
@@ -540,58 +930,13 @@ impl<'a> Device<'a> for Builder<'_> {
                 let known = retain_jpeg && self.jpeg_keys.contains(&key);
                 let jpeg = if known || !retain_jpeg { None } else { crate::import_image::plain_jpeg(st) };
                 if known || jpeg.is_some() {
-                    let Ok(mask) = (if crate::import_image::has_mask(st) { self.alpha_mask(key, &r, w, h, transform) } else { Ok(None) }) else {
+                    let Ok(mask) = (if crate::import_image::has_mask(st) { self.alpha_mask(key, &r, transform) } else { Ok(None) }) else {
                         return;
                     };
                     self.jpeg_keys.insert(key);
                     return self.add_image_masked(key, || jpeg.map(|blob| (blob, w, h)), transform, mask, None, false);
                 }
-                // RGB samples, or RGBA when the image has an alpha channel or is drawn white. A
-                // DeviceGray image keeps one gray channel (with its alpha), so it stays a grayscale
-                // image: the interpreter gives 8-bit samples with the default or inverted Decode
-                // array as gray, and other depths and Decode arrays as RGB, kept as RGB when a
-                // transfer function tints the grays.
-                let gray_space = !white && crate::import_image::device_gray(st);
-                let mut decoded: Option<(Decoded, ChannelLayout)> = None;
-                r.with_rgba(
-                    |img, alpha| {
-                        let (w, h, sf) = (img.width(), img.height(), img.scale_factors());
-                        let (data, gray) = match img {
-                            ImageData::Luma(d) => (d.data, true),
-                            ImageData::Rgb(d) => match gray_space.then(|| crate::import_image::neutral_levels(&d.data)).flatten() {
-                                Some(levels) => (levels, true),
-                                None => (d.data, false),
-                            },
-                        };
-                        let px = match alpha {
-                            _ if white => {
-                                let a = alpha.map(|a| resize_alpha(&a, w, h)).unwrap_or_else(|| vec![255; (w * h) as usize]);
-                                (a.into_iter().flat_map(|a| [255, 255, 255, a]).collect(), ChannelLayout::Rgba)
-                            }
-                            // An opaque image's samples are encoded as they are.
-                            None => (data, if gray { ChannelLayout::Gray } else { ChannelLayout::Rgb }),
-                            Some(a) => {
-                                let a = resize_alpha(&a, w, h);
-                                if gray {
-                                    (data.iter().zip(a).flat_map(|(g, a)| [*g, a]).collect(), ChannelLayout::GrayA)
-                                } else {
-                                    (data.as_chunks::<3>().0.iter().zip(a).flat_map(|(c, a)| [c[0], c[1], c[2], a]).collect(), ChannelLayout::Rgba)
-                                }
-                            }
-                        };
-                        decoded = Some(((px.0, w, h, sf), px.1));
-                    },
-                    None,
-                );
-                let Some(((px, w, h, sf), layout)) = decoded else {
-                    self.warn("an image could not be decoded and was skipped");
-                    return;
-                };
-                let key =
-                    if transfer || ambiguous { crate::import_scan::hash128(&(key, &px, w, h, sf.0.to_bits(), sf.1.to_bits(), layout)) } else { key };
-                self.raster_scales.insert(key, sf);
-                let xf = transform * Affine::scale_non_uniform(sf.0 as f64, sf.1 as f64);
-                self.add_image(key, || samples_png(px, w, h, layout).map(|png| (ImageBlob::new("image/png", png), w, h)), xf);
+                self.draw_decoded(&r, raster_key, transfer || ambiguous, apart, transform);
             }
             Image::Stencil(s) => {
                 let white = self.white_images;
@@ -603,7 +948,7 @@ impl<'a> Device<'a> for Builder<'_> {
                 // and the mask drawn again in another color keeps that color. Painted with a
                 // gradient or a pattern, it is that paint seen through the mask
                 // ([`Builder::fill_stencil`]). Inside an alpha soft mask, where only what it covers
-                // counts, its pixels are white; a gradient's own area counts there too.
+                // counts, its pixels are white; the area of a gradient or pattern counts there too.
                 let mut decoded: Option<Decoded> = None;
                 let mut colorize = None;
                 s.with_stencil(
@@ -614,8 +959,7 @@ impl<'a> Device<'a> for Builder<'_> {
                                 colorize = Some(self.paint(paint, false, None).0);
                                 luma.data.iter().map(|a| u8::MAX - a).collect()
                             }
-                            // A swatch keeps its colors in an alpha soft mask, which would weigh them.
-                            craft::pdf::interpret::Paint::Pattern(p) if !white || matches!(p.as_ref(), Pattern::Shading(_)) => {
+                            craft::pdf::interpret::Paint::Pattern(_) => {
                                 let gray: Vec<u8> = luma.data.iter().map(|a| u8::MAX - a).collect();
                                 let xf = transform * Affine::scale_non_uniform(luma.scale_factors.0 as f64, luma.scale_factors.1 as f64);
                                 let area = xf * craft_geom::Rect::new(0.0, 0.0, luma.width as f64, luma.height as f64).to_path(0.1);
@@ -651,43 +995,49 @@ impl<'a> Device<'a> for Builder<'_> {
     }
 
     fn pop_clip_path(&mut self) {
-        let to_box = self.clips.pop().is_some_and(|(_, to_box)| to_box);
-        // Text waiting since the inner clip of a pair ended is art of the outer one, which then holds
-        // no unpainted path.
-        if !to_box || self.clip_pair.ended_empty() {
-            self.flush();
-        }
-        if !to_box && matches!(self.stack.last(), Some(Frame { kind: FrameKind::Repeated(_), .. })) {
-            // The inner clip of a pair: the outer one closes next.
-            self.pop_frame();
+        if self.waits(0, || Change::EndClip) {
             return;
         }
-        let unpainted = self.clip_pair.closes(self.frame_len());
-        if !to_box {
-            self.pop_frame();
-        }
-        if let Some((path, rule)) = unpainted {
-            let path = PathData::from_bezpath(&path);
-            let id = self.id();
-            self.push_node(Node::new(id, NodeKind::Path { path, rule, live: None, clipping: false, guide: false }));
+        self.close_clip();
+        if self.open_groups.layerless.last() == Some(&self.clips.len()) {
+            self.open_groups.layerless.pop();
+            self.pop_transparency_group();
         }
     }
 
-    // The interpreter tells the flags of a form's group right after pushing it. (It draws a group
-    // that adds nothing straight onto its parent, without pushing it.)
+    // The interpreter draws a group that adds nothing to the page straight onto its parent, without
+    // pushing it. In a knockout group it is one element all the same, so it gets a frame of its own.
+    fn knockout_erase_wanted(&mut self) -> bool {
+        if !self.waits(0, || Change::Ask) {
+            self.open_groups.ask();
+        }
+        false
+    }
+
+    // The interpreter tells the flags of a form's group right after pushing it.
     fn set_knockout(&mut self) {
+        if self.waits(0, || Change::Knockout) {
+            return;
+        }
         if let Some(Frame { kind: FrameKind::Group { knockout, .. }, .. }) = self.stack.last_mut() {
             *knockout = true;
+            self.open_groups.set_knockout();
         }
     }
 
     fn set_isolated(&mut self) {
+        if self.waits(0, || Change::Isolated) {
+            return;
+        }
         if let Some(Frame { kind: FrameKind::Group { isolate, .. }, .. }) = self.stack.last_mut() {
             *isolate = true;
         }
     }
 
     fn pop_transparency_group(&mut self) {
+        if self.waits(0, || Change::EndGroup) {
+            return;
+        }
         self.flush();
         self.pop_frame();
     }
@@ -697,28 +1047,7 @@ impl<'a> Device<'a> for Builder<'_> {
             return;
         }
         self.actual.begin();
-        let at = self.tag_at;
-        self.tag_at += 1;
-        let group = match self.scan.tags.get(at) {
-            Some((t, g)) if self.aligned && *t == tag_key(tag) => *g,
-            _ => {
-                if self.route && self.aligned {
-                    self.aligned = false;
-                    let went = if self.unsure { "a hidden, non-printing layer of its page" } else { "its page's layer" };
-                    self.warn(&format!("some art couldn't be told apart by layer and went to {went}"));
-                }
-                self.unsure.then_some(UNSORTED)
-            }
-        }
-        .filter(|_| self.route);
-        // Only a layer's marked content ends the runs gathered so far: other tags (a span with its
-        // actual text, an artifact) leave a line of type whole.
-        if group.is_some() {
-            self.flush();
-        }
-        self.claim_frame(group);
-        let current = group.or_else(|| self.current_group());
-        self.marked.push((group, current));
+        self.begin_marked(Mark::Tag(tag_key(tag)));
     }
 
     fn end_marked_content(&mut self) {
@@ -745,6 +1074,30 @@ impl<'a> Device<'a> for Builder<'_> {
         if self.actual.end() {
             self.end_fills();
         }
+    }
+
+    fn begin_xobject_optional_content(&mut self, xobject: &Dict<'_>) {
+        if self.nested > 0 {
+            return;
+        }
+        self.marked_round.push(self.marked.len());
+        self.begin_marked(Mark::xobject(xobject));
+    }
+
+    fn end_xobject_optional_content(&mut self) {
+        if self.nested > 0 {
+            return;
+        }
+        let Some(round) = self.marked_round.pop() else { return };
+        // Its art is finished here, also that of a sequence its content leaves open.
+        if self.marked.iter().skip(round).any(|(group, _)| group.is_some()) {
+            self.flush();
+        }
+        // One level ends with it. The sequences still open past that one end with their `EMC`, and the
+        // art after it is on the layer of the art round it.
+        self.marked.truncate(self.marked.len().saturating_sub(1).max(round));
+        let current = round.checked_sub(1).and_then(|i| self.marked.get(i)).and_then(|(_, current)| *current);
+        self.marked.iter_mut().skip(round).for_each(|open| *open = (None, current));
     }
 
     fn actual_text(&mut self, text: &[u8]) {

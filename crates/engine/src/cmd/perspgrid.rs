@@ -10,12 +10,14 @@
 //! the grid: they toggle without an undo step, as Show Grid does. So is the point Automatic Plane
 //! Positioning holds the active plane through (`perspective.plane.infer`).
 
+use std::collections::HashMap;
+
 use craft_geom::{Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, NodeId};
 use vectorcraft_tools::distort::perspective::Plane;
-use vectorcraft_tools::distort::perspective::define::{BUILTINS, LETTER, first_artboard, is_builtin};
+use vectorcraft_tools::distort::perspective::define::{BUILTINS, LETTER, first_artboard, folded_name, is_builtin, place_of_name};
 use vectorcraft_tools::distort::perspective::infer::{HIT_PX, InferSource};
 use vectorcraft_tools::distort::perspective::widget::{WidgetCorner, WidgetHit, WidgetPlace};
 use vectorcraft_tools::distort::perspective::{GridDefinition, MAX_DEPTH, PerspectiveGrid};
@@ -23,7 +25,8 @@ use vectorcraft_tools::{PointerEvent, PointerKind, ToolKey};
 
 use super::distortcmds::{grid_kept, grid_of, silent, store_grid};
 use super::{
-    CommandSpec, EngineError, Result, Session, always, bad, bool_or, cmd, finite_numbers, has_doc, number_or, str_param, switch_or, unique_name,
+    CommandSpec, EngineError, Result, Session, always, bad, bool_or, cmd, fileio, finite_numbers, has_doc, number_or, str_param, switch_or,
+    unique_name_from,
 };
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -78,7 +81,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export Perspective Grid Presets",
             [],
             None,
-            "{names?: [preset names, built-in ones too] (default: every saved preset), path?} write the presets as a .vcperspective file (JSON) → {path, count}; without path → {data: the file's text, count}",
+            "{names?: [preset names, built-in ones too] (default: every saved preset), path?} write the presets as a .vcperspective file (JSON; at most 1,000 presets, each with a name of at most 4,000 bytes, and 8 MB) → {path, count}; without path → {data: the file's text, count}",
             always,
             presets_export
         ),
@@ -87,7 +90,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Perspective Grid Presets",
             [],
             None,
-            "{path? | data?: file text | dataBase64?, replace?: false (replace saved presets of the same names; else imported ones whose name is taken get a number)} add the presets of a .vcperspective file (as perspective.presets.export writes) to the saved ones → {imported: [names]}",
+            "{path? | data?: file text | dataBase64?, names?: [names of presets in the file] (an exact match first, then one in any case, then one without a built-in view's brackets; default: every preset), replace?: false (replace saved presets of the same names; else imported ones whose name is taken get a number)} add the presets of a .vcperspective file (as perspective.presets.export writes; at most 1,000 presets and 8 MB) to the saved ones → {imported: [names]}",
             always,
             presets_import
         ),
@@ -154,8 +157,15 @@ pub const PRESET_FORMAT: &str = "vcperspective";
 /// The extensions of perspective grid presets files (opening one imports it).
 pub const PRESET_EXTS: &[&str] = &[PRESET_FORMAT];
 
-/// The most presets one file imports.
-const MAX_IMPORT: usize = 1000;
+/// The most presets in one file, and the most a script's import may leave saved, not counting
+/// those saved in the app while the script runs.
+pub(crate) const MAX_IMPORT: usize = 1000;
+
+/// The largest presets file.
+pub(crate) const MAX_FILE_BYTES: usize = 8 << 20;
+
+/// The longest preset name, within the 4,096 bytes a script may name a preset with.
+const MAX_NAME_BYTES: usize = 4000;
 
 /// What `perspective.presets.export` writes and `perspective.presets.import` reads.
 #[derive(Serialize, Deserialize)]
@@ -201,9 +211,9 @@ impl Session {
         (1..).map(|i| format!("Perspective Preset {i}")).find(|n| !self.persp_preset_taken(n, None)).unwrap_or_default()
     }
 
-    /// The index of the saved preset `name` (any case).
+    /// The index of the saved preset `name`: an exact match first, then one in any case.
     fn persp_saved_index(&self, name: &str) -> Option<usize> {
-        self.prefs.perspective_presets.iter().position(|q| q.name.eq_ignore_ascii_case(name.trim()))
+        place_of_name(self.prefs.perspective_presets.iter().map(|q| q.name.as_str()), name.trim())
     }
 
     /// Whether `name` is a built-in view's or a saved preset's other than the one at `except`.
@@ -343,6 +353,7 @@ fn presets_save(s: &mut Session, p: &Value) -> Result<Value> {
         Some(n) => n.to_string(),
         None => saved.map_or(name, |old| old.name),
     };
+    check_name(&def.name, C)?;
     let r = json!({ "name": def.name, "created": at.is_none(), "definition": def });
     match at.and_then(|i| s.prefs.perspective_presets.get_mut(i)) {
         Some(slot) => *slot = def,
@@ -363,12 +374,9 @@ fn presets_delete(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn presets_export(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "perspective.presets.export";
-    let presets = match p.get("names").and_then(Value::as_array) {
+    let presets = match names_param(p, C)? {
         Some(names) => {
-            let find = |n: &Value| {
-                let n = n.as_str().unwrap_or_default();
-                s.perspective_preset(n).ok_or_else(|| bad(C, format!("no perspective grid preset named `{n}`")))
-            };
+            let find = |n: &&str| s.perspective_preset(n).ok_or_else(|| bad(C, format!("no perspective grid preset named `{n}`")));
             names.iter().map(find).collect::<Result<Vec<_>>>()?
         }
         None => s.prefs.perspective_presets.clone(),
@@ -376,26 +384,155 @@ fn presets_export(s: &mut Session, p: &Value) -> Result<Value> {
     if presets.is_empty() {
         return Err(bad(C, "no saved presets to export (name built-in ones in `names`)"));
     }
+    // A file an import would refuse is not written.
     let count = presets.len();
+    if count > MAX_IMPORT {
+        return Err(bad(C, format!("more than {MAX_IMPORT} presets: export some of them with `names`")));
+    }
+    for d in &presets {
+        check_name(&d.name, C)?;
+        d.validate().map_err(|e| bad(C, format!("`{}`: {e}", d.name)))?;
+    }
     let presets = presets.iter().map(|d| json!(d)).collect();
     let text = serde_json::to_string_pretty(&PresetFile { format: PRESET_FORMAT.into(), presets }).map_err(|e| bad(C, e.to_string()))?;
+    if text.len() > MAX_FILE_BYTES {
+        return Err(too_large(C));
+    }
     match str_param(p, "path") {
         Some(path) => {
-            super::fileio::write_file(path, text.as_bytes())?;
+            fileio::write_file(path, text.as_bytes())?;
             Ok(json!({"path": path, "count": count}))
         }
         None => Ok(json!({"data": text, "count": count})),
     }
 }
 
+/// The preset names `p` gives in `names`; `None` when it is left out or null.
+fn names_param<'a>(p: &'a Value, cmd: &str) -> Result<Option<Vec<&'a str>>> {
+    match p.get("names") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let names = v.as_array().and_then(|a| a.iter().map(Value::as_str).collect::<Option<Vec<_>>>());
+            names.map(Some).ok_or_else(|| bad(cmd, "`names` must be an array of preset names"))
+        }
+    }
+}
+
+/// The name a file's preset `name` is saved under while that name is free. A built-in view comes
+/// in as a saved copy without the brackets ("2P-Normal View"): the built-in one stays.
+fn import_name(name: &str) -> &str {
+    let name = name.trim().trim_start_matches('[').trim_end_matches(']').trim();
+    if name.is_empty() { "Perspective Preset" } else { name }
+}
+
+/// Refuses a preset name longer than [`MAX_NAME_BYTES`].
+fn check_name(name: &str, cmd: &str) -> Result<()> {
+    if name.len() > MAX_NAME_BYTES {
+        return Err(bad(cmd, format!("a preset's name is longer than {MAX_NAME_BYTES} bytes")));
+    }
+    Ok(())
+}
+
+fn too_large(cmd: &str) -> EngineError {
+    bad(cmd, format!("the file is larger than {} MB", MAX_FILE_BYTES >> 20))
+}
+
+/// `base`, or `base` with a number when `taken` claims it ([`unique_name_from`]). The end of a long
+/// `base` is left out to keep the numbered name within [`MAX_NAME_BYTES`].
+fn free_name(base: &str, next: &mut HashMap<String, usize>, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(base) {
+        return base.to_string();
+    }
+    let cut = base.get(..base.floor_char_boundary(MAX_NAME_BYTES - 8)).unwrap_or(base).trim_end();
+    unique_name_from(cut, next, |n| n == cut || taken(n))
+}
+
+/// The places of preset names, for looking up many: the first place of each name as it is and in any case.
+#[derive(Default)]
+struct NamePlaces {
+    exact: HashMap<String, usize>,
+    folded: HashMap<String, usize>,
+}
+
+impl NamePlaces {
+    fn new<'a>(names: impl Iterator<Item = &'a str>) -> Self {
+        let mut places = Self::default();
+        for (at, name) in names.enumerate() {
+            places.add(name, at);
+        }
+        places
+    }
+
+    fn add(&mut self, name: &str, at: usize) {
+        self.exact.entry(name.to_string()).or_insert(at);
+        self.folded.entry(folded_name(name)).or_insert(at);
+    }
+
+    /// The first place of `name`: an exact match first, then one in any case.
+    fn find(&self, name: &str) -> Option<usize> {
+        self.exact.get(name).copied().or_else(|| self.find_any_case(name))
+    }
+
+    fn find_any_case(&self, name: &str) -> Option<usize> {
+        self.folded.get(&folded_name(name)).copied()
+    }
+
+    /// Whether a new saved preset can't have `name`: a built-in view or one of these has it in any case.
+    fn taken(&self, name: &str) -> bool {
+        is_builtin(name) || self.find_any_case(name).is_some()
+    }
+}
+
+/// The presets of a file, `presets`, that `names` name, each once. A name finds the first preset
+/// that has it exactly, else the first that has it in any case, else the first that has it without
+/// a built-in view's brackets.
+fn chosen(presets: &[GridDefinition], names: &[&str], cmd: &str) -> Result<Vec<GridDefinition>> {
+    if names.is_empty() {
+        return Err(bad(cmd, "`names` is empty"));
+    }
+    let written = NamePlaces::new(presets.iter().map(|q| q.name.trim()));
+    let bare = NamePlaces::new(presets.iter().map(|q| import_name(&q.name)));
+    let find = |n: &str| written.find(n).or_else(|| bare.find_any_case(import_name(n)));
+    let mut at = vec![];
+    for n in names {
+        let i = find(n.trim()).filter(|_| !n.trim().is_empty());
+        let i = i.ok_or_else(|| bad(cmd, format!("the file has no perspective grid preset named `{n}`")))?;
+        if !at.contains(&i) {
+            at.push(i);
+        }
+    }
+    Ok(at.into_iter().filter_map(|i| presets.get(i).cloned()).collect())
+}
+
+/// Adds the presets a script run imported, those in `run` after the ones it started with (`start`),
+/// to `current`, the saved presets, which the app may have changed while the run went on. A name
+/// that was taken meanwhile gets a number.
+pub(crate) fn merge_run_presets(start: &[GridDefinition], run: &[GridDefinition], current: &mut Vec<GridDefinition>) {
+    let Some(added) = run.strip_prefix(start) else {
+        *current = run.to_vec();
+        return;
+    };
+    let mut places = NamePlaces::new(current.iter().map(|q| q.name.as_str()));
+    let mut next = HashMap::new();
+    for preset in added {
+        let name = free_name(&preset.name, &mut next, |n| places.taken(n));
+        places.add(&name, current.len());
+        current.push(GridDefinition { name, ..preset.clone() });
+    }
+}
+
 fn presets_import(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "perspective.presets.import";
     let bytes = match (str_param(p, "path"), str_param(p, "data"), str_param(p, "dataBase64")) {
-        (Some(path), ..) => super::fileio::read_file(path)?,
+        (Some(path), ..) => fileio::with_read_limit(MAX_FILE_BYTES, || fileio::read_file(path))
+            .map_err(|e| if e.to_string() == fileio::READ_TOO_LARGE { too_large(C) } else { e })?,
+        (None, Some(text), _) if text.len() > MAX_FILE_BYTES => return Err(too_large(C)),
         (None, Some(text), _) => text.as_bytes().to_vec(),
+        (None, None, Some(b64)) if vectorcraft_format::base64_decoded_len(b64) > MAX_FILE_BYTES as u64 => return Err(too_large(C)),
         (None, None, Some(b64)) => vectorcraft_format::base64_decode(b64).ok_or_else(|| bad(C, "bad dataBase64"))?,
         _ => return Err(bad(C, "give `path`, `data` or `dataBase64`")),
     };
+    let names = names_param(p, C)?;
     let file: PresetFile = serde_json::from_slice(&bytes).map_err(|e| bad(C, format!("not a perspective grid presets file: {e}")))?;
     if file.format != PRESET_FORMAT {
         return Err(bad(C, format!("not a perspective grid presets file (format `{}`)", file.format)));
@@ -405,26 +542,35 @@ fn presets_import(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Every preset is checked as Define Grid checks its fields before any is added.
     let base = GridDefinition::default();
-    let check = |v: &Value| base.merged(v).map_err(|e| bad(C, format!("`{}`: {e}", v["name"].as_str().unwrap_or("?"))));
-    let presets = file.presets.iter().map(check).collect::<Result<Vec<_>>>()?;
+    let check = |v: &Value| {
+        if !v.is_object() {
+            return Err(bad(C, "not a perspective grid presets file: a preset is not an object"));
+        }
+        check_name(v["name"].as_str().unwrap_or_default(), C)?;
+        base.merged(v).map_err(|e| bad(C, format!("`{}`: {e}", v["name"].as_str().unwrap_or("?"))))
+    };
+    let mut presets = file.presets.iter().map(check).collect::<Result<Vec<_>>>()?;
     let replace = switch_or(p, "replace", false, C)?;
+    if let Some(names) = names {
+        presets = chosen(&presets, &names, C)?;
+    }
+    let saved = &mut s.prefs.perspective_presets;
+    let mut places = NamePlaces::new(saved.iter().map(|q| q.name.as_str()));
     let mut imported = vec![];
+    let mut next = HashMap::new();
     for mut preset in presets {
-        // A built-in view comes in as a saved copy ("2P-Normal View"…): the built-in one stays.
-        let name = preset.name.trim().trim_start_matches('[').trim_end_matches(']').trim();
-        let base = Some(name).filter(|n| !n.is_empty()).unwrap_or("Perspective Preset").to_string();
-        match s.persp_saved_index(&base).filter(|_| replace) {
-            Some(i) => {
-                if let Some(slot) = s.prefs.perspective_presets.get_mut(i) {
-                    preset.name = slot.name.clone();
-                    imported.push(preset.name.clone());
-                    *slot = preset;
-                }
+        let base = import_name(&preset.name).to_string();
+        match places.find(&base).filter(|_| replace).and_then(|i| saved.get_mut(i)) {
+            Some(slot) => {
+                preset.name = slot.name.clone();
+                imported.push(preset.name.clone());
+                *slot = preset;
             }
             None => {
-                preset.name = unique_name(&base, |n| s.persp_preset_taken(n, None));
+                preset.name = free_name(&base, &mut next, |n| places.taken(n));
+                places.add(&preset.name, saved.len());
                 imported.push(preset.name.clone());
-                s.prefs.perspective_presets.push(preset);
+                saved.push(preset);
             }
         }
     }
@@ -588,6 +734,18 @@ pub(crate) fn plane_positioning_used(s: &mut Session, plane: Plane) -> Result<()
 }
 
 impl Session {
+    /// The control of the shown Plane Switching Widget at `p`.
+    pub(crate) fn plane_widget_hit(&self, p: Point, view: crate::ViewInfo) -> Option<WidgetHit> {
+        let w = self.prefs.perspective_widget;
+        let st = self.active().filter(|_| w.show)?;
+        let g = PerspectiveGrid::current(&st.doc);
+        if !g.visible {
+            return None;
+        }
+        let place = WidgetPlace { screen: view.screen.as_ref(), corner: w.position };
+        g.widget_hit_at(&st.doc, 1.0 / view.zoom.max(1e-9), place, p)
+    }
+
     /// The Plane Switching Widget's part of a pointer event: a press on it picks the plane, and a
     /// press on its Hide Grid button hides the grid (the drag and release go nowhere); None when
     /// the event isn't the widget's.
@@ -596,14 +754,7 @@ impl Session {
             PointerKind::Down => {
                 // A press on the widget whose release never came is over.
                 self.plane_widget_press = false;
-                let w = self.prefs.perspective_widget;
-                let st = self.active().filter(|_| w.show)?;
-                let g = PerspectiveGrid::current(&st.doc);
-                if !g.visible {
-                    return None;
-                }
-                let place = WidgetPlace { screen: view.screen.as_ref(), corner: w.position };
-                let hit = g.widget_hit_at(&st.doc, 1.0 / view.zoom.max(1e-9), place, ev.pos)?;
+                let hit = self.plane_widget_hit(ev.pos, view)?;
                 // The tool sees neither this press nor its release.
                 let released = self.release_lost_press(view);
                 self.pointer_held = true;

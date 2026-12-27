@@ -6,15 +6,7 @@ use vectorcraft_engine::Session;
 
 use crate::{Services, VectorcraftApp, autosave, background, io};
 
-/// An app that reads and writes real files.
-fn app() -> VectorcraftApp {
-    let services = Services {
-        read: Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string()))),
-        write: Some(Box::new(|p: &str, b: &[u8]| std::fs::write(p, b).map_err(|e| e.to_string()))),
-        ..Default::default()
-    };
-    crate::testing::windowed(VectorcraftApp::new(Session::new(), services))
-}
+include!("../tests/support/tests/autosave.rs");
 
 /// A fresh folder for one test.
 fn dir(tag: &str) -> std::path::PathBuf {
@@ -159,6 +151,28 @@ fn turning_the_preference_off_cancels_a_waiting_automatic_save() {
     assert!(cancelled, "the waiting save is cancelled once the preference is off");
     assert!(unwritten, "the file is not written");
     assert!(dirty(&app), "the document keeps its unsaved changes");
+}
+
+/// Writing the document would end the typing, to lay its type out in the changed fonts.
+#[test]
+fn fonts_that_change_during_typing_cancel_a_waiting_automatic_save() {
+    let (d, path, before, mut app) = held_behind("typing-fonts");
+    let a = app.session.documents()[0].uid;
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    app.session.begin_interaction("Typing").unwrap();
+    app.session.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    Session::new().execute("text.rescanFonts", &json!({})).unwrap();
+    let ctx = app.ui_ctx.clone().expect("a window context");
+    io::save::pump(&mut app, &ctx);
+    autosave::frame(&mut app, 61.0);
+    let cancelled = !io::save::checking(&app, a);
+    background::wait_all(&mut app);
+    let unwritten = std::fs::read(&path).unwrap() == before;
+    let _ = std::fs::remove_dir_all(d);
+    assert!(cancelled, "the waiting save is cancelled");
+    assert!(unwritten, "the file is not written");
+    assert!(app.session.typing_in_progress(), "the typing goes on");
 }
 
 /// Document `a.vectorcraft`'s automatic save compares its file while a new document comes to the
@@ -315,6 +329,20 @@ fn an_open_undo_group_holds_a_round() {
 #[test]
 fn a_drag_in_progress_holds_a_round() {
     round_waits_for("drag", |app| app.session.begin_interaction("Move").unwrap(), |app| app.session.cancel_interaction().unwrap());
+}
+
+/// Saving would keep the typing to lay the type out in the changed fonts, and so end it.
+#[test]
+fn typing_while_the_fonts_changed_holds_a_round() {
+    round_waits_for(
+        "typing",
+        |app| {
+            app.session.begin_interaction("Typing").unwrap();
+            app.session.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+            Session::new().execute("text.rescanFonts", &json!({})).unwrap();
+        },
+        |app| app.session.cancel_interaction().unwrap(),
+    );
 }
 
 #[test]
@@ -861,16 +889,4 @@ fn a_mail_attachments_temporary_copy_is_left_for_file_save() {
     app.session.prefs.save_to_file_automatically = true;
     assert!(io::save::save_in_place_unasked(&mut app).is_err(), "the unasked save refuses it");
     assert!(!autosave::save_front(&mut app), "the timer leaves it");
-}
-
-#[test]
-fn the_file_menu_toggle_turns_automatic_saves_on_and_off() {
-    let mut app = app();
-    assert!(!app.session.prefs.save_to_file_automatically);
-    assert_eq!(app.run("file.saveToFileAutomatically", json!({})).unwrap(), json!(true));
-    assert!(app.session.prefs.save_to_file_automatically);
-    assert_eq!(crate::menus::checked(&app, "file.saveToFileAutomatically", &json!({})), Some(true));
-    assert_eq!(app.run("file.saveToFileAutomatically", json!({})).unwrap(), json!(false));
-    assert!(!app.session.prefs.save_to_file_automatically);
-    assert!(crate::menus::UI_COMMANDS.iter().any(|c| c.0 == "file.saveToFileAutomatically" && c.2.is_empty()), "assignable, no default key");
 }

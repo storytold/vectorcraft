@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, BezPath, PathData, Point, Rect, Vec2, shapes};
+use craft_geom::{Affine, BezPath, PathData, Point, Rect, SubPath, Vec2, shapes};
 use serde_json::{Value, json};
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Effect, Node, NodeId};
@@ -350,18 +350,19 @@ fn a_transform_effect_keeps_its_reference_point_on_groups_and_fills() {
     }
 }
 
-/// A raster effect whose distance does not scale adds as much to the box of a Transform effect after
-/// it in turned art as in the file, through a second placement too.
+/// A raster effect whose distance is at the end of its range, and so does not scale up, adds as much
+/// to the box of a Transform effect after it in turned art as in the file, through a second placement
+/// too.
 #[test]
-fn a_reference_point_after_a_distance_without_a_scale_keeps_the_box_of_the_file() {
+fn a_reference_point_after_a_distance_at_its_limit_keeps_the_box_of_the_file() {
     let file = triangle(10.0);
     let draw = |effects: &[Effect], path: &PathData| crate::apply_geometry(effects, path, path.bounds().unwrap());
     let outer = Affine::rotate(0.3) * Affine::scale(2.0);
     for a in turned_placements(false) {
         for reference in 0..9 {
             let turn = json!({"rotate": 30, "reference": reference});
-            let effects = [fx("distort.glass", json!({"distortion": 5})), transform(turn.clone())];
-            // The effect has some room in the file.
+            let effects = [fx("blur.smart", json!({"radius": 100})), transform(turn.clone())];
+            // The effect adds room in the file.
             if reference == 0 {
                 assert_ne!(draw(&effects, &file), draw(&[transform(turn)], &file));
             }
@@ -396,9 +397,36 @@ fn a_reference_point_stays_for_solids_and_images() {
         let want: Vec<PathData> = reshaped(std::slice::from_ref(&effect), Affine::IDENTITY).iter().map(|p| p.transformed(a)).collect();
         assert_same_paths(&reshaped(&followed, a), &want, &format!("members, {a:?}"));
 
-        let maps =
-            |e: &Effect, a: Affine| crate::stage_maps(&[fx(crate::RASTERIZE, json!({})), e.clone()], &[1], &file[1].transformed(a), 1).unwrap();
+        let maps = |e: &Effect, a: Affine| {
+            let made = |_: &[Effect]| (file[1].transformed(a), crate::Carry::default());
+            super::places_of(&[fx(crate::RASTERIZE, json!({})), e.clone()], &[1], &made, 1).unwrap()
+        };
         assert_same(maps(&followed[0], a)[0], a * maps(&effect, Affine::IDENTITY)[0] * a.inverse(), &format!("image, {a:?}"));
+    }
+}
+
+/// The places of an image of art with too many anchors to copy keep the reference point of the
+/// Transform effect after them in turned art.
+#[test]
+fn a_reference_point_stays_for_the_places_of_an_image_of_many_anchors() {
+    // A triangle with many anchors along one side.
+    let side = (0..50_000).map(|i| Point::new(80.0 + 60.0 * f64::from(i) / 49_999.0, 20.0 + 10.0 * f64::from(i) / 49_999.0));
+    let file = PathData::single(SubPath::polyline(&side.chain([Point::new(90.0, 70.0)]).collect::<Vec<_>>(), true));
+    assert!(file.anchor_count() * 41 > crate::distort::MAX_COPY_ANCHORS);
+    for (a, params) in turned_transforms() {
+        let effects = [transform(json!({"moveH": 5, "copies": 40})), transform(with_reference(&params, 0))];
+        let mut followed = effects.clone();
+        follow(&mut followed, a);
+        let maps = |[copies, last]: &[Effect; 2], a: Affine| {
+            let art = file.transformed(a);
+            let made = |_: &[Effect]| (art.clone(), crate::Carry::default());
+            super::places_of(&[fx(crate::RASTERIZE, json!({})), copies.clone(), last.clone()], &[1, 2], &made, 1).unwrap()
+        };
+        let (got, want) = (maps(&followed, a), maps(&effects, Affine::IDENTITY));
+        assert_eq!((got.len(), want.len()), (41, 41), "{a:?}");
+        for (k, (got, want)) in got.iter().zip(&want).enumerate() {
+            assert_same(*got, a * *want * a.inverse(), &format!("place {k}, {a:?}"));
+        }
     }
 }
 
@@ -494,6 +522,48 @@ fn a_move_map_from_a_file_is_limited() {
         let params = json!({"moveH": 1.0e300, "moveV": 1.0e300, "moveMap": map});
         assert_eq!(transform_affine(Rect::ZERO, &params, 0).translation().x, want, "{params}");
     }
+}
+
+/// Art that joins a document has the placed move of each Transform effect in its plain values, on
+/// fills, type paths and in opacity masks too. The effect does the same, unless Random takes its
+/// shares of the new values or the move is over the longest one. Other effects stay as they are.
+#[test]
+fn art_that_joins_a_document_has_plain_transform_effects() {
+    use vectorcraft_doc::color::Paint;
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+    use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind, OpacityMask};
+
+    let quarter = Affine::new([0.0, 2.0, -2.0, 0.0, 0.0, 0.0]);
+    let random = placed(json!({"moveH": 40, "moveV": 6, "scaleH": 150, "random": true}), quarter);
+    assert!(random.get("moveMap").is_some() && random["scaleSharesSwapped"] == json!(true), "{random}");
+    let limited = json!({"moveH": 3.0, "moveV": 4.0, "moveMap": [2.0, 0.0, 0.0, 1.0e8]});
+    let other = json!({"x": 5, "moveMap": [1.0, 0.0, 0.0, 1.0]});
+    let square = |id: u64, effect: Effect| {
+        let mut look = Appearance::basic(Paint::None, Paint::None, 1.0);
+        look.effects = vec![effect.clone()];
+        look.items[0].effects_mut().push(effect);
+        Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look)
+    };
+    let mut text = TextObject::point(Point::ZERO, "a", CharStyle::default());
+    text.type_path_paint = Some(Box::new(Appearance::clone(&square(1, fx("distort.transform", random)).appearance)));
+    let mut masked = Node::new(NodeId(2), NodeKind::Text(Box::new(text)));
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(square(3, fx("distort.transform", limited)), true)));
+    let mut art = Node::group(NodeId(4), vec![masked.into(), square(5, fx("stylize.dropShadow", other.clone())).into()]);
+    crate::plain_transforms(&mut art);
+
+    let effects = |look: &Appearance| [&look.effects[0], &look.items[0].effects()[0]].map(|e| e.params.clone());
+    let [masked, shadowed] = art.children().unwrap().as_slice() else { panic!("two members") };
+    let NodeKind::Text(t) = &masked.kind else { panic!("type") };
+    for e in effects(t.type_path_paint.as_deref().unwrap()) {
+        assert_eq!((e["moveH"].as_f64(), e["moveV"].as_f64()), (Some(-12.0), Some(80.0)), "{e}");
+        assert_eq!((e.get("moveMap"), e.get("scaleSharesSwapped"), &e["random"]), (None, None, &json!(true)), "{e}");
+    }
+    for e in effects(&masked.extras().mask.as_ref().unwrap().art.appearance) {
+        assert!(e.get("moveMap").is_none(), "{e}");
+        let (h, v) = (e["moveH"].as_f64().unwrap(), e["moveV"].as_f64().unwrap());
+        assert!((h - 0.15).abs() < 1e-9 && (v - 1.0e7).abs() < 1e-3, "the longest move in the same direction: {e}");
+    }
+    assert_eq!(effects(&shadowed.appearance), [other.clone(), other]);
 }
 
 /// A drop shadow before Transform effects draws where the placement takes it, whether those

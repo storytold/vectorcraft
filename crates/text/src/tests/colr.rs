@@ -540,6 +540,7 @@ fn a_radial_gradient_with_no_circle_drawn_leaves_the_glyph_empty() {
         panic!("colour art")
     };
     assert!(children(&root).is_empty(), "{:?}", children(&root).iter().map(|c| c.kind_label()).collect::<Vec<_>>());
+    assert!(!ColourContent::Art(root).draws(), "the empty art draws nothing");
 }
 
 /// A COLRv1 color line through `stops` (offset, palette index) that extends by `extend`.

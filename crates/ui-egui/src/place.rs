@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
+pub use vectorcraft_ui_dialogs::place::PlaceOptions;
 
 use craft::behavior::CanvasView;
 use craft::behavior::{Input, Metrics, Sense};
@@ -26,6 +27,7 @@ use vectorcraft_doc::NodeKind;
 use vectorcraft_engine::cmd::fileio;
 
 use crate::file_asks::Owner;
+use crate::font_studio::import_fonts;
 use crate::{VectorcraftApp, io};
 
 /// The loaded place cursor's thumbnail size (px on the longer side).
@@ -150,32 +152,6 @@ const SET_ASIDE: &str = "__placeCursorOptions";
 struct Thumb {
     source_index: usize,
     image: std::sync::Arc<egui::ColorImage>,
-}
-
-/// The Place dialog's options, as OK answers them.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct PlaceOptions {
-    /// Keep a link to the file.
-    pub link: bool,
-    /// Place onto a template layer.
-    pub template: bool,
-    /// Replace the selected object.
-    pub replace: bool,
-    /// Ask for each file's import options.
-    pub show_import_options: bool,
-}
-
-impl PlaceOptions {
-    /// The option the dialog field `key` names, for the dialog's rows and its `ui.dialog.set`.
-    pub(crate) fn flag(&mut self, key: &str) -> Option<&mut bool> {
-        match key {
-            "link" => Some(&mut self.link),
-            "template" => Some(&mut self.template),
-            "replace" => Some(&mut self.replace),
-            "showImportOptions" => Some(&mut self.show_import_options),
-            _ => None,
-        }
-    }
 }
 
 impl PlaceState {
@@ -332,11 +308,7 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
             o.entry(k).or_insert(v);
         }
     }
-    if ["at", "rect", "replace"].iter().all(|k| p.get(k).is_none())
-        && let Some(v) = app.view()
-    {
-        p["at"] = json!([v.center.x, v.center.y]);
-    }
+    default_at(app, &mut p);
     if let Some(o) = p.as_object_mut() {
         o.remove(ASKED);
         o.remove(DROPPED);
@@ -382,6 +354,25 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
                 r
             }
         },
+    }
+}
+
+/// The document `file.place` puts a file in with the params `p`: the one it was dropped on
+/// ([`DROPPED`]), else the active one.
+pub(crate) fn target_doc<'a>(app: &'a VectorcraftApp, p: &Value) -> Option<&'a vectorcraft_doc::Document> {
+    let st = match p.get(DROPPED) {
+        Some(target) => app.session.documents().iter().find(|st| Some(st.uid) == target.get("doc").and_then(Value::as_u64)),
+        None => app.session.active(),
+    };
+    st.map(|st| &*st.doc)
+}
+
+/// Places at the center of the view when `p` names no place of its own.
+pub(crate) fn default_at(app: &VectorcraftApp, p: &mut Value) {
+    if ["at", "rect", "replace"].iter().all(|k| p.get(k).is_none())
+        && let Some(v) = app.view()
+    {
+        p["at"] = json!([v.center.x, v.center.y]);
     }
 }
 
@@ -550,7 +541,8 @@ fn lines(app: &mut VectorcraftApp, files: &[Value], units: vectorcraft_doc::Unit
         let (tx, read) = std::sync::mpsc::channel();
         // The automation roots in force here are in force there.
         let scope = vectorcraft_engine::file_access::ScopeHandle::capture();
-        let spawned = std::thread::Builder::new().name("vectorcraft-place-info".into()).spawn(move || {
+        // Room for files that hold others, each read inside the one around it.
+        let spawned = std::thread::Builder::new().name("vectorcraft-place-info".into()).stack_size(8 << 20).spawn(move || {
             let lines: Vec<String> = scope.run(|| {
                 sources
                     .iter()
@@ -718,7 +710,31 @@ fn queue_files(app: &mut VectorcraftApp, p: &Value, read: Read, asks: bool) -> R
     }
     let r = engine(app, "file.place.queue", &p)?;
     show_thumbnails(app, &r, asks);
+    if matches!(read, Read::ForUser { .. }) {
+        report_thumbnails(app, &r);
+    }
     Ok(r)
+}
+
+/// Say in the status bar what the thumbnails of `file.place.queue`'s reply `r` lack: the first
+/// file's warning with its name and how many there are, and all of them in the status bar's hover.
+/// Without warnings the status bar stays as it is.
+pub(crate) fn report_thumbnails(app: &mut VectorcraftApp, r: &Value) {
+    let files = r["files"].as_array().into_iter().flatten();
+    let notes: Vec<String> = files
+        .flat_map(|f| {
+            let name = f["name"].as_str().unwrap_or_default();
+            crate::placing::warnings(f).into_iter().map(move |w| format!("{name}: {w}"))
+        })
+        .collect();
+    let Some(first) = notes.first() else { return };
+    let status = crate::i18n::msg_n(
+        notes.len() as u64,
+        "Loaded the place cursor with {n} note on its thumbnails: {first}",
+        "Loaded the place cursor with {n} notes on its thumbnails: {first}",
+        &[("first", first)],
+    );
+    crate::io::show_with_notes(app, status, notes);
 }
 
 /// The file a click or drag of the place cursor places (`file.place` with `p`, its `rect` set):
@@ -938,9 +954,10 @@ impl VectorcraftApp {
     /// opens as a tab of its own and a picture or text is placed in the middle of the view. A
     /// library, a presets file, a plug-in, a shortcut set, a script or a file only an importer
     /// plug-in reads opens wherever it is dropped, as File → Open opens it ([`io::opens_as`],
-    /// [`fileio::opens_with_importer`]).
+    /// [`fileio::opens_with_importer`]). A font opens too while Create Font shows, which adds it to
+    /// its import.
     pub fn drop_target(&self, name: &str, spot: DropSpot, shift: bool) -> DropTarget {
-        if io::opens_as(name).is_some() || fileio::opens_with_importer(name) {
+        if io::opens_as(name).is_some() || fileio::opens_with_importer(name) || import_fonts::takes(self, name) {
             return DropTarget::Open;
         }
         let (st, at) = match spot {
@@ -1164,6 +1181,10 @@ pub type DropFile = (String, Option<String>, Vec<u8>);
 pub fn drop_files(app: &mut VectorcraftApp, mut files: Vec<(DropTarget, DropFile)>) {
     files.sort_by_key(|(target, _)| *target == DropTarget::Open);
     for (target, (name, path, bytes)) in files {
+        if target == DropTarget::Open && import_fonts::takes(app, &name) {
+            import_fonts::add_file(app, name, path, bytes);
+            continue;
+        }
         let r = match target {
             DropTarget::Place(DropAt { doc, reverts, at, embed }) => {
                 let mut p = match &path {
@@ -1371,7 +1392,7 @@ impl LinkAction {
 pub(crate) fn is_dcs_image(app: &VectorcraftApp, id: u64) -> bool {
     let Some(st) = app.session.active() else { return false };
     let Some(NodeKind::Image(im)) = st.doc.node(vectorcraft_doc::NodeId(id)).map(|n| &n.kind) else { return false };
-    im.link.is_some() && st.doc.images.get(&im.key).is_some_and(vectorcraft_doc::ImageBlob::is_separated)
+    im.link.is_some() && st.doc.images.get(&im.key).is_some_and(|b| b.is_separated() && !b.is_psd_separated())
 }
 
 /// Several selected objects that are all images or placed documents: the ids of the linked ones
@@ -1405,7 +1426,7 @@ impl SeveralImages {
             };
             match &im.link {
                 None => out.embedded.push(id.0),
-                Some(_) if st.doc.images.get(&im.key).is_some_and(vectorcraft_doc::ImageBlob::is_separated) => {}
+                Some(_) if st.doc.images.get(&im.key).is_some_and(|b| b.is_separated() && !b.is_psd_separated()) => {}
                 Some(_) => out.linked.push(id.0),
             }
         }

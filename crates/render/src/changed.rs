@@ -110,6 +110,7 @@ impl crate::Renderer {
     /// drawn at the stroke's own weight in every view.
     pub fn changed_at(&mut self, old: &Document, new: &Document, opts: &crate::RenderOptions, px: f64) -> Changed {
         // What is measured here is held to be drawn with `opts`.
+        let _reads = crate::placed_document::CanvasReads::of(opts);
         self.draft_three_d(opts.three_d_draft);
         // Trim View clips each draw when blending reaches the page and clips one composited
         // layer otherwise. Changing modes can change unchanged art at an artboard edge.
@@ -119,7 +120,10 @@ impl crate::Renderer {
             self.measuring = true;
             let before = crate::proof::prepare(old, opts, &mut self.proof_art);
             let after = crate::proof::prepare(new, opts, &mut self.proof_art);
-            if self.children_blend(&before.layers) != self.children_blend(&after.layers) {
+            let separates = crate::proof::separates(opts);
+            let old_symbols = before.symbol_boxes().with_darkened_files(separates).with_brush_check(vectorcraft_brush::is_brush);
+            let new_symbols = after.symbol_boxes().with_darkened_files(separates).with_brush_check(vectorcraft_brush::is_brush);
+            if self.children_blend(&old_symbols, &before.layers) != self.children_blend(&new_symbols, &after.layers) {
                 return Changed::Everything;
             }
         }
@@ -146,9 +150,14 @@ impl crate::Renderer {
         self.measured_bytes = 0;
         self.pass_bounds.clear();
         self.pass_pieces.clear();
+        self.pass_brushes.clear();
         self.pass_result_art.clear();
         self.three_d_bounds.retain(|_, e| e.0.strong_count() > 0);
         self.three_d_kept = self.three_d_bounds.len();
+        self.rasterize_bounds.retain(|_, e| e.0.strong_count() > 0);
+        self.shown_bounds.retain(|_, e| e.0.strong_count() > 0);
+        self.shown_kept = self.shown_bounds.len();
+        self.drawn_effects.retain(|_, e| e.0.strong_count() > 0);
     }
 
     /// The bytes of the art made to measure objects that this renderer holds to draw them
@@ -159,7 +168,7 @@ impl crate::Renderer {
 }
 
 fn changed_with(old: &Document, new: &Document, renderer: Option<&mut crate::Renderer>, opts: &crate::RenderOptions, px: f64) -> Changed {
-    if new.pattern_edit.is_some() || !old.same_outside_layers(new) {
+    if new.pattern_edit.is_some() || !old.same_outside_layers(new) || crate::proof::placed_inks_changed(old, new, opts) {
         return Changed::Everything;
     }
     let (reach, sources) = (SymbolReach::widened(Some(px)), (None, None));
@@ -171,9 +180,11 @@ fn changed_with(old: &Document, new: &Document, renderer: Option<&mut crate::Ren
 }
 
 /// The pixels of a `w`×`h` render through `view` that drawing `area` again covers, as x0, y0, x1,
-/// y1: its box in the view, grown by a pixel for the anti-aliased edges. None when it covers none.
+/// y1: its box in the view, grown by two pixels: for the anti-aliased edges, and for the pieces of a
+/// mesh-warped image, which are drawn up to 2^(1/4) pixels wider along both axes of the page
+/// (`Renderer::widened_piece`). None when it covers none.
 pub fn view_pixels(area: Rect, view: Affine, w: u32, h: u32) -> Option<[u32; 4]> {
-    let r = view.transform_rect_bbox(area).inflate(1.0, 1.0);
+    let r = view.transform_rect_bbox(area).inflate(2.0, 2.0);
     if ![r.x0, r.y0, r.x1, r.y1].iter().all(|c| c.is_finite()) {
         return None;
     }
@@ -302,6 +313,7 @@ impl crate::Renderer {
         self.check_plugins(doc);
         self.check_symbols(doc);
         // What is measured here is held to be drawn with `opts`.
+        let _reads = crate::placed_document::CanvasReads::of(opts);
         self.draft_three_d(opts.three_d_draft);
         self.measuring = true;
         let symbols = doc.symbol_boxes();
@@ -345,9 +357,10 @@ impl crate::Renderer {
                 1
             }
         } else {
-            if let NodeKind::Group { children, clip } = &n.kind {
+            if let NodeKind::Group { children, .. } = &n.kind {
+                let clip = n.clipping_path_index();
                 for (index, c) in children.iter().enumerate() {
-                    self.translucent_in(symbols, c, *clip && index == 0, around);
+                    self.translucent_in(symbols, c, clip == Some(index), around);
                 }
             }
             let paints = |i: &&AppearanceItem| i.visible() && !i.paint().is_none() && !matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0);
@@ -520,12 +533,9 @@ pub(crate) fn widened_box(n: &Node, px: f64) -> Option<Rect> {
     let painted = n.appearance.stroked_bounds_by(bounds, |st| {
         let width = drawn_width(st, px, closed);
         let align = if closed && st.align == StrokeAlign::Inside { StrokeAlign::Inside } else { StrokeAlign::Center };
-        let drawn = StrokeLayer { width, align, ..st.clone() };
-        let along = drawn.bounds_on(&path, bounds);
-        // The curves of a stroke thinner than a pixel are drawn as lines ([`crate::stroke::outline`]),
-        // which can meet at a sharper corner than the curves do.
-        let lines = (width < px).then(|| crate::stroke::thin_line(&crate::effects::stroke::stroke_pieces(&path, st).line, st, width)).flatten();
-        lines.map_or(along, |lines| along.union(drawn.bounds_on(&lines, bounds)))
+        // A stroke thinner than a pixel, whose curves are drawn as lines, has the miters of the curves
+        // too ([`crate::stroke::outline`]).
+        StrokeLayer { width, align, ..st.clone() }.bounds_on(&path, bounds)
     });
     // A stroke that does not need the path's shape is measured at its own weight, up to half an
     // output pixel less than it draws.
@@ -534,8 +544,8 @@ pub(crate) fn widened_box(n: &Node, px: f64) -> Option<Rect> {
 
 /// `bounds`, the cull bounds of `n`, grown by what its paths and compound paths with curves
 /// ([`members`]) paint past them with strokes drawn thinner than a pixel at `px` points per output
-/// pixel. The lines such a stroke's curves are drawn with can meet in a longer miter than the curves,
-/// which the cull bounds hold. The same bounds when `px` is 0: nothing is known of the lines.
+/// pixel. The lines such a stroke's curves are drawn with can lie a little outside the curves, which
+/// the cull bounds are measured along. The same bounds when `px` is 0: nothing is known of the lines.
 fn grown_by_thin_curves(n: &Node, bounds: Rect, px: f64) -> Rect {
     let (mut past, mut painted) = (0.0, None);
     thin_curves(n, px, &mut past, &mut painted);
@@ -1173,11 +1183,12 @@ enum Side {
 }
 
 /// The members of a group or layer whose members draw each on their own: no clipping mask, no
-/// effects of its own and no Pathfinder effect.
+/// effects of its own, no Pathfinder effect and no pieces of a mesh-warped image, which draw past
+/// their own bounds ([`crate::Renderer::draw_warp_pieces`]).
 pub(crate) fn members(n: &Node) -> Option<&[Arc<Node>]> {
     match &n.kind {
         NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false }
-            if !crate::fx::has_object_fx(n) && !crate::effects::has_pathfinder(n) =>
+            if !crate::fx::has_object_fx(n) && !crate::effects::has_pathfinder(n) && !children.iter().any(|c| c.extras().warp_piece) =>
         {
             Some(children)
         }
@@ -1489,15 +1500,14 @@ impl MovedAnchors {
         if self.strokes.is_empty() || segs == 0 {
             return Some(());
         }
-        let (mut beside, passed_before) = drawn_from(sp, segment_before(sp, i), segment_before)?;
-        let (after, passed_after) = drawn_from(sp, (i < segs).then_some(i), segment_after)?;
+        let mut beside = drawn_from(sp, segment_before(sp, i), segment_before)?;
         beside.reverse();
-        beside.extend(after);
+        beside.extend(drawn_from(sp, (i < segs).then_some(i), segment_after)?);
         for s in beside.iter().filter(|s| !matches!(s, PathSeg::Line(_))) {
             self.whole(s)?;
         }
         for (a, b) in beside.iter().zip(beside.iter().skip(1)) {
-            self.joint(a, b, passed_before || passed_after)?;
+            self.joint(a, b)?;
         }
         Some(())
     }
@@ -1509,11 +1519,10 @@ impl MovedAnchors {
     }
 
     /// Measure where segment `b` follows segment `a`, both with length: the miter spikes, and all of
-    /// `b` when it follows without a join. `repeated` says whether segments without length can lie
-    /// between the two.
-    fn joint(&mut self, a: &PathSeg, b: &PathSeg, repeated: bool) -> Option<()> {
+    /// `b` when it follows without a join. A stroke thinner than a pixel, whose curves are drawn as
+    /// lines, has the same miters as a wider one ([`crate::stroke::outline`]).
+    fn joint(&mut self, a: &PathSeg, b: &PathSeg) -> Option<()> {
         let at = a.end();
-        let curved = [a, b].iter().any(|s| !matches!(s, PathSeg::Line(_)));
         let (u, v) = (tangent(a, 1.0), tangent(b, 0.0));
         let (sine, ahead) = (u.cross(v).abs(), u.dot(v) > 0.0);
         let mut room: f64 = 0.0;
@@ -1526,12 +1535,7 @@ impl MovedAnchors {
             if st.join != LineJoin::Miter {
                 continue;
             }
-            // The curves of a stroke thinner than a pixel are drawn as lines ([`crate::stroke::outline`]),
-            // which can meet at a sharper angle than the curves do. An anchor beside a segment without
-            // length counts as a corner there, however the curves meet.
-            let corner = repeated || !ahead || sine > crate::stroke::SMOOTH;
-            let as_lines = curved && corner && (self.px <= 0.0 || st.width < self.px);
-            if as_lines || hardly_directed(a) || hardly_directed(b) {
+            if hardly_directed(a) || hardly_directed(b) {
                 room = room.max(st.reach());
             } else if let Some(tip) = st.miter_tip(false, a, b) {
                 self.spikes = craft_geom::union_opt(self.spikes, Some(Rect::from_points(at, at).union_pt(tip)));
@@ -1566,14 +1570,9 @@ fn segment_after(sp: &craft_geom::SubPath, k: usize) -> Option<usize> {
 }
 
 /// The segments with length of `sp` from segment `first` on, in the order `next` gives, up to the
-/// first one other than `first`, and whether it passed segments without length. None when that passes
-/// more than [`MOST_PASSED`] segments.
-fn drawn_from(
-    sp: &craft_geom::SubPath,
-    first: Option<usize>,
-    next: fn(&craft_geom::SubPath, usize) -> Option<usize>,
-) -> Option<(Vec<PathSeg>, bool)> {
-    let (mut found, mut at, mut still) = (Vec::new(), first, false);
+/// first one other than `first`. None when that passes more than [`MOST_PASSED`] segments.
+fn drawn_from(sp: &craft_geom::SubPath, first: Option<usize>, next: fn(&craft_geom::SubPath, usize) -> Option<usize>) -> Option<Vec<PathSeg>> {
+    let (mut found, mut at) = (Vec::new(), first);
     for passed in 0..sp.segment_count() {
         let Some(k) = at else { break };
         if passed > MOST_PASSED {
@@ -1586,12 +1585,10 @@ fn drawn_from(
             if at != first {
                 break;
             }
-        } else {
-            still = true;
         }
         at = next(sp, k);
     }
-    Some((found, still))
+    Some(found)
 }
 
 /// Does `s` have points so close together, without being the same, that a stroke may take its

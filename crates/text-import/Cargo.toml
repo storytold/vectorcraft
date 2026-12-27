@@ -1,0 +1,54 @@
+[package]
+name = "vectorcraft-text-import"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "VectorCraft readers of plain text, RTF and Word files as area type"
+
+[lints]
+workspace = true
+
+[features]
+# The counter that vectorcraft-engine's own tests read. Only dev-dependencies turn it on.
+test-access = []
+
+[dependencies]
+# The compound file that holds a Word 97-2003 document.
+craft-cfb = { workspace = true }
+# The code pages of an RTF file's 8-bit text, and Mac Roman text.
+craft-codepage = { workspace = true }
+craft-geom = { workspace = true }
+craft-image-codecs = { workspace = true }
+craft-rtf = { workspace = true }
+# The XML parts of a Word document.
+craft-xml = { workspace = true }
+vectorcraft-color = { workspace = true }
+vectorcraft-doc = { workspace = true }
+vectorcraft-engine-art = { workspace = true }
+vectorcraft-engine-base = { workspace = true }
+# The images in a Word document.
+vectorcraft-import = { workspace = true }
+vectorcraft-metafile = { workspace = true }
+vectorcraft-svg = { workspace = true }
+vectorcraft-text = { workspace = true }
+vectorcraft-zip = { workspace = true }
+# The Text Import Options character sets other than Unicode and ANSI.
+encoding_rs = { workspace = true }
+flate2 = { workspace = true }
+
+[dev-dependencies]
+# Compound files for the reader tests.
+cfb = "0.15"
+# The features the engine's tests turn on, so that this crate's test build is the workspace's (`cargo xtask shards`).
+vectorcraft-doc = { workspace = true, features = ["image-room"] }
+vectorcraft-engine-art = { workspace = true, features = ["test-counts"] }
+vectorcraft-import = { workspace = true, features = ["test-access"] }
+vectorcraft-text-import = { path = ".", features = ["test-access"] }
+# The tests lay out list markers.
+vectorcraft-text = { workspace = true, features = ["bundled-fonts", "test-fonts"] }
+vectorcraft-zip = { workspace = true, features = ["test-access"] }
+
+# The files of other crates that this crate's tests compile, for CI's test selection.
+[package.metadata.craft]
+reads = ["crates/engine/src/tests/support/textimport"]

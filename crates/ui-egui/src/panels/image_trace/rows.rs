@@ -300,6 +300,11 @@ pub(crate) fn advanced_rows(ui: &mut Ui, params: &mut Value, data: &RowsData, _h
             out.picked();
         }
         slider_row(ui, params, data, Slider { default: 10.0, ..slider("strokeWidth", tl!("Stroke"), 1.0..=100.0, Some("px")) }, strokes, &mut out);
+        let on = params["variableWidth"].as_bool().unwrap_or(false);
+        if check(ui, tl!("Variable Width"), on, strokes) {
+            params["variableWidth"] = json!(!on);
+            out.picked();
+        }
     }
     // (Black and White has one colour and Flat Logo flat ones: no gradients to find.)
     let gradients = mode == "grayscale" || mode == "color";

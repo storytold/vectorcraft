@@ -419,6 +419,7 @@ fn lightest_along(art: &Art, mut plane: Plane, dir: Vec2, reach: f64) -> Plane {
     // Each round takes the ends of a line that the one before has gone along.
     let mut done = 0.0;
     let reach = reach.min(art.place.px * (art.w.max(art.h)) as f64);
+    #[allow(clippy::while_float, reason = "`reach` is no longer than the art's longer side, and each pass goes a pixel along it")]
     while done < reach {
         let far = (done + art.place.px).min(reach - done);
         let (ahead, behind) = (art.step(dir * far), art.step(dir * -far));

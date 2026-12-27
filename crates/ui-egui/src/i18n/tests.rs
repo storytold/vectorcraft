@@ -253,6 +253,14 @@ const UI_STRINGS: &[(&str, &[&str])] = &[
             "Load…",
         ],
     ),
+    (
+        "print color management notes",
+        &[
+            "Composite colors are converted to it; separations separate with it when it is a CMYK profile.",
+            "How colors outside the press's gamut are separated.",
+            "CMYK colors print with their own values; off, they go through the color settings too.",
+        ],
+    ),
     ("nature icons library", &["Nature Icons", "Leaf", "Flower", "Tree", "Mountain", "Wave"]),
     ("objects on path", &["Detach", "Detach Object from Path"]),
     (
@@ -277,6 +285,7 @@ const UI_STRINGS: &[(&str, &[&str])] = &[
         ],
     ),
     ("rearrange selected artboards", &["Rearrange…", "Selected Artboards: {n}"]),
+    ("fonts panel", &["Allow font downloads?", "Install {family}", "Make available to all apps", "Category", "Install", "Source"]),
 ];
 
 #[test]
@@ -320,6 +329,45 @@ fn messages_translate_in_every_complete_language() {
     let saved = |n: usize| crate::io::saved_status("/out/art with notes.pdf", &serde_json::json!({ "warnings": vec!["a note"; n] }));
     assert_eq!(message(lang("de"), &saved(1)), "/out/art with notes.pdf mit 1 Hinweis gespeichert: a note");
     assert_eq!(message(lang("de"), &saved(2)), "/out/art with notes.pdf mit 2 Hinweisen gespeichert: a note");
+}
+
+/// The warnings of what a library's text item does not keep show the names in their list, and the list
+/// itself, in the interface language. A name without a row and a list of another form stay in English.
+#[test]
+fn text_item_warnings_translate_the_lost_settings() {
+    let rows = "@msg\tThe text item does not keep its object's {lost}. Add it as a graphic to keep its look and settings.\t\
+                Fehlt: {lost}. Als Grafik ablegen.\n\
+                @msg\tThe text item does not keep its object's {lost}. Add all frames of the text as a graphic to keep its look and settings.\t\
+                Fehlt: {lost}. Alle Rahmen als Grafik ablegen.\n\
+                @msg\tthe text item does not keep the {lost} of its object, groups and layers\tFehlt beim Speichern: {lost}\n\
+                @msg\tSaved {path} with {n} note: {first}\t{path} mit {n} Hinweis gespeichert: {first}\n\
+                text-item-loss\teffects\tEffekte\n\
+                text-item-loss\tfills\tFüllungen\n\
+                variable-list-two\t{0}, {1}\t{0} und {1}\n\
+                variable-list-end\t{0}, {1}\t{0} sowie {1}";
+    let (catalog, problems) = I18n::from_owned([("de".to_string(), String::new(), rows.to_string())], &["de"]);
+    assert!(problems.is_empty(), "{problems:?}");
+    let de = catalog.from_code("de").unwrap();
+    for (lost, shown) in [
+        ("fills", "Füllungen"),
+        ("effects and fills", "Effekte und Füllungen"),
+        ("effects, transparency and fills", "Effekte, transparency sowie Füllungen"),
+        ("effects, fills", "effects, fills"),
+    ] {
+        let warning = format!("The text item does not keep its object's {lost}. Add it as a graphic to keep its look and settings.");
+        assert_eq!(message_in(&catalog, de, &warning), format!("Fehlt: {shown}. Als Grafik ablegen."));
+        assert_eq!(message_in(&catalog, Lang::EN, &warning), warning);
+        let warning =
+            format!("The text item does not keep its object's {lost}. Add all frames of the text as a graphic to keep its look and settings.");
+        assert_eq!(message_in(&catalog, de, &warning), format!("Fehlt: {shown}. Alle Rahmen als Grafik ablegen."));
+    }
+
+    let warning = "the text item does not keep the effects and fills of its object, groups and layers";
+    let saved = crate::io::saved_status("Type to its library", &serde_json::json!({ "warnings": [warning] }));
+    let shown = "Fehlt beim Speichern: Effekte und Füllungen";
+    assert_eq!(note_in(&catalog, de, warning), shown);
+    assert_eq!(message_in(&catalog, de, &saved), format!("Type to its library mit 1 Hinweis gespeichert: {shown}"));
+    assert_eq!(message_in(&catalog, Lang::EN, &saved), saved);
 }
 
 #[test]
@@ -692,9 +740,12 @@ fn a_language_set_by_another_test_leaves_this_one_in_english() {
     assert_eq!(t("Layers"), "Layers");
 }
 
-/// Every bundled catalog is well-formed, and every command id a row names is a command.
+/// Every bundled catalog is well-formed, and every id a row names is a command, an effect or a word of the Fonts
+/// panel or the font pickers.
 #[test]
 fn bundled_catalogs_are_consistent() {
+    use craft::font_manager::{FontsBrowseWords, FontsPanelWords, picker::FontPickerWords};
+    use craft::i18n::WordSet as _;
     let problems = shared().check_all();
     assert!(problems.is_empty(), "{problems:#?}");
     for (code, _, app) in unpacked() {
@@ -706,8 +757,11 @@ fn bundled_catalogs_are_consistent() {
             let known = id == "language.name"
                 || crate::menus::UI_COMMANDS.iter().any(|c| c.0 == id)
                 || vectorcraft_engine::cmd::command_specs().iter().any(|c| c.id == id)
-                || vectorcraft_effects::effect_catalog().iter().any(|e| e.id == id);
-            assert!(known, "{code}: unknown command id {id:?}");
+                || vectorcraft_effects::effect_catalog().iter().any(|e| e.id == id)
+                || FontsBrowseWords::word(id).is_some()
+                || FontsPanelWords::word(id).is_some()
+                || FontPickerWords::word(id).is_some();
+            assert!(known, "{code}: unknown id {id:?}");
         }
     }
 }
@@ -825,12 +879,12 @@ fn language_command_sets_the_preference() {
     }
 }
 
-/// Every `tl!("…")` and `tl_later!("…")` literal in this crate's sources, each file read up to its
-/// first inline test module.
+/// Every `tl!("…")` and `tl_later!("…")` literal in the sources of this crate and of the dialogs' crate, each file
+/// read up to its first inline test module.
 pub fn tl_literals() -> std::collections::BTreeSet<String> {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut literals = std::collections::BTreeSet::new();
-    let mut stack = vec![dir];
+    let mut stack = vec![dir.join("src"), dir.join("../ui-dialogs/src")];
     while let Some(d) = stack.pop() {
         for entry in std::fs::read_dir(&d).into_iter().flatten().flatten() {
             let path = entry.path();
@@ -842,29 +896,62 @@ pub fn tl_literals() -> std::collections::BTreeSet<String> {
             } else if name.ends_with(".rs") && name != "lib.rs" && !name.starts_with("tests") {
                 let text = std::fs::read_to_string(&path).unwrap_or_default();
                 let code = without_test_module(&text);
-                for marker in ["tl!(\"", "tl_later!(\""] {
-                    let mut rest = code;
-                    while let Some(at) = rest.find(marker) {
-                        rest = &rest[at + marker.len()..];
-                        let mut end = 0;
-                        let bytes = rest.as_bytes();
-                        while end < bytes.len() && !(bytes[end] == b'"' && (end == 0 || bytes[end - 1] != b'\\')) {
-                            end += 1;
-                        }
-                        let lit = rest.get(..end).unwrap_or("").replace("\\\"", "\"");
-                        if rest.get(end + 1..end + 2) == Some(")") {
-                            literals.insert(lit);
-                        }
-                    }
-                }
+                literals.extend(tl_literals_in(code));
             }
         }
     }
     literals
 }
 
-/// Crates whose undo steps the History panel lists.
-const UNDO_CRATES: &[&str] = &["engine", "tools", "ui-egui"];
+/// The text of each `tl!("…")` and `tl_later!("…")` literal in `code`, escapes resolved ([`string_literal`]). The
+/// literal may be on a line of its own, where rustfmt puts one that is too long for the macro's line.
+fn tl_literals_in(code: &str) -> Vec<String> {
+    let calls = ["tl!(", "tl_later!("].into_iter().flat_map(|marker| code.match_indices(marker));
+    calls
+        .filter_map(|(at, marker)| {
+            let rest = code[at + marker.len()..].trim_start();
+            if !rest.starts_with('"') {
+                return None;
+            }
+            let (_, end, text) = literal_at(rest, 0)?;
+            let after = rest[end..].trim_start();
+            after.strip_prefix(',').unwrap_or(after).trim_start().starts_with(')').then_some(text).flatten()
+        })
+        .collect()
+}
+
+/// A literal is read on the macro's line or on its own, with or without a comma after it. An argument that only starts
+/// with a literal is no literal.
+#[test]
+fn the_tl_scan_reads_a_literal_on_its_own_line() {
+    let code = r#"
+        tl!("One line");
+        let tip = tl!(
+            "Wrapped \"quote\""
+        );
+        tl_later!(
+            "Later, with a comma",
+        );
+        tl!("Names tl!( in its text");
+        tl!("Not only " + rest);
+        tl!(label);
+    "#;
+    assert_eq!(tl_literals_in(code), ["One line", "Wrapped \"quote\"", "Names tl!( in its text", "Later, with a comma"]);
+}
+
+/// The report lists the tooltips of the Start Arrow switch and of the Point Options rows, which are too long for one line.
+#[test]
+fn untranslated_report_checks_the_control_bar_switches() {
+    let literals = tl_literals();
+    let start_arrow = "With the Width tool, shows an arrow beside a selected or hovered closed path whose stroke has a width profile; drag it to move where the profile starts.";
+    assert!(literals.contains(start_arrow));
+    let missing: Vec<&str> = crate::menus::point_options::OPTIONS.iter().map(|option| option.tip).filter(|tip| !literals.contains(*tip)).collect();
+    assert!(missing.is_empty(), "{missing:?}");
+}
+
+/// Crates whose undo steps the History panel lists. Crates grouped together call one another's functions, so they are
+/// read as one.
+const UNDO_CRATES: &[&[&str]] = &[&["engine"], &["tools"], &["ui-egui", "ui-dialogs"]];
 
 /// Calls whose first argument names an undo step.
 const UNDO_MARKERS: &[&str] = &[".edit(", "begin_interaction(", "Action::Begin(", "begin_named_undo_group(Some("];
@@ -924,8 +1011,8 @@ fn undo_scan() -> UndoScan {
     let mut out = std::collections::BTreeSet::new();
     let mut templates = std::collections::BTreeSet::new();
     let mut formatted = std::collections::BTreeSet::new();
-    for krate in UNDO_CRATES {
-        let files = undo_sources(&crates.join(krate).join("src"));
+    for group in UNDO_CRATES {
+        let files: Vec<String> = group.iter().flat_map(|krate| undo_sources(&crates.join(krate).join("src"))).collect();
         let fns: Vec<SourceFn> = files.iter().enumerate().flat_map(|(i, t)| source_fns(i, t)).collect();
         // Functions whose `label` parameter reaches a marker, directly or through one another.
         let mut forwards = vec![false; fns.len()];
@@ -1321,6 +1408,7 @@ fn dump_source_strings() {
         let (one, other) = crate::panels::history::SUBJECT_PLURAL;
         all.extend([one.to_string(), other.to_string()]);
         all.extend(runtime_choice_names().into_iter().map(str::to_string));
+        all.extend(TEXT_ITEM_LOSSES.map(String::from));
         let text: String = all.iter().map(|s| format!("{}\n", s.replace('\\', "\\\\").replace('\n', "\\n").replace('\t', "\\t"))).collect();
         assert_eq!(text.lines().count(), all.len(), "the dump holds each string on one line");
         let names = runtime_choice_names();
@@ -1535,6 +1623,7 @@ fn toggled_labels() -> Vec<String> {
         "view.gradientAnnotator",
         "view.livePaintGaps",
         "view.curvatureComb",
+        "view.fontMetricGuides",
         "view.artboards",
         "view.template",
         "view.rulers",
@@ -1570,8 +1659,8 @@ fn has_message_row(catalog: &I18n, lang: Lang, m: &str) -> bool {
 /// Prints, per language, the strings its catalog has no row for: menu strings (titles, submenus,
 /// items, headers, command labels and menu paths), `tl!` and `tl_later!` literals (both under
 /// "tl! strings"), undo step names and their templates, the menu labels with the Show/Hide pairs and the context menu, render-site labels,
-/// status and error messages, PostScript error meanings, default swatch names, run-time choice names
-/// and the words of the Missing Profile and Embedded Profile Mismatch questions. The interface
+/// status and error messages, text item loss names, PostScript error meanings, default swatch names,
+/// run-time choice names and the words of the Missing Profile and Embedded Profile Mismatch questions. The interface
 /// shows a missing string in English, so a gap never fails this test; its assertions catch a scan
 /// that stopped finding strings. `cargo xtask ci` and `cargo xtask i18n-report` run it with
 /// `--nocapture`.
@@ -1674,6 +1763,7 @@ fn untranslated_report() {
     for code in COMPLETE_MESSAGES {
         let lang = lang(code);
         add(code, "messages", messages.iter().filter(|m| !has_message_row(&catalog, lang, m)).cloned().collect::<BTreeSet<_>>());
+        add(code, "text item loss names", text_item_loss_gaps(&catalog, lang));
         let meanings = vectorcraft_eps::POSTSCRIPT_ERRORS.iter().filter(|(_, m)| message(lang, m) == *m).map(|(_, m)| m.to_string());
         add(code, "PostScript error meanings", meanings.collect());
     }
@@ -1720,8 +1810,8 @@ fn untranslated_report() {
 /// The status and error messages [`untranslated_report`] checks: the message literals of
 /// [`MESSAGE_CRATES`], the phrases a parameter schema's error builds at run time
 /// ([`SCHEMA_PHRASES`]), path operation errors ([`path_op_messages`]), the compensation warning
-/// that arrives in command replies, and the templates of a paste that dropped features: its message
-/// and the line for an unknown feature.
+/// that arrives in command replies, the templates for a paste that dropped features, and the warnings
+/// for settings a text item does not keep.
 fn reported_messages() -> std::collections::BTreeSet<String> {
     let mut messages = message_literals();
     messages.extend(SCHEMA_PHRASES.iter().map(|p| p.to_string()));
@@ -1729,6 +1819,7 @@ fn reported_messages() -> std::collections::BTreeSet<String> {
     messages.insert(vectorcraft_engine::cmd::colormgmt::CMYK_BPC_WARNING.to_string());
     messages.insert(crate::sysclip::PASTED_WITH_LOSSES.join("|"));
     messages.insert(crate::sysclip::UNKNOWN_FEATURE.to_string());
+    messages.extend(TEXT_ITEM_LOSS_WARNINGS.map(String::from));
     messages
 }
 
@@ -1791,6 +1882,31 @@ fn untranslated_report_checks_the_names_of_background_jobs() {
     for title in ["Opening {name}", "Converting {name}"] {
         assert!(reported.contains(title), "the report skips {title:?}");
     }
+}
+
+/// The text item setting names whose context has no row in `lang`.
+fn text_item_loss_gaps(catalog: &I18n, lang: Lang) -> std::collections::BTreeSet<String> {
+    TEXT_ITEM_LOSSES.into_iter().filter(|name| catalog.get(lang, TEXT_ITEM_LOSS_CONTEXT, name).is_none()).map(String::from).collect()
+}
+
+/// The text item warnings and the setting names without a contextual row appear in the report.
+#[test]
+fn untranslated_report_checks_text_item_losses() {
+    let reported = reported_messages();
+    let saved = "the text item does not keep the {lost} of its object, groups and layers";
+    assert!(reported.contains(saved), "the report skips {saved:?}");
+    let added = "The text item does not keep its object's {lost}. Add it as a graphic to keep its look and settings.";
+    assert!(reported.contains(added), "the report skips {added:?}");
+    let reported_warnings = TEXT_ITEM_LOSS_WARNINGS.iter().filter(|warning| reported.contains(**warning)).count();
+    assert_eq!(reported_warnings, TEXT_ITEM_LOSS_WARNINGS.len(), "the report skips a warning");
+    let rows = "text-item-loss\teffects\tEffekte\n\tfills\tFüllungen";
+    let (catalog, problems) = I18n::from_owned([("de".to_string(), String::new(), rows.to_string())], &["de"]);
+    assert!(problems.is_empty(), "{problems:?}");
+    let de = catalog.from_code("de").unwrap();
+    let gaps = text_item_loss_gaps(&catalog, de);
+    assert!(!gaps.contains("effects"), "a translated setting is not listed");
+    assert!(gaps.contains("fills"), "a setting translated in another context only is listed");
+    assert_eq!(gaps.len() + 1, TEXT_ITEM_LOSSES.len(), "every other setting is listed: {gaps:?}");
 }
 
 /// The untranslated report checks the messages of the effects, of the crates whose errors the
@@ -2669,8 +2785,25 @@ const COMPLETE_MESSAGES: &[&str] = &[
 /// 3D solids). Path operation errors come from craft-libs ([`path_op_messages`]), and the tools'
 /// statuses have a scan of their own ([`tool_statuses`]).
 const MESSAGE_CRATES: &[&str] = &[
-    "ui-egui", "engine", "doc", "format", "svg", "pdf", "eps", "text", "plugins", "metafile", "cad", "trace", "js", "effects", "color", "render",
-    "three-d", "freehand",
+    "ui-egui",
+    "engine",
+    "doc",
+    "format",
+    "svg",
+    "pdf",
+    "eps",
+    "text",
+    "plugins",
+    "metafile",
+    "cad",
+    "trace",
+    "js",
+    "effects",
+    "color",
+    "render",
+    "three-d",
+    "freehand",
+    "ui-dialogs",
 ];
 
 /// Where a message literal starts: a status, an error value, a `thiserror` message.

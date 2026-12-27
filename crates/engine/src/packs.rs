@@ -14,13 +14,14 @@
 //! own ([`run_in_background`]) and [`crate::Session::poll_language_packs`] lays out the documents
 //! again when one ends; elsewhere they return once installed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
 pub use craft_font_store::Cancel;
+use vectorcraft_text::hyphen;
 
 /// One pack the pack index lists.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,6 +40,13 @@ pub struct Pack {
     pub spelling: bool,
     /// Whether it has hyphenation patterns.
     pub hyphenation: bool,
+}
+
+impl Pack {
+    /// Whether type in its language breaks at its hyphenation patterns once it is installed.
+    pub fn hyphenates(&self) -> bool {
+        self.hyphenation && hyphen::language_reads_pack_patterns(Some(&self.locale))
+    }
 }
 
 /// Where packs come from and go to: the font store ([`use_font_store`]), or a stand-in in tests.
@@ -108,8 +116,7 @@ fn jobs() -> MutexGuard<'static, Jobs> {
 pub fn set_backend(backend: Option<Arc<dyn Backend>>) {
     let dir = backend.as_ref().map(|b| b.packs_dir());
     *BACKEND.write().unwrap_or_else(PoisonError::into_inner) = backend;
-    craft_proof::packs::set_packs_dir(dir);
-    changed();
+    changed(|| craft_proof::packs::set_packs_dir(dir));
 }
 
 /// The backend [`set_backend`] set.
@@ -131,6 +138,11 @@ pub fn run_in_background(on: bool) {
     BACKGROUND.store(on, Ordering::Relaxed);
 }
 
+/// Whether installs run on a thread of their own ([`run_in_background`]).
+pub(crate) fn runs_in_background() -> bool {
+    BACKGROUND.load(Ordering::Relaxed)
+}
+
 /// Goes up each time the installed packs change ([`crate::Session::poll_language_packs`]).
 pub fn generation() -> u64 {
     GENERATION.load(Ordering::Relaxed)
@@ -148,10 +160,14 @@ fn fetched<T>(r: T) -> T {
     r
 }
 
-/// Read the packs folder again: spelling and hyphenation in its languages change.
-fn changed() {
-    craft_proof::packs::reload();
+/// Runs `read`, which has craft-proof read the packs folder again: spelling and hyphenation in its
+/// languages change, and what was laid out before is laid out again. Type measured before may break
+/// its lines elsewhere, so it is measured again as after a change of the fonts
+/// ([`crate::Session::poll_fonts`]).
+fn changed(read: impl FnOnce()) {
+    hyphen::change_language_packs(read);
     GENERATION.fetch_add(1, Ordering::Relaxed);
+    crate::cmd::fonts::packs_changed();
 }
 
 /// Whether an install or an index fetch is running.
@@ -299,7 +315,8 @@ pub fn refresh() -> Result<Outcome, String> {
 }
 
 /// Installs the pack for `locale` (fetching the index first when it doesn't list it). Needs
-/// downloads on. Spelling and hyphenation in that language use it once it is installed.
+/// downloads on. Spelling in that language uses it once it is installed, and so does hyphenation
+/// where [`Pack::hyphenates`] says so.
 pub fn install(locale: &str) -> Result<Outcome, String> {
     let b = backend().ok_or_else(no_backend)?;
     if !b.downloads_on() {
@@ -323,7 +340,7 @@ pub fn install(locale: &str) -> Result<Outcome, String> {
             // craft-proof reads the new pack before the job ends, so a caller that sees no
             // install running sees the pack installed (`proof.packs`, `busy`).
             if r.is_ok() {
-                changed();
+                changed(craft_proof::packs::reload);
             }
             let mut j = jobs();
             j.installing.remove(&l);
@@ -368,7 +385,7 @@ pub fn remove(locale: &str) -> Result<(), String> {
         return Err(format!("the {locale} pack is still installing"));
     }
     let r = b.remove(locale);
-    changed();
+    changed(craft_proof::packs::reload);
     let mut j = jobs();
     match &r {
         Ok(()) => j.errors.remove(locale),
@@ -380,8 +397,8 @@ pub fn remove(locale: &str) -> Result<(), String> {
 /// Most languages [`missing`] reports for one document.
 const MAX_MISSING: usize = 16;
 
-/// A language the document's type is in that spelling (and hyphenation) can't check yet: what
-/// the missing-pack bar offers.
+/// A language the document's type is in that has no spelling dictionary yet: what the missing-pack
+/// bar offers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Missing {
     /// The type's language tag (`hi`, `sr-Latn`).
@@ -389,24 +406,40 @@ pub struct Missing {
     /// The pack the index lists for it; `None` before the index is first fetched, when whether
     /// there is one isn't known yet.
     pub pack: Option<Pack>,
+    /// Whether hyphenation needs the pack too ([`needs_pack_to_hyphenate`]), not only spelling.
+    pub hyphenation: bool,
+}
+
+/// Whether type in the language `tag` hyphenates only once its Language pack is installed: it has
+/// no break points of its own in this build, and `pack` gives it some. With no `pack`, before the
+/// index is first fetched, that is only known of the languages whose pack is known to have patterns.
+pub fn needs_pack_to_hyphenate(tag: &str, pack: Option<&Pack>) -> bool {
+    // The type's tag decides: `spa` breaks at the patterns of the `es` pack, and `es` at the bundled ones.
+    let from_pack = |p: &Pack| p.hyphenation && hyphen::language_reads_pack_patterns(Some(tag));
+    !hyphen::language_has_patterns(Some(tag)) && pack.map_or_else(|| hyphen::language_pack_has_patterns(Some(tag)), from_pack)
 }
 
 /// Of the language tags `tags` (a document's type's, in order, repeats allowed), those with no
 /// dictionary: each with the pack the index lists for it, or, before the index is first fetched,
 /// with none. A language the fetched index has no pack for is left out, and so is any language
-/// while there is no store to install into ([`crate::cmd::packs::missing`] reads the tags).
+/// while there is no store to install into ([`crate::cmd::packs::missing`] reads the tags). At most
+/// [`MAX_MISSING`] are listed. When plain Portuguese is one of them, a region of Portuguese that comes
+/// after the last is listed too, and the plain one makes room.
 pub fn missing_of<'a>(tags: impl IntoIterator<Item = &'a str>) -> Vec<Missing> {
     if backend().is_none() {
         return Vec::new();
     }
     let index = available();
     let mut out: Vec<Missing> = Vec::new();
-    let mut seen: Vec<&str> = Vec::new();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
     for tag in tags {
-        if seen.contains(&tag) {
+        // A full list is read on only for the region that goes before plain Portuguese.
+        if out.len() >= MAX_MISSING && !names_portuguese_region(tag) {
             continue;
         }
-        seen.push(tag);
+        if !seen.insert(tag) {
+            continue;
+        }
         // English spells from built-in data; a tag that is no language (`und`, `zxx`) has none.
         let lang = craft_proof::ProofLang::from_tag(Some(tag));
         if lang == craft_proof::ProofLang::Other || lang.is_english() || craft_proof::missing_dictionary(Some(tag)).is_none() {
@@ -417,23 +450,126 @@ pub fn missing_of<'a>(tags: impl IntoIterator<Item = &'a str>) -> Vec<Missing> {
             continue;
         }
         // Two tags of one pack (`nl`, `nl-BE`) offer it once.
-        if pack.is_some() && out.iter().any(|m| m.pack == pack) {
-            continue;
+        if pack.is_some()
+            && let Some(at) = out.iter().position(|m| m.pack == pack)
+        {
+            if is_plain_portuguese(tag) || !out.get(at).is_some_and(|m| is_plain_portuguese(&m.tag)) {
+                continue;
+            }
+            // The offer for `pt` becomes the one for `pt-BR`, after the regions that come before it.
+            out.remove(at);
         }
-        out.push(Missing { tag: tag.to_string(), pack });
-        if out.len() >= MAX_MISSING {
+        let hyphenation = needs_pack_to_hyphenate(tag, pack.as_ref());
+        out.push(Missing { tag: tag.to_string(), pack, hyphenation });
+        // Once this many keep their place, no later tag changes the list.
+        if out.iter().filter(|m| !is_plain_portuguese(&m.tag)).count() >= MAX_MISSING {
             break;
+        }
+    }
+    regions_before_plain_portuguese(&mut out);
+    out.truncate(MAX_MISSING);
+    out
+}
+
+/// Whether `tag` is Portuguese that names neither Brazil nor a region that writes as Portugal does.
+/// A POSIX tail (`pt.UTF-8`, `pt@br`) names no region.
+fn is_plain_portuguese(tag: &str) -> bool {
+    let locale = tag.trim().split(['.', '@']).next().unwrap_or("");
+    craft_proof::ProofLang::from_tag(Some(tag)) == craft_proof::ProofLang::Pt && region_of(locale).is_none_or(|r| !r.eq_ignore_ascii_case("br"))
+}
+
+/// Whether `tag` is Portuguese of Brazil or of a region that writes as Portugal does.
+fn names_portuguese_region(tag: &str) -> bool {
+    let primary = tag.trim().split(['-', '_', '.', '@']).next().unwrap_or("");
+    (primary.eq_ignore_ascii_case("pt") || primary.eq_ignore_ascii_case("por")) && !is_plain_portuguese(tag)
+}
+
+/// Moves the offers for plain Portuguese behind those for Portuguese of a region. Either pack serves
+/// plain Portuguese, and one installed for it would end the region's offer.
+fn regions_before_plain_portuguese(offers: &mut [Missing]) {
+    let last = offers.iter().rposition(|m| names_portuguese_region(&m.tag));
+    if let Some(up_to_region) = last.and_then(|last| offers.get_mut(..=last)) {
+        up_to_region.sort_by_key(|m| is_plain_portuguese(&m.tag));
+    }
+}
+
+/// The pack that spell-checks a language tag: the whole tag's (`pt-pt`), else each shorter prefix's
+/// (`sr-latn` for `sr-Latn-RS`, `nl` for `nl-NL`), the first `packs` lists. A variant after the
+/// region is tried without the region before the region alone (`ca-ES-valencia` is the
+/// `ca-valencia` pack's). A tag in its language's default script
+/// ([`vectorcraft_doc::setup::default_script`]) tries the same fallbacks without the script after
+/// the ones with it (`sa-deva-in`, `sa-deva`, `sa-in`, `sa`). A tag in another script keeps it
+/// (`ks-Deva-IN` tries `ks-deva-in` and `ks-deva`), and one without a script tries the default one
+/// last (`sr-cyrl` for `sr`). With no known default, the usual prefixes apply. An extended language
+/// before the script is left out after the prefixes with it (`zh-yue-Hant-HK` tries `zh-yue-hant-hk`,
+/// `zh-yue-hant`, `zh-hant-hk` and `zh-hant`).
+/// `None` for English and for a tag no pack with a dictionary is for.
+pub fn pack_for_tag<'a>(tag: &str, packs: &'a [Pack]) -> Option<&'a Pack> {
+    pack_locales(tag).iter().find_map(|c| packs.iter().find(|p| p.spelling && &p.locale == c))
+}
+
+/// The pack locales [`pack_for_tag`] tries for `tag`, best first: its [`pack_candidates`], and the
+/// locale that craft-proof reads the tag as, whose pack it spells and hyphenates the type with. That
+/// is `pt-br` for Portuguese with no region (`pt`; `pt-pt` where that is not listed), `pt-pt` for the
+/// regions that write as Portugal does (`pt-AO`), `de-ch` for Liechtenstein (`de-LI`) and the tag with
+/// the two-letter code for a language named with three (`es-mx` for `spa-MX`). None for English.
+fn pack_locales(tag: &str) -> Vec<String> {
+    use craft_proof::ProofLang;
+
+    let mut out = pack_candidates(tag);
+    let Some(whole) = out.first().cloned() else { return out };
+    let lang = ProofLang::from_tag(Some(&whole));
+    if lang.is_english() {
+        return Vec::new();
+    }
+    if matches!(lang, ProofLang::Pack(_)) {
+        // The region's own pack comes before the one of the language alone.
+        let read_as = lang.tag().into_owned();
+        if !out.contains(&read_as) {
+            out.insert(1, read_as);
+        }
+        return out;
+    }
+    // An encoding or a modifier (`de_AT.UTF-8`) is no part of a pack's locale.
+    let locale = whole.split(['.', '@']).next().unwrap_or("");
+    if locale != whole {
+        out = pack_candidates(locale);
+    }
+    let code = lang.code();
+    let (primary, rest) = locale.split_at(locale.find('-').unwrap_or(locale.len()));
+    if !code.is_empty() && primary != code {
+        out.extend(pack_candidates(&format!("{code}{rest}")));
+    }
+    // The locales of the tag's region or variant come before those of its script or language alone, under both codes.
+    let general = |c: &String| region_of(c).is_none() && !names_variant(c);
+    out.sort_by_key(general);
+    // The region counts wherever the tag has it, also after a script (`es-Latn-MX`), and after the variant
+    // (`es-latn-tradnl` for `es-Latn-AR-tradnl`).
+    if let Some(regional) = region_of(locale).map(|region| format!("{code}-{region}")).filter(|r| !out.contains(r)) {
+        let at = out.iter().position(general).unwrap_or(out.len());
+        out.insert(at, regional);
+    }
+    if lang == ProofLang::Pt {
+        out.push("pt-br".to_string());
+        // Portugal's pack serves plain Portuguese too, so it is offered where Brazil's is not listed.
+        if is_plain_portuguese(locale) {
+            out.push("pt-pt".to_string());
         }
     }
     out
 }
 
-/// The pack for a language tag: the whole tag's (`pt-pt`), else each shorter prefix's
-/// (`sr-latn` for `sr-Latn-RS`, `nl` for `nl-NL`), the first `packs` lists. A variant after the
-/// region is tried without the region before the region alone (`ca-ES-valencia` is the
-/// `ca-valencia` pack's). `None` for English and for a tag no pack is for.
-pub fn pack_for_tag<'a>(tag: &str, packs: &'a [Pack]) -> Option<&'a Pack> {
-    pack_candidates(tag).iter().find_map(|c| packs.iter().find(|p| &p.locale == c))
+/// The region that a tag without its POSIX tail names: the first region subtag after the language and
+/// before a singleton (`x` for private use, `u` and the other extensions).
+fn region_of(locale: &str) -> Option<&str> {
+    locale.split(['-', '_']).skip(1).take_while(|subtag| subtag.len() != 1).find(|subtag| is_region(subtag))
+}
+
+/// Whether a tag without its POSIX tail names a variant (`valencia`, `1996`) before a singleton: a subtag of five or
+/// more characters, or of four that start with a digit.
+fn names_variant(locale: &str) -> bool {
+    let is_variant = |s: &str| s.len() > 4 || (s.len() == 4 && s.starts_with(|c: char| c.is_ascii_digit()));
+    locale.split(['-', '_']).skip(1).take_while(|subtag| subtag.len() != 1).any(is_variant)
 }
 
 /// Whether `subtag`, after a tag's language (and script), is a region: two letters or three digits.
@@ -441,25 +577,46 @@ fn is_region(subtag: &str) -> bool {
     (subtag.len() == 2 && subtag.bytes().all(|b| b.is_ascii_alphabetic())) || (subtag.len() == 3 && subtag.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// The pack locales [`pack_for_tag`] tries for `tag`, best first.
+/// The pack locales that the subtags of `tag` name, best first.
 fn pack_candidates(tag: &str) -> Vec<String> {
     // A tag is a handful of short subtags; anything longer is junk and only its start is read.
     let tag: String = tag.trim().chars().take(64).collect::<String>().replace('_', "-").to_ascii_lowercase();
-    let parts: Vec<&str> = tag.split('-').collect();
+    let mut parts: Vec<&str> = tag.split('-').collect();
     let base = parts.first().copied().unwrap_or("");
     if base.is_empty() || base == "en" {
         return Vec::new();
     }
+    let script = vectorcraft_doc::setup::script_index(&parts);
+    let default_script = vectorcraft_doc::setup::default_script(base);
     let mut out: Vec<String> = Vec::new();
-    for n in (1..=parts.len()).rev() {
-        let prefix = parts.get(..n).unwrap_or_default();
-        // The prefix, then without its regions: the variant's pack before the region alone.
-        let stripped: Vec<&str> = prefix.iter().enumerate().filter(|(i, p)| *i == 0 || !is_region(p)).map(|(_, p)| *p).collect();
-        for c in [prefix.join("-"), stripped.join("-")] {
-            if !out.contains(&c) {
-                out.push(c);
+    let mut add_prefixes = |parts: &[&str], min_len: usize| {
+        for n in (min_len..=parts.len()).rev() {
+            let prefix = parts.get(..n).unwrap_or_default();
+            // The prefix, then without its regions: the variant's pack before the region alone.
+            let stripped: Vec<&str> = prefix.iter().enumerate().filter(|(i, p)| *i == 0 || !is_region(p)).map(|(_, p)| *p).collect();
+            for c in [prefix.join("-"), stripped.join("-")] {
+                if !out.contains(&c) {
+                    out.push(c);
+                }
             }
         }
+    };
+    match (script, default_script) {
+        (Some(at), Some(default)) => {
+            add_prefixes(&parts, at + 1);
+            // The language and the script without the extended language between them.
+            let plain: Vec<&str> = std::iter::once(base).chain(parts.iter().skip(at).copied()).collect();
+            add_prefixes(&plain, 2);
+            if parts.get(at) == Some(&default) {
+                parts.remove(at);
+                add_prefixes(&parts, 1);
+            }
+        }
+        (None, Some(default)) => {
+            add_prefixes(&parts, 1);
+            out.push(format!("{base}-{default}"));
+        }
+        (_, None) => add_prefixes(&parts, 1),
     }
     out
 }

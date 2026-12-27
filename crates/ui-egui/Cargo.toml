@@ -18,10 +18,14 @@ bundled-fonts = ["vectorcraft-engine/bundled-fonts"]
 # panels and dialogs draw in egui's built-in fonts, which lack some symbols they show (→ ▾ ● ✓);
 # `theme::install_fonts` binds their families either way.
 interface-fonts = []
+# The harness of the interface's tests (`src/testing.rs`), for the `vectorcraft-ui-egui-tests` crates.
+# Only dev-dependencies turn it on (enforced by `cargo xtask layers`), so no shipped app has it.
+testing = ["craft/ui-testing", "vectorcraft-text/test-fonts", "vectorcraft-plugins/test-steady", "vectorcraft-ui-dialogs/testing"]
 
 [dependencies]
 craft = { workspace = true, features = [
     "ui",
+    "artcraft-ui",
     "automation",
     "cms",
     "color-ui",
@@ -68,7 +72,9 @@ vectorcraft-eps = { workspace = true }
 vectorcraft-format = { workspace = true }
 # The Cut dialog's Send (src/dialogs/cut.rs): the send and its progress; the desktop adds the ports below.
 vectorcraft-cut = { workspace = true }
-egui = { workspace = true, features = ["bytemuck", "default_fonts", "monochrome_emoji_fonts"] }
+# The dialogs that reach the app through a trait (`src/dialogs/shared.rs` implements it).
+vectorcraft-ui-dialogs = { workspace = true }
+egui ={ workspace = true, features = ["bytemuck", "default_fonts", "monochrome_emoji_fonts"] }
 # With egui's `bytemuck`: hands rendered rasters to egui images in their own buffers (`canvas::color_image_owned`).
 # `default_fonts`: egui 0.37 makes its bundled faces opt-in, and a dependency's dev-features do not
 # reach our tests; `theme::install_fonts` starts from `FontDefinitions::default()`, which is empty
@@ -99,7 +105,19 @@ tempfile = "3"
 # server and the Agents page of Preferences (`automation-agents`), and the default agent folder (`control-agents`).
 # The Craft apps' shared font store with its built-in font list (`src/font_downloads.rs`).
 # The user's font library, read only (`font-marks`, `src/font_library.rs`).
-craft = { workspace = true, features = ["dialogs", "update", "automation-agents", "control-agents", "font-store-bundled-index", "font-marks"] }
+# The ArtCraft account service and the Craft apps' shared sign-in (`src/artcraft_account/desktop.rs`).
+# Pictures made at ArtCraft, with their records on this computer (`src/artcraft_generate/desktop.rs`).
+craft = { workspace = true, features = [
+    "dialogs",
+    "update",
+    "artcraft-account",
+    "artcraft-account-generate",
+    "automation-agents",
+    "control-agents",
+    "font-store-bundled-index",
+    "font-marks",
+    "suite-account",
+] }
 # The local date and time the status bar's Date and Time readout shows (`chrono::Local`). Already in
 # Cargo.lock with the time-zone crates `clock` uses.
 chrono = { workspace = true, features = ["clock"] }
@@ -140,11 +158,15 @@ egui_extras = { workspace = true }
 vectorcraft-apischema = { workspace = true }
 vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 vectorcraft-testkit = { workspace = true }
-vectorcraft-doc = { workspace = true, features = ["swatch-scans", "visual-box-count"] }
+# FreeHand data built in code, for the clipboard tests.
+vectorcraft-freehand = { workspace = true, features = ["synth"] }
+vectorcraft-doc = { workspace = true, features = ["swatch-scans", "visual-box-count", "image-room"] }
 vectorcraft-tools = { workspace = true, features = ["testing"] }
 # A variable font built in code (no font file is committed).
 vectorcraft-text = { workspace = true, features = ["test-fonts"] }
 vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
+# The counters and readers of the dialogs that moved there.
+vectorcraft-ui-dialogs = { workspace = true, features = ["testing"] }
 wat = { workspace = true }
 # Compresses bad catalogs for the i18n unpacking tests.
 brotli = { version = "9", default-features = false, features = ["std"] }
@@ -163,10 +185,9 @@ brotli = { version = "9", default-features = false, features = ["std"] }
 reads = [
     "crates/engine/src/cmd/addons/cutting/banner.rs",
     "crates/plugins/tests/fixtures/desaturate.wasm",
+    "crates/ui-dialogs/src",
     "docs/brand/artcraft-mark-black.png",
     "docs/brand/artcraft-mark.png",
     "docs/control-protocol.md",
     "docs/mcp.md",
-    "packaging/macos/nightly-lib.sh",
-    "packaging/macos/nightly_plist.py",
 ]

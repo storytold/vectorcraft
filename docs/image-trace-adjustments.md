@@ -17,6 +17,7 @@ its current location. Opening the controls does not add a document undo step.
 | Noise | 1–100 px | Suppresses small connected regions; higher values remove more small details. |
 | Method | Abutting / Overlapping | Chooses shared boundaries or stacked overlapping paths. |
 | Create | Fills / Strokes | Creates filled areas, stroked lines, or both. |
+| Variable Width (with Strokes) | Off / On | Gives each line one width, or the widths it has along its length. |
 | Ignore Color | Color picker | Leaves out the selected color (white by default). |
 
 The built-in presets other than Auto Color and Flat Logo all use Paths 50, and so do their enhanced
@@ -82,6 +83,14 @@ does not recolor the trace. Colors from other swatch libraries are also unlinked
 joined through pixels above, below or to either side, and traces the areas of it that other colors
 enclose: black line work inside a panel stays when the black around the panel is left out. Flat Logo
 leaves out every white area whatever `ignoreBackground` is.
+
+**Variable Width.** Create › Strokes gives each line one width, the middle one of the widths measured
+along it. Variable Width (`"variableWidth": true` beside `"strokes": true`), an option of
+VectorCraft's own that is off by default, gives a line that swells or tapers a stroke with a width
+profile, which the Width tool edits. The width has to change along the line by at least 15% of its
+widest point, and by at least half a pixel, or 1.25 pixels where the image has no anti-aliasing;
+other lines keep one width. Where lines meet and one of them varies, each part between ends and junctions
+is a path of its own, because a path has one width profile.
 
 **Document Library** traces with the library's colors as they are. Each pixel takes the library
 color nearest to it in lightness and hue, with a difference in hue or chroma counted three times
@@ -199,6 +208,39 @@ make more than 8,000,000 anchor points (2,000,000 on the web) is refused to prot
 raise Noise, lower Paths or Colors, or pick a lower-fidelity preset. A trace keeps
 about 90 bytes an anchor; a 4000 × 3000 photo at Limited 64 colors, Paths 90, Corners 25 and Noise 4
 makes about 1.9 million.
+
+**AI Enlarge.** On the desktop, the AI Enlarge checkbox enlarges a small picture four times with a model
+before tracing it, for cleaner edges. It is VectorCraft's own feature. The model runs on this computer and
+uses no credits, but the person has to be signed in to ArtCraft. It is on for pictures that are not traced
+yet, until the person turns it off. The Image Trace panel has it, and so do the Quick Actions of a selected
+image and the Image Trace section in Properties. The line under it says what it does, or why the picture is
+traced at its own size:
+
+- Nobody is signed in. Sign In opens Preferences › ArtCraft Account and starts the sign-in.
+- The picture has more than 512 pixels on a side.
+- The settings trace photos, such as High Fidelity Photo.
+- The settings can't trace the enlarged picture. Flat Logo refuses some pictures.
+- The picture could not be enlarged. Try Again traces it again.
+- The picture was traced before the person signed in. Try Again traces it again.
+- The model's file was not downloaded. Try Again allows the download once more.
+
+The first trace that uses it downloads the model's file (19 MB) once. Cancel in the progress window stops
+the download, and the picture is traced at its own size. After a download that failed or was canceled, traces
+do not start it again until Try Again or the checkbox asks for it.
+
+The result has the picture's size and place, and the document keeps the original picture. With the color
+presets, Noise, the path tolerance and the smallest region that Auto Color keeps of a rare color are scaled with
+the picture, so they keep their meaning. The setting is stored with the trace and in presets that are saved, it
+does not turn the preset into Custom, and existing traces stay as they are.
+
+In the params of `imageTrace.make` or `imageTrace.makeAndExpand`, `"enlarge": true` asks for it. Left
+out, it is off, unless the saved preset that the command names has it on; `"enlarge": false` turns that off.
+The reply's `enlarge` says what came of it: `used`, `tooLarge`, `photo`, `signedOut`, `refused` or `failed`. With
+`refused` and `failed`, the reply's `warnings` say it too, except that after a download that failed or was canceled,
+later traces do not repeat it. A command never downloads the model's file and can't sign anyone in; without either,
+the picture is traced at its own size. Like every command, it answers when the trace is done, and enlarging adds up
+to several seconds for a 512 × 512 picture. The web app has no AI Enlarge.
+
 **Tracing in the background.** On the desktop a trace runs on a thread of its own, so the window
 keeps answering while a photo or a large image is traced (#3098). Make, Make and Expand, the task
 bar's Image Trace and the panel's Trace and presets start it. The status bar says "Tracing the
@@ -216,4 +258,6 @@ The terminology and general control behavior are described in the
 Regression coverage: `crates/ui-egui/src/panels/image_trace.rs` tests opening the panel,
 a quick trace leaving it as it was, repeated opening, floating ownership, slider commits, visible threshold
 changes, undo, and the Properties entry point. Tracing in the background:
-`crates/ui-egui/src/tests/trace_runs.rs`. Tracer tests live in `crates/trace/src/tests.rs`.
+`crates/ui-egui/src/tests/trace_runs.rs`. AI Enlarge:
+`crates/engine/src/cmd/buildcmds/trace_enlarge/tests.rs`, `crates/ui-egui/src/ai_enlarge/tests.rs` and
+`crates/ui-egui/src/panels/image_trace/enlarge/tests.rs`. Tracer tests live in `crates/trace/src/tests.rs`.

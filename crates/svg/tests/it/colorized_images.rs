@@ -237,6 +237,25 @@ fn uncolorized_and_color_image_controls_keep_original_paths() {
     assert_eq!(out.warnings, ["an image couldn't be decoded and is missing from the picture"]);
 }
 
+/// An image with neither pixels nor a linked file is left out with a warning. One with a linked file
+/// names that file and gives none.
+#[test]
+fn an_image_with_neither_pixels_nor_a_link_is_noted() {
+    let mut d = document(bilevel(), None);
+    d.images.remove("source");
+    let id = d.layers[0].children().unwrap()[0].id;
+    let options = ExportOptions { artboard: Some(0), ..Default::default() };
+    let out = export_full(&d, &options, None);
+    assert!(!out.svg.contains("<image"), "{}", out.svg);
+    assert_eq!(out.warnings, ["an image couldn't be decoded and is missing from the picture"]);
+
+    let NodeKind::Image(im) = &mut d.node_mut(id).unwrap().kind else { panic!("{id:?} is not an image") };
+    im.link = Some(LinkInfo::new("/original/gray.tiff"));
+    let out = export_full(&d, &options, None);
+    assert!(out.svg.contains("href=\"/original/gray.tiff\""), "{}", out.svg);
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+}
+
 /// An opaque colorized image hides what is below its white pixels in both profiles: its color over
 /// white is in its pixels, with no mask.
 #[test]

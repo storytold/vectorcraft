@@ -341,6 +341,90 @@ fn a_turned_intertwine_tier_uncovers_an_end() {
     }
 }
 
+/// Alt over a selected clip group converts an anchor or a segment only where the clipping mask shows
+/// it, so the cursor does not offer the corner and the edge that the mask hides.
+#[test]
+fn alt_converts_nothing_a_clipping_mask_hides() {
+    let (d, g, _, _) = doc_with_masked_square();
+    let mut s = Selection::default();
+    s.add(g);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let outline = ToolContext { outline: true, ..c };
+    let alt = Mods { alt: true, ..Mods::default() };
+    // The hidden corner and edge of the art, then those of the clipping path.
+    for (x, y, cursor) in
+        [(350.0, 350.0, Cursor::Pen), (350.0, 450.0, Cursor::Pen), (400.0, 400.0, Cursor::AnchorPoint), (400.0, 450.0, Cursor::ReshapeSegment)]
+    {
+        assert_eq!(alt_converts(&c, Point::new(x, y), alt), cursor != Cursor::Pen, "at ({x}, {y})");
+        assert_eq!(PenTool::default().cursor(&c, Point::new(x, y), alt), cursor, "at ({x}, {y})");
+        assert!(alt_converts(&outline, Point::new(x, y), alt), "Outline view, at ({x}, {y})");
+    }
+}
+
+/// The Pen continues or joins an open end inside a selected clip group only where the clipping mask
+/// shows it, and takes a shown end past a nearer hidden one. Outline view, and selecting the path
+/// itself, show every end.
+#[test]
+fn a_hidden_end_in_a_selected_clip_group_is_passed_over() {
+    let (mut d, g, _, art) = doc_with_masked_square();
+    let line = |points: &[Point]| craft_geom::SubPath::polyline(points, false);
+    let (hidden, shown) = (Point::new(350.0, 450.0), Point::new(450.0, 450.0));
+    // The second subpath starts just outside the mask's left edge and ends just inside it.
+    let mut path = craft_geom::PathData::single(line(&[hidden, shown]));
+    path.subpaths.push(line(&[Point::new(398.0, 420.0), Point::new(440.0, 470.0), Point::new(401.0, 420.0)]));
+    *d.node_mut(art).unwrap() = Node::path(art, path, vectorcraft_doc::Appearance::default_art());
+    let drawn = d.alloc_id();
+    let own = craft_geom::PathData::single(line(&[Point::new(10.0, 300.0), Point::new(60.0, 340.0)]));
+    d.insert(Some(d.layers[0].id), 2, Node::path(drawn, own, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let beside = Point::new(399.0, 420.0);
+    let paint = paint();
+    for (selected, outline, whole) in [(g, false, false), (g, true, true), (art, false, true)] {
+        let mut s = Selection::default();
+        s.set([selected, drawn]);
+        let c = ToolContext { outline, ..cx(&d, &s, &paint) };
+        for joining in [None, Some((drawn, 0))] {
+            let found = |p| open_end_at(&c, p, c.point_tol(), joining);
+            let name = format!("{selected:?}, outline: {outline}, joining: {joining:?}");
+            assert_eq!(found(hidden), whole.then_some((art, 0, true)), "the hidden end, {name}");
+            assert_eq!(found(shown), Some((art, 0, false)), "the shown end, {name}");
+            assert_eq!(found(beside), Some((art, 1, whole)), "the nearest end that shows, {name}");
+        }
+    }
+
+    let mut s = Selection::default();
+    s.set([g]);
+    let c = cx(&d, &s, &paint);
+    assert_eq!(PenTool::default().cursor(&c, hidden, Mods::default()), Cursor::Pen);
+    let press = PenTool::default().pointer(&c, &PointerEvent::new(PointerKind::Down, hidden.x, hidden.y));
+    assert!(matches!(&press[..], [Action::Begin(_), Action::Preview(cmd, _)] if cmd == "path.create"), "a new path begins: {press:?}");
+    assert_eq!(PenTool::default().cursor(&c, shown, Mods::default()), Cursor::PenContinue);
+}
+
+/// A click on the shown part of an unselected path, beside an end that a clipping mask cuts off,
+/// does not continue the path from that end, whether it stands alone or in a compound path.
+#[test]
+fn a_click_beside_a_hidden_end_of_an_unselected_path_does_not_continue_it() {
+    let end = Point::new(300.0, 400.0);
+    let (s, paint) = (Selection::default(), paint());
+    for (left, compound, shows) in [(290.0, false, true), (301.0, false, false), (290.0, true, true), (301.0, true, false)] {
+        let (mut d, _) = doc_with_rect();
+        let (id, whole) = (d.alloc_id(), d.alloc_id());
+        let line = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[end, Point::new(380.0, 400.0)], false));
+        let mut art = Node::path(id, line, vectorcraft_doc::Appearance::default_art());
+        if compound {
+            art = Node::new(whole, NodeKind::Compound { children: vec![std::sync::Arc::new(art)], rule: Default::default() });
+            art.appearance = vectorcraft_doc::Appearance::default_art().into();
+        }
+        add_masked_layer(&mut d, craft_geom::Rect::new(left, 350.0, 395.0, 450.0), art);
+        let c = cx(&d, &s, &paint);
+        let found = |c: &ToolContext| open_end_at(c, end + Vec2::new(2.0, 0.0), c.point_tol(), None);
+        let name = format!("a mask from x = {left}, compound: {compound}");
+        assert_eq!(found(&c), shows.then_some((id, 0, true)), "{name}");
+        assert_eq!(found(&ToolContext { outline: true, ..c }), Some((id, 0, true)), "Outline view, {name}");
+    }
+}
+
 /// The clipping path of a group is not joined, selected or not: the join would remove it.
 #[test]
 fn a_join_leaves_a_clipping_path() {
@@ -1536,6 +1620,23 @@ fn clicking_a_selected_path_adds_or_deletes_an_anchor() {
     assert!(matches!(&a[..], [Action::Begin(_), Action::Preview(c, _)] if c == "path.create"), "{a:?}");
 }
 
+/// The next segment's label stays right of and below the pointer in a view turned with Rotate View,
+/// also where the grid moves the segment's end away from the pointer.
+#[test]
+fn the_measurement_label_stays_beside_the_pointer_in_a_turned_view() {
+    let (d, _, s) = drawing(craft_geom::SubPath::polyline(&[Point::new(10.0, 300.0), Point::new(60.0, 300.0)], false));
+    let p = paint();
+    let to = Point::new(150.0, 340.0);
+    for snap_to_grid in [false, true] {
+        let c = ToolContext { snap_to_grid, ..plain(&d, &s, &p) };
+        check_label_beside_point("pen", &c, |c| {
+            let mut t = PenTool { drawing: true, ..PenTool::default() };
+            t.pointer(c, &PointerEvent::new(PointerKind::Move, to.x, to.y));
+            (Box::new(t), to)
+        });
+    }
+}
+
 /// Each anchor snaps to Smart Guides (#506): hovering shows where it goes (the rubber band ends
 /// there), in line with another object's centre; Shift slides it along its 45° step into line.
 #[test]
@@ -1913,6 +2014,78 @@ fn info_readout_follows_space_and_alt() {
     let alt = Mods { alt: true, ..Mods::default() };
     t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 400.0, 450.0).with_mods(alt));
     assert_eq!(t.readout(&cx), drag_readout(0.0, 70.0));
+}
+
+/// With Snap to Pixel on, Smart Guides label the anchor that a press takes, not what the whole pixel
+/// beside it lines up with, from the hover through the press: an end of the path being drawn, and
+/// while none is drawn also a middle anchor, which the click deletes.
+#[test]
+fn an_anchor_a_press_takes_is_labeled_with_snap_to_pixel() {
+    let anchors = [Point::new(250.0, 300.0), Point::new(350.0, 350.0), Point::new(400.0, 250.0)];
+    let (d, id, s) = drawing(craft_geom::SubPath::polyline(&anchors, false));
+    let p = paint();
+    let c = ToolContext { snap_to_pixel: true, ..cx(&d, &s, &p) };
+    for (drawing, at) in [(true, anchors[0]), (true, anchors[2]), (false, anchors[1])] {
+        let path = drawing.then_some(id);
+        let mut t = PenTool { drawing, path, subpath: path.map(|_| 0), ..PenTool::default() };
+        for kind in [PointerKind::Move, PointerKind::Down] {
+            t.pointer(&c, &PointerEvent::new(kind, at.x + 3.2, at.y + 0.1));
+            let guides = t.snap.guides();
+            assert!(matches!(guides, [Overlay::Label { p, text, .. }] if *p == at && text == "anchor"), "{kind:?} at {at:?}: {guides:?}");
+            assert_eq!(labels(&t, &c), [(at, "anchor".into())], "{kind:?} at {at:?}");
+        }
+    }
+}
+
+/// The labels the canvas draws for `t`.
+fn labels(t: &PenTool, cx: &ToolContext) -> Vec<(Point, String)> {
+    let label = |o| if let Overlay::Label { p, text, .. } = o { Some((p, text)) } else { None };
+    t.overlays(cx).into_iter().filter_map(label).collect()
+}
+
+/// With Alt over an anchor of the path being drawn, the label is at the anchor that the press
+/// converts, also beside the path's last one, and at the first anchor, where the press closes the
+/// path. Without Alt it is at the last anchor, whose handle the press pulls out.
+#[test]
+fn an_anchor_alt_converts_is_labeled_before_the_last_one() {
+    let anchors = [Point::new(250.0, 300.0), Point::new(398.0, 300.0), Point::new(400.0, 300.0)];
+    let (d, id, s) = drawing(craft_geom::SubPath::polyline(&anchors, false));
+    let p = paint();
+    let c = ToolContext { snap_to_pixel: true, ..cx(&d, &s, &p) };
+    for (alt, over, at) in [(true, anchors[1], anchors[1]), (false, anchors[1], anchors[2]), (true, anchors[0], anchors[0])] {
+        let mut t = PenTool { drawing: true, path: Some(id), subpath: Some(0), ..PenTool::default() };
+        let mods = Mods { alt, ..Mods::default() };
+        t.pointer(&c, &PointerEvent::new(PointerKind::Move, over.x, over.y).with_mods(mods));
+        assert_eq!(labels(&t, &c), [(at, "anchor".into())], "alt={alt} over {over:?}");
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, over.x, over.y).with_mods(mods));
+        assert_eq!(t.convert.is_some(), alt && over == anchors[1], "alt={alt} over {over:?}");
+    }
+}
+
+/// Halfway between the ends of a short path, the label names the end that the press takes: the first
+/// one, which closes the path being drawn, and the last one, from which a selected path goes on. With
+/// Alt the press converts the first anchor of a selected path instead, and from the press on the
+/// Anchor Point tool's own guides show in place of the label, as with Snap to Pixel off.
+#[test]
+fn an_end_as_near_as_the_other_is_labeled_where_the_press_takes_it() {
+    let ends = [Point::new(300.0, 300.0), Point::new(308.0, 300.0)];
+    let (d, id, s) = drawing(craft_geom::SubPath::polyline(&ends, false));
+    let p = paint();
+    let c = ToolContext { snap_to_pixel: true, ..cx(&d, &s, &p) };
+    for (drawing, alt, at) in [(true, false, ends[0]), (false, false, ends[1]), (false, true, ends[0])] {
+        let path = drawing.then_some(id);
+        let mut t = PenTool { drawing, path, subpath: path.map(|_| 0), ..PenTool::default() };
+        for kind in [PointerKind::Move, PointerKind::Down] {
+            let actions = t.pointer(&c, &PointerEvent::new(kind, 304.0, 300.0).with_mods(Mods { alt, ..Mods::default() }));
+            let guides = t.snap.guides();
+            assert!(matches!(guides, [Overlay::Label { p, text, .. }] if *p == at && text == "anchor"), "{kind:?} at {at:?}: {guides:?}");
+            let drawn = if alt && kind == PointerKind::Down { vec![] } else { vec![(at, "anchor".to_owned())] };
+            assert_eq!(labels(&t, &c), drawn, "{kind:?} at {at:?}");
+            // Going on from the first end would reverse the path, and closing it begins an edit.
+            assert_eq!(actions.is_empty(), kind == PointerKind::Move || !drawing, "{kind:?} at {at:?}: {actions:?}");
+        }
+        assert_eq!(t.convert.is_some(), alt, "with Alt the press converts the anchor");
+    }
 }
 
 /// A dropped press and switching tools clear the readout.

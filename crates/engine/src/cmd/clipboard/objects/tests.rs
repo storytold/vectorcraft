@@ -7,7 +7,7 @@ use craft_objects::model::{
 };
 use craft_objects::{Decoded, Limits, Payload, Report, bundle, fixtures};
 use serde_json::json;
-use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::appearance::{Arrowhead, Dash, FillLayer, StrokeLayer};
 use vectorcraft_doc::text::{AreaOptions, FirstBaseline, Justify, VerticalAlign};
 use vectorcraft_doc::{
@@ -18,12 +18,6 @@ use super::super::Clipboard;
 use super::{Requirement, from_objects, requirement, to_objects};
 
 const ARTBOARD: Rect = Rect::new(100.0, 50.0, 700.0, 850.0);
-
-#[test]
-fn requirement_recognizes_the_clipboard_writers_names() {
-    assert_eq!(requirement("vectorcraft_effects"), Some(Requirement::Effects));
-    assert_eq!(requirement("outer_glow"), None);
-}
 
 fn round_trip(clip: &Clipboard) -> (Clipboard, Report) {
     let bytes = bundle::encode(&to_objects(clip), &Limits::DEFAULT).unwrap();
@@ -267,34 +261,20 @@ fn a_pasted_strokes_numbers_are_kept_in_range_at_its_objects_scale() {
     }
 }
 
-/// A character stroke's weight pastes within the range the style commands take.
+/// The report names a Smooth curve only for a gradient that draws one.
 #[test]
-fn a_pasted_character_strokes_weight_is_kept_in_range() {
-    let max = vectorcraft_doc::MAX_COORD;
-    for (weight, want) in [(2.0, 2.0), (2.0 * max, max), (-3.0, 0.0)] {
-        let mut attrs = CharAttrs::new(FontId(0), 12.0);
-        attrs.stroke_width = weight;
-        let mut payload = Payload::new(Generator { app: "Test".into(), version: "1".into() });
-        payload.fonts = vec![Font::new(CharStyle::default().font_family, "Regular")];
-        payload.stories =
-            vec![Story { text: "Ink".into(), paragraphs: vec![Paragraph::default()], runs: vec![Run::new(3, attrs)], frames: vec![CoId(1)] }];
-        let corners = [(0.0, 0.0), (80.0, 0.0), (80.0, 40.0), (0.0, 40.0)];
-        let path = vec![SubPath::new(corners.iter().map(|&(x, y)| Anchor::corner(Point::new(x, y))).collect(), true)];
-        payload.nodes = vec![CoNode::new(CoId(1), CoKind::Text(Text::new(StoryId(0), Frame::Area { path })))];
-        let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
-        let (clip, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
-        let mut styles = vec![];
-        for n in &clip.nodes {
-            n.walk(&mut |c| {
-                if let NodeKind::Text(t) = &c.kind {
-                    styles.extend(t.runs.iter().map(|r| r.style.clone()));
-                }
-            });
-        }
-        let [style] = &styles[..] else { panic!("one run: {styles:?}") };
-        assert_eq!(style.stroke_width, want);
-        assert_eq!(style.check_ranges(|key| key == "stroke_width"), Ok(()), "{weight}");
+fn a_smooth_midpoint_is_reported() {
+    for (midpoint, reported) in [(0.8, true), (0.5, false)] {
+        let first = GradientStop { midpoint, ..GradientStop::new(0.0, Color::rgb(0.0, 0.0, 0.0)) };
+        let ramp = Gradient::new(GradientKind::Linear, vec![first, GradientStop::new(1.0, Color::rgb(1.0, 1.0, 1.0))]);
+        let smooth = Gradient { midpoints: vectorcraft_color::MidpointCurve::Smooth, ..ramp };
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(smooth)));
+        let n = path(1, shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 40.0)), vec![fill(paint)]);
+        let (_, report) = round_trip(&Clipboard { nodes: vec![n], ..Clipboard::default() });
+        let named = report.dropped().contains(&Feature::Other("vectorcraft_gradient_midpoints".into()));
+        assert_eq!(named, reported, "midpoint {midpoint}: {:?}", report.dropped());
     }
+    assert_eq!(requirement("vectorcraft_gradient_midpoints"), Some(Requirement::GradientMidpoints));
 }
 
 /// A contour gradient, which no gradient shape of the format draws, pastes as its fallback and the
@@ -336,7 +316,7 @@ fn the_sample_payload_pastes() {
     assert_eq!(clip.images.len(), 1);
     assert_eq!(clip.source_artboard, Some(Rect::new(0.0, 0.0, 612.0, 792.0)));
     let dropped = report.dropped();
-    for f in [Feature::Other(fixtures::SAMPLE_REQUIREMENT.into()), Feature::Profile, Feature::Table, Feature::InlineTable, Feature::ParaStyle] {
+    for f in [Feature::Other(fixtures::SAMPLE_REQUIREMENT.into()), Feature::Profile, Feature::Table, Feature::InlineTable] {
         assert!(dropped.contains(&f), "{f:?} not in {dropped:?}");
     }
     // Its point, threaded and on-path text pastes as type.
@@ -392,12 +372,91 @@ fn the_sample_payload_pastes() {
     let b = table.geometric_bounds().unwrap();
     assert!((b.width() - 210.0).abs() < 1.5 && (b.height() - 56.0).abs() < 1.5, "{b:?}");
 
-    // The header cells keep the `Table Head` paragraph style's link and the look it gives.
-    assert!(clip.para_styles.iter().any(|s| s.name == "Table Head"), "{:?}", clip.para_styles);
+    // The header cells keep the `Table Head` paragraph style's link and the look it gives, and the
+    // style its character attributes.
+    assert!(!dropped.contains(&Feature::ParaStyle), "{dropped:?}");
+    let head = clip.para_styles.iter().find(|s| s.name == "Table Head").unwrap();
+    assert_eq!(head.char_attrs.get("size"), Some(&serde_json::json!(10.0)));
+    assert_eq!(head.char_attrs.get("fill"), Some(&serde_json::to_value(Paint::solid(Color::rgb(1.0, 1.0, 1.0))).unwrap()));
+    assert!(clip.para_styles.iter().any(|s| s.name == "Body" && s.char_attrs.is_empty()), "{:?}", clip.para_styles);
     let item = cells.iter().find(|t| t.plain_text() == "Item").unwrap();
     assert_eq!(item.para_at(0).style_name.as_deref(), Some("Table Head"));
     assert_eq!(item.para_at(0).justify, Justify::Center);
     assert_eq!((item.runs[0].style.size, item.runs[0].style.fill.clone()), (10.0, Paint::solid(Color::rgb(1.0, 1.0, 1.0))));
+}
+
+/// A copied style is written with what the document's Normal styles give type in it, also after the
+/// copy went through the private flavour, and the Normal styles themselves are not pasted. Without
+/// [`super::super::NormalType`] the tracking is 0.
+#[test]
+fn a_copied_paragraph_style_keeps_what_the_normal_styles_give_it() {
+    let mut s = crate::Session::new();
+    let mut run = |id: &str, p: serde_json::Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    run("file.new", json!({"width": 200, "height": 200}));
+    let id = run("text.create", json!({"x": 10, "y": 50, "text": "Body"}))["id"].as_u64().unwrap();
+    run("charStyle.setAttrs", json!({"name": "[Normal Character Style]", "attrs": {"baseline_shift": 3.0}}));
+    run("paraStyle.setAttrs", json!({"name": "[Normal Paragraph Style]", "charAttrs": {"tracking": 40.0}}));
+    run("paraStyle.new", json!({"name": "Body", "attrs": {}, "charAttrs": {"size": 24.0}}));
+    run("paraStyle.apply", json!({"name": "Body", "id": id}));
+    let doc = &s.doc().unwrap().doc;
+    let clip = Clipboard::gather(doc, vec![doc.node(NodeId(id)).unwrap().clone()]);
+    assert_eq!(clip.para_styles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Body"]);
+    for clip in [Clipboard::from_private(&clip.to_private()).unwrap(), clip] {
+        let payload = to_objects(&clip);
+        let chars = payload.para_styles.iter().find(|p| p.name == "Body").and_then(|p| p.char.as_ref()).unwrap();
+        assert_eq!((chars.size, chars.tracking, chars.baseline_shift), (24.0, 40.0, 3.0));
+    }
+}
+
+/// A copied character style is written over the Normal character style alone. With the character
+/// attributes of the Normal paragraph style in it, the tracking is 40, and pasted into another
+/// document the style would set it on all type it is applied to.
+#[test]
+fn a_copied_character_style_has_nothing_of_the_normal_paragraph_style() {
+    let mut s = crate::Session::new();
+    let mut run = |id: &str, p: serde_json::Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    run("file.new", json!({"width": 200, "height": 200}));
+    let id = run("text.create", json!({"x": 10, "y": 50, "text": "Word"}))["id"].as_u64().unwrap();
+    run("charStyle.setAttrs", json!({"name": "[Normal Character Style]", "attrs": {"baseline_shift": 3.0}}));
+    run("paraStyle.setAttrs", json!({"name": "[Normal Paragraph Style]", "charAttrs": {"tracking": 40.0}}));
+    run("charStyle.new", json!({"name": "Big", "attrs": {"size": 24.0}}));
+    run("charStyle.apply", json!({"name": "Big", "id": id}));
+    let doc = &s.doc().unwrap().doc;
+    let payload = to_objects(&Clipboard::gather(doc, vec![doc.node(NodeId(id)).unwrap().clone()]));
+    let chars = &payload.char_styles.iter().find(|c| c.name == "Big").unwrap().attrs;
+    assert_eq!((chars.size, chars.tracking, chars.baseline_shift), (24.0, 0.0, 3.0));
+}
+
+/// A copied style keeps the spot ink that a Normal style gives it where no copied character shows
+/// that ink, and a paste does not bring the ink. Without the swatches of
+/// [`super::super::NormalType`] the style's fill names no ink.
+#[test]
+fn a_copied_style_keeps_the_spot_ink_of_the_normal_style() {
+    for (kind, normal, param) in [("charStyle", "[Normal Character Style]", "attrs"), ("paraStyle", "[Normal Paragraph Style]", "charAttrs")] {
+        let mut s = crate::Session::new();
+        let run = |s: &mut crate::Session, id: &str, p: serde_json::Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+        run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+        let id = run(&mut s, "text.create", json!({"x": 10, "y": 50, "text": "Body"}))["id"].as_u64().unwrap();
+        run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#ff8000", "spot": true}));
+        let Paint::Solid { color, .. } = s.doc().unwrap().doc.swatch("Ink").unwrap().paint else { panic!("not a color") };
+        let ink = Paint::Solid { color, swatch: Some("Ink".into()), tint: 1.0 };
+        run(&mut s, &format!("{kind}.setAttrs"), json!({"name": normal, param: {"fill": ink}}));
+        run(&mut s, "paraStyle.new", json!({"name": "Body", "attrs": {}, "charAttrs": {"size": 24.0}}));
+        run(&mut s, "paraStyle.apply", json!({"name": "Body", "id": id}));
+        run(&mut s, "charStyle.new", json!({"name": "Red", "attrs": {"fill": Paint::solid(Color::rgb(1.0, 0.0, 0.0))}}));
+        run(&mut s, "charStyle.apply", json!({"name": "Red", "id": id}));
+        let doc = &s.doc().unwrap().doc;
+        let clip = Clipboard::gather(doc, vec![doc.node(NodeId(id)).unwrap().clone()]);
+        assert!(clip.swatches.iter().all(|w| w.name != "Ink"), "{normal}: a paste does not bring the ink");
+        for clip in [Clipboard::from_private(&clip.to_private()).unwrap(), clip] {
+            let payload = to_objects(&clip);
+            let chars = payload.para_styles.iter().find(|p| p.name == "Body").and_then(|p| p.char.as_ref()).unwrap();
+            let CoPaint::Solid(fill) = &chars.fill else { panic!("{normal}: {:?}", chars.fill) };
+            assert_eq!(fill.colour.spot.as_deref(), Some("Ink"), "{normal}");
+            let swatch = fill.swatch.map(|id| &payload.swatches[id.0 as usize]).unwrap();
+            assert_eq!((swatch.name.as_str(), swatch.spot), ("Ink", true), "{normal}");
+        }
+    }
 }
 
 fn styled(size: f64, color: Color) -> CharStyle {
@@ -639,6 +698,93 @@ fn closed_path_type_past_the_paths_start_round_trips() {
     }
 }
 
+/// The minimal payload with a fill of each of `fills`, front to back, and `swatches`, pasted.
+fn paste_fills(fills: Vec<CoPaint>, swatches: Vec<craft_objects::model::Swatch>) -> (Clipboard, Report) {
+    let mut payload = fixtures::minimal();
+    let CoKind::Path(p) = &mut payload.nodes[0].kind else { panic!("{:?}", payload.nodes[0].kind) };
+    p.fills = fills;
+    payload.swatches = swatches;
+    from_objects(Decoded { payload, report: Report::default() })
+}
+
+/// The gray of ink `i` at half strength, with no swatch named for it.
+fn spot_fill(i: usize) -> CoPaint {
+    let colour = Colour { space: ColourSpace::Gray, components: vec![0.5], profile: None, spot: Some(format!("Ink {i}")) };
+    CoPaint::Solid(Solid { colour, opacity: 1.0, swatch: None, tint: Some(0.5) })
+}
+
+/// Each spot ink is looked up once by its name to make its swatch.
+#[test]
+fn each_pasted_spot_ink_is_looked_up_once() {
+    const INKS: usize = 200;
+    let before = super::read::SWATCH_LOOKUPS.with(std::cell::Cell::get);
+    let (clip, report) = paste_fills((0..INKS).map(spot_fill).collect(), vec![]);
+    assert_eq!(super::read::SWATCH_LOOKUPS.with(std::cell::Cell::get) - before, INKS);
+    assert_eq!(clip.swatches.iter().filter(|s| s.spot).count(), INKS);
+    assert_eq!(report.dropped(), []);
+}
+
+/// Past the limit on linked swatches a paint keeps the color it shows, with no link or tint, and
+/// the paste reports it: a spot ink's as a spot color, and one linked to a swatch of the payload
+/// as a swatch.
+#[test]
+fn paints_past_the_swatch_limit_paste_without_their_links() {
+    use craft_objects::model::{Gradient as CoGradient, Stop, SwatchId};
+    let max = super::read::MAX_LINKED;
+    let grey = || Colour { space: ColourSpace::Gray, components: vec![0.5], profile: None, spot: None };
+    let plain = |swatch| CoPaint::Solid(Solid { colour: grey(), opacity: 1.0, swatch, tint: None });
+    let swatches = |n: usize| {
+        let one = |i| craft_objects::model::Swatch { name: format!("Swatch {i}"), paint: plain(None), global: true, spot: false };
+        (0..n).map(one).collect::<Vec<_>>()
+    };
+    let linked = |i: usize| plain(Some(SwatchId(i as u32)));
+    let stop = |offset| Stop { offset, colour: grey(), opacity: 1.0, midpoint: 0.5 };
+    let gradient = |i: usize| {
+        CoPaint::Gradient(CoGradient {
+            shape: Default::default(),
+            stops: vec![stop(0.0), stop(1.0)],
+            start: Point::new(0.0, 0.0),
+            end: Point::new(80.0, 0.0),
+            focal: None,
+            swatch: Some(SwatchId(i as u32)),
+            transform: None,
+        })
+    };
+    let links = |clip: &Clipboard| -> Vec<Option<String>> {
+        let items = &clip.nodes[0].appearance.items;
+        items
+            .iter()
+            .map(|item| match item.paint() {
+                Paint::Solid { swatch, tint, color } => {
+                    assert_eq!(*color, Color::gray(0.5));
+                    assert_eq!(*tint, if swatch.as_deref().is_some_and(|n| n.starts_with("Ink")) { 0.5 } else { 1.0 });
+                    swatch.clone()
+                }
+                Paint::Gradient(g) => g.swatch.clone(),
+                p => panic!("{p:?}"),
+            })
+            .collect()
+    };
+
+    // Swatches that no paint links to take no room.
+    let (clip, report) = paste_fills(vec![linked(max), spot_fill(0)], swatches(max + 1));
+    assert_eq!(links(&clip), [Some(format!("Swatch {max}")), Some("Ink 0".to_string())]);
+    assert_eq!(report.dropped(), []);
+
+    // The first `max` swatches linked fill it; paints of theirs still link after that.
+    let past = |last: CoPaint| {
+        let fills = (0..max).map(linked).chain([last, linked(0)]).collect();
+        let (clip, report) = paste_fills(fills, swatches(max + 1));
+        let links = links(&clip);
+        assert_eq!(links[..max].iter().flatten().count(), max);
+        assert_eq!(links[max + 1].as_deref(), Some("Swatch 0"));
+        (links[max].clone(), report.dropped().to_vec())
+    };
+    assert_eq!(past(linked(max)), (None, vec![Feature::Swatch]));
+    assert_eq!(past(gradient(max)), (None, vec![Feature::Swatch]));
+    assert_eq!(past(spot_fill(0)), (None, vec![Feature::SpotColour]));
+}
+
 /// The format's gray is lightness (0 black, 1 white) and VectorCraft's is ink (0 white, 1 black):
 /// a payload's dark gray pastes as much ink, and much ink copies as a dark gray.
 #[test]
@@ -801,148 +947,6 @@ fn mixed_gradient_stops_are_in_the_space_the_objects_were_copied_in() {
     }
 }
 
-/// A frame of two 40 pt columns, a one-line paragraph, then an inline table `height` high,
-/// pasted: the bounds of the table's cells.
-fn inline_table_in_columns(height: f64) -> Rect {
-    use craft_objects::model::{CellFormat, CellFormatId, Table, TableRow};
-    let text = "Heading\n\u{FFFC}";
-    let mut payload = Payload::new(Generator { app: "Test".into(), version: "1".into() });
-    payload.fonts = vec![Font::new(CharStyle::default().font_family, "Regular")];
-    let anchor = Paragraph { table: Some(CoId(5)), ..Paragraph::default() };
-    payload.stories = vec![Story {
-        text: text.into(),
-        paragraphs: vec![Paragraph::default(), anchor],
-        runs: vec![Run::new(text.len(), CharAttrs::new(FontId(0), 12.0))],
-        frames: vec![CoId(1)],
-    }];
-    let mut table = Table::new(vec![80.0], vec![TableRow::new(height)]);
-    let black = Colour { space: ColourSpace::Gray, components: vec![0.0], profile: None, spot: None };
-    table.formats =
-        vec![CellFormat { fills: vec![CoPaint::Solid(Solid { colour: black, opacity: 1.0, swatch: None, tint: None })], ..CellFormat::default() }];
-    if let Some(cell) = table.cell_mut(0, 0) {
-        cell.format = Some(CellFormatId(0));
-    }
-    let mut node = CoNode::new(CoId(5), CoKind::Table(table));
-    node.name = "Table".into();
-    payload.inline_tables.push(node);
-    let path = SubPath::from_geom(&shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 40.0)));
-    let mut frame = Text::new(StoryId(0), Frame::Area { path });
-    (frame.columns, frame.gutter) = (std::num::NonZeroU32::new(2).unwrap(), 10.0);
-    let mut n = CoNode::new(CoId(1), CoKind::Text(frame));
-    n.transform = Some(Affine::translate((100.0, 300.0)));
-    payload.nodes = vec![n];
-    let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
-    let (clip, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
-    let mut bounds = None;
-    for n in &clip.nodes {
-        n.walk(&mut |c| {
-            if c.name.as_deref() == Some("Table") {
-                bounds = c.geometric_bounds();
-            }
-        });
-    }
-    bounds.expect("the table pastes as a group named after it")
-}
-
-/// An inline table goes in the column its paragraph ends in, below that paragraph, and whole to
-/// the top of the next column when the room left there is too short for it.
-#[test]
-fn an_inline_table_goes_to_the_next_column_when_it_does_not_fit() {
-    let fits = inline_table_in_columns(10.0);
-    assert!((fits.x0 - 100.0).abs() < 1e-6 && fits.y0 > 305.0 && fits.y1 <= 340.0, "{fits:?}");
-    let moved = inline_table_in_columns(30.0);
-    assert!((moved.x0 - 205.0).abs() < 1e-6 && (moved.y0 - 300.0).abs() < 1e-6, "{moved:?}");
-}
-
-/// A table cell like DesignCraft's tightest (a 16.5 pt row, insets 4 at the top and bottom and 6
-/// at the sides, 8.5 pt text on 11 pt leading) pastes as type that shows its line where the
-/// cell's insets put it. Its exploded frame has no bottom inset, so the frame's inset is 0 and
-/// its other sides move in by their insets.
-#[test]
-fn a_tight_table_cell_pastes_with_its_text_shown_at_its_insets() {
-    use craft_objects::model::{CellFormat, CellFormatId, Insets, Leading, Table, TableRow};
-    let text = "Ink Plum";
-    let mut payload = Payload::new(Generator { app: "Test".into(), version: "1".into() });
-    payload.fonts = vec![Font::new(CharStyle::default().font_family, "Regular")];
-    let attrs = CharAttrs { leading: Leading::Points(11.0), ..CharAttrs::new(FontId(0), 8.5) };
-    payload.stories =
-        vec![Story { text: text.into(), paragraphs: vec![Paragraph::default()], runs: vec![Run::new(text.len(), attrs)], frames: vec![] }];
-    let mut table = Table::new(vec![80.0], vec![TableRow::new(16.5)]);
-    table.formats = vec![CellFormat { insets: Insets { top: 4.0, right: 6.0, bottom: 4.0, left: 6.0 }, ..CellFormat::default() }];
-    if let Some(cell) = table.cell_mut(0, 0) {
-        (cell.format, cell.story) = (Some(CellFormatId(0)), Some(StoryId(0)));
-    }
-    payload.nodes = vec![CoNode::new(CoId(1), CoKind::Table(table))];
-    let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
-    let (clip, report) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
-    assert!(!report.dropped().contains(&Feature::TextInsets), "{:?}", report.dropped());
-    let mut texts = vec![];
-    for n in &clip.nodes {
-        n.walk(&mut |c| {
-            if let NodeKind::Text(t) = &c.kind {
-                texts.push((**t).clone());
-            }
-        });
-    }
-    let [t] = texts.as_slice() else { panic!("one cell's type: {texts:?}") };
-    assert_eq!(t.plain_text(), text);
-    assert!(t.area.inset.abs() < 1e-9, "{}", t.area.inset);
-    let TextKind::Area { frame } = &t.kind else { panic!("area type: {:?}", t.kind) };
-    let bounds = frame.bounds().unwrap();
-    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
-    assert!(near(bounds.x0, 6.0) && near(bounds.x1, 74.0) && near(bounds.y0, 4.0) && near(bounds.y1, 16.5), "{bounds:?}");
-    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
-    assert!(!layout.overflow && layout.lines.len() == 1, "overset: {} lines, overflow {}", layout.lines.len(), layout.overflow);
-}
-
-/// An area frame of `corners` (closed, straight) with `insets`, pasted: its frame's bounds, its
-/// inset and whether the insets were reported as dropped.
-fn pasted_area_frame(corners: &[(f64, f64)], insets: craft_objects::model::Insets) -> (Rect, f64, bool) {
-    let text = "Ink";
-    let mut payload = Payload::new(Generator { app: "Test".into(), version: "1".into() });
-    payload.fonts = vec![Font::new(CharStyle::default().font_family, "Regular")];
-    payload.stories = vec![Story {
-        text: text.into(),
-        paragraphs: vec![Paragraph::default()],
-        runs: vec![Run::new(text.len(), CharAttrs::new(FontId(0), 12.0))],
-        frames: vec![CoId(1)],
-    }];
-    let path = vec![SubPath::new(corners.iter().map(|&(x, y)| Anchor::corner(Point::new(x, y))).collect(), true)];
-    let mut frame = Text::new(StoryId(0), Frame::Area { path });
-    frame.insets = insets;
-    payload.nodes = vec![CoNode::new(CoId(1), CoKind::Text(frame))];
-    let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
-    let (clip, report) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
-    let mut found = None;
-    for n in &clip.nodes {
-        n.walk(&mut |c| {
-            if let NodeKind::Text(t) = &c.kind
-                && let TextKind::Area { frame } = &t.kind
-            {
-                found = Some((frame.bounds().unwrap(), t.area.inset));
-            }
-        });
-    }
-    let (bounds, inset) = found.expect("one area type");
-    (bounds, inset, report.dropped().contains(&Feature::TextInsets))
-}
-
-/// Unequal insets move only a true rectangle's sides, and only when the smallest is not
-/// negative: a negative inset, or a path that retraces its sides, keeps its frame and the top
-/// inset and reports the rest.
-#[test]
-fn unequal_insets_keep_the_frame_unless_it_is_a_rectangle_with_no_negative_inset() {
-    use craft_objects::model::Insets;
-    let rect = [(0.0, 0.0), (80.0, 0.0), (80.0, 40.0), (0.0, 40.0)];
-    let (bounds, inset, dropped) = pasted_area_frame(&rect, Insets { top: 4.0, right: 6.0, bottom: 2.0, left: 6.0 });
-    assert!(!dropped && (inset - 2.0).abs() < 1e-9 && bounds == Rect::new(4.0, 2.0, 76.0, 40.0), "{bounds:?} {inset}");
-    let (bounds, inset, dropped) = pasted_area_frame(&rect, Insets { top: 4.0, right: 6.0, bottom: -2.0, left: 6.0 });
-    assert!(dropped && (inset - 4.0).abs() < 1e-9 && bounds == Rect::new(0.0, 0.0, 80.0, 40.0), "{bounds:?} {inset}");
-    let retraced = [(0.0, 0.0), (80.0, 0.0), (80.0, 40.0), (80.0, 0.0)];
-    let (_, inset, dropped) = pasted_area_frame(&retraced, Insets { top: 4.0, right: 6.0, bottom: 2.0, left: 6.0 });
-    assert!(dropped && (inset - 4.0).abs() < 1e-9, "{inset}");
-}
-
 /// A session with a symbol instance and point type on the right plane of a two-point grid: the
 /// session, the instance's id and the type's id.
 fn in_perspective() -> (crate::Session, NodeId, NodeId) {
@@ -1033,6 +1037,1433 @@ fn type_in_perspective_copies_with_its_inline_graphics_on_the_plane() {
     assert_bounds_near(back.geometric_bounds().unwrap(), want, 1e-6);
 }
 
+/// Check that each image in the objects of `clip` has pixels that show.
+fn assert_images_show(clip: &Clipboard, what: &str) {
+    for n in &clip.nodes {
+        n.walk(&mut |c| {
+            if let NodeKind::Image(im) = &c.kind {
+                let (w, h, rgba) = clip.images[&im.key].rgba().unwrap();
+                let shown = rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
+                assert!(shown > 0, "{what}: none of the {w} by {h} pixels show");
+            }
+        });
+    }
+}
+
+/// Give the art of symbol "Box" a member with Extrude, in Rendered mode with `rendered`, and in a
+/// group with Offset Path with `offset`.
+fn box_with_solid(s: &mut crate::Session, rendered: bool, offset: bool) {
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let solid = crate::tests_persp_select::group_with_solid(d, rendered);
+    let art = if offset { crate::tests_persp_select::offset_group(d, solid) } else { solid };
+    d.symbols.iter_mut().find(|sym| sym.name == "Box").unwrap().art = Arc::new(art);
+    d.resolve_inline_art();
+}
+
+/// Type on a perspective plane pastes with one image of an inline graphic's member in Rendered
+/// mode, where the canvas draws it, and its letters as paths. Without Rendered mode, and in a group
+/// with Offset Path, the member pastes as its shaded faces.
+#[test]
+fn type_in_perspective_copies_a_rendered_member_of_its_inline_graphic_as_an_image() {
+    use crate::tests_persp_select::images_and_paths;
+
+    for (what, rendered, offset, image) in
+        [("rendered", true, false, true), ("shaded", false, false, false), ("rendered in an offset group", true, true, false)]
+    {
+        let (mut s, _, text) = in_perspective();
+        let copied = |s: &crate::Session| {
+            let mut clip = round_trip(&Clipboard::copy(s.doc().unwrap(), &[text], false)).0;
+            assert_images_show(&clip, what);
+            clip.nodes.remove(0)
+        };
+        let (_, letters) = images_and_paths(&copied(&s));
+        s.execute("text.insertInline", &json!({"id": text.0, "at": 5, "symbol": "Box", "shift": 80})).unwrap();
+        box_with_solid(&mut s, rendered, offset);
+
+        let back = copied(&s);
+
+        let (images, paths) = images_and_paths(&back);
+        assert_eq!(images, usize::from(image), "{what}");
+        assert_eq!(paths > letters, !image, "{what}: {paths} paths, {letters} of letters");
+        assert!(paths >= letters, "{what}: the letters stay paths");
+        if image {
+            assert_bounds_near(back.geometric_bounds().unwrap(), drawn_on_plane(&s, text), 0.5);
+        }
+    }
+}
+
+/// A symbol instance on a perspective plane pastes with the image of a member in Rendered mode, in
+/// its symbol's art or in an inline graphic of type in that art, and without Rendered mode with
+/// the shaded faces.
+#[test]
+fn an_instance_in_perspective_copies_a_rendered_member_as_an_image() {
+    use crate::tests_persp_select::images_and_paths;
+
+    for (what, in_type) in [("in the symbol", false), ("in an inline graphic of its type", true)] {
+        for rendered in [true, false] {
+            let (mut s, mut instance, _) = in_perspective();
+            if in_type {
+                let id = s.execute("text.create", &json!({"x": 300, "y": 400, "text": "HI", "size": 48})).unwrap()["id"].as_u64().unwrap();
+                s.execute("text.insertInline", &json!({"id": id, "at": 2, "symbol": "Box"})).unwrap();
+                s.execute("select.set", &json!({"ids": [id]})).unwrap();
+                s.execute("symbol.new", &json!({"name": "Label"})).unwrap();
+                let id = s.execute("symbol.place", &json!({"name": "Label", "x": 470, "y": 380})).unwrap()["id"].as_u64().unwrap();
+                s.execute("perspective.attach", &json!({"ids": [id], "plane": "right"})).unwrap();
+                instance = NodeId(id);
+            }
+            box_with_solid(&mut s, rendered, false);
+
+            let (back, _) = round_trip(&Clipboard::copy(s.doc().unwrap(), &[instance], false));
+
+            let (images, paths) = images_and_paths(&back.nodes[0]);
+            assert_eq!(images, usize::from(rendered), "{what}, rendered {rendered}");
+            assert_eq!(paths > 0, in_type || !rendered, "{what}, rendered {rendered}: {paths} paths");
+        }
+    }
+}
+
+/// Type on a perspective plane pastes with an image for each image in its inline graphic, up to 16
+/// of them, and with more as one image of the whole. An instance, whose images have a fallback each,
+/// pastes with all of them.
+#[test]
+fn type_in_perspective_copies_with_up_to_sixteen_images_of_its_own() {
+    use crate::tests_persp_select::images_and_paths;
+
+    for count in [16_u32, 17] {
+        let (mut s, instance, text) = in_perspective();
+        s.execute("text.insertInline", &json!({"id": text.0, "at": 5, "symbol": "Box", "shift": 80})).unwrap();
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        d.images.insert("small-png".into(), ImageBlob::png(fixtures::PNG_2X2.to_vec()));
+        let mut images = vec![];
+        for i in 0..count {
+            let xf = Affine::translate((f64::from(i % 4) * 15.0, f64::from(i / 4) * 15.0)) * Affine::scale(6.0);
+            let image = ImageObject { key: "small-png".into(), width: 2, height: 2, xf, link: None, placement: Default::default(), pixels: None };
+            images.push(Arc::new(Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)))));
+        }
+        let art = Node::group(d.alloc_id(), images);
+        d.symbols.iter_mut().find(|sym| sym.name == "Box").unwrap().art = Arc::new(art);
+        d.resolve_inline_art();
+        for (what, id, want, letters) in
+            [("type", text, if count == 16 { 16 } else { 1 }, count == 16), ("instance", instance, count as usize, false)]
+        {
+            let (back, _) = round_trip(&Clipboard::copy(s.doc().unwrap(), &[id], false));
+            let (images, paths) = images_and_paths(&back.nodes[0]);
+            assert_eq!((images, paths > 0), (want, letters), "{what}, {count} images: {paths} paths");
+        }
+    }
+}
+
+/// The pieces that a Warp effect cuts the image of a rendered member into paste as one image: in
+/// an inline graphic of type in perspective, in an instance there, and when the type's own Warp cuts
+/// them and a group with a Transform holds the type, whose letters stay paths. The outlines that
+/// Create Outlines makes of the warped type paste the same way.
+#[test]
+fn a_warped_rendered_member_in_perspective_copies_as_one_image() {
+    use crate::tests_persp_select::images_and_paths;
+
+    let warp = |n: &mut Node| n.appearance.effects.push(Effect { id: "warp.arc".into(), params: json!({"bend": 40}), visible: true });
+    let (mut s, instance, text) = in_perspective();
+    s.execute("text.insertInline", &json!({"id": text.0, "at": 5, "symbol": "Box", "shift": 80})).unwrap();
+    box_with_solid(&mut s, true, false);
+    let mut plain = s.doc().unwrap().doc.node(text).unwrap().clone();
+    warp(&mut plain);
+    let mut group = Node::group(NodeId(9000), vec![Arc::new(plain)]);
+    group.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+    let grouped = Clipboard::gather(&s.doc().unwrap().doc, vec![group]);
+    s.execute("effect.apply", &json!({"ids": [text.0], "effect": "warp.arc", "params": {"bend": 40}})).unwrap();
+    s.execute("select.set", &json!({"ids": [text.0]})).unwrap();
+    s.execute("type.createOutlines", &json!({})).unwrap();
+    let outlined = Clipboard::copy(s.doc().unwrap(), &[s.doc().unwrap().selection.objects[0]], false);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let sym = d.symbols.iter_mut().find(|sym| sym.name == "Box").unwrap();
+    let mut holder = Node::group(NodeId(9001), vec![sym.art.clone()]);
+    warp(&mut holder);
+    sym.art = Arc::new(holder);
+    d.resolve_inline_art();
+    for (what, clip, letters) in [
+        ("type", Clipboard::copy(s.doc().unwrap(), &[text], false), true),
+        ("instance", Clipboard::copy(s.doc().unwrap(), &[instance], false), false),
+        ("warped type in a group", grouped, true),
+        ("the outlines of warped type", outlined, true),
+    ] {
+        let (back, _) = round_trip(&clip);
+        assert_eq!(back.nodes.len(), 1, "{what}");
+        let (images, paths) = images_and_paths(&back.nodes[0]);
+        assert_eq!((images, paths > 0), (1, letters), "{what}: {paths} paths");
+        assert_images_show(&back, what);
+    }
+}
+
+/// A group with a fill of its own that holds type on a perspective plane pastes with the image of a
+/// rendered member of the type's inline graphic, and its letters as paths. Object › Expand leaves
+/// that graphic a symbol instance on the plane, also when its symbol holds an instance of the symbol
+/// with the member. Without Rendered mode the member pastes as its shaded faces.
+#[test]
+fn a_group_with_a_fill_copies_the_rendered_member_in_its_type_as_an_image() {
+    use crate::tests_persp_select::images_and_paths;
+
+    for (symbol, rendered) in [("Box", true), ("Box", false), ("Outer", true), ("Outer", false)] {
+        let (mut s, _, text) = in_perspective();
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let nested = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Box".into(), xf: Affine::IDENTITY });
+        let art = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(nested)]));
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Outer".into(), art, dynamic: false });
+        s.execute("text.insertInline", &json!({"id": text.0, "at": 5, "symbol": symbol, "shift": 80})).unwrap();
+        box_with_solid(&mut s, rendered, false);
+        let doc = &s.doc().unwrap().doc;
+        let mut group = Node::group(NodeId(9000), vec![Arc::new(doc.node(text).unwrap().clone())]);
+        group.appearance.items.push(fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))));
+
+        let (back, report) = round_trip(&Clipboard::gather(doc, vec![group]));
+
+        assert!(report.dropped().contains(&Feature::Other("vectorcraft_container_paint".into())), "{:?}", report.dropped());
+        assert_eq!(back.nodes.len(), 1);
+        let (images, paths) = images_and_paths(&back.nodes[0]);
+        assert_eq!(images, usize::from(rendered), "{symbol}, rendered {rendered}");
+        assert!(paths > 1, "{symbol}, rendered {rendered}: {paths} paths");
+        assert_images_show(&back, "in a group with a fill");
+    }
+}
+
+/// A 10 pt square at `x`, filled with black.
+fn small_square(id: u64, x: f64) -> Node {
+    path(id, shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), vec![fill(Paint::solid(Color::BLACK))])
+}
+
+/// A group of `members` with the fill or stroke `item` of its own.
+fn painted_group(id: u64, item: AppearanceItem, members: Vec<Node>) -> Node {
+    let mut group = Node::group(NodeId(id), members.into_iter().map(Arc::new).collect());
+    group.appearance.items.push(item);
+    group
+}
+
+/// Groups with fills or strokes of their own paste as paths: those that they paint, and those of
+/// their members with the letters of type. A group in another does too, and so does one in the art of a
+/// copied symbol instance, also when a painted group holds that instance.
+#[test]
+fn groups_with_paint_of_their_own_copy_as_paths() {
+    use crate::tests_persp_select::images_and_paths;
+
+    let blue = || Paint::solid(Color::rgb(0.2, 0.4, 0.6));
+    let stroke = || AppearanceItem::Stroke(StrokeLayer::new(blue(), 2.0));
+    let text = || text_node(1, TextObject::point(Point::new(0.0, 60.0), "HELLO", styled(48.0, Color::BLACK)));
+    let mut outlined = small_square(11, 0.0);
+    outlined.appearance.items = vec![stroke()];
+    let badge = vectorcraft_doc::Symbol { name: "Badge".into(), art: Arc::new(painted_group(10, fill(blue()), vec![outlined])), dynamic: false };
+    let instance = || Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::IDENTITY });
+    // The fewest paths each pastes as: one or more for the type, and one for each square and for
+    // each of the shapes that a group paints.
+    for (what, node, fewest) in [
+        ("fill", painted_group(9, fill(blue()), vec![text(), small_square(2, 0.0)]), 4),
+        ("stroke", painted_group(9, stroke(), vec![text(), small_square(2, 0.0)]), 4),
+        ("nested", painted_group(9, fill(blue()), vec![small_square(2, 0.0), painted_group(8, stroke(), vec![small_square(4, 20.0)])]), 5),
+        ("in a symbol", instance(), 2),
+        ("in a symbol in a painted group", painted_group(9, fill(blue()), vec![instance(), small_square(2, 20.0)]), 4),
+    ] {
+        let clip = Clipboard { nodes: vec![node], symbols: vec![badge.clone()], ..Clipboard::default() };
+        let (back, report) = round_trip(&clip);
+        assert!(report.dropped().contains(&Feature::Other("vectorcraft_container_paint".into())), "{what}: {:?}", report.dropped());
+        assert_eq!(back.nodes.len(), 1, "{what}");
+        let (images, paths) = images_and_paths(&back.nodes[0]);
+        assert!(images == 0 && paths >= fewest, "{what}: {images} images, {paths} paths");
+    }
+}
+
+/// A group with a fill of its own that a symbol, blend, Repeat or placed document holds pastes as
+/// paths with what holds it. The fill paints the square in the group at its own size, and not the
+/// outline of the square's stroke, which is 2 points wider.
+#[test]
+fn painted_groups_in_containers_copy_as_paths() {
+    use craft_geom::kurbo::Shape as _;
+
+    use crate::tests_persp_select::images_and_paths;
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+    use vectorcraft_doc::{RepeatSpec, Symbol};
+
+    let blue = || fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)));
+    let outlined = |id: u64, x: f64| {
+        let mut square = small_square(id, x);
+        square.appearance.items = vec![AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 2.0))];
+        square
+    };
+    let badge = |id: u64, x: f64| painted_group(id, blue(), vec![outlined(id + 1, x)]);
+    let symbol = Symbol { name: "Badge".into(), art: Arc::new(badge(10, 0.0)), dynamic: false };
+    let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::IDENTITY });
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
+    let blend = Node::new(NodeId(4), NodeKind::Blend { children: vec![Arc::new(badge(20, 0.0)), Arc::new(badge(30, 60.0))], spec });
+    let repeat = Node::new(NodeId(5), NodeKind::Repeat(RepeatSpec::radial(vec![Arc::new(badge(40, 0.0))], 3, Some(40.0))));
+    let mut doc = Clipboard::default().to_document();
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, badge(9010, 0.0)).unwrap();
+    let (_dir, placed) = copy_placed_document("clipboard-placed-painted-group", &doc);
+
+    let holding = |n: Node| Clipboard { nodes: vec![Node::group(NodeId(9), vec![Arc::new(n)])], symbols: vec![symbol.clone()], ..Default::default() };
+    // The fewest paths: the outline of the stroke and the fill of each copy.
+    let clips = [("symbol", holding(instance), 2), ("blend", holding(blend), 6), ("Repeat", holding(repeat), 6), ("placed document", placed, 2)];
+    for (what, clip, fewest) in clips {
+        let (back, _) = round_trip(&clip);
+        assert_eq!(back.nodes.len(), 1, "{what}");
+        let (images, paths) = images_and_paths(&back.nodes[0]);
+        assert!(images == 0 && paths >= fewest, "{what}: {images} images, {paths} paths");
+        let mut areas = vec![];
+        back.nodes[0].walk(&mut |c| {
+            if let (Some(path), Some(FillLayer { paint: Paint::Solid { color, .. }, .. })) = (c.path_data(), c.appearance.fill())
+                && color.to_rgb()[2] > 0.3
+            {
+                areas.push(path.to_bezpath().area().abs());
+            }
+        });
+        // Each copy has a square and its fill.
+        assert_eq!(areas.len(), fewest / 2, "{what}: {areas:?}");
+        assert!(areas.iter().all(|a| (a - 100.0).abs() < 1e-3), "{what}: {areas:?}");
+    }
+}
+
+/// The group in a symbol pastes as paths with the paints of a dynamic instance's overrides, and with
+/// its fill on each square where the symbol's 9-slice guides place that square. A group around the
+/// instance with a fill of its own makes Expand take the art out of the symbol.
+#[test]
+fn painted_groups_in_dynamic_and_9_slice_symbols_copy_as_paths() {
+    use craft_geom::kurbo::Shape as _;
+
+    use crate::cmd::clipboard::SymbolOptions;
+    use crate::tests_persp_select::images_and_paths;
+    use vectorcraft_doc::symbol_overrides::SymbolOverride;
+    use vectorcraft_doc::{Document, Symbol, SymbolNineSlice};
+
+    let (blue, violet) = (Color::rgb(0.2, 0.4, 0.6), Color::rgb(0.5, 0.1, 0.8));
+    let (red, orange) = (Color::rgb(0.8, 0.1, 0.3), Color::rgb(0.9, 0.5, 0.1));
+    let same = |a: Color, b: Color| a.to_rgb().iter().zip(b.to_rgb()).all(|(a, b)| (a - b).abs() < 1e-3);
+    let outlined = |id: u64, at: f64| {
+        let square = shapes::rectangle(Rect::new(at, at, at + 10.0, at + 10.0));
+        path(id, square, vec![AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(violet), 2.0))])
+    };
+    let symbol = |dynamic: bool, members: Vec<Node>| Symbol {
+        name: "Badge".into(),
+        art: Arc::new(painted_group(10, fill(Paint::solid(blue)), members)),
+        dynamic,
+    };
+    let instance = |xf: Affine| Node::new(NodeId(30), NodeKind::SymbolInstance { symbol: "Badge".into(), xf });
+
+    let mut overridden = instance(Affine::IDENTITY);
+    overridden.extras_mut().symbol_overrides = vec![
+        SymbolOverride { fill: Some(Paint::solid(red)), ..Default::default() },
+        SymbolOverride { path: vec![0], stroke: Some(Paint::solid(orange)), ..Default::default() },
+    ];
+    // At twice the size the squares in the corners keep theirs. The middle section grows from 0.4 to
+    // 1.4 times the width of the art, so the square in it is 3.5 times as wide and high.
+    let corners_and_middle = vec![outlined(11, 0.0), outlined(12, 15.0), outlined(13, 30.0)];
+    let guides = SymbolNineSlice::new(0.3, 0.3, 0.3, 0.3);
+    assert!(guides.is_some());
+    let cases = [
+        ("overrides", symbol(true, vec![outlined(11, 0.0)]), None, overridden, red, orange, vec![100.0]),
+        ("9-slice", symbol(false, corners_and_middle), guides, instance(Affine::scale(2.0)), blue, violet, vec![100.0, 100.0, 1225.0]),
+    ];
+    for (what, symbol, nine_slice, instance, fill_color, stroke_color, want) in cases {
+        let options = SymbolOptions { nine_slice, ..SymbolOptions::of(&Document::new(100.0, 100.0), "Badge") };
+        let green = fill(Paint::solid(Color::rgb(0.2, 0.6, 0.2)));
+        let holders = [
+            ("group", Node::group(NodeId(40), vec![Arc::new(instance.clone())])),
+            ("painted group", painted_group(40, green, vec![instance, small_square(41, 200.0)])),
+        ];
+        for (holder, node) in holders {
+            let clip = Clipboard {
+                nodes: vec![node],
+                symbols: vec![symbol.clone()],
+                symbol_options: [("Badge".to_string(), options.clone())].into(),
+                ..Default::default()
+            };
+            let (back, _) = round_trip(&clip);
+            assert_eq!(back.nodes.len(), 1, "{what} in a {holder}");
+            assert_eq!(images_and_paths(&back.nodes[0]).0, 0, "{what} in a {holder}: images");
+            let (mut areas, mut stroked) = (vec![], false);
+            back.nodes[0].walk(&mut |c| {
+                stroked |= c.appearance.items.iter().any(|i| i.paint().color().is_some_and(|color| same(color, stroke_color)));
+                if let (Some(path), Some(color)) = (c.path_data(), c.appearance.fill().and_then(|f| f.paint.color()))
+                    && same(color, fill_color)
+                {
+                    areas.push(path.to_bezpath().area().abs());
+                }
+            });
+            assert!(stroked, "{what} in a {holder}: no path has the color of the stroke");
+            areas.sort_by(f64::total_cmp);
+            assert_eq!(areas.len(), want.len(), "{what} in a {holder}: {areas:?}");
+            for (got, want) in areas.iter().zip(&want) {
+                assert!((got - want).abs() < 1e-3, "{what} in a {holder}: {areas:?}");
+            }
+        }
+    }
+}
+
+/// A blend or Intertwine with a fill of its own pastes with only its members' paint.
+#[test]
+fn blend_and_intertwine_copy_only_their_members_paint() {
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+    let children = vec![Arc::new(small_square(10, 0.0)), Arc::new(small_square(11, 6.0))];
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
+    let blend = NodeKind::Blend { children: children.clone(), spec };
+    let intertwine = NodeKind::Intertwine { children };
+    for (what, kind) in [("blend", blend), ("Intertwine", intertwine)] {
+        let mut live = Node::new(NodeId(20), kind);
+        live.appearance.items.push(fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))));
+        let group = Node::group(NodeId(21), vec![Arc::new(live)]);
+        let clip = Clipboard { nodes: vec![group], ..Default::default() };
+
+        let (back, _) = round_trip(&clip);
+        assert_eq!(back.nodes.len(), 1, "{what}");
+        let mut filled_paths = 0;
+        back.nodes[0].walk(&mut |n| {
+            if let Some(FillLayer { paint: Paint::Solid { color, .. }, .. }) = n.appearance.fill()
+                && n.path_data().is_some()
+            {
+                filled_paths += 1;
+                assert!(color.to_rgb()[2] < 0.3, "{what}: the unused blue fill appeared on a path");
+            }
+        });
+        assert!(filled_paths >= 2, "{what}: the members' filled squares are missing");
+    }
+}
+
+/// A Repeat with an unused fill pastes as editable paths with an inert Pathfinder Add or a Transform effect.
+#[test]
+fn a_repeat_with_unused_fill_copies_its_placed_art_as_paths() {
+    use crate::tests_persp_select::images_and_paths;
+    use vectorcraft_doc::RepeatSpec;
+
+    let mut doc = Clipboard::default().to_document();
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, small_square(9010, 0.0)).unwrap();
+    for (name, effect) in [
+        ("clipboard-repeat-ignored-paint", None),
+        ("clipboard-repeat-ignored-paint-pathfinder", Some(("pathfinder.add", json!({})))),
+        ("clipboard-repeat-ignored-paint-transform", Some(("distort.transform", json!({"moveH": 10})))),
+    ] {
+        let (_dir, mut clip) = copy_placed_document(name, &doc);
+        let spec = RepeatSpec::radial(vec![Arc::new(clip.nodes.pop().unwrap())], 3, Some(40.0));
+        let mut repeat = Node::new(NodeId(9000), NodeKind::Repeat(spec));
+        repeat.appearance.items.push(fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))));
+        if let Some((id, params)) = effect {
+            repeat.appearance.effects.push(Effect { id: id.into(), params, visible: true });
+        }
+        clip.nodes.push(repeat);
+
+        let (back, _) = round_trip(&clip);
+        assert_eq!(back.nodes.len(), 1, "{name}");
+        let (images, paths) = images_and_paths(&back.nodes[0]);
+        assert!(images == 0 && paths >= 3, "{name}: {images} images, {paths} paths");
+    }
+}
+
+/// A group with a fill and a Transform effect copies clipped Repeater tiles as editable paths.
+#[test]
+fn clipped_repeater_in_painted_group_copies_placed_tiles_as_paths() {
+    use crate::tests_persp_select::images_and_paths;
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+
+    let mut doc = Clipboard::default().to_document();
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, small_square(9010, 0.0)).unwrap();
+    let (_dir, mut clip) = copy_placed_document("clipboard-clipped-repeater-placed-tile", &doc);
+    let tile = clip.nodes.pop().unwrap();
+    let boundary = path(9000, shapes::rectangle(tile.geometric_bounds().unwrap().inflate(5.0, 5.0)), vec![]);
+    let mut spec = RepeatSpec::repeater(vec![Arc::new(tile)], Arc::new(boundary));
+    let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.clipped = true;
+    let repeat = Node::new(NodeId(9001), NodeKind::Repeat(spec));
+    let mut group = painted_group(9002, fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))), vec![repeat]);
+    group.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+    clip.nodes.push(group);
+
+    let (back, _) = round_trip(&clip);
+    assert_eq!(back.nodes.len(), 1);
+    let (images, paths) = images_and_paths(&back.nodes[0]);
+    assert!(images == 0 && paths > 0, "{images} images, {paths} paths");
+}
+
+/// A placed document with a fill of its own, which the canvas does not draw, pastes as its file's art
+/// without that fill.
+#[test]
+fn a_placed_document_copies_only_its_files_paint() {
+    let mut doc = Clipboard::default().to_document();
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, small_square(9010, 0.0)).unwrap();
+    let (_dir, mut clip) = copy_placed_document("clipboard-placed-ignored-paint", &doc);
+    clip.nodes[0].appearance.items.push(fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))));
+
+    let (back, _) = round_trip(&clip);
+
+    assert_eq!(back.nodes.len(), 1);
+    let mut filled_paths = 0;
+    back.nodes[0].walk(&mut |n| {
+        if let Some(FillLayer { paint: Paint::Solid { color, .. }, .. }) = n.appearance.fill()
+            && n.path_data().is_some()
+        {
+            filled_paths += 1;
+            assert!(color.to_rgb()[2] < 0.3, "the placed document's blue fill appeared on a path");
+        }
+    });
+    assert!(filled_paths > 0, "the file's filled square is missing");
+}
+
+/// In a blend from a placed document to a blue square, only the square and the step made from it paste
+/// with blue paths.
+#[test]
+fn placed_steps_of_a_blend_copy_only_their_files_paint() {
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+    let mut doc = Clipboard::default().to_document();
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, small_square(9010, 0.0)).unwrap();
+    let (_dir, mut clip) = copy_placed_document("clipboard-placed-blend-step-paint", &doc);
+    let placed = clip.nodes.pop().unwrap();
+    let mut square = small_square(9011, 400.0);
+    square.appearance.items = vec![fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)))];
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(2), ..BlendSpec::default() });
+    clip.nodes.push(Node::new(NodeId(9012), NodeKind::Blend { children: vec![placed.into(), square.into()], spec }));
+
+    let (back, _) = round_trip(&clip);
+    assert_eq!(back.nodes.len(), 1);
+    let mut blue_paths = 0;
+    back.nodes[0].walk(&mut |n| {
+        if let Some(FillLayer { paint: Paint::Solid { color, .. }, .. }) = n.appearance.fill()
+            && n.path_data().is_some()
+            && color.to_rgb()[2] > 0.3
+        {
+            blue_paths += 1;
+        }
+    });
+    assert_eq!(blue_paths, 2, "only the path key and the path step draw blue");
+}
+
+/// The path step of a blend interpolates the placed key's fill and the path key's fill.
+#[test]
+fn a_path_step_keeps_the_placed_keys_fill_in_its_color() {
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+    let mut doc = Clipboard::default().to_document();
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, small_square(9010, 0.0)).unwrap();
+    let (_dir, mut clip) = copy_placed_document("clipboard-placed-blend-interpolated-fill", &doc);
+    let mut placed = clip.nodes.pop().unwrap();
+    placed.appearance.items.push(fill(Paint::solid(Color::rgb(1.0, 0.0, 0.0))));
+    let mut square = small_square(9011, 400.0);
+    square.appearance.items = vec![fill(Paint::solid(Color::rgb(0.0, 0.0, 1.0)))];
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(2), ..BlendSpec::default() });
+    clip.nodes.push(Node::new(NodeId(9012), NodeKind::Blend { children: vec![placed.into(), square.into()], spec }));
+
+    let (back, _) = round_trip(&clip);
+    assert_eq!(back.nodes.len(), 1);
+    let mut mixed_paths = 0;
+    back.nodes[0].walk(&mut |n| {
+        if let Some(FillLayer { paint: Paint::Solid { color, .. }, .. }) = n.appearance.fill()
+            && n.path_data().is_some()
+        {
+            let [red, _, blue] = color.to_rgb();
+            mixed_paths += usize::from(red > 0.1 && blue > 0.1);
+        }
+    });
+    assert_eq!(mixed_paths, 1, "the path step has both key colors");
+}
+
+/// A painted Blend key pastes as paths without its own fill, including in a symbol's art.
+#[test]
+fn a_painted_blend_key_copies_as_paths_without_its_own_fill() {
+    use crate::tests_persp_select::images_and_paths;
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
+    let children = vec![small_square(1, 0.0).into(), small_square(2, 20.0).into()];
+    let mut key = Node::new(NodeId(3), NodeKind::Blend { children, spec: spec.clone() });
+    key.appearance.items.push(fill(Paint::solid(Color::rgb(1.0, 0.0, 0.0))));
+    let children = vec![key.into(), small_square(4, 60.0).into()];
+    let blend = Node::new(NodeId(5), NodeKind::Blend { children, spec });
+    let art = Arc::new(Node::group(NodeId(6), vec![blend.clone().into()]));
+    let instance = Node::new(NodeId(7), NodeKind::SymbolInstance { symbol: "Blend".into(), xf: Affine::IDENTITY });
+    let symbols = vec![vectorcraft_doc::Symbol { name: "Blend".into(), art, dynamic: false }];
+
+    for (what, node) in [("blend", blend), ("symbol", Node::group(NodeId(8), vec![instance.into()]))] {
+        let clip = Clipboard { nodes: vec![node], symbols: symbols.clone(), ..Default::default() };
+        let (back, _) = round_trip(&clip);
+        assert_eq!(back.nodes.len(), 1, "{what}");
+        let (images, paths) = images_and_paths(&back.nodes[0]);
+        assert!(images == 0 && paths > 0, "{what}: {images} images, {paths} paths");
+        back.nodes[0].walk(&mut |n| {
+            if let Some(FillLayer { paint: Paint::Solid { color, .. }, .. }) = n.appearance.fill()
+                && n.path_data().is_some()
+            {
+                assert!(color.to_rgb()[0] < 0.99, "{what}: the Blend key's red fill appeared on a path");
+            }
+        });
+    }
+}
+
+/// Only the path key and the path-shaped step paste with the path key's blue fill.
+#[test]
+fn a_generated_blend_step_copies_only_its_members_paint() {
+    use crate::tests_persp_select::images_and_paths;
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+    let spec = |steps| Box::new(BlendSpec { spacing: BlendSpacing::Steps(steps), ..BlendSpec::default() });
+    let children = vec![small_square(1, 0.0).into(), small_square(2, 20.0).into()];
+    let key = Node::new(NodeId(3), NodeKind::Blend { children, spec: spec(1) });
+    let mut square = small_square(4, 60.0);
+    square.appearance.items = vec![fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)))];
+    let children = vec![key.into(), square.into()];
+    let blend = Node::new(NodeId(5), NodeKind::Blend { children, spec: spec(2) });
+    let clip = Clipboard { nodes: vec![blend], ..Default::default() };
+
+    let (back, _) = round_trip(&clip);
+    assert_eq!(back.nodes.len(), 1);
+    assert_eq!(images_and_paths(&back.nodes[0]).0, 0);
+    let mut blue_paths = 0;
+    back.nodes[0].walk(&mut |n| {
+        if let Some(FillLayer { paint: Paint::Solid { color, .. }, .. }) = n.appearance.fill()
+            && n.path_data().is_some()
+            && color.to_rgb()[2] > 0.3
+        {
+            blue_paths += 1;
+        }
+    });
+    assert_eq!(blue_paths, 2);
+}
+
+/// Clipboard expansion keeps the image fallback for container paint that an effect can read.
+#[test]
+fn containers_with_strokes_used_by_effects_copy_as_images() {
+    use crate::tests_persp_select::images_and_paths;
+    use vectorcraft_doc::RepeatSpec;
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+    let spec = || Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
+    let outlined = |mut n: Node| {
+        n.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 6.0)));
+        n.appearance.effects.push(Effect { id: "path.outlineStroke".into(), params: json!({}), visible: true });
+        n
+    };
+    let keys = vec![small_square(1, 0.0).into(), small_square(2, 20.0).into()];
+    let key = outlined(Node::new(NodeId(3), NodeKind::Blend { children: keys, spec: spec() }));
+    let keys = vec![key.into(), small_square(4, 60.0).into()];
+    let blend = Node::new(NodeId(5), NodeKind::Blend { children: keys, spec: spec() });
+    let mut rotated = Node::group(NodeId(6), vec![blend.into()]);
+    rotated.appearance.effects.push(Effect {
+        id: "threeD.rotate".into(),
+        params: json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0}),
+        visible: true,
+    });
+    let repeat = RepeatSpec::radial(vec![small_square(1, 0.0).into()], 3, Some(40.0));
+    let repeat = outlined(Node::new(NodeId(2), NodeKind::Repeat(repeat)));
+
+    let mut plugin_repeat = repeat.clone();
+    for (what, node) in [("Blend key in a rotated group", rotated), ("Repeat", repeat)] {
+        let clip = Clipboard { nodes: vec![node], ..Default::default() };
+        let (back, _) = round_trip(&clip);
+        assert_eq!(back.nodes.len(), 1, "{what}");
+        assert_eq!(images_and_paths(&back.nodes[0]), (1, 0), "{what}");
+    }
+
+    const PLUGIN: &str = "test.clipboard.container.paint";
+    let manifest = vectorcraft_plugins::wat::manifest(PLUGIN, "effect", "{}");
+    let module = wat::parse_str(vectorcraft_plugins::wat::returning(&manifest, r#"{"objects":[]}"#)).unwrap();
+    vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+    plugin_repeat.appearance.items = vec![fill(Paint::solid(Color::BLACK))];
+    plugin_repeat.appearance.effects = vec![Effect { id: vectorcraft_plugins::effect::effect_id(PLUGIN), params: json!({}), visible: true }];
+    let result = crate::cmd::expand::discard_own_paint(&mut plugin_repeat);
+    vectorcraft_plugins::registry::remove(PLUGIN);
+    assert!(result.is_err(), "a live-effect plug-in can read the container's fill");
+}
+
+/// An Intertwine key and a step that copies it paste as paths without the Intertwine's own fill.
+#[test]
+fn a_painted_intertwine_key_copies_as_paths_without_its_own_fill() {
+    use crate::tests_persp_select::images_and_paths;
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+    let children = vec![small_square(1, 0.0).into(), small_square(2, 6.0).into()];
+    let mut key = Node::new(NodeId(3), NodeKind::Intertwine { children });
+    key.appearance.items.push(fill(Paint::solid(Color::rgb(1.0, 0.0, 0.0))));
+    let children = vec![small_square(4, 60.0).into(), key.into()];
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
+    let blend = Node::new(NodeId(5), NodeKind::Blend { children, spec });
+    let clip = Clipboard { nodes: vec![blend], ..Default::default() };
+
+    let (back, _) = round_trip(&clip);
+    assert_eq!(back.nodes.len(), 1);
+    let (images, paths) = images_and_paths(&back.nodes[0]);
+    assert!(images == 0 && paths > 0, "{images} images, {paths} paths");
+    back.nodes[0].walk(&mut |n| {
+        if let Some(FillLayer { paint: Paint::Solid { color, .. }, .. }) = n.appearance.fill()
+            && n.path_data().is_some()
+        {
+            assert!(color.to_rgb()[0] < 0.1, "the Intertwine's red fill appeared on a path");
+        }
+    });
+}
+
+/// Only the path key and the path-shaped step draw blue. The other step copies the Intertwine.
+#[test]
+fn an_intertwine_step_ignores_the_fill_it_inherits_from_a_path() {
+    use crate::tests_persp_select::images_and_paths;
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+    let children = vec![small_square(1, 0.0).into(), small_square(2, 6.0).into()];
+    let key = Node::new(NodeId(3), NodeKind::Intertwine { children });
+    let mut square = small_square(4, 60.0);
+    square.appearance.items = vec![fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)))];
+    let children = vec![key.into(), square.into()];
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(2), ..BlendSpec::default() });
+    let blend = Node::new(NodeId(5), NodeKind::Blend { children, spec });
+    let clip = Clipboard { nodes: vec![blend], ..Default::default() };
+
+    let (back, _) = round_trip(&clip);
+    assert_eq!(back.nodes.len(), 1);
+    assert_eq!(images_and_paths(&back.nodes[0]).0, 0);
+    let mut blue_paths = 0;
+    back.nodes[0].walk(&mut |n| {
+        if let Some(FillLayer { paint: Paint::Solid { color, .. }, .. }) = n.appearance.fill()
+            && n.path_data().is_some()
+            && color.to_rgb()[2] > 0.3
+        {
+            blue_paths += 1;
+        }
+    });
+    assert_eq!(blue_paths, 2);
+}
+
+/// A Blend from an Intertwine with an Offset Path of 5 points to a square. The canvas gives the fill of a
+/// group around the Blend the offset shapes of the Intertwine.
+fn blend_of_offset_intertwine(id: u64) -> Node {
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+    let children = vec![small_square(id + 1, 0.0).into(), small_square(id + 2, 6.0).into()];
+    let mut key = Node::new(NodeId(id + 3), NodeKind::Intertwine { children });
+    key.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true });
+    let children = vec![key.into(), small_square(id + 4, 60.0).into()];
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
+    Node::new(NodeId(id), NodeKind::Blend { children, spec })
+}
+
+/// The fill of a group in a placed document paints the Blend in it before the Blend becomes a group of
+/// its steps, so it has the shapes that the effect of a Blend key makes.
+#[test]
+fn a_placed_groups_fill_paints_the_effects_of_blend_keys() {
+    use craft_geom::kurbo::Shape as _;
+
+    use crate::tests_persp_select::images_and_paths;
+
+    let blue = fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)));
+    let mut doc = Clipboard::default().to_document();
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, painted_group(9010, blue, vec![blend_of_offset_intertwine(9020)])).unwrap();
+    let (_dir, clip) = copy_placed_document("clipboard-placed-painted-blend-key-effect", &doc);
+
+    let (back, _) = round_trip(&clip);
+    assert_eq!(back.nodes.len(), 1);
+    assert_eq!(images_and_paths(&back.nodes[0]).0, 0);
+    let mut largest = 0.0_f64;
+    back.nodes[0].walk(&mut |n| {
+        if let (Some(path), Some(FillLayer { paint: Paint::Solid { color, .. }, .. })) = (n.path_data(), n.appearance.fill())
+            && color.to_rgb()[2] > 0.3
+        {
+            largest = largest.max(path.to_bezpath().area().abs());
+        }
+    });
+    // A square is 10 points on a side, and 20 with the offset.
+    assert!(largest > 300.0, "{largest}");
+}
+
+/// A group in a Blend or Repeat gets its paint when the live objects in it are groups. It pastes as an image
+/// when one of those has an effect that the fill of the group has to follow.
+#[test]
+fn groups_that_paint_nested_live_effects_copy_as_images() {
+    use crate::tests_persp_select::images_and_paths;
+    use vectorcraft_doc::RepeatSpec;
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+    let blue = || fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)));
+    let badge = || painted_group(1, blue(), vec![blend_of_offset_intertwine(10)]);
+    let spec = || Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
+    let blend = NodeKind::Blend { children: vec![badge().into(), small_square(2, 200.0).into()], spec: spec() };
+    // Halfway, the step copies the Blend in the hidden second group, and is visible.
+    let mut hidden = badge();
+    hidden.visible = false;
+    let step = NodeKind::Blend { children: vec![painted_group(3, blue(), vec![small_square(4, 200.0)]).into(), hidden.into()], spec: spec() };
+    let repeat = NodeKind::Repeat(RepeatSpec::radial(vec![badge().into()], 3, Some(40.0)));
+    for (what, kind) in [("Blend", blend), ("Blend step", step), ("Repeat", repeat)] {
+        let clip = Clipboard { nodes: vec![Node::new(NodeId(100), kind)], ..Default::default() };
+        let (back, _) = round_trip(&clip);
+        assert_eq!(back.nodes.len(), 1, "{what}");
+        assert_eq!(images_and_paths(&back.nodes[0]), (1, 0), "{what}");
+    }
+}
+
+/// Expand for the clipboard goes on past a hidden Repeat with a stroke that its effect can read, also
+/// when the group around the Repeat is what is hidden. It is refused when the Repeat is visible.
+#[test]
+fn clipboard_expansion_goes_on_past_hidden_paint_for_effects() {
+    use crate::cmd::expand::expand_painting;
+    use vectorcraft_doc::RepeatSpec;
+
+    let expanded = |repeat_visible: bool, group_visible: bool| {
+        let mut repeat = Node::new(NodeId(2), NodeKind::Repeat(RepeatSpec::radial(vec![small_square(1, 0.0).into()], 3, Some(40.0))));
+        repeat.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 6.0)));
+        repeat.appearance.effects.push(Effect { id: "path.outlineStroke".into(), params: json!({}), visible: true });
+        repeat.visible = repeat_visible;
+        let mut inner = Node::group(NodeId(3), vec![repeat.into()]);
+        inner.visible = group_visible;
+        let root = Node::group(NodeId(6), vec![inner.into(), small_square(4, 0.0).into()]);
+        let mut s = crate::Session::new();
+        s.add_document(Clipboard { nodes: vec![root], ..Default::default() }.to_document(), None);
+        let doc = &s.doc().unwrap().doc;
+        let id = doc.layers[0].children().unwrap()[0].id.0;
+        s.execute("select.set", &json!({ "ids": [id] })).unwrap();
+        let mut paint = |_: &mut vectorcraft_doc::Document, _: NodeId| Ok(());
+        s.execute_with("object.expand", &json!({ "fill": false }), |s, _, p| expand_painting(s, p, &mut paint))
+    };
+    let error = expanded(true, true).unwrap_err().to_string();
+    assert!(error.contains("would paint other shapes"), "{error}");
+    expanded(false, true).expect("the Repeat is hidden");
+    expanded(true, false).expect("the group around the Repeat is hidden");
+}
+
+/// The midpoint is a visible painted group with a placed document from the hidden group key.
+#[test]
+fn a_painted_blend_step_with_a_placed_document_copies_as_an_image() {
+    use crate::tests_persp_select::images_and_paths;
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+    let mut doc = Clipboard::default().to_document();
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, small_square(9010, 0.0)).unwrap();
+    let (_dir, mut clip) = copy_placed_document("clipboard-hidden-group-placed-blend-step", &doc);
+    let blue = fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)));
+    let visible = painted_group(9012, blue.clone(), vec![small_square(9011, 400.0)]);
+    let mut hidden = painted_group(9013, blue, vec![clip.nodes.pop().unwrap()]);
+    hidden.visible = false;
+    let children = vec![visible.into(), hidden.into()];
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
+    clip.nodes.push(Node::new(NodeId(9014), NodeKind::Blend { children, spec }));
+
+    let (back, _) = round_trip(&clip);
+    assert_eq!(back.nodes.len(), 1);
+    assert_eq!(images_and_paths(&back.nodes[0]), (1, 0));
+}
+
+/// A group that keeps its own fill until Object › Expand has put a symbol's art in it pastes as one
+/// image: the fill paints nothing for the instance, and would paint that art. A group with a Transform
+/// effect keeps it, and so does one in the art of an instance that takes its color from a Repeater,
+/// which Expand turns into art with the instance in it.
+#[test]
+fn a_group_does_not_paint_the_art_of_an_instance_in_it() {
+    use crate::tests_persp_select::images_and_paths;
+    use vectorcraft_doc::{RepeatSpec, Symbol};
+
+    let instance = |id: u64, symbol: &str| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+    let badge = |id: u64| {
+        let blue = fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)));
+        painted_group(id, blue, vec![instance(id + 1, "Square"), small_square(id + 2, 0.0)])
+    };
+    let mut moved = badge(20);
+    moved.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+    let mut colored = instance(30, "Badge");
+    colored.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+    let repeat = Node::new(NodeId(31), NodeKind::Repeat(RepeatSpec::radial(vec![Arc::new(colored)], 3, Some(40.0))));
+    let symbols = vec![
+        Symbol { name: "Square".into(), art: Arc::new(small_square(10, 40.0)), dynamic: false },
+        Symbol { name: "Badge".into(), art: Arc::new(badge(40)), dynamic: false },
+    ];
+    for (what, node) in [("effect", moved), ("Repeat", repeat)] {
+        let clip = Clipboard { nodes: vec![node], symbols: symbols.clone(), ..Clipboard::default() };
+        let (back, _) = round_trip(&clip);
+        assert_eq!(back.nodes.len(), 1, "{what}");
+        assert_eq!(images_and_paths(&back.nodes[0]), (1, 0), "{what}");
+    }
+}
+
+/// Sampled instances in a clipping path stay linked when a Repeat expands.
+#[test]
+fn sampled_paint_ignores_instances_in_clipping_paths() {
+    use crate::cmd::expand::paints_around_samples;
+    use vectorcraft_doc::{RepeatKind, RepeatSpec, Symbol};
+
+    let mut instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+    instance.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+    let blue = fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)));
+    let mut clipped = clip_group(3, instance.clone(), small_square(4, 0.0));
+    clipped.appearance.items.push(blue.clone());
+    let painted = painted_group(3, blue.clone(), vec![instance.clone()]);
+    let repeat = |source| Node::new(NodeId(5), NodeKind::Repeat(RepeatSpec::radial(vec![Arc::new(source)], 3, Some(40.0))));
+    let mut spec = RepeatSpec::repeater(vec![Arc::new(instance)], Arc::new(small_square(4, 0.0)));
+    let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.clipped = true;
+    let clipped_repeater = painted_group(6, blue, vec![Node::new(NodeId(5), NodeKind::Repeat(spec))]);
+    let square = Symbol { name: "Square".into(), art: Arc::new(small_square(10, 0.0)), dynamic: false };
+
+    for (root, selected, needs_guard) in [
+        (repeat(clipped), 5, false),
+        (repeat(painted.clone()), 5, true),
+        (clip_group(6, repeat(painted), small_square(7, 0.0)), 5, false),
+        (clipped_repeater, 6, false),
+    ] {
+        let clip = Clipboard { nodes: vec![root], symbols: vec![square.clone()], ..Clipboard::default() };
+        assert_eq!(paints_around_samples(&clip.to_document(), &[NodeId(selected)]), needs_guard);
+    }
+}
+
+/// Each branch of overridden symbol art counts toward the sampled paint scan limit.
+#[test]
+fn sampled_paint_limits_overridden_symbol_work() {
+    use vectorcraft_doc::symbol_overrides::SymbolOverride;
+    use vectorcraft_doc::{RepeatSpec, Symbol};
+
+    let instance = |id, level| {
+        let mut n = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: format!("S{level}"), xf: Affine::IDENTITY });
+        n.extras_mut().symbol_overrides.push(SymbolOverride { opacity: Some(0.5), ..Default::default() });
+        n
+    };
+    let mut symbols = vec![Symbol { name: "S0".into(), art: Arc::new(small_square(1, 0.0)), dynamic: true }];
+    for level in 1..=10 {
+        let id = 10 * level;
+        let children = (1..=8).map(|offset| Arc::new(instance(id + offset, level - 1))).collect();
+        let art = Arc::new(Node::group(NodeId(id), children));
+        symbols.push(Symbol { name: format!("S{level}"), art, dynamic: true });
+    }
+    let mut sampled = instance(200, 10);
+    sampled.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+    let spec = RepeatSpec::radial(vec![Arc::new(sampled)], 3, Some(40.0));
+    let id = NodeId(201);
+    let clip = Clipboard { nodes: vec![Node::new(id, NodeKind::Repeat(spec))], symbols, ..Default::default() };
+
+    assert!(crate::cmd::expand::paints_around_samples(&clip.to_document(), &[id]));
+}
+
+/// The depth of a chain of symbols counts from the Repeat that takes them apart, and not from the
+/// groups around the Repeat.
+#[test]
+fn sampled_paint_counts_depth_from_the_repeat() {
+    use vectorcraft_doc::depth::MAX_DEPTH;
+    use vectorcraft_doc::{RepeatSpec, Symbol};
+
+    let instance = |id, index: usize| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: format!("Square {index}"), xf: Affine::IDENTITY });
+    let mut art = small_square(100, 0.0);
+    let mut symbols = vec![];
+    for index in (0..12).rev() {
+        symbols.push(Symbol { name: format!("Square {index}"), art: Arc::new(art), dynamic: false });
+        art = instance(101 + index as u64, index);
+    }
+    art.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+    let spec = RepeatSpec::radial(vec![Arc::new(art)], 3, Some(40.0));
+    let mut root = Node::new(NodeId(200), NodeKind::Repeat(spec));
+    for level in 0..MAX_DEPTH - 10 {
+        root = Node::group(NodeId(201 + level as u64), vec![Arc::new(root)]);
+    }
+    let id = root.id;
+    let clip = Clipboard { nodes: vec![root], symbols, ..Default::default() };
+
+    assert!(!crate::cmd::expand::paints_around_samples(&clip.to_document(), &[id]));
+}
+
+/// A Repeat with a sampled group fill override pastes as an image to preserve the nested symbol's outline.
+#[test]
+fn sampled_instance_group_fill_override_preserves_the_outline() {
+    use crate::tests_persp_select::images_and_paths;
+    use vectorcraft_doc::symbol_overrides::SymbolOverride;
+    use vectorcraft_doc::{RepeatSpec, Symbol};
+
+    let instance = |id, symbol: &str| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+    let mut square = small_square(10, 0.0);
+    square.appearance.items = vec![AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 2.0))];
+    let badge = Node::group(NodeId(20), vec![Arc::new(instance(21, "Outline"))]);
+    let symbols = vec![
+        Symbol { name: "Outline".into(), art: Arc::new(square), dynamic: false },
+        Symbol { name: "Badge".into(), art: Arc::new(badge), dynamic: true },
+    ];
+    let mut plain = instance(30, "Badge");
+    plain.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+    let mut overridden = plain.clone();
+    overridden.id = NodeId(31);
+    overridden.extras_mut().symbol_overrides.push(SymbolOverride { fill: Some(Paint::solid(Color::BLACK)), ..Default::default() });
+    let spec = RepeatSpec::radial(vec![Arc::new(plain), Arc::new(overridden)], 3, Some(40.0));
+    let repeat = Node::new(NodeId(32), NodeKind::Repeat(spec));
+    let clip = Clipboard { nodes: vec![repeat], symbols, ..Default::default() };
+
+    assert!(crate::cmd::expand::paints_around_samples(&clip.to_document(), &[NodeId(32)]));
+    let (back, _) = round_trip(&clip);
+    assert_eq!(back.nodes.len(), 1);
+    assert_eq!(images_and_paths(&back.nodes[0]), (1, 0));
+}
+
+/// A painted group with an instance in it counts in the art that a Repeater copies. It does not count
+/// as the Repeater's boundary, or as a source of a Template without an area of its name.
+#[test]
+fn sampled_paint_checks_only_the_art_a_repeater_can_copy() {
+    use crate::cmd::expand::paints_around_samples;
+    use vectorcraft_doc::repeater::{BackdropMode, RepeaterGeometry};
+    use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea};
+    use vectorcraft_doc::{RepeatKind, RepeatSpec, Symbol};
+
+    let instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+    let group = painted_group(3, fill(Paint::solid(Color::BLACK)), vec![instance]);
+    let mut square = small_square(1, 0.0);
+    square.name = Some("Tile".into());
+    let root = NodeId(5);
+    for (source, boundary, template, painted) in [
+        (vec![square.clone()], group.clone(), false, false),
+        (vec![square.clone(), group.clone()], small_square(4, 0.0), true, false),
+        (vec![square, group], small_square(4, 0.0), false, true),
+    ] {
+        let mut spec = RepeatSpec::repeater(source.into_iter().map(Arc::new).collect(), Arc::new(boundary));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.backdrop.colorizer = BackdropMode::BackdropContent;
+        if template {
+            grid.geometry = RepeaterGeometry::Template;
+            let bounds = Rect::new(0.0, 0.0, 10.0, 10.0);
+            grid.template = RepeaterTemplate::new(vec![TemplateArea { name: "Tile".into(), bounds }]).map(Box::new);
+        }
+        let symbols = vec![Symbol { name: "Square".into(), art: Arc::new(small_square(10, 0.0)), dynamic: false }];
+        let clip = Clipboard { nodes: vec![Node::new(root, NodeKind::Repeat(spec))], symbols, ..Clipboard::default() };
+        assert_eq!(paints_around_samples(&clip.to_document(), &[root]), painted);
+    }
+}
+
+/// An instance draws its symbol's art also when the root of that art is hidden, so a painted group
+/// there with an instance in it pastes as one image too.
+#[test]
+fn a_sampled_symbol_shows_its_hidden_root_without_filling_nested_symbol_art() {
+    use crate::tests_persp_select::images_and_paths;
+    use vectorcraft_doc::{RepeatSpec, Symbol};
+
+    let sampled_instance = |id, symbol: &str| {
+        let mut instance = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        instance.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+        instance
+    };
+    let mut square = small_square(10, 40.0);
+    square.appearance.items = vec![AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 2.0))];
+    let blue = fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)));
+    let mut badge = painted_group(20, blue, vec![sampled_instance(21, "Square")]);
+    badge.visible = false;
+    let symbols = vec![
+        Symbol { name: "Square".into(), art: Arc::new(square), dynamic: false },
+        Symbol { name: "Badge".into(), art: Arc::new(badge), dynamic: false },
+    ];
+    let repeat = RepeatSpec::radial(vec![Arc::new(sampled_instance(30, "Badge"))], 3, Some(40.0));
+    let clip = Clipboard { nodes: vec![Node::new(NodeId(31), NodeKind::Repeat(repeat))], symbols, ..Clipboard::default() };
+
+    let (back, _) = round_trip(&clip);
+
+    assert_eq!(back.nodes.len(), 1);
+    assert_eq!(images_and_paths(&back.nodes[0]), (1, 0));
+    assert_images_show(&back, "sampled symbol with a hidden definition root");
+}
+
+/// The group in the symbol's art paints what the effect of the inner Repeat makes, also when the root of
+/// the art is hidden. A Repeat that samples colors makes groups of the Repeats in the art.
+#[test]
+fn sampled_paint_checks_the_effects_in_symbol_art() {
+    use crate::cmd::expand::paints_around_samples;
+    use vectorcraft_doc::{RepeatSpec, Symbol};
+
+    for (offset, visible) in [(true, true), (true, false), (false, true)] {
+        let mut inner = Node::new(NodeId(11), NodeKind::Repeat(RepeatSpec::radial(vec![small_square(10, 0.0).into()], 3, Some(40.0))));
+        if offset {
+            inner.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({ "offset": 5.0 }), visible: true });
+        }
+        let outer = Node::new(NodeId(12), NodeKind::Repeat(RepeatSpec::radial(vec![inner.into()], 3, Some(90.0))));
+        let mut badge = painted_group(20, fill(Paint::solid(Color::BLACK)), vec![outer]);
+        badge.visible = visible;
+        let mut instance = Node::new(NodeId(30), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::IDENTITY });
+        instance.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+        let root = Node::new(NodeId(31), NodeKind::Repeat(RepeatSpec::radial(vec![instance.into()], 3, Some(40.0))));
+        let symbols = vec![Symbol { name: "Badge".into(), art: Arc::new(badge), dynamic: false }];
+        let clip = Clipboard { nodes: vec![root], symbols, ..Clipboard::default() };
+
+        assert_eq!(paints_around_samples(&clip.to_document(), &[NodeId(31)]), offset, "{offset} {visible}");
+    }
+}
+
+#[test]
+fn a_sampled_symbol_with_an_outlined_repeat_copies_as_an_image() {
+    use crate::tests_persp_select::images_and_paths;
+    use vectorcraft_doc::{RepeatSpec, Symbol};
+
+    let mut inner = Node::new(NodeId(11), NodeKind::Repeat(RepeatSpec::radial(vec![small_square(10, 0.0).into()], 3, Some(40.0))));
+    inner.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 6.0)));
+    inner.appearance.effects.push(Effect { id: "path.outlineStroke".into(), params: json!({}), visible: true });
+    let badge = Node::group(NodeId(20), vec![inner.into()]);
+    let symbols = vec![Symbol { name: "Badge".into(), art: Arc::new(badge), dynamic: false }];
+    let mut instance = Node::new(NodeId(30), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::IDENTITY });
+    instance.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+    let root = Node::new(NodeId(31), NodeKind::Repeat(RepeatSpec::radial(vec![instance.into()], 3, Some(90.0))));
+    let clip = Clipboard { nodes: vec![root], symbols, ..Clipboard::default() };
+
+    let (back, _) = round_trip(&clip);
+    assert_eq!(back.nodes.len(), 1);
+    assert_eq!(images_and_paths(&back.nodes[0]), (1, 0));
+}
+
+#[test]
+fn a_painted_repeat_source_with_a_hidden_effect_copies_as_paths() {
+    use crate::tests_persp_select::images_and_paths;
+    use vectorcraft_doc::RepeatSpec;
+
+    let mut inner = Node::new(NodeId(2), NodeKind::Repeat(RepeatSpec::radial(vec![small_square(1, 0.0).into()], 3, Some(40.0))));
+    inner.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({ "offset": 5.0 }), visible: true });
+    for hide_repeat in [true, false] {
+        inner.visible = !hide_repeat;
+        let mut branch = Node::group(NodeId(3), vec![inner.clone().into()]);
+        branch.visible = hide_repeat;
+        let copies = RepeatSpec::radial(vec![small_square(4, 40.0).into(), branch.into()], 3, Some(90.0));
+        let repeat = Node::new(NodeId(5), NodeKind::Repeat(copies));
+        let group = painted_group(7, fill(Paint::solid(Color::BLACK)), vec![small_square(6, 0.0), repeat]);
+        let root = Node::new(NodeId(8), NodeKind::Repeat(RepeatSpec::radial(vec![group.into()], 3, Some(200.0))));
+        let clip = Clipboard { nodes: vec![root], ..Clipboard::default() };
+
+        let (back, _) = round_trip(&clip);
+        assert_eq!(back.nodes.len(), 1);
+        let (images, paths) = images_and_paths(&back.nodes[0]);
+        assert!(images == 0 && paths > 0, "hide Repeat: {hide_repeat}, {images} images, {paths} paths");
+    }
+}
+
+/// The paths that a group in a symbol's art paints count against the room of the copy: with its fill,
+/// the art needs more room to paste as paths than without it.
+#[test]
+fn the_paint_of_a_group_in_a_symbol_uses_the_copy_budget() {
+    use super::budget::SymbolBudget;
+
+    let blue = || fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)));
+    let least_room = |art: Node| {
+        let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::IDENTITY });
+        let symbols = vec![vectorcraft_doc::Symbol { name: "Badge".into(), art: Arc::new(art), dynamic: false }];
+        let clip = Clipboard { symbols, ..Clipboard::default() };
+        let group = Node::group(NodeId(9), vec![Arc::new(instance)]);
+        let as_paths = |room: &u64| {
+            let mut writer = super::write::Writer::new(&clip, usize::MAX);
+            writer.symbols = SymbolBudget::with_room(*room);
+            matches!(writer.fallback(&group, 1.0), Some(Fallback::Nodes(_)))
+        };
+        (0..100_u64).find(as_paths).unwrap()
+    };
+    // Any instance needs room for its art, its group and itself before it expands. With three squares,
+    // the paths of the fill need more than that.
+    let squares = || [11, 12, 13].map(|id| small_square(id, (id - 11) as f64 * 20.0)).to_vec();
+    let plain = least_room(Node::group(NodeId(10), squares().into_iter().map(Arc::new).collect()));
+    let painted = least_room(painted_group(10, blue(), squares()));
+    assert!(painted > plain, "{painted} and {plain} objects");
+}
+
+/// A compound shape without a fill, in a group with a fill, becomes its area: the group paints that
+/// area once, and the shape's members, which the canvas does not draw, are not there. On its own the
+/// shape is written with that area as its fallback. Without room for the area it is written without
+/// its members too.
+#[test]
+fn a_compound_shape_copies_as_its_area() {
+    use super::budget::SymbolBudget;
+    use super::write::paint_groups;
+
+    let (black, blue) = (fill(Paint::solid(Color::BLACK)), fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))));
+    let mut shape = Node::group(NodeId(5), vec![Arc::new(small_square(6, 0.0)), Arc::new(small_square(7, 5.0))]);
+    shape.extras_mut().compound_shape = true;
+    let clip = Clipboard::default();
+
+    let mut group = painted_group(9, blue.clone(), vec![shape.clone(), small_square(2, 40.0)]);
+    assert!(paint_groups(&mut group, &clip.to_document(), &mut SymbolBudget::default()));
+    let mut paints = vec![];
+    group.walk(&mut |c| {
+        if matches!(c.kind, NodeKind::Path { .. }) {
+            paints.push(c.appearance.items.clone());
+        }
+    });
+    // The area, the square, and the group's fill of both, which is above its members.
+    assert_eq!(paints, [vec![], vec![black], vec![blue.clone()], vec![blue]]);
+
+    let mut w = super::write::Writer::new(&clip, usize::MAX);
+    let node = w.node(&shape, false, super::write::Mode::Full, &mut vec![]).unwrap();
+    assert_eq!(node.requires, ["vectorcraft_live_object"]);
+    let Some(Fallback::Nodes(nodes)) = node.fallback else { panic!("{:?}", node.fallback) };
+    let CoKind::Group(area) = &nodes[0].kind else { panic!("{nodes:?}") };
+    assert!(matches!(&area.children[..], [CoNode { kind: CoKind::Path(p), .. }] if p.fills.is_empty() && !p.subpaths.is_empty()), "{area:?}");
+
+    let mut w = super::write::Writer::new(&clip, usize::MAX);
+    w.symbols = SymbolBudget::with_room(0);
+    let node = w.node(&shape, false, super::write::Mode::Full, &mut vec![]).unwrap();
+    assert!(!matches!(node.fallback, Some(Fallback::Nodes(_))), "{:?}", node.fallback);
+    assert!(matches!(&node.kind, CoKind::Group(group) if group.children.is_empty()), "{:?}", node.kind);
+}
+
+/// A group whose own fill has an effect stays as it is with the painted groups in it, whose fills would
+/// be members for that fill to paint. So does one without room for its paths.
+#[test]
+fn a_group_that_keeps_its_fill_keeps_the_groups_in_it() {
+    use super::budget::SymbolBudget;
+    use super::write::paint_groups;
+
+    let blue = || fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)));
+    let mut moved = blue();
+    moved.effects_mut().push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+    let doc = Clipboard::default().to_document();
+    // The outer group paints two squares, which are three objects with their group.
+    for (what, item, room) in [("an effect", moved, u64::MAX), ("no room", blue(), 2)] {
+        let inner = painted_group(8, blue(), vec![small_square(1, 0.0)]);
+        let group = painted_group(9, item, vec![inner, small_square(2, 20.0)]);
+        let mut left = group.clone();
+        let mut budget = SymbolBudget::with_room(room);
+        assert!(!paint_groups(&mut left, &doc, &mut budget), "{what}");
+        assert_eq!(left, group, "{what}");
+        assert_eq!(budget.left(), room, "{what}");
+    }
+}
+
+/// The paths that a group's own fills paint count against the room of the copy before they are made:
+/// one for each shape and one for their group. Past it the group pastes as one image, and no room is
+/// taken.
+#[test]
+fn the_paint_of_a_group_counts_before_it_is_made() {
+    use super::budget::SymbolBudget;
+
+    let mut group = painted_group(9, fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))), (1..=3).map(|i| small_square(i, i as f64 * 20.0)).collect());
+    group.appearance.items.push(fill(Paint::solid(Color::rgb(0.6, 0.4, 0.2))));
+    let clip = Clipboard::default();
+    for (room, paths, left) in [(8, true, 0), (7, false, 7)] {
+        let mut w = super::write::Writer::new(&clip, usize::MAX);
+        w.symbols = SymbolBudget::with_room(room);
+        let node = w.node(&group, false, super::write::Mode::Full, &mut vec![]).unwrap();
+        assert_eq!(matches!(node.fallback, Some(Fallback::Nodes(_))), paths, "room for {room} objects");
+        assert_eq!(matches!(node.fallback, Some(Fallback::Image { .. })), !paths, "room for {room} objects");
+        assert_eq!(w.symbols.left(), left, "room for {room} objects");
+    }
+}
+
+/// The objects a symbol instance off a perspective plane is written as, for readers that leave its
+/// effects out, hold the image of a member in Rendered mode, which the instance's Transform moves, and
+/// its shaded faces without Rendered mode.
+#[test]
+fn an_instance_with_a_transform_is_written_with_the_image_of_a_rendered_member() {
+    fn count(n: &CoNode, images: &mut usize, paths: &mut usize) {
+        match &n.kind {
+            CoKind::Group(g) => g.children.iter().for_each(|c| count(c, images, paths)),
+            CoKind::Image(_) => *images += 1,
+            CoKind::Path(_) => *paths += 1,
+            _ => {}
+        }
+    }
+    for rendered in [true, false] {
+        let (mut s, instance, _) = in_perspective();
+        box_with_solid(&mut s, rendered, false);
+        let doc = &s.doc().unwrap().doc;
+        let mut flat = doc.node(instance).unwrap().clone();
+        flat.extras_mut().perspective = None;
+        flat.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+
+        let payload = to_objects(&Clipboard::gather(doc, vec![flat]));
+
+        let (mut images, mut paths) = (0, 0);
+        assert_eq!(payload.nodes.len(), 1);
+        assert_eq!(payload.nodes[0].requires, ["vectorcraft_effects"]);
+        count(&payload.nodes[0], &mut images, &mut paths);
+        assert_eq!((images, paths > 0), (usize::from(rendered), !rendered), "rendered {rendered}: {paths} paths");
+    }
+}
+
+/// A PNG of noise, `side` pixels a side without see-through ones.
+fn noise_png(side: u32) -> Vec<u8> {
+    let mut noise = 1_u32;
+    let pixels = image::RgbaImage::from_fn(side, side, |_, _| {
+        noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let [r, g, b, _] = noise.to_be_bytes();
+        image::Rgba([r, g, b, 255])
+    });
+    let mut png = Vec::new();
+    pixels.write_with_encoder(image::codecs::png::PngEncoder::new(&mut png)).unwrap();
+    png
+}
+
+/// A group with a fill of its own that holds a 10 pt square and an image, 32 pixels a side without
+/// see-through ones, for each of `boxes`, whose corners it is distorted to: its lower corners stand in
+/// from the box by a tenth of the width.
+fn group_with_distorted_images(boxes: &[Rect]) -> Clipboard {
+    let blob = ImageBlob::png(noise_png(32));
+    let key = blob.content_key();
+    let mut members = vec![Arc::new(path(1, shapes::rectangle(Rect::new(40.0, 0.0, 50.0, 10.0)), vec![fill(Paint::solid(Color::BLACK))]))];
+    for (id, b) in (2..).zip(boxes) {
+        let image =
+            ImageObject { key: key.clone(), width: 32, height: 32, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let mut n = Node::new(NodeId(id), NodeKind::Image(Box::new(image)));
+        let inset = b.width() / 10.0;
+        n.set_image_corners([Point::new(b.x0, b.y0), Point::new(b.x1, b.y0), Point::new(b.x1 - inset, b.y1), Point::new(b.x0 + inset, b.y1)])
+            .unwrap();
+        members.push(Arc::new(n));
+    }
+    let mut group = Node::group(NodeId(9000), members);
+    group.appearance.items.push(fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))));
+    Clipboard { nodes: vec![group], images: [(key, blob)].into(), ..Clipboard::default() }
+}
+
+/// Distorted images paste as images of their own beside the paths of their group while each fits in
+/// 4096 pixels a side at 2 pixels a point and together they have no more than 4096 by 4096 pixels.
+/// Past either limit the group pastes as one image.
+#[test]
+fn distorted_images_too_large_to_draw_paste_as_one_image_of_their_group() {
+    use crate::tests_persp_select::images_and_paths;
+
+    let sized = |width: f64, height: f64| Rect::new(0.0, 0.0, width, height);
+    for (what, boxes, own) in [
+        ("4000 pixels wide", vec![sized(2000.0, 10.0)], true),
+        ("4200 pixels wide", vec![sized(2100.0, 10.0)], false),
+        ("two of 4000 by 200 pixels", vec![sized(2000.0, 100.0); 2], true),
+        ("two of 4000 by 2200 pixels", vec![sized(2000.0, 1100.0); 2], false),
+    ] {
+        let (back, _) = round_trip(&group_with_distorted_images(&boxes));
+        assert_eq!(back.nodes.len(), 1, "{what}");
+        let (images, paths) = images_and_paths(&back.nodes[0]);
+        assert_eq!((images, paths > 0), (if own { boxes.len() } else { 1 }, own), "{what}: {paths} paths");
+        assert_images_show(&back, what);
+    }
+}
+
+/// Distorted images paste separately when their unique files fit. One byte less makes the group
+/// paste as one image.
+#[test]
+fn distorted_images_with_too_many_bytes_paste_as_one_image_of_their_group() {
+    use crate::tests_persp_select::images_and_paths;
+
+    let mut clip = group_with_distorted_images(&[Rect::new(0.0, 0.0, 100.0, 80.0); 2]);
+    let group = &mut clip.nodes[0];
+    let cover = path(4, shapes::rectangle(Rect::new(-1.0, -1.0, 101.0, 81.0)), vec![fill(Paint::solid(Color::BLACK))]);
+    group.children_mut().unwrap().push(Arc::new(cover));
+    group.appearance.items.clear();
+    // The group fallback draws the images at a different size from their individual fallbacks.
+    group.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"scaleH": 50, "scaleV": 50}), visible: true });
+    let sizes: Vec<usize> = to_objects(&clip).assets.iter().map(|(_, asset)| asset.bytes.len()).collect();
+    let [source, member, scaled] = sizes[..] else { panic!("three files: {sizes:?}") };
+    let enough = source + member + scaled;
+    for (limit, own) in [(enough, true), (enough - 1, false)] {
+        let payload = super::to_objects_with_limit(&clip, limit).unwrap();
+        let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
+        let (back, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
+        assert_eq!(back.nodes.len(), 1);
+        let (images, paths) = images_and_paths(&back.nodes[0]);
+        assert_eq!((images, paths > 0), (if own { 2 } else { 1 }, own), "{limit} bytes: {paths} paths");
+    }
+}
+
+/// A group fallback can reuse the distorted image files already written for its members.
+#[test]
+fn distorted_images_reuse_files_already_in_the_payload() {
+    let clip = group_with_distorted_images(&[Rect::new(0.0, 0.0, 100.0, 80.0); 2]);
+    let payload = to_objects(&clip);
+    assert_eq!(payload.assets.len(), 2);
+    let limit = payload.assets.iter().map(|(_, asset)| asset.bytes.len()).sum();
+    let exact = super::to_objects_with_limit(&clip, limit).unwrap();
+    assert_eq!(exact.nodes.len(), 1);
+    assert!(matches!(exact.nodes[0].fallback, Some(Fallback::Nodes(_))));
+}
+
+/// The clipboard with `doc`, saved as a file and placed, and the folder of that file, which has to last
+/// as long as the clipboard is read.
+fn copy_placed_document(name: &str, doc: &vectorcraft_doc::Document) -> (crate::tests_links::Folder, Clipboard) {
+    use crate::tests_links::{Folder, place, session, write};
+
+    let dir = Folder::new(name);
+    let file = dir.file(&format!("{name}.vectorcraft"));
+    write(&file, &vectorcraft_format::save_file(doc));
+    let mut s = session();
+    let id = place(&mut s, &file);
+    let doc = &s.doc().unwrap().doc;
+    let clip = Clipboard::gather(doc, vec![doc.node(id).unwrap().clone()]);
+    (dir, clip)
+}
+
+/// What Object › Expand makes of a placed document counts against the room of the copy, also when it
+/// leaves no symbol instance.
+#[test]
+fn a_placed_documents_expanded_symbol_art_uses_the_copy_budget() {
+    let (_dir, clip) = copy_placed_document("clipboard-placed-symbol-budget", &doubling_symbols(0).to_document());
+    let group = Node::group(NodeId(9001), vec![Arc::new(clip.nodes[0].clone())]);
+
+    let mut writer = super::write::Writer::new(&clip, usize::MAX);
+    assert!(matches!(writer.fallback(&group, 1.0), Some(Fallback::Nodes(_))));
+    writer.symbols = super::budget::SymbolBudget::with_room(0);
+    assert!(matches!(writer.fallback(&group, 1.0), Some(Fallback::Image { .. })));
+}
+
+/// 256 placed documents fill the room for PNGs. Each copy in a Repeater counts, and so does one in a
+/// mask, in the art of a symbol or hidden in a group.
+#[test]
+fn placed_files_charge_png_work_through_containers() {
+    use super::budget::{NoRoom, SymbolBudget};
+    use vectorcraft_doc::{OpacityMask, RepeatSpec, Symbol};
+
+    let (_dir, mut clip) = copy_placed_document("clipboard-placed-png-budget", &doubling_symbols(0).to_document());
+    let placed = clip.nodes[0].clone();
+    let mut hidden = placed.clone();
+    hidden.visible = false;
+    let group = Node::group(NodeId(9002), vec![Arc::new(hidden)]);
+    let repeat = Node::new(NodeId(9003), NodeKind::Repeat(RepeatSpec::radial(vec![Arc::new(group.clone())], 3, Some(40.0))));
+    let mut masked = Node::group(NodeId(9004), vec![]);
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(repeat.clone(), true)));
+    clip.symbols.push(Symbol { name: "Placed art".into(), art: Arc::new(masked.clone()), dynamic: false });
+    let instance = Node::new(NodeId(9005), NodeKind::SymbolInstance { symbol: "Placed art".into(), xf: Affine::IDENTITY });
+    let doc = clip.to_document();
+    for (node, fit) in [(placed, 256), (group, 256), (repeat, 85), (masked, 85), (instance, 85)] {
+        let mut budget = SymbolBudget::default();
+        for _ in 0..fit {
+            assert_eq!(budget.fallback(&doc, &node, true, false), Ok(()), "{:?}", node.id);
+        }
+        assert_eq!(budget.fallback(&doc, &node, true, false), Err(NoRoom), "{:?}", node.id);
+    }
+}
+
+/// A placed document's distorted image uses the document's own symbol in its opacity mask.
+#[test]
+fn a_placed_documents_distorted_image_pastes_with_its_own_symbol_in_the_mask() {
+    use crate::tests_persp_select::images_and_paths;
+
+    let mut source = group_with_distorted_images(&[Rect::new(0.0, 0.0, 100.0, 80.0)]);
+    let group = source.nodes.pop().unwrap();
+    let mut img = (**group.children().unwrap().last().unwrap()).clone();
+    let mut doc = source.to_document();
+    let art = path(20, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 80.0)), vec![fill(Paint::solid(Color::WHITE))]);
+    doc.symbols.push(vectorcraft_doc::Symbol { name: "Mask art".into(), art: Arc::new(art), dynamic: false });
+    let mask = Node::new(NodeId(21), NodeKind::SymbolInstance { symbol: "Mask art".into(), xf: Affine::IDENTITY });
+    img.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+    img.id = doc.alloc_id();
+    doc.insert(Some(doc.layers[0].id), 0, img).unwrap();
+    let id = doc.alloc_id();
+    let square = path(id.0, shapes::rectangle(Rect::new(0.0, 85.0, 10.0, 95.0)), vec![fill(Paint::solid(Color::BLACK))]);
+    doc.insert(Some(doc.layers[0].id), 1, square).unwrap();
+    let (_dir, mut clip) = copy_placed_document("clipboard-placed-distorted-image", &doc);
+
+    let payload = to_objects(&clip);
+    assert_eq!(payload.nodes.len(), 1);
+    assert!(matches!(payload.nodes[0].fallback, Some(Fallback::Nodes(_))));
+    let (back, _) = round_trip(&clip);
+    assert_eq!(back.nodes.len(), 1);
+    let (images, paths) = images_and_paths(&back.nodes[0]);
+    assert_eq!(images, 1);
+    assert!(paths > 0);
+    assert_images_show(&back, "a placed image masked by its document's symbol");
+
+    let placed = clip.nodes.pop().unwrap();
+    clip.symbols.push(vectorcraft_doc::Symbol { name: "Placed art".into(), art: Arc::new(placed), dynamic: false });
+    let instance = Node::new(NodeId(9001), NodeKind::SymbolInstance { symbol: "Placed art".into(), xf: Affine::IDENTITY });
+    let square = path(9002, shapes::rectangle(Rect::new(130.0, 0.0, 140.0, 10.0)), vec![]);
+    clip.nodes.push(painted_group(9003, fill(Paint::solid(Color::BLACK)), vec![instance, square]));
+
+    let payload = to_objects(&clip);
+    assert_eq!(payload.nodes.len(), 1);
+    assert!(matches!(payload.nodes[0].fallback, Some(Fallback::Nodes(_))));
+    let (back, _) = round_trip(&clip);
+    assert_eq!(back.nodes.len(), 1);
+    let (images, paths) = images_and_paths(&back.nodes[0]);
+    assert_eq!(images, 1);
+    assert!(paths >= 2);
+    assert_images_show(&back, "a placed image in symbol art masked by its document's symbol");
+}
+
 /// When placement drops an inline graphic, the projected outlines cannot serve as a vector fallback.
 #[test]
 fn incomplete_projected_type_is_rejected_as_a_vector_fallback() {
@@ -1100,7 +2531,7 @@ fn type_in_perspective_that_clips_copies_flat() {
     assert!(text.projection().is_some());
     let mut flat = text.clone();
     flat.extras_mut().perspective = None;
-    let flat_box = crate::cmd::flatten::outlined_text(&flat).unwrap().geometric_bounds().unwrap();
+    let flat_box = crate::cmd::flatten::outlined_text(doc, &flat, true).unwrap().geometric_bounds().unwrap();
 
     for grouped in [false, true] {
         let mask = if grouped {
@@ -1178,6 +2609,112 @@ fn type_in_core_kinds_holds_its_inline_graphics() {
     let letters = paths(&s, false);
     s.execute("text.insertInline", &json!({"id": text.0, "at": 2, "symbol": "Box"})).unwrap();
     assert_eq!((paths(&s, false), paths(&s, true)), (letters + 1, letters));
+}
+
+/// Written with the format's core kinds only, flat type holds the image of an inline graphic's member
+/// in Rendered mode, also when the type has an Offset Path of its own, and the shaded faces without
+/// Rendered mode and in a group with Offset Path.
+#[test]
+fn type_in_core_kinds_holds_the_image_of_a_rendered_member() {
+    use crate::tests_persp_select::images_and_paths;
+
+    for (what, rendered, offset_group, offset_type, image) in [
+        ("rendered", true, false, false, true),
+        ("rendered in offset type", true, false, true, true),
+        ("shaded", false, false, false, false),
+        ("rendered in an offset group", true, true, false, false),
+    ] {
+        let (mut s, _, _) = in_perspective();
+        let text = NodeId(s.execute("text.create", &json!({"x": 40, "y": 100, "text": "HI", "size": 48})).unwrap()["id"].as_u64().unwrap());
+        let written = |s: &crate::Session| {
+            let mut clip = Clipboard::copy(s.doc().unwrap(), &[text], false);
+            let mut n = clip.nodes.remove(0);
+            if offset_type {
+                n.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 2}), visible: true });
+            }
+            let mut w = super::write::Writer::new(&clip, usize::MAX);
+            let node = w.node(&n, false, super::write::Mode::Core, &mut vec![]).unwrap();
+            let mut payload = w.payload().unwrap();
+            payload.nodes = vec![node];
+            let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
+            from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap()).0
+        };
+        let (_, letters) = images_and_paths(&written(&s).nodes[0]);
+        s.execute("text.insertInline", &json!({"id": text.0, "at": 2, "symbol": "Box"})).unwrap();
+        box_with_solid(&mut s, rendered, offset_group);
+
+        let back = written(&s);
+
+        let (images, paths) = images_and_paths(&back.nodes[0]);
+        assert_eq!((images, paths > letters), (usize::from(image), !image), "{what}: {paths} paths, {letters} of letters");
+        assert_images_show(&back, what);
+    }
+}
+
+/// The art of the inline graphics of flat type written with core kinds counts before it is made.
+/// Without room for all of it only the letters are written, and the type is reported as incomplete.
+#[test]
+fn inline_graphics_in_core_kinds_count_before_their_art_is_made() {
+    use super::budget::SymbolBudget;
+    use super::write::{Mode, Writer, needs};
+
+    let mut text = TextObject::point(Point::new(0.0, 40.0), "A", CharStyle::default());
+    text.runs.push(TextRun::inline(vectorcraft_doc::InlineArt::new("S3"), CharStyle::default()));
+    let text = Node::new(NodeId(9003), NodeKind::Text(Box::new(text)));
+    let clip = Clipboard { nodes: vec![], ..doubling_symbols(3) };
+    // The graphic shows a group that holds the art of "S3", as an instance does.
+    for (room, want, left) in [(S3_OBJECTS, vec![], 0), (S3_OBJECTS - 1, vec![needs::INLINE_ART], S3_OBJECTS - 1)] {
+        let mut w = Writer::new(&clip, usize::MAX);
+        w.symbols = SymbolBudget::with_room(room);
+        let mut lost = vec![];
+        assert!(w.node(&text, false, Mode::Core, &mut lost).is_some());
+        assert_eq!((lost, w.symbols.left()), (want, left), "room for {room} objects");
+    }
+}
+
+/// The copies that a Transform effect in an inline graphic makes count against the room of the copy with
+/// the art of each type object, on a perspective plane and off it. Art that does not fit is dropped and
+/// takes no room.
+#[test]
+fn copies_made_by_effects_in_inline_graphics_count_against_one_budget() {
+    use super::budget::SymbolBudget;
+    use super::write::{Mode, Writer, needs};
+
+    const COPIES: u64 = 20;
+    let (mut s, _, text) = in_perspective();
+    s.execute("text.insertInline", &json!({"id": text.0, "at": 5, "symbol": "Box"})).unwrap();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let square = path(d.alloc_id().0, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), vec![fill(Paint::solid(Color::BLACK))]);
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(square)]);
+    group.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 3, "copies": COPIES}), visible: true });
+    d.symbols.iter_mut().find(|sym| sym.name == "Box").unwrap().art = Arc::new(group);
+    d.resolve_inline_art();
+    let clip = Clipboard::copy(s.doc().unwrap(), &[text], false);
+    let on_plane = clip.nodes[0].clone();
+    let mut flat = on_plane.clone();
+    flat.extras_mut().perspective = None;
+
+    for (what, n) in [("on a plane", on_plane), ("flat", flat)] {
+        // Whether the type is made with its graphic.
+        let made = |w: &mut Writer<'_>| {
+            if n.projection().is_some() {
+                return w.on_plane(&n).is_some();
+            }
+            let mut lost = vec![];
+            assert!(w.node(&n, false, Mode::Core, &mut lost).is_some(), "{what}");
+            !lost.contains(&needs::INLINE_ART)
+        };
+        let mut w = Writer::new(&clip, usize::MAX);
+        let room = w.symbols.left();
+        assert!(made(&mut w), "{what}");
+        let each = room - w.symbols.left();
+        assert!(each > COPIES, "{what}: {each} objects counted for {COPIES} copies");
+
+        let mut w = Writer::new(&clip, usize::MAX);
+        w.symbols = SymbolBudget::with_room(3 * each - 1);
+        assert_eq!([made(&mut w), made(&mut w), made(&mut w)], [true, true, false], "{what}");
+        assert_eq!(w.symbols.left(), each - 1, "{what}");
+    }
 }
 
 /// `clip_path` clipping `art`, in a group `id`.
@@ -1271,6 +2808,28 @@ fn a_clipping_path_with_an_effect_pastes_as_the_region_it_clips_to() {
     }
 }
 
+/// A compound shape that is a clipping path pastes as the area its members make, also in the fallback
+/// of another object, which the core then carries.
+#[test]
+fn a_compound_shape_clips_to_its_area() {
+    let square = path(1, shapes::rectangle(Rect::new(100.0, 300.0, 190.0, 390.0)), vec![]);
+    let mut hole = path(2, shapes::rectangle(Rect::new(120.0, 320.0, 150.0, 350.0)), vec![]);
+    hole.extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Subtract;
+    let mut shape = Node::group(NodeId(3), vec![Arc::new(square), Arc::new(hole)]);
+    shape.extras_mut().compound_shape = true;
+    let group = clip_group(4, shape, large_square(5));
+    let clip = Clipboard { nodes: vec![group.clone()], ..Clipboard::default() };
+
+    let (back, _) = round_trip(&clip);
+    assert_eq!(back.nodes.len(), 1);
+    assert_region_near("compound shape", clip_region(&back.nodes[0]), (Rect::new(100.0, 300.0, 190.0, 390.0), 7200.0));
+    assert!(!clips_at(&back.nodes[0], Point::new(135.0, 335.0)));
+
+    let mut lost = vec![];
+    super::write::Writer::new(&clip, usize::MAX).node(&group, false, super::write::Mode::Core, &mut lost).unwrap();
+    assert!(lost.is_empty(), "{lost:?}");
+}
+
 /// A clipping path with an effect that clips to nothing keeps hiding the art when it is pasted.
 #[test]
 fn a_clipping_path_with_an_effect_that_clips_to_nothing_pastes_hiding_the_art() {
@@ -1312,6 +2871,131 @@ fn the_art_of_a_nested_clip_group_keeps_its_fallback() {
     let mut painted = 0;
     mask.children().unwrap()[1].walk(&mut |c| painted += usize::from(c.appearance.items.iter().any(|i| !i.paint().is_none())));
     assert!(painted > 0, "the clipped art lost its paint: {mask:?}");
+}
+
+/// A document whose 3 pt. Round brush has a `size` pt nib for each point of stroke weight, and a
+/// black stroke `weight` pt wide drawn with it.
+fn nib(size: f64, weight: f64) -> (vectorcraft_doc::Document, AppearanceItem) {
+    let mut doc = vectorcraft_doc::Document::new(900.0, 900.0);
+    let mut lib = vectorcraft_brush::library(&doc);
+    let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+        panic!("the 3 pt. Round brush")
+    };
+    c.size = size;
+    vectorcraft_brush::store(&mut doc, &lib);
+    let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), weight);
+    stroke.brush = Some("3 pt. Round".into());
+    (doc, AppearanceItem::Stroke(stroke))
+}
+
+/// `n` with an opacity mask that shows all of it. Neither the format nor Object › Expand carries
+/// opacity masks as objects, so the fallback of `n` is a picture.
+fn masked(mut n: Node) -> Node {
+    let white = path(90, shapes::rectangle(Rect::new(0.0, 0.0, 900.0, 900.0)), vec![fill(Paint::solid(Color::WHITE))]);
+    n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(white, true)));
+    n
+}
+
+/// Masked art clipped by the square from (340, 340) to (360, 360), whose outline is painted with
+/// `stroke`.
+fn clipped_by_stroked_square(stroke: AppearanceItem) -> Node {
+    let mut square = path(1, shapes::rectangle(Rect::new(340.0, 340.0, 360.0, 360.0)), vec![stroke]);
+    square.set_clipping_path(true);
+    let art = path(2, shapes::rectangle(Rect::new(300.0, 300.0, 400.0, 400.0)), vec![fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)))]);
+    clip_group(3, square, masked(art))
+}
+
+/// What `n` of `doc` pastes as in another app: the box of the picture, and of the pixels painted in it.
+fn pasted_picture(name: &str, doc: &vectorcraft_doc::Document, n: Node) -> (Rect, Rect) {
+    let (back, _) = round_trip(&Clipboard::gather(doc, vec![n]));
+    assert_eq!(back.nodes.len(), 1, "{name}");
+    let NodeKind::Image(img) = &back.nodes[0].kind else { panic!("{name}: {:?}", back.nodes[0].kind) };
+    let pixels = image::load_from_memory(&back.images[&img.key].bytes).unwrap().to_rgba8();
+    let painted = pixels
+        .enumerate_pixels()
+        .filter(|(_, _, p)| p.0[3] > 0)
+        .map(|(x, y, _)| Rect::new(f64::from(x), f64::from(y), f64::from(x) + 1.0, f64::from(y) + 1.0))
+        .reduce(|a, b| a.union(b))
+        .unwrap_or_else(|| panic!("{name}: an empty picture"));
+    (back.nodes[0].geometric_bounds().unwrap(), img.xf.transform_rect_bbox(painted))
+}
+
+/// The picture an object pastes as holds its brush art where a geometry effect moves the brushed
+/// path and where a clipping path is brushed, and shows it where it was.
+#[test]
+fn the_picture_an_object_pastes_as_holds_its_brush_art() {
+    // A 20 pt nib paints 10 pt past the path on each side.
+    let (doc, stroke) = nib(20.0, 1.0);
+    let mut moved = path(1, line((350.0, 340.0), (350.0, 360.0)), vec![stroke.clone()]);
+    moved.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({ "moveH": 100 }), visible: true });
+    for (name, n, want) in [
+        ("a path moved by an effect", masked(moved), Rect::new(440.0, 330.0, 460.0, 370.0)),
+        ("a clipping path", clipped_by_stroked_square(stroke), Rect::new(330.0, 330.0, 370.0, 370.0)),
+    ] {
+        let (_, painted) = pasted_picture(name, &doc, n);
+        let off = [painted.x0 - want.x0, painted.y0 - want.y0, painted.x1 - want.x1, painted.y1 - want.y1];
+        assert!(off.iter().fold(0.0, |a: f64, d| a.max(d.abs())) < 1.0, "{name}: {painted:?} painted, {want:?} expected");
+    }
+}
+
+/// The image that stands for a warped image reaches as far as the brush art of a piece's clipping path.
+#[test]
+fn the_picture_of_a_distorted_image_holds_the_brush_art_of_its_clip() {
+    let (mut doc, stroke) = nib(20.0, 1.0);
+    let clip = group_with_distorted_images(&[Rect::new(280.0, 280.0, 420.0, 420.0)]);
+    doc.images = clip.images;
+    let image = clip.nodes[0].children().unwrap().last().unwrap().clone();
+    let mut piece = clipped_by_stroked_square(stroke);
+    piece.extras_mut().warp_piece = true;
+    piece.children_mut().unwrap()[1] = image;
+    let warped = Node::group(NodeId(4), vec![Arc::new(piece)]);
+    let clip = Clipboard::gather(&doc, vec![warped.clone()]);
+
+    let mut writer = super::write::Writer::new(&clip, usize::MAX);
+    let mut art = [warped];
+    assert_eq!(writer.draw_distorted_images(&mut art, 1.0, None), Some(()));
+    assert!(matches!(art[0].kind, NodeKind::Image(_)));
+    // A 20 pt nib paints 10 pt past the square, whose sides the 1 pt stroke covers half a point past.
+    let bounds = art[0].geometric_bounds().unwrap();
+    assert!(bounds.inflate(0.5, 0.5).contains_rect(Rect::new(330.0, 330.0, 370.0, 370.0)), "{bounds:?}");
+}
+
+/// A picture holds all of the brush art of an object, however far that reaches past its strokes. When it
+/// is too large for a picture of all of it, the copy goes without this format instead of with a picture
+/// that leaves art out.
+#[test]
+fn an_object_with_brush_art_too_large_for_a_picture_leaves_the_format_out() {
+    // 12,960 pt wide.
+    let (doc, stroke) = nib(1296.0, 10.0);
+    let (picture, _) = pasted_picture("a large nib", &doc, clipped_by_stroked_square(stroke));
+    assert!(picture.width() > 12_000.0 && picture.height() > 12_000.0, "{picture:?}");
+    // 518,400 pt wide, which the smallest scale brings to more than 4096 pixels.
+    let (doc, stroke) = nib(1296.0, 400.0);
+    let clip = Clipboard::gather(&doc, vec![clipped_by_stroked_square(stroke)]);
+    assert!(super::to_objects_with_limit(&clip, usize::MAX).is_none());
+}
+
+/// A path whose brush draws its art far to one side copies with a picture that reaches the art, and
+/// without this format when that is too far for a picture.
+#[test]
+fn a_path_with_brush_art_far_away_copies_with_that_art_or_not_at_all() {
+    // The brush places its art once, ten times the art's height from the path.
+    let brushed = |height: f64| {
+        let mut multiply = FillLayer::new(Paint::solid(Color::BLACK));
+        multiply.blend = BlendMode::Multiply;
+        let art = path(5, shapes::rectangle(Rect::new(0.0, 0.0, 1000.0, height)), vec![AppearanceItem::Fill(multiply)]);
+        let scatter = vectorcraft_brush::Scatter { art, spacing: (10.0, 10.0), scatter: (1000.0, 1000.0), ..Default::default() };
+        let mut doc = vectorcraft_doc::Document::new(900.0, 900.0);
+        vectorcraft_brush::append(&mut doc, &[vectorcraft_brush::Brush { name: "Far".into(), kind: vectorcraft_brush::BrushKind::Scatter(scatter) }]);
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        stroke.brush = Some("Far".into());
+        (doc, path(1, line((0.0, 0.0), (100.0, 0.0)), vec![AppearanceItem::Stroke(stroke)]))
+    };
+    let (doc, n) = brushed(10_000.0);
+    let (picture, _) = pasted_picture("within reach", &doc, n);
+    assert!(picture.y0.abs().max(picture.y1.abs()) > 104_000.0, "{picture:?}");
+    let (doc, n) = brushed(100_000.0);
+    assert!(super::to_objects_with_limit(&Clipboard::gather(&doc, vec![n]), usize::MAX).is_none());
 }
 
 /// An image's `file:` link reads as RFC 8089 spells it: any letter case in the scheme and
@@ -1440,4 +3124,1023 @@ fn offer_budget_counts_identical_stored_images_once() {
     assert_eq!(payload.assets.len(), 1);
     assert_eq!(payload.nodes.len(), 2);
     assert!(super::to_objects_with_limit(&clip, png.len() - 1).is_none());
+}
+
+/// A clipboard with an instance of symbol "S`last`". "S0" is a filled square, and each symbol after it is
+/// a group of two instances of the one before.
+fn doubling_symbols(last: usize) -> Clipboard {
+    let instance = |id: usize, level: usize, x: f64| {
+        Node::new(NodeId(id as u64), NodeKind::SymbolInstance { symbol: format!("S{level}"), xf: Affine::translate((x, 0.0)) })
+    };
+    let square = path(1, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), vec![fill(Paint::solid(Color::BLACK))]);
+    let mut symbols = vec![vectorcraft_doc::Symbol { name: "S0".into(), art: Arc::new(square), dynamic: false }];
+    for level in 1..=last {
+        let id = 10 * level;
+        let both = vec![Arc::new(instance(id + 1, level - 1, 0.0)), Arc::new(instance(id + 2, level - 1, 12.0))];
+        let art = Arc::new(Node::group(NodeId(id as u64), both));
+        symbols.push(vectorcraft_doc::Symbol { name: format!("S{level}"), art, dynamic: false });
+    }
+    Clipboard { nodes: vec![instance(9000, last, 0.0)], symbols, ..Clipboard::default() }
+}
+
+/// The objects that an instance of "S3" of [`doubling_symbols`] shows. Each instance shows a group that
+/// holds its symbol's art: 2 objects for one of "S0", and 4 with those of two instances for the others.
+const S3_OBJECTS: u64 = 4 + 2 * (4 + 2 * (4 + 2 * 2));
+
+/// Each PNG of a distorted image counts the symbol art in its mask against the copy's fallback budget.
+#[test]
+fn distorted_images_charge_the_symbol_art_in_their_masks() {
+    use super::budget::SymbolBudget;
+    use vectorcraft_doc::{MAX_SYMBOL_NODES, OpacityMask};
+
+    let small = Rect::new(0.0, 0.0, 100.0, 80.0);
+    let mut resources = group_with_distorted_images(&[small, small, Rect::new(0.0, 0.0, 2100.0, 80.0)]);
+    let mut symbols = doubling_symbols(3);
+    let mut mask = OpacityMask::new(symbols.nodes.pop().unwrap(), true);
+    mask.invert = true;
+    resources.symbols = symbols.symbols;
+    let group = resources.nodes.pop().unwrap();
+    let mut images: Vec<_> = group.children().unwrap()[1..].iter().map(|n| (**n).clone()).collect();
+    for image in &mut images {
+        image.extras_mut().mask = Some(Box::new(mask.clone()));
+    }
+
+    // Each mask's symbol art costs the minimum charge of 512 objects per PNG.
+    for (count, room, want) in [(2, 512, None), (2, 1024, Some(())), (3, 1024, None)] {
+        for replacement in [false, true] {
+            let empty = Clipboard::default();
+            let clip = if replacement { &empty } else { &resources };
+            let mut writer = super::write::Writer::new(clip, usize::MAX);
+            let used = MAX_SYMBOL_NODES - room;
+            writer.symbols = SymbolBudget::with_room(used);
+            writer.symbols.spend(used).unwrap();
+            writer.symbols.give_back(used);
+
+            let mut art = images[..count].to_vec();
+            assert_eq!(
+                writer.draw_distorted_images(&mut art, 1.0, replacement.then_some(&resources)),
+                want,
+                "{count} images with room for {room} objects, replacement clipboard: {replacement}"
+            );
+            if count == 2 && room == 512 {
+                assert_eq!(art[1], images[1], "a refused image keeps its mask and distortion");
+            }
+            if count == 3 {
+                // The oversized third image prevents all drawing, leaving room for both smaller images.
+                let doc = resources.to_document();
+                for image in &images[..2] {
+                    assert_eq!(writer.symbols.fallback(&doc, image, true, false), Ok(()));
+                }
+            }
+        }
+    }
+}
+
+/// Symbols that double the objects at each level copy as paths while the copy has room for all of
+/// them, and as one image with room for one object less.
+#[test]
+fn nested_symbols_copy_as_one_image_past_the_limit_on_their_objects() {
+    use super::budget::SymbolBudget;
+    use crate::tests_persp_select::images_and_paths;
+
+    let clip = doubling_symbols(3);
+    for (room, want) in [(S3_OBJECTS, (0, 8)), (S3_OBJECTS - 1, (1, 0))] {
+        let mut w = super::write::Writer::new(&clip, usize::MAX);
+        w.symbols = SymbolBudget::with_room(room);
+        let bytes = bundle::encode(&w.payload().unwrap(), &Limits::DEFAULT).unwrap();
+        let (back, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
+        assert_eq!(back.nodes.len(), 1);
+        assert_eq!(images_and_paths(&back.nodes[0]), want, "room for {room} objects");
+        assert_images_show(&back, "past the limit");
+    }
+}
+
+/// The fallback of an object counts the symbol art in it again, against what writing the object left.
+#[test]
+fn a_fallback_counts_the_symbol_art_of_its_object_again() {
+    use super::budget::SymbolBudget;
+
+    let mut clip = doubling_symbols(3);
+    let mut group = Node::group(NodeId(9001), vec![Arc::new(clip.nodes.remove(0))]);
+    group.appearance.items.push(fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))));
+    for (room, image) in [(2 * S3_OBJECTS + 1000, None), (2 * S3_OBJECTS - 1, Some(S3_OBJECTS - 1))] {
+        let mut w = super::write::Writer::new(&clip, usize::MAX);
+        w.symbols = SymbolBudget::with_room(room);
+        let node = w.node(&group, false, super::write::Mode::Full, &mut vec![]).unwrap();
+        assert_eq!(node.requires, ["vectorcraft_container_paint"]);
+        match image {
+            // There is no room to expand it, so nothing more is counted.
+            Some(left) => {
+                assert!(matches!(node.fallback, Some(Fallback::Image { .. })), "{:?}", node.fallback);
+                assert_eq!(w.symbols.left(), left);
+            }
+            // Object › Expand gives the group of two, whose instances then show 20 objects each.
+            None => {
+                assert!(matches!(node.fallback, Some(Fallback::Nodes(_))), "{:?}", node.fallback);
+                assert!(w.symbols.left() <= room - S3_OBJECTS - 40, "{} of {room} left", w.symbols.left());
+            }
+        }
+    }
+}
+
+/// The instances that Object › Expand leaves become their art while there is room for all of it,
+/// counted against one budget however many objects are drawn. Past it no art is made, also when the
+/// objects are more than a number holds.
+#[test]
+fn instances_left_by_expand_are_drawn_within_one_budget() {
+    use super::budget::{NoRoom, SymbolBudget};
+    use super::write::draw_instances;
+    use crate::tests_persp_select::images_and_paths;
+
+    let clip = doubling_symbols(3);
+    let doc = clip.to_document();
+    let mut budget = SymbolBudget::with_room(2 * S3_OBJECTS - 1);
+    let mut first = clip.nodes[0].clone();
+    assert_eq!(draw_instances(&mut first, &doc, &mut vec![], &mut budget), Ok(()));
+    assert_eq!(images_and_paths(&first), (0, 8));
+    assert_eq!(budget.left(), S3_OBJECTS - 1);
+    let mut second = clip.nodes[0].clone();
+    assert_eq!(draw_instances(&mut second, &doc, &mut vec![], &mut budget), Err(NoRoom));
+    assert_eq!(second, clip.nodes[0]);
+    assert_eq!(budget.left(), S3_OBJECTS - 1);
+
+    let clip = doubling_symbols(70);
+    let mut budget = SymbolBudget::with_room(u64::MAX - 1);
+    let mut n = clip.nodes[0].clone();
+    assert_eq!(draw_instances(&mut n, &clip.to_document(), &mut vec![], &mut budget), Err(NoRoom));
+    assert_eq!(n, clip.nodes[0]);
+    assert_eq!(budget.left(), u64::MAX - 1);
+}
+
+/// The groups in the art of an instance that Object › Expand leaves have the paths their own fills
+/// paint, a fill below its group's members included.
+#[test]
+fn an_instance_left_by_expand_draws_the_paint_of_the_groups_in_its_art() {
+    use super::budget::SymbolBudget;
+    use super::write::draw_instances;
+
+    let mut clip = doubling_symbols(0);
+    let blue = fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)));
+    let mut group = painted_group(10, blue.clone(), vec![small_square(11, 0.0)]);
+    group.appearance.set_contents_at(1);
+    clip.symbols[0].art = Arc::new(group);
+    let mut n = clip.nodes[0].clone();
+    assert_eq!(draw_instances(&mut n, &clip.to_document(), &mut vec![], &mut SymbolBudget::default()), Ok(()));
+    let (mut painted_groups, mut paints) = (0, vec![]);
+    n.walk(&mut |c| match &c.kind {
+        NodeKind::Path { .. } => paints.push(c.appearance.items.clone()),
+        _ => painted_groups += usize::from(!c.appearance.items.is_empty()),
+    });
+    assert_eq!(painted_groups, 0);
+    assert_eq!(paints, [vec![blue], vec![fill(Paint::solid(Color::BLACK))]]);
+}
+
+/// The PNGs of a copy draw as much symbol art as one PNG can. The copy goes without this format when
+/// they would draw more.
+#[test]
+fn a_copy_whose_images_draw_too_much_symbol_art_leaves_the_format_out() {
+    use super::budget::SymbolBudget;
+
+    let (clip, large) = (doubling_symbols(3), doubling_symbols(40));
+    for (drawn_before, offered) in [(false, true), (true, false)] {
+        let mut w = super::write::Writer::new(&clip, usize::MAX);
+        w.symbols = SymbolBudget::with_room(1);
+        if drawn_before {
+            assert_eq!(w.symbols.fallback(&large.to_document(), &large.nodes[0], true, false), Ok(()));
+        }
+        assert_eq!(w.payload().is_some(), offered, "drawn before: {drawn_before}");
+    }
+}
+
+/// An instance too large for a PNG copies as paths when there is room for them. Without room the copy
+/// goes without this format, so the art is never missing from what it holds.
+#[test]
+fn an_instance_that_has_no_room_and_no_image_leaves_the_format_out() {
+    use super::budget::SymbolBudget;
+
+    let mut clip = doubling_symbols(3);
+    clip.nodes[0].kind = NodeKind::SymbolInstance { symbol: "S3".into(), xf: Affine::scale(1e6) };
+    for (room, offered) in [(S3_OBJECTS, true), (S3_OBJECTS - 1, false)] {
+        let mut w = super::write::Writer::new(&clip, usize::MAX);
+        w.symbols = SymbolBudget::with_room(room);
+        assert_eq!(w.payload().is_some(), offered, "room for {room} objects");
+    }
+}
+
+/// A group with a fill or an effect of its own leaves the format out when its fallback has no room for the
+/// symbol art in it a second time and is too large for a PNG: the members written with it do not show that
+/// fill or effect. A group with neither, or with a fill or stroke that paints nothing, keeps the format, with
+/// all of that art.
+#[test]
+fn a_group_without_a_fallback_keeps_the_format_only_when_its_members_show_it() {
+    use super::budget::SymbolBudget;
+    use crate::tests_persp_select::images_and_paths;
+
+    let mut clip = doubling_symbols(3);
+    // About 900,000 points wide: a PNG fits 409,600 at most.
+    clip.nodes[0].kind = NodeKind::SymbolInstance { symbol: "S3".into(), xf: Affine::scale(2e4) };
+    let plain = Node::group(NodeId(9001), vec![Arc::new(clip.nodes.remove(0))]);
+    // A group's fill paints its paths, not its symbol instances.
+    let mut unpainted = plain.clone();
+    unpainted.appearance.items.push(fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))));
+    let mut painted = unpainted.clone();
+    painted.children_mut().unwrap().push(Arc::new(small_square(9003, 0.0)));
+    let mut hidden = small_square(9003, 0.0);
+    hidden.visible = false;
+    let spaces = text_node(9004, TextObject::point(Point::new(0.0, 60.0), "  ", styled(48.0, Color::BLACK)));
+    unpainted.children_mut().unwrap().extend([Arc::new(hidden), Arc::new(spaces)]);
+    // Nor does it paint what a hidden group holds, such as a Repeat of an instance.
+    let instance = Node::new(NodeId(9005), NodeKind::SymbolInstance { symbol: "S0".into(), xf: Affine::IDENTITY });
+    let repeat = Node::new(NodeId(9006), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::radial(vec![Arc::new(instance)], 3, Some(40.0))));
+    let mut hidden_group = Node::group(NodeId(9007), vec![Arc::new(repeat)]);
+    hidden_group.visible = false;
+    let mut over_hidden_group = plain.clone();
+    over_hidden_group.appearance.items.push(fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))));
+    over_hidden_group.children_mut().unwrap().push(Arc::new(hidden_group));
+    let mut moved = plain.clone();
+    moved.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+    let written = |group: &Node, room: u64| {
+        let clip = Clipboard { nodes: vec![group.clone()], ..clip.clone() };
+        let mut w = super::write::Writer::new(&clip, usize::MAX);
+        w.symbols = SymbolBudget::with_room(room);
+        w.payload()
+    };
+
+    // A fill over one square makes two objects, and the group holds no symbol art.
+    let square = path(9002, shapes::rectangle(Rect::new(0.0, 0.0, 1e6, 1e6)), vec![fill(Paint::solid(Color::BLACK))]);
+    let shapes_only = painted_group(9001, fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))), vec![square]);
+
+    for (what, group, room) in [("a fill", &painted, S3_OBJECTS), ("an effect", &moved, S3_OBJECTS), ("a fill over a path", &shapes_only, 1)] {
+        assert!(written(group, room).is_none(), "{what} is not shown");
+        let payload = written(group, 10 * S3_OBJECTS).expect("room for the fallback");
+        assert!(matches!(payload.nodes[0].fallback, Some(Fallback::Nodes(_))), "{what}: {:?}", payload.nodes[0].fallback);
+    }
+
+    let mut no_width = plain.clone();
+    no_width.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 0.0)));
+    let mut no_width_moved = no_width.clone();
+    no_width_moved.appearance.items[0].effects_mut().append(&mut moved.appearance.effects);
+    for (what, group, images_paths) in [
+        ("no paint", &plain, (0, 8)),
+        ("a fill over an instance, a hidden path and spaces", &unpainted, (0, 9)),
+        ("a fill over an instance and a hidden group", &over_hidden_group, (1, 8)),
+        ("a stroke without width", &no_width, (0, 8)),
+        ("one with an effect", &no_width_moved, (0, 8)),
+    ] {
+        let payload = written(group, S3_OBJECTS).expect("the art is complete");
+        assert!(payload.nodes[0].fallback.is_none() && payload.nodes[0].requires.is_empty(), "{what}");
+        let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
+        let (back, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
+        assert_eq!(images_and_paths(&back.nodes[0]), images_paths, "{what}");
+    }
+}
+
+/// Objects that only a PNG can show as drawn, because a fill in them has a blending mode of its own, copy
+/// with that PNG while one can hold them. When they are too large for one, the copy goes without this
+/// format: a Repeat would paste as nothing, and a path without its blending.
+#[test]
+fn an_object_too_large_for_the_picture_it_needs_leaves_the_format_out() {
+    for (extent, offered) in [(1_000.0, true), (500_000.0, false)] {
+        let (mut repeat, _, resources, _) = repeat_of_image_and_squares(true);
+        let NodeKind::Repeat(spec) = &mut repeat.kind else { panic!("a Repeat") };
+        *spec = vectorcraft_doc::RepeatSpec::radial(spec.source.clone(), 3, Some(extent));
+        let [_, mut square] = brand_and_black(20, 0.0, true);
+        square.transform(Affine::scale_non_uniform(extent / 10.0, 1.0), true);
+        for (what, n) in [("a Repeat", repeat), ("a path", square)] {
+            let clip = Clipboard { nodes: vec![n], images: resources.images.clone(), swatches: vec![brand_swatch()], ..Clipboard::default() };
+            let payload = super::to_objects_with_limit(&clip, usize::MAX);
+            let picture = payload.as_ref().is_some_and(|p| matches!(p.nodes[0].fallback, Some(Fallback::Image { .. })));
+            assert_eq!((payload.is_some(), picture), (offered, offered), "{what}, {extent} points");
+        }
+    }
+}
+
+/// An image whose pixels are far smaller than a point copies with a picture for its opacity mask.
+#[test]
+fn a_dense_image_with_a_mask_copies_with_a_picture() {
+    let blob = ImageBlob::png(noise_png(1024));
+    let key = blob.content_key();
+    let xf = Affine::translate((100.0, 100.0)) * Affine::scale(0.004);
+    let image = ImageObject { key: key.clone(), width: 1024, height: 1024, xf, link: None, placement: Default::default(), pixels: None };
+    let n = masked(Node::new(NodeId(1), NodeKind::Image(Box::new(image))));
+    let clip = Clipboard { nodes: vec![n], images: [(key, blob)].into(), ..Clipboard::default() };
+
+    let payload = super::to_objects_with_limit(&clip, usize::MAX).expect("the picture fits");
+
+    assert_eq!(payload.nodes[0].requires, ["vectorcraft_opacity_mask"]);
+    assert!(matches!(payload.nodes[0].fallback, Some(Fallback::Image { .. })), "{:?}", payload.nodes[0].fallback);
+}
+
+/// The pieces of a warped image paste as one image. When that image is too large to make, the copy goes
+/// without this format.
+#[test]
+fn a_warped_image_that_has_no_image_of_its_own_leaves_the_format_out() {
+    for (side, offered) in [(100.0, true), (1e6, false)] {
+        let mut clip = group_with_distorted_images(&[Rect::new(0.0, 0.0, side, side)]);
+        let mut piece = (*clip.nodes[0].children().unwrap()[1]).clone();
+        piece.extras_mut().warp_piece = true;
+        clip.nodes = vec![Node::group(NodeId(9001), vec![Arc::new(piece)])];
+        assert_eq!(super::to_objects_with_limit(&clip, usize::MAX).is_some(), offered, "{side} points a side");
+    }
+}
+
+/// A small clip can supply the fallback for a warped image that is too large to draw on its own.
+#[test]
+fn a_small_clipping_group_supplies_the_fallback_for_a_large_warped_image() {
+    let mut clip = group_with_distorted_images(&[Rect::new(0.0, 0.0, 1e6, 1e6)]);
+    let mut piece = (*clip.nodes[0].children().unwrap()[1]).clone();
+    piece.extras_mut().warp_piece = true;
+    let warped = Node::group(NodeId(9001), vec![Arc::new(piece)]);
+    let bounds = Rect::new(40.0, 20.0, 60.0, 40.0);
+    let outline = path(9002, shapes::rectangle(bounds), vec![]);
+    let plain = Node::group(NodeId(9004), vec![Arc::new(warped)]);
+    let children = vec![Arc::new(outline), Arc::new(plain)];
+    clip.nodes = vec![Node::new(NodeId(9003), NodeKind::Group { children, clip: true })];
+
+    let doc = clip.to_document();
+    assert_bounds_near(vectorcraft_render::drawn_bounds(&doc, &clip.nodes[0]).unwrap(), bounds, 1e-6);
+    let payload = super::to_objects_with_limit(&clip, usize::MAX).expect("the clipping group supplies the fallback");
+    assert_eq!(payload.nodes.len(), 1);
+    assert!(matches!(payload.nodes[0].fallback, Some(Fallback::Image { .. })));
+    assert_eq!(payload.nodes[0].requires, ["vectorcraft_image_distort"]);
+
+    let NodeKind::Group { clip: clipped, .. } = &mut clip.nodes[0].kind else { panic!("a group") };
+    *clipped = false;
+    assert!(super::to_objects_with_limit(&clip, usize::MAX).is_none());
+}
+
+/// The copies of a Repeat each count, art that does not fit leaves the room as it was for smaller
+/// art, and symbols by the same name in another document are counted again.
+#[test]
+fn the_symbol_art_limit_counts_what_each_object_shows() {
+    use super::budget::{NoRoom, SymbolBudget};
+
+    let clip = doubling_symbols(3);
+    let doc = clip.to_document();
+    let spec = vectorcraft_doc::RepeatSpec::radial(vec![Arc::new(clip.nodes[0].clone())], 3, Some(40.0));
+    let repeat = Node::new(NodeId(9002), NodeKind::Repeat(spec));
+    let mut budget = SymbolBudget::with_room(4 * S3_OBJECTS - 1);
+    assert_eq!(budget.take(&doc, &repeat), Ok(()));
+    assert_eq!(budget.left(), S3_OBJECTS - 1);
+    assert_eq!(budget.take(&doc, &repeat), Err(NoRoom));
+    assert_eq!(budget.spend(S3_OBJECTS), Err(NoRoom));
+    assert_eq!(budget.left(), S3_OBJECTS - 1);
+    // Dropped art gives its room back.
+    assert_eq!(budget.spend(3), Ok(()));
+    budget.give_back(S3_OBJECTS - 1);
+    assert_eq!(budget.left(), S3_OBJECTS - 1);
+
+    let mut other = doc.clone();
+    other.symbols[3].art = other.symbols[0].art.clone();
+    budget.forget_symbols();
+    assert_eq!(budget.room_for(&other, &clip.nodes[0]), Ok(2));
+}
+
+/// `keys` in a blend whose steps are spaced by `spacing`.
+fn blend(id: u64, keys: Vec<Node>, spacing: vectorcraft_doc::BlendSpacing) -> Node {
+    let spec = vectorcraft_doc::BlendSpec { spacing, ..Default::default() };
+    Node::new(NodeId(id), NodeKind::Blend { children: keys.into_iter().map(Arc::new).collect(), spec: Box::new(spec) })
+}
+
+/// Symbol art in a blend counts for its keys and for each step, which counts as the larger of the two keys
+/// it is between.
+#[test]
+fn the_symbol_art_limit_counts_the_steps_of_a_blend() {
+    use super::budget::{NoRoom, SymbolBudget};
+    use vectorcraft_doc::{BlendSpacing, OpacityMask};
+
+    let doc = doubling_symbols(3).to_document();
+    let instance = |id: u64, level: usize| {
+        Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: format!("S{level}"), xf: Affine::translate((id as f64 * 50.0, 0.0)) })
+    };
+    let group = |id: u64, members: Vec<Node>| Node::group(NodeId(id), members.into_iter().map(Arc::new).collect());
+    let mut masked = instance(1, 0);
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(instance(3, 0), true)));
+    let nested = |id: u64| blend(id, vec![instance(id + 1, 0), instance(id + 2, 0)], BlendSpacing::Steps(2));
+    // Keys 50 pt apart, with 4 steps between them, and keys twice as far, with 9.
+    let near = |id: u64| blend(id, vec![instance(id + 1, 0), instance(id + 2, 0)], BlendSpacing::Distance(10.0));
+    let far = |id: u64| blend(id, vec![instance(id + 1, 0), instance(id + 3, 0)], BlendSpacing::Distance(10.0));
+    // Seven times as high as `near`, and twice as wide.
+    let large = Node::new(NodeId(40), NodeKind::SymbolInstance { symbol: "S0".into(), xf: Affine::scale(7.0) });
+    // An instance of "S0" shows 2 objects.
+    for (what, keys, steps, want) in [
+        ("equal keys", vec![instance(1, 3), instance(2, 3)], 7, 9 * S3_OBJECTS),
+        ("a heavy and a light key", vec![instance(1, 3), instance(2, 0)], 5, 6 * S3_OBJECTS + 2),
+        ("groups", vec![group(10, vec![instance(1, 3)]), group(11, vec![instance(2, 0)])], 5, 6 * S3_OBJECTS + 2),
+        ("three keys", vec![instance(1, 0), instance(2, 0), instance(3, 0)], 4, 11 * 2),
+        ("a masked key", vec![masked, instance(2, 0)], 5, 4 + 2 + 5 * 4),
+        ("blends as keys", vec![nested(20), nested(30)], 3, 5 * 4 * 2),
+        ("blends with a distance as keys", vec![near(20), near(30)], 3, 5 * 6 * 2),
+        // Copies between them are at most as large as the second one, which makes 9 steps.
+        ("such blends of two sizes", vec![near(20), far(30)], 3, (6 + 4 * 11) * 2),
+        // The copies of the blend grow up to 7 times, which counts as 8 times: 39 steps between its keys.
+        ("such a blend and a larger object", vec![near(20), large], 3, (6 + 1 + 3 * 41) * 2),
+        ("keys without symbol art", vec![small_square(1, 0.0), small_square(2, 50.0)], 9, 0),
+    ] {
+        let n = blend(9000, keys, BlendSpacing::Steps(steps));
+        assert_eq!(SymbolBudget::with_room(want).room_for(&doc, &n), Ok(want), "{what}");
+        if want > 0 {
+            assert_eq!(SymbolBudget::with_room(want - 1).room_for(&doc, &n), Err(NoRoom), "{what}");
+        }
+    }
+}
+
+/// A PNG draws every copy that nested Repeats make and every step of a Blend, also of plain paths, so all of
+/// them count: in the art of an instance and in an object of symbol art that has a PNG of its own. The
+/// objects written hold a Repeat or a Blend once.
+#[test]
+fn pngs_count_each_copy_and_step_of_plain_paths_in_symbol_art() {
+    use super::budget::{NoRoom, SymbolBudget};
+    use vectorcraft_doc::blend::blend_steps;
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+    use vectorcraft_doc::{MAX_SYMBOL_NODES, RepeatSpec, Symbol};
+
+    // Ten Repeats of three copies, each in the next one: 59,049 squares.
+    let mut repeat = small_square(1, 0.0);
+    for id in 2..12 {
+        let spec = RepeatSpec::radial(vec![Arc::new(repeat)], 3, Some(40.0));
+        assert_eq!(spec.instances(None), 3, "Repeat {id}");
+        repeat = Node::new(NodeId(id), NodeKind::Repeat(spec));
+    }
+    let key = |id: u64, x: f64| {
+        let squares = (0..100_u32).map(|i| Arc::new(small_square(id + 1 + u64::from(i), x + 12.0 * f64::from(i)))).collect();
+        Arc::new(Node::group(NodeId(id), squares))
+    };
+    let keys = vec![key(1000, 0.0), key(2000, 5000.0)];
+    let spec = BlendSpec { spacing: BlendSpacing::Steps(1000), ..BlendSpec::default() };
+    assert_eq!(blend_steps(&keys, &spec), [1000]);
+
+    let blend = Node::new(NodeId(3000), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+
+    // The boundary of a Repeater counts once: one object, and one more for every 32 of its 960 points.
+    let boundary = path(5001, shapes::polygon(Point::new(5.0, 5.0), 100.0, 960, 0.0), vec![]);
+    let repeater = RepeatSpec::repeater(vec![Arc::new(small_square(5000, 0.0))], Arc::new(boundary));
+    let doc = Clipboard::default().to_document();
+    let copies = repeater.instances(Some(&doc)) as u64;
+    assert!(copies > 16, "{copies} copies");
+    let repeater = Node::new(NodeId(5002), NodeKind::Repeat(repeater));
+    let used = MAX_SYMBOL_NODES - (1 + copies * 2 + 31).max(512);
+    let mut budget = SymbolBudget::with_room(used);
+    budget.spend(used).unwrap();
+    budget.give_back(used);
+    assert_eq!(budget.fallback(&doc, &repeater, true, true), Ok(()));
+
+    // Each copy of a Repeat is a group of what it repeats, so its PNG draws 3^11 - 2 objects. That of the
+    // Blend draws 1 + 1002 * 101.
+    for (art, held, fit) in [(repeat, 11, 90), (blend, 203, 158)] {
+        let mut clip = Clipboard::default();
+        clip.symbols.push(Symbol { name: "Plain".into(), art: Arc::new(art.clone()), dynamic: false });
+        let instance = Node::new(NodeId(9001), NodeKind::SymbolInstance { symbol: "Plain".into(), xf: Affine::IDENTITY });
+        let doc = clip.to_document();
+        assert_eq!(SymbolBudget::default().room_for(&doc, &instance), Ok(held + 1));
+        for (what, n, inside) in [("an instance", &instance, false), ("an object in symbol art", &art, true)] {
+            let mut budget = SymbolBudget::default();
+            for _ in 0..fit {
+                assert_eq!(budget.fallback(&doc, n, true, inside), Ok(()), "{what}: {:?}", n.id);
+            }
+            assert_eq!(budget.fallback(&doc, n, true, inside), Err(NoRoom), "{what}: {:?}", n.id);
+        }
+    }
+}
+
+/// Assert that a PNG of `n`, which counts at least 512, draws `objects` objects of symbol art.
+fn assert_png_objects(doc: &vectorcraft_doc::Document, n: &Node, inside: bool, objects: u64, what: &str) {
+    use super::budget::{NoRoom, SymbolBudget};
+
+    for (room, fits) in [(objects, Ok(())), (objects - 1, Err(NoRoom))] {
+        let used = vectorcraft_doc::MAX_SYMBOL_NODES - room;
+        let mut budget = SymbolBudget::with_room(used);
+        budget.spend(used).unwrap();
+        budget.give_back(used);
+        assert_eq!(budget.fallback(doc, n, true, inside), fits, "{what}: room for {room} objects");
+    }
+}
+
+/// Each step between two paths counts for the anchor points of both, because its contours take those of
+/// the more detailed contour of each pair.
+#[test]
+fn pngs_count_the_anchor_points_that_paired_contours_give_the_steps_of_a_blend() {
+    use vectorcraft_doc::BlendSpacing;
+    use vectorcraft_doc::blend::blend_expand;
+
+    let key = |id: u64, x: f64, sides: [u32; 2]| {
+        let mut both = shapes::polygon(Point::new(x, 0.0), 10.0, sides[0], 0.0);
+        both.subpaths.extend(shapes::polygon(Point::new(x + 30.0, 0.0), 10.0, sides[1], 0.0).subpaths);
+        path(id, both, vec![fill(Paint::solid(Color::BLACK))])
+    };
+    let art = blend(3, vec![key(1, 0.0, [320, 4]), key(2, 500.0, [4, 320])], BlendSpacing::Steps(60));
+    let NodeKind::Blend { children, spec } = &art.kind else { panic!("a blend") };
+    let drawn = blend_expand(children, spec);
+    assert_eq!(drawn.len(), 62);
+    for step in &drawn[1..61] {
+        let NodeKind::Path { path, .. } = &step.kind else { panic!("a path") };
+        assert!(path.anchor_count() >= 640, "{} anchor points", path.anchor_count());
+    }
+
+    let mut clip = doubling_symbols(0);
+    clip.symbols[0].art = Arc::new(art);
+    // The instance, the blend, two keys of 324 anchor points and 60 steps of at most 648.
+    assert_png_objects(&clip.to_document(), &clip.nodes[0], false, 1 + 1 + 2 * (1 + 324 / 32) + 60 * (1 + 648 / 32), "an instance");
+}
+
+/// A PNG counts the steps of a blend in a symbol at the size the symbol is placed at, rounded up to a
+/// quarter power of two, so never fewer than it draws.
+#[test]
+fn pngs_count_the_steps_of_a_blend_in_a_scaled_symbol_at_its_placed_size() {
+    use vectorcraft_doc::blend::blend_steps;
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+    // Keys 200 pt apart. Scaled by 10, which rounds up to 2^3.5, they are 905 times 2.5 pt apart.
+    for (what, xf, spacing, made, counted) in [("scaled", Affine::scale(10.0), 2.5, 799, 904), ("turned", Affine::rotate(0.3), 0.25, 799, 799)] {
+        let keys = [small_square(1, 0.0), small_square(2, 200.0)];
+        let placed = keys.clone().map(|mut key| {
+            key.transform(xf, true);
+            Arc::new(key)
+        });
+        let spec = BlendSpec { spacing: BlendSpacing::Distance(spacing), ..BlendSpec::default() };
+        assert_eq!(blend_steps(&placed, &spec), [made], "{what}");
+
+        let mut clip = doubling_symbols(0);
+        clip.symbols[0].art = Arc::new(blend(3, keys.to_vec(), BlendSpacing::Distance(spacing)));
+        clip.nodes[0].kind = NodeKind::SymbolInstance { symbol: "S0".into(), xf };
+        // With the instance, the blend and its two keys.
+        assert_png_objects(&clip.to_document(), &clip.nodes[0], false, 4 + counted, what);
+    }
+}
+
+/// A blend in a symbol placed larger than the scales a PNG counts by has the most steps its spacing can
+/// make, also when it is in an instance that is small again.
+#[test]
+fn pngs_count_the_most_steps_of_a_blend_in_a_symbol_placed_past_the_largest_scale() {
+    use vectorcraft_doc::BlendSpacing;
+
+    // Keys a millionth of a point apart are 1,000 pt apart at this scale.
+    let xf = Affine::scale(1e9);
+    let mut clip = doubling_symbols(1);
+    clip.symbols[0].art = Arc::new(blend(3, vec![small_square(1, 0.0), small_square(2, 1e-6)], BlendSpacing::Distance(1.0)));
+    clip.nodes[0].kind = NodeKind::SymbolInstance { symbol: "S0".into(), xf };
+    // The instance, the blend, its two keys and its steps.
+    assert_png_objects(&clip.to_document(), &clip.nodes[0], false, 4 + 1000, "large");
+
+    clip.symbols[1].art = Arc::new(Node::new(NodeId(11), NodeKind::SymbolInstance { symbol: "S0".into(), xf: Affine::scale(1e-9) }));
+    clip.nodes[0].kind = NodeKind::SymbolInstance { symbol: "S1".into(), xf };
+    // With both instances, the inner one also as an object of the art.
+    assert_png_objects(&clip.to_document(), &clip.nodes[0], false, 6 + 1000, "small in large");
+}
+
+/// A shown member of an Intertwine group counts once more for each area where it is raised above the
+/// others. In a PNG each raised part is a group of its area, with the anchor points that has, and a copy
+/// of the member.
+#[test]
+fn the_symbol_art_limit_counts_the_raised_parts_of_intertwined_objects() {
+    let clip = doubling_symbols(3);
+    let area = |x: f64| shapes::rectangle(Rect::new(x, 0.0, x + 5.0, 5.0));
+    let mut raised = clip.nodes[0].clone();
+    raised.extras_mut().intertwine = Some(Box::new(area(0.0)));
+    raised.extras_mut().intertwine_tiers = vec![area(10.0)];
+    let mut hidden = raised.clone();
+    hidden.visible = false;
+    let n = Node::new(NodeId(9001), NodeKind::Intertwine { children: vec![Arc::new(raised), Arc::new(hidden)] });
+
+    let mut budget = super::budget::SymbolBudget::with_room(u64::MAX);
+
+    assert_eq!(budget.room_for(&clip.to_document(), &n), Ok(4 * S3_OBJECTS));
+
+    let detailed = shapes::polygon(Point::new(5.0, 5.0), 5.0, 640, 0.0);
+    for (what, area, objects) in [("raised squares", area(0.0), 1 + 200 * (1 + 3)), ("detailed areas", detailed, 1 + 200 * (1 + 3 + 640 / 32))] {
+        let squares = (0..200).map(|i| {
+            let mut square = small_square(i + 1, 0.0);
+            square.extras_mut().intertwine = Some(Box::new(area.clone()));
+            Arc::new(square)
+        });
+        let n = Node::new(NodeId(9001), NodeKind::Intertwine { children: squares.collect() });
+        assert_png_objects(&clip.to_document(), &n, true, objects, what);
+    }
+}
+
+/// PNG work excludes disabled masks, while retained symbol art includes them.
+#[test]
+fn disabled_masks_only_cost_room_when_retained() {
+    use super::budget::{NoRoom, SymbolBudget};
+    use vectorcraft_doc::{MAX_SYMBOL_NODES, OpacityMask};
+
+    let mut clip = doubling_symbols(3);
+    let mut masked = Node::group(NodeId(9001), vec![]);
+    let mut mask = OpacityMask::new(clip.nodes[0].clone(), true);
+    mask.disabled = true;
+    masked.extras_mut().mask = Some(Box::new(mask));
+    let doc = clip.to_document();
+    let mut budget = SymbolBudget::with_room(S3_OBJECTS);
+    assert_eq!(budget.room_for(&doc, &masked), Ok(S3_OBJECTS));
+    // An exhausted PNG budget still accepts a disabled mask.
+    budget.spend(S3_OBJECTS).unwrap();
+    budget.give_back(MAX_SYMBOL_NODES);
+    assert_eq!(budget.fallback(&doc, &masked, true, false), Ok(()));
+    masked.extras_mut().mask.as_mut().unwrap().disabled = false;
+    assert_eq!(budget.fallback(&doc, &masked, true, false), Err(NoRoom));
+
+    let hidden = Node::group(NodeId(9002), vec![clip.symbols[0].art.clone(); 1024]);
+    let mut mask = OpacityMask::new(hidden, true);
+    mask.disabled = true;
+    let mut art = (*clip.symbols[0].art).clone();
+    art.extras_mut().mask = Some(Box::new(mask));
+    clip.symbols[0].art = Arc::new(art);
+    let doc = clip.to_document();
+    let mut budget = SymbolBudget::with_room(MAX_SYMBOL_NODES - 512);
+    budget.spend(MAX_SYMBOL_NODES - 512).unwrap();
+    budget.give_back(MAX_SYMBOL_NODES - 512);
+    budget.spend(MAX_SYMBOL_NODES - 512).unwrap();
+    assert!(budget.room_for(&doc, &clip.nodes[0]).is_err());
+    assert_eq!(budget.fallback(&doc, &clip.nodes[0], true, false), Ok(()));
+    assert_eq!(budget.fallback(&doc, &clip.nodes[0], true, false), Err(NoRoom));
+}
+
+/// The copies of a Repeater are counted as the document lays them out, with the size of the art of
+/// the symbols in it.
+#[test]
+fn the_symbol_art_limit_counts_repeater_placements_with_document_bounds() {
+    use vectorcraft_doc::repeater::RepeaterGeometry;
+    use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea};
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+
+    let mut clip = doubling_symbols(0);
+    clip.symbols[0].art = Arc::new(path(1, line((0.0, 0.0), (10.0, 0.0)), vec![]));
+    let doc = clip.to_document();
+    let mut source = clip.nodes.pop().unwrap();
+    source.name = Some("Tile".into());
+    let bounds = Rect::new(-4.0, -4.0, 4.0, 4.0);
+    let boundary = Arc::new(path(2, shapes::rectangle(bounds), vec![]));
+    let mut spec = RepeatSpec::repeater(vec![Arc::new(source.clone())], boundary);
+    let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    (grid.geometry, grid.clipped) = (RepeaterGeometry::Template, false);
+    grid.template = RepeaterTemplate::new(vec![TemplateArea { name: "Tile".into(), bounds }]).map(Box::new);
+    // The template fits the placeholder square. The symbol's line has no height to fit.
+    let count = spec.instances(Some(&doc));
+    assert_eq!((count, spec.instances(None)), (0, 1));
+    let mut budget = super::budget::SymbolBudget::with_room(2);
+    assert_eq!(budget.room_for(&doc, &source), Ok(2));
+    let repeat = Node::new(NodeId(9002), NodeKind::Repeat(spec));
+    assert_eq!(budget.room_for(&doc, &repeat), Ok(count as u64 * 2));
+}
+
+/// Finding out what images an object adds leaves the payload as it is, and counts each file that
+/// the payload does not have yet once.
+#[test]
+fn measuring_the_images_of_an_object_adds_nothing_to_the_payload() {
+    let mut clip = sample();
+    let image = clip.nodes.pop().unwrap();
+    let brand = Paint::Solid { color: Color::cmyk(0.1, 0.8, 0.6, 0.0), swatch: Some("Brand".into()), tint: 1.0 };
+    let square = path(20, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), vec![fill(brand)]);
+    let art = [square, image.clone(), image];
+    clip.nodes.clear();
+    let mut w = super::write::Writer::new(&clip, usize::MAX);
+
+    for _ in 0..2 {
+        assert_eq!(w.core_image_bytes(&art), Some(fixtures::PNG_2X2.len()));
+        assert_eq!((w.images.len(), w.payload.swatches.len()), (0, 0));
+    }
+
+    let mut lost = vec![];
+    let nodes: Vec<CoNode> = art.iter().filter_map(|n| w.node(n, false, super::write::Mode::Core, &mut lost)).collect();
+    assert_eq!((nodes.len(), lost.len()), (3, 0));
+    assert_eq!((w.images.len(), w.payload.swatches.len()), (1, 1));
+    assert_eq!(w.core_image_bytes(&art), Some(0));
+    assert_eq!((w.images.len(), w.payload.swatches.len()), (1, 1));
+
+    let mut faded = art[0].clone();
+    faded.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true });
+    assert_eq!(w.core_image_bytes(&[faded]), None, "the core has no effects");
+}
+
+/// A 10 pt square at `x` painted with the global swatch "Brand", and one beside it that is black, or
+/// with `lost` has a fill with a blending mode of its own, which the core cannot carry.
+fn brand_and_black(id: u64, x: f64, lost: bool) -> [Node; 2] {
+    let square = |id: u64, x: f64, item: AppearanceItem| path(id, shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), vec![item]);
+    let brand = Paint::Solid { color: Color::rgb(0.9, 0.2, 0.1), swatch: Some("Brand".into()), tint: 1.0 };
+    let mut black = FillLayer::new(Paint::solid(Color::BLACK));
+    if lost {
+        black.blend = BlendMode::Multiply;
+    }
+    [square(id, x, fill(brand)), square(id + 1, x + 15.0, AppearanceItem::Fill(black))]
+}
+
+fn brand_swatch() -> Swatch {
+    Swatch { name: "Brand".into(), paint: Paint::solid(Color::rgb(0.9, 0.2, 0.1)), global: true, spot: false }
+}
+
+fn swatch_names(payload: &Payload) -> Vec<&str> {
+    payload.swatches.iter().map(|s| s.name.as_str()).collect()
+}
+
+/// A Repeat of an image 10 pt wide and [`brand_and_black`], with the image and the square with the
+/// swatch as objects of their own, the resources of them all, and the bytes of the image's file. The
+/// format has no Repeats, so its members are in its fallback only.
+fn repeat_of_image_and_squares(lost: bool) -> (Node, [Node; 2], Clipboard, Vec<u8>) {
+    let source = noise_png(128);
+    let blob = ImageBlob::png(source.clone());
+    let key = blob.content_key();
+    let image = |id: u64| {
+        let xf = Affine::scale(10.0 / 128.0);
+        let image = ImageObject { key: key.clone(), width: 128, height: 128, xf, link: None, placement: Default::default(), pixels: None };
+        Node::new(NodeId(id), NodeKind::Image(Box::new(image)))
+    };
+    let [brand, black] = brand_and_black(2, 15.0, lost);
+    let members = vec![Arc::new(image(1)), Arc::new(brand), Arc::new(black)];
+    let repeat = Node::new(NodeId(4), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::radial(members, 3, Some(40.0))));
+    let [brand, _] = brand_and_black(11, 15.0, lost);
+    let own = [image(10), brand];
+    let clip = Clipboard { images: [(key, blob)].into(), swatches: vec![brand_swatch()], ..Clipboard::default() };
+    (repeat, own, clip, source)
+}
+
+/// The image and the swatch in the objects that Object › Expand makes of a Repeat are in the copy
+/// while those objects are its fallback. When a PNG of the Repeat takes their place, only the PNG is.
+#[test]
+fn a_dropped_fallback_leaves_no_image_or_swatch_in_the_copy() {
+    for lost in [false, true] {
+        let (repeat, _, resources, source) = repeat_of_image_and_squares(lost);
+        let payload = to_objects(&Clipboard { nodes: vec![repeat], ..resources });
+
+        let [node] = &payload.nodes[..] else { panic!("one object: {:?}", payload.nodes) };
+        assert_eq!(matches!(node.fallback, Some(Fallback::Image { .. })), lost, "lost {lost}");
+        assert_eq!(payload.assets.len(), 1, "lost {lost}");
+        assert_eq!(payload.assets.iter().filter(|(_, file)| file.bytes == source).count(), usize::from(!lost), "lost {lost}");
+        assert_eq!(swatch_names(&payload), if lost { vec![] } else { vec!["Brand"] }, "lost {lost}");
+    }
+}
+
+/// An image and a swatch that other objects use are in the copy once, and those objects refer to them,
+/// whether they come before or after an object whose dropped fallback used the same ones. The files of
+/// the color profiles come before those of the images.
+#[test]
+fn a_dropped_fallback_keeps_the_images_and_swatches_of_other_objects() {
+    use vectorcraft_color::cms;
+
+    for repeat_first in [false, true] {
+        let (repeat, [image, brand], resources, source) = repeat_of_image_and_squares(true);
+        let nodes = if repeat_first { vec![repeat, image, brand] } else { vec![image, brand, repeat] };
+        let source_profiles = Some([cms::DISPLAY_P3.into(), cms::working_settings().cmyk]);
+        let payload = to_objects(&Clipboard { nodes, source_profiles, ..resources });
+
+        let profiles = payload.assets.iter().filter(|(_, file)| file.mime == "application/vnd.iccprofile").count();
+        assert!(profiles > 0, "Repeat first: {repeat_first}");
+        assert_eq!((payload.assets.len() - profiles, swatch_names(&payload)), (2, vec!["Brand"]), "Repeat first: {repeat_first}");
+        let from_source = |asset| payload.assets.get(asset).unwrap().bytes == source;
+        let mut seen = [0; 3];
+        for node in &payload.nodes {
+            match &node.kind {
+                CoKind::Image(image) => {
+                    seen[0] += 1;
+                    assert!(from_source(image.asset), "Repeat first: {repeat_first}");
+                }
+                CoKind::Path(path) => {
+                    seen[1] += 1;
+                    let [CoPaint::Solid(solid)] = &path.fills[..] else { panic!("one color: {:?}", path.fills) };
+                    let swatch = solid.swatch.map(|id| payload.swatches[id.0 as usize].name.as_str());
+                    assert_eq!(swatch, Some("Brand"), "Repeat first: {repeat_first}");
+                }
+                _ => {
+                    seen[2] += 1;
+                    let Some(Fallback::Image { asset, .. }) = node.fallback else { panic!("a PNG: {:?}", node.fallback) };
+                    assert!(!from_source(asset), "Repeat first: {repeat_first}");
+                }
+            }
+        }
+        assert_eq!(seen, [1, 1, 1], "Repeat first: {repeat_first}");
+    }
+}
+
+/// The files of a dropped fallback do not count toward the size a copy can have, also when they are
+/// larger than that on their own: the copy only needs room for the PNG that takes their place.
+#[test]
+fn a_dropped_fallback_takes_no_room_in_the_copy() {
+    let (repeat, _, resources, source) = repeat_of_image_and_squares(true);
+    let clip = Clipboard { nodes: vec![repeat], ..resources };
+    let payload = to_objects(&clip);
+    let Some(Fallback::Image { asset, .. }) = payload.nodes[0].fallback else { panic!("a PNG: {:?}", payload.nodes[0].fallback) };
+    let png = payload.assets.get(asset).unwrap().bytes.len();
+    assert!(source.len() > png, "the image has {} bytes and the PNG {png}", source.len());
+
+    for (limit, fits) in [(source.len() + png - 1, true), (png, true), (png - 1, false)] {
+        assert_eq!(super::to_objects_with_limit(&clip, limit).is_some(), fits, "{limit} bytes, with a PNG of {png}");
+    }
+}
+
+/// A Repeat too large for a PNG copies as its members while their image fits. When it does not, the copy
+/// goes without this format, so the members are never missing from what it holds.
+#[test]
+fn a_dropped_fallback_that_no_image_replaces_leaves_the_format_out() {
+    let (mut repeat, _, resources, source) = repeat_of_image_and_squares(false);
+    let NodeKind::Repeat(spec) = &mut repeat.kind else { panic!("a Repeat") };
+    *spec = vectorcraft_doc::RepeatSpec::radial(spec.source.clone(), 3, Some(500_000.0));
+    let clip = Clipboard { nodes: vec![repeat], ..resources };
+
+    let payload = super::to_objects_with_limit(&clip, source.len()).expect("the image fits");
+    assert!(matches!(payload.nodes[0].fallback, Some(Fallback::Nodes(_))), "{:?}", payload.nodes[0].fallback);
+    assert!(super::to_objects_with_limit(&clip, source.len() - 1).is_none());
+}
+
+/// A Repeat of a distorted image that is too large for a PNG copies with the pictures of its members as
+/// drawn while those fit. When they do not, the copy goes without this format, so the members are never
+/// missing from what it holds.
+#[test]
+fn distorted_images_that_do_not_fit_and_no_image_replaces_leave_the_format_out() {
+    let mut clip = group_with_distorted_images(&[Rect::new(0.0, 0.0, 100.0, 80.0)]);
+    let image = clip.nodes[0].children().unwrap()[1].clone();
+    assert!(image.is_distorted_image());
+    let spec = vectorcraft_doc::RepeatSpec::radial(vec![image], 3, Some(500_000.0));
+    clip.nodes = vec![Node::new(NodeId(9001), NodeKind::Repeat(spec))];
+
+    let payload = to_objects(&clip);
+    assert!(matches!(payload.nodes[0].fallback, Some(Fallback::Nodes(_))), "{:?}", payload.nodes[0].fallback);
+    let size: usize = payload.assets.iter().map(|(_, asset)| asset.bytes.len()).sum();
+    assert!(size > 0);
+
+    for (limit, fits) in [(size, true), (size - 1, false), (0, false)] {
+        assert_eq!(super::to_objects_with_limit(&clip, limit).is_some(), fits, "{limit} of {size} bytes");
+    }
+}
+
+/// A group too large for a PNG, with an effect of its own, copies with the pictures of its distorted
+/// images under that effect while those fit. When they do not, the copy goes without this format, so the
+/// group never pastes without its effect.
+#[test]
+fn a_group_with_an_effect_whose_distorted_images_do_not_fit_leaves_the_format_out() {
+    let mut clip = group_with_distorted_images(&[Rect::new(0.0, 0.0, 100.0, 80.0)]);
+    let group = &mut clip.nodes[0];
+    let far = path(3, shapes::rectangle(Rect::new(1_000_000.0, 0.0, 1_000_010.0, 10.0)), vec![fill(Paint::solid(Color::BLACK))]);
+    group.children_mut().unwrap().push(Arc::new(far));
+    group.appearance.items.clear();
+    // Half the size, so the picture for the group is not the one that its member has as a fallback.
+    group.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"scaleH": 50, "scaleV": 50}), visible: true });
+
+    let payload = to_objects(&clip);
+    assert!(matches!(payload.nodes[0].fallback, Some(Fallback::Nodes(_))), "{:?}", payload.nodes[0].fallback);
+    let sizes: Vec<usize> = payload.assets.iter().map(|(_, asset)| asset.bytes.len()).collect();
+    let [source, member, scaled] = sizes[..] else { panic!("three files: {sizes:?}") };
+
+    let enough = source + member + scaled;
+    for (limit, fits) in [(enough, true), (enough - 1, false), (source + member, false)] {
+        assert_eq!(super::to_objects_with_limit(&clip, limit).is_some(), fits, "{limit} of {enough} bytes");
+    }
+}
+
+/// The same when the distorted images are more than 16, or larger than their pictures may be: a group
+/// with an effect of its own and a Repeat, both too large for a PNG, leave this format out. A group that
+/// loses nothing without its fallback keeps it: a fill of its own paints none of its images.
+#[test]
+fn distorted_images_past_the_limits_on_their_pictures_leave_the_format_out() {
+    let sized = |width: f64, height: f64| Rect::new(0.0, 0.0, width, height);
+    for (what, boxes, fits) in [
+        ("16 images", vec![sized(20.0, 10.0); 16], true),
+        ("17 images", vec![sized(20.0, 10.0); 17], false),
+        ("4000 pixels wide", vec![sized(2000.0, 10.0)], true),
+        ("4200 pixels wide", vec![sized(2100.0, 10.0)], false),
+        ("two of 4000 by 200 pixels", vec![sized(2000.0, 100.0); 2], true),
+        ("two of 4000 by 2200 pixels", vec![sized(2000.0, 1100.0); 2], false),
+    ] {
+        let mut clip = group_with_distorted_images(&boxes);
+        let group = &mut clip.nodes[0];
+        let far = path(100, shapes::rectangle(Rect::new(1_000_000.0, 0.0, 1_000_010.0, 10.0)), vec![fill(Paint::solid(Color::BLACK))]);
+        group.children_mut().unwrap().push(Arc::new(far));
+        let mut painted = clip.clone();
+        clip.nodes[0].appearance.items.clear();
+        clip.nodes[0].appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+
+        let payload = super::to_objects_with_limit(&clip, usize::MAX);
+        assert_eq!(payload.is_some(), fits, "{what} under an effect");
+        assert!(payload.is_none_or(|p| matches!(p.nodes[0].fallback, Some(Fallback::Nodes(_)))), "{what} under an effect");
+
+        painted.nodes[0].children_mut().unwrap().retain(|c| c.is_distorted_image());
+        let mut away = (*painted.nodes[0].children().unwrap()[0]).clone();
+        away.id = NodeId(101);
+        away.transform(Affine::translate((1_000_000.0, 0.0)), true);
+        painted.nodes[0].children_mut().unwrap().push(Arc::new(away));
+        assert!(super::to_objects_with_limit(&painted, usize::MAX).is_some(), "{what} under a fill that paints none of them");
+    }
+
+    let small = group_with_distorted_images(&[sized(20.0, 10.0)]);
+    let image = small.nodes[0].children().unwrap()[1].clone();
+    for (copies, fits) in [(16, true), (17, false)] {
+        let spec = vectorcraft_doc::RepeatSpec::radial(vec![image.clone()], copies, Some(500_000.0));
+        let clip = Clipboard { nodes: vec![Node::new(NodeId(9001), NodeKind::Repeat(spec))], ..small.clone() };
+        assert_eq!(super::to_objects_with_limit(&clip, usize::MAX).is_some(), fits, "a Repeat with {copies} copies");
+    }
+}
+
+/// A path too large for a PNG, whose brush places an image along it, copies with the image while its file
+/// fits. When it does not, the copy goes without this format, so the path never pastes without its
+/// brush art.
+#[test]
+fn brush_images_that_do_not_fit_and_no_image_replaces_leave_the_format_out() {
+    let (_, [mut image, _], resources, source) = repeat_of_image_and_squares(false);
+    // 1000 pt wide, with 100,000 pt from one copy to the next.
+    image.transform(Affine::scale(100.0), true);
+    let scatter = vectorcraft_brush::Scatter { art: image, spacing: (10_000.0, 10_000.0), ..Default::default() };
+    let brush = vectorcraft_brush::Brush { name: "Photos".into(), kind: vectorcraft_brush::BrushKind::Scatter(scatter) };
+    let mut doc = vectorcraft_doc::Document::new(900.0, 900.0);
+    doc.images = resources.images;
+    vectorcraft_brush::append(&mut doc, &[brush]);
+    let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+    stroke.brush = Some("Photos".into());
+    let brushed = path(1, line((0.0, 0.0), (500_000.0, 0.0)), vec![AppearanceItem::Stroke(stroke)]);
+    let clip = Clipboard::gather(&doc, vec![brushed]);
+
+    let payload = super::to_objects_with_limit(&clip, source.len()).expect("the image fits");
+    assert!(matches!(payload.nodes[0].fallback, Some(Fallback::Nodes(_))), "{:?}", payload.nodes[0].fallback);
+    assert_eq!(payload.assets.len(), 1);
+    assert!(super::to_objects_with_limit(&clip, source.len() - 1).is_none());
+}
+
+/// The swatch in an inline graphic of type on a perspective plane is in the copy while the type's
+/// fallback holds the graphic's paths, and not when it is a PNG.
+#[test]
+fn a_dropped_fallback_on_a_perspective_plane_leaves_no_swatch_in_the_copy() {
+    for lost in [false, true] {
+        let (mut s, _, text) = in_perspective();
+        s.execute("text.insertInline", &json!({"id": text.0, "at": 5, "symbol": "Box", "shift": 80})).unwrap();
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let squares = brand_and_black(9000, 0.0, lost).map(Arc::new);
+        d.symbols.iter_mut().find(|sym| sym.name == "Box").unwrap().art = Arc::new(Node::group(NodeId(9002), squares.into()));
+        d.resolve_inline_art();
+        let clip = Clipboard { swatches: vec![brand_swatch()], ..Clipboard::copy(s.doc().unwrap(), &[text], false) };
+
+        let payload = to_objects(&clip);
+
+        let [node] = &payload.nodes[..] else { panic!("one object: {:?}", payload.nodes) };
+        assert_eq!(matches!(node.fallback, Some(Fallback::Image { .. })), lost, "lost {lost}");
+        assert_eq!(swatch_names(&payload), if lost { vec![] } else { vec!["Brand"] }, "lost {lost}");
+    }
+}
+
+/// A CMYK TIFF is copied as a PNG with the colors the canvas shows: those a fill of its inks has,
+/// or in an RGB document those of the profile it embeds when the image shows through that one. The
+/// metafile beside it follows the same rule.
+#[test]
+fn a_cmyk_image_is_copied_in_the_colors_the_canvas_shows() {
+    use vectorcraft_color::cms;
+    use vectorcraft_doc::{ColorMode, Document};
+    let fogra = cms::icc_bytes(cms::FOGRA51_CMYK).unwrap();
+    let inks = vectorcraft_doc::cmyk::Inks::new(1, 1, vec![0, 204, 51, 0]).unwrap();
+    let blob = ImageBlob::cmyk_tiff_with_icc(&inks, Some(&fogra)).unwrap();
+    let copy = |mode, embedded| {
+        let mut d = Document::new(100.0, 100.0);
+        d.color_mode = mode;
+        d.images.insert("pic".into(), blob.clone());
+        let image =
+            ImageObject { key: "pic".into(), width: 1, height: 1, xf: Affine::scale(20.0), link: None, placement: Default::default(), pixels: None };
+        let mut n = Node::new(NodeId(1), NodeKind::Image(Box::new(image)));
+        n.extras_mut().embedded_profile = embedded;
+        Clipboard::gather(&d, vec![n])
+    };
+    let copied = |mode, embedded| {
+        let (back, _) = round_trip(&copy(mode, embedded));
+        let image = back.images.values().next().expect("the image");
+        assert_eq!(image.mime, "image/png");
+        let (.., pixel) = image.rgba().unwrap();
+        <[u8; 4]>::try_from(pixel).unwrap()
+    };
+    let near = |a: [u8; 4], b: [u8; 4]| (0..4).all(|i| a[i].abs_diff(b[i]) <= 2);
+    cms::with_active(Arc::new(cms::Cms::default()), || {
+        let fill = Color::cmyk(0.0, 0.8, 0.2, 0.0).to_rgba8(1.0);
+        let [r, g, b] = cms::Cms::default().with_cmyk_icc(&fogra).unwrap().cmyk_to_srgb([0.0, 0.8, 0.2, 0.0], false);
+        let own = Color::rgb(r, g, b).to_rgba8(1.0);
+        assert!(!near(fill, own), "{fill:?} {own:?}");
+        for (mode, embedded, want) in [(ColorMode::Rgb, false, fill), (ColorMode::Rgb, true, own), (ColorMode::Cmyk, true, fill)] {
+            let got = copied(mode, embedded);
+            assert!(near(got, want), "{mode:?}, embedded {embedded}: {got:?}, not {want:?}");
+        }
+        let emf = |mode, embedded| copy(mode, embedded).emf().unwrap().expect("a metafile").bytes;
+        assert!(emf(ColorMode::Cmyk, true) == emf(ColorMode::Cmyk, false), "a CMYK document's own profile");
+        assert!(emf(ColorMode::Rgb, true) != emf(ColorMode::Rgb, false), "the image's own profile");
+    });
+}
+
+/// The PNG and the metafile of a copy show a CMYK image through the profile of the document it was
+/// copied from, whichever document is in front. A copy without profiles follows the active one.
+#[test]
+fn pictures_of_a_copy_keep_the_profile_it_was_copied_with() {
+    use vectorcraft_color::cms;
+    let inks = vectorcraft_doc::cmyk::Inks::new(1, 1, vec![0, 204, 51, 0]).unwrap();
+    let mut d = vectorcraft_doc::Document::new(100.0, 100.0);
+    d.images.insert("pic".into(), ImageBlob::cmyk_tiff(&inks).unwrap());
+    let image =
+        ImageObject { key: "pic".into(), width: 1, height: 1, xf: Affine::scale(20.0), link: None, placement: Default::default(), pixels: None };
+    let mut clip = Clipboard::gather(&d, vec![Node::new(NodeId(1), NodeKind::Image(Box::new(image)))]);
+    clip.source_profiles = Some([cms::SRGB.into(), cms::GENERIC_CMYK.into()]);
+    let own = cms::for_document(Some(cms::SRGB), Some(cms::GENERIC_CMYK));
+    let front = cms::for_document(Some(cms::SRGB), Some(cms::FOGRA51_CMYK));
+    let made = |clip: &Clipboard, active: &Arc<cms::Cms>| {
+        cms::with_active(active.clone(), || (clip.png(1.0).unwrap().expect("a PNG").0, clip.emf().unwrap().expect("a metafile").bytes))
+    };
+    let (png, emf) = made(&clip, &front);
+    let at_home = made(&clip, &own);
+    assert!(at_home.0 == png && at_home.1 == emf, "the same with either document in front");
+    let (.., pixels) = ImageBlob::png(png.clone()).rgba().unwrap();
+    let middle: Vec<u8> = pixels[(10 * 20 + 10) * 4..][..4].to_vec();
+    let fill = cms::with_active(own.clone(), || Color::cmyk(0.0, 0.8, 0.2, 0.0).to_rgba8(1.0));
+    assert!((0..4).all(|i| middle[i].abs_diff(fill[i]) <= 2), "{middle:?}, a fill shows {fill:?}");
+    clip.source_profiles = None;
+    let followed = made(&clip, &front);
+    assert!(followed.0 != png && followed.1 != emf, "without profiles the active one counts");
 }

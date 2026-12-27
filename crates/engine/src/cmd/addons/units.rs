@@ -6,9 +6,6 @@
 //! panel measures them, in the same units. Its panel and its place in Object › Plug-ins are the
 //! UI's; the panel applies a length to the selection with `object.setBounds`.
 
-#[cfg(test)]
-mod tests;
-
 use serde_json::{Value, json};
 use vectorcraft_doc::{Unit, arithmetic_signs, finite_in_every_unit};
 

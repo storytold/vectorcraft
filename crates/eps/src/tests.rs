@@ -3,11 +3,19 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, PathData, Point, Rect, Vec2, shapes};
-use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint, Swatch};
+use craft_geom::{Affine, PathData, Point, Rect, SubPath, Vec2, shapes};
+use vectorcraft_color::{
+    Color, ContourGradient, Freeform, FreeformPoint, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint, Swatch,
+};
 use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, ImageBlob, ImageObject, LineCap, LineJoin, Node, NodeKind};
 
 use crate::*;
+
+mod long_ink_names;
+mod nested_patterns;
+mod overprint_tiles;
+mod reads_back;
+mod scaled_patterns;
 
 /// A 200 × 200 pt document whose first layer holds what `nodes` makes.
 fn doc_with(nodes: impl FnOnce(&mut Document) -> Vec<Node>) -> Document {
@@ -595,6 +603,29 @@ fn many_repeats_keep_their_places_in_a_smooth_shading() {
     }
 }
 
+/// A repeating gradient over a fill of 500 runs, more than are written, is written with the 20 runs
+/// the page shows, which lie past the first 256, each in its place and without a warning.
+#[test]
+fn a_fill_larger_than_the_page_repeats_the_stops_the_page_shows() {
+    use vectorcraft_color::{GradientGeom, GradientSpread};
+    let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+    let mut g = GradientPaint::new(Gradient { spread: GradientSpread::Repeat, repeats: 1, ..Gradient::new(GradientKind::Linear, stops) });
+    g.geom = Some(GradientGeom { start: Point::new(-3900.0, 100.0), end: Point::new(-3890.0, 100.0), aspect: 1.0, focal: None });
+    let paint = Paint::Gradient(Box::new(g));
+    let d = doc_with(|d| vec![path(d, shapes::rectangle(Rect::new(-3900.0, -1900.0, 1100.0, 2100.0)), paint, Paint::None, 0.0)]);
+    let out = export(&d, &opts(&d), None, None).unwrap();
+    assert!(!out.warnings.iter().any(|w| w.contains("at most 256 runs")), "{:?}", out.warnings);
+    let page = checked_page(&text(&out));
+    let bounds = page.split("/Bounds [").nth(1).and_then(|s| s.split(']').next()).unwrap();
+    assert_eq!(bounds.split_whitespace().count(), 19, "20 runs: {bounds}");
+    vectorcraft_testkit::raster::assert_similar(
+        &vectorcraft_testkit::raster::render_artboard(&d),
+        &vectorcraft_testkit::raster::render_artboard(&import(&out.bytes).unwrap().document),
+        12.0,
+        0.05,
+    );
+}
+
 /// Level 3 smooth shadings handle two-stop (`FunctionType 2`), hard-edge (duplicate offset),
 /// zero-span (solid fallback), and degenerate zero-length linear/radial gradients cleanly.
 #[test]
@@ -679,6 +710,28 @@ fn strokes_keep_their_caps_joins_and_dashes() {
     assert!(page.contains("0 0 0 rg\n20 20 m\n80 20 l\n80 80 l\n20 80 l\n20 20 l\nh\nS\n"), "{page}");
 }
 
+/// PostScript's `stroke` paints a subpath that never leaves its first point only with round caps: a
+/// stroke that would lose the square dot of a projecting cap is written as its filled outline.
+#[test]
+fn a_stroke_that_would_lose_a_dot_is_written_as_its_outline() {
+    let at = Point::new(50.0, 50.0);
+    let still = [at, at];
+    for (cap, outlined) in [(LineCap::Square, true), (LineCap::Round, false), (LineCap::Butt, false)] {
+        let d = doc_with(|d| {
+            let mut n = path(d, PathData::single(SubPath::polyline(&still, false)), Paint::None, Paint::solid(Color::BLACK), 12.0);
+            for i in &mut n.appearance.items {
+                if let AppearanceItem::Stroke(s) = i {
+                    s.cap = cap;
+                }
+            }
+            vec![n]
+        });
+        let page = page_of(&d, &opts(&d));
+        let has = |op: &str| page.lines().any(|l| l == op);
+        assert_eq!((has("f"), has("S")), (outlined, !outlined), "{cap:?}: {page}");
+    }
+}
+
 /// The page for a square stroked 4 pt with `paint`, aligned `align`.
 fn aligned_stroke_page(align: vectorcraft_doc::StrokeAlign, paint: impl FnOnce(&mut Document) -> Paint) -> String {
     let d = doc_with(|d| {
@@ -754,6 +807,302 @@ fn a_pattern_stroke_is_written_as_its_filled_outline() {
     let page = aligned_stroke_page(vectorcraft_doc::StrokeAlign::Center, pattern);
     assert!(page.contains("0 0 1 rg"), "the tile is painted: {page}");
     assert_eq!(line_at(&page, |l| l == "S" || l.contains("strokepath") || l.contains(" w ")), None, "{page}");
+}
+
+/// The 9-slice guides of a symbol in a pattern's tile cut its instance at the size it has in the
+/// pattern, whatever the scale the pattern is painted at: the corner scales with the pattern.
+#[test]
+fn nine_slice_symbols_in_tiles_are_cut_at_the_size_of_the_pattern() {
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    for (in_tile, scale, corner) in [(1.0, 2.0, 20.0), (2.0, 0.5, 5.0)] {
+        let d = doc_with(|d| {
+            let mut square = |side: f64, color: Color| {
+                Arc::new(path(d, shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Paint::solid(color), Paint::None, 0.0))
+            };
+            let squares = vec![square(100.0, blue), square(10.0, red)];
+            let art = Node::group(d.alloc_id(), squares);
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Panel".into(), art: Arc::new(art) });
+            d.set_symbol_nine_slice("Panel", Some(Default::default()));
+            let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Panel".into(), xf: Affine::scale(in_tile) });
+            let mut def = vectorcraft_doc::PatternDef::new("panels", vec![Arc::new(instance)]);
+            def.tile = Rect::new(0.0, 0.0, 100.0 * in_tile, 100.0 * in_tile);
+            d.patterns.push(def);
+            let paint = Paint::Pattern { pattern: "panels".into(), xf: Affine::scale(scale) };
+            // Only the first tile reaches the shape.
+            vec![path(d, shapes::rectangle(Rect::new(1.0, 1.0, 60.0, 60.0)), paint, Paint::None, 0.0)]
+        });
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        let read = import_with(&out.bytes, false).unwrap().document;
+        let mut widths = vec![];
+        read.walk(|n| {
+            let painted = n.appearance.fill().is_some_and(|f| f.paint == Paint::solid(red));
+            widths.extend(n.path_data().filter(|_| painted).and_then(|p| p.bounds()).map(|b| b.width()));
+        });
+        assert!(widths.len() == 1 && (widths[0] - corner).abs() < 0.01, "{in_tile} in the tile, painted at {scale}: {widths:?}");
+    }
+}
+
+/// A pattern fill or stroke that needs more tiles than a fill places is written in its art's color,
+/// with a warning, instead of as nothing; one the limit allows keeps its tiles without a warning.
+#[test]
+fn a_pattern_of_too_many_tiles_is_written_as_one_color() {
+    let page = |scale: f64, stroked: bool| {
+        let d = doc_with(|d| {
+            let square = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+            d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(square)]));
+            let tiled = Paint::Pattern { pattern: "tile".into(), xf: Affine::scale(scale) };
+            let (fill, stroke) = if stroked { (Paint::None, tiled) } else { (tiled, Paint::None) };
+            vec![path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), fill, stroke, 4.0)]
+        });
+        let out = crate::scene::Scene::new(&d, &opts(&d)).run();
+        (out.body, out.warnings)
+    };
+    for stroked in [false, true] {
+        let (body, warnings) = page(1e-3, stroked);
+        assert!(body.contains("0 0 1 rg") && body.contains("rectfill"), "{stroked}: {body}");
+        assert!(warnings.iter().any(|w| w == crate::scene::PATTERN_TILES), "{stroked}: {warnings:?}");
+        let (body, warnings) = page(1.0, stroked);
+        assert!(body.contains("0 0 1 rg") && !body.contains("rectfill"), "{stroked}: {body}");
+        assert!(!warnings.iter().any(|w| w == crate::scene::PATTERN_TILES), "{stroked}: {warnings:?}");
+    }
+}
+
+/// A pattern fill whose tiles hold more objects and points than the page has left is written in its
+/// art's color, with a warning, and one that just fits keeps its tiles. The fills in the tiles take
+/// from the same room as their tiles are written.
+#[test]
+fn a_pattern_with_too_much_in_its_tiles_is_written_as_one_color() {
+    let run = |nested: bool, limit: usize| {
+        let d = doc_with(|d| {
+            let named = |name: &str| Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+            let dot = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+            d.patterns.push(vectorcraft_doc::PatternDef::new("dot", vec![Arc::new(dot)]));
+            let inside = if nested { named("dot") } else { Paint::solid(Color::rgb(0.0, 0.0, 1.0)) };
+            let square = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), inside, Paint::None, 0.0);
+            d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(square)]));
+            vec![path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), named("tile"), Paint::None, 0.0)]
+        });
+        let out = crate::scene::Scene::new(&d, &opts(&d)).with_tile_work(limit).run();
+        // Art filled with a pattern has no color of its own to take, so gray stands in for it.
+        let color = if nested && limit < 240 { "0.5 g" } else { "0 0 1 rg" };
+        assert!(out.body.contains(color), "{nested}, {limit}: {}", out.body);
+        (out.body.matches("rectfill").count(), out.warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED))
+    };
+    // Forty tiles of a square: the tile, the object and its four points.
+    assert_eq!(run(false, 240), (0, false));
+    assert_eq!(run(false, 239), (1, true));
+    // Each of the forty tiles holds four more tiles of a square.
+    assert_eq!(run(true, 240 + 40 * 24), (0, false));
+    assert_eq!(run(true, 240 + 10 * 24), (30, true), "the first ten squares keep their tiles");
+    assert_eq!(run(true, 239), (1, true));
+}
+
+/// A gradient in a pattern's tile counts as the bands it is written in, where gradients are written as
+/// stepped fills.
+#[test]
+fn the_bands_of_a_stepped_gradient_count_toward_the_tiles_limit() {
+    let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+    let shaded = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let d = doc_with(|d| {
+        let square = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), shaded, Paint::None, 0.0);
+        d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(square)]));
+        let tiled = Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY };
+        vec![path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), tiled, Paint::None, 0.0)]
+    });
+    // Forty tiles of a square, six each without the bands.
+    for (name, o, limit, flat) in [
+        ("smooth", EpsOptions { level: Level::Three, ..opts(&d) }, 240, false),
+        ("Level 2", EpsOptions { level: Level::Two, ..opts(&d) }, 2400, true),
+        ("compatible", EpsOptions { compatible_gradients: true, ..opts(&d) }, 2400, true),
+        ("Level 2 with room", EpsOptions { level: Level::Two, ..opts(&d) }, 100_000, false),
+    ] {
+        let out = crate::scene::Scene::new(&d, &o).with_tile_work(limit).run();
+        assert_eq!(out.warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED), flat, "{name}: {:?}", out.warnings);
+    }
+}
+
+/// On a page that the output device separates, the art in the tiles of an overprinting pattern fill is
+/// drawn once for each of its inks, though it does not overprint itself, and counts that many times.
+#[test]
+fn art_drawn_in_each_ink_of_an_overprinting_pattern_counts_toward_the_tiles_limit() {
+    let flat = |art: &Paint, overprint: bool, o: &dyn Fn(&Document) -> EpsOptions, limit: usize| {
+        let d = doc_with(|d| {
+            let square = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), art.clone(), Paint::None, 0.0);
+            d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(square)]));
+            let tiled = Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY };
+            let mut n = path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), tiled, Paint::None, 0.0);
+            n.appearance.fill_mut().unwrap().overprint = overprint;
+            vec![n]
+        });
+        let out = crate::scene::Scene::new(&d, &o(&d)).in_rip(true).with_tile_work(limit).run();
+        out.warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED)
+    };
+    let level = |level: Level| move |d: &Document| EpsOptions { level, ..opts(d) };
+    let discarded = |d: &Document| EpsOptions { level: Level::Two, overprint: Overprint::Discard, ..opts(d) };
+    let stops = vec![GradientStop::new(0.0, Color::cmyk(1.0, 0.0, 0.0, 0.0)), GradientStop::new(1.0, Color::cmyk(0.0, 1.0, 0.0, 0.0))];
+    let shaded = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let solid = Paint::solid(Color::cmyk(0.5, 0.5, 0.5, 0.5));
+    // Forty tiles of a square, with about 42 bands for each of the gradient's two inks, where there is
+    // room for 60, or with the square's four points in each of the solid color's four inks.
+    for (name, art, limit) in [("gradient", &shaded, 40 * (6 + 60 * 5)), ("solid", &solid, 40 * 6)] {
+        assert!(!flat(art, false, &level(Level::Two), limit), "{name}");
+        assert!(flat(art, true, &level(Level::Two), limit), "{name}, overprinting");
+        assert!(!flat(art, true, &discarded, limit), "{name}, overprints discarded");
+        assert!(!flat(art, true, &level(Level::Three), limit), "{name}, Level 3");
+        assert!(!flat(art, true, &level(Level::Two), 4 * limit), "{name}, with room");
+    }
+}
+
+/// Type in a pattern's tile that a print job's fonts show counts by its text, and the outlines drawn
+/// beside or instead of it count too: those of characters with a gradient or a stroke, and all of it in
+/// a job without fonts.
+#[test]
+fn type_drawn_as_outlines_counts_toward_the_tiles_limit_of_a_job() {
+    use crate::print::fonts::{FontJob, PrintFonts};
+    use vectorcraft_doc::{CharStyle, TextObject};
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let shaded = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    for (name, fill, stroke, fonts, outlines) in [
+        ("solid", &red, &Paint::None, true, false),
+        ("shaded", &shaded, &Paint::None, true, true),
+        ("stroked", &red, &red, true, true),
+        ("no fonts", &red, &Paint::None, false, true),
+    ] {
+        let area = Rect::new(50.0, 60.0, 150.0, 120.0);
+        let mut tiles = 0;
+        let d = doc_with(|d| {
+            let style = CharStyle { fill: fill.clone(), stroke: stroke.clone(), stroke_width: 1.0, ..CharStyle::default() };
+            let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(1.0, 15.0), "gab", style))));
+            let tile = Rect::new(0.0, 0.0, 30.0, 20.0);
+            let def = vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(text)]) };
+            tiles = def.offsets_placed(Affine::IDENTITY, area).len();
+            d.patterns.push(def);
+            vec![path(d, shapes::rectangle(area), Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY }, Paint::None, 0.0)]
+        });
+        let job = std::cell::RefCell::new(FontJob::new(PrintFonts::Subset));
+        let options = opts(&d);
+        let flat = |limit: usize| {
+            let scene = crate::scene::Scene::new(&d, &options).with_tile_work(limit).with_fonts(fonts.then_some(&job));
+            scene.run().warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED)
+        };
+        // The tile, the type, its three bytes and the group of what is drawn beside it.
+        assert_eq!([flat(tiles * 6), flat(tiles * 1000)], [outlines, false], "{name}");
+        // Tiles that don't fit show no type, so the job says nothing of its font.
+        let job = std::cell::RefCell::new(FontJob::new(PrintFonts::Resident));
+        let notes = |limit: usize| {
+            crate::scene::Scene::new(&d, &options).with_tile_work(limit).with_fonts(Some(&job)).run();
+            job.borrow().notes.len()
+        };
+        assert_eq!(notes(tiles), 0, "{name}");
+        assert!(notes(tiles * 1000) == 1 || name != "solid", "{name}");
+    }
+}
+
+/// When the tiles of a fill that runs off the page don't all fit, those that reach the page are
+/// written if they do.
+#[test]
+fn only_the_tiles_on_the_page_are_written_when_the_others_do_not_fit() {
+    let mut page = Rect::ZERO;
+    let d = doc_with(|d| {
+        page = d.artboards[0].rect;
+        let square = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+        d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(square)]));
+        let wide = Rect::new(page.x0, page.y0, page.x0 + 20.0 * page.width(), page.y0 + 10.0);
+        vec![path(d, shapes::rectangle(wide), Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY }, Paint::None, 0.0)]
+    });
+    // Room for twice the tiles across the page, a tenth of all of them.
+    let limit = 6 * 2 * (page.width() / 10.0).ceil() as usize;
+    let out = crate::scene::Scene::new(&d, &opts(&d)).with_tile_work(limit).run();
+    assert!(out.body.contains("0 0 1 rg") && !out.body.contains("rectfill"), "{}", out.body);
+    assert!(!out.warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED), "{:?}", out.warnings);
+}
+
+/// Where a pattern that needs too many tiles has no color to stand in for it, the page is filled
+/// gray and a plate, whose gray is ink, is left blank. Overprinting white puts nothing on a plate,
+/// and art that paints nothing leaves both blank.
+#[test]
+fn a_pattern_of_too_many_tiles_inks_a_plate_only_with_its_own_color() {
+    let run = |art: Node, overprint: bool, plate: bool| {
+        let mut d = doc_with(|_| vec![]);
+        let def =
+            vectorcraft_doc::PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(art)]) };
+        d.patterns.push(def);
+        let mut n = red_rect(&mut d);
+        let fill = n.appearance.fill_mut().unwrap();
+        fill.paint = Paint::Pattern { pattern: "tile".into(), xf: Affine::scale(1e-3) };
+        fill.overprint = overprint;
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, n).unwrap();
+        let out = crate::scene::Scene::new(&d, &opts(&d)).on_plate(plate).run();
+        (out.body.contains("rectfill"), out.warnings.iter().any(|w| w.contains("more tiles")))
+    };
+    let square = |paint: Paint| {
+        let r = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        Node::path(vectorcraft_doc::NodeId(900), r, Appearance::basic(paint, Paint::None, 0.0))
+    };
+    let symbol = || Node::new(vectorcraft_doc::NodeId(900), NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::IDENTITY });
+    assert_eq!(run(symbol(), false, false), (true, true));
+    assert_eq!(run(symbol(), false, true), (false, true));
+    let ink = || square(Paint::solid(Color::gray(0.25)));
+    assert_eq!(run(ink(), true, true), (true, true));
+    let white = || square(Paint::solid(Color::WHITE));
+    assert_eq!(run(white(), true, true), (false, true));
+    assert_eq!(run(white(), false, true), (true, true), "white that knocks out is drawn");
+    let brushed = || {
+        let mut n = square(Paint::None);
+        let stroke =
+            vectorcraft_doc::StrokeLayer { brush: Some("Missing".into()), ..vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::gray(0.25)), 1.0) };
+        n.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(stroke));
+        n
+    };
+    assert_eq!(run(brushed(), false, true), (true, true), "a stroke whose brush the document lacks is a plain line");
+    for plate in [false, true] {
+        assert_eq!(run(square(Paint::None), false, plate), (false, false));
+    }
+}
+
+/// The color that stands in for a pattern overprints when the art it comes from does, though the
+/// pattern fill itself does not.
+#[test]
+fn the_color_of_a_pattern_of_too_many_tiles_overprints_as_its_art_does() {
+    for overprint in [false, true] {
+        let mut d = doc_with(|_| vec![]);
+        let mut dot = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Paint::solid(Color::BLACK), Paint::None, 0.0);
+        dot.appearance.fill_mut().unwrap().overprint = overprint;
+        d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(dot)]));
+        let mut n = red_rect(&mut d);
+        n.appearance.fill_mut().unwrap().paint = Paint::Pattern { pattern: "tile".into(), xf: Affine::scale(1e-3) };
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, n).unwrap();
+        let body = crate::scene::Scene::new(&d, &opts(&d)).run().body;
+        let (on, filled) = (line_at(&body, |l| l == "true op"), line_at(&body, |l| l.ends_with("rectfill")));
+        assert!(filled.is_some(), "{body}");
+        assert_eq!(on.is_some_and(|on| on < filled.unwrap()), overprint, "{body}");
+    }
+}
+
+/// The color that stands in for a pattern is written opaque, with the warning, where the art it
+/// comes from is see-through or blends.
+#[test]
+fn the_color_of_a_pattern_of_too_many_tiles_warns_of_its_arts_transparency() {
+    use vectorcraft_doc::color::BlendMode;
+    for (opacity, blend, warned) in [(1.0, BlendMode::Normal, false), (0.5, BlendMode::Normal, true), (1.0, BlendMode::Multiply, true)] {
+        let mut d = doc_with(|_| vec![]);
+        let mut dot = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Paint::solid(Color::rgb8(0, 0, 255)), Paint::None, 0.0);
+        let fill = dot.appearance.fill_mut().unwrap();
+        (fill.opacity, fill.blend) = (opacity, blend);
+        d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(dot)]));
+        let mut n = red_rect(&mut d);
+        n.appearance.fill_mut().unwrap().paint = Paint::Pattern { pattern: "tile".into(), xf: Affine::scale(1e-3) };
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, n).unwrap();
+        let (eps, ai) = (export(&d, &opts(&d), None, None).unwrap(), export_legacy_ai(&d, &LegacyAiOptions::default()).unwrap());
+        for (name, warnings) in [("EPS", eps.warnings), ("legacy", ai.warnings)] {
+            assert!(warnings.iter().any(|w| w == crate::scene::PATTERN_TILES), "{name}: {warnings:?}");
+            assert_eq!(warnings.iter().any(|w| w.contains("written opaque")), warned, "{name}: {warnings:?}");
+        }
+    }
 }
 
 #[test]
@@ -1094,6 +1443,24 @@ fn a_pdf_gradient_between_two_spot_inks_is_a_device_n_shading() {
     assert!(!out.warnings.iter().any(|w| w.contains("spot")), "{:?}", out.warnings);
 }
 
+/// The middle of a gradient between two amounts of black ink stays black ink alone when its
+/// midpoint is moved.
+#[test]
+fn a_moved_midpoint_between_blacks_uses_black_ink_alone() {
+    let k = |k| Color::cmyk(0.0, 0.0, 0.0, k);
+    for (a, b, ramps) in [
+        (Color::gray(0.0), Color::gray(1.0), ["/C0 [1] /C1 [0.5]", "/C0 [0.5] /C1 [0]"]),
+        (k(0.0), k(1.0), ["/C0 [0 0 0 0] /C1 [0 0 0 0.5]", "/C0 [0 0 0 0.5] /C1 [0 0 0 1]"]),
+    ] {
+        let d = spot_gradient_doc(vec![GradientStop { midpoint: 0.25, ..GradientStop::new(0.0, a) }, GradientStop::new(1.0, b)]);
+        let page = checked_page(&text(&export(&d, &opts(&d), None, None).unwrap()));
+        assert!(page.contains("/Bounds [0.25 ]"), "{a:?}: {page}");
+        for ramp in ramps {
+            assert!(page.contains(ramp), "{a:?}: no {ramp} in {page}");
+        }
+    }
+}
+
 /// A midpoint stored outside 0.01..=0.99 is written where the gradient draws it.
 #[test]
 fn spot_gradients_write_a_midpoint_out_of_range_where_it_is_drawn() {
@@ -1103,6 +1470,104 @@ fn spot_gradients_write_a_midpoint_out_of_range_where_it_is_drawn() {
         let page = checked_page(&text(&export(&d, &opts(&d), None, None).unwrap()));
         assert!(page.contains("/ColorSpace VCdn0") && page.contains(bounds), "midpoint {midpoint}: {page}");
         assert!(page.contains("/C0 [1 0] /C1 [0.5 0.25]") && page.contains("/C0 [0.5 0.25] /C1 [0 0.5]"), "midpoint {midpoint}: {page}");
+    }
+}
+
+/// The two inks of a gradient run on the curve of a Smooth midpoint, in more parts than the two of a
+/// Straight one, halfway at the midpoint.
+#[test]
+fn spot_inks_follow_a_smooth_midpoint() {
+    let gold = GradientStop { midpoint: 0.8, ..spot_stop(0.0, "Gold Ink", GOLD, 1.0) };
+    let straight = Gradient::new(GradientKind::Linear, vec![gold, spot_stop(1.0, "Leaf Ink", LEAF, 1.0)]);
+    let smooth = Gradient { midpoints: vectorcraft_color::MidpointCurve::Smooth, ..straight.clone() };
+    let [two, many] = [straight, smooth].map(|g| {
+        let d = spot_gradient_doc_of(g);
+        let page = checked_page(&text(&export(&d, &opts(&d), None, None).unwrap()));
+        assert!(page.contains("/ColorSpace VCdn0") && page.contains("/C1 [0.5 0.5]"), "{page}");
+        page.matches("/FunctionType 2").count()
+    });
+    assert!(two == 2 && many > 6, "{two} and {many} parts");
+}
+
+/// The curve of a Smooth midpoint between two stops close together has stops closer than the seven
+/// decimals of a shading's bounds: the bounds still rise from one to the next, as a stitching
+/// function needs.
+#[test]
+fn a_smooth_midpoint_between_close_stops_keeps_the_bounds_rising() {
+    let stops = vec![
+        GradientStop::new(0.0, Color::BLACK),
+        GradientStop { midpoint: 0.8, ..GradientStop::new(0.25, Color::BLACK) },
+        GradientStop::new(0.250_001_5, Color::WHITE),
+        GradientStop::new(1.0, Color::BLACK),
+    ];
+    let d = spot_gradient_doc_of(Gradient { midpoints: vectorcraft_color::MidpointCurve::Smooth, ..Gradient::new(GradientKind::Linear, stops) });
+    let page = checked_page(&text(&export(&d, &opts(&d), None, None).unwrap()));
+    let bounds: Vec<f64> =
+        page.split("/Bounds [").nth(1).and_then(|s| s.split(']').next()).unwrap().split_whitespace().map(|v| v.parse().unwrap()).collect();
+    assert!(bounds.len() > 4, "stops along the curve: {bounds:?}");
+    assert_eq!((bounds.first(), bounds.last()), (Some(&0.25), Some(&0.250_001_5)));
+    assert!(bounds.windows(2).all(|w| w[0] < w[1]), "{bounds:?}");
+}
+
+/// A gradient that repeats so often that its runs hold more Smooth midpoints between two inks than
+/// are drawn Smooth is written with them Straight, and says so.
+#[test]
+fn straightened_midpoints_between_repeated_inks_are_reported() {
+    let ink = |i: u8| {
+        let (name, color) = if i.is_multiple_of(2) { ("Gold Ink", GOLD) } else { ("Leaf Ink", LEAF) };
+        GradientStop { midpoint: 0.8, ..spot_stop(f32::from(i) / 3.0, name, color, 1.0) }
+    };
+    for (repeats, reported) in [(20, false), (100, true)] {
+        let g = Gradient {
+            midpoints: vectorcraft_color::MidpointCurve::Smooth,
+            spread: vectorcraft_color::GradientSpread::Repeat,
+            repeats,
+            ..Gradient::new(GradientKind::Linear, (0..4).map(ink).collect())
+        };
+        // Along a stroke, which is written as slices, as well as in a fill.
+        let mut along = spot_gradient_doc_of(Gradient::default());
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(g.clone())));
+        let mut n = path(&mut along, shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 120.0)), Paint::None, paint, 8.0);
+        n.appearance.stroke_mut().unwrap().gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+        along.insert(Some(along.layers[0].id), 0, n).unwrap();
+        for (d, what) in [(spot_gradient_doc_of(g), "fill"), (along, "stroke")] {
+            let out = export(&d, &opts(&d), None, None).unwrap();
+            assert_eq!(out.warnings.iter().any(|w| w == crate::scene::SPREAD_STRAIGHTENED), reported, "{what} {repeats}: {:?}", out.warnings);
+        }
+    }
+}
+
+/// A gradient that repeats so often that its runs have no room for every stop along the curves of
+/// its Smooth midpoints is written with fewer of them, and says so.
+#[test]
+fn simplified_curves_of_repeated_midpoints_are_reported() {
+    let stop = |i: u8| {
+        let color = if i.is_multiple_of(2) { Color::BLACK } else { Color::WHITE };
+        GradientStop { midpoint: 0.8, ..GradientStop::new(f32::from(i) / 129.0, color) }
+    };
+    // One that mirrors a turn around the hue wheel is repeated from the stops along its curve.
+    let (even, mirrored) = (vectorcraft_color::GradientSpread::Repeat, vectorcraft_color::GradientSpread::Reflect);
+    let cases =
+        [(GradientMethod::Classic, even, 3, false), (GradientMethod::Classic, even, 100, true), (GradientMethod::HueClockwise, mirrored, 100, true)];
+    for (method, spread, repeats, reported) in cases {
+        let g = Gradient {
+            midpoints: vectorcraft_color::MidpointCurve::Smooth,
+            method,
+            spread,
+            repeats,
+            ..Gradient::new(GradientKind::Linear, (0..=129).map(stop).collect())
+        };
+        // Along a stroke, which is written as slices, as well as in a fill.
+        let mut along = spot_gradient_doc_of(Gradient::default());
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(g.clone())));
+        let mut n = path(&mut along, shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 120.0)), Paint::None, paint, 8.0);
+        n.appearance.stroke_mut().unwrap().gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+        along.insert(Some(along.layers[0].id), 0, n).unwrap();
+        for (d, what) in [(spot_gradient_doc_of(g), "fill"), (along, "stroke")] {
+            let out = export(&d, &opts(&d), None, None).unwrap();
+            let warned = out.warnings.iter().any(|w| w == crate::scene::SPREAD_SIMPLIFIED);
+            assert_eq!(warned, reported, "{what} {method:?} {repeats}: {:?}", out.warnings);
+        }
     }
 }
 
@@ -1170,8 +1635,9 @@ fn gradients_mixing_spot_inks_with_other_inks_are_device_n_shadings() {
 
 /// The warning for RGB and Lab colors written in CMYK beside a spot ink.
 const SEPARATED: &str = "written in CMYK, so the spot ink keeps its plate";
-/// The warning for a gradient that mixes a spot ink with RGB or Lab colors and leaves the ink out.
-const INK_LEFT_OUT: &str = "RGB or Lab colors are written without the spot ink";
+/// The warning for a gradient that mixes a spot ink with RGB or Lab colors, or with a spot ink named
+/// for a process ink, and leaves the ink out.
+const INK_LEFT_OUT: &str = "or with a spot color named for a process ink, are written without the spot ink";
 
 /// How many of `warnings` contain `what`.
 fn warned(warnings: &[String], what: &str) -> usize {
@@ -1395,17 +1861,221 @@ fn spot_inks_named_all_or_none_are_written_under_names_of_their_own() {
     assert!(ps.contains("%%DocumentCustomColors: (All Spot 2)\n%%+ (All Spot)\n"), "{ps}");
 }
 
+/// [`spot_gradient_doc`] with a spot swatch `name` of the color of Leaf Ink in place of the
+/// document's swatch of that name.
+fn plate_named_doc(name: &str, stops: Vec<GradientStop>) -> Document {
+    let mut d = spot_gradient_doc(stops);
+    d.swatches.retain(|s| s.name != name);
+    d.swatches.push(spot_swatch(name, LEAF));
+    d
+}
+
+/// A spot ink named for a process plate prints on that plate, layered over the stop's own amount
+/// of it, and Gold Ink keeps its plate beside it.
 #[test]
-fn spot_inks_named_like_process_inks_are_not_device_n_colorants() {
+fn a_spot_ink_named_for_a_process_plate_joins_that_plate_in_a_gradient() {
+    let gold = || spot_stop(0.0, "Gold Ink", GOLD, 1.0);
     for name in ["Cyan", "Black"] {
-        // Gold Ink to the spot ink, with no process ink in the stops.
-        let mut d = spot_gradient_doc(vec![spot_stop(0.0, "Gold Ink", GOLD, 1.0), spot_stop(1.0, name, LEAF, 1.0)]);
-        d.swatches.retain(|s| s.name != name);
-        d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(LEAF), global: true, spot: true });
+        let d = plate_named_doc(name, vec![gold(), spot_stop(1.0, name, LEAF, 0.5)]);
         let out = export(&d, &opts(&d), None, None).unwrap();
         let ps = text(&out);
-        assert!(!ps.contains("/DeviceN") && !ps.contains("/Separation"), "{name}: {ps}");
-        assert!(out.warnings.iter().any(|w| w.contains("can't share a DeviceN color space")), "{name}: {:?}", out.warnings);
+        assert!(ps.contains(&format!("/VCdn0 [/DeviceN [/{name} (Gold Ink) cvn ] /DeviceCMYK {{2 array astore")), "{name}: {ps}");
+        assert!(checked_page(&ps).contains("/C0 [0 1] /C1 [0.5 0]"), "{name}: {ps}");
+        assert!(!ps.contains(&format!("({name}) cvn")), "{name} has no plate of its own: {ps}");
+        assert_eq!(dsc(&ps, "DocumentCustomColors").as_deref(), Some("(Gold Ink)"), "{name}: {ps}");
+        assert!(!out.warnings.iter().any(|w| w.contains("spot")), "{name}: {:?}", out.warnings);
+        // Level 2 has no DeviceN, and Gold Ink needs one.
+        let out = export(&d, &EpsOptions { level: Level::Two, ..opts(&d) }, None, None).unwrap();
+        assert!(!text(&out).contains("/DeviceN") && !text(&out).contains("/Separation"), "{name}");
+        assert_eq!(warned(&out.warnings, "process colors at PostScript Level 2"), 1, "{name}: {:?}", out.warnings);
+    }
+    // 50% over a cyan plate of 50% covers 75%, and magenta comes from a process stop.
+    let over = GradientStop { plates: Some([0.5, 0.0, 0.0, 0.0]), ..spot_stop(0.5, "Cyan", LEAF, 0.5) };
+    let d = plate_named_doc("Cyan", vec![gold(), over, GradientStop::new(1.0, Color::cmyk(0.0, 0.6, 0.0, 0.0))]);
+    let ps = text(&export(&d, &opts(&d), None, None).unwrap());
+    assert!(ps.contains("/VCdn0 [/DeviceN [/Cyan /Magenta (Gold Ink) cvn ] /DeviceCMYK {3 array astore"), "{ps}");
+    let page = checked_page(&ps);
+    assert!(page.contains("/C0 [0 0 1] /C1 [0.75 0 0]") && page.contains("/C0 [0.75 0 0] /C1 [0 0.6 0]"), "{page}");
+    // The match is exact: this swatch has a plate of its own.
+    let d = plate_named_doc("cyan", vec![gold(), spot_stop(1.0, "cyan", LEAF, 1.0)]);
+    let ps = text(&export(&d, &opts(&d), None, None).unwrap());
+    assert!(ps.contains("/VCdn0 [/DeviceN [(Gold Ink) cvn (cyan) cvn ] /DeviceCMYK"), "{ps}");
+}
+
+/// Mixed with process colors alone, a spot ink named for a process plate needs no spot plate: the
+/// gradient is in process inks at both levels, without a warning.
+#[test]
+fn a_spot_ink_named_for_a_process_plate_and_process_colors_are_process_inks_at_both_levels() {
+    let d = plate_named_doc("Cyan", vec![spot_stop(0.0, "Cyan", LEAF, 0.5), GradientStop::new(1.0, Color::cmyk(0.2, 0.0, 0.6, 0.0))]);
+    for level in [Level::Two, Level::Three] {
+        let out = export(&d, &EpsOptions { level, compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
+        let ps = text(&out);
+        assert!(!ps.contains("/DeviceN"), "{level:?}: {ps}");
+        assert!(!ps.contains("/Separation") && dsc(&ps, "DocumentCustomColors").is_none(), "{level:?}: {ps}");
+        assert!(!out.warnings.iter().any(|w| w.contains("spot")), "{level:?}: {:?}", out.warnings);
+        let colors = fill_colors(&import(&out.bytes).unwrap().document);
+        assert!(has_cmyk(&colors, [0.5, 0.0, 0.0, 0.0]) && has_cmyk(&colors, [0.2, 0.0, 0.6, 0.0]), "{level:?}: {colors:?}");
+    }
+}
+
+/// In an RGB export, an RGB or Lab stop mixed with a spot ink named for a process plate is written
+/// in its CMYK amounts, with one warning. An export in CMYK writes the same shading without it.
+#[test]
+fn rgb_and_lab_stops_mixed_with_a_spot_ink_named_for_a_process_plate_are_written_in_cmyk() {
+    let source = vectorcraft_color::cms::active();
+    for other in [Color::rgb(0.2, 0.7, 0.4), Color::lab(50.0, 40.0, -30.0)] {
+        let d = plate_named_doc("Cyan", vec![spot_stop(0.0, "Cyan", LEAF, 0.5), GradientStop::new(1.0, other)]);
+        let amounts = source.to_cmyk(&other, source.settings().intent);
+        let [c, m, y, k] = amounts.map(|v| crate::ps::num(f64::from(v)));
+        for (level, cmyk) in [(Level::Two, false), (Level::Two, true), (Level::Three, false), (Level::Three, true)] {
+            let out = export(&d, &EpsOptions { level, cmyk, ..opts(&d) }, None, None).unwrap();
+            let ps = text(&out);
+            let what = format!("{other:?}, {level:?}, cmyk {cmyk}: {:?}\n{ps}", out.warnings);
+            assert!(!ps.contains("/DeviceN") && !ps.contains("/Separation"), "{what}");
+            assert_eq!(warned(&out.warnings, SEPARATED), usize::from(!cmyk), "{what}");
+            assert_eq!(warned(&out.warnings, "spot"), usize::from(!cmyk), "{what}");
+            if level == Level::Three {
+                assert!(checked_page(&ps).contains(&format!("/C0 [0.5 0 0 0] /C1 [{c} {m} {y} {k}]")), "{what}");
+            } else {
+                let colors = fill_colors(&import(&out.bytes).unwrap().document);
+                assert!(has_cmyk(&colors, [0.5, 0.0, 0.0, 0.0]) && has_cmyk(&colors, amounts), "{colors:?}: {what}");
+            }
+        }
+    }
+}
+
+/// A stop without ink linked to such a swatch leaves an RGB export's gradient in RGB.
+#[test]
+fn rgb_export_keeps_stored_colors_beside_a_zero_coverage_cyan_stop() {
+    let cyan = GradientStop { swatch: Some("Cyan".into()), tint: 0.0, plates: Some([0.0; 4]), ..GradientStop::new(0.0, Color::rgb(1.0, 1.0, 1.0)) };
+    let d = plate_named_doc("Cyan", vec![cyan, GradientStop::new(1.0, Color::rgb(0.2, 0.7, 0.4))]);
+    let out = export(&d, &EpsOptions { level: Level::Three, cmyk: false, ..opts(&d) }, None, None).unwrap();
+    let page = checked_page(&text(&out));
+    assert!(page.contains("/ColorSpace /DeviceRGB") && page.contains("/C0 [1 1 1] /C1 [0.2 0.7 0.4]"), "{page}");
+    assert!(!out.warnings.iter().any(|w| w.contains("spot")), "{:?}", out.warnings);
+}
+
+/// A gradient of that ink alone is a Separation shading with the ink's own color, as its fills are.
+#[test]
+fn a_gradient_of_one_spot_ink_named_for_a_process_plate_keeps_the_color_of_the_ink() {
+    let d = plate_named_doc("Cyan", vec![spot_stop(0.0, "Cyan", LEAF, 1.0), spot_stop(1.0, "Cyan", LEAF, 0.2)]);
+    for level in [Level::Two, Level::Three] {
+        let out = export(&d, &EpsOptions { level, compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
+        let ps = text(&out);
+        assert!(ps.contains("/VCsp0 [/Separation (Cyan) cvn /DeviceCMYK") && !ps.contains("/DeviceN"), "{level:?}: {ps}");
+        assert!(!out.warnings.iter().any(|w| w.contains("spot")), "{level:?}: {:?}", out.warnings);
+        let colors = fill_colors(&import(&out.bytes).unwrap().document);
+        assert!(has_cmyk(&colors, [1.0, 0.0, 1.0, 0.0]), "{level:?}: {colors:?}");
+    }
+    // Process plates of a stop are other ink, so the gradient is in process inks: 50% over a cyan
+    // plate of 50% covers 75%.
+    let over = GradientStop { plates: Some([0.5, 0.0, 0.0, 0.0]), ..spot_stop(1.0, "Cyan", LEAF, 0.5) };
+    let d = plate_named_doc("Cyan", vec![spot_stop(0.0, "Cyan", LEAF, 1.0), over]);
+    let ps = text(&export(&d, &opts(&d), None, None).unwrap());
+    assert!(!ps.contains("/Separation") && !ps.contains("/DeviceN"), "{ps}");
+    assert!(checked_page(&ps).contains("/C0 [1 0 0 0] /C1 [0.75 0 0 0]"), "{ps}");
+    // At 0% with empty process plates it prints no ink, whatever color the stops store.
+    let bare =
+        |offset: f32, name: &str| GradientStop { swatch: Some(name.into()), tint: 0.0, plates: Some([0.0; 4]), ..GradientStop::new(offset, LEAF) };
+    let d = plate_named_doc("Cyan", vec![bare(0.0, "Cyan"), bare(1.0, "Cyan")]);
+    let ps = text(&export(&d, &opts(&d), None, None).unwrap());
+    assert!(checked_page(&ps).contains("/C0 [0 0 0 0] /C1 [0 0 0 0]"), "{ps}");
+    // Next to a stop of another such ink that prints nothing, it is still the only ink.
+    let mut d = plate_named_doc("Cyan", vec![spot_stop(0.0, "Cyan", LEAF, 1.0), bare(1.0, "Magenta")]);
+    d.swatches.retain(|s| s.name != "Magenta");
+    d.swatches.push(spot_swatch("Magenta", GOLD));
+    let ps = text(&export(&d, &opts(&d), None, None).unwrap());
+    assert!(ps.contains("/VCsp0 [/Separation (Cyan) cvn /DeviceCMYK") && !ps.contains("/DeviceN"), "{ps}");
+}
+
+/// A stop of Gold Ink at 0% with empty process plates adds no ink: beside a spot ink named for a
+/// process plate that ink is still the only one, and beside an RGB stop an RGB export keeps the
+/// colors the stops store.
+#[test]
+fn a_spot_stop_with_empty_process_plates_adds_no_ink() {
+    let bare = GradientStop { tint: 0.0, plates: Some([0.0; 4]), ..spot_stop(1.0, "Gold Ink", Color::rgb(1.0, 1.0, 1.0), 1.0) };
+    let d = plate_named_doc("Cyan", vec![spot_stop(0.0, "Cyan", LEAF, 1.0), bare.clone()]);
+    let out = export(&d, &opts(&d), None, None).unwrap();
+    let ps = text(&out);
+    assert!(ps.contains("/VCsp0 [/Separation (Cyan) cvn /DeviceCMYK") && !ps.contains("/DeviceN"), "{ps}");
+    assert_eq!(dsc(&ps, "DocumentCustomColors").as_deref(), Some("(Cyan)"), "{ps}");
+    // Beside a process color, whatever color the stop stores.
+    let stored = GradientStop { color: LEAF, ..bare.clone() };
+    let d = spot_gradient_doc(vec![GradientStop::new(0.0, Color::cmyk(0.2, 0.0, 0.6, 0.0)), stored]);
+    let ps = text(&export(&d, &opts(&d), None, None).unwrap());
+    assert!(!ps.contains("/DeviceN") && !ps.contains("/Separation"), "{ps}");
+    assert!(checked_page(&ps).contains("/C0 [0.2 0 0.6 0] /C1 [0 0 0 0]"), "{ps}");
+    let d = spot_gradient_doc(vec![GradientStop::new(0.0, Color::rgb(0.2, 0.7, 0.4)), bare]);
+    let out = export(&d, &EpsOptions { level: Level::Three, cmyk: false, ..opts(&d) }, None, None).unwrap();
+    let page = checked_page(&text(&out));
+    assert!(page.contains("/ColorSpace /DeviceRGB") && page.contains("/C0 [0.2 0.7 0.4] /C1 [1 1 1]"), "{page}");
+    assert!(!out.warnings.iter().any(|w| w.contains("spot")), "{:?}", out.warnings);
+}
+
+/// The process ink that a spot ink named for its plate prints on counts toward the 32 colorants.
+#[test]
+fn a_spot_ink_named_for_a_process_plate_counts_toward_the_32_colorants() {
+    for (spots, keeps) in [(31, true), (32, false)] {
+        let names: Vec<String> = (0..spots).map(|i| format!("Ink {i}")).collect();
+        let mut stops: Vec<GradientStop> = names.iter().enumerate().map(|(i, n)| spot_stop(i as f32 / 40.0, n, LEAF, 1.0)).collect();
+        stops.push(spot_stop(1.0, "Cyan", LEAF, 1.0));
+        let mut d = plate_named_doc("Cyan", stops);
+        d.swatches.extend(names.iter().map(|n| spot_swatch(n, LEAF)));
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        let ps = text(&out);
+        assert_eq!(ps.contains("/DeviceN [/Cyan (Ink 0) cvn "), keeps, "{spots} spot inks: {ps}");
+        assert_eq!(warned(&out.warnings, "can't share a DeviceN color space"), usize::from(!keeps), "{spots} spot inks: {:?}", out.warnings);
+    }
+}
+
+/// Without a solid color, a swatch named for a process plate is no ink: a gradient linked to it is
+/// in the colors its stops store.
+#[test]
+fn a_gradient_of_a_plate_named_swatch_without_a_solid_color_keeps_its_stored_colors() {
+    let link = spot_stop(1.0, "Cyan", LEAF, 1.0);
+    for first in [spot_stop(0.0, "Gold Ink", GOLD, 1.0), GradientStop::new(0.0, GOLD)] {
+        let mut d = plate_named_doc("Cyan", vec![first, link.clone()]);
+        d.swatches.iter_mut().find(|s| s.name == "Cyan").unwrap().paint = Paint::None;
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        let ps = text(&out);
+        assert!(!ps.contains("/DeviceN") && !ps.contains("/Separation"), "{ps}");
+        assert!(checked_page(&ps).contains("/C0 [0 0.2 0.8 0.1] /C1 [1 0 1 0]"), "{ps}");
+        assert_eq!(warned(&out.warnings, "can't share a DeviceN color space"), 1, "{:?}", out.warnings);
+    }
+}
+
+#[test]
+fn a_zero_tint_stop_of_a_plate_named_swatch_without_a_solid_color_adds_no_ink() {
+    let link = GradientStop { swatch: Some("Cyan".into()), tint: 0.0, plates: None, ..GradientStop::new(1.0, LEAF) };
+    let mut d = plate_named_doc("Cyan", vec![spot_stop(0.0, "Gold Ink", GOLD, 1.0), link]);
+    d.swatches.iter_mut().find(|s| s.name == "Cyan").unwrap().paint = Paint::None;
+    let out = export(&d, &opts(&d), None, None).unwrap();
+    let ps = text(&out);
+    assert!(ps.contains("/VCsp0 [/Separation (Gold Ink) cvn /DeviceCMYK") && !ps.contains("/DeviceN"), "{ps}");
+    let page = checked_page(&ps);
+    assert!(page.contains("/ShadingType 2 /ColorSpace VCsp0 /Coords"), "{page}");
+    assert!(page.contains("/C0 [1] /C1 [0]"), "{page}");
+}
+
+/// Along and across a stroke, a mix with a spot ink named for a process plate keeps the colors
+/// shown, with a warning. Within the stroke it is in the inks.
+#[test]
+fn gradients_with_a_spot_ink_named_for_a_process_plate_keep_their_colors_along_and_across_strokes() {
+    use vectorcraft_doc::StrokeGradientMode;
+    for (mode, inks) in [(StrokeGradientMode::Within, true), (StrokeGradientMode::Along, false), (StrokeGradientMode::Across, false)] {
+        let mut d = doc_with(|_| vec![]);
+        d.swatches.retain(|s| s.name != "Cyan");
+        d.swatches.push(spot_swatch("Cyan", LEAF));
+        let stops = vec![spot_stop(0.0, "Cyan", LEAF, 1.0), GradientStop::new(1.0, Color::cmyk(0.0, 0.6, 0.0, 0.0))];
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+        let mut n = path(&mut d, shapes::ellipse(Rect::new(40.0, 40.0, 160.0, 160.0)), Paint::None, paint, 8.0);
+        n.appearance.stroke_mut().unwrap().gradient_mode = mode;
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        let ps = text(&out);
+        assert!(checked_page(&ps).contains("/ShadingType 2"), "{mode:?}: {ps}");
+        assert_eq!(checked_page(&ps).contains("/C0 [1 0 0 0] /C1 [0 0.6 0 0]"), inks, "{mode:?}: {ps}");
+        assert_eq!(warned(&out.warnings, INK_LEFT_OUT), usize::from(!inks), "{mode:?}: {:?}", out.warnings);
     }
 }
 
@@ -1560,8 +2230,9 @@ fn a_gradient_between_two_spot_inks_defined_in_rgb_opens_with_its_colors_between
 }
 
 /// Level 2 writes a gradient between two spot inks in process colors, and Level 3 in a DeviceN
-/// space. All along it both show what the document shows in RGB, the inks printed over each other,
-/// and the even mix of the inks' amounts in CMYK.
+/// space. All along it both show the inks printed over each other, as the document does, for inks
+/// defined in RGB. For inks defined in CMYK Level 2 does too, and Level 3 has the even mix of the
+/// inks' amounts.
 #[test]
 fn a_gradient_between_two_spot_inks_has_the_same_middle_at_both_levels() {
     let (navy, moss) = (Color::rgb(0.0, 0.0, 0.3), Color::rgb(0.0, 0.3, 0.0));
@@ -1602,10 +2273,230 @@ fn a_gradient_between_two_spot_inks_has_the_same_middle_at_both_levels() {
             };
             holds(&read, &|t| channels(shown.sample(t).0));
 
-            let (read, _) = bands(vec![spot_stop(0.0, "Gold Ink", GOLD, 1.0), spot_stop(1.0, "Leaf Ink", LEAF, 1.0)]);
-            holds(&read, &|t| channels(GOLD).iter().zip(channels(LEAF)).map(|(a, b)| a + (b - a) * t).collect());
+            let (read, d) = bands(vec![spot_stop(0.0, "Gold Ink", GOLD, 1.0), spot_stop(1.0, "Leaf Ink", LEAF, 1.0)]);
+            let even = |t: f32| -> Vec<f32> { channels(GOLD).iter().zip(channels(LEAF)).map(|(a, b)| a + (b - a) * t).collect() };
+            if level == Level::Three {
+                holds(&read, &even);
+            } else {
+                let Some(Paint::Gradient(g)) = fill_paints(&d).pop() else { panic!("the document has the gradient") };
+                let shown = vectorcraft_doc::inks::shown_gradient(&d, &g.gradient).unwrap();
+                holds(&read, &|t| channels(shown.sample_keep_model(t).0));
+            }
         }
     }
+}
+
+/// Two spot inks that Level 2 can't keep have a stop halfway with half of each printed over the
+/// other: 0.5 × 0.8 of the first and 0.5 × 1 of the second leave 0.6 × 0.5 of the light on the yellow
+/// plate, where the even mix of the two colors has 0.9 of the ink.
+#[test]
+fn two_spot_inks_in_process_colors_have_a_stop_with_both_inks_halfway() {
+    let d = spot_gradient_doc(vec![spot_stop(0.0, "Gold Ink", GOLD, 1.0), spot_stop(1.0, "Leaf Ink", LEAF, 1.0)]);
+    let out = export(&d, &EpsOptions { level: Level::Two, compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
+    assert!(!text(&out).contains("/DeviceN ["));
+    let color = color_at(&import(&out.bytes).unwrap().document, Point::new(100.0, 70.0));
+    let Some(Color::Cmyk { c, m, y, k }) = color else { panic!("CMYK halfway, not {color:?}") };
+    for (amount, want) in [(c, 0.5), (m, 0.1), (y, 0.7), (k, 0.05)] {
+        assert!((amount - want).abs() < 2e-2, "{amount}, not {want}, in {color:?}");
+    }
+}
+
+/// A stop of Registration at `offset`.
+fn registration_stop(offset: f32, tint: f32) -> GradientStop {
+    let swatch = Some(vectorcraft_color::swatch::REGISTRATION.into());
+    GradientStop { swatch, tint, ..GradientStop::new(offset, Color::cmyk(tint, tint, tint, tint)) }
+}
+
+/// A gradient from Registration to a spot ink prints Registration on the plate of every spot ink of
+/// the document, also those that no other stop names.
+#[test]
+fn a_registration_gradient_stop_prints_on_every_plate() {
+    let d = spot_gradient_doc(vec![registration_stop(0.0, 0.5), spot_stop(1.0, "Gold Ink", GOLD, 1.0)]);
+    let out = export(&d, &opts(&d), None, None).unwrap();
+    let ps = text(&out);
+    assert!(ps.contains("/VCdn0 [/DeviceN [/Cyan /Magenta /Yellow /Black (Gold Ink) cvn (Leaf Ink) cvn ]"), "{ps}");
+    assert!(checked_page(&ps).contains("/C0 [0.5 0.5 0.5 0.5 0.5 0.5] /C1 [0 0 0 0 1 0]"), "{ps}");
+    assert_eq!(warned(&out.warnings, REGISTRATION_WARNING), 0, "{:?}", out.warnings);
+
+    // Level 2 has no DeviceN space.
+    let out = export(&d, &EpsOptions { level: Level::Two, ..opts(&d) }, None, None).unwrap();
+    assert!(!text(&out).contains("/DeviceN ["));
+    assert_eq!(warned(&out.warnings, REGISTRATION_WARNING), 1, "{:?}", out.warnings);
+}
+
+const REGISTRATION_WARNING: &str = "gradients with a Registration stop are written without it";
+
+/// Where Registration reaches the process plates alone, the export warns: a freeform gradient whose
+/// points come from the stops, a gradient that reflects and is mixed around the hue wheel, a
+/// Perceptual one, and the slices of one along a stroke. No stop has a spot ink, so the warnings
+/// about gradients of spot colors are left out.
+#[test]
+fn a_registration_gradient_in_process_colors_warns() {
+    let stops = || vec![registration_stop(0.0, 1.0), GradientStop::new(1.0, Color::cmyk(1.0, 0.0, 0.0, 0.0))];
+    let freeform = Gradient::new(GradientKind::Freeform, stops());
+    let reflected = Gradient {
+        method: GradientMethod::HueClockwise,
+        spread: vectorcraft_color::GradientSpread::Reflect,
+        repeats: 2,
+        ..Gradient::new(GradientKind::Linear, stops())
+    };
+    let perceptual = Gradient { method: GradientMethod::Perceptual, ..Gradient::new(GradientKind::Linear, stops()) };
+    let mut along = spot_gradient_doc(vec![]);
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops()))));
+    let mut ring = path(&mut along, shapes::ellipse(Rect::new(40.0, 40.0, 160.0, 160.0)), Paint::None, paint, 8.0);
+    ring.appearance.stroke_mut().unwrap().gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+    let layer = along.layers[0].id;
+    along.insert(Some(layer), 0, ring).unwrap();
+    for (d, what) in [
+        (spot_gradient_doc_of(freeform), "freeform"),
+        (spot_gradient_doc_of(reflected), "reflected, around the hue wheel"),
+        (spot_gradient_doc_of(perceptual), "Perceptual"),
+        (along, "along a stroke"),
+    ] {
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        assert_eq!(warned(&out.warnings, REGISTRATION_WARNING), 1, "{what}: {:?}", out.warnings);
+        assert_eq!(warned(&out.warnings, "gradients of spot colors"), 0, "{what}: {:?}", out.warnings);
+    }
+}
+
+/// Each run of a repeated gradient between two spot inks shows them printed over each other.
+#[test]
+fn a_repeated_gradient_in_process_colors_overlaps_its_spot_inks_in_each_run() {
+    let mut g = GradientPaint::new(Gradient {
+        spread: vectorcraft_color::GradientSpread::Repeat,
+        ..Gradient::new(GradientKind::Linear, vec![spot_stop(0.0, "Gold Ink", GOLD, 1.0), spot_stop(1.0, "Leaf Ink", LEAF, 1.0)])
+    });
+    let geom = vectorcraft_color::GradientGeom { start: Point::new(20.0, 70.0), end: Point::new(100.0, 70.0), aspect: 1.0, focal: None };
+    g.geom = Some(geom);
+    let mut d = spot_gradient_doc(vec![]);
+    let runs = path(&mut d, shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 120.0)), Paint::Gradient(Box::new(g)), Paint::None, 0.0);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), usize::MAX, runs).unwrap();
+    let out = export(&d, &EpsOptions { level: Level::Two, compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
+    let read = import(&out.bytes).unwrap().document;
+    for x in [60.0, 140.0] {
+        let color = color_at(&read, Point::new(x, 70.0));
+        let Some(Color::Cmyk { c, m, y, k }) = color else { panic!("CMYK at {x}, not {color:?}") };
+        for (amount, want) in [(c, 0.5), (m, 0.1), (y, 0.7), (k, 0.05)] {
+            assert!((amount - want).abs() < 3e-2, "at {x}: {amount}, not {want}, in {color:?}");
+        }
+    }
+}
+
+/// With more spot inks in the document than one space holds beside the process inks, the gradient
+/// keeps the inks of its own stops, with a warning. Without a spot ink there is no plate to miss.
+#[test]
+fn a_registration_gradient_stop_keeps_the_gradients_own_inks_when_the_document_has_too_many() {
+    for (inks, plates) in [(28, 28), (29, 1)] {
+        let mut d = spot_gradient_doc(vec![registration_stop(0.0, 1.0), spot_stop(1.0, "Ink 00", LEAF, 1.0)]);
+        d.swatches.retain(|s| !s.spot);
+        d.swatches.extend((0..inks).map(|i| spot_swatch(&format!("Ink {i:02}"), LEAF)));
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        // Without the line ends that keep a long definition within 255 characters a line.
+        let ps = text(&out).replace('\n', " ");
+        let names: String = (0..plates).map(|i| format!("(Ink {i:02}) cvn ")).collect();
+        assert!(ps.contains(&format!("/VCdn0 [/DeviceN [/Cyan /Magenta /Yellow /Black {names}]")), "{inks} inks: {ps}");
+        assert_eq!(warned(&out.warnings, REGISTRATION_WARNING), usize::from(inks > plates), "{inks} inks: {:?}", out.warnings);
+    }
+    let mut d = spot_gradient_doc(vec![registration_stop(0.0, 1.0), GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 0.0, 0.0))]);
+    d.swatches.retain(|s| !s.spot);
+    let out = export(&d, &opts(&d), None, None).unwrap();
+    assert!(!text(&out).contains("/DeviceN ["));
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+}
+
+/// A 200 × 200 pt document with a gradient mesh whose left points have the paint `left` and whose right
+/// points have `right`, and the spot swatch Gold Ink when `spot` is true. The mesh has a geometry
+/// effect when `baked` is true.
+pub(super) fn mesh_doc(left: &Paint, right: &Paint, spot: bool, baked: bool) -> Document {
+    let bounds = shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0));
+    let appearance = vectorcraft_doc::live::MeshAppearance::Flat;
+    let mut mesh = vectorcraft_doc::live::GradientMesh::for_path(&bounds, 1, 1, GOLD, appearance, 0.0).unwrap();
+    for r in 0..=1 {
+        for (c, paint) in [left, right].into_iter().enumerate() {
+            let i = mesh.idx(r, c);
+            mesh.points[i].set_paint(paint);
+        }
+    }
+    let mut d = doc_with(|d| {
+        let mut n = Node::new(d.alloc_id(), NodeKind::Mesh(mesh));
+        if baked {
+            let params = serde_json::json!({"offset": 1});
+            n.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params, visible: true });
+        }
+        vec![n]
+    });
+    d.swatches.retain(|s| !s.spot);
+    if spot {
+        d.swatches.push(spot_swatch("Gold Ink", GOLD));
+    }
+    d
+}
+
+pub(super) const REGISTRATION_MESH_WARNING: &str = "gradient meshes that mix Registration with other colors are written without it";
+const SPOT_MESH_WARNING: &str = "gradient meshes that mix a spot color with other colors are written without the spot ink";
+
+/// A gradient mesh is written as flat pieces. Where a patch mixes Registration or a spot ink with
+/// another color its pieces are in process colors, with a warning, also when a geometry effect made
+/// them. Registration needs a spot plate to miss, and a patch in one swatch keeps it.
+#[test]
+fn a_gradient_mesh_warns_about_the_inks_its_pieces_lose() {
+    let gold = Paint::Solid { color: GOLD, swatch: Some("Gold Ink".into()), tint: 1.0 };
+    let (registration, cyan) = (Paint::registration(), Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)));
+    for baked in [false, true] {
+        for (left, right, spot, warns) in [
+            (&registration, &cyan, true, (1, 0)),
+            (&registration, &cyan, false, (0, 0)),
+            (&registration, &registration, true, (0, 0)),
+            (&registration, &gold, true, (1, 1)),
+            (&gold, &cyan, true, (0, 1)),
+            (&gold, &gold, true, (0, 0)),
+            (&cyan, &cyan, true, (0, 0)),
+        ] {
+            let d = mesh_doc(left, right, spot, baked);
+            let out = export(&d, &opts(&d), None, None).unwrap();
+            let found = (warned(&out.warnings, REGISTRATION_MESH_WARNING), warned(&out.warnings, SPOT_MESH_WARNING));
+            assert_eq!(found, warns, "{left:?} to {right:?}, spot {spot}, baked {baked}: {:?}", out.warnings);
+            let kept = left == right && left != &cyan;
+            assert_eq!(text(&out).contains("/Separation"), kept, "{left:?} to {right:?}, spot {spot}, baked {baked}");
+        }
+    }
+}
+
+/// A mesh that mixes Registration with another color warns on a page that the output device
+/// separates, and not in a composite print job or on a plate that is separated already.
+#[test]
+fn a_registration_mesh_warns_only_where_the_page_has_plates() {
+    let d = mesh_doc(&Paint::registration(), &Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), true, false);
+    let o = opts(&d);
+    let scene = || crate::scene::Scene::new(&d, &o);
+    for (scene, warns, what) in [
+        (scene(), 1, "export"),
+        (scene().in_rip(true), 1, "in-RIP"),
+        (scene().on_composite(true), 0, "composite"),
+        (scene().on_plate(true), 0, "plate"),
+    ] {
+        let page = scene.run();
+        assert!(!page.body.is_empty(), "{what}: the mesh is drawn");
+        assert_eq!(warned(&page.warnings, REGISTRATION_MESH_WARNING), warns, "{what}: {:?}", page.warnings);
+    }
+}
+
+#[test]
+fn a_mesh_that_does_not_fit_warns_about_the_page_size_only() {
+    let gold = Paint::Solid { color: GOLD, swatch: Some("Gold Ink".into()), tint: 1.0 };
+    let d = mesh_doc(&Paint::registration(), &gold, true, false);
+    let o = opts(&d);
+    let scene = || crate::scene::Scene::new(&d, &o);
+    let full = scene().run();
+    assert_eq!(warned(&full.warnings, REGISTRATION_MESH_WARNING), 1);
+    assert_eq!(warned(&full.warnings, SPOT_MESH_WARNING), 1);
+
+    let limited = scene().with_max_body(1).run();
+    assert!(limited.body.is_empty());
+    assert_eq!(warned(&limited.warnings, "the artwork is too large for EPS"), 1);
+    assert_eq!(warned(&limited.warnings, REGISTRATION_MESH_WARNING), 0);
+    assert_eq!(warned(&limited.warnings, SPOT_MESH_WARNING), 0);
 }
 
 #[test]
@@ -1800,6 +2691,28 @@ fn image_doc(img: &image::RgbaImage, scale: f64) -> Document {
     let layer = d.layers[0].id;
     d.insert(Some(layer), 0, n).unwrap();
     d
+}
+
+/// An image tagged with an RGB profile is written in the colors it shows, which carry no profile:
+/// the ProPhoto RGB gray 109, linear 0.217 at its gamma of 1.8, is sRGB 128. EPS and older `.ai`
+/// files alike.
+#[test]
+fn tagged_images_are_written_in_srgb() {
+    let icc = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::PROPHOTO_RGB).unwrap().to_vec();
+    let img = craft_image_codecs::Image::from_u8(1, 1, craft_image_codecs::ChannelLayout::Rgb, vec![109; 3]).unwrap().with_icc(Some(icc));
+    let encode = craft_image_codecs::EncodeOptions { embed_icc: true, ..Default::default() };
+    let png = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &encode).unwrap();
+    let mut d = image_doc(&image::RgbaImage::new(1, 1), 40.0);
+    d.images.insert("pic".into(), ImageBlob::new("image/png", png));
+    let page = text(&export(&d, &opts(&d), None, None).unwrap());
+    let eps = ps::inflate(&image_data(&page), 1 << 20).unwrap();
+    let ai = String::from_utf8(export_legacy_ai(&d, &LegacyAiOptions::default()).unwrap().bytes).unwrap();
+    let hex = ai.split_once("XI\n%").and_then(|(_, rest)| rest.lines().next()).unwrap();
+    let ai: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+    for (what, px) in [("EPS", eps), (".ai", ai)] {
+        assert_eq!(px.len(), 3, "{what}: {px:?}");
+        assert!(px[0].abs_diff(128) <= 1 && px[1].abs_diff(128) <= 1 && px[2].abs_diff(128) <= 1, "{what}: {px:?}");
+    }
 }
 
 /// The image data after the first image procedure, ASCII85-decoded.
@@ -2645,6 +3558,45 @@ fn an_envelopes_image_pieces_draw_one_copy_of_its_samples() {
     }
 }
 
+/// The pieces of a warped image reach far enough past their triangles that a viewer that draws the
+/// file at a pixel a point shows no page between them, in EPS files and in legacy `.ai` files.
+#[test]
+fn a_warped_images_pieces_read_back_without_seams() {
+    let black = image::RgbaImage::from_pixel(64, 64, image::Rgba([0, 0, 0, 255]));
+    let mut d = image_doc(&black, 2.0);
+    let mut photo = (*d.layers[0].children().unwrap()[0]).clone();
+    let NodeKind::Image(im) = &mut photo.kind else { panic!("not an image") };
+    // Cells of 8 pt that meet in the middle of pixels.
+    im.xf = Affine::translate((20.5, 10.5)) * Affine::scale(2.0);
+    let im = im.clone();
+    *d.node_mut(photo.id).unwrap() = vectorcraft_doc::live::mesh_warp_image(&photo, &im, &|p| p, 16, false, false);
+    // A legacy file's page is the box of its art: white art over the artboard keeps the image where
+    // it is on the page.
+    let page = shapes::rectangle(d.artboards[0].rect);
+    let page = path(&mut d, page, Paint::solid(Color::rgb(1.0, 1.0, 1.0)), Paint::None, 0.0);
+    d.insert(d.default_layer(), 0, page).unwrap();
+    let eps = export(&d, &opts(&d), None, None).unwrap().bytes;
+    let legacy = export_legacy_ai(&d, &LegacyAiOptions::default()).unwrap().bytes;
+    for (what, bytes) in [("EPS", eps), ("legacy .ai", legacy)] {
+        let drawn = vectorcraft_testkit::raster::render_artboard(&import_with(&bytes, false).unwrap().document);
+        assert_eq!((drawn.width, drawn.height), (200, 200), "{what}");
+        for (x, y) in [(19, 74), (150, 74), (84, 9), (84, 140)] {
+            let beside = drawn.over_white(x, y);
+            assert!(beside[0] > 240, "{what}: {beside:?} beside the image at ({x}, {y})");
+        }
+        let mut light = vec![];
+        for y in 13..136 {
+            for x in 23..146 {
+                let [r, ..] = drawn.over_white(x, y);
+                if r > 24 && light.len() < 8 {
+                    light.push((x, y, r));
+                }
+            }
+        }
+        assert_eq!(light, vec![], "{what}");
+    }
+}
+
 /// An image changed by Perspective Distort is written as the pieces of its mesh, placed so that
 /// its pixel rectangle's corners land on its corners: read back, each corner of the quad is a
 /// corner of one of the pieces' images.
@@ -2846,6 +3798,56 @@ fn freeform_square(d: &mut Document, x: f64, y: f64, side: f64, a: Color, b: Col
     path(d, shapes::rectangle(Rect::new(x, y, x + side, y + side)), paint, Paint::None, 0.0)
 }
 
+/// The image of a freeform fill ten times as wide and high as the page has the pixels a point of one
+/// the page's size, and shows the same part of the gradient as the canvas.
+#[test]
+fn a_freeform_fill_larger_than_the_page_keeps_the_images_resolution() {
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let page_size = doc_with(|d| vec![freeform_square(d, 0.0, 0.0, 200.0, red, blue)]);
+    assert!(page_of(&page_size, &opts(&page_size)).contains("/Width 200 /Height 200"));
+    let large = doc_with(|d| vec![freeform_square(d, -900.0, -900.0, 2000.0, red, blue)]);
+    let out = export(&large, &opts(&large), None, None).unwrap();
+    // The page and a point on each side.
+    let ps = text(&out);
+    assert!(checked_page(&ps).contains("/Width 202 /Height 202"), "{ps}");
+    vectorcraft_testkit::raster::assert_similar(
+        &vectorcraft_testkit::raster::render_artboard(&large),
+        &vectorcraft_testkit::raster::render_artboard(&import(&out.bytes).unwrap().document),
+        6.0,
+        0.02,
+    );
+}
+
+/// The image of a contour gradient in a fill twenty times as wide and high as the page covers what
+/// the page shows, with the samples a point of one the page's size. A fill within the limit on
+/// samples is covered whole.
+#[test]
+fn a_contour_fill_larger_than_the_page_keeps_the_images_resolution() {
+    let square = |x: f64, y: f64, side: f64| {
+        let mut d = doc_with(|d| {
+            let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+            let mut g = GradientPaint::new(Gradient::new(GradientKind::Contour, stops));
+            g.contour = Some(ContourGradient { distance: 80.0, ..ContourGradient::default() });
+            vec![path(d, shapes::rectangle(Rect::new(x, y, x + side, y + side)), Paint::Gradient(Box::new(g)), Paint::None, 0.0)]
+        });
+        d.raster_effects_ppi = 72.0;
+        d
+    };
+    let within = square(100.0, -400.0, 1000.0);
+    assert!(page_of(&within, &opts(&within)).contains("/Width 1000 /Height 1000"));
+    // Its left edge is in the middle of the page. The other sides are a sample past the page.
+    let large = square(100.0, -1900.0, 4000.0);
+    let out = export(&large, &opts(&large), None, None).unwrap();
+    let ps = text(&out);
+    assert!(checked_page(&ps).contains("/Width 101 /Height 202"), "{ps}");
+    vectorcraft_testkit::raster::assert_similar(
+        &vectorcraft_testkit::raster::render_artboard(&large),
+        &vectorcraft_testkit::raster::render_artboard(&import(&out.bytes).unwrap().document),
+        6.0,
+        0.05,
+    );
+}
+
 /// A freeform gradient on a shape and on a moved copy of it is sampled the same for both: its
 /// image's samples are written once, at both levels, in RGB and in CMYK.
 #[test]
@@ -2870,6 +3872,130 @@ fn a_freeform_gradients_image_drawn_twice_writes_its_samples_once() {
             assert_eq!(out.warnings, one.warnings);
         }
     }
+}
+
+/// The outer band of an outside stroke lies past the box its freeform gradient is painted on: it
+/// has the colors the canvas gives it, those at the box's edge, also beside a gradient point there.
+#[test]
+fn a_freeform_gradient_past_its_box_has_the_colors_of_the_canvas() {
+    let d = doc_with(|d| {
+        let paint = freeform(&[(18.0, 100.0, Color::rgb(0.0, 1.0, 0.0)), (44.0, 100.0, Color::rgb(1.0, 0.0, 0.0))]);
+        let mut n = path(d, shapes::rectangle(Rect::new(40.0, 40.0, 160.0, 160.0)), Paint::None, paint, 20.0);
+        n.appearance.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Outside;
+        vec![n]
+    });
+    let page = text(&export(&d, &opts(&d), None, None).unwrap());
+    let size = |key: &str| {
+        let at = page.find(key).unwrap() + key.len();
+        page[at..].split(' ').next().unwrap().parse::<usize>().unwrap()
+    };
+    let (w, h) = (size("/Width "), size("/Height "));
+    let pixels = ps::inflate(&image_data(&page), 1 << 28).unwrap();
+    // The image covers the stroke, 20 to 180 pt each way, and the gradient's box starts at 30.
+    let along = |v: f64, n: usize| ((v - 20.0) / 160.0 * n as f64) as usize;
+    let at = (along(100.5, h) * w + along(22.5, w)) * 3;
+    let got = &pixels[at..at + 3];
+    let want = vectorcraft_testkit::raster::render_artboard(&d).over_white(22, 100);
+    assert!(want[0] > 80 && want[1] > 80, "the canvas mixes both points there: {want:?}");
+    assert!((0..3).all(|i| got[i].abs_diff(want[i]) <= 24), "{got:?}, not {want:?}");
+}
+
+/// The canvas draws a tile at most 2,048 pixels wide, so the edge of a freeform gradient in a larger
+/// one has the colors of larger cells than the gradient's size on the page asks for, and so has the
+/// image.
+#[test]
+fn a_freeform_gradient_in_a_large_tile_has_the_edge_colors_of_the_canvas() {
+    let d = doc_with(|d| {
+        // The gradient's box is 100 units wide from x 1. The canvas draws the tile at 2 pixels a
+        // unit, so the box is 64 cells wide, and the center of the first is halfway between the
+        // points. At the tile's size on the page it would be 256 cells wide.
+        let paint = freeform(&[(1.0, 8.0, Color::rgb(0.0, 1.0, 0.0)), (2.5625, 8.0, Color::rgb(1.0, 0.0, 0.0))]);
+        let art = path(d, shapes::rectangle(Rect::new(1.0, 1.0, 101.0, 101.0)), paint, Paint::None, 0.0);
+        let mut def = vectorcraft_doc::PatternDef::new("large", vec![Arc::new(art)]);
+        def.tile = Rect::new(0.0, 0.0, 1024.0, 1024.0);
+        d.patterns.push(def);
+        let tiles = Paint::Pattern { pattern: "large".into(), xf: Affine::scale(8.0) };
+        vec![path(d, shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), tiles, Paint::None, 0.0)]
+    });
+    let page = text(&export(&d, &opts(&d), None, None).unwrap());
+    let size = |key: &str| {
+        let at = page.find(key).unwrap() + key.len();
+        page[at..].split(' ').next().unwrap().parse::<usize>().unwrap()
+    };
+    let (w, h) = (size("/Width "), size("/Height "));
+    let pixels = ps::inflate(&image_data(&page), 1 << 28).unwrap();
+    // The image covers the gradient's box, 8 to 808 pt each way.
+    let along = |v: f64, n: usize| ((v - 8.0) / 800.0 * n as f64) as usize;
+    let at = (along(64.5, h) * w + along(11.5, w)) * 3;
+    let got = &pixels[at..at + 3];
+    let want = vectorcraft_testkit::raster::render_artboard(&d).over_white(11, 64);
+    assert!(want[0] > 80 && want[1] > 80, "the canvas mixes both points there: {want:?}");
+    assert!((0..3).all(|i| got[i].abs_diff(want[i]) <= 24), "{got:?}, not {want:?}");
+}
+
+/// The canvas rounds the scale it draws a tile at up to a power of two, so the edge of a freeform
+/// gradient in the tile has the colors of smaller cells than the gradient's size on the page asks
+/// for, and so has the image.
+#[test]
+fn a_freeform_gradient_in_a_tile_has_the_edge_colors_of_the_scale_the_canvas_rounds_to() {
+    let d = doc_with(|d| {
+        // The gradient's box is 40 units wide from x 8. At two pixels a point the canvas draws the
+        // tile at 4 pixels a unit, so the box is 64 cells wide, and the center of the first is halfway
+        // between the points. At the 3 pixels a unit the page asks for it would be 32 cells wide, the
+        // first centered on the red point.
+        let paint = freeform(&[(8.0, 28.625, Color::rgb(0.0, 1.0, 0.0)), (8.625, 28.625, Color::rgb(1.0, 0.0, 0.0))]);
+        let mut art = path(d, shapes::rectangle(Rect::new(12.0, 12.0, 44.0, 44.0)), Paint::None, paint, 8.0);
+        art.appearance.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Outside;
+        let mut def = vectorcraft_doc::PatternDef::new("rounded", vec![Arc::new(art)]);
+        def.tile = Rect::new(0.0, 0.0, 200.0, 200.0);
+        d.patterns.push(def);
+        let tiles = Paint::Pattern { pattern: "rounded".into(), xf: Affine::scale(1.5) };
+        vec![path(d, shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), tiles, Paint::None, 0.0)]
+    });
+    let page = text(&export(&d, &opts(&d), None, None).unwrap());
+    let size = |key: &str| {
+        let at = page.find(key).unwrap() + key.len();
+        page[at..].split(' ').next().unwrap().parse::<usize>().unwrap()
+    };
+    let (w, h) = (size("/Width "), size("/Height "));
+    let pixels = ps::inflate(&image_data(&page), 1 << 28).unwrap();
+    // The image covers the stroke, 6 to 78 pt each way: a spot in its outer band, past the box.
+    let along = |v: f64, n: usize| ((v - 6.0) / 72.0 * n as f64) as usize;
+    let at = (along(43.25, h) * w + along(9.25, w)) * 3;
+    let got = &pixels[at..at + 3];
+    let want = vectorcraft_testkit::raster::render_region(&d, d.artboards[0].rect, 2.0).over_white(18, 86);
+    assert!(want[0] > 80 && want[1] > 80, "the canvas mixes both points there: {want:?}");
+    assert!((0..3).all(|i| got[i].abs_diff(want[i]) <= 24), "{got:?}, not {want:?}");
+}
+
+/// In a CMYK document the canvas draws a gradient of Lab points in larger cells, so its colors past
+/// the box come from farther in, and so do the image's.
+#[test]
+fn lab_points_past_the_box_take_the_larger_cells_of_a_cmyk_document() {
+    let mut d = doc_with(|d| {
+        // The gradient's box is 512 points wide from x 40: the center of its first cell is halfway
+        // between the points in cells of 8 points, and beside the black one in cells of 2.
+        let paint = freeform(&[(40.0, 296.0, Color::lab(0.0, 0.0, 0.0)), (48.0, 296.0, Color::lab(100.0, 0.0, 0.0))]);
+        let mut n = path(d, shapes::rectangle(Rect::new(60.0, 60.0, 532.0, 532.0)), Paint::None, paint, 40.0);
+        n.appearance.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Outside;
+        vec![n]
+    });
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    d.artboards[0].rect = Rect::new(0.0, 0.0, 600.0, 600.0);
+    let page = text(&export(&d, &opts(&d), None, None).unwrap());
+    let size = |key: &str| {
+        let at = page.find(key).unwrap() + key.len();
+        page[at..].split(' ').next().unwrap().parse::<usize>().unwrap()
+    };
+    let (w, h) = (size("/Width "), size("/Height "));
+    let pixels = ps::inflate(&image_data(&page), 1 << 28).unwrap();
+    // The image covers the stroke, 20 to 572 pt each way.
+    let along = |v: f64, n: usize| ((v - 20.0) / 552.0 * n as f64) as usize;
+    let at = (along(296.0, h) * w + along(30.0, w)) * 4;
+    let [c, m, y, k] = [0, 1, 2, 3].map(|i| f32::from(pixels[at + i]) / 255.0);
+    let shown = Color::cmyk(c, m, y, k).to_rgb();
+    let want = Color::lab(50.0, 0.0, 0.0).to_rgb();
+    assert!((0..3).all(|i| (shown[i] - want[i]).abs() < 0.1), "{shown:?}, not {want:?}");
 }
 
 /// Fields sampled differently are each written where they are drawn: different gradients, and one
@@ -3327,10 +4453,16 @@ fn clipping_groups_clip_and_hidden_or_template_art_is_left_out() {
     let blue = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
     *t.children_mut().unwrap() = vec![Arc::new(blue)];
     d.layers.push(Arc::new(t));
-    let page = page_of(&d, &opts(&d));
-    let clip = page.find("W\n").unwrap();
-    assert!(page[..clip].contains("q\n") && page[clip..].contains("1 0 0 rg"), "{page}");
-    assert!(!page.contains("0 0 1 rg"), "hidden and template art: {page}");
+    // The clipping path below the art it clips, and above it.
+    let mut above = d.clone();
+    above.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+    assert_eq!(above.layers[0].children().unwrap()[0].clipping_path_index(), Some(1));
+    for d in [d, above] {
+        let page = page_of(&d, &opts(&d));
+        let clip = page.find("W\n").unwrap();
+        assert!(page[..clip].contains("q\n") && page[clip..].contains("1 0 0 rg"), "{page}");
+        assert!(!page.contains("0 0 1 rg"), "hidden and template art: {page}");
+    }
 }
 
 #[test]
@@ -3381,7 +4513,8 @@ fn an_instance_whose_brush_art_reaches_the_region_is_written() {
 fn a_path_whose_brush_art_reaches_the_region_is_written() {
     // A line from (-5, 40) to (-5, 60) with a 1 pt red stroke painted by a 20 pt round nib lies
     // left of the artboard, and the nib paints 10 pt either side of it, onto the artboard: alone, in
-    // a group and as a compound path. Without its brush, or 100 pt left of the artboard, where the
+    // a group and as a compound path. A 100 pt nib ("wide path") paints onto the artboard from 40 pt
+    // left of it. Without its brush, or 100 pt left of the artboard, where the
     // nib does not reach it, the line is left out.
     let red = |x: f64, brushed: bool| {
         let mut n = Node::path(
@@ -3394,8 +4527,9 @@ fn a_path_whose_brush_art_reaches_the_region_is_written() {
         }
         n
     };
-    let cases: [(&str, f64, bool, bool); 5] = [
+    let cases: [(&str, f64, bool, bool); 6] = [
         ("path", -5.0, true, true),
+        ("wide path", -40.0, true, true),
         ("group", -5.0, true, true),
         ("compound path", -5.0, true, true),
         ("unbrushed path", -5.0, false, false),
@@ -3407,7 +4541,7 @@ fn a_path_whose_brush_art_reaches_the_region_is_written() {
         let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
             panic!("the 3 pt. Round brush")
         };
-        c.size = 20.0;
+        c.size = if what == "wide path" { 100.0 } else { 20.0 };
         vectorcraft_brush::store(&mut d, &lib);
         let line = red(x, brushed);
         let mut n = match what {
@@ -3427,6 +4561,49 @@ fn a_path_whose_brush_art_reaches_the_region_is_written() {
         d.insert(Some(layer), usize::MAX, n).unwrap();
         let page = page_of(&d, &opts(&d));
         assert_eq!(page.contains("1 0 0 rg") || page.contains("1 0 0 RG"), written, "{what}: {page}");
+    }
+}
+
+/// Area type right of the artboard whose line starts 50 pt left of its frame, with a 1 pt red stroke
+/// painted by a 40 pt round nib, is written when only the brush art along its letters reaches the
+/// artboard: alone, in a group and as a symbol's art. Without the brush, or with the frame 12 pt
+/// farther right, where the brush art stops short of the artboard, no red is written.
+#[test]
+fn area_type_whose_brush_art_along_hanging_glyphs_reaches_the_region_is_written() {
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+    let mut d = Document::new(200.0, 200.0);
+    let mut lib = vectorcraft_brush::library(&d);
+    let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+        panic!("the 3 pt. Round brush")
+    };
+    c.size = 40.0;
+    vectorcraft_brush::store(&mut d, &lib);
+    let layer = d.layers[0].id;
+    for (left, brushed, written) in [(260.0, true, true), (260.0, false, false), (272.0, true, false)] {
+        for what in ["type", "group", "symbol"] {
+            let mut d = d.clone();
+            let mut t = TextObject::point(Point::ZERO, "Plan A", CharStyle { size: 20.0, ..Default::default() });
+            t.xf = Affine::IDENTITY;
+            t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(left, 10.0, left + 90.0, 60.0)) };
+            t.para.left_indent = -50.0;
+            t.cached_bounds = None;
+            let mut stroke = Appearance::basic(Paint::None, Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 1.0);
+            stroke.stroke_mut().unwrap().brush = brushed.then(|| "3 pt. Round".into());
+            let mut text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+            text.appearance = stroke.into();
+            let n = match what {
+                "group" => Node::group(d.alloc_id(), vec![Arc::new(text)]),
+                "symbol" => {
+                    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Type".into(), art: Arc::new(text) });
+                    Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Type".into(), xf: Affine::IDENTITY })
+                }
+                _ => text,
+            };
+            d.insert(Some(layer), usize::MAX, n).unwrap();
+            let page = page_of(&d, &opts(&d));
+            let red = page.contains("1 0 0 rg") || page.contains("1 0 0 RG");
+            assert_eq!(red, written, "{what} at {left}, brushed={brushed}: {page}");
+        }
     }
 }
 
@@ -3595,6 +4772,118 @@ fn ruby_is_written_with_its_type() {
         page_of(&d, &opts(&d)).lines().filter(|l| l.ends_with(" m")).count()
     };
     assert_eq!(moves(true), moves(false) + reading, "the reading's contours are written");
+}
+
+/// The middle of each underline and strikethrough bar of `t`, in the document.
+pub(crate) fn bar_middles(t: &vectorcraft_doc::TextObject) -> Vec<Point> {
+    use kurbo::Shape;
+    let db = vectorcraft_text::FontDb::global();
+    vectorcraft_text::decorations(&vectorcraft_text::layout(db, t), db, t).iter().map(|(_, bar)| t.xf * bar.bounding_box().center()).collect()
+}
+
+/// Underline and strikethrough bars are written in the paint the canvas draws them in: the
+/// characters' fill, the characters' stroke, and the type object's own fill and stroke.
+#[test]
+fn underline_and_strikethrough_are_written_with_their_type() {
+    use vectorcraft_doc::{CharStyle, FillLayer, StrokeLayer, TextObject};
+    let red = || Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let plain = CharStyle { size: 40.0, fill: Paint::None, ..CharStyle::default() };
+    let cases = [
+        ("characters' fill", CharStyle { fill: red(), ..plain.clone() }, vec![]),
+        ("characters' stroke", CharStyle { stroke: red(), stroke_width: 4.0, ..plain.clone() }, vec![]),
+        ("object's fill", plain.clone(), vec![AppearanceItem::Fill(FillLayer::new(red()))]),
+        ("object's stroke", plain, vec![AppearanceItem::Stroke(StrokeLayer::new(red(), 4.0))]),
+    ];
+    for (case, style, items) in cases {
+        // Wide spaces: the middle of a bar is clear of the letters.
+        let mut t = TextObject::point(Point::new(20.0, 100.0), "I        I", CharStyle { underline: true, strikethrough: true, ..style });
+        t.xf *= Affine::rotate(0.2);
+        let middles = bar_middles(&t);
+        assert_eq!(middles.len(), 2, "an underline and a strikethrough");
+        let red_at = |t: &TextObject, exported: bool| -> Vec<bool> {
+            let mut d = doc_with(|d| {
+                let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t.clone())));
+                n.appearance.items.clone_from(&items);
+                vec![n]
+            });
+            if exported {
+                d = import_with(&export(&d, &opts(&d), None, None).unwrap().bytes, false).unwrap().document;
+            }
+            let img = vectorcraft_testkit::raster::render_region(&d, Rect::new(0.0, 0.0, 200.0, 200.0), 4.0);
+            let is_red =
+                |p: &Point| vectorcraft_testkit::raster::channel_diff(img.pixel((p.x * 4.0) as u32, (p.y * 4.0) as u32), [255, 0, 0, 255]) < 24;
+            middles.iter().map(is_red).collect()
+        };
+        assert_eq!(red_at(&t, false), [true, true], "{case}: the canvas");
+        assert_eq!(red_at(&t, true), [true, true], "{case}: the EPS");
+        t.runs[0].style.underline = false;
+        let canvas = red_at(&t, false);
+        assert_eq!(canvas.iter().filter(|&&on| on).count(), 1, "{case}: the canvas, struck through alone");
+        assert_eq!(red_at(&t, true), canvas, "{case}: the EPS, struck through alone");
+    }
+}
+
+/// Where a strikethrough crosses a letter, a stroke outside the type leaves the fill clear, as on
+/// the canvas: a stroke of the characters and one of the type object itself.
+#[test]
+fn an_outside_stroke_stays_off_where_a_strikethrough_crosses_a_letter() {
+    use vectorcraft_doc::{CharStyle, StrokeAlign, StrokeLayer, TextObject};
+    let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    let fill = CharStyle { size: 120.0, fill: Paint::solid(Color::rgb(1.0, 0.0, 0.0)), strikethrough: true, ..CharStyle::default() };
+    let characters = CharStyle { stroke: blue.clone(), stroke_width: 6.0, stroke_align: StrokeAlign::Outside, ..fill.clone() };
+    let object = StrokeLayer { align: StrokeAlign::Outside, ..StrokeLayer::new(blue, 6.0) };
+    for (case, style, items) in [("characters", characters, vec![]), ("object", fill, vec![AppearanceItem::Stroke(object)])] {
+        // The middle of the bar is in the stem of the letter.
+        let t = TextObject::point(Point::new(60.0, 150.0), "I", style);
+        let middles = bar_middles(&t);
+        assert_eq!(middles.len(), 1, "a strikethrough");
+        let d = doc_with(|d| {
+            let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+            n.appearance.items = items;
+            vec![n]
+        });
+        let back = import_with(&export(&d, &opts(&d), None, None).unwrap().bytes, false).unwrap().document;
+        for (name, d) in [("canvas", &d), ("EPS", &back)] {
+            let img = vectorcraft_testkit::raster::render_region(d, Rect::new(0.0, 0.0, 200.0, 200.0), 4.0);
+            assert!(img.count(|p| p == [0, 0, 255, 255]) > 1000, "{case}, {name}: the stroke shows");
+            let got = img.pixel((middles[0].x * 4.0) as u32, (middles[0].y * 4.0) as u32);
+            assert!(vectorcraft_testkit::raster::channel_diff(got, [255, 0, 0, 255]) < 24, "{case}, {name}: the crossing is filled: {got:?}");
+        }
+    }
+}
+
+/// An underline reaches under trailing spaces, past the type's bounds: a stroke outside the type
+/// leaves its fill clear there too.
+#[test]
+fn an_outside_stroke_reaches_an_underline_under_trailing_spaces() {
+    use kurbo::Shape;
+    use vectorcraft_doc::{CharStyle, StrokeAlign, TextObject};
+    let style = CharStyle {
+        size: 60.0,
+        fill: Paint::solid(Color::rgb(1.0, 0.0, 0.0)),
+        stroke: Paint::solid(Color::rgb(0.0, 0.0, 1.0)),
+        stroke_width: 6.0,
+        stroke_align: StrokeAlign::Outside,
+        underline: true,
+        ..CharStyle::default()
+    };
+    let t = TextObject::point(Point::new(20.0, 100.0), "I        ", style);
+    let db = vectorcraft_text::FontDb::global();
+    let lay = vectorcraft_text::layout(db, &t);
+    let bars = vectorcraft_text::decorations(&lay, db, &t);
+    assert_eq!(bars.len(), 1, "an underline");
+    let bar = t.xf.transform_rect_bbox(bars[0].1.bounding_box());
+    assert!(t.xf.transform_rect_bbox(lay.bounds).x1 + 20.0 < bar.x1, "the underline passes the type's bounds: {bar:?}, {:?}", lay.bounds);
+    let d = doc_with(|d| vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))]);
+    let back = import_with(&export(&d, &opts(&d), None, None).unwrap().bytes, false).unwrap().document;
+    let (inside, below) = (Point::new(bar.x1 - 10.0, bar.center().y), Point::new(bar.x1 - 10.0, bar.y1 + 3.0));
+    for (name, d) in [("canvas", &d), ("EPS", &back)] {
+        let img = vectorcraft_testkit::raster::render_region(d, Rect::new(0.0, 0.0, 200.0, 200.0), 4.0);
+        for (p, want) in [(inside, [255, 0, 0, 255]), (below, [0, 0, 255, 255])] {
+            let got = img.pixel((p.x * 4.0) as u32, (p.y * 4.0) as u32);
+            assert!(vectorcraft_testkit::raster::channel_diff(got, want) < 24, "{name} at {p:?}: {got:?}, want {want:?}");
+        }
+    }
 }
 
 /// Type in 60 runs reads as many of its glyphs and ruby as the same type in one run, in an EPS and
@@ -4004,6 +5293,44 @@ fn eps_clear_contour_stops_skip_an_oversized_fill_outline() {
     }
 }
 
+/// A live effect or a compound shape in a pattern's tile is written as what it draws: as in the
+/// document whose tile holds that art as plain paths.
+#[test]
+fn live_art_in_tiles_is_written_as_it_draws() {
+    for (what, art) in vectorcraft_testkit::fixtures::live_art() {
+        let mut scratch = Document::new(200.0, 200.0);
+        scratch.raise_next_id(10_000);
+        let drawn = vectorcraft_effects::bake_art(&mut scratch, &art).unwrap_or_else(|| panic!("{what} is live"));
+        let live = vectorcraft_testkit::fixtures::tiled(art);
+        let mut plain = live.clone();
+        plain.patterns[0].art = vec![Arc::new(drawn)];
+        assert_eq!(page_of(&live, &opts(&live)), page_of(&plain, &opts(&plain)), "{what}");
+    }
+}
+
+#[test]
+fn eps_contour_retries_with_the_whole_image_when_the_page_image_exceeds_the_budget() {
+    let bounds = Rect::new(100.0, -100.0, 51_300.0, 300.0);
+    let mut d = doc_with(|d| {
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+        let mut g = GradientPaint::new(Gradient::new(GradientKind::Contour, stops));
+        g.contour = Some(ContourGradient { distance: 80.0, ..ContourGradient::default() });
+        vec![path(d, shapes::rectangle(bounds), Paint::Gradient(Box::new(g)), Paint::None, 0.0)]
+    });
+    d.raster_effects_ppi = 72.0;
+    let o = EpsOptions { level: Level::Two, ..opts(&d) };
+    let full_region = EpsOptions { region: bounds, ..o.clone() };
+    let fine = crate::scene::Scene::new(&d, &o).run();
+    let coarse = crate::scene::Scene::new(&d, &full_region).run();
+    assert!(fine.body.contains("/Width 101 /Height 202"));
+    assert!(coarse.body.contains("/Width 1024 /Height 8"));
+    assert!(fine.body.len() > coarse.body.len());
+    let budget = coarse.body.len().midpoint(fine.body.len());
+    let retried = crate::scene::Scene::new(&d, &o).with_max_body(budget).run();
+    assert!(retried.body == coarse.body, "{:?}", retried.warnings);
+    assert_eq!(retried.warnings, coarse.warnings);
+}
+
 #[test]
 fn eps_contour_coverage_budgets_the_cached_image_reference() {
     let build = |count| {
@@ -4030,6 +5357,54 @@ fn eps_contour_coverage_budgets_the_cached_image_reference() {
     assert!(reused.body.matches("VCim").count() > single.body.matches("VCim").count());
     let skipped = crate::scene::Scene::new(&two, &o).with_max_body(single.body.len() + 1).run();
     assert!(skipped.warnings.iter().any(|w| w.contains("uses its first color stop")), "{:?}", skipped.warnings);
+}
+
+/// Three steps between a clipping group with a red member and a blue path. The first is the clipping
+/// group with the path's fill as its own, which covers its red member on the page as on the canvas.
+#[test]
+fn a_step_that_is_a_group_with_a_fill_of_its_own_is_painted() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+    let blue = Color::rgb8(0, 0, 200);
+    let d = doc_with(|d| {
+        let left = Rect::new(10.0, 10.0, 30.0, 30.0);
+        let clip = path(d, shapes::rectangle(left), Paint::None, Paint::None, 0.0);
+        let member = path(d, shapes::rectangle(left), Paint::solid(Color::rgb8(200, 0, 0)), Paint::None, 0.0);
+        let mut window = Node::group(d.alloc_id(), vec![clip.into(), member.into()]);
+        window.set_clips(true);
+        let last = path(d, shapes::rectangle(Rect::new(150.0, 10.0, 170.0, 30.0)), Paint::solid(blue), Paint::None, 0.0);
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
+        vec![Node::new(d.alloc_id(), NodeKind::Blend { children: vec![window.into(), last.into()], spec })]
+    });
+    let out = export(&d, &opts(&d), None, None).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == vectorcraft_effects::GROUP_PAINT_LEFT_OUT), "{:?}", out.warnings);
+    let back = import_with(&out.bytes, false).unwrap().document;
+    let (page, canvas) = (vectorcraft_testkit::raster::render_artboard(&back), vectorcraft_testkit::raster::render_artboard(&d));
+    let of_step = canvas.over_white(55, 20);
+    assert!(of_step[2] > 150 && of_step[0] < 50, "the first step is blue on the canvas: {of_step:?}");
+    vectorcraft_testkit::raster::assert_similar(&canvas, &page, 24.0, 0.003);
+}
+
+/// A CMYK image keeps its inks where the file's colors are CMYK, and has the colors a fill of them
+/// has where they are RGB.
+#[test]
+fn cmyk_images_keep_their_inks_or_the_colors_the_canvas_shows() {
+    let ink = [204, 51, 0, 26];
+    let mut d = png_doc();
+    let inks = vectorcraft_doc::cmyk::Inks::new(4, 2, ink.repeat(8)).unwrap();
+    d.images.insert("pic".into(), ImageBlob::cmyk_tiff(&inks).unwrap());
+    vectorcraft_color::cms::with_active(Arc::new(vectorcraft_color::cms::Cms::default()), || {
+        let samples = |cmyk| {
+            let page = text(&export(&d, &EpsOptions { cmyk, ..opts(&d) }, None, None).unwrap());
+            let mut raw = vec![];
+            std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(image_data(&page).as_slice()), &mut raw).unwrap();
+            raw
+        };
+        assert_eq!(samples(true), ink.repeat(8));
+        let (rgb, fill) = (samples(false), Color::cmyk(0.8, 0.2, 0.0, 26.0 / 255.0).to_rgba8(1.0));
+        assert_eq!(rgb.len(), 3 * 8);
+        assert!(rgb[..3].iter().zip(fill).all(|(a, b)| a.abs_diff(b) <= 2), "{:?}, not {fill:?}", &rgb[..3]);
+    });
 }
 
 /// Type of a hundredth of a point stretched to 84 by 42 looks as the same type set at 14 pt does on
@@ -4068,4 +5443,53 @@ fn tiny_stretched_type_keeps_its_outlined_strokes() {
         assert!(canvas.ink() > 200, "the stroke shows on the canvas");
         vectorcraft_testkit::raster::assert_similar(&canvas, &vectorcraft_testkit::raster::render_artboard(&back), 24.0, 0.003);
     }
+}
+
+/// An "O" set at `size` in `style`, whose lengths are in sizes, and shown at 84 pt.
+fn enlarged_o(size: f64, style: vectorcraft_doc::CharStyle) -> Document {
+    use vectorcraft_doc::{CharStyle, TextObject};
+    doc_with(|d| {
+        let style = CharStyle { size, stroke_width: style.stroke_width * size, ..style };
+        let mut text = TextObject::point(Point::new(40.0, 120.0), "O", style);
+        text.xf *= Affine::scale(84.0 / size);
+        vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)))]
+    })
+}
+
+/// The fill and the plain stroke of type set at a thousandth of a point and enlarged 60,000 times
+/// look as those of the same type set at 14 pt: their numbers keep the page's precision.
+#[test]
+fn tiny_enlarged_type_keeps_its_fill_and_plain_stroke() {
+    use vectorcraft_doc::CharStyle;
+    use vectorcraft_testkit::raster::{assert_similar, render_artboard};
+    let black = || Paint::solid(Color::BLACK);
+    let filled = CharStyle { fill: black(), ..CharStyle::default() };
+    let outlined = CharStyle { fill: Paint::None, stroke: black(), stroke_width: 0.1, ..CharStyle::default() };
+    for style in [filled, outlined] {
+        let tiny = enlarged_o(0.0014, style.clone());
+        let back = import_with(&export(&tiny, &opts(&tiny), None, None).unwrap().bytes, false).unwrap().document;
+        let canvas = render_artboard(&enlarged_o(14.0, style));
+        assert!(canvas.ink() > 200, "the type shows on the canvas");
+        assert_similar(&canvas, &render_artboard(&back), 24.0, 0.003);
+    }
+}
+
+/// The image of a contour gradient in enlarged type has the pixels of the size the type is shown at.
+#[test]
+fn a_contour_image_in_enlarged_type_is_sampled_for_the_page() {
+    let width = |size: f64| {
+        let mut g = GradientPaint::new(Gradient::new(
+            GradientKind::Contour,
+            vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)],
+        ));
+        g.contour = Some(vectorcraft_color::ContourGradient { distance: size / 10.0, ..Default::default() });
+        let mut d = enlarged_o(size, vectorcraft_doc::CharStyle { fill: Paint::Gradient(Box::new(g)), ..Default::default() });
+        d.raster_effects_ppi = 144.0;
+        let page = page_of(&d, &opts(&d));
+        let digits = page.split("/Width ").nth(1).expect("an image").split(' ').next().unwrap().to_string();
+        digits.parse::<u32>().unwrap()
+    };
+    let (tiny, set, large) = (width(0.014), width(14.0), width(84.0));
+    assert!(large > 60, "{large} pixels");
+    assert!(tiny.abs_diff(large) <= 2 && set.abs_diff(large) <= 2, "{tiny} and {set} pixels, {large} at the shown size");
 }

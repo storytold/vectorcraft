@@ -70,8 +70,8 @@ use vectorcraft_doc::{Document, ImageBlob};
 pub use atomic::sync_parent;
 #[cfg(not(target_arch = "wasm32"))]
 pub use atomic::{
-    OverwriteError, keep_permissions, overwrite_cut_short, put_in_place, read_only_location, sync_file, write_atomic, write_atomic_checked,
-    write_atomic_with, write_new_checked, write_new_with,
+    OverwriteError, keep_permissions, name_taken, overwrite_cut_short, put_in_place, read_only_location, sync_file, write_atomic,
+    write_atomic_checked, write_atomic_with, write_new_checked, write_new_with,
 };
 use craft_gzip::Gz;
 pub use craft_vectorcraft_format::base64::{decode as base64_decode, decoded_len as base64_decoded_len, encode as base64_encode};
@@ -304,6 +304,20 @@ struct Body {
     blobs: BTreeMap<String, ImageBlob>,
     /// Images only linked images show (see [`Document::linked_only_images`]).
     linked: std::collections::BTreeSet<String>,
+    limited: Limited,
+}
+
+/// The effect settings, a hidden effect's too, that the version [`save_to`] wrote can't hold: the
+/// file has the nearest value the apps of that version take, so its art looks different there and
+/// when it opens here again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Limited {
+    /// A Pucker & Bloat amount past 100% either way, before version [`LIVE_STAR_SINCE`]
+    /// ([`Document::store_legacy_pucker_bloat`]).
+    pub pucker_bloat: bool,
+    /// A Color Halftone radius outside 4 to 127 pt, before version [`PLACED_SINCE`]
+    /// ([`Document::halftone_radii_to_points`]).
+    pub halftone_radius: bool,
 }
 
 /// `doc` as [`save_to`] writes it with `o`: without editing-mode working copies, with placed
@@ -321,15 +335,21 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     d.guides_to_saved();
     // Older apps don't know placed documents: they get the art the objects show, with its
     // resources. Otherwise resources only exporting adds are never saved. The images and placed
-    // documents in the stored brushes' art count as those in the layers do.
+    // documents in the stored brushes' art, and the designs its graphs name, count as those in the
+    // layers do.
+    if version < PLACED_SINCE {
+        placed_as_groups(&mut d);
+    }
     let linked = with_brush_art(&mut d, |d| {
-        if version < PLACED_SINCE {
-            placed_as_groups(d);
-        } else {
+        if version >= PLACED_SINCE {
             d.drop_placed_resources();
         }
         d.linked_only_images()
     });
+    // A clip's clipping path is saved first, under its art (the art placed documents became too):
+    // versions that take a clip's first member as its clipping path read it there, and a compound
+    // path or type, whose mark isn't saved, is found there again.
+    put_clipping_paths(&mut d, vectorcraft_doc::ClippingPathAt::First);
     // The art placed documents became for older versions is rounded too.
     if let Some(decimals) = o.precision {
         d.round_geometry(decimals.min(MAX_PRECISION));
@@ -342,14 +362,15 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     // Every app that doesn't read version 5 moves an anchor half its Pucker & Bloat amount. (So do
     // VectorCraft 0.25.3 to 0.27.0, which read version 5 with the amounts as they are.) Before the
     // conversions below, which mark the document a still earlier version.
+    let mut limited = Limited::default();
     if version < LIVE_STAR_SINCE {
-        d.store_legacy_pucker_bloat();
+        limited.pucker_bloat = d.store_legacy_pucker_bloat();
     }
     // Apps before version 4 take Color Halftone's Max Radius in points (#3260), and predate
     // 0.21.0, turning Twist the other way. The radii first: their conversion runs only on a
     // document of version 3 or later, and the Twist one then marks it version 1.
     if version < PLACED_SINCE {
-        d.halftone_radii_to_points();
+        limited.halftone_radius = d.halftone_radii_to_points();
         d.store_legacy_twist_angles();
     }
     // Older apps don't know live stars: they get the outline a star draws as a plain path.
@@ -364,18 +385,18 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     } else {
         None
     };
-    Ok(Body { d, v1, blobs, linked })
+    Ok(Body { d, v1, blobs, linked, limited })
 }
 
 /// `f` run on `d` with the art of its stored brushes set on it with the ids it is stored with
 /// ([`StoredArt::mount_as_stored`]); the brushes whose art `f` changed are then written back into
 /// the library, and the art is taken off `d` again. `f` runs on `d` as it is when no stored brush's
-/// art holds an image or a placed document, or when art is set on `d` already.
+/// art holds an image, a placed document or a graph, or when art is set on `d` already.
 pub fn with_brush_art<T>(d: &mut Document, f: impl FnOnce(&mut Document) -> T) -> T {
     if !d.mounted_art.is_empty() {
         return f(d);
     }
-    let art = StoredArt::read(d);
+    let art = StoredArt::read_with_graphs(d);
     if art.is_empty() {
         return f(d);
     }
@@ -385,20 +406,63 @@ pub fn with_brush_art<T>(d: &mut Document, f: impl FnOnce(&mut Document) -> T) -
     out
 }
 
+/// Normalize document clipping order and the override paths in every stored brush. Temporary
+/// brush projections retain native-first order: their non-path clipping marks are not serialized.
+/// Existing mounted art keeps its owners and follows the requested display or wire order.
+pub fn put_clipping_paths(d: &mut Document, at: vectorcraft_doc::ClippingPathAt) {
+    let art = StoredArt::read_all(d);
+    if art.is_empty() {
+        d.put_clipping_paths(at);
+        return;
+    }
+    let mounted = std::mem::take(&mut d.mounted_art);
+    art.mount_as_stored(d);
+    let native_roots = d.mounted_art.len();
+    d.mounted_art.extend(mounted);
+    d.put_clipping_paths_with_native_art(at, native_roots);
+    let mounted = d.mounted_art.split_off(native_roots);
+    art.write_back(d);
+    d.mounted_art = mounted;
+}
+
 /// Every placed document in `d`'s art, the art of its stored brushes included, replaced by a group
 /// of the art it shows, with the resources that art uses, as a save for a version older than
 /// [`PLACED_SINCE`] writes it. The groups and resources are editable copies: they hold the template
-/// sublayers that drawing leaves out ([`Document::with_editable_placed_art`]). Without a placed
-/// document, the resources only exporting adds are dropped ([`Document::drop_placed_resources`]).
+/// sublayers that drawing leaves out ([`Document::with_editable_placed_art`]). The brushes their
+/// strokes draw with join the document's ([`vectorcraft_brush::carry_placed_brushes`]). Without a
+/// placed document, the resources only exporting adds are dropped
+/// ([`Document::drop_placed_resources`]).
 pub fn placed_as_groups(d: &mut Document) {
-    with_brush_art(d, |d| {
-        if d.has_placed() {
-            *d = d.with_editable_placed_art().into_owned();
-            d.placed_as_groups();
-        } else {
+    fn as_groups(d: &mut Document) {
+        *d = d.with_editable_placed_art().into_owned();
+        d.placed_as_groups();
+    }
+    let joined = with_brush_art(d, |d| {
+        if !d.has_placed() {
             d.drop_placed_resources();
+            return false;
         }
+        let joined = match vectorcraft_brush::carry_placed_brushes(d, true) {
+            std::borrow::Cow::Owned(joined) => Some(joined),
+            std::borrow::Cow::Borrowed(_) => None,
+        };
+        let any = joined.is_some();
+        if let Some(joined) = joined {
+            *d = joined;
+        }
+        as_groups(d);
+        any
     });
+    if joined {
+        // The art of the brushes that joined can show placed documents too. The brushes of those
+        // files have joined with them.
+        with_brush_art(d, |d| {
+            if d.has_placed() {
+                as_groups(d);
+            }
+        });
+        d.clear_carried_brushes();
+    }
 }
 
 /// Serialize a document (pretty = human-diffable) in [`version_for`] it. Editing-mode working
@@ -442,11 +506,20 @@ const JSON_CHUNK: usize = 64 << 10;
 /// [`save_with`], written to `w` as it is made: the JSON is serialized straight into it (through
 /// the compressor when compressing) and the images are copied in from the document, so the file
 /// is never held in memory as a whole. Give it a buffered writer. On an error `w` has part of a
-/// file: write to a temporary file ([`write_atomic_with`]).
-pub fn save_to(doc: &Document, o: &SaveOptions, w: impl Write) -> Result<(), FormatError> {
+/// file: write to a temporary file ([`write_atomic_with`]). Returns the settings that the version
+/// written can't hold.
+pub fn save_to(doc: &Document, o: &SaveOptions, w: impl Write) -> Result<Limited, FormatError> {
+    save_to_capped(doc, o, u64::MAX, w)
+}
+
+/// [`save_to`] for a reader that uses [`load_file_capped`] with the same `max`: a compressed save fails
+/// when the document's JSON, or the images and profiles after it, take more than `max` bytes unpacked
+/// (at most [`MAX_JSON`] and [`MAX_BLOBS`]).
+pub fn save_to_capped(doc: &Document, o: &SaveOptions, max: u64, w: impl Write) -> Result<Limited, FormatError> {
+    let (max_json, max_blobs) = (max.min(MAX_JSON), max.min(MAX_BLOBS));
     o.check()?;
     let pretty = o.pretty && !o.compress;
-    let Body { d, v1, blobs, linked } = body(doc, o)?;
+    let Body { d, v1, blobs, linked, limited } = body(doc, o)?;
     let entries = Entries { blobs: &blobs, linked: &linked, include_linked: o.include_linked };
     let mut out_blobs = Tail::new(o.version);
     // Images are only referenced by image objects' `key` (wherever the objects are: layers,
@@ -503,18 +576,19 @@ pub fn save_to(doc: &Document, o: &SaveOptions, w: impl Write) -> Result<(), For
     if o.compress {
         let json = out.written().unwrap_or(0);
         let tail: Vec<u64> = out_blobs.parts().iter().map(|p| p.bytes.len() as u64).collect();
-        if json > MAX_JSON {
-            return Err(FormatError::TooBigToCompress(format!("{} MB of document, at most {} MB", json >> 20, MAX_JSON >> 20)));
+        if json > max_json {
+            return Err(FormatError::TooBigToCompress(format!("{} MB of document, at most {} MB", json >> 20, max_json >> 20)));
         }
         if let Some(big) = tail.iter().find(|&&n| n > MAX_BLOB) {
             return Err(FormatError::TooBigToCompress(format!("an image of {} MB, at most {} MB", big >> 20, MAX_BLOB >> 20)));
         }
-        if out_blobs.len() > MAX_BLOBS {
-            return Err(FormatError::TooBigToCompress(format!("{} MB of images, at most {} MB", out_blobs.len() >> 20, MAX_BLOBS >> 20)));
+        if out_blobs.len() > max_blobs {
+            return Err(FormatError::TooBigToCompress(format!("{} MB of images, at most {} MB", out_blobs.len() >> 20, max_blobs >> 20)));
         }
     }
     out_blobs.write_to_with(&mut out, |out, mime| out.packed(is_packed(mime))).map_err(encode_err)?;
-    out.finish().map_err(encode_err)
+    out.finish().map_err(encode_err)?;
+    Ok(limited)
 }
 
 /// The images a file lists, from the document's blobs.
@@ -716,7 +790,7 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     doc.tidy_graph_designs();
     doc.raster_effects.add_around = doc.raster_effects.add_around.clamp(0.0, vectorcraft_doc::rastersettings::MAX_ADD_AROUND);
     let mut depth_notes = vec![];
-    doc.limit_depth_noting(&mut depth_notes);
+    doc.limit_file_depth_noting(&mut depth_notes);
     if !depth_notes.is_empty() {
         doc.forget_removed_objects();
     }
@@ -724,6 +798,12 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     // the walk recurses; before the canvas check, which takes a layer's first member as its
     // clipping path).
     doc.tidy_ruler_guides();
+    // Untrusted: a clipping mark only on a clip's first member, where the file keeps its clipping
+    // path (versions before marks left marks on paths moved within or out of their clips; after
+    // the depth limit: the walk recurses; before the canvas check, which finds a clip's clipping
+    // path by its mark and drops the clip with it when it lies beyond the canvas).
+    // Reading a stored brush takes such marks off its art.
+    doc.tidy_clipping_marks();
     // Untrusted: nothing beyond the canvas, where no edit may leave anything (after the depth
     // limit: the walk recurses). A file whose artboards all lie there has no page to show (#3575).
     // The canvas is the document's own: an infinite canvas keeps art a standard one removes.
@@ -896,6 +976,11 @@ fn pdf_members(json: &[u8]) -> Result<(Option<bool>, bool), serde_json::Error> {
 /// member, before or after the document, that is an image. Its members are checked as [`Image`]
 /// reads them, borrowed, so the preview's base64 is neither copied nor decoded.
 fn envelope_has_preview(json: &[u8]) -> bool {
+    // A preview key must appear literally or use a Unicode escape. If neither occurs, skip
+    // parsing the envelope again, including walking past the document's JSON.
+    if memchr::memmem::find(json, br#""preview""#).is_none() && memchr::memmem::find(json, br"\u").is_none() {
+        return false;
+    }
     use std::borrow::Cow;
     #[derive(serde::Deserialize)]
     struct ImageShape<'a> {
@@ -1184,6 +1269,35 @@ pub fn pdf_content(bytes: &[u8]) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
+    /// A brush in a file clips by the first member of each clip in its art, whatever marks other
+    /// members carry, and an entry that isn't a brush stays as it is.
+    #[test]
+    fn stale_marks_in_a_files_brush_art_name_no_clipping_path() {
+        use std::sync::Arc;
+        use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
+        use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind};
+        let leaf = |id| {
+            Arc::new(Node::path(NodeId(id), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()))
+        };
+        let mut stale = leaf(4);
+        Arc::make_mut(&mut stale).set_clipping_path(true);
+        let mask = Node::new(NodeId(2), NodeKind::Compound { children: vec![leaf(3)], rule: Default::default() });
+        let art = Node::new(NodeId(1), NodeKind::Group { children: vec![Arc::new(mask), stale], clip: true });
+        let brush = Brush { name: "test".into(), kind: BrushKind::Art(ArtBrush { art, ..Default::default() }) };
+        let mut d = Document::new(100.0, 100.0);
+        d.unknown.insert(vectorcraft_brush::DOC_KEY.into(), serde_json::json!([brush, {"invalid": true}]));
+        // Write raw legacy state. Save-time normalization would already have picked the stale mark.
+        let wire = serde_json::json!({"format": "vectorcraft", "version": VERSION, "document": d});
+        let loaded = load(&serde_json::to_vec(&wire).unwrap()).unwrap();
+        assert_eq!(loaded.unknown[vectorcraft_brush::DOC_KEY][1], serde_json::json!({"invalid": true}), "unrecognized entries survive cleanup");
+        let brushes = vectorcraft_brush::library(&loaded);
+        let art = brushes[0].art()[0];
+        assert_eq!(art.clipping_path().unwrap().id, NodeId(2));
+        assert!(!art.children().unwrap()[1].is_clipping_path());
+        let again = load(&save(&loaded, false)).unwrap();
+        assert_eq!(vectorcraft_brush::library(&again)[0], brushes[0]);
+    }
+
     thread_local! {
         pub(super) static TYPE_VALIDATION_PASSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         pub(super) static TAG_VALIDATION_PASSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -1371,6 +1485,24 @@ mod tests {
     }
 
     #[test]
+    fn native_load_keeps_the_width_of_whole_point_advances_in_range() {
+        use vectorcraft_doc::{CharStyle, MAX_COORD, TextObject};
+
+        for (saved, opened) in [(1.5, 1.5), (0.0, 1.0), (-2.0, 1.0), (1e308, MAX_COORD)] {
+            let mut doc = Document::new(200.0, 200.0);
+            let layer = doc.layers[0].id;
+            let id = doc.alloc_id();
+            let mut text = TextObject::point(craft_geom::Point::new(20.0, 20.0), "abc", CharStyle::default());
+            text.set_whole_widths(false, false);
+            text.whole_width = saved;
+            doc.insert(Some(layer), 0, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+            let loaded = load_with_type_checks(&doc);
+            let NodeKind::Text(text) = &loaded.node(id).unwrap().kind else { panic!("text") };
+            assert_eq!(text.whole_width, opened, "saved as {saved}");
+        }
+    }
+
+    #[test]
     fn native_load_still_normalizes_graph_labels_and_style_definitions_without_text_nodes() {
         use vectorcraft_doc::{CharStyle, GraphSpec, TextStyleDef};
 
@@ -1389,16 +1521,18 @@ mod tests {
         assert_eq!(styles.values.as_ref().unwrap().small_caps, Some(200.0));
 
         let mut char_doc = Document::new(200.0, 200.0);
-        char_doc
-            .char_styles
-            .push(TextStyleDef { name: "C".into(), attrs: serde_json::json!({"akiLeft":5000.0,"small_caps":500.0}).as_object().unwrap().clone() });
+        char_doc.char_styles.push(TextStyleDef::new("C", serde_json::json!({"akiLeft":5000.0,"small_caps":500.0}).as_object().unwrap().clone()));
         let loaded = load_with_type_checks(&char_doc);
         assert_eq!(loaded.char_styles[0].attrs["akiLeft"].as_f64(), Some(vectorcraft_doc::text::MAX_AKI));
         assert_eq!(loaded.char_styles[0].attrs["small_caps"].as_f64(), Some(200.0));
 
         let mut para_doc = Document::new(200.0, 200.0);
-        para_doc.para_styles.push(TextStyleDef { name: "P".into(), attrs: serde_json::json!({"left_indent":1.0e10}).as_object().unwrap().clone() });
+        let mut para = TextStyleDef::new("P", serde_json::json!({"left_indent":1.0e10}).as_object().unwrap().clone());
+        para.char_attrs = serde_json::json!({"akiLeft":5000.0,"small_caps":500.0}).as_object().unwrap().clone();
+        para_doc.para_styles.push(para);
         let loaded = load_with_type_checks(&para_doc);
+        assert_eq!(loaded.para_styles[0].char_attrs["akiLeft"].as_f64(), Some(vectorcraft_doc::text::MAX_AKI));
+        assert_eq!(loaded.para_styles[0].char_attrs["small_caps"].as_f64(), Some(200.0));
         assert_eq!(loaded.para_styles[0].attrs["left_indent"].as_f64(), Some(vectorcraft_doc::MAX_COORD));
     }
 
@@ -1720,6 +1854,8 @@ mod tests {
         let at = |key: &[u8]| moved.windows(key.len()).position(|w| w == key);
         assert!(at(b"\"document\"") < at(b"\"preview\""));
         assert!(load_info(&moved).unwrap().1.has_preview);
+        let escaped = String::from_utf8(moved).unwrap().replacen(r#""preview""#, r#""previ\u0065w""#, 1);
+        assert!(load_info(escaped.as_bytes()).unwrap().1.has_preview);
         // A null preview, or one that isn't an image, is none, as `preview_checked` reads it.
         let with = |preview: &str| format!(r#"{{"format":"vectorcraft","version":{VERSION},"document":{{}},"preview":{preview}}}"#);
         for (preview, image) in [

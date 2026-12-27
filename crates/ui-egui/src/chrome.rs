@@ -21,14 +21,20 @@ use crate::state::{ROTATE_VIEW_ANGLES, zoom_label};
 use crate::{VectorcraftApp, brand, menus};
 
 mod control_bar;
+mod document_bar;
 mod hints;
-mod status_bar;
+pub(crate) mod status_bar;
 mod tabs;
 
 pub use control_bar::{
     AnchorControls, CONTROL_BAR_EDGES, CONTROL_BAR_GROUPS, anchor_buttons, anchor_controls, control_bar, control_bar_placement, read_hidden_groups,
 };
-pub(crate) use control_bar::{control_bar_place, control_version, rank, set_control_bar_place};
+pub(crate) use control_bar::{
+    BarOpener, BarPopovers, close_hidden_bar_popovers, control_bar_place, control_version, note_popover_opener, preference_switch, rank,
+    set_control_bar_place,
+};
+pub use document_bar::{DOCUMENT_BAR_SLOT, document_bar};
+pub(crate) use document_bar::{document_bar_version, document_bar_visible};
 #[cfg(test)]
 use hints::hint_segments;
 pub use hints::{HINT_SLOT, hint_bar, hint_strings};
@@ -39,7 +45,7 @@ use status_bar::{color_profile_name, date_time_label};
 pub(crate) use status_bar::{status_message, status_version};
 #[cfg(test)]
 use tabs::tab_title;
-pub(crate) use tabs::{TabClose, TabCommand, document_window_title, show_document, window_tab};
+pub(crate) use tabs::{TabClose, TabCommand, canvas_bars, document_window_title, show_document, window_tab};
 pub use tabs::{doc_tabs, isolation_bar, step_document};
 
 /// The application bar's height, in points (compact).
@@ -113,10 +119,11 @@ fn leading(ui: &mut Ui, app: &mut VectorcraftApp) {
     // The title bar's Home has no rule after it, as an options bar's `BarHome` does. It is a small control: its square
     // and glyph take the small sizes (`size.control.sm`, `size.icon.glyph_sm`).
     ToggleButton::new(tl!("Home"), Bind::bound(&mut home)).icon(IconSpec::svg(IconId::new("home"))).icon_only().size(ControlSize::Sm).show(ui);
-    // A second click returns to the active document; with no document open the Home screen stays.
+    // A second click returns to the active document, or to the desktop while the Application Frame is off; in a window
+    // with no document open the Home screen stays.
     if home && !before {
         app.run("app.home", json!({})).ok();
-    } else if !home && before && app.session.active().is_some() {
+    } else if !home && before && (app.session.active().is_some() || crate::application_frame::see_through(app)) {
         app.ui.home = None;
     }
     // With the macOS menu bar the menus are at the top of the screen instead. General › Alt Key Selects the Menu Bar
@@ -372,6 +379,54 @@ mod slot_tests {
         }
     }
 
+    /// Each preference of the Selection Options menu, and the Tool Icons style of its button, changes the Control slot's
+    /// version, so the bar is drawn again.
+    #[test]
+    fn the_control_slot_reads_the_selection_options() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.select_tool("selection");
+        let mut panel = Panel::new(app, draw);
+        panel.frame();
+        let version = |panel: &Panel| control_version(&panel.app(), panel.ctx()).expect("the Selection tool's bar has a version");
+        for (key, value) in [
+            ("marqueeSelection", json!("enclosed")),
+            ("objectSelectionByPathOnly", json!(true)),
+            ("typeSelectionByPathOnly", json!(true)),
+            ("selectInsideUnfilledShapes", json!(true)),
+            ("selectBlendsAndEnvelopesByArt", json!(true)),
+            ("doubleClickToIsolate", json!(false)),
+            ("uiToolIcons", json!("current")),
+        ] {
+            let before = version(&panel);
+            assert_eq!(version(&panel), before, "nothing changed before {key}");
+            panel.app().run("prefs.set", json!({"key": key, "value": value})).unwrap();
+            assert_ne!(version(&panel), before, "{key}");
+        }
+    }
+
+    /// The interface language changes the Control slot's version, with a document open and with none, so the bar's
+    /// labels are drawn again.
+    #[test]
+    fn the_control_slot_reads_the_interface_language() {
+        use crate::i18n::{Lang, LangExt as _, in_language};
+
+        let german = Lang::from_code("de").expect("German is bundled");
+        for document in [false, true] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            if document {
+                app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            }
+            app.select_tool("selection");
+            let mut panel = Panel::new(app, draw);
+            panel.frame();
+            let version = |lang| in_language(lang, || control_version(&panel.app(), panel.ctx()).expect("the bar has a version"));
+            let english = version(Lang::EN);
+            assert_eq!(version(Lang::EN), english, "document open: {document}, nothing changed");
+            assert_ne!(version(german), english, "document open: {document}");
+        }
+    }
+
     /// Unchanged shell slots replay, and their actual pixels match fresh callbacks in the same scope.
     #[test]
     fn versioned_shell_slots_preserve_pixels_and_refresh_visible_settings() {
@@ -388,7 +443,7 @@ mod slot_tests {
         }
 
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        vectorcraft_text::FontDb::global().family_list();
+        let _steady = crate::testing::steady_inputs();
         app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
         app.select_tool("circle");
         app.session.set_tool_option("roundSizes", &json!(false));
@@ -495,7 +550,7 @@ mod slot_tests {
 
         fn pictures(versioned: bool) -> Vec<Picture> {
             let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-            vectorcraft_text::FontDb::global().family_list();
+            let _steady = crate::testing::steady_inputs();
             app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
             app.select_tool("circle");
             app.session.set_tool_option("roundSizes", &json!(false));

@@ -24,11 +24,12 @@ use vectorcraft_doc::live::{
 };
 use vectorcraft_doc::{Node, NodeKind};
 
+use super::styles::{StyledMap, styled_contents};
 use super::{EnvelopeContents, MAX_NEST, Writer, Xy, hide};
 use crate::import::{DEFORM_PLUGIN, EnvelopeGridPoint as GridPoint, envelope_outline, envelope_upright, holds_type, warp_number};
 use crate::ps;
 
-pub(in crate::ai_editing) const ENVELOPES: &str = "envelopes whose type is threaded, has text wrap options or is written as its outlines, envelopes holding symbols painted with freeform gradients or gradients along or across strokes, envelopes without contents, envelopes in opacity masks, pattern tiles, art cut to a clipping object or other envelopes' contents, envelopes in a turned or mirrored frame, warps drawn without their style's net, meshes and top objects that the data would open in another shape, envelopes with a Fidelity that isn't a whole number, envelopes that map from a box other than their contents' bounds with or without strokes or keep bounds margins with Distort Appearance off, envelopes after the first 256 envelopes and images with a Warp, and envelopes nested more than 8 deep are written as their art in the editing data for other apps";
+pub(in crate::ai_editing) const ENVELOPES: &str = "envelopes whose type is threaded, has text wrap options or is written as its outlines, envelopes holding symbols painted with freeform gradients or gradients along or across strokes, envelopes without contents, envelopes of objects with geometry or Pathfinder effects or a group's own fills and strokes, envelopes in opacity masks, pattern tiles, art cut to a clipping object or other envelopes' contents, envelopes in a turned or mirrored frame, warps drawn without their style's net, meshes and top objects that the data would open in another shape, envelopes with a Fidelity that isn't a whole number, envelopes that map from a box other than their contents' bounds with or without strokes or keep bounds margins with Distort Appearance off, envelopes after the first 256 envelopes, images with a Warp or a Transform, paths with a Warp and objects of type with a Warp, and envelopes nested more than 8 deep are written as their art in the editing data for other apps";
 
 /// The most rows or columns of an envelope's grid written (Make with Mesh's own limit, and the
 /// reader's).
@@ -43,7 +44,7 @@ const MARGIN_SLACK: f32 = 1e-5;
 /// each on a line of its own, the kind (`AIDeformStyle`) and the grid that shapes it (`rows`, `cols`
 /// and its points with their handles, row by row from the top left, in the document), when it has
 /// one.
-struct Record {
+pub(super) struct Record {
     keys: String,
     style: u8,
     grid: Option<(usize, usize, Vec<GridPoint>)>,
@@ -52,6 +53,19 @@ struct Record {
 /// The `XP` that ends an envelope, after its distorted art.
 pub(super) fn plugin_line() -> String {
     format!("{} 1 0 0 XP", ps::bytes(DEFORM_PLUGIN.as_bytes()))
+}
+
+/// Is `n` an envelope whose contents hold type that is written on its own ([`Writer::text`]): among
+/// them or in a group? Type in a nested envelope or another live object is part of that object's art.
+pub(super) fn of_type(n: &Node) -> bool {
+    fn written(n: &Node) -> bool {
+        match &n.kind {
+            NodeKind::Text(_) => true,
+            NodeKind::Group { children, .. } => children.iter().any(|c| written(c)),
+            _ => false,
+        }
+    }
+    matches!(&n.kind, NodeKind::Envelope { content, .. } if content.iter().any(|c| written(c)))
 }
 
 /// The record of envelope `n` (its parts given), or `None` where the reader would open it in
@@ -350,38 +364,64 @@ impl Writer<'_> {
         }
     }
 
+    /// Can the reader make an envelope's contents of `content`: nothing in it is type, or all of it
+    /// reads back ([`Self::enveloped_type_reads_back`])?
+    fn contents_read_back(&mut self, content: &[Arc<Node>]) -> bool {
+        !content.iter().any(|c| holds_type(c)) || content.iter().all(|c| self.enveloped_type_reads_back(c))
+    }
+
+    /// Is `n` an envelope that the reader opens in the shape it has ([`record`]), with its type as type
+    /// ([`Self::contents_read_back`])?
+    pub(super) fn recorded(&mut self, n: &Node) -> bool {
+        let NodeKind::Envelope { content, kind, fidelity, editing, options, frame } = &n.kind else { return false };
+        self.contents_read_back(content) && record(n, content, kind, *fidelity, *editing, options, **frame).is_some()
+    }
+
     /// Envelope `n`, of transparency `xy`, as a live envelope (see the module's form), outside opacity
     /// masks' art, pattern tiles and art cut to a clipping object. On a large canvas it is written at
     /// the document's reduced size, its saved box size included, which the reader reads at the
     /// declared scale. Type in its contents is written as type, which the reader makes the
     /// envelope's contents again.
-    /// False, writing nothing, where it is written as its art instead: where the reader would open it
-    /// in another shape, or with its type as drawn art (threaded type, type with text wrap options,
-    /// type written as its outlines), or its contents hold a live instance of a symbol painted with
-    /// gradients it draws as their average color, or some of it is left out for the object limit
-    /// ([`Self::take_objects`]).
+    /// False, writing nothing, where it is written as its art instead ([`Self::envelope_record`],
+    /// [`Self::write_envelope`]).
     pub(super) fn envelope(&mut self, n: &Node, xy: Xy) -> bool {
-        let NodeKind::Envelope { content, kind, fidelity, editing, options, frame } = &n.kind else { return false };
-        if self.hidden > 0 || self.clip.is_some() || self.nest >= MAX_NEST || self.checks_left == 0 {
-            return false;
+        let Some(record) = self.envelope_record(n) else { return false };
+        self.write_envelope(&record, n, xy)
+    }
+
+    /// What envelope `n` is written live with, or `None` where it is written as its art: in opacity
+    /// masks' art, pattern tiles and art cut to a clipping object (not on the `%_` lines of a group
+    /// with an art style, [`Writer::at_group`]), and where the reader would open it
+    /// in another shape, or with its type as drawn art (threaded type, type with text wrap options).
+    pub(super) fn envelope_record(&mut self, n: &Node) -> Option<Record> {
+        let NodeKind::Envelope { content, kind, fidelity, editing, options, frame } = &n.kind else { return None };
+        if (self.hidden > 0 && !self.at_group()) || self.clip.is_some() || self.nest >= MAX_NEST || self.checks_left == 0 {
+            return None;
         }
-        if content.iter().any(|c| holds_type(c)) && !content.iter().all(|c| self.enveloped_type_reads_back(c)) {
-            return false;
+        if !self.contents_read_back(content) {
+            return None;
         }
-        let Some(record) = record(n, content, kind, *fidelity, *editing, options, **frame) else { return false };
-        // These definitions outlive a failed envelope write. Write them before taking the marks
-        // for the envelope's temporary art so each rollback can restore its own text and warnings.
-        for child in content {
-            vectorcraft_doc::swatches::walk_with_masks(child, &mut |node| {
-                if let NodeKind::SymbolInstance { symbol, .. } = &node.kind {
-                    self.define_symbol(symbol);
-                }
-            });
-        }
+        record(n, content, kind, *fidelity, *editing, options, **frame)
+    }
+
+    /// Envelope `n` as `record` holds it ([`Self::envelope`]). False, writing nothing, where the art
+    /// written since the record was made took the last of the reader's checks, type in it is written
+    /// as its outlines, its contents hold a live instance of a symbol painted with gradients it draws
+    /// as their average color, or some of it is left out for the object limit
+    /// ([`Self::take_objects`]).
+    pub(super) fn write_envelope(&mut self, record: &Record, n: &Node, xy: Xy) -> bool {
+        let NodeKind::Envelope { content, editing, .. } = &n.kind else { return false };
+        // Its check is taken before the definitions its contents need, whose art may take checks too.
+        let Some(checks) = self.checks_left.checked_sub(1) else { return false };
+        self.checks_left = checks;
+        // These definitions, those that the envelope's own mask asks for included, outlive a failed
+        // envelope write. Write them before taking the marks for the envelope's temporary art so each
+        // rollback can restore its own text and warnings.
+        self.define_asked_symbols(n);
         let start = self.body.len();
         let (state, gs, charges, bound, assets) = (self.state, self.gs, self.charges(), self.bound.len(), self.asset_order.len());
         let (outlined, texts, warnings) = (self.outlined, self.texts.written(), self.warnings.len());
-        let defined = self.defined_symbols.len();
+        let typed = self.typed_definitions;
         self.nest += 1;
         self.hidden += 1;
         let flat = std::mem::replace(&mut self.flat_gradients, true);
@@ -438,27 +478,29 @@ impl Writer<'_> {
         if !opened || outlines || gradient_art || self.left_out_since(charges) {
             let lines = self.body.split_off(start);
             self.give_back(charges, &lines);
+            self.checks_left += 1;
             self.bound.truncate(bound);
             self.assets_back(assets);
-            // A committed definition may still refer to stories written after the mark.
-            if self.defined_symbols.len() == defined {
-                self.texts.take_back(texts);
-            }
+            self.replaced_since(charges);
+            self.texts_back(texts, typed);
             // The warnings of art written as its art again are that art's.
             if !self.left_out_since(charges) {
-                self.warnings.truncate(warnings);
+                self.warnings_back(warnings);
             }
             (self.state, self.gs, self.block_end) = (state, gs, usize::MAX);
             return false;
         }
         self.deform = true;
-        self.checks_left -= 1;
         true
     }
 
     /// An envelope's contents, where type may be written as type ([`Self::text`]): `copied` when
-    /// they are in its dictionary, where the reader reads a copy of each text object.
+    /// they are in its dictionary, where the reader reads a copy of each text object. Outside symbols'
+    /// art and large canvases, type with solid fills and strokes of its own is written with its art
+    /// style ([`styled_contents`]).
     fn contents(&mut self, content: &[Arc<Node>], copied: bool) {
+        let lent = if self.in_symbol || !self.symbols_live { StyledMap::new() } else { styled_contents(content) };
+        let lent = self.lend_styles(lent);
         let previous = self.contents_level;
         let level = (self.hidden, self.nest);
         for c in content {
@@ -466,6 +508,7 @@ impl Writer<'_> {
             self.node(c);
         }
         self.contents_level = previous;
+        self.styles_back(lent);
     }
 
     /// An envelope's grid, when it has one, as a gray gradient mesh (`/Mesh X!` … `/End X!`): its
@@ -483,7 +526,7 @@ impl Writer<'_> {
         // In a symbol's art, corners are written in the space a gradient mesh's are written in there.
         let to_art = if self.in_symbol { self.instance_space } else { self.to_art };
         // Version 1, which version 14 data has, holds no opacity.
-        let (version, look) = if self.v14 { (1, "[0") } else { (2, "[0 1") };
+        let (version, look) = if self.version.holds(15) { (2, "[0 1") } else { (1, "[0") };
         let s = &mut self.body;
         let _ = writeln!(s, "/Mesh X!\n{version} /Version X#\n/Cartesian /Type X#\n[{cols} {rows}] /Size X#\n/Data X#\n/DeviceGray /CS X#");
         let num = |s: &mut String, v: f64| {

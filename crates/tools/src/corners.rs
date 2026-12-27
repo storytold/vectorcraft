@@ -450,6 +450,8 @@ pub struct CornerDrag {
     /// The corner kind the Up and Down arrows picked during the drag, which it sets with the
     /// radius (#2898); None: the corners keep theirs.
     kind: Option<CornerKind>,
+    /// The pressed corner shows no widget since the press resized its path: a drag and the arrows do nothing.
+    click_only: bool,
 }
 
 /// Direct Selection: the drawn anchors of a widget's corner, which a click on the widget selects
@@ -494,8 +496,14 @@ impl CornerDrag {
     /// Start a drag when the press `ev` is on a widget of the selection (Direct Selection:
     /// `any_path`).
     pub fn hit(cx: &ToolContext, ev: &PointerEvent, any_path: bool) -> Option<Self> {
-        let (mut widgets, p) = (CornerWidgets::for_tool(cx, any_path)?, ev.pos);
-        let widget = widgets.hit(p, cx.tol(HIT_REACH_PX))?;
+        let widgets = CornerWidgets::for_tool(cx, any_path)?;
+        let widget = widgets.hit(ev.pos, cx.tol(HIT_REACH_PX))?;
+        Self::on(cx, ev, any_path, widgets, widget)
+    }
+
+    /// The drag of `widgets`' `widget` that the press `ev` starts.
+    fn on(cx: &ToolContext, ev: &PointerEvent, any_path: bool, mut widgets: CornerWidgets, widget: (usize, usize)) -> Option<Self> {
+        let p = ev.pos;
         let (radius, unpicked) = widgets.widget(widget.0, widget.1).map(|w| (w.radius, !w.picked))?;
         let click = any_path
             .then(|| {
@@ -578,7 +586,24 @@ impl CornerDrag {
             click,
             unpicked,
             kind: None,
+            click_only: false,
         })
+    }
+
+    /// The drag of the same corner of the paths as they are `now`, for a press `ev` that also resized them
+    /// ([`crate::Tool::press_shown`]); a click still selects what it was made on. When that corner shows no widget
+    /// now, only the click is left.
+    pub fn on_resized(&self, now: &ToolContext, ev: &PointerEvent, any_path: bool) -> Self {
+        self.resized(now, ev, any_path).unwrap_or_else(|| Self { click_only: true, ..self.clone() })
+    }
+
+    fn resized(&self, now: &ToolContext, ev: &PointerEvent, any_path: bool) -> Option<Self> {
+        let (path, k) = self.widget;
+        let (id, corner) = (self.widgets.paths.get(path)?.id, self.widgets.widget(path, k)?.corner.index);
+        let widgets = CornerWidgets::for_tool(now, any_path)?;
+        let path = widgets.paths.iter().position(|p| p.id == id)?;
+        let k = widgets.paths.get(path)?.widgets.iter().position(|w| w.corner.index == corner)?;
+        Some(Self { click: self.click.clone(), ..Self::on(now, ev, any_path, widgets, (path, k))? })
     }
 
     /// The start radius (as drawn: no larger than fits) plus the pointer's travel along the
@@ -642,10 +667,13 @@ impl CornerDrag {
                 return out;
             }
             self.dragging = true;
-            if !self.began {
-                self.began = true;
-                out.push(Action::Begin("Corner Radius".into()));
-            }
+        }
+        if self.click_only {
+            return out;
+        }
+        if !self.began {
+            self.began = true;
+            out.push(Action::Begin("Corner Radius".into()));
         }
         (self.radius, self.at_limit) = self.radius_at(p);
         self.at = p;
@@ -675,6 +703,9 @@ impl CornerDrag {
     /// next (or previous) kind, round, inverted round and chamfer in turn, starting from the
     /// pressed corner's, and keep it when the drag ends (#2898).
     pub fn step_kind(&mut self, up: bool) -> Vec<Action> {
+        if self.click_only {
+            return vec![];
+        }
         let Some(from) = self.kind.or_else(|| self.widgets.widget(self.widget.0, self.widget.1).map(|w| w.geometry.kind)) else { return vec![] };
         self.kind = Some(if up { from.next() } else { from.previous() });
         let mut out = vec![];
@@ -687,7 +718,9 @@ impl CornerDrag {
     }
 
     pub fn finish(self) -> Vec<Action> {
-        if self.began {
+        if self.click_only && self.dragging {
+            vec![]
+        } else if self.began {
             vec![Action::Commit]
         } else if let Some(w) = self.widgets.widget(self.widget.0, self.widget.1).filter(|_| self.alt) {
             vec![Action::Exec("object.setLiveShape".into(), self.widgets.command("kind", json!(w.geometry.kind.next())))]

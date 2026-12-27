@@ -6,13 +6,22 @@ use super::prefs::{save_at_exit, save_tick};
 use super::single_instance;
 use super::{App, VectorcraftApp, file_access};
 #[cfg(target_os = "macos")]
-use super::{mac_window, open_documents};
+use super::{mac_apple_events, mac_window, open_documents};
 use craft::ui::runtime::env::WindowKey;
 use craft::ui::shell::{WindowDialogs, embed};
+use vectorcraft_text::{FontWait, FontWaitGuard};
+use vectorcraft_ui_egui::application_frame::Phase;
 use vectorcraft_ui_egui::dialogs::safe_mode;
 #[cfg(feature = "wgpu")]
 use vectorcraft_ui_egui::graphics::GraphicsLoss;
 use vectorcraft_ui_egui::hang_beacon::{self, BEACON, FrameTime, Stage};
+
+/// The window's frames don't wait for the installed fonts' first scan: type shows in the fonts
+/// loaded so far and is laid out again when the scan ends
+/// ([`vectorcraft_engine::Session::poll_fonts`]). What writes a document out waits.
+fn show_fonts_as_they_load() -> FontWaitGuard {
+    FontWait::default().not_waiting().enter()
+}
 
 impl eframe::App for App {
     // Each frame runs unconfined: it is the person at the keyboard's. The app confines what the
@@ -20,6 +29,7 @@ impl eframe::App for App {
     // (`VectorcraftApp::with_automation_roots`), which are in force elsewhere in the process.
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let _timed = BEACON.enter_timed(Stage::Logic);
+        let _fonts = show_fonts_as_they_load();
         file_access::unconfined(|| {
             self.logic_frame(ctx, frame);
             embed::logic(ctx, || self.app.close_decision());
@@ -41,6 +51,7 @@ impl eframe::App for App {
             self.last_frame_began = Some(std::time::Instant::now());
         }
         let _timed = BEACON.enter_timed(Stage::Input);
+        let _fonts = show_fonts_as_they_load();
         self.frame_start = Some(std::time::Instant::now());
         // On native Wayland the compositor moves no pointer for the pen: its moves and presses come
         // from the tablet reader, each move's reading into the pen source before it.
@@ -58,6 +69,8 @@ impl eframe::App for App {
         if let Some(window_frame) = self.window_frame.as_mut() {
             window_frame(super::window_frame::main_window_fullscreen(raw));
         }
+        #[cfg(all(target_os = "macos", feature = "wgpu"))]
+        self.mac_frame.raw_input(raw);
         #[cfg(not(windows))]
         self.app.raw_input(ctx, raw);
         #[cfg(windows)]
@@ -93,9 +106,13 @@ impl eframe::App for App {
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let _timed = BEACON.enter_timed(Stage::Interface);
+        let _fonts = show_fonts_as_they_load();
         embed::before_ui(ui.ctx(), frame);
+        #[cfg(all(target_os = "macos", feature = "wgpu"))]
+        self.mac_frame.before_pass(&mut self.app, ui.ctx(), frame);
+        // Without the Application Frame the window has no buttons.
         #[cfg(target_os = "macos")]
-        {
+        if self.app.frame_phase() != Phase::Off {
             let bar = vectorcraft_ui_egui::chrome::APP_BAR_HEIGHT;
             let inset = mac_window::center_buttons(frame, ui.ctx().zoom_factor(), bar);
             self.app.titlebar_inset = inset.unwrap_or(0.0);
@@ -107,6 +124,8 @@ impl eframe::App for App {
         }
         file_access::unconfined(|| {
             self.app.ui(ui);
+            #[cfg(all(target_os = "macos", feature = "wgpu"))]
+            self.mac_frame.after_pass(&self.app, ui.ctx());
             if let Some((dir, previous)) = &self.pending_crash_notice {
                 let notice = vectorcraft_ui_egui::troubleshooting::earlier_session_error_drawn();
                 let drawn = ui.ctx().data_mut(|data| data.remove_temp::<bool>(notice)).unwrap_or(false);
@@ -140,6 +159,14 @@ impl eframe::App for App {
             self.app.ui.last_folders = folders;
         }
         self.end_frame(ui.ctx(), frame);
+    }
+    /// Nothing while the Application Frame is off, so the desktop shows; else eframe's own color.
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        if self.app.frame_phase() == Phase::Framed {
+            egui::Color32::from_rgba_unmultiplied(12, 12, 12, 180).to_normalized_gamma_f32()
+        } else {
+            [0.0; 4]
+        }
     }
     // eframe passes the OpenGL context when its OpenGL renderer is built in (macOS, #11042).
     #[cfg(not(target_os = "macos"))]
@@ -181,6 +208,10 @@ impl App {
         // Plug-ins still loading end before the launch marker does (the macOS exit below skips
         // dropping the app).
         self.app.session.cancel_plugin_loads();
+        // An ArtCraft sign-in nobody confirmed is ended on the server, which takes a request or two.
+        if self.app.finish_artcraft(std::time::Duration::from_secs(3)) {
+            file_access::unconfined(|| save_at_exit(&self.ctx, started_up, &self.app, &self.settings, &mut self.unsaved));
+        }
         end_before_teardown(self.frames);
     }
 }
@@ -273,6 +304,8 @@ impl App {
             }
         }
         self.app.tick(ctx);
+        #[cfg(target_os = "macos")]
+        mac_apple_events::answer();
         // A hidden window runs the control channel's commands here, without a UI pass.
         #[cfg(windows)]
         self.explorer_icons_tick(ctx);

@@ -7,11 +7,12 @@
 
 use std::collections::HashMap;
 
-use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2};
+use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape, Vec2};
 use kurbo::PathEl;
 use vectorcraft_color::{GradientPaint, Paint};
 use vectorcraft_doc::coverage::gradient_has_positive_opacity;
 use vectorcraft_doc::{AppearanceItem, Dash, Document, ImageObject, Node, NodeKind, StrokeLayer, SymbolBoxes, TextKind, TextObject, Unit};
+use vectorcraft_effects::preview::encloses_area;
 use vectorcraft_effects::stroke;
 
 use crate::aci::nearest_aci;
@@ -520,6 +521,14 @@ fn overlaps(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
 }
 
+/// Does a clipping path with this `outline` ([`vectorcraft_effects::clip_outline`]) show the art it
+/// clips, in `region` when one is given? Without an outline that encloses an area it clips to
+/// nothing. Making the outline here reports no stroke lobes, as nothing is written from it.
+fn clip_shows(region: Option<Rect>, outline: impl FnOnce() -> Option<(BezPath, FillRule)>) -> bool {
+    let shows = |path: &BezPath, rule| region.is_none_or(|r| overlaps(path.bounding_box(), r)) && encloses_area(path, rule);
+    stroke::without_lobe_fallback(outline).is_some_and(|(path, rule)| shows(&path, rule))
+}
+
 /// The layer flags art inherits from the layers around it.
 #[derive(Clone, Copy)]
 struct LayerFlags {
@@ -533,6 +542,8 @@ pub(crate) struct Scene<'a> {
     /// The art boxes of `doc`'s symbols, which the walk measures symbol instances by when it
     /// crops to the region ([`SymbolBoxes::quick`]).
     symbols: SymbolBoxes<'a>,
+    /// `symbols` with room for brush art ([`SymbolBoxes::with_brush_art`]).
+    brushed_symbols: SymbolBoxes<'a>,
     o: &'a DxfOptions,
     /// Document space → drawing units (y up, origin at the region's bottom-left).
     to_dxf: Affine,
@@ -557,8 +568,9 @@ pub(crate) struct Scene<'a> {
     style_names: Names,
     images: Vec<ImageDef>,
     files: Vec<DxfImage>,
-    /// Image keys → index into `images` (`None`: left out).
-    by_key: HashMap<String, Option<usize>>,
+    /// Image keys, and whether they show through the CMYK profile they embed → index into `images`
+    /// (`None`: left out).
+    by_key: HashMap<(String, bool), Option<usize>>,
     warnings: Vec<String>,
     /// What was left out because an option asked for it ([`DxfOutput::setting_notes`]).
     setting_notes: Vec<String>,
@@ -589,6 +601,7 @@ impl<'a> Scene<'a> {
         Self {
             doc,
             symbols: doc.symbol_boxes().quick(),
+            brushed_symbols: doc.symbol_boxes().quick().with_brush_art(vectorcraft_brush::instance_reach),
             o,
             to_dxf: Affine::new([k, 0.0, 0.0, -k, -r.x0 * k, r.y1 * k]),
             k,
@@ -711,18 +724,18 @@ impl<'a> Scene<'a> {
         if !force && !n.visible && !layer {
             return;
         }
-        if self.o.crop && !layer {
+        // Whether the visual box of `n` is off the region, so only what paints past it is written.
+        // A layer without a clipping path is not measured, as its members are tested one by one.
+        let mut off = false;
+        if self.o.crop && !matches!(n.kind, NodeKind::Layer { clip: false, .. }) {
             match n.visual_bounds_with(&self.symbols) {
                 Some(b) if !overlaps(b, self.o.region) => {
-                    if self.raster && !self.warned(RASTER_FX) && !self.left_out(n.opacity) {
-                        // Art at 0% opacity counts in the versions that write it.
-                        let (doc, clear_counts, mut left) = (self.doc, self.o.version.true_color(), self.look_left);
-                        let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| self.brushes.art_along(doc, path, st, left);
-                        let draws = vectorcraft_effects::art_draws(doc, n, clear_counts, &mut left, &mut art);
-                        self.look_left = left;
-                        self.cropped += usize::from(draws);
+                    off = true;
+                    // A layer off the region is still a DXF layer.
+                    if !layer && !self.type_reaches_region(n, b) && !self.brush_art_reaches_region(n) {
+                        self.count_cropped(n);
+                        return;
                     }
-                    return;
                 }
                 None if !n.is_container() => return,
                 _ => {}
@@ -733,20 +746,14 @@ impl<'a> Scene<'a> {
         if left_out && !layer {
             return;
         }
-        if !left_out {
-            stroke::note_baked_lobe_fallback(n);
-        }
         let (points, cropped) = (self.points, self.cropped);
         let opacity = self.opacity;
         self.opacity *= n.opacity.clamp(0.0, 1.0);
         let raster = self.raster;
         self.raster = raster || vectorcraft_effects::has_raster_effects(n);
         match &n.kind {
-            NodeKind::Layer { children, printable, clip, .. } => {
-                let outer = (self.layer.clone(), self.flags);
-                self.flags =
-                    LayerFlags { off: self.flags.off || !n.visible, locked: self.flags.locked || n.locked, plot: self.flags.plot && *printable };
-                self.layer = self.add_layer(n);
+            NodeKind::Layer { children, clip, .. } => {
+                let outer = self.open_layer(n);
                 self.children(children, *clip);
                 (self.layer, self.flags) = outer;
             }
@@ -754,30 +761,34 @@ impl<'a> Scene<'a> {
             NodeKind::Group { children, clip } => self.children(children, *clip),
             NodeKind::Path { path, rule, guide, .. } => {
                 if !*guide {
-                    self.shape(n, &path.to_bezpath(), *rule);
+                    self.shape(n, &path.to_bezpath(), *rule, off);
                 }
             }
             NodeKind::Compound { children, rule } => {
                 let mut bp = BezPath::new();
                 for child in children {
                     if let Some(path) = child.path_data() {
-                        stroke::note_baked_lobe_fallback(child);
                         bp.extend(path.to_bezpath());
                     }
                 }
-                self.shape(n, &bp, *rule);
+                self.shape(n, &bp, *rule, off);
             }
             NodeKind::Text(t) => self.text(n, t),
+            // An image paints no brush art, so nothing of it reaches past its frame.
+            NodeKind::Image(_) if off => {}
             NodeKind::Image(im) => match vectorcraft_doc::image_quad::nearest_affine(n) {
                 // DXF clips nothing, so a distorted image is written at the affine placement nearest
                 // its corners, with the warning once it is written.
                 Some(xf) => {
-                    if self.image(&ImageObject { xf, ..self.doc.shown_image(n, im).into_owned() }) {
+                    if self.image(
+                        &ImageObject { xf, ..self.doc.shown_image(n, im).into_owned() },
+                        vectorcraft_render::shows_embedded_profile(self.doc, n),
+                    ) {
                         self.warn(DISTORTED_IMAGES);
                     }
                 }
                 None => {
-                    self.image(&self.doc.shown_image(n, im));
+                    self.image(&self.doc.shown_image(n, im), vectorcraft_render::shows_embedded_profile(self.doc, n));
                 }
             },
             NodeKind::SymbolInstance { symbol, xf } => {
@@ -820,8 +831,7 @@ impl<'a> Scene<'a> {
             | NodeKind::PlacedDocument(_)
             | NodeKind::Intertwine { .. } => {
                 let written = vectorcraft_effects::WrittenArt { masks: false, ..Default::default() };
-                let undistorted = vectorcraft_effects::holds_distorted_repeater(self.doc, n, written);
-                let g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
+                let (g, undistorted) = vectorcraft_effects::expand_finding_undistorted(self.doc, n, written, || self.live_art(n));
                 for c in g.children().into_iter().flatten() {
                     self.node(c, false);
                 }
@@ -834,33 +844,143 @@ impl<'a> Scene<'a> {
         }
         self.opacity = opacity;
         self.raster = raster;
-        if !left_out {
-            self.note_losses(n, self.points > points, self.cropped > cropped);
+        let written = self.points > points;
+        // Off the region, a look loses nothing unless some of its art was written.
+        if !left_out && (!off || written) {
+            stroke::note_baked_lobe_fallback(n);
+            stroke::note_baked_compound_lobe_fallback(n);
+            self.note_losses(n, written, self.cropped > cropped);
+        }
+        if off && !written && self.cropped == cropped {
+            self.count_cropped(n);
         }
     }
 
-    /// A container's children; a clipping container's first child is its clipping path, which
-    /// paints its fills below the others and its strokes over them.
+    /// The art that live object `n` is written as, with the fills and strokes of the groups in it as
+    /// paths ([`vectorcraft_effects::expand_painted`]).
+    fn live_art(&mut self, n: &Node) -> Node {
+        let expand = || vectorcraft_effects::expand_live_deep(Some(self.doc), n);
+        let (art, painted) = vectorcraft_effects::expand_painted(self.doc, expand);
+        if !painted {
+            self.warn(vectorcraft_effects::GROUP_PAINT_LEFT_OUT);
+        }
+        art
+    }
+
+    /// Count `n`, left out off the region, in [`Self::cropped`] when it is inside an object with a
+    /// raster effect and draws something.
+    fn count_cropped(&mut self, n: &Node) {
+        if self.raster && !self.warned(RASTER_FX) && !self.left_out(n.opacity) {
+            // Art at 0% opacity counts in the versions that write it.
+            let (doc, clear_counts, mut left) = (self.doc, self.o.version.true_color(), self.look_left);
+            let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| self.brushes.art_along(doc, path, st, left);
+            let draws = vectorcraft_effects::art_draws(doc, n, clear_counts, &mut left, &mut art);
+            self.look_left = left;
+            self.cropped += usize::from(draws);
+        }
+    }
+
+    /// Can the type in `n`, whose visual box `b` is off the region, paint past that box onto the
+    /// region ([`vectorcraft_effects::type_reach_within`])? The pieces of outlined type are tested
+    /// again one by one. Type written as text entities counts its glyphs alone: a text entity has no
+    /// stroke, and the ruby and the inline graphics in the type are not written.
+    fn type_reaches_region(&self, n: &Node, b: Rect) -> bool {
+        if let NodeKind::Text(t) = &n.kind
+            && !self.outlines_type(t)
+        {
+            let on_region = |glyphs: Rect| overlaps(t.xf.transform_rect_bbox(glyphs), self.o.region);
+            // The layout's box holds the glyphs, so type whose known box is off the region is not
+            // laid out.
+            if t.cached_bounds.is_some_and(|b| !on_region(b)) {
+                return false;
+            }
+            let db = vectorcraft_text::FontDb::global();
+            // One by one: the region can lie between two glyphs.
+            return vectorcraft_text::layout(db, &db.font_heights_resolved(t)).glyph_inks().any(on_region);
+        }
+        let reach = vectorcraft_effects::type_reach_within(&self.symbols, n);
+        reach > 0.0 && overlaps(b.inflate(reach, reach), self.o.region)
+    }
+
+    /// Can the brush art along the strokes in `n` reach the region
+    /// ([`vectorcraft_brush::reach_within`], and `brushed_symbols` for symbol art)? Along glyphs
+    /// outside a type area it reaches that much past the type's own reach. Its pieces are tested
+    /// again one by one. Only [`Preserve::Appearance`] writes brush art.
+    fn brush_art_reaches_region(&self, n: &Node) -> bool {
+        if self.o.preserve != Preserve::Appearance {
+            return false;
+        }
+        let reach = vectorcraft_brush::reach_within(&self.brushed_symbols, n) + vectorcraft_effects::type_reach_within(&self.brushed_symbols, n);
+        n.visual_bounds_with(&self.brushed_symbols).is_some_and(|b| overlaps(b.inflate(reach, reach), self.o.region))
+    }
+
+    /// Is type `t` written as glyph outlines (Preserve Appearance, Outline Text, type on a path)
+    /// rather than text entities?
+    fn outlines_type(&self, t: &TextObject) -> bool {
+        self.o.preserve == Preserve::Appearance || self.o.outline_text || matches!(t.kind, TextKind::OnPath { .. })
+    }
+
+    /// A container's children; a clipping container's clipping path paints its fills below the
+    /// others and its strokes over them. The fills and the clipped art are written only if the
+    /// outline of the clipping path encloses an area, on the region when the drawing is cropped to
+    /// it. Otherwise the container's sublayers are written as empty DXF layers.
     fn children(&mut self, children: &[std::sync::Arc<Node>], clip: bool) {
-        let Some((first, rest)) = children.split_first().filter(|_| clip) else {
+        let Some((clip_path, rest)) = clip.then(|| vectorcraft_doc::split_clipping_path(children)).flatten() else {
             children.iter().for_each(|c| self.node(c, false));
             return;
         };
-        let points = self.points;
-        let paint = first.clip_paint();
+        let paint = clip_path.clip_paint();
         if let Some(background) = &paint.background {
             self.node(background, false);
         }
-        if let Some(f) = &paint.fill {
-            self.node(f, false);
+        if clip_shows(self.o.crop.then_some(self.o.region), || vectorcraft_effects::clip_outline(clip_path)) {
+            if let Some(f) = &paint.fill {
+                self.node(f, false);
+            }
+            let before = self.points;
+            rest.for_each(|c| self.node(c, false));
+            // Clipped art off the region is left out, not written whole.
+            if self.points > before {
+                self.warn(CLIPPING);
+            }
+        } else {
+            self.empty_layers(rest);
         }
-        rest.iter().for_each(|c| self.node(c, false));
         if let Some(s) = &paint.stroke {
             self.node(s, false);
         }
-        if self.points > points {
-            self.warn(CLIPPING);
+    }
+
+    /// The layers among `nodes`, their sublayers and the layers in their groups, as DXF layers
+    /// without their art. As in [`Self::node`], a group that is hidden, left out or off the region
+    /// gives none.
+    fn empty_layers<'n>(&mut self, nodes: impl Iterator<Item = &'n std::sync::Arc<Node>>) {
+        for n in nodes.filter(|n| !n.is_template()) {
+            let (NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip }) = &n.kind else { continue };
+            let layer = n.is_layer();
+            if !layer && (!n.visible || self.left_out(n.opacity) || self.off_region(n)) {
+                continue;
+            }
+            let outer = layer.then(|| self.open_layer(n));
+            let opacity = self.opacity;
+            self.opacity *= n.opacity.clamp(0.0, 1.0);
+            // A layer that clips the others is no DXF layer.
+            match clip.then(|| vectorcraft_doc::split_clipping_path(children)).flatten() {
+                Some((_, rest)) => self.empty_layers(rest),
+                None => self.empty_layers(children.iter()),
+            }
+            self.opacity = opacity;
+            if let Some(outer) = outer {
+                (self.layer, self.flags) = outer;
+            }
         }
+    }
+
+    /// Is everything `n` paints off the region that the drawing is cropped to?
+    fn off_region(&self, n: &Node) -> bool {
+        self.o.crop
+            && n.visual_bounds_with(&self.symbols)
+                .is_some_and(|b| !overlaps(b, self.o.region) && !self.type_reaches_region(n, b) && !self.brush_art_reaches_region(n))
     }
 
     /// Group `n` as a block of its children's entities and an INSERT that places it on the current
@@ -906,6 +1026,16 @@ impl<'a> Scene<'a> {
         }
     }
 
+    /// Make the DXF layer of document layer `n` the current one. Returns the layer that was current,
+    /// with its flags.
+    fn open_layer(&mut self, n: &Node) -> (String, LayerFlags) {
+        let outer = self.flags;
+        let printable = matches!(n.kind, NodeKind::Layer { printable: true, .. });
+        self.flags = LayerFlags { off: outer.off || !n.visible, locked: outer.locked || n.locked, plot: outer.plot && printable };
+        let layer = self.add_layer(n);
+        (std::mem::replace(&mut self.layer, layer), outer)
+    }
+
     /// A DXF layer for document layer `n`, with a name no other layer has.
     fn add_layer(&mut self, n: &Node) -> String {
         let long = self.o.version.r2000();
@@ -930,7 +1060,7 @@ impl<'a> Scene<'a> {
             Paint::Gradient(g) => Some(self.gradient_rgb(g)),
             Paint::Pattern { pattern, .. } => {
                 self.warn("pattern fills are written as one colour");
-                let first = self.doc.pattern(pattern).and_then(|def| def.art.iter().find_map(|a| first_solid(a)));
+                let first = self.doc.pattern(pattern).and_then(|def| def.first_solid());
                 Some(first.map_or([128; 3], |c| rgb_of(&c)))
             }
         }
@@ -1031,21 +1161,28 @@ impl<'a> Scene<'a> {
     }
 
     /// A path's fills and strokes, in paint order. One without a paint draws nothing, not even its
-    /// brush art.
-    fn shape(&mut self, n: &Node, bp: &BezPath, rule: FillRule) {
+    /// brush art. `off`: the path's visual box, which holds all of them but brush art, is off the
+    /// region, so only brush art is written.
+    fn shape(&mut self, n: &Node, bp: &BezPath, rule: FillRule, off: bool) {
         if bp.elements().is_empty() {
             return;
         }
         // An open path that Document Setup leaves unfilled, with no stroke: the drawing keeps it as
-        // plain lines, which stay open.
+        // plain lines, which stay open. Off the region they are left out.
         if n.appearance.keeps_outline() {
-            let style = self.style([0; 3], 1.0, None, None);
-            self.lines(bp, &style, 0.0, None);
+            if !off {
+                let style = self.style([0; 3], 1.0, None, None);
+                self.lines(bp, &style, 0.0, None);
+            }
             return;
         }
         for item in &n.appearance.items {
             match item {
                 i if i.paint().is_none() || self.left_out(i.opacity()) => {}
+                AppearanceItem::Stroke(st) if off && st.visible && st.width > 0.0 && st.width.is_finite() => {
+                    self.brush_stroke(bp, st);
+                }
+                _ if off => {}
                 AppearanceItem::Fill(f) if f.visible => {
                     if let Some(rgb) = self.paint_rgb(&f.paint) {
                         let style = self.style(rgb, f.opacity, None, None);
@@ -1069,20 +1206,10 @@ impl<'a> Scene<'a> {
         st: &StrokeLayer,
         outline: impl FnOnce(&PathData, FillRule, &StrokeLayer) -> PathData,
     ) {
-        let appearance = self.o.preserve == Preserve::Appearance;
-        if appearance
-            && st.brush.is_some()
-            && self.nest < MAX_NEST
-            && let Some(art) = self.brush_art(bp, st)
-        {
-            let opacity = self.opacity;
-            self.opacity *= st.opacity.clamp(0.0, 1.0);
-            self.nest += 1;
-            art.iter().for_each(|piece| self.node(piece, true));
-            self.nest -= 1;
-            self.opacity = opacity;
+        if self.brush_stroke(bp, st) {
             return;
         }
+        let appearance = self.o.preserve == Preserve::Appearance;
         let rgb = match &st.paint {
             // A brush's own art draws under a gradient with only clear stops too: the line that
             // stands for the art is written.
@@ -1132,6 +1259,22 @@ impl<'a> Scene<'a> {
         if stroke::centered_stroke_loses_inner_lobe(&line, &st, width) {
             self.warn(STROKE_TRIMMED_LOBES);
         }
+    }
+
+    /// Write stroke `st` along `bp` as its brush art, piece by piece. `false`: it is not written as
+    /// brush art (no brush the document has, [`Preserve::Editability`], art nested too deep).
+    fn brush_stroke(&mut self, bp: &BezPath, st: &StrokeLayer) -> bool {
+        if self.o.preserve != Preserve::Appearance || st.brush.is_none() || self.nest >= MAX_NEST {
+            return false;
+        }
+        let Some(art) = self.brush_art(bp, st) else { return false };
+        let opacity = self.opacity;
+        self.opacity *= st.opacity.clamp(0.0, 1.0);
+        self.nest += 1;
+        art.iter().for_each(|piece| self.node(piece, true));
+        self.nest -= 1;
+        self.opacity = opacity;
+        true
     }
 
     fn brush_art(&mut self, bp: &BezPath, st: &StrokeLayer) -> Option<Vec<Node>> {
@@ -1458,12 +1601,11 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// Type: glyph outlines (Preserve Appearance, Outline Text, type on a path), else one text
-    /// entity per run of each line, whose height (group 40) is [`CAP_HEIGHT`] times the em size its
-    /// run is drawn at ([`vectorcraft_text::FontDb::font_heights_resolved`]).
+    /// Type: glyph outlines ([`Self::outlines_type`]), else one text entity per run of each line,
+    /// whose height (group 40) is [`CAP_HEIGHT`] times the em size its run is drawn at
+    /// ([`vectorcraft_text::FontDb::font_heights_resolved`]).
     fn text(&mut self, n: &Node, t: &TextObject) {
-        let outline = self.o.preserve == Preserve::Appearance || self.o.outline_text || matches!(t.kind, TextKind::OnPath { .. });
-        if outline {
+        if self.outlines_type(t) {
             if let Some(o) = vectorcraft_effects::outline_text_with_graphics(self.doc, n) {
                 self.node(&o, true);
             }
@@ -1550,8 +1692,8 @@ impl<'a> Scene<'a> {
     }
 
     /// A placed image, linked to its file (written once per image). False when no `IMAGE` entity is
-    /// written.
-    fn image(&mut self, im: &ImageObject) -> bool {
+    /// written. `embedded` as in [`Self::encode_image`].
+    fn image(&mut self, im: &ImageObject, embedded: bool) -> bool {
         if !self.o.version.handles() {
             self.warn(NO_IMAGES);
             return false;
@@ -1560,7 +1702,7 @@ impl<'a> Scene<'a> {
             self.note_setting(IMAGES_OFF);
             return false;
         }
-        let Some(i) = self.image_def(im) else { return false };
+        let Some(i) = self.image_def(im, embedded) else { return false };
         let Some((dw, dh)) = self.images.get(i).map(|d| (f64::from(d.size.0), f64::from(d.size.1))) else { return false };
         let (w, h) = (f64::from(im.width.max(1)), f64::from(im.height.max(1)));
         let map = self.to_dxf * im.xf;
@@ -1604,17 +1746,20 @@ impl<'a> Scene<'a> {
     }
 
     /// The image file for image `im`, encoded once in the chosen format (`None`: left out).
-    fn image_def(&mut self, im: &ImageObject) -> Option<usize> {
-        let key = im.key.as_str();
-        if let Some(i) = self.by_key.get(key) {
+    fn image_def(&mut self, im: &ImageObject, embedded: bool) -> Option<usize> {
+        let key = (im.key.clone(), embedded);
+        if let Some(i) = self.by_key.get(&key) {
             return *i;
         }
-        let made = self.encode_image(im);
+        let made = self.encode_image(im, embedded);
         let i = match made {
             Ok((file, size)) => {
                 let handle = self.handle();
                 self.images.push(ImageDef { name: file.name.clone(), size, handle, reactors: vec![] });
-                self.files.push(file);
+                // Shown through its own profile or the document's, an image can come out the same.
+                if !self.files.iter().any(|f| f.name == file.name) {
+                    self.files.push(file);
+                }
                 Some(self.images.len() - 1)
             }
             Err(e) => {
@@ -1622,22 +1767,32 @@ impl<'a> Scene<'a> {
                 None
             }
         };
-        self.by_key.insert(key.to_string(), i);
+        self.by_key.insert(key, i);
         i
     }
 
-    /// Image `im` as a file in the chosen format, and its size in pixels.
-    fn encode_image(&self, im: &ImageObject) -> Result<(DxfImage, (u32, u32)), String> {
+    /// Image `im` as a file in the chosen format, and its size in pixels. The file holds the colors
+    /// the image shows, in sRGB, and carries no profile; a CMYK image shows through the profile its
+    /// file embeds with `embedded`.
+    fn encode_image(&self, im: &ImageObject, embedded: bool) -> Result<(DxfImage, (u32, u32)), String> {
         use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image as CodecImage, SampleType};
         let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty()).ok_or_else(|| "an image has no pixels and was left out".to_string())?;
         // The pixels it converts to (RGBA, 4 bytes each) are read from its header before decoding.
         let (w, h) = vectorcraft_doc::header_size(&blob.bytes).ok_or_else(|| UNDECODED.to_string())?;
+        let too_large = || "an image is too large for DXF and was left out".to_string();
         if u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS {
-            return Err("an image is too large for DXF and was left out".to_string());
+            return Err(too_large());
         }
-        let decoded = vectorcraft_doc::decode::decode_stored(&blob.bytes, &Default::default()).map_err(|_| UNDECODED.to_string())?;
-        let size = decoded.dimensions();
-        let mut rgba = decoded.to_rgba8();
+        let shown = vectorcraft_render::cmyk_rgba(blob, embedded).map_err(|_| too_large())?;
+        let converted = shown.is_some();
+        let (w, h, mut rgba) = match shown {
+            Some(shown) => shown,
+            None => {
+                let decoded = vectorcraft_doc::decode::decode_stored(&blob.bytes, &Default::default()).map_err(|_| UNDECODED.to_string())?;
+                (decoded.width(), decoded.height(), vectorcraft_doc::source_icc::shown_rgba8(&decoded))
+            }
+        };
+        let size = (w, h);
         let bytes = match self.o.raster {
             RasterFormat::Png => {
                 let img = CodecImage::from_raw(size.0, size.1, ChannelLayout::Rgba, SampleType::U8, rgba)
@@ -1659,7 +1814,10 @@ impl<'a> Scene<'a> {
             }
         }
         .map_err(|e| format!("an image could not be written: {e}"))?;
-        Ok((DxfImage { name: format!("{}.{}", blob.content_key(), self.o.raster.extension()), bytes }, size))
+        // A CMYK image's pixels depend on the profile too, so its file is named after what is
+        // written: drawings with different profiles in one folder don't replace each other's.
+        let name = if converted { format!("cmyk-{}", vectorcraft_doc::links::hash_bytes(&bytes)) } else { blob.content_key() };
+        Ok((DxfImage { name: format!("{name}.{}", self.o.raster.extension()), bytes }, size))
     }
 }
 
@@ -1667,15 +1825,6 @@ impl<'a> Scene<'a> {
 fn rgb_of(c: &vectorcraft_color::Color) -> [u8; 3] {
     let [r, g, b, _] = c.to_rgba8(1.0);
     [r, g, b]
-}
-
-/// The first visible solid fill colour in `n` (pattern art).
-fn first_solid(n: &Node) -> Option<vectorcraft_color::Color> {
-    let own = n.appearance.items.iter().find_map(|i| match i {
-        AppearanceItem::Fill(f) if f.visible => f.paint.color(),
-        _ => None,
-    });
-    own.or_else(|| n.children().into_iter().flatten().find_map(|c| first_solid(c)))
 }
 
 #[cfg(test)]
@@ -1703,6 +1852,24 @@ fn failed_trimmed_stroke_outline_writes_a_line_and_warning() {
         assert!(lines.as_chunks::<2>().0.iter().any(|[code, value]| code.trim() == "0" && *value == entity));
         assert!(out.warnings.iter().any(|w| w == STROKE_TRIMMED_LOBES_FALLBACK));
         assert_eq!(out.warnings.iter().any(|w| w == STROKE_TRIMMED_LOBES), paints_lobes, "{version:?}");
+    }
+}
+
+/// Testing whether a clipping outline reaches the region reports no kept stroke lobes, whether it
+/// does or not.
+#[cfg(test)]
+#[test]
+fn testing_a_clip_against_the_region_reports_no_lobes() {
+    let region = Rect::new(0.0, 0.0, 100.0, 100.0);
+    for (x, reaches) in [(50.0, true), (150.0, false)] {
+        let (reached, reported) = stroke::with_lobe_fallback(|| {
+            clip_shows(Some(region), || {
+                stroke::note_lobe_fallback();
+                Some((Rect::new(x, 10.0, x + 40.0, 40.0).to_path(0.1), FillRule::NonZero))
+            })
+        });
+        assert_eq!(reached, reaches, "x={x}");
+        assert!(!reported, "x={x}");
     }
 }
 

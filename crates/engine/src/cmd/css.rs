@@ -4,11 +4,12 @@
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use vectorcraft_doc::NodeId;
-use vectorcraft_svg::{CssOptions, CssSheet, css_rules};
+use vectorcraft_doc::{Document, NodeId};
+use vectorcraft_svg::{CssOptions, CssSheet, WITHOUT_PICTURE, css_rules_with};
 
 use super::fileio::{
-    Note, check_files_not_lossy_overwrite, default_name, encode_with_notes, isolated, lossy_source, note_texts, write_export_file, write_file,
+    Note, ObjectCrops, OutputCrops, check_files_not_lossy_overwrite, default_name, encode_with_notes, lossy_source, note_texts, write_export_file,
+    write_file,
 };
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, named_ids, switch_or, targets};
 
@@ -29,7 +30,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export CSS",
             [],
             None,
-            "{path?: string, scope?: selection|all (default selection when left out; ids? picks the objects), …options as css.selection, id?: object id (default: the selection), acknowledgeLoss?: bool (write over the file the document was read from although reading it left things out; without it nothing is written)} a path or scope given as anything but a string, null included, is an error, and so is a malformed ids or id with scope all, which does not use them; write the CSS (css.selection, or css.generate for all) to path and, with rasterize, each picture its rules refer to next to it (PNG of what the object draws, with the clips, masks and effects of the groups and layers that hold it, 1 px per point) → {path, bytes, rules: n, images: [path…], warnings}; no path → {data: the CSS, name: <document>.css, rules, images: [{name, dataBase64}], warnings}; warnings are css.selection's and the pictures' as document.export gives them (an image that couldn't be decoded, type in the fallback font or that doesn't fit its frame), each once",
+            "{path?: string, scope?: selection|all (default selection when left out; ids? picks the objects), …options as css.selection, id?: object id (default: the selection), acknowledgeLoss?: bool (write over the file the document was read from although reading it left things out; without it nothing is written)} a path or scope given as anything but a string, null included, is an error, and so is a malformed ids or id with scope all, which does not use them; write the CSS (css.selection, or css.generate for all; with rasterize, an object that holds no art gets no rule, and is an error when nothing else has one; a path without a fill or stroke, also as a clipping path, keeps its rule) to path and, with rasterize, each picture its rules refer to next to it (PNG of what the object draws, with the clips, masks and effects of the groups and layers that hold it, 1 px per point) → {path, bytes, rules: n, images: [path…], warnings}; no path → {data: the CSS, name: <document>.css, rules, images: [{name, dataBase64}], warnings}; warnings are css.selection's and the pictures' as document.export gives them (an image that couldn't be decoded, type in the fallback font or that doesn't fit its frame), each once",
             has_doc,
             export
         ),
@@ -44,11 +45,40 @@ fn options(p: &Value, cmd: &str) -> Result<CssOptions> {
     CssOptions::deserialize(p).map_err(|e| bad(cmd, format!("CSS options: {e}")))
 }
 
-/// The CSS of objects `ids` (back to front) with the options of `p`.
-fn sheet(s: &Session, p: &Value, ids: Vec<NodeId>, cmd: &str) -> Result<CssSheet> {
+/// The CSS of objects `ids` (back to front) with the options of `p`, and with `rasterize` what
+/// measured its pictures, which cuts them out.
+fn sheet(s: &Session, p: &Value, ids: Vec<NodeId>, cmd: &str) -> Result<(CssSheet, Option<OutputCrops>)> {
     let opts = options(p, cmd)?;
     let d = &s.doc()?.doc;
-    Ok(css_rules(d, &d.paint_order(ids), &opts))
+    let ids = d.paint_order(ids);
+    // Only pictures are measured, and only the files they show are opened.
+    let pictures = std::cell::RefCell::new(vec![]);
+    let sheet = css_rules_with(d, &ids, &opts, &|n| {
+        pictures.borrow_mut().push(n.id);
+        None
+    });
+    let pictures = pictures.into_inner();
+    if pictures.is_empty() {
+        return Ok((sheet, None));
+    }
+    let output = OutputCrops::of(d, &pictures);
+    let sheet = output.measure(&pictures, |full| {
+        with_crops(full, |crops| {
+            css_rules_with(d, &ids, &opts, &|n| match output.own(&[n.id]) {
+                Some(own) => own.measure(&[n.id], |full| with_crops(full, |crops| crops.get(n.id, opts.position))),
+                None => crops.get(n.id, opts.position),
+            })
+        })
+    });
+    Ok((sheet, Some(output)))
+}
+
+/// What `measure` finds with the crops of the objects of `doc`.
+fn with_crops<T>(doc: &Document, measure: impl FnOnce(&ObjectCrops) -> T) -> T {
+    let apart = doc.with_read_symbols_apart();
+    let drawn = apart.without_template_sublayers();
+    let drawn = drawn.with_open_fills_hidden();
+    measure(&ObjectCrops::new(&apart, &drawn))
 }
 
 /// Every object of the active document: its layers.
@@ -76,7 +106,7 @@ fn result(sheet: &CssSheet) -> Value {
 
 fn selection(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = targets(s, p)?;
-    Ok(result(&sheet(s, p, ids, "css.selection")?))
+    Ok(result(&sheet(s, p, ids, "css.selection")?.0))
 }
 
 /// Checks the form of the `ids` or `id` that `p` gives a command that exports every object and does
@@ -88,7 +118,7 @@ fn unused_ids(p: &Value) -> Result<()> {
 fn generate(s: &mut Session, p: &Value) -> Result<Value> {
     unused_ids(p)?;
     let ids = everything(s)?;
-    Ok(result(&sheet(s, p, ids, "css.generate")?))
+    Ok(result(&sheet(s, p, ids, "css.generate")?.0))
 }
 
 /// The string `p` gives for `key`, or `None` when `p` leaves it out. Any value given that is not a
@@ -110,8 +140,49 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         }
         other => return Err(bad(C, format!("scope must be selection or all (got {other})"))),
     };
-    let sheet = sheet(s, p, ids, C)?;
+    let (mut sheet, output) = sheet(s, p, ids, C)?;
+    // The picture of each rule that refers to one. An object that holds no art gets no rule, and is an
+    // error when no other object has one. A path that paints nothing has a box, so it keeps its rule, and
+    // so does art that its clips hide.
+    let mut pictures = Vec::new();
+    let mut paints_nothing = None;
+    let mut without_picture = false;
+    let unpictured: Vec<NodeId> = sheet.rules.iter().filter(|r| r.image.is_none() && r.unsupported.is_some()).map(|r| r.id).collect();
+    let boxes = output.as_ref().map(|output| output.with_boxes(&unpictured)).unwrap_or_default();
+    let mut rules = Vec::with_capacity(sheet.rules.len());
+    for r in std::mem::take(&mut sheet.rules) {
+        if let Some(output) = &output {
+            let kept = match &r.image {
+                Some(name) => match output.isolated(&[r.id], name) {
+                    Some((d, _)) => {
+                        pictures.push((name.clone(), encode_with_notes(&d, "png", &json!({}))?));
+                        true
+                    }
+                    None => false,
+                },
+                None if r.unsupported.is_some() => {
+                    let kept = boxes.contains(&r.id);
+                    without_picture |= kept;
+                    kept
+                }
+                None => true,
+            };
+            if !kept {
+                paints_nothing.get_or_insert(r.selector);
+                continue;
+            }
+        }
+        rules.push(r);
+    }
+    sheet.rules = rules;
+    if !without_picture {
+        // It was about objects that have no rule.
+        sheet.warnings.retain(|w| w != WITHOUT_PICTURE);
+    }
     if sheet.rules.is_empty() {
+        if let Some(selector) = paints_nothing {
+            return Err(bad(C, format!("{selector} paints nothing to rasterize")));
+        }
         let why = if sheet.skipped > 0 {
             "the objects are unnamed: name them, or give unnamed: true"
         } else {
@@ -121,14 +192,10 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let css = format!("{}\n", sheet.text());
     let doc = &s.doc()?.doc;
-    // Encode the pictures of rasterized art, and add each of their warnings once. What CSS can't
-    // describe is a loss.
+    // Add each warning of the pictures once. What CSS can't describe is a loss.
     let mut images = Vec::new();
     let mut notes: Vec<Note> = sheet.warnings.iter().cloned().map(Note::loss).collect();
-    for r in &sheet.rules {
-        let Some(name) = &r.image else { continue };
-        let (d, _) = isolated(doc, &[r.id], name).ok_or_else(|| bad(C, format!("{} paints nothing to rasterize", r.selector)))?;
-        let (png, given) = encode_with_notes(&d, "png", &json!({}))?;
+    for (name, (png, given)) in pictures {
         images.push((name, png));
         for n in given {
             if !notes.iter().any(|x| x.text == n.text) {

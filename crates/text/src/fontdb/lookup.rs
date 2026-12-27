@@ -77,14 +77,15 @@ impl FontDb {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let faces = self.catalog().styles(family);
+            let catalog = self.lookup_catalog();
+            let faces = catalog.styles(family);
             let off = |f: &craft::font_catalog::FaceInfo| (f.italic, (f.weight - 400.0).abs());
             let nearest = faces.iter().min_by(|a, b| {
                 let ((ai, aw), (bi, bw)) = (off(a), off(b));
                 ai.cmp(&bi).then(aw.total_cmp(&bw))
             })?;
             nearest.path.as_ref()?;
-            let read = cataloged_face_names(self.catalog(), nearest);
+            let read = cataloged_face_names(catalog, nearest);
             let mut traits =
                 read.iter().filter(|s| s.family.eq_ignore_ascii_case(&nearest.family)).map(|s| s.traits).min_by_key(|t| regular_rank(&t.likeness))?;
             traits.variable = faces.iter().any(|f| f.variable);
@@ -94,7 +95,7 @@ impl FontDb {
 
     /// Is `family` an installed family's own name (any ASCII case)?
     fn is_installed(&self, family: &str) -> bool {
-        self.catalog().family(family).is_some_and(|f| f.eq_ignore_ascii_case(family))
+        self.lookup_catalog().family(family).is_some_and(|f| f.eq_ignore_ascii_case(family))
     }
 
     /// The family's own name and the style for a name given in a document: any of a family's
@@ -105,6 +106,10 @@ impl FontDb {
     pub fn canonical(&self, family: &str, style: &str) -> (String, String) {
         if self.is_loaded(family) || self.is_installed(family) {
             return (family.to_string(), style.to_string());
+        }
+        // An answer without the installed fonts is not kept.
+        if self.answers_without_installed() {
+            return self.canonical_alias(family, style);
         }
         // The lock is held until the answer is kept, and [`FontDb::changed`] waits for it: an
         // answer found from the fonts before a change is cleared by that change.
@@ -129,7 +134,7 @@ impl FontDb {
             self.read_faces().iter().flat_map(|f| Alias::of(&f.family, &f.style, &f.keys)).filter(|(k, _)| *k == key).map(|(_, a)| a).collect();
         // The installed face the name gives: by a family name in its family, by a legacy family
         // name with its legacy style, by a full or PostScript name whatever the style.
-        let installed = self.catalog().resolve(family, style);
+        let installed = self.lookup_catalog().resolve(family, style);
         let ns = norm(style);
         // A family and style split from a PostScript name by an importer that didn't have the font
         // (`Honoka-Mincho` → Honoka, Mincho): once it is installed, the face of that PostScript
@@ -152,7 +157,7 @@ impl FontDb {
         if let Some(a) = found.iter().find(|a| a.style.is_none()) {
             return (a.family.clone(), style.to_string());
         }
-        if let Some(installed_family) = self.catalog().family(family) {
+        if let Some(installed_family) = self.lookup_catalog().family(family) {
             return (installed_family, style.to_string());
         }
         if let Some(a) = found.iter().find(|a| a.paired.as_ref().is_some_and(|p| *p == ns) || a.paired.is_none()) {
@@ -314,7 +319,7 @@ impl FontDb {
         let first = self.find_postscript(name).filter(|f| !self.is_document_face(f.id));
         let mut families: Vec<String> = first.iter().map(|f| f.family.clone()).collect();
         let named = |f: &&FaceInfo| f.postscript_name.as_deref().is_some_and(|p| norm(p) == key);
-        for f in self.catalog().faces().iter().filter(named) {
+        for f in self.lookup_catalog().faces().iter().filter(named) {
             if families.len() < MAX_POSTSCRIPT_FACES && !families.iter().any(|known| known.eq_ignore_ascii_case(&f.family)) {
                 families.push(f.family.clone());
             }
@@ -343,7 +348,7 @@ impl FontDb {
     /// The cataloged face of PostScript name `name`: an installed face before a bundled face of another family with the
     /// same name, as the installed faces alone answered before the bundled ones were cataloged.
     fn cataloged_postscript(&self, name: &str) -> Option<FaceInfo> {
-        let catalog = self.catalog();
+        let catalog = self.lookup_catalog();
         let face = catalog.by_postscript_name(name)?;
         if face.source != Source::Bundled {
             return Some(face);
@@ -366,7 +371,7 @@ impl FontDb {
     fn read_cataloged(&self, family: &str) -> (bool, bool) {
         let unread = std::cell::Cell::new(false);
         let unread_ref = &unread;
-        let catalog = self.catalog();
+        let catalog = self.lookup_catalog();
         let faces = catalog.styles(family);
         let files = faces_by_file(faces.iter().flat_map(|f| catalog.versions(f)));
         // Each file's size and time are read before its bytes, so a file written meanwhile is seen
@@ -502,6 +507,10 @@ impl FontDb {
     fn load_family_files(&self, family: &str) {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            // The family's files are not known yet: a later lookup loads them.
+            if self.answers_without_installed() {
+                return;
+            }
             let key = family.to_ascii_lowercase();
             // The guard goes before the files load: a file written again meanwhile clears the set.
             let first = self.version_scanned.write().unwrap_or_else(|e| e.into_inner()).insert(key);
@@ -517,7 +526,7 @@ impl FontDb {
     #[cfg(not(target_arch = "wasm32"))]
     fn is_cataloged(&self, family: &str, style: &str) -> bool {
         let ns = norm(style);
-        self.catalog().styles(family).iter().any(|f| norm(&f.style) == ns)
+        self.lookup_catalog().styles(family).iter().any(|f| norm(&f.style) == ns)
     }
 
     /// Does an installed face of `family` whose style name isn't loaded rank nearer `style` than
@@ -536,7 +545,7 @@ impl FontDb {
     #[cfg(not(target_arch = "wasm32"))]
     fn nearer_unloaded(&self, family: &str, style: &str, stand_in: &FontFace) -> bool {
         let asked = StyleAsked::new(style);
-        let catalog = self.catalog();
+        let catalog = self.lookup_catalog();
         let rank = |f: &FaceInfo| asked.rank(f.width, f.weight, f.italic, &f.style);
         // Among the installed faces whose style isn't loaded: one whose style is loaded is left to
         // the loaded face, as Find Font leaves it ([`FontDb::closest_style`]).
@@ -601,7 +610,10 @@ impl FontDb {
         let face = self.face_version(&st.font_family, &st.font_style, st.font_version.as_deref());
         // Where type takes its face, a face a host's index lists is asked for (RFC-0034), also
         // when the database has no face to draw it in meanwhile.
-        self.request_host_face(&st.font_family, &st.font_style, face.as_deref());
+        // An installed font may have the face once the scan ends: the layout after it asks.
+        if !self.answers_without_installed() {
+            self.request_host_face(&st.font_family, &st.font_style, face.as_deref());
+        }
         Some(self.instance(&face?, &st.font_axes))
     }
 
@@ -782,6 +794,33 @@ impl FontDb {
         self.loaded_fallback(c, exclude, weight, italic)
     }
 
+    /// The glyph of the first of `characters` that a fallback face covers with a glyph that `draws`,
+    /// and that face, nearest `weight` and `italic` in its family. Every character is looked for in
+    /// the loaded faces before (native) an installed one is loaded.
+    pub(crate) fn drawable_fallback(
+        &self,
+        characters: &[char],
+        exclude: u32,
+        weight: f32,
+        italic: bool,
+        draws: &dyn Fn(&FontFace, u32) -> bool,
+    ) -> Option<(Arc<FontFace>, u32)> {
+        let loaded = |c: char| {
+            let face = self.loaded_fallback_matching(c, exclude, weight, italic, &|f| draws(f, f.glyph_for(c)))?;
+            let gid = face.glyph_for(c);
+            Some((face, gid))
+        };
+        let found = characters.iter().find_map(|&c| loaded(c));
+        #[cfg(not(target_arch = "wasm32"))]
+        let found = found.or_else(|| {
+            characters.iter().find_map(|&c| {
+                self.system_fallback_matching(c, &|f| draws(f, f.glyph_for(c)));
+                loaded(c)
+            })
+        });
+        found
+    }
+
     /// A face that covers `c`, for text drawn outside the canvas (the app's own UI): the loaded
     /// fonts first, then (native) an installed one, loaded on demand. Characters no font covers
     /// are remembered, so they are looked for once.
@@ -831,11 +870,45 @@ impl FontDb {
             .cloned()
     }
 
+    fn loaded_fallback_matching(
+        &self,
+        c: char,
+        exclude: u32,
+        weight: f32,
+        italic: bool,
+        accepts: &dyn Fn(&FontFace) -> bool,
+    ) -> Option<Arc<FontFace>> {
+        let faces = self.read_faces().clone();
+        // Each family once, whatever the case of its name.
+        let mut seen = std::collections::HashSet::new();
+        let covering = faces.iter().filter(|f| f.id != exclude && f.covers(c)).map(|f| f.family.as_str());
+        let mut families: Vec<&str> = covering.filter(|fam| seen.insert(fam.to_ascii_lowercase())).collect();
+        // Stable: the fallback family first, the others in load order.
+        families.sort_by_key(|fam| !fam.eq_ignore_ascii_case(FALLBACK_FAMILY));
+        families.into_iter().find_map(|fam| {
+            faces
+                .iter()
+                .filter(|f| f.id != exclude && f.family.eq_ignore_ascii_case(fam) && f.covers(c))
+                .filter(|f| accepts(f))
+                .min_by(|a, b| style_distance(a, weight, italic).total_cmp(&style_distance(b, weight, italic)))
+                .cloned()
+        })
+    }
+
     /// Load a system font covering `c` (preferred fallback families first, then any cataloged
     /// file under 40 MB). Returns true if one was loaded. Misses are remembered.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn system_fallback(&self, c: char) -> bool {
-        if c.is_control() || c.is_whitespace() {
+        self.system_fallback_matching(c, &|_| true)
+    }
+
+    /// [`Self::system_fallback`] for a face that covers `c` and that `accepts` takes. A miss is
+    /// remembered for `c` alone: every font file searched that covers `c` is loaded then, so a
+    /// later search for any face covering `c` finds none that isn't.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn system_fallback_matching(&self, c: char, accepts: &dyn Fn(&FontFace) -> bool) -> bool {
+        // Without the installed fonts, nothing is found and no miss is remembered.
+        if c.is_control() || c.is_whitespace() || self.answers_without_installed() {
             return false;
         }
         {
@@ -845,7 +918,10 @@ impl FontDb {
             }
         }
         let scans = self.sys.lock().unwrap_or_else(|e| e.into_inner()).scans;
-        let covered = |db: &FontDb| db.read_faces().iter().any(|f| f.covers(c));
+        let covered = |db: &FontDb| {
+            let faces = db.read_faces().clone();
+            faces.iter().any(|f| f.covers(c) && accepts(f))
+        };
         for fam in SYSTEM_FALLBACKS {
             if !self.is_loaded(fam) && self.load_cataloged(fam) && covered(self) {
                 return true;
@@ -860,7 +936,7 @@ impl FontDb {
         }
         /// The longest file searched.
         const MAX_SEARCHED: u64 = 40 << 20;
-        let catalog = self.catalog();
+        let catalog = self.lookup_catalog();
         // The files of the listed faces, each with all its faces: a suitcase font is read by them.
         let listed: std::collections::HashSet<_> = catalog.faces().iter().filter_map(|f| f.path.clone()).collect();
         let faces = catalog.faces_with_versions().into_iter().filter(|f| f.path.as_ref().is_some_and(|p| listed.contains(p)));
@@ -978,6 +1054,12 @@ impl FontDb {
     /// Invalid fonts and the live-face cap return `None`; document keys are never identities.
     pub fn keep_file_font(&self, blob: &vectorcraft_doc::ImageBlob) -> Option<Arc<FontFace>> {
         self.keep_file_font_up_to(blob, super::MAX_FILE_FACES)
+    }
+
+    /// Whether `n` more file font faces fit under the live-face cap at the time of the check.
+    pub fn has_room_for_file_fonts(&self, n: usize) -> bool {
+        let live = self.read_file_faces().by_id.values().filter(|face| face.strong_count() != 0).count();
+        n <= super::MAX_FILE_FACES.saturating_sub(live)
     }
 
     fn keep_file_font_up_to(&self, blob: &vectorcraft_doc::ImageBlob, limit: usize) -> Option<Arc<FontFace>> {

@@ -1,5 +1,6 @@
 //! Line breaking and glyph placement for point, area and on-path type.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -15,12 +16,12 @@ use vectorcraft_doc::{
 use crate::GlyphBend;
 use crate::composer::{Breakpoint, Params, compose};
 use crate::fontdb::{FontDb, FontFace};
-use crate::hyphen::points_for;
+use crate::hyphen::{Language, has_polytonic_letter, points_for};
 use crate::justify::{Flex, LineFit, apply_desired, fit_line, is_word_space};
 use crate::kashida;
 use crate::shape::{
-    Punct, SGlyph, Tcy, cap_x_heights, is_cjk, mark_word_ends, no_line_end, no_line_start, punct, run_face, shape_range, shape_runs, soft_line_start,
-    style_metrics, upright_spacing_scale,
+    Punct, SGlyph, Tcy, cap_x_heights, find_hyphen, is_cjk, mark_word_ends, no_line_end, no_line_start, punct, run_face, shape_range, shape_runs,
+    soft_line_start, style_metrics, upright_spacing_scale,
 };
 use crate::{FirstBaseline, InlineGlyph, LayoutOptions, LineInfo, ListMarker, OtFeatures, PositionedGlyph, TextLayout, VerticalAlign};
 
@@ -44,6 +45,7 @@ use breaking::{break_line, candidates};
 pub(crate) use driver::layout_with_ruby_work_limit;
 pub use driver::{
     decorations, drawn, fit_first_line, fit_lines, fit_source_lines, in_file_fonts, layout, layout_and_ink, layout_for_proof, layout_with, scaled,
+    take_source_composer,
 };
 #[cfg(test)]
 pub(crate) use driver::{fit_passes, layout_faces_per_call, line_pitch};
@@ -125,11 +127,20 @@ fn takes_cell(g: &SGlyph) -> bool {
     g.adv > 0.0 || g.face.advance(g.gid) > 0.0
 }
 
+/// The stroke color that glyph art in the text's colors takes in type of style `st`: its stroke's,
+/// when it has one in a solid color.
+fn stroke_color(st: &CharStyle) -> Option<vectorcraft_doc::color::Color> {
+    match &st.stroke {
+        vectorcraft_doc::color::Paint::Solid { color, .. } if st.has_stroke() => Some(*color),
+        _ => None,
+    }
+}
+
 /// The hyphen drawn after glyph `g` at a break inside a word ([`crate::shape::hyphen_glyph`]). After
 /// an upright character in vertical type that stands it upright too, it has a cell of its own.
 fn hyphen_glyph(g: &SGlyph) -> SGlyph {
     let mut h = crate::shape::hyphen_glyph(g);
-    if h.upright && stands_upright(&h) {
+    if h.gid != 0 && h.upright && stands_upright(&h) {
         let (cell, across) = (upright_cell(&h), h.adv);
         h.dx = (cell - across) * 0.5;
         h.adv = cell;
@@ -185,6 +196,9 @@ fn keep_lone_ligature_carets(glyphs: &mut [PositionedGlyph]) {
     }
 }
 
+/// The face that draws a hyphen, with its glyph there.
+type HyphenGlyph = (Arc<FontFace>, u32);
+
 struct Ctx<'a> {
     on_path: bool,
     db: &'a FontDb,
@@ -198,16 +212,18 @@ struct Ctx<'a> {
     inlines: Vec<Option<&'a InlineArt>>,
     /// The face of each run (parallel to `runs`), looked up once ([`run_face`]).
     faces: Vec<std::cell::OnceCell<Option<Arc<FontFace>>>>,
+    /// The resolved hyphen face and glyph for each source face ID, in type with or without a
+    /// stroke color ([`Self::find_hyphens`]).
+    hyphens: HashMap<(u32, bool), Option<HyphenGlyph>>,
     default: CharStyle,
     opts: &'a LayoutOptions,
     /// Vertical type: lines are laid out as horizontal lines in line space, upright glyphs turned
     /// a quarter turn back (see [`stands_upright`]); [`TextLayout::line_xf`] then stands the lines
     /// up as columns.
     vertical: bool,
-    /// Character panel menu › System Layout. On: positive advances are whole points.
-    system_layout: bool,
-    /// Character panel menu › Fractional Widths. Off, positive advances are whole points.
-    fractional_widths: bool,
+    /// System Layout on or Fractional Widths off (Character panel menu): what positive advances are
+    /// multiples of ([`TextObject::whole_widths`]).
+    whole_widths: Option<f64>,
     /// Vertical type: the upright glyph [`Self::emit`] placed last, as (its byte, the index the
     /// next glyph of its cluster would take, the turn it got, the line-space x that next glyph is
     /// set after), so that a combining mark shaped into the same cluster turns with it.
@@ -273,6 +289,41 @@ impl Ctx<'_> {
         out
     }
 
+    /// Set the Greek glyphs `v` of paragraph `r` to break at the polytonic patterns when the paragraph
+    /// is in polytonic spelling: `elsewhere` (a part of it in another frame of a thread) or in its
+    /// Greek text here. A paragraph without Greek is only looked through for it.
+    fn mark_polytonic(&self, r: &Range<usize>, elsewhere: bool, v: &mut [SGlyph]) {
+        if v.iter().any(|g| g.hyphen_language.is_greek()) && (elsewhere || self.has_polytonic_greek(r)) {
+            for g in v.iter_mut().filter(|g| g.hyphen_language.is_greek()) {
+                g.hyphen_language = Language::PolytonicGreek;
+            }
+        }
+    }
+
+    /// Whether the Greek runs of paragraph `r` hold a letter that only polytonic spelling has.
+    /// Neighboring runs are read as one text: a letter and its marks can be in two of them.
+    fn has_polytonic_greek(&self, r: &Range<usize>) -> bool {
+        let polytonic = |stretch: &Range<usize>| self.text.get(stretch.clone()).is_some_and(has_polytonic_letter);
+        let first = self.runs.partition_point(|(rr, _)| rr.end <= r.start);
+        let mut stretch = r.start..r.start;
+        for (rr, st) in self.runs.iter().skip(first).take_while(|(rr, _)| rr.start < r.end) {
+            #[cfg(test)]
+            count_paragraph_run();
+            if !Language::from_tag(st.language.as_deref()).is_greek() {
+                continue;
+            }
+            let (a, b) = (rr.start.max(r.start), rr.end.min(r.end));
+            if stretch.end != a {
+                if polytonic(&stretch) {
+                    return true;
+                }
+                stretch.start = a;
+            }
+            stretch.end = b;
+        }
+        polytonic(&stretch)
+    }
+
     /// Shape paragraph `r` (its bidi resolution `bidi`, its attributes `para`). A Standard composer
     /// sets a complex script glyph by glyph ([`OtFeatures::unshaped_complex`]).
     fn shape_para(&self, r: Range<usize>, bidi: Option<&BidiInfo<'_>>, para: &ParaStyle) -> Vec<SGlyph> {
@@ -285,12 +336,25 @@ impl Ctx<'_> {
         v
     }
 
+    /// Set [`SGlyph::hyphen`] and [`SGlyph::hyphen_stroked`] on soft hyphens and, with `hyphenate`,
+    /// all non-inline glyphs. Resolve the drawable hyphen for each source face once per layout.
+    fn find_hyphens(&mut self, hyphenate: bool, sg: &mut [SGlyph]) {
+        let db = self.db;
+        for g in sg.iter_mut().filter(|g| g.inline.is_none() && (hyphenate || g.is_soft_hyphen())) {
+            // The hyphen is drawn in the style after `g`'s cluster ([`crate::shape::hyphen_glyph`]).
+            let stroked = stroke_color(self.style_at(g.byte + g.len)).is_some();
+            let found = self.hyphens.entry((g.face.id(), stroked)).or_insert_with(|| find_hyphen(db, &g.face, stroked));
+            g.hyphen = found.clone();
+            g.hyphen_stroked = stroked;
+        }
+    }
+
     /// Set shaped glyphs `v` as the type sets them: in vertical type, tate-chu-yoko (by the size
     /// and Tate-chu-yoko of each glyph's `style`) and the cells of upright glyphs; with System
     /// Layout on or Fractional Widths off, whole-point advances.
     fn finish_shaping<'s>(&self, v: &mut [SGlyph], style: impl Fn(&SGlyph) -> &'s CharStyle) {
         if self.vertical {
-            tate_chu_yoko(v, self.system_layout || !self.fractional_widths, |g| {
+            tate_chu_yoko(v, self.whole_widths, |g| {
                 let st = style(g);
                 // Type on a path sets warichu characters as they are, its digits included.
                 let warichu = st.warichu && !self.on_path;
@@ -350,12 +414,12 @@ impl Ctx<'_> {
         // tate-chu-yoko and the upright cells have set the glyphs' lengths along it. Type on a path
         // sets them as they are.
         if !self.on_path {
-            warichu::warichu(v, self.text, (self.vertical, self.system_layout || !self.fractional_widths), |g| warichu::WariStyle::of(style(g)));
+            warichu::warichu(v, self.text, (self.vertical, self.whole_widths), |g| warichu::WariStyle::of(style(g)));
         }
         // System Layout or Fractional Widths off: whole-point advances, after tate-chu-yoko and the
         // upright cell have set the widths the line breaker will use. A zero advance stays zero.
-        if self.system_layout || !self.fractional_widths {
-            whole_character_widths(v);
+        if let Some(unit) = self.whole_widths {
+            whole_character_widths(v, unit);
         }
     }
 
@@ -467,15 +531,10 @@ impl Ctx<'_> {
 
     /// Select color art with the run's proof foreground, then fall back to bitmap glyphs.
     fn glyph_colour(&self, g: &SGlyph) -> Option<crate::colr::ColourContent> {
-        let colour_of = |p: &vectorcraft_doc::color::Paint| match p {
-            vectorcraft_doc::color::Paint::Solid { color, .. } => Some(*color),
-            _ => None,
-        };
         let st = self.style_at(g.byte);
         let foreground = crate::colr::Foreground::from_paint(&st.fill, self.opts.color_glyph_ink_links);
-        let stroke = colour_of(&st.stroke).filter(|_| st.has_stroke());
         self.db
-            .glyph_colour(&g.face, g.gid, foreground, stroke)
+            .glyph_colour(&g.face, g.gid, foreground, stroke_color(st))
             .or_else(|| self.db.glyph_image(&g.face, g.gid).map(crate::colr::ColourContent::Image))
     }
 
@@ -857,6 +916,8 @@ mod emit_kashida_mark_last {
             upright: false,
             cursive: true,
             hyphen_language: crate::hyphen::Language::English,
+            hyphen: None,
+            hyphen_stroked: false,
         }) else {
             eprintln!("SKIPPED: emit_kashida_mark_last; face has no tatweel");
             return;
@@ -876,11 +937,11 @@ mod emit_kashida_mark_last {
             set_runs: Vec::new(),
             inlines: vec![None, None],
             faces: vec![std::cell::OnceCell::new(), std::cell::OnceCell::new()],
+            hyphens: HashMap::new(),
             default: letter.clone(),
             opts: &opts,
             vertical: false,
-            system_layout: false,
-            fractional_widths: true,
+            whole_widths: None,
             upright_cluster: None,
             tcy_block: None,
             out: TextLayout::default(),
@@ -928,6 +989,8 @@ mod emit_kashida_mark_last {
             upright: false,
             cursive: true,
             hyphen_language: crate::hyphen::Language::English,
+            hyphen: None,
+            hyphen_stroked: false,
         };
         assert_ne!(g.run, 0, "precondition: absorbing glyph has mark run ≠ cluster-start run");
         assert_eq!(cx.style_at(g.byte).fill, letter.fill, "precondition: cluster start is letter paint");
@@ -951,11 +1014,11 @@ mod emit_kashida_mark_last {
             set_runs: Vec::new(),
             inlines: vec![None, None],
             faces: vec![std::cell::OnceCell::new(), std::cell::OnceCell::new()],
+            hyphens: HashMap::new(),
             default: letter.clone(),
             opts: &opts,
             vertical: false,
-            system_layout: false,
-            fractional_widths: true,
+            whole_widths: None,
             upright_cluster: None,
             tcy_block: None,
             out: TextLayout::default(),

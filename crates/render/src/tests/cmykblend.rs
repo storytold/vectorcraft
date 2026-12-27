@@ -364,6 +364,51 @@ fn sketch_filters_are_independent_of_visible_separations() {
     }
 }
 
+/// Separations Preview gives a filter listed after a copying Transform effect the copies in their
+/// own colors, also when the copies carry crop marks: Stamp prints a dark violet square (12..22
+/// across, 24..34 down) and its copy 20 pt to the right black on the Black plate, though violet
+/// holds no black ink.
+#[test]
+fn sketch_filters_on_copies_with_crop_marks_are_independent_of_visible_separations() {
+    use vectorcraft_color::cms::ProofSetup;
+
+    let opts = RenderOptions {
+        background: None,
+        artboards: false,
+        proof: Some(ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() }),
+        ..Default::default()
+    };
+    let violet = Color::cmyk(1.0, 1.0, 0.0, 0.0);
+    let marks = ("cropMarks", serde_json::json!({}));
+    let copies = ("distort.transform", serde_json::json!({"moveH": 20, "copies": 1}));
+    let stamp = ("sketch.stamp", serde_json::json!({}));
+    for on_path in [false, true] {
+        let draw = |effects: &[_]| {
+            let mut d = filtered(ColorMode::Cmyk, &[(Rect::new(12.0, 24.0, 22.0, 34.0), violet)], effects);
+            if on_path {
+                let layer = d.layers[0].id;
+                let group = Arc::make_mut(&mut d.children_mut(Some(layer)).unwrap()[0]);
+                let effects = std::mem::take(&mut group.appearance.effects);
+                Arc::make_mut(&mut group.children_mut().unwrap()[0]).appearance.effects = effects;
+            }
+            Renderer::new().render(&d, 60, 60, Affine::IDENTITY, &opts)
+        };
+        // The mark above the square's left side (15 pt down and up) lies on the edge of two pixels.
+        let marked = |img: &Rendered| (11..=12).any(|x| img.pixel(x, 8)[3] > 0);
+        let plain = draw(&[copies.clone(), stamp.clone()]);
+        assert!(!marked(&plain), "on a path: {on_path}: no marks without Crop Marks");
+        for effects in [vec![marks.clone(), copies.clone(), stamp.clone()], vec![marks.clone(), copies.clone(), marks.clone(), stamp.clone()]] {
+            let img = draw(&effects);
+            assert!(marked(&img), "on a path: {on_path}, {effects:?}: the square has its marks");
+            for x in [17, 37] {
+                let (got, want) = (img.pixel(x, 29), plain.pixel(x, 29));
+                assert!(want[3] == 255 && want[0] < 128, "on a path: {on_path}: the copies without marks print black at {x}: {want:?}");
+                assert!(near(got, want, 2), "on a path: {on_path}, {effects:?} at {x}: {got:?}, expected {want:?}");
+            }
+        }
+    }
+}
+
 /// Separations Preview shows a Darkness shadow of filtered art on the visible plates: the shadow
 /// of black art holds no cyan, and the shadow of a group darkens the art a member's filter reads.
 #[test]
@@ -838,10 +883,19 @@ fn transparent_bitmap_preserves_white_character_overprints_in_source_colors() {
 #[test]
 fn darkness_shadow_uses_the_finished_transparent_bitmap_coverage() {
     let options = RenderOptions { background: None, artboards: false, ..Default::default() };
-    for (source, alpha) in [(Color::rgb(0.75, 0.75, 0.75), 0), (Color::rgb(0.25, 0.25, 0.25), 255)] {
+    let (light, dark) = (Color::rgb(0.75, 0.75, 0.75), Color::rgb(0.25, 0.25, 0.25));
+    // Also with a Transform effect between the two that moves the finished Bitmap by 5 pt.
+    for (source, alpha, moved) in [(light, 0, false), (dark, 255, false), (light, 0, true), (dark, 255, true)] {
         let mut document = Document::new_with_mode(100.0, 50.0, ColorMode::Rgb);
         let mut art = rect(&mut document, Rect::new(10.0, 10.0, 30.0, 30.0), source);
         art.appearance.effects.push(transparent_bitmap());
+        if moved {
+            art.appearance.effects.push(vectorcraft_doc::Effect {
+                id: "distort.transform".into(),
+                visible: true,
+                params: serde_json::json!({"moveH": 5}),
+            });
+        }
         art.appearance.effects.push(vectorcraft_doc::Effect {
             id: "stylize.dropShadow".into(),
             visible: true,
@@ -849,8 +903,31 @@ fn darkness_shadow_uses_the_finished_transparent_bitmap_coverage() {
         });
         add(&mut document, art);
         let raster = Renderer::new().render(&document, 100, 50, Affine::IDENTITY, &options);
-        assert_eq!(raster.pixel(20, 20)[3], alpha, "Bitmap coverage for {source:?}");
-        assert_eq!(raster.pixel(60, 20)[3], alpha, "Darkness must use the finished Bitmap alpha for {source:?}");
+        assert_eq!(raster.pixel(20, 20)[3], alpha, "Bitmap coverage for {source:?}, moved: {moved}");
+        assert_eq!(raster.pixel(60, 20)[3], alpha, "Darkness must use the finished Bitmap alpha for {source:?}, moved: {moved}");
+    }
+}
+
+/// A midpoint moved between two amounts of black draws as a stop of half the black there does.
+#[test]
+fn a_moved_midpoint_between_blacks_draws_black_ink_alone() {
+    let k = |k| Color::cmyk(0.0, 0.0, 0.0, k);
+    let draw = |kind, dither, stops: Vec<GradientStop>| {
+        let mut d = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+        let mut g = Gradient::new(kind, stops);
+        g.dither = dither;
+        let mut n = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), Color::WHITE);
+        n.appearance = vectorcraft_doc::Shared::new(Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(g))), Paint::None, 0.0));
+        add(&mut d, n);
+        Renderer::new().render_region(&d, d.artboards[0].rect, 1.0, true).pixels
+    };
+    for (kind, dither) in [(GradientKind::Linear, false), (GradientKind::Linear, true), (GradientKind::Diamond, false)] {
+        for (a, b) in [(k(0.0), k(1.0)), (Color::gray(0.0), Color::gray(1.0))] {
+            let ends = |midpoint| [GradientStop { midpoint, ..GradientStop::new(0.0, a) }, GradientStop::new(1.0, b)];
+            let [first, last] = ends(0.5);
+            let want = draw(kind, dither, vec![first, GradientStop::new(0.25, k(0.5)), last]);
+            assert!(draw(kind, dither, ends(0.25).to_vec()) == want, "{kind:?}, dither {dither}, {a:?} to {b:?}");
+        }
     }
 }
 

@@ -1,11 +1,13 @@
-//! The document resources of the script object model: swatches, color groups, spots, symbols and
-//! symbol instances, graphic styles and brushes, as the help pages
+//! The document resources of the script object model: swatches, color groups, spots, patterns,
+//! symbols and symbol instances, graphic styles and brushes, as the help pages
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/Swatches/>,
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/Swatch/>,
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/SwatchGroups/>,
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/SwatchGroup/>,
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/Spots/>,
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/Spot/>,
+//! <https://ai-scripting.docsforadobe.dev/jsobjref/Patterns/>,
+//! <https://ai-scripting.docsforadobe.dev/jsobjref/Pattern/>,
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/Symbols/>,
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/Symbol/>,
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/SymbolItems/>,
@@ -27,11 +29,17 @@
 //! - `swatches` lists the swatches in the Swatches panel's order: None, Registration, the other
 //!   ungrouped swatches, then each color group's. `spots` lists Registration and the spot colors in
 //!   the same order, and `gradients` the gradient swatches (the `gradients` module).
-//!   `swatchGroups` lists the color groups only.
+//!   `swatchGroups` lists the color groups only. The `patterns` module gives the rules of `patterns`
+//!   and of a `PatternColor`.
 //! - `swatches.add()` saves the current fill (a color, gradient or pattern) as a swatch, or black
 //!   when the fill is None; `spots.add()` saves the current fill, in the document's color space
-//!   unless it is Lab, or black when it is not a solid color, as a spot color. `getSelected()` throws
-//!   that it is not available, since the engine does not hold the Swatches panel's selection.
+//!   unless it is Lab, or black when it is not a solid color, as a spot color.
+//! - `swatches.getSelected()` gives the swatches selected in the Swatches panel when the script
+//!   started, those of a selected color group included, in the order `swatches` lists them. A
+//!   selected swatch the script renames is still listed, and one it deletes is not, also after
+//!   `app.undo()` brings it back. The swatch the panel only lights for the current paint is not
+//!   selected. The array is empty with nothing selected, for a document that was not the active one
+//!   when the script started, and in a run without a window.
 //! - None and Registration cannot be renamed, recolored, grouped or removed, and `removeAll()`
 //!   keeps them. The Default Graphic Style cannot be renamed or removed, and
 //!   `graphicStyles.removeAll()` keeps it.
@@ -58,6 +66,8 @@
 //!   error that says it is not available yet, with nothing changed.
 //! - `symbols.add(art)` keeps the art where it is and does not make it an instance.
 //!   `Symbol.remove()` and `symbols.removeAll()` turn the instances into plain art.
+//! - `symbolItems.add(symbol)` puts the instance at the center of the first artboard, also in a
+//!   layer's or group's `symbolItems`, where it goes on top of the layer's or group's contents.
 //! - `applyTo` and `mergeTo` take one page item of the same document that can be edited;
 //!   `Brush.applyTo` takes a path that is not a guide, a clipping path or a path in a compound path
 //!   or compound shape, and runs no command when the path already draws the brush with no brush
@@ -76,7 +86,7 @@ use vectorcraft_js::{Data, HostClass, HostError, HostFunction, HostItem, HostMem
 
 use super::{
     Answer, CROSS_DOCUMENT, Described, Doc, Host, Item, Link, NOT_FOUND, arg, class, colors, command, command_value, current, data_size, doc_of,
-    doc_ref, editable, find_doc, float, given, gradients, handle_of, item_of, item_ref, later, named, num, on_doc, page_items, returns, text,
+    doc_ref, editable, find_doc, float, given, gradients, handle_of, item_of, item_ref, named, num, on_doc, page_items, patterns, returns, text,
     this_doc, typed, typename_of, whole, with_doc,
 };
 use crate::{DocState, Document, NodeId, NodeKind};
@@ -102,6 +112,7 @@ pub(in crate::script) enum Kind {
     Spot,
     Gradient,
     Group,
+    Pattern,
     Symbol,
     Style,
     Brush,
@@ -114,6 +125,7 @@ impl Kind {
             Kind::Spot => "Spot",
             Kind::Gradient => "Gradient",
             Kind::Group => "SwatchGroup",
+            Kind::Pattern => "Pattern",
             Kind::Symbol => "Symbol",
             Kind::Style => "GraphicStyle",
             Kind::Brush => "Brush",
@@ -126,6 +138,7 @@ impl Kind {
             Kind::Spot => "Spots",
             Kind::Gradient => "Gradients",
             Kind::Group => "SwatchGroups",
+            Kind::Pattern => "Patterns",
             Kind::Symbol => "Symbols",
             Kind::Style => "GraphicStyles",
             Kind::Brush => "Brushes",
@@ -137,6 +150,7 @@ impl Kind {
         match self {
             Kind::Swatch | Kind::Spot | Kind::Gradient => &[Kind::Swatch, Kind::Spot, Kind::Gradient],
             Kind::Group => &[Kind::Group],
+            Kind::Pattern => &[Kind::Pattern],
             Kind::Symbol => &[Kind::Symbol],
             Kind::Style => &[Kind::Style],
             Kind::Brush => &[Kind::Brush],
@@ -157,7 +171,7 @@ impl Kind {
     }
 }
 
-const KINDS: [Kind; 7] = [Kind::Swatch, Kind::Spot, Kind::Gradient, Kind::Group, Kind::Symbol, Kind::Style, Kind::Brush];
+const KINDS: [Kind; 8] = [Kind::Swatch, Kind::Spot, Kind::Gradient, Kind::Group, Kind::Pattern, Kind::Symbol, Kind::Style, Kind::Brush];
 
 /// The resources a run's objects name: each slot holds a document's uid, a kind and the
 /// resource's name, or `None` once it was removed.
@@ -348,7 +362,8 @@ fn gradient_paints(d: &Document) -> impl Iterator<Item = (&str, &GradientPaint)>
 
 /// The gradient swatches `old` and `new` both have whose stops the step from `old` to `new`
 /// changed, and how many stops and swatches were compared. The changes that follow the swatch a
-/// stop is linked to do not count: the color of a stop that keeps its link and inks, the new name
+/// stop is linked to do not count: the color of a stop that keeps its link and inks while the
+/// document has a swatch for the link, the new name
 /// in the link when the step renamed that swatch, which keeps its place in the panel's order, and
 /// the end of the link, the color kept, when the step deleted it or made it a swatch that art does
 /// not link to. With `relinked` the end of a link counts too: a merge into a swatch that art does
@@ -376,7 +391,11 @@ fn stops_changed(old: &Document, new: &Document, relinked: bool) -> (Vec<String>
     let ended = |n: &str| before.contains_key(n) && !after.contains_key(n);
     let renamed = |from: &str, to: &str| ended(from) && !before.contains_key(to) && before.get(from) == after.get(to);
     let follows = |a: &GradientStop, b: &GradientStop| match (a.swatch.as_deref(), b.swatch.as_deref()) {
-        (Some(from), Some(to)) => (a.tint, a.plates) == (b.tint, b.plates) && (from == to || renamed(from, to)),
+        // A link to no swatch, before and after, has no color to follow.
+        (Some(from), Some(to)) => {
+            let recolored = a.color == b.color || before.contains_key(from) || after.contains_key(to);
+            recolored && (a.tint, a.plates) == (b.tint, b.plates) && (from == to || renamed(from, to))
+        }
         (Some(from), None) => !relinked && a.color == b.color && ended(from),
         _ => false,
     };
@@ -392,9 +411,9 @@ fn stops_changed(old: &Document, new: &Document, relinked: bool) -> (Vec<String>
     (out, work as u64)
 }
 
-/// The swatches, spots, gradients, color groups, symbols, graphic styles and brushes `old` has and
-/// `new` does not, each with its kind, the gradients whose stops changed ([`stops_changed`]), and
-/// how many names and stops were compared. Only the lists that changed are compared. A swatch that
+/// The swatches, spots, gradients, color groups, patterns, symbols, graphic styles and brushes `old`
+/// has and `new` does not, each with its kind, the gradients whose stops changed ([`stops_changed`]),
+/// and how many names and stops were compared. Only the lists that changed are compared. A swatch that
 /// stops being a spot or a gradient is listed as that alone. `relinked` tells that the step was a
 /// `swatch.merge`, an undo or a redo.
 pub(in crate::script) fn gone(old: &Document, new: &Document, relinked: bool) -> (Vec<(Gone, String)>, u64) {
@@ -403,6 +422,7 @@ pub(in crate::script) fn gone(old: &Document, new: &Document, relinked: bool) ->
             !Shared::ptr_eq(&old.swatches, &new.swatches) || !Shared::ptr_eq(&old.swatch_groups, &new.swatch_groups)
         }
         Kind::Group => !Shared::ptr_eq(&old.swatch_groups, &new.swatch_groups),
+        Kind::Pattern => old.patterns.len() != new.patterns.len() || old.patterns.iter().zip(&new.patterns).any(|(a, b)| a.name != b.name),
         Kind::Symbol => old.symbols.len() != new.symbols.len() || old.symbols.iter().zip(&new.symbols).any(|(a, b)| a.name != b.name),
         Kind::Style => !Shared::ptr_eq(&old.graphic_styles, &new.graphic_styles),
         Kind::Brush => {
@@ -410,8 +430,8 @@ pub(in crate::script) fn gone(old: &Document, new: &Document, relinked: bool) ->
         }
     };
     let mut out = Vec::new();
-    // Telling whether the symbol names changed compares them one by one.
-    let mut work = old.symbols.len().min(new.symbols.len()) as u64;
+    // Telling whether the pattern and symbol names changed compares them one by one.
+    let mut work = (old.patterns.len().min(new.patterns.len()) + old.symbols.len().min(new.symbols.len())) as u64;
     for kind in KINDS.into_iter().filter(|k| changed(*k)) {
         let now: HashSet<String> = names(new, kind).into_iter().collect();
         let was = names(old, kind);
@@ -426,7 +446,7 @@ pub(in crate::script) fn gone(old: &Document, new: &Document, relinked: bool) ->
     (out, work)
 }
 
-/// Whether the run holds any swatch, symbol, style or brush object, so that the steps of a batch
+/// Whether the run holds any swatch, pattern, symbol, style or brush object, so that the steps of a batch
 /// need to note what they remove ([`gone`]).
 pub(in crate::script) fn held(h: &Host) -> bool {
     !h.dom.resources.borrow().index.is_empty()
@@ -518,11 +538,6 @@ fn name_arg(d: &Data, what: &str) -> std::result::Result<String, HostError> {
 // ---- reading the records ----
 
 /// The swatches in panel order, each with its color group.
-fn all_swatches(d: &Document) -> Vec<(&Swatch, Option<&str>)> {
-    swatches_in_order(d).collect()
-}
-
-/// [`all_swatches`], one at a time.
 fn swatches_in_order(d: &Document) -> impl Iterator<Item = (&Swatch, Option<&str>)> {
     let none = d.swatches.iter().take_while(|w| w.paint.is_none()).count();
     let (specials, rest) = d.swatches.split_at(none);
@@ -536,6 +551,14 @@ fn find_swatch<'a>(d: &'a Document, name: &str) -> Option<(&'a Swatch, Option<&'
     swatches_in_order(d).find(|(w, _)| w.name == name)
 }
 
+/// The swatches the collection of `kind` lists, in panel order. Several swatches can have one name
+/// in an opened file, and the name finds the first, so a spot or gradient whose name finds a swatch
+/// of another kind is not listed.
+fn listed_swatches(d: &Document, kind: Kind) -> impl Iterator<Item = &Swatch> {
+    let mut found: HashMap<&str, bool> = HashMap::new();
+    swatches_in_order(d).map(|(w, _)| w).filter(move |w| *found.entry(w.name.as_str()).or_insert_with(|| kind.lists(w)) && kind.lists(w))
+}
+
 /// Whether `spots` lists `w`: a spot color, or Registration.
 fn is_spot(w: &Swatch) -> bool {
     w.spot || w.name == swatch::REGISTRATION
@@ -544,11 +567,10 @@ fn is_spot(w: &Swatch) -> bool {
 /// The names of the resources of `kind` in `d`, in their panel's order.
 fn names(d: &Document, kind: Kind) -> Vec<String> {
     match kind {
-        Kind::Swatch | Kind::Spot | Kind::Gradient => {
-            all_swatches(d).into_iter().filter(|(w, _)| kind.lists(w)).map(|(w, _)| w.name.clone()).collect()
-        }
+        Kind::Swatch | Kind::Spot | Kind::Gradient => listed_swatches(d, kind).map(|w| w.name.clone()).collect(),
         Kind::Group => d.swatch_groups.iter().map(|g| g.name.clone()).collect(),
-        Kind::Symbol => d.symbols.iter().map(|s| s.name.clone()).collect(),
+        Kind::Pattern => d.patterns.iter().map(|p| p.name.clone()).collect(),
+        Kind::Symbol => d.listed_symbols().map(|s| s.name.clone()).collect(),
         Kind::Style => d.graphic_styles.iter().map(|g| g.name.clone()).collect(),
         Kind::Brush => vectorcraft_brush::library(d).into_iter().map(|b| b.name).collect(),
     }
@@ -559,7 +581,8 @@ fn exists(d: &Document, kind: Kind, name: &str) -> bool {
     match kind {
         Kind::Swatch | Kind::Spot | Kind::Gradient => find_swatch(d, name).is_some_and(|(w, _)| kind.lists(w)),
         Kind::Group => d.swatch_groups.iter().any(|g| g.name == name),
-        Kind::Symbol => d.symbols.iter().any(|s| s.name == name),
+        Kind::Pattern => d.pattern(name).is_some(),
+        Kind::Symbol => d.symbols.iter().any(|s| s.name == name) && d.variant_base(name).is_none(),
         Kind::Style => d.graphic_style(name).is_some(),
         Kind::Brush => vectorcraft_brush::find(d, name).is_some(),
     }
@@ -725,9 +748,7 @@ fn coll_key(h: &Host, kind: Kind, a: &[Data]) -> Answer {
 /// The names `removeAll()` deletes from the collection of `kind`.
 fn removable(d: &Document, kind: Kind) -> Vec<String> {
     match kind {
-        Kind::Swatch | Kind::Spot | Kind::Gradient => {
-            all_swatches(d).into_iter().filter(|(w, _)| !w.is_reserved() && kind.lists(w)).map(|(w, _)| w.name.clone()).collect()
-        }
+        Kind::Swatch | Kind::Spot | Kind::Gradient => listed_swatches(d, kind).filter(|w| !w.is_reserved()).map(|w| w.name.clone()).collect(),
         Kind::Style => d.graphic_styles.iter().filter(|g| g.name != crate::doc::DEFAULT_GRAPHIC_STYLE).map(|g| g.name.clone()).collect(),
         _ => names(d, kind),
     }
@@ -740,24 +761,28 @@ fn coll_remove_all(h: &Host, kind: Kind, a: &[Data]) -> Answer {
         let list = removable(&st.doc, kind);
         let members: Vec<String> = match kind {
             Kind::Group => st.doc.swatch_groups.iter().flat_map(|g| g.swatches.iter().map(|w| w.name.clone())).collect(),
+            Kind::Pattern => pattern_swatches(&st.doc, &list),
             _ => Vec::new(),
         };
-        // Picking out the names looks at every swatch for the swatches, spots and gradients, and at
-        // every style for the graphic styles.
+        // Picking out the names looks at every swatch for the swatches, spots, gradients and
+        // patterns, and at every style for the graphic styles.
         let visited = match kind {
             Kind::Swatch | Kind::Spot | Kind::Gradient => swatches_in_order(&st.doc).count(),
+            Kind::Pattern => list.len() + swatches_in_order(&st.doc).count(),
             Kind::Style => st.doc.graphic_styles.len(),
             _ => list.len(),
         };
         (list, members, visited)
     });
-    // The records looked at, and each resource the command deletes, a group's swatches included.
+    // The records looked at, and each resource the command deletes, the swatches of a group or a
+    // pattern included.
     h.charge_call(visited as u64 + 16 * (list.len() + members.len()) as u64)?;
     if list.is_empty() {
         return Ok(Data::Undefined);
     }
     let (id, params) = match kind {
         Kind::Swatch | Kind::Spot | Kind::Gradient | Kind::Group => ("swatch.delete", json!({"names": list, "unlink": true})),
+        Kind::Pattern => ("pattern.delete", json!({"names": list})),
         Kind::Symbol => ("symbol.delete", json!({"names": list})),
         Kind::Style => ("graphicStyle.delete", json!({"names": list})),
         Kind::Brush => return Err(HostError::Error("Brushes.removeAll is not available".into())),
@@ -789,6 +814,22 @@ fn swatches_add(h: &Host, kind: Kind, a: &[Data]) -> Answer {
     let none = h.session.borrow().new_art().fill_paint().is_none();
     let params = if none { json!({"color": colors::param(&Color::BLACK)}) } else { json!({}) };
     create(h, doc, Kind::Swatch, "swatch.new", &params)
+}
+
+/// `swatches.getSelected()`: the document's swatches the Swatches panel has selected
+/// ([`DocState::selected_swatches`]), in the order `swatches` lists them.
+fn swatches_selected(h: &Host, kind: Kind, a: &[Data]) -> Answer {
+    let doc = coll_doc(h, a, kind)?;
+    let (list, visited) = with_doc(h, doc, |_, st| {
+        let mut left: HashSet<&str> = st.selected_swatches.iter().map(String::as_str).collect();
+        if left.is_empty() {
+            return (Vec::new(), 0);
+        }
+        let list: Vec<String> = swatches_in_order(&st.doc).filter(|(w, _)| left.remove(w.name.as_str())).map(|(w, _)| w.name.clone()).collect();
+        (list, swatches_in_order(&st.doc).count())
+    });
+    h.charge_call(visited as u64 + 16 * list.len() as u64)?;
+    list.iter().map(|n| resource_ref(h, doc.uid, kind, n)).collect::<std::result::Result<Vec<_>, _>>().map(Data::Array)
 }
 
 /// `gradients.add()`: a new linear gradient from white to black, as a swatch.
@@ -830,6 +871,21 @@ fn spots_add(h: &Host, kind: Kind, a: &[Data]) -> Answer {
 fn groups_add(h: &Host, kind: Kind, a: &[Data]) -> Answer {
     let doc = coll_doc(h, a, kind)?;
     create(h, doc, Kind::Group, "swatch.newGroup", &json!({}))
+}
+
+/// `patterns.add()`: a new pattern with no art, and its swatch.
+fn patterns_add(h: &Host, kind: Kind, a: &[Data]) -> Answer {
+    let doc = coll_doc(h, a, kind)?;
+    create(h, doc, Kind::Pattern, "pattern.new", &json!({}))
+}
+
+/// The names whose swatch, grouped or not, holds one of the patterns `patterns`. A name finds its
+/// first swatch, so a later one of the name does not count.
+fn pattern_swatches(d: &Document, patterns: &[String]) -> Vec<String> {
+    let patterns: HashSet<&str> = patterns.iter().map(String::as_str).collect();
+    let holds = |w: &Swatch| matches!(&w.paint, Paint::Pattern { pattern, .. } if patterns.contains(pattern.as_str()));
+    let mut seen: HashSet<&str> = HashSet::new();
+    swatches_in_order(d).filter(|(w, _)| seen.insert(w.name.as_str()) && holds(w)).map(|(w, _)| w.name.clone()).collect()
 }
 
 /// The registration point index of a `SymbolRegistrationPoint` value, 4 (the center) when left out.
@@ -916,24 +972,34 @@ fn res_set_name(h: &Host, kind: Kind, a: &[Data]) -> Answer {
             ("swatch.edit", json!({"name": r.name, "newName": new}), "name")
         }
         Kind::Group => ("swatch.renameGroup", json!({"group": r.name, "name": new}), "name"),
+        Kind::Pattern => ("pattern.options", json!({"name": r.name, "newName": new}), "name"),
         Kind::Symbol => ("symbol.options", json!({"name": r.name, "newName": new}), "name"),
         Kind::Style if r.name == crate::doc::DEFAULT_GRAPHIC_STYLE => return Err(reserved(&r.name)),
         Kind::Style => ("graphicStyle.rename", json!({"name": r.name, "to": new}), "name"),
         Kind::Brush => return Err(HostError::Error("Brush.name is read-only".into())),
     };
-    // Swatches, spots and color groups share one set of names.
-    let (taken, what) = with_doc(h, r.doc, |_, st| match kind {
-        Kind::Swatch | Kind::Spot | Kind::Gradient | Kind::Group => {
-            (exists(&st.doc, Kind::Swatch, &new) || exists(&st.doc, Kind::Group, &new), "a swatch or color group")
+    // Swatches, spots and color groups share one set of names, which a pattern renamed with its
+    // swatch takes a name of too.
+    let own_swatch = kind == Kind::Pattern && with_doc(h, r.doc, |_, st| pattern_swatches(&st.doc, std::slice::from_ref(&r.name)).contains(&r.name));
+    let (taken, what) = with_doc(h, r.doc, |_, st| {
+        let swatch_name = || (exists(&st.doc, Kind::Swatch, &new) || exists(&st.doc, Kind::Group, &new), "a swatch or color group");
+        match kind {
+            Kind::Swatch | Kind::Spot | Kind::Gradient | Kind::Group => swatch_name(),
+            Kind::Pattern if own_swatch && !exists(&st.doc, kind, &new) => swatch_name(),
+            Kind::Pattern => (exists(&st.doc, kind, &new), "a Pattern"),
+            _ => (exists(&st.doc, kind, &new), if kind == Kind::Symbol { "a Symbol" } else { "a GraphicStyle" }),
         }
-        _ => (exists(&st.doc, kind, &new), if kind == Kind::Symbol { "a Symbol" } else { "a GraphicStyle" }),
     });
     if taken {
         return Err(HostError::Error(format!("{what} named {new} already exists")));
     }
     let out = run_on(h, r.doc, id, &params)?;
     let to = result_name(&out, key)?;
-    h.dom.resources.borrow_mut().rename(r.doc.uid, kind, &r.name, &to);
+    let mut t = h.dom.resources.borrow_mut();
+    t.rename(r.doc.uid, kind, &r.name, &to);
+    if own_swatch {
+        t.rename(r.doc.uid, Kind::Swatch, &r.name, &to);
+    }
     Ok(Data::Undefined)
 }
 
@@ -951,6 +1017,10 @@ fn res_remove(h: &Host, kind: Kind, a: &[Data]) -> Answer {
         Kind::Group => {
             members = group_members(h, &r);
             ("swatch.delete", json!({"name": r.name, "unlink": true}))
+        }
+        Kind::Pattern => {
+            members = with_doc(h, r.doc, |_, st| pattern_swatches(&st.doc, std::slice::from_ref(&r.name)));
+            ("pattern.delete", json!({"name": r.name}))
         }
         Kind::Symbol => ("symbol.delete", json!({"name": r.name})),
         Kind::Style if r.name == crate::doc::DEFAULT_GRAPHIC_STYLE => return Err(reserved(&r.name)),
@@ -984,8 +1054,14 @@ fn swatch_color(h: &Host, kind: Kind, a: &[Data]) -> Answer {
 }
 
 /// What reading `paint` in the document `doc` gives: a new color object, whose `spot` names the
-/// Spot and whose `gradient` names the Gradient that `paint` is linked to.
+/// Spot, whose `gradient` names the Gradient that `paint` is linked to and whose `pattern` names the
+/// Pattern it draws.
 pub(super) fn paint_color(h: &Host, doc: Doc, paint: &Paint) -> Answer {
+    if let Paint::Pattern { pattern, xf } = paint {
+        let held = with_doc(h, doc, |_, st| exists(&st.doc, Kind::Pattern, pattern));
+        let pattern = if held { resource_ref(h, doc.uid, Kind::Pattern, pattern)? } else { Data::Null };
+        return patterns::read_color(h, doc, pattern, *xf);
+    }
     let color = colors::of_paint(paint);
     let link = match paint {
         Paint::Solid { swatch: Some(base), .. } => Some(("spot", Kind::Spot, base)),
@@ -1040,6 +1116,23 @@ pub(super) fn assigned_gradient(h: &Host, gradient: &Data, doc: Doc) -> std::res
     Ok(Some(r.name))
 }
 
+/// The name of the Pattern that the `pattern` of a `PatternColor` assigned to an object of the
+/// document `doc` names. The null `pattern` of a color read from a paint whose pattern the document
+/// does not have throws, so that assigning it back does not replace the paint.
+pub(super) fn assigned_pattern(h: &Host, pattern: &Data, doc: Doc) -> std::result::Result<String, HostError> {
+    if matches!(pattern, Data::Null) {
+        return Err(HostError::Error("PatternColor.pattern is null; give it a Pattern of the document".into()));
+    }
+    if handle_of(pattern, Kind::Pattern.class()).is_none() {
+        return Err(HostError::Type("PatternColor.pattern must be a Pattern".into()));
+    }
+    let r = resource_of(h, pattern, Kind::Pattern)?;
+    if r.doc.uid != doc.uid {
+        return Err(HostError::Error(CROSS_DOCUMENT.into()));
+    }
+    Ok(r.name)
+}
+
 /// `Spot.color`: the spot's own color, as a new color object.
 fn spot_color(h: &Host, kind: Kind, a: &[Data]) -> Answer {
     let r = this_res(h, a, kind)?;
@@ -1089,6 +1182,17 @@ fn set_swatch_gradient(h: &Host, a: &[Data], gradient: &Data) -> Answer {
     set_swatch_paint(h, &r, &paint)
 }
 
+/// `Swatch.color = PatternColor`: gives the swatch the pattern `pattern`, unless it holds it already.
+/// A swatch keeps no placement of its pattern.
+fn set_swatch_pattern(h: &Host, a: &[Data], pattern: &Data) -> Answer {
+    let (r, w) = own_swatch(h, Kind::Swatch, a)?;
+    let name = assigned_pattern(h, pattern, r.doc)?;
+    if matches!(&w.paint, Paint::Pattern { pattern, .. } if *pattern == name) {
+        return Ok(Data::Undefined);
+    }
+    set_swatch_paint(h, &r, &json!({"pattern": name}))
+}
+
 /// Gives the swatch `this` names the color of argument 1, with `swatch.edit`.
 fn set_swatch_color(h: &Host, kind: Kind, a: &[Data]) -> Answer {
     if kind == Kind::Swatch {
@@ -1097,6 +1201,9 @@ fn set_swatch_color(h: &Host, kind: Kind, a: &[Data]) -> Answer {
         }
         if let Some(gradient) = colors::gradient_part(arg(a, 1)) {
             return set_swatch_gradient(h, a, gradient);
+        }
+        if let Some((pattern, _)) = patterns::parts(arg(a, 1))? {
+            return set_swatch_pattern(h, a, pattern);
         }
     }
     let what = if kind == Kind::Spot { "Spot.color" } else { "Swatch.color" };
@@ -1262,8 +1369,13 @@ fn instances(h: &Host, st: &DocState) -> std::result::Result<(Vec<NodeId>, usize
     Ok((ids, items.len()))
 }
 
-/// The document of `SymbolItems` and its symbol instances; the page items scanned for them are
-/// charged to the run.
+/// The `SymbolItems` of a layer or group, whose members are in `layers.rs`.
+fn scoped(a: &[Data]) -> Option<super::layers::ScopedArt> {
+    super::layers::scoped_art(a, "SymbolItems")
+}
+
+/// The document of a document's `SymbolItems` and its symbol instances; the page items scanned for
+/// them are charged to the run.
 fn instances_of(h: &Host, a: &[Data]) -> std::result::Result<(Doc, Vec<NodeId>), HostError> {
     let doc = doc_of(h, arg(a, 0), "SymbolItems")?;
     let (ids, scanned) = with_doc(h, doc, |_, st| instances(h, st))?;
@@ -1271,16 +1383,29 @@ fn instances_of(h: &Host, a: &[Data]) -> std::result::Result<(Doc, Vec<NodeId>),
     Ok((doc, ids))
 }
 
+fn sitems_typename(h: &Host, _: Kind, a: &[Data]) -> Answer {
+    scoped(a).map_or_else(|| Ok(text("SymbolItems")), |s| s.typename(h, a))
+}
+
 fn sitems_length(h: &Host, _: Kind, a: &[Data]) -> Answer {
+    if let Some(s) = scoped(a) {
+        return s.length(h, a);
+    }
     Ok(num(float(instances_of(h, a)?.1.len() as u64)))
 }
 
 fn sitems_parent(h: &Host, _: Kind, a: &[Data]) -> Answer {
+    if let Some(s) = scoped(a) {
+        return s.parent(h, a);
+    }
     let doc = doc_of(h, arg(a, 0), "SymbolItems")?;
     Ok(doc_ref(h, doc.uid))
 }
 
 fn sitems_at(h: &Host, _: Kind, a: &[Data]) -> Answer {
+    if let Some(s) = scoped(a) {
+        return s.at(h, a);
+    }
     let (doc, ids) = instances_of(h, a)?;
     let Data::Number(n) = arg(a, 1) else { return Ok(Data::Undefined) };
     let Some(i) = whole(*n).and_then(|i| usize::try_from(i).ok()) else { return Ok(Data::Undefined) };
@@ -1288,6 +1413,9 @@ fn sitems_at(h: &Host, _: Kind, a: &[Data]) -> Answer {
 }
 
 fn sitems_by_name(h: &Host, _: Kind, a: &[Data]) -> Answer {
+    if let Some(s) = scoped(a) {
+        return s.by_name(h, a);
+    }
     let Data::String(name) = arg(a, 1) else { return Err(HostError::Type("give a name, as a string".into())) };
     let (doc, ids) = instances_of(h, a)?;
     with_doc(h, doc, |_, st| {
@@ -1297,6 +1425,9 @@ fn sitems_by_name(h: &Host, _: Kind, a: &[Data]) -> Answer {
 }
 
 fn sitems_index(h: &Host, kind: Kind, a: &[Data]) -> Answer {
+    if let Some(s) = scoped(a) {
+        return s.index(h, a);
+    }
     match arg(a, 1) {
         Data::String(_) => sitems_by_name(h, kind, a),
         Data::Number(_) => match sitems_at(h, kind, a)? {
@@ -1307,15 +1438,23 @@ fn sitems_index(h: &Host, kind: Kind, a: &[Data]) -> Answer {
     }
 }
 
-/// `symbolItems.add(symbol)`: an instance of `symbol` at the center of the first artboard.
+/// `symbolItems.add(symbol)`: an instance of `symbol` at the center of the first artboard, on top of
+/// the layer's or group's contents (the document's: the current layer's).
 fn sitems_add(h: &Host, _: Kind, a: &[Data]) -> Answer {
-    let doc = doc_of(h, arg(a, 0), "SymbolItems")?;
+    let (doc, container) = super::layers::art_scope(h, arg(a, 0), "SymbolItems")?;
     let sym = resource_of(h, arg(a, 1), Kind::Symbol)?;
     if sym.doc.uid != doc.uid {
         return Err(HostError::Error(CROSS_DOCUMENT.into()));
     }
+    if let Some(c) = container {
+        super::layers::check_container(h, doc, c)?;
+    }
     // The id is read from the command's own result, which holds every id exactly.
-    let (_, out) = on_doc(h, doc.uid, true, |h| command_value(h, "symbol.place", &json!({"name": sym.name})))?;
+    let mut params = json!({"name": sym.name});
+    if let (Some(c), Some(o)) = (container, params.as_object_mut()) {
+        o.insert("parent".into(), json!(c.0));
+    }
+    let (_, out) = on_doc(h, doc.uid, true, |h| command_value(h, "symbol.place", &params))?;
     let id = out["id"].as_u64().ok_or_else(|| HostError::Error("the instance was not made".into()))?;
     Ok(with_doc(h, doc, |_, st| item_ref(h, st, NodeId(id))))
 }
@@ -1325,6 +1464,9 @@ fn sitems_add(h: &Host, _: Kind, a: &[Data]) -> Answer {
 /// deleted, and so does an image that would be left first in an ordinary group named as a tracing.
 /// The symbols stay.
 fn sitems_remove_all(h: &Host, _: Kind, a: &[Data]) -> Answer {
+    if let Some(s) = scoped(a) {
+        return s.remove_all(h, a);
+    }
     let (doc, ids) = instances_of(h, a)?;
     let (refused, on_locked) = with_doc(h, doc, |_, st| {
         let refused: Vec<u64> = ids.iter().filter(|i| !editable(&st.doc, **i)).map(|i| i.0).take(20).collect();
@@ -1348,11 +1490,11 @@ fn sitems_key(h: &Host, kind: Kind, a: &[Data]) -> Answer {
     super::at_key(a, |a| sitems_at(h, kind, a), |a| sitems_by_name(h, kind, a))
 }
 
-/// The symbol instance `this` names and its symbol's name.
+/// The symbol instance `this` names and its symbol's name, as the Symbols panel lists it.
 fn this_instance(h: &Host, a: &[Data]) -> std::result::Result<(Item, String), HostError> {
     let item = item_of(h, arg(a, 0))?;
     let name = with_doc(h, item.doc, |_, st| match st.doc.node(item.id).map(|n| &n.kind) {
-        Some(NodeKind::SymbolInstance { symbol, .. }) => Some(symbol.clone()),
+        Some(NodeKind::SymbolInstance { symbol, .. }) => Some(st.doc.base_symbol(symbol).to_string()),
         _ => None,
     });
     name.map(|n| (item, n)).ok_or_else(|| HostError::Type("this is not a SymbolItem".into()))
@@ -1481,21 +1623,19 @@ fn doc_symbol_items(h: &Host, _: Kind, a: &[Data]) -> Answer {
     Ok(host_ref("SymbolItems", &[float(h.run), float(doc.uid)]))
 }
 
-/// The members `Document` gets: one collection for each kind, `symbolItems`, and `patterns`, which
-/// is not available yet.
+/// The members `Document` gets: one collection for each kind, and `symbolItems`.
 pub(super) fn document_members(l: &Link) -> Vec<Described> {
-    let mut m = named(vec![
+    named(vec![
         ("swatches", kget(l, Kind::Swatch, doc_collection), collection("Swatches")),
         ("spots", kget(l, Kind::Spot, doc_collection), collection("Spots")),
         ("gradients", kget(l, Kind::Gradient, doc_collection), collection("Gradients")),
         ("swatchGroups", kget(l, Kind::Group, doc_collection), collection("SwatchGroups")),
+        ("patterns", kget(l, Kind::Pattern, doc_collection), collection("Patterns")),
         ("symbols", kget(l, Kind::Symbol, doc_collection), collection("Symbols")),
         ("graphicStyles", kget(l, Kind::Style, doc_collection), collection("GraphicStyles")),
         ("brushes", kget(l, Kind::Brush, doc_collection), collection("Brushes")),
         ("symbolItems", kget(l, Kind::Symbol, doc_symbol_items), collection("SymbolItems")),
-    ]);
-    m.push(later(l, "Document", "patterns"));
-    m
+    ])
 }
 
 /// What `reflect` tells of a member whose value is the collection class `name`.
@@ -1526,12 +1666,12 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         match kind {
             Kind::Swatch => {
                 m.push(("add".into(), kmethod(l, kind, swatches_add), returns(one, &[])));
-                // The engine does not hold the Swatches panel's selection.
-                m.push(later(l, "Swatches", "getSelected"));
+                m.push(("getSelected".into(), kmethod(l, kind, swatches_selected), returns("Array", &[])));
             }
             Kind::Spot => m.push(("add".into(), kmethod(l, kind, spots_add), returns(one, &[]))),
             Kind::Gradient => m.push(("add".into(), kmethod(l, kind, gradients_add), returns(one, &[]))),
             Kind::Group => m.push(("add".into(), kmethod(l, kind, groups_add), returns(one, &[]))),
+            Kind::Pattern => m.push(("add".into(), kmethod(l, kind, patterns_add), returns(one, &[]))),
             Kind::Symbol => m.push((
                 "add".into(),
                 kmethod(l, kind, symbols_add),
@@ -1563,6 +1703,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
                 ("getAllSwatches", kmethod(l, kind, group_all), returns("Array", &[])),
                 ("removeAll", kmethod(l, kind, group_remove_all), returns("undefined", &[])),
             ],
+            Kind::Pattern => Vec::new(),
             Kind::Symbol => vec![("duplicate", kmethod(l, kind, symbol_duplicate), returns("Symbol", &[]))],
             Kind::Style => vec![
                 ("applyTo", kmethod(l, kind, style_apply_to), returns("undefined", &[("artItem", "PageItem")])),
@@ -1578,9 +1719,9 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         "SymbolItems",
         None,
         named(vec![
-            ("typename", typename_of("SymbolItems"), typed("string")),
+            ("typename", kget(l, k, sitems_typename), typed("string")),
             ("length", kget(l, k, sitems_length), typed("number")),
-            ("parent", kget(l, k, sitems_parent), typed("Document")),
+            ("parent", kget(l, k, sitems_parent), typed("*")),
             ("index", kmethod(l, k, sitems_index), returns("SymbolItem", &[("itemKey", "*")])),
             ("getByName", kmethod(l, k, sitems_by_name), returns("SymbolItem", &[("name", "string")])),
             ("add", kmethod(l, k, sitems_add), returns("SymbolItem", &[("symbol", "Symbol")])),

@@ -297,15 +297,22 @@ fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
     for node in sent {
         doc.tidy_tags_of(node);
     }
-    // Images, patterns and symbols first, so the objects can use the new ones:
+    // Images, symbols and patterns first, so the objects can use the new ones. The symbols come before
+    // the patterns: a tile sized to its art measures type that can show a symbol inline.
     for image in &ops.images {
         doc.images.entry(image.content_key()).or_insert_with(|| image.clone());
     }
-    for PatternEntry { name, tile, art, options } in &ops.patterns {
-        super::patterncmds::set_pattern(doc, name, *tile, art.as_deref(), options).map_err(|e| bad(CMD, format!("patterns: {e}")))?;
-    }
     for (name, art) in &ops.symbols {
         super::brushsym::set_symbol(doc, name, art).map_err(|e| bad(CMD, format!("symbols: {e}")))?;
+    }
+    // A symbol sent before one that its type shows inline was laid out without that symbol's size, and
+    // so was a symbol of the document that shows a sent one. Art sent and a tile sized to the art need
+    // the symbols laid out again.
+    let measures = ops.patterns.iter().any(|p| p.art.is_some() || p.tile.is_none());
+    let sized = (!ops.symbols.is_empty() && measures).then(|| super::inline::symbols_sized(doc));
+    for PatternEntry { name, tile, art, options } in &ops.patterns {
+        let set = super::patterncmds::set_pattern(doc, name, *tile, art.as_deref(), options, sized.as_ref());
+        set.map_err(|e| bad(CMD, format!("patterns: {e}")))?;
     }
     doc.remove_many(&ops.remove).map_err(|e| bad(CMD, format!("remove: {e}")))?;
     // Before the inserts, so a container sent with its children keeps the new ones put in it. An
@@ -509,6 +516,7 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
     let ids = apply(Arc::make_mut(&mut base), ops)?;
     // Both settle as an edit does: what follows art follows the patch.
     let mut inline = st.inline_resolved.clone();
+    let mut wrap_warning = None;
     let mut settle = |doc: &mut Arc<Document>, before: &Document, before_sel: &Selection| -> Result<Selection> {
         let mut selection = before_sel.clone();
         let edit = Edit {
@@ -520,7 +528,9 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
             held_keys: None,
             keep_peer_profiles: false,
         };
-        inline = crate::session::settle(doc, &mut selection, &edit, st.global_edit.as_ref(), inline.as_ref(), &|_, _| Ok(()))?.inline;
+        let settled = crate::session::settle(doc, &mut selection, &edit, st.global_edit.as_ref(), inline.as_ref(), &|_, _| Ok(()))?;
+        inline = settled.inline;
+        wrap_warning = wrap_warning.or(settled.wrap_warning);
         Ok(selection)
     };
     let base_selection = settle(&mut base, &it.doc, &it.selection)?;
@@ -566,6 +576,9 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
     }
     st.inline_resolved = inline;
     st.revision += 1;
+    if let Some(warning) = wrap_warning {
+        s.note_settled_warning(warning);
+    }
     s.note_journal("keep", journaled);
     Ok((ids, skipped))
 }

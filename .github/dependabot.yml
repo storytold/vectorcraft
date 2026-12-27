@@ -11,7 +11,7 @@ updates:
       time: "06:00"
       timezone: "America/New_York"
     ignore:
-      # crates/engine/Cargo.toml pins heic-rs exactly twice (the portable and the native target
+      # crates/import/Cargo.toml pins heic-rs exactly twice (the portable and the native target
       # sections), at the version photocraft-heif uses. Dependabot rewrites only one of the two
       # clauses, which leaves the pins out of step, so both are updated together by hand.
       - dependency-name: "heic-rs"
