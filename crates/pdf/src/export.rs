@@ -201,9 +201,10 @@ pub(crate) struct Exporter<'a> {
     /// the page is clipped to, within the clips open. No layer's form has a larger box
     /// ([`crate::forms::layer_form`]).
     paper: Rect,
-    /// Whether the art of a symbol of the document holds a placed document, once looked for
-    /// ([`Exporter::places_document`]).
-    symbols_place: std::sync::OnceLock<bool>,
+    /// The document's symbols that show a placed document, once looked for ([`Exporter::places_document`]).
+    symbols_placing: std::cell::OnceCell<HashSet<&'a str>>,
+    /// The boxes of what the document's type paints, measured so far, by address ([`Exporter::type_box`]).
+    type_boxes: std::cell::RefCell<HashMap<usize, Option<Rect>>>,
     /// A box around the parts of the document that the copies on the page being drawn show
     /// ([`writer::Sheet::shown`]). `None`: the page's whole area counts.
     shown: Option<Rect>,

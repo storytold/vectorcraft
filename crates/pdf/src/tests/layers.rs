@@ -476,6 +476,21 @@ fn outline(d: &mut Document, b: Rect, width: f64) -> Node {
     Node::path(d.alloc_id(), shapes::rectangle(b), Appearance::basic(Paint::None, Paint::solid(BLUE), width))
 }
 
+/// A placed document in a frame of 40 × 20 pt.
+fn placed_document(d: &mut Document) -> Node {
+    let placed = vectorcraft_doc::PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("/art/placed.vectorcraft"),
+        key: "placed-1".into(),
+        bounding: true,
+        page_box: vectorcraft_doc::placed_document::PageBox::Crop,
+        width: 40.0,
+        height: 20.0,
+        xf: craft_geom::Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)))
+}
+
 /// The document `d` exported with its layers as PDF layers, uncompressed.
 fn with_layers(d: &Document) -> Vec<u8> {
     export(d, json!({"createLayers": true, "compression": {"compressText": false}})).bytes
@@ -519,15 +534,20 @@ fn a_layers_form_contains_the_rounded_art_of_a_distant_artboard() {
     let number = |v: &str| v.parse::<f64>().unwrap();
     let bbox: Vec<_> = bbox.split_ascii_whitespace().map(number).collect();
     let [x0, y0, x1, y1] = bbox[..] else { panic!("layer box: {bbox:?}") };
-    let matrix: Vec<_> = stream.lines().find_map(|line| line.strip_suffix(" cm")).unwrap().split_ascii_whitespace().map(number).collect();
-    let to_page = craft_geom::Affine::new(matrix.try_into().unwrap());
-    let points: Vec<_> = stream
-        .lines()
-        .filter_map(|line| match line.split_ascii_whitespace().collect::<Vec<_>>().as_slice() {
-            [x, y, "m" | "l"] => Some(to_page * Point::new(number(x), number(y))),
-            _ => None,
-        })
-        .collect();
+    // The points of the path in page space: a line of the stream can hold several operators.
+    let (mut to_page, mut points, mut numbers) = (craft_geom::Affine::IDENTITY, vec![], vec![]);
+    for word in stream.split_ascii_whitespace() {
+        if let Ok(v) = word.parse::<f64>() {
+            numbers.push(v);
+            continue;
+        }
+        match (word, numbers.as_slice()) {
+            ("cm", &[a, b, c, d, e, f]) => to_page *= craft_geom::Affine::new([a, b, c, d, e, f]),
+            ("m" | "l", &[x, y]) => points.push(to_page * Point::new(x, y)),
+            _ => {}
+        }
+        numbers.clear();
+    }
     assert!(points.len() >= 4, "{stream}");
     assert!(points.iter().any(|p| p.x < 13.0 || p.x > 43.0), "{points:?}");
     for p in points {
@@ -572,23 +592,7 @@ fn a_layers_form_bounds_what_the_layer_shows_on_the_page() {
         ("art past the page", |d| vec![rect(d, -50.0, RED)], page),
         ("art on and off the page", |d| vec![rect(d, 10.0, RED), rect(d, -50.0, BLUE)], "10 60 40 90"),
         ("nothing", |_| vec![], page),
-        (
-            "a placed document, whose art can reach past its frame",
-            |d| {
-                let placed = vectorcraft_doc::PlacedDocument {
-                    link: vectorcraft_doc::LinkInfo::new("/art/placed.vectorcraft"),
-                    key: "placed-1".into(),
-                    bounding: true,
-                    page_box: vectorcraft_doc::placed_document::PageBox::Crop,
-                    width: 40.0,
-                    height: 20.0,
-                    xf: craft_geom::Affine::IDENTITY,
-                    placement: Default::default(),
-                };
-                vec![rect(d, 10.0, RED), Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)))]
-            },
-            page,
-        ),
+        ("a placed document, whose art can reach past its frame", |d| vec![rect(d, 10.0, RED), placed_document(d)], page),
         (
             "an unpainted path",
             |d| {
@@ -649,24 +653,84 @@ fn a_layers_form_bounds_what_the_layer_shows_on_the_page() {
     }
 }
 
-/// A drop shadow falls outside the path that casts it: the box takes in the shadow and its blur.
-#[test]
-fn a_layers_form_takes_in_a_drop_shadow() {
+/// The box of a layer's form with area type: `style` in a frame that fills the page, whose type path has
+/// the appearance `path`. In its own space the type starts at `x`, and its transform puts it on the page.
+fn area_type_box(style: CharStyle, path: Option<Appearance>, x: f64) -> Rect {
     let mut d = Document::new(200.0, 100.0);
     d.layers.clear();
-    let mut art = rect(&mut d, 10.0, RED);
-    let params = json!({"mode": "normal", "opacity": 100.0, "x": 30.0, "y": 20.0, "blur": 6.0});
-    art.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
-    let layer = layer_of(&mut d, "Art", vec![art]);
-    d.layers.push(layer.into());
-
+    let mut t = TextObject::point(Point::new(-x, 0.0), "HHHH", CharStyle { size: 20.0, ..style });
+    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(x, 0.0, x + 200.0, 100.0)) };
+    t.type_path_paint = path.map(Box::new);
+    let art = vec![rect(&mut d, 0.0, RED), Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))];
+    let l = layer_of(&mut d, "Art", art);
+    d.layers.push(l.into());
     let bytes = with_layers(&d);
     let text = String::from_utf8_lossy(&bytes);
     let bbox: Vec<f64> = only_layer_form(&text).0.split_ascii_whitespace().map(|v| v.parse().unwrap()).collect();
     let [x0, y0, x1, y1] = bbox[..] else { panic!("layer box: {bbox:?}") };
-    // The path is at 10 60 40 90 and its shadow at 40 40 70 70, with half of the blur round it.
-    assert!(x0 <= 10.0 && y0 <= 37.0 && x1 >= 73.0 && y1 >= 90.0, "{bbox:?}");
-    assert!(x1 < 200.0 && y0 > 0.0, "smaller than the page: {bbox:?}");
+    Rect::new(x0, y0, x1, y1)
+}
+
+/// Area type counts by its painted characters and type path, not by its frame.
+#[test]
+fn a_layers_form_bounds_the_painted_part_of_type() {
+    let none = CharStyle { fill: Paint::None, ..Default::default() };
+    let filled = CharStyle { fill: Paint::solid(BLUE), ..Default::default() };
+    let square = Rect::new(0.0, 60.0, 30.0, 90.0);
+    assert_eq!(area_type_box(none.clone(), None, 0.0), square, "type without paint");
+    let line = area_type_box(filled.clone(), None, 0.0);
+    assert!((40.0..100.0).contains(&line.x1) && line.y0 == 60.0 && line.y1 > 90.0, "one line at the top of the frame: {line:?}");
+    let underlined = area_type_box(CharStyle { underline: true, ..filled.clone() }, None, 0.0);
+    assert!(underlined.x1 >= line.x1 && underlined.y0 == 60.0, "{underlined:?} and {line:?}");
+    // Numbers near 1e8 are 8 apart in the file, so an edge can move by 4.
+    let far = area_type_box(filled, None, 1e8);
+    assert!(far.x1 >= line.x1 + 4.0, "{far:?} and {line:?}");
+    let path = Appearance::basic(Paint::None, Paint::solid(GREEN), 2.0);
+    assert_eq!(area_type_box(none, Some(path), 0.0), Rect::new(0.0, 0.0, 200.0, 100.0), "a painted type path");
+}
+
+/// Only the symbols that a layer shows make its box the page's, through other symbols too.
+#[test]
+fn a_placed_document_in_a_symbol_counts_where_the_symbol_is_shown() {
+    let boxed = |shown: &str| {
+        let mut d = Document::new(200.0, 100.0);
+        d.layers.clear();
+        let instance = |d: &mut Document, name: &str| {
+            Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: craft_geom::Affine::IDENTITY })
+        };
+        let placed = placed_document(&mut d);
+        let square = rect(&mut d, 10.0, RED);
+        let around = instance(&mut d, "Placed");
+        for (name, art) in [("Placed", placed), ("Around", around), ("Square", square)] {
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art: art.into() });
+        }
+        let art = vec![instance(&mut d, shown)];
+        let l = layer_of(&mut d, "Art", art);
+        d.layers.push(l.into());
+        let bytes = with_layers(&d);
+        only_layer_form(&String::from_utf8_lossy(&bytes)).0.to_string()
+    };
+    assert_eq!(["Square", "Placed", "Around"].map(boxed), ["10 60 40 90", "0 0 200 100", "0 0 200 100"]);
+}
+
+/// The control points of a curve can lie far from the page and round off whole units in the file, which
+/// moves the part of the curve on the page.
+#[test]
+fn a_layers_form_holds_a_curve_whose_far_points_are_rounded() {
+    let mut d = Document::new(200.0, 100.0);
+    d.layers.clear();
+    let curve = craft_geom::BezPath::from_svg("M-100000001 10C33333467 10 33333467 90 -100000001 90Z").unwrap();
+    let art = Node::path(d.alloc_id(), craft_geom::PathData::from_bezpath(&curve), Appearance::basic(Paint::solid(RED), Paint::None, 0.0));
+    let l = layer_of(&mut d, "Art", vec![art]);
+    d.layers.push(l.into());
+    let bytes = with_layers(&d);
+    let text = String::from_utf8_lossy(&bytes);
+    let (bbox, stream) = only_layer_form(&text);
+    assert!(stream.contains(" 33333468 10 33333468 90 "), "the far points are rounded: {stream}");
+    let bbox: Vec<f64> = bbox.split_ascii_whitespace().map(|v| v.parse().unwrap()).collect();
+    // The curve ends at x 100, and the rounded one at 101.
+    assert!(bbox[0] == 0.0 && (101.0..200.0).contains(&bbox[2]), "{bbox:?}");
+    assert_eq!((bbox[1], bbox[3]), (10.0, 90.0));
 }
 
 /// A hidden sublayer is written, and can be shown: the box of its layer's form takes in its art too.

@@ -21,7 +21,7 @@ use kurbo::{ParamCurve, PathSeg, Point};
 
 use super::entry::MAX_PDF14_REAL;
 use super::exporter::{alpha_mask, ctm, rule, to_path, white};
-use super::nodes::{has_area, opaque_paint};
+use super::nodes::{has_area, opaque_paint, rounded_out};
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Exporter, Fill, FillRule, Node, NodeKind, NormalizedF32, Path, PathEl, Rect, Shape, Surface, krilla,
 };
@@ -269,7 +269,7 @@ impl Exporter<'_> {
         let outermost = self.repeats_left.replace(left).is_none();
         let paper = self.paper;
         // A hidden sublayer can be written in each part. Keep its box valid for all parts.
-        let within = outlines.iter().fold(paper, |area, path| area.intersect(path.bounding_box()));
+        let within = outlines.iter().fold(paper, |area, path| area.intersect(rounded_out(path.bounding_box())));
         if has_area(within) {
             self.paper = within;
         }

@@ -1762,6 +1762,8 @@ impl<'p> Walker<'_, 'p> {
         if !shows_glyphs(op) {
             return;
         }
+        // Glyphs that clip put a clip before the next form, whether or not reopening is checked.
+        self.layer_begins &= !self.states.last().is_some_and(|state| (4..=7).contains(&state.images.text_mode));
         if self.check_reopen
             && self.reopen_level().0
             && let Some(state) = self.states.last()
@@ -2609,10 +2611,7 @@ impl<'p> Walker<'_, 'p> {
                 }
                 TypedInstruction::LineCap(cap) => self.set_round_caps(cap.0.as_i64() == 1),
                 TypedInstruction::BeginText(_) => text_clip.begin(),
-                TypedInstruction::EndText(_) if text_clip.end() => {
-                    self.layer_begins = false;
-                    self.open_state_frame(false);
-                }
+                TypedInstruction::EndText(_) if text_clip.end() => self.open_state_frame(false),
                 TypedInstruction::Transform(t) => self.concat(cm_matrix(&t)),
                 TypedInstruction::SaveState(_) => self.save(),
                 TypedInstruction::RestoreState(_) => self.restore_in_stream(),

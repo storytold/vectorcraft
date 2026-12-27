@@ -208,6 +208,64 @@ pub(super) fn has_area(b: Rect) -> bool {
     b.x0 < b.x1 && b.y0 < b.y1
 }
 
+/// How far the `f32` numbers of a file can move art between `v0` and `v1` that it writes in a space placed
+/// at `scale`; 0 where that is less than 0.01. The control points of a cubic segment lie at most 5 times
+/// as far from the origin as the segment does.
+fn rounding(v0: f64, v1: f64, scale: f64) -> f64 {
+    let off = 5.0 * v0.abs().max(v1.abs()) * f64::from(f32::EPSILON) / 2.0 * scale;
+    if off >= 0.01 { off } else { 0.0 }
+}
+
+/// `b` grown by how far the numbers of a file can move the art in it ([`rounding`]).
+pub(super) fn rounded_out(b: Rect) -> Rect {
+    b.inflate(rounding(b.x0, b.x1, 1.0), rounding(b.y0, b.y1, 1.0))
+}
+
+/// `shown`, the box of art that is written in the box `own` and placed by `placed`, grown by how far the
+/// numbers of a file can move it ([`rounding`]).
+pub(super) fn placed_out(own: Rect, placed: Affine, shown: Rect) -> Rect {
+    let [a, b, c, d, ..] = placed.as_coeffs();
+    let scale = (a * a + b * b + c * c + d * d).sqrt();
+    let off = rounding(own.x0, own.x1, scale).max(rounding(own.y0, own.y1, scale));
+    shown.inflate(off, off)
+}
+
+/// Whether `n` holds a placed document, and the names of the symbols that it shows.
+fn placed_art(n: &Node) -> (bool, HashSet<&str>) {
+    let (mut placed, mut symbols) = (false, HashSet::new());
+    n.walk(&mut |c| match &c.kind {
+        NodeKind::PlacedDocument(_) => placed = true,
+        NodeKind::SymbolInstance { symbol, .. } => {
+            symbols.insert(symbol.as_str());
+        }
+        NodeKind::Text(t) => symbols.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|art| art.symbol.as_str())),
+        _ => {}
+    });
+    (placed, symbols)
+}
+
+/// The names of the symbols of `doc` whose art holds a placed document, itself or in the symbols it shows.
+fn symbols_placing(doc: &Document) -> HashSet<&str> {
+    let mut shown_in: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut left = vec![];
+    for symbol in &doc.symbols {
+        let (placed, shown) = placed_art(&symbol.art);
+        if placed {
+            left.push(symbol.name.as_str());
+        }
+        for name in shown {
+            shown_in.entry(name).or_default().push(&symbol.name);
+        }
+    }
+    let mut placing = HashSet::new();
+    while let Some(name) = left.pop() {
+        if placing.insert(name) {
+            left.extend(shown_in.get(name).into_iter().flatten());
+        }
+    }
+    placing
+}
+
 /// The points of patch (`r`, `c`) of valid mesh `m` in the order a Type 6 shading lists them: down
 /// the left edge (v), along the bottom (u), back up the right edge and back along the top.
 fn patch_points(m: &vectorcraft_doc::live::GradientMesh, r: usize, c: usize) -> [(f32, f32); 12] {
@@ -948,7 +1006,7 @@ impl Exporter<'_> {
             if !mask_art || rects_overlap(clip, page) {
                 let narrow = mask_art && !rest.iter().any(|n| self.brushed(n));
                 let paper = self.paper;
-                let within = paper.intersect(clip);
+                let within = paper.intersect(rounded_out(clip));
                 if has_area(within) {
                     self.paper = within;
                 }
@@ -1286,7 +1344,7 @@ impl Exporter<'_> {
                     *certain &= !self.brushed(n) && !self.places_document(n);
                     n.visual_of_members(members.map(|(_, m)| m.bounds))
                 } else {
-                    members.map(|(c, m)| self.drawn_box(c, m, within, certain)).fold(None, craft_geom::union_opt)
+                    return members.map(|(c, m)| self.drawn_box(c, m, within, certain)).fold(None, craft_geom::union_opt);
                 }
             }
             NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
@@ -1298,14 +1356,22 @@ impl Exporter<'_> {
                 if painted || !whole.is_finite() || n.appearance.items.iter().any(|i| self.item_shows(i)) {
                     Some(whole)
                 } else {
-                    let within = within.intersect(whole);
+                    let within = within.intersect(rounded_out(whole));
                     let mut inside = true;
                     let members = clipped.filter(|c| written.writes(c)).map(|c| self.drawn_box(c, &self.measure(c), within, &mut inside));
                     let art = members.fold(None, craft_geom::union_opt);
-                    if inside { art } else { Some(within) }
+                    return if inside { art } else { Some(within).filter(|b| has_area(*b)) };
                 }
             }
             NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::RulerGuide { .. } if !self.draws_something(n) => None,
+            NodeKind::Text(t) => {
+                *certain &= !self.brushed(n) && !self.places_document(n);
+                let past = measured.bounds.is_some_and(|b| b.is_finite() && !has_area(rounded_out(b).intersect(within)));
+                if past || !*certain {
+                    return None;
+                }
+                self.type_box(n, t, measured.bounds)
+            }
             _ => {
                 *certain &= !self.brushed(n) && !self.places_document(n);
                 measured.bounds
@@ -1315,25 +1381,15 @@ impl Exporter<'_> {
             *certain = false;
             return None;
         }
-        let bounds = bounds.intersect(within);
+        let bounds = rounded_out(bounds).intersect(within);
         has_area(bounds).then_some(bounds)
     }
 
-    /// Whether `n` draws a placed document, whose art can paint past its frame, itself or in a symbol.
+    /// Whether `n` draws a placed document, whose art can paint past its frame, itself or in the symbols
+    /// it shows.
     fn places_document(&self, n: &Node) -> bool {
-        let (mut placed, mut instances) = (false, false);
-        n.walk(&mut |c| {
-            placed |= matches!(c.kind, NodeKind::PlacedDocument(_));
-            instances |= matches!(c.kind, NodeKind::SymbolInstance { .. });
-        });
-        let in_symbols = || {
-            self.doc.symbols.iter().any(|symbol| {
-                let mut placed = false;
-                symbol.art.walk(&mut |c| placed |= matches!(c.kind, NodeKind::PlacedDocument(_)));
-                placed
-            })
-        };
-        placed || (instances && *self.symbols_place.get_or_init(in_symbols))
+        let (placed, symbols) = placed_art(n);
+        placed || symbols.iter().any(|name| self.symbols_placing.get_or_init(|| symbols_placing(self.doc)).contains(name))
     }
 
     /// Open opacity mask `m` over what is drawn next, which paints in the box `area` (anywhere on `page`
@@ -3736,6 +3792,40 @@ mod tests {
         assert!(exporter.warnings.iter().any(|w| w == KNOCKOUT_SHAPES), "{:?}", exporter.warnings);
         let pixels = vectorcraft_testkit::raster::render_artboard(&crate::import(&pdf.finish().unwrap()).unwrap());
         (pixels, MASKS_DRAWN.get())
+    }
+
+    #[test]
+    fn a_box_grows_by_the_rounding_of_the_space_its_art_is_written_in() {
+        let own = Rect::new(16_384.0, 0.0, 16_384.0009, 1.0);
+        let enlarged = Affine::new([4096.0, 0.0, 0.0, 1.0, -4096.0 * 16_384.0, 0.0]);
+        let shown = enlarged.transform_rect_bbox(own);
+        // The file holds 16384 for the right edge.
+        let moved = shown.x1 - (enlarged * craft_geom::Point::new(f64::from(own.x1 as f32), 0.0)).x;
+        assert!(moved > 3.0 && placed_out(own, enlarged, shown).x1 >= shown.x1 + moved, "{moved}");
+        assert_eq!(placed_out(own, Affine::IDENTITY, own), own);
+        let near = Rect::new(-1000.0, 0.0, 1000.0, 10.0);
+        assert_eq!(rounded_out(near), near);
+    }
+
+    #[test]
+    fn symbols_that_hold_each_other_end_the_search_for_placed_documents() {
+        let mut d = Document::new(10.0, 10.0);
+        let instance = |name: &str| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+        let placed = vectorcraft_doc::PlacedDocument {
+            link: vectorcraft_doc::LinkInfo::new("/art/placed.vectorcraft"),
+            key: "placed-1".into(),
+            bounding: true,
+            page_box: vectorcraft_doc::placed_document::PageBox::Crop,
+            width: 4.0,
+            height: 2.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let first = Node::group(NodeId(0), vec![instance("Second").into(), Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(placed))).into()]);
+        for (name, art) in [("First", first), ("Second", instance("First")), ("Loop", instance("Loop"))] {
+            d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        }
+        assert_eq!(symbols_placing(&d), HashSet::from(["First", "Second"]));
     }
 
     /// An instance of a dynamic symbol whose art holds an instance of the same symbol with the same
