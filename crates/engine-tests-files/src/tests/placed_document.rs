@@ -5979,7 +5979,8 @@ fn saving_a_document_refreshes_its_placed_copy_in_a_stored_brush() {
 }
 
 /// A placed document kept only in a stored brush's art, whose file is gone and of which the
-/// document holds only the preview, is output as its preview with the warning that says so.
+/// document holds only the preview, is output as its preview where the brush draws, with the warning
+/// that says so.
 #[test]
 fn a_placed_document_in_a_stored_brush_without_its_file_is_output_as_its_preview() {
     let dir = Folder::new("placed-brush-preview");
@@ -5996,8 +5997,13 @@ fn a_placed_document_in_a_stored_brush_without_its_file_is_output_as_its_preview
     let r = open(&mut s, &doc_path);
     assert_eq!(r["missingLinks"].as_array().map(Vec::len), Some(1), "{r}");
     s.execute("edit.clear", &json!({"ids": [id.0]})).unwrap();
+    const PREVIEW: &str = "1 placed document output as its preview";
     let svg = s.execute("document.serialize", &json!({"format": "svg"})).unwrap();
-    assert!(svg["warnings"].to_string().contains("1 placed document output as its preview"), "{svg}");
+    assert!(!svg["warnings"].to_string().contains(PREVIEW), "nothing draws the brush: {svg}");
+    let line = s.execute("path.create", &json!({"d": "M100 300 L500 300"})).unwrap()["id"].clone();
+    s.execute("brush.apply", &json!({"ids": [line], "name": "Logos"})).unwrap();
+    let svg = s.execute("document.serialize", &json!({"format": "svg"})).unwrap();
+    assert!(svg["warnings"].to_string().contains(PREVIEW), "{svg}");
 }
 
 #[test]
