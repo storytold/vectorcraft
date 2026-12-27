@@ -625,11 +625,16 @@ fn lenses_and_transparency_are_named_in_the_warnings() {
     let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "L", vec![synth::object(v, 1, &args, None)])]);
     let (doc, warnings) = super::cdr::import(&synth::riff(1200, &[chunk(b"vrsn", 1200u16.to_le_bytes().to_vec()), page])).unwrap();
     assert_eq!(paths(&doc).len(), 1);
-    assert_eq!(warnings, ["CDR lenses and object transparency were not applied, and the objects they are on show opaque"]);
+    assert_eq!(
+        warnings,
+        [
+            "CDR lenses, graded transparency of other kinds or versions or on text or bitmaps, and other object transparency were not applied, and the objects they are on show opaque"
+        ]
+    );
 }
 
 /// The start of the warning that names the fills left out.
-const FILLS_LEFT_OUT: &str = "CDR fountain, vector pattern and PostScript fills were left out";
+const FILLS_LEFT_OUT: &str = "CDR conical or square fountain fills";
 
 /// Magenta for the 0 bits of a two-color pattern and red for its 1 bits.
 fn magenta_and_red() -> Option<[[u8; 12]; 2]> {
