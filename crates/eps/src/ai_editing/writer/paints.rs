@@ -462,7 +462,11 @@ pub(super) fn written_tile(tile: Rect) -> Rect {
 /// its limit.
 fn tile_reads(tile: Rect) -> bool {
     let t = written_tile(tile);
-    [t.x0, t.y0, t.x1, t.y1].iter().all(|v| v.abs() <= crate::import::MAX_AI_ART_COORD) && t.x1 > t.x0 && t.y1 > t.y0
+    [t.x0, t.y0, t.x1, t.y1].iter().all(|v| v.abs() <= crate::import::MAX_AI_ART_COORD) && has_area(t)
+}
+
+fn has_area(t: Rect) -> bool {
+    t.x1 > t.x0 && t.y1 > t.y0
 }
 
 /// Is a gradient of `kind` written as a radial one: a radial gradient, or a diamond (the ellipse
@@ -1080,7 +1084,8 @@ impl Writer<'_> {
         let Some(def) = doc.pattern(name) else { return Err(super::PATTERNS) };
         let period = self.tile_form(name).is_some_and(|(form, _)| form == TileForm::Period);
         // Checked before the art of a period is gathered, which takes long for a large pattern.
-        if period && !tile_reads(def.swatch_bounds()) {
+        // A tile without area as written has none to show, though its period has.
+        if period && !(has_area(written_tile(def.tile)) && tile_reads(def.swatch_bounds())) {
             return Err(super::PATTERN_UNDEFINED);
         }
         let fold = if period { Fold::of(def, doc) } else { None };

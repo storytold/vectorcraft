@@ -2497,7 +2497,7 @@ impl<'a> Reader<'a> {
         self.unclip_deep_linked_type()?;
         self.name_legacy_assets();
         let keys = self.typed_blends.iter().flat_map(|b| &b.slots).copied().collect();
-        drop_commented_copies(&mut self.doc.layers, &self.hidden_ids, &keys);
+        drop_commented_copies(&mut self.doc.layers, &self.hidden_ids, &keys, self.dashed_type.iter().map(|d| d.slot));
         self.show_drawn_art_as_envelopes();
         self.paint_slot_frames();
         self.paint_symbol_frames();

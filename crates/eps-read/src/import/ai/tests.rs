@@ -1029,7 +1029,8 @@ fn a_symbol_librarys_type_color_defines_the_swatch_it_shares_with_a_mesh() {
     visible.color_mode = ColorMode::Rgb;
     let swatch = |styles: &str, kind: &str| {
         let mesh = mesh_in(&format!("[0.5 0.25 0 0 /DeviceCMYK (Ink Red) /{kind}]"), "0.5");
-        let data = stream(&format!("{styles}{}", symbols(&symbol("Net", &mesh, 5))));
+        // A symbol's mesh is placed about the canvas's center, which the template box gives.
+        let data = stream(&format!("%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n{styles}{}", symbols(&symbol("Net", &mesh, 5))));
         let read = super::symbols(data.as_bytes(), &visible, &mut Names::default(), |_| None).expect("the library's symbol");
         let swatch = read.swatches.into_iter().find(|s| s.name == "Ink Red").expect("the shared swatch");
         (swatch.paint.color(), swatch.spot)
@@ -15680,7 +15681,7 @@ fn the_drawn_art_of_a_live_envelope_follows_a_numbered_color() {
 /// the plugin's `XP`: its drawn art has the style's effect and waits for the type, and the look goes.
 /// Under a style the file doesn't hold, the look stays in place of the drawn art, with the note. Either
 /// way the type stays, hidden, before the art that is drawn once. So it does with an opacity mask, whose
-/// art is read between the `XP` and the style.
+/// art is read between the `XP` and the style: the look has the mask when it stays.
 #[test]
 fn an_envelope_of_type_takes_a_style_of_effects_on_its_drawn_art() {
     let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
@@ -15697,7 +15698,7 @@ fn an_envelope_of_type_takes_a_style_of_effects_on_its_drawn_art() {
         let a = art(&r.doc);
         let [slot, shown] = a.as_slice() else { panic!("{style}: {a:#?}") };
         assert_eq!((slot_of(slot.name.as_deref()), slot.visible), (Some(Some(3)), false), "{style}");
-        assert_eq!(shown.extras().mask.is_some(), !mask.is_empty() && !effects.is_empty(), "{style}");
+        assert_eq!(shown.extras().mask.is_some(), !mask.is_empty(), "{style}");
         assert_eq!(shown.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), effects, "{style}");
         assert_eq!((shown.opacity, shown.blend, shown.visible), (0.6, BlendMode::Multiply, true), "{style}");
         let mut paths = 0;
@@ -15885,7 +15886,9 @@ fn a_styled_envelope_of_type_in_a_symbol_comes_in_once() {
 fn a_styled_envelope_past_those_that_wait_comes_in_once() {
     let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
     let (shape, _, drawn) = flat_mesh();
-    let envelope = |content: &str| envelope_of(&shape, ENVELOPE_KEYS, content, 2, &drawn);
+    // The members of the envelope's drawn art don't take the transparency that its look ends with.
+    let members = format!("0 1 0 0 0 Xy\n{drawn}");
+    let envelope = |content: &str| envelope_of(&shape, ENVELOPE_KEYS, content, 2, &members);
     // A dictionary with neither drawn art nor `XP` after it goes on waiting.
     let own = envelope(&envelope_content());
     let waiting = &own[..own.find("\nu\n").expect("the drawn art") + 1];
@@ -24744,7 +24747,8 @@ fn a_path_with_its_own_art_brush_settings_opens_with_them_where_they_draw_its_lo
         assert!(matches!(n.kind, NodeKind::Group { .. }), "{why}: {n:#?}");
     }
     // A stroke with butt caps on a point of the art draws nothing, so the art still draws the look, at
-    // settings of the path's own and along a width of its own. One with round caps draws a dot.
+    // settings of the path's own and along a width of its own. One with round caps draws a dot, here
+    // inside the art and in its color, so the art draws the look too, but not a look with a dot beside it.
     let own = serde_json::json!({"width": 200.0});
     let (_, wide) = ribbon_with(&[(1, "2"), (7, "2"), (8, "2")]);
     let at = real_array("BSVariableWidthTValuesArray", &[0.0, 1.0]) + &real_array("BSCenteredWidthsArray", &[2.0, 0.5]);
@@ -24756,15 +24760,20 @@ fn a_path_with_its_own_art_brush_settings_opens_with_them_where_they_draw_its_lo
     for (why, style, look) in &cases {
         // Closed and in a very wide stroke too, which leaves the scale of the comparison as it is: it
         // still tells the look the brush draws at its own settings apart.
-        for (state, paint, live) in [("0 J 1 w", "S", true), ("0 J 5000 w", "s", true), ("1 J 1 w", "S", false)] {
+        for (state, paint, dot) in [("0 J 1 w", "S", false), ("0 J 5000 w", "s", false), ("1 J 1 w", "S", true)] {
             let end = "%AI8_EndBrushPattern\n";
-            let dotted = def.replacen(end, &format!("0 G\n{state}\n5 2 m\n5 2 L\n{paint}\n{end}"), 1);
+            let with_point = |at: &str| def.replacen(end, &format!("0 G\n{state}\n{at} m\n{at} L\n{paint}\n{end}"), 1);
+            let dotted = with_point("5 2");
             let (n, checks) = brushed_as(&dotted, style, look);
-            assert_eq!(matches!(n.kind, NodeKind::Path { .. }), live, "{why}, {state}: {n:#?}");
-            assert_eq!(checks, usize::from(live), "{why}, {state}");
+            assert!(matches!(n.kind, NodeKind::Path { .. }), "{why}, {state}: {n:#?}");
+            assert_eq!(checks, 1, "{why}, {state}");
             // With the point in the look as well.
             let (n, _) = brushed_as(&dotted, style, &format!("{look}0 G\n{state}\n40 40 m\n40 40 L\n{paint}\n"));
-            assert_eq!(matches!(n.kind, NodeKind::Path { .. }), live, "{why}, {state}, in the look: {n:#?}");
+            assert!(matches!(n.kind, NodeKind::Path { .. }), "{why}, {state}, in the look: {n:#?}");
+            if dot {
+                let (n, _) = brushed_as(&with_point("5 20"), style, look);
+                assert!(matches!(n.kind, NodeKind::Group { .. }), "{why}, {state}, beside the art: {n:#?}");
+            }
             let (n, _) = brushed_as(&dotted, style, &drawn_with(&def, "Ribbon", &serde_json::json!({}), None));
             assert!(matches!(n.kind, NodeKind::Group { .. }), "{why}, {state}: {n:#?}");
         }
@@ -24834,7 +24843,9 @@ fn a_filled_path_compares_its_thin_brushed_stroke_on_its_own() {
     let read = |settings: &serde_json::Value| {
         let stroke = drawn_along(&path, &def, "Ribbon", settings, None);
         let look = format!("{blue}\n{outline}f\n{stroke}");
-        let object = brushed_path_as(&look).replace("%_20 20 m\n%_100 60 L\n", &hidden);
+        // Open, as the look is.
+        let object = brushed_path_as(&look).replace("%_20 20 m\n%_100 60 L\n%_n\n", &format!("{hidden}%_N\n"));
+        assert!(object.contains(&hidden), "{object}");
         let r = read_ok(&format!("{def}{style}{}", layer(&object)));
         let a = art(&r.doc);
         assert_eq!(a.len(), 1, "{a:#?}");
@@ -25162,7 +25173,7 @@ fn with_effects(style: &str, effects: &str) -> String {
 
 /// A line from (20, 40) to (100, 40) with the drawn look `look` and the style `Inked`.
 fn level_line_as(look: &str) -> String {
-    format!("0 Ae\nu\n{look}U\n0 0 Xd\n6 () XW\n%_20 40 m\n%_100 40 L\n%_n\n1 (Inked) XW\n")
+    format!("0 Ae\nu\n{look}U\n0 0 Xd\n6 () XW\n%_20 40 m\n%_100 40 L\n%_N\n1 (Inked) XW\n")
 }
 
 /// The lines through `points`, y down.

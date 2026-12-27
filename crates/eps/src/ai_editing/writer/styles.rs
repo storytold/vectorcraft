@@ -2496,9 +2496,12 @@ impl Writer<'_> {
     /// included) and outside art cut to a clipping object, with its art style, when it has one
     /// ([`Self::with_any_style`]: nothing of a graph written as a graph has one but its type and its
     /// opacity masks' art). So is type of its own in a symbol's art, in an instance written as its art
-    /// and in an envelope's contents. `graph`: `n` is a graph written with its records. False, for the
-    /// caller to write it without one.
+    /// and in an envelope's contents, and a brushed path of a placed file's art ([`Self::placed_brushed`]).
+    /// `graph`: `n` is a graph written with its records. False, for the caller to write it without one.
     pub(super) fn placed_with_style(&mut self, n: &Node, graph: bool) -> bool {
+        if self.clip.is_none() && self.placed_brushed(n) {
+            return true;
+        }
         let placed = (self.hidden == 0 && self.nest == 0 && !self.in_symbol) || self.mask_level == Some((self.hidden, self.nest));
         let drawn_graph = graph || (self.in_graph && self.mask_level.is_none());
         if self.clip.is_none() && ((placed && self.with_any_style(n, drawn_graph)) || self.styled_symbol_type(n)) {
@@ -2508,6 +2511,18 @@ impl Writer<'_> {
             self.lost_large_style(n.id);
         }
         false
+    }
+
+    /// Writes path `n` of the art of a placed file on the layers ([`Self::placed_file_level`]) with its
+    /// brush on its stroke. The path is as baking left it, and so has no style among [`Self::styled`].
+    /// False for other objects, and when it can't be written so.
+    fn placed_brushed(&mut self, n: &Node) -> bool {
+        let level = self.placed_file_level.take_if(|level| *level == (self.hidden, self.nest));
+        let path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+        // Without the level, the path is written as its brush's art if it is taken out again.
+        let written = level.is_some() && path && brushed(n) && candidate(n, false) && self.with_style(n, n);
+        self.placed_file_level = level.or(self.placed_file_level);
+        written
     }
 
     /// Warns that object `id` is written without its art style, when it is one of the
@@ -4225,11 +4240,7 @@ impl Writer<'_> {
         // with the object's effects, and keeps the object itself: neither is cut to those groups.
         let shown_by = std::mem::take(&mut self.shown);
         self.line("u");
-        if vectorcraft_effects::has_pathfinder(orig) {
-            self.look_art(&pieces(n), live.as_deref());
-        } else {
-            self.look_art(n, live.as_deref());
-        }
+        self.look_art(&drawn_look(n, orig), live.as_deref());
         self.line("U");
         self.write_xy(xy);
         self.line("0 0 Xd\n6 () XW");
@@ -4591,6 +4602,17 @@ enum Styling {
     /// gradient fill had none for its look's group and the object: it is written as its drawn look,
     /// without its style; a frame of a thread is left out ([`Writer::styled_frame`]).
     Cut,
+}
+
+/// What the drawn look of `orig` holds, `n` as baking left it: a group's [`pieces`]. That of type without
+/// characters, such as a frame that its thread's story doesn't reach, is empty, without the group that
+/// would hold its letters: the reader keeps an Art brush of such type only over an empty look.
+fn drawn_look<'a>(n: &'a Node, orig: &Node) -> Cow<'a, Node> {
+    if vectorcraft_effects::has_pathfinder(orig) {
+        return pieces(n);
+    }
+    let blank = matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().all(|r| r.text.trim().is_empty()));
+    if blank && crate::import::shows_nothing(n) { Cow::Owned(Node::group(n.id, vec![])) } else { Cow::Borrowed(n) }
 }
 
 /// What the drawn look of `n`, a group as baking its Pathfinder effects left it, holds: `n` without

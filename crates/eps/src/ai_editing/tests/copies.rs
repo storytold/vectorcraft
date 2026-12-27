@@ -392,10 +392,11 @@ fn an_instance_too_deep_to_draw_is_left_out_with_a_warning() {
     assert_eq!(written(99), (0, true));
 }
 
-/// An instance with rounded corners linked to a graphic style whose long name doesn't fit is written as
-/// its rounded art without the style, with the limit's warning.
+/// An instance with rounded corners linked to a graphic style with a long name is no copy itself, so its
+/// style's name takes none of the room for copies of art: it is written with the style, without the
+/// limit's warning, where a copy with such a name wouldn't fit.
 #[test]
-fn an_instance_whose_styles_name_does_not_fit_is_written_without_the_style() {
+fn an_instance_whose_styles_name_does_not_fit_a_copy_is_written_with_the_style() {
     // GUARDS: the instance was left out, though its art fits.
     let mut doc = Document::new(400.0, 100.0);
     let leaf = polygon(&mut doc, 4);
@@ -407,15 +408,16 @@ fn an_instance_whose_styles_name_does_not_fit_is_written_without_the_style() {
     doc.graphic_styles.push(style);
     n.extras_mut().graphic_style = Some(40);
     put(&mut doc, n);
-    // The instances and the paths written, and whether the limit's warning is given.
+    // The instances with a style and the paths written, and whether the limit's warning is given.
     let written = |limit: usize| {
         let out = with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap());
         let found = leaves(&out);
-        let live = found.iter().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })).count();
+        let styled = |n: &&Node| matches!(n.kind, NodeKind::SymbolInstance { .. }) && n.extras().graphic_style.is_some();
+        let live = found.iter().filter(styled).count();
         (live, found.iter().filter(|n| n.path_data().is_some()).count(), out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT))
     };
     assert_eq!(written(writer::MAX_COPIED_ANCHORS), (1, 0, false));
-    assert_eq!(written(99), (0, 1, true));
+    assert_eq!(written(99), (1, 0, false));
 }
 
 /// The limit holds 400 copies of a path of 10,000 anchors and 40 of one of 100,000, and 300 copies of
@@ -1511,9 +1513,9 @@ fn copies_of_type_that_stays_type_count_its_text() {
     assert_eq!(written(8 * 4 - 1), (vec![4], true));
 }
 
-/// The copies of type that Transform effects only move share one limit: with room for the 3 copies of
-/// each of two labels of 20 bytes, both are written with them. With room for one byte less, the second
-/// is written once, with the warning.
+/// The copies of type that Transform effects of its groups only move share one limit (type keeps such an
+/// effect of its own live): with room for the 3 copies of each of two labels of 20 bytes, both are
+/// written with them. With room for one byte less, the second is written once, with the warning.
 #[test]
 fn moved_copies_of_type_share_the_room_of_the_document() {
     // GUARDS: each label was written with its copies, whatever the copies of the others took.
@@ -1521,6 +1523,7 @@ fn moved_copies_of_type_share_the_room_of_the_document() {
     for x in [10.0, 200.0] {
         let mut label = type_of(&mut doc, 10.0, &story(20));
         label.transform(Affine::translate((x, 10.0)), false);
+        let mut label = group(&mut doc, vec![label], false);
         label.appearance.effects.push(fx("distort.transform", serde_json::json!({"moveV": 30.0, "copies": 3})));
         put(&mut doc, label);
     }
@@ -1591,8 +1594,8 @@ fn the_stops_of_gradients_in_copies_of_an_effect_count() {
     assert_eq!(written(3 * 102 - 1), (vec![4], true));
 }
 
-/// A document with a group of one square named `name`, and copies of the group that an effect, a
-/// Repeater or a blend makes, by `kind`. The blend's other key is a clipping group that shows such a
+/// A document with a square named `name`, in a group unless `kind` is an effect, and copies of it that
+/// an effect, a Repeater or a blend makes, by `kind`. The blend's other key is a clipping group that shows such a
 /// square: the two don't pair, so each of the 3 steps is a copy of the nearer key, in which the square
 /// keeps its name. A step between keys that pair is interpolated and has no names.
 fn named_copies(kind: &str, name: &str) -> Document {
@@ -1600,7 +1603,11 @@ fn named_copies(kind: &str, name: &str) -> Document {
     let leaf = square(&mut doc, Rect::new(10.0, 10.0, 30.0, 30.0), Color::BLACK);
     let art = group(&mut doc, vec![named(leaf, name)], false);
     let n = match kind {
-        "effect" => copied(art),
+        // The effect isn't live on a square with such a gradient, so the copies are objects of their own.
+        "effect" => {
+            let leaf = many_stops(&mut doc);
+            copied(named(leaf, name))
+        }
         "repeater" => {
             let boundary = square(&mut doc, Rect::new(0.0, 0.0, 200.0, 200.0), Color::BLACK);
             distorted_repeater(&mut doc, art, boundary)

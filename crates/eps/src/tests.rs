@@ -2392,7 +2392,8 @@ fn a_registration_gradient_stop_keeps_the_gradients_own_inks_when_the_document_h
         d.swatches.retain(|s| !s.spot);
         d.swatches.extend((0..inks).map(|i| spot_swatch(&format!("Ink {i:02}"), LEAF)));
         let out = export(&d, &opts(&d), None, None).unwrap();
-        let ps = text(&out);
+        // Without the line ends that keep a long definition within 255 characters a line.
+        let ps = text(&out).replace('\n', " ");
         let names: String = (0..plates).map(|i| format!("(Ink {i:02}) cvn ")).collect();
         assert!(ps.contains(&format!("/VCdn0 [/DeviceN [/Cyan /Magenta /Yellow /Black {names}]")), "{inks} inks: {ps}");
         assert_eq!(warned(&out.warnings, REGISTRATION_WARNING), usize::from(inks > plates), "{inks} inks: {:?}", out.warnings);

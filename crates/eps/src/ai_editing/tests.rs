@@ -12652,8 +12652,8 @@ fn a_paragraph_style_comes_back_setting_only_what_it_sets() {
     }
 }
 
-/// The character attributes of a paragraph style, which the text document doesn't hold, are
-/// reported, for a named style and for the document's Normal, and its paragraph attributes come back.
+/// The character attributes of a paragraph style that the text document doesn't hold are reported, for
+/// a named style and for the document's Normal, and its paragraph attributes and its size come back.
 #[test]
 fn character_attributes_of_a_paragraph_style_are_reported() {
     use serde_json::json;
@@ -12661,8 +12661,12 @@ fn character_attributes_of_a_paragraph_style_are_reported() {
         let mut doc = in_paragraph_styles((200.0, 100.0), &[(name, json!({"left_indent": 7.0}))], &[Default::default()]);
         assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, Vec::<String>::new(), "{name}");
         doc.para_styles[0].char_attrs = json!({"size": 18.0}).as_object().unwrap().clone();
+        assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, Vec::<String>::new(), "{name}");
+        doc.para_styles[0].char_attrs = json!({"size": 18.0, "underline": true}).as_object().unwrap().clone();
         assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::PARAGRAPH_STYLES], "{name}");
-        assert_eq!(paragraph_style_attr(&read_back(&doc), name, "left_indent"), json!(7.0), "{name}");
+        let back = read_back(&doc);
+        assert_eq!(paragraph_style_attr(&back, name, "left_indent"), json!(7.0), "{name}");
+        assert_eq!(type_attributes(&back, name), numbers(&json!({"size": 18.0})), "{name}");
     }
 }
 
@@ -15883,14 +15887,16 @@ fn type_with_a_color_adjustment_stays_type_in_an_instance_written_as_its_art() {
     assert!(ap.effects.is_empty(), "{ap:?}");
 }
 
-/// Type whose Offset Path fill has a gradient, which no art style holds, is written as its outlines in
-/// an instance that scales it: those the same type has on the layer, offset by the same distance.
+/// Type whose Offset Path fill has a gradient too short for the written decimals, which no art style
+/// holds, is written as its outlines in an instance that scales it: those the same type has on the
+/// layer, offset by the same distance.
 #[test]
 fn outlines_of_type_with_an_offset_path_in_a_scaled_instance_are_those_the_canvas_draws() {
     let mut doc = one_swatch_document(300.0, 200.0);
     let mut n = label(&mut doc, 10.0, 30.0, "Ring");
     let effects = vec![fx("path.offsetPath", serde_json::json!({"offset": 4.0}))];
-    let grown = FillLayer { effects, ..FillLayer::new(gradient_paint(sunset(), None, None)) };
+    let geom = vectorcraft_color::GradientGeom { start: (50.0, 50.0).into(), end: (50.00004, 50.0).into(), aspect: 1.0, focal: None };
+    let grown = FillLayer { effects, ..FillLayer::new(gradient_paint(sunset(), Some(geom), None)) };
     n.appearance = Appearance { items: vec![AppearanceItem::Fill(grown)], effects: vec![], contents_index: Some(1) }.into();
     put(&mut doc, n);
     let mut doc = layer_as_symbol(doc, true);
@@ -16988,16 +16994,20 @@ fn type_keeps_a_calligraphic_brush_on_strokes_of_its_own() {
 }
 
 /// On a large canvas, type with a stroke of its own in a symbol's art, and in the instance written as
-/// that art, is still written as its outlines, with the warnings about type and about styles there.
+/// that art, is still written as its outlines, with the warnings about type and about styles there. The
+/// type that a Transform alone moves is written there as plain type in its place, without a style.
 #[test]
 fn type_in_a_symbol_of_a_large_canvas_is_written_as_its_outlines() {
-    let doc = on_large_canvas(layer_as_symbol(type_with_appearances(), true));
-    let out = export_ai_editing(&doc, &opts()).unwrap();
-    for warning in [writer::TYPE, writer::LARGE_CANVAS_STYLES] {
-        assert!(out.warnings.iter().any(|w| w == warning), "{:?}", out.warnings);
+    for (art, typed) in [(type_with_appearances(), 1), (type_with_appearances_but(&["Moved"]), 0)] {
+        let doc = on_large_canvas(layer_as_symbol(art, true));
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        for warning in [writer::TYPE, writer::LARGE_CANVAS_STYLES] {
+            assert!(out.warnings.iter().any(|w| w == warning), "{typed}: {:?}", out.warnings);
+        }
+        let text = program(&doc);
+        assert_eq!(text.matches("/AI11Text :").count(), typed, "{text}");
+        assert!(!text.contains("(Anon "), "{typed}: {text}");
     }
-    let text = program(&doc);
-    assert!(!text.contains("/AI11Text :") && !text.contains("(Anon "), "{text}");
 }
 
 /// Type with one of a new document's Calligraphic brushes writes the brushes, as a path with one does,
@@ -17152,7 +17162,8 @@ fn type_whose_art_brush_is_past_the_object_limit_is_written_as_its_outlines() {
         let read = crate::import::objects_read(&whole.program).unwrap();
         assert_eq!(export_within(&doc, &opts(), read).unwrap().program, whole.program, "{what}");
         let (mut typed, mut outlined) = (false, false);
-        for max in (1..=12).chain([read - 1]) {
+        // Type keeps its brush only with room for the whole of its look.
+        for max in (1..=12).chain([read - 1, read]) {
             let out = export_within(&doc, &opts(), max).unwrap();
             let (on_type, art) = brushed(&out.program);
             assert!(art || !on_type, "{what}, room for {max}: type has the brush only with its art");
@@ -18032,7 +18043,8 @@ fn a_pattern_taken_back_gives_back_its_checks_of_aligned_dashes() {
     // The outlines don't draw the hidden pattern.
     let hidden = AppearanceItem::Fill(FillLayer { visible: false, ..FillLayer::new(patterned("Masked", Affine::IDENTITY)) });
     doc.node_mut(ids[0]).unwrap().appearance = Appearance { items: vec![hidden], effects: vec![drop_shadow()], ..Appearance::default() }.into();
-    doc.node_mut(ids[1]).unwrap().appearance.effects = vec![fx("warp.arc", serde_json::json!({}))];
+    // No style holds a Warp without a map version.
+    doc.node_mut(ids[1]).unwrap().appearance.effects = vec![old_warp()];
     let doc = with_most_dashed(doc);
     writer::TILES_WRITTEN.set(0);
     let out = export_ai_editing(&doc, &opts()).unwrap();
@@ -25780,6 +25792,30 @@ fn objects_with_nothing_to_write_are_left_out() {
     assert_eq!((n.name.as_deref(), n.appearance.effects.len(), n.children().map(Vec::len)), (Some("Bare"), 1, Some(0)));
 }
 
+/// `got`, an effect read back, is `want` with the same settings, whichever way the reader writes a
+/// color or the case of a name.
+fn assert_effect_read(got: &vectorcraft_doc::Effect, want: &vectorcraft_doc::Effect) {
+    let id = want.id.as_str();
+    assert_eq!(got.id, id);
+    let (g, w) = (vectorcraft_effects::merged_params(id, &got.params), vectorcraft_effects::merged_params(id, &want.params));
+    for (key, value) in w.as_object().unwrap() {
+        let read = g.get(key).unwrap_or(&serde_json::Value::Null);
+        match (key.as_str(), value.as_f64()) {
+            // A case the file doesn't keep: `seed` and the like, which the reader fills in as their defaults.
+            ("mode" | "shade" | "source" | "joins", _) => {
+                let lower = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_ascii_lowercase();
+                assert_eq!(lower(read), lower(value), "{id} {key}");
+            }
+            ("color", _) => {
+                let color = |p: &serde_json::Value| vectorcraft_effects::color_param(p, Color::BLACK).to_hex();
+                assert_eq!(color(&g), color(&w), "{id}");
+            }
+            (_, Some(v)) => assert!((read.as_f64().unwrap() - v).abs() < 6e-3, "{id} {key}: {read} for {v}"),
+            _ => assert_eq!(read, value, "{id} {key}"),
+        }
+    }
+}
+
 /// Outline Object, every Convert to Shape form and size, Offset Path's joins, Inner Glow's sources
 /// and a stroke's width profile, each on an object, read back as they are. Drop Shadow and the glows
 /// keep their colors, in CMYK too.
@@ -25814,25 +25850,7 @@ fn every_effect_setting_written_on_an_object_is_read_back() {
         let (n, warnings, p) = read_one(|doc| plain_rect(doc, "One", vec![effect.clone()]));
         assert!(!warnings.iter().any(|w| w == writer::EFFECTS), "{id} {params}: {warnings:?}\n{p}");
         assert_eq!(n.appearance.effects.len(), 1, "{id} {params}");
-        let (got, want) = (&n.appearance.effects[0], &effect);
-        assert_eq!(got.id, want.id);
-        let (g, w) = (vectorcraft_effects::merged_params(&got.id, &got.params), vectorcraft_effects::merged_params(&want.id, &want.params));
-        for (key, value) in w.as_object().unwrap() {
-            let read = g.get(key).unwrap_or(&serde_json::Value::Null);
-            match (key.as_str(), value.as_f64()) {
-                // A case the file doesn't keep: `seed` and the like, which the reader fills in as their defaults.
-                ("mode" | "shade" | "source" | "joins", _) => {
-                    let lower = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_ascii_lowercase();
-                    assert_eq!(lower(read), lower(value), "{id} {key}");
-                }
-                ("color", _) => {
-                    let color = |p: &serde_json::Value| vectorcraft_effects::color_param(p, Color::BLACK).to_hex();
-                    assert_eq!(color(&g), color(&w), "{id}");
-                }
-                (_, Some(v)) => assert!((read.as_f64().unwrap() - v).abs() < 6e-3, "{id} {key}: {read} for {v}"),
-                _ => assert_eq!(read, value, "{id} {key}"),
-            }
-        }
+        assert_effect_read(&n.appearance.effects[0], &effect);
     }
     // A relative Ellipse: the reader keeps the drawn look, which is the effect's result.
     let effect = fx("convertToShape.ellipse", json!({"relative": true, "extraW": 6.0, "extraH": 4.0}));
@@ -28641,9 +28659,10 @@ fn a_transformed_image_at_the_object_limit_leaves_another_image_its_shadow() {
 }
 
 /// The opacity mask of a shadowed image counts whole where the object limit has room for only a part of
-/// it, with the group that holds its art when that has a name. Writing the image below as its drawn look
-/// saves one object: with one too few, that keeps the shadow, and with two too few it would not, so the
-/// image below keeps its Warp and Transform. The mask's path without points takes no room.
+/// it, with the group that holds its art when that has a name. Writing either image as its drawn look
+/// saves two objects, the look's group and the image itself: with one or two too few, the image below is
+/// written so, which keeps the shadow. With three too few that isn't enough, and both are, with a
+/// warning. The mask's path without points takes no room, and its instance takes that of one object.
 #[test]
 fn a_masked_shadow_takes_the_room_of_effects_only_where_its_whole_mask_fits() {
     for (name, clip, with_symbol) in [("", false, false), ("Shade", false, false), ("", true, false), ("", false, true)] {
@@ -28671,7 +28690,7 @@ fn a_masked_shadow_takes_the_room_of_effects_only_where_its_whole_mask_fits() {
         let art = group(&mut doc, members, clip);
         put(&mut doc, with_mask(above, named(art, name)));
         let all = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
-        for (fewer, kept) in [(0, [2, 1]), (1, [0, 1]), (2, [2, 0])] {
+        for (fewer, kept) in [(0, [2, 1]), (1, [0, 1]), (2, [0, 1]), (3, [0, 0])] {
             let what = format!("{name:?}, clip {clip}, symbol {with_symbol}, {fewer} fewer");
             let out = export_within(&doc, &opts(), all - fewer).unwrap();
             assert_eq!(out.warnings.iter().any(|w| w == writer::EFFECTS), kept[1] == 0, "{what}: {:?}", out.warnings);
@@ -32536,8 +32555,7 @@ fn a_ribbon_keeps_effects_that_draw_nothing() {
         assert!(matches!(n.kind, NodeKind::Path { .. }), "{n:#?}");
         assert_eq!(n.appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Ribbon"));
         let [stored] = n.appearance.effects.as_slice() else { panic!("{n:#?}") };
-        assert_eq!(stored.id, effect.id);
-        assert_eq!(vectorcraft_effects::merged_params(&effect.id, &stored.params), vectorcraft_effects::merged_params(&effect.id, &effect.params));
+        assert_effect_read(stored, &effect);
     }
 }
 
@@ -32581,7 +32599,7 @@ fn refused_ribbon_fades_leave_checks_for_a_later_live_style() {
         let parsed = crate::import::parse_art_style(section.as_bytes(), "Anon 1", 72.0).unwrap();
         let stored = crate::import::read_parsed_style(&parsed, &[], false, None).unwrap().appearance;
         let original = &doc.layers[0].children().unwrap()[0].appearance.effects[0];
-        assert_eq!(vectorcraft_effects::merged_params(id, &stored.effects[0].params), vectorcraft_effects::merged_params(id, &original.params));
+        assert_effect_read(&stored.effects[0], original);
         let back = read_back(&doc);
         let n = back.layers[0].children().unwrap().last().unwrap();
         assert!(matches!(n.kind, NodeKind::Path { .. }), "{n:#?}");
@@ -33027,9 +33045,10 @@ fn a_large_canvas_keeps_the_brushes_and_brushed_paths() {
     }
 }
 
-/// A path with a Scatter brush, or an Art brush that scales its art proportionately, is written on a large
-/// canvas as its brush's art with the warning it has on an ordinary canvas, not the one about art styles at
-/// the canvas's scale. The art opens as large as it was drawn, and the brush stays in the panel.
+/// A path with a Scatter brush is written on a large canvas as its brush's art with the warning it has on
+/// an ordinary canvas, not the one about art styles at the canvas's scale. The art opens as large as it
+/// was drawn, and the brush stays in the panel. A path with an Art brush that scales its art
+/// proportionately keeps the brush on either canvas, without a warning.
 #[test]
 fn a_path_drawn_as_brush_art_on_a_large_canvas_has_the_warning_of_an_ordinary_one() {
     use vectorcraft_brush::{ArtBrush, ArtScale, Brush, BrushKind};
@@ -33043,14 +33062,22 @@ fn a_path_drawn_as_brush_art_on_a_large_canvas_has_the_warning_of_an_ordinary_on
         brushed(&mut doc, brush, (20.0, 50.0), (280.0, 60.0), 1.0);
         let doc = if large { on_large_canvas(doc) } else { doc };
         let out = export_ai_editing(&doc, &opts()).unwrap();
-        assert!(out.warnings.iter().any(|w| w == writer::STROKES), "{what}, {:?}", out.warnings);
+        let live = brush == "Proportional";
+        assert_eq!(out.warnings.iter().any(|w| w == writer::STROKES), !live, "{what}, {:?}", out.warnings);
         for lost in [writer::BRUSHES, writer::LARGE_CANVAS_STYLES] {
             assert!(!out.warnings.iter().any(|w| w == lost), "{what}, {:?}", out.warnings);
         }
         let back = read_back(&doc);
         let art = &back.layers[0].children().unwrap()[0];
-        assert!(matches!(art.kind, NodeKind::Group { .. }), "{what}");
-        let (got, want) = (art.visual_bounds().unwrap(), brushed_bounds(&doc, &doc.layers[0].children().unwrap()[0]));
+        let got = if live {
+            assert!(matches!(art.kind, NodeKind::Path { .. }), "{what}: {art:#?}");
+            assert_eq!(art.appearance.stroke().and_then(|s| s.brush.as_deref()), Some(brush), "{what}");
+            brushed_bounds(&back, art)
+        } else {
+            assert!(matches!(art.kind, NodeKind::Group { .. }), "{what}");
+            art.visual_bounds().unwrap()
+        };
+        let want = brushed_bounds(&doc, &doc.layers[0].children().unwrap()[0]);
         let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1].map(f64::abs);
         assert!(off.into_iter().fold(0.0, f64::max) < 0.1, "{what}: {got:?} for {want:?}");
         let names: Vec<String> = vectorcraft_brush::library(&back).into_iter().map(|b| b.name).collect();
@@ -33828,9 +33855,10 @@ fn type_that_effects_put_in_a_group_keeps_its_text_variable() {
         let typed: Vec<NodeId> = typed.iter().map(|(id, _)| *id).collect();
         assert_eq!(back.variables.objects_of("name"), typed, "{what}");
         assert_eq!(leaves_shown(&back).1, leaves_shown(&doc).1, "{what}: all the art of the type is shown together");
-        // A Transform alone at normal size stays live on the type, which has both variables.
+        // A Transform alone stays live on the type, at any size of the canvas, and the type has both variables.
         let shown_type = typed.iter().any(|id| back.variables.objects_of("show").contains(id));
-        assert_eq!(shown_type, what == "a Transform", "{what}: the group is shown, not the type in it");
+        let live = matches!(what, "a Transform" | "a Transform on a large canvas");
+        assert_eq!(shown_type, live, "{what}: the group is shown, not the type in it");
         assert_eq!(back.variables.datasets, doc.variables.datasets, "{what}");
         assert_eq!(library_notes(&doc), Vec::<String>::new(), "{what}");
     }
@@ -33883,8 +33911,11 @@ fn copies_of_type_with_a_long_name_have_no_text_variable() {
     let (mut doc, id) = bound_type_doc();
     let n = doc.node_mut(id).unwrap();
     n.name = Some("n".repeat(240));
-    n.appearance.effects = vec![fx("distort.transform", serde_json::json!({"moveH": 60.0, "copies": 2}))];
-    let doc = on_large_canvas(doc);
+    // Crop Marks aren't live in the file, so the copies are objects of their own.
+    n.appearance.effects = vec![
+        vectorcraft_doc::Effect { id: vectorcraft_effects::CROP_MARKS.into(), params: serde_json::json!({}), visible: true },
+        fx("distort.transform", serde_json::json!({"moveH": 200.0, "copies": 2})),
+    ];
     let out = export_ai_editing(&doc, &opts()).unwrap();
     assert!(out.warnings.iter().any(|w| w == writer::LIMITS), "{:?}", out.warnings);
     let back = read_back(&doc);

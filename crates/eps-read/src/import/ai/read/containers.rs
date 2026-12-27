@@ -1,5 +1,5 @@
 use super::directives::{holds_text_slot, masks_with_text_slot, pair_ids};
-use super::document::{BindingRef, slot_of};
+use super::document::{BindingRef, slot_frame, slot_of};
 use super::legacy_object::{LEGACY_TEXT, holds_art, is_legacy_text, last_kept, only_kept};
 use super::legacy_text::{MASK_NOT_CLIPPED, PATHS_MASK_LEFT_OUT};
 use super::masks::{copy_weight, fill_weight, weight_with_looks};
@@ -17,6 +17,7 @@ use crate::import::ai::masked_type::put_looks_in;
 use craft_geom::SubPath;
 use kurbo::Point;
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use vectorcraft_doc::live::BlendSpacing;
 use vectorcraft_doc::{Appearance, OpacityMask, PatternDef, ShapeMode, TextKind, TextObject, TextWrap, VariableKind, VariantLookup};
 
@@ -3657,13 +3658,21 @@ fn envelope_text_slots(node: &Node, out: &mut Vec<Node>) {
 
 /// The text objects written twice in `nodes` (a file's layers, or a symbol's art), plainly and on
 /// `%_` lines: the commented copy (`hidden`) of a story that also has a plain one goes. The text objects
-/// `keys` in the key objects of blends that wait for their type are no copies, and stay.
-pub(super) fn drop_commented_copies(nodes: &mut Vec<Arc<Node>>, hidden: &HashSet<NodeId>, keys: &HashSet<NodeId>) {
-    fn plain(nodes: &[Arc<Node>], hidden: &HashSet<NodeId>, out: &mut HashSet<u32>) {
+/// `keys` in the key objects of blends that wait for their type are no copies, and stay. Nor is type that
+/// waits to be compared with its drawn look (`waiting`) a copy of another frame of its thread.
+pub(super) fn drop_commented_copies(
+    nodes: &mut Vec<Arc<Node>>,
+    hidden: &HashSet<NodeId>,
+    keys: &HashSet<NodeId>,
+    waiting: impl Iterator<Item = NodeId>,
+) {
+    /// The stories with a plain text object, and which of their frames it is.
+    type Frames = BTreeSet<(u32, usize)>;
+    fn plain(nodes: &[Arc<Node>], hidden: &HashSet<NodeId>, out: &mut Frames) {
         for n in nodes {
             match slot_of(n.name.as_deref()) {
                 Some(Some(story)) if !hidden.contains(&n.id) => {
-                    out.insert(story);
+                    out.insert((story, slot_frame(n.name.as_deref())));
                 }
                 _ => {
                     if let Some(c) = n.children() {
@@ -3673,20 +3682,28 @@ pub(super) fn drop_commented_copies(nodes: &mut Vec<Arc<Node>>, hidden: &HashSet
             }
         }
     }
-    fn drop(nodes: &mut Vec<Arc<Node>>, copies: &dyn Fn(NodeId) -> bool, plain: &HashSet<u32>) {
-        nodes.retain(|n| !(copies(n.id) && slot_of(n.name.as_deref()).flatten().is_some_and(|s| plain.contains(&s))));
+    fn drop(nodes: &mut Vec<Arc<Node>>, copy: &dyn Fn(NodeId, Option<&str>) -> bool) {
+        nodes.retain(|n| !copy(n.id, n.name.as_deref()));
         for n in nodes.iter_mut() {
             if n.children().is_some_and(|c| !c.is_empty())
                 && let Some(c) = Arc::make_mut(n).children_mut()
             {
-                drop(c, copies, plain);
+                drop(c, copy);
             }
         }
     }
-    let mut stories = HashSet::new();
-    plain(nodes, hidden, &mut stories);
-    if !stories.is_empty() {
-        drop(nodes, &|id| hidden.contains(&id) && !keys.contains(&id), &stories);
+    let mut frames = Frames::new();
+    plain(nodes, hidden, &mut frames);
+    if !frames.is_empty() {
+        let waiting: HashSet<NodeId> = waiting.collect();
+        drop(nodes, &|id, name| {
+            let Some(story) = slot_of(name).flatten().filter(|_| hidden.contains(&id) && !keys.contains(&id)) else { return false };
+            if waiting.contains(&id) {
+                frames.contains(&(story, slot_frame(name)))
+            } else {
+                frames.range((story, 0)..=(story, usize::MAX)).next().is_some()
+            }
+        });
     }
 }
 

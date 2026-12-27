@@ -594,6 +594,9 @@ pub(super) struct Writer<'a> {
     /// are written: objects there may be written with their art styles, and type in it or in its
     /// groups as type ([`Self::text`]).
     mask_level: Option<(u32, u32)>,
+    /// The `hidden` and `nest` values at which the objects of the art of a placed file on the layers are
+    /// written: brushed paths there keep their brush ([`Self::placed_with_style`]).
+    placed_file_level: Option<(u32, u32)>,
     /// The `hidden` value at which the art of the pattern's tile being written is written: type there
     /// and in the opacity masks of its objects is written as type ([`Self::text`]).
     tile_level: Option<u32>,
@@ -995,6 +998,7 @@ impl<'a> Writer<'a> {
             payload_bytes: 0,
             hidden: 0,
             mask_level: None,
+            placed_file_level: None,
             tile_level: None,
             distorted_patterns: HashSet::new(),
             contents_level: None,
@@ -2178,7 +2182,8 @@ impl<'a> Writer<'a> {
             NodeKind::SymbolInstance { symbol, xf } if self.live_instance_in_room(n, symbol, *xf) => self.symbol_instance(n, symbol, *xf, xy),
             _ if self.live_or_lost(n, xy) => {}
             NodeKind::SymbolInstance { symbol, xf } => {
-                if !self.open_group("u") {
+                // Without room for one object, the instance already counts as the one missing.
+                if self.left_out_since(charged) && !self.has_room(1) || !self.open_group("u") {
                     return;
                 }
                 let state = self.state;
@@ -2546,8 +2551,10 @@ impl<'a> Writer<'a> {
             }
             let groups = std::mem::replace(&mut self.undistorted_groups, copies == vectorcraft_effects::UndistortedCopies::Groups);
             let painted = self.painted;
+            let placed_file = matches!(n.kind, NodeKind::PlacedDocument(_)) && self.on_live_layers() && self.canvas_scale == 1.0;
             self.nest += 1;
             self.drawn += 1;
+            let level = std::mem::replace(&mut self.placed_file_level, placed_file.then_some((self.hidden, self.nest)));
             for c in g.children().map(Vec::as_slice).unwrap_or_default() {
                 if full.is_some() {
                     self.node_on_canvas(c.clone());
@@ -2555,6 +2562,7 @@ impl<'a> Writer<'a> {
                     self.node(c);
                 }
             }
+            self.placed_file_level = level;
             self.drawn -= 1;
             self.nest -= 1;
             self.undistorted_groups = groups;

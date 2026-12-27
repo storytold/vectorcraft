@@ -1856,7 +1856,8 @@ fn image_samples(out: &EpsOutput) -> (String, Vec<u8>) {
 #[test]
 fn the_process_colors_of_image_plates_print_over_one_another() {
     let plate = |name: &str| InkPlate { name: name.into(), cmyk: [0.0, 0.0, 0.0, 1.0], data: vec![128, 128] };
-    let composite = |d: &Document| text(&print(&[page(d, None)], &[0], &PrintJob::default()).unwrap());
+    // Without the line ends that keep a long definition within 255 characters a line.
+    let composite = |d: &Document| text(&print(&[page(d, None)], &[0], &PrintJob::default()).unwrap()).replace('\n', " ");
     let ps = composite(&placed_dcs(vec![plate("Black"), plate("Ink")], &[]));
     assert!(ps.contains("/VCdn0 [/DeviceN [/Cyan /Magenta /Yellow /Black (Ink) cvn ] /DeviceCMYK {5 array astore"), "{ps}");
     assert!(ps.contains(" 1 4 index 3 get 1 mul 1 exch sub mul 4 index 4 get 1 mul 1 exch sub mul 1 exch sub 5 -1 roll pop}]"), "{ps}");
@@ -1875,7 +1876,10 @@ fn a_composite_page_warns_of_image_plates_in_process_colors() {
     let plate = |name: String| InkPlate { name, cmyk: [0.0, 0.0, 0.0, 1.0], data: vec![0, 255] };
     let written = |d: &Document, level| {
         let out = print(&[page(d, None)], &[0], &PrintJob { level, ..PrintJob::default() }).unwrap();
-        let kept = text(&out).lines().find(|line| line.contains("[/DeviceN [")).map_or(0, |line| line.matches(") cvn").count());
+        // The names of a space go on over several lines when they are past 255 characters.
+        let text = text(&out);
+        let names = text.split_once("[/DeviceN [").and_then(|(_, rest)| rest.split_once(']')).map_or("", |(names, _)| names);
+        let kept = names.split_whitespace().filter(|word| *word == "cvn").count();
         (kept, out.warnings.iter().any(|w| w.contains("spot plates of images print in process colors")))
     };
     for (count, blank, kept) in [(28, false, 28), (29, false, 0), (29, true, 28)] {
