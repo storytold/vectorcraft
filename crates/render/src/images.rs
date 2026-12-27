@@ -567,7 +567,7 @@ pub fn image_cache_bytes() -> usize {
 /// out: pixels larger than the budget are never kept.
 pub fn keep_decoded_image(blob: &ImageBlob, img: image::DynamicImage) -> bool {
     let (key, lut, _) = crate::blobs::blob_key(blob);
-    if lut.is_some() || !crate::paint::within_allowance(img.width(), img.height(), 1) {
+    if lut.is_some() || crate::paint::within_allowance(img.width(), img.height(), 1).is_err() {
         return false;
     }
     let kept = store().get(&key);

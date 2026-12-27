@@ -1032,9 +1032,11 @@ pub(crate) fn sized_key_inks(key: &ImageKey, blob: Option<&ImageBlob>, size: (u1
     if blob.and_then(ImageBlob::header_size).is_some_and(|(w, h)| (halved(w), halved(h)) != size) {
         return Ok(None);
     }
-    let fits = blob.filter(|_| shows_own_inks(key)).is_none_or(crate::blobs::deep_inks_fit);
-    let inks = if fits { key_inks(key, blob) } else { Err(TooLarge) };
-    let inks = inks.inspect_err(|_| crate::paint::refuse_inks(&key.content))?;
+    if !blob.filter(|_| shows_own_inks(key)).is_none_or(crate::blobs::deep_inks_fit) {
+        crate::paint::refuse_inks_for_room(&key.content);
+        return Err(TooLarge);
+    }
+    let inks = key_inks(key, blob).inspect_err(|_| crate::paint::refuse_inks(&key.content))?;
     Ok(inks.filter(|i| (i.width, i.height) == size))
 }
 

@@ -38,9 +38,14 @@ pub(crate) fn blob_key_with(blob: &vectorcraft_doc::ImageBlob, embedded: bool) -
 }
 
 /// Whether the inks of a `w`×`h` CMYK image and the pixels shown from them may be held at once: a
-/// pixmap holds its sides, and both buffers fit together.
-pub(crate) fn inks_fit(w: u32, h: u32) -> bool {
-    w.max(h) <= u32::from(u16::MAX) && paint::within_allowance(w, h, 2)
+/// pixmap holds its sides, and both buffers fit together. [`paint::Undecoded::Unreadable`] when
+/// the image is over those limits, [`paint::Undecoded::NoRoom`] when only the images paints hold
+/// now leave no room for it.
+pub(crate) fn inks_fit(w: u32, h: u32) -> Result<(), paint::Undecoded> {
+    if w.max(h) > u32::from(u16::MAX) {
+        return Err(paint::Undecoded::Unreadable);
+    }
+    paint::within_allowance(w, h, 2)
 }
 
 /// Whether the inks of `blob` can be read beside the images paints hold. Reading those of a deeper
@@ -54,7 +59,8 @@ pub(crate) fn deep_inks_fit(blob: &vectorcraft_doc::ImageBlob) -> bool {
 /// The decoded pixels of `blob` (a CMYK image's inks shown through the working CMYK profile, again
 /// when the colour settings change), from the shared store, and their key there. An image whose
 /// pixels can't be decoded is noted in the store and not decoded again; each request for it counts
-/// a failure in [`decode_failures`].
+/// a failure in [`decode_failures`]. An image there is no room for now is counted too, and nothing
+/// is kept for it.
 pub(crate) fn blob_pixmap(blob: &vectorcraft_doc::ImageBlob, touch: bool) -> Option<(images::ImageKey, Arc<Pixmap>)> {
     blob_pixmap_with(blob, false, touch, 0)
 }
@@ -76,21 +82,21 @@ pub(crate) fn blob_pixmap_with(
             }
             // Decoded outside the lock: other renderers carry on meanwhile. The inks and the pixels
             // shown from them are admitted together, as other images are, before either is made:
-            // without room, or with a side too long for a pixmap, the image is read as other images
-            // are (which reduces it).
+            // past the allowance of one image, or with a side too long for a pixmap, the image is
+            // read as other images are. See `paint::reduced_size` for which images are reduced.
             let lut = key.source.as_ref().map(|s| s.table()).or(lut);
-            // Without the memory for the inks it isn't drawn: its RGB would show other colors.
-            let shown = if let Some(lut) = lut
-                && let Some((w, h)) = blob.header_size()
-                && inks_fit(w, h)
-            {
-                if !deep_inks_fit(blob) {
-                    paint::refuse_inks(&key.content);
+            // Without room or memory for the inks it isn't drawn: its RGB would show other colors,
+            // and would be kept under this key once there is room.
+            let sized = lut.and_then(|lut| Some((lut, blob.header_size()?)));
+            let shown = match sized.map(|(lut, (w, h))| (lut, inks_fit(w, h))) {
+                None | Some((_, Err(paint::Undecoded::Unreadable))) => None,
+                Some((lut, Ok(()))) if deep_inks_fit(blob) => {
+                    ink::cmyk_pixmap(blob, &lut, threads).inspect_err(|_| paint::refuse_inks(&key.content)).ok()?
+                }
+                Some(_) => {
+                    paint::refuse_inks_for_room(&key.content);
                     return None;
                 }
-                ink::cmyk_pixmap(blob, &lut, threads).inspect_err(|_| paint::refuse_inks(&key.content)).ok()?
-            } else {
-                None
             };
             let pm = match shown {
                 Some(pm) => pm,
