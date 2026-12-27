@@ -15,6 +15,10 @@ use vectorcraft_engine::store::MAX_PRESET_FILE;
 use vectorcraft_render::{RenderOptions, Renderer};
 use vectorcraft_testkit::fixtures::{exec, id_of, rect, select, session};
 
+/// Part of the warning about an embedded CMYK profile that can't be used.
+// test-lint: allow copied-message an integration test sees only the public API, and the crate keeps this text private
+const UNUSABLE_CMYK_PROFILE: &str = "the CMYK profile the image embeds can't be used";
+
 /// The active Color Settings: one test at a time.
 fn settings() -> MutexGuard<'static, ()> {
     static SETTINGS: Mutex<()> = Mutex::new(());
@@ -1921,7 +1925,7 @@ fn a_policy_reread_reports_only_the_first_update_for_a_missing_file() {
         }
         let warnings = r["warnings"].as_array().unwrap();
         assert_eq!(warnings.iter().filter(|w| *w == KEPT_LINKS).count(), 1, "{r}");
-        let profile = warnings.iter().filter_map(|w| w.as_str()).filter(|w| w.contains("the CMYK profile the image embeds can't be used"));
+        let profile = warnings.iter().filter_map(|w| w.as_str()).filter(|w| w.contains(UNUSABLE_CMYK_PROFILE));
         assert_eq!(profile.count(), usize::from(first_warns), "{r}");
     }
 }

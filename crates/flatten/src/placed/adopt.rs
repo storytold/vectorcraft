@@ -7,7 +7,7 @@
 //! styles are left as they are: the art carries its own formatting.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use vectorcraft_brush::{Brush, BrushKind};
@@ -1385,10 +1385,11 @@ pub(crate) fn copy_added(dst: &mut Document, src: &Document, n: &mut Node) {
             }
         }
     }
-    for name in &used.symbols {
-        if !dst.symbols.iter().any(|s| s.name == *name)
-            && let Some(symbol) = src.symbols.iter().find(|s| s.name == *name)
-        {
+    // `used` lists each name once, so what a loop adds is not looked for again.
+    let held: HashSet<&str> = dst.symbols.iter().map(|s| s.name.as_str()).collect();
+    let lacking: Vec<&String> = used.symbols.iter().filter(|name| !held.contains(name.as_str())).collect();
+    for name in lacking {
+        if let Some(symbol) = src.symbols.iter().find(|s| s.name == *name) {
             dst.symbols.push(symbol.clone());
             SymbolOptions::of(src, name).give(dst, name);
         }
@@ -1400,10 +1401,10 @@ pub(crate) fn copy_added(dst: &mut Document, src: &Document, n: &mut Node) {
             dst.patterns.push(pattern.clone());
         }
     }
-    for name in &used.graph_designs {
-        if !dst.graph_designs.iter().any(|g| g.name == *name)
-            && let Some(design) = src.graph_designs.iter().find(|g| g.name == *name)
-        {
+    let held: HashSet<&str> = dst.graph_designs.iter().map(|g| g.name.as_str()).collect();
+    let lacking: Vec<&String> = used.graph_designs.iter().filter(|name| !held.contains(name.as_str())).collect();
+    for name in lacking {
+        if let Some(design) = src.graph_designs.iter().find(|g| g.name == *name) {
             dst.graph_designs.push(design.clone());
         }
     }
@@ -2755,7 +2756,8 @@ mod reference_tests {
             }
             let [.., nib, leaf, texture] = names;
             let brushes = vectorcraft_brush::library(&target);
-            assert_eq!(brushes.iter().find(|b| b.name == nib).map(|b| &b.kind), Some(&vectorcraft_brush::defaults()[0].kind));
+            let source_nib = vectorcraft_brush::find(&source, "Nib").expect("the source's brush");
+            assert_eq!(brushes.iter().find(|b| b.name == nib).map(|b| &b.kind), Some(&source_nib.kind));
             let symbol = target.symbols.iter().find(|s| s.name == leaf).map(|s| &s.art.appearance);
             assert_eq!(symbol, Some(&source.symbols[0].art.appearance));
             assert_eq!(target.images.get(&texture), source.images.get("texture"));

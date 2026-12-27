@@ -240,7 +240,7 @@ fn a_pdf_14_page_leaves_out_the_links_past_8191() {
         let (first, last) = (pages[0][0].1, pages[0][written - 1].1);
         assert!(near(first, [edges[0], 70.0, edges[0] + 5.0, 90.0]), "{compatibility}: {first:?}");
         assert!(near(last, [edges[1], 70.0, edges[1] + 5.0, 90.0]), "{compatibility}: {last:?}");
-        let warnings = report.warnings.iter().filter(|w| w.contains("more linked objects")).count();
+        let warnings = report.warnings.iter().filter(|w| *w == crate::export::TOO_MANY_LINKS).count();
         assert_eq!(warnings, usize::from(written < 8192), "{compatibility}");
     }
 }

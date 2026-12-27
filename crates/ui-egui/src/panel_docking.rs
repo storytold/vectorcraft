@@ -821,7 +821,7 @@ fn check_panel_reveal(app: &VectorcraftApp, panel: &str) -> Result<(), String> {
 
 /// Why automation does not open the ArtCraft Library panel.
 #[cfg(not(target_arch = "wasm32"))]
-const ONLY_THE_PERSON: &str = "Only the person using the app can open their ArtCraft library.";
+pub(crate) const ONLY_THE_PERSON: &str = "Only the person using the app can open their ArtCraft library.";
 
 /// Scripts, control requests, AI agents and injected input do not open the ArtCraft Library panel.
 fn check_artcraft_library(app: &VectorcraftApp, panel: &str) -> Result<(), String> {

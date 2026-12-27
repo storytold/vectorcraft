@@ -1189,7 +1189,7 @@ fn a_see_through_glyph_over_one_of_its_text_object_in_a_span_replaces_it() {
         assert_eq!(knocked_out(&report.document), want, "{shows:?}, in text objects of their own: {apart}");
         let text: Vec<String> = type_looks(&report.document).into_iter().map(|look| look.0).collect();
         assert_eq!(text, ["one"], "{shows:?}, in text objects of their own: {apart}");
-        assert!(!report.warnings.iter().any(|w| w.contains("which they replace")), "{shows:?}: {:?}", report.warnings);
+        assert!(!report.warnings.iter().any(|w| w.as_str() == crate::import::SPAN_LETTERS_SHOW_BELOW), "{shows:?}: {:?}", report.warnings);
     }
 }
 
@@ -1205,7 +1205,7 @@ fn a_see_through_glyph_over_type_of_two_text_objects_is_told_with_a_warning() {
         let text: Vec<String> = type_looks(&report.document).into_iter().map(|look| look.0).collect();
         assert_eq!(text, ["AB"], "{content}");
         assert_eq!(knocked_out(&report.document), Vec::<Vec<&str>>::new(), "{content}");
-        let warnings = report.warnings.iter().filter(|w| w.contains("which they replace")).count();
+        let warnings = report.warnings.iter().filter(|w| w.as_str() == crate::import::SPAN_LETTERS_SHOW_BELOW).count();
         assert_eq!(warnings, usize::from(told), "{content}: {:?}", report.warnings);
     }
 }
@@ -1220,7 +1220,7 @@ fn redraws_over_type_of_two_text_objects_form_a_group_with_a_warning() {
     let text: Vec<String> = type_looks(&report.document).into_iter().map(|look| look.0).collect();
     assert_eq!(text, ["AB"], "{content}");
     assert_eq!(knocked_out(&report.document), vec![vec!["outline", "outline"]], "{content}");
-    let warnings = report.warnings.iter().filter(|w| w.contains("which they replace")).count();
+    let warnings = report.warnings.iter().filter(|w| w.as_str() == crate::import::SPAN_LETTERS_SHOW_BELOW).count();
     assert_eq!(warnings, 1, "{content}: {:?}", report.warnings);
 }
 
@@ -1251,7 +1251,7 @@ fn redraws_separated_from_their_type_by_art_warn() {
     let text: String = type_looks(&report.document).into_iter().map(|look| look.0).collect();
     assert_eq!(text, "BA");
     assert_eq!(knocked_out(&report.document), vec![vec!["outline", "outline"]]);
-    assert!(report.warnings.iter().any(|w| w.contains("which they replace")), "{:?}", report.warnings);
+    assert!(report.warnings.iter().any(|w| w.as_str() == crate::import::SPAN_LETTERS_SHOW_BELOW), "{:?}", report.warnings);
 }
 
 /// A glyph of a span filled and stroked twice alike after a change of blend mode, over one from before it,

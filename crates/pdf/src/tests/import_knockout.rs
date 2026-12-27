@@ -101,7 +101,7 @@ fn groups(d: &Document, knockout: Knockout) -> (Vec<usize>, usize) {
 }
 
 fn shows_below(r: &ImportReport) -> bool {
-    r.warnings.iter().any(|w| w.contains("the art below the group, which it should hide"))
+    r.warnings.iter().any(|w| w == crate::import::GROUP_SHOWS_BELOW)
 }
 
 /// A form with an opacity or a soft mask round one see-through object that the form's box cuts hides the
@@ -179,7 +179,7 @@ fn a_masked_object_in_a_clip_alone_in_a_masked_form_hides_the_art_of_a_knockout_
 /// Does the import say that art with a soft mask stays in a form with a transparency of its own over other
 /// art of a knockout group?
 fn masks_apart(r: &ImportReport) -> bool {
-    r.warnings.iter().any(|w| w.contains("art with a soft mask stays in a form"))
+    r.warnings.iter().any(|w| w == crate::import::MASKS_SHOW_BELOW)
 }
 
 /// A form and its only object keep their masks and blend modes when both blend. So do a form that blends and

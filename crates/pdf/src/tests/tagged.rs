@@ -611,7 +611,7 @@ fn links_past_what_a_pdf_14_tree_holds_stay_clickable() {
         // The type's entry has no room in the array of the links.
         let kids = |n: u32| file.objects[&n].dict.get(b"ParentTree").and_then(|t| t.get(b"Kids"));
         assert!(matches!(kids(file.refer(file.catalog(), b"StructTreeRoot")), Some(Obj::Array(nodes)) if nodes.len() == 2), "{compatibility}");
-        let warnings = report.warnings.iter().filter(|w| w.contains("aren't in the structure tree")).count();
+        let warnings = report.warnings.iter().filter(|w| *w == crate::export::TOO_MANY_TAGGED_LINKS).count();
         assert_eq!(warnings, usize::from(in_tree < 4096), "{compatibility}");
     }
 }

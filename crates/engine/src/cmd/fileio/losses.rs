@@ -149,6 +149,7 @@ impl LossySource {
 /// first [`MAX_REPLACED`] still ask.
 fn acknowledged_files(p: &Value) -> Vec<String> {
     let files = p.get("acknowledgeLoss").and_then(Value::as_array).into_iter().flatten();
+    // test-lint: allow silent-cut a file past the limit is not accepted, so writing it still asks and names what is lost
     files.filter_map(Value::as_str).take(MAX_REPLACED).map(str::to_string).collect()
 }
 

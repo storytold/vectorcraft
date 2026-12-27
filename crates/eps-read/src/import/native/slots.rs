@@ -14,7 +14,7 @@ pub(super) const ART_LEFT_OUT: &str = "hidden layers have art this can't read";
 
 /// Symbols with type that isn't made, or that is to come in as outlines, and those that hold an instance
 /// of one, left out. Their names follow.
-pub(super) const SYMBOLS_LEFT_OUT: &str = "symbols with type that wasn't made from the file's text document are left out";
+pub(crate) const SYMBOLS_LEFT_OUT: &str = "symbols with type that wasn't made from the file's text document are left out";
 
 /// The page's type that no text object takes, left out.
 pub(super) const PAGE_TYPE_LEFT_OUT: &str = "some of the page's type has no text object in the layers, so it is left out";
@@ -23,7 +23,7 @@ pub(super) const PAGE_TYPE_LEFT_OUT: &str = "some of the page's type has no text
 pub(super) const PAGE_TYPE_UNCHECKED: &str =
     "the page's type wasn't checked against the text objects, as there is too much of it: some of it may have no text object";
 
-pub(super) const LAYERS_UNREAD: &str = "the file's layers weren't read";
+pub(crate) const LAYERS_UNREAD: &str = "the file's layers weren't read";
 
 /// Objects of the layers replaced with the page's art where they drew differently from it,
 /// followed by the layers they are on.

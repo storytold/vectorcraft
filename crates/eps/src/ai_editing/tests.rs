@@ -17818,7 +17818,7 @@ fn frames_past_the_object_limit_leave_no_style_or_gradient() {
         let frames = count("/AI11Text :");
         assert_eq!(count("%AI5_BeginGradient: "), frames, "room for {max}: {text}");
         assert_eq!(count("/KnownStyle :\n(Anon "), frames, "room for {max}: {text}");
-        let swept = out.warnings.iter().any(|w| w.contains("conic gradients are written as linear gradients"));
+        let swept = out.warnings.iter().any(|w| w == writer::CONIC);
         assert_eq!(swept, text.contains("1 /FrameIndex ,"), "room for {max}: {:?}", out.warnings);
         crate::ai_alone(&out.program).unwrap();
         seen.insert(frames);
@@ -17918,7 +17918,7 @@ fn a_path_past_the_object_limit_leaves_no_style_or_gradient() {
         let styles = count("/KnownStyle :\n(Anon ");
         let gradients = used_gradients(&text, &format!("room for {max}"));
         assert_eq!(count("1 (Anon "), styles, "each style is named by its path, room for {max}: {text}");
-        let swept = out.warnings.iter().any(|w| w.contains("conic gradients are written as linear gradients"));
+        let swept = out.warnings.iter().any(|w| w == writer::CONIC);
         assert_eq!(swept, gradients == 2, "room for {max}: {:?}", out.warnings);
         seen.insert((gradients, styles));
     }
@@ -35287,7 +35287,7 @@ fn conic_gradients_are_written_as_linear_gradients_with_their_stops() {
     swatches.push(Swatch { name: "Sweep".into(), paint: Paint::Gradient(Box::new(GradientPaint { geom: None, ..g })), global: false, spot: false });
     doc.swatches = swatches.into();
     let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(out.warnings.iter().any(|w| w.contains("conic gradients are written as linear gradients")), "{:?}", out.warnings);
+    assert!(out.warnings.iter().any(|w| w == writer::CONIC), "{:?}", out.warnings);
     let back = read_back(&doc);
     let mut read = None;
     back.walk(|n| {

@@ -375,7 +375,10 @@ fn the_opacity_masks_of_images_count_toward_the_objects_of_an_import() {
         crate::import::TEST_MAX_OBJECTS.set(old);
         let r = r.unwrap();
         assert_eq!(masked_images(&r.document), (images, 0), "{limit}");
-        assert_eq!(r.warnings.iter().any(|w| w.contains("more objects than can be imported")), images < 2, "{limit}: {:?}", r.warnings);
+        let told = |note: &str| r.warnings.iter().any(|w| w == note);
+        assert_eq!(told(crate::import::TOO_MANY_OBJECTS), images < 2, "{limit}: {:?}", r.warnings);
+        // The two other warnings of the same limit are about art that this file doesn't have.
+        assert!(!told(crate::import::CLIPS_LEFT_OUT) && !told(crate::import::MASK_HIDES_BELOW), "{limit}: {:?}", r.warnings);
     }
 }
 

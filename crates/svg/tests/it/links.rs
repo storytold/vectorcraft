@@ -13,6 +13,9 @@ use vectorcraft_svg::{ExportOptions, Output, export, export_full, import};
 
 const OUTER: &str = "https://example.com/outer";
 const INNER: &str = "https://example.com/inner";
+/// The start of the warning that links inside another link are left out.
+// test-lint: allow copied-message an integration test sees only the public API, and the crate keeps this text private
+const NESTED_LINKS: &str = "links inside linked symbols";
 
 /// A 20 pt square at `x` that links to `url`, unless that is empty.
 fn square(d: &mut Document, x: f64, url: &str) -> Arc<Node> {
@@ -368,7 +371,7 @@ fn a_linked_instance_shows_its_symbol_without_the_links_in_it() {
         let around = links.map(|url| if url.is_empty() { vec![] } else { vec![url.to_string()] });
         assert_eq!(leads(&svg), around, "{svg}");
         assert_eq!(svg.matches("<symbol ").count(), 2, "{svg}");
-        assert_eq!(warnings.iter().filter(|w| w.starts_with("links inside linked symbols")).count(), 1, "{warnings:?}");
+        assert_eq!(warnings.iter().filter(|w| w.starts_with(NESTED_LINKS)).count(), 1, "{warnings:?}");
     }
 }
 
@@ -389,7 +392,7 @@ fn a_linked_instance_warns_only_about_flattened_group_links_its_elements_inherit
         add(&mut d, n);
         let Output { svg, warnings, .. } = export_full(&d, &ExportOptions::default(), None);
         assert_eq!(leads(&svg), [[OUTER]], "{svg}");
-        assert_eq!(warnings.iter().any(|w| w.starts_with("links inside linked symbols")), own.is_empty(), "{own:?}: {warnings:?}");
+        assert_eq!(warnings.iter().any(|w| w.starts_with(NESTED_LINKS)), own.is_empty(), "{own:?}: {warnings:?}");
     }
 }
 
@@ -409,6 +412,6 @@ fn a_shared_definition_warns_about_the_links_it_leaves_out() {
         }
         let out = export_full(&d, &ExportOptions::default(), None);
         assert_eq!(out.svg.matches("<symbol ").count(), 1, "{links:?}: {}", out.svg);
-        assert_eq!(out.warnings.iter().any(|w| w.starts_with("links inside linked symbols")), warns, "{links:?}: {:?}", out.warnings);
+        assert_eq!(out.warnings.iter().any(|w| w.starts_with(NESTED_LINKS)), warns, "{links:?}: {:?}", out.warnings);
     }
 }

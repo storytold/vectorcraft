@@ -59,7 +59,7 @@ fn opened(bytes: &[u8]) -> Vec<String> {
 fn opened_printing_whole(bytes: &[u8]) -> Vec<String> {
     let r = import_with_report(bytes, &ImportOptions::default()).unwrap();
     let layers: Vec<&String> = r.warnings.iter().filter(|w| w.contains("layer")).collect();
-    assert!(matches!(layers[..], [w] if w.contains("went to that art's layer, which prints")), "{:?}", r.warnings);
+    assert!(matches!(layers[..], [w] if w.as_str() == crate::import::WITHHELD_ART_PRINTS), "{:?}", r.warnings);
     rows(&r.document)
 }
 
