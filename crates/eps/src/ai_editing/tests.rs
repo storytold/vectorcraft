@@ -23986,18 +23986,47 @@ fn a_mix_of_fills_that_the_file_holds_in_another_color_model_is_written_as_it_dr
     let rgb = Color::rgb(1.0, 0.0, 0.0);
     let cmyk = Color::cmyk(0.0, 1.0, 1.0, 0.0);
     let lab = Color::Lab { l: 50.0, a: 40.0, b: 20.0 };
-    for (mode, back, mix_stays) in [(Cmyk, rgb, false), (Cmyk, lab, false), (Cmyk, cmyk, true), (Rgb, rgb, true), (Rgb, lab, false)] {
+    // The document's mode, the back fill, whether that names a global swatch, and whether a mix stays live.
+    let cases = [
+        (Cmyk, rgb, false, false),
+        (Cmyk, rgb, true, false),
+        (Cmyk, lab, false, false),
+        (Cmyk, lab, true, true),
+        (Cmyk, cmyk, false, true),
+        (Rgb, rgb, false, true),
+        (Rgb, lab, false, false),
+        (Rgb, lab, true, true),
+    ];
+    // The color where the two squares overlap.
+    let overlap = |nodes: &[Arc<Node>]| {
+        let mut paths = vec![];
+        filled_paths(nodes, &mut paths);
+        let both = Rect::new(30.0, 20.0, 50.0, 50.0);
+        let near = |b: &Rect| (b.x0 - both.x0).abs() + (b.y0 - both.y0).abs() + (b.x1 - both.x1).abs() + (b.y1 - both.y1).abs() < 0.1;
+        paths.iter().find(|(b, _)| near(b)).unwrap_or_else(|| panic!("no overlap in {paths:?}")).1.to_cmyk()
+    };
+    for (mode, back, linked, mix_stays) in cases {
         for (id, stays) in [("pathfinder.hardMix", mix_stays), ("pathfinder.softMix", mix_stays), ("pathfinder.divide", true)] {
+            let mut made = None;
             let (n, _, p) = read_one(|doc| {
                 doc.color_mode = mode;
-                let members = vec![square(doc, Rect::new(10.0, 10.0, 50.0, 50.0), back), square(doc, Rect::new(30.0, 20.0, 70.0, 60.0), cmyk)];
+                let mut behind = square(doc, Rect::new(10.0, 10.0, 50.0, 50.0), back);
+                if linked {
+                    doc.swatches.push(Swatch { name: "Moss".into(), paint: solid(back), global: true, spot: false });
+                    behind.appearance.set_fill(Paint::Solid { color: back, swatch: Some("Moss".into()), tint: 1.0 });
+                }
+                let members = vec![behind, square(doc, Rect::new(30.0, 20.0, 70.0, 60.0), cmyk)];
                 let mut g = group(doc, members, false);
                 g.appearance = Appearance { effects: vec![fx(id, serde_json::json!({}))], ..Appearance::default() }.into();
-                g
+                made.insert(g).clone()
             });
-            let what = format!("{id}, {back:?} in {mode:?}");
+            let what = format!("{id}, {back:?} in {mode:?}, linked: {linked}");
             assert_eq!(p.contains("(Adobe Pathfinder)"), stays, "{what}: {p}");
             assert_eq!(n.appearance.effects.len(), usize::from(stays), "{what}: {:?}", n.appearance.effects);
+            if !stays {
+                let (want, got) = (overlap(&pieces_of(&made.unwrap())), overlap(&[n]));
+                assert!(want.iter().zip(got).all(|(w, g)| (w - g).abs() < 1e-3), "{what}: {got:?}, want {want:?}");
+            }
         }
     }
 }
