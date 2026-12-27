@@ -4,7 +4,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$temp = New-Item -ItemType Directory -Path ([IO.Path]::Combine([IO.Path]::GetTempPath(), [IO.Path]::GetRandomFileName()))
+$tempRoot = (Resolve-Path -LiteralPath ([IO.Path]::GetTempPath())).ProviderPath
+$tempPath = Join-Path $tempRoot ([IO.Path]::GetRandomFileName())
+$temp = New-Item -ItemType Directory -Path $tempPath
 $previousNoPrefs = $env:VECTORCRAFT_NO_PREFS
 $previousConfig = $env:VECTORCRAFT_CONFIG_DIR
 try {
@@ -32,8 +34,8 @@ try {
     $env:VECTORCRAFT_NO_PREFS = $previousNoPrefs
     $env:VECTORCRAFT_CONFIG_DIR = $previousConfig
     $resolvedTemp = (Resolve-Path -LiteralPath $temp.FullName).ProviderPath
-    $tempRoot = (Resolve-Path -LiteralPath ([IO.Path]::GetTempPath())).ProviderPath
-    if ([IO.Path]::GetDirectoryName($resolvedTemp) -eq [IO.Path]::TrimEndingDirectorySeparator($tempRoot)) {
+    if ($resolvedTemp -ceq $tempPath -and
+        -not ((Get-Item -LiteralPath $resolvedTemp -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         Remove-Item -LiteralPath $resolvedTemp -Recurse -Force
     }
 }
