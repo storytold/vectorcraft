@@ -41,6 +41,7 @@ mod install;
 mod kerning_classes;
 mod letter_grid;
 mod live_preview;
+mod localized_names;
 mod master_view;
 mod preview_well;
 mod window;
@@ -235,6 +236,8 @@ pub(crate) struct Studio {
     kern_delta: i16,
     #[serde(skip)]
     kerning_classes: kerning_classes::State,
+    #[serde(skip)]
+    localized_names: localized_names::State,
     #[serde(skip)]
     palette_notice: Option<(bool, String)>,
     #[serde(skip)]
@@ -5172,7 +5175,13 @@ mod tests {
                 ],
                 &["Preview alternate (0 for original)"],
             ),
-            ("Info", &[], &["Font metadata"], &["Version (for example 1.025)", "License text"], &[]),
+            (
+                "Info",
+                &["Localized names"],
+                &["Font metadata"],
+                &["Version (for example 1.025)", "License text", "Language tag (for example fr-FR)", "Localized text", "Set localized name"],
+                &[],
+            ),
         ];
         for (tab, closed, opened, controls, shared) in tabs {
             open_tab(&mut panel, tab);

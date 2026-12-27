@@ -9,6 +9,7 @@ use super::{
 use crate::cmd::fileio;
 use crate::font_export::{Features, FontMetadata, GlyphMetrics, KerningClass, KerningClasses, PairAdjustment, Style};
 use crate::font_kerning::{MAX_CLASS_NAME, MAX_CLASSES};
+use crate::font_metadata::{LocalizedField, LocalizedName, windows_language};
 pub(super) use craft_font_source::FontSource;
 use craft_font_source::{Contour, Error, Glyph, Limits, OutlineElement, PointKind};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape, Vec2};
@@ -24,6 +25,8 @@ pub(super) const LIMITATIONS: &str = "The drawing contains the chosen glyphs wit
 
 /// The most bytes of rules in one feature field.
 const MAX_RULE_BYTES: usize = 4096;
+/// The most localized names that an import tries to add. A font project holds 256.
+const MAX_NAME_RECORDS: usize = 1024;
 /// The most components in a recipe, and the most levels of recipes that build on each other.
 const MAX_COMPONENTS: usize = 8;
 /// The advances and coordinates that a font project holds.
@@ -815,5 +818,32 @@ fn metadata(info: &BTreeMap<String, Value>) -> FontMetadata {
             set(field, value.to_owned());
         }
     }
+    let records = info.get("openTypeNameRecords").and_then(Value::as_array).unwrap_or_default();
+    let mut tries = MAX_NAME_RECORDS;
+    // A name in the basic encoding (1) counts only when the full Unicode encoding (10) does not have it.
+    for encoding in [10, 1] {
+        for name in records.iter().filter_map(|record| localized_name(record, encoding)).filter(LocalizedName::is_valid) {
+            let known = metadata.localized_names.iter().any(|other| other.field == name.field && other.language == name.language);
+            if known || tries == 0 {
+                continue;
+            }
+            tries -= 1;
+            // A name that does not fit in the font's name table is left out.
+            let _ = metadata.set_localized_name(name);
+        }
+    }
     metadata
+}
+
+/// The name in an entry of `openTypeNameRecords`, when it is a Windows name in this encoding and a known language.
+fn localized_name(record: &Value, encoding: u16) -> Option<LocalizedName> {
+    let number = |key: &str| record.get(key).and_then(Value::as_int).and_then(|value| u16::try_from(value).ok());
+    if number("platformID")? != 3 || number("encodingID")? != encoding {
+        return None;
+    }
+    Some(LocalizedName {
+        language: windows_language(number("languageID")?)?.to_owned(),
+        field: LocalizedField::from_name_id(number("nameID")?)?,
+        text: record.get("string")?.as_str()?.to_owned(),
+    })
 }

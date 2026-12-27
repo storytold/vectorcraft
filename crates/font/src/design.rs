@@ -623,9 +623,9 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     let version = format!("{major}.{minor:03}");
     let names = [family.to_owned(), label.into(), format!("{version};{ps}"), format!("{family} {label}"), format!("Version {version}"), ps];
     let mut name = Name::new(names.into_iter().enumerate().map(|(i, s)| NameRecord::new(3, 1, 0x409, NameId::new(i as u16 + 1), s.into())).collect());
-    let supplementary_metadata = letters.plan.metadata.fields().any(|(_, _, value)| value.chars().any(|ch| ch > '\u{ffff}'));
+    let supplementary_metadata = letters.plan.metadata.is_supplementary();
     for (id, _, value) in letters.plan.metadata.fields().filter(|(_, _, value)| !value.is_empty()) {
-        let encoding = if value.chars().any(|ch| u32::from(ch) > 0xffff) {
+        let encoding = if crate::metadata::is_supplementary(value) {
             name.name_record.push(NameRecord::new(0, 4, 0, NameId::new(id), value.to_owned().into()));
             10
         } else {
@@ -837,9 +837,9 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         .and_then(|f| f.add_table(&Hmtx::new(metrics, vec![])))
         .and_then(|f| f.add_table(&os))
         .and_then(|f| f.add_table(&post))
-        .and_then(|f| f.add_table(&name))
         .and_then(|f| f.add_table(&cmap))
         .map_err(|e| e.to_string())?;
+    font.add_raw(Tag::new(b"name"), letters.plan.metadata.name_table(&name)?);
     if cff {
         font.add_table(&Maxp::new(count)).map_err(|e| e.to_string())?;
         if !letters.plan.is_variable() {

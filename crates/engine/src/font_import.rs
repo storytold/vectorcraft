@@ -778,7 +778,7 @@ fn read_input(command: &str, fields: &Map<String, Value>) -> crate::Result<Vec<u
 mod tests {
     use super::face::Outline;
     use super::*;
-    use crate::font_export::{GlyphMetrics, Letters, collect, export};
+    use crate::font_export::{GlyphMetrics, Letters, LocalizedField, LocalizedName, collect, export};
     use skrifa::{
         FontRef, GlyphId, MetadataProvider,
         instance::{LocationRef, Size},
@@ -970,6 +970,27 @@ mod tests {
         assert!(font.picture(0, &FontGlyph::Character('A')).is_some());
         assert!(font.picture(0, &FontGlyph::Character(' ')).is_none());
         assert!(font.picture(0, &FontGlyph::Named("A".into())).is_none());
+        Ok(())
+    }
+
+    /// A German name comes before the US English one in a font file, and an Esperanto one needs a table with language tags.
+    #[test]
+    fn an_import_takes_the_us_english_family_of_a_font_with_localized_names() -> Result<(), String> {
+        for language in ["de-DE", "eo"] {
+            let mut letters = Letters::from([('A', (Rect::new(30., 0., 220., 500.).to_path(0.1), 300))]);
+            let mut features = Features::default();
+            let name = LocalizedName { language: language.into(), field: LocalizedField::Family, text: "Afiso".into() };
+            assert!(features.metadata.set_localized_name(name)?);
+            features.apply(&mut letters)?;
+            for format in ["ttf", "otf", "woff", "woff2"] {
+                let font = export(&letters, "Poster", "", format)?;
+                assert_eq!(import(&font, "A")?.unknown[KEY]["family"], "Poster", "{format} {language}");
+                let decoded = face::decoded(&font)?;
+                let decoded = FontRef::new(decoded.as_deref().unwrap_or(&font)).map_err(|error| error.to_string())?;
+                let localized = decoded.localized_strings(skrifa::string::StringId::FAMILY_NAME).find(|name| name.language() == Some(language));
+                assert_eq!(localized.map(|name| name.to_string()).as_deref(), Some("Afiso"), "{format} {language}");
+            }
+        }
         Ok(())
     }
 

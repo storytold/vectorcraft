@@ -873,6 +873,32 @@ Use absolute HTTP or HTTPS URLs without credentials for website fields.
 Percent-encode unsupported characters, such as literal brackets in query
 strings, and use two hexadecimal digits after each percent sign.
 
+These fields and the family and style names are in US English. To add names
+in other languages, open **Localized names** on the **Info** tab, enter a
+language tag such as `fr-FR`, choose a name, type its text, and click
+**Set localized name**. Setting the same name again in a language replaces
+it. The list below the fields edits and removes the names.
+
+In `features.metadata`, `localizedNames` is a list of
+`{language, field, text}` objects. `field` is `family`, `style`,
+`fullName`, `copyright`, `trademark`, `manufacturer`, `designer`,
+`description`, `vendorUrl`, `designerUrl`, `license`, or `licenseUrl`. A
+font can have 256 localized names, with one text for each field in a
+language. All names of a font together can take about 60 KB as UTF-16 text.
+The size and URL rules above apply to the text. Only copyright,
+trademark, description, and license text can have several lines. A
+localized family or style does not change the full name, so add
+`fullName` as well when the font needs it.
+
+TTF, OTF, WOFF, and WOFF2 fonts store localized names in the `name` table
+under the Windows ID of the language, or under its tag when it has no ID.
+UFOZ stores them as `openTypeNameRecords`. It omits names in languages
+without a Windows ID, and `document.exportFont` reports that in `warnings`.
+Importing a UFO source reads the Unicode names of the Windows platform for
+the fields above and leaves out the other records. Importing a TTF, OTF, WOFF
+or WOFF2 font takes the family from its names and does not fill
+`localizedNames` or the other metadata.
+
 ### Glyph components and accent anchors
 
 Draw reusable shapes on mapped artboards. Leave the mapped artboard for a

@@ -801,6 +801,7 @@ impl Contents<'_> {
                 changed |= *value != before;
             }
         });
+        changed |= localized_names::show(ui, self.s, lang);
         changed
     }
 

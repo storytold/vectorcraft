@@ -19,6 +19,7 @@ craft-font-cff2 = { workspace = true }
 craft-font-cmap = { workspace = true }
 craft-font-color = { workspace = true }
 craft-font-features = { workspace = true }
+craft-font-info = { workspace = true }
 craft-font-metrics = { workspace = true }
 craft-geom = { workspace = true }
 craft-pathops = { workspace = true }

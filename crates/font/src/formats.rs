@@ -31,7 +31,7 @@ pub fn export(letters: &Letters, family: &str, pairs: &str, format: &str) -> Res
     Ok(bytes)
 }
 
-/// The font file in `format`, with a warning for each metric that the format cannot hold and that was left out. A font
+/// The font file in `format`, with a warning for the metrics and the localized names that the format cannot hold and that were left out. A font
 /// feature that the format would lose is an error.
 pub fn export_with_warnings(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<(Vec<u8>, Vec<&'static str>), String> {
     letters.check_format(format)?;
@@ -430,6 +430,29 @@ fn ufo_windows_extents(letters: &Letters, ascent: i16, descent: i16) -> (f64, f6
     })
 }
 
+/// The localized names as `openTypeNameRecords` of a UFO, which has a number for each language and no language tags.
+fn ufo_name_records(metadata: &crate::metadata::FontMetadata, warnings: &mut Vec<&'static str>) -> String {
+    let mut records = String::new();
+    let mut left_out = false;
+    for name in &metadata.localized_names {
+        let Some(language) = name.windows_language_id() else {
+            left_out = true;
+            continue;
+        };
+        let encoding = if crate::metadata::is_supplementary(&name.text) { 10 } else { 1 };
+        let id = name.field.name_id();
+        let text = vectorcraft_svg::xml_escape(&name.text).replace('\r', "&#13;");
+        let _ = write!(
+            records,
+            "<dict><key>nameID</key><integer>{id}</integer><key>platformID</key><integer>3</integer><key>encodingID</key><integer>{encoding}</integer><key>languageID</key><integer>{language}</integer><key>string</key><string>{text}</string></dict>"
+        );
+    }
+    if left_out {
+        warnings.push("UFOZ omits localized names in languages without a Windows language ID.");
+    }
+    if records.is_empty() { records } else { format!("<key>openTypeNameRecords</key><array>{records}</array>") }
+}
+
 fn source(letters: &Letters, family: &str, pairs: &str, format: &str, warnings: &mut Vec<&'static str>) -> Result<Vec<u8>, String> {
     let metrics = letters.plan.font_metrics;
     let (ascent, descent) = metrics.vertical(letters.baseline);
@@ -527,6 +550,7 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str, warnings: 
         let value = vectorcraft_svg::xml_escape(value).replace('\r', "&#13;");
         let _ = write!(properties, "<key>{key}</key><string>{value}</string>");
     }
+    properties.push_str(&ufo_name_records(metadata, warnings));
     put(
         "fontinfo.plist",
         plist(&format!(
@@ -648,6 +672,62 @@ mod tests {
         assert!(FontMetadata { vendor_url: "https://example.com/<license>".into(), ..Default::default() }.validate().is_err());
         assert!(FontMetadata { vendor_url: "https://256.256.256.256/".into(), ..Default::default() }.validate().is_err());
         assert!(FontMetadata { designer_url: "https://example.com:8443/@designer".into(), ..Default::default() }.validate().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn localized_names_are_written_beside_the_us_english_names() -> Result<(), String> {
+        use crate::{
+            metadata::{FontMetadata, LocalizedField, LocalizedName},
+            opentype::Features,
+        };
+        use skrifa::{FontRef, MetadataProvider as _, raw::TableProvider as _, string::StringId};
+        let names = [
+            ("de-DE", LocalizedField::Family, "Plakat"),
+            ("ja-JP", LocalizedField::Family, "𠮷書体"),
+            ("fr-FR", LocalizedField::License, "Sous <licence>"),
+            ("eo", LocalizedField::Style, "Regula"),
+        ];
+        let localized_names = names.map(|(language, field, text)| LocalizedName { language: language.into(), field, text: text.into() }).to_vec();
+        let mut letters = sample();
+        Features { metadata: FontMetadata { localized_names, ..Default::default() }, ..Default::default() }.apply(&mut letters)?;
+        for format in ["ttf", "otf"] {
+            let bytes = export(&letters, "Proof", "", format)?;
+            let font = FontRef::new(&bytes).map_err(|error| error.to_string())?;
+            for (language, field, text) in names {
+                let id = StringId::new(field.name_id());
+                let written = font.localized_strings(id).find(|name| name.language() == Some(language)).map(|name| name.to_string());
+                assert_eq!(written.as_deref(), Some(text), "{format} {language}");
+            }
+            let family = font.localized_strings(StringId::new(LocalizedField::Family.name_id())).english_or_first();
+            assert_eq!(family.map(|name| name.to_string()).as_deref(), Some("Proof"), "{format}");
+            let cmap = font.cmap().map_err(|error| error.to_string())?;
+            assert!(
+                cmap.encoding_records().iter().any(|record| (record.platform_id() as u16, record.encoding_id()) == (3, 10)),
+                "a name outside of the basic plane needs a full Unicode mapping"
+            );
+        }
+
+        let svg = String::from_utf8(export(&letters, "Proof", "", "svg")?).map_err(|error| error.to_string())?;
+        assert!(svg.contains("localizedNames") && svg.contains("Sous &lt;licence&gt;"));
+
+        let (ufoz, warnings) = export_with_warnings(&letters, "Proof", "", "ufoz")?;
+        assert_eq!(warnings, ["UFOZ omits localized names in languages without a Windows language ID."]);
+        let files = vectorcraft_zip::Archive::open(&ufoz, 20).map_err(|error| format!("{error:?}"))?;
+        let info = files.read("Proof.ufo/fontinfo.plist", 8192).map_err(|error| format!("{error:?}"))?.ok_or("Missing font information")?;
+        let info = String::from_utf8(info).map_err(|error| error.to_string())?;
+        for record in [
+            "<key>nameID</key><integer>1</integer><key>platformID</key><integer>3</integer><key>encodingID</key><integer>10</integer><key>languageID</key><integer>1041</integer>",
+            "<key>languageID</key><integer>1036</integer><key>string</key><string>Sous &lt;licence&gt;</string>",
+        ] {
+            assert!(info.contains(record), "{info}");
+        }
+        assert!(!info.contains("Regula"));
+
+        let only = LocalizedName { language: "eo".into(), field: LocalizedField::Style, text: "Regula".into() };
+        let mut warned = Vec::new();
+        let records = ufo_name_records(&FontMetadata { localized_names: vec![only], ..Default::default() }, &mut warned);
+        assert_eq!((records.as_str(), warned), ("", warnings), "a source without a name that it can hold has no list");
         Ok(())
     }
 

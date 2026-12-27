@@ -17,6 +17,7 @@ use skrifa::{
             loca::LocaGlyph,
         },
     },
+    string::{LocalizedString, StringId},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -158,10 +159,18 @@ impl<'a> Face<'a> {
         self.true_type
     }
 
-    /// The first readable name with this id.
+    /// The US English name with this id, or the first readable one. Only Unicode names count.
     pub(super) fn name(&self, id: u16) -> Option<String> {
-        let names = self.face.names();
-        names.into_iter().find(|record| record.name_id == id && record.is_unicode()).and_then(|record| record.to_string())
+        let table = self.font.name().ok()?;
+        let names = || {
+            let records = table.name_record().iter().filter(|record| record.name_id() == StringId::new(id) && record.is_unicode());
+            // A damaged name comes out empty.
+            records.map(|record| LocalizedString::new(&table, record)).filter(|name| name.chars().next().is_some())
+        };
+        names()
+            .find(|name| name.language().is_some_and(|language| language.eq_ignore_ascii_case("en-US")))
+            .or_else(|| names().next())
+            .map(|name| name.to_string())
     }
 
     /// The Unicode mappings of the font.
