@@ -905,7 +905,7 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, choices: &DxfChoices) -> R
             // The drawing placed is the one the dialog showed, not the file as it is on disk now;
             // its link and the journal keep the path.
             if let Some(path) = &source.path {
-                app.placing.bytes_next = Some((path.clone(), source.file.clone()));
+                app.placing.bytes_next = Some((path.clone(), Arc::clone(&source.file.bytes)));
             }
             app.placing.select_on_failure = user_selection.clone();
             let r = crate::place::run_for_user(app, &p).map(|_| ());

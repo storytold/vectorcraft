@@ -284,7 +284,7 @@ pub struct Placing {
     /// The path and the bytes of a drawing placed through its import options: the next place of
     /// that path ([`crate::place::run_for_user`]) places these bytes, the ones the dialog showed,
     /// instead of reading the file again.
-    pub(crate) bytes_next: Option<(String, vectorcraft_engine::cmd::place::GivenBytes)>,
+    pub(crate) bytes_next: Option<(String, Arc<Vec<u8>>)>,
     /// A deferred paste awaiting its own Swatch Conflict dialog.
     swatch_paste: Option<PendingSwatch>,
     /// Set by unit tests whose app reads the files the user places off the UI thread.
@@ -408,7 +408,7 @@ pub fn start(app: &mut VectorcraftApp, p: &Value, dropped: bool) -> Result<Value
 
 /// The bytes [`Placing::bytes_next`] holds for the file `p`'s `path` names, taken; `None` (and the
 /// bytes dropped) for any other place.
-pub(crate) fn given_bytes(app: &mut VectorcraftApp, p: &Value) -> Option<vectorcraft_engine::cmd::place::GivenBytes> {
+pub(crate) fn given_bytes(app: &mut VectorcraftApp, p: &Value) -> Option<Arc<Vec<u8>>> {
     let (path, bytes) = app.placing.bytes_next.take()?;
     (p.get("path").and_then(Value::as_str) == Some(path.as_str())).then_some(bytes)
 }

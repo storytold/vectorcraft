@@ -244,6 +244,31 @@ fn a_shared_file_is_held_once_while_it_opens() {
     assert_eq!(Arc::strong_count(&inks), 1);
 }
 
+/// An image placed from a file read already, embedded or linked, has the buffer the place was given,
+/// or a copy cut to size of a buffer with much spare room.
+#[test]
+fn a_placed_image_keeps_the_buffer_it_was_given() {
+    use std::sync::Arc;
+    let mut png = std::io::Cursor::new(vec![]);
+    image::RgbImage::from_pixel(5, 3, image::Rgb([40, 160, 90])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let png = share_file(png.into_inner());
+    let kept = |file: &Arc<Vec<u8>>, link: bool| {
+        let mut s = session();
+        let job = s.prepare_place(&json!({"path": "placed-buffer.png", "link": link})).unwrap();
+        let read = job.with_bytes(Arc::clone(file)).read().unwrap();
+        s.place_read(read).unwrap();
+        s.doc().unwrap().doc.images.values().next().unwrap().bytes.clone()
+    };
+    for link in [false, true] {
+        assert!(Arc::ptr_eq(&kept(&png, link), &png), "link: {link}");
+    }
+    let mut roomy = Vec::with_capacity(png.len() + 4096);
+    roomy.extend_from_slice(&png);
+    let image = kept(&Arc::new(roomy), false);
+    assert_eq!(image, png);
+    assert_eq!(image.capacity(), image.len());
+}
+
 /// A file held past its read is the shared buffer itself, except one with much spare room at its end.
 #[test]
 fn to_shared_copies_borrowed_bytes_and_buffers_with_excess_capacity() {
@@ -310,18 +335,10 @@ fn only_a_placed_or_pasted_image_whose_inks_became_rgb_is_decoded_again() {
 /// right colors, and the reply doesn't say so.
 #[test]
 fn a_placed_or_pasted_image_that_cannot_be_decoded_again_keeps_its_colors_with_a_note() {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use vectorcraft_color::cms;
     if !crate::tests::in_own_process("cmd::fileio::tests_tiffbmp::a_placed_or_pasted_image_that_cannot_be_decoded_again_keeps_its_colors_with_a_note")
     {
         return;
-    }
-    /// A file whose bytes can be read once.
-    struct ReadOnce(Vec<u8>, AtomicBool);
-    impl AsRef<[u8]> for ReadOnce {
-        fn as_ref(&self) -> &[u8] {
-            if self.1.swap(true, Ordering::Relaxed) { &[] } else { &self.0 }
-        }
     }
     let file = inks_tiff(true, None);
     let pixels = |s: &Session| s.doc().unwrap().doc.images.values().map(|blob| blob.bytes.to_vec()).collect::<Vec<_>>();
@@ -333,7 +350,8 @@ fn a_placed_or_pasted_image_that_cannot_be_decoded_again_keeps_its_colors_with_a
         let mut s = session();
         use_cmyk(cms::GENERIC_CMYK, true);
         let job = s.prepare_place(&json!({"path": "see-through.tif", "link": false})).unwrap();
-        let read = job.with_bytes(std::sync::Arc::new(ReadOnce(file.clone(), AtomicBool::new(false)))).read().unwrap();
+        // The file can be read once.
+        let read = job.with_bytes(share_file(file.clone())).read().unwrap().with_file_now(vec![]);
         use_cmyk(cms::DEVICE_CMYK, true);
         let now = ImagePolicies::of(&s.doc().unwrap().doc);
         assert!(!read.follows(&now), "to decode again");
@@ -365,19 +383,10 @@ fn a_placed_or_pasted_image_that_cannot_be_decoded_again_keeps_its_colors_with_a
 /// loaded under the name of that one, and has no note then.
 #[test]
 fn a_placed_image_is_decoded_again_for_another_profile_of_the_same_name() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use vectorcraft_color::cms;
     const NAME: &str = "Test Press Loaded Twice";
     if !crate::tests::in_own_process("cmd::fileio::tests_tiffbmp::a_placed_image_is_decoded_again_for_another_profile_of_the_same_name") {
         return;
-    }
-    /// A file whose bytes can't be read while the flag is set.
-    struct Away(Vec<u8>, Arc<AtomicBool>);
-    impl AsRef<[u8]> for Away {
-        fn as_ref(&self) -> &[u8] {
-            if self.1.load(Ordering::Relaxed) { &[] } else { &self.0 }
-        }
     }
     let load_as_name = |space: &str| {
         cms::register_icc(&cms::icc_bytes(space).unwrap(), Some(NAME.into())).unwrap();
@@ -386,16 +395,14 @@ fn a_placed_image_is_decoded_again_for_another_profile_of_the_same_name() {
     let file = inks_tiff(true, None);
     let mut s = session();
     use_cmyk(cms::GENERIC_CMYK, true);
-    let away = Arc::new(AtomicBool::new(false));
     let job = s.prepare_place(&json!({"path": "see-through.tif", "link": false})).unwrap();
-    let read = job.with_bytes(Arc::new(Away(file.clone(), Arc::clone(&away)))).read().unwrap();
+    let read = job.with_bytes(share_file(file.clone())).read().unwrap();
 
     load_as_name(cms::FOGRA51_CMYK);
     let first_profile = raster_image(&file).unwrap().blob.bytes.to_vec();
-    away.store(true, Ordering::Relaxed);
     let now = ImagePolicies::of(&s.doc().unwrap().doc);
-    let read = read.with_policies(now).unwrap();
-    away.store(false, Ordering::Relaxed);
+    // The file can't be read for the first profile, and can be again after that.
+    let read = read.with_file_now(vec![]).with_policies(now).unwrap().with_file_now(file.clone());
     assert!(read.follows(&ImagePolicies::of(&s.doc().unwrap().doc)), "it isn't tried again for the same profile");
 
     load_as_name(cms::FOGRA52_CMYK);

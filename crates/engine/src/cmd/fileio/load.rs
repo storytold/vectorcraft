@@ -1404,7 +1404,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
 
 /// [`load_with`] of a file the caller shares, read without a copy of the whole file
 /// ([`FileBytes::Shared`]).
-pub(super) fn load_shared_with(name: &str, bytes: &Arc<Vec<u8>>, opts: &LoadOptions) -> Result<Loaded> {
+pub(crate) fn load_shared_with(name: &str, bytes: &Arc<Vec<u8>>, opts: &LoadOptions) -> Result<Loaded> {
     load_through(name, FileBytes::Shared(bytes), opts, None)
 }
 
@@ -1492,7 +1492,7 @@ impl<'a> FileBytes<'a> {
     }
 
     /// The file read as a raster image.
-    fn raster_image(self) -> Result<RasterImage> {
+    pub(crate) fn raster_image(self) -> Result<RasterImage> {
         match self {
             Self::Borrowed(bytes) => raster_image(bytes),
             Self::Shared(bytes) => raster_image_shared(bytes),

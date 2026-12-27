@@ -198,7 +198,14 @@ struct PsdPlaceInfo {
 }
 
 /// [`load_into`], with the slices of a PSD or PSB file that `importSlices` brings in.
-fn load_sliced(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, given: Option<&[u8]>, limit: f64) -> Result<(Loaded, PsdPlaceInfo)> {
+fn load_sliced(
+    p: &Value,
+    cmd: &str,
+    board: Option<Rect>,
+    link_pdf: bool,
+    given: Option<&Arc<Vec<u8>>>,
+    limit: f64,
+) -> Result<(Loaded, PsdPlaceInfo)> {
     let mut psd = PsdPlaceInfo::default();
     let l = load_into(p, cmd, board, link_pdf, given, &mut psd, (None, limit))?;
     Ok((l, psd))
@@ -323,7 +330,7 @@ pub(crate) fn text_document(name: &str, bytes: &[u8], p: &Value) -> Result<Optio
 fn load_psd_art(
     name: String,
     format: &'static Format,
-    src: &fileio::importer::PlaceSource<'_, '_>,
+    src: &fileio::importer::PlaceSource<'_>,
     p: &Value,
     cmd: &str,
     opts: &fileio::LoadOptions,
@@ -450,7 +457,7 @@ fn load_into(
     cmd: &str,
     board: Option<Rect>,
     link_pdf: bool,
-    given: Option<&[u8]>,
+    given: Option<&Arc<Vec<u8>>>,
     psd: &mut PsdPlaceInfo,
     (placed, limit): (Option<Affine>, f64),
 ) -> Result<Loaded> {
@@ -535,7 +542,12 @@ fn load_into(
         return load_psd_art(name, format, &src, p, cmd, &opts, psd);
     }
     if format.raster {
-        let img = fileio::raster_image(&src.bytes)?;
+        let file = fileio::FileBytes::Shared(&src.bytes);
+        let mut img = file.raster_image()?;
+        // The document holds the file's own buffer: a given one with much spare room is cut to size.
+        if Arc::ptr_eq(&img.blob.bytes, &src.bytes) {
+            img.blob.bytes = file.to_shared();
+        }
         let (sx, sy) = pt_per_px(img.ppi);
         let natural = Rect::new(0.0, 0.0, img.width as f64 * sx, img.height as f64 * sy);
         let link = src.path.map(|path| super::links::link_info(path, &src.bytes));
@@ -566,22 +578,15 @@ fn load_into(
         // carries neither an editor's copy of its art nor a VectorCraft document
         // ([`fileio::LoadOptions::text_as_for`]); the file read for that check is the one the page
         // is read from.
+        let shared = fileio::FileBytes::Shared(&src.bytes);
         let opened = (opts.text_as_default.is_some_and(|t| t != opts.text_as)
             && (format.id == "pdf" || (format.id == "ai" && opts.text_as_default_for_ai)))
-            .then(|| vectorcraft_pdf::open_pdf(&src.bytes, opts.password.as_deref()).ok())
+            .then(|| shared.open_pdf(opts.password.as_deref()).ok())
             .flatten();
         if let Some(o) = &opened {
             opts.text_as = opts.text_as_for(format.id, fileio::carries_copy(o));
         }
-        let a = pdf_art(
-            src.name,
-            (fileio::FileBytes::Borrowed(&src.bytes), opened.as_ref(), true),
-            Some(super::links::LinkBase::file(src.path)),
-            page,
-            opts,
-            !crop,
-            cmd,
-        )?;
+        let a = pdf_art(src.name, (shared, opened.as_ref(), true), Some(super::links::LinkBase::file(src.path)), page, opts, !crop, cmd)?;
         let art = Art::Vector { src: Box::new(a.doc), nodes: a.nodes, clip: a.clip };
         return Ok(Loaded { name, format, art, natural: a.frame, warnings: a.warnings, link: None, board: None });
     }
@@ -609,7 +614,7 @@ fn load_into(
         // Of the open options, only a DXF or DWG drawing's apply (the colour mode stays the file's).
         // Its path finds the files it links to (a DXF drawing's external references, an SVG's images).
         let o = fileio::LoadOptions { dxf: opts.dxf, path: src.path.map(str::to_string), ..Default::default() };
-        let mut l = fileio::load_with(src.name, &src.bytes, &o)?;
+        let mut l = fileio::load_shared_with(src.name, &src.bytes, &o)?;
         // An Affinity file whose native document couldn't be read is only its preview: it
         // must never silently stand in for the art.
         if l.preview_only {
@@ -735,13 +740,7 @@ fn svg_measurement_art(node: &Node, painted: bool) -> Option<Cow<'_, Node>> {
 /// The file `src` (named `name`) holding `bytes`, read by importer plug-in `plugin` with `p`'s
 /// `params`, as art to place: its objects in paint order, guides left out, in a group whose natural
 /// box is the bounds of what they draw. The placed group is embedded and its image links are kept.
-fn plugin_art(
-    name: String,
-    src: &fileio::importer::PlaceSource<'_, '_>,
-    plugin: &vectorcraft_plugins::Plugin,
-    p: &Value,
-    cmd: &str,
-) -> Result<Loaded> {
+fn plugin_art(name: String, src: &fileio::importer::PlaceSource<'_>, plugin: &vectorcraft_plugins::Plugin, p: &Value, cmd: &str) -> Result<Loaded> {
     let (format, mut doc, warnings) = fileio::importer::read_for_place(src, plugin, p, cmd)?;
     let layers = std::mem::take(&mut doc.layers);
     let nodes: Vec<Node> = layers.iter().flat_map(|l| layer_objects(l, false)).collect();
@@ -1515,13 +1514,11 @@ pub struct PlaceJob {
     /// Color Settings' policies for the image it embeds in the document, with the document's color
     /// settings, which inks that can't be kept become RGB in.
     policies: fileio::ImagePolicies,
-    /// The bytes of the file `path` names, read already: those [`PlaceJob::with_bytes`] was given, or
-    /// those [`PlaceJob::read`] read, which it keeps only when inks of an image became RGB.
-    bytes: Option<GivenBytes>,
+    /// The bytes of the file `path` names, read already: those [`PlaceJob::with_bytes`] was given, kept
+    /// until the file is placed, or those [`PlaceJob::read`] read, which it keeps only when inks of an
+    /// image became RGB.
+    bytes: Option<Arc<Vec<u8>>>,
 }
-
-/// The bytes of a file read already, shared with whoever read them ([`PlaceJob::with_bytes`]).
-pub type GivenBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
 /// A file [`PlaceJob::read`] read, which [`Session::place_read`] places.
 pub struct PlaceRead {
@@ -1552,8 +1549,10 @@ impl PlaceJob {
 
     /// The job placing `bytes` as the file its `path` names, which [`PlaceJob::read`] then does not
     /// read again: the placed object's link and the journaled params keep the path. Without a
-    /// `path` the bytes are not used.
-    pub fn with_bytes(mut self, bytes: GivenBytes) -> Self {
+    /// `path` the bytes are not used. An image that keeps its file's bytes and a linked placed
+    /// document hold `bytes` itself, unless a buffer of the same file is held already or `bytes` has
+    /// much spare room at its end ([`fileio::FileBytes::to_shared`]).
+    pub fn with_bytes(mut self, bytes: Arc<Vec<u8>>) -> Self {
         self.bytes = Some(bytes);
         self
     }
@@ -1568,7 +1567,7 @@ impl PlaceJob {
         crate::cancel::check()?;
         let given = self.bytes.is_some();
         if !given {
-            self.bytes = fileio::importer::place_bytes(&self.params, PLACE)?.map(|bytes| Arc::new(bytes) as GivenBytes);
+            self.bytes = fileio::importer::place_bytes(&self.params, PLACE)?;
         }
         let (loaded, psd, inks) = self.decode()?;
         if !given && inks.is_none() {
@@ -1583,8 +1582,7 @@ impl PlaceJob {
     /// the colors those have. A linked placed document gives none: its art is kept apart from the color
     /// settings, and reading the file again gives the same art.
     fn decode(&self) -> Result<(Loaded, PsdPlaceInfo, Option<fileio::InkColors>)> {
-        let bytes: Option<&[u8]> = self.bytes.as_deref().map(AsRef::as_ref);
-        let read = || load_sliced(&self.params, PLACE, self.target, true, bytes, self.limit);
+        let read = || load_sliced(&self.params, PLACE, self.target, true, self.bytes.as_ref(), self.limit);
         let (read, inks) = fileio::with_ink_colors(self.policies.color_settings(), read);
         let (loaded, psd) = read?;
         let inks = inks.filter(|_| !matches!(loaded.art, Art::Document(..)));
@@ -1617,6 +1615,13 @@ fn images_read(art: &Art) -> Vec<bool> {
 }
 
 impl PlaceRead {
+    /// This read of a file that holds `bytes` from now on: what decoding it again reads (tests).
+    #[cfg(test)]
+    pub(crate) fn with_file_now(mut self, bytes: Vec<u8>) -> Self {
+        self.job.bytes = Some(fileio::share_file(bytes));
+        self
+    }
+
     /// Whether the art comes into a document as `policies` take it, so that
     /// [`Self::with_policies`] has nothing to change.
     pub fn follows(&self, policies: &fileio::ImagePolicies) -> bool {
@@ -2034,7 +2039,7 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
     let target = board_at(&st.doc, at);
     let limit = st.doc.coord_limit();
     if loaded.board.is_some() && target != read_for {
-        loaded = load_into(p, PLACE, target, true, bytes.as_deref().map(AsRef::as_ref), &mut PsdPlaceInfo::default(), (None, limit))?;
+        loaded = load_into(p, PLACE, target, true, bytes.as_ref(), &mut PsdPlaceInfo::default(), (None, limit))?;
     }
     // An HP-GL plot at its size keeps the pages that stay on the canvas where it is placed: it is
     // read again when Replace places it elsewhere (maybe scaled or turned with the image it
@@ -2047,7 +2052,7 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
             None => Affine::translate(at.or_else(|| st.doc.artboards.first().map(|a| a.rect.center())).unwrap_or_default().to_vec2()),
         };
         if read_limit != limit || hpgl_placed(p, read_for, PLACE)?.is_none_or(|m| m.as_coeffs() != placed.as_coeffs()) {
-            loaded = load_into(p, PLACE, target, true, bytes.as_deref().map(AsRef::as_ref), &mut PsdPlaceInfo::default(), (Some(placed), limit))?;
+            loaded = load_into(p, PLACE, target, true, bytes.as_ref(), &mut PsdPlaceInfo::default(), (Some(placed), limit))?;
         }
     }
     // Type reflows rather than scales: its frame takes the size it is placed at.
