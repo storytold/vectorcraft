@@ -28,8 +28,9 @@ avif = ["vectorcraft-import/avif"]
 craft-objects = ["dep:craft-objects", "dep:md-5"]
 # The upstream ZIP writer selects the browser random source on wasm32. Native archives remain
 # available in all engine builds; the browser-facing apps opt in on wasm, while an engine-only
-# embedder can supply its own randomness backend and use non-archive material formats.
-material-archives = ["dep:craft-zip"]
+# embedder can supply its own randomness backend and use non-archive material formats. The reader of
+# editable font sources (UFOZ archives) uses the same ZIP crate, so it comes with this feature.
+material-archives = ["dep:craft-zip", "dep:craft-font-source", "dep:craft-plist"]
 
 [dependencies]
 # Which paths stored in documents may be opened.
@@ -37,8 +38,6 @@ craft-docpath = { workspace = true }
 craft-font-store = { workspace = true }
 craft-font-cmap = { workspace = true }
 craft-font-metrics = { workspace = true }
-craft-font-source = { workspace = true }
-craft-plist = { workspace = true }
 craft-proof = { workspace = true }
 craft-geom = { workspace = true }
 craft-texture = { workspace = true }
@@ -132,10 +131,14 @@ windows-native-keyring-store = "1.1"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 craft-zip = { workspace = true, optional = true }
+craft-font-source = { workspace = true, optional = true }
+craft-plist = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # `lenient` reads the plug-in archives of cmd/plugin.rs, with each entry's Unix file type.
 craft-zip = { workspace = true, features = ["lenient"] }
+craft-font-source = { workspace = true }
+craft-plist = { workspace = true }
 craft-font-catalog = { workspace = true }
 craft-material-source = { workspace = true, features = ["net"] }
 # The MAC that `grants.json` carries (grant_keys.rs) and the random key it is made with, which the

@@ -17,6 +17,10 @@ use skrifa::{
 use std::collections::BTreeMap;
 use vectorcraft_doc::{Appearance, Document, Node};
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
+mod source;
+#[cfg(all(target_arch = "wasm32", not(feature = "material-archives")))]
+#[path = "font_import/source_unavailable.rs"]
 mod source;
 mod woff2;
 
