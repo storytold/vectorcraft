@@ -400,7 +400,8 @@ fn a_refused_swatch_or_recent_color_leaves_the_color_guides_base() {
     });
     app.ui.color_guide_base = Some(Color::WHITE);
     let paints = crate::panels::current_paints(&app);
-    let clicks: [(&str, fn(&mut VectorcraftApp)); 3] = [
+    type Click = fn(&mut VectorcraftApp);
+    let clicks: [(&str, Click); 3] = [
         ("a swatch", |app| clicked(app, "Ink", none())),
         ("a swatch with Alt", |app| clicked(app, "Ink", alt())),
         ("a recent color", |app| apply_recent(app, Color::BLACK, false)),
