@@ -964,6 +964,10 @@ impl Report {
         let told = elsewhere.is_some();
         if let Some(message) = elsewhere {
             app.status(message);
+            // The bar translates the sentence of an error apart from its detail line.
+            if let Err(failure) = &result {
+                app.ui.status_font_error = Some((app.ui.status.clone(), failure.error.clone()));
+            }
         }
         let studio = app.ui.font_studio.as_mut().filter(|studio| studio.uid == uid).or_else(|| app.ui.font_drafts.get_mut(&self.uid));
         let running = |running: &mut Running| Weak::ptr_eq(&Arc::downgrade(&running.ticket), &self.ticket);
@@ -2460,6 +2464,38 @@ mod tests {
         assert_eq!(fonts.generation(), 0);
         let error = failed(&panel).unwrap().error;
         assert_eq!(panel.app().ui.status, error.replace('\n', " "));
+    }
+
+    /// The status bar translates the sentence of a failed install and shows the glyph that it names as it is.
+    #[test]
+    fn a_failed_install_that_names_a_glyph_is_translated_in_the_status_bar() {
+        use crate::chrome::status_message;
+        use crate::i18n::{Lang, LangExt, in_language, tr_ctx_row};
+
+        let german = Lang::from_code("de").unwrap();
+        let sentence = "an inline graphic has no glyphs";
+        let translated = tr_ctx_row(german, "@msg", sentence).unwrap();
+        assert_ne!(translated, sentence);
+        let (mut panel, fonts, _dir) = window();
+        let held = fonts.take_turn();
+        press(&mut panel, "Install");
+        let report = report(&panel, &fonts, super::Job::Install);
+        if let Some(studio) = panel.app().ui.font_studio.as_mut() {
+            studio.open = false;
+        }
+        report.finish(&mut panel.app(), Err(super::Failure { error: format!("{sentence}\nA"), drawing: true }), None);
+        let english = format!("{sentence} A");
+        assert_eq!(panel.app().ui.status, english);
+        assert_eq!(in_language(Lang::EN, || status_message(&panel.app())), english);
+        assert_eq!(in_language(german, || status_message(&panel.app())), format!("{translated} A"));
+        // A detail that holds a line break stays on the line too.
+        panel.app().ui.status_font_error = Some((english.clone(), format!("{sentence}\nA\nB")));
+        assert_eq!(in_language(german, || status_message(&panel.app())), format!("{translated} A B"));
+        // The same line from elsewhere is an ordinary message.
+        panel.app().status(english.as_str());
+        assert!(panel.app().ui.status_font_error.is_none());
+        drop(held);
+        crate::background::wait_lookups(&mut panel.app());
     }
 
     /// A font removed outside the window, for one by a command or another app, is not installed again.

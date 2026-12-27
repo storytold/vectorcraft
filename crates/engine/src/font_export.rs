@@ -1785,12 +1785,12 @@ pub(crate) fn update_linked_metrics(session: &mut crate::Session, p: &Value) -> 
         for &ch in features.glyph_metric_links.keys() {
             if !features.glyph_metrics.contains_key(&ch) {
                 let glyphs = collect_for_metric_defaults(doc, sequence, baseline, auto_space, margin, &features, ch)?;
-                let (outline, advance) = glyphs.get(&ch).ok_or("Enter one mapped character.")?;
+                let (outline, _) = glyphs.get(&ch).ok_or("Enter one mapped character.")?;
                 if outline.is_empty() {
                     return Err("Draw the glyph before linking its metrics.".into());
                 }
-                let left_bearing = features.default_bearing(&glyphs, ch)?;
-                features.glyph_metrics.insert(ch, GlyphMetrics { advance: *advance, left_bearing });
+                let metrics = features.default_metrics(&glyphs, ch)?;
+                features.glyph_metrics.insert(ch, metrics);
             }
         }
         let format = if features.true_type_bearings == Some(false) { "otf" } else { "ttf" };
@@ -3938,6 +3938,25 @@ mod tests {
         for (command, params) in [("document.setFontSettings", save), ("document.exportFont", export)] {
             let error = session.execute(command, &params).unwrap_err().to_string();
             assert!(error.contains("Use an advance of 0 for a combining mark in a font that positions marks.\n\u{300}"), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_link_of_one_bearing_of_a_positioned_mark_exports() -> crate::Result<()> {
+        let doc = component_artboards(&[('A', Some(Rect::new(0., 0., 200., 600.))), ('\u{301}', Some(Rect::new(0., 0., 60., 80.)))])?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        for side in ["left", "right"] {
+            let features = json!({
+                "baseAnchors": "A=top:220:700",
+                "markAnchors": "\u{301}=top:30:0",
+                "glyphMetricLinks": {"\u{301}": {side: {"glyph": "A", "metric": side, "offset": 10}}},
+            });
+            let result = session.execute("document.updateLinkedFontMetrics", &json!({"features": features}))?;
+            let updated = &result["features"];
+            assert_eq!(updated["glyphMetrics"]["\u{301}"]["advance"], 0, "{side}: {updated}");
+            session.execute("document.exportFont", &json!({"format": "ttf", "family": "Marks", "features": updated}))?;
         }
         Ok(())
     }

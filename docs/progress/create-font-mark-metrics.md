@@ -1,0 +1,1 @@
+Set custom metrics and Update linked metrics in Create Font give a combining mark an advance of 0 when the font positions marks. When only one bearing of such a mark has a link, the advance stays 0 and the other bearing changes. A combining character with only base anchors is a base glyph and keeps its advance.

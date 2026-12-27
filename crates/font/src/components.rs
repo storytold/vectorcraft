@@ -64,6 +64,12 @@ impl Anchors {
         is_nonspacing_mark(ch) && (self.marks.contains_key(&ch) || !self.bases.contains_key(&ch))
     }
 
+    /// Whether custom metrics of `ch` need an advance of 0: shaping gives every combining mark a zero advance in a font
+    /// that positions marks.
+    pub(crate) fn needs_zero_advance(&self, ch: char) -> bool {
+        self.is_mark(ch) && self.positions_marks()
+    }
+
     pub(crate) fn check_weight_anchors(&self, base: char, master: char, check_horizontal: bool) -> Result<(), String> {
         let active = self.active_classes();
         let moves = |regular: &Coordinate, heavy: &Coordinate| regular[1] != heavy[1] || check_horizontal && regular[0] != heavy[0];
@@ -475,11 +481,21 @@ pub fn apply(
     Ok(anchors)
 }
 
+/// The character that an anchor rule names, whether or not an artboard is mapped to it.
+fn named_glyph(text: &str) -> Result<char, String> {
+    glyph_character(text).ok_or_else(|| format!("Use one mapped glyph character.\n{text}"))
+}
+
 /// The combining marks that attach to a base anchor, which export gives an advance of 0. Empty when the anchor rules
 /// cannot be read.
 pub fn attached_marks(bases: &str, marks: &str) -> std::collections::BTreeSet<char> {
-    let glyph = |text: &str| glyph_character(text).ok_or_else(|| format!("Use one mapped glyph character.\n{text}"));
-    attached_marks_for(bases, marks, &glyph).unwrap_or_default()
+    attached_marks_for(bases, marks, &named_glyph).unwrap_or_default()
+}
+
+/// The anchors entered as `bases` and `marks`, also of characters without an artboard. The set is empty when the anchor
+/// rules cannot be read.
+pub(crate) fn entered_anchors(bases: &str, marks: &str) -> Anchors {
+    read_anchors(bases, marks, &named_glyph).unwrap_or_default()
 }
 
 /// Identifies attached marks while retaining invalid-anchor errors for user-facing role queries.

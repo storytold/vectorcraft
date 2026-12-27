@@ -24,8 +24,10 @@ use craft::ui::table::Table;
 use craft::ui::text::{NumberField, TextField};
 use vectorcraft_engine::font_collection::{STYLES, collection_documents, export_collection, face_detail};
 use vectorcraft_engine::font_export::GlyphFilter;
+#[cfg(test)]
+use vectorcraft_engine::font_export::GlyphMetrics;
 use vectorcraft_engine::font_export::{
-    ARTBOARD_NAME_MAPPING_GUIDANCE, CHARACTER_SETS, Features, GlyphMetrics, KEY, Letters, MAX_ADDED_GLYPH_ARTBOARDS, MAX_CUSTOM_CHARACTER_SETS,
+    ARTBOARD_NAME_MAPPING_GUIDANCE, CHARACTER_SETS, Features, KEY, Letters, MAX_ADDED_GLYPH_ARTBOARDS, MAX_CUSTOM_CHARACTER_SETS,
     MAX_FONT_FEATURE_FILE_BYTES, MAX_IMPORT_GLYPHS, MAX_KERNING_PAIRS, MAX_MAPPED_GLYPHS, Metric, MetricLink, Style, builtin_character_set,
     character_set_coverage, collect_for_metric_defaults, collect_with_metrics, export, glyph_artboards, glyph_coverage, kerning_pairs, proof_font,
     require_saved_artboard_name_mapping, spacing_csv, validate_character_set, validate_png_sample, validate_web_sample, web_package,
@@ -957,15 +959,15 @@ impl Studio {
         }
         let glyphs =
             collect_for_metric_defaults(doc, &self.sequence, self.baseline.unwrap_or(800), self.auto_space, self.margin, &self.features, ch)?;
-        let (outline, advance) = glyphs.get(&ch).ok_or("Enter one mapped character.")?;
+        let (outline, _) = glyphs.get(&ch).ok_or("Enter one mapped character.")?;
         if outline.is_empty() {
             return Err("Draw the glyph before setting custom metrics.".into());
         }
-        let left_bearing = self.features.default_bearing(&glyphs, ch)?;
-        if !(-16000..=16000).contains(&left_bearing) {
+        let metrics = self.features.default_metrics(&glyphs, ch)?;
+        if !(-16000..=16000).contains(&metrics.left_bearing) {
             return Err("Use a left bearing between -16,000 and 16,000 font units.".into());
         }
-        self.features.glyph_metrics.insert(ch, GlyphMetrics { advance: *advance, left_bearing });
+        self.features.glyph_metrics.insert(ch, metrics);
         Ok(())
     }
 
@@ -1622,7 +1624,7 @@ fn reveal_focused(ui: &mut egui::Ui, pending: &mut Option<FocusReveal>) {
 /// The text of a panel error or notice in `lang`: its first line, by its message row or its plain row, then its detail
 /// line. The family collection's drawing label at the end of a detail line, such as "(Bold drawing)", is translated
 /// when the catalog has it. The rest of a detail line quotes the user's input and is shown as is.
-fn error_text(lang: crate::i18n::Lang, error: &str) -> String {
+pub(crate) fn error_text(lang: crate::i18n::Lang, error: &str) -> String {
     let Some((key, detail)) = error.split_once('\n') else { return crate::i18n::note(lang, error) };
     let key = crate::i18n::note(lang, key);
     match STYLES.iter().map(|&style| face_detail(style)).find(|label| detail.ends_with(label.as_str())) {
@@ -4047,6 +4049,27 @@ mod tests {
         studio.set_custom_metrics(&doc)?;
         assert_eq!(studio.features.glyph_metrics[&'A'], GlyphMetrics { advance: 16_000, left_bearing: 20 });
         studio.features.glyph_metrics.get_mut(&'A').ok_or("Missing A")?.advance = 600;
+        let mut session = vectorcraft_engine::Session::new();
+        session.add_document(doc, None);
+        studio.store(&mut session)?;
+        Ok(())
+    }
+
+    /// Save Settings takes the metrics that Set custom metrics gives a combining mark, which has no advance once the font
+    /// positions it.
+    #[test]
+    fn custom_metrics_of_a_positioned_mark_can_be_saved() -> Result<(), String> {
+        let mut doc = linked_metrics_document()?;
+        doc.artboards[1].name = "U+0301".into();
+        let mut studio = Studio { family: "Mark Proof".into(), metric_character: "\u{301}".into(), ..Default::default() };
+        studio.set_custom_metrics(&doc)?;
+        assert_eq!(studio.features.glyph_metrics[&'\u{301}'], GlyphMetrics { advance: 600, left_bearing: 30 });
+
+        studio.features.glyph_metrics.clear();
+        studio.features.base_anchors = "A=top:120:700".into();
+        studio.features.mark_anchors = "\u{301}=top:130:0".into();
+        studio.set_custom_metrics(&doc)?;
+        assert_eq!(studio.features.glyph_metrics[&'\u{301}'], GlyphMetrics { advance: 0, left_bearing: 30 });
         let mut session = vectorcraft_engine::Session::new();
         session.add_document(doc, None);
         studio.store(&mut session)?;

@@ -802,7 +802,9 @@ numeric `scale` (default 1) and `offset` (default 0 font units). Font Studio's
 **Linked glyph metrics** controls apply new links and explicitly update saved
 links from the current artwork and numeric metrics. Use **Save Settings** to
 keep the updated rules and values in the drawing. Linked values keep the
-measured ink width fixed. An update with a missing or undrawn source, a cycle,
+measured ink width fixed. In a font that positions marks, a combining
+mark with a link of only one side keeps an advance of 0, and its other side
+changes. An update with a missing or undrawn source, a cycle,
 an inconsistent set of three links or an out-of-range result leaves the previous
 metrics and rules intact. Removing a link keeps its last numeric values. Resetting
 custom metrics for its target also removes that target's links. Export uses the

@@ -1370,10 +1370,7 @@ impl Features {
         if let Some((ch, _)) = self.glyph_metrics.iter().find(|(ch, metric)| anchors.attaches(**ch) && metric.advance != 0) {
             return Err(format!("Use an advance of 0 for a positioned combining mark.\n{ch}"));
         }
-        // Shaping gives every combining mark in a font that positions marks a zero advance.
-        if anchors.positions_marks()
-            && let Some((ch, _)) = self.glyph_metrics.iter().find(|(ch, metric)| anchors.is_mark(**ch) && metric.advance != 0)
-        {
+        if let Some((ch, _)) = self.glyph_metrics.iter().find(|(ch, metric)| metric.advance != 0 && anchors.needs_zero_advance(**ch)) {
             return Err(format!("Use an advance of 0 for a combining mark in a font that positions marks.\n{ch}"));
         }
         Ok(anchors)
@@ -1926,14 +1923,14 @@ impl Features {
     /// Resolve the saved links against the current drawing and numeric metrics. Keep the previous
     /// values on any error, including a missing source, cycle or an out-of-range result.
     pub fn updated_linked_metrics(&self, letters: &Letters) -> Result<BTreeMap<char, GlyphMetrics>, String> {
-        use craft_font_metrics::{Links, Spacing, resolve};
+        use craft_font_metrics::{Error, Link, Links, Metric, Spacing, resolve};
+        let anchors = crate::components::entered_anchors(&self.base_anchors, &self.mark_anchors);
         let links: BTreeMap<String, Links> = self.glyph_metric_links.iter().map(|(ch, links)| (ch.to_string(), links.clone())).collect();
         let mut needed: BTreeSet<String> = links.keys().cloned().collect();
         for link in links.values().flat_map(|links| [&links.advance, &links.left, &links.right]).flatten() {
             needed.insert(link.glyph.clone());
         }
         let composed = crate::components::targets(&self.components)?;
-        let attached_marks = crate::components::attached_marks(&self.base_anchors, &self.mark_anchors);
         let mut measured = BTreeMap::new();
         for glyph in needed {
             let ch = one_char(&glyph).ok_or_else(|| format!("Use one mapped character for a metric link.\n{glyph}"))?;
@@ -1953,14 +1950,31 @@ impl Features {
                 (outline.bbox.x_min, outline.bbox.x_max)
             };
             // An attached mark without custom metrics exports with an advance of zero.
-            let default_advance = if attached_marks.contains(&ch) { 0 } else { *advance };
+            let default_advance = if anchors.attaches(ch) { 0 } else { *advance };
             let (advance, left) = self.glyph_metrics.get(&ch).map_or((default_advance, min), |metric| (metric.advance, metric.left_bearing));
             let advance = i32::from(advance);
             let left = i32::from(left);
             let width = i32::from(max) - i32::from(min);
             measured.insert(glyph, Spacing { advance, left, right: advance - left - width });
         }
-        let resolved = resolve(&measured, &links).map_err(|error| error.to_string())?;
+        // A link of one bearing keeps the other bearing and changes the advance. The advance of a positioned mark has to
+        // stay 0, so it is linked to a spacing of zeros, whose name is no character, and the other bearing changes.
+        const ZERO: &str = "zero advance";
+        let mut fixed = links.clone();
+        for (name, own) in &mut fixed {
+            let one_side = own.advance.is_none() && own.left.is_some() != own.right.is_some();
+            if one_side && one_char(name).is_some_and(|ch| anchors.needs_zero_advance(ch)) {
+                own.advance = Some(Link::new(ZERO, Metric::Advance));
+                measured.insert(ZERO.to_owned(), Spacing { advance: 0, left: 0, right: 0 });
+            }
+        }
+        let resolved = match resolve(&measured, &fixed) {
+            // The linked bearing of a mark can follow its other bearing. The saved links read that one as measured, and
+            // export then refuses an advance that does not come out as 0.
+            Err(Error::Cycle(..)) => resolve(&measured, &links),
+            resolved => resolved,
+        };
+        let resolved = resolved.map_err(|error| error.to_string())?;
         let mut metrics = self.glyph_metrics.clone();
         for &ch in self.glyph_metric_links.keys() {
             let spacing = resolved.get(&ch.to_string()).ok_or_else(|| format!("Missing linked metrics.\n{ch}"))?;
@@ -1974,6 +1988,15 @@ impl Features {
             }
         }
         Ok(metrics)
+    }
+
+    /// The metrics `ch` starts with when it first gets metrics of its own: its default left bearing, and its advance in
+    /// `letters`, or 0 when it is a combining mark that export accepts only with an advance of 0.
+    pub fn default_metrics(&self, letters: &Letters, ch: char) -> Result<GlyphMetrics, String> {
+        let &(_, drawn) = letters.get(&ch).ok_or("Enter one mapped character.")?;
+        let anchors = crate::components::entered_anchors(&self.base_anchors, &self.mark_anchors);
+        let advance = if anchors.needs_zero_advance(ch) { 0 } else { drawn };
+        Ok(GlyphMetrics { advance, left_bearing: self.default_bearing(letters, ch)? })
     }
 
     /// The left side bearing `ch` has without metrics of its own.
@@ -3251,6 +3274,83 @@ mod tests {
         assert_eq!(glyphs[&mark].1, 0);
         features.glyph_metrics.get_mut(&mark).ok_or("Missing custom mark metrics")?.advance = 100;
         assert!(features.apply(&mut glyphs).is_err(), "invalid explicit metrics still fail export validation");
+        Ok(())
+    }
+
+    #[test]
+    fn metrics_of_a_positioned_mark_start_with_no_advance_and_keep_none_when_one_side_is_linked() -> Result<(), String> {
+        use craft_font_metrics::{Link, Links, Metric};
+
+        let mark = '\u{300}';
+        let rect = |width, advance| (Rect::new(20., 0., 20. + width, 650.).to_path(0.1), advance);
+        let drawing = || Letters::from([('A', rect(300., 600)), ('B', rect(500., 600)), (mark, rect(70., 100)), ('\u{301}', rect(70., 100))]);
+        let glyphs = drawing();
+        let mut features = Features::default();
+        assert_eq!(features.default_metrics(&glyphs, mark)?, GlyphMetrics { advance: 100, left_bearing: 20 });
+        features.base_anchors = "A=top:100:650".into();
+        assert_eq!(features.default_metrics(&glyphs, mark)?.advance, 100, "no mark attaches to the base anchor");
+        features.mark_anchors = format!("{mark}=top:30:0");
+        assert_eq!(features.default_metrics(&glyphs, mark)?, GlyphMetrics { advance: 0, left_bearing: 20 });
+        assert_eq!(features.default_metrics(&glyphs, '\u{301}')?.advance, 0, "a mark without an anchor is still a mark");
+        assert_eq!(features.default_metrics(&glyphs, 'A')?.advance, 600);
+        assert!(features.default_metrics(&glyphs, 'Z').is_err());
+
+        let link = |glyph: char, metric, scale, offset| Some(Link { glyph: glyph.to_string(), metric, scale, offset });
+        features.glyph_metric_links = BTreeMap::from([
+            (mark, Links { left: link('A', Metric::Left, 1., 10.), ..Default::default() }),
+            ('B', Links { left: link(mark, Metric::Right, -1., 0.), ..Default::default() }),
+        ]);
+        let updated = features.updated_linked_metrics(&glyphs)?;
+        assert_eq!(updated[&mark], GlyphMetrics { advance: 0, left_bearing: 30 });
+        assert_eq!(updated[&'B'], GlyphMetrics { advance: 680, left_bearing: 100 }, "the right bearing of the mark follows its left one");
+        // An advance that was set before the anchors were entered goes to 0 with the update.
+        features.glyph_metrics.insert(mark, GlyphMetrics { advance: 100, left_bearing: 20 });
+        assert_eq!(features.updated_linked_metrics(&glyphs)?, updated);
+        features.glyph_metrics = updated;
+        features.apply(&mut drawing())?;
+
+        // The advance is fixed, so a bearing can follow it.
+        features.glyph_metric_links = [(mark, Links { left: link(mark, Metric::Advance, 1., 40.), ..Default::default() })].into();
+        assert_eq!(features.updated_linked_metrics(&glyphs)?[&mark], GlyphMetrics { advance: 0, left_bearing: 40 });
+        // A mark that is centered on its origin stays so when one bearing follows the other.
+        let centered = GlyphMetrics { advance: 0, left_bearing: -35 };
+        features.glyph_metrics.insert(mark, centered);
+        features.glyph_metric_links = [(mark, Links { left: link(mark, Metric::Right, 1., 0.), ..Default::default() })].into();
+        assert_eq!(features.updated_linked_metrics(&glyphs)?[&mark], centered);
+        // The bearing can also follow the other one through B.
+        features.glyph_metric_links = BTreeMap::from([
+            (mark, Links { left: link('B', Metric::Left, 1., 0.), ..Default::default() }),
+            ('B', Links { left: link(mark, Metric::Right, 1., 0.), ..Default::default() }),
+        ]);
+        let updated = features.updated_linked_metrics(&glyphs)?;
+        assert_eq!(updated[&mark], centered);
+        assert_eq!(updated[&'B'], GlyphMetrics { advance: 545, left_bearing: -35 });
+
+        features.glyph_metric_links.insert('B', Links { left: link(mark, Metric::Left, 1., 0.), ..Default::default() });
+        assert_eq!(features.updated_linked_metrics(&glyphs), Err(craft_font_metrics::Error::Cycle("B".into(), Metric::Left).to_string()));
+
+        features.glyph_metric_links = [(mark, Links { right: link('A', Metric::Right, 1., 0.), ..Default::default() })].into();
+        assert_eq!(features.updated_linked_metrics(&glyphs)?[&mark], GlyphMetrics { advance: 0, left_bearing: -350 });
+        // A link of the advance itself stays as entered, and export says what is wrong with it.
+        features.glyph_metric_links = [(mark, Links { advance: link('A', Metric::Advance, 1., 0.), ..Default::default() })].into();
+        features.glyph_metrics = features.updated_linked_metrics(&glyphs)?;
+        assert_eq!(features.glyph_metrics[&mark].advance, 600);
+        assert!(features.apply(&mut drawing()).is_err_and(|error| error.starts_with("Use an advance of 0")));
+
+        // A mark without an anchor has no advance either, and a combining character with only a base anchor keeps its own.
+        let other = '\u{301}';
+        features.glyph_metrics.clear();
+        features.glyph_metric_links = [(other, Links { left: link('A', Metric::Left, 1., 10.), ..Default::default() })].into();
+        assert_eq!(features.updated_linked_metrics(&glyphs)?[&other], GlyphMetrics { advance: 0, left_bearing: 30 });
+        features.base_anchors = format!("A=top:100:650,{other}=top:30:650");
+        assert_eq!(features.default_metrics(&glyphs, other)?.advance, 100);
+        assert_eq!(features.updated_linked_metrics(&glyphs)?[&other], GlyphMetrics { advance: 110, left_bearing: 30 });
+
+        // Without positioned marks, a link of one side changes the advance.
+        features.mark_anchors.clear();
+        features.glyph_metrics.clear();
+        features.glyph_metric_links = [(mark, Links { left: link('A', Metric::Left, 1., 10.), ..Default::default() })].into();
+        assert_eq!(features.updated_linked_metrics(&glyphs)?[&mark], GlyphMetrics { advance: 110, left_bearing: 30 });
         Ok(())
     }
 
