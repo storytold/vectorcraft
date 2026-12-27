@@ -330,6 +330,8 @@ impl Document {
             return std::borrow::Cow::Borrowed(self);
         }
         let mut d = self.clone();
+        // The emptied layers count in the size that type gives a symbol in it.
+        d.keep_inline_sizes_of(self);
         for (root, new) in d.art_roots_mut().zip(changed) {
             if let Some(new) = new {
                 *root = new;
@@ -419,6 +421,7 @@ impl Document {
                 self.set_symbol_nine_slice(&copy, guides);
                 self.copy_symbol_natural_size(drawn, name, &copy);
             }
+            self.copy_kept_inline_size(drawn, name, &copy);
             copies.insert(name, copy.clone());
             added.push(Symbol { name: copy, ..symbol.clone() });
         }

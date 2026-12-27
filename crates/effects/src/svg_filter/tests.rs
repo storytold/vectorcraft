@@ -1498,6 +1498,31 @@ fn an_image_is_written_with_an_xlink_reference() {
     assert_eq!(check(&out), Ok("i".into()), "the written form reads back");
 }
 
+/// Tabs and line breaks in an image's URL mean nothing, in its scheme and type too. The filter as
+/// it is drawn and written has none, since XML would read them back as spaces.
+#[test]
+fn an_images_url_is_read_without_its_tabs_and_line_breaks() {
+    let body = base64(&png_claiming(2, 2));
+    let (start, end) = body.split_at(8);
+    for (prefix, read) in [("da&#9;ta:image/png", "data:image/png"), ("DA&#13;&#10;TA:ima&#10;ge/p&#9;ng", "DATA:image/png")] {
+        let f = filter(json!({ "xml": format!(r#"<filter id="i"><feImage href="{prefix};base64,{start}&#10;{end}"/></filter>"#) }));
+        let url = format!("{read};base64,{body}");
+        assert_eq!(f.xml(), format!(r#"<filter id="i"><feImage href="{url}"/></filter>"#), "{prefix}");
+        assert_eq!(f.written_xml(Rect::new(0.0, 0.0, 10.0, 10.0)), Some(format!(r#"<filter id="i"><feImage xlink:href="{url}"/></filter>"#)));
+    }
+    for refused in [
+        "java&#9;script:x()",
+        "fi&#10;le:///photo.png",
+        "da&#9;ta:image/svg+xml;base64,PHN2Zy8+",
+        "da&#9;ta:;base64,AAAA",
+        "da ta:image/png;base64,AAAA",
+        "da&#9;ta:image/png",
+    ] {
+        let e = check(&format!(r#"<filter id="i"><feImage href="{refused}"/></filter>"#)).expect_err(refused);
+        assert!(e.contains("WebP data: URLs"), "{refused}: {e}");
+    }
+}
+
 /// SVG 1.1 has no `feDropShadow`: it is written as the primitives Filter Effects gives as its
 /// equivalent, with its defaults, input, result and subregion, and results no other primitive uses.
 #[test]

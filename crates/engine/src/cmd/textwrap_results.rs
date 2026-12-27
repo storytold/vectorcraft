@@ -786,6 +786,95 @@ mod tests {
         }
     }
 
+    /// Expand Appearance puts the stroke of a clipping path in a group around the clip group, and an
+    /// effect of the clip group then gives the clip group in it another id. The clipping path keeps its
+    /// options within the limit, and past it Expand Appearance warns, with that effect or without it.
+    #[test]
+    fn expanded_clipping_path_with_a_stroke_warns_when_its_group_has_an_effect() {
+        let zig_zag =
+            vectorcraft_doc::Effect { id: "distort.zigZag".into(), params: json!({"size": 0.2, "ridges": 3, "points": "corner"}), visible: true };
+        let shift = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveV": 10}), visible: true };
+        for (count, kept) in [(10, true), (2000, false)] {
+            for effects in [vec![], vec![shift.clone()]] {
+                let case = format!("{count} triangles, {} effects", effects.len());
+                let mut s = Session::new();
+                run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+                s.edit("Add", |d, sel| {
+                    // A compound path: a plain path that is the clipping path itself keeps its effects.
+                    let kind = NodeKind::Compound { children: vec![filled(d, count).into()], rule: Default::default() };
+                    let mut clip = Node::new(d.alloc_id(), kind);
+                    let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+                    clip.appearance = vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::None, black, 0.1).into();
+                    clip.appearance.effects = vec![zig_zag.clone()];
+                    clip.extras_mut().wrap = Some(NEAR);
+                    let content = filled(d, 1);
+                    let mut group = Node::group(d.alloc_id(), vec![clip.into(), content.into()]);
+                    group.set_clips(true);
+                    group.appearance.effects = effects;
+                    let layer = d.default_layer();
+                    sel.set([d.insert(layer, 0, group)?]);
+                    Ok(())
+                })
+                .unwrap();
+                let made = run(&mut s, "effect.expandAppearance", json!({}));
+                let mut regions = vec![];
+                s.doc().unwrap().doc.layers[0].walk(&mut |n| {
+                    if n.clips() {
+                        regions.extend(n.children().and_then(|c| c.first()).cloned());
+                    }
+                });
+                let [region] = regions.as_slice() else { panic!("{case}: one clip group, got {}", regions.len()) };
+                assert_eq!(wrap_outline_units(region) <= MAX_TAKEN_WRAP, kept, "{case}");
+                assert_eq!(region.extras().wrap, kept.then_some(NEAR), "{case}");
+                assert_warns(&made, !kept, &case);
+            }
+        }
+    }
+
+    /// Expand Appearance bakes the effects of a compound clipping path that lies above the art it clips
+    /// as it does for one below that art: the region keeps the text wrap options within the limit, and
+    /// past it Expand Appearance warns, with a stroke on the clipping path or without paint.
+    #[test]
+    fn expanded_clipping_path_above_its_art_keeps_wrap_within_the_outline_limit() {
+        let zig_zag =
+            vectorcraft_doc::Effect { id: "distort.zigZag".into(), params: json!({"size": 0.2, "ridges": 3, "points": "corner"}), visible: true };
+        for (count, kept) in [(10, true), (2000, false)] {
+            for (index, stroked) in [(0, false), (0, true), (1, false), (1, true)] {
+                let case = format!("{count} triangles, clipping path at {index}, stroked={stroked}");
+                let mut s = Session::new();
+                run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+                s.edit("Add", |d, sel| {
+                    let member = filled(d, count);
+                    let kind = NodeKind::Compound { children: vec![member.into()], rule: Default::default() };
+                    let mut clip = Node::new(d.alloc_id(), kind);
+                    let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+                    let stroke = if stroked { black } else { vectorcraft_color::Paint::None };
+                    clip.appearance = vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::None, stroke, 0.1).into();
+                    clip.appearance.effects = vec![zig_zag.clone()];
+                    clip.extras_mut().wrap = Some(NEAR);
+                    clip.set_clipping_path(true);
+                    let mut members = vec![filled(d, 1).into()];
+                    members.insert(index, clip.into());
+                    let mut group = Node::group(d.alloc_id(), members);
+                    group.set_clips(true);
+                    assert_eq!(group.clipping_path_index(), Some(index));
+                    let layer = d.default_layer();
+                    sel.set([d.insert(layer, 0, group)?]);
+                    Ok(())
+                })
+                .unwrap();
+                let made = run(&mut s, "effect.expandAppearance", json!({}));
+                let mut regions = vec![];
+                s.doc().unwrap().doc.layers[0].walk(&mut |n| regions.extend(n.clipping_path().cloned()));
+                let [region] = regions.as_slice() else { panic!("{case}: one clip group, got {}", regions.len()) };
+                assert!(region.path_data().is_some() && region.appearance.effects.is_empty(), "{case}: the region is baked");
+                assert_eq!(wrap_outline_units(region) <= MAX_TAKEN_WRAP, kept, "{case}");
+                assert_eq!(region.extras().wrap, kept.then_some(NEAR), "{case}");
+                assert_warns(&made, !kept, &case);
+            }
+        }
+    }
+
     /// Break Link, Delete Symbol and Expand warn once when the art of both instances is past the
     /// limit. An instance deleted with its symbol loses no options, so there is no warning for it.
     #[test]

@@ -70,8 +70,12 @@ pub(super) fn set_props(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.edit("Object Properties", |d, sel| {
         for id in &ids {
+            let axes = str_param(p, "name").is_some() && d.node(*id).is_some_and(|n| vectorcraft_graph::is_graph_axes(d, n));
             let n = d.node_mut(*id).ok_or(EngineError::NoNode(*id))?;
             if let Some(v) = str_param(p, "name") {
+                if axes {
+                    n.extras_mut().graph_axes = true;
+                }
                 crate::cmd::buildcmds::keep_live_paint(n);
                 n.name = if v.is_empty() { None } else { Some(v.to_string()) };
             }

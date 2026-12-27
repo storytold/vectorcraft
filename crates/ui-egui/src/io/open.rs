@@ -1,5 +1,6 @@
 use vectorcraft_engine::cmd::plugin::InstallApproval;
 use vectorcraft_plugins::permissions;
+pub(crate) use vectorcraft_ui_dialogs::io::open::EXPORT_PRESETS;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -116,9 +117,6 @@ pub enum OpensAs {
     /// A 3D material imported into the active document.
     Material,
 }
-
-/// What the status bar calls the presets of an export presets file.
-pub(crate) const EXPORT_PRESETS: &str = "export presets";
 
 /// Run presets command `import` with `p` (the file) and say in the status bar which presets
 /// (`what`) it added → its result.
@@ -316,7 +314,10 @@ pub(crate) fn open_unasked(app: &mut VectorcraftApp, path: &str) -> Result<Value
     let p = dialogs::import_pdf::with_preferred_text_as(app, p);
     let update_links = app.session.prefs.update_links == "automatically";
     let low_res_proxy_eps = app.session.prefs.low_res_proxy_eps;
-    let file = fileio::read_for_open(path, &bytes, Some(path.to_string()), &p, update_links, low_res_proxy_eps).map_err(|e| e.to_string())?;
+    let bytes = fileio::share_file(bytes);
+    let file =
+        fileio::read_shared_for_open(path, &bytes, Some(path.to_string()), &p, update_links, low_res_proxy_eps, false).map_err(|e| e.to_string())?;
+    drop(bytes);
     let r = fileio::open_read(&mut app.session, file.read_when(stamp)).map_err(|e| e.to_string())?;
     follow_opened(app, &r);
     note_recent(app, path);
