@@ -17120,7 +17120,10 @@ fn a_scribbles_lines_rise_to_the_right_at_a_positive_angle() {
                 1 /Real (StrokeWidth) ,\n0 /Real (EdgeOverlap) ,\n0 /Real (Scribbliness) ,\n40 /Real (Spacing) ,\n";
     let hidden = rect_path(20.0, 20.0, 60.0, 50.0).replace('\n', "\n%_");
     let object = format!("0 Ae\nu\n{RED}{}f\nU\n%_Bb\n%_{hidden}f\n%_0 BB\n1 (Bent) XW\n", rect_path(20.0, 20.0, 60.0, 50.0));
-    let body = format!("{}{}", distort_styles("Adobe Scribble Fill", keys, BLUE_FILL), layer(&object));
+    // The symbol comes before the styles, which are found first for it.
+    let tile = symbols(&symbol("Tile", &styled_square("Bent"), 5));
+    let placed = instance("Tile", [1.0, 0.0, 0.0, -1.0, 120.0, 50.0]);
+    let body = format!("{tile}{}{}", distort_styles("Adobe Scribble Fill", keys, BLUE_FILL), layer(&format!("{object}{placed}")));
     let own = crate::ai_editing::CREATOR_TEXT;
     let mark = format!("%{}\n", crate::ai_editing::SCRIBBLE_ANGLES);
     for (creator, mark, rises) in [("test", "", true), (own, mark.as_str(), true), (own, "", false)] {
@@ -17128,8 +17131,11 @@ fn a_scribbles_lines_rise_to_the_right_at_a_positive_angle() {
         let file = stream(&body).replacen("%%Creator: test\n", &format!("%%Creator: {creator}\n{mark}"), 1);
         let r = read(file.as_bytes()).unwrap();
         let a = art(&r.doc);
+        let want = ("stylize.scribble", Some(if rises { -30.0 } else { 30.0 }));
+        let [e] = r.doc.symbols[0].art.appearance.effects.as_slice() else { panic!("{what}: {:#?}", r.doc.symbols[0].art) };
+        assert_eq!((e.id.as_str(), e.params["angle"].as_f64()), want, "{what}, in a symbol");
         let [e] = a[0].appearance.effects.as_slice() else { panic!("{what}: {:?}", a[0].appearance) };
-        assert_eq!((e.id.as_str(), e.params["angle"].as_f64()), ("stylize.scribble", Some(if rises { -30.0 } else { 30.0 })), "{what}");
+        assert_eq!((e.id.as_str(), e.params["angle"].as_f64()), want, "{what}");
         let NodeKind::Path { path, .. } = &a[0].kind else { panic!("{what}: {:?}", a[0].kind) };
         let line = vectorcraft_effects::apply_geometry(std::slice::from_ref(e), path, path.bounds().unwrap());
         let points: Vec<Point> = line.subpaths.iter().flat_map(|sp| &sp.anchors).map(|an| an.p).collect();

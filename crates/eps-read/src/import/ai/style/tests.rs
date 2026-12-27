@@ -413,6 +413,15 @@ fn a_scribble_with_a_colour_or_settings_not_read_keeps_the_drawn_look() {
     for keys in cases {
         assert!(!effect_style("Adobe Scribble Fill", &keys).plain, "{keys}");
     }
+    // An angle that isn't there, isn't a real or is out of range, turned either way.
+    for (angle, plain) in [("67 /Real (Angle) ,\n", true), ("", false), ("67 /Int (Angle) ,\n", false), ("361 /Real (Angle) ,\n", false)] {
+        let keys = SCRIBBLE_KEYS.replace("67 /Real (Angle) ,\n", angle);
+        let data = format!("/KnownStyle :\n(Fx) /Name ,\n/ActiveStyle :\n{}", compound("Chain Style Filter", &[basic("Adobe Scribble Fill", &keys)]));
+        for clockwise in [false, true] {
+            let style = art_styles_in(data.as_bytes(), &mut Names::default(), DEFAULT_PPI, clockwise).remove("Fx").unwrap_or_default();
+            assert_eq!(style.plain, plain, "{angle:?}, clockwise: {clockwise}");
+        }
+    }
 }
 
 #[test]
