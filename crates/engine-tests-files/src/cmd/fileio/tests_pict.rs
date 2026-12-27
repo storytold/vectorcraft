@@ -13,13 +13,19 @@ fn b64(bytes: &[u8]) -> String {
 
 /// A version 2 PICT file of a 200 × 100 pt frame: a red rectangle and a line.
 fn picture() -> Vec<u8> {
+    picture_of(&[0x1A, -1, 0, 0, 0x31, 10, 20, 50, 80, 0x20, 70, 10, 70, 190])
+}
+
+/// A version 2 PICT file of a 200 × 100 pt frame with the opcodes and data `ops`.
+fn picture_of(ops: &[i16]) -> Vec<u8> {
     let words = |v: &[i16]| v.iter().flat_map(|x| x.to_be_bytes()).collect::<Vec<u8>>();
     let mut b = vec![0; 512];
     b.extend(words(&[0, 0, 0, 100, 200]));
     b.extend([0x00, 0x11, 0x02, 0xFF, 0x0C, 0x00]);
     b.extend(words(&[-1, 0]));
     b.extend([0; 20]);
-    b.extend(words(&[0x1A, -1, 0, 0, 0x31, 10, 20, 50, 80, 0x20, 70, 10, 70, 190, 0xFF]));
+    b.extend(words(ops));
+    b.extend(words(&[0xFF]));
     b
 }
 
@@ -97,6 +103,26 @@ fn file_place_places_a_picture_as_one_clipped_group() {
     let NodeKind::Group { clip: true, .. } = &group.kind else { panic!("a clipping group, got {:?}", group.kind) };
     let b = group.geometric_bounds().unwrap();
     assert!((b.width() - 200.0).abs() < 1e-6 && (b.height() - 100.0).abs() < 1e-6, "{b:?}");
+}
+
+#[test]
+fn a_placed_picture_keeps_its_colors_over_other_art() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 300, "colorMode": "rgb"})).unwrap();
+    // All of the frame in blue, then in red in the adMin mode, which takes the darker of two colors.
+    let blue = picture_of(&[0x1A, 0, 0, -1, 0x31, 0, 0, 100, 200]);
+    let red = picture_of(&[0x1A, -1, 0, 0, 0x08, 39, 0x31, 0, 0, 100, 200]);
+    let mut isolated = vec![];
+    for picture in [blue, red] {
+        let r = s.execute("file.place", &json!({"name": "logo.pct", "dataBase64": b64(&picture), "at": [150, 150]})).unwrap();
+        let id = vectorcraft_doc::NodeId(r["ids"][0].as_u64().unwrap());
+        isolated.push(s.doc().unwrap().doc.node(id).unwrap().isolate);
+    }
+    assert_eq!(isolated, [false, true]);
+    let region = craft_geom::Rect::new(145.0, 145.0, 155.0, 155.0);
+    let shown = vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, region, 1.0, true);
+    let [r, g, b, _] = shown.pixels.as_chunks::<4>().0[55];
+    assert!(r >= 253 && g <= 2 && b <= 2, "red over blue, as the picture opens: {:?}", (r, g, b));
 }
 
 #[test]

@@ -22935,7 +22935,8 @@ another format's signature, such as a PDF header, that format's reader reads the
   the drawings that are only approximated (see the warnings below): those can differ in any document. Placed in a CMYK
   document, the blending modes blend the inks, and black ink apart from the others, so the other colors can differ too.
 
-`file.place` places the picture as one group clipped to its frame. What isn't read or is only close comes back in
+`file.place` places the picture as one group clipped to its frame. When one of its objects has a blending mode, the group
+has Isolate Blending on, so the picture doesn't blend with the art below it. What isn't read or is only close comes back in
 `warnings`. One warning counts the drawings in a transfer mode that blending can only approximate: `addOver` and
 `subOver`, `addPin` and `subPin` in a color with a red, green or blue part that is neither 0 nor full, a highlight while
 the picture's background color isn't white, and text whose mode also changes the cells behind the letters, among others.
