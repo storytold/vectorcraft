@@ -106,6 +106,8 @@ pub struct Services {
     pub host_bridge: bool,
     /// Files that arrived asynchronously to be placed (web: dropped on the canvas).
     pub place_inbox: Option<place::PlaceInbox>,
+    /// Web: fonts dropped on Create Font, read after the drop.
+    pub font_inbox: Option<place::FontInbox>,
     /// File → Show in Folder: select a file in the system file manager (desktop).
     pub reveal: Option<RevealFn>,
     /// Write a file from any thread (desktop): lets Background Save and Export write off the UI

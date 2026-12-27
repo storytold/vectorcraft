@@ -30,6 +30,7 @@ use vectorcraft_engine::{EngineError, FontGlyph, FontNames, FontOutlineBrowse, F
 
 use super::letter_grid::LETTER;
 use super::*;
+use crate::place::{FontDrop, FontRow};
 
 /// The extensions of the files the dialog offers and a drop takes.
 const FORMATS: [&str; 7] = ["ttf", "otf", "woff", "woff2", "ttc", "otc", "ufoz"];
@@ -55,6 +56,12 @@ const READING_CHOSEN: &str = tl_later!("Wait for the fonts of the selected glyph
 
 /// Why no more fonts can be added.
 const TOO_MANY: &str = tl_later!("Import at most 64 fonts at once.");
+
+/// Why a font over the limit for one file is not read.
+const TOO_LARGE: &str = tl_later!("Choose a font file of at most 32 MiB.");
+
+/// Why a font that does not fit beside the others is not kept.
+const TOO_LARGE_TOGETHER: &str = tl_later!("The fonts are larger than 256 MiB together. Remove one and add this one again.");
 
 /// The files that an import may read again: what a person picked, or the automation roots of the request that did.
 #[derive(Clone, Debug)]
@@ -91,8 +98,11 @@ struct Font {
 
 #[derive(Clone)]
 enum State {
+    /// The browser still reads a dropped file of this many bytes.
+    Arriving(usize),
     Waiting(Unread),
-    Reading,
+    /// A job reads the font, which has this many bytes in memory.
+    Reading(usize),
     Failed(String),
     Ready(Font),
 }
@@ -228,6 +238,19 @@ impl Added {
             (None, _) => self.file.clone(),
         }
     }
+
+    /// The bytes of its file, from the moment the browser starts to read it, and the expanded size of a compressed font
+    /// that was read. A face has none of its own, since its collection has them.
+    fn size(&self) -> usize {
+        match &self.state {
+            _ if self.face.is_some() => 0,
+            State::Arriving(size) | State::Reading(size) => *size,
+            State::Waiting(Unread::Bytes(bytes)) => bytes.len(),
+            State::Waiting(Unread::Face(font, _) | Unread::Rest(font, ..)) => font.size(),
+            State::Ready(font) => font.font.size(),
+            State::Waiting(Unread::Path(_)) | State::Failed(_) => 0,
+        }
+    }
 }
 
 /// An id for a font or a collection that no other one of this run of the app has, also in a later import. The pictures of
@@ -254,7 +277,7 @@ impl Import {
     /// Collects the glyphs again after a change of the fonts or of their order. While a font is read again, the glyphs
     /// and choices stay, and the fonts of each glyph follow the list.
     fn collect(&mut self) {
-        if self.added.iter().any(|added| added.again && matches!(added.state, State::Waiting(_) | State::Reading)) {
+        if self.added.iter().any(|added| added.again && matches!(added.state, State::Waiting(_) | State::Reading(_))) {
             let places: BTreeMap<u64, usize> = self.added.iter().enumerate().map(|(at, added)| (added.id, at)).collect();
             for cell in Arc::make_mut(&mut self.cells) {
                 cell.fonts.retain(|id| places.contains_key(id));
@@ -386,10 +409,47 @@ impl Import {
         self.collect();
     }
 
-    /// The bytes read and the expanded sizes of compressed fonts, counting each file once.
+    /// The bytes of the files in memory and the expanded sizes of compressed fonts, counting each file once.
     fn size(&self) -> usize {
-        let fonts = self.added.iter().filter(|added| added.face.is_none()).filter_map(Added::font).map(|font| font.font.size());
-        fonts.chain(self.collections.iter().map(|collection| collection.font.size())).sum()
+        self.added.iter().map(Added::size).chain(self.collections.iter().map(|collection| collection.font.size())).sum()
+    }
+
+    fn is_full(&self) -> bool {
+        self.added.len() + self.collections.len() >= MAX_IMPORT_SOURCES
+    }
+
+    /// Adds a font to the end of the list. A file that is in the list is read again in its place. A file that could not be
+    /// read moves to the end, as does a collection, whose faces are then chosen again. → its row, or `None` when the list
+    /// is full.
+    fn push(&mut self, file: String, state: State, access: Access) -> Option<u64> {
+        let path = if let State::Waiting(Unread::Path(path)) = &state { Some(path.clone()) } else { None };
+        if path.is_some() {
+            self.added.retain(|added| added.path != path || !matches!(added.state, State::Failed(_)));
+            if let Some(id) = self.collections.iter().find(|collection| collection.path == path).map(|collection| collection.id) {
+                self.remove_collection(id);
+            }
+            if let Some(at) = self.added.iter().position(|added| added.path == path) {
+                if let State::Waiting(unread) = state {
+                    self.read_again(at, unread, &access);
+                }
+                return Some(self.added[at].id);
+            }
+        }
+        if self.is_full() {
+            return None;
+        }
+        let mut added = Added { id: next_id(), file, path, face: None, access, state, again: false };
+        if added.size() > MAX_IMPORT_BYTES.saturating_sub(self.size()) {
+            added.state = State::Failed(TOO_LARGE_TOGETHER.into());
+        }
+        let id = added.id;
+        self.added.push(added);
+        Some(id)
+    }
+
+    /// The dropped font `row` while the browser reads it.
+    fn arriving(&mut self, row: u64) -> Option<&mut Added> {
+        self.added.iter_mut().find(|added| added.id == row && matches!(added.state, State::Arriving(_)))
     }
 
     /// The options of the import command, and the access to the files of the fonts it reads.
@@ -480,7 +540,7 @@ fn add_picked(app: &mut VectorcraftApp, picked: Picked) -> Result<(), String> {
     let fonts = match picked {
         // The browser picker refuses a file over the read limit before reading it, with its own English sentence.
         Picked::Failed(error) if error.starts_with(&format!("Choose a file no larger than {MAX_FONT_IMPORT_BYTES} bytes.")) => {
-            return Err("Choose a font file of at most 32 MiB.".into());
+            return Err(TOO_LARGE.into());
         }
         Picked::Failed(error) => return Err(error),
         Picked::Paths(paths) => paths.iter().map(|path| at_path(path)).collect(),
@@ -542,25 +602,39 @@ pub(crate) fn takes(app: &VectorcraftApp, name: &str) -> bool {
 }
 
 impl VectorcraftApp {
-    /// Lists a font of `size` bytes that is dropped on Create Font and is too large to import, with the reason. → whether
-    /// it is, so that the browser does not read it.
-    pub fn refuse_large_font(&mut self, name: &str, size: f64) -> bool {
-        if size <= MAX_FONT_IMPORT_BYTES as f64 || !takes(self, name) || self.session.tool_editing() {
-            return false;
+    /// Lists the font `name` of `size` bytes that a browser drops on Create Font, before the browser reads it. So the fonts
+    /// keep the order of the drop, and their bytes count from the start. A font that is too large shows why instead.
+    pub fn font_drop(&mut self, name: &str, size: f64) -> FontDrop {
+        if !takes(self, name) {
+            return FontDrop::Other;
         }
-        let access = Access::now(self);
-        let import = self.ui.font_import.get_or_insert_default();
-        if import.added.len() + import.collections.len() < MAX_IMPORT_SOURCES {
-            let state = State::Failed(tl_later!("Choose a font file of at most 32 MiB.").into());
-            import.added.push(Added { id: next_id(), file: name.to_owned(), path: None, face: None, access, state, again: false });
-        } else {
-            set_import_error(self, Some(TOO_MANY.into()));
+        if self.session.tool_editing() {
+            clear_panel_error(self);
+            set_import_error(self, Some(EDITING.into()));
+            return FontDrop::Refused;
         }
-        true
+        let state = if size > MAX_FONT_IMPORT_BYTES as f64 { State::Failed(TOO_LARGE.into()) } else { State::Arriving(size.ceil() as usize) };
+        match add_row(self, name.to_owned(), state) {
+            Some(row) if self.ui.font_import.as_mut().is_some_and(|import| import.arriving(row).is_some()) => FontDrop::Reads(FontRow(row)),
+            _ => FontDrop::Refused,
+        }
+    }
+
+    /// Shows that the browser could not read the dropped font `row`, whose bytes no longer count.
+    pub fn font_unread(&mut self, row: FontRow) {
+        arrived(self, row, None);
     }
 }
 
-/// Adds a file dropped beside the window, or one that the browser read after the drop, which has no path.
+/// Gives a dropped font the bytes that the browser read, or `None` when it could not read them. A font that was removed
+/// from the list, or whose import ended, takes nothing.
+pub(crate) fn arrived(app: &mut VectorcraftApp, FontRow(row): FontRow, bytes: Option<Vec<u8>>) {
+    let Some(added) = app.ui.font_import.as_mut().and_then(|import| import.arriving(row)) else { return };
+    added.state = bytes.map_or_else(|| State::Failed(UNREAD.into()), |bytes| State::Waiting(Unread::Bytes(Arc::new(bytes))));
+    read_next(app);
+}
+
+/// Adds a file dropped beside the window.
 pub(crate) fn add_file(app: &mut VectorcraftApp, name: String, path: Option<String>, bytes: Vec<u8>) {
     let unread = path.map_or_else(|| Unread::Bytes(Arc::new(bytes)), Unread::Path);
     add_files(app, vec![(name, unread)]);
@@ -578,40 +652,27 @@ fn add_files(app: &mut VectorcraftApp, fonts: Vec<(String, Unread)>) {
     set_import_error(app, Some(error.into()));
 }
 
-/// Adds fonts to the end of the list and starts to read them. A file that is in the list is read again in its place. A
-/// file that could not be read moves to the end, as does a collection, whose faces are then chosen again.
+/// Adds fonts to the list and starts to read them.
 fn add(app: &mut VectorcraftApp, fonts: Vec<(String, Unread)>) {
-    if fonts.is_empty() {
-        return;
+    for (file, unread) in fonts {
+        add_row(app, file, State::Waiting(unread));
     }
-    // The files of one drop can arrive one after another, so the message stays while the list is full.
-    let mut left_out = app.ui.font_import_error.as_deref() == Some(TOO_MANY);
+    read_next(app);
+}
+
+/// Adds a font to the list ([`Import::push`]), or shows that the list is full. → its row
+fn add_row(app: &mut VectorcraftApp, file: String, state: State) -> Option<u64> {
+    // The files of one drop come one after another, so the message stays while the list is full.
+    let told = app.ui.font_import_error.as_deref() == Some(TOO_MANY);
     clear_panel_error(app);
     let access = Access::now(app);
     let import = app.ui.font_import.get_or_insert_default();
-    left_out &= import.added.len() + import.collections.len() >= MAX_IMPORT_SOURCES;
-    for (file, unread) in fonts {
-        let path = if let Unread::Path(path) = &unread { Some(path.clone()) } else { None };
-        if path.is_some() {
-            import.added.retain(|added| added.path != path || !matches!(added.state, State::Failed(_)));
-            if let Some(id) = import.collections.iter().find(|collection| collection.path == path).map(|collection| collection.id) {
-                import.remove_collection(id);
-            }
-            if let Some(at) = import.added.iter().position(|added| added.path == path) {
-                import.read_again(at, unread, &access);
-                continue;
-            }
-        }
-        if import.added.len() + import.collections.len() >= MAX_IMPORT_SOURCES {
-            left_out = true;
-            continue;
-        }
-        import.added.push(Added { id: next_id(), file, path, face: None, access: access.clone(), state: State::Waiting(unread), again: false });
-    }
-    if left_out {
+    let told = told && import.is_full();
+    let row = import.push(file, state, access);
+    if told || row.is_none() {
         set_import_error(app, Some(TOO_MANY.into()));
     }
-    read_next(app);
+    row
 }
 
 /// What reading a font found.
@@ -622,12 +683,17 @@ enum Read {
     Collection(FontOutlineBrowse),
 }
 
-/// Reads the first font that waits, on a job. The next one follows it, so that one file at a time is read.
+/// Reads the first font that waits, on a job. The next one follows it, so that one file at a time is read, in the order of
+/// the list. A font whose bytes the browser still reads holds back those after it.
 pub(super) fn read_next(app: &mut VectorcraftApp) {
     let Some(import) = app.ui.font_import.as_mut().filter(|import| import.running.is_none()) else { return };
-    let waits = |added: &&mut Added| matches!(added.state, State::Waiting(_));
+    let waits = |added: &&mut Added| matches!(added.state, State::Arriving(_) | State::Waiting(_));
     let Some(added) = import.added.iter_mut().find(waits) else { return };
-    let State::Waiting(unread) = std::mem::replace(&mut added.state, State::Reading) else { return };
+    let size = added.size();
+    if matches!(added.state, State::Arriving(_)) {
+        return;
+    }
+    let State::Waiting(unread) = std::mem::replace(&mut added.state, State::Reading(size)) else { return };
     let running: Running = (added.id, Arc::new(()));
     let (file, access) = (added.file.clone(), added.access.clone());
     import.running = Some(running.clone());
@@ -692,8 +758,11 @@ fn finish(app: &mut VectorcraftApp, (id, ticket): &Running, read: Result<Read, S
     if import.running.take_if(|(_, running)| Arc::ptr_eq(running, ticket)).is_none() {
         return;
     }
-    let room = MAX_IMPORT_BYTES.saturating_sub(import.size());
     if let Some(at) = import.added.iter().position(|added| added.id == *id) {
+        // The fonts that are not read yet leave the room to this one, since some of them may fail.
+        let kept = import.added.iter().filter(|added| matches!(added.state, State::Ready(_) | State::Waiting(Unread::Rest(..)))).map(Added::size);
+        let collections = import.collections.iter().map(|collection| collection.font.size());
+        let room = MAX_IMPORT_BYTES.saturating_sub(kept.chain(collections).sum());
         let size = match &read {
             Ok(Read::Font(Font { font, .. }) | Read::Step(Unread::Rest(font, ..))) if import.added[at].face.is_none() => font.size(),
             Ok(Read::Collection(font)) => font.size(),
@@ -701,10 +770,7 @@ fn finish(app: &mut VectorcraftApp, (id, ticket): &Running, read: Result<Read, S
         };
         let step = matches!(read, Ok(Read::Step(_)));
         match read {
-            _ if size > room => {
-                import.added[at].state =
-                    State::Failed(tl_later!("The fonts are larger than 256 MiB together. Remove one and add this one again.").into());
-            }
+            _ if size > room => import.added[at].state = State::Failed(TOO_LARGE_TOGETHER.into()),
             Ok(Read::Font(font)) => import.added[at].state = State::Ready(font),
             Ok(Read::Step(rest)) => import.added[at].state = State::Waiting(rest),
             Ok(Read::Collection(font)) => {
@@ -948,13 +1014,18 @@ impl Import {
                 }
             });
             let faces: Vec<_> = font.faces().unwrap_or_default().iter().filter(|face| face.sfnt_format.is_some()).collect();
-            let mut boxes = |ui: &mut egui::Ui| {
+            // `view` is the part of the screen that a list with a scroll bar shows.
+            let mut boxes = |ui: &mut egui::Ui, view: Option<egui::Rect>| {
                 for face in &faces {
                     let Some(name) = collection.face_title(face.index, lang) else { continue };
                     let on = self.added.iter().any(|added| added.face == Some((*id, face.index)));
                     let check = Checkbox::new(Bind::given(on)).label(name).id_salt(("face", *id, face.index));
                     let check = if on || !full { check } else { check.enabled(false).tooltip(tr(TOO_MANY)) };
-                    if let Some(&next) = check.show(ui).value()
+                    let shown = check.show(ui);
+                    if let Some(view) = view {
+                        reveal_in_list(&shown.response, view);
+                    }
+                    if let Some(&next) = shown.value()
                         && next != on
                     {
                         changed = Some((*id, face.index, next));
@@ -963,9 +1034,9 @@ impl Import {
             };
             if faces.len() > FACE_ROWS {
                 let height = FACE_ROWS as f32 * (ui.spacing().interact_size.y + ui.spacing().item_spacing.y);
-                control_list(ui, &format!("collection-faces-{id}"), height, |ui, _| boxes(ui));
+                control_list(ui, &format!("collection-faces-{id}"), height, |ui, view| boxes(ui, Some(view)));
             } else {
-                boxes(ui);
+                boxes(ui, None);
             }
         }
         if let Some((id, face, on)) = changed {
@@ -1096,7 +1167,7 @@ impl Import {
     /// How many glyphs are chosen, or what to do first.
     fn count(&self, ui: &mut egui::Ui, lang: crate::i18n::Lang) {
         let tr = |text: &'static str| crate::i18n::tr(lang, text);
-        let reading = self.added.iter().any(|added| matches!(added.state, State::Waiting(_) | State::Reading));
+        let reading = self.added.iter().any(|added| matches!(added.state, State::Arriving(_) | State::Waiting(_) | State::Reading(_)));
         let text = match self.chosen.len() {
             _ if self.reading_chosen() => tr(READING_CHOSEN).to_owned(),
             _ if self.full => tr("Selected 256 glyphs, the most for one import.").to_owned(),
@@ -1118,7 +1189,7 @@ fn row(lang: crate::i18n::Lang, title: String, added: &Added, several: bool) -> 
     let row = ListRow::new(title);
     let row = if several { row.grip() } else { row };
     let row = match &added.state {
-        State::Waiting(_) | State::Reading => row.detail(tr("Reading…").to_owned()),
+        State::Arriving(_) | State::Waiting(_) | State::Reading(_) => row.detail(tr("Reading…").to_owned()),
         State::Failed(error) => row.label_tone(Tone::Bad).lines(error_text(lang, error)),
         State::Ready(font) => {
             let count = font.coverage.characters.len() as u64;
@@ -1527,9 +1598,9 @@ mod tests {
         add_picked(&mut app, Picked::Paths(vec![path.clone()]))?;
         crate::background::wait_lookups(&mut app);
         let large = MAX_FONT_IMPORT_BYTES as f64 + 1.;
-        assert!((1..MAX_IMPORT_SOURCES).all(|_| app.refuse_large_font("Large.ttf", large)));
+        assert!((1..MAX_IMPORT_SOURCES).all(|_| app.font_drop("Large.ttf", large) == FontDrop::Refused));
         assert_eq!(app.ui.font_import_error, None);
-        assert!(app.refuse_large_font("Large.ttf", large));
+        assert_eq!(app.font_drop("Large.ttf", large), FontDrop::Refused);
         assert_eq!(app.ui.font_import_error.as_deref(), Some(TOO_MANY));
 
         std::fs::write(&path, coverage_fixture("AB")?).map_err(|error| error.to_string())?;
@@ -1541,6 +1612,123 @@ mod tests {
         // The rest of a drop that arrives later leaves the message.
         add_picked(&mut app, Picked::Paths(vec![folder.join("Test.ttf")]))?;
         assert_eq!(app.ui.font_import_error.as_deref(), Some(TOO_MANY));
+        Ok(())
+    }
+
+    /// The row in which Create Font waits for the bytes of a dropped font.
+    fn dropped(app: &mut VectorcraftApp, name: &str, size: f64) -> Result<FontRow, String> {
+        match app.font_drop(name, size) {
+            FontDrop::Reads(row) => Ok(row),
+            other => Err(format!("{name}: {other:?}")),
+        }
+    }
+
+    /// A drop fills the list in its own order, whichever of its fonts the browser reads first.
+    #[test]
+    fn a_drop_keeps_its_order_and_its_places() -> Result<(), String> {
+        let font = coverage_fixture("A")?;
+        let large = MAX_FONT_IMPORT_BYTES as f64 + 1.;
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.ui.font_studio = Some(Studio { open: true, ..Default::default() });
+        for _ in 2..MAX_IMPORT_SOURCES {
+            assert_eq!(app.font_drop("Large.ttf", large), FontDrop::Refused);
+        }
+        let first = dropped(&mut app, "First.ttf", font.len() as f64)?;
+        let second = dropped(&mut app, "Second.ttf", font.len() as f64)?;
+        assert_eq!(app.ui.font_import_error, None);
+        assert_eq!(app.font_drop("Large.ttf", large), FontDrop::Refused);
+        assert_eq!(app.ui.font_import_error.as_deref(), Some(TOO_MANY), "the last place went to the font before");
+
+        arrived(&mut app, second, Some(font));
+        crate::background::wait_lookups(&mut app);
+        let import = app.ui.font_import.as_ref().ok_or("The import closed")?;
+        assert!(import.cells.is_empty(), "the glyphs of the second font wait for the first one, which may give them");
+        arrived(&mut app, first, None);
+        crate::background::wait_lookups(&mut app);
+        let import = app.ui.font_import.as_ref().ok_or("The import closed")?;
+        let [.., first, second] = import.added.as_slice() else { return Err("The list is short".into()) };
+        assert_eq!([first.file.as_str(), second.file.as_str()], ["First.ttf", "Second.ttf"]);
+        assert!(matches!(&first.state, State::Failed(error) if error == UNREAD), "the browser could not read it");
+        assert!(second.font().is_some());
+        Ok(())
+    }
+
+    /// The bytes of a font that was removed, or whose import was canceled, are thrown away.
+    #[test]
+    fn a_dropped_font_arrives_only_in_its_own_import() -> Result<(), String> {
+        let font = coverage_fixture("A")?;
+        let size = font.len() as f64;
+        let (mut panel, _) = create_font(true);
+        let canceled = dropped(&mut panel.app(), "Canceled.ttf", size)?;
+        panel.frame();
+        panel.click("Cancel");
+        assert!(panel.app().ui.font_import.is_none());
+        arrived(&mut panel.app(), canceled, Some(font.clone()));
+        assert!(panel.app().ui.font_import.is_none(), "a canceled import does not open again");
+
+        let removed = dropped(&mut panel.app(), "Removed.ttf", size)?;
+        let kept = dropped(&mut panel.app(), "Kept.ttf", size)?;
+        panel.app().ui.font_import.as_mut().ok_or("The import closed")?.remove(removed.0);
+        for row in [canceled, removed, kept] {
+            arrived(&mut panel.app(), row, Some(font.clone()));
+        }
+        read_all(&mut panel);
+        let read = state(&panel, |import| import.added.iter().map(|added| (added.file.clone(), added.font().is_some())).collect::<Vec<_>>());
+        assert_eq!(read, [("Kept.ttf".to_owned(), true)]);
+        Ok(())
+    }
+
+    /// The fonts of a drop share the 256 MiB before the browser reads any of them.
+    #[test]
+    fn dropped_fonts_count_before_they_are_read() -> Result<(), String> {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.ui.font_studio = Some(Studio { open: true, ..Default::default() });
+        let largest = MAX_FONT_IMPORT_BYTES as f64;
+        let rows = (0..MAX_IMPORT_BYTES / MAX_FONT_IMPORT_BYTES).map(|_| dropped(&mut app, "Large.ttf", largest)).collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(app.font_drop("More.ttf", 1.), FontDrop::Refused);
+        let import = app.ui.font_import.as_mut().ok_or("The import closed")?;
+        assert!(matches!(import.added.last().map(|added| &added.state), Some(State::Failed(error)) if error == TOO_LARGE_TOGETHER));
+        import.remove(rows[0].0);
+        dropped(&mut app, "More.ttf", largest)?;
+        // A font that could not be read gives its room back.
+        arrived(&mut app, rows[1], None);
+        dropped(&mut app, "Again.ttf", largest)?;
+        assert_eq!(app.font_drop("More.ttf", 1.), FontDrop::Refused);
+
+        // A font can take more room once it is read, as a compressed one does. It takes it before the fonts after it.
+        app.ui.font_import = None;
+        let first = dropped(&mut app, "First.ttf", 1.)?;
+        for size in [largest; MAX_IMPORT_BYTES / MAX_FONT_IMPORT_BYTES - 1].into_iter().chain([largest - 1.]) {
+            dropped(&mut app, "Large.ttf", size)?;
+        }
+        arrived(&mut app, first, Some(coverage_fixture("A")?));
+        crate::background::wait_lookups(&mut app);
+        assert!(app.ui.font_import.as_ref().is_some_and(|import| import.added[0].font().is_some()));
+        Ok(())
+    }
+
+    /// Tab scrolls the list of a collection's faces to the face that has the keyboard focus.
+    #[test]
+    fn tab_shows_each_face_of_a_long_collection() -> Result<(), String> {
+        let font = coverage_fixture("A")?;
+        let faces = FACE_ROWS + 3;
+        let collection =
+            craft::font_store::encode_font_collection(&vec![font.as_slice(); faces], MAX_FONT_IMPORT_BYTES).map_err(|e| e.to_string())?;
+        let (mut panel, picker) = create_font(true);
+        pick_files(&mut panel, &picker, "Import Fonts…", &[("Long.ttc", &collection)]);
+        let label = |index| state(&panel, |import| import.collections[0].face_title(index, crate::i18n::Lang::EN)).ok_or("Missing face");
+        let (first, last) = (label(0)?, label(faces as u32 - 1)?);
+        assert!(panel.in_view(&first) && !panel.in_view(&last), "the list cuts off {last}");
+        panel.focus_role(&first, Role::CHECK_BOX);
+        for _ in 1..faces {
+            panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+        }
+        for _ in 0..6 {
+            panel.advance(0.1);
+            panel.frame();
+        }
+        assert!(panel.focused_role(&last, Role::CHECK_BOX), "{}", panel.focus_stop());
+        assert!(panel.in_view(&last));
         Ok(())
     }
 

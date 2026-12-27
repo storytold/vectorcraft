@@ -245,7 +245,7 @@ impl Contents<'_> {
         if painted && parts != self.s.parts {
             self.s.parts = parts;
             ui.ctx().request_repaint();
-        } else if parts.pinned {
+        } else if parts.pinned && self.state.font_import.is_none() {
             // The header and the footer kept their places with a new message in them, so it needs no scroll.
             self.state.scroll_to_font_import_error = false;
             self.s.show_message = None;
