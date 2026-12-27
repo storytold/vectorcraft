@@ -199,42 +199,73 @@ fn selector(t: &Value) -> Option<String> {
     })
 }
 
-/// The lines of the job `id` in `workflow`, trimmed, without the comments.
-fn job<'a>(workflow: &'a str, id: &str) -> Vec<&'a str> {
+/// The lines of the job `id` in `workflow`, without blank lines or comment lines.
+fn job<'a>(workflow: &'a str, id: &str) -> Option<Vec<&'a str>> {
     let key = format!("  {id}:");
-    let jobs = workflow.lines().skip_while(|l| *l != "jobs:");
-    let lines = jobs.skip_while(|l| *l != key).skip(1).take_while(|l| l.trim().is_empty() || l.starts_with("   "));
-    lines.map(str::trim).filter(|l| !l.starts_with('#')).collect()
+    let mut jobs = workflow.lines().skip_while(|l| *l != "jobs:").skip(1);
+    jobs.find(|l| *l == key)?;
+    Some(jobs.filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#')).take_while(|l| l.starts_with("   ")).collect())
+}
+
+/// The lines of a job field, including its key.
+fn field<'a, 'b>(job: &'a [&'b str], key: &str) -> &'a [&'b str] {
+    let key = format!("    {key}:");
+    let Some(start) = job.iter().position(|l| l.starts_with(&key)) else { return &[] };
+    let end = job[start + 1..].iter().position(|l| !l.starts_with("     ")).map_or(job.len(), |n| start + 1 + n);
+    &job[start..end]
 }
 
 /// Checks that ci.yml's `workflow` runs every group of `groups`. Each group has a job with its name
-/// as the id. The first one holds the steps, and the others repeat them with a YAML alias. The steps
-/// list the groups' crates, one group on a line, and their names in the same order, and take the
-/// job's own group by its id. The `gate` job waits for every group.
+/// as the id. Every job repeats the first job's env, outputs and steps. The steps list the groups'
+/// crates and names in order and use the job id to build and test its group.
+/// The `gate` job waits for every group.
 fn workflow(workflow: &str, groups: &[GateGroup]) -> Result<(), String> {
     const WHERE: &str = ".github/workflows/ci.yml does not match xtask/src/gate_groups.rs › GATE_GROUPS";
-    let expected: Vec<String> = groups.iter().map(|g| shards::members_line(&g.group)).collect();
-    let found = shards::shard_members(workflow);
-    if found != expected {
-        return Err(format!("{WHERE}: shard-members\n  found:    {found:?}\n  expected: {expected:?}"));
-    }
     let names: Vec<&str> = groups.iter().map(|g| g.name).collect();
-    let mut wanted = vec![("gate", format!("needs: [turn, {}]", names.join(", "))), ("gate", format!("for group in {}; do", names.join(" ")))];
+    let group_job = |id: &str| job(workflow, id).ok_or_else(|| format!("{WHERE}: missing `{id}` job"));
     if let Some((first, others)) = names.split_first() {
-        let steps = [
-            "steps: &group-steps",
+        let reference = group_job(first)?;
+        let steps = field(&reference, "steps");
+        let step_source = steps.join("\n");
+        let expected: Vec<String> = groups.iter().map(|g| shards::members_line(&g.group)).collect();
+        let found = shards::shard_members(&step_source);
+        if found != expected {
+            return Err(format!("{WHERE}: the `{first}` job's shard-members\n  found:    {found:?}\n  expected: {expected:?}"));
+        }
+        let groups_line = format!("groups=({})", names.join(" "));
+        for text in [
+            groups_line.as_str(),
             "command: cargo xtask ci group ${{ github.job }} build",
             "command: ${{ github.event_name != 'pull_request' && 'NEXTEST_PROFILE=all-failures ' || '' }}cargo xtask ci group ${{ github.job }} tests",
-        ];
-        wanted.push((*first, format!("groups=({})", names.join(" "))));
-        wanted.extend(steps.map(|s| (*first, s.to_owned())));
-        wanted.extend(others.iter().map(|name| (*name, "steps: *group-steps".to_owned())));
+        ] {
+            if !steps.iter().any(|l| l.trim() == text) {
+                return Err(format!("{WHERE}: the `{first}` job has no `{text}`"));
+            }
+        }
+        for name in others {
+            let copy = group_job(name)?;
+            for key in ["env", "outputs", "steps"] {
+                let expected = field(&reference, key);
+                let found = field(&copy, key);
+                for index in 0..expected.len().max(found.len()) {
+                    if expected.get(index) != found.get(index) {
+                        let expected = expected.get(index).copied().unwrap_or("<end of field>");
+                        let found = found.get(index).copied().unwrap_or("<end of field>");
+                        return Err(format!(
+                            "{WHERE}: the `{name}` job differs from `{first}` in `{key}`\n  found:    {found:?}\n  expected: {expected:?}"
+                        ));
+                    }
+                }
+            }
+        }
     }
-    // Each is a whole line, so nothing before or after it goes unread.
-    match wanted.iter().find(|(id, text)| !job(workflow, id).contains(&text.as_str())) {
-        Some((id, text)) => Err(format!("{WHERE}: the `{id}` job has no `{text}`")),
-        None => Ok(()),
+    let gate = job(workflow, "gate").unwrap_or_default();
+    for text in [format!("needs: [turn, {}]", names.join(", ")), format!("for group in {}; do", names.join(" "))] {
+        if !gate.iter().any(|l| l.trim() == text) {
+            return Err(format!("{WHERE}: the `gate` job has no `{text}`"));
+        }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -352,19 +383,36 @@ mod tests {
         let lf = CI.replace("\r\n", "\n");
         assert_eq!(workflow(&lf, GATE_GROUPS), Ok(()));
         assert_eq!(workflow(&lf.replace('\n', "\r\n"), GATE_GROUPS), Ok(()));
-        // Each change below leaves a group untested, tested for another group's changes, or unread.
-        for (from, to, why) in [
-            (" vectorcraft-engine-tests-session\n", "\n", "shard-members"),
-            ("groups=(interface engine rest)", "groups=(interface rest engine)", "the `interface` job has no `groups=(interface"),
-            ("groups=(interface engine rest)", "groups=(interface engine)", "the `interface` job has no `groups=(interface"),
-            ("ci group ${{ github.job }} build\n", "ci group engine build\n", "the `interface` job has no `command: cargo xtask ci group"),
-            ("ci group ${{ github.job }} tests\n", "ci group ${{ github.job }}\n", "the `interface` job has no `command: ${{ github.event_name"),
-            ("}}cargo xtask ci group", "}}echo cargo xtask ci group", "the `interface` job has no `command: ${{ github.event_name"),
-            ("for group in interface engine rest; do", "for group in interface rest; do", "the `gate` job has no `for group in"),
-            ("\n  engine:\n", "\n  motor:\n", "the `engine` job has no `steps: *group-steps`"),
-            ("needs: [turn, interface, engine, rest]\n", "needs: [turn, interface, engine]\n", "the `gate` job has no `needs:"),
+        for (id, from, to, why) in [
+            ("interface", " vectorcraft-engine-tests-session\n", "\n", "the `interface` job's shard-members"),
+            ("interface", "groups=(interface engine rest)", "groups=(interface rest engine)", "the `interface` job has no `groups=(interface"),
+            ("interface", "groups=(interface engine rest)", "groups=(interface engine)", "the `interface` job has no `groups=(interface"),
+            (
+                "interface",
+                "ci group ${{ github.job }} build\n",
+                "ci group engine build\n",
+                "the `interface` job has no `command: cargo xtask ci group",
+            ),
+            (
+                "interface",
+                "ci group ${{ github.job }} tests\n",
+                "ci group ${{ github.job }}\n",
+                "the `interface` job has no `command: ${{ github.event_name",
+            ),
+            ("interface", "}}cargo xtask ci group", "}}echo cargo xtask ci group", "the `interface` job has no `command: ${{ github.event_name"),
+            ("engine", "\n  engine:\n", "\n  motor:\n", "missing `engine` job"),
+            (
+                "engine",
+                "fetch-depth: 2",
+                "fetch-depth: 1",
+                "the `engine` job differs from `interface` in `steps`\n  found:    \"          fetch-depth: 1\"",
+            ),
+            ("rest", "            (rest)\n", "            (other)\n", "the `rest` job differs from `interface` in `steps`"),
+            ("gate", "for group in interface engine rest; do", "for group in interface rest; do", "the `gate` job has no `for group in"),
+            ("gate", "needs: [turn, interface, engine, rest]\n", "needs: [turn, interface, engine]\n", "the `gate` job has no `needs:"),
         ] {
-            let changed = lf.replace(from, to);
+            let at = lf.find(&format!("\n  {id}:\n")).unwrap();
+            let changed = format!("{}{}", &lf[..at], lf[at..].replacen(from, to, 1));
             assert_ne!(changed, lf, "{from}");
             let e = workflow(&changed, GATE_GROUPS).unwrap_err();
             assert!(e.contains(why), "{why}: {e}");

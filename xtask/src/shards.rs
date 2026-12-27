@@ -574,7 +574,7 @@ pub fn check_features(members: &[Member], selections: &[(String, Vec<String>, &[
     check_narrowed(&for_ci(vec!["--workspace".to_owned()])?, &for_ci(select(std::slice::from_ref(narrowest)))?)
 }
 
-/// The lines of the `shard-members: |` block in `workflow`, trimmed.
+/// The trimmed lines of the first `shard-members: |` block in `workflow`.
 pub fn shard_members(workflow: &str) -> Vec<&str> {
     let mut lines = workflow.lines().skip_while(|l| l.trim() != "shard-members: |");
     let Some(key) = lines.next() else { return Vec::new() };
