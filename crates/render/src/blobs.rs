@@ -43,6 +43,15 @@ pub(crate) fn inks_fit(w: u32, h: u32) -> bool {
     w.max(h) <= u32::from(u16::MAX) && paint::within_allowance(w, h, 2)
 }
 
+/// Whether the inks of `blob` can be read beside the images paints hold. Reading those of a deeper
+/// TIFF, or of one with alpha, can hold more than the `buffers` of four bytes a pixel already counted
+/// (the two [`inks_fit`] counts, or the inks alone when they are read again); the others always pass.
+pub(crate) fn deep_inks_fit(blob: &vectorcraft_doc::ImageBlob, buffers: u64) -> bool {
+    let counted = |(w, h): (u32, u32)| (u64::from(w) * u64::from(h)).saturating_mul(4 * buffers);
+    let held = blob.inks_memory().filter(|held| blob.header_size().is_some_and(|size| *held > counted(size)));
+    held.is_none_or(paint::fits_beside_pinned)
+}
+
 /// The decoded pixels of `blob` (a CMYK image's inks shown through the working CMYK profile, again
 /// when the colour settings change), from the shared store, and their key there. An image whose
 /// pixels can't be decoded is noted in the store and not decoded again; each request for it counts
@@ -70,12 +79,19 @@ pub(crate) fn blob_pixmap_with(
             // shown from them are admitted together, as other images are, before either is made:
             // without room, or with a side too long for a pixmap, the image is read as other images
             // are (which reduces it).
-            let room = || blob.header_size().is_some_and(|(w, h)| inks_fit(w, h));
             let lut = key.source.as_ref().map(|s| s.table()).or(lut);
             // Without the memory for the inks it isn't drawn: its RGB would show other colors.
-            let shown = match lut.filter(|_| room()) {
-                Some(lut) => ink::cmyk_pixmap(blob, &lut, threads).inspect_err(|_| paint::refuse_inks(&key.content)).ok()?,
-                None => None,
+            let shown = if let Some(lut) = lut
+                && let Some((w, h)) = blob.header_size()
+                && inks_fit(w, h)
+            {
+                if !deep_inks_fit(blob, 2) {
+                    paint::refuse_inks(&key.content);
+                    return None;
+                }
+                ink::cmyk_pixmap(blob, &lut, threads).inspect_err(|_| paint::refuse_inks(&key.content)).ok()?
+            } else {
+                None
             };
             let pm = match shown {
                 Some(pm) => pm,
