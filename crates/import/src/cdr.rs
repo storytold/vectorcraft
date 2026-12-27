@@ -1,8 +1,8 @@
 //! `.cdr` drawings of versions 1 to 27 (`.cdr`, and `.cdt` templates): the pages, layers,
 //! guidelines, groups, curves, rectangles, ellipses, arcs and polygons with uniform fills,
-//! two-color pattern, bitmap and texture fills and outlines, bitmaps, artistic text as point type
-//! and paragraph text as area type, their hidden and locked states, fill rules and uniform transparency that
-//! `craft-cdr` reads, mapped to editable VectorCraft art. Pages become
+//! two-color pattern, bitmap and texture fills and outlines, bitmaps, artistic text as point type or
+//! type on a path and paragraph text as area type, their hidden and locked states, fill rules and
+//! uniform transparency that `craft-cdr` reads, mapped to editable VectorCraft art. Pages become
 //! artboards side by side; layers of the same name on different pages become one layer where the
 //! pages stack them in the same order. What the
 //! reader leaves out is listed in the warnings, one line for each kind ([`note`]). `.cmx` exchange
@@ -23,11 +23,12 @@ mod bitmaps;
 mod shapes;
 mod text;
 mod tiles;
+pub use text::line_height;
 
 const UNSUPPORTED_OBJECTS: &str = concat!(
-    "CDR blends, drop shadows, extrusions, text of versions before 7 or after 15 and other objects VectorCraft doesn't ",
-    "read yet were left out, or text formatting it doesn't read yet (text on a path, shifted or turned characters, indents, ",
-    "decorations and multibyte characters) was not kept"
+    "CDR blends, drop shadows, extrusions, text of versions before 7 and other objects VectorCraft doesn't read yet were left ",
+    "out, or text formatting it doesn't read yet (some places of text on a path, shifted or turned characters, character and ",
+    "word spacing, indents, decorations and multibyte characters) was not kept"
 );
 const UNSUPPORTED_FILLS: &str = concat!(
     "CDR fountain, vector pattern and PostScript fills were left out, and so were two-color pattern, bitmap and texture fills on ",
@@ -49,6 +50,11 @@ const BITMAPS_CUT: &str = "CDR bitmaps past the import limits, placed outside th
 const PATTERN_INKS: &str = "CDR two-color patterns too detailed to open as paths became images, with their CMYK and spot colors as RGB";
 const TEXT_STROKES: &str = "outlines on stretched or skewed CDR text were approximated, and their width varies around the characters";
 const TEXT_REPAIRED: &str = "CDR text with a damaged frame or size was kept: it opened as point type or at 12 pt";
+const TEXT_STRAIGHT: &str = concat!(
+    "CDR text on a path was opened straight where it has several lines or a frame, is slanted or mirrored, lies past the ends ",
+    "of its path or has no path that can hold it within the import limits"
+);
+const BITMAPS_WHOLE: &str = "CDR bitmaps that the drawing crops were opened whole";
 /// Shown for `.cdr` and `.cmx` files alike.
 const SPOTS_CUT: &str = "spot colors past the import limits were opened as process colors";
 
@@ -177,6 +183,12 @@ fn build(d: &cd::Drawing, note: fn(Warning) -> &'static str, pages_cut: &str, bi
     }
     if b.text_repaired {
         warnings.push(TEXT_REPAIRED.to_string());
+    }
+    if b.text_straightened {
+        warnings.push(TEXT_STRAIGHT.to_string());
+    }
+    if b.bitmaps_uncropped {
+        warnings.push(BITMAPS_WHOLE.to_string());
     }
     doc.limit_depth_noting(&mut warnings);
     (doc, warnings, b.frames_emptied)
@@ -486,10 +498,12 @@ fn shape_cost(s: &cd::Shape) -> usize {
     path_cost(s).saturating_add(s.outline.as_ref().map_or(0, |o| o.dashes.len()))
 }
 
-/// What one copy of text `t` takes past the object itself: each paragraph with the line break
-/// before it, and each run, its text bytes, font name bytes and its outline's dashes.
+/// What one copy of text `t` takes past the object itself: the path it is set along, each paragraph
+/// with the line break before it, and each run, its text bytes, font name bytes and its outline's
+/// dashes.
 fn text_cost(t: &cd::Text) -> usize {
-    t.paragraphs.iter().fold(0usize, |n, p| {
+    let path = t.on_path.as_ref().map_or(0, |p| text_path_cost(&p.geometry));
+    t.paragraphs.iter().fold(path, |n, p| {
         p.runs.iter().fold(n.saturating_add(1), |n, r| {
             n.saturating_add(1)
                 .saturating_add(r.text.len())
@@ -501,7 +515,22 @@ fn text_cost(t: &cd::Text) -> usize {
 
 /// The subpaths and segments of shape `s`'s path.
 fn path_cost(s: &cd::Shape) -> usize {
-    match &s.geometry {
+    geometry_cost(&s.geometry)
+}
+
+/// The subpaths and segments of the path that text along `geometry` holds, at most: closing a subpath
+/// can add a segment, and a rectangle or an ellipse becomes one subpath of up to eight segments, a
+/// side and a corner four times.
+fn text_path_cost(geometry: &cd::Geometry) -> usize {
+    match geometry {
+        cd::Geometry::Path(p) => geometry_cost(geometry).saturating_add(p.subpaths.iter().filter(|part| part.closed).count()),
+        cd::Geometry::Rect { .. } | cd::Geometry::Ellipse { .. } => 9,
+    }
+}
+
+/// The subpaths and segments of a path; none for a shape made from its sides.
+fn geometry_cost(geometry: &cd::Geometry) -> usize {
+    match geometry {
         cd::Geometry::Path(p) => p.subpaths.iter().fold(0usize, |n, sp| n.saturating_add(1 + sp.segments.len())),
         _ => 0,
     }

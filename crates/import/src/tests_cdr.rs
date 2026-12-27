@@ -784,6 +784,141 @@ fn vector_pattern_fills_are_named_in_the_warnings() {
     assert!(w.starts_with(FILLS_LEFT_OUT), "{w}");
 }
 
+/// A record of version 1300 holding `body`, as the file nests them: the version, the length, then
+/// the body.
+fn tagged(body: &[u8]) -> Vec<u8> {
+    [1300u32.to_le_bytes().as_slice(), (body.len() as u32).to_le_bytes().as_slice(), body].concat()
+}
+
+/// The fill record `id` of version 13 with a linear fountain fill from `from` to `to`.
+fn fountain(id: u32, from: [u8; 12], to: [u8; 12]) -> Vec<u8> {
+    let mut body = vec![0; 42];
+    body[0] = 1;
+    body[38] = 50;
+    body[40..42].copy_from_slice(&2u16.to_le_bytes());
+    for (offset, color) in [(0u16, from), (100, to)] {
+        body.push(1);
+        body.extend(12u32.to_le_bytes());
+        body.extend(color);
+        body.extend([0; 5]);
+        body.extend(offset.to_le_bytes());
+    }
+    body.extend([0; 8]);
+    let fill = [2u16.to_le_bytes().to_vec(), tagged(&body), vec![0; 8]].concat();
+    [id.to_le_bytes().to_vec(), tagged(&fill)].concat()
+}
+
+/// The argument of a graded transparency of version 13 from (10, 5) to (30, 25), made of the gray
+/// fountain fill `fill`.
+fn graded_transparency(fill: u32) -> (u32, Vec<u8>) {
+    let v = V(1300);
+    let mut body = vec![0u8; 117];
+    body[0] = 5;
+    body[9..13].copy_from_slice(&1u32.to_le_bytes());
+    body[29..33].copy_from_slice(&1u32.to_le_bytes());
+    body[37..39].copy_from_slice(&1u16.to_le_bytes());
+    body[41..57].copy_from_slice(&[v.coord(10.0), v.coord(5.0), v.coord(30.0), v.coord(25.0)].concat());
+    body[57..61].copy_from_slice(&125u32.to_le_bytes());
+    body[69..77].copy_from_slice(&100f64.to_le_bytes());
+    body[81..85].copy_from_slice(&2u32.to_le_bytes());
+    body[105..109].copy_from_slice(&fill.to_le_bytes());
+    (8000, tagged(&body))
+}
+
+/// A fountain fill and a graded transparency, which the reader gives without a warning, are left out
+/// with the warnings that name fills and transparency.
+#[test]
+fn fountain_fills_and_graded_transparency_are_named_in_the_warnings() {
+    use craft_cdr::model::Object;
+    let (red, blue) = (synth::color(5, [0, 0, 255, 0]), synth::color(5, [255, 0, 0, 0]));
+    let (white, black) = (synth::color(9, [255, 0, 0, 0]), synth::color(9, [0; 4]));
+    let fills = || vec![fountain(1, red, blue), fountain(2, white, black), V(1300).fill(3, &red)];
+    for (fill, extra, left_out, painted) in
+        [(1, vec![], FILLS_LEFT_OUT, 0), (3, vec![graded_transparency(2)], "CDR lenses and object transparency", 1)]
+    {
+        let bytes = tiled_drawing(fills(), vec![], vec![filled_square(fill, None, extra)]);
+        let read = craft_cdr::read(&bytes, craft_cdr::Limits::default()).unwrap();
+        assert!(read.warnings.is_empty(), "{fill}: {:?}", read.warnings);
+        let [Object::Shape(s)] = read.pages[0].layers[0].objects.as_slice() else { panic!("{fill}: {:?}", read.pages) };
+        assert_eq!((s.fountain.is_some(), s.opacity_mask.is_some()), (fill == 1, fill == 3), "{fill}: {s:?}");
+        let (doc, warnings) = super::cdr::import(&bytes).unwrap();
+        let [square] = paths(&doc).try_into().unwrap_or_else(|p| panic!("{fill}: {p:?}"));
+        assert_eq!((square.appearance.items.len(), square.opacity), (painted, 1.0), "{fill}: {:?}", square.appearance);
+        let [w] = warnings.as_slice() else { panic!("{fill}: {warnings:?}") };
+        assert!(w.starts_with(left_out), "{fill}: {w}");
+    }
+}
+
+/// A bitmap that the drawing crops, which the reader gives without a warning, opens whole with a
+/// warning that says so.
+#[test]
+fn cropped_bitmaps_are_named_in_the_warnings() {
+    let v = V(1300);
+    let gray = bitmap(5, 8, vec![0; 3], vec![0; 3]);
+    let corner = [(6.0, 2.0, 0x00), (9.0, 2.0, 0x40), (9.0, 8.0, 0x40), (6.0, 8.0, 0x48)];
+    let object = synth::cropped_bitmap(v, 1, (0.0, 10.0), (30.0, 0.0), None, &corner);
+    let bytes = bitmap_drawing(vec![synth::bmp(v, 1, &gray, None)], vec![object]);
+    assert!(craft_cdr::read(&bytes, craft_cdr::Limits::default()).unwrap().warnings.is_empty());
+    let (doc, warnings) = super::cdr::import(&bytes).unwrap();
+    assert_eq!(images(&doc).iter().map(|im| (im.width, im.height)).collect::<Vec<_>>(), [(3, 2)]);
+    assert_eq!(warnings, ["CDR bitmaps that the drawing crops were opened whole"]);
+}
+
+/// Text of versions 16 and later opens as type: text set along a curve as type on the curve where
+/// its object places it, 30 pt along and 6 pt to its right, above the curve's own path, and
+/// paragraph text in its frame at the size its transform gives the frame, its letters unscaled and
+/// its lines 1.5 line heights of the font apart.
+#[test]
+fn text_of_version_16_opens_on_its_path_and_in_its_frame() {
+    use synth::{Tx16Look, Tx16Para, Tx16Text};
+    use vectorcraft_doc::TextKind;
+    for version in [1600, 2400] {
+        let v = V(version);
+        let look = Tx16Look { size: Some(20.0), ..Tx16Look::default() };
+        let styled = |text: &str, artistic: bool, line_spacing: Option<u32>| {
+            let plain = Tx16Text::plain(text, artistic);
+            let paras = plain.paras.into_iter().map(|p| Tx16Para { base: look.clone(), line_spacing, ..p }).collect();
+            Tx16Text { paras, ..plain }
+        };
+        let along = Tx16Text { on_path: true, ..styled("along", true, None) };
+        let along = synth::named(synth::on_path(v, synth::text_object16(v, 4, &[], None, &along), 30.0, -6.0), 1);
+        let framed = styled("framed", false, Some(1_500_000));
+        let framed = synth::text_object16(v, 6, &[synth::frame_arg(v, 200.0, 100.0)], Some([2.0, 0.0, 0.0, 3.0, 0.0, 0.0]), &framed);
+        let points = v.points(&[(0.0, 0.0, 0x00), (50.0, 0.0, 0x40), (50.0, 80.0, 0x40)]);
+        let curve = synth::named(synth::object(v, 3, &[(30, points)], Some([2.0, 0.0, 0.0, 2.0, 5.0, -5.0])), 2);
+        let doc = list(b"doc ", vec![synth::mcfg(v, 612.0, 792.0), synth::link_table(&[(0x40, 1, 2)])]);
+        let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "L", vec![along, curve, framed])]);
+        let (doc, warnings) = super::cdr::import(&synth::file_of(version, vec![doc, page])).unwrap();
+        assert!(warnings.is_empty(), "{version}: {warnings:?}");
+        // Bottom to top.
+        let art = paths(&doc);
+        let [framed, curve, along] = art.as_slice() else { panic!("{version}: {art:?}") };
+        let (NodeKind::Text(framed), NodeKind::Path { path: curve, .. }, NodeKind::Text(along)) = (&framed.kind, &curve.kind, &along.kind) else {
+            panic!("{version}: {art:?}")
+        };
+
+        assert_eq!(along.plain_text(), "along", "{version}");
+        let TextKind::OnPath { path, start, end: None } = &along.kind else { panic!("{version}: {:?}", along.kind) };
+        let (b, c) = (along.xf * path.bounds().unwrap().origin(), curve.bounds().unwrap().origin());
+        assert!((b - c).hypot() < 1e-6, "{version}: {b:?} {c:?}");
+        assert!((path.length() - 260.0).abs() < 0.01, "{version}: {}", path.length());
+        // The curve's corner lies past the start of the text, so the way there is as long on both.
+        assert!((start * path.length() - 30.0).abs() < 0.01, "{version}: {start}");
+        let style = &along.runs[0].style;
+        assert!((style.baseline_shift + 6.0).abs() < 0.01 && (style.size - 20.0).abs() < 0.01, "{version}: {style:?}");
+
+        let frame = framed.area_frame().and_then(|f| f.bounds()).unwrap_or_else(|| panic!("{version}: {:?}", framed.kind));
+        assert!((frame.width() - 400.0).abs() < 0.01 && (frame.height() - 300.0).abs() < 0.01, "{version}: {frame:?}");
+        assert!((framed.xf.determinant().abs() - 1.0).abs() < 1e-6, "{version}: {:?}", framed.xf);
+        let style = &framed.runs[0].style;
+        let face = vectorcraft_text::FontDb::global().style_face(style).unwrap();
+        let (ascent, descent) = face.vertical_metrics();
+        let line = style.size * (ascent + descent) / face.units_per_em();
+        let leading = style.leading.unwrap_or_else(|| panic!("{version}: automatic leading"));
+        assert!((style.size - 20.0).abs() < 0.01 && (leading - 1.5 * line).abs() < 1e-6, "{version}: {leading} for {line}");
+    }
+}
+
 /// A line with an arrowhead at its start, at its end or at both opens as a stroked line without
 /// them, and the warnings say so. A line whose outline names none gives no warning.
 #[test]

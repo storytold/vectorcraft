@@ -52,6 +52,8 @@ impl Builder {
             self.bitmaps_left_out += 1;
             return None;
         };
+        // The reader gives the crop without a warning, and it is not applied yet.
+        self.bitmaps_uncropped |= img.clip.is_some();
         let mut n = Node::new(self.doc.alloc_id(), image_kind(stored, xf));
         n.opacity = if img.opacity.is_finite() { img.opacity.clamp(0.0, 1.0) } else { 1.0 };
         n.blend = blend(img.blend);

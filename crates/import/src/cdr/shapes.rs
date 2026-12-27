@@ -90,6 +90,15 @@ pub(super) struct Builder {
     pub(super) text_strokes_approximated: bool,
     /// Text with a damaged frame or size was kept as point type or at the default size.
     pub(super) text_repaired: bool,
+    /// Text set along a path was kept straight.
+    pub(super) text_straightened: bool,
+    /// How many subpaths and segments the paths of text may still take
+    /// ([`super::text::MAX_TEXT_PATHS`] at the start).
+    pub(super) text_paths_left: usize,
+    /// The line heights of the fonts text uses, by family and style, as fractions of the size.
+    pub(super) line_heights: HashMap<(String, String), f64>,
+    /// A bitmap the drawing crops was kept whole.
+    pub(super) bitmaps_uncropped: bool,
 }
 
 impl Builder {
@@ -122,6 +131,10 @@ impl Builder {
             frames_emptied: false,
             text_strokes_approximated: false,
             text_repaired: false,
+            text_straightened: false,
+            text_paths_left: super::text::MAX_TEXT_PATHS,
+            line_heights: HashMap::new(),
+            bitmaps_uncropped: false,
         }
     }
 
@@ -258,16 +271,7 @@ impl Builder {
 
     /// Shape `s` placed by `to_doc`; as a clipping path when `clipping`.
     fn shape(&mut self, s: &cd::Shape, to_doc: Affine, clipping: bool) -> Option<Arc<Node>> {
-        let m = to_doc * affine(&s.matrix);
-        let (path, live) = match &s.geometry {
-            Geometry::Path(p) => (PathData::from_bezpath(&(m * bez(p))), None),
-            Geometry::Rect { w, h, radii } => live_rect(*w, *h, *radii, m)?,
-            Geometry::Ellipse { w, h } => {
-                let (x0, y0) = (w.min(0.0), h.min(0.0));
-                let live = LiveShape::Ellipse { w: w.abs(), h: h.abs(), pie: (0.0, 360.0), xf: m * Affine::translate((x0, y0)), anchors: 4 };
-                (live.to_path(), Some(live))
-            }
-        };
+        let (path, live) = outline_of(&s.geometry, to_doc * affine(&s.matrix))?;
         if path.is_empty() || !in_range(&path) {
             self.shapes_left_out += 1;
             self.note(Warning::TooDeep);
@@ -286,9 +290,13 @@ impl Builder {
             let paint = self.tile_fill(t, to_doc, path.control_bounds().unwrap_or_default());
             items.extend(paint.map(|p| AppearanceItem::Fill(FillLayer::new(p))));
         }
-        // The reader gives the vector pattern it read without a warning, and it is not drawn yet.
-        if s.vector_tiles.is_some() {
+        // The reader gives the vector pattern, the fountain fill and the graded transparency it read
+        // without a warning, and they are not drawn yet.
+        if s.vector_tiles.is_some() || s.fountain.is_some() {
             self.note(Warning::UnsupportedFills);
+        }
+        if s.opacity_mask.is_some() {
+            self.note(Warning::Lenses);
         }
         // The reader gives the arrowheads it read without a warning.
         if s.arrowheads.start.is_some() || s.arrowheads.end.is_some() {
@@ -511,6 +519,20 @@ fn bez(p: &cd::Path) -> BezPath {
     bp
 }
 
+/// The path of `geometry` placed by `m`, with the live shape it stays; `None` for a rectangle whose
+/// sides are not numbers.
+pub(super) fn outline_of(geometry: &Geometry, m: Affine) -> Option<(PathData, Option<LiveShape>)> {
+    match geometry {
+        Geometry::Path(p) => Some((PathData::from_bezpath(&(m * bez(p))), None)),
+        Geometry::Rect { w, h, radii } => live_rect(*w, *h, *radii, m),
+        Geometry::Ellipse { w, h } => {
+            let (x0, y0) = (w.min(0.0), h.min(0.0));
+            let live = LiveShape::Ellipse { w: w.abs(), h: h.abs(), pie: (0.0, 360.0), xf: m * Affine::translate((x0, y0)), anchors: 4 };
+            Some((live.to_path(), Some(live)))
+        }
+    }
+}
+
 /// A rectangle from the origin to (`w`, `h`) with `radii` counterclockwise from its corner at
 /// (`w`, 0), placed by `m`, as a live rectangle: each radius stays on the corner it belongs to,
 /// whichever way `w` and `h` point.
@@ -543,7 +565,7 @@ fn live_rect(w: f64, h: f64, radii: [f64; 4], m: Affine) -> Option<(PathData, Op
 }
 
 /// Whether every control point of `path` is finite and within `MAX_COORD` of the origin.
-fn in_range(path: &PathData) -> bool {
+pub(super) fn in_range(path: &PathData) -> bool {
     path.control_bounds().is_some_and(|r| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD))
 }
 
