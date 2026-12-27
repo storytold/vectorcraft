@@ -70,9 +70,9 @@ pub(crate) use envelope::{MAX_DASH_CHECKS, MAX_MOVE_CHECKS};
 pub(crate) use frames::TEXT_FRAME_SCANS;
 pub(crate) use frames::text_frames;
 pub use image_look::image_draws_as;
-pub use mesh::{MAX_SIDE as MAX_MESH_SIDE, mesh_reads};
-pub use obj::{NameEncoding, Names};
-pub(crate) use obj::{SWATCH_NAMES_SHORTENED, short_swatch_name};
+pub use mesh::{MAX_LINK_BYTES as MAX_MESH_LINK_BYTES, MAX_SIDE as MAX_MESH_SIDE, links_swatch as mesh_links_swatch, mesh_reads};
+pub(crate) use obj::SWATCH_NAMES_SHORTENED;
+pub use obj::{NameEncoding, Names, short_swatch_name};
 pub use paint::{MAX_STOPS as MAX_GRADIENT_STOPS, STOP_MIDPOINTS};
 #[cfg(test)]
 pub(crate) use read::LOOKS_LIMIT;
