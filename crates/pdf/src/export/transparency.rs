@@ -77,9 +77,21 @@ impl Exporter<'_> {
                 self.paint_shows(&r.style.fill, 1.0) || stroke().is_some_and(|st| self.paint_shows(&st.paint, st.opacity))
             })
         });
-        let reach = n.appearance.outset().max(art.text.char_paint_reach());
-        let path = path.filter(|p| p.appearance.items.iter().any(|i| self.item_shows(i))).and_then(|p| self.painted_box(&p));
+        let characters_reach = art.text.char_paint_reach_of(|paint, opacity| self.paint_shows(paint, opacity));
+        let reach = self.shown_outset(&n.appearance).max(characters_reach);
+        let path = path.filter(|p| p.appearance.items.iter().any(|i| self.item_shows(i)));
+        let path = path.and_then(|p| self.shown_box(&p, self.painted_box(&p)));
         craft_geom::union_opt(characters.map(|b| b.inflate(reach, reach)), path)
+    }
+
+    /// How far the fills and strokes of `a` that show ([`Self::item_shows`]) can paint past any geometry:
+    /// [`vectorcraft_doc::Appearance::outset`] without those that are clear.
+    pub(super) fn shown_outset(&self, a: &vectorcraft_doc::Appearance) -> f64 {
+        let reach = |i: &AppearanceItem| match i {
+            AppearanceItem::Fill(f) => f.paint.contour_outset(),
+            AppearanceItem::Stroke(st) => st.reach(),
+        };
+        a.items.iter().filter(|i| self.item_shows(i)).map(reach).fold(0.0, f64::max)
     }
 
     /// Whether an object on the page that shows `page`, or art it draws, shows transparency, which

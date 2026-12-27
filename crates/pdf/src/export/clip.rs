@@ -546,6 +546,16 @@ impl ArtClip {
             });
         }
     }
+
+    /// Whether the clipping path may fill some of `b`, wherever the numbers of the file put its outline
+    /// and the art in `b`, which they can move by `moved` ([`super::nodes::moved_by_rounding`]).
+    /// `to_page` is as in [`Self::retain_filled`].
+    pub(super) fn may_show(&self, b: Rect, moved: f64, to_page: Affine) -> bool {
+        let off = super::nodes::moved_by_rounding(self.outline().control_box()) + moved;
+        let mut parts = vec![b.inflate(off, off)];
+        self.retain_filled(&mut parts, to_page);
+        !parts.is_empty()
+    }
 }
 
 /// `path` with every contour closed, as a clipping path closes it.
@@ -753,6 +763,25 @@ mod tests {
             assert_eq!(fills_some_of(&outline, FillRule::NonZero, area), nonzero, "{path} in {area}");
             assert_eq!(fills_some_of(&outline, FillRule::EvenOdd, area), even_odd, "{path} in {area} by even-odd");
         }
+    }
+
+    /// Art beside the outline of a clipping path may show when the numbers of the file can move the outline
+    /// that far.
+    #[test]
+    fn a_clipping_path_with_far_points_may_show_art_beside_it() {
+        let shows = |path: &str, area| {
+            let outline = Arc::new((BezPath::from_svg(path).unwrap(), FillRule::NonZero));
+            let moved = super::super::nodes::moved_by_rounding(area);
+            ArtClip::new(outline, Affine::IDENTITY).may_show(area, moved, Affine::IDENTITY)
+        };
+        let area = Rect::new(101.0, 10.0, 120.0, 20.0);
+        assert!(!shows("M0 0L100 0L100 100L0 100Z", area));
+        assert!(shows("M-100000001 0L100 0L100 100L-100000001 100Z", area));
+        assert!(!shows("M-100000001 0L100 0L100 100L-100000001 100Z", area + kurbo::Vec2::new(1000.0, 0.0)));
+        // Numbers near 9000 are about 0.001 apart in the file.
+        let near = Rect::new(9000.0012, 10.0, 9020.0, 20.0);
+        assert!(shows("M8000 0L9000.0011 0L9000.0011 100L8000 100Z", near));
+        assert!(!shows("M8000 0L9000 0L9000 100L8000 100Z", near + kurbo::Vec2::new(0.1, 0.0)));
     }
 
     /// `n` × `n` small rings (a circle with a square hole), 10 apart, inside a large ring.

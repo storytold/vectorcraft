@@ -575,6 +575,22 @@ fn outline(d: &mut Document, b: Rect, width: f64) -> Node {
     Node::path(d.alloc_id(), shapes::rectangle(b), Appearance::basic(Paint::None, Paint::solid(BLUE), width))
 }
 
+/// `art` in a clipping path across the page, which has a hole at x 80 to 150 and y 5 to 60.
+fn clipped_with_hole(d: &mut Document, art: Vec<Node>) -> Node {
+    let path = craft_geom::BezPath::from_svg("M0 0L190 0L190 100L0 100Z M80 5L80 60L150 60L150 5Z").unwrap();
+    let clip = Node::path(d.alloc_id(), craft_geom::PathData::from_bezpath(&path), Appearance::basic(Paint::None, Paint::None, 0.0));
+    let mut group = Node::group(d.alloc_id(), std::iter::once(clip).chain(art).map(std::sync::Arc::new).collect());
+    group.set_clips(true);
+    group
+}
+
+/// `fill` with a stroke of 20 pt at zero opacity.
+fn clear_stroke(fill: Paint) -> Appearance {
+    let mut a = Appearance::basic(fill, Paint::solid(GREEN), 20.0);
+    a.stroke_mut().unwrap().opacity = 0.0;
+    a
+}
+
 /// A placed document in a frame of 40 × 20 pt.
 fn placed_document(d: &mut Document) -> Node {
     let placed = vectorcraft_doc::PlacedDocument {
@@ -772,6 +788,77 @@ fn a_layers_form_bounds_what_the_layer_shows_on_the_page() {
             "10 60 40 90",
         ),
         (
+            "art in the hole of a clip, in a group and by itself",
+            |d| {
+                let inner = rect(d, 85.0, BLUE);
+                let inner = Node::group(d.alloc_id(), vec![inner.into()]);
+                let art = vec![rect(d, 10.0, RED), rect(d, 100.0, BLUE), inner];
+                vec![clipped_with_hole(d, art)]
+            },
+            "10 60 40 90",
+        ),
+        (
+            "art across the edge of a clip's hole",
+            |d| {
+                let art = vec![rect(d, 60.0, RED), rect(d, 100.0, BLUE)];
+                vec![clipped_with_hole(d, art)]
+            },
+            "60 60 90 90",
+        ),
+        (
+            "a clip in the hole of another clip",
+            |d| {
+                let (clip, art) = (rect(d, 90.0, RED), rect(d, 100.0, BLUE));
+                let mut group = Node::group(d.alloc_id(), vec![clip.into(), art.into()]);
+                group.set_clips(true);
+                let art = vec![rect(d, 10.0, RED), group];
+                vec![clipped_with_hole(d, art)]
+            },
+            "10 60 40 90",
+        ),
+        (
+            "art after a clip with a hole",
+            |d| {
+                let art = vec![rect(d, 10.0, RED)];
+                vec![clipped_with_hole(d, art), rect(d, 100.0, BLUE)]
+            },
+            "10 60 130 90",
+        ),
+        (
+            "art from far off the page that ends just before a clip's edge",
+            |d| {
+                // The clip has a notch at x 80 to 150, down to y 60.
+                let clip = craft_geom::BezPath::from_svg("M0 0L80 0L80 60L150 60L150 0L190 0L190 100L0 100Z").unwrap();
+                let clear = Appearance::basic(Paint::None, Paint::None, 0.0);
+                let clip = Node::path(d.alloc_id(), craft_geom::PathData::from_bezpath(&clip), clear);
+                let far = shapes::rectangle(Rect::new(100.0, -9000.0, 130.0, 59.999));
+                let far = Node::path(d.alloc_id(), far, Appearance::basic(Paint::solid(BLUE), Paint::None, 0.0));
+                let mut group = Node::group(d.alloc_id(), vec![clip.into(), rect(d, 10.0, RED).into(), far.into()]);
+                group.set_clips(true);
+                vec![group]
+            },
+            "10 40 130 100",
+        ),
+        (
+            "a clear stroke",
+            |d| {
+                let mut n = rect(d, 60.0, RED);
+                n.appearance = clear_stroke(Paint::solid(RED)).into();
+                vec![n]
+            },
+            "60 60 90 90",
+        ),
+        (
+            "a group's clear stroke beside its fill",
+            |d| {
+                let art = rect(d, 60.0, RED);
+                let mut group = Node::group(d.alloc_id(), vec![art.into()]);
+                group.appearance = clear_stroke(Paint::solid(BLUE)).into();
+                vec![group]
+            },
+            "60 60 90 90",
+        ),
+        (
             "a brush",
             |d| {
                 let mut n = outline(d, Rect::new(50.0, 40.0, 90.0, 60.0), 3.0);
@@ -836,6 +923,70 @@ fn a_layers_form_bounds_the_painted_part_of_type() {
     assert!(far.x1 >= line.x1 + 4.0, "{far:?} and {line:?}");
     let path = Appearance::basic(Paint::None, Paint::solid(GREEN), 2.0);
     assert_eq!(area_type_box(none, Some(path), 0.0), Rect::new(0.0, 0.0, 200.0, 100.0), "a painted type path");
+}
+
+/// Strokes of type that show nothing leave its box as it is: those of the object, of its characters and of
+/// its type path.
+#[test]
+fn clear_strokes_of_type_do_not_enlarge_a_layers_form() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let boxed = |stroke: Paint, own: Option<Appearance>| {
+        let mut d = Document::new(200.0, 100.0);
+        d.layers.clear();
+        let style = CharStyle { size: 20.0, fill: Paint::solid(BLUE), stroke, stroke_width: 4.0, ..Default::default() };
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(60.0, 60.0), "HHHH", style))));
+        if let Some(own) = own {
+            n.appearance = own.into();
+        }
+        let l = layer_of(&mut d, "Art", vec![n]);
+        d.layers.push(l.into());
+        let bytes = with_layers(&d);
+        only_layer_form(&String::from_utf8_lossy(&bytes)).0.to_string()
+    };
+    let plain = boxed(Paint::None, None);
+    assert_ne!(plain, "0 0 200 100");
+    assert_eq!(boxed(Paint::None, Some(clear_stroke(Paint::None))), plain, "a stroke of the object");
+    let shown = Appearance::basic(Paint::None, Paint::solid(GREEN), 4.0);
+    assert_ne!(boxed(Paint::None, Some(shown)), plain, "a stroke of the object that shows");
+    let clear = [0.0, 1.0].map(|at| GradientStop { opacity: 0.0, ..GradientStop::new(at, GREEN) });
+    let clear = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, clear.to_vec()))));
+    assert_eq!(boxed(clear, None), plain, "a stroke of the characters");
+    assert_ne!(boxed(Paint::solid(GREEN), None), plain, "a stroke of the characters that shows");
+
+    let none = CharStyle { fill: Paint::None, ..Default::default() };
+    let framed = |width: f64| {
+        let mut path = Appearance::basic(Paint::None, Paint::solid(GREEN), width);
+        path.items.extend(clear_stroke(Paint::None).items);
+        path
+    };
+    let mut d = Document::new(200.0, 100.0);
+    d.layers.clear();
+    let mut t = TextObject::point(Point::ZERO, "HHHH", CharStyle { size: 20.0, ..none });
+    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(50.0, 30.0, 150.0, 70.0)) };
+    t.type_path_paint = Some(Box::new(framed(2.0)));
+    let art = vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))];
+    let l = layer_of(&mut d, "Art", art);
+    d.layers.push(l.into());
+    let bytes = with_layers(&d);
+    assert_eq!(only_layer_form(&String::from_utf8_lossy(&bytes)).0, "49 29 151 71", "a stroke of the type path");
+}
+
+/// The clipping path around a sublayer hides what its hole hides from the sublayer's box too.
+#[test]
+fn a_sublayers_form_leaves_out_art_in_the_hole_of_its_enclosing_clip() {
+    let mut d = Document::new(200.0, 100.0);
+    d.layers.clear();
+    let art = vec![rect(&mut d, 10.0, RED), rect(&mut d, 100.0, BLUE)];
+    let sub = layer_of(&mut d, "Sub", art);
+    let group = clipped_with_hole(&mut d, vec![sub]);
+    let NodeKind::Group { children, .. } = group.kind else { panic!("a group") };
+    let mut main = layer_of(&mut d, "Main", vec![]);
+    if let NodeKind::Layer { children: c, .. } = &mut main.kind {
+        *c = children;
+    }
+    main.set_clips(true);
+    d.layers.push(main.into());
+    assert_eq!(form_boxes(&with_layers(&d)), ["10 60 40 90", "10 60 40 90"]);
 }
 
 /// Only the symbols that a layer shows make its box the page's, through other symbols too.

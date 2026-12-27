@@ -127,6 +127,22 @@ struct Measured {
     members: Vec<Measured>,
 }
 
+/// How many segments of clipping paths the box of one layer is checked against. Past it, art counts as
+/// if no clipping path hid it, which can only make the box larger.
+const MAX_CLIP_SEGMENTS: usize = 1 << 20;
+
+/// What the walk for the box of a layer's art ([`Exporter::drawn_box`]) knows.
+struct LayerArt {
+    /// Whether the boxes hold all the art.
+    certain: bool,
+    /// The clipping paths in the layer around the object, outermost first.
+    clips: Vec<ArtClip>,
+    /// The space of the layer → the space of the page.
+    to_page: Affine,
+    /// What is left of [`MAX_CLIP_SEGMENTS`].
+    segments_left: usize,
+}
+
 /// What a knockout element shows and where it paints if its box is exact.
 struct KnockoutArea {
     clear: bool,
@@ -257,13 +273,23 @@ pub(super) fn has_area(b: Rect) -> bool {
 /// at `scale`; 0 where that is less than 0.01. The control points of a cubic segment lie at most 5 times
 /// as far from the origin as the segment does.
 fn rounding(v0: f64, v1: f64, scale: f64) -> f64 {
-    let off = 5.0 * v0.abs().max(v1.abs()) * f64::from(f32::EPSILON) / 2.0 * scale;
+    let off = any_rounding(v0, v1) * scale;
     if off >= 0.01 { off } else { 0.0 }
+}
+
+/// [`rounding`] in a space placed as it is, however small.
+fn any_rounding(v0: f64, v1: f64) -> f64 {
+    5.0 * v0.abs().max(v1.abs()) * f64::from(f32::EPSILON) / 2.0
 }
 
 /// `b` grown by how far the numbers of a file can move the art in it ([`rounding`]).
 pub(super) fn rounded_out(b: Rect) -> Rect {
     b.inflate(rounding(b.x0, b.x1, 1.0), rounding(b.y0, b.y1, 1.0))
+}
+
+/// The farthest the numbers of a file can move art in the box `b`, across or down ([`any_rounding`]).
+pub(super) fn moved_by_rounding(b: Rect) -> f64 {
+    any_rounding(b.x0, b.x1).max(any_rounding(b.y0, b.y1))
 }
 
 /// `shown`, the box of art that is written in the box `own` and placed by `placed`, grown by how far the
@@ -1594,22 +1620,34 @@ impl Exporter<'_> {
         let enclosing = std::mem::replace(&mut self.in_layer, address(n));
         let own = measured.is_none().then(|| self.measure(n));
         let measured = measured.or(own.as_ref());
-        let area = self.layer_area(n, measured);
+        let area = self.layer_area(s, n, measured);
         crate::forms::layer_form(s, i, area, |s| self.measured_node(s, n, page, true, measured));
         self.in_layer = enclosing;
     }
 
     /// The area the layer paints within the page and open clips. Uses the full available area
     /// when the layer paints nothing there or its bounds are uncertain.
-    fn layer_area(&self, n: &Node, measured: Option<&Measured>) -> Rect {
-        let mut certain = true;
-        let drawn = measured.and_then(|m| self.drawn_box(n, m, self.paper, &mut certain));
-        drawn.filter(|_| certain).unwrap_or(self.paper)
+    fn layer_area(&self, s: &Surface, n: &Node, measured: Option<&Measured>) -> Rect {
+        let to_page = crate::surface::affine(s.page_transform());
+        let mut art = LayerArt { certain: true, clips: vec![], to_page, segments_left: MAX_CLIP_SEGMENTS };
+        let drawn = measured.and_then(|m| self.drawn_box(n, m, self.paper, &mut art));
+        drawn.filter(|_| art.certain).unwrap_or(self.paper)
     }
 
-    /// The box of what `n` paints within `within`. Hidden PDF layers count too.
-    /// Clears `certain` if the bounds may miss painted art.
-    fn drawn_box(&self, n: &Node, measured: &Measured, within: Rect, certain: &mut bool) -> Option<Rect> {
+    /// Whether one of the clipping paths around the box `b` hides all of it: those around the layer
+    /// ([`Exporter::art_clips`]) and those in it. The numbers of the file can move the art in `b` by
+    /// `moved`. `false` when that takes too long to tell.
+    fn clipped_away(&self, b: Rect, moved: f64, art: &mut LayerArt) -> bool {
+        self.art_clips.iter().chain(&art.clips).any(|clip| {
+            let Some(left) = art.segments_left.checked_sub(clip.outline().elements().len()) else { return false };
+            art.segments_left = left;
+            !clip.may_show(b, moved, art.to_page)
+        })
+    }
+
+    /// The box of what `n` paints within `within` and the clipping paths of `art`. Hidden PDF layers
+    /// count too. Clears [`LayerArt::certain`] if the bounds may miss painted art.
+    fn drawn_box(&self, n: &Node, measured: &Measured, within: Rect, art: &mut LayerArt) -> Option<Rect> {
         if n.opacity <= 0.0 {
             return None;
         }
@@ -1619,14 +1657,15 @@ impl Exporter<'_> {
                 let members = n.editing_children().iter().zip(&measured.members).filter(|(c, _)| written.writes(c));
                 // Its own fills and strokes go round members that paint nothing too.
                 if n.appearance.items.iter().any(|i| self.item_shows(i)) {
-                    *certain &= !self.brushed(n) && !self.places_document(n);
-                    n.visual_of_members(members.map(|(_, m)| m.bounds))
+                    art.certain &= !self.brushed(n) && !self.places_document(n);
+                    let reach = self.shown_outset(&n.appearance);
+                    members.map(|(_, m)| m.bounds).fold(None, craft_geom::union_opt).map(|b| b.inflate(reach, reach))
                 } else {
-                    return members.map(|(c, m)| self.drawn_box(c, m, within, certain)).fold(None, craft_geom::union_opt);
+                    return members.map(|(c, m)| self.drawn_box(c, m, within, art)).fold(None, craft_geom::union_opt);
                 }
             }
             NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
-                *certain &= !self.brushed(n);
+                art.certain &= !self.brushed(n);
                 let whole = measured.bounds?;
                 let (clip, clipped) = vectorcraft_doc::split_clipping_path(children)?;
                 let paint = clip.clip_paint();
@@ -1642,32 +1681,55 @@ impl Exporter<'_> {
                     Some(whole)
                 } else {
                     let within = within.intersect(rounded_out(whole));
-                    let mut inside = true;
-                    let members = clipped.filter(|c| written.writes(c)).map(|c| self.drawn_box(c, &self.measure(c), within, &mut inside));
-                    let art = members.fold(None, craft_geom::union_opt);
-                    return if inside { art } else { Some(within).filter(|b| has_area(*b)) };
+                    // Without an outline there is no clipping path to check the members by.
+                    let outline = vectorcraft_effects::clip_outline(clip).map(|outline| ArtClip::new(Arc::new(outline), art.to_page));
+                    let around = art.clips.len();
+                    art.clips.extend(outline);
+                    let certain = std::mem::replace(&mut art.certain, true);
+                    let members = clipped.filter(|c| written.writes(c)).map(|c| self.drawn_box(c, &self.measure(c), within, art));
+                    let drawn = members.fold(None, craft_geom::union_opt);
+                    art.clips.truncate(around);
+                    let inside = std::mem::replace(&mut art.certain, certain);
+                    return if inside { drawn } else { Some(within).filter(|b| has_area(*b)) };
                 }
             }
             NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::RulerGuide { .. } if !self.draws_something(n) => None,
             NodeKind::Text(t) => {
-                *certain &= !self.brushed(n) && !self.places_document(n);
+                art.certain &= !self.brushed(n) && !self.places_document(n);
                 let past = measured.bounds.is_some_and(|b| b.is_finite() && !has_area(rounded_out(b).intersect(within)));
-                if past || !*certain {
+                if past || !art.certain {
                     return None;
                 }
                 self.type_box(n, t, measured.bounds)
             }
             _ => {
-                *certain &= !self.brushed(n) && !self.places_document(n);
-                measured.bounds
+                art.certain &= !self.brushed(n) && !self.places_document(n);
+                self.shown_box(n, measured.bounds)
             }
         }?;
         if !bounds.is_finite() {
-            *certain = false;
+            art.certain = false;
             return None;
         }
+        // Art is rounded where it is written, which can be far past the page.
+        let moved = moved_by_rounding(bounds);
         let bounds = rounded_out(bounds).intersect(within);
-        has_area(bounds).then_some(bounds)
+        (has_area(bounds) && !self.clipped_away(bounds, moved, art)).then_some(bounds)
+    }
+
+    /// `measured`, the box of `n`, or a smaller one for a path or compound path with fills or strokes that
+    /// show nothing ([`Self::item_shows`]): the box without them. Effects of the whole object can take
+    /// their settings from any of its strokes, so with one the box stays.
+    pub(super) fn shown_box(&self, n: &Node, measured: Option<Rect>) -> Option<Rect> {
+        let path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+        // One without a paint takes no room in the box as it is.
+        let clear = |i: &AppearanceItem| i.visible() && !i.paint().is_none() && !self.item_shows(i);
+        if !path || !n.appearance.effects.is_empty() || !n.appearance.items.iter().any(clear) {
+            return measured;
+        }
+        let mut shown = n.clone();
+        shown.appearance.items.retain(|i| self.item_shows(i));
+        self.painted_box(&shown)
     }
 
     /// Whether `n` draws a placed document, whose art can paint past its frame, itself or in the symbols
