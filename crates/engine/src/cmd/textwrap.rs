@@ -198,6 +198,20 @@ fn stands_in_for_children(n: &Node) -> bool {
 /// looking out from `from` as far as the first plain group or layer. The boundary of a Repeater takes
 /// none.
 pub(crate) fn wrap_to_take_along(d: &Document, id: NodeId, from: NodeId, to: Option<NodeId>) -> Option<TextWrap> {
+    wrap_to_take_along_among(d, id, from, to, &mut HashMap::new())
+}
+
+/// [`wrap_to_take_along`] for one of several objects that leave together. `outlines` keeps the size of
+/// the outline of each object they leave, so that it is measured once.
+pub(crate) fn wrap_to_take_along_among(
+    d: &Document,
+    id: NodeId,
+    from: NodeId,
+    to: Option<NodeId>,
+    outlines: &mut HashMap<NodeId, usize>,
+) -> Option<TextWrap> {
+    use vectorcraft_doc::text::{MAX_TAKEN_WRAP, wrap_outline_units};
+
     let holder = wrap_holder_left(d, id, from, to)?;
     // The outline of a Live Paint group counts the art drawn in it, also the paths of a compound path,
     // so that art is no larger than the group was before the move.
@@ -210,7 +224,12 @@ pub(crate) fn wrap_to_take_along(d: &Document, id: NodeId, from: NodeId, to: Opt
             return holder.extras().wrap;
         }
     }
-    wrap_from_holder(holder, d.node(id)?)
+    let units = wrap_outline_units(d.node(id)?);
+    // An object is no larger than the compound path it was in.
+    let fits = matches!(holder.kind, NodeKind::Compound { .. })
+        || units <= MAX_TAKEN_WRAP
+        || units <= *outlines.entry(holder.id).or_insert_with(|| wrap_outline_units(holder));
+    holder.extras().wrap.filter(|_| fits)
 }
 
 /// The text wrap options that whole object `art` takes along from `holder` ([`wrap_holder_left`]). None

@@ -149,6 +149,58 @@ pub(crate) fn copy_transparency(to: &mut Node, from: &Node) {
     to.extras_mut().mask = from.extras().mask.clone();
 }
 
+/// Give `path`, a path of `compound`, the look the compound path drew it with: its paint, fill rule,
+/// transparency and pixel alignment. The path keeps its own opacity mask when the compound path has
+/// none. A gradient without a placement of its own fits the bounds of the path, not those of the
+/// compound path, after Release Compound Path as after a move. The art of the compound path's mask
+/// keeps its ids.
+pub(crate) fn give_compound_look(path: &mut Node, compound: &Node) {
+    if let (NodeKind::Compound { rule: compound_rule, .. }, NodeKind::Path { rule, .. }) = (&compound.kind, &mut path.kind) {
+        *rule = *compound_rule;
+    }
+    path.appearance = compound.appearance.clone();
+    let own_mask = path.extras().mask.clone();
+    copy_transparency(path, compound);
+    if compound.extras().mask.is_none() && own_mask.is_some() {
+        path.extras_mut().mask = own_mask;
+    }
+    if compound.extras().pixel_aligned {
+        path.extras_mut().pixel_aligned = true;
+    }
+}
+
+/// The look that compound path `id` of `d` gives a path that leaves it ([`give_compound_look`]), as a
+/// compound path without paths. The art of its opacity mask is a copy with ids of its own, since the
+/// compound path keeps the mask. `None` when `id` is not a compound path.
+pub(crate) fn compound_look(d: &mut Document, id: NodeId) -> Option<Node> {
+    let n = d.node(id)?;
+    let NodeKind::Compound { rule, .. } = &n.kind else { return None };
+    let mut look = Node::new(id, NodeKind::Compound { children: vec![], rule: *rule });
+    look.appearance = n.appearance.clone();
+    copy_transparency(&mut look, n);
+    look.extras_mut().pixel_aligned = n.extras().pixel_aligned;
+    if let Some(mask) = look.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        mask.art = Arc::new(d.reid_with_connectors(&mask.art));
+    }
+    Some(look)
+}
+
+/// Give `id`, a path now in place, the look of container `from` when that is a compound path the path
+/// left for a layer or a group ([`give_compound_look`]).
+pub(crate) fn take_compound_look(d: &mut Document, id: NodeId, from: NodeId) {
+    if d.parent_of(id).and_then(|p| d.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::Compound { .. })) {
+        return;
+    }
+    let Some(look) = compound_look(d, from) else { return };
+    if let Some(n) = d.node_mut(id) {
+        give_compound_look(n, &look);
+    }
+    // Type in the copied mask art whose layout caches `reid` dropped has them again.
+    if look.extras().mask.is_some() {
+        crate::cmd::typecmd::refresh_bounds_of(d, &[id]);
+    }
+}
+
 /// Is `n` a compound path to release: a compound path, or a path of several subpaths (an SVG `d`
 /// with several `M`s, a PDF path), which is one in Illustrator too (#1163)?
 fn releases(n: &Node) -> bool {
@@ -177,26 +229,16 @@ pub(super) fn compound_release(s: &mut Session, _: &Value) -> Result<Value> {
                 NodeKind::Compound { children, .. } => {
                     for (k, c) in children.iter().enumerate() {
                         let mut c = (**c).clone();
-                        c.appearance = n.appearance.clone();
-                        // A path keeps its own opacity mask when the compound path has none.
-                        let own_mask = c.extras().mask.clone();
-                        copy_transparency(&mut c, &n);
-                        if n.extras().mask.is_none() && own_mask.is_some() {
-                            c.extras_mut().mask = own_mask;
-                        }
+                        give_compound_look(&mut c, &n);
                         // Each path keeps the compound path's opacity mask; after the first, a copy
                         // of its art with ids of its own.
                         if k > 0
                             && let Some(m) = n.extras().mask.as_deref()
                         {
-                            let art = Arc::new(d.reid(&m.art));
+                            let art = Arc::new(d.reid_with_connectors(&m.art));
                             if let Some(mask) = c.extras_if_any().and_then(|e| e.mask.as_mut()) {
                                 mask.art = art;
                             }
-                        }
-                        // Each path keeps the compound path's pixel-aligned property.
-                        if n.extras().pixel_aligned {
-                            c.extras_mut().pixel_aligned = true;
                         }
                         out.push(c.id);
                         parts.push(c);

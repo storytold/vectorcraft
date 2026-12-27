@@ -812,6 +812,60 @@ mod tests {
         assert_eq!(ids[0], made);
     }
 
+    /// Merge Selected with the rows of a layer and of an object in a live object or compound path of
+    /// that layer moves the object into the layer with the text wrap options it gave that object. One
+    /// Undo brings back what was there. An Intertwine group left with one member gives them to that
+    /// member, with the lines of the type below as before the group was made.
+    #[test]
+    fn merge_selected_keeps_the_text_wrap_of_an_object_in_a_live_object() {
+        for command in ["object.compoundPath.make", "object.blend.make", "object.intertwine.make", "livePaint.make"] {
+            let (mut s, t, plain) = type_page();
+            let mut sources = vec![ellipse(&mut s), square(&mut s)];
+            if command == "object.blend.make" {
+                // Two objects are left to blend.
+                sources.push(ellipse(&mut s));
+            }
+            wrap_each(&mut s, &sources.iter().map(|id| (*id, Some(WRAP))).collect::<Vec<_>>());
+            let around = lines(&s, t);
+            apply(&mut s, &sources, command, &json!({}));
+            let made = above_type(&s).0[0];
+            let before = (above_type(&s), lines(&s, t));
+            assert_eq!(before.0, (vec![made], vec![(made, WRAP)]), "{command}");
+
+            let layer = s.doc().unwrap().doc.layers[0].id.0;
+            let steps = s.doc().unwrap().history.undo.len();
+            run(&mut s, "layer.highlight", json!({"ids": [sources[1], layer]}));
+            run(&mut s, "layer.merge", json!({}));
+            let alone = command == "object.intertwine.make";
+            let rest = if alone { sources[0] } else { made };
+            assert_eq!(above_type(&s), (vec![rest, sources[1]], vec![(rest, WRAP), (sources[1], WRAP)]), "{command}");
+            assert_ne!(lines(&s, t), plain, "{command}");
+            if alone {
+                assert_eq!(lines(&s, t), around, "{command}");
+            }
+            assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "{command}");
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!((above_type(&s), lines(&s, t)), before, "{command}: undone");
+        }
+    }
+
+    /// Merge Selected leaves an object of a compound path the text wrap options of its own, and gives
+    /// it none when neither has any.
+    #[test]
+    fn merge_selected_gives_no_text_wrap_over_the_objects_own_and_none_from_a_path_without() {
+        for (own, given) in [(Some(OTHER), Some(WRAP)), (Some(OTHER), None), (None, None)] {
+            let (mut s, _, _) = type_page();
+            let sources = [ellipse(&mut s), square(&mut s)];
+            wrap_each(&mut s, &[(sources[1], own)]);
+            let made = apply(&mut s, &sources, "object.compoundPath.make", &json!({})).unwrap();
+            wrap_each(&mut s, &[(made, given)]);
+            let layer = s.doc().unwrap().doc.layers[0].id.0;
+            run(&mut s, "layer.merge", json!({"ids": [sources[1], layer]}));
+            assert_eq!(above_type(&s).0, [made, sources[1]], "{own:?}, {given:?}");
+            assert_eq!((wrap_of(&s, made), wrap_of(&s, sources[1])), (given, own), "{own:?}, {given:?}");
+        }
+    }
+
     /// A path of a compound path in an Intertwine group takes the text wrap options that the Intertwine
     /// group has when it leaves both, in the Layers panel or in a new group. One that stays in the
     /// Intertwine group takes none, so Release Text Wrap on that group leaves none behind.
@@ -928,6 +982,41 @@ mod tests {
         assert_eq!(above_type(&s).1, [(compound, WRAP), (large, WRAP)]);
     }
 
+    /// A path past the outline limit that was drawn in a Live Paint group has the group's text wrap
+    /// options when it leaves the group, whose outline held the path's until then.
+    #[test]
+    fn a_large_path_takes_the_text_wrap_of_the_live_paint_group_it_leaves() {
+        use vectorcraft_doc::{Appearance, Node, text::MAX_TAKEN_WRAP};
+
+        for command in ["layer.move", "layer.merge", "layer.collectInNew", "node.move"] {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+            let path = ellipse(&mut s);
+            let group = apply(&mut s, &[path], "livePaint.make", &json!({})).unwrap();
+            let large = s
+                .edit("Draw", |d, _| {
+                    let n = Node::path(d.alloc_id(), zigzag(MAX_TAKEN_WRAP), Appearance::default_art());
+                    let at = d.children(Some(NodeId(group))).map_or(0, Vec::len);
+                    Ok(d.insert(Some(NodeId(group)), at, n)?)
+                })
+                .unwrap()
+                .0;
+            wrap_each(&mut s, &[(group, Some(WRAP))]);
+            assert_eq!((wrap_of(&s, group), wrap_of(&s, large)), (Some(WRAP), None), "{command}");
+
+            let layer = s.doc().unwrap().doc.layers[0].id.0;
+            let params = match command {
+                "layer.move" => json!({"ids": [large], "target": group, "place": "above"}),
+                "layer.merge" => json!({"ids": [large, layer]}),
+                "layer.collectInNew" => json!({"ids": [large]}),
+                _ => json!({"id": large, "parent": layer}),
+            };
+            run(&mut s, command, params);
+            assert_ne!(s.doc().unwrap().doc.parent_of(NodeId(large)), Some(NodeId(group)), "{command}");
+            assert_eq!((wrap_of(&s, group), wrap_of(&s, large)), (Some(WRAP), Some(WRAP)), "{command}");
+        }
+    }
+
     /// Make Compound Path of a wrapped clip group takes its text wrap options, and none when the paths
     /// it holds are past the outline limit, which its clipping path is not.
     #[test]
@@ -1040,6 +1129,23 @@ mod tests {
             wrap_each(&mut s, &[(made, shape)]);
             apply(&mut s, &[made], "object.compoundShape.release", &json!({}));
             assert_eq!(above_type(&s).1, sources.map(|id| (id, shape.unwrap_or(WRAP))), "{shape:?}");
+        }
+    }
+
+    /// Expand Compound Shape gives its result the options set on the shape, whatever its members have.
+    #[test]
+    fn expanding_a_compound_shape_keeps_its_own_text_wrap() {
+        for members in [[Some(WRAP), Some(WRAP)], [Some(WRAP), None], [None, None]] {
+            let (mut s, _, _) = type_page();
+            let sources = [ellipse(&mut s), square(&mut s)];
+            wrap_each(&mut s, &[(sources[0], members[0]), (sources[1], members[1])]);
+            apply(&mut s, &sources, "object.compoundShape.make", &json!({}));
+            let shape = above_type(&s).0[0];
+            wrap_each(&mut s, &[(shape, Some(OTHER))]);
+            apply(&mut s, &[shape], "object.compoundShape.expand", &json!({}));
+            let (ids, wraps) = above_type(&s);
+            let [made] = ids[..] else { panic!("{members:?}: one object, got {ids:?}") };
+            assert_eq!(wraps, [(made, OTHER)], "{members:?}");
         }
     }
 

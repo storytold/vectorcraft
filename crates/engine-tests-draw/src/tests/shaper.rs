@@ -92,8 +92,9 @@ fn shaper_merges_with_origin_color_keeps_live_originals_and_undoes_once() {
     }
 }
 
-/// The row that holds a Shaper Group's original shapes stays in the group: a row drag and Collect in New Layer
-/// refuse it, and the Layers panel does not offer it. A copy of it can go elsewhere, and so can a shape in it.
+/// The row that holds a Shaper Group's original shapes stays in the group: a row drag, Collect in New Layer and
+/// Merge Selected refuse it, and the Layers panel does not offer the last two. A copy of it can go elsewhere, and
+/// so can a shape in it.
 #[test]
 fn a_shaper_groups_sources_group_stays_in_the_group() {
     let mut s = session();
@@ -107,7 +108,10 @@ fn a_shaper_groups_sources_group_stays_in_the_group() {
     let before = s.doc().unwrap().doc.clone();
     assert!(s.execute("layer.collectInNew", &json!({"ids": [held.id.0]})).is_err());
     assert!(s.execute("layer.move", &json!({"ids": [held.id.0], "target": layer.0})).is_err());
+    assert!(s.execute("layer.merge", &json!({"ids": [held.id.0, layer.0]})).is_err());
     assert_eq!(s.doc().unwrap().doc, before);
+    assert!(!crate::cmd::rows_taken(&s.doc().unwrap().doc, &[held.id, layer]).merge);
+    assert!(crate::cmd::rows_taken(&s.doc().unwrap().doc, &[first, layer]).merge);
     assert!(!crate::cmd::can_collect_in_new(s.doc().unwrap(), &[held.id]));
     assert!(crate::cmd::can_collect_in_new(s.doc().unwrap(), &[first]));
     s.execute("layer.move", &json!({"ids": [held.id.0], "target": layer.0, "copy": true})).unwrap();

@@ -6028,7 +6028,8 @@ through `$`:
   into an already pixel-aligned compound path is snapped to the pixel grid. An empty
   compound path takes the paint the first path that goes in was drawn with: the path's own, or the paint of the
   compound path it leaves. Other objects are refused. A path that `move` takes out of a compound path into a layer or
-  a group takes the compound path's paint and pixel alignment, as Release Compound Path gives them to its paths.
+  a group takes the compound path's paint, fill rule, transparency and pixel alignment, as Release Compound Path gives
+  them to its paths.
   `artboards.add` and `insert` stop at 100 artboards in a document, the limit `Documents.add` uses. An artboard's rectangle is
   `[left, top, right, bottom]` in script coordinates, with its right side right of its left side, its bottom below
   its top, each side from 1 to 3,999,856 points and every edge at most 4,000,000 points from the document origin
@@ -6183,8 +6184,10 @@ through `$`:
   The selection stays as it is. `node.move` also puts a path into a shown, unlocked compound path (its layer and
   groups shown and unlocked too, and not on a locked artboard unless it is new art there that is still selected), where the path
   gives up its own paint (a clip group's or clipping layer's clipping path is refused until its mask is released), and an empty compound path takes the paint the first path that goes in was drawn with. A
-  path that `node.move` takes out of a compound path into a layer or a group takes the compound path's paint and pixel
-  alignment, and a pixel-aligned compound path snaps a path it takes to the pixel grid. `node.move` leaves the
+  path that `node.move` takes out of a compound path into a layer or a group takes the compound path's paint, fill rule,
+  transparency (opacity, blend mode and opacity mask among it) and pixel alignment, as one does that
+  `layer.move`, `layer.merge` or `layer.collectInNew` takes out. A pixel-aligned compound path snaps a path it takes to
+  the pixel grid. `node.move` leaves the
   clipping path of a clip group or clipping layer at its bottom: it refuses to move the clipping path until the mask
   is released, and puts a row given index 0 there directly above the clipping path.
 - `app.preferences` (https://ai-scripting.docsforadobe.dev/jsobjref/Preferences/) has `getBooleanPreference(key)`,
@@ -14537,10 +14540,12 @@ and `layerRows`, the rows highlighted in the panel.
   and `layer.clippingMask.toggle`. The footer turns Make/Release Clipping Mask off when its target has no eligible clipping path
   and no mask to release. It turns Delete Selection off when the target rows include every top-level layer or there is nothing to delete.
 - **Panel menu**: `layer.duplicate {ids?}`, `layer.merge {ids?}` (into the layer highlighted last, keeping the
-  stacking order; refused for the clipping path of another clip group or clipping layer, or for a sublayer that
-  is a clipping path, and off in the menu then; the clipping masks of the emptied layers are released, and so is
-  that of the layer merged into when an object or sublayer from outside it moves in: their clipping paths become
-  ordinary objects in their places),
+  stacking order; refused for the clipping path of another clip group or clipping layer, for a sublayer that
+  is a clipping path, for the sources group of a Live Paint group or a Shaper Group, or for a path that
+  `layer.collectInNew` refuses to take from such a group, and off in the menu then; a row that leaves a Live Paint
+  group's paths or an Intertwine group changes that group as `layer.move` does; the clipping masks of the emptied
+  layers are released, and so is that of the layer merged into when an object or sublayer from outside it moves in:
+  their clipping paths become ordinary objects in their places),
   `layer.flatten {id?}` (every other visible layer's art into one layer; hidden layers are deleted, templates stay;
   clipping masks are released as by `layer.merge`),
   `layer.collectInNew {ids?}` (also in the row menu, for its rows; refused for a clipping path, for the
@@ -24442,8 +24447,11 @@ Build gives the group's options to each object in the lowest layer that holds it
 Group has the group's options, and so has a shape without its own that is moved out in the Layers panel. The group keeps
 them.
 
-The result of a Pathfinder command or Expand Compound Shape, and the instance that replaces the art of a new, duplicated
-or redefined symbol, have the options that all the shown objects they are made of have, or else none. An object that
+The result of a Pathfinder command other than Trap, and the instance that replaces the art of
+a new, duplicated or redefined symbol, have the options that all the shown objects they are made of have, or else none.
+The result of Expand Compound Shape has the compound shape's own options. When the shape has none, the result has the
+options that all its shown members have, or else none. The outline limit below applies in both cases.
+The group of traps that Trap adds has none, and the objects it traps keep theirs. An object that
 leaves a live object for one of them counts with the options it takes along. The symbol's art keeps its options. Break
 Link to Symbol and Expand give the shown objects of the art that share options the instance's, and leave them theirs
 when the instance has none. These commands also look in groups that have no text wrap of their own. There the clipping path of a clip group

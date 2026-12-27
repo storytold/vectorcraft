@@ -670,7 +670,7 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(what) = targets.iter().filter_map(|id| d.node(*id)).find_map(|n| crate::cmd::intertwine::refused_in(d, parent, n)) {
             return Err(bad(C, format!("{what} can't be intertwined")));
         }
-        placed = targets.iter().map(|i| (*i, d.parent_of(*i))).collect::<Vec<(NodeId, Option<NodeId>)>>();
+        placed = crate::cmd::intertwine::Placed::leaving(d, &targets, parent);
         left = crate::cmd::intertwine::groups_of(d, &targets);
     }
     let count = json!({ "source": source.0, "count": targets.len() });
