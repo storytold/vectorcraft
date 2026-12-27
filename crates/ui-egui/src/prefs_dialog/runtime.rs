@@ -2,8 +2,8 @@
 //! after a load, and pushing the UI-side ones into the renderer and the toolbar each frame.
 
 use serde_json::Value;
-use vectorcraft_engine::Prefs;
 use vectorcraft_engine::cmd::prefscmds::{CONFINED_FOLDERS, GPU_PREFERENCES, spec};
+use vectorcraft_engine::{Prefs, UnreadPreference};
 
 use crate::VectorcraftApp;
 use crate::i18n::LangExt as _;
@@ -26,15 +26,30 @@ fn read_saved(app: &mut VectorcraftApp) -> Prefs {
         }
     };
     if !unread.is_empty() {
-        log::warn!("saved preferences with a value that can't be read: {}", unread.join(", "));
-        let notes: Vec<String> = unread.iter().map(|key| unread_preference_warning(key)).collect();
+        let notes: Vec<String> = unread.iter().map(unread_preference_warning).collect();
+        log::warn!("saved preferences with a value that can't be read: {}", unread_preferences_log(&unread));
         app.status_with_command_warnings(&notes.iter().map(String::as_str).collect::<Vec<_>>());
     }
     prefs
 }
 
+/// The keys in `unread` with how many entries each left out. The user's names of the entries stay out of the log.
+pub(super) fn unread_preferences_log(unread: &[UnreadPreference]) -> String {
+    let line = |u: &UnreadPreference| match u.entries.len() {
+        0 => u.key.clone(),
+        n => format!("{} ({n} left out)", u.key),
+    };
+    unread.iter().map(line).collect::<Vec<_>>().join(", ")
+}
+
 /// Describe the effect of an unreadable saved value on the preference it belongs to.
-fn unread_preference_warning(key: &str) -> String {
+fn unread_preference_warning(unread: &UnreadPreference) -> String {
+    let key = unread.key.as_str();
+    if !unread.entries.is_empty() {
+        let name = spec(key).map_or(key, |s| s.label);
+        let entries = unread.entries.join(", ");
+        return format!("Some saved entries of {name} could not be read, so they are left out or have their defaults: {entries}");
+    }
     let (key, suffix) = match key {
         "toolSettingsVersion" | "defaultsVersion" => (key, ""),
         record if CONFINED_FOLDERS.contains(&record) => {
