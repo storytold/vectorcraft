@@ -1,11 +1,11 @@
 //! `.cdr` drawings of versions 1 to 27 (`.cdr`, and `.cdt` templates): the pages, layers,
-//! guidelines, groups, curves, rectangles, ellipses, arcs and polygons with uniform fills,
-//! two-color pattern, bitmap and texture fills and outlines, bitmaps, artistic text as point type
-//! and paragraph text as area type, their hidden and locked states, fill rules and uniform transparency that
-//! `craft-cdr` reads, mapped to editable VectorCraft art. Pages become
+//! guidelines, groups, curves, rectangles, ellipses, arcs and polygons with uniform and fountain
+//! fills, two-color pattern, bitmap and texture fills and outlines, bitmaps, artistic text as point
+//! type or type on a path and paragraph text as area type, their hidden and locked states, fill rules and
+//! uniform transparency that `craft-cdr` reads, mapped to editable VectorCraft art. Pages become
 //! artboards side by side; layers of the same name on different pages become one layer where the
-//! pages stack them in the same order. What the
-//! reader leaves out is listed in the warnings, one line for each kind ([`note`]). `.cmx` exchange
+//! pages stack them in the same order. What the reader leaves out is listed in the warnings, one
+//! line for each kind ([`note`]). `.cmx` exchange
 //! files with 32-bit coordinates are mapped the same way, with their own warnings ([`cmx_note`]).
 
 use std::collections::HashMap;
@@ -20,25 +20,29 @@ use super::load::err;
 use crate::Result;
 
 mod bitmaps;
+mod fountain;
 mod shapes;
 mod text;
 mod tiles;
+pub use text::line_height;
 
 const UNSUPPORTED_OBJECTS: &str = concat!(
-    "CDR blends, drop shadows, extrusions, text of versions before 7 or after 15 and other objects VectorCraft doesn't ",
-    "read yet were left out, or text formatting it doesn't read yet (text on a path, shifted or turned characters, indents, ",
-    "decorations and multibyte characters) was not kept"
+    "CDR blends, drop shadows, extrusions, text of versions before 7 and other objects VectorCraft doesn't read yet were left ",
+    "out, or text formatting it doesn't read yet (some places of text on a path, shifted or turned characters, character and ",
+    "word spacing, indents, decorations and multibyte characters) was not kept"
 );
 const UNSUPPORTED_FILLS: &str = concat!(
-    "CDR fountain, vector pattern and PostScript fills were left out, and so were two-color pattern, bitmap and texture fills on ",
-    "text and bitmaps, in versions before 6, without a picture VectorCraft reads or past the import limits; tiles that the drawing ",
-    "shifts, mirrors or changes with their object were opened as plain tiles"
+    "CDR conical or square fountain fills, hue sweeps, radial fountain fills whose axes are not square, fountain fills before ",
+    "version 13 or on text or bitmaps, vector pattern and PostScript fills were left out, and so were two-color pattern, ",
+    "bitmap and texture fills on text and bitmaps, in versions before 6, without a picture VectorCraft reads or past the ",
+    "import limits; tiles that the drawing shifts, mirrors or changes with their object were opened as plain tiles"
 );
+const FOUNTAIN_APPROXIMATED: &str = "Some CDR fountain fill placements or midpoints were approximated";
 const UNKNOWN_COLORS: &str = "colors in CDR color models VectorCraft doesn't read were opened as black";
 const SPOT_LOOKS: &str = "CDR library colors that the drawing stores only by number were opened as black spot colors";
 const ARROWHEADS: &str = "CDR outline arrowheads were left out";
 const ENVELOPES: &str = "CDR envelopes were not applied, and the shapes under them keep their outlines";
-const LENSES: &str = "CDR lenses and object transparency were not applied, and the objects they are on show opaque";
+pub(crate) const LENSES: &str = "CDR lenses, graded transparency of other kinds or versions or on text or bitmaps, and other object transparency were not applied, and the objects they are on show opaque";
 const TOO_DEEP: &str = "parts of the drawing nested too deeply, or past the import limits, were left out";
 const DAMAGED: &str = "damaged parts of the drawing were left out";
 /// Shown only when a PowerClip frame lost all it clips: the reader counts the frames whose contents
@@ -49,6 +53,10 @@ const BITMAPS_CUT: &str = "CDR bitmaps past the import limits, placed outside th
 const PATTERN_INKS: &str = "CDR two-color patterns too detailed to open as paths became images, with their CMYK and spot colors as RGB";
 const TEXT_STROKES: &str = "outlines on stretched or skewed CDR text were approximated, and their width varies around the characters";
 const TEXT_REPAIRED: &str = "CDR text with a damaged frame or size was kept: it opened as point type or at 12 pt";
+const TEXT_STRAIGHT: &str = concat!(
+    "CDR text on a path was opened straight where it has several lines or a frame, is slanted or mirrored, lies past the ends ",
+    "of its path or has no path that can hold it within the import limits"
+);
 /// Shown for `.cdr` and `.cmx` files alike.
 const SPOTS_CUT: &str = "spot colors past the import limits were opened as process colors";
 
@@ -106,7 +114,7 @@ const MAX_PAGE_SIDE: f64 = 16383.0 * 10.0;
 const PAGE_GAP: f64 = 36.0;
 /// The most objects, subpaths, path segments and dashes, and text paragraphs, runs, text bytes and
 /// font name bytes, copied from master layers onto pages, all pages together: the `.af` importer's
-/// budget for its master pages (`affinity/master_copies.rs`).
+/// budget for its master pages (`affinity/master_copies.rs`). Text paths have their own limit.
 const MAX_MASTER_COPIES: usize = 1 << 23;
 /// The most guides and guide paths made, the master page's copied onto every page included.
 const MAX_GUIDES: usize = 100_000;
@@ -177,6 +185,12 @@ fn build(d: &cd::Drawing, note: fn(Warning) -> &'static str, pages_cut: &str, bi
     }
     if b.text_repaired {
         warnings.push(TEXT_REPAIRED.to_string());
+    }
+    if b.text_straightened {
+        warnings.push(TEXT_STRAIGHT.to_string());
+    }
+    if b.fountain_approximated {
+        warnings.push(FOUNTAIN_APPROXIMATED.to_string());
     }
     doc.limit_depth_noting(&mut warnings);
     (doc, warnings, b.frames_emptied)
@@ -453,6 +467,7 @@ impl shapes::Builder {
 /// What one copy of `objects` takes: each object, each subpath and segment of its path, each dash
 /// of its outline, and each paragraph of its text and each run with its text bytes, font name
 /// bytes and dashes, since every copy builds its own path, dash pattern, text and font family.
+/// Text paths have their own limit.
 fn copy_cost(objects: &[cd::Object]) -> usize {
     let mut n: usize = 0;
     let mut stack: Vec<&cd::Object> = objects.iter().collect();
@@ -461,8 +476,12 @@ fn copy_cost(objects: &[cd::Object]) -> usize {
         match o {
             cd::Object::Group { objects: kids, .. } => stack.extend(kids),
             cd::Object::Shape(s) => n = n.saturating_add(shape_cost(s)),
-            // A bitmap takes one image object; its copies share one stored image.
-            cd::Object::Image(_) => {}
+            // A bitmap's copies share their pixels, but each clip needs its own path and group.
+            cd::Object::Image(i) => {
+                if let Some(path) = &i.clip {
+                    n = n.saturating_add(2).saturating_add(segments_cost(path));
+                }
+            }
             cd::Object::Text(t) => n = n.saturating_add(text_cost(t)),
             cd::Object::Clip { container, objects } => {
                 // A container whose outline is behind its fill is built twice, as that outline
@@ -481,13 +500,13 @@ fn copy_cost(objects: &[cd::Object]) -> usize {
 }
 
 /// What one copy of shape `s` takes past the object itself: its path's subpaths and segments and
-/// its outline's dashes.
+/// its outline's dashes and its editable gradient's stops.
 fn shape_cost(s: &cd::Shape) -> usize {
-    path_cost(s).saturating_add(s.outline.as_ref().map_or(0, |o| o.dashes.len()))
+    path_cost(s).saturating_add(s.outline.as_ref().map_or(0, |o| o.dashes.len())).saturating_add(s.fountain.as_ref().map_or(0, |f| f.stops.len()))
 }
 
-/// What one copy of text `t` takes past the object itself: each paragraph with the line break
-/// before it, and each run, its text bytes, font name bytes and its outline's dashes.
+/// What one copy of text `t` takes past the object itself: each paragraph with its line break,
+/// and each run with its text bytes, font name bytes and outline dashes.
 fn text_cost(t: &cd::Text) -> usize {
     t.paragraphs.iter().fold(0usize, |n, p| {
         p.runs.iter().fold(n.saturating_add(1), |n, r| {
@@ -501,10 +520,19 @@ fn text_cost(t: &cd::Text) -> usize {
 
 /// The subpaths and segments of shape `s`'s path.
 fn path_cost(s: &cd::Shape) -> usize {
-    match &s.geometry {
-        cd::Geometry::Path(p) => p.subpaths.iter().fold(0usize, |n, sp| n.saturating_add(1 + sp.segments.len())),
+    geometry_cost(&s.geometry)
+}
+
+/// The subpaths and segments of a path; none for a shape made from its sides.
+fn geometry_cost(geometry: &cd::Geometry) -> usize {
+    match geometry {
+        cd::Geometry::Path(p) => segments_cost(p),
         _ => 0,
     }
+}
+
+fn segments_cost(path: &cd::Path) -> usize {
+    path.subpaths.iter().fold(0usize, |n, sp| n.saturating_add(1 + sp.segments.len()))
 }
 
 /// A document layer being made from the drawing's layers of one name: its art bottom to top, each

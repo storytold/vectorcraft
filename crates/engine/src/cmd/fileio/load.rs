@@ -3476,6 +3476,8 @@ fn finish_type(
     // be named like this one's fonts.
     crate::cmd::compositefonts::filter_loaded(&mut loaded.doc);
     let _composites = db.lend_document_composite_fonts(&loaded.doc.composite_fonts);
+    let reads_lines = use_fonts && matches!(loaded.format.id, "cdr" | "cdt");
+    let line_heights = if reads_lines { line_heights(&loaded.doc) } else { Default::default() };
     let fonts = use_fonts.then(|| crate::cmd::documentfonts::load(&loaded.doc, path)).flatten();
     vectorcraft_doc::cancel::check()?;
     let fonts_loaded = fonts.as_ref().is_some_and(|(held, _, _)| held.is_some());
@@ -3484,6 +3486,7 @@ fn finish_type(
         if loaded.format.id == "freehand" {
             seat_shapes(&mut loaded.doc);
         }
+        fit_leading(&mut loaded.doc, line_heights);
     }
     redraw_dimensions(&mut loaded.doc);
     let notes = Session::refresh_text_bounds_after_font_load(&mut loaded.doc, fonts_loaded);
@@ -3497,6 +3500,59 @@ fn seat_shapes(doc: &mut Document) {
     for tree in crate::session::text_trees_mut(doc) {
         crate::session::each_text_where(tree, &mut |text| text.runs.iter().any(|run| run.inline.is_some()), &mut |text| {
             text.runs.iter_mut().for_each(super::seat_shape);
+        });
+    }
+}
+
+/// The family and style name of a font.
+type FontName = (String, String);
+
+/// The font of `run`, when the run has a leading of its own.
+fn font_with_leading(run: &TextRun) -> Option<FontName> {
+    run.style.leading.map(|_| (run.style.font_family.clone(), run.style.font_style.clone()))
+}
+
+/// The line heights, as fractions of the size, of the fonts of the type in `doc` with a leading of its
+/// own, in the fonts available now. A `.cdr` drawing gives its leading in line heights.
+fn line_heights(doc: &Document) -> HashMap<FontName, f64> {
+    let mut heights = HashMap::new();
+    for tree in crate::session::text_trees(doc) {
+        // Picks nothing, so that every type object is looked at.
+        crate::session::has_text_where(tree, &mut |text| {
+            for run in &text.runs {
+                if let Some(font) = font_with_leading(run) {
+                    heights.entry(font).or_insert_with(|| super::cdr::line_height(&run.style));
+                }
+            }
+            false
+        });
+    }
+    heights
+}
+
+/// Fit the leading of the type in `doc` to its fonts after some were loaded: `before` holds the
+/// line heights the leading was made with.
+fn fit_leading(doc: &mut Document, before: HashMap<FontName, f64>) {
+    let ratios: HashMap<FontName, f64> = before
+        .into_iter()
+        .filter_map(|(font, before)| {
+            let style = CharStyle { font_family: font.0.clone(), font_style: font.1.clone(), ..CharStyle::default() };
+            let ratio = super::cdr::line_height(&style) / before;
+            (ratio != 1.0).then_some((font, ratio))
+        })
+        .collect();
+    if ratios.is_empty() {
+        return;
+    }
+    let ratio_of = |run: &TextRun| ratios.get(&font_with_leading(run)?).copied();
+    for tree in crate::session::text_trees_mut(doc) {
+        crate::session::each_text_where(tree, &mut |text| text.runs.iter().any(|run| ratio_of(run).is_some()), &mut |text| {
+            for run in &mut text.runs {
+                if let (Some(ratio), Some(leading)) = (ratio_of(run), &mut run.style.leading) {
+                    *leading *= ratio;
+                }
+            }
+            text.keep_type_values_in_range();
         });
     }
 }
