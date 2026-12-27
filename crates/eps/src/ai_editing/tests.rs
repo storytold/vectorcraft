@@ -26730,13 +26730,14 @@ fn deep_hidden_art_in_a_squeezed_piece_keeps_its_clipping_path() {
     }
 }
 
-/// A piece that the warp squeezed to a line can hold a hidden warped image. The pieces of that image
-/// are in a clipping group of their own only where their clipping paths fit under both groups.
+/// A piece that the warp squeezed to a line can hold a hidden warped image. That piece is beside the
+/// clipping group around the others, and the pieces of the hidden image are in a clipping group of their
+/// own only where their clipping paths fit under it.
 #[test]
 fn the_pieces_of_a_warped_image_hidden_in_a_piece_keep_their_clipping_paths() {
-    // GUARDS: the clipping group around the outer pieces wasn't counted, so inside 25 groups the
-    // hidden pieces read back without their clipping paths.
-    for (around, members) in [(24, 33), (25, 32)] {
+    // GUARDS: one more group around the hidden pieces than fits, and they read back without their
+    // clipping paths.
+    for (around, members) in [(25, 33), (26, 32)] {
         let doc = photo_doc(|d| {
             let photo = speckled_photo(d);
             let NodeKind::Image(im) = &photo.kind else { panic!("not an image") };
