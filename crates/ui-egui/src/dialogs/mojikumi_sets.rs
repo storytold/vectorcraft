@@ -911,7 +911,7 @@ fn ask_file(app: &mut VectorcraftApp, ask: FileAsk, owner: Arc<()>) {
     // The answer comes back through the continuation, so the immediate `{pending}` value says nothing more.
     match ask {
         FileAsk::Import => {
-            let pick = PickRequest::open(PURPOSE).filter(tl!("Mojikumi sets"), EXTS);
+            let pick = PickRequest::open(PURPOSE).filter(tl!("Mojikumi Set"), EXTS);
             ask_reading_at_most(app, pick, MAX_FILE_BYTES, Owner::Free, move |app, picked| {
                 if !current(app) {
                     return Ok(Value::Null);
@@ -924,7 +924,7 @@ fn ask_file(app: &mut VectorcraftApp, ask: FileAsk, owner: Arc<()>) {
             });
         }
         FileAsk::Export { name, bytes } => {
-            let pick = PickRequest::save(PURPOSE).filter(tl!("Mojikumi sets"), EXTS).file_name(name).suggested_extension(EXTS[0]);
+            let pick = PickRequest::save(PURPOSE).filter(tl!("Mojikumi Set"), EXTS).file_name(name).suggested_extension(EXTS[0]);
             save_with_failures(app, pick, bytes, Owner::Free, move |app, picked| {
                 let written = match picked {
                     Picked::Saved { path, .. } => path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(),

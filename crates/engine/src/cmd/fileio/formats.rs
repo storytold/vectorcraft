@@ -1047,7 +1047,7 @@ fn other_open_filters() -> impl Iterator<Item = DialogFilter> {
         .chain(std::iter::once(("Perspective grid presets", crate::cmd::perspgrid::PRESET_EXTS)))
         .chain(std::iter::once(("Export presets", screens::PRESET_FILE_EXTS)))
         .chain(std::iter::once(("Composite fonts", crate::cmd::compositefonts::EXTS)))
-        .chain(std::iter::once(("Mojikumi sets", crate::cmd::mojikumi_sets::EXTS)))
+        .chain(std::iter::once(("Mojikumi Set", crate::cmd::mojikumi_sets::EXTS)))
         .chain(std::iter::once(("Shortcut sets", crate::cmd::shortcutset::EXTS)))
         .chain(std::iter::once(("Scripts", crate::cmd::scripts::EXTS)))
         .chain(std::iter::once(("Plug-ins", crate::cmd::plugin::EXTS)))
