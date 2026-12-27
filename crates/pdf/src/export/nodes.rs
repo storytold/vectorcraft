@@ -1067,14 +1067,13 @@ impl Exporter<'_> {
                 self.tagging = Tagging::Reserved(tags.clone());
                 self.clip_part(s, fill, page, &mut shared);
                 self.tagging = Tagging::On;
-                return Some((true, (stroke, shared, Some(StrokeTags::Reuse(Tagging::AgainFrom(tags))))));
-            }
-            self.clip_part(s, fill, page, &mut shared);
-            if clips_as_type {
+                stroke_tagging = Some(StrokeTags::Reuse(Tagging::AgainFrom(tags)));
+            } else {
+                self.clip_part(s, fill, page, &mut shared);
                 let after = nested(&self.tagging);
-                if after > before.1 {
+                if clips_as_type && after > before.1 {
                     stroke_tagging = Some(StrokeTags::SkipNested(before.1..after));
-                } else if self.tags.len() > before.0 {
+                } else if clips_as_type && self.tags.len() > before.0 {
                     stroke_tagging = u32::try_from(before.0).ok().map(Tagging::Again).map(StrokeTags::Reuse);
                 }
             }

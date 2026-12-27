@@ -1693,10 +1693,10 @@ impl Writer<'_> {
         std::mem::swap(&mut self.shared_masks, shared);
     }
 
-    /// [`Writer::identified`] with the objects in `parts` of what a clipping group of type paints, which
+    /// [`Writer::identified_elsewhere`] with the objects in `parts` of what a clipping group of type paints, which
     /// have their identity there. `parts` of other clipping paths (not `grouped`) add none.
     fn identified_with(&self, grouped: bool, parts: &[&Option<Arc<Node>>]) -> HashSet<vectorcraft_doc::NodeId> {
-        let mut ids = self.identified.clone();
+        let mut ids = self.identified_elsewhere.clone();
         for part in parts.iter().copied().flatten().filter(|_| grouped) {
             part.walk(&mut |n| {
                 ids.insert(n.id);
@@ -2758,10 +2758,10 @@ impl Writer<'_> {
         // The elements of a knockout group don't blend with each other.
         self.lowest &= blending.is_some() || sole_member(n).is_some();
         // A group's pieces can share its source id, as a type frame does with its effects wrapper.
-        let shared_id = children.iter().any(|child| child.id == n.id) && self.identified.insert(n.id);
+        let shared_id = children.iter().any(|child| child.id == n.id) && self.identified_elsewhere.insert(n.id);
         self.group_children(n, children, blending.as_ref());
         if shared_id {
-            self.identified.remove(&n.id);
+            self.identified_elsewhere.remove(&n.id);
         }
         self.wrapped = false;
         self.depth -= 1;
@@ -2837,11 +2837,11 @@ impl Writer<'_> {
                         }
                         let suppressed = self.suppress_identity;
                         self.suppress_identity |= !grouped;
-                        let identified = std::mem::replace(&mut self.identified, drawn);
+                        let elsewhere = std::mem::replace(&mut self.identified_elsewhere, drawn);
                         let frames = std::mem::replace(&mut self.type_frames, true);
                         self.clip_part(background, &mut shared);
                         self.type_frames = frames;
-                        self.identified = identified;
+                        self.identified_elsewhere = elsewhere;
                         self.suppress_identity = suppressed;
                         if owns_identity {
                             self.depth -= 1;
@@ -2874,9 +2874,9 @@ impl Writer<'_> {
                     // One element keeps the clipping path's id, and one that of each object in a group of type.
                     let suppressed = self.suppress_identity;
                     self.suppress_identity |= !grouped && fill.is_some();
-                    let identified = std::mem::replace(&mut self.identified, filled);
+                    let elsewhere = std::mem::replace(&mut self.identified_elsewhere, filled);
                     self.clip_part(stroke, &mut shared);
-                    self.identified = identified;
+                    self.identified_elsewhere = elsewhere;
                     self.suppress_identity = suppressed;
                 }
                 if wrapped {

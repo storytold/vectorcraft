@@ -10331,7 +10331,7 @@ fn measure_whole(
                 for_each_leaf(&mut art, &mut |leaf| pieces.extend(leaf_geometry(leaf).map(|(path, _)| path)));
                 pieces
             } else {
-                let made = apply_one(&e.id, p, path, b, ctx, left, false)?;
+                let made = crate::geometry::apply_one(&e.id, p, path, b, ctx, left, false)?;
                 if apart && e.id == "distort.transform" {
                     // Its copies leave out the subpaths without anchors.
                     let drawn = |sp: &&craft_geom::SubPath| crate::geometry::has_empty(&made) || !sp.anchors.is_empty();

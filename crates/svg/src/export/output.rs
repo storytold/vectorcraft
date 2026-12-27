@@ -230,7 +230,7 @@ impl Writer<'_> {
     /// Whether the element of `n` goes without the object's identity: this is a copy of the object, or
     /// another element has it.
     pub(super) fn identity_hidden(&self, n: &Node) -> bool {
-        self.anonymous || self.suppress_identity || self.identified.contains(&n.id)
+        self.anonymous || self.suppress_identity || self.identified_elsewhere.contains(&n.id)
     }
 
     /// ` id="…"` for a named object, plus ` data-name="…"` with the name itself when the id had to

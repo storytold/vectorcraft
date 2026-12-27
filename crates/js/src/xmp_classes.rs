@@ -421,13 +421,7 @@ fn external_ctor(i: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<
     i.rooted(&[Value::Object(o)], |i| {
         let library = string(i, LIBRARY)?;
         data(i, o, LIBRARY_SLOT, library, 0)?;
-        let members = [
-            ("XMPMeta", ids.meta),
-            ("XMPFile", ids.file),
-            ("XMPUtils", ids.utils),
-            ("XMPDateTime", ids.date),
-            ("XMPConst", ids.constants),
-        ];
+        let members = [("XMPMeta", ids.meta), ("XMPFile", ids.file), ("XMPUtils", ids.utils), ("XMPDateTime", ids.date), ("XMPConst", ids.constants)];
         let mut added = 0;
         for (name, _) in members {
             if i.get_own_property(global, &key(name))?.is_none() {

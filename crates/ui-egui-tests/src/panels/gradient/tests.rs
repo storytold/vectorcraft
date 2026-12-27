@@ -5,6 +5,7 @@ use vectorcraft_ui_egui::testing::steps::AppSteps;
 use craft::ui::testing::focus::AccessActionKind;
 use craft::ui::testing::{Fixture, Target};
 use egui::{Key, Modifiers, Pos2, pos2, vec2};
+use vectorcraft_color::ContourCorners;
 use vectorcraft_doc::NodeId;
 use vectorcraft_engine::Session;
 

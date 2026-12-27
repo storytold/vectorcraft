@@ -3691,9 +3691,10 @@ fn expansion_targets(s: &Session, targets: Vec<NodeId>) -> Result<Vec<NodeId>> {
         let inside = |id: &NodeId| *id != shape && d.ancestry(*id).is_some_and(|up| up.contains(&shape));
         selected.iter().copied().filter(inside).collect()
     };
+    let drawn = DrawnFills::of(d);
     let expanded = |shape: NodeId| {
         let members = in_shape(shape);
-        let expand = !members.is_empty() && members.iter().any(|id| expandable_at(d, *id, &[]));
+        let expand = !members.is_empty() && members.iter().any(|id| expandable_in(&drawn, *id, &[]));
         if expand { members } else { vec![shape] }
     };
     let shape = |id: &NodeId| d.node(*id).is_some_and(Node::is_compound_shape);
