@@ -1,6 +1,6 @@
 //! Bounds of the brush art that brushed strokes draw, for the exports whose page or crop is the size
-//! of their art and for Rasterize. [`super::effect_cull_bounds`] measures a brushed stroke by the
-//! plain stroke's width.
+//! of their art, for Fit to Artwork Bounds and for Rasterize. [`super::effect_cull_bounds`] measures a
+//! brushed stroke by the plain stroke's width.
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -41,7 +41,28 @@ pub(crate) fn brush_art_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> 
 /// measurement: they share the brushes read, the placement budget and the cached source bounds.
 /// Everything `f` measures leaves out the room for points ([`crate::brush_fx::without_points`]).
 pub(crate) fn brush_art_bounds_each<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dyn Fn(&Node) -> Option<Rect>) -> R) -> R {
-    crate::brush_fx::without_points(|| measured(symbols, |m| f(&|n| m.object(n))))
+    with_brush_art_bounds(symbols, |measure, _| f(measure))
+}
+
+/// [`brush_art_bounds_each`] with a second function, which takes a path or compound path without effects
+/// whose contours are measured next, each once and in order: their brush art gets the random values it
+/// has in the whole path. `None` ends that.
+pub(crate) fn with_brush_art_bounds<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dyn Fn(&Node) -> Option<Rect>, &dyn Fn(Option<&Node>)) -> R) -> R {
+    let measure = |m: &Measure<'_, '_>| {
+        let contours = |of: Option<&Node>| {
+            let values = |n: &Node| n.appearance.items.iter().map(|_| Default::default()).collect();
+            m.contours.replace(of.and_then(|n| Some((node_bezpath(n)?, values(n)))));
+        };
+        f(&|n| m.object(n), &contours)
+    };
+    crate::brush_fx::without_points(|| measured(symbols, measure))
+}
+
+/// The bounds of the brush art that `clip` paints as the clipping object of a clip group or clipping
+/// layer ([`Node::clip_paint`]), `of` giving those of an object. A group's members paint none there.
+pub(crate) fn clip_brush_art_bounds(clip: &Node, of: impl Fn(&Node) -> Option<Rect>) -> Option<Rect> {
+    let paint = clip.clip_paint();
+    [&paint.background, &paint.stroke].into_iter().flatten().fold(None, |acc, part| union_opt(acc, of(part)))
 }
 
 /// [`brush_art_bounds`] of `n` drawn even where it is hidden, without the reach of the raster
@@ -95,6 +116,7 @@ fn measured_with<'d, R>(symbols: &SymbolBoxes<'d>, left: &Cell<usize>, estimated
         nested_blends: Cell::new(PLACEMENTS),
         symbol_brushes: Default::default(),
         file_brushes: &RefCell::new(HashMap::new()),
+        contours: Default::default(),
     })
 }
 
@@ -139,6 +161,9 @@ struct Measure<'a, 'd> {
     symbol_brushes: RefCell<HashMap<String, Vec<SymbolBrushBounds>>>,
     /// Source brush bounds and reach of placed files, shared across documents at each placed document and inline nesting depth.
     file_brushes: &'a FileBrushes,
+    /// The whole path of the contours measured one by one, and the random values of each of its
+    /// appearance items so far.
+    contours: RefCell<Option<(BezPath, Vec<vectorcraft_brush::ContourValues>)>>,
 }
 
 impl Measure<'_, '_> {
@@ -381,6 +406,7 @@ impl Measure<'_, '_> {
             nested_blends: Cell::new(self.nested_blends.get()),
             symbol_brushes: Default::default(),
             file_brushes: self.file_brushes,
+            contours: Default::default(),
         };
         let b = mounted.object(n);
         self.reach.set(mounted.reach.get());
@@ -526,6 +552,7 @@ impl Measure<'_, '_> {
             nested_blends: Cell::new(PLACEMENTS),
             symbol_brushes: Default::default(),
             file_brushes: self.file_brushes,
+            contours: Default::default(),
         };
         (file.object(&read.art), file.reach.get())
     }
@@ -627,10 +654,14 @@ impl Measure<'_, '_> {
     }
 
     /// The brush art of the members of group or layer `n`: those a clip leaves whole, which is its
-    /// clipping path alone, and not a Shaper group's source art.
+    /// clipping path alone, as far as it paints there, and not a Shaper group's source art.
     fn members(&self, n: &Node) -> Option<Rect> {
         let children = n.children()?;
-        let shown = if n.clips() { children.get(..1) } else { children.get(usize::from(n.extras().shaper.is_some())..) };
+        if n.clips() {
+            let clip = n.clipping_path().filter(|clip| self.may_draw_brush(clip))?;
+            return clip_brush_art_bounds(clip, |part| self.object(part));
+        }
+        let shown = children.get(usize::from(n.extras().shaper.is_some())..);
         shown.unwrap_or_default().iter().fold(None, |acc, c: &Arc<Node>| union_opt(acc, self.object(c)))
     }
 
@@ -639,14 +670,18 @@ impl Measure<'_, '_> {
     fn strokes(&self, n: &Node, ran: &Node, path: &BezPath) -> Option<Rect> {
         let doc = self.symbols.document();
         let ctx = GeomContext { doc: Some(doc), ..GeomContext::of(n) };
-        n.appearance.items.iter().zip(&ran.appearance.items).fold(None, |acc, (item, drawn)| {
+        n.appearance.items.iter().zip(&ran.appearance.items).enumerate().fold(None, |acc, (i, (item, drawn))| {
             let AppearanceItem::Stroke(stroke) = item else { return acc };
             if !paints(item) || stroke.width <= 0.0 || stroke.opacity <= 0.0 {
                 return acc;
             }
             let Some(brush) = self.brushes.stroke(doc, stroke) else { return acc };
             let along = apply(item_effects(item), path, &ctx.item(item));
-            let art = pieces_bounds(self.symbols, &vectorcraft_brush::stroke_pieces(doc, &brush, &along, stroke));
+            let pieces = match self.contours.borrow_mut().as_mut().and_then(|(whole, values)| Some((whole, values.get_mut(i)?))) {
+                Some((whole, values)) => vectorcraft_brush::contour_pieces(doc, &brush, whole, &along, stroke, values),
+                None => vectorcraft_brush::stroke_pieces(doc, &brush, &along, stroke),
+            };
+            let art = pieces_bounds(self.symbols, &pieces);
             let Some(art) = art else { return acc };
             let (b, frame) = (spread(self.symbols, &item_raster(ran, drawn), art), along.bounding_box());
             let reach = (frame.x0 - b.x0).max(frame.y0 - b.y0).max(b.x1 - frame.x1).max(b.y1 - frame.y1);
@@ -1446,6 +1481,7 @@ mod tests {
             in_step: Cell::new(false),
             nested_blends: Cell::new(PLACEMENTS),
             symbol_brushes: Default::default(),
+            contours: Default::default(),
             file_brushes: &RefCell::new(HashMap::new()),
         };
         measure.object(&node);
@@ -1476,6 +1512,7 @@ mod tests {
             in_step: Cell::new(false),
             nested_blends: Cell::new(PLACEMENTS),
             symbol_brushes: Default::default(),
+            contours: Default::default(),
             file_brushes: &RefCell::new(HashMap::new()),
         };
         measure.object(&node);
