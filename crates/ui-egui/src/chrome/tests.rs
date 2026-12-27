@@ -508,6 +508,7 @@ fn the_app_bar_gives_up_its_right_hand_controls_in_order() {
             }
         }
         let on: Vec<bool> = shown.iter().map(Option::is_some).collect();
+        assert_eq!(on.len(), controls.len());
         assert!(width < 1600.0 || on.iter().all(|o| *o), "a wide bar shows every control: {on:?}");
         assert!(on.windows(2).all(|w| !w[0] || w[1]), "{width}: a control outlasted one the bar gives up after it: {on:?}");
         if let Some(before) = &before {
