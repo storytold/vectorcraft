@@ -445,7 +445,7 @@ mod tests {
     /// reads as U+FFFD.
     #[test]
     fn decodes_the_other_character_sets() {
-        let cases: [(CharacterSet, &[u8], &str); 9] = [
+        let cases: &[(CharacterSet, &[u8], &str)] = &[
             (CharacterSet::ShiftJis, &[0x93, 0xFA, 0x96, 0x7B], "日本"),
             (CharacterSet::Gb2312, &[0xD6, 0xD0, 0xCE, 0xC4], "中文"),
             (CharacterSet::ChineseBig5, &[0xA4, 0xA4, 0xA4, 0xE5], "中文"),
@@ -456,7 +456,7 @@ mod tests {
             (CharacterSet::Baltic, &[0x52, 0xEE, 0x67, 0x61], "Rīga"),
             (CharacterSet::CentralEuropean, &[0xA3, 0xF3, 0x64, 0x9F], "Łódź"),
         ];
-        for (set, bytes, text) in cases {
+        for &(set, bytes, text) in cases {
             let windows = TextOptions { character_set: set, ..TextOptions::default() };
             assert_eq!(decode(bytes, windows), text, "{set:?}");
             if set != CharacterSet::Cyrillic {
