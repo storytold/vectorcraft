@@ -257,7 +257,6 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             catalog::WINDOW => self.pending = Pending::Window(line),
             catalog::XMP_FILE => self.acc.feature(FeatureId::XmpFile, line),
             _ if catalog::XMP_LANGUAGE.contains(&n) => self.acc.feature(FeatureId::Xmp, line),
-            _ if catalog::XMP.contains(&n) => self.acc.feature(FeatureId::XmpOther, line),
             _ if catalog::XML.contains(&n) => self.acc.feature(FeatureId::Xml, line),
             _ => {}
         }
