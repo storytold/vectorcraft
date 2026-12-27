@@ -1041,9 +1041,10 @@ or `ss01`. Contextual alternates are enabled by default in the proof.
 
 Set `previewWeight` from 400 to 900 and `previewAlternate` from 0 to 32 for the
 editor preview or PNG proof. The defaults are 400 and 0. Zero keeps the
-original glyph. Set `previewOpticalSize` to a size in points to show the font at
-that optical size. A size past an end of the axis shows that end, and without
-the setting the preview shows the regular drawings. Applications that use the exported font control these
+original glyph. Set `previewOpticalSize` to a whole number of points from 1 to
+1,000 to show the font at that optical size. Within that range, a size past an
+end of the font's optical size axis shows that end. Without the setting the
+preview shows the regular drawings. Applications that use the exported font control these
 settings independently.
 
 ## Missing-link canvas markers

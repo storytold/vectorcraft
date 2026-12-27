@@ -553,6 +553,21 @@ fn a_font_folder_is_read_where_it_lies_and_never_outside_it() -> Result<(), Stri
     assert_eq!(state.doc.artboards.len(), 2);
     assert_eq!(state.imported_from.as_deref(), Some(path.as_str()));
 
+    // The import left the features of the source out, so a file in its folder is not replaced unasked.
+    let features = folder.file("Test.ufo/features.fea");
+    std::fs::write(&features, "# source features\n").map_err(io)?;
+    let known = crate::cmd::fileio::KnownFiles::new([path.as_str()]);
+    for target in [features.clone(), folder.file("Test.ufo/glyphs/../features.fea")] {
+        let error = session.execute("document.exportFontFeatures", &json!({"path": target})).err().ok_or("A source file was replaced")?;
+        assert!(error.to_string().contains("acknowledgeLoss"), "{error}");
+        assert!(known.contains(target.as_ref()), "{target}");
+    }
+    assert_eq!(std::fs::read_to_string(&features).map_err(io)?, "# source features\n");
+    let beside = folder.file("Test.ufo.fea");
+    std::fs::write(&beside, "").map_err(io)?;
+    assert!(!known.contains(beside.as_ref()));
+    session.execute("document.exportFontFeatures", &json!({"path": beside})).map_err(|error| error.to_string())?;
+
     let glyph = folder.file("Test.ufo/glyphs/g0.glif");
     let mut bytes = std::fs::read(&glyph).map_err(io)?;
     bytes.push(b'\n');
