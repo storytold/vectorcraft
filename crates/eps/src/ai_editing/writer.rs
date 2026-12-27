@@ -1608,6 +1608,8 @@ impl<'a> Writer<'a> {
     /// ([`on_path`]), or of a graph written with the records `graph`, each series' group with its tag.
     fn members(&mut self, n: &Node, children: &[Arc<Node>], graph: Option<&crate::ai_graph::Records>) {
         self.in_graph |= graph.is_some();
+        // The effects written with the group take the paths written for its type.
+        let _shapes = vectorcraft_effects::TypeOnOnePath::in_members_of(n);
         if !self.on_path_members(n, children) {
             for c in children {
                 self.series_tag = graph.and_then(|g| g.tags.get(&c.id).cloned());
@@ -2360,6 +2362,7 @@ impl<'a> Writer<'a> {
     /// definition, or an object cut with its art style ([`styles::Styling::Cut`]), leaves none out by
     /// itself: it is written another way ([`Self::replaced_since`]).
     fn mask(&mut self, m: &OpacityMask) -> bool {
+        let _shapes = vectorcraft_effects::TypeOnOnePath::separate();
         self.define_mask_symbols(&m.art);
         let outer = std::mem::take(&mut self.body);
         let (state, gs, clip) = (self.state, self.gs, self.clip.take());
@@ -3278,7 +3281,7 @@ impl<'a> Writer<'a> {
     }
 
     /// Type `n` as a group of what Type › Create Outlines makes of it
-    /// ([`vectorcraft_effects::outline_text`]): each run's glyphs with their underline and
+    /// ([`vectorcraft_effects::outline_text_to_paint`]): each run's glyphs with their underline and
     /// strikethrough, its color glyphs, and the object's own fills and strokes; then its inline
     /// graphics as their symbols' art where the layout places them, as the PDF page draws them;
     /// last, with text wrap options, the rectangle of its bounds ([`Self::wrap_bounds`]). The group
@@ -3315,16 +3318,11 @@ impl<'a> Writer<'a> {
         let state = self.state;
         #[cfg(test)]
         TYPE_OUTLINED.with(|c| c.set(c.get() + 1));
-        let outlined = vectorcraft_effects::outline_text(&node);
+        let outlined = vectorcraft_effects::outline_text_to_paint(&node);
         let pieces = outlined.as_ref().and_then(|o| o.children()).map(Vec::as_slice).unwrap_or_default();
-        // The object's fills and strokes above the Characters row, when they paint, are the last
-        // piece: the inline graphics go under it, as the PDF page draws them.
-        let above = !node.appearance.split_contents().1.is_empty() && {
-            let bare = Node { appearance: Default::default(), ..node.clone() };
-            let glyphs = vectorcraft_effects::outline_text(&bare).and_then(|o| o.children().map(Vec::len)).unwrap_or_default();
-            pieces.len() > glyphs
-        };
-        let (under, over) = pieces.split_at(pieces.len() - usize::from(above));
+        // The inline graphics go under the object's fills and strokes above the Characters row, as the
+        // PDF page draws them.
+        let (under, over) = pieces.split_at(pieces.len() - Self::pieces_above(&node, pieces));
         let anchors = self.outlines_made(pieces);
         let mut whole = self.glyphs(under);
         if let Some(t) = resolved.as_ref().filter(|_| whole && self.nest < MAX_NEST && !self.cut_away(n)) {
@@ -3379,6 +3377,15 @@ impl<'a> Writer<'a> {
             self.state(locked, hidden);
         }
         self.end_group("U", xy);
+    }
+
+    /// How many of `pieces`, the outlines of type `n`, draw its fills and strokes above the Characters
+    /// row: the last ones, when the type has letters.
+    fn pieces_above(n: &Node, pieces: &[Arc<Node>]) -> usize {
+        // The first piece of type with a painted frame or path is that one.
+        let framed = matches!(&n.kind, NodeKind::Text(t) if t.type_path_appearance().is_some());
+        let letters = pieces.get(usize::from(framed)..).unwrap_or_default();
+        vectorcraft_effects::pieces_of_rows(letters, n.appearance.split_contents().1)
     }
 
     /// An unpainted closed rectangle at the geometric bounds of type, a symbol instance or a live

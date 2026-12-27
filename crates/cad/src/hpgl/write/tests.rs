@@ -954,6 +954,25 @@ fn type_is_drawn_as_its_outlines() {
     assert!(t.matches("PU").count() >= 5, "{t}");
 }
 
+/// Stroked type whose letters run against each other is plotted along the line of its stroke, once
+/// whether it has a fill too or not.
+#[test]
+fn type_with_a_fill_and_a_stroke_is_plotted_once() {
+    let plotted = |fill: Paint| {
+        let stroke = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let style = CharStyle { size: 50.0, fill, stroke, stroke_width: 1.0, ..CharStyle::default() };
+        let d = doc_with(|d| {
+            let t = vectorcraft_text::test_fonts::crossed_type(Point::new(10.0, 60.0), false, style).unwrap();
+            vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))]
+        });
+        text(&plot(&d, &opts(&d)))
+    };
+    let unfilled = plotted(Paint::None);
+    assert!(unfilled.contains("PD"), "{unfilled}");
+    let filled = plotted(Paint::solid(Color::BLACK));
+    assert_eq!(filled, unfilled);
+}
+
 /// Black 20 pt type "Plan A" of `kind`, with a left indent, alone, in a group, in a symbol or in
 /// an Intertwine object.
 fn type_in(holder: &str, kind: vectorcraft_doc::TextKind, left_indent: f64) -> Document {

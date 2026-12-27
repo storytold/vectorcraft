@@ -1795,6 +1795,52 @@ fn type_is_text_or_outlines() {
     }
 }
 
+/// 100 pt type of an `H` whose crossbar ends inside its stems, crossed by a bar that runs against it,
+/// with `fill` and a 1 pt stroke.
+fn crossed_type_doc(fill: Paint) -> Document {
+    let stroke = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let style = CharStyle { size: 100.0, fill, stroke, stroke_width: 1.0, ..CharStyle::default() };
+    doc_with(|d| {
+        let t = vectorcraft_text::test_fonts::crossed_type(Point::new(10.0, 80.0), false, style).unwrap();
+        vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))]
+    })
+}
+
+/// The hatch of stroked type fills the spot that two contours of a letter cover under a letter that
+/// runs against it, and is open where one contour does.
+#[test]
+fn the_hatch_of_stroked_type_follows_the_contours_of_its_font() {
+    let d = crossed_type_doc(Paint::solid(Color::BLACK));
+    let e = entities(&export(&d, &opts(&d)).unwrap());
+    // The fill's hatch comes before anything the stroke writes.
+    let hatch = e.iter().find(|o| kind(o) == "HATCH").unwrap();
+    // The first point is the hatch's elevation.
+    let mut points = all(hatch, 10).into_iter().zip(all(hatch, 20)).skip(1).map(|(x, y)| Point::new(x, y));
+    let mut area = craft_geom::BezPath::new();
+    for count in all(hatch, 93) {
+        area.move_to(points.next().unwrap());
+        points.by_ref().take(count as usize - 1).for_each(|p| area.line_to(p));
+        area.close_path();
+    }
+    assert_eq!(points.next(), None);
+    let shown = |x: f64| area.winding(Point::new(x, 55.0)) % 2 != 0;
+    // The end of the crossbar in the left stem, and the crossbar beside the stem.
+    assert_eq!((shown(29.0), shown(35.0)), (true, false));
+}
+
+/// R12 writes a fill as lines. Those of stroked type go around the outside of each letter.
+#[test]
+fn r12_draws_the_fill_of_stroked_type_around_its_letters() {
+    let polylines = |fill: Paint| {
+        let d = crossed_type_doc(fill);
+        kinds(&export(&d, &DxfOptions { version: DxfVersion::R12, ..opts(&d) }).unwrap()).iter().filter(|k| *k == "POLYLINE").count()
+    };
+    let unfilled = polylines(Paint::None);
+    let filled = polylines(Paint::solid(Color::BLACK));
+    // The `H` and the bar.
+    assert_eq!(filled - unfilled, 2);
+}
+
 /// Type written as outlines has the art of its inline graphics.
 #[test]
 fn outlined_type_has_its_inline_graphics() {

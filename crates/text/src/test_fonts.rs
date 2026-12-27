@@ -2449,6 +2449,74 @@ pub fn wedge_type(origin: craft_geom::Point, style: vectorcraft_doc::CharStyle) 
     added.then_some(t)
 }
 
+/// The family of the font [`overlap_type`] is set in.
+const OVERLAP_FAMILY: &str = "Overlap Contour Sans";
+
+/// The family of the second font of [`crossed_type`].
+const CROSSING_FAMILY: &str = "Crossing Contour Sans";
+
+/// The `x` of [`overlap_type`] and [`crossed_type`]: a bar over the letter before it, whose contour
+/// runs against those of the other characters.
+fn crossing_bar() -> kurbo::BezPath {
+    use kurbo::Shape;
+
+    kurbo::Rect::new(-560.0, 200.0, -360.0, 500.0).to_path(0.1).reverse_subpaths()
+}
+
+/// Add a font of `family` with `glyphs` (character, outline and advance) to
+/// [`crate::FontDb::global`]. False when it can't be built.
+fn add_contour_font<const N: usize>(family: &str, glyphs: [(char, kurbo::BezPath, f64); N]) -> bool {
+    let info = crate::FileFontInfo {
+        family: family.into(),
+        style: "Regular".into(),
+        postscript: format!("{}-Regular", family.replace(' ', "")),
+        ascent: 800.0,
+        descent: -200.0,
+        ..Default::default()
+    };
+    let glyphs = glyphs.map(|(ch, outline, advance)| crate::FileGlyph { ch, outline, advance });
+    crate::build_file_font(&info, &glyphs).is_some_and(|f| crate::FontDb::global().add_font(f) > 0)
+}
+
+/// Point type at `origin` that shows `text` in `style`, in a font of four characters drawn with
+/// rectangles, its layout bounds kept. In units of 1/1000 em, the crossbar of `H` (170 to 530
+/// across, 280 to 420 up) ends inside its two stems (80 to 210 and 490 to 620 across, 0 to 700
+/// up). `O` has a counter, and the stem and the dot of `i` are apart. `x` is a bar (140 to 340
+/// across an `H` before it, 200 to 500 up) that runs against the others. The font goes into
+/// [`crate::FontDb::global`]. `None` when it can't be built.
+pub fn overlap_type(origin: craft_geom::Point, text: &str, style: vectorcraft_doc::CharStyle) -> Option<vectorcraft_doc::TextObject> {
+    use kurbo::{Rect, Shape};
+
+    static ADDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let added = *ADDED.get_or_init(|| {
+        let bars = |rects: &[Rect]| rects.iter().flat_map(|r| r.to_path(0.1)).collect::<kurbo::BezPath>();
+        let h = bars(&[Rect::new(80.0, 0.0, 210.0, 700.0), Rect::new(490.0, 0.0, 620.0, 700.0), Rect::new(170.0, 280.0, 530.0, 420.0)]);
+        let mut o = bars(&[Rect::new(80.0, 0.0, 620.0, 700.0)]);
+        o.extend(bars(&[Rect::new(210.0, 130.0, 490.0, 570.0)]).reverse_subpaths());
+        let i = bars(&[Rect::new(80.0, 0.0, 210.0, 500.0), Rect::new(80.0, 570.0, 210.0, 700.0)]);
+        add_contour_font(OVERLAP_FAMILY, [('H', h, 700.0), ('O', o, 700.0), ('i', i, 290.0), ('x', crossing_bar(), 700.0)])
+    });
+    let style = vectorcraft_doc::CharStyle { font_family: OVERLAP_FAMILY.into(), ..style };
+    let mut t = vectorcraft_doc::TextObject::point(origin, text, style);
+    t.cached_bounds = Some(crate::layout(crate::FontDb::global(), &t).bounds);
+    added.then_some(t)
+}
+
+/// [`overlap_type`] of an `H` and the `x` that crosses its left stem and its crossbar: one run in
+/// one font, or with `two_fonts` two runs, the second in a font whose contours run against those of
+/// the first. `None` when a font can't be built.
+pub fn crossed_type(origin: craft_geom::Point, two_fonts: bool, style: vectorcraft_doc::CharStyle) -> Option<vectorcraft_doc::TextObject> {
+    if !two_fonts {
+        return overlap_type(origin, "Hx", style);
+    }
+    static ADDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let added = *ADDED.get_or_init(|| add_contour_font(CROSSING_FAMILY, [('x', crossing_bar(), 700.0)]));
+    let mut t = overlap_type(origin, "H", style.clone())?;
+    t.runs.push(vectorcraft_doc::TextRun::new("x", vectorcraft_doc::CharStyle { font_family: CROSSING_FAMILY.into(), ..style }));
+    t.cached_bounds = Some(crate::layout(crate::FontDb::global(), &t).bounds);
+    added.then_some(t)
+}
+
 /// The family of [`tall_ideograph_font`].
 pub const TALL_IDEOGRAPH_FAMILY: &str = "Tall Ideograph Sans";
 

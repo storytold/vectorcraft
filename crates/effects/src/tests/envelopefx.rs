@@ -1933,6 +1933,26 @@ fn bent_type_marks_its_frame_and_its_own_fill() {
     }
 }
 
+/// The type's own fill and stroke stay on the one marked path where the letters of two fonts run
+/// against each other, so a 3D effect takes the type as one object.
+#[test]
+fn bent_type_marks_its_own_fill_and_stroke_together() {
+    use vectorcraft_doc::BentType;
+    let doc = Document::new(400.0, 400.0);
+    let style = vectorcraft_doc::CharStyle { size: 100.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+    let t = vectorcraft_text::test_fonts::crossed_type(Point::new(5.0, 100.0), true, style).unwrap();
+    let mut n = Node::new(NodeId(102), NodeKind::Text(Box::new(t)));
+    n.appearance = Appearance::basic(red(), red(), 4.0).into();
+    let art = expand_live_deep(Some(&doc), &squeezed(n, EnvelopeOptions::default()));
+    let mut marks = vec![];
+    art.walk(&mut |g| {
+        if matches!(g.extras().bent_type, Some(BentType::Outlines { own_paint: 1 })) {
+            marks.extend(g.children().into_iter().flatten().map(|c| (c.extras().bent_type, c.appearance.items.len())));
+        }
+    });
+    assert_eq!(marks, [(None, 1), (None, 1), (Some(BentType::OwnPaint), 2)]);
+}
+
 /// Without a 3D effect, the outlines of expanded type stay apart: the blue and green ones of its
 /// characters, then the red one of the type's own fill over them.
 #[test]

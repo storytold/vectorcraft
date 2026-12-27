@@ -233,6 +233,8 @@ pub fn export_regions(doc: &Document, opts: &HpglOptions, regions: &[Rect]) -> R
         return Err("the pen table holds more than 255 pens".into());
     }
     let tolerance = opts.tolerance;
+    // The pen draws along each path once, for its fill and its stroke together.
+    let _shapes = vectorcraft_effects::TypeOnOnePath::enter();
     let drawn = doc.with_open_fills_hidden();
     let doc: &Document = &drawn;
     // Layers the plot leaves out go first: baking can wrap one in art that would be drawn (its

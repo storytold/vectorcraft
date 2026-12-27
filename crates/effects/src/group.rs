@@ -266,6 +266,7 @@ fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &S
 /// and layers take part too ([`add_own_paint`]).
 fn operand_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, paint: Option<&OwnPaint>, out: &mut Vec<Node>) {
     let _operand = OperandArt::enter();
+    let _shapes = crate::TypeOnOnePath::enter();
     let _refused = RefusedScope::enter(doc);
     let around = n.extras().inside_symbols.as_deref().unwrap_or_default();
     let _marks = MarkRaised::enter();
@@ -2987,8 +2988,8 @@ fn shapes_in(doc: Option<&Document>, n: &Node, paint: Option<&SymbolNodes>) -> V
                 }
             }
             NodeKind::Text(t) => {
-                let (each, all) = crate::reshape::glyph_outlines(t);
-                let paths = if paint.is_some() && !n.appearance.split_contents().1.iter().any(paints) { each } else { vec![all] };
+                let by_run = paint.is_some() && !n.appearance.split_contents().1.iter().any(paints);
+                let paths = if by_run { crate::reshape::glyph_outlines_by_run(t) } else { vec![crate::reshape::glyph_outlines(t)] };
                 for path in paths.iter().filter(|p| !p.elements().is_empty()) {
                     out.push((PathData::from_bezpath(path).transformed(t.xf), FillRule::NonZero));
                 }
@@ -3039,6 +3040,7 @@ fn shapes_in(doc: Option<&Document>, n: &Node, paint: Option<&SymbolNodes>) -> V
     let _paths = crate::reshape::PathShapes::enter();
     // The shapes are taken from the art as it is, with nothing left to apply.
     let _applied = crate::reshape::KeptLiveEffects::set(false);
+    let _shapes = crate::TypeOnOnePath::enter();
     let mut out = vec![];
     // The crop marks that copies among the members carry are no shape of theirs.
     members(doc, &crate::without_carried_marks(n), paint, &mut out, &mut None);

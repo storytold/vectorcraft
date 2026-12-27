@@ -287,9 +287,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
     // The question whether the export may replace files is asked under the request's scope.
     let asked_access = (vectorcraft_engine::file_access::ScopeHandle::capture(), app.automation_asked());
     let encode = move |doc: &vectorcraft_doc::Document, params: &Value| {
-        checking_type_edges(type_edges, || {
-            with_trim_inner_lobes(trim_inner_lobes, || fileio::encode_all_with_base(doc, f.id, params, links.base()))
-        })
+        checking_type_edges(type_edges, || with_trim_inner_lobes(trim_inner_lobes, || fileio::encode_all_with_base(doc, f.id, params, links.base())))
     };
     let encoded = if selection && made_at.is_recording(app) && !is_web(app) {
         Some(progress::scope(&reporting, || encode(&doc, &params)).map_err(|e| e.to_string())?)

@@ -13,7 +13,7 @@ use super::{
 use crate::tags::{Shown, Tag, Tagging};
 use vectorcraft_doc::FillLayer;
 use vectorcraft_doc::text::INLINE_CHAR;
-use vectorcraft_effects::glyphs_overlap;
+use vectorcraft_effects::{TypePaths, glyphs_overlap, type_outline, whole_type_outline};
 use vectorcraft_text::{ByRun, PositionedGlyph};
 
 impl Exporter<'_> {
@@ -78,17 +78,16 @@ impl Exporter<'_> {
         // row under the characters, the others over them.
         let (below, above) = n.appearance.split_contents();
         let all = (!n.appearance.items.is_empty() && fill_stroke.is_none()).then(|| {
-            let mut all = layout.to_bezpath();
-            for (_, bar) in vectorcraft_text::decorations(&layout, vectorcraft_text::FontDb::global(), t) {
-                all.extend(bar.iter());
-            }
-            let source = source_xf.map(|xf| xf * all.clone());
+            let bars = vectorcraft_text::decorations(&layout, vectorcraft_text::FontDb::global(), t);
+            let mut all = whole_type_outline(&layout, &bars, &n.appearance.items);
+            let source = source_xf.map(|xf| xf * all.stroke());
             all.apply_affine(t.xf);
-            let path = to_path(s, &all);
-            (all, source, path)
+            (all, source)
         });
-        if let Some((bp, source, Some(path))) = &all {
-            self.text_items(s, below, (bp, source.as_ref()), path, page, tb);
+        // Brush art can paint any distance from its stroke.
+        let brushes = if vectorcraft_brush::reach(n) > 0.0 { f64::INFINITY } else { 0.0 };
+        if let Some((all, source)) = &all {
+            self.own_items(s, below, (all, source.as_ref(), brushes), page, tb);
         }
         // A see-through solid fill of the object's own right over characters without paint is
         // written as the characters' fill, in a group with its opacity: as text, not as outlines
@@ -99,11 +98,6 @@ impl Exporter<'_> {
         let filled = faded.map(|fl| filled_with(t, &fl.paint));
         let t = filled.as_ref().unwrap_or(t);
         let above = if faded.is_some() { above.get(1..).unwrap_or_default() } else { above };
-        if let Some((bp, _, None)) = &all {
-            // Brush art can paint any distance from its stroke.
-            let brushes = if vectorcraft_brush::reach(n) > 0.0 { f64::INFINITY } else { 0.0 };
-            self.items_past_limits(s, below.iter().chain(above), bp, brushes, page);
-        }
         if let Some(fl) = faded {
             s.push_opacity(norm(fl.opacity));
         }
@@ -127,16 +121,17 @@ impl Exporter<'_> {
         let clear = faded.is_some_and(|fl| fl.opacity <= 0.0);
         let shown = Some(text_page.filter(|_| !clear).unwrap_or(nowhere));
         for (i, run) in t.runs.iter().enumerate() {
-            let mut bp = BezPath::new();
+            let stroked = run.style.has_stroke();
+            let mut outlined = TypePaths::default();
             for (_, g) in glyphs.of(i).chain(ruby.of(i)) {
-                bp.extend(g.outline.iter());
+                outlined.push(&g.outline, stroked);
             }
             // Underline and strikethrough bars are paths, with real text too (#847).
             let mut run_bars = BezPath::new();
             for (_, (_, bar)) in bars.of(i) {
                 run_bars.extend(bar.iter());
+                outlined.push(bar, stroked);
             }
-            bp.extend(run_bars.iter());
             if let (Some((fl, st, width)), Some(text)) = (fill_stroke, plain.as_deref()) {
                 s.push_transform(&text_space);
                 let (left, _) = self.glyph_text(s, &layout, &glyphs, i, text, &fl.paint, Some((st, width)), shown, None, true);
@@ -162,7 +157,7 @@ impl Exporter<'_> {
                         }
                         Cow::Owned(left)
                     }
-                    None => Cow::Borrowed(&bp),
+                    None => Cow::Borrowed(outlined.fill_with_stroke()),
                 };
                 let style = (1.0, BlendMode::Normal, overprint);
                 let rule = krilla::paint::FillRule::NonZero;
@@ -222,10 +217,10 @@ impl Exporter<'_> {
             if run.style.has_stroke() {
                 let st = run.style.stroke_layer();
                 s.push_transform(&text_space);
-                let path = self.art_path(s, &bp, st.reach(), shown.filter(|_| self.paint_shows(&st.paint, st.opacity)));
+                let path = self.art_path(s, outlined.stroke(), st.reach(), shown.filter(|_| self.paint_shows(&st.paint, st.opacity)));
                 s.pop();
                 if let Some(path) = path {
-                    self.character_stroke(s, (&bp, &path), &st, page, layout.bounds, t.xf);
+                    self.character_stroke(s, (outlined.stroke(), &path), &st, page, layout.bounds, t.xf);
                 }
             }
         }
@@ -267,8 +262,8 @@ impl Exporter<'_> {
             }
             self.inline_depth -= 1;
         }
-        if let Some((bp, source, Some(path))) = &all {
-            self.text_items(s, above, (bp, source.as_ref()), path, page, tb);
+        if let Some((all, source)) = &all {
+            self.own_items(s, above, (all, source.as_ref(), brushes), page, tb);
         }
         if let Some(outer) = outer {
             self.end_tag(s, outer, t, &layout);
@@ -385,6 +380,28 @@ impl Exporter<'_> {
         }
     }
 
+    /// Some of a type object's own fills and strokes (`items`) on the outline `all` of the whole type
+    /// (`tb`: its bounds). `source` is the path of its strokes before a mounted document moved it.
+    /// Outlines that can't be written are noted ([`Self::items_past_limits`], which takes `brushes`).
+    fn own_items(
+        &mut self,
+        s: &mut Surface,
+        items: &[AppearanceItem],
+        (all, source, brushes): (&TypePaths, Option<&BezPath>, f64),
+        page: Rect,
+        tb: Rect,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        for (bp, items) in all.rows(items) {
+            match to_path(s, bp) {
+                Some(path) => self.text_items(s, items, (bp, source), &path, page, tb),
+                None => self.items_past_limits(s, items, bp, brushes, page),
+            }
+        }
+    }
+
     /// Some of a type object's own fills and strokes (`items`) on its glyph outlines `bp` (`path`;
     /// `tb`: their bounds). Strokes take every stroke option, as on paths, and one without a paint
     /// draws nothing, not even its brush art.
@@ -490,7 +507,7 @@ impl Exporter<'_> {
             let line = glyphs.iter().filter_map(|&gi| layout.glyphs.get(gi));
             if !drawn && stands_in {
                 for g in line {
-                    rest.extend(g.outline.iter());
+                    rest.extend(type_outline(&g.outline, stroke.is_some()).iter());
                 }
             } else if !written {
                 ex.glyphs_past_limits(s, line, fill, shown);

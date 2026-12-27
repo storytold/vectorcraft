@@ -64,6 +64,7 @@ pub mod svg_filter;
 mod tile_work;
 pub mod trap;
 mod type_overlap;
+mod type_paths;
 mod type_reach;
 mod util;
 pub mod vector_bevel;
@@ -140,11 +141,12 @@ pub use reshape::{
     drawn_outer_effects, expand_outlined, expand_outlined_with_type_row_raster, follows_image_pixels, geometry_makes_copies, gives_image_shape,
     has_copied_row_raster, has_gradient_copies, has_instance_row_raster, has_item_geometry, has_painted_effects, has_painted_stroke_effect,
     has_painted_type_frame, has_transform_art, has_transform_copies, has_transform_options, has_type_row_raster, image_paint, instance_as_art,
-    item_image_group, needs_outline, outer_effects, outline_art, outline_art_with_complete_inlines, outline_text,
+    item_image_group, needs_outline, outer_effects, outline_art, outline_art_with_complete_inlines, outline_text, outline_text_to_paint,
     outline_text_with_complete_graphics, outline_text_with_graphics, outline_text_with_inlines, outline_text_with_instances, paint_run_piece,
     paint_type_piece, painted_row_effects, placed_image_group, places_art_images, project_leaves, project_leaves_reserving, reshape,
     reshape_type_checked, reshape_type_rows_for_proof, reshape_type_with_inline_art_checked, reshape_with_complete_inlines,
-    separate_clipping_text_paint, separate_type_clip, stroke_boundary, try_separate_type_clip, try_separate_type_clip_reserving, unmark_inlines,
+    separate_clipping_text_paint, separate_type_clip, stroke_boundary, try_separate_type_clip, try_separate_type_clip_reserving, type_outline,
+    unmark_inlines, whole_type_outline,
 };
 pub use revolve::{
     CLASSIC_REVOLVE, REVOLVE, has_revolve, is_revolve, revolve_art, revolve_art_draft_in, revolve_art_drawn_in, revolve_art_in, revolve_options,
@@ -179,6 +181,7 @@ pub use tile_work::{
 };
 pub use trap::TRAP;
 pub use type_overlap::glyphs_overlap;
+pub use type_paths::{TypeOnOnePath, TypePaths, outlines_as_one_path, pieces_of_rows};
 pub use type_reach::{
     ProjectedBounds, blend_instance_reach, blend_type_reach, clipping_type, clipping_type_in, glyphs_box, has_bars, past_box, placed_type_reach,
     stretches_type, type_reach_past, type_reach_within, united_type, without_bars,

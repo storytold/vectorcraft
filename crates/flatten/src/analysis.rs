@@ -518,6 +518,7 @@ impl Scratch {
         let ancestry = source.ancestry(root).unwrap_or_default();
         let mut around = ancestry.iter().filter(|id| **id != root).filter_map(|id| source.node(*id));
         self.in_shapes = around.clone().fold(source.page_knockout, |knockout, a| a.knocks_out(knockout)) || around.any(draws_member_shapes);
+        let _shapes = effects::TypeOnOnePath::under_ancestors_of(source, root);
         let plain = self.plain_in(n, output);
         (self.ancestor_opacity, self.parent_knockout, self.in_shapes, self.faces) = previous;
         plain
@@ -1217,6 +1218,7 @@ impl Scratch {
         let previous = self.preserve_strokes;
         let outer_faces = self.faces;
         self.faces = outer_faces.inside_made(n, &m);
+        let _shapes = effects::TypeOnOnePath::in_members_of(&m);
         let preserve_strokes = previous || (self.preparing && !self.inspecting && vectorcraft_doc::live::is_drawn_live(&m));
         // A Repeater does not paint its boundary, its last source node.
         let boundary = matches!(&m.kind, NodeKind::Repeat(r) if r.boundary().is_some());
@@ -1800,10 +1802,12 @@ fn drawn_in_perspective_with_wrap(d: &Document, n: &Node, symbol_art: Option<&No
     })
 }
 
-/// Type as outlines painted like it ([`effects::outline_text`]), keeping its transparency. Its
-/// inline graphics are left out: they add nothing to a region to clip by. `clipping`: [`carry`].
+/// Type as outlines painted like it ([`effects::outline_text_to_paint`], or
+/// [`effects::outline_text`] for a region to clip by), keeping its transparency. Its inline graphics
+/// are left out: they add nothing to a region. `clipping`: [`carry`].
 pub fn outlined_text(doc: &Document, n: &Node, clipping: bool) -> Option<Node> {
-    effects::outline_text(n).map(|g| Node { knockout: Knockout::Off, ..carry(doc, n, g, clipping) })
+    let outlines = if clipping { effects::outline_text(n) } else { effects::outline_text_to_paint(n) };
+    outlines.map(|g| Node { knockout: Knockout::Off, ..carry(doc, n, g, clipping) })
 }
 
 /// Whether `n` is type with inline graphics.
@@ -2367,6 +2371,7 @@ fn outline_text_as(
     let text = d.node(id).filter(|n| matches!(n.kind, NodeKind::Text(_)))?.clone();
     let _marks = crate::intertwine::marks_around(d, id);
     let faces = (text.projection().is_some() || holds_graphics(&text)) && shows_faces(d, &text);
+    let _shapes = effects::TypeOnOnePath::under_ancestors_of(d, id);
     let piece = |d: &mut Document, n: &Node| {
         if matches!(n.kind, NodeKind::Text(_)) { outlined_text_within(d, n, graphics, faces).map(|(art, _)| art) } else { None }
     };

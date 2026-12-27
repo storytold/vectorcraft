@@ -648,6 +648,7 @@ impl<'a> CharacterOutlines<'a> {
     fn replace_children(&self, node: &mut Node, placed: &mut Document, depth: usize, in_envelope: bool) -> Result<()> {
         let in_envelope = in_envelope || matches!(node.kind, NodeKind::Envelope { .. });
         let skip = usize::from(node.clips());
+        let _shapes = effects::TypeOnOnePath::in_members_of(node);
         for child in node.children_mut().into_iter().flatten().skip(skip) {
             self.replace(child, placed, depth, in_envelope)?;
         }
@@ -832,6 +833,8 @@ impl<'a> CharacterOutlines<'a> {
                 return None;
             }
             let depth = OutlineDepth { in_envelope: true, in_live: false, ..depth.descend(levels, slice_levels) };
+            // An envelope bends the outlines as the canvas does, with a fill and stroke on one path.
+            let _shapes = effects::TypeOnOnePath::enter();
             // Transfer the enclosing effects after warping. Outlining records which filled
             // pieces came from character strokes so they still take the instance's stroke effects.
             let result = if clipping {
@@ -863,6 +866,7 @@ impl<'a> CharacterOutlines<'a> {
         if let Some(clip) = clip.filter(|_| depth.remaining == 0) {
             self.check_outline_depth(clip, depth, inline_depth)?;
         }
+        let _shapes = effects::TypeOnOnePath::in_members_of(node);
         let mut outline = |child: &mut Arc<Node>| {
             if paints(child) { self.outline(child, depth, inline_depth, rows) } else { Ok(()) }
         };
@@ -924,6 +928,8 @@ impl<'a> CharacterOutlines<'a> {
         // child indices while keeping the original Arc of each child it visits.
         let clip_groups = clip_groups(&placed);
         let depth = OutlineDepth { clip_groups: (!clip_groups.is_empty()).then_some(&clip_groups), ..depth };
+        // The instance's effects go on the group around its art.
+        let _shapes = effects::TypeOnOnePath::in_members_of(node);
         self.outline(&mut placed, depth, inline_depth, &rows)?;
         let mut group = Node::group(node.id, vec![placed]);
         group.bbox_angle = node.bbox_angle;

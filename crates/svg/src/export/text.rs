@@ -297,16 +297,17 @@ impl Writer<'_> {
             self.node_body(&frame);
             self.suppress_identity = suppressed;
         }
-        let mut all = lay.to_bezpath();
-        for (_, bar) in vectorcraft_text::decorations(&lay, db, t) {
-            all.extend(bar.iter());
-        }
-        let pd = PathData::from_bezpath(&all).transformed(t.xf);
-        let d = self.path_d(&pd, self.xf);
+        let bars = vectorcraft_text::decorations(&lay, db, t);
+        let all = vectorcraft_effects::whole_type_outline(&lay, &bars, &n.appearance.items);
         let tb = Some(t.xf.transform_rect_bbox(lay.bounds));
         let (below, above) = if own.is_none() { n.appearance.split_contents() } else { (&[][..], &[][..]) };
         let glyphs = |w: &mut Self, items: &[AppearanceItem]| {
-            if !items.is_empty() {
+            if items.is_empty() {
+                return;
+            }
+            for (path, items) in all.rows(items) {
+                let pd = PathData::from_bezpath(path).transformed(t.xf);
+                let d = w.path_d(&pd, w.xf);
                 let ap = vectorcraft_doc::Appearance { items: items.to_vec(), ..Default::default() };
                 let suppressed = std::mem::replace(&mut w.suppress_identity, true);
                 w.shape(&Node::path(n.id, pd.clone(), ap), &d, None, &[&pd], FillRule::NonZero, tb);
@@ -404,13 +405,14 @@ impl Writer<'_> {
         })
     }
 
-    /// Text as glyph outlines: one compound path per run, painted like the run (gradients span
-    /// the whole text), over its colour glyphs, as on the canvas. `lay` is the layout of `t`.
+    /// Text as glyph outlines: one compound path per run, or one for each of its
+    /// [`vectorcraft_effects::TypePaths::rows`], painted like the run (gradients span the whole
+    /// text), over its colour glyphs, as on the canvas. `lay` is the layout of `t`.
     fn text_outlines(&mut self, n: &Node, t: &TextObject, lay: &vectorcraft_text::TextLayout) {
         let mut again = None;
         let lay = handed(t, lay, &mut again);
         let db = vectorcraft_text::FontDb::global();
-        let mut runs = vec![kurbo::BezPath::new(); t.runs.len()];
+        let mut runs = vec![vectorcraft_effects::TypePaths::default(); t.runs.len()];
         // Each run's glyphs, in layout order.
         let mut run_glyphs = vec![Vec::new(); t.runs.len()];
         for g in &lay.glyphs {
@@ -428,8 +430,8 @@ impl Writer<'_> {
             .chain(lay.ruby.iter().map(|g| (g.run, &g.outline)))
             .chain(bars.iter().map(|(r, b)| (*r, b)))
         {
-            if let Some(bp) = runs.get_mut(run) {
-                bp.extend(outline.iter());
+            if let (Some(bp), Some(run)) = (runs.get_mut(run), t.runs.get(run)) {
+                bp.push(outline, run.style.has_stroke());
             }
         }
         let id = self.id_attr(n);
@@ -473,7 +475,7 @@ impl Writer<'_> {
                     self.node(&art);
                 }
             }
-            if bp.elements().is_empty() {
+            if bp.is_empty() {
                 continue;
             }
             if let Some(matrix) = &matrix {
@@ -485,7 +487,10 @@ impl Writer<'_> {
             if self.stroke_first {
                 appearance.items.reverse();
             }
-            self.glyphs_path(bp, appearance, lay.bounds, scale);
+            for (path, items) in bp.rows(&appearance.items) {
+                let appearance = vectorcraft_doc::Appearance { items: items.to_vec(), ..Default::default() };
+                self.glyphs_path(path, appearance, lay.bounds, scale);
+            }
             if matrix.is_some() {
                 (self.xf, self.decimals) = (xf, saved.1);
                 self.depth -= 1;
@@ -788,7 +793,7 @@ impl Writer<'_> {
         let mut outlines = vec![BezPath::new(); t.runs.len()];
         for (run, outline) in lay.glyphs.iter().map(|g| (g.run, &g.outline)).chain(bars.iter().map(|(r, b)| (*r, b))) {
             if let Some(bp) = outlines.get_mut(run).filter(|_| t.runs.get(run).is_some_and(|r| aligned(&r.style))) {
-                bp.extend(outline.iter());
+                bp.extend(vectorcraft_effects::type_outline(outline, true).iter());
             }
         }
         // The glyphs stay in text space; the text's transform joins the document's meanwhile.

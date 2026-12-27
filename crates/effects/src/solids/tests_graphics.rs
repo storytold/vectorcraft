@@ -558,6 +558,24 @@ fn a_stroked_graphic_draws_its_stroke_as_an_outline() {
 }
 
 #[test]
+fn a_mapped_graphic_keeps_the_fill_contours_of_overlapping_type() {
+    let style = vectorcraft_doc::CharStyle {
+        size: 100.0,
+        fill: Paint::solid(Color::BLACK),
+        stroke: Paint::solid(red()),
+        stroke_width: 4.0,
+        stroke_join: vectorcraft_doc::LineJoin::Round,
+        ..Default::default()
+    };
+    let t = vectorcraft_text::test_fonts::crossed_type(Point::ZERO, false, style).unwrap();
+    let mut d = document();
+    d.symbols[0].art = Arc::new(Node::new(NodeId(7), NodeKind::Text(Box::new(t))));
+    let pieces = pieces_of(&d, &d.symbols[0], &mut 0).unwrap();
+    let fill = pieces.iter().find(|p| p.paint == Paint::solid(Color::BLACK)).unwrap();
+    assert_eq!(fill.path.subpaths.len(), 4);
+}
+
+#[test]
 fn graphics_are_checked() {
     let n = object(EXTRUDE, json!({}));
     let check = |id: &str, graphics: Value| validate_three_d_in(None, &n, id, &json!({"graphics": graphics}));

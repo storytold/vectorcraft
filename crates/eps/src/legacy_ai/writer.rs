@@ -1673,9 +1673,10 @@ impl<'a> Writer<'a> {
         let ruby = vectorcraft_text::ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
         let bars = vectorcraft_text::ByRun::new(&bars, t.runs.len(), |(run, _)| *run);
         for (i, run) in t.runs.iter().enumerate() {
-            let mut bp = BezPath::new();
+            let stroked = run.style.has_stroke();
+            let mut outlined = vectorcraft_effects::TypePaths::default();
             for (_, g) in glyphs.of(i) {
-                bp.extend(g.outline.iter());
+                outlined.push(&g.outline, stroked);
                 // Colour bitmap glyphs (emoji): their images, which the run's paint doesn't paint.
                 if let Some((image, to_text)) = g.placed_image() {
                     self.image(Some(&image.blob), false, image.width, image.height, t.xf * to_text, None);
@@ -1687,16 +1688,21 @@ impl<'a> Writer<'a> {
             }
             // Ruby (furigana) glyphs in their base text's run's paint, and the run's underline and
             // strikethrough bars, as the canvas draws them.
-            for (_, g) in ruby.of(i) {
-                bp.extend(g.outline.iter());
+            for outline in ruby.of(i).map(|(_, g)| &g.outline).chain(bars.of(i).map(|(_, (_, bar))| bar)) {
+                outlined.push(outline, stroked);
             }
-            for (_, (_, bar)) in bars.of(i) {
-                bp.extend(bar.iter());
-            }
-            if bp.elements().is_empty() {
+            if outlined.is_empty() {
                 continue;
             }
-            self.run_art(PathData::from_bezpath(&bp), &run.style, layout.bounds, t.xf);
+            // One path holds the run's fill and stroke, unless the fill covers another area on it.
+            if run.style.fill.is_none() || outlined.fills_alike() {
+                self.run_art(PathData::from_bezpath(outlined.stroke()), &run.style, layout.bounds, t.xf);
+            } else {
+                let fill = CharStyle { stroke: Paint::None, ..run.style.clone() };
+                self.run_art(PathData::from_bezpath(outlined.fill()), &fill, layout.bounds, t.xf);
+                let stroke = CharStyle { fill: Paint::None, ..run.style.clone() };
+                self.run_art(PathData::from_bezpath(outlined.stroke()), &stroke, layout.bounds, t.xf);
+            }
         }
         self.line("U");
     }

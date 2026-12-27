@@ -3022,6 +3022,7 @@ fn expand_coverage(doc: &Document, scratch: &mut Option<Scratch>, n: &mut Node, 
         }
         _ => {
             let preserve_strokes = preserve_strokes || vectorcraft_doc::live::is_drawn_live(n);
+            let _shapes = effects::TypeOnOnePath::in_members_of(n);
             let clips = n.clips();
             // Only the first child of a clip group in a clipping path gives its region.
             let members = if clipping && matches!(n.kind, NodeKind::Group { clip: true, .. }) { 1 } else { usize::MAX };

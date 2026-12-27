@@ -1102,8 +1102,7 @@ impl Clipboard {
             d.svg_size_in_points = self.units == vectorcraft_doc::Unit::Points;
             let options = json!({ "useArtboards": false, "objectIds": "minimal" });
             let base = self.copy_scope.links.base();
-            let (bytes, warnings) =
-                self.in_source_colors(|| super::fileio::encode_with_warnings_and_base(&d, "svg", &options, base))?;
+            let (bytes, warnings) = self.in_source_colors(|| super::fileio::encode_with_warnings_and_base(&d, "svg", &options, base))?;
             let svg = String::from_utf8(bytes).map_err(|e| crate::EngineError::Other(e.to_string()))?;
             Ok(Some((svg, warnings)))
         })

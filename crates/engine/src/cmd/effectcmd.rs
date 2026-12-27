@@ -2452,6 +2452,7 @@ fn expand_node_except(
     let Some(n) = d.node(id).cloned() else { return };
     // An operation around the object takes the shapes from its art that it took from it live.
     let _marks = super::intertwine::marks_around(d, id);
+    let _shapes = effects::TypeOnOnePath::under_ancestors_of(d, id);
     let mut listed = vec![];
     let (at, m) = match clip_place(d, id) {
         Some(ClipPlace::Clips(group)) => (group, expanded_clip_alone(d, group, brushes, skip, &mut listed, raster)),
@@ -3411,6 +3412,7 @@ fn expanded_art(
         // The place of each member in the walk of `n`: after `n` and the members before it.
         let mut at = 1;
         let clip = usize::from(n.clips());
+        let _shapes = effects::TypeOnOnePath::in_members_of(&n);
         for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
             // A layer's ruler guide expands to nothing, but the walk of `n` still visits it. So does a
             // clipping path: what expands of it did before `n` ([`expanded_clipping`]).

@@ -3165,7 +3165,7 @@ fn moved_type(n: &Node, moves: &[serde_json::Value]) -> Option<Vec<Node>> {
     {
         return None;
     }
-    let (_, all) = glyph_outlines(t);
+    let all = glyph_outlines(t);
     let outline = PathData::from_bezpath(&all).transformed(t.xf);
     // A contour of one anchor paints only as the dot of a round or projecting character stroke cap.
     let dots = t

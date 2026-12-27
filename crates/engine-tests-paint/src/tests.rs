@@ -47,6 +47,7 @@ mod linked_stops;
 mod maskview;
 mod objexpand;
 mod opacitymask;
+mod outlined_type_stroke;
 mod outlineobject;
 pub(super) mod outlinestroke;
 mod paintopacity;

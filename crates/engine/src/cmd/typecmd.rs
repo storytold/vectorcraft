@@ -718,13 +718,14 @@ pub(crate) fn with_contour_scale_warning(mut result: Value, skipped: &[(u64, &'s
 /// painted as run `run` and placed in the document as the canvas paints it ([`paint_run_piece`]:
 /// unplaced gradients fitted to `bounds`, the layout's bounds, stroke weights scaled by the type's
 /// transform), followed by a path (or compound path) filled with the run's stroke when the type's
-/// transform is not a similarity; empty when the piece has no path.
+/// transform is not a similarity; empty when the piece has no path. The path of a stroked run is the
+/// outline that its stroke follows ([`type_outline`](vectorcraft_render::effects::type_outline)).
 fn type_piece(d: &mut Document, n: &Node, t: &TextObject, bounds: kurbo::Rect, run: usize, outline: &kurbo::BezPath) -> Vec<Node> {
-    let path = PathData::from_bezpath(outline);
+    let st = t.runs.get(run).map(|r| r.style.clone()).unwrap_or_else(|| t.first_style());
+    let path = PathData::from_bezpath(&vectorcraft_render::effects::type_outline(outline, st.has_stroke()));
     if path.is_empty() {
         return vec![];
     }
-    let st = t.runs.get(run).map(|r| r.style.clone()).unwrap_or_else(|| t.first_style());
     let mut node = shape_node(d, path, None);
     let stroke = vectorcraft_render::effects::paint_run_piece(n, &mut node, &st, bounds, t.xf);
     let mut out = vec![node];
@@ -781,8 +782,7 @@ fn outlines_on_plane(d: &mut Document, n: &Node, outlines: &Node, clipping: bool
         if !instances.is_empty() {
             let children = runs.children_mut().ok_or_else(incomplete)?;
             // The upper appearance rows paint over the inline graphics.
-            let upper = !n.appearance.split_contents().1.is_empty() && children.last().is_some_and(|c| matches!(c.kind, NodeKind::Path { .. }));
-            let at = children.len() - usize::from(upper);
+            let at = children.len() - effects::pieces_of_rows(children, n.appearance.split_contents().1);
             children.splice(at..at, instances);
             let placed = effects::reshape_type_checked(Some(d), n, &runs).ok_or_else(incomplete)?;
             if letters.geometric_bounds().is_none() && effects::outer_effects(n).len() != n.appearance.effects.len() {
@@ -1162,35 +1162,38 @@ fn outline_children(d: &mut Document, n: &Node, t: &TextObject, lay: &vectorcraf
     }
     placed.extend(ruby.map(|(_, r)| r));
     let mut children = placed;
-    // The whole outline the object's own fills and strokes paint: every glyph, ruby glyph
-    // and bar, as the canvas paints them.
-    let mut all = kurbo::BezPath::new();
-    for g in lay.glyphs.iter().chain(&lay.ruby) {
-        all.extend(g.outline.iter());
+    if letters {
+        return children;
     }
     // Underline and strikethrough bars become paths of their run's paint too (#847).
-    let bars = if letters { vec![] } else { vectorcraft_text::decorations(lay, vectorcraft_text::FontDb::global(), t) };
-    for (run, bar) in bars {
-        all.extend(bar.iter());
-        children.extend(type_piece(d, n, t, lay.bounds, run, &bar).into_iter().map(Arc::new));
+    let bars = vectorcraft_text::decorations(lay, vectorcraft_text::FontDb::global(), t);
+    for (run, bar) in &bars {
+        children.extend(type_piece(d, n, t, lay.bounds, *run, bar).into_iter().map(Arc::new));
     }
     // The object's own fills and strokes (not its characters') paint the whole outline:
     // those below the Characters row under the characters, the others over them, with
     // their unplaced gradients fixed to the layout's bounds in the document.
-    let all = PathData::from_bezpath(&all).transformed(t.xf);
-    if !letters && !n.appearance.items.is_empty() && !all.is_empty() {
+    let own = &n.appearance.items;
+    let all = if own.is_empty() { Default::default() } else { vectorcraft_render::effects::whole_type_outline(lay, &bars, own) };
+    if !all.is_empty() {
         let (below, above) = n.appearance.split_contents();
         let tb = t.xf.transform_rect_bbox(lay.bounds);
-        let mut whole = |items: &[AppearanceItem]| {
+        let one_path = clipping || vectorcraft_render::effects::outlines_as_one_path(n);
+        let mut whole = |items: &[AppearanceItem]| -> Vec<Arc<Node>> {
             let mut ap = Appearance { items: items.to_vec(), ..Default::default() };
             ap.pin_gradients(tb);
-            Arc::new(Node::path(d.alloc_id(), all.clone(), ap))
+            let rows = if one_path { vec![(all.stroke(), ap.items.as_slice())] } else { all.rows(&ap.items) };
+            let piece = |(path, items): (&kurbo::BezPath, &[AppearanceItem])| {
+                let ap = Appearance { items: items.to_vec(), ..Default::default() };
+                Arc::new(Node::path(d.alloc_id(), PathData::from_bezpath(path).transformed(t.xf), ap))
+            };
+            rows.into_iter().map(piece).collect()
         };
         if !below.is_empty() {
-            children.insert(0, whole(below));
+            children.splice(0..0, whole(below));
         }
         if !above.is_empty() {
-            children.push(whole(above));
+            children.extend(whole(above));
         }
     }
     if !clipping && let Some(mut path) = n.type_path_shape() {
@@ -1311,6 +1314,7 @@ fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) 
             }
             // Read while the type is still in the document.
             let _marks = super::intertwine::marks_around(d, tid);
+            let _shapes = vectorcraft_render::effects::TypeOnOnePath::under_ancestors_of(d, tid);
             let mut children = || outline_children(d, &n, t, &lay, clipping && !reshaped, clipping);
             let children = if on_plane { complete_plane_strokes(children)? } else { children() };
             let (par, idx, _) = d.position(tid).ok_or(EngineError::NoNode(tid))?;
