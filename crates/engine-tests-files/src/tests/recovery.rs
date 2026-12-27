@@ -99,6 +99,7 @@ fn a_recovered_document_uses_fonts_beside_its_original_file() {
     drop(s);
 
     let mut s = relaunch(&store);
+    crate::tests::stop_font_search_clock();
     s.execute("prefs.set", &json!({"key": "loadDocumentFonts", "value": true})).unwrap();
     let reply = s.execute("file.recovery.restore", &json!({})).unwrap();
     assert!(reply["restored"][0]["warnings"].to_string().contains("Broken.ttf"), "{reply}");
