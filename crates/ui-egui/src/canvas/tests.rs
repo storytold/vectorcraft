@@ -4813,6 +4813,14 @@ fn a_drag_over_a_reduced_contour_gradient() {
     assert_eq!(drag(), [(true, false); 2], "a gradient at the view's resolution");
 }
 
+/// What the status says of a frame with a contour gradient drawn at a lower resolution.
+const REDUCED: &str = "A contour gradient is drawn at a lower resolution, and thin parts of it may be missing.";
+/// What the status says of a frame with a contour gradient drawn with its first stop.
+const FALLBACK: &str = "A contour gradient could not be rasterized. The canvas displays its first color stop.";
+/// What the status says of a frame with one of each.
+const BOTH: &str = "A contour gradient could not be rasterized, and the canvas displays its first color stop. \
+                    Another is drawn at a lower resolution, and thin parts of it may be missing.";
+
 /// The status says once that a contour gradient is drawn at a lower resolution, and `ui.inspect`
 /// says so for as long as the canvas shows it. A drag's frames, with drafts in it, leave that as it is.
 #[test]
@@ -4821,10 +4829,6 @@ fn the_canvas_reports_a_contour_gradient_drawn_at_a_lower_resolution() {
 }
 
 fn the_canvas_reports_a_reduced_contour_gradient() {
-    const REDUCED: &str = "A contour gradient is drawn at a lower resolution, and thin parts of it may be missing.";
-    const FALLBACK: &str = "A contour gradient could not be rasterized. The canvas displays its first color stop.";
-    const BOTH: &str = "A contour gradient could not be rasterized, and the canvas displays its first color stop. \
-                        Another is drawn at a lower resolution, and thin parts of it may be missing.";
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
     app.canvas.worker_started = true;
@@ -5831,6 +5835,41 @@ fn a_worker_frame_in_isolation() {
     shapes(&mut app, &ctx);
     assert_eq!(tex(&app), Some(before), "leaving isolation mode shows the frame from before it again");
     assert!(jobs.try_recv().is_err(), "leaving isolation mode asks the worker for nothing");
+}
+
+/// Leaving isolation mode shows the frame from before it again, and the status says which contour
+/// gradients in that frame are drawn at a lower resolution or with their first stop when the dimmed
+/// frame had none.
+#[test]
+fn leaving_isolation_reports_the_contours_of_the_frame_from_before_it() {
+    keeping_color_settings(leaving_isolation_reports_contours);
+}
+
+fn leaving_isolation_reports_contours() {
+    let ctx = crate::testing::ui_context();
+    // Whether each frame has a gradient drawn with its first stop, and one at a lower resolution.
+    let left = |before: (bool, bool), dimmed: (bool, bool)| {
+        let WorkerCanvas { mut app, group: g, jobs, done, .. } = isolation_worker_canvas(&ctx, false);
+        let tex = |app: &VectorcraftApp| app.canvas.texture.as_ref().map(egui::TextureHandle::id);
+        let kept = tex(&app);
+        (app.canvas.contour_fallback, app.canvas.contour_reduced) = before;
+        app.run("object.isolate", json!({"id": g})).unwrap();
+        finish_worker_frames(&mut app, &ctx, &jobs, &done);
+        assert_ne!(tex(&app), kept, "the dimmed frame is shown");
+        (app.canvas.contour_fallback, app.canvas.contour_reduced) = dimmed;
+        app.run("object.exitIsolation", json!({})).unwrap();
+        app.ui.status.clear();
+        shapes(&mut app, &ctx);
+        assert_eq!(tex(&app), kept, "the frame from before isolation mode is shown again");
+        (app.ui.status.clone(), (app.canvas.contour_fallback, app.canvas.contour_reduced))
+    };
+    let (none, reduced, fallback, both) = ((false, false), (false, true), (true, false), (true, true));
+    assert_eq!(left(reduced, none), (REDUCED.into(), reduced), "a reduced one");
+    assert_eq!(left(fallback, none), (FALLBACK.into(), fallback), "one with its first stop");
+    assert_eq!(left(both, none), (BOTH.into(), both), "both");
+    assert_eq!(left(both, reduced), (FALLBACK.into(), both), "only the fallback is new");
+    assert_eq!(left(reduced, reduced), (String::new(), reduced), "the dimmed frame had it too");
+    assert_eq!(left(none, reduced), (String::new(), none), "only the dimmed frame had one");
 }
 
 /// An edit drawn into the frame shown after leaving isolation mode, before the worker finished the
