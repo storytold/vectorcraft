@@ -178,7 +178,8 @@
 //!   mask, then `1 (style) XW`. So is a path or compound path without either that has several fills
 //!   or strokes, or a fill or stroke with an opacity or a blending mode of its own (in its filter's
 //!   blend filter), when their paint is solid colors and shown gradient fills, each of a gradient of
-//!   its own: the reader places each where the look has the gradient of its name.
+//!   its own: the reader places each where the look has the gradient of its name. One with a stroke
+//!   whose dashes are aligned to corners has such a style too.
 //!   So is an image whose appearance is one Warp, its bent pieces as the drawn look, or Drop Shadow,
 //!   Inner Glow, Outer Glow, Feather and Gaussian Blur effects alone, the image without them as the
 //!   drawn look, or Transforms alone or with those, or one Warp with those, the images it makes or its
@@ -191,6 +192,9 @@
 //!   (`1 Bb`), as linear and radial ones, which the reader places as the drawn look has them,
 //!   by their names. It holds the patterns of type (`p`, `P` for a stroke) by the names of their
 //!   definitions, each with its matrix, which places a pattern that the drawn look doesn't have.
+//!   A stroke whose dashes are aligned to corners and path ends has `BSDashAdj` in its filter: a path,
+//!   a compound path or type outside threads has such a style where it draws as its drawn look, by the
+//!   comparison the reader makes, for as many objects in all as the reader checks.
 //!   The styles are written in a non-printing block after the symbols
 //!   (`%AI9_BeginArtStyles`, each `/KnownStyle :` with its name and a filter tree: a chain of the
 //!   stack of fills and strokes with the contents among them, the effects and the blend filter; an

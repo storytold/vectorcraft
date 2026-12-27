@@ -174,6 +174,34 @@ fn type_with_an_art_brush_is_written_as_its_outlines() {
     assert!(any(&back.layers, &|n| !n.appearance.fill_paint().is_none()), "{program}");
 }
 
+/// Version 14 data is older than dashes aligned to corners: type with them is written as its outlines,
+/// with a warning.
+#[test]
+fn type_with_dashes_aligned_to_corners_is_written_as_its_outlines() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    let mut n = label(&mut doc, 20.0, 60.0, "Dashed");
+    n.appearance = Appearance { items: vec![AppearanceItem::Stroke(corner_dashes(1.5, &[3.0, 2.0]))], ..Appearance::default() }.into();
+    put(&mut doc, n);
+    let (program, back, warnings) = written(&doc);
+    assert!(warnings.iter().any(|w| w == writer::TYPE), "{warnings:?}: {program}");
+    assert!(!program.contains("BSDashAdj") && !program.contains("/AI11Text :"), "{program}");
+    assert!(!any(&back.layers, &|n| matches!(n.kind, NodeKind::Text(_))), "{program}");
+}
+
+/// A path with dashes aligned to corners is written as its fill and the filled outline of the stroke in
+/// this form, with a warning.
+#[test]
+fn paths_with_dashes_aligned_to_corners_are_written_as_outlines() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    let mut n = square(&mut doc, Rect::new(60.0, 30.0, 120.0, 70.0), SKY);
+    n.appearance.items.push(AppearanceItem::Stroke(corner_dashes(2.0, &[6.0, 4.0])));
+    put(&mut doc, n);
+    let (program, back, warnings) = written(&doc);
+    assert!(warnings.iter().any(|w| w == writer::STROKES), "{warnings:?}: {program}");
+    assert!(!program.contains("BSDashAdj"), "{program}");
+    assert_eq!(corner_dashed(&back), 0, "{program}");
+}
+
 /// An envelope's grid is a mesh without opacities, in the dictionary or before it, and the envelope
 /// comes back live with its shape.
 #[test]

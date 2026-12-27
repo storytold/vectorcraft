@@ -99,7 +99,7 @@ pub(in crate::ai_editing) fn style_links(doc: &Document) -> usize {
 /// style ([`Writer::styled_object`]), by id (a mask's art root shown, as [`Writer::mask`] writes
 /// it): paths and compound paths with points and groups, with live effects, linked to a graphic
 /// style or (paths and compound paths) with a paint stack ([`paint_stack`]), a Warp on a fill or
-/// stroke or a brush on a stroke, images with one Warp ([`warped_image`]) or with other effects
+/// stroke, a brush on a stroke or a stroke with dashes aligned to corners ([`dashed_path`]), images with one Warp ([`warped_image`]) or with other effects
 /// ([`live_effects_image`]), symbol instances with live effects or linked to a graphic style, gradient
 /// meshes, blends without type or an opacity mask and envelopes, with such effects or such a link, nothing
 /// baking changes and no fills or strokes of their own, and type with fills, strokes or live effects
@@ -510,13 +510,16 @@ fn pathfinder_changes(n: &Node, members: &[Arc<Node>]) -> bool {
 /// options, or is in an object with them. Area type stays type around an object that is one path in
 /// its drawn look, and around one with an art style only where the style holds solid colors
 /// ([`super::wraps_held`]), so such an object that shows one fill or stroke at most has no
-/// style for its fills' and strokes' own transparency, which its one path holds.
+/// style for its fills' and strokes' own transparency, which its one path holds, and one with a
+/// hidden stroke of dashes aligned to corners has none for that stroke.
 fn candidate(n: &Node, wrapping: bool) -> bool {
     let brushed = brushed(n) && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
     let one_path = || super::visible_items(n).len() <= 1 && n.appearance.items.iter().any(|i| !i.paint().is_none() && super::translucent(i));
     let stack = paint_stack(n) && !(wrapping && one_path());
+    // Area type is outlined around an object that shows such a stroke, with an art style or not.
+    let dashed = dashed_path(n) && (!wrapping || super::visible_items(n).into_iter().any(corner_dashed));
     let effects = !n.appearance.effects.is_empty() || warped_row(n);
-    let styled = effects || n.extras().graphic_style.is_some() || brushed || stack || painted_type(n);
+    let styled = effects || n.extras().graphic_style.is_some() || brushed || stack || dashed || painted_type(n);
     if !styled || n.knockout_shape {
         return false;
     }
@@ -871,9 +874,21 @@ fn graded_stack(n: &Node) -> bool {
     paint_stack(n) && n.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Gradient(_)))
 }
 
+/// Is `n` a path or compound path with a stroke whose dashes are aligned to corners and path ends? Its
+/// art style holds the alignment, and the reader keeps the stroke where it draws as the object's
+/// drawn look ([`Writer::dashed_style`]).
+fn dashed_path(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && crate::import::aligns_dashes(&n.appearance)
+}
+
+/// Is `i` a stroke with dashes aligned to corners and path ends?
+fn corner_dashed(i: &AppearanceItem) -> bool {
+    matches!(i, AppearanceItem::Stroke(s) if s.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed()))
+}
+
 /// Has `n`, one of the [`styled_objects`], an art style only for its fills and strokes
-/// ([`paint_stack`]) and the Warps on them ([`warped_path`]): without live effects on the object, a
-/// graphic style or a brush?
+/// ([`paint_stack`], [`dashed_path`]) and the Warps on them ([`warped_path`]): without live effects on
+/// the object, a graphic style or a brush?
 fn only_stacked(n: &Node) -> bool {
     n.appearance.effects.is_empty() && n.extras().graphic_style.is_none() && !brushed(n)
 }
@@ -1487,13 +1502,14 @@ impl Writer<'_> {
         Some(())
     }
 
-    /// A stroke's basic filter: a color or a pattern, its line style, and its width profile as the
-    /// arrays `BSVariableWidthTValuesArray`, `BSLeftWidthsArray` and `BSRightWidthsArray`; a stroke
+    /// A stroke's basic filter: a color or a pattern, its line style, whether its dashes are aligned to
+    /// corners and path ends (`BSDashAdj`), and its width profile as the arrays
+    /// `BSVariableWidthTValuesArray`, `BSLeftWidthsArray` and `BSRightWidthsArray`; a stroke
     /// with a brush, the brush's filter ([`Self::brush_filter`]). A gradient within the stroke is an
     /// instance on the stroke (`1 Bb`), placed on the outline of `on`. `None` for other paint, a
     /// gradient or a pattern on no object, a shifted profile that cannot be expressed in path
-    /// coordinates, a profile in version 14 data, or a gradient in version 14 or 15 data, which are older
-    /// than them.
+    /// coordinates, a profile or aligned dashes in version 14 data, or a gradient in version 14 or 15
+    /// data, which are older than them.
     fn stroke_filter(&mut self, s: &mut String, st: &StrokeLayer, visible: bool, on: PaintOn<'_>, closed: Option<bool>) -> Option<()> {
         if st.brush.is_some() {
             return self.brush_filter(s, st, visible, closed);
@@ -1505,11 +1521,12 @@ impl Writer<'_> {
         };
         let graded = matches!(st.paint, Paint::Gradient(_)) && st.path_gradient().is_none();
         let patterned = matches!(st.paint, Paint::Pattern { .. }) && on.is_some();
+        let aligned = st.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed());
         if !(graded || patterned || matches!(st.paint, Paint::Solid { .. }))
             || st.overprint
-            || !ai_ops::dash_fits(st)
+            || st.dash.as_ref().is_some_and(|d| d.is_dashed() && ai_ops::written_dashes(d).is_none())
             || (graded && !self.version.holds(16))
-            || (st.profile.is_some() && !self.version.holds(15))
+            || ((st.profile.is_some() || aligned) && !self.version.holds(15))
         {
             return None;
         }
@@ -1526,7 +1543,11 @@ impl Writer<'_> {
             (self.color_ops(&st.paint, true), String::new())
         };
         basic(s, "Stroke Style Filter", false, visible);
-        s.push_str("2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n/StrokeStyle : 0 R\n");
+        s.push_str("2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n");
+        if aligned {
+            s.push_str("/Dictionary : /NotRecorded ,\n1 /Bool (BSDashAdj) ,\n; (kAIBeautifulStrokesParamsDictKey) ,\n");
+        }
+        s.push_str("/StrokeStyle : 0 R\n");
         s.push_str(&ops);
         s.push_str("0 1 0 0 0 Xy\n");
         ai_ops::line_style(s, st);
@@ -2097,7 +2118,8 @@ impl Writer<'_> {
         }
         let brushed = brushed(orig);
         let warped = warped_path(orig);
-        let styled = !orig.appearance.effects.is_empty() || brushed || paint_stack(orig) || painted_type(orig) || warped;
+        let own = paint_stack(orig) || dashed_path(orig) || painted_type(orig);
+        let styled = !orig.appearance.effects.is_empty() || brushed || own || warped;
         // Type takes any style the reader reads ([`object_reads`]).
         let held =
             matches!(orig.kind, NodeKind::Text(_)) || own_style_holds(&orig.appearance) || warped_image(orig) || live_effects_image(orig) || warped;
@@ -2352,11 +2374,12 @@ impl Writer<'_> {
 
     /// Does the reader give type `n` an art style of its appearance, as far as its fills, strokes and
     /// effects go: without a Warp, on the object or on a fill or stroke that paints, drawn with another
-    /// map than the one the reader gives every Warp, dashes aligned to corners and path ends (such type
-    /// may come in as its drawn look), or a brush on a stroke that paints, unless it is one written live
+    /// map than the one the reader gives every Warp or beside dashes aligned to corners and path ends, or
+    /// a brush on a stroke that paints, unless it is one written live
     /// ([`Self::live_brush`]), and an Art brush only where the reader compares it with the look
     /// ([`crate::import::art_strokes`], [`Self::art_reads`])? Not type in perspective: its text object
-    /// is flat. [`Self::warp_reads`] says whether type under a Warp stays type.
+    /// is flat. [`Self::warp_reads`] says whether type under a Warp stays type, and
+    /// [`Self::dashes_read`] whether type with dashes aligned to corners does.
     fn type_style_reads(&mut self, n: &Node) -> bool {
         let ap = &n.appearance;
         let other_map = |e: &Effect| e.id.starts_with("warp.") && vectorcraft_effects::map_version(&e.params) != vectorcraft_effects::WARP_NET;
@@ -2368,11 +2391,10 @@ impl Writer<'_> {
             self.brush_set();
         }
         let live = |name: &str| self.live_brush(name).is_some();
-        crate::import::art_strokes(ap, |name| self.art_brush(name)).is_some()
+        !(crate::import::aligns_dashes(ap) && crate::import::warps(ap))
+            && crate::import::art_strokes(ap, |name| self.art_brush(name)).is_some()
             && ap.items.iter().all(|i| match i {
-                AppearanceItem::Stroke(s) if !s.paint.is_none() => {
-                    s.brush.as_deref().is_none_or(live) && !s.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed())
-                }
+                AppearanceItem::Stroke(s) if !s.paint.is_none() => s.brush.as_deref().is_none_or(live),
                 _ => true,
             })
     }
@@ -2689,6 +2711,81 @@ impl Writer<'_> {
         }
     }
 
+    /// Does the reader keep type `orig`, written as `t` in no thread, whose strokes have dashes aligned
+    /// to corners and path ends: does it draw as `n`, the type as baking left it, or its outlines? The
+    /// reader makes that comparison once everything is read and the type is laid out, for as many objects
+    /// as [`crate::import::MAX_DASH_CHECKS`] less the paths it compared before ([`Self::dashed_style`]),
+    /// and leaves the drawn look where it fails or none is left. One count for both, taken for each
+    /// object written with such a stroke in its style, leaves a check for every one of them, whatever
+    /// their order. Type without room for its look's group and itself isn't compared:
+    /// [`Self::styled_object`] leaves it out.
+    fn dashes_read(&mut self, n: &Node, orig: &Node, t: &TextObject) -> bool {
+        if !self.may_compare_dashes(orig) {
+            return false;
+        }
+        if !self.has_room(1 + texts::stub_objects(t)) {
+            return true;
+        }
+        let mut live = Node { kind: NodeKind::Text(Box::new(self.texts.spaced_as_read(t, self.canvas))), ..orig.clone() };
+        lines_as_written(&mut live);
+        let look = || match n.kind {
+            NodeKind::Text(_) => vectorcraft_effects::outline_text(n).map(|n| strokes_as_written(&n)),
+            _ => Some(strokes_as_written(n)),
+        };
+        let Some(alike) = crate::import::dashed_type_opens_live(self.doc, &live, look) else { return false };
+        self.dash_compares_left -= 1;
+        alike
+    }
+
+    /// May `orig`, an object with a stroke of dashes aligned to corners, be drawn to compare it with its
+    /// look? Not in version 14 data, which is older than the setting ([`Self::stroke_filter`]), past the
+    /// reader's checks or the comparisons of a save, or with a brushed stroke: the look holds the
+    /// brush's art, and the reader compares the object without the document's brushes.
+    fn may_compare_dashes(&self, orig: &Node) -> bool {
+        let brushed = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.visible && s.brush.is_some() && !s.paint.is_none());
+        self.version.holds(15) && self.dash_checks_left > 0 && self.dash_compares_left > 0 && !orig.appearance.items.iter().any(brushed)
+    }
+
+    /// [`Self::object_style`] for `orig`, a path or compound path with a stroke whose dashes are
+    /// aligned to corners and path ends, when the reader keeps the object with that style: it draws as
+    /// its drawn look, by the comparison the reader makes ([`crate::import::dashed_path_opens_live`]).
+    /// The look leaves out shadows, glows and feathers, so an object with one never does, and the
+    /// reader takes Zig Zag and Pucker & Bloat only where the look has the path's own outline. One
+    /// whose Transform's copies don't fit ([`Self::copies_after`]) isn't compared, and one that fails
+    /// has taken its share of [`Self::copy_draws`]. An object that isn't written so leaves nothing of
+    /// its style behind.
+    fn dashed_style(&mut self, n: &Node, orig: &Node) -> Option<String> {
+        let effects = || orig.appearance.effects.iter().chain(orig.appearance.items.iter().flat_map(AppearanceItem::effects));
+        let outlined = |e: &Effect| e.id == "distort.zigZag" || (e.id == "distort.puckerBloat" && e.params["amount"].as_f64() != Some(0.0));
+        let unread = |e: &Effect| outlined(e) || (e.visible && !vectorcraft_effects::is_geometry(&e.id));
+        if !dashed_path(orig) || !self.may_compare_dashes(orig) || effects().any(unread) {
+            return None;
+        }
+        let live = self.path_as_written(orig);
+        let mut draws = self.copy_draws;
+        if crate::import::transform_copies(&orig.appearance) > 0 {
+            self.copies_left.after_written(&live)?;
+            draws = draws.after_written(&live)?;
+        }
+        let mark = self.definitions_mark();
+        let name = self.object_style(n, orig)?;
+        self.dash_compares_left -= 1;
+        if crate::import::dashed_path_opens_live(self.doc, &live, strokes_as_written(n)) {
+            return Some(name);
+        }
+        self.copy_draws = draws;
+        self.definitions_rollback(mark);
+        None
+    }
+
+    /// Path or compound path `orig` with its points and the lengths of its strokes as the file holds them.
+    fn path_as_written(&self, orig: &Node) -> Node {
+        let mut live = orig.clone();
+        lines_as_written(&mut live);
+        outline_as_written(&mut live, self.to_art);
+        live
+    }
+
     /// [`Self::check_left`] for `orig`, a [`shaped_image`] of image object `shown`: one of the
     /// reader's checks is left for it, and the data has room for the objects and the images of its
     /// drawn look `n` ([`look_size`]), one for each copy a Transform makes, and for the image itself.
@@ -2731,19 +2828,29 @@ impl Writer<'_> {
         if matches!(orig.kind, NodeKind::Image(_)) || crate::import::transform_copies(&orig.appearance) == 0 {
             return Some(self.copies_left);
         }
-        let left = self.copies_left.after_written(orig)?;
-        self.copy_draws = self.copy_draws.after_written(orig)?;
-        crate::import::last_copy_shows(orig, self.doc).then_some(left)
+        // The number of aligned dashes depends on the lengths written, and the reader compares an
+        // object with such dashes without its opacity mask too.
+        let mut drawn = Cow::Borrowed(orig);
+        if crate::import::aligns_dashes(&orig.appearance) {
+            drawn = Cow::Owned(self.path_as_written(orig));
+            if orig.extras().mask.is_some() {
+                drawn.to_mut().extras_mut().mask = None;
+            }
+        }
+        let left = self.copies_left.after_written(&drawn)?;
+        self.copy_draws = self.copy_draws.after_written(&drawn)?;
+        crate::import::last_copy_shows(&drawn, self.doc).then_some(left)
     }
 
     /// Writes object `n` (as baking left it; `orig` before baking) with an art style, when there is
-    /// one that the reader reads as its appearance ([`Self::object_style`]) with its copies
-    /// ([`Self::copies_after`]). False, writing nothing, when there isn't, or the definitions of the
-    /// symbols in an image's opacity mask leave none of the reader's checks for its Transforms, with a
-    /// warning ([`Self::check_left`]), or the type's look or stub is
-    /// cut short at the object limit ([`Styling::Cut`]); another object cut short so is written here
-    /// as its drawn look, and a frame of a thread is left out. The look of a group with Pathfinder
-    /// effects is its [`pieces`]. Type is written with a style on the layers only, outside symbols'
+    /// one that the reader reads as its appearance ([`Self::object_style`], [`Self::dashed_style`])
+    /// with its copies ([`Self::copies_after`]). False, writing nothing, when there isn't, or the
+    /// definitions of the symbols in an image's opacity mask leave none of the reader's checks for its
+    /// Transforms, with a warning ([`Self::check_left`]), or those of an object with dashes aligned to
+    /// corners leave none for its dashes, or the type's look or stub is cut short at the object limit
+    /// ([`Styling::Cut`]); another object cut short so is written here as its drawn look,
+    /// and a frame of a thread is left out. The look of a group with Pathfinder effects is its
+    /// [`pieces`]. Type is written with a style on the layers only, outside symbols'
     /// art, opacity masks and the art of a graph written as a graph, and only when the text document
     /// holds its story ([`Self::styled_type`]), which is taken out again, with the room its paints took,
     /// when it isn't written with a style, or that of its thread ([`Self::styled_frame`]). A style is
@@ -2771,7 +2878,8 @@ impl Writer<'_> {
             // As for the objects above.
             self.define_mask_symbols(orig);
             let (before, definitions) = (self.texts.written(), self.typed_definitions);
-            let typed = self.styled_type(orig.id, t);
+            let aligned = crate::import::aligns_dashes(&orig.appearance);
+            let typed = if aligned && !self.may_compare_dashes(orig) { None } else { self.styled_type(orig.id, t) };
             // Patterns are defined, and the art of Art brushes written, for the style only with room for
             // the objects it is written on beside them, which [`Self::styled_object`] counts.
             let defines = orig.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Pattern { .. })) || !self.art_brushes(orig).is_empty();
@@ -2791,8 +2899,16 @@ impl Writer<'_> {
             // Its check is taken before images with a Warp in its opacity mask take theirs.
             let check = usize::from(name.is_some() && crate::import::warps(&orig.appearance));
             self.checks_left = self.checks_left.saturating_sub(check);
+            // Dashes are compared once there is a style to write them with: a save makes only so many
+            // comparisons.
             let styling = match (&name, &typed) {
-                (Some(name), Some(typed)) => Some(self.styled_object(n, orig, name, Some(typed), self.copies_left, None)),
+                (Some(name), Some(typed)) if !aligned || self.dashes_read(n, orig, &typed.text) => {
+                    // Taken first: the type's opacity mask, written with it, may hold paths that take more.
+                    self.dash_checks_left -= usize::from(aligned);
+                    let styling = self.styled_object(n, orig, name, Some(typed), self.copies_left, None);
+                    self.dash_checks_left += usize::from(aligned && styling != Styling::Written);
+                    Some(styling)
+                }
                 _ => None,
             };
             if styling == Some(Styling::Written) {
@@ -2805,12 +2921,12 @@ impl Writer<'_> {
             } else {
                 self.checks_left += check;
                 // The stories of the type in its patterns' tiles go before its own.
-                if styling.is_some() {
+                if name.is_some() {
                     self.type_style_taken_back(patterns, defined, mark, &told);
                 }
                 self.texts_back(before, definitions);
             }
-            if styling == Some(Styling::Cut) {
+            if matches!(styling, None | Some(Styling::Cut)) {
                 name = None;
             }
         }
@@ -2833,8 +2949,10 @@ impl Writer<'_> {
         let charges = mark.charges;
         let instance = matches!(orig.kind, NodeKind::SymbolInstance { .. });
         let around = self.around_look(n, orig);
+        let aligned = crate::import::aligns_dashes(&orig.appearance);
         let name = match &orig.kind {
             _ if !reads => None,
+            _ if aligned => self.dashed_style(n, orig),
             NodeKind::SymbolInstance { symbol, xf } => {
                 let copied = std::mem::replace(&mut self.copied, around);
                 let name = self.styled_instance(n, orig, symbol, *xf);
@@ -2857,7 +2975,9 @@ impl Writer<'_> {
         let alone = instance || (matches!(orig.kind, NodeKind::Group { .. }) && self.definition_objects != defined);
         // An image with Transforms or a path with a Warp, checked before them, needs one that they left.
         let unchecked = self.checks_left == 0 && (shaped_image(orig) || compared_path(orig));
-        let Some(copies_left) = self.copies_after(orig).filter(|_| !unchecked) else {
+        // So does an object with dashes aligned to corners.
+        let undashed = aligned && self.dash_checks_left == 0;
+        let Some(copies_left) = self.copies_after(orig).filter(|_| !unchecked && !undashed) else {
             self.style_taken_back(mark, &told);
             self.instance_texts_unused(charges);
             if instance {
@@ -2876,10 +2996,13 @@ impl Writer<'_> {
         let check = usize::from(compared_path(orig));
         self.checks_left = self.checks_left.saturating_sub(check);
         let shares = self.warped_type.as_mut().filter(|_| check > 0).map(crate::import::WarpedTypeSave::path_written);
+        // Taken first too: the object's opacity mask, written with it, may hold objects that take more.
+        self.dash_checks_left -= usize::from(aligned);
         let start = self.charges();
         let mut styling = self.styled_object(n, orig, &name, None, copies_left, None);
         if styling != Styling::Written {
             self.checks_left += check;
+            self.dash_checks_left += usize::from(aligned);
             if let (Some(save), Some(shares)) = (self.warped_type.as_mut(), shares) {
                 save.path_taken_back(shares);
             }
@@ -3259,12 +3382,17 @@ impl Writer<'_> {
         let doc = self.doc;
         // On the layers (objects of opacity masks' art are in `styled` too), outside graphs.
         let on_layers = |id: NodeId| doc.ancestry(id).is_some_and(|ids| !ids.iter().filter_map(|a| doc.node(*a)).any(|a| a.extras().graph.is_some()));
-        // The frames that may have a style, as they are before baking.
+        // The frames that may have a style, as they are before baking. The reader keeps the drawn look of
+        // one with dashes aligned to corners, as the frames share one story.
         let frames: Vec<Arc<Node>> = thread.iter().filter_map(|id| self.styled.get(id).cloned()).collect();
         // The art of their brushes stays written whatever the thread is written as, as the Brushes
         // panel holds it: it isn't taken back with the definitions below.
-        let own: HashMap<NodeId, Arc<Node>> =
-            frames.into_iter().filter(|n| on_layers(n.id) && self.type_style_reads(n) && self.brush_art_held(n)).map(|n| (n.id, n)).collect();
+        let mut own: HashMap<NodeId, Arc<Node>> = HashMap::new();
+        for n in frames {
+            if on_layers(n.id) && !crate::import::aligns_dashes(&n.appearance) && self.type_style_reads(&n) && self.brush_art_held(&n) {
+                own.insert(n.id, n);
+            }
+        }
         let member = |id: &NodeId| own.get(id).map(|n| &**n).or_else(|| doc.node(*id));
         let typed: Vec<(&Node, &TextObject)> = thread.iter().filter_map(member).filter_map(|n| Some((n, type_of(n)?))).collect();
         let texts: Vec<&TextObject> = typed.iter().map(|(_, t)| *t).collect();
@@ -4065,6 +4193,77 @@ fn drawn_outline(n: &Node, orig: &Node) -> Option<BezPath> {
     object_outline(n).or_else(|| object_outline(orig))
 }
 
+/// Drawn art `n` with the strokes that a plain line can't draw as the filled outlines a drawn look
+/// has them as ([`Writer::item`]), each fill and stroke of such a path an object of its own.
+/// Brushed strokes stay strokes.
+fn strokes_as_written(n: &Node) -> Node {
+    let outlined = |i: &AppearanceItem| {
+        matches!(i, AppearanceItem::Stroke(s) if s.visible && s.brush.is_none() && !s.paint.is_none()
+            && s.width > 0.0 && s.width.is_finite() && !ai_ops::plain_stroke(s))
+    };
+    let mut out = n.clone();
+    let path = match &n.kind {
+        NodeKind::Path { path, .. } => path.clone(),
+        NodeKind::Compound { .. } => compound_path(n),
+        _ => {
+            for c in out.children_mut().into_iter().flatten() {
+                *c = Arc::new(strokes_as_written(c));
+            }
+            return out;
+        }
+    };
+    if !n.appearance.items.iter().any(outlined) {
+        return out;
+    }
+    let rule = object_rule(n);
+    let mut appearance = (*n.appearance).clone();
+    // An outline's box isn't its path's.
+    appearance.pin_gradients(path.to_bezpath().bounding_box());
+    let objects = appearance.items.into_iter().map(|item| {
+        let (path, rule, item) = match item {
+            AppearanceItem::Stroke(s) if outlined(&AppearanceItem::Stroke(s.clone())) => {
+                let outline = vectorcraft_effects::stroke::outline_region(&path, rule, &s);
+                let fill = FillLayer { opacity: s.opacity, blend: s.blend, overprint: s.overprint, ..FillLayer::new(s.paint) };
+                (outline, FillRule::NonZero, AppearanceItem::Fill(fill))
+            }
+            item => (path.clone(), rule, item),
+        };
+        let kind = NodeKind::Path { path, rule, live: None, clipping: false, guide: false };
+        let mut object = Node::new(n.id, kind);
+        object.appearance = Appearance { items: vec![item], ..Appearance::default() }.into();
+        Arc::new(object)
+    });
+    out.kind = NodeKind::Group { children: objects.collect(), clip: false };
+    out.appearance = Appearance { effects: appearance.effects, ..Appearance::default() }.into();
+    out
+}
+
+/// Give the strokes of `n` the widths, miter limits and dashes the data holds for them, to four
+/// decimals ([`ai_ops::line_style`]).
+fn lines_as_written(n: &mut Node) {
+    let held = |v: &mut f64| *v = (*v * 1e4).round() / 1e4;
+    for item in &mut n.appearance.items {
+        let AppearanceItem::Stroke(s) = item else { continue };
+        held(&mut s.width);
+        held(&mut s.miter_limit);
+        if let Some(d) = &mut s.dash {
+            d.pattern.iter_mut().for_each(held);
+            held(&mut d.offset);
+        }
+    }
+}
+
+/// Move the points of path or compound path `n` to where the data holds them, `to_art` taking them to
+/// art space ([`texts::points_as_written`]).
+fn outline_as_written(n: &mut Node, to_art: Affine) {
+    if let NodeKind::Path { path, .. } = &mut n.kind {
+        texts::points_as_written(path, to_art);
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        outline_as_written(Arc::make_mut(c), to_art);
+    }
+}
+
 /// The fill rule of a path or compound path (a group's is the default).
 fn object_rule(n: &Node) -> FillRule {
     match &n.kind {
@@ -4150,7 +4349,9 @@ fn in_document_colors<'a>(doc: &Document, ap: &'a Appearance) -> Cow<'a, Appeara
 /// any object?
 /// The reader takes an image's Warp and Transforms where it draws with them as its drawn look. A path
 /// or compound path keeps its own fill rule, which the reader takes from the object and not from the
-/// style. [`Writer::brushed_style_reads`] checks a brushed stroke's own brush settings. Type takes the
+/// style. [`Writer::brushed_style_reads`] checks a brushed stroke's own brush settings. Whether the
+/// reader keeps a stroke with dashes aligned to corners, which it takes only where the object draws as
+/// its drawn look, is [`Writer::dashed_style`]'s and [`Writer::dashes_read`]'s. Type takes the
 /// styles of [`type_reads`]. A Free Distort that would draw another outline once reopened
 /// ([`distorts_apart`]) is read as it is on type only, which stays type with a warning
 /// ([`Writer::with_style`]). `parsed` holds the texts already parsed, and `patterns` the patterns that
@@ -4373,9 +4574,9 @@ pub(in crate::ai_editing) fn same_appearance(a: &Appearance, b: &Appearance) -> 
         for i in &mut ap.items {
             if let AppearanceItem::Stroke(st) = i
                 && let Some(d) = st.dash.as_mut().filter(|d| d.is_dashed())
-                && let Some(pattern) = ai_ops::dash_pattern(&d.pattern)
+                && let Some(pattern) = ai_ops::written_dashes(d).map(<[f64]>::to_vec)
             {
-                d.pattern = pattern.to_vec();
+                d.pattern = pattern;
             }
         }
         for e in ap.effects.iter_mut().chain(ap.items.iter_mut().flat_map(|i| i.effects_mut().iter_mut())) {
@@ -4485,6 +4686,55 @@ mod tests {
     /// `text` parsed on its own, as the reader parses it.
     fn fresh(text: &str) -> String {
         format!("{:?}", crate::import::parse_art_style(known_style("x", text).as_bytes(), "x", 72.0))
+    }
+
+    /// Type is compared with its strokes as the file holds them: their widths, miter limits and dashes to
+    /// four decimals.
+    #[test]
+    fn strokes_are_compared_with_the_lengths_written() {
+        use vectorcraft_color::Color;
+        use vectorcraft_doc::Dash;
+        let dash = |pattern: [f64; 2], offset| Some(Dash { pattern: pattern.to_vec(), offset, align_corners: true });
+        let line = |width, miter_limit, dash| {
+            AppearanceItem::Stroke(StrokeLayer { miter_limit, dash, ..StrokeLayer::new(Paint::solid(Color::BLACK), width) })
+        };
+        let with = |item| Node::path(NodeId(5), craft_geom::PathData::default(), Appearance { items: vec![item], ..Appearance::default() });
+        let mut n = with(line(1.500_04, 3.999_96, dash([3.000_04, 2.333_36], 0.000_06)));
+        lines_as_written(&mut n);
+        assert_eq!(n.appearance, with(line(1.5, 4.0, dash([3.0, 2.333_4], 0.000_1))).appearance);
+    }
+
+    /// A look is compared as it is written: a stroke with dashes aligned to corners as a filled outline
+    /// with the stroke's opacity, over the path's fill and under its plain stroke, in a group with the
+    /// path's own opacity. A path with a plain stroke alone stays as it is.
+    #[test]
+    fn a_look_is_compared_with_its_strokes_outlined() {
+        use vectorcraft_color::Color;
+        use vectorcraft_doc::Dash;
+        let path = craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 40.0));
+        let dash = Some(Dash { pattern: vec![6.0, 4.0], offset: 0.0, align_corners: true });
+        let aligned = StrokeLayer { dash, opacity: 0.5, ..StrokeLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 2.0) };
+        let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)));
+        let line = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 1.0));
+        let look = |items: Vec<AppearanceItem>| {
+            let mut n = Node::path(NodeId(5), path.clone(), Appearance { items, ..Appearance::default() });
+            n.opacity = 0.75;
+            Node::group(NodeId(4), vec![Arc::new(n)])
+        };
+        let drawn = strokes_as_written(&look(vec![fill.clone(), AppearanceItem::Stroke(aligned.clone()), line.clone()]));
+        let [group] = drawn.children().unwrap().as_slice() else { panic!("{drawn:?}") };
+        assert_eq!(group.opacity, 0.75);
+        let [under, outline, over] = group.children().unwrap().as_slice() else { panic!("{group:?}") };
+        assert_eq!((&under.appearance.items, under.path_data()), (&vec![fill], Some(&path)));
+        assert_eq!((&over.appearance.items, over.path_data()), (&vec![line.clone()], Some(&path)));
+        let region = vectorcraft_effects::stroke::outline_region(&path, FillRule::NonZero, &aligned);
+        assert!(!region.is_empty());
+        assert_eq!(outline.path_data(), Some(&region));
+        let [AppearanceItem::Fill(f)] = outline.appearance.items.as_slice() else { panic!("{outline:?}") };
+        assert_eq!((&f.paint, f.opacity), (&aligned.paint, 0.5));
+
+        let plain = strokes_as_written(&look(vec![line]));
+        assert!(matches!(plain.children().unwrap()[0].kind, NodeKind::Path { .. }), "{plain:?}");
     }
 
     /// A save that checks more distinct style texts than [`Parsed`] keeps, stroke styles and texts

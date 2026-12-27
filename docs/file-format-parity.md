@@ -446,7 +446,10 @@ private editing data. VectorCraft:
   is written without or that a stroke has other settings for, Art brushes that scale their art proportionately, whose
   art doesn't bend along a path, is too thin or too hidden to compare with the drawn look or is more than the reader
   draws, or that are on type with effects, gradients, patterns, dashes, arrowheads, width profiles
-  the brush follows and alignments inside or outside the path on brushed strokes, dashes aligned to corners,
+  the brush follows and alignments inside or outside the path on brushed strokes, dashes aligned to corners (`BSDashAdj`) that are
+  on several strokes, on a hidden stroke alone, on a frame of a thread, too fine to compare with the outlines, of five
+  or more than six lengths, beside a brushed stroke, shadow, glow, feather or Warp, in version 14 data, past 256 objects
+  with such dashes, paths among them, or after 512 of them were compared with their outlines,
   Warps saved without the map version that new Warps have, Warps beside effects the drawn look is written without (shadows, glows, feathers and
   blurs) or beside a Calligraphic brush that varies at random, Warps the reader would open as their drawn look (type drawn unlike it, past the 256 envelopes, images with a Warp or a Transform, paths and
   type objects with a Warp it compares, or past 2,048 comparisons with artboards), gradients on strokes in version 14 and 15 data, and gradients that are freeform or
@@ -484,7 +487,14 @@ private editing data. VectorCraft:
   stack with a gradient fill also needs an outline that the object's effects don't leave empty, and room in the file's
   4,000,000 objects for its drawn look, its outline and its opacity mask. A path or
   compound path with Warps on its fills and strokes, on the object or both, 32 at most, keeps them in an art style too, with
-  solid colors and one gradient fill that no Warp moves, where it draws as its drawn look. Other
+  solid colors and one gradient fill that no Warp moves, where it draws as its drawn look. A path or compound
+  path keeps a stroke of dashes aligned to corners and path ends (`BSDashAdj`), alone or in such a stack, with its
+  variable-width profile, in an art style of the same kind. VectorCraft opens it with that stroke only where it draws
+  as its drawn look, for up to 256 paths and type objects in all in a file; the save makes the same comparison and
+  keeps the same count, and writes the stroke as its filled outline, with a warning, on an object that would not open
+  so: with a brushed stroke, shadow, glow, feather, Zig Zag or Pucker & Bloat beside it, an arrowhead, overprint, a gradient, a pattern or an
+  alignment inside or outside the path on it, a list of five or more than six lengths, in version 14 data, past the
+  256, or after 512 comparisons in one save. Other
   paths, those in symbols and pattern tiles, those in a graph that stays live, those that define a knockout shape,
   clipping paths, those on a large canvas, and an object with one shown fill or stroke that type wraps around are written
   with a path for each fill and stroke that has its opacity and blending mode. The paths of a clipping path's fills and

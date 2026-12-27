@@ -57,11 +57,13 @@ pub use brush::{MAX_BRUSH_CHECKS, PAINTED_VISITS, use_test_drawn_work, use_test_
 #[cfg(any(test, feature = "work-count"))]
 pub use brushed_type::BRUSH_CHECKS_MADE;
 pub use brushed_type::{MAX_BRUSHED_ART, MAX_BRUSHED_TYPE, MAX_FLOWED_TEXT, art_strokes, draws_as_look, flow_left, shows_nothing};
-#[cfg(test)]
-pub(crate) use envelope::DASH_CHECKS_MADE;
+#[cfg(any(test, feature = "work-count"))]
+pub use envelope::DASH_CHECKS_MADE;
 pub use envelope::DRAWN as ENVELOPE_DRAWN;
 #[cfg(any(test, feature = "work-count"))]
 pub use envelope::MAX_COPY_CHECKS;
+pub use envelope::MAX_DASH_CHECKS;
+pub(crate) use envelope::MAX_MOVE_CHECKS;
 pub use envelope::TYPE_DRAWN as ENVELOPE_TYPE_DRAWN;
 pub(crate) use envelope::{
     ClipBoxes, MASKED_LOOKS_DRAWN, SymbolArt, TypedSettled, WARPED_TYPE_KEPT, WarpedType, shown_bounds, undrawn, without_clear_art,
@@ -71,7 +73,7 @@ pub use envelope::{
     last_copy_shows, outline as envelope_outline, replaceable, upright as envelope_upright, warps,
 };
 pub(crate) use envelope::{MAX_ANY as ENVELOPE_MAX_ANY, MAX_SOLID as ENVELOPE_MAX_SOLID};
-pub(crate) use envelope::{MAX_DASH_CHECKS, MAX_MOVE_CHECKS};
+pub use envelope::{aligns_dashes, dashed_path_opens_live, dashed_type_opens_live};
 #[cfg(test)]
 pub(crate) use frames::TEXT_FRAME_SCANS;
 pub(crate) use frames::text_frames;

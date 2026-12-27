@@ -10,9 +10,9 @@
 
 use vectorcraft_doc::StrokeAlign;
 
-use super::ops::{aligns_dashes, look_alike, path_rule, take_checks, varied_stroke};
+use super::ops::{look_alike, path_rule, take_checks, varied_stroke};
 use super::{Appearance, AppearanceItem, Arc, BlendMode, Node, NodeId, NodeKind, Paint, Reader, Rect, StrokeLayer};
-use crate::import::ai::envelope::{Shared, Spent, take_place};
+use crate::import::ai::envelope::{Shared, Spent, aligns_dashes, take_place};
 use crate::import::ai::transform_copies;
 
 /// The drawn look of a part of a compound path on the layers, kept until that compound path ends.

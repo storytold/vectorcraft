@@ -14,7 +14,7 @@ use super::{
     HashMap, HashSet, Instance, Knockout, LayerColor, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, Reader, Rect, ShownNames, StrokeLayer, V,
     obj, paint,
 };
-use crate::import::ai::envelope::{WeighedStroke, show_members};
+use crate::import::ai::envelope::{WeighedStroke, aligns_dashes, show_members};
 use craft_geom::{PathData, Vec2};
 use vectorcraft_doc::{ArrowAlign, Arrowhead, Effect};
 
@@ -2674,13 +2674,14 @@ fn image_shapes(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool 
 /// draw as `look`, its drawn look, compared over all that it draws, effects included
 /// ([`crate::import::ai::envelope::warped_alike`], or for copies
 /// [`crate::import::ai::envelope::copied_alike`], which compares with no page), on `layer`, a layer
-/// id no other node has? Both are drawn shown, opaque and in the Normal mode; a hidden look and its
-/// object are drawn with what they hold shown as it is once they are ([`show_look_members`], after
-/// [`hide_copies`] for the look, by `own` and `joined`). With `varied`, the differences are weighed
-/// against the pixels where it shows: the stroke with a centered width array, the looks put back in
-/// the group, or the group's fills and strokes. Unless the look is on `%_` lines itself (`hidden`),
-/// the copies in it that are on `%_` lines (`hidden_ids`) are left out, but not the text slots of
-/// `kept_type` ([`strip`]).
+/// id no other node has? Both are drawn shown, opaque and in the Normal mode; an object with aligned
+/// dashes that differs from a look with no opacity mask in it is compared once more without its
+/// own mask, which a save writes on the object alone. A hidden look and its object are drawn with what
+/// they hold shown as it is once they are ([`show_look_members`], after [`hide_copies`] for the look,
+/// by `own` and `joined`). With `varied`, the differences are weighed against the pixels where it
+/// shows: the stroke with a centered width array, the looks put back in the group, or the group's fills
+/// and strokes. Unless the look is on `%_` lines itself (`hidden`), the copies in it that are on `%_`
+/// lines (`hidden_ids`) are left out, but not the text slots of `kept_type` ([`strip`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn look_alike(
     object: &Node,
@@ -2695,11 +2696,27 @@ pub(super) fn look_alike(
     pages: &[Rect],
     spent: &mut crate::import::ai::envelope::Spent,
 ) -> bool {
-    let (live, plain) = to_compare(object, appearance, look, ids, states, hidden);
-    match crate::import::ai::transform_copies(appearance) {
-        0 => crate::import::ai::envelope::warped_alike(&live, &plain, varied, layer, shared, pages, spent),
-        copies => crate::import::ai::envelope::copied_alike(&live, &plain, copies, varied, layer, shared),
+    let (mut live, plain) = to_compare(object, appearance, look, ids, states, hidden);
+    let mut alike = |live: &Node, varied: Option<&WeighedStroke>| match crate::import::ai::transform_copies(appearance) {
+        0 => crate::import::ai::envelope::warped_alike(live, &plain, varied, layer, shared, pages, spent),
+        copies => crate::import::ai::envelope::copied_alike(live, &plain, copies, varied, layer, shared),
+    };
+    if alike(&live, varied) {
+        return true;
     }
+    // A save writes the opacity mask of an object with aligned dashes on the object alone.
+    if !crate::import::ai::aligns_dashes(appearance) || live.extras().mask.is_none() || holds_mask(&plain) {
+        return false;
+    }
+    live.extras_mut().mask = None;
+    // The pixels where a stroke with a width array shows are those without the mask too.
+    let weighed = varied.and_then(|_| varied_stroke(&live, appearance));
+    weighed.is_some() == varied.is_some() && alike(&live, weighed.as_ref())
+}
+
+/// Does `n`, or an object in it, have an opacity mask?
+fn holds_mask(n: &Node) -> bool {
+    n.extras().mask.is_some() || n.children().into_iter().flatten().any(|c| holds_mask(c))
 }
 
 /// `object` with `appearance`, and its drawn look `look`, as [`look_alike`] compares them.
@@ -2748,7 +2765,7 @@ pub(super) fn take_checks(
     }
     if stroked {
         *dash_checks -= 1;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "work-count"))]
         crate::import::ai::DASH_CHECKS_MADE.set(crate::import::ai::DASH_CHECKS_MADE.get() + 1);
     }
     true
@@ -2980,11 +2997,6 @@ fn comparable(n: &Node, all: bool, copies: &HashSet<NodeId>, masked: bool, depth
         && !(masked && slot)
         && mask.is_none_or(|m| comparable(&m.art, all, copies, true, depth + 1))
         && n.children().into_iter().flatten().all(|c| comparable(c, all, copies, masked, depth + 1))
-}
-
-/// Does `appearance` stroke with dashes aligned to corners and path ends?
-pub(super) fn aligns_dashes(appearance: &Appearance) -> bool {
-    appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed())))
 }
 
 /// Does an object's drawn look `look` draw something, a hidden one once it is shown, as
