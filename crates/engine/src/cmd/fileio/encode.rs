@@ -1781,11 +1781,33 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) ->
     if let Some(plugin) = vectorcraft_plugins::export::by_format(f.id) {
         return plugin_file(doc, &plugin, f, p);
     }
+    with_drawing_notes(doc, f, || encode_files(doc, f, p, base))
+}
+
+/// Does an export in `f` write a native file, which [`encode_native_to`] writes as it is encoded?
+pub(super) fn writes_native(f: &Format) -> bool {
+    matches!(f.id, "vectorcraft" | "template")
+}
+
+/// [`encode_all`] of `doc` in the native format `f` ([`writes_native`]), with the file written to
+/// `w` as it is made (give it a buffered writer) → the notes, without the file.
+pub(super) fn encode_native_to(doc: &Document, f: &Format, p: &Value, w: &mut dyn std::io::Write) -> Result<Encoded> {
+    with_drawing_notes(doc, f, || {
+        // Only raster formats take a `rect`: this refuses one.
+        page_rect(f, p)?;
+        let warnings = super::native::encode_to(C, f, doc, p, w)?;
+        Ok(Encoded { warnings, ..Encoded::default() })
+    })
+}
+
+/// What `encode` makes of `doc` in the format `f`, with the warnings about what drawing it left out
+/// or drew another way.
+fn with_drawing_notes(doc: &Document, f: &Format, encode: impl FnOnce() -> Result<Encoded>) -> Result<Encoded> {
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let left_out = crate::cmd::rasterfx::LeftOut::so_far();
     let uncut_before = uncut_strokes();
-    let (encoded, fallback) = with_lobe_fallback(|| encode_files(doc, f, p, base));
+    let (encoded, fallback) = with_lobe_fallback(encode);
     let mut enc = encoded?;
     // Baking, flattening and drawing stop early when cancelled and leave a truncated result.
     vectorcraft_doc::cancel::check()?;
@@ -1964,13 +1986,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
         return encode_files(&art, f, &q, base);
     }
     let bytes = match f.id {
-        "vectorcraft" => return super::native::encode(C, f, doc, p),
-        // A native file flagged so opening it starts a new untitled document.
-        "template" => {
-            let mut d = doc.clone();
-            d.template = true;
-            return super::native::encode(C, f, &d, p);
-        }
+        "vectorcraft" | "template" => return super::native::encode(C, f, doc, p),
         "txt" => super::text::encode(doc, p)?,
         "svg" | "svgz" => return super::svg::encode(doc, p, f.id == "svgz", base).map_err(|e| bad(C, e)),
         "dxf" | "dwg" => return super::dxf::encode(doc, p, use_artboards, f.id == "dwg"),

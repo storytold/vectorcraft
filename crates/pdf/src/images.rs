@@ -627,14 +627,15 @@ impl<'a> CmykTag<'a> {
 }
 
 /// JPEG `bytes` as they are embedded: without their `ICC_PROFILE` segments with `remove`
-/// ([`vectorcraft_doc::cmyk::jpeg_without_icc`]). `None` when those can't be taken out.
-pub(crate) fn jpeg_data(bytes: &[u8], remove: bool) -> Option<Vec<u8>> {
+/// ([`vectorcraft_doc::cmyk::jpeg_without_icc`]), otherwise `bytes` itself, shared. `None` when the
+/// segments can't be taken out.
+pub(crate) fn jpeg_data(bytes: &Arc<Vec<u8>>, remove: bool) -> Option<Arc<Vec<u8>>> {
     if remove && jpeg_has_icc(bytes) {
         // The shared rewriter only strips header metadata. Use decoded pixels if an ICC
         // segment between scans remains.
-        vectorcraft_doc::cmyk::jpeg_without_icc(bytes).filter(|data| !jpeg_has_icc(data))
+        vectorcraft_doc::cmyk::jpeg_without_icc(bytes).filter(|data| !jpeg_has_icc(data)).map(Arc::new)
     } else {
-        Some(bytes.to_vec())
+        Some(bytes.clone())
     }
 }
 
@@ -1321,7 +1322,7 @@ fn recode_header(bytes: &[u8]) -> Option<RecodeHeader> {
 /// oversized image's profile parses but its transform fails, the fitted source samples are
 /// written without that profile, with a conversion warning.
 pub(crate) fn recode(
-    bytes: &[u8],
+    bytes: &Arc<Vec<u8>>,
     size: (f64, f64),
     c: &CompressionSettings,
     interpolate: bool,

@@ -919,7 +919,7 @@ pub(super) fn embed_or_refusal(
     if !matches!(blob.mime.as_str(), "image/jpeg" | "image/jpg") {
         return crate::images::decoded_image_or_refusal(&blob.bytes, interpolate, sixteen_bit, profiles);
     }
-    let bytes = blob.bytes.as_slice();
+    let bytes = &blob.bytes;
     // The PDF writer keeps a gray or RGB image's ICC profile: unless `profiles` keeps it, or when
     // the profile is malformed, such a JPEG is written without its profile. The color space is read
     // from the header's bytes 16..20 even in a profile cut short, as the PDF writer reads it. With
@@ -944,7 +944,7 @@ pub(super) fn embed_or_refusal(
         };
         Image::from_jpeg_with_icc(data.into(), None, interpolate).ok()
     } else {
-        Image::from_jpeg(bytes.to_vec().into(), interpolate).ok()
+        Image::from_jpeg(bytes.clone().into(), interpolate).ok()
     };
     direct.map_or_else(decode, Ok)
 }
@@ -955,6 +955,21 @@ mod tests {
     use craft_geom::Affine;
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Document, ImageBlob, ImageObject, NodeExtras};
+
+    /// The PDF writer holds the document's own bytes of a JPEG that is written as it is, not a copy.
+    #[test]
+    fn a_jpeg_written_as_it_is_shares_the_documents_bytes() {
+        use super::SourceProfiles;
+        let mut jpeg = vec![];
+        let pixels = image::DynamicImage::ImageRgb8(image::RgbImage::new(8, 8));
+        pixels.write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg).unwrap();
+        let blob = ImageBlob::new("image/jpeg", jpeg);
+        for profiles in [SourceProfiles::Keep, SourceProfiles::Remove] {
+            let image = super::embed(&blob, false, true, profiles).unwrap();
+            assert!(std::sync::Arc::strong_count(&blob.bytes) > 1, "the written image has a copy of the bytes");
+            drop(image);
+        }
+    }
 
     #[test]
     fn an_image_whose_header_declares_far_more_pixels_than_the_app_reads_is_left_out() {

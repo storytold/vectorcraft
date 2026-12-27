@@ -128,7 +128,7 @@ fn export_with_report_inner(
             "PDF 1.5 has no UserUnit, which a page longer than 14,400 pt (200 in) needs to keep its size: the file is written as PDF 1.6".into()
         });
     }
-    let given = opts.native.as_deref().filter(|_| set.preserve_editing);
+    let given = opts.native.as_ref().filter(|_| set.preserve_editing);
     // A native document the reader can't read back isn't embedded (nor its hash written).
     let native = given.filter(|n| crate::editing::fits(n.len()));
     if let Some(large) = given.filter(|_| native.is_none()) {

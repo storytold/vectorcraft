@@ -710,21 +710,81 @@ pub type StreamWrite<'a> = &'a mut dyn FnMut(&str, &mut dyn FnMut(&mut dyn std::
 /// Bytes gathered before a streamed save writes them to the file.
 const STREAM_BUFFER: usize = 256 << 10;
 
+/// Writes the file at `path` through `stream` with what `encode` writes, as it writes it → what
+/// `encode` gives, and the file's size. When `encode` fails, its error comes back and the filler
+/// fails, so `stream` keeps the file as it was. A write that fails while `encode` runs fails the
+/// filler with that error, which `stream` reports. Work canceled ([`crate::cancel`]) before the
+/// filler returns gives [`crate::EngineError::Cancelled`].
+pub(super) fn stream_file<T>(path: &str, stream: StreamWrite, mut encode: impl FnMut(&mut dyn std::io::Write) -> Result<T>) -> Result<(T, u64)> {
+    // The encoder's result, kept apart from the writer's (which `stream` reports).
+    let mut encoded = None;
+    let mut written = 0;
+    let mut fill = |w: &mut dyn std::io::Write| {
+        let mut out = Counted { inner: std::io::BufWriter::with_capacity(STREAM_BUFFER, StopsWhenCancelled(w)), n: 0, failed: None };
+        let made = encode(&mut out);
+        written = out.n;
+        let flushed = match (made, out.failed.take()) {
+            // The encoder's own error only says that it couldn't write.
+            (_, Some(e)) => Err(e),
+            (Ok(made), None) => {
+                encoded = Some(Ok(made));
+                out.inner.flush()
+            }
+            (Err(e), None) => {
+                encoded = Some(Err(e));
+                Err(std::io::Error::other("the file couldn't be encoded"))
+            }
+        };
+        // The last check before the file is replaced: canceled work leaves it as it was.
+        if crate::cancel::is_cancelled() {
+            encoded = Some(Err(crate::EngineError::Cancelled));
+            return Err(std::io::Error::other(crate::cancel::Cancelled));
+        }
+        flushed
+    };
+    let streamed = stream(path, &mut fill);
+    match (encoded, streamed) {
+        (Some(Err(e)), _) | (_, Err(e)) => Err(e),
+        (Some(Ok(made)), Ok(())) => Ok((made, written)),
+        (None, Ok(())) => Err(crate::EngineError::Other(format!("{path}: nothing was written"))),
+    }
+}
+
 /// A writer that counts the bytes written through it.
 struct Counted<W> {
     inner: W,
     n: u64,
+    /// The first error of `inner`, whose caller gets one that reads the same.
+    failed: Option<std::io::Error>,
+}
+
+impl<W> Counted<W> {
+    /// `result`, with its error kept in [`Self::failed`]. An interrupted write is only tried again.
+    fn noted<T>(&mut self, result: std::io::Result<T>) -> std::io::Result<T> {
+        result.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                return e;
+            }
+            let same = std::io::Error::new(e.kind(), e.to_string());
+            if self.failed.is_none() {
+                self.failed = Some(e);
+            }
+            same
+        })
+    }
 }
 
 impl<W: std::io::Write> std::io::Write for Counted<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = self.inner.write(buf)?;
+        let written = self.inner.write(buf);
+        let n = self.noted(written)?;
         self.n += n as u64;
         Ok(n)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
+        let flushed = self.inner.flush();
+        self.noted(flushed)
     }
 }
 
@@ -1612,48 +1672,11 @@ impl SaveJob {
         };
         crate::cancel::check()?;
         let (cmd, f) = (self.plan.mode.command(), self.plan.format);
-        let doc = self.doc.without_edit_modes();
-        let doc = match f.id {
-            // A native file flagged so opening it starts a new untitled document (as
-            // `encode_all` writes it).
-            "template" => {
-                let mut d = doc.into_owned();
-                d.template = true;
-                std::borrow::Cow::Owned(d)
-            }
-            _ => doc,
-        };
-        // The encoder's failure, kept apart from the writer's (which `stream` reports).
-        let mut failed = None;
-        let mut written = 0u64;
-        let mut fallback = false;
-        let mut limited = vec![];
-        let mut fill = |w: &mut dyn std::io::Write| {
-            let mut out = Counted { inner: std::io::BufWriter::with_capacity(STREAM_BUFFER, StopsWhenCancelled(w)), n: 0 };
-            let (r, kept_lobes) = with_lobe_fallback(|| {
-                with_trim_inner_lobes(self.trim_inner_lobes, || super::native::encode_to(cmd, f, &doc, &self.params, &mut out))
-            });
-            fallback = kept_lobes;
-            written = out.n;
-            let r = match r {
-                Ok(warnings) => {
-                    limited = warnings;
-                    out.inner.flush()
-                }
-                Err(e) => {
-                    failed = Some(e);
-                    Err(std::io::Error::other("the file couldn't be encoded"))
-                }
-            };
-            // The last check before the file is replaced: a canceled save leaves it as it was.
-            if crate::cancel::is_cancelled() {
-                failed = Some(crate::EngineError::Cancelled);
-                return Err(std::io::Error::other(crate::cancel::Cancelled));
-            }
-            r
-        };
-        let r = stream(path, &mut fill);
-        r.map_err(|e| failed.take().unwrap_or(e))?;
+        let ((limited, fallback), written) = stream_file(path, stream, |w| {
+            let (limited, kept_lobes) =
+                with_lobe_fallback(|| with_trim_inner_lobes(self.trim_inner_lobes, || super::native::encode_to(cmd, f, &self.doc, &self.params, w)));
+            Ok((limited?, kept_lobes))
+        })?;
         // What the file loses first: the status bar shows only the first warning.
         let lost = fallback.then(|| STROKE_OUTLINE_LOBES.to_owned()).into_iter().chain(limited);
         let warnings: Vec<_> = lost.chain(self.known_warnings()).collect();
