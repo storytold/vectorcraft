@@ -10,7 +10,7 @@ use craft_geom::{FillRule, PathData, Rect, Shape, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{
-    AppearanceItem, CharStyle, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextKind, TextObject, TextRun, VariantLookup,
+    AppearanceItem, CharStyle, Digits, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextKind, TextObject, TextRun, VariantLookup,
 };
 use vectorcraft_text::TextLayout;
 
@@ -27,7 +27,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fonts in Document",
             [],
             None,
-            "{selectionOnly?} (the type in the opacity masks of the objects in scope and in the art of the symbols and patterns in scope included: all of the document's, a pattern swatch that nothing paints and the art of graph designs included, or those the selected objects show through their instances and paints; disabled masks too) → [{family, style, runs, objects, missing, status: exact|substitute|missing, resolved: {family, style}, missingGlyphs, version?: the installed version the type names (when it names one)}] sorted by name. A font is found by any of its names (ヒラギノ角ゴシック = Hiragino Sans) among the loaded and installed fonts; substitute: the family is there but not the style (resolved names the stand-in); missing: the family is unknown (the fallback family stands in); missingGlyphs: how many of the different characters its text is drawn in (capitals in All Caps and for the lowercase letters of Small Caps) the resolved font lacks (drawn by a fallback font). For a composite font, status is the worst among the parts its characters are drawn in, and missingGlyphs counts the characters their part's font lacks",
+            "{selectionOnly?} (the type in the opacity masks of the objects in scope and in the art of the symbols and patterns in scope included: all of the document's, a pattern swatch that nothing paints and the art of graph designs included, or those the selected objects show through their instances and paints; disabled masks too) → [{family, style, runs, objects, missing, status: exact|substitute|missing, resolved: {family, style}, missingGlyphs, version?: the installed version the type names (when it names one)}] sorted by name. A font is found by any of its names (ヒラギノ角ゴシック = Hiragino Sans) among the loaded and installed fonts; substitute: the family is there but not the style (resolved names the stand-in); missing: the family is unknown (the fallback family stands in); missingGlyphs: how many of the different characters its text is drawn in (capitals in All Caps and for the lowercase letters of Small Caps) the resolved font lacks (drawn by a fallback font). For a composite font, status is the worst among the parts its characters are drawn in, and missingGlyphs counts the characters their part's font lacks. A letter and its marks in one run are left out when the font draws them with composed letters",
             has_doc,
             fonts
         ),
@@ -2655,11 +2655,11 @@ fn font_inventory(s: &Session, selected: Option<&[NodeId]>) -> Result<Value> {
     let masked: Vec<(NodeId, bool)> = masked.into_iter().map(|id| (id, true)).collect();
     texts.extend(mask_texts(d, &masked).into_iter().map(|(_, t, _)| t));
     texts.extend(resource_texts(d, resources.as_ref()).into_iter().map(|(_, t, _)| t));
-    // Each font's runs, objects, the text of its runs, and the characters they are drawn in (in the
-    // numeral system, All Caps and Small Caps) by the font that draws them: the font itself, or a
-    // composite font's parts.
+    // Each font's runs, objects, the text of its runs, and the grapheme clusters they are drawn in
+    // (in the numeral system, All Caps and Small Caps) by the font that draws them: the font itself,
+    // or a composite font's parts. A cluster across runs has a part in each, marked as not whole.
     let font_of = |st: &CharStyle| (st.font_family.clone(), st.font_style.clone(), st.font_version.clone());
-    type Drawn = BTreeMap<(UsedFont, Option<u32>), BTreeSet<char>>;
+    type Drawn = BTreeMap<(UsedFont, Option<u32>), BTreeSet<(String, bool)>>;
     let mut found: BTreeMap<UsedFont, (usize, usize, Vec<&str>, Drawn)> = BTreeMap::new();
     for t in texts {
         let mut seen = BTreeSet::new();
@@ -2677,24 +2677,22 @@ fn font_inventory(s: &Session, selected: Option<&[NodeId]>) -> Result<Value> {
         let (split_runs, from) = split.as_ref().map_or((&t.runs, None), |(split, from)| (&split.runs, Some(from)));
         let file_faces = db.file_faces(t);
         let clusters = vectorcraft_text::drawn_clusters(split_runs);
-        let mut capitals = clusters.into_iter().flat_map(|(len, capitals)| std::iter::repeat_n(capitals, len));
+        // The cluster each character is in, with its length and whether it is drawn as capitals.
+        let mut places = clusters.into_iter().enumerate().flat_map(|(n, (len, capitals))| std::iter::repeat_n((n, len, capitals), len));
         for (i, r) in split_runs.iter().enumerate() {
             let source = from.map_or(i, |from| from.get(i).copied().unwrap_or(i));
             let Some(named) = t.runs.get(source) else { continue };
             let file = file_faces.get(source).and_then(Option::as_ref).map(|face| face.id());
             let drawn = found.entry(font_of(&named.style)).or_default().3.entry((font_of(&r.style), file)).or_default();
-            for (c, capital) in r.text.chars().zip(capitals.by_ref()) {
-                // An inline graphic is drawn without a glyph.
-                if r.inline.is_some() || c.is_whitespace() {
-                    continue;
-                }
-                for c in vectorcraft_text::drawn_chars(c.encode_utf8(&mut [0; 4]), r.style.digits) {
-                    if capital {
-                        drawn.extend(c.to_uppercase());
-                    } else {
-                        drawn.insert(c);
-                    }
-                }
+            let chars: Vec<_> = r.text.chars().zip(places.by_ref()).collect();
+            // An inline graphic is drawn without a glyph.
+            if r.inline.is_some() {
+                continue;
+            }
+            for cluster in chars.chunk_by(|(_, a), (_, b)| a.0 == b.0) {
+                let Some(&(_, (_, len, capitals))) = cluster.first() else { continue };
+                let typed: String = cluster.iter().map(|(c, _)| *c).collect();
+                drawn.insert((vectorcraft_text::cased_text(&typed, r.style.digits, capitals), cluster.len() == len));
             }
         }
     }
@@ -2707,10 +2705,14 @@ fn font_inventory(s: &Session, selected: Option<&[NodeId]>) -> Result<Value> {
         .map(|(font, (runs, objects, texts, drawn))| {
             let lacking: BTreeSet<char> = drawn
                 .into_iter()
-                .flat_map(|((font, file), chars)| {
+                .flat_map(|((font, file), clusters)| {
                     let face = file.and_then(|id| db.face_by_id(id)).or_else(|| face_of(&font).map(|(face, _)| face));
-                    chars.into_iter().filter(move |c| !face.as_ref().is_some_and(|f| f.covers(*c)))
+                    clusters.into_iter().flat_map(move |(cluster, whole)| match &face {
+                        Some(face) => face.undrawn_in_cluster(&cluster, whole),
+                        None => vectorcraft_text::drawn_chars(&cluster, Digits::Default).collect(),
+                    })
                 })
+                .filter(|c| !c.is_whitespace())
                 .collect();
             let mut resolved = face_of(&font);
             let (family, style, version) = font;

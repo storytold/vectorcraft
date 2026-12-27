@@ -1373,6 +1373,31 @@ impl CharChange {
     }
 }
 
+/// Do `styles`, those of a cluster's characters, all shape and draw them as one run?
+fn one_style<'a>(mut styles: impl Iterator<Item = &'a CharStyle>) -> bool {
+    let first = styles.next();
+    styles.all(|style| first.is_some_and(|first| std::ptr::eq(first, style) || first == style))
+}
+
+/// The letter that a mark changed from style `old` to `new` joins again once it has its old font
+/// back, with the marks between the two. `earlier` gives the characters before the mark, the nearest
+/// first, with their old and new styles. Empty when they have other styles or hold no letter.
+fn letter_before_mark<'a>(earlier: impl Iterator<Item = (char, &'a CharStyle, &'a CharStyle)>, old: &CharStyle, new: &CharStyle) -> String {
+    let mut restored = new.clone();
+    restore_font(&mut restored, old);
+    let mut joined = vec![];
+    for (c, before, after) in earlier {
+        if !std::ptr::eq(before, old) || *after != restored {
+            return String::new();
+        }
+        joined.push(c);
+        if !is_combining_mark(c) {
+            return joined.into_iter().rev().collect();
+        }
+    }
+    String::new()
+}
+
 /// Restores the old font where it covers glyphs the new font lacks, including carried faces.
 /// Keeps letters and their marks together where possible and returns the protected byte ranges.
 pub(crate) fn protect_missing_glyphs(before: &TextObject, after: &mut TextObject) -> Vec<(usize, usize)> {
@@ -1392,17 +1417,19 @@ pub(crate) fn protect_missing_glyphs(before: &TextObject, after: &mut TextObject
     let old_file = db.file_faces(before);
     let new_file = db.file_faces(after);
     let mut faces = std::collections::HashMap::new();
-    let mut covers = |(st, carried): RunFont<'_>, first: char, drawn: &[char]| {
+    // Does the font draw all of `drawn`, characters of one cluster, which are `whole` in one run?
+    let mut covers = |(st, carried): RunFont<'_>, first: char, drawn: &str, whole: bool| {
+        let draws = |face: &FontFace| face.undrawn_in_cluster(drawn, whole).is_empty();
         if let Some(face) = carried {
-            return Some(drawn.iter().all(|c| face.covers(*c)));
+            return Some(draws(face));
         }
         let part = st.file_font_id.is_none().then(|| db.composite_resolve(&st.font_family, first)).flatten();
         if let Some((face, _)) = part {
-            return Some(drawn.iter().all(|c| face.covers(*c)));
+            return Some(draws(&face));
         }
         // Use one lookup per run style while the source and edited runs are borrowed.
         let face = faces.entry(std::ptr::from_ref(st)).or_insert_with(|| db.style_face(st));
-        face.as_ref().map(|f| drawn.iter().all(|c| f.covers(*c)))
+        face.as_ref().map(|f| draws(f))
     };
     let runs = &mut after.runs;
     let text: Vec<_> = chars(&before.runs, &old_file).zip(chars(runs, &new_file)).map(|((at, c, old), (_, _, new))| (at, c, old, new)).collect();
@@ -1426,25 +1453,36 @@ pub(crate) fn protect_missing_glyphs(before: &TextObject, after: &mut TextObject
         }
         // A mark changed on its own joins its letter again when its old font makes their styles
         // equal, and the letter then chooses the part of a composite font.
-        let letter = (is_combining_mark(first) && is_composite(first_old)).then(|| {
-            let mut restored = first_new.0.clone();
-            restore_font(&mut restored, first_old.0);
-            let mut joined = earlier.iter().rev().take_while(|(.., old, new)| std::ptr::eq(old.0, first_old.0) && *new.0 == restored);
-            joined.find(|(_, c, ..)| !is_combining_mark(*c)).map(|(_, c, ..)| *c)
-        });
-        let old_first = letter.flatten().unwrap_or(first);
+        let mut letter = String::new();
+        if is_combining_mark(first) {
+            letter = letter_before_mark(earlier.iter().rev().map(|(_, c, old, new)| (*c, old.0, new.0)), first_old.0, first_new.0);
+        }
+        let old_first = letter.chars().next().unwrap_or(first);
         // Both fonts are checked for the characters drawn after the change: the digit of the
         // numeral system, and the capitals in All Caps and Small Caps.
-        let drawn = |piece: &[(usize, char, RunFont<'_>, RunFont<'_>)]| -> Vec<char> {
+        let drawn = |piece: &[(usize, char, RunFont<'_>, RunFont<'_>)]| -> String {
             let typed: String = piece.iter().map(|(_, c, ..)| *c).collect();
             let digits = piece.first().map(|(.., new)| new.0.digits).unwrap_or_default();
-            let drawn = vectorcraft_text::drawn_chars(&typed, digits);
-            if capitals { drawn.flat_map(char::to_uppercase).collect() } else { drawn.collect() }
+            vectorcraft_text::cased_text(&typed, digits, capitals)
         };
+        let old_whole = one_style(cluster.iter().map(|(_, _, old, _)| old.0));
+        let new_whole = one_style(cluster.iter().map(|(.., new)| new.0));
         // A composite font can select a different part at the start of each run.
         let can_join = |first: RunFont<'_>, font: RunFont<'_>| std::ptr::eq(first.0, font.0) || (same_font(first, font) && !is_composite(font));
-        let keep_together = cluster.iter().all(|(_, _, old, new)| can_join(first_old, *old) && can_join(first_new, *new))
-            && covers(first_old, old_first, &drawn(cluster)) == Some(true);
+        // The new font can draw a letter and its marks with one glyph and lack the marks alone.
+        let new_joins = cluster.iter().all(|(.., new)| can_join(first_new, *new));
+        if new_joins && covers(first_new, first, &drawn(cluster), new_whole) == Some(true) {
+            continue;
+        }
+        let keep_together = new_joins
+            && cluster.iter().all(|(_, _, old, _)| can_join(first_old, *old))
+            && covers(first_old, old_first, &drawn(cluster), old_whole) == Some(true);
+        // The old font can draw the letter with its marks and lack the marks alone.
+        let rejoins = !letter.is_empty() && old_whole && {
+            let small = first_new.0.small_caps.is_some() && old_first.is_lowercase();
+            let letter = vectorcraft_text::cased_text(&letter, first_new.0.digits, capitals || small);
+            covers(first_old, old_first, &(letter + &drawn(cluster)), true) == Some(true)
+        };
         // Composite layout splits each run into graphemes independently.
         let (mut old_start, mut new_start) = ((first_old.0, old_first, cluster_at), (first_new.0, first));
         for piece in cluster.chunks(if keep_together { len.max(1) } else { 1 }) {
@@ -1457,7 +1495,10 @@ pub(crate) fn protect_missing_glyphs(before: &TextObject, after: &mut TextObject
             }
             let blank = piece.iter().all(|(_, c, ..)| c.is_whitespace() || c.is_control());
             let drawn = drawn(piece);
-            if blank || covers(*new, new_start.1, &drawn) != Some(false) || covers(*old, old_start.1, &drawn) != Some(true) {
+            if blank
+                || covers(*new, new_start.1, &drawn, new_whole) != Some(false)
+                || !(rejoins || covers(*old, old_start.1, &drawn, old_whole) == Some(true))
+            {
                 continue;
             }
             // A mark restored on its own to the old composite font can select a different part.
@@ -1521,7 +1562,7 @@ pub(super) fn same_family(a: &CharStyle, b: &CharStyle) -> bool {
 /// styles: the `fontChanged` of its reply.
 #[derive(Default)]
 pub(super) struct FamilyTaken {
-    /// A visible character the new family has took it.
+    /// The new family draws a visible character that took it, on its own or composed with a mark.
     drawn: bool,
     /// Something else took it: a space, a line break, an invisible character, a character the new
     /// family has no glyph for, or empty text, which is then typed in it.
@@ -1530,12 +1571,53 @@ pub(super) struct FamilyTaken {
     kept: bool,
 }
 
+/// The cluster of `len` characters starting at `at`, if it fits in one run and has several characters.
+fn cluster_in_run(run: &TextRun, at: usize, len: usize) -> Option<&str> {
+    if len < 2 {
+        return None;
+    }
+    let tail = run.text.get(at..)?;
+    let (last, c) = tail.char_indices().nth(len - 1)?;
+    tail.get(..last + c.len_utf8())
+}
+
+/// Whether the new family draws this visible character: with a glyph of its own, or composed with
+/// the others of `cluster`, a whole cluster in one run. `cluster_drawn` keeps the cluster's result.
+fn family_draws(
+    db: &FontDb,
+    st: &CharStyle,
+    face: Option<&FontFace>,
+    carried: Option<&FontFace>,
+    c: char,
+    cluster: Option<(&str, bool)>,
+    cluster_drawn: &mut Option<bool>,
+) -> bool {
+    let mut utf8 = [0; 4];
+    let mut glyphs = vectorcraft_text::cased_chars(c.encode_utf8(&mut utf8), st).peekable();
+    if c.is_whitespace() || c.is_control() || vectorcraft_text::is_format_control(c) || glyphs.peek().is_none() {
+        return false;
+    }
+    let part = |first| carried.is_none().then(|| db.composite_resolve(&st.font_family, first)).flatten().map(|(part, _)| part);
+    let face = carried.or(face);
+    if part(c).as_deref().or(face).is_some_and(|face| glyphs.all(|c| face.covers(c))) {
+        return true;
+    }
+    let Some((cluster, capitals)) = cluster else { return false };
+    *cluster_drawn.get_or_insert_with(|| {
+        let part = cluster.chars().next().and_then(part);
+        part.as_deref().or(face).is_some_and(|face| {
+            let drawn = vectorcraft_text::cased_text(cluster, st.digits, capitals);
+            face.undrawn_in_cluster(&drawn, true).is_empty()
+        })
+    })
+}
+
 impl FamilyTaken {
     /// Adds the type object `text`, whose runs were `before` with the same characters, with the
     /// ranges `kept` in their earlier font.
     pub(super) fn add(&mut self, before: &[TextRun], text: &TextObject, kept: &[(usize, usize)]) {
-        fn chars(runs: &[TextRun]) -> impl Iterator<Item = (usize, &TextRun, char)> {
-            runs.iter().enumerate().flat_map(|(i, r)| r.text.chars().map(move |c| (i, r, c)))
+        fn chars(runs: &[TextRun]) -> impl Iterator<Item = (usize, &TextRun, usize, char)> {
+            runs.iter().enumerate().flat_map(|(i, r)| r.text.char_indices().map(move |(at, c)| (i, r, at, c)))
         }
         let after = text.runs.as_slice();
         self.kept |= !kept.is_empty();
@@ -1543,41 +1625,37 @@ impl FamilyTaken {
             self.other |= before.first().zip(after.first()).is_some_and(|(old, new)| !same_family(&old.style, &new.style));
             return;
         }
+        if self.drawn {
+            return;
+        }
         let db = FontDb::global();
         // The fonts of the text's file that its runs are drawn in.
         let carried = db.file_faces(text);
         // The last pair of runs looked up: whether their families differ, and the face of the second.
         let mut last = None;
-        for ((i, old, c), (j, new, _)) in chars(before).zip(chars(after)) {
-            if self.drawn {
-                return;
-            }
-            let (differs, face) = match &last {
-                Some((runs, differs, face)) if *runs == (i, j) => (*differs, face),
-                _ => {
-                    let differs = !same_family(&old.style, &new.style);
-                    let face = if differs { db.style_face(&new.style) } else { None };
-                    let (_, differs, face) = last.insert(((i, j), differs, face));
-                    (*differs, &*face)
-                }
-            };
-            if !differs {
-                continue;
-            }
-            // The characters drawn for `c`, as protection checks them: the digit of the numeral
-            // system, and the capitals in All Caps and Small Caps.
-            let mut utf8 = [0; 4];
-            let mut glyphs = vectorcraft_text::cased_chars(c.encode_utf8(&mut utf8), &new.style).peekable();
-            let invisible = c.is_whitespace() || c.is_control() || vectorcraft_text::is_format_control(c) || glyphs.peek().is_none();
-            let carried = carried.get(j).and_then(Option::as_ref);
-            let part = if carried.is_none() { db.composite_resolve(&new.style.font_family, c) } else { None };
-            let drawn = !invisible
-                && match part {
-                    Some((part, _)) => glyphs.all(|c| part.covers(c)),
-                    None => carried.or(face.as_ref()).as_ref().is_some_and(|face| glyphs.all(|c| face.covers(c))),
+        let mut chars = chars(before).zip(chars(after)).peekable();
+        for (len, capitals) in vectorcraft_text::drawn_clusters(after) {
+            let cluster = chars.peek().and_then(|&(_, (_, run, at, _))| cluster_in_run(run, at, len)).map(|cluster| (cluster, capitals));
+            let mut cluster_drawn = None;
+            for ((i, old, _, c), (j, new, ..)) in chars.by_ref().take(len) {
+                let (differs, face) = match &last {
+                    Some((runs, differs, face)) if *runs == (i, j) => (*differs, face),
+                    _ => {
+                        let differs = !same_family(&old.style, &new.style);
+                        let face = if differs { db.style_face(&new.style) } else { None };
+                        let (_, differs, face) = last.insert(((i, j), differs, face));
+                        (*differs, &*face)
+                    }
                 };
-            self.drawn |= drawn;
-            self.other |= !drawn;
+                if differs {
+                    let carried = carried.get(j).and_then(Option::as_deref);
+                    if family_draws(db, &new.style, face.as_deref(), carried, c, cluster, &mut cluster_drawn) {
+                        self.drawn = true;
+                        return;
+                    }
+                    self.other = true;
+                }
+            }
         }
     }
 

@@ -31,9 +31,8 @@ fn type_in_a_font_with_only_a_mac_roman_table_is_drawn_with_its_glyphs() {
         let expected: Vec<(u32, u32)> = set_in(&db, SOURCE, text).iter().map(|(_, gid)| (face.id(), *gid)).collect();
         assert_eq!(expected.len(), text.chars().count(), "{text}");
         assert_eq!(set_in(&db, mac_family(tables), text), expected, "{tables:?}");
-        // A note on import names the fonts that lack a character of their text.
-        assert!(!crate::shape::lacks_a_glyph(&face, text, &style(20.0)), "{tables:?}");
-        assert!(crate::shape::lacks_a_glyph(&face, "H\u{416}", &style(20.0)), "{tables:?}: a character outside the table");
+        assert_eq!(undrawn_chars(Some(&face), text, &style(20.0)), Vec::<char>::new(), "{tables:?}");
+        assert_eq!(undrawn_chars(Some(&face), "H\u{416}", &style(20.0)), ['\u{416}'], "{tables:?}: a character outside the table");
     }
 }
 

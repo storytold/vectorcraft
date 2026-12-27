@@ -16,6 +16,7 @@ mod by_run;
 mod colr;
 mod composer;
 mod context_alternates;
+mod coverage;
 pub mod craft_fonts;
 pub mod edit;
 pub mod embed;
@@ -84,8 +85,8 @@ pub use layout::{
     take_source_composer,
 };
 pub use shape::{
-    aki_space, cased_chars, drawn_chars, drawn_clusters, has_single_ligature_segment, inseparable, is_mark, kinsoku_set_from, line_breaks,
-    line_start_space, repeat_base, shaped_texts, spacing_scale, upright_spacing_scale,
+    aki_space, cased_chars, cased_text, drawn_chars, drawn_clusters, has_single_ligature_segment, inseparable, is_mark, kinsoku_set_from,
+    line_breaks, line_start_space, repeat_base, shaped_texts, spacing_scale, undrawn_chars, undrawn_in_runs, upright_spacing_scale,
 };
 pub use vectorcraft_doc::TextObject;
 

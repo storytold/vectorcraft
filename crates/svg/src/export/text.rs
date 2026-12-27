@@ -64,7 +64,10 @@ pub(super) struct FontUse {
     /// The `font-stretch` percentage ([`css::font_stretch`]), as bits; `None` for the normal width.
     stretch: Option<u64>,
     face: Arc<FontFace>,
+    /// The characters written in the face.
     chars: BTreeSet<char>,
+    /// The characters the face composes those from ([`FontFace::composed_in_cluster`]).
+    composed: BTreeSet<char>,
 }
 
 /// What tells a [`FontUse`] from the others: its font's id, weight, italic, width and family, without
@@ -928,7 +931,15 @@ impl Writer<'_> {
         let (family, weight, italic, stretch) = names.description();
         let place: FontPlace = (face.id(), weight, italic, stretch, css::folded_family(family).collect());
         *self.font_places.entry(place).or_insert_with(|| {
-            self.fonts.push(FontUse { family: family.to_string(), weight, italic, stretch, face: face.clone(), chars: BTreeSet::new() });
+            self.fonts.push(FontUse {
+                family: family.to_string(),
+                weight,
+                italic,
+                stretch,
+                face: face.clone(),
+                chars: BTreeSet::new(),
+                composed: BTreeSet::new(),
+            });
             self.fonts.len() - 1
         })
     }
@@ -977,7 +988,7 @@ impl Writer<'_> {
                     at
                 }
             };
-            let Some(chars) = self.fonts.get_mut(at).map(|u| &mut u.chars) else { continue };
+            let Some(FontUse { chars, composed, .. }) = self.fonts.get_mut(at) else { continue };
             // As written: a list marker's characters, a hyphen where a line breaks, capitals for All
             // Caps, the style's Digits, the character a repeat mark is drawn as.
             if let Some(c) = shown_repeat(lay, i, g) {
@@ -987,13 +998,11 @@ impl Writer<'_> {
             let src = lay
                 .marker_text(i)
                 .unwrap_or_else(|| if g.len == 0 { drawn_hyphen(g).unwrap_or("-") } else { plain.get(g.byte..g.byte + g.len).unwrap_or("") });
-            for c in src.chars().filter(|c| !c.is_control() && *c != '\u{ad}').map(|c| st.digits.map(c)) {
-                if st.all_caps {
-                    chars.extend(c.to_uppercase());
-                } else {
-                    chars.insert(c);
-                }
-            }
+            let src: String = src.chars().filter(|c| !c.is_control() && *c != '\u{ad}').collect();
+            let shown = vectorcraft_text::cased_text(&src, st.digits, st.all_caps);
+            chars.extend(shown.chars());
+            // Keep the parts of decomposed characters and each letter formed during composition.
+            composed.extend(f.composed_in_cluster(&shown));
         }
     }
 
@@ -1027,7 +1036,7 @@ impl Writer<'_> {
             ));
         }
         for u in &uses {
-            let chars: Vec<char> = u.chars.iter().copied().collect();
+            let chars: Vec<char> = u.chars.union(&u.composed).copied().collect();
             let name = format!("{} {}", u.face.family, u.face.style);
             let Some(font) = u.face.embed(&chars) else {
                 self.warn(&format!("the licence of the font {name} doesn't allow embedding: viewers show its type in their own fonts"));
@@ -1042,8 +1051,14 @@ impl Writer<'_> {
                 }
                 self.note_setting(&format!("the font {name} is embedded whole: its licence doesn't allow subsetting"));
             }
-            let shared = uses.iter().filter(|o| described_alike(o, u)).count() > 1;
-            let range = if shared { format!(";unicode-range:{}", unicode_range(&u.chars)) } else { String::new() };
+            let alike: Vec<&FontUse> = uses.iter().filter(|o| described_alike(o, u)).collect();
+            let range = if alike.len() > 1 {
+                // A character written in another of the faces stays with that face.
+                let own = |c: &char| u.chars.contains(c) || !alike.iter().any(|o| o.chars.contains(c));
+                format!(";unicode-range:{}", unicode_range(&chars.iter().copied().filter(own).collect()))
+            } else {
+                String::new()
+            };
             let stretch = u.stretch.map(|w| format!(";font-stretch:{}%", fmt_num(f64::from_bits(w), 3))).unwrap_or_default();
             let (mime, format) = if font.cff { ("font/otf", "opentype") } else { ("font/ttf", "truetype") };
             rules.push(format!(
