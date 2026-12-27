@@ -17880,7 +17880,8 @@ clips them add no reach past its boundary, or past the shape a distorted boundar
 effects, such as a Drop Shadow, still do. An object that holds
 Rasterize images on white, SVG filters or Radial Blurs is measured in several passes. In one pass, evaluating blends,
 envelopes and repeats makes at most 131,072 objects, not counting those with a geometry or 3D effect or a perspective
-of their own, and the art of at most 4,096 symbol instances is measured. All the passes together take at most
+of their own, and the art of at most 4,096 symbol instances is measured. In an image that Transform effects after a
+Rasterize effect place several times, both count once for all the places. All the passes, with every place, together take at most
 2,097,152 units of work: 1 for each pass, for each blend, envelope or repeat evaluated and for each object that one
 makes, and 32 for each symbol instance whose art is measured. Past any of these limits the others are measured without
 the raster effects in them, and `object.setBounds` with a `width` or `height` returns an error. With only `x` or `y` it
@@ -20528,9 +20529,9 @@ raster effects listed before it (for example, Drop Shadow or an SVG filter, Tran
 Transform), for type, images and symbol instances in perspective, for a symbol instance whose active fill or stroke
 has a Rasterize effect of its own, and for type whose frame has effects, a brush, transparency, more than one fill
 or stroke, or a hidden one. The Transform effects turn and scale type about the box of its letters and its painted
-frame, without its inline graphics. What a raster effect of the object's fills and strokes paints, such as a Drop
-Shadow, is part of the image and moves with its pixel grid, on the canvas and in PDF export, SVG export and Expand
-Appearance.
+frame, without its inline graphics. Where the image is moved as described here, what a raster effect of the object's
+fills and strokes paints, such as a Drop Shadow, is part of the image and moves with its pixel grid, on the canvas and
+in PDF export, SVG export and Expand Appearance.
 On a path or a compound path, Transform effects after Rasterize in the effects of a fill or stroke (`item`) move the
 image that Rasterize makes of that fill or stroke alone. When a geometry effect such as Roughen follows them in that
 list, they move the art instead, and Rasterize makes its image of the result. The object's own Transform effects

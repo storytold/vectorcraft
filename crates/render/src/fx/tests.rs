@@ -3636,6 +3636,7 @@ fn a_rasterize_band_with_a_reduced_filter_falls_back_to_the_frame() {
         let content = Content {
             node: &node,
             owner: None,
+            instance: None,
             cache: None,
             reach: rect,
             object: rect,
@@ -3690,6 +3691,7 @@ fn a_rasterize_band_with_reduced_pixel_content_falls_back_to_the_frame() {
         let content = Content {
             node: &node,
             owner: None,
+            instance: None,
             cache: Some(0),
             reach: rect,
             object: rect,
@@ -3752,6 +3754,7 @@ fn a_rasterize_band_with_reduced_croppable_pixel_content_falls_back_to_the_frame
         let content = Content {
             node: &node,
             owner: None,
+            instance: None,
             cache: None,
             reach: rect,
             object: rect,
@@ -3794,6 +3797,7 @@ fn a_rasterize_band_with_a_reduced_cropped_shadow_falls_back_to_the_frame() {
         let content = Content {
             node: &node,
             owner: None,
+            instance: None,
             cache: None,
             reach: rect,
             object: rect,
@@ -3850,6 +3854,7 @@ fn a_rasterize_band_that_exceeds_the_group_offscreen_budget_falls_back_to_the_fr
         let content = Content {
             node: &art,
             owner: None,
+            instance: None,
             cache: Some(0),
             reach: rect,
             object: rect,
@@ -3896,6 +3901,7 @@ fn a_rasterize_band_with_reduced_whole_object_pixel_content_keeps_the_bands() {
         let content = Content {
             node: &node,
             owner: None,
+            instance: None,
             cache: None,
             reach: rect,
             object: rect,
@@ -3942,6 +3948,7 @@ fn a_reduced_filter_on_a_nested_rasterize_grid_keeps_the_outer_bands() {
         let content = Content {
             node: &node,
             owner: None,
+            instance: None,
             cache: None,
             reach: rect,
             object: rect,
@@ -4058,6 +4065,7 @@ fn only_kept_rasterize_bands_report_stroke_lobe_fallbacks() {
         let content = Content {
             node: &node,
             owner: None,
+            instance: None,
             cache: None,
             reach: rect,
             object: rect,
@@ -4279,6 +4287,7 @@ fn a_nested_rasterize_reports_a_fallback_when_it_uses_the_band_resolution() {
         let content = Content {
             node: &node,
             owner: None,
+            instance: None,
             cache: None,
             reach: rect,
             object: rect,
@@ -4424,7 +4433,7 @@ fn a_rasterize_image_retries_bands_when_the_symbol_allowance_is_available() {
     assert!(retried.pixels == fresh.pixels, "the retried bands match a fresh renderer");
 }
 
-fn with_small_banded_rasterize(test: impl FnOnce(&crate::Frame<'_>, vectorcraft_effects::Rasterize)) {
+pub(super) fn with_small_banded_rasterize(test: impl FnOnce(&crate::Frame<'_>, vectorcraft_effects::Rasterize)) {
     use crate::{Frame, ink::Ink};
     use vectorcraft_effects::Rasterize;
 
@@ -4521,6 +4530,7 @@ fn extra_rasterize_band_work_skips_later_attempts_in_the_same_frame() {
         let content = Content {
             node: &node,
             owner: None,
+            instance: None,
             cache: None,
             reach: rect,
             object: rect,

@@ -1375,8 +1375,195 @@ fn a_symbol_instance_past_the_symbol_budget_paints_nothing_around_its_placed_ima
             let r = draw_with(&mut renderer, &d);
             SYMBOL_START.set(start);
             assert_eq!(r.pixels.iter().any(|p| *p != 0), draws, "{what}, with room for {room} objects");
+            if draws {
+                let [red, green, _, alpha] = pixel(&r, 20, 20);
+                assert!(alpha == 255 && red > 200 && green < 50, "{what}: the red art shows in the middle of its image");
+            }
+            if draws && what == "a shadow" {
+                // Just past the turned image, on the side its shadow falls.
+                let [red, green, _, alpha] = pixel(&r, 26, 30);
+                assert!(alpha == 255 && red < 50 && green > 200, "{what} shows beside the image");
+            }
         }
     }
+}
+
+/// A symbol instance and the shadows and glows around it charge its symbol, and one nested in it, to the
+/// frame once. With room for one charge it is drawn as with room for many, and with less it is left out
+/// together with its effects.
+#[test]
+fn the_effects_around_a_symbol_instance_charge_its_symbol_once() {
+    use crate::renderer::SYMBOL_START;
+
+    let turn = || ("distort.transform", json!({"rotate": 30}));
+    let far_shadow = || ("stylize.dropShadow", json!({"mode": "normal", "opacity": 100, "x": 9, "y": 9, "blur": 0, "color": "#0000ff"}));
+    let glow = |id| (id, json!({"mode": "normal", "opacity": 100, "blur": 2, "color": "#00ff00"}));
+    let limited = |d: &Document, room: u64| {
+        let start = SYMBOL_START.replace(vectorcraft_doc::MAX_SYMBOL_NODES - room);
+        let mut renderer = Renderer::new();
+        renderer.threads = 1;
+        let r = draw_with(&mut renderer, d);
+        SYMBOL_START.set(start);
+        (r, renderer.symbol_nodes - (vectorcraft_doc::MAX_SYMBOL_NODES - room))
+    };
+    // The symbol holds a group of two boxes, and with a nested symbol also a group and the instance in it.
+    for (nested, once) in [(false, 3), (true, 5)] {
+        for (what, effects) in [
+            ("a shadow of the image", vec![white_raster(), turn(), hard_shadow()]),
+            ("two shadows of the image", vec![white_raster(), turn(), hard_shadow(), far_shadow()]),
+            ("an outer glow of the image", vec![white_raster(), turn(), glow("stylize.outerGlow")]),
+            ("an inner glow of the image", vec![white_raster(), turn(), glow("stylize.innerGlow")]),
+            ("shadows of the art and of the image", vec![hard_shadow(), white_raster(), turn(), far_shadow()]),
+            ("two shadows of the art", vec![hard_shadow(), far_shadow()]),
+        ] {
+            let what = format!("{what}, nested: {nested}");
+            let mut d = art_doc(Art::Symbol, &[effects]);
+            if nested {
+                nest_mark(&mut d);
+            }
+            let (roomy, charged) = limited(&d, 1_000);
+            assert_eq!(charged, once, "{what}: the symbol is charged once");
+            let (exact, charged) = limited(&d, once);
+            assert_eq!(charged, once, "{what}: the last of the room is taken");
+            let [red, green, _, alpha] = pixel(&exact, 20, 20);
+            assert!(alpha == 255 && red > 200 && green < 50, "{what}: the red art shows");
+            assert!(exact.pixels == roomy.pixels, "{what}: all of it is drawn with room for one charge");
+            let (short, _) = limited(&d, once - 1);
+            let [red, green, ..] = pixel(&short, 20, 20);
+            assert!(!(red > 200 && green < 50), "{what}: the red art does not fit");
+            if !nested {
+                assert_eq!(short.pixels.iter().filter(|p| **p != 0).count(), 0, "{what}: nor do its effects");
+            }
+        }
+    }
+}
+
+/// The draws that stacked shadows add to a symbol instance are counted apart from the frame's symbol
+/// budget, up to a limit of their own. Past it, each draw is charged to the frame, which stops them.
+#[test]
+fn the_draws_that_stacked_shadows_add_to_a_symbol_instance_are_limited() {
+    use crate::renderer::{REPEAT_SYMBOL_START, SYMBOL_START};
+    use vectorcraft_doc::MAX_SYMBOL_NODES;
+
+    let limited = |d: &Document, room: u64, repeats: u64| {
+        let start = SYMBOL_START.replace(MAX_SYMBOL_NODES - room);
+        let repeat_start = REPEAT_SYMBOL_START.replace(MAX_SYMBOL_NODES - repeats);
+        let mut renderer = Renderer::new();
+        renderer.threads = 1;
+        let image = draw_with(&mut renderer, d);
+        SYMBOL_START.set(start);
+        REPEAT_SYMBOL_START.set(repeat_start);
+        let counts = (renderer.symbol_nodes - (MAX_SYMBOL_NODES - room), renderer.repeat_symbol_nodes - (MAX_SYMBOL_NODES - repeats));
+        (image, counts)
+    };
+    let counted = |d: &Document, room: u64, repeats: u64| limited(d, room, repeats).1;
+    let shadows = 40;
+    let stack = || (0..shadows).map(|_| hard_shadow()).collect::<Vec<_>>();
+
+    let mut d = art_doc(Art::Symbol, &[stack()]);
+    nest_mark(&mut d);
+    // A group and the instance in it, and the group of two boxes that one shows.
+    let each = 2 + 3;
+    assert_eq!(counted(&d, 1_000, 1_000), (each, shadows * each), "every shadow draws the symbols again");
+    assert_eq!(counted(&d, 1_000, 10 * each), ((1 + 30) * each, 10 * each), "the frame is charged for 30 of the 40 shadows");
+    assert_eq!(counted(&d, 3 * each, 0), (3 * each, 0), "the frame has room for three draws");
+
+    // The shadows of an instance nested in another one with a shadow: the frame is charged for its
+    // symbol, and their draws are counted.
+    let mut d = art_doc(Art::Symbol, &[vec![hard_shadow()]]);
+    nest_mark(&mut d);
+    let mut art = (*d.symbols[0].art).clone();
+    Arc::make_mut(&mut art.children_mut().unwrap()[0]).appearance.effects =
+        stack().into_iter().map(|(id, params)| Effect { id: id.into(), params, visible: true }).collect();
+    d.symbols[0].art = Arc::new(art);
+    assert_eq!(counted(&d, 1_000, 1_000), (each, each + 2 * shadows * 3), "the outer shadow draws every nested one again");
+
+    let turn = ("distort.transform", json!({"rotate": 30}));
+    for (effects, shared) in
+        [(vec![hard_shadow()], false), (vec![white_raster(), turn, hard_shadow()], false), (vec![white_raster(), hard_shadow()], true)]
+    {
+        let what = format!("{effects:?}");
+        let d = art_doc(Art::Symbol, &[effects]);
+        let (image, counts) = limited(&d, 3, 0);
+        assert_eq!(counts, (3, 0), "{what}: only the instance is charged");
+        let [red, green, _, alpha] = pixel(&image, 20, 20);
+        assert!(alpha == 255 && red > 200 && green < 50, "{what}: the red art shows");
+        let green_pixels = image.pixels.as_chunks::<4>().0.iter().filter(|p| p[1] > 200 && p[0] < 50).count();
+        if shared {
+            assert!(green_pixels > 0, "{what}: the shadow uses the same image as the red art");
+        } else {
+            assert_eq!(green_pixels, 0, "{what}: the shadow has no room");
+        }
+    }
+
+    // A shadow in the darkened colors of the image, 40 points to its right, is cast by an image of its own.
+    let darkness = ("stylize.dropShadow", json!({"mode": "normal", "opacity": 100, "x": 40, "y": 0, "blur": 0, "shade": "darkness", "darkness": 25}));
+    let d = art_doc(Art::Symbol, &[vec![white_raster(), darkness]]);
+    let beside = |r: &Rendered| r.pixels.as_chunks::<4>().0.iter().enumerate().filter(|(i, p)| i % 100 >= 45 && p[3] != 0).count();
+    let (denied, _) = limited(&d, 3, 0);
+    let [red, green, _, alpha] = pixel(&denied, 20, 20);
+    assert!(alpha == 255 && red > 200 && green < 50, "the red art shows");
+    assert_eq!(beside(&denied), 0, "a shadow without room leaves no white patch");
+    let (admitted, _) = limited(&d, 3, 1_000);
+    assert!(beside(&admitted) > 0, "the shadow shows when it has room");
+}
+
+/// Symbols nested in each other, each instance with a shadow: every level doubles the draws of the levels
+/// in it. The outermost four levels share a charge between their draws and count the ones that the
+/// shadows add, and the levels in them charge the frame for every draw.
+#[test]
+fn shadows_at_every_level_of_nested_symbols_are_charged_for_their_draws() {
+    use vectorcraft_doc::{NodeKind, Symbol};
+
+    for effects in [vec![hard_shadow()], vec![white_raster(), ("distort.transform", json!({"moveH": 1})), hard_shadow()]] {
+        let what = format!("{effects:?}");
+        let mut d = art_doc(Art::Symbol, &[effects]);
+        let applied = first(&d).appearance.effects.clone();
+        let levels = 6;
+        let mut inner = "Mark".to_string();
+        for level in 1..=levels {
+            let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: inner, xf: Affine::IDENTITY });
+            instance.appearance.effects = applied.clone();
+            let art = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(instance)]));
+            inner = format!("Level {level}");
+            d.symbols.push(Symbol { dynamic: false, name: inner.clone(), art });
+        }
+        first_mut(&mut d).kind = NodeKind::SymbolInstance { symbol: inner, xf: Affine::translate((10.0, 10.0)) };
+        let mut renderer = Renderer::new();
+        renderer.threads = 1;
+        draw_with(&mut renderer, &d);
+        let (charged, repeated) = (renderer.symbol_nodes, renderer.repeat_symbol_nodes);
+        assert!(charged + repeated >= 1 << levels, "{what}: {charged} objects charged and {repeated} counted as repeated");
+        // Each of the six symbols holds a group and an instance, and "Mark" a group of two boxes.
+        let once = 2 * levels + 3;
+        assert!(charged > once && charged < 1 << levels, "{what}: {charged} objects charged, {once} of them in one draw");
+    }
+}
+
+/// An instance nested in the art of a symbol instance with a placed image is charged also when a file gives
+/// both the same id.
+#[test]
+fn a_nested_symbol_instance_with_the_id_of_the_outer_one_is_charged() {
+    let charged = |same_id: bool| {
+        let mut d = art_doc(Art::Symbol, &[vec![white_raster(), ("distort.transform", json!({"rotate": 30})), hard_shadow()]]);
+        nest_mark(&mut d);
+        let mut art = (*d.symbols[0].art).clone();
+        let inner = Arc::make_mut(&mut art.children_mut().unwrap()[0]);
+        // With an effect, the nested instance draws as the outer one does.
+        inner.appearance.effects = vec![Effect { id: "stylize.feather".into(), params: json!({"radius": 1}), visible: true }];
+        let id = inner.id;
+        d.symbols[0].art = Arc::new(art);
+        if same_id {
+            first_mut(&mut d).id = id;
+        }
+        let mut renderer = Renderer::new();
+        renderer.threads = 1;
+        draw_with(&mut renderer, &d);
+        renderer.symbol_nodes
+    };
+    let apart = charged(false);
+    assert_eq!(apart, 5, "a group, the instance in it and the group of two boxes it shows");
+    assert_eq!(charged(true), apart);
 }
 
 /// The places of the image of a symbol instance charge the objects of its symbol, and of one nested in
