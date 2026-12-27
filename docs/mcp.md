@@ -21177,7 +21177,10 @@ They show colors through the profiles that document had at the copy, or through 
 of a CMYK document's art is exported in CMYK, and the PNG is always RGB. A copy that another VectorCraft window reads
 brings the profiles that the document's own file carried, unless they would take it past the clipboard's size limit.
 A copy that is too large for a paste to read even without them has no `application/x-vectorcraft-clip-v1` data.
-When one of these formats fails to be made, Copy leaves it out and the list still names it. For a caller with read roots, the list leaves out `image/svg+xml`, and the SVG
+Linked files that the clipboard holds only as previews
+are read again for the SVG, the PDF, the EMF and the PNG, when the caller that copied may read them; when that takes the SVG's images past 1 MiB, Copy leaves out the
+markup as text, and so does the list. When one of these formats fails to be made, Copy leaves it out and
+the list still names it. For a caller with read roots, the list leaves out `image/svg+xml`, and the SVG
 markup as `text/plain`, when `clipboard.exportSvg` would refuse the SVG. The source document determines the SVG's `width` and `height` units.
 Millimeters, centimeters, inches, picas and points use `mm`, `cm`, `in`, `pc` and `pt`, respectively. Feet,
 feet and inches, and yards use `in`. Meters use `cm`. Q and Ha use `mm`. Pixel documents use unitless lengths.
@@ -21189,13 +21192,14 @@ the largest canvas, the PDF, the PNG and the EMF are the size of the objects' vi
 when art, such as brush art or effects, lies outside those bounds. The PNG that Copy offers is scaled
 down to at most 4096 pixels a side. Art too large for that at 0.01 pixels a point gets no PNG, and the notes say so.
 When only its brush art or effects make it that large, `clipboard.flavours` still lists `image/png`.
-As in `document.export`, the PDF's and the PNG's replies list their notes in `warnings`
-(type written in the fallback font…; the PNG's also say when an image couldn't be decoded). After Copy or Cut the app
-shows the first note of the PDF, EMF and PNG it offers in the status bar and how many there are, and hovering the message
+As in `document.export`, the SVG's, the PDF's and the PNG's replies list their notes in `warnings`
+(type that doesn't fit its frame; the PDF's and the PNG's also name type written in the fallback font, the SVG's say what
+SVG can't hold, such as conic gradients, and the PNG's say when an image couldn't be decoded). After Copy or Cut the app
+shows the first note of the SVG, PDF, EMF and PNG it offers in the status bar and how many there are, and hovering the message
 lists them all, unless another message has replaced the Copy or Cut's while the formats were made. In the Windows app
 these include the EMF's notes, such as type written as outlines, which no query reply lists. A Copy or Cut without
-notes clears the notes message that an earlier Copy or Cut left. The `clipboard.exportPdf` and `clipboard.exportPng`
-replies still list every note of their own format.
+notes clears the notes message that an earlier Copy or Cut left. The `clipboard.exportSvg`,
+`clipboard.exportPdf` and `clipboard.exportPng` replies still list every note of their own format.
 
 The objects of a file's layer with a look of its own, such as an opacity, an effect or a clipping path, come in as one
 group with that look. A layer that directly contains paths made into guides and nothing else makes no group, and its
