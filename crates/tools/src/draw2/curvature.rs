@@ -324,10 +324,10 @@ pub fn curvature_move(sp: &mut SubPath, i: usize, q: Point) -> bool {
 }
 
 /// Move an existing Curvature point and re-solve the handles of every smooth curvature-style
-/// point on the whole subpath, so the whole curve relaxes. Corners keep their kind and handles
-/// (apart from the chord scaling the adjacent ones already get), and smooth points with authored
-/// Pen handles keep their handles except for the adjacent smooth blend. False when there is no
-/// anchor `i`.
+/// point on the whole subpath with a cubic spline through each run of them, so the whole curve
+/// relaxes and far segments change too. Corners keep their kind and handles (apart from the chord
+/// scaling the adjacent ones already get), and smooth points with authored Pen handles keep their
+/// handles except for the adjacent smooth blend. False when there is no anchor `i`.
 pub fn curvature_move_reflow(sp: &mut SubPath, i: usize, q: Point) -> bool {
     move_point(sp, i, q, true)
 }
@@ -346,6 +346,352 @@ fn is_curvature_smooth(sp: &SubPath, i: usize) -> bool {
     a.h_in.distance(h_in) <= tol && a.h_out.distance(h_out) <= tol
 }
 
+/// Whether anchor `i` looks like a point a natural-spline reflow wrote: a smooth point with two
+/// distinct neighbours whose handles run forward along one tangent, with lengths in the same
+/// ratio as the adjacent chords.
+fn is_spline_smooth(sp: &SubPath, i: usize) -> bool {
+    let Some(&a) = sp.anchors.get(i) else { return false };
+    let [Some(prev), Some(next)] = neighbours(sp, i) else { return false };
+    if a.kind != AnchorKind::Smooth || prev == next {
+        return false;
+    }
+    let (arm_in, arm_out) = (a.p - a.h_in, a.h_out - a.p);
+    let (li, lo) = (arm_in.hypot(), arm_out.hypot());
+    if !(li > 1e-9 && lo > 1e-9) {
+        return false;
+    }
+    if arm_in.cross(arm_out).abs() > 1e-6 * li * lo || arm_in.dot(arm_out) <= 0.0 {
+        return false;
+    }
+    let left = a.p.distance(sp.anchors[prev].p);
+    let right = sp.anchors[next].p.distance(a.p);
+    if !(left > 1e-9 && right > 1e-9) {
+        return false;
+    }
+    (li * right - lo * left).abs() <= 1e-6 * (li * right + lo * left)
+}
+
+/// Whether the handles of anchor `a` match `(h_in, h_out)`.
+fn handles_match(a: Anchor, h_in: Point, h_out: Point) -> bool {
+    let tol = 1e-6 * (1.0 + a.p.distance(a.h_in).max(a.p.distance(a.h_out)));
+    a.h_in.distance(h_in) <= tol && a.h_out.distance(h_out) <= tol
+}
+
+/// The runs of anchors with `flags` true, in path order, each with the fixed anchors before and
+/// after it. A closed subpath wraps around; a run on an open subpath with no anchor on one side
+/// is left out. Empty for a closed subpath whose anchors are all flagged (handled as one cycle).
+fn style_runs(sp: &SubPath, flags: &[bool]) -> Vec<(usize, Vec<usize>, usize)> {
+    let n = sp.anchors.len();
+    if n == 0 || (sp.closed && (0..n).all(|i| flags.get(i).copied().unwrap_or(false))) {
+        return Vec::new();
+    }
+    let flagged = |i: usize| flags.get(i).copied().unwrap_or(false);
+    let order: Vec<usize> = if sp.closed {
+        let pivot = (0..n).find(|&i| !flagged(i)).unwrap_or(0);
+        (0..=n).map(|k| (pivot + k) % n).collect()
+    } else {
+        (0..n).collect()
+    };
+    let mut runs = Vec::new();
+    let mut k = 0;
+    while k < order.len() {
+        if !flagged(order[k]) {
+            k += 1;
+            continue;
+        }
+        let start = k;
+        while k < order.len() && flagged(order[k]) {
+            k += 1;
+        }
+        if start > 0 && k < order.len() {
+            runs.push((order[start - 1], order[start..k].to_vec(), order[k]));
+        }
+    }
+    runs
+}
+
+/// The curvature-style flags of the anchors of `sp`: points that follow the Curvature rule, and
+/// points that match a natural-spline reflow of the run they are in, so later drags keep relaxing
+/// the same points. Corners and authored Pen handles stay unflagged.
+fn curvature_style_flags(sp: &SubPath) -> Vec<bool> {
+    let n = sp.anchors.len();
+    let exact: Vec<bool> = (0..n).map(|i| is_curvature_smooth(sp, i)).collect();
+    let cand: Vec<bool> = (0..n).map(|i| exact[i] || is_spline_smooth(sp, i)).collect();
+    let mut style = exact.clone();
+    if n < 3 || !cand.iter().any(|&c| c) {
+        return style;
+    }
+    if sp.closed && cand.iter().all(|&c| c) {
+        if let Some(handles) = spline_periodic_handles(sp) {
+            for (i, (h_in, h_out)) in handles.into_iter().enumerate() {
+                if handles_match(sp.anchors[i], h_in, h_out) {
+                    style[i] = true;
+                }
+            }
+        }
+        return style;
+    }
+    for (left, free, right) in style_runs(sp, &cand) {
+        let mut knots = vec![left];
+        knots.extend_from_slice(&free);
+        knots.push(right);
+        if free.len() < 2 {
+            // A single candidate has no spline span of its own; check it against the local fit.
+            let j = free[0];
+            if exact[j] {
+                continue;
+            }
+            let a = sp.anchors[j];
+            let [Some(prev), Some(next)] = neighbours(sp, j) else { continue };
+            if let Some((h_in, h_out)) = smooth_handles(sp.anchors[prev].p, a.p, sp.anchors[next].p)
+                && handles_match(a, h_in, h_out)
+            {
+                style[j] = true;
+            }
+            continue;
+        }
+        if let Some(handles) = spline_knot_handles(sp, &knots) {
+            for (&j, (h_in, h_out)) in free.iter().zip(handles) {
+                if handles_match(sp.anchors[j], h_in, h_out) {
+                    style[j] = true;
+                }
+            }
+        }
+    }
+    style
+}
+
+/// Solve a tridiagonal system (`sub[i]` below, `diag[i]` on, `sup[i]` above the diagonal) for one
+/// right-hand side. None when a pivot vanishes or the result is not finite.
+fn solve_tridiag(sub: &[f64], diag: &[f64], sup: &[f64], rhs: &[f64]) -> Option<Vec<f64>> {
+    let n = diag.len();
+    if n == 0 || sub.len() != n || sup.len() != n || rhs.len() != n {
+        return None;
+    }
+    let (mut c, mut d) = (vec![0.0; n], vec![0.0; n]);
+    if !diag[0].is_finite() || diag[0].abs() <= 1e-18 {
+        return None;
+    }
+    c[0] = sup[0] / diag[0];
+    d[0] = rhs[0] / diag[0];
+    for i in 1..n {
+        let m = diag[i] - sub[i] * c[i - 1];
+        if !m.is_finite() || m.abs() <= 1e-18 {
+            return None;
+        }
+        c[i] = if i + 1 < n { sup[i] / m } else { 0.0 };
+        d[i] = (rhs[i] - sub[i] * d[i - 1]) / m;
+    }
+    let mut x = vec![0.0; n];
+    x[n - 1] = d[n - 1];
+    for i in (0..n - 1).rev() {
+        x[i] = d[i] - c[i] * x[i + 1];
+    }
+    x.iter().all(|v| v.is_finite()).then_some(x)
+}
+
+/// Handles `(in, out)` for the free knots of a natural cubic spline through `knots`, whose first
+/// and last anchors are fixed boundaries. A boundary handle into the span (if it has one) fixes
+/// the tangent there; otherwise the spline is natural there. None when a chord is too short or the
+/// solve fails.
+fn spline_knot_handles(sp: &SubPath, knots: &[usize]) -> Option<Vec<(Point, Point)>> {
+    let n = knots.len();
+    if n < 3 {
+        return None;
+    }
+    let pts: Vec<Point> = knots.iter().map(|&i| sp.anchors[i].p).collect();
+    let deltas: Vec<f64> = pts.windows(2).map(|w| w[0].distance(w[1])).collect();
+    if deltas.iter().any(|&d| !d.is_finite() || d <= 1e-9) {
+        return None;
+    }
+    let left = sp.anchors[knots[0]].h_out;
+    let left = (left.distance(pts[0]) > 1e-9).then(|| (left - pts[0]) * (3.0 / deltas[0]));
+    let right = sp.anchors[knots[n - 1]].h_in;
+    let right = (right.distance(pts[n - 1]) > 1e-9).then(|| (pts[n - 1] - right) * (3.0 / deltas[n - 2]));
+    let (mut sub, mut diag, mut sup) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+    for i in 0..n {
+        if i == 0 {
+            if left.is_some() {
+                diag[0] = 2.0;
+                sup[0] = 1.0;
+            } else {
+                diag[0] = 1.0;
+            }
+        } else if i == n - 1 {
+            if right.is_some() {
+                sub[i] = 1.0;
+                diag[i] = 2.0;
+            } else {
+                diag[i] = 1.0;
+            }
+        } else {
+            sub[i] = deltas[i - 1];
+            diag[i] = 2.0 * (deltas[i - 1] + deltas[i]);
+            sup[i] = deltas[i];
+        }
+    }
+    let solve_axis = |vals: &[f64], d0: Option<f64>, d1: Option<f64>| -> Option<Vec<f64>> {
+        let mut rhs = vec![0.0; n];
+        for (i, slot) in rhs.iter_mut().enumerate() {
+            if i == 0 {
+                if let Some(d0) = d0 {
+                    *slot = 6.0 / deltas[0] * ((vals[1] - vals[0]) / deltas[0] - d0);
+                }
+            } else if i == n - 1 {
+                if let Some(d1) = d1 {
+                    let d = deltas[n - 2];
+                    *slot = 6.0 / d * (d1 - (vals[n - 1] - vals[n - 2]) / d);
+                }
+            } else {
+                *slot = 6.0 * ((vals[i + 1] - vals[i]) / deltas[i] - (vals[i] - vals[i - 1]) / deltas[i - 1]);
+            }
+        }
+        solve_tridiag(&sub, &diag, &sup, &rhs)
+    };
+    let xs: Vec<f64> = pts.iter().map(|p| p.x).collect();
+    let ys: Vec<f64> = pts.iter().map(|p| p.y).collect();
+    let mx = solve_axis(&xs, left.map(|v| v.x), right.map(|v| v.x))?;
+    let my = solve_axis(&ys, left.map(|v| v.y), right.map(|v| v.y))?;
+    let mut out = Vec::with_capacity(n - 2);
+    for i in 1..n - 1 {
+        let dx = (xs[i + 1] - xs[i]) / deltas[i] - deltas[i] * (2.0 * mx[i] + mx[i + 1]) / 6.0;
+        let dy = (ys[i + 1] - ys[i]) / deltas[i] - deltas[i] * (2.0 * my[i] + my[i + 1]) / 6.0;
+        let slope = Vec2::new(dx, dy);
+        let h_out = pts[i] + slope * (deltas[i] / 3.0);
+        let h_in = pts[i] - slope * (deltas[i - 1] / 3.0);
+        if !(h_in.x.is_finite() && h_in.y.is_finite() && h_out.x.is_finite() && h_out.y.is_finite()) {
+            return None;
+        }
+        out.push((h_in, h_out));
+    }
+    Some(out)
+}
+
+/// Handles `(in, out)` for every anchor of a closed all-curvature subpath from the periodic
+/// natural cubic spline through them. None when a chord is too short or the solve fails.
+fn spline_periodic_handles(sp: &SubPath) -> Option<Vec<(Point, Point)>> {
+    let n = sp.anchors.len();
+    if n < 3 {
+        return None;
+    }
+    let pts: Vec<Point> = sp.anchors.iter().map(|a| a.p).collect();
+    let deltas: Vec<f64> = (0..n).map(|i| pts[i].distance(pts[(i + 1) % n])).collect();
+    if deltas.iter().any(|&d| !d.is_finite() || d <= 1e-9) {
+        return None;
+    }
+    let (mut sub, mut diag, mut sup) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+    for i in 0..n {
+        let prev = deltas[(i + n - 1) % n];
+        let next = deltas[i];
+        sub[i] = if i > 0 { prev } else { 0.0 };
+        diag[i] = 2.0 * (prev + next);
+        sup[i] = if i + 1 < n { next } else { 0.0 };
+    }
+    // The two corner entries of the periodic system, solved with Woodbury's formula.
+    let w = deltas[n - 1];
+    let e0 = {
+        let mut v = vec![0.0; n];
+        v[0] = 1.0;
+        v
+    };
+    let elast = {
+        let mut v = vec![0.0; n];
+        v[n - 1] = 1.0;
+        v
+    };
+    let z0 = solve_tridiag(&sub, &diag, &sup, &e0)?;
+    let zl = solve_tridiag(&sub, &diag, &sup, &elast)?;
+    let m2 = [[1.0 + w * z0[n - 1], w * zl[n - 1]], [w * z0[0], 1.0 + w * zl[0]]];
+    let det = m2[0][0] * m2[1][1] - m2[0][1] * m2[1][0];
+    if !det.is_finite() || det.abs() <= 1e-18 {
+        return None;
+    }
+    let solve_axis = |vals: &[f64]| -> Option<Vec<f64>> {
+        let mut rhs = vec![0.0; n];
+        for (i, slot) in rhs.iter_mut().enumerate() {
+            let prev = (i + n - 1) % n;
+            let next = (i + 1) % n;
+            *slot = 6.0 * ((vals[next] - vals[i]) / deltas[i] - (vals[i] - vals[prev]) / deltas[prev]);
+        }
+        let x0 = solve_tridiag(&sub, &diag, &sup, &rhs)?;
+        let b = [w * x0[n - 1], w * x0[0]];
+        let w1 = (m2[1][1] * b[0] - m2[0][1] * b[1]) / det;
+        let w2 = (-m2[1][0] * b[0] + m2[0][0] * b[1]) / det;
+        let x: Vec<f64> = (0..n).map(|i| x0[i] - z0[i] * w1 - zl[i] * w2).collect();
+        x.iter().all(|v| v.is_finite()).then_some(x)
+    };
+    let xs: Vec<f64> = pts.iter().map(|p| p.x).collect();
+    let ys: Vec<f64> = pts.iter().map(|p| p.y).collect();
+    let mx = solve_axis(&xs)?;
+    let my = solve_axis(&ys)?;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let next = (i + 1) % n;
+        let prev = (i + n - 1) % n;
+        let dx = (xs[next] - xs[i]) / deltas[i] - deltas[i] * (2.0 * mx[i] + mx[next]) / 6.0;
+        let dy = (ys[next] - ys[i]) / deltas[i] - deltas[i] * (2.0 * my[i] + my[next]) / 6.0;
+        let slope = Vec2::new(dx, dy);
+        let h_out = pts[i] + slope * (deltas[i] / 3.0);
+        let h_in = pts[i] - slope * (deltas[prev] / 3.0);
+        if !(h_in.x.is_finite() && h_in.y.is_finite() && h_out.x.is_finite() && h_out.y.is_finite()) {
+            return None;
+        }
+        out.push((h_in, h_out));
+    }
+    Some(out)
+}
+
+/// Re-solve the handles of every curvature-style anchor of `sp` with a natural cubic spline
+/// through each run of them, so moving one anchor relaxes the whole run. Fixed anchors bound the
+/// runs and keep their handles; a one-point or degenerate run keeps the local rule. `moved` is the
+/// dragged anchor, whose own local fit stays when a run cannot be solved.
+fn reflow_curvature(sp: &mut SubPath, style: &[bool], moved: usize) {
+    let n = sp.anchors.len();
+    if n == 0 || !style.iter().any(|&s| s) {
+        return;
+    }
+    let local = |sp: &mut SubPath, free: &[usize]| {
+        for &j in free {
+            if j == moved {
+                continue;
+            }
+            if let Some(([h_in, h_out], _)) = neighbor_fit(sp, j) {
+                let a = &mut sp.anchors[j];
+                (a.h_in, a.h_out) = (h_in, h_out);
+            }
+        }
+    };
+    if sp.closed && (0..n).all(|i| style.get(i).copied().unwrap_or(false)) {
+        if let Some(handles) = spline_periodic_handles(sp) {
+            for (i, (h_in, h_out)) in handles.into_iter().enumerate() {
+                let a = &mut sp.anchors[i];
+                (a.h_in, a.h_out) = (h_in, h_out);
+            }
+            return;
+        }
+        local(sp, &(0..n).collect::<Vec<_>>());
+        return;
+    }
+    for (left, free, right) in style_runs(sp, style) {
+        if free.len() < 2 {
+            local(sp, &free);
+            continue;
+        }
+        let mut knots = vec![left];
+        knots.extend_from_slice(&free);
+        knots.push(right);
+        match spline_knot_handles(sp, &knots) {
+            Some(handles) => {
+                for (&j, (h_in, h_out)) in free.iter().zip(handles) {
+                    let a = &mut sp.anchors[j];
+                    (a.h_in, a.h_out) = (h_in, h_out);
+                }
+            }
+            None => local(sp, &free),
+        }
+    }
+}
+
 fn move_point(sp: &mut SubPath, i: usize, q: Point, reflow: bool) -> bool {
     let Some(&a) = sp.anchors.get(i) else { return false };
     if reflow && a.p == q {
@@ -353,7 +699,7 @@ fn move_point(sp: &mut SubPath, i: usize, q: Point, reflow: bool) -> bool {
     }
     let mut own = [a.h_in - a.p, a.h_out - a.p];
     let adjacent = neighbours(sp, i);
-    let curvature_style: Vec<bool> = if reflow { (0..sp.anchors.len()).map(|j| is_curvature_smooth(sp, j)).collect() } else { Vec::new() };
+    let curvature_style: Vec<bool> = if reflow { curvature_style_flags(sp) } else { Vec::new() };
     let previous_fits = if reflow { adjacent.map(|j| j.and_then(|j| neighbor_fit(sp, j).map(|fit| (sp.anchors[j], fit)))) } else { [None, None] };
     for (side, j) in adjacent.into_iter().enumerate() {
         let Some(b) = j.and_then(|j| sp.anchors.get_mut(j)) else { continue };
@@ -366,17 +712,6 @@ fn move_point(sp: &mut SubPath, i: usize, q: Point, reflow: bool) -> bool {
     let mut m = Anchor { p: q, h_in: q + own[0], h_out: q + own[1], kind: a.kind };
     if reflow {
         sp.anchors[i] = m;
-        // Every smooth curvature-style point on the subpath relaxes to the rule from the current
-        // positions; authored Pen handles and corners are left alone.
-        for j in 0..sp.anchors.len() {
-            if j == i || !curvature_style.get(j).copied().unwrap_or(false) {
-                continue;
-            }
-            if let Some(([h_in, h_out], _)) = neighbor_fit(sp, j) {
-                let b = &mut sp.anchors[j];
-                (b.h_in, b.h_out) = (h_in, h_out);
-            }
-        }
         for (j, before) in adjacent.into_iter().zip(previous_fits) {
             if let Some((j, (original, before))) = j.zip(before)
                 && !curvature_style.get(j).copied().unwrap_or(false)
@@ -400,6 +735,9 @@ fn move_point(sp: &mut SubPath, i: usize, q: Point, reflow: bool) -> bool {
         }
     }
     sp.anchors[i] = m;
+    if reflow {
+        reflow_curvature(sp, &curvature_style, i);
+    }
     true
 }
 
