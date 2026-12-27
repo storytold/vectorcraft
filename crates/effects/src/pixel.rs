@@ -177,8 +177,10 @@ pub enum PixelFx {
     /// a pixel at 4 (Draft), 6 (Good) or 8 (Best) `passes`, which leaves a fine grain.
     RadialBlur { amount: f64, zoom: bool, passes: u32, center: [f64; 2] },
     /// Blur › Smart Blur (Normal mode): the colors blurred over about `radius` where they differ by
-    /// less than `threshold` levels, within the object's outline; more `samples` (5, 7 or 9) blur
+    /// less than the blur limit, within the object's outline; more `samples` (5, 7 or 9) blur
     /// it more often.
+    /// Above 25, the blur limit grows more slowly at 5 times the square root of `threshold`
+    /// (50 levels at 100), while edge modes compare with the full `threshold`.
     /// The Edge Only `mode` draws the edges that `threshold` and `radius` find (`blur::smart_edges`)
     /// in white on black, and Overlay Edge draws them in white over the Normal result.
     SmartBlur { radius: f64, threshold: f64, samples: u32, mode: SmartBlurMode },

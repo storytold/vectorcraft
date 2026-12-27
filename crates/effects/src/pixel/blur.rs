@@ -298,9 +298,11 @@ fn smart_pass(src: &[f32], out: &mut [f32], w: usize, rows: bool, SmartSteps { b
 }
 
 /// Smart Blur (Normal mode): blurs the colors within `radius` points where they are closer than
-/// `threshold` levels, so that edges stay sharp. Each channel is blurred by itself in passes along the
+/// the blur limit, so that edges stay sharp. Each channel is blurred by itself in passes along the
 /// rows and then the columns ([`smart_pass`]), as many as `samples` says ([`smart_passes`]). The
 /// object keeps its coverage, and `px` is a pixel's size in points.
+/// Above 25, the blur limit grows more slowly at 5 times the square root of `threshold`
+/// (50 levels at 100), while edge modes compare with the full `threshold`.
 pub(super) fn smart(data: &mut [[u8; 4]], w: usize, h: usize, px: f64, radius: f64, threshold: f64, samples: u32) {
     let sigma = smart_sigma(radius) / px;
     let look = (SMART_TAIL * sigma).floor().min(w.max(h) as f64);

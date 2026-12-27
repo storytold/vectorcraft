@@ -210,7 +210,7 @@ fn texturizer_adds_its_relief_to_the_colors() {
 /// Radial Blur leaves a flat object flat, and its samples leave grain that a higher quality thins out.
 #[test]
 fn radial_blur_has_less_grain_at_a_higher_quality() {
-    let stripes = image(W, H, |x, _| gray(if x / 4 % 2 == 0 { 60 } else { 200 }));
+    let stripes = image(W, H, |x, _| gray(if (x / 4).is_multiple_of(2) { 60 } else { 200 }));
     let rough = |quality: &str| {
         let d = run("blur.radial", json!({"amount": 40, "quality": quality}), &stripes, (W, H));
         let step = |x: usize, y: usize| f64::from(at(&d, W, x, y)[0].abs_diff(at(&d, W, x, y + 1)[0]));
@@ -229,7 +229,7 @@ fn radial_blur_has_less_grain_at_a_higher_quality() {
 #[test]
 fn smart_blur_blurs_each_channel_by_itself() {
     let src = image(W, H, |x, y| {
-        let noise = if (x + y) % 2 == 0 { 0 } else { 10 };
+        let noise = if (x + y).is_multiple_of(2) { 0 } else { 10 };
         [if x < 60 { 40 } else { 200 }, 100 + noise, 150 - noise, 255]
     });
     let d = run("blur.smart", json!({}), &src, (W, H));

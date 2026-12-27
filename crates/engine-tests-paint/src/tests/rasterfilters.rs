@@ -87,8 +87,8 @@ const TEXTURE: [(&str, &str); 6] = [
     ("texture.texturizer", "{}"),
 ];
 
-/// Effect › Video (NTSC Colors leaves the striped art's legal colours as they are: see
-/// `ntsc_colors_draws_saturated_red_darker`).
+/// Effect › Video leaves out NTSC Colors because it hardly changes the striped art.
+/// See `ntsc_colors_draws_saturated_red_darker`.
 const VIDEO: [(&str, &str); 1] = [("video.deinterlace", r#"{"create": "interpolation"}"#)];
 
 /// A group of a red square and a darker red stripe across it; returns the group's id.
