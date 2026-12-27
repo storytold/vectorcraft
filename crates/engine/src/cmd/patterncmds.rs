@@ -1619,7 +1619,7 @@ impl<'a> RepeatExpansion<'a> {
             }
             NodeKind::Envelope { content, .. } if holds(content) => {
                 let left = &mut self.copies_left;
-                *art = super::live::envelope_art(d, art, false, (clipping, solid), |d, n| {
+                *art = super::live::envelope_art(d, art, false, (clipping, solid), label, |d, n| {
                     let expanded = vectorcraft_render::effects::expanded_live_group_charged(Some(d), n, left);
                     expanded.map(|(group, _)| group).ok_or_else(|| past_expansion_limit(label))
                 })?;

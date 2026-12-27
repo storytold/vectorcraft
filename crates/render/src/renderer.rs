@@ -244,6 +244,7 @@ impl Renderer {
             dim_images: None,
             host_outline_images: None,
             in_warp_piece: false,
+            in_warp_run: false,
             inline_depth: 0,
             open_symbols: Vec::new(),
             raster: vello_cpu::RasterizerSettings::default(),

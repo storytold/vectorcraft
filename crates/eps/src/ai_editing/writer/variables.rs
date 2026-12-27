@@ -366,9 +366,10 @@ impl Writer<'_> {
     /// variables when `n` was written as type (`typed`, see [`Self::typed`]), and graph
     /// variables when `n` was written as a graph (`graphed`, see [`Self::graphed`]). Only layers and
     /// objects of the document's own tree are bound, not copies of them (symbol art, live objects'
-    /// art, opacity masks' art, pattern tiles). In a live envelope's contents only type directly in
-    /// them is, to text variables (not type in a group inside them): the reader binds them to the
-    /// type it makes the envelope's contents of again.
+    /// art, opacity masks' art, pattern tiles), and the widened pieces written in place of them
+    /// ([`Self::warp_pieces`]). In a live envelope's contents only type directly in them is, to text
+    /// variables (not type in a group inside them): the reader binds them to the type it makes the
+    /// envelope's contents of again.
     /// An object with Crop Marks is written in a group with its marks: the group has its visibility
     /// variables, and the object in it the others ([`Self::bound_id`]). So is type in a group of its
     /// copies, each of which has the text variables, unless one of them is written as outlines
@@ -384,7 +385,8 @@ impl Writer<'_> {
         let Some(names) = doc.variables.bindings.get(&id) else { return vec![] };
         let contents = self.contents_level.filter(|contents| contents.level == (self.hidden, self.nest));
         let in_contents = contents.is_some();
-        let in_doc = doc.node(n.id).is_some_and(|d| std::ptr::eq(d, n));
+        let object = self.widened.get(&std::ptr::from_ref(n)).copied().unwrap_or(std::ptr::from_ref(n));
+        let in_doc = doc.node(n.id).is_some_and(|d| std::ptr::eq(d, object));
         let layered = !in_doc && !self.in_look && self.layered == Some(n.id);
         let own = (in_contents || (self.nest == 0 && self.hidden == 0)) && (in_doc || layered);
         // An object with an art style is written as it was before baking, with members that baking may
