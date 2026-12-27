@@ -173,6 +173,33 @@ fn arrow_keys_nudge_picked_spine_points_and_the_key_between_them() {
     assert_eq!(spec(&s, g), before);
 }
 
+/// A point picked on a blend's spine is let go once a command that adds a spine point commits, and stays let go
+/// when another command brings the number of points back. A canceled preview keeps it picked.
+#[test]
+fn a_picked_spine_point_is_let_go_when_another_edit_adds_one() {
+    use vectorcraft_tools::{PointerEvent, PointerKind, ToolKey};
+
+    let mut s = session();
+    let (_, _, g) = blend(&mut s);
+    s.execute("object.blend.spine.addAnchor", &json!({"id": g.0, "x": 55, "y": 5})).unwrap();
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    let view = ViewInfo::default();
+    s.select_tool("directSelection", view).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 55.0, 5.0), view).unwrap();
+    }
+    assert!(s.tool_claims_key(ToolKey::Down, view));
+    for commit in [false, true] {
+        s.begin_interaction("Add Spine Point").unwrap();
+        s.preview("object.blend.spine.addAnchor", &json!({"id": g.0, "x": 30, "y": 5})).unwrap();
+        if commit { s.commit_interaction() } else { s.cancel_interaction() }.unwrap();
+        assert_eq!(s.tool_claims_key(ToolKey::Down, view), !commit);
+    }
+    s.execute("object.blend.spine.removeAnchor", &json!({"id": g.0, "anchor": 2})).unwrap();
+    assert_eq!(spec(&s, g).spine.unwrap().subpaths[0].anchors.len(), 3);
+    assert!(!s.tool_claims_key(ToolKey::Down, view), "the picked point is gone, and another has its number");
+}
+
 #[test]
 fn dragging_a_spine_handle_keeps_only_the_original_picks() {
     use vectorcraft_tools::{Mods, Overlay, PointerEvent, PointerKind};

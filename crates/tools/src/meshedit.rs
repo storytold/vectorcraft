@@ -536,6 +536,12 @@ impl MeshEdit {
         Some(at)
     }
 
+    /// Where the picked point that [`Self::press_with_selection`] took is in the art of `cx`, until that press ends.
+    pub(crate) fn pressed_with_selection(&self, cx: &ToolContext) -> Option<Point> {
+        let (id, points) = self.click.as_ref()?;
+        EditPoints::drawn(cx.doc, *id)?.get(*points.first()?).map(|(at, _)| at)
+    }
+
     /// The end of a press on a picked point that [`Self::press_with_selection`] took; a click (no drag, not
     /// `dragged`) picks the point alone. Was there such a press?
     pub(crate) fn end_press_with_selection(&mut self, dragged: bool) -> bool {

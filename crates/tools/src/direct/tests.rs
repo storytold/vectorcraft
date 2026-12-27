@@ -1670,6 +1670,57 @@ fn the_arrow_keys_nudge_the_picked_spine_points() {
     assert_eq!(t.key(&c, ToolKey::Up, shift), moved(json!({"id": g.0, "anchor": 2, "x": 210.0, "y": 290.0, "with": [1]})));
 }
 
+/// A command that adds a spine point renumbers the others. The points picked before are let go, so an arrow key
+/// moves none of them, also after another command brings the number of points back.
+#[test]
+fn spine_points_picked_before_another_edit_added_one_are_let_go() {
+    let (before, g) = blend_doc_with_three_spine_points();
+    let mut after = before.clone();
+    let Some(NodeKind::Blend { spec, .. }) = after.node_mut(g).map(|n| &mut n.kind) else { panic!("blend") };
+    let spine = spec.spine.as_mut().unwrap();
+    spine.subpaths[0].anchors.insert(1, craft_geom::Anchor::corner(Point::new(130.0, 310.0)));
+    spec.key_anchors = vec![0, 3];
+    let mut s = Selection::default();
+    s.set([g]);
+    let p = paint();
+    let (c, edited) = (cx(&before, &s, &p), cx(&after, &s, &p));
+    let mut t = DirectSelectionTool::new(false);
+    t.pointer(&c, &PointerEvent::new(PointerKind::Down, 160.0, 310.0));
+    t.pointer(&c, &PointerEvent::new(PointerKind::Up, 160.0, 310.0));
+    let marked = |t: &DirectSelectionTool, c: &ToolContext| t.overlays(c).iter().any(|o| matches!(o, Overlay::Anchor { filled: true, .. }));
+    assert_eq!(t.after_command(&c), vec![]);
+    assert!(marked(&t, &c) && t.claims_key(&c, ToolKey::Right), "a command that left the spine alone");
+    assert!(!marked(&t, &edited) && !t.claims_key(&edited, ToolKey::Right));
+    assert_eq!(t.key(&edited, ToolKey::Right, Mods::default()), vec![]);
+    assert_eq!(t.after_command(&edited), vec![]);
+    assert!(!marked(&t, &c) && !t.claims_key(&c, ToolKey::Right), "as many points as before, and not the same ones");
+}
+
+/// A press on a mesh point picked with another object holds the point after an edit that the press entered, and
+/// the pointer when that edit moved the point.
+#[test]
+fn a_press_on_a_picked_mesh_point_holds_it_through_the_edit_it_enters() {
+    let (mut d, id, _, inner) = doc_with_mesh();
+    let other = add_mesh_at(&mut d, Point::new(600.0, 600.0));
+    let p = paint();
+    let mut selected = Selection::default();
+    selected.set([id, other]);
+    let shown = cx(&d, &selected, &p);
+    let mut moved = d.clone();
+    let NodeKind::Mesh(grid) = &mut moved.node_mut(id).unwrap().kind else { panic!("a mesh") };
+    grid.points.iter_mut().for_each(|q| q.p.x += 20.0);
+    let at = inner + Vec2::new(1.0, 0.0);
+    for (now, held) in [(&d, inner), (&moved, at)] {
+        let mut t = DirectSelectionTool::new(false);
+        t.pointer(&shown, &PointerEvent::new(PointerKind::Down, 80.0, 80.0));
+        t.pointer(&shown, &PointerEvent::new(PointerKind::Drag, 220.0, 220.0));
+        t.pointer(&shown, &PointerEvent::new(PointerKind::Up, 220.0, 220.0));
+        t.press_shown(&shown, &cx(now, &selected, &p), &PointerEvent::new(PointerKind::Down, at.x, at.y));
+        let State::MoveObject { grab, hold, .. } = t.state else { panic!("a press on a picked mesh point: {:?}", t.state) };
+        assert_eq!((grab, hold), (Some(held), held));
+    }
+}
+
 /// Picked spine points leave the arrow keys to the selection when more than their blend is selected,
 /// and when the blend is not selected, is locked or lies outside the isolated object.
 #[test]

@@ -2923,7 +2923,8 @@ impl Session {
 
     /// Let the active tool finish work a command from outside it ended ([`vectorcraft_tools::Tool::after_command`]):
     /// the Type tool and the Eyedropper clear a character range whose text is no longer selected,
-    /// and the Curvature Circle tool lets the pointer reach its circles after Deselect or a selection change.
+    /// the Curvature Circle tool lets the pointer reach its circles after Deselect or a selection change, and
+    /// Direct Selection lets go of the points it picked on a blend's spine that got or lost points.
     /// After `edit.undo` or `edit.redo` (`cmd`), the tool is told first, so the Type tool puts the
     /// caret where the step changed the text.
     pub(crate) fn after_command(&mut self, cmd: Option<&str>) {
@@ -2935,9 +2936,11 @@ impl Session {
             return;
         }
         let circle = self.tool.id() == vectorcraft_tools::curvature_circle::ID;
+        // A preview can still be canceled: these two hear of it when it commits.
+        let after_commit = circle || self.tool.holds_numbered_points();
         if self.in_tool_actions
-            || (circle && (self.previewing || self.in_interaction()))
-            || (!circle && !self.tool.wants_text() && self.tool.id() != "eyedropper")
+            || (after_commit && (self.previewing || self.in_interaction()))
+            || (!after_commit && !self.tool.wants_text() && self.tool.id() != "eyedropper")
         {
             return;
         }
