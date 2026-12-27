@@ -22,6 +22,13 @@ pub(super) const WHITE_KEY: u128 = 0x7717_e000_a1fa;
 /// Mixed into an image's cache key when a DeviceCMYK image there takes the output intent's profile.
 pub(super) const INTENT_KEY: u128 = 0x1e7e_0c3c_0b5a;
 
+/// Mixed into the cache key of an image's decoded samples when they leave out its soft mask, which is then
+/// the opacity mask of the image.
+pub(super) const SOFT_MASK_KEY: u128 = 0x50f7_3a5c_00a9;
+
+/// Mixed into an image's cache key for the grayscale image of its alpha.
+pub(super) const ALPHA_KEY: u128 = 0x5_3a5c;
+
 /// The name of the paths text imports as.
 pub(super) const TEXT_OUTLINES: &str = "<Text Outlines>";
 
@@ -41,8 +48,8 @@ pub(super) const MAX_NESTED: u32 = 8;
 /// A tiling pattern read this many times with the same art is taken to always draw it.
 pub(super) const PATTERN_REUSE: u32 = 16;
 
-/// The most objects one import makes (paths, images, lines of type, and the copies of mask art
-/// each masked object takes): half of what a saved document may hold to open again
+/// The most objects one import makes (paths, images and their opacity masks, lines of type, and the
+/// copies of mask art each masked object takes): half of what a saved document may hold to open again
 /// ([`vectorcraft_doc::node::MAX_READ_NODES`]: 4M, 512K in the web build), leaving room for the
 /// groups, clips and layers around them. A page of a million paths still comes in whole, as an
 /// SVG or CAD drawing of two million objects does. What it stops is a small file drawing one form
@@ -97,6 +104,16 @@ pub(super) const GROUP_TAKEN_APART: &str = "a see-through group that hides the a
 /// or the fill and stroke of one, overlap, is over other art of its knockout group.
 pub(super) const GROUP_SHOWS_BELOW: &str = "a group in a knockout group holds see-through art that overlaps: \
      the art below the group, which it should hide, may show through it";
+
+/// Warning: an object or a group with a soft mask stays inside a form with a transparency of its own, over
+/// other art of their knockout group.
+pub(super) const MASKS_SHOW_BELOW: &str = "art with a soft mask stays in a form with reduced opacity, a soft mask, a blend mode or isolation \
+     of its own in a knockout group, and can't take it from the form: the art below, which it should hide, may show through it";
+
+/// Warning: [`MAX_OBJECTS`] left no room for the group of an element of a knockout group that a color key,
+/// an explicit mask or an image mask bounds.
+pub(super) const MASK_HIDES_BELOW: &str = "the file draws more objects than can be imported: \
+     in a knockout group, the art under the clear parts of some images and image masks is hidden";
 
 /// Warning: the limits of an import left no room for a copy of a soft mask on each of two objects that
 /// overlap.

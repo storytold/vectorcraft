@@ -93,6 +93,9 @@ pub(super) struct MaskCopy {
     /// gradients, stops that color an image, one for each subpath and one for each 256 anchors of a path.
     /// The anchors, and the stops of the fills and strokes of an object, are shared until a copy changes.
     pub(super) unshared: usize,
+    /// How deep its objects nest, 1 for art that is one object. The art of a mask is one deeper than the
+    /// object it masks.
+    pub(super) depth: usize,
 }
 
 /// The text object that an object drawn through a soft mask is of.
@@ -959,11 +962,9 @@ pub(super) struct Builder<'p> {
     /// their objects may show through each other, and the optional content group of each object
     /// ([`Builder::knockout_elements`]).
     pub(super) plain_groups: HashMap<NodeId, Vec<Option<usize>>>,
-    /// The art of the opacity masks that belong to an image: its soft mask, stencil or color key, and
-    /// not a soft mask of the graphics state.
-    pub(super) image_masks: HashSet<NodeId>,
-    /// Those of the masks of `image_masks` that are the image mask of an area filled with a pattern
-    /// ([`Builder::fill_stencil`]).
+    /// The art of the opacity masks that bound the shape of what is painted: the image mask of an area
+    /// filled with a pattern ([`Builder::fill_stencil`]), and the color key, the explicit mask or, under
+    /// `/AIS`, the soft mask of an image ([`Builder::placed_image_mask`]). Any other soft mask is an opacity.
     pub(super) stencil_masks: HashSet<NodeId>,
     /// The page as walked by [`scan_page`], and how far the interpreter is through it.
     pub(super) scan: Scan<'p>,
