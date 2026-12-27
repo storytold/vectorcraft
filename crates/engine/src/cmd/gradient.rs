@@ -1041,10 +1041,20 @@ pub(crate) fn place_paint(paint: &Paint, p: &Value, bounds: Option<Rect>) -> Pai
         Some(_) => return paint.clone(),
     };
     let fitted = unplaced(paint);
-    match aspect {
+    let mut out = match aspect {
         Some(a) => apply_gradient_edit(&fitted, &json!({ "aspect": a }), bounds).unwrap_or(fitted),
         None => fitted,
+    };
+    if applies_swatch(p)
+        && let Some(orig) = g.geom
+        && let Paint::Gradient(out_gradient) = &mut out
+        && let Some(geom) = out_gradient.geom.as_mut()
+    {
+        // An imported gradient can have an aspect outside the range an explicit edit clamps to.
+        // Applying its swatch keeps the aspect it was saved with, as rendering does.
+        geom.aspect = orig.aspect;
     }
+    out
 }
 
 /// Apply the gradient edits in `p` to `paint` (pure; unit-tested).
@@ -2267,5 +2277,16 @@ mod tests {
         let paint = linked(&[(0.0, "#ffffff"), (1.0, "#000000")]);
         let reversed = json!({"stops": [{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}], "reverse": true});
         assert_eq!(swatch(&apply_gradient_edit(&paint, &reversed, None).unwrap()), None, "reversed stops unlink the swatch");
+    }
+
+    #[test]
+    fn a_swatch_keeps_a_radial_aspect_past_the_edit_range() {
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+        let mut paint = GradientPaint::new(Gradient::new(GradientKind::Radial, stops));
+        paint.swatch = Some("Thin".into());
+        paint.geom = Some(GradientGeom { start: Point::new(0.0, 0.0), end: Point::new(1.0, 0.0), aspect: 1000.0, focal: None });
+        let placed = place_paint(&Paint::Gradient(Box::new(paint)), &json!({"swatch": "Thin"}), Some(Rect::new(0.0, 0.0, 100.0, 100.0)));
+        let Paint::Gradient(g) = placed else { panic!("a gradient") };
+        assert_eq!(g.geom.expect("a placed gradient").aspect, 1000.0);
     }
 }

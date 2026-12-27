@@ -6,14 +6,16 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use craft_cdr::Warning;
 use craft_cdr::model::{self as cd, Pixels, Raster};
 use kurbo::{Affine, Point};
-use vectorcraft_color::Color;
 use vectorcraft_color::cms::Cms;
+use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::geom::{FillRule, PathData};
 use vectorcraft_doc::source_icc::cmyk_source;
-use vectorcraft_doc::{ImageObject, Node, NodeKind};
+use vectorcraft_doc::{Appearance, ImageObject, Node, NodeKind};
 
-use super::shapes::{Builder, affine, blend};
+use super::shapes::{Builder, affine, bez, blend, in_range};
 use crate::Result;
 use crate::load::{RasterImage, as_png, err, stored};
 
@@ -53,6 +55,19 @@ impl Builder {
             return None;
         };
         let mut n = Node::new(self.doc.alloc_id(), image_kind(stored, xf));
+        if let Some(clip) = &img.clip {
+            // The clip is in the bitmap's pixel space, as its matrix takes the pixels.
+            let path = PathData::from_bezpath(&(xf * bez(clip)));
+            if path.is_empty() || !in_range(&path) {
+                self.note(Warning::TooDeep);
+                self.bitmaps_left_out += 1;
+                return None;
+            }
+            let mut mask = Node::new(self.doc.alloc_id(), NodeKind::Path { path, rule: FillRule::EvenOdd, live: None, clipping: true, guide: false });
+            mask.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+            let children = vec![Arc::new(mask), Arc::new(n)];
+            n = Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: true });
+        }
         n.opacity = if img.opacity.is_finite() { img.opacity.clamp(0.0, 1.0) } else { 1.0 };
         n.blend = blend(img.blend);
         Some(Arc::new(n))
