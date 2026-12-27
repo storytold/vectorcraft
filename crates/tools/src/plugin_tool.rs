@@ -167,7 +167,7 @@ pub struct PluginTool {
     /// Why the tool stopped as the pointer left the canvas, for the next move or press to show.
     unsaid: Option<Action>,
     /// The failures before the last release, which the host may still refuse ([`REFUSED`]).
-    failures_before: u32,
+    failures_before: (u32, u32),
 }
 
 /// [`PluginTool`] for tool `id`, `None` for an id that isn't a plug-in's tool. The plug-in needn't be
@@ -210,7 +210,7 @@ impl PluginTool {
             failures: 0,
             hover_failures: 0,
             unsaid: None,
-            failures_before: 0,
+            failures_before: (0, 0),
         }
     }
 
@@ -340,7 +340,7 @@ impl PluginTool {
     /// The press: what the gesture acts on from here to its release.
     fn press(&mut self, cx: &ToolContext, kind: EventKind, ev: &PointerEvent) -> Vec<Action> {
         let mut acts = self.stop(None);
-        self.failures_before = 0;
+        self.failures_before = (0, 0);
         let p = match self.plugin() {
             Ok(p) => p,
             Err(e) => {
@@ -435,7 +435,7 @@ impl PluginTool {
         if drag.begun {
             acts.push(if objects.is_empty() { Action::Cancel } else { Action::Commit });
         }
-        self.failures_before = std::mem::take(&mut self.failures).saturating_add(std::mem::take(&mut self.hover_failures));
+        self.failures_before = (std::mem::take(&mut self.failures), std::mem::take(&mut self.hover_failures));
         self.guides.clear();
         self.drag = None;
         acts
@@ -536,8 +536,9 @@ impl Tool for PluginTool {
     fn hover_ended(&mut self, cx: &ToolContext) {
         let Some(last) = self.hovered.take() else { return };
         let Ok(p) = self.plugin() else { return self.guides.clear() };
+        let replaced = self.serial != p.serial();
         self.meet(&p);
-        if self.stopped() || self.state.0 != cx.revision.0 || !p.manifest().permissions().contains(&Permission::UiHover) {
+        if replaced || self.stopped() || last.revision.0 != cx.revision.0 || !p.manifest().permissions().contains(&Permission::UiHover) {
             return self.guides.clear();
         }
         self.unsaid = self.hover_event(cx, &p, Gesture { kind: EventKind::HoverEnd, ..last.gesture }).pop();
@@ -639,8 +640,9 @@ impl Tool for PluginTool {
 
     fn notify(&mut self, _cx: &ToolContext, what: &str) {
         if what == REFUSED {
-            self.failures = self.failures.max(self.failures_before).saturating_add(1);
-            self.failures_before = 0;
+            let (failures, hover_failures) = std::mem::take(&mut self.failures_before);
+            self.failures = self.failures.max(failures).saturating_add(1);
+            self.hover_failures = self.hover_failures.max(hover_failures);
             self.drag = None;
             self.guides.clear();
             self.state = (0, Value::Null);
@@ -910,6 +912,57 @@ mod tests {
         t.pointer(&cx, &ev(PointerKind::Up, 1.0, 1.0));
         assert!((1..MAX_FAILURES).all(|x| fail(&mut t, x).is_empty()), "the click started the count again");
         assert_eq!(names(&fail(&mut t, MAX_FAILURES)), ["status"]);
+    }
+
+    #[test]
+    fn a_refused_release_keeps_hover_failures_separate() {
+        use vectorcraft_plugins::steady::{EVENT_WALL_TIME_MS, with_time_passed};
+
+        let (d, s, p) = (Document::new(100.0, 100.0), Selection::default(), Default::default());
+        let cx = cx(&d, &s, &p);
+        let guide = r#"{"guides":[{"points":[[0,0],[5,5]]}]}"#;
+        let drawn = format!(r#"{{"objects":[{SQUARE}]}}"#);
+        let answers = [("hover", guide), ("down", "{}"), ("up", drawn.as_str())];
+        let id = "tools.hover.refused";
+        install(&module::tool(&manifest(id, hovering(&["doc.write"])), &answers));
+        let mut t = PluginTool::new(id, Map::new());
+        let fail = |t: &mut PluginTool, x| with_time_passed(EVENT_WALL_TIME_MS, || t.pointer(&cx, &ev(PointerKind::Move, x, 1.0)));
+        assert!(fail(&mut t, 1.0).is_empty());
+        t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0));
+        assert_eq!(names(&t.pointer(&cx, &ev(PointerKind::Up, 1.0, 1.0))), ["begin", "preview", "commit"]);
+        t.notify(&cx, REFUSED);
+        assert_eq!((t.failures, t.hover_failures), (1, 1));
+        t.pointer(&cx, &ev(PointerKind::Move, 1.0, 1.0));
+        assert_eq!(t.overlays(&cx).len(), 1, "the hover succeeded");
+        assert!(fail(&mut t, 2.0).is_empty());
+        assert!(status(&fail(&mut t, 3.0)).contains("The tool stopped"));
+    }
+
+    #[test]
+    fn a_hover_end_skips_a_replaced_plugin_or_another_document() {
+        let (d, s, p) = (Document::new(100.0, 100.0), Selection::default(), Default::default());
+        let at = ev(PointerKind::Move, 1.0, 1.0);
+        let guide = r#"{"guides":[{"points":[[0,0],[5,5]]}]}"#;
+        let end = r#"{"guides":[{"points":[[0,0],[9,9]]}],"state":"hoverEnd ran"}"#;
+        let id = "tools.hover.changed";
+        let m = manifest(id, hovering(&[]));
+        install(&module::tool(&m, &[("hover", guide), ("hoverEnd", end)]));
+        let mut t = PluginTool::new(id, Map::new());
+        let original = cx(&d, &s, &p);
+        t.pointer(&original, &at);
+        assert_eq!(t.guides.len(), 1);
+
+        let other_doc = Document::new(100.0, 100.0);
+        let mut other = cx(&other_doc, &s, &p);
+        other.revision.0 += 1;
+        t.hover_ended(&other);
+        assert!(t.guides.is_empty() && t.state.1.is_null(), "the document changed");
+
+        t.pointer(&original, &at);
+        assert_eq!(t.guides.len(), 1);
+        install(&module::tool(&m, &[("hoverEnd", end)]));
+        t.hover_ended(&original);
+        assert!(t.guides.is_empty() && t.state.1.is_null(), "the plug-in was replaced");
     }
 
     /// A press that goes to another tool and a plug-in that was replaced leave no hover guide.

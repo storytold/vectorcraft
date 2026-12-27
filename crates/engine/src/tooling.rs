@@ -2345,8 +2345,7 @@ impl Session {
         self.with_tool_cx(view, |t, cx| t.hover_ended(cx));
     }
 
-    /// A press on the canvas went to the view tools and not to the active tool
-    /// ([`vectorcraft_tools::Tool::press_elsewhere`]).
+    /// A press on the canvas went elsewhere ([`vectorcraft_tools::Tool::press_elsewhere`]).
     pub fn tool_press_elsewhere(&mut self) {
         self.borrowed_handle_hover = None;
         self.tool.press_elsewhere();

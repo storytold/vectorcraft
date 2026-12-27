@@ -452,8 +452,8 @@ pub trait Tool: Send {
     fn nudged_along(&self, _cx: &ToolContext) -> Vec<Value> {
         vec![]
     }
-    /// A press on the canvas did not reach the tool: it went to the view tools (held Space, the
-    /// middle button), or with Cmd/Ctrl held to the selection tool the session lends. The Live Paint Bucket counts it among the clicks a triple-click compares.
+    /// A press on the canvas went to a view tool, the borrowed selection tool, or the Plane
+    /// Switching Widget. The Live Paint Bucket counts it among the clicks a triple-click compares.
     fn press_elsewhere(&mut self) {}
     /// Time passes while the pointer button is held (`dt` seconds since the last tick, whether or
     /// not the pointer moved): tools that keep working while the brush holds still (Twirl, Pucker,

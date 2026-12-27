@@ -1304,6 +1304,13 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
         (PressPhase::Idle, _) | (_, None) => None,
         (_, Some(view)) => pointer.map(|p| view.to_doc(p)),
     };
+    // Clear plug-in guides before a pointer leave can send hoverEnd.
+    if app.ui.screen_mode == 3 && plugin_tool(app) {
+        app.session.tool_press_elsewhere();
+        if app.canvas.tool_hover != ToolHover::None {
+            app.canvas.tool_hover = ToolHover::Pending;
+        }
+    }
     let free = app.canvas.grab.is_none() && !ToolHost::in_gesture(ui.ctx(), pass.id);
     if app.hover_doc.is_none() || !pointer.zip(view).is_some_and(|(at, view)| view.rect.contains(at)) {
         app.canvas.tool_hover = ToolHover::None;
@@ -1335,13 +1342,6 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
             } else {
                 ui.ctx().request_repaint();
             }
-        }
-    }
-    // The guides a plug-in's tool showed before Presentation Mode go without running it, and come back after it.
-    if app.ui.screen_mode == 3 && plugin_tool(app) {
-        app.session.tool_press_elsewhere();
-        if app.canvas.tool_hover != ToolHover::None {
-            app.canvas.tool_hover = ToolHover::Pending;
         }
     }
     // Rearrange waiting for its click: dropped with its document or tool, and from the next pass Enter places it.

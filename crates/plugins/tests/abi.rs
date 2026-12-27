@@ -1494,6 +1494,25 @@ fn a_hover_event_has_a_smaller_budget_than_a_press() {
     assert!(refused.contains("ui.hover"), "{refused}");
 }
 
+#[test]
+fn hover_events_stop_at_the_runtime_deadline() {
+    use vectorcraft_plugins::steady::{EVENT_WALL_TIME_MS, with_time_passed};
+    use vectorcraft_plugins::tool::{self, EventKind, Gesture, Given};
+
+    let manifest = r#"{"id":"test.tool.deadline","name":"T","version":"1.0.0","abi":1,"api":10,"kind":"tool","toolGroup":"pen","permissions":["ui.tool","ui.hover"]}"#;
+    let plugin = Plugin::load(&build(&tpl::returning(manifest, "{}")), Limits::default()).unwrap();
+    let at = craft_geom::Point::new(1.0, 2.0);
+    let params = serde_json::Map::new();
+    for kind in [EventKind::Hover, EventKind::HoverEnd] {
+        let gesture =
+            Gesture { kind, press: at, pos: at, shift: false, alt: false, cmd: false, pressure: 0.0, steps: [0, 0], tolerance: 4.0, moved: false };
+        let given = Given { gesture, state: &Value::Null, params: &params, objects: None, selection: None };
+        let run = || tool::run(&plugin, &given).map(drop);
+        assert_eq!(with_time_passed(EVENT_WALL_TIME_MS / 2, run), Ok(()));
+        assert_eq!(with_time_passed(EVENT_WALL_TIME_MS, run), Err(Error::Limit(TIME_BUDGET.into())));
+    }
+}
+
 /// The start function, both `vc_alloc` calls and `vc_run` of a tool share one event's budget of
 /// 200,000 instructions: work that fits it in any one of them doesn't fit twice.
 #[test]
