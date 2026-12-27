@@ -1491,10 +1491,7 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
     }
     // The handles of anchors selected in paths other than the edited one, which `HandlesShown::All` has drawn already.
     for path in set.paths {
-        if matches!(set.handles, HandlesShown::All)
-            || set.selection.path == Some(path.key)
-            || !selected.listed.contains(&path.key)
-        {
+        if matches!(set.handles, HandlesShown::All) || set.selection.path == Some(path.key) || !selected.listed.contains(&path.key) {
             continue;
         }
         let own = PathSelection::new(Some(path.key), Vec::new(), None);
