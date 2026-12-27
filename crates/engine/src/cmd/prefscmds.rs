@@ -354,6 +354,13 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         bool
     ),
     p!(
+        "hideAnchorsWithSelectionAndShapeTools",
+        "Selection & Anchor Display",
+        "Anchor Points, Handle, and Bounding Box Display",
+        "Hide Anchor Points with the Selection and Shape Tools",
+        bool
+    ),
+    p!(
         "hideCornerWidgetAbove",
         "Selection & Anchor Display",
         "Anchor Points, Handle, and Bounding Box Display",

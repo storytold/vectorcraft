@@ -153,6 +153,7 @@ fn a_top_object_envelope_shows_its_outlines_anchors() {
 /// new state, and the outline's revision follows the paths, the key and the colour it is given.
 fn no_stale_marks_after_a_change(tool: &str) {
     let (mut app, curve) = scene();
+    app.session.prefs.hide_anchors_with_selection_and_shape_tools = false;
     app.select_tool(tool);
     let all = app.session.active().unwrap().selection.objects.clone();
     let ids = |list: &[NodeId]| json!({"ids": list.iter().map(|i| i.0).collect::<Vec<_>>()});
@@ -534,6 +535,7 @@ fn the_art_a_clip_group_clips_shows_whole_when_picked() {
 #[test]
 fn a_clip_group_over_a_huge_path_shows_its_clipping_path() {
     let mut app = blank();
+    app.session.prefs.hide_anchors_with_selection_and_shape_tools = false;
     let n = OVERLAY_MAX_ANCHORS + 10;
     let points = (0..n).map(|i| format!("L{} {}", 20.0 + 360.0 * i as f64 / n as f64, 100 + (i % 2) * 50)).collect::<String>();
     let huge = id_of(&app.run("path.create", json!({"d": format!("M20 20 {points} Z")})).unwrap());
@@ -549,6 +551,7 @@ fn a_clip_group_over_a_huge_path_shows_its_clipping_path() {
 #[test]
 fn a_huge_selection_shows_its_bounds_instead_of_every_outline() {
     let mut app = blank();
+    app.session.prefs.hide_anchors_with_selection_and_shape_tools = false;
     let points = |n: usize| (0..n).map(|i| format!("L{} {}", 20.0 + 360.0 * i as f64 / n as f64, 100 + (i % 2) * 50)).collect::<String>();
     app.run("path.create", json!({"d": format!("M20 20 {} Z", points(OVERLAY_MAX_ANCHORS + 10))})).unwrap();
     let color = c32(app.session.active().unwrap().doc.layer_color(app.session.active().unwrap().selection.objects[0]));
@@ -731,6 +734,7 @@ fn the_baselines_of_point_type_count_toward_the_outline_limit() {
 fn a_selected_group_leaves_its_hidden_members_unmarked() {
     let png = red_png("selection-hidden");
     let mut app = blank();
+    app.session.prefs.hide_anchors_with_selection_and_shape_tools = false;
     let left = id_of(&app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 20, "height": 20})).unwrap());
     let right = id_of(&app.run("shape.rectangle", json!({"x": 330, "y": 230, "width": 20, "height": 20})).unwrap());
     let hidden = id_of(&app.run("shape.rectangle", json!({"x": 120, "y": 100, "width": 40, "height": 40})).unwrap());
@@ -766,6 +770,7 @@ fn a_selected_group_leaves_its_hidden_members_unmarked() {
 #[test]
 fn a_selected_group_leaves_out_its_guides_while_guides_are_hidden() {
     let mut app = blank();
+    app.session.prefs.hide_anchors_with_selection_and_shape_tools = false;
     let path = id_of(&app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 20, "height": 20})).unwrap());
     let guide = id_of(&app.run("shape.rectangle", json!({"x": 200, "y": 150, "width": 40, "height": 40})).unwrap());
     app.run("select.set", json!({"ids": [guide.0]})).unwrap();
@@ -916,8 +921,8 @@ fn the_anchors_of_a_container_selected_whole_draw_selected() {
     assert!(shown.paths.is_empty() && all_selected(&shown.selection) == 0, "no member's handles show");
 }
 
-/// The Selection tool shows a path selected whole with every anchor selected and no direction handles; Direct
-/// Selection shows the same path's handles, and a partial selection's anchors keep theirs under either tool.
+/// With Hide Anchor Points with the Selection and Shape Tools off, the Selection tool shows a path selected whole with
+/// every anchor selected and no direction handles; Direct Selection shows the same path's handles, and a partial selection's anchors keep theirs under either tool.
 #[test]
 fn the_selection_tool_shows_a_whole_paths_anchors_without_handles() {
     let (mut app, curve) = scene();
@@ -925,6 +930,7 @@ fn the_selection_tool_shows_a_whole_paths_anchors_without_handles() {
         let NodeKind::Path { path, .. } = &app.session.active().unwrap().doc.node(curve).unwrap().kind else { panic!("a path") };
         path.anchor_count()
     };
+    app.session.prefs.hide_anchors_with_selection_and_shape_tools = false;
     app.select_tool("selection");
     app.run("select.set", json!({"ids": [curve.0]})).unwrap();
     let shown = marks(&app);
@@ -942,6 +948,170 @@ fn the_selection_tool_shows_a_whole_paths_anchors_without_handles() {
     let partial = marks(&app);
     assert!(partial.plain.is_empty(), "a partial selection keeps its anchor's handles");
     assert_eq!(partial.selection.anchors, vec![KnotRef::new(0, 2)]);
+}
+
+/// The Selection tool and a shape tool show a large group's outline and bounding box without its members' anchors, and
+/// other tools show the anchors. With Hide Anchor Points with the Selection and Shape Tools off, every tool shows them.
+#[test]
+fn the_selection_and_shape_tools_hide_the_anchors_of_a_large_group() {
+    let mut app = blank();
+    let ids: Vec<u64> = (0..200)
+        .map(|i| {
+            let (x, y) = (10 + (i % 20) * 18, 10 + (i / 20) * 25);
+            id_of(&app.run("shape.rectangle", json!({"x": x, "y": y, "width": 10, "height": 10})).unwrap()).0
+        })
+        .collect();
+    app.run("select.set", json!({"ids": ids})).unwrap();
+    let group = id_of(&app.run("object.group", json!({})).unwrap());
+    app.run("select.set", json!({"ids": [group.0]})).unwrap();
+    for tool in ["selection", "rectangle"] {
+        app.select_tool(tool);
+        assert!(shown_paths(&marks(&app)).is_empty(), "{tool} shows no anchors");
+        assert!(super::super::widgets::bounding_box(&mut app, tool).is_some(), "{tool} shows the bounding box");
+        let outlined = seen(&app);
+        assert!(!outlined.is_empty(), "{tool} shows the outlines");
+
+        app.run("prefs.set", json!({"key": "hideAnchorsWithSelectionAndShapeTools", "value": false})).unwrap();
+        assert_eq!(all_selected(&marks(&app).plain_selection), 4 * ids.len(), "{tool} shows every member's anchors");
+        assert_eq!(seen(&app), outlined, "{tool} keeps the outlines");
+        app.run("prefs.set", json!({"key": "hideAnchorsWithSelectionAndShapeTools", "value": true})).unwrap();
+    }
+    for tool in ["directSelection", "lineSegment"] {
+        app.select_tool(tool);
+        assert_eq!(app.session.tool_id(), tool);
+        assert_eq!(all_selected(&marks(&app).plain_selection), 4 * ids.len(), "{tool} shows every member's anchors");
+    }
+}
+
+/// Where the anchors of whole objects are hidden, a mark stays where nothing else shows the selection: on a path of one
+/// anchor, and on the subpaths of a path whose points are all in one place.
+#[test]
+fn hidden_anchors_leave_the_marks_of_points_without_an_outline() {
+    let mut app = blank();
+    app.select_tool("selection");
+    let point = id_of(&app.run("path.create", json!({"d": "M40 40"})).unwrap());
+    app.run("select.set", json!({"ids": [point.0]})).unwrap();
+    assert_eq!(all_selected(&marks(&app).plain_selection), 1, "the lone anchor is marked");
+
+    let line = id_of(&app.run("path.create", json!({"d": "M100 40 L150 40"})).unwrap());
+    let (alone, doubled) = (Point::new(120.0, 80.0), Point::new(140.0, 80.0));
+    let st = app.session.active_mut().unwrap();
+    let NodeKind::Path { path, .. } = &mut Arc::make_mut(&mut st.doc).node_mut(line).unwrap().kind else { panic!("a path") };
+    // The outer handle of an open path's end is not part of its outline; a handle inside it is, unless it is too short
+    // to bend the line.
+    let mut collapsed = SubPath::polyline(&[doubled, doubled], false);
+    collapsed.anchors.first_mut().unwrap().h_in = Point::new(170.0, 60.0);
+    collapsed.anchors.first_mut().unwrap().h_out = Point::new(doubled.x + craft_geom::EPS / 2.0, doubled.y);
+    let mut looped = SubPath::polyline(&[doubled, doubled], false);
+    looped.anchors.first_mut().unwrap().h_out = Point::new(170.0, 60.0);
+    path.subpaths.extend([SubPath::polyline(&[alone], false), collapsed, looped]);
+    app.run("select.set", json!({"ids": [line.0]})).unwrap();
+    let shown = marks(&app);
+    let selected: Vec<Point> = shown
+        .plain_selection
+        .others
+        .iter()
+        .flat_map(|(_, knots)| knots)
+        .map(|knot| shown.plain[0].knot(*knot).expect("a selected anchor is one of the path's").anchor)
+        .collect();
+    assert_eq!(selected, [alone, doubled, doubled], "the anchors of the line and the loop are hidden");
+}
+
+/// With Hide Anchor Points with the Selection and Shape Tools on, anchors and segments picked with Direct Selection still
+/// show under the Selection tool, as they do with it off.
+#[test]
+fn hidden_anchors_leave_the_marks_of_picked_anchors_and_segments() {
+    let (mut app, curve) = scene();
+    app.select_tool("selection");
+    app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    let selection = |app: &mut VectorcraftApp, hide: bool| {
+        app.session.prefs.hide_anchors_with_selection_and_shape_tools = hide;
+        let shown = marks(app);
+        (shown.paths.len(), shown.plain.len(), shown.selection.anchors.clone(), shown.selection.segment)
+    };
+    app.run("select.anchors", json!({"id": curve.0, "anchors": [[0, 2]], "mode": "set"})).unwrap();
+    let picked = selection(&mut app, true);
+    assert_eq!(picked.2, vec![KnotRef::new(0, 2)]);
+    assert_eq!(picked, selection(&mut app, false), "a picked anchor");
+
+    let picks = &mut app.session.active_mut().unwrap().selection;
+    picks.anchors.clear();
+    picks.segments.insert(curve, [(0, 1)].into_iter().collect());
+    let picked = selection(&mut app, true);
+    assert_eq!(picked.3, Some(KnotRef::new(0, 1)));
+    assert_eq!(picked, selection(&mut app, false), "a picked segment");
+}
+
+/// The Selection tool hides the points of a gradient mesh, an envelope and a blend's spine with the anchors of paths,
+/// while their lines stay.
+#[test]
+fn the_selection_tool_hides_the_points_of_meshes_envelopes_and_spines() {
+    let rectangle = json!({"x": 100, "y": 100, "width": 100, "height": 50});
+    let mut mesh = blank();
+    mesh.run("shape.rectangle", rectangle.clone()).unwrap();
+    mesh.run("object.mesh.create", json!({"rows": 2, "cols": 2})).unwrap();
+    let mut envelope = blank();
+    let art = id_of(&envelope.run("shape.rectangle", rectangle.clone()).unwrap());
+    let top = id_of(&envelope.run("path.create", json!({"d": "M100 100 L150 80 L200 100 L200 150 L100 150 Z"})).unwrap());
+    envelope.run("select.set", json!({"ids": [art.0, top.0]})).unwrap();
+    envelope.run("object.envelope.makeWithTopObject", json!({})).unwrap();
+    let mut warp = blank();
+    warp.run("shape.rectangle", rectangle).unwrap();
+    warp.run("object.envelope.makeWithWarp", json!({"style": "arc", "bend": 20})).unwrap();
+    let mut blend = blank();
+    let (whole, _) = turned_bar(&mut blend);
+    blend.run("select.set", json!({"ids": [whole.0]})).unwrap();
+    for (mut app, what) in [(mesh, "a mesh"), (envelope, "an envelope"), (warp, "a warp"), (blend, "a blend")] {
+        app.select_tool("selection");
+        let outlined = seen(&app);
+        assert!(!outlined.is_empty() && shown_paths(&marks(&app)).is_empty(), "{what} shows its lines without its points");
+        app.session.prefs.hide_anchors_with_selection_and_shape_tools = false;
+        assert!(!marks(&app).paths.is_empty(), "{what} shows its points");
+        assert_eq!(seen(&app), outlined, "{what} keeps its lines");
+    }
+}
+
+/// An envelope made with a top path that has a lone point keeps that point's mark under the Selection tool, since no
+/// line shows it, and so does a mesh envelope of a lone point.
+#[test]
+fn hidden_anchors_leave_the_mark_of_an_envelopes_lone_point() {
+    let mut app = blank();
+    let art = id_of(&app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 50})).unwrap());
+    let top = id_of(&app.run("path.create", json!({"d": "M100 100 L200 100 L200 150 L100 150 Z"})).unwrap());
+    let alone = Point::new(260.0, 180.0);
+    let st = app.session.active_mut().unwrap();
+    let NodeKind::Path { path, .. } = &mut Arc::make_mut(&mut st.doc).node_mut(top).unwrap().kind else { panic!("a path") };
+    path.subpaths.push(SubPath::polyline(&[alone], false));
+    app.run("select.set", json!({"ids": [art.0, top.0]})).unwrap();
+    app.run("object.envelope.makeWithTopObject", json!({})).unwrap();
+    app.select_tool("selection");
+    let anchors = marks(&app);
+    let shown: Vec<Point> = shown_paths(&anchors).into_iter().flat_map(|p| &p.subpaths).flat_map(|sp| &sp.knots).map(|k| k.anchor).collect();
+    assert_eq!(shown, [alone]);
+
+    // A mesh over a lone point has all its points there.
+    let point = id_of(&app.run("path.create", json!({"d": "M40 40"})).unwrap());
+    app.run("select.set", json!({"ids": [point.0]})).unwrap();
+    app.run("object.envelope.makeWithMesh", json!({"rows": 1, "cols": 1})).unwrap();
+    assert!(!shown_paths(&marks(&app)).is_empty(), "the mesh's points show where it is");
+}
+
+/// Turning Hide Anchor Points with the Selection and Shape Tools on or off changes the marks the canvas keeps in the next
+/// frame.
+#[test]
+fn the_canvas_follows_the_preference_that_hides_anchors() {
+    let (mut app, curve) = canvas_app();
+    app.select_tool("selection");
+    app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    let ctx = crate::testing::ui_context();
+    let mut anchored = |hide: bool| {
+        app.run("prefs.set", json!({"key": "hideAnchorsWithSelectionAndShapeTools", "value": hide})).unwrap();
+        canvas_frame(&mut app, &ctx, vec![]);
+        let kept = app.canvas.selection_marks.as_ref().expect("the canvas drew the selection's marks");
+        assert!(!kept.outlines.is_empty(), "the outline shows");
+        !shown_paths(&kept.anchors).is_empty()
+    };
+    assert_eq!([anchored(false), anchored(true), anchored(false)], [true, false, true]);
 }
 
 /// A lone anchor selected whole under the Selection tool is drawn with its handles retracted, since the overlay shows
@@ -962,6 +1132,7 @@ fn a_lone_anchor_selected_whole_shows_no_handles() {
     assert!(knots.iter().all(|k| k.in_ctrl == k.anchor && k.out_ctrl == k.anchor), "the lone anchor's handles are retracted");
 
     // Two anchors keep their handles in the marks: the overlay shows none while more than one is selected.
+    app.session.prefs.hide_anchors_with_selection_and_shape_tools = false;
     let curve = id_of(&app.run("path.create", json!({"d": "M40 140 C60 110 90 110 110 140"})).unwrap());
     app.run("select.set", json!({"ids": [curve.0]})).unwrap();
     let two = marks(&app);
@@ -1842,6 +2013,7 @@ fn large_handle_ends_keep_the_anchor_side_when_the_theme_gives_no_small_end() {
 #[test]
 fn anchors_are_smaller_under_the_selection_tool_than_under_the_tools_that_edit_them() {
     let (mut app, _) = scene();
+    app.session.prefs.hide_anchors_with_selection_and_shape_tools = false;
     let mut size_under = |tool: &str| {
         app.select_tool(tool);
         assert!(!shown_paths(&marks(&app)).is_empty(), "{tool} shows the selection's anchors");
@@ -1877,6 +2049,7 @@ fn the_outline_revision_follows_what_is_drawn() {
 #[test]
 fn an_empty_selection_has_no_marks() {
     let (mut app, _) = scene();
+    app.session.prefs.hide_anchors_with_selection_and_shape_tools = false;
     assert!(!seen(&app).is_empty() && !shown_paths(&marks(&app)).is_empty());
     app.run("select.none", json!({})).unwrap();
     assert!(seen(&app).is_empty() && shown_paths(&marks(&app)).is_empty());
@@ -2016,6 +2189,7 @@ fn kept_like(overlay: &[egui::Shape], marks: Vec<egui::Shape>, ctx: &egui::Conte
 #[test]
 fn the_anchor_marks_paint_what_the_bezier_overlay_paints() {
     let (mut app, curve) = scene();
+    app.session.prefs.hide_anchors_with_selection_and_shape_tools = false;
     let ctx = crate::testing::ui_context();
     let compare = |app: &mut VectorcraftApp, case: &str, extra_marks: usize, change: &dyn Fn(&mut Anchors)| {
         canvas_frame(app, &ctx, vec![]);
@@ -2195,6 +2369,7 @@ fn spikes(shapes: &[egui::Shape], ctx: &egui::Context) -> usize {
 #[test]
 fn a_corner_that_turns_back_draws_no_spike_when_selected() {
     let mut app = blank();
+    app.session.prefs.hide_anchors_with_selection_and_shape_tools = false;
     app.ui.task_bar = false;
     app.canvas.worker_started = true;
     let sliver = id_of(&app.run("path.create", json!({"d": "M100 100 L300 100 L100 100.3 Z"})).unwrap());
@@ -2226,6 +2401,7 @@ fn a_corner_that_turns_back_draws_no_spike_when_selected() {
 #[test]
 fn a_selected_path_is_outlined_once() {
     let mut app = blank();
+    app.session.prefs.hide_anchors_with_selection_and_shape_tools = false;
     app.ui.task_bar = false;
     app.canvas.worker_started = true;
     // A triangle, so the bounding box does not trace it too.
@@ -2377,6 +2553,7 @@ type Reached = (craft_geom::Rect, Vec<(usize, usize)>, Vec<Option<String>>);
 fn press_and_tab(tool: &str, overlay: bool) -> Reached {
     OVERLAY_MARKS.with(|on| on.set(overlay));
     let (mut app, curve) = canvas_app();
+    app.session.prefs.hide_anchors_with_selection_and_shape_tools = false;
     app.select_tool(tool);
     app.run("select.set", json!({"ids": [curve.0]})).unwrap();
     let ctx = crate::testing::ui_context();
@@ -2438,6 +2615,7 @@ fn kept(app: &VectorcraftApp) -> (Vec<Vec<craft_geom::Rect>>, usize) {
 #[test]
 fn the_canvas_builds_the_selection_marks_once_per_change() {
     let (mut app, curve) = scene();
+    app.session.prefs.hide_anchors_with_selection_and_shape_tools = false;
     let ctx = crate::testing::ui_context();
     let frames = |app: &mut VectorcraftApp, n: usize| {
         let before = MARKS_BUILT.with(std::cell::Cell::get);
@@ -2514,6 +2692,7 @@ fn kept_marks_are_current(app: &VectorcraftApp) -> bool {
 #[test]
 fn a_move_of_the_selection_moves_its_marks_without_building_them() {
     let (mut app, _) = scene();
+    app.session.prefs.hide_anchors_with_selection_and_shape_tools = false;
     let ctx = crate::testing::ui_context();
     let frames = |app: &mut VectorcraftApp, n: usize| {
         let before = MARKS_BUILT.with(std::cell::Cell::get);
@@ -2563,6 +2742,7 @@ fn anchors_box(anchors: &Anchors) -> craft_geom::Rect {
 #[test]
 fn the_marks_of_a_turned_blend_key_stand_where_it_is_drawn() {
     let (mut app, _) = canvas_app();
+    app.session.prefs.hide_anchors_with_selection_and_shape_tools = false;
     let (blend, bar) = turned_bar(&mut app);
     let drawn = craft_geom::Rect::new(240.0, 220.0, 260.0, 280.0);
     app.run("select.set", json!({"ids": [bar.0]})).unwrap();
@@ -2594,6 +2774,7 @@ fn the_marks_of_a_turned_blend_key_stand_where_it_is_drawn() {
 #[test]
 fn the_marks_of_an_object_moved_inside_a_turned_blend_key_follow_the_turn() {
     let (mut app, _) = canvas_app();
+    app.session.prefs.hide_anchors_with_selection_and_shape_tools = false;
     let bar = id_of(&app.run("shape.rectangle", json!({"x": 220, "y": 240, "width": 60, "height": 8})).unwrap());
     let other = id_of(&app.run("shape.rectangle", json!({"x": 220, "y": 252, "width": 60, "height": 8})).unwrap());
     let key = id_of(&app.run("object.group", json!({"ids": [bar.0, other.0]})).unwrap());
@@ -2657,6 +2838,7 @@ fn kept_mesh(app: &VectorcraftApp) -> Arc<egui::Mesh> {
 #[test]
 fn a_drag_of_the_selection_moves_the_anchor_marks_mesh_without_tessellating_it() {
     let (mut app, curve) = canvas_app();
+    app.session.prefs.hide_anchors_with_selection_and_shape_tools = false;
     app.select_tool("selection");
     app.run("select.set", json!({"ids": [curve.0]})).unwrap();
     let ctx = crate::testing::ui_context();
@@ -2727,6 +2909,7 @@ fn a_drag_of_the_selection_moves_the_anchor_marks_mesh_without_tessellating_it()
 #[test]
 fn a_drag_at_an_uneven_zoom_moves_the_anchor_marks_mesh_without_tessellating_it() {
     let (mut app, curve) = canvas_app();
+    app.session.prefs.hide_anchors_with_selection_and_shape_tools = false;
     app.select_tool("selection");
     app.run("select.set", json!({"ids": [curve.0]})).unwrap();
     let ctx = crate::testing::ui_context();
