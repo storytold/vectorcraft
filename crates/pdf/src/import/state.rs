@@ -1,6 +1,7 @@
 use super::actual_text::SpanGlyph;
 use super::cid::{CidText, FontInfo};
 use super::entry::max_kept_length;
+use super::layer_clips::SharedClip;
 use super::stretched::same_ctm;
 use super::{
     Affine, Arc, BezPath, BlendMode, CellBlends, Colors, Dash, Families, FillRule, FontNames, FunctionBudget, HashMap, HashSet, ImageBlob, LineCap,
@@ -19,8 +20,9 @@ pub(super) type Decoded = (Vec<u8>, u32, u32, (f32, f32));
 
 pub(super) enum FrameKind {
     Root,
-    /// A clip group whose clip path node is stored here.
-    Clip(Box<Node>),
+    /// A clip group whose clip path node is stored here, with the innermost optional content group open
+    /// where the clip starts.
+    Clip(Box<Node>, Option<usize>),
     /// A clip that was redundant (covers the page); children go straight to the parent.
     Skip,
     /// A clip of a `.ai` page that covers the artboard. Art past the artboard opens there, so the
@@ -91,6 +93,9 @@ pub(super) struct MaskCopy {
     /// gradients, stops that color an image, one for each subpath and one for each 256 anchors of a path.
     /// The anchors, and the stops of the fills and strokes of an object, are shared until a copy changes.
     pub(super) unshared: usize,
+    /// How deep its objects nest, 1 for art that is one object. The art of a mask is one deeper than the
+    /// object it masks.
+    pub(super) depth: usize,
 }
 
 /// The text object that an object drawn through a soft mask is of.
@@ -211,6 +216,9 @@ pub(super) struct OpenGroups {
     /// The groups drawn without a layer that have a frame of their own: how many clips were open round
     /// each.
     pub(super) layerless: Vec<usize>,
+    /// How many groups are open up to the outermost one that composites its art together
+    /// ([`Self::set_whole`]). `None`: none of them does.
+    whole: Option<usize>,
 }
 
 impl OpenGroups {
@@ -228,12 +236,24 @@ impl OpenGroups {
 
     pub(super) fn pop(&mut self) {
         self.groups.pop();
+        self.whole = self.whole.filter(|open| *open <= self.groups.len());
+    }
+
+    /// The innermost group composites its art together, so it stays one object, on one layer.
+    pub(super) fn set_whole(&mut self) {
+        self.whole = self.whole.or(Some(self.groups.len()));
+    }
+
+    /// Is one of the groups a knockout group or one that [`Self::set_whole`] was told of?
+    pub(super) fn is_whole(&self) -> bool {
+        self.whole.is_some()
     }
 
     /// The innermost group is a knockout group.
     pub(super) fn set_knockout(&mut self) {
         if let Some((knockout, _)) = self.groups.last_mut() {
             *knockout = true;
+            self.set_whole();
         }
     }
 
@@ -267,6 +287,28 @@ impl OpenGroups {
     pub(super) fn begins_layerless(&mut self) -> bool {
         std::mem::take(&mut self.asked)
     }
+}
+
+/// A clip group, or a group of [`Builder::plain_groups`], whose art is on layers that don't all show
+/// alike ([`Builder::note_mixed`]).
+pub(super) struct MixedClip {
+    /// The group each object in it was drawn in.
+    pub(super) drawn: Vec<Option<usize>>,
+    /// How many such clip groups are nested in it.
+    pub(super) depth: usize,
+    /// Every way its art shows, also inside the groups nested in it, each once.
+    pub(super) ways: Vec<Shows>,
+}
+
+/// Where the art of a layer shows, the most first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Shows {
+    /// On screen and in prints.
+    Printed,
+    /// On screen: the layer doesn't print.
+    OnScreen,
+    /// The layer is hidden.
+    Nowhere,
 }
 
 /// A dissolving frame's `children`, each with the group it was drawn in (`groups`, else the
@@ -760,6 +802,12 @@ pub(super) struct Builder<'p> {
     pub(super) stack: Vec<Frame>,
     /// The optional content group of each child of the root frame.
     pub(super) root_groups: Vec<Option<usize>>,
+    /// The objects of the page read last and their groups, in painting order, when it paints in more
+    /// than one group ([`Builder::end_page`]).
+    pub(super) drawn: Vec<(Option<usize>, NodeId)>,
+    /// The clips of the pages read round art of another optional content group than the one they start
+    /// in, in the order they end.
+    pub(super) shared_clips: Vec<SharedClip>,
     pub(super) blend: BlendMode,
     pub(super) page: Rect,
     /// The boxes of a `.ai` page: a clip to one that covers the artboard states the page, not art.
@@ -892,7 +940,8 @@ pub(super) struct Builder<'p> {
     pub(super) function_budget: FunctionBudget,
     /// What is left of the import's objects ([`super::entry::max_objects`]).
     pub(super) objects_left: usize,
-    /// How many more anchors the copies of clipping paths may hold ([`Builder::clip_elements`]).
+    /// How many more anchors the copies of clipping paths may hold ([`Builder::clip_elements`],
+    /// [`Builder::pop_clip`], [`Builder::split_mixed`]).
     pub(super) clip_anchors_left: usize,
     /// How many more points the copies of soft masks may hold ([`Builder::fresh_mask`]).
     pub(super) mask_points_left: usize,
@@ -913,11 +962,9 @@ pub(super) struct Builder<'p> {
     /// their objects may show through each other, and the optional content group of each object
     /// ([`Builder::knockout_elements`]).
     pub(super) plain_groups: HashMap<NodeId, Vec<Option<usize>>>,
-    /// The art of the opacity masks that belong to an image: its soft mask, stencil or color key, and
-    /// not a soft mask of the graphics state.
-    pub(super) image_masks: HashSet<NodeId>,
-    /// Those of the masks of `image_masks` that are the image mask of an area filled with a pattern
-    /// ([`Builder::fill_stencil`]).
+    /// The art of the opacity masks that bound the shape of what is painted: the image mask of an area
+    /// filled with a pattern ([`Builder::fill_stencil`]), and the color key, the explicit mask or, under
+    /// `/AIS`, the soft mask of an image ([`Builder::placed_image_mask`]). Any other soft mask is an opacity.
     pub(super) stencil_masks: HashSet<NodeId>,
     /// The page as walked by [`scan_page`], and how far the interpreter is through it.
     pub(super) scan: Scan<'p>,
@@ -930,9 +977,15 @@ pub(super) struct Builder<'p> {
     /// Some groups are hidden or don't print: art in marked content whose group can't be told
     /// (once the scan and the interpreter part) is [`UNSORTED`] rather than the page's.
     pub(super) unsure: bool,
-    /// The marked-content sequences open: the group each marks, and the innermost group marked
-    /// at or around it (kept per level, so art drawn deep in sequences finds its group at once).
+    /// The marked-content sequences open, and the forms and images with a group of their own: the
+    /// group each marks, and the innermost group marked at or around it (kept per level, so art
+    /// drawn deep in sequences finds its group at once).
     pub(super) marked: Vec<(Option<usize>, Option<usize>)>,
+    /// The clip groups, and those of [`Self::plain_groups`], with art on layers that don't all show
+    /// alike ([`Shows`]), until they reach the page ([`Builder::split_mixed`]).
+    pub(super) mixed: HashMap<NodeId, MixedClip>,
+    /// For each form and image in [`Self::marked`], how many of those are around it.
+    pub(super) marked_round: Vec<usize>,
     pub(super) nested: u32,
     /// The active resource scope for diagnostics while importing nested artwork.
     pub(super) image_scope: Option<ImageScope>,

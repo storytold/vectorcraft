@@ -3911,11 +3911,38 @@ apart by gaps wider than a space keep their places. Strokes stay live strokes (w
 an object written as a fill and then a stroke of the same outline is one path with both. Optional content groups (the
 layers of PDF and PDF-compatible `.ai` files) become layers with their name, visibility (the default configuration's,
 or a view state that is off), print state and lock, nested as sublayers the way the file's layer order nests them, stacked as the pages mark them
-(layers with no art come in empty); art that is off comes in as a hidden layer. When the layers cannot keep that art
-hidden and the other art showing, for example when a visible layer's group draws inside art that is off or takes a clip
-around it, or a hidden layer takes a clip around art that shows, the art that is off is left out and the import warns
-that the art of hidden layers was left out. Art outside them goes to a layer per page (except the opaque white page a `.ai`
-paints under its layers, which isn't art). `layers: false` gives one layer per page of only what shows:
+(layers with no art come in empty). Where a page paints shown layers in turns and their art overlaps, they stack in an order that
+keeps how it looks, with sublayers between the art of their layer; when no order of the shown layers does that, or there are too many objects
+to compare, they stay as marked and the import warns with the names of the layers. Hidden layers alone cause no new order and no warning:
+their art keeps its order only where the shown layers and the limit on comparisons allow it, so it can be stacked in another order than in
+the file once such a layer is shown. Art that is off comes in as a hidden layer. Art that shows or prints while its group is
+listed under one that is off, or that doesn't print, comes in on a layer of that group outside the other one's layer.
+Art that a group draws inside content that doesn't print comes in on a layer of that group that doesn't print.
+Where the file's layer order already lists that group under a visible layer that doesn't print, it comes in on the group's own sublayer there,
+which the layer round it keeps out of prints.
+Art of a form or image whose own group (or membership dictionary) doesn't print comes in the same way, also when nothing
+round it is marked; one whose own group has a view state that is off comes in on the hidden layer of that group. One whose own
+group leaves it as the art round it shows and prints stays on that art's layer, and so does one that a membership dictionary
+would hide by a view state alone.
+A clip around the art of several layers
+comes in as a clip group on each of them for each run of objects drawn on it, or as the clipping path of their parent layer when it goes round all the art of
+that layer and its sublayers and nothing else. For that, the clip has to start and end in that layer's own content, or outside
+all layers. Outside a clipping layer, a gradient
+that fills the whole clip comes in as one path in the clip's shape. In a transparency group that is see-through, blended, masked or
+a knockout group, the clipped art stays together on one layer. A rectangular clip that cuts nothing off is left out. When a file
+needs too many copies of its clips, or too long ones, the import warns: the art that shows can then share one clip group on one
+layer, or, when there is room for one more, have one for its art that prints and one for its art that doesn't, and other art, such as that of
+hidden layers, can come in without the clip.
+When the layers cannot keep that art
+hidden and the other art showing, for example when a visible layer's group draws inside art that is off or a transparency
+group holds both, the art that is off is left out and the import warns
+that the art of hidden layers was left out. A transparency group that
+comes in as a group stays one object. When some of its art prints it goes to the layer of that art, and visible art
+in it whose own layer doesn't print then prints too, with a warning; when none does, nothing in it prints. Its art that is
+off is a hidden object beside its visible art, with a warning of its own. The same goes for a clip inside such a group, and the first
+two hold for a clip read when too few of the import's objects or of the anchors
+for copies of clipping paths are left to split it. Art outside them goes to a layer per page (except the opaque white page a
+`.ai` paints under its layers, which isn't art). `layers: false` gives one layer per page of only what shows:
 
 ```json
 {"name":"run_command","arguments":{"command":"document.open","params":{"path":"/tmp/map.pdf","textAs":"outlines","layers":false}}}
