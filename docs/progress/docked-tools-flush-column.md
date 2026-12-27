@@ -1,0 +1,1 @@
+Docked Tools (#4964, #11318): remove the stepped-card style from the dock configuration so the Tools column uses the shared flush square frame. The docking regression checks the frame, alignment and width with one and two tool columns. Scores and estimates unchanged.

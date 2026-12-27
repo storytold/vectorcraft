@@ -42,13 +42,14 @@ use crate::file_asks::{self, Owner};
 use crate::{VectorcraftApp, io};
 
 /// The format choices of a row: (label, format, JPEG quality, with printer's marks).
-pub(crate) const FORMATS: [(&str, &str, Option<u8>, bool); 14] = [
+pub(crate) const FORMATS: [(&str, &str, Option<u8>, bool); 15] = [
     ("PNG", "png", None, false),
     ("PNG 8", "png8", None, false),
     ("JPG 100", "jpg", Some(100), false),
     ("JPG 80", "jpg", Some(80), false),
     ("JPG 50", "jpg", Some(50), false),
     ("WebP", "webp", None, false),
+    ("JPEG XL", "jxl", None, false),
     ("GIF", "gif", None, false),
     ("TIFF", "tiff", None, false),
     ("SVG", "svg", None, false),
@@ -65,10 +66,19 @@ pub(crate) fn print_marks() -> Value {
 }
 
 /// The formats Format Settings has options for: (format, label).
-pub(crate) const SETTINGS: [(&str, &str); 8] =
-    [("png", "PNG"), ("png8", "PNG 8"), ("jpg", "JPG"), ("webp", "WebP"), ("gif", "GIF"), ("tiff", "TIFF"), ("svg", "SVG"), ("pdf", "PDF")];
+pub(crate) const SETTINGS: [(&str, &str); 9] = [
+    ("png", "PNG"),
+    ("png8", "PNG 8"),
+    ("jpg", "JPG"),
+    ("webp", "WebP"),
+    ("jxl", "JPEG XL"),
+    ("gif", "GIF"),
+    ("tiff", "TIFF"),
+    ("svg", "SVG"),
+    ("pdf", "PDF"),
+];
 /// The labels of [`SETTINGS`], in order.
-pub(crate) const SETTINGS_LABELS: [&str; 8] = ["PNG", "PNG 8", "JPG", "WebP", "GIF", "TIFF", "SVG", "PDF"];
+pub(crate) const SETTINGS_LABELS: [&str; 9] = ["PNG", "PNG 8", "JPG", "WebP", "JPEG XL", "GIF", "TIFF", "SVG", "PDF"];
 
 /// The sizes a row's scale list offers (any can be typed).
 pub(crate) const SIZES: [&str; 12] = ["0.5x", "0.75x", "1x", "1.5x", "2x", "3x", "4x", "512w", "512h", "72ppi", "150ppi", "300ppi"];

@@ -269,6 +269,29 @@ fn exports_that_draw_type_name_the_type_that_does_not_fit() {
     }
 }
 
+/// The clipboard's SVG names copied type that doesn't fit its frame, as an SVG export does. Copy's
+/// formats name it once, and type that fits gives no warning.
+#[test]
+fn the_clipboard_svg_names_the_type_that_does_not_fit() {
+    let mut s = session();
+    let id = area(&mut s, 100.0, 20.0, "Ab\nCd\nEf\nGh", json!({}));
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let exported = export_overflow(&mut s, "svg", json!({}));
+    assert_eq!(exported.len(), 1, "{exported:?}");
+    let copied = s.execute("clipboard.exportSvg", &json!({})).unwrap();
+    assert_eq!(copied["warnings"], json!(exported));
+    assert_eq!(copied["svg"].as_str(), s.clipboard_svg().as_deref());
+    // The SVG and the PNG give the same warning.
+    let (flavours, notes) = s.clipboard.flavours_with_warnings(true, false, false);
+    assert!(flavours.iter().any(|f| f.mime == "image/svg+xml"), "Copy offers the SVG");
+    assert_eq!(notes.iter().filter(|n| **n == exported[0]).count(), 1, "{notes:?}");
+
+    s.execute("text.areaOptions", &json!({"ids": [id.0], "height": 150})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    assert_eq!(s.execute("clipboard.exportSvg", &json!({})).unwrap()["warnings"], json!([]));
+}
+
 #[test]
 fn exports_name_only_the_type_on_the_artboards_and_layers_they_draw() {
     let mut s = Session::new();

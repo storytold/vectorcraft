@@ -4,7 +4,7 @@
 use vectorcraft_doc::{Justify, TextObject};
 
 use super::docx_notes::{FOOTNOTES, note, notes_part, reference};
-use super::docx_pictures::{BOXES, RED, boxed, inline, main_part, package, paragraph, place, run, session, shown, words};
+use super::docx_pictures::{BOXES, RED, alternate, boxed, inline, main_part, package, paragraph, place, run, session, shown, words};
 use super::links::png;
 
 /// The properties of the first cell of a set merged down, and of the cells below it.
@@ -172,11 +172,14 @@ fn a_field_can_begin_or_end_in_a_covered_cell() {
     let nested = format!("<w:tr>{}{}</w:tr>", cell(ACROSS, &paragraph(&begun)), cell(AFTER, &nested));
     shows(&[nested], "a\nAfter\tz");
     // Begun in a covered cell: the text of the next cell is still in its instructions.
-    let first = [
-        cells([(DOWN, words("a")), ("", words("b"))]),
-        cells([(BELOW, mark("begin")), ("", [words("X"), mark("separate"), words("c"), mark("end")].concat())]),
-    ];
-    shows(&first, "a\tb\n\tc\nAfter\tz");
+    let first = |begin: String| {
+        let rest = [words("X"), mark("separate"), words("c"), mark("end")].concat();
+        [cells([(DOWN, words("a")), ("", words("b"))]), cells([(BELOW, begin), ("", rest)])]
+    };
+    shows(&first(mark("begin")), "a\tb\n\tc\nAfter\tz");
+    // A field character in a form is one of the field, and those of the other forms aren't.
+    let forms = alternate(r#"<w:fldChar w:fldCharType="begin"/>"#, r#"<w:fldChar w:fldCharType="end"/>"#);
+    shows(&first(run(&forms)), "a\tb\n\tc\nAfter\tz");
     // A field character that is deleted, or in a text box, says nothing of this field.
     let other = [format!("<w:del>{}</w:del>", mark("separate")), run(&boxed(&paragraph(&mark("separate"))))].concat();
     let still = [cells([(ACROSS, begun), (AFTER, other)]), cells([("", [words("X"), ended].concat()), ("", words("b"))])];

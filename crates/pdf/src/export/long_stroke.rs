@@ -10,7 +10,7 @@ use kurbo::{ParamCurve, ParamCurveArclen, PathSeg, Point, Vec2};
 
 use super::clip::{Limits, MAX_PARTS, outline, subpath};
 use super::exporter::{alpha_mask, white};
-use super::{Affine, BezPath, Exporter, Fill, NormalizedF32, Path, PathEl, Rect, Stroke, StrokeDash, Surface, krilla};
+use super::{Affine, BezPath, Exporter, Fill, NormalizedF32, Path, PathEl, Rect, Stroke, StrokeAlign, StrokeDash, StrokeLayer, Surface, krilla};
 use krilla::paint::{LineCap, LineJoin};
 
 /// Where in a cut segment the piece after the cut starts, and where the piece before it ends: both paint
@@ -104,6 +104,20 @@ impl Style {
     fn caps(&self) -> f64 {
         8.0 * self.width
     }
+
+    /// The most that the outline of the stroke along `path` measures.
+    fn most(&self, path: &BezPath) -> f64 {
+        path.segments().map(|g| outline(&g) * self.along() + self.join(true) + self.caps()).sum()
+    }
+}
+
+/// Whether the outline of stroke `st` along `path` may be longer than `limits` allow. A stroke on one
+/// side of its path is drawn twice as wide.
+pub(super) fn may_be_long(path: &BezPath, st: &StrokeLayer, limits: Limits) -> bool {
+    let dash = st.dash.as_ref().map(|d| Dash { array: d.pattern.clone(), offset: d.offset }).filter(|d| d.period() > 0.0);
+    let width = if st.align == StrokeAlign::Center { st.width } else { 2.0 * st.width };
+    let style = Style { width, cap: LineCap::Butt, miter: Some(st.miter_limit), round_joins: false, dash };
+    style.most(path) > limits.outline
 }
 
 /// A run of joined segments, with the line that closes it, and the elements it was drawn with.
@@ -198,8 +212,7 @@ fn draw_pieces(s: &mut Surface, pieces: &[(Path, Piece)], stroke: &Stroke) {
 /// than [`MAX_PARTS`], and when the operation is canceled.
 fn pieces(path: &BezPath, style: &Style, limits: Limits, page: Rect) -> Option<Vec<Piece>> {
     let longest = limits.outline;
-    let most: f64 = path.segments().map(|g| outline(&g) * style.along() + style.join(true) + style.caps()).sum();
-    if most <= longest {
+    if style.most(path) <= longest {
         return None;
     }
     let reach = style.reach() + 1.0;

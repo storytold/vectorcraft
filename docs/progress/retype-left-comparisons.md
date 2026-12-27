@@ -1,0 +1,7 @@
+`type.retype` compares outlines that ran out of near-match comparisons again when a selected image has letters in its other ink. Those letters are read first, and the outlines take the comparisons they leave. An outline that then matches becomes type, and `truncated` is not set for it. What is left after that is shared between the indexes for the lookups in the font of a line, so the limit of 2 billion comparisons stays. An outline that is read as united letters stays as it is read. When comparisons run out during this second pass, the candidates of both passes are kept: exact fits first, then upright glyphs, then the closest.
+
+`truncated` is also set when the lookup of a shape in the font of the line before it finds no glyph that joins and the index with that font has no comparisons left, unless its place shows that it is not on that line or that font has no indexed glyph close to it in proportion. The shape then starts a line of its own. These rules are VectorCraft's own.
+
+`type.retypeFonts` and `type.retypeScan` compare outlines exactly when letters traced from an image are selected with them, and the search for similar fonts makes no near-match comparisons, so outlines there have no share to run out of.
+
+Tests in `crates/engine/src/cmd/retype_tests.rs`: `outlines_cut_short_take_what_the_other_ink_leaves`, `the_second_comparison_stays_within_what_the_other_ink_leaves`, `outlines_read_as_united_letters_are_not_compared_again`, `a_closer_glyph_from_the_retry_comes_first` and `a_shape_that_cannot_join_its_line_for_lack_of_comparisons_is_reported`.

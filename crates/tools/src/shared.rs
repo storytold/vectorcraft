@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::hit::walk_drawn;
 use vectorcraft_doc::{AnchorRef, Document, Node, NodeId, NodeKind, SegmentRef, Selection};
 
-use crate::direct::{in_selection, in_selection_all};
+use crate::direct::{anchor_picked, in_selection, in_selection_all};
 use crate::{Action, ToolContext, drawn};
 
 /// The Shared Points tool's id.
@@ -219,9 +219,7 @@ pub(crate) fn toggle_anchors(cx: &ToolContext, id: NodeId, anchor: AnchorRef, to
         return vec![toggle];
     }
     // The end of a picked segment isn't a selected anchor: the click selects it.
-    let has = |id: NodeId, r: &AnchorRef| {
-        in_selection(cx, id) && !cx.selection.segments.contains_key(&id) && cx.selection.partial(id).is_none_or(|set| set.contains(r))
-    };
+    let has = |id: NodeId, r: &AnchorRef| anchor_picked(cx, id, *r);
     let selected = has(id, &anchor);
     if selected {
         // Taking an anchor out of a path lets its picked segments go, so a path without the anchor

@@ -160,7 +160,7 @@ pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
 
 /// [`raster_image`] of `file`. A PNG, JPEG, GIF or WebP image that keeps its own bytes shares
 /// `file` instead of copying it.
-pub(super) fn raster_image_shared(file: &std::sync::Arc<Vec<u8>>) -> Result<RasterImage> {
+pub fn raster_image_shared(file: &std::sync::Arc<Vec<u8>>) -> Result<RasterImage> {
     read_raster(file, Some(file))
 }
 

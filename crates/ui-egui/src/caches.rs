@@ -64,6 +64,8 @@ pub(crate) struct HoverOutlineKey {
     pub object: NodeId,
     pub templates_hidden: bool,
     pub guides_hidden: bool,
+    /// The outline of type has the baselines of all its lines, as the Type tools show it.
+    pub baselines: bool,
 }
 
 /// The current hover target's geometry, including when it is too large to outline.
@@ -152,6 +154,8 @@ pub struct CanvasCache {
     pub(crate) print_ppd_watch: crate::print::PpdWatch,
     /// The gap lines View → Show Live Paint Gaps draws for (document uid, revision).
     pub live_paint_gaps: Option<LivePaintGapsCache>,
+    /// The guides View → Show Font Metric Guides draws. A frame that does not draw them drops them.
+    pub metric_guides: Option<MetricGuidesCache>,
     /// Type → Find Font's list of the document's fonts and whether the document misses one, for a
     /// version of the document's content and of the available fonts: the dialog reads them every
     /// frame.
@@ -412,6 +416,9 @@ pub struct CanvasCache {
     pub map_surfaces: Option<MapSurfacesCache>,
     /// The command palette's built rows, for the palette's build key.
     pub(crate) palette: Option<(crate::palette::BuildKey, Arc<crate::palette::Built>)>,
+    /// The revision of the menus' states that `palette` has the panels' options from; none while the palette is closed,
+    /// so each opening reads the options again.
+    pub(crate) palette_options: Option<craft::tracked::Revision>,
 }
 
 #[derive(Default)]
@@ -434,8 +441,8 @@ pub type SelectionBoxKey = (u64, u64, vectorcraft_effects::preview::Measure, Opt
 /// still being read) and the `document.info` result fetched for them.
 pub type DocInfoCache = ((u64, u64, bool, bool, Value, bool), Arc<Value>);
 
-/// [`CanvasCache::map_surfaces`]: the surfaces and what they were computed for.
-pub type MapSurfacesCache = (MapSurfacesKey, Arc<Vec<vectorcraft_effects::MapSurface>>);
+/// [`CanvasCache::map_surfaces`]: the surface list or sweep error, with its cache key.
+pub type MapSurfacesCache = (MapSurfacesKey, Result<Arc<Vec<vectorcraft_effects::MapSurface>>, String>);
 
 /// What the Map Art surfaces depend on: the document's version, the 3D object and the appearance
 /// item, the effect and its parameters, and stroke trimming. Compared with `==`, never hashed.
@@ -517,6 +524,18 @@ pub type SliceCache = (SliceKey, std::sync::Arc<Vec<vectorcraft_doc::SliceArea>>
 /// [`CanvasCache::live_paint_gaps`]: the gap lines of the selected Live Paint groups of (document
 /// uid, revision).
 pub type LivePaintGapsCache = ((u64, u64), std::sync::Arc<Vec<vectorcraft_tools::Overlay>>);
+
+/// [`CanvasCache::metric_guides`]: the font metric guides of a document.
+pub struct MetricGuidesCache {
+    /// The document's uid and revision.
+    pub doc: (u64, u64),
+    /// The settings that Create Font showed for the document; `None` when its saved settings placed the guides.
+    pub settings: Option<vectorcraft_engine::font_metric_guides::GuideSettings<'static>>,
+    /// The guides are empty when there is an error.
+    pub guides: Arc<vectorcraft_engine::font_metric_guides::MetricGuides>,
+    /// Why there are no guides, in English, when the settings or the glyph artboard names cannot be used for a font.
+    pub error: Option<String>,
+}
 
 /// [`CanvasCache::find_font`]: the document's fonts as `text.fonts` lists them, and whether
 /// [`vectorcraft_engine::cmd::fontfiles::missing_fonts`] finds any (`None` until it is asked).
@@ -640,6 +659,10 @@ pub struct CacheKey {
     /// other documents hold leave it as it is, unless more bitmaps were made since the last check
     /// than are recorded and the document shows a placed document.
     pub placed: u64,
+    /// Counts one redraw per background reading that brings at least one placed file between collections
+    /// ([`crate::panels::separations::reads`]). A file can add a plate or define an ink that other files use.
+    /// Zero unless Separations Preview is on and the document has images.
+    pub placed_inks: u64,
     /// The plug-in revision ([`vectorcraft_render::effects::plugin_revision`]) of the last plug-in
     /// install or removal, or of the last time deferred plug-in effect stages gave results, after
     /// which the document drew a plug-in effect ([`vectorcraft_render::draws_plugin_effects`]): a

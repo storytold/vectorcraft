@@ -6,6 +6,7 @@ pub(crate) use vectorcraft_engine_test_support::{
 
 mod anchor_edit_work;
 mod bboxrotate;
+mod bend_near_pointer;
 mod blendfidelity;
 mod blendopts;
 mod blendspine;

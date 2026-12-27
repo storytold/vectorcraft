@@ -161,6 +161,12 @@ pub(super) fn roots(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     }
 }
 
+/// Whether the running command is a saved step, which keeps the choices it was recorded with. A command that a
+/// filter plug-in calls in a replay is not: no choice of such a command is saved, so it runs as a live one.
+fn plays_saved_step(s: &Session) -> bool {
+    s.replaying() && s.keeps_notes()
+}
+
 /// Named roots or the selection's perspective targets in paint order.
 fn edited_roots(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     if named_ids(p)?.is_some() {
@@ -579,17 +585,16 @@ fn apply_transform(s: &mut Session, p: &Value, repeat_edited_roots: bool) -> Res
     // journal, and a saved step without it (recorded before scales did so) takes every object.
     let [a, b, c, d, ..] = m.as_coeffs();
     let scales_selection = named_ids(p)?.is_none() && [a, b, c, d] != [1.0, 0.0, 0.0, 1.0];
-    let one_plane = switch_or(p, "onePlane", scales_selection && !s.replaying(), C)?;
+    let one_plane = switch_or(p, "onePlane", scales_selection && !plays_saved_step(s), C)?;
     let ids = if one_plane {
         let ids = roots_on_one_plane(s, p)?;
         s.note_journal("onePlane", json!(true));
         ids
     } else if repeat_edited_roots {
-        let ids = edited_roots(s, p)?;
-        if !s.replaying() && ids != roots(s, p)? {
-            s.note_journal("onePlane", json!(false));
-        }
-        ids
+        // Kept also when the ordinary selection roots are the same objects now: the step may be played on
+        // another selection.
+        s.note_journal("onePlane", json!(false));
+        edited_roots(s, p)?
     } else {
         roots(s, p)?
     };
@@ -624,7 +629,7 @@ pub(crate) fn transform_again(s: &mut Session, again: &Value, given: &Value) -> 
         o.insert("onePlane".into(), json!(one_plane));
     }
     // Saved repeats without a choice used ordinary selection roots on multiple planes.
-    let legacy_roots = s.replaying() && given.get("onePlane").is_none_or(Value::is_null);
+    let legacy_roots = plays_saved_step(s) && given.get("onePlane").is_none_or(Value::is_null);
     apply_transform(s, &p, !legacy_roots)
 }
 
@@ -750,14 +755,21 @@ pub(super) fn persp_nudge(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let k = crate::cmd::object::nudge_step(s.prefs.keyboard_increment, switch_or(p, "big", false, C)?, switch_or(p, "fine", false, C)?);
     let copy = switch_or(p, "copy", false, C)?;
+    // A saved step without the choice was recorded when a selected member of any compound path moved the
+    // whole compound path, in paint order.
+    let whole = switch_or(p, "wholeCompounds", plays_saved_step(s), C)?;
+    s.note_journal("wholeCompounds", json!(whole));
     refuse_symbol_part(s)?;
+    let roots = if whole { Some(selected_roots(s)?) } else { None };
     // Measure the step on the page at the centre of the selection's perspective box. The objects
     // at the plane and depth of the box come first so Transform Again repeats the move on its plane.
     let st = s.doc()?;
     let g = grid_of(&st.doc);
-    let mut ids = g.selection_targets(&st.doc, &st.selection.objects);
+    let mut ids = roots.unwrap_or_else(|| g.selection_targets(&st.doc, &st.selection.objects));
     let (plane, depth, rect) = g.plane_bounds(&st.doc, &ids).ok_or_else(|| EngineError::Other("the selection isn't in perspective".into()))?;
-    ids.sort_by_key(|id| g.attachment_of(&st.doc, *id) != Some((plane, depth)));
+    if !whole {
+        ids.sort_by_key(|id| g.attachment_of(&st.doc, *id) != Some((plane, depth)));
+    }
     let from = g.homography_at(plane, depth).and_then(|h| h.apply(rect.center())).ok_or_else(beyond_horizon)?;
     let to = from + craft_geom::Vec2::new(dx.clamp(-1.0, 1.0), dy.clamp(-1.0, 1.0)) * k;
     // The arrow keys move by the step: Snap to Grid would pull an edge on a gridline back onto it,

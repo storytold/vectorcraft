@@ -14,7 +14,8 @@ use vectorcraft_text::{FontDb, FontFace, edit};
 use super::fonts::font_unavailable;
 use super::menucmds::whole_or;
 use super::stroke::StrokeChange;
-use super::typecmd::refresh_bounds;
+use super::typecmd::{area_text, refresh_bounds};
+use super::typemenu::has_selected_text;
 use super::{
     CommandSpec, EngineError, Result, Session, bad, bool_or, check_numbers, check_switches, cmd, color_value, finite_numbers, has_doc, has_selection,
     index, number_or, object_param, str_param, switch_or, targets, text_param,
@@ -109,7 +110,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Type"],
             None,
             "{ids?|id?} track the first line of area type so it fills the frame width → {ids, tracking}",
-            has_selection,
+            has_selected_area_type,
             fit_headline
         ),
         cmd!(
@@ -127,7 +128,7 @@ pub fn specs() -> Vec<CommandSpec> {
             [],
             Some("Cmd+Shift+."),
             "{by?: steps (1)} type.step {attribute: size}",
-            has_selection,
+            has_selected_text,
             |s, p| type_step(s, &json!({"attribute": "size", "by": number_or(p, "by", 1.0, "type.size.increase")?}))
         ),
         cmd!(
@@ -136,7 +137,7 @@ pub fn specs() -> Vec<CommandSpec> {
             [],
             Some("Cmd+Shift+,"),
             "{by?: steps (1)} type.step {attribute: size, by: -by}",
-            has_selection,
+            has_selected_text,
             |s, p| type_step(s, &json!({"attribute": "size", "by": -number_or(p, "by", 1.0, "type.size.decrease")?}))
         ),
         cmd!(
@@ -145,7 +146,7 @@ pub fn specs() -> Vec<CommandSpec> {
             [],
             Some("Cmd+Alt+Shift+."),
             "{} type.step {attribute: size, by: 5}: five times the Size/Leading increment (typeSizeIncrement)",
-            has_selection,
+            has_selected_text,
             |s, _| type_step(s, &json!({"attribute": "size", "by": 5.0}))
         ),
         cmd!(
@@ -154,7 +155,7 @@ pub fn specs() -> Vec<CommandSpec> {
             [],
             Some("Cmd+Alt+Shift+,"),
             "{} type.step {attribute: size, by: -5}: five times the Size/Leading increment (typeSizeIncrement)",
-            has_selection,
+            has_selected_text,
             |s, _| type_step(s, &json!({"attribute": "size", "by": -5.0}))
         ),
         cmd!(
@@ -163,7 +164,7 @@ pub fn specs() -> Vec<CommandSpec> {
             [],
             Some("Cmd+Alt+Q"),
             "{ids?: [id…]} set tracking to 0 and clear manual kerning (kerning and kerningBefore) without changing the automatic method in all the text of the type objects in `ids`, else in the text the Type tool has selected (at a caret: only the kerning there, as type.step steps it), else in every selected type object, as one undo step → {ids}",
-            has_selection,
+            has_selected_text,
             reset_tracking
         ),
         cmd!(
@@ -172,7 +173,7 @@ pub fn specs() -> Vec<CommandSpec> {
             [],
             Some("Cmd+Shift+X"),
             "{ids?: [id…]} set the horizontal scale to 100% (as the Character panel shows it, the object's own transform included) in all the text of the type objects in `ids`, else in the text the Type tool has selected (nothing at a caret), else in every selected type object, as one undo step → {ids}",
-            has_selection,
+            has_selected_text,
             reset_horizontal_scale
         ),
         cmd!(
@@ -391,21 +392,35 @@ fn story_differs(before: &vectorcraft_doc::Document, after: &vectorcraft_doc::Do
     after.story_of(id).into_iter().any(|f| stored(before, f) != stored(after, f))
 }
 
-/// `text.paste`: the characters the clipboard holds, in place of a range of a type object's text,
-/// with the resources they use. A paste that leaves the document as it is makes no undo step.
-fn paste_type(s: &mut Session, p: &Value) -> Result<Value> {
-    const C: &str = "text.paste";
-    let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing `id`"))?;
+/// The characters the clipboard holds on their way into a type object ([`type_paste`]).
+pub(crate) struct TypePaste {
+    id: NodeId,
+    /// The bytes of the object's text they replace.
+    range: std::ops::Range<usize>,
+    /// The other type objects whose text goes with it.
+    clear: Vec<NodeId>,
+    /// The object's first paragraph starts in an earlier frame of its story, once `clear`'s text is out.
+    first_continues: bool,
+    /// The object's last paragraph goes on in a later frame of its story, once `clear`'s text is out.
+    continues: bool,
+    /// For each pasted paragraph, whether it joins text of the paragraph it is pasted into.
+    joined: Vec<bool>,
+    copied: std::sync::Arc<vectorcraft_doc::TypeFragment>,
+    /// The characters as an object, with the resources they use there.
+    pub clip: super::clipboard::Clipboard,
+}
+
+/// What `text.paste {id, start, end, clear?}` with the params `p` pastes, and where, for command
+/// `cmd`. An error when the clipboard holds no characters copied from type.
+pub(crate) fn type_paste(s: &Session, p: &Value, cmd: &str) -> Result<TypePaste> {
+    let id = object_param(p, "id", cmd)?.ok_or_else(|| bad(cmd, "missing `id`"))?;
     let mut t = text_ref(s, id)?;
-    let (a, b) = range_of(p, edit::runs_len(&t.runs), C)?;
+    let (a, b) = range_of(p, edit::runs_len(&t.runs), cmd)?;
     let plain = t.plain_text();
     let (a, b) = (edit::floor_char(&plain, a), edit::floor_char(&plain, b));
-    let clear = clear_param(s, p, id, C)?;
-    let choices = super::clipboard::resources::SwatchChoices::parse(C, p)?;
-    let profile = super::colormgmt::PasteProfile::param(p, C)?;
-    let copied = s.clipboard.type_range.clone().ok_or_else(|| bad(C, "the clipboard holds no characters copied from type"))?;
+    let clear = clear_param(s, p, id, cmd)?;
+    let copied = s.clipboard.type_range.clone().ok_or_else(|| bad(cmd, "the clipboard holds no characters copied from type"))?;
     let st = s.doc()?;
-    let same_doc = s.clipboard.source_doc == Some(st.uid);
     // The first paragraph starts in an earlier frame of the story, and the last one goes on in a
     // later frame, unless `clear` takes the text of those frames out.
     let (first_continues, continues) = {
@@ -425,6 +440,19 @@ fn paste_type(s: &mut Session, p: &Value) -> Result<Value> {
     t.first_para_continues = first_continues;
     let joined = edit::joined_paragraphs(&t, a, b, &copied.text(), continues);
     let clip = s.clipboard.for_type(&copied, &joined);
+    Ok(TypePaste { id, range: a..b, clear, first_continues, continues, joined, copied, clip })
+}
+
+/// `text.paste`: the characters the clipboard holds, in place of a range of a type object's text,
+/// with the resources they use. A paste that leaves the document as it is makes no undo step.
+fn paste_type(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "text.paste";
+    let choices = super::clipboard::resources::SwatchChoices::parse(C, p)?;
+    let profile = super::colormgmt::PasteProfile::param(p, C)?;
+    let TypePaste { id, range, clear, first_continues, continues, joined, copied, clip } = type_paste(s, p, C)?;
+    let (a, b) = (range.start, range.end);
+    let st = s.doc()?;
+    let same_doc = s.clipboard.source_doc == Some(st.uid);
     // Colors from another document take its profiles and color mode, as `edit.paste`'s do.
     let (converted, report) = super::colormgmt::paste_profiles(&clip, &st.doc, profile, true, same_doc);
     let clip = converted.unwrap_or(clip);
@@ -2715,17 +2743,25 @@ fn headline_tracking(t: &TextObject, target: f64) -> Option<f64> {
     Some(((target - w0) / slope - 0.05).clamp(-1000.0, 10000.0))
 }
 
+/// Why `type.fitHeadline` is off, or refused, for objects that are not area type.
+const NO_AREA_TYPE: &str = "select area type";
+
+/// `type.fitHeadline` is enabled while area type itself is selected: it does not look into groups.
+fn has_selected_area_type(s: &Session) -> std::result::Result<(), String> {
+    has_selection(s)?;
+    let st = s.active().ok_or("no document open")?;
+    let found = st.selection.objects.iter().any(|id| area_text(st.doc.node(*id)).is_some());
+    if found { Ok(()) } else { Err(NO_AREA_TYPE.into()) }
+}
+
 fn fit_headline(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "type.fitHeadline";
     let ids: Vec<NodeId> = {
         let st = s.doc()?;
-        targets(s, p)?
-            .into_iter()
-            .filter(|id| matches!(st.doc.node(*id).map(|n| &n.kind), Some(NodeKind::Text(t)) if matches!(t.kind, TextKind::Area { .. })))
-            .collect()
+        targets(s, p)?.into_iter().filter(|id| area_text(st.doc.node(*id)).is_some()).collect()
     };
     if ids.is_empty() {
-        return Err(bad(C, "select area type"));
+        return Err(bad(C, NO_AREA_TYPE));
     }
     let mut applied = vec![];
     s.edit("Fit Headline", |d, _| {
