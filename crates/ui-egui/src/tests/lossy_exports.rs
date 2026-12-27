@@ -10,7 +10,7 @@ use vectorcraft_testkit::TempDir;
 
 use super::picks::{answer_replace, poll, scripted};
 use crate::dialogs::confirm::{open_replace_files, open_replace_note};
-use crate::io::export::stage_joint_assets;
+use crate::io::export::{OutputBatch, stage_joint_assets};
 use crate::io::export_files;
 use crate::io::save::ReplaceAsk;
 use crate::{Services, VectorcraftApp};
@@ -501,9 +501,14 @@ impl std::io::Write for LinksFirst<'_> {
     }
 }
 
-/// `app` with a host that streams native files, where `target` comes to lead to `source` as the
-/// writing starts (`at_start`), or else with the first bytes.
+/// `app` with a host that streams native files and whose writers of whole files fail, where `target`
+/// comes to lead to `source` as the writing starts (`at_start`), or else with the first bytes.
 fn streaming_over(app: &mut VectorcraftApp, source: &Path, target: &Path, at_start: bool) {
+    let whole = |p: &str, _: &[u8]| Err(format!("{p} was held whole"));
+    app.services.write = Some(Box::new(whole));
+    if app.services.write_shared.is_some() {
+        app.services.write_shared = Some(Arc::new(whole));
+    }
     let (source, target) = (source.to_path_buf(), target.to_path_buf());
     app.services.stream_shared = Some(Arc::new(move |p: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>| {
         vectorcraft_engine::cmd::fileio::write_file_with(p, &mut |w| {
@@ -554,6 +559,41 @@ fn a_native_file_that_became_the_source_while_streaming_asks_first() {
                 let written = vectorcraft_format::load(&now).unwrap();
                 assert_eq!(objects(&written), exported, "{case}: OK writes the document as it was exported");
             }
+        }
+    }
+}
+
+/// The path of a staged file comes to lead to the source file while the file is copied there: the
+/// question comes before anything replaces it, Cancel keeps it, and OK copies the staged file.
+#[test]
+fn a_staged_file_whose_path_became_the_source_while_copying_asks_first() {
+    for at_start in [true, false] {
+        let dir = TempDir::new("lossy-exports-staged");
+        let (source, target) = (dir.join("source.eps"), dir.join("Art.vectorcraft"));
+        std::fs::write(&source, b"the original").unwrap();
+        let mut app = app(false);
+        opened_with_losses(&mut app, &source);
+        streaming_over(&mut app, &source, &target, at_start);
+        let path = target.to_string_lossy().into_owned();
+        for proceed in [false, true] {
+            let _ = std::fs::remove_file(&target);
+            app.status("");
+            let mut batch = OutputBatch::streaming(app.services.stream_shared.clone().unwrap());
+            batch.push_with(&path, |w| w.write_all(b"staged art").map_err(|e| e.to_string())).unwrap();
+            let asking = ReplaceAsk::new(&mut app, &path);
+            let done = |app: &mut VectorcraftApp| {
+                app.status("copied");
+                Ok(Value::Null)
+            };
+            batch.write(&mut app, asking, Box::new(done)).unwrap();
+            let case = format!("at the start: {at_start}, OK: {proceed}");
+            assert!(asks_about(&app, &target) && names_the_loss(&app, &target), "{case}: {:?}", open_replace_note(&app));
+            assert_eq!(std::fs::read(&target).unwrap(), b"the original", "{case}: nothing is written over it while it asks");
+            answer_replace(&mut app, proceed);
+            assert!(open_replace_files(&app).is_none(), "{case}: asked once");
+            let expected: &[u8] = if proceed { b"staged art" } else { b"the original" };
+            assert_eq!(std::fs::read(&target).unwrap(), expected, "{case}: {}", app.ui.status);
+            assert_eq!(app.ui.status == "copied", proceed, "{case}: {}", app.ui.status);
         }
     }
 }

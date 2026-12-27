@@ -239,6 +239,19 @@ fn a_native_export_to_a_file_holds_no_copy_of_it() {
     assert_eq!(reply["bytes"], json!(written.len()));
     let read = vectorcraft_format::load(&written).unwrap();
     assert!(read.images.values().any(|b| b.bytes.len() == IMAGE), "the streamed selection left the image out");
+    // Nor does one that knows the file and gives a writer for it.
+    let path = dir.join("known.vectorcraft").to_string_lossy().into_owned();
+    let r = measure(IMAGE, || {
+        let (_, selection) = s.prepare_native_selection(&params).map_err(|e| e.to_string())?;
+        let selection = selection.ok_or("the native selection is not prepared")?;
+        selection.write_with(&path, &mut |p, fill| vectorcraft_engine::cmd::fileio::write_file_with(p, fill), &|| Ok(())).map_err(|e| e.to_string())
+    });
+    let reply = r.output.unwrap();
+    assert!(r.peak < IMAGE, "the selection written to a known file held {} bytes more", r.peak);
+    let known = std::fs::read(&path).unwrap();
+    assert_eq!(reply["bytes"], json!(known.len()), "{reply}");
+    let read = vectorcraft_format::load(&known).unwrap();
+    assert!(read.images.values().any(|b| b.bytes.len() == IMAGE), "the selection written to a known file left the image out");
 }
 
 /// The counts show a reader that copies all it has read for each part.

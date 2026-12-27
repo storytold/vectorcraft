@@ -748,30 +748,40 @@ pub(super) fn stream_to<T>(w: &mut dyn std::io::Write, encode: impl FnOnce(&mut 
 /// `encode` gives, and the file's size. When `encode` fails, its error comes back and the filler
 /// fails, so `stream` keeps the file as it was. A write that fails while `encode` runs fails the
 /// filler with that error, which `stream` reports. Work canceled ([`crate::cancel`]) before the
-/// filler returns gives [`crate::EngineError::Cancelled`].
+/// filler returns gives [`crate::EngineError::Cancelled`]. A panic in `encode` fails the filler too,
+/// so `stream` cleans up, and goes on once `stream` has returned.
 pub(super) fn stream_file<T>(path: &str, stream: StreamWrite, mut encode: impl FnMut(&mut dyn std::io::Write) -> Result<T>) -> Result<(T, u64)> {
     // The encoder's result, kept apart from the writer's (which `stream` reports).
     let mut encoded = None;
-    let mut fill = |w: &mut dyn std::io::Write| match encode_buffered(w, &mut encode) {
-        Ok(made) => {
-            encoded = Some(Ok(made));
-            Ok(())
+    let mut panicked = None;
+    let mut fill = |w: &mut dyn std::io::Write| {
+        let not_encoded = || std::io::Error::other("the file couldn't be encoded");
+        if panicked.is_some() {
+            return Err(not_encoded());
         }
-        Err(StreamError::Write(e)) => {
-            encoded = None;
-            Err(e)
-        }
-        Err(StreamError::Encode(e)) => {
-            let failure = if matches!(e, crate::EngineError::Cancelled) {
-                std::io::Error::other(crate::cancel::Cancelled)
-            } else {
-                std::io::Error::other("the file couldn't be encoded")
-            };
-            encoded = Some(Err(e));
-            Err(failure)
+        encoded = None;
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| encode_buffered(w, &mut encode))) {
+            Ok(Ok(made)) => {
+                encoded = Some(Ok(made));
+                Ok(())
+            }
+            Ok(Err(StreamError::Write(e))) => Err(e),
+            Ok(Err(StreamError::Encode(e))) => {
+                let failure =
+                    if matches!(e, crate::EngineError::Cancelled) { std::io::Error::other(crate::cancel::Cancelled) } else { not_encoded() };
+                encoded = Some(Err(e));
+                Err(failure)
+            }
+            Err(panic) => {
+                panicked = Some(panic);
+                Err(not_encoded())
+            }
         }
     };
     let streamed = stream(path, &mut fill);
+    if let Some(panic) = panicked {
+        std::panic::resume_unwind(panic);
+    }
     match (encoded, streamed) {
         (Some(Err(e)), _) | (_, Err(e)) => Err(e),
         (Some(Ok(made)), Ok(())) => Ok(made),

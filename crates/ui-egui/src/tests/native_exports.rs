@@ -111,6 +111,36 @@ fn a_native_selection_export_is_encoded_before_the_panel_and_written_after_it() 
     assert!(picker.written().is_empty(), "the export used the whole-file writer");
 }
 
+/// With a known path, Export Selection encodes into that file's writer. An option the encoder refuses
+/// fails the writer, which keeps the file, and no dialog says that the file can't be saved.
+#[test]
+fn a_native_selection_export_to_a_known_path_is_encoded_into_its_writer() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = TempDir::new("native-exports-known");
+    let path = dir.join("Art.vectorcraft").to_string_lossy().into_owned();
+    std::fs::write(&path, b"before").unwrap();
+    let (stream, writers) = (to_disk(), Arc::new(AtomicUsize::new(0)));
+    let count = writers.clone();
+    let mut app = app(Arc::new(move |p: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>| {
+        count.fetch_add(1, Ordering::Relaxed);
+        stream(p, fill)
+    }));
+    // An infinite canvas needs a newer version than 5.
+    app.run("document.setup", json!({"canvas": "infinite"})).unwrap();
+    let steps = app.session.journal.len();
+    let old = json!({"format": "vectorcraft", "version": 5, "path": path});
+    assert!(app.run("document.exportSelection", old).is_err_and(|e| e.contains("infinite canvas")));
+    assert_eq!(writers.load(Ordering::Relaxed), 1, "the encoder ran before the file's writer was open");
+    assert_eq!(std::fs::read(&path).unwrap(), b"before");
+    assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 1, "a temporary file was left behind");
+    assert!(crate::dialogs::confirm::open_message(&app).is_none(), "the refused option was reported as a failed save");
+    assert_eq!(app.session.journal.len(), steps, "an export that wrote nothing is no step");
+
+    app.run("document.exportSelection", json!({"format": "vectorcraft", "path": path})).unwrap();
+    assert_eq!(objects_in(&path), 1, "{}", app.ui.status);
+}
+
 #[test]
 fn a_native_export_that_fails_to_write_is_reported() {
     for (id, params) in [("file.exportAs", json!({"exportSelection": true})), ("document.exportSelection", json!({}))] {

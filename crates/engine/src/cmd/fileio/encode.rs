@@ -1791,7 +1791,11 @@ pub fn writes_native(f: &Format) -> bool {
 
 /// [`encode_all`] of `doc` in the native format `f` ([`writes_native`]), with the file written to
 /// `w` as it is made (give it a buffered writer) → the notes, without the file.
+/// Unsupported formats are refused before writing.
 pub(super) fn encode_native_to(doc: &Document, f: &Format, p: &Value, w: &mut dyn std::io::Write) -> Result<Encoded> {
+    if !writes_native(f) {
+        return Err(bad(C, format!("{} is not a native export format", f.label)));
+    }
     with_drawing_notes(doc, f, || {
         // Only raster formats take a `rect`: this refuses one.
         page_rect(f, p)?;
