@@ -133,7 +133,7 @@ fn add_swatches_pastes_the_characters_with_their_color_at_the_selection() {
     panel.click_role("Add Swatches", Role::RADIO_BUTTON);
     panel.click("OK");
     let mut app = panel.app();
-    assert!(swatch_conflict::id(&app).is_none());
+    assert!(swatch_conflict::id(&*app).is_none());
     assert_eq!(text_at(&app, into), "aHid");
     assert_eq!(fill_of(&app, into, "Hi"), (Some("Brand 2".into()), Color::from_hex("#ff0000").unwrap()));
     assert_eq!(selection(&app), (into, 3, 3));
@@ -170,7 +170,7 @@ fn cancel_pastes_no_characters_and_keeps_the_selection() {
     panel.frame();
     panel.click("Cancel");
     let mut app = panel.app();
-    assert!(swatch_conflict::id(&app).is_none());
+    assert!(swatch_conflict::id(&*app).is_none());
     assert_eq!((type_at(&app, into), brands(&app), undo_steps(&app), selection(&app)), before);
     paste_asks(&mut app);
 }
@@ -309,7 +309,7 @@ fn a_straight_quote_that_pastes_as_another_quote_asks_nothing() {
     let into = new_type(&mut app, "ab");
     edit_type(&mut app, into, 2, 2);
     assert_eq!(run(&mut app, "edit.paste", json!({})), Value::Null);
-    assert!(swatch_conflict::id(&app).is_none());
+    assert!(swatch_conflict::id(&*app).is_none());
     assert_eq!((type_at(&app, into).runs.len(), text_at(&app, into)), (1, "ab\u{201D}".into()), "in the look of the text around it");
     assert_eq!(brands(&app), ["Brand"]);
 
