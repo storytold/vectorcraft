@@ -4591,6 +4591,14 @@ mod symbol_copy_tests {
         Node::new(id, NodeKind::SymbolInstance { symbol: symbol.into(), xf })
     }
 
+    /// [`placed`] at half opacity: a knockout group hides what is below it through a mask with its
+    /// shape, which an opaque element doesn't need ([`knockout_opacity`]).
+    fn see_through(id: NodeId, symbol: &str, xf: Affine) -> Node {
+        let mut n = placed(id, symbol, xf);
+        n.opacity = 0.5;
+        n
+    }
+
     fn add_symbol(doc: &mut Document, name: &str, art: Node) {
         doc.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
     }
@@ -4695,7 +4703,8 @@ mod symbol_copy_tests {
 
     /// CSS classes and style entities hold the declarations of the copies outside their elements,
     /// and each scale of a stroke has its own. With a long dash list the declarations reach a limit
-    /// that the elements stay well under.
+    /// that the rest of the elements stays well under. With a class, each element also has its list as
+    /// an attribute, for readers that skip `<style>`.
     #[test]
     fn style_declarations_of_symbol_copies_count_toward_the_limit() {
         let mut doc = nested_scales();
@@ -4715,12 +4724,16 @@ mod symbol_copy_tests {
             let lists = dashes(&whole.svg);
             assert_eq!((lists.len(), warned), (64, false), "{styling:?}");
             let listed: usize = lists.iter().sum();
-            assert!(listed > 2 * limit && whole.svg.len() - listed < limit / 2, "{styling:?}: {listed} of {}", whole.svg.len());
+            let attributes: Vec<usize> =
+                whole.svg.split("stroke-dasharray=\"").skip(1).map(|rest| rest.find('"').expect("the end of the list")).collect();
+            assert_eq!(attributes.len(), if styling == crate::Styling::InternalCss { 64 } else { 0 }, "{styling:?}");
+            let rest = whole.svg.len() - listed - attributes.iter().sum::<usize>();
+            assert!(listed > 2 * limit && rest < limit / 2, "{styling:?}: {listed} and {rest} of {}", whole.svg.len());
 
             let (out, warned) = export_options_within(limit, &doc, &opts);
             assert!(warned, "{styling:?}");
             let kept = dashes(&out.svg).len();
-            assert!((1..64).contains(&kept) && out.svg.len() < 2 * limit, "{styling:?}: {kept} lists, {} bytes", out.svg.len());
+            assert!((1..64).contains(&kept) && out.svg.len() < limit * 3 / 2, "{styling:?}: {kept} lists, {} bytes", out.svg.len());
         }
     }
 
@@ -4899,7 +4912,7 @@ mod symbol_copy_tests {
         add_symbol(&mut doc, "Parent", art);
         let below = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
         let below = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), below);
-        let top = placed(doc.alloc_id(), "Parent", Affine::translate((10.0, 10.0)) * Affine::scale(2.0));
+        let top = see_through(doc.alloc_id(), "Parent", Affine::translate((10.0, 10.0)) * Affine::scale(2.0));
         let mut group = Node::group(doc.alloc_id(), vec![Arc::new(below), Arc::new(top)]);
         group.knockout = vectorcraft_doc::Knockout::On;
         doc.insert(Some(doc.layers[0].id), usize::MAX, group).unwrap();
@@ -4957,7 +4970,7 @@ mod symbol_copy_tests {
             let below = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), below);
             let mut tops = vec![];
             for x in [10.0, 60.0] {
-                tops.push(Arc::new(placed(doc.alloc_id(), "Mark", Affine::translate((x, 10.0)) * Affine::scale(2.0))));
+                tops.push(Arc::new(see_through(doc.alloc_id(), "Mark", Affine::translate((x, 10.0)) * Affine::scale(2.0))));
             }
             if grouped {
                 let mut top = Node::group(doc.alloc_id(), tops);
@@ -5008,14 +5021,14 @@ mod symbol_copy_tests {
         let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
         let contour = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::basic(paint, Paint::None, 0.0));
         let copy = |doc: &mut Document| placed(doc.alloc_id(), "Square", Affine::translate((10.0, 10.0)) * Affine::scale(2.0));
-        let top = copy(&mut doc);
+        let top = see_through(doc.alloc_id(), "Square", Affine::translate((10.0, 10.0)) * Affine::scale(2.0));
         let inner = knockout(&mut doc, top);
         let mask = OpacityMask::new(copy(&mut doc), true);
         let fill = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
         let masked = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), fill).with_mask(Some(Box::new(mask)));
         let art = Node::group(doc.alloc_id(), vec![Arc::new(contour), Arc::new(inner), Arc::new(masked)]);
         add_symbol(&mut doc, "Mark", art);
-        let mark = placed(doc.alloc_id(), "Mark", Affine::IDENTITY);
+        let mark = see_through(doc.alloc_id(), "Mark", Affine::IDENTITY);
         let mut group = knockout(&mut doc, mark);
         let xml = r##"<filter id="f" filterUnits="objectBoundingBox" primitiveUnits="objectBoundingBox" x="0" y="0" width="1" height="1"><feFlood flood-color="#ff0000" x="0" y="0" width="1" height="1"/></filter>"##;
         let filter = vectorcraft_doc::Effect { id: "svg.filter".into(), params: serde_json::json!({ "xml": xml }), visible: true };
@@ -5058,19 +5071,20 @@ mod symbol_copy_tests {
         add_symbol(&mut doc, "Mark", art);
         let below = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
         let below = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), below);
-        let top = placed(doc.alloc_id(), "Mark", Affine::translate((10.0, 10.0)) * Affine::scale(2.0));
+        let top = see_through(doc.alloc_id(), "Mark", Affine::translate((10.0, 10.0)) * Affine::scale(2.0));
         let mut group = Node::group(doc.alloc_id(), vec![Arc::new(below), Arc::new(top)]);
         group.knockout = vectorcraft_doc::Knockout::On;
         doc.insert(Some(doc.layers[0].id), usize::MAX, group).unwrap();
         // A copy after the group, which is left out once those of the group reach the limit.
         add_instance(&mut doc, "Mark", Affine::translate((200.0, 100.0)) * Affine::scale(2.0));
 
-        // The dash list alone is this long.
+        // The dash list alone is this long. With a class, the element and its shape also have it as
+        // an attribute, for readers that skip `<style>`.
         let list = "1 2 ".repeat(500).len() - 1;
-        for styling in [crate::Styling::InternalCss, crate::Styling::StyleEntities] {
+        for (styling, lists) in [(crate::Styling::InternalCss, 3), (crate::Styling::StyleEntities, 1)] {
             let opts = crate::ExportOptions { styling, ..Default::default() };
-            assert!(export_options_within(list, &doc, &opts).1, "{styling:?}");
-            let (out, warned) = export_options_within(list * 3 / 2, &doc, &opts);
+            assert!(export_options_within(list * lists, &doc, &opts).1, "{styling:?}");
+            let (out, warned) = export_options_within(list * lists + list / 2, &doc, &opts);
             assert!(!warned && out.svg.matches("stroke-dasharray:").count() == 1, "{styling:?}: {}", out.svg);
         }
     }
