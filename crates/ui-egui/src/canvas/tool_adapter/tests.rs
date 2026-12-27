@@ -372,6 +372,7 @@ fn a_plugin_tool_hovers_until_the_pointer_leaves_or_a_popup_opens() {
     app.run("plugin.remove", serde_json::json!({"id": id})).unwrap();
 }
 
+/// The moves of one frame are one hover, at the last of them, and Shift pressed under a still pointer is another.
 #[test]
 fn a_plugin_tool_hovers_at_the_last_move_and_again_when_shift_changes() {
     use serde_json::{Value, json};
@@ -381,13 +382,13 @@ fn a_plugin_tool_hovers_at_the_last_move_and_again_when_shift_changes() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
     let ctx = crate::testing::ui_context();
-    let step = |app: &mut VectorcraftApp, modifiers, events| {
+    let step = |app: &mut VectorcraftApp, events| {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
-        let raw = egui::RawInput { screen_rect: Some(screen), modifiers, events, ..Default::default() };
+        let raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
         crate::testing::part_frame(app, &ctx, raw, |app, ui| crate::canvas::show(app, ui));
     };
     for _ in 0..3 {
-        step(&mut app, egui::Modifiers::NONE, vec![]);
+        step(&mut app, vec![]);
     }
     let canvas = app.canvas_view().unwrap();
     let at = canvas.to_screen(Point::new(100.0, 100.0));
@@ -441,9 +442,9 @@ fn a_plugin_tool_hovers_at_the_last_move_and_again_when_shift_changes() {
         app.session.overlays(view).iter().filter(|o| matches!(o, vectorcraft_tools::Overlay::Path { dashed: true, .. })).count()
     };
     let moves = [20.0, 10.0, 0.0].map(|dx| egui::Event::PointerMoved(at - egui::vec2(dx, 0.0))).to_vec();
-    step(&mut app, egui::Modifiers::NONE, moves);
+    step(&mut app, moves);
     assert_eq!(guides(&mut app), 1, "only the last position was sent");
-    step(&mut app, egui::Modifiers::SHIFT, vec![]);
+    step(&mut app, vec![egui::Event::ModifiersChanged(egui::Modifiers::SHIFT)]);
     assert_eq!(guides(&mut app), 2, "the same position was sent once with Shift");
     app.run("plugin.remove", json!({"id": id})).unwrap();
 }
