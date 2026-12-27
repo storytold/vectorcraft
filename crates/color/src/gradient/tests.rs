@@ -83,6 +83,8 @@ fn two_lab_spot_inks_mix_in_lab_when_the_whole_gradient_prints_lab_inks() {
         ("paper white", third(Color::WHITE, None), true),
         ("a third Lab ink", third(sage, Some("Third")), true),
         ("no tint of an RGB ink", none(Color::WHITE), true),
+        ("no tint of an RGB ink on empty plates", GradientStop { plates: Some([0.0; 4]), ..none(Color::WHITE) }, true),
+        ("no tint of an RGB ink on an infinite plate", GradientStop { plates: Some([f32::INFINITY, 0.0, 0.0, 0.0]), ..none(Color::WHITE) }, true),
         (
             "no tint of an RGB ink on a process plate",
             GradientStop { plates: Some([0.0, 0.0, 0.5, 0.0]), ..none(Color::cmyk(0.0, 0.0, 0.5, 0.0)) },

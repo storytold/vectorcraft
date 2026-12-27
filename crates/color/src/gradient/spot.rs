@@ -68,10 +68,20 @@ fn stop_ink<'g>(s: &'g GradientStop, inks: &mut HashMap<&'g str, Option<Color>>,
     *inks.entry(name).or_insert_with(|| spot_ink(name))
 }
 
+/// Does an ink amount print? One that is not a finite number prints no ink.
+fn prints(amount: f32) -> bool {
+    amount.is_finite() && amount > 0.0
+}
+
+/// Does stop `s` have process plates that print?
+fn prints_plates(s: &GradientStop) -> bool {
+    s.plates.is_some_and(|p| p.into_iter().any(prints))
+}
+
 /// Does stop `s` print `ink`, a spot ink that isn't defined in Lab? The inks of a gradient share one
 /// DeviceN space, which mixes them in Lab only when every one of them is.
 fn prints_other_than_lab(s: &GradientStop, ink: Option<Color>) -> bool {
-    (s.tint > 0.0 || s.plates.is_some()) && ink.is_some_and(|c| !matches!(c, Color::Lab { .. }))
+    (prints(s.tint) || prints_plates(s)) && ink.is_some_and(|c| !matches!(c, Color::Lab { .. }))
 }
 
 /// The stops between `a` and `b`, two stops with the spot inks of these colors in full, that show
@@ -91,10 +101,10 @@ fn between_inks(
         SpotMix::Proof(_) => false,
     };
     let has_plates = a.plates.is_some() || b.plates.is_some();
-    let prints_plates = [a, b].iter().any(|s| s.plates.is_some_and(|p| p.iter().any(|v| *v > 0.0)));
     let in_lab = lab_inks
         && matches!(mix, SpotMix::Color)
-        && !prints_plates
+        && !prints_plates(a)
+        && !prints_plates(b)
         && [&a.color, &b.color, &ink_a, &ink_b].into_iter().all(|c| matches!(c, Color::Lab { .. }));
     let plate_light = |amounts: [f32; 4]| {
         let [c, m, y, k] = amounts;
