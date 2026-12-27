@@ -8863,6 +8863,20 @@ fn a_raster_cropped_to_the_view_holds_the_neighbor_of_a_narrow_step() {
         let fx = vectorcraft_effects::raster_effects(&[Effect { id: id.into(), params: json!({"blur": 10}), visible: true }]);
         assert_eq!(view_margin(&fx, 1.0, 1.0, (side, side), budget), Some((margin, 1.0)), "{id}");
     }
+
+    // At one raster pixel to the device pixel, each blur in a row reads one pixel farther too.
+    let faint = vectorcraft_effects::RasterFx::GaussianBlur { radius: 0.1, linear: false };
+    let (margin, widest) = view_margin(&vec![faint; 10], 1.0, 1.0, (100.0, 100.0), 500_000.0).unwrap();
+    assert!((margin - 12.0).abs() < 1e-6 && widest == 1.0, "{margin} px around the view for ten blurs, in pixels {widest} px wide");
+    let cracks = Effect { id: "texture.craquelure".into(), params: json!({"crackSpacing": 2}), visible: true };
+    let chain = vectorcraft_effects::raster_effects(&vec![cracks; 2]);
+    let steps: usize = chain.iter().map(|fx| fx.neighbor_steps(12.0).len()).sum();
+    let (margin, _) = view_margin(&chain, 1.0, 12.0, (100.0, 100.0), 500_000.0).unwrap();
+    assert!(steps >= 4 && margin >= 2.0 + steps as f64 - 1e-6, "{margin} px around the view for {steps} steps");
+
+    // A blur that reaches past the pixel beside it keeps its own reach.
+    let blur = vectorcraft_effects::RasterFx::GaussianBlur { radius: 2.0, linear: false };
+    assert_eq!(view_margin([&blur], 1.0, 1.0, (100.0, 100.0), 500_000.0), Some((5.0, 1.0)));
 }
 
 /// A Rasterize image over the limits is drawn only as far around the view as the effects after it
