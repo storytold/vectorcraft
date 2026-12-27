@@ -236,6 +236,8 @@
 //!   draws ([`private_guides`]).
 //! - `counted-rows`: a long list whose type counts its rows by hand, so two changes that each add a row
 //!   merge into a list that does not compile ([`counted_rows`]).
+//! - `shared-test`: a test in a file of helpers that two crates include, so it runs twice
+//!   ([`shared_test`]).
 //!
 //! Two rules read code that ships, for work that grows with the square of what a file holds:
 //! - `name-scan-in-loop`: a loop that searches a list by name and adds to the same list
@@ -318,6 +320,7 @@ mod session_fonts;
 mod set_compare;
 mod shared_process;
 mod shared_state;
+mod shared_test;
 mod subset;
 mod tag_count;
 mod thread_limit;
@@ -445,6 +448,7 @@ pub enum Rule {
     ThreadLimit,
     PrivateGuides,
     CountedRows,
+    SharedTest,
     NameScanInLoop,
     PairedSearch,
 }
@@ -519,6 +523,7 @@ impl Rule {
         Rule::ThreadLimit,
         Rule::PrivateGuides,
         Rule::CountedRows,
+        Rule::SharedTest,
         Rule::NameScanInLoop,
         Rule::PairedSearch,
     ];
@@ -593,6 +598,7 @@ impl Rule {
             Rule::ThreadLimit => "thread-limit",
             Rule::PrivateGuides => "private-guides",
             Rule::CountedRows => "counted-rows",
+            Rule::SharedTest => "shared-test",
             Rule::NameScanInLoop => "name-scan-in-loop",
             Rule::PairedSearch => "paired-search",
         }
@@ -757,6 +763,9 @@ impl Rule {
             }
             Rule::CountedRows => {
                 "let the compiler count the rows, with `; _]` in the type of a local or a slice (`const ROWS: &[Row] = &[…]`): two changes that each add a row merge into a list that does not compile"
+            }
+            Rule::SharedTest => {
+                "move the test to the crate of its area (crates/engine-tests-* or crates/ui-egui-tests-*), beside the `include!` of this file, and leave only the helpers here"
             }
             Rule::NameScanInLoop => {
                 "keep the names in a `HashSet` next to the list, or their places in a `HashMap`, filled before the loop: a file with many names makes the loop take the square of their number. If the list stays short, say what limits it in an allow comment"
@@ -3324,6 +3333,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(thread_limit::hits(&file, &ctx.threads));
     hits.extend(private_guides::hits(&file));
     hits.extend(counted_rows::hits(&file, inherited_cfgs));
+    hits.extend(shared_test::hits(&file));
     hits.extend(name_scan::hits(&file, inherited_cfgs));
     hits.extend(paired_search::hits(&file, inherited_cfgs));
     let allows = allows(src, &file.m);
