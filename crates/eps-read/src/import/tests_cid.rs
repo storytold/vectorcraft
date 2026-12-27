@@ -2017,8 +2017,9 @@ fn characters_in_a_cmap_vectorcraft_lacks_warn_when_the_document_has_them() {
             format!("<{hex}> false charpath strokepath fill"),
             format!("gsave <{hex}> false charpath clip newpath 0 0 90 90 rectfill grestore"),
             format!("gsave <{hex}> false charpath clip clippath initclip fill grestore"),
-            // A clip repeated with nothing drawn in it is a path that nothing paints.
-            format!("gsave <{hex}> false charpath clip clip grestore"),
+            // A clip to a path with an open subpath, repeated with nothing drawn in it, is a path that
+            // nothing paints.
+            format!("gsave newpath 0 0 moveto 5 5 lineto 10 20 moveto <{hex}> false charpath clip clip grestore"),
             // The second clip covers the page, so it isn't kept.
             format!(
                 "gsave newpath -10 -10 moveto 200 200 lineto 10 20 moveto <{hex}> false charpath clip clippath initclip clip \
@@ -2056,7 +2057,10 @@ fn characters_in_a_cmap_vectorcraft_lacks_are_no_loss_when_only_measured() {
         ]
     };
     for (set, hex, _, _) in unsure_fonts() {
-        for used in measured(hex) {
+        // A repeated clip to outlines that are all closed is no path that nothing paints. The empty glyph
+        // of the font the file carries leaves the current point, an open subpath.
+        let closed = (hex == "93fa").then(|| format!("gsave <{hex}> false charpath clip clip grestore"));
+        for used in measured(hex).into_iter().chain(closed) {
             let r = super::tests::read(&format!("{set} {used}"));
             assert_eq!(super::tests::program_warnings(&r.warnings), [super::text::UNSHOWN_CMAP], "{used}: {:?}", r.warnings);
         }
@@ -2067,8 +2071,8 @@ fn characters_in_a_cmap_vectorcraft_lacks_are_no_loss_when_only_measured() {
     }
 }
 
-/// Two clips to the same outline are one clip in the document. It warns for the characters of both
-/// once art is drawn in it, or once it is a path that nothing paints.
+/// Two clips to the same outline of characters warn for the characters of both once art is drawn in
+/// them, or once they are a path that nothing paints, which only a path with an open subpath is.
 #[test]
 fn a_repeated_glyph_clip_warns_for_the_characters_of_both() {
     use super::text::{NEAR_CMAP, UNMAPPED_CMAP, UNSHOWN_CMAP};
@@ -2082,12 +2086,15 @@ fn a_repeated_glyph_clip_warns_for_the_characters_of_both() {
     let cmaps = format!("{carried}{}{}", extending_cmap("Near-H", "78-RKSJ-H", ""), extending_cmap("Unmapped-H", "GBT-H", ""));
     let (first, second) = (clip("Near-H", "TestCID", "41"), clip("Unmapped-H", "TestCID", "2122"));
     let drawn = "newpath 0 0 90 90 rectfill";
-    let cases: [(String, &[&str]); 5] = [
+    let open = |clip: &str| clip.replacen("newpath", "newpath 0 0 moveto 5 5 lineto", 1);
+    let cases: [(String, &[&str]); 7] = [
         (format!("gsave {exact} {near} {drawn} grestore"), &[NEAR_CMAP]),
-        (format!("gsave {exact} {near} grestore"), &[NEAR_CMAP]),
-        (format!("gsave {near} {exact} grestore"), &[NEAR_CMAP]),
+        (format!("gsave {exact} {near} grestore"), &[UNSHOWN_CMAP]),
+        (format!("gsave {near} {exact} grestore"), &[UNSHOWN_CMAP]),
+        (format!("gsave {} {} grestore", open(&exact), open(&near)), &[NEAR_CMAP]),
+        (format!("gsave {} {} grestore", open(&near), open(&exact)), &[NEAR_CMAP]),
         (format!("{cmaps} gsave {first} {second} {drawn} grestore"), &[NEAR_CMAP, UNMAPPED_CMAP]),
-        // Another clip follows, so the outline is no path of its own, and nothing is drawn in it.
+        // Another clip follows, and nothing is drawn in it.
         (format!("gsave {exact} {near} 0 0 9 9 rectclip grestore"), &[UNSHOWN_CMAP]),
     ];
     for (body, warnings) in cases {
@@ -2216,7 +2223,8 @@ fn cshow_warns_for_the_codes_its_procedure_shows() {
 fn show_warns_for_a_space_from_a_stand_in_cmap() {
     let cmap = extending_cmap("Own-H", "78-RKSJ-H", "1 begincidchar <42> 3722 endcidchar");
     let r = shown_over(&cmap, "2042");
-    assert_eq!(plain_texts(&r), [" 本"]);
+    // The half-width space of the character collection is an en space.
+    assert_eq!(plain_texts(&r), ["\u{2002}本"]);
     assert_eq!(super::tests::program_warnings(&r.warnings), [super::text::NEAR_CMAP], "{:?}", r.warnings);
 }
 
