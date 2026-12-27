@@ -1200,7 +1200,9 @@ impl<'a> Reader<'a> {
         // ([`crate::import::ai::MAX_DASH_CHECKS`]) and without weighing the page: outside opacity
         // masks, the envelopes' checks and share of the page check stay theirs alone. Type with such
         // dashes waits over its drawn look until it is laid out
-        // ([`crate::import::ai::envelope::WarpedType::settle_dashed`]). A stroke with one centered
+        // ([`crate::import::ai::envelope::WarpedType::settle_dashed`]), and so does type with an Art
+        // brush on a stroke that shows, within checks of its own
+        // ([`crate::import::ai::brushed_type`]). A stroke with one centered
         // width array, whose widths between its points are VectorCraft's own, takes one of the same
         // checks, where the comparison is fine enough to show its widths ([`varied_stroke`]). An
         // object other than type or an image whose Transform makes copies is checked the same way, within
@@ -1212,14 +1214,12 @@ impl<'a> Reader<'a> {
         // ([`crate::import::ai::envelope::WarpedType::settle_masked`]).
         // A stroke with a brush at settings of its own or a width that varies is compared as its brush's
         // pieces, within checks of its own ([`super::super::brush::ChecksLeft`]), in a mask's art too.
-        let mut dashed = None;
+        let waits = slot_of(object.name.as_deref()).is_some() && !moved;
+        let kept = &self.brushes_kept.kept;
+        let (dashed, appearance) = if waits { waiting_type(appearance, &self.brush_drafts, kept) } else { (None, appearance) };
         let appearance = match appearance {
             // Compared above.
             Some(ap) if moved => Some(ap),
-            Some(ap) if aligns_dashes(&ap) && slot_of(object.name.as_deref()).is_some() => {
-                dashed = Some(ap);
-                None
-            }
             Some(ap) if is_reshaped_image(object, &ap) || is_warped_path(object, &ap) => {
                 let bare = compared_art(object, &ap, look, self.alpha_masked.contains(&object.id));
                 let alike = bare.filter(|_| self.envelope_checks > 0).is_some_and(|bare| {
@@ -1381,8 +1381,8 @@ impl<'a> Reader<'a> {
             let lost = type_copies > 1 || (type_copies == 1 && !draws_shown(look));
             self.type_left_plain.extend(lost.then(|| (object.id, type_beside(look, type_copies, &mut self.type_beside))));
             // As many wait as there are checks left, those that later take none among them.
-            let dashed = dashed.filter(|_| self.dashed_type.len() < self.dash_checks);
-            self.dashed_type.extend(dashed.and_then(|ap| dashed_look(&object, look, ap, type_copies, style)));
+            let dashed = dashed.filter(|(_, brushed)| check_left_for(&self.dashed_type, *brushed, self.dash_checks));
+            self.dashed_type.extend(dashed.and_then(|(ap, brushed)| dashed_look(&object, look, ap, type_copies, style, brushed)));
             if empty || (look.opacity >= 1.0 && look.blend == BlendMode::Normal && !look.isolate && !look.knockout_shape) {
                 (object.opacity, object.blend, object.isolate, object.knockout, object.knockout_shape) =
                     (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape);
@@ -1580,20 +1580,53 @@ fn draws_art(n: &Node, depth: usize) -> bool {
         || n.children().into_iter().flatten().any(|c| c.visible && draws_art(c, depth + 1))
 }
 
+/// The appearance that type waits with to be compared with its look once it is laid out, with how
+/// many of its strokes draw with an Art brush (0 for one with dashes aligned to corners alone), or
+/// else the appearance it takes now. Neither when it has an Art brush and can't be compared
+/// ([`crate::import::ai::brushed_type::art_strokes`]). A name is that of the first of `brushes` with
+/// it that is `kept` as a brush, as [`styled`] reads it.
+fn waiting_type(
+    appearance: Option<Appearance>,
+    brushes: &[super::super::brush::BrushDraft],
+    kept: &[bool],
+) -> (Option<(Appearance, usize)>, Option<Appearance>) {
+    use super::super::brush::DraftKind;
+    let Some(ap) = appearance else { return (None, None) };
+    let named = |name: &str| brushes.iter().zip(kept).find(|(d, kept)| **kept && d.name == name);
+    let art = |name: &str| named(name).is_some_and(|(d, _)| matches!(d.kind, DraftKind::Art { .. }));
+    match crate::import::ai::brushed_type::art_strokes(&ap, art) {
+        None => (None, None),
+        Some(strokes) if !strokes.is_empty() || aligns_dashes(&ap) => (Some((ap, strokes.len())), None),
+        Some(_) => (None, Some(ap)),
+    }
+}
+
+/// Has the import a check left for each of the `brushed` strokes with an Art brush of type that is to
+/// wait, or, with none, one of its `dash_checks`? The type in `waiting` takes its own first.
+pub(super) fn check_left_for(waiting: &[crate::import::ai::envelope::DashedLook], brushed: usize, dash_checks: usize) -> bool {
+    if brushed == 0 {
+        return waiting.iter().filter(|d| d.brushed == 0).count() < dash_checks;
+    }
+    waiting.iter().map(|d| d.brushed).sum::<usize>() + brushed <= crate::import::ai::MAX_BRUSHED_TYPE
+}
+
 /// The type of slot `object` under `style`, read as `appearance`, to compare with `look` once it is
 /// laid out. The look drew `type_copies` copies of its characters, no longer in it. `None` when the
 /// two can't be compared: the look had more than one copy, draws nothing else or draws other type,
 /// or the style paints both over and under the characters, where a copy of them was in the look
-/// (what lay between isn't known).
+/// (what lay between isn't known). `brushed`: how many of its strokes an Art brush draws. Such type
+/// waits over an empty look too, as a frame that its thread's story doesn't reach has.
 fn dashed_look(
     object: &Node,
     look: &Node,
     appearance: Appearance,
     type_copies: usize,
     style: String,
+    brushed: usize,
 ) -> Option<crate::import::ai::envelope::DashedLook> {
     let one_side = type_copies == 0 || [0, appearance.items.len()].contains(&appearance.contents_at());
-    if type_copies > 1 || !one_side || !draws(look, &HashSet::new()) || holds_type(look) {
+    let empty = brushed > 0 && type_copies == 0 && look.children().is_some_and(|c| c.is_empty());
+    if type_copies > 1 || !one_side || !empty && !draws(look, &HashSet::new()) || holds_type(look) {
         return None;
     }
     let mut styled = object.clone();
@@ -1601,7 +1634,8 @@ fn dashed_look(
     (styled.opacity, styled.blend, styled.isolate, styled.knockout, styled.knockout_shape) =
         (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape);
     let characters = type_copies == 1;
-    Some(crate::import::ai::envelope::DashedLook { slot: object.id, look: look.id, characters, style, styled: Arc::new(styled) })
+    let look = (!empty).then_some(look.id);
+    Some(crate::import::ai::envelope::DashedLook { slot: object.id, look, characters, style, styled: Arc::new(styled), brushed })
 }
 
 /// Is `n` or anything in it a text slot?
@@ -3277,11 +3311,12 @@ fn only_images(look: &Node, depth: usize) -> bool {
 struct LookPlacements {
     /// Where the look has each.
     placed: HashMap<String, Paint>,
-    /// Those it places in more than one way, as the topmost has each.
+    /// Those it places in more than one way, as the topmost that draws has each, or the topmost where
+    /// none does.
     moved: HashMap<String, Paint>,
     /// Those it draws, not only on copies, hidden objects and objects, fills and strokes that are
     /// hidden or at 0% opacity, each at the one place where it draws it (`None`: at more than one).
-    /// Empty when the style has no gradient on a stroke, which alone is placed by them.
+    /// A gradient on a stroke alone is placed by them.
     drawn: HashMap<String, Option<Paint>>,
 }
 
@@ -3298,8 +3333,15 @@ fn look_placements(look: &Node, st: &crate::import::ai::style::ArtStyle, paints:
     // Nothing at 0% opacity in the look draws. The look's own opacity is the object's.
     let (mut shown, mut shown_moved) = (HashMap::new(), HashMap::new());
     let shows = |n: &Node| paints.drawn_in(look, n) && (n.id == look.id || n.opacity > 0.0);
-    if st.items.iter().any(|i| matches!(i, StyleItem::Stroke { paint: Paint::Gradient(_), .. })) {
+    // Only a gradient on a stroke and what the look places in more than one way are looked up there.
+    if !moved.is_empty() || st.items.iter().any(|i| matches!(i, StyleItem::Stroke { paint: Paint::Gradient(_), .. })) {
         placed_paints(look, &mut shown, &mut shown_moved, stacked, &shows, &item_shows, 0);
+    }
+    // The topmost of several is the topmost that draws, where one does.
+    for (key, top) in &mut moved {
+        if let Some(paint) = shown_moved.get(key).or_else(|| shown.get(key)) {
+            top.clone_from(paint);
+        }
     }
     let one_place = |(key, paint)| {
         let one = !shown_moved.contains_key(&key);
@@ -3352,9 +3394,10 @@ fn fitted_gradient(name: &str, angle: f64, paints: &StylePaints) -> Option<Paint
 /// The settings of its own that a stroke of style `st` with brush `name` at `settings` has on `object`,
 /// `None` when it doesn't draw as the object's look. It draws so only with the brush the Brushes panel
 /// keeps under that name, at the object's settings, on a path, a compound path or type (an image draws
-/// no stroke). An Art brush is read on a path or a compound path with no effects. So is a brush at
-/// settings of the stroke's own or a width that varies (`varies`): the caller compares the pieces it
-/// draws with the look, without effects.
+/// no stroke). An Art brush is read on an object with no effects, and on type the caller compares what
+/// it draws with the look. A brush at settings of the stroke's own or a width that varies (`varies`) is
+/// read on a path or a compound path with no effects: the caller compares the pieces it draws with the
+/// look.
 fn brush_settings(
     object: &Node,
     st: &crate::import::ai::style::ArtStyle,
@@ -3364,10 +3407,11 @@ fn brush_settings(
     paints: &StylePaints,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
     let own = super::super::brush::own_settings(paints.brush(name)?, settings, paints.art)?;
-    let path_only = matches!(settings, super::super::brush::PathBrush::Art(_)) || !own.is_empty() || varies;
+    let path_only = !own.is_empty() || varies;
+    let art = matches!(settings, super::super::brush::PathBrush::Art(_));
     let on_a_path = matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
     let on_type = slot_of(object.name.as_deref()).is_some();
-    let draws = (on_a_path || (on_type && !path_only)) && (!path_only || st.effects.is_empty());
+    let draws = (on_a_path || (on_type && !path_only)) && (!(art || path_only) || st.effects.is_empty());
     draws.then_some(own)
 }
 
@@ -4796,8 +4840,8 @@ pub fn parsed_type_gradient(parsed: &ParsedStyle, defs: &HashMap<String, Gradien
 /// [`styled`] reads them: on objects other than type the only gradient fill as the object's, and each
 /// of several where the drawn look places the gradient of its name, and each gradient on type
 /// (`on_type`) where the drawn look places it. A stroke that names a brush is read with that brush's
-/// name and without brush settings of its own, as [`styled`] reads it on a path or compound path, and
-/// a Calligraphic brush on type, when the Brushes panel keeps that brush:
+/// name and without brush settings of its own, as [`styled`] reads it on a path, compound path or type,
+/// when the Brushes panel keeps that brush:
 /// [`crate::import::ai::brush::BrushesRead::style_reads`] says whether it does, and gives the
 /// settings. A pattern is placed as the style places
 /// it ([`style_pattern`]), by the name in the style: `tiles` holds the tiles of the file's patterns by
@@ -6420,8 +6464,14 @@ mod tests {
         ] {
             let held = art.len();
             let look = Node::group(NodeId(2), art);
-            let got = dashed_look(&slot, &look, appearance(contents_at), copies, String::new());
-            assert_eq!(got.map(|d| (d.slot, d.look, d.characters)), characters.map(|c| (slot.id, look.id, c)), "{contents_at} {copies} {held}");
+            let got = dashed_look(&slot, &look, appearance(contents_at), copies, String::new(), 1);
+            let want = characters.map(|c| (slot.id, Some(look.id), c, 1));
+            assert_eq!(got.map(|d| (d.slot, d.look, d.characters, d.brushed)), want, "{contents_at} {copies} {held}");
+        }
+        // Over an empty look, only type with an Art brush waits.
+        for (brushed, waits) in [(0, false), (1, true)] {
+            let got = dashed_look(&slot, &Node::group(NodeId(2), vec![]), appearance(0), 0, String::new(), brushed);
+            assert_eq!(got.map(|d| (d.look, d.brushed)), waits.then_some((None, 1)));
         }
     }
 

@@ -107,6 +107,8 @@ use obj::PsError;
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::ART_STYLE_PARSES;
 #[cfg(any(test, feature = "work-count"))]
+pub use ai::BRUSH_CHECKS_MADE;
+#[cfg(any(test, feature = "work-count"))]
 pub use ai::ENVELOPE_DRAWN;
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::ENVELOPE_TYPE_DRAWN;
@@ -123,13 +125,14 @@ pub use ai::objects_read;
 pub use ai::with_type_paint_limit;
 pub use ai::{
     BLEND_BUDGET, BLEND_PLUGIN, BRUSH_MANAGER, BrushesRead, CopyChecks, DEFORM_PLUGIN, EnvelopeGridPoint, IMAGE_RASTER_EFFECTS, MAX_ASSET_ARTS,
-    MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_CHECKED as ENVELOPE_CHECKS, MAX_EDITING_OBJECTS,
-    MAX_GRADIENT_STOPS, MAX_KEY_SLOTS, MAX_LISTED, MAX_LISTED_NAME, MAX_MESH_SIDE, MAX_ON_PATH_IDS, MAX_ON_PATH_RECORDS, MAX_ON_PATH_TAGGED,
-    MAX_PATH_WARPS, MAX_PATTERNS, MAX_SYMBOLS, MAX_TYPED_BLENDS, ON_PATH_NAME, ParsedStyle, STOP_MIDPOINTS, TYPE_PAINTS_LEFT_OUT, WarpedTypeSave,
-    affine_corners, blend_reads, brush_plugin_name, brushes_kept, designs_read_within, envelope_outline, envelope_upright, gradient_size,
-    holds_blend, holds_type, image_draws_as, laid_cost, last_copy_shows, mesh_reads, nested_cost, parse_art_style, parsed_moves_with,
-    parsed_type_color, parsed_type_gradient, parsed_type_pattern, pathfinder_command, pathfinder_precision, pathfinder_removes_unpainted,
-    puckers_outline, read_brush_object, read_panel_style, read_parsed_style, read_style_list, same_steps_scaled, symbol_art_member, texts_in,
+    MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_BRUSHED_ART, MAX_BRUSHED_TYPE,
+    MAX_CHECKED as ENVELOPE_CHECKS, MAX_EDITING_OBJECTS, MAX_FLOWED_TEXT, MAX_GRADIENT_STOPS, MAX_KEY_SLOTS, MAX_LISTED, MAX_LISTED_NAME,
+    MAX_MESH_SIDE, MAX_ON_PATH_IDS, MAX_ON_PATH_RECORDS, MAX_ON_PATH_TAGGED, MAX_PATH_WARPS, MAX_PATTERNS, MAX_SYMBOLS, MAX_TYPED_BLENDS,
+    ON_PATH_NAME, ParsedStyle, STOP_MIDPOINTS, TYPE_PAINTS_LEFT_OUT, WarpedTypeSave, affine_corners, art_strokes, blend_reads, brush_plugin_name,
+    brushes_kept, designs_read_within, draws_as_look, envelope_outline, envelope_upright, flow_left, gradient_size, holds_blend, holds_type,
+    image_draws_as, laid_cost, last_copy_shows, mesh_reads, nested_cost, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_gradient,
+    parsed_type_pattern, pathfinder_command, pathfinder_precision, pathfinder_removes_unpainted, puckers_outline, read_brush_object,
+    read_panel_style, read_parsed_style, read_style_list, replaceable, same_steps_scaled, shows_nothing, symbol_art_member, texts_in,
     transform_copies, turn_brush_art_over, type_as_read, type_paint_limit, warp_number, warps, wrapped_around,
 };
 pub use ai::{HYPHENATION_LANGUAGES, MAX_LEGACY_SIZE, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};

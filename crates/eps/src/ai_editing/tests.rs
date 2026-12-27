@@ -16144,6 +16144,198 @@ fn threaded_type_keeps_calligraphic_brushes_of_its_own() {
     assert_eq!(text.matches("(Calligraphic Brush) /Title ,").count(), 2, "a brush's filter in each frame's style: {text}");
 }
 
+/// Type with an Art brush on strokes of its own is written as type with an art style and comes back as
+/// the same type with the same appearance and brush art: alone, colored as the brush colors it, over
+/// and under the characters, beside a fill, a plain stroke and a Calligraphic brush, half opaque and
+/// hidden, on point type, area type, vertical type, type on a path and type turned and scaled. The
+/// type is drawn to compare it for each stroke that shows with an Art brush, once to write it and
+/// once to read it.
+#[test]
+fn type_keeps_an_art_brush_on_strokes_of_its_own() {
+    use vectorcraft_doc::{TextKind, TextObject};
+    let mut doc = one_swatch_document(400.0, 400.0);
+    vectorcraft_brush::store(&mut doc, &brush_library());
+    let line = AppearanceItem::Stroke;
+    let fill = || AppearanceItem::Fill(FillLayer::new(solid(SKY)));
+    let plain = || line(StrokeLayer::new(solid(Color::WHITE), 0.5));
+    let of = |items: Vec<AppearanceItem>| Appearance { items, ..Appearance::default() };
+    let stacks = [
+        ("Ribbon", of(vec![line(brush_line("Ribbon", 1.0))])),
+        ("Plain", of(vec![line(brush_line("Plain ribbon", 0.5))])),
+        ("Several", of(vec![fill(), line(brush_line("Ribbon", 1.0)), plain(), line(brush_line("Nib", 0.25))])),
+        ("Under", Appearance { contents_index: Some(1), ..of(vec![line(brush_line("Ribbon", 1.0)), fill()]) }),
+        ("See-through", of(vec![line(StrokeLayer { opacity: 0.5, ..brush_line("Ribbon", 1.0) })])),
+        ("Hidden", of(vec![fill(), line(StrokeLayer { visible: false, ..brush_line("Ribbon", 1.0) })])),
+    ];
+    let mut kept = stacks.len();
+    for (i, (name, ap)) in stacks.into_iter().enumerate() {
+        let mut n = label(&mut doc, 20.0, 40.0 + 50.0 * i as f64, name);
+        n.appearance = ap.into();
+        put(&mut doc, n);
+    }
+    let mut area = TextObject::point(craft_geom::Point::ZERO, "Area type on two lines", style(16.0, Color::BLACK));
+    area.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(220.0, 20.0, 340.0, 80.0)) };
+    area.xf = Affine::IDENTITY;
+    let mut down = TextObject::point(craft_geom::Point::new(370.0, 30.0), "Down", style(18.0, Color::BLACK));
+    down.vertical = true;
+    let mut on_path = TextObject::point(craft_geom::Point::ZERO, "On a path", style(16.0, Color::BLACK));
+    on_path.kind = TextKind::OnPath { path: shapes::line((220.0, 160.0).into(), (340.0, 130.0).into()), start: 0.0, end: None };
+    on_path.xf = Affine::IDENTITY;
+    let mut spun = TextObject::point(craft_geom::Point::ZERO, "Turned", style(16.0, Color::BLACK));
+    spun.xf = Affine::translate((220.0, 260.0)) * Affine::rotate(0.5) * Affine::scale(1.5);
+    let kinds = [("Area", area), ("Down", down), ("On a path", on_path), ("Turned", spun)];
+    kept += kinds.len();
+    for (name, t) in kinds {
+        let mut n = named(text_node(&mut doc, t), name);
+        n.appearance = of(vec![line(brush_line("Ribbon", 0.5))]).into();
+        put(&mut doc, n);
+    }
+    // All but the hidden stroke are compared.
+    let compared = kept as u64 - 1;
+    let checks = || crate::import::BRUSH_CHECKS_MADE.replace(0);
+    checks();
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert_eq!(checks(), compared);
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let text = program(&doc);
+    assert_eq!(text.matches("/AI11Text :").count(), kept, "one text object each: {text}");
+    checks();
+    let back = crate::ai_alone(&out.program).unwrap().0;
+    assert_eq!(checks(), compared);
+    same_lines(&type_lines(&back), &lines_with_scaled_type(&doc, 1.5));
+    let (got, want) = (back.layers[0].children().unwrap(), doc.layers[0].children().unwrap());
+    assert_eq!(got.len(), want.len(), "no look is left beside the type");
+    for (got, want) in got.iter().zip(want) {
+        let what = want.name.as_deref().unwrap_or_default();
+        assert_type_appearance(got, want, what);
+        let (drawn, was) = (brush_art_bounds(&back, got), brush_art_bounds(&doc, want));
+        assert_eq!((drawn.is_some(), was.is_some()), (what != "Hidden", what != "Hidden"), "{what}");
+        for (a, b) in drawn.into_iter().flatten().zip(was.into_iter().flatten()) {
+            assert!((a - b).abs() < 0.1, "{what}: {drawn:?} for {was:?}");
+        }
+    }
+}
+
+/// The frames of a thread keep an Art brush of their own, each compared with the part of the story
+/// it shows: a frame without one stays as it is, and one that the story doesn't reach keeps its own.
+#[test]
+fn threaded_type_keeps_an_art_brush_of_its_own() {
+    let (doc, ids) = thread_with_an_art_brush();
+    let text = assert_thread_kept(&doc, &ids, &[], "an Art brush on three frames");
+    assert_eq!(text.matches("(Art Brush) /Title ,").count(), 1, "the frames share a style: {text}");
+}
+
+/// Where the art of an Art brush doesn't fit, the type on it is written as its outlines, with the
+/// warning, and not as type that would open without the brush.
+#[test]
+fn type_whose_art_brush_is_past_the_object_limit_is_written_as_its_outlines() {
+    let mut alone = one_swatch_document(200.0, 100.0);
+    let mut n = label(&mut alone, 20.0, 60.0, "Limit");
+    n.appearance = Appearance { items: vec![AppearanceItem::Stroke(brush_line("Ribbon", 1.0))], ..Appearance::default() }.into();
+    put(&mut alone, n);
+    let (threaded, _) = thread_with_an_art_brush();
+    for (what, mut doc) in [("type alone", alone), ("a thread", threaded)] {
+        // No other brush, whose art would be in the program too.
+        let ribbon: Vec<_> = brush_library().into_iter().filter(|b| b.name == "Ribbon").collect();
+        vectorcraft_brush::store(&mut doc, &ribbon);
+        let whole = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(whole.warnings.is_empty(), "{what}: {:?}", whole.warnings);
+        let brushed = |program: &[u8]| {
+            let text = shown(program);
+            (text.contains("(Art Brush) /Title ,"), text.contains("%AI8_BeginBrushPattern"))
+        };
+        assert_eq!(brushed(&whole.program), (true, true), "{what}");
+        let read = crate::import::objects_read(&whole.program).unwrap();
+        assert_eq!(export_within(&doc, &opts(), read).unwrap().program, whole.program, "{what}");
+        let (mut typed, mut outlined) = (false, false);
+        for max in (1..=12).chain([read - 1]) {
+            let out = export_within(&doc, &opts(), max).unwrap();
+            let (on_type, art) = brushed(&out.program);
+            assert!(art || !on_type, "{what}, room for {max}: type has the brush only with its art");
+            assert!(crate::import::objects_read(&out.program).unwrap() <= max, "{what}, room for {max}");
+            crate::ai_alone(&out.program).unwrap();
+            typed |= on_type;
+            outlined |= !on_type && out.warnings.iter().any(|w| w == writer::TYPE);
+        }
+        assert!(typed && outlined, "{what}: the limits leave the brush's art out and fit it in");
+    }
+}
+
+/// Where the art of one Art brush doesn't fit, only the type on that brush is written as its outlines:
+/// type on another brush, whose art fits, stays type with it.
+#[test]
+fn type_keeps_an_art_brush_that_fits_beside_one_past_the_object_limit() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    let ribbon = brush_library().into_iter().find(|b| b.name == "Ribbon").unwrap();
+    // Another brush has the ribbon's art ten times over.
+    let mut large = vectorcraft_brush::Brush { name: "Large".into(), ..ribbon.clone() };
+    let vectorcraft_brush::BrushKind::Art(brush) = &mut large.kind else { panic!("an Art brush") };
+    let blocks = (0..10).flat_map(|_| brush_art_node().children().unwrap().to_vec()).collect();
+    brush.art = Node::group(NodeId(1), blocks);
+    vectorcraft_brush::store(&mut doc, std::slice::from_ref(&ribbon));
+    let ribbon_type = brushed_label(&mut doc, "Ribbon", 40.0);
+    put(&mut doc, ribbon_type);
+    let first = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(first.warnings.is_empty(), "{:?}", first.warnings);
+    let first = crate::import::objects_read(&first.program).unwrap();
+    vectorcraft_brush::store(&mut doc, &[large, ribbon]);
+    let large_type = brushed_label(&mut doc, "Large", 80.0);
+    put(&mut doc, large_type);
+    let whole = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(whole.warnings.is_empty(), "{:?}", whole.warnings);
+    assert_eq!(shown(&whole.program).matches("%AI8_BeginBrushPattern").count(), 2);
+    // The larger brush's art is 23 objects: its group, the frame, and the art's group of 20 paths.
+    for max in [first + 2, first + 12, first + 22] {
+        let out = export_within(&doc, &opts(), max).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::TYPE), "room for {max}: {:?}", out.warnings);
+        assert_eq!(shown(&out.program).matches("%AI8_BeginBrushPattern").count(), 1, "room for {max}");
+        let back = crate::ai_alone(&out.program).unwrap().0;
+        let typed: Vec<_> = back.layers[0].children().unwrap().iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).collect();
+        assert_eq!(typed.iter().map(|n| n.name.as_deref()).collect::<Vec<_>>(), [Some("Ribbon")], "room for {max}");
+        assert_type_appearance(typed[0], &doc.layers[0].children().unwrap()[0], "Ribbon");
+    }
+}
+
+/// Type named and stroked with the brush `brush`, its baseline at `y`.
+fn brushed_label(doc: &mut Document, brush: &str, y: f64) -> Node {
+    let mut n = named(label(doc, 20.0, y, "Limit"), brush);
+    n.appearance = Appearance { items: vec![AppearanceItem::Stroke(brush_line(brush, 1.0))], ..Appearance::default() }.into();
+    n
+}
+
+/// A thread of four frames, all but the last reached by its story, and all but the first with an Art
+/// brush on a stroke of their own; and its frames.
+fn thread_with_an_art_brush() -> (Document, Vec<NodeId>) {
+    use vectorcraft_text::thread;
+    let (mut doc, ids) = threaded_slices(&["One story set in three small frames", "", "", ""]);
+    let mut texts: Vec<vectorcraft_doc::TextObject> = vec![];
+    for (i, id) in ids.iter().enumerate() {
+        let NodeKind::Text(t) = &doc.node(*id).unwrap().kind else { panic!("type") };
+        let mut t = (**t).clone();
+        // One line high.
+        let x = 100.0 * i as f64;
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(x + 10.0, 10.0, x + 90.0, 30.0)) };
+        texts.push(t);
+    }
+    let frames: Vec<&vectorcraft_doc::TextObject> = texts.iter().collect();
+    let story = thread::story(&frames);
+    let slices = thread::distribute(vectorcraft_text::FontDb::global(), &frames, &story, &thread::story_paras(&frames, &[]));
+    for ((id, mut t), slice) in ids.iter().zip(texts).zip(slices) {
+        let reached = slice.runs.iter().any(|r| !r.text.trim().is_empty());
+        assert_eq!(reached, *id != ids[3], "all frames but the last show a part of the story: {slice:?}");
+        t.runs = slice.runs;
+        t.set_paragraph_styles(slice.paras);
+        t.first_para_continues = slice.continues;
+        doc.node_mut(*id).unwrap().kind = NodeKind::Text(Box::new(t));
+    }
+    vectorcraft_brush::store(&mut doc, &brush_library());
+    for id in &ids[1..] {
+        let items = vec![AppearanceItem::Stroke(brush_line("Ribbon", 0.5))];
+        doc.node_mut(*id).unwrap().appearance = Appearance { items, ..Appearance::default() }.into();
+    }
+    (doc, ids)
+}
+
 /// With room for only some of its objects, type with one of a new document's brushes is written
 /// within the limit, and the brushes are written only when the type is written with its style.
 #[test]
@@ -16661,10 +16853,11 @@ fn type_with_an_effect_keeps_its_variable() {
 /// placed by hand, a pattern that isn't in the document, can't be written as a pattern or placed,
 /// lies at two places or is moved by an effect, a Warp, on the object or on a fill or a stroke,
 /// without a map version, beside a shadow or a brush that varies at random or on type too faint to
-/// compare, an Art, Scatter or Pattern brush, a brush that isn't in the document, a Calligraphic brush
-/// at settings of the stroke's own, on a stroke with a gradient, a pattern, dashes, an arrowhead, a
-/// width profile it follows or an alignment inside the path, or on a large canvas, dashes aligned to
-/// corners), its story leaves out what it paints (an underline, its type path's fill, a character's
+/// compare, a Scatter or Pattern brush, a brush that isn't in the document, an Art brush too thin to
+/// compare, that scales its art proportionately, hidden by another stroke, with an effect or at settings
+/// of the stroke's own, a Calligraphic brush at settings of the stroke's own, on a stroke with a
+/// gradient, a pattern, dashes, an arrowhead, a width profile it follows or an alignment inside the
+/// path, or on a large canvas, dashes aligned to corners), its story leaves out what it paints (an underline, its type path's fill, a character's
 /// pattern that can't be written as a pattern: bricks, one repeat of them past the object limit), it is
 /// in a thread with a frame whose appearance is one of these, or it is somewhere a style isn't written
 /// on type (in perspective, an opacity mask's art, a symbol, a large canvas, a clipping object). Neither
@@ -16875,7 +17068,32 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
             t.runs[0].style.fill = Paint::None;
             put(doc, n);
         }),
-        ("an Art brush", |doc| with_brush(doc, &brush_library(), brush_line("Ribbon", 1.0))),
+        ("an Art brush too thin to compare", |doc| with_brush(doc, &brush_library(), brush_line("Ribbon", 0.02))),
+        ("an Art brush that scales its art proportionately", |doc| {
+            let mut lib = brush_library();
+            for b in &mut lib {
+                if let vectorcraft_brush::BrushKind::Art(a) = &mut b.kind {
+                    a.scale = vectorcraft_brush::ArtScale::Proportional;
+                }
+            }
+            with_brush(doc, &lib, brush_line("Ribbon", 1.0));
+        }),
+        ("an Art brush under a wider stroke that hides it", |doc| {
+            vectorcraft_brush::store(doc, &brush_library());
+            let over = StrokeLayer::new(solid(SKY), 40.0);
+            let n = with(doc, vec![AppearanceItem::Stroke(brush_line("Ribbon", 1.0)), AppearanceItem::Stroke(over)], vec![]);
+            put(doc, n);
+        }),
+        ("an Art brush with an effect", |doc| {
+            vectorcraft_brush::store(doc, &brush_library());
+            let n = with(doc, vec![AppearanceItem::Stroke(brush_line("Ribbon", 1.0))], vec![drop_shadow()]);
+            put(doc, n);
+        }),
+        ("an Art brush at the stroke's own settings", |doc| {
+            let mut own = brush_line("Ribbon", 1.0);
+            own.brush_options.insert("width".into(), serde_json::json!(50.0));
+            with_brush(doc, &brush_library(), own);
+        }),
         ("a Scatter brush", |doc| with_brush(doc, &brush_library(), brush_line("Spray", 1.0))),
         ("a brush the document doesn't have", |doc| with_brush(doc, &brush_library(), brush_line("Gone", 1.0))),
         ("a Calligraphic brush at the stroke's own settings", |doc| {
@@ -17195,10 +17413,15 @@ fn a_thread_with_a_frame_no_style_holds_is_written_as_its_outlines() {
             other => panic!("type: {other:?}"),
         }
     }
-    let cases: [(&str, Change); 6] = [
-        ("an Art brush", |doc, ids| {
+    let cases: [(&str, Change); 7] = [
+        ("an Art brush too thin to compare", |doc, ids| {
             vectorcraft_brush::store(doc, &brush_library());
-            let items = vec![AppearanceItem::Stroke(brush_line("Ribbon", 0.5))];
+            let items = vec![AppearanceItem::Stroke(brush_line("Ribbon", 0.02))];
+            doc.node_mut(ids[2]).unwrap().appearance = Appearance { items, ..Appearance::default() }.into();
+        }),
+        ("a Scatter brush", |doc, ids| {
+            vectorcraft_brush::store(doc, &brush_library());
+            let items = vec![AppearanceItem::Stroke(brush_line("Spray", 0.5))];
             doc.node_mut(ids[2]).unwrap().appearance = Appearance { items, ..Appearance::default() }.into();
         }),
         ("one gradient on a fill and a stroke", |doc, ids| {

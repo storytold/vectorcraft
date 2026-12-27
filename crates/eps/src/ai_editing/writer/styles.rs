@@ -2353,10 +2353,10 @@ impl Writer<'_> {
     /// Does the reader give type `n` an art style of its appearance, as far as its fills, strokes and
     /// effects go: without a Warp, on the object or on a fill or stroke that paints, drawn with another
     /// map than the one the reader gives every Warp, dashes aligned to corners and path ends (such type
-    /// may come in as its drawn look), or a brush on a stroke that paints, unless it is a Calligraphic
-    /// brush written live ([`Self::live_brush`]; the reader reads no other brush on type)? Not type in
-    /// perspective: its text object is flat. [`Self::warp_reads`] says whether type under a Warp stays
-    /// type.
+    /// may come in as its drawn look), or a brush on a stroke that paints, unless it is one written live
+    /// ([`Self::live_brush`]), and an Art brush only where the reader compares it with the look
+    /// ([`crate::import::art_strokes`], [`Self::art_reads`])? Not type in perspective: its text object
+    /// is flat. [`Self::warp_reads`] says whether type under a Warp stays type.
     fn type_style_reads(&mut self, n: &Node) -> bool {
         let ap = &n.appearance;
         let other_map = |e: &Effect| e.id.starts_with("warp.") && vectorcraft_effects::map_version(&e.params) != vectorcraft_effects::WARP_NET;
@@ -2367,13 +2367,59 @@ impl Writer<'_> {
         if brushed(n) {
             self.brush_set();
         }
-        let nib = |name: &str| self.live_brush(name).is_some_and(|b| matches!(b.brush.kind, BrushKind::Calligraphic(_)));
-        ap.items.iter().all(|i| match i {
-            AppearanceItem::Stroke(s) if !s.paint.is_none() => {
-                s.brush.as_deref().is_none_or(nib) && !s.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed())
+        let live = |name: &str| self.live_brush(name).is_some();
+        crate::import::art_strokes(ap, |name| self.art_brush(name)).is_some()
+            && ap.items.iter().all(|i| match i {
+                AppearanceItem::Stroke(s) if !s.paint.is_none() => {
+                    s.brush.as_deref().is_none_or(live) && !s.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed())
+                }
+                _ => true,
+            })
+    }
+
+    /// Is `name` an Art brush written live ([`Self::live_brush`])?
+    pub(super) fn art_brush(&self, name: &str) -> bool {
+        self.live_brush(name).is_some_and(|b| matches!(b.brush.kind, BrushKind::Art(_)))
+    }
+
+    /// Does the reader give type `orig` its Art brushes, which it does where the type draws as its
+    /// drawn look ([`crate::import::draws_as_look`]): `n`, the type as baking left it, or its outlines?
+    /// The same comparison is made here, within what the reader has for one file
+    /// ([`Writer::art_left`]). The look can take the type's place in the document
+    /// ([`crate::import::replaceable`]). Type drawn for the comparison keeps its share of those limits
+    /// though it is then written as its outlines: they bound the drawing done here too. True for type
+    /// without a stroke that shows with an Art brush, which isn't compared.
+    fn art_reads(&mut self, n: &Node, orig: &Node) -> bool {
+        let Some(strokes) = crate::import::art_strokes(&orig.appearance, |name| self.art_brush(name)) else { return false };
+        if strokes.is_empty() {
+            return true;
+        }
+        if strokes.len() > self.art_left.0 || !crate::import::replaceable(self.doc, orig.id) {
+            return false;
+        }
+        let outlines = if matches!(n.kind, NodeKind::Text(_)) { vectorcraft_effects::outline_text(n) } else { Some(n.clone()) };
+        let Some(mut look) = outlines else { return false };
+        let mut plain = orig.clone();
+        // The transparency and opacity mask are the object's, on the type and its look alike.
+        for n in [&mut plain, &mut look] {
+            (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);
+            if n.extras().mask.is_some() {
+                n.extras_mut().mask = None;
             }
-            _ => true,
-        })
+        }
+        // A frame that its thread's story doesn't reach has an empty look, and nothing is drawn.
+        if look.children().is_some_and(|c| c.is_empty()) && crate::import::shows_nothing(&plain) {
+            self.art_left.0 -= strokes.len();
+            return true;
+        }
+        let mut room = self.art_left.1;
+        let named = |name: &str| self.live_brush(name).map(|b| &b.read);
+        let alike = crate::import::draws_as_look(self.doc, &named, &plain, &orig.appearance, &look, NodeId(u64::MAX), &mut room);
+        // Type refused before any of its brush art is made (art too thin to compare) takes no check.
+        if room < self.art_left.1 {
+            self.art_left = (self.art_left.0 - strokes.len(), room);
+        }
+        alike
     }
 
     /// Does the reader keep type `orig`, which is in no thread, under its Warps, on the object and on
@@ -2726,17 +2772,20 @@ impl Writer<'_> {
             self.define_mask_symbols(orig);
             let (before, definitions) = (self.texts.written(), self.typed_definitions);
             let typed = self.styled_type(orig.id, t);
-            // Patterns are defined for the style only with room for the objects it is written on beside
-            // them, which [`Self::styled_object`] counts.
-            let patterned = orig.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Pattern { .. }));
-            let own = if patterned && typed.is_some() { 1 + texts::stub_objects(t) } else { 0 };
+            // Patterns are defined, and the art of Art brushes written, for the style only with room for
+            // the objects it is written on beside them, which [`Self::styled_object`] counts.
+            let defines = orig.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Pattern { .. })) || !self.art_brushes(orig).is_empty();
+            let own = if defines && typed.is_some() { 1 + texts::stub_objects(t) } else { 0 };
             if !self.has_room(own) {
                 self.texts_back(before, definitions);
                 self.leave_out(false);
                 return true;
             }
+            // The art of its brushes stays written whatever the type is written as, as the Brushes panel
+            // holds it: it isn't among the definitions taken back below.
+            let reads = typed.is_some() && self.warp_reads(n, orig) && self.art_reads(n, orig) && self.brush_art_beside(orig, own);
             let (patterns, mark, warned) = (self.definitions_mark(), self.style_mark(), self.warnings.len());
-            name = typed.as_ref().filter(|_| self.warp_reads(n, orig)).and_then(|_| self.style_beside(n, orig, own));
+            name = if reads { self.style_beside(n, orig, own) } else { None };
             let defined = self.definition_objects;
             let told = self.warnings.get(warned..).unwrap_or_default().to_vec();
             // Its check is taken before images with a Warp in its opacity mask take theirs.
@@ -3078,6 +3127,15 @@ impl Writer<'_> {
         name
     }
 
+    /// [`Self::brush_art_held`], which writes the brushes' art only within the room that `own` more
+    /// objects leave, as [`Self::style_beside`] defines patterns.
+    fn brush_art_beside(&mut self, orig: &Node, own: usize) -> bool {
+        self.objects += own;
+        let held = self.brush_art_held(orig);
+        self.objects -= own;
+        held
+    }
+
     /// [`Self::with_style`] for `orig`, type `t` on the layers and a frame of `thread`: written with
     /// the style [`Self::plan_thread`] found for it, its text object naming its own frame of the
     /// thread's one story. Room for its drawn look's group and its text object is kept before the
@@ -3203,7 +3261,10 @@ impl Writer<'_> {
         let on_layers = |id: NodeId| doc.ancestry(id).is_some_and(|ids| !ids.iter().filter_map(|a| doc.node(*a)).any(|a| a.extras().graph.is_some()));
         // The frames that may have a style, as they are before baking.
         let frames: Vec<Arc<Node>> = thread.iter().filter_map(|id| self.styled.get(id).cloned()).collect();
-        let own: HashMap<NodeId, Arc<Node>> = frames.into_iter().filter(|n| on_layers(n.id) && self.type_style_reads(n)).map(|n| (n.id, n)).collect();
+        // The art of their brushes stays written whatever the thread is written as, as the Brushes
+        // panel holds it: it isn't taken back with the definitions below.
+        let own: HashMap<NodeId, Arc<Node>> =
+            frames.into_iter().filter(|n| on_layers(n.id) && self.type_style_reads(n) && self.brush_art_held(n)).map(|n| (n.id, n)).collect();
         let member = |id: &NodeId| own.get(id).map(|n| &**n).or_else(|| doc.node(*id));
         let typed: Vec<(&Node, &TextObject)> = thread.iter().filter_map(member).filter_map(|n| Some((n, type_of(n)?))).collect();
         let texts: Vec<&TextObject> = typed.iter().map(|(_, t)| *t).collect();
@@ -3222,14 +3283,23 @@ impl Writer<'_> {
                 Cow::Borrowed(_) => None,
             })
             .collect();
+        // The reader lays out the story to compare the frames with an Art brush.
+        let flowed = own.values().any(|n| crate::import::art_strokes(&n.appearance, |name| self.art_brush(name)).is_some_and(|s| !s.is_empty()));
+        let flow_left = if flowed { crate::import::flow_left(self.flow_left, &texts) } else { Some(self.flow_left) };
+        let Some(flow_left) = flow_left else {
+            self.texts.paint_bytes = paint_bytes;
+            return false;
+        };
         let mut mark = self.definitions_mark();
         let mut styled = HashMap::new();
         for orig in thread.iter().filter_map(|id| own.get(id)) {
             #[cfg(test)]
             TYPE_STYLES_TRIED.set(TYPE_STYLES_TRIED.get() + 1);
+            let baked = doc.node(orig.id).unwrap_or(orig);
             let before = self.definitions_mark();
             if type_of(placed.get(&orig.id).unwrap_or(orig)).is_some_and(|t| !self.texts.loses_in_story(t))
-                && let Some(name) = self.object_style(doc.node(orig.id).unwrap_or(orig), orig)
+                && self.art_reads(baked, orig)
+                && let Some(name) = self.object_style(baked, orig)
             {
                 let (gradients, warnings) = self.hold_gradients(&before);
                 styled.insert(orig.id, FrameStyle::Found { name, gradients, warnings });
@@ -3273,6 +3343,7 @@ impl Writer<'_> {
             return false;
         }
         self.styles.frames.extend(styled);
+        self.flow_left = flow_left;
         true
     }
 

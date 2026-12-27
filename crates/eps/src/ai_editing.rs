@@ -217,8 +217,9 @@
 //!   A path or compound path with a brush the reader reads live is written with an art style whose
 //!   stroke is the brush's filter (`writer::brushes`), with the settings the path gives the brush and
 //!   the width profile an Art brush follows, for as many such paths as one import checks, and so is
-//!   type on the layers with a Calligraphic brush. A brush is written only when the reader reads it
-//!   back with its settings.
+//!   type on the layers, with an Art brush where the reader finds that the type draws as its drawn look
+//!   ([`crate::import::draws_as_look`]). A brush is written only when the reader reads it back with
+//!   its settings.
 //! - Graphs, as the reader reads them (`read/graph.rs`): a graph on the layers whose records the
 //!   reader reads back as the same graph ([`crate::ai_graph`]) is written as its group between
 //!   `%_Gs`, its functional records and `%_GS`, each series' group tagged `Go` right after its end;

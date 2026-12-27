@@ -294,8 +294,10 @@ private editing data. VectorCraft:
   brushes,
   Pattern and Bristle brushes among them, and brushes past the number or the art VectorCraft's reader reads are left
   out with a warning; no brush is written on a large canvas. Type on the layers and a path or compound path with a
-  Calligraphic brush, or a path or compound path with an Art brush whose art bends along the path and that doesn't
-  scale its art proportionately, keeps the brush on its stroke, a path or compound path with the settings the stroke
+  Calligraphic brush, or with an Art brush whose art bends along the path and that doesn't
+  scale its art proportionately, keeps the brush on its stroke (an Art brush on type, where the type draws as its drawn look; the
+  reader makes the same comparison, for at most 256 such strokes and 250,000 objects and anchors of brush art in a
+  file), a path or compound path with the settings the stroke
   gives the brush and the width profile an Art brush follows, for as
   many such paths as one file's reading checks (256); a path whose own Calligraphic settings vary at random or
   whose stroke is too thin for that check, and other brushed strokes, are
@@ -440,8 +442,10 @@ private editing data. VectorCraft:
   written as a gradient (a freeform one, for example, or a radial one so narrow that the numbers written, to four decimals, don't keep its width), type with fills, strokes or effects of its own that
   is in perspective, a graph, an envelope, an opacity mask, a symbol, a pattern's tile or on a large canvas or whose fills, strokes or effects an art style doesn't hold (patterns
   that can't be written as patterns or placed, lie at more than one place or are moved by an effect,
-  Art, Scatter, Pattern and Bristle brushes, brushes the document doesn't have, Calligraphic brushes the Brushes panel
-  is written without or that a stroke has other settings for, gradients, patterns, dashes, arrowheads, width profiles
+  Scatter, Pattern and Bristle brushes, brushes the document doesn't have, Calligraphic and Art brushes the Brushes panel
+  is written without or that a stroke has other settings for, Art brushes that scale their art proportionately, whose
+  art doesn't bend along a path, is too thin or too hidden to compare with the drawn look or is more than the reader
+  draws, or that are on type with effects, gradients, patterns, dashes, arrowheads, width profiles
   the brush follows and alignments inside or outside the path on brushed strokes, dashes aligned to corners,
   Warps saved without the map version that new Warps have, Warps beside effects the drawn look is written without (shadows, glows, feathers and
   blurs) or beside a Calligraphic brush that varies at random, Warps the reader would open as their drawn look (type drawn unlike it, past the 256 envelopes, images with a Warp or a Transform, paths and

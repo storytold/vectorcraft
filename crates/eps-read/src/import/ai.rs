@@ -20,6 +20,7 @@
 mod arrowhead;
 mod blend;
 mod brush;
+mod brushed_type;
 mod envelope;
 mod frames;
 mod image_look;
@@ -53,6 +54,9 @@ pub use brush::{
 };
 #[cfg(any(test, feature = "work-count"))]
 pub use brush::{MAX_BRUSH_CHECKS, PAINTED_VISITS, use_test_drawn_work, use_test_look_comparisons};
+#[cfg(any(test, feature = "work-count"))]
+pub use brushed_type::BRUSH_CHECKS_MADE;
+pub use brushed_type::{MAX_BRUSHED_ART, MAX_BRUSHED_TYPE, MAX_FLOWED_TEXT, art_strokes, draws_as_look, flow_left, shows_nothing};
 #[cfg(test)]
 pub(crate) use envelope::DASH_CHECKS_MADE;
 pub use envelope::DRAWN as ENVELOPE_DRAWN;
@@ -64,7 +68,7 @@ pub(crate) use envelope::{
 };
 pub use envelope::{
     CopyChecks, GridPoint as EnvelopeGridPoint, MAX_CHECKED, PLUGIN as DEFORM_PLUGIN, WARPED_TYPE_DRAWN, WarpedTypeSave, copies as transform_copies,
-    last_copy_shows, outline as envelope_outline, upright as envelope_upright, warps,
+    last_copy_shows, outline as envelope_outline, replaceable, upright as envelope_upright, warps,
 };
 pub(crate) use envelope::{MAX_ANY as ENVELOPE_MAX_ANY, MAX_SOLID as ENVELOPE_MAX_SOLID};
 pub(crate) use envelope::{MAX_DASH_CHECKS, MAX_MOVE_CHECKS};
