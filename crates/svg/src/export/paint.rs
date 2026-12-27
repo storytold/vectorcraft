@@ -1,4 +1,4 @@
-use super::nodes::{MASK, UNDECODED, doc_path, paints_nothing, preserves_stroke_width};
+use super::nodes::{MASK, UNDECODED, doc_path, holds_warp_pieces, keeps_page_axes, paints_nothing, preserves_stroke_width};
 use super::output::sanitize_id;
 use super::text::extra_decimals;
 use super::{
@@ -200,6 +200,17 @@ impl SourceInkLists {
         }
         &[]
     }
+}
+
+/// What a pattern def is written for ([`Writer::pattern_placement`]).
+struct PatternPlacement {
+    key: String,
+    /// The tile holds a bent image to write for the page.
+    bent: bool,
+    /// The def is for a size or turn of its own.
+    placed: bool,
+    /// The decimal places for a `bent` tile.
+    decimals: u8,
 }
 
 impl Writer<'_> {
@@ -481,7 +492,7 @@ impl Writer<'_> {
         // Tiny's clips outside strokes are as fine as the patterns around this one enlarge them: a def
         // written for a smaller size is too coarse, unless no more can be written.
         let stretch = if self.tiny() { self.around_stretch } else { 1.0 };
-        let key = format!("{name}|{}|{:?}", self.decimals, m.as_coeffs());
+        let PatternPlacement { key, bent, placed, decimals: tile_decimals } = self.pattern_placement(name, def, m);
         let nest = self.pattern_nest;
         let serving = || self.patterns.get(&key).into_iter().flatten().filter(|(_, nesting, _)| nesting.serves(nest));
         let finest = serving().max_by(|(.., a), (.., b)| a.total_cmp(b));
@@ -504,6 +515,7 @@ impl Writer<'_> {
         if self.tiny() {
             self.warn("SVG Tiny 1.2 has no patterns: viewers limited to it leave out pattern fills and strokes");
         }
+        self.placed_patterns += u32::from(placed);
         let id = self.fresh_id("pattern");
         let reach = std::mem::replace(&mut self.pattern_reach, nest + 1);
         let (pw, ph) = def.period();
@@ -516,6 +528,12 @@ impl Writer<'_> {
         self.around_stretch *= max_stretch(m);
         let saved_group_xf = std::mem::replace(&mut self.group_xf, Affine::IDENTITY);
         let clips = self.fine_clips;
+        let saved_outer_xf = self.outer_xf;
+        self.outer_xf = saved_outer_xf * m;
+        let saved_decimals = self.decimals;
+        if bent {
+            self.decimals = tile_decimals;
+        }
         let enclosing_filter = std::mem::take(&mut self.filter_context);
         let masks = std::mem::take(&mut self.masks);
         // The region of a mask that a clipping path's parts share doesn't cover the tile's art.
@@ -556,6 +574,7 @@ impl Writer<'_> {
         self.stroke_space = saved_stroke_space;
         self.around_stretch = around;
         self.group_xf = saved_group_xf;
+        self.outer_xf = saved_outer_xf;
         self.depth = saved_depth;
         let head = format!(
             "<pattern id=\"{id}\" patternUnits=\"userSpaceOnUse\" width=\"{}\" height=\"{}\" patternTransform=\"{}\">",
@@ -563,10 +582,36 @@ impl Writer<'_> {
             self.num(ph),
             self.matrix(m)
         );
+        self.decimals = saved_decimals;
         self.def(1, &head);
         self.defs.push_str(&content);
         self.def(1, "</pattern>");
         Some(id)
+    }
+
+    /// What a def for pattern `name` with transform `m` is written for. The pieces of a bent image
+    /// are written for their size and turn on the page, which the transforms around this user space
+    /// change too. Past the limit, such tiles share the def.
+    fn pattern_placement(&mut self, name: &str, def: &PatternDef, m: Affine) -> PatternPlacement {
+        const MAX_PLACED_PATTERNS: u32 = 256;
+        let mut key = format!("{name}|{}|{:?}", self.decimals, m.as_coeffs());
+        let (own_axes, decimals) = (!keeps_page_axes(self.outer_xf), self.placed_decimals(self.outer_xf * m));
+        let bent = !self.opts.editor_markers && (own_axes || decimals > self.decimals) && {
+            let (doc, lookup) = (self.doc, &self.symbol_lookup);
+            let pieces = || holds_warp_pieces(doc, &|name: &str| lookup.symbol(name), def.art.iter().map(|a| &**a).collect());
+            *self.warp_patterns.entry(name.to_string()).or_insert_with(pieces)
+        };
+        let placed = bent && own_axes;
+        if placed {
+            let [a, b, c, d, ..] = self.outer_xf.as_coeffs();
+            let own = format!("{key}|{:?}", [a, b, c, d]);
+            if self.placed_patterns < MAX_PLACED_PATTERNS || self.patterns.contains_key(&own) {
+                key = own;
+            } else {
+                self.warn("some pattern tiles that hold bent images share one tile at another size or turn, so faint lines can show in them");
+            }
+        }
+        PatternPlacement { key, bent, placed, decimals }
     }
 
     /// The id of a `<linearGradient>`/`<radialGradient>` def for `g` resolved against `bounds`.
@@ -1114,7 +1159,7 @@ impl Writer<'_> {
         // user space that is scaled or turned ([`turned_filter_space`]) is the group's own: the
         // object is written as it is in a group inside the filter that maps it back
         // ([`Self::open_filters`]), so its strokes keep their widths.
-        let xf = self.xf;
+        let (xf, outer_xf, decimals) = (self.xf, self.outer_xf, self.decimals);
         let live = live_svg_filter(&n.appearance.effects);
         let turned = self.turned_filter_space(live.as_ref());
         let origin = live.filter(|_| turned.is_none()).map(|f| Affine::translate(f.origin()));
@@ -1123,6 +1168,12 @@ impl Writer<'_> {
             self.line(&format!("<g transform=\"{}\">", self.matrix(xf * o)));
             self.depth += 1;
             self.xf = o.inverse();
+            self.outer_xf = outer_xf * xf * o;
+            let finer = self.placed_decimals(self.outer_xf);
+            let lookup = &self.symbol_lookup;
+            if finer > decimals && !self.opts.editor_markers && holds_warp_pieces(self.doc, &|name: &str| lookup.symbol(name), vec![n]) {
+                self.decimals = finer;
+            }
         }
         if let Some(space) = turned {
             self.line(&format!("<g transform=\"{}\">", exact_matrix(space)));
@@ -1149,7 +1200,7 @@ impl Writer<'_> {
         }
         self.close_filters(opened);
         if moved || turned.is_some() {
-            self.xf = xf;
+            (self.xf, self.outer_xf, self.decimals) = (xf, outer_xf, decimals);
             self.depth -= 1;
             self.line("</g>");
         }

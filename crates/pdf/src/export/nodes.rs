@@ -408,20 +408,7 @@ impl Exporter<'_> {
             return;
         }
         if elements.iter().all(|(c, _)| c.knockout_outline().is_some()) {
-            if isolated {
-                s.push_isolated();
-            }
-            if self.translucent_pieces(&elements) {
-                self.warp_pieces(s, &elements, page);
-            } else {
-                for (c, m) in &elements {
-                    self.measured_node(s, c, page, false, Some(m));
-                }
-            }
-            if isolated {
-                s.pop();
-            }
-            return;
+            return self.image_pieces(s, elements, page, isolated);
         }
         let areas: Vec<_> =
             elements.iter().map(|(c, m)| KnockoutArea { clear: self.shows_nothing(c), area: m.bounds.filter(|_| !self.brushed(c)) }).collect();
@@ -513,6 +500,37 @@ impl Exporter<'_> {
             None => draw(self, s),
             Some(None) => self.with_unseen(true, |ex| draw(ex, s)),
             Some(area) => self.with_shown_in(s, area, draw),
+        }
+    }
+
+    /// The pieces of a mesh-warped image (`elements`, each with its box), each reaching past its
+    /// triangle by a set distance on the page ([`vectorcraft_effects::page_warp_piece`]), so that a
+    /// viewer shows no seams between them.
+    #[inline(never)]
+    fn image_pieces(&mut self, s: &mut Surface, elements: Vec<(&Node, Measured)>, page: Rect, isolated: bool) {
+        let translucent = self.translucent_pieces(&elements);
+        let placed = self.page_xf * self.tile_placement;
+        let wide: Vec<Option<Node>> = elements.iter().map(|(c, _)| vectorcraft_effects::page_warp_piece(c, placed, translucent)).collect();
+        let elements: Vec<(&Node, Measured)> = elements
+            .into_iter()
+            .zip(&wide)
+            .map(|((c, m), w)| match w {
+                Some(w) => (w, self.measure(w)),
+                None => (c, m),
+            })
+            .collect();
+        if isolated {
+            s.push_isolated();
+        }
+        if translucent {
+            self.warp_pieces(s, &elements, page);
+        } else {
+            for (c, m) in &elements {
+                self.measured_node(s, c, page, false, Some(m));
+            }
+        }
+        if isolated {
+            s.pop();
         }
     }
 

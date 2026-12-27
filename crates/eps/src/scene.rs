@@ -2,6 +2,7 @@
 //! space (the page's first operator maps it onto PostScript's y-up space). Mirrors the PDF
 //! writer's walk, without transparency.
 
+use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -364,6 +365,19 @@ fn paints_area(p: &Paint) -> bool {
     }
 }
 
+/// The members `children` of a group or layer as they are written. When they are the pieces of a
+/// mesh-warped image, each reaches past its triangle by a set distance on the page
+/// ([`vectorcraft_effects::page_warp_piece`]), so that a viewer shows no seams between them.
+/// `placed` places them on the page. What is written here is opaque, so a wider overlap does not
+/// show.
+pub(crate) fn page_pieces(children: &[Arc<Node>], placed: Affine) -> Cow<'_, [Arc<Node>]> {
+    if children.is_empty() || !children.iter().all(|c| c.extras().warp_piece) {
+        return Cow::Borrowed(children);
+    }
+    let wide = |c: &Arc<Node>| vectorcraft_effects::page_warp_piece(c, placed, false).map_or_else(|| c.clone(), Arc::new);
+    children.iter().map(wide).collect()
+}
+
 fn overlaps(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
 }
@@ -467,6 +481,9 @@ pub(crate) struct Scene<'a> {
     /// The art being drawn is the brush art of a stroke that overprints, on a page that the output
     /// device separates: every paint in it overprints ([`Self::brush_art`]).
     brush_overprints: bool,
+    /// How document space is placed on the page, in points ([`Self::placed_by`]). [`Self::placed`]
+    /// places the tiles and type in it.
+    page_xf: Affine,
     /// The print job's fonts: type in a solid fill is shown through them (`None`: drawn as
     /// outlines).
     fonts: Option<&'a RefCell<FontJob>>,
@@ -513,6 +530,7 @@ impl<'a> Scene<'a> {
             pattern_depth: 0,
             painted: 0,
             undistorted_groups: false,
+            page_xf: Affine::IDENTITY,
             plate: false,
             in_rip: false,
             separates_cmyk_images: false,
@@ -531,6 +549,12 @@ impl<'a> Scene<'a> {
     /// This scene showing type through the print job's fonts `fonts`.
     pub fn with_fonts(mut self, fonts: Option<&'a RefCell<FontJob>>) -> Self {
         self.fonts = fonts;
+        self
+    }
+
+    /// This scene drawn on the page through `placed` (document space → the page, in points).
+    pub fn placed_by(mut self, placed: Affine) -> Self {
+        self.page_xf = placed;
         self
     }
 
@@ -908,7 +932,7 @@ impl<'a> Scene<'a> {
         let (size, painted, warned) = (self.size(), self.painted, self.warned_undistorted());
         match &n.kind {
             NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
-                children.iter().for_each(|c| self.node(c, false));
+                page_pieces(children, self.page_xf * self.placed).iter().for_each(|c| self.node(c, false));
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => self.clip_group(children),
             NodeKind::Path { path, rule, guide, .. } => {

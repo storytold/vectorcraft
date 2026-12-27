@@ -1,7 +1,7 @@
 //! The pieces a raster mesh warp cuts an image into overlap their neighbors: in SVG a partly
 //! transparent image keeps its own alpha where they do, and the pieces share one copy of the image.
 
-use craft_geom::{Affine, Point};
+use craft_geom::{Affine, Point, Shape};
 use craft_svg::tree::draw::resvg;
 use vectorcraft_doc::live::mesh_warp_image;
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind};
@@ -71,6 +71,313 @@ fn a_half_transparent_image_is_half_transparent_where_its_warp_pieces_overlap() 
         // The 32 pieces draw one copy of the image.
         assert_eq!(svg.matches("data:image/png;base64,").count(), 1, "masked {masked}");
     }
+}
+
+/// A 4 × 4 px image with every pixel `rgba` over (10.5, 10.5)–(90.5, 90.5), cut into 16 × 16 cells
+/// of 5 pt that meet in the middle of pixels.
+fn small_cells(masked: bool, rgba: [u8; 4]) -> Document {
+    let mut d = warped_pixels(&|p| p, masked, rgba, |_| {});
+    let im = ImageObject {
+        key: "pic".into(),
+        width: 4,
+        height: 4,
+        xf: Affine::translate((10.5, 10.5)) * Affine::scale(20.0),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im.clone())));
+    let id = d.layers[0].children().unwrap()[0].id;
+    *d.node_mut(id).unwrap() = mesh_warp_image(&n, &im, &|p| p, 16, false, masked);
+    d
+}
+
+/// `svg` drawn at a pixel a point over transparency.
+fn drawn(svg: &str) -> resvg::tiny_skia::Pixmap {
+    let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).unwrap();
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(100, 100).unwrap();
+    resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pixmap.as_mut());
+    pixmap
+}
+
+/// The first pixels inside (12, 12)–(88, 88) less opaque than `least`, each with its alpha.
+fn light(pixmap: &resvg::tiny_skia::Pixmap, least: u8) -> Vec<(u32, u32, u8)> {
+    let inside = (12..88).flat_map(|y| (12..88).map(move |x| (x, y)));
+    inside.map(|(x, y)| (x, y, pixmap.pixel(x, y).unwrap().alpha())).filter(|(_, _, a)| *a < least).take(8).collect()
+}
+
+/// The pieces of a warped image cut into small cells show no seams in a viewer that draws the file
+/// at a pixel a point: the overlap of a set size covers each pixel that a seam crosses, and the
+/// alpha of a half transparent image does not add up in it. The image is still written once and
+/// still ends at its own edges.
+#[test]
+fn small_warp_pieces_show_no_seams() {
+    for masked in [false, true] {
+        for (alpha, least, most) in [(255, 253, 255), (128, 104, 134)] {
+            let svg = export_full(&small_cells(masked, [0, 0, 0, alpha]), &ExportOptions::default(), None).svg;
+            assert_eq!(svg.matches("data:image/png;base64,").count(), 1, "masked {masked}, alpha {alpha}");
+            let pixmap = drawn(&svg);
+            assert_eq!(light(&pixmap, least), vec![], "masked {masked}, alpha {alpha}");
+            let strongest = pixmap.pixels().iter().map(|p| p.alpha()).max();
+            assert!(strongest <= Some(most), "masked {masked}, alpha {alpha}: {strongest:?}");
+            let at = |x, y| pixmap.pixel(x, y).unwrap().alpha();
+            for i in 12..88 {
+                assert_eq!([at(i, 9), at(9, i), at(i, 91), at(91, i)], [0; 4], "masked {masked}, alpha {alpha}, {i}");
+            }
+        }
+    }
+}
+
+/// The overlap keeps its size on the page where the pieces are drawn at another scale: in an
+/// instance of a symbol, and in a pattern's tile. An SVG Tiny file's pieces have it too.
+#[test]
+fn small_warp_pieces_show_no_seams_at_the_scale_they_are_drawn_at() {
+    let tiny = ExportOptions { profile: vectorcraft_svg::Profile::Tiny12, ..ExportOptions::default() };
+    assert_eq!(light(&drawn(&export_full(&small_cells(false, [0, 0, 0, 255]), &tiny, None).svg), 253), vec![], "SVG Tiny");
+
+    // A twentieth of the image, drawn at twenty times its size in a file with one decimal place: the
+    // symbol's def keeps the overlap, a fortieth of a point in it.
+    let mut d = small_cells(false, [0, 0, 0, 255]);
+    let mut art = (*d.layers[0].children().unwrap()[0]).clone();
+    art.transform(Affine::scale(0.05), false);
+    let id = art.id;
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Pic".into(), art: std::sync::Arc::new(art) });
+    *d.node_mut(id).unwrap() = Node::new(id, NodeKind::SymbolInstance { symbol: "Pic".into(), xf: Affine::scale(20.0) });
+    let coarse = ExportOptions { decimals: 1, ..ExportOptions::default() };
+    assert_eq!(light(&drawn(&export_full(&d, &coarse, None).svg), 240), vec![], "an enlarged symbol");
+
+    // The same art in a pattern's tile drawn at twenty times its size.
+    let small = d.symbols[0].art.clone();
+    let mut tile = vectorcraft_doc::PatternDef::new("Small", vec![small]);
+    tile.tile = craft_geom::Rect::new(0.0, 0.0, 5.0, 5.0);
+    let mut tiled = d.clone();
+    tiled.patterns.push(tile);
+    let paint = vectorcraft_doc::color::Paint::Pattern { pattern: "Small".into(), xf: Affine::scale(20.0) };
+    let look = vectorcraft_doc::Appearance::basic(paint, vectorcraft_doc::color::Paint::None, 0.0);
+    *tiled.node_mut(id).unwrap() = Node::path(id, craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)), look);
+    assert_eq!(light(&drawn(&export_full(&tiled, &coarse, None).svg), 240), vec![], "an enlarged pattern's tile");
+
+    // And in the group of a live filter that moves nothing, in the enlarged instance.
+    let xml = r#"<filter id="f" filterUnits="userSpaceOnUse" x="-10" y="-10" width="30" height="30"><feOffset dx="0" dy="0"/></filter>"#;
+    let filter = vectorcraft_doc::Effect { id: "svg.filter".into(), params: serde_json::json!({ "xml": xml }), visible: true };
+    std::sync::Arc::make_mut(&mut d.symbols[0].art).appearance.effects.push(filter);
+    let svg = export_full(&d, &coarse, None).svg;
+    assert!(svg.contains("<feOffset") && !svg.contains("<symbol "), "{svg}");
+    assert_eq!(light(&drawn(&svg), 240), vec![], "an enlarged instance with a live filter");
+
+    // The image ten times as large, for a tenth of its size.
+    let mut d = small_cells(false, [0, 0, 0, 255]);
+    let mut art = (*d.layers[0].children().unwrap()[0]).clone();
+    art.transform(Affine::scale(10.0), false);
+    let art = std::sync::Arc::new(art);
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Pic".into(), art: art.clone() });
+    *d.node_mut(id).unwrap() = Node::new(id, NodeKind::SymbolInstance { symbol: "Pic".into(), xf: Affine::scale(0.1) });
+    assert_eq!(light(&drawn(&export_full(&d, &ExportOptions::default(), None).svg), 253), vec![], "a symbol's instance");
+
+    let mut tile = vectorcraft_doc::PatternDef::new("Pic", vec![art]);
+    tile.tile = craft_geom::Rect::new(0.0, 0.0, 1000.0, 1000.0);
+    d.patterns.push(tile);
+    let paint = vectorcraft_doc::color::Paint::Pattern { pattern: "Pic".into(), xf: Affine::scale(0.1) };
+    let look = vectorcraft_doc::Appearance::basic(paint, vectorcraft_doc::color::Paint::None, 0.0);
+    *d.node_mut(id).unwrap() = Node::path(id, craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)), look);
+    assert_eq!(light(&drawn(&export_full(&d, &ExportOptions::default(), None).svg), 253), vec![], "a pattern's tile");
+
+    // The page shows the symbol at its own size too, right of the pixels read.
+    let pic = |id, xf| Node::new(id, NodeKind::SymbolInstance { symbol: "Pic".into(), xf });
+    let (inner, beside) = (d.alloc_id(), d.alloc_id());
+    d.patterns.last_mut().unwrap().art = vec![std::sync::Arc::new(pic(inner, Affine::IDENTITY))];
+    d.insert(d.default_layer(), 0, pic(beside, Affine::translate((-10.0, -200.0)))).unwrap();
+    assert_eq!(light(&drawn(&export_full(&d, &ExportOptions::default(), None).svg), 253), vec![], "a symbol in a pattern's tile");
+}
+
+/// The longest side of the box round a clipping path in `svg`, read back, also in the instances of
+/// symbols on the page.
+fn longest_clip(svg: &str) -> f64 {
+    let d = vectorcraft_svg::import(svg).unwrap();
+    let mut longest = 0.0_f64;
+    let mut measure = |n: &Node, placed: Affine| {
+        if let NodeKind::Group { children, clip: true } = &n.kind
+            && let Some(path) = children.first().and_then(|c| c.path_data())
+        {
+            let b = (placed * path.to_bezpath()).bounding_box();
+            longest = longest.max(b.width()).max(b.height());
+        }
+    };
+    let mut instances = vec![];
+    d.walk(|n| {
+        measure(n, Affine::IDENTITY);
+        if let NodeKind::SymbolInstance { symbol, xf } = &n.kind {
+            instances.push((symbol.clone(), *xf));
+        }
+    });
+    for (name, xf) in instances {
+        let symbol = d.symbols.iter().find(|s| s.name == name).unwrap();
+        symbol.art.walk(&mut |n| measure(n, xf));
+    }
+    longest
+}
+
+/// The SVG source panel shows a warped image's pieces with the shapes the document holds.
+#[test]
+fn the_svg_source_keeps_the_shapes_of_warp_pieces() {
+    let d = small_cells(false, [0, 0, 0, 255]);
+    let longest = |editor_markers: bool| longest_clip(&export_full(&d, &ExportOptions { editor_markers, ..ExportOptions::default() }, None).svg);
+    // The cells are 5 pt, and the document's triangles reach up to 0.15 pt past them.
+    let (source, file) = (longest(true), longest(false));
+    assert!(source > 4.9 && source < 5.3, "{source}");
+    assert!(file > 5.9 && file < 6.3, "{file}");
+}
+
+/// The overlap runs along the page's axes in a turned instance of a symbol too: its pieces have the
+/// shapes of the same image turned on the page. An instance at a quarter turn uses the def of one
+/// that is not turned, and the SVG source, whose pieces are the document's own, has one def for any
+/// turn.
+#[test]
+fn warp_pieces_in_a_turned_instance_overlap_along_the_axes_of_the_page() {
+    let turn = |degrees: f64| Affine::translate((50.5, 50.5)) * Affine::rotate(degrees.to_radians()) * Affine::translate((-50.5, -50.5));
+    let mut d = small_cells(false, [0, 0, 0, 255]);
+    let art = d.layers[0].children().unwrap()[0].clone();
+    let id = art.id;
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Pic".into(), art });
+    let export = |d: &Document, editor_markers: bool| export_full(d, &ExportOptions { editor_markers, ..ExportOptions::default() }, None).svg;
+
+    let mut placed = d.clone();
+    placed.node_mut(id).unwrap().transform(turn(45.0), false);
+    *d.node_mut(id).unwrap() = Node::new(id, NodeKind::SymbolInstance { symbol: "Pic".into(), xf: turn(45.0) });
+    let svg = export(&d, false);
+    // The 5 pt cells' diagonals lie along the page's axes, 7.07 pt long. The document's triangles
+    // reach up to 0.15 pt past each end, and the file's half a point more.
+    let (turned, direct) = (longest_clip(&svg), longest_clip(&export(&placed, false)));
+    assert!(direct > 8.0 && direct < 8.5, "{direct}");
+    assert!((turned - direct).abs() < 0.05, "{turned} against {direct}");
+
+    // A second instance, as the symbol is, beside one turned 45 or 90 degrees.
+    let plain = d.alloc_id();
+    d.insert(d.default_layer(), 0, Node::new(plain, NodeKind::SymbolInstance { symbol: "Pic".into(), xf: Affine::IDENTITY })).unwrap();
+    assert_eq!(export(&d, false).matches("<symbol ").count(), 2);
+    assert_eq!(export(&d, true).matches("<symbol ").count(), 1);
+    *d.node_mut(id).unwrap() = Node::new(id, NodeKind::SymbolInstance { symbol: "Pic".into(), xf: turn(90.0) });
+    assert_eq!(export(&d, false).matches("<symbol ").count(), 1);
+}
+
+/// A symbol that holds a bent image is written once for each size and turn its instances have on the
+/// page, up to a limit. Instances at further ones share one def, and the export gives a warning.
+#[test]
+fn a_symbol_with_a_bent_image_is_written_once_for_each_turn_up_to_a_limit() {
+    // The symbol definitions and the instances in the SVG of a page with an instance at each of
+    // `turns`, and whether a warning names symbol instances.
+    let written = |turns: &[f64]| {
+        let mut d = warped_pixels(&|p| p, false, [0, 0, 0, 255], |_| {});
+        let art = d.layers[0].children().unwrap()[0].clone();
+        let id = art.id;
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Bent".into(), art });
+        let turned = |id, angle| Node::new(id, NodeKind::SymbolInstance { symbol: "Bent".into(), xf: Affine::rotate(angle) });
+        *d.node_mut(id).unwrap() = turned(id, turns[0]);
+        for angle in &turns[1..] {
+            let id = d.alloc_id();
+            d.insert(d.default_layer(), 0, turned(id, *angle)).unwrap();
+        }
+        let out = export_full(&d, &ExportOptions::default(), None);
+        let warned = out.warnings.iter().any(|w| w.contains("symbol instances that hold bent images"));
+        (out.svg.matches("<symbol ").count(), out.svg.matches("xlink:href=\"#Bent").count(), warned)
+    };
+    assert_eq!(written(&[0.5; 300]), (1, 300, false));
+    let distinct: Vec<f64> = (0..260).map(|i| 0.1 + 0.001 * f64::from(i)).collect();
+    assert_eq!(written(&distinct[..256]), (256, 256, false));
+    assert_eq!(written(&distinct), (256 + 1, 260, true));
+}
+
+/// Instances whose heights differ have definitions of their own, however much wider they are than
+/// high. A quarter turn's rounding remainder adds no definition.
+#[test]
+fn a_symbol_with_a_bent_image_is_written_for_each_height_of_very_wide_instances() {
+    let written = |placements: [Affine; 2]| {
+        let mut d = warped_pixels(&|p| p, false, [0, 0, 0, 255], |_| {});
+        let art = d.layers[0].children().unwrap()[0].clone();
+        let id = art.id;
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Bent".into(), art });
+        let placed = |id, xf| Node::new(id, NodeKind::SymbolInstance { symbol: "Bent".into(), xf });
+        let second = d.alloc_id();
+        *d.node_mut(id).unwrap() = placed(id, placements[0]);
+        d.insert(d.default_layer(), 0, placed(second, placements[1])).unwrap();
+        let svg = export_full(&d, &ExportOptions::default(), None).svg;
+        (svg.matches("<symbol ").count(), svg.matches("xlink:href=\"#Bent").count())
+    };
+    let wide = |height: f64| Affine::scale_non_uniform(1e6, height);
+    assert_eq!(written([wide(1e-4), wide(9e-4)]), (2, 2));
+    assert_eq!(written([wide(1e-4), wide(1e-4)]), (1, 2));
+    let turned = Affine::new([0.0, 2.0, -2.0, 0.0, 0.0, 0.0]);
+    assert_eq!(written([turned, Affine::rotate(std::f64::consts::FRAC_PI_2) * Affine::scale(2.0)]), (1, 2));
+}
+
+/// A pattern tile that shows another pattern is written once for each placement on the page, and
+/// the pattern in it only once, unless it holds a bent image or one with moved corners: then once
+/// for each size and turn it is drawn at, up to a limit that gives a warning.
+#[test]
+fn nested_patterns_are_written_again_only_for_bent_images_and_up_to_a_limit() {
+    use vectorcraft_doc::{Appearance, PatternDef, color::Paint};
+
+    /// A black square, a bent image or an image whose corners were moved.
+    enum Art {
+        Square,
+        Bent,
+        Distorted,
+    }
+
+    let tile = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
+    let square = |id, r, paint| Node::path(id, craft_geom::shapes::rectangle(r), Appearance::basic(paint, Paint::None, 0.0));
+    // The pattern definitions in the SVG of a page of squares, each filled with pattern "Outer" at
+    // one of `placements`, and whether a warning names pattern tiles. The tile of "Outer" is filled
+    // with "Inner", which holds `art`.
+    let written = |art: Art, placements: &[Affine], editor_markers: bool| {
+        let mut d = warped_pixels(&|p| p, false, [0, 0, 0, 255], |_| {});
+        let id = d.layers[0].children().unwrap()[0].id;
+        let image = d.layers[0].children().unwrap()[0].clone();
+        let (inner_id, outer_id) = (d.alloc_id(), d.alloc_id());
+        let art = match art {
+            Art::Square => std::sync::Arc::new(square(inner_id, tile.inset(-10.0), Paint::solid(vectorcraft_doc::color::Color::BLACK))),
+            Art::Bent => image,
+            Art::Distorted => {
+                let xf = Affine::translate((10.0, 10.0)) * Affine::scale(20.0);
+                let im = ImageObject { key: "pic".into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
+                let mut n = Node::new(inner_id, NodeKind::Image(Box::new(im)));
+                n.set_image_corners([(30.0, 10.0), (70.0, 10.0), (90.0, 90.0), (10.0, 90.0)].map(|(x, y)| Point::new(x, y))).unwrap();
+                std::sync::Arc::new(n)
+            }
+        };
+        let mut inner = PatternDef::new("Inner", vec![art]);
+        let fill = Paint::Pattern { pattern: "Inner".into(), xf: Affine::IDENTITY };
+        let mut outer = PatternDef::new("Outer", vec![std::sync::Arc::new(square(outer_id, tile, fill))]);
+        (inner.tile, outer.tile) = (tile, tile);
+        d.patterns.extend([inner, outer]);
+        for (i, xf) in placements.iter().enumerate() {
+            let paint = Paint::Pattern { pattern: "Outer".into(), xf: *xf };
+            if i == 0 {
+                *d.node_mut(id).unwrap() = square(id, tile, paint);
+            } else {
+                let id = d.alloc_id();
+                d.insert(d.default_layer(), 0, square(id, tile, paint)).unwrap();
+            }
+        }
+        let out = export_full(&d, &ExportOptions { editor_markers, ..ExportOptions::default() }, None);
+        (out.svg.matches("<pattern ").count(), out.warnings.iter().any(|w| w.contains("pattern tiles")))
+    };
+
+    let three = [0.25, 0.5, 0.75].map(Affine::scale);
+    assert_eq!(written(Art::Square, &three, false), (3 + 1, false));
+    assert_eq!(written(Art::Bent, &three, false), (3 + 3, false));
+    assert_eq!(written(Art::Distorted, &three, false), (3 + 3, false));
+    // The source holds the document's own pieces at any size.
+    assert_eq!(written(Art::Bent, &three, true), (3 + 1, false));
+    // A quarter turn keeps the page's axes.
+    let turns = [0.0_f64, 45.0, 90.0].map(|a| Affine::rotate(a.to_radians()));
+    assert_eq!(written(Art::Bent, &turns, false), (3 + 2, false));
+
+    // 256 placements have an inner tile of their own, and the others share one.
+    let many: Vec<Affine> = (0..300).map(|i| Affine::scale(0.25 + 0.001 * f64::from(i))).collect();
+    assert_eq!(written(Art::Square, &many, false), (300 + 1, false));
+    assert_eq!(written(Art::Bent, &many, false), (300 + 256 + 1, true));
 }
 
 /// Warp pieces with the same preview can link to different source files.

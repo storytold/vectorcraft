@@ -68,6 +68,7 @@ mod type_reach;
 mod util;
 pub mod vector_bevel;
 mod warp;
+mod warp_pieces;
 
 #[cfg(test)]
 mod tests;
@@ -189,6 +190,10 @@ pub use vectorcraft_three_d::PlanarFace;
 pub use vectorcraft_three_d::{BevelProfile, Mesh, MeshPart};
 pub use vectorcraft_three_d::{geometry_work, whole_geometry_work, within_geometry_work};
 pub use warp::{WARP_NET, WarpNet, WarpStyle, bends as warp_bends, map_version, takes_map_version, warp_point, warp_version};
+pub use warp_pieces::{
+    Sides, collapsed_warp_piece, page_warp_piece, spread_warp_piece, warp_piece_images, warp_pieces_edge_over, warp_pieces_outline,
+    widened_warp_piece,
+};
 
 mod catalog;
 mod geometry;
