@@ -992,6 +992,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{on?: bool} macOS desktop app: shows or hides the bar at the top of the screen while the Application Frame is off, and is an error while it is on; a full screen mode does not use the setting until it ends; without `on` it toggles; saved with the preferences; returns the saved setting",
     ),
     ("window.control", "Control", "", "{}"),
+    ("window.statusBar", "Status Bar", "", "{} toggle the status bar at the bottom of the window; returns the new visibility"),
     ("window.helpBar", "Help Bar", "", "{} toggle the tool-help strip independently of the status bar; returns the new visibility"),
     (
         "window.documentBar",

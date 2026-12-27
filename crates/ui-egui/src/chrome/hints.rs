@@ -2,7 +2,7 @@ use super::status_bar::ANIMATED_ZOOM_HINT;
 use super::{Cow, Ui, VectorcraftApp, menus};
 use craft::behavior::IconId;
 use craft::theme::ControlSize;
-use craft::ui::bars::{Bar, BarKind};
+use craft::ui::bars::{Bar, BarBackgroundPress, BarKind};
 use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::{Elide, Icon, Text};
 use craft::ui::primitives::IconSpec;
@@ -914,7 +914,7 @@ pub(crate) fn hint_version(app: &VectorcraftApp, ctx: &egui::Context) -> Option<
 /// Shows the hint bar: the help icon and one line of the active tool's hint, bold segments in the strong face.
 pub fn hint_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     let segments = bar_segments(app, ui.ctx());
-    Bar::new(tl!("Help Bar"), BarKind::Status).show(ui, |ui, _| {
+    let bar = Bar::new(tl!("Help Bar"), BarKind::Status).background_press(BarBackgroundPress::Absorb).show(ui, |ui, _| {
         Icon::new(IconSpec::svg(IconId::new("dc-help"))).size(ControlSize::Md).show(ui);
         let spans = segments
             .iter()
@@ -925,4 +925,7 @@ pub fn hint_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
             .collect();
         Text::styled(spans).elide(Elide::End).show(ui);
     });
+    if super::bar_hide_menu(ui, &bar.output.response, tl!("Help Bar"), tl!("Hide Help Bar"), &[]) {
+        super::hide_bar(app, "window.helpBar", tl!("Help Bar hidden. You can show it again via Window › Help Bar."));
+    }
 }

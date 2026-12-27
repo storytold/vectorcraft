@@ -3,7 +3,7 @@ use super::{ROTATE_VIEW_ANGLES, Ui, VectorcraftApp, json};
 use craft::behavior::kurbo::{Point, Size};
 use craft::behavior::{CanvasView, IconId};
 use craft::i18n::{DateFormat, DateStyle, DateTime, TimeZone};
-use craft::ui::bars::{Bar, BarKind, StatusMessage, StatusProgress};
+use craft::ui::bars::{Bar, BarBackgroundPress, BarKind, StatusMessage, StatusProgress};
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{
     Bind, BodyCx, Entry, Gap, LabelKind, LiveRoom, MemoProps, MemoView, Outbox, Outcome as _, Props as _, Show as _, ShowContainer as _, SideLabel,
@@ -292,32 +292,49 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     // bar, so the bar replays while only they change.
     let shown: &VectorcraftApp = app;
     let format = readout_format(shown);
+    let mut occupied = Vec::new();
+    let mut body_rect = None;
     let readouts = |ui: &mut Ui, _: &mut BodyCx<'_>| {
-        Row::new().gap(Gap::Item).fit_rank(5).show(ui, |ui, _| {
+        let sizing = ui.is_sizing_pass();
+        if !sizing {
+            occupied.clear();
+        }
+        let mut mark = |rect: egui::Rect| {
+            if !sizing && rect.width() > 0.0 && rect.height() > 0.0 {
+                occupied.push(rect);
+            }
+        };
+        let row = Row::new().gap(Gap::Item).fit_rank(5).show(ui, |ui, _| {
             let _ = pointer_room().reserve(ui, |ui| pointer_content(shown, &format, ui));
         });
-        Row::new().gap(Gap::Item).fit_rank(4).show(ui, |ui, _| {
+        mark(row.output.rect);
+        let row = Row::new().gap(Gap::Item).fit_rank(4).show(ui, |ui, _| {
             let _ = timings_room().reserve(ui, |ui| timings_content(shown, &format, ui));
         });
+        mark(row.output.rect);
         // Preferences › User Interface › Hide Snapping Controls in the Status Bar.
         if shown.session.prefs.hide_status_bar_snapping {
             return;
         }
-        Row::new().gap(Gap::Item).fit_rank(1).show(ui, |ui, _| {
+        let row = Row::new().gap(Gap::Item).fit_rank(1).show(ui, |ui, _| {
             let toggles = Snapping { checks, lang, picked: Outbox::new(&mut snapping) };
             let _ = MemoView::new("status-bar-snap-toggles", toggles, show_snap_toggles).show(ui);
         });
-        Row::new().fit_rank(2).show(ui, |ui, _| {
+        mark(row.output.rect);
+        let row = Row::new().fit_rank(2).show(ui, |ui, _| {
             let menu = Snapping { checks, lang, picked: Outbox::new(&mut snapping) };
             let _ = MemoView::new("status-bar-smart-guides-menu", menu, show_smart_guides_menu).show(ui);
         });
-        Row::new().fit_rank(3).show(ui, |ui, _| {
+        mark(row.output.rect);
+        let row = Row::new().fit_rank(3).show(ui, |ui, _| {
             let menu = Snapping { checks, lang, picked: Outbox::new(&mut snapping) };
             let _ = MemoView::new("status-bar-snapping-menu", menu, show_snapping_menu).show(ui);
         });
+        mark(row.output.rect);
     };
     // PLAN: assumed VectorcraftApp::canvas_view() -> Option<CanvasView> (cv.S4) and the label msgid "Status Bar".
-    Bar::new(tl!("Status Bar"), BarKind::Status).trailing(readouts).show(ui, |ui, _| {
+    let bar = Bar::new(tl!("Status Bar"), BarKind::Status).background_press(BarBackgroundPress::Absorb).trailing(readouts).show(ui, |ui, _| {
+        let body_start = ui.cursor().min;
         nav.show_zoom("status-bar-zoom", false, &mut picks, ui);
         let rotation = Rotation { has_view: nav.has_view, turned: nav.turned, degrees: nav.degrees, lang, picked: Outbox::new(&mut picks) };
         let _ = MemoView::new("status-bar-rotation", rotation, show_rotation).show(ui);
@@ -333,9 +350,12 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
         let shown = if info.is_empty() { "\u{2013}" } else { info.as_str() };
         Text::new(shown.to_owned()).shade(Shade::Muted).elide(Elide::End).show(ui);
         let more = IconButton::new(IconId::new("chevron_down")).label(tl!("Show")).show(ui);
+        let mut body_end = more.response().rect;
         show_pick = Menu::new(tl!("Show")).values().opened_by(more.response(), Trigger::Press).pick(ui, &shows).picked;
         if app.session.script_running() {
-            stop = Button::new(tl!("Stop")).show(ui).response().clicked();
+            let btn = Button::new(tl!("Stop")).show(ui);
+            body_end = body_end.union(btn.response().rect);
+            stop = btn.response().clicked();
         }
         if let Some(job) = busy.first() {
             let label = crate::i18n::msg_job(job);
@@ -345,27 +365,40 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
             };
             // The message's rule, so the work shows where the message was.
             Divider::vertical().show(ui);
-            StatusProgress::new(text, None).show(ui);
+            let prog = StatusProgress::new(text, None).show(ui);
+            body_end = body_end.union(prog.response.rect);
         } else {
             let mut message = StatusMessage::new(status_message(app));
             let notes = status_notes(&app.ui);
             if !notes.is_empty() {
                 message = message.tooltip(listed_notes(&app.ui, notes, MAX_LISTED_NOTES));
             }
-            message.show(ui);
+            if let Some(resp) = message.show(ui) {
+                body_end = body_end.union(resp.rect);
+            }
             // The desktop app marks the crash log entries reported once this notice was drawn.
             if app.ui.status == crate::troubleshooting::EARLIER_SESSION_ERROR {
                 let notice = crate::troubleshooting::earlier_session_error_drawn();
                 ui.ctx().data_mut(|data| data.insert_temp(notice, true));
             }
         }
+        if !ui.is_sizing_pass() {
+            let min_x = body_start.x.min(body_end.left());
+            let max_x = body_start.x.max(body_end.right());
+            body_rect = Some(egui::Rect::from_min_max(egui::pos2(min_x, body_end.top()), egui::pos2(max_x, body_end.bottom())));
+        }
     });
+    occupied.extend(body_rect);
+    let hide = super::bar_hide_menu(ui, &bar.output.response, tl!("Status Bar"), tl!("Hide Status Bar"), &occupied);
     // Which groups the bar leaves out follows the sizes of these rooms, also in a run that keeps the groups' earlier
     // measures and runs none of them: the bar reads the sizes in every run.
     for room in [pointer_room(), timings_room()] {
         room.size(ui.ctx());
     }
 
+    if hide {
+        super::hide_bar(app, "window.statusBar", tl!("Status Bar hidden. You can show it again via Window › Status Bar."));
+    }
     if stop {
         app.session.script_interrupt().set();
     }
