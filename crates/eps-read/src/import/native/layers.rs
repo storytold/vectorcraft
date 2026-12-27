@@ -399,7 +399,8 @@ pub fn layered_ai_with_mismatch(
     // The layers' colors are numbers in the document's profile: the page's sRGB ones are converted
     // to it, to be compared with them and to come in among them. The page as it was read stays for
     // when the layers aren't used.
-    let in_profile = srgb_but.zip(structure.as_ref().ok().and_then(|s| RgbProfile::of(&s.doc))).map(|(numbers, profile)| {
+    let profile = structure.as_ref().ok().and_then(|s| RgbProfile::of(&s.doc));
+    let in_profile = srgb_but.zip(profile.as_ref()).map(|(numbers, profile)| {
         let (numbers, apart) = *numbers;
         let mut converted = apart.map_or_else(|| visible.clone(), |page| with_ink_names(*page, vec![], &data, names).0);
         profile.convert_page(&mut converted, &numbers);
@@ -427,20 +428,27 @@ pub fn layered_ai_with_mismatch(
     let built = structure.and_then(|structure| {
         count = structure.warped_type.envelope_count();
         let visible_page = comparison.as_ref().map_or(page_art, |(uncropped, _)| uncropped);
-        build_weighing(
-            structure,
-            &data,
-            Some(visible_page),
-            None,
-            page,
-            outlined,
-            trust,
-            unit,
-            &mut free,
-            &mut text,
-            &mut page_inks,
-            &mut visual_mismatch,
-        )
+        let weigh = || {
+            build_weighing(
+                structure,
+                &data,
+                Some(visible_page),
+                None,
+                page,
+                outlined,
+                trust,
+                unit,
+                &mut free,
+                &mut text,
+                &mut page_inks,
+                &mut visual_mismatch,
+            )
+        };
+        // Both are drawn through that profile, as the images in it are.
+        match &profile {
+            Some(profile) => profile.active_in(weigh),
+            None => weigh(),
+        }
     });
     cancel::check().map_err(|e| e.to_string())?;
     // Layers that waited on the page only for their envelopes of type open alone, as they would

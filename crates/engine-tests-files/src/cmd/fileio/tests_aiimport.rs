@@ -596,6 +596,39 @@ fn a_pdfs_page_art_comes_in_the_rgb_profile_of_its_editing_data() {
     }
 }
 
+/// The page is compared with the layers through the profile that both have their numbers in: a vector
+/// square on the page and an image in its place in the layers, of the same numbers in a profile far
+/// from sRGB, look the same.
+#[test]
+fn a_page_is_compared_with_the_layers_in_the_profile_of_the_editing_data() {
+    // Opening it registers profiles, which changes the generation other tests read.
+    if !crate::tests::in_own_process("cmd::fileio::tests_aiimport::a_page_is_compared_with_the_layers_in_the_profile_of_the_editing_data") {
+        return;
+    }
+    // Its curves are straight, so a middle color shows much lighter than the same numbers in sRGB.
+    let mut icc = made_up_rgb_profile();
+    for tag in [b"rTRC", b"gTRC", b"bTRC"] {
+        let at = icc.windows(4).position(|w| w == tag).unwrap() + 4;
+        let curve = icc[at..at + 4].iter().fold(0, |n, b| n << 8 | usize::from(*b));
+        icc[curve..curve + 12].copy_from_slice(b"curv\0\0\0\0\0\0\0\0");
+    }
+    // One pixel, (115, 110, 115), as hex samples.
+    let raster = "%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n/DeviceRGB XN\n[ 120 0 0 60 10 90 ] 1 1 0 Xh\n\
+         [ 120 0 0 60 10 90 ] 0 0 1 1 1 1 8 3 0 1 0 0 4 4 0 0\n%%BeginData: 8\rXI\n736e73\n%%EndData\r\nXH\r\n%AI5_EndRaster\r\nN\r\n";
+    let data = ai::editing_data(200.0, 100.0, &ai::layer("Photo", raster));
+    let data = tagged_data(data.into_bytes(), vectorcraft_doc::ColorMode::Rgb, &icc);
+    let profile = vectorcraft_testkit::pdf::rgb_profile_object(&icc);
+    let page = "/CS0 cs 0.451 0.431 0.451 scn 10 30 120 60 re f";
+    let file = ai::pdf_with_color_spaces(&compressed(&data), page, "/CS0 [/ICCBased 7 0 R]", &[&profile]);
+    let mut session = Session::new();
+    let result = open(&mut session, "photo.pdf", &file, json!({})).unwrap();
+    let doc = &session.doc().unwrap().doc;
+    assert_eq!(names(&doc.layers), ["Photo"], "{result}");
+    let art = doc.layers[0].children().unwrap();
+    assert!(art.len() == 1 && matches!(art[0].kind, NodeKind::Image(_)), "{art:#?} {result}");
+    assert_eq!(result["warnings"], json!([]), "{result}");
+}
+
 #[test]
 fn a_differing_object_keeps_the_layers_with_a_note() {
     let square = |cmyk: &str, x: f64| format!("{cmyk} k\n{}f\n", ai::rect(x, 40.0, x + 16.0, 56.0));

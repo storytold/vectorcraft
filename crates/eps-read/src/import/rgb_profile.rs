@@ -29,6 +29,11 @@ impl RgbProfile {
         Some(Self { name: name.to_string(), digest, cms: cms::for_document(Some(name), None) })
     }
 
+    /// `f` with this profile as the active RGB space, as when a document tagged with it is drawn.
+    pub(super) fn active_in<T>(&self, f: impl FnOnce() -> T) -> T {
+        cms::with_active(self.cms.clone(), f)
+    }
+
     /// `color`, whose RGB is sRGB numbers, in this profile. A color in another model stays as it is.
     fn of_srgb(&self, color: &Color) -> Color {
         let Color::Rgb { r, g, b } = *color else { return *color };
