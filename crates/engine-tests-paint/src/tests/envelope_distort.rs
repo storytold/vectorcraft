@@ -665,7 +665,7 @@ fn a_paths_stroke_keeps_its_weight_in_a_squeezed_envelope_when_asked() {
         let (first, last) = ink_across(&s, middle);
         let got = last - first - plain;
         assert!((got - past).abs() < 0.5, "keep {keep}: the stroke reaches {got} pt past the squeezed rectangle, both sides together");
-        assert_eq!(info(&mut s), keep.then(|| json!(true)));
+        assert_eq!(info(&mut s), keep.then_some(json!(true)));
     }
 }
 
