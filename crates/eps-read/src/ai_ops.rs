@@ -416,6 +416,13 @@ pub fn written_places(m: Affine) -> bool {
     written.as_coeffs().iter().all(|v| v.is_finite()) && det.is_finite() && det.abs() >= 1e-12
 }
 
+/// Does a pattern placed by `m` draw nothing once `m` is written ([`matrix`]), as the reader takes it:
+/// are its numbers finite, and do they flatten the tiles?
+pub fn written_flat(m: Affine) -> bool {
+    let written = Affine::new(m.as_coeffs().map(|v| (v * 1e10).round() / 1e10));
+    written.is_finite() && written.determinant() == 0.0
+}
+
 /// A plain AI stroke, including the reader's dash-list limit. Other strokes use filled outlines.
 pub fn plain_stroke(st: &StrokeLayer) -> bool {
     vectorcraft_effects::stroke::is_plain(st) && dash_fits(st)

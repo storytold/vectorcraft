@@ -1778,7 +1778,7 @@ pub(super) struct FilePatterns<'a> {
 
 impl FilePatterns<'_> {
     /// The paint `(name) x y scaleX scaleY angle reflect axis shear shearAxis [matrix]` sets, with the pattern's name in the
-    /// file, read by `names`. `None` when the pattern wasn't read or doesn't place ([`style_pattern`]).
+    /// file, read by `names`. `None` when the pattern wasn't read or its placement is out of range ([`style_pattern`]).
     pub(super) fn paint(&self, vals: &[V], names: &mut obj::Names) -> Option<(String, Paint)> {
         let name = vals.iter().find(|v| matches!(v, V::Str(_))).and_then(|v| names.paint(v, obj::ReadAs::PATTERN))?;
         let finite = |n: &[f64; 6]| paint::affine(n).is_some();
@@ -1797,7 +1797,8 @@ impl FilePatterns<'_> {
 /// space → art space; `controls` apply first for a pattern defined in the version 7 form, `v7`
 /// those patterns' names) and carried into the document by `space`, with the name `names` give
 /// it there. `None` when the pattern wasn't read (`tiles`: the tiles of those that were, by their
-/// names in the file) or doesn't place.
+/// names in the file) or its placement is out of the range of numbers. A placement that flattens the
+/// tiles, such as a matrix of zeros, is kept: the pattern then draws nothing, as in the file.
 pub(super) fn style_pattern(
     name: &str,
     matrix: Option<[f64; 6]>,
@@ -1808,7 +1809,7 @@ pub(super) fn style_pattern(
     space: Affine,
 ) -> Option<Paint> {
     carried_pattern(name, matrix, controls, tiles, v7, names, space)
-        .filter(|p| matches!(p, Paint::Pattern { xf, .. } if crate::import::ate::pattern_places(xf)))
+        .filter(|p| matches!(p, Paint::Pattern { xf, .. } if crate::import::ate::pattern_places(xf) || (xf.is_finite() && xf.determinant() == 0.0)))
 }
 
 /// [`style_pattern`] carried into `space`, whether or not it places there: type's patterns are read

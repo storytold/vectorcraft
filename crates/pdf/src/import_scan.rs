@@ -1149,7 +1149,7 @@ fn form_matrix(dict: &Dict<'_>) -> Affine {
 }
 
 /// The matrix a `cm` operator concatenates.
-fn cm_matrix(t: &craft::pdf::syntax::content::ops::Transform) -> Affine {
+pub(crate) fn cm_matrix(t: &craft::pdf::syntax::content::ops::Transform) -> Affine {
     Affine::new([t.0.as_f64(), t.1.as_f64(), t.2.as_f64(), t.3.as_f64(), t.4.as_f64(), t.5.as_f64()])
 }
 

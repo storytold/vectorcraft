@@ -19644,9 +19644,35 @@ fn symbol_pattern_matrices_stay_readable_or_use_the_bounded_fallback() {
         });
         if scale == 0.00001 {
             assert_eq!(paints, [Affine::scale(scale)], "a small invertible affine must survive serialization");
+        } else if scale == 0.0 {
+            assert!(!paints.is_empty() && paints.iter().all(|xf| xf.determinant() == 0.0), "a flat placement stays flat: {paints:?}");
+            assert!(!out.warnings.iter().any(|w| w == writer::PATTERN_PLACEMENT), "{:?}", out.warnings);
         } else {
             assert!(paints.is_empty() && out.warnings.iter().any(|w| w == writer::PATTERN_PLACEMENT), "{:?}", out.warnings);
         }
+    }
+}
+
+/// A pattern fill or stroke whose placement flattens the tiles draws nothing, and is written as that
+/// placement: the file read back has no color in its place.
+#[test]
+fn a_path_with_a_flat_pattern_reads_back_with_it() {
+    let mut doc = tiled_document(200.0, 100.0, &["Dots"]);
+    let flat = Affine::new([0.0, 0.0, 0.0, 0.0, 30.0, 40.0]);
+    for (fill, stroke, width) in [(patterned("Dots", flat), Paint::None, 0.0), (Paint::None, patterned("Dots", flat), 2.0)] {
+        let art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), Appearance::basic(fill, stroke, width));
+        put(&mut doc, art);
+    }
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::PATTERN_PLACEMENT), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    let mut paints = vec![];
+    vectorcraft_doc::swatches::walk_with_masks(&back.layers[0], &mut |n| {
+        paints.extend(n.appearance.items.iter().map(|i| i.paint().clone()).filter(|p| !p.is_none()));
+    });
+    assert_eq!(paints.len(), 2, "{paints:?}");
+    for p in &paints {
+        assert!(matches!(p, Paint::Pattern { pattern, xf } if pattern == "Dots" && xf.determinant() == 0.0), "{p:?}");
     }
 }
 
