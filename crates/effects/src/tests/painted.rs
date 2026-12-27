@@ -140,6 +140,8 @@ fn after_painted(id: &str, returned: impl Fn(&PathData, bool) -> String, later: 
     vectorcraft_plugins::registry::install_bytes(&wat::parse_str(module).unwrap()).unwrap();
     let fx = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
     let mut n = Node::path(NodeId(9), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    // Without the stroke row, whose path is the whole one, the bounds of the art are those of the fill.
+    n.appearance.items.truncate(1);
     let row = n.appearance.items[0].effects_mut();
     row.push(fx(vectorcraft_doc::open_fills::CLOSED_PARTS, json!(null)));
     row.push(fx(&format!("plugin.{id}"), json!({})));

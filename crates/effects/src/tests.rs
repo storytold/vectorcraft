@@ -278,7 +278,9 @@ fn the_copies_of_a_path_with_an_empty_subpath_are_told_apart_in_art() {
         ]);
         let mut out = vec![];
         crate::reshape::reshape(None, &n, None).expect("the fill as a path of its own").walk(&mut |c| {
-            out.extend(crate::reshape::leaf_geometry(c).map(|(path, _)| path));
+            if c.appearance.items.iter().any(|i| i.is_fill()) {
+                out.extend(crate::reshape::leaf_geometry(c).map(|(path, _)| path));
+            }
         });
         out
     };
@@ -406,7 +408,9 @@ fn the_closed_subpaths_of_a_transformed_fill_keep_their_places_for_later_effects
             row.extend(effects.iter().cloned());
             let mut subpaths = vec![];
             crate::reshape::reshape(None, &n, None).expect("the fill as a path of its own").walk(&mut |c| {
-                subpaths.extend(crate::reshape::leaf_geometry(c).into_iter().flat_map(|(path, _)| path.subpaths));
+                if c.appearance.items.iter().any(|i| i.is_fill()) {
+                    subpaths.extend(crate::reshape::leaf_geometry(c).into_iter().flat_map(|(path, _)| path.subpaths));
+                }
             });
             subpaths
         };
