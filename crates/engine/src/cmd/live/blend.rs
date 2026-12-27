@@ -293,10 +293,7 @@ fn spine_points_param(p: &Value, cmd: &str) -> Result<Vec<usize>> {
     list.iter().map(|i| i.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(wrong)).collect()
 }
 
-/// Whether `edit`, given the blend's spine and its point `index` as they are displayed, would leave
-/// that point as it is (false when the blend or the point is not there or `edit` gives None, for the
-/// edit to report it). Pinning the spine can shorten the point's handles, so the pinned point does
-/// not tell.
+/// Check whether the edit leaves the displayed point as it is. Let the edit report missing points.
 fn spine_point_unchanged(s: &Session, p: &Value, cmd: &str, index: usize, edit: impl Fn(&SubPath, Anchor) -> Option<Anchor>) -> Result<bool> {
     let id = match crate::cmd::object_param(p, "id", cmd)? {
         Some(id) => Some(id),
@@ -304,8 +301,9 @@ fn spine_point_unchanged(s: &Session, p: &Value, cmd: &str, index: usize, edit: 
     };
     let d = &s.doc()?.doc;
     let Some(NodeKind::Blend { children, spec }) = id.and_then(|id| d.node(id)).map(|n| &n.kind) else { return Ok(false) };
-    let Some(spine) = vectorcraft_doc::blend::pin_spine_for_edit(children, spec) else { return Ok(false) };
-    Ok(spine.displayed.anchors.get(index).is_some_and(|a| edit(&spine.displayed, *a) == Some(*a)))
+    let Some((path, _)) = live::blend_spine(children, spec) else { return Ok(false) };
+    let Some(spine) = path.subpaths.first() else { return Ok(false) };
+    Ok(spine.anchors.get(index).is_some_and(|a| edit(spine, *a) == Some(*a)))
 }
 
 pub(super) fn spine_move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
@@ -360,6 +358,15 @@ pub(super) fn spine_move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
             return ok();
         }
     }
+    // Points moved to where they are leave the spine as it is, without points of its own for the keys.
+    let stays = handle.is_none()
+        && spine_point_unchanged(s, p, C, index, |sp, mut a| {
+            a.translate(q - a.p);
+            with.iter().all(|&i| i < sp.anchors.len()).then_some(a)
+        })?;
+    if stays {
+        return ok();
+    }
     edit_spine(s, p, C, "Reshape Spine", |sp, anchors, keys, splits, displayed| {
         let shown = *displayed.anchors.get(index).ok_or_else(|| bad(C, "no such spine point"))?;
         if with.iter().any(|&i| i >= displayed.anchors.len()) {
@@ -369,6 +376,7 @@ pub(super) fn spine_move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
         // Pinning a closed spine opens it at its first point and puts a copy of that point at the
         // end, whose incoming handle shapes the closing segment.
         let copied = index == 0 && displayed.closed && !sp.closed;
+        let picked: BTreeSet<usize> = with.iter().copied().chain([index]).collect();
         let index = vectorcraft_doc::blend::pinned_anchor(index, splits);
         // At an open end of the spine the handle moves as it would without `symmetric`.
         let symmetric = symmetric && pull_out;
@@ -401,7 +409,7 @@ pub(super) fn spine_move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let delta = q - a.p;
         // The other points selected with it (#5285) move as far.
-        let moved: BTreeSet<usize> = with.iter().map(|&i| vectorcraft_doc::blend::pinned_anchor(i, splits)).chain([index]).collect();
+        let moved = vectorcraft_doc::blend::pinned_anchors(&picked, splits, displayed, sp.anchors.len());
         for &i in &moved {
             sp.anchors.get_mut(i).ok_or_else(|| bad(C, "no such spine point"))?.translate(delta);
         }

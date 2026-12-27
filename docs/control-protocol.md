@@ -1506,8 +1506,9 @@ from those two anchors (`object.blend.options {id, starts}`, one undo step). On 
 can be picked as starts; closed paths offer every anchor.
 A selected blend shows its spine. With Direct Selection (`directSelection`) a `ui.pointer` drag from a spine point
 moves it (`object.blend.spine.moveAnchor`, one undo step) and, once a point is clicked, from one of its handles
-reshapes the curve, and a drag on a curved spine segment bends it (`object.blend.spine.reshapeSegment`); the Anchor
-Point tool (`anchorPoint`) bends any segment of a selected blend's spine, straight ones too. Direct and Group Selection
+reshapes the curve. A drag on a curved spine segment bends it (`object.blend.spine.reshapeSegment`).
+Without Shift or Alt, a drag on a straight segment moves its two points, or every picked point when both ends are picked.
+The Anchor Point tool (`anchorPoint`) bends any segment of a selected blend's spine, straight ones too. Direct and Group Selection
 pick a blend's key objects. With the Pen tool a click on a selected
 blend's spine adds a point (on a point no key sits on, deletes it).
 
