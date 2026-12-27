@@ -1786,7 +1786,9 @@ impl<'a> Writer<'a> {
         let settings = serde_json::to_string(&(color, template, printable, preview, dim_images)).unwrap_or_default();
         let entry = format!("%_{} /String ({}) ,\n", ps::bytes(settings.as_bytes()), super::SUBLAYER_KEY);
         let bound = self.bound_variables(n, false, false, false);
+        self.depth += 1;
         self.layer_group(&copies::emptied(n), &children, *clip, entry, bound);
+        self.depth -= 1;
     }
 
     /// `children`, a layer's or sublayer's art, as a group with the lock, visibility, transparency and
@@ -1923,11 +1925,10 @@ impl<'a> Writer<'a> {
     /// ([`on_path`]), of a graph written with the records `graph`, each series' group with its tag, or
     /// of an opaque mesh-warped image ([`Self::warp_pieces`]).
     fn members(&mut self, n: &Node, children: &[Arc<Node>], graph: Option<&crate::ai_graph::Records>) {
-        if opaque_warp_pieces(self.doc, n) {
-            return self.warp_pieces(children);
-        }
         self.in_graph |= graph.is_some();
-        if !self.on_path_members(n, children) {
+        if opaque_warp_pieces(self.doc, n) {
+            self.warp_pieces(children);
+        } else if !self.on_path_members(n, children) {
             for c in children {
                 self.series_tag = graph.and_then(|g| g.tags.get(&c.id).cloned());
                 self.node(c);
@@ -1994,6 +1995,18 @@ impl<'a> Writer<'a> {
         } else {
             self.doc
         }
+    }
+
+    /// One object: its state before it, its transparency, and its name and opacity mask after it,
+    /// which are in `around` copies of art ([`Self::copied`]). `knocks_out` is whether the objects
+    /// next to `n` knock each other out.
+    fn object(&mut self, n: &Node, around: u32, knocks_out: bool) {
+        let tag = self.series_tag.take();
+        if let NodeKind::Layer { .. } = n.kind {
+            let grouped = self.sublayers_grouped == Some(self.nest) && !self.in_symbol;
+            return if grouped { self.sublayer_group(n) } else { self.write_layer(n, n, &[], false) };
+        }
+        self.write_object(n, around, knocks_out, tag);
     }
 
     /// The members `children` of a group, the pieces of an opaque mesh-warped image
@@ -2063,15 +2076,8 @@ impl<'a> Writer<'a> {
         self.widened = outer;
     }
 
-    /// One object: its state before it, its transparency, and its name and opacity mask after it,
-    /// which are in `around` copies of art ([`Self::copied`]). `knocks_out` is whether the objects
-    /// next to `n` knock each other out.
-    fn object(&mut self, n: &Node, around: u32, knocks_out: bool) {
-        let tag = self.series_tag.take();
-        if let NodeKind::Layer { .. } = n.kind {
-            let grouped = self.sublayers_grouped == Some(self.nest) && !self.in_symbol;
-            return if grouped { self.sublayer_group(n) } else { self.write_layer(n, n, &[], false) };
-        }
+    /// [`Self::object`] of an object that is no layer, with the tag of the graph series it is.
+    fn write_object(&mut self, n: &Node, around: u32, knocks_out: bool, tag: Option<String>) {
         // Ruler guides are kept in the document's native copy only: no object, state or style.
         if n.is_ruler_guide() {
             return;

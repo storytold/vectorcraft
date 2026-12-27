@@ -1314,8 +1314,11 @@ fn output_bounds_hold_the_brush_art_of_hidden_blend_keys_after_the_placement_bud
     let mut children = vec![instance; 4096];
     children.push(Arc::new(blend));
     let group = Node::group(d.alloc_id(), children);
-    let b = output_bounds(&holding(d, group)).unwrap();
+    let d = holding(d, group);
+    let (b, plain) = (output_bounds(&d).unwrap(), art_bounds(&d).unwrap());
     assert!(b.y0 <= -9.5, "the step's 100 pt nib paints 50 pt above y 40: {b:?}");
+    // The plain bounds hold the room that culling leaves for the brushes of the keys, hidden ones too.
+    assert!(b.y0 < plain.y0 - 1.0, "the step's reach is counted: {b:?}, {plain:?}");
 }
 
 /// Past the first 4,096 placements, a blend counts the brush art of the step nearer a key at 0%
@@ -1424,9 +1427,46 @@ fn output_bounds_leave_out_the_brush_art_of_a_hidden_blend_key_no_step_copies() 
     let mut children = vec![instance; 4096];
     children.push(Arc::new(blend));
     let group = Node::group(d.alloc_id(), children);
-    let b = output_bounds(&holding(d, group)).unwrap();
-    // The room culling leaves for a 1 pt brushed stroke is 24 pt; the hidden nib reaches 50 pt.
-    assert!(b.y0 >= 10.0, "no step draws the hidden key's 100 pt nib: {b:?}");
+    let d = holding(d, group);
+    let (b, plain) = (output_bounds(&d).unwrap(), art_bounds(&d).unwrap());
+    // The plain bounds hold the room that culling leaves for the brushes of the keys, hidden ones too.
+    // The reach of the hidden nib would come on top of it.
+    assert_eq!(b.y0, plain.y0, "no step draws the hidden key's 100 pt nib: {b:?}, {plain:?}");
+}
+
+/// Each placement of a brush with random values draws values of its own. A symbol instance past the
+/// first 4,096 counts as far as the brush can reach with any of them, not only as far as the ones the
+/// symbol's art draws where it lies.
+#[test]
+fn output_bounds_hold_any_random_brush_art_after_the_placement_budget() {
+    use vectorcraft_brush::{BrushKind, Scatter};
+    type SetKind = fn(&mut BrushKind);
+    let calligraphic = |kind: &mut BrushKind| {
+        let BrushKind::Calligraphic(c) = kind else { panic!("the 3 pt. Round brush") };
+        (c.size, c.variation, c.modes) = (1000.0, [0.0, 0.0, 1000.0], None);
+    };
+    let scatter = |kind: &mut BrushKind| {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let art = Node::path(vectorcraft_doc::NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 40.0)), look);
+        *kind = BrushKind::Scatter(Scatter { art, scatter: (-1000.0, 1000.0), ..Default::default() });
+    };
+    // How far each paints past the path at most: half the largest nib, and the largest offset with
+    // half the artwork's width.
+    let kinds: [(&str, SetKind, f64); 2] = [("calligraphic", calligraphic, 1000.0), ("scatter", scatter, 402.0)];
+    for (what, kind, most) in kinds {
+        let mut d = with_brush_kind(nib_doc(), kind);
+        let line = nib_line(&mut d, Paint::solid(Color::BLACK));
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(line) });
+        let instances = (0..=4096)
+            .map(|i| {
+                let xf = craft_geom::Affine::translate((if i == 4096 { 5000.0 } else { 0.0 }, 0.0));
+                Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Nib".into(), xf }))
+            })
+            .collect();
+        let group = Node::group(d.alloc_id(), instances);
+        let b = output_bounds(&holding(d, group)).unwrap();
+        assert!(b.x1 >= 5050.0 + most, "{what}: {b:?}");
+    }
 }
 
 /// Brushed strokes that draw no brush art leave the bounds an export crops to as they are: a hidden

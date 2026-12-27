@@ -613,7 +613,7 @@ impl<'s, 'a> Search<'s, 'a> {
     fn outgrows_box(&mut self, n: &Node) -> bool {
         #[cfg(test)]
         BOX_CHECKS.with(|checks| checks.set(checks.get() + 1));
-        if vectorcraft_brush::reach(n) > 0.0 {
+        if vectorcraft_brush::reach(&self.ex.symbols, n) > 0.0 {
             return true;
         }
         match &n.kind {
@@ -650,7 +650,8 @@ impl<'s, 'a> Search<'s, 'a> {
         // How far brush art reaches past the type is an estimate, so a cropped page counts it by the
         // page's area.
         let estimated = self.cropped
-            && (vectorcraft_brush::reach(n) > 0.0 || t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|g| self.symbol_outgrows_box(&g.symbol)));
+            && (vectorcraft_brush::reach(&self.ex.symbols, n) > 0.0
+                || t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|g| self.symbol_outgrows_box(&g.symbol)));
         let page = if estimated { at.area.unwrap_or(TILE_PAGE) } else { page };
         let meets = |bounds: Rect| {
             ![bounds.x0, bounds.y0, bounds.x1, bounds.y1].iter().all(|v| v.is_finite()) || super::exporter::rects_overlap(bounds, page)
@@ -674,7 +675,7 @@ impl<'s, 'a> Search<'s, 'a> {
             let bar = xf.transform_rect_bbox(bar.bounding_box());
             Some(bounds.map_or(bar, |b| b.union(bar)))
         });
-        let reach = n.appearance.outset().max(art.text.char_paint_reach()) + vectorcraft_brush::reach(n);
+        let reach = n.appearance.outset().max(art.text.char_paint_reach()) + vectorcraft_brush::reach(&self.ex.symbols, n);
         if bounds.is_none_or(|b| meets(b.inflate(reach, reach))) {
             return true;
         }

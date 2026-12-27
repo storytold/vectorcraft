@@ -486,24 +486,7 @@ impl Exporter<'_> {
             return;
         }
         if pieces {
-            if isolated {
-                s.push_isolated();
-            }
-            let translucent = self.translucent_pieces(&elements);
-            if let Some(fill) = fill {
-                self.fill_under_pieces(s, fill, &elements, translucent, page);
-            }
-            if translucent {
-                self.warp_pieces(s, &elements, page);
-            } else {
-                for (c, m) in &elements {
-                    self.measured_node(s, c, page, false, Some(m));
-                }
-            }
-            if isolated {
-                s.pop();
-            }
-            return;
+            return self.image_pieces(s, elements, page, isolated, fill);
         }
         let areas: Vec<_> =
             elements.iter().map(|(c, m)| KnockoutArea { clear: self.shows_nothing(c), area: m.bounds.filter(|_| !self.brushed(c)) }).collect();
@@ -689,6 +672,41 @@ impl Exporter<'_> {
             return false;
         }
         Node::knockout_elements(art).into_iter().any(|c| !paints_as_shape(c) || (!self.draws_over(c, false) && self.mixes_below(c)))
+    }
+
+    /// The pieces of a mesh-warped image (`elements`, each with its box), each reaching past its
+    /// triangle by a set distance on the page ([`vectorcraft_effects::page_warp_piece`]), so that a
+    /// viewer shows no seams between them. They are drawn over `fill`, the fill of the clipping path
+    /// they are in.
+    #[inline(never)]
+    fn image_pieces(&mut self, s: &mut Surface, elements: Vec<(&Node, Measured)>, page: Rect, isolated: bool, fill: Option<&mut ClipFill>) {
+        let translucent = self.translucent_pieces(&elements);
+        let placed = self.page_xf * self.tile_placement;
+        let wide: Vec<Option<Node>> = elements.iter().map(|(c, _)| vectorcraft_effects::page_warp_piece(c, placed, translucent)).collect();
+        let elements: Vec<(&Node, Measured)> = elements
+            .into_iter()
+            .zip(&wide)
+            .map(|((c, m), w)| match w {
+                Some(w) => (w, self.measure(w)),
+                None => (c, m),
+            })
+            .collect();
+        if isolated {
+            s.push_isolated();
+        }
+        if let Some(fill) = fill {
+            self.fill_under_pieces(s, fill, &elements, translucent, page);
+        }
+        if translucent {
+            self.warp_pieces(s, &elements, page);
+        } else {
+            for (c, m) in &elements {
+                self.measured_node(s, c, page, false, Some(m));
+            }
+        }
+        if isolated {
+            s.pop();
+        }
     }
 
     /// Whether the pieces of a mesh-warped image (`elements`) are drawn by [`Self::warp_pieces`].
@@ -1075,11 +1093,11 @@ impl Exporter<'_> {
         if !matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. }) {
             #[cfg(test)]
             MEASURES.with(|m| m.set(m.get() + 1));
-            let reach = vectorcraft_brush::reach_within(n) + vectorcraft_effects::type_reach_within(&self.symbols, n);
+            let reach = vectorcraft_brush::reach_within(&self.symbols, n) + vectorcraft_effects::type_reach_within(&self.symbols, n);
             return Measured { bounds: grown(n.visual_bounds_with(&self.symbols), reach), members: vec![] };
         }
         let members: Vec<_> = n.editing_children().iter().map(|c| self.measure(c)).collect();
-        Measured { bounds: grown(n.visual_of_members(members.iter().map(|m| m.bounds)), vectorcraft_brush::reach(n)), members }
+        Measured { bounds: grown(n.visual_of_members(members.iter().map(|m| m.bounds)), vectorcraft_brush::reach(&self.symbols, n)), members }
     }
 
     /// The box `n` paints in, as the walk measures it.
@@ -1103,9 +1121,10 @@ impl Exporter<'_> {
                     ex.doc.mounted_placement(p).is_some_and(|read| {
                         // Art that the document shows in place of the file's names the document's symbols.
                         if let Some(made) = ex.doc.baked_placed_art(&p.key).or_else(|| read.replaced_art()) {
-                            return vectorcraft_brush::reach_within(made) > 0.0 || references(ex, made, &ex.symbols, None);
+                            return vectorcraft_brush::reach_within(&ex.symbols, made) > 0.0 || references(ex, made, &ex.symbols, None);
                         }
-                        vectorcraft_brush::reach_within(&read.art) > 0.0 || references(ex, &read.art, &read.doc.symbol_boxes().quick(), Some(p))
+                        let symbols = read.doc.symbol_boxes().quick();
+                        vectorcraft_brush::reach_within(&symbols, &read.art) > 0.0 || references(ex, &read.art, &symbols, Some(p))
                     })
                 }
                 NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => {
@@ -1116,7 +1135,7 @@ impl Exporter<'_> {
             }
         }
 
-        vectorcraft_brush::reach_within(n) > 0.0 || references(self, n, &self.symbols, None)
+        vectorcraft_brush::reach_within(&self.symbols, n) > 0.0 || references(self, n, &self.symbols, None)
     }
 
     pub(super) fn node(&mut self, s: &mut Surface, n: &Node, page: Rect, force: bool) {

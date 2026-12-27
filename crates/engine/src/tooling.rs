@@ -916,6 +916,7 @@ impl Session {
             }
         });
         let new_type_attrs = crate::cmd::newtype::in_setup(st, &st.new_type_attrs);
+        let fit_bounds = |id| st.clicked_art_bounds(doc, id);
         let cx = ToolContext {
             doc,
             ruler_origin: doc.ruler_origin_for(view.artboard),
@@ -927,6 +928,7 @@ impl Session {
             }),
             selection: shown.map_or(&st.selection, |shown| &shown.selection),
             cancel_selection: cancel_selection.as_ref().map(|restored| restored as &dyn Fn() -> Selection),
+            fit_bounds: Some(&fit_bounds),
             zoom: view.zoom,
             isolation: st.isolation,
             paint: &self.paint,

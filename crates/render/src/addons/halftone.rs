@@ -214,7 +214,8 @@ fn separated(doc: &Document, nodes: Vec<Node>, ht: &Halftone) -> (Unstroked, Opt
         dot_reach: ht.dot_reach(),
         shadows: !ht.clip,
         whole: &|s| draws_whole(doc, &brushes, s),
-        brush_reach: &brush_reach,
+        brush_reach: &vectorcraft_brush::reach,
+        symbol_brush_reach: vectorcraft_brush::instance_reach,
     };
     let original = ht.clip.then(|| nodes.clone());
     let mut separated = without_white_strokes(doc, nodes, &rules);
@@ -266,10 +267,6 @@ fn tints_art(art: &Node) -> bool {
         }
     })
     .is_continue()
-}
-
-fn brush_reach(stroke: &StrokeLayer) -> f64 {
-    vectorcraft_brush::reach(&stroked(PathData::default(), stroke))
 }
 
 /// `path` with nothing but `stroke`.

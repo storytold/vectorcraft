@@ -4419,6 +4419,7 @@ impl Writer<'_> {
         match (&look.kind, live) {
             (_, Some(LiveArt::Mesh(mesh))) => self.mesh_look(mesh),
             (_, Some(LiveArt::Blend(plain, _) | LiveArt::Envelope(plain, _))) => self.live_look(plain, Xy::PLAIN),
+            // `n` still has the knockout that tells the pieces of a bent image.
             (NodeKind::Group { children, clip: false }, _) => self.members(n, children, None),
             _ => self.node(&look),
         }

@@ -366,8 +366,8 @@ impl Writer<'_> {
     /// variables when `n` was written as type (`typed`, see [`Self::typed`]), and graph
     /// variables when `n` was written as a graph (`graphed`, see [`Self::graphed`]). Only layers and
     /// objects of the document's own tree are bound, not copies of them (symbol art, live objects'
-    /// art, opacity masks' art, pattern tiles), and the widened pieces written in place of them
-    /// ([`Self::warp_pieces`]). In a live envelope's contents only type directly in
+    /// art, opacity masks' art, pattern tiles), and the widened pieces of a bent image written in
+    /// place of them ([`Self::warp_pieces`]). In a live envelope's contents only type directly in
     /// them is, to text variables (not type in a group inside them): the reader binds them to the
     /// type it makes the envelope's contents of again.
     /// An object with Crop Marks is written in a group with its marks: the group has its visibility

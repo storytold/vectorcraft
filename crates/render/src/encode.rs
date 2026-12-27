@@ -445,6 +445,16 @@ fn measured_for_slices(doc: &Document, measure: impl FnOnce(&Document) -> Option
     bounds
 }
 
+/// The bounds of `objects` together, each measured on its own as [`output_bounds`] measures a layer:
+/// what an export draws of it ([`drawn_bounds`]) and its brush art. Symbol instances are measured by
+/// their art in `symbols`. `None` when nothing would be drawn.
+pub fn output_bounds_of(symbols: &SymbolBoxes, objects: &[Arc<Node>]) -> Option<Rect> {
+    fx::brush_art_bounds_each(symbols, |brush_art| {
+        let measured = |n: &Arc<Node>| craft_geom::union_opt(drawn_bounds(symbols, n), brush_art(n));
+        fx::sharing_live_brushes(|| objects.iter().fold(None, |acc, n| craft_geom::union_opt(acc, measured(n))))
+    })
+}
+
 /// The first artboard (else the art, [`read_output_bounds`]) rendered with a transparent background, its
 /// longer side `max_side` pixels: the picture of a native file's embedded preview, and of the
 /// thumbnail `vectorcraft-cli thumbnail` writes for file managers. `None` when the document has

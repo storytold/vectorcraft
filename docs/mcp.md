@@ -3347,9 +3347,9 @@ keeps hidden art (`hiddenLayers: true`) is large enough for that art too, except
 and Pathfinder effects, which the file does not hold. One written as SVG Tiny has no room for the shadows, glows, blurs
 and feathers that the file leaves out. An SVG of an artboard keeps the artboard's size, so hidden art outside it is
 outside the SVG's viewport.
-`artboard.fitToArt` measures each object on its artboard the same way, brush art included. It leaves more room for the
-brush art in a blend, envelope or repeat, and in an Intertwine group or a group or symbol instance with effects that
-holds one of those, when the object holds a placed file, or an object with Rasterize, an SVG
+`artboard.fitToArt` measures each object on its artboard the same way, brush art included. A blend, envelope or repeat,
+and an Intertwine group, or a group or symbol instance with effects, that holds one of those, can get more room than
+its brush art takes. It gets more when the object holds a placed file, or an object with Rasterize, an SVG
 filter, Radial Blur or an inverted Vector Halftone without Clip to Art, and past the 4,096 objects that one measurement
 makes. Each copy in a repeat counts as a group and the objects in it, and each step of a blend as the objects in it.
 Each blend, envelope and repeat counts too, and so do those on other artboards. A symbol instance or
@@ -15136,14 +15136,17 @@ canvas draws them when the instance scales the art. An instance is measured as t
 square around the origin, which symbols made in the app keep their art in, when its symbol is missing,
 when its symbol or a symbol nested in its art holds an instance of itself, and when symbols
 nest 32 deep in its art. PDF and EPS export and the SVG of an artboard leave out art outside the page or artboard, and
-Skip Blank Artboards skips an artboard with no art on it. For both, the box of an instance whose art holds brushed
-strokes grows by 16 times the widest stroke (at least 1 pt) of the objects in its art that have a brushed stroke,
-plus 8 pt. PDF and EPS export and Skip Blank Artboards grow the box of an object with a visible, painted brushed stroke the
-same way, by its own widest stroke, and the box of an object that holds one by the largest such room among them (of a
-clip group, only its clipping path counts). Print with Ignore Artboards frames the page around the art with the same
-room for brushed objects and for instances whose art holds brushed strokes. The SVG of an artboard also keeps an
-object whose effects paint onto the artboard, and an object that holds an instance when the effects in the symbol's
-art, or the instance's own, paint onto it.
+Skip Blank Artboards skips an artboard with no art on it. For both, the box of an object with a visible, painted
+brushed stroke grows by the room its brushes can paint in, measured from their definitions and the stroke's own brush
+settings: the largest nib or bristle size, the largest scatter offset and copy, and the size of the brush's art and
+tiles, corner tiles included. That room is at least 16 times the object's widest stroke (at least 1 pt) plus 8 pt, and
+at most 4,000,000 pt, and it grows with the sharpest corner a brushed stroke turns at, where the edges of brush art run
+on to a point. Live effects inside a brush's art are not counted. The box of an instance whose art holds brushed
+strokes grows by the room of the brushes in its art at the size the instance places them, and the box of an object that
+holds brushed objects by the largest such room among them (of a clip group, only its clipping path counts). Print with
+Ignore Artboards frames the page around the art with the same room for brushed objects and for instances whose art holds
+brushed strokes. The SVG of an artboard also keeps an object whose effects paint onto the artboard, and an object that
+holds an instance when the effects in the symbol's art, or the instance's own, paint onto it.
 
 ## Expand
 
@@ -17841,7 +17844,8 @@ art of brushed strokes and with the effects on paths, compound paths and symbol 
 layer, and every effect of a clipping layer, is measured without the layer's template sublayers, as an export draws it.
 An object counts for every artboard its bounds overlap, also when it reaches past the artboard's edge or only its brush
 art is on the artboard. A group counts whole, and so does a clipping layer without a Pathfinder effect. Each piece that
-a layer's Pathfinder effect makes counts on its own, and each contour of a path it makes counts alone. When the layer also
+a layer's Pathfinder effect makes counts on its own, and each contour of a path it makes counts alone, unless the path
+has a visible effect: then the path counts whole. When the layer also
 has a Transform effect, or clips, the piece counts with the layer's shadow, glow, blur or feather around it.
 Rasterize with Create Clipping Mask cuts the effects listed before it to the boxes of the pieces' outlines, and so does
 Feather, but for a Drop Shadow or Outer Glow with no Rasterize between it and the Feather; the
@@ -17854,7 +17858,16 @@ artboard with no art on it, or a locked one, keeps its size and place. The call 
 when every artboard it names is locked, and with `no artwork` when none of the others has art. When every artboard
 already fits its art, no undo step is recorded.
 `artboard.fitToSelection {index?}` (Object › Artboards › Fit to Selected Art) fits artboard `index` to the selected
-art. Both commands take 0-based indexes and resize the first artboard when the call names none. The desktop app adds
+art. Each selected object is measured on its own as `artboard.fitToArt` measures art, with its strokes, brush art and
+effects, and what the groups and layers that hold it apply to it does not count. A selected member of a compound path
+is measured with the compound path's fills and strokes. The whole compound path counts instead when it has a visible
+effect or paints a stroke that is aligned inside or outside or has a brush, arrowheads or a width profile. For a member
+of a compound shape, the whole compound shape counts. Guides count only when nothing else that is selected draws. A
+plain click of the Artboard tool on an object measures it the same way. Both commands can leave empty room around the
+art: an object's drop shadow or glow adds its farthest reach on every side, and a brushed stroke in a blend, envelope
+or unclipped repeat adds room past its brush art. A brush with random values adds room for any of them in the symbol
+instances, placed files and live objects past the first 4,096. Both commands take 0-based indexes and resize the first
+artboard when the call names none. The desktop app adds
 the selected artboards (those the Artboard tool has selected, else the active one) as `indices` to the
 `artboard.fitToArt` calls it runs without `index` or `indices`. It adds its active artboard as `index` to the
 `artboard.fitToSelection` calls it runs without `index`. Both include MCP's `run_command` calls in remote mode. The
@@ -18061,9 +18074,10 @@ inner lobes, so a crop can have empty space where a lobe was left out. Fit to Ar
 also hold the brush art of a brushed stroke, except in HP-GL, and in DXF and DWG outside blends, envelopes, repeats and
 the path of type. One measurement evaluates the brush art of up to 4,096 symbol instances, inline graphics, placed
 files, blends, envelopes and repeats, which the layers of a document share, from the bottom layer up. It estimates the
-brush art of the rest from their sources, so a brush with random variation can paint past the crop there. The crops of
-HP-GL, DXF and DWG measure a brushed stroke by its width. In a blend, envelope or repeat, and on the path of type, DXF
-and DWG also leave room for its brush art.
+brush art of the rest from the farthest their brushes can draw, with room for any random values of a brush, so the crop
+can have empty space there. An envelope can still draw past that estimate. The crops of HP-GL, DXF and DWG measure a
+brushed stroke by its width. In a blend, envelope or repeat, and on the path of type, DXF and DWG also leave room for
+its brush art.
 When Direct Selection includes both anchors and whole objects, the selection bounds combine the anchor positions
 with the bounds of the whole objects, measured according to this preference.
 
@@ -20206,9 +20220,9 @@ cut, or resize with `scaleArt` leaves artwork that also overlaps another locked 
 that artwork. Newly drawn or pasted art on a locked artboard is exempt from the locked-artboard rule while it stays
 selected and can go with another unlocked artboard if it meets the ownership and artwork rules above.
 `artboard.move {moveArt: true, matchedArt: id}` also carries the named artwork with the first artboard,
-subject to the same lock and visibility rules. The Artboard tool uses this for artwork whose visible bounds match
-the pressed artboard within one screen pixel. Managed screen print marks, including matched descendants, move only
-as a group with their recorded owner. An active `matchedArt` must name existing artwork, excluding layers and ruler guides.
+subject to the same lock and visibility rules. The Artboard tool uses this for artwork whose visible bounds, with
+or without its brush art and effects, match the pressed artboard within one screen pixel. Managed screen print
+marks, including matched descendants, move only as a group with their recorded owner. An active `matchedArt` must name existing artwork, excluding layers and ruler guides.
 The parameter has no effect with `copy` or without `moveArt`. The journal retains it for same-document replay;
 recorded Actions omit it and collect artwork geometrically in the playback document.
 `artboard.move {copy: true, moveArt: true}` is the Artboard tool's Alt-drag. `artboard.duplicate` and `artboard.move`

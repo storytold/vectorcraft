@@ -14,6 +14,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape, Size, SubPath, Vec2, shapes};
 use craft_pathops::BoolOp;
 use vectorcraft_doc::color::{BlendMode, Paint};
+use vectorcraft_doc::image_quad::Density;
 use vectorcraft_doc::{Appearance, AppearanceItem, ImageObject, Node, NodeKind, OpacityMask};
 
 use crate::clip::{clip_outline_for_output, convex_intersection, signed_area};
@@ -23,8 +24,34 @@ use crate::clip::{clip_outline_for_output, convex_intersection, signed_area};
 /// image's own frame only as far as the triangle does, so the image's outer edges stay. `None` when
 /// `n` is not such a piece, or its image or the triangle has been changed.
 pub fn widened_warp_piece(n: &Node, reach: f64) -> Option<Node> {
+    widened(n, Affine::IDENTITY, |_| reach)
+}
+
+/// [`widened_warp_piece`] for a file, whose viewing size is not known: the piece reaches
+/// [`Density::PAGE`]'s overlap past its triangle along both axes of the page. `placed` maps the
+/// piece's coordinates to the page's. In a partly `translucent` image each piece is drawn through a
+/// mask of the pieces above it that reach it, so there a piece reaches no further than its
+/// triangle's shortest height, and a mask holds only near neighbors.
+pub fn page_warp_piece(n: &Node, placed: Affine, translucent: bool) -> Option<Node> {
+    let [a, b, c, d, ..] = placed.as_coeffs();
+    let det = placed.determinant();
+    let page = if det.is_finite() && det.abs() > 1e-12 { Affine::new([a, b, c, d, 0.0, 0.0]) } else { Affine::IDENTITY };
+    let reach = Density::PAGE.overlap;
+    widened(n, page, |t| if translucent { reach.min(shortest_height(t)) } else { reach })
+}
+
+/// The shortest height of triangle `t`: its area over half its longest side.
+fn shortest_height(t: &[Point; 3]) -> f64 {
+    let longest = t[0].distance(t[1]).max(t[1].distance(t[2])).max(t[2].distance(t[0]));
+    if longest > 0.0 { (t[1] - t[0]).cross(t[2] - t[0]).abs() / longest } else { 0.0 }
+}
+
+/// [`widened_warp_piece`] along the axes of the space that the invertible linear map `page` leads
+/// to, by the distance there that `reach` gives for the piece's triangle in it.
+fn widened(n: &Node, page: Affine, reach: impl Fn(&[Point; 3]) -> f64) -> Option<Node> {
     let t = piece_triangle(n)?;
-    let wide = convex_intersection(&around(&t, reach), &piece_frame(n, &t)?);
+    let reach = reach(&t.map(|p| page * p));
+    let wide = convex_intersection(&around(&t, page, reach), &piece_frame(n, &t)?);
     with_shape(n, &wide)
 }
 
@@ -39,13 +66,13 @@ pub fn spread_warp_piece(n: &Node, reach: f64, within: Sides) -> Option<Node> {
     if too_small_to_widen(im.xf) {
         // Wound as the wider pieces are.
         let mut t = stored_triangle(n)?;
-        if (signed_area(&t) > 0.0) != (signed_area(&around(&t, reach)) > 0.0) {
+        if (signed_area(&t) > 0.0) != (signed_area(&around(&t, Affine::IDENTITY, reach)) > 0.0) {
             t.reverse();
         }
         return with_shape(n, &t);
     }
     let t = piece_triangle(n)?;
-    let wide = around(&t, reach);
+    let wide = around(&t, Affine::IDENTITY, reach);
     if within == Sides::default() {
         return with_shape(n, &wide);
     }
@@ -388,7 +415,7 @@ pub fn warp_pieces_edge_over(pieces: &[Arc<Node>], images: &[Option<usize>], rea
     }
     let over = |s: &Shown| {
         let Pixels { xf, w, h, .. } = s.at;
-        let wide = around(&s.triangle, reach);
+        let wide = around(&s.triangle, Affine::IDENTITY, reach);
         let to_pixels = xf.inverse();
         let all_px = bounds(&wide.iter().map(|p| to_pixels * *p).collect::<Vec<_>>());
         // Whether piece `o` is no further away than the cell beside this one, and `along` as much
@@ -523,10 +550,12 @@ fn stored_triangle(n: &Node) -> Option<[Point; 3]> {
     triangle(outline)
 }
 
-/// Triangle `t` widened by `reach` along both axes, each way.
-fn around(t: &[Point; 3], reach: f64) -> Vec<Point> {
-    let around = t.iter().flat_map(|p| [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(x, y)| *p + Vec2::new(x, y) * reach)).collect();
-    shapes::convex_hull(around)
+/// Triangle `t` widened by `reach` along both axes, each way, of the space that the invertible
+/// linear map `page` leads to.
+fn around(t: &[Point; 3], page: Affine, reach: f64) -> Vec<Point> {
+    let from_page = page.inverse();
+    let steps = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(x, y)| (from_page * Point::new(x * reach, y * reach)).to_vec2());
+    shapes::convex_hull(t.iter().flat_map(|p| steps.map(|v| *p + v)).collect())
 }
 
 /// The corners of the frame of piece `n`'s image, made larger where the piece's triangle `t`
@@ -594,7 +623,7 @@ mod tests {
     use crate::warp_pieces_translucent;
     use vectorcraft_doc::color::Color;
     use vectorcraft_doc::live::mesh_warp_image;
-    use vectorcraft_doc::{Document, NodeId};
+    use vectorcraft_doc::{Document, ImageBlob, NodeId};
 
     /// The pieces of a 40 × 40 pt image at (0, 0) cut into 4 × 4 cells.
     fn pieces(masked: bool) -> Vec<Arc<Node>> {
@@ -627,6 +656,62 @@ mod tests {
                 let b = shape.bounding_box();
                 assert!(own.inflate(1e-9, 1e-9).contains_rect(b), "masked {masked}: {b:?} past the image");
             }
+        }
+    }
+
+    /// How far past its triangle piece `p` reaches across and down when it is written for a page.
+    fn page_reach(p: &Node, placed: Affine, translucent: bool) -> [f64; 2] {
+        let bounds = |n: &Node| n.knockout_outline().unwrap().path_data().unwrap().to_bezpath().bounding_box();
+        let (own, wide) = (bounds(p), bounds(&page_warp_piece(p, placed, translucent).unwrap()));
+        [(own.x0 - wide.x0).max(wide.x1 - own.x1), (own.y0 - wide.y0).max(wide.y1 - own.y1)]
+    }
+
+    #[test]
+    fn a_piece_for_a_page_reaches_half_a_point_on_the_page() {
+        for masked in [false, true] {
+            let all = pieces(masked);
+            // A piece in the second row and column of cells, away from the image's edges.
+            let p = &all[10];
+            for translucent in [false, true] {
+                let reach = |placed| page_reach(p, placed, translucent);
+                for (placed, want) in [
+                    (Affine::IDENTITY, [0.5, 0.5]),
+                    (Affine::scale(0.25), [2.0, 2.0]),
+                    (Affine::scale(5.0), [0.1, 0.1]),
+                    // Drawn a quarter as wide, the piece still reaches half a point each way.
+                    (Affine::scale_non_uniform(0.25, 1.0), [2.0, 0.5]),
+                    (Affine::scale(0.0), [0.5, 0.5]),
+                ] {
+                    let [x, y] = reach(placed);
+                    assert!((x - want[0]).abs() < 1e-3 && (y - want[1]).abs() < 1e-3, "masked {masked}, {placed:?}: {x}, {y}");
+                }
+            }
+            // The cells are 10 pt: each triangle's shortest height is 10 / √2 pt.
+            assert!((page_reach(p, Affine::scale(0.05), true)[0] - 50.0_f64.sqrt()).abs() < 0.5, "masked {masked}");
+            assert!(page_reach(p, Affine::scale(0.05), false)[0] > 9.0, "masked {masked}");
+        }
+    }
+
+    #[test]
+    fn widened_pieces_show_through_only_near_clear_pixels() {
+        // 40 × 40 pixels at a point each, clear in the top left corner.
+        let pixels: Vec<u8> = (0..40 * 40).flat_map(|i| [0, 0, 0, if i % 40 < 3 && i / 40 < 3 { 0 } else { 255 }]).collect();
+        let layout = craft_image_codecs::ChannelLayout::Rgba;
+        let pixels = craft_image_codecs::Image::from_raw(40, 40, layout, craft_image_codecs::SampleType::U8, pixels).unwrap();
+        let png = craft_image_codecs::encode(&pixels, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+        let mut doc = Document::new(100.0, 100.0);
+        doc.images.insert("k".into(), ImageBlob::png(png));
+        let im =
+            ImageObject { key: "k".into(), width: 40, height: 40, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let n = Node::new(NodeId(1), NodeKind::Image(Box::new(im.clone())));
+        for masked in [false, true] {
+            let group = mesh_warp_image(&n, &im, &|p| p, 4, false, masked);
+            let wide: Vec<Node> = group.children().unwrap().iter().map(|c| page_warp_piece(c, Affine::IDENTITY, true).unwrap()).collect();
+            assert_eq!(wide.len(), 32);
+            let seams = crate::WarpSeams::new(&doc, &wide.iter().collect::<Vec<_>>());
+            // The two triangles of the first cell, and those of the last one.
+            assert!(seams.shows_through(0, 1), "masked {masked}");
+            assert!(!seams.shows_through(30, 31), "masked {masked}");
         }
     }
 

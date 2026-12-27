@@ -14,9 +14,11 @@
 mod calli;
 mod colorize;
 mod defaults;
+mod reach;
 pub mod stored_art;
 pub mod track;
 mod warp;
+pub use reach::{Room, edge_reach, instance_edge_reach, instance_reach, largest_copy, reach, reach_inside, reach_within, room, room_along};
 pub use warp::{art_brush_placeable, closed_pattern_corners, pattern_corner_placeable, pattern_side_placeable, scatter_art_width, strokes_bend};
 
 use std::collections::HashMap;
@@ -27,10 +29,7 @@ use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::placed_document::brushed_strokes;
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{
-    Appearance, AppearanceItem, Document, FillLayer, LineCap, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes,
-    brush_room::{self, Reshaping},
-};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, LineCap, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes};
 
 pub use colorize::{art_colors, colorize, instance_art, stain, tint_node};
 pub use defaults::defaults;
@@ -2183,6 +2182,23 @@ pub fn scatter_places_copy(brush: &Brush, art_width: f64, bp: &BezPath, stroke: 
     warp::scatter_can_place(s, art_width, bp, stroke_weight(stroke), stroke)
 }
 
+/// The farthest that `brush` can paint past `bp` with any random values: they come from where the
+/// path lies, so the same path drawn elsewhere takes others. `art_box` measures the artwork of a
+/// scatter brush with its effects, and gives `None` for artwork that paints nothing. The stroke's
+/// own brush settings apply as in [`stroke_pieces`]. `None` for a brush without random values and
+/// when the brush draws nothing along `bp`.
+pub fn random_reach(brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, art_box: impl FnOnce(&Node) -> Option<Rect>) -> Option<f64> {
+    let brush = with_stroke_settings(brush, stroke);
+    let w = stroke_weight(stroke);
+    let drawn = || !track::tracks(bp, tolerance(w)).is_empty();
+    match &brush.kind {
+        BrushKind::Calligraphic(c) => calli::random_reach(c, w).filter(|_| drawn()),
+        BrushKind::Bristle(b) => drawn().then(|| calli::bristle_reach(b, w, stroke)),
+        BrushKind::Scatter(s) => warp::random_reach(s, bp, w, stroke, art_box),
+        BrushKind::Art(_) | BrushKind::Pattern(_) => None,
+    }
+}
+
 /// The brush a stroke draws with: the stroke's own brush settings replace the brush's values,
 /// and settings that do not read leave the brush as it is.
 fn with_stroke_settings<'a>(brush: &'a Brush, stroke: &StrokeLayer) -> std::borrow::Cow<'a, Brush> {
@@ -2708,58 +2724,6 @@ pub fn has_brush(n: &Node) -> bool {
 /// Whether the stroke draws with a brush that cannot take width profiles.
 pub fn keeps_brush_size(lib: &[Brush], stroke: &StrokeLayer) -> bool {
     stroke.brush.as_deref().is_some_and(|name| lib.iter().any(|b| b.name == name && !b.kind.takes_width_profile()))
-}
-
-/// How far brush art can paint past the visual box of `n`: the [`brush_room::room`] of its widest
-/// stroke at the corners its brushed strokes turn at ([`brush_room::tip`]), when `n` has a visible brushed stroke with a paint; 0 when it has
-/// none, as a brushed stroke without a paint draws no brush art. Drawable type-path strokes count too.
-/// This is the room the renderer and
-/// the exports leave for brush art when they cull.
-pub fn reach(n: &Node) -> f64 {
-    reach_inside(n, Reshaping::Keeps)
-}
-
-/// [`reach`] of `n` in objects that do `around` to the corners of the art in them.
-pub fn reach_inside(n: &Node, around: Reshaping) -> f64 {
-    widest_painted(n).map_or(0.0, |w| brush_room::room(w, around.tip(brush_room::tip(n))))
-}
-
-/// [`reach`] of `n` without the room for the points brush art runs to at corners.
-pub fn edge_reach(n: &Node) -> f64 {
-    widest_painted(n).map_or(0.0, |w| brush_room::room(w, 1.0))
-}
-
-/// The widest stroke of `n`, when it has a visible brushed stroke with a paint.
-fn widest_painted(n: &Node) -> Option<f64> {
-    let paints = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.visible && s.brush.is_some() && !s.paint.is_none());
-    let frame = n.type_path_shape();
-    let items = || n.appearance.items.iter().chain(frame.iter().flat_map(|shape| shape.appearance.items.iter()));
-    let weight = |i: &AppearanceItem| if let AppearanceItem::Stroke(s) = i { Some(s.brush_weight()) } else { None };
-    items().any(paints).then(|| items().filter_map(weight).fold(1.0, f64::max))
-}
-
-/// The largest [`reach`] of `n` and of the objects in it: the members of its groups, layers and
-/// live objects. Of a group or layer with a clipping path only the clipping path counts, as the
-/// clip keeps its members' brush art inside it. A compound path counts its own strokes only, as
-/// it is painted with its own appearance and not its paths'. Corners that effects of the groups,
-/// layers and live objects around a stroke can give it count ([`Reshaping`]). Symbol art is not looked
-/// into ([`vectorcraft_doc::SymbolBoxes::with_brush_art`] measures it).
-pub fn reach_within(n: &Node) -> f64 {
-    reach_within_inside(n, Reshaping::Keeps)
-}
-
-fn reach_within_inside(n: &Node, around: Reshaping) -> f64 {
-    let members = match &n.kind {
-        NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => n.clipping_path().map(std::slice::from_ref).unwrap_or_default(),
-        NodeKind::Compound { .. } => &[],
-        _ => n.children().map_or(&[][..], |c| &c[..]),
-    };
-    let own = reach_inside(n, around);
-    if members.is_empty() {
-        return own;
-    }
-    let around = around.max(Reshaping::of(n));
-    members.iter().map(|c| reach_within_inside(c, around)).fold(own, f64::max)
 }
 
 /// Expand a brushed path: a group of [the path with its fills and unbrushed strokes (if any
