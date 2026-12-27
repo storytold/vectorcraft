@@ -387,7 +387,7 @@ pub fn tree_features(tree: &str, members: &[Member]) -> BTreeMap<String, BTreeSe
 
 /// Each package line of `cargo tree -f '{p}|{f}'`: the package as `{p}` shows it, and its features,
 /// sorted and joined with commas.
-fn tree_packages(tree: &str) -> impl Iterator<Item = (&str, String)> {
+pub fn tree_packages(tree: &str) -> impl Iterator<Item = (&str, String)> {
     tree.lines().filter_map(|line| {
         let line = line.trim_end();
         let (package, features) = line.strip_suffix(" (*)").unwrap_or(line).split_once('|')?;
@@ -408,7 +408,7 @@ const NARROWEST: &str = "vectorcraft";
 
 /// The target the gate builds for. [`narrowed_differences`] compares its trees, so the check gives the
 /// same answer on every developer's machine: some packages are built for one platform only.
-const CI_TARGET: &str = "x86_64-unknown-linux-gnu";
+pub const CI_TARGET: &str = "x86_64-unknown-linux-gnu";
 
 /// One line for each package whose features in `alone`, the [`tree`] of a narrowed selection, differ
 /// from its features in `workspace`, the whole workspace's tree. A pull request's test selection
@@ -470,7 +470,7 @@ pub fn feature_differences(
 }
 
 /// Package features from `cargo tree` for the given selection and edge kinds.
-fn tree(select: &[String], edge_kinds: &str) -> Result<String, String> {
+pub fn tree(select: &[String], edge_kinds: &str) -> Result<String, String> {
     let mut c = crate::cargo();
     // Without `--color never`, CARGO_TERM_COLOR=always (as the gate sets it) colors the ` (*)` marks.
     c.args(["tree", "--color", "never", "-e", edge_kinds, "--prefix", "none", "-f", "{p}|{f}"]).args(select);

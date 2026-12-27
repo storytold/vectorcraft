@@ -16,6 +16,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
+pub(crate) use vectorcraft_ui_dialogs::save_pdf::SavePdfJob;
 
 use craft::ui::contract::{Politeness, announce};
 use craft::ui::dialog::{DialogHost, DialogId, StackDialog};
@@ -40,28 +41,6 @@ pub(crate) const PENDING: &str = "savePdf";
 /// Why a Summary cannot be written without the dialog.
 const NOT_OPEN: &str = "the Save PDF dialog is not open";
 const WRONG_DOCUMENT: &str = "Return to the original drawing to save the PDF or its summary";
-
-/// What the Save PDF dialog was opened for; the preset editor has none.
-pub(crate) struct SavePdfJob {
-    /// The drawing this job reads and writes.
-    pub(crate) document: u64,
-    /// The file the PDF goes to; none: the write asks.
-    pub(crate) path: Option<String>,
-    /// The save command (`file.saveAs`, `file.saveCopy`) this PDF finishes; none: a plain PDF copy.
-    pub(crate) save_mode: Option<String>,
-    /// The name Save counted up from, when this dialog continues a suggested web save.
-    pub(crate) suggested_from: Option<String>,
-    /// The Custom… flattener options over the settings' flattener preset.
-    pub(crate) flattener: Option<FlattenOptions>,
-    /// Write a tagged PDF (`tagged`, which the dialog has no control for). The Summary's check and OK refuse settings
-    /// that can't have tags.
-    pub(crate) tagged: bool,
-    /// Opened from Export Selection: the page is the selection's crop.
-    pub(crate) selection: bool,
-    /// The Export As run that opened it.
-    pub(crate) export_as_scope: Option<super::export_as::Scope>,
-    // PLAN: the passwords live in the dialog's settings (a preset change clears them there), so the job holds no copy.
-}
 
 /// The open Save PDF dialog (Save PDF or the preset editor) and what the app remembers of it.
 pub(crate) struct SavePdfOpen {

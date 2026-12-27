@@ -14,6 +14,9 @@ use vectorcraft_engine::{LayersReveal, Session};
 
 use super::tests::{listed_ids, nested, rows_of, two_rects, undo_len};
 use super::*;
+use std::sync::Arc;
+use vectorcraft_doc::NodeKind;
+use vectorcraft_ui_dialogs::panels::layers::controls::new_layer_unlisted;
 
 include!("../../tests/support/panels/layers/tests_reveal.rs");
 

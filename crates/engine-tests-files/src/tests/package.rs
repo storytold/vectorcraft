@@ -95,6 +95,9 @@ fn package_copies_distinct_font_versions_with_the_same_file_name() {
     use vectorcraft_doc::{NodeId, NodeKind};
     use vectorcraft_text::test_fonts::named_copy;
 
+    if !super::in_own_process("tests::package::package_copies_distinct_font_versions_with_the_same_file_name") {
+        return;
+    }
     let dir = Folder::new("package-font-versions");
     let mut s = session();
     let family = "Package Versioned Sans";
@@ -119,6 +122,7 @@ fn package_copies_distinct_font_versions_with_the_same_file_name() {
     }
     run(&mut s, "text.create", json!({"x": 10, "y": 160, "text": "Label", "font": family, "style": "Regular"}));
     save(&mut s, &dir.file("doc.vectorcraft"));
+    super::stop_font_search_clock();
     let loaded = run(&mut s, "text.useDocumentFonts", json!({}));
     assert_eq!(loaded["fonts"].as_array().unwrap().len(), expected.len(), "{loaded}");
 
@@ -138,6 +142,9 @@ fn package_copies_the_font_used_only_in_a_graph_design() {
     use std::sync::Arc;
     use vectorcraft_doc::{CharStyle, GraphDesign, Node, NodeId, NodeKind, TextObject};
 
+    if !super::in_own_process("tests::package::package_copies_the_font_used_only_in_a_graph_design") {
+        return;
+    }
     let dir = Folder::new("package-graph-font");
     let family = "Package Graph Label Sans";
     let bytes = vectorcraft_text::test_fonts::named_copy(false, (family, "Regular", "Version 1.000", "PackageGraphLabelSans-Regular")).unwrap();
@@ -148,6 +155,7 @@ fn package_copies_the_font_used_only_in_a_graph_design() {
     let design = GraphDesign { name: "Label".into(), art: Arc::new(Node::new(NodeId(100), NodeKind::Text(Box::new(text)))) };
     Arc::make_mut(&mut s.doc_mut().unwrap().doc).graph_designs.push(design);
     save(&mut s, &dir.file("doc.vectorcraft"));
+    super::stop_font_search_clock();
     let loaded = run(&mut s, "text.useDocumentFonts", json!({}));
     assert_eq!(loaded["fonts"][0]["family"], family, "{loaded}");
     let fonts = run(&mut s, "text.fonts", json!({}));

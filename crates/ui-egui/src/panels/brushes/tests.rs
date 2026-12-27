@@ -333,7 +333,7 @@ fn delete_button(t: &mut Trial, modifiers: Modifiers) {
 
 fn assert_delete_dialog(t: &Trial, message: &str) {
     assert_eq!(t.dialog_key().as_deref(), Some(crate::dialogs::brush_delete::KIND), "Delete Brush asks first");
-    let (said, used) = crate::dialogs::brush_delete::open_question(&t.app()).expect("the Delete Brush question");
+    let (said, used) = crate::dialogs::brush_delete::open_question(&*t.app()).expect("the Delete Brush question");
     assert_eq!(said, message);
     assert_eq!(used, message == IN_USE);
 }
@@ -351,7 +351,7 @@ fn deleting_five_brushes_uses_one_selection_question() {
     let polish = crate::i18n::Lang::from_code("pl").unwrap();
     crate::i18n::set_current(polish);
     delete(&mut t.app(), &five, false);
-    let message = crate::dialogs::brush_delete::open_question(&t.app()).map(|q| q.0);
+    let message = crate::dialogs::brush_delete::open_question(&*t.app()).map(|q| q.0);
     crate::i18n::set_current(previous);
     assert_eq!(message, Some("Usunąć zaznaczone pędzle?".to_string()));
 }

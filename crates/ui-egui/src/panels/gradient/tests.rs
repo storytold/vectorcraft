@@ -1202,7 +1202,7 @@ fn a_ramp_drag_whose_kept_stop_is_recolored_selects_the_recolored_stop() {
         rig.fixture.drag_hold_at(from, vec2(span * 1.5, 0.0));
         let mut app = rig.app();
         let id = app.ui.gradient_panel.ramp.as_ref().expect("the drag is held").id;
-        let tgt = ColorTarget::stop(&app, active_paint(&app), 2);
+        let tgt = ColorTarget::stop(&*app, active_paint(&app), 2);
         if settled_first {
             crate::edits::settle_other_preview(&mut app, None);
         }

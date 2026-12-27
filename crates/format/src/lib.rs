@@ -976,6 +976,11 @@ fn pdf_members(json: &[u8]) -> Result<(Option<bool>, bool), serde_json::Error> {
 /// member, before or after the document, that is an image. Its members are checked as [`Image`]
 /// reads them, borrowed, so the preview's base64 is neither copied nor decoded.
 fn envelope_has_preview(json: &[u8]) -> bool {
+    // A preview key must appear literally or use a Unicode escape. If neither occurs, skip
+    // parsing the envelope again, including walking past the document's JSON.
+    if memchr::memmem::find(json, br#""preview""#).is_none() && memchr::memmem::find(json, br"\u").is_none() {
+        return false;
+    }
     use std::borrow::Cow;
     #[derive(serde::Deserialize)]
     struct ImageShape<'a> {
@@ -1849,6 +1854,8 @@ mod tests {
         let at = |key: &[u8]| moved.windows(key.len()).position(|w| w == key);
         assert!(at(b"\"document\"") < at(b"\"preview\""));
         assert!(load_info(&moved).unwrap().1.has_preview);
+        let escaped = String::from_utf8(moved).unwrap().replacen(r#""preview""#, r#""previ\u0065w""#, 1);
+        assert!(load_info(escaped.as_bytes()).unwrap().1.has_preview);
         // A null preview, or one that isn't an image, is none, as `preview_checked` reads it.
         let with = |preview: &str| format!(r#"{{"format":"vectorcraft","version":{VERSION},"document":{{}},"preview":{preview}}}"#);
         for (preview, image) in [

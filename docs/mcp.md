@@ -668,11 +668,21 @@ group of their own.
 A character gets a `U+` artboard, and a named glyph gets an artboard named
 `glyph:` and its name, as wide as its advance. A named glyph needs an advance
 above zero and an outline whose center lies inside that advance. The drawing
-keeps the family, the style, the font information, the vertical metrics, the
-advances and the kerning of the chosen characters. Kerning groups become
-kerning classes. A group that Create Font cannot store as a class becomes
-individual pairs. A glyph that only places other chosen characters becomes a component rule
-with an empty artboard. Scaled, rotated or mirrored components, components
+keeps the family, the vertical metrics, the advances and the kerning of the
+chosen characters. The style becomes Regular, Italic, Bold or Bold Italic:
+the one that `styleName` names, else the one that `styleMapStyleName` names,
+else Italic for a style name that ends in Italic or Oblique, and Regular for
+other names, such as `Light`. Without a `styleName`, and with no style that
+`styleMapStyleName` names, a nonzero `italicAngle` gives Italic and anything
+else Regular. The weight class is not kept. An italic style keeps its italic
+angle, rounded to a whole degree; a rounded angle outside -45 to 45 becomes 0.
+The drawing also keeps the version, copyright, trademark, manufacturer, designer,
+description, manufacturer and designer URLs, license and license URL. A field
+that Create Font cannot store, such as a license of more than 2,048 bytes or a
+URL that is not HTTP or HTTPS, is left out without a warning.
+Kerning groups become kerning classes. A group that Create Font cannot store as a class becomes
+individual pairs. A character whose glyph only places other chosen characters becomes a component rule
+with an empty artboard. Named glyphs, scaled, rotated or mirrored components, components
 of glyphs that are not chosen, and recipes that Create Font cannot store
 become outlines. All values are scaled to 1,000 units per em, and the
 offsets in component rules are rounded to whole units. Import omits
@@ -970,7 +980,7 @@ with a ligature or alternate, enter the replacement character in the sample.
 | `alternates` | `A=BC` | The `salt` feature offers B and C as alternate forms of A. |
 | `layers` | `A=B#FF0000+C@gradient` | COLR and CPAL draw B in red and then C with the gradient drawn on its artboard. The A outline is the monochrome fallback. Solid colors also accept `C#0066FF`. |
 | `ligatureCarets` | `ﬁ=150,ﬃ=200+400` | The `GDEF` ligature caret list places the text cursor inside a ligature glyph at these x positions in font units. A ligature of N characters takes N−1 increasing positions between 0 and the glyph's advance. `GDEF` keeps one caret list per glyph, so text that sets the ligature upright in a vertical line reads the same values as heights above the baseline. When saving settings, the glyph supplies its own advance unless it is built from `components`, in which case saving follows the first component of each nested recipe to the last glyph. If the glyph or any first component along that path is an attached mark, saving uses an advance of 0. Otherwise, saving accepts caret positions below 16,000 font units if the glyph supplying the advance is auto-fitted (`autoSpace: true` and no `glyphMetrics` entry for that glyph), and uses that glyph's advance in all other cases. OpenType export checks the final advance. When the font positions combining marks, saving and export reject carets on a glyph the font classes as a combining mark, since shaping gives that glyph no advance. A letter followed by combining marks counts as one character. Carets may be set on a ligature or fraction output, on an alternate of either output, or on a glyph that replaces any of those glyphs through one or more later contextual, small-cap or stylistic-set substitutions. An alternate of a fraction output counts as a source from that fraction: most text applies `salt` before `frac`, but shapers that apply features in stages, such as the Arabic and Indic shapers, apply `frac` first. All source sequences for that glyph must have the same number of characters. A contextual substitution counts as a source whether or not its neighboring glyphs can occur, so a contextual rule whose context never forms can still make the counts conflict. Each feature can be on or off independently. With `frac` on, each fraction input glyph can come from a typed character, an alternate of a typed character, a ligature, or an alternate of a ligature. Ligatures and alternates can each apply to any part of the text. When the fraction output reaches the caret glyph only through an alternate, the fraction input glyphs come from typed characters or ligatures without an alternate step. The source text must fit in one script run. Validation counts every such source text that can reach the glyph, including text that shaping would normalize. Fonts with conflicting source counts may need those ligatures or fractions to map to separate glyphs. Each validation shares a budget of 4,096 candidate source sequences across all fraction rules and caret entries. Reusing a fraction result for the same input and the same allowance for input alternates uses none of that budget. Validation reports “Use fewer overlapping ligatures or alternates when setting carets for fractions.” if it needs to examine another candidate after using the budget. In a variable font each caret follows the glyph's advance proportionally and stays in the same position as slant changes. At each variation peak, export tries the nearest eligible integer rounding first. In regions whose advance delta is zero, export tries an eligible all-zero correction first without using the search budget. It can revisit earlier rounding choices to keep carets at least one font unit apart and one unit inside the glyph advance at every combination of axis breakpoints. Export reports a spacing error if it finds no fit within 4,096 candidate tuple assignments per glyph. |
-| `kerningClasses` | `{"left": [{"name": "A", "glyphs": ["A", "Á"]}], "right": [{"name": "V", "glyphs": ["V", "W"]}], "pairs": [{"left": "A", "right": "V", "amount": -80}]}` | The `GPOS` kerning moves every pair of a character in the left class and one in the right class by the same amount. An entry in `pairs` text replaces the class adjustment of its two characters, also when it is 0. A character can be in one class per side. Each side takes up to 128 classes and 2,048 characters. SVG and UFOZ keep the classes. A `kern` block in an imported feature file clears them, and feature file export refuses them. |
+| `kerningClasses` | `{"left": [{"name": "A", "glyphs": ["A", "Á"]}], "right": [{"name": "V", "glyphs": ["V", "W"]}], "pairs": [{"left": "A", "right": "V", "amount": -80}]}` | The `GPOS` kerning moves every pair of a character in the left class and one in the right class by the same amount. An entry in `pairs` text replaces the class adjustment of its two characters, also when it is 0. A character can be in one class per side. Each side takes up to 128 classes and 2,048 characters. UFOZ keeps the classes. SVG keeps their adjustments as `hkern` elements, without the class names or the classes that have no adjustment. A `kern` block in an imported feature file clears them, and feature file export refuses them. |
 | `weightMasters` | `A=B,V=W` | The `wght` axis interpolates from the original glyph at 400 to the second drawing at 900. |
 
 For color layers, align the artboards and keep automatic margins off to
@@ -3290,7 +3300,7 @@ raster images, have more than 16,777,216 pixels or pass these limits is left out
 A `<use>` in the drawing or in a definition the drawing uses shows the element it links to in another SVG file
 (`icons.svg#leaf`). The file is read by the rules for `<image>` files, and keeps its own ids and style sheets. The art
 inherits from the `<use>`. The file's own links to other files are followed as long as the shortest way to an element
-goes through at most four files. Those in an object or group whose own `display` is `none` aren't. An SVG opened by `path` is told from a file
+goes through at most four files. Those in an object or group whose own `display` is `none` aren't, unless a `<use>` that is shown leads to an element inside it: the links in that element are followed. An SVG opened by `path` is told from a file
 beside it with the same text. With `dataBase64` or pasted text the path isn't known, so the first linked file in the
 SVG's folder with the same text counts as the SVG itself, and a link in it that leads back to itself is left out. `warnings` counts the `<use>` elements left out: the file or the element can't be read,
 the link names no element or leads back to itself, or the SVG with the art of other files is past an import limit (then
@@ -4384,7 +4394,8 @@ image can keep its plates. This includes dithered fills, diamonds with transluce
 97 stops on their curve, and Perceptual gradients with more than 4,096. These DeviceN images carry the spot and process
 ink tints, with dither's noise in each ink's own tint and the opacity of the stops as a soft mask. Curves with more
 than 65,536 stops and spot gradient images in PDF/A, opacity mask art, composite print jobs, or gradients along or
-across strokes use process colors with a warning. PDF/A also writes mixed-ink gradients in process colors because it
+across strokes use process colors with a warning. So does an image whose own spot and process inks need more than
+2 GiB (512 MiB in the web app), at one byte per pixel for each ink and one for the opacity. PDF/A also writes mixed-ink gradients in process colors because it
 forbids the calculator functions used by DeviceN. In opacity mask art and composite print jobs, a Perceptual gradient
 that mixes a spot color with a stop other than paper white that the file writes in RGB or Lab, or with a tint of a spot
 swatch of one of those four names, also uses a process-color image. Along or
@@ -13723,8 +13734,9 @@ apart from the art of other layers in the same cases. Opaque art over all of the
 a layer stays as it is, and so does the opaque art over it, unless art of another group would then cover it. Opaque art
 on top also stays as it is when see-through art under it is in such a layer. The clipping layer's hidden objects and paths made into guides stay,
 those in its sublayers and groups too: they move to a clip group with an unpainted copy of the path and the layer's
-effects, above the flat art, so a hidden object that is shown again covers that art. There, a `distort.transform` with
-`random` on becomes one with the values that it took and `random` off, so the objects keep their place. Hidden parts of a live object, such as the
+effects, above the flat art, so a hidden object that is shown again covers that art. In the effects copied from the layer
+and from the sublayers and groups around those objects, a `distort.transform` with `random` on becomes one with the values that it took and
+`random` off, so the objects keep their place. The hidden objects' own effects do not change. Hidden parts of a live object, such as the
 source image of an Image Trace object, are not kept. Ruler guides stay in the layer. A locked object in the layer, or a
 visible sublayer that is a template or prints differently from the layer, leaves the clipping path as it is. A hidden
 sublayer is kept whole, with its settings.
@@ -15585,6 +15597,7 @@ paths and compound paths, and `path.reverse {reversed?}` makes subpaths run coun
 (false). When every subpath of a path or compound path turns alike, its strokes' width profiles (left and right swapped) and pen
 pressure, tilt, bearing, rotation and wheel turn with it, so the strokes draw as before. SVG export wraps an object with a URL in `<a xlink:href>`, and SVG import reads `<a href>` links back.
 A PDF 1.3 file whose transparency is flattened has a link over each object with a web or mail URL, as other PDF files do.
+PDF/X files have no such links.
 Expand, Outline Stroke, Create Outlines and Break Link to Symbol give an object's URL and SVG id to the art that
 replaces it, once.
 The image map of a JPEG export (`imageMap`) leaves out, with a warning, an object whose URL is a `javascript:`,
@@ -16955,7 +16968,9 @@ every plate, process and spot. `paint.setStroke {swatch: "[Registration]"}` appl
 duplicated, merged or deleted. Separations Preview shows it on each plate and PDF export writes it as
 `/Separation /All`. A gradient with a Registration stop is written in PDF, and in EPS at Level 3, in a DeviceN space
 of the four process inks and every spot ink of the document, and the stop's tint prints in each of them. The export
-warns when a spot plate goes without it: when those inks are too many for one space, in PDF/A and EPS Level 2, and for
+warns when a spot plate goes without it: when those inks are too many for one space, when a PDF gradient written as an
+image would need more than 2 GiB (512 MiB in the web app) for all the plates and its opacity, at one byte per pixel for
+each (the image then keeps the spot inks that its stops name when those fit, and is in process colors otherwise), in PDF/A and EPS Level 2, and for
 gradients along or across strokes, Freeform gradients from their stops, Contour gradients, and EPS gradients that are
 not Classic. EPS export writes the patches of a gradient mesh that mix Registration or a spot color with another color in
 process colors, with a warning. A composite print job writes it in process colors. `object.createTrimMarks {style?, allArtboards?}` draws trim marks in Registration around the
@@ -18070,8 +18085,10 @@ current platform, grouped by its page and section in Preferences. The row's id i
 `ui.preferences.toggle {key}` does; the command returns whether the preference is on, and rejects a key that has no
 row on the tab.
 
-Edit › Keyboard Shortcuts › While Held has a row for each setting that a key can invert while it is down: the on/off
-commands of the View menu that change how the canvas shows or snaps (`ui.whileHeld {"command":"view.smartGuides"}`) and
+Edit › Keyboard Shortcuts › While Held has a row for each setting that a key can invert while it is down: Smart Guides,
+Snap to Grid, Point, Pixel and Glyph, Outline, Pixel Preview, Trim View, Guides, Grid, Rulers, Edges, Artboards,
+Bounding Box, Corner Widget, Shape Widgets, Text Threads, Gradient Annotator, Live Paint Gaps, Curvature Comb, Template
+and Hidden Characters (for example `ui.whileHeld {"command":"view.smartGuides"}`; only these settings' commands are accepted), and
 the on/off preferences about selecting, drawing, type, guides, slices and the clipboard
 (`ui.whileHeld {"preference":"selectInsideUnfilledShapes"}`). The setting changes when the key goes down, also during a
 drag, and gets its own value back when the key is let go. It also goes back when the window loses the keyboard, a dialog
@@ -18081,7 +18098,8 @@ change. The inverted value is not saved, adds no undo step and is not recorded i
 letter types its character. A While Held row takes an ordinary shortcut only: `shortcuts.set` refuses `hold` for it.
 `shortcuts.import` and Import Shortcut Set refuse any set that gives a While Held row a hold or double-press shortcut.
 When another row has a hold shortcut on the same key, the key waits as for any command, so give a While Held row a key
-without one. `ui.whileHeld` run without a key press is an error.
+without one. While Trim View is on, the key of the Guides or the Grid row changes nothing and gives an error; turn Trim
+View off first. `ui.whileHeld` run without a key press is an error.
 
 No row of the two tabs has a default shortcut. A key that another row has is refused or taken from it as for any command.
 
@@ -19071,12 +19089,13 @@ the values whenever `regularWidthTabTitles` is among the keys set. `prefs.list` 
 row. On those builds, `prefs.import` gives the same warning when the file sets `regularWidthTabTitles` to true.
 Import Preferences… in the Preferences window shows that warning in the status bar.
 
-With `menuToggleCheckmarks` on, a checkmark means the named item is visible for Show Edges, Show Template,
+With `menuToggleCheckmarks` on, a checkmark means the setting is on for Show Edges, Show Template,
 Show Corner Widget, Show Shape Widgets, Show Text Threads, Show Hidden Characters,
 Show Gradient Annotator, Show Live Paint Gaps, Show Curvature Comb, Show Font Metric Guides, Show Artboards, Show Rulers,
 Show Video Rulers, Show Bounding Box, Show Transparency Grid, Show Missing Links, Show Guides, Show Grid,
 Show Slices, Show Print Tiling, and Show Grid in the Perspective Grid submenu. Show Rulers in that submenu is
 checked when perspective rulers are enabled. They appear while the perspective grid is visible.
+Show Font Metric Guides stays checked while the artboards are hidden or Trim View is on, though no guides show then.
 Outline is checked in Outline view. Global Rulers is checked when the document uses global rulers.
 Lock Guides is checked when guides are locked. Lock Grid in the Perspective Grid submenu is checked when that grid is locked.
 
@@ -25430,7 +25449,7 @@ other under the even-odd rule) stays an outline. A split whose parts overlap at 
 compound has an opacity below 100%, a blend mode other than Normal, a gradient or pattern fill or a stroke, since the
 glyphs may become separate objects that paint the overlap twice. When the split with the longest runs fails that check, the split with the
 shortest runs is checked, then the other complete splits in order, up to 32 splits per shape for exact matches and 32
-for near matches; when none passes, the shape stays an outline. Glyphs fused into one contour are not split, and a compound path of more than 256 groups, 512 contours
+for near matches; when none passes, the shape stays an outline. Glyphs fused into one contour are not split this way, but can be read as united letters (below). A compound path of more than 256 groups, 512 contours
 or 65,536 path elements is matched whole only. One command groups at most 16,384 contours, in selection order; the shapes after them are
 matched whole only. Near matching compares a shape with the glyphs of at most the 256 outlines closest to it in
 proportion; glyphs drawn alike (copies of one font under other names, or one outline under several characters) are one
@@ -29386,8 +29405,9 @@ it is selected alone or first: the box takes in the whole compound path, and the
 selected or named together with a group that holds it goes with the group. A drag or a nudge moves the whole selection
 by the same two rules, and a path in perspective inside a compound path that is not moves by itself. The arrow keys
 measure their step on the plane of the box. With `wholeCompounds: true`, `perspective.nudge` moves the whole compound
-path of such a path instead, and measures its step on the plane of the first object in paint order that is in
-perspective. The journal keeps the choice, and a saved nudge without it plays as `wholeCompounds: true`.
+path of such a path instead, and measures its step on the plane of the first object or whole compound path in paint
+order that is in perspective and has bounds on its plane. When there is none, as when the only selected object is a path
+in perspective inside a compound path that is not, it fails with `the selection isn't in perspective`. The journal keeps the choice, and a saved nudge without it plays as `wholeCompounds: true`.
 `perspective.transform` and `object.transformAgain` take this choice as `onePlane`. If no such object defines a box,
 `onePlane: true` transforms every target. Without the option, `perspective.transform`
 turns it on when neither `ids` nor `id` is given and `matrix` does more than move, and Transform Again uses the value
@@ -30094,7 +30114,8 @@ by `swatch` instead of `color`, at `tint` % of a global or spot one; a swatch th
 `swatch`, are refused. Points colored from a global or spot swatch (by these commands, by `paint.setFill` on picked
 points, or by `object.mesh.create` on an object filled with it) stay linked to it: an edit of the swatch recolors them
 at their tint, separations print a spot ink's tints on its plate, also when a geometry effect cuts the mesh into pieces
-that mix it with other colors, and new lines between them take the tint between.
+that mix it with other colors, and new lines between them take the tint between. A piece that an effect recolors, such
+as the shading of a 3D effect, separates by the color it shows, and an in-RIP separation prints mixed pieces in process colors.
 Smooth PDF shadings preserve spot inks in a supported Separation or DeviceN space; a DeviceN shading holds at most
 8 inks in PDF 1.3 and 1.4 files and 32 in later versions, process inks included, and writes RGB and Lab points in their
 CMYK amounts. A mesh that draws with more is written in process colors, with a warning. A mesh that mixes a
