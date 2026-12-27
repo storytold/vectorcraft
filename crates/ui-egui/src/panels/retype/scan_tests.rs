@@ -1,4 +1,3 @@
-use egui::accesskit::{Action, Live, Node, Role};
 use egui::{Color32, Event, Key, Modifiers, PointerButton, Pos2, RawInput};
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
@@ -82,93 +81,6 @@ fn a_search_that_ends_with_a_view_tool_waits_for_another_tool() {
         app.poll_finished_work();
         assert!(!scanning(&app), "{view}");
     }
-}
-
-/// The app in a window with the words searched, and a driver that draws a frame with each list of events, then two more.
-fn on_canvas() -> (VectorcraftApp, impl FnMut(&mut VectorcraftApp, Vec<Vec<Event>>) -> egui::FullOutput) {
-    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
-    select_words(&mut app);
-    let ctx = app.ui_ctx.clone().unwrap();
-    let screen = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1600.0, 850.0));
-    let mut time = 0.0;
-    let mut draw = move |app: &mut VectorcraftApp, frames: Vec<Vec<Event>>| {
-        let mut frame = |events| {
-            time += 0.25;
-            crate::testing::app_frame(app, &ctx, RawInput { events, time: Some(time), screen_rect: Some(screen), ..Default::default() })
-        };
-        for events in frames {
-            frame(events);
-        }
-        frame(vec![]);
-        frame(vec![])
-    };
-    draw(&mut app, vec![vec![]]);
-    // The search shows the panel, which would open floating over the words.
-    app.run("window.panel.dock", json!({"panel": "retype"})).unwrap();
-    find(&mut app);
-    draw(&mut app, vec![vec![], vec![]]);
-    (app, draw)
-}
-
-fn on_screen(app: &VectorcraftApp, [x, y]: [f64; 2]) -> Pos2 {
-    app.canvas_view().unwrap().to_screen(craft_geom::Point::new(x, y))
-}
-
-fn button(pos: Pos2, pressed: bool) -> Vec<Event> {
-    vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]
-}
-
-/// The arrow keys pick the borders in turn, and assistive technology reads the borders and hears each pick.
-#[test]
-fn the_arrow_keys_pick_the_borders_in_turn_and_say_which() {
-    let (mut app, _) = on_canvas();
-    let s = state(&mut app);
-    let before = app.session.doc().unwrap().doc.clone();
-    let ctx = app.ui_ctx.clone().unwrap();
-    let screen = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1600.0, 850.0));
-    let mut time = 100.0;
-    let mut frame = |app: &mut VectorcraftApp, key, pressed| {
-        time += 1.0;
-        let events = vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }];
-        let input = RawInput { events, time: Some(time), screen_rect: Some(screen), ..Default::default() };
-        crate::testing::app_frame(app, &ctx, input).platform_output.accesskit_update.expect("the frame publishes accessibility nodes").nodes
-    };
-    // The two borders in the sans come before the one in the serif, and the last leads to the first.
-    let turns = [
-        (Key::ArrowRight, 0, 1, "Word area 2 of 3, "),
-        (Key::ArrowDown, 1, 0, "Word area 3 of 3, Source Serif 4 "),
-        (Key::ArrowRight, 0, 0, "Word area 1 of 3, "),
-        (Key::ArrowLeft, 1, 0, "Word area 3 of 3, Source Serif 4 "),
-        (Key::ArrowUp, 0, 1, "Word area 2 of 3, "),
-    ];
-    for (key, group, area, said) in turns {
-        let nodes = frame(&mut app, key, true);
-        assert_eq!(state(&mut app)["picked"], json!({"group": group, "area": s["groups"][group]["areas"][area]}), "{key:?}");
-        let announced = nodes.iter().any(|(_, node)| {
-            node.role() == Role::Status && node.live() == Some(Live::Polite) && node.label().is_some_and(|label| label.contains(said))
-        });
-        assert!(announced, "{key:?}: the pick is announced");
-        let nodes = frame(&mut app, key, false);
-        let mode = nodes.iter().find(|(_, node)| node.label() == Some("Retype scan mode")).map(|(_, node)| node);
-        let mode = mode.unwrap_or_else(|| panic!("{key:?}: the mode is in the tree"));
-        assert!(mode.value().is_some_and(|value| value.starts_with(said)), "{key:?}: {:?}", mode.value());
-        assert!(mode.supports_action(Action::Increment) && mode.supports_action(Action::Decrement), "{key:?}");
-        let border = |node: &Node| node.role() == Role::GraphicsObject && node.label().is_some_and(|label| label.starts_with("Word area "));
-        assert_eq!(nodes.iter().filter(|(_, node)| border(node)).count(), 3, "{key:?}: a node for each border");
-    }
-    assert!(app.session.doc().unwrap().doc == before, "the arrows move nothing");
-}
-
-/// A press on a border of one search, let go once another search has replaced the borders, picks none of the new ones.
-#[test]
-fn a_press_does_not_outlast_the_borders_it_was_made_on() {
-    let (mut app, mut draw) = on_canvas();
-    let s = state(&mut app);
-    let at = on_screen(&app, middle(&s, 1, 0));
-    draw(&mut app, vec![vec![Event::PointerMoved(at)], button(at, true)]);
-    find(&mut app);
-    draw(&mut app, vec![button(at, false)]);
-    assert_eq!(state(&mut app)["picked"]["group"], json!(0), "the words with the largest border stay picked");
 }
 
 /// Is a word tinted as the one picked?

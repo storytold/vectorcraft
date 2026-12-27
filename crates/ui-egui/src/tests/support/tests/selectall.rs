@@ -81,42 +81,6 @@ impl App {
     fn selected(&self) -> usize {
         self.app.session.active().unwrap().selection.objects.len()
     }
-
-    /// The node of `id` in the latest frame.
-    fn node(&self, id: NodeId) -> Option<&Node> {
-        self.nodes.iter().find(|(n, _)| *n == id).map(|(_, node)| node)
-    }
-
-    /// The text field showing `text`: its node and rect. A number field's value is its text and the unit painted after it.
-    fn field(&self, text: &str) -> (NodeId, Rect) {
-        let shows = |value: &str| value.strip_prefix(text).is_some_and(|unit| unit.is_empty() || unit.starts_with(' '));
-        self.nodes
-            .iter()
-            .find(|(_, n)| !n.is_hidden() && n.supports_action(egui::accesskit::Action::SetValue) && n.value().is_some_and(shows))
-            .and_then(|(id, n)| n.bounds().map(|b| (*id, Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)))))
-            .unwrap_or_else(|| {
-                let shown: Vec<_> =
-                    self.nodes.iter().filter(|&(_, n)| n.supports_action(egui::accesskit::Action::SetValue)).map(|(_, n)| n.value()).collect();
-                panic!("no field shows {text:?} in {shown:?}")
-            })
-    }
-
-    /// The text field `id` shows.
-    fn field_text(&self, id: NodeId) -> Option<&str> {
-        self.node(id)?.value()
-    }
-
-    /// Whether field `id` has the keyboard.
-    fn has_keyboard(&self, id: NodeId) -> bool {
-        self.focus == id
-    }
-
-    /// The selected character range of text field `id` (its text is one run).
-    fn field_selection(&self, id: NodeId) -> Option<(usize, usize)> {
-        let r = self.node(id)?.text_selection()?;
-        let (a, b) = (r.anchor.character_index, r.focus.character_index);
-        Some((a.min(b), a.max(b)))
-    }
 }
 
 fn press(key: Key, modifiers: Modifiers) -> Event {
@@ -151,6 +115,25 @@ fn show_document_info(a: &mut App) -> egui::FullOutput {
         out = a.frame(vec![]);
     }
     out
+}
+
+/// Drag across the label text `text` painted in `out`, selecting it: the frame after the drag.
+fn select_label_text(a: &mut App, out: &egui::FullOutput, text: &str) -> egui::FullOutput {
+    let r = text_rect(out, text);
+    let (from, to) = (r.left_center() + vec2(1.0, 0.0), r.right_center() - vec2(1.0, 0.0));
+    a.frame(vec![Event::PointerMoved(from)]);
+    a.frame(vec![click(from, true)]);
+    for k in 1..=4 {
+        a.frame(vec![Event::PointerMoved(from + (to - from) * k as f32 / 4.0)]);
+    }
+    a.frame(vec![click(to, false)]);
+    a.frame(vec![])
+}
+
+/// Cmd+C or Cmd+X (`e`): the chord's frame, then the frame after it, when the keys are let go.
+fn clipboard_chord(a: &mut App, e: Event) -> (egui::FullOutput, egui::FullOutput) {
+    let out = a.frame(vec![Event::ModifiersChanged(Modifiers::COMMAND), e]);
+    (out, a.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]))
 }
 
 /// Drag across a label in a window of its own (a floating panel's), selecting its text there. The

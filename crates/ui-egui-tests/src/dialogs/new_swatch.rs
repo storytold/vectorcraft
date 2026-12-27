@@ -4,11 +4,24 @@ use vectorcraft_ui_egui::VectorcraftApp;
 pub(crate) use vectorcraft_ui_egui::dialogs::new_swatch::*;
 
 mod tests {
+    use craft::ui::dialog::dialog_id;
     use vectorcraft_engine::Session;
+    use vectorcraft_ui_egui::testing::steps::AppSteps;
 
     use super::*;
 
     include!("../../../ui-egui/src/tests/support/dialogs/new_swatch/tests.rs");
+
+    #[test]
+    fn a_tint_opens_as_a_named_tint_swatch() {
+        let (ctx, mut app) = setup();
+        app.run("swatch.new", json!({"name": "Ink", "color": "#cc0066", "spot": true})).unwrap();
+        app.run("paint.setFill", json!({"swatch": "Ink", "tint": 40})).unwrap();
+        open(&mut app, false, false, None).unwrap();
+        ok(&mut app, &ctx);
+        let w = app.session.doc().unwrap().doc.swatch("Ink 40%").cloned().unwrap();
+        assert_eq!(w.tint_of(), Some(("Ink", 0.4)));
+    }
 
     #[test]
     fn the_library_list_follows_the_check_box() {

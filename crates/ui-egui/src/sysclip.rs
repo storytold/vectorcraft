@@ -2473,7 +2473,7 @@ impl VectorcraftApp {
 
     /// The text on the system clipboard once the formats a Copy or Cut is making are written. When they could not be
     /// written, their text, or `None` when they have none ([`Self::unwritten_copy`]).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn written_clipboard_text(&mut self) -> Option<String> {
         background::wait_until(self, |app| !app.clipboard_publishing.pending);
         self.unwritten_copy().ok().flatten().unwrap_or_else(|| self.system_clipboard_text())

@@ -14,6 +14,49 @@ use crate::tests::panel_harness::{Panel, ROOM};
 type Show = fn(&mut VectorcraftApp, &mut Ui);
 
 #[test]
+fn compact_stroke_miter_limit_only_applies_to_miter_joins() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Pos2, Rect};
+    use vectorcraft_doc::LineJoin;
+
+    for (join, width) in [("round", crate::panel_docking::PANEL_MIN_WIDTH), ("bevel", 320.0)] {
+        let mut app = app_with_rect();
+        app.session.prefs.interface_language = "en".into();
+        run(&mut app, "paint.setStroke", json!({"color": "#222222"}));
+        run(&mut app, "stroke.set", json!({"join": join, "miterLimit": 4}));
+        let original = current_stroke(&app).unwrap();
+        let room = egui::vec2(width, 500.0);
+        let mut panel = Panel::new(app, stroke::show);
+        panel.room(room).frame();
+        let baseline = panel.app().session.active().unwrap().history.undo.len();
+        let edit = |panel: &mut Panel| {
+            let field = panel.rect_role("Miter limit", Role::SPIN_BUTTON);
+            assert!(Rect::from_min_size(Pos2::ZERO, room).contains_rect(field));
+            let value = panel.app().host.i18n().unwrap().format().number(8.5, 1);
+            panel.click_at(field.center());
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text(&value);
+            panel.key(Key::Enter, Modifiers::NONE);
+        };
+        edit(&mut panel);
+        assert_eq!(current_stroke(&panel.app()).unwrap(), original);
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), baseline);
+        panel.click("Miter");
+        let miter = current_stroke(&panel.app()).unwrap();
+        assert_eq!(miter.join, LineJoin::Miter);
+        edit(&mut panel);
+        let mut expected = miter.clone();
+        expected.miter_limit = 8.5;
+        assert_eq!(current_stroke(&panel.app()).unwrap(), expected);
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), baseline + 2);
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(current_stroke(&panel.app()).unwrap(), miter);
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(current_stroke(&panel.app()).unwrap(), original);
+    }
+}
+
+#[test]
 fn weights_and_dashes_show_in_the_stroke_unit_everywhere() {
     let mut app = app_with_rect();
     app.session.prefs.units_stroke = "millimeters".into();
@@ -42,6 +85,46 @@ fn mixed_weights_show_blank() {
     run(&mut panel.app(), "select.set", json!({ "ids": [b] }));
     panel.frame();
     assert_eq!(panel.value("Weight"), Some(vectorcraft_doc::Unit::Points.format(3.0)), "the cache follows the selection");
+}
+
+#[test]
+fn inside_and_outside_are_off_for_open_paths_and_on_for_type() {
+    let mut panel = Panel::new(app_with_rect(), stroke::show);
+    let align = |p: &Panel| current_stroke(&p.app()).unwrap().align;
+    panel.click("Inside");
+    assert_eq!(align(&panel), vectorcraft_doc::StrokeAlign::Inside, "a closed path takes an inside stroke");
+    run(&mut panel.app(), "shape.line", json!({"x1": 10, "y1": 150, "x2": 150, "y2": 150}));
+    panel.frame();
+    assert!(!panel.enabled("Inside"));
+    assert_eq!(align(&panel), vectorcraft_doc::StrokeAlign::Center, "an open path doesn't");
+    let id = run(&mut panel.app(), "text.create", json!({"x": 10, "y": 190, "text": "Hi"}))["id"].as_u64().unwrap();
+    run(&mut panel.app(), "select.set", json!({ "ids": [id] }));
+    run(&mut panel.app(), "paint.setStroke", json!({"color": "#000000"}));
+    panel.frame();
+    panel.click("Inside");
+    assert_eq!(align(&panel), vectorcraft_doc::StrokeAlign::Inside, "type's characters do, around their glyphs");
+}
+
+/// A closed path without dashes still shows its cap and takes a new one, ready for when dashes are turned on.
+#[test]
+fn caps_stay_on_for_a_solid_closed_path() {
+    use craft::behavior::Mixed;
+    use vectorcraft_doc::LineCap;
+
+    let mut app = app_with_rect();
+    run(&mut app, "paint.setStroke", json!({"color": "#222222"}));
+    run(&mut app, "stroke.set", json!({"cap": "square"}));
+    let mut panel = Panel::new(app, stroke::show);
+    panel.frame();
+    let stroke = |p: &Panel| current_stroke(&p.app()).unwrap();
+    assert!(stroke(&panel).dash.is_none(), "the rectangle's stroke is solid");
+    assert!(panel.enabled("Butt / Flat"));
+    assert!(panel.enabled("Square"));
+    assert_eq!(panel.toggled("Square"), Some(Mixed::Same(true)), "the current cap is lit");
+    let baseline = panel.app().session.active().unwrap().history.undo.len();
+    panel.click("Butt / Flat");
+    assert_eq!(stroke(&panel).cap, LineCap::Butt);
+    assert_eq!(panel.app().session.active().unwrap().history.undo.len(), baseline + 1);
 }
 
 #[test]
@@ -128,6 +211,50 @@ fn the_spinner_of_a_blank_weight_steps_from_a_quarter_point() {
         for id in [a.0, b] {
             run(&mut panel.app(), "select.set", json!({ "ids": [id] }));
             assert_eq!(panel.app().session.shown_stroke().unwrap().width, after, "object {id}, {}, {unit}", part.name());
+        }
+    }
+}
+
+#[test]
+fn compact_stroke_miter_limit_uses_the_interface_language() {
+    use crate::i18n::{Lang, LangExt as _, tr};
+    use craft::ui::contract::Role;
+    use egui::{Key, Pos2, Rect};
+
+    for lang in ["en", "fr", "de", "el"] {
+        let name = if lang == "en" {
+            "Miter limit"
+        } else {
+            let name = tr(Lang::from_code(lang).unwrap(), "Miter Limit");
+            assert_ne!(name, "Miter Limit", "{lang} has a catalog entry");
+            name
+        };
+        for width in [crate::panel_docking::PANEL_MIN_WIDTH, 320.0] {
+            let mut app = app_with_rect();
+            app.session.prefs.interface_language = lang.into();
+            run(&mut app, "paint.setStroke", json!({"color": "#222222"}));
+            run(&mut app, "stroke.set", json!({"join": "miter", "miterLimit": 4}));
+            let original = current_stroke(&app).unwrap();
+            let baseline = app.session.active().unwrap().history.undo.len();
+            let mut panel = Panel::new(app, stroke::show);
+            let room = egui::vec2(width, 500.0);
+            panel.room(room).frame();
+
+            let field = panel.rect_role(name, Role::SPIN_BUTTON);
+            assert!(Rect::from_min_size(Pos2::ZERO, room).contains_rect(field), "{lang} {width}: {field:?}");
+            let value = panel.app().host.i18n().unwrap().format().number(8.5, 1);
+            panel.click_at(field.center());
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text(&value);
+            panel.key(Key::Enter, Modifiers::NONE);
+
+            let mut expected = original.clone();
+            expected.miter_limit = 8.5;
+            assert_eq!(current_stroke(&panel.app()).unwrap(), expected, "{lang} {width}: {name}");
+            assert_eq!(panel.app().session.active().unwrap().history.undo.len(), baseline + 1);
+            panel.app().run("edit.undo", json!({})).unwrap();
+            panel.frame();
+            assert_eq!(current_stroke(&panel.app()).unwrap(), original);
         }
     }
 }

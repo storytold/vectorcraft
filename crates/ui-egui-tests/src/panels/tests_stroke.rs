@@ -12,6 +12,24 @@ use super::*;
 
 include!("../../../ui-egui/src/tests/support/panels/tests_stroke.rs");
 
+/// Click the editor's Dashed check box and return the stroke's dash afterwards.
+fn toggle_dashes(panel: &mut Panel) -> Option<vectorcraft_doc::Dash> {
+    panel.click("Dashed line");
+    current_stroke(&panel.app()).unwrap().dash
+}
+
+#[test]
+fn turning_dashes_on_fits_them_to_corners_and_turning_back_on_restores_the_last_ones() {
+    let mut panel = Panel::new(app_with_rect(), stroke::show);
+    let d = toggle_dashes(&mut panel).expect("dashes on");
+    assert_eq!((d.pattern, d.align_corners), (vec![12.0, 12.0], true));
+    // Exact 4/2 dashes turned off and on again come back as they were.
+    run(&mut panel.app(), "stroke.set", json!({"dash": [4, 2], "alignDashes": false}));
+    assert!(toggle_dashes(&mut panel).is_none());
+    let d = toggle_dashes(&mut panel).expect("dashes on");
+    assert_eq!((d.pattern, d.align_corners), (vec![4.0, 2.0], false));
+}
+
 #[test]
 fn the_panel_rows_start_their_controls_at_one_x() {
     let mut panel = Panel::new(app_with_rect(), stroke::show);
@@ -135,6 +153,56 @@ fn changing_a_later_character_stroke_drops_an_unfinished_weight() {
     assert_eq!(t.plain_text(), "Stroke");
     assert!(!t.runs.is_empty(), "the text keeps its runs");
     assert!(t.runs.iter().all(|run| run.style.stroke_width == 1.0), "each character takes the fresh weight");
+}
+
+#[test]
+fn a_collapsed_type_caret_drops_an_unfinished_weight_when_other_characters_change() {
+    use vectorcraft_doc::NodeKind;
+    let mut app = app_with_rect();
+    let id = NodeId(run(&mut app, "text.create", json!({"x": 20, "y": 100, "text": "Stroke"}))["id"].as_u64().unwrap());
+    run(&mut app, "text.setRangeStyle", json!({"id": id.0, "strokeOptions": {"weight": 1}}));
+    run(&mut app, "select.set", json!({"ids": [id.0]}));
+    app.session.select_tool("type", Default::default()).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": id.0, "anchor": 1, "caret": 1}));
+    assert_eq!(character::text_editing(&app), Some((id, 1, 1)));
+    let mut p = Panel::new(app, stroke::show);
+    start_typing(&mut p, "Weight");
+    p.app().run("text.setRangeStyle", json!({"id": id.0, "start": 3, "end": 6, "strokeOptions": {"weight": 2}})).unwrap();
+    p.frame();
+    assert_ne!(p.value_role("Weight", Role::SPIN_BUTTON).as_deref(), Some("3+"));
+    p.type_text("1");
+    p.key(Key::Enter, Modifiers::NONE);
+    let app = p.app();
+    let NodeKind::Text(t) = &app.session.active().unwrap().doc.node(id).unwrap().kind else { panic!("type") };
+    assert_eq!(t.plain_text(), "Stroke");
+    assert!(!t.runs.is_empty(), "the text keeps its runs");
+    assert!(t.runs.iter().all(|run| run.style.stroke_width != 4.0), "the unfinished expression reaches no character");
+    assert!(t.runs.iter().all(|run| run.style.stroke_width == 1.0), "the fresh weight edits the whole frame");
+}
+
+#[test]
+fn moving_a_run_boundary_in_selected_characters_drops_an_unfinished_weight() {
+    use vectorcraft_doc::NodeKind;
+    let mut app = app_with_rect();
+    let id = NodeId(run(&mut app, "text.create", json!({"x": 20, "y": 100, "text": "Stroke"}))["id"].as_u64().unwrap());
+    run(&mut app, "text.setRangeStyle", json!({"id": id.0, "start": 0, "end": 2, "strokeOptions": {"weight": 1}}));
+    run(&mut app, "text.setRangeStyle", json!({"id": id.0, "start": 2, "end": 6, "strokeOptions": {"weight": 2}}));
+    run(&mut app, "select.set", json!({"ids": [id.0]}));
+    app.session.select_tool("type", Default::default()).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": id.0, "anchor": 1, "caret": 5}));
+    assert_eq!(character::text_editing(&app), Some((id, 1, 5)));
+    let mut p = Panel::new(app, stroke::show);
+    start_typing(&mut p, "Weight");
+    p.app().run("text.setRangeStyle", json!({"id": id.0, "start": 2, "end": 3, "strokeOptions": {"weight": 1}})).unwrap();
+    p.frame();
+    assert_ne!(p.value_role("Weight", Role::SPIN_BUTTON).as_deref(), Some("3+"));
+    p.type_text("1");
+    p.key(Key::Enter, Modifiers::NONE);
+    let app = p.app();
+    let NodeKind::Text(t) = &app.session.active().unwrap().doc.node(id).unwrap().kind else { panic!("type") };
+    assert!(t.runs.iter().all(|run| run.style.stroke_width != 4.0), "the unfinished expression reaches no character");
+    let widths: Vec<_> = t.runs.iter().map(|run| (run.text.as_str(), run.style.stroke_width)).collect();
+    assert_eq!(widths, [("Strok", 1.0), ("e", 2.0)], "the fresh weight edits only the selected characters");
 }
 
 /// A Weight left blank, or one Escape cancels, keeps the text being typed and its open typing edit.
@@ -452,6 +520,54 @@ fn an_unfinished_weight_is_dropped_when_strokes_that_differ_in_miter_limit_swap(
     let (lower, upper) = (ap.stroke_at(Some(bottom)).unwrap(), ap.stroke_at(Some(top)).unwrap());
     assert_eq!((lower.miter_limit, upper.miter_limit), (10.0, 4.0));
     assert_eq!((lower.width, upper.width), (1.0, 5.0), "the top stroke takes a fresh 5 pt, not 3+5");
+}
+
+#[test]
+fn a_miter_only_stroke_swap_drops_the_miter_draft() {
+    let (mut app, a, b) = two_lines();
+    run(&mut app, "select.set", json!({"ids": [b.0]}));
+    run(&mut app, "stroke.set", json!({"miterLimit": 6}));
+    let lower = stroke_of(&app, b);
+    run(&mut app, "appearance.addStroke", json!({}));
+    let upper = stroke_of(&app, a);
+    app.session
+        .edit("Strokes", |d, _| {
+            let ap = &mut d.node_mut(b).unwrap().appearance;
+            let indices: Vec<_> = (0..ap.items.len()).filter(|i| ap.stroke_at(Some(*i)).is_some()).collect();
+            *ap.stroke_at_mut(Some(indices[0])).unwrap() = lower.clone();
+            *ap.stroke_at_mut(Some(indices[1])).unwrap() = upper.clone();
+            Ok(())
+        })
+        .unwrap();
+    let strokes: Vec<_> = {
+        let ap = &app.session.active().unwrap().doc.node(b).unwrap().appearance;
+        (0..ap.items.len()).filter(|i| ap.stroke_at(Some(*i)).is_some()).collect()
+    };
+    let [bottom, top] = strokes[..] else { panic!("two stroke rows: {strokes:?}") };
+    let mut matched = lower.clone();
+    matched.miter_limit = upper.miter_limit;
+    assert_eq!(matched, upper, "only the miter limits differ");
+    assert_ne!(lower.miter_limit, upper.miter_limit);
+    run(&mut app, "select.set", json!({"ids": [a.0, b.0]}));
+    let shown = current_stroke(&app).unwrap().miter_limit;
+    let mut p = Panel::new(app, stroke::show);
+    start_typing(&mut p, "Miter limit");
+    assert_eq!(p.value_role("Miter limit", Role::SPIN_BUTTON).as_deref(), Some("3+"));
+    p.app().run("appearance.moveItem", json!({"ids": [b.0], "from": top, "to": bottom})).unwrap();
+    p.frame();
+    assert_eq!(current_stroke(&p.app()).unwrap().miter_limit, shown, "the first path keeps the shown value");
+    assert_ne!(p.value_role("Miter limit", Role::SPIN_BUTTON).as_deref(), Some("3+"), "the field drops the draft");
+    p.type_text("1");
+    p.key(Key::Enter, Modifiers::NONE);
+    let app = p.app();
+    for id in [a, b] {
+        let ap = &app.session.active().unwrap().doc.node(id).unwrap().appearance;
+        for i in 0..ap.items.len() {
+            if let Some(stroke) = ap.stroke_at(Some(i)) {
+                assert_ne!(stroke.miter_limit, 4.0, "the draft cannot reach either path's strokes");
+            }
+        }
+    }
 }
 
 #[test]

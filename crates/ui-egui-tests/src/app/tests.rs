@@ -1,4 +1,12 @@
-use crate::VectorcraftApp;
+use craft::ui::dialog::HostedUnsavedChangesDialog;
+use craft::ui::shell::embed::{self, CloseDecision};
+use serde_json::json;
+use vectorcraft_engine::Session;
+use vectorcraft_ui_egui::testing::steps::AppSteps;
+
+use crate::{Services, VectorcraftApp};
+
+include!("../../../ui-egui/src/tests/support/app/tests.rs");
 
 /// The app's state is at most 96 KB. A debug build gives every window a test makes its own room on a
 /// test thread's 2 MB stack, so a large part of the state is kept behind a pointer: what the canvas
@@ -8,6 +16,49 @@ use crate::VectorcraftApp;
 fn the_app_state_stays_small_enough_for_the_stack() {
     let size = std::mem::size_of::<VectorcraftApp>();
     assert!(size <= 96 << 10, "the app's state is {size} bytes: box the large field that was added");
+}
+
+/// One frame in which the OS asks the root window to close: the app draws its pass, then the
+/// close path of `embed::logic` asks it what to do. Gives the decision the app made, `None` when
+/// the close path did not ask.
+fn close_frame(app: &mut VectorcraftApp, ctx: &egui::Context) -> Option<CloseDecision> {
+    let mut raw = egui::RawInput::default();
+    raw.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+    let mut decision = None;
+    ctx.run_ui(raw, |ui| {
+        app.ui(ui);
+        embed::logic(ui.ctx(), || {
+            let answer = app.close_decision();
+            decision = Some(answer);
+            answer
+        });
+    })
+    .textures_delta
+    .clear();
+    decision
+}
+
+/// Whether the window's dialog host shows the Unsaved Changes question.
+// PLAN: assumed shell-w15's `unsaved::close_all` opens `HostedUnsavedChangesDialog` itself on the window's host (the sheet's Tests row names it).
+fn asks_about_unsaved(app: &VectorcraftApp) -> bool {
+    app.dialogs().is_some_and(|dialogs| dialogs.with(|host| host.get::<HostedUnsavedChangesDialog>().is_some()))
+}
+
+/// The window's close asks about unsaved documents instead of closing the window: with a modified
+/// document the window stays while the Unsaved Changes question shows; with nothing to ask it
+/// closes.
+#[test]
+fn the_close_caption_asks_about_unsaved_documents() {
+    let ctx = crate::testing::ui_context();
+    let mut app = app_with_a_document();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 100, "height": 50})).unwrap();
+    assert_eq!(close_frame(&mut app, &ctx), Some(CloseDecision::Hold));
+    assert!(asks_about_unsaved(&app), "the close asks about the modified document");
+
+    let ctx = crate::testing::ui_context();
+    let mut app = app_with_a_document();
+    assert_eq!(close_frame(&mut app, &ctx), Some(CloseDecision::Close));
+    assert!(!asks_about_unsaved(&app), "nothing unsaved, nothing asked");
 }
 
 /// A color swatch fills its well to the corners: every opaque rectangle the well paints has square corners, so a

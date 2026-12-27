@@ -239,7 +239,7 @@ fn shared_effective(app: &VectorcraftApp, f: impl Fn(&CharStyle) -> f64) -> Opti
 /// The Leading shown: each character's own, or for Auto leading the share of the em size their
 /// font height reference gives them ([`vectorcraft_text::FontDb::em_size`]) that their paragraph's
 /// Justification › Auto Leading sets, as the layout uses. An inline graphic keeps its size.
-fn shared_leading(app: &VectorcraftApp) -> Option<f64> {
+pub(crate) fn shared_leading(app: &VectorcraftApp) -> Option<f64> {
     let db = vectorcraft_text::FontDb::global();
     shared_styles(app, |t, para, style, inline| {
         let s = t.effective_char_style(style)?;

@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use vectorcraft_ui_egui::testing::steps::AppSteps;
 
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
@@ -106,6 +107,29 @@ fn svg_and_svg_compressed_save_as_each_other() {
     }
 }
 
+/// `card` typed in the save panel becomes `card.vectorcraft`, a file the panel did not ask about:
+/// Save asks before replacing it, Cancel leaves it as it was, and OK replaces it.
+#[test]
+fn a_name_given_its_extension_asks_before_replacing_a_file_there() {
+    let (mut app, picker, dir) = on_disk("ask");
+    let card = dir.join("card.vectorcraft");
+    let path = card.to_string_lossy().into_owned();
+    let typed = in_dir(&dir, "card");
+    std::fs::write(&card, b"the old card").unwrap();
+    save_with(&mut app, &picker, "file.save", json!({}), (&typed, None));
+    assert!(replace_asked(&app).is_some(), "Save asks before replacing card.vectorcraft");
+    answer_replace(&mut app, false);
+    assert!(!app.any_dialog_open());
+    assert_eq!(std::fs::read(&card).unwrap(), b"the old card", "Cancel leaves the file as it was");
+    assert_eq!(app.session.active().unwrap().path, None);
+    save_with(&mut app, &picker, "file.save", json!({}), (&typed, None));
+    answer_replace(&mut app, true);
+    assert!(!app.any_dialog_open());
+    assert_ne!(std::fs::read(&card).unwrap(), b"the old card", "OK replaces it");
+    assert_eq!(app.session.active().unwrap().path.as_deref(), Some(path.as_str()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A name given its extension writes at once when no file is there, and a name typed with its
 /// extension writes at once too (the save panel checked that file itself).
 #[test]
@@ -120,6 +144,35 @@ fn a_name_given_its_extension_writes_at_once_when_no_file_is_there() {
     save_with(&mut app, &picker, "file.save", json!({}), (&in_dir(&dir, "card.vectorcraft"), None));
     assert!(replace_asked(&app).is_none());
     assert_ne!(std::fs::read(dir.join("card.vectorcraft")).unwrap(), b"the old card");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An export of several files asks about one that another program creates while the ones before it
+/// are written. OK replaces that one and leaves the finished files alone.
+#[test]
+fn an_export_asks_about_a_later_file_created_while_the_first_is_written() {
+    let (mut app, _, dir) = on_disk("meanwhile-later");
+    app.run("artboard.new", json!({"x": 200, "y": 0, "width": 100, "height": 80, "name": "B"})).unwrap();
+    let writes = Rc::new(RefCell::new(0));
+    let count = writes.clone();
+    app.services.write_new = Some(crate::testing::new_file_writer());
+    app.services.write = Some(Box::new(move |p: &str, b: &[u8]| {
+        *count.borrow_mut() += 1;
+        if p.ends_with("Art-Artboard-1.png") {
+            std::fs::write(p.replace("Art-Artboard-1.png", "Art-B.png"), b"another program's file").map_err(|e| e.to_string())?;
+        }
+        std::fs::write(p, b).map_err(|e| e.to_string())
+    }));
+    let (first, second) = (in_dir(&dir, "Art-Artboard-1.png"), in_dir(&dir, "Art-B.png"));
+    app.run("file.exportAs", json!({"format": "png", "useArtboards": true, "path": in_dir(&dir, "Art.png")})).unwrap();
+    assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(vec![second.clone()]));
+    assert_eq!(std::fs::read(&second).unwrap(), b"another program's file");
+    let written = std::fs::read(&first).unwrap();
+    assert_eq!(written[1..4], *b"PNG");
+    answer_replace(&mut app, true);
+    assert_eq!(std::fs::read(&second).unwrap()[1..4], *b"PNG", "OK replaces it");
+    assert_eq!(std::fs::read(&first).unwrap(), written);
+    assert_eq!(*writes.borrow(), 2, "the finished file is not written again");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

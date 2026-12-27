@@ -1049,18 +1049,52 @@ fn i18n_report_packages(select: &[String], shown: &str) -> Result<(), String> {
 }
 
 /// [`cmd_ci_i18n_report`] from the nextest archive `file` of a `ci shard` that tests
-/// vectorcraft-ui-egui.
+/// vectorcraft-ui-egui. The archive of a pull request that changes only vectorcraft-ui-egui-tests
+/// leaves that crate out, and then there is no report to run.
 fn i18n_report_archive(file: &Path) -> Result<(), String> {
-    let mut c = cargo();
-    c.args(["nextest", "run", "--archive-file"]).arg(file).arg("--workspace-remap").arg(root());
+    let nextest = |sub: &str| {
+        let mut c = cargo();
+        c.args(["nextest", sub, "--archive-file"]).arg(file).arg("--workspace-remap").arg(root());
+        c
+    };
+    let shown = format!("--archive-file {}", file.display());
+    let mut c = nextest("list");
+    c.args(["--color", "never", "--list-type", "binaries-only", "--message-format", "json"]);
+    let out = c.stderr(Stdio::inherit()).output().map_err(|e| format!("cargo nextest list {shown}: failed to spawn: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("cargo nextest list {shown}: exited with {}", out.status));
+    }
+    if !lists_binary(&String::from_utf8_lossy(&out.stdout), "vectorcraft-ui-egui").map_err(|e| format!("cargo nextest list {shown}: {e}"))? {
+        eprintln!("i18n-report: skipped, the archive has no tests of vectorcraft-ui-egui");
+        return Ok(());
+    }
+    let mut c = nextest("run");
     c.args(["--no-capture", "-E", "test(=i18n::tests::untranslated_report)"]);
-    run(c, &format!("cargo nextest run --archive-file {} --no-capture -E 'test(=i18n::tests::untranslated_report)'", file.display()))
+    run(c, &format!("cargo nextest run {shown} --no-capture -E 'test(=i18n::tests::untranslated_report)'"))
+}
+
+/// Whether `list`, the output of `cargo nextest list --list-type binaries-only --message-format json`, has the test binary
+/// `id`. The library tests of a package have the package's name.
+fn lists_binary(list: &str, id: &str) -> Result<bool, String> {
+    let list: serde_json::Value = serde_json::from_str(list).map_err(|e| format!("invalid JSON listing: {e}"))?;
+    let binaries = list.get("rust-binaries").and_then(serde_json::Value::as_object).ok_or("JSON listing has no `rust-binaries` map")?;
+    Ok(binaries.contains_key(id))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use shards::{Group, Split, Targets};
+
+    #[test]
+    fn the_i18n_report_looks_for_the_interfaces_own_tests_in_the_archive() {
+        let ui = "vectorcraft-ui-egui";
+        let whole = r#"{"rust-binaries":{"vectorcraft-ui-egui":{},"vectorcraft-ui-egui-tests":{}}}"#;
+        assert_eq!(lists_binary(whole, ui), Ok(true));
+        assert_eq!(lists_binary(r#"{"rust-binaries":{"vectorcraft-ui-egui-tests":{},"vectorcraft-ui-egui::safe_mode":{}}}"#, ui), Ok(false));
+        assert!(lists_binary("{}", ui).is_err());
+        assert!(lists_binary("invalid JSON", ui).is_err());
+    }
 
     /// Check the panels and each browser binary separately so Cargo feature unification
     /// cannot hide a missing random source in one of them.

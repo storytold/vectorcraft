@@ -1,3 +1,18 @@
+/// Selected area type of two equal lines with Dynamic Text (Block) on and a Line Gap of 7 pt.
+fn block_app() -> (VectorcraftApp, NodeId) {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+    let id =
+        app.run("text.create", json!({"x": 20, "y": 20, "size": 12, "area": {"width": 300, "height": 2000}, "text": "Hello\nHello"})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.run("type.dynamicText", json!({"on": true, "lineGap": 7})).unwrap();
+    let leading = shared_leading(&app).expect("both lines share a leading");
+    assert!((leading - block_text(&app, NodeId(id)).runs[0].style.size - 7.0).abs() < 1e-9);
+    (app, NodeId(id))
+}
+
 fn block_text(app: &VectorcraftApp, id: NodeId) -> vectorcraft_doc::TextObject {
     match &app.session.active().unwrap().doc.node(id).unwrap().kind {
         NodeKind::Text(t) => (**t).clone(),
