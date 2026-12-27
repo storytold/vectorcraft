@@ -22,6 +22,64 @@ fn anchor_point_tool_shows_its_caret_and_reshape_over_segments() {
     assert_eq!(t.cursor(&cx, Point::new(150.0, 140.0), none), Cursor::ReshapeSegment);
 }
 
+#[test]
+fn anchor_point_and_pen_with_alt_show_only_the_anchor_being_converted() {
+    let (mut d, id) = doc_with_rect();
+    let path = d.node_mut(id).unwrap().path_data_mut().unwrap();
+    let at = path.subpaths[0].anchors[0].p;
+    let other = path.anchor_mut(0, 1).unwrap();
+    other.h_out = other.p + craft_geom::Vec2::new(10.0, 20.0);
+    let end = at + craft_geom::Vec2::new(20.0, 30.0);
+    let mut sel = Selection::default();
+    sel.set([id]);
+    let p = paint();
+    let tools: [(Box<dyn Tool>, bool); 2] = [(Box::new(AnchorTool::new("anchorPoint")), false), (Box::new(crate::pen::PenTool::default()), true)];
+    for (mut tool, alt) in tools {
+        let mut d = d.clone();
+        let c = ToolContext { handles_multiple: false, smart_guides: false, snap_to_point: false, ..cx(&d, &sel, &p) };
+        let mods = Mods { alt, ..Mods::default() };
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y).with_mods(mods));
+        let acts = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, end.x, end.y).with_mods(mods));
+        assert!(acts.iter().any(|a| matches!(a, Action::Preview(cmd, _) if cmd == "path.convertAnchor")));
+        // Apply the conversion preview before asking for overlays.
+        let anchor = Anchor::smooth(at, end);
+        *d.node_mut(id).unwrap().path_data_mut().unwrap().anchor_mut(0, 0).unwrap() = anchor;
+        let c = ToolContext { handles_multiple: false, smart_guides: false, snap_to_point: false, ..cx(&d, &sel, &p) };
+        let handles =
+            tool.overlays(&c).into_iter().filter_map(|o| if let Overlay::Handle { p, .. } = o { Some(p) } else { None }).collect::<Vec<_>>();
+        assert_eq!(handles, [anchor.h_in, anchor.h_out]);
+    }
+}
+
+/// The anchor being converted shows its handles where the selection does not show them: on a path
+/// that is not selected, or beside another anchor selected on its own, with the preference on or off.
+#[test]
+fn anchor_point_shows_the_converted_anchor_of_a_path_whose_handles_do_not_show() {
+    let (d, id) = doc_with_rect();
+    let at = d.node(id).unwrap().path_data().unwrap().subpaths[0].anchors[0].p;
+    let anchor = Anchor::smooth(at, at + craft_geom::Vec2::new(20.0, 30.0));
+    let mut opposite = Selection::default();
+    opposite.set([id]);
+    opposite.anchors.insert(id, [(0, 2)].into());
+    let p = paint();
+    for sel in [Selection::default(), opposite] {
+        for handles_multiple in [true, false] {
+            let mut d = d.clone();
+            let mut tool = AnchorTool::new("anchorPoint");
+            let c = ToolContext { handles_multiple, smart_guides: false, snap_to_point: false, ..cx(&d, &sel, &p) };
+            tool.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+            let acts = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, anchor.h_out.x, anchor.h_out.y));
+            assert!(acts.iter().any(|a| matches!(a, Action::Preview(cmd, _) if cmd == "path.convertAnchor")));
+            // Apply the conversion preview before asking for overlays.
+            *d.node_mut(id).unwrap().path_data_mut().unwrap().anchor_mut(0, 0).unwrap() = anchor;
+            let c = ToolContext { handles_multiple, smart_guides: false, snap_to_point: false, ..cx(&d, &sel, &p) };
+            let handles: Vec<Point> =
+                tool.overlays(&c).into_iter().filter_map(|o| if let Overlay::Handle { p, .. } = o { Some(p) } else { None }).collect();
+            assert_eq!(handles, [anchor.h_in, anchor.h_out], "selected: {:?}, preference on: {handles_multiple}", sel.objects);
+        }
+    }
+}
+
 /// Selected three-anchor blend spine; the end anchors stay pinned to the
 /// centres of the two key objects.
 fn blend_spine_doc(smooth: bool) -> (vectorcraft_doc::Document, NodeId, Selection) {
@@ -164,6 +222,25 @@ fn anchor_point_keeps_blend_spine_handles_visible_and_editable_after_switch() {
         tool.pointer(&c, &PointerEvent::new(PointerKind::Up, 160.0, 310.0)),
         vec![Action::Exec("object.blend.spine.convertAnchor".into(), json!({"id": id.0, "anchor": 1, "to": "corner"}),)],
     );
+}
+
+#[test]
+fn anchor_point_shows_only_the_blend_spine_point_being_converted() {
+    let handles = |tool: &AnchorTool, c: &ToolContext| -> Vec<Point> {
+        tool.overlays(c).into_iter().filter_map(|o| if let Overlay::Handle { p, .. } = o { Some(p) } else { None }).collect()
+    };
+    let (d, _, sel) = blend_spine_doc(false);
+    let p = paint();
+    let c = ToolContext { handles_multiple: false, smart_guides: false, snap_to_point: false, ..cx(&d, &sel, &p) };
+    let mut tool = AnchorTool::new("anchorPoint");
+    tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 160.0, 310.0));
+    let acts = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 190.0, 330.0));
+    assert!(acts.iter().any(|a| matches!(a, Action::Preview(cmd, _) if cmd == "object.blend.spine.convertAnchor")));
+    // The same blend with the preview applied.
+    let (d, _, sel) = blend_spine_doc(true);
+    let c = ToolContext { handles_multiple: false, smart_guides: false, snap_to_point: false, ..cx(&d, &sel, &p) };
+    assert_eq!(handles(&tool, &c), [Point::new(130.0, 290.0), Point::new(190.0, 330.0)]);
+    assert!(handles(&AnchorTool::new("anchorPoint"), &c).is_empty());
 }
 
 #[test]

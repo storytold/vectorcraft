@@ -1,7 +1,7 @@
 //! Preferences: `prefs.get` / `prefs.set` / `prefs.reset` / `prefs.list`.
 
 use serde_json::{Value, json};
-use vectorcraft_doc::NodeKind;
+use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use crate::cmd::prefscmds::{PREF_CATEGORIES, PREF_GROUPS, PREF_SPECS, PREFS_FORMAT, validate};
@@ -431,6 +431,29 @@ fn lock_guides_by_default_is_off_and_older_preferences_leave_guides_unlocked() {
     assert!(!s.guides_locked());
     assert!(s.execute("prefs.set", &json!({"key": "lockGuidesByDefault", "value": "yes"})).is_err());
     assert!(!s.guides_locked() && !s.prefs.lock_guides_by_default);
+}
+
+/// Show Handles When Multiple Anchors Are Selected is off by default and in preferences saved without it; preferences
+/// saved with it on keep it on, so every handle of a selected path takes a press in that session.
+#[test]
+fn a_saved_show_handles_when_multiple_anchors_are_selected_stays_on() {
+    // Whether a Direct Selection drag of the first anchor's handle moves it, with the whole path selected.
+    let drags = |saved: serde_json::Value| {
+        let mut s = Session::new();
+        s.apply_prefs(serde_json::from_value(saved).unwrap());
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let anchors = json!([{"x": 100, "y": 300, "out": [100, 200]}, {"x": 300, "y": 300, "in": [300, 200]}]);
+        let id = NodeId(s.execute("path.create", &json!({"anchors": anchors})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        let view = ViewInfo { smart_guides: false, ..Default::default() };
+        s.select_tool("directSelection", view).unwrap();
+        for (kind, x) in [(PointerKind::Down, 100.0), (PointerKind::Drag, 140.0), (PointerKind::Up, 140.0)] {
+            s.pointer(&PointerEvent::new(kind, x, 200.0), view).unwrap();
+        }
+        s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[0].anchors[0].h_out.x > 120.0
+    };
+    assert!(!drags(json!({"keyboardIncrement": 4})), "off by default");
+    assert!(drags(json!({"keyboardIncrement": 4, "showHandlesMultipleAnchors": true})), "a saved on stays on");
 }
 
 /// On Copy: PDF is on by default and in preferences saved without it; preferences saved with it

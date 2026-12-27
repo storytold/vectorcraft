@@ -426,6 +426,8 @@ pub struct AnchorTool {
     measure: Option<(Point, f64, f64)>,
     /// While Space is held during a convert/handle drag, the shape gesture to return to.
     space_resume: Option<SpaceResume>,
+    /// How the drag that converts a point of a blend's spine numbers the spine's points.
+    spine_pin: Option<vectorcraft_doc::blend::EditableSpine>,
     /// Lent by the Pen for its Alt gestures: Alt-dragging a handle moves it independently, as
     /// without Alt, instead of linking it with the opposite handle.
     lent: bool,
@@ -461,6 +463,7 @@ impl AnchorTool {
             scissors_nearest_cache: RefCell::new(None),
             measure: None,
             space_resume: None,
+            spine_pin: None,
             lent: false,
         }
     }
@@ -838,15 +841,16 @@ impl AnchorTool {
 
     /// Unlike Direct Selection, Anchor Point has no remembered focus after a
     /// tool switch. Show the handles on selected blends so they stay editable.
-    fn spine_overlays(cx: &ToolContext) -> Vec<Overlay> {
+    /// A spine of several points shows only those of the point being converted while the handles of
+    /// several anchors are hidden.
+    fn spine_overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         let mut out = vec![];
         for (id, path) in crate::direct::selected_spines(cx) {
-            let anchors: Vec<_> = path.anchors().filter(|(si, _, _)| *si == 0).collect();
-            if !cx.handles_multiple && anchors.len() > 1 {
-                continue;
-            }
+            let Some(anchors) = path.subpaths.first().map(|sp| &sp.anchors) else { continue };
+            let one = !cx.handles_multiple && anchors.len() > 1;
+            let converted = if one { self.converted_spine_point(id, anchors.len()) } else { None };
             let color = cx.doc.layer_color(id);
-            for (_, _, a) in anchors {
+            for (_, a) in anchors.iter().enumerate().filter(|(ai, _)| !one || converted == Some(*ai)) {
                 for h in [a.h_in, a.h_out].into_iter().filter(|h| h.distance(a.p) > 1e-6) {
                     out.push(Overlay::Line { a: a.p, b: h, color, dashed: false });
                     out.push(Overlay::Handle { p: h, color });
@@ -854,6 +858,21 @@ impl AnchorTool {
             }
         }
         out
+    }
+
+    /// Where the point of blend `id`'s spine that a drag converts is among the `count` points shown:
+    /// the first change to a replaced spine gives it a point at each key object, which numbers the
+    /// ones after them anew.
+    fn converted_spine_point(&self, id: NodeId, count: usize) -> Option<usize> {
+        let State::SpineConvert { id: blend, ai, began: true, .. } = self.state else { return None };
+        let pinned = self.spine_pin.as_ref().filter(|pin| pin.path.subpaths.first().is_some_and(|sp| sp.anchors.len() == count));
+        (blend == id).then(|| pinned.map_or(ai, |pin| vectorcraft_doc::blend::pinned_anchor(ai, &pin.splits)))
+    }
+
+    /// How the first change to the spine of blend `id` numbers its points.
+    fn spine_pin(cx: &ToolContext, id: NodeId) -> Option<vectorcraft_doc::blend::EditableSpine> {
+        let vectorcraft_doc::NodeKind::Blend { children, spec } = &cx.doc.node(id)?.kind else { return None };
+        vectorcraft_doc::blend::pin_spine_for_edit(children, spec).filter(|pin| !pin.splits.is_empty())
     }
 
     /// The press on an anchor (or a selected blend's spine point) with Shift held moves it
@@ -1000,6 +1019,7 @@ impl Tool for AnchorTool {
                 if ev.mods.shift {
                     self.state = Self::moving(cx, self.state);
                 }
+                self.spine_pin = None;
                 if matches!(self.state, State::Handle { .. }) {
                     self.snap = HandleSnap::default();
                 }
@@ -1020,6 +1040,9 @@ impl Tool for AnchorTool {
                 if !began {
                     if !far {
                         return out;
+                    }
+                    if let State::SpineConvert { id, .. } = self.state {
+                        self.spine_pin = Self::spine_pin(cx, id);
                     }
                     out.push(Action::Begin(
                         match self.state {
@@ -1209,10 +1232,13 @@ impl Tool for AnchorTool {
         }
     }
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
-        let mut out = if self.id == "anchorPoint" { Self::spine_overlays(cx) } else { vec![] };
+        let mut out = if self.id == "anchorPoint" { self.spine_overlays(cx) } else { vec![] };
         if self.id != "scissors" {
             // These tools edit selected type on a path's path, whose anchors the canvas leaves out.
             out.extend(crate::direct::type_path_overlays(cx));
+        }
+        if let State::Convert { id, si, ai, began: true, .. } = self.state {
+            crate::direct::show_shaped_handles(&mut out, cx, id, si, ai);
         }
         if matches!(self.state, State::Handle { .. }) {
             out.extend(self.guides.iter().cloned());

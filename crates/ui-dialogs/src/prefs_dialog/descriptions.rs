@@ -298,7 +298,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "showHandlesMultipleAnchors",
-        "Shows direction handles when more than one anchor is selected; off, they show only while a single anchor is selected.",
+        "Shows direction handles when more than one anchor is selected; off, only the handles of selected segments show, and those of an anchor selected on its own with the ones that face it.",
     ),
     (
         "hideAnchorsWithSelectionAndShapeTools",

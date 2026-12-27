@@ -985,6 +985,7 @@ fn take_out(s: &mut Session, shapes: &[(NodeId, NodeId)], only: bool) -> Result<
         }
         for &(_, source) in shapes {
             if !sel.contains(source) {
+                sel.direction_handles = false;
                 sel.objects.push(source);
             }
         }

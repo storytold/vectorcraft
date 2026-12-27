@@ -1377,15 +1377,14 @@ fn hit_frame_edge(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, Vec<A
     })
 }
 
-/// The most selected anchors whose direction handles show and drag ([`marked_anchors`]). The
-/// canvas's marks of the selected paths have the same limit.
+/// The most anchors whose direction handles show and drag ([`handles_shown`]). The canvas's marks
+/// of the selected paths have the same limit ([`marked_anchors`]).
 pub const MAX_MARKED_ANCHORS: usize = 20_000;
 
-/// The anchors of the selected paths, and of selected type's paths, whose direction handles can
-/// show, as (object, subpath, anchor, the anchor as drawn): the direct-selected anchors of a path,
-/// every anchor of a path selected as a whole. An anchor of a path with selected segments keeps
-/// only its handles on those. None when there are more than [`MAX_MARKED_ANCHORS`]. The canvas
-/// marks these on a selection with too many points to mark whole.
+/// The selected anchors of the selected paths, and of selected type's paths, as (object, subpath,
+/// anchor, the anchor as drawn): the direct-selected anchors of a path, every anchor of a path
+/// selected as a whole. None when there are more than [`MAX_MARKED_ANCHORS`]. The canvas marks
+/// these on a selection with too many points to mark whole, and the anchors of [`handles_shown`].
 pub fn marked_anchors(doc: &Document, selection: &Selection) -> Vec<(NodeId, usize, usize, Anchor)> {
     let mut v = vec![];
     for &id in &selection.objects {
@@ -1396,19 +1395,7 @@ pub fn marked_anchors(doc: &Document, selection: &Selection) -> Vec<(NodeId, usi
         let named = shown.into_iter().flatten().filter_map(|&(si, ai)| Some((si, ai, pd.subpaths.get(si)?.anchors.get(ai)?)));
         let picked = every.chain(named);
         // One past the limit is enough to know that there are too many.
-        v.extend(picked.take(MAX_MARKED_ANCHORS + 1 - v.len()).map(|(si, ai, a)| {
-            let mut a = *a;
-            if let Some(sp) = pd.subpaths.get(si) {
-                let (inside, outside) = selection.handle_sides(id, si, ai, sp);
-                if !inside {
-                    a.h_in = a.p;
-                }
-                if !outside {
-                    a.h_out = a.p;
-                }
-            }
-            (id, si, ai, a)
-        }));
+        v.extend(picked.take(MAX_MARKED_ANCHORS + 1 - v.len()).map(|(si, ai, a)| (id, si, ai, *a)));
         if v.len() > MAX_MARKED_ANCHORS {
             return vec![];
         }
@@ -1417,14 +1404,156 @@ pub fn marked_anchors(doc: &Document, selection: &Selection) -> Vec<(NodeId, usi
 }
 
 /// The anchors whose direction handles show, and drag, with the tools that edit anchors
-/// ([`crate::catalog::edits_anchors`]): the [`marked_anchors`]. Selection & Anchor Display → Show
-/// handles when multiple anchors are selected off, none while more than one anchor is selected.
+/// ([`crate::catalog::edits_anchors`]), a handle that does not show drawn back into its anchor. A
+/// selected segment shows the two handles that shape it. A direct-selected anchor shows its own and
+/// the facing ones of the anchors next to it, and a path selected as a whole shows all of them.
+/// Selection & Anchor Display → Show handles when multiple anchors are selected off, only the
+/// segments' show while several points are selected ([`several_points_selected`]).
 fn handle_anchors(cx: &ToolContext) -> Vec<(NodeId, usize, usize, Anchor)> {
-    let mut v = marked_anchors(cx.doc, cx.selection);
-    if !cx.handles_multiple && v.len() > 1 {
-        v.clear();
+    handles_shown(cx.doc, cx.selection, cx.handles_multiple || !several_points_selected(cx.doc, cx.selection))
+}
+
+/// The anchors of [`handle_anchors`], as (object, subpath, anchor, the anchor as drawn); `of_anchors`
+/// is whether selected anchors show their handles, and not only selected segments. None when there
+/// are more than [`MAX_MARKED_ANCHORS`].
+pub fn handles_shown(doc: &Document, selection: &Selection, of_anchors: bool) -> Vec<(NodeId, usize, usize, Anchor)> {
+    let mut v = vec![];
+    for &id in &selection.objects {
+        if !of_anchors && !selection.segments.contains_key(&id) {
+            continue;
+        }
+        let Some(pd) = drawn::drawn_part(doc, id, handle_path) else { continue };
+        // The anchors near what is picked are looked up, so that a few of a long path do not take a pass over all of it.
+        let near = near_picked(selection, id, &pd);
+        let every = near.is_none().then(|| pd.anchors()).into_iter().flatten();
+        let named = near.iter().flatten().filter_map(|&(si, ai)| Some((si, ai, pd.subpaths.get(si)?.anchors.get(ai)?)));
+        for (si, ai, a) in every.chain(named) {
+            let Some(sp) = pd.subpaths.get(si) else { continue };
+            let (inside, outside) = shown_sides(selection, id, si, ai, sp, of_anchors);
+            if !inside && !outside {
+                continue;
+            }
+            let mut a = *a;
+            if !inside {
+                a.h_in = a.p;
+            }
+            if !outside {
+                a.h_out = a.p;
+            }
+            v.push((id, si, ai, a));
+            if v.len() > MAX_MARKED_ANCHORS {
+                return vec![];
+            }
+        }
     }
     v
+}
+
+/// The anchors of `pd`, the path of selected object `id`, that can show a handle ([`shown_sides`]): the ends of its
+/// selected segments, or its direct-selected anchors and the ones next to them. `None` for a path selected as a whole.
+fn near_picked(selection: &Selection, id: NodeId, pd: &PathData) -> Option<BTreeSet<AnchorRef>> {
+    let segments = selection.segments.get(&id);
+    if segments.is_none() && selection.partial(id).is_none() {
+        return None;
+    }
+    let count = |si: usize| pd.subpaths.get(si).map_or(0, |sp| sp.anchors.len());
+    let mut near = BTreeSet::new();
+    let mut add = |si: usize, ai: usize, before: bool| {
+        let n = count(si);
+        if ai < n {
+            near.extend([(si, ai), (si, (ai + 1) % n)]);
+            if before {
+                near.insert((si, (ai + n - 1) % n));
+            }
+        }
+    };
+    match segments {
+        Some(segments) => segments.iter().for_each(|&(si, seg)| add(si, seg, false)),
+        None => selection.partial(id).into_iter().flatten().for_each(|&(si, ai)| add(si, ai, true)),
+    }
+    Some(near)
+}
+
+/// Which direction handles (in, out) of anchor `ai` of `sp`, subpath `si` of selected object `id`,
+/// show, by the rule of [`handle_anchors`]; `of_anchors` is whether selected anchors show theirs.
+fn shown_sides(selection: &Selection, id: NodeId, si: usize, ai: usize, sp: &craft_geom::SubPath, of_anchors: bool) -> (bool, bool) {
+    if selection.segments.contains_key(&id) {
+        return selection.handle_sides(id, si, ai, sp);
+    }
+    if !of_anchors {
+        return (false, false);
+    }
+    selection.partial(id).map_or((true, true), |picked| sides_beside(picked, si, ai, sp))
+}
+
+/// Which direction handles (in, out) of anchor `ai` of `sp`, subpath `si`, show for the `picked`
+/// anchors: both of a picked one, and the one that faces a picked anchor next to it.
+fn sides_beside(picked: &BTreeSet<AnchorRef>, si: usize, ai: usize, sp: &craft_geom::SubPath) -> (bool, bool) {
+    if picked.contains(&(si, ai)) {
+        return (true, true);
+    }
+    let n = sp.anchors.len();
+    let before = sp.has_segment(ai, false) && picked.contains(&(si, (ai + n - 1) % n));
+    let after = sp.has_segment(ai, true) && picked.contains(&(si, (ai + 1) % n));
+    (before, after)
+}
+
+/// Whether more than one point is selected on the paths whose direction handles show, type on a
+/// path's included: a selected segment, two direct-selected anchors, or a path of several anchors
+/// selected as a whole. Type on a path selected on its own counts as one point, as a press on one
+/// of its anchors selects all of them. The canvas and the tools read it for Selection & Anchor
+/// Display → Show handles when multiple anchors are selected. Direction Handles makes selected
+/// anchors show their handles unless there is a segment selection.
+pub fn several_points_selected(doc: &vectorcraft_doc::Document, selection: &Selection) -> bool {
+    if selection.segments.values().any(|segments| !segments.is_empty()) {
+        return true;
+    }
+    if selection.direction_handles {
+        return false;
+    }
+    if let [id] = selection.objects[..]
+        && doc.node(id).is_some_and(is_path_type)
+    {
+        return false;
+    }
+    let mut points = 0;
+    selection.objects.iter().any(|&id| {
+        let path = match doc.node(id).map(|n| (n, &n.kind)) {
+            Some((_, NodeKind::Path { path, .. })) => path,
+            Some((n, NodeKind::Text(t))) if is_path_type(n) => match &t.kind {
+                vectorcraft_doc::TextKind::OnPath { path, .. } => path,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let exists = |&&(si, ai): &&AnchorRef| path.subpaths.get(si).is_some_and(|sp| ai < sp.anchors.len());
+        points += match selection.partial(id) {
+            Some(picked) => picked.iter().filter(exists).take(2).count(),
+            None => path.anchors().take(2).count(),
+        };
+        points > 1
+    })
+}
+
+/// Draw the direction handles of the anchor being shaped, on a path or type on a path, that do not
+/// show for the selection ([`handle_anchors`]): while several points are selected, or when the path
+/// is not selected itself, as inside a selected compound path. Blend spines have their own overlays.
+pub(crate) fn show_shaped_handles(out: &mut Vec<Overlay>, cx: &ToolContext, id: NodeId, si: usize, ai: usize) {
+    let Some(pd) = drawn::drawn_part(cx.doc, id, handle_path) else { return };
+    let Some(sp) = pd.subpaths.get(si) else { return };
+    let Some(a) = sp.anchors.get(ai) else { return };
+    let (show_in, show_out) = if cx.selection.contains(id) {
+        shown_sides(cx.selection, id, si, ai, sp, cx.handles_multiple || !several_points_selected(cx.doc, cx.selection))
+    } else {
+        (false, false)
+    };
+    let color = cx.doc.layer_color(id);
+    for (h, shown) in [(a.h_in, show_in), (a.h_out, show_out)] {
+        if !shown && h.distance(a.p) > 1e-6 {
+            out.push(Overlay::Line { a: a.p, b: h, color, dashed: false });
+            out.push(Overlay::Handle { p: h, color });
+        }
+    }
 }
 
 /// The path whose direction handles Direct Selection shows and drags on `n` once it is selected:
@@ -1516,12 +1645,15 @@ pub(crate) fn hit_handle_over(cx: &ToolContext, p: Point, tol: f64, owners: impl
 }
 
 /// The anchors of paths that the canvas marks when the selection has too many points for it to mark
-/// them all ([`marked_anchors`], as (path, subpath, anchor)). None when it marks every anchor.
+/// them all ([`marked_anchors`] and [`handle_anchors`], as (path, subpath, anchor)). None when it
+/// marks every anchor.
 fn shown_path_anchors(cx: &ToolContext) -> Option<HashSet<(NodeId, usize, usize)>> {
     let hides = marks::ViewHides { templates: cx.hide_templates, guides: !cx.guides_visible };
     let selected = cx.selection.objects.iter().filter_map(|&id| cx.doc.node(id));
-    marks::over_limit(selected, |_| 0, hides, MAX_MARKED_ANCHORS)
-        .then(|| marked_anchors(cx.doc, cx.selection).into_iter().map(|(id, si, ai, _)| (id, si, ai)).collect())
+    marks::over_limit(selected, |_| 0, hides, MAX_MARKED_ANCHORS).then(|| {
+        let marked = marked_anchors(cx.doc, cx.selection).into_iter().chain(handle_anchors(cx));
+        marked.map(|(id, si, ai, _)| (id, si, ai)).collect()
+    })
 }
 
 /// Whether an anchor of one of `owners` that is selected (a member of a selected group included),

@@ -74,16 +74,21 @@ fn shared_points_picked_together_keep_their_handles() {
     let path = d.node(arch).unwrap().path_data().unwrap().clone();
     d.insert(Some(layer), 2, vectorcraft_doc::Node::path(twin, path, vectorcraft_doc::Appearance::default_art())).unwrap();
     let p = paint();
-    let handles = |t: DirectSelectionTool, twin_anchor: usize| {
+    let handle_paths = |t: DirectSelectionTool, twin_anchor: usize| -> BTreeSet<NodeId> {
         let mut sel = Selection::default();
         for (id, i) in [(arch, 1), (twin, twin_anchor)] {
             sel.add(id);
             sel.anchors.insert(id, [(0, i)].into());
         }
-        handle_anchors(&t.context(&ToolContext { handles_multiple: false, ..cx(&d, &sel, &p) })).len()
+        handle_anchors(&t.context(&ToolContext { handles_multiple: false, ..cx(&d, &sel, &p) }))
+            .into_iter()
+            .filter_map(|(id, _, _, anchor)| (anchor.has_in() || anchor.has_out()).then_some(id))
+            .collect()
     };
     let (shared, direct) = (DirectSelectionTool::shared_points, DirectSelectionTool::new(false));
-    assert_eq!((handles(shared(), 1), handles(direct, 1), handles(shared(), 0)), (2, 0, 0));
+    assert_eq!(handle_paths(shared(), 1), BTreeSet::from([arch, twin]));
+    assert_eq!(handle_paths(direct, 1), BTreeSet::new());
+    assert_eq!(handle_paths(shared(), 0), BTreeSet::new());
 }
 
 /// Shared Points shows its own cursors for path points and edges, moves, and copies.
@@ -4291,7 +4296,7 @@ fn dragging_a_curved_segment_reshapes_it_and_a_straight_one_moves_its_anchors() 
 
 /// #494: the handles shown are the handles dragged. A path selected as a whole (the one the
 /// Pen just drew) shows all its handles, and they drag; the direct-selected anchors' handles
-/// only otherwise; none with Show handles when multiple anchors are selected off and several
+/// and the ones facing them only otherwise; none with Show handles when multiple anchors are selected off and several
 /// anchors selected. A handle shorter than the tolerance leaves its anchor to be picked, and
 /// the tolerance is the preference's, in screen pixels at any zoom.
 #[test]
@@ -4310,9 +4315,9 @@ fn the_handles_shown_are_the_handles_dragged() {
     t.pointer(&c, &PointerEvent::new(PointerKind::Down, 101.0, 251.0));
     let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 120.0, 240.0));
     assert!(matches!(&a[..], [Action::Preview(c, v)] if c == "path.setHandle" && v["anchor"] == 0 && v["which"] == "out"), "{a:?}");
-    // Only the second anchor direct-selected: the first one's handle is hidden.
+    // Only the second anchor direct-selected: its own handle drags, and so does the first one's, which faces it.
     let second = anchors_of(arch, &[(0, 1)]);
-    assert!(!handle(&cx(&d, &second, &p), 101.0, 251.0));
+    assert!(handle(&cx(&d, &second, &p), 101.0, 251.0));
     assert!(handle(&cx(&d, &second, &p), 201.0, 251.0));
     // Show handles when multiple anchors are selected off: the whole path's are hidden.
     assert!(!handle(&ToolContext { handles_multiple: false, ..cx(&d, &whole, &p) }, 101.0, 251.0));
@@ -4408,10 +4413,83 @@ fn smart_guides_label_the_visible_direction_handle_tip() {
     t.hover_ended(&c);
     assert!(!label(&t, &c));
 
-    let second = anchors_of(arch, &[(0, 1)]);
-    let c = ToolContext { smart_guides: true, anchor_path_labels: true, ..cx(&d, &second, &paint) };
+    let c = ToolContext { smart_guides: true, anchor_path_labels: true, handles_multiple: false, ..cx(&d, &whole, &paint) };
     t.pointer(&c, &PointerEvent::new(PointerKind::Move, 101.0, 251.0));
     assert!(!label(&t, &c), "the first anchor's handle is hidden");
+}
+
+/// The direction handles a press takes for each kind of selection, with Show handles when multiple
+/// anchors are selected on and off. A selected segment keeps its own two in both states, and only
+/// one selected anchor on its own, with the handles that face it, does.
+#[test]
+fn selected_segments_keep_their_handles_with_several_points_selected() {
+    let mut d = vectorcraft_doc::Document::new(600.0, 600.0);
+    let layer = d.layers[0].id;
+    // A row of four anchors `y` pt down, their handle ends 50 pt above them.
+    let mut row = |y: f64| {
+        let anchors = [100.0, 200.0, 300.0, 400.0].map(|x| {
+            let mut a = Anchor::corner(Point::new(x, y));
+            (a.h_in, a.h_out) = (Point::new(x - 15.0, y - 50.0), Point::new(x + 15.0, y - 50.0));
+            a
+        });
+        let id = d.alloc_id();
+        let path = PathData::single(craft_geom::SubPath::new(anchors.to_vec(), false));
+        d.insert(Some(layer), 0, Node::path(id, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+        id
+    };
+    let (id, other) = (row(200.0), row(400.0));
+    let p = paint();
+    // The (path, anchor, is out) of every handle whose end takes a press.
+    let taken = |s: &Selection, handles_multiple: bool| -> Vec<(NodeId, usize, bool)> {
+        let c = ToolContext { handles_multiple, ..cx(&d, s, &p) };
+        let mut taken = vec![];
+        for path in [id, other] {
+            for (si, ai, a) in d.node(path).unwrap().path_data().unwrap().anchors() {
+                for (out, end) in [(false, a.h_in), (true, a.h_out)] {
+                    if hit_handle(&c, end, c.point_tol()) == Some((path, si, ai, out)) {
+                        taken.push((path, ai, out));
+                    }
+                }
+            }
+        }
+        taken
+    };
+    let segments = |picked: &[usize]| {
+        let ends: Vec<AnchorRef> = picked.iter().flat_map(|s| [(0, *s), (0, s + 1)]).collect();
+        let mut s = anchors_of(id, &ends);
+        s.segments.insert(id, picked.iter().map(|s| (0, *s)).collect());
+        s
+    };
+    for multiple in [true, false] {
+        assert_eq!(taken(&segments(&[1]), multiple), [(id, 1, true), (id, 2, false)], "one segment, {multiple}");
+        let two = [(id, 0, true), (id, 1, false), (id, 2, true), (id, 3, false)];
+        assert_eq!(taken(&segments(&[0, 2]), multiple), two, "two segments, {multiple}");
+        let one = [(id, 0, true), (id, 1, false), (id, 1, true), (id, 2, false)];
+        assert_eq!(taken(&anchors_of(id, &[(0, 1)]), multiple), one, "one anchor and the handles facing it, {multiple}");
+    }
+    let mut mixed = segments(&[1]);
+    mixed.add(other);
+    mixed.anchors.insert(other, [(0, 0)].into());
+    let of_segment = [(id, 1, true), (id, 2, false)];
+    assert_eq!(taken(&mixed, false), of_segment, "the anchor beside the segment hides its own");
+    assert_eq!(taken(&mixed, true).len(), 5, "and shows its two and the one facing it with the setting on");
+    assert!(taken(&anchors_of(id, &[(0, 1), (0, 2)]), false).is_empty(), "two anchors");
+    let mut whole = Selection::default();
+    whole.set([id]);
+    assert!(taken(&whole, false).is_empty(), "the whole path");
+}
+
+/// The handles that face a selected anchor across the seam of a closed path take a press, and those
+/// past the ends of an open one, which face nothing, do not.
+#[test]
+fn handles_face_a_selected_anchor_across_a_closed_paths_seam() {
+    let corners = [(100.0, 100.0), (200.0, 100.0), (200.0, 200.0), (100.0, 200.0)].map(|(x, y)| Point::new(x, y));
+    let sides = |closed: bool| {
+        let sp = craft_geom::SubPath::polyline(&corners, closed);
+        [0, 1, 2, 3].map(|ai| sides_beside(&[(0, 0)].into(), 0, ai, &sp))
+    };
+    assert_eq!(sides(true), [(true, true), (true, false), (false, false), (false, true)]);
+    assert_eq!(sides(false), [(true, true), (true, false), (false, false), (false, false)]);
 }
 
 /// #494: a handle 2 pt long, inside the tolerance round its anchor, doesn't hide the anchor.
@@ -6098,7 +6176,8 @@ fn a_press_on_a_clipping_path_in_a_dynamic_instance_picks_it() {
 
 /// #3565: selected type on a path shows its path's direction handles, as a path selected whole
 /// shows its own, and a press on one drags it with `text.setPathHandle` (Shift: 45° steps round
-/// its anchor; Alt: that side only); none with Show handles when multiple anchors are selected off.
+/// its anchor; Alt: that side only). With Show handles when multiple anchors are selected off they
+/// show while the type is selected on its own, as its anchors can't be picked one by one.
 #[test]
 fn type_on_a_path_shows_and_drags_its_paths_handles() {
     let (mut d, text) = doc_with_path_type();
@@ -6128,7 +6207,14 @@ fn type_on_a_path_shows_and_drags_its_paths_handles() {
     let Some(Action::Preview(n, v)) = a.first() else { panic!("{a:?}") };
     assert_eq!((n.as_str(), &v["anchor"], &v["which"]), ("text.setPathHandle", &json!(1), &json!("in")));
     assert!((v["x"].as_f64().unwrap() - 400.0).abs() < 1e-9, "Shift keeps it straight above its anchor: {v}");
-    assert!(handles(&ToolContext { handles_multiple: false, ..cx(&d, &s, &p) }).is_empty());
+    assert_eq!(handles(&ToolContext { handles_multiple: false, ..cx(&d, &s, &p) }).len(), 2, "on its own");
+    let layer = d.layers[0].id;
+    let line = d.alloc_id();
+    let path = PathData::single(craft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(50.0, 0.0)], false));
+    d.insert(Some(layer), 0, vectorcraft_doc::Node::path(line, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    s.add(line);
+    assert!(handles(&ToolContext { handles_multiple: false, ..cx(&d, &s, &p) }).is_empty(), "beside a path");
+    assert_eq!(handles(&cx(&d, &s, &p)).len(), 2, "beside a path with the setting on");
 }
 
 /// An Alt-marquee across clipped art where the clipping path's own shape, but not the region a

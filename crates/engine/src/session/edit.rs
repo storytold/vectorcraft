@@ -1263,7 +1263,12 @@ impl Session {
         let before = st.selection.objects.clone();
         let new_art = st.selection.new_art.clone();
         let record = if st.selection_record().is_some() { st.selection_record.take() } else { None };
+        let marked = st.selection.direction_handles.then(|| st.selection.clone());
         f(&st.doc, &mut st.selection);
+        // Selecting what is selected already keeps the handles that Direction Handles shows.
+        if let Some(marked) = &marked {
+            st.selection.keep_direction_handles(marked);
+        }
         if follow_layer {
             st.selection.pen_endpoint.0 = None;
         }
@@ -3157,6 +3162,7 @@ fn shown_base_selection(selection: &mut Selection, shown: &Document, base: &Docu
         })
         .collect();
     for id in recut {
+        selection.direction_handles = false;
         selection.objects.retain(|o| *o != id);
         selection.anchors.remove(&id);
         selection.segments.remove(&id);
@@ -3334,7 +3340,11 @@ fn object_steps(selection: &Selection, doc: &Document) -> Vec<(String, Value)> {
             })
             .collect();
         if !anchors.is_empty() {
-            steps.push(("select.anchorsMany".into(), json!({ "items": anchors, "mode": "replace" })));
+            let mut params = json!({ "items": anchors, "mode": "replace" });
+            if selection.direction_handles {
+                params["directionHandles"] = json!(true);
+            }
+            steps.push(("select.anchorsMany".into(), params));
         }
     }
     if selects_objects {

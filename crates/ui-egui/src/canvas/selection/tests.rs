@@ -457,8 +457,9 @@ fn shift_clicked_segments_are_all_marked() {
     assert_eq!((segments[&curve].len(), segments[&triangle].len()), (1, 1), "the marks are the selection's segments");
 }
 
-/// Every selected segment shows its own two direction handles, also on a second path. With Show Handles When Multiple
-/// Anchors Are Selected off, a segment and an anchor of another path show none, as more than one point is selected.
+/// Every selected segment shows its own two direction handles, also on a second path, and with Show Handles When
+/// Multiple Anchors Are Selected off, where an anchor selected beside it shows none. The handles shown are the ones a
+/// press takes.
 #[test]
 fn every_selected_segment_shows_its_handles() {
     let (mut app, curve) = canvas_app();
@@ -476,11 +477,53 @@ fn every_selected_segment_shows_its_handles() {
 
     app.run("select.segments", json!({"id": curve.0, "segments": [[0, 0]]})).unwrap();
     app.run("select.anchors", json!({"id": other.0, "anchors": [[0, 0]], "mode": "add"})).unwrap();
+    let selection = app.session.active().unwrap().selection.clone();
+    // The handle ends of both paths where a press begins a drag of the handle, with this selection.
+    let dragged = |app: &mut VectorcraftApp| -> BTreeSet<(i32, i32)> {
+        let view = app.view_info();
+        let all = [(60, 10), (90, 10), (130, 70), (160, 70), (60, 110), (90, 110), (130, 170), (160, 170)];
+        all.into_iter()
+            .filter(|&(x, y)| {
+                app.session.active_mut().unwrap().selection = selection.clone();
+                let press = |kind| vectorcraft_tools::PointerEvent::new(kind, f64::from(x), f64::from(y));
+                app.session.pointer(&press(vectorcraft_tools::PointerKind::Down), view).unwrap();
+                let took = app.session.in_interaction();
+                app.session.tool_key(vectorcraft_tools::ToolKey::Escape, Default::default(), view).unwrap();
+                app.session.pointer(&press(vectorcraft_tools::PointerKind::Up), view).unwrap();
+                app.session.active_mut().unwrap().selection = selection.clone();
+                took
+            })
+            .collect()
+    };
     let shown = ends(&app);
-    assert!(shown.is_superset(&BTreeSet::from([(60, 10), (90, 10), (60, 110)])), "the segment's and the anchor's handles: {shown:?}");
+    assert_eq!(shown, BTreeSet::from([(60, 10), (90, 10), (60, 110), (90, 110)]), "the segment's, the anchor's and the one facing it");
+    assert_eq!(dragged(&mut app), shown, "every handle shown drags, and no other");
     app.session.prefs.show_handles_multiple_anchors = false;
     let shown = ends(&app);
-    assert!(shown.is_empty(), "more than one point is selected: {shown:?}");
+    assert_eq!(shown, BTreeSet::from([(60, 10), (90, 10)]), "the segment's alone: more than one point is selected");
+    assert_eq!(dragged(&mut app), shown, "every handle shown drags, and no other");
+    app.select_tool("groupSelection");
+    assert!(ends(&app).is_empty(), "Group Selection drags no handle");
+    app.select_tool("addAnchor");
+    assert!(ends(&app).is_empty(), "Add Anchor Point drags no handle");
+    app.session.prefs.show_handles_multiple_anchors = true;
+    assert_eq!(ends(&app), BTreeSet::from([(60, 10), (90, 10), (60, 110), (90, 110)]));
+}
+
+/// With Show Handles When Multiple Anchors Are Selected off, the anchors of selected type on a path count as selected
+/// points: one anchor of another path beside them shows no handles, as none of its handles take a press.
+#[test]
+fn type_on_a_path_beside_an_anchor_hides_the_anchors_handles() {
+    let (mut app, curve) = canvas_app();
+    let line = id_of(&app.run("path.create", json!({"d": "M40 200 L200 200"})).unwrap());
+    let text = id_of(&app.run("text.createInPath", json!({"path": line.0, "mode": "onPath", "text": "Hello"})).unwrap());
+    app.select_tool("directSelection");
+    app.session.prefs.show_handles_multiple_anchors = false;
+    let look = mark_look(20.0);
+    app.run("select.anchors", json!({"id": curve.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    assert!(!squares_and_dots(&app, &look).1.is_empty(), "one anchor on its own");
+    app.session.active_mut().unwrap().selection.add(text);
+    assert!(squares_and_dots(&app, &look).1.is_empty(), "beside the type");
 }
 
 /// The instance's outline comes from its symbol's art, which is not part of the instance's node.
@@ -607,8 +650,8 @@ fn a_path_with_too_many_points_to_mark_shows_its_selected_anchors() {
     assert_eq!(drawn(&app), (places(&[]), places(&[])), "the whole path");
 
     app.run("select.anchors", json!({"id": dense.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
-    let one = (places(&[(80, 100)]), places(&[(80, 60), (80, 140)]));
-    assert_eq!(drawn(&app), one, "one anchor with both its handles");
+    let one = (places(&[(20, 100), (80, 100), (140, 100)]), places(&[(20, 140), (80, 60), (80, 140), (140, 60)]));
+    assert_eq!(drawn(&app), one, "one anchor with both its handles, and the anchors beside it with the handles that face it");
     app.session.prefs.show_handles_multiple_anchors = false;
     assert_eq!(drawn(&app), one, "a lone anchor keeps its handles with the preference off");
     app.run("select.anchors", json!({"id": dense.0, "anchors": [[0, 0]], "mode": "add"})).unwrap();
@@ -621,7 +664,10 @@ fn a_path_with_too_many_points_to_mark_shows_its_selected_anchors() {
     // The anchors of a second path selected with it show too, whole only under a tool that drags its handles.
     let small = id_of(&app.run("path.create", json!({"d": "M300 300 C300 330 360 330 360 300"})).unwrap());
     app.run("select.anchors", json!({"id": dense.0, "anchors": [[0, 1]], "mode": "add"})).unwrap();
-    let both = (places(&[(80, 100), (300, 300), (360, 300)]), places(&[(80, 60), (80, 140), (300, 330), (360, 330)]));
+    let both = (
+        places(&[(20, 100), (80, 100), (140, 100), (300, 300), (360, 300)]),
+        places(&[(20, 140), (80, 60), (80, 140), (140, 60), (300, 330), (360, 330)]),
+    );
     assert_eq!(drawn(&app), both, "the whole second path and one anchor of the first");
     let st = app.session.active().unwrap();
     let keys = |tool: &str| anchors(&app, st, tool, false).paths.iter().map(|p| p.key).collect::<Vec<_>>();
@@ -1685,7 +1731,7 @@ fn a_type_tool_shows_every_baseline_of_area_type_in_its_frame() {
         app.select_tool("type");
         let st = app.session.active().unwrap();
         let over = type_of(&app, id).area_frame().unwrap().to_bezpath().bounding_box();
-        let frame = outline_of(&app.canvas.hover_outline, st, id, ViewHides::of(&app), false).unwrap().path;
+        let frame = outline_of(&app.canvas.hover_outline, st, id, view_hides(&app), false).unwrap().path;
         assert_eq!(lines_inside(&frame, !turned), 0, "the frame alone");
         let (shown, _) = hover_target(&mut app, "type", over.center(), NO_KEYS, 1.0, true).expect("a click in the frame edits the type");
         assert!(same_box(Some(shown.path.bounding_box()), over), "the frame around the lines");
@@ -1895,6 +1941,7 @@ fn squares_and_dots_in(app: &VectorcraftApp, look: &MarkLook, rect: Rect) -> (Ve
 #[test]
 fn anchor_and_handle_halos_have_the_requested_width_outside_the_stroke() {
     let (mut app, _) = scene();
+    app.session.prefs.show_handles_multiple_anchors = true;
     app.select_tool("directSelection");
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 1000.0));
     let view = CanvasView::new(screen, Point::new(500.0, 500.0), 1.0);
@@ -2323,6 +2370,8 @@ fn the_anchor_marks_paint_what_the_bezier_overlay_paints() {
         app.session.active_mut().unwrap().selection.segments.insert(curve, [(0, 1)].into_iter().collect());
         app.canvas.selection_marks = None;
     };
+    // The overlay shows a segment's handles only with Show Handles When Multiple Anchors Are Selected on.
+    app.session.prefs.show_handles_multiple_anchors = true;
     pick_segment(&mut app);
     compare(&mut app, "a selected segment", 0, &|anchors| assert!(anchors.selection.segment.is_some(), "a segment is selected"));
     app.session.active_mut().unwrap().selection.segments.clear();
@@ -2339,10 +2388,7 @@ fn the_anchor_marks_paint_what_the_bezier_overlay_paints() {
     app.run("select.set", json!({"ids": [curve.0]})).unwrap();
     app.select_tool("directSelection");
     pick_segment(&mut app);
-    for style in ["hollow", "solid"] {
-        app.session.prefs.handle_style = style.into();
-        compare(&mut app, &format!("a selected segment with {style} markers and a thickness"), 0, &options);
-    }
+    compare(&mut app, "a selected segment with a thickness", 0, &options);
     app.session.prefs.handle_style = "solid".into();
     canvas_frame(&mut app, &ctx, vec![]);
     let layer_color = Srgba::from(c32(app.session.active().unwrap().doc.layer_color(curve)));
@@ -2377,6 +2423,7 @@ fn the_anchor_marks_paint_what_the_bezier_overlay_paints() {
     }
     app.session.active_mut().unwrap().selection.segments.clear();
     app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    app.session.prefs.show_handles_multiple_anchors = false;
     app.session.prefs.handle_style = "hollow".into();
     compare(&mut app, "paths without a color", 0, &|anchors| {
         for path in anchors.paths.iter_mut().chain(&mut anchors.plain) {

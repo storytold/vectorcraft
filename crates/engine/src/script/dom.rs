@@ -917,7 +917,15 @@ fn restore_selection(h: &Host, doc: &Document, before: &crate::doc::Selection) -
                 json!({"id": i.0, "anchors": anchors})
             })
             .collect();
-        command(h, "select.anchorsMany", &json!({"items": items, "mode": "set"}))?;
+        let mut picks = json!({"items": items, "mode": "set"});
+        // The handles that Direction Handles showed stay in view while the same anchors are selected.
+        let same_picks = kept == before.objects
+            && before.segments.is_empty()
+            && kept.iter().all(|i| before.anchors.get(i).is_some_and(|a| a.iter().all(|(p, k)| anchor_left(i, *p, *k))));
+        if before.direction_handles && same_picks {
+            picks["directionHandles"] = json!(true);
+        }
+        command(h, "select.anchorsMany", &picks)?;
     }
     for (i, segments) in before.segments.iter().filter(|(i, _)| keep(i)) {
         let segments: Vec<[usize; 2]> = segments.iter().filter(|(p, k)| segment_left(i, *p, *k)).map(|(p, k)| [*p, *k]).collect();

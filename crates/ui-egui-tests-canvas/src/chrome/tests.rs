@@ -1123,7 +1123,7 @@ fn direct_selection_bar() -> (Shown, serde_json::Value) {
 fn the_point_options_menu_sets_each_preference() {
     let (mut bar, _) = direct_selection_bar();
     let rows = [
-        ("Show Handles When Multiple Anchors Are Selected", "showHandlesMultipleAnchors", false),
+        ("Show Handles When Multiple Anchors Are Selected", "showHandlesMultipleAnchors", true),
         ("Delete Removes Anchor Points and Keeps Paths Joined", "deleteKeepsPathsJoined", true),
         ("Double-Click Adds Anchor Points", "doubleClickAddsAnchorPoints", true),
         ("Keep Handle Angles When Reshaping Segments", "reshapeKeepsHandleAngles", true),
@@ -1149,10 +1149,10 @@ fn the_point_options_menu_sets_each_preference() {
 #[test]
 fn the_point_options_menu_follows_the_preferences() {
     let (mut bar, _) = direct_selection_bar();
-    bar.app().run("prefs.set", json!({"values": {"showHandlesMultipleAnchors": false, "reshapeKeepsHandleAngles": true}})).unwrap();
+    bar.app().run("prefs.set", json!({"values": {"showHandlesMultipleAnchors": true, "reshapeKeepsHandleAngles": true}})).unwrap();
     bar.settle().click("Point Options").settle();
     for (label, on) in [
-        ("Show Handles When Multiple Anchors Are Selected", false),
+        ("Show Handles When Multiple Anchors Are Selected", true),
         ("Double-Click Adds Anchor Points", false),
         ("Keep Handle Angles When Reshaping Segments", true),
     ] {
