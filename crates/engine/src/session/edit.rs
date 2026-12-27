@@ -1699,6 +1699,7 @@ impl Session {
         // which characters a field's byte offsets name. An invalid target ends the interaction.
         let ends = renumbered(&it.selection, &self.tool.dragged_paths(), &it.doc, &st.doc)
             || mesh_drag_renumbered(self.tool.dragged_meshes(), &it, &st.doc)
+            || spine_drag_renumbered(self.tool.dragged_spine(), &it, &st.doc)
             || field_changed;
         let kept_art = shown.as_ref().is_none_or(|(shown_doc, _)| Arc::ptr_eq(shown_doc, &it.doc));
         let text_place = text_place.filter(|&(frame, anchor, caret)| {
@@ -3289,6 +3290,25 @@ fn mesh_drag_renumbered(mut dragged: Vec<NodeId>, it: &Interaction, doc: &Docume
     dragged.into_iter().any(|id| {
         let layout = |d: &Document| d.node(id).and_then(vectorcraft_tools::meshedit::EditPoints::of).map(|points| points.layout());
         layout(&it.doc) != layout(doc)
+    })
+}
+
+/// Whether the points of the blend's spine that a tool's drag `it` names by number have other numbers in `doc` than
+/// in the document the drag began from, or the blend is gone. The tool gives the blend whose spine it drags
+/// (`dragged`), also when the drag has no preview. After a second press during a drag, the preview can still name
+/// another blend.
+pub(crate) fn spine_drag_renumbered(dragged: Option<NodeId>, it: &Interaction, doc: &Document) -> bool {
+    if !it.tool {
+        return false;
+    }
+    let previewed = it.preview.as_ref().filter(|(cmd, _)| cmd.starts_with("object.blend.spine."));
+    let previewed = previewed.and_then(|(_, params)| params.get("id")?.as_u64()).map(NodeId);
+    dragged.into_iter().chain(previewed).any(|id| {
+        let numbers = |d: &Document| vectorcraft_tools::direct::SpineNumbers::of(d, id);
+        match (numbers(&it.doc), numbers(doc)) {
+            (Some(was), Some(now)) => !was.hold(&now),
+            (was, now) => was.is_some() != now.is_some(),
+        }
     })
 }
 

@@ -427,7 +427,8 @@ pub trait Tool: Send {
         vec![]
     }
     /// Does the tool hold points that it names by number, which a command from outside it can change
-    /// ([`Self::after_command`])? The points of a blend's spine that Direct Selection picked are.
+    /// ([`Self::after_command`])? Direct Selection holds the points it picked on a blend's spine, and the point or
+    /// segment of a spine it pressed or drags.
     fn holds_numbered_points(&self) -> bool {
         false
     }
@@ -439,6 +440,11 @@ pub trait Tool: Send {
     /// The session ends the drag when a command from outside the tool adds or removes their lines.
     fn dragged_meshes(&self) -> Vec<NodeId> {
         vec![]
+    }
+    /// The blend whose spine points or segments the drag under way names by index, once it has begun. The session
+    /// ends the drag when a command from outside the tool numbers them anew.
+    fn dragged_spine(&self) -> Option<NodeId> {
+        None
     }
     /// The paths whose anchors or segments the drag under way names by index though they aren't
     /// selected, once it has begun. The session ends the drag when a command from outside the tool

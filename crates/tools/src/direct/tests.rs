@@ -1711,6 +1711,52 @@ fn spine_points_picked_before_another_edit_added_one_are_let_go() {
     }
 }
 
+/// A panel preview that renumbers a spine hides its pick. Renumbering in the document under the preview clears it.
+#[test]
+fn a_pressed_spine_point_stays_picked_through_a_preview_that_adds_one() {
+    let (before, g) = blend_doc_with_three_spine_points();
+    let mut after = before.clone();
+    let Some(NodeKind::Blend { spec, .. }) = after.node_mut(g).map(|n| &mut n.kind) else { panic!("blend") };
+    spec.spine.as_mut().unwrap().subpaths[0].anchors.insert(1, craft_geom::Anchor::corner(Point::new(130.0, 310.0)));
+    spec.key_anchors = vec![0, 3];
+    let mut s = Selection::default();
+    s.set([g]);
+    let p = paint();
+    let c = cx(&before, &s, &p);
+    let marked = |t: &DirectSelectionTool, c: &ToolContext| t.overlays(c).iter().any(|o| matches!(o, Overlay::Anchor { filled: true, .. }));
+    for (under, picked) in [(&before, Some((g, 1))), (&after, None)] {
+        let mut t = DirectSelectionTool::new(false);
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, 160.0, 310.0));
+        let previewed = ToolContext { interaction_doc: Some(under), ..cx(&after, &s, &p) };
+        assert!(!marked(&t, &previewed), "the preview hides the pick while pressed");
+        assert_eq!(t.pointer(&previewed, &PointerEvent::new(PointerKind::Up, 160.0, 310.0)), vec![]);
+        assert_eq!(t.spine, picked);
+        assert_eq!(marked(&t, &c), picked.is_some(), "the pick shows again if the press kept it");
+    }
+}
+
+/// A drag of a curved spine segment builds the spine again only once the document under its preview has changed.
+#[test]
+fn a_spine_segment_drag_does_not_build_the_spine_for_each_move() {
+    let (d, g, _, _) = blend_doc_with_spread_spine();
+    let mut s = Selection::default();
+    s.set([g]);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let mut t = DirectSelectionTool::new(false);
+    t.pointer(&c, &PointerEvent::new(PointerKind::Down, 160.0, 330.0));
+    t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 160.0, 340.0));
+    assert!(matches!(t.state, State::SpineSegment { began: true, .. }), "{:?}", t.state);
+    let mut built = |revision, y| {
+        let c = ToolContext { interaction_doc: Some(&d), interaction_base: Some((&s, revision)), ..cx(&d, &s, &p) };
+        let before = vectorcraft_doc::blend::spines_built();
+        t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 160.0, y));
+        vectorcraft_doc::blend::spines_built() - before
+    };
+    assert!(built(1, 345.0) > 0, "the numbers are checked in the changed document");
+    assert_eq!(built(1, 350.0), 0);
+}
+
 /// The points picked on a mesh stay picked when a drag that copies it makes no copy, and are let go once the copy
 /// is selected.
 #[test]

@@ -90,7 +90,9 @@ use vectorcraft_doc::hit::{
 };
 use vectorcraft_doc::live::SpineNumbering;
 use vectorcraft_doc::segment_length::segment_length;
-use vectorcraft_doc::{AnchorRef, Dash, LineCap, Node, NodeId, NodeKind, Selection, StrokeAlign, StrokeLayer, WidthProfile, symbol_overrides};
+use vectorcraft_doc::{
+    AnchorRef, Dash, Document, LineCap, Node, NodeId, NodeKind, Selection, StrokeAlign, StrokeLayer, WidthProfile, symbol_overrides,
+};
 
 use crate::bbox::move_delta;
 use crate::corners::{self, CornerDrag};
@@ -396,8 +398,12 @@ pub struct DirectSelectionTool {
     /// marquee picks those inside it); dragging
     /// a picked point moves them all (#5285).
     spine_more: Vec<usize>,
-    /// What the numbers of that spine's points stood for when they were picked ([`DirectSelectionTool::spine_pick`]).
+    /// What the numbers of that spine's points stood for when they were picked, or those of the spine with the
+    /// pressed segment ([`DirectSelectionTool::spine_renumbered`]).
     spine_numbers: Option<SpineNumbers>,
+    /// The document and the revision under its preview at which the pressed spine's numbers last held
+    /// ([`DirectSelectionTool::pressed_spine_renumbered`]).
+    spine_checked: Option<(u64, u64)>,
     spine_pin: Option<SpinePin>,
     spine_pin_committed: bool,
     mesh: MeshEdit,
@@ -570,6 +576,7 @@ impl DirectSelectionTool {
             spine: None,
             spine_more: vec![],
             spine_numbers: None,
+            spine_checked: None,
             spine_pin: None,
             spine_pin_committed: false,
             mesh: MeshEdit::default(),
@@ -875,6 +882,11 @@ impl SpinePin {
         let renumber = |i| vectorcraft_doc::blend::pinned_anchor(i, &self.edit.splits);
         (renumber(focus), more.iter().copied().map(renumber).collect())
     }
+
+    /// How many points the pinned spine has.
+    fn count(&self) -> usize {
+        self.edit.path.subpaths.first().map_or(0, |sp| sp.anchors.len())
+    }
 }
 
 /// The picked points `focus` and `more` after a move that pins the spine: with a segment between two
@@ -977,23 +989,23 @@ fn spine_path(cx: &ToolContext, id: NodeId) -> Option<PathData> {
 }
 
 /// What the numbers of the points of a blend's spine stand for.
-struct SpineNumbers {
+pub struct SpineNumbers {
     /// How many points the spine has.
     count: usize,
     numbering: SpineNumbering,
 }
 
 impl SpineNumbers {
-    /// Those of blend `id`; `None` when it is gone or has no spine.
-    fn of(cx: &ToolContext, id: NodeId) -> Option<Self> {
-        let NodeKind::Blend { children, spec } = &cx.doc.node(id)?.kind else { return None };
+    /// Those of blend `id` in `doc`; `None` when it is gone or has no spine.
+    pub fn of(doc: &Document, id: NodeId) -> Option<Self> {
+        let NodeKind::Blend { children, spec } = &doc.node(id)?.kind else { return None };
         let count = vectorcraft_doc::live::blend_spine(children, spec)?.0.subpaths.first()?.anchors.len();
         Some(Self { count, numbering: spec.spine_numbering })
     }
 
     /// Does each number still stand for the same point on the spine as it is `now`? False also when only some of
     /// them stand for others.
-    fn hold(&self, now: &Self) -> bool {
+    pub fn hold(&self, now: &Self) -> bool {
         self.count == now.count && self.numbering.is(now.numbering)
     }
 }
@@ -2032,6 +2044,9 @@ impl Tool for DirectSelectionTool {
         }
         meshes
     }
+    fn dragged_spine(&self) -> Option<NodeId> {
+        self.pressed_spine().filter(|_| self.drags_spine())
+    }
     fn dragged_paths(&self) -> Vec<NodeId> {
         match &self.state {
             State::MoveAnchors { began: true, .. } | State::MoveObject { began: true, .. } => self.joined.keys().copied().collect(),
@@ -2198,8 +2213,8 @@ impl Tool for DirectSelectionTool {
     fn notify(&mut self, cx: &ToolContext, what: &str) {
         if what == "blendSpinePinned"
             && let Some(pin) = self.spine_pin.take()
-            && let Some(numbers) = SpineNumbers::of(cx, pin.id)
-            && pin.edit.path.subpaths.first().is_some_and(|sp| sp.anchors.len() == numbers.count)
+            && let Some(numbers) = SpineNumbers::of(cx.doc, pin.id)
+            && pin.count() == numbers.count
             && let Some((_, anchor)) = self.spine.as_mut().filter(|(held, _)| *held == pin.id)
         {
             self.spine_pin_committed = true;
@@ -2226,15 +2241,17 @@ impl Tool for DirectSelectionTool {
         }
     }
     fn holds_numbered_points(&self) -> bool {
-        self.spine.is_some()
+        self.numbered_spine().is_some()
     }
     /// A command that numbered the points of the spine with picked points anew, or removed the blend, lets the
-    /// picks go ([`Self::spine_renumbered`]). A press on one of them that has not begun its drag is dropped.
+    /// picks go ([`Self::spine_renumbered`]) and ends the press on that spine. The session ends a drag of it
+    /// ([`Self::dragged_spine`]), and the next event of that drag drops the rest.
     fn after_command(&mut self, cx: &ToolContext) -> Vec<Action> {
         if self.spine_renumbered(cx) {
-            self.pick_spine_points(cx, None, vec![]);
-            if matches!(self.state, State::SpinePoint { began: false, .. }) {
-                self.state = State::Idle;
+            if self.drags_spine() {
+                (self.spine, self.spine_more, self.spine_pin) = (None, vec![], None);
+            } else {
+                self.let_spine_go();
             }
         }
         vec![]
@@ -2281,6 +2298,9 @@ impl Tool for DirectSelectionTool {
         // A press may move the highlighted point: the next hover marks it again.
         self.hover = self.hover.filter(|_| ev.kind == PointerKind::Move);
         self.spine_pin = self.spine_pin.take().filter(|_| ev.kind != PointerKind::Down);
+        if self.pressed_spine_renumbered(cx, ev.kind) {
+            return self.let_spine_go();
+        }
         match (ev.kind, self.state.clone()) {
             (PointerKind::Down, _) if self.group => self.press_group(cx, ev, p, tol),
             (PointerKind::DoubleClick, _) if self.group => release_guide_at(cx, p, ev.mods).into_iter().collect(),
@@ -2360,6 +2380,7 @@ impl Tool for DirectSelectionTool {
                 // straight one moves.
                 match spine_segment_drag(cx, p, ev.mods, held, &more, || hit_test(cx.doc, p, cx.selection_hit_options())) {
                     Some(SpineSegmentDrag::Bend { id, seg, t }) => {
+                        self.spine_numbers = SpineNumbers::of(cx.doc, id);
                         self.state = State::SpineSegment { id, seg, t, start: p, began: false };
                         return vec![];
                     }
@@ -3104,23 +3125,70 @@ impl DirectSelectionTool {
 
     /// Pick the point `focus` (blend, anchor) of a spine, and `more` of its points with it.
     fn pick_spine_points(&mut self, cx: &ToolContext, focus: Option<(NodeId, usize)>, more: Vec<usize>) {
-        self.spine_numbers = focus.and_then(|(id, _)| SpineNumbers::of(cx, id));
+        self.spine_numbers = focus.and_then(|(id, _)| SpineNumbers::of(cx.doc, id));
         (self.spine, self.spine_more) = (focus, more);
     }
 
-    /// The spine point last clicked, while its blend is selected and the spine has the points it had then
-    /// ([`Self::spine_renumbered`]).
-    fn spine_pick(&self, cx: &ToolContext) -> Option<(NodeId, usize)> {
-        self.spine.filter(|(id, _)| cx.selection.contains(*id) && !self.spine_renumbered(cx))
+    /// The blend whose spine the press or drag under way holds by a point, a handle or a segment.
+    fn pressed_spine(&self) -> Option<NodeId> {
+        match self.state {
+            State::SpinePoint { id, .. } | State::SpineSegment { id, .. } | State::SpineHandle { id, .. } => Some(id),
+            _ => None,
+        }
     }
 
-    /// Did an edit from outside the tool add points to the spine with picked points, remove some, reverse the spine,
-    /// put another in its place or remove the blend? The picked numbers can name other points then, and an object
-    /// made after Undo can get the blend's id. A drag that pins the spine adds points too, and its picks stay.
+    /// Whether a drag of a spine has begun its interaction. A press on a handle begins it at once.
+    fn drags_spine(&self) -> bool {
+        matches!(self.state, State::SpinePoint { began: true, .. } | State::SpineSegment { began: true, .. } | State::SpineHandle { .. })
+    }
+
+    /// The blend whose spine points the tool holds by number, pressed or picked ([`Self::spine_numbers`]).
+    fn numbered_spine(&self) -> Option<NodeId> {
+        self.pressed_spine().or(self.spine.map(|(id, _)| id))
+    }
+
+    /// Let the picked points of a spine go and end the press or drag that holds one. A drag is canceled:
+    /// its preview names the points by the numbers they had.
+    fn let_spine_go(&mut self) -> Vec<Action> {
+        let dragged = self.drags_spine();
+        if self.pressed_spine().is_some() {
+            self.state = State::Idle;
+        }
+        (self.spine, self.spine_more, self.spine_numbers, self.spine_pin) = (None, vec![], None, None);
+        if dragged { vec![Action::Cancel] } else { vec![] }
+    }
+
+    /// The picked point if its blend is selected and its numbering still holds, ignoring the tool's own drag preview.
+    fn spine_pick(&self, cx: &ToolContext) -> Option<(NodeId, usize)> {
+        let base = cx.interaction_doc.filter(|_| self.drags_spine());
+        self.spine.filter(|(id, _)| cx.selection.contains(*id) && !self.spine_renumbered_in(base.unwrap_or(cx.doc)))
+    }
+
+    /// Whether the held numbering changed, ignoring any preview while the spine is pressed or dragged.
     fn spine_renumbered(&self, cx: &ToolContext) -> bool {
-        let (Some((id, _)), Some(numbers)) = (self.spine, &self.spine_numbers) else { return false };
-        let pins = self.spine_pin.is_some() && !matches!(self.state, State::Idle);
-        !pins && SpineNumbers::of(cx, id).is_none_or(|now| !numbers.hold(&now))
+        let base = cx.interaction_doc.filter(|_| self.pressed_spine().is_some());
+        self.spine_renumbered_in(base.unwrap_or(cx.doc))
+    }
+
+    /// Whether the held spine is missing or its numbering changed in `doc`.
+    fn spine_renumbered_in(&self, doc: &Document) -> bool {
+        let (Some(id), Some(numbers)) = (self.numbered_spine(), &self.spine_numbers) else { return false };
+        SpineNumbers::of(doc, id).is_none_or(|now| !numbers.hold(&now))
+    }
+
+    /// On drag or release, recheck the pressed spine when the document under the preview changes.
+    fn pressed_spine_renumbered(&mut self, cx: &ToolContext, kind: PointerKind) -> bool {
+        if kind == PointerKind::Down {
+            self.spine_checked = None;
+        }
+        if !matches!(kind, PointerKind::Drag | PointerKind::Up) || self.pressed_spine().is_none() {
+            return false;
+        }
+        let base = (cx.revision.0, cx.interaction_base.map_or(cx.revision.1, |(_, revision)| revision));
+        self.spine_checked != Some(base) && {
+            self.spine_checked = Some(base);
+            self.spine_renumbered(cx)
+        }
     }
 
     fn spine_pin_notification(&self) -> Option<Action> {

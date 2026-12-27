@@ -18,6 +18,8 @@ mod plugin_art;
 mod undo;
 
 pub(crate) use documents::{each_text_in, each_text_where, has_text_where, text_trees_mut};
-pub(crate) use edit::{Edit, EditValidation, TextAffinity, committed_matrix_transform, finish_snap_candidate, previews_copy, settle};
+pub(crate) use edit::{
+    Edit, EditValidation, TextAffinity, committed_matrix_transform, finish_snap_candidate, previews_copy, settle, spine_drag_renumbered,
+};
 #[cfg(test)]
 pub(crate) use edit::{previews_run, snap_candidate_refreshes};

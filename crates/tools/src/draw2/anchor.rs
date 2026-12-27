@@ -930,6 +930,15 @@ impl Tool for AnchorTool {
     fn busy(&self) -> bool {
         !matches!(self.state, State::Idle)
     }
+    fn dragged_spine(&self) -> Option<NodeId> {
+        match self.state {
+            State::SpineMove { id, began: true, .. }
+            | State::SpineConvert { id, began: true, .. }
+            | State::SpineHandle { id, began: true, .. }
+            | State::Reshape { id, began: true, spine: true, .. } => Some(id),
+            _ => None,
+        }
+    }
     /// Escape during an Anchor Point drag (an anchor pulled into a smooth point or moved, a
     /// handle, a segment, a blend spine's point, handle or segment) cancels it: what it moved goes
     /// back and the release does nothing. Escape after a press that has not moved yet drops the

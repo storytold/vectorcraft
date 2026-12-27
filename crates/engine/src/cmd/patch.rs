@@ -13,7 +13,7 @@ use vectorcraft_doc::{Document, ImageBlob, Node, NodeId, NodeKind, Selection};
 use super::globaledit::MeshEffect;
 use super::patterncmds::PatternOptions;
 use super::{CommandSpec, bad, cmd, has_doc};
-use crate::session::Edit;
+use crate::session::{Edit, spine_drag_renumbered};
 use crate::{Result, Session};
 
 pub(crate) const CMD: &str = "document.patch";
@@ -489,9 +489,11 @@ impl From<&Slot> for Parent {
 /// to the document the interaction started from, so its next preview keeps the patch, and to the
 /// preview shown now. What the interaction changed wins: the patch leaves out the objects whose
 /// node it changed and the parents whose children it changed. It records no undo step of its own:
-/// undoing the interaction goes back to the document with the patch.
+/// undoing the interaction goes back to the document with the patch. A drag that names a
+/// point or a segment of a blend's spine by number is canceled when the patch numbers them anew.
 /// Returns the new ids, and what it left out, with what's in `keep`.
 fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Result<(Vec<Option<u64>>, Skipped)> {
+    let dragged_spine = s.tool.dragged_spine();
     let st = s.doc_mut()?;
     let Some(it) = st.interaction.as_mut() else {
         return Err(bad(CMD, "no interaction in progress"));
@@ -548,7 +550,8 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
     // The patch changes the state the previous step left, so its undo takes the patch's swatch
     // edits along:
     let swatch_edits = crate::swatch_state::changes(&it.doc, &base, None);
-    it.doc = base;
+    let was = std::mem::replace(&mut it.doc, base);
+    let ends = spine_drag_renumbered(dragged_spine, it, &was);
     // What was gathered from the base, such as the snap targets of a drag, is gathered again.
     it.revision = st.revision + 1;
     st.history.join_swatch_edits(swatch_edits);
@@ -573,6 +576,9 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
     }
     st.inline_resolved = inline;
     st.revision += 1;
+    if ends {
+        s.cancel_interaction()?;
+    }
     s.note_journal("keep", journaled);
     Ok((ids, skipped))
 }
