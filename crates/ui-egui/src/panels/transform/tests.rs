@@ -1933,7 +1933,8 @@ fn the_length_fields_step_by_their_units_own_step_with_the_preference_on() {
         p.numeric_role(name, Role::SPIN_BUTTON).and_then(|n| n.value).unwrap()
     };
     assert!(!new_app().session.prefs.transform_unit_steps, "off by default");
-    let fields: [(&str, &str, fn(&mut VectorcraftApp, &mut Ui)); _] =
+    type Draw = fn(&mut VectorcraftApp, &mut Ui);
+    let fields: [(&str, &str, Draw); _] =
         [("the panel", "selection", show), ("the Control bar", "selection", bar), ("the Artboard tool's fields", "artboard", show)];
     for (place, tool, draw) in fields {
         for (on, units, step) in [(false, "Centimeters", 1.0), (true, "Centimeters", 0.1), (true, "Millimeters", 1.0)] {
