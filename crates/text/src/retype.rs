@@ -2887,14 +2887,16 @@ mod tests {
         let db = FontDb::with_font_dirs(vec![]);
         let face = db.face("Source Sans 3", "Regular").unwrap();
         let gid = face.mapped_chars().iter().find(|(c, _)| *c == 'o').map(|(_, g)| *g).unwrap();
-        let shape = Affine::translate((100.0, 200.0)) * Affine::scale(0.04) * simplified(&db.outline_uncached(&face, gid), 0.5);
+        // The outline as it is: simplified, its proportions are closer to those of the Greek omicron.
+        let shape = Affine::translate((100.0, 200.0)) * Affine::scale(0.04) * db.outline_uncached(&face, gid);
         let index = RetypeIndex::build_near(&db, [face], &BTreeSet::new(), &[near_key(&shape).unwrap()]);
         let spent = || NEAR_WORK - index.near_work.load(Ordering::Acquire);
         let is_o = |found: &[GlyphMatch]| found.iter().any(|m| m.ch == 'o');
         // The o itself is the closest outline: one is enough, for fewer comparisons than all take.
         let mut work = NEAR_SHAPE_WORK;
         let (found, complete) = index.near_matches_closest(&shape, 0.02, 1, &mut work);
-        assert!(is_o(&found) && complete);
+        let named: Vec<char> = found.iter().map(|m| m.ch).collect();
+        assert!(is_o(&found) && complete, "{named:?}, complete {complete}");
         let one = spent();
         assert!(one > 0);
         assert_eq!(NEAR_SHAPE_WORK - work, one, "the caller's budget pays what the index's does");

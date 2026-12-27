@@ -5314,7 +5314,7 @@ fn live_objects(key: &str, effects: &[Effect]) -> Vec<(&'static str, Node)> {
         placement: Default::default(),
     };
     let file = (Document::new(50.0, 50.0), Node::group(NodeId(0), vec![Arc::new(square(404, vec![]))]), page);
-    vectorcraft_doc::placed_document::prime(&placed, Default::default(), file);
+    vectorcraft_doc::placed_document::prime(&placed, super::empty_file().bytes, file);
     let kinds = [
         ("blend", NodeKind::Blend { children: pair(), spec: Default::default() }),
         ("envelope", envelope),

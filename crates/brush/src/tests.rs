@@ -2938,7 +2938,8 @@ fn kept_strokes(pieces: &[Node]) -> Vec<(BezPath, StrokeLayer)> {
         piece.walk(&mut |n| {
             let Some(path) = n.path_data() else { return };
             out.extend(n.appearance.items.iter().filter_map(|item| match item {
-                AppearanceItem::Stroke(st) => Some((path.to_bezpath(), st.clone())),
+                // A path that is only filled has a stroke without paint ([`Appearance::basic`]).
+                AppearanceItem::Stroke(st) if !st.paint.is_none() => Some((path.to_bezpath(), st.clone())),
                 _ => None,
             }));
         });
@@ -3382,8 +3383,10 @@ fn art_brush_width_follows_the_pressure() {
     }
     for (st, want) in [(pressed(vec![(0.0, 0.0), (1.0, 0.0)]), 1.0), (pressed(vec![(0.0, 1.0), (1.0, 1.0)]), 6.0), (stroke(1.0), 3.5)] {
         let out = draw(&stroked, &st);
-        let w = out.first().and_then(|n| n.appearance.stroke()).map(|s| s.width);
-        assert!(w.is_some_and(|w| near(w, want, 1e-6)), "{want}: {w:?}");
+        // It is drawn as its outline, which stretches with the art.
+        let b = bounds(&out);
+        assert!(kept_strokes(&out).is_empty() && near(b.width(), 100.0, 1e-3), "{want}: {b:?}");
+        assert!(near(b.height(), want, 1e-3), "{want}: {b:?}");
     }
     // Stretch Between Guides: an end outside the guides keeps the proportions of the width at its
     // end of the stroke. A 2 pt marker at the start of 10 × 4 pt art (guides at 20 % and 80 %),
@@ -5157,9 +5160,9 @@ fn past_its_frame(mut b: Brush) -> Brush {
     b
 }
 
-/// Art past the frame of a tile, and the strokes past the ends of an art brush's art, keep their
-/// length along the path where the art bends or a profile varies its width, however small the brush
-/// is drawn. The room holds them.
+/// Art past the frame of a tile keeps its length along the path where the art bends or a profile
+/// varies its width, however small the brush is drawn. The strokes past the ends of an art brush's art
+/// are drawn as small as the brush. The room holds them.
 #[test]
 fn reach_holds_what_small_art_paints_past_its_frame() {
     let straight = line(0.0, 0.0, 200.0, 0.0);
@@ -5179,19 +5182,20 @@ fn reach_holds_what_small_art_paints_past_its_frame() {
         b
     };
     let cases = [
-        ("tiles on a curve", tiles.clone(), &curve, false),
-        ("tiles with a width profile", tiles, &straight, true),
-        ("stroked art", stroked(ArtScale::Stretch), &straight, true),
-        ("stroked art in proportion", stroked(ArtScale::Proportional), &straight, true),
+        ("tiles on a curve", tiles.clone(), &curve, false, 24.0),
+        ("tiles with a width profile", tiles, &straight, true, 24.0),
+        // 30 pt at 1 %, and at 20 times that in proportion.
+        ("stroked art", stroked(ArtScale::Stretch), &straight, true, 0.3),
+        ("stroked art in proportion", stroked(ArtScale::Proportional), &straight, true, 6.0),
     ];
-    for (what, brush, bp, profiled) in cases {
+    for (what, brush, bp, profiled, least) in cases {
         let (d, mut n) = reach_scene(brush, bp);
         if profiled {
             let profile = vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 0.5, 0.5)] };
             n.appearance.stroke_mut().unwrap().set_width_profile(Some(profile));
         }
         let (painted, room) = (painted_past(&d, &n), reach(&d.symbol_boxes(), &n));
-        assert!(painted > 24.0, "{what}: the art is {painted} pt past the path");
+        assert!(painted > least, "{what}: the art is {painted} pt past the path");
         assert!(room >= painted, "{what}: {room} pt of room, {painted} pt painted");
         assert!(room < 1000.0, "{what}: {room} pt of room");
     }

@@ -1137,6 +1137,11 @@ fn each_copys_shadow_on_a_live_object_expands_as_the_canvas_draws_it() {
     }
 }
 
+/// The radius of the blurs that the tests below compare on the canvas and in expanded images. [`render`]
+/// draws a point in one pixel, where a 1 pt blur is too narrow to show, and an expanded image is drawn
+/// larger and averaged, so it holds that blur.
+const VISIBLE_BLUR: f64 = 4.0;
+
 /// A type fill with a Multiply shadow and a blur expands into one image with the frame that the
 /// shadow blends with.
 #[test]
@@ -1150,7 +1155,7 @@ fn a_blurred_type_fills_multiply_shadow_expands_blended_with_its_frame() {
     let id = NodeId(run(&mut s, "text.create", json!({"x": 20, "y": 120, "text": "HI", "size": 100}))["id"].as_u64().unwrap());
     run(&mut s, "select.set", json!({"ids": [id.0]}));
     run(&mut s, "paint.setFill", json!({"none": true}));
-    let blur = vectorcraft_render::effects::new_effect("blur.gaussian", &json!({"radius": 1})).unwrap();
+    let blur = vectorcraft_render::effects::new_effect("blur.gaussian", &json!({"radius": VISIBLE_BLUR})).unwrap();
     let shadow = json!({"x": 25, "y": 8, "blur": 0, "opacity": 100, "mode": "multiply", "color": "#00ffff"});
     let shadow = vectorcraft_render::effects::new_effect("stylize.dropShadow", &shadow).unwrap();
     let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 1.0)));
@@ -1186,7 +1191,7 @@ fn a_fill_with_a_raster_effect_expands_blended_with_the_art_behind_it() {
         return;
     }
     let cyan = || Paint::solid(Color::rgb(0.0, 1.0, 1.0));
-    let blur = vectorcraft_render::effects::new_effect("blur.gaussian", &json!({"radius": 1})).unwrap();
+    let blur = vectorcraft_render::effects::new_effect("blur.gaussian", &json!({"radius": VISIBLE_BLUR})).unwrap();
     let shadow = json!({"x": 25, "y": 8, "blur": 0, "opacity": 100, "mode": "multiply", "color": "#00ffff"});
     let shadow = vectorcraft_render::effects::new_effect("stylize.dropShadow", &shadow).unwrap();
     let mut blurred = vectorcraft_doc::FillLayer::new(cyan());
@@ -1213,7 +1218,9 @@ fn a_fill_with_a_raster_effect_expands_blended_with_the_art_behind_it() {
             run(&mut s, "paint.setFill", json!({"color": "#ffff00"}));
             run(&mut s, "paint.setStroke", json!({"none": true}));
             let made = if on_type {
-                run(&mut s, "text.create", json!({"x": 30, "y": 130, "text": "HI", "size": 100}))
+                // The letters' top is at a whole point, so that the images' pixels line up with those
+                // of the canvas.
+                run(&mut s, "text.create", json!({"x": 30, "y": 129.6, "text": "HI", "size": 100}))
             } else {
                 run(&mut s, "shape.rectangle", json!({"x": 40, "y": 50, "width": 50, "height": 70}))
             };
@@ -1250,7 +1257,7 @@ fn a_path_with_a_blurred_multiply_fill_expands_as_one_knockout_element() {
     run(&mut s, "object.setProps", json!({"id": group, "knockout": "on"}));
     let mut blurred = vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 1.0)));
     blurred.blend = BlendMode::Multiply;
-    blurred.effects.push(vectorcraft_render::effects::new_effect("blur.gaussian", &json!({"radius": 1})).unwrap());
+    blurred.effects.push(vectorcraft_render::effects::new_effect("blur.gaussian", &json!({"radius": VISIBLE_BLUR})).unwrap());
     let base = vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(1.0, 1.0, 0.0)));
     s.edit("Appearance", |d, _| {
         d.raster_effects_ppi = 72.0;

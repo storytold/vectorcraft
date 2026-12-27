@@ -7526,6 +7526,8 @@ pub(crate) mod tests {
         let mut d = Document::new(200.0, 200.0);
         let layer = d.layers[0].id;
         d.insert(Some(layer), 0, group).unwrap();
+        // The document shows the kept read only when it holds the file's bytes.
+        d.images.insert("clip-frame-nested-group".into(), ImageBlob::new("application/json", vec![]));
         d.placed_as_groups();
         let saved = d.node(NodeId(900)).unwrap();
         assert_near(region_box(saved), want, "for older apps");

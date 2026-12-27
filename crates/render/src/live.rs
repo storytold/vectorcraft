@@ -948,6 +948,13 @@ impl Renderer {
         Some(piece)
     }
 
+    /// How far [`Self::widened_piece`] makes the piece being drawn in frame `f` reach past its
+    /// triangle, in points.
+    pub(crate) fn piece_spread(&self, f: &Frame) -> f64 {
+        let pixels = if self.in_warp_run { SPREAD } else { 1.0 };
+        pixel_step(f).map_or(0.0, |(_, pixel)| pixels * pixel)
+    }
+
     /// What `pieces`, the warp pieces of a knockout group in paint order, show together, kept while
     /// they stay the same. `None` without a piece.
     pub(crate) fn warp_images(&mut self, pieces: Vec<Arc<Node>>) -> Option<Arc<WarpImages>> {

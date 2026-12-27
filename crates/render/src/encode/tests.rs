@@ -757,18 +757,24 @@ fn output_bounds_hold_the_brush_art_of_a_clipping_path_an_instance_paints() {
 /// Inline graphics draw their symbol's brush art at the size of the type.
 #[test]
 fn output_bounds_hold_brush_art_of_inline_type() {
-    let mut d = wide_nib_doc();
-    let line = nib_line(&mut d, Paint::solid(Color::BLACK));
-    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(line) });
-    let style = CharStyle { size: 20.0, ..Default::default() };
-    let mut t = TextObject::point(Point::new(100.0, 100.0), "A", style.clone());
-    t.runs.push(vectorcraft_doc::text::TextRun::inline(vectorcraft_doc::text::InlineArt::new("Nib"), style));
-    let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
-    let mut d = holding(d, n);
-    d.resolve_inline_art();
-    let plain = art_bounds(&d).unwrap();
-    let b = output_bounds(&d).unwrap();
-    assert!(b.x1 > plain.x1 && b.y0 < plain.y0, "the inline's brush art: {b:?}, plain: {plain:?}");
+    let bounds = |brushed: bool| {
+        let mut d = wide_nib_doc();
+        let mut line = nib_line(&mut d, Paint::solid(Color::BLACK));
+        if !brushed {
+            line.appearance.stroke_mut().unwrap().brush = None;
+        }
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(line) });
+        let style = CharStyle { size: 20.0, ..Default::default() };
+        let mut t = TextObject::point(Point::new(100.0, 100.0), "A", style.clone());
+        t.runs.push(vectorcraft_doc::text::TextRun::inline(vectorcraft_doc::text::InlineArt::new("Nib"), style));
+        let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        let mut d = holding(d, n);
+        d.resolve_inline_art();
+        output_bounds(&d).unwrap()
+    };
+    let (plain, b) = (bounds(false), bounds(true));
+    // The nib paints 50 pt past the ends of the line, whose plain stroke is 1 pt wide.
+    assert!(b.x1 > plain.x1 + 49.0 && b.y0 < plain.y0 - 49.0, "the inline's brush art: {b:?}, plain: {plain:?}");
 }
 
 /// The nib in an inline graphic is measured at the size of the type alone: art drawn at twice its
@@ -1183,9 +1189,10 @@ fn output_bounds_share_the_placement_budget_between_layers() {
         children.push(far);
     }
     apart.layers.push(Arc::new(second));
-    // The brush art reaches the nib's 50 pt past the line. An estimate adds that to the box the
-    // instance is culled by: the line, half its 1 pt stroke and the 24 pt left for its brush art.
-    assert!(together.x1 >= alone.x1 + 24.0, "{together:?} is estimated, {alone:?} is not");
+    // The brush art reaches the nib's 50 pt past the line. An estimate is the box the instance is culled
+    // by: the line, half its 1 pt stroke and the room its brush's definition asks for, 8 pt more than
+    // the nib's 50.
+    assert!(together.x1 >= alone.x1 + 8.0, "{together:?} is estimated, {alone:?} is not");
     assert_eq!(output_bounds(&apart).unwrap(), together);
 }
 
