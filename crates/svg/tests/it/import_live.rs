@@ -1085,6 +1085,26 @@ fn an_exported_filter_image_has_an_xlink_reference() {
     }
 }
 
+/// An SVG filter whose image's URL has a tab or a line break in its scheme or its data stays an
+/// effect, its URL read without them.
+#[test]
+fn a_filter_image_with_a_tab_in_its_scheme_is_kept() {
+    let data = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+    let xml = format!(r#"<filter id="i"><feImage href="{data}"/><feComposite in2="SourceGraphic" operator="in"/></filter>"#);
+    let svg = export(&filtered_rect(&xml), &ExportOptions::default());
+    for scheme in ["da&#9;ta", "da&#13;&#10;ta"] {
+        let spelled = svg.replacen("\"data:image/png;base64,iVBOR", &format!("\"{scheme}:image/png;base64,iV&#10;BOR"), 1);
+        assert_ne!(spelled, svg);
+        let (back, _) = import_with_report(&spelled).unwrap();
+        match vectorcraft_effects::raster_effects(&effects(&back)).as_slice() {
+            [RasterFx::Pixel(vectorcraft_effects::PixelFx::Svg(f))] => {
+                assert!(f.xml().contains(&format!(r#"<feImage href="{data}"/>"#)), "{scheme}: {}", f.xml())
+            }
+            other => panic!("{scheme}: {other:?}"),
+        }
+    }
+}
+
 /// SVG export writes a filter only in a form SVG import reads back. A filter at the size limit,
 /// whose id or region written out would make it longer, is left out of the SVG with the other pixel
 /// effects (exports that turn pixel effects into images draw it as an image), and the SVG opens

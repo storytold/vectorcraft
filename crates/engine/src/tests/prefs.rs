@@ -1,9 +1,10 @@
 //! Preferences: `prefs.get` / `prefs.set` / `prefs.reset` / `prefs.list`.
 
-use serde_json::json;
+use serde_json::{Value, json};
 
+use super::{in_own_process, session};
 use crate::cmd::prefscmds::{
-    PREF_SPECS, PREFS_FORMAT, ROWLESS_SAMPLES, import_for_build, list_for_build, list_row, set_for_build, spec, unread_warning,
+    PREF_SPECS, PREFS_FORMAT, ROWLESS_SAMPLES, SavedPrefs, import_for_build, list_for_build, list_row, set_for_build, spec, unread_warning,
 };
 use crate::*;
 
@@ -148,4 +149,147 @@ fn the_replaced_scissors_preference_is_stored_and_warns_only_when_set() {
     let list = s.execute("prefs.list", &json!({})).unwrap();
     let row = list.as_array().unwrap().iter().find(|r| r["key"] == key).expect("listed");
     assert_eq!(row["control"], json!("Shift+Alt+Click with the Scissors tool"));
+}
+
+/// A batch whose step fails or panics puts back the preferences its `prefs.reset` and `prefs.set` steps changed, with
+/// the guide lock and the tool that follow them, and lists none of its resets. A batch that ends keeps them all.
+#[test]
+fn a_failed_batch_puts_back_the_preferences() {
+    let changes = [
+        json!({"command": "prefs.reset", "params": {}}),
+        json!({"command": "prefs.set", "params": {"values": {"cornerRadius": 30, "lockGuidesByDefault": true}}}),
+    ];
+    let batch = |discard: bool, end: &[Value]| {
+        let steps = [&changes[..], end].concat();
+        json!({"discard": discard, "commands": steps})
+    };
+    let prepared = || {
+        let mut s = session();
+        s.select_tool("roundedRectangle", ViewInfo::default()).unwrap();
+        s.execute("prefs.set", &json!({"values": {"keyboardIncrement": 7, "cornerRadius": 20}})).unwrap();
+        s.execute("prefs.reset", &json!({"category": "Type"})).unwrap();
+        s
+    };
+    let fails = json!({"command": "select.set", "params": {"ids": [999_999]}});
+    let panics = json!({"command": "view.capsLock", "params": {}});
+    for (discard, end) in [(false, &fails), (true, &fails), (false, &panics), (true, &panics)] {
+        let mut s = prepared();
+        let before = s.prefs.clone();
+        if end == &panics {
+            crate::cmd::PANIC_IN.set(Some("view.capsLock"));
+        }
+        s.execute("command.batch", &batch(discard, std::slice::from_ref(end))).unwrap_err();
+        let case = format!("discard: {discard}, last step: {end}");
+        assert_eq!(s.prefs, before, "{case}");
+        assert_eq!(s.tool_options()["cornerRadius"], json!(20.0), "{case}");
+        assert!(!s.menu.guides_locked, "{case}");
+        assert_eq!(s.take_prefs_resets(), [Some("Type")], "{case}: only the reset before the batch is listed");
+    }
+
+    let mut s = prepared();
+    s.execute("command.batch", &batch(false, &[])).unwrap();
+    assert_eq!((s.prefs.keyboard_increment, s.prefs.corner_radius, s.menu.guides_locked), (1.0, 30.0, true));
+    assert_eq!(s.take_prefs_resets(), [Some("Type"), None]);
+}
+
+/// Taking the preferences back leaves the hyphenation exceptions and the Additional Fonts Folder that another session
+/// set after this one did.
+#[test]
+fn preferences_taken_back_leave_the_type_settings_another_session_set_since() {
+    // Both are the whole process's: other tests lay out type through them.
+    if !in_own_process("tests::prefs::preferences_taken_back_leave_the_type_settings_another_session_set_since") {
+        return;
+    }
+    let (theirs, own) = (crate::tests_links::Folder::new("since-fonts-theirs"), crate::tests_links::Folder::new("since-fonts-own"));
+    let set = |s: &mut Session, exceptions: &str, folder: &std::path::Path| {
+        let values = json!({"hyphenationExceptions": exceptions, "fontsFolder": folder.display().to_string()});
+        s.execute("prefs.set", &json!({ "values": values })).unwrap();
+    };
+    let (mut s, mut other) = (session(), session());
+    let saved = SavedPrefs::of(&s);
+    set(&mut s, "ty-pog", &own.0);
+    set(&mut other, "hap-pen", &theirs.0);
+    saved.restore(&mut s);
+    assert_eq!((s.prefs.hyphenation_exceptions.as_str(), s.prefs.fonts_folder.as_str()), ("", ""));
+    assert_eq!(vectorcraft_text::hyphenation_exceptions(), "hap-pen");
+    assert_eq!(vectorcraft_text::user_font_dirs(), std::slice::from_ref(&theirs.0));
+}
+
+/// Two sessions that both set the process-wide settings and both take their preferences back leave them as they were
+/// before either, whichever goes back first.
+#[test]
+fn settings_put_back_can_be_taken_back_by_the_session_that_set_them() {
+    // All are the whole process's: other tests lay out type, outline strokes and render through them.
+    if !in_own_process("tests::prefs::settings_put_back_can_be_taken_back_by_the_session_that_set_them") {
+        return;
+    }
+    let (first, second) = (crate::tests_links::Folder::new("nested-fonts-first"), crate::tests_links::Folder::new("nested-fonts-second"));
+    let set = |s: &mut Session, exceptions: &str, folder: &std::path::Path, trims: bool, threads: u32| {
+        let values = json!({
+            "hyphenationExceptions": exceptions,
+            "fontsFolder": folder.display().to_string(),
+            "trimInnerStrokeLobes": trims,
+            "renderThreads": threads,
+        });
+        s.execute("prefs.set", &json!({ "values": values })).unwrap();
+    };
+    let now = || {
+        (
+            vectorcraft_text::hyphenation_exceptions(),
+            vectorcraft_text::user_font_dirs(),
+            vectorcraft_render::effects::stroke::trims_inner_lobes_globally(),
+            vectorcraft_render::default_threads_override(),
+        )
+    };
+    for outer_goes_first in [false, true] {
+        let (mut outer, mut inner) = (session(), session());
+        let before = now();
+        let saved_outer = SavedPrefs::of(&outer);
+        set(&mut outer, "ty-pog", &first.0, true, 1);
+        let of_outer = now();
+        let saved_inner = SavedPrefs::of(&inner);
+        set(&mut inner, "hap-pen", &second.0, false, 2);
+        let of_inner = now();
+        if outer_goes_first {
+            saved_outer.restore(&mut outer);
+            assert_eq!(now(), of_inner, "the later settings stay");
+            saved_inner.restore(&mut inner);
+        } else {
+            saved_inner.restore(&mut inner);
+            assert_eq!(now(), of_outer);
+            saved_outer.restore(&mut outer);
+        }
+        assert_eq!(now(), before, "the outer one goes first: {outer_goes_first}");
+    }
+}
+
+/// Taking the preferences back leaves the stroke trimming and the render thread count that another session set after
+/// this one did, also when it set the same values.
+#[test]
+fn preferences_taken_back_leave_what_another_session_set_since() {
+    // Both are the whole process's.
+    if !in_own_process("tests::prefs::preferences_taken_back_leave_what_another_session_set_since") {
+        return;
+    }
+    let trims = vectorcraft_render::effects::stroke::trims_inner_lobes_globally;
+    let threads = vectorcraft_render::default_threads_override;
+    let set = |s: &mut Session, trim: bool, threads: i32| {
+        s.execute("prefs.set", &json!({"values": {"trimInnerStrokeLobes": trim, "renderThreads": threads}})).unwrap();
+    };
+    let (mut s, mut other) = (session(), session());
+    let saved = SavedPrefs::of(&s);
+    set(&mut s, true, 3);
+    set(&mut other, true, 3);
+    saved.restore(&mut s);
+    assert_eq!((trims(), threads()), (true, Some(3)), "the other session's writes stay");
+
+    // Preferences taken back inside others that are taken back too: what the inner ones put back is this session's.
+    let outer = SavedPrefs::of(&s);
+    set(&mut s, false, 4);
+    let inner = SavedPrefs::of(&s);
+    set(&mut s, true, 5);
+    inner.restore(&mut s);
+    assert_eq!((trims(), threads()), (false, Some(4)));
+    outer.restore(&mut s);
+    assert_eq!((trims(), threads()), (true, Some(3)));
 }

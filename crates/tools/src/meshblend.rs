@@ -575,7 +575,7 @@ impl Tool for MeshTool {
                 if let Some(slide) = self.slide.take() {
                     // A refused press may have come during an earlier slide, which the release commits.
                     if slide.refused {
-                        return self.edit.release(cx).unwrap_or_default();
+                        return self.edit.release().unwrap_or_default();
                     }
                     if slide.started && slide.renumbered(cx) {
                         return self.edit.cancel().unwrap_or_default();
@@ -584,14 +584,14 @@ impl Tool for MeshTool {
                         let id = slide.grab.id;
                         let had_picks = self.edit.picks(id);
                         let mut out = self.edit.press(cx, &Self::meshes(cx), slide.grab, slide.start, true);
-                        out.extend(self.edit.release(cx).unwrap_or_default());
+                        out.extend(self.edit.release().unwrap_or_default());
                         if had_picks && !self.edit.picks(id) && cx.selection.contains(id) {
                             out.push(Action::Exec("select.toggle".into(), json!({"id": id.0})));
                         }
                         return out;
                     }
                 }
-                self.edit.release(cx).unwrap_or_default()
+                self.edit.release().unwrap_or_default()
             }
             _ => vec![],
         }
@@ -665,10 +665,10 @@ impl Tool for MeshTool {
     fn claims_key(&self, cx: &ToolContext, key: ToolKey) -> bool {
         self.nudge(cx, key, Mods::default()).is_some()
     }
-    fn deactivate(&mut self, cx: &ToolContext) -> Vec<Action> {
+    fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
         self.slide = None;
         self.edit.unfocus();
-        self.edit.release(cx).unwrap_or_default()
+        self.edit.release().unwrap_or_default()
     }
 }
 

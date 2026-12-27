@@ -1,16 +1,24 @@
 //! What a dialog asks of the app that shows it.
 
+mod calls;
+mod hooks;
+mod records;
+
 use craft::color_ui::ui::PickerSwatches;
 use craft::ui::shell::WindowDialogs;
 use craft_geom::Rect;
 use serde_json::Value;
 use vectorcraft_engine::Session;
 
+pub use calls::HostCalls;
+pub use hooks::{HostHooks, ThenPath, ThenPicked};
+pub use records::HostRecords;
+
 use crate::host::{HeldHost, Record, window_dialogs};
 use crate::{indexed_color, live_paint_gaps, option_form, simplify_slider, tool_options};
 
 /// The app as the dialogs of this crate see it. `vectorcraft-ui-egui` implements it for its app.
-pub trait HostApp: HeldHost {
+pub trait HostApp: HeldHost + HostCalls + HostHooks + HostRecords {
     /// The engine session: the open documents, the preferences and the tools.
     fn session(&self) -> &Session;
 

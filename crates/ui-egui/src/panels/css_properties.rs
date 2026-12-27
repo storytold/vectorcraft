@@ -219,7 +219,9 @@ pub(crate) fn export_file(app: &mut VectorcraftApp, p: &Value) -> Result<Value, 
     let r = app.session.execute("css.export", &q).map_err(|e| e.to_string())?;
     let picked = path.is_none();
     io::target_path(app, path, "css", move |app, path| {
-        let approved = picked && app.services.exists.as_ref().is_some_and(|exists| exists(&path));
+        // Nobody was asked about a file at a name that was free when it was picked.
+        let free = vectorcraft_engine::cmd::fileio::expects_new(&path);
+        let approved = picked && !free && app.services.exists.as_ref().is_some_and(|exists| exists(&path));
         write_export(app, &q, r, path, approved)
     })
 }

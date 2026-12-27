@@ -215,6 +215,35 @@ fn only_a_file_whose_inks_became_rgb_is_decoded_again() {
     }
 }
 
+/// A file its caller shares is held once while it opens: by an image that keeps the file's bytes, and
+/// by a read that may decode the file again. A borrowed file is copied.
+#[test]
+fn a_shared_file_is_held_once_while_it_opens() {
+    use std::sync::Arc;
+    use vectorcraft_color::cms;
+    let mut png = std::io::Cursor::new(vec![]);
+    image::RgbImage::from_pixel(4, 4, image::Rgb([90, 20, 200])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let png = Arc::new(png.into_inner());
+    let holds = |read: &ReadFile, file: &Arc<Vec<u8>>| read.document().images.values().any(|blob| Arc::ptr_eq(&blob.bytes, file));
+    let shared = read_shared_for_open("art.png", &png, None, &json!({}), false, false, false).unwrap();
+    assert!(holds(&shared, &png), "the image has the file's own buffer");
+    let template = read_shared_for_template("art.png", &png, None, &TemplatePrefs::default()).unwrap();
+    assert!(holds(&template, &png), "so has the image of a file opened as a template");
+    let borrowed = read_for_open("art.png", &png, None, &json!({}), false, false).unwrap();
+    assert!(!holds(&borrowed, &png), "a borrowed file is copied");
+    assert_eq!(borrowed.document().images.keys().collect::<Vec<_>>(), shared.document().images.keys().collect::<Vec<_>>());
+
+    // Its inks become RGB, so the image has other bytes, and the read keeps the file to decode it again.
+    let inks = Arc::new(inks_tiff(true, None));
+    let read = cms::with_active(cmyk_settings(cms::GENERIC_CMYK, true), || {
+        read_shared_for_open("inks.tif", &inks, None, &json!({}), false, false, false).unwrap()
+    });
+    assert!(!holds(&read, &inks), "CONTROL: the image was written again");
+    assert_eq!(Arc::strong_count(&inks), 2, "the read keeps the file itself");
+    drop(read);
+    assert_eq!(Arc::strong_count(&inks), 1);
+}
+
 /// Placing a file read apart from the session, and pasting a bitmap another app copied, decode it again
 /// for a change of the color settings only when its inks became RGB in colors the change gives others,
 /// as opening it does.

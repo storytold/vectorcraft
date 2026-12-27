@@ -90,8 +90,8 @@ fn find_matching_fonts_lists_the_fonts_once_the_search_is_done() {
     assert!(!v.fonts.is_empty());
     assert!(v.fonts.iter().chain(&v.rest).any(|f| f.family == "Source Sans 3"), "{:?} {:?}", v.fonts, v.rest);
     assert!(crate::panel_docking::showing(&app.ui, crate::panels::retype::ID), "the panel shows");
-    // From a menu or the command palette, retype.find searches in the background too; with the
-    // installed fonts left out it lists at once.
+    // From a menu or the command palette, retype.find searches in the background too, also with the
+    // installed fonts left out.
     app.run("retype.reset", json!({})).unwrap();
     crate::menus::invoke(&mut app, "retype.find", json!({}));
     assert!(app.retype_running() && !app.ui.retype.searched);
@@ -108,7 +108,9 @@ fn find_matching_fonts_lists_the_fonts_once_the_search_is_done() {
     assert!(!app.retype_running());
     app.run("retype.reset", json!({})).unwrap();
     crate::menus::invoke(&mut app, "retype.find", json!({"installed": false}));
-    assert!(!app.retype_running() && app.ui.retype.searched);
+    assert!(app.retype_running() && !app.ui.retype.searched);
+    retype_runs::wait(&mut app);
+    assert!(app.ui.retype.searched);
 }
 
 #[test]
@@ -139,6 +141,7 @@ fn reset_retype_panel_stops_the_panel_s_search() {
 fn a_marquee_is_searched_in_the_background_and_a_pick_or_exit_stops_it() {
     let (mut app, _) = outlined();
     crate::menus::invoke(&mut app, "retype.find", json!({"installed": false}));
+    retype_runs::wait(&mut app);
     let picked = |app: &mut VectorcraftApp| app.run("retype.scan", json!({})).unwrap()["picked"].clone();
     let (word, listed) = (picked(&mut app), app.run("retype.list", json!({})).unwrap());
     let sides: Vec<f64> = word["area"].as_array().unwrap().iter().filter_map(serde_json::Value::as_f64).collect();
@@ -167,6 +170,7 @@ fn a_marquee_is_searched_in_the_background_and_a_pick_or_exit_stops_it() {
 fn a_pick_or_exit_stops_a_new_search_of_the_selection() {
     let (mut app, _) = outlined();
     crate::menus::invoke(&mut app, "retype.find", json!({"installed": false}));
+    retype_runs::wait(&mut app);
     let scan = |app: &mut VectorcraftApp| app.run("retype.scan", json!({})).unwrap();
     let area = scan(&mut app)["picked"]["area"].clone();
     let side = |i: usize| area[i].as_f64().unwrap();
