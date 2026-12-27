@@ -1957,7 +1957,7 @@ fn paint_around(d: &Document, id: NodeId) -> bool {
 
 /// What around an object uses its shape also at 0% opacity.
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct ClearShape {
+pub(crate) struct ClearShape {
     /// The object is in a knockout group or page, where it removes the art below it.
     pub(super) knockout: bool,
     /// A group or layer around it paints the shapes of its members with fills or strokes. In a clip group,
@@ -1968,6 +1968,10 @@ pub(super) struct ClearShape {
 }
 
 impl ClearShape {
+    /// For an object of `d` drawn on its own: only a page that is a knockout group uses its shape.
+    pub(crate) fn on_page(d: &Document) -> Self {
+        Self { knockout: d.page_knockout, ..Self::default() }
+    }
     pub(super) fn shows(self) -> bool {
         self.knockout || self.in_shapes()
     }
@@ -2431,7 +2435,7 @@ pub fn separate_clipping_type(d: &mut Document, id: NodeId, on_plane: bool) -> R
             return masks.then_some(painted);
         }
         let mut for_bake = painted.clone();
-        clear_nonpainting_row_effects(&mut for_bake);
+        clear_nonpainting_row_effects(&mut for_bake, false);
         if !crate::expand::has_seeded(&for_bake) {
             return masks.then_some(painted);
         }
@@ -2473,7 +2477,7 @@ fn bake_seeded_masks(d: &mut Document, n: &mut Node) -> Result<bool, effects::In
         if !masking || !seeded_here {
             return Ok(changed);
         }
-        clear_nonpainting_row_effects(n);
+        clear_nonpainting_row_effects(n, false);
         let evaluated =
             effects::try_live_outlines(|| effects::try_whole_effects(|| effects::bake_art(d, n))).map_err(|_| effects::IncompleteEffect)??;
         *n = evaluated.ok_or(effects::IncompleteEffect)?;
@@ -2483,19 +2487,21 @@ fn bake_seeded_masks(d: &mut Document, n: &mut Node) -> Result<bool, effects::In
     visit(d, n, false)
 }
 
-/// Clear effects on rows that cannot draw while preserving appearance order and row identities.
-fn clear_nonpainting_row_effects(n: &mut Node) {
+/// Clear effects on rows that cannot draw while preserving appearance order and row identities. With
+/// `keep_clips`, clipping paths in `n` keep theirs, which reshape the clip whatever the rows paint.
+fn clear_nonpainting_row_effects(n: &mut Node, keep_clips: bool) {
     let symbol = matches!(n.kind, NodeKind::SymbolInstance { .. });
     for row in n.appearance.items.iter_mut().filter(|row| !row.visible() || (!symbol && row.paint().is_none())) {
         row.effects_mut().clear();
     }
-    for child in n.children_mut().into_iter().flatten() {
-        clear_nonpainting_row_effects(Arc::make_mut(child));
+    let kept = usize::from(keep_clips && n.clips());
+    for child in n.children_mut().into_iter().flatten().skip(kept) {
+        clear_nonpainting_row_effects(Arc::make_mut(child), keep_clips);
     }
     if n.extras().mask.is_some()
         && let Some(mask) = n.extras_mut().mask.as_mut().filter(|mask| !mask.disabled)
     {
-        clear_nonpainting_row_effects(Arc::make_mut(&mut mask.art));
+        clear_nonpainting_row_effects(Arc::make_mut(&mut mask.art), keep_clips);
     }
 }
 
@@ -2546,14 +2552,14 @@ fn unpainted_stand_in(n: &Node) -> Option<Node> {
 
 /// Take the art out of `n` that cannot draw, with its effects: the objects in it that are hidden or at 0%
 /// opacity, the groups and layers that show nothing, a clipping path that paints nothing included, and the
-/// effects of rows that do not paint. The clipping path of a group that shows something stays, and so do
-/// the members of compound shapes and live objects. An object at 0% opacity stays as it is in a knockout
-/// group, where it removes the art below it, and in an object that draws with its shape, where a row at
-/// 0% opacity stays too. `clear` tells whether `n` is in one of those. When `n` itself or the art of an
-/// opacity mask cannot draw, it stays without its effects, and so does art without paint
-/// ([`has_nothing_to_draw`]). In a group or layer whose effects measure its members, such as Crop Marks,
-/// what is taken out leaves an unpainted object of its size ([`unpainted_stand_in`]).
-pub(super) fn drop_hidden_art(n: &mut Node, clear: ClearShape) {
+/// effects of rows that do not paint, but for those of clipping paths. The clipping path of a group that
+/// shows something stays, and so do the members of compound shapes and live objects. An object at 0%
+/// opacity stays as it is in a knockout group, where it removes the art below it, and in an object that
+/// draws with its shape, where a row at 0% opacity stays too. `clear` tells whether `n` is in one of
+/// those. When `n` itself or the art of an opacity mask cannot draw, it stays without its effects, and so
+/// does art without paint ([`has_nothing_to_draw`]). In a group or layer whose effects measure its members,
+/// such as Crop Marks, what is taken out leaves an unpainted object of its size ([`unpainted_stand_in`]).
+pub(crate) fn drop_hidden_art(n: &mut Node, clear: ClearShape) {
     fn visit_root(n: &mut Node, clear: ClearShape) {
         let draws = clear.shows() || may_draw(n, false);
         if draws {
@@ -2615,7 +2621,20 @@ pub(super) fn drop_hidden_art(n: &mut Node, clear: ClearShape) {
         });
     }
     visit_root(n, clear);
-    clear_nonpainting_row_effects(n);
+    clear_nonpainting_row_effects(n, true);
+}
+
+/// The art of `nodes`, objects of `d` drawn on their own, that shows ([`drop_hidden_art`]). In a page
+/// knockout group, art at 0% opacity still removes the art below it, so it stays unless its knockout
+/// shape follows its opacity. The commands draw an object of `nodes` that is hidden too, so it counts as
+/// visible.
+pub fn shown_art(d: &Document, nodes: &[Node]) -> Vec<Node> {
+    let mut shown: Vec<Node> = nodes.iter().filter(|n| n.opacity > 0.0 || (d.page_knockout && !n.knockout_shape)).cloned().collect();
+    for n in &mut shown {
+        n.visible = true;
+        drop_hidden_art(n, ClearShape::on_page(d));
+    }
+    shown
 }
 
 /// [`effects::bake_art`], where an effect that could not be applied in full fails the enclosing
@@ -3531,6 +3550,25 @@ mod tests {
             drop_hidden_art(&mut n, ClearShape::default());
             assert_eq!(n.children().unwrap().len(), if shaper { 2 } else { 1 }, "shaper: {shaper}");
         }
+    }
+
+    /// A clipping path clips by what the effects of its fills give, whatever they paint, so it keeps the
+    /// effects that unpainted fills of the art it clips lose.
+    #[test]
+    fn a_clipping_path_keeps_the_effects_of_its_unpainted_fills() {
+        use vectorcraft_doc::appearance::{AppearanceItem, FillLayer};
+
+        let effect = Effect { id: "distort.roughen".into(), params: serde_json::json!({}), visible: true };
+        let fill = FillLayer { effects: vec![effect], ..FillLayer::new(vectorcraft_color::Paint::None) };
+        let path = |id| {
+            let look = Appearance { items: vec![AppearanceItem::Fill(fill.clone())], ..Default::default() };
+            Arc::new(Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look))
+        };
+        let mut n = Node::group(NodeId(1), vec![]);
+        n.kind = NodeKind::Group { children: vec![path(2), path(3)], clip: true };
+        drop_hidden_art(&mut n, ClearShape::default());
+        let left: Vec<usize> = n.children().unwrap().iter().map(|c| c.appearance.items[0].effects().len()).collect();
+        assert_eq!(left, [1, 0], "the clipping path, then the art it clips");
     }
 
     /// A fill around a clip group at 0% opacity paints the region of the clipping path, so the clipped

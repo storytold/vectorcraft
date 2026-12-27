@@ -1,6 +1,6 @@
 //! A geometry effect that can't be applied in full keeps its object: Expand Appearance, Expand,
-//! Outline Stroke, Expand Envelope, Flatten Transparency and the legacy `.ai` writer report it instead
-//! of dropping the effect.
+//! Outline Stroke, Expand Envelope, Flatten Transparency, Rasterize, Vector Halftone and the legacy
+//! `.ai` writer report it instead of dropping the effect.
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{Effect, Node, NodeKind};
@@ -1004,4 +1004,341 @@ fn flatten_transparency_refuses_an_incomplete_effect_of_an_envelope_of_type_that
     });
     s.execute(FLATTEN, &params).unwrap();
     assert!(s.doc().unwrap().doc.node(envelope).is_none_or(|n| n.path_data().is_some()), "the envelope is outlined");
+}
+
+const RASTERIZE: &str = "object.rasterize";
+const RASTERIZE_ERROR: &str = "Rasterize: a geometry effect could not be applied in full";
+
+/// Rasterizes object `id`, which an image then replaces.
+fn rasterizes(s: &mut Session, id: NodeId, case: &str) {
+    let out = s.execute(RASTERIZE, &json!({"ids": [id.0], "ppi": 72})).unwrap();
+    let image = NodeId(out["imageId"].as_u64().unwrap());
+    assert!(matches!(node(s, image).kind, NodeKind::Image(_)), "{case}: {out}");
+    assert!(s.doc().unwrap().doc.node(id).is_none(), "{case}: the image replaces the object");
+}
+
+/// Rasterize changes nothing when an object of any kind has an effect that fails, from the selection
+/// too, or a path has one that stops short. The object rasterizes once the effect is hidden.
+#[test]
+fn rasterize_refuses_each_kind_of_object_with_an_incomplete_effect() {
+    for (kind, effect) in [
+        ("path", missing_plugin()),
+        ("path", copies_out_of_reach(json!({}))),
+        ("compound path", missing_plugin()),
+        ("group", missing_plugin()),
+        ("type", missing_plugin()),
+        ("symbol instance", missing_plugin()),
+    ] {
+        let case = format!("{kind}, {}", effect.id);
+        let mut s = session();
+        let id = object(&mut s, kind);
+        add_effect(&mut s, id, effect);
+        // Only the artboard's part, as an image of all the copies would be too large.
+        let area = [0, 0, 200, 200];
+        refuses(&mut s, RASTERIZE, json!({"ids": [id.0], "ppi": 72, "clipBounds": area}), RASTERIZE_ERROR, &case);
+        select(&mut s, &[id]);
+        refuses(&mut s, RASTERIZE, json!({"ppi": 72, "clipBounds": area}), RASTERIZE_ERROR, &case);
+
+        edit(&mut s, id, |n| n.appearance.effects.last_mut().unwrap().visible = false);
+        rasterizes(&mut s, id, &case);
+    }
+}
+
+/// The image draws a selected object that is hidden, so its effect counts.
+#[test]
+fn rasterize_refuses_an_incomplete_effect_of_a_hidden_selected_object() {
+    let mut s = session();
+    let id = rect(&mut s, 20);
+    add_effect(&mut s, id, missing_plugin());
+    select(&mut s, &[id]);
+    edit(&mut s, id, |n| n.visible = false);
+    refuses(&mut s, RASTERIZE, json!({"ppi": 72}), RASTERIZE_ERROR, "hidden object");
+}
+
+/// The CMYK image of a CMYK document needs whole effects as well.
+#[test]
+fn rasterize_refuses_an_incomplete_effect_in_a_cmyk_document() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+    let id = rect(&mut s, 20);
+    add_effect(&mut s, id, missing_plugin());
+    refuses(&mut s, RASTERIZE, json!({"ids": [id.0], "ppi": 72}), RASTERIZE_ERROR, "CMYK");
+}
+
+/// An effect in the art that an object draws from elsewhere counts: a member of a group, a fill, the
+/// art of a symbol, the tile of a pattern and an opacity mask. A member that is hidden or at 0% opacity
+/// counts only where it still removes the art below it, in a knockout group. A fill at 0% opacity does
+/// not count either.
+#[test]
+fn rasterize_refuses_an_incomplete_effect_in_the_art_of_an_object() {
+    use vectorcraft_doc::appearance::{AppearanceItem, FillLayer};
+
+    for (case, refused) in [
+        ("member", true),
+        ("hidden member", false),
+        ("clear member", false),
+        ("clear member of a knockout group", true),
+        ("fill", true),
+        ("clear fill", false),
+        ("symbol", true),
+        ("pattern", true),
+        ("mask", true),
+    ] {
+        let mut s = session();
+        let (shown, inner) = (rect(&mut s, 20), rect(&mut s, 30));
+        add_effect(&mut s, inner, missing_plugin());
+        let id = match case {
+            "fill" | "clear fill" => {
+                let paint = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+                let opacity = if case == "fill" { 1.0 } else { 0.0 };
+                let row = FillLayer { opacity, effects: vec![missing_plugin()], ..FillLayer::new(paint) };
+                edit(&mut s, shown, |n| n.appearance.items.push(AppearanceItem::Fill(row)));
+                shown
+            }
+            "symbol" => {
+                select(&mut s, &[inner]);
+                s.execute("symbol.new", &json!({"name": "Square"})).unwrap();
+                id_of(&s.execute("symbol.place", &json!({"name": "Square", "x": 100, "y": 100})).unwrap())
+            }
+            "pattern" => {
+                s.execute("object.pattern.make", &json!({"ids": [inner.0], "name": "Tiles", "edit": false})).unwrap();
+                s.execute("paint.setFill", &json!({"ids": [shown.0], "swatch": "Tiles"})).unwrap();
+                shown
+            }
+            "mask" => {
+                s.execute("transparency.makeOpacityMask", &json!({"ids": [shown.0, inner.0]})).unwrap();
+                shown
+            }
+            _ => {
+                select(&mut s, &[shown, inner]);
+                let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+                edit(&mut s, inner, |n| {
+                    n.visible = case != "hidden member";
+                    n.opacity = if case.starts_with("clear") { 0.0 } else { 1.0 };
+                });
+                if case.ends_with("knockout group") {
+                    edit(&mut s, group, |n| n.knockout = vectorcraft_doc::Knockout::On);
+                }
+                group
+            }
+        };
+        if refused {
+            refuses(&mut s, RASTERIZE, json!({"ids": [id.0], "ppi": 72}), RASTERIZE_ERROR, case);
+        } else {
+            rasterizes(&mut s, id, case);
+        }
+    }
+}
+
+/// Art at 0% opacity gives a blank image whatever its effects do, but Create Clipping Mask still clips
+/// to its shape: an effect of a clear object, or of a clear member of a group, then counts.
+#[test]
+fn rasterize_refuses_an_incomplete_effect_of_clear_art_only_with_a_clipping_mask() {
+    for grouped in [false, true] {
+        let mut s = session();
+        let (other, clear) = (rect(&mut s, 20), rect(&mut s, 60));
+        add_effect(&mut s, clear, missing_plugin());
+        edit(&mut s, clear, |n| n.opacity = 0.0);
+        let id = if grouped {
+            select(&mut s, &[other, clear]);
+            id_of(&s.execute("object.group", &json!({})).unwrap())
+        } else {
+            clear
+        };
+        let case = format!("grouped: {grouped}");
+        let params = json!({"ids": [id.0], "ppi": 72, "clippingMask": true});
+        refuses(&mut s, RASTERIZE, params, RASTERIZE_ERROR, &case);
+        rasterizes(&mut s, id, &case);
+    }
+}
+
+/// A clear fill in an opacity mask contributes neither to the pixels nor to the clipping outline.
+#[test]
+fn rasterize_with_a_clipping_mask_allows_an_incomplete_effect_of_a_clear_opacity_mask_fill() {
+    use vectorcraft_doc::appearance::{AppearanceItem, FillLayer};
+
+    let mut s = session();
+    let (art, mask) = (rect(&mut s, 20), rect(&mut s, 30));
+    let paint = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+    let row = FillLayer { opacity: 0.0, effects: vec![missing_plugin()], ..FillLayer::new(paint) };
+    edit(&mut s, mask, |n| n.appearance.items.push(AppearanceItem::Fill(row)));
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [art.0, mask.0]})).unwrap();
+
+    let out = s.execute(RASTERIZE, &json!({"ids": [art.0], "ppi": 72, "clippingMask": true})).unwrap();
+    let image = NodeId(out["imageId"].as_u64().unwrap());
+    assert!(matches!(node(&s, id_of(&out)).kind, NodeKind::Group { clip: true, .. }), "{out}");
+    assert!(matches!(node(&s, image).kind, NodeKind::Image(_)), "{out}");
+}
+
+/// On a page that is a knockout group, an object at 0% opacity removes the art below it, so its effect
+/// counts. It removes nothing when its knockout shape follows its opacity.
+#[test]
+fn rasterize_refuses_an_incomplete_effect_of_clear_art_on_a_knockout_page() {
+    let mut s = session();
+    let (shown, clear) = (rect(&mut s, 20), rect(&mut s, 30));
+    add_effect(&mut s, clear, missing_plugin());
+    edit(&mut s, clear, |n| n.opacity = 0.0);
+    page_knockout(&mut s);
+    let params = json!({"ids": [shown.0, clear.0], "ppi": 72});
+    refuses(&mut s, RASTERIZE, params.clone(), RASTERIZE_ERROR, "knockout page");
+    edit(&mut s, clear, |n| n.knockout_shape = true);
+    s.execute(RASTERIZE, &params).unwrap();
+}
+
+/// A clipping path clips by the shapes its fills' effects give, also where a fill paints nothing.
+#[test]
+fn rasterize_refuses_an_incomplete_effect_of_an_unpainted_fill_of_a_clipping_path() {
+    use vectorcraft_doc::appearance::{AppearanceItem, FillLayer};
+
+    let mut s = session();
+    let (art, clip) = (rect(&mut s, 20), rect(&mut s, 30));
+    let group = id_of(&s.execute("object.clippingMask.make", &json!({"ids": [art.0, clip.0]})).unwrap());
+    let row = FillLayer { effects: vec![missing_plugin()], ..FillLayer::new(vectorcraft_color::Paint::None) };
+    edit(&mut s, clip, |n| n.appearance.items = vec![AppearanceItem::Fill(row)]);
+    refuses(&mut s, RASTERIZE, json!({"ids": [group.0], "ppi": 72}), RASTERIZE_ERROR, "clipping path");
+
+    edit(&mut s, clip, |n| n.appearance.items.clear());
+    rasterizes(&mut s, group, "clipping path without the fill");
+}
+
+/// An effect that can't be applied in clear art does not change what the image covers, nor the part of
+/// the art that `clipBounds` can ask for.
+#[test]
+fn rasterize_covers_clear_art_with_an_incomplete_effect() {
+    let image = |incomplete: bool, clip: Value| {
+        let mut s = session();
+        let (shown, clear) = (rect(&mut s, 20), rect(&mut s, 120));
+        if incomplete {
+            add_effect(&mut s, clear, missing_plugin());
+        }
+        edit(&mut s, clear, |n| n.opacity = 0.0);
+        let mut params = json!({"ids": [shown.0, clear.0], "ppi": 72});
+        params.as_object_mut().unwrap().extend(clip.as_object().unwrap().clone());
+        let out = s.execute(RASTERIZE, &params).unwrap();
+        (out["width"].clone(), out["height"].clone())
+    };
+    for clip in [json!({}), json!({"clipBounds": [125, 25, 135, 35]})] {
+        assert_eq!(image(true, clip.clone()), image(false, clip.clone()), "{clip}");
+    }
+}
+
+const HALFTONE: &str = "object.vectorHalftone";
+const HALFTONE_ERROR: &str = "Vector Halftone: a geometry effect could not be applied in full";
+
+/// Makes object `id` into dots, which then replace it.
+fn halftones(s: &mut Session, id: NodeId, params: Value, case: &str) {
+    select(s, &[id]);
+    let out = s.execute(HALFTONE, &params).unwrap();
+    assert!(out["dots"].as_u64().unwrap() > 0, "{case}: {out}");
+    assert!(s.doc().unwrap().doc.node(id).is_none(), "{case}: the dots replace the object");
+}
+
+/// Vector Halftone changes nothing when a path, compound path, group, type or symbol instance has an
+/// effect that fails, with mono and CMYK screens. The object becomes dots once the effect is hidden.
+#[test]
+fn vector_halftone_refuses_each_kind_of_object_with_an_incomplete_effect() {
+    for kind in ["path", "compound path", "group", "type", "symbol instance"] {
+        for mode in ["mono", "cmyk"] {
+            let case = format!("{kind}, {mode}");
+            let mut s = session();
+            let id = object(&mut s, kind);
+            add_effect(&mut s, id, missing_plugin());
+            select(&mut s, &[id]);
+            refuses(&mut s, HALFTONE, json!({"mode": mode}), HALFTONE_ERROR, &case);
+
+            edit(&mut s, id, |n| n.appearance.effects.last_mut().unwrap().visible = false);
+            halftones(&mut s, id, json!({"mode": mode}), &case);
+        }
+    }
+}
+
+/// An effect in the art that an object draws from elsewhere counts, and one of a hidden member does
+/// not. A member or fill at 0% opacity counts only with Clip to Art, whose outline takes in its shape.
+#[test]
+fn vector_halftone_refuses_an_incomplete_effect_in_the_art_of_an_object() {
+    use vectorcraft_doc::appearance::{AppearanceItem, FillLayer};
+
+    for (case, clip, refused) in [
+        ("member", false, true),
+        ("hidden member", false, false),
+        ("hidden member", true, false),
+        ("clear member", false, false),
+        ("clear member", true, true),
+        ("clear fill", false, false),
+        ("clear fill", true, true),
+        ("symbol", true, true),
+        ("pattern", true, true),
+        ("mask", true, true),
+    ] {
+        let mut s = session();
+        let (shown, inner) = (rect(&mut s, 20), rect(&mut s, 30));
+        let id = match case {
+            "clear fill" => {
+                let paint = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+                let row = FillLayer { opacity: 0.0, effects: vec![missing_plugin()], ..FillLayer::new(paint) };
+                edit(&mut s, shown, |n| n.appearance.items.push(AppearanceItem::Fill(row)));
+                shown
+            }
+            "symbol" => {
+                add_effect(&mut s, inner, missing_plugin());
+                select(&mut s, &[inner]);
+                s.execute("symbol.new", &json!({"name": "Square"})).unwrap();
+                id_of(&s.execute("symbol.place", &json!({"name": "Square", "x": 100, "y": 100})).unwrap())
+            }
+            "pattern" => {
+                add_effect(&mut s, inner, missing_plugin());
+                s.execute("object.pattern.make", &json!({"ids": [inner.0], "name": "Tiles", "edit": false})).unwrap();
+                s.execute("paint.setFill", &json!({"ids": [shown.0], "swatch": "Tiles"})).unwrap();
+                shown
+            }
+            "mask" => {
+                add_effect(&mut s, inner, missing_plugin());
+                s.execute("transparency.makeOpacityMask", &json!({"ids": [shown.0, inner.0]})).unwrap();
+                shown
+            }
+            _ => {
+                select(&mut s, &[shown, inner]);
+                let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+                edit(&mut s, inner, |n| {
+                    n.appearance.effects.push(missing_plugin());
+                    n.visible = case != "hidden member";
+                    n.opacity = if case == "clear member" { 0.0 } else { 1.0 };
+                });
+                group
+            }
+        };
+        let (params, case) = (json!({"clip": clip}), format!("{case}, clip: {clip}"));
+        if refused {
+            select(&mut s, &[id]);
+            refuses(&mut s, HALFTONE, params, HALFTONE_ERROR, &case);
+        } else {
+            halftones(&mut s, id, params, &case);
+        }
+    }
+}
+
+/// With Keep Original the object stays with its effect, so its dots are made of what the canvas draws,
+/// with a warning.
+#[test]
+fn vector_halftone_beside_the_original_warns_of_an_incomplete_effect() {
+    let mut s = session();
+    // The group reaches from 20 to 70 and draws from 80 to 130, over the area of the selection.
+    let id = object(&mut s, "group");
+    let far = rect(&mut s, 160);
+    add_effect(&mut s, id, missing_plugin());
+    add_effect(&mut s, id, Effect { id: "distort.transform".into(), params: json!({"moveH": 60}), visible: true });
+    let before = node(&s, id);
+    select(&mut s, &[id, far]);
+    let out = s.execute(HALFTONE, &json!({"keepOriginal": true})).unwrap();
+    assert!(out["dots"].as_u64().unwrap() > 0, "{out}");
+    assert_eq!(out["warningDetails"], json!(["the dots were made with a geometry effect that could not be applied in full"]));
+    assert_eq!(node(&s, id), before);
+    // The canvas still applies the Transform effect after the one that is missing.
+    let dots = node(&s, id_of(&out)).geometric_bounds().unwrap();
+    assert!((75.0..85.0).contains(&dots.x0), "{dots:?}");
+
+    edit(&mut s, id, |n| n.appearance.effects[0].visible = false);
+    select(&mut s, &[id, far]);
+    let out = s.execute(HALFTONE, &json!({"keepOriginal": true})).unwrap();
+    assert_eq!(out.get("warning"), None, "{out}");
 }

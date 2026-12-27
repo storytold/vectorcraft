@@ -91,7 +91,7 @@ pub mod wraps;
 pub use analysis::{
     Clips, LayersShow, LiveClipWork, carry, carry_with_wrap, clips_by, draws_faces, holds_graphics, in_clipping_path, instance_group,
     instance_group_as_drawn, needs_graphics_art, outline_text_in_place, outlined_text, outlined_text_with_marked_graphics, see_through_images,
-    separate_clipping_type, shows_faces, with_three_d_art,
+    separate_clipping_type, shown_art, shows_faces, with_three_d_art,
 };
 pub use apply::{
     Applied, OutputNotes, Plan, apply, apply_with_repeat_placement, brush_art_shows_transparency, expand_transparent_tile_images,
