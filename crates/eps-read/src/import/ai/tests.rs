@@ -19018,6 +19018,7 @@ fn an_envelope_reads_its_options_and_fidelity() {
                 distort_linear_gradients: false,
                 distort_pattern_fills: false,
                 bounds_margin: [0.0; 4],
+                keep_stroke_weight: false,
             },
         ),
         (
@@ -19030,6 +19031,7 @@ fn an_envelope_reads_its_options_and_fidelity() {
                 distort_linear_gradients: true,
                 distort_pattern_fills: true,
                 bounds_margin: [0.0; 4],
+                keep_stroke_weight: false,
             },
         ),
         (
@@ -19042,6 +19044,7 @@ fn an_envelope_reads_its_options_and_fidelity() {
                 distort_linear_gradients: false,
                 distort_pattern_fills: true,
                 bounds_margin: [0.0; 4],
+                keep_stroke_weight: false,
             },
         ),
     ] {
@@ -19093,6 +19096,42 @@ fn an_envelope_saved_with_its_stroke_maps_from_the_stroked_box() {
             "{src:?}"
         );
     }
+}
+
+/// An envelope with Distort Appearance whose drawn art has a path's stroke at its own weight, in a
+/// mesh a third as high as the contents, opens with strokes that keep their weight. One whose
+/// drawn art has the stroke bent with the rest opens without that.
+#[test]
+fn an_envelope_drawn_with_an_unbent_stroke_keeps_the_stroke_weight() {
+    let mesh = straight_mesh(1, 1, (120.0, 20.0));
+    let flat = |y0: f64, y1: f64| format!("{RED}{}f\n", rect_path(35.0, y0, 165.0, y1));
+    // 5 pt of stroke past the grid at the top and bottom, and a third of that.
+    for (drawn, keeps) in [(flat(15.0, 45.0), true), (flat(20.0 - 5.0 / 3.0, 40.0 + 5.0 / 3.0), false)] {
+        let r = read_ok(&layer(&envelope_of(&mesh, ENVELOPE_KEYS, &stroked_content(), 2, &drawn)));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{a:#?}");
+        assert!(r.warnings.is_empty(), "keeps {keeps}: {:?}", r.warnings);
+        let (content, .., options) = live_envelope(&a[0]);
+        assert_eq!((options.distort_appearance, options.keep_stroke_weight), (true, keeps));
+        assert_eq!(content[0].appearance.stroke_width(), 10.0);
+    }
+}
+
+/// A warp whose file keeps its contents at another size than its drawn art, as after it was scaled,
+/// opens as a mesh envelope on the grid the file saves for it, with its contents at their size.
+#[test]
+fn a_warp_with_contents_of_another_size_opens_on_its_saved_grid() {
+    use vectorcraft_doc::live::EnvelopeKind;
+    let drawn = format!("{RED}{}f\n", rect_path(40.0, 20.0, 100.0, 50.0));
+    let body = envelope_of(&straight_mesh(1, 1, (60.0, 30.0)), &warp_keys(1, 0.5, 0.0, 0.0, 0), &envelope_content(), 1, &drawn);
+    let r = read_ok(&layer(&body));
+    let a = art(&r.doc);
+    assert_eq!(a.len(), 1, "{a:#?}");
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let (content, kind, ..) = live_envelope(&a[0]);
+    assert!(matches!(kind, EnvelopeKind::Mesh { .. }), "{kind:?}");
+    let b = content[0].geometric_bounds().unwrap();
+    assert!((b.width() - 120.0).abs() < 1e-6 && (b.height() - 60.0).abs() < 1e-6, "{b:?}");
 }
 
 /// With Distort Appearance off the stroke is drawn after the distortion: the envelope maps from the
@@ -21213,6 +21252,91 @@ fn a_smooth_color_blend_comes_in_with_its_drawn_steps() {
         assert_eq!(spec.spacing, BlendSpacing::SmoothColor);
         assert_eq!(vectorcraft_doc::blend::blend_expand(children, spec).len(), between + 2);
         assert!(!warnings.iter().any(|w| w == super::blend::DRAWN), "{between}: {warnings:?}");
+    }
+}
+
+/// A Smooth Color blend of two keys that counts 254 steps comes in live where the file draws one or
+/// two fewer, and stays its drawn steps where it draws three fewer, or one fewer with the steps far
+/// apart or at different sizes. One that counts 9 steps keeps its 8 drawn steps.
+#[test]
+fn a_smooth_color_blend_comes_in_with_a_rounded_step_count() {
+    use vectorcraft_doc::live::BlendSpacing;
+    let (red, blue) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let cases = [(blue, 253, 200.0, true), (blue, 252, 200.0, true), (blue, 251, 200.0, false), (blue, 253, 2000.0, false), (red, 8, 200.0, false)];
+    for (to, between, apart, live) in cases {
+        let record = blend_record_spaced(&['A', 'B'], 0, 4.0, between as u32);
+        let spine = format!("%_10 50 m\n%_{} 50 L\n", 10.0 + apart);
+        let body = blend_file_apart(&spine, [Some("A"), Some("B")], &record, red, to, apart, between);
+        let (blend, warnings) = read_blend(&body);
+        assert_eq!(warnings.iter().any(|w| w == super::blend::DRAWN), !live, "{between}: {warnings:?}");
+        match &blend.kind {
+            NodeKind::Blend { spec, .. } => assert!(live && spec.spacing == BlendSpacing::SmoothColor, "{between}: {spec:?}"),
+            other => assert!(!live && blend.children().is_some_and(|c| c.len() == between + 2), "{between}: {other:?}"),
+        }
+    }
+
+    let between = 253;
+    let record = blend_record_spaced(&['A', 'B'], 0, 4.0, between as u32);
+    let body = blend_file_apart("%_10 50 m\n%_210 50 L\n", [Some("A"), Some("B")], &record, red, blue, 200.0, between);
+    let body = body.replacen(&square(100.0, 40.0, 20.0, [0.5, 0.0, 0.5], false), &square(70.0, 10.0, 80.0, [0.5, 0.0, 0.5], false), 1);
+    let (blend, warnings) = read_blend(&body);
+    assert!(warnings.iter().any(|w| w == super::blend::DRAWN), "{warnings:?}");
+    let NodeKind::Group { children, .. } = &blend.kind else { panic!("{:?}", blend.kind) };
+    assert_eq!(children.len(), between + 2);
+    assert!(children.iter().any(|step| step.geometric_bounds().is_some_and(|bounds| bounds.width() > 20.0)));
+}
+
+/// A Smooth Color blend of two keys of one color counts its steps by distance, which the file saves
+/// as it is: it comes in live with the 99 steps it counts, and stays its drawn steps with 97.
+#[test]
+fn a_smooth_color_blend_of_one_color_needs_its_own_step_count() {
+    let red = [1.0, 0.0, 0.0];
+    for (between, live) in [(99, true), (97, false)] {
+        let record = blend_record_spaced(&['A', 'B'], 0, 4.0, between as u32);
+        let body = blend_file_apart("%_10 50 m\n%_2010 50 L\n", [Some("A"), Some("B")], &record, red, red, 2000.0, between);
+        let (blend, warnings) = read_blend(&body);
+        assert_eq!(matches!(blend.kind, NodeKind::Blend { .. }), live, "{between}: {warnings:?}");
+        assert_eq!(warnings.iter().any(|w| w == super::blend::DRAWN), !live, "{between}: {warnings:?}");
+    }
+}
+
+/// Steps drawn on a curved spine come in live whether they are at even arc lengths or at even
+/// parameters of the curve, with the setting that lays them out there. Steps at neither stay drawn.
+#[test]
+fn a_blend_on_a_curved_spine_comes_in_with_its_steps_where_drawn() {
+    use kurbo::{ParamCurve, ParamCurveArclen};
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+    let (red, blue) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    // From the left key's center straight up, then over to the right one: short and long handles.
+    let curve = kurbo::CubicBez::new((10.0, 50.0), (10.0, 60.0), (210.0, 250.0), (210.0, 50.0));
+    let spine = "%_10 50 m\n%_10 60 210 250 210 50 C\n";
+    let at_steps = |place: &dyn Fn(f64) -> Point| {
+        let mut art = format!("%_0 Ae\n%_u\n{}", square(0.0, 40.0, 20.0, red, true));
+        art += &blend_part("K", Some("A"));
+        art += &square(200.0, 40.0, 20.0, blue, true);
+        art += &blend_part("K", Some("B"));
+        art += &format!("{spine}%_N\n{}%_U\n%_9 () XW\nu\n", blend_part("S", None));
+        for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let c = place(t);
+            art += &square(c.x - 10.0, c.y - 10.0, 20.0, [1.0 - t, 0.0, t], false);
+        }
+        art + "U\n9 () XW\n0 Ae\n" + &blend_record(&['A', 'B'])
+    };
+    let length = curve.arclen(1e-6);
+    let by_length = |t: f64| curve.eval(curve.inv_arclen(t * length, 1e-6));
+    let by_parameter = |t: f64| curve.eval(t);
+    assert!(by_length(0.5).distance(by_parameter(0.5)) > 5.0);
+    let between = |t: f64| by_length(t).midpoint(by_parameter(t));
+    let places: [(&str, &dyn Fn(f64) -> Point, Option<bool>); 3] =
+        [("arc length", &by_length, Some(false)), ("parameter", &by_parameter, Some(true)), ("neither", &between, None)];
+    for (what, place, even) in places {
+        let (blend, warnings) = read_blend(&at_steps(place));
+        let spec: Option<&BlendSpec> = match &blend.kind {
+            NodeKind::Blend { spec, .. } => Some(spec),
+            _ => None,
+        };
+        assert_eq!(spec.map(|s| s.even_along_curves), even, "{what}: {warnings:?}");
+        assert!(spec.is_none_or(|s| s.spacing == BlendSpacing::Steps(3)), "{what}: {spec:?}");
     }
 }
 

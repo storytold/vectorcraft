@@ -1024,6 +1024,7 @@ pub(super) fn blend_replace_spine(s: &mut Session, _: &Value) -> Result<Value> {
             spec.no_spine = false;
             spec.spine = Some(spine);
             spec.key_anchors.clear();
+            spec.even_along_curves = false;
             keys_to_spine(children, spec);
         }
         sel.set([b]);

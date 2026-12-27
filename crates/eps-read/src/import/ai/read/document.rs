@@ -11,7 +11,7 @@ use super::{
 };
 use crate::import::ai::obj::ReadAs;
 use crate::import::ai::type_paint::NewNames;
-use crate::import::ai::{NameEncoding, StepRoom, for_copies};
+use crate::import::ai::{EVEN_ALONG_CURVES_KEY, NameEncoding, StepRoom, for_copies};
 use vectorcraft_doc::graph::{MAX_GRAPH_CATEGORIES, MAX_GRAPH_CSV, MAX_GRAPH_SERIES, drop_blank_data, value_csv};
 use vectorcraft_doc::separated::MAX_NAME;
 use vectorcraft_doc::{DataSet, DataValue, GraphicStyle, Guide, ImageBlob, PatternDef, Symbol, TextWrap, Variable, VariableKind, Variables};
@@ -1626,7 +1626,14 @@ impl<'a> Reader<'a> {
             && let Some(id) = self.last_object().map(|n| n.id)
             && self.blend_roles.len() < 100_000
         {
-            self.blend_roles.insert(id, (kind, o.text("ShapeBlendPathID")));
+            let detail = match kind.as_str() {
+                "K" => o.text("ShapeBlendPathID"),
+                "S" if matches!(o.get(EVEN_ALONG_CURVES_KEY), Some([V::Num(on), V::Name(ty)]) if *on == 1.0 && ty == "Bool") => {
+                    Some(EVEN_ALONG_CURVES_KEY.to_string())
+                }
+                _ => None,
+            };
+            self.blend_roles.insert(id, (kind, detail));
         }
         // An envelope (a distortion, `AIDeformStyle` / `DeformValue`) is written on `%_` lines as
         // a group holding the mesh that shapes it (or its contents, while they are being edited);

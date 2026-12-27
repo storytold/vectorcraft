@@ -1,8 +1,9 @@
 //! Envelopes (see [`crate::ai_editing`] for the form), written in the form VectorCraft's `.ai`
 //! reader opens as live envelopes again: on `%_` lines a group holding the grid that shapes the
 //! envelope (while its contents are edited, the contents), then that group's `/ArtDictionary` with
-//! Envelope Options as a bit word (`AIDeformOptionsKey`), Fidelity (`AIDeformFidelityKey`), Edit
-//! Contents (`AIDeformEditModeKey`), a warp's style, bend, distortions and orientation
+//! Envelope Options as a bit word (`AIDeformOptionsKey`), Keep Stroke Weight when on
+//! (`VectorCraftKeepStrokeWeight`), Fidelity (`AIDeformFidelityKey`), Edit Contents
+//! (`AIDeformEditModeKey`), a warp's style, bend, distortions and orientation
 //! (`DeformStyle`, `DeformValue`, `DeformHoriz`, `DeformVert`, `Rotate`), with Distort Appearance
 //! the size of the box the contents map from (`AIDeformArtWidthKey`, `AIDeformArtHeightKey`), the
 //! contents in an `X=` … `X+` block (in a symbol's art, in the canvas's space with y down; while
@@ -26,7 +27,9 @@ use vectorcraft_doc::{Node, NodeKind};
 
 use super::styles::{StyledMap, styled_contents};
 use super::{EnvelopeContents, MAX_NEST, Writer, Xy, hide};
-use crate::import::{DEFORM_PLUGIN, EnvelopeGridPoint as GridPoint, envelope_outline, envelope_upright, holds_type, warp_number};
+use crate::import::{
+    DEFORM_PLUGIN, EnvelopeGridPoint as GridPoint, KEEP_STROKE_WEIGHT_KEY, envelope_outline, envelope_upright, holds_type, warp_number,
+};
 use crate::ps;
 
 pub(in crate::ai_editing) const ENVELOPES: &str = "envelopes whose type is threaded, has text wrap options or is written as its outlines, envelopes holding symbols painted with freeform gradients or gradients along or across strokes, envelopes without contents, envelopes of objects with geometry or Pathfinder effects or a group's own fills and strokes, envelopes in opacity masks, pattern tiles, art cut to a clipping object or other envelopes' contents, envelopes in a turned or mirrored frame, warps drawn without their style's net, meshes and top objects that the data would open in another shape, envelopes with a Fidelity that isn't a whole number, envelopes that map from a box other than their contents' bounds with or without strokes or keep bounds margins with Distort Appearance off, envelopes after the first 256 envelopes, images with a Warp or a Transform, paths with a Warp and objects of type with a Warp, and envelopes nested more than 8 deep are written as their art in the editing data for other apps";
@@ -94,6 +97,9 @@ fn record(
         | bit(!options.anti_alias, 16)
         | bit(options.preserve_shape == PreserveShape::ClippingMask, 17);
     let _ = writeln!(keys, "{word} /Int (AIDeformOptionsKey) ,");
+    if options.keep_stroke_weight {
+        let _ = writeln!(keys, "1 /Bool ({KEEP_STROKE_WEIGHT_KEY}) ,");
+    }
     let _ = writeln!(keys, "{} /Int (AIDeformFidelityKey) ,", fidelity as i64);
     let _ = writeln!(keys, "{} /Bool (AIDeformEditModeKey) ,", u8::from(editing));
     let real = |keys: &mut String, v: f64, key: &str| {

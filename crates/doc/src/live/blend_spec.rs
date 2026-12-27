@@ -107,6 +107,12 @@ pub struct BlendSpec {
     /// evenly along the spine by arc length (Replace Spine).
     #[serde(default, rename = "keyAnchors", skip_serializing_if = "Vec::is_empty")]
     pub key_anchors: Vec<u32>,
+    /// The steps between two keys pinned to the spine's anchors (`key_anchors`) go evenly by the
+    /// curve parameter of the spine's segments, so they sit closer together where a curve's
+    /// handles are short. Off: evenly by arc length. The `.ai` reader sets it for a blend whose
+    /// file draws its steps so.
+    #[serde(default, rename = "evenAlongCurves", skip_serializing_if = "is_false", deserialize_with = "lenient_bool")]
+    pub even_along_curves: bool,
     /// Per key object, the anchor the blend starts from (Blend tool clicks on anchor points),
     /// counted through the key's paths and their subpaths in order
     /// ([`crate::blend::start_paths`]); `None`: chosen so closed shapes don't twist.

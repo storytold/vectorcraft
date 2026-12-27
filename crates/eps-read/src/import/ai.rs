@@ -45,8 +45,8 @@ pub use blend::blend_lays_turned;
 pub use blend::blend_work;
 pub(crate) use blend::{DRAWN as BLEND_DRAWN, DrawnSteps, StepRoom, TypedBlends, for_copies, keep_rescaled_steps, scaled_distance};
 pub use blend::{
-    MAX_BLEND_OBJECTS, MAX_KEY_SLOTS, MAX_KEYS as MAX_BLEND_KEYS, MAX_TYPED_BLENDS, PLUGIN as BLEND_PLUGIN, blend_reads, holds_blend, holds_type,
-    laid_cost, nested_cost, same_steps_scaled, texts_in, type_as_read, wrapped_around,
+    EVEN_ALONG_CURVES_KEY, MAX_BLEND_OBJECTS, MAX_KEY_SLOTS, MAX_KEYS as MAX_BLEND_KEYS, MAX_TYPED_BLENDS, PLUGIN as BLEND_PLUGIN, blend_reads,
+    holds_blend, holds_type, laid_cost, nested_cost, same_steps_scaled, texts_in, type_as_read, wrapped_around,
 };
 pub(crate) use brush::art_weight;
 pub use brush::{
@@ -69,10 +69,10 @@ pub(crate) use envelope::{
     ClipBoxes, MASKED_LOOKS_DRAWN, SymbolArt, TypedSettled, WARPED_TYPE_KEPT, WarpedType, shown_bounds, undrawn, without_clear_art,
 };
 pub use envelope::{
-    CopyChecks, GridPoint as EnvelopeGridPoint, MAX_CHECKED, PLUGIN as DEFORM_PLUGIN, WARPED_TYPE_DRAWN, WarpedTypeSave, copies as transform_copies,
-    last_copy_shows, outline as envelope_outline, replaceable, upright as envelope_upright, warps,
+    CopyChecks, GridPoint as EnvelopeGridPoint, KEEP_STROKE_WEIGHT_KEY, MAX_CHECKED, PLUGIN as DEFORM_PLUGIN, WARPED_TYPE_DRAWN, WarpedTypeSave,
+    copies as transform_copies, last_copy_shows, outline as envelope_outline, replaceable, upright as envelope_upright, warps,
 };
-pub(crate) use envelope::{MAX_ANY as ENVELOPE_MAX_ANY, MAX_SOLID as ENVELOPE_MAX_SOLID};
+pub(crate) use envelope::{MAX_SOLID as ENVELOPE_MAX_SOLID, fitted_any};
 pub use envelope::{aligns_dashes, dashed_path_opens_live, dashed_type_opens_live};
 #[cfg(test)]
 pub(crate) use frames::TEXT_FRAME_SCANS;

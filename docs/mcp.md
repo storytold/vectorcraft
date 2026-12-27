@@ -28913,6 +28913,11 @@ is off, the content maps from its geometric bounds. Leaving Edit Contents measur
 strokes reach differently than when Edit Contents began, and always for an envelope whose file opened in Edit Contents.
 New envelopes have no margins, and no command sets them.
 
+With `keepStrokeWeight`, which needs `distortAppearance` and goes off with it, the strokes of paths in an envelope paint along the distorted paths
+at their own weight, as those of type do, and geometry effects still bend. An envelope opened from a `.ai` that draws
+its strokes so has it on. `object.envelope.options` sets it, and `object.envelope.info` reports it when it is on. New
+envelopes have it off.
+
 `object.envelope.release` gives back the content and the envelope's shape (a grey gradient mesh for warp and mesh
 envelopes, the path for a top-object envelope); the content keeps the envelope's opacity, blend mode and opacity mask
 (a group around it carries them when there are several objects). An envelope with effects of its own gives the content

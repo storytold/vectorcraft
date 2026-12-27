@@ -3442,6 +3442,7 @@ fn held_back(frame: &Frame<'_>, view: &mut PageView, doc: &Document, drawn: &[(N
             continue;
         }
         let on = bounds.map_or(vec![], |b| pages_touched(b, &pages, 1.0));
+        let most = bounds.map_or(0.0, ai::fitted_any);
         let mut added = spent.clone();
         let mut fits = true;
         for (i, ink) in view.inked(&one, &on) {
@@ -3451,7 +3452,7 @@ fn held_back(frame: &Frame<'_>, view: &mut PageView, doc: &Document, drawn: &[(N
             let Some((a, s)) = added.get_mut(i) else { return all };
             *a += any;
             *s += solid;
-            fits &= any as f64 <= inked * ai::ENVELOPE_MAX_ANY
+            fits &= any as f64 <= inked * most
                 && solid as f64 <= inked * ai::ENVELOPE_MAX_SOLID
                 && *a as f64 <= pixels * MAX_DIFFERENCE / 2.0
                 && *s as f64 <= pixels * MAX_SOLID_DIFFERENCE / 2.0;
