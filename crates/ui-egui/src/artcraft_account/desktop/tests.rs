@@ -24,7 +24,7 @@ impl Runtime {
     /// Shows the listed account before its sign-in is read.
     pub(crate) fn show_listed(app: &mut VectorcraftApp, ctx: &Context, id: &str, name: &str) {
         let job = app.artcraft_account.last_job;
-        app.artcraft_account.read = Some(Reading { job, cancel: CancelToken::new(), asked: false });
+        app.artcraft_account.read = Some(Reading { job, cancel: CancelToken::new(), asked: false, opened: false });
         take(app, None, ctx, Update { job, news: News::Listed(Who::new(id.to_owned(), name).unwrap()) });
         app.artcraft_account.read = None;
     }
@@ -32,6 +32,8 @@ impl Runtime {
 
 include!("../../tests/support/artcraft_account/desktop/tests.rs");
 
+/// A session of the account noor.
+const NOOR_SESSION: &str = "needle-session.of_noor";
 const DEVICE: &str = "needle-device-0123456789abcdefghijklmnopqrs";
 const LINK: &str = "https://app.getartcraft.com/login/desktop#approval_token=needle-approval-0123456789abcdefghijklmnopq";
 const CREATE: &str = "/v1/login_challenges/create";
@@ -75,6 +77,7 @@ struct Service {
     next: Mutex<VecDeque<(&'static str, Reply)>>,
     /// The next request for this path waits for its answer here.
     held: Mutex<Option<(&'static str, Receiver<Reply>)>>,
+    arrives: Condvar,
     /// What it answers for other paths, every time. One that ends in `/` stands for every path under it.
     also: Mutex<HashMap<&'static str, Reply>>,
     /// Requests for the paths that start with this wait until it is open again.
@@ -111,6 +114,13 @@ impl Service {
         send
     }
 
+    /// Waits for the request held by [`Self::hold_at`].
+    #[track_caller]
+    fn wait_for_held(&self) {
+        let wait = self.arrives.wait_timeout_while(self.held.lock().unwrap(), GIVE_UP, |held| held.is_some()).unwrap().1;
+        assert!(!wait.timed_out(), "the held request never arrived");
+    }
+
     fn count(&self, path: &str) -> usize {
         self.asked.lock().unwrap().iter().filter(|(asked, _)| asked == path).count()
     }
@@ -128,6 +138,7 @@ impl Service {
         drop(self.opens.wait_while(self.shut.lock().unwrap(), |shut| shut.is_some_and(|paths| path.starts_with(paths))).unwrap());
         let held = self.held.lock().unwrap().take_if(|(at, _)| *at == path);
         if let Some((_, held)) = held {
+            self.arrives.notify_all();
             return held.recv().unwrap_or(None);
         }
         let mut next = self.next.lock().unwrap();
@@ -146,6 +157,7 @@ impl Service {
             })),
             POLL => approved(),
             CHECK if session == SESSION => ok(json!({"success": true, "logged_in": true, "user": {"user_token": "user_1", "username": "mira"}})),
+            CHECK if session == NOOR_SESSION => ok(json!({"success": true, "logged_in": true, "user": {"user_token": "user_2", "username": "noor"}})),
             LOGOUT => ok(json!({"success": true})),
             CREDITS if session == SESSION => {
                 ok(json!({"success": true, "free_credits": 0, "monthly_credits": 312, "banked_credits": 200, "sum_total_credits": 512}))
@@ -226,6 +238,13 @@ fn saved(id: &str, name: &str, session: &str) -> SavedSignIn {
 impl Kept {
     fn refuse(&self, how: &AtomicBool) -> Result<(), Error> {
         if how.load(Ordering::SeqCst) { Err(Error::new(ErrorKind::Storage, "refused")) } else { Ok(()) }
+    }
+
+    /// Keeps the next reading of the session waiting until the test lets go of what this gives.
+    fn hold(&self) -> Sender<()> {
+        let (let_go, slow) = channel();
+        *self.slow.lock().unwrap() = Some(slow);
+        let_go
     }
 
     fn holds_session(&self) -> bool {
