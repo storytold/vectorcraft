@@ -25397,7 +25397,12 @@ size, turn and baseline: those of up to three matched letters in its row that li
 For an image with matched letters, each shape tries up to four fonts. Fonts that fit the letters beside the shape come
 first, ranked by how many of those letters they fit, then by the least summed leftover distance. The image's fonts fill
 any remaining slots in the same vote order across all its matched letters, with each font tried once. If no letter in
-the image matched, the loaded fonts are tried. A shape that fits a whole glyph in the fonts tried for it is read as one
+the image matched, the loaded fonts are tried. When there are more than five of them, their Latin letters, digits, signs and
+punctuation are compared first, and all their characters only for a shape that those do not read, so the thousands of
+characters of a Chinese or Japanese font do not take the comparisons of the others. A shape that a glyph of any script
+fits whole is still read as that glyph. United outlines are read the same way, and one whose pieces of ink do not read as
+lettering in one font with Latin letters is compared with all characters.
+A shape that fits a whole glyph in the fonts tried for it is read as one
 letter. Otherwise, the closest split reading is taken. A shape that fits only combining marks stays whole and does
 not count as a neighboring letter. A font only gets a vote for a shape if it fits a glyph other than a combining mark.
 A shape that needs cuts stays in the image when it reads about as well with other cuts, when every glyph it reads as
@@ -25410,7 +25415,9 @@ needs cuts stays in the image. Two limits do not set `truncated`: a lookup that 
 comparisons keeps the glyphs it found, having compared the outlines closest in proportion first, and a shape with more than
 8 narrow places can become type when the cuts tried give a reading. These rules are VectorCraft's own.
 Conversion sets every split letter in the first font in the shape's priority order that reads all of them, or in the
-closest reading's font if the image had no matched letters. The font list and scan keep every font that reads all its letters.
+closest reading's font if the image had no matched letters. Of fonts that read those letters about as closely (within a tenth
+of `tolerance`), as fonts that share drawings do, the first one compared is set: the families in `fonts`, the document's
+fonts, then the other loaded fonts. United outlines without a font vote from other shapes follow the same rule. The font list and scan keep every font that reads all its letters.
 As with other letters traced from an image, a cut letter stays in the image if its type would draw differently from the image.
 The letters on either side can still become type.
 The search for similar fonts to download compares letters that touch as one shape.
