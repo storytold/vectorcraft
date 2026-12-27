@@ -1229,7 +1229,7 @@ impl<'a> Reader<'a> {
                 };
                 alike.then_some(ap)
             }
-            Some(ap) if brushes_apart(object, &ap, |name| paints.brush(name)) => {
+            Some(ap) if brushes_apart(object, &ap, |name| paints.brush(name), &self.brushes_kept.art) => {
                 let layer = self.doc.alloc_id();
                 let shared = Shared { patterns: &self.doc.patterns, images: &self.doc.images, ppi: self.styles_ppi };
                 let alike = brushed_as_look((object, look, hidden), &ap, &paints, (ids, states), (layer, &shared), &mut self.brush_checks);
@@ -2627,11 +2627,16 @@ fn put_back_alike(
 }
 
 /// Does `appearance`, on `object`, stroke with a brush at settings of the stroke's own, at a width that
-/// varies, with art scaled proportionately or under effects that its brush is checked with
-/// ([`crate::import::ai::brush::drawn_apart`], which takes `brush`)? Not on type, whose look is drawn
-/// on outlines that the object doesn't have yet.
-fn brushes_apart<'a>(object: &Node, appearance: &Appearance, brush: impl Fn(&str) -> Option<&'a super::super::brush::BrushDraft>) -> bool {
-    let apart = |s: &StrokeLayer| super::super::brush::drawn_apart(s, &appearance.effects, &brush);
+/// varies, with art scaled proportionately or with strokes in it, or under effects that its brush is
+/// checked with ([`crate::import::ai::brush::drawn_apart`], which takes `brush` and `arts`)? Not on
+/// type, whose look is drawn on outlines that the object doesn't have yet.
+fn brushes_apart<'a>(
+    object: &Node,
+    appearance: &Appearance,
+    brush: impl Fn(&str) -> Option<&'a super::super::brush::BrushDraft>,
+    arts: &HashMap<String, super::super::brush::BrushArt>,
+) -> bool {
+    let apart = |s: &StrokeLayer| super::super::brush::drawn_apart(s, &appearance.effects, &brush, arts);
     slot_of(object.name.as_deref()).is_none() && appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if apart(s)))
 }
 
