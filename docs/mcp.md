@@ -16293,8 +16293,9 @@ every shape still unmeasured when one run reaches its limit of work; the reply's
 ## Smooth
 
 `object.path.smooth` smooths the selected paths (or the objects in `ids`), compound path members included, as one undo
-step. `level` is the Smooth slider's, a whole number from 0 (minimum smoothing: the path stays within 0.1% of its longer
-side) to 100 (maximum smoothing); `auto: true` (Auto-Smooth) uses level 50, the default. Each path is smoothed along
+step. `level` is the Smooth slider's, a whole number from 0 (exact no-op) to 100 (maximum smoothing); `auto: true`
+(Auto-Smooth) picks an adaptive level in 15..=65 from the targeted paths' irregularity, while omitting both `level` and
+`auto` defaults to level 50. Each path is smoothed along
 its length, more the higher the level (none at level 0), so jags go first and then bumps and waves, and at level 100
 the waves along a path flatten towards one bend. It is then refitted with curves, keeping a corner only where it turns
 back on itself; with anchor points or segments of a path direct-selected (and no `ids`), only the sections between
@@ -16313,7 +16314,7 @@ keeps the segment's direction when the smoothed path there turns back by 90° or
 path, the curve keeps the direction of the part outside the drag. A segment leading out of the stretch that is within
 `radius` of the drag for no more than 1/64 of `radius` from the stretch's anchor is left as it is, and the stretch ends
 at that anchor, so a call that reaches an anchor an earlier call added at the edge of its reach does not split the
-segment beyond it again (the 1/64 share is VectorCraft's own value). `object.path.smooth` and Simplify keep each end's direction.
+segment beyond it again (the 1/64 share is VectorCraft's own value). Simplify (and selected runs of `object.path.smooth` that meet a smooth anchor) keep each end's direction.
 
 `path.smoothRegion` keeps an anchor as a corner where the path turns by more than 57.5° (an angle inside the corner
 under 122.5°) at the anchor and also over `radius` and over twice `radius` on either side of it (on a closed path that the drag reaches all the
@@ -16369,11 +16370,13 @@ are VectorCraft's own.
 
 In the desktop app, Object › Path › Smooth, the canvas context menu's Smooth… (listed while the selection holds a
 path) and the Contextual Task Bar's Smooth (with a path selected whole with the Direct Selection tool) open the
-canvas popover (`ui.menuDialog {command: "object.path.smooth"}`) with a slider for `level` (0..100) at the
-Auto-Smooth level. The canvas previews the result. Enter or a click outside the popover keeps the result, recording one undo step if the paths changed and none otherwise;
+canvas popover (`ui.menuDialog {command: "object.path.smooth"}`) with a slider for `level` (0..100) starting at `0`
+(untouched) until moved or Auto-Smooth is clicked. Once changed, the canvas previews the result. Enter, the Close
+button, or a click outside the popover keeps the result, recording one undo step if the paths changed and none otherwise;
 Escape restores the paths. `ui.inspect` lists the popover as dialog `smoothSlider` with field `level`. `ui.dialog.set`
 moves the slider and refuses a level outside 0..100, `ui.dialog.confirm` keeps the result as Enter does, and
-`ui.dialog.cancel` restores the paths as Escape does. `ui.smoothAuto` moves the open slider back to the Auto-Smooth level.
+`ui.dialog.cancel` restores the paths as Escape does. `ui.smoothAuto` applies Auto-Smooth's adaptive level to the open
+slider and previews it.
 
 ## Circle through two or three points
 
@@ -25403,7 +25406,12 @@ size, turn and baseline: those of up to three matched letters in its row that li
 For an image with matched letters, each shape tries up to four fonts. Fonts that fit the letters beside the shape come
 first, ranked by how many of those letters they fit, then by the least summed leftover distance. The image's fonts fill
 any remaining slots in the same vote order across all its matched letters, with each font tried once. If no letter in
-the image matched, the loaded fonts are tried. A shape that fits a whole glyph in the fonts tried for it is read as one
+the image matched, the loaded fonts are tried. When there are more than five of them, their Latin letters, digits, signs and
+punctuation are compared first, and all their characters only for a shape that those do not read, so the thousands of
+characters of a Chinese or Japanese font do not take the comparisons of the others. A shape that a glyph of any script
+fits whole is still read as that glyph. United outlines are read the same way, and one whose pieces of ink do not read as
+lettering in one font with Latin letters is compared with all characters.
+A shape that fits a whole glyph in the fonts tried for it is read as one
 letter. Otherwise, the closest split reading is taken. A shape that fits only combining marks stays whole and does
 not count as a neighboring letter. A font only gets a vote for a shape if it fits a glyph other than a combining mark.
 A shape that needs cuts stays in the image when it reads about as well with other cuts, when every glyph it reads as
@@ -25416,7 +25424,9 @@ needs cuts stays in the image. Two limits do not set `truncated`: a lookup that 
 comparisons keeps the glyphs it found, having compared the outlines closest in proportion first, and a shape with more than
 8 narrow places can become type when the cuts tried give a reading. These rules are VectorCraft's own.
 Conversion sets every split letter in the first font in the shape's priority order that reads all of them, or in the
-closest reading's font if the image had no matched letters. The font list and scan keep every font that reads all its letters.
+closest reading's font if the image had no matched letters. Of fonts that read those letters about as closely (within a tenth
+of `tolerance`), as fonts that share drawings do, the first one compared is set: the families in `fonts`, the document's
+fonts, then the other loaded fonts. United outlines without a font vote from other shapes follow the same rule. The font list and scan keep every font that reads all its letters.
 As with other letters traced from an image, a cut letter stays in the image if its type would draw differently from the image.
 The letters on either side can still become type.
 The search for similar fonts to download compares letters that touch as one shape.

@@ -1,17 +1,17 @@
-//! Object › Path › Smooth's slider, as the Smooth slider help page describes
-//! (https://helpx.adobe.com/illustrator/desktop/draw-shapes-and-paths/modify-paths/refine-path-segments-with-the-smooth-slider.html):
-//! the strip of Simplify's slider (`simplify_slider::Strip`) with Auto-Smooth and a slider from
-//! minimum smoothing (left) to maximum smoothing (right). While it is open the canvas previews
-//! `object.path.smooth {level}`; Enter or a click outside the strip keeps the result as one undo
-//! step, and Escape puts the paths back. It opens at Auto-Smooth's level, as Simplify's slider
-//! opens at Auto-Simplify's (VectorCraft's choice: the page doesn't say where it starts).
+//! Object › Path › Smooth's slider: the strip of Simplify's slider (`simplify_slider::Strip`)
+//! with a vertical move grip to reposition it on the canvas, Auto-Smooth, minimum/maximum
+//! smoothing endpoint icons, a slider from `0` (untouched) to `100` (maximum smoothing), a
+//! percentage readout, and a Close button. While it is open the canvas previews
+//! `object.path.smooth {level}`; Enter, Close, or a click outside the strip keeps the result as
+//! one undo step (or none when unchanged at `0`), and Escape puts the paths back. It opens at `0`
+//! so paths stay untouched until the user moves the slider or clicks Auto-Smooth.
 
 use serde_json::Value;
 
 use super::simplify_slider::{self, StripKind};
 use crate::VectorcraftApp;
 
-/// Opens the Smooth slider at Auto-Smooth's level.
+/// Opens the Smooth slider at `0` (untouched).
 pub fn open(app: &mut VectorcraftApp) {
     simplify_slider::open(app, StripKind::Smooth);
 }

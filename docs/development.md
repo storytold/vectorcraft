@@ -723,7 +723,7 @@ An event of a plug-in tool and an event handler (`vc_event`) end after 200 ms, w
 vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
 ```
 
-The rule looks for a manifest with `"kind": "tool"`, for `vc_event` in a string, and for calls of `tool`, `tool_keeping_input` and `reacting` of `vectorcraft_plugins::wat`. It names the first of these places in a file. A change to any of them, or to the test around it, counts. A parent module edit counts if the file had no hit at the base. A change to `Cargo.toml` that takes the feature away counts for every hit in the crate. A table for one target, such as `[target.'cfg(unix)'.dev-dependencies]`, does not count. Put the entry in `[dev-dependencies]`. The rule does not count the feature when only another crate turns it on, because the crate's tests can also be built without that crate, and it does not report the other kinds of plug-ins. It reads a file for the crate whose folder holds it, also when another crate includes it. When the time of the app is under test, write `// test-lint: allow plugin-time <reason>` above each such place, or above the first line of the string that holds it.
+The rule looks for a manifest with `"kind": "tool"`, for `vc_event` in a string, and for calls of `tool`, `tool_keeping_input` and `reacting` of `vectorcraft_plugins::wat`. It names the first of these places in a file. A change to any of them, or to the test around it, counts. Any other change to the file, such as one to its imports, and a parent module edit count if the file had no hit at the base. A change to `Cargo.toml` that takes the feature away counts for every hit in the crate. The rule knows the crate as `vectorcraft_plugins` and by the names that a `use` gives it, not by a name from `Cargo.toml`. A table for one target, such as `[target.'cfg(unix)'.dev-dependencies]`, does not count. Put the entry in `[dev-dependencies]`. The rule does not count the feature when only another crate turns it on, because the crate's tests can also be built without that crate, and it does not report the other kinds of plug-ins. It reads a file for the crate whose folder holds it, also when another crate includes it. When the time of the app is under test, write `// test-lint: allow plugin-time <reason>` above each such place, or above the first line of the string that holds it.
 
 ### Searches repeated in a loop
 
@@ -752,7 +752,7 @@ The rule does not report a copy of part of the bytes. It does not find a copy na
 
 `thread-spawn` also reads the code that ships. It reports `std::thread::spawn` and the `spawn` of a `std::thread::scope`, called or passed on as a value (`jobs.map(thread::spawn)`). Both panic when the system can start no more threads. Start the thread with `std::thread::Builder::new().spawn(…)`, or with `.spawn_scoped(scope, …)` in a scope, and handle the error: do the work on the current thread, or report that it cannot be done.
 
-The rule follows the imports of the file and takes a scope from the closure of `std::thread::scope`, from a parameter of the type `std::thread::Scope`, or from a local that holds one. It does not report the `spawn` of another library, such as a `rayon` scope, or code that only `test` or a feature for tests (`any(test, feature = "test-access")`) turns on. Code under `any(test, windows)` ships, so the rule reads it. The rule reads the code of each system by itself, with each feature on and off, so an import or a local under a `cfg` counts only where it builds. It does not follow a path that starts with `crate::` or a name that another file exports again.
+The rule follows the imports of the file and takes a scope from the closure of `std::thread::scope`, from a parameter or a local of the type `std::thread::Scope`, or from a local that holds one. It does not report the `spawn` of another library, such as a `rayon` scope, or code that only `test` or a feature for tests (`any(test, feature = "test-access")`) turns on. Code under `any(test, windows)` ships, so the rule reads it. The rule reads the code of each system by itself, with each feature on and off, so an import or a local under a `cfg` counts only where it builds. It does not follow a path that starts with `crate::` or a name that another file exports again.
 
 ## Tests
 
@@ -955,10 +955,10 @@ input from anywhere else: `rand::rng()`, `thread_rng()`, `from_os_rng()`, `getra
 `RandomState::new()`, or a config with its own `RngSeed`. Start a config from
 `ProptestConfig::default()` or `with_cases(…)`, or write the seed in the test
 (`StdRng::seed_from_u64(7)`). When a test needs a random value, write
-`// test-lint: allow unseeded-random <reason>` on the line above. The lint also fails when
-`.cargo/config.toml` has no fixed seed, or when a workflow that a pull request or a push starts names
-the variable, even in a comment. When such a workflow has to name it, write
-`# test-lint: allow unseeded-random <reason>` on the line above.
+`// test-lint: allow unseeded-random <reason>` on the line above. The rule does not follow an import of
+the code that ships into its tests. The lint also fails when `.cargo/config.toml` has no fixed seed, or
+when a workflow names the variable, even in a comment. When a workflow has to name it, write
+`# test-lint: allow unseeded-random <reason>` as a comment of its own on the line above.
 
 ### Time and memory in proportion to the file
 
