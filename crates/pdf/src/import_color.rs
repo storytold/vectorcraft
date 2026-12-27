@@ -312,7 +312,7 @@ fn moved(rgb: [f32; 3], n: u16) -> Option<[f32; 3]> {
 /// The different colors of a file that come in with the same numbers.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Alike {
-    /// The numbers each of them has ([`FileRgb::bits`]).
+    /// The numbers each of them after the first has ([`FileRgb::bits`]).
     given: HashMap<(u8, [u32; 3]), [f32; 3]>,
     /// Those of them in an ICC profile, by their numbers there, and the ones each has.
     profiled: Vec<([f32; 3], [f32; 3])>,
@@ -321,6 +321,13 @@ struct Alike {
 }
 
 impl Alike {
+    /// For the colors that come in as `rgb` beside the first one, which the file has as `first` and
+    /// which keeps those numbers.
+    fn beside(rgb: [f32; 3], first: FileRgb) -> Self {
+        let profiled = if let FileRgb::Profiled(own) = first { vec![(own, rgb)] } else { vec![] };
+        Self { given: HashMap::new(), profiled, next: 1 }
+    }
+
     /// The numbers of the color whose numbers in an ICC profile are the nearest to `own`.
     fn nearest(&self, own: [f32; 3]) -> Option<[f32; 3]> {
         let off = |of: &[f32; 3]| of.iter().zip(own).map(|(a, b)| (a - b) * (a - b)).sum::<f32>();
@@ -464,7 +471,12 @@ impl RgbNumbers {
     /// more, a color in an ICC profile takes those of the nearest one there. Another color takes `rgb`,
     /// and one in a profile that has them is then read from sRGB, or as the file's own numbers.
     fn told_apart(&mut self, rgb: [f32; 3], file: FileRgb) -> [f32; 3] {
-        let alike = self.alike.entry(rgb.map(f32::to_bits)).or_default();
+        let key = rgb.map(f32::to_bits);
+        let first = *self.file.entry(key).or_insert(file);
+        if first == file {
+            return rgb;
+        }
+        let alike = self.alike.entry(key).or_insert_with(|| Alike::beside(rgb, first));
         if let Some(known) = alike.given.get(&file.bits()) {
             return *known;
         }
@@ -473,9 +485,7 @@ impl RgbNumbers {
             let free = *self.file.entry(bits).or_insert(file) == file;
             alike.next += 1;
             if free {
-                if near != rgb {
-                    self.moved.insert(bits, rgb);
-                }
+                self.moved.insert(bits, rgb);
                 if let FileRgb::Profiled(own) = file {
                     alike.profiled.push((own, near));
                 }
@@ -486,9 +496,11 @@ impl RgbNumbers {
         let taken = match file {
             FileRgb::Profiled(own) => alike.nearest(own).unwrap_or(rgb),
             FileRgb::Own(_) | FileRgb::Srgb => {
-                let known = self.file.entry(rgb.map(f32::to_bits)).or_insert(file);
-                if matches!((*known, file), (FileRgb::Profiled(_), _) | (_, FileRgb::Own(_))) {
-                    *known = file;
+                if matches!((first, file), (FileRgb::Profiled(_), _) | (_, FileRgb::Own(_))) {
+                    self.file.insert(key, file);
+                    // No color in a profile has them any more.
+                    alike.profiled.retain(|(_, near)| *near != rgb);
+                    alike.given.retain(|_, near| *near != rgb);
                 }
                 rgb
             }

@@ -1349,12 +1349,16 @@ fn many_colors_that_come_in_the_same_keep_their_own_numbers() {
             let again: Vec<Color> = (0..count).map(&mut read).collect();
             assert_eq!(colors, again);
             let other = c.interpreted(space, comps.as_ref().map_or(&[][..], |comps| &comps[..]), rgb);
+            let late = c.interpreted(Space::Profiled, &own(rgb, 0), rgb);
             let numbers = c.srgb_but(|| of).unwrap();
             assert_eq!(numbers.of(&other, of), want, "{rgb:?} {space:?}");
+            // Without room, a color in another space takes the numbers of the first one, which then has
+            // those of the next.
+            let replaced = last + 1 < count && space != Space::Profiled;
+            assert_eq!(numbers.of(&late, of), color(own(rgb, u16::from(replaced))), "{rgb:?} {space:?}");
             let kept: Vec<_> = colors.iter().map(|c| numbers.of(c, of)).collect();
             let mut wanted: Vec<_> = (0..count).map(|n| color(own(rgb, n.min(last)))).collect();
-            // Without room, the color in another space takes the numbers of the first one.
-            if last + 1 < count && space != Space::Profiled {
+            if replaced {
                 wanted[0] = want;
             }
             assert_eq!(kept, wanted, "{rgb:?} {space:?}");
