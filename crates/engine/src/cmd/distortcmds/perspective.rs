@@ -629,6 +629,7 @@ fn roots_on_one_plane(s: &Session, p: &Value, skip: bool) -> Result<Edited> {
     let (mut ids, left) = edited_roots(s, p, skip)?;
     let listed = g.selection_targets(d, &st.selection.objects);
     if let Some(kept) = g.resized_together(d, &listed) {
+        let kept: std::collections::HashSet<_> = kept.into_iter().collect();
         ids.retain(|id| kept.contains(id));
     }
     Ok((ids, left))
