@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, shapes};
 use vectorcraft_doc::intertwine::MarkRaised;
 use vectorcraft_doc::live::{DepthOutliner, Hooks, TileArt};
+use vectorcraft_doc::marks::MarkedFramesLeftOut;
 use vectorcraft_doc::overprint::{DiscardWhite, image_rows_overprint};
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::placed_document::FileArt;
@@ -1583,7 +1584,7 @@ fn painted_in(doc: Option<&Document>, n: &Node, depth: usize, budget: &mut u64, 
 pub(crate) fn glyph_outlines(t: &vectorcraft_doc::TextObject) -> (Vec<kurbo::BezPath>, kurbo::BezPath) {
     let db = vectorcraft_text::FontDb::global();
     let layout = vectorcraft_text::layout(db, t);
-    collect_glyph_outlines(t, db, &layout, false, &|_| Ok::<_, std::convert::Infallible>(())).unwrap_or_else(|never| match never {})
+    collect_glyph_outlines(t, db, &layout, (false, true), &|_| Ok::<_, std::convert::Infallible>(())).unwrap_or_else(|never| match never {})
 }
 
 /// Same-direction contours can overlap inside the ink. Ignore ordinary counters and separated
@@ -1616,12 +1617,14 @@ pub fn stroke_boundary(glyph: &kurbo::BezPath) -> Option<kurbo::BezPath> {
     (!boundary.elements().is_empty()).then_some(boundary)
 }
 
-/// Collect one path per painted run, reserving it when its first contour is encountered.
+/// Collect one path per painted run, reserving it when its first contour is encountered. With
+/// `strokes`, each glyph gives the boundary its strokes follow ([`stroke_boundary`]). With `bars`,
+/// the paths hold the runs' underline and strikethrough bars as well as their glyphs.
 fn collect_glyph_outlines<E>(
     t: &TextObject,
     db: &vectorcraft_text::FontDb,
     layout: &vectorcraft_text::TextLayout,
-    strokes: bool,
+    (strokes, bars): (bool, bool),
     reserve: &impl Fn(usize) -> Result<(), E>,
 ) -> Result<(Vec<kurbo::BezPath>, kurbo::BezPath), E> {
     let mut runs = vec![kurbo::BezPath::new(); t.runs.len()];
@@ -1646,8 +1649,10 @@ fn collect_glyph_outlines<E>(
         append(g.run, boundary.as_ref().unwrap_or(&g.outline))?;
     }
     // Underline and strikethrough bars, painted as their run's type is (#847).
-    for (run, bar) in vectorcraft_text::decorations(layout, db, t) {
-        append(run, &bar)?;
+    if bars {
+        for (run, bar) in vectorcraft_text::decorations(layout, db, t) {
+            append(run, &bar)?;
+        }
     }
     Ok((runs, all))
 }
@@ -1799,8 +1804,9 @@ pub fn outline_text(n: &Node) -> Option<Node> {
     outline_text_with_frame(n, true)
 }
 
-/// [`outline_text`], or without `drawn` the glyph outlines to clip by, which exclude the frame and
-/// the art of colour glyphs, even when the type has geometry effects.
+/// [`outline_text`], or without `drawn` the glyph outlines to clip by, which exclude the frame, the
+/// underline and strikethrough bars and the art of colour glyphs, even when the type has geometry
+/// effects.
 pub(crate) fn outline_text_with_frame(n: &Node, drawn: bool) -> Option<Node> {
     outline_text_with_paint(n, drawn, OutlinePaint::Standard)
 }
@@ -2583,10 +2589,10 @@ pub fn outline_text_with_inlines<E>(
 
 /// The outlines of type `n`, laid out as `t`, with its inline graphics from `place_inline` when
 /// their symbols are looked up in `symbols`. `drawn` adds what type draws beside its glyph outlines
-/// and does not clip by, its painted frame and the art of its colour glyphs. `print` (or a
-/// [`MarkedStrokes`] held) marks the character strokes that became filled paths
-/// ([`vectorcraft_doc::NodeExtras::outlined_text_stroke`]). While a [`ShapeSources`] is held,
-/// every piece is marked with its type object.
+/// and does not clip by: its painted frame, its underline and strikethrough bars and the art of its
+/// colour glyphs. `print` (or a [`MarkedStrokes`] held) marks the character strokes that became
+/// filled paths ([`vectorcraft_doc::NodeExtras::outlined_text_stroke`]). While a [`ShapeSources`] is
+/// held, every piece is marked with its type object.
 fn outline_text_art<E>(
     symbols: Option<&SymbolBoxes>,
     n: &Node,
@@ -2601,10 +2607,10 @@ fn outline_text_art<E>(
     let db = vectorcraft_text::FontDb::global();
     let layout =
         if matches!(paint, OutlinePaint::RowRasterProof) { vectorcraft_text::layout_for_proof(db, t) } else { vectorcraft_text::layout(db, t) };
-    let (runs, all) = collect_glyph_outlines(t, db, &layout, false, &reserve)?;
+    let (runs, all) = collect_glyph_outlines(t, db, &layout, (false, drawn), &reserve)?;
     let row_raster = !matches!(paint, OutlinePaint::Standard);
     let strokes = if row_raster && (n.appearance.painted_strokes().next().is_some() || t.runs.iter().any(|r| r.style.has_stroke())) {
-        Some(collect_glyph_outlines(t, db, &layout, true, &|_| Ok::<_, E>(()))?)
+        Some(collect_glyph_outlines(t, db, &layout, (true, drawn), &|_| Ok::<_, E>(()))?)
     } else {
         None
     };
@@ -2954,7 +2960,7 @@ fn outline_art_with(
     if reserve.is_some_and(|charge| !charge(0)) {
         return None;
     }
-    outline_type_in(paint_doc, &mut art, false, to == ArtUse::Canvas);
+    outline_type_in(paint_doc, &mut art, false, (to == ArtUse::Canvas, false));
     // The boundary's effects are the ones that evaluating the art applies.
     drop(boundary);
     if matches!(&n.kind, NodeKind::Repeat(r) if r.distorted())
@@ -4366,11 +4372,11 @@ fn instances_as_art(
     }
 }
 
-/// Type `t` in a clipping path as the outlines used by container geometry effects, with glyphs
-/// and bars together in each run path and frame paint excluded, projected onto its plane when it
-/// has one, with `t`'s visibility. When the type's own geometry effects apply, the result is
-/// instead the path of the region they give it. When `t` is the clipping path itself, what takes
-/// its place stays the clipping path ([`Node::is_clipping_path`]), wherever it lies among the
+/// Type `t` in a clipping path as the outlines used by container geometry effects, one path of
+/// glyphs per run, with underline and strikethrough bars and frame paint excluded, projected onto
+/// its plane when it has one, with `t`'s visibility. When the type's own geometry effects apply, the
+/// result is instead the path of the region they give it. When `t` is the clipping path itself, what
+/// takes its place stays the clipping path ([`Node::is_clipping_path`]), wherever it lies among the
 /// members. `None` when `t` is not type or has no outlines.
 pub fn clipping_text_outline(t: &Node) -> Option<Node> {
     if let Some(p) = crate::clip::with_clip_effects_applied(t) {
@@ -4386,7 +4392,8 @@ pub fn clipping_text_outline(t: &Node) -> Option<Node> {
     Some(Node { visible: t.visible, ..o })
 }
 
-/// The type's flat outlines before its own geometry effects reshape its clipping region.
+/// The type's flat glyph outlines, without its underline and strikethrough bars, before its own
+/// geometry effects or an envelope around it reshape its clipping region.
 pub fn clipping_text_runs(n: &Node) -> Option<Node> {
     let NodeKind::Text(t) = &n.kind else { return None };
     if is_similarity(t.xf) {
@@ -4805,13 +4812,30 @@ pub(crate) fn clip_bounds(doc: Option<&Document>, n: &Node) -> Option<Rect> {
 /// keep its shape mode. The swatches and patterns that
 /// live-effect plug-ins painting their pieces name are looked up in `doc`.
 pub(crate) fn outline_nested_text(doc: Option<&Document>, n: &mut Node, clipping: bool) {
-    outline_type_in(doc, n, clipping, false);
+    outline_type_in(doc, n, clipping, (false, false));
 }
 
-/// [`outline_nested_text`]. With `keep_images`, type whose own effects place an image of it
+/// [`outline_nested_text`]. With `keep_marked_frames`, ordinary text members in painted art use
+/// [`marked_frame_art`].
+pub(crate) fn outline_nested_text_in(doc: Option<&Document>, n: &mut Node, clipping: bool, keep_marked_frames: bool) {
+    outline_type_in(doc, n, clipping, (false, keep_marked_frames));
+}
+
+/// [`outline_nested_text_in`]. Where members supply shapes, their unpainted type frames and Crop Marks
+/// are left out throughout the subtree. This applies in a clipping path, under [`PathShapes`],
+/// under a Pathfinder or 3D effect, and under an object with a fill or stroke of its own.
+/// With `keep_images`, type whose own effects place an image of it
 /// ([`places_own_image`]) stays live outside clipping paths and groups with color adjustments, provided
 /// its painted fills and strokes have no visible geometry or raster effects.
-fn outline_type_in(doc: Option<&Document>, n: &mut Node, clipping: bool, keep_images: bool) {
+fn outline_type_in(doc: Option<&Document>, n: &mut Node, clipping: bool, (keep_images, keep_marked_frames): (bool, bool)) {
+    let takes_shapes = clipping
+        || PathShapes::on()
+        || crate::group::has_pathfinder(n)
+        || crate::group::has_own_paint(n)
+        || crate::has_solid(n)
+        || crate::has_revolve(n);
+    let keep_marked_frames = keep_marked_frames && !takes_shapes;
+    let _frames = takes_shapes.then(MarkedFramesLeftOut::enter);
     if !clipping {
         paint_type_clip(doc, n);
     }
@@ -4828,6 +4852,7 @@ fn outline_type_in(doc: Option<&Document>, n: &mut Node, clipping: bool, keep_im
             {
                 continue;
             }
+            NodeKind::Text(_) if keep_marked_frames => marked_frame_art(doc, c, true).or_else(|| as_art(doc, c, None)),
             NodeKind::Text(_) => as_art(doc, c, None),
             _ => None,
         };
@@ -4838,7 +4863,7 @@ fn outline_type_in(doc: Option<&Document>, n: &mut Node, clipping: bool, keep_im
         } else if c.children().is_some() {
             let _later = later_effects_of(c);
             let keep_images = keep_images && !crate::has_adjustment(c);
-            outline_type_in(doc, Arc::make_mut(c), clipping, keep_images);
+            outline_type_in(doc, Arc::make_mut(c), clipping, (keep_images, keep_marked_frames));
         }
         // The art of an object in an Intertwine group is raised where the object is.
         if raised.is_some() || !tiers.is_empty() {
@@ -4940,6 +4965,9 @@ pub fn reshape(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> O
     if !has_transform_art(n) && (!(own || type_rows) || !needs_outline(n)) {
         return None;
     }
+    if let Some(art) = marked_frame_art(doc, n, false) {
+        return Some(art);
+    }
     if !type_rows {
         return as_art(doc, n, symbol_art);
     }
@@ -4951,7 +4979,7 @@ pub fn reshape(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> O
 
 /// Outline type for its own fill and stroke effects, retaining foreground ink links in color glyphs.
 pub fn reshape_type_rows_for_proof(doc: &Document, n: &Node) -> Option<Node> {
-    reshape_type_rows(Some(doc), n, None, OutlinePaint::RowRasterProof)
+    marked_frame_art(Some(doc), n, false).or_else(|| reshape_type_rows(Some(doc), n, None, OutlinePaint::RowRasterProof))
 }
 
 fn reshape_type_rows(doc: Option<&Document>, n: &Node, outlines: Option<&Node>, paint: OutlinePaint) -> Option<Node> {
@@ -4993,6 +5021,35 @@ pub fn painted_row_effects(effects: &[Effect]) -> Cow<'_, [Effect]> {
         return Cow::Borrowed(effects);
     }
     Cow::Owned(effects.iter().filter(|e| !left_out_of_rows(e)).cloned().collect())
+}
+
+/// The art of type `n` whose frame only Crop Marks draw: the frame and the characters as separate
+/// objects ([`Node::separate_type_path`]) in a group that `n`'s geometry effects reshape, as an
+/// export writes them. With `outline`, the characters become outlines even when the group has no
+/// geometry effects of its own. `None` for anything else, and for type with a 3D effect that builds
+/// art.
+pub(crate) fn marked_frame_art(doc: Option<&Document>, n: &Node, outline: bool) -> Option<Node> {
+    n.type_path_shape().filter(|frame| crate::has_crop_marks(frame) && !frame.appearance.items.iter().any(crate::paints))?;
+    if outline && doc.is_none() && (crate::has_solid(n) || crate::has_revolve(n)) {
+        return None;
+    }
+    let mut group = match doc {
+        Some(doc) => crate::bake::separate_type_path(doc, n, false)?,
+        None => n.separate_type_path()?,
+    };
+    if outline && let Some(text) = group.children_mut().and_then(|children| children.get_mut(1)) {
+        // The frame and characters share the enclosing group's Intertwine regions.
+        let mut extras = Arc::make_mut(text).extras_mut();
+        extras.intertwine = None;
+        extras.intertwine_tiers.clear();
+    }
+    if let Some(art) = crate::evaluate_container(doc, &group) {
+        return Some(art);
+    }
+    if outline {
+        outline_nested_text(doc, &mut group, false);
+    }
+    Some(group)
 }
 
 std::thread_local! {
@@ -10928,7 +10985,8 @@ pub(crate) fn outlined_members_with(
     nodes: &SymbolNodes,
 ) -> Node {
     let mut art = evaluated_with(symbols, paint_doc, n, outline, nodes);
-    outline_nested_text(paint_doc, &mut art, false);
+    let keep_marked_frames = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+    outline_nested_text_in(paint_doc, &mut art, false, keep_marked_frames);
     art
 }
 

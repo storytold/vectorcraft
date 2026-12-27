@@ -401,6 +401,12 @@ impl Appearance {
         self.effects.iter().chain(self.items.iter().flat_map(|i| i.effects().iter())).any(|e| e.id == Self::SVG_FILTER)
     }
 
+    /// Does the object have a visible Crop Marks effect, which draws its marks around the object
+    /// even when no fill or stroke paints?
+    pub fn has_crop_marks(&self) -> bool {
+        self.effects.iter().any(|e| e.visible && e.id == crate::marks::CROP_MARKS)
+    }
+
     /// Move the `origin` of every SVG filter effect (where its user space starts in the document)
     /// by `a`, as the object it is on moves.
     pub fn transform_svg_filters(&mut self, a: kurbo::Affine) {

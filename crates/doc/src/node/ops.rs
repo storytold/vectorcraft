@@ -72,7 +72,8 @@ impl Node {
     /// frame or path in document space, with the type path's own fills and strokes
     /// ([`crate::TextObject::type_path_appearance`]) and this node's id. In the art of a symbol
     /// instance that images are placed of, it counts them as the type does ([`ImageMarks`]). None for
-    /// anything else, for type in perspective, and for a type path without stored paint.
+    /// anything else, for type in perspective, and for a type path without stored paint, visible Crop
+    /// Marks or another effect that draws without paint.
     pub fn type_path_shape(&self) -> Option<Node> {
         let NodeKind::Text(t) = &self.kind else { return None };
         if self.extras().perspective.is_some() {

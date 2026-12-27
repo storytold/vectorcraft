@@ -9,13 +9,11 @@ use std::sync::Arc;
 
 use craft_geom::Rect;
 use vectorcraft_doc::live::{PlacementCharges, RepeaterCharges, reserve_placement_work};
+pub use vectorcraft_doc::marks::CROP_MARKS;
 use vectorcraft_doc::marks::{MarkStyle, TrimMarks};
 use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeId, NodeKind, SymbolBoxes};
 
 use crate::group::PlacedTotal;
-
-/// The effect id.
-pub const CROP_MARKS: &str = "cropMarks";
 
 /// Is `e` a visible Crop Marks effect?
 pub(crate) fn draws_marks(e: &Effect) -> bool {
@@ -24,7 +22,7 @@ pub(crate) fn draws_marks(e: &Effect) -> bool {
 
 /// Does `n` carry a visible Crop Marks effect?
 pub fn has_crop_marks(n: &Node) -> bool {
-    n.appearance.effects.iter().any(draws_marks)
+    n.appearance.has_crop_marks()
 }
 
 /// Does `n` carry a visible Crop Marks effect whose marks go around its whole art, rather than
@@ -303,13 +301,13 @@ fn paints_past_marks(symbols: &SymbolBoxes, n: &Node) -> bool {
     };
     let symbol_reaches = |name: &str| symbols.has_effects(name) || symbols.brush_width(name).is_some();
     // A type path without a fill or stroke that paints draws only what an effect such as a Rasterize
-    // on white paints.
+    // on white paints, and its own Crop Marks.
     let type_path_reaches = |path: &Node| {
         let effects = &path.appearance.effects;
         let object = if path.appearance.items.iter().any(crate::paints) {
             reaches(effects)
         } else {
-            crate::preview::needs_extent(&crate::raster_effects(effects))
+            has_crop_marks(path) || crate::preview::needs_extent(&crate::raster_effects(effects))
         };
         object || paints_past_marks(symbols, path)
     };

@@ -30,6 +30,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, FillRule, PathData, Rect, Vec2};
 use vectorcraft_doc::color::{BlendMode, Paint};
 use vectorcraft_doc::live::{MAX_HOOK_DEPTH, shows_hidden_members};
+use vectorcraft_doc::marks::MarkedFramesLeftOut;
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::symbol_overrides;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Knockout, Node, NodeId, NodeKind, PlacedDocument, StrokeLayer};
@@ -38,7 +39,7 @@ use crate::distort::{transform_move, transform_offsets};
 use crate::group::{has_own_paint, makes_piece, paints, paints_when_shown};
 use crate::reshape::{
     as_art, clip_region_path, clipping_text_outline, dressed, geometry_effects, glyph_outlines, keep_stroke_link, knockout_inside,
-    outline_nested_text, paint_type_clip, reshape_leaves_carrying,
+    outline_nested_text_in, paint_type_clip, reshape_leaves_carrying,
 };
 use crate::stroke::TooComplex;
 use crate::{
@@ -64,12 +65,14 @@ pub(crate) fn clear_item_effects(item: &mut AppearanceItem, seed: u64) {
 
 /// Does anything in `n`'s subtree need baking?
 pub fn needs_bake(n: &Node) -> bool {
+    let _frames = MarkedFramesLeftOut::for_members_of(n);
     needs_own_bake(n) || n.children().is_some_and(|ch| ch.iter().any(|c| needs_bake(c)))
 }
 
 /// Does anything in `n`'s subtree need baking for more than its color adjustments, which leave the
 /// shape as it is?
 pub fn needs_reshaping(n: &Node) -> bool {
+    let _frames = MarkedFramesLeftOut::for_members_of(n);
     needs_own_reshaping(n)
         || n.type_path_shape().is_some_and(|shape| needs_reshaping(&shape))
         || n.children().is_some_and(|ch| ch.iter().any(|c| needs_reshaping(c)))
@@ -2687,8 +2690,10 @@ fn bake_live_object(d: &mut Document, n: &Node, place: Place, faces: bool) -> Op
 }
 
 /// [`bake_object`] for `n`, an object with members and without art of its own in their place: `n` with its
-/// members baked. `faces` is the [`FACES`] of `n`.
+/// members baked. `faces` is the [`FACES`] of `n`. In an envelope, type is baked without a frame that
+/// only its Crop Marks draw, as the envelope bends it.
 fn bake_members(d: &mut Document, n: &Node, faces: bool) -> Option<Node> {
+    let _frames = MarkedFramesLeftOut::for_members_of(n);
     if matches!(n.kind, NodeKind::Compound { .. })
         && (has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(|i| has_geometry(item_effects(i))))
     {
@@ -2804,7 +2809,8 @@ fn bake_around_repeaters(d: &mut Document, n: &Node, place: Place) -> Node {
 /// effects baked) paint behind the clipped art inside the clip, and its strokes paint over it
 /// outside the clip, in a group that `n` becomes with its clip group inside ([`Node::clip_paint`]).
 /// The other members are baked as usual, with ruler guides kept last outside the glyph clip.
-/// An empty glyph region keeps only frame artwork and guides. `None` when no baking applies.
+/// In a clipping path, only the glyph region clips, even when it is empty. Otherwise, an empty
+/// glyph region keeps only frame artwork and guides. `None` when no baking applies.
 fn clip_group_with_type_clip(d: &mut Document, n: &Node) -> Option<Node> {
     let (text, rest) = vectorcraft_doc::split_clipping_path(n.children().filter(|_| n.clips())?)?;
     if !matches!(text.kind, NodeKind::Text(_))
@@ -2815,13 +2821,24 @@ fn clip_group_with_type_clip(d: &mut Document, n: &Node) -> Option<Node> {
     {
         return None;
     }
-    let Some(clip) = clip_region_path(text) else {
-        let separated = crate::separate_type_clip(n)?;
-        let mut baked = bake_node(d, &separated).unwrap_or(separated);
-        fresh_ids(d, &mut baked, &mut std::collections::HashSet::new());
-        return Some(baked);
+    let clipping = baking_clipping_path();
+    let clip = match clip_region_path(text) {
+        Some(clip) => clip,
+        None if clipping => {
+            let mut empty = Node::path(text.id, PathData::default(), Appearance::default());
+            empty.set_clipping_path(true);
+            (empty.name, empty.visible) = (text.name.clone(), text.visible);
+            empty.take_text_wrap(text);
+            empty
+        }
+        None => {
+            let separated = crate::separate_type_clip(n)?;
+            let mut baked = bake_node(d, &separated).unwrap_or(separated);
+            fresh_ids(d, &mut baked, &mut std::collections::HashSet::new());
+            return Some(baked);
+        }
     };
-    let mut paint = text.clip_paint();
+    let mut paint = if clipping { Default::default() } else { text.clip_paint() };
     keep_stroke_link(&mut paint.stroke, paint.fill.is_some());
     // The type's fills and strokes as art: baked with the type's id, as the renderer draws them,
     // then given ids of their own.
@@ -2958,10 +2975,22 @@ fn clip_paints_copies(clip: &Node) -> bool {
 /// `m`, art evaluated from an object, with its children baked and then given ids of their own (the
 /// pieces copied from the source keep the source's ids until then). The pieces are baked with the
 /// ids the renderer draws them with: Random in a Transform effect takes its seed from the id. When
-/// `m` clips, its clipping path, unless it is type, first takes the geometry effects in it as the
-/// canvas clips by it ([`bake_clip`]), and one that draws art outside its region is separated from
-/// that art ([`region_and_paint`]). The symbol instances in a clipping path stay as they are.
+/// `m` clips by type whose frame needs baking, the glyph region clips and the frame artwork draws
+/// beside the clip ([`clip_group_with_type_clip`]). Other clipping paths that draw art outside their
+/// region are separated from that art ([`region_and_paint`]). Non-type clipping paths take their
+/// geometry effects as the canvas clips by them ([`bake_clip`]). Symbol instances in a clipping path
+/// stay as they are.
 fn bake_pieces(d: &mut Document, mut m: Node) -> Node {
+    if m.clips()
+        && m.clipping_path().and_then(|clip| clip.type_path_shape()).is_some_and(|frame| needs_bake(&frame))
+        && let Some(mut baked) = clip_group_with_type_clip(d, &m)
+    {
+        let mut seen = std::collections::HashSet::from([baked.id]);
+        for c in baked.children_mut().into_iter().flatten() {
+            fresh_ids(d, Arc::make_mut(c), &mut seen);
+        }
+        return baked;
+    }
     if let Some(separated) = region_and_paint(d, &m) {
         m = separated;
     }
@@ -3323,13 +3352,14 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
             if !matches!(c.kind, NodeKind::Text(_)) {
                 if has_pathfinder(c) || has_own_paint(c) || !geometry_effects(c).is_empty() {
                     let _later = crate::reshape::later_effects_of(c);
-                    outline_nested_text(Some(d), Arc::make_mut(c), clipping);
+                    outline_nested_text_in(Some(d), Arc::make_mut(c), clipping, true);
                 } else if c.children().is_some() {
                     keep(d, Arc::make_mut(c), moves, clipping, kept);
                 }
                 continue;
             }
-            // Type that isn't copied is outlined as `outline_nested_text` outlines it.
+            // Type that isn't copied is outlined as `outline_nested_text_in` outlines it, with a frame
+            // that only Crop Marks draw.
             let copies = if clipping { None } else { moved_type(c, moves) };
             let art = match copies {
                 Some(mut copies) => {
@@ -3340,7 +3370,7 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
                     }
                 }
                 None if clipping => clipping_text_outline(c),
-                None => as_art(Some(d), c, None),
+                None => crate::reshape::marked_frame_art(Some(d), c, true).or_else(|| as_art(Some(d), c, None)),
             };
             if let Some(o) = art {
                 *c = Arc::new(o);

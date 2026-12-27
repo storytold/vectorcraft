@@ -3808,7 +3808,7 @@ fn drawn_type_reach_in(symbols: &SymbolBoxes, n: &Node, place: TypePlace) -> f64
         _ if n.clips() => {
             let place = TypePlace { clipping: !joined, ..place };
             n.children().and_then(|c| c.first()).map_or(0.0, |c| {
-                let clip = effects::clipping_type_in(c, bent, joined);
+                let clip = effects::clipping_type_in(c, joined);
                 drawn_type_reach_in(symbols, &effects::without_clipped_raster(&clip), place)
             })
         }

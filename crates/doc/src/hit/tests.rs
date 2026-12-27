@@ -7914,6 +7914,26 @@ proptest::proptest! {
     }
 }
 
+/// A press beside the frame of clipping type hits the frame when it has paint, and not when only its
+/// Crop Marks draw.
+#[test]
+fn a_clipping_frame_that_only_crop_marks_draw_is_not_hit() {
+    use crate::{CharStyle, TextKind, TextObject};
+    for (fill, hit) in [(Paint::None, None), (Paint::solid(Color::BLACK), Some(HitKind::Bounds))] {
+        let mut look = Appearance::basic(fill, Paint::None, 0.0);
+        look.effects.push(crate::Effect { id: crate::marks::CROP_MARKS.into(), params: serde_json::json!({}), visible: true });
+        let mut t = TextObject::point(Point::ZERO, "Hi", CharStyle::default());
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)) };
+        t.type_path_paint = Some(Box::new(look));
+        let clip = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+        assert!(clip.clip_paint().background.is_some(), "the frame is drawn");
+        let d = Document::new(400.0, 400.0);
+        // One point outside the frame, within the tolerance.
+        let got = clip_background_hit(&clip, Point::new(201.0, 150.0), HitOptions::default(), &d.symbol_boxes(), true);
+        assert_eq!(got, hit);
+    }
+}
+
 /// A clipping frame's outer stroke is selectable, but ancestor clips still hide it.
 #[test]
 fn review13_clipping_frame_outer_stroke_hit() {

@@ -413,6 +413,7 @@ fn strip_clip_effects(n: &mut Node) {
 /// region alone then ([`clip_outline`]) and writes what the clipping path paints as art
 /// ([`crate::reshape::separate_clip`]).
 pub(crate) fn clip_draws_art(n: &Node) -> bool {
+    let _frames = vectorcraft_doc::marks::MarkedFramesLeftOut::for_members_of(n);
     let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
     if crate::has_crop_marks(n)
         || crate::has_vector_bevel(n)
@@ -486,10 +487,6 @@ fn members_cut(n: &Node) -> Option<Node> {
 pub(crate) fn glyph_runs(n: &Node) -> Option<Node> {
     let mut n = n.clone();
     clear_paint_beside_glyphs(&mut n);
-    let NodeKind::Text(t) = &mut n.kind else { return None };
-    for r in &mut t.runs {
-        (r.style.underline, r.style.strikethrough) = (false, false);
-    }
     let mut runs = crate::reshape::outline_text_with_frame(&n, false)?;
     if let Some(h) = n.projection() {
         crate::reshape::project_leaves(&mut runs, &h, None);
