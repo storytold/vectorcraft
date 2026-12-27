@@ -797,6 +797,9 @@ pub(crate) struct Profile {
     pub(crate) share: usize,
     /// Did a Transform effect make it beside the shape of its object?
     pub(crate) is_copy: bool,
+    /// What the Transform effects so far scaled the strokes of its object by, for a Warp or Twist that
+    /// measures them. `None` for a member of a group, whose effects measure no strokes.
+    pub(crate) stroke_scale: Option<f64>,
 }
 
 impl Profile {
@@ -819,6 +822,7 @@ impl Profile {
             whole: None,
             share: 1,
             is_copy: false,
+            stroke_scale: Some(1.0),
         }
     }
 
@@ -926,6 +930,9 @@ fn members_apart(n: &Node, label: &str, room: Room) -> Result<Vec<Profile>, Stri
             }
             let mut shapes = vec![Profile { opacity, scopes, ..carried::profile_of(c, path, rule, solid_paints(c)) }];
             carried::reshape(&c.appearance.effects, &mut shapes, &GeomContext::of(c), w.room());
+            // The effects of the groups around it measure no strokes, as on flat art: `strokeBounds` takes
+            // in the strokes of a path under its own effects alone.
+            shapes.iter_mut().for_each(|s| s.stroke_scale = None);
             if union_bounds(&shapes).is_some() {
                 w.objects += 1;
                 w.out.append(&mut shapes);

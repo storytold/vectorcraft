@@ -12,7 +12,9 @@ use vectorcraft_three_d::spend_geometry_work;
 
 use super::{Profile, placing_work, union_bounds};
 use crate::distort::{TransformOptions, drop_empty_subpaths, transform_affine, transform_map, within_reach};
-use crate::geometry::{ANCHOR_WORK, Budget, apply_counted, fixes_fit, measuring_effects, offsets_first, optimize_geometry_effects, stroked_box};
+use crate::geometry::{
+    ANCHOR_WORK, Budget, apply_counted, fixes_fit, measuring_effects, offsets_first, optimize_geometry_effects, stroke_scale, stroked_box,
+};
 use crate::reshape::is_similarity;
 use crate::{Carry, GeomContext, is_geometry};
 
@@ -132,6 +134,8 @@ struct Move {
     map: Affine,
     /// Does it move patterns (Transform Patterns)?
     patterns: bool,
+    /// What it scales the strokes by that a later effect measures: `1.0` with Scale Strokes & Effects off.
+    strokes: f64,
     /// None with Transform Objects off.
     copies: usize,
 }
@@ -145,7 +149,9 @@ impl Move {
         }
         let map = transform_affine(b, p, seed);
         let (_, copies) = transform_map(b, p, seed);
-        (map != Affine::IDENTITY && map.is_finite()).then_some(Self { map, patterns: TransformOptions::of(p).patterns, copies })
+        let options = TransformOptions::of(p);
+        let strokes = stroke_scale(map, options);
+        (map != Affine::IDENTITY && map.is_finite()).then_some(Self { map, patterns: options.patterns, strokes, copies })
     }
 }
 
@@ -284,6 +290,7 @@ impl Own<'_> {
             moved: self.shape.moved,
             is_type: self.shape.is_type,
             whole: self.shape.whole.clone(),
+            stroke_scale: self.shape.stroke_scale,
             ..Profile::new(self.shape.path.clone(), self.shape.rule, vec![item.clone()])
         }
     }
@@ -332,7 +339,8 @@ pub(super) fn reshape(fx: &[Effect], shapes: &mut Vec<Profile>, ctx: &GeomContex
         crate::distort::pin_reference(&e.id, &mut p, ctx.seed, |back| {
             shapes.iter().filter_map(|s| s.path.transformed(back).bounds()).reduce(|a, c| a.union(c))
         });
-        let b = shapes.iter().fold(b, |out, s| out.union(stroked_box(&e.id, &p, &s.path, b, ctx)));
+        let stroked = |s: &Profile| s.stroke_scale.map(|scale| stroked_box(&e.id, &p, &s.path, b, ctx, scale));
+        let b = shapes.iter().filter_map(stroked).fold(b, |out, painted| out.union(painted));
         let step = Move::of(&e.id, &p, b, ctx.seed);
         if let Some(apart) = step.and_then(|step| copies_apart(shapes, step, room)) {
             *shapes = apart;
@@ -390,6 +398,9 @@ pub(super) fn reshape(fx: &[Effect], shapes: &mut Vec<Profile>, ctx: &GeomContex
                 s.move_whole(step.filter(|step| step.copies == 0).map(|step| step.map));
             }
             s.path = next;
+            // Copies in one outline are measured with the strokes of the original.
+            let scaled = step.filter(|step| step.copies == 0).map_or(1.0, |step| step.strokes);
+            s.stroke_scale = s.stroke_scale.map(|scale| scale * scaled);
         }
         if skipped
             && e.id == "distort.transform"
@@ -588,6 +599,7 @@ fn copies_apart(shapes: &[Profile], step: Move, room: Room) -> Option<Vec<Profil
         let mut taken = EffectCopies::default();
         let mut layers = vec![];
         let mut map = Affine::IDENTITY;
+        let mut strokes = 1.0;
         for k in 0..times {
             // The outlines come first: they tell whether the copies can be drawn, and only copies that
             // there is room for are made with their paints.
@@ -624,10 +636,12 @@ fn copies_apart(shapes: &[Profile], step: Move, room: Room) -> Option<Vec<Profil
                 copy.share = s.share.saturating_mul(times);
                 copy.moved = true;
                 copy.is_copy |= k > 0;
+                copy.stroke_scale = s.stroke_scale.map(|scale| scale * strokes);
                 layer.push(copy);
             }
             layers.push(layer);
             map = step.map * map;
+            strokes *= step.strokes;
         }
         // Only when every copy passed: copies that end up in one outline take nothing from the limit.
         if !vectorcraft_doc::live::reserve_placement_work(|| count) {

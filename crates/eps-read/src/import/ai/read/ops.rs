@@ -3733,19 +3733,30 @@ fn member_has_stroke(n: &Node, depth: usize) -> bool {
 
 /// Can `object` be drawn at the resolution of the Rasterize effect in `appearance`: is the image at
 /// most 64 million pixels and [`vectorcraft_render::MAX_RASTER_SIDE`] to a side? `true` without one.
-/// Unresolved art, effects under Rasterize, or missing bounds keep the drawn look.
+/// Unresolved art, effects under Rasterize, strokes with a brush, whose art can reach past the stroke's
+/// bounds, or missing bounds keep the drawn look.
 fn rasterize_fits(object: &Node, appearance: &Appearance) -> bool {
     let Some(effect) = appearance.effects.iter().find(|e| e.visible && e.id == vectorcraft_effects::RASTERIZE) else { return true };
     fn has_item_effects(appearance: &Appearance) -> bool {
         appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(|e| e.visible))
     }
+    fn has_brush(appearance: &Appearance) -> bool {
+        appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.visible && s.brush.is_some()))
+    }
+    fn unknown_reach(appearance: &Appearance) -> bool {
+        has_item_effects(appearance) || has_brush(appearance)
+    }
     fn unknown_bounds(n: &Node, depth: usize) -> bool {
+        // A hidden member draws nothing into the image.
+        if depth > 0 && !n.visible {
+            return false;
+        }
         depth > MAX_DEPTH
             || unresolved_art(n)
-            || (depth > 0 && (n.appearance.effects.iter().any(|e| e.visible) || has_item_effects(&n.appearance)))
+            || (depth > 0 && (n.appearance.effects.iter().any(|e| e.visible) || unknown_reach(&n.appearance)))
             || n.children().into_iter().flatten().any(|c| unknown_bounds(c, depth + 1))
     }
-    if has_item_effects(appearance) || unknown_bounds(object, 0) {
+    if unknown_reach(appearance) || unknown_bounds(object, 0) {
         return false;
     }
     let effects = vectorcraft_effects::raster_effects(std::slice::from_ref(effect));
@@ -7271,5 +7282,27 @@ mod tests {
         let mut line = Node::clone(&solid());
         line.appearance.items.push(AppearanceItem::Stroke(brushed));
         assert!(!fits(&line));
+    }
+
+    /// A stroke that shows with a brush, on the object or on a member of it, keeps the drawn look of a
+    /// Rasterize effect: the brush can draw past the bounds of the stroke, and so past the pixel limits.
+    #[test]
+    fn rasterize_keeps_the_drawn_look_of_a_brushed_stroke() {
+        let params = serde_json::json!({"resolution": 72, "useDocumentResolution": false});
+        let rasterize = vectorcraft_effects::new_effect(vectorcraft_effects::RASTERIZE, &params).unwrap();
+        for (brush, visible, fits) in [(None, true, true), (Some("Oval"), true, false), (Some("Oval"), false, true)] {
+            let blue = Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0));
+            let mut line = Node::clone(&square(2, blue.clone()));
+            line.appearance.items.push(AppearanceItem::Stroke(StrokeLayer { brush: brush.map(Into::into), visible, ..StrokeLayer::new(blue, 1.0) }));
+            let own = Appearance { effects: vec![rasterize.clone()], ..(*line.appearance).clone() };
+            assert_eq!(rasterize_fits(&line, &own), fits, "on the object: {brush:?}, shown: {visible}");
+            let group = Node::group(NodeId(1), vec![Arc::new(line)]);
+            let around = Appearance { effects: vec![rasterize.clone()], ..Default::default() };
+            assert_eq!(rasterize_fits(&group, &around), fits, "on a member: {brush:?}, shown: {visible}");
+            let mut hidden = Node::clone(&group.children().unwrap()[0]);
+            hidden.visible = false;
+            let group = Node::group(NodeId(1), vec![square(3, Paint::solid(vectorcraft_color::Color::BLACK)), Arc::new(hidden)]);
+            assert!(rasterize_fits(&group, &around), "on a hidden member: {brush:?}, shown: {visible}");
+        }
     }
 }

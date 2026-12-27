@@ -1544,6 +1544,21 @@ fn the_last_image_that_fits_in_the_places_of_an_instance_is_placed() {
     assert_eq!(crate::rasterize_stage(&crate::staged(piece, &[3])), None);
 }
 
+/// The image of a fill is not placed apart from the object when a Warp on the object measures its
+/// strokes: a piece with the fill alone would be bent in a smaller box.
+#[test]
+fn a_fills_image_is_not_placed_apart_under_a_stroke_measured_warp() {
+    for (measured, stroked, apart) in [(false, true, true), (true, true, false), (true, false, true)] {
+        let warp = fx("warp.arc", json!({"bend": 50, "version": 1, "strokeBounds": measured}));
+        let moved = vec![fx(crate::RASTERIZE, json!({})), transform(json!({"moveH": 10}))];
+        let mut n = filled(vec![moved], vec![warp]);
+        if stroked {
+            n.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 20.0)));
+        }
+        assert_eq!(crate::item_image_group(&n).is_some(), apart, "measured with the strokes: {measured}, stroked: {stroked}");
+    }
+}
+
 /// Images in the opacity mask of an inline graphic share the limit with the images around the type, its
 /// own and those of a symbol instance that shows it, in the outlines of the type: 1001 × 4 draws fit and
 /// 1001 × 5 do not.

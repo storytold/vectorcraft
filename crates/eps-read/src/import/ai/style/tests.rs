@@ -688,6 +688,7 @@ fn a_path_takes_a_style_of_warps_within_the_limit() {
         let found = st.effects.iter().chain(st.looks.iter().flat_map(|l| &l.effects)).filter(|e| e.id == "warp.arc").count();
         assert_eq!((st.path_warp, st.simple, st.stacked, found), (true, false, false, want), "{what}: {:?} {:?}", st.effects, st.looks);
     }
+    let raster = "16 /Int (optn) ,\n36 /Real (padd) ,\n150 /Int (dpi.) ,\n4 /Int (colr) ,\n1 /Bool (alis) ,\n0 /Bool (mask) ,\n";
     let left = [
         ("no Warp", read(vec![], vec![red()])),
         ("Offset Path on the fill", read(vec![], vec![chain(vec![warp(), offset(), red()])])),
@@ -696,6 +697,8 @@ fn a_path_takes_a_style_of_warps_within_the_limit() {
         ("a blur at another document scale", read(vec![warp(), blur("10")], vec![red()])),
         ("a pattern fill", read(vec![], vec![chain(vec![warp(), fill("(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p")])])),
         ("nothing painted", read(vec![warp()], vec![])),
+        ("Crop Marks on the object", read(vec![basic("Adobe Trim Marks", "0 /Int (styl) ,\n")], vec![chain(vec![warp(), red()])])), // brand-ok: the filter's name in the files
+        ("Rasterize on the object", read(vec![basic("Adobe Rasterize", raster)], vec![chain(vec![warp(), red()])])), // brand-ok: the filter's name in the files
         ("one Warp too many", read(vec![], (0..=most).map(|_| chain(vec![warp(), red()])).collect())),
         ("Warps on 1,000 fills", read(vec![], (0..1000).map(|_| chain(vec![warp(), red()])).collect())),
         ("a stack of Warps on one fill", read(vec![], vec![chain((0..=most).map(|_| warp()).chain([red()]).collect())])),

@@ -2513,8 +2513,9 @@ fn style(filters: &[Filter]) -> ArtStyle {
         b.plain = false;
     }
     // Crop Marks and Rasterize are read as the object's only effect: how VectorCraft orders them among
-    // others hasn't been compared with a file.
-    if st.effects.len() > 1 && st.effects.iter().any(|e| [vectorcraft_effects::CROP_MARKS, vectorcraft_effects::RASTERIZE].contains(&e.id.as_str())) {
+    // others, those of its fills and strokes included, hasn't been compared with a file.
+    let effects = st.effects.len() + st.looks.iter().map(|l| l.effects.len()).sum::<usize>();
+    if effects > 1 && st.effects.iter().any(|e| [vectorcraft_effects::CROP_MARKS, vectorcraft_effects::RASTERIZE].contains(&e.id.as_str())) {
         b.plain = false;
     }
     // The file's inner glow covers the object's strokes too, and VectorCraft's stays inside its outline.

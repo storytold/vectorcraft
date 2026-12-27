@@ -2222,16 +2222,23 @@ fn the_fills_of_a_clipping_object_keep_the_strokes_that_outline_stroke_takes() {
         assert!(t.runs.iter().all(|r| r.style.stroke.is_none()), "the fills paint no stroke");
         t.runs.iter().map(|r| r.style.stroke_width).collect::<Vec<_>>()
     };
-    let mut text = Node::new(NodeId(2), NodeKind::Text(Box::new(t)));
-    assert!(!text.clip_paint().fill.unwrap().extras().hidden_text_strokes);
-    text.appearance.effects.push(outline());
-    let fill = text.clip_paint().fill.unwrap();
-    assert!(fill.extras().hidden_text_strokes);
-    assert_eq!(weights(&fill), [4.0, 0.0], "only the first run has a stroke");
-    assert_eq!(fill.clip_paint().fill.unwrap(), fill, "the fills of the fills");
-    let NodeKind::Text(t) = &mut text.kind else { panic!("expected text") };
-    t.xf = Affine::scale_non_uniform(1.0, 2.0);
-    assert!(!text.clip_paint().fill.unwrap().extras().hidden_text_strokes, "type placed unevenly");
+    let plain = Node::new(NodeId(2), NodeKind::Text(Box::new(t)));
+    assert!(!plain.clip_paint().fill.unwrap().extras().hidden_text_strokes);
+    let warp = |measured: bool| crate::Effect { id: "warp.arc".into(), params: serde_json::json!({"strokeBounds": measured}), visible: true };
+    let mut unmeasured = plain.clone();
+    unmeasured.appearance.effects.push(warp(false));
+    assert!(!unmeasured.clip_paint().fill.unwrap().extras().hidden_text_strokes, "a Warp without stroke bounds");
+    for (what, effect) in [("Outline Stroke", outline()), ("a Warp with stroke bounds", warp(true))] {
+        let mut text = plain.clone();
+        text.appearance.effects.push(effect);
+        let fill = text.clip_paint().fill.unwrap();
+        assert!(fill.extras().hidden_text_strokes, "{what}");
+        assert_eq!(weights(&fill), [4.0, 0.0], "{what}: only the first run has a stroke");
+        assert_eq!(fill.clip_paint().fill.unwrap(), fill, "{what}: the fills of the fills");
+        let NodeKind::Text(t) = &mut text.kind else { panic!("expected text") };
+        t.xf = Affine::scale_non_uniform(1.0, 2.0);
+        assert!(!text.clip_paint().fill.unwrap().extras().hidden_text_strokes, "{what}: type placed unevenly");
+    }
 }
 
 #[test]

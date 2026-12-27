@@ -131,7 +131,8 @@ pub struct StrokeLayer {
     /// Transient owner of a linked brush. Its name stays local to that file.
     #[serde(skip)]
     pub brush_placement: Option<std::sync::Arc<str>>,
-    /// Hidden in the clipping path's fill pass but still used for stroke bounds.
+    /// Hidden in the fills of a clipping path, or in the region that clipping type gives, but still
+    /// used for stroke bounds.
     #[serde(skip)]
     pub measure_in_clip_fill: bool,
     /// Weight in points.

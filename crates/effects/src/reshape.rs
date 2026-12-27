@@ -2833,7 +2833,8 @@ fn outline_text_art<E>(
 }
 
 /// Outline a run with its original fill and, when needed, a separate stroke boundary. The fill then
-/// keeps the stroke as a [`hidden_stroke`] for an Outline Stroke effect on it, one of `rows` included.
+/// keeps the stroke as a [`hidden_stroke`] for an effect of the type that reads it ([`keeps_strokes`]) and
+/// for an Outline Stroke effect of `rows`.
 fn outlined_run<E>(
     n: &Node,
     (glyphs, boundary): (&kurbo::BezPath, Option<&kurbo::BezPath>),
@@ -2848,7 +2849,7 @@ fn outlined_run<E>(
         if stroke.is_none() && piece.appearance.items.iter().any(|i| !i.is_fill()) {
             reserve(1)?;
             stroke = Some(piece.only_strokes());
-            if outlines_stroke(&n.appearance.effects) || outlines_stroke(&rows.fill) {
+            if keeps_strokes(&n.appearance.effects) || outlines_stroke(&rows.fill) {
                 hide_stroke_items(&mut piece.appearance.items);
             } else {
                 piece.appearance.items.retain(AppearanceItem::is_fill);
@@ -2865,6 +2866,7 @@ fn outlined_run<E>(
 /// fills paint, and the strokes too without a `boundary` of their own. Unplaced gradients are fixed to
 /// `bounds`. Fills on a path apart from the strokes keep the top stroke of `items` as a
 /// [`hidden_stroke`] for an Outline Stroke effect, one of their own or, when `outlined`, one of the type.
+/// Hidden strokes that a Warp or Twist of the type measures keep a path of their own there.
 fn outlined_type_rows<E>(
     id: NodeId,
     items: &[AppearanceItem],
@@ -2880,11 +2882,12 @@ fn outlined_type_rows<E>(
     let mut rows = items;
     let separate = boundary.is_some();
     let top_stroke = || items.iter().rev().find_map(|i| if let AppearanceItem::Stroke(s) = i { Some(hidden_stroke(s)) } else { None });
+    let measured = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.measure_in_clip_fill);
     while let Some(first) = rows.first() {
         let count = if separate { rows.iter().take_while(|i| i.is_fill() == first.is_fill()).count() } else { rows.len() };
         let (batch, rest) = rows.split_at(count);
         rows = rest;
-        if separate && !batch.iter().any(crate::draws) {
+        if separate && !batch.iter().any(|i| crate::draws(i) || measured(i)) {
             continue;
         }
         reserve(1)?;
@@ -4831,15 +4834,17 @@ pub fn clipping_text_runs(n: &Node) -> Option<Node> {
     outline_text_with_frame(&glyphs, false)
 }
 
-/// [`clipping_text_runs`] for the clipping path of evaluated art. When the type has an Outline
-/// Stroke effect, the paths keep its strokes as hidden strokes: the effect takes their widths
-/// ([`GeomContext::stroke`]), and a command that changes the strokes of the art leaves the region.
+/// [`clipping_text_runs`] for the clipping path of evaluated art. When an effect of the type reads its
+/// strokes ([`keeps_strokes`]), the paths keep them as hidden strokes: the effect takes their widths
+/// ([`GeomContext::stroke`]) or measures them, and a command that changes the strokes of the art leaves
+/// the region.
 pub(crate) fn clipping_text_region(n: &Node) -> Option<Node> {
     let mut runs = clipping_text_runs(n)?;
-    if outlines_stroke(&n.appearance.effects) {
+    if keeps_strokes(&n.appearance.effects) {
         for_each_leaf(&mut runs, &mut |path| {
             for item in &mut path.appearance.items {
                 if let AppearanceItem::Stroke(stroke) = item {
+                    stroke.measure_in_clip_fill |= stroke.visible;
                     stroke.visible = false;
                 }
             }
@@ -4849,14 +4854,23 @@ pub(crate) fn clipping_text_region(n: &Node) -> Option<Node> {
 }
 
 /// Type `n` as its glyphs alone ([`crate::clip::outline_clip_glyphs`]), for the region of evaluated
-/// art. When the type has an Outline Stroke effect, it is one path per run
-/// ([`crate::clip::glyph_runs`]) with the run's stroke as a [`hidden_stroke`], whose width the
-/// effect takes.
+/// art. When an effect of the type reads its strokes ([`keeps_strokes`]), it is one path per run
+/// ([`crate::clip::glyph_runs`]) with the run's stroke as a [`hidden_stroke`], and one with those of
+/// the type's own strokes when it has any. The strokes of type placed unevenly are not measured, as
+/// [`clipping_text_runs`] drops them.
 pub(crate) fn clipping_glyph_region(n: &Node) -> Option<Node> {
-    if outlines_stroke(&n.appearance.effects)
+    if keeps_strokes(&n.appearance.effects)
         && let Some(mut runs) = crate::clip::glyph_runs(n)
     {
-        for_each_leaf(&mut runs, &mut hide_strokes);
+        let even = matches!(&n.kind, NodeKind::Text(t) if is_similarity(t.xf));
+        for_each_leaf(&mut runs, &mut |path| {
+            hide_strokes(path);
+            for item in &mut path.appearance.items {
+                if let AppearanceItem::Stroke(stroke) = item {
+                    stroke.measure_in_clip_fill &= even;
+                }
+            }
+        });
         return Some(runs);
     }
     crate::clip::outline_clip_glyphs(n, None)
@@ -4865,9 +4879,9 @@ pub(crate) fn clipping_glyph_region(n: &Node) -> Option<Node> {
 /// The outlines clipping type `n` clips by, projected, laid out with the room its inline symbols
 /// take in `inline_bounds`, before its own geometry effects, which the caller keeps on the result.
 /// Type with geometry effects gives a group with one unpainted path per run, as its painted
-/// outlines are grouped, so the effects reshape the region and the paint alike. When one of them is
-/// Outline Stroke, the paths have the type's strokes as hidden strokes, whose widths it takes, as in
-/// [`clipping_text_runs`]. Other type gives one path of its glyphs. `reserve` is charged for the
+/// outlines are grouped, so the effects reshape the region and the paint alike. When one of them reads
+/// the type's strokes ([`keeps_strokes`]), the paths have them as hidden strokes, as in
+/// [`clipping_text_region`]. Other type gives one path of its glyphs. `reserve` is charged for the
 /// outlines before they are made.
 pub fn clipping_type_art<E>(n: &Node, inline_bounds: &InlineBounds, reserve: impl Fn(usize) -> Result<(), E>) -> Result<Option<Node>, E> {
     let NodeKind::Text(t) = &n.kind else { return Ok(None) };
@@ -4877,7 +4891,7 @@ pub fn clipping_type_art<E>(n: &Node, inline_bounds: &InlineBounds, reserve: imp
     }
     let mut unpainted = Node { kind: NodeKind::Text(Box::new(inline_bounds.resolve(t).into_owned())), ..n.clone() };
     // Strokes on type placed unevenly become outlines of their own, which are no part of the region.
-    let strokes = is_similarity(t.xf) && outlines_stroke(&n.appearance.effects);
+    let strokes = is_similarity(t.xf) && keeps_strokes(&n.appearance.effects);
     if !strokes {
         clear_clipping_text_paint(&mut unpainted);
     }
@@ -4976,16 +4990,24 @@ pub(crate) fn outlines_stroke(effects: &[Effect]) -> bool {
     effects.iter().any(|e| e.visible && e.id == "path.outlineStroke")
 }
 
-/// `stroke` as a hidden stroke without effects, which paints nothing and gives an Outline Stroke
-/// effect its settings ([`GeomContext::stroke`]).
-fn hidden_stroke(stroke: &vectorcraft_doc::StrokeLayer) -> AppearanceItem {
-    AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer { visible: false, effects: vec![], ..stroke.clone() })
+/// Does a visible effect among `effects` read the strokes of the object it is on: Outline Stroke, which
+/// takes the settings of one, or a Warp or Twist that measures them?
+pub(crate) fn keeps_strokes(effects: &[Effect]) -> bool {
+    outlines_stroke(effects) || effects.iter().any(|e| e.visible && crate::geometry::measures_strokes(&e.id, &e.params))
 }
 
-/// Leave path `n` only its stroke, as a [`hidden_stroke`].
+/// `stroke` as a hidden stroke without effects, which paints nothing, gives an Outline Stroke effect its
+/// settings ([`GeomContext::stroke`]) and, when it showed, counts for a Warp or Twist that measures the
+/// strokes.
+fn hidden_stroke(stroke: &vectorcraft_doc::StrokeLayer) -> AppearanceItem {
+    let measure_in_clip_fill = stroke.visible || stroke.measure_in_clip_fill;
+    AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer { visible: false, measure_in_clip_fill, effects: vec![], ..stroke.clone() })
+}
+
+/// Leave path `n` only its strokes, as [`hidden_stroke`]s.
 fn hide_strokes(n: &mut Node) {
-    let stroke = n.appearance.stroke().map(hidden_stroke);
-    n.appearance.items = stroke.into_iter().collect();
+    n.appearance.items.retain(|i| !i.is_fill());
+    hide_stroke_items(&mut n.appearance.items);
     n.appearance.contents_index = None;
 }
 
@@ -5080,13 +5102,13 @@ pub(crate) fn clear_clipping_text_paint(n: &mut Node) {
 }
 
 /// Clipping type `clip`, whose paint is taken apart, as the clipping path of the region it gives,
-/// with its effects live. Type with an Outline Stroke effect keeps the strokes whose widths the
-/// effect takes ([`GeomContext::stroke`]), in a group: a group that is a clipping path paints
+/// with its effects live. Type with an effect that reads its strokes keeps them ([`keeps_strokes`]), in
+/// a group: a group that is a clipping path paints
 /// nothing ([`Node::clip_paint`]), and [`clipping_text_region`] hides the strokes when it outlines
 /// the type. The strokes of type placed unevenly are dropped, as [`clipping_text_runs`] drops them.
 fn clipping_type_region(mut clip: Node) -> Node {
-    let keeps_strokes = matches!(&clip.kind, NodeKind::Text(t) if is_similarity(t.xf)) && outlines_stroke(&clip.appearance.effects);
-    if !keeps_strokes {
+    let keeps = matches!(&clip.kind, NodeKind::Text(t) if is_similarity(t.xf)) && keeps_strokes(&clip.appearance.effects);
+    if !keeps {
         clear_clipping_text_paint(&mut clip);
         return clip;
     }
@@ -6579,7 +6601,8 @@ fn draws_item(n: &Node, item: &AppearanceItem) -> bool {
 /// images to its outline ([`cuts_placed_image`]). Also `None` for an object in perspective or drawn
 /// through other art ([`places_no_image`]), and where the pieces would draw something else than the
 /// object: with a plug-in effect, which is told every fill and stroke of the object, with Outline Stroke
-/// on the object or on a fill, which takes the object's stroke, and with several fills and strokes that
+/// on the object or on a fill, which takes the object's stroke, with a Warp or Twist on the object that
+/// measures its strokes, and with several fills and strokes that
 /// the object's own Transform effect copies, which each copy paints together.
 pub fn item_image_group(n: &Node) -> Option<Node> {
     let (around, pieces) = item_image_pieces(n)?;
@@ -6608,7 +6631,9 @@ fn item_image_pieces(n: &Node) -> Option<(Vec<Effect>, ItemPieces<'_>)> {
     }
     let items = &n.appearance.items;
     let own = &n.appearance.effects;
+    let leaves_stroke_out = items.len() > 1 && items.iter().any(|i| !i.is_fill());
     if outlines_stroke(own)
+        || (leaves_stroke_out && keeps_strokes(own))
         || items.iter().any(|i| i.is_fill() && crate::paints(i) && outlines_stroke(i.effects()))
         || (geometry_makes_copies(own) && items.iter().filter(|i| draws_item(n, i)).count() > 1)
     {
@@ -8469,7 +8494,8 @@ impl Step<'_> {
         let mut waiting = vec![art];
         while let Some(n) = waiting.pop() {
             if let Some((path, _)) = leaf_geometry(n) {
-                bounds = bounds.union(crate::geometry::stroked_box(&self.e.id, self.params, &path, self.bounds, &GeomContext::of(n)));
+                // The strokes of the art are as the Transform effects before this one left them.
+                bounds = bounds.union(crate::geometry::stroked_box(&self.e.id, self.params, &path, self.bounds, &GeomContext::of(n), 1.0));
             } else if let NodeKind::Group { children, .. } = &n.kind
                 && children.iter().any(|c| c.id == art.id)
             {
@@ -14812,6 +14838,24 @@ mod row_effect_transfer_tests {
 #[cfg(test)]
 mod type_frame_tests {
     use super::*;
+
+    /// Where the strokes of type follow outlines of their own, a hidden stroke has a path there only when
+    /// a Warp or Twist measures it.
+    #[test]
+    fn a_hidden_stroke_of_type_keeps_its_own_outline_only_when_it_is_measured() {
+        use vectorcraft_doc::color::{Color, Paint};
+        let black = || Paint::solid(Color::BLACK);
+        let [glyphs, boundary] = [10.0, 12.0].map(|side| shapes::rectangle(Rect::new(0.0, 0.0, side, side)));
+        for (measure_in_clip_fill, paths) in [(false, vec![&glyphs]), (true, vec![&glyphs, &boundary])] {
+            let stroke = StrokeLayer { visible: false, measure_in_clip_fill, ..StrokeLayer::new(black(), 4.0) };
+            let items = [AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(black())), AppearanceItem::Stroke(stroke)];
+            let outlines = (glyphs.clone(), Some(boundary.clone()));
+            let bounds = Rect::new(0.0, 0.0, 10.0, 10.0);
+            let rows = outlined_type_rows(NodeId(1), &items, outlines, bounds, false, &|_| Ok::<_, Infallible>(())).unwrap();
+            let got: Vec<&PathData> = rows.iter().filter_map(|n| n.path_data()).collect();
+            assert_eq!(got, paths, "measured: {measure_in_clip_fill}");
+        }
+    }
 
     /// Frame queries borrow the stored appearance and leave geometry construction to insertion.
     #[test]

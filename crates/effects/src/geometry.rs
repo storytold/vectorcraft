@@ -607,22 +607,48 @@ pub(crate) fn measures_strokes(id: &str, p: &Value) -> bool {
 
 /// The reference box of effect `id` with params `p` on `path`, whose box is `b` otherwise: with
 /// [`STROKE_BOUNDS`], grown to what the strokes of `ctx`'s object that show paint along `path`, or
-/// for the effects of one fill or stroke to what that stroke paints.
-pub(crate) fn stroked_box(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomContext) -> Rect {
+/// for the effects of one fill or stroke to what that stroke paints. `scale` is what the Transform
+/// effects before this one scaled the strokes by ([`stroke_step`]).
+pub(crate) fn stroked_box(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomContext, scale: f64) -> Rect {
     if !measures_strokes(id, p) {
         return b;
     }
     let Some(own) = path.bounds() else { return b };
     let items = ctx.appearance.into_iter().flat_map(|a| a.items.iter().enumerate());
     let strokes = items.filter(|(i, _)| ctx.item.is_none_or(|own| own == *i)).filter_map(|(_, item)| match item {
-        AppearanceItem::Stroke(s) if (s.visible || s.measure_in_clip_fill) && s.opacity > 0.0 && !s.paint.is_none() && s.width > 0.0 => Some(s),
+        AppearanceItem::Stroke(s) if (s.visible || s.measure_in_clip_fill) && s.opacity > 0.0 && !s.paint.is_none() && s.width * scale > 0.0 => {
+            Some(s)
+        }
         _ => None,
     });
     let mut outline = None;
     strokes.fold(b, |out, s| {
+        let mut s = Cow::Borrowed(s);
+        if scale != 1.0 {
+            let s = s.to_mut();
+            s.width *= scale;
+            s.dash.iter_mut().for_each(|dash| dash.scale(scale));
+        }
         let painted = s.bounds_on(outline.get_or_insert_with(|| path.to_bezpath()), own);
         if painted.is_finite() { out.union(painted) } else { out }
     })
+}
+
+/// What a Transform effect with map `map` and `options` scales strokes by: with Scale Strokes & Effects
+/// on, the mean scale of the map, else `1.0`. A map that flattens the path leaves its strokes no width,
+/// and with Transform Objects off it leaves them as they are.
+pub(crate) fn stroke_scale(map: Affine, options: distort::TransformOptions) -> f64 {
+    let factor = vectorcraft_doc::Scaling::factor(map).filter(|k| options.strokes && k.is_finite() && (options.objects || *k > 0.0));
+    factor.unwrap_or(1.0)
+}
+
+/// What effect `id` with params `p` on art with bounds `b` (`seed` for Random) scales the strokes by that
+/// a later effect measures ([`stroked_box`]): the [`stroke_scale`] of a Transform effect. `1.0` for any
+/// other effect, and for one that makes copies: in one outline, they are measured with the strokes of the
+/// original.
+fn stroke_step(id: &str, p: &Value, b: Rect, seed: u64) -> f64 {
+    let moves = id == "distort.transform" && distort::transform_map(b, p, seed).1 == 0;
+    if moves { stroke_scale(distort::transform_affine(b, p, seed), distort::TransformOptions::of(p)) } else { 1.0 }
 }
 
 /// Where [`chain`] gathers what live-effect plug-ins show, and keeps what the other effects make.
@@ -650,6 +676,8 @@ pub(crate) fn chain(
     let mut cur = path.clone();
     let mut b = bounds;
     let mut first = true;
+    // What the Transform effects so far scaled the strokes by.
+    let mut strokes = 1.0;
     // `effects` with the Transform effects left out so far hidden: a later one's reference point
     // counts the raster effects as they are then drawn.
     let mut ran = Cow::Borrowed(effects);
@@ -676,7 +704,7 @@ pub(crate) fn chain(
         let index = effects.iter().position(|x| std::ptr::eq(x, e));
         let mut p = crate::raster::geometry_params(&ran, index.and_then(|i| ran.get(i)).unwrap_or(e), owner, ctx.seed);
         distort::pin_reference(&e.id, &mut p, ctx.seed, |back| cur.transformed(back).bounds());
-        let b = stroked_box(&e.id, &p, &cur, b, ctx);
+        let b = stroked_box(&e.id, &p, &cur, b, ctx, strokes);
         let limit = *limit.get_or_insert_with(|| budget.at_least(Budget::of(path)));
         // Whether this effect makes copies that an Offset Path takes.
         let copied = ((offset_later || last_offset.is_some_and(|offset| at < offset)) && e.id == "distort.transform")
@@ -711,6 +739,7 @@ pub(crate) fn chain(
                 c.push(Carry::of(&e.id, &p, b, cur.bounds(), next.bounds(), ctx.seed));
             }
             spend_geometry_work(next.anchor_count().saturating_mul(ANCHOR_WORK));
+            strokes *= stroke_step(&e.id, &p, b, ctx.seed);
             cur = next;
         } else if e.id == "distort.transform"
             && !crate::raster::holds_back(e)

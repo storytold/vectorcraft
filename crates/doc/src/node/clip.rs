@@ -517,20 +517,18 @@ impl Node {
     /// strokes and its type path. When a visible Outline Stroke effect of the object or of a fill
     /// takes its settings from the strokes, they stay as hidden strokes without effects, and the
     /// characters keep the weight of their strokes for it
-    /// ([`crate::NodeExtras::hidden_text_strokes`]). Type placed unevenly keeps neither: the
-    /// effect outlines a 1 pt stroke there, as it does for the region the type clips to.
-    /// Warps and Twists that use stroke bounds keep the painted strokes hidden for measurement.
+    /// ([`crate::NodeExtras::hidden_text_strokes`]). Warps and Twists of the object that use stroke
+    /// bounds keep the painted strokes and those weights for measurement in the same way. Type placed
+    /// unevenly keeps neither: Outline Stroke outlines a 1 pt stroke there, and stroke bounds take in
+    /// no strokes, as for the region the type clips to.
     pub fn only_fills(&self) -> Node {
         use crate::appearance::AppearanceItem;
         let outlines = |effects: &[crate::Effect]| effects.iter().any(|e| e.visible && e.id == "path.outlineStroke");
         let even = !matches!(&self.kind, NodeKind::Text(t) if !crate::text::is_similarity(t.xf));
         let of_object = even && outlines(&self.appearance.effects);
         let keep = of_object || even && self.appearance.items.iter().any(|i| i.is_fill() && outlines(i.effects()));
-        let measures_strokes = self
-            .appearance
-            .effects
-            .iter()
-            .any(|e| e.visible && (e.id == "distort.twist" || e.id.starts_with("warp.")) && e.params["strokeBounds"].as_bool() == Some(true));
+        let measured = |e: &crate::Effect| (e.id == "distort.twist" || e.id.starts_with("warp.")) && e.params["strokeBounds"].as_bool() == Some(true);
+        let measures_strokes = even && self.appearance.effects.iter().any(|e| e.visible && measured(e));
         let mut n = self.clone();
         for i in (0..n.appearance.items.len()).rev() {
             let AppearanceItem::Stroke(s) = &mut n.appearance.items[i] else { continue };
@@ -548,7 +546,7 @@ impl Node {
         let mut weights = false;
         if let NodeKind::Text(t) = &mut n.kind {
             t.type_path_paint = None;
-            weights = of_object && !kept && t.runs.iter().any(|r| r.style.has_stroke());
+            weights = (of_object || measures_strokes) && !kept && t.runs.iter().any(|r| r.style.has_stroke());
             for r in &mut t.runs {
                 if weights && !r.style.has_stroke() {
                     r.style.stroke_width = 0.0;
