@@ -299,7 +299,7 @@ fn charcoal_hatches_dark_detail_along_both_diagonals() {
     let apart = |dx: usize, dy: isize| {
         let sum: u32 = (12..84)
             .flat_map(|y| (12..84).map(move |x| (x, y)))
-            .map(|(x, y): (usize, usize)| u32::from(at(&out, w, x, y).abs_diff(at(&out, w, x + dx, y.saturating_add_signed(dy)))))
+            .map(|(x, y): (usize, usize)| at(&out, w, x, y).abs_diff(at(&out, w, x + dx, y.saturating_add_signed(dy))))
             .sum();
         f64::from(sum) / (72.0 * 72.0)
     };
