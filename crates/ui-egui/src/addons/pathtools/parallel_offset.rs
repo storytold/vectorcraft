@@ -93,7 +93,7 @@ fn collect_editable_paths(doc: &Document, editable: &impl Fn(NodeId) -> bool, id
         return;
     }
     let Some(node) = doc.node(id) else { return };
-    if !node.visible || node.locked || node.is_template() || !editable(id) {
+    if !node.visible || node.locked || node.is_template() || node.is_clipping_path() || !editable(id) || tool::is_in_clipping_mask(doc, id) {
         return;
     }
     match &node.kind {

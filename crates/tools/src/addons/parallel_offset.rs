@@ -148,6 +148,11 @@ fn reach(cx: &ToolContext) -> f64 {
     cx.tol(REACH_PX).min(100.0)
 }
 
+/// True if `id` or any of its ancestors is a clipping mask (single path, compound path, or masked group).
+pub fn is_in_clipping_mask(doc: &Document, id: NodeId) -> bool {
+    doc.ancestry(id).is_some_and(|a| a.iter().any(|&aid| doc.node(aid).is_some_and(vectorcraft_doc::Node::is_clipping_path)))
+}
+
 /// Find the nearest editable non-clipping path subpath within `tol` of `p`.
 fn pick_curve_at(doc: &Document, isolation: Option<NodeId>, p: Point, tol: f64) -> Option<CurvePick> {
     let tol2 = tol * tol;
@@ -155,7 +160,7 @@ fn pick_curve_at(doc: &Document, isolation: Option<NodeId>, p: Point, tol: f64) 
     let editable = doc.editable();
     let mut best: Option<(f64, CurvePick)> = None;
     let mut inspect_node = |id: NodeId, path: &PathData| {
-        if !editable(id) {
+        if !editable(id) || is_in_clipping_mask(doc, id) {
             return;
         }
         for (idx, sp) in path.subpaths.iter().enumerate() {
@@ -179,7 +184,7 @@ fn pick_curve_at(doc: &Document, isolation: Option<NodeId>, p: Point, tol: f64) 
             None => doc.layers.iter().map(std::sync::Arc::as_ref).collect(),
         };
         while let Some(node) = stack.pop() {
-            if !node.visible || node.locked || node.is_template() || node.is_guide() || node.is_ruler_guide() {
+            if !node.visible || node.locked || node.is_template() || node.is_guide() || node.is_ruler_guide() || node.is_clipping_path() {
                 continue;
             }
             match &node.kind {
@@ -188,6 +193,7 @@ fn pick_curve_at(doc: &Document, isolation: Option<NodeId>, p: Point, tol: f64) 
                     for c in children {
                         if c.visible
                             && !c.locked
+                            && !c.is_clipping_path()
                             && let NodeKind::Path { path, guide: false, clipping: false, .. } = &c.kind
                         {
                             inspect(c.id, path);
@@ -284,10 +290,9 @@ impl ParallelOffsetTool {
         self.last_offset_state == Some(state(cx))
             && !last.created_ids.is_empty()
             && cx.selection.objects == last.created_ids
-            && last
-                .created_ids
-                .iter()
-                .all(|&id| editable(id) && matches!(cx.doc.node(id).map(|n| &n.kind), Some(NodeKind::Path { clipping: false, .. })))
+            && last.created_ids.iter().all(|&id| {
+                editable(id) && !is_in_clipping_mask(cx.doc, id) && matches!(cx.doc.node(id).map(|n| &n.kind), Some(NodeKind::Path { .. }))
+            })
     }
 }
 

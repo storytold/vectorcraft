@@ -49,7 +49,7 @@ fn offset_appearance(src: &Appearance, is_open: bool) -> vectorcraft_doc::Shared
 /// of groups/compounds).
 fn collect_paths(d: &Document, editable: &impl Fn(NodeId) -> bool, id: NodeId, out: &mut Vec<NodeId>) {
     let Some(node) = d.node(id) else { return };
-    if !node.visible || node.locked || node.is_template() || !editable(id) {
+    if !node.visible || node.locked || node.is_template() || node.is_clipping_path() || !editable(id) || tool::is_in_clipping_mask(d, id) {
         return;
     }
     match &node.kind {
@@ -145,9 +145,11 @@ fn replace_offsets(
             if !editable(id) {
                 return Err(bad(COMMAND, "the offset path is locked or hidden"));
             }
+            if tool::is_in_clipping_mask(&st.doc, id) {
+                return Err(bad(COMMAND, "clipping masks cannot be offset"));
+            }
             match node.kind {
-                NodeKind::Path { guide: false, clipping: false, .. } => {}
-                NodeKind::Path { clipping: true, .. } => return Err(bad(COMMAND, "clipping masks cannot be offset")),
+                NodeKind::Path { guide: false, .. } => {}
                 _ => return Err(bad(COMMAND, format!("object {} is not a path", id.0))),
             }
         }
@@ -254,9 +256,11 @@ fn parallel_offset(s: &mut Session, p: &Value) -> Result<Value> {
         if !editable(id) {
             return Err(bad(COMMAND, "the target path is locked or hidden"));
         }
+        if tool::is_in_clipping_mask(d, id) {
+            return Err(bad(COMMAND, "clipping masks cannot be offset"));
+        }
         let (src_path, rule) = match &src.kind {
-            NodeKind::Path { path, rule, guide: false, clipping: false, .. } => (path, *rule),
-            NodeKind::Path { clipping: true, .. } => return Err(bad(COMMAND, "clipping masks cannot be offset")),
+            NodeKind::Path { path, rule, guide: false, .. } => (path, *rule),
             _ => return Err(bad(COMMAND, format!("object {} is not a path", id.0))),
         };
         let indices: Vec<usize> = match subpath_idx {
@@ -541,6 +545,25 @@ mod tests {
         assert_eq!(res["ids"].as_array().unwrap().len(), 1);
         let first_child = &s.doc().unwrap().doc.node(NodeId(clip_group)).unwrap().children().unwrap()[0];
         assert_eq!(first_child.id, NodeId(mask), "clipping mask stays first in the clip group");
+
+        // Compound clipping masks and their member paths are also skipped and refused.
+        let mut s2 = Session::new();
+        s2.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let art = s2.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 80, "height": 80})).unwrap()["id"].as_u64().unwrap();
+        let m1 = s2.execute("shape.rectangle", &json!({"x": 40, "y": 40, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+        let m2 = s2.execute("shape.rectangle", &json!({"x": 60, "y": 60, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        s2.execute("select.set", &json!({"ids": [m1, m2]})).unwrap();
+        let comp_mask = s2.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+        s2.execute("select.set", &json!({"ids": [art, comp_mask]})).unwrap();
+        let comp_clip = s2.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+        let member_id = s2.doc().unwrap().doc.node(NodeId(comp_mask)).unwrap().children().unwrap()[0].id;
+
+        assert!(s2.execute(COMMAND, &json!({"id": member_id.0, "distance": 10, "side": 1})).is_err(), "compound mask member refused");
+        s2.execute("select.set", &json!({"ids": [comp_clip]})).unwrap();
+        let comp_res = s2.execute(COMMAND, &json!({"distance": 10, "side": 1})).unwrap();
+        assert_eq!(comp_res["ids"].as_array().unwrap().len(), 1, "only clipped content is offset");
+        let comp_first = &s2.doc().unwrap().doc.node(NodeId(comp_clip)).unwrap().children().unwrap()[0];
+        assert_eq!(comp_first.id, NodeId(comp_mask), "compound clipping mask stays first");
     }
 
     #[test]
