@@ -221,7 +221,7 @@ fn lower_document_decode_limit_rejects_run_length_prefixes() {
             pdf(&[stream("/Filter /RunLengthDecode", &encoded)], "", "", &[])
         };
         assert_eq!(fills(&open(&bytes)), [false, false]);
-        let mut options = crate::pages::open_options();
+        let mut options = crate::pages::open_options(bytes.len());
         options.decode_limits = options.decode_limits.with_max_decoded_stream(16);
         let error = crate::import::import_with_reader_options(&bytes, &ImportOptions::default(), &options).unwrap_err();
         assert!(error.to_string().contains("no document was imported"), "is_form={is_form}: {error}");
@@ -235,7 +235,7 @@ fn lowered_materialization_limit_rejects_incomplete_nested_content() {
     encoder.write_all(content.as_bytes()).unwrap();
     let bytes = pdf(&[stream("/Filter /FlateDecode", &encoder.finish().unwrap())], "", "", &[]);
     let error = vectorcraft_testkit::with_stack(1 << 20, || {
-        let mut options = crate::pages::open_options();
+        let mut options = crate::pages::open_options(bytes.len());
         options.decode_limits = options.decode_limits.with_max_decoded_stream(16);
         crate::import::import_with_reader_options(&bytes, &ImportOptions::default(), &options)
             .expect_err("bounded operand parsing must reject incomplete streamed content")

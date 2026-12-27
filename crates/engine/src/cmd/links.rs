@@ -5506,7 +5506,8 @@ fn convert_image(blob: &vectorcraft_doc::ImageBlob, ext: &str, colorized: bool, 
         _ => return Err(format!("can't write .{ext} images")),
     };
     let mut opts = craft_image_codecs::DecodeOptions::default();
-    opts.limits.max_alloc = vectorcraft_doc::MAX_RASTER_ALLOC;
+    opts.limits.max_alloc = vectorcraft_doc::raster_allowance(&blob.bytes);
+    opts.limits.max_pixels = opts.limits.max_pixels.max(opts.limits.max_alloc / 4);
     opts.limits.max_width = u32::MAX;
     opts.limits.max_height = u32::MAX;
     let decoded = vectorcraft_doc::decode::decode_stored(&blob.bytes, &opts).map_err(|e| e.to_string());
@@ -5558,7 +5559,7 @@ fn converted_colors(blob: &vectorcraft_doc::ImageBlob, written: &vectorcraft_doc
         return None;
     }
     let read = |blob: &vectorcraft_doc::ImageBlob| {
-        let (img, icc) = vectorcraft_doc::decode::decode_within(&blob.bytes, vectorcraft_doc::MAX_RASTER_ALLOC).ok().flatten()?;
+        let (img, icc) = vectorcraft_doc::decode::decode_within(&blob.bytes, vectorcraft_doc::raster_allowance(&blob.bytes)).ok().flatten()?;
         Some((img.color().has_color(), icc))
     };
     let (color, icc) = read(blob)?;
