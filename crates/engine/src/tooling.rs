@@ -3543,7 +3543,7 @@ impl Session {
             Err(e) => {
                 log::warn!("preview {cmd}: {e}");
                 // The gesture of a plug-in's tool ends when what the plug-in returned can't be applied.
-                if cmd == plugin_tool::COMMAND {
+                if self.applies_plugin_tool_answer(cmd) {
                     if let Err(e) = self.cancel_interaction() {
                         log::warn!("cancel {cmd}: {e}");
                     }
@@ -3557,9 +3557,15 @@ impl Session {
     /// When `cmd`, which failed, applies what a plug-in's tool returned, tells the tool, which drops
     /// its gesture ([`plugin_tool::REFUSED`]). The caller shows why it failed.
     fn tell_plugin_tool_refused(&mut self, cmd: &str) {
-        if cmd == plugin_tool::COMMAND {
+        if self.applies_plugin_tool_answer(cmd) {
             self.with_tool_cx(self.last_view, |t, cx| t.notify(cx, plugin_tool::REFUSED));
         }
+    }
+
+    /// Does `cmd`, previewed by the active tool, apply what a plug-in's tool returned: its objects, or
+    /// its transform of the selection, which the built-in tools preview with the same command?
+    fn applies_plugin_tool_answer(&self, cmd: &str) -> bool {
+        cmd == plugin_tool::COMMAND || (cmd == plugin_tool::TRANSFORM && plugin_tool::plugin_id(self.tool.id()).is_some())
     }
 
     /// With Real-time Drawing off, the selection's transform box ([`Session::transform_box`]) as the

@@ -1480,7 +1480,7 @@ fn a_hover_event_has_a_smaller_budget_than_a_press() {
         let gesture =
             Gesture { kind, press: at, pos: at, shift: false, alt: false, cmd: false, pressure: 1.0, steps: [0, 0], tolerance: 4.0, moved: false };
         let params = serde_json::Map::new();
-        tool::run(&plugin, &Given { gesture, state: &Value::Null, params: &params, objects: None, selection: None }).map(drop)
+        tool::run(&plugin, &Given { gesture, state: &Value::Null, params: &params, objects: None, selection: None, selected: None }).map(drop)
     };
     let hovers = r#"["ui.tool","ui.hover"]"#;
     let mut turns = 1u32 << 16;
@@ -1506,7 +1506,7 @@ fn hover_events_stop_at_the_runtime_deadline() {
     for kind in [EventKind::Hover, EventKind::HoverEnd] {
         let gesture =
             Gesture { kind, press: at, pos: at, shift: false, alt: false, cmd: false, pressure: 0.0, steps: [0, 0], tolerance: 4.0, moved: false };
-        let given = Given { gesture, state: &Value::Null, params: &params, objects: None, selection: None };
+        let given = Given { gesture, state: &Value::Null, params: &params, objects: None, selection: None, selected: None };
         let run = || tool::run(&plugin, &given).map(drop);
         assert_eq!(with_time_passed(EVENT_WALL_TIME_MS / 2, run), Ok(()));
         assert_eq!(with_time_passed(EVENT_WALL_TIME_MS, run), Err(Error::Limit(TIME_BUDGET.into())));

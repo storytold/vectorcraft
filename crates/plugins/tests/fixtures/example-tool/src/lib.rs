@@ -3,10 +3,11 @@
 //! Its tool joins the Rectangle tool's group. A drag from the center draws a burst of rays out to
 //! the pointer, the first one pointing at it; Shift turns the burst by steps of 45 degrees, and the
 //! Up and Down arrow keys add and take away a ray while the button is held. Dashed guides show the
-//! circle the rays reach and the one between them. A click draws nothing. With no button held, a
-//! small square marks the center a press would take. It asks for `doc.write`, `ui.tool` and
-//! `ui.hover` only, so it is given no objects of the document. Only `serde_json` is used: no
-//! imports, no WASI.
+//! circle the rays reach and the one between them. A click draws nothing. With Alt held, the drag
+//! draws no burst and turns the selection about the press instead, to the angle the pointer is at.
+//! With no button held, a small square marks the center a press would take. It asks for `doc.write`,
+//! `ui.tool` and `ui.hover` only, so it is given no objects of the document. Only `serde_json` is
+//! used: no imports, no WASI.
 
 use std::f64::consts::{FRAC_PI_4, TAU};
 
@@ -15,7 +16,7 @@ use serde_json::{Value, json};
 const MANIFEST: &str = r#"{
   "id": "org.vectorcraft.example.burst",
   "name": "Burst",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "kind": "tool",
   "api": 10,
   "permissions": ["doc.write", "ui.tool", "ui.hover"],
@@ -50,8 +51,8 @@ pub extern "C" fn vc_alloc(size: u32) -> u32 {
     ptr as u32
 }
 
-/// Answers one event: `{"event", "state"}` in, `{"objects", "guides"}` out for an event of a gesture
-/// and `{"guides"}` out for a hover event.
+/// Answers one event: `{"event", "state"}` in, `{"objects", "guides"}` or `{"transform", "guides"}`
+/// out for an event of a gesture and `{"guides"}` out for a hover event.
 ///
 /// # Safety
 /// The host guarantees both blocks came from `vc_alloc` and hold `*_len` bytes.
@@ -72,7 +73,8 @@ fn center_mark(event: &Value) -> Value {
     json!({"guides": [{"points": [[x - r, y - r], [x + r, y - r], [x + r, y + r], [x - r, y + r]], "closed": true}]})
 }
 
-/// What the tool draws and shows for `event`: the whole burst as it is now, each time.
+/// What the tool draws and shows for `event`: the whole burst as it is now, each time, or with Alt
+/// held the turn of the selection.
 fn burst(event: &Value, params: &Value) -> Value {
     // `moved` stays false for a click, which draws nothing.
     if event["moved"] != true {
@@ -84,6 +86,14 @@ fn burst(event: &Value, params: &Value) -> Value {
     let mut angle = (y - cy).atan2(x - cx);
     if event["modifiers"]["shift"] == true {
         angle = (angle / FRAC_PI_4).round() * FRAC_PI_4;
+    }
+    if event["modifiers"]["alt"] == true {
+        // The matrix maps the selection as it was at the press: a turn that leaves the press in place.
+        let (sin, cos) = angle.sin_cos();
+        return json!({
+            "transform": {"matrix": [cos, sin, -sin, cos, cx - cx * cos + cy * sin, cy - cx * sin - cy * cos]},
+            "guides": [{"points": [[cx, cy], [cx + radius * cos, cy + radius * sin]]}],
+        });
     }
     // Up less Down since the press.
     let added = event["steps"][1].as_i64().unwrap_or(0);
@@ -141,6 +151,20 @@ mod tests {
         assert_eq!(anchors(&burst(&event([40.0, 60.0], false, 2), &params)).len(), 14, "Up adds rays");
         let turned = anchors(&burst(&event([40.0, 60.0], true, 0), &params));
         assert!((turned[0][0] - 10.0 - (turned[0][1] - 20.0)).abs() < 1e-9, "Shift turns by 45 degrees");
+    }
+
+    #[test]
+    fn alt_turns_the_selection_about_the_press() {
+        let mut down = event([10.0, 60.0], false, 0);
+        down["modifiers"]["alt"] = json!(true);
+        let out = burst(&down, &json!({}));
+        assert!(out.get("objects").is_none(), "a transform comes without objects");
+        let m: Vec<f64> = out["transform"]["matrix"].as_array().unwrap().iter().map(|n| n.as_f64().unwrap()).collect();
+        // The pointer is straight below the press, a quarter turn from the x axis.
+        let to = |x: f64, y: f64| (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+        let near = |(x, y): (f64, f64), at: (f64, f64)| (x - at.0).hypot(y - at.1) < 1e-9;
+        assert!(near(to(10.0, 20.0), (10.0, 20.0)), "the press stays: {:?}", to(10.0, 20.0));
+        assert!(near(to(30.0, 20.0), (10.0, 40.0)), "{:?}", to(30.0, 20.0));
     }
 
     #[test]

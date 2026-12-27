@@ -597,16 +597,19 @@ fn arb_panel_output() -> impl Strategy<Value = String> {
 type ToolAnswer = (Vec<(Option<usize>, Value)>, Map<String, Value>);
 
 /// A tool's answer to one event: objects (ids resolved against `inputs` by [`output`]) with guides,
-/// state and other keys that are valid, hostile or junk.
+/// state, a transform of the selection and other keys that are valid, hostile or junk.
 fn arb_tool_answer() -> impl Strategy<Value = ToolAnswer> {
     let guide =
         (prop::collection::vec(arb_point(), 0..5), any::<bool>(), arb_junk()).prop_map(|(p, c, d)| json!({"points": p, "closed": c, "dashed": d}));
     let guides = prop_oneof![3 => prop::collection::vec(guide, 0..4).prop_map(Value::from), 1 => arb_junk()];
+    let matrix = prop_oneof![4 => prop::collection::vec(-3.0f64..3.0, 6).prop_map(Value::from), 1 => arb_junk()];
+    let transform = (matrix, any::<bool>()).prop_map(|(matrix, copy)| json!({"matrix": matrix, "copy": copy}));
     let more =
-        (prop::option::of(guides), prop::option::of(arb_junk()), prop::option::weighted(0.1, arb_junk())).prop_map(|(guides, state, error)| {
-            let keys = [("guides", guides), ("state", state), ("error", error)];
-            keys.into_iter().filter_map(|(k, v)| Some((k.to_string(), v?))).collect()
-        });
+        (prop::option::of(guides), prop::option::of(arb_junk()), prop::option::weighted(0.1, arb_junk()), prop::option::weighted(0.3, transform))
+            .prop_map(|(guides, state, error, transform)| {
+                let keys = [("guides", guides), ("state", state), ("error", error), ("transform", transform)];
+                keys.into_iter().filter_map(|(k, v)| Some((k.to_string(), v?))).collect()
+            });
     (prop::collection::vec(arb_object(), 0..4), more)
 }
 
@@ -644,6 +647,8 @@ fn tool_gesture(mut s: Session, id: &str, texts: &[String], inputs: &[Input], ho
     });
     let mut events: Vec<(&str, &str)> = ["down", "drag", "up", "key", "doubleClick"].into_iter().zip(texts.iter().map(String::as_str)).collect();
     if hover {
+        // A tool of this API level may also transform what is selected.
+        s.execute("select.all", &json!({})).unwrap();
         events.extend([("hover", texts[1].as_str()), ("hoverEnd", texts[2].as_str())]);
     }
     let data = vectorcraft_format::base64_encode(&wat::parse_str(tpl::tool(&manifest.to_string(), &events)).unwrap());

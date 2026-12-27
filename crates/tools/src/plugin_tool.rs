@@ -5,7 +5,9 @@
 //!
 //! The plug-in runs here and nowhere else: the previewed command ([`COMMAND`]) holds the objects it
 //! returned and runs no plug-in code, so applying a preview again, or repeating the kept step,
-//! doesn't run it. It runs once for each event and never to draw a frame.
+//! doesn't run it. It runs once for each event and never to draw a frame. A transform of the
+//! selection is previewed and kept as [`TRANSFORM`] with the parameters the built-in transform tools
+//! send, so it moves what they move and Transform Again repeats it.
 //!
 //! A run that fails ends the gesture: what was previewed is taken back and the error is shown. After
 //! [`MAX_FAILURES`] failed gestures in a row the plug-in isn't run again until its tool is chosen
@@ -21,12 +23,16 @@ use std::sync::{Arc, Mutex};
 
 use craft_geom::{BezPath, Point, Rect};
 use serde_json::{Map, Value, json};
+use vectorcraft_doc::hit::outermost;
 use vectorcraft_doc::{Document, NodeId, Selection};
-use vectorcraft_plugins::permissions::Permission;
+use vectorcraft_effects::preview::{Measure, anchor_bounds_with};
+use vectorcraft_plugins::permissions::{Permission, TRANSFORM_API};
 use vectorcraft_plugins::safe_mode::display_name;
-use vectorcraft_plugins::tool::{self as plugin, Answer, EventKind, Gesture, Given, MAX_FAILURES};
+use vectorcraft_plugins::tool::{self as plugin, Answer, EventKind, Gesture, Given, MAX_FAILURES, REACH, SelectedArt, Transform};
 use vectorcraft_plugins::{Kind, Plugin, registry};
 
+use crate::drawn::{selection_on_canvas, shown_selection};
+use crate::select::matrix_json;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolInfo, ToolKey, in_isolation};
 
 /// What the id of a plug-in's tool starts with; the plug-in's id follows.
@@ -35,7 +41,10 @@ pub const PREFIX: &str = "plugin.";
 /// The command that applies the objects a tool returned.
 pub const COMMAND: &str = "plugin.toolEdit";
 
-/// What [`Tool::notify`] is told when the host can't apply the objects the plug-in returned: the
+/// The command that applies the transform of the selection a tool returned.
+pub const TRANSFORM: &str = "object.transform";
+
+/// What [`Tool::notify`] is told when the host can't apply what the plug-in returned: the
 /// host has taken the gesture back and shown why.
 pub const REFUSED: &str = "pluginToolRefused";
 
@@ -48,9 +57,8 @@ const STOPPED_SUFFIX: &str = " The tool stopped. Choose it again to use it.";
 /// The tool's one option: its parameters, an object keyed as the manifest keys them.
 pub const PARAMS: &str = "params";
 
-/// How many times the selection tolerance an object's box may be from the press or the pointer and
-/// still be given to the tool.
-const REACH: f64 = 8.0;
+/// The most anchors of the selection a gesture looks through for the ones near the pointer.
+const MOST_ANCHORS: usize = 200_000;
 
 /// The id of the tool plug-in `id` adds.
 pub fn tool_id(id: &str) -> &'static str {
@@ -121,8 +129,12 @@ struct Drag {
     /// The document at the press, with the boxes of the objects a tool may change, in paint order;
     /// `None` for a tool without `doc.read`.
     art: Option<(Document, Vec<(NodeId, Rect)>)>,
-    /// The selection at the press; `None` for a tool without `doc.read`.
-    selection: Option<Selection>,
+    /// The selection at the press, which a transform is for.
+    selection: Selection,
+    /// What the plug-in is told of that selection ([`told_of_selection`]).
+    selected: Option<SelectedArt>,
+    /// The selection was checked for a transform ([`PluginTool::transform_refusal`]).
+    transforms: bool,
     /// The objects the plug-in was given since the press: the ones it may change.
     given: HashSet<NodeId>,
     /// What the plug-in kept before the press, which a canceled gesture goes back to.
@@ -138,15 +150,43 @@ struct Drag {
 #[derive(Clone, Copy, PartialEq)]
 struct Hovered {
     gesture: Gesture,
-    /// [`ToolContext::revision`].
-    revision: (u64, u64),
-    isolation: Option<NodeId>,
+    view: Shown,
     /// The tool's parameters changed since, or the tool was chosen again.
     outdated: bool,
 }
 
-/// What [`reachable`] found, for the revision and the isolated object it was read from.
-type Reachable = (((u64, u64), Option<NodeId>), Vec<(NodeId, Rect)>);
+/// The document, the selection and what of them the canvas shows, for telling whether what a hover
+/// event read of them still holds.
+#[derive(Clone, Copy, PartialEq)]
+struct Shown {
+    /// [`ToolContext::revision`].
+    revision: (u64, u64),
+    isolation: Option<NodeId>,
+    outline: bool,
+    hide_templates: bool,
+    guides_visible: bool,
+}
+
+impl Shown {
+    fn of(cx: &ToolContext) -> Self {
+        Self {
+            revision: cx.revision,
+            isolation: cx.isolation,
+            outline: cx.outline,
+            hide_templates: cx.hide_templates,
+            guides_visible: cx.guides_visible,
+        }
+    }
+}
+
+/// What a hover event reads of a document.
+struct HoverArt {
+    from: Shown,
+    /// What [`reachable`] found.
+    boxes: Vec<(NodeId, Rect)>,
+    /// What the plug-in is told of the selection ([`told_of_selection`]).
+    selected: Option<SelectedArt>,
+}
 
 /// The tool of one plug-in.
 pub struct PluginTool {
@@ -161,8 +201,8 @@ pub struct PluginTool {
     guides: Vec<plugin::Guide>,
     /// The last hover event since the last press, until the pointer leaves the canvas.
     hovered: Option<Hovered>,
-    /// The objects a hover event is given come from these.
-    hover_boxes: Option<Reachable>,
+    /// The objects a hover event is given come from this.
+    hover_art: Option<HoverArt>,
     /// Failed gestures in a row.
     failures: u32,
     /// Failed hover events in a row since the last gesture that succeeded.
@@ -209,7 +249,7 @@ impl PluginTool {
             drag: None,
             guides: vec![],
             hovered: None,
-            hover_boxes: None,
+            hover_art: None,
             failures: 0,
             hover_failures: 0,
             unsaid: None,
@@ -263,6 +303,7 @@ impl PluginTool {
             (self.failures, self.hover_failures, self.unsaid) = (0, 0, None);
             self.guides.clear();
             self.hovered = None;
+            self.hover_art = None;
         }
     }
 
@@ -288,7 +329,7 @@ impl PluginTool {
         }
         // The plug-in isn't given the pressure, so a pen that changes only that has not moved.
         let gesture = Gesture { kind: EventKind::Hover, pressure: 0.0, ..first_event(cx, ev) };
-        let now = Hovered { gesture, revision: cx.revision, isolation: cx.isolation, outdated: false };
+        let now = Hovered { gesture, view: Shown::of(cx), outdated: false };
         if self.hovered == Some(now) {
             return vec![];
         }
@@ -300,13 +341,14 @@ impl PluginTool {
     /// Runs `p` for the hover event `gesture` and shows the guides it answers with. A failure is
     /// shown only when the tool stops.
     fn hover_event(&mut self, cx: &ToolContext, p: &Plugin, gesture: Gesture) -> Vec<Action> {
-        let near = p.manifest().permissions().contains(&Permission::DocRead).then(|| self.near_hover(cx, &gesture));
+        let near = p.manifest().permissions().contains(&Permission::DocRead).then(|| self.near_hover(cx, p, &gesture));
         let given = Given {
             gesture,
             state: &self.state.1,
             params: &self.params,
             objects: near.as_ref().map(|ids| (cx.doc, ids.as_slice())),
             selection: near.is_some().then_some(cx.selection),
+            selected: self.hover_art.as_ref().and_then(|a| a.selected.as_ref()).filter(|_| near.is_some()),
         };
         let why = match plugin::run(p, &given) {
             Ok(Answer { guides, state, .. }) => {
@@ -330,14 +372,14 @@ impl PluginTool {
         vec![Action::Status(self.failure(&display_name(&p.manifest().name), &why))]
     }
 
-    /// The objects near the pointer of hover event `gesture` in `cx`'s document, whose boxes are
-    /// measured once for each of its revisions.
-    fn near_hover(&mut self, cx: &ToolContext, gesture: &Gesture) -> Vec<NodeId> {
-        let read = (cx.revision, cx.isolation);
-        if self.hover_boxes.as_ref().is_none_or(|(from, _)| *from != read) {
-            self.hover_boxes = Some((read, reachable(cx)));
+    /// The objects near the pointer of hover event `gesture` in `cx`'s document. Their boxes and the
+    /// selection are measured once for each of its revisions and views ([`Shown`]).
+    fn near_hover(&mut self, cx: &ToolContext, p: &Plugin, gesture: &Gesture) -> Vec<NodeId> {
+        let from = Shown::of(cx);
+        if self.hover_art.as_ref().is_none_or(|a| a.from != from) {
+            self.hover_art = Some(HoverArt { from, boxes: reachable(cx), selected: told_of_selection(cx, p) });
         }
-        self.hover_boxes.iter().flat_map(|(_, boxes)| near(boxes, gesture)).collect()
+        self.hover_art.iter().flat_map(|a| near(&a.boxes, gesture)).collect()
     }
 
     /// The press: what the gesture acts on from here to its release.
@@ -365,7 +407,9 @@ impl PluginTool {
             serial: p.serial(),
             last: gesture,
             art: reads.then(|| (cx.doc.clone(), reachable(cx))),
-            selection: reads.then(|| cx.selection.clone()),
+            selection: cx.selection.clone(),
+            selected: told_of_selection(cx, &p),
+            transforms: false,
             given: HashSet::new(),
             before: self.state.1.clone(),
             begun: false,
@@ -396,7 +440,8 @@ impl PluginTool {
             state: &self.state.1,
             params: &self.params,
             objects: drag.art.as_ref().map(|(doc, _)| (doc, near.as_slice())),
-            selection: drag.selection.as_ref(),
+            selection: drag.art.is_some().then_some(&drag.selection),
+            selected: drag.selected.as_ref(),
         };
         let name = display_name(&p.manifest().name);
         let answer = match plugin::run(&p, &given) {
@@ -411,32 +456,73 @@ impl PluginTool {
             let why = format!("it changed object {}, which it was not given.", id.0);
             return self.fail(&name, &why);
         }
-        self.answered(&name, gesture.kind, answer)
+        if answer.transform.is_some()
+            && let Some(why) = self.transform_refusal(cx, &name)
+        {
+            return self.stop(Some(why));
+        }
+        self.answered(cx, &name, gesture.kind, answer)
+    }
+
+    /// Why the selection can't be transformed, checked at the first transform of a gesture: `None`
+    /// when it can. It is about the selection, so it counts as no failure of the plug-in.
+    fn transform_refusal(&mut self, cx: &ToolContext, name: &str) -> Option<String> {
+        let drag = self.drag.as_mut().filter(|d| !d.transforms)?;
+        let selection = cx.interaction_base.map_or(cx.selection, |(s, _)| s);
+        if *selection != drag.selection {
+            return Some("The selection changed during the drag.".into());
+        }
+        if !selection.has_objects_or_guides() {
+            return Some("Select the objects to transform first.".into());
+        }
+        let doc = cx.interaction_doc.unwrap_or(cx.doc);
+        let editable = doc.editable();
+        if !outermost(doc, &selection.objects).iter().all(|id| editable(*id) && in_isolation(doc, cx.isolation, *id)) {
+            return Some(format!("The selection holds an object that can't be edited (it may be locked or hidden), so {name} can't transform it."));
+        }
+        drag.transforms = true;
+        None
+    }
+
+    /// The preview of an answer's `objects` or `transform`; with neither, of the document as it was
+    /// at the press.
+    fn preview(&self, cx: &ToolContext, objects: Vec<Value>, transform: Option<Transform>) -> Action {
+        let (Some(t), Some(drag)) = (transform, &self.drag) else {
+            return Action::Preview(COMMAND.into(), json!({"id": plugin_id(self.id), "objects": objects}));
+        };
+        let mut params = json!({"matrix": matrix_json(t.matrix), "copy": t.copy, "anchors": true});
+        if t.shears() {
+            params["keepBoxAngle"] = json!(true);
+        }
+        // A preview of a copy selects the copies, so this goes by the selection at the press.
+        Action::Preview(TRANSFORM.into(), selection_on_canvas(cx.interaction_doc.unwrap_or(cx.doc), &drag.selection, params))
     }
 
     /// What the plug-in's `answer` to an event of kind `kind` does.
-    fn answered(&mut self, name: &str, kind: EventKind, answer: Answer) -> Vec<Action> {
-        let Answer { objects, guides, state, .. } = answer;
+    fn answered(&mut self, cx: &ToolContext, name: &str, kind: EventKind, answer: Answer) -> Vec<Action> {
+        let Answer { objects, transform, guides, state, .. } = answer;
         if let Some(s) = state {
             self.state.1 = s;
         }
         let ends = matches!(kind, EventKind::Up | EventKind::DoubleClick);
+        let edits = !objects.is_empty() || transform.is_some();
         let Some(drag) = &mut self.drag else { return vec![] };
         let mut acts = vec![];
-        if !objects.is_empty() && !drag.begun {
+        if edits && !drag.begun {
             drag.begun = true;
             acts.push(Action::Begin(name.to_string()));
         }
-        // An event without objects takes back what the ones before it previewed.
-        if drag.begun && !(ends && objects.is_empty()) {
-            acts.push(Action::Preview(COMMAND.into(), json!({"id": plugin_id(self.id), "objects": objects})));
+        let begun = drag.begun;
+        // An event without an edit takes back what the ones before it previewed.
+        if begun && (edits || !ends) {
+            acts.push(self.preview(cx, objects, transform));
         }
         if !ends {
             self.guides = guides;
             return acts;
         }
-        if drag.begun {
-            acts.push(if objects.is_empty() { Action::Cancel } else { Action::Commit });
+        if begun {
+            acts.push(if edits { Action::Commit } else { Action::Cancel });
         }
         self.failures_before = (std::mem::take(&mut self.failures), std::mem::take(&mut self.hover_failures));
         self.guides.clear();
@@ -496,6 +582,21 @@ fn reachable(cx: &ToolContext) -> Vec<(NodeId, Rect)> {
     editable_paths(cx.doc, cx.isolation).into_iter().filter_map(|id| Some((id, cx.doc.node(id)?.geometric_bounds()?))).collect()
 }
 
+/// The selection of `cx` as `p` is told of it, where the canvas draws it: `None` without `doc.read`
+/// or below API level [`TRANSFORM_API`].
+fn told_of_selection(cx: &ToolContext, p: &Plugin) -> Option<SelectedArt> {
+    let m = p.manifest();
+    if m.api < TRANSFORM_API || !m.permissions().contains(&Permission::DocRead) {
+        return None;
+    }
+    let shown = shown_selection(cx.doc, cx.selection);
+    let roots = outermost(&shown, &cx.selection.in_paint_order(cx.doc));
+    let picked = anchor_bounds_with(cx.selection, &shown, Measure::default());
+    let (anchors, more) = crate::guides::selected_anchors(cx, MOST_ANCHORS);
+    let hidden = |n: &vectorcraft_doc::Node| n.hidden_by_view(cx.hide_templates, !cx.guides_visible);
+    Some(SelectedArt::new(&shown, &roots, hidden, picked).with_guides(cx.selection.guides.len()).with_anchors(anchors, more))
+}
+
 /// The objects of `boxes` within [`REACH`] of the press or the pointer.
 fn near<'a>(boxes: &'a [(NodeId, Rect)], g: &Gesture) -> impl Iterator<Item = NodeId> + use<'a> {
     let reach = g.tolerance * REACH;
@@ -541,7 +642,7 @@ impl Tool for PluginTool {
         let Ok(p) = self.plugin() else { return self.guides.clear() };
         let replaced = self.serial != p.serial();
         self.meet(&p);
-        if replaced || self.stopped() || last.revision.0 != cx.revision.0 || !p.manifest().permissions().contains(&Permission::UiHover) {
+        if replaced || self.stopped() || last.view.revision.0 != cx.revision.0 || !p.manifest().permissions().contains(&Permission::UiHover) {
             return self.guides.clear();
         }
         self.unsaid = self.hover_event(cx, &p, Gesture { kind: EventKind::HoverEnd, ..last.gesture }).pop();
@@ -637,7 +738,7 @@ impl Tool for PluginTool {
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
         let acts = self.stop(None);
         self.state = (0, Value::Null);
-        self.hover_boxes = None;
+        self.hover_art = None;
         acts
     }
 
@@ -678,7 +779,7 @@ impl Tool for PluginTool {
 
 #[cfg(test)]
 mod tests {
-    use vectorcraft_doc::{Appearance, Node};
+    use vectorcraft_doc::{Appearance, Guide, Node, NodeKind};
     use vectorcraft_plugins::permissions::{Grant, GrantToken};
     use vectorcraft_plugins::{Limits, wat as module};
 
@@ -722,6 +823,7 @@ mod tests {
             .map(|a| match a {
                 Action::Begin(_) => "begin",
                 Action::Preview(c, _) if c == COMMAND => "preview",
+                Action::Preview(c, _) if c == TRANSFORM => "transform",
                 Action::Commit => "commit",
                 Action::Cancel => "cancel",
                 Action::Status(_) => "status",
@@ -756,6 +858,130 @@ mod tests {
         assert!(matches!(&up[0], Action::Preview(_, v) if v["id"] == "tools.keeps" && v["objects"].as_array().unwrap().len() == 1));
         assert!(!t.busy() && t.overlays(&cx).is_empty(), "the guides end with the gesture");
         assert!(t.pointer(&cx, &ev(PointerKind::Move, 40.0, 40.0)).is_empty(), "hovering doesn't run it");
+    }
+
+    /// A manifest's keys for a tool that may transform the selection.
+    fn transforming() -> Value {
+        json!({"api": TRANSFORM_API})
+    }
+
+    /// A transform previews and keeps the command of the built-in transform tools with what they
+    /// send, and an answer without one takes the preview back.
+    #[test]
+    fn a_transform_of_the_selection_goes_through_the_transform_tools_command() {
+        let shear = r#"{"transform":{"matrix":[1,0,0.5,1,0,0]}}"#;
+        let copy = r#"{"transform":{"matrix":[1,0,0,1,30,0],"copy":true}}"#;
+        let mut t = answering("tools.turns", transforming(), &[("down", "{}"), ("drag", shear), ("key", "{}"), ("up", copy)]);
+        let (d, id) = crate::testutil::doc_with_rect();
+        let (mut s, p) = (Selection::default(), Default::default());
+        s.add(id);
+        let cx = cx(&d, &s, &p);
+        assert!(t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0)).is_empty());
+        let drag = t.pointer(&cx, &ev(PointerKind::Drag, 20.0, 20.0));
+        assert_eq!(names(&drag), ["begin", "transform"]);
+        let sent = |a: &Action| if let Action::Preview(_, v) = a { v.clone() } else { Value::Null };
+        assert_eq!(sent(&drag[1]), json!({"matrix": [1.0, 0.0, 0.5, 1.0, 0.0, 0.0], "copy": false, "anchors": true, "keepBoxAngle": true}));
+        let key = t.key(&cx, ToolKey::Up, Mods::default());
+        assert_eq!((names(&key), &sent(&key[0])["objects"]), (vec!["preview"], &json!([])), "nothing is transformed");
+        let up = t.pointer(&cx, &ev(PointerKind::Up, 20.0, 20.0));
+        assert_eq!(names(&up), ["transform", "commit"]);
+        assert_eq!(sent(&up[0]), json!({"matrix": [1.0, 0.0, 0.0, 1.0, 30.0, 0.0], "copy": true, "anchors": true}));
+        assert!(!t.busy());
+    }
+
+    /// A selection that can't be transformed ends the gesture with the reason, however often, and
+    /// doesn't stop the tool.
+    #[test]
+    fn a_selection_that_cannot_be_transformed_is_no_failure_of_the_plugin() {
+        let turn = r#"{"transform":{"matrix":[1,0,0,1,5,0]}}"#;
+        let mut t = answering("tools.refuses", transforming(), &[("down", "{}"), ("drag", turn), ("up", turn)]);
+        let (d, id) = crate::testutil::doc_with_rect();
+        let (none, mut s, p) = (Selection::default(), Selection::default(), Default::default());
+        s.add(id);
+        let mut locked = d.clone();
+        locked.node_mut(id).unwrap().locked = true;
+        let mut isolated = cx(&d, &s, &p);
+        isolated.isolation = Some(NodeId(9999));
+        let gesture = |t: &mut dyn Tool, press: &ToolContext, drag: &ToolContext| {
+            t.pointer(press, &ev(PointerKind::Down, 1.0, 1.0));
+            t.pointer(drag, &ev(PointerKind::Drag, 20.0, 20.0))
+        };
+        let (empty, held, plain) = (cx(&d, &none, &p), cx(&locked, &s, &p), cx(&d, &s, &p));
+        for _ in 0..MAX_FAILURES {
+            for (press, drag, says) in [
+                (&empty, &empty, "Select the objects"),
+                (&held, &held, "locked or hidden"),
+                (&isolated, &isolated, "can't be edited"),
+                (&plain, &empty, "The selection changed"),
+            ] {
+                let refused = gesture(t.as_mut(), press, drag);
+                assert_eq!(names(&refused), ["status"], "{says}");
+                assert!(status(&refused).contains(says), "{}", status(&refused));
+                assert!(!t.busy());
+            }
+        }
+        assert_eq!(names(&gesture(t.as_mut(), &plain, &plain)), ["begin", "transform"]);
+    }
+
+    /// With `doc.read` a gesture and a hover are told of the selection, the anchors of a path inside
+    /// a selected group included, and a tool written for an earlier API level is not.
+    #[test]
+    fn a_tool_is_told_of_the_selection() {
+        let mut d = Document::new(200.0, 200.0);
+        let path = craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0));
+        let child = Node::path(d.alloc_id(), path, Appearance::default());
+        let (inside, group) = (child.id, d.alloc_id());
+        d.insert(d.default_layer(), 0, Node::group(group, vec![Arc::new(child)])).unwrap();
+        let ruler = d.add_ruler_guide(&Guide::new(true, 100.0));
+        let (mut s, none, p) = (Selection::default(), Selection::default(), Default::default());
+        let mut ruler_only = Selection::default();
+        ruler_only.guides.push(ruler);
+        s.add(group);
+        let of = |v: &Value| (v["selection"]["count"].clone(), v["selection"]["anchors"].clone());
+        let corner = (json!(1), json!([{"id": inside.0, "p": [10.0, 10.0]}]));
+        install(&module::tool_keeping_input(&manifest("tools.told", hovering(&[]))));
+        let mut t = PluginTool::new("tools.told", Map::new());
+        t.pointer(&cx(&d, &s, &p), &ev(PointerKind::Move, 12.0, 12.0));
+        assert_eq!(of(&t.state.1), corner);
+        let mut deselected = cx(&d, &none, &p);
+        deselected.revision.1 += 1;
+        t.pointer(&deselected, &ev(PointerKind::Move, 12.0, 12.0));
+        assert_eq!(of(&t.state.1), (json!(0), json!([])), "read again after the selection changed");
+        assert_eq!(t.state.1["selection"]["guides"], json!(0));
+        let mut ruler_selected = cx(&d, &ruler_only, &p);
+        ruler_selected.revision.1 = deselected.revision.1 + 1;
+        t.pointer(&ruler_selected, &ev(PointerKind::Move, 12.0, 12.0));
+        assert_eq!(
+            t.state.1["selection"],
+            json!({"count": 0, "guides": 1, "bounds": null, "objects": [], "objectsOmitted": false, "anchors": [], "anchorsOmitted": false})
+        );
+        t.pointer(&cx(&d, &s, &p), &ev(PointerKind::Down, 12.0, 12.0));
+        assert_eq!(of(&t.state.1), corner);
+
+        // Hiding the guides changes no revision, and the pointer stays where it is.
+        let mut guides = d.clone();
+        if let NodeKind::Path { guide, .. } = &mut guides.node_mut(inside).unwrap().kind {
+            *guide = true;
+        }
+        let mut t = PluginTool::new("tools.told", Map::new());
+        let mut view = cx(&guides, &s, &p);
+        for (visible, told) in [(true, corner), (false, (json!(1), json!([])))] {
+            view.guides_visible = visible;
+            t.pointer(&view, &ev(PointerKind::Move, 12.0, 12.0));
+            assert_eq!(of(&t.state.1), told, "guides visible: {visible}");
+            let selection = &t.state.1["selection"];
+            let objects = selection["objects"].as_array().unwrap();
+            assert_eq!(objects.len(), 1 + usize::from(visible));
+            if visible {
+                assert_eq!(objects[1]["id"], json!(inside.0));
+            }
+            assert_eq!(selection["bounds"], json!([10.0, 10.0, 90.0, 90.0]));
+        }
+
+        install(&module::tool_keeping_input(&manifest("tools.told.not", json!({}))));
+        let mut t = PluginTool::new("tools.told.not", Map::new());
+        t.pointer(&cx(&d, &s, &p), &ev(PointerKind::Down, 12.0, 12.0));
+        assert_eq!((t.state.1.get("selection"), t.state.1["objects"].as_array().map(Vec::len)), (None, Some(1)));
     }
 
     /// A manifest's keys for a tool with `doc.read`, `ui.hover` and `more` permissions.

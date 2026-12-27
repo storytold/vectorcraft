@@ -145,7 +145,7 @@ fn rule_name(r: FillRule) -> &'static str {
     }
 }
 
-fn rect_json(r: Option<Rect>) -> Value {
+pub(crate) fn rect_json(r: Option<Rect>) -> Value {
     r.map_or(Value::Null, |r| json!([r.x0, r.y0, r.x1, r.y1]))
 }
 

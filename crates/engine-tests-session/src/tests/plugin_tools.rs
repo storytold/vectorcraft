@@ -4,6 +4,7 @@
 use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeId, NodeKind};
+use vectorcraft_plugins::permissions::TRANSFORM_API;
 use vectorcraft_plugins::wat as module;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
@@ -23,8 +24,13 @@ fn session() -> Session {
 }
 
 fn manifest(id: &str, permissions: &[&str]) -> String {
+    manifest_at(8, id, permissions)
+}
+
+/// The manifest of a tool written for plug-in API level `api`.
+fn manifest_at(api: u32, id: &str, permissions: &[&str]) -> String {
     json!({
-        "id": id, "name": "Ray", "version": "1.0.0", "abi": 1, "api": 8, "kind": "tool", "toolGroup": "rectangle", "permissions": permissions,
+        "id": id, "name": "Ray", "version": "1.0.0", "abi": 1, "api": api, "kind": "tool", "toolGroup": "rectangle", "permissions": permissions,
     })
     .to_string()
 }
@@ -36,9 +42,14 @@ fn install(s: &mut Session, wat: &str, permissions: &[&str]) -> Value {
 
 /// Installs tool plug-in `id` that answers each event in `answers` with its output and chooses it.
 fn choose(s: &mut Session, id: &str, answers: &[(&str, &Value)]) {
+    choose_at(s, 8, id, answers);
+}
+
+/// [`choose`] for a tool written for plug-in API level `api`.
+fn choose_at(s: &mut Session, api: u32, id: &str, answers: &[(&str, &Value)]) {
     let texts: Vec<(&str, String)> = answers.iter().map(|(e, v)| (*e, v.to_string())).collect();
     let texts: Vec<(&str, &str)> = texts.iter().map(|(e, v)| (*e, v.as_str())).collect();
-    install(s, &module::tool(&manifest(id, ALL), &texts), ALL);
+    install(s, &module::tool(&manifest_at(api, id, ALL), &texts), ALL);
     s.select_tool(&format!("plugin.{id}"), ViewInfo::default()).unwrap();
 }
 
@@ -451,6 +462,122 @@ fn the_command_refuses_what_the_tool_may_not_change() {
     assert_eq!(steps(&s), before, "no objects change nothing");
 }
 
+/// Selects a group that holds a square and a group of type, an image and a symbol instance → the
+/// outer group, and the four objects inside.
+fn nested_group(s: &mut Session) -> (NodeId, Vec<NodeId>) {
+    let id = |v: Value| v["id"].as_u64().unwrap();
+    let seed = id(run(s, "shape.rectangle", json!({"x": 0, "y": 300, "width": 20, "height": 10})));
+    run(s, "symbol.new", json!({"name": "Mark", "ids": [seed]}));
+    let symbol = id(run(s, "symbol.place", json!({"name": "Mark", "x": 60, "y": 60})));
+    let text = id(run(s, "text.create", json!({"x": 120, "y": 80, "text": "Turn"})));
+    let image = s
+        .edit("Place", |d, _| {
+            let id = d.alloc_id();
+            let im = vectorcraft_doc::ImageObject {
+                key: "pic".into(),
+                width: 4,
+                height: 2,
+                xf: craft_geom::Affine::translate((160.0, 40.0)) * craft_geom::Affine::scale(10.0),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Image(Box::new(im))))?;
+            Ok(id.0)
+        })
+        .unwrap();
+    let square = square(s).0;
+    let inner = id(run(s, "object.group", json!({"ids": [symbol, text, image]})));
+    let outer = id(run(s, "object.group", json!({"ids": [inner, square]})));
+    assert_eq!(selected(s), [NodeId(outer)]);
+    (NodeId(outer), [symbol, text, image, square].map(NodeId).to_vec())
+}
+
+/// The boxes of the objects `ids`.
+fn boxes(s: &Session, ids: &[NodeId]) -> Vec<Rect> {
+    let d = &s.doc().unwrap().doc;
+    ids.iter().map(|id| d.bounds_of(&[*id], false).unwrap()).collect()
+}
+
+/// Are the boxes `a` and `b` the same but for rounding?
+fn same_boxes(a: &[Rect], b: &[Rect]) -> bool {
+    let near = |a: &Rect, b: &Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() < 1e-6);
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| near(a, b))
+}
+
+/// A tool turns a group inside a group with type, an image and a symbol instance, though it is given
+/// none of them as an object: every one turns, the groups stay, and it is one undo step that
+/// Transform Again repeats, also when the canvas draws only the release.
+#[test]
+fn a_transform_turns_the_whole_selection() {
+    let turn = json!({"transform": {"matrix": [0, 1, -1, 0, 200, 0]}});
+    // A quarter turn about (100, 100).
+    let turned = |boxes: &[Rect]| boxes.iter().map(|r| Rect::new(200.0 - r.y1, r.x0, 200.0 - r.y0, r.x1)).collect::<Vec<_>>();
+    for real_time in [true, false] {
+        let mut s = session();
+        run(&mut s, "prefs.set", json!({"key": "realTimeDrawing", "value": real_time}));
+        let (outer, inside) = nested_group(&mut s);
+        choose_at(&mut s, TRANSFORM_API, "engine.tool.turns", &[("down", &json!({})), ("drag", &turn), ("up", &turn)]);
+        let (before, was, layers) = (steps(&s), boxes(&s, &inside), s.doc().unwrap().doc.layers.clone());
+        send(&mut s, PointerKind::Down, 390.0, 390.0);
+        send(&mut s, PointerKind::Drag, 380.0, 390.0);
+        assert!(same_boxes(&boxes(&s, &inside), &if real_time { turned(&was) } else { was.clone() }));
+        assert_eq!(steps(&s), before, "a preview is no step");
+        assert!(send(&mut s, PointerKind::Up, 380.0, 390.0).is_empty());
+        assert!(same_boxes(&boxes(&s, &inside), &turned(&was)), "{:?} from {was:?}", boxes(&s, &inside));
+        assert_eq!(steps(&s), [before.as_slice(), &["Ray".to_string()]].concat());
+        let doc = s.doc().unwrap().doc.clone();
+        let kept = inside.iter().filter(|id| doc.ancestry(**id).is_some_and(|a| a.contains(&outer))).count();
+        assert_eq!((kept, selected(&s)), (4, vec![outer]), "still in the group");
+        run(&mut s, "object.transformAgain", json!({}));
+        assert!(same_boxes(&boxes(&s, &inside), &turned(&turned(&was))));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((s.doc().unwrap().doc.layers.clone(), steps(&s)), (layers, before));
+    }
+}
+
+/// With `copy` the selection stays and a transformed copy of it is selected; an answer without a
+/// transform takes the copy back.
+#[test]
+fn a_transform_of_a_copy_leaves_the_selection_where_it_is() {
+    let mut s = session();
+    let id = square(&mut s);
+    let copy = json!({"transform": {"matrix": [1, 0, 0, 1, 80, 0], "copy": true}});
+    choose_at(&mut s, TRANSFORM_API, "engine.tool.copies.all", &[("down", &json!({})), ("drag", &copy), ("key", &json!({})), ("up", &copy)]);
+    send(&mut s, PointerKind::Down, 390.0, 390.0);
+    send(&mut s, PointerKind::Drag, 380.0, 390.0);
+    assert_eq!(paths(&s).len(), 2);
+    s.tool_key(ToolKey::Up, Mods::default(), ViewInfo::default()).unwrap();
+    assert_eq!((paths(&s).len(), selected(&s)), (1, vec![id]));
+    send(&mut s, PointerKind::Up, 380.0, 390.0);
+    assert_eq!(paths(&s).iter().map(bounds).collect::<Vec<_>>(), [Rect::new(100.0, 100.0, 150.0, 150.0), Rect::new(180.0, 100.0, 230.0, 150.0)]);
+    let copies = selected(&s);
+    assert!(copies.len() == 1 && copies != [id], "the copy is selected: {copies:?}");
+}
+
+/// A transform the document can't take ends the gesture with the reason, and after three in a row
+/// the tool stops, also when the canvas draws only the release.
+#[test]
+fn a_transform_past_the_canvas_ends_the_gesture() {
+    let far = json!({"transform": {"matrix": [4e6, 0, 0, 4e6, 0, 0]}});
+    for real_time in [true, false] {
+        let mut s = session();
+        run(&mut s, "prefs.set", json!({"key": "realTimeDrawing", "value": real_time}));
+        square(&mut s);
+        choose_at(&mut s, TRANSFORM_API, "engine.tool.far", &[("down", &json!({})), ("drag", &far), ("up", &far)]);
+        let before = (s.doc().unwrap().doc.layers.clone(), steps(&s));
+        for _ in 0..vectorcraft_plugins::tool::MAX_FAILURES {
+            let said = gesture(&mut s);
+            assert!(said.len() == 1 && !said[0].contains("stopped"), "{said:?}");
+            assert!(!s.tool_busy() && !s.in_interaction());
+            assert_eq!((s.doc().unwrap().doc.layers.clone(), steps(&s)), before);
+        }
+        let said = send(&mut s, PointerKind::Down, 100.0, 100.0);
+        assert!(said.len() == 1 && said[0].contains("stopped"), "{said:?}");
+    }
+}
+
 #[test]
 fn a_plugin_removed_or_replaced_mid_drag_ends_the_gesture() {
     let mut s = session();
@@ -516,14 +643,18 @@ fn new_objects_go_where_new_art_goes() {
 }
 
 /// The tool is given what a filter is given: the objects near the gesture that can be edited, only
-/// with `doc.read`.
+/// with `doc.read`, and with it the selection from API level 10 on.
 #[test]
 fn a_tool_reads_the_objects_near_it_only_with_the_permission() {
     let mut s = session();
     let near = square(&mut s);
     run(&mut s, "shape.rectangle", json!({"x": 300, "y": 300, "width": 50, "height": 50}));
-    for (id, permissions, reads) in [("engine.tool.reads", ALL, true), ("engine.tool.blind", &["ui.tool"][..], false)] {
-        install(&mut s, &module::tool_keeping_input(&manifest(id, permissions)), permissions);
+    for (id, api, permissions, reads) in [
+        ("engine.tool.reads", 8, ALL, true),
+        ("engine.tool.reads.selection", TRANSFORM_API, ALL, true),
+        ("engine.tool.blind", TRANSFORM_API, &["ui.tool"][..], false),
+    ] {
+        install(&mut s, &module::tool_keeping_input(&manifest_at(api, id, permissions)), permissions);
         let plugin = vectorcraft_plugins::registry::get(id).unwrap();
         let gesture = vectorcraft_plugins::tool::Gesture {
             kind: vectorcraft_plugins::tool::EventKind::Down,
@@ -539,10 +670,19 @@ fn a_tool_reads_the_objects_near_it_only_with_the_permission() {
         };
         let d = &s.doc().unwrap().doc;
         let params = serde_json::Map::new();
-        let given = vectorcraft_plugins::tool::Given { gesture, state: &Value::Null, params: &params, objects: Some((d, &[near])), selection: None };
+        let selected = vectorcraft_plugins::tool::SelectedArt::new(d, &[near], |_| false, None);
+        let given = vectorcraft_plugins::tool::Given {
+            gesture,
+            state: &Value::Null,
+            params: &params,
+            objects: Some((d, &[near])),
+            selection: None,
+            selected: Some(&selected),
+        };
         let kept = vectorcraft_plugins::tool::run(&plugin, &given).unwrap().state.unwrap();
-        let listed = kept.get("objects").map(|o| o.as_array().unwrap().iter().map(|o| o["id"].clone()).collect::<Vec<_>>());
-        assert_eq!(listed, reads.then(|| vec![json!(near.0)]), "{id}");
+        let listed = |list: Option<&Value>| list.map(|o| o.as_array().unwrap().iter().map(|o| o["id"].clone()).collect::<Vec<_>>());
+        assert_eq!(listed(kept.get("objects")), reads.then(|| vec![json!(near.0)]), "{id}");
+        assert_eq!(listed(kept.pointer("/selection/objects")), (reads && api >= TRANSFORM_API).then(|| vec![json!(near.0)]), "{id}");
     }
 }
 
