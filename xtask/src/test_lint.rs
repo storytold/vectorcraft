@@ -236,6 +236,10 @@
 //!   draws ([`private_guides`]).
 //! - `counted-rows`: a long list whose type counts its rows by hand, so two changes that each add a row
 //!   merge into a list that does not compile ([`counted_rows`]).
+//! - `plugin-time`: a test runs the events of a plug-in tool or an event handler in a crate that does not
+//!   turn on `vectorcraft-plugins/test-steady`, so a loaded machine can end them ([`plugin_time`]). A
+//!   change to the crate's manifest that takes the feature away counts for every hit in the crate.
+//!   A change to a parent module declaration counts if the file had no hit at the base.
 //!
 //! Two rules read code that ships, for work that grows with the square of what a file holds:
 //! - `name-scan-in-loop`: a loop that searches a list by name and adds to the same list
@@ -310,6 +314,7 @@ mod paired_search;
 mod panel_dialog;
 mod parallel;
 mod path_word;
+mod plugin_time;
 mod private_guides;
 mod reach;
 mod render_origin;
@@ -445,6 +450,7 @@ pub enum Rule {
     ThreadLimit,
     PrivateGuides,
     CountedRows,
+    PluginTime,
     NameScanInLoop,
     PairedSearch,
 }
@@ -519,6 +525,7 @@ impl Rule {
         Rule::ThreadLimit,
         Rule::PrivateGuides,
         Rule::CountedRows,
+        Rule::PluginTime,
         Rule::NameScanInLoop,
         Rule::PairedSearch,
     ];
@@ -593,6 +600,7 @@ impl Rule {
             Rule::ThreadLimit => "thread-limit",
             Rule::PrivateGuides => "private-guides",
             Rule::CountedRows => "counted-rows",
+            Rule::PluginTime => "plugin-time",
             Rule::NameScanInLoop => "name-scan-in-loop",
             Rule::PairedSearch => "paired-search",
         }
@@ -758,6 +766,9 @@ impl Rule {
             Rule::CountedRows => {
                 "let the compiler count the rows, with `; _]` in the type of a local or a slice (`const ROWS: &[Row] = &[…]`): two changes that each add a row merge into a list that does not compile"
             }
+            Rule::PluginTime => {
+                "add `vectorcraft-plugins = { workspace = true, features = [\"test-steady\"] }` to `[dev-dependencies]` in the Cargo.toml of the crate: 200 ms can pass while the machine compiles or runs other tests"
+            }
             Rule::NameScanInLoop => {
                 "keep the names in a `HashSet` next to the list, or their places in a `HashMap`, filled before the loop: a file with many names makes the loop take the square of their number. If the list stays short, say what limits it in an allow comment"
             }
@@ -817,8 +828,9 @@ impl Hit {
 /// What the rules need beyond the file: asserting helper names by crate, the variables CI sets, the
 /// `cfg` predicates each file's module inherits from the `mod` declarations above it, by module the
 /// titles of the collapsible sections with whether each starts open, the parameters that commands and
-/// effects take with the functions of other files that run a command, and by crate the limits of a
-/// thread with the functions that work on another one.
+/// effects take with the functions of other files that run a command, by crate the limits of a
+/// thread with the functions that work on another one, and the crates whose tests give plug-in events
+/// no more time than the app does.
 #[derive(Default)]
 pub struct Ctx {
     pub helpers: HashMap<String, HashSet<String>>,
@@ -827,6 +839,7 @@ pub struct Ctx {
     pub sections: HashMap<String, HashMap<String, Option<bool>>>,
     pub params: command_params::Known,
     pub threads: thread_limit::Threads,
+    pub short_crates: HashSet<String>,
 }
 
 /// Whether a parent file's changed lines touch a `mod` declaration or `cfg` attribute that `gates`
@@ -918,7 +931,8 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let module_cfgs = module_cfgs(&files, &read_work, &overrides);
         let params = command_params::Known::of(&sources, &sources, &|path| command_reads::source_of(&sources, path));
         let (sections, threads) = (section_name::titles(&sources), thread_limit::threads(&sources));
-        let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections, params, threads };
+        let short_crates = plugin_time::short_crates(&files.iter().map(|p| crate_of(p)).collect::<BTreeSet<_>>(), &read_work);
+        let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections, params, threads, short_crates };
         let hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         print!("{}", report(&hits, sources.len()));
         return Ok(());
@@ -941,13 +955,17 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     // shared module beside it.
     let base_overrides =
         with_root_routes(discover_path_overrides(root, Some(&base), &read_base), &base_files(root, &base).unwrap_or_else(|| files.clone()));
-    // Files a changed file loads, directly or through other modules: a `cfg` added to their `mod`
-    // declaration can turn their tests off without a change to them.
+    // Files a changed file loads, directly or through other modules: an edit to a `cfg` on their
+    // `mod` declaration can turn their tests on or off without a change to them.
     // Deleted files seed the walk too: a module they loaded at the base may have lost its only CI route.
     let seeds: Vec<String> = changed.keys().cloned().collect();
     let below: Vec<String> =
         descendants(&seeds, &files, &overrides, &base_overrides, &read_work, &read_base).into_iter().filter(|p| !changed.contains_key(p)).collect();
-    let gated: Vec<String> = present.iter().chain(&below).cloned().collect();
+    // Crates whose manifest gives the plug-in events of their tests less time than at the base, and their
+    // files that did not change.
+    let shortened = plugin_time::shortened(root, &base)?;
+    let less_time: Vec<String> = files.iter().filter(|p| shortened.contains(&crate_of(p)) && !changed.contains_key(*p)).cloned().collect();
+    let gated: Vec<String> = present.iter().chain(&below).chain(&less_time).cloned().collect();
     let gates = module_gates(&gated, &read_work, &overrides);
     let mut module_cfgs: HashMap<String, Vec<String>> = gates.iter().map(|(p, g)| (p.clone(), g.preds.clone())).collect();
     // A file that a crate target loaded at the base and no longer loads is compiled out: `any()`
@@ -964,12 +982,19 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let declaring: Vec<String> = files.iter().filter(|p| declares(p)).cloned().collect();
     let params = command_params::Known::of(&read_all(root, &declaring)?, &sources, &read_work);
     let (sections, threads) = (section_name::titles(&beside), thread_limit::threads(&beside));
-    let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections, params, threads };
+    let short_crates = plugin_time::short_crates(&gated.iter().map(|p| crate_of(p)).collect::<BTreeSet<_>>(), &read_work);
+    let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections, params, threads, short_crates };
     // The gates the parent declarations gave at the base: a parent edit counts against a child's
-    // test when it becomes newly off or moves from report-only to failing.
+    // test when it becomes newly off, moves from report-only to failing, or gains a `plugin-time` hit.
     let base_gates = module_gates(&gated, &read_base, &base_overrides);
     let base_cfgs = base_gates.iter().map(|(p, g)| (p.clone(), g.preds.clone())).collect();
-    let base_ctx = Ctx { helpers: ctx.helpers.clone(), ci_env: ctx.ci_env.clone(), module_cfgs: base_cfgs, ..Ctx::default() };
+    let base_ctx = Ctx {
+        helpers: ctx.helpers.clone(),
+        ci_env: ctx.ci_env.clone(),
+        module_cfgs: base_cfgs,
+        short_crates: plugin_time::short_crates(&ctx.short_crates, &read_base),
+        ..Ctx::default()
+    };
     // The base's `never-run` hits on the file as it was at the base (the current source when the
     // file is new or moved), computed once per file on its first parent-attributed hit.
     let base_off: RefCell<HashMap<String, (String, Vec<Hit>)>> = RefCell::new(HashMap::new());
@@ -982,6 +1007,8 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         });
         !already_off(off, base_src, src, hit)
     };
+    // The rule reports one hit per file, so any hit under the base's gates makes it preexisting.
+    let newly_short = |path: &str| read_base(path).is_none_or(|src| lint_file(path, &src, &base_ctx).iter().all(|h| h.rule != Rule::PluginTime));
     let route_changed = |path: &str| {
         route_gate_changed(path, gates.get(path), base_gates.get(path), &base_overrides, &changed)
             || lost.get(path).is_some_and(|parents| parents.iter().any(|p| changed.contains_key(p)))
@@ -994,7 +1021,9 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let untouched: Vec<Hit> = hits.iter().filter(|h| !touches(h, lines)).cloned().collect();
         let slow = newly_slow(root, &base, &path, &untouched, &base_ctx)?;
         for hit in hits {
-            if touches(&hit, lines) || (hit.rule == Rule::NeverRun && parent_changed && newly_off(&path, &src, &hit)) || slow.contains(&hit) {
+            let less_time = hit.rule == Rule::PluginTime && (shortened.contains(&crate_of(&path)) || (parent_changed && newly_short(&path)));
+            let turned_off = hit.rule == Rule::NeverRun && parent_changed && newly_off(&path, &src, &hit);
+            if touches(&hit, lines) || less_time || turned_off || slow.contains(&hit) {
                 counted.push(hit);
             } else {
                 older += 1;
@@ -1005,7 +1034,12 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let Some(src) = read_work(path) else { continue };
         let hits = lint_file(path, &src, &ctx);
         counted.extend(hits.iter().filter(|h| h.rule == Rule::NeverRun && newly_off(path, &src, h)).cloned());
+        counted.extend(hits.iter().filter(|h| h.rule == Rule::PluginTime && !shortened.contains(&crate_of(path)) && newly_short(path)).cloned());
         counted.extend(newly_slow(root, &base, path, &hits, &base_ctx)?);
+    }
+    for path in &less_time {
+        let Some(src) = read_work(path).filter(|src| plugin_time::concerns(src.as_bytes())) else { continue };
+        counted.extend(lint_file(path, &src, &ctx).into_iter().filter(|h| h.rule == Rule::PluginTime));
     }
     finish(&counted, older, present.len(), &base)
 }
@@ -3324,6 +3358,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(thread_limit::hits(&file, &ctx.threads));
     hits.extend(private_guides::hits(&file));
     hits.extend(counted_rows::hits(&file, inherited_cfgs));
+    hits.extend(plugin_time::hits(&file, inherited_cfgs, &ctx.short_crates));
     hits.extend(name_scan::hits(&file, inherited_cfgs));
     hits.extend(paired_search::hits(&file, inherited_cfgs));
     let allows = allows(src, &file.m);
@@ -15293,6 +15328,11 @@ fn cfg_value(p: &str, t: &Target) -> Option<bool> {
 /// [`cfg_value`] in a test build, or in the app's when `test` is false.
 fn cfg_value_in_build(p: &str, t: &Target, test: bool) -> Option<bool> {
     cfg_expr_value(p, &|atom| if atom == "test" { Some(test) } else { target_cfg_value(atom, t) })
+}
+
+/// Whether a `cfg` predicate could hold in a test build.
+fn can_run_in_tests(pred: &str) -> bool {
+    cfg_expr_value(pred, &|atom| (atom == "test").then_some(true)) != Some(false)
 }
 
 /// Evaluate boolean combinations without guessing the values of unknown atoms.
