@@ -29800,19 +29800,21 @@ inside it (Shift toggles them) and selects their meshes, as does a Lasso loop ro
 away); its click on a gradient mesh's line picks the line's two
 ends, and a click inside a patch picks the four points around it. The picked points show filled. Dragging one of them
 moves them all as one undo step (`object.mesh.movePoints`), a click on one of several picked points picks it alone,
-and the arrow keys nudge them by the keyboard increment. With Direct Selection, points that a marquee picked together
-with path anchors or other objects move with them: a drag of a selected anchor, a selected object, a picked point or a
-gradient mesh's line or patch whose points are all picked, or an arrow key, moves them all in one undo step (`path.moveAnchors` or `object.nudge` with `meshPoints`), and the other
+and the arrow keys nudge them by the keyboard increment. With Direct Selection, points that a marquee or a Lasso loop
+picked together with path anchors or other objects move with them: a drag of a selected anchor, a selected object, a
+picked point or a gradient mesh's line or patch whose points are all picked, or an arrow key, moves them all in one
+undo step (`path.moveAnchors` or `object.nudge` with `meshPoints`), and the other
 points of the meshes stay. An Alt-drag from any of them copies the selected objects whole and leaves the originals and
 their points in place (`object.transform` with `copy: true`), except that an Alt-press on a path with only some of its
 anchors selected selects that path alone, and the drag copies only it; an Alt-drag from a picked mesh point copies that
 path with the rest. Alt with an arrow key also copies the selected objects whole when no path anchors
 are selected (`object.nudge` with `copy: true` and without `meshPoints`). With path anchors selected, an arrow key
 moves the anchors and the points with or without Alt. A press without Shift on a point that is not picked picks it alone, and it then moves alone;
-with Shift the press adds it to the picked points, and a drag moves them all. Points picked with another tool or with
-Shift-clicks move with selected anchors, and not with objects that are only selected whole. The active tool lists them in its options
+with Shift the press adds it to the picked points, and a drag moves them all. Points picked only with clicks of another
+tool or with Shift-clicks move with selected anchors, and not with objects that are only selected whole. Points picked
+together with the selection still move with it after a switch to another tool that keeps them picked and back. The active tool lists them in its options
 (`tool.setOption {}` returns them as `meshPoints: [{id, index}…]`). Switching between the Mesh tool, Direct Selection,
-the Lasso, the Polygonal Lasso and the Eyedropper keeps them picked, and so does a Cmd/Ctrl-click with the selection
+Shared Points, the Lasso, the Polygonal Lasso and the Eyedropper keeps them picked, and so does a Cmd/Ctrl-click with the selection
 tool one of them lends; any other tool, Group Selection included, drops them. A plain Lasso click away from the art
 (`select.none`) unpicks them, and so do the commands that find the objects to select, which select them whole:
 `select.all`, `select.allOnArtboard`, `select.inverse`, `select.nextAbove`, `select.nextBelow`, `select.same.*`,

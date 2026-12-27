@@ -172,6 +172,12 @@ impl Tool for PolygonalLassoTool {
     fn keep_mesh_points(&mut self, picked: crate::meshedit::MeshPointSelection) {
         self.mesh.keep(picked);
     }
+    fn mesh_points_join_selection(&self) -> bool {
+        self.mesh.joins_selection()
+    }
+    fn set_mesh_points_join_selection(&mut self, join: bool) {
+        self.mesh.set_joins_selection(join);
+    }
 
     /// Pick the gradient mesh points the tool chosen before held (`meshPoints`).
     fn set_option(&mut self, key: &str, value: &serde_json::Value) {

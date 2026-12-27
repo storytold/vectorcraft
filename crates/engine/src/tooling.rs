@@ -373,9 +373,11 @@ impl Session {
         // The gradient mesh points the Mesh tool, Direct Selection, the Lasso or the Polygonal Lasso
         // picked stay picked when another of these tools or the Eyedropper, which samples into
         // them (#8090), is chosen: a fill color then recolors just them. None stay picked when
-        // none were.
+        // none were. Those picked together with the selection still move with it.
         let mut mesh_points =
             (Self::picks_mesh_points(id) && Self::picks_mesh_points(self.tool.id())).then(|| self.tool.held_mesh_points().cloned()).flatten();
+        // Read before the deactivation, in which the Mesh tool lets its points go.
+        let join_selection = self.tool.mesh_points_join_selection();
         // Transfer the pending restoration with the range. Without a handoff, deactivation
         // can restore the prior selection.
         let before_text = text_selection.as_ref().and_then(|_| self.tool.replace_text_reselection(None));
@@ -414,6 +416,7 @@ impl Session {
         }
         if let Some(points) = mesh_points {
             self.tool.keep_mesh_points(points);
+            self.tool.set_mesh_points_join_selection(join_selection);
         }
         if vectorcraft_tools::catalog::is_selection_tool(id) {
             self.last_selection_tool = Some(self.tool.id());
@@ -721,6 +724,7 @@ impl Session {
             && let Some(points) = self.tool.held_mesh_points()
         {
             lent.keep_mesh_points(points.clone());
+            lent.set_mesh_points_join_selection(self.tool.mesh_points_join_selection());
         }
         // The Cmd/Ctrl held for the loan is not the Cmd/Ctrl that mirrors a dragged handle (#7842),
         // nor one pressed during the drag that suspends snapping.
@@ -756,6 +760,8 @@ impl Session {
             .as_ref()
             .filter(|picks| lender.held_mesh_points() != Some(*picks))
             .and_then(|_| self.tool.options().get("meshPoints").cloned());
+        // A Shift gesture can add to the selection and leave the points as they were.
+        let join_selection = transfers_mesh_points.then(|| self.tool.mesh_points_join_selection());
         self.keep_tool_settings();
         self.tool = lender;
         // The lent tool took the press, if one is held.
@@ -768,6 +774,9 @@ impl Session {
         }
         if let Some(points) = mesh_points {
             self.tool.keep_mesh_points(points);
+        }
+        if let Some(join) = join_selection {
+            self.tool.set_mesh_points_join_selection(join);
         }
         // A gesture that left the selection as it found it (a Shift marquee over nothing) picked
         // nothing: the selection keeps what it was, the Pen's last anchor or an earlier pick.
@@ -3471,6 +3480,7 @@ impl Session {
                     {
                         self.execute("select.set", &serde_json::json!({"ids": [id.0]}))?;
                         self.tool.keep_mesh_points(std::sync::Arc::new(points.into_iter().map(|i| (id, i)).collect()));
+                        self.tool.set_mesh_points_join_selection(false);
                     }
                     if let Some(id) = drawn {
                         self.with_tool_cx(self.last_view, |t, cx| t.drew(cx, id));
