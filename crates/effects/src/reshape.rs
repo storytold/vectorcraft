@@ -1802,11 +1802,21 @@ pub(crate) fn outline_text_with_frame(n: &Node, drawn: bool) -> Option<Node> {
     outline_text_with_paint(n, drawn, OutlinePaint::Standard)
 }
 
+/// How type is laid out when it is drawn as its outlines for the raster effects on its own fills and
+/// strokes ([`has_type_row_raster`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TypeRowLayout {
+    /// Color glyphs keep their links to the inks of the characters' own paints.
+    pub ink_links: bool,
+    /// The map from the document to device pixels when the glyphs go on whole pixels, as those of
+    /// type without such effects do ([`vectorcraft_text::TextLayout::snap_to_pixels`]).
+    pub snap: Option<Affine>,
+}
+
 #[derive(Clone, Copy)]
 enum OutlinePaint {
     Standard,
-    RowRaster,
-    RowRasterProof,
+    RowRaster(TypeRowLayout),
 }
 
 fn outline_text_with_paint(n: &Node, drawn: bool, paint: OutlinePaint) -> Option<Node> {
@@ -1836,7 +1846,7 @@ fn outline_text_with_graphics_and_paint(doc: &Document, n: &Node, paint: Outline
         return outline_text_with_paint(n, true, paint);
     }
     let Some(frame) = InlineFrame::enter() else {
-        if matches!(paint, OutlinePaint::RowRaster) {
+        if matches!(paint, OutlinePaint::RowRaster(TypeRowLayout { ink_links: false, .. })) {
             note_inlines_past_depth(doc, t);
         }
         return outline_text_with_paint(n, true, paint);
@@ -2600,10 +2610,14 @@ fn outline_text_art<E>(
     reserve(1)?;
     let doc = symbols.map(SymbolBoxes::document);
     let db = vectorcraft_text::FontDb::global();
-    let layout =
-        if matches!(paint, OutlinePaint::RowRasterProof) { vectorcraft_text::layout_for_proof(db, t) } else { vectorcraft_text::layout(db, t) };
+    let rows_as = if let OutlinePaint::RowRaster(rows_as) = paint { Some(rows_as) } else { None };
+    let ink_links = rows_as.is_some_and(|rows| rows.ink_links);
+    let mut layout = if ink_links { vectorcraft_text::layout_for_proof(db, t) } else { vectorcraft_text::layout(db, t) };
+    if let Some(view) = rows_as.and_then(|rows| rows.snap) {
+        layout.snap_to_pixels(view * t.xf);
+    }
     let (runs, all) = collect_glyph_outlines(t, db, &layout, false, &reserve)?;
-    let row_raster = !matches!(paint, OutlinePaint::Standard);
+    let row_raster = rows_as.is_some();
     let strokes = if row_raster && (n.appearance.painted_strokes().next().is_some() || t.runs.iter().any(|r| r.style.has_stroke())) {
         Some(collect_glyph_outlines(t, db, &layout, true, &|_| Ok::<_, E>(()))?)
     } else {
@@ -4916,14 +4930,16 @@ pub fn reshape(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> O
         return as_art(doc, n, symbol_art);
     }
     if !own {
-        return reshape_type_rows(doc, n, symbol_art, OutlinePaint::RowRaster);
+        return reshape_type_rows(doc, n, symbol_art, OutlinePaint::RowRaster(TypeRowLayout::default()));
     }
-    as_art_opts(doc, doc, n, symbol_art, &outline_text, (&SymbolNodes::default(), &[], None), (false, None, OutlinePaint::RowRaster))
+    let flags = (false, None, OutlinePaint::RowRaster(TypeRowLayout::default()));
+    as_art_opts(doc, doc, n, symbol_art, &outline_text, (&SymbolNodes::default(), &[], None), flags)
 }
 
-/// Outline type for its own fill and stroke effects, retaining foreground ink links in color glyphs.
-pub fn reshape_type_rows_for_proof(doc: &Document, n: &Node) -> Option<Node> {
-    reshape_type_rows(Some(doc), n, None, OutlinePaint::RowRasterProof)
+/// [`reshape`] of type drawn as its outlines only for the raster effects on its own fills and strokes
+/// ([`has_type_row_raster`]), laid out as `rows` says.
+pub fn reshape_type_rows_as(doc: &Document, n: &Node, rows: TypeRowLayout) -> Option<Node> {
+    reshape_type_rows(Some(doc), n, None, OutlinePaint::RowRaster(rows))
 }
 
 fn reshape_type_rows(doc: Option<&Document>, n: &Node, outlines: Option<&Node>, paint: OutlinePaint) -> Option<Node> {
@@ -5064,7 +5080,7 @@ pub fn expand_outlined(doc: Option<&Document>, n: &Node, symbol_art: Option<&Nod
 
 /// Expand outlined art using the type row raster state before raster effects were removed.
 pub fn expand_outlined_with_type_row_raster(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>, type_row_raster: bool) -> Option<Node> {
-    let paint = if type_row_raster { OutlinePaint::RowRaster } else { OutlinePaint::Standard };
+    let paint = if type_row_raster { OutlinePaint::RowRaster(TypeRowLayout::default()) } else { OutlinePaint::Standard };
     with_complete_inlines(|| expanded_art(doc, n, symbol_art, paint))
 }
 
@@ -5097,7 +5113,7 @@ fn expanded_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>, pai
         if !needs_outline(n) || (geometry_effects(n).is_empty() && !own_paint) {
             return None;
         }
-        if matches!(paint, OutlinePaint::RowRaster) && !has_item_geometry(n) && geometry_effects(n).is_empty() && n.projection().is_none() {
+        if matches!(paint, OutlinePaint::RowRaster(_)) && !has_item_geometry(n) && geometry_effects(n).is_empty() && n.projection().is_none() {
             reshape_type_rows(doc, n, symbol_art, paint)?
         } else {
             as_art_opts(doc, doc, n, symbol_art, &outline_text, (&SymbolNodes::default(), &[], None), (false, None, paint))?
@@ -5899,6 +5915,11 @@ pub fn placed_image_group(n: &Node) -> Option<Node> {
     })
 }
 
+/// Is the [`placed_image_group`] of `n` its [`item_image_group`]?
+pub fn places_item_images(n: &Node) -> bool {
+    has_item_image(n) && own_image_group(n).is_none() && crate::rasterize_stage(n).is_none() && item_image_group(n).is_some()
+}
+
 /// Does the Transform effect of a fill or stroke of `n` that draws, or one of `n` itself, follow a
 /// Rasterize effect of that fill or stroke? Checked before anything is made: this runs for every object
 /// with effects drawn.
@@ -5970,6 +5991,26 @@ fn draws_item(n: &Node, item: &AppearanceItem) -> bool {
 /// on the object or on a fill, which takes the object's stroke, and with several fills and strokes that
 /// the object's own Transform effect copies, which each copy paints together.
 pub fn item_image_group(n: &Node) -> Option<Node> {
+    let (around, pieces) = item_pieces(n)?;
+    let mut group = Node::group(n.id, pieces.finish()?);
+    group.appearance.effects = around;
+    Some(dressed_keeping_effects(group, n))
+}
+
+/// The images that the Transform effects of `n`, or of its fills and strokes, place of single fills and
+/// strokes: the members of its [`item_image_group`] that are images, each with the index of its fill or
+/// stroke. Empty when the canvas does not draw `n` with that group ([`places_item_images`]).
+pub(crate) fn item_images(n: &Node) -> Vec<(usize, Arc<Node>)> {
+    if !places_item_images(n) {
+        return vec![];
+    }
+    let Some((_, pieces)) = item_pieces(n) else { return vec![] };
+    let images = pieces.images.iter().filter_map(|(at, member)| Some((*at, pieces.made.get(*member)?.clone())));
+    images.collect()
+}
+
+/// The raster effects of `n` around the members of its [`item_image_group`], and those members.
+fn item_pieces(n: &Node) -> Option<(Vec<Effect>, ItemPieces<'_>)> {
     let leaf = matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. });
     if !leaf || !has_item_image(n) || n.projection().is_some() || places_no_image(n) || crate::has_plugin_effect(n) {
         return None;
@@ -5985,12 +6026,10 @@ pub fn item_image_group(n: &Node) -> Option<Node> {
     let around: Vec<Effect> = crate::raster::without_geometry(own, n.id.0).into_iter().filter(|e| e.visible && crate::is_raster(&e.id)).collect();
     let (path, _) = leaf_geometry(n)?;
     let mut pieces = ItemPieces::of(n, &path, around.len())?;
-    for item in items {
-        pieces.add(item);
+    for (at, item) in items.iter().enumerate() {
+        pieces.add(at, item);
     }
-    let mut group = Node::group(n.id, pieces.finish()?);
-    group.appearance.effects = around;
-    Some(dressed_keeping_effects(group, n))
+    Some((around, pieces))
 }
 
 /// The members of an [`item_image_group`], made one fill or stroke at a time.
@@ -6014,7 +6053,8 @@ struct ItemPieces<'a> {
     /// Whether one of those has an image that would move but for the limits.
     refused: bool,
     made: Vec<Arc<Node>>,
-    imaged: bool,
+    /// The index of each fill or stroke that is an image, and that of its member in `made`.
+    images: Vec<(usize, usize)>,
 }
 
 impl<'a> ItemPieces<'a> {
@@ -6033,8 +6073,8 @@ impl<'a> ItemPieces<'a> {
         let (before, cost) = (before.to_vec(), Budget::of(&made));
         let budget = Budget::EFFECTS.at_least(cost.plus(cost));
         let room = crate::raster::ImageRoom::of(n, paints);
-        let (plain, made) = (vec![], vec![]);
-        Some(Self { n, geometry, before, after, after_moves_art, cost, budget, room, plain, refused: false, made, imaged: false })
+        let (plain, made, images) = (vec![], vec![], vec![]);
+        Some(Self { n, geometry, before, after, after_moves_art, cost, budget, room, plain, refused: false, made, images })
     }
 
     /// A path of `n`'s geometry painted by `items` alone, with the effects `effects` and without `n`'s
@@ -6052,8 +6092,8 @@ impl<'a> ItemPieces<'a> {
         p
     }
 
-    /// Add `item`, the fill or stroke above those added before.
-    fn add(&mut self, item: &AppearanceItem) {
+    /// Add `item`, the fill or stroke at index `at` of `n`, above those added before.
+    fn add(&mut self, at: usize, item: &AppearanceItem) {
         // The image is one more path, and so are the fills and strokes below it.
         let two = self.cost.plus(self.cost);
         if !images_item(self.n, item) {
@@ -6063,8 +6103,8 @@ impl<'a> ItemPieces<'a> {
         {
             self.budget = self.budget.minus(two);
             self.flush();
+            self.images.push((at, self.made.len()));
             self.made.push(Arc::new(image));
-            self.imaged = true;
         } else {
             // The member that it goes into is drawn without a group of its own.
             self.plain.push(item.clone());
@@ -6105,7 +6145,7 @@ impl<'a> ItemPieces<'a> {
     /// The members. `None` when none of them is an image.
     fn finish(mut self) -> Option<Vec<Arc<Node>>> {
         self.flush();
-        self.imaged.then_some(self.made)
+        (!self.images.is_empty()).then_some(self.made)
     }
 }
 
@@ -6143,7 +6183,7 @@ pub(crate) fn places_own_image(n: &Node) -> bool {
 /// whose own effects list a Rasterize effect, Transform effects that move its image and then raster
 /// effects only ([`crate::raster::placed_image_end`]): its effects are those last raster effects, and its
 /// one member is `n` with the effects before them.
-fn own_image_group(n: &Node) -> Option<Node> {
+pub(crate) fn own_image_group(n: &Node) -> Option<Node> {
     let placed = places_art_images(n) || matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. });
     if !placed || n.projection().is_some() {
         return None;

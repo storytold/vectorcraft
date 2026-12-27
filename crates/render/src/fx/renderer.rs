@@ -187,6 +187,19 @@ fn keeps_painted_bounds(n: &Node) -> bool {
         && !effects::has_solid(n)
 }
 
+/// `source`, the object `a` before the plates separated it, as what `a` draws of it. The instance
+/// inside its crop marks shares its id with the whole object, whose art would hold the marks and that
+/// instance once more. The Transform effects that place an image of the instance do not move its art.
+fn source_of_drawn(a: &Node, source: Node) -> Node {
+    let inside = effects::has_outer_crop_marks(&source) && !effects::has_outer_crop_marks(a);
+    let mut source = if inside { effects::without_outer_crop_marks(&source) } else { source };
+    if let Some(marks) = &a.extras().image_marks {
+        source.appearance.effects = a.appearance.effects.clone();
+        source.extras_mut().image_marks = Some(marks.clone());
+    }
+    source
+}
+
 /// Adds one to [`SILHOUETTES`], and cancels [`CANCEL_AT_SILHOUETTE`]'s token.
 #[cfg(test)]
 fn note_silhouette() {
@@ -1177,22 +1190,29 @@ impl Renderer {
         };
         let places = self.fx_places.clone().filter(|p| p.holds(a) || p.is_unkept_stage(a));
         let art = match &places {
-            Some(places) => places.shared_art(|| self.group_art(f, a, cache)),
-            None => self.group_art(f, a, cache),
+            Some(places) => places.shared_art(|| self.group_art(f, a, cache, None)),
+            None => self.group_art(f, a, cache, None),
         };
         self.with_placed_resources(f, a, |r, f| r.draw_made_fx_art(ctx, f, a, cache, &art, images));
         self.ask_for_placed_files(f, a, std::slice::from_ref(&art));
     }
 
     /// The art of `a` that [`Self::draw_fx_group`] draws in frame `f`, in the inks of the visible
-    /// plates where they change it.
-    fn group_art(&mut self, f: &Frame, a: &Arc<Node>, cache: bool) -> Arc<Node> {
+    /// plates where they change it. With `snap`, `a` is type drawn as its outlines
+    /// ([`draws_type_rows`]) with its glyphs on whole pixels of that view
+    /// ([`effects::TypeRowLayout::snap`]), and the art is not kept.
+    fn group_art(&mut self, f: &Frame, a: &Arc<Node>, cache: bool, snap: Option<Affine>) -> Arc<Node> {
+        let cache = cache && snap.is_none();
         let separations = f.opts.proof.as_ref().filter(|proof| proof.separations.is_some());
         let key = Arc::as_ptr(a) as usize;
         let previous = (cache && separations.is_some()).then(|| self.fx_arts.get(&key, self.stamp).map(|entry| entry.1.clone())).flatten();
         let whole_color = separations.is_some() && draws_from_whole_color(effects::outer_effects(a));
         let (symbols, three_d) = self.group_art_symbols(f, a, cache, separations.is_some(), whole_color);
-        let mut art = self.fx_art(symbols, a, cache);
+        let type_rows = draws_type_rows(a);
+        let mut art = match snap {
+            Some(_) => self.make_fx_art_with(symbols, a, true, Some(effects::TypeRowLayout { ink_links: false, snap })),
+            None => self.fx_art(symbols, a, cache),
+        };
         // The dots of Vector Halftone, the facets of Vector Bevel and the crop marks around the whole
         // object are drawn as they are, in the object's own inks, so the visible plates map them here.
         // The marks that copies carry go through the effects listed after the copies, as the copies do.
@@ -1204,7 +1224,6 @@ impl Renderer {
             // Outlined type generates its glyph colors from the source inks. Separate the
             // resulting art once, with the generated colors and the original paints together. Art
             // with 3D shading was made from the source inks already.
-            let type_rows = draws_type_rows(a);
             let instance = matches!(a.kind, NodeKind::SymbolInstance { .. });
             let source = f.unseparated.filter(|_| !three_d && (type_rows || instance)).and_then(|symbols| {
                 let source = f.unseparated_node(a.id)?;
@@ -1213,16 +1232,8 @@ impl Renderer {
             });
             let (made, warnings) = FxArtWarnings::capture(|| match source {
                 Some((symbols, source)) => {
-                    // The instance inside its crop marks shares its id with the whole object, whose
-                    // art would hold the marks and that instance once more.
-                    let inside = effects::has_outer_crop_marks(&source) && !effects::has_outer_crop_marks(a);
-                    let mut source = if inside { effects::without_outer_crop_marks(&source) } else { source };
-                    // The Transform effects that place an image of the instance do not move its art.
-                    if let Some(marks) = &a.extras().image_marks {
-                        source.appearance.effects = a.appearance.effects.clone();
-                        source.extras_mut().image_marks = Some(marks.clone());
-                    }
-                    let original = self.make_fx_art_with_inks(symbols, &Arc::new(source), true, type_rows);
+                    let rows = type_rows.then_some(effects::TypeRowLayout { ink_links: true, snap });
+                    let original = self.make_fx_art_with(symbols, &Arc::new(source_of_drawn(a, source)), true, rows);
                     crate::proof::generated_colors(symbols.document(), f.opts, &original)
                 }
                 None if three_d => self.separate_group_three_d(f, symbols, a, &art),
@@ -1301,7 +1312,7 @@ impl Renderer {
         });
         let source = original.as_ref().map(crate::frame::SourceArt::new);
         let frame = Frame { unseparated_art: source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes).or(f.unseparated_art), ..*f };
-        let f = &frame;
+        let (made_in, f) = (f, &frame);
         // Art the cache did not keep is made again in the next frame.
         let kept = cache && self.fx_arts.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, art));
         let outer = self.made_again;
@@ -1340,7 +1351,7 @@ impl Renderer {
                 } else if rasterizes && holds_view_items(f.symbols, a, undrawn) {
                     let Some(b) = self.shown_bounds_with_brush_art(f, a, art, undrawn, cache) else {
                         // The frame draws none of the art: there is no image to make over it.
-                        self.draw_fx_art(ctx, f, a, art);
+                        self.draw_snapped_fx_art(ctx, (made_in, f), a, art);
                         self.made_again = outer;
                         return;
                     };
@@ -1380,13 +1391,31 @@ impl Renderer {
                 };
                 self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| {
                     r.fx_placed = inside.clone();
-                    r.draw_fx_art(c, fr, a, art);
+                    r.draw_snapped_fx_art(c, (made_in, fr), a, art);
                     r.fx_placed = None;
                 });
                 ctx.set_transform(Affine::IDENTITY);
             }
-            _ => self.draw_fx_art(ctx, f, a, art),
+            _ => self.draw_snapped_fx_art(ctx, (made_in, f), a, art),
         }
+        self.made_again = outer;
+    }
+
+    /// [`Self::draw_fx_art`] in the frame `f`, the page or an image that an effect of `a` makes. For
+    /// type drawn as its outlines ([`draws_type_rows`]) in a frame that snaps type to whole pixels, the
+    /// outlines are made again for the pixels of `f`, from the inks of `made_in`, the frame that `art`
+    /// was made for.
+    fn draw_snapped_fx_art(&mut self, ctx: &mut RenderContext, (made_in, f): (&Frame, &Frame), a: &Arc<Node>, art: &Arc<Node>) {
+        let snap = match &a.kind {
+            NodeKind::Text(t) if draws_type_rows(a) => f.text_snap(t).filter(|xf| vectorcraft_text::snaps_to_pixels(t, *xf)).map(|_| f.view),
+            _ => None,
+        };
+        if snap.is_none() {
+            return self.draw_fx_art(ctx, f, a, art);
+        }
+        let art = self.group_art(made_in, a, false, snap);
+        let outer = std::mem::replace(&mut self.made_again, true);
+        self.draw_fx_art(ctx, f, a, &art);
         self.made_again = outer;
     }
 
@@ -1687,21 +1716,23 @@ impl Renderer {
     /// The art [`Self::fx_art`] draws for `a`, made now. `refresh`: read the placed files it shows
     /// again where the color settings changed ([`crate::live::placed_resources_for_art`]).
     fn make_fx_art(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, refresh: bool) -> Arc<Node> {
-        self.make_fx_art_with_inks(symbols, a, refresh, false)
+        self.make_fx_art_with(symbols, a, refresh, None)
     }
 
-    fn make_fx_art_with_inks(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, refresh: bool, ink_links: bool) -> Arc<Node> {
+    /// [`Self::make_fx_art`], with the outlines of type `a` laid out as `rows` says
+    /// ([`draws_type_rows`]).
+    fn make_fx_art_with(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, refresh: bool, rows: Option<effects::TypeRowLayout>) -> Arc<Node> {
         #[cfg(test)]
         FX_ARTS_MADE.set(FX_ARTS_MADE.get() + 1);
         let draft = self.three_d_draft;
         let (art, solids) =
-            effects::counting_three_d_members(|| effects::drawing_three_d_members(draft, || self.built_fx_art(symbols, a, refresh, ink_links)));
+            effects::counting_three_d_members(|| effects::drawing_three_d_members(draft, || self.built_fx_art(symbols, a, refresh, rows)));
         self.stats.three_d_built += solids;
         art
     }
 
     /// [`Self::make_fx_art`], with the 3D art of a group's members as it is drawn.
-    fn built_fx_art(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, refresh: bool, ink_links: bool) -> Arc<Node> {
+    fn built_fx_art(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, refresh: bool, rows: Option<effects::TypeRowLayout>) -> Arc<Node> {
         let placed = crate::live::placed_resources_for_art(symbols, a, refresh);
         let placed_symbols = placed.as_deref().map(|d| d.symbol_boxes().quick());
         let symbols = placed_symbols.as_ref().unwrap_or(symbols);
@@ -1732,8 +1763,10 @@ impl Renderer {
                 three_d |= art.is_some();
                 art
             })
-            .or_else(|| if ink_links { effects::reshape_type_rows_for_proof(doc, a) } else { effects::reshape(Some(doc), a, symbol.as_ref()) })
-        {
+            .or_else(|| match rows {
+                Some(rows) => effects::reshape_type_rows_as(doc, a, rows),
+                None => effects::reshape(Some(doc), a, symbol.as_ref()),
+            }) {
             Some(r) => r,
             None if container => effects::drawn_container(Some(doc), a).unwrap_or_else(|| (**a).clone()),
             None if matches!(a.kind, NodeKind::Text(_) | NodeKind::Image(_) | NodeKind::Path { .. } | NodeKind::Compound { .. }) => (**a).clone(),

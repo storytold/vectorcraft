@@ -52,6 +52,7 @@ mod member_images;
 mod offset;
 pub mod pixel;
 mod placed;
+mod placed_image;
 mod placement;
 pub mod preview;
 mod raster;
@@ -87,7 +88,7 @@ pub use bake::{
     BLEND_STEPS_LEFT_OUT, BakedCopies, GROUP_EFFECTS_LEFT_OUT, REPEATER_UNDISTORTED, StrokeArt, UndistortedCopies, WrittenArt, WrittenLayers,
     bake_appearance, bake_art, bake_art_within, bake_container_appearance, bake_copies_again, bake_document, bake_document_before_raster,
     bake_document_leaving_files, bake_document_placing_symbols, bake_document_placing_symbols_by_layer, bake_document_without_masks,
-    bake_isolated_document, bake_type_appearance, bake_whole_appearance, before_raster, blend_steps_left_out, blends_left_out_since, builds_faces,
+    bake_isolated_document, bake_type_appearance, before_raster, blend_steps_left_out, blends_left_out_since, builds_faces,
     drawn_container_before_raster, drawn_patterns, draws_members, evaluating_before_raster, expand_art, expand_carrying_solids,
     expand_finding_undistorted, expand_leaf, expand_with_undistorted_copies, fresh_ids, fresh_ids_with, group_effects_left_out,
     holds_distorted_repeater, in_faces, is_undistorted_group, keep_knockout_element, keeping_failed_outlines, keeping_spot_blends, needs_bake,
@@ -128,6 +129,7 @@ pub use offset::offset_filled;
 pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};
 pub use pixel::{PIXEL_EFFECTS, PixelFx, PixelSpace, drawn_length_range};
 pub use placed::{TileSlices, draw_mask_art, draw_rendered_mask_art, effect_reach, place_from_file};
+pub use placed_image::PlacedImage;
 pub use placement::pinned_gradient_item;
 pub use raster::{
     GAUSSIAN_BLUR_MAX_RADIUS, MAX_IMAGE_DRAWS, PixelGrid, RASTERIZE, RasterFx, Rasterize, below_only_from, blend_mode, color_param, effect_mode,
@@ -138,15 +140,15 @@ pub use raster::{
 pub use reshape::FittedGradients;
 pub use reshape::builds_solid;
 pub use reshape::{
-    InstanceEffectTransfer, InstanceRowEffects, SYMBOL_ART_MAX_NODES, add_instance_row_effects, add_instance_row_effects_to_parts, art_stage_maps,
-    clip_region_path, clipping_text_outline, clipping_text_runs, clipping_type_art, container_outer_effects, copies_carry_raster,
+    InstanceEffectTransfer, InstanceRowEffects, SYMBOL_ART_MAX_NODES, TypeRowLayout, add_instance_row_effects, add_instance_row_effects_to_parts,
+    art_stage_maps, clip_region_path, clipping_text_outline, clipping_text_runs, clipping_type_art, container_outer_effects, copies_carry_raster,
     drawn_outer_effects, expand_outlined, expand_outlined_with_type_row_raster, follows_image_pixels, geometry_makes_copies, gives_image_shape,
     has_copied_row_raster, has_gradient_copies, has_instance_row_raster, has_item_geometry, has_painted_effects, has_painted_stroke_effect,
     has_painted_type_frame, has_transform_art, has_transform_copies, has_transform_options, has_type_row_raster, image_paint, instance_as_art,
     item_image_group, needs_outline, outer_effects, outline_art, outline_art_with_complete_inlines, outline_text,
     outline_text_with_complete_graphics, outline_text_with_graphics, outline_text_with_inlines, outline_text_with_instances, paint_run_piece,
-    paint_type_piece, painted_row_effects, placed_image_group, places_art_images, project_leaves, project_leaves_reserving, reshape,
-    reshape_type_checked, reshape_type_rows_for_proof, reshape_type_with_inline_art_checked, reshape_with_complete_inlines,
+    paint_type_piece, painted_row_effects, placed_image_group, places_art_images, places_item_images, project_leaves, project_leaves_reserving,
+    reshape, reshape_type_checked, reshape_type_rows_as, reshape_type_with_inline_art_checked, reshape_with_complete_inlines,
     separate_clipping_text_paint, separate_type_clip, stroke_boundary, try_separate_type_clip, try_separate_type_clip_reserving, unmark_inlines,
 };
 pub use revolve::{

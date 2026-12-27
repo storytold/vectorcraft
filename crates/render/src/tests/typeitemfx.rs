@@ -124,6 +124,64 @@ fn a_type_row_shadow_keeps_a_frame_that_paints_only_through_rasterize() {
     assert!(worst(&drawn, &expected) <= 4, "the frame and characters draw as their separate artwork");
 }
 
+/// Frames that snap type to whole pixels snap type with a Drop Shadow on its own fill as they snap it
+/// without one: the letters draw the same pixels, and the shadow falls below them.
+#[test]
+fn type_with_a_row_shadow_snaps_to_pixels_as_type_without_one() {
+    let _fonts = fonts_steady();
+    for (scale, below) in [(1.0, false), (1.0, true), (1.3, false), (1.3, true)] {
+        let what = format!("scale {scale}, below the characters {below}");
+        let made = |effects: Vec<Effect>, anti_alias: AntiAlias| {
+            let mut d = Document::new(200.0, 200.0);
+            let mut n = type_with(&mut d, TextKind::Point, Some(red_fill(effects)), below);
+            n.transform(Affine::translate((0.37, 0.61)), false);
+            d.insert(d.default_layer(), 0, n).unwrap();
+            let opts = RenderOptions { background: Some([255, 255, 255, 255]), anti_alias, ..Default::default() };
+            Renderer::new().render(&d, 200, 200, Affine::scale(scale), &opts)
+        };
+        let (plain, shadowed, unsnapped) = with_fonts_unchanged(|| {
+            let shadow = vec![shadow(0.0, 50.0)];
+            (made(vec![], AntiAlias::Type), made(shadow.clone(), AntiAlias::Type), made(shadow, AntiAlias::Art))
+        });
+        // The rows of pixels down to 10 pt below the baseline: the letters without the shadow.
+        let letters = (90.0 * scale) as usize * 200 * 4;
+        let off = |a: &Rendered| a.pixels[..letters].iter().zip(&plain.pixels[..letters]).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(blue(&shadowed) > 100, "{what}: the shadow draws");
+        assert!(off(&unsnapped) > 40, "{what}: snapping moves the letters");
+        assert!(off(&shadowed) <= 4, "{what}: a channel of the letters is {} off the type without a shadow", off(&shadowed));
+    }
+}
+
+/// The Type Optimized image of a Rasterize effect that a Transform effect then enlarges snaps type
+/// with a raster effect on its own fill to the pixels of the image, as it snaps type without one. The
+/// shadow here is clear, so both images show the same letters.
+///
+/// At 39 pt the advance of an I in the bundled font is 10.257 pt, so the four letters start 0, 0.257,
+/// 0.514 and 0.771 of a pixel past a whole one from the first, at one pixel a point. Wherever the pixels
+/// start, one of the letters is then at least 0.37 of a pixel from a whole one. Moving its left edge that
+/// far changes a pixel's coverage by 0.18 or more, and its green channel by 47 or more.
+#[test]
+fn type_with_a_row_effect_snaps_to_the_pixels_of_an_image_that_a_transform_places() {
+    let _fonts = fonts_steady();
+    let made = |effects: Vec<Effect>, anti_alias: &str| {
+        let mut d = Document::new(200.0, 200.0);
+        let mut n = type_with(&mut d, TextKind::Point, Some(red_fill(effects)), false);
+        let NodeKind::Text(t) = &mut n.kind else { panic!("expected type") };
+        t.runs[0].text = "IIII".into();
+        t.runs[0].style.size = 39.0;
+        let image = json!({"antiAlias": anti_alias, "useDocumentResolution": false, "resolution": 72});
+        n.appearance.effects = vec![fx("rasterize", image), fx("distort.transform", json!({"scaleH": 200, "scaleV": 200}))];
+        draw(d, n, Affine::IDENTITY)
+    };
+    let (plain, shadowed, unsnapped) = with_fonts_unchanged(|| {
+        let clear = fx("stylize.dropShadow", json!({"x": 0, "y": 0, "blur": 0, "opacity": 0}));
+        (made(vec![], "type"), made(vec![clear.clone()], "type"), made(vec![clear], "art"))
+    });
+    assert!(worst(&unsnapped, &plain) > 40, "snapping moves the letters in the image");
+    let off = worst(&shadowed, &plain);
+    assert!(off <= 4, "a channel is {off} off the type without a shadow");
+}
+
 /// A black stroke of no weight with a Rasterize on `background`.
 fn weightless_stroke(background: &str) -> AppearanceItem {
     let mut stroke = StrokeLayer::new(solid(0.0, 0.0, 0.0), 0.0);
