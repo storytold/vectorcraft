@@ -29358,8 +29358,8 @@ it shapes both segments that meet there. `at: [x, y]` in `convertAnchor`, and in
 spine, `at` moves the start and leaves the end and last key in place. With `at` and `handle: "in"`, the incoming
 handle on the end shares the edited start's handle position. A retracted handle stays on its own point. With
 `handle: "out"` or `convertAnchor`, the end takes the handle offsets of the start. When `to: "smooth"` without `x` and `y`
-finds no direction there (a spine with only one other point), each end curves into its own segment where the neighboring
-point has a handle on that segment, and stays as it is otherwise. An edit that would take the blend's keys
+finds no direction there (a spine with only one other point), each end curves into its own segment and takes its direction
+from a handle of the point beside it, and stays as it is when that point has no handles. An edit that would take the blend's keys
 or its spine past the canvas is refused, whether the blend is selected or not. The steps between the keys are not checked,
 so they can reach past it. Moving a key moves its end of the spine.
 A geometry effect (Transform, for example) of a blend, or of a group or layer round it, moves the art but not the spine.

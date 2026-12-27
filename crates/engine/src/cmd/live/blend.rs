@@ -526,7 +526,7 @@ pub(super) fn spine_convert_anchor(s: &mut Session, p: &Value) -> Result<Value> 
                 shape_copy(sp, edited, false);
             } else {
                 // A fold has no direction, as with only one other point. Each end curves into its own segment
-                // when the point beside it has a handle there.
+                // when the point beside it has a handle.
                 vectorcraft_tools::draw2::curvature_smooth(sp, index);
                 let end = sp.anchors.len() - 1;
                 vectorcraft_tools::draw2::curvature_smooth(sp, end);
