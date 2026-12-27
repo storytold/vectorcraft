@@ -45,7 +45,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use craft_geom::{Affine, Rect};
-use vectorcraft_doc::placed_document::{MAX_DEPTH, MAX_PLACED_READS, RESOURCE_PREFIX, ReadDocument};
+use vectorcraft_doc::placed_document::{MAX_DEPTH, MAX_PLACED_READS, RESOURCE_PREFIX, ReadDocument, Scoped, capture_scope};
 use vectorcraft_doc::{Document, ImageBlob, Node, NodeKind, PlacedDocument, SymbolBoxes};
 use vello_cpu::{Pixmap, RenderContext, kurbo, peniko};
 
@@ -418,17 +418,6 @@ impl Bitmaps {
         }
         false
     }
-}
-
-/// Runs a closure in the file-access scope of whoever scheduled a job (see [`set_scope_capture`]).
-pub type Scoped = Box<dyn FnOnce(&mut dyn FnMut()) + Send>;
-
-static SCOPE_CAPTURE: std::sync::OnceLock<fn() -> Scoped> = std::sync::OnceLock::new();
-
-/// Register how the scope the caller reads files in is carried to the background workers, which
-/// read placed files too (the first registration stays). The engine registers its automation roots.
-pub fn set_scope_capture(f: fn() -> Scoped) {
-    let _ = SCOPE_CAPTURE.set(f);
 }
 
 /// What a bitmap is made from.
@@ -1380,6 +1369,14 @@ fn wants_read_after_pause(p: &PlacedDocument) -> bool {
     wants_read(p, false) || holds_unreadable(p)
 }
 
+/// Whether `doc` stores only the preview of `p`'s file and the file's bytes are not at hand for this
+/// caller, so that a read made for another document does not show here
+/// ([`PlacedDocument::art_read`]). False once a background read was tried [`MOST_READS`] times.
+fn wants_bytes(p: &PlacedDocument, doc: &Document) -> bool {
+    let tried = lock(&FILE_READS).get(&unread_key(p)).is_some_and(|known| known.times >= MOST_READS);
+    !tried && doc.images.get(&p.key).is_some_and(|blob| vectorcraft_doc::placed_document::full_bytes_cached(p, blob).is_none())
+}
+
 /// Note the files that the last read of `p`'s could not read ([`FileReads::unread`]) for the pattern
 /// tile being drawn on this thread ([`note_unread`]), without trying them again.
 fn note_known_unread(p: &PlacedDocument) {
@@ -1557,7 +1554,8 @@ fn unread_files(symbols: &SymbolBoxes, n: &Node, background: bool) -> Vec<Placed
     let mut unread: Vec<PlacedDocument> = vec![];
     any_placed_document(symbols, n, &mut |p| {
         if !unread.iter().any(|u| u.key == p.key) && !symbols.document().prepared_placement(&p.key) {
-            if wants_read(p, background) || (!background && reads_later() && holds_unreadable(p)) {
+            let shown_later = if background { wants_bytes(p, symbols.document()) } else { reads_later() && holds_unreadable(p) };
+            if wants_read(p, background) || shown_later {
                 unread.push(p.clone());
             } else {
                 note_known_unread(p);
@@ -1913,7 +1911,7 @@ impl Renderer {
             });
         }
         for p in unread {
-            ask_for_file(f, p, |p| wants_read(p, true));
+            ask_for_file(f, p, |p| wants_read(p, true) || wants_bytes(p, f.doc));
         }
     }
 
@@ -2128,7 +2126,7 @@ impl Renderer {
             // step's doesn't count as lacking an image: drawing again wouldn't make it either.
             _ if lock(&FAILED).contains(&key) => found.or(nearest.map(|(pm, _)| (pm, false))),
             _ => {
-                schedule(Job { key: key.clone(), object: p.clone(), blob, step, keep, scope: SCOPE_CAPTURE.get().map(|capture| capture()), cms });
+                schedule(Job { key: key.clone(), object: p.clone(), blob, step, keep, scope: Some(capture_scope()), cms });
                 // Made here and now (no threads), or meanwhile the one made before or another step's,
                 // or one made now that is already out of date.
                 let mut b = lock(&BITMAPS);

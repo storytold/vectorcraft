@@ -57,7 +57,7 @@ pub use changed::{Changed, DrawnAround, Moved, changed, moved_rigidly, placed_ar
 pub use effects::stroke::width_outline;
 pub use fx::{PluginEffectObjects, casts_alone, each_brushed_stroke, pinned_appearance_for_geometry_edit, plugin_overlays, solid_hides_brushes};
 pub use images::{IMAGE_CACHE_MAX, image_cache_bytes, installed_memory, newly_undecodable, set_image_cache_budget};
-pub use live::expand_live;
+pub use live::{JoinedPieces, expand_live, joined_warp_pieces};
 pub use pattern::{render_pattern_swatch, render_pattern_swatch_words, strict_pattern_nesting_failures};
 pub use stacked::STACK_WORK_BUDGET;
 pub use vectorcraft_effects as effects;
@@ -281,9 +281,9 @@ pub struct Renderer {
     /// and kept, whether or not those bounds still are, until the library changes. `None` until
     /// then, and nothing is checked.
     brush_library: Option<u64>,
-    /// The placed documents' reads revision ([`vectorcraft_doc::placed_document::reads_revision`])
-    /// that `geom`'s bounds of objects holding a placed document were measured at (see
-    /// [`Self::check_symbols`]).
+    /// The number for what placed documents could show
+    /// ([`vectorcraft_doc::placed_document::reads_state`]) when `geom`'s bounds of objects holding
+    /// one were measured (see [`Self::check_symbols`]).
     placed_reads: u64,
     /// The font layout inputs ([`vectorcraft_text::layout_inputs`]) that `geom`'s bounds of objects
     /// holding type, placed documents or symbol instances were measured at (see [`Self::check_symbols`]).
@@ -431,10 +431,14 @@ pub struct Renderer {
     pub(crate) pass_bounds: PtrMap<usize, (Arc<Node>, Option<Rect>, fx::LiveBrushes)>,
     /// The painted boxes in a layer's evaluated Pathfinder and geometry art, grouped by piece.
     /// The cache holds the source layer and its pieces for a pass over artboards until the frame ends.
-    /// Each is kept with the brush art its measure made.
+    /// Each is kept with the brush art its measure made. They hold the pieces' brush art, so all go
+    /// when placed files are read or let go, or the fonts or the plug-ins change.
     pub(crate) pass_pieces: PtrMap<usize, frame::PiecesEntry>,
+    /// The brush art bounds of the objects measured for Fit to Artwork Bounds, by the object: kept
+    /// for a pass over artboards, with the same external-input invalidation as `pass_pieces`.
+    pub(crate) pass_brushes: encode::KeptBrushArt,
     /// Filtered retained Pathfinder result trees by source identity, kept for one measurement
-    /// pass, with the same external-input invalidation as `pass_pieces`.
+    /// pass, with the same external-input invalidation as `pass_bounds`.
     pub(crate) pass_result_art: PtrMap<usize, (Arc<Node>, Arc<Node>)>,
     /// The 3D effects' art among the art `fx_art` made, by its address, with the art (weakly: what
     /// keeps the art is `fx_arts` and `measured`) and its bounds once measured. An entry is added
@@ -572,6 +576,9 @@ pub struct Renderer {
     /// ([`vectorcraft_doc::Node::warp_piece_image`]): a copy of the whole image, which is not crossed
     /// in Outline mode ([`Self::cross_linked_image`]).
     in_warp_piece: bool,
+    /// Drawing the pieces of a mesh-warped image that run past its outer edge, inside a layer their
+    /// outline clips ([`Self::draw_warp_pieces`]): each one's image is painted past its frame too.
+    in_warp_run: bool,
     /// Inline graphics being drawn inside inline graphics (a symbol whose art holds text showing
     /// it): drawing stops at [`MAX_INLINE_DEPTH`].
     inline_depth: u32,

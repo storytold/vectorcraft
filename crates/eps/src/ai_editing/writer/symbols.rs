@@ -1024,7 +1024,8 @@ impl Writer<'_> {
         // the reader takes for that group), are written in one, and so is type written with an art
         // style ([`Self::wrapped_symbol_art`]).
         let wrap = !matches!(root.kind, NodeKind::Group { clip: false, .. }) || crate::import::symbol_art_member(root).is_some();
-        let nest = std::mem::replace(&mut self.nest, 1);
+        // A definition is read back on its own, so its art is as deep as that group makes it.
+        let (nest, depth) = (std::mem::replace(&mut self.nest, 1), std::mem::replace(&mut self.depth, usize::from(wrap)));
         let pattern_depth = std::mem::take(&mut self.pattern_depth);
         let rebound = std::mem::take(&mut self.on_path.rebound);
         if self.wrapped_symbol_art(root, wrap) {
@@ -1039,7 +1040,7 @@ impl Writer<'_> {
             self.objects -= 1;
             self.node(root);
         }
-        (self.nest, self.pattern_depth) = (nest, pattern_depth);
+        (self.nest, self.depth, self.pattern_depth) = (nest, depth, pattern_depth);
         self.rebound_symbol(name, rebound);
         // Objects the writing doesn't pass through one by one (clipping paths, a clipping group's
         // own path) count as well.

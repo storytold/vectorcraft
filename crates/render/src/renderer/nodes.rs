@@ -5,14 +5,15 @@ use vectorcraft_doc::Appearance;
 use vectorcraft_doc::symbol_overrides::{instance_art, keeps_plate_paints, with_kept_paints};
 
 use super::{
-    Affine, AntiAlias, Arc, BezPath, ClipEntry, ClipPaintEntry, Compose, Composite, Document, FillRule, Frame, GeomEntry, ISOLATION_DIM, Ink,
-    MAX_GUIDE_DASHES, Node, NodeId, NodeKind, Rect, RenderContext, RenderOptions, Renderer, Shape, SnappedClipEntry, SymbolBoxes, TraceView,
-    blend_mode, brush_fx, effects, fx, group, holds_instance, holds_plugin_effect, images, kurbo, lru, mask_value, painted_items, plain_image,
-    polygon_length, rects_overlap, shape_masked_image, single_plain_fill, text_geom_snapped, white_shape_mask,
+    Affine, AntiAlias, Arc, BezPath, BlendMode, ClipEntry, ClipPaintEntry, Compose, Composite, Document, FillRule, Frame, GeomEntry, ISOLATION_DIM,
+    Ink, MAX_GUIDE_DASHES, Mix, Node, NodeId, NodeKind, Rect, RenderContext, RenderOptions, Renderer, Shape, SnappedClipEntry, SymbolBoxes, TraceView,
+    blend_mode, brush_fx, effects, fill_rule, fx, group, holds_instance, holds_plugin_effect, images, kurbo, lru, mask_value, painted_items,
+    plain_image, polygon_length, rects_overlap, shape_masked_image, single_plain_fill, text_geom_snapped, white_shape_mask,
 };
 use crate::changed::{SymbolReach, grown_by_widened, is_long_reach, members, widened_box};
 use crate::frame::{ArtInTypeGrid, InlineSizes, MemberGrids, art_in_type_grid, art_in_view, text_snap};
 use crate::kept_paths::{self, KeptPath};
+use crate::live::painted_straight;
 use crate::node_checks::{
     holds_brushed_stroke, holds_inline_graphic, holds_measured_three_d, holds_type_path_three_d, measures_symbol_art, measures_three_d,
 };
@@ -513,20 +514,22 @@ impl Renderer {
     }
 
     /// Drop the cached bounds of objects that hold a placed document or a symbol instance when a
-    /// placed file has been read or let go since the last check, along with kept live expansions
+    /// placed file has been read or let go, or the files this thread may read have changed, since
+    /// the last check ([`vectorcraft_doc::placed_document::reads_state`]), along with kept live expansions
     /// of objects that hold a placed document or a symbol instance. Drop the bounds of objects
     /// that hold type, a placed document or a symbol instance when the fonts have changed
     /// ([`vectorcraft_text::layout_inputs`]): they measured the art shown before. The same rules
-    /// apply to bounds kept for a pass over artboards. The places of the Rasterize images of type
+    /// apply to bounds kept for a pass over artboards, except that [`Self::let_go_of_pass_brush_art`]
+    /// drops all of those that hold brush art. The places of the Rasterize images of type
     /// ([`crate::fx::rasterize_stage`]) and the regions that clipping paths of type clip to
     /// ([`Self::clip_of`]) are dropped when the fonts have changed, and the places of the images of
     /// symbol instances in both cases.
     pub(crate) fn check_reads_and_fonts(&mut self) {
-        let reads = vectorcraft_doc::placed_document::reads_revision();
+        let reads = vectorcraft_doc::placed_document::reads_state();
         if reads != self.placed_reads {
             self.placed_reads = reads;
             self.pass_bounds.retain(|_, e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
-            self.pass_pieces.retain(|_, e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.let_go_of_pass_brush_art();
             self.pass_result_art.retain(|_, e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
             self.geom.retain(|_, e| !crate::holds_placed_document(&e.node) && !holds_instance(&e.node));
             self.forget_wide_layers(|n| crate::holds_placed_document(n) || holds_instance(n));
@@ -538,7 +541,7 @@ impl Renderer {
         if fonts != self.layout_fonts {
             self.layout_fonts = fonts;
             self.pass_bounds.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
-            self.pass_pieces.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.let_go_of_pass_brush_art();
             self.pass_result_art.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
             self.geom.retain(|_, e| !crate::holds_type(&e.node) && !crate::holds_placed_document(&e.node) && !holds_instance(&e.node));
             self.forget_wide_layers(|n| crate::holds_type(n) || crate::holds_placed_document(n) || holds_instance(n));
@@ -549,6 +552,14 @@ impl Renderer {
             // art can hold type.
             self.fx_stages.retain(|_, e| !crate::holds_type(&e.0) && !holds_instance(&e.0));
         }
+    }
+
+    /// Drop the bounds kept for a pass over artboards that hold brush art. An object names its
+    /// brushes and does not hold their art, so nothing in it tells whether that art shows a placed
+    /// document, type or a plug-in effect.
+    fn let_go_of_pass_brush_art(&mut self) {
+        self.pass_pieces.clear();
+        self.pass_brushes.clear();
     }
 
     /// Drop the cached bounds of symbol instances, of type with inline graphics and of the objects
@@ -665,7 +676,8 @@ impl Renderer {
     /// objects that have a plug-in effect or hold one. Rasters of raster effects and evaluations of live objects hold
     /// the revision in their keys when what they draw has a plug-in effect (`fx::Inputs`,
     /// `live::resources_key`). Bounds kept for a pass over artboards are dropped for objects that
-    /// hold a plug-in effect, a symbol instance or a placed document.
+    /// hold a plug-in effect, a symbol instance or a placed document, and all of those that hold
+    /// brush art are dropped ([`Self::let_go_of_pass_brush_art`]).
     ///
     /// The same caches are dropped when a live-effect plug-in that paints its pieces is installed
     /// and the names of `doc`'s swatches or patterns have changed since the last check: whether its
@@ -686,7 +698,7 @@ impl Renderer {
         }
         if stale {
             self.pass_bounds.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
-            self.pass_pieces.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
+            self.let_go_of_pass_brush_art();
             self.pass_result_art.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
             self.fx_geom.retain(|_, e| !effects::has_plugin_effect(&e.node));
             // Symbol art can hold a plug-in effect.
@@ -965,7 +977,7 @@ impl Renderer {
             && !a.is_distorted_image()
             && white_shape_mask(m)
             && let Some(region) = self.clip_of(f.doc, &m.art)
-            && shape_masked_image(a, im, &region.0)
+            && shape_masked_image(a, im, (!self.in_warp_run).then_some(&region.0))
         {
             effects::stroke::note_baked_lobe_fallback(a);
             self.draw_image_in(ctx, f, &f.doc.shown_image(a, im), Some(&region), images::frame_image_tint(f, a), a.extras());
@@ -1396,7 +1408,7 @@ impl Renderer {
                         && let NodeKind::Image(im) = &image.kind
                         && !crate::node_checks::left_out(f.opts, f.doc, image)
                         && !image.is_distorted_image()
-                        && plain_image(image, im, &region.0)
+                        && plain_image(image, im, (!self.in_warp_run).then_some(&region.0))
                     {
                         let im = f.doc.shown_image(image, im);
                         self.stacked = self.stack_of(f, image);
@@ -2119,7 +2131,42 @@ impl Renderer {
                 }
             }
         }
+        let mut pieces: Vec<Arc<Node>> = vec![];
+        if backdrop.is_none() && !f.opts.outline {
+            elements(f, children, &mut |c| {
+                if c.extras().warp_piece {
+                    pieces.push(c.clone());
+                }
+            });
+        }
+        let images = self.warp_images(pieces);
+        let edge_over = images.as_ref().and_then(|i| self.warp_edges(f, i));
+        let outline = |image: usize| images.as_ref().and_then(|i| i.outlines.get(image));
+        // Each piece's image and the sides it stops at, in the order of the pieces.
+        let mut places = images.iter().flat_map(|i| &i.image_of).zip(edge_over.iter().flat_map(|e| e.iter()));
+        // The pieces of one mesh-warped image that follow each other, as they are drawn.
+        let mut run: (usize, Vec<Arc<Node>>) = (0, vec![]);
         elements(f, children, &mut |c| {
+            let place = if c.extras().warp_piece { places.next() } else { None };
+            if c.extras().warp_piece && painted_straight(c) {
+                if effects::collapsed_warp_piece(c) {
+                    return;
+                }
+                if let Some((&Some(image), sides)) = place
+                    && let Some(drawn) = self.widened_piece(f, c, Some(*sides))
+                {
+                    if image != run.0 {
+                        self.draw_warp_pieces(ctx, f, outline(run.0), std::mem::take(&mut run.1));
+                        run.0 = image;
+                    }
+                    run.1.push(drawn);
+                    return;
+                }
+            }
+            self.draw_warp_pieces(ctx, f, outline(run.0), std::mem::take(&mut run.1));
+            // A piece over a backdrop, or given another look, reaches past its triangle too.
+            let widened = self.widened_piece(f, c, None);
+            let c = widened.as_ref().unwrap_or(c);
             if self.skipped(f, c) {
                 return;
             }
@@ -2143,7 +2190,44 @@ impl Renderer {
             self.knockout_add(ctx, f, c, backdrop.as_ref());
             self.knockout_passes -= u32::from(nests);
         });
+        self.draw_warp_pieces(ctx, f, outline(run.0), run.1);
         self.backdrop = backdrop;
+    }
+
+    /// Draw `pieces` of one mesh-warped image ([`Self::widened_piece`]), which follow each other in a
+    /// knockout group, as one element. In a layer of their own they knock each other out and fill
+    /// every pixel the image touches, so no seams show. `outline`, the area that all the pieces of
+    /// the image show, then clips the layer. It keeps them out of the other images of the group and
+    /// gives the image's outer edge its coverage once however many pieces meet there.
+    fn draw_warp_pieces(&mut self, ctx: &mut RenderContext, f: &Frame, outline: Option<&BezPath>, mut pieces: Vec<Arc<Node>>) {
+        pieces.retain(|c| !self.skipped(f, c));
+        if pieces.is_empty() || f.patch_rejected() {
+            return;
+        }
+        // The pieces are wound the same way, so together they erase what any of them covers.
+        let mut shape = BezPath::new();
+        for p in &pieces {
+            shape.extend(p.knockout_outline().and_then(|o| o.path_data()).map(|p| p.to_bezpath()).into_iter().flatten());
+        }
+        let layer = |ctx: &mut RenderContext, compose: Compose| {
+            ctx.set_transform(f.view);
+            ctx.set_fill_rule(fill_rule(FillRule::NonZero));
+            ctx.push_layer(outline, Some(BlendMode::new(Mix::Normal, compose)), None, None, None);
+        };
+        layer(ctx, Compose::DestOut);
+        ctx.set_paint(f.ink.fixed([255, 255, 255, 255]));
+        ctx.fill_path(&shape);
+        ctx.pop_layer();
+        layer(ctx, Compose::Plus);
+        self.nested += 1;
+        let outer = std::mem::replace(&mut self.in_warp_run, true);
+        for piece in &pieces {
+            self.knockout_pass(ctx, f, piece, Compose::DestOut);
+            self.knockout_pass(ctx, f, piece, Compose::Plus);
+        }
+        self.in_warp_run = outer;
+        self.nested -= 1;
+        ctx.pop_layer();
     }
 
     /// Whether `n` is the knockout element being drawn as its shape (see [`Self::draw_knockout`]).

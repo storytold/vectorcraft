@@ -1970,7 +1970,39 @@ pub fn drawing_pieces_with_budget(
     budget: &mut BrushSymbolBudget<'_>,
 ) -> (Vec<Node>, BlendMode) {
     let source = plate.and(stroke.plate_source.as_deref()).map(|paint| StrokeLayer { paint: paint.clone(), ..stroke.clone() });
-    stroke_pieces_at(doc, brush, path, source.as_ref().unwrap_or(stroke), plate, geometry, (budget, &mut warp::Room::All))
+    let (origin, source_path) = geometry;
+    stroke_pieces_at(doc, brush, path, source.as_ref().unwrap_or(stroke), plate, (origin, source_path, None), (budget, &mut warp::Room::All))
+}
+
+/// The random values that a stroke's brush art takes and the anchors it has so far, carried from one
+/// contour of its path to the next ([`contour_pieces`]).
+#[derive(Default)]
+pub struct ContourValues {
+    seed: Option<u64>,
+    rng: Option<track::Rng>,
+    anchors: usize,
+}
+
+/// [`stroke_pieces`] of `contour`, a contour of `path`, where they lie when the brush draws `path`
+/// whole: its random values come from the whole path, and the contours share its limit on anchors.
+/// Call it for each contour in order with the same `values`. The random colors of a scatter brush's
+/// copies are not those of the whole path.
+pub fn contour_pieces(
+    doc: &Document,
+    brush: &Brush,
+    path: &BezPath,
+    contour: &BezPath,
+    stroke: &StrokeLayer,
+    values: &mut ContourValues,
+) -> Vec<Node> {
+    // The brush draws nothing along a path that reaches too far, so nothing along its near contours.
+    if track::past_drawing(path) {
+        return vec![];
+    }
+    let mut used = 0;
+    let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
+    let geometry = (craft_geom::Vec2::ZERO, Some(path), Some(values));
+    stroke_pieces_at(doc, brush, contour, stroke, None, geometry, (&mut budget, &mut warp::Room::All)).0
 }
 
 /// Filled art for one brushed stroke along `bp`, in `doc`. Pieces are in document space with id
@@ -1997,7 +2029,7 @@ pub fn stroke_pieces_within(doc: &Document, brush: &Brush, bp: &BezPath, stroke:
     let mut used = 0;
     let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
     let mut room = warp::Room::Size(left);
-    stroke_pieces_at(doc, brush, bp, stroke, None, (craft_geom::Vec2::ZERO, None), (&mut budget, &mut room)).0
+    stroke_pieces_at(doc, brush, bp, stroke, None, (craft_geom::Vec2::ZERO, None, None), (&mut budget, &mut room)).0
 }
 
 /// What [`stroke_pieces_within_objects`] may still make. No piece is made once any of it is 0.
@@ -2040,7 +2072,7 @@ pub fn stroke_pieces_within_objects(
     let mut used = 0;
     let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
     let mut room = warp::Room::Objects { left, doc, known };
-    stroke_pieces_at(doc, brush, bp, stroke, None, (craft_geom::Vec2::ZERO, None), (&mut budget, &mut room)).0
+    stroke_pieces_at(doc, brush, bp, stroke, None, (craft_geom::Vec2::ZERO, None, None), (&mut budget, &mut room)).0
 }
 
 /// A count of what a stroke takes to draw that ended without a result ([`draw_count`]).
@@ -2166,7 +2198,7 @@ fn stroke_pieces_at(
     bp: &BezPath,
     stroke: &StrokeLayer,
     plate: Option<&vectorcraft_doc::BrushPlate>,
-    (origin, source_path): (craft_geom::Vec2, Option<&BezPath>),
+    (origin, source_path, values): (craft_geom::Vec2, Option<&BezPath>, Option<&mut ContourValues>),
     (budget, room): (&mut BrushSymbolBudget<'_>, &mut warp::Room<'_>),
 ) -> (Vec<Node>, BlendMode) {
     let brush = with_stroke_settings(brush, stroke);
@@ -2176,18 +2208,20 @@ fn stroke_pieces_at(
     let owner = owner.as_deref().unwrap_or(doc);
     let name = brush.name.as_str();
     let salt = seed_name(owner, name);
-    let seed_of = |salt| match source_path {
-        Some(source) => track::seed_of(source, salt, craft_geom::Vec2::ZERO),
-        None => track::seed_of(bp, salt, origin),
+    let mut own = ContourValues::default();
+    let ContourValues { seed, rng, anchors } = values.unwrap_or(&mut own);
+    let mut stroke_seed = || {
+        *seed.get_or_insert_with(|| match source_path {
+            Some(source) => track::seed_of(source, salt, craft_geom::Vec2::ZERO),
+            None => track::seed_of(bp, salt, origin),
+        })
     };
-    let seed = std::cell::OnceCell::new();
-    let scatter_seed = || *seed.get_or_init(|| seed_of(salt));
     let mut out = match &brush.kind {
-        BrushKind::Calligraphic(c) => calli::calligraphic(c, bp, w, stroke, seed_of(salt)),
-        BrushKind::Bristle(b) => calli::bristle(b, bp, w, stroke, seed_of(salt)),
+        BrushKind::Calligraphic(c) => calli::calligraphic(c, bp, w, stroke, stroke_seed()),
+        BrushKind::Bristle(b) => calli::bristle(b, bp, w, stroke, rng.get_or_insert_with(|| track::Rng::new(stroke_seed()))),
         BrushKind::Art(a) => warp::art(a, bp, w, stroke, origin, room),
-        BrushKind::Scatter(s) => warp::scatter(s, bp, w, stroke, scatter_seed(), room),
-        BrushKind::Pattern(p) => warp::pattern(p, bp, w, stroke, origin, room),
+        BrushKind::Scatter(s) => warp::scatter(s, bp, w, stroke, rng.get_or_insert_with(|| track::Rng::new(stroke_seed())), anchors, room),
+        BrushKind::Pattern(p) => warp::pattern(p, bp, w, stroke, origin, anchors, room),
     };
     let colorization = brush.kind.colorization();
     // Attribution follows only solid paints that colorization changes. Gradient and pattern
@@ -2228,13 +2262,13 @@ fn stroke_pieces_at(
     // One piece per copy, in the order the copies run along the path.
     if let BrushKind::Scatter(s) = &brush.kind {
         if s.hue_jitter > 0.0 {
-            colorize::jitter_hues(&mut out, s.hue_jitter, scatter_seed());
+            colorize::jitter_hues(&mut out, s.hue_jitter, stroke_seed());
         }
         if s.saturation_jitter > 0.0 {
-            colorize::jitter_saturations(&mut out, s.saturation_jitter, scatter_seed());
+            colorize::jitter_saturations(&mut out, s.saturation_jitter, stroke_seed());
         }
         if s.brightness_jitter > 0.0 {
-            colorize::jitter_brightnesses(&mut out, s.brightness_jitter, scatter_seed());
+            colorize::jitter_brightnesses(&mut out, s.brightness_jitter, stroke_seed());
         }
     }
     match room {

@@ -58,7 +58,8 @@ pub fn symbols_note() -> String {
 /// token in effect here is in effect on that thread too, and the progress `f` reports there reaches
 /// the sink in effect here ([`crate::cancel::scope`]). So are the color settings in effect here
 /// ([`vectorcraft_color::cms::with_active`]), and the inks `f` turns into RGB there are noted here
-/// ([`crate::source_icc::watch_inks`]).
+/// ([`crate::source_icc::watch_inks`]). The files `f` may read there are those that may be read here
+/// ([`crate::placed_document::capture_scope`]).
 pub fn with_deep_stack<T: Send>(f: impl Fn() -> T + Sync) -> T {
     // The memory a test leaves for images on this thread is left on that one too.
     #[cfg(any(test, feature = "image-room"))]
@@ -70,16 +71,22 @@ pub fn with_deep_stack<T: Send>(f: impl Fn() -> T + Sync) -> T {
         use crate::source_icc::Handed;
         let carried = crate::cancel::carried();
         let colors = Handed::over();
+        let scoped = crate::placed_document::capture_scope();
         let threaded = std::thread::scope(|s| {
             let (relay, handover) = crate::cancel::relay();
             let f = &f;
-            let work = move || crate::cancel::run_carried(carried, relay, || colors.run(f));
+            let run = move || {
+                let mut done = None;
+                scoped(&mut || done = Some(f()));
+                done
+            };
+            let work = move || crate::cancel::run_carried(carried, relay, || colors.run(run));
             let thread = std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(s, work).ok()?;
             // Returns once the thread has ended.
             handover.pass_on();
             let (done, inks) = thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
             Handed::take_back(inks);
-            Some(done)
+            done
         });
         if let Some(done) = threaded {
             return done;

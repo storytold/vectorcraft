@@ -199,19 +199,12 @@ impl PlacedDocument {
     /// The effective read used by live expansion, and whether the brushed strokes of its art name
     /// this placement ([`crate::StrokeLayer::brush_placement`]): in a document prepared with
     /// [`Document::scope_placed_brushes`], and while [`BrushOwners`] is alive on this thread.
-    /// Use the document's own blob if present when only a cached preview or another caller's read is kept.
+    /// With `doc`, a kept read is given only when it was made from the bytes `doc` holds or may have
+    /// for this object, else the preview saved in `doc`. Without it, the read is not checked against
+    /// a document ([`read_cached`]).
     /// A watch on this thread ([`watch_inks`]) is told of its inks.
     pub fn art_read(&self, doc: Option<&Document>) -> (Option<Arc<ReadDocument>>, bool) {
-        let (read, scoped_brushes) = match doc.and_then(|d| d.placed_reads.get(&self.key)) {
-            Some((read, scoped_brushes)) => (read.clone(), scoped_brushes),
-            None => {
-                let read = doc.and_then(|d| d.placed_reads.named.get(&self.key).cloned()).or_else(|| {
-                    let blob = doc.and_then(|d| d.images.get(&self.key));
-                    read_for_caller(kept_read(&self.key)?, blob, Some(self))
-                });
-                (read, false)
-            }
-        };
+        let (read, scoped_brushes) = doc.map_or_else(|| (read_cached(self), false), |d| d.shown_read(&self.key, Some(self)));
         if let Some(read) = &read {
             read.inks.note();
         }
@@ -790,6 +783,79 @@ pub(crate) fn caller_scope() -> Option<Arc<dyn ReadScope>> {
     READ_SCOPE.get().map(|capture| capture())
 }
 
+thread_local! {
+    /// The number of the access in force on this thread ([`ReadAccess`]); 0 outside any.
+    static READ_ACCESS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// While alive, this thread's right to read files is another than before ([`set_read_check`] can
+/// answer differently), so that what was chosen for the access before it is chosen again. Once
+/// dropped, the access before it applies again. The engine holds one wherever it changes what the
+/// thread may read.
+#[must_use]
+pub struct ReadAccess(u64, std::marker::PhantomData<std::rc::Rc<()>>);
+
+impl ReadAccess {
+    /// [`read_access`] while every file may be read.
+    const EVERY_FILE: u64 = 1;
+
+    /// An access that lets some files be read: another one each time.
+    pub fn some_files() -> Self {
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(ReadAccess::EVERY_FILE);
+        Self::enter(LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1)
+    }
+
+    /// The access that lets every file be read: the same one each time, so that what is kept for one
+    /// frame of the app is there for the next.
+    pub fn every_file() -> Self {
+        Self::enter(Self::EVERY_FILE)
+    }
+
+    fn enter(number: u64) -> Self {
+        Self(READ_ACCESS.replace(number), std::marker::PhantomData)
+    }
+}
+
+impl Drop for ReadAccess {
+    fn drop(&mut self) {
+        READ_ACCESS.set(self.0);
+    }
+}
+
+/// The number of the access in force on this thread ([`ReadAccess`]).
+pub fn read_access() -> u64 {
+    READ_ACCESS.get()
+}
+
+/// Runs a closure in the file-access scope of the thread it was captured on ([`capture_scope`]).
+pub type Scoped = Box<dyn FnOnce(&mut dyn FnMut()) + Send>;
+
+static SCOPE_CAPTURE: OnceLock<fn() -> Scoped> = OnceLock::new();
+
+/// Register how the scope a thread reads files in, which [`set_read_check`] answers by, is carried
+/// to another thread (the first registration stays). The engine registers its automation roots and
+/// script gates.
+pub fn set_scope_capture(f: fn() -> Scoped) {
+    let _ = SCOPE_CAPTURE.set(f);
+}
+
+/// What this thread may read, to carry to another thread that does part of its work: the scope
+/// [`set_scope_capture`] captures, under the same number ([`read_access`]).
+pub fn capture_scope() -> Scoped {
+    let access = read_access();
+    let scope = SCOPE_CAPTURE.get().map(|capture| capture());
+    Box::new(move |f| {
+        let mut run = || {
+            let _access = ReadAccess::enter(access);
+            f();
+        };
+        match scope {
+            Some(scope) => scope(&mut run),
+            None => run(),
+        }
+    })
+}
+
 /// The most bytes of files read again kept.
 const FULL_BYTES: usize = 512 << 20;
 
@@ -806,10 +872,15 @@ fn full() -> MutexGuard<'static, FullFiles> {
 /// The file's bytes when they are at hand: stored (`blob` isn't just the preview) or read again
 /// already. Never reads it.
 pub fn full_bytes_cached(p: &PlacedDocument, blob: &ImageBlob) -> Option<Arc<Vec<u8>>> {
+    full_bytes_cached_key(&p.key, blob)
+}
+
+/// [`full_bytes_cached`] for the placed document of `key`.
+fn full_bytes_cached_key(key: &str, blob: &ImageBlob) -> Option<Arc<Vec<u8>>> {
     if !blob.is_proxy() {
         return Some(blob.bytes.clone());
     }
-    bytes_read_again(&p.key)
+    bytes_read_again(key)
 }
 
 /// The bytes read again already of the file of `key`, of which only the preview is stored.
@@ -833,8 +904,42 @@ pub fn full_bytes(p: &PlacedDocument, blob: &ImageBlob) -> Option<Arc<Vec<u8>>> 
     while total > FULL_BYTES && c.len() > 1 {
         total = total.saturating_sub(c.remove(0).2.len());
     }
+    // A document that stores only the preview shows the file's art while its bytes are kept.
     READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Some(b)
+}
+
+/// The most pairs of buffers [`same_bytes`] remembers.
+const SAME_BYTES_KEPT: usize = 64;
+
+/// Whether `a` and `b` hold the same bytes. Two buffers found equal are remembered while both are
+/// in use, so a large file held by two documents is not compared again in each frame.
+fn same_bytes(a: &Arc<Vec<u8>>, b: &Arc<Vec<u8>>) -> bool {
+    type Pair = [std::sync::Weak<Vec<u8>>; 2];
+    static SAME: Mutex<Vec<Pair>> = Mutex::new(Vec::new());
+    // Entries are only pushed and removed: a panic while held leaves it whole.
+    let same = || SAME.lock().unwrap_or_else(PoisonError::into_inner);
+    if Arc::ptr_eq(a, b) {
+        return true;
+    }
+    if a.len() != b.len() {
+        return false;
+    }
+    // A buffer's address is not used again while a weak reference to it is kept.
+    let is = |[x, y]: &Pair, a: &Arc<Vec<u8>>, b: &Arc<Vec<u8>>| std::ptr::eq(x.as_ptr(), Arc::as_ptr(a)) && std::ptr::eq(y.as_ptr(), Arc::as_ptr(b));
+    if same().iter().any(|pair| is(pair, a, b) || is(pair, b, a)) {
+        return true;
+    }
+    if a != b {
+        return false;
+    }
+    let mut kept = same();
+    kept.retain(|pair| pair.iter().all(|buffer| buffer.strong_count() > 0));
+    if kept.len() >= SAME_BYTES_KEPT {
+        kept.remove(0);
+    }
+    kept.push([Arc::downgrade(a), Arc::downgrade(b)]);
+    true
 }
 
 /// The size in pixels of the preview in `bytes`. For TIFF, reads the image the file displays.
@@ -1449,6 +1554,9 @@ struct Entry {
     used: u64,
     /// What it was read for. `None` for a preview.
     placed: Option<PlacedDocument>,
+    /// Whether it was made for its caller from the bytes another caller's read was made from, since
+    /// it may read the path of `placed` ([`read_for_caller`]).
+    by_path: bool,
     /// What the caller that read it may read. `None` when none is registered ([`set_read_scope`]).
     scope: Option<Arc<dyn ReadScope>>,
     /// Whether a read of the same bytes by any caller shows the same: a preview, or a file without
@@ -1475,7 +1583,7 @@ impl Entry {
 
     /// It as [`Cache::last`] gives it.
     fn kept(&self) -> KeptRead {
-        KeptRead { read: self.e.clone(), placed: self.placed.clone(), here: self.same_caller(), cached: true }
+        KeptRead { read: self.e.clone(), placed: self.placed.clone(), here: self.same_caller(), by_path: self.by_path, cached: true }
     }
 
     /// The most recent read for this caller when none of its reads show the current inks.
@@ -1522,6 +1630,8 @@ struct KeptRead {
     placed: Option<PlacedDocument>,
     /// Whether it was made for a caller that may read the same files as this one.
     here: bool,
+    /// Whether the right to read the path of `placed` gave its caller the bytes ([`Entry::by_path`]).
+    by_path: bool,
     /// Whether it is from the cache, not from the reads prepared for output.
     cached: bool,
 }
@@ -1556,7 +1666,12 @@ static CACHE: std::sync::LazyLock<Mutex<Cache>> = std::sync::LazyLock::new(Defau
 /// The revision of the placed-file caches ([`reads_revision`]).
 static READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// A number that changes when the caches gain or lose full file bytes or a parsed file or preview.
+/// A number that changes whenever a file or preview read is kept in the cache or let go from it,
+/// so that [`read_cached`] and [`PlacedDocument::art`] can give art they did not give before: what
+/// is measured from placed documents' art is measured again once it changes. It changes as well when
+/// the bytes of a file read again are kept or let go ([`full_bytes`]), which decide what a document
+/// that stores only the file's preview shows. It stays as it is when a preview kept already becomes
+/// the latest: documents that store different previews take turns at that in each frame.
 pub fn reads_revision() -> u64 {
     READS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -1572,11 +1687,19 @@ pub fn stand_ins_revision() -> u64 {
 
 /// What, besides the objects themselves, the art of the placed documents in `doc` depends on on this
 /// thread: the reads kept ([`reads_revision`]), and whether [`BrushOwners`] or [`Crossed`] is on.
+/// Who may read them is not in it: what is kept by it has its [`caller_scope`] beside it.
 /// Art evaluated from the same objects at an equal state is the same. `None` where the art comes from
 /// reads of an output document ([`Document::use_prepared_placed_reads`]) instead.
 pub(crate) fn art_state(doc: &Document) -> Option<(u64, bool, bool)> {
     let prepared = PREPARED.with_borrow(Option::is_some) || !doc.placed_reads.files.is_empty() || !doc.placed_reads.named.is_empty();
     (!prepared).then(|| (reads_revision(), names_brush_owners(), crossed()))
+}
+
+/// A number for what a placed document can show on this thread: another one after a change of
+/// [`reads_revision`] or of the access in force ([`ReadAccess`]), and the one before again once that
+/// access is. What is drawn or measured from placed documents' art is kept by it.
+pub fn reads_state() -> u64 {
+    read_access().rotate_left(32) ^ reads_revision()
 }
 
 fn cache() -> MutexGuard<'static, Cache> {
@@ -1682,6 +1805,8 @@ impl Cache {
             STAND_INS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let now = e.inks.through.is_some().then(cms::active);
+        // Read again from the bytes that this caller has by the path, as for other color settings.
+        let by_path = kept.iter().any(|x| x.by_path && x.same_caller() && Arc::ptr_eq(&x.e.bytes, &e.bytes));
         kept.retain(|x| {
             if e.preview {
                 return !Arc::ptr_eq(&x.e.bytes, &e.bytes);
@@ -1692,7 +1817,7 @@ impl Cache {
         drop_oldest(kept, FILE_READS, |_| true);
         // Files that the placed file links to become images of it.
         let shared = e.preview || e.doc.images.is_empty();
-        kept.push(Entry { e: e.clone(), used: self.clock, placed: p.cloned(), scope: caller_scope(), shared });
+        kept.push(Entry { e: e.clone(), used: self.clock, placed: p.cloned(), by_path, scope: caller_scope(), shared });
         // The least recently used go while over both limits.
         let mut count: usize = self.entries.values().map(Vec::len).sum();
         let mut total: usize = self.entries.values().flatten().map(|x| x.e.bytes.len()).sum();
@@ -1713,6 +1838,32 @@ impl Cache {
             }
         }
         e
+    }
+
+    /// The previews of `key` that the calling thread's caller had read, the one used last first.
+    fn previews(&self, key: &str) -> Vec<Arc<ReadDocument>> {
+        let Some(kept) = self.entries.get(&(key.to_string(), true)) else { return vec![] };
+        let mut own: Vec<&Entry> = kept.iter().filter(|x| x.same_caller()).collect();
+        own.sort_by_key(|x| std::cmp::Reverse(x.used));
+        own.into_iter().map(|x| x.e.clone()).collect()
+    }
+
+    /// Mark `read` used, so that it is the one [`Self::last`] gives.
+    fn mark_used(&mut self, read: &Arc<ReadDocument>) {
+        self.clock += 1;
+        let kept = self.entries.get_mut(&(read.key.clone(), read.preview));
+        if let Some(x) = kept.and_then(|kept| kept.iter_mut().find(|x| Arc::ptr_eq(&x.e, read))) {
+            x.used = self.clock;
+        }
+    }
+
+    /// Note that the calling thread's caller has `read` by its right to read the path of its file
+    /// ([`Entry::by_path`]).
+    fn mark_by_path(&mut self, read: &Arc<ReadDocument>) {
+        let kept = self.entries.get_mut(&(read.key.clone(), read.preview));
+        if let Some(x) = kept.and_then(|kept| kept.iter_mut().find(|x| x.same_caller() && Arc::ptr_eq(&x.e, read))) {
+            x.by_path = true;
+        }
     }
 
     /// The full read to refresh for `key` if the calling thread has none in the color settings
@@ -1826,6 +1977,12 @@ fn saved_preview(blob: &ImageBlob) -> Option<&Arc<Vec<u8>>> {
 /// of `frame`.
 fn read_preview(key: &str, frame: Rect, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument>> {
     if let Some(e) = cache().get(key, true, bytes) {
+        return Some(e);
+    }
+    // Compared without the lock.
+    let kept = cache().previews(key);
+    if let Some(e) = kept.into_iter().find(|e| same_bytes(&e.bytes, bytes)) {
+        cache().mark_used(&e);
         return Some(e);
     }
     let (w, h) = image_size(bytes).filter(|(w, h)| *w > 0 && *h > 0)?;
@@ -2005,6 +2162,8 @@ pub(crate) fn held_objects(n: &Node, doc: Option<&Document>, clipping: bool, fil
 /// bytes came from and `p`'s own path. Find linked files relative to `p`.
 /// When the inks of every read kept for this caller show other colors in the active color settings,
 /// use this caller's last read ([`read_in_active_colors`]).
+/// The cache is shared by every document, and the read is not checked against any: what a document
+/// shows is [`PlacedDocument::art_read`] with that document.
 pub fn read_cached(p: &PlacedDocument) -> Option<Arc<ReadDocument>> {
     read_for_caller(kept_read(&p.key)?, None, Some(p))
 }
@@ -2024,7 +2183,7 @@ pub fn check_kept(p: &PlacedDocument, check: impl FnOnce(&Node, &Document) -> bo
 
 /// Find a kept read without reading any files, using the prepared selection when present.
 fn kept_read(key: &str) -> Option<KeptRead> {
-    let prepared = |read| KeptRead { read, placed: None, here: true, cached: false };
+    let prepared = |read| KeptRead { read, placed: None, here: true, by_path: false, cached: false };
     // Vector output can only expand art whose resources its collection pass mounted.
     if let Some(read) = PREPARED.with_borrow(|reads| {
         let collected = reads.as_ref()?.collected.as_ref()?;
@@ -2038,13 +2197,54 @@ fn kept_read(key: &str) -> Option<KeptRead> {
     })
 }
 
+impl Document {
+    /// The read whose art the placed document of `key` shows in this document, and whether that art
+    /// uses the scoped brushes: the one mounted for output, the one whose resources
+    /// [`Self::with_read_resources`] added, else the kept one ([`Self::kept_placed_read`]). The
+    /// art and its resources both come from it.
+    fn shown_read(&self, key: &str, placement: Option<&PlacedDocument>) -> (Option<Arc<ReadDocument>>, bool) {
+        if let Some((read, scoped_brushes)) = self.placed_reads.get(key) {
+            return (read.clone(), scoped_brushes);
+        }
+        let named = self.placed_reads.named.get(key).cloned();
+        (named.or_else(|| self.kept_placed_read(kept_read(key)?, placement)), false)
+    }
+
+    /// `kept` for this document: as it is in the output being made on this thread, else as
+    /// [`read_for_caller`] gives it for the bytes this document has for the file
+    /// ([`Self::placed_blob`]). `None` when it has none.
+    fn kept_placed_read(&self, kept: KeptRead, placement: Option<&PlacedDocument>) -> Option<Arc<ReadDocument>> {
+        if !kept.cached {
+            return Some(kept.read);
+        }
+        let blob = self.placed_blob(&kept.read.key)?;
+        read_for_caller(kept, Some(&blob), placement)
+    }
+
+    /// The bytes stored for the image or placed document of `key`: this document's own, or for one in
+    /// the art of a placed file whose resources are not in this document, those of the read whose art
+    /// that file shows here ([`PlacedDocument::art_read`]).
+    pub fn placed_blob(&self, key: &str) -> Option<ImageBlob> {
+        if let Some(blob) = self.images.get(key) {
+            return Some(blob.clone());
+        }
+        if nesting(key) > MAX_DEPTH {
+            return None;
+        }
+        let (outer, local) = key.rsplit_once('/')?;
+        self.shown_read(outer.strip_prefix(RESOURCE_PREFIX)?, None).0?.doc.images.get(local).cloned()
+    }
+}
+
 /// Use a kept read for this caller, or read again using `blob` and the bytes allowed for this caller.
 /// `placement` gives the new read's link base. Another caller's bytes are used only when a placement
 /// is supplied and both paths are readable. Without a placement, only this caller's read, a full
 /// blob held by the document, or the preview saved in `blob` is given.
+/// With a `blob`, this caller's read is given only when it was made from the bytes `blob` stands for
+/// ([`is_read_of`]).
 /// A preview kept for another caller is never given: only the one saved in `blob`.
 fn read_for_caller(
-    KeptRead { read: kept, placed, here, cached }: KeptRead,
+    KeptRead { read: kept, placed, here, by_path, cached }: KeptRead,
     blob: Option<&ImageBlob>,
     placement: Option<&PlacedDocument>,
 ) -> Option<Arc<ReadDocument>> {
@@ -2056,18 +2256,33 @@ fn read_for_caller(
         return read_preview(&kept.key, frame, bytes);
     }
     if here {
-        return Some(kept);
+        let Some(blob) = blob.filter(|_| cached) else { return Some(kept) };
+        if is_read_of(&kept, placed.as_ref().filter(|_| by_path), blob) {
+            return Some(kept);
+        }
+        return read_preview(&kept.key, kept.frame, saved_preview(blob)?);
     }
     let p = placed?;
     let shown = placement.unwrap_or(&p);
     let file = if let Some(blob) = blob.filter(|blob| !blob.is_proxy()) {
         read(shown, &blob.bytes)
     } else if placement.is_some() && may_read(&p.link.path) && (shown.link.path == p.link.path || may_read(&shown.link.path)) {
-        read(shown, &kept.bytes)
+        let own = read(shown, &kept.bytes);
+        own.iter().for_each(|own| cache().mark_by_path(own));
+        own
     } else {
         None
     };
     file.or_else(|| read_preview(&kept.key, kept.frame, saved_preview(blob?)?))
+}
+
+/// Whether `kept`, a read of the caller's own, is the read of the file that `blob` stands for: it was
+/// made from the bytes `blob` stores, or, when `blob` is only the preview, from the bytes read again
+/// from a path the caller may read ([`full_bytes_cached`]), or for `by_path`, the placement by whose
+/// path the caller was given its bytes, while it may read that path.
+fn is_read_of(kept: &ReadDocument, by_path: Option<&PlacedDocument>, blob: &ImageBlob) -> bool {
+    let by_path = || blob.is_proxy() && by_path.is_some_and(|p| may_read(&p.link.path));
+    !kept.preview && (full_bytes_cached_key(&kept.key, blob).is_some_and(|bytes| same_bytes(&bytes, &kept.bytes)) || by_path())
 }
 
 /// `p`'s full file as read already from these exact `bytes`, without reading or parsing it. A read
@@ -3135,7 +3350,8 @@ impl Document {
     }
 
     /// This document with the resources of its placed files that are read already, under the names
-    /// their art asks for once expanded ([`RESOURCE_PREFIX`]), for effects and live objects.
+    /// their art asks for once expanded ([`RESOURCE_PREFIX`]), for effects and live objects. They come
+    /// from the read the art comes from ([`PlacedDocument::art_read`]).
     /// When only another caller's read is kept, a file within the limits may be read again from a
     /// full blob held by this document, or from kept bytes when a placement in this document has
     /// the key and both its path and the kept source path are readable. Linked files may load.
@@ -3172,7 +3388,7 @@ impl Document {
                     } else {
                         placements.get_or_insert_with(|| d.read_placements()).get(&key, kept.placed.as_ref())
                     };
-                    if let Some(read) = read_for_caller(kept, d.images.get(&key), placement) {
+                    if let Some(read) = d.kept_placed_read(kept, placement) {
                         nested += usize::from(depth > 0 && !read.preview);
                         found.push((key, read, false));
                     }
@@ -5009,6 +5225,165 @@ pub(crate) mod tests {
         }
     }
 
+    thread_local! {
+        /// Whether this thread may read files in `/guarded/` ([`refuse_guarded`]).
+        static GUARDED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// From now on, files in `/guarded/` can be read only where [`GUARDED`] is set.
+    fn refuse_guarded() {
+        set_read_check(test_read_check);
+        set_scope_capture(|| {
+            let allowed = GUARDED.get();
+            Box::new(move |f| {
+                let before = GUARDED.replace(allowed);
+                f();
+                GUARDED.set(before);
+            })
+        });
+    }
+
+    /// Work on a thread with a deep stack may read what its caller may read, under the caller's
+    /// number.
+    #[test]
+    fn a_deep_stack_thread_keeps_the_callers_read_access() {
+        refuse_guarded();
+        let there = || crate::depth::with_deep_stack(|| (read_access(), READ_CHECK.get().is_none_or(|ok| ok("/guarded/a"))));
+        let outside = read_access();
+        assert_eq!(there(), (outside, false));
+        {
+            let _access = ReadAccess::some_files();
+            GUARDED.set(true);
+            assert_ne!(read_access(), outside);
+            assert_eq!(there(), (read_access(), true));
+            GUARDED.set(false);
+        }
+        assert_eq!(there(), (outside, false));
+    }
+
+    /// A document of one placed document `key`, showing an 8×4 `color` preview: its blob is just the
+    /// preview, or stores the file's bytes `file` with it.
+    fn showing(key: &str, color: [u8; 4], file: Option<&[u8]>) -> Document {
+        let mut png = vec![];
+        image::RgbaImage::from_pixel(8, 4, image::Rgba(color)).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let png = Arc::new(png);
+        let bytes = file.map_or_else(|| png.clone(), |file| Arc::new(file.to_vec()));
+        let mut d = Document::new(100.0, 100.0);
+        d.images.insert(key.into(), ImageBlob { bytes, proxy: Some(png), ..ImageBlob::new("application/json", vec![]) });
+        d
+    }
+
+    /// What `p` shows in `d`: `Star` for the file's art, `preview` for its preview. `resources`, the
+    /// copy of `d` with the resources of the files read, is checked to hold those of that art only.
+    fn shown_name(p: &PlacedDocument, d: &Document, resources: Option<&Document>) -> Option<String> {
+        let read = p.art_read(Some(d)).0;
+        let Some(resources) = resources else {
+            assert!(read.is_none(), "art without its resources");
+            return None;
+        };
+        let name = if read.unwrap().preview { "preview" } else { "Star" };
+        let full = format!("{}{name}", prefix(&p.key));
+        assert_eq!(resources.symbols.iter().any(|s| s.name == full), name == "Star", "the file's symbols");
+        assert_eq!(resources.images.contains_key(&full), name == "preview", "the preview's image");
+        Some(name.into())
+    }
+
+    /// A document that stores only a file's preview shows the file as another document read it only
+    /// where the caller may read it, and its own preview elsewhere: the art and its resources both,
+    /// also in resources kept from before what the caller may read changed.
+    #[test]
+    fn a_cached_read_of_a_refused_file_shows_the_saved_preview() {
+        set_loader(stub_loader);
+        refuse_guarded();
+        let p = placed("refused-cached-read");
+        let whole = showing(&p.key, [0, 200, 0, 255], Some(b"leaf: refused cached read"));
+        let d = showing(&p.key, [0, 200, 0, 255], None);
+        let bytes = whole.images[&p.key].bytes.clone();
+        read(&p, &bytes).unwrap();
+        full().push((p.key.clone(), "/guarded/logo.vectorcraft".into(), bytes));
+        let shown = |d: &Document| shown_name(&p, d, d.with_read_resources().as_ref());
+        assert_eq!(shown(&d).as_deref(), Some("preview"));
+        assert_eq!(shown(&whole).as_deref(), Some("Star"), "a document that stores the file");
+
+        let boxes = d.symbol_boxes();
+        let kept = || shown_name(&p, &d, boxes.placed_resources().as_deref());
+        assert_eq!(kept().as_deref(), Some("preview"));
+        {
+            let _access = ReadAccess::some_files();
+            GUARDED.set(true);
+            assert_eq!(kept().as_deref(), Some("Star"), "the caller may read the file");
+            GUARDED.set(false);
+        }
+        assert_eq!(kept().as_deref(), Some("preview"), "the caller may not read it any more");
+    }
+
+    /// A cached read is shown only by a document whose blob holds the bytes it was made from, in
+    /// whichever buffer: other bytes stored under the same key show that document's preview, or
+    /// nothing without one, and a document without a blob shows nothing.
+    #[test]
+    fn a_cached_read_of_other_bytes_is_not_shown() {
+        set_loader(stub_loader);
+        let p = placed("cached-read-of-other-bytes");
+        read(&p, &Arc::new(b"leaf: one".to_vec())).unwrap();
+        let shown = |d: &Document| shown_name(&p, d, d.with_read_resources().as_ref());
+        let same = showing(&p.key, [0, 200, 0, 255], Some(b"leaf: one"));
+        assert_eq!(shown(&same).as_deref(), Some("Star"), "the same bytes in another buffer");
+        let mut other = showing(&p.key, [0, 200, 0, 255], Some(b"leaf: two"));
+        assert_eq!(shown(&other).as_deref(), Some("preview"), "as many other bytes");
+        other.images.get_mut(&p.key).unwrap().proxy = None;
+        assert_eq!(shown(&other), None, "other bytes, no preview");
+        assert_eq!(shown(&Document::new(100.0, 100.0)), None, "no blob");
+        assert_eq!(shown(&same).as_deref(), Some("Star"), "the file's read stays cached");
+    }
+
+    /// Documents that store different previews of one file each keep the read of their own while the
+    /// other's is shown, and the one used last is what a lookup without a document gives.
+    #[test]
+    fn previews_of_one_file_are_kept_side_by_side() {
+        let p = placed("previews-side-by-side");
+        let [green, red] = [[0, 200, 0, 255], [200, 0, 0, 255]].map(|color| showing(&p.key, color, None).images[&p.key].clone());
+        let first = read_saved_preview(&p, &green).unwrap();
+        let second = read_saved_preview(&p, &red).unwrap();
+        assert!(first.bytes == green.bytes && second.bytes == red.bytes);
+        for (read, blob) in [(&first, &green), (&second, &red), (&first, &green)] {
+            assert!(Arc::ptr_eq(read, &read_saved_preview(&p, blob).unwrap()));
+            assert!(Arc::ptr_eq(read, &read_cached(&p).unwrap()), "the preview used last");
+        }
+    }
+
+    /// The preview shown is the one saved in the document, not another document's of the same file.
+    #[test]
+    fn each_document_shows_its_own_saved_preview() {
+        set_loader(stub_loader);
+        let p = placed("own-saved-preview");
+        read(&p, &Arc::new(b"leaf: own saved preview".to_vec())).unwrap();
+        for color in [[0, 200, 0, 255], [200, 0, 0, 255], [0, 200, 0, 255]] {
+            let d = showing(&p.key, color, None);
+            let copy = d.with_read_resources().unwrap();
+            assert_eq!(copy.images[&format!("{}preview", prefix(&p.key))].bytes, d.images[&p.key].bytes);
+            let art = p.art_read(Some(&d)).0.unwrap();
+            assert!(art.preview && art.bytes == d.images[&p.key].bytes);
+            let same = showing(&p.key, color, None);
+            assert!(Arc::ptr_eq(&art, &p.art_read(Some(&same)).0.unwrap()), "one read for the same preview in two buffers");
+        }
+    }
+
+    /// A file placed in a placed file is checked against the bytes the outer file holds for it, also
+    /// where the outer file's resources are not mounted.
+    #[test]
+    fn a_nested_cached_read_is_checked_against_the_outer_file() {
+        set_loader(stub_loader);
+        let outer = placed("nested-cached-read");
+        let inner = placed(&format!("{}inner", prefix(&outer.key)));
+        let d = showing(&outer.key, [0, 200, 0, 255], Some(b"nest: cached read"));
+        read(&outer, &d.images[&outer.key].bytes).unwrap();
+        assert!(inner.art_read(Some(&d)).0.is_none(), "the inner file is not read");
+        read(&inner, &Arc::new(b"leaf".to_vec())).unwrap();
+        assert!(inner.art_read(Some(&d)).0.is_some_and(|read| !read.preview), "the bytes the outer file holds");
+        read(&inner, &Arc::new(b"else".to_vec())).unwrap();
+        assert!(inner.art_read(Some(&d)).0.is_none(), "other bytes, and no preview in the outer file");
+    }
+
     #[test]
     fn mounted_mask_text_resolves_inline_symbols_in_the_link() {
         let mut host = Document::new(40.0, 20.0);
@@ -6132,7 +6507,8 @@ pub(crate) mod tests {
         if let Some(policy) = TEST_READ_POLICY.get() {
             return policy(path);
         }
-        TEST_READ_ALLOWED.get() && !matches!(path, "/art/read-scope-denied.vectorcraft" | "/art/resources-denied.vectorcraft")
+        let guarded = path.starts_with("/guarded/") && !GUARDED.get();
+        TEST_READ_ALLOWED.get() && !guarded && !matches!(path, "/art/read-scope-denied.vectorcraft" | "/art/resources-denied.vectorcraft")
     }
 
     /// A caller that may read other files gets its own read of a placed file with images. Nested

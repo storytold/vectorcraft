@@ -1,6 +1,6 @@
 //! Bounds of the brush art that brushed strokes draw, for the exports whose page or crop is the size
-//! of their art and for Rasterize. [`super::effect_cull_bounds`] measures a brushed stroke by the
-//! plain stroke's width.
+//! of their art, for Fit to Artwork Bounds and for Rasterize. [`super::effect_cull_bounds`] measures a
+//! brushed stroke by the plain stroke's width.
 
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
@@ -12,7 +12,7 @@ use vectorcraft_brush::{ART_SCALE, ArtScale, BrushKind};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::placed_document::ReadDocument;
 use vectorcraft_doc::symbol_overrides::{count_images_around, dynamic_art, shared_art_in_images};
-use vectorcraft_doc::{Document, StrokeLayer, SymbolOverride, TextObject};
+use vectorcraft_doc::{Document, StrokeLayer, SymbolOverride, TextKind, TextObject};
 use vectorcraft_text::TextLayout;
 
 use super::bounds::{
@@ -45,7 +45,28 @@ pub(crate) fn brush_art_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> 
 /// measurement: they share the brushes read, the placement budget and the cached source bounds.
 /// Everything `f` measures leaves out the room for points ([`crate::brush_fx::without_points`]).
 pub(crate) fn brush_art_bounds_each<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dyn Fn(&Node) -> Option<Rect>) -> R) -> R {
-    crate::brush_fx::without_points(|| measured(symbols, |m| f(&|n| m.object(n))))
+    with_brush_art_bounds(symbols, |measure, _| f(measure))
+}
+
+/// [`brush_art_bounds_each`] with a second function, which takes a path or compound path without effects
+/// whose contours are measured next, each once and in order: their brush art gets the random values it
+/// has in the whole path. `None` ends that.
+pub(crate) fn with_brush_art_bounds<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dyn Fn(&Node) -> Option<Rect>, &dyn Fn(Option<&Node>)) -> R) -> R {
+    let measure = |m: &Measure<'_, '_>| {
+        let contours = |of: Option<&Node>| {
+            let values = |n: &Node| n.appearance.items.iter().map(|_| Default::default()).collect();
+            m.contours.replace(of.and_then(|n| Some((node_bezpath(n)?, values(n)))));
+        };
+        f(&|n| m.object(n), &contours)
+    };
+    crate::brush_fx::without_points(|| measured(symbols, measure))
+}
+
+/// The bounds of the brush art that `clip` paints as the clipping object of a clip group or clipping
+/// layer ([`Node::clip_paint`]), `of` giving those of an object. A group's members paint none there.
+pub(crate) fn clip_brush_art_bounds(clip: &Node, of: impl Fn(&Node) -> Option<Rect>) -> Option<Rect> {
+    let paint = clip.clip_paint();
+    [&paint.background, &paint.stroke].into_iter().flatten().fold(None, |acc, part| union_opt(acc, of(part)))
 }
 
 /// [`brush_art_bounds`] of `n` drawn even where it is hidden, without the reach of the raster
@@ -391,6 +412,7 @@ fn measured_with<'d, R>(symbols: &SymbolBoxes<'d>, left: &Cell<usize>, estimated
         nested_blends: Cell::new(PLACEMENTS),
         symbol_brushes: Default::default(),
         file_brushes: &RefCell::new(HashMap::new()),
+        contours: Default::default(),
     })
 }
 
@@ -439,6 +461,9 @@ struct Measure<'a, 'd> {
     symbol_brushes: RefCell<HashMap<String, Vec<SymbolBrushBounds>>>,
     /// Source brush bounds and reach of placed files, shared across documents at each placed document and inline nesting depth.
     file_brushes: &'a FileBrushes,
+    /// The whole path of the contours measured one by one, and the random values of each of its
+    /// appearance items so far.
+    contours: RefCell<Option<(BezPath, Vec<vectorcraft_brush::ContourValues>)>>,
 }
 
 impl Measure<'_, '_> {
@@ -634,6 +659,10 @@ impl Measure<'_, '_> {
                     && (vectorcraft_brush::has_brush(n) || effects::has_painted_effects(n) || n.children().is_none() && self.may_draw_brush(n))
             };
             vectorcraft_doc::blend::blend_steps_from_undrawn(children, spec, undrawn, painted, |step| source(&step));
+            // Few steps between painted keys are made, and an inline graphic can fit in another one only.
+            if !in_step || left > 0 {
+                children.iter().filter_map(|c| showing_every_inline(c)).for_each(|c| source(&c));
+            }
             self.in_step.set(in_step);
         }
         for c in n.children().into_iter().flatten() {
@@ -681,6 +710,7 @@ impl Measure<'_, '_> {
             nested_blends: Cell::new(self.nested_blends.get()),
             symbol_brushes: Default::default(),
             file_brushes: self.file_brushes,
+            contours: Default::default(),
         };
         let b = mounted.object(n);
         self.reach.set(mounted.reach.get());
@@ -838,6 +868,7 @@ impl Measure<'_, '_> {
             nested_blends: Cell::new(PLACEMENTS),
             symbol_brushes: Default::default(),
             file_brushes: self.file_brushes,
+            contours: Default::default(),
         };
         let counted = shared_art_in_images(&read.art, n);
         (file.object(counted.as_ref().unwrap_or(&read.art)), file.reach.get())
@@ -943,10 +974,14 @@ impl Measure<'_, '_> {
     }
 
     /// The brush art of the members of group or layer `n`: those a clip leaves whole, which is its
-    /// clipping path alone, and not a Shaper group's source art.
+    /// clipping path alone, as far as it paints there, and not a Shaper group's source art.
     fn members(&self, n: &Node) -> Option<Rect> {
         let children = n.children()?;
-        let shown = if n.clips() { children.get(..1) } else { children.get(usize::from(n.extras().shaper.is_some())..) };
+        if n.clips() {
+            let clip = n.clipping_path().filter(|clip| self.may_draw_brush(clip))?;
+            return clip_brush_art_bounds(clip, |part| self.object(part));
+        }
+        let shown = children.get(usize::from(n.extras().shaper.is_some())..);
         shown.unwrap_or_default().iter().fold(None, |acc, c: &Arc<Node>| union_opt(acc, self.object(c)))
     }
 
@@ -955,14 +990,18 @@ impl Measure<'_, '_> {
     fn strokes(&self, n: &Node, ran: &Node, path: &BezPath) -> Option<Rect> {
         let doc = self.symbols.document();
         let ctx = GeomContext { doc: Some(doc), ..GeomContext::of(n) };
-        n.appearance.items.iter().zip(&ran.appearance.items).fold(None, |acc, (item, drawn)| {
+        n.appearance.items.iter().zip(&ran.appearance.items).enumerate().fold(None, |acc, (i, (item, drawn))| {
             let AppearanceItem::Stroke(stroke) = item else { return acc };
             if !paints(item) || stroke.width <= 0.0 || stroke.opacity <= 0.0 {
                 return acc;
             }
             let Some(brush) = self.brushes.stroke(doc, stroke) else { return acc };
             let along = apply(item_effects(item), path, &ctx.item(item));
-            let art = pieces_bounds(self.symbols, &vectorcraft_brush::stroke_pieces(doc, &brush, &along, stroke));
+            let pieces = match self.contours.borrow_mut().as_mut().and_then(|(whole, values)| Some((whole, values.get_mut(i)?))) {
+                Some((whole, values)) => vectorcraft_brush::contour_pieces(doc, &brush, whole, &along, stroke, values),
+                None => vectorcraft_brush::stroke_pieces(doc, &brush, &along, stroke),
+            };
+            let art = pieces_bounds(self.symbols, &pieces);
             let Some(art) = art else { return acc };
             let (b, frame) = (spread(self.symbols, &item_raster(ran, drawn), art), along.bounding_box());
             let reach = (frame.x0 - b.x0).max(frame.y0 - b.y0).max(b.x1 - frame.x1).max(b.y1 - frame.y1);
@@ -1223,6 +1262,30 @@ fn show_templates(n: &mut Node) {
     }
 }
 
+/// `n` with its area type and type on a path that hold inline graphics made point type, in which every
+/// graphic shows, or `None` when it holds no such type.
+fn showing_every_inline(n: &Node) -> Option<Node> {
+    fn can_hide(t: &TextObject) -> bool {
+        !matches!(t.kind, TextKind::Point) && t.runs.iter().any(|r| r.inline.is_some())
+    }
+    fn show(n: &mut Node) {
+        if let NodeKind::Text(t) = &mut n.kind
+            && can_hide(t)
+        {
+            t.kind = TextKind::Point;
+            t.cached_bounds = None;
+        }
+        n.children_mut().into_iter().flatten().for_each(|c| show(Arc::make_mut(c)));
+    }
+    let mut hides = false;
+    n.walk(&mut |c| hides |= matches!(&c.kind, NodeKind::Text(t) if can_hide(t)));
+    hides.then(|| {
+        let mut shown = n.clone();
+        show(&mut shown);
+        shown
+    })
+}
+
 /// The largest axis-aligned expansion of a square under the linear transform.
 fn geometric_scale(xf: Affine) -> f64 {
     let [a, b, c, d, _, _] = xf.as_coeffs();
@@ -1234,7 +1297,7 @@ mod tests {
     use craft_geom::{Point, shapes};
     use vectorcraft_color::Color;
     use vectorcraft_doc::text::{InlineArt, TextRun};
-    use vectorcraft_doc::{Appearance, CharStyle, LinkInfo, NodeId, PlacedDocument, Symbol, TextObject};
+    use vectorcraft_doc::{Appearance, CharStyle, LinkInfo, NodeId, PlacedDocument, Symbol};
 
     use super::*;
     use crate::tests_fontchange::with_fonts_unchanged;
@@ -1575,6 +1638,33 @@ mod tests {
         assert!(bounds.is_none() && estimated.get());
     }
 
+    /// Past the placement budget, a blend of area type leaves room for the brush art of an inline graphic
+    /// that fits in none of the steps it samples: another step may show it. Type without inline graphics
+    /// has no brush art.
+    #[test]
+    fn a_blend_past_the_budget_keeps_the_reach_of_an_inline_graphic_that_no_sampled_step_shows() {
+        let (doc, text) = inline_nib_file();
+        let symbols = doc.symbol_boxes();
+        let key = |id, inline: bool| {
+            let mut key = text.clone();
+            key.id = NodeId(id);
+            let NodeKind::Text(t) = &mut key.kind else { panic!("the type") };
+            // Too small for the type.
+            t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 2.0, 2.0)) };
+            t.runs.retain(|r| inline || r.inline.is_none());
+            Arc::new(key)
+        };
+        let blend = |inline: bool| {
+            let spec = vectorcraft_doc::live::BlendSpec { spacing: vectorcraft_doc::live::BlendSpacing::Steps(9), ..Default::default() };
+            Node::new(NodeId(20), NodeKind::Blend { children: vec![key(10, inline), key(11, inline)], spec: Box::new(spec) })
+        };
+        let measure = |n: &Node| measured_with(&symbols, &Cell::new(0), None, |m| m.object(n));
+        assert_eq!(measure(&key(10, true)), None, "the graphic does not fit in the key");
+        let b = measure(&blend(true)).expect("room for the graphic's brush art");
+        assert!(b.width() > 90.0 && b.height() > 90.0, "the 100 pt nib's reach: {b:?}");
+        assert_eq!(measure(&blend(false)), None, "no inline graphic");
+    }
+
     /// The effects of a repeat, of a group around it and of an instance of it do not make its nine
     /// copies, which count 18, in a budget of 17: little comes out of the budget, and the copies would
     /// take most of it. The evaluation of the effects counts a refusal, but not for the instance: its art
@@ -1908,6 +1998,7 @@ mod tests {
             in_step: Cell::new(false),
             nested_blends: Cell::new(PLACEMENTS),
             symbol_brushes: Default::default(),
+            contours: Default::default(),
             file_brushes: &RefCell::new(HashMap::new()),
         };
         measure.object(&node);
@@ -1938,6 +2029,7 @@ mod tests {
             in_step: Cell::new(false),
             nested_blends: Cell::new(PLACEMENTS),
             symbol_brushes: Default::default(),
+            contours: Default::default(),
             file_brushes: &RefCell::new(HashMap::new()),
         };
         measure.object(&node);

@@ -3195,11 +3195,7 @@ impl Writer<'_> {
                 self.drawn_art(plain, Xy::PLAIN, None, false);
                 self.flat_gradients = flat;
             }
-            (NodeKind::Group { children, clip: false }, _) => {
-                for c in children {
-                    self.node(c);
-                }
-            }
+            (NodeKind::Group { children, clip: false }, _) => self.members(n, children, None),
             _ => self.node(&look),
         }
     }

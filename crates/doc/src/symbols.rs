@@ -497,7 +497,7 @@ pub struct SymbolBoxes<'a> {
     /// Whether type is measured with the strokes in its inline graphics: false in the boxes that
     /// [`Self::inline_drawn`] measures the instances it did not expand with.
     inline_strokes: bool,
-    /// What [`Self::placed_resources`] gave last, with the [`crate::placed_document::reads_revision`]
+    /// What [`Self::placed_resources`] gave last, with the [`crate::placed_document::reads_state`]
     /// it was made at and whether [`crate::placed_document::BrushOwners`] was alive.
     placed_resources: RefCell<Option<PlacedResources>>,
     /// In boxes made by [`Self::pooled_boxes`], what they are for.
@@ -1025,19 +1025,19 @@ impl<'a> SymbolBoxes<'a> {
     /// or a live object expands it. Only files whose kept reads are all another caller's are read for
     /// it ([`crate::placed_document::set_read_scope`]). `None` when the document holds all of them,
     /// and while placed documents show as crossed boxes ([`crate::placed_document::Crossed`]).
-    /// Made once, and again after a file is read or a read is let go
-    /// ([`crate::placed_document::reads_revision`]), or when the brushed strokes in the symbols and
-    /// patterns start or stop naming their file ([`crate::placed_document::BrushOwners`]).
+    /// Made once, and again after a file is read, a read is let go or the files the caller may read
+    /// change ([`crate::placed_document::reads_state`]), or when the brushed strokes in the symbols
+    /// and patterns start or stop naming their file ([`crate::placed_document::BrushOwners`]).
     pub fn placed_resources(&self) -> Option<Arc<Document>> {
         if crate::placed_document::crossed() {
             return None;
         }
         let doc = self.document();
-        let revision = (crate::placed_document::reads_revision(), crate::placed_document::names_brush_owners());
+        let now = (crate::placed_document::reads_state(), crate::placed_document::names_brush_owners());
         let mut kept = self.placed_resources.borrow_mut();
         match &*kept {
-            Some((made_at, d)) if *made_at == revision => d.clone(),
-            _ => kept.insert((revision, doc.with_read_resources().map(Arc::new))).1.clone(),
+            Some((made_at, d)) if *made_at == now => d.clone(),
+            _ => kept.insert((now, doc.with_read_resources().map(Arc::new))).1.clone(),
         }
     }
 

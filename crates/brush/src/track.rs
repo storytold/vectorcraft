@@ -424,6 +424,15 @@ impl Track {
 /// The most flattened elements of a path kept.
 const MAX_FLATTENED: usize = 4_000_000;
 
+/// Whether `bp` reaches so far outside any drawing, or to a coordinate that is no number, that it has
+/// no tracks: no brush draws along any of its subpaths.
+pub(crate) fn past_drawing(bp: &BezPath) -> bool {
+    let b = bp.control_box();
+    let extent = b.x0.abs().max(b.x1.abs()).max(b.y0.abs()).max(b.y1.abs());
+    // NaN coordinates must be rejected too, so keep the negation of the `<=` check.
+    extent.is_nan() || extent > 1e9
+}
+
 /// Flatten `bp` into tracks (one per subpath) with `tol` accuracy.
 pub fn tracks(bp: &BezPath, tol: f64) -> Vec<Track> {
     tracks_at(bp, tol, Vec2::ZERO)
@@ -440,10 +449,7 @@ pub(crate) fn tracks_at(bp: &BezPath, tol: f64, source_origin: Vec2) -> Vec<Trac
     };
     // Far outside any drawing a curve flattens to millions of points; past a few million, the
     // rest are not kept.
-    let b = bp.control_box();
-    let extent = b.x0.abs().max(b.x1.abs()).max(b.y0.abs()).max(b.y1.abs());
-    // NaN coordinates must be rejected too, so keep the negation of the `<=` check.
-    if extent.is_nan() || extent > 1e9 {
+    if past_drawing(bp) {
         return out;
     }
     let mut els = vec![];
