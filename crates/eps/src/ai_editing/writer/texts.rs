@@ -324,7 +324,7 @@ fn needs_place(p: &Paint) -> bool {
 /// is `xf` into the document's.
 fn place(p: &mut Paint, xf: Affine) {
     match p {
-        Paint::Pattern { xf: own, .. } => *own = xf * *own,
+        Paint::Pattern { xf: own, .. } => *own = ai_ops::keep_flat(*own, xf * *own),
         Paint::Gradient(g) => g.transform(xf),
         _ => {}
     }

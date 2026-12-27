@@ -6908,10 +6908,12 @@ fn type_painted_with_a_pattern_takes_it_from_the_art_style_its_paint_names() {
     let styles = [
         simple("Anon 1", &pattern("1 0 0 1 0 0")),
         simple("Anon 2", &pattern("2 0 0 2 10 20")),
-        // Styles that give no pattern: one the file doesn't define, a matrix that doesn't place, no
-        // name, a colour after the pattern, a colour, a gradient.
+        // Styles that give no pattern: one the file doesn't define, no name, a colour after the
+        // pattern, a colour, a gradient. "Anon 4" gives a pattern whose matrix flattens its tile to a
+        // point, with which it paints nothing.
+        // GUARDS: type in such a pattern came in black.
         simple("Anon 3", "(Absent) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p"),
-        simple("Anon 4", &pattern("0 0 0 0 0 0")),
+        simple("Anon 4", &pattern("0 0 0 0 10 20")),
         simple("Anon 5", "0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p"),
         simple("Anon 6", &format!("{}\n0 0 0 1 k", pattern("1 0 0 1 0 0"))),
         simple("Anon 7", "0 0 0 1 k"),
@@ -6938,7 +6940,8 @@ fn type_painted_with_a_pattern_takes_it_from_the_art_style_its_paint_names() {
     let paint = |p: &Paint| match p {
         Paint::Pattern { pattern, xf } => {
             let at = t.xf * *xf * Point::ZERO;
-            format!("{pattern} at {:.3} {:.3}", at.x, at.y)
+            let flat = if xf.determinant() == 0.0 { "flat " } else { "" };
+            format!("{pattern} {flat}at {:.3} {:.3}", at.x, at.y)
         }
         Paint::Solid { color, .. } if *color == Color::gray(1.0) => "black".into(),
         Paint::None => "none".into(),
@@ -6951,7 +6954,8 @@ fn type_painted_with_a_pattern_takes_it_from_the_art_style_its_paint_names() {
     // by (10, 20): (10, 28) in art space, (10, 72) in the document.
     let mut expected = vec![want('a', "Dots at 0.000 96.000", "none"), want('b', "Dots at 0.000 96.000", "none")];
     expected.extend(['c', 'd'].map(|c| want(c, "black", "Dots at 10.000 72.000")));
-    expected.extend("efghijklmnopq".chars().map(|c| want(c, "black", "none")));
+    // Every point of the flat tile is at (10, 20) in art space, (10, 80) in the document.
+    expected.extend("efghijklmnopq".chars().map(|c| want(c, if matches!(c, 'g' | 'h') { "Dots flat at 10.000 80.000" } else { "black" }, "none")));
     assert_eq!(chars, expected);
     assert_eq!(r.document.pattern("Dots").map(|p| p.tile.height()), Some(4.0));
 }
