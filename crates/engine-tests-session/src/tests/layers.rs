@@ -1599,7 +1599,7 @@ fn merge_and_collect_keep_the_art_of_clipping_paths_in_them() {
     // A ruler guide can cross a clipping path boundary without changing its shape.
     run(&mut s, "guide.add", json!({"layer": top.0, "vertical": true, "pos": 120}));
     let guide = children(&s, top).into_iter().find(|&id| node(&s, id).is_ruler_guide()).unwrap();
-    run(&mut s, "layer.highlight", json!({"ids": [guide.0, sub.0]}));
+    s.doc_mut().unwrap().layer_rows = vec![guide, sub];
     run(&mut s, "layer.merge", json!({}));
     assert_eq!(children(&s, sub).last(), Some(&guide));
     assert_eq!(node(&s, sub).clip_shapes(None), shape);
@@ -1640,7 +1640,7 @@ fn merge_and_collect_keep_the_art_of_clipping_paths_in_them() {
 
     run(&mut s, "guide.add", json!({"layer": sub.0, "vertical": true, "pos": 120}));
     let guide = children(&s, sub).into_iter().find(|&id| node(&s, id).is_ruler_guide()).unwrap();
-    run(&mut s, "layer.highlight", json!({"ids": [guide.0]}));
+    s.doc_mut().unwrap().layer_rows = vec![guide];
     let new = id(&run(&mut s, "layer.collectInNew", json!({})));
     assert_eq!(children(&s, new), [guide]);
     assert_eq!(s.doc().unwrap().doc.parent_of(new), Some(sub));
