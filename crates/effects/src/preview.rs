@@ -630,7 +630,7 @@ fn is_effected_intertwine(n: &Node) -> bool {
 
 /// The box of the region that clipping path `clip` clips to ([`crate::clip_outline`]), `None` when it
 /// clips to nothing, as when Offset Path shrinks it away.
-fn clip_region_box(clip: &Node) -> Option<Rect> {
+pub fn clip_region_box(clip: &Node) -> Option<Rect> {
     let (region, _) = crate::clip_outline(clip)?;
     (!region.elements().is_empty()).then(|| region.bounding_box())
 }

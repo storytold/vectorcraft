@@ -482,15 +482,16 @@ pub(super) fn painted_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
     effects::has_painted_effects(n).then(|| effects::reshape(Some(symbols.document()), n, None)).flatten()
 }
 
-/// Calls `f` on each object in `art`, the art [`painted_art`] makes, that has a visible brushed
-/// stroke, looking into the visible members of its groups. Hidden objects are left out.
-fn each_brushed_piece(art: &Node, f: &mut impl FnMut(&Node)) {
+/// Calls `f` on each object in `art`, the art that effects make of an object ([`effects::reshape`]),
+/// that has a visible brushed stroke. The boolean tracks whether it and its groups have positive opacity.
+pub(super) fn each_brushed_piece(art: &Node, paints: bool, f: &mut impl FnMut(&Node, bool)) {
     if !art.visible {
         return;
     }
+    let paints = paints && art.opacity > 0.0;
     match &art.kind {
-        NodeKind::Group { children, .. } => children.iter().for_each(|c| each_brushed_piece(c, f)),
-        _ if vectorcraft_brush::has_brush(art) => f(art),
+        NodeKind::Group { children, .. } => children.iter().for_each(|c| each_brushed_piece(c, paints, f)),
+        _ if vectorcraft_brush::has_brush(art) => f(art, paints),
         _ => {}
     }
 }
@@ -517,7 +518,7 @@ fn painted_bounds_past(symbols: &SymbolBoxes, n: &Node, pad: fn(&SymbolBoxes, &N
     }
     let art = painted_art(symbols, n)?;
     let mut b = art.visual_bounds_with(symbols);
-    each_brushed_piece(&art, &mut |p| {
+    each_brushed_piece(&art, true, &mut |p, _| {
         let pad = pad(symbols, p);
         b = craft_geom::union_opt(b, p.visual_bounds_with(symbols).map(|r| r.inflate(pad, pad)));
     });
@@ -543,7 +544,7 @@ pub(crate) fn painted_brush_width(symbols: &SymbolBoxes, symbol: &str) -> Option
                 };
                 width = width.into_iter().chain(nested).reduce(f64::max);
                 if let Some(pieces) = painted_art(symbols, n) {
-                    each_brushed_piece(&pieces, &mut |p| {
+                    each_brushed_piece(&pieces, true, &mut |p, _| {
                         let widths =
                             p.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s.brush_weight()) } else { None });
                         width = Some(widths.fold(width.unwrap_or(0.0), f64::max));
@@ -573,7 +574,7 @@ pub(crate) fn painted_brush_tip(symbols: &SymbolBoxes, symbol: &str) -> f64 {
                     tip = tip.max(symbols.placed_brush_tip(n, symbol, painted_brush_tip(symbols, symbol), *xf));
                 }
                 if let Some(pieces) = painted_art(symbols, n) {
-                    each_brushed_piece(&pieces, &mut |p| tip = tip.max(brush_room::tip(p)));
+                    each_brushed_piece(&pieces, true, &mut |p, _| tip = tip.max(brush_room::tip(p)));
                 }
             });
             // The groups and live objects in the art can reshape the pieces in them.
@@ -890,7 +891,7 @@ pub(super) fn spread(symbols: &SymbolBoxes, fx: &[effects::RasterFx], b: Rect) -
 fn art_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Option<Rect> {
     if let Some(art) = painted_art(symbols, n) {
         let mut b = art.visual_bounds_with(symbols);
-        each_brushed_piece(&art, &mut |p| {
+        each_brushed_piece(&art, true, &mut |p, _| {
             b = craft_geom::union_opt(b, crate::brush_fx::art_bounds(symbols, p));
         });
         return b;

@@ -3578,6 +3578,21 @@ fn keep_closed_subpaths(n: &mut Node) -> bool {
     }
 }
 
+/// Calls `f` with the art of each own fill and stroke of `n`, a group or layer, in `art`, what
+/// [`evaluate_container`] makes of `n`, and the place of that fill or stroke among those with art.
+/// Each copy that a Transform effect makes with the raster effects before it gives its own.
+pub fn each_own_paint_art(n: &Node, art: &Node, f: &mut dyn FnMut(usize, &Node)) {
+    let Some(members) = art.children().filter(|_| has_own_paint(n)) else { return };
+    if let Some(t) = crate::reshape::copied_container_raster_at(n) {
+        let mut before = n.clone();
+        before.appearance.effects.truncate(t);
+        return members.iter().for_each(|copy| each_own_paint_art(&before, copy, f));
+    }
+    // Inside the clip group of clipping type that paints strokes.
+    let members = crate::reshape::painted_clip_inner(art).and_then(Node::children).unwrap_or(members);
+    members.iter().filter(|c| c.id == n.id).enumerate().for_each(|(row, c)| f(row, c));
+}
+
 /// `n`, a group or layer whose own effects split at `t` ([`crate::reshape::copied_container_raster_at`]),
 /// as plain art: its Pathfinder effects evaluated, the effects before the Transform effect at `t`
 /// evaluated on what they make as one piece ([`evaluate_container`]), with the raster effects

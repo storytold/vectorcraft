@@ -24459,9 +24459,9 @@ ids are of objects of the document only, not of type in the art of symbols, patt
 documents.
 
 PDF, EPS and SVG exports also say once when type that they draw has too much ruby to lay out, so it is drawn without its
-readings. That counts the type in symbols, patterns, scatter brushes on the strokes of paths, opacity masks and placed
-documents, also when an effect turns the art into an image. The symbols, patterns and brushes that a placed document
-draws from its own file count too.
+readings. That counts the type in symbols, patterns, scatter brushes on the strokes of paths and of the frames and paths
+of type, opacity masks and placed documents, also when an effect turns the art into an image. The symbols, patterns and
+brushes that a placed document draws from its own file count too.
 
 With the File Handling preference `warnTypeOverArtboardEdge` on (`prefs.set`; off by default), the exports that crop to
 pages or artboards (PDF, HP-GL, EMF, the raster formats, and EPS and SVG of chosen artboards) also give the ids of

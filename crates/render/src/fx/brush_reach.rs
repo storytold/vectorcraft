@@ -2,6 +2,7 @@
 //! of their art and for Rasterize. [`super::effect_cull_bounds`] measures a brushed stroke by the
 //! plain stroke's width.
 
+use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -11,15 +12,16 @@ use vectorcraft_brush::{ArtScale, BrushKind};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::placed_document::ReadDocument;
 use vectorcraft_doc::symbol_overrides::{count_images_around, dynamic_art, shared_art_in_images};
-use vectorcraft_doc::{Document, StrokeLayer, SymbolOverride};
+use vectorcraft_doc::{Document, StrokeLayer, SymbolOverride, TextObject};
+use vectorcraft_text::TextLayout;
 
 use super::bounds::{
-    any_shown_symbol, apply, effect_cull_bounds, effected_path, item_effects, item_raster, node_bezpath, painted_art, painted_reach, paints, ran,
-    rasterize_stage, shown_symbol_art_holds, spread, staged_reach, stages_art, symbol_art_holds, symbol_counts_images, with_own_raster_reach,
-    with_raster_reach,
+    any_shown_symbol, apply, each_brushed_piece, effect_cull_bounds, effected_path, item_effects, item_raster, node_bezpath, painted_art,
+    painted_reach, paints, ran, rasterize_stage, shown_symbol_art_holds, spread, staged_reach, stages_art, symbol_art_holds, symbol_counts_images,
+    with_own_raster_reach, with_raster_reach,
 };
 use super::predicates::{has_fx, has_object_fx, keeps_undrawn};
-use super::{Affine, AppearanceItem, GeomContext, Node, NodeKind, Rect, Shape, SymbolBoxes, effects};
+use super::{Affine, AppearanceItem, GeomContext, Node, NodeId, NodeKind, Rect, Shape, SymbolBoxes, effects};
 
 /// Budget for evaluating symbol instances, inline graphics, placed documents and live objects in one measurement.
 /// Later placements use cached source brush bounds, per-stroke reach and cull bounds. For brushes
@@ -65,6 +67,278 @@ pub(super) fn path_brush_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect>
     bare.appearance.effects.clear();
     bare.appearance.items.iter_mut().for_each(|i| i.effects_mut().clear());
     measured(symbols, |m| m.strokes(n, &bare, &path))
+}
+
+/// The objects, anchors and bytes of type that [`each_brushed_stroke`] makes for a row of a scatter or
+/// art brush before it leaves out further copies of its art. The pieces along a path that no effect
+/// changes are made whole. The tiles of a pattern brush depend on the path, so none is left out.
+const COPIED_PIECES: usize = 200_000;
+
+/// Calls `f` with each stroke that `n` of `doc` paints with a brush that has art of its own, and the
+/// pieces of that art ([`vectorcraft_brush::node_pieces`]), made along the path that the renderer
+/// draws the stroke on ([`crate::Renderer`]): the outline of a path as the effects of `n` and of the
+/// stroke leave it, the type path and the outlines of the characters of type, the shapes of the
+/// members of a group or layer for its own strokes, and the shapes that the effects of an image give
+/// its strokes. The strokes of the members of `n` are not among them. A 3D effect draws no brush on
+/// its faces, only on the strokes beside a fill or stroke that has the effect.
+///
+/// `layout` is that of type `n` when the caller has it. The boolean passed to `f` says whether the
+/// stroke can draw elsewhere than its pieces are: effects can move it, or a scatter or art brush, whose
+/// every copy shows the same art, has more copies than the limit on them. A transparent piece gives its
+/// brush art in a group with zero opacity. Strokes without a width give none. `n` counts as visible, as
+/// the output draws the art of a symbol. `brushes` keeps the brushes of `doc` it looks up.
+pub fn each_brushed_stroke(
+    brushes: &vectorcraft_brush::BrushLookup,
+    doc: &Document,
+    n: &Node,
+    layout: Option<&TextLayout>,
+    f: &mut dyn FnMut(&vectorcraft_doc::StrokeLayer, bool, Vec<Node>),
+) {
+    let laid_out = match &n.kind {
+        NodeKind::Text(t) => layout.map(|layout| (&**t, layout)),
+        _ => None,
+    };
+    let mut strokes = BrushedStrokes { brushes, doc, laid_out, part: 0, left: vec![], f };
+    if n.visible {
+        strokes.node(n, false, false, None, true);
+    } else {
+        let mut shown = n.clone();
+        shown.visible = true;
+        strokes.node(&shown, false, false, None, true);
+    }
+}
+
+/// Whether the 3D effect of `n` of `doc`, such as a group, layer, symbol instance, blend, envelope or
+/// repeat, draws the art in it as solids, whose faces draw the outlines of its strokes without a brush.
+/// False, without building the solids, when no stroke in `n` can have a brush.
+pub fn solid_hides_brushes(doc: &Document, n: &Node) -> bool {
+    effects::exports_three_d(n)
+        && can_hold_brush(n)
+        && effects::three_d_bounds_art_in(Some(doc), n).is_some_and(|art| {
+            let mut brushed = false;
+            each_brushed_piece(&art, true, &mut |_, _| brushed = true);
+            !brushed
+        })
+}
+
+/// Whether `n` or an object in it has a brushed stroke, or shows a symbol, whose art can have one.
+fn can_hold_brush(n: &Node) -> bool {
+    let mut found = false;
+    n.walk(&mut |c| {
+        found = found
+            || match &c.kind {
+                NodeKind::SymbolInstance { .. } => true,
+                NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()) => true,
+                _ => vectorcraft_brush::reach(c) > 0.0,
+            };
+    });
+    found
+}
+
+/// Identifies rows that share a copy budget for the same brush.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BrushRow {
+    /// The own fill or stroke of a group or layer that the row is part of.
+    part: usize,
+    index: usize,
+    from_source: bool,
+    has_effects: bool,
+    paints: bool,
+}
+
+/// The copies of a brush's art that a row can still give.
+struct RowCopies {
+    brush: Arc<vectorcraft_brush::Brush>,
+    row: BrushRow,
+    /// What is left of [`COPIED_PIECES`].
+    left: usize,
+    /// Whether the art was given as drawing anywhere.
+    anywhere: bool,
+}
+
+/// The walk of [`each_brushed_stroke`].
+struct BrushedStrokes<'a> {
+    brushes: &'a vectorcraft_brush::BrushLookup,
+    doc: &'a Document,
+    /// The type whose layout the caller has, and that layout.
+    laid_out: Option<(&'a TextObject, &'a TextLayout)>,
+    /// [`BrushRow::part`] of the art walked.
+    part: usize,
+    left: Vec<RowCopies>,
+    f: &'a mut dyn FnMut(&vectorcraft_doc::StrokeLayer, bool, Vec<Node>),
+}
+
+impl BrushedStrokes<'_> {
+    /// The strokes of `n`. `changed`: effects can have moved `n`. `budgeted`: `n` can be one of many
+    /// copies. With `source`, `n` is art made of that object.
+    fn node(&mut self, n: &Node, changed: bool, budgeted: bool, source: Option<&Node>, paints: bool) {
+        let type_path = match &n.kind {
+            NodeKind::Text(t) => t.type_path_appearance(),
+            _ => None,
+        };
+        let brushed = self.draws_art(&n.appearance.items) || type_path.is_some_and(|a| self.draws_art(&a.items));
+        if !brushed && !effects::has_painted_effects(n) {
+            return;
+        }
+        let changed = changed || n.appearance.effects.iter().any(|e| e.visible);
+        let paints = paints && n.opacity > 0.0;
+        if self.three_d(n, changed, source, paints) {
+            return;
+        }
+        match n.kind {
+            NodeKind::Group { .. } | NodeKind::Layer { .. } => return self.container(n, changed, paints),
+            NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) | NodeKind::Image(_) => {}
+            _ => return,
+        }
+        // The image of a Rasterize effect is made of the art before the Transform effects that place it.
+        if let Some(group) = effects::placed_image_group(n) {
+            return each_brushed_piece(&group, paints, &mut |piece, paints| self.node(piece, changed, budgeted, source, paints));
+        }
+        if let Some((stage, _)) = rasterize_stage(self.doc, n) {
+            return self.node(&stage, changed, budgeted, source, paints);
+        }
+        if matches!(n.kind, NodeKind::Text(_) | NodeKind::Image(_)) {
+            return self.type_or_image(n, changed, budgeted, source, paints);
+        }
+        if effects::has_transform_art(n)
+            && let Some(art) = effects::reshape(Some(self.doc), n, None)
+        {
+            let original_path = (!changed).then(|| node_bezpath(n)).flatten();
+            return each_brushed_piece(&art, paints, &mut |piece, paints| {
+                let same_path = original_path.as_ref().is_some_and(|path| node_bezpath(piece).as_ref() == Some(path));
+                self.strokes(piece, !same_path, Some(source.unwrap_or(n)), true, paints, None);
+            });
+        }
+        self.strokes(n, changed, source, budgeted, paints, None);
+    }
+
+    /// Whether one of `items` paints with a brush that has art of its own.
+    fn draws_art(&self, items: &[AppearanceItem]) -> bool {
+        items
+            .iter()
+            .filter(|i| paints(i))
+            .any(|i| matches!(i, AppearanceItem::Stroke(s) if s.width > 0.0 && self.brushes.stroke(self.doc, s).is_some_and(|brush| brush.has_art())))
+    }
+
+    /// The strokes of `n` in the art of its 3D effect. False when it has none, or one that builds
+    /// nothing: the effect then draws nothing of its own.
+    fn three_d(&mut self, n: &Node, changed: bool, source: Option<&Node>, paints: bool) -> bool {
+        if !effects::has_revolve(n) && !effects::has_solid(n) {
+            return false;
+        }
+        let Some(art) = effects::three_d_bounds_art_in(Some(self.doc), n) else { return false };
+        let mut brushed = false;
+        each_brushed_piece(&art, true, &mut |_, _| brushed = true);
+        if brushed {
+            let (art, _) = effects::finish_solids(Some(self.doc), art);
+            let original_path = (!changed).then(|| node_bezpath(n)).flatten();
+            each_brushed_piece(&art, paints, &mut |piece, paints| {
+                let same_path = original_path.as_ref().is_some_and(|path| node_bezpath(piece).as_ref() == Some(path));
+                self.node(piece, !same_path, true, Some(source.unwrap_or(n)), paints);
+            });
+        }
+        true
+    }
+
+    /// The own strokes of group or layer `n`, on the shapes of its members.
+    fn container(&mut self, n: &Node, changed: bool, paints: bool) {
+        let Some(art) = effects::evaluate_container(Some(self.doc), n) else { return };
+        effects::each_own_paint_art(n, &art, &mut |row, art| {
+            self.part = row;
+            each_brushed_piece(art, paints, &mut |piece, paints| self.node(piece, changed, true, None, paints));
+        });
+    }
+
+    /// The strokes of type `n`, on its type path and on the outlines of its characters, or of image
+    /// `n`, on the shapes that its effects give them.
+    fn type_or_image(&mut self, n: &Node, changed: bool, budgeted: bool, source: Option<&Node>, paints: bool) {
+        if let Some(art) = effects::reshape(Some(self.doc), n, None) {
+            return each_brushed_piece(&art, paints, &mut |piece, paints| self.node(piece, true, true, Some(source.unwrap_or(n)), paints));
+        }
+        let NodeKind::Text(t) = &n.kind else { return };
+        if let Some(path) = n.type_path_shape() {
+            self.node(&path, changed, budgeted, None, paints);
+        }
+        if self.draws_art(&n.appearance.items) {
+            // The characters around inline graphics take the room that the symbols have now.
+            let t = &*self.doc.inline_resolved(t);
+            let geom = match self.laid_out {
+                Some((of, layout)) if std::ptr::eq(of, t) || of == t => crate::text_geom::laid_out_geom(t, layout),
+                _ => crate::text_geom::text_geom(t),
+            };
+            let mut outlines = geom.stroke(None).into_owned();
+            outlines.apply_affine(t.xf);
+            self.strokes(n, changed, source, budgeted, paints, Some(outlines));
+        }
+    }
+
+    /// The strokes of path or compound path `n`, or those of type `n` along the `outlines` of its
+    /// characters. With `source`, `n` is a piece made of that object.
+    fn strokes(&mut self, n: &Node, changed: bool, source: Option<&Node>, budgeted: bool, piece_paints: bool, outlines: Option<BezPath>) {
+        let changed = changed || n.appearance.effects.iter().any(|e| e.visible);
+        let ctx = GeomContext { doc: Some(self.doc), ..GeomContext::of(n) };
+        let is_type = outlines.is_some();
+        let mut path = outlines;
+        for (index, item) in n.appearance.items.iter().enumerate() {
+            let AppearanceItem::Stroke(stroke) = item else { continue };
+            if !paints(item) || stroke.width <= 0.0 {
+                continue;
+            }
+            let Some(brush) = self.brushes.stroke(self.doc, stroke).filter(|b| b.has_art()) else { continue };
+            let same_art = !matches!(brush.kind, BrushKind::Pattern(_));
+            let row = self.row(n, (index, item), source, piece_paints && stroke.opacity > 0.0);
+            let changed = changed || row.has_effects || source.is_some_and(|source| !source.appearance.items.contains(item));
+            let at = self.left.iter().position(|r| Arc::ptr_eq(&r.brush, &brush) && r.row == row).unwrap_or_else(|| {
+                self.left.push(RowCopies { brush, row, left: COPIED_PIECES, anywhere: false });
+                self.left.len() - 1
+            });
+            let copies = &mut self.left[at];
+            if budgeted && same_art && copies.left == 0 && copies.anywhere {
+                continue;
+            }
+            if path.is_none() {
+                path = node_bezpath(n).map(|path| effected_path(self.doc, n, &path));
+            }
+            let Some(path) = &path else { return };
+            // Effects that reshape a stroke of type make other art of the type.
+            let along = if is_type { Cow::Borrowed(path) } else { Cow::Owned(apply(&stroke.effects, path, &ctx.item(item))) };
+            // The pieces that can draw on one page and not on another are made whole, as they are drawn.
+            let whole = !same_art || !is_type && !changed && copies.left > 0;
+            let most = if whole { usize::MAX } else { copies.left.max(1) };
+            let mut room = most;
+            if let Some(pieces) = self.brushes.pieces_along(self.doc, &along, stroke, &mut room) {
+                copies.left = copies.left.saturating_sub(most - room);
+                let changed = changed || room == 0;
+                copies.anywhere |= changed && !pieces.is_empty();
+                (self.f)(stroke, changed, if piece_paints { pieces } else { vec![transparent(pieces)] });
+            }
+        }
+    }
+
+    /// The row of `item`, the fill or stroke at `index` of `n`, a piece made of `source`.
+    fn row(&self, n: &Node, (index, item): (usize, &AppearanceItem), source: Option<&Node>, paints: bool) -> BrushRow {
+        let split = source.filter(|source| n.appearance.items.len() != source.appearance.items.len());
+        let original = split.and_then(|source| {
+            let mut matches = source.appearance.items.iter().enumerate().filter(|(_, i)| *i == item);
+            let (index, _) = matches.next()?;
+            matches.next().is_none().then_some(index)
+        });
+        BrushRow {
+            part: self.part,
+            index: original.unwrap_or(index),
+            from_source: split.is_none() || original.is_some(),
+            has_effects: item.effects().iter().any(|e| e.visible),
+            paints,
+        }
+    }
+}
+
+/// `pieces` in a group with zero opacity.
+fn transparent(pieces: Vec<Node>) -> Node {
+    let mut group = Node::group(NodeId(0), pieces.into_iter().map(Arc::new).collect());
+    group.opacity = 0.0;
+    group.isolate = true;
+    group
 }
 
 /// [`brush_art_bounds`] of `n`, with its placements and live objects and the objects made for them taken

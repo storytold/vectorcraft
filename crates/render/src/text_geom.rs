@@ -279,6 +279,12 @@ pub(crate) fn text_geom_snapped(t: &TextObject, snap: Option<Affine>) -> TextGeo
         // A shared layout is copied first: the Type tool reads it unsnapped.
         Arc::make_mut(&mut layout).snap_to_pixels(xf);
     }
+    laid_out_geom(t, &layout)
+}
+
+/// Glyph geometry of `t` as `layout`, made of `t` with the global font database, places its glyphs.
+pub(crate) fn laid_out_geom(t: &TextObject, layout: &vectorcraft_text::TextLayout) -> TextGeom {
+    let db = vectorcraft_text::FontDb::global();
     let mut all = BezPath::new();
     let mut spans: Vec<(usize, Range<usize>)> = vec![];
     let mut stroke_candidates = Vec::new();
@@ -361,7 +367,7 @@ pub(crate) fn text_geom_snapped(t: &TextObject, snap: Option<Affine>) -> TextGeo
         push(&mut all, g.run, &g.outline);
     }
     // Underline and strikethrough bars, painted as their run's type is (#847).
-    for (run, bar) in vectorcraft_text::decorations(&layout, db, t) {
+    for (run, bar) in vectorcraft_text::decorations(layout, db, t) {
         push(&mut all, run, &bar);
     }
     TextGeom {
