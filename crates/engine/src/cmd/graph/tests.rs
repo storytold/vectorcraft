@@ -2872,7 +2872,7 @@ fn an_overprinting_series_saved_as_ai_overprints_after_a_data_change() {
 }
 
 /// The document of `s` saved as an `.ai` file of version `version` and opened from the art and records that other apps read,
-/// and its one graph.
+/// and its one graph, selected: an opened file has nothing selected, and the graph commands need a selection.
 fn through_ai(s: &mut Session, version: &str) -> (Session, NodeId) {
     use crate::cmd::fileio::{LoadOptions, load_with};
     let saved = s.execute("file.saveCopy", &json!({"format": "ai", "aiVersion": version})).unwrap();
@@ -2881,6 +2881,7 @@ fn through_ai(s: &mut Session, version: &str) -> (Session, NodeId) {
     let mut t = Session::new();
     t.add_document(read.doc, None);
     let [id] = graph_ids(&t)[..] else { panic!("version {version}: one graph: {saved}") };
+    t.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     (t, id)
 }
 
