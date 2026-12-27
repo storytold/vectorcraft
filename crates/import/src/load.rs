@@ -157,17 +157,18 @@ pub fn is_raster_image(bytes: &[u8]) -> bool {
 /// Photoshop layer when that layer reproduces its stored composite over white.
 /// A `.pcraft` document is read by [`super::pcraftread::image`].
 pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
-    read_raster(bytes, None)
+    read_raster(bytes, None, u64::MAX)
 }
 
 /// [`raster_image`] of `file`. A PNG, JPEG, GIF or WebP image that keeps its own bytes shares
 /// `file` instead of copying it.
 pub(super) fn raster_image_shared(file: &std::sync::Arc<Vec<u8>>) -> Result<RasterImage> {
-    read_raster(file, Some(file))
+    read_raster(file, Some(file), u64::MAX)
 }
 
-/// [`raster_image`] of `bytes`, which `shared` holds when the image may keep them without a copy.
-fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>) -> Result<RasterImage> {
+/// [`raster_image`] of `bytes`, which `shared` holds when the image may keep them without a copy,
+/// read within `most` bytes when [`raster_allowance`] is more.
+fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>, most: u64) -> Result<RasterImage> {
     if super::pcraftread::is_pcraft(bytes) {
         return super::pcraftread::image(bytes);
     }
@@ -186,7 +187,7 @@ fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>) -> Result
             }),
         };
     }
-    let allowance = raster_allowance(bytes);
+    let allowance = raster_allowance(bytes).min(most);
     if jxlread::is_jxl(bytes) {
         let (img, icc, orientation) = jxlread::decode(bytes, allowance).map_err(err)?;
         return as_png(img, icc, jxlread::oriented_resolution(ppi, orientation));
@@ -368,7 +369,7 @@ pub fn texture_image(bytes: &[u8]) -> Result<String> {
     if let Some(note) = too_large_note_within(bytes, MAX_RASTER_ALLOC) {
         return Err(err(note));
     }
-    let RasterImage { blob, width, height, .. } = raster_image(bytes)?;
+    let RasterImage { blob, width, height, .. } = read_raster(bytes, None, MAX_RASTER_ALLOC)?;
     // The allowance counts the pixels as RGBA: a gray image takes four times its file's samples (#1717).
     if u64::from(width) * u64::from(height) * 4 > MAX_RASTER_ALLOC {
         return Err(err(too_large_to_draw(width, height, 4, MAX_RASTER_ALLOC)));

@@ -266,10 +266,11 @@ pub(crate) const MAX_EMBED_PIXELS: u64 = 1 << 27;
 /// decoded pixels, their conversions, the resampler's output and scratch and the samples written
 /// are all held within it at once.
 fn max_recode_bytes(bytes: &[u8]) -> u64 {
-    let max = vectorcraft_doc::raster_allowance(bytes);
     #[cfg(test)]
-    let max = max.min(TEST_RECODE_BYTES.get());
-    max
+    let most = TEST_RECODE_BYTES.get();
+    #[cfg(not(test))]
+    let most = u64::MAX;
+    vectorcraft_doc::raster_allowance(bytes).min(most)
 }
 
 #[cfg(test)]
