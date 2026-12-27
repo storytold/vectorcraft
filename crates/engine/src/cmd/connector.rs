@@ -805,6 +805,7 @@ mod tests {
         for (x, y) in [(100.0, 600.0), (100.0, 0.0), (400.0, 600.0), (-200.0, 300.0), (130.0, 420.0)] {
             session.execute("object.move", &json!({"ids": [right], "dx": x - 400.0, "dy": y - 300.0})).unwrap();
             let points = corners(&session, &id);
+            assert!(points.len() >= 2, "a route has a leg at {x},{y}: {points:?}");
             assert!(points.windows(2).all(|leg| leg[0].x == leg[1].x || leg[0].y == leg[1].y), "right-angle legs at {x},{y}: {points:?}");
             assert!(!crosses(&points, 100.0, 300.0) && !crosses(&points, x, y), "outside both boxes at {x},{y}: {points:?}");
             let (first, last) = (points[0], points[points.len() - 1]);
