@@ -3,6 +3,7 @@ use crate::design::Letters;
 use crate::gradients::{positioned, stop_rgb};
 use craft_geom::{Affine, BezPath};
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::fmt::Write as _;
 use vectorcraft_color::{GradientKind, GradientPaint, GradientSpread};
 
@@ -23,17 +24,24 @@ pub(crate) fn add_table(font: &mut write_fonts::FontBuilder<'_>, letters: &Lette
     let mut outlines = BTreeMap::new();
     let mut documents = BTreeMap::new();
     let mut size = 0;
+    let limit = vectorcraft_svg::MAX_SVG_GLYPH_BYTES as usize;
     for (base, layers) in &letters.plan.layers {
         let glyph = ids[base];
         let mut art = Vec::with_capacity(layers.len());
+        let mut outline_bytes = 0;
         for (index, &(ch, color)) in layers.iter().enumerate() {
-            if let std::collections::btree_map::Entry::Vacant(entry) = outlines.entry(ch) {
-                entry.insert(outline(letters, ch, cff)?.to_svg());
+            let layer_outline = match outlines.entry(ch) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(outline(letters, ch, cff)?.to_svg()),
+            };
+            outline_bytes += layer_outline.len();
+            if outline_bytes > limit {
+                return Err(glyph_too_large(*base));
             }
             let gradient = letters.plan.gradient_layers.get(&(*base, index)).map(|paint| positioned(letters, ch, paint.clone()));
             art.push(Layer { ch, color, gradient });
         }
-        let document = document(*base, glyph, &art, &outlines, vectorcraft_svg::MAX_SVG_GLYPH_BYTES as usize)?;
+        let document = document(*base, glyph, &art, &outlines, limit)?;
         // Stop at the limit, before the documents of the other glyphs are in memory too.
         size += document.len();
         check_size(size, MAX_TABLE_BYTES)?;
@@ -67,10 +75,13 @@ fn outline(letters: &Letters, ch: char, cff: bool) -> Result<BezPath, String> {
     path.map_err(|error| if error.contains('\n') { error } else { format!("{error}\n{ch}") })
 }
 
+fn glyph_too_large(base: char) -> String {
+    format!("An SVG color glyph takes more than 1 MiB. Use fewer color layers or simpler outlines.\n{base}")
+}
+
 /// The document of `glyph`, which `base` maps to, in at most `limit` bytes: its layers, bottom first, with their
 /// `outlines`. Its units are font units.
 fn document(base: char, glyph: u16, layers: &[Layer], outlines: &BTreeMap<char, String>, limit: usize) -> Result<String, String> {
-    let too_large = || format!("An SVG color glyph takes more than 1 MiB. Use fewer color layers or simpler outlines.\n{base}");
     let mut definitions = String::new();
     let mut art = String::new();
     for (index, layer) in layers.iter().enumerate() {
@@ -85,7 +96,7 @@ fn document(base: char, glyph: u16, layers: &[Layer], outlines: &BTreeMap<char, 
         let outline = &outlines[&layer.ch];
         // Many layers can share one long outline, so the size is checked before each copy of it.
         if definitions.len() + art.len() + outline.len() > limit {
-            return Err(too_large());
+            return Err(glyph_too_large(base));
         }
         let _ = write!(art, r#"<path fill="{fill}" d="{outline}"/>"#);
     }
@@ -96,7 +107,7 @@ fn document(base: char, glyph: u16, layers: &[Layer], outlines: &BTreeMap<char, 
     let document = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" version="1.1">{definitions}<g id="glyph{glyph}"><g transform="scale(1 -1)">{art}</g></g></svg>"#
     );
-    if document.len() > limit { Err(too_large()) } else { Ok(document) }
+    if document.len() > limit { Err(glyph_too_large(base)) } else { Ok(document) }
 }
 
 /// The definition of the placed gradient `paint`, in the space of the outlines.
