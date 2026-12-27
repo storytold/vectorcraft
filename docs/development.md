@@ -702,6 +702,17 @@ Two rules read the code that ships instead of the tests.
 
 When the angle is never a quarter turn, or when nothing is lost at the limit, write `// test-lint: allow <rule> <reason>` on the line above.
 
+### Time for a plug-in's events
+
+An event of a plug-in tool and an event handler (`vc_event`) end after 200 ms, which can pass on a machine that also compiles or runs other tests. The feature `test-steady` of `vectorcraft-plugins` gives them at least a minute in test builds, except where a test sets a time of 0. The lint also fails on a hit of `plugin-time`, which reports a file whose tests make a plug-in tool or an event handler, in a crate that depends on a `vectorcraft-` crate and leaves the feature off. Turn it on in the crate's `Cargo.toml`:
+
+```toml
+[dev-dependencies]
+vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
+```
+
+The rule looks for a manifest with `"kind": "tool"`, for `vc_event` in a string, and for calls of `tool`, `tool_keeping_input` and `reacting` of `vectorcraft_plugins::wat`. It names the first of these places in a file. A change to any of them, or to the test around it, counts. A parent module edit counts if the file had no hit at the base. A change to `Cargo.toml` that takes the feature away counts for every hit in the crate. A table for one target, such as `[target.'cfg(unix)'.dev-dependencies]`, does not count. Put the entry in `[dev-dependencies]`. The rule does not count the feature when only another crate turns it on, because the crate's tests can also be built without that crate, and it does not report the other kinds of plug-ins. It reads a file for the crate whose folder holds it, also when another crate includes it. When the time of the app is under test, write `// test-lint: allow plugin-time <reason>` above each such place, or above the first line of the string that holds it.
+
 ### Searches repeated in a loop
 
 Two rules read the code that ships instead of the tests. They report loops whose time grows with the square of what a file holds: a file with twice as many names or characters takes four times as long to open.
