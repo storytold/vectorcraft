@@ -1783,6 +1783,9 @@ fn load_through(
                         read.1.push(warning);
                     }
                 }
+                let copy = || editing_copy(o, &fallback).and_then(std::result::Result::ok);
+                vectorcraft_eps::put_back_on_layers(copy, &mut read.0, &mut read.1, imported.user_unit, fallback.legacy_names);
+                vectorcraft_doc::cancel::check()?;
                 text_as = fallback_text;
             }
             // The type read from the editing copy names its own fonts, which can differ from those the

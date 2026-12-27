@@ -262,7 +262,7 @@ impl ReadText {
     /// `page_widths` the file's page gives its fonts ([`Texts::with_page_widths`]). They are given
     /// when it is first read, before any of its fonts is found: each is found once, with the widths
     /// it has then. Every check and build of one open passes the same widths.
-    fn texts(&mut self, data: &[u8], page_widths: &vectorcraft_pdf::PageWidths) -> Option<&Texts> {
+    pub(super) fn texts(&mut self, data: &[u8], page_widths: &vectorcraft_pdf::PageWidths) -> Option<&Texts> {
         self.forget_in_tests();
         self.texts.get_or_insert_with(|| Texts::read(data).map(|t| t.with_page_widths(page_widths))).as_ref()
     }
@@ -1859,7 +1859,7 @@ pub(super) fn page_for(bounds: Rect, pages: &[Rect]) -> usize {
 
 /// Does the page leave out `node`: hidden, at 0% opacity, a layer it doesn't draw ([`on_page`]), or
 /// a guide? `non_printing` as in [`Frame`] for a layer ([`non_printing_in`]).
-fn undrawn(node: &Node, non_printing: bool) -> bool {
+pub(super) fn undrawn(node: &Node, non_printing: bool) -> bool {
     !node.visible || node.opacity <= 0.0 || !on_page(node, non_printing) || matches!(node.kind, NodeKind::Path { guide: true, .. })
 }
 
