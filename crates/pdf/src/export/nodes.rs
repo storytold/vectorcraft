@@ -1352,7 +1352,14 @@ impl Exporter<'_> {
                 let whole = measured.bounds?;
                 let (clip, clipped) = vectorcraft_doc::split_clipping_path(children)?;
                 let paint = clip.clip_paint();
-                let painted = paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some();
+                let shows = |part: &Node| {
+                    self.draws_something(part)
+                        && match &part.kind {
+                            NodeKind::Text(t) => self.painted_type_box(part, t, Some(whole)).is_some(),
+                            _ => true,
+                        }
+                };
+                let painted = [&paint.background, &paint.fill, &paint.stroke].into_iter().flatten().any(shows);
                 if painted || !whole.is_finite() || n.appearance.items.iter().any(|i| self.item_shows(i)) {
                     Some(whole)
                 } else {

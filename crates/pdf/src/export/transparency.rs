@@ -57,8 +57,9 @@ impl Exporter<'_> {
         painted
     }
 
-    /// [`Self::type_box`], measured.
-    fn painted_type_box(&self, n: &Node, t: &TextObject, measured: Option<Rect>) -> Option<Rect> {
+    /// [`Self::type_box`], measured. Type that is not an object of the document, such as a part of a
+    /// clipping path, uses this: its address can be given to another object later.
+    pub(super) fn painted_type_box(&self, n: &Node, t: &TextObject, measured: Option<Rect>) -> Option<Rect> {
         let has_effects = |a: &vectorcraft_doc::Appearance| !a.effects.is_empty() || a.items.iter().any(|i| !i.effects().is_empty());
         let path = n.type_path_shape();
         if has_effects(&n.appearance) || path.as_ref().is_some_and(|p| has_effects(&p.appearance)) || n.extras().perspective.is_some() {

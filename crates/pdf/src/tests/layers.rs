@@ -613,6 +613,56 @@ fn a_layers_form_bounds_what_the_layer_shows_on_the_page() {
             "10 60 40 90",
         ),
         (
+            "a pattern whose clipping path is not the first of its group",
+            |d| {
+                let line = outline(d, Rect::new(0.0, 0.0, 10.0, 0.0), 0.0);
+                let mut clip = outline(d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+                clip.set_clipping_path(true);
+                let bare = Appearance::basic(Paint::None, Paint::None, 0.0);
+                let [line, clip] = [line, clip].map(|n| Node { appearance: bare.clone().into(), ..n });
+                let mut square = outline(d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+                square.appearance = Appearance::basic(Paint::solid(RED), Paint::None, 0.0).into();
+                let mut tile = Node::group(d.alloc_id(), vec![line.into(), clip.into(), square.into()]);
+                tile.set_clips(true);
+                d.patterns.push(vectorcraft_doc::PatternDef {
+                    tile: Rect::new(0.0, 0.0, 10.0, 10.0),
+                    ..vectorcraft_doc::PatternDef::new("Tile", vec![tile.into()])
+                });
+                let mut n = outline(d, Rect::new(50.0, 40.0, 90.0, 60.0), 0.0);
+                let paint = Paint::Pattern { pattern: "Tile".into(), xf: craft_geom::Affine::IDENTITY };
+                n.appearance = Appearance::basic(paint, Paint::None, 0.0).into();
+                vec![n]
+            },
+            "50 40 90 60",
+        ),
+        (
+            "a clip whose paint is clear",
+            |d| {
+                let mut clip = outline(d, Rect::new(5.0, 5.0, 150.0, 95.0), 4.0);
+                clip.appearance = Appearance::basic(Paint::solid(GREEN), Paint::solid(GREEN), 4.0).into();
+                clip.appearance.fill_mut().unwrap().opacity = 0.0;
+                clip.appearance.stroke_mut().unwrap().opacity = 0.0;
+                let mut group = Node::group(d.alloc_id(), vec![clip.into(), rect(d, 10.0, RED).into()]);
+                group.set_clips(true);
+                vec![group]
+            },
+            "10 60 40 90",
+        ),
+        (
+            "clipping type whose paint is clear",
+            |d| {
+                // Its characters cover the page from left to right.
+                let t = TextObject::point(Point::new(-20.0, 80.0), "HHHH", CharStyle { size: 110.0, fill: Paint::None, ..Default::default() });
+                let mut clip = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+                clip.appearance = Appearance::basic(Paint::solid(GREEN), Paint::None, 0.0).into();
+                clip.appearance.fill_mut().unwrap().opacity = 0.0;
+                let mut group = Node::group(d.alloc_id(), vec![clip.into(), rect(d, 10.0, RED).into()]);
+                group.set_clips(true);
+                vec![group]
+            },
+            "10 60 40 90",
+        ),
+        (
             "a clip",
             |d| {
                 let (clip, art) = (rect(d, 10.0, RED), outline(d, Rect::new(0.0, 0.0, 150.0, 80.0), 40.0));
