@@ -104,7 +104,9 @@ pub(super) fn node_outline_with_baselines(n: &Node, symbols: &SymbolBoxes, hides
         let p = t.xf * p;
         projection.map_or(Some(p), |h| h.apply(p))
     };
-    let room = OVERLAY_MAX_ANCHORS.saturating_sub(overlay_points(n)) / 2;
+    // A closed outline draws the line back to its first point too, which its anchors do not count.
+    let points = bp.elements().iter().filter(|el| !matches!(el, craft_geom::kurbo::PathEl::ClosePath)).count();
+    let room = OVERLAY_MAX_ANCHORS.saturating_sub(points.max(overlay_points(n))) / 2;
     for (a, b) in t.baselines().filter_map(|(a, b)| drawn(a).zip(drawn(b))).take(room) {
         bp.move_to(a);
         bp.line_to(b);
