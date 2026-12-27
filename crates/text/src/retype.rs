@@ -647,6 +647,11 @@ impl RetypeIndex {
         (found, complete)
     }
 
+    /// Whether the index has no comparison budget left for near matches.
+    pub fn near_work_is_spent(&self) -> bool {
+        self.near_work.load(Ordering::Acquire) == 0
+    }
+
     /// [`Self::near_matches`] among the glyphs of the indexed face with id `face` alone: the glyphs
     /// of the 256 of its outlines closest to `shape` in proportion, which the glyphs of the other faces cannot
     /// crowd out. Empty when the index does not hold that face.
@@ -740,7 +745,11 @@ impl RetypeIndex {
             };
             out.push((e.face, m));
         }
-        self.near_work.fetch_add(work, Ordering::AcqRel);
+        // When the comparisons left were too few to rank every glyph, none go back: the index reads
+        // as spent.
+        if ranked {
+            self.near_work.fetch_add(work, Ordering::AcqRel);
+        }
         let upright = |m: &GlyphMatch| wrapped(m.angle).abs() >= 1e-3;
         out.sort_by(|a, b| {
             upright(&a.1).cmp(&upright(&b.1)).then(a.1.residual.total_cmp(&b.1.residual)).then(a.0.cmp(&b.0)).then(a.1.ch.cmp(&b.1.ch))
@@ -759,7 +768,7 @@ impl RetypeIndex {
     /// most [`MAX_HASH_CLASHES`] of them) one per element of its outline; once it is spent, the
     /// glyphs not yet ranked are left out. Each glyph comes with its distance and the number of
     /// its outline in the list, the same for every glyph drawn alike. With `only`, the glyphs of
-    /// that face (an index into `faces`) alone.
+    /// that face (an index into `faces`) alone. Also returns whether `work` was enough to rank them all.
     fn ranked_near(&self, s: &Signature, only: Option<usize>, work: &mut u64) -> (Vec<(f64, usize, &Entry)>, bool) {
         let Some(list) = self.buckets.get(&s.contours) else { return (vec![], true) };
         let lo = s.invariant * (1.0 - NEAR_INVARIANT_SLACK);
@@ -2807,6 +2816,14 @@ mod tests {
     }
 
     #[test]
+    fn near_work_is_spent_only_at_zero() {
+        let index = RetypeIndex { near_work: AtomicU64::new(1), ..RetypeIndex::default() };
+        assert!(!index.near_work_is_spent());
+        index.near_work.store(0, Ordering::Release);
+        assert!(index.near_work_is_spent());
+    }
+
+    #[test]
     fn near_matching_with_no_work_left_returns_nothing() {
         let db = FontDb::global();
         let face = db.face("Source Sans 3", "Regular").unwrap();
@@ -2819,6 +2836,10 @@ mod tests {
         index.near_work.store(0, Ordering::Release);
         assert!(index.near_matches(&shape, 0.02).is_empty());
         assert_eq!(index.near_work.load(Ordering::Acquire), 0);
+        // Ranking a glyph of two contours takes three comparisons: two rank none, which spends the index.
+        index.near_work.store(2, Ordering::Release);
+        assert!(index.near_matches(&shape, 0.02).is_empty());
+        assert!(index.near_work_is_spent());
     }
 
     #[test]

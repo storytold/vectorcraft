@@ -51,6 +51,24 @@ fn firsts(r: &Value) -> Vec<(String, u64, u64)> {
 }
 
 #[test]
+fn united_letters_count_one_each_in_the_font_list_and_the_scan() {
+    let mut s = session();
+    let ink = super::super::touching::tests::touching("do", 36.0);
+    // A new path has a stroke, which leaves the letters it is compared by as they are.
+    let id = s.execute("path.create", &json!({"d": ink.to_svg()})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let r = s.execute("type.retypeFonts", &json!({"installed": false})).unwrap();
+    assert_eq!((&r["shapes"], &r["truncated"]), (&json!(2), &json!(false)), "d and o: {r}");
+    assert!(r["fonts"].as_array().unwrap().contains(&json!({"family": "Source Sans 3", "style": "Regular", "matched": 2})), "{r}");
+    let r = scan(&mut s, &[id], json!({"installed": false}));
+    assert_eq!(r["groups"].as_array().unwrap().len(), 1, "one word: {r}");
+    assert_eq!((&r["groups"][0]["shapes"], &r["groups"][0]["members"]), (&json!(2), &json!([0])), "{r}");
+    assert_eq!(firsts(&r), vec![("Source Sans 3".to_string(), 2, 2)], "{r}");
+    assert!(s.doc().unwrap().doc == before, "nothing changes");
+}
+
+#[test]
 fn words_in_two_fonts_are_two_groups_the_largest_first() {
     let mut s = session();
     let small = outlined(&mut s, 40.0, 200.0, "Wxy", SERIF);
