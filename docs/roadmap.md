@@ -253,7 +253,7 @@ provide current status. The recorded counts may change as work lands.
 | — | Hardening at scale (big-file corpus, fuzzing, cross-platform + browser QA) | 🟡 PngSuite integrity and bounded fetching verified (#1729); real-world corpus/manual QA remain | 50–80 |
 | M14 follow-up | Color Picker layout (#2008) | ✅ Compact controls, centered header, stacked actions, aligned fields and screen sampling; narrow windows scroll vertically | Included above |
 | M14 follow-up | Gujarati interface (#6613) | 🟡 Zero/one singular plurals and desktop font fallback; 4,673 contributor-reviewed rows, including 387 approved additions with 11 wording corrections; status/error messages translated (machine-assisted, review pending); the web fetches Noto Sans Gujarati on demand | Included above |
-| | **Total to full parity** (one agent; from [target-app-parity.md](target-app-parity.md)) | | **~280–500** |
+| | **Total to full parity** (one agent, without Turntable views; from [target-app-parity.md](target-app-parity.md)) | | **~250–440** |
 
 Milestone estimates predate the 2026-10-10 re-measure for M1–M14; the area table in
 [target-app-parity.md](target-app-parity.md) is authoritative when they disagree.

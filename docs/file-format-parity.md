@@ -68,7 +68,7 @@ Ordinary File > Save offers Save As when its own location refuses writes with a 
 | Formats opened or placed | ~30 | 39 | partial FreeHand import |
 | Formats saved (Save As) | 6 (AI, AIT, PDF, EPS, SVG, SVGZ) | 6 + native | `.ai` written PDF-compatible (with an editing copy of the art: layers, groups, paths, colors, gradients, patterns, images, type, symbols, artboards, transparency, opacity masks, clipping, text wrap options) or as legacy version 7 (layers and groups, one artboard per file); the editing copy can have the form of version 14, 15 or 16 |
 | Formats exported | ~16 | 21 | extra: GIF/PNG-8 palette export, DXF up to 2018, layered PSD |
-| **Overall (weighted by use)** | | **~87%** | scored 2026-12-23, 10–19 h left; `.ai` and PDF dominate the weighting |
+| **Overall (weighted by use)** | | **~90%** | scored 2026-12-27, 10–19 h left; `.ai` and PDF dominate the weighting |
 
 EPS editing-data follow-up (2026-10-16): both mesh-corner layouts (with and without opacity)
 read in RGB, CMYK and gray. Vector opacity-mask art and its Clip, Invert, Disabled and Linked
