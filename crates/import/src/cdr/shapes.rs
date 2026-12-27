@@ -1,15 +1,17 @@
-//! A drawing's objects as VectorCraft art: paths, live rectangles and ellipses, groups, solid
-//! fills and strokes, and the spot colors they and the text use as swatches. Fills of tiles are
-//! made in [`super::tiles`].
+//! A drawing's objects as VectorCraft art: paths, live rectangles and ellipses, groups, solid and
+//! gradient fills, strokes, and the spot colors they and the text use as swatches. Fills of tiles
+//! are made in [`super::tiles`].
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_cdr::Warning;
 use craft_cdr::model::{self as cd, Geometry};
-use kurbo::{Affine, BezPath, Point, Rect};
+use kurbo::{Affine, BezPath, Point, Rect, Shape as _};
 use vectorcraft_color::swatch::REGISTRATION;
-use vectorcraft_color::{BlendMode, Color, Paint, Swatch};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
+
+use super::fountain;
 use vectorcraft_doc::appearance::{Appearance, AppearanceItem, Dash, FillLayer, LineCap, LineJoin, StrokeLayer};
 use vectorcraft_doc::geom::{FillRule, PathData};
 use vectorcraft_doc::swatches::FreeSwatchNames;
@@ -20,6 +22,8 @@ const MAX_DEPTH: usize = 256;
 /// The width, in points, of a stroke made from an outline of width 0: the width PDF import gives a
 /// line width of 0 (`crates/pdf/src/import/state.rs`).
 const HAIRLINE: f64 = 0.25;
+/// Stops of editable gradients placed during a CDR import, master copies included.
+const MAX_FOUNTAIN_STOPS: usize = 262_144;
 
 #[cfg(test)]
 thread_local! {
@@ -90,6 +94,10 @@ pub(super) struct Builder {
     pub(super) text_strokes_approximated: bool,
     /// Text with a damaged frame or size was kept as point type or at the default size.
     pub(super) text_repaired: bool,
+    /// An editable fountain was kept without applying an unverified placement field.
+    pub(super) fountain_approximated: bool,
+    /// Placed copies of a shared CDR paint each take their own editable stops.
+    fountain_stops_left: usize,
 }
 
 impl Builder {
@@ -122,6 +130,8 @@ impl Builder {
             frames_emptied: false,
             text_strokes_approximated: false,
             text_repaired: false,
+            fountain_approximated: false,
+            fountain_stops_left: MAX_FOUNTAIN_STOPS,
         }
     }
 
@@ -130,9 +140,10 @@ impl Builder {
     pub(super) fn learn_spots(&mut self, d: &cd::Drawing) {
         let layers = d.pages.iter().flat_map(|p| &p.layers).chain(&d.master);
         let mut stack: Vec<&cd::Object> = layers.flat_map(|l| &l.objects).collect();
+        let mut fountains = HashSet::new();
         while let Some(o) = stack.pop() {
             match o {
-                cd::Object::Shape(s) => self.learn_shape_spots(s),
+                cd::Object::Shape(s) => self.learn_shape_spots(s, &mut fountains),
                 // A bitmap's colors become its pixels, so they add no swatch.
                 cd::Object::Image(_) => {}
                 cd::Object::Text(t) => {
@@ -144,18 +155,24 @@ impl Builder {
                 }
                 cd::Object::Group { objects: kids, .. } => stack.extend(kids),
                 cd::Object::Clip { container, objects } => {
-                    self.learn_shape_spots(container);
+                    self.learn_shape_spots(container, &mut fountains);
                     stack.extend(objects);
                 }
             }
         }
     }
 
-    /// Notes the spot colors of the fill, the outline and the two-color pattern of `s`.
-    fn learn_shape_spots(&mut self, s: &cd::Shape) {
+    /// Notes the spot colors of the fill, the outline, the two-color pattern, and the stops of
+    /// the fountain fill once, of `s`.
+    fn learn_shape_spots(&mut self, s: &cd::Shape, seen: &mut HashSet<*const cd::FountainFill>) {
         let pattern = s.tiles.iter().filter_map(|t| t.mono.as_ref()).flat_map(|m| m.foreground.iter().chain(&m.background));
         for c in s.fill.iter().chain(s.outline.iter().map(|o| &o.color)).chain(pattern) {
             self.learn_spot(c);
+        }
+        if let Some(fill) = s.fountain.as_ref().filter(|fill| seen.insert(Arc::as_ptr(fill))) {
+            for stop in &fill.stops {
+                self.learn_spot(&stop.color);
+            }
         }
     }
 
@@ -216,7 +233,7 @@ impl Builder {
                     // two in a group of their own.
                     let behind = container.outline.as_ref().is_some_and(|o| o.behind_fill);
                     let (outline, clip) = if behind {
-                        let outline = self.shape(&cd::Shape { fill: None, tiles: None, ..(**container).clone() }, to_doc, false);
+                        let outline = self.shape(&cd::Shape { fill: None, fountain: None, tiles: None, ..(**container).clone() }, to_doc, false);
                         (outline, self.shape(&cd::Shape { outline: None, ..(**container).clone() }, to_doc, true))
                     } else {
                         (None, self.shape(container, to_doc, true))
@@ -259,13 +276,20 @@ impl Builder {
     /// Shape `s` placed by `to_doc`; as a clipping path when `clipping`.
     fn shape(&mut self, s: &cd::Shape, to_doc: Affine, clipping: bool) -> Option<Arc<Node>> {
         let m = to_doc * affine(&s.matrix);
-        let (path, live) = match &s.geometry {
-            Geometry::Path(p) => (PathData::from_bezpath(&(m * bez(p))), None),
-            Geometry::Rect { w, h, radii } => live_rect(*w, *h, *radii, m)?,
+        let (path, live, fill_bounds) = match &s.geometry {
+            Geometry::Path(p) => {
+                let bez = bez(p);
+                let bounds = s.fountain.as_ref().map(|_| bez.bounding_box());
+                (PathData::from_bezpath(&(m * bez)), None, bounds)
+            }
+            Geometry::Rect { w, h, radii } => {
+                let (path, live) = live_rect(*w, *h, *radii, m)?;
+                (path, live, Some(Rect::from_points(Point::ZERO, (*w, *h))))
+            }
             Geometry::Ellipse { w, h } => {
                 let (x0, y0) = (w.min(0.0), h.min(0.0));
                 let live = LiveShape::Ellipse { w: w.abs(), h: h.abs(), pie: (0.0, 360.0), xf: m * Affine::translate((x0, y0)), anchors: 4 };
-                (live.to_path(), Some(live))
+                (live.to_path(), Some(live), Some(Rect::from_points(Point::ZERO, (*w, *h))))
             }
         };
         if path.is_empty() || !in_range(&path) {
@@ -278,8 +302,13 @@ impl Builder {
         if let Some(o) = s.outline.as_ref().filter(|o| o.behind_fill) {
             items.push(AppearanceItem::Stroke(self.stroke(o, &s.matrix)));
         }
-        if let Some(c) = &s.fill {
-            items.push(AppearanceItem::Fill(FillLayer::new(self.paint(c))));
+        let fill = if let Some(f) = &s.fountain {
+            fill_bounds.and_then(|bounds| self.fountain_paint(f, s.fountain_ends, bounds, m))
+        } else {
+            s.fill.as_ref().map(|color| self.paint(color))
+        };
+        if let Some(paint) = fill {
+            items.push(AppearanceItem::Fill(FillLayer::new(paint)));
         }
         // A shape filled with tiles has no uniform fill.
         if let Some(t) = &s.tiles {
@@ -300,11 +329,140 @@ impl Builder {
         // Without the winding flag, a curve of several subpaths is filled with holes where they
         // overlap: VectorCraft's own choice of rule for it.
         let rule = if s.nonzero { FillRule::NonZero } else { FillRule::EvenOdd };
+        // A graded object transparency becomes an editable opacity mask covering the object's
+        // painted area. A clipping container's own loda fades only its own fill and outline, so do
+        // not attach a mask to the clip path or to the objects it clips (R93).
+        let mask_path = if s.opacity_mask.is_some() && !clipping {
+            let bounds = path.control_bounds();
+            let stroke = s
+                .outline
+                .as_ref()
+                .map(|o| {
+                    if o.scale_with {
+                        let [a, b, c, d, _, _] = s.matrix.0;
+                        o.width * (a * d - b * c).abs().sqrt()
+                    } else {
+                        o.width
+                    }
+                })
+                .unwrap_or(0.0);
+            let margin = if stroke.is_finite() { stroke.abs() * 64.0 + 1.0 } else { 1.0 };
+            bounds
+                .map(|b| b.inflate(margin, margin))
+                .filter(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD))
+                .map(|b| PathData::from_bezpath(&b.to_path(0.1)))
+        } else {
+            None
+        };
+        let mask = if s.opacity_mask.is_some() {
+            if clipping {
+                self.note(Warning::Lenses);
+                None
+            } else {
+                let art = mask_path.as_ref().and_then(|mask_path| s.opacity_mask.as_ref().and_then(|mask| self.opacity_mask_art(mask, mask_path, m)));
+                if art.is_none() {
+                    self.note(Warning::Lenses);
+                }
+                art
+            }
+        } else {
+            None
+        };
         let mut n = Node::new(self.doc.alloc_id(), NodeKind::Path { path, rule, live: live.map(Box::new), clipping, guide: false });
         n.appearance = Appearance { items, ..Appearance::default() }.into();
+        if let Some(art) = mask {
+            n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+        }
         n.opacity = if s.opacity.is_finite() { s.opacity.clamp(0.0, 1.0) } else { 1.0 };
         n.blend = blend(s.blend);
         Some(Arc::new(n))
+    }
+
+    /// A version 13–15 graded transparency as editable mask art (R93, R94): a grayscale mask in the
+    /// object's own space, placed by the same page map as the shape. The native opacity mask
+    /// reads luminance, so gray ink 0 (white) is opaque and gray ink 1 (black) is transparent.
+    fn opacity_mask_art(&mut self, mask: &cd::OpacityMask, mask_path: &PathData, m: Affine) -> Option<Node> {
+        let fill = &mask.fill;
+        let Some(left) = self.fountain_stops_left.checked_sub(fill.stops.len()) else {
+            self.note(Warning::TooDeep);
+            return None;
+        };
+        self.fountain_stops_left = left;
+        let raw_midpoint = f32::from(fill.midpoint) / 100.0;
+        let midpoint = raw_midpoint.clamp(0.01, 0.99);
+        self.fountain_approximated |= midpoint != raw_midpoint || (midpoint != 0.5 && fill.stops.len() != 2);
+        let mut stops = Vec::with_capacity(fill.stops.len());
+        for stop in &fill.stops {
+            let cd::Color::Gray(ink) = stop.color else { return None };
+            if !ink.is_finite() {
+                return None;
+            }
+            let luma = 1.0 - ink.clamp(0.0, 1.0);
+            stops.push(GradientStop::new(stop.offset as f32, Color::rgb(luma, luma, luma)));
+        }
+        if stops.len() == 2 {
+            stops[0].midpoint = midpoint;
+        }
+        let start = m * Point::new(mask.ends[0].x, mask.ends[0].y);
+        let end = m * Point::new(mask.ends[1].x, mask.ends[1].y);
+        if !start.is_finite() || !end.is_finite() || (end - start).hypot() <= 1e-9 || (end - start).hypot() > crate::MAX_COORD * 4.0 {
+            return None;
+        }
+        let geom = GradientGeom { start, end, aspect: 1.0, focal: None };
+        let mut paint = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+        paint.geom = Some(geom);
+        paint.angle = geom.angle_deg();
+        let mut art = Node::new(
+            self.doc.alloc_id(),
+            NodeKind::Path { path: mask_path.clone(), rule: FillRule::EvenOdd, live: None, clipping: false, guide: false },
+        );
+        art.appearance =
+            Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(Paint::Gradient(Box::new(paint))))], ..Appearance::default() }.into();
+        Some(art)
+    }
+
+    fn fountain_paint(&mut self, fill: &cd::FountainFill, ends: Option<[cd::Pt; 2]>, bounds: Rect, to_doc: Affine) -> Option<Paint> {
+        let Some((kind, geom, explicit)) = fountain::geometry(fill, ends, bounds, to_doc) else {
+            self.note(Warning::UnsupportedFills);
+            return None;
+        };
+        let Some(left) = self.fountain_stops_left.checked_sub(fill.stops.len()) else {
+            self.note(Warning::TooDeep);
+            return None;
+        };
+        self.fountain_stops_left = left;
+        let radial = kind == GradientKind::Radial;
+        let raw_midpoint = f32::from(fill.midpoint) / 100.0;
+        let midpoint = raw_midpoint.clamp(0.01, 0.99);
+        // Preserve the editable colour stops even for placement fields not reproduced exactly.
+        self.fountain_approximated |= (!explicit && ((kind == GradientKind::Linear && fill.angle % 90.0 != 0.0) || fill.edge_offset != 0))
+            || midpoint != raw_midpoint
+            || (midpoint != 0.5 && fill.stops.len() != 2);
+        let mut stops: Vec<_> = fill
+            .stops
+            .iter()
+            .filter_map(|stop| match self.paint(&stop.color) {
+                Paint::Solid { color, swatch, tint } => Some(GradientStop {
+                    swatch,
+                    tint,
+                    opacity: stop.opacity,
+                    ..GradientStop::new(if radial { (1.0 - stop.offset) as f32 } else { stop.offset as f32 }, color)
+                }),
+                _ => None,
+            })
+            .collect();
+        // A CDR radial ramp runs from the outer edge to the center, including equal-location
+        // stops. The destination stores the ramp from the center to the edge.
+        if radial {
+            stops.reverse();
+        }
+        if let [first, _] = stops.as_mut_slice() {
+            first.midpoint = if radial { 1.0 - midpoint } else { midpoint };
+        }
+        let mut paint = GradientPaint::new(Gradient::new(kind, stops));
+        paint.geom = Some(geom);
+        paint.angle = geom.angle_deg();
+        Some(Paint::Gradient(Box::new(paint)))
     }
 
     /// The stroke of outline `o`, with width and dash lengths in the drawing's points on the
@@ -493,7 +651,7 @@ pub(super) fn with_flags(mut n: Arc<Node>, flags: cd::Flags) -> Arc<Node> {
     n
 }
 
-fn bez(p: &cd::Path) -> BezPath {
+pub(super) fn bez(p: &cd::Path) -> BezPath {
     let pt = |q: cd::Pt| Point::new(q.x, q.y);
     let mut bp = BezPath::new();
     for s in &p.subpaths {
@@ -543,7 +701,7 @@ fn live_rect(w: f64, h: f64, radii: [f64; 4], m: Affine) -> Option<(PathData, Op
 }
 
 /// Whether every control point of `path` is finite and within `MAX_COORD` of the origin.
-fn in_range(path: &PathData) -> bool {
+pub(super) fn in_range(path: &PathData) -> bool {
     path.control_bounds().is_some_and(|r| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD))
 }
 
