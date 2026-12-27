@@ -8,7 +8,7 @@ use crate::dialog::ParamUi;
 use crate::events::{EVENTS_API, Event};
 use crate::permissions::{
     self, API_LEVEL, APPEARANCE_API, CONTEXT_API, DELETE_INPUTS_API, FILES_API, INPUTS_API, OUTPUT_KINDS_API, PROGRESS_API, Permission, SCOPE_API,
-    TOOL_API, WRITES_API,
+    TOOL_API, TOOL_ICON_API, WRITES_API,
 };
 use crate::picked::MAX_FILES;
 use crate::translations::Translations;
@@ -846,6 +846,11 @@ pub struct Manifest {
     /// tool gives it.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "tool_key")]
     pub icon: Option<String>,
+    /// The icon a tool draws itself, as an SVG document, shown in place of `icon`
+    /// ([`crate::tool_icon::ToolIcon`]). Only a tool gives it. Hosts from before [`TOOL_ICON_API`]
+    /// ignore the key, so a tool of any level may give it beside an `icon` for them.
+    #[serde(default, rename = "iconSvg", skip_serializing_if = "Option::is_none", deserialize_with = "tool_key")]
+    pub icon_svg: Option<String>,
     /// The pointer shown while a tool is chosen, one of [`crate::tool::CURSORS`] (the first of them
     /// when left out). Only a tool gives it.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "tool_key")]
@@ -917,6 +922,9 @@ impl Manifest {
         if man.api < TOOL_API && man.kind != Kind::Tool {
             (man.tool_group, man.icon, man.cursor) = (None, None, None);
         }
+        if man.api < TOOL_ICON_API && man.kind != Kind::Tool {
+            man.icon_svg = None;
+        }
         man.validate()?;
         man.read_places()?;
         Ok(man)
@@ -944,6 +952,7 @@ impl Manifest {
             panel_events: Vec::new(),
             tool_group: None,
             icon: None,
+            icon_svg: None,
             cursor: None,
             place: false,
             budget: Budget::Light,
@@ -1095,7 +1104,7 @@ impl Manifest {
     /// keys. Each error names the key it is about.
     fn validate_tool(&self) -> Result<()> {
         if self.kind != Kind::Tool {
-            let given = [("toolGroup", &self.tool_group), ("icon", &self.icon), ("cursor", &self.cursor)];
+            let given = [("toolGroup", &self.tool_group), ("icon", &self.icon), ("iconSvg", &self.icon_svg), ("cursor", &self.cursor)];
             return match given.into_iter().find(|(_, v)| v.is_some()) {
                 Some((key, _)) => Err(Error::Manifest(format!("only a tool (`kind` \"tool\") declares `{key}`"))),
                 None => Ok(()),
@@ -1121,6 +1130,9 @@ impl Manifest {
         one_of("toolGroup", "toolbar group", group, crate::tool::GROUPS)?;
         if let Some(icon) = &self.icon {
             one_of("icon", "icon", icon, crate::tool::ICONS)?;
+        }
+        if let Some(svg) = &self.icon_svg {
+            crate::tool_icon::ToolIcon::parse(svg)?;
         }
         match &self.cursor {
             Some(cursor) => one_of("cursor", "pointer", cursor, crate::tool::CURSORS),
@@ -2237,13 +2249,15 @@ mod tests {
             (r#"{"id":"a","name":"x","kind":"filter","api":1,"permissions":["progress"]}"#, "`progress` needs plug-in API level 2"),
             (r#"{"id":"a","name":"x","kind":"filter","permissions":["settings"]}"#, "`settings` needs plug-in API level 2"),
             (r#"{"id":"a","name":"x","kind":"filter","api":1,"permissions":["doc.read","cache"]}"#, "`cache` needs plug-in API level 2"),
-            (r#"{"id":"a","name":"x","kind":"filter","api":10}"#, "`api` is 10; this host implements plug-in API levels 1 to 9"),
             (r#"{"id":"a","name":"x","kind":"filter","api":0}"#, "`api` is 0"),
             (r#"{"id":"a","name":"x","kind":"filter","api":-1}"#, "manifest"),
         ] {
             let e = Manifest::parse(bad.as_bytes()).unwrap_err().to_string();
             assert!(e.contains(says), "{bad}: {e}");
         }
+        let above = format!(r#"{{"id":"a","name":"x","kind":"filter","api":{}}}"#, API_LEVEL + 1);
+        let e = Manifest::parse(above.as_bytes()).unwrap_err().to_string();
+        assert!(e.contains(&format!("`api` is {}; this host implements plug-in API levels 1 to {API_LEVEL}", API_LEVEL + 1)), "{e}");
     }
 
     /// A file parameter starts empty and takes no value: only the host fills it, from what a person
@@ -2381,6 +2395,30 @@ mod tests {
             let old = filter(7).unwrap();
             assert!(old.tool_group.is_none() && old.icon.is_none() && old.cursor.is_none(), "`{key}` is ignored below level 8");
         }
+    }
+
+    /// A tool of any level may bring its own icon beside a named one, a drawing the host refuses
+    /// refuses the manifest, and another kind may not give the key from the level that adds it.
+    #[test]
+    fn a_tool_may_bring_its_own_icon() {
+        let parse = |kind: &str, api: u32, svg: &str| {
+            let mut m = json!({"id": "a", "name": "x", "kind": kind, "api": api, "iconSvg": svg});
+            if kind == "tool" {
+                (m["permissions"], m["toolGroup"], m["icon"]) = (json!(["ui.tool"]), json!("pen"), json!("star"));
+            }
+            Manifest::parse(m.to_string().as_bytes())
+        };
+        let svg = r#"<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="teal"/></svg>"#;
+        for api in [TOOL_API, TOOL_ICON_API] {
+            let tool = parse("tool", api, svg).unwrap();
+            assert_eq!((tool.icon.as_deref(), tool.icon_svg.as_deref()), (Some("star"), Some(svg)), "api {api}");
+            assert_eq!(serde_json::to_value(&tool).unwrap()["iconSvg"], json!(svg));
+            let e = parse("tool", api, &svg.replace("teal", "#088")).unwrap_err().to_string();
+            assert!(e.contains("`iconSvg`: `fill` is `#088`"), "{e}");
+        }
+        let e = parse("filter", TOOL_ICON_API, svg).unwrap_err().to_string();
+        assert!(e.contains("declares `iconSvg`"), "{e}");
+        assert!(parse("filter", TOOL_ICON_API - 1, svg).unwrap().icon_svg.is_none(), "ignored below the level that adds it");
     }
 
     #[test]

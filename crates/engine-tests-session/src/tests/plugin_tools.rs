@@ -519,6 +519,30 @@ fn a_filter_installed_over_the_active_tool_ends_it() {
     assert!(vectorcraft_tools::tool_info("plugin.engine.tool.filter").is_none());
 }
 
+/// `plugin.list` tells an icon the plug-in draws from a named one, and `plugin.install` refuses a
+/// drawing the host doesn't draw and names what is wrong with it.
+#[test]
+fn a_tools_own_icon_is_listed_and_a_bad_one_is_not_installed() {
+    let mut s = session();
+    let module = |svg: Option<&str>| {
+        let mut m: Value = serde_json::from_str(&manifest("engine.tool.icon", ALL)).unwrap();
+        m["icon"] = json!("star");
+        if let Some(svg) = svg {
+            m["iconSvg"] = json!(svg);
+        }
+        vectorcraft_format::base64_encode(&wat::parse_str(module::tool(&m.to_string(), &[("down", "{}")])).unwrap())
+    };
+    let named = run(&mut s, "plugin.install", json!({"dataBase64": module(None), "grant": ALL}));
+    assert_eq!((&named["icon"], &named["ownIcon"]), (&json!("star"), &json!(false)));
+    let script = module(Some("<svg viewBox='0 0 24 24'><script>1</script></svg>"));
+    let refused = s.execute("plugin.install", &json!({"dataBase64": script, "grant": ALL, "replace": true})).unwrap_err().to_string();
+    assert!(refused.contains("`iconSvg`: `<script>` is not allowed"), "{refused}");
+    assert_eq!(vectorcraft_tools::tool_info("plugin.engine.tool.icon").unwrap().icon, "star", "the installed one stays");
+    let drawn = module(Some("<svg viewBox='0 0 24 24'><circle cx='12' cy='12' r='9' fill='teal'/></svg>"));
+    let own = run(&mut s, "plugin.install", json!({"dataBase64": drawn, "grant": ALL, "replace": true}));
+    assert_eq!((&own["icon"], &own["ownIcon"]), (&json!("plugin.engine.tool.icon"), &json!(true)));
+}
+
 /// `plugin.install` refuses a tool until its permissions are granted, and `plugin.run` doesn't run it.
 #[test]
 fn a_tool_is_installed_with_its_permissions_and_is_no_filter() {

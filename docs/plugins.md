@@ -40,7 +40,7 @@ The existing plug-in interface includes dedicated dockable panels, native number
 
 | Command | Params | What it does |
 |---|---|---|
-| `plugin.list` | `{}` | `{"plugins": [{id, name, version, kind, author, description, params, paramsSchema, effect?, format?, extensions?, budget?, commands?, commandAllowlist?, context?, size, source, api, paintOutput?, appearanceOutput?, outputKinds?, tool?, toolGroup?, icon?, cursor?, permissions, hash, cacheBytes}], "folder": report}` (`api` is the manifest's [plug-in API level](#permissions); `context` lists the [document information](#document-information) it reads; `budget: "heavy"` for a [heavy filter](#heavy-filters) or [exporter](#heavy-exporters); `commands` lists its [commands](#commands); `commandAllowlist` lists the commands it may [call](#command-calls); `paintOutput: true` marks a [painted live effect](#painted-live-effects), and `appearanceOutput: true` one whose pieces carry [opacity, blending and effects](#opacity-blending-and-effects-on-pieces); `outputKinds` lists what an importer returns besides paths ([importer output kinds](#importer-output-kinds)); `permissions` lists what it [may do](#permissions), `hash` is the module's SHA-256; `tool`, `toolGroup`, `icon` and `cursor` are a [tool](#tools)'s: `tool` is the id to choose it with (`tool.select`); `runtime: "js"` and `script` mark a [JavaScript filter](#javascript-filters); `cacheBytes` is the size of its [cache](#settings-and-cache)), `"failed": [{file, error, from}]` (the plug-in files that [didn't load](#plug-ins-that-didnt-load)) |
+| `plugin.list` | `{}` | `{"plugins": [{id, name, version, kind, author, description, params, paramsSchema, effect?, format?, extensions?, budget?, commands?, commandAllowlist?, context?, size, source, api, paintOutput?, appearanceOutput?, outputKinds?, tool?, toolGroup?, icon?, ownIcon?, cursor?, permissions, hash, cacheBytes}], "folder": report}` (`api` is the manifest's [plug-in API level](#permissions); `context` lists the [document information](#document-information) it reads; `budget: "heavy"` for a [heavy filter](#heavy-filters) or [exporter](#heavy-exporters); `commands` lists its [commands](#commands); `commandAllowlist` lists the commands it may [call](#command-calls); `paintOutput: true` marks a [painted live effect](#painted-live-effects), and `appearanceOutput: true` one whose pieces carry [opacity, blending and effects](#opacity-blending-and-effects-on-pieces); `outputKinds` lists what an importer returns besides paths ([importer output kinds](#importer-output-kinds)); `permissions` lists what it [may do](#permissions), `hash` is the module's SHA-256; `tool`, `toolGroup`, `icon`, `ownIcon` and `cursor` are a [tool](#tools)'s: `tool` is the id to choose it with (`tool.select`), and `ownIcon` is true when the plug-in [draws its icon itself](#a-tools-own-icon); `runtime: "js"` and `script` mark a [JavaScript filter](#javascript-filters); `cacheBytes` is the size of its [cache](#settings-and-cache)), `"failed": [{file, error, from}]` (the plug-in files that [didn't load](#plug-ins-that-didnt-load)) |
 | `plugin.info` | `{"id"}` | One plug-in: the `plugin.list` entry plus `manifest`, `defaults` and `lastError` (a live effect's last failure). |
 | `plugin.run` | `{"id", "params"?: {…}, "ids"?: [...]}` (plug-in params may also be top-level keys) | Runs an object filter on the selection (or `ids`; an `ids` that is not a list of object ids is an error). One undo step; the result is selected, except the objects it locked or made guides. An output that changes no object and none of the data it keeps with the document ([`documentData`](#output)) records no undo step and leaves the document unmodified. |
 | `plugin.panelEvent` | `{"id", "event": {"type": "open"\|"click"\|"change"\|"file"\|"selection"\|"document", "target"?, "value"?, "name"?, "dataBase64"?}, "values"?: {…}}` | Hands a [panel](#panels) an event (`target` names the field for `click`, `change` and `file`; `value` is a `change`'s new value; `name` and `dataBase64` are a `file` event's file name and bytes; `selection` and `document` go only to a panel that asks for them and refuse returned commands) and runs the commands it returns. → `{plugin, panel, results}` |
@@ -491,6 +491,7 @@ A tool is a WebAssembly module: a [JavaScript plug-in](#javascript-filters) can'
 - `icon`: one of the app's icons: `wrench` (the default), `brush`, `circle`, `compass`, `diamond`, `droplet`, `flag`,
   `flame`, `gauge`, `grid`, `network`, `pencil`, `pentagon`, `ruler`, `scan`, `sparkles`, `spline`, `square`, `stamp`,
   `star`, `target`, `triangle`, `wand` or `zigzag`.
+- `iconSvg`: an icon the plug-in draws itself, shown in place of `icon` ([below](#a-tools-own-icon)).
 - `cursor`: the pointer over the canvas: `crosshair` (the default), `arrow`, `pen` or `move`.
 - `permissions` (required): `ui.tool`, and any of `doc.read`, which hands the tool the objects near the pointer, and
   `doc.write`, which lets it return `objects`. A tool without `doc.write` can only show guides. It may list no other
@@ -582,6 +583,52 @@ objects a gesture returned, as `plugin.toolEdit {id, objects, select?}`, so repl
 `plugin.toolEdit` is refused for a plug-in that isn't an installed tool with `doc.write`.
 
 **On the web** a tool works the same way, under the same limits. Its events run on the page, not in a worker.
+
+#### A tool's own icon
+
+`iconSvg` (plug-in API level 10) is the text of a small SVG document. The tool shows it wherever it shows its icon: in
+the toolbar and its flyouts, the All Tools drawer, Edit › Keyboard Shortcuts, toolbars made with New Toolbar and the
+Command Palette.
+
+```json
+{"icon": "sparkles",
+ "iconSvg": "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke-width='1.5'><circle cx='12' cy='12' r='9' stroke='currentColor'/><path d='M12 5v14M5 12h14' stroke='orange'/><circle cx='12' cy='12' r='2.5' fill='teal'/></svg>"}
+```
+
+`fill` and `stroke` take `none`, `currentColor` or one of seven names. `currentColor` is the ink of the app's own icons,
+and it is also the fill of a shape that names none. The drawing gives no color values: the app draws each name in a
+shade for dark interfaces or one for light ones, and changes it with User Interface › Brightness. Each shade has a
+contrast of at least 3:1 on the backgrounds of the interface.
+
+| Name | Medium Dark and Dark | Medium Light and Light |
+|---|---|---|
+| `red` | `#fc425d` | `#ac011a` |
+| `orange` | `#fb9512` | `#ac5102` |
+| `yellow` | `#fdd506` | `#746b17` |
+| `green` | `#1dd274` | `#115702` |
+| `teal` | `#52f0fd` | `#087970` |
+| `blue` | `#0593e6` | `#0256a9` |
+| `purple` | `#c4a4fe` | `#90108b` |
+
+Do not tell two things apart by color alone. On a light interface orange, yellow and green look alike to people with
+red-weak or green-weak color vision, so give the parts different shapes too.
+
+- Elements: `svg`, `g`, `path`, `rect`, `circle`, `ellipse`, `line`, `polyline` and `polygon`.
+- Attributes: the ones that give a shape's geometry, `transform`, `fill`, `fill-rule`, `stroke`, `stroke-width`,
+  `stroke-linecap`, `stroke-linejoin` and `stroke-miterlimit`. Numbers have no units. `width` and `height` on `svg` are
+  ignored: the icon has the size of the button.
+- `viewBox` is required and square, such as `0 0 24 24`.
+- Limits: 16 KiB of text, 64 elements nested at most 8 deep, and 2,000 line and curve segments.
+
+Anything else is refused when the plug-in is installed, and the error names it: scripts, links, images, text, styles,
+classes, gradients, filters, opacity, other colors, and a drawing that paints nothing inside its `viewBox`. A disabled
+tool's icon, and one on a solid accent fill, is drawn in one ink.
+
+A tool of any API level may give `iconSvg`. A version of VectorCraft from before API level 10 ignores the key and shows
+`icon`, so keep `"api": 8` and give both keys to support those versions. With `"api": 10` they refuse the plug-in.
+
+`ui.tool.list` and `plugin.list` give the tool's id, `plugin.<id>`, as the `icon` of a tool that draws its own, and
+`plugin.list` has `"ownIcon": true`.
 
 ## The sandbox
 
@@ -870,8 +917,8 @@ capability model proposed for PhotoCraft plug-ins
   information](#document-information)); `4`, which adds an importer's [`outputKinds`](#importer-output-kinds);
   `5`, which adds a live effect's [overlay](#output); `6`, which adds numeric panel sliders; `7`, which adds
   filter and command [input scopes](#input); `8`, which adds [tools](#tools) and [chosen files](#chosen-files-api-level-8);
-  and `9`, which adds [explicit deletion of typed filter inputs](#deleting-typed-filter-inputs). A higher level is
-  refused. `plugin.list` and `plugin.info` give it as `api`. `inputs` is not a permission: the objects it asks for are read under `doc.read`, which
+  `9`, which adds [explicit deletion of typed filter inputs](#deleting-typed-filter-inputs); and `10`, which adds
+  [a tool's own icon](#a-tools-own-icon). A higher level is refused. `plugin.list` and `plugin.info` give it as `api`. `inputs` is not a permission: the objects it asks for are read under `doc.read`, which
   a filter that lists `inputs` must list in `permissions`, so installing it asks the user to grant them. `context` is
   not a permission either: it is read under `doc.read` in the same way, and the install prompt says that the plug-in
   reads the document's settings, artboards, layers and swatches. A level 2 effect that declares `paintOutput` needs no
@@ -1315,7 +1362,7 @@ or the document's contents.
   `"generator"` ([generators](#generators)), `"panel"` ([panels](#panels)) or `"tool"` ([tools](#tools)). Exporters,
   importers, generators, panels and tools came after the first ABI v1 hosts, which refuse the kind when the plug-in is
   installed. A panel or a tool can't be `heavy`, and lists `permissions`.
-- `toolGroup`, `icon` and `cursor` (tools only): where the tool goes and how it looks ([tools](#tools)).
+- `toolGroup`, `icon`, `iconSvg` and `cursor` (tools only): where the tool goes and how it looks ([tools](#tools)).
 - `budget` (filters and exporters only): `"light"` (the default) or `"heavy"`, for work that takes minutes ([heavy
   filters](#heavy-filters), [heavy exporters](#heavy-exporters)). Hosts from before it ignore the key, so there the
   filter gets a light run's budget. Hosts from before heavy exporters refuse `"heavy"` on an exporter at install.
@@ -2174,7 +2221,7 @@ take more than the 4 MiB the panel may keep, or with a quoted cell that isn't cl
 [`crates/plugins/tests/fixtures/example-tool`](../crates/plugins/tests/fixtures/example-tool) is a complete
 [tool](#tools), **Burst**: a drag from the center draws a burst of rays out to the pointer, Shift turns it by steps of
 45 degrees, the Up and Down arrow keys add and take away a ray during the drag, and dashed guides show the circles the
-rays reach. It lists `doc.write` and `ui.tool` only. `crates/plugins/tests/fixtures/example-tool/build.sh` builds it, File ›
+rays reach. It lists `doc.write` and `ui.tool` only, and draws its own icon. `crates/plugins/tests/fixtures/example-tool/build.sh` builds it, File ›
 Open of the `.wasm` installs it, and the tool is then in the Rectangle tool's group. It is not a workspace member.
 
 ## JavaScript filters

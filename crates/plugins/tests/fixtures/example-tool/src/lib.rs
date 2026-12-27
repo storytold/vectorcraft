@@ -4,8 +4,9 @@
 //! the pointer, the first one pointing at it; Shift turns the burst by steps of 45 degrees, and the
 //! Up and Down arrow keys add and take away a ray while the button is held. Dashed guides show the
 //! circle the rays reach and the one between them. A click draws nothing. It asks for `doc.write`
-//! and `ui.tool` only, so it is given no objects of the document. Only `serde_json` is used: no
-//! imports, no WASI.
+//! and `ui.tool` only, so it is given no objects of the document. It draws its own icon, and names
+//! one of the app's for versions that don't read `iconSvg`. Only `serde_json` is used: no imports,
+//! no WASI.
 
 use std::f64::consts::{FRAC_PI_4, TAU};
 
@@ -20,6 +21,7 @@ const MANIFEST: &str = r#"{
   "permissions": ["doc.write", "ui.tool"],
   "toolGroup": "rectangle",
   "icon": "sparkles",
+  "iconSvg": "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke-width='1.5' stroke-linecap='round'><path d='M12 2.5v4M12 17.5v4M2.5 12h4M17.5 12h4' stroke='currentColor'/><path d='M5.3 5.3l2.8 2.8M15.9 15.9l2.8 2.8M18.7 5.3l-2.8 2.8M8.1 15.9l-2.8 2.8' stroke='orange'/><circle cx='12' cy='12' r='2.5' fill='teal'/></svg>",
   "author": "VectorCraft contributors",
   "description": "Draws a burst of rays from the center out; an example of a tool plug-in.",
   "params": {

@@ -73,6 +73,7 @@ pub mod safe_mode;
 pub mod steady;
 pub mod storage;
 pub mod tool;
+pub mod tool_icon;
 pub mod translations;
 pub mod wat;
 pub mod worker;

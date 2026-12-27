@@ -27405,7 +27405,8 @@ number-only rows retain their behavior. A panel that requires sliders declares `
 See [Panel controls](plugins.md#panels) for the bounds and typing policy. No new permission or command authority is
 granted by the slider. A tool plug-in, whose manifest declares `api: 8`
 ([plug-ins](plugins.md#tools)), adds the tool its `plugin.list` entry names in `tool`, `plugin.<id>`, which
-`ui.tool.list` lists in its last group: `select_tool` chooses it, `tool.setOption {key: "params", value: {…}}` sets its
+`ui.tool.list` lists in its last group, with that id as its `icon` when the plug-in
+[draws its icon itself](plugins.md#a-tools-own-icon): `select_tool` chooses it, `tool.setOption {key: "params", value: {…}}` sets its
 parameters, keeping the ones not named, and `pointer_gesture` draws with it. What a gesture draws is one undo step
 named after the plug-in. A gesture whose plug-in fails leaves the document as it was, and the status bar says why
 (headless, a `status` in the reply's `requests` does). A failing plug-in of another kind
