@@ -8,7 +8,7 @@ use vectorcraft_engine::cmd::fileio;
 use vectorcraft_testkit::TempDir;
 
 use super::background::{Gate, threaded};
-use super::picks::{poll, scripted};
+use super::picks::{answer_replace, open_dialogs, poll, scripted};
 use crate::background::SharedStreamFn;
 use crate::{Services, VectorcraftApp, background, io};
 
@@ -110,6 +110,41 @@ fn a_native_selection_export_is_encoded_before_the_panel_and_written_after_it() 
     assert!(std::path::Path::new(&path).exists(), "nothing was written: {}", app.ui.status);
     assert_eq!(objects_in(&path), 1);
     assert!(picker.written().is_empty(), "the export used the whole-file writer");
+}
+
+/// A native export asks about a file that only its writer finds, with no error beside the question.
+/// Cancel keeps that file, and OK replaces it.
+#[test]
+fn a_native_export_asks_about_a_file_that_only_its_writer_finds() {
+    let other = b"another program's file";
+    for id in ["file.exportAs", "document.exportSelection"] {
+        for proceed in [false, true] {
+            let case = format!("{id}, proceed: {proceed}");
+            let dir = TempDir::new("native-exports-late");
+            let path = dir.join("Art.vectorcraft").to_string_lossy().into_owned();
+            let stream = to_disk();
+            let mut app = app(Arc::new(move |p: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>| {
+                if !std::path::Path::new(p).exists() {
+                    std::fs::write(p, other).unwrap();
+                }
+                stream(p, fill)
+            }));
+            app.session.prefs.background_export = false;
+            app.services.write_new = Some(crate::testing::new_file_writer());
+            app.services.write = Some(Box::new(|p: &str, b: &[u8]| fileio::write_file_with(p, &mut |w| w.write_all(b)).map_err(|e| e.to_string())));
+            fileio::expect_new(&path);
+            app.run(id, json!({"format": "vectorcraft", "path": path})).unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(open_dialogs(&app).len(), 1, "{case}: only the question is open");
+            assert_eq!(std::fs::read(&path).unwrap(), other, "{case}: nothing replaces it while it asks");
+            answer_replace(&mut app, proceed);
+            assert!(!app.any_dialog_open(), "{case}: the answer asks nothing more");
+            assert_eq!(std::fs::read(&path).unwrap() != other, proceed, "{case}");
+            if proceed {
+                assert!(objects_in(&path) > 0, "{case}");
+            }
+            fileio::settle_new(&path);
+        }
+    }
 }
 
 #[test]
