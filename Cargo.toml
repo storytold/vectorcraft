@@ -252,7 +252,7 @@ lto = "thin"
 # Give LLVM room to compile in parallel without dropping ThinLTO.
 codegen-units = 16
 
-# The interface crates are built for size, which takes about 24 MB off the Linux app. Nightly builds inherit this.
+# The interface crates are built for size, which takes about 34 MB off the Linux app. Nightly builds inherit this.
 [profile.release.package.craft-ui-contract]
 opt-level = "s"
 
