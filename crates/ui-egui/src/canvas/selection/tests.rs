@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::BTreeSet;
+
 use craft_geom::Shape as _;
 use serde_json::json;
 use vectorcraft_engine::Session;
@@ -310,6 +312,174 @@ fn clicking_a_segment_selects_its_endpoint_anchors_in_the_document() {
     let overlay = marks(&app);
     assert_eq!(overlay.selection.segment, Some(KnotRef::new(0, 2)));
     assert!(overlay.selection.anchors.is_empty(), "the overlay represents the click as a segment selection");
+}
+
+/// The view the marks are drawn in below: it shows the document's points unchanged.
+fn unchanged_view() -> CanvasView {
+    CanvasView::new(Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 1000.0)), Point::new(500.0, 500.0), 1.0)
+}
+
+/// The two ends and the color of every heavy line the marks of `app`'s selection draw: the selected segments.
+fn marked_segments(app: &VectorcraftApp) -> Vec<([(f32, f32); 2], egui::epaint::ColorMode)> {
+    marked_segments_in(app, unchanged_view().rect)
+}
+
+/// [`marked_segments`] on a canvas of `rect`.
+fn marked_segments_in(app: &VectorcraftApp, rect: Rect) -> Vec<([(f32, f32); 2], egui::epaint::ColorMode)> {
+    let (anchors, view, look) = (marks(app), unchanged_view(), mark_look(20.0));
+    let mut shapes = Vec::new();
+    for set in mark_sets(&anchors) {
+        mark_shapes(&mut shapes, &set, &view, rect, &look, None);
+    }
+    let end = |at: &egui::Pos2| (at.x.round(), at.y.round());
+    shapes
+        .iter()
+        .filter_map(|shape| match shape {
+            Shape::Path(path) if path.stroke.width == look.thick => {
+                Some(([end(path.points.first()?), end(path.points.last()?)], path.stroke.color.clone()))
+            }
+            Shape::LineSegment { points, stroke } if stroke.width == look.thick => {
+                Some((points.each_ref().map(end), egui::epaint::ColorMode::Solid(stroke.color)))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every selected segment is marked in its own layer's color: a curved one, a straight one and the one that closes a
+/// path, on two paths at once. A segment toggled out of the selection loses its mark and the others keep theirs.
+#[test]
+fn every_selected_segment_is_marked() {
+    let (mut app, curve) = canvas_app();
+    let layer = app.run("layer.new", json!({"name": "Other"})).unwrap()["id"].clone();
+    app.run("layer.setProps", json!({"id": layer, "color": "#ff00aa"})).unwrap();
+    let triangle = id_of(&app.run("path.create", json!({"d": "M200 200 L260 200 L230 250 Z"})).unwrap());
+    app.select_tool("directSelection");
+    let solid = |app: &VectorcraftApp, id| egui::epaint::ColorMode::Solid(c32(app.session.active().unwrap().doc.layer_color(id)));
+    let (first, second) = (solid(&app, curve), solid(&app, triangle));
+    assert_ne!(first, second, "the layers have different colors");
+
+    app.run("select.segments", json!({"id": curve.0, "segments": [[0, 0], [0, 2]]})).unwrap();
+    let on_curve = [([(40.0, 40.0), (110.0, 40.0)], first.clone()), ([(180.0, 40.0), (180.0, 90.0)], first)];
+    assert_eq!(marked_segments(&app), on_curve, "two segments of one path");
+
+    app.run("select.segments", json!({"id": triangle.0, "segments": [[0, 1], [0, 2]], "mode": "add"})).unwrap();
+    let on_triangle = [([(260.0, 200.0), (230.0, 250.0)], second.clone()), ([(230.0, 250.0), (200.0, 200.0)], second)];
+    assert_eq!(marked_segments(&app), [on_curve.clone(), on_triangle.clone()].concat(), "and two of another path");
+
+    app.run("select.segments", json!({"id": curve.0, "segments": [[0, 0]], "mode": "toggle"})).unwrap();
+    assert_eq!(marked_segments(&app), [&on_curve[1..], &on_triangle[..]].concat(), "one taken out again");
+}
+
+/// Selected segments off the canvas draw no line, and one that crosses the canvas with both ends off it does.
+#[test]
+fn selected_segments_off_the_canvas_draw_no_line() {
+    let mut app = blank();
+    let frame = id_of(&app.run("path.create", json!({"d": "M100 200 L700 200 L700 600 L100 600 Z"})).unwrap());
+    app.select_tool("directSelection");
+    app.run("select.segments", json!({"id": frame.0, "segments": [[0, 0], [0, 1], [0, 2], [0, 3]]})).unwrap();
+    assert_eq!(marked_segments(&app).len(), 4, "the whole path is on the canvas");
+    let canvas = Rect::from_min_max(egui::pos2(300.0, 100.0), egui::pos2(500.0, 300.0));
+    let drawn: Vec<_> = marked_segments_in(&app, canvas).into_iter().map(|(ends, _)| ends).collect();
+    assert_eq!(drawn, [[(100.0, 200.0), (700.0, 200.0)]], "only the top segment crosses it");
+
+    // Both anchors lie above the canvas and the curve bows down into it.
+    let bow = id_of(&app.run("path.create", json!({"d": "M300 50 C300 250 500 250 500 50"})).unwrap());
+    app.run("select.segments", json!({"id": bow.0, "segments": [[0, 0]]})).unwrap();
+    assert_eq!(marked_segments_in(&app, canvas).len(), 1, "the curve reaches the canvas");
+}
+
+/// A selected segment's direction handle whose end lies off the canvas is drawn while its line crosses the canvas, on
+/// every selected path.
+#[test]
+fn a_segments_handle_line_that_crosses_the_canvas_draws() {
+    let mut app = blank();
+    let [a, b] =
+        ["M100 100 C400 100 400 300 100 300", "M100 150 C400 150 400 350 100 350"].map(|d| id_of(&app.run("path.create", json!({"d": d})).unwrap()));
+    app.select_tool("directSelection");
+    app.session.prefs.show_handles_multiple_anchors = true;
+    app.run("select.segments", json!({"id": a.0, "segments": [[0, 0]]})).unwrap();
+    app.run("select.segments", json!({"id": b.0, "segments": [[0, 0]], "mode": "add"})).unwrap();
+    let canvas = Rect::from_min_max(egui::pos2(50.0, 50.0), egui::pos2(200.0, 200.0));
+    let (_, dots) = squares_and_dots_in(&app, &mark_look(20.0), canvas);
+    let ends: BTreeSet<_> = dots.iter().map(|dot| (dot.center.x.round() as i32, dot.center.y.round() as i32)).collect();
+    assert_eq!(ends, BTreeSet::from([(400, 100), (400, 150)]), "the handles of the two lower anchors stay off the canvas");
+}
+
+/// An anchor selected beside a segment of the same path draws filled, as the segment's ends do.
+#[test]
+fn an_anchor_selected_beside_a_segment_draws_filled() {
+    let (mut app, curve) = canvas_app();
+    app.select_tool("directSelection");
+    app.run("select.anchors", json!({"id": curve.0, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+    app.run("select.segments", json!({"id": curve.0, "segments": [[0, 2]], "mode": "add"})).unwrap();
+    let color = c32(app.session.active().unwrap().doc.layer_color(curve));
+    let (squares, _) = squares_and_dots(&app, &mark_look(20.0));
+    let filled: BTreeSet<_> = squares
+        .iter()
+        .filter(|square| square.fill == color)
+        .map(|square| (square.rect.center().x.round() as i32, square.rect.center().y.round() as i32))
+        .collect();
+    assert_eq!(filled, BTreeSet::from([(40, 40), (180, 40), (180, 90)]), "the anchor and the segment's two ends, not (110, 40)");
+}
+
+/// Shift-clicks with Direct Selection add segments of the same path and of another one, each with its mark, and a
+/// Shift-click on a selected segment takes it out.
+#[test]
+fn shift_clicked_segments_are_all_marked() {
+    let (mut app, curve) = canvas_app();
+    let triangle = id_of(&app.run("path.create", json!({"d": "M200 200 L260 200 L230 250 Z"})).unwrap());
+    app.select_tool("directSelection");
+    app.run("select.set", json!({"ids": []})).unwrap();
+    let ctx = crate::testing::ui_context();
+    canvas_frame(&mut app, &ctx, vec![]);
+    let view = app.canvas_view().unwrap();
+    let click = |app: &mut VectorcraftApp, x: f64, y: f64, modifiers: egui::Modifiers| {
+        let pos = view.to_screen(Point::new(x, y));
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers };
+        for event in [egui::Event::PointerMoved(pos), button(true), button(false)] {
+            canvas_frame(app, &ctx, vec![egui::Event::ModifiersChanged(modifiers), event]);
+        }
+    };
+    let marked = |app: &VectorcraftApp| marked_segments(app).into_iter().map(|(ends, _)| ends).collect::<Vec<_>>();
+    let (arch, side, top) = ([(40.0, 40.0), (110.0, 40.0)], [(180.0, 40.0), (180.0, 90.0)], [(200.0, 200.0), (260.0, 200.0)]);
+
+    click(&mut app, 180.0, 65.0, egui::Modifiers::NONE);
+    assert_eq!(marked(&app), [side]);
+    click(&mut app, 75.0, 17.5, egui::Modifiers::SHIFT);
+    assert_eq!(marked(&app), [arch, side], "a second segment of the path");
+    click(&mut app, 230.0, 200.0, egui::Modifiers::SHIFT);
+    assert_eq!(marked(&app), [arch, side, top], "and one of another path");
+    click(&mut app, 75.0, 17.5, egui::Modifiers::SHIFT);
+    assert_eq!(marked(&app), [side, top], "the second one taken out");
+    let segments = &app.session.active().unwrap().selection.segments;
+    assert_eq!((segments[&curve].len(), segments[&triangle].len()), (1, 1), "the marks are the selection's segments");
+}
+
+/// Every selected segment shows its own two direction handles, also on a second path. With Show Handles When Multiple
+/// Anchors Are Selected off, a segment and an anchor of another path show none, as more than one point is selected.
+#[test]
+fn every_selected_segment_shows_its_handles() {
+    let (mut app, curve) = canvas_app();
+    let other = id_of(&app.run("path.create", json!({"d": "M40 140 C60 110 90 110 110 140 C130 170 160 170 180 140"})).unwrap());
+    app.select_tool("directSelection");
+    app.session.prefs.show_handles_multiple_anchors = true;
+    let look = mark_look(20.0);
+    let ends = |app: &VectorcraftApp| -> BTreeSet<(i32, i32)> {
+        squares_and_dots(app, &look).1.iter().map(|dot| (dot.center.x.round() as i32, dot.center.y.round() as i32)).collect()
+    };
+    app.run("select.segments", json!({"id": curve.0, "segments": [[0, 0], [0, 1]]})).unwrap();
+    assert_eq!(marks(&app).plain[0].anchor_count(), 3, "the anchor two segments share is marked once");
+    app.run("select.segments", json!({"id": other.0, "segments": [[0, 0]], "mode": "add"})).unwrap();
+    assert_eq!(ends(&app), BTreeSet::from([(60, 10), (90, 10), (130, 70), (160, 70), (60, 110), (90, 110)]));
+
+    app.run("select.segments", json!({"id": curve.0, "segments": [[0, 0]]})).unwrap();
+    app.run("select.anchors", json!({"id": other.0, "anchors": [[0, 0]], "mode": "add"})).unwrap();
+    let shown = ends(&app);
+    assert!(shown.is_superset(&BTreeSet::from([(60, 10), (90, 10), (60, 110)])), "the segment's and the anchor's handles: {shown:?}");
+    app.session.prefs.show_handles_multiple_anchors = false;
+    let shown = ends(&app);
+    assert!(shown.is_empty(), "more than one point is selected: {shown:?}");
 }
 
 /// The instance's outline comes from its symbol's art, which is not part of the instance's node.
@@ -1328,7 +1498,9 @@ fn anchor_marks_skip_invisible_outlines_and_keep_the_selected_segment() {
     assert!(selected_path.iter().all(|shape| !matches!(shape, Shape::Path(path) if path.stroke.width <= 0.0)));
 
     app.session.active_mut().unwrap().selection.segments.insert(curve, [(0, 0)].into_iter().collect());
-    assert!(shapes(&app).iter().any(|shape| matches!(shape, Shape::Path(path) if path.stroke.width == look.thick)));
+    let segment = shapes(&app);
+    assert!(segment.iter().any(|shape| matches!(shape, Shape::Path(path) if path.stroke.width == look.thick)));
+    assert!(segment.iter().all(|shape| !matches!(shape, Shape::Path(path) if path.stroke.width <= 0.0)));
 }
 
 /// The anchor squares and the handle-end dots `mark_shapes` draws for the marks of `app`'s selection under `look`,
