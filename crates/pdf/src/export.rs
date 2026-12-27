@@ -297,6 +297,9 @@ pub(crate) struct Exporter<'a> {
     /// Keys of the images left out because the writer couldn't decode them
     /// ([`leaving_out_undecodable`]).
     pub left_out: HashSet<String>,
+    /// The symbols whose art is being drawn for an instance, the outermost first, by the address of the
+    /// art ([`Self::ends_symbol`]). Empty at the start of a pattern tile.
+    open_symbols: Vec<usize>,
     /// Objects the symbol instances written held, together
     /// ([`vectorcraft_doc::MAX_SYMBOL_NODES`]).
     symbol_nodes: u64,

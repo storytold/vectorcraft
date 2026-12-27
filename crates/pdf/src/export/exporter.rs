@@ -126,6 +126,7 @@ impl<'a> Exporter<'a> {
             shown: None,
             page_unit: 1.0,
             page_height: 0.0,
+            open_symbols: Vec::new(),
             symbol_nodes: 0,
             symbol_limit: vectorcraft_doc::MAX_SYMBOL_NODES,
             mask_symbol_nodes: 0,

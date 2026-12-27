@@ -1390,6 +1390,9 @@ impl Exporter<'_> {
             self.with_unseen(true, |ex| ex.measured_node(s, n, page, force, measured));
             return;
         }
+        if self.ends_symbol(n) {
+            return;
+        }
         self.warn_raster(&n.appearance.effects, || format!("{} objects", n.kind_label().to_lowercase()));
         // Whether this container's children knock each other out (a knockout group is written as a
         // group). The steps of a blend object do as the children of a group ([`Self::live_art`]).
@@ -1439,9 +1442,7 @@ impl Exporter<'_> {
                 self.clip_children(s, children, page);
             }
             NodeKind::SymbolInstance { symbol, xf } => {
-                if let Some(art) = self.symbol_art(n, symbol, *xf) {
-                    self.node(s, &art, page, true);
-                }
+                self.symbol_instance(s, n, (symbol, *xf), page);
             }
             NodeKind::Compound { children, .. } => {
                 self.position_art_links(children);
@@ -1620,6 +1621,31 @@ impl Exporter<'_> {
                 }
             }
         }
+    }
+
+    /// Whether `n` is an instance of a symbol whose art is being drawn.
+    /// The canvas and PDF export both draw nothing for the instance.
+    /// Only PDF export skips its opacity mask too.
+    /// Warns unless drawing [unseen art](Self::unseen_art).
+    #[inline(never)]
+    fn ends_symbol(&mut self, n: &Node) -> bool {
+        let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return false };
+        let ends = self.symbols.symbol(symbol).is_some_and(|sym| self.open_symbols.contains(&address(&sym.art)));
+        if ends && !self.unseen_art {
+            self.warn(vectorcraft_doc::depth::symbols_note());
+        }
+        ends
+    }
+
+    /// Draw the art of instance `n` of the symbol named `symbol`, placed by `xf`, with the symbol in
+    /// [`Exporter::open_symbols`] ([`Self::ends_symbol`]).
+    #[inline(never)]
+    fn symbol_instance(&mut self, s: &mut Surface, n: &Node, (symbol, xf): (&str, Affine), page: Rect) {
+        let Some(drawn) = self.symbols.symbol(symbol).map(|sym| address(&sym.art)) else { return };
+        let Some(art) = self.symbol_art(n, symbol, xf) else { return };
+        self.open_symbols.push(drawn);
+        self.node(s, &art, page, true);
+        self.open_symbols.pop();
     }
 
     /// The art to draw for instance `n` of `symbol`, placed by `xf`. `None` for a missing symbol,
@@ -2372,6 +2398,9 @@ impl Exporter<'_> {
         let (mounted_origin, placement, share) = (self.mounted_origin, self.tile_placement, self.drawn_share);
         self.drawn_share *= def.drawn_share((self.on_page(s) * at).determinant().abs().sqrt() * share);
         self.pattern_depth += 1;
+        // Fills in and outside a symbol's art can share a written tile, so it holds the same art for
+        // both. A symbol that shows itself through a pattern ends at the pattern's nesting limit.
+        let open_symbols = std::mem::take(&mut self.open_symbols);
         // An object drawn already placed has its symbols cut at their size in the pattern. The art of
         // cut instances counts toward the symbol objects, as `symbol_art` counts it. Past the limit
         // the instances stay, and `symbol_art` leaves out those that don't fit.
@@ -2440,6 +2469,7 @@ impl Exporter<'_> {
                 }
             }
         }
+        self.open_symbols = open_symbols;
         self.pattern_depth -= 1;
         (self.mounted_origin, self.tile_placement, self.drawn_share) = (mounted_origin, placement, share);
     }
