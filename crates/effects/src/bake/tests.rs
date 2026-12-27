@@ -2,7 +2,7 @@ use super::*;
 use craft_geom::{Point, Rect, Shape, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{CharStyle, Effect, NodeId, TextObject};
+use vectorcraft_doc::{CharStyle, Effect, NodeId, SliceKind, SliceOptions, TextObject};
 
 /// Type tests need glyph outlines, which only the optional craft-fonts build input provides.
 fn skip_without_craft_fonts() -> bool {
@@ -947,6 +947,36 @@ fn type_in_a_clipping_group_with_a_fill_of_its_own_keeps_its_effect() {
 }
 
 #[test]
+fn export_keeps_the_image_slice_on_clipping_type_fills_and_strokes() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let style = CharStyle {
+        size: 100.0,
+        fill: Paint::solid(Color::rgb(0.0, 0.0, 1.0)),
+        stroke: Paint::solid(Color::BLACK),
+        stroke_width: 2.0,
+        ..Default::default()
+    };
+    let mut text = Node::new(NodeId(2), NodeKind::Text(Box::new(TextObject::point(Point::new(70.0, 80.0), "H", style))));
+    let slice = SliceOptions { kind: SliceKind::Image, alt: "A blue letter H".into(), ..Default::default() };
+    text.extras_mut().slice = Some(Box::new(slice.clone()));
+    let art =
+        Node::path(NodeId(3), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let clip = Node::new(NodeId(5), NodeKind::Group { children: vec![Arc::new(text), Arc::new(art)], clip: true });
+    let mut group = Node::group(NodeId(6), vec![Arc::new(clip)]);
+    group.appearance.effects.push(fx("distort.transform", json!({"moveH": 20})));
+
+    let d = bake_document(&doc_with(group)).unwrap();
+    let parts = d.node(NodeId(5)).unwrap().children().unwrap();
+    let [inner, stroke] = parts.as_slice() else { panic!("expected a clipping group and stroke art") };
+    assert!(inner.clips());
+    let fill = &inner.children().unwrap()[1];
+    assert_eq!(fill.extras().slice.as_deref(), Some(&slice));
+    assert_eq!(stroke.extras().slice.as_deref(), Some(&slice));
+}
+
+#[test]
 fn clipping_type_whose_fill_has_a_geometry_effect_clips_by_its_plain_outlines() {
     if skip_without_craft_fonts() {
         return;
@@ -996,8 +1026,28 @@ fn clipping_type_whose_fill_has_a_geometry_effect_clips_by_its_plain_outlines() 
     }
 }
 
+#[test]
+fn crop_marks_put_the_image_slice_on_the_baked_group_but_keep_it_on_the_expanded_object() {
+    let mut n = Node::path(NodeId(50), shapes::rectangle(Rect::new(20.0, 20.0, 100.0, 50.0)), Appearance::default_art());
+    n.appearance.effects.push(fx(crate::CROP_MARKS, json!({})));
+    let slice = SliceOptions { kind: SliceKind::Image, alt: "A rectangle".into(), ..Default::default() };
+    n.extras_mut().slice = Some(Box::new(slice.clone()));
+
+    let baked = bake_document(&doc_with(n.clone())).unwrap();
+    let group = baked.node(n.id).unwrap();
+    assert_eq!(group.extras().slice.as_deref(), Some(&slice));
+    let mut slices = 0;
+    group.walk(&mut |node| slices += usize::from(node.extras().slice.is_some()));
+    assert_eq!(slices, 1);
+
+    let expanded = crop_marks_art(&n).unwrap();
+    let [object, _] = expanded.children().unwrap().as_slice() else { panic!("expected the object and its marks") };
+    assert_eq!(object.extras().slice.as_deref(), Some(&slice));
+    assert!(expanded.extras().slice.is_none());
+}
+
 /// The art of an image or a symbol instance that a geometry effect reshapes has the object's
-/// attributes, baked for export and expanded, and nothing in it repeats them.
+/// attributes and slice options, baked for export and expanded, and nothing in it repeats them.
 #[test]
 fn reshaped_images_and_instances_keep_their_attributes() {
     let image = vectorcraft_doc::ImageObject {
@@ -1021,19 +1071,25 @@ fn reshaped_images_and_instances_keep_their_attributes() {
                 a.url = "https://example.com/mark".into();
                 a.note = "keep".into();
             });
+            n.extras_mut().slice = Some(Box::new(vectorcraft_doc::SliceOptions { alt: "A mark".into(), ..Default::default() }));
             let mut d = doc_with(n.clone());
             d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(art.clone()) });
             let baked = bake_document(&d).unwrap();
             let expanded = crate::expand_outlined(Some(&d), &n, Some(&art)).unwrap();
             for out in [baked.node(NodeId(50)).unwrap(), &expanded] {
                 assert_eq!(out.extras().attrs, n.extras().attrs, "{kind:?}");
-                let mut holders = 0;
-                out.walk(&mut |c| holders += usize::from(c.extras().attrs.is_some()));
-                assert_eq!(holders, 1, "{kind:?}");
+                assert_eq!(out.extras().slice, n.extras().slice, "{kind:?}");
+                let (mut holders, mut slices) = (0, 0);
+                out.walk(&mut |c| {
+                    holders += usize::from(c.extras().attrs.is_some());
+                    slices += usize::from(c.extras().slice.is_some());
+                });
+                assert_eq!((holders, slices), (1, 1), "{kind:?}");
             }
             // Baked for a writer, the pieces have ids of their own, and the symbol's art keeps its id.
             let written = bake_document_placing_symbols(&d, true, ALL).unwrap();
             assert_eq!(written.node(NodeId(50)).unwrap().extras().attrs, n.extras().attrs, "{kind:?}");
+            assert_eq!(written.node(NodeId(50)).unwrap().extras().slice, n.extras().slice, "{kind:?}");
             let (mut ids, mut symbol_art) = (std::collections::HashSet::new(), 0);
             written.walk(|c| {
                 if c.id == NodeId(60) {

@@ -7,7 +7,7 @@ use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::{MaskId, OpacityMask};
 use vectorcraft_effects::{TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWriter, TypeStrokes};
 
-use crate::tags::Tagging;
+use crate::tags::{Around, Tagging};
 
 use super::clip::ArtClip;
 use super::exporter::{
@@ -935,12 +935,37 @@ impl Exporter<'_> {
         self.measured_node(s, n, page, force, None);
     }
 
+    /// Gives each link in `art` the current reading position in a tagged file.
+    pub(super) fn position_art_links(&mut self, art: &[Arc<Node>]) {
+        if !matches!(self.tagging, Tagging::On) {
+            return;
+        }
+        for n in art {
+            if !n.visible || matches!(n.kind, NodeKind::Path { guide: true, .. }) {
+                continue;
+            }
+            let outside = self.open_link(n);
+            if let Some(children) = n.children() {
+                self.position_art_links(children);
+            }
+            self.linked.enter(outside);
+        }
+    }
+
     /// Paint the frame outside the glyph clip, then character fills, clipped artwork and strokes.
     fn clip_children(&mut self, s: &mut Surface, children: &[std::sync::Arc<Node>], page: Rect) {
         let Some((clip, rest)) = vectorcraft_doc::split_clipping_path(children) else { return };
         // The clipped members, bottom to top, wherever the clipping path sits among them.
         let rest: Vec<std::sync::Arc<Node>> = rest.cloned().collect();
-        let Some((open, (stroke, mut shared, stroke_tagging))) = self.open_clip(s, clip, &rest, page) else { return };
+        // A clipping path paints below the art it clips: its link is read before the art, whatever its
+        // paint and even with none.
+        let outside = self.open_link(clip);
+        if let Some(children) = clip.children() {
+            self.position_art_links(children);
+        }
+        // Its painted parts use its link state. The clipped art uses the enclosing state.
+        let own = self.linked.enter(outside);
+        let Some((open, (stroke, mut shared, stroke_tagging))) = self.open_clip(s, (clip, own), &rest, page) else { return };
         if let Some(clip) = open {
             // Opacity mask art shows only in the clip, so only what the page shows there matters. An
             // object whose brush art can reach into the clip from outside it isn't left out.
@@ -955,29 +980,38 @@ impl Exporter<'_> {
         if let Some(stroke) = stroke {
             if let Some(stroke_tagging) = stroke_tagging {
                 let tagging = std::mem::replace(&mut self.tagging, stroke_tagging);
-                self.clip_part(s, &stroke, page, &mut shared);
+                self.clip_part(s, (&stroke, own), page, &mut shared);
                 self.tagging = tagging;
             } else {
-                self.clip_part(s, &stroke, page, &mut shared);
+                self.clip_part(s, (&stroke, own), page, &mut shared);
             }
         }
     }
 
-    /// Draw `part` of what a clipping path paints, whose parts share the masks in `shared`.
-    fn clip_part(&mut self, s: &mut Surface, part: &Node, page: Rect, shared: &mut SharedMasks) {
+    /// Draw `part` of what a clipping path paints, whose parts share the masks in `shared`. `own` is
+    /// what is around what the clipping path paints ([`crate::tags::PageLinks::open`]).
+    fn clip_part(&mut self, s: &mut Surface, (part, own): (&Node, Around), page: Rect, shared: &mut SharedMasks) {
         std::mem::swap(&mut self.shared_masks, shared);
+        let outside = self.linked.enter(own);
         self.node(s, part, page, false);
+        self.linked.enter(outside);
         std::mem::swap(&mut self.shared_masks, shared);
     }
 
-    /// Paint what clipping object `clip` paints behind the artwork and clip what is drawn next to
-    /// it. Returns the box of that clip when it is open, with the clip added to
-    /// [`Exporter::art_clips`], and the strokes to paint over the artwork. The clip is not open when
-    /// the artwork `rest` was drawn here, in the parts of a long clipping path
+    /// Paint what clipping object `clip` paints, in `own` ([`Self::clip_part`]), behind the artwork
+    /// and clip what is drawn next to it. Returns the box of that clip when it is open, with the clip
+    /// added to [`Exporter::art_clips`], and the strokes to paint over the artwork. The clip is not open
+    /// when the artwork `rest` was drawn here, in the parts of a long clipping path
     /// ([`Self::clipped_in_parts`]). `None`, with nothing clipped, when the object has no outline or one
     /// that can't be written.
     #[inline(never)]
-    fn open_clip(&mut self, s: &mut Surface, clip: &Node, rest: &[Arc<Node>], page: Rect) -> Option<(Option<Rect>, ClipStrokes)> {
+    fn open_clip(
+        &mut self,
+        s: &mut Surface,
+        (clip, own): (&Node, Around),
+        rest: &[Arc<Node>],
+        page: Rect,
+    ) -> Option<(Option<Rect>, ClipStrokes)> {
         let paint = clip.clip_paint();
         let (background, fill, stroke) = (paint.background.map(Arc::new), paint.fill.map(Arc::new), paint.stroke.map(Arc::new));
         let parts = [&background, &fill, &stroke].into_iter().flatten();
@@ -989,7 +1023,7 @@ impl Exporter<'_> {
         let shared = OpacityMask::shared_by(parts).into_iter();
         let mut shared: SharedMasks = shared.map(|(id, users)| (id, SharedMask { area: round(users), drawn: None })).collect();
         if let Some(background) = &background {
-            self.clip_part(s, background, page, &mut shared);
+            self.clip_part(s, (background, own), page, &mut shared);
         }
         let outline = Arc::new(vectorcraft_effects::clip_outline(clip)?);
         let art_clip = ArtClip::new(outline.clone(), crate::surface::affine(s.page_transform()));
@@ -997,7 +1031,7 @@ impl Exporter<'_> {
             if self.clip_past_limits(s, art_clip, rest, page) {
                 // What the path itself paints notes what of it can't be written.
                 for part in [&fill, &stroke].into_iter().flatten() {
-                    self.clip_part(s, part, page, &mut shared);
+                    self.clip_part(s, (part, own), page, &mut shared);
                 }
             }
             return None;
@@ -1015,7 +1049,7 @@ impl Exporter<'_> {
         if let Some(fill) = &fill {
             let nested = |tagging: &Tagging| if let Tagging::Inside(shown) = tagging { shown.nested.len() } else { 0 };
             let before = (self.tags.len(), nested(&self.tagging));
-            self.clip_part(s, fill, page, &mut shared);
+            self.clip_part(s, (fill, own), page, &mut shared);
             if matches!(clip.kind, NodeKind::Text(_)) {
                 if nested(&self.tagging) > before.1 {
                     stroke_tagging = Some(Tagging::Off);
@@ -1159,6 +1193,7 @@ impl Exporter<'_> {
             }
             pushes += 1;
         }
+        let outside = self.open_link(n);
         match &n.kind {
             NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
                 self.group_children(s, children, page, measured.map_or(&[], |m| m.members.as_slice()), isolated_children);
@@ -1171,7 +1206,11 @@ impl Exporter<'_> {
                     self.node(s, &art, page, true);
                 }
             }
-            NodeKind::Path { .. } | NodeKind::Compound { .. } => self.path_art(s, n, page),
+            NodeKind::Compound { children, .. } => {
+                self.position_art_links(children);
+                self.path_art(s, n, page);
+            }
+            NodeKind::Path { .. } => self.path_art(s, n, page),
             NodeKind::Text(t) => self.text(s, n, t, page),
             NodeKind::Image(im) if !n.is_distorted_image() => self.image_art(s, n, im, masked),
             NodeKind::Blend { .. }
@@ -1184,6 +1223,7 @@ impl Exporter<'_> {
             // Ruler guides draw on screen only.
             NodeKind::RulerGuide { .. } => {}
         }
+        self.linked.enter(outside);
         self.knockout = enclosing;
         for _ in 0..pushes {
             s.pop();

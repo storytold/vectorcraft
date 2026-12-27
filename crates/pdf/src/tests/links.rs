@@ -147,6 +147,28 @@ fn each_page_links_its_own_artboard_objects() {
     assert!(near(*rect, [10.0, 60.0, 30.0, 80.0]), "{rect:?}");
 }
 
+/// The writer of a PDF 1.4 file refuses a longer array of links.
+#[test]
+fn a_pdf_14_page_leaves_out_the_links_past_8191() {
+    let mut d = doc(200.0, 100.0);
+    for i in 0..8192u32 {
+        let x = f64::from(i % 190);
+        add(&mut d, linked(Rect::new(x, 10.0, x + 5.0, 30.0), "https://example.com/"));
+    }
+    // The left edges of the first link and of the last one written.
+    for (compatibility, written, edges) in [("1.4", 8191, [0.0, 20.0]), ("1.7", 8192, [0.0, 21.0])] {
+        let settings = serde_json::from_value(serde_json::json!({"compatibility": compatibility})).unwrap();
+        let report = export_with_report(&d, &PdfOptions { settings, ..Default::default() }).unwrap();
+        let pages = links(&report.bytes);
+        assert_eq!(pages[0].len(), written, "{compatibility}");
+        let (first, last) = (pages[0][0].1, pages[0][written - 1].1);
+        assert!(near(first, [edges[0], 70.0, edges[0] + 5.0, 90.0]), "{compatibility}: {first:?}");
+        assert!(near(last, [edges[1], 70.0, edges[1] + 5.0, 90.0]), "{compatibility}: {last:?}");
+        let warnings = report.warnings.iter().filter(|w| w.contains("more linked objects")).count();
+        assert_eq!(warnings, usize::from(written < 8192), "{compatibility}");
+    }
+}
+
 #[test]
 fn pdfx_files_have_no_links() {
     let mut d: Document = doc(200.0, 100.0);

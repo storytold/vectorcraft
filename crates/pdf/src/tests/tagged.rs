@@ -1,7 +1,7 @@
 //! Tagged PDF ([`PdfOptions::tagged`]): a structure tree with a paragraph per type object in
 //! reading order, and everything else an artifact.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect, shapes};
@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::{Bullet, ParaList};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, CharStyle, Document, FillLayer, InlineArt, Node, NodeId, NodeKind, OpacityMask, RubySpan, StrokeLayer, Symbol,
-    TextKind, TextObject, TextRun,
+    Appearance, AppearanceItem, CharStyle, Document, Effect, FillLayer, InlineArt, Node, NodeId, NodeKind, OpacityMask, RubySpan, SliceKind,
+    SliceOptions, StrokeLayer, Symbol, TextKind, TextObject, TextRun,
 };
 
 use crate::encrypt::{Lexer, Obj, Tok};
@@ -22,7 +22,7 @@ fn style() -> CharStyle {
     CharStyle { size: 12.0, fill: Paint::solid(Color::BLACK), ..Default::default() }
 }
 
-fn type_at(y: f64, text: &str) -> Node {
+pub(super) fn type_at(y: f64, text: &str) -> Node {
     Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, y), text, style()))))
 }
 
@@ -126,16 +126,93 @@ impl<'a> File<'a> {
                 content.push_str(all.split_once(&start).unwrap().1.split_once("\nEMC\n").unwrap().0);
                 content.push('\n');
             }
-            let actual = p.get(b"ActualText").map(|t| {
-                let Obj::Str { bytes, .. } = t else { panic!("{t:?}") };
-                match bytes.strip_prefix(b"\xFE\xFF") {
-                    Some(units) => String::from_utf16(&units.chunks(2).map(|u| u16::from_be_bytes([u[0], u[1]])).collect::<Vec<_>>()).unwrap(),
-                    None => String::from_utf8(bytes.clone()).unwrap(),
-                }
-            });
-            Paragraph { page, in_form, actual, places: places.len(), content }
+            Paragraph { page, in_form, actual: string(p, b"ActualText"), places: places.len(), content }
         };
         kids.iter().map(paragraph).collect()
+    }
+
+    /// The structure tree of a file with links, each element of the document as text: its role, its
+    /// alternate text, and its kids: elements, the type whose `/ActualText` it has (`"Type"`) or
+    /// `type`, and the address of each link annotation. Every element, content and annotation is
+    /// named by its parent, and the parent tree leads back from the last two.
+    fn tree(&self) -> Vec<String> {
+        let root = self.refer(self.catalog(), b"StructTreeRoot");
+        let dict = &self.objects[&root].dict;
+        let parent_tree = dict.get(b"ParentTree").unwrap();
+        let nodes = match parent_tree.get(b"Kids") {
+            Some(Obj::Array(nodes)) => nodes.iter().map(|o| if let Obj::Ref(n, _) = o { &self.objects[n].dict } else { panic!("{o:?}") }).collect(),
+            _ => vec![parent_tree],
+        };
+        let mut parents = HashMap::new();
+        for node in nodes {
+            let Some(Obj::Array(nums)) = node.get(b"Nums") else { panic!("no parents") };
+            let start = i64::try_from(parents.len()).unwrap();
+            for (key, pair) in (start..).zip(nums.chunks(2)) {
+                let [Obj::Int { value, .. }, parent] = pair else { panic!("{pair:?}") };
+                assert_eq!(*value, key, "the keys in order");
+                parents.insert(key, parent);
+            }
+            if let Some(limits) = node.get(b"Limits") {
+                let Obj::Array(limits) = limits else { panic!("{limits:?}") };
+                let [Obj::Int { value: first, .. }, Obj::Int { value: last, .. }] = limits[..] else { panic!("{limits:?}") };
+                assert_eq!((first, last), (start, i64::try_from(parents.len()).unwrap() - 1));
+            }
+        }
+        assert_eq!(dict.int(b"ParentTreeNextKey"), Some(i64::try_from(parents.len()).unwrap()));
+        let Some(Obj::Array(kids)) = dict.get(b"K") else { panic!("no document element") };
+        let [Obj::Ref(document, _)] = kids[..] else { panic!("{kids:?}") };
+        let Some(Obj::Array(kids)) = self.objects[&document].dict.get(b"K") else { panic!("no elements") };
+        kids.iter().map(|kid| self.element(kid, document, &parents)).collect()
+    }
+
+    fn element(&self, kid: &Obj<'_>, parent: u32, parents: &HashMap<i64, &Obj<'_>>) -> String {
+        let Obj::Ref(number, _) = kid else { panic!("{kid:?}") };
+        let element = &self.objects[number].dict;
+        assert_eq!(self.refer(element, b"P"), parent);
+        let mut out = String::from_utf8(element.name(b"S").unwrap().to_vec()).unwrap();
+        out.extend(string(element, b"Alt").map(|alt| format!(" ({alt})")));
+        // The element has it once, however many marked contents it names.
+        let mut actual = string(element, b"ActualText").map(|t| format!("{t:?}"));
+        let spelled_out = actual.is_some();
+        let mut contents = HashSet::new();
+        let Some(Obj::Array(kids)) = element.get(b"K") else { panic!("no kids") };
+        let kids: Vec<String> = kids
+            .iter()
+            .filter_map(|kid| match kid.name(b"Type") {
+                None => Some(self.element(kid, *number, parents)),
+                Some(b"MCR") => {
+                    assert!(contents.insert(self.check_type(kid, *number, parents)), "the element names each content once: {kid:?}");
+                    if spelled_out { actual.take() } else { Some("type".into()) }
+                }
+                Some(b"OBJR") => {
+                    let link = self.refer(kid, b"Obj");
+                    let annotation = &self.objects[&link].dict;
+                    assert!(matches!(parents[&annotation.int(b"StructParent").unwrap()], Obj::Ref(n, _) if n == number));
+                    let Some(Obj::Array(on_page)) = self.objects[&self.refer(kid, b"Pg")].dict.get(b"Annots") else { panic!("no annotations") };
+                    assert!(on_page.iter().any(|o| matches!(o, Obj::Ref(n, _) if *n == link)));
+                    Some(string(annotation.get(b"A").unwrap(), b"URI").unwrap())
+                }
+                _ => panic!("{kid:?}"),
+            })
+            .collect();
+        format!("{out}[{}]", kids.join(" "))
+    }
+
+    /// Check that `content` is marked content whose parent tree entry is the element `number`, and give
+    /// its stream and `/MCID`.
+    fn check_type(&self, content: &Obj<'_>, number: u32, parents: &HashMap<i64, &Obj<'_>>) -> (u32, i64) {
+        let id = content.int(b"MCID").unwrap();
+        let (holder, stream) = if content.get(b"Stm").is_some() {
+            let form = self.refer(content, b"Stm");
+            (form, form)
+        } else {
+            let page = self.refer(content, b"Pg");
+            (page, self.refer(&self.objects[&page].dict, b"Contents"))
+        };
+        assert!(self.content(stream).contains(&format!("/P <</MCID {id}>> BDC\n")));
+        let Obj::Array(elements) = parents[&self.objects[&holder].dict.int(b"StructParents").unwrap()] else { panic!("no parents") };
+        assert!(matches!(elements[usize::try_from(id).unwrap()], Obj::Ref(n, _) if n == number));
+        (stream, id)
     }
 
     /// Check what the pages draw: every painting operator is in a paragraph or an artifact, the
@@ -189,6 +266,38 @@ impl<'a> File<'a> {
     }
 }
 
+/// The text string at `key` of the dictionary `dict`.
+fn string(dict: &Obj<'_>, key: &[u8]) -> Option<String> {
+    let text = dict.get(key)?;
+    let Obj::Str { bytes, .. } = text else { panic!("{text:?}") };
+    Some(match bytes.strip_prefix(b"\xFE\xFF") {
+        Some(units) => String::from_utf16(&units.chunks(2).map(|u| u16::from_be_bytes([u[0], u[1]])).collect::<Vec<_>>()).unwrap(),
+        None => String::from_utf8(bytes.clone()).unwrap(),
+    })
+}
+
+/// `n` with the id `id` and a URL that ends in `page`.
+fn linked(mut n: Node, id: u64, page: &str) -> Node {
+    n.id = NodeId(id);
+    n.edit_attrs(|a| a.url = format!("https://example.com/{page}"));
+    n
+}
+
+/// A Transform effect that moves the art it is on 50 pt to the right.
+fn transform_effect() -> Effect {
+    Effect { id: "distort.transform".into(), params: json!({"moveH": 50.0}), visible: true }
+}
+
+/// The structure tree ([`File::tree`]) of the tagged export of `d` with outlined type, whose
+/// characters name it, and the settings `v`. Its content is checked.
+pub(super) fn link_tree(d: &Document, mut v: Value) -> Vec<String> {
+    v["advanced"] = json!({"outlineText": true});
+    let pdf = tagged(d, v);
+    let file = File::new(&pdf);
+    file.check_content();
+    file.tree()
+}
+
 /// The paragraphs of `pdf`, its content checked.
 fn read(pdf: &[u8]) -> Vec<Paragraph> {
     let file = File::new(pdf);
@@ -210,11 +319,283 @@ fn imported(pdf: &[u8]) -> Vec<String> {
 
 #[test]
 fn a_file_is_tagged_only_when_asked() {
-    let d = doc(vec![type_at(60.0, "Hello")]);
+    let mut art = linked(rect(10.0), 0, "art");
+    art.extras_mut().slice = Some(Box::new(SliceOptions { alt: "Our shop".into(), ..Default::default() }));
+    let d = doc(vec![linked(type_at(60.0, "Hello"), 0, "type"), art]);
     let bytes = export(&d, &PdfOptions { created: Some(0), ..PdfOptions::uncompressed() }).unwrap();
     let text = String::from_utf8_lossy(&bytes);
-    for tag in ["/StructTreeRoot", "/MarkInfo", "/StructParents", "/MCID", "/Artifact", "-32100", "-32099"] {
+    for tag in ["/StructTreeRoot", "/MarkInfo", "/StructParent", "/MCID", "/Artifact", "-32100", "-32099", "Our shop"] {
         assert!(!text.contains(tag), "{tag}");
+    }
+    assert_eq!(text.matches("/URI(").count() + text.matches("/URI (").count(), 2);
+}
+
+#[test]
+fn a_link_is_in_the_tree_with_its_annotation_and_its_type() {
+    let (text, art) = (linked(type_at(100.0, "Type"), 0, "type"), linked(rect(10.0), 0, "art"));
+    let d = doc(vec![type_at(60.0, "Below"), text, art, rect(50.0), type_at(140.0, "Above")]);
+    for settings in [
+        json!({}),
+        json!({"createLayers": true, "compatibility": "1.5"}),
+        json!({"compatibility": "1.4"}),
+        json!({"compatibility": "2.0"}),
+        json!({"standard": "pdfA2b", "compatibility": "1.6"}),
+    ] {
+        let tree = [
+            r#"P["Below"]"#,
+            r#"P[Link[Span["Type"] https://example.com/type]]"#,
+            "P[Link (https://example.com/art)[https://example.com/art]]",
+            r#"P["Above"]"#,
+        ];
+        assert_eq!(link_tree(&d, settings.clone()), tree, "{settings}");
+    }
+}
+
+#[test]
+fn linked_type_is_marked_as_text_in_its_link() {
+    let d = doc(vec![linked(type_at(60.0, "Linked"), 0, "type")]);
+    let pdf = tagged(&d, json!({}));
+    let file = File::new(&pdf);
+    file.check_content();
+    assert_eq!(file.tree(), ["P[Link[Span[type] https://example.com/type]]"]);
+    assert_eq!(imported(&pdf), ["Linked"]);
+}
+
+#[test]
+fn a_link_has_the_description_of_its_object_or_its_address() {
+    let art = |x, kind, alt: &str| {
+        let mut n = linked(rect(x), 0, "art");
+        n.extras_mut().slice = Some(Box::new(SliceOptions { kind, alt: alt.into(), ..Default::default() }));
+        n
+    };
+    let d = doc(vec![
+        art(10.0, SliceKind::Image, "Our shop"),
+        art(50.0, SliceKind::Image, " "),
+        art(90.0, SliceKind::NoImage, "Cell"),
+        art(130.0, SliceKind::Image, &"界".repeat(16_383)),
+    ]);
+    let address = "https://example.com/art";
+    let link = |alt: &str| format!("P[Link ({alt})[{address}]]");
+    assert_eq!(link_tree(&d, json!({})), [link("Our shop"), link(address), link(address), link(address)]);
+    let pdf = tagged(&d, json!({}));
+    let file = File::new(&pdf);
+    let links = file.objects.values().filter(|o| o.dict.name(b"Subtype") == Some(b"Link"));
+    let mut contents: Vec<_> = links.map(|o| string(&o.dict, b"Contents").unwrap()).collect();
+    contents.sort_unstable();
+    assert_eq!(contents, ["Our shop", address, address, address]);
+}
+
+/// Type is in the innermost link around it, and each annotation has its own element.
+#[test]
+fn two_links_over_one_object_are_two_elements() {
+    let inner = Arc::new(linked(type_at(100.0, "Two"), 101, "inner"));
+    for (opacity, settings) in [(1.0, json!({})), (0.5, json!({})), (0.5, json!({"createLayers": true}))] {
+        let members = vec![Arc::new(type_at(60.0, "One")), inner.clone(), Arc::new(type_at(140.0, "Three"))];
+        let mut group = linked(Node::group(NodeId(0), members), 0, "outer");
+        group.opacity = opacity;
+        let tree =
+            [r#"P[Link[Span["One"] Span["Three"] https://example.com/outer]]"#, r#"P[Link[Span["Two"] https://example.com/inner]]"#, r#"P["Next"]"#];
+        assert_eq!(link_tree(&doc(vec![group, type_at(180.0, "Next")]), settings), tree, "opacity {opacity}");
+    }
+    let group = linked(Node::group(NodeId(0), vec![inner]), 0, "outer");
+    let tree =
+        [r#"P["Below"]"#, "P[Link (https://example.com/outer)[https://example.com/outer]]", r#"P[Link[Span["Two"] https://example.com/inner]]"#];
+    assert_eq!(link_tree(&doc(vec![type_at(180.0, "Below"), group]), json!({})), tree, "no type of its own");
+}
+
+/// The members of a plain group in a knockout group are drawn as members of the knockout group.
+#[test]
+fn links_of_plain_groups_in_a_knockout_group_hold_their_type() {
+    let member = |y, text, id| {
+        let mut n = type_at(y, text);
+        n.id = NodeId(id);
+        Arc::new(n)
+    };
+    let inner = linked(Node::group(NodeId(0), vec![member(100.0, "Two", 102)]), 101, "inner");
+    let outer = linked(Node::group(NodeId(0), vec![Arc::new(inner)]), 100, "outer");
+    let mut knockout = Node::group(NodeId(0), vec![member(60.0, "One", 103), Arc::new(outer), member(140.0, "Three", 104)]);
+    knockout.knockout = vectorcraft_doc::Knockout::On;
+    let tree = [
+        r#"P["One"]"#,
+        "P[Link (https://example.com/outer)[https://example.com/outer]]",
+        r#"P[Link[Span["Two"] https://example.com/inner]]"#,
+        r#"P["Three"]"#,
+    ];
+    assert_eq!(link_tree(&doc(vec![knockout]), json!({})), tree);
+}
+
+#[test]
+fn the_link_of_an_unpainted_clipping_path_stands_before_its_art() {
+    let mut clip = linked(rect(10.0), 100, "clip");
+    clip.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+    let mut group = Node::group(NodeId(0), vec![Arc::new(clip), Arc::new(type_at(30.0, "Clipped"))]);
+    group.set_clips(true);
+    let tree = [r#"P["Below"]"#, "P[Link (https://example.com/clip)[https://example.com/clip]]", r#"P["Clipped"]"#, r#"P["Above"]"#];
+    assert_eq!(link_tree(&doc(vec![type_at(100.0, "Below"), group, type_at(140.0, "Above")]), json!({})), tree);
+}
+
+/// The mask of the type below is drawn before it and holds a copy of the link above it.
+#[test]
+fn a_link_copied_into_a_knockout_mask_stands_where_it_is_painted() {
+    let mut upper = linked(rect(10.0), 100, "art");
+    upper.opacity = 0.5;
+    let mut group = Node::group(NodeId(0), vec![Arc::new(type_at(30.0, "Lower")), Arc::new(upper)]);
+    group.knockout = vectorcraft_doc::Knockout::On;
+    let d = doc(vec![group]);
+    assert!(String::from_utf8_lossy(&tagged(&d, json!({}))).contains("/SMask"));
+    assert_eq!(link_tree(&d, json!({})), [r#"P["Lower"]"#, "P[Link (https://example.com/art)[https://example.com/art]]"]);
+}
+
+/// Type that paints nothing isn't read, so the link over it has an alternate text.
+#[test]
+fn a_link_whose_type_paints_nothing_has_its_address() {
+    let hidden = CharStyle { fill: Paint::None, ..style() };
+    let text = Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 60.0), "Hidden", hidden))));
+    let d = doc(vec![linked(Node::group(NodeId(0), vec![Arc::new(rect(10.0)), Arc::new(text)]), 0, "group")]);
+    assert_eq!(link_tree(&d, json!({})), ["P[Link (https://example.com/group)[https://example.com/group]]"]);
+}
+
+/// The art of a symbol isn't an object of the page, though it can have the id of one.
+#[test]
+fn type_in_a_linked_symbol_instance_is_in_its_link() {
+    let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY });
+    let mut d = doc(vec![linked(rect(300.0), 0, "art"), linked(instance, 0, "instance")]);
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(linked(type_at(60.0, "Inner"), id.0, "symbol")) });
+    let tree = ["P[Link (https://example.com/art)[https://example.com/art]]", r#"P[Link[Span["Inner"] https://example.com/instance]]"#];
+    assert_eq!(link_tree(&d, json!({})), tree);
+}
+
+/// The export places the art of a symbol that has geometry effects in it, with the ids of the
+/// symbol's art in each instance: each one has a link of its own.
+#[test]
+fn each_instance_of_a_symbol_has_the_links_of_its_art() {
+    let mut moved = rect(100.0);
+    moved.id = NodeId(202);
+    moved.appearance.effects.push(transform_effect());
+    let text = linked(type_at(60.0, "Inner"), 201, "type");
+    let art = Node::group(NodeId(200), vec![Arc::new(text), Arc::new(moved)]);
+    let instance = |y| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::translate((0.0, y)) });
+    let mut d = doc(vec![instance(0.0), type_at(100.0, "Between"), instance(80.0)]);
+    d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(art) });
+    let link = r#"P[Link[Span["Inner"] https://example.com/type]]"#;
+    assert_eq!(link_tree(&d, json!({})), [link, r#"P["Between"]"#, link]);
+}
+
+/// A linked instance drawn as the art its own effects make, or as the symbol's art with the effects
+/// in it, keeps the description of its image.
+#[test]
+fn a_linked_instance_with_effects_keeps_its_description() {
+    let mut moved = rect(10.0);
+    moved.appearance.effects.push(transform_effect());
+    let instance = |symbol: &str, alt: &str| {
+        let kind = NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY };
+        let mut n = linked(Node::new(NodeId(0), kind), 0, "mark");
+        n.extras_mut().slice = Some(Box::new(SliceOptions { alt: alt.into(), ..Default::default() }));
+        n
+    };
+    let mut own = instance("Plain", "Own effect");
+    own.appearance.effects.push(transform_effect());
+    let mut d = doc(vec![own, instance("Moved", "Effect in the art")]);
+    for (name, art) in [("Plain", rect(10.0)), ("Moved", moved)] {
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+    }
+    let tree = ["P[Link (Own effect)[https://example.com/mark]]", "P[Link (Effect in the art)[https://example.com/mark]]"];
+    assert_eq!(link_tree(&d, json!({})), tree);
+}
+
+/// The type of a clipping path is in its link, and the art it clips is not.
+#[test]
+fn a_linked_clipping_path_holds_its_own_type() {
+    let mut clip = linked(type_at(30.0, "Clip"), 100, "clip");
+    let NodeKind::Text(t) = &mut clip.kind else { panic!("type") };
+    (t.runs[0].style.stroke, t.runs[0].style.stroke_width) = (Paint::solid(Color::BLACK), 1.0);
+    let mut group = Node::group(NodeId(0), vec![Arc::new(clip), Arc::new(type_at(30.0, "Clipped"))]);
+    group.set_clips(true);
+    let tree = [r#"P[Link[Span["Clip"] https://example.com/clip]]"#, r#"P["Clipped"]"#];
+    assert_eq!(link_tree(&doc(vec![group]), json!({})), tree);
+}
+
+#[test]
+fn a_compound_path_component_link_is_read_where_the_compound_is_drawn() {
+    let piece = linked(rect(10.0), 101, "piece");
+    let appearance = piece.appearance.clone();
+    let mut compound = Node::new(NodeId(0), NodeKind::Compound { children: vec![Arc::new(piece)], rule: craft_geom::FillRule::NonZero });
+    compound.appearance = appearance;
+    let d = doc(vec![type_at(60.0, "Below"), compound, type_at(90.0, "Above")]);
+    let tree = [r#"P["Below"]"#, "P[Link (https://example.com/piece)[https://example.com/piece]]", r#"P["Above"]"#];
+    assert_eq!(link_tree(&d, json!({})), tree);
+}
+
+#[test]
+fn a_component_link_in_an_unpainted_compound_clip_is_read_before_the_clipped_type() {
+    let piece = linked(rect(10.0), 101, "piece");
+    let mut clip = Node::new(NodeId(100), NodeKind::Compound { children: vec![Arc::new(piece)], rule: craft_geom::FillRule::NonZero });
+    clip.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+    let mut group = Node::group(NodeId(0), vec![Arc::new(clip), Arc::new(type_at(30.0, "Clipped"))]);
+    group.set_clips(true);
+    let d = doc(vec![type_at(60.0, "Below"), group, type_at(90.0, "Above")]);
+    let tree = [r#"P["Below"]"#, "P[Link (https://example.com/piece)[https://example.com/piece]]", r#"P["Clipped"]"#, r#"P["Above"]"#];
+    assert_eq!(link_tree(&d, json!({})), tree);
+}
+
+#[test]
+fn a_linked_clipping_path_piece_is_read_before_the_clipped_type() {
+    let piece = linked(rect(10.0), 101, "piece");
+    let mut clip = Node::group(NodeId(100), vec![Arc::new(piece)]);
+    clip.extras_mut().clip_pieces = true;
+    let mut group = Node::group(NodeId(0), vec![Arc::new(clip), Arc::new(type_at(30.0, "Clipped"))]);
+    group.set_clips(true);
+    let d = doc(vec![type_at(60.0, "Below"), group, type_at(90.0, "Above")]);
+    let tree = [r#"P["Below"]"#, "P[Link (https://example.com/piece)[https://example.com/piece]]", r#"P["Clipped"]"#, r#"P["Above"]"#];
+    assert_eq!(link_tree(&d, json!({})), tree);
+}
+
+#[test]
+fn links_are_read_with_the_type_of_their_page() {
+    let mut d = doc(vec![linked(type_at(60.0, "First"), 0, "first")]);
+    let mut second = d.artboards[0].clone();
+    second.id = 2;
+    second.rect = Rect::new(500.0, 0.0, 900.0, 300.0);
+    d.artboards.push(second);
+    for mut n in [linked(rect(10.0), 0, "art"), type_at(60.0, "Second")] {
+        n.transform(Affine::translate((500.0, 0.0)), true);
+        n.id = d.alloc_id();
+        d.insert(d.default_layer(), usize::MAX, n).unwrap();
+    }
+    let tree =
+        [r#"P[Link[Span["First"] https://example.com/first]]"#, "P[Link (https://example.com/art)[https://example.com/art]]", r#"P["Second"]"#];
+    assert_eq!(link_tree(&d, json!({})), tree);
+}
+
+/// PDF/X files have no links: their tree is the one of a file without them.
+#[test]
+fn a_file_without_links_has_only_paragraphs() {
+    let d = doc(vec![linked(type_at(60.0, "Type"), 0, "type"), linked(rect(10.0), 0, "art")]);
+    let pdf = tagged(&d, json!({"standard": "pdfX4", "compatibility": "1.6"}));
+    assert_eq!(read(&pdf).len(), 1);
+    assert!(!String::from_utf8_lossy(&pdf).contains("/Link"));
+}
+
+/// A longer parent tree is refused by the writer of a PDF 1.4 file.
+#[test]
+fn links_past_what_a_pdf_14_tree_holds_stay_clickable() {
+    let art = (0..4096u32).map(|i| Arc::new(linked(rect(f64::from(i % 300)), 1000 + u64::from(i), "art"))).collect();
+    let d = doc(vec![Node::group(NodeId(0), art), type_at(60.0, "Type")]);
+    let settings = |compatibility: &str| serde_json::from_value(json!({"compatibility": compatibility})).unwrap();
+    for (compatibility, in_tree) in [("1.4", 4095), ("1.7", 4096)] {
+        let opts = PdfOptions { settings: settings(compatibility), tagged: true, created: Some(0), ..Default::default() };
+        let report = export_with_report(&d, &opts).unwrap();
+        let file = File::new(&report.bytes);
+        let links: Vec<_> = file.objects.values().filter(|o| o.dict.name(b"Subtype") == Some(b"Link")).collect();
+        assert_eq!(links.len(), 4096, "{compatibility}");
+        assert_eq!(links.iter().filter(|o| o.dict.int(b"StructParent").is_some()).count(), in_tree, "{compatibility}");
+        assert_eq!(file.tree().len(), in_tree + 1, "{compatibility}: the links and the type");
+        // The type's entry has no room in the array of the links.
+        let kids = |n: u32| file.objects[&n].dict.get(b"ParentTree").and_then(|t| t.get(b"Kids"));
+        assert!(matches!(kids(file.refer(file.catalog(), b"StructTreeRoot")), Some(Obj::Array(nodes)) if nodes.len() == 2), "{compatibility}");
+        let warnings = report.warnings.iter().filter(|w| w.contains("aren't in the structure tree")).count();
+        assert_eq!(warnings, usize::from(in_tree < 4096), "{compatibility}");
     }
 }
 
