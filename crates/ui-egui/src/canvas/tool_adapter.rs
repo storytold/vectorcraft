@@ -13,6 +13,7 @@ use craft::ui::canvas::{
     ToolPass, ToolPointer, pan,
 };
 use craft::ui::primitives::PaintSlot;
+use craft::ui::runtime::drag;
 use craft_geom::Point;
 use serde_json::json;
 use vectorcraft_engine::ViewInfo;
@@ -315,6 +316,34 @@ impl<'a> SessionTool<'a> {
         ev
     }
 
+    /// Notes whether the gesture moves only the patterns of the art now ([`crate::caches::CanvasCache::moves_patterns`]):
+    /// of the tools whose moves carry art, only Selection reads Backquote.
+    fn note_pattern_move(&self, cx: &ToolContext<'_>) {
+        let mut app = self.app();
+        app.canvas.moves_patterns = cx.held(Key::Backtick) && app.session.tool_id() == "selection";
+    }
+
+    /// Whether the release `up` leaves the art to a drop target, or to nothing off the canvas, instead of ending its
+    /// move. A move of patterns alone ends in its document wherever the pointer is, and no target gets the art.
+    fn gives_up_move(&self, up: &mut PointerEvent, pointer: &ToolPointer, cx: &ToolContext<'_>, covered: bool) -> bool {
+        let moved_patterns = self.app().canvas.moves_patterns;
+        self.note_pattern_move(cx);
+        // Carried art released off the canvas goes to the target the drag session resolves in this pass, a pane drawn
+        // later in the pass included: the session delivers the drop in the next pass.
+        let carried = super::drops::carried(&self.app(), cx, pointer, covered).is_some();
+        if carried && moved_patterns && drag::active::<super::drops::CarriedArt>(&self.ctx).is_none() {
+            // Backquote came up in the pass of the release, too late to carry the art: the move ends as it was shown.
+            self.app().canvas.moves_patterns = true;
+            up.backquote = true;
+        }
+        if self.app().canvas.moves_patterns {
+            // The art may have been carried before Backquote went down.
+            drag::end_detached(&self.ctx, self.canvas, drag::started(&self.ctx));
+            return false;
+        }
+        cx.over_drop_target() || carried
+    }
+
     /// Whether another window covers the canvas at `pointer`, so art moved there leaves the canvas: a floating
     /// document's or a floating panel's OS window.
     fn covered(&self, pointer: &ToolPointer) -> bool {
@@ -546,6 +575,7 @@ impl CanvasTool for SessionTool<'_> {
             // Where the art was grabbed, should a move carry it off the canvas.
             app.canvas.grab = Some(ev.pos);
             app.canvas.kept_copy = false;
+            app.canvas.moves_patterns = false;
             app.canvas.last_drag = None;
             app.canvas.drag_out.press(&self.ctx);
         }
@@ -586,6 +616,7 @@ impl CanvasTool for SessionTool<'_> {
             self.app().canvas.last_drag = Some((pointer.pos, pointer_event(PointerKind::Drag, pointer, cx)));
             return;
         }
+        self.note_pattern_move(cx);
         // Art carried off the canvas waits where it last moved; back on the canvas the move goes on.
         let covered = self.covered(pointer);
         if !self.samples.borrow().is_empty()
@@ -617,16 +648,13 @@ impl CanvasTool for SessionTool<'_> {
         }
         drop(app);
         // The press ends where it went up, with the keys held at its release.
-        let up = self.keeping_copy(self.at_release(pointer, pointer_event(PointerKind::Up, pointer, cx)));
+        let mut up = self.keeping_copy(self.at_release(pointer, pointer_event(PointerKind::Up, pointer, cx)));
         let covered = self.covered(pointer);
         let screen_press = self.app().canvas.screen_press.take();
         if let Some(press) = screen_press {
             press.let_go(&mut self.app(), &self.ctx, pointer.pos);
         }
-        // Carried art released off the canvas goes to the target the drag session resolves in this pass, a pane drawn
-        // later in the pass included: the session delivers the drop in the next pass.
-        let carried = super::drops::carried(&self.app(), cx, pointer, covered).is_some();
-        let given_up = cx.over_drop_target() || carried;
+        let given_up = self.gives_up_move(&mut up, pointer, cx, covered);
         if given_up {
             // The art goes to the drop target, or nowhere off the canvas: the move is given up where it started.
             self.send_samples();

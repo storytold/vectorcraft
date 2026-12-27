@@ -511,6 +511,25 @@ fn escape_and_injected_input_start_no_drag_into_another_app() {
     assert_eq!(system.started(), 0, "from injected input");
 }
 
+/// Backquote held outside the app's windows turns the move into one of the patterns alone, which no other app takes.
+/// Once it is let go, the system takes the art.
+#[test]
+fn a_move_of_patterns_alone_starts_no_drag_into_another_app() {
+    if !WindowHost::of(&Harness::new().ctx()).viewports_available() {
+        // Wayland: the windows are inside the main window.
+        return;
+    }
+    let (mut h, _) = windows_at(&[]);
+    let (system, _) = drag_source(&mut h);
+    carry(&mut h, ViewportId::ROOT, MAIN_SQUARE, DESKTOP);
+    for (pressed, started) in [(true, 0), (false, 1)] {
+        let key = Event::Key { key: egui::Key::Backtick, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        h.events_in(ViewportId::ROOT, vec![key]);
+        h.frames(12);
+        assert_eq!(system.started(), started, "Backquote held: {pressed}");
+    }
+}
+
 /// A drag the system refuses changes no document and says why; one it refuses because the button went up says nothing.
 #[test]
 fn a_refused_drag_into_another_app_leaves_the_art_and_tells_why() {

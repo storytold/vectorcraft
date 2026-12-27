@@ -128,7 +128,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Drop Artwork",
             [],
             None,
-            "{sourceDocument: uid, ids: [id…], grab: [x,y], at: [x,y], profileMismatch?: as edit.paste} copy 1–10000 editable source objects from an open document to the active document, preserving their stacking order (whatever order ids has), the grab point and clipboard, as one undo step; colors from a document with another RGB or CMYK profile keep their numbers or convert as profileMismatch says, else as edit.colorSettings' policy of their model says (as edit.paste; clipboard.profileMismatch {sourceDocument, ids} lists them, and with askMismatchPaste on the desktop app asks first) → {ids, added, merged, renamed, profileMismatch?}",
+            "{sourceDocument: uid, ids: [id…], grab: [x,y], at: [x,y], profileMismatch?: as edit.paste} copy 1–10000 editable source objects from an open document to the active document, preserving their stacking order (whatever order ids has), the grab point and clipboard, as one undo step; members of a compound path are copied as paths of their own, or as the compound path when ids has all of them; colors from a document with another RGB or CMYK profile keep their numbers or convert as profileMismatch says, else as edit.colorSettings' policy of their model says (as edit.paste; clipboard.profileMismatch {sourceDocument, ids} lists them, and with askMismatchPaste on the desktop app asks first) → {ids, added, merged, renamed, profileMismatch?}",
             has_doc,
             drop_selection
         ),
@@ -1882,7 +1882,7 @@ fn drop_selection(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The objects `ids` of the open document `sourceDocument` that `edit.dropSelection` drops, copied
 /// as a clipboard is, each once and stacked as in that document, whatever order `ids` has (errors
-/// name command `cmd`).
+/// name command `cmd`). A compound path's members are taken as a Copy of them takes them ([`copied_roots`]).
 pub(crate) fn drop_clip(s: &Session, p: &Value, cmd: &str) -> Result<Clipboard> {
     let uid = u64_req(p, "sourceDocument", cmd)?;
     let source = s.documents().iter().find(|d| d.uid == uid).ok_or_else(|| bad(cmd, "that document is no longer open"))?;
@@ -1896,7 +1896,7 @@ pub(crate) fn drop_clip(s: &Session, p: &Value, cmd: &str) -> Result<Clipboard> 
         .map(|value| value.as_u64().map(NodeId).ok_or_else(|| bad(cmd, format!("invalid object id {value}: expected a non-negative integer"))))
         .collect::<Result<Vec<_>>>()?;
     all_in(source, &ids)?;
-    Ok(Clipboard::copy(source, &roots_in_paint_order(&source.doc, &ids), false))
+    Ok(Clipboard::copy(source, &copied_roots(source, &ids, |_| true), false))
 }
 
 /// Refuses `ids` when one of them is not in `source`'s document. Node ids are local to a document.

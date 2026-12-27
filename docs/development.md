@@ -1055,7 +1055,9 @@ the current window, the grab point lands under the pointer in that pane's own zo
 the source move is rolled back, including when the pointer enters the pane and the button is released
 in the same frame. A release over another view of the source document (Window › New Window) moves the
 artwork there with `object.move`, and Alt copies it. While the artwork is held over a pane, the cursor
-shows a copy or a move. A release over a pane's rulers or scroll bars, or after Escape, changes
+shows a copy or a move. A move with Backquote held shifts only the patterns, so no document takes the
+artwork: released over another pane or window, it shifts the patterns in the source document. A
+release over a pane's rulers or scroll bars, or after Escape, changes
 neither document. A press in another pane with no artwork carried still only makes its document
 current. Page 14 of [the help page](https://help.adobe.com/archive/en_US/illustrator/cs4/illustrator_cs4_help.pdf)
 describes documents arranged side by side, with items dragged from one document into another.
@@ -1105,7 +1107,8 @@ and cancelling a transfer.
 before editing, targets the current editable insertion context (Paste Remembers Layers does
 not reroute a drag into a matching source layer), and uses the existing
 lossless paste resource pipeline: groups, editable paths/type, images, symbols and patterns
-travel together. Same-name conflicting swatches are added under unique names to preserve
+travel together. A compound path's member dragged without the others arrives as an ordinary path,
+and all its members arrive as the compound path, as Copy takes them. Same-name conflicting swatches are added under unique names to preserve
 source colours; pattern fills/strokes translate with the dropped artwork to preserve their alignment. The target receives one Undo/Redo step. Invalid or closed sources fail before
 editing. Existing artwork-to-panel drags retain their original behavior.
 

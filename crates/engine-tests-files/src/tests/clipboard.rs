@@ -2800,6 +2800,26 @@ fn a_drag_clip_takes_the_members_of_a_compound_path_as_a_copy_does() {
     }
 }
 
+/// A compound path's member dropped in another document arrives alone, as an ordinary path, and all its members arrive
+/// as the compound path. The source keeps its compound path.
+#[test]
+fn an_artwork_drop_takes_the_members_of_a_compound_path_as_a_copy_does() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 10.0, 10.0, 20.0, 20.0), rect(&mut s, 40.0, 10.0, 20.0, 20.0));
+    sel(&mut s, &[a, b]);
+    id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    let (uid, source) = (s.doc().unwrap().uid, doc(&s).clone());
+    for (ids, compound, width) in [(vec![a], false, 20.0), (vec![b, a], true, 50.0)] {
+        new_doc(&mut s);
+        s.execute("edit.dropSelection", &json!({"sourceDocument": uid, "ids": ids, "grab": [0, 0], "at": [5, 5]})).unwrap();
+        let placed = doc(&s).layers[0].children().unwrap();
+        assert_eq!(placed.len(), 1, "{ids:?}");
+        assert_eq!(matches!(placed[0].kind, NodeKind::Compound { .. }), compound, "{ids:?}");
+        assert_eq!(placed[0].geometric_bounds().unwrap().width(), width, "{ids:?}");
+    }
+    assert_eq!(*s.documents()[0].doc, source);
+}
+
 /// Art dropped in another document is stacked as in its own, each object once, whatever order the ids are in.
 #[test]
 fn artwork_drop_keeps_the_stacking_order_of_the_source() {
