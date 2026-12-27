@@ -796,8 +796,7 @@ impl Writer<'_> {
             && !self.symbol_paints_pattern(symbol)
             && !self.shows_itself(symbol)
             && (overrides.is_empty()
-                || serialized(overrides, MAX_OVERRIDES_BYTES).is_some()
-                    && sym.is_some_and(|s| self.changes_moved(s, overrides, held).is_some()))
+                || serialized(overrides, MAX_OVERRIDES_BYTES).is_some() && sym.is_some_and(|s| self.changes_moved(s, overrides, held).is_some()))
     }
 
     /// Does the art of symbol `name` show the symbol again, at any depth?
