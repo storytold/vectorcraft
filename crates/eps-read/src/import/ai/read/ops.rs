@@ -980,8 +980,7 @@ impl<'a> Reader<'a> {
     /// drawn look before it (all on `%_` lines inside another such object). Other markers end what
     /// follows an object.
     fn style_marker(&mut self, vals: &[V], hidden: bool) {
-        use crate::import::ai::brush::PathBrush;
-        use crate::import::ai::style::{ArtStyle, StyleItem};
+        use crate::import::ai::style::ArtStyle;
         let code = Self::nums(vals).last().copied().unwrap_or(0.0);
         let style = vals.iter().rev().find_map(|v| self.names.text(v)).unwrap_or_default();
         // A plugin's `XP` comes between an envelope's or a blend's art and its style, and an envelope of
@@ -1056,14 +1055,6 @@ impl<'a> Reader<'a> {
         // with the pen: the samples aren't read, and the brush draws such a stroke at the pen's
         // middle values.
         let sampled = self.pen_samples.contains(&object.id);
-        let follows_pen = |st: &ArtStyle| {
-            st.items.iter().any(|i| match i {
-                StyleItem::Stroke { brush: Some((_, PathBrush::Calligraphic(c))), .. } => {
-                    c.modes().iter().zip(c.variation).any(|(m, v)| m.follows_pen() && v != 0.0)
-                }
-                _ => false,
-            })
-        };
         let checks = (self.dash_checks, self.move_checks);
         let unchecked = centered && !self.styles.get(&style).is_some_and(|st| can_check_widths(object, st, self.in_brush_art, checks));
         // An envelope of type is the group of its drawn art until its type is laid out, and then takes
@@ -1081,7 +1072,7 @@ impl<'a> Reader<'a> {
         let turn = self.turned.filter(|(id, _)| *id == object.id).map_or(0.0, |(_, turn)| turn);
         // In a brush's art, a path or compound path with a Warp, shown or hidden, keeps its look too:
         // an Art brush bends no art with an effect.
-        let live = |st: &ArtStyle| !(self.in_brush_art && st.path_warp && matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }));
+        let live = |st: &ArtStyle| !(self.in_brush_art && warps_path(object, st));
         let paints = StylePaints {
             gradients: &self.gradients,
             patterns: &self.pattern_tiles,
@@ -5433,6 +5424,23 @@ fn draws_opaque(n: &Node, hidden: &HashSet<NodeId>, all: bool) -> bool {
         }
         _ => draws_with(n, hidden, all),
     }
+}
+
+/// Whether `st` has a Calligraphic brush with a setting that varies with the pen.
+fn follows_pen(st: &crate::import::ai::style::ArtStyle) -> bool {
+    use crate::import::ai::brush::PathBrush;
+    use crate::import::ai::style::StyleItem;
+    st.items.iter().any(|i| match i {
+        StyleItem::Stroke { brush: Some((_, PathBrush::Calligraphic(c))), .. } => {
+            c.modes().iter().zip(c.variation).any(|(m, v)| m.follows_pen() && v != 0.0)
+        }
+        _ => false,
+    })
+}
+
+/// Whether `object` is a path or compound path that `st` warps, shown or hidden.
+fn warps_path(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool {
+    st.path_warp && matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
 }
 
 /// Whether `n` draws when shown, skipping hidden or fully transparent children of its groups and
