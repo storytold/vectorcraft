@@ -111,18 +111,18 @@ impl Area {
 
 /// Channel `at` of the RGBA `pixels`.
 fn channel(pixels: &[u8], at: usize) -> Vec<f32> {
-    pixels.chunks_exact(4).map(|p| f32::from(p[at])).collect()
+    pixels.as_chunks::<4>().0.iter().map(|p| f32::from(p[at])).collect()
 }
 
 /// The premultiplied RGBA `pixels` with straight alpha.
 fn straight(pixels: &[u8]) -> Vec<u8> {
     let color = |v: u8, a: u8| if a == 0 { 0 } else { ((u32::from(v) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8 };
-    pixels.chunks_exact(4).flat_map(|p| [color(p[0], p[3]), color(p[1], p[3]), color(p[2], p[3]), p[3]]).collect()
+    pixels.as_chunks::<4>().0.iter().flat_map(|p| [color(p[0], p[3]), color(p[1], p[3]), color(p[2], p[3]), p[3]]).collect()
 }
 
 /// Whether masking `plain` by `shares` matches the feathered premultiplied RGBA pixels.
 fn mask_matches(plain: &[u8], soft: &[u8], shares: &[f32]) -> bool {
-    plain.chunks_exact(4).zip(soft.chunks_exact(4)).zip(shares).all(|((p, s), share)| {
+    plain.as_chunks::<4>().0.iter().zip(soft.as_chunks::<4>().0).zip(shares).all(|((p, s), share)| {
         let cover = share.round().clamp(0.0, 255.0) / 255.0;
         p.iter().zip(s).all(|(&before, &after)| (f32::from(before) * cover - f32::from(after)).abs() <= 4.0)
     })
