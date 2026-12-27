@@ -22,7 +22,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Overprint",
             [],
             None,
-            "{fill?: bool, stroke?: bool, item?: appearance item index|null, aligned?: bool (as appearance.setItem), ids?|id?, target?: \"object\"|\"contents\"} make fills and/or strokes overprint (Overprint Preview, Separations Preview) or knock out: item's, else every fill or stroke of the painted objects (groups: their contents; type: its characters too; a grayscale or 1-bit image colorized by paint.setFill: without item, the fill flags set whether its color overprints). Without item and ids, the Appearance panel's active item stands in when it is of that kind. A whole Live Paint group (also its contents with `item`) takes the fill flags on its faces and the stroke flags on its edges, and its hidden source paths keep theirs. A graph keeps the overprint of a series' marks, its axis lines and its labels when it is drawn again → {changed: objects}",
+            "{fill?: bool, stroke?: bool, item?: appearance item index|null, aligned?: bool (as appearance.setItem), ids?|id?, typePaths?: bool (requires ids or id: the fills and strokes of the type paths of that area type or type on a path, not its characters'; type that is hidden or locked is an error; item is then a row of the type path), target?: \"object\"|\"contents\"} make fills and/or strokes overprint (Overprint Preview, Separations Preview) or knock out: item's, else every fill or stroke of the painted objects (groups: their contents; type: its characters too; a grayscale or 1-bit image colorized by paint.setFill: without item, the fill flags set whether its color overprints). Without item and ids, the Appearance panel's active item stands in when it is of that kind. A whole Live Paint group (also its contents with `item`) takes the fill flags on its faces and the stroke flags on its edges, and its hidden source paths keep theirs. A graph keeps the overprint of a series' marks, its axis lines and its labels when it is drawn again → {changed: objects}",
             has_doc,
             set_overprint
         ),
@@ -290,6 +290,9 @@ pub(super) fn keeping_graph_overprint(d: &mut Document, roots: &[NodeId], run: i
 
 fn set_overprint(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.setOverprint";
+    if super::typepath::names_type_paths(p)? {
+        return set_type_path_overprint(s, p, C);
+    }
     let jobs = overprint_jobs(s, p, C, ["fill", "stroke"])?;
     if jobs.is_empty() {
         return Err(bad(C, "give `fill` and/or `stroke`"));
@@ -300,6 +303,33 @@ fn set_overprint(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(changed.len() + usize::from(kept))
     })?;
     Ok(json!({ "changed": changed.len() }))
+}
+
+/// `object.setOverprint` with `typePaths: true`: the fills and strokes of the type paths of the type
+/// in `ids` or `id`, the `item` one or every one of each kind given. With `aligned`, `item` is a row
+/// of the first type path, and each other one's equal row changes ([`super::typepath::row_items`]).
+fn set_type_path_overprint(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
+    let ids = super::typepath::targets(s, p)?;
+    let rows = kinds(p, cmd, ["fill", "stroke"])?
+        .into_iter()
+        .map(|(fill, on)| Ok((fill, on, super::typepath::row_items(s, p, &ids, fill, cmd)?)))
+        .collect::<Result<Vec<_>>>()?;
+    if rows.is_empty() {
+        return Err(bad(cmd, "give `fill` and/or `stroke`"));
+    }
+    let changed = super::typepath::edit(s, &ids, "Overprint", |ap, id, _| {
+        for (fill, on, indices) in &rows {
+            // A type path without the equal row stays as it is.
+            let Some(index) = indices.get(&id) else { continue };
+            for (i, item) in ap.items.iter_mut().enumerate() {
+                if index.map_or(item.is_fill() == *fill, |x| x == i) {
+                    *item.overprint_mut() = *on;
+                }
+            }
+        }
+        Ok(())
+    })?;
+    Ok(json!({ "changed": changed }))
 }
 
 fn attributes(s: &Session, p: &Value) -> Result<AttributesInfo> {
