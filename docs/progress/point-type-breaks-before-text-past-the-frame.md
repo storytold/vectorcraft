@@ -1,0 +1,1 @@
+Convert To Point Type starts a new line at the first text that the frame had no room for (VectorCraft's own rule). Before, that text ran on in the last visible line. When that line ends inside a word, the hyphen drawn there becomes text, as at every other line of the frame.

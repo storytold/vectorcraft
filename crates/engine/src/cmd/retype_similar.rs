@@ -104,7 +104,8 @@ impl SimilarSearch {
         } else if pieces.iter().any(|pc| pc.other.is_some()) {
             let ranked = super::fonts::rank_pieces(db, &self.content, (pieces.clone(), truncated), None, false, None, self.area)?;
             truncated = ranked.limited;
-            read = ranked.from.into_iter().collect::<BTreeSet<usize>>();
+            // A shape centered in the area counts whole when none of the letters it reads as does.
+            read = ranked.from.into_iter().chain(ranked.outside).collect::<BTreeSet<usize>>();
             &read
         } else {
             return Ok((pieces, truncated));

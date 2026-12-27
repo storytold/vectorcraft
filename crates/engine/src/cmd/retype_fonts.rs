@@ -388,6 +388,9 @@ pub(super) struct RankedPieces {
     /// Which of the pieces given, from 0 in paint order, each one is, or, for letters that touch in an
     /// image or are united in an outline, is a letter of.
     pub(super) from: Vec<usize>,
+    /// Which of the pieces given are read as letters that all lie outside the area: none of `pieces` is from
+    /// them. Those in an image's other ink are not listed.
+    pub(super) outside: Vec<usize>,
     /// The fonts, unranked.
     pub(super) ranked: Vec<Ranked>,
     pub(super) installed: Installed,
@@ -439,7 +442,7 @@ pub(super) fn rank_pieces(
     let (united, left) = super::united::read(&super::touching::Search { tolerance: super::united::TOLERANCE, ..search }, &mut room, true, compared)?;
     limited |= left;
     read.extend(united.into_iter().filter_map(super::united::United::into_touching));
-    let super::touching::Separated { pieces, from, matches, .. } = super::touching::separated(pieces, read, area);
+    let super::touching::Separated { pieces, from, matches, outside, .. } = super::touching::separated(pieces, read, area);
     let other = {
         let fits = |(from, ms): (&usize, &Option<Vec<GlyphMatch>>)| match ms {
             Some(ms) => !ms.is_empty(),
@@ -480,8 +483,9 @@ pub(super) fn rank_pieces(
     let of: HashMap<usize, &Vec<GlyphMatch>> = apart.iter().map(|(path, ms)| (Hit::address(path), *ms)).collect();
     let letters: Vec<&BezPath> = apart.iter().map(|(path, _)| *path).collect();
     let _ = rank(&letters, &mut ranked, |path| of.get(&Hit::address(path)).map(|ms| ms.to_vec()).unwrap_or_default());
-    let from = from.into_iter().map(|i| numbers.get(i).copied().unwrap_or(i)).collect();
-    Ok(RankedPieces { pieces, from, ranked, installed, limited })
+    let numbered = |of: Vec<usize>| -> Vec<usize> { of.into_iter().map(|i| numbers.get(i).copied().unwrap_or(i)).collect() };
+    let (from, outside) = (numbered(from), numbered(outside));
+    Ok(RankedPieces { pieces, from, outside, ranked, installed, limited })
 }
 
 /// The shapes `type.retypeFonts` and `type.retypeScan` compare for the selected `roots` of `d`, those in

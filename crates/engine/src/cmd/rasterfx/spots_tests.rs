@@ -83,6 +83,36 @@ fn check_text_frame_effect(effect: Effect, on_fill: bool) {
     assert_eq!(coverage_at(&plate, plate_art), 0, "the frame effect adds no spot ink");
 }
 
+/// The process colors of a mesh piece between CMYK corners and corners in a spot ink are the CMYK
+/// corners' inks alone, by their share of the piece.
+#[test]
+fn a_mesh_piece_beside_a_spot_corner_keeps_its_process_inks() {
+    use vectorcraft_doc::live::{GradientMesh, MeshAppearance, mesh_quad_nodes};
+    let mut d = document();
+    let mut mesh =
+        GradientMesh::for_path(&shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), 1, 1, Color::cmyk(1.0, 0.2, 0.0, 0.0), MeshAppearance::Flat, 0.0)
+            .unwrap();
+    for r in 0..=1 {
+        let i = mesh.idx(r, 0);
+        mesh.points[i].set_paint(&ink());
+    }
+    let pieces = vectorcraft_doc::with_mesh_inks(|name| name == "Ink", || mesh_quad_nodes(&mesh, 4));
+    assert_eq!(pieces.len(), 16);
+    let art = Node::new(d.alloc_id(), NodeKind::Group { children: pieces.into_iter().map(Arc::new).collect(), clip: false });
+    let (_, process) = Spots::of(&d, &art).unwrap().process(&d, &art);
+    let children = process.children().unwrap();
+    assert_eq!(children.len(), 16);
+    for (i, piece) in children.iter().enumerate() {
+        let Some(Paint::Solid { color: Color::Cmyk { c, m, y, k }, .. }) = piece.appearance.fill().map(|f| &f.paint) else {
+            panic!("piece {i}: {:?}", piece.appearance.items)
+        };
+        let share = ((i % 4) as f32 + 0.5) / 4.0;
+        for (got, want) in [(*c, share), (*m, 0.2 * share), (*y, 0.0), (*k, 0.0)] {
+            assert!((got - want).abs() < 1e-5, "piece {i}: {got}, not {want}");
+        }
+    }
+}
+
 #[test]
 fn a_text_frame_shadow_stays_in_process_colors() {
     check_text_frame_effect(

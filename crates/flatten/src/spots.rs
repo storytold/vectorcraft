@@ -366,9 +366,11 @@ impl Spots {
                 // Registration carries the mixed coverage through the regular plate recolor.
                 Paint::Solid { color: Color::BLACK, swatch: Some(REGISTRATION.into()), tint }
             } else {
+                // A corner in a spot ink adds no process ink: no CMYK ink, so that CMYK corners mix as inks.
+                let no_ink = Color::cmyk(0.0, 0.0, 0.0, 0.0);
                 let colors = corners.each_ref().map(|(color, name, tint)| {
                     let name = name.as_deref();
-                    self.process_for_spot(name, None).map_or((*color, name, *tint), |color| (color, None, 1.0))
+                    self.process_for_spot(name, None).map_or((*color, name, *tint), |_| (no_ink, None, 1.0))
                 });
                 Paint::solid(GradientMesh::mix_colors(colors, weights.map(f64::from)).0)
             };
