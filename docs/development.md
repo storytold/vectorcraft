@@ -728,6 +728,14 @@ Neither rule reads code that only test builds have, and neither follows a search
 
 - `refused-boolean` reports `area` of a `boolean` or `boolean_n` in the code that ships, written as its argument or through one local. Use `try_boolean` or `try_boolean_n` with `try_area`, and decide what the error means: a command that changes art stops with it and leaves the document as it was, and a check that must not lose art takes the shapes to overlap. The rule does not follow a second local, a parameter or a helper, and it does not report a result tested with `is_empty`, so check for those in review. Where the shapes cannot be refused, write `// test-lint: allow refused-boolean <reason>` on the line above.
 
+### Files copied in memory
+
+`copied-file` also reads the code that ships. It reports a function that gets bytes as a `&[u8]` and copies all of them to keep them, such as `app.file = Arc::new(bytes.to_vec())` or `DialogFile::new(bytes.to_vec())`. The caller still holds the bytes, so a large file is in memory twice. Take the file as an `&Arc<Vec<u8>>` and share it with `Arc::clone`. A type that holds the bytes itself, such as `DialogFile`, needs to store an `Arc<Vec<u8>>` to share them this way.
+
+The rule also reports a copy that `.into()` turns into a type that shares its bytes, such as `data: native.to_vec().into()`. It reads the `bytes` field of another value in the same way as a parameter, for example `blob.bytes.to_vec().into()`, also through a local such as `let bytes = blob.bytes.as_slice();`. An image holds its file in an `Arc`, so write `blob.bytes.clone().into()`.
+
+The rule does not report a copy of part of the bytes. It does not find a copy named by a `let` before it goes into the `Arc`. It also does not find `Arc::from(bytes)`. It does not check the type that `.into()` makes, or the type of a `bytes` field. When the bytes are few, no caller holds an `Arc`, or the copy is a buffer that the function changes, write `// test-lint: allow copied-file <reason>` on the line above the copy.
+
 ## Tests
 
 Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifiers. `Mods::CMD` is the platform command key, and `Mods::CTRL` is physical Control. Use the fixture context's platform when simulating another operating system. Test both macOS and Windows when a shortcut distinguishes the two keys.
