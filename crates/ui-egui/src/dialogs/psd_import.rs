@@ -27,7 +27,7 @@ use craft::ui::display::Text;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::env::Label;
 use serde_json::{Value, json};
-use vectorcraft_engine::cmd::fileio::{self, PsdLayerComp};
+use vectorcraft_engine::cmd::fileio::{self, FileBytes, PsdLayerComp};
 
 use super::host::open_held;
 use super::import_pdf::{DialogFile, other_place_params, place_source, with_file};
@@ -136,12 +136,12 @@ pub(super) fn asks(bytes: &[u8]) -> bool {
     question(bytes).is_some()
 }
 
-/// Open `bytes` (or place them with the `file.place` params `place`) through the dialog when they
-/// are a PSD or PSB file with [`MIN_LAYERS`] layers or more, with slices or with layers and layer
+/// Open `file` (or place it with the `file.place` params `place`) through the dialog when it
+/// is a PSD or PSB file with [`MIN_LAYERS`] layers or more, with slices or with layers and layer
 /// comps, or with unreadable layer comps. Returns false for other files
 /// (the loader then opens or places the file, or says why it can't).
-pub fn offer(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, place: Option<&Value>) -> bool {
-    let Some(Question { info, comps, comps_error }) = question(bytes) else { return false };
+pub fn offer(app: &mut VectorcraftApp, name: &str, file: FileBytes<'_>, path: Option<String>, place: Option<&Value>) -> bool {
+    let Some(Question { info, comps, comps_error }) = question(file.bytes()) else { return false };
     let comps: Arc<[PsdLayerComp]> = comps.into();
     let (layers, hidden, slices) = last_choices(app);
     let has_slices = info.slices > 0;
@@ -158,7 +158,7 @@ pub fn offer(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<St
         place: place.map(|p| other_place_params(p, &["layers", "hiddenLayers", "layerComp", "importSlices"])),
         name: name.to_string(),
         path,
-        file: DialogFile::new(bytes.to_vec()),
+        file: DialogFile::new(file.to_shared()),
         has_slices,
     };
     let token = source.file.token;
@@ -179,7 +179,7 @@ pub fn offer_place(app: &mut VectorcraftApp, p: &Value) -> bool {
         return false;
     }
     let Some((name, bytes, path)) = place_source(app, p, |ext| matches!(ext, "psd" | "pdd" | "psb")) else { return false };
-    offer(app, &name, &bytes, path, Some(p))
+    offer(app, &name, (&bytes).into(), path, Some(p))
 }
 
 /// The PSD Import Options chosen last (layers, hidden layers, slices), at first Convert Layers to

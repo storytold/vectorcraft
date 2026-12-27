@@ -111,13 +111,13 @@ pub(crate) use load::page_or_editing_data;
 pub(crate) use load::samples_png;
 pub(crate) use load::source;
 pub(crate) use load::wait_for_native_type_fonts;
+pub use load::{
+    FileBytes, Loaded, OLD_INK_COLORS, RasterImage, ReadFile, TemplatePrefs, detect, file_name, gives_import_options, load, load_with, open_bytes,
+    open_bytes_with, open_read, open_template, raster_image, read_file_for_open, read_for_open, read_for_open_asking, read_for_template,
+    read_shared_for_open, read_shared_for_template, share_file, texture_image,
+};
 pub(crate) use load::{InkColors, images_read, kept_bytes, lost_images, with_ink_colors};
 pub(crate) use load::{KnownFiles, check_files_not_lossy_overwrite, check_not_lossy_overwrite, same_file};
-pub use load::{
-    Loaded, OLD_INK_COLORS, RasterImage, ReadFile, TemplatePrefs, detect, file_name, gives_import_options, load, load_with, open_bytes,
-    open_bytes_with, open_read, open_template, raster_image, read_for_open, read_for_open_asking, read_for_template, read_shared_for_open,
-    read_shared_for_template, share_file, texture_image,
-};
 pub(crate) use load::{PSD_KEEP_SPOTS, PSD_MERGED_AFTER_SPOT_DAMAGE, psd_comp_spot_note, psd_composite, psd_composite_before_layers, psd_spot_image};
 pub use load::{losses_summary, lossy_source, overwrite_losses, source_overwrite_losses};
 #[cfg(test)]
@@ -133,7 +133,7 @@ pub(crate) use native::preview_png;
 pub(crate) use native::small_preview_png;
 pub use native::with_compression_pref;
 pub(crate) use pdfimport::opened_page_document;
-pub use pdfimport::{LoadOptions, carries_copy, page_document, pages_can_link};
+pub use pdfimport::{LoadOptions, carries_copy, page_document, pages_can_link, shared_page_document};
 pub(crate) use psdcomps::chosen as psd_chosen_comp;
 pub use psdcomps::{CompChoice as PsdCompChoice, LayerComp as PsdLayerComp, comps as psd_layer_comps};
 pub(crate) use psdlayers::import_active as psd_layers;

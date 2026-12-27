@@ -17,6 +17,7 @@ use craft::ui::contract::Bind;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::env::Label;
 use serde_json::{Value, json};
+use vectorcraft_engine::cmd::fileio::FileBytes;
 
 use super::host::open_held;
 use crate::VectorcraftApp;
@@ -123,15 +124,15 @@ pub(super) fn asks(app: &VectorcraftApp, name: &str, bytes: &[u8], p: &Value) ->
         && app.ui_ctx.is_some()
 }
 
-/// File › Open of the file `name` holding `bytes` (read from `path`) with `document.open`'s params
+/// File › Open of the file `name` holding `file` (read from `path`) with `document.open`'s params
 /// `p` asks how to read it first (true) when it is a text file with a question ([`asks`]): OK opens
 /// it as a new document with the options and remembers them for the next text file, and an error
 /// keeps the dialog open. The dialog starts from the options confirmed last.
-pub(super) fn offer_open(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, p: &Value) -> bool {
-    if !asks(app, name, bytes, p) {
+pub(super) fn offer_open(app: &mut VectorcraftApp, name: &str, file: FileBytes<'_>, path: Option<String>, p: &Value) -> bool {
+    if !asks(app, name, file.bytes(), p) {
         return false;
     }
-    let (name, bytes, params) = (name.to_string(), bytes.to_vec(), p.clone());
+    let (name, bytes, params) = (name.to_string(), file.to_shared(), p.clone());
     let ctx = app.ui_ctx.clone().unwrap_or_default();
     let dialog = HostedParamDialog::new(&ctx, KIND, starting_fields(app), build).held_ok();
     open_held(app, dialog, move |app, result| {

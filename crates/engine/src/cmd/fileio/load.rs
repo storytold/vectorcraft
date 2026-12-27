@@ -448,14 +448,17 @@ pub(super) fn refit_ai_layers(
 /// is read, its first note saying why. Else `e`: as it is when pages are picked, layers or the
 /// editing data are off, or the file has no editing data, and followed by why when the file has
 /// editing data that can't be read. Its type is outlines when `opts` asks.
-pub(super) fn without_pdf_part(bytes: &[u8], opts: &LoadOptions, e: EngineError) -> Result<(Document, Vec<String>)> {
+pub(super) fn without_pdf_part(file: FileBytes<'_>, opts: &LoadOptions, e: EngineError) -> Result<(Document, Vec<String>)> {
     vectorcraft_doc::cancel::check()?;
     if opts.pages.is_some() || !opts.layers || !opts.editing_data || matches!(e, EngineError::Cancelled) {
         return Err(e);
     }
-    let read = vectorcraft_pdf::read_illustrator_data_without_pdf_part_with(bytes, opts.password.as_deref(), |private| {
-        vectorcraft_eps::decode_ai_private(private)
-    })
+    let password = opts.password.as_deref();
+    let decode = |private: &mut dyn std::io::Read| vectorcraft_eps::decode_ai_private(private);
+    let read = match file {
+        FileBytes::Borrowed(bytes) => vectorcraft_pdf::read_illustrator_data_without_pdf_part_with(bytes, password, decode),
+        FileBytes::Shared(bytes) => vectorcraft_pdf::read_shared_illustrator_data_without_pdf_part_with(bytes, password, decode),
+    }
     .and_then(|private| {
         private.map(|p| p.data.and_then(|data| vectorcraft_eps::ai_alone_on_page_decoded(&data, p.trim, p.user_unit, opts.legacy_names))).transpose()
     });
@@ -1300,10 +1303,11 @@ pub(super) fn bind_type_left_in_flow(doc: &mut Document, flowed: &[FlowedThread]
 /// that option in the native attachment; its PDF pages can still draw backgrounds or marks. Either
 /// way the type of a VectorCraft document the file carries follows `textAs` too. `textAsDefault`
 /// never applies here. So too, read with `opts` but every page, for the first page of a `.ai` or PDF
-/// whose PDF part can't be read and whose editing copy reads; the error of any other page stays.
+/// whose PDF part can't be read and whose editing copy reads; the error of any other page stays. A
+/// shared `file` is read again without a copy of it.
 pub(crate) fn page_or_editing_data(
     name: &str,
-    bytes: &[u8],
+    file: FileBytes<'_>,
     opened: Option<&vectorcraft_pdf::Opened>,
     opts: &LoadOptions,
     page_index: usize,
@@ -1325,12 +1329,12 @@ pub(crate) fn page_or_editing_data(
         Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
         Err(e) if is_placeholder(&e) => {
             let whole = LoadOptions { password: opts.password.clone(), legacy_names: opts.legacy_names, text_as: opts.text_as, ..Default::default() };
-            let l = load_with(name, bytes, &whole)?;
+            let l = load_through(name, file, &whole, None)?;
             // Opening restores a VectorCraft document with its type; art taken from it follows `textAs`.
             let (doc, notes) = if l.restored { restored_for_place(l.doc, l.warnings, opts) } else { (l.doc, l.warnings) };
             Ok((doc, notes, true))
         }
-        Err(e) if page_index == 0 => match load_with(name, bytes, &LoadOptions { pages: None, ..opts.clone() }) {
+        Err(e) if page_index == 0 => match load_through(name, file, &LoadOptions { pages: None, ..opts.clone() }, None) {
             Ok(l) if l.editing_data => Ok((l.doc, l.warnings, true)),
             Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
             _ => Err(e),
@@ -1410,11 +1414,16 @@ fn load_to_open(name: &str, file: FileBytes<'_>, opts: &LoadOptions) -> Result<L
     load_through(name, file, opts, Some(&vectorcraft_color::cms::working()))
 }
 
+/// Whether `bytes`, a whole file, has spare room of more than an eighth of the file.
+fn has_excess_capacity(bytes: &Vec<u8>) -> bool {
+    bytes.capacity() - bytes.len() > bytes.len() / 8
+}
+
 /// The file `bytes`, to share with what reads it ([`read_shared_for_open`]). Spare room of more than
 /// an eighth of the file at the end of its buffer is given back first: a document that keeps the
 /// buffer would keep that too.
 pub fn share_file(mut bytes: Vec<u8>) -> Arc<Vec<u8>> {
-    if bytes.capacity() - bytes.len() > bytes.len() / 8 {
+    if has_excess_capacity(&bytes) {
         bytes.shrink_to_fit();
     }
     Arc::new(bytes)
@@ -1422,24 +1431,60 @@ pub fn share_file(mut bytes: Vec<u8>) -> Arc<Vec<u8>> {
 
 /// The bytes of a file being read. A PDF's reader, an image that keeps its file's bytes and a read
 /// that may decode the file again each hold the whole file.
-#[derive(Clone, Copy)]
-pub(super) enum FileBytes<'a> {
+#[derive(Clone, Copy, Debug)]
+pub enum FileBytes<'a> {
     /// Each of them holds a copy.
     Borrowed(&'a [u8]),
     /// Each of them holds this buffer.
     Shared(&'a Arc<Vec<u8>>),
 }
 
+impl<'a> From<&'a [u8]> for FileBytes<'a> {
+    fn from(bytes: &'a [u8]) -> Self {
+        Self::Borrowed(bytes)
+    }
+}
+
+impl<'a, const N: usize> From<&'a [u8; N]> for FileBytes<'a> {
+    fn from(bytes: &'a [u8; N]) -> Self {
+        Self::Borrowed(bytes)
+    }
+}
+
+impl<'a> From<&'a Vec<u8>> for FileBytes<'a> {
+    fn from(bytes: &'a Vec<u8>) -> Self {
+        Self::Borrowed(bytes)
+    }
+}
+
+impl<'a> From<&'a Arc<Vec<u8>>> for FileBytes<'a> {
+    fn from(bytes: &'a Arc<Vec<u8>>) -> Self {
+        Self::Shared(bytes)
+    }
+}
+
 impl<'a> FileBytes<'a> {
-    pub(super) fn bytes(self) -> &'a [u8] {
+    /// The file's bytes.
+    pub fn bytes(self) -> &'a [u8] {
         match self {
             Self::Borrowed(bytes) => bytes,
             Self::Shared(bytes) => bytes.as_slice(),
         }
     }
 
+    /// Returns the file bytes to keep after this read. Reuses a shared buffer if its spare capacity
+    /// is at most one eighth of the file size. Copies borrowed bytes and shared bytes with more
+    /// spare capacity.
+    pub fn to_shared(self) -> Arc<Vec<u8>> {
+        match self {
+            Self::Borrowed(bytes) => Arc::new(bytes.to_vec()),
+            Self::Shared(bytes) if has_excess_capacity(bytes) => Arc::new(bytes.to_vec()),
+            Self::Shared(bytes) => Arc::clone(bytes),
+        }
+    }
+
     /// The file read as a PDF.
-    fn open_pdf(self, password: Option<&str>) -> std::result::Result<vectorcraft_pdf::Opened, vectorcraft_pdf::PdfError> {
+    pub fn open_pdf(self, password: Option<&str>) -> std::result::Result<vectorcraft_pdf::Opened, vectorcraft_pdf::PdfError> {
         match self {
             Self::Borrowed(bytes) => vectorcraft_pdf::open_pdf(bytes, password),
             Self::Shared(bytes) => vectorcraft_pdf::open_shared_pdf(bytes, password),
@@ -1753,7 +1798,7 @@ fn load_through(
                     // alone where it reads, else the error.
                     Err(e) => {
                         drop(layers);
-                        without_pdf_part(bytes, recovery_opts, e).inspect(|_| {
+                        without_pdf_part(file, recovery_opts, e).inspect(|_| {
                             editing_data = true;
                             editor_copy = true;
                             text_as = recovery_opts.text_as;
@@ -2580,8 +2625,8 @@ pub fn read_for_open_asking(
     read_file_for_open(name, FileBytes::Borrowed(bytes), path, p, update_links, low_res_proxy_eps, ask)
 }
 
-/// [`read_for_open_asking`] of `input`.
-fn read_file_for_open(
+/// [`read_for_open_asking`] of `input`: a shared file is read as [`read_shared_for_open`] reads it.
+pub fn read_file_for_open(
     name: &str,
     input: FileBytes<'_>,
     path: Option<String>,

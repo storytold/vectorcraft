@@ -29,11 +29,73 @@ fn a_cancelled_open_does_not_recover_from_editing_data() {
     let pdf_error = vectorcraft_pdf::import(&bytes).unwrap_err();
     assert!(matches!(pdf_error, vectorcraft_pdf::PdfError::Parse(_)), "{pdf_error:?}");
     let opts = LoadOptions::default();
-    assert!(super::load::without_pdf_part(&bytes, &opts, super::err(&pdf_error)).is_ok());
+    assert!(super::load::without_pdf_part((&bytes).into(), &opts, super::err(&pdf_error)).is_ok());
     let token = CancelToken::new();
     token.cancel();
-    let read = cancel::scope(&token, None, || super::load::without_pdf_part(&bytes, &opts, super::err(&pdf_error)));
+    let read = cancel::scope(&token, None, || super::load::without_pdf_part((&bytes).into(), &opts, super::err(&pdf_error)));
     assert!(matches!(read, Err(crate::EngineError::Cancelled)), "{read:?}");
+}
+
+/// A shared `.ai` whose PDF part can't be read gives the same art from its editing data as a
+/// borrowed one, and is let go once it is read.
+#[test]
+fn a_shared_file_recovers_from_its_editing_data_as_a_borrowed_one() {
+    use std::sync::Arc;
+    use vectorcraft_testkit::ai;
+    let bytes = Arc::new(ai::ai(&ai::sample_data(), "0 0 1 rg 10 10 20 20 re f (unfinished"));
+    let recover = |file: FileBytes<'_>| super::load::without_pdf_part(file, &LoadOptions::default(), super::err("unread")).unwrap();
+    let (shared, notes) = recover((&bytes).into());
+    let (borrowed, borrowed_notes) = recover(bytes.as_slice().into());
+    assert!(shared.layers.iter().any(|l| l.children().is_some_and(|c| !c.is_empty())), "the editing data has art");
+    assert_eq!((shared.layers, notes), (borrowed.layers, borrowed_notes));
+    assert_eq!(Arc::strong_count(&bytes), 1);
+}
+
+/// A page of a shared PDF reads as the page of a borrowed one, with its password, and the file is let
+/// go once it is read.
+#[test]
+fn a_page_of_a_shared_file_reads_as_of_a_borrowed_one() {
+    use std::sync::Arc;
+    let bytes = Arc::new(pdf(&[PdfPage::new(100.0, 50.0, ""), PdfPage::new(80.0, 40.0, "1 0 0 rg 5 5 20 20 re f")], Some("pw")));
+    let opts = LoadOptions { password: Some("pw".into()), ..Default::default() };
+    let (shared, notes) = shared_page_document(&bytes, 1, &opts).unwrap();
+    let (borrowed, borrowed_notes) = page_document(&bytes, 1, &opts).unwrap();
+    assert_eq!(shared.artboards[0].rect.width(), 80.0);
+    assert_eq!((shared.layers, notes), (borrowed.layers, borrowed_notes));
+    assert_eq!(Arc::strong_count(&bytes), 1);
+    let locked = shared_page_document(&bytes, 1, &LoadOptions::default()).unwrap_err();
+    assert_eq!(locked.to_string(), page_document(&bytes, 1, &LoadOptions::default()).unwrap_err().to_string());
+}
+
+/// Place's preview of a shared `.ai` whose page can't be read shows its editing data, as that of a
+/// borrowed one, and lets the file go.
+#[test]
+fn a_preview_of_a_shared_file_recovers_as_of_a_borrowed_one() {
+    use crate::cmd::place::pdf_preview_document;
+    use std::sync::Arc;
+    use vectorcraft_testkit::ai;
+    let bytes = Arc::new(ai::ai(&ai::sample_data(), "0 0 1 rg 10 10 20 20 re f (unfinished"));
+    let opts = LoadOptions::default();
+    let shared = pdf_preview_document("art.ai", &bytes, None, 0, &opts).expect("the editing data's art");
+    let borrowed = pdf_preview_document("art.ai", bytes.as_slice(), None, 0, &opts).unwrap();
+    assert_eq!((shared.artboards[0].rect, shared.layers), (borrowed.artboards[0].rect, borrowed.layers));
+    assert_eq!(Arc::strong_count(&bytes), 1);
+}
+
+/// A canceled preview of a shared file ends before the file is read as a PDF.
+#[test]
+fn a_canceled_page_of_a_shared_file_is_not_read() {
+    use std::sync::Arc;
+    use vectorcraft_doc::cancel::{self, CancelToken};
+    let bytes = Arc::new(three_pages());
+    let token = CancelToken::new();
+    token.cancel();
+    let mark = vectorcraft_pdf::read_mark();
+    let opts = LoadOptions::default();
+    let read = cancel::scope(&token, None, || shared_page_document(&bytes, 0, &opts));
+    assert!(matches!(read, Err(crate::EngineError::Cancelled)), "{read:?}");
+    assert!(cancel::scope(&token, None, || crate::cmd::place::pdf_preview_document("three.pdf", &bytes, None, 0, &opts)).is_none());
+    assert_eq!(vectorcraft_pdf::reads_of_since(&bytes, mark), 0);
 }
 
 /// A canceled read of the editing data of a `.ai` saved without PDF compatibility is a cancel, not
@@ -59,7 +121,7 @@ fn a_canceled_page_read_does_not_retry_the_file() {
     let opts = LoadOptions::default();
     let recover = |error| {
         let mark = vectorcraft_pdf::read_mark();
-        let read = page_or_editing_data("pages.pdf", &bytes, None, &opts, 0, Err(error));
+        let read = page_or_editing_data("pages.pdf", (&bytes).into(), None, &opts, 0, Err(error));
         assert_eq!(vectorcraft_pdf::reads_of_since(&bytes, mark), 0);
         assert!(matches!(read, Err(EngineError::Cancelled)), "{read:?}");
     };
@@ -77,7 +139,7 @@ fn cancellation_during_a_page_retry_replaces_the_original_page_error() {
 
     let bytes = three_pages();
     let opts = LoadOptions::default();
-    let retry = || page_or_editing_data("pages.pdf", &bytes, None, &opts, 0, Err(super::err("original page error")));
+    let retry = || page_or_editing_data("pages.pdf", (&bytes).into(), None, &opts, 0, Err(super::err("original page error")));
     assert_eq!(retry().unwrap_err().to_string(), "original page error");
 
     let token = CancelToken::new();

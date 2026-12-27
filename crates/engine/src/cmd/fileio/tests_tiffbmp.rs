@@ -244,6 +244,27 @@ fn a_shared_file_is_held_once_while_it_opens() {
     assert_eq!(Arc::strong_count(&inks), 1);
 }
 
+/// A file held past its read is the shared buffer itself, except one with much spare room at its end.
+#[test]
+fn to_shared_copies_borrowed_bytes_and_buffers_with_excess_capacity() {
+    use std::sync::Arc;
+
+    let bytes = b"abc";
+    let shared = Arc::new(bytes.to_vec());
+    assert!(Arc::ptr_eq(&FileBytes::Shared(&shared).to_shared(), &shared));
+
+    let mut roomy = Vec::with_capacity(4096);
+    roomy.extend_from_slice(bytes);
+    let roomy = Arc::new(roomy);
+    let compact = FileBytes::Shared(&roomy).to_shared();
+    assert_eq!(compact.as_slice(), bytes);
+    assert_eq!(compact.capacity(), compact.len());
+
+    let borrowed = FileBytes::Borrowed(bytes).to_shared();
+    assert_eq!(borrowed.as_slice(), bytes);
+    assert_ne!(borrowed.as_ptr(), bytes.as_ptr());
+}
+
 /// Placing a file read apart from the session, and pasting a bitmap another app copied, decode it again
 /// for a change of the color settings only when its inks became RGB in colors the change gives others,
 /// as opening it does.

@@ -49,7 +49,7 @@ use craft::ui::runtime::env::{Env, Label};
 use craft::ui::sections::{DialogRole, FooterButton};
 use craft::ui::text::NumberField;
 use serde_json::{Value, json};
-use vectorcraft_engine::cmd::fileio;
+use vectorcraft_engine::cmd::fileio::{self, FileBytes};
 use vectorcraft_pdf::{Choice, CropTo, PdfError, TextAs};
 
 use crate::VectorcraftApp;
@@ -60,16 +60,18 @@ pub(super) const KIND: &str = "importPdf";
 /// The longest side of the rendered page preview, in points; the picture shows it at its token size.
 const PREVIEW_PX: f64 = 200.0;
 
-/// The file an import dialog reads (Import PDF, DXF Import Options).
+/// The file an import dialog reads (Import PDF, DXF Import Options, PSD Import Options).
 #[derive(Debug, Default)]
 pub struct DialogFile {
-    pub bytes: Vec<u8>,
+    /// The file's bytes, shared with what reads them.
+    pub bytes: Arc<Vec<u8>>,
     /// Unique per file the dialog opened (keys its preview).
     pub(super) token: u64,
 }
 
 impl DialogFile {
-    pub fn new(bytes: Vec<u8>) -> Arc<Self> {
+    /// The file `bytes`, with a token of its own.
+    pub fn new(bytes: Arc<Vec<u8>>) -> Arc<Self> {
         static TOKEN: AtomicU64 = AtomicU64::new(0);
         Arc::new(Self { bytes, token: TOKEN.fetch_add(1, Ordering::Relaxed) })
     }
@@ -91,14 +93,17 @@ impl PartialEq for DialogFile {
 
 /// The file `file.place` params `p` name when it is one `wanted` takes by its extension (a path,
 /// read through the app's services) or given as `dataBase64` → (name, bytes, path).
-pub(super) fn place_source(app: &VectorcraftApp, p: &Value, wanted: impl Fn(&str) -> bool) -> Option<(String, Vec<u8>, Option<String>)> {
+pub(super) fn place_source(app: &VectorcraftApp, p: &Value, wanted: impl Fn(&str) -> bool) -> Option<(String, Arc<Vec<u8>>, Option<String>)> {
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     match (s("path"), s("dataBase64")) {
         (Some(path), _) if wanted(&fileio::extension(path)) => {
             let bytes = app.services.read.as_ref().and_then(|r| r(path).ok())?;
-            Some((path.to_string(), bytes, Some(path.to_string())))
+            Some((path.to_string(), fileio::share_file(bytes), Some(path.to_string())))
         }
-        (None, Some(b64)) => Some((s("name").unwrap_or("Untitled").to_string(), vectorcraft_format::base64_decode(b64)?, None)),
+        (None, Some(b64)) => {
+            let bytes = fileio::share_file(vectorcraft_format::base64_decode(b64)?);
+            Some((s("name").unwrap_or("Untitled").to_string(), bytes, None))
+        }
         _ => None,
     }
 }
@@ -240,7 +245,7 @@ impl State {
     /// Reads the file with the typed password. `Ok(true)` when the file has pages to pick; `Ok(false)` when OK
     /// goes straight on to open or place it.
     fn unlock(&mut self) -> Result<bool, String> {
-        let opened = vectorcraft_pdf::open_pdf(&self.file.bytes, self.password().as_deref()).map_err(|e| e.to_string())?;
+        let opened = vectorcraft_pdf::open_shared_pdf(&self.file.bytes, self.password().as_deref()).map_err(|e| e.to_string())?;
         self.locked = false;
         self.page_count = opened.page_count();
         // Unlocked, a PDF that carries an editor's copy of its art or a VectorCraft document is told
@@ -626,16 +631,16 @@ struct Question {
     locked: bool,
 }
 
-/// The question [`offer`] asks about `bytes`, to place the file (`placing`) or to open it; `None`
+/// The question [`offer`] asks about `file`, to place the file (`placing`) or to open it; `None`
 /// when there is none.
-fn question(name: &str, bytes: &[u8], placing: bool) -> Option<Question> {
-    let format = fileio::detect(name, bytes).map(|f| f.id).filter(|id| matches!(*id, "pdf" | "ai" | "ait"))?;
+fn question(name: &str, file: FileBytes<'_>, placing: bool) -> Option<Question> {
+    let format = fileio::detect(name, file.bytes()).map(|f| f.id).filter(|id| matches!(*id, "pdf" | "ai" | "ait"))?;
     // A file carrying its VectorCraft document (a saved .ai, or a PDF saved with Preserve Editing)
     // opens as that document, every artboard and layer: there are no pages to pick. So does a .ai
     // or .ait with its editing data, which holds them all (#6135); a PDF with editing data still
     // asks, as its pages are what it is. Placing still asks, since a place takes one page.
     // The file is read once for both checks.
-    let opened = vectorcraft_pdf::open_pdf(bytes, None);
+    let opened = file.open_pdf(None);
     if !placing && opened.as_ref().is_ok_and(|o| o.editing().is_some() || (format != "pdf" && o.has_illustrator_data())) {
         return None;
     }
@@ -647,22 +652,23 @@ fn question(name: &str, bytes: &[u8], placing: bool) -> Option<Question> {
     Some(Question { format, opened, pages, locked })
 }
 
-/// Whether [`offer`] asks about `bytes` to open the file.
-pub(super) fn asks_to_open(name: &str, bytes: &[u8]) -> bool {
-    question(name, bytes, false).is_some()
+/// Whether [`offer`] asks about `file` to open it.
+pub(super) fn asks_to_open(name: &str, file: FileBytes<'_>) -> bool {
+    question(name, file, false).is_some()
 }
 
-/// Open `bytes` (or place them with the `file.place` params `place`) through the dialog when the
+/// Open `file` (or place it with the `file.place` params `place`) through the dialog when the
 /// file is a PDF (or `.ai`/`.ait`) with several pages or a password; false when there's nothing to
 /// ask (the caller goes on), including, when opening, a file that carries its VectorCraft document
-/// and a `.ai`/`.ait` with its editing data.
-pub fn offer(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, place: Option<&Value>) -> bool {
-    offer_with(app, name, bytes, path, place, false)
+/// and a `.ai`/`.ait` with its editing data. A shared file is held without a copy unless its buffer
+/// has much spare room at the end ([`FileBytes::to_shared`]).
+pub fn offer<'a>(app: &mut VectorcraftApp, name: &str, file: impl Into<FileBytes<'a>>, path: Option<String>, place: Option<&Value>) -> bool {
+    offer_with(app, name, file.into(), path, place, false)
 }
 
 /// [`offer`]; `password_only` asks only for the password (Place with Show Import Options off).
-fn offer_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, place: Option<&Value>, password_only: bool) -> bool {
-    let Some(Question { format, opened, pages, locked }) = question(name, bytes, place.is_some()) else { return false };
+fn offer_with(app: &mut VectorcraftApp, name: &str, file: FileBytes<'_>, path: Option<String>, place: Option<&Value>, password_only: bool) -> bool {
+    let Some(Question { format, opened, pages, locked }) = question(name, file, place.is_some()) else { return false };
     let crop = if place.is_none() { opening_crop(opened.as_ref().ok(), format != "pdf") } else { CropTo::default() };
     // The Import PDF Text As preference is for PDFs that carry neither an editor's copy of their art nor a
     // VectorCraft document: a `.ai` or `.ait` file, and such a PDF, start from Editable, as they open
@@ -678,7 +684,7 @@ fn offer_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<S
         name: name.to_string(),
         path,
         open_in_background: place.is_none() && app.opening.queued_in_background,
-        file: DialogFile::new(bytes.to_vec()),
+        file: DialogFile::new(file.to_shared()),
         page_count: pages,
         page: 1,
         all_pages: true,
@@ -694,7 +700,7 @@ fn offer_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<S
         locked,
         password_only: password_only && place.is_some(),
         // A linked page is read from its file again, which the web can't do.
-        linkable: fileio::pages_can_link(name, bytes) && !crate::io::is_web(app),
+        linkable: fileio::pages_can_link(name, file.bytes()) && !crate::io::is_web(app),
         text_as_given: false,
         text_as_picked: false,
     };
@@ -758,10 +764,10 @@ pub fn offer_place_password(app: &mut VectorcraftApp, p: &Value) -> bool {
         return false;
     }
     let Some((name, bytes, path)) = place_source(app, p, |ext| matches!(ext, "pdf" | "ai" | "ait")) else { return false };
-    if !matches!(vectorcraft_pdf::open_pdf(&bytes, None).map(|_| ()), Err(PdfError::NeedsPassword)) {
+    if !matches!(vectorcraft_pdf::open_shared_pdf(&bytes, None).map(|_| ()), Err(PdfError::NeedsPassword)) {
         return false;
     }
-    offer_with(app, &name, &bytes, path, Some(p), true)
+    offer_with(app, &name, (&bytes).into(), path, Some(p), true)
 }
 
 /// Do the params `p` give `textAs` or `textAsDefault` (null counts as not given)? A value given,
@@ -898,10 +904,10 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
         if crate::opening::available()
             && let Some(path) = s.path.as_deref()
         {
-            crate::opening::start_then(app, path, s.file.bytes.clone(), p, s.open_in_background, then);
+            crate::opening::start_then(app, path, Arc::clone(&s.file.bytes), p, s.open_in_background, then);
             return Ok(());
         }
-        return io::open_document_then(app, &s.name, &s.file.bytes, s.path.clone(), &p, Some(Box::new(then))).map(|_| ());
+        return io::open_document_then(app, &s.name, (&s.file.bytes).into(), s.path.clone(), &p, Some(Box::new(then))).map(|_| ());
     };
     if r.is_ok() && keeps {
         keep_text_as(app, s.text_as);
@@ -925,7 +931,7 @@ fn preview_image(renderer: &mut vectorcraft_render::Renderer, pixels_per_point: 
     let doc = if s.place.is_some() {
         vectorcraft_engine::cmd::place::pdf_preview_document(&s.name, &s.file.bytes, s.path.as_deref(), page, &opts)?
     } else {
-        fileio::page_document(&s.file.bytes, page, &opts).ok()?.0
+        fileio::shared_page_document(&s.file.bytes, page, &opts).ok()?.0
     };
     let illustrator_place = s.place.is_some() && fileio::detect(&s.name, &s.file.bytes).is_some_and(|format| matches!(format.id, "ai" | "ait"));
     render_page_preview(renderer, pixels_per_point, &doc, !illustrator_place)
@@ -1065,7 +1071,7 @@ mod tests {
             let mut state = State {
                 place: Some(json!({"link": true})),
                 name: "drawing.ai".into(),
-                file: DialogFile::new(bytes),
+                file: DialogFile::new(Arc::new(bytes)),
                 page_count: 2,
                 crop: CropTo::Crop,
                 ..Default::default()
