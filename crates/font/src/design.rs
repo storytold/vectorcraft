@@ -90,6 +90,7 @@ impl<const N: usize> From<[(char, (BezPath, u16)); N]> for Letters {
     }
 }
 
+use crate::vertical::Measured;
 use craft_geom::{CubicBez, PathEl, Shape};
 use write_fonts::{
     FontBuilder,
@@ -99,7 +100,7 @@ use write_fonts::{
             VariationSelector,
         },
         gdef::Gdef,
-        glyf::{GlyfLocaBuilder, Glyph, SimpleGlyph},
+        glyf::{Bbox, GlyfLocaBuilder, Glyph, SimpleGlyph},
         head::{Flags, Head, MacStyle},
         hhea::Hhea,
         hmtx::{Hmtx, LongMetric},
@@ -611,6 +612,24 @@ pub fn postscript_name(family: &str, style: crate::opentype::Style) -> String {
     format!("{}-{}", family.replace(' ', ""), style.label().replace(' ', ""))
 }
 
+/// The bold, italic and regular bits of `style` in the `head` and `OS/2` tables.
+fn style_flags(style: crate::opentype::Style) -> (MacStyle, SelectionFlags) {
+    let mut mac_style = MacStyle::empty();
+    let mut selection = SelectionFlags::empty();
+    if style.bold() {
+        mac_style |= MacStyle::BOLD;
+        selection |= SelectionFlags::BOLD;
+    }
+    if style.italic() {
+        mac_style |= MacStyle::ITALIC;
+        selection |= SelectionFlags::ITALIC;
+    }
+    if selection.is_empty() {
+        selection |= SelectionFlags::REGULAR;
+    }
+    (mac_style, selection)
+}
+
 fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<Vec<u8>, String> {
     let web = matches!(flavor, Flavor::Web);
     let cff = matches!(flavor, Flavor::Cff);
@@ -642,6 +661,9 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     missing.extend(Rect::new(100., 50., 500., 650.).to_path(0.1).reverse_subpaths());
     let fallback = outline(&missing)?;
     let mut bounds = fallback.bbox;
+    // Every glyph in the order of its number, for the vertical metrics.
+    let measure = |character, width, bbox: Bbox, top| Measured { character, width, bounds: (bbox != Bbox::default()).then_some(bbox), top };
+    let mut measured = vec![measure(None, 600, bounds, None), measure(Some(' '), authored.space_advance, Bbox::default(), None)];
     builder.add_glyph(&fallback).and_then(|b| b.add_glyph(&Glyph::Empty)).map_err(|e| e.to_string())?;
     let mut points = 8;
     let mut contours = 2;
@@ -673,6 +695,8 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         right = right.min((*width as i16).saturating_sub(bbox.x_max));
         ids.insert(ch, metrics.len() as u16);
         metrics.push(LongMetric::new(*width, bbox.x_min));
+        let top = letters.plan.vertical_writing.as_ref().map_or(Ok(None), |vertical| vertical.own_top(ch, path))?;
+        measured.push(measure(Some(ch), *width, bbox, top));
     }
     let mut named_ids = BTreeMap::new();
     for (name, (path, width)) in &letters.named_glyphs {
@@ -693,6 +717,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         right = right.min((*width as i16).saturating_sub(bbox.x_max));
         named_ids.insert(name.clone(), metrics.len() as u16);
         metrics.push(LongMetric::new(*width, bbox.x_min));
+        measured.push(measure(None, *width, bbox, None));
     }
     let count = metrics.len() as u16;
     let (glyf, loca, format) = builder.build();
@@ -734,19 +759,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     if letters.plan.is_variable() {
         flags |= Flags::LSB_AT_X_0;
     }
-    let mut mac_style = MacStyle::empty();
-    let mut selection = SelectionFlags::empty();
-    if style.bold() {
-        mac_style |= MacStyle::BOLD;
-        selection |= SelectionFlags::BOLD;
-    }
-    if style.italic() {
-        mac_style |= MacStyle::ITALIC;
-        selection |= SelectionFlags::ITALIC;
-    }
-    if selection.is_empty() {
-        selection |= SelectionFlags::REGULAR;
-    }
+    let (mac_style, mut selection) = style_flags(style);
     let head = Head {
         flags,
         mac_style,
@@ -848,6 +861,9 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         }
     } else {
         font.add_table(&maxp).and_then(|f| f.add_table(&glyf)).and_then(|f| f.add_table(&loca)).map_err(|e| e.to_string())?;
+    }
+    if let Some(vertical) = &letters.plan.vertical_writing {
+        vertical.add_tables(&mut font, letters.baseline, &measured, cff)?;
     }
     add_positioning(&mut font, &ids, pairs, &letters.plan, gdef)?;
     let bytes = font.build();

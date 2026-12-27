@@ -13,6 +13,7 @@ mod source;
 #[cfg(all(target_arch = "wasm32", not(feature = "material-archives")))]
 #[path = "font_import/source_unavailable.rs"]
 mod source;
+mod vertical;
 mod woff2;
 
 use face::{NO_FACE, STANDALONE};
@@ -36,7 +37,7 @@ const COVERAGE_CMD: &str = "document.fontFileCoverage";
 const NAMED: &str = "Choose glyphs by name only from a UFO font source.";
 /// What an import of a TrueType or OpenType face leaves out.
 const FACE_LIMITATIONS: &str =
-    "The drawing contains selected outlines and horizontal metrics. Import omits layout rules, color layers and variable axes.";
+    "The drawing contains selected outlines with their horizontal and vertical metrics. Import omits layout rules, color layers and variable axes.";
 
 /// A font file or folder that was read for an outline import. Browsing uses the contents that were read once. An import
 /// reads a font with a path there again, and any other font uses the same bytes.
@@ -603,13 +604,24 @@ fn assemble(fonts: &[(usize, &Font<'_>, Selection)], order: &[usize]) -> Result<
     // The TrueType bearings of a drawing are for a drawing with TrueType outlines only.
     let true_type = parts.iter().all(|(_, part)| matches!(part, Part::Face(part) if part.true_type));
     let mut features = Features { true_type_bearings: Some(true_type), components: rules, ..Features::default() };
+    let mut vertical = vertical::Import::default();
+    let vertical_lines = parts.iter().find_map(|(number, part)| {
+        let lines = match part {
+            Part::Face(part) => part.vertical_lines,
+            Part::Source(part) => part.vertical_lines(),
+        };
+        Some((*number, lines?))
+    });
     for number in order {
         let Some((_, part)) = parts.iter_mut().find(|(other, _)| other == number) else { continue };
         let placed = match part {
-            Part::Face(part) => part.place(&mut sheet, true_type, &mut features.glyph_metrics),
-            Part::Source(part) => part.place(&mut sheet, &mut features.glyph_metrics),
+            Part::Face(part) => part.place(&mut sheet, true_type, &mut features.glyph_metrics, &mut vertical),
+            Part::Source(part) => part.place(&mut sheet, &mut features.glyph_metrics, &mut vertical),
         };
         placed.map_err(|error| (Some(*number), error))?;
+    }
+    if let Some((number, (line_gap, space))) = vertical_lines {
+        vertical.set_lines(line_gap, space).map_err(|error| (Some(number), error))?;
     }
     let mut pairs = String::new();
     for (number, part) in &parts {
@@ -621,6 +633,18 @@ fn assemble(fonts: &[(usize, &Font<'_>, Selection)], order: &[usize]) -> Result<
         first.describe(&mut features, baseline);
     }
     let mut doc = sheet.doc;
+    let composed = if vertical.has_composed_glyphs() {
+        let margin = crate::font_export::default_margin();
+        let mut letters = crate::font_export::collect_with_metrics(&doc, "", baseline, false, margin, &features, "otf").map_err(all)?;
+        features.apply(&mut letters).map_err(all)?;
+        Some(letters)
+    } else {
+        None
+    };
+    features.vertical_writing = vertical.settings(baseline, composed.as_ref()).map_err(|(ch, error)| {
+        let font = fonts.iter().find(|(_, _, selection)| selection.characters.contains(ch)).map(|(number, _, _)| *number);
+        (font, error)
+    })?;
     let mut settings = json!({"family": family, "baseline": baseline});
     if parts.iter().any(|(_, part)| matches!(part, Part::Source(_))) {
         let letters = crate::font_export::validated_draft_letters(&doc, "", baseline, false, &features).map_err(all)?;

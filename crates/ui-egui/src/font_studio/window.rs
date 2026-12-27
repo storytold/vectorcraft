@@ -568,7 +568,8 @@ impl Contents<'_> {
                 changed = true;
             }
         });
-        changed | linked_metrics_ui(ui, s, &mut self.asked.action, lang)
+        changed |= linked_metrics_ui(ui, s, &mut self.asked.action, lang);
+        changed | vertical_writing::show(ui, s, &st.doc, lang)
     }
 
     /// The Kerning tab: Auto Space and Kern, the list of pairs, suggestions for it, and its editors. → whether a setting changed.
