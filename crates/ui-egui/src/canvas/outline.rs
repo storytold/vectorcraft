@@ -87,6 +87,31 @@ pub(super) fn node_outline(n: &Node, symbols: &SymbolBoxes, hides: ViewHides) ->
     bp
 }
 
+/// [`node_outline`] with the baselines when `n` is type
+/// ([`vectorcraft_doc::TextObject::baselines`], none for type on a path), in perspective as drawn:
+/// what the Type tools show of the type a click would edit. A baseline with an end the projection
+/// cannot place, such as one past the horizon, is left out, and so are the lines past
+/// [`OVERLAY_MAX_ANCHORS`] points in all.
+pub(super) fn node_outline_with_baselines(n: &Node, symbols: &SymbolBoxes, hides: ViewHides) -> BezPath {
+    let mut bp = node_outline(n, symbols, hides);
+    let NodeKind::Text(t) = &n.kind else { return bp };
+    if matches!(t.kind, vectorcraft_doc::TextKind::Point) && n.extras().perspective.is_none() {
+        // The outline is the baselines.
+        return bp;
+    }
+    let projection = n.projection();
+    let drawn = |p: Point| {
+        let p = t.xf * p;
+        projection.map_or(Some(p), |h| h.apply(p))
+    };
+    let room = OVERLAY_MAX_ANCHORS.saturating_sub(overlay_points(n)) / 2;
+    for (a, b) in t.baselines().filter_map(|(a, b)| drawn(a).zip(drawn(b))).take(room) {
+        bp.move_to(a);
+        bp.line_to(b);
+    }
+    bp
+}
+
 /// Whether `n` is a linked image or a placed document, which the selection marks cross.
 fn is_linked(n: &Node) -> bool {
     match &n.kind {
@@ -140,42 +165,52 @@ pub(super) const OVERLAY_MAX_ANCHORS: usize = 100_000;
 /// were larger than the GPU takes in one buffer, which closed the app (#10697).
 pub(super) const OVERLAY_MAX_EDIT_ANCHORS: usize = 20_000;
 
-/// Whether `nodes` have more than [`OVERLAY_MAX_ANCHORS`] points to outline ([`overlay_points`],
-/// without the members `hides` leaves out; counting stops there).
+/// Whether `nodes` have more than [`OVERLAY_MAX_ANCHORS`] points to outline ([`overlay_points`] and
+/// [`more_baselines`], without the members `hides` leaves out; counting stops there).
 pub(super) fn too_many_anchors<'a>(nodes: impl IntoIterator<Item = &'a Node>, hides: ViewHides) -> bool {
-    over_limit(nodes, false, hides, OVERLAY_MAX_ANCHORS)
+    over_limit(nodes, more_baselines, hides, OVERLAY_MAX_ANCHORS)
 }
 
 /// Whether `nodes` have more than [`OVERLAY_MAX_EDIT_ANCHORS`] points to mark with anchors
 /// ([`overlay_points`], without the members `hides` leaves out; counting stops there).
 pub(super) fn too_many_to_mark_anchors<'a>(nodes: impl IntoIterator<Item = &'a Node>, hides: ViewHides) -> bool {
-    over_limit(nodes, false, hides, OVERLAY_MAX_EDIT_ANCHORS)
+    over_limit(nodes, |_| 0, hides, OVERLAY_MAX_EDIT_ANCHORS)
 }
 
 /// Whether `nodes` have more than [`OVERLAY_MAX_ANCHORS`] points to outline and to cross where they
 /// are linked images or placed documents ([`linked_crosses`]), as the selection marks draw them
 /// without the members `hides` leaves out.
 pub(super) fn too_many_marks<'a>(nodes: impl IntoIterator<Item = &'a Node>, hides: ViewHides) -> bool {
-    over_limit(nodes, true, hides, OVERLAY_MAX_ANCHORS)
+    over_limit(nodes, |n| more_baselines(n) + if is_linked(n) { 4 } else { 0 }, hides, OVERLAY_MAX_ANCHORS)
 }
 
-/// Whether `nodes` have more than `limit` points ([`overlay_points`], with the ends of the
-/// crossing lines when `crosses`) in what [`walk_drawn`] visits; counting stops there.
-fn over_limit<'a>(nodes: impl IntoIterator<Item = &'a Node>, crosses: bool, hides: ViewHides, limit: usize) -> bool {
-    fn over(n: &Node, left: &mut usize, crosses: bool, hides: ViewHides) -> bool {
-        let ends = if crosses && is_linked(n) { 4 } else { 0 };
-        match left.checked_sub(overlay_points(n) + ends) {
+/// The ends of the baselines of point type after the first, which [`overlay_points`] counts: its
+/// outline has them all ([`node_outline`]).
+fn more_baselines(n: &Node) -> usize {
+    match &n.kind {
+        NodeKind::Text(t) if matches!(t.kind, vectorcraft_doc::TextKind::Point) && n.extras().perspective.is_none() => {
+            2 * t.cached_baselines.len().saturating_sub(1)
+        }
+        _ => 0,
+    }
+}
+
+/// Whether `nodes` have more than `limit` points ([`overlay_points`], and as many more as `more`
+/// gives for each object) in what [`walk_drawn`] visits; counting stops there.
+fn over_limit<'a>(nodes: impl IntoIterator<Item = &'a Node>, more: fn(&Node) -> usize, hides: ViewHides, limit: usize) -> bool {
+    fn over(n: &Node, left: &mut usize, more: fn(&Node) -> usize, hides: ViewHides) -> bool {
+        match left.checked_sub(overlay_points(n) + more(n)) {
             Some(l) => *left = l,
             None => return true,
         }
         // A clip group counts only its clipping path, the one child `walk_drawn` visits.
         if n.clips() {
-            return n.children().and_then(|children| children.first()).is_some_and(|clip| over(clip, left, crosses, hides));
+            return n.children().and_then(|children| children.first()).is_some_and(|clip| over(clip, left, more, hides));
         }
-        !matches!(n.kind, NodeKind::Envelope { .. }) && hides.children(n).any(|c| over(c, left, crosses, hides))
+        !matches!(n.kind, NodeKind::Envelope { .. }) && hides.children(n).any(|c| over(c, left, more, hides))
     }
     let mut left = limit;
-    nodes.into_iter().any(|n| over(n, &mut left, crosses, hides))
+    nodes.into_iter().any(|n| over(n, &mut left, more, hides))
 }
 
 /// The points counted for `n` itself, without its children, toward [`OVERLAY_MAX_ANCHORS`]: a

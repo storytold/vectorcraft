@@ -11,7 +11,7 @@ use super::artboards::names_an_artboard;
 use super::cursor::still_wait;
 use super::fill::{fill_view, polygon_area};
 use super::marks::{HiddenMarks, thread_overlays};
-use super::outline::{ViewHides, node_outline, walk_drawn};
+use super::outline::{ViewHides, node_outline, node_outline_with_baselines, walk_drawn};
 use super::raster::{follow_key, frame_view, pixel_region, placed_changes, placed_key_at, placed_since, poll_worker};
 use super::*;
 use crate::CacheKey;
@@ -652,6 +652,46 @@ fn type_in_perspective_is_outlined_by_its_projected_box() {
     let drawn = [(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)].map(|(x, y)| h.apply(Point::new(x, y)).unwrap());
     let got = outline_points(&node_outline(&n, &st.doc.symbol_boxes(), ViewHides::default()));
     assert!(same_points(&got, &drawn), "{got:?} is not the projected box {drawn:?}");
+    // With its baselines, the line the letters stand on follows, through the projection too. The type stands at y = 150.
+    let got = outline_points(&node_outline_with_baselines(&n, &st.doc.symbol_boxes(), ViewHides::default()));
+    let (outline, baseline) = got.split_at(4);
+    assert!(same_points(outline, &drawn), "{outline:?} is not the projected box {drawn:?}");
+    assert_eq!(baseline.len(), 2, "one line: {baseline:?}");
+    for at in baseline.iter().map(|q| h.inverse().unwrap().apply(*q).unwrap()) {
+        assert!((at.y - 150.0).abs() < 0.5 && at.x > b.x0 - 1.0 && at.x < b.x1 + 1.0, "{at:?} is not on the baseline");
+    }
+}
+
+#[test]
+fn baselines_past_the_horizon_or_the_point_limit_are_left_out() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let r = s.execute("text.create", &json!({"x": 100, "y": 150, "text": "Hello", "size": 24, "area": {"width": 100, "height": 60}})).unwrap();
+    let id = vectorcraft_doc::NodeId(r["id"].as_u64().unwrap());
+    let st = s.active().unwrap();
+    let with_baselines = |baselines: Vec<(Point, Point)>| {
+        let mut n = st.doc.node(id).unwrap().clone();
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        t.cached_baselines = baselines;
+        n
+    };
+    let points = |n: &Node| outline_points(&node_outline_with_baselines(n, &st.doc.symbol_boxes(), ViewHides::default())).len();
+    let frame = points(&with_baselines(vec![]));
+    let line = |length: f64| (Point::ZERO, Point::new(length, 0.0));
+    assert_eq!(points(&with_baselines(vec![line(50.0), line(900.0)])), frame + 4, "both lines");
+    // The horizon is at x = 500: the second line runs past it.
+    let seen_from_the_side = |baselines| {
+        let mut n = with_baselines(baselines);
+        in_perspective(&mut n, craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-0.002, 0.0, 1.0]]));
+        points(&n)
+    };
+    assert_eq!(seen_from_the_side(vec![line(50.0), line(900.0)]), 4 + 2, "the box and the first line");
+    // A line left out takes no room from the lines after it.
+    let mut baselines = vec![line(50.0); super::outline::OVERLAY_MAX_ANCHORS];
+    baselines[0] = line(900.0);
+    assert_eq!(seen_from_the_side(baselines), super::outline::OVERLAY_MAX_ANCHORS);
+    let long = points(&with_baselines(vec![line(50.0); super::outline::OVERLAY_MAX_ANCHORS]));
+    assert!(long > frame && long <= super::outline::OVERLAY_MAX_ANCHORS, "{long} points");
 }
 
 /// Type turned before it went into perspective is outlined along its own box, turned with it.

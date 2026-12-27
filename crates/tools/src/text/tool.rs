@@ -222,6 +222,10 @@ impl Tool for TypeTool {
                 } else {
                     // The type being edited is no target: its guides would only point at itself.
                     self.snap.hover(cx, ev.pos, self.editing.as_slice(), None);
+                    // Nor does a press in type make any. Only guides need the hit test.
+                    if !self.snap.guides().is_empty() && self.puts_caret(cx, ev.pos) {
+                        self.snap.clear();
+                    }
                 }
                 vec![]
             }
@@ -880,14 +884,22 @@ impl Tool for TypeTool {
             (None, true) => Cursor::TypeVertical,
         }
     }
-    /// The path a click there would set type in or along, with an arrow to the side the type takes
-    /// when it goes along the path ([`PathSide::arrow`]). None with the pointer loaded with text
-    /// and over a port.
+    /// The type a click there would start to edit, or else the path it would set type in or along,
+    /// with an arrow to the side the type takes when it goes along the path ([`PathSide::arrow`]).
+    /// None over the type being edited, with the pointer loaded with text and over a port.
     fn hover_object(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<HoverTarget> {
         if self.loaded.is_some() || self.port_text(cx, p).is_some() {
             return None;
         }
-        let (id, on_path) = self.click_path(cx, p, self.acting(mods).0)?;
+        if let Some(id) = self.edit_starts_in(cx, p) {
+            return Some(HoverTarget { id, arrow: None });
+        }
+        if self.editing.is_some() {
+            // The click only ends the editing, or moves the caret.
+            return None;
+        }
+        // No type is there, as [`TypeTool::click_path`] asks.
+        let (id, on_path) = Self::in_path(cx, p, self.acting(mods).0)?;
         let arrow = if on_path { Self::side_of(cx, id, p).map(|s| s.arrow(cx.zoom)) } else { None };
         Some(HoverTarget { id, arrow })
     }

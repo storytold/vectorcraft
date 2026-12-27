@@ -26798,6 +26798,12 @@ all in one undo step. `flip` left out or false gives the left; true with `mode: 
 {"name":"run_command","arguments":{"command":"text.createInPath","params":{"path":4,"mode":"onPath","text":"Below the line","at":[120,200],"flip":true}}}
 ```
 
+While the pointer is where a click with a Type tool would start to edit existing type, the canvas shows in the color of
+the type's layer, also with Smart Guides off, the baselines of point type, the frame and the baselines of area type, or
+the path of type on a path. Type in perspective shows its box in place of the frame or the path. Nothing shows with
+View › Hide Edges on, or over the type being edited. No Smart Guides show where a click edits type, since it makes no
+new type there.
+
 Type on an open path that starts before the path's start keeps every character, and the characters whose middle falls
 before the path's start are not drawn. A `flip` starts it at the start bracket, and dragging the center bracket slides
 it from where it starts and no further before the path. Past the path's end, text that does not fit is overflow, as

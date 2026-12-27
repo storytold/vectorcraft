@@ -64,6 +64,8 @@ pub(crate) struct HoverOutlineKey {
     pub object: NodeId,
     pub templates_hidden: bool,
     pub guides_hidden: bool,
+    /// The outline of type has the baselines of all its lines, as the Type tools show it.
+    pub baselines: bool,
 }
 
 /// The current hover target's geometry, including when it is too large to outline.
