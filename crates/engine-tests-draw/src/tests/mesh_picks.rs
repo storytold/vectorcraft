@@ -947,11 +947,32 @@ fn an_anchor_drag_ends_when_the_picked_mesh_points_are_renumbered() {
     assert!(points(&s, m).contains(&Point::new(60.0, 10.0)), "the picked point is back where it was");
 }
 
+/// A drag by the fill of a path selected whole ends the same way.
+#[test]
+fn a_whole_path_drag_ends_when_the_picked_mesh_points_are_renumbered() {
+    let (mut s, m, square) = mesh_and_square(Point::new(50.0, -5.0), Point::new(160.0, 70.0));
+    assert!(s.doc().unwrap().selection.anchors.is_empty(), "the square is selected whole");
+    let path = points(&s, square);
+    let v = ViewInfo::default();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 135.0, 45.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 158.0, 76.0), v).unwrap();
+    assert!(s.doc().unwrap().interaction.is_some());
+    s.execute("object.mesh.addLine", &json!({"id": m.0, "x": 35, "y": 35})).unwrap();
+    assert!(s.doc().unwrap().interaction.is_none());
+    s.pointer(&PointerEvent::new(PointerKind::Up, 158.0, 76.0), v).unwrap();
+    assert!(s.doc().unwrap().interaction.is_none());
+    assert_eq!(points(&s, square), path);
+    assert!(points(&s, m).contains(&Point::new(60.0, 10.0)), "the picked point is back where it was");
+}
+
+/// A tool's drag that previews `object.nudge` ends when a command from outside the tool renumbers the mesh points
+/// it names.
 #[test]
 fn a_nudge_preview_ends_when_its_mesh_points_are_renumbered() {
+    use vectorcraft_tools::Action;
     let (mut s, m) = mesh_session();
-    s.begin_interaction("Move").unwrap();
-    s.preview("object.nudge", &json!({"dx": 1, "meshPoints": [{"id": m.0, "points": [1]}]})).unwrap();
+    let nudge = json!({"dx": 1, "meshPoints": [{"id": m.0, "points": [1]}]});
+    s.apply_actions(vec![Action::Begin("Move".into()), Action::Preview("object.nudge".into(), nudge)]).unwrap();
     assert!(s.doc().unwrap().interaction.is_some());
     s.execute("object.mesh.addLine", &json!({"id": m.0, "x": 35, "y": 35})).unwrap();
     assert!(s.doc().unwrap().interaction.is_none());
