@@ -281,7 +281,7 @@ pub fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
 /// What the interface's tests read of this module.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::*;
+    use super::{DialogFields, Value};
 
     /// `cut_ids` of this module.
     pub fn cut_ids(doc: &vectorcraft_doc::Document, selected: &[vectorcraft_doc::NodeId]) -> Vec<(u64, String)> {

@@ -1375,7 +1375,7 @@ pub fn pump_in_opening_document<D: StackDialog>(
 /// What the interface's tests read of this module.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::*;
+    use super::{DialogFields, Map, Opening, PropertiesTab, Value, Values};
 
     /// `ADVANCED_NUMBERS` of this module.
     pub const ADVANCED_NUMBERS: &[&str] = super::ADVANCED_NUMBERS;

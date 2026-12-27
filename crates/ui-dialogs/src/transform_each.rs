@@ -770,7 +770,7 @@ fn shared_size(app: &VectorcraftApp, unit: vectorcraft_doc::Unit) -> Shared {
 /// What the interface's tests read of this module.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::*;
+    use super::SaveKey;
 
     /// `CMD` of this module.
     pub const CMD: &str = super::CMD;

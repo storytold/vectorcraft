@@ -4,7 +4,6 @@ use crate::panels::c32;
 use crate::panels::color::printable_display;
 use crate::panels::srgba;
 use crate::tests::panel_harness::Panel;
-use craft::ui::contract::Props as _;
 use craft::ui::contract::Role;
 use egui::{Key, Modifiers};
 use serde_json::{Value, json};

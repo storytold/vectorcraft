@@ -12,7 +12,6 @@ use crate::VectorcraftApp;
 use crate::panels::svg_interactivity::caption;
 use crate::tests::panel_harness::Panel;
 use craft::host::Picked;
-use craft::ui::contract::Props as _;
 use craft::ui::dialog::{StackDialog, dialog_id};
 use egui::Ui;
 use serde_json::{Value, json};

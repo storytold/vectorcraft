@@ -8,7 +8,6 @@
 //! dialog stays open.
 
 use std::borrow::Cow;
-use std::hash::Hasher as _;
 
 use craft::behavior::{DisplayOrder, ItemSource, Selection};
 use craft::ui::buttons::Button;
@@ -331,7 +330,7 @@ impl StackDialog for InsertMenuItemDialog {
 /// What the interface's tests read of this module.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::*;
+    use super::{InsertMenuItemFields, Label, Row};
 
     /// `KEY` of this module.
     pub const KEY: &str = super::KEY;

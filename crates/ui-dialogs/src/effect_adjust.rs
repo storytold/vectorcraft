@@ -214,7 +214,7 @@ pub(crate) fn curve_body(ui: &mut Ui, levels: u32, pts: &[(f32, f32)]) -> (Respo
 /// What the interface's tests read of this module.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::*;
+    use super::{Response, Slider, Ui, Value};
 
     /// `RAIL_STOPS` of this module.
     pub const RAIL_STOPS: usize = super::RAIL_STOPS;

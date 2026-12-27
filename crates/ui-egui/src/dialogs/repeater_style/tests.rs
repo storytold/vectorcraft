@@ -4,7 +4,6 @@ use vectorcraft_engine::Session;
 use super::*;
 use crate::VectorcraftApp;
 use crate::tests::panel_harness::Panel;
-use craft::ui::contract::Props as _;
 use serde_json::json;
 use vectorcraft_doc::{NodeId, NodeKind};
 

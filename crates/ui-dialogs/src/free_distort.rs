@@ -174,7 +174,7 @@ fn pad(ui: &mut egui::Ui, fields: &mut DialogFields, aspect: f64) -> Response {
 /// What the interface's tests read of this module.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::*;
+    use super::DialogFields;
 
     /// `corners` of this module.
     pub fn corners(fields: &DialogFields) -> [[f64; 2]; 4] {

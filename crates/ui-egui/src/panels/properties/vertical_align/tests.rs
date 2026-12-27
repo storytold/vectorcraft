@@ -1,6 +1,5 @@
 use super::*;
 use crate::VectorcraftApp;
-use craft::ui::contract::Props as _;
 use serde_json::json;
 use std::sync::Arc;
 use vectorcraft_doc::Node;

@@ -231,7 +231,7 @@ pub mod counters {
 /// What the interface's tests read of this module.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::*;
+    use super::Document;
 
     /// `render_art` of this module.
     pub fn render_art(

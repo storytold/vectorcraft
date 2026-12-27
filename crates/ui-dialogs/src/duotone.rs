@@ -216,7 +216,7 @@ fn curve_rows(ui: &mut Ui, fields: &mut DialogFields) -> Response {
 /// What the interface's tests read of this module.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::*;
+    use super::{Color, MAX_TONES, Value};
 
     /// `INVERSE` of this module.
     pub const INVERSE: &str = super::INVERSE;

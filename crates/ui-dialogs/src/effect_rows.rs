@@ -418,7 +418,7 @@ pub(crate) fn vector_bevel(cx: &EffectCx, _fields: &DialogFields) -> Vec<Param> 
 /// What the interface's tests read of this module.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::*;
+    use super::{DialogFields, EffectCx, Param};
 
     /// `center_round` of this module.
     pub fn center_round(x: f64) -> f64 {

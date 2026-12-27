@@ -550,7 +550,7 @@ impl StackDialog for BatchDialog {
 /// What the interface's tests read of this module.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::*;
+    use super::{BatchFields, Value, VectorcraftApp};
 
     /// `ERROR_CHARS` of this module.
     pub const ERROR_CHARS: usize = super::ERROR_CHARS;

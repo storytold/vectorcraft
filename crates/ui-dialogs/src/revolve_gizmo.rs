@@ -835,7 +835,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) {
 /// What the interface's tests read of this module.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::*;
+    use super::{Geometry, Pos2, Revolve, VectorcraftApp};
 
     /// `KEYS` of this module.
     pub const KEYS: [&str; 3] = super::KEYS;

@@ -2,7 +2,6 @@
 
 use crate::VectorcraftApp;
 use craft::theme::variant::Tone;
-use craft::ui::contract::Props as _;
 use craft::ui::tile_grid::{BadgeKind, BadgeSlot, TileBadge};
 use egui::{Color32, Rect};
 use serde_json::{Map, Value, json};
@@ -172,7 +171,7 @@ pub(crate) fn write_assets(
 /// What the interface's tests read of this module.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::*;
+    use super::{Document, Node};
 
     /// `thumb_image` of this module.
     pub fn thumb_image(r: &mut vectorcraft_render::Renderer, doc: &Document, art: &[&Node], px: u32) -> Option<egui::ColorImage> {

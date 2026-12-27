@@ -699,7 +699,7 @@ pub(crate) fn settings_write_cmyk(fields: &Map<String, Value>) -> bool {
 /// What the interface's tests read of this module.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::*;
+    use super::{Map, PresetPick, Srgba, Value, VectorcraftApp};
 
     /// `answer_color` of this module.
     pub fn answer_color(fields: &mut Map<String, Value>, format: &str, key: &str, color: Srgba) {

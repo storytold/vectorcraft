@@ -244,7 +244,7 @@ fn option_checkbox(ui: &mut egui::Ui, node: &mut Value, key: (&str, &str), label
 /// What the interface's tests read of this module.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::*;
+    use super::Value;
 
     /// `set_all` of this module.
     pub fn set_all(v: &mut Value, on: bool) {

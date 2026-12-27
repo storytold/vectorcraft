@@ -153,7 +153,7 @@ pub const PLAYBACK_OPTIONS: &str = "ui.action.playbackOptions";
 /// What the interface's tests read of this module.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::*;
+    use super::{Action, Value};
 
     /// `included_commands` of this module.
     pub fn included_commands(action: &Action) -> Vec<Value> {

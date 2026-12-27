@@ -1094,7 +1094,7 @@ fn set_light_field(fields: &mut DialogFields, key: &str, value: Value) -> Result
 /// What the interface's tests read of this module.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::*;
+    use super::{DialogFields, Value};
 
     /// `default_rotation_in_row` of this module.
     pub fn default_rotation_in_row() -> f64 {

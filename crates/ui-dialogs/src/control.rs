@@ -228,7 +228,7 @@ fn shows_folder(key: &str, written: &str) -> bool {
 /// What the interface's tests read of this module.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::*;
+    use super::{ParamsPlace, Value};
 
     /// `leave_out_unreadable_params` of this module.
     pub fn leave_out_unreadable_params(params: &mut serde_json::Map<String, Value>, place: ParamsPlace) {

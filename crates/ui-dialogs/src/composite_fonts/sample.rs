@@ -402,7 +402,7 @@ pub(super) fn draw(f: &CompositeFont, size: f64, baseline: f64, px: (u16, u16), 
 /// What the interface's tests read of this module.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::*;
+    use super::{BezPath, Color32, CompositeFont, Heights, Mark};
 
     /// `HEIGHT` of this module.
     pub const HEIGHT: f32 = super::HEIGHT;

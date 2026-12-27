@@ -1,7 +1,7 @@
 use super::*;
 use crate::VectorcraftApp;
 use crate::tests::panel_harness::Panel;
-use craft::ui::contract::{Remember as _, Role};
+use craft::ui::contract::Role;
 use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog};
 use egui::{Key, Modifiers};
 use serde_json::Value;

@@ -411,7 +411,7 @@ fn edit(app: &mut VectorcraftApp, id: DialogId, command: &str, params: Value) {
 /// What the interface's tests read of this module.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::*;
+    use super::{DialogFields, DialogId, FlattenerPreset, Param, Value, VectorcraftApp};
 
     /// `command_params` of this module.
     pub fn command_params(params: &[Param], fields: &DialogFields, saved: &[FlattenerPreset]) -> Result<Value, String> {

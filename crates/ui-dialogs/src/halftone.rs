@@ -367,7 +367,7 @@ fn owns_preview(app: &VectorcraftApp) -> bool {
 /// What the interface's tests read of this module.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::*;
+    use super::{DialogFields, Param, Value};
 
     /// `command_params` of this module.
     pub fn command_params(fields: &DialogFields) -> serde_json::Map<String, Value> {

@@ -369,7 +369,7 @@ pub fn menu(kind: u8, slots: [&'static str; SLOTS]) -> Vec<Node> {
 /// What the interface's tests read of this module.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::*;
+    use super::{Action, GridDefinition, VectorcraftApp};
 
     /// `details` of this module.
     pub fn details(p: &GridDefinition) -> Vec<(&'static str, String)> {

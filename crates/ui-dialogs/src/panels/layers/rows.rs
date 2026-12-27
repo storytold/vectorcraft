@@ -168,7 +168,7 @@ pub(super) fn has_styled_target(n: &Node) -> bool {
 /// What the interface's tests read of this module.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::*;
+    use super::{DocLayers, Document, HashSet, Node, NodeId, Value};
 
     /// `APPEARANCE_MARK` of this module.
     pub const APPEARANCE_MARK: f32 = super::APPEARANCE_MARK;

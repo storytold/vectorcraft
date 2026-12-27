@@ -451,7 +451,7 @@ pub(crate) fn doc_rank(doc: &str, key: &str) -> usize {
 /// What the interface's tests read of this module.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::*;
+    use super::form;
 
     /// `DROP_SHADOW` of this module.
     pub const DROP_SHADOW: &str = super::DROP_SHADOW;

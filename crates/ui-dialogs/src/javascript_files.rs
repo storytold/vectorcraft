@@ -269,7 +269,7 @@ fn body(ui: &mut Ui, files: &[(String, String)], form: &mut Form) {
 /// What the interface's tests read of this module.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::*;
+    use super::{Form, Ui, VectorcraftApp};
 
     /// `KEY` of this module.
     pub const KEY: &str = super::KEY;

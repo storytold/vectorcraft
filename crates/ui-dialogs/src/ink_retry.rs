@@ -182,7 +182,7 @@ impl<K: Hash, S: Hash + Copy> ThumbSource<K> for InkRetry<'_, K, S> {
 /// What the interface's tests read of this module.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::*;
+    use super::{Hash, picture_id, with_pictures};
 
     /// Notes that the picture `key` of the store named `store` was made without an image.
     pub fn lacks_image(store: &'static str, key: impl Hash) {

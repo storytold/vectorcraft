@@ -257,7 +257,7 @@ fn rows(profiles: &OwnerProfiles) -> Vec<Param> {
 /// What the interface's tests read of this module.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::*;
+    use super::{DialogFields, OwnerProfiles, Param, Value};
 
     /// `params` of this module.
     pub fn params(fields: &DialogFields) -> Value {

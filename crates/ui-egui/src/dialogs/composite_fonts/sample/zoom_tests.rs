@@ -7,7 +7,6 @@ use super::super::{KIND, open, with_dialog};
 use super::*;
 use crate::VectorcraftApp;
 use crate::tests::panel_harness::Panel;
-use craft::ui::contract::Props as _;
 use egui::Color32;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::CompositeFont;

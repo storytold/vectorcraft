@@ -181,7 +181,7 @@ fn ok(app: &mut VectorcraftApp, result: &ParamResult) -> Result<(), String> {
 /// What the interface's tests read of this module.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::*;
+    use super::{DialogFields, Value};
 
     /// `json_field` of this module.
     pub fn json_field(fields: &DialogFields, key: &str) -> Value {

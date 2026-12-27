@@ -1,6 +1,5 @@
 use super::*;
 use crate::VectorcraftApp;
-use craft::ui::contract::Props as _;
 use craft::ui::dialog::{DialogId, HeldOk};
 use serde_json::{Value, json};
 use vectorcraft_doc::{LayerColor, Node, NodeId, NodeKind};

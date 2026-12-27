@@ -1,6 +1,5 @@
 use super::*;
 use crate::VectorcraftApp;
-use craft::ui::contract::Props as _;
 use craft::ui::patterns::form_dialogs::DialogFields;
 use serde_json::{Map, Value, json};
 // PLAN: assumed paths for the framework items; the hosted dialogs come from type-w21, the pump from hub-w2.

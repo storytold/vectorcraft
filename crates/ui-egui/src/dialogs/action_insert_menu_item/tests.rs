@@ -9,7 +9,6 @@ use crate::dialogs::shared_hooks::insertable_rows as build;
 use crate::i18n::{Lang, LangExt};
 use crate::tests::panel_harness::Panel;
 use crate::{VectorcraftApp, menus};
-use craft::ui::contract::Props as _;
 use craft::ui::dialog::dialog_id;
 use serde_json::{Value, json};
 

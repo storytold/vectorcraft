@@ -92,7 +92,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
 /// What the interface's tests read of this module.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::*;
+    use super::Plane;
 
     /// `title` of this module.
     pub fn title(plane: Plane) -> String {

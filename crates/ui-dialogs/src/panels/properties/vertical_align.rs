@@ -25,6 +25,7 @@ pub struct Shown {
 
 #[cfg(any(test, feature = "testing"))]
 thread_local! {
+    /// How many frames of threads [`shown`] looked at on this thread.
     pub static THREAD_MEMBER_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

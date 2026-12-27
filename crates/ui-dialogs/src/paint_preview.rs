@@ -342,7 +342,7 @@ fn chip_geom(gp: &GradientPaint, bounds: Bounds) -> GradientGeom {
 /// What the interface's tests read of this module.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::*;
+    use super::{Color, Color32, GradientPaint, Mesh, Rect};
 
     /// `linear_chip_mesh` of this module.
     pub fn linear_chip_mesh(gp: &GradientPaint, rect: Rect) -> Option<Mesh> {

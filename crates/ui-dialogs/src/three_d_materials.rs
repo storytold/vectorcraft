@@ -309,7 +309,7 @@ fn library(ui: &mut Ui, data: &Data, apply: bool, picked: &mut Option<String>) -
 /// What the interface's tests read of this module.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::*;
+    use super::{Action, Data, Ui};
 
     /// `library` of this module.
     pub fn library(ui: &mut Ui, data: &Data, apply: bool, picked: &mut Option<String>) -> Option<Action> {

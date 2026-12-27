@@ -461,7 +461,7 @@ fn paint_cube(painter: &egui::Painter, s: &RowStyle, rect: Rect, m: M3, active: 
 /// What the interface's tests read of this module.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::*;
+    use super::Param;
 
     /// `ROTATION_KEYS` of this module.
     pub const ROTATION_KEYS: [&str; 3] = super::ROTATION_KEYS;

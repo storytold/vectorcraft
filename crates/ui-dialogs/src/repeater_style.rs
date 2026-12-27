@@ -338,7 +338,7 @@ pub fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
 /// What the interface's tests read of this module.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::*;
+    use super::{Arc, Document, Node, NodeId};
 
     /// `KEY` of this module.
     pub const KEY: &str = super::KEY;

@@ -676,7 +676,7 @@ pub(crate) fn show_outline(app: &mut VectorcraftApp, ui: &mut Ui, space: &Canvas
 /// What the interface's tests read of this module.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::*;
+    use super::{BoxState, DialogFields, Rect, SurfaceMap, Value};
 
     /// `MAP_PAGE` of this module.
     pub const MAP_PAGE: &str = super::MAP_PAGE;

@@ -1,5 +1,4 @@
 use super::*;
-use craft::ui::contract::Props as _;
 use craft::ui::testing::Fixture;
 use egui::{Color32, Ui};
 use egui::{Key, Modifiers};
