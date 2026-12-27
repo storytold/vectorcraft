@@ -88,7 +88,7 @@ fn copied(start: usize, end: usize) -> (VectorcraftApp, u64, Arc<Mutex<Board>>) 
     brand(&mut app, "#ff0000");
     let source = new_type(&mut app, "Hi!");
     run(&mut app, "paint.setFill", json!({"ids": [source], "swatch": "Brand"}));
-    run(&mut app, "text.setFormat", json!({"id": source, "start": 2, "end": 3, "fill": "#123456"}));
+    run(&mut app, "text.setRangeStyle", json!({"id": source, "start": 2, "end": 3, "fill": "#123456"}));
     copy_type(&mut app, source, start, end);
     new_doc(&mut app);
     brand(&mut app, "#0000ff");

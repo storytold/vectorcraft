@@ -689,8 +689,14 @@ impl RetypeIndex {
     /// of the 256 of its outlines closest to `shape` in proportion, which the glyphs of the other faces cannot
     /// crowd out. Empty when the index does not hold that face.
     pub fn near_matches_in(&self, shape: &BezPath, tolerance: f64, face: u32) -> Vec<GlyphMatch> {
+        self.near_matches_in_closest(shape, tolerance, face, NEAR_FITS)
+    }
+
+    /// [`Self::near_matches_in`] among the glyphs of the `outlines` outlines of the face closest to
+    /// `shape` in proportion alone.
+    pub fn near_matches_in_closest(&self, shape: &BezPath, tolerance: f64, face: u32, outlines: usize) -> Vec<GlyphMatch> {
         match self.faces.iter().position(|f| f.id() == face) {
-            Some(i) => self.near_matches_among(shape, tolerance, Some(i), NEAR_FITS, u64::MAX).0,
+            Some(i) => self.near_matches_among(shape, tolerance, Some(i), outlines, u64::MAX).0,
             None => vec![],
         }
     }

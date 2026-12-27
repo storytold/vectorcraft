@@ -800,7 +800,9 @@ mod tests {
                 let mut s = Session::new();
                 run(&mut s, "file.new", json!({"width": 600, "height": 600}));
                 s.edit("Add", |d, sel| {
-                    let mut clip = filled(d, count);
+                    // A compound path: a plain path that is the clipping path itself keeps its effects.
+                    let kind = NodeKind::Compound { children: vec![filled(d, count).into()], rule: Default::default() };
+                    let mut clip = Node::new(d.alloc_id(), kind);
                     let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
                     clip.appearance = vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::None, black, 0.1).into();
                     clip.appearance.effects = vec![zig_zag.clone()];

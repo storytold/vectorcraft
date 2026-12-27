@@ -253,8 +253,16 @@ fn keep_contours(path: &BezPath, ink: &mut [BezPath]) {
         let rule = FillRule::EvenOdd;
         let before = PathData::from_bezpath(&original[i]);
         let after = PathData::from_bezpath(part);
-        if po::try_boolean_checked(&before, rule, &after, rule, po::BoolOp::Xor, rounding)
-            .is_ok_and(|diff| diff.to_bezpath().area().abs() <= rounding * (b.width() + b.height()))
+        // Moving an outline by the rounding changes its area by at most this much.
+        let room = rounding * original[i].perimeter(rounding);
+        let area = |op| po::try_boolean(&before, rule, &after, rule, op, rounding).map(|ink| ink.to_bezpath().area().abs());
+        // Two outlines that differ by rounding alone leave slivers between them, which a checked operation refuses. So the
+        // areas are compared too: each outline's own, what both paint and what one of them paints.
+        if let (Ok(whole), Ok(own), Ok(both), Ok(one)) =
+            (po::try_area(&before, rule), po::try_area(&after, rule), area(po::BoolOp::Intersect), area(po::BoolOp::Xor))
+            && (whole - own).abs() <= room
+            && (whole - both).abs() <= room
+            && one <= room
         {
             part.clone_from(&original[i]);
         }

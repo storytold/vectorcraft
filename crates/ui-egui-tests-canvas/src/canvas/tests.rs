@@ -80,12 +80,22 @@ fn canvas_accessibility_exposes_the_font_metric_guides() {
         })
     };
     assert_eq!(guides(&mut app), [false; 4], "off at first");
-    app.run("view.fitAll", json!({})).unwrap();
+    // The view reaches the fit over the next frames.
+    let fit_all = |app: &mut VectorcraftApp| {
+        app.run("view.fitAll", json!({})).unwrap();
+        for _ in 0..12 {
+            guides(app);
+        }
+    };
+    fit_all(&mut app);
+    assert_eq!(guides(&mut app), [false; 4], "still off");
     app.run("view.fontMetricGuides", json!({})).unwrap();
     assert_eq!(guides(&mut app), [true; 4]);
     app.ui.screen_mode = 3;
     assert_eq!(guides(&mut app), [false; 4], "Presentation Mode");
     app.ui.screen_mode = 0;
+    // Presentation Mode fitted the view to the first artboard.
+    fit_all(&mut app);
     assert_eq!(guides(&mut app), [true; 4]);
 }
 

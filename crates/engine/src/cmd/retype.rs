@@ -3047,12 +3047,13 @@ impl Matched {
         // How many glyphs each shape is: a shape of several becomes type only when all of them do.
         let mut glyphs_of: std::collections::HashMap<NodeId, usize> = std::collections::HashMap::new();
         for (i, (pc, parts)) in pieces.iter().zip(&found).enumerate() {
-            // The inside of a letter in the other ink is part of that letter.
+            // The inside of a letter in the other ink is part of that letter. It can come between two letters of
+            // this ink in the order they are read, and does not end their line.
             let inside_letter = other.hidden.contains(&i);
             let is_united = united.contains(&i);
             // Keep the wider placement tolerance within this shape when the command omits tolerance.
             let own_line = is_united && (tolerance < united_tolerance || united::needs_own_line(pc));
-            open &= !pc.after_barrier && !inside_letter && !own_line;
+            open &= !pc.after_barrier && !own_line;
             if inside_letter {
                 continue;
             }
