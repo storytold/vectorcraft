@@ -187,6 +187,9 @@ pub(crate) struct InlineBox {
     pub art: Option<kurbo::Rect>,
     /// Art -> glyph space.
     pub xf: kurbo::Affine,
+    /// How far the box, raised by its run's Baseline Shift, goes above and below the baseline (0
+    /// where it doesn't decide where a line goes).
+    pub reach: (f64, f64),
 }
 
 /// A glyph's place in a tate-chu-yoko block: the block takes one em of the column, its glyphs side
@@ -1730,6 +1733,7 @@ fn inline_glyph(
     let (ascent, descent, cap, xh) = (face.ascent * km * vs, face.descent * km * vs, face.cap_height * km * vs, face.x_height * km * vs);
     let h = art.safe_scale() * size;
     let mid = cap * 0.5 + art.safe_shift();
+    let bshift = if st.baseline_shift.is_finite() { st.baseline_shift } else { 0.0 };
     let art_bounds = art.bounds.filter(|b| b.height() > 1e-9 && b.width().is_finite() && b.height().is_finite());
     let (xf, width, drawn) = match art_bounds {
         Some(b) if h > 0.0 => {
@@ -1768,7 +1772,7 @@ fn inline_glyph(
         sy: if km.is_finite() { km * vs } else { 0.0 },
         spacing_em,
         spacing: if adv.is_finite() { adv - width } else { 0.0 },
-        bshift: if st.baseline_shift.is_finite() { st.baseline_shift } else { 0.0 },
+        bshift,
         rotation: 0.0,
         ascent: ascent.max(mid + h * 0.5),
         descent: descent.max(h * 0.5 - mid),
@@ -1784,7 +1788,7 @@ fn inline_glyph(
         // U+FFFC is a bidi neutral (ON): its level, resolved from its neighbours, places it in
         // RTL text like any other glyph once the line is reordered.
         level,
-        inline: Some(InlineBox { art: drawn, xf }),
+        inline: Some(InlineBox { art: drawn, xf, reach: (h * 0.5 + mid + bshift, h * 0.5 - mid - bshift) }),
         word_end: false,
         keeps_word: false,
         keeps_next: false,

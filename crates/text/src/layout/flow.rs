@@ -49,6 +49,20 @@ fn constant_width(regions: Option<&[Region]>) -> bool {
     regions.is_some_and(|r| r.iter().all(|r| (r.rect || r.polys.is_empty()) && r.wraps.is_empty()))
 }
 
+/// Whether the lines of `t` in a frame that isn't a rectangle are measured by their cap height
+/// ([`Pen::measure_caps`]) whether or not they are its file's. A column of vertical type has no cap
+/// height along its frame: it is measured across its full width.
+fn measures_caps(t: &TextObject) -> bool {
+    t.cap_height_lines && !t.vertical
+}
+
+/// Whether how far the inline graphics of `t` reach ([`Metrics::art`]) decides where a line goes in
+/// `regions`: some cell is shaped, without wrap objects, and its lines are measured by their cap
+/// height. Elsewhere a line has room for its full ascent and descent, which hold its graphics.
+fn measures_art(t: &TextObject, regions: Option<&[Region]>) -> bool {
+    measures_caps(t) && regions.is_some_and(|r| r.iter().any(|r| !r.rect && !r.polys.is_empty() && r.wraps.is_empty()))
+}
+
 /// Advance removed at the start of the current line. A custom gap can add space instead.
 /// `vertical`: the line is a column of vertical type ([`punct_half`]).
 fn line_start_credit(para: &ParaStyle, glyph: &SGlyph, rtl: bool, vertical: bool) -> f64 {
@@ -235,7 +249,7 @@ pub(super) fn source_breaks(
     let kinsoku = KinsokuRules::of(para);
     let mut out: Vec<(usize, bool)> = vec![];
     let mut sim = pen.clone();
-    sim.keep_lines(true);
+    sim.measure_caps(true);
     let mut placed = true;
     let within = lines.within(pr.start, pr.end);
     let one = match &within {
@@ -411,7 +425,7 @@ pub(super) fn flow(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, reg
         no_room_for: f64::INFINITY,
         steps_left: std::rc::Rc::new(std::cell::Cell::new(super::breaking::MAX_TOTAL_STEPS)),
         search: Default::default(),
-        kept_lines: false,
+        cap_lines: false,
     };
     let markers = list_markers(t, paras);
     for (pi, pr) in paras.iter().enumerate() {
@@ -577,6 +591,9 @@ fn prepare_paragraph<'a, 'text>(
             glyph.leading = auto_leading(cx.style_at(glyph.byte));
         }
     }
+    if !measures_art(t, pen.regions) {
+        sg.iter_mut().filter_map(|glyph| glyph.inline.as_mut()).for_each(|graphic| graphic.reach = (0.0, 0.0));
+    }
     let pm = {
         let face = cx.face_at(pr.start);
         let (asc, desc, _) = style_metrics(face.as_deref(), cx.style_at(pr.start));
@@ -584,7 +601,7 @@ fn prepare_paragraph<'a, 'text>(
         let style = cx.style_at(pr.start);
         let (cap, xh) = cap_x_heights(face.as_deref(), style);
         let centre = face.map_or(EM_CENTER, |face| face.ideographic_centre());
-        Metrics { asc, desc, lead, cap, xh, top: (centre + 0.5) * style.size * style.v_scale / 100.0 }
+        Metrics { asc, desc, lead, cap, xh, top: (centre + 0.5) * style.size * style.v_scale / 100.0, art: (0.0, 0.0) }
     };
     if pi > 0 {
         pen.pending += para.space_before;
@@ -611,7 +628,7 @@ fn prepare_paragraph<'a, 'text>(
     let line_end = if custom_pairs.is_some() || end_rules.trims_line_end() { line_ends(end_rules) } else { vec![] };
     let full_line_end = end_rules.with_full_end().map(line_ends).unwrap_or_default();
     // The paragraph above may have had its file's lines.
-    pen.keep_lines(false);
+    pen.measure_caps(measures_caps(t));
     let kept = if rtl || continued || cx.vertical || custom_pairs.is_some() || bidi.as_ref().is_some_and(|b| b.has_rtl()) {
         None
     } else {
@@ -622,7 +639,7 @@ fn prepare_paragraph<'a, 'text>(
     };
     let from_file = kept.is_some();
     let composed = kept.or_else(|| compose_para(cx, &sg, &flex, custom_pairs.as_deref(), (&line_end, &full_line_end), para, pen, rtl, continued));
-    pen.keep_lines(from_file);
+    pen.measure_caps(from_file || measures_caps(t));
     // Hyphenation options: the Hyphenation Zone applies with the Single-line Composer, and the
     // Hyphen Limit counts the lines in a row that end with a hyphen.
     let zone = if cx.opts.composer.unwrap_or(para.composer).is_single_line() { para.hyphenation.zone } else { 0.0 };
@@ -677,6 +694,8 @@ struct PlacementContext<'a> {
     para_line: usize,
     /// Optical Margin Alignment or Roman Hanging Punctuation is on.
     hanging: bool,
+    /// [`measures_caps`].
+    cap_lines: bool,
 }
 
 struct LinePosition {
@@ -712,6 +731,7 @@ fn place_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, context: &mut PlacementC
         index: i,
         para_line,
         hanging,
+        cap_lines,
     } = context;
     let n = sg.len();
     let est = if *i < n { Metrics::of(&sg[*i]) } else { *pm };
@@ -733,7 +753,7 @@ fn place_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, context: &mut PlacementC
     let composed_line = composed.as_ref().and_then(|lines| lines.get(*para_line)).is_some_and(|&(end, _)| end > *i);
     if !composed_line {
         // Past the last line the file laid out, a line is broken and placed as any other.
-        pen.keep_lines(false);
+        pen.measure_caps(*cap_lines);
     }
     let mut est = match composed.as_ref().and_then(|lines| lines.get(*para_line)) {
         Some(&(end, _)) if end > *i && !constant_width(pen.regions) => sg.get(*i..end).and_then(Metrics::max).unwrap_or(est),
@@ -991,6 +1011,7 @@ fn run_paragraph_lines(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, t: &TextObject, mut 
             index,
             para_line: line_in_paragraph,
             hanging: t.optical_margin || paragraph.para.roman_hanging,
+            cap_lines: measures_caps(t),
         };
         let Some(position) = place_flow_line(cx, pen, &mut placement) else { return false };
         hyphen_run =

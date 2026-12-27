@@ -51,6 +51,7 @@ pub use driver::{
 pub(crate) use driver::{fit_passes, layout_faces_per_call, line_pitch};
 #[cfg(test)]
 pub(crate) use on_path::{layout_trying_each_start, path_arrangements};
+pub use region::uses_shaped_frame;
 use vertical::{TcyStyle, stands_upright, tate_chu_yoko, upright_across, upright_cell, upright_centre, upright_extent, whole_character_widths};
 
 pub use driver::{envelope_ink, layout_inputs, register_envelope_ink, shared_layout_inputs};

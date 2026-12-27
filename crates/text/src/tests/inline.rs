@@ -397,6 +397,46 @@ fn a_pushed_in_line_leaves_the_gap_after_inline_art() {
     assert!((art.advance - 20.0).abs() < 1e-6, "the art keeps its advance: {}", art.advance);
 }
 
+/// A line measured by its cap height has room for all of a graphic in it, a tall one or one raised by
+/// its Baseline Shift: the graphic's corners are inside a round frame.
+#[test]
+fn a_tall_or_raised_graphic_stays_inside_a_round_frame() {
+    let circle = kurbo::Circle::new((200.0, 200.0), 200.0);
+    for (scale, raised) in [(3.0, 0.0), (1.0, 12.0)] {
+        let mut t = text("", art(scale), "B", 20.0);
+        t.runs[1].style.baseline_shift = raised;
+        t.set_new_frame(PathData::from_bezpath(&circle.to_path(0.01)));
+        let l = layout(db(), &t);
+        let [graphic] = l.inlines.as_slice() else { panic!("{} graphics", l.inlines.len()) };
+        let b = graphic.bounds;
+        for (x, y) in [(b.x0, b.y0), (b.x1, b.y0), (b.x0, b.y1), (b.x1, b.y1)] {
+            assert!((Point::new(x, y) - circle.center).hypot() <= circle.radius + 0.5, "scale {scale}, raised {raised}: {b:?}");
+        }
+    }
+}
+
+/// Under a flat top edge, a line whose first baseline is fixed moves down until a graphic raised by
+/// its Baseline Shift is inside the frame.
+#[test]
+fn a_raised_graphic_stays_inside_a_flat_topped_frame() {
+    let mut frame = kurbo::BezPath::new();
+    frame.move_to((0.0, 0.0));
+    frame.line_to((300.0, 0.0));
+    frame.line_to((250.0, 150.0));
+    frame.line_to((50.0, 150.0));
+    frame.close_path();
+    let bounds = frame.bounding_box();
+    let mut t = text("", art(1.0), "B", 20.0);
+    t.runs[1].style.baseline_shift = 18.0;
+    t.set_new_frame(PathData::from_bezpath(&frame));
+    t.area.first_baseline = FirstBaseline::Fixed;
+    t.area.first_baseline_min = 12.0;
+    let l = layout(db(), &t);
+    let [graphic] = l.inlines.as_slice() else { panic!("{} graphics", l.inlines.len()) };
+    let b = graphic.bounds;
+    assert!(b.y0 >= bounds.y0 - 0.01 && b.y1 <= bounds.y1 + 0.01, "{b:?} outside {bounds:?}");
+}
+
 #[test]
 fn inline_art_moves_with_vertically_aligned_lines() {
     use vectorcraft_doc::text::{AreaOptions, VerticalAlign};

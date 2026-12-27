@@ -1086,7 +1086,7 @@ fn closed_path(n: &Node) -> Option<&craft_geom::PathData> {
 fn frame_from_path(n: &Node, style: vectorcraft_doc::CharStyle, system_layout: bool) -> Option<Node> {
     let path = closed_path(n)?;
     let mut t = TextObject::point(craft_geom::Point::ZERO, "", style);
-    t.kind = TextKind::Area { frame: path.clone() };
+    t.set_new_frame(path.clone());
     t.xf = craft_geom::Affine::IDENTITY;
     t.system_layout = system_layout;
     refresh_bounds(&mut t);
@@ -1280,6 +1280,8 @@ fn empty_frame(src: &TextObject, style: vectorcraft_doc::CharStyle, kind: TextKi
         }
     }
     t.kind = kind;
+    // The frame is new, whichever way the lines of `src` are measured.
+    t.cap_height_lines = matches!(t.kind, TextKind::Area { .. });
     t.xf = xf;
     refresh_bounds(&mut t);
     t

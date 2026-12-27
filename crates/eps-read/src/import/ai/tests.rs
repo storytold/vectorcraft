@@ -8429,6 +8429,7 @@ fn legacy_area_type_closes_its_stroked_frame() {
     assert_eq!(texts.len(), 1);
     let t = &texts[0];
     let vectorcraft_doc::TextKind::Area { frame } = &t.kind else { panic!("area type: {:?}", t.kind) };
+    assert!(t.cap_height_lines, "its lines are measured as the file's are");
     assert!(frame.is_closed(), "the stroke includes the closing segment");
     let paint = t.type_path_appearance().unwrap_or_else(|| panic!("the frame lost its stroke"));
     assert!(paint.fill().is_none(), "{paint:?}");

@@ -2856,14 +2856,67 @@ fn area_type_from_a_circle_keeps_glyphs_inside() {
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
     assert!(lay.lines.len() > 5);
     let c = Point::new(220.0, 220.0);
+    // A line has the room from nine tenths of its cap height, more than 0.59 em, down to its baseline.
+    let up = 0.59 * t.first_style().size;
     for g in lay.glyphs.iter().filter(|g| !g.outline.elements().is_empty()) {
-        let l = &lay.lines[g.line];
-        for q in [Point::new(g.origin.x, l.baseline - l.ascent), Point::new(g.origin.x + g.advance, l.baseline + l.descent)] {
-            assert!((t.xf * q - c).hypot() <= 120.5, "{q:?}");
+        let baseline = lay.lines[g.line].baseline;
+        for y in [baseline - up, baseline] {
+            for q in [Point::new(g.origin.x, y), Point::new(g.origin.x + g.advance, y)] {
+                assert!((t.xf * q - c).hypot() <= 120.5, "{q:?}");
+            }
         }
     }
     assert_eq!(s.doc().unwrap().selection.objects, vec![id]);
     assert!(s.execute("text.createInPath", &json!({"path": 9999})).is_err());
+}
+
+/// The baseline of the first line of type `id`.
+fn first_baseline(s: &Session, id: NodeId) -> f64 {
+    let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &obj(s, id));
+    lay.lines.first().map_or(f64::NAN, |l| l.baseline)
+}
+
+/// Type made in a circle stays at the circle's top when it is edited. A document saved without how
+/// its lines are measured has its first line lower, and keeps it there when the type is edited.
+#[test]
+fn editing_type_in_a_circle_leaves_its_first_line_where_it_is() {
+    let mut s = session();
+    let path = s.execute("shape.ellipse", &json!({"x": 100, "y": 100, "width": 240, "height": 240})).unwrap()["id"].clone();
+    let text = vectorcraft_engine_placeholder();
+    let made = s.execute("text.createInPath", &json!({"path": path, "mode": "area", "text": text})).unwrap();
+    let id = NodeId(made["id"].as_u64().unwrap());
+    let edited = |s: &mut Session| {
+        let before = first_baseline(s, id);
+        s.execute("text.editRange", &json!({"id": id.0, "start": text.len(), "end": text.len(), "insert": "More."})).unwrap();
+        assert!((first_baseline(s, id) - before).abs() < 1e-6, "{} from {before}", first_baseline(s, id));
+        (before, obj(s, id).cap_height_lines)
+    };
+    let mut older = vectorcraft_doc::Document::clone(&s.doc().unwrap().doc);
+    let (new, on) = edited(&mut s);
+    assert!(on);
+    let Some(NodeKind::Text(t)) = older.node_mut(id).map(|n| &mut n.kind) else { panic!("not text") };
+    t.cap_height_lines = false;
+    let data = vectorcraft_format::base64_encode(&vectorcraft_format::save_file(&older));
+    s.execute("document.open", &json!({"name": "older.vectorcraft", "dataBase64": data})).unwrap();
+    let (old, on) = edited(&mut s);
+    assert!(!on);
+    assert!(old > new, "{old} under {new}");
+}
+
+/// Area type is made with its lines measured by their cap height whichever command makes it; type
+/// on a path isn't area type.
+#[test]
+fn every_new_area_frame_measures_its_lines_by_their_cap_height() {
+    let mut s = session();
+    let made = s.execute("text.create", &json!({"x": 10, "y": 10, "text": "a", "area": {"width": 80, "height": 40}})).unwrap();
+    assert!(obj(&s, NodeId(made["id"].as_u64().unwrap())).cap_height_lines);
+    let point = text(&mut s, "Point");
+    assert!(!obj(&s, point).cap_height_lines);
+    s.execute("type.convertToAreaType", &json!({"ids": [point.0]})).unwrap();
+    assert!(obj(&s, point).cap_height_lines);
+    let path = s.execute("shape.ellipse", &json!({"x": 100, "y": 100, "width": 90, "height": 90})).unwrap()["id"].clone();
+    let along = s.execute("text.createInPath", &json!({"path": path, "mode": "onPath", "text": "a"})).unwrap();
+    assert!(!obj(&s, NodeId(along["id"].as_u64().unwrap())).cap_height_lines);
 }
 
 fn vectorcraft_engine_placeholder() -> String {

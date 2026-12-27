@@ -19,7 +19,7 @@ use kurbo::Point;
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use vectorcraft_doc::live::BlendSpacing;
-use vectorcraft_doc::{Appearance, OpacityMask, PatternDef, ShapeMode, TextKind, TextObject, TextWrap, VariableKind, VariantLookup};
+use vectorcraft_doc::{Appearance, OpacityMask, PatternDef, ShapeMode, TextObject, TextWrap, VariableKind, VariantLookup};
 
 /// The transparency of an object that has none of its own.
 const NO_TRANSPARENCY: PartState = (1.0, BlendMode::Normal, false, false);
@@ -3495,7 +3495,7 @@ impl PaintedSlots {
         let look = self.looks.get(&slot.id).copied().unwrap_or_else(|| look_of(slot));
         self.differs |= own && keep_frame_transparency(&mut paint, (frame.opacity, frame.blend), frame.knockout_shape, look);
         let mut text = TextObject::point(Point::ZERO, "", Default::default());
-        text.kind = TextKind::Area { frame: path };
+        text.set_new_frame(path);
         text.type_path_paint = Some(Box::new(paint));
         slot.kind = NodeKind::Text(Box::new(text));
     }
@@ -4462,6 +4462,7 @@ fn dropped_look_slots(n: &Node, out: &mut Vec<Arc<Node>>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vectorcraft_doc::TextKind;
 
     /// The frames of several linked text objects used as masks, the first and the last object of the container included,
     /// go into one group each in the place of the lowest frame. The other objects keep their order, and every clipping
