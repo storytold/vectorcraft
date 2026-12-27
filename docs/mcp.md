@@ -10200,7 +10200,12 @@ already walks Image Trace. Short agent entry points:
   gradient mesh or placed document takes neither. A refused fill or stroke (VectorCraft's own rule) gives an error
   that names the key and the object, and nothing of the call is applied; `opacity`, `blend` and `null` are taken for
   every object, so a stored change can be taken back. `opacity` is 0..100 and `blend` a blend mode name; `null` gives
-  one back to the symbol. It is refused for a static symbol and for a path that names no object. On the canvas (VectorCraft's own rule), a Direct Selection click on an instance of a
+  one back to the symbol. It is refused for a static symbol and for a path that names no object. When
+  `symbol.delete`, or while the dynamic symbol is edited `symbol.breakLink` or `object.expand {stroke: false}`, puts a nested
+  symbol instance's art in its place (VectorCraft's own rule), a solid `fill` on that instance stays as a tint of
+  every solid fill and stroke of the art. A new `fill` for the same `path` goes over the tint, and a null `fill`
+  takes both back; an instance inside that art with a fill of its own keeps it. Art inside it that the tint
+  did not reach stays out of the tint, also after a null `fill` for its own `path`. An instance with such a tint is written to an `.ai` file as its art. On the canvas (VectorCraft's own rule), a Direct Selection click on an instance of a
   dynamic symbol selects the path, compound path, type object or nested symbol instance of its art under the pointer and outlines it
   (`symbol.instance.selectPart {id, path}`; Alt or Shift selects the instance whole). While it is selected,
   `paint.setFill` and `paint.setStroke` (solid, none, gradient or pattern) and `paint.invert` and `paint.complement`
