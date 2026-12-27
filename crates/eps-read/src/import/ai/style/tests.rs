@@ -735,7 +735,22 @@ fn an_effect_not_read_here_keeps_the_drawn_look() {
     let item = compound("Chain Style Filter", &[fill("0 0 0 1 0 0 0 Xa"), basic("Adobe Zig Zag", "")]);
     let data =
         format!("/KnownStyle :\n(Odd) /Name ,\n/ActiveStyle :\n{}", compound("Chain Style Filter", &[compound("Stack Style Filter", &[item])]));
-    assert!(!art_styles(data.as_bytes())["Odd"].plain);
+    let st = &art_styles(data.as_bytes())["Odd"];
+    assert_eq!((st.plain, st.without_unread.is_some()), (false, false), "a fill's own effect: {st:?}");
+}
+
+/// A style whose one unread part is an effect on the object also reads without that effect, with its
+/// paint and its other effects.
+#[test]
+fn a_style_with_an_unread_effect_on_the_object_reads_without_it() {
+    let stack = compound("Stack Style Filter", &[fill("0 0 0 1 0 0 0 Xa")]);
+    let kids = [stack, basic("Unknown Effect", ""), offset(3.0, 2, 4.0)];
+    let data = format!("/KnownStyle :\n(Odd) /Name ,\n/ActiveStyle :\n{}", compound("Chain Style Filter", &kids));
+    let st = &art_styles(data.as_bytes())["Odd"];
+    assert!(!st.plain, "{st:?}");
+    let rest = st.without_unread.as_deref().expect("the rest of the style");
+    let ids: Vec<_> = rest.effects.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!((rest.plain, rest.items.len(), ids), (true, 1, vec!["path.offsetPath"]));
 }
 
 /// The dictionary of an Effect › Pathfinder filter with `Command` `command` and `Mix` `mix`, and

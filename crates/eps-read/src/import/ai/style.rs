@@ -256,7 +256,8 @@ pub(super) struct ArtStyle {
     pub image_shape: bool,
     /// Its fills and strokes, bottom first.
     pub items: Vec<StyleItem>,
-    /// Each item's own visibility, transparency and effects, in the order of [`Self::items`].
+    /// Each item's own visibility, transparency and effects, in the order of [`Self::items`], or of
+    /// [`Self::one_paint`]'s.
     pub looks: Vec<ItemLook>,
     /// The object's live effects, in the order they apply.
     pub effects: Vec<Effect>,
@@ -267,6 +268,8 @@ pub(super) struct ArtStyle {
     /// The object's own opacity, blend mode, isolation and knockout (its blend filter), when the
     /// style has them.
     pub transparency: Option<(f32, BlendMode, bool, Knockout)>,
+    /// The knockout shape flag from the same paint or filter as the object's transparency.
+    pub transparency_knockout_shape: bool,
     /// [`Self::effects`] holds Effect › Pathfinder effects, which only a group is read with.
     pub pathfinder: bool,
     /// A style that is one paint (`/SimpleStyle :`, its paint's operators, `/Paint ;`), when that
@@ -301,6 +304,10 @@ pub(super) struct ArtStyle {
     /// Its opacity and mask, or those of one of its items, define the knockout shape, which
     /// [`Self::transparency`] and [`Self::looks`] don't say.
     pub knockout_shape: bool,
+    /// The style as it reads without the effects on the object that aren't read, when those are all that
+    /// keeps it from being [`Self::plain`]: what an object with no drawn look in the file takes
+    /// (`read::ops`' `style_without_look`).
+    pub without_unread: Option<Box<Self>>,
 }
 
 impl ArtStyle {
@@ -422,11 +429,13 @@ pub(super) struct ItemLook {
     pub opacity: f32,
     pub blend: BlendMode,
     pub effects: Vec<Effect>,
+    /// The fill or stroke overprints (`1 O`, `1 R`) in the graphic style and on objects that take the style.
+    pub overprint: bool,
 }
 
 impl Default for ItemLook {
     fn default() -> Self {
-        Self { visible: true, opacity: 1.0, blend: BlendMode::Normal, effects: vec![] }
+        Self { visible: true, opacity: 1.0, blend: BlendMode::Normal, effects: vec![], overprint: false }
     }
 }
 
@@ -685,12 +694,17 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64) -> HashMap
                 if let Some((mode, opacity)) = one.paint.xy {
                     let (isolate, knockout) = one.paint.xy_group.unwrap_or((false, Knockout::Off));
                     st.transparency = Some((opacity, super::read::blend_mode(mode), isolate, knockout));
+                    st.transparency_knockout_shape = one.paint.knockout_shape;
                 }
                 st.named.extend(one.paint.named.iter().cloned());
                 st.simple_pattern_fill = one.fill_pattern.is_some() && (!one.xd || one.paint.paints.1);
                 st.pattern_stroke = one.stroke_unread && one.paint.stroke_pattern.is_some() && (!one.xd || one.paint.paints.0);
                 (st.overprint, st.knockout_shape) = (one.paint.overprints(), one.paint.knockout_shape);
-                st.one_paint = Some(one.items());
+                let items = one.items();
+                let (stroke, fill) = one.paint.overprint;
+                let overprints = |i: &StyleItem| if matches!(i, StyleItem::Stroke { .. }) { stroke } else { fill };
+                st.looks = items.iter().flatten().map(|i| ItemLook { overprint: overprints(i), ..ItemLook::default() }).collect();
+                st.one_paint = Some(items);
             }
             styles.insert(name, st);
         }
@@ -2214,7 +2228,7 @@ impl Builder<'_> {
         let f = &filters[id];
         if !f.compound {
             return match paint_item(f) {
-                Ok(item) => item.map(|i| (i, ItemLook { visible: f.visible, ..ItemLook::default() })),
+                Ok(item) => item.map(|i| (i, ItemLook { visible: f.visible, overprint: f.overprints(), ..ItemLook::default() })),
                 Err(()) => {
                     self.plain = false;
                     None
@@ -2256,6 +2270,7 @@ impl Builder<'_> {
                 FILL | FREEFORM | STROKE | STROKE_OFFSET | CALLIGRAPHIC | ART_BRUSH => {
                     paints += 1;
                     look.visible &= c.visible;
+                    look.overprint |= c.overprints();
                     match paint_item(c) {
                         Ok(item) => painted = item,
                         Err(()) => self.plain = false,
@@ -2410,7 +2425,19 @@ pub fn affine(p: &serde_json::Value) -> bool {
     })
 }
 
+/// The style of `filters`, with [`ArtStyle::without_unread`] where only effects on the object aren't read.
 fn style(filters: &[Filter]) -> ArtStyle {
+    let (mut st, unread) = style_of(filters, false);
+    if unread {
+        st.without_unread = Some(style_of(filters, true).0).filter(|rest| rest.plain).map(Box::new);
+    }
+    st
+}
+
+/// The style of `filters`, and whether it has effects on the object that aren't read: with
+/// `leave_out` it is read as if it didn't have them, and otherwise it isn't plain.
+fn style_of(filters: &[Filter], leave_out: bool) -> (ArtStyle, bool) {
+    let mut unread = false;
     let mut st = ArtStyle {
         named: filters.iter().flat_map(|f| f.named.iter().cloned()).collect(),
         plain: true,
@@ -2418,7 +2445,7 @@ fn style(filters: &[Filter]) -> ArtStyle {
         knockout_shape: filters.iter().any(|f| f.knockout_shape),
         ..ArtStyle::default()
     };
-    let Some(root) = filters.iter().position(|f| f.parent.is_none()) else { return st };
+    let Some(root) = filters.iter().position(|f| f.parent.is_none()) else { return (st, false) };
     let mut b = Builder { filters, plain: true };
     let chained = filters[root].compound && filters[root].name == CHAIN;
     let top = if filters[root].compound { b.children(root) } else { vec![root] };
@@ -2438,15 +2465,17 @@ fn style(filters: &[Filter]) -> ArtStyle {
                 if let Some((mode, opacity)) = f.xy {
                     let (isolate, knockout) = f.xy_group.unwrap_or((false, Knockout::Off));
                     st.transparency = Some((opacity, super::read::blend_mode(mode), isolate, knockout));
+                    st.transparency_knockout_shape = f.knockout_shape;
                 }
             }
             // The object's Pathfinder effects are read only in its own chain.
             _ => match effect(f, ANYTHING) {
                 Some(e) if chained || !is_pathfinder(&e.id) => st.effects.push(e),
-                _ => b.plain = false,
+                _ => unread = true,
             },
         }
     }
+    b.plain &= leave_out || !unread;
     st.pattern_stroke = filters.iter().any(|f| f.paints.0 && f.stroke_pattern.is_some());
     st.pathfinder = st.effects.iter().any(|e| is_pathfinder(&e.id));
     // A group's Pathfinder effects are drawn before its other effects: one listed after another
@@ -2514,7 +2543,7 @@ fn style(filters: &[Filter]) -> ArtStyle {
         && !st.items.iter().all(|i| matches!(i, StyleItem::Fill(p) | StyleItem::Stroke { paint: p, .. } if p.is_none()))
         && st.looks.iter().flat_map(|l| &l.effects).all(|e| warp(&e))
         && st.effects.iter().all(|e| warp(&e) || any_object_takes(e));
-    st
+    (st, unread)
 }
 
 /// Whether `f` is a painted Stroke Style filter with a variable width written as one centered array,

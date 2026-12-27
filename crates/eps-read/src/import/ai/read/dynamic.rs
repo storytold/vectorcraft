@@ -181,7 +181,7 @@ fn part_change(part: &Node, st: &ArtStyle, arrowheads: &HashMap<String, Option<A
     if part.appearance.effects != look.effects || (scaled && (effects(&look) || effects(&part.appearance))) {
         return None;
     }
-    // The style's appearance is without its overprint and knockout shape.
+    // Symbol overrides cannot change overprint or the knockout shape.
     if st.knockout_shape != part.knockout_shape || st.overprint || part.appearance.items.iter().any(AppearanceItem::overprint) {
         return None;
     }

@@ -911,6 +911,11 @@ pub const STYLES_UNREAD: &str = "the graphic styles its style list names couldn'
 /// the type, which the import doesn't keep: the type comes in with its characters' own paint alone.
 pub(crate) const TYPE_STYLE_UNREAD: &str = "type whose appearance couldn't be kept came in with only its characters' own fill and stroke: its other fills, strokes and effects were left out";
 
+/// The note for an object with no drawn look in the file whose style isn't read whole: it comes in without
+/// the effects that aren't read, or without the style where more of it isn't.
+pub(crate) const APPEARANCE_LEFT_OUT: &str =
+    "effects, fills or strokes that VectorCraft can't read and the file has no drawing of were left out of their objects";
+
 /// The note for an instance of a dynamic symbol with a change of its own that isn't read
 /// ([`super::dynamic`]).
 pub(crate) const INSTANCE_CHANGES_LEFT_OUT: &str = "changes to instances of dynamic symbols that VectorCraft can't read were left out";

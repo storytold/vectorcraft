@@ -30,8 +30,8 @@ pub(crate) const LAYERS_UNREAD: &str = "the file's layers weren't read";
 pub(super) const DREW_DIFFERENTLY: &str = "objects that drew differently from the file's own page came in as its art";
 
 /// Does this import note say that the file has something the document doesn't (hidden text, art or
-/// layers that could not be read, the look of type whose art style wasn't read, glyphs of a font it
-/// carries that aren't drawn, characters in a CMap VectorCraft doesn't have, which can be other ones
+/// layers that could not be read, the look of type whose art style wasn't read, an effect that isn't
+/// read and has no drawing, glyphs of a font it carries that aren't drawn, characters in a CMap VectorCraft doesn't have, which can be other ones
 /// in the document, or the page's type that no text object takes or may not take)?
 /// Writing the document over the file would lose it for good.
 pub fn is_loss(note: &str) -> bool {
@@ -45,6 +45,7 @@ pub fn is_loss(note: &str) -> bool {
         || note == PAGE_TYPE_LEFT_OUT
         || note == PAGE_TYPE_UNCHECKED
         || note.ends_with(ai::INSTANCE_CHANGES_LEFT_OUT)
+        || note.ends_with(ai::APPEARANCE_LEFT_OUT)
         || note.ends_with(crate::import::text::TOO_MANY_TABLES)
         || note.ends_with(crate::import::text::OTHER_OUTLINES)
         || note.ends_with(crate::import::text::NEAR_CMAP)

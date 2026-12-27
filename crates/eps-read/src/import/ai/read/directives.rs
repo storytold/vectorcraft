@@ -7,8 +7,8 @@ use super::ops::Dictionaries;
 use super::placed_pdf::PlacedParts;
 use super::raster::{end_hex, push_hex};
 use super::types::{
-    FLIP, Kind, MAX_DEPTH, MAX_LISTED, MAX_NODES, MAX_NOTE, MAX_PATTERNS, MAX_PLACED_FOLDER, MAX_STACK, MAX_SUBREADERS, MAX_SYMBOLS, PatternHead,
-    Place, Raster, SKIPPED, SymbolHead, VERSIONED_UNENDED,
+    APPEARANCE_LEFT_OUT, FLIP, Kind, MAX_DEPTH, MAX_LISTED, MAX_NODES, MAX_NOTE, MAX_PATTERNS, MAX_PLACED_FOLDER, MAX_STACK, MAX_SUBREADERS,
+    MAX_SYMBOLS, PatternHead, Place, Raster, SKIPPED, SymbolHead, VERSIONED_UNENDED,
 };
 use super::{Affine, Arc, BrushArtColors, FillRule, Global, Lexer, Node, NodeKind, PatternDef, Reader, Rect, Tok, V, marker, obj, paint};
 use crate::import::ai::envelope::show_members;
@@ -727,6 +727,7 @@ impl<'a> Reader<'a> {
             let shown = self.global_names.get(Global::Pattern, &head.name);
             self.doc.patterns.retain(|p| p.name != shown);
             self.pattern_looks.remove(shown);
+            self.pattern_appearance_left_out.remove(shown);
             if head.tile.is_some() {
                 self.global_names.pattern_unread(head.name);
             }
@@ -785,6 +786,11 @@ impl<'a> Reader<'a> {
             self.v7_patterns.remove(&head.name);
         }
         self.pattern_looks.insert(def.name.clone(), sub.drawn_looks);
+        if self.defs_only && sub.warnings.iter().any(|w| w == APPEARANCE_LEFT_OUT) {
+            self.pattern_appearance_left_out.insert(def.name.clone());
+        } else {
+            self.pattern_appearance_left_out.remove(&def.name);
+        }
         self.doc.patterns.push(def);
         self.mesh_link_bytes = sub.mesh_link_bytes;
         for (key, blob) in sub.doc.images {
@@ -953,6 +959,9 @@ impl<'a> Reader<'a> {
         self.symbol_variants.extend(variant.map(|v| (named.clone(), v)));
         if sub.warnings.iter().any(|w| w == crate::import::ai::blend::DRAWN) {
             self.symbol_blends_drawn.insert(named.clone());
+        }
+        if self.defs_only && sub.warnings.iter().any(|w| w == APPEARANCE_LEFT_OUT) {
+            self.symbol_appearance_left_out.insert(named.clone());
         }
         self.symbol_names.entry(name).or_insert(named);
         for (key, blob) in sub.doc.images {
@@ -1220,15 +1229,14 @@ impl<'a> Reader<'a> {
         self.v7_patterns = std::mem::take(&mut sub.v7_patterns);
         self.global_names = std::mem::take(&mut sub.global_names);
         self.names.absorb(std::mem::take(&mut sub.names));
-        // Images aren't kept: the document's images don't count a brush's art among their users. Art
-        // read with a note (something left out of it) isn't kept either, unless the note is only that
-        // meshes lose their links to swatches.
+        // The document's images don't count a brush's art among their users, so images are left out.
+        // Brush art can lose mesh swatch links or some appearance and still be kept.
         let whole = read.is_ok()
             && sub.unsupported.is_empty()
             && sub.unknown.is_empty()
             && sub.unread.is_empty()
             && sub.hidden_unread.is_empty()
-            && sub.warnings.iter().all(|w| w == MESH_LINKS_LIMIT)
+            && sub.warnings.iter().all(|w| w == MESH_LINKS_LIMIT || w == APPEARANCE_LEFT_OUT)
             && sub.frames.len() == 1
             && sub.doc.images.is_empty();
         let Some(frame) = sub.frames.pop().filter(|f| whole && !f.children.is_empty()) else { return };
@@ -1251,8 +1259,13 @@ impl<'a> Reader<'a> {
         self.brush_art_looks.insert(name.clone(), sub.drawn_looks);
         self.brush_art.insert(name.clone(), node);
         self.mesh_link_bytes = sub.mesh_link_bytes;
-        if !sub.warnings.is_empty() {
+        if sub.warnings.iter().any(|w| w == MESH_LINKS_LIMIT) {
             self.warn(MESH_LINKS_LIMIT);
+        }
+        if sub.warnings.iter().any(|w| w == APPEARANCE_LEFT_OUT) {
+            self.brush_art_appearance_left_out.insert(name.clone());
+        } else {
+            self.brush_art_appearance_left_out.remove(&name);
         }
         self.brushes_kept.art.remove(&name);
         let mut colors = BrushArtColors {
@@ -1286,6 +1299,9 @@ impl<'a> Reader<'a> {
         rename(&mut self.brush_art, name, &aside);
         rename(&mut self.brush_art_looks, name, &aside);
         rename(&mut self.brush_art_colors, name, &aside);
+        if self.brush_art_appearance_left_out.remove(name) {
+            self.brush_art_appearance_left_out.insert(aside.clone());
+        }
         for (draft, taken) in self.brush_drafts.iter_mut().zip(&self.brushes_kept.taken) {
             if taken.get() {
                 draft.kind.rename_art(name, &aside);

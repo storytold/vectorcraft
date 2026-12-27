@@ -862,8 +862,8 @@ fn use_variables(data: &[u8], doc: &mut Document, warnings: &mut Vec<String>, na
 /// the patterns left out is added to `warnings`.
 fn use_palette(data: &[u8], doc: &mut Document, warnings: &mut Vec<String>, names: &mut ai::Names) -> bool {
     let Some(read) = ai::palette(data, &doc.patterns, doc.color_mode, names) else { return false };
-    let ai::PaletteSwatches { mut swatches, mut groups, patterns, images, note } = read;
-    add_notes(warnings, note.map(Into::into).into_iter().collect());
+    let ai::PaletteSwatches { mut swatches, mut groups, patterns, images, notes } = read;
+    add_notes(warnings, notes);
     for (key, blob) in images {
         doc.images.entry(key).or_insert(blob);
     }
@@ -976,11 +976,9 @@ fn use_styles(
         LibraryPage::Pdf { .. } => None,
     };
     let pattern_placement_known = !matches!(page, LibraryPage::Pdf { trim: Some(PdfTrim { transform: None, .. }), .. });
-    let ai::GraphicStyles { mut styles, patterns, images, swatches, canvas_scale, own_size, warning } =
+    let ai::GraphicStyles { mut styles, patterns, images, swatches, canvas_scale, own_size, warning, appearance_note } =
         ai::graphic_styles(data, visible_space.is_some(), page_patterns, doc.color_mode, visible_space, pattern_placement_known, names);
-    if let Some(warning) = warning.filter(|note| !warnings.contains(note)) {
-        warnings.push(warning);
-    }
+    add_notes(warnings, warning.into_iter().chain(appearance_note.map(str::to_owned)).collect());
     if styles.is_empty() {
         return HashMap::new();
     }
@@ -1084,8 +1082,9 @@ fn use_symbols(
         LibraryPage::Pdf { unit, boards, trim } => data_scale(doc, unit, canvas, boards, trim.and_then(|t| t.sizes.as_deref())),
     };
     let Some(read) = ai::symbols(data, doc, names, page_scale) else { return };
-    let ai::Symbols { symbols, guides_warning, inks_warning, mut images, patterns, swatches, scale, blends_drawn } = read;
+    let ai::Symbols { symbols, guides_warning, inks_warning, appearance_note, mut images, patterns, swatches, scale, blends_drawn } = read;
     warnings.extend(guides_warning.into_iter().chain(inks_warning));
+    add_notes(warnings, appearance_note.map(str::to_owned).into_iter().collect());
     let (mut symbols, options): (Vec<_>, Vec<_>) = symbols.into_iter().unzip();
     if let Some(k) = scale {
         scale_symbol_art(&mut symbols, k);

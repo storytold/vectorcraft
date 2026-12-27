@@ -976,9 +976,78 @@ impl<'a> Reader<'a> {
         (0, None)
     }
 
+    /// `0 (style) XW` after an object: the file has no drawn look for it, as no effect of `style` draws
+    /// anything on it (each is hidden, or was never drawn). The object, written without a fill or stroke,
+    /// takes them from `style`, with the effects that are read, hidden. There is no look to check the
+    /// style against. The parts of a compound path, which name the path's own style this way,
+    /// are left as they are: the path paints them.
+    fn style_without_look(&mut self, style: &str) {
+        if self.in_compound() {
+            return;
+        }
+        let space = self.space();
+        self.note_brushes_kept();
+        let Some(object) = self.frames.last_mut().and_then(|f| f.children.last_mut()) else { return };
+        if self.legacy_left_out.contains(&object.id) {
+            return;
+        }
+        let Some(whole) = self.styles.get(style) else {
+            // A path with no paint of its own had what a style that the file doesn't define gave it.
+            let unpainted = matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && object.appearance.items.is_empty();
+            if unpainted {
+                self.warn(super::types::APPEARANCE_LEFT_OUT);
+            }
+            return;
+        };
+        let left_out = whole.without_unread.is_some();
+        let mut st = whole.without_unread.as_deref().unwrap_or(whole).clone();
+        let mut hidden = false;
+        for e in st.effects.iter_mut().chain(st.looks.iter_mut().flat_map(|l| &mut l.effects)) {
+            hidden |= std::mem::take(&mut e.visible);
+        }
+        let paints = StylePaints {
+            gradients: &self.gradients,
+            patterns: &self.pattern_tiles,
+            names: &self.global_names,
+            v7_patterns: &self.v7_patterns,
+            brushes: &self.brush_drafts,
+            kept: &self.brushes_kept.kept,
+            taken: &self.brushes_kept.taken,
+            sections: &self.brush_art,
+            art: &self.brushes_kept.art,
+            arrowheads: &self.arrowheads,
+            copies: None,
+            space,
+            turn: self.turned.filter(|(id, _)| *id == object.id).map_or(0.0, |(_, turn)| turn),
+        };
+        let Some(appearance) = unmatched_appearance(object, &st, &paints) else {
+            return self.warn(super::types::APPEARANCE_LEFT_OUT);
+        };
+        paints.take_brushes(Some(&st));
+        let mut appearance = at_document_scale(appearance, space, self.symbols_own_size);
+        // A style of effects alone leaves the object the paint it is written with.
+        if appearance.items.is_empty() {
+            appearance.items.clone_from(&object.appearance.items);
+        }
+        object.appearance = appearance.into();
+        // The object's transparency is written on its look: without one, its style has it.
+        let id = object.id;
+        if let Some((opacity, blend, isolate, knockout)) = st.transparency {
+            (object.opacity, object.blend, object.isolate, object.knockout) = (opacity, blend, isolate, knockout);
+            object.knockout_shape = st.transparency_knockout_shape;
+            self.replace_paths_transparency(id);
+        }
+        // An object whose effects aren't all as its style has them isn't linked to that style.
+        if left_out {
+            self.warn(super::types::APPEARANCE_LEFT_OUT);
+        } else if !hidden && self.style_links.len() < MAX_NODES {
+            self.style_links.push((id, style.to_string()));
+        }
+    }
+
     /// `n (style) XW` after an object: `1 (style)` after the object written on `%_` lines, its
-    /// drawn look before it (all on `%_` lines inside another such object). Other markers end what
-    /// follows an object.
+    /// drawn look before it (all on `%_` lines inside another such object), and `0 (style)` after one
+    /// without a drawn look ([`Self::style_without_look`]). Other markers end what follows an object.
     fn style_marker(&mut self, vals: &[V], hidden: bool) {
         use crate::import::ai::brush::PathBrush;
         use crate::import::ai::style::{ArtStyle, StyleItem};
@@ -1002,6 +1071,9 @@ impl<'a> Reader<'a> {
         // only where the style takes the look's place.
         let drawn_frame = drawn_type.and_then(|id| self.painted_frames.remove(&id).map(|frame| (id, frame)));
         if code != 1.0 || style.is_empty() || !after {
+            if code == 0.0 && !style.is_empty() && object_read && ended.is_none() && type_copies == 0 {
+                self.style_without_look(&style);
+            }
             return;
         }
         // A styled blend of type doesn't wait for it: its own art would lie between its look and
@@ -1108,16 +1180,7 @@ impl<'a> Reader<'a> {
             let st = read?;
             let appearance =
                 styled(object, look, st, &paints, outlines).filter(|_| shaded_as_look(object, look, st, &paints, paints.copies, look_comparisons));
-            appearance.filter(|_| !unread).map(|mut appearance| {
-                // Strokes and effects at the document's scale, as the art (a Large Canvas copy's is scaled up).
-                let k = space.determinant().abs().sqrt();
-                if k.is_finite() && k > 0.0 && (k - 1.0).abs() > 1e-9 {
-                    appearance.scale_strokes(k);
-                    appearance.scale_effects(k, crate::import::data_effect_scaling(own_size));
-                }
-                appearance.keep_strokes_in_range();
-                appearance
-            })
+            appearance.filter(|_| !unread).map(|appearance| at_document_scale(appearance, space, own_size))
         };
         let mut appearance = painted(put_back.as_ref().map_or(object, |p| &p.group));
         // An object whose effect moves an opacity mask, gradients, patterns or other effects along with
@@ -1257,7 +1320,7 @@ impl<'a> Reader<'a> {
         self.drawn_looks += usize::from(look_stays && hidden);
         let appearance = appearance.filter(|_| !look_stays);
         slots_before_look(f.children.get_mut(at_look..at).unwrap_or_default(), (!hidden).then_some(&mut self.kept_type));
-        if let Some(appearance) = appearance {
+        if let Some(mut appearance) = appearance {
             paints.take_brushes(read);
             self.painted_frames.extend(drawn_frame);
             let Some(object) = f.children.pop() else { return };
@@ -1291,6 +1354,12 @@ impl<'a> Reader<'a> {
                     take_attributes(&mut saved, &object);
                     self.warped_slots.insert(object.id, self.warped_type.len());
                     self.warped_type.push(crate::import::ai::envelope::WarpedLook { slot: object.id, look: saved, left_out });
+                }
+            }
+            // The drawn look checks are complete, so the object can take its style's overprint.
+            if let Some(st) = read {
+                for (item, look) in appearance.items.iter_mut().zip(&st.looks) {
+                    *item.overprint_mut() = look.overprint;
                 }
             }
             object.appearance = appearance.into();
@@ -3604,6 +3673,93 @@ fn stroke_gradient(
     }
 }
 
+/// `appearance`, read from a style, with its strokes and effects at the document's scale, as the art (a
+/// Large Canvas copy's is scaled up). `space`: art space to the document. `own_size`: are symbols kept
+/// at their own size ([`Reader::symbols_own_size`])?
+fn at_document_scale(mut appearance: Appearance, space: Affine, own_size: bool) -> Appearance {
+    let k = space.determinant().abs().sqrt();
+    if k.is_finite() && k > 0.0 && (k - 1.0).abs() > 1e-9 {
+        appearance.scale_strokes(k);
+        appearance.scale_effects(k, crate::import::data_effect_scaling(own_size));
+    }
+    appearance.keep_strokes_in_range();
+    appearance
+}
+
+/// `object`'s appearance with style `st`, whose effects are hidden, where the file has no drawn look to
+/// match ([`Reader::style_without_look`]): its patterns are placed as the style places them, and its
+/// gradients are fitted to the object at their angles. `None` when a part of the style isn't read, hides
+/// the contents of an object that has some, or asks a symbol instance for fills or strokes or a group
+/// for some it doesn't take ([`group_paints`]).
+fn unmatched_appearance(object: &Node, st: &crate::import::ai::style::ArtStyle, paints: &StylePaints) -> Option<Appearance> {
+    use crate::import::ai::style::StyleItem;
+    if !st.plain {
+        return None;
+    }
+    let style_items = match &st.one_paint {
+        Some(one) => one.as_ref().ok()?,
+        None => &st.items,
+    };
+    let on_a_path = matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+    // A path has no contents but its fills and strokes.
+    if st.contents_hidden && !on_a_path {
+        return None;
+    }
+    let slot = slot_of(object.name.as_deref()).is_some();
+    // `group_paints` looks at the paints of a style with filters alone.
+    let on_members = object.is_container() && !slot && !on_a_path && (st.one_paint.is_some() || !group_paints(object, st));
+    if !style_items.is_empty() && (on_members || matches!(object.kind, NodeKind::SymbolInstance { .. })) {
+        return None;
+    }
+    let place = |name: &str, matrix: Option<[f64; 6]>, controls: &[f64]| {
+        style_pattern(name, matrix, controls, paints.patterns, paints.v7_patterns, paints.names, paints.space)
+    };
+    let mut items = vec![];
+    for (n, item) in style_items.iter().enumerate() {
+        let mut layer = match item {
+            StyleItem::Fill(paint) => AppearanceItem::Fill(FillLayer::new(paint.clone())),
+            StyleItem::Freeform(fill) => AppearanceItem::Fill(FillLayer::new(placed_freeform(object, fill, &[], paints)?)),
+            StyleItem::Gradient { name, angle } => AppearanceItem::Fill(FillLayer::new(fitted_gradient(name.as_deref()?, *angle, paints)?)),
+            StyleItem::Pattern { name, matrix, controls } => AppearanceItem::Fill(FillLayer::new(place(name, *matrix, controls)?)),
+            StyleItem::Stroke { .. } => unmatched_stroke(object, st, item, paints, &place)?,
+        };
+        if let Some(look) = st.looks.get(n) {
+            with_look(&mut layer, look);
+            *layer.overprint_mut() = look.overprint;
+        }
+        items.push(layer);
+    }
+    let contents_index = if object.is_container() || matches!(object.kind, NodeKind::Text(_) | NodeKind::Image(_)) {
+        st.contents_index
+    } else {
+        object.appearance.contents_index
+    };
+    Some(Appearance { items, effects: st.effects.clone(), contents_index })
+}
+
+/// Stroke `item` of style `st` on `object`, as [`unmatched_appearance`] reads it. `place` places a pattern.
+fn unmatched_stroke(
+    object: &Node,
+    st: &crate::import::ai::style::ArtStyle,
+    item: &crate::import::ai::style::StyleItem,
+    paints: &StylePaints,
+    place: &dyn Fn(&str, Option<[f64; 6]>, &[f64]) -> Option<Paint>,
+) -> Option<AppearanceItem> {
+    let crate::import::ai::style::StyleItem::Stroke { brush, pattern, profile, .. } = item else { return None };
+    let mut layer = stroke_layer(item, paints.arrowheads)?;
+    let AppearanceItem::Stroke(s) = &mut layer else { return None };
+    if let Some((name, settings)) = brush {
+        s.brush_options = brush_settings(object, st, name, settings, profile.is_some(), paints)?;
+    }
+    if let Some((name, matrix, controls)) = pattern {
+        s.paint = place(name, *matrix, controls)?;
+    }
+    if let Paint::Gradient(g) = &s.paint {
+        s.paint = fitted_gradient(g.swatch.as_deref()?, g.angle, paints)?;
+    }
+    Some(layer)
+}
+
 /// Is style `st` one that is read on an object like `object` ([`styled`])? `slot`: does the object stand
 /// for type? `stacked`: has it several fills or strokes that are read? `image_shape`: is it an image with
 /// effects that move its outline ([`image_shapes`])?
@@ -4907,6 +5063,7 @@ pub(super) fn appearance_from_art_style(
         }
         if let Some(look) = st.looks.get(n) {
             with_look(&mut layer, look);
+            *layer.overprint_mut() = look.overprint;
         }
         items.push(layer);
     }
