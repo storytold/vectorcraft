@@ -232,7 +232,8 @@ fn decode_as(format: craft_image_codecs::Format, bytes: &[u8], allowance: u64) -
 
 /// `bytes` decoded within [`allowance_for`] them, counted as RGBA: the image's size is read from its
 /// header first, and an image of more than that as RGBA gets a limit error before anything is
-/// decoded (#1717). A failure comes with why the image gave no pixels ([`room_for`]).
+/// decoded (#1717). Beside the images paints hold, it is counted as decoded when that is more. A
+/// failure comes with why the image gave no pixels ([`room_for`]).
 fn decode_in_room(bytes: &[u8]) -> Result<image::DynamicImage, (DecodeError, Undecoded)> {
     let allowance = allowance_for(bytes);
     let unreadable = |e: String| (DecodeError::Unreadable(e), Undecoded::Unreadable);
@@ -247,27 +248,34 @@ fn decode_in_room(bytes: &[u8]) -> Result<image::DynamicImage, (DecodeError, Und
             });
         }
     };
-    let rgba = (u64::from(w) * u64::from(h)).saturating_mul(4);
-    if let Err(why) = room_beside_painted(rgba, allowance) {
-        return Err((DecodeError::Limit(format!("{w} × {h} pixels take {rgba} bytes as RGBA")), why));
+    let pixels = u64::from(w) * u64::from(h);
+    let rgba = pixels.saturating_mul(4);
+    let room =
+        |held: u64| room_beside_painted(held, allowance).map_err(|why| (DecodeError::Limit(format!("{w} × {h} pixels take {held} bytes")), why));
+    // As RGBA first: reading how a PNG is stored can take the memory of its pixels.
+    room(rgba)?;
+    // The decoder refuses samples past the allowance itself, before it holds them.
+    let samples = vectorcraft_doc::decode::decoded_layout(bytes, format)
+        .map(|(_, _, per_pixel)| pixels.saturating_mul(per_pixel))
+        .filter(|&samples| samples <= allowance);
+    if let Some(samples) = samples.filter(|&samples| samples > rgba) {
+        room(samples)?;
     }
     // Within the allowance as RGBA and as decoded, a limit the decoder meets is a file that can't
     // hold the pixels its header declares: they can't be read.
-    let samples_fit = vectorcraft_doc::decode::decoded_layout(bytes, format)
-        .is_some_and(|(_, _, per_pixel)| (u64::from(w) * u64::from(h)).saturating_mul(per_pixel) <= allowance);
     decode_as(format, bytes, allowance).map_err(|e| match e {
-        craft_image_codecs::CodecError::LimitExceeded(m) if !samples_fit => (DecodeError::Limit(m), Undecoded::Unreadable),
+        craft_image_codecs::CodecError::LimitExceeded(m) if samples.is_none() => (DecodeError::Limit(m), Undecoded::Unreadable),
         e => unreadable(e.to_string()),
     })
 }
 
-/// Whether an image of `rgba` bytes may be decoded while the images being painted hold `pinned`
+/// Whether an image of `held` bytes may be decoded while the images being painted hold `pinned`
 /// bytes: within its `allowance`, and within [`painted_room`] with them. An image over the
 /// allowance may still be decoded at [`reduced_size`].
-fn room_for(rgba: u64, pinned: u64, allowance: u64) -> Result<(), Undecoded> {
-    if rgba > allowance {
+fn room_for(held: u64, pinned: u64, allowance: u64) -> Result<(), Undecoded> {
+    if held > allowance {
         Err(Undecoded::Unreadable)
-    } else if !fits_beside(rgba, pinned) {
+    } else if !fits_beside(held, pinned) {
         Err(Undecoded::NoRoom)
     } else {
         Ok(())
@@ -1203,6 +1211,23 @@ mod tests {
         let again = |room| with_decode_room(room, || crate::ink::sized_key_inks(&key, Some(&deep), (100, 1)));
         assert!(again(100 * 12 - 1).is_err());
         assert!(again(100 * 12).unwrap().is_some());
+    }
+
+    /// An image counts as its decoded samples when they take more than its RGBA: 8 bytes a pixel at
+    /// 16 bits a sample. Without room for them it isn't noted as one that can't be read.
+    #[test]
+    fn a_sixteen_bit_image_needs_room_for_its_samples() {
+        use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, encode};
+        for format in [Format::Png, Format::Tiff] {
+            let file = |image: Image| encode(&image, format, &EncodeOptions::default()).unwrap();
+            let deep = file(Image::from_u16(100, 1, ChannelLayout::Rgba, &[11_263, 53_721, 29_119, 65_535].repeat(100)).unwrap());
+            let gray = file(Image::from_raw(100, 1, ChannelLayout::Gray, SampleType::U8, vec![97; 100]).unwrap());
+            for (bytes, needed) in [(&deep, 100 * 8), (&gray, 100 * 4)] {
+                let read = |room| with_decode_room(room, || decode_pixmap_or_why(bytes));
+                assert_eq!(read(needed - 1).err(), Some(Undecoded::NoRoom), "{format:?}, {needed} bytes");
+                assert!(read(needed).is_ok(), "{format:?}, {needed} bytes");
+            }
+        }
     }
 
     /// An image is refused during the draw of a raster, and there is room again before the draw is

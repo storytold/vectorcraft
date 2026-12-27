@@ -49,7 +49,8 @@ pub(crate) fn inks_fit(w: u32, h: u32) -> Result<(), paint::Undecoded> {
 }
 
 /// Whether the inks of `blob` can be read beside the images paints hold. Reading those of a deeper
-/// TIFF can hold more than the two buffers [`inks_fit`] counts; the others always pass.
+/// TIFF, or of one with alpha, can hold more than the two buffers [`inks_fit`] counts; the others
+/// always pass.
 pub(crate) fn deep_inks_fit(blob: &vectorcraft_doc::ImageBlob) -> bool {
     let counted = |(w, h): (u32, u32)| u64::from(w) * u64::from(h) * 8;
     let held = blob.inks_memory().filter(|held| blob.header_size().is_some_and(|size| *held > counted(size)));
