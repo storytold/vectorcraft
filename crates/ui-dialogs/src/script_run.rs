@@ -18,7 +18,7 @@ pub fn with_host<R>(app: &VectorcraftApp, f: impl FnOnce(&mut DialogHost, &egui:
 }
 
 /// Closes the open `D` the run no longer waits at, and drops its result: only answers the person
-/// or automation gave reach [`pump`]. A quit question asked over it stays, now over nothing, so
+/// or automation gave reach `pump`. A quit question asked over it stays, now over nothing, so
 /// its Cancel does not show the dialog again.
 pub fn forget<D: StackDialog>(app: &VectorcraftApp) {
     with_host(app, |host, ctx| {

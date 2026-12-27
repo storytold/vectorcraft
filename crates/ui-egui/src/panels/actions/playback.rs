@@ -162,7 +162,7 @@ pub(crate) fn shown_text(text: &str) -> String {
 /// An action with an included stop ([`STOP_STEP`]) plays up to the stop and waits there at any speed
 /// ([`continue_playback`]). At Accelerated, the steps between two stops are one undo step.
 ///
-/// A View or Window menu step ([`is_ui_step`]) runs on its own at every speed, in its place among the steps, and
+/// A View or Window menu step (`is_ui_step`) runs on its own at every speed, in its place among the steps, and
 /// adds no undo step ([`play_ui_step`]). At Accelerated the steps before it and the steps after it are
 /// then one undo step each.
 ///

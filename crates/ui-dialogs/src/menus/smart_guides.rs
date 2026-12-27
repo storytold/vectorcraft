@@ -5,7 +5,7 @@ use vectorcraft_engine::Prefs;
 /// The command that turns Construction Guides on and off.
 pub const CONSTRUCTION: &str = "view.smartGuides.construction";
 
-/// The command that sets the angles the construction guides follow to one of [`ANGLE_SETS`].
+/// The command that sets the angles the construction guides follow to one of `ANGLE_SETS`.
 pub const ANGLES: &str = "view.smartGuides.constructionAngles";
 
 /// Where the menus show an option.

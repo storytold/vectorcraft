@@ -434,7 +434,7 @@ pub fn output(
 }
 
 /// Whether a row takes the selected art carried by a selection square ([`ArtDrag`]): only into a
-/// layer or group that takes the objects ([`DocLayers::lands_in`]).
+/// layer or group that takes the objects (`DocLayers::lands_in`).
 pub fn accepts_art<'a>(tree: &'a DocLayers<'a>) -> impl Fn(&ArtDrag, &RowId, LayerPosition) -> bool + 'a {
     move |art: &ArtDrag, row: &RowId, position: LayerPosition| {
         art.document == (tree.state().uid, tree.state().reverts)

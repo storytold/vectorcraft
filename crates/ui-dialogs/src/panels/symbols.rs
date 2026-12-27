@@ -42,12 +42,12 @@ pub struct SymbolKey {
 pub enum SymbolThumb {
     /// An instance at its natural size ([`render_thumb`]).
     Symbol {
-        /// The symbol's key ([`Thumbs::key`]).
+        /// The symbol's key (`Thumbs::key`).
         key: u64,
     },
     /// The art's bounds (`art`, as `f64` bits) stretched to `w` × `h` pixels ([`render_art`]).
     Art {
-        /// The symbol's key ([`Thumbs::key`]).
+        /// The symbol's key (`Thumbs::key`).
         key: u64,
         /// The picture's width in pixels.
         w: u32,
